@@ -15,10 +15,11 @@ from pathlib import Path
 import pytest
 
 from lib import feeder
-from lib.dashboard import _blocked_by, collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
+from lib.dashboard import (
+    RECORDS, _blocked_by, collect_snapshot, render_pages, render_static_assets, write_snapshot_pages,
+)
 from lib.dashboard_page import PAGES, render_page
 from lib.dashboard_pages import backlog
-from lib.dashboard_pages.ticket_detail import resolve_ticket, ticket_view
 from lib.device_pool import free_slots
 from lib.feeder_gates import GateLines, Progress, Ref, RefStatus, blocker_waits, github_ref, linear_status
 from lib.machines_yml import Device, MachinesConfig
@@ -26,6 +27,7 @@ from tests.test_dashboard import add_job, add_ticket, make_db
 from tests.dashboard_test_support import POLL_HARNESS, _snapshot, run_harness
 from tests.test_dashboard_pixelstrip import _node, needs_node
 from tests.test_dashboard_static import _serve
+from tests.test_dashboard_story import _query, _story
 from tests.test_dashboard_tickets2 import _css_selectors
 
 PACK = Path(__file__).parent / "fixtures" / "dashboard_backlog" / "status.json"
@@ -446,17 +448,22 @@ def test_every_strip_draws_and_a_bot_strip_beside_a_holder_of_its_ticket_moves(p
     assert out["frame"][bot] > out["bind"][bot]
 
 
+def _pack_snapshot(tmp_path: Path, pack: dict) -> dict:
+    records = {f'{row["repo"]}#{row["ticket_id"]}': {**row, "jobs": []} for row in pack["tickets"]}
+    return {**_snapshot(tmp_path), **pack, RECORDS: records}
+
+
+@needs_node
 @pytest.mark.parametrize(("blocker", "address"), [("#50", f"{C}#60"), ("#60", f"{C}#60"), ("#52", f"{C}#52")])
-def test_a_tracked_blocker_links_its_ticket(pack: dict, blocker: str, address: str) -> None:
+def test_a_tracked_blocker_links_its_ticket(pack: dict, tmp_path: Path, blocker: str, address: str) -> None:
     pack["feeder"]["items"] = [{"repo": C, "issue": "199", "state": "waiting-blocked",
                                 "blocked_by": _blocked_by(f"waiting on {blocker}", C)}]
     (row,) = _rows(backlog.backlog_main(pack)).values()
     (href,) = re.findall(r'href="([^"]+)"', row["way"])
     assert urllib.parse.unquote(href.removeprefix("ticket.html#t=")) == address
     assert _text(row["way"]) == f"cleffy{blocker}"
-    records = {row["repo"] + "#" + row["ticket_id"]: dict(row) for row in pack["tickets"]}
-    snapshot = {**pack, "queued": []}
-    assert resolve_ticket(snapshot, address, records)["address"] == address
+    story = _story(tmp_path, {**_pack_snapshot(tmp_path, pack), "queued": []}, href.removeprefix("ticket.html"))
+    assert f'data-ticket="{address}"' in story
 
 
 def test_every_backlog_css_selector_is_scoped_under_backlog() -> None:
@@ -506,11 +513,12 @@ def test_the_pack_rows_carry_collected_value_shapes(pack: dict, tmp_path: Path) 
     assert not wrong, wrong
 
 
+@needs_node
 def test_the_pack_renders_the_ticket_page_for_every_row(pack: dict, tmp_path: Path) -> None:
-    snapshot = {**_snapshot(tmp_path), **pack}
-    addresses = {f'{row["repo"]}#{row["ticket_id"]}' for row in pack["tickets"]}
-    for address in sorted(addresses):
-        assert "No ticket chosen" not in ticket_view(snapshot, address), address
+    snapshot = _pack_snapshot(tmp_path, pack)
+    for address in sorted(snapshot[RECORDS]):
+        story = _story(tmp_path / address.replace("/", "-"), snapshot, _query(address))
+        assert f'data-ticket="{html.escape(address)}"' in story, address
 
 
 BL_HTML_IDS = ("bl-counters", "bl-filters", "bl-gates-body", "bl-start-body", "bl-fed-body")
@@ -933,6 +941,7 @@ def test_fed_today_panel_uses_local_midnight_orders_newest_caps_at_four_and_link
         time.tzset()
 
 
+@needs_node
 def test_fed_today_links_only_resolvable_tickets(tmp_path: Path) -> None:
     db_path = tmp_path / "orch.db"
     log_path = tmp_path / "poller.log"
@@ -959,8 +968,8 @@ def test_fed_today_links_only_resolvable_tickets(tmp_path: Path) -> None:
     queued_body = _inner(backlog.backlog_main(queued_snap), "bl-fed-body")
     (queued_href,) = re.findall(r'href="([^"]+)"', queued_body)
     queued_addr = urllib.parse.unquote(queued_href.removeprefix("ticket.html#t="))
-    queued_view = ticket_view(queued_snap, queued_addr)
-    assert "Ticket not found" not in queued_view and "No ticket chosen" not in queued_view
+    queued_view = _story(tmp_path / "queued", queued_snap, _query(queued_addr))
+    assert f'data-ticket="{queued_addr}"' in queued_view
 
     with sqlite3.connect(db_path) as connection:
         connection.execute("DELETE FROM jobs WHERE id = 'q-888'")
@@ -969,8 +978,8 @@ def test_fed_today_links_only_resolvable_tickets(tmp_path: Path) -> None:
     tracked_body = _inner(backlog.backlog_main(tracked_snap), "bl-fed-body")
     (tracked_href,) = re.findall(r'href="([^"]+)"', tracked_body)
     tracked_addr = urllib.parse.unquote(tracked_href.removeprefix("ticket.html#t="))
-    tracked_view = ticket_view(tracked_snap, tracked_addr)
-    assert "Ticket not found" not in tracked_view and "No ticket chosen" not in tracked_view
+    tracked_view = _story(tmp_path / "tracked", tracked_snap, _query(tracked_addr))
+    assert f'data-ticket="{tracked_addr}"' in tracked_view
 
 
 def _variant(pack: dict, case: str) -> dict:

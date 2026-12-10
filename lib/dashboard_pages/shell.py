@@ -11,9 +11,7 @@ from lib.pr_title import label
 from lib.dashboard_pages.activity import _ATTENTION, _attention, _attention_key, _health_link, _relay
 from lib.dashboard_pages.cockpit import _needs_max
 from lib.dashboard_pages.common import (  # noqa: F401
-    _PX_BAD, _PX_HEX, _PX_LINK, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN, PX_EFFECTS, PX_FALLBACK, PX_ONESHOTS, PX_SCRIPT,
-    PX_STATE, _chip, _e, _fixed3, _px_progress, _span, _ticket, px_frame, px_job_strip, px_script, px_state,
-    px_strip, px_table, ticket_page_href,
+    PX_ACTIONS, PX_BOT_TINTS, _chip, _e, _span, _ticket, px_job_strip, px_state, px_strip, ticket_page_href,
 )
 from lib.dashboard_pages.counts import _counts
 from lib.dashboard_pages.efficiency import _jobs_lifetime, balance_row, headroom_row, middle_row, top_row

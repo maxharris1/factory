@@ -1,13 +1,8 @@
-"""Dashboard layout: the job, activity, efficiency and evals pages, and the
-Mission Control pages they sit beside.
+"""Dashboard layout: the Mission Control pages and how they are written.
 
-- Job page (job.html): the Tickets board and its table view, and a flow
-  diagram drawn from model/chart.mmd (the statechart's checked-in chart),
-  with the job's path and current state highlighted, its round and its time
-  in that state.
-- Efficiency page (efficiency.html): poll and Linear budget, handoff savings
-  and a one-line definition of scripted share.
-- Evals page (evals.html): the weekly eval table, newest week first.
+- Floor (index.html): slots, the queue and attention items.
+- Inbox, Tickets, Machine and Report: the panels each page owns, and the
+  statechart path a ticket's Story draws.
 - #63 FU-1: a lane counts max(held, running) slots.
 Every page renders its content server-side, so it reads without script.
 """
@@ -23,17 +18,15 @@ import pytest
 
 import lib.dashboard as dashboard
 import lib.dashboard_flow as flow
-from lib.dashboard import collect_snapshot, render_page, render_pages, write_snapshot, write_snapshot_pages
+from lib.dashboard import collect_snapshot, render_pages, write_snapshot, write_snapshot_pages
 from lib.dashboard_pages import report
 from lib.dashboard_pages.common import ticket_address, ticket_page_href
-from lib.dashboard_pages.ticket_detail import ticket_view
 from tests.dashboard_test_support import (
     BAR,
     CHART,
     FLOOR_PAGE,
     MINI,
     ROOT,
-    _chart_source,
     _full_width_selectors,
     _no_script,
     _run_page,
@@ -54,10 +47,6 @@ from tests.test_dashboard import (
 )
 from tests.test_dashboard_story import _query, _story
 
-NAV = (  # nav order (#78, #92, #777)
-    "job.html", "activity.html", "efficiency.html", "health.html",
-)
-PAGES = (*NAV, "evals.html", "settings.html")
 SITE = MC_PAGES
 
 
@@ -88,10 +77,6 @@ def _job_row(snapshot: dict, job: str) -> dict:
     return next(row for row in snapshot["running"] + snapshot["queued"] if row["job"] == job)
 
 
-def _ticket_page(snapshot: dict, job: str) -> str:
-    return ticket_view(snapshot, ticket_address(_job_row(snapshot, job)))
-
-
 def _tile(html: str, snapshot: dict, job: str) -> re.Match | None:
     href = re.escape(ticket_page_href(_job_row(snapshot, job)))
     return re.search(rf'<a class="tile [^"]*" href="{href}" title="[^"]*\(job {re.escape(job)}\)">.*?</a>', html, re.S)
@@ -115,14 +100,6 @@ def test_snapshot_writes_status_json_and_every_page(tmp_path: Path) -> None:
     assert sorted(path.name for path in out.iterdir()) == sorted(
         ("status.json", *dashboard.STATIC_ASSETS, *dashboard.PAGES, "tickets.json", "inbox.json", "evals.json")
     )
-
-
-def test_every_page_links_every_other_page(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    for name in PAGES:
-        nav = _section(render_page(snapshot, name), "nav")
-        for target in NAV:
-            assert f'href="{target}"' in nav, (name, target)
 
 
 def test_static_server_serves_every_page() -> None:
@@ -233,19 +210,6 @@ def test_inbox_badge_counts_and_links_to_inbox(tmp_path: Path) -> None:
         assert '<span class="vh" id="mc-inbox-say">, 2 waiting on you</span>' in nav, name
 
 
-def test_attention_strip_is_absent_when_all_clear(tmp_path: Path) -> None:
-    db, log = seeded(tmp_path)
-    with sqlite3.connect(db) as connection:
-        connection.execute("DELETE FROM ticket_state")
-        connection.execute("UPDATE jobs SET last_activity_at = ?", (NOW - 5,))
-    snapshot = collect_snapshot(db, log, now=NOW)
-    assert snapshot["attention"] == {"count": 0, "items": [], "driver": {"count": 0, "more": 0}}
-    for name in PAGES:
-        html = render_page(snapshot, name)
-        assert '<div class="attn" id="attention-strip" role="region" aria-label="Needs attention" hidden></div>' in html, name
-        assert "attention-count" not in _no_script(html), name
-
-
 # --- #63 FU-1: a lane counts max(held, running) ----------------------------------------
 
 
@@ -327,71 +291,20 @@ def test_job_page_has_the_board_and_the_tickets_table(tmp_path: Path) -> None:
     assert "AUT-7" not in _text(_section(html, "mc-tk-shipped-body"))
 
 
-# --- efficiency page --------------------------------------------------------------------------
+# --- machine and report pages -------------------------------------------------------------
 
 
-def test_efficiency_page_has_savings_and_a_one_line_definition(tmp_path: Path) -> None:
+def test_machine_page_has_plumbing_and_report_page_has_the_scripted_share(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path, last_cycle_at=NOW - 4)
-    html = _no_script(render_page(snapshot, "efficiency.html"))
-    plumbing = _section(_no_script(render_page(snapshot, "machine.html")), "mc-plumb")
+    pages = render_pages(snapshot)
+    plumbing = _section(_no_script(pages["machine.html"]), "mc-plumb")
     assert '<span class="chip ok">' in plumbing and "1,250 req/h" in _text(plumbing)
     assert report.handoffs_view(snapshot).lit == 50
-    report_page = _no_script(render_page(snapshot, "report.html"))
+    report_page = _no_script(pages["report.html"])
     ship = _text(_section(report_page, "mc-rp-ship"))
     assert "50%" in ship and report.TEXT["share_def"] in ship
-    savings = _section(html, "savings")
-    line = re.search(r'<p class="definition" id="share-definition">(.*?)</p>', savings, re.S)
-    assert line, savings
-    definition = _text(line.group(1))
-    assert definition == dashboard.SCRIPTED_SHARE_DEFINITION
-    assert "\n" not in dashboard.SCRIPTED_SHARE_DEFINITION
-    assert definition.lower().startswith("scripted share")
-    assert len(definition) <= 200
     for panel in ("fl-work", "mc-tk-body", "mc-tk-log", "mc-log", "mc-plumb"):
         assert f'id="{panel}"' not in report_page, panel
-
-
-def _main_children(html: str) -> list:
-    children: list = []
-    depth = 0
-    for tag in re.finditer(r"<(/?)(section|div|article|aside)\b([^>]*)>", _section(_no_script(html), "hud")):
-        if tag.group(1):
-            depth -= 1
-            continue
-        depth += 1
-        ident = re.search(r'\bid="([^"]+)"', tag.group(3))
-        row = re.search(r'\bclass="((?:ef|sys)-row)"', tag.group(3))
-        if depth == 1:
-            children.append((row.group(1), []) if row else ident.group(1))
-        elif depth == 2 and ident and isinstance(children[-1], tuple):
-            children[-1][1].append(ident.group(1))
-    return children
-
-
-def test_system_page_draws_devices_accounts_and_routing_after_the_log(tmp_path: Path) -> None:
-    html = render_page(_snapshot(tmp_path), "health.html")
-    assert _main_children(html) == [
-        "broken", "components", "versions", "disk", ("sys-row", ["health", "log"]), "settings",
-        "accounts", "routing", "routing-editor", "rules", "waiters",
-    ]
-    ids = re.findall(r'\bid="([^"]+)"', _no_script(html))
-    assert len(ids) == len(set(ids)), sorted(i for i in ids if ids.count(i) > 1)
-
-
-def test_efficiency_page_puts_headroom_first_then_balance_then_evals_beside_cost(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    page = _no_script(render_page(snapshot, "efficiency.html"))
-    hud = _section(page, "hud")
-    evals = _section(page, "evals")
-    assert evals == _section(render_page(snapshot, "evals.html"), "evals")
-    wrapper = '<div style="display:grid;flex:3 1 560px;min-width:0">'
-    top = f'<div class="ef-row">{wrapper}{evals}</div>{_section(page, "tokens")}</div>'
-    assert top in hud
-    assert re.findall(r"<[^>]*\bstyle=[^>]*>", top) == [wrapper]
-    assert _main_children(page) == [
-        ("ef-row", ["headroom"]), ("ef-row", ["balance"]), ("ef-row", ["tokens"]),
-        ("ef-row", ["rounds", "savings"]), "jobs-lifetime",
-    ]
 
 
 # --- the statechart and the job path ------------------------------------------------------
@@ -433,104 +346,6 @@ def test_missing_or_broken_chart_degrades(tmp_path: Path) -> None:
     assert snapshot["statechart"] is None
     tickets = _no_script(render_pages(snapshot)["tickets.html"])
     assert _text(_section(tickets, "mc-tk-body")) == "statechart unavailable"
-
-
-def _layout_of(chart_path: Path) -> tuple[set[str], set[tuple[str, str]]]:
-    layout = flow.flowmap_layout(flow.load_chart(chart_path))
-    return {n["name"] for n in layout["nodes"]}, {tuple(key.split(">")) for key in layout["edges"]}
-
-
-def test_job_page_diagram_is_the_real_statechart(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    assert snapshot["statechart"]["source"] == "chart.mmd"
-    states, transitions = _chart_source(CHART)
-    assert _layout_of(CHART) == (states, transitions)
-    assert len(states) == 23  # section 4.1, with awaiting-ok (#86), merge-queue and updating (#130), handed-off-externally (#749)
-    assert "Full state chart <span class=\"count\">· 23 states," in _ticket_page(snapshot, "h-review")
-
-
-def test_changing_the_fixture_statechart_changes_the_diagram(tmp_path: Path) -> None:
-    nodes, edges = _layout_of(MINI)
-    assert nodes == {"intake", "building", "review", "fixing", "handed-off"}
-    assert ("review", "handed-off") in edges
-    assert ("fixing", "waiting-max") not in edges
-
-    changed = tmp_path / "changed.mmd"
-    text = MINI.read_text(encoding="utf-8")
-    text = text.replace("  s4: handed-off\n", "  s4: handed-off\n  s5: waiting-max\n")
-    text = text.replace("  s2 --> s4: ship = handoff\n", "  s3 --> s5: a product question\n")
-    changed.write_text(text, encoding="utf-8")
-    nodes, edges = _layout_of(changed)
-    assert nodes == {"intake", "building", "review", "fixing", "handed-off", "waiting-max"}
-    assert ("review", "handed-off") not in edges
-    assert "· 6 states," in _ticket_page(_snapshot(tmp_path / "b", chart_path=changed), "h-review")
-
-
-def _flowmap_names(script: str) -> set[str]:
-    layout = json.loads(re.search(r"var FLOWMAP = (.*);", script).group(1))
-    return {node["name"] for node in layout["nodes"]}
-
-
-def test_the_flowmap_draws_the_snapshots_chart(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path / "mini", chart_path=MINI)
-    expected = {state["name"] for state in snapshot["statechart"]["states"]}
-    assert len(expected) == 5
-    assert _flowmap_names(dashboard.render_static_assets(snapshot)["app.js"]) == expected
-    default = _snapshot(tmp_path / "default")
-    assert len(_flowmap_names(dashboard.render_static_assets(default)["app.js"])) == 23
-    broken = dict(snapshot, statechart=None)
-    assert "var FLOWMAP = null;" in dashboard.render_static_assets(broken)["app.js"]
-
-
-def _wide_chart(path: Path, working: int, stops: int) -> Path:
-    names = [f"step-{i}" for i in range(working)] + [f"halt-{i}" for i in range(stops)]
-    lines = ["stateDiagram-v2", '  state "Legend" as legend {', "    lg0: Build", "    lg1: Stop", "  }",
-             "  class lg0 orange", "  class lg1 red"]
-    lines += [f"  s{i}: {name}" for i, name in enumerate(names)]
-    lines.append("  [*] --> s0")
-    lines += [f"  s{i} --> s{i + 1}: next" for i in range(working - 1)]
-    lines += [f"  s{working - 1} --> s{working + i}: halt" for i in range(stops)]
-    lines += [f"  class s{i} {'orange' if i < working else 'red'}" for i in range(len(names))]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return path
-
-
-def _assert_drawable(layout: dict, names: set[str]) -> None:
-    nodes = layout["nodes"]
-    assert {node["name"] for node in nodes} == names
-    w, h, nw, nh = layout["grid"]["w"], layout["grid"]["h"], layout["node"]["w"], layout["node"]["h"]
-    for node in nodes:
-        assert 0 <= node["x"] and node["x"] + nw <= w and 0 <= node["y"] and node["y"] + nh <= h, node
-        if node["stop"]:
-            assert node["y"] > layout["rail"]["y"], node
-    spots = [(node["x"], node["y"]) for node in nodes]
-    assert len(set(spots)) == len(spots)
-    for key in layout["edges"]:
-        for x, y in layout["routes"][key]:
-            assert 0 <= x < w and 0 <= y < h, (key, x, y)
-
-
-@pytest.mark.parametrize("working,stops", [(1, 7), (2, 13), (30, 9)])
-def test_the_flowmap_places_every_state_of_a_chart_that_overflows_its_rail(
-    tmp_path: Path, working: int, stops: int,
-) -> None:
-    chart_path = _wide_chart(tmp_path / "wide.mmd", working, stops)
-    snapshot = _snapshot(tmp_path / "db", chart_path=chart_path)
-    names = {state["name"] for state in snapshot["statechart"]["states"]}
-    assert len(names) == working + stops
-    pages = render_pages(snapshot)
-    assert sorted(pages) == sorted(dashboard.PAGES)
-    script = dashboard.render_static_assets(snapshot)["app.js"]
-    layout = json.loads(re.search(r"var FLOWMAP = (.*);", script).group(1))
-    _assert_drawable(layout, names)
-    assert layout["grid"]["h"] > 104
-
-
-def test_the_default_chart_keeps_its_one_row_rail() -> None:
-    layout = flow.flowmap_layout(flow.load_chart(CHART))
-    assert layout["grid"] == {"w": 250, "h": 104, "cell": 4}
-    assert layout["stop_label"]["y"] == 378
-    _assert_drawable(layout, {state["name"] for state in flow.load_chart(CHART)["states"]})
 
 
 def test_job_path_follows_its_history_through_the_chart() -> None:
@@ -703,7 +518,6 @@ def test_no_secret_reaches_any_page(tmp_path: Path) -> None:
     assert str(ROOT) not in text  # no local paths either
 
 
-
 def test_no_device_checkout_path_reaches_any_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db, log = seeded(tmp_path)
     box = dashboard.component_health.DeviceSync("box", "", "/srv/factory", "a" * 40, "a" * 40,
@@ -726,7 +540,6 @@ def test_the_harness_takes_an_action_list_past_the_linux_argument_cap(tmp_path: 
     assert out["steps"] == []
 
 
-JOB = BAR + ["hud", "ticket-filter", "pipeline", "shipped", "tickets", "flow-template"]
 MC_FLOOR_IDS = BAR + ["hud", "fl-line", "fl-work", "fl-headroom", "fl-tape", "mc-inbox-n", "mc-inbox-say",
                       "mc-tab-machine"]
 MC_TICKETS_IDS = BAR + ["hud", "mc-tk-search", "mc-tk-projects", "mc-tk-states", "mc-tk-open", "mc-tk-count",

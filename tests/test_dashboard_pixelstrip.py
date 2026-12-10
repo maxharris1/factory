@@ -20,7 +20,7 @@ import pytest
 
 import lib.dashboard_page as page
 from lib.dashboard_pages import (
-    accounts, backlog, ci, common, floor, inbox, machine, mc_shell, qa_evidence, report, session_drawer, shell, story,
+    accounts, backlog, ci, common, floor, inbox, machine, mc_shell, qa_evidence, report, session_drawer, story,
     tickets2,
 )
 from lib.dashboard import collect_snapshot
@@ -643,21 +643,15 @@ def test_every_page_shows_only_the_shell_strips(tmp_path: Path) -> None:
         shell = ["caret", "band"]
         assert keys[: len(shell)] == shell, name
         own = keys[len(shell):]
-        board = [key for key in own if key.startswith(("phase-", "job-", "ticket-"))]
-        rows = [key for key in own if key.startswith("attention-")]
-        relay = [key for key in own if key.startswith("relay-now-")]
         line = [f"line-{stage}" for stage in ("backlog", "queue", "plan", "build", "ci", "review", "ship", "shipped")]
         gates = [key for key in own if key.startswith(("legend-", "gate-"))]
         work = [key for key in own if key.startswith(("meter-", "job-", "slot-", "ci-"))]
         cards = [key for key in own if key.startswith(("mc-tk-", "job-"))]
-        assert own == {"job.html": board, "activity.html": rows + relay, FLOOR_PAGE: line + work,
-                       "backlog.html": gates, "tickets.html": cards}.get(name, []), name
+        assert own == {FLOOR_PAGE: line + work, "backlog.html": gates, "tickets.html": cards}.get(name, []), name
         if name == "tickets.html":
             assert len(cards) == html.count('class="mc-tk-item"') > 0, cards
         if name == FLOOR_PAGE:
             assert work[0] == "meter-box" and any(key.startswith("job-") for key in work), work
-        assert len(relay) == (html.count('class="rl-now ') - html.count('class="rl-now queued ') if name == "activity.html" else 0), name
-        assert len(rows) == (html.count('class="at-row"') if name == "activity.html" else 0), name
         assert 'class="px-held"' not in html, name
 
 
@@ -729,7 +723,7 @@ def _imported_from(tree: ast.Module, module: str) -> set[str]:
     }
 
 
-def test_common_owns_the_pixelstrip_tables_and_shell_and_page_reexport_them() -> None:
+def test_common_owns_the_pixelstrip_tables_and_page_reexports_them() -> None:
     common_tree = _module_tree(common)
     assert set(_COMMON_PX_SYMBOLS) <= _defined(common_tree)
     for name in _COMMON_PX_SYMBOLS:
@@ -737,16 +731,10 @@ def test_common_owns_the_pixelstrip_tables_and_shell_and_page_reexport_them() ->
         if callable(value):
             assert value.__module__ == "lib.dashboard_pages.common", name
     assert {"Decimal", "ROUND_HALF_UP"} <= _imported_from(common_tree, "decimal")
-    shell_tree = _module_tree(shell)
-    assert not set(_COMMON_PX_SYMBOLS) & _defined(shell_tree)
-    assert not _imported_from(shell_tree, "decimal")
-    plain_imports = {alias.name for node in shell_tree.body if isinstance(node, ast.Import) for alias in node.names}
-    assert not {"json", "re", "decimal"} & plain_imports
     page_tree = _module_tree(page)
     assert set(_COMMON_PX_SYMBOLS) <= _imported_from(page_tree, "lib.dashboard_pages.common")
     assert not set(_COMMON_PX_SYMBOLS) & _imported_from(page_tree, "lib.dashboard_pages.shell")
     for name in _COMMON_PX_SYMBOLS:
-        assert getattr(shell, name) is getattr(common, name), name
         assert getattr(page, name) is getattr(common, name), name
 
 

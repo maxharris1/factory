@@ -16,8 +16,7 @@ import yaml
 from lib import account_doctor, heal, health, lane_limit, machines_yml, role_router, routing_settings, settings_apply, usage_readings
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
 from lib.dashboard_page import render_page
-from lib.dashboard_pages import accounts, system
-from lib.dashboard_pages.shell import LIVE_PAGES
+from lib.dashboard_pages import accounts
 from lib.dashboard_static import read_asset
 from lib.dispatch.helpers import _router_picks
 from tests import dashboard_test_support as live_editor
@@ -1198,8 +1197,6 @@ def test_positive_sub_percent_tracked_default_share_never_reads_as_zero_fallback
         assert "fallback only" not in surface
 
 
-
-
 @needs_node
 def test_a_poll_redraws_routing_between_distinct_snapshots(tmp_path: Path, base: dict) -> None:
     before = _routing_snapshot(base, budget="low", ceiling="medium", mix={"version": 1, "saved_at": 1765000200})
@@ -1284,7 +1281,7 @@ def test_projects_read_as_the_live_rules_panel(base: dict) -> None:
     rules = _section(_page(_with(base, projects=PROJECTS)), "rules")
     lines = re.findall(r'<li><span class="ticket">([^<]*)</span><span class="what">([^<]*)</span>'
                        r'<span class="sys-proj">([^<]*)</span></li>', rules)
-    assert lines == [(p["repo"], p["tracker"], system._project_line(p)) for p in PROJECTS]
+    assert lines == [(p["repo"], p["tracker"], accounts._project_line(p)) for p in PROJECTS]
     assert [line[2] for line in lines] == [
         "ship mode handoff (approver max) · round cap 2 low, 3 high",
         "ship mode and round cap: unknown (factory.md unreadable)",
@@ -1343,27 +1340,6 @@ def test_a_poll_redraws_projects(tmp_path: Path, base: dict) -> None:
     assert out["rules"] == _inner(accounts.main(after), "rules")
     assert "north/app" in out["rules"]
     assert _text(out["mc-accounts"]).startswith("Accounts2 accounts")
-
-
-@needs_node
-@pytest.mark.parametrize("page", ["health", "settings"])
-def test_the_accounts_renderer_leaves_live_panels_alone(tmp_path: Path, base: dict, page: str) -> None:
-    snapshot = _with(base, projects=PROJECTS)
-    ids = ["accounts", "routing", "rules"] if page == "health" else ["accounts"]
-    out = _script(tmp_path, snapshot, page, ids)
-    assert out["accounts"] == _inner(render_page(snapshot, f"{page}.html"), "accounts")
-    if page == "health":
-        assert out["routing"] == _inner(render_page(snapshot, "health.html"), "routing")
-        assert "mc-a-" not in out["routing"]
-        assert re.search(r'<span class="count">read-only</span>', out["rules"])
-        assert "self-heal" not in out["rules"] and "mc-a-" not in out["rules"]
-
-
-def test_live_pages_carry_no_accounts_markup(base: dict) -> None:
-    snapshot = _with(base, projects=PROJECTS)
-    for name in LIVE_PAGES:
-        page = render_page(snapshot, name)
-        assert "mc-a-" not in page and "mc-accounts" not in page, name
 
 
 def test_accounts_loads_no_external_asset(base: dict) -> None:
@@ -5741,7 +5717,6 @@ def _signin_posts(out):
 
 def _signin_row(html, device):
     return html.split(f'data-signin="{device}"', 1)[1].split('data-signin="', 1)[0]
-
 
 
 @needs_node
