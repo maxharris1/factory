@@ -10,7 +10,7 @@ import pytest
 
 from lib import telemetry
 from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collect_snapshot, render_page
-from lib.dashboard_pages import common
+from lib.dashboard_pages import common, lanes
 from lib.orch_yml import OrchConfig, QaWorkerConfig
 from tests import dashboard_test_support as layout
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
@@ -290,6 +290,35 @@ def test_the_script_draws_the_qa_lines_like_the_server(tmp_path: Path, snapshot:
     ) in out["html"]["pipeline"]
     malformed = _malformed(snapshot)
     assert _script(tmp_path / "malformed", malformed)["html"]["pipeline"] == _server(malformed)["pipeline"]
+
+
+def test_ac3_the_lanes_page_shows_open_lanes_against_the_cap_and_queued_qa_jobs(snapshot: dict) -> None:
+    lane = lanes._qa_lane(snapshot)
+    items = re.findall(r"<li>(.*?)</li>", lane)
+    text = [re.sub(r"<[^>]+>", " ", item).split() for item in items]
+    assert text == [
+        ["claude-cloud", "2", "/", "2", "lanes", "at", "cap"],
+        ["cursor-cloud", "0", "/", "2", "lanes"],
+        ["local-docker", "0", "/", "2", "lanes"],
+        ["maxharris1/cleffy", "2", "waiting"],
+        [REPO, "1", "waiting"],
+    ]
+    assert '<div class="sub">3 waiting</div>' in lane
+
+
+def test_ac3_without_a_cap_the_lane_shows_a_question_mark(snapshot: dict) -> None:
+    capless = {**snapshot, "qa": {**snapshot["qa"], "cap": None}}
+    lane = lanes._qa_lane(capless)
+    assert "2 / ? lanes" in lane and "at cap" not in lane
+
+
+def test_ac3_the_qa_lane_is_left_out_when_nothing_is_open_or_queued(snapshot: dict) -> None:
+    idle_runners = [{"runner": "claude-cloud", "open": 0}, {"runner": "cursor-cloud", "open": 0}]
+    quiet = {**snapshot, "qa": {**snapshot["qa"], "queued": [], "runners": idle_runners}}
+    assert lanes._qa_lane(quiet) == ""
+    queued_only = {**snapshot, "qa": {**snapshot["qa"], "runners": idle_runners}}
+    lane = lanes._qa_lane(queued_only)
+    assert 'data-device="qa"' in lane and '<div class="sub">3 waiting</div>' in lane
 
 
 def _one_ticket(tmp_path: Path, build) -> dict:

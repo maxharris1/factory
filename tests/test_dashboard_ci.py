@@ -13,7 +13,7 @@ import pytest
 from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, tickets_json, write_snapshot
 from lib.dashboard_pages import ci as ci_page
-from lib.dashboard_pages import floor, slots
+from lib.dashboard_pages import floor, lanes, slots
 from lib.dashboard_pages.ci import ci_lane_html, ci_popup
 from lib.dashboard_pages.ticket_detail import ticket_view
 from tests.test_dashboard import NOW, add_job, add_ticket, seeded
@@ -636,6 +636,9 @@ def test_a_queued_update_names_its_stale_ci_in_the_queue_lane(tmp_path: Path) ->
     (row,) = [r for r in snapshot["queued"] if r["job"] == "j-upd-16"]
     assert row["ci_cause"] == STALE_CAUSE
     assert all("ci_cause" not in r for r in snapshot["queued"] if r["job"] != "j-upd-16")
+    queue = lanes._queue_lane(snapshot)
+    assert STALE_CAUSE in queue
+    assert queue.index(STALE_CAUSE) > queue.index(f"{REPO.split('/')[1]}#16")
 
 
 @needs_node
