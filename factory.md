@@ -27,7 +27,7 @@ skills: []
 shared_paths: [README.md]
 feeder:
   max_holders_per_path: 2
-  exclusive_paths: [model/, lib/dispatch/qa.py, lib/brief/review.py, lib/dashboard_pages/shell.py, lib/dashboard_page.py]
+  exclusive_paths: [model/, lib/dispatch/qa.py, lib/brief/review.py, lib/dashboard_pages/mc_shell.py, lib/dashboard_page.py]
   required_checks: ["test (*)"]
 qa:
   enabled: true

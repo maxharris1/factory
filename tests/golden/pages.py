@@ -95,7 +95,7 @@ def split(html: str) -> dict[str, str]:
 
 def substitutions(chart: dict | None) -> dict[str, str]:
     return {
-        "__LANES__": page.lanes_script("__LANES__"),
+        "__LANES__": page.lanes.lanes_script("__LANES__"),
         "__TELEMETRY__": page.TELEMETRY_SCRIPT,
         "__PIXELSTRIP__": page.px_script(),
         "__SHELL__": json.dumps(page.shell_table(), separators=(",", ":")),

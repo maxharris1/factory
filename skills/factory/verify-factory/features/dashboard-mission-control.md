@@ -59,7 +59,6 @@ Preconditions:
 - `lib/dashboard_pages/session_drawer.py`
 - `lib/dashboard_pages/machine.py`
 - `lib/dashboard_pages/mc_shell.py`
-- `lib/dashboard_pages/shell.py`
 - `lib/dashboard_static/js/floor.js`
 - `lib/dashboard_static/js/session_drawer.js`
 - `lib/dashboard_static/js/inbox.js`

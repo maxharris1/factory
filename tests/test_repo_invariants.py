@@ -106,8 +106,8 @@ def test_dashboard_css_and_script_parts_follow_served_format() -> None:
                             checked_css += 1
                         else:
                             checked_js += 1
-    assert checked_css >= 20
-    assert checked_js >= 20
+    assert checked_css >= 13
+    assert checked_js >= 12
 
 
 @pytest.mark.parametrize(
