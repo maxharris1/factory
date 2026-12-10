@@ -1015,6 +1015,7 @@ class _PriorReplay(NamedTuple):
     last_token: bytes
     current_ends_newline: bool
     redacted: dict[int, dict[str, Any]]
+    open_call_ids: dict[int, str]
 
 
 class _PriorRow(NamedTuple):
@@ -1052,13 +1053,7 @@ def _parse_prior_row(row: Sequence[Any]) -> _PriorRow | None:
     )
 
 
-def _extract_prior_redacted(raw: bytes) -> tuple[str, dict[str, Any]] | None:
-    try:
-        parsed = json.loads(raw)
-    except (ValueError, RecursionError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
+def _extract_prior_redacted(parsed: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
     kind = parsed.get("kind")
     if kind == "plan":
         plan = parsed.get("plan")
@@ -1083,13 +1078,16 @@ def _extract_prior_redacted(raw: bytes) -> tuple[str, dict[str, Any]] | None:
     if kind in ("tool_start", "tool_end", "error"):
         title = parsed.get("title")
         output_preview = parsed.get("output_preview")
+        call_id = parsed.get("call_id")
         has_title = isinstance(title, str) and HIDDEN in title
         has_output = isinstance(output_preview, str) and HIDDEN in output_preview
-        if has_title or has_output:
+        has_call_id = isinstance(call_id, str) and HIDDEN in call_id
+        if has_title or has_output or has_call_id:
             return "other", {
                 "kind": kind,
                 "title": title if isinstance(title, str) else None,
                 "output_preview": output_preview if isinstance(output_preview, str) else None,
+                "call_id": call_id if isinstance(call_id, str) else None,
             }
         return None
     if kind == "assistant":
@@ -1113,7 +1111,7 @@ class _WriteSnapshot(NamedTuple):
     model: str | None
 
 
-def _parse_replay_record(raw: bytes) -> tuple[int, bytes] | None:
+def _parse_replay_dict(raw: bytes) -> tuple[int, bytes, dict[str, Any]] | None:
     try:
         parsed = json.loads(raw)
     except (ValueError, RecursionError):
@@ -1127,7 +1125,12 @@ def _parse_replay_record(raw: bytes) -> tuple[int, bytes] | None:
     kind_str = kind if isinstance(kind, str) else ""
     status = parsed.get("status") if kind_str in ("tool_start", "tool_end", "error") else ""
     status_str = status if isinstance(status, str) else ""
-    return seq, f"{seq}\0{kind_str}\0{status_str}\n".encode("utf-8", errors="replace")
+    return seq, f"{seq}\0{kind_str}\0{status_str}\n".encode("utf-8", errors="replace"), parsed
+
+
+def _parse_replay_record(raw: bytes) -> tuple[int, bytes] | None:
+    parsed = _parse_replay_dict(raw)
+    return None if parsed is None else (parsed[0], parsed[1])
 
 
 def _prior_replay_nonempty(rotated: Path, size: int) -> bool:
@@ -1169,10 +1172,10 @@ def _scan_fd_into(fd: int, state: dict[str, Any], *, cancel: threading.Event | N
 
 
 def _record_prior_line(line: bytes, state: dict[str, Any]) -> None:
-    parsed = _parse_replay_record(line)
-    if parsed is None:
+    parsed_info = _parse_replay_dict(line)
+    if parsed_info is None:
         return
-    seq, token = parsed
+    seq, token, parsed = parsed_info
     if state["records"] == 0:
         state["first_seq"] = seq
     elif seq != state["last_seq"] + 1:
@@ -1181,8 +1184,19 @@ def _record_prior_line(line: bytes, state: dict[str, Any]) -> None:
     state["last_token"] = token
     state["records"] += 1
     state["hash"].update(token)
+    kind = parsed.get("kind")
+    call_id = parsed.get("call_id")
+    if isinstance(call_id, str) and call_id:
+        if kind == "tool_start":
+            state["open_calls"].setdefault(call_id, deque()).append(seq)
+        elif kind == "tool_end":
+            seqs = state["open_calls"].get(call_id)
+            if seqs:
+                seqs.popleft()
+                if not seqs:
+                    del state["open_calls"][call_id]
     if _HIDDEN_BYTES in line:
-        extracted = _extract_prior_redacted(line)
+        extracted = _extract_prior_redacted(parsed)
         if extracted is not None:
             bucket, record = extracted
             if bucket == "live":
@@ -1213,6 +1227,7 @@ def _scan_prior_replay(
         "ends_newline": True,
         "redacted_other": {},
         "redacted_live": {},
+        "open_calls": {},
     }
     try:
         rot_fd = os.open(rotated, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -1241,6 +1256,7 @@ def _scan_prior_replay(
         last_token=state["last_token"],
         current_ends_newline=state["ends_newline"],
         redacted={**state["redacted_other"], **state["redacted_live"]},
+        open_call_ids={seq: cid for cid, seqs in state["open_calls"].items() for seq in seqs},
     )
 
 
@@ -1358,18 +1374,21 @@ class EventLog:
             self._match_next_seq = prior.first_seq
         return True
 
-    def load_prior_redacted(self) -> dict[int, dict[str, Any]]:
+    def load_prior_state(self) -> tuple[dict[int, dict[str, Any]], dict[int, str]]:
         if not self._pending_reset or self._fd < 0:
-            return {}
+            return {}, {}
         try:
             if not self._ensure_prior_scanned():
-                return {}
+                return {}, {}
         except OSError as exc:
             self._fail(exc)
-            return {}
-        if self._prior is None or not self._prior.redacted:
-            return {}
-        return dict(self._prior.redacted)
+            return {}, {}
+        if self._prior is None:
+            return {}, {}
+        return dict(self._prior.redacted), dict(self._prior.open_call_ids)
+
+    def load_prior_redacted(self) -> dict[int, dict[str, Any]]:
+        return self.load_prior_state()[0]
 
     def _stage_and_check_caught_up(self, data: bytes) -> str:
         self._staged_count += 1
@@ -1492,18 +1511,18 @@ class Replay:
         self._closed = False
         self._on_emit: Callable[[int, str, str], None] | None = None
 
-    def load_prior_redacted(self) -> dict[int, dict[str, Any]]:
+    def load_prior_state(self) -> tuple[dict[int, dict[str, Any]], dict[int, str]]:
         if not self.log.available or not self.log.pending_reset:
-            return {}
+            return {}, {}
         if not self._defer_io:
-            return self.log.load_prior_redacted()
-        result: dict[int, dict[str, Any]] = {}
+            return self.log.load_prior_state()
+        result: tuple[dict[int, dict[str, Any]], dict[int, str]] = ({}, {})
         with self._io_lock:
             try:
                 with self._outbox_lock:
                     closed = self._closed
                 if not closed:
-                    result = self.log.load_prior_redacted()
+                    result = self.log.load_prior_state()
             finally:
                 with self._outbox_lock:
                     should_close = self._closed
@@ -1515,6 +1534,9 @@ class Replay:
             finally:
                 self._io_lock.release()
         return result
+
+    def load_prior_redacted(self) -> dict[int, dict[str, Any]]:
+        return self.load_prior_state()[0]
 
     def preview(self, value: str) -> str:
         text = self.scrub(value, SCRUB_LIMIT)
@@ -3316,6 +3338,17 @@ class _OpenCall(NamedTuple):
     command: str | None
     identity: bytes
     replay_call_id: str = ""
+    raw_call_id: str = ""
+    replay_call_seq: int = 0
+    replay_call_id_pinned: bool = False
+
+
+def _normalize_raw_call_id(raw_call_id: object) -> str:
+    if isinstance(raw_call_id, str):
+        return raw_call_id
+    if isinstance(raw_call_id, int) and not isinstance(raw_call_id, bool):
+        return str(raw_call_id)
+    return ""
 
 
 def _call_identity(operation: object, operands: object) -> bytes:
@@ -3380,6 +3413,8 @@ class Summary:
         self._peak_tokens_out = 0
         self._prior_replay: dict[int, dict[str, Any]] = {}
         self._prior_replay_max_seq = 0
+        self._prior_open_calls: dict[int, str] = {}
+        self._prior_open_calls_max_seq = 0
         self._prior_row: _PriorRow | None = None
         self._raw_tool_labels: dict[str, str] = {}
 
@@ -3387,9 +3422,12 @@ class Summary:
         self,
         prior_replay: dict[int, dict[str, Any]],
         prior_row: _PriorRow | None,
+        prior_open_calls: dict[int, str] | None = None,
     ) -> None:
         self._prior_replay = dict(prior_replay)
         self._prior_replay_max_seq = max(self._prior_replay, default=0)
+        self._prior_open_calls = dict(prior_open_calls) if prior_open_calls else {}
+        self._prior_open_calls_max_seq = max(self._prior_open_calls, default=0)
         self._prior_row = prior_row
         if self.replay is not None:
             self.replay._on_emit = self._align_prior_assistant if self._prior_replay else None
@@ -3403,6 +3441,8 @@ class Summary:
     def _prune_prior_replay(self, seq: int) -> None:
         if self._prior_replay and seq >= self._prior_replay_max_seq:
             self._prior_replay.clear()
+        if self._prior_open_calls and seq >= self._prior_open_calls_max_seq:
+            self._prior_open_calls.clear()
         self._maybe_finish_prior_redaction()
 
     def _refresh_replay_live(self, live: Mapping[str, Any], *, skip: Collection[str] = ()) -> None:
@@ -3446,6 +3486,44 @@ class Summary:
             scrubbed = self.scrub(act_text, ACTIVITY_LIMIT)
             if scrubbed != act_text and HIDDEN in scrubbed:
                 self._activity = (act_step, scrubbed)
+        if not getattr(self.scrub, "blind", False):
+            for open_key, entry in list(self._open.items()):
+                if entry.replay_call_id_pinned or not entry.raw_call_id:
+                    continue
+                cleaned = cut_host_paths(self.scrub(entry.raw_call_id, LABEL_LIMIT))
+                if cleaned == entry.replay_call_id or (
+                    entry.replay_call_seq > 0 and entry.replay_call_id == f"{cleaned}-{entry.replay_call_seq}"
+                ):
+                    continue
+                fallback = f"call-{entry.replay_call_seq}" if entry.replay_call_seq > 0 else "call-1"
+                candidate = fallback if not cleaned or _REDACTED_ONLY.fullmatch(cleaned) else cleaned
+                other_active = {
+                    other.replay_call_id
+                    for other_key, other in self._open.items()
+                    if other_key != open_key and other.replay_call_id
+                }
+                if candidate in other_active:
+                    if candidate != fallback:
+                        candidate = f"{candidate}-{entry.replay_call_seq}"
+                    while candidate in other_active:
+                        self._replay_call_seq += 1
+                        candidate = f"call-{self._replay_call_seq}"
+                self._open[open_key] = entry._replace(replay_call_id=candidate)
+
+    def _learn_prior_call_id(self, raw_call_id: str, prior_call_id: str, call_seq: int) -> bool:
+        if not raw_call_id or HIDDEN not in prior_call_id:
+            return False
+        learn = getattr(self.scrub, "learn_prior_redaction", None)
+        if not callable(learn):
+            return False
+        if learn(raw_call_id, prior_call_id, limit=LABEL_LIMIT, cut_paths=True, store_override=False):
+            return True
+        suffix = f"-{call_seq}"
+        if call_seq > 0 and prior_call_id.endswith(suffix) and not raw_call_id.endswith(suffix):
+            stripped = prior_call_id[: -len(suffix)]
+            if HIDDEN in stripped:
+                return bool(learn(raw_call_id, stripped, limit=LABEL_LIMIT, cut_paths=True, store_override=False))
+        return False
 
     def _align_prior_assistant(self, seq: int, kind: str, raw_text: str) -> None:
         prior_rec = self._prior_replay.pop(seq, None)
@@ -3462,18 +3540,40 @@ class Summary:
                     self._rescrub_accumulated()
         self._prune_prior_replay(seq)
 
-    def _align_prior_step_record(self, seq: int, expected_kind: str, label: str) -> None:
+    def _align_prior_step_record(
+        self,
+        seq: int,
+        expected_kind: str,
+        label: str,
+        *,
+        raw_call_id: str = "",
+        call_seq: int = 0,
+    ) -> None:
         prior_rec = self._prior_replay.pop(seq, None)
         if prior_rec is not None and prior_rec.get("kind") == expected_kind:
-            prior_title = prior_rec.get("title")
             learn = getattr(self.scrub, "learn_prior_redaction", None)
-            if callable(learn) and isinstance(prior_title, str) and HIDDEN in prior_title:
-                raw_label = self._raw_tool_labels.get(label, label)
-                if learn(raw_label, prior_title, limit=LABEL_LIMIT, cut_paths=False):
+            if callable(learn):
+                learned = False
+                prior_title = prior_rec.get("title")
+                if isinstance(prior_title, str) and HIDDEN in prior_title:
+                    raw_label = self._raw_tool_labels.get(label, label)
+                    learned |= bool(learn(raw_label, prior_title, limit=LABEL_LIMIT, cut_paths=False))
+                prior_call_id = prior_rec.get("call_id")
+                if expected_kind == "tool_start" and isinstance(prior_call_id, str) and HIDDEN in prior_call_id:
+                    learned |= self._learn_prior_call_id(raw_call_id, prior_call_id, call_seq)
+                if learned:
                     self._rescrub_accumulated()
         self._prune_prior_replay(seq)
 
-    def _align_prior_finished_record(self, seq: int, label: str, output: str) -> None:
+    def _align_prior_finished_record(
+        self,
+        seq: int,
+        label: str,
+        output: str,
+        *,
+        raw_call_id: str = "",
+        call_seq: int = 0,
+    ) -> None:
         prior_rec = self._prior_replay.pop(seq, None)
         if prior_rec is not None and prior_rec.get("kind") == "tool_end":
             learn = getattr(self.scrub, "learn_prior_redaction", None)
@@ -3492,6 +3592,9 @@ class Summary:
                     learned |= bool(
                         learn(output, prior_output, limit=SCRUB_LIMIT, cut_paths=False, store_override=False)
                     )
+                prior_call_id = prior_rec.get("call_id")
+                if isinstance(prior_call_id, str) and HIDDEN in prior_call_id:
+                    learned |= self._learn_prior_call_id(raw_call_id, prior_call_id, call_seq)
                 if learned:
                     self._rescrub_accumulated()
         self._prune_prior_replay(seq)
@@ -3699,25 +3802,37 @@ class Summary:
         self.tool_calls[key] += 1
         return key
 
-    def _replay_call_id(self, raw_call_id: object) -> str:
+    def _allocate_replay_call_id(self, raw_call_id: object) -> tuple[str, str, int, bool]:
         self._replay_call_seq += 1
         seq = self._replay_call_seq
+        raw = _normalize_raw_call_id(raw_call_id)
+        prior_id: str | None = None
+        if self.replay is not None and self.replay.log.available:
+            next_seq = self.replay.seq + 1
+            if self._prior_open_calls:
+                prior_id = self._prior_open_calls.pop(next_seq, None)
+                if next_seq >= self._prior_open_calls_max_seq:
+                    self._prior_open_calls.clear()
+            if prior_id is None and self._prior_replay:
+                prior_rec = self._prior_replay.get(next_seq)
+                if prior_rec is not None and prior_rec.get("kind") == "tool_start":
+                    cid = prior_rec.get("call_id")
+                    if isinstance(cid, str) and cid:
+                        prior_id = cid
+        if prior_id is not None:
+            return prior_id, raw, seq, True
         fallback = f"call-{seq}"
-        if getattr(self.scrub, "blind", False):
+        opaque = False
+        if getattr(self.scrub, "blind", False) or not raw.strip():
             candidate = fallback
+            opaque = True
         else:
-            raw = (
-                raw_call_id
-                if isinstance(raw_call_id, str)
-                else str(raw_call_id)
-                if isinstance(raw_call_id, int) and not isinstance(raw_call_id, bool)
-                else ""
-            )
-            if not raw.strip():
+            cleaned = cut_host_paths(self.scrub(raw, LABEL_LIMIT))
+            if not cleaned or _REDACTED_ONLY.fullmatch(cleaned):
                 candidate = fallback
+                opaque = True
             else:
-                cleaned = cut_host_paths(self.scrub(raw, LABEL_LIMIT))
-                candidate = fallback if not cleaned or _REDACTED_ONLY.fullmatch(cleaned) else cleaned
+                candidate = cleaned
         active = {entry.replay_call_id for entry in self._open.values() if entry.replay_call_id}
         if candidate in active:
             if candidate != fallback:
@@ -3725,9 +3840,20 @@ class Summary:
             while candidate in active:
                 self._replay_call_seq += 1
                 candidate = f"call-{self._replay_call_seq}"
-        return candidate
+                opaque = True
+        return candidate, raw, seq, opaque
 
-    def _step(self, now: float, kind: str, label: str, status: str, *, call_id: str | None = None) -> dict:
+    def _step(
+        self,
+        now: float,
+        kind: str,
+        label: str,
+        status: str,
+        *,
+        call_id: str | None = None,
+        raw_call_id: str = "",
+        call_seq: int = 0,
+    ) -> dict:
         """A step is its kind, status and a fixed label: never text from its arguments."""
         step = {"at": now, "kind": kind, "status": status, "label": label}
         self.steps.append(step)
@@ -3738,7 +3864,9 @@ class Summary:
                 fields["call_id"] = call_id
             seq = self.replay.emit(now, replay_kind, **fields)
             if seq is not None and self._prior_replay:
-                self._align_prior_step_record(seq, replay_kind, label)
+                self._align_prior_step_record(
+                    seq, replay_kind, label, raw_call_id=raw_call_id, call_seq=call_seq
+                )
         return step
 
     def _record_activity(self, step: dict, verb: str, path: object = None) -> None:
@@ -3771,7 +3899,7 @@ class Summary:
         entry = self._open.pop(call_id, None)
         if entry is None:
             return
-        step, command, identity, replay_call_id = entry
+        step, command, identity, replay_call_id, raw_call_id, call_seq, _ = entry
         step["status"] = "error" if error else "ok"
         if self.replay is not None:
             seq = self.replay.emit(
@@ -3783,7 +3911,9 @@ class Summary:
                 call_id=replay_call_id,
             )
             if seq is not None and self._prior_replay:
-                self._align_prior_finished_record(seq, step["label"], output)
+                self._align_prior_finished_record(
+                    seq, step["label"], output, raw_call_id=raw_call_id, call_seq=call_seq
+                )
         if error:
             self._failure_streak = self._failure_streak + 1 if identity == self._last_failure else 1
             self._last_failure = identity
@@ -3914,24 +4044,30 @@ class Summary:
         identity = _call_identity(name, data)
         if not self._new_call(call_id, identity):
             return
-        replay_call_id = self._replay_call_id(block.get("id"))
+        replay_call_id, raw_id, call_seq, pinned = self._allocate_replay_call_id(block.get("id"))
         label = self._tool(name)
         command: str | None = None
         if name == "Bash":
             command = _command_text(data.get("command"))
             self.commands += 1
-            step = self._step(now, "command", "command", "running", call_id=replay_call_id)
+            step = self._step(
+                now, "command", "command", "running",
+                call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq,
+            )
             self._command_activity(step, command)
         else:
             path = data.get("file_path") or data.get("notebook_path")
             if name in _EDIT_TOOLS:
                 self._touch(path)
-            step = self._step(now, "tool", label, "running", call_id=replay_call_id)
+            step = self._step(
+                now, "tool", label, "running",
+                call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq,
+            )
             if name in _EDIT_TOOLS:
                 self._record_activity(step, "Editing", path)
             elif name == "Read":
                 self._record_activity(step, "Reading", path)
-        self._open[call_id] = _OpenCall(step, command, identity, replay_call_id)
+        self._open[call_id] = _OpenCall(step, command, identity, replay_call_id, raw_id, call_seq, pinned)
         if self.skills is not None:
             self.skills.claude_tool(call_id, name, data)
         if self.live is not None:
@@ -4018,21 +4154,27 @@ class Summary:
             identity = _call_identity(tool_key, args)
             if not plan_call and not self._new_call(call_id, identity):
                 return
-            replay_call_id = self._replay_call_id(event.get("call_id"))
+            replay_call_id, raw_id, call_seq, pinned = self._allocate_replay_call_id(event.get("call_id"))
             lower = tool_key.lower()
             if "shell" in lower or "terminal" in lower or "bash" in lower:
                 command = _command_text(args.get("command"))
                 self._tool("shell")
                 self.commands += 1
-                step = self._step(now, "command", "command", "running", call_id=replay_call_id)
-                self._open[call_id] = _OpenCall(step, command, identity, replay_call_id)
+                step = self._step(
+                    now, "command", "command", "running",
+                    call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq,
+                )
+                self._open[call_id] = _OpenCall(step, command, identity, replay_call_id, raw_id, call_seq, pinned)
                 self._command_activity(step, command)
                 if self.skills is not None:
                     self.skills.command(call_id, command)
             else:
                 label = self._tool(tool_key.removesuffix("ToolCall") or tool_key)
                 path = args.get("path") or args.get("file_path") or args.get("filePath")
-                step = self._step(now, "tool", label, "running", call_id=replay_call_id)
+                step = self._step(
+                    now, "tool", label, "running",
+                    call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq,
+                )
                 if not plan_call and any(word in lower for word in ("write", "edit", "delete", "patch")):
                     self._touch(path)
                     self._record_activity(step, "Editing", path)
@@ -4040,7 +4182,7 @@ class Summary:
                     self._record_activity(step, "Reading", path)
                     if self.skills is not None:
                         self.skills.file_read(call_id, _str(path))
-                self._open[call_id] = _OpenCall(step, None, identity, replay_call_id)
+                self._open[call_id] = _OpenCall(step, None, identity, replay_call_id, raw_id, call_seq, pinned)
         if subtype == "completed":
             result = body.get("result")
             error = False
@@ -4156,7 +4298,7 @@ class Summary:
         self, call_id: str, name: str, info: dict, now: float, *, raw_call_id: object = None
     ) -> None:
         params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
-        replay_call_id = self._replay_call_id(raw_call_id)
+        replay_call_id, raw_id, call_seq, pinned = self._allocate_replay_call_id(raw_call_id)
         lower = name.lower()
         command: str | None = None
         if any(word in lower for word in ("shell", "bash", "terminal", "run_command")):
@@ -4165,11 +4307,17 @@ class Summary:
             self.commands += 1
             if self.skills is not None:
                 self.skills.command(call_id, command)
-            step = self._step(now, "command", "command", "running", call_id=replay_call_id)
+            step = self._step(
+                now, "command", "command", "running",
+                call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq,
+            )
             self._command_activity(step, command)
         else:
             label = self._tool(name)
-            step = self._step(now, "tool", label, "running", call_id=replay_call_id)
+            step = self._step(
+                now, "tool", label, "running",
+                call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq,
+            )
             if any(word in lower for word in ("write", "edit", "replace", "patch")):
                 path = params.get("TargetFile") or params.get("file_path") or params.get("path")
                 self._touch(path)
@@ -4180,7 +4328,9 @@ class Summary:
                 self._record_activity(step, "Reading", path)
                 if self.skills is not None:
                     self.skills.file_read(call_id, path)
-        self._open[call_id] = _OpenCall(step, command, _call_identity(name, params), replay_call_id)
+        self._open[call_id] = _OpenCall(
+            step, command, _call_identity(name, params), replay_call_id, raw_id, call_seq, pinned
+        )
 
     # -- Codex: codex exec --json --
 
@@ -4262,7 +4412,7 @@ class Summary:
             return
         if item_type not in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
             return  # agent_message, reasoning, todo_list: not steps
-        replay_call_id = self._replay_call_id(item.get("id"))
+        replay_call_id, raw_id, call_seq, pinned = self._allocate_replay_call_id(item.get("id"))
         command: str | None = None
         if item_type == "command_execution":
             self._tool("shell")
@@ -4270,26 +4420,39 @@ class Summary:
             self.commands += 1
             if self.skills is not None:
                 self.skills.command(ident, command)
-            step = self._step(now, "command", "command", "running", call_id=replay_call_id)
+            step = self._step(
+                now, "command", "command", "running",
+                call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq,
+            )
             self._command_activity(step, command)
             operands = item.get("command")
         elif item_type == "file_change":
             self._tool("file_change")
             changes = item.get("changes") if isinstance(item.get("changes"), list) else []
             count = sum(self._touch(change.get("path")) for change in changes if isinstance(change, dict))
-            step = self._step(now, "tool", f"edit {count} file{'' if count == 1 else 's'}", "running",
-                              call_id=replay_call_id)
+            step = self._step(
+                now, "tool", f"edit {count} file{'' if count == 1 else 's'}", "running",
+                call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq,
+            )
             path = changes[0].get("path") if len(changes) == 1 and isinstance(changes[0], dict) else None
             self._record_activity(step, "Editing", path)
             operands = changes
         elif item_type == "mcp_tool_call":
             label = self._tool(f"mcp:{item.get('server')}.{item.get('tool')}")
-            step = self._step(now, "tool", label, "running", call_id=replay_call_id)
+            step = self._step(
+                now, "tool", label, "running",
+                call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq,
+            )
             operands = [item.get("server"), item.get("tool"), item.get("arguments")]
         else:
-            step = self._step(now, "tool", self._tool("web_search"), "running", call_id=replay_call_id)
+            step = self._step(
+                now, "tool", self._tool("web_search"), "running",
+                call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq,
+            )
             operands = item.get("query")
-        self._open[ident] = _OpenCall(step, command, _call_identity(item_type, operands), replay_call_id)
+        self._open[ident] = _OpenCall(
+            step, command, _call_identity(item_type, operands), replay_call_id, raw_id, call_seq, pinned
+        )
 
     def row(self, *, now: float | None = None, started_at: float | None = None, finished: bool = False) -> dict[str, Any]:
         tokens_in = _int(self.tokens_in)
@@ -4561,11 +4724,12 @@ class Session:
         if self._finish_requested or (self._cancel_scan is not None and self._cancel_scan.is_set()):
             return
         prior_replay: dict[int, dict[str, Any]] = {}
+        prior_open_calls: dict[int, str] = {}
         if self.replay is not None and self.replay.log.pending_reset:
             try:
-                prior_replay = self.replay.load_prior_redacted()
+                prior_replay, prior_open_calls = self.replay.load_prior_state()
             except Exception:
-                prior_replay = {}
+                prior_replay, prior_open_calls = {}, {}
         prior_row: _PriorRow | None = None
         if not self._finish_requested and (self._cancel_scan is None or not self._cancel_scan.is_set()):
             try:
@@ -4580,9 +4744,9 @@ class Session:
             if row is not None and row[0] == self.parent_job_id:
                 if any(isinstance(val, str) and HIDDEN in val for val in row[2:]):
                     prior_row = _parse_prior_row(row)
-        if prior_replay or prior_row is not None:
+        if prior_replay or prior_open_calls or prior_row is not None:
             with self._lock:
-                self.summary.set_prior_redaction(prior_replay, prior_row)
+                self.summary.set_prior_redaction(prior_replay, prior_row, prior_open_calls)
 
     def _consume(
         self, stream: IO[bytes], on_steer_budget: Callable[[Literal["pause", "resume"]], None] | None

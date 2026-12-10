@@ -521,6 +521,8 @@ def _session(
     text=True,
     job_id: str = "job-abc",
     parent_job_id: str | None = None,
+    observe_only: bool = False,
+    defer_replay_truncate: bool = False,
 ):
     db = tmp_path / "orch.db"
     messages: list[str] = []
@@ -547,6 +549,8 @@ def _session(
         skills=skills,
         text=text,
         parent_job_id=parent_job_id,
+        observe_only=observe_only,
+        defer_replay_truncate=defer_replay_truncate,
         **timing,
     )
     return session, db, out, messages
@@ -4062,6 +4066,251 @@ def test_replay_call_id_scrubs_secrets_paths_and_collisions_and_keeps_blind_pair
         assert leaked not in blind_serialized
     blind_steps = json.loads(_row(blind_db)["steps"])
     assert all(set(step) == {"at", "kind", "status", "label"} and step["label"] == "command" for step in blind_steps)
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "cursor", "gemini"])
+def test_replay_adoption_preserves_call_id_and_scrubbing_across_env_change(
+    tmp_path: Path, harness: str,
+) -> None:
+    secret_a = "alpha-adopt-secret"
+    secret_b = "beta-adopt-secret"
+    secret_c = "gamma-adopt-secret"
+    id_1 = f"call-{secret_a}"
+    id_2 = secret_a
+    id_3 = f"call-{secret_b}"
+    id_4 = f"post-{secret_a}-{secret_b}-{secret_c}"
+
+    def start_event(raw_id: str) -> dict:
+        if harness == "claude":
+            return _use(raw_id, "Bash", {"command": "echo hi"})
+        if harness == "codex":
+            return {"type": "item.started", "item": {"id": raw_id, "type": "command_execution", "command": "echo hi"}}
+        if harness == "cursor":
+            return {
+                "type": "tool_call", "subtype": "started", "call_id": raw_id,
+                "tool_call": {"shellToolCall": {"args": {"command": "echo hi"}}},
+            }
+        return _agy_tool_step("run_command", {"CommandLine": "echo hi"}, step_index=raw_id)
+
+    def end_event(raw_id: str, output: str) -> dict:
+        if harness == "claude":
+            return _result(raw_id, output)
+        if harness == "codex":
+            return {
+                "type": "item.completed",
+                "item": {
+                    "id": raw_id, "type": "command_execution", "exit_code": 0,
+                    "status": "completed", "aggregated_output": output,
+                },
+            }
+        if harness == "cursor":
+            return {
+                "type": "tool_call", "subtype": "completed", "call_id": raw_id,
+                "tool_call": {"shellToolCall": {"result": {"success": {"stdout": output, "exitCode": 0}}}},
+            }
+        return _agy_tool_done("run_command", {"CommandLine": "echo hi"}, step_index=raw_id, output=output)
+
+    starts_before = [start_event(id_1), start_event(id_2), start_event(id_3)]
+    first, db, _, first_msgs = _session(
+        tmp_path,
+        harness=harness,
+        environ={"API_KEY": secret_a, "OTHER_KEY": secret_b},
+        observe_only=True,
+        defer_replay_truncate=True,
+    )
+    first.consume(io.BytesIO(_stream(*starts_before)))
+    first.flush()
+    assert first.raw_log is not None
+    assert first.replay is not None
+    first.raw_log.close()
+    first.replay.close()
+    assert first_msgs == []
+
+    stream_path = tmp_path / "state" / "stream.jsonl"
+    prior_lines = stream_path.read_text(encoding="utf-8").splitlines()
+    assert len(prior_lines) == 3
+    prior_events = [json.loads(line) for line in prior_lines]
+    prior_ids = [event["call_id"] for event in prior_events]
+    assert len(set(prior_ids)) == 3
+    assert all(secret not in stream_path.read_text(encoding="utf-8") for secret in (secret_a, secret_b))
+
+    adopted, _, _, adopted_msgs = _session(
+        tmp_path,
+        harness=harness,
+        environ={"API_KEY": secret_c},
+        observe_only=True,
+        defer_replay_truncate=True,
+    )
+    after_events = [
+        *starts_before,
+        end_event(id_3, f"done-3 {secret_b}"),
+        end_event(id_2, f"done-2 {secret_a}"),
+        end_event(id_1, f"done-1 {secret_a} {secret_b}"),
+        start_event(id_4),
+        end_event(id_4, f"done-4 {secret_a} {secret_b} {secret_c}"),
+    ]
+    adopted.consume(io.BytesIO(_stream(*after_events)))
+    adopted.finish(0)
+    assert adopted_msgs == []
+
+    replay_text = stream_path.read_text(encoding="utf-8")
+    assert replay_text.splitlines()[:3] == prior_lines
+    events = _replay(tmp_path)
+    starts = [event for event in events if event["kind"] == "tool_start"]
+    ends = [event for event in events if event["kind"] == "tool_end"]
+    assert len(starts) == len(ends) == 4
+    assert [event["call_id"] for event in starts[:3]] == prior_ids
+    assert [event["call_id"] for event in ends[:3]] == list(reversed(prior_ids))
+    assert ends[3]["call_id"] == starts[3]["call_id"]
+    for secret in (secret_a, secret_b, secret_c):
+        assert secret not in replay_text
+        assert secret not in json.dumps(_row(db))
+
+
+def test_replay_adoption_preserves_rotated_blind_and_closed_call_id_state(tmp_path: Path) -> None:
+    secret_a = "rotated-adopt-secret"
+    secret_b = "fresh-adopt-secret"
+
+    # Rotated open call: tool_start sits in stream.jsonl.1 while stream.jsonl holds later records.
+    rot_dir = tmp_path / "rotated"
+    rot_dir.mkdir()
+    first, _, _, _ = _session(
+        rot_dir,
+        harness="claude",
+        max_bytes=260,
+        environ={"API_KEY": secret_a},
+        observe_only=True,
+        defer_replay_truncate=True,
+    )
+    rot_prefix = [
+        _use(f"rot-{secret_a}", "Read", {"file_path": "a.py"}),
+        _assistant("padding " * 20),
+    ]
+    first.consume(io.BytesIO(_stream(*rot_prefix)))
+    first.flush()
+    assert first.raw_log is not None and first.replay is not None
+    first.raw_log.close()
+    first.replay.close()
+    assert (rot_dir / "state" / "stream.jsonl.1").exists()
+    prior_start = next(event for event in _replay(rot_dir) if event["kind"] == "tool_start")
+
+    adopted, _, _, _ = _session(
+        rot_dir,
+        harness="claude",
+        max_bytes=260,
+        environ={"API_KEY": secret_b},
+        observe_only=True,
+        defer_replay_truncate=True,
+    )
+    adopted.consume(io.BytesIO(_stream(*rot_prefix, _result(f"rot-{secret_a}", f"out {secret_a}"))))
+    adopted.finish(0)
+    rot_events = _replay(rot_dir)
+    rot_end = next(event for event in rot_events if event["kind"] == "tool_end")
+    assert rot_end["call_id"] == prior_start["call_id"] == "rot-[redacted-env]"
+    assert secret_a not in json.dumps(rot_events)
+
+    # Open call whose tool_start rotated out before stream.jsonl.1 still scrubs when a later record teaches the secret.
+    evicted_dir = tmp_path / "evicted"
+    evicted_dir.mkdir()
+    evicted_first, _, _, _ = _session(
+        evicted_dir,
+        harness="claude",
+        max_bytes=240,
+        environ={"API_KEY": secret_a},
+        observe_only=True,
+        defer_replay_truncate=True,
+    )
+    evicted_prefix = [
+        _use(f"evict-{secret_a}", "Read", {"file_path": "a.py"}),
+        _assistant("filler " * 24),
+        _assistant(f"learned {secret_a} " + "tail " * 24),
+    ]
+    evicted_first.consume(io.BytesIO(_stream(*evicted_prefix)))
+    evicted_first.flush()
+    assert evicted_first.raw_log is not None and evicted_first.replay is not None
+    evicted_first.raw_log.close()
+    evicted_first.replay.close()
+    assert all(event["kind"] != "tool_start" for event in _replay(evicted_dir))
+
+    evicted_adopted, _, _, _ = _session(
+        evicted_dir,
+        harness="claude",
+        max_bytes=240,
+        environ={"API_KEY": secret_b},
+        observe_only=True,
+        defer_replay_truncate=True,
+    )
+    evicted_adopted.consume(io.BytesIO(_stream(*evicted_prefix, _result(f"evict-{secret_a}", f"out {secret_a}"))))
+    evicted_adopted.finish(0)
+    evicted_events = _replay(evicted_dir)
+    evicted_end = next(event for event in evicted_events if event["kind"] == "tool_end")
+    assert evicted_end["call_id"] == "evict-[redacted-env]"
+    assert secret_a not in json.dumps(evicted_events)
+
+    # Blind-started open call adopted by a non-blind session preserves its opaque fallback call_id.
+    blind_dir = tmp_path / "blind_adopt"
+    blind_dir.mkdir()
+    blind_first, _, _, _ = _session(
+        blind_dir, harness="claude", worker_env=True, observe_only=True, defer_replay_truncate=True,
+    )
+    blind_start_ev = _use("tu_blind_open_1", "Bash", {"command": "echo 1"})
+    blind_first.consume(io.BytesIO(_stream(blind_start_ev)))
+    blind_first.flush()
+    assert blind_first.raw_log is not None and blind_first.replay is not None
+    blind_first.raw_log.close()
+    blind_first.replay.close()
+    blind_prior = _replay(blind_dir)[0]
+    assert blind_prior["call_id"] == "call-1"
+
+    blind_adopted, _, _, _ = _session(
+        blind_dir, harness="claude", environ={}, observe_only=True, defer_replay_truncate=True,
+    )
+    blind_adopted.consume(io.BytesIO(_stream(blind_start_ev, _result("tu_blind_open_1", "ok"))))
+    blind_adopted.finish(0)
+    blind_events = _replay(blind_dir)
+    assert [event["call_id"] for event in blind_events] == ["call-1", "call-1"]
+
+    # Already-closed call with redacted call_id teaches the adopter to scrub subsequent events.
+    closed_dir = tmp_path / "closed_learn"
+    closed_dir.mkdir()
+    closed_first, _, _, _ = _session(
+        closed_dir,
+        harness="claude",
+        environ={"API_KEY": secret_a},
+        observe_only=True,
+        defer_replay_truncate=True,
+    )
+    closed_prefix = [
+        _use(f"closed-{secret_a}", "Read", {"file_path": "a.py"}),
+        _result(f"closed-{secret_a}", "ok"),
+    ]
+    closed_first.consume(io.BytesIO(_stream(*closed_prefix)))
+    closed_first.flush()
+    assert closed_first.raw_log is not None and closed_first.replay is not None
+    closed_first.raw_log.close()
+    closed_first.replay.close()
+
+    closed_adopted, _, _, _ = _session(
+        closed_dir,
+        harness="claude",
+        environ={"API_KEY": secret_b},
+        observe_only=True,
+        defer_replay_truncate=True,
+    )
+    closed_adopted.consume(io.BytesIO(_stream(
+        *closed_prefix,
+        _use(f"later-{secret_a}", "Read", {"file_path": "b.py"}),
+        _result(f"later-{secret_a}", f"saw {secret_a}"),
+    )))
+    closed_adopted.finish(0)
+    closed_events = _replay(closed_dir)
+    assert [(event["kind"], event["call_id"]) for event in closed_events] == [
+        ("tool_start", "closed-[redacted-env]"),
+        ("tool_end", "closed-[redacted-env]"),
+        ("tool_start", "later-[redacted-env]"),
+        ("tool_end", "later-[redacted-env]"),
+    ]
+    assert secret_a not in json.dumps(closed_events)
 
 
 def test_replay_hides_deltas_received_before_remote_environment_is_known(tmp_path: Path) -> None:
