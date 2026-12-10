@@ -1,4 +1,4 @@
-"""Job telemetry on the dashboard: the snapshot's job summaries and the Efficiency rollup (#93).
+"""Job telemetry on the dashboard: the snapshot's job summaries and the rollup (#93).
 
 `read_telemetry` reads the `job_telemetry` table (written by `orch job run`,
 lib/telemetry.py) inside the dashboard's read-only transaction. A database
@@ -44,15 +44,10 @@ Snapshot shape:
   totals, then tokens and cost per harness and per repo, and the summaries
   of the RECENT_JOBS most recently finished jobs (so a job modal opened on
   a job that has just finished can still show how it ended).
-
-The page side mirrors lib/dashboard_page.py: `rollup_panel` renders
-server-side, and TELEMETRY_SCRIPT holds the same renderers for the
-page script (createElement/textContent only), spliced into its scope.
 """
 
 from __future__ import annotations
 
-import html
 import json
 import math
 import re
@@ -70,7 +65,6 @@ from lib.telemetry import (
     owner_job,
 )
 from lib import epoch
-from lib.dashboard_static import read_asset
 from lib.pricing import CostResolution, resolve_cost, tokens_known
 
 WINDOW_DAYS = 7
@@ -80,8 +74,6 @@ TOOLS_SHOWN = 8
 ROW_LIMIT = 2000
 TEXT_LIMIT = 160
 ACTIVITY_LIMIT = 100
-NO_DATA = "no data"
-NO_COST = "no cost reported"
 HARNESSES = ("claude", "codex", "cursor", "gemini")
 STEP_KINDS = ("tool", "command", "error")
 STEP_STATUSES = ("running", "ok", "error")
@@ -514,21 +506,6 @@ def attach(items: Iterable[dict], read: dict, now: float) -> None:
         item["telemetry"] = summary(row, now) if row is not None else None
 
 
-# --- server-side rendering (the same markup the script builds) -----------------------
-
-
-def _e(value: object) -> str:
-    return "—" if value is None else html.escape(str(value), quote=True)
-
-
-def _num(value: object) -> str:
-    if value is None:
-        return "—"
-    if isinstance(value, int) and not isinstance(value, bool):
-        return f"{value:,}"
-    return _e(value)
-
-
 def _usd(value: object) -> str:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         return "—"
@@ -541,7 +518,7 @@ TOKEN_UNITS = ((10**9, "B"), (10**6, "M"), (10**3, "K"))
 
 def _compact(value: int) -> str:
     if value < 10_000:
-        return _num(value)
+        return f"{value:,}"
     divisor = 10 ** (len(str(value)) - 4)
     q = (value + divisor // 2) // divisor
     if q == 10**4:
@@ -552,96 +529,3 @@ def _compact(value: int) -> str:
     digits = str(value * 10**places // unit)
     cut = len(digits) - places
     return f"{digits[:cut]}.{digits[cut:]}".rstrip("0").rstrip(".") + letter
-
-
-def _span(cls: str | None, text: object) -> str:
-    attr = f' class="{cls}"' if cls else ""
-    return f"<span{attr}>{_e(text)}</span>"
-
-
-def _table(rows: list[dict], first: str, chips: bool = False) -> str:
-    if not rows:
-        return '<p class="empty">no jobs with telemetry</p>'
-    head = "".join(
-        f"<th>{name}</th>"
-        for name in (first, "jobs", "tokens in", "cached", "tokens out", "cost")
-    )
-    body = "".join(
-        "<tr>"
-        f"<td>{_span('bot ' + row['name'], row['name']) if chips else _e(row['name'])}</td>"
-        f'<td class="num">{_num(row["jobs"])}</td>'
-        f'<td class="num">{_num(row["tokens_in"])}</td>'
-        f'<td class="num">{_num(row["tokens_cached"])}</td>'
-        f'<td class="num">{_num(row["tokens_out"])}</td>'
-        + (f'<td class="num">{_usd(row["cost_usd"])}</td>' if row["priced_jobs"]
-           else f'<td class="num muted">{NO_COST}</td>')
-        + "</tr>"
-        for row in rows
-    )
-    return f'<div class="ef-scroll"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
-
-
-def _cached(totals: dict) -> str:
-    tokens_in, cached = totals["tokens_in"], totals["tokens_cached"]
-    if not tokens_in:
-        return ""
-    share = (200 * cached + tokens_in) // (2 * tokens_in)
-    return (
-        f'<div class="cached" title="{_compact(cached)} of {_compact(tokens_in)} tokens in were cached">'
-        f"{share}% cached</div>"
-    )
-
-
-def rollup_panel(snapshot: dict) -> str:
-    """Efficiency: cost and token tiles, then per harness, then per repo folded away."""
-    rollup = snapshot.get("telemetry") or _empty_rollup("none")
-    totals = rollup["totals"]
-    heading = f"Cost, last {rollup['window_days']} days"
-    if not totals["jobs"]:
-        inner = '<p class="empty">no telemetry</p>'
-    else:
-        tiles = (
-            (_usd(totals["cost_usd"]) if totals["priced_jobs"] else None, "cost", "", ""),
-            (_num(totals["jobs"]), "jobs", "", ""),
-            (_compact(totals["tokens_in"]), "tokens in", f' title="{_num(totals["tokens_in"])}"', _cached(totals)),
-            (_compact(totals["tokens_out"]), "tokens out", f' title="{_num(totals["tokens_out"])}"', ""),
-        )
-        stats = "".join(
-            f'<div class="stat"{title}>'
-            + (f'<b class="none">{NO_COST}</b>' if value is None else f"<b>{value}</b>")
-            + f"{_span(None, label)}{sub}</div>"
-            for value, label, title, sub in tiles
-        )
-        unpriced = sorted(
-            ((row["jobs"] - row["priced_jobs"], row["name"]) for row in rollup["by_harness"]
-             if row["jobs"] > row["priced_jobs"]),
-            key=lambda pair: (-pair[0], pair[1]),
-        )
-        note = (
-            f'<p class="muted">{sum(count for count, _ in unpriced)} jobs report no cost: '
-            f'{_e(", ".join(f"{name} {count}" for count, name in unpriced))}</p>'
-            if unpriced
-            else ""
-        )
-        if totals["unmetered_jobs"]:
-            note += f'<p class="muted">{totals["unmetered_jobs"]} jobs report no token usage ({NO_DATA})</p>'
-
-        inner = (
-            f'<div class="stats">{stats}</div>'
-            '<h3 class="tele-head">per harness</h3>' + _table(rollup["by_harness"], "harness", chips=True)
-            + note
-            + "<details><summary>per repo</summary>" + _table(rollup["by_repo"], "repo") + "</details>"
-        )
-    return (
-        f'<section class="panel" id="tokens" aria-label="{_e(heading)}">'
-        f"<h2>{_span(None, heading)}{_span('count', 'as reported by each harness')}</h2>{inner}</section>"
-    )
-
-
-TELEMETRY_CSS = read_asset("css/telemetry.css")
-
-
-# The page script's renderers for the same markup. Spliced into the script's
-# scope (lib/dashboard_pages/common.py, __TELEMETRY__), so el, add and num
-# are the script's own helpers. textContent only.
-TELEMETRY_SCRIPT = read_asset("js/telemetry.js")

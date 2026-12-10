@@ -26,9 +26,8 @@ TOUCHED_MODULES = (
     "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
     "lib.dashboard_pages.story",
     "lib.dashboard_pages.journey_canvas",
-    "lib.dashboard_pages.report", "lib.dashboard_pages.evals",
-    "lib.dashboard_pages.efficiency", "lib.dashboard_pages.accounts",
-    "lib.dashboard_pages.floor", "lib.dashboard_pages.settings",
+    "lib.dashboard_pages.report", "lib.dashboard_pages.accounts",
+    "lib.dashboard_pages.floor",
     "lib.dashboard_pages.mc_shell",
     "lib.dashboard_pages.slots",
     "lib.dashboard_pages.ci",
@@ -43,10 +42,6 @@ SYSTEM_REEXPORTS = (
     "_POLL_STATE", "_BUDGET_STATE", "version_drift",
 )
 JOURNEY_CANVAS_REEXPORTS = ("LANE", "TINT", "STOP")
-EFFICIENCY_REEXPORTS = (
-    "METER_CELLS", "WINDOWS", "WINDOW_NAMES", "_half_up", "_tone", "_window_cell", "_name",
-)
-SETTINGS_REEXPORTS = ("SIGNIN_HARNESSES", "SIGNIN_REMIND")
 SYSTEM_ACCOUNTS_REEXPORTS = ("_project_line",)
 
 
@@ -94,8 +89,6 @@ def test_fresh_import(module: str) -> None:
 @pytest.mark.parametrize(("legacy_name", "owner_name", "symbols"), [
     pytest.param("system", "machine", SYSTEM_REEXPORTS, id="system-machine"),
     pytest.param("journey_canvas", "story", JOURNEY_CANVAS_REEXPORTS, id="journey_canvas-story"),
-    pytest.param("efficiency", "accounts", EFFICIENCY_REEXPORTS, id="efficiency-accounts"),
-    pytest.param("settings", "accounts", SETTINGS_REEXPORTS, id="settings-accounts"),
     pytest.param("system", "accounts", SYSTEM_ACCOUNTS_REEXPORTS, id="system-accounts"),
 ])
 def test_reexport_identity(legacy_name: str, owner_name: str, symbols: tuple[str, ...]) -> None:
@@ -110,32 +103,6 @@ def test_journey_canvas_script_reexport_identity() -> None:
     journey_canvas = importlib.import_module("lib.dashboard_pages.journey_canvas")
     story = importlib.import_module("lib.dashboard_pages.story")
     assert journey_canvas.SCRIPT is story.JOURNEY_SCRIPT
-
-
-def test_efficiency_view_delegates_to_accounts_and_honors_tone_patch(monkeypatch: pytest.MonkeyPatch) -> None:
-    accounts = importlib.import_module("lib.dashboard_pages.accounts")
-    efficiency = importlib.import_module("lib.dashboard_pages.efficiency")
-    entry = {
-        "account": "acct-1",
-        "label": None,
-        "state": "ok",
-        "limit_label": None,
-        "headroom": 0.8,
-        "five_hour": {"state": "ok", "used": 0.2, "resets_at": 1600.0},
-        "seven_day": {"state": "ok", "used": 0.1, "resets_at": 5000.0},
-    }
-    now = 1000.0
-
-    baseline = efficiency._view(entry, now)
-    assert baseline == accounts._view(entry, now)
-    assert baseline["tone"] == "ok"
-
-    monkeypatch.setattr(efficiency, "_tone", lambda _room: "warn")
-    assert efficiency._view(entry, now)["tone"] == "warn"
-    assert accounts._view(entry, now)["tone"] == "ok"
-
-    monkeypatch.setattr(accounts, "_tone", lambda _room: "bad")
-    assert accounts._view(entry, now)["tone"] == "bad"
 
 
 _JS_TOKEN = re.compile(
@@ -233,9 +200,7 @@ COCKPIT_TO_SESSION_DRAWER = frozenset({"CK_QA_PATH", "ckSafeQaUrl", "ckRunUrl", 
 @pytest.mark.parametrize(("legacy", "owner", "moved"), [
     pytest.param("system_components.js", "machine.js", SYSTEM_COMPONENTS_TO_MACHINE, id="system_components-machine"),
     pytest.param("system_log.js", "machine.js", SYSTEM_LOG_TO_MACHINE, id="system_log-machine"),
-    pytest.param("settings.js", "machine.js", SETTINGS_TO_MACHINE, id="settings-machine"),
     pytest.param("system_log.js", "accounts.js", SYSTEM_LOG_TO_ACCOUNTS, id="system_log-accounts"),
-    pytest.param("settings.js", "common_head.js", SETTINGS_TO_COMMON_HEAD, id="settings-common_head"),
 ])
 def test_legacy_and_mc_helper_js_bindings_are_disjoint(
     legacy: str, owner: str, moved: frozenset[str],
@@ -254,13 +219,6 @@ def test_session_drawer_owns_the_media_gallery() -> None:
     assert {
         ".ck-gallery", ".ck-media", ".ck-media img,.ck-media video", ".ck-media figcaption", ".ck-media figcaption a",
     } <= rules
-
-
-@pytest.mark.parametrize("legacy", ["efficiency.js", "telemetry.js"])
-@pytest.mark.parametrize("owner", ["common_head.js", "accounts.js"])
-def test_efficiency_and_telemetry_js_bindings_are_disjoint(legacy: str, owner: str) -> None:
-    shared = _js_top_level_names(JS_DIR / legacy) & _js_top_level_names(JS_DIR / owner)
-    assert not shared, sorted(shared)
 
 
 def test_shared_headroom_and_format_helpers_live_in_mc_scripts() -> None:
@@ -458,26 +416,12 @@ EVALS_TO_REPORT = frozenset({
 })
 
 
-def test_evals_config_loader_and_helpers_leave_evals_js() -> None:
-    from lib.dashboard_pages import evals as evals_mod
+def test_report_js_owns_the_evals_config_loader_and_helpers() -> None:
     from lib.dashboard_pages import report as report_mod
 
-    legacy = _js_top_level_names(JS_DIR / "evals.js")
-    report = _js_top_level_names(JS_DIR / "report.js")
-    assert EVALS_TO_REPORT <= report
-    assert not legacy & report, sorted(legacy & report)
-    assert legacy == {"EV_TEXTS", "evCell", "drawEvals", "renderEvals"}
+    assert EVALS_TO_REPORT <= _js_top_level_names(JS_DIR / "report.js")
     assert not re.search(r"__[A-Z_]+__", report_mod.SCRIPT)
-    assert not re.search(r"__[A-Z_]+__", evals_mod.SCRIPT)
     assert "texts" not in report_mod._EVALS_CONFIG
-
-
-def test_mc_scripts_reference_no_evals_js_bindings() -> None:
-    legacy = _js_top_level_names(JS_DIR / "evals.js")
-    for name in MC_SCRIPTS:
-        toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
-        refs = {tok for i, tok in enumerate(toks) if tok in legacy and (i == 0 or toks[i - 1] != ".")}
-        assert not refs, f"{name} references evals.js bindings: {sorted(refs)}"
 
 
 ROUTING_EDITOR_TO_ROUTING_MIX = frozenset({
@@ -499,10 +443,35 @@ def test_routing_helpers_leave_routing_editor_js() -> None:
     assert ROUTING_EDITOR_TO_ROUTING_MIX <= _js_top_level_names(JS_DIR / "routing_mix.js")
 
 
-def test_accounts_routing_words_match_routing_editor() -> None:
-    from lib.dashboard_pages import accounts, settings
+def test_accounts_routing_config_holds_its_words() -> None:
+    from lib.dashboard_pages import accounts
 
     assert accounts.ROUTING_CONFIG["reasons"] is accounts.ROUTING_REASONS
     assert accounts.ROUTING_CONFIG["errors"] is accounts.ROUTING_ERRORS
     assert accounts.ROUTING_CONFIG["queued"] is accounts.ROUTING_QUEUED
-    assert accounts.ROUTING_QUEUED == settings.QUEUED
+
+
+def test_settings_efficiency_evals_and_telemetry_rendering_are_deleted() -> None:
+    import lib.dashboard_page as dashboard_page
+    from lib import dashboard_telemetry
+    from lib.dashboard_pages import common
+
+    gone = [
+        path
+        for name in ("settings", "efficiency", "evals")
+        for path in (f"dashboard_pages/{name}.py", f"dashboard_static/css/{name}.css", f"dashboard_static/js/{name}.js")
+        if (REPO_ROOT / "lib" / path).exists()
+    ] + [path for path in ("dashboard_static/css/telemetry.css", "dashboard_static/js/telemetry.js")
+         if (REPO_ROOT / "lib" / path).exists()]
+    assert gone == []
+    assert not any(
+        hasattr(dashboard_page, name)
+        for name in ("settings", "efficiency", "evals", "TELEMETRY_CSS", "TELEMETRY_SCRIPT")
+    )
+    assert not any(
+        hasattr(dashboard_telemetry, name) for name in ("rollup_panel", "TELEMETRY_CSS", "TELEMETRY_SCRIPT")
+    )
+    assert not hasattr(common, "SCRIPT_TELEMETRY")
+    assert "__TELEMETRY__" not in dashboard_page.SCRIPT
+    assert SETTINGS_TO_MACHINE <= _js_top_level_names(JS_DIR / "machine.js")
+    assert SETTINGS_TO_COMMON_HEAD <= _js_top_level_names(JS_DIR / "common_head.js")

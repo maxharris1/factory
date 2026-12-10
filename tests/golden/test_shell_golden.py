@@ -11,8 +11,7 @@ import pytest
 import lib.dashboard_page as page
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages import (
-    backlog, ci, common, efficiency, evals, floor, inbox, machine, mc_shell,
-    session_drawer, settings, slots, story, system,
+    backlog, ci, common, floor, inbox, machine, mc_shell, session_drawer, slots, story, system,
 )
 from tests.golden.pages import (
     render, sha, snapshots, split, substitutions,
@@ -35,8 +34,7 @@ MC_PAGE_ORDER = (
 CSS_ORDER = (
     (common, "CSS_BASE"), (common, "CSS_PANEL"), (slots, "CSS"),
     (common, "CSS_PARTS"), (system, "CSS"),
-    (common, "CSS_MISC"), (efficiency, "CSS"), (evals, "CSS"),
-    (ci, "CSS"), (settings, "CSS"),
+    (common, "CSS_MISC"), (ci, "CSS"),
     (inbox, "CSS"), (mc_shell, "CSS"), (machine, "CSS"), (story, "CSS"), (floor, "CSS"),
     (session_drawer, "CSS"),
     (common, "CSS_TAIL"),
@@ -45,9 +43,7 @@ SCRIPT_ORDER = (
     (common, "SCRIPT_HEAD"), (common, "SCRIPT_GITHUB"), (mc_shell, "SCRIPT"), (slots, "SCRIPT"),
     (ci, "SCRIPT"),
     (system, "SCRIPT_LOG"), (system, "SCRIPT_HEALTH"),
-    (efficiency, "SCRIPT"), (evals, "SCRIPT"),
-    (story, "SCRIPT_CORE"),
-    (settings, "SCRIPT"), (common, "SCRIPT_TELEMETRY"), (system, "SCRIPT_COMPONENTS"), (inbox, "SCRIPT"),
+    (story, "SCRIPT_CORE"), (system, "SCRIPT_COMPONENTS"), (inbox, "SCRIPT"),
     (machine, "SCRIPT"), (story, "SCRIPT"), (session_drawer, "SCRIPT"),
     (floor, "SCRIPT"),
     (common, "SCRIPT_TAIL"),
@@ -59,7 +55,6 @@ NAMES = (
     "_PX_LINK", "PX_STATE", "PX_ACTIONS", "_PX_HEX", "px_table", "px_state", "_px_progress", "px_frame", "_fixed3",
     "px_strip", "px_job_strip", "duration", "_num", "_short", "_ticket", "_job_label", "anchor", "_b", "_span", "_bot",
     "_chip", "_panel", "_feed", "_when", "shell_table", "_JOB_STATE", "_state_chip", "_td", "render_pages",
-    "TELEMETRY_CSS", "TELEMETRY_SCRIPT",
 )
 
 
@@ -123,7 +118,6 @@ def shell_parts() -> dict[str, dict[str, str]]:
         for part_key, digest in digests.items():
             _put(parts, owner, part_key, digest, seen)
     _put(parts, "shell", "PX_SCRIPT", sha(page.PX_SCRIPT), seen)
-    _put(parts, "shell", "TELEMETRY_CSS", sha(page.TELEMETRY_CSS), seen)
     for name, value in substitutions(load_chart()).items():
         _put(parts, "shell", name, sha(value), seen)
     return parts
@@ -198,7 +192,7 @@ def test_every_part_and_substitution_is_pinned_by_a_golden_file() -> None:
             owned.add(mc_page_key(mc_page, "css"))
         if mc_page.script:
             owned.add(mc_page_key(mc_page, "script"))
-    owned |= set(substitutions(load_chart())) | {"TELEMETRY_CSS", "PX_SCRIPT"}
+    owned |= set(substitutions(load_chart())) | {"PX_SCRIPT"}
     assert owned <= pinned
 
 
@@ -219,7 +213,7 @@ def test_page_script_fills_the_placeholders_in_order(site) -> None:
 def test_every_page_links_the_static_css_and_script(site) -> None:
     for snapshot, pages in site.values():
         assets = page.render_static_assets(snapshot)
-        assert assets["app.css"] == page.CSS + page.TELEMETRY_CSS
+        assert assets["app.css"] == page.CSS
         assert assets["app.js"] == page.page_script(snapshot.get("statechart"))
         for name, html in pages.items():
             split(html)

@@ -13,8 +13,8 @@ import json
 from pathlib import Path
 
 from lib.dashboard_pages import (  # noqa: F401
-    ci, common, efficiency, evals, floor, inbox, machine, mc_shell, qa_evidence,
-    session_drawer, settings, slots, story, system, tickets2,
+    ci, common, floor, inbox, machine, mc_shell, qa_evidence, session_drawer, slots, story,
+    system, tickets2,
 )
 from lib.dashboard_pages.common import (  # noqa: F401
     _BOTS, _JOB_STATE, _PX_BAD, _PX_HEX, _PX_LINK, LIST_MAX, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN, PX_EFFECTS,
@@ -23,7 +23,6 @@ from lib.dashboard_pages.common import (  # noqa: F401
     px_script, px_state, px_strip, px_table,
 )
 from lib.dashboard_pages.mc_shell import MC_NAV, MC_PAGES, McPage, mc_page, shell_table  # noqa: F401
-from lib.dashboard_telemetry import TELEMETRY_CSS, TELEMETRY_SCRIPT
 from lib.dashboard_static import STATIC_ASSETS, auth_script
 
 POLL_MS = 1500
@@ -41,17 +40,14 @@ FONTS = (
 
 CSS = "".join((
     common.CSS_BASE, common.CSS_PANEL, slots.CSS, common.CSS_PARTS,
-    system.CSS, common.CSS_MISC, efficiency.CSS, evals.CSS,
-    ci.CSS, settings.CSS,
+    system.CSS, common.CSS_MISC, ci.CSS,
     inbox.CSS, mc_shell.CSS, machine.CSS, story.CSS, floor.CSS, session_drawer.CSS,
     common.CSS_TAIL,
 ))
 SCRIPT = "".join((
     common.SCRIPT_HEAD, common.SCRIPT_GITHUB, mc_shell.SCRIPT, slots.SCRIPT, ci.SCRIPT,
-    system.SCRIPT_LOG, system.SCRIPT_HEALTH, efficiency.SCRIPT,
-    evals.SCRIPT, story.SCRIPT_CORE,
-    settings.SCRIPT, common.SCRIPT_TELEMETRY, system.SCRIPT_COMPONENTS, inbox.SCRIPT, machine.SCRIPT,
-    story.SCRIPT, session_drawer.SCRIPT, floor.SCRIPT,
+    system.SCRIPT_LOG, system.SCRIPT_HEALTH, story.SCRIPT_CORE, system.SCRIPT_COMPONENTS,
+    inbox.SCRIPT, machine.SCRIPT, story.SCRIPT, session_drawer.SCRIPT, floor.SCRIPT,
     common.SCRIPT_TAIL,
 ))
 
@@ -77,8 +73,7 @@ def font_faces() -> str:
 
 def page_script(chart: dict | None) -> str:
     return (
-        SCRIPT.replace("__TELEMETRY__", TELEMETRY_SCRIPT)
-        .replace("__PIXELSTRIP__", px_script())
+        SCRIPT.replace("__PIXELSTRIP__", px_script())
         .replace("__SHELL__", json.dumps(shell_table(), separators=(",", ":")))
         .replace("__POLL_MS__", str(POLL_MS))
         .replace("__BOARD__", json.dumps(tickets2.board_constants(), separators=(",", ":")).replace("<", "\\u003c"))
@@ -88,7 +83,7 @@ def page_script(chart: dict | None) -> str:
 
 def app_css() -> str:
     """Combined stylesheet served at /app.css (and /static/app.css)."""
-    return CSS + TELEMETRY_CSS
+    return CSS
 
 
 def render_static_assets(snapshot: dict) -> dict[str, str]:
