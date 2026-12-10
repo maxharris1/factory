@@ -12,7 +12,7 @@ import lib.dashboard_page as page
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages import (
     activity, backlog, ci, cockpit, common, counts, efficiency, evals, floor, inbox, lanes, machine, mc_shell, routing,
-    routing_editor, session_drawer, settings, slots, story, system, ticket_detail, tickets,
+    routing_editor, session_drawer, settings, slots, story, system, tickets,
     usage_chip,
 )
 from tests.golden.pages import (
@@ -35,7 +35,7 @@ MC_PAGE_ORDER = (
 
 CSS_ORDER = (
     (common, "CSS_BASE"), (common, "CSS_PANEL"), (slots, "CSS"), (lanes, "CSS"),
-    (common, "CSS_PARTS"), (system, "CSS"), (ticket_detail, "CSS"),
+    (common, "CSS_PARTS"), (system, "CSS"),
     (tickets, "CSS"), (common, "CSS_MISC"), (efficiency, "CSS"), (evals, "CSS"), (routing, "CSS"),
     (routing_editor, "CSS"), (activity, "CSS"), (ci, "CSS"), (cockpit, "CSS"), (counts, "CSS"), (settings, "CSS"),
     (usage_chip, "CSS"),
@@ -49,7 +49,6 @@ SCRIPT_ORDER = (
     (tickets, "SCRIPT_TICKETS"), (counts, "SCRIPT"), (system, "SCRIPT_LOG"), (system, "SCRIPT_HEALTH"),
     (efficiency, "SCRIPT"), (usage_chip, "SCRIPT"), (evals, "SCRIPT"), (routing, "SCRIPT"),
     (routing_editor, "SCRIPT"), (cockpit, "SCRIPT"), (story, "SCRIPT_CORE"),
-    (ticket_detail, "SCRIPT"),
     (settings, "SCRIPT"), (common, "SCRIPT_TELEMETRY"), (system, "SCRIPT_COMPONENTS"), (inbox, "SCRIPT"),
     (machine, "SCRIPT"), (story, "SCRIPT"), (session_drawer, "SCRIPT"),
     (floor, "SCRIPT"),

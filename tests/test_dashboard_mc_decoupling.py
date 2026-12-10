@@ -24,7 +24,7 @@ DECOUPLED_MODULES = (
 )
 TOUCHED_MODULES = (
     "lib.dashboard_pages.machine", "lib.dashboard_pages.system",
-    "lib.dashboard_pages.story", "lib.dashboard_pages.ticket_detail",
+    "lib.dashboard_pages.story",
     "lib.dashboard_pages.journey_canvas",
     "lib.dashboard_pages.report", "lib.dashboard_pages.evals",
     "lib.dashboard_pages.efficiency", "lib.dashboard_pages.accounts",
@@ -41,11 +41,6 @@ SYSTEM_REEXPORTS = (
     "_LOG_KINDS", "_log_kinds", "_ANCHOR", "_matrix_key",
     "_valid_anchor", "_BROKEN_STATES", "broken_items", "_no_waiter_text",
     "_POLL_STATE", "_BUDGET_STATE", "version_drift",
-)
-TICKET_DETAIL_REEXPORTS = (
-    "PANELS", "_no_ticket", "VERBS", "HB_TONE", "HEARTBEAT_TONE", "TRACKER_NAMES", "PHONE",
-    "EXPOSURE_FIELDS", "LIVE_KINDS", "RECORD_FLAGS", "ROW_FROM_TICKET", "SECTION_ORDER", "_ENDED",
-    "TICKET_KINDS", "HOW", "END_PHASES", "STOP_TINT", "END_TINT", "JOURNEY_SUB", "JOURNEY_TAP",
 )
 JOURNEY_CANVAS_REEXPORTS = ("LANE", "TINT", "STOP")
 EFFICIENCY_REEXPORTS = (
@@ -111,7 +106,6 @@ def test_fresh_import(module: str) -> None:
 
 @pytest.mark.parametrize(("legacy_name", "owner_name", "symbols"), [
     pytest.param("system", "machine", SYSTEM_REEXPORTS, id="system-machine"),
-    pytest.param("ticket_detail", "story", TICKET_DETAIL_REEXPORTS, id="ticket_detail-story"),
     pytest.param("journey_canvas", "story", JOURNEY_CANVAS_REEXPORTS, id="journey_canvas-story"),
     pytest.param("efficiency", "accounts", EFFICIENCY_REEXPORTS, id="efficiency-accounts"),
     pytest.param("settings", "accounts", SETTINGS_REEXPORTS, id="settings-accounts"),
@@ -189,12 +183,13 @@ def _js_top_level_names(path: Path) -> set[str]:
     return names
 
 
-def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
+def test_ticket_detail_is_deleted_and_story_core_owns_its_bindings() -> None:
     from lib.dashboard_pages import story
 
+    old = ("dashboard_pages/ticket_detail.py", "dashboard_static/css/ticket_detail.css",
+           "dashboard_static/css/ticket_detail_phone.css", "dashboard_static/js/ticket_detail.js")
+    assert [path for path in old if (REPO_ROOT / "lib" / path).exists()] == []
     core = _js_top_level_names(JS_DIR / "story_core.js")
-    detail = _js_top_level_names(JS_DIR / "ticket_detail.js")
-    assert not core & detail, sorted(core & detail)
     assert {
         "DETAIL", "SEL", "journeys", "reducedMotion", "phoneQuery", "journeyResize", "whoTint", "holdsStill",
         "TILES", "ageTile", "troubleChips", "trackerText", "trackerSpan",
@@ -205,17 +200,8 @@ def test_story_core_and_ticket_detail_js_bindings_are_disjoint() -> None:
         "ticketRow", "PICK", "recordRow", "sameTicket", "resolveTicket", "RECORDS", "trackedInStatus", "recordsBehind", "recordPending", "recordNeedsRefresh", "loadRecords",
         "detailContext", "wireJourney", "heroStrip", "heroTags", "noTicket",
     } <= core
-    assert {"chartScroll", "flowModel"} <= detail
     assert story.SCRIPT_CORE.startswith(story.JOURNEY_SCRIPT)
     assert not re.search(r"__[A-Z]+__", story.SCRIPT_CORE)
-
-
-def test_story_and_story_core_read_no_ticket_detail_js_binding_but_flow_model() -> None:
-    detail = _js_top_level_names(JS_DIR / "ticket_detail.js")
-    for name in ("story.js", "story_core.js"):
-        toks = _JS_TOKEN.findall((JS_DIR / name).read_text(encoding="utf-8"))
-        refs = {tok for i, tok in enumerate(toks) if tok in detail and (i == 0 or toks[i - 1] != ".")}
-        assert refs <= {"flowModel"}, f"{name} reads ticket_detail.js bindings: {sorted(refs - {'flowModel'})}"
 
 
 SHELL_TO_MC_SHELL = frozenset({

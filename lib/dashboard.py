@@ -248,9 +248,9 @@ when it first reached a Shipped state, and `how` is "handed-off" when that
 state was handed-off. Its totals cover every job the ticket ever had; tokens
 and cost are null when no job reported them. `stopped` is set when the board
 puts the ticket in its Stopped column; a stuck flag on a state that is not a
-stop reads as stopped in "stuck". A record is shaped so the ticket page's
-`_detail_model({"flow": record}, chart)` reads it as it reads a job row. A
-job whose ticket is not tracked has no record.
+stop reads as stopped in "stuck". A record is shaped so the Story page's
+`detailModel({flow: record}, chart)` (story_core.js) reads it as it reads a
+job row. A job whose ticket is not tracked has no record.
 
 Inbox packets: inbox.json holds one packet per status.json ticket
 row whose `wait` is set, keyed by that row's tickets.json key. They are
@@ -3509,8 +3509,8 @@ def _ticket_record(
     qa: list[dict],
 ) -> dict:
     """A tracked ticket's tickets.json record, less its live jobs. Shaped so
-    the ticket page's `_detail_model({"flow": record}, chart)` reads it as it
-    reads a job row."""
+    the Story page's `detailModel({flow: record}, chart)` (story_core.js) reads
+    it as it reads a job row."""
     visits = flow["visits"]
     shipped = shipped_facts(chart, flow)
     if shipped is not None:

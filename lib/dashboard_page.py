@@ -15,7 +15,7 @@ from pathlib import Path
 from lib.dashboard_flow import flowmap_layout
 from lib.dashboard_pages import (  # noqa: F401
     activity, ci, cockpit, common, counts, efficiency, evals, floor, inbox, lanes, machine, mc_shell, qa_evidence,
-    routing, routing_editor, session_drawer, settings, slots, story, system, ticket_detail, tickets, usage_chip,
+    routing, routing_editor, session_drawer, settings, slots, story, system, tickets, usage_chip,
 )
 from lib.dashboard_pages.common import (  # noqa: F401
     _BOTS, _JOB_STATE, _PX_BAD, _PX_HEX, _PX_LINK, LIST_MAX, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN, PX_EFFECTS,
@@ -42,7 +42,7 @@ FONTS = (
 
 CSS = "".join((
     common.CSS_BASE, common.CSS_PANEL, slots.CSS, lanes.CSS, common.CSS_PARTS,
-    system.CSS, ticket_detail.CSS, tickets.CSS, common.CSS_MISC, efficiency.CSS, evals.CSS, routing.CSS,
+    system.CSS, tickets.CSS, common.CSS_MISC, efficiency.CSS, evals.CSS, routing.CSS,
     routing_editor.CSS, activity.CSS, ci.CSS, cockpit.CSS, counts.CSS, settings.CSS, usage_chip.CSS,
     inbox.CSS, mc_shell.CSS, machine.CSS, story.CSS, floor.CSS, session_drawer.CSS,
     common.CSS_TAIL,
@@ -51,7 +51,6 @@ SCRIPT = "".join((
     common.SCRIPT_HEAD, common.SCRIPT_GITHUB, mc_shell.SCRIPT, slots.SCRIPT, lanes.SCRIPT, ci.SCRIPT,
     activity.SCRIPT, tickets.SCRIPT_TICKETS, counts.SCRIPT, system.SCRIPT_LOG, system.SCRIPT_HEALTH, efficiency.SCRIPT,
     usage_chip.SCRIPT, evals.SCRIPT, routing.SCRIPT, routing_editor.SCRIPT, cockpit.SCRIPT, story.SCRIPT_CORE,
-    ticket_detail.SCRIPT,
     settings.SCRIPT, common.SCRIPT_TELEMETRY, system.SCRIPT_COMPONENTS, inbox.SCRIPT, machine.SCRIPT,
     story.SCRIPT, session_drawer.SCRIPT, floor.SCRIPT,
     common.SCRIPT_TAIL,
