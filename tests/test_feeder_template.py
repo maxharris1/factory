@@ -1722,3 +1722,116 @@ def test_ui_surface_warnings_ignores_fenced_and_non_design_headings(snippet: str
     warnings = ui_surface_warnings(body() + snippet, {"apps/web/src/App.tsx"}, ("apps/web/",), ())
     assert len(warnings) == 1
     assert "`apps/web/src/App.tsx`" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "\n<!--\n## Design\nAdd a design specification if needed.\n-->\n",
+        "\n<!-- ## Design -->\n",
+        "\n<!--\n## Design\n",
+        "\n<!-- a --> <!-- b\n## Design\n-->\n",
+        "\n## <!-- Design -->\n",
+        "\n> ## Design\n",
+        "\n- ## Design\n",
+        "\nExample:\n\n    ## Design\n",
+        "\n~~~markdown\n## Design\n~~~\n",
+        "\n<h2>Design</h2>\n",
+        "\nDesign\n======\n",
+        "\n## Design<!-- note -->er\n",
+        "\n## Design <!-- note --> notes\n",
+        "\n## Design <!-- unclosed\n",
+        "\n## Design \\<!-- guidance -->\n",
+        "\n## ![Design](mockup.png)\n",
+    ],
+    ids=[
+        "html-comment-block",
+        "html-comment-inline-block",
+        "unclosed-html-comment",
+        "split-html-comment",
+        "comment-only-heading",
+        "blockquote-heading",
+        "list-item-heading",
+        "indented-code-heading",
+        "tilde-fenced-heading",
+        "raw-html-h2",
+        "setext-h1",
+        "comment-inside-designer",
+        "comment-before-extra-words",
+        "unclosed-inline-comment",
+        "escaped-inline-comment",
+        "image-only-heading",
+    ],
+)
+def test_ui_surface_warnings_ignores_hidden_comment_and_nested_design_headings(snippet: str) -> None:
+    warnings = ui_surface_warnings(body() + snippet, {"ui/main.ts"}, ("ui/",), ())
+    assert len(warnings) == 1
+    assert "`ui/main.ts`" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "\n## Design <!-- guidance -->\n\nKeep the layout compact.\n",
+        "\n## <!-- guidance --> Design & UX Specification <!-- optional -->\n\nKeep it compact.\n",
+        "\n## Design <!-- note --> & UX\n\nKeep it compact.\n",
+        "\n## **Design** <!-- guidance -->\n\nKeep it compact.\n",
+        "\n## [Design](https://example.org/spec)\n\nSee linked mockup.\n",
+        "\n## Design &amp; UX Spec\n\nKeep it compact.\n",
+        "\nDesign\n------\n\nKeep it compact.\n",
+        "\nDesign <!-- guidance -->\n------\n\nKeep it compact.\n",
+        "\n<!--\n## Design\nplaceholder\n-->\n\n## Design\n\nReal spec.\n",
+        "\n<!-- a --> <!-- b\n## Design\nText <!-- close -->\n\n## Design\n\nReal spec.\n",
+        '\nSee [syntax](https://example.org "<!--").\n\n## Design\n\nReal spec.\n',
+        '\n<script>const s = "<!--";</script>\n\n## Design\n\nReal spec.\n',
+        '\n<div title="<!--">\n\n## Design\n\n</div>\n',
+    ],
+    ids=[
+        "trailing-inline-comment",
+        "surrounding-inline-comments",
+        "mid-heading-inline-comment",
+        "bold-with-inline-comment",
+        "linked-heading",
+        "entity-ampersand",
+        "setext-h2",
+        "setext-h2-with-comment",
+        "after-closed-html-comment",
+        "after-split-comment-closed-inline",
+        "after-link-title-comment-delimiter",
+        "after-script-comment-delimiter",
+        "after-html-attr-comment-delimiter",
+    ],
+)
+def test_ui_surface_warnings_accepts_actual_design_headings_with_comments_and_formatting(
+    snippet: str,
+) -> None:
+    assert ui_surface_warnings(body() + snippet, {"ui/main.ts"}, ("ui/",), ()) == ()
+
+
+def test_feeder_brief_ui_warning_distinguishes_hidden_comment_from_real_design_heading(
+    tmp_path: Path,
+) -> None:
+    factory_text = QA_FACTORY_MD.replace(
+        "  verify: verify-app\n",
+        "  verify: verify-app\n  paths:\n    - ui/\n",
+    )
+    hidden = body(extra="Touches: ui/main.ts\n\n<!--\n## Design\nAdd a design specification if needed.\n-->")
+    real = body(extra="Touches: ui/main.ts\n\n## Design <!-- guidance -->\nKeep the layout compact.")
+    assert parse_intake(hidden, ()).defects == ()
+    assert parse_intake(real, ()).defects == ()
+
+    feeder_hidden, github_hidden = map_feeder(tmp_path / "hidden", factory_text=factory_text)
+    github_hidden.issues[HOME] = [issue(7, body=hidden, template=False)]
+    assert len(feeder_hidden.feed_once().fed) == 1
+    _, brief_hidden = go_and_brief(github_hidden)
+    warnings_hidden = brief_hidden.split("### Ticket")[0].split("### Intake warnings")[1]
+    assert "ticket touches UI paths" in warnings_hidden
+    assert "`ui/main.ts`" in warnings_hidden
+
+    feeder_real, github_real = map_feeder(tmp_path / "real", factory_text=factory_text)
+    github_real.issues[HOME] = [issue(8, body=real, template=False)]
+    assert len(feeder_real.feed_once().fed) == 1
+    _, brief_real = go_and_brief(github_real)
+    head_real = brief_real.split("### Ticket")[0]
+    assert "### Intake warnings" not in head_real
+    assert "ticket touches UI paths" not in head_real

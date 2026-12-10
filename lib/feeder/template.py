@@ -14,7 +14,7 @@ from lib.brief_comment import FACTORY_MD_HEADING
 from lib.dispatch.types import StackParent
 from lib.dispatcher import Comment
 from lib.factory_md import FactoryContext
-from lib.feeder_gates import is_main_fix, path_matches
+from lib.feeder_gates import _strip_raw_html_comments, is_main_fix, path_matches
 from lib.handoff import Handoff, HandoffError, format_comment, parse_comment
 from lib.journeys import Journey, JourneyCode, QaCriterion, QaPlan, parse_features, problems, qa_tag
 from lib.pr_title import prefixed
@@ -38,7 +38,7 @@ BODY_LIMIT = 20_000
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
 _SECTION_HEADING = r"^(?:\*\*|__)?{name}(?:\*\*|__)?:?$"
 _DESIGN_HEADING = re.compile(
-    _SECTION_HEADING.format(name=r"design(?:\s*&\s*ux)?(?:\s+spec(?:ification)?)?"),
+    r"^design(?:\s*&\s*ux)?(?:\s+spec(?:ification)?)?(?:\s*:)?$",
     re.IGNORECASE,
 )
 _SECTIONS = {
@@ -132,11 +132,36 @@ def _unfenced(body: str) -> list[str]:
     return [line for index, line in enumerate((body or "").splitlines()) if index not in code]
 
 
+def _heading_text(inline: Token) -> str:
+    parts: list[str] = []
+    for child in inline.children or ():
+        if child.type in ("text", "code_inline"):
+            parts.append(child.content)
+        elif child.type in ("softbreak", "hardbreak"):
+            parts.append(" ")
+    return "".join(parts).strip()
+
+
 def _has_design_heading(body: str) -> bool:
-    for line in _unfenced(body):
-        heading = _HEADING.match(line)
-        if heading and 2 <= len(heading.group(1)) <= 4 and _DESIGN_HEADING.match(heading.group(2)):
-            return True
+    tokens = _MARKDOWN.parse(re.sub(r"\r\n?", "\n", body or ""))
+    in_comment = False
+    check_heading = False
+    for token in tokens:
+        if token.type == "html_block":
+            _, in_comment = _strip_raw_html_comments(token.content, in_comment=in_comment)
+            check_heading = False
+        elif token.type == "heading_open":
+            check_heading = not in_comment and token.level == 0 and token.tag in ("h2", "h3", "h4")
+        elif token.type == "inline":
+            if check_heading and _DESIGN_HEADING.match(_heading_text(token)):
+                return True
+            check_heading = False
+            if in_comment:
+                for child in token.children or ():
+                    if child.type == "html_inline":
+                        _, in_comment = _strip_raw_html_comments(child.content, in_comment=in_comment)
+        else:
+            check_heading = False
     return False
 
 
