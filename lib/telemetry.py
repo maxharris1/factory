@@ -1644,6 +1644,8 @@ _GEMINI_USAGE_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens")
 _AGY_ERROR_STATES = frozenset({"ERROR", "FAILED", "CANCELLED", "CANCELED", "DENIED"})
 _AGY_READ_TOOLS = frozenset({"read_file", "view_file"})
 _AGY_READ_PATH_KEYS = ("Path", "AbsolutePath", "file_path", "path")
+_AGY_EDIT_PATH_KEYS = ("TargetFile", "Path", "AbsolutePath", "file_path", "path")
+_AGY_NATIVE_TOOL = re.compile(r"[a-z]+(?:_[a-z]+)*")
 _AGY_COMMAND_OUTPUT = re.compile(
     r"\A(?:The tool's output was truncated(?:[^\r\n]*\r?\n){1,4}Here is a preview[^\r\n]*:(?:\r?\n)+)?"
     r"(?:(?:Created|Completed) At:[^\r\n]*\r?\n)*"
@@ -3298,7 +3300,9 @@ def skill_reads(root: str | None, log: Log) -> SkillReads | None:
 
 _ACTIVITY_PATH = re.compile(r"[A-Za-z0-9_./-]+")
 _COMMAND_NAME = re.compile(r"[A-Za-z0-9_.+-]+")
-_ENV_VALUED_OPTIONS = frozenset({"-u", "--unset", "-C", "--chdir"})
+_ENV_VALUED_SHORT = frozenset("uCSaP")
+_ENV_VALUED_LONG = frozenset({"--unset", "--chdir", "--split-string", "--argv0"})
+_ENV_SPLIT = ("-S", "--split-string")
 
 
 def _activity_path(root: Path | None, value: object, scrub: Callable[..., str]) -> str | None:
@@ -3350,6 +3354,46 @@ def _remote_activity_path(root: str, value: object) -> str | None:
     return "/".join(parts)
 
 
+def _env_command(args: list[str]) -> list[str] | None:
+    """The command `env <args>` runs, with -S/--split-string values split back in."""
+    args = list(args)
+    while args:
+        word = args.pop(0)
+        if word == "--":
+            break
+        if _ASSIGNMENT.match(word) or word == "-":
+            continue
+        if word.startswith("--"):
+            option, equals, value = word.partition("=")
+            if option in _ENV_VALUED_LONG and not equals:
+                if not args:
+                    return None
+                value = args.pop(0)
+            if option in _ENV_SPLIT:
+                try:
+                    args[:0] = shlex.split(value)
+                except ValueError:
+                    return None
+            continue
+        if not word.startswith("-"):
+            args.insert(0, word)
+            break
+        for index, flag in enumerate(word[1:], start=2):
+            if flag in _ENV_VALUED_SHORT:
+                value = word[index:]
+                if not value:
+                    if not args:
+                        return None
+                    value = args.pop(0)
+                if flag == "S":
+                    try:
+                        args[:0] = shlex.split(value)
+                    except ValueError:
+                        return None
+                break
+    return list(itertools.dropwhile(lambda word: _ASSIGNMENT.match(word), args))
+
+
 def _command_name(command: str) -> str | None:
     try:
         commands = _simple_commands(command)
@@ -3358,10 +3402,9 @@ def _command_name(command: str) -> str | None:
     for _, words, _ in commands:
         words = list(itertools.dropwhile(lambda word: word in _SHELL_WORDS or _ASSIGNMENT.match(word), words))
         if words and posixpath.basename(words[0]) == "env":
-            index = 1
-            while index < len(words) and (words[index].startswith("-") or _ASSIGNMENT.match(words[index])):
-                index += 2 if words[index] in _ENV_VALUED_OPTIONS else 1
-            words = words[index:]
+            words = _env_command(words[1:])
+            if words is None:
+                return None
         if not words:
             continue
         verb = posixpath.basename(words[0])
@@ -4255,7 +4298,8 @@ class Summary:
                 label = self._tool(tool_key.removesuffix("ToolCall") or tool_key)
                 path = args.get("path") or args.get("file_path") or args.get("filePath")
                 edit = not plan_call and any(word in lower for word in ("write", "edit", "delete", "patch"))
-                detail = self._path_detail(path) if edit or "read" in lower else None
+                file_tool = (edit or "read" in lower) and not lower.startswith("mcp")
+                detail = self._path_detail(path) if file_tool else None
                 step = self._step(
                     now, "tool", label, "running",
                     call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq, detail=detail,
@@ -4401,13 +4445,15 @@ class Summary:
         else:
             label = self._tool(name)
             edit = any(word in lower for word in ("write", "edit", "replace", "patch"))
-            read = lower.removeprefix("default_api:") in _AGY_READ_TOOLS
+            bare = lower.removeprefix("default_api:")
+            read = bare in _AGY_READ_TOOLS
             if edit:
-                path = params.get("TargetFile") or params.get("file_path") or params.get("path")
+                path = _first_str(params, _AGY_EDIT_PATH_KEYS)
                 self._touch(path)
             elif read:
                 path = _first_str(params, _AGY_READ_PATH_KEYS)
-            detail = self._path_detail(path) if edit or read else None
+            native = _AGY_NATIVE_TOOL.fullmatch(bare) is not None and not bare.startswith("mcp")
+            detail = self._path_detail(path) if (edit or read) and native else None
             step = self._step(
                 now, "tool", label, "running",
                 call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq, detail=detail,

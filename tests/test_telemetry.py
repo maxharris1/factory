@@ -4551,6 +4551,74 @@ def test_replay_command_detail_counts_tests_across_harnesses(tmp_path: Path, har
     assert [detail for _, _, detail in _tool_details(tmp_path)] == ["Running tests", "42 passed", "make", "make"]
 
 
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize(("name", "key"), [
+    ("write_to_file", "Path"), ("write_to_file", "TargetFile"), ("replace_file_content", "AbsolutePath"),
+    ("default_api:replace_file_content", "file_path"), ("multi_replace_file_content", "path"),
+])
+def test_replay_detail_names_gemini_edit_paths_under_every_key(
+    tmp_path: Path, remote: bool, name: str, key: str,
+) -> None:
+    repo = _checkout(tmp_path)
+    root = "/work/job" if remote else str(repo)
+    session, _, _, _ = _session(tmp_path, harness="gemini")
+    if remote:
+        session.summary.remote_checkout_root = root
+    else:
+        session.summary.checkout_root = repo
+    params = {key: f"{root}/src/main.py"}
+    session.consume(io.BytesIO(_stream(_agy_tool_step(name, params), _agy_tool_done(name, params, output="ok"))))
+    session.finish(0)
+    assert [detail for _, _, detail in _tool_details(tmp_path)] == ["src/main.py", "src/main.py"]
+
+
+@pytest.mark.parametrize(("harness", "name", "params"), [
+    ("gemini", "mcp:docs.write_note", {"path": "src/main.py"}),
+    ("gemini", "mcp:docs.read_file", {"Path": "src/main.py"}),
+    ("gemini", "mcp_docs_write_note", {"path": "src/main.py"}),
+    ("gemini", "docs__replace_file_content", {"AbsolutePath": "src/main.py"}),
+    ("gemini", "default_api:mcp_docs_edit", {"file_path": "src/main.py"}),
+    ("cursor", "mcpToolCall", {"toolName": "write_file", "path": "src/main.py"}),
+    ("cursor", "mcpWriteToolCall", {"path": "src/main.py"}),
+])
+def test_replay_detail_is_null_for_mcp_tools_named_like_file_tools(
+    tmp_path: Path, harness: str, name: str, params: dict,
+) -> None:
+    session, _, _, _ = _session(tmp_path, harness=harness)
+    session.summary.checkout_root = _checkout(tmp_path)
+    if harness == "gemini":
+        events = [_agy_tool_step(name, params), _agy_tool_done(name, params, output="ok")]
+    else:
+        events = [{"type": "tool_call", "subtype": "started", "call_id": "m", "tool_call": {name: {"args": params}}},
+                  {"type": "tool_call", "subtype": "completed", "call_id": "m",
+                   "tool_call": {name: {"result": {"success": {}}}}}]
+    session.consume(io.BytesIO(_stream(*events)))
+    session.finish(0)
+    details = _tool_details(tmp_path)
+    assert [kind for kind, _, _ in details] == ["tool_start", "tool_end"]
+    assert all(detail is None for _, _, detail in details)
+
+
+@pytest.mark.parametrize("command", [
+    "env --split-string='printf %s' hello",
+    "env -S 'printf %s' hello",
+    "env -S'printf %s' hello",
+    "env -iS 'printf %s' hello",
+    "env --split-string 'FOO=1 printf %s' hello",
+    "env -S '-i FOO=1 printf %s' hello",
+    "env --argv0 hello printf x",
+    "env -a hello printf x",
+    "env --unset=hello printf x",
+    "env -- printf hello",
+    "env -P /usr/bin printf hello",
+])
+def test_replay_command_detail_reads_the_executable_through_env_options(tmp_path: Path, command: str) -> None:
+    session, _, _, _ = _session(tmp_path)
+    session.consume(io.BytesIO(_stream(_use("run", "Bash", {"command": command}), _result("run", "hello"))))
+    session.finish(0)
+    assert [detail for _, _, detail in _tool_details(tmp_path)] == ["printf", "printf"]
+
+
 def test_replay_detail_is_null_while_scrubber_is_blind(tmp_path: Path) -> None:
     repo = _checkout(tmp_path)
     session, _, _, _ = _session(tmp_path, worker_env=True)
