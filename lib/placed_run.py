@@ -84,6 +84,7 @@ from lib.codex_sandbox import for_device
 from lib.device_monitor import remote_target
 from lib.device_pool import DevicePool, Placement, link_drop_detail, read_autostart, run_account
 from lib.harness_env import account_unset
+from lib.harnesses import claude_steer
 from lib.harnesses.resume_steer import RESUME_SPECS
 from lib.job_run import OUTPUT_GRACE_SECONDS, Budget
 from lib.job_state import (
@@ -159,14 +160,19 @@ def _remote_steer_runner(
 ) -> tuple[str, ...]:
     """`orch steer-run` words to start argv under, or none when the job cannot be steered.
 
-    It can be when the box has a steer spool, the harness's driver resumes
-    for steering (cursor, gemini) and the device names its factory_root.
+    It can be when the box has a steer spool, the device names its
+    factory_root, and either the harness's driver resumes for steering
+    (cursor, gemini) or argv is a Claude print run streaming stream-json.
     """
     if spool is None or not argv:
         return ()
     driver = harnesses.driver_for_command(os.path.basename(argv[0]), owner)
     root = device.factory_root_for(owner)
-    if driver is None or driver.name not in RESUME_SPECS or root is None:
+    if driver is None or root is None:
+        return ()
+    if driver.name not in RESUME_SPECS and not (
+        driver.name == claude_steer.DRIVER.name and claude_steer.streams_results(argv)
+    ):
         return ()
     return orch_runner(
         root, "steer-run", "--spool", run_file(target, "steer"),
@@ -285,6 +291,7 @@ class PlacedRun:
         output: Callable[[IO[bytes]], None] | None = None,
         budget: Budget | None = None,
         secret_env: tuple[str, str] | None = None,
+        steer: bool = True,
     ) -> int:
         """Launch the command detached on the device and follow it (#128).
 
@@ -301,6 +308,10 @@ class PlacedRun:
 
         With a `budget` (#199 r1), the launch carries what is left of it, so
         the device stops the run past it even when this runner is gone.
+
+        Without `steer`, it never starts the command under `orch steer-run`
+        and the follower rejects the job's steer requests: pass it only when
+        `output` applies the run's `orch_steer` budget lines (#4358).
         """
         assert self.target is not None
         # Factory, Nov 13: the waiter config is shared by every device, so a
@@ -308,6 +319,8 @@ class PlacedRun:
         # it) and keeps each --add-dir only where the device has it.
         device = for_device(command)
         steer_spool, runner = self._steering(device.argv, os.environ, self.log)
+        if not steer:
+            runner = ()
         start = start_script(
             self.target,
             device.argv,

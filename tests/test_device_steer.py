@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import array
+import fcntl
 import json
 import os
 import signal
 import subprocess
 import sys
+import termios
 import threading
 import time
 from pathlib import Path
@@ -765,11 +768,13 @@ def test_steer_run_runs_an_unsupported_argv_unchanged_and_rejects_steering(tmp_p
 
 
 FAKE_CLAUDE = """#!{python}
-import json, os, sys
+import json, os, signal, subprocess, sys
 from pathlib import Path
 
 state = Path(os.environ["FAKE_STATE"])
 (state / "argv.log").write_text(json.dumps(sys.argv[1:]))
+with (state / "pids").open("a") as pids:
+    pids.write(f"{{os.getpid()}}\\n")
 
 def emit(event):
     data = event if isinstance(event, bytes) else json.dumps(event).encode() + b"\\n"
@@ -778,8 +783,26 @@ def emit(event):
     sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
 
+if os.environ.get("FAKE_HELPER"):
+    sleeper = subprocess.Popen(["sleep", "90"], stdout=subprocess.DEVNULL)
+    (state / "helpers").write_text(f"{{sleeper.pid}}\\n")
+if os.environ.get("FAKE_RECORD_SIGNALS"):
+    def _record(sig, _):
+        with (state / "signals").open("a") as log:
+            log.write(f"{{signal.Signals(sig).name}}\\n")
+        emit({{"type": "system", "subtype": "shutdown", "payload": "z" * 200000}})
+        os._exit(128 + sig)
+    for _sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(_sig, _record)
 emit({{"type": "system", "subtype": "init", "session_id": "S-1"}})
 emit(b"not json \\xff\\n")
+if os.environ.get("FAKE_HOLD_STDIN"):
+    with (state / "stdin.log").open("ab") as log:
+        log.write(sys.stdin.buffer.readline())
+    holder = subprocess.Popen(["sleep", "90"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=True)
+    (state / "helpers").write_text(f"{{holder.pid}}\\n")
+    signal.pause()
 for frame in sys.stdin.buffer:
     with (state / "stdin.log").open("ab") as log:
         log.write(frame)
@@ -954,3 +977,88 @@ def test_steer_run_rejects_claude_requests_once_claude_has_exited(tmp_path: Path
     assert _outcomes(spool, [request]) == [("rejected", "session ended")]
     _, steer = _split_steer(reader.join())
     assert [(line["op"], line["status"]) for line in steer] == [(op, "rejected")]
+
+
+def _reap(proc: subprocess.Popen, state: Path) -> None:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+    for pid in _lines(state / "pids") + _lines(state / "helpers"):
+        if not _gone(int(pid)):
+            os.kill(int(pid), 9)
+
+
+@pytest.mark.parametrize("paused", [False, True], ids=["running", "paused"])
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_steer_run_ends_claudes_process_group_on_signal_and_flushes_its_output(
+    tmp_path: Path, signum: signal.Signals, paused: bool
+) -> None:
+    proc, reader, state, spool = _claude_steer_run(tmp_path, FAKE_HELPER="1", FAKE_RECORD_SIGNALS="1")
+    try:
+        _wait(lambda: (state / "stdin.log").exists() and (state / "helpers").exists(), "the brief and the helper")
+        if paused:
+            _steer(spool, "pause")
+        [claude] = [int(pid) for pid in _lines(state / "pids")]
+        [helper] = [int(pid) for pid in _lines(state / "helpers")]
+        proc.send_signal(signum)
+        assert proc.wait(10) == 128 + signum
+        assert _lines(state / "signals") == [signum.name]
+        assert _gone(claude) and _gone(helper)
+    finally:
+        _reap(proc, state)
+    child, steer = _split_steer(reader.join())
+    assert child == (state / "printed").read_bytes()
+    assert child.endswith(b'"payload": "' + b"z" * 200000 + b'"}\n')
+    assert [(line["op"], line["status"]) for line in steer] == ([("pause", "applied")] if paused else [])
+
+
+def test_steer_run_rejects_queued_claude_requests_when_claude_cannot_start(tmp_path: Path) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    queued = enqueue_request(spool, new_request(JOB, "nudge", "max", text="early", pin_to_pr=True))
+    proc = _steer_run(bin_dir, state, spool, "claude", ["no-such-claude", "-p"])
+    stdout, _ = proc.communicate(timeout=10)
+    assert proc.returncode == 127
+    assert _outcomes(spool, [queued]) == [("rejected", "session ended")]
+    _, steer = _split_steer(stdout)
+    assert steer == [{
+        "type": "orch_steer", "phase": None, "request_id": json.loads(queued.read_bytes())["id"], "op": "nudge",
+        "actor": "max", "status": "rejected", "detail": "session ended", "text": "early", "pinned_to_pr": True,
+        "budget": None, "paused": None, "cancel": False,
+    }]
+
+
+def _stdin_pipe_full(pid: int) -> bool:
+    try:
+        fd = os.open(f"/proc/{pid}/fd/0", os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        queued = array.array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, queued)
+        unmerged_tails = 2 * os.sysconf("SC_PAGE_SIZE")
+        return queued[0] >= max(fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ) - unmerged_tails, 1)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="needs /proc to see Claude's stdin fill")
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_steer_run_ends_on_signal_while_a_detached_helper_holds_claudes_full_stdin(
+    tmp_path: Path, signum: signal.Signals
+) -> None:
+    proc, reader, state, spool = _claude_steer_run(tmp_path, FAKE_HOLD_STDIN="1")
+    try:
+        _wait(lambda: (state / "stdin.log").exists() and (state / "helpers").exists(), "the brief and the holder")
+        for _ in range(2):
+            enqueue_request(spool, new_request(JOB, "nudge", "max", text="\U0001f600" * 4000))
+        [claude] = [int(pid) for pid in _lines(state / "pids")]
+        [holder] = [int(pid) for pid in _lines(state / "helpers")]
+        _wait(lambda: _stdin_pipe_full(claude), "the feeder to fill Claude's stdin", timeout=20)
+        proc.send_signal(signum)
+        assert proc.wait(30) == 128 + signum
+        assert not _gone(holder)
+    finally:
+        _reap(proc, state)
+    reader.join()

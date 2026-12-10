@@ -323,6 +323,10 @@ def _run_claude(spool: Path, job_id: str, argv: Sequence[str], out: _Output, sig
         bridge=bridge,
     )
     launch = claude_steer.steer_argv(argv)
+    if signals.received is not None:
+        steer.reject_queued()
+        out.flush(OUTPUT_GRACE_SECONDS)
+        return 128 + signals.received
     try:
         child = subprocess.Popen(launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
     except OSError as error:
@@ -342,15 +346,19 @@ def _run_claude(spool: Path, job_id: str, argv: Sequence[str], out: _Output, sig
         except subprocess.TimeoutExpired:
             pass
     steer.ledger.close()
+    steer.ledger.interrupt_acked.set()
     out.release(copier)
     deadline = time.monotonic() + STOP_GRACE_SECONDS
     while steer.stopped and signals.received is None and child.poll() is None and time.monotonic() < deadline:
         time.sleep(REAP_SECONDS)
     _end_group(child, signals.received or signal.SIGTERM)
+    steer._close(wait=False)
     copier.join(OUTPUT_GRACE_SECONDS)
     if copier.is_alive():
         out.release(copier, abandon=True)
         _log(f"{launch[0]} output is still open after its process group ended")
+    else:
+        child.stdout.close()
     feeder.join(steer.ack_retry_seconds + POLL_SECONDS)
     if not feeder.is_alive():
         steer.reject_queued()

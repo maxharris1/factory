@@ -1,4 +1,6 @@
+import io
 import json
+import math
 import os
 import signal
 import sqlite3
@@ -13,10 +15,19 @@ from typing import NamedTuple
 
 import pytest
 
-from lib import job_run, placed_run, steer_loop
+from lib import device_steer, job_run, placed_run, remote, steer_loop
 from lib.device_pool import DevicePool
-from lib.harnesses.resume_steer import NO_SESSION_ID, RESUME_TEXT, resume_command
-from lib.machines_yml import load_machines_yml
+from lib.harnesses.resume_steer import (
+    NO_SESSION_ID,
+    RESUME_TEXT,
+    Ack,
+    PauseBudget,
+    Record,
+    ResumeBudget,
+    SetPaused,
+    resume_command,
+)
+from lib.machines_yml import Device, load_machines_yml
 from lib.queue import Job, JobCancelledError, JobRequest, QueueError, SQLiteJobQueue
 from lib.steer_control import SPOOL_ENV, SteerRequest, enqueue_request, new_request
 from lib.steer_loop import SteerLoop
@@ -2648,3 +2659,181 @@ def test_cli_job_run_follows_a_remote_resume_harness_without_a_local_steer(tmp_p
     assert [launch["argv"][-1] for launch in _lines(tmp_path / "launches.jsonl")] == ["quick"]
     assert _ack(spool, request)["detail"] == "relayed to pc"
     assert "steer: off" not in done.stderr
+
+
+CLAUDE_STREAM = ["claude", "-p", "--output-format", "stream-json", "--verbose"]
+CLAUDE_TARGET = remote.RemoteTarget(
+    device="pc", alias="fakepc-claude-bot", user="claude-bot", workdir_root="/w", job_id="job1", tag="0" * 32,
+)
+
+
+def _claude_runner(argv: list[str], spool: Path | None, factory_root: str | None = "/home/{bot}/factory"):
+    device = Device(name="pc", slot_max=1, harnesses={"claude": "claude-bot"}, factory_root=factory_root)
+    return placed_run._remote_steer_runner(CLAUDE_TARGET, device, "claude", argv, spool)
+
+
+@pytest.mark.parametrize("argv", [
+    CLAUDE_STREAM,
+    ["/usr/local/bin/claude", "--print", "--output-format=stream-json"],
+    ["claude-harness", "-p", "--output-format", "stream-json"],
+], ids=["claude", "absolute-print", "claude-harness"])
+def test_remote_steer_runner_steers_a_streaming_claude_print_run(argv: list[str], tmp_path: Path) -> None:
+    assert _claude_runner(argv, tmp_path) == remote.orch_runner(
+        "/home/claude-bot/factory", "steer-run", "--spool", remote.run_file(CLAUDE_TARGET, "steer"),
+        "--job-id", "job1", "--harness", "claude", "--",
+    )
+
+
+@pytest.mark.parametrize(("argv", "spooled", "factory_root"), [
+    (CLAUDE_STREAM, False, "/home/{bot}/factory"),
+    (CLAUDE_STREAM, True, None),
+    (["claude", "-p"], True, "/home/{bot}/factory"),
+    (["claude", "-p", "--output-format", "json"], True, "/home/{bot}/factory"),
+    (["claude", "--output-format", "stream-json"], True, "/home/{bot}/factory"),
+    (["/opt/bin/run-claude", "-p", "--output-format", "stream-json"], True, "/home/{bot}/factory"),
+], ids=["no-spool", "no-factory-root", "no-output-format", "json-output", "not-print", "wrapper"])
+def test_remote_steer_runner_leaves_other_claude_runs_unsteered(
+    argv: list[str], spooled: bool, factory_root: str | None, tmp_path: Path
+) -> None:
+    assert _claude_runner(argv, tmp_path if spooled else None, factory_root) == ()
+
+
+@pytest.mark.parametrize("streaming", [True, False], ids=["stream-json", "plain"])
+def test_a_placed_claude_run_is_steered_only_when_it_streams_results(
+    streaming: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_detached_remote import acks, enqueue, launch_of, make_spool, placed_follow
+
+    argv = CLAUDE_STREAM if streaming else ["claude", "-p"]
+    spool = make_spool(tmp_path)
+    request = enqueue(spool)
+    budget = job_run.Budget(100.4, clock=lambda: 50.0, max_pause_seconds=1800)
+    transport, target, launch, run = placed_follow(monkeypatch, "claude", argv, spool, budget=budget)
+
+    runner = remote.orch_runner(
+        "/home/claude-bot/fac tory", "steer-run", "--spool", remote.run_file(target, "steer"),
+        "--job-id", "job1", "--harness", "claude", "--",
+    ) if streaming else ()
+    assert launch == launch_of(target, argv, runner, budget=1901 if streaming else 101, grace=math.ceil(budget.grace))
+    assert run.steers(argv) is streaming
+    assert len(transport.steers) == int(streaming)
+    assert acks(spool)[request.id]["status"] == ("applied" if streaming else "rejected")
+
+
+def _claude_steer_line(op: str, status: str, *actions, text: str | None = None, pinned: bool = False) -> bytes:
+    request = new_request("job1", op, "max", text=text, pin_to_pr=pinned)
+    return device_steer._steer_line(None, (
+        *actions, Ack(request.id, status, ""), Record("max", op, text, status, pinned),
+    ))
+
+
+CLAUDE_STEER_FEED = [
+    (_claude_steer_line("nudge", "applied", text="rebase", pinned=True), ("max", "nudge", "rebase", "applied", True),
+     False, False),
+    (_claude_steer_line("pause", "applied", PauseBudget(), SetPaused(True)), ("max", "pause", None, "applied", False),
+     True, True),
+    (_claude_steer_line("resume", "applied", ResumeBudget(), SetPaused(False)),
+     ("max", "resume", None, "applied", False), False, False),
+    (_claude_steer_line("stop", "applied"), ("max", "stop", None, "applied", False), False, False),
+]
+CLAUDE_EVENT = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}}).encode() + b"\n"
+
+
+@pytest.mark.parametrize("steered", [True, False], ids=["steered", "unsteered"])
+def test_remote_claude_steer_lines_drive_the_session_and_budget_only_when_steered(
+    steered: bool, tmp_path: Path
+) -> None:
+    from tests.test_telemetry import _driven, _row
+
+    session, db, _, messages, clock, _ = _driven(tmp_path, harness="claude")
+    (tmp_path / "twin").mkdir()
+    twin, _, _, _, twin_clock, _ = _driven(tmp_path / "twin", harness="claude")
+    budget = job_run.Budget(60, clock=lambda: clock["wall"])
+    callback = (lambda op: budget.pause() if op == "pause" else budget.resume()) if steered else None
+    rows = []
+    for line, row, paused, budget_paused in CLAUDE_STEER_FEED:
+        twin.consume(io.BytesIO(CLAUDE_EVENT))
+        session.consume(io.BytesIO(CLAUDE_EVENT), on_steer_budget=callback)
+        for wall in (clock, twin_clock):
+            wall["wall"] += 1
+        session.consume(io.BytesIO(line), on_steer_budget=callback)
+        session.flush()
+        if steered:
+            rows.append(row)
+        assert json.loads(_row(db)["attention"])["paused"] is (paused and steered), line
+        assert budget.paused is (budget_paused and steered), line
+    assert session.summary.events == twin.summary.events
+    session.finish(0)
+    stream = [json.loads(entry) for entry in (tmp_path / "state" / "stream.jsonl").read_text().splitlines()]
+    assert [(r["actor"], r["op"], r["text"], r["status"], r["pinned_to_pr"])
+            for r in stream if r["kind"] == "steer"] == rows
+    assert messages == []
+
+
+TELEMETRY_OFF_MACHINES = """\
+devices:
+  - name: box
+    local: true
+    enabled: false
+    slot_max: 3
+    harnesses: {{{harness}: {harness}-bot}}
+  - name: pc
+    tailscale_name: pc.example.ts.net
+    slot_max: 3
+    harnesses: {{{harness}: {harness}-bot}}
+    workdir_root: {root}/remote/{{bot}}/work
+    ssh_alias: fakepc-{{bot}}
+    factory_root: {root}/factory
+"""
+ACKED_WORKER = (
+    "import glob, json, os, sys, time\n"
+    "deadline = time.monotonic() + 30\n"
+    "def acked():\n"
+    "    return all('ack' in json.load(open(p)) for p in glob.glob(os.path.join(os.environ['BOX_SPOOL'], '*.json')))\n"
+    "while not acked() and time.monotonic() < deadline:\n"
+    "    time.sleep(0.05)\n"
+    "open(os.environ['FAKE_LOG'], 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+)
+
+
+@pytest.mark.parametrize(("harness", "argv"), [
+    ("claude", ["claude", "-p", "--output-format", "stream-json", "--verbose"]),
+    ("gemini", ["agy", *HARNESSES["gemini"][1:]]),
+])
+def test_cli_job_run_does_not_steer_a_remote_run_with_telemetry_off(
+    harness: str, argv: list[str], tmp_path: Path
+) -> None:
+    from lib.remote_follow import STEER_UNAVAILABLE
+    from tests.test_remote_start import Ssh
+
+    _, job, machines = _claimed(tmp_path, harness, TELEMETRY_OFF_MACHINES.format(harness=harness, root=tmp_path))
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    request = new_request(job.id, "pause", "alice")
+    enqueue_request(spool, request)
+    relay = tmp_path / "relay.jsonl"
+    _fake(tmp_path / "factory" / "bin", "orch", (
+        "import json, os, sys\n"
+        f"open({str(relay)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "argv = sys.argv[sys.argv.index('--') + 1:]\n"
+        "os.execvp(argv[0], argv)\n"
+    ))
+    worker_bin = _fake(tmp_path / "worker-bin", argv[0], ACKED_WORKER).parent
+    home = tmp_path / "worker-home"
+    home.mkdir()
+    (home / ".bash_profile").write_text(
+        f"export PATH={worker_bin}:$PATH FAKE_LOG={tmp_path / 'launches.jsonl'} BOX_SPOOL={spool}\n")
+    ssh = Ssh(tmp_path)
+    (ssh.hosts / f"fakepc-{harness}-bot").write_text(f"{harness}-bot")
+    command, environ = _cli_command(
+        tmp_path, f"{harness}-bot", job, machines, argv,
+        HOME=str(tmp_path), **ssh.env(), FAKE_SSH_HOME=str(home), ORCH_TELEMETRY="off", **{SPOOL_ENV: str(spool)},
+    )
+
+    done = subprocess.run(command, env=environ, stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=60, check=False)
+
+    assert done.returncode == 0, done.stderr
+    assert _lines(relay) == [], "no budget consumer, so the device must not steer the run"
+    assert _lines(tmp_path / "launches.jsonl") == [argv[1:]]
+    assert (_ack(spool, request)["status"], _ack(spool, request)["detail"]) == ("rejected", STEER_UNAVAILABLE)

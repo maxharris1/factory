@@ -775,6 +775,7 @@ def _job_run_command(argv: list[str]) -> int:
                     output=remote_output,
                     budget=budget,
                     secret_env=secret_binding,
+                    steer=session is not None,
                 ),
                 beat=beat,
                 interval=interval,

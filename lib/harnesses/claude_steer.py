@@ -211,7 +211,7 @@ class ClaudeSteer:
         try:
             tee_output(self.session.consume, self.observe)(stdout)
         finally:
-            self._close()  # Claude can exit without a result frame.
+            self._close(wait=False)  # Claude can exit without a result frame.
 
     def observe(self, event: dict[str, Any]) -> None:
         if self.ledger.observe(event):
@@ -319,11 +319,17 @@ class ClaudeSteer:
             self._stdin.write(data)
             self._stdin.flush()
 
-    def _close(self) -> None:
+    def _close(self, *, wait: bool = True) -> None:
+        """Close Claude's stdin; with wait=False, skip it while a write holds the lock (#4358)."""
         self.ledger.closed = True
-        with self._lock, contextlib.suppress(OSError, ValueError):
-            if self._stdin is not None:
-                self._stdin.close()
+        if not self._lock.acquire(blocking=wait):
+            return
+        try:
+            with contextlib.suppress(OSError, ValueError):
+                if self._stdin is not None:
+                    self._stdin.close()
+        finally:
+            self._lock.release()
 
 
 OPS: Mapping[str, Callable[[ClaudeSteer, SteerRequest], Outcome]] = {
