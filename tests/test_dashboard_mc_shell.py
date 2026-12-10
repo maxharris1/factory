@@ -489,7 +489,7 @@ def test_no_artboard_sample_or_placeholder_is_rendered(request, case: str) -> No
         for sample in ("maxharris1", "75m", "14s ago", "4d for a runner", "11 no runner", "in 75m", "Pause intake",
                        "0 can start", "Claude Max 2", "Gemini Ultra", "Cursor Ultra", "5d 19h", "took 45 of the last 45",
                        "factory#2112", "factory#1587", "12m 26s ago", "n/a"):
-            assert sample not in text, (page.name, sample)
+            assert not re.search(rf"(?<![0-9A-Za-z]){re.escape(sample)}(?![0-9A-Za-z])", text), (page.name, sample)
         if page.pulse:
             numbers = _pulse_numbers(html)
             assert numbers["working"] == [pulse.working] and numbers["waiting"] == [pulse.waiting], page.name

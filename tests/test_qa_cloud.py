@@ -6694,7 +6694,7 @@ def test_local_docker_telemetry_healthy_adoption_preserves_prior_redaction_when_
             lambda: rotated_path.exists() and "step-05" in _rotating_log_text(stream_path)
         )
         lab.tick()
-        before_combined = rotated_path.read_text(encoding="utf-8") + stream_path.read_text(encoding="utf-8")
+        before_combined = _rotating_log_text(rotated_path) + _rotating_log_text(stream_path)
         assert phrase_a not in before_combined
 
         first_entry = lab.worker._telemetry[lane_id]
@@ -6714,10 +6714,7 @@ def test_local_docker_telemetry_healthy_adoption_preserves_prior_redaction_when_
         lab.tick(2)
         assert lab.header()["result"] == "PASS"
 
-        after_combined = (
-            (rotated_path.read_text(encoding="utf-8") if rotated_path.exists() else "")
-            + stream_path.read_text(encoding="utf-8")
-        )
+        after_combined = _rotating_log_text(rotated_path) + _rotating_log_text(stream_path)
         assert phrase_a not in after_combined
         assert phrase_b not in after_combined
         assert "post-restart" in after_combined

@@ -439,7 +439,7 @@ def test_the_default_boot_serves_the_ticket_qa_site_for_all_five_kinds_and_hidde
 
 
 def test_the_default_boot_serves_the_inbox_briefs_site_with_ready_neutral_and_polled_briefs(tmp_path: Path) -> None:
-    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="1")
+    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="2")
     try:
         before: list[str] = []
         url = ready_url(process, before=before)
