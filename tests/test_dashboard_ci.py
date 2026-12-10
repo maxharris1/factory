@@ -20,7 +20,7 @@ from tests.test_dashboard import NOW, add_job, add_ticket, seeded
 from tests.test_dashboard_floor import CI_ROW, _block, _blocks, _work
 from tests.test_dashboard_story import _panel, _query, _story
 from tests.dashboard_test_support import CHROME, Browser, _page_with_status_stub, needs_chrome
-from tests.dashboard_test_support import BAR, POLL_HARNESS, _no_script, _section, needs_node, run_harness
+from tests.dashboard_test_support import BAR, POLL_HARNESS, _no_script, needs_node, run_harness
 from tests.dashboard_test_support import (
     CI_HEAD_A as HEAD_A,
     CI_HEAD_B as HEAD_B,
@@ -45,20 +45,6 @@ def ci_snapshot(tmp_path: Path) -> dict:
 def _popup(snapshot: dict, ticket: str = "12") -> str:
     row = {"repo": REPO, "ticket_id": ticket, "source": None, "tracker": "github"}
     return ci_popup(snapshot, f"{REPO}#{ticket}", row)
-
-
-def _ci_lane(html: str) -> str:
-    start = html.index('<div class="lane" data-device="ci"')
-    depth = 0
-    for tag in re.finditer(r"<(/?)div\b[^>]*>", html[start:]):
-        depth += -1 if tag.group(1) else 1
-        if depth == 0:
-            return html[start : start + tag.end()]
-    raise AssertionError("unclosed CI lane")
-
-
-def _lane(snapshot: dict) -> str:
-    return _ci_lane(_no_script(render_pages(snapshot)["index.html"]))
 
 
 def _text(markup: str) -> str:
@@ -117,9 +103,6 @@ def test_the_lane_cards_link_pr_and_head_and_the_popup_links_job_logs(tmp_path: 
     for href in (f"https://github.com/{REPO}/pull/113", f"https://github.com/{REPO}/commit/{HEAD_B[:7]}"):
         assert f'href="{href}"' in row, href
     assert f'data-ci="{REPO}#12"' in row.split('<div class="fl-stalled">')[1]
-    lane = _lane(snapshot)
-    for href in (f"https://github.com/{REPO}/pull/112", f"https://github.com/{REPO}/commit/{HEAD_A[:7]}"):
-        assert f'href="{href}"' in lane, href
     checks = _checks(tmp_path, _with_pr(snapshot, "13", "113"), "13")
     assert f'href="https://github.com/{REPO}/actions/runs/9100/job/9102"' in checks
     assert HEAD_C[:7] not in row and HEAD_B not in row
@@ -322,9 +305,6 @@ def test_the_script_draws_a_rerun_as_the_server_does(tmp_path: Path) -> None:
     assert _fl_ci_drawn(tmp_path, snapshot) == _fl_ci(snapshot)
 
 
-IDS = BAR + ["hud", "lanes", "just-happened", "intake"]
-
-
 def _moved(snapshot: dict, seconds: int, status: str, conclusion: str | None = None) -> dict:
     later = copy.deepcopy(snapshot)
     later["generated_at_epoch"] += seconds
@@ -369,7 +349,7 @@ def test_the_script_redraws_the_lane_live_as_the_server_draws_it(tmp_path: Path)
 def test_the_ticket_page_script_draws_the_ci_popup_as_the_server_does(tmp_path: Path) -> None:
     snapshot = ci_snapshot(tmp_path)
     address = f"{REPO}#13"
-    card = re.search(r'<a class="cover" href="([^"]+)"', _lane(snapshot).split('data-ci="maxharris1/cleffy#13"')[1])
+    card = re.search(r'<a class="cover" href="([^"]+)"', _fl_ci(snapshot).split('data-ci="maxharris1/cleffy#13"')[1])
     assert card.group(1).replace("&amp;", "&") == "ticket.html#t=maxharris1%2Fcleffy%2313&ci=1"
     server = ticket_view(snapshot, address, open_ci=True)
     dialog = server[server.index("<dialog"):server.index("</dialog>") + 9]
@@ -532,7 +512,7 @@ def test_the_script_draws_a_compact_card_as_the_server_does(tmp_path: Path, name
 
 
 def write_screenshots(out: Path) -> list[Path]:
-    html = _page_with_status_stub(compact_snapshot(Path(tempfile.mkdtemp())), "index.html")
+    html = _page_with_status_stub(compact_snapshot(Path(tempfile.mkdtemp())), "floor.html")
     chrome = Browser()
     try:
         paths = []
@@ -656,23 +636,11 @@ def test_a_queued_update_names_its_stale_ci_in_the_queue_lane(tmp_path: Path) ->
     (row,) = [r for r in snapshot["queued"] if r["job"] == "j-upd-16"]
     assert row["ci_cause"] == STALE_CAUSE
     assert all("ci_cause" not in r for r in snapshot["queued"] if r["job"] != "j-upd-16")
-    html = _no_script(render_pages(snapshot)["index.html"])
-    queue = html[html.index('id="queue"'):]
-    assert STALE_CAUSE in queue
-    assert queue.index(STALE_CAUSE) > queue.index(f"{REPO.split('/')[1]}#16")
 
 
 @needs_node
-def test_the_script_draws_a_stale_ci_queue_row_and_card_as_the_server_does(tmp_path: Path) -> None:
-    from lib.dashboard_page import page_script
+def test_the_script_draws_a_stale_ci_card_as_the_server_does(tmp_path: Path) -> None:
     snapshot = snapshot_with(tmp_path, behind_with_progress_fixture)
-    card = _fl_ci_drawn(tmp_path / "floor", snapshot)
+    card = _fl_ci_drawn(tmp_path, snapshot)
     assert card == _fl_ci(snapshot)
     assert STALE_CAUSE in card
-    script = page_script(snapshot.get("statechart"))
-    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "main", IDS, [["snap", ["lanes"]]])
-    drawn = out["steps"][0]["snap"]["lanes"]
-    server = _section(_no_script(render_pages(snapshot)["index.html"]), "lanes")
-    queue = drawn[drawn.index('id="queue"'):]
-    assert STALE_CAUSE in queue
-    assert queue[:queue.index("</ul>")] == server[server.index('id="queue"'):][:queue.index("</ul>")]

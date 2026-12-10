@@ -9,14 +9,13 @@ from pathlib import Path
 import pytest
 
 from lib import telemetry
-from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collect_snapshot, render_page, render_pages
+from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collect_snapshot, render_page
 from lib.dashboard_pages import common
 from lib.orch_yml import OrchConfig, QaWorkerConfig
 from tests import dashboard_test_support as layout
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
 from tests.dashboard_test_support import (
     AGENT_URL,
-    BAR,
     CHART,
     EVIDENCE_ROOT,
     QA_REPO as REPO,
@@ -26,10 +25,7 @@ from tests.dashboard_test_support import (
     _dom_text as _text,
     _lane,
     _legacy_run,
-    _no_script,
     _run,
-    _run_page,
-    _section,
 )
 
 RUNNING = ("500", "run-500")
@@ -294,48 +290,6 @@ def test_the_script_draws_the_qa_lines_like_the_server(tmp_path: Path, snapshot:
     ) in out["html"]["pipeline"]
     malformed = _malformed(snapshot)
     assert _script(tmp_path / "malformed", malformed)["html"]["pipeline"] == _server(malformed)["pipeline"]
-
-
-def _qa_lane(lanes: str) -> str:
-    start = lanes.index('<div class="lane" data-device="qa">')
-    return lanes[start:re.compile(r'<div class="lane[" ]').search(lanes, start + 1).start()]
-
-
-def test_ac3_the_lanes_page_shows_open_lanes_against_the_cap_and_queued_qa_jobs(snapshot: dict) -> None:
-    lane = _qa_lane(_section(_no_script(render_pages(snapshot)["index.html"]), "lanes"))
-    items = re.findall(r"<li>(.*?)</li>", lane)
-    text = [re.sub(r"<[^>]+>", " ", item).split() for item in items]
-    assert text == [
-        ["claude-cloud", "2", "/", "2", "lanes", "at", "cap"],
-        ["cursor-cloud", "0", "/", "2", "lanes"],
-        ["local-docker", "0", "/", "2", "lanes"],
-        ["maxharris1/cleffy", "2", "waiting"],
-        [REPO, "1", "waiting"],
-    ]
-    assert '<div class="sub">3 waiting</div>' in lane
-
-
-def test_ac3_without_a_cap_the_lane_shows_a_question_mark(snapshot: dict) -> None:
-    capless = {**snapshot, "qa": {**snapshot["qa"], "cap": None}}
-    lane = _qa_lane(_section(_no_script(render_pages(capless)["index.html"]), "lanes"))
-    assert "2 / ? lanes" in lane and "at cap" not in lane
-
-
-def test_ac3_the_qa_lane_is_left_out_when_nothing_is_open_or_queued(snapshot: dict) -> None:
-    quiet = {**snapshot, "qa": {**snapshot["qa"], "queued": [],
-                                "runners": [{"runner": "claude-cloud", "open": 0}, {"runner": "cursor-cloud", "open": 0}]}}
-    assert 'data-device="qa"' not in render_pages(quiet)["index.html"]
-
-
-@layout.needs_node
-def test_ac3_the_script_draws_the_qa_lane_like_the_server(tmp_path: Path, snapshot: dict) -> None:
-    server = _qa_lane(_section(_no_script(render_pages(snapshot)["index.html"]), "lanes"))
-    script = _run_page(tmp_path / "busy", snapshot, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
-    assert _qa_lane(script) == server
-    quiet = {**snapshot, "qa": {**snapshot["qa"], "queued": [],
-                                "runners": [{"runner": "claude-cloud", "open": 0}, {"runner": "cursor-cloud", "open": 0}]}}
-    bare = _run_page(tmp_path / "quiet", quiet, "main", BAR + ["hud", "lanes"])["html"]["lanes"]
-    assert 'data-device="qa"' not in bare
 
 
 def _one_ticket(tmp_path: Path, build) -> dict:
