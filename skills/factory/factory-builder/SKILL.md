@@ -7,7 +7,7 @@ description: Route a factory plan, build or fix job through curated headless pst
 
 For a light plan (`detail.plan_mode="light"`), read your harness adapter and do the brief's Method yourself in one pass. The light plan needs only this router and the adapter. Post the plan handoff when you finish.
 
-For a full plan or build, read `skills/factory/headless-engineering/SKILL.md` and the scoped files the brief lists at their absolute paths under the deployed factory checkout (never the job's worktree). A full plan also reads `skills/factory/headless-plan/SKILL.md`. A build reads `<pstack>/skills/tdd/SKILL.md`, `<kit>/deslop/SKILL.md`, `<pstack>/skills/principle-prove-it-works/SKILL.md`, and `<pstack>/agents/comment-sicko.md`. A fix or CI-fix job on an already-open PR reads only this router, `<pstack>/skills/tdd/SKILL.md`, `<kit>/deslop/SKILL.md`, and `<pstack>/skills/principle-prove-it-works/SKILL.md`. `<pstack>` is the deployed factory checkout's `skills/pstack`, and `<kit>` is its `skills/cursor-team-kit`. Then read your harness adapter. Claude reads `<pstack>/docs/harness/claude-code.md`. Codex reads `skills/factory/harness/codex.md`. Cursor reads `skills/factory/harness/cursor.md`. Gemini reads `skills/factory/harness/gemini.md`.
+For a full plan or build, read `skills/factory/headless-engineering/SKILL.md` and the scoped files the brief lists at their absolute paths under the deployed factory checkout (never the job's worktree). A full plan also reads `skills/factory/headless-plan/SKILL.md`. A build reads `<pstack>/skills/tdd/SKILL.md`, `<pstack>/skills/principle-prove-it-works/SKILL.md`, and `<pstack>/agents/comment-sicko.md`. A fix or CI-fix job on an already-open PR reads only this router, `<pstack>/skills/tdd/SKILL.md`, and `<pstack>/skills/principle-prove-it-works/SKILL.md`. `<pstack>` is the deployed factory checkout's `skills/pstack`. Then read your harness adapter. Claude reads `<pstack>/docs/harness/claude-code.md`. Codex reads `skills/factory/harness/codex.md`. Cursor reads `skills/factory/harness/cursor.md`. Gemini reads `skills/factory/harness/gemini.md`.
 
 In headless factory mode, the brief, this router, and the curated headless skills take precedence over interactive IDE triggers in vendored pstack skills: never invoke a vendored pstack skill this router does not name, `shipping.md`, or `AskQuestion` when operating as a factory worker. The brief wins over this skill where the two differ.
 
@@ -26,7 +26,7 @@ Follow `skills/factory/headless-engineering/SKILL.md` using the block matching t
 ### Before ready
 
 2. Reach code-ready before `ready`, as Autopilot-full step 2 says, in this order:
-   - Strip slop with `<kit>/deslop/SKILL.md` over the diff.
+   - Strip slop over the diff per `skills/factory/headless-engineering/SKILL.md` (remove narrating comments, dead defensive guards, and unrelated edits).
    - On a first build only, if your diff adds comments or docstrings, run one cheap-tier `<pstack>/agents/comment-sicko.md` pass (`judgment and prose` model line) over the diff. Skip it on fix jobs and when your diff adds no comments.
    - Rebase on the current base and push the ticket branch with `--force-with-lease` only on a first build; on a fix round for an already-reviewed PR, commit on top of the reviewed head and push without rebasing onto the base unless there is a merge conflict. The ticket branch has one writer, so it is not a shared branch. Never rewrite the base.
    - Run the repo's checks for the touched paths on the committed head.

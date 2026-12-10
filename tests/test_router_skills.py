@@ -219,7 +219,6 @@ def test_builder_states_the_owner_duties() -> None:
     for phrase in (
         "Autopilot-full step 2",
         "`--force-with-lease`",
-        "<kit>/deslop/SKILL.md",
         "<pstack>/agents/comment-sicko.md",
         "<pstack>/skills/principle-prove-it-works/SKILL.md",
         "skills/factory/headless-engineering/SKILL.md",
@@ -227,6 +226,7 @@ def test_builder_states_the_owner_duties() -> None:
         "checks for the touched paths",
     ):
         assert phrase in text, f"builder does not say {phrase!r}"
+    assert "<kit>/deslop/SKILL.md" not in text
 
 
 def test_builder_routes_through_curated_headless_skills() -> None:

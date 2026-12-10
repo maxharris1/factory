@@ -18,11 +18,11 @@ import yaml
 
 from lib.machines_yml import BOT_TOKEN, workdir_problem
 from lib.pstack_models import brief_lines
-from lib.pstack_pin import FACTORY_DIR, KIT_DIR, PSTACK_DIR, ROOT, load_pin
+from lib.pstack_pin import FACTORY_DIR, PSTACK_DIR, ROOT, load_pin
 
 _SKILL_PATH = re.compile(r"^\.claude/skills/[a-z0-9-]+/SKILL\.md$")
 _UNREADABLE = (OSError, ValueError, yaml.YAMLError)
-_SECTION_DIRS = {"files": PSTACK_DIR, "factory": FACTORY_DIR, "kit": KIT_DIR}
+_SECTION_DIRS = {"files": PSTACK_DIR, "factory": FACTORY_DIR}
 
 
 @dataclass(frozen=True)
@@ -47,10 +47,6 @@ def _factory(rel: str) -> Pinned:
     return Pinned("factory", rel)
 
 
-def _kit(rel: str) -> Pinned:
-    return Pinned("kit", rel)
-
-
 BUILDER_ROUTER = _factory("factory-builder/SKILL.md")
 REVIEWER_ROUTER = _factory("factory-reviewer/SKILL.md")
 HEADLESS_ENGINEERING = _factory("headless-engineering/SKILL.md")
@@ -67,7 +63,6 @@ BUILDER_CORE_FILES = (
     HEADLESS_ENGINEERING,
 )
 BUILD_ONLY_FILES = (
-    _kit("deslop/SKILL.md"),
     _pstack("skills/principle-prove-it-works/SKILL.md"),
     *AGENT_FILES,
 )
@@ -83,7 +78,6 @@ REVIEWER_SCOPED_FILES = (
 FIX_FILES = (
     BUILDER_ROUTER,
     _pstack("skills/tdd/SKILL.md"),
-    _kit("deslop/SKILL.md"),
     _pstack("skills/principle-prove-it-works/SKILL.md"),
 )
 
@@ -203,7 +197,7 @@ def resolve(
         pin = load_pin(pin_root)
     except _UNREADABLE as exc:
         return f"skills/skills.lock cannot be read ({exc})"
-    pinned = {"files": pin.hashes(), "factory": pin.factory_hashes(), "kit": pin.kit_hashes()}
+    pinned = {"files": pin.hashes(), "factory": pin.factory_hashes()}
     files = (*scope.files, adapter)
     missing = [item.under(factory_root) for item in files if item.rel not in pinned[item.section]]
     if missing:

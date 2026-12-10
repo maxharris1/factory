@@ -688,14 +688,15 @@ def test_first_cap_grant_repeat_site_includes_auto_extra_comments(tmp_path: Path
         DispatcherBase._registration = original_reg  # type: ignore[method-assign]
 
 
-def test_brief_skills_includes_kit_deslop_and_inline_avoids_duplicate_ac_prefix() -> None:
+def test_brief_skills_omits_kit_deslop_and_inline_avoids_duplicate_ac_prefix() -> None:
     from lib.brief.common import TicketText
     from lib.brief.inline import ticket_section
     from lib.brief.skills import builder_files
     from lib.pstack_pin import ROOT
 
-    paths = [item.path for item in builder_files("build")]
-    assert "skills/cursor-team-kit/deslop/SKILL.md" in paths
+    for action in ("build", "fix"):
+        paths = [item.path for item in builder_files(action)]
+        assert "skills/cursor-team-kit/deslop/SKILL.md" not in paths
 
     text = TicketText(
         brief=None,
