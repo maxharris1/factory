@@ -14,7 +14,6 @@ select = ["E9", "F", "B006", "B018"]
 "lib/dashboard_pages/journey_canvas.py" = ["F401"]
 # Legacy dashboard pages currently being retired by the Mission Control PR train
 "lib/dashboard_pages/evals.py" = ["F401", "F811"]
-"lib/dashboard_pages/lanes.py" = ["F401", "F811"]
 "lib/dashboard_pages/system.py" = ["F401", "F811"]
 
 [tool.mypy]

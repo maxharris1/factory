@@ -11,9 +11,8 @@ import pytest
 import lib.dashboard_page as page
 from lib.dashboard_flow import load_chart
 from lib.dashboard_pages import (
-    activity, backlog, ci, common, efficiency, evals, floor, inbox, lanes, machine, mc_shell, routing,
+    backlog, ci, common, efficiency, evals, floor, inbox, machine, mc_shell, routing,
     routing_editor, session_drawer, settings, slots, story, system, tickets,
-    usage_chip,
 )
 from tests.golden.pages import (
     render, sha, snapshots, split, substitutions,
@@ -34,20 +33,19 @@ MC_PAGE_ORDER = (
 )
 
 CSS_ORDER = (
-    (common, "CSS_BASE"), (common, "CSS_PANEL"), (slots, "CSS"), (lanes, "CSS"),
+    (common, "CSS_BASE"), (common, "CSS_PANEL"), (slots, "CSS"),
     (common, "CSS_PARTS"), (system, "CSS"),
     (tickets, "CSS"), (common, "CSS_MISC"), (efficiency, "CSS"), (evals, "CSS"), (routing, "CSS"),
-    (routing_editor, "CSS"), (activity, "CSS"), (ci, "CSS"), (settings, "CSS"),
-    (usage_chip, "CSS"),
+    (routing_editor, "CSS"), (ci, "CSS"), (settings, "CSS"),
     (inbox, "CSS"), (mc_shell, "CSS"), (machine, "CSS"), (story, "CSS"), (floor, "CSS"),
     (session_drawer, "CSS"),
     (common, "CSS_TAIL"),
 )
 SCRIPT_ORDER = (
     (common, "SCRIPT_HEAD"), (common, "SCRIPT_GITHUB"), (mc_shell, "SCRIPT"), (slots, "SCRIPT"),
-    (lanes, "SCRIPT"), (ci, "SCRIPT"), (activity, "SCRIPT"),
+    (ci, "SCRIPT"),
     (tickets, "SCRIPT_TICKETS"), (system, "SCRIPT_LOG"), (system, "SCRIPT_HEALTH"),
-    (efficiency, "SCRIPT"), (usage_chip, "SCRIPT"), (evals, "SCRIPT"), (routing, "SCRIPT"),
+    (efficiency, "SCRIPT"), (evals, "SCRIPT"), (routing, "SCRIPT"),
     (routing_editor, "SCRIPT"), (story, "SCRIPT_CORE"),
     (settings, "SCRIPT"), (common, "SCRIPT_TELEMETRY"), (system, "SCRIPT_COMPONENTS"), (inbox, "SCRIPT"),
     (machine, "SCRIPT"), (story, "SCRIPT"), (session_drawer, "SCRIPT"),
