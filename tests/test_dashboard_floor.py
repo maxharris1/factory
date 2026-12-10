@@ -16,8 +16,8 @@ import pytest
 from lib.ci_lane import ci_lane
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, tickets_json
 from lib import health
-from lib.dashboard_pages import efficiency, floor, lanes, machine, mc_shell, tickets
-from lib.dashboard_pages.common import _e, ticket_page_href
+from lib.dashboard_pages import accounts, floor, machine, mc_shell, slots, tickets2
+from lib.dashboard_pages.common import _e, _ticket, duration, ticket_page_href
 from lib.dashboard_pages.slots import intake_groups
 from lib.dashboard_static import read_asset
 from tests.pool_helpers import TARGET_MACHINES_YML
@@ -122,7 +122,7 @@ def test_the_eight_cells_sum_to_open_backlog_and_shipped(request, case: str) -> 
     snapshot = request.getfixturevalue(case)
     cells = floor.line_model(snapshot)
     assert [cell.stage.label for cell in cells] == LABELS
-    board = tickets.board(snapshot)
+    board = tickets2.board(snapshot)
     columns = {col["phase"]: col["cards"] for col in board["columns"]}
     lane = {key.casefold(): card for key, card in snapshot["ci_lane"]["cards"].items()}
 
@@ -460,7 +460,7 @@ def _unreached(tmp_path: Path) -> dict:
 
 
 def _assert_mac_out_of_reach(snapshot: dict, work: str) -> None:
-    devices, _ = lanes.lane_devices(snapshot)
+    devices, _ = slots.lane_devices(snapshot)
     idle = sum(floor._free(device) for device in devices if device["enabled"] and device["name"] != "mac")
     assert f"<b>{idle}</b> idle" in work.split("</h2>", 1)[0]
     grid = _rows(work, "fl-dev", "fl-tgrid")["mac"]
@@ -747,10 +747,10 @@ def test_headroom_rows_are_the_usage_accounts(rooms: dict) -> None:
     ]
     now = rooms["generated_at_epoch"]
     for room, entry in zip(found, rooms["usage"]["accounts"]):
-        assert room.name == efficiency._name(entry)
+        assert room.name == accounts._name(entry)
         if entry["state"] == "not tracked":
             continue
-        view = efficiency._view(entry, now)
+        view = accounts._view(entry, now)
         assert room.lit == view["lit"]
         assert (room.left, room.tone) == (
             (view["limit"], "bad") if view["limit"]
@@ -784,7 +784,12 @@ def test_the_tape_is_the_just_happened_list(request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     tape = _section(_no_script(render_pages(snapshot)[FLOOR_PAGE]), "fl-tape")
     rows = (snapshot.get("handoff_savings") or {}).get("recent", [])
-    assert _feed(tape) == _feed(lanes._just_happened(snapshot))
+    assert _feed(tape) == [
+        (_e(row["recipient"]), _e(_ticket(row)), _e("done" if row["kind"] == "bot_to_bot" else row["action"]),
+         ('<span class="chip wake">grok wake</span>' if row["kind"] == "bot_to_bot" else "")
+         + ('<span class="chip bad">failed</span>' if row["state"] == "failed" else ""),
+         f"{duration(row['age_seconds'])} ago")
+        for row in rows[: floor.TAPE_ROWS]]
     assert len(_feed(tape)) == min(len(rows), floor.TAPE_ROWS) == tape.count("<li>")
     assert re.findall(r'<a class="ticket" href="([^"]*)"', tape) == [
         _e(ticket_page_href(row)) for row in rows[: floor.TAPE_ROWS]]
@@ -803,10 +808,10 @@ def test_the_busy_tape_marks_wakes_and_failures(rooms: dict) -> None:
 def test_headroom_and_tape_name_only_snapshot_values(request, case: str) -> None:
     snapshot = request.getfixturevalue(case)
     page = _no_script(render_pages(snapshot)[FLOOR_PAGE])
-    accounts = snapshot["usage"]["accounts"]
+    entries = snapshot["usage"]["accounts"]
     rows = (snapshot.get("handoff_savings") or {}).get("recent", [])[: floor.TAPE_ROWS]
     head, tape = _section(page, "fl-headroom"), _section(page, "fl-tape")
-    assert re.findall(r'<span class="fl-hname">([^<]*)</span>', head) == [_e(efficiency._name(e)) for e in accounts]
+    assert re.findall(r'<span class="fl-hname">([^<]*)</span>', head) == [_e(accounts._name(e)) for e in entries]
     assert [bot for bot, *_ in _feed(tape)] == [row["recipient"] for row in rows]
     for text in (unescape(_text(head)), unescape(_text(tape))):
         assert not re.search(r"[\[\]]|\bn/a\b|\bNEW\b|—", text), text

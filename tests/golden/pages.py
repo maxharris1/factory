@@ -12,7 +12,7 @@ import lib.dashboard_page as page
 import lib.health
 from lib.dashboard import EVALS, collect_snapshot
 from lib.dashboard_evals import collect_weekly
-from lib.dashboard_pages import lanes, tickets
+from lib.dashboard_pages import tickets2
 from tests.test_dashboard import NOW, make_db, seeded
 
 MARKERS = {"main": "\0main\0"}
@@ -95,12 +95,12 @@ def split(html: str) -> dict[str, str]:
 
 def substitutions(chart: dict | None) -> dict[str, str]:
     return {
-        "__LANES__": json.dumps(lanes.lanes_table(), separators=(",", ":")),
+        "__LANES__": page.lanes_script("__LANES__"),
         "__TELEMETRY__": page.TELEMETRY_SCRIPT,
         "__PIXELSTRIP__": page.px_script(),
         "__SHELL__": json.dumps(page.shell_table(), separators=(",", ":")),
         "__POLL_MS__": str(page.POLL_MS),
         "__FLOWMAP__": page._flowmap_json(chart),
-        "__BOARD__": json.dumps(tickets.board_constants(), separators=(",", ":")).replace("<", "\\u003c"),
+        "__BOARD__": json.dumps(tickets2.board_constants(), separators=(",", ":")).replace("<", "\\u003c"),
         "__FONTS__": page.font_faces(),
     }

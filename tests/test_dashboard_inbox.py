@@ -1607,8 +1607,6 @@ def test_a_typed_note_is_sent_as_typed(tmp_path: Path, seeded: dict) -> None:
 
 def test_the_inbox_script_carries_no_cockpit_note() -> None:
     assert re.search(r"CK_NOTES|ckDefaultNote", read_asset("js/inbox.js")) is None
-    cockpit = read_asset("js/cockpit.js")
-    assert re.search(r"CK_NOTES", cockpit) and re.search(r"ckDefaultNote", cockpit)
 
 
 @needs_node

@@ -8,9 +8,8 @@ from typing import NamedTuple
 
 import pytest
 
-import lib.dashboard as dashboard
 from lib import account_doctor, lane_limit, usage_readings
-from lib.dashboard import collect_snapshot, render_page, render_pages
+from lib.dashboard import collect_snapshot, render_pages
 from lib.dashboard_pages import accounts, floor, report
 from lib.machines_yml import load_machines_yml
 from lib.usage_readings import Reading
@@ -27,21 +26,15 @@ from tests.dashboard_test_support import (
     _inner,
     _machines,
     _run_page,
-    _section,
     _store,
     _text,
     efficiency_snapshot as _snapshot,
     needs_node,
 )
-from tests.dashboard_test_support import FLOOR_PAGE, Browser, _page_with_status_stub, needs_chrome
+from tests.dashboard_test_support import FLOOR_PAGE
 
-ORDER = ["headroom", "balance", "evals", "tokens", "rounds", "savings", "jobs-lifetime"]
 
 CLAUDE_ONLY = "devices:\n  - name: box\n    local: true\n    slot_max: 3\n    harnesses:\n      claude: claude-bot\n"
-
-
-def _page(snapshot: dict) -> str:
-    return render_page(snapshot, "efficiency.html")
 
 
 def _with_share(snapshot: dict, scripted: int, grok: int) -> dict:
@@ -81,18 +74,6 @@ def test_waffle_lights_the_scripted_share_rounded_to_a_whole_percent(
 def test_script_draws_the_same_waffle(tmp_path: Path, scripted: int, grok: int, lit: int | None) -> None:
     snapshot = _with_share(_snapshot(tmp_path), scripted, grok)
     assert _mc(tmp_path, snapshot, "script", "mc-rp-ship") == _inner(_report(snapshot), "mc-rp-ship")
-
-
-def test_definition_texts_are_unchanged(tmp_path: Path) -> None:
-    savings = _inner(_page(_snapshot(tmp_path)), "savings")
-    assert (
-        f'<p class="definition" id="share-definition">{html.escape(dashboard.SCRIPTED_SHARE_DEFINITION)}</p>'
-        in savings
-    )
-    assert (
-        "<details><summary>how each count is made</summary>"
-        f'<p class="muted">{html.escape(dashboard.HANDOFF_SAVINGS_DEFINITION)}</p></details>'
-    ) in savings
 
 
 ENGINE_OUTCOMES = ("granted", "granted", "landed", "waiting", "escalated", "escalated", "escalated")
@@ -141,12 +122,6 @@ def test_savings_renders_engine_handled_and_escalated(
     counts = _counts(_pan(_mc(tmp_path, snapshot, render, "mc-rp-ship"), "mc-rp-hands"))
     assert counts["Handled by the rule engine"] == handled
     assert counts["Escalated by the rule engine"] == escalated
-
-
-def _render(tmp_path: Path, snapshot: dict, render: str, ident: str) -> str:
-    if render == "server":
-        return _inner(_page(snapshot), ident)
-    return _run_page(tmp_path, snapshot, "efficiency", [ident])["html"][ident]
 
 
 def _report(snapshot: dict) -> str:
@@ -218,28 +193,6 @@ def _model(snapshot: dict) -> dict[str, accounts.AccountRow]:
     return {row.id: row for row in accounts.accounts_model(snapshot)}
 
 
-def _rows(headroom: str) -> dict[str, list[str]]:
-    body = headroom[headroom.index("<tbody>") : headroom.index("</tbody>")]
-    rows = {}
-    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", body, re.S):
-        cells = [_text(cell) for cell in re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)]
-        rows[cells[0]] = cells[1:]
-    return rows
-
-
-def _blocks(headroom: str) -> list[str]:
-    phone = headroom[headroom.index('<div class="ef-accts">') : headroom.index('<p class="ef-hnote-ph">')]
-    return re.split(r'(?=<div class="ef-(?:acct|un)">)', phone)[1:]
-
-
-METER = r'<span class="ef-meter" role="img" aria-label="([^"]*)">((?:<span(?: class="\w+")?></span>)*)</span>'
-
-
-def _meters(markup: str) -> list[tuple[str, list[str | None]]]:
-    return [(label, [cls or None for cls in re.findall(r'<span(?: class="(\w+)")?></span>', cells)])
-            for label, cells in re.findall(METER, markup)]
-
-
 def _usage_snapshot(tmp_path: Path, machines: str = MACHINES, **used: float | None) -> dict:
     db, log = seeded(tmp_path)
     resets = {"five_hour": NOW + 7500, "seven_day": NOW + 86400}
@@ -251,11 +204,8 @@ def _usage_snapshot(tmp_path: Path, machines: str = MACHINES, **used: float | No
     return collect_snapshot(db, log, now=NOW, machines_path=_machines(tmp_path, machines))
 
 
-CLAUDE = "claude claude-default via get_usage · read 1m 00s ago"
-CODEX = "codex codex-default via rollout · read 1m 00s ago"
 UNTRACKED_REASON = "no automatic usage probe"
 UNTRACKED = f"not tracked: {UNTRACKED_REASON}"
-CURSOR = "cursor cursor-default"
 
 
 def _mark_untracked(snapshot: dict, *accounts: str, reason: str = UNTRACKED_REASON) -> dict:
@@ -323,24 +273,6 @@ def test_headroom_colours_follow_the_page_thresholds(
     assert (room.left, room.tone, room.tint, room.lit, room.slots) == (
         f"{pct}%", tone, floor.TONE_TINT[tone], lit, 20,
     )
-
-
-@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-def test_headroom_header_has_no_proposed_chip(tmp_path: Path, render: str) -> None:
-    headroom = _render(tmp_path, _snapshot(tmp_path), render, "headroom")
-    assert headroom.startswith(
-        '<h2><span>Subscription headroom</span><span class="count">per account</span></h2>'
-    ), headroom[:120]
-    assert "proposed" not in headroom
-
-
-@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-def test_headroom_notes_replace_the_lede(tmp_path: Path, render: str) -> None:
-    headroom = _render(tmp_path, _snapshot(tmp_path), render, "headroom")
-    assert "ef-lede" not in headroom and "read at the start of every job" not in headroom
-    assert ('</table></div><p class="ef-hnote">Headroom is what is left in the fullest window.</p>') in headroom
-    assert headroom.endswith('<p class="ef-hnote-ph">Headroom is what is left in the fullest window.</p>')
-    assert "One account is shared" not in headroom
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -448,25 +380,6 @@ def test_harness_without_account_is_not_listed(tmp_path: Path, render: str) -> N
     assert list(rooms) == ["claude-default"]
     assert (rooms["claude-default"].harness, rooms["claude-default"].left) == ("claude", "60%")
     assert "codex" not in headroom and "cursor" not in headroom
-
-
-@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-def test_headroom_phone_block_per_account(tmp_path: Path, render: str) -> None:
-    snapshot = _mark_untracked(_snapshot(tmp_path), "cursor-default")
-    blocks = _blocks(_render(tmp_path, snapshot, render, "headroom"))
-    assert [_text(block) for block in blocks] == [
-        f"{CLAUDE} 59% headroom 5-hour 41% used 7-day 26% used resets in 2h 05m"
-        " 0 running · no max · box unchecked, pc unchecked",
-        f"{CODEX} 90% headroom (5-hour only) 5-hour 10% used 7-day stale resets in 1h 00m"
-        " 0 running · no max · box unchecked",
-        f"{CURSOR} {UNTRACKED} 0 running · no max · box unchecked",
-    ]
-    assert [block[: block.index(">") + 1] for block in blocks] == ['<div class="ef-acct">'] * 2 + [
-        '<div class="ef-un">']
-    assert [len(_meters(block)) for block in blocks] == [1, 1, 0]
-    assert '<span class="ef-hn ok">59%</span>' in blocks[0]
-    assert '<div class="ef-hl">headroom (5-hour only)</div>' in blocks[1]
-    assert re.findall(r'<div class="ef-wk">([^<]*)</div>', blocks[0]) == ["5-hour", "7-day", "resets"]
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -751,18 +664,6 @@ def test_revise_rounds_with_no_shipped_ticket(tmp_path: Path) -> None:
     assert "mc-rp-bar" not in rounds
 
 
-@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-def test_who_is_working_is_gone(tmp_path: Path, render: str) -> None:
-    snapshot = _snapshot(tmp_path)
-    page = _page(snapshot)
-    if render == "server":
-        assert 'id="working"' not in page
-        assert "Who is working now" not in page
-    else:
-        out = _run_page(tmp_path, snapshot, "efficiency", ["working"])
-        assert out["html"]["working"] == "" and out["text"]["working"] == ""
-
-
 @needs_node
 @pytest.mark.parametrize(("readings", "telemetry"), [(True, ()), (False, ()), (True, "WIDE")])
 def test_script_twins_match_the_server_render(tmp_path: Path, readings: bool, telemetry: object) -> None:
@@ -784,125 +685,12 @@ WIDE = tuple(
 )
 
 
-def _load(browser: Browser, snapshot: dict, width: int, script: bool, page: str = "efficiency.html") -> None:
-    browser.call("Emulation.setScriptExecutionDisabled", value=not script)
-    if script:
-        browser.open(_page_with_status_stub(snapshot, page), width)
-        return
-    from lib.dashboard_page import app_css
-    bare = Path(browser.tmp.name) / f"bare-{width}.html"
-    bare.write_text(
-        render_page(snapshot, page).replace('<link rel="stylesheet" href="/app.css">', f"<style>{app_css()}</style>", 1),
-        encoding="utf-8",
-    )
-    browser.call("Emulation.setDeviceMetricsOverride", width=width, height=900, deviceScaleFactor=1, mobile=False)
-    browser.call("Page.navigate", url=bare.as_uri())
-    deadline = time.monotonic() + 30
-    while not browser.eval(f"location.href === {json.dumps(bare.as_uri())} && document.readyState === 'complete' "
-                           "&& document.fonts.status === 'loaded'"):
-        assert time.monotonic() < deadline, f"{bare.name} never loaded"
-        time.sleep(0.05)
-
-
-WIDER_THAN_THE_PAGE = """[].filter.call(document.querySelectorAll('main .panel'), function (n) {
-  return n.getBoundingClientRect().right > innerWidth + 0.5;
-}).map(function (n) { return n.id; })"""
-
-
-HEADROOM_VIEWS = """(function () {
-  var panel = document.getElementById('headroom').getBoundingClientRect();
-  function shown(n) { return getComputedStyle(n).display; }
-  return {
-    table: shown(document.querySelector('#headroom .ef-scroll')),
-    blocks: [].map.call(document.querySelectorAll('#headroom .ef-acct'), function (n) {
-      var r = n.getBoundingClientRect();
-      return r.width > 0 && r.left >= panel.left && r.right <= panel.right && n.scrollWidth === n.clientWidth;
-    }),
-    notes: [shown(document.querySelector('.ef-hnote')), shown(document.querySelector('.ef-hnote-ph'))]
-  };
-})()"""
-
-
-@needs_chrome
-def test_efficiency_has_no_page_scroll_at_375_in_a_browser(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path, telemetry=WIDE)
-    assert LONG_REPO in _inner(_page(snapshot), "tokens")
-    browser = Browser()
-    try:
-        for script in (False, True):
-            _load(browser, snapshot, 375, script)
-            assert browser.eval("document.querySelectorAll('#tokens .ef-scroll > table').length") == 2, script
-            assert browser.eval(WIDER_THAN_THE_PAGE) == [], script
-            assert browser.eval("document.documentElement.scrollWidth") <= browser.eval("innerWidth"), script
-            lefts = browser.eval(
-                "[].map.call(document.querySelectorAll('main .panel'), function (n) {"
-                " return [n.id, n.getBoundingClientRect().left]; })"
-            )
-            assert [ident for ident, _ in lefts] == ORDER, script
-            assert len({left for _, left in lefts}) == 1, (script, lefts)
-            assert browser.eval(HEADROOM_VIEWS) == {
-                "table": "none", "blocks": [True] * 3, "notes": ["none", "block"]}, script
-    finally:
-        browser.close()
-
-
-TOP_ROW = """(function () {
-  var evals = document.getElementById('evals').getBoundingClientRect();
-  var cost = document.getElementById('tokens').getBoundingClientRect();
-  return {tops: [evals.top, cost.top], widths: [evals.width, cost.width], heights: [evals.height, cost.height]};
-})()"""
-
-
-@needs_chrome
-def test_evals_sits_beside_cost_at_three_fifths_of_the_top_row_in_a_browser(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path, telemetry=WIDE)
-    browser = Browser()
-    try:
-        for script in (False, True):
-            _load(browser, snapshot, 1440, script)
-            row = browser.eval(TOP_ROW)
-            share = row["widths"][0] / sum(row["widths"])
-            assert row["tops"][0] == row["tops"][1], (script, row)
-            assert 0.57 <= share <= 0.63, (script, f"evals share {share:.1%}", row)
-            assert row["heights"][0] == row["heights"][1], (script, row)
-    finally:
-        browser.close()
-
-
 COST_ROWS = (
     {"harness": "claude", "repo": "maxharris1/cleffy", "tokens_in": 2_000_000_000,
      "tokens_cached": 1_900_000_000, "tokens_out": 30_000_000, "cost_usd": 1057.64},
     {"harness": "codex", "repo": "maxharris1/factory", "tokens_in": 635_600_591,
      "tokens_cached": 510_000_000, "tokens_out": 1_800_000},
 )
-
-
-@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-def test_cost_panel_has_four_tiles_in_order(tmp_path: Path, render: str) -> None:
-    panel = _render(tmp_path, _snapshot(tmp_path, telemetry=COST_ROWS), render, "tokens")
-    stats = re.search(r'<div class="stats">(.*?)</div><h3', panel)
-    assert stats, panel
-    assert stats.group(1) == (
-        '<div class="stat"><b>$1,057.64</b><span>cost</span></div>'
-        '<div class="stat"><b>2</b><span>jobs</span></div>'
-        '<div class="stat" title="2,635,600,591"><b>2.636B</b><span>tokens in</span>'
-        '<div class="cached" title="2.41B of 2.636B tokens in were cached">91% cached</div></div>'
-        '<div class="stat" title="31,800,000"><b>31.8M</b><span>tokens out</span></div>'
-    )
-
-
-@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-@pytest.mark.parametrize(("tokens_in", "cached", "line"), [
-    (200, 101, "51% cached"), (200, 99, "50% cached"), (3, 2, "67% cached"), (5, 0, "0% cached"), (0, 0, None),
-])
-def test_cached_share_rounds_half_up_and_is_absent_without_tokens_in(
-    tmp_path: Path, render: str, tokens_in: int, cached: int, line: str | None
-) -> None:
-    snapshot = _snapshot(tmp_path, telemetry=({"harness": "claude", "tokens_in": tokens_in,
-                                               "tokens_cached": cached, "tokens_out": 7},))
-    panel = _render(tmp_path, snapshot, render, "tokens")
-    found = re.findall(r'<div class="cached" title="[^"]*">(.*?)</div>', panel)
-    assert found == ([line] if line else []), panel
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
@@ -938,144 +726,9 @@ def _costs(tokens: str) -> dict[str, str]:
         r'<span class="mc-rp-cl">cost</span>(.*?)</span></div>', tokens))
 
 
-@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-def test_per_repo_sits_in_a_closed_details(tmp_path: Path, render: str) -> None:
-    panel = _render(tmp_path, _snapshot(tmp_path, telemetry=COST_ROWS), render, "tokens")
-    assert re.findall(r"<details[^>]*>", panel) == ["<details>"], panel
-    assert panel.index("per harness</h3>") < panel.index("<table>") < panel.index("<details>")
-    assert panel.count("<table>") == 2
-    repo = re.search(r"<details><summary>per repo</summary>(.*?)</details>", panel)
-    assert repo, panel
-    assert "<table>" in repo.group(1) and "<th>repo</th>" in repo.group(1)
-    assert set(_rows(repo.group(1))) == {"maxharris1/cleffy", "maxharris1/factory"}
-    assert "per repo</h3>" not in panel
-
-
-@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-def test_recent_jobs_table_is_gone(tmp_path: Path, render: str) -> None:
-    snapshot = _snapshot(tmp_path, telemetry=COST_ROWS)
-    assert [row["job"] for row in snapshot["telemetry"]["recent"]] == ["d-job-00", "d-job-00"]
-    panel = _render(tmp_path, snapshot, render, "tokens")
-    assert "recent jobs" not in _text(panel)
-    assert "success; exit 0" not in panel and "d-job-00" not in panel
-    assert "<th>job</th>" not in panel and "<th>exit</th>" not in panel
-
-
-COST_TILES_AND_TABLES = """(function () {
-  var tiles = [].map.call(document.querySelectorAll('#tokens .stat'), function (n) {
-    var r = n.getBoundingClientRect(); return [n.querySelector('span').textContent, r.left, r.top];
-  });
-  document.querySelector('#tokens details').open = true;
-  var panel = document.getElementById('tokens').getBoundingClientRect();
-  var tables = [].map.call(document.querySelectorAll('#tokens table'), function (t) {
-    var box = t.parentElement, r = box.getBoundingClientRect();
-    return [box.className, getComputedStyle(box).overflowX, t.getBoundingClientRect().height > 0,
-            r.left >= panel.left - 0.5 && r.right <= panel.right + 0.5];
-  });
-  return {tiles: tiles, tables: tables, scroll: document.documentElement.scrollWidth, width: innerWidth};
-})()"""
-
-
-@needs_chrome
-def test_cost_tiles_are_two_by_two_at_375_in_a_browser(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path, telemetry=WIDE)
-    browser = Browser()
-    try:
-        for script in (False, True):
-            _load(browser, snapshot, 375, script)
-            out = browser.eval(COST_TILES_AND_TABLES)
-            assert [label for label, _, _ in out["tiles"]] == ["cost", "jobs", "tokens in", "tokens out"], script
-            lefts = [round(left, 1) for _, left, _ in out["tiles"]]
-            tops = [round(top, 1) for _, _, top in out["tiles"]]
-            assert lefts[0] == lefts[2] < lefts[1] == lefts[3], (script, lefts)
-            assert tops[0] == tops[1] < tops[2] == tops[3], (script, tops)
-            assert out["tables"] == [["ef-scroll", "auto", True, True]] * 2, (script, out["tables"])
-            assert out["scroll"] <= out["width"], (script, out)
-    finally:
-        browser.close()
-
-
-TILE_VALUES = """(function () {
-  return [].map.call(document.querySelectorAll('#tokens .stat'), function (tile) {
-    tile.scrollIntoView({block: 'center'});
-    var value = tile.querySelector('b'), range = document.createRange();
-    range.selectNodeContents(value);
-    var box = tile.getBoundingClientRect(), style = getComputedStyle(tile);
-    var left = box.left + parseFloat(style.paddingLeft), right = box.right - parseFloat(style.paddingRight);
-    var rects = [].slice.call(range.getClientRects());
-    var lines = rects.map(function (r) { return Math.round(r.top); })
-      .filter(function (top, i, all) { return all.indexOf(top) === i; }).length;
-    var spill = rects.filter(function (r) { return r.left < left - 0.5 || r.right > right + 0.5; }).length;
-    var end = rects[rects.length - 1], probe = document.elementFromPoint(end.right - 1, (end.top + end.bottom) / 2);
-    return [tile.querySelector('span').textContent, value.textContent, spill, lines, value.contains(probe),
-            parseFloat(getComputedStyle(value).fontSize)];
-  });
-})()"""
-BIG_COST = tuple({**row, "cost_usd": 617_283.9 if row["cost_usd"] else None} for row in WIDE)
-
-
-@needs_chrome
-@pytest.mark.parametrize("width", [320, 375, 699, 700, 1440])
-def test_cost_tile_values_stay_whole_inside_their_tiles_in_a_browser(tmp_path: Path, width: int) -> None:
-    (tmp_path / "big").mkdir()
-    cases = {"$24,691.35": _snapshot(tmp_path, telemetry=WIDE),
-             "$1,234,567.80": _snapshot(tmp_path / "big", telemetry=BIG_COST)}
-    browser = Browser()
-    try:
-        for cost, snapshot in cases.items():
-            for script in (False, True):
-                _load(browser, snapshot, width, script)
-                tiles = browser.eval(TILE_VALUES)
-                where = (cost, script, tiles)
-                assert [(label, value) for label, value, *_ in tiles][:2] == [("cost", cost), ("jobs", "5")], where
-                for label, value, spill, lines, visible, size in tiles:
-                    assert spill == 0 and visible, (label, where)
-                    assert size >= 14, (label, where)
-                    if cost == "$24,691.35":
-                        assert lines == 1, (label, where)
-    finally:
-        browser.close()
-
-
-TOPS ="""(function () {
-  var out = {};
-  [].forEach.call(document.querySelectorAll('main .panel'), function (n) { out[n.id] = n.getBoundingClientRect().top; });
-  return out;
-})()"""
-
-
-@needs_chrome
-def test_efficiency_rows_at_1440_in_a_browser(tmp_path: Path) -> None:
-    snapshot = _snapshot(tmp_path)
-    browser = Browser()
-    try:
-        for script in (False, True):
-            _load(browser, snapshot, 1440, script)
-            top = browser.eval(TOPS)
-            assert top["evals"] == top["tokens"] > top["balance"] > top["headroom"], (script, top)
-            assert top["jobs-lifetime"] > top["rounds"] == top["savings"] > top["tokens"], (script, top)
-            browser.eval("location.hash = '#headroom'")
-            assert browser.eval("document.querySelector(':target').id") == "headroom", script
-            assert browser.eval(HEADROOM_VIEWS) == {
-                "table": "block", "blocks": [False] * 3, "notes": ["block", "none"]}, script
-    finally:
-        browser.close()
-
-
 def test_efficiency_parts_carry_no_motion_of_their_own() -> None:
     assert "@keyframes" not in report.CSS and "animation" not in report.CSS
     assert "transition" not in report.CSS
-
-
-def test_panels_are_in_the_artboard_order(tmp_path: Path) -> None:
-    page = _page(_snapshot(tmp_path))
-    found = [page.index(f'id="{ident}"') for ident in ORDER]
-    assert found == sorted(found)
-    rows = re.findall(r'<div class="ef-row">((?:<div style="[^"]*">.*?</section></div>)?.*?</section>)</div>',
-                      _section(page, "hud"))
-    assert [re.findall(r'<section class="[^"]*" id="([^"]+)"', row) for row in rows] == [
-        ["headroom"], ["balance"], ["evals", "tokens"], ["rounds", "savings"],
-    ]
 
 
 def test_an_empty_factory_renders_every_panel(tmp_path: Path) -> None:
@@ -1222,14 +875,6 @@ def test_a_stale_recorded_cursor_row_shows_its_percent_muted_with_its_age(tmp_pa
     )
     row = _model(snapshot)["cursor-ultra"]
     assert (row.plan, row.windows) == ("ultra", "ultra · no reading · read 1d 1h ago")
-
-
-@pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])
-def test_a_stale_recorded_cursor_window_shows_no_live_room_in_the_balance_table(tmp_path: Path, render: str) -> None:
-    snapshot = recorded_cursor_snapshot(tmp_path, used="0.31", observed_at=STALE_AT)
-    balance = _render(tmp_path, snapshot, render, "balance")
-    (row,) = [row for row in re.findall(r"<tr[^>]*>(.*?)</tr>", balance, re.S) if "Cursor Ultra" in row]
-    assert '<td class="bl-v muted">stale</td>' in row and "69%" not in row
 
 
 @pytest.mark.parametrize("render", ["server", pytest.param("script", marks=needs_node)])

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import RECORDS, collect_snapshot, render_pages, render_static_assets, tickets_json
-from lib.dashboard_pages import story, ticket_detail
+from lib.dashboard_pages import story
 from tests.dashboard_test_support import (
     BAR,
     HARNESS,
@@ -254,7 +254,7 @@ def test_story_redraws_on_hashchange(tmp_path: Path) -> None:
 
 
 def test_every_ticket_kind_has_four_story_tiles() -> None:
-    assert story.STORY_TILES.keys() == ticket_detail.TICKET_KINDS.keys()
+    assert story.STORY_TILES.keys() == story.TICKET_KINDS.keys()
     assert all(len(tiles) == 4 for tiles in story.STORY_TILES.values())
 
 

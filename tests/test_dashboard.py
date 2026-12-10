@@ -24,9 +24,7 @@ from lib.dashboard import (
     render_html,
     write_snapshot,
 )
-from lib.dashboard_pages import backlog, floor
-from lib.dashboard_pages import tickets as tickets_page
-from lib.dashboard_pages.ticket_detail import ticket_view
+from lib.dashboard_pages import backlog, floor, tickets2
 from lib.dispatcher import Dispatcher
 from lib.feeder_gates import GateLines, Holds, PathPolicy, Progress, Ref, RefStatus, blocker_waits
 from lib.queue import SQLiteJobQueue, set_ticket_priority
@@ -503,6 +501,8 @@ def test_active_jobs_count_their_tickets_accepted_retries(tmp_path: Path) -> Non
 
 
 def test_the_ticket_page_shows_its_tickets_retries(tmp_path: Path) -> None:
+    from tests.test_dashboard_story import _query, _story
+
     db, log = seeded(tmp_path)
     with sqlite3.connect(db) as connection:
         connection.execute(RETRIES_TABLE)
@@ -512,10 +512,11 @@ def test_the_ticket_page_shows_its_tickets_retries(tmp_path: Path) -> None:
              "queued-retry-fix", NOW - 900),
         )
     snapshot = collect_snapshot(db, log, now=NOW)
-    assert "retried 1x" in ticket_view(snapshot, "maxharris1/cleffy#14")
+    query = _query("maxharris1/cleffy#14")
+    assert "retried 1x" in _story(tmp_path / "once", snapshot, query)
     running = next(row for row in snapshot["running"] if row["ticket_id"] == "14")
     running["retries"] = 999
-    assert "retried 999x" in ticket_view(snapshot, "maxharris1/cleffy#14")
+    assert "retried 999x" in _story(tmp_path / "many", snapshot, query)
 
 
 # --- read-only open -------------------------------------------------------
@@ -2031,7 +2032,7 @@ def test_html_escapes_markup_from_the_database(tmp_path: Path) -> None:
     pages = dashboard.render_pages(snapshot)
     for html in pages.values():
         assert "<script>alert(1)</script>" not in html
-    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in dashboard.render_page(snapshot, "health.html")
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in pages["machine.html"]
 
 
 def test_unknown_enum_values_are_not_echoed(tmp_path: Path) -> None:
@@ -2308,14 +2309,14 @@ def test_card_says_handed_off_in_linear_with_time(tmp_path: Path) -> None:
 
     [row] = snapshot["tickets"]
     assert (row["external_at"], row["linear_state"]) == (NOW - 7200, "In Review")
-    found = tickets_page.board(snapshot)
+    found = tickets2.board(snapshot)
     assert [tile["ticket"]["ticket_id"] for tile in found["shelf"]["tiles"]] == ["AUT-2282"]
     assert (found["shelf"]["merged"], found["shelf"]["handed"]) == (0, 1)
     assert all(not col["cards"] for col in found["columns"])
-    page = dashboard.render_page(snapshot, "job.html")
-    tile = re.search(r'<a class="tk-tile"[^>]*data-ticket="[^"]*AUT-2282"[^>]*>.*?</a>', page).group(0)
-    assert '<span class="tk-ago">handed off in Linear 2h 00m ago</span>' in tile
-    assert "handed off in Linear 2h 00m ago · In Review · 6 revise rounds" in tile
+    page = dashboard.render_pages(snapshot)["tickets.html"]
+    assert '<span class="count" id="mc-tk-shipped-count">1 · 0 merged · 1 handed off</span>' in page
+    tile = re.search(r'<a class="mc-tk-tile"[^>]*data-ticket="[^"]*AUT-2282"[^>]*>.*?</a>', page).group(0)
+    assert '<span class="mc-tk-tile-meta">r6 · 2h 00m ago</span>' in tile
 
 
 def test_a_database_without_close_times_ages_abandoned_from_the_transition(tmp_path: Path) -> None:
@@ -2341,7 +2342,7 @@ def test_linear_settled_ticket_shows_merged_done_abandoned(tmp_path: Path) -> No
         "AUT-1": "merged", "AUT-2": "done", "AUT-3": "abandoned",
     }
     assert _attention_tickets(snapshot) == []
-    found = tickets_page.board(snapshot)
+    found = tickets2.board(snapshot)
     assert {tile["ticket"]["ticket_id"] for tile in found["shelf"]["tiles"]} == {"AUT-1", "AUT-2"}
     [stopped] = [col for col in found["columns"] if col["phase"] == "Stop"]
     assert [card["ticket"]["ticket_id"] for card in stopped["cards"]] == ["AUT-3"]
