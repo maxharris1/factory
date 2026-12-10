@@ -4207,7 +4207,6 @@ def test_settings_only_down_attention_links_land_on_broken_row(
     surfaces = (
         _section(health_html, "attention-strip"),
         _section(_no_script(render_page(snapshot, "activity.html")), "attention"),
-        _section(_no_script(render_page(snapshot, "index.html")), "attention-strip"),
     )
     for surface in surfaces:
         fragments = set(re.findall(r'href="health\.html#([A-Za-z0-9_-]+)"', surface))

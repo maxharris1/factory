@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import collect_snapshot, render_pages, write_snapshot_pages
-from lib.dashboard_page import render_static_assets
+from lib.dashboard import collect_snapshot, write_snapshot_pages
+from lib.dashboard_page import render_page, render_static_assets
 from lib.dashboard_pages import inbox
 from lib.dashboard_pages.qa_evidence import visual_media
 from lib.dashboard_pages.ticket_detail import ticket_view
@@ -248,15 +248,9 @@ def test_snapshot_carries_redact_proof_visual_qa_media_and_redacted_questions(tm
     assert "ghp_123456" not in t43["questions"][0]["text"]
     assert t43["questions"][0]["options"] == ["OAuth", "Key"]
 
-    # Server-rendered pages list each waiting ticket in the inbox, inline <img>/<video>, and zero inline scripts
-    pages = render_pages(snap)
-    groups = _inbox_groups(pages["inbox.html"])
+    groups = _inbox_groups(render_page(snap, "inbox.html"))
     assert groups[WAITING_FOR_OK] == [KEY_42]
     assert groups["A question for you"] == [f"{REPO}#43"]
-    assert f'/qa/runs/{RUN_ID}/lane-1/qa-1/01-landing-desktop-1440x900.png' in pages["index.html"]
-    assert f'/qa/runs/{RUN_ID}/lane-1/qa-1/walkthrough.webm' in pages["index.html"]
-    assert "<script>" not in pages["index.html"]
-    assert "OAuth" in pages["index.html"]
 
     # Ticket detail server-side cockpit renders on waiting tickets
     detail_html = ticket_view(snap, f"{REPO}#42")
@@ -538,12 +532,12 @@ def test_chunked_qa_paths_never_publish_credential_shaped_names(tmp_path: Path, 
 
     snap = collect_snapshot(db, log, now=NOW)
     [t42] = [row for row in snap["tickets"] if row["ticket_id"] == "42"]
-    index = render_pages(snap)["index.html"]
+    detail = ticket_view(snap, KEY_42)
 
     secret = secret_name.removesuffix(".png")
     tail = secret[-12:]
     assert tail not in json.dumps(snap)
-    assert tail not in index
+    assert tail not in detail
     assert tail not in "".join(
         "".join(entry["path_parts"]) for entry in t42["visual_qa"]["media"]
     )
@@ -565,7 +559,7 @@ def test_gallery_shows_the_held_head_over_an_older_visual_run(tmp_path: Path) ->
     [t42] = [row for row in snap["tickets"] if row["ticket_id"] == "42"]
 
     assert t42["visual_qa"]["run"] == [RUN_B[:16], RUN_B[16:]]
-    assert f"/qa/runs/{RUN_B}/lane-1/" in render_pages(snap)["index.html"]
+    assert f"/qa/runs/{RUN_B}/lane-1/" in ticket_view(snap, KEY_42)
 
 
 def test_gallery_follows_the_held_heads_carried_source(tmp_path: Path) -> None:
@@ -599,16 +593,14 @@ def _assert_no_report(snap: dict, run_id: str) -> None:
     assert t42["wait"]["why"] == "visual-qa-review"
     assert t42["actions"] == ["ok", "request-changes", "rerun-qa", "close", "hand-off"]
     assert "visual_qa" not in t42
-    index = render_pages(snap)["index.html"]
-    detail = ticket_view(snap, f"{REPO}#42")
+    detail = ticket_view(snap, KEY_42)
     assert 'id="ticket-cockpit"' in detail
-    for page in (index, detail):
-        assert "full QA report" not in page
-        assert f"/qa/runs/{run_id}" not in page
+    assert "full QA report" not in detail
+    assert f"/qa/runs/{run_id}" not in detail
 
 
 def _assert_no_inbox_report(snap: dict, run_id: str) -> None:
-    page = render_pages(snap)["inbox.html"]
+    page = render_page(snap, "inbox.html")
     assert _inbox_groups(page)[WAITING_FOR_OK] == [KEY_42]
     assert "full QA report" not in page
     assert f"/qa/runs/{run_id}" not in page

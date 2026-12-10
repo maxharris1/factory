@@ -811,9 +811,9 @@ def _readings(connection: sqlite3.Connection) -> None:
            Reading("seven_day", 0.5, int(NOW + 86400), NOW - 3 * 3600))
 
 
-def _run_series(tmp_path: Path, snapshots: list[dict], page: str = "main", ids: list[str] | None = None,
+def _run_series(tmp_path: Path, snapshots: list[dict], page: str, ids: list[str] | None = None,
                 capture_panel: str | None = None) -> list[dict]:
-    html = render_pages(snapshots[0])["index.html" if page == "main" else f"{page}.html"]
+    html = render_page(snapshots[0], f"{page}.html")
     assert '<script src="/app.js" defer></script>' in html
     script = page_script(snapshots[0].get("statechart"))
     harness = HARNESS.replace(

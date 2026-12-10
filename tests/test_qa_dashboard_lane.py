@@ -323,7 +323,7 @@ def test_mounted_site_load_refreshes_past_stale_window_and_ignores_superseded_po
             polling.timer.cancel()
 
 
-def test_the_lane_seeds_stale_cursor_weekly_usage_for_the_chip(
+def test_the_lane_seeds_stale_cursor_weekly_usage_for_the_accounts_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     process = boot(tmp_path, free_port())
@@ -350,13 +350,14 @@ def test_the_lane_seeds_stale_cursor_weekly_usage_for_the_chip(
         finally:
             connection.close()
 
-        with urllib.request.urlopen(url + "index.html", timeout=5) as response:
+        with urllib.request.urlopen(url + "accounts.html", timeout=5) as response:
             assert response.status == 200
             page = response.read().decode()
-        chip = re.search(r'<a class="uchip" id="usage-chip"[^>]*>.*?</a>', page, flags=re.DOTALL)
-        assert chip is not None
-        assert " hidden>" not in chip.group(0)
-        assert '<span class="uc-name cursor">cursor</span><span class="uc-stale">64% used · stale 1d 1h</span>' in chip.group(0)
+        row = re.search(r'<div class="mc-a-row" data-account="cursor-default"[^>]*>.*?<span class="mc-a-devs">', page,
+                        flags=re.DOTALL)
+        assert row is not None
+        assert '<b class="mc-a-left muted">unknown</b>' in row.group(0)
+        assert '<span class="mc-a-win">no reading · read 1d 1h ago</span>' in row.group(0)
 
         monkeypatch.setattr(dashboard_usage, "NOT_TRACKED", MappingProxyType({}))
         reading = usage_readings.Reading(

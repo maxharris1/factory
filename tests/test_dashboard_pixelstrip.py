@@ -23,7 +23,7 @@ from lib.dashboard_pages import (
     accounts, backlog, ci, common, floor, inbox, machine, mc_shell, qa_evidence, report, session_drawer, shell, story,
     tickets2,
 )
-from lib.dashboard import collect_snapshot, render_pages
+from lib.dashboard import collect_snapshot
 from tests.test_dashboard import NOW, seeded
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -634,20 +634,15 @@ def test_script_strip_is_the_server_strip(tmp_path: Path) -> None:
 
 # --- page-level guarantees -----------------------------------------------------------
 
-def _pages(tmp_path: Path) -> dict[str, str]:
-    return render_pages(collect_snapshot(*seeded(tmp_path), now=NOW))
-
-
 def test_every_page_shows_only_the_shell_strips(tmp_path: Path) -> None:
-    for name, html in _pages(tmp_path).items():
+    snapshot = collect_snapshot(*seeded(tmp_path), now=NOW)
+    for name in (*(mc.name for mc in mc_shell.MC_PAGES), "ticket.html"):
+        html = page.render_page(snapshot, name)
         keys = re.findall(r'<canvas class="px"[^>]*data-px-key="([^"]+)"', html)
         strip = ["attention"] + ([] if name == "activity.html" else ["attention-phone"])
         shell = ["caret", "band"] + (strip if name in page.LIVE_PAGES else [])
         assert keys[: len(shell)] == shell, name
         own = keys[len(shell):]
-        if name == "index.html":
-            assert {"queue", "meter-box"} <= set(own), keys
-            continue
         board = [key for key in own if key.startswith(("phase-", "job-", "ticket-"))]
         rows = [key for key in own if key.startswith("attention-")]
         relay = [key for key in own if key.startswith("relay-now-")]

@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import collect_snapshot, render_pages
+from lib.dashboard import collect_snapshot
+from lib.dashboard_page import render_page
 from lib.feeder import ensure_tables, feeder_items
 from lib.orch_yml import load_orch_yml
 from lib.queue import JobRequest, SQLiteJobQueue, claim_order, priority_marks, set_ticket_priority
@@ -324,15 +325,38 @@ def test_a_ticket_refused_at_intake_unblocks_nothing(tmp_path: Path) -> None:
     assert fed == ["factory/issue-1"]
 
 
-def _fed_tier_two(tmp_path: Path) -> Path:
-    """#1 (priority:p2) fed and queued as PR 501; #2 (no tier) waits for room."""
+def _feed_one_slot(tmp_path: Path, issues: list[dict], *, statuses: dict | None = None, held: bool = False) -> Path:
+    """Feed `issues` on one box slot and queue PR 501. With `held`, a p0 #9 is
+    fed first and keeps the slot, so the scenario's ticket waits for capacity."""
+    tmp_path.mkdir(exist_ok=True)
     now = [10_000.0]
     feeder, queue, github, _ = make_feeder(tmp_path, orch=_with(GITHUB_ORCH, TIERS), box=1, now=now)
     dispatcher_for(tmp_path, queue)
-    github.issues[HOME] = [issue(1, labels=(READY, "priority:p2"), created_at=1.0), issue(2, created_at=2.0)]
+    if statuses:
+        github.statuses = statuses
+    if held:
+        holder = issue(9, labels=(READY, "priority:p0"), created_at=0.5)
+        github.issues[HOME] = [holder]
+        feeder.feed_once()
+        issues = [holder, *issues]
+    github.issues[HOME] = issues
     feeder.feed_once()
     _enqueue(queue, now, "501")
     return tmp_path / "orch.db"
+
+
+def _snapshot(db: Path) -> dict:
+    return collect_snapshot(db, db.parent / "none.log", now=20_000.0)
+
+
+def _can_start_now(snapshot: dict) -> str:
+    return _section(_no_script(render_page(snapshot, "backlog.html")), "bl-start")
+
+
+def _fed_tier_two(tmp_path: Path, *, held: bool = False) -> Path:
+    """#1 (priority:p2) fed and queued as PR 501; #2 (no tier) waits for room."""
+    issues = [issue(1, labels=(READY, "priority:p2"), created_at=1.0), issue(2, created_at=2.0)]
+    return _feed_one_slot(tmp_path, issues, held=held)
 
 
 def test_orch_status_prints_the_tier_before_the_state(tmp_path: Path) -> None:
@@ -343,40 +367,29 @@ def test_orch_status_prints_the_tier_before_the_state(tmp_path: Path) -> None:
     assert "  owner/app#2 waiting for capacity\n" in text
 
 
-CHIP = '<span class="chip accent">tier 2</span>'
+CHIP = '<span class="bl-tier">tier 2</span>'
 
 
-def test_the_dashboard_shows_the_tier_in_the_feeder_and_the_queue(tmp_path: Path) -> None:
-    snapshot = collect_snapshot(_fed_tier_two(tmp_path), tmp_path / "none.log", now=20_000.0)
+def test_the_backlog_shows_the_tier_of_a_ticket_that_can_start(tmp_path: Path) -> None:
+    snapshot = _snapshot(_fed_tier_two(tmp_path))
     assert [(item["issue"], item["tier"]) for item in snapshot["feeder"]["items"]] == [("1", 2), ("2", None)]
     assert [(row["ticket_id"], row["tier"]) for row in snapshot["queued"]] == [("501", 2)]
-    index = _no_script(render_pages(snapshot)["index.html"])
-    intake = _section(index, "intake")
-    assert intake.count("tier") == 1
-    assert ('<li><span class="ticket">app#1</span><span class="ititle" title="Issue 1">Issue 1</span>'
-            f'{CHIP}<span class="what">fed</span>') in intake
-    assert _section(index, "queue").count(CHIP) == 1
+    start = _can_start_now(_snapshot(_fed_tier_two(tmp_path / "held", held=True)))
+    assert start.count("bl-tier") == 1
+    assert f'<b class="m">app#1</b><span class="bl-title">Issue 1</span>{CHIP}' in start
 
 
 @needs_node
 def test_the_script_draws_the_same_tier_chips(tmp_path: Path) -> None:
-    snapshot = collect_snapshot(_fed_tier_two(tmp_path), tmp_path / "none.log", now=20_000.0)
-    out = _run_page(tmp_path, snapshot, "main", ["intake", "lanes"])
-    server = _no_script(render_pages(snapshot)["index.html"])
-    assert out["html"]["intake"].count(CHIP) == _section(server, "intake").count(CHIP) == 1
-    assert out["html"]["lanes"].count(CHIP) == _section(server, "queue").count(CHIP) == 1
+    snapshot = _snapshot(_fed_tier_two(tmp_path / "held", held=True))
+    out = _run_page(tmp_path, snapshot, "backlog", ["bl-gates-body", "bl-start-body"])
+    assert out["html"]["bl-start-body"].count(CHIP) == _can_start_now(snapshot).count(CHIP) == 1
 
 
-def _fed_inherited(tmp_path: Path) -> Path:
-    now = [10_000.0]
-    feeder, queue, github, _ = make_feeder(tmp_path, orch=_with(GITHUB_ORCH, TIERS), box=1, now=now)
-    dispatcher_for(tmp_path, queue)
-    github.statuses = {ref(1): OPEN}
-    github.issues[HOME] = [issue(1, labels=(READY, "priority:p1"), created_at=1.0),
-                           issue(2, labels=(READY, "priority:p0"), created_at=2.0, body="Blocked by #1")]
-    feeder.feed_once()
-    _enqueue(queue, now, "501")
-    return tmp_path / "orch.db"
+def _fed_inherited(tmp_path: Path, *, held: bool = False) -> Path:
+    issues = [issue(1, labels=(READY, "priority:p1"), created_at=1.0),
+              issue(2, labels=(READY, "priority:p0"), created_at=2.0, body="Blocked by #1")]
+    return _feed_one_slot(tmp_path, issues, statuses={ref(1): OPEN}, held=held)
 
 
 def test_orch_status_names_the_own_tier_of_a_ticket_that_inherited_one(tmp_path: Path) -> None:
@@ -387,38 +400,31 @@ def test_orch_status_names_the_own_tier_of_a_ticket_that_inherited_one(tmp_path:
     assert "  owner/app#2 tier 0 waiting on #1\n" in text
 
 
-INHERITED = '<span class="chip accent">tier 0 (own 1)</span>'
+INHERITED = '<span class="bl-tier">tier 0 (own 1)</span>'
 
 
 def test_the_dashboard_names_the_own_tier_of_a_ticket_that_inherited_one(tmp_path: Path) -> None:
-    snapshot = collect_snapshot(_fed_inherited(tmp_path), tmp_path / "none.log", now=20_000.0)
+    snapshot = _snapshot(_fed_inherited(tmp_path))
     assert [(item["issue"], item["tier"], item["own_tier"]) for item in snapshot["feeder"]["items"]] == [
         ("1", 0, 1), ("2", 0, 0)
     ]
     assert [(row["ticket_id"], row["tier"], row["own_tier"]) for row in snapshot["queued"]] == [("501", 0, 1)]
-    index = _no_script(render_pages(snapshot)["index.html"])
-    assert _section(index, "intake").count(INHERITED) == 1
-    assert _section(index, "queue").count(INHERITED) == 1
+    start = _can_start_now(_snapshot(_fed_inherited(tmp_path / "held", held=True)))
+    assert start.count(INHERITED) == 1
+    assert f'<b class="m">app#1</b><span class="bl-title">Issue 1</span>{INHERITED}' in start
 
 
 @needs_node
 def test_the_script_draws_the_same_inherited_tier_chips(tmp_path: Path) -> None:
-    snapshot = collect_snapshot(_fed_inherited(tmp_path), tmp_path / "none.log", now=20_000.0)
-    out = _run_page(tmp_path, snapshot, "main", ["intake", "lanes"])
-    assert out["html"]["intake"].count(INHERITED) == 1
-    assert out["html"]["lanes"].count(INHERITED) == 1
+    snapshot = _snapshot(_fed_inherited(tmp_path / "held", held=True))
+    out = _run_page(tmp_path, snapshot, "backlog", ["bl-gates-body", "bl-start-body"])
+    assert out["html"]["bl-start-body"].count(INHERITED) == 1
 
 
-def _fed_untiered_blocker(tmp_path: Path) -> Path:
-    now = [10_000.0]
-    feeder, queue, github, _ = make_feeder(tmp_path, orch=_with(GITHUB_ORCH, TIERS), box=1, now=now)
-    dispatcher_for(tmp_path, queue)
-    github.statuses = {ref(1): OPEN}
-    github.issues[HOME] = [issue(1, created_at=1.0),
-                           issue(2, labels=(READY, "priority:p0"), created_at=2.0, body="Blocked by #1")]
-    feeder.feed_once()
-    _enqueue(queue, now, "501")
-    return tmp_path / "orch.db"
+def _fed_untiered_blocker(tmp_path: Path, *, held: bool = False) -> Path:
+    issues = [issue(1, created_at=1.0),
+              issue(2, labels=(READY, "priority:p0"), created_at=2.0, body="Blocked by #1")]
+    return _feed_one_slot(tmp_path, issues, statuses={ref(1): OPEN}, held=held)
 
 
 def test_orch_status_says_an_inherited_tier_has_no_own_tier(tmp_path: Path) -> None:
@@ -428,22 +434,20 @@ def test_orch_status_says_an_inherited_tier_has_no_own_tier(tmp_path: Path) -> N
     assert "  owner/app#1 tier 0 (own none) fed -> PR #501\n" in text
 
 
-NO_OWN = '<span class="chip accent">tier 0 (own none)</span>'
+NO_OWN = '<span class="bl-tier">tier 0 (own none)</span>'
 
 
 def test_the_dashboard_says_an_inherited_tier_has_no_own_tier(tmp_path: Path) -> None:
-    snapshot = collect_snapshot(_fed_untiered_blocker(tmp_path), tmp_path / "none.log", now=20_000.0)
-    index = _no_script(render_pages(snapshot)["index.html"])
-    assert _section(index, "intake").count(NO_OWN) == 1
-    assert _section(index, "queue").count(NO_OWN) == 1
+    start = _can_start_now(_snapshot(_fed_untiered_blocker(tmp_path, held=True)))
+    assert start.count(NO_OWN) == 1
+    assert f'<b class="m">app#1</b><span class="bl-title">Issue 1</span>{NO_OWN}' in start
 
 
 @needs_node
 def test_the_script_says_an_inherited_tier_has_no_own_tier(tmp_path: Path) -> None:
-    snapshot = collect_snapshot(_fed_untiered_blocker(tmp_path), tmp_path / "none.log", now=20_000.0)
-    out = _run_page(tmp_path, snapshot, "main", ["intake", "lanes"])
-    assert out["html"]["intake"].count(NO_OWN) == 1
-    assert out["html"]["lanes"].count(NO_OWN) == 1
+    snapshot = _snapshot(_fed_untiered_blocker(tmp_path / "held", held=True))
+    out = _run_page(tmp_path, snapshot, "backlog", ["bl-gates-body", "bl-start-body"])
+    assert out["html"]["bl-start-body"].count(NO_OWN) == 1
 
 
 

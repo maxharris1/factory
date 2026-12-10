@@ -1,11 +1,6 @@
-"""Dashboard layout: a lanes-first main page, plus job, activity and
-efficiency pages.
+"""Dashboard layout: the job, activity, efficiency and evals pages, and the
+Mission Control pages they sit beside.
 
-- Main page (index.html): factory status on top, lanes and slots as the
-  centerpiece with each slot's job (ticket or PR, bot, step, round, elapsed),
-  the queue in a side rail. The attention strip under the header band (#139)
-  links to the Activity page. No poll/Linear budget, handoffs, verdicts, tickets, log or
-  savings.
 - Job page (job.html): the Tickets board and its table view, and a flow
   diagram drawn from model/chart.mmd (the statechart's checked-in chart),
   with the job's path and current state highlighted, its round and its time
@@ -29,8 +24,7 @@ import pytest
 import lib.dashboard as dashboard
 import lib.dashboard_flow as flow
 from lib.dashboard import collect_snapshot, render_page, render_pages, write_snapshot, write_snapshot_pages
-from lib.dashboard_pages import cockpit, common, lanes, report, shell
-from lib.dashboard_pages.counts import _counts
+from lib.dashboard_pages import report
 from lib.dashboard_pages.common import ticket_address, ticket_page_href
 from lib.dashboard_pages.ticket_detail import ticket_view
 from tests.dashboard_test_support import (
@@ -60,10 +54,10 @@ from tests.test_dashboard import (
 from tests.test_dashboard_story import _query, _story
 
 NAV = (  # nav order (#78, #92, #777)
-    "index.html", "job.html", "activity.html", "efficiency.html", "health.html",
+    "job.html", "activity.html", "efficiency.html", "health.html",
 )
 PAGES = (*NAV, "evals.html", "settings.html", "ticket.html")
-SITE = ("index.html", "ticket.html", *MC_PAGES)
+SITE = ("ticket.html", *MC_PAGES)
 
 
 def _slots_table(connection: sqlite3.Connection) -> None:
@@ -108,17 +102,17 @@ def _tile(html: str, snapshot: dict, job: str) -> re.Match | None:
 def test_snapshot_writes_status_json_and_every_page(tmp_path: Path) -> None:
     out = tmp_path / "out"
     paths = write_snapshot_pages(out, _snapshot(tmp_path))
-    assert dashboard.PAGES == SITE
+    assert dashboard.PAGES == ("index.html", *SITE)
     assert paths == (
         out / "status.json",
         *(out / name for name in dashboard.STATIC_ASSETS),
-        *(out / name for name in SITE),
+        *(out / name for name in dashboard.PAGES),
         out / "tickets.json",
         out / "inbox.json",
         out / "evals.json",
     )
     assert sorted(path.name for path in out.iterdir()) == sorted(
-        ("status.json", *dashboard.STATIC_ASSETS, *SITE, "tickets.json", "inbox.json", "evals.json")
+        ("status.json", *dashboard.STATIC_ASSETS, *dashboard.PAGES, "tickets.json", "inbox.json", "evals.json")
     )
 
 
@@ -142,48 +136,6 @@ def test_static_server_serves_every_page() -> None:
         assert module.ROUTES[f"/{name}"] == name
         assert module.CONTENT_TYPES[name] == "text/html; charset=utf-8"
     assert module.ROUTES["/"] == "index.html"
-
-
-# --- main page --------------------------------------------------------------------------
-
-
-def test_main_page_has_needs_max_and_intake_then_lanes_then_just_happened(tmp_path: Path) -> None:
-    html = _pages(tmp_path)["index.html"]
-    for panel in ("needs-max", "lanes", "queue", "just-happened", "intake"):
-        assert f'id="{panel}"' in html, panel
-    # Moved to the Activity and Efficiency pages.
-    for panel in ("health", "handoffs", "verdicts", "tickets", "log", "savings"):
-        assert f'id="{panel}"' not in html, panel
-    for words in ("Poll and Linear budget", "Recent handoffs", "Recent verdicts",
-                  "Handoff savings", "poller.log", "scripted share"):
-        assert words.lower() not in _text(_no_script(html)).lower(), words
-    hud = _section(html, "hud")
-    heading_end = hud.index("</h1>") + len("</h1>")
-    assert hud[hud.index(">") + 1 :].startswith('<h1 class="vh"'), hud[:200]
-    assert hud[heading_end:].startswith('<section class="panel" id="counts"'), hud[heading_end : heading_end + 200]
-    order = ['id="counts"', 'id="needs-max"', 'id="intake"', 'id="lanes"', 'id="queue"', 'data-device="box"',
-             'id="just-happened"']
-    positions = [html.index(needle) for needle in order]
-    assert positions == sorted(positions), dict(zip(order, positions))
-    assert "lanes-first" not in html
-    rest, children = hud[heading_end : -len("</main>")], []
-    while rest:
-        child = re.match(r'<section class="panel" id="([^"]+)"', rest)
-        assert child, rest[:200]
-        children.append(child.group(1))
-        rest = rest[len(_section(rest, child.group(1))) :]
-    assert children == ["counts", "needs-max", "intake", "lanes", "just-happened"]
-    lane_panel = _section(html, "lanes")
-    assert 'id="queue" data-device="queue"' in lane_panel
-    assert re.findall(r'class="lane[^"]*" (?:id="[^"]*" )?data-device="([^"]+)"', lane_panel)[-1] == "ci"
-
-
-def test_main_page_panels_are_five_full_width_rows() -> None:
-    assert "lanes-first" not in lanes.CSS
-    assert "#hud #lanes,#needs-max,#intake,#just-happened{grid-column:1/-1}" in lanes.CSS
-    assert ".pair" not in lanes.CSS
-    assert shell._PANELS["index.html"] == (_counts, cockpit._needs_max, lanes._intake, lanes._lanes,
-                                           lanes._just_happened)
 
 
 class _HudChildren(HTMLParser):
@@ -224,16 +176,6 @@ def test_every_hud_child_spans_the_whole_grid(tmp_path: Path) -> None:
             if f"#{element_id}" not in full and not {f".{cls}" for cls in classes} & full:
                 narrow.append((name, element_id, classes))
     assert narrow == []
-
-
-def test_script_renderer_order_matches_the_server_page(tmp_path: Path) -> None:
-    mounts = {"renderCounts": "counts", "renderNeedsMax": "needs-max", "renderIntake": "intake",
-              "renderLanes": "lanes", "renderJustHappened": "just-happened"}
-    listed = re.search(r"\bmain: \[([^\]]*)\]", common.SCRIPT_TAIL)
-    assert listed, "PAGES.main"
-    script_order = [mounts[name.strip()] for name in listed.group(1).split(",")]
-    html = _pages(tmp_path)["index.html"]
-    assert script_order == sorted(mounts.values(), key=lambda ident: html.index(f'id="{ident}"'))
 
 
 def test_main_page_slot_shows_ticket_bot_step_round_and_elapsed(tmp_path: Path) -> None:
@@ -576,7 +518,7 @@ def test_the_flowmap_places_every_state_of_a_chart_that_overflows_its_rail(
     names = {state["name"] for state in snapshot["statechart"]["states"]}
     assert len(names) == working + stops
     pages = render_pages(snapshot)
-    assert sorted(pages) == sorted(SITE)
+    assert sorted(pages) == sorted(dashboard.PAGES)
     script = dashboard.render_static_assets(snapshot)["app.js"]
     layout = json.loads(re.search(r"var FLOWMAP = (.*);", script).group(1))
     _assert_drawable(layout, names)
@@ -892,13 +834,13 @@ def test_cli_full_push_publishes_every_page_in_one_rename(tmp_path: Path) -> Non
     )
     assert result.returncode == 0, result.stderr
     calls = [eval(line) for line in remote_log.read_text().splitlines()]  # noqa: S307
-    names = ("status.json", *dashboard.STATIC_ASSETS, *SITE, "tickets.json", "inbox.json", "evals.json")
+    names = ("status.json", *dashboard.STATIC_ASSETS, *dashboard.PAGES, "tickets.json", "inbox.json", "evals.json")
     assert [call[0] for call in calls] == ["scp"] * len(names) + ["ssh"]
     assert calls[-1][-1] == "cd -- factory-dashboard && " + " && ".join(
         f"mv -f -- .{name}.push-tmp {name}" for name in names
     )
     assert sorted(path.name for path in site.iterdir()) == sorted(names)
-    for name in SITE:
+    for name in dashboard.PAGES:
         assert (site / name).read_text(encoding="utf-8") == (out / name).read_text(encoding="utf-8")
 
 
