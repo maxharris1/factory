@@ -13,7 +13,7 @@ from lib.pstack_pin import ROOT, SKILL_DIRS, install_skills, load_pin, verify_pi
 
 SKILL_ROOT = ROOT / "skills" / "factory" / "feed-ticket"
 SKILL_MD = SKILL_ROOT / "SKILL.md"
-MAX_BYTES = 3072
+MAX_BYTES = 16500
 
 
 def _markdown_blocks(text: str) -> list[str]:
@@ -110,10 +110,38 @@ def test_feed_ticket_skill_example_passes_feeder_intake_and_gates() -> None:
     assert gates.conflicts_with == frozenset()
 
     assert "## Goal" in example
+    assert "## Design & UX Specification" in example
     assert "## Context & Anchors" in example
     assert re.search(r"\S+\.\w+:\d+", example)
     assert "## Acceptance criteria" in example
     assert "## Out of scope" in example
+    assert len(intake.journeys) == 1
+    assert len(intake.qa_criteria) == 1
+    assert len(intake.design_refs) == 1
+
+
+def test_feed_ticket_skill_documents_first_principles_workflow() -> None:
+    text = SKILL_MD.read_text(encoding="utf-8")
+    for token in (
+        "Interactive mode",
+        "Autonomous mode",
+        "Repo-blind",
+        "Greenfield",
+        "Phase 0",
+        "Phase 1",
+        "Phase 2",
+        "Phase 3",
+        "Phase 4",
+        "Executive alignment brief",
+        "Design & UX Specification",
+        "Design ref:",
+        "Fidelity rule",
+        "State matrix",
+        "QA self-containment rule",
+        "20,000",
+        "Pre-slice",
+    ):
+        assert token in text, f"missing workflow token: {token}"
 
 
 def _ticket_with_criteria(criteria: list[str], extra_headers: str = "") -> str:
