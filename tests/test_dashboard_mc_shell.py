@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
-from lib.dashboard_page import PAGES, render_page
-from lib.dashboard_pages import inbox, mc_shell
+from lib.dashboard_page import PAGES, render_page, SCRIPT as APP_SCRIPT
+from lib.dashboard_pages import ci, common, floor, inbox, machine, mc_shell, session_drawer, slots, story
 from tests.test_dashboard import NOW, make_db
 from tests.dashboard_test_support import POLL_HARNESS, _run_page, _snapshot, needs_node, run_harness
 from tests.test_dashboard_activity import activity_snapshot
@@ -581,15 +581,31 @@ def test_current_entry_style_is_the_artboards() -> None:
     assert _rule(".mc-brand .caret .px") == "height:14px!important"
 
 
+RETIRED = re.compile(r"\b(?:job|activity|efficiency|evals|health|settings|floor|story)\\?\.html")
+LIVE_SCRIPTS = {
+    "common.SCRIPT_HEAD": common.SCRIPT_HEAD, "common.SCRIPT_GITHUB": common.SCRIPT_GITHUB,
+    "common.SCRIPT_TELEMETRY": common.SCRIPT_TELEMETRY, "common.SCRIPT_TAIL": common.SCRIPT_TAIL,
+    "mc_shell.SCRIPT": mc_shell.SCRIPT, "slots.SCRIPT": slots.SCRIPT, "ci.SCRIPT": ci.SCRIPT,
+    "story.SCRIPT_CORE": story.SCRIPT_CORE, "story.SCRIPT": story.SCRIPT, "inbox.SCRIPT": inbox.SCRIPT,
+    "machine.SCRIPT": machine.SCRIPT, "session_drawer.SCRIPT": session_drawer.SCRIPT, "floor.SCRIPT": floor.SCRIPT,
+}
+
+
 @needs_node
-def test_no_mc_page_links_to_an_old_job_address(tmp_path: Path) -> None:
+def test_no_page_links_to_a_retired_address(tmp_path: Path) -> None:
     for name, snapshot in (("layout", _snapshot(tmp_path / "a")), ("activity", activity_snapshot(tmp_path / "b"))):
         pages = render_pages(snapshot)
         for mc in mc_shell.MC_PAGES:
             markup = pages[mc.name]
             out = _run_page(tmp_path / name / mc.key, snapshot, mc.key, re.findall(r'\bid="([^"]+)"', markup))
             for render, text in (("server", markup), ("script", "".join(out["html"].values()))):
-                assert "job.html#job-" not in text, (name, mc.name, render)
-    story = _story(tmp_path / "story-ticket", _snapshot(tmp_path / "c"), _query(RUNNING))
-    assert f'data-ticket="{RUNNING}"' in story
-    assert "job.html#job-" not in story
+                assert not RETIRED.findall(text), (name, mc.name, render, RETIRED.findall(text))
+    story_view = _story(tmp_path / "story-ticket", _snapshot(tmp_path / "c"), _query(RUNNING))
+    assert f'data-ticket="{RUNNING}"' in story_view
+    assert not RETIRED.findall(story_view), RETIRED.findall(story_view)
+    found = {}
+    for fragment, script in LIVE_SCRIPTS.items():
+        assert script in APP_SCRIPT, f"{fragment} is not bundled into app.js"
+        if hits := RETIRED.findall(script):
+            found[fragment] = hits
+    assert not found, found

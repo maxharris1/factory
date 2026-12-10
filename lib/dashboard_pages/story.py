@@ -161,13 +161,13 @@ SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({
 }))
 
 
-def _no_ticket(address: str | None, loaded: bool, href: str = "job.html", name: str = "Tickets board") -> str:
+def _no_ticket(address: str | None, loaded: bool) -> str:
     title, lead = PANELS["none" if address is None else "missing" if loaded else "loading"]
     return (
         f'<section class="panel"><h1><span>{title}</span></h1>'
-        f'<p class="empty">{lead.format(_e(address))}Pick a ticket on the <a href="{href}">{name}</a>.</p></section>'
+        f'<p class="empty">{lead.format(_e(address))}Pick a ticket on the <a href="tickets.html">Tickets page</a>.</p></section>'
     )
 
 
 def story_main(snapshot: dict) -> str:
-    return f'<div id="storyview">{_no_ticket(None, False, "tickets.html", "Tickets page")}</div>'
+    return f'<div id="storyview">{_no_ticket(None, False)}</div>'
