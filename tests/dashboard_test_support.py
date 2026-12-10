@@ -1629,7 +1629,6 @@ AUDIT = [
      "applied_at": "2026-11-17T12:01:00Z", "device": "box", "field": "drain", "previous": False, "new": True,
      "result": "failed", "error": f"restart failed {GH_OAUTH}", "backup": None, "restarted": [], "pending": []},
 ]
-IDS = BAR + ["hud", "settings"]
 
 
 def settings_snapshot(tmp_path: Path, audit: list | None = AUDIT, live: str | None = None,
@@ -1648,11 +1647,6 @@ def settings_snapshot(tmp_path: Path, audit: list | None = AUDIT, live: str | No
         lines = [json.dumps(entry) for entry in audit]
         (tmp_path / "settings-audit.jsonl").write_text("\n".join([*lines, "not json"]) + "\n", encoding="utf-8")
     return collect_snapshot(db, tmp_path / "poller.log", now=NOW, machines_path=machines)
-
-
-def settings_card(markup: str, device: str) -> str:
-    start = markup.index(f'<article class="st-card" data-device="{device}">')
-    return markup[start:markup.index("</article>", start)]
 
 
 def _facts(card: str) -> dict[str, str]:
@@ -1680,29 +1674,12 @@ def _settings_row(db: Path, machines: Path, *, adopt: bool, seen: dict[str, int]
 PENDING = {**AUDIT[0], "id": "d" * 16, "result": "pending", "pending": ["waiter-codex-bot"]}
 
 
-def settings_harness(session: dict | None, reply: dict | None = None) -> str:
-    stubs = ""
-    if session is not None:
-        stubs += ("  if (url === '/api/session') return Promise.resolve({ok: true, status: 200, json: () =>\n"
-                  f"    Promise.resolve({json.dumps(session)})}});\n")
-    if reply is not None:
-        stubs += ("  if (url === '/api/settings') { steps.push({post: url, method: opts.method, body: JSON.parse(opts.body),\n"
-                  "    csrf: opts.headers['X-Factory-CSRF']});\n"
-                  f"    return Promise.resolve({{ok: {json.dumps(reply['status'] < 300)}, status: {reply['status']},\n"
-                  f"      json: () => Promise.resolve({json.dumps(reply['body'])})}}); }}\n")
-    marker = "  if (url !== 'status.json' || opts.cache !== 'no-store') throw new Error('bad fetch ' + url);"
-    # The clicks' POST settles between two timers, before the page is read.
-    settle = "  act(JSON.parse(actionsText));\n"
-    harness = HARNESS.replace(marker, stubs + marker).replace(settle, settle + "}, 200);\nsetTimeout(() => {\n")
-    assert marker in harness and harness.count("setTimeout(() => {\n") == 2
-    return harness
-
-
-def settings_run(tmp_path: Path, snapshot: dict, harness: str, actions: list | None = None) -> dict:
-    html = render_page(snapshot, "health.html")
+def settings_run(tmp_path: Path, snapshot: dict, harness: str, actions: list | None = None,
+                 ids: list[str] | None = None) -> dict:
+    html = render_page(snapshot, "machine.html")
     assert '<script src="/app.js" defer></script>' in html
-    script = page_script(snapshot.get("statechart"))
-    return run_harness(tmp_path, harness, script, snapshot, "health", IDS, actions or [])
+    return run_harness(tmp_path, harness, render_static_assets(snapshot)["app.js"], snapshot, "machine",
+                       ids or ["mc-fix", "mc-devices"], actions or [])
 
 
 SIGNED_IN = {"signed_in": True, "login": "maxharris1", "csrf": "csrf-value"}

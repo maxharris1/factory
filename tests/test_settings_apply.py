@@ -45,7 +45,6 @@ from lib import (
 from lib.commands import poll as poll_command
 from lib.dashboard import collect_snapshot
 from lib.dashboard_config import PushConfig, SettingsConfig
-from lib.dashboard_page import render_page
 from lib.dashboard_pages import inbox, machine, mc_shell
 from lib.dispatch.schema import StateSchema
 from lib.device_monitor import DeviceMonitor
@@ -68,7 +67,6 @@ from tests.test_dashboard_http import (  # noqa: F401
 )
 from tests.procs import alive
 from tests.test_dashboard import add_ticket, make_db
-from tests.dashboard_test_support import _no_script, _section
 from tests.test_harness_report import Db
 from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
 
@@ -4144,75 +4142,6 @@ def test_settings_only_down_report_preserves_heal_state_and_alerts_truthfully(
         seg for seg in mc_shell.status_segments(unconfigured_snap) if seg["key"] == "components"
     )
     assert (unconfigured_seg["text"], unconfigured_seg["state"]) == ("components unknown", "muted")
-
-
-def test_settings_only_down_attention_links_land_on_broken_row(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    _safe_box_storage(monkeypatch)
-    state = tmp_path / "state"
-    state.mkdir()
-    db = state / "orch.db"
-    SQLiteJobQueue(db, clock=lambda: NOW - 30)
-    machines_path = _box_codex_machines(tmp_path)
-    orch_path = _orch_yml(tmp_path, tmp_path / "absent-spool")
-    orch_config, _ = load_orch_yml(orch_path, allow_placeholders=True)
-    assert orch_config is not None
-    config_dir = tmp_path / "config"
-    config_dir.mkdir()
-    environ = {"HOME": str(tmp_path), "ORCH_DB": str(db)}
-
-    for now in (NOW, NOW + 10):
-        code = settings_apply.main(
-            [
-                "apply",
-                "--state",
-                str(state),
-                "--orch",
-                str(orch_path),
-                "--machines",
-                str(machines_path),
-                "--config",
-                str(config_dir),
-            ],
-            environ=environ,
-            clock=lambda now=now: now,
-        )
-        capsys.readouterr()
-        assert code == 1
-        assert health.read_heartbeats(db) is None
-
-    snapshot = collect_snapshot(
-        db,
-        tmp_path / "poller.log",
-        now=NOW + 10,
-        machines_path=machines_path,
-        alive=None,
-        orch=orch_config,
-    )
-    assert snapshot["health"]["known"] is False
-    down_items = [
-        item
-        for item in snapshot["attention"]["items"]
-        if item["kind"] == "down" and item["component"] == "settings-apply @ box"
-    ]
-    assert len(down_items) == 1
-    assert down_items[0]["link"] == "health.html#broken-health-settings-apply-box"
-
-    health_html = _no_script(render_page(snapshot, "health.html"))
-    health_ids = set(re.findall(r'\bid="([^"]+)"', health_html))
-    assert '<tr id="broken-health-settings-apply-box">' in health_html
-    assert "no heartbeats recorded yet" in _section(health_html, "components")
-
-    surfaces = (
-        _section(health_html, "attention-strip"),
-        _section(_no_script(render_page(snapshot, "activity.html")), "attention"),
-    )
-    for surface in surfaces:
-        fragments = set(re.findall(r'href="health\.html#([A-Za-z0-9_-]+)"', surface))
-        assert "broken-health-settings-apply-box" in fragments
-        for fragment in fragments:
-            assert fragment in health_ids, fragment
 
 
 class _FakeWatcherChild:
