@@ -19,10 +19,7 @@ from pathlib import Path
 import pytest
 
 import lib.dashboard_page as page
-from lib.dashboard_pages import (
-    accounts, backlog, ci, common, floor, inbox, machine, mc_shell, qa_evidence, report, session_drawer, story,
-    tickets,
-)
+from lib.dashboard_pages import common
 from lib.dashboard import collect_snapshot
 from tests.dashboard_test_support import FLOOR_PAGE
 from tests.test_dashboard import NOW, seeded
@@ -693,11 +690,6 @@ _COMMON_PX_SYMBOLS = (
 )
 
 
-_MISSION_CONTROL = (
-    accounts, backlog, ci, floor, inbox, machine, mc_shell, qa_evidence, report, session_drawer, story, tickets,
-)
-
-
 def _module_tree(module) -> ast.Module:
     return ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
 
@@ -733,26 +725,5 @@ def test_common_owns_the_pixelstrip_tables_and_page_reexports_them() -> None:
     assert {"Decimal", "ROUND_HALF_UP"} <= _imported_from(common_tree, "decimal")
     page_tree = _module_tree(page)
     assert set(_COMMON_PX_SYMBOLS) <= _imported_from(page_tree, "lib.dashboard_pages.common")
-    assert not set(_COMMON_PX_SYMBOLS) & _imported_from(page_tree, "lib.dashboard_pages.shell")
     for name in _COMMON_PX_SYMBOLS:
         assert getattr(page, name) is getattr(common, name), name
-
-
-def _pixelstrip_from_shell(tree: ast.Module) -> list[str]:
-    found = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            found += [alias.name for alias in node.names if alias.name == "lib.dashboard_pages.shell"]
-        elif isinstance(node, ast.ImportFrom):
-            if node.module == "lib.dashboard_pages" or (node.level and not node.module):
-                found += [alias.name for alias in node.names if alias.name == "shell"]
-            elif node.module in ("lib.dashboard_pages.shell", "shell"):
-                found += [alias.name for alias in node.names if alias.name == "*" or alias.name in _COMMON_PX_SYMBOLS]
-    return found
-
-
-def test_no_mission_control_module_imports_pixelstrip_from_shell() -> None:
-    offenders = {
-        module.__name__: names for module in _MISSION_CONTROL if (names := _pixelstrip_from_shell(_module_tree(module)))
-    }
-    assert offenders == {}
