@@ -581,14 +581,12 @@ EXPECTED_SCOPE_PATHS: dict[tuple[str, str | None], list[str]] = {
         "skills/factory/factory-builder/SKILL.md",
         "skills/factory/headless-engineering/SKILL.md",
         "skills/pstack/skills/tdd/SKILL.md",
-        "skills/cursor-team-kit/deslop/SKILL.md",
         "skills/pstack/skills/principle-prove-it-works/SKILL.md",
         "skills/pstack/agents/comment-sicko.md",
     ],
     ("fix", None): [
         "skills/factory/factory-builder/SKILL.md",
         "skills/pstack/skills/tdd/SKILL.md",
-        "skills/cursor-team-kit/deslop/SKILL.md",
         "skills/pstack/skills/principle-prove-it-works/SKILL.md",
     ],
     ("review", "full"): [
@@ -618,3 +616,8 @@ def test_every_skill_scope_resolves_the_exact_golden_file_list() -> None:
     assert set(SKILL_SCOPES) == set(EXPECTED_SCOPE_PATHS)
     for (action, mode), expected in EXPECTED_SCOPE_PATHS.items():
         assert [item.path for item in files_for(action, mode)] == expected, (action, mode)
+    for action, extra in (
+        ("build", {}),
+        ("fix", {"instruction": "https://github.com/owner/repo/pull/42#issuecomment-7"}),
+    ):
+        assert "deslop/SKILL.md" not in _brief(action, "claude", extra)

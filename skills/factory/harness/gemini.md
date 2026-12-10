@@ -58,3 +58,11 @@ Antigravity `agy` has no Cursor Automations, Bugbot, Cursor cloud agents, or bui
 | Bugbot | Triage existing Bugbot PR threads via `gh` as ordinary review comments. Skip steps that start, wait for, or configure Bugbot when no Bugbot check exists. |
 | Cursor cloud agents | `environment: "cloud"` maps to a local git worktree as above. Skip steps that need the cloud agent dashboard. |
 | A built-in PR tool | Use the `gh` commands the brief gives. That is not a skip, so write no line. |
+
+## Fix-round test batching
+
+On `fix` jobs in `agy`, avoid single-edit test loops:
+
+- Read all open `[blocking]` findings first before editing.
+- Apply and batch all code and regression-test edits before running targeted `pytest` once (rather than re-running `pytest` after every single edit when tests are already passing).
+- Avoid redundant zero-failure test reruns before `pre_ready`.

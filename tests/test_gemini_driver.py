@@ -1001,6 +1001,21 @@ def test_the_gemini_adapter_describes_headless_agy_on_the_device_login() -> None
             assert stale not in body
 
 
+def test_the_gemini_adapter_documents_fix_round_test_batching() -> None:
+    raw = _doc(GEMINI_ADAPTER)
+    assert "## Fix-round test batching" in raw
+    section = " ".join(raw.split("## Fix-round test batching", 1)[1].split())
+    for phrase in (
+        "`fix`",
+        "`[blocking]`",
+        "batch",
+        "`pytest`",
+        "redundant zero-failure",
+        "`pre_ready`",
+    ):
+        assert phrase in section, phrase
+
+
 def test_gemini_pstack_adapter_and_bot_skill_exist_and_verify() -> None:
     assert pstack_pin.verify_pin(pstack_pin.ROOT) == []
     assert (pstack_pin.ROOT / "bots" / "gemini-bot" / "SKILL.md").is_file()

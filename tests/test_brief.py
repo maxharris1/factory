@@ -1005,7 +1005,6 @@ def test_round_one_update_brief_uses_update_check_mode_with_no_full_or_blast_rad
 def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
     pstack = f"{FACTORY_ROOT}/skills/pstack"
     factory = f"{FACTORY_ROOT}/skills/factory"
-    kit = f"{FACTORY_ROOT}/skills/cursor-team-kit"
 
     plan_brief = render_brief(job("plan", "claude"), bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
     plan_paths = pinned_paths(plan_brief)
@@ -1034,7 +1033,6 @@ def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
         f"{factory}/factory-builder/SKILL.md",
         f"{factory}/headless-engineering/SKILL.md",
         f"{pstack}/skills/tdd/SKILL.md",
-        f"{kit}/deslop/SKILL.md",
         f"{pstack}/skills/principle-prove-it-works/SKILL.md",
         f"{pstack}/agents/comment-sicko.md",
         f"{pstack}/docs/harness/claude-code.md",
@@ -1042,7 +1040,6 @@ def test_brief_skill_sets_are_scoped_per_action_and_review_mode() -> None:
     expected_fix = (
         f"{factory}/factory-builder/SKILL.md",
         f"{pstack}/skills/tdd/SKILL.md",
-        f"{kit}/deslop/SKILL.md",
         f"{pstack}/skills/principle-prove-it-works/SKILL.md",
         f"{pstack}/docs/harness/claude-code.md",
     )
