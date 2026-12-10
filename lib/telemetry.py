@@ -3308,10 +3308,14 @@ def _activity_path(root: Path | None, value: object, scrub: Callable[..., str]) 
     return relative if scrub(relative, SCRUB_LIMIT) == relative else None
 
 
+_REDACTED_ONLY = re.compile(r"\[(?:redacted(?:-[a-z-]+)?|path)\]")
+
+
 class _OpenCall(NamedTuple):
     step: dict
     command: str | None
     identity: bytes
+    replay_call_id: str = ""
 
 
 def _call_identity(operation: object, operands: object) -> bytes:
@@ -3356,6 +3360,7 @@ class Summary:
         self.cli_reason: str | None = None
         self.steps: deque[dict] = deque(maxlen=RECENT_STEPS)
         self._open: dict[str, _OpenCall] = {}
+        self._replay_call_seq = 0
         self._seen_items: set[str] = set()
         self._last_failure: bytes | None = None
         self._failure_streak = 0
@@ -3694,13 +3699,44 @@ class Summary:
         self.tool_calls[key] += 1
         return key
 
-    def _step(self, now: float, kind: str, label: str, status: str) -> dict:
+    def _replay_call_id(self, raw_call_id: object) -> str:
+        self._replay_call_seq += 1
+        seq = self._replay_call_seq
+        fallback = f"call-{seq}"
+        if getattr(self.scrub, "blind", False):
+            candidate = fallback
+        else:
+            raw = (
+                raw_call_id
+                if isinstance(raw_call_id, str)
+                else str(raw_call_id)
+                if isinstance(raw_call_id, int) and not isinstance(raw_call_id, bool)
+                else ""
+            )
+            if not raw.strip():
+                candidate = fallback
+            else:
+                cleaned = cut_host_paths(self.scrub(raw, LABEL_LIMIT))
+                candidate = fallback if not cleaned or _REDACTED_ONLY.fullmatch(cleaned) else cleaned
+        active = {entry.replay_call_id for entry in self._open.values() if entry.replay_call_id}
+        if candidate in active:
+            if candidate != fallback:
+                candidate = f"{candidate}-{seq}"
+            while candidate in active:
+                self._replay_call_seq += 1
+                candidate = f"call-{self._replay_call_seq}"
+        return candidate
+
+    def _step(self, now: float, kind: str, label: str, status: str, *, call_id: str | None = None) -> dict:
         """A step is its kind, status and a fixed label: never text from its arguments."""
         step = {"at": now, "kind": kind, "status": status, "label": label}
         self.steps.append(step)
         if self.replay is not None:
             replay_kind = "error" if kind == "error" else "tool_start"
-            seq = self.replay.emit(now, replay_kind, title=self.replay.preview(label), status=status)
+            fields: dict[str, Any] = {"title": self.replay.preview(label), "status": status}
+            if replay_kind == "tool_start" and call_id is not None:
+                fields["call_id"] = call_id
+            seq = self.replay.emit(now, replay_kind, **fields)
             if seq is not None and self._prior_replay:
                 self._align_prior_step_record(seq, replay_kind, label)
         return step
@@ -3735,11 +3771,17 @@ class Summary:
         entry = self._open.pop(call_id, None)
         if entry is None:
             return
-        step, command, identity = entry
+        step, command, identity, replay_call_id = entry
         step["status"] = "error" if error else "ok"
         if self.replay is not None:
-            seq = self.replay.emit(now, "tool_end", title=self.replay.preview(step["label"]),
-                                   status=step["status"], output_preview=self.replay.preview(output))
+            seq = self.replay.emit(
+                now,
+                "tool_end",
+                title=self.replay.preview(step["label"]),
+                status=step["status"],
+                output_preview=self.replay.preview(output),
+                call_id=replay_call_id,
+            )
             if seq is not None and self._prior_replay:
                 self._align_prior_finished_record(seq, step["label"], output)
         if error:
@@ -3872,23 +3914,24 @@ class Summary:
         identity = _call_identity(name, data)
         if not self._new_call(call_id, identity):
             return
+        replay_call_id = self._replay_call_id(block.get("id"))
         label = self._tool(name)
         command: str | None = None
         if name == "Bash":
             command = _command_text(data.get("command"))
             self.commands += 1
-            step = self._step(now, "command", "command", "running")
+            step = self._step(now, "command", "command", "running", call_id=replay_call_id)
             self._command_activity(step, command)
         else:
             path = data.get("file_path") or data.get("notebook_path")
             if name in _EDIT_TOOLS:
                 self._touch(path)
-            step = self._step(now, "tool", label, "running")
+            step = self._step(now, "tool", label, "running", call_id=replay_call_id)
             if name in _EDIT_TOOLS:
                 self._record_activity(step, "Editing", path)
             elif name == "Read":
                 self._record_activity(step, "Reading", path)
-        self._open[call_id] = _OpenCall(step, command, identity)
+        self._open[call_id] = _OpenCall(step, command, identity, replay_call_id)
         if self.skills is not None:
             self.skills.claude_tool(call_id, name, data)
         if self.live is not None:
@@ -3975,20 +4018,21 @@ class Summary:
             identity = _call_identity(tool_key, args)
             if not plan_call and not self._new_call(call_id, identity):
                 return
+            replay_call_id = self._replay_call_id(event.get("call_id"))
             lower = tool_key.lower()
             if "shell" in lower or "terminal" in lower or "bash" in lower:
                 command = _command_text(args.get("command"))
                 self._tool("shell")
                 self.commands += 1
-                step = self._step(now, "command", "command", "running")
-                self._open[call_id] = _OpenCall(step, command, identity)
+                step = self._step(now, "command", "command", "running", call_id=replay_call_id)
+                self._open[call_id] = _OpenCall(step, command, identity, replay_call_id)
                 self._command_activity(step, command)
                 if self.skills is not None:
                     self.skills.command(call_id, command)
             else:
                 label = self._tool(tool_key.removesuffix("ToolCall") or tool_key)
                 path = args.get("path") or args.get("file_path") or args.get("filePath")
-                step = self._step(now, "tool", label, "running")
+                step = self._step(now, "tool", label, "running", call_id=replay_call_id)
                 if not plan_call and any(word in lower for word in ("write", "edit", "delete", "patch")):
                     self._touch(path)
                     self._record_activity(step, "Editing", path)
@@ -3996,7 +4040,7 @@ class Summary:
                     self._record_activity(step, "Reading", path)
                     if self.skills is not None:
                         self.skills.file_read(call_id, _str(path))
-                self._open[call_id] = _OpenCall(step, None, identity)
+                self._open[call_id] = _OpenCall(step, None, identity, replay_call_id)
         if subtype == "completed":
             result = body.get("result")
             error = False
@@ -4058,12 +4102,10 @@ class Summary:
 
     def _agy_step(self, step: dict, now: float) -> None:
         step_index = step.get("step_index")
-        if (isinstance(step_index, int) and not isinstance(step_index, bool)) or (
-            isinstance(step_index, str) and step_index.strip()
-        ):
-            call_id = f"agy-step-{step_index}"
-        else:
-            call_id = f"agy-step-anon-{self.events}"
+        has_step_index = (isinstance(step_index, int) and not isinstance(step_index, bool)) or (
+            isinstance(step_index, str) and bool(step_index.strip())
+        )
+        call_id = f"agy-step-{step_index}" if has_step_index else f"agy-step-anon-{self.events}"
         state = step.get("state")
         done = state == "DONE"
         failed_state = isinstance(state, str) and state.upper() in _AGY_ERROR_STATES
@@ -4092,7 +4134,7 @@ class Summary:
             self.live.agy_task_boundary(call_id, params)
         if call_id not in self._seen_items:
             self._seen_items.add(call_id)
-            self._agy_tool(call_id, name, info, now)
+            self._agy_tool(call_id, name, info, now, raw_call_id=call_id if has_step_index else None)
         if terminal:
             raw_output = _text_of(info.get("output"))
             entry = self._open.get(call_id)
@@ -4110,8 +4152,11 @@ class Summary:
             error = tool_rejected or bad_exit or wrapper_error
             self._finished(call_id, error, output, now, ran=not tool_rejected)
 
-    def _agy_tool(self, call_id: str, name: str, info: dict, now: float) -> None:
+    def _agy_tool(
+        self, call_id: str, name: str, info: dict, now: float, *, raw_call_id: object = None
+    ) -> None:
         params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        replay_call_id = self._replay_call_id(raw_call_id)
         lower = name.lower()
         command: str | None = None
         if any(word in lower for word in ("shell", "bash", "terminal", "run_command")):
@@ -4120,11 +4165,11 @@ class Summary:
             self.commands += 1
             if self.skills is not None:
                 self.skills.command(call_id, command)
-            step = self._step(now, "command", "command", "running")
+            step = self._step(now, "command", "command", "running", call_id=replay_call_id)
             self._command_activity(step, command)
         else:
             label = self._tool(name)
-            step = self._step(now, "tool", label, "running")
+            step = self._step(now, "tool", label, "running", call_id=replay_call_id)
             if any(word in lower for word in ("write", "edit", "replace", "patch")):
                 path = params.get("TargetFile") or params.get("file_path") or params.get("path")
                 self._touch(path)
@@ -4135,7 +4180,7 @@ class Summary:
                 self._record_activity(step, "Reading", path)
                 if self.skills is not None:
                     self.skills.file_read(call_id, path)
-        self._open[call_id] = _OpenCall(step, command, _call_identity(name, params))
+        self._open[call_id] = _OpenCall(step, command, _call_identity(name, params), replay_call_id)
 
     # -- Codex: codex exec --json --
 
@@ -4212,6 +4257,12 @@ class Summary:
             self._finished(ident, status == "failed" or bool(item.get("error")), output, now)
 
     def _codex_start(self, ident: str, item_type: object, item: dict, now: float) -> None:
+        if item_type == "error":
+            self._step(now, "error", "error", "error")
+            return
+        if item_type not in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
+            return  # agent_message, reasoning, todo_list: not steps
+        replay_call_id = self._replay_call_id(item.get("id"))
         command: str | None = None
         if item_type == "command_execution":
             self._tool("shell")
@@ -4219,30 +4270,26 @@ class Summary:
             self.commands += 1
             if self.skills is not None:
                 self.skills.command(ident, command)
-            step = self._step(now, "command", "command", "running")
+            step = self._step(now, "command", "command", "running", call_id=replay_call_id)
             self._command_activity(step, command)
             operands = item.get("command")
         elif item_type == "file_change":
             self._tool("file_change")
             changes = item.get("changes") if isinstance(item.get("changes"), list) else []
             count = sum(self._touch(change.get("path")) for change in changes if isinstance(change, dict))
-            step = self._step(now, "tool", f"edit {count} file{'' if count == 1 else 's'}", "running")
+            step = self._step(now, "tool", f"edit {count} file{'' if count == 1 else 's'}", "running",
+                              call_id=replay_call_id)
             path = changes[0].get("path") if len(changes) == 1 and isinstance(changes[0], dict) else None
             self._record_activity(step, "Editing", path)
             operands = changes
         elif item_type == "mcp_tool_call":
             label = self._tool(f"mcp:{item.get('server')}.{item.get('tool')}")
-            step = self._step(now, "tool", label, "running")
+            step = self._step(now, "tool", label, "running", call_id=replay_call_id)
             operands = [item.get("server"), item.get("tool"), item.get("arguments")]
-        elif item_type == "web_search":
-            step = self._step(now, "tool", self._tool("web_search"), "running")
-            operands = item.get("query")
-        elif item_type == "error":
-            self._step(now, "error", "error", "error")
-            return
         else:
-            return  # agent_message, reasoning, todo_list: not steps
-        self._open[ident] = _OpenCall(step, command, _call_identity(item_type, operands))
+            step = self._step(now, "tool", self._tool("web_search"), "running", call_id=replay_call_id)
+            operands = item.get("query")
+        self._open[ident] = _OpenCall(step, command, _call_identity(item_type, operands), replay_call_id)
 
     def row(self, *, now: float | None = None, started_at: float | None = None, finished: bool = False) -> dict[str, Any]:
         tokens_in = _int(self.tokens_in)
