@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 from lib import dashboard_accounts
-from lib.dashboard_pages import accounts, backlog, machine, report, tickets2
+from lib.dashboard_pages import accounts, backlog, machine, report, tickets
 from lib.dashboard_pages.common import _e, _span, duration, px_strip
 from lib.dashboard_pages.inbox import driver_waiting, inbox_main, machine_down, yours_waiting
 from lib.dashboard_pages.machine import _BUDGET_STATE, _POLL_STATE, version_drift
@@ -71,7 +71,7 @@ MC_PAGES = (
     McPage("backlog.html", "backlog", "Backlog", "tickets", main=backlog.backlog_main, css=backlog.CSS,
            script=backlog.SCRIPT),
     McPage("tickets.html", "tickets", "Tickets", "tickets",
-           main=tickets2.render_main, css=tickets2.CSS, script=tickets2.SCRIPT),
+           main=tickets.render_main, css=tickets.CSS, script=tickets.SCRIPT),
     McPage("ticket.html", "story", "Story", "tickets"),
     McPage("report.html", "report", "Report", "report",
            main=report.render_main, css=report.CSS, script=report.SCRIPT),
@@ -106,13 +106,13 @@ def _slowest(snapshot: dict, columns: list[dict]) -> Slowest | None:
 
 
 def pulse_model(snapshot: dict) -> Pulse:
-    tickets = tickets2.board(snapshot)
-    columns = [col for col in tickets["columns"] if col["phase"] != "Stop"]
+    board = tickets.board(snapshot)
+    columns = [col for col in board["columns"] if col["phase"] != "Stop"]
     return Pulse(
         working=len(snapshot["running"]),
         waiting=sum(card["kind"] not in ("live", "stale") for col in columns for card in col["cards"]),
         shipped=sum(card["ago"] is not None and 0 <= card["ago"] <= SHIPPED_WINDOW_SECONDS
-                    for card in tickets["shelf"]["tiles"]),
+                    for card in board["shelf"]["tiles"]),
         slowest=_slowest(snapshot, columns),
         you=yours_waiting(snapshot),
         driver=driver_waiting(snapshot),

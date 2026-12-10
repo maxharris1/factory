@@ -21,7 +21,7 @@ import pytest
 import lib.dashboard_page as page
 from lib.dashboard_pages import (
     accounts, backlog, ci, common, floor, inbox, machine, mc_shell, qa_evidence, report, session_drawer, story,
-    tickets2,
+    tickets,
 )
 from lib.dashboard import collect_snapshot
 from tests.dashboard_test_support import FLOOR_PAGE
@@ -694,7 +694,7 @@ _COMMON_PX_SYMBOLS = (
 
 
 _MISSION_CONTROL = (
-    accounts, backlog, ci, floor, inbox, machine, mc_shell, qa_evidence, report, session_drawer, story, tickets2,
+    accounts, backlog, ci, floor, inbox, machine, mc_shell, qa_evidence, report, session_drawer, story, tickets,
 )
 
 
