@@ -74,6 +74,9 @@ _PLAN_LINE = re.compile(_FIELD.format(name=r"plan\s+first(?:\s*\(yes\s*/\s*no\))
 _DEPENDS_LINE = re.compile(_FIELD.format(name=r"depends\s+on"), re.IGNORECASE)
 _TYPE_LINE = re.compile(_FIELD.format(name=r"type"), re.IGNORECASE)
 _FEATURES_LINE = re.compile(_FIELD.format(name=r"features"), re.IGNORECASE)
+_DESIGN_REF_LINE = re.compile(_FIELD.format(name=r"design\s+ref"), re.IGNORECASE)
+_HTTPS_REF = re.compile(r"https://[^\s<>`]+")
+_URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _OTHER_PRS = (
     re.compile(
         r"\b(?:other|every|all|any)\s+(?:other\s+)?(?:open\s+)?(?:PRs?|pull\s+requests?)\b",
@@ -97,7 +100,7 @@ _OPS_ACTION = re.compile(
 class Defect:
     code: (
         Literal["no-criteria", "other-prs-criterion", "no-risk", "no-plan-first", "no-depends-on", "bad-type",
-                "bad-target-branch", "stack-without-depends"]
+                "bad-target-branch", "stack-without-depends", "bad-design-ref"]
         | JourneyCode
     )
     reason: str
@@ -121,6 +124,7 @@ class IntakeTemplate:
     out_of_scope: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     target_branch: str | None = None
+    design_refs: tuple[str, ...] = ()
 
 
 def _unfenced(body: str) -> list[str]:
@@ -220,6 +224,39 @@ def _field(lines: Sequence[str], pattern: re.Pattern[str]) -> str | None:
         if match:
             return match.group("value").strip("*_ ").strip()
     return None
+
+
+def _design_refs(value: str | None) -> tuple[tuple[str, ...], tuple[Defect, ...]]:
+    if not value or value.lower() == "none":
+        return (), ()
+    refs: list[str] = []
+    defects: list[Defect] = []
+    for token in filter(None, (raw.strip("`") for raw in re.split(r"[\s,]+", value))):
+        unsafe = (
+            not _HTTPS_REF.fullmatch(token)
+            and (_URI_SCHEME.match(token) or token[0] in "/\\" or ".." in re.split(r"[/\\]", token))
+        )
+        if unsafe:
+            defects.append(Defect(
+                "bad-design-ref",
+                f"`Design ref:` entry `{token}` is not an https:// URL or a safe repo-relative path",
+            ))
+        else:
+            refs.append(token)
+    return tuple(dict.fromkeys(refs)), tuple(defects)
+
+
+def parse_brief_design_refs(body: str) -> tuple[str, ...]:
+    refs: list[str] = []
+    inside = False
+    for line in _unfenced(body):
+        if line.strip() == "### Ticket":
+            break
+        if line.startswith("#"):
+            inside = line.strip() == "### Design reference"
+        elif inside and line.startswith("- "):
+            refs.append(line[2:].strip())
+    return tuple(refs)
 
 
 def _is_target_branch(value: str) -> bool:
@@ -385,6 +422,8 @@ def parse_intake(body: str, labels: Collection[str], *, head: str | None = None)
     target_branch, target_defect = _target_branch(lines, head)
     if target_defect is not None:
         defects.append(target_defect)
+    design_refs, design_defects = _design_refs(_field(lines, _DESIGN_REF_LINE))
+    defects.extend(design_defects)
     journeys, bad = parse_features(_field(lines, _FEATURES_LINE))
     qa_criteria = tuple(qa)
     defects.extend(Defect(code, reason) for code, reason in problems(journeys, bad, qa_criteria))
@@ -403,6 +442,7 @@ def parse_intake(body: str, labels: Collection[str], *, head: str | None = None)
         out_of_scope=tuple(sections["out_of_scope"]),
         warnings=tuple(warnings),
         target_branch=target_branch,
+        design_refs=design_refs,
     )
 
 
@@ -605,6 +645,7 @@ def _brief(
         ("Acceptance criteria", template.criteria),
         ("Assumed environment", template.assumed_environment),
         ("Out of scope", template.out_of_scope),
+        ("Design reference", template.design_refs),
         ("Intake warnings", warnings),
         ("Ops step (operator action, not the builder's)", template.ops_criteria),
     ):
