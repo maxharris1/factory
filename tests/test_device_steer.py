@@ -13,6 +13,7 @@ import pytest
 
 from lib import cli, device_steer
 from lib.device_steer import transition_line
+from lib.harnesses.claude_steer import continuation, interrupt_frame, steer_argv, user_frame
 from lib.harnesses.resume_steer import RESUME_TEXT, ChildExited, Phase, State, Steer, resume_command, step
 from lib.steer_control import enqueue_request, new_request, poll_requests
 
@@ -20,21 +21,24 @@ REPO = Path(__file__).resolve().parent.parent
 
 CURSOR = resume_command("cursor", ("cursor-agent", "--output-format", "stream-json", "-p", "--force"))
 UNSUPPORTED = resume_command("cursor", ("cursor-agent",))
-KEYS = ["type", "phase", "request_id", "op", "actor", "status", "detail", "text", "budget", "paused", "cancel"]
+KEYS = ["type", "phase", "request_id", "op", "actor", "status", "detail", "text", "pinned_to_pr", "budget", "paused",
+        "cancel"]
 QUIET = {"budget": None, "paused": None, "cancel": False}
 
 
-def _request(phase, op, *, text=None, resume=CURSOR, session_id="S-1"):
-    return State(phase, resume), Steer(new_request("job1", op, "max", text=text), session_id)
+def _request(phase, op, *, text=None, resume=CURSOR, session_id="S-1", pin_to_pr=False):
+    return State(phase, resume), Steer(new_request("job1", op, "max", text=text, pin_to_pr=pin_to_pr), session_id)
 
 
-def _fields(op, text, status, detail):
-    return {"op": op, "actor": "max", "status": status, "detail": detail, "text": text}
+def _fields(op, text, status, detail, pinned_to_pr=False):
+    return {"op": op, "actor": "max", "status": status, "detail": detail, "text": text, "pinned_to_pr": pinned_to_pr}
 
 
 CASES = {
     "running-nudge": (_request(Phase.RUNNING, "nudge", text="rebase"),
                       {"phase": "running", **_fields("nudge", "rebase", "applied", ""), **QUIET}),
+    "running-nudge-pinned": (_request(Phase.RUNNING, "nudge", text="rebase", pin_to_pr=True),
+                             {"phase": "running", **_fields("nudge", "rebase", "applied", "", True), **QUIET}),
     "running-pause": (_request(Phase.RUNNING, "pause"),
                       {"phase": "paused", **_fields("pause", None, "applied", ""),
                        "budget": "pause", "paused": True, "cancel": False}),
@@ -183,8 +187,8 @@ def _ack(path: Path) -> dict | None:
     return json.loads(path.read_bytes()).get("ack")
 
 
-def _steer(spool: Path, op: str, text: str | None = None) -> Path:
-    path = enqueue_request(spool, new_request(JOB, op, "max", text=text))
+def _steer(spool: Path, op: str, text: str | None = None, *, pin_to_pr: bool = False) -> Path:
+    path = enqueue_request(spool, new_request(JOB, op, "max", text=text, pin_to_pr=pin_to_pr))
     _wait(lambda: _ack(path), f"{op} ack")
     body = json.loads(path.read_bytes())
     assert body["ack"]["status"] == "applied"
@@ -192,11 +196,12 @@ def _steer(spool: Path, op: str, text: str | None = None) -> Path:
     return path
 
 
-def _steer_run(bin_dir: Path, state: Path, spool: Path, harness: str, argv: list[str], **env: str):
+def _steer_run(bin_dir: Path, state: Path, spool: Path, harness: str, argv: list[str], stdin=subprocess.DEVNULL,
+               **env: str):
     return subprocess.Popen(
         [sys.executable, str(REPO / "bin" / "orch"), "steer-run", "--spool", str(spool), "--job-id", JOB,
          "--harness", harness, "--", *argv],
-        stdin=subprocess.DEVNULL,
+        stdin=stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_STATE": str(state), **env},
@@ -757,3 +762,114 @@ def test_steer_run_runs_an_unsupported_argv_unchanged_and_rejects_steering(tmp_p
         line for line in stdout.splitlines(keepends=True) if not line.startswith(b'{"type":"orch_steer"')
     )
     assert stripped == (state / "out-1").read_bytes()
+
+
+FAKE_CLAUDE = """#!{python}
+import json, os, sys
+from pathlib import Path
+
+state = Path(os.environ["FAKE_STATE"])
+(state / "argv.log").write_text(json.dumps(sys.argv[1:]))
+
+def emit(event):
+    data = event if isinstance(event, bytes) else json.dumps(event).encode() + b"\\n"
+    with (state / "printed").open("ab") as printed:
+        printed.write(data)
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+emit({{"type": "system", "subtype": "init", "session_id": "S-1"}})
+emit(b"not json \\xff\\n")
+for frame in sys.stdin.buffer:
+    with (state / "stdin.log").open("ab") as log:
+        log.write(frame)
+    event = json.loads(frame)
+    if event["type"] == "control_request":
+        emit({{"type": "control_response", "response": {{"subtype": "success", "request_id": event["request_id"]}}}})
+    else:
+        emit({{"type": "assistant", "message": {{"content": event["message"]["content"]}}}})
+        if os.environ.get("FAKE_FINISH"):
+            emit({{"type": "result", "subtype": "success"}})
+emit({{"type": "system", "subtype": "eof"}})
+"""
+CLAUDE_ARGV = ["claude", "-p", "--output-format", "stream-json", "--verbose"]
+BRIEF = "Build ticket 7.\nUnicode \u00e9\u65e5"
+
+
+def _claude_steer_run(tmp_path: Path, **env: str) -> tuple[subprocess.Popen, _Reader, Path, Path]:
+    bin_dir, state = _install_fakes(tmp_path)
+    (bin_dir / "claude").write_text(FAKE_CLAUDE.format(python=sys.executable))
+    (bin_dir / "claude").chmod(0o755)
+    spool = tmp_path / "spool"
+    proc = _steer_run(bin_dir, state, spool, "claude", CLAUDE_ARGV, stdin=subprocess.PIPE, **env)
+    proc.stdin.write(BRIEF.encode())
+    proc.stdin.close()
+    return proc, _Reader(proc.stdout), state, spool
+
+
+def _split_steer(stdout: bytes) -> tuple[bytes, list[dict]]:
+    child, steer = b"", []
+    for line in stdout.splitlines(keepends=True):
+        if line.startswith(b'{"type":"orch_steer"'):
+            assert line.endswith(b"\n") and line.isascii()
+            steer.append(json.loads(line))
+        else:
+            child += line
+    return child, steer
+
+
+def test_steer_run_starts_claude_with_stream_json_input_and_forwards_the_brief(tmp_path: Path) -> None:
+    proc, reader, state, _ = _claude_steer_run(tmp_path, FAKE_FINISH="1")
+    try:
+        assert proc.wait(10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    stdout = reader.join()
+
+    assert json.loads((state / "argv.log").read_text()) == steer_argv(CLAUDE_ARGV)[1:]
+    assert steer_argv(CLAUDE_ARGV)[1:3] == ["--input-format", "stream-json"]
+    assert (state / "stdin.log").read_bytes() == user_frame(BRIEF)
+    assert stdout == (state / "printed").read_bytes()
+
+
+def test_steer_run_drives_claude_nudge_pause_resume_and_stop(tmp_path: Path) -> None:
+    proc, reader, state, spool = _claude_steer_run(tmp_path)
+    try:
+        _wait(lambda: (state / "stdin.log").exists(), "the brief frame")
+        nudge = _steer(spool, "nudge", "rebase", pin_to_pr=True)
+        pause = _steer(spool, "pause")
+        resume = _steer(spool, "resume")
+        stop = _steer(spool, "stop")
+        assert proc.wait(10) == 143
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    stdout = reader.join()
+    ids = [json.loads(path.read_bytes())["id"] for path in (nudge, pause, resume, stop)]
+
+    assert (state / "stdin.log").read_bytes() == (
+        user_frame(BRIEF)
+        + interrupt_frame(f"interrupt-{ids[0]}") + user_frame("rebase")
+        + interrupt_frame(f"interrupt-{ids[1]}")
+        + user_frame(continuation(None))
+        + interrupt_frame(f"interrupt-{ids[3]}")
+    )
+    child, steer = _split_steer(stdout)
+    assert child == (state / "printed").read_bytes()
+    assert child.endswith(b'{"type": "system", "subtype": "eof"}\n')
+    assert all(list(line) == KEYS for line in steer)
+
+    def line(request_id, op, text=None, pinned=False, budget=None, paused=None):
+        return {"type": "orch_steer", "phase": None, "request_id": request_id, "op": op, "actor": "max",
+                "status": "applied", "detail": "", "text": text, "pinned_to_pr": pinned, "budget": budget,
+                "paused": paused, "cancel": False}
+
+    assert steer == [
+        line(ids[0], "nudge", "rebase", pinned=True),
+        line(ids[1], "pause", budget="pause", paused=True),
+        line(ids[2], "resume", budget="resume", paused=False),
+        line(ids[3], "stop"),
+    ]

@@ -11,10 +11,12 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
 from typing import BinaryIO, Literal, TextIO
 
+from lib.harnesses import claude_steer
 from lib.harnesses.resume_steer import (
     Ack,
     Action,
@@ -29,7 +31,7 @@ from lib.harnesses.resume_steer import (
     resume_command,
 )
 from lib.job_state import KILL_GRACE_SECONDS
-from lib.steer_control import JOB_ID_PATTERN, SPOOL_ENV, SteerError, spool_dir
+from lib.steer_control import JOB_ID_PATTERN, SPOOL_ENV, SteerError, SteerRequest, spool_dir
 from lib.steer_loop import SteerLoop
 from lib.telemetry import STEER_EVENT, harness_session_id
 
@@ -40,17 +42,21 @@ OUTPUT_BACKLOG_BYTES = 1 << 20
 STOPPED_EXIT = 143
 FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
-_FIELDS = ("request_id", "op", "actor", "status", "detail", "text", "budget", "paused")
+_FIELDS = ("request_id", "op", "actor", "status", "detail", "text", "pinned_to_pr", "budget", "paused")
 
 
 def transition_line(state: State, event: Steer | ChildExited, actions: tuple[Action, ...]) -> bytes:
-    line = {"type": STEER_EVENT, "phase": state.phase.value, **dict.fromkeys(_FIELDS), "cancel": False}
+    return _steer_line(state.phase.value, actions)
+
+
+def _steer_line(phase: str | None, actions: Sequence[Action]) -> bytes:
+    line = {"type": STEER_EVENT, "phase": phase, **dict.fromkeys(_FIELDS), "cancel": False}
     for action in actions:
         match action:
             case Ack(request_id, status, detail):
                 line |= {"request_id": request_id, "status": status, "detail": detail}
-            case Record(actor, op, text):
-                line |= {"op": op, "actor": actor, "text": text}
+            case Record(actor, op, text, _, pinned):
+                line |= {"op": op, "actor": actor, "text": text, "pinned_to_pr": pinned}
             case PauseBudget():
                 line["budget"] = "pause"
             case ResumeBudget():
@@ -174,24 +180,35 @@ def _session_id(harness: str, line: bytes) -> str | None:
 
 
 class _Copier(threading.Thread):
-    def __init__(self, pipe: BinaryIO, out: _Output, session: _Session, harness: str) -> None:
+    def __init__(
+        self,
+        pipe: BinaryIO,
+        out: _Output,
+        session: _Session,
+        harness: str,
+        read: Callable[[BinaryIO], None] | None = None,
+    ) -> None:
         super().__init__(daemon=True)
         self._pipe = pipe
         self._out = out
         self._session = session
         self._harness = harness
+        self._read = read or self.copy
         self.released = False
         self.abandoned = False
         self.error: Exception | None = None
 
     def run(self) -> None:
         try:
-            while chunk := self._pipe.readline():
-                self._out.child(self, chunk)
-                if self._session.harness_session_id is None:
-                    self._session.harness_session_id = _session_id(self._harness, chunk)
+            self._read(self._pipe)
         except Exception as error:
             self.error = error
+
+    def copy(self, pipe: BinaryIO) -> None:
+        while chunk := pipe.readline():
+            self._out.child(self, chunk)
+            if self._session.harness_session_id is None:
+                self._session.harness_session_id = _session_id(self._harness, chunk)
 
 
 class _Signals:
@@ -253,6 +270,96 @@ def _supervise(
     return verdict
 
 
+class _ClaudeBridge(_Session):
+    def __init__(self) -> None:
+        self.actions: list[Action] = []
+        self.copier: _Copier | None = None
+
+    def pause(self) -> None:
+        self.actions.append(PauseBudget())
+
+    def resume(self) -> None:
+        self.actions.append(ResumeBudget())
+
+    def set_paused(self, paused: bool) -> None:
+        self.actions.append(SetPaused(paused))
+
+    def consume(self, stream: BinaryIO) -> None:
+        assert self.copier is not None
+        self.copier.copy(stream)
+
+
+@dataclass(kw_only=True)
+class _RemoteClaudeSteer(claude_steer.ClaudeSteer):
+    out: _Output
+    bridge: _ClaudeBridge
+    stopped: bool = field(default=False, init=False)
+
+    def _run(self, request: SteerRequest) -> claude_steer.Outcome:
+        self.bridge.actions.clear()
+        status, detail = super()._run(request)
+        record = Record(request.actor, request.op, request.text, status, request.pin_to_pr)
+        self.out.steer(_steer_line(None, (*self.bridge.actions, Ack(request.id, status, detail), record)))
+        self.stopped = self.stopped or (request.op == "stop" and status == "applied")
+        return status, detail
+
+    def reject_queued(self) -> None:
+        self.ledger.closed = True
+        self._drain()
+
+
+def _run_claude(spool: Path, job_id: str, argv: Sequence[str], out: _Output, signals: _Signals) -> int:
+    bridge = _ClaudeBridge()
+    steer = _RemoteClaudeSteer(
+        brief=lambda: sys.stdin.buffer.read().decode("utf-8", errors="replace"),
+        spool=spool,
+        job_id=job_id,
+        record_steer=bridge.record_steer,
+        log=_log,
+        budget=bridge,
+        session=bridge,
+        out=out,
+        bridge=bridge,
+    )
+    launch = claude_steer.steer_argv(argv)
+    try:
+        child = subprocess.Popen(launch, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+    except OSError as error:
+        _log(f"cannot start {launch[0]}: {error}")
+        steer.reject_queued()
+        out.flush(OUTPUT_GRACE_SECONDS)
+        return 127
+    assert child.stdin is not None and child.stdout is not None
+    copier = bridge.copier = _Copier(child.stdout, out, bridge, claude_steer.DRIVER.name, read=steer.consume)
+    feeder = threading.Thread(target=steer.feed, args=(child.stdin,), daemon=True)
+    copier.start()
+    feeder.start()
+    while signals.received is None and copier.error is None and not out.lost:
+        try:
+            child.wait(POLL_SECONDS)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+    out.release(copier)
+    _end_group(child, signals.received or signal.SIGTERM)
+    copier.join(OUTPUT_GRACE_SECONDS)
+    if copier.is_alive():
+        out.release(copier, abandon=True)
+        _log(f"{launch[0]} output is still open after its process group ended")
+    feeder.join(steer.ack_retry_seconds + POLL_SECONDS)
+    if signals.received is not None:
+        out.flush(OUTPUT_GRACE_SECONDS)
+        return 128 + signals.received
+    if steer.stopped:
+        out.flush(OUTPUT_GRACE_SECONDS)
+        return STOPPED_EXIT
+    out.flush(None)
+    if copier.error is not None or out.lost:
+        _log(f"copying {launch[0]} output failed: {copier.error or out.error}")
+        return 1
+    return 128 - child.returncode if child.returncode < 0 else child.returncode
+
+
 def run(spool: Path, job_id: str, harness: str, argv: Sequence[str]) -> int:
     try:
         spool.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -262,6 +369,8 @@ def run(spool: Path, job_id: str, harness: str, argv: Sequence[str]) -> int:
         return 2
     with _Signals() as signals:
         out = _Output(sys.stdout.fileno())
+        if harness == claude_steer.DRIVER.name:
+            return _run_claude(spool, job_id, argv, out, signals)
         session = _Session()
         loop = SteerLoop(
             spool,
