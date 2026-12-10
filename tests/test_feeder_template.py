@@ -13,7 +13,9 @@ from pathlib import Path
 
 import pytest
 
+from lib.factory_md import parse_factory_context
 from lib.feeder import parse_intake, plan_mode_for
+from lib.feeder.template import _brief, ui_surface_warnings
 from lib.handoff import parse_comment
 from lib.journeys import Journey, QaCheck, QaCriterion, QaPlan, skill_dir
 from tests.test_feeder import (
@@ -1608,3 +1610,292 @@ def test_feeder_linear_retry_after_go_failure_reconciles_state_to_posted_brief(
     brief = parse_comment(posted[0].body).body.split("###", 1)[0]
     assert "- Start: building" in brief
     assert go["state"] == "building"
+
+
+UI_QA_FACTORY_MD = QA_FACTORY_MD.replace(
+    "  verify: verify-app\n",
+    "  verify: verify-app\n  paths:\n    - apps/web/\n",
+)
+
+
+def _ui_context(factory_text: str):
+    context, findings = parse_factory_context(factory_text)
+    assert context is not None and not [f for f in findings if f.level == "error"]
+    return context
+
+
+def _render_ui_brief(
+    text: str,
+    *,
+    factory_text: str = UI_QA_FACTORY_MD,
+    touches: tuple[str, ...] = ("apps/web/src/App.tsx", "lib/x.py"),
+) -> str:
+    template = parse_intake(text, ())
+    return parse_comment(
+        _brief(
+            issue(7, body=text, template=False),
+            _ui_context(factory_text),
+            number=501,
+            branch="factory/issue-7",
+            base="main",
+            risk="low",
+            state="building",
+            visible=False,
+            template=template,
+            touches=touches,
+        )
+    ).body
+
+
+def test_ui_surface_warnings_names_matched_paths() -> None:
+    warnings = ui_surface_warnings(
+        body(),
+        {"apps/web/src/App.tsx", "apps/web/src/Nav.tsx", "lib/x.py"},
+        ("apps/web/",),
+        (),
+    )
+    assert len(warnings) == 1
+    assert "`apps/web/src/App.tsx`" in warnings[0]
+    assert "`apps/web/src/Nav.tsx`" in warnings[0]
+    assert "lib/x.py" not in warnings[0]
+
+
+def test_ui_ticket_without_design_or_qa_is_warned_in_the_brief() -> None:
+    text = body()
+    assert parse_intake(text, ()).defects == ()
+    brief = _render_ui_brief(text)
+    warnings = brief.split("### Ticket")[0].split("### Intake warnings")[1]
+    assert "`apps/web/src/App.tsx`" in warnings
+    assert "lib/x.py" not in warnings
+
+
+def test_feeder_brief_warns_when_ui_ticket_omits_design_and_qa(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path, factory_text=UI_QA_FACTORY_MD)
+    text = body(extra="Touches: apps/web/src/App.tsx, lib/x.py")
+    github.issues[HOME] = [issue(7, body=text, template=False)]
+    report = feeder.feed_once()
+    assert len(report.fed) == 1 and report.refused == 0
+    _, brief = go_and_brief(github)
+    warnings = brief.split("### Ticket")[0].split("### Intake warnings")[1]
+    assert "`apps/web/src/App.tsx`" in warnings
+    assert "lib/x.py" not in warnings
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        body() + "\n## Design\n\nKeep the header compact.\n",
+        body() + "\n## Design & UX Specification\n\nKeep the header compact.\n",
+        body() + "\n### design spec\n\nKeep the header compact.\n",
+        body() + "\n#### Design & UX\n\nKeep the header compact.\n",
+        journey_ticket("search", "- [ ] qa: The page renders."),
+    ],
+    ids=["h2-design", "h2-design-ux-spec", "h3-design-spec", "h4-design-ux", "qa-criterion"],
+)
+def test_ui_surface_warnings_quiet_with_design_or_qa(text: str) -> None:
+    parsed = parse_intake(text, ())
+    assert parsed.defects == ()
+    assert ui_surface_warnings(text, {"apps/web/src/App.tsx"}, ("apps/web/",), parsed.qa_criteria) == ()
+    brief = _render_ui_brief(text, touches=("apps/web/src/App.tsx",))
+    assert "### Intake warnings" not in brief.split("### Ticket")[0]
+
+
+def test_ui_surface_warnings_quiet_without_qa_paths_or_match() -> None:
+    text = body()
+    assert ui_surface_warnings(text, {"apps/web/src/App.tsx"}, (), ()) == ()
+    assert ui_surface_warnings(text, {"lib/x.py"}, ("apps/web/",), ()) == ()
+    brief = _render_ui_brief(text, factory_text=FACTORY_MD, touches=("src/App.tsx",))
+    assert "### Intake warnings" not in brief.split("### Ticket")[0]
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "\n```markdown\n## Design & UX Specification\n\nExample.\n```\n",
+        "\n## Designer notes\n\nNot a design spec heading.\n",
+        "\n# Design\n\nLevel 1 heading does not count.\n",
+        "\n##### Design\n\nLevel 5 heading does not count.\n",
+    ],
+    ids=["fenced-design", "designer-notes", "level-1-design", "level-5-design"],
+)
+def test_ui_surface_warnings_ignores_fenced_and_non_design_headings(snippet: str) -> None:
+    warnings = ui_surface_warnings(body() + snippet, {"apps/web/src/App.tsx"}, ("apps/web/",), ())
+    assert len(warnings) == 1
+    assert "`apps/web/src/App.tsx`" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "\n<!--\n## Design\nAdd a design specification if needed.\n-->\n",
+        "\n<!-- ## Design -->\n",
+        "\n<!--\n## Design\n",
+        "\n<!-- a --> <!-- b\n## Design\n-->\n",
+        "\n## <!-- Design -->\n",
+        "\n> ## Design\n",
+        "\n- ## Design\n",
+        "\nExample:\n\n    ## Design\n",
+        "\n~~~markdown\n## Design\n~~~\n",
+        "\n<h2>Design</h2>\n",
+        "\nDesign\n======\n",
+        "\n## Design<!-- note -->er\n",
+        "\n## Design <!-- note --> notes\n",
+        "\n## Design <!-- unclosed\n",
+        "\n## Design \\<!-- guidance -->\n",
+        "\n## ![Design](mockup.png)\n",
+        "\n<!-- a --> <!-- b\n## Design\n--> <!-- c\n## Design\n-->\n",
+        "\n<!-- a --> <!-- b\n## Design\n--> ## Design\n",
+        "\n<!-- a --> <!-- b\n## Design\n--&gt;\n\n## Design\n",
+        "\n<div><!-- open\n\n## Design\n-->\n",
+        "\n> <!-- unclosed\n> ## Design\n\n## Design\n",
+        "\n- <!-- unclosed\n\n## Design\n",
+    ],
+    ids=[
+        "html-comment-block",
+        "html-comment-inline-block",
+        "unclosed-html-comment",
+        "split-html-comment",
+        "comment-only-heading",
+        "blockquote-heading",
+        "list-item-heading",
+        "indented-code-heading",
+        "tilde-fenced-heading",
+        "raw-html-h2",
+        "setext-h1",
+        "comment-inside-designer",
+        "comment-before-extra-words",
+        "unclosed-inline-comment",
+        "escaped-inline-comment",
+        "image-only-heading",
+        "split-comment-reopened-same-line",
+        "split-comment-close-then-inline-heading",
+        "split-comment-entity-not-closing",
+        "html-block-unclosed-comment-across-blank",
+        "blockquote-unclosed-comment-hides-following",
+        "list-unclosed-comment-hides-following",
+    ],
+)
+def test_ui_surface_warnings_ignores_hidden_comment_and_nested_design_headings(snippet: str) -> None:
+    warnings = ui_surface_warnings(body() + snippet, {"ui/main.ts"}, ("ui/",), ())
+    assert len(warnings) == 1
+    assert "`ui/main.ts`" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "\n## Design <!-- guidance -->\n\nKeep the layout compact.\n",
+        "\n## <!-- guidance --> Design & UX Specification <!-- optional -->\n\nKeep it compact.\n",
+        "\n## Design <!-- note --> & UX\n\nKeep it compact.\n",
+        "\n## **Design** <!-- guidance -->\n\nKeep it compact.\n",
+        "\n## [Design](https://example.org/spec)\n\nSee linked mockup.\n",
+        "\n## Design &amp; UX Spec\n\nKeep it compact.\n",
+        "\nDesign\n------\n\nKeep it compact.\n",
+        "\nDesign <!-- guidance -->\n------\n\nKeep it compact.\n",
+        "\n<!--\n## Design\nplaceholder\n-->\n\n## Design\n\nReal spec.\n",
+        "\n<!-- a --> <!-- b\n## Design\nText <!-- close -->\n\n## Design\n\nReal spec.\n",
+        '\nSee [syntax](https://example.org "<!--").\n\n## Design\n\nReal spec.\n',
+        '\n<script>const s = "<!--";</script>\n\n## Design\n\nReal spec.\n',
+        '\n<div title="<!--">\n\n## Design\n\n</div>\n',
+        "\n<!-- a --> <!-- b\n## Design\n-->\n\n## Design & UX Specification\nReal spec.\n",
+        "\n<!-- a --> <!-- b\n## Design\n-->\n## Design & UX Specification\n",
+        "\n<!-- a --> <!-- b\n## Design -->\n\n## Design & UX Specification\n",
+        "\n<!-- a --> <!-- b\n## Design\n--->\n\n## Design & UX Specification\n",
+        "\n<!--> <!-- b\n## Design\n-->\n\n## Design & UX Specification\n",
+        "\n<!-- a --> <!-- b\n```markdown\n## Design\n-->\n\n## Design & UX Specification\n",
+        "\n<!-- a --> <!-- b\n    -->\n\n## Design & UX Specification\n",
+        "\n<!-- a --> <!-- b\n## Design\n--> <!-- c\n## Design\n-->\n\n## Design & UX\n",
+        "\n<div><!-- open\n\n## Design\n-->\n\n## Design & UX Specification\n",
+        "\n- <!-- open\n\n  ## Design\n  -->\n\n## Design & UX Specification\n",
+        "\n> <!-- a --> <!-- b\n> ## Design\n> -->\n\n## Design & UX Specification\n",
+        "\n> <!-- a --> <!-- b\n> ## Design\n-->\n\n## Design & UX Specification\n",
+        "\n- <!-- a --> <!-- b\n  ## Design\n-->\n\n## Design & UX Specification\n",
+        "\nSome text\n<!-- a --> <!-- b\n## Design\n-->\n\n## Design & UX Specification\n",
+    ],
+    ids=[
+        "trailing-inline-comment",
+        "surrounding-inline-comments",
+        "mid-heading-inline-comment",
+        "bold-with-inline-comment",
+        "linked-heading",
+        "entity-ampersand",
+        "setext-h2",
+        "setext-h2-with-comment",
+        "after-closed-html-comment",
+        "after-split-comment-closed-inline",
+        "after-link-title-comment-delimiter",
+        "after-script-comment-delimiter",
+        "after-html-attr-comment-delimiter",
+        "after-split-comment-plain-close",
+        "after-split-comment-immediate-heading",
+        "after-split-comment-closed-on-heading-line",
+        "after-split-comment-triple-dash-close",
+        "after-short-comment-then-split-close",
+        "after-split-comment-with-unclosed-fence",
+        "after-split-comment-indented-close",
+        "after-split-comment-reopened-then-closed",
+        "after-div-comment-across-blank-line",
+        "after-list-comment-across-blank-line",
+        "after-blockquote-split-comment-closed-inside",
+        "after-blockquote-split-comment-closed-outside",
+        "after-list-split-comment-closed-outside",
+        "after-paragraph-interrupted-split-comment",
+    ],
+)
+def test_ui_surface_warnings_accepts_actual_design_headings_with_comments_and_formatting(
+    snippet: str,
+) -> None:
+    assert ui_surface_warnings(body() + snippet, {"ui/main.ts"}, ("ui/",), ()) == ()
+
+
+def test_feeder_brief_ui_warning_distinguishes_hidden_comment_from_real_design_heading(
+    tmp_path: Path,
+) -> None:
+    factory_text = QA_FACTORY_MD.replace(
+        "  verify: verify-app\n",
+        "  verify: verify-app\n  paths:\n    - ui/\n",
+    )
+    hidden = body(extra="Touches: ui/main.ts\n\n<!--\n## Design\nAdd a design specification if needed.\n-->")
+    real = body(extra="Touches: ui/main.ts\n\n## Design <!-- guidance -->\nKeep the layout compact.")
+    assert parse_intake(hidden, ()).defects == ()
+    assert parse_intake(real, ()).defects == ()
+
+    feeder_hidden, github_hidden = map_feeder(tmp_path / "hidden", factory_text=factory_text)
+    github_hidden.issues[HOME] = [issue(7, body=hidden, template=False)]
+    assert len(feeder_hidden.feed_once().fed) == 1
+    _, brief_hidden = go_and_brief(github_hidden)
+    warnings_hidden = brief_hidden.split("### Ticket")[0].split("### Intake warnings")[1]
+    assert "ticket touches UI paths" in warnings_hidden
+    assert "`ui/main.ts`" in warnings_hidden
+
+    feeder_real, github_real = map_feeder(tmp_path / "real", factory_text=factory_text)
+    github_real.issues[HOME] = [issue(8, body=real, template=False)]
+    assert len(feeder_real.feed_once().fed) == 1
+    _, brief_real = go_and_brief(github_real)
+    head_real = brief_real.split("### Ticket")[0]
+    assert "### Intake warnings" not in head_real
+    assert "ticket touches UI paths" not in head_real
+
+
+def test_feeder_brief_suppresses_ui_warning_after_split_html_comment_closed_by_plain_delimiter(
+    tmp_path: Path,
+) -> None:
+    factory_text = QA_FACTORY_MD.replace("qa:\n", "qa:\n  paths: [ui/]\n", 1)
+    ticket = body(
+        extra=(
+            "Touches: ui/main.ts\n\n"
+            "<!-- a --> <!-- b\n"
+            "## Design\n"
+            "-->\n\n"
+            "## Design & UX Specification\n"
+            "Real spec.\n"
+        )
+    )
+    assert parse_intake(ticket, ()).defects == ()
+    feeder, github = map_feeder(tmp_path, factory_text=factory_text)
+    github.issues[HOME] = [issue(9, body=ticket, template=False)]
+    assert len(feeder.feed_once().fed) == 1
+    _, brief = go_and_brief(github)
+    head = brief.split("### Ticket")[0]
+    assert "### Intake warnings" not in head
+    assert "ticket touches UI paths" not in head

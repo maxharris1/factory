@@ -8,13 +8,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from markdown_it import MarkdownIt
+from markdown_it.rules_block import StateBlock, html_block
 from markdown_it.token import Token
 
 from lib.brief_comment import FACTORY_MD_HEADING
 from lib.dispatch.types import StackParent
 from lib.dispatcher import Comment
 from lib.factory_md import FactoryContext
-from lib.feeder_gates import is_main_fix
+from lib.feeder_gates import _strip_raw_html_comments, is_main_fix, path_matches
 from lib.handoff import Handoff, HandoffError, format_comment, parse_comment
 from lib.journeys import Journey, JourneyCode, QaCriterion, QaPlan, parse_features, problems, qa_tag
 from lib.pr_title import prefixed
@@ -37,6 +38,10 @@ BODY_LIMIT = 20_000
 
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
 _SECTION_HEADING = r"^(?:\*\*|__)?{name}(?:\*\*|__)?:?$"
+_DESIGN_HEADING = re.compile(
+    r"^design(?:\s*&\s*ux)?(?:\s+spec(?:ification)?)?(?:\s*:)?$",
+    re.IGNORECASE,
+)
 _SECTIONS = {
     key: (re.compile(_SECTION_HEADING.format(name=name), re.IGNORECASE), paragraphs)
     for key, name, paragraphs in (
@@ -126,6 +131,87 @@ def _unfenced(body: str) -> list[str]:
         for index in range(*token.map)
     }
     return [line for index, line in enumerate((body or "").splitlines()) if index not in code]
+
+
+def _heading_text(inline: Token) -> str:
+    parts: list[str] = []
+    for child in inline.children or ():
+        if child.type in ("text", "code_inline"):
+            parts.append(child.content)
+        elif child.type in ("softbreak", "hardbreak"):
+            parts.append(" ")
+    return "".join(parts).strip()
+
+
+def _html_block_with_comments(state: StateBlock, start_line: int, end_line: int, silent: bool) -> bool:
+    if not html_block(state, start_line, end_line, silent):
+        return False
+    if silent:
+        return True
+    token = state.tokens[-1]
+    _, in_comment = _strip_raw_html_comments(token.content, in_comment=False)
+    next_line = state.line
+    while in_comment and next_line < end_line:
+        if not state.isEmpty(next_line) and state.sCount[next_line] < state.blkIndent:
+            break
+        line_text = state.getLines(next_line, next_line + 1, state.blkIndent, True)
+        _, in_comment = _strip_raw_html_comments(line_text, in_comment=True)
+        next_line += 1
+    if next_line != state.line:
+        state.line = next_line
+        token.map = [start_line, next_line]
+        token.content = state.getLines(start_line, next_line, state.blkIndent, True)
+    return True
+
+
+_HEADING_MARKDOWN = MarkdownIt("commonmark").enable("strikethrough")
+_HEADING_MARKDOWN.block.ruler.at(
+    "html_block",
+    _html_block_with_comments,
+    {"alt": ["paragraph", "reference", "blockquote"]},
+)
+
+
+def _has_design_heading(body: str) -> bool:
+    tokens = _HEADING_MARKDOWN.parse(re.sub(r"\r\n?", "\n", body or ""))
+    in_comment = False
+    check_heading = False
+    for token in tokens:
+        if token.type == "html_block":
+            _, in_comment = _strip_raw_html_comments(token.content, in_comment=in_comment)
+            check_heading = False
+        elif token.type == "heading_open":
+            check_heading = not in_comment and token.level == 0 and token.tag in ("h2", "h3", "h4")
+        elif token.type == "inline":
+            if check_heading and _DESIGN_HEADING.match(_heading_text(token)):
+                return True
+            check_heading = False
+            if in_comment:
+                _, in_comment = _strip_raw_html_comments(token.content, in_comment=True)
+        elif in_comment and token.type in ("fence", "code_block"):
+            _, in_comment = _strip_raw_html_comments(token.content, in_comment=True)
+            check_heading = False
+        else:
+            check_heading = False
+    return False
+
+
+def ui_surface_warnings(
+    body: str,
+    touches: Collection[str],
+    qa_paths: Sequence[str],
+    qa_criteria: Sequence[QaCriterion],
+) -> tuple[str, ...]:
+    if not qa_paths or qa_criteria:
+        return ()
+    matched = sorted({path for path in touches if path_matches(qa_paths, path)})
+    if not matched or _has_design_heading(body):
+        return ()
+    paths = ", ".join(f"`{path}`" for path in matched)
+    return (
+        f"ticket touches UI paths under `qa.paths` ({paths}) but has no `## Design` section "
+        "and no `qa:` criteria: add a design spec or a `qa:` criterion so the UI has a target",
+    )
 
 
 def _field(lines: Sequence[str], pattern: re.Pattern[str]) -> str | None:
@@ -484,6 +570,7 @@ def _brief(
     qa: QaPlan | None = None,
     parent: StackParent | None = None,
     plan_mode: PlanMode | None = None,
+    touches: Collection[str] = (),
 ) -> str:
     config = context.config
     stacked = f" (stacked on #{parent.pr} at `{parent.sha}`)" if parent is not None else ""
@@ -504,12 +591,21 @@ def _brief(
     else:
         why = "the ticket names 3 files or fewer, so it starts building"
     source = template.risk_source if template.risk == risk else None
+    warnings = (
+        *template.warnings,
+        *ui_surface_warnings(
+            issue.body,
+            touches,
+            config.qa.paths if config.qa else (),
+            template.qa_criteria,
+        ),
+    )
     sections: list[str] = []
     for title, items in (
         ("Acceptance criteria", template.criteria),
         ("Assumed environment", template.assumed_environment),
         ("Out of scope", template.out_of_scope),
-        ("Intake warnings", template.warnings),
+        ("Intake warnings", warnings),
         ("Ops step (operator action, not the builder's)", template.ops_criteria),
     ):
         if items:
