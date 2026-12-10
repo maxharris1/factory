@@ -3787,6 +3787,14 @@ def _wait_until(predicate: Callable[[], bool], *, timeout: float = 2.0) -> None:
     assert predicate()
 
 
+def _rotating_log_text(path: Path) -> str:
+    # The writer rotates with os.replace and then reopens, so the path is briefly absent.
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
 def _claude_stream_lines(*events: dict) -> bytes:
     return b"".join((json.dumps(event) + "\n").encode("utf-8") for event in events)
 
@@ -6040,7 +6048,7 @@ def test_local_docker_telemetry_rotated_adoption_requires_full_history_before_cu
         lane_id = lab.lane_id()
         writer.write(_claude_stream_lines(*events[:12]))
         stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
-        _wait_until(lambda: stream_path.exists() and "act-11" in stream_path.read_text(encoding="utf-8"))
+        _wait_until(lambda: "act-11" in _rotating_log_text(stream_path))
         lab.tick()
         before_row = lab.telemetry_row(lane_id)
         assert before_row is not None
@@ -6683,9 +6691,7 @@ def test_local_docker_telemetry_healthy_adoption_preserves_prior_redaction_when_
         stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
         rotated_path = stream_path.with_name(stream_path.name + ".1")
         _wait_until(
-            lambda: stream_path.exists()
-            and rotated_path.exists()
-            and "step-05" in stream_path.read_text(encoding="utf-8")
+            lambda: rotated_path.exists() and "step-05" in _rotating_log_text(stream_path)
         )
         lab.tick()
         before_combined = rotated_path.read_text(encoding="utf-8") + stream_path.read_text(encoding="utf-8")
@@ -7568,9 +7574,7 @@ def test_local_docker_telemetry_healthy_adoption_preserves_plan_and_subagent_red
         stream_path = _local_docker_replay_root / "qa" / lane_id / telemetry.REPLAY_LOG_NAME
         rotated_path = stream_path.with_name(stream_path.name + ".1")
         _wait_until(
-            lambda: stream_path.exists()
-            and rotated_path.exists()
-            and '"kind": "subagent"' in stream_path.read_text(encoding="utf-8")
+            lambda: rotated_path.exists() and '"kind": "subagent"' in _rotating_log_text(stream_path)
         )
         lab.tick()
         assert '"kind": "plan"' in rotated_path.read_text(encoding="utf-8")
