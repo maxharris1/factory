@@ -14,17 +14,12 @@ filled in, never through a human wait (HUMAN_WAITS); any other gap is kept
 as a jump with no edge drawn. Once the ticket has rows in ticket_transitions, those rows are
 the path from the first one on, with their times and no bridge.
 
-The job view draws the whole chart on a canvas (flowmap_layout places the
-nodes and routes the wires, FLOWMAP_SCRIPT's drawFlowMap paints a frame)
-with that path lit in the colour of who did each step. A state is finished
-(is_terminal) when the chart has no way back to work from it: no state
-reachable from it lies on a cycle (done, merged, handed-off, ...).
+A state is finished (is_terminal) when the chart has no way back to work
+from it: no state reachable from it lies on a cycle (done, merged, handed-off, ...).
 """
 
 from __future__ import annotations
 
-import itertools
-import json
 import math
 import re
 from collections import deque
@@ -34,7 +29,6 @@ from pathlib import Path
 from typing import NamedTuple
 
 from lib.dispatch.constants import HANDED_OFF_EXTERNALLY
-from lib.dashboard_static import read_asset
 
 ROOT = Path(__file__).resolve().parent.parent
 CHART_PATH = ROOT / "model" / "chart.mmd"
@@ -667,11 +661,8 @@ def job_flow(
     }
 
 
-# --- drawing ------------------------------------------------------------------------
+# --- colours ---------------------------------------------------------------------
 
-GRID_W, CELL = 250, 4
-FM_NODE_W, FM_NODE_H = 34, 9
-STOP_ROW = 5
 STOP_RED = "#f7768e"
 FLOWMAP_TINT = {
     "script": "#a9b1d6",
@@ -682,136 +673,3 @@ FLOWMAP_TINT = {
     "grok": "#73daca",
     "human": "#ff9e64",
 }
-FLOWMAP_PLACES = {
-    "intake": (0, 0), "questions": (0, 1), "waiting-max": (0, 2),
-    "planning": (1, 0), "plan-check": (1, 1),
-    "building": (2, 0), "fixing": (2, 1),
-    "review": (3, 0), "capped": (3, 1),
-    "ship": (4, 0), "merge-queue": (4, 1), "updating": (4, 2), "awaiting-ok": (4, 3), "waiting-external": (4, 4),
-    "merged": (5, 0), "post-merge": (5, 1), "done": (5, 2), "handed-off": (5, 3),
-}
-FLOWMAP_RAIL = ("refused", "abandoned", "stuck", "blocked")
-FLOWMAP_COLUMNS = {"Ask": 0, "Plan": 1, "Build": 2, "Review": 3, "Ship": 4, "Shipped": 5}
-FLOWMAP_HEADS = (("Ask", 0, 1), ("Plan", 1, 1), ("Build", 2, 1), ("Review", 3, 1), ("Ship", 4, 2))
-
-
-def _col_x(column: int) -> int:
-    return 3 + column * 42
-
-
-def _row_y(row: int, rail: int) -> int:
-    return 9 + row * 16 + (3 if row >= rail else 0)
-
-
-def _channel_y(row: int, off: int, rail: int) -> int:
-    y = _row_y(row, rail) + off
-    return min(y, 9 + rail * 16 - 3) if row == rail - 1 else y
-
-
-def _flowmap_places(chart: dict) -> tuple[dict[str, tuple[int, int]], int]:
-    phases = ticket_phases(chart)
-    adjacency = chart_facts(chart).adjacency
-    places = {name: FLOWMAP_PLACES[name] for name in phases if name in FLOWMAP_PLACES}
-    taken = set(places.values())
-    stops = []
-    for name, phase in phases.items():
-        if name in places or name in FLOWMAP_RAIL:
-            continue
-        if phase == "Stop" and all(nxt == name for nxt in adjacency[name]):
-            stops.append(name)
-            continue
-        column = FLOWMAP_COLUMNS.get(phase, FLOWMAP_COLUMNS["Review"])
-        place = next((column, row) for row in itertools.count() if (column, row) not in taken)
-        places[name] = place
-        taken.add(place)
-    rail = max([STOP_ROW, *(row + 1 for _, row in places.values())])
-    places.update({name: (FLOWMAP_RAIL.index(name), rail) for name in phases if name in FLOWMAP_RAIL})
-    taken = set(places.values())
-    spots = ((column, row) for row in itertools.count(rail) for column in range(len(FLOWMAP_COLUMNS)))
-    for name in stops:
-        places[name] = next(spot for spot in spots if spot not in taken)
-    return places, rail
-
-
-def _route(a: dict, b: dict, nodes: Sequence[dict], rail: int) -> list[list[int]]:
-    nw, nh = FM_NODE_W, FM_NODE_H
-    ax, ay0, bx, by0 = a["x"], a["y"], b["x"], b["y"]
-    if a is b:
-        g1 = min(GRID_W - 2, ax + 36)
-        return [[ax + nw, ay0 + 2], [g1, ay0 + 2], [g1, ay0 + 6], [ax + nw, ay0 + 6]]
-    if a["col"] == b["col"]:
-        lo, hi = sorted((a["row"], b["row"]))
-        blocked = any(n["col"] == a["col"] and lo < n["row"] < hi for n in nodes)
-        if not blocked:
-            if b["row"] > a["row"]:
-                return [[ax + 14, ay0 + nh], [ax + 14, by0 - 1]]
-            return [[ax + 20, ay0 - 1], [ax + 20, by0 + nh]]
-        g1 = min(GRID_W - 2, ax + 36)
-        return [[ax + nw, ay0 + 2], [g1, ay0 + 2], [g1, by0 + 6], [bx + nw, by0 + 6]]
-    below = b["row"] >= a["row"] and a["row"] < rail
-    channel = a["row"] if below else a["row"] - 1
-    if b["col"] > a["col"]:
-        ay, by, g1 = ay0 + 2, by0 + 2, ax + 36
-        if b["col"] == a["col"] + 1:
-            return [[ax + nw, ay], [g1, ay], [g1, by], [bx - 1, by]]
-        ch = _channel_y(channel, 11, rail)
-        g2 = _col_x(b["col"] - 1) + 36
-        return [[ax + nw, ay], [g1, ay], [g1, ch], [g2, ch], [g2, by], [bx - 1, by]]
-    ay, by, g1 = ay0 + 6, by0 + 6, _col_x(a["col"] - 1) + 39
-    if b["col"] == a["col"] - 1:
-        return [[ax - 1, ay], [g1, ay], [g1, by], [bx + nw, by]]
-    ch = _channel_y(channel, 14, rail)
-    g2 = _col_x(b["col"]) + 39
-    return [[ax - 1, ay], [g1, ay], [g1, ch], [g2, ch], [g2, by], [bx + nw, by]]
-
-
-def flowmap_layout(chart: dict) -> dict:
-    """The full state chart on FlowMapR2's 250 x 104 cell grid (4 px cells,
-    1000 x 416 px): phase columns (Ship two columns wide), stop states on
-    the rail below them, and a wire route for every ordered pair of states
-    so an off-chart hop has one too. `edges` lists the chart's transitions."""
-    places, rail = _flowmap_places(chart)
-    phases = ticket_phases(chart)
-    adjacency = chart_facts(chart).adjacency
-    nodes = []
-    for state in chart["states"]:
-        name = state["name"]
-        column, row = places[name]
-        exits = [nxt for nxt in adjacency[name] if nxt != name]
-        nodes.append({
-            "name": name,
-            "gloss": GLOSS.get(name, ""),
-            "col": column,
-            "row": row,
-            "x": _col_x(column),
-            "y": _row_y(row, rail),
-            "stop": row >= rail and phases[name] == "Stop",
-            "end": not exits,
-        })
-    loops = {edge["from"] for edge in chart["edges"] if edge["from"] == edge["to"]}
-    routes = {
-        f'{a["name"]}>{b["name"]}': _route(a, b, nodes, rail)
-        for a in nodes
-        for b in nodes
-        if a is not b or a["name"] in loops
-    }
-    edges = [f'{edge["from"]}>{edge["to"]}' for edge in chart["edges"]]
-    last = max([rail, *(node["row"] for node in nodes)])
-    bottom = {node["col"] for node in nodes if node["row"] == last}
-    free = [column for column in range(len(FLOWMAP_COLUMNS)) if column not in bottom]
-    return {
-        "grid": {"w": GRID_W, "h": _row_y(last, rail) + 12, "cell": CELL},
-        "node": {"w": FM_NODE_W, "h": FM_NODE_H},
-        "nodes": nodes,
-        "edges": edges,
-        "routes": routes,
-        "heads": [
-            {"label": label, "x": _col_x(column) * CELL, "w": (span * 42 - 8) * CELL}
-            for label, column, span in FLOWMAP_HEADS
-        ],
-        "rail": {"y": 9 + rail * 16 - 1, "x0": 3, "x1": 247},
-        "stop_label": {"x": _col_x(free[0]) * CELL if free else 700, "y": (_row_y(last, rail) + 2) * CELL + 2},
-    }
-
-
-FLOWMAP_SCRIPT = read_asset("js/flowmap.js").replace("__TINT__", json.dumps(FLOWMAP_TINT)).replace("__RED__", STOP_RED)

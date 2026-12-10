@@ -1019,7 +1019,7 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
 
 def publish_assets(root: Path, *snapshots: dict) -> None:
     assets, *others = (render_static_assets(snapshot) for snapshot in snapshots)
-    assert all(other == assets for other in others), "sites that share one root app.js need one statechart"
+    assert all(other == assets for other in others), "sites that share one root app.js need the same assets"
     for name, text in assets.items():
         (root / name).write_text(text, encoding="utf-8")
 

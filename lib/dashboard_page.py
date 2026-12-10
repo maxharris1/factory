@@ -12,7 +12,6 @@ import functools
 import json
 from pathlib import Path
 
-from lib.dashboard_flow import flowmap_layout
 from lib.dashboard_pages import (  # noqa: F401
     activity, ci, common, efficiency, evals, floor, inbox, lanes, machine, mc_shell, qa_evidence,
     routing, routing_editor, session_drawer, settings, slots, story, system, tickets, usage_chip,
@@ -76,17 +75,12 @@ def font_faces() -> str:
     return json.dumps(faces, separators=(",", ":"))
 
 
-def _flowmap_json(chart: dict | None) -> str:
-    return json.dumps(flowmap_layout(chart) if chart else None, separators=(",", ":")).replace("<", "\\u003c")
-
-
 def page_script(chart: dict | None) -> str:
     return (
         lanes.lanes_script(SCRIPT).replace("__TELEMETRY__", TELEMETRY_SCRIPT)
         .replace("__PIXELSTRIP__", px_script())
         .replace("__SHELL__", json.dumps(shell_table(), separators=(",", ":")))
         .replace("__POLL_MS__", str(POLL_MS))
-        .replace("__FLOWMAP__", _flowmap_json(chart))
         .replace("__BOARD__", json.dumps(tickets.board_constants(), separators=(",", ":")).replace("<", "\\u003c"))
         .replace("__FONTS__", font_faces())
     )
