@@ -38,6 +38,7 @@ from lib.telemetry import STEER_EVENT, harness_session_id
 POLL_SECONDS = 0.5
 REAP_SECONDS = 0.05
 OUTPUT_GRACE_SECONDS = 5.0
+STOP_GRACE_SECONDS = 5.0
 OUTPUT_BACKLOG_BYTES = 1 << 20
 STOPPED_EXIT = 143
 FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
@@ -304,7 +305,7 @@ class _RemoteClaudeSteer(claude_steer.ClaudeSteer):
         return status, detail
 
     def reject_queued(self) -> None:
-        self.ledger.closed = True
+        self.ledger.close()
         self._drain()
 
 
@@ -334,19 +335,25 @@ def _run_claude(spool: Path, job_id: str, argv: Sequence[str], out: _Output, sig
     feeder = threading.Thread(target=steer.feed, args=(child.stdin,), daemon=True)
     copier.start()
     feeder.start()
-    while signals.received is None and copier.error is None and not out.lost:
+    while signals.received is None and copier.error is None and not out.lost and not steer.stopped:
         try:
             child.wait(POLL_SECONDS)
             break
         except subprocess.TimeoutExpired:
             pass
+    steer.ledger.close()
     out.release(copier)
+    deadline = time.monotonic() + STOP_GRACE_SECONDS
+    while steer.stopped and signals.received is None and child.poll() is None and time.monotonic() < deadline:
+        time.sleep(REAP_SECONDS)
     _end_group(child, signals.received or signal.SIGTERM)
     copier.join(OUTPUT_GRACE_SECONDS)
     if copier.is_alive():
         out.release(copier, abandon=True)
         _log(f"{launch[0]} output is still open after its process group ended")
     feeder.join(steer.ack_retry_seconds + POLL_SECONDS)
+    if not feeder.is_alive():
+        steer.reject_queued()
     if signals.received is not None:
         out.flush(OUTPUT_GRACE_SECONDS)
         return 128 + signals.received

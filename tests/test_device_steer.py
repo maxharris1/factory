@@ -873,3 +873,84 @@ def test_steer_run_drives_claude_nudge_pause_resume_and_stop(tmp_path: Path) -> 
         line(ids[2], "resume", budget="resume", paused=False),
         line(ids[3], "stop"),
     ]
+
+
+FLOODING_CLAUDE = """#!{python}
+import json, os, sys
+from pathlib import Path
+
+state = Path(os.environ["FAKE_STATE"])
+sys.stdin.buffer.readline()
+(state / "pids").write_text(f"{{os.getpid()}}\\n")
+record = json.dumps({{"type": "assistant", "message": {{"content": "x" * 4096}}}}).encode() + b"\\n"
+(state / "printed").touch()
+for _ in range(1024):
+    sys.stdout.buffer.write(record)
+sys.stdout.buffer.flush()
+for _ in sys.stdin.buffer:
+    pass
+"""
+
+
+def test_steer_run_stops_claude_while_its_reader_is_stalled(tmp_path: Path) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    (bin_dir / "claude").write_text(FLOODING_CLAUDE.format(python=sys.executable))
+    (bin_dir / "claude").chmod(0o755)
+    spool = tmp_path / "spool"
+    proc = _steer_run(bin_dir, state, spool, "claude", CLAUDE_ARGV, stdin=subprocess.PIPE)
+    proc.stdin.write(BRIEF.encode())
+    proc.stdin.close()
+    try:
+        _wait(lambda: (state / "printed").exists(), "the child to start flooding")
+        stop = enqueue_request(spool, new_request(JOB, "stop", "max"))
+        assert proc.wait(20) == 143
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pid in _lines(state / "pids"):
+            if not _gone(int(pid)):
+                os.kill(int(pid), 9)
+    assert _outcomes(spool, [stop]) == [("applied", "")]
+
+
+ESCAPING_CLAUDE = """#!{python}
+import json, os, subprocess, sys
+from pathlib import Path
+
+state = Path(os.environ["FAKE_STATE"])
+sys.stdin.buffer.readline()
+sys.stdout.write(json.dumps({{"type": "system", "subtype": "init", "session_id": "S-1"}}) + "\\n")
+sys.stdout.flush()
+helper = subprocess.Popen(["sleep", "30"], start_new_session=True)
+(state / "pids").write_text(f"{{os.getpid()}}\\n{{helper.pid}}\\n")
+"""
+
+
+@pytest.mark.parametrize("op", ["nudge", "pause", "stop"])
+def test_steer_run_rejects_claude_requests_once_claude_has_exited(tmp_path: Path, op: str) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    (bin_dir / "claude").write_text(ESCAPING_CLAUDE.format(python=sys.executable))
+    (bin_dir / "claude").chmod(0o755)
+    spool = tmp_path / "spool"
+    proc = _steer_run(bin_dir, state, spool, "claude", CLAUDE_ARGV, stdin=subprocess.PIPE)
+    proc.stdin.write(BRIEF.encode())
+    proc.stdin.close()
+    reader = _Reader(proc.stdout)
+    try:
+        _wait(lambda: len(_lines(state / "pids")) == 2, "the helper to start")
+        primary, helper = (int(pid) for pid in _lines(state / "pids"))
+        _wait(lambda: _gone(primary), "the wrapper to reap Claude")
+        request = enqueue_request(spool, new_request(JOB, op, "max", text="change"))
+        _wait(lambda: _ack(request), f"{op} ack")
+        assert proc.wait(20) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for pid in _lines(state / "pids"):
+            if not _gone(int(pid)):
+                os.kill(int(pid), 9)
+    assert _outcomes(spool, [request]) == [("rejected", "session ended")]
+    _, steer = _split_steer(reader.join())
+    assert [(line["op"], line["status"]) for line in steer] == [(op, "rejected")]

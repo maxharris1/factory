@@ -103,6 +103,10 @@ class TurnLedger:
                 self.outstanding += 1
             return True
 
+    def close(self) -> None:
+        with self._lock:
+            self.closed = True
+
     def sent_interrupt(self, request_id: str) -> None:
         with self._lock:
             self.pending_interrupt = request_id
