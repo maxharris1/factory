@@ -43,10 +43,6 @@ SCRIPT_HEAD = (
 SCRIPT_GITHUB = read_asset("js/common_github.js")
 
 
-SCRIPT_TELEMETRY = r"""
-__TELEMETRY__
-"""
-
 
 SCRIPT_TAIL = read_asset("js/common_tail.js")
 

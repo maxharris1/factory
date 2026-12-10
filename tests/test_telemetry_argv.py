@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from lib import dashboard_telemetry, telemetry
+from lib.dashboard_pages import report
 from lib.telemetry import STREAM_REASONS, Scrubber, Summary, stream_flags, stream_flags_line
 from tests.dashboard_test_support import needs_node
 from tests.pool_helpers import LOCAL_BOX_MACHINES
@@ -229,8 +230,8 @@ def test_the_dashboard_shows_no_data_for_a_job_without_usage(tmp_path: Path) -> 
     panel = _panel(_story(story_dir, story_shot, _query(RUNNING)), "liverun")
     assert panel is not None
     assert "<b>no data</b><span>tokens in</span>" in panel and "<b>no data</b><span>tokens out</span>" in panel
-    page = dashboard_telemetry.rollup_panel({"telemetry": rollup})
-    assert "1 jobs report no token usage (no data)" in page
+    page = report._tokens_html(report.tokens_view({"telemetry": rollup}))
+    assert "1 report no token usage" in page
 
 
 def test_an_older_table_gains_tokens_unknown_and_old_zero_rows_read_as_no_data(tmp_path: Path) -> None:

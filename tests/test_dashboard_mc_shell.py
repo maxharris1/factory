@@ -587,7 +587,7 @@ def test_current_entry_style_is_the_artboards() -> None:
 RETIRED = re.compile(r"\b(?:job|activity|efficiency|evals|health|settings|floor|story)\\?\.html")
 LIVE_SCRIPTS = {
     "common.SCRIPT_HEAD": common.SCRIPT_HEAD, "common.SCRIPT_GITHUB": common.SCRIPT_GITHUB,
-    "common.SCRIPT_TELEMETRY": common.SCRIPT_TELEMETRY, "common.SCRIPT_TAIL": common.SCRIPT_TAIL,
+    "common.SCRIPT_TAIL": common.SCRIPT_TAIL,
     "mc_shell.SCRIPT": mc_shell.SCRIPT, "slots.SCRIPT": slots.SCRIPT, "ci.SCRIPT": ci.SCRIPT,
     "story.SCRIPT_CORE": story.SCRIPT_CORE, "story.SCRIPT": story.SCRIPT, "inbox.SCRIPT": inbox.SCRIPT,
     "machine.SCRIPT": machine.SCRIPT, "session_drawer.SCRIPT": session_drawer.SCRIPT, "floor.SCRIPT": floor.SCRIPT,
