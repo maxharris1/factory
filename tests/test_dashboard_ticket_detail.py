@@ -216,7 +216,7 @@ def test_the_script_opens_the_ticket_its_href_names(tmp_path: Path, tid: str) ->
     from tests.test_dashboard_story import _story
     view = _story(tmp_path, snapshot, href.removeprefix("ticket.html"))
     assert f'data-ticket="{html.escape("maxharris1/cleffy#" + tid)}"' in view
-    assert 'id="liverun-job-h-review"' in view
+    assert 'data-px-key="job-h-review"' in _run_view(view)
 
 
 DRAWER_JOB = "d4" * 16
@@ -230,8 +230,8 @@ def _with_parts(snapshot: dict, job: str = "h-review", parts: object = (DRAWER_J
     return snapshot
 
 
-def _liverun_panel(markup: str, job: str) -> str:
-    found = re.findall(rf'<section class="jd-panel" id="liverun-job-{job}" data-sec="liverun">.*?</section>', markup, re.S)
+def _run_view(markup: str) -> str:
+    found = re.findall(r'<section class="tk-view" id="tk-view"><div class="rv">.*?</section>', markup, re.S)
     assert len(found) == 1, markup
     return found[0]
 
@@ -242,21 +242,22 @@ def _story_view(tmp_path: Path, snapshot: dict, address: str) -> str:
 
 
 @needs_node
-def test_a_started_job_s_live_run_panel_opens_its_live_transcript(tmp_path: Path) -> None:
+def test_a_started_job_s_run_view_opens_its_live_transcript(tmp_path: Path) -> None:
     snapshot = _with_parts(_snapshot(tmp_path))
     markup = _story_view(tmp_path, snapshot, LIVE["running"][0])
-    assert OPEN_TRANSCRIPT.findall(_liverun_panel(markup, "h-review")) == [DRAWER_JOB]
+    assert OPEN_TRANSCRIPT.findall(_run_view(markup)) == [DRAWER_JOB]
     assert markup.count("data-drawer-job") == 1
 
 
 @needs_node
 @pytest.mark.parametrize(("kind", "parts"), [("queued", (DRAWER_JOB[:16], DRAWER_JOB[16:]))] +
                          [("running", parts) for parts in BAD_PARTS.values()], ids=["queued", *BAD_PARTS])
-def test_a_live_run_panel_without_a_started_full_job_id_offers_no_transcript(tmp_path: Path, kind: str,
-                                                                           parts: object) -> None:
+def test_a_run_view_without_a_started_full_job_id_offers_no_transcript(tmp_path: Path, kind: str,
+                                                                     parts: object) -> None:
     address, job = LIVE[kind]
     snapshot = _with_parts(_snapshot(tmp_path), job, parts)
-    assert "data-drawer-job" not in _liverun_panel(_story_view(tmp_path, snapshot, address), job)
+    view = _run_view(_story_view(tmp_path, snapshot, address))
+    assert f'data-px-key="job-{job}"' in view and "data-drawer-job" not in view
 
 
 DRAWER_PAGES = {"story": ("storyview", "?ticket=" + urllib.parse.quote(LIVE["running"][0], safe="/"))}
@@ -264,7 +265,7 @@ DRAWER_PAGES = {"story": ("storyview", "?ticket=" + urllib.parse.quote(LIVE["run
 
 @needs_node
 @pytest.mark.parametrize("page", DRAWER_PAGES)
-def test_the_live_run_button_opens_the_drawer_and_it_follows_each_poll(tmp_path: Path, page: str) -> None:
+def test_the_run_view_button_opens_the_drawer_and_it_follows_each_poll(tmp_path: Path, page: str) -> None:
     from tests.test_dashboard_floor import _run_drawer
     snapshot = _with_parts(_snapshot(tmp_path))
     later = copy.deepcopy(snapshot)
@@ -285,23 +286,40 @@ def test_the_live_run_button_opens_the_drawer_and_it_follows_each_poll(tmp_path:
 
 
 @needs_node
+def test_the_run_view_button_follows_a_new_job_whose_shown_id_matches_the_last(tmp_path: Path) -> None:
+    from tests.test_dashboard_floor import _run_drawer
+    snapshot = _with_parts(_snapshot(tmp_path))
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2
+    second = DRAWER_JOB[:8] + "e5" * 12
+    _with_parts(later, parts=(second[:16], second[16:]))
+    assert _review(later)["job"] == _review(snapshot)["job"]
+    root, hash_ = DRAWER_PAGES["story"]
+    snap = _run_drawer(tmp_path, snapshot, [["click", {"attr": {"data-drawer-job": DRAWER_JOB}}], ["key", "Escape"],
+                                            ["poll", later], ["click", {"attr": {"data-drawer-job": second}}],
+                                            ["snap", "second"], ["key", "Escape"], ["snap", "closed"]],
+                       page="story", root=root, hash_=hash_)
+    assert snap["second"]["hidden"] is False
+    assert snap["closed"]["focus"] == {"cls": "lr-open", "job": second, "connected": True}
+
+
+@needs_node
 def test_the_script_resolves_like_the_server(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     snapshot["running"].insert(0, {**_review(snapshot), "job": "h-old", "elapsed_seconds": 9000})
     loose = _story_view(tmp_path, snapshot, "MaxHarris1/Cleffy#40")
-    assert 'data-ticket="maxharris1/cleffy#40"' in loose and 'id="liverun-job-h-review"' in loose
+    assert 'data-ticket="maxharris1/cleffy#40"' in loose and 'data-px-key="job-h-review"' in _run_view(loose)
     snapshot["queued"].append({**_row(snapshot, "q-claude"), "job": "q-caps", "repo": "MaxHarris1/Cleffy", "ticket_id": "40"})
     exact = _story_view(tmp_path, snapshot, "MaxHarris1/Cleffy#40")
-    assert 'data-ticket="MaxHarris1/Cleffy#40"' in exact and 'id="liverun-job-q-caps"' in exact
+    assert 'data-ticket="MaxHarris1/Cleffy#40"' in exact and 'data-px-key="job-q-caps"' in _run_view(exact)
 
 
-STORY_LIVE = ["journey", "checks", "next", "liverun", "story"]
-STORY_NO_JOB = ["journey", "checks", "next", "story"]
+STORY_SECTIONS = ["journey", "checks", "next", "story"]
 STORY_LOADING = ('<section class="panel"><h1><span>Loading ticket</span></h1><p class="empty">Loading ticket {}… '
                  'Pick a ticket on the <a href="tickets.html">Tickets page</a>.</p></section>')
 ELAPSED_TILE = '<div class="jd-tile"><b>{}</b><span>T+ on box</span></div>'
-OPENS = {"maxharris1/cleffy#12": STORY_LIVE, "maxharris1/cleffy#13": STORY_LIVE, "maxharris1/cleffy#40": STORY_LIVE,
-         **{address: STORY_NO_JOB for address in RECORD.values()}}
+OPENS = {"maxharris1/cleffy#12": STORY_SECTIONS, "maxharris1/cleffy#13": STORY_SECTIONS,
+         "maxharris1/cleffy#40": STORY_SECTIONS, **{address: STORY_SECTIONS for address in RECORD.values()}}
 POLLED = POLLING.replace(
     "    } else if (kind === 'poll') {",
     "    } else if (kind === 'release') {\n"
@@ -382,7 +400,7 @@ def test_a_running_ticket_opened_by_its_record_key_stays_live_when_its_repo_is_c
     assert key in snapshot[RECORDS] and _row(snapshot, "r-long")["repo"] != repo
     view = _story_view(tmp_path, snapshot, key)
     assert _opens_story(view, key)
-    assert _story_sections(view) == STORY_LIVE
+    assert _story_sections(view) == STORY_SECTIONS
 
 
 @needs_node
@@ -424,7 +442,7 @@ def test_a_live_ticket_draws_at_once_while_the_records_load(tmp_path: Path) -> N
     out = _polled(tmp_path, snapshot, address, [["hold"], ["count"]])
     assert out["steps"] == [{"tickets": 1}]
     assert _opens_story(out["html"]["storyview"], address)
-    assert 'data-sec="liverun"' in out["html"]["storyview"]
+    assert f'data-px-key="job-{LIVE["running"][1]}"' in _run_view(out["html"]["storyview"])
 
 
 @needs_node
