@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import json
 import os
 import sqlite3
@@ -1203,6 +1204,22 @@ def test_sha256_takes_precedence_over_size(tmp_path: Path, order: tuple[str, str
     _evidence(folder, 1, {"a.log": b"a"}, mismatches=[{"path": "a.log", "reason": reason} for reason in order])
 
     assert _status(_lane_files(db, root)) == {"a.log": (False, "sha256")}
+
+
+PRECEDENCE = ("sha256", "size", "missing", "invalid network.json", "bad path")
+
+
+@pytest.mark.parametrize("reasons", [
+    ("size", "sha256", "missing"),
+    tuple(reversed(PRECEDENCE)),
+    *itertools.permutations(PRECEDENCE, 2),
+], ids=", ".join)
+def test_mixed_mismatches_follow_the_planned_precedence(tmp_path: Path, reasons: tuple[str, ...]) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 1, {"a.log": b"a"}, mismatches=[{"path": "a.log", "reason": reason} for reason in reasons])
+
+    expected = min(reasons, key=PRECEDENCE.index)
+    assert _status(_lane_files(db, root)) == {"a.log": (False, expected)}
 
 
 @pytest.mark.parametrize("reason", ["missing", "size", "sha256", "bad path", "invalid network.json"])

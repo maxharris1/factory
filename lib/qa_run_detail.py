@@ -45,7 +45,7 @@ FINDINGS_MAX = 12
 REPEATS_MAX = 10
 PATH_LIMIT = 200
 LANE_FILES_MAX = 200
-MISMATCH_RANK = {"missing": 4, "bad path": 3, "invalid network.json": 2, "sha256": 1, "size": 0}
+MISMATCH_RANK = {"sha256": 4, "size": 3, "missing": 2, "invalid network.json": 1, "bad path": 0}
 
 _SHA = re.compile(r"[0-9a-f]{7,40}")
 _CRITERION = re.compile(r"ac-[1-9][0-9]*")
