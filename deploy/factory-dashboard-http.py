@@ -96,7 +96,11 @@ before the database is opened: an unlisted client is 403 forbidden-client, no
 session 401 no-session, a bad CSRF 403 csrf, a non-approver 403 not-approver.
 Then a run id outside [0-9a-f]{32} is 400 bad-run-id, an unknown run 404
 not-found, and a database that cannot be read 503 unavailable. Outside
-direct mode the route is 404 not-found.
+direct mode the route is 404 not-found. A reported run's detail is cached
+per run id for 60 seconds, at most 64 runs at a time, and served without
+opening the database while its files are unchanged; after any commit the
+run's state is checked first, so a run that left reported reads live. Every
+other state reads the database on each request.
 Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
 outside the standard library is imported unless DASHBOARD_STEER_SPOOL is set.
 
@@ -1206,7 +1210,7 @@ class DirectSource:
             raise ConfigError(
                 f"DASHBOARD_FACTORY_DIR's lib does not import: {type(exc).__name__}: {exc}"
             ) from None
-        self._qa_evidence = config.qa_evidence
+        self._qa_details = dashboard_direct.QaRunDetails(config.db, config.qa_evidence)
         self._unavailable = dashboard_direct.SnapshotUnavailable
         self._snapshot = dashboard_direct.DirectSnapshot(
             config.db, ttl=config.ttl, script_health=checkout.script_health,
@@ -1224,7 +1228,7 @@ class DirectSource:
 
     def qa_run_detail(self, run_id: str) -> dict | None:
         try:
-            return self._snapshot.qa_run_detail(run_id, evidence_root=self._qa_evidence)
+            return self._qa_details.read(run_id)
         except self._unavailable:
             raise ApiError(503, "unavailable") from None
 
@@ -1232,6 +1236,7 @@ class DirectSource:
         self._snapshot.warm()
 
     def close(self) -> None:
+        self._qa_details.close()
         self._snapshot.close()
 
 
@@ -3959,7 +3964,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not-found"})
         elif path == "/api/session":
             session = self._current(actions)
-            signin = {"account_signin": relay is not None}
+            direct = isinstance(source, DirectSource)
+            signin = {"account_signin": relay is not None, "direct": direct,
+                      "replay": replay_source is not None, "qa_detail": direct}
             if session is None:
                 self._json(200, {"signed_in": False, **signin})
             else:

@@ -31,6 +31,9 @@ VERDICT_NAME = "verdict.json"
 RESULT_CAP = 1024 * 1024
 BUNDLE_CAP = 500 * 1024 * 1024
 VERDICT_CAP = 4096
+LIVE_DIR = "live/"
+CHECKPOINT_IMAGE_CAP = 2 * 1024 * 1024
+CHECKPOINT_NOTE_CAP = 4096
 
 _ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _KEY = re.compile(r"[A-Za-z0-9._/-]+")
@@ -88,11 +91,19 @@ class DownloadLink:
 
 
 @dataclass(frozen=True)
+class CheckpointLinks:
+    scenario_id: str
+    image: UploadLink
+    note: UploadLink
+
+
+@dataclass(frozen=True)
 class LaneLinks:
     result: UploadLink
     bundle: UploadLink
     verdict: UploadLink
     packs: tuple[DownloadLink, ...]
+    checkpoints: tuple[CheckpointLinks, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -127,14 +138,24 @@ def sweep(storage: Storage, repo: str, cutoff: datetime, *, dry_run: bool = Fals
 
 
 def links_for_lane(run_id: str, lane: int, pack_ids: Iterable[str], timeout: int, *,
-                   storage: Storage, repo: str) -> LaneLinks:
+                   storage: Storage, repo: str, scenario_ids: Iterable[str] = ()) -> LaneLinks:
     prefix = lane_prefix(repo, run_id, lane)
     packs = [pack_key(pack_id) for pack_id in pack_ids]
+    try:
+        scenarios = [check_id(sid, "scenario_id") for sid in scenario_ids]
+    except ValueError as exc:
+        raise StorageError(str(exc)) from None
+    live = prefix + LIVE_DIR
     return LaneLinks(
         result=storage.sign_upload(prefix + RESULT_NAME, RESULT_CAP, timeout),
         bundle=storage.sign_upload(prefix + BUNDLE_NAME, BUNDLE_CAP, timeout),
         verdict=storage.sign_upload(prefix + VERDICT_NAME, VERDICT_CAP, timeout),
         packs=tuple(storage.sign_download(key, timeout) for key in packs),
+        checkpoints=tuple(CheckpointLinks(
+            scenario_id=sid,
+            image=storage.sign_upload(f"{live}{sid}.png", CHECKPOINT_IMAGE_CAP, timeout),
+            note=storage.sign_upload(f"{live}{sid}.json", CHECKPOINT_NOTE_CAP, timeout),
+        ) for sid in scenarios),
     )
 
 

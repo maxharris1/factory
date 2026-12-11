@@ -24,7 +24,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import pytest
 
-from lib import dashboard, health, item_owner
+from lib import dashboard, dashboard_direct, health, item_owner
 from lib.dashboard import collect_snapshot, write_snapshot_pages
 from lib.dashboard_pages import machine
 from lib.dashboard_pages.qa_evidence import run_page
@@ -398,6 +398,8 @@ REPO = "maxharris1/widgets"
 HEAD = "a" * 40
 CANARY = "GITHUB-BODY-CANARY"
 MOVED = "b" * 40
+NO_LIVE_ROUTES = {"direct": False, "replay": False, "qa_detail": False}
+
 SNAPSHOT = {
     "schema": "factory-dashboard/v1",
     "tickets": [
@@ -809,7 +811,7 @@ def test_actions_off_answers_the_steer_route_not_found(site: Path, get) -> None:
 
 def test_the_approver_signs_in_and_comments_as_himself(max_client: Client, fake_github) -> None:
     assert max_client.session() == {"signed_in": True, "login": "maxharris1",
-                                     "csrf": max_client.csrf, "account_signin": False, "steer": False}
+                                     "csrf": max_client.csrf, "account_signin": False, "steer": False, **NO_LIVE_ROUTES}
     status, answer = comment(max_client)
     assert status == 201
     assert answer["url"].startswith(f"https://github.com/{REPO}/issues/12#issuecomment-")
@@ -824,7 +826,7 @@ def test_the_approver_signs_in_and_comments_as_himself(max_client: Client, fake_
 def test_a_token_that_is_not_the_approver_is_refused(serve_actions, fake_github, token) -> None:
     client = serve_actions()
     assert client.sign_in(fake_github, token) == "refused"
-    assert client.session() == {"signed_in": False, "account_signin": False}
+    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert "factory_session" not in client.cookies
     assert comment(client)[0] == 401
     assert fake_github.posts == []
@@ -834,7 +836,7 @@ def test_a_post_github_attributes_to_an_app_ends_the_session(serve_actions, fake
     client = serve_actions()
     assert client.sign_in(fake_github, OAUTH_VIA_APP_TOKEN) == "signed-in"
     assert comment(client) == (502, {"error": "wrong-author"})
-    assert client.session() == {"signed_in": False, "account_signin": False}
+    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert comment(client)[0] == 401
     assert ok(client)[0] == 401
     assert len(fake_github.posts) == 1
@@ -1071,7 +1073,7 @@ def test_malformed_targets_are_400(max_client: Client, target) -> None:
 
 def test_sign_out_ends_the_session(max_client: Client, fake_github) -> None:
     assert max_client.post("/api/signout") == (200, {})
-    assert max_client.session() == {"signed_in": False, "account_signin": False}
+    assert max_client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert comment(max_client)[0] == 401
     assert fake_github.posts == []
 
@@ -1092,7 +1094,7 @@ def test_multiple_devices_stay_signed_in_and_re_signin_replaces_own_cookie(
     stale = Client(max_client.port)
     stale.cookies["factory_session"] = old_cookie
     stale.csrf = old_csrf
-    assert stale.session() == {"signed_in": False, "account_signin": False}
+    assert stale.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert comment(stale)[0] == 401
     assert comment(max_client)[0] == 201
     assert comment(laptop)[0] == 201
@@ -2054,7 +2056,7 @@ def test_github_401_on_head_clears_session_cookie_and_signs_out(
         for c in set_cookies
     ), set_cookies
     assert "factory_session" not in client.cookies
-    assert client.session() == {"signed_in": False, "account_signin": False}
+    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
 
 
 ASK_ID = "9003"
@@ -2444,7 +2446,7 @@ def test_github_401_reading_a_comment_ends_the_session_and_clears_the_cookie(
         for c in set_cookies
     ), set_cookies
     assert "factory_session" not in client.cookies
-    assert client.session() == {"signed_in": False, "account_signin": False}
+    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
 
 
 def test_ask_caches_a_comment_for_60_seconds(
@@ -4475,7 +4477,7 @@ def test_without_a_relay_account_signin_is_an_unknown_route(settings_client: Cli
 def test_the_session_says_whether_account_signin_is_on(signin_client: Client) -> None:
     assert signin_client.session()["account_signin"] is True
     assert signin_client.post("/api/signout") == (200, {})
-    assert signin_client.session() == {"signed_in": False, "account_signin": True}
+    assert signin_client.session() == {"signed_in": False, "account_signin": True, **NO_LIVE_ROUTES}
 
 
 def test_account_signin_poll_before_the_broker_answers_is_accepted(signin_client: Client) -> None:
@@ -5430,10 +5432,10 @@ def test_persistent_sessions_survive_server_restart_for_multiple_devices(
         assert phone.raw("GET", "/")[0] == 200
         assert laptop.raw("GET", "/")[0] == 200
         assert phone.session() == {
-            "signed_in": True, "login": "maxharris1", "csrf": phone_csrf, "account_signin": False, "steer": False,
+            "signed_in": True, "login": "maxharris1", "csrf": phone_csrf, "account_signin": False, "steer": False, **NO_LIVE_ROUTES,
         }
         assert laptop.session() == {
-            "signed_in": True, "login": "maxharris1", "csrf": laptop_csrf, "account_signin": False, "steer": False,
+            "signed_in": True, "login": "maxharris1", "csrf": laptop_csrf, "account_signin": False, "steer": False, **NO_LIVE_ROUTES,
         }
         assert comment(phone, "from phone after reboot")[0] == 201
         assert comment(laptop, "from laptop after reboot")[0] == 201
@@ -5550,7 +5552,7 @@ def test_sign_out_removes_only_calling_device_and_sign_out_all_clears_store(
         assert len(list(session_store.iterdir())) == 2
 
         assert phone.post("/api/signout") == (200, {})
-        assert phone.session() == {"signed_in": False, "account_signin": False}
+        assert phone.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
         assert laptop.session()["signed_in"] is True
         assert len(list(session_store.iterdir())) == 1
     finally:
@@ -5565,8 +5567,8 @@ def test_sign_out_removes_only_calling_device_and_sign_out_all_clears_store(
         assert len(list(session_store.iterdir())) == 2
 
         assert laptop.post("/api/signout", {"all": True}) == (200, {})
-        assert laptop.session() == {"signed_in": False, "account_signin": False}
-        assert tablet.session() == {"signed_in": False, "account_signin": False}
+        assert laptop.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
+        assert tablet.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
         assert list(session_store.iterdir()) == []
     finally:
         _stop_server(srv2, t2)
@@ -5617,7 +5619,7 @@ def test_revoked_github_token_401_clears_persisted_session(
     cur = client.server.actions.sessions[sid]
     client.server.actions.sessions[sid] = cur._replace(token="gho_revoked_token")
     assert comment(client) == (502, {"error": "github", "github_status": 401})
-    assert client.session() == {"signed_in": False, "account_signin": False}
+    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert list(session_store.iterdir()) == []
 
 
@@ -5634,7 +5636,7 @@ def test_session_store_evicts_oldest_beyond_max_sessions(
 
     assert len(list(session_store.iterdir())) == server_module.MAX_SESSIONS
     assert len(first.server.actions.sessions) == server_module.MAX_SESSIONS
-    assert clients[0].session() == {"signed_in": False, "account_signin": False}
+    assert clients[0].session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert clients[-1].session()["signed_in"] is True
 
 
@@ -5677,13 +5679,15 @@ def test_sign_out_fails_when_the_session_store_cannot_revoke(
 def advance_clock(monkeypatch) -> Callable[[float], None]:
     real = server_module.time
     offset = [0.0]
-    monkeypatch.setattr(server_module, "time", SimpleNamespace(
+    shifted = SimpleNamespace(
         time=lambda: real.time() + offset[0],
         time_ns=lambda: real.time_ns() + int(offset[0] * 1_000_000_000),
         monotonic=lambda: real.monotonic() + offset[0],
         strftime=real.strftime,
         gmtime=real.gmtime,
-    ))
+    )
+    monkeypatch.setattr(server_module, "time", shifted)
+    monkeypatch.setattr(dashboard_direct, "time", shifted)
 
     def advance(seconds: float) -> None:
         offset[0] += seconds
@@ -5804,7 +5808,7 @@ def test_sign_out_revokes_a_session_whose_renewal_is_in_flight(
     assert result == [(200, {})]
     probe = Client(phone.port)
     probe.cookies = {"factory_session": phone_cookie}
-    assert probe.session() == {"signed_in": False, "account_signin": False}
+    assert probe.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert len(list(session_store.iterdir())) == (0 if scope == "all-from-another-device" else 1)
     assert laptop.session()["signed_in"] is (scope == "own-device")
 
@@ -8115,18 +8119,17 @@ def qa_detail(tmp_path, monkeypatch, actions_site, serve_actions, fake_github):
     calls = {"db_open": 0, "read_qa_run_detail": 0}
     evidence_roots: list[Path | None] = []
     real_open, real_read = dashboard.open_readonly, qa_run_detail.read_qa_run_detail
-    real_source_read = server_module.DirectSource.qa_run_detail
 
-    def source_read(source, run_id):
+    def opening(db):
         calls["db_open"] += 1
-        return real_source_read(source, run_id)
+        return real_open(db)
 
     def reading(*args, **kwargs):
         calls["read_qa_run_detail"] += 1
         evidence_roots.append(kwargs["evidence_root"])
         return real_read(*args, **kwargs)
 
-    monkeypatch.setattr(server_module.DirectSource, "qa_run_detail", source_read)
+    monkeypatch.setattr(dashboard_direct, "open_readonly", opening)
     monkeypatch.setattr(qa_run_detail, "read_qa_run_detail", reading)
 
     def start(sign_in: bool = True, evidence_root: bool = True, **kwargs) -> Client:
@@ -8275,6 +8278,195 @@ def test_qa_run_detail_opens_db_readonly_and_leaves_state_files_byte_identical(
     for _ in range(3):
         assert _qa_detail_get(client)[0] == 200
     assert _files(tmp_path) == before
-    assert query_only == [1, 1, 1]
+    assert query_only == [1]
     assert opened and all("mode=ro" in target and uri for target, uri in opened), opened
     assert writes == []
+
+
+def _qa_set_reason(db: Path, run_id: str, reason: str) -> None:
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        connection.execute("UPDATE qa_runs SET reason = ? WHERE run_id = ?", (reason, run_id))
+        connection.commit()
+
+
+def _qa_reason(client: Client, run_id: str = QA_DETAIL_RUN) -> str | None:
+    status, _, body = _qa_detail_get(client, run_id)
+    assert status == 200, body
+    return json.loads(body)["reason"]
+
+
+def test_qa_run_detail_caches_a_reported_run_until_ttl(qa_detail, advance_clock) -> None:
+    client = qa_detail.start()
+    first = _qa_detail_get(client)[2]
+    assert json.loads(first)["state"] == "reported"
+    assert _qa_detail_get(client)[2] == first
+    assert qa_detail.calls == {"db_open": 1, "read_qa_run_detail": 1}
+
+    _qa_set_reason(qa_detail.db, QA_DETAIL_RUN, "changed")
+    assert _qa_detail_get(client)[2] == first
+    assert qa_detail.calls == {"db_open": 2, "read_qa_run_detail": 1}
+
+    advance_clock(59)
+    assert _qa_detail_get(client)[2] == first
+    assert qa_detail.calls == {"db_open": 2, "read_qa_run_detail": 1}
+
+    advance_clock(2)
+    assert _qa_reason(client) == "changed"
+    assert qa_detail.calls == {"db_open": 3, "read_qa_run_detail": 2}
+
+
+@pytest.mark.parametrize("state", ["cancelled", "stale", "queued", "running"])
+def test_qa_run_detail_reads_live_once_a_cached_run_leaves_reported(qa_detail, state: str) -> None:
+    client = qa_detail.start()
+    assert json.loads(_qa_detail_get(client)[2])["state"] == "reported"
+    with contextlib.closing(sqlite3.connect(qa_detail.db)) as connection:
+        connection.execute("UPDATE qa_runs SET state = ?, reason = 'rerun-qa' WHERE run_id = ?",
+                           (state, QA_DETAIL_RUN))
+        connection.commit()
+
+    for _ in range(2):
+        status, _, body = _qa_detail_get(client)
+        assert status == 200, body
+        assert (json.loads(body)["state"], json.loads(body)["reason"]) == (state, "rerun-qa")
+    assert qa_detail.calls == {"db_open": 3, "read_qa_run_detail": 3}
+
+
+def test_qa_run_detail_prunes_entries_expired_by_admission_time(qa_detail, monkeypatch) -> None:
+    from lib import qa_run_detail
+    from tests.test_qa_evidence_recycle import _run
+
+    runs = [f"{index:032x}" for index in range(1, 66)]
+    with contextlib.closing(sqlite3.connect(qa_detail.db)) as connection:
+        for run_id in runs:
+            _run(connection, run_id, None)
+    sources = []
+    init = server_module.DirectSource.__init__
+
+    def recording(source, *args, **kwargs):
+        init(source, *args, **kwargs)
+        sources.append(source)
+
+    monkeypatch.setattr(server_module.DirectSource, "__init__", recording)
+    qa_detail.start(sign_in=False)
+    source = sources[-1]
+    clock = [1000.0]
+    monkeypatch.setattr(dashboard_direct, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def advance_clock(seconds: float) -> None:
+        clock[0] += seconds
+
+    reading = qa_run_detail.read_qa_run_detail
+    during: dict[str, Callable[[], None]] = {}
+
+    def hooked(connection, run_id, **kwargs):
+        detail = reading(connection, run_id, **kwargs)
+        during.pop(run_id, lambda: None)()
+        return detail
+
+    monkeypatch.setattr(qa_run_detail, "read_qa_run_detail", hooked)
+    first, second = runs[0], runs[1]
+
+    def read_second_first() -> None:
+        advance_clock(0.010)
+        source.qa_run_detail(second)
+
+    during[first] = read_second_first
+    source.qa_run_detail(first)
+    advance_clock(1 - 0.010)
+    for run_id in runs[2:64]:
+        source.qa_run_detail(run_id)
+    advance_clock(58.995)
+    during[runs[64]] = lambda: advance_clock(0.010)
+    source.qa_run_detail(runs[64])
+
+    opened = qa_detail.calls["db_open"]
+    source.qa_run_detail(second)
+    assert qa_detail.calls["db_open"] == opened
+
+
+@pytest.mark.parametrize("state", ["queued", "running", "cancelled", "stale"])
+def test_qa_run_detail_reads_live_for_unreported_runs(qa_detail, state: str) -> None:
+    from tests.test_qa_evidence_recycle import _run
+
+    run_id = "a" * 32
+    with contextlib.closing(sqlite3.connect(qa_detail.db)) as connection:
+        _run(connection, run_id, None, state=state)
+    client = qa_detail.start()
+    assert _qa_reason(client, run_id) is None
+    _qa_set_reason(qa_detail.db, run_id, "changed")
+    assert _qa_reason(client, run_id) == "changed"
+    assert qa_detail.calls == {"db_open": 2, "read_qa_run_detail": 2}
+
+
+def test_qa_run_detail_evicts_the_oldest_of_65_reported_runs(qa_detail) -> None:
+    from tests.test_qa_evidence_recycle import _run
+
+    assert dashboard_direct.MAX_QA_DETAIL_CACHE == 64
+    runs = [QA_DETAIL_RUN] + [f"{index:032x}" for index in range(1, 65)]
+    with contextlib.closing(sqlite3.connect(qa_detail.db)) as connection:
+        for run_id in runs[1:]:
+            _run(connection, run_id, None)
+    client = qa_detail.start()
+    reasons = {run_id: _qa_reason(client, run_id) for run_id in runs}
+    assert qa_detail.calls["db_open"] == 65
+    for run_id in (runs[0], runs[-1]):
+        _qa_set_reason(qa_detail.db, run_id, "changed")
+
+    assert _qa_reason(client, runs[-1]) == reasons[runs[-1]] != "changed"
+    assert qa_detail.calls == {"db_open": 66, "read_qa_run_detail": 65}
+    assert _qa_reason(client, runs[0]) == "changed"
+    assert qa_detail.calls == {"db_open": 67, "read_qa_run_detail": 66}
+
+
+QA_WRITER = """
+import sqlite3, sys
+writer = sqlite3.connect(sys.argv[1])
+assert writer.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+for line in sys.stdin:
+    first, count = line.split()
+    for index in range(int(count)):
+        text = first if int(count) == 1 else f"update {index}"
+        writer.execute("UPDATE qa_runs SET reason = ? WHERE run_id = ?", (text, sys.argv[2]))
+        writer.commit()
+    print("ok", flush=True)
+"""
+
+
+def test_qa_run_detail_keeps_a_concurrent_readers_snapshot_through_checkpoints(
+    qa_detail, monkeypatch
+) -> None:
+    sources = []
+    init = server_module.DirectSource.__init__
+
+    def recording(source, *args, **kwargs):
+        init(source, *args, **kwargs)
+        sources.append(source)
+
+    monkeypatch.setattr(server_module.DirectSource, "__init__", recording)
+    qa_detail.start(sign_in=False)
+    source = sources[-1]
+    reason = "SELECT reason FROM qa_runs WHERE run_id = ?"
+    writer = subprocess.Popen(
+        [sys.executable, "-c", QA_WRITER, str(qa_detail.db), QA_DETAIL_RUN],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+
+    def commit(text: str, count: int = 1) -> None:
+        writer.stdin.write(f"{text} {count}\n")
+        writer.stdin.flush()
+        assert writer.stdout.readline() == "ok\n"
+
+    try:
+        with contextlib.closing(dashboard.open_readonly(qa_detail.db)) as reader:
+            commit("first")
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM jobs").fetchone()
+            commit("second")
+            assert source.qa_run_detail(QA_DETAIL_RUN)["reason"] == "second"
+            commit("update", 1002)
+            assert reader.execute(reason, (QA_DETAIL_RUN,)).fetchone()[0] == "first"
+            reader.execute("COMMIT")
+            assert reader.execute(reason, (QA_DETAIL_RUN,)).fetchone()[0] == "update 1001"
+    finally:
+        writer.stdin.close()
+        assert writer.wait(timeout=30) == 0
