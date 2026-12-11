@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import gc
 import hashlib
 import json
@@ -578,3 +579,41 @@ def test_newest_cycle_end_skips_long_lines_and_partial_tails_across_chunks(tmp_p
         encoding="utf-8",
     )
     assert dashboard_direct.NewestCycleEnd(log).find() == real
+
+
+class _InstalledDirectSource:
+    """The QA detail path of the root-installed server shipped at e8f64782 (#4430).
+
+    The installed script is not replaced when the checkout updates, so a newer
+    lib must keep answering this exact call and error contract.
+    """
+
+    def __init__(self, db: Path, qa_evidence: Path | None) -> None:
+        self._qa_evidence = qa_evidence
+        self._unavailable = dashboard_direct.SnapshotUnavailable
+        self._snapshot = dashboard_direct.DirectSnapshot(db, ttl=3)
+
+    def qa_run_detail(self, run_id: str) -> dict | None:
+        try:
+            return self._snapshot.qa_run_detail(run_id, evidence_root=self._qa_evidence)
+        except self._unavailable:
+            return {"status": 503}
+
+
+def test_an_installed_server_from_4430_reads_qa_run_detail_from_this_checkout(tmp_path: Path) -> None:
+    from lib import qa_run_detail
+    from tests.test_qa_evidence_recycle import _run
+
+    where = state(tmp_path)
+    run_id = "0123456789abcdef" * 2
+    with contextlib.closing(sqlite3.connect(where.db)) as connection:
+        _run(connection, run_id, None)
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    for root in (None, evidence):
+        source = _InstalledDirectSource(where.db, root)
+        with contextlib.closing(dashboard.open_readonly(where.db)) as connection:
+            expected = qa_run_detail.read_qa_run_detail(connection, run_id, evidence_root=root)
+        assert expected is not None and source.qa_run_detail(run_id) == expected
+        assert source.qa_run_detail("1" * 32) is None
+    assert _InstalledDirectSource(tmp_path / "absent.db", None).qa_run_detail(run_id) == {"status": 503}

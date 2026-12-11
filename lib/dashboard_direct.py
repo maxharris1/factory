@@ -323,6 +323,18 @@ class DirectSnapshot:
             return None
         return directory, finished_at
 
+    def qa_run_detail(
+        self, run_id: str, *, evidence_root: Path | None = None
+    ) -> dict | None:
+        """Uncached QA run detail for root-installed servers older than QaRunDetails."""
+        try:
+            with contextlib.closing(open_readonly(self._db)) as connection:
+                return qa_run_detail.read_qa_run_detail(
+                    connection, run_id, evidence_root=evidence_root
+                )
+        except (DashboardError, sqlite3.Error) as exc:
+            raise SnapshotUnavailable(f"qa run detail unavailable: {exc}") from None
+
     def _first_build(self) -> dict[str, bytes]:
         with self._lock:
             if self._bodies is None and not self._closed and self._clock() >= self._due:
