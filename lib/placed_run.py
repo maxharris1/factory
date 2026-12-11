@@ -164,7 +164,6 @@ def _remote_steer_runner(
     factory_root, and either the harness's driver resumes for steering
     (cursor, gemini), argv is a Claude print run streaming stream-json, or
     argv is a codex exec run that codex_steer can launch under app-server.
-    The reason is a device_pool.STEER_REASONS member.
     """
     if spool is None or not argv:
         return (), "no-spool"
@@ -395,10 +394,7 @@ class PlacedRun:
     def steer_state(
         self, command: Sequence[str], *, telemetry: bool, environ: Mapping[str, str] | None = None
     ) -> tuple[bool, str]:
-        """Whether follow starts command under `orch steer-run`, relaying its steers, and why.
-
-        The reason is a device_pool.STEER_REASONS member.
-        """
+        """Whether follow starts command under `orch steer-run`, relaying its steers, and why."""
         if self.target is None:
             return False, "unsupported-harness"
         if not telemetry:
