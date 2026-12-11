@@ -571,8 +571,10 @@ class _Browser:
     def __init__(self, origin: str):
         self.origin, self.cookies, self.csrf = origin, {}, ""
 
-    def call(self, path: str, payload: dict | None = None) -> tuple[int, bytes]:
-        headers = {"Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items()), "X-Factory-CSRF": self.csrf}
+    def call(self, path: str, payload: dict | None = None, *, address_bar: bool = False) -> tuple[int, bytes]:
+        headers = {"Cookie": "; ".join(f"{k}={v}" for k, v in self.cookies.items())}
+        if not address_bar:
+            headers["X-Factory-CSRF"] = self.csrf
         data = None
         if payload is not None:
             data = json.dumps(payload).encode()
@@ -902,7 +904,8 @@ def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -
         page = browser.call(f"{lane.DRAWER_PREFIX}/")[1].decode()
         run_id = re.search(r'<p id="drawer-qa-run">([0-9a-f]{32})</p>', page).group(1)
         assert f"session drawer qa run: {run_id}" in printed
-        status, detail = browser.json(f"/api/qa/runs/{run_id}")
+        status, body = browser.call(f"/api/qa/runs/{run_id}", address_bar=True)
+        detail = json.loads(body)
         records = browser.json("/tickets.json")[1]["tickets"]
         rows = browser.json("/status.json")[1]["tickets"]
     finally:

@@ -89,11 +89,12 @@ private, max-age=86400) under the same approver gate and replay-root
 confinement. No session answers 401. An unlisted client or a non-approver
 gets 403. Every other case answers 404.
 GET /api/qa/runs/<run_id>, in direct mode with GitHub actions on, answers
-the signed-in approver (session and X-Factory-CSRF) with one QA run's detail
-as JSON: lib/qa_run_detail.py's read_qa_run_detail over orch.db opened
-read-only, with DASHBOARD_QA_EVIDENCE_DIR, when set, as its evidence root. The gate runs
-before the database is opened: an unlisted client is 403 forbidden-client, no
-session 401 no-session, a bad CSRF 403 csrf, a non-approver 403 not-approver.
+the signed-in approver with one QA run's detail as JSON, on the session
+cookie alone like the stream and frame routes, so the approver can open it
+in the address bar: lib/qa_run_detail.py's read_qa_run_detail over orch.db
+opened read-only, with DASHBOARD_QA_EVIDENCE_DIR, when set, as its evidence
+root. The gate runs before the database is opened: an unlisted client is 403
+forbidden-client, no session 401 no-session, a non-approver 403 not-approver.
 Then a run id outside [0-9a-f]{32} is 400 bad-run-id, an unknown run 404
 not-found, and a database that cannot be read 503 unavailable. Outside
 direct mode the route is 404 not-found. A reported run's detail is cached
@@ -3997,11 +3998,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         return True
 
     def _qa_run(self, actions: Actions, source: DirectSource, client_ip: str, run_id: str) -> None:
-        if not actions.allows(client_ip):
-            self._json(403, {"error": "forbidden-client"})
+        if not self._require_replay_approver(actions, client_ip):
             return
         try:
-            require_approver(actions, self._session(actions))
             if QA_RUN_DETAIL_ID.fullmatch(run_id) is None:
                 raise ApiError(400, "bad-run-id")
             detail = source.qa_run_detail(run_id)
