@@ -22,8 +22,9 @@ PSTACK_BAR = (
     "blocks"
 )
 FOLLOWUP_SCOPE = (
-    "Use `[follow-up]` only for a concrete non-blocking bug, a missing edge-case test, "
-    "or architectural debt worth scheduling. Omit cosmetic naming, docstring and style-preference nits."
+    "Use `[follow-up]` only for a concrete non-blocking runtime, security, data-loss or correctness bug "
+    "worth scheduling. Never use it for test-coverage or mutation-test gaps, minor refactors, or style, "
+    "naming, docstring or cosmetic nits: keep those as `[minor]` in this verdict, or omit them."
 )
 _UNCHANGED_CODE: dict[bool, tuple[str, str]] = {
     False: (
@@ -32,8 +33,8 @@ _UNCHANGED_CODE: dict[bool, tuple[str, str]] = {
     ),
     True: (
         "A new finding in code the delta did not change is not blocking unless it fails a criterion: "
-        "tag it `[follow-up]` only if it fits the follow-up bar, otherwise omit it.",
-        "tag it `[follow-up]` only if it fits the follow-up bar, otherwise omit it.",
+        "tag it `[follow-up]` only if it fits the follow-up bar, otherwise tag it `[minor]` or omit it.",
+        "tag it `[follow-up]` only if it fits the follow-up bar, otherwise tag it `[minor]` or omit it.",
     ),
 }
 PSTACK_FIX_ROUND = (
@@ -117,8 +118,7 @@ def _tags(facts: dict) -> str:
     tags = ["`[blocking]`"]
     if filing_active(facts):
         tags.append("`[follow-up]`")
-    if facts["block_on"] != "user-impact":
-        tags.append("`[minor]`")
+    tags.append("`[minor]`")
     return ", ".join(tags[:-1]) + " or " + tags[-1]
 
 
@@ -462,7 +462,7 @@ def _bar_step(variant: bool) -> str:
         "A problem the base already has does not block unless the PR copies it or newly reaches it."
         + (
             " A variant of a rule an earlier round already raised does not block; "
-            "tag it `[follow-up]` only if it fits those categories."
+            "tag it `[follow-up]` only if it fits that bar, otherwise tag it `[minor]` or omit it."
             if variant
             else ""
         )

@@ -40,7 +40,7 @@ _SPLIT_FROM = re.compile(r"^Split from #(\d+)\b")
 _SPLIT_LINK = re.compile(r"<!-- orch-split-link plan=\S+ -->")
 _SPLIT_INTO = re.compile(r"^\W{0,4}Split into #(\d+)\b", re.IGNORECASE)
 _MARKDOWN = MarkdownIt("commonmark")
-_TAG = "[follow-up]"
+_LEADING_TAG = re.compile(r"\s*[0-9]+[.)]\s+\[follow-up\]", re.IGNORECASE)
 _CUT_NOTE = "Some findings were cut to fit GitHub's issue size limit; the verdict has them all."
 _CITED_FILE = re.compile(
     r"(?<![\w/.:@-])(?=[\w./@-]*[A-Za-z])(?:[\w.@-]+/)+[\w.@-]*[\w-](?![\w/@-]|#\d)|"
@@ -91,7 +91,7 @@ def followup_findings(body: str) -> tuple[str, ...]:
             continue
         start, end = token.map
         item = lines[start:end]
-        if _TAG not in item[0].lower():
+        if not _LEADING_TAG.match(item[0]):
             continue
         while not item[-1].strip():
             item.pop()

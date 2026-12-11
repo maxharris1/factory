@@ -41,13 +41,7 @@ def finish_section(
 
 
 def review_rules(facts: dict) -> str:
-    user_impact = facts["block_on"] == "user-impact"
-    if user_impact and filing_active(facts):
-        followup = (
-            "- A verdict whose only findings are `[follow-up]` is `APPROVE` with `ac=met`; "
-            "the poller files the `[follow-up]` findings as one ticket. Builders do not fix `[follow-up]` findings.\n"
-        )
-    elif filing_active(facts):
+    if filing_active(facts):
         followup = (
             "- A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`; "
             "the poller files the `[follow-up]` findings as one ticket. Builders do not fix `[follow-up]` findings.\n"
@@ -149,7 +143,6 @@ RULE_PHRASES = {
     "review-follow-ups": "a rule an earlier round already raised",
     "review-follow-ups-approve": "A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`;",
     "review-user-impact-bar": FOLLOWUP_SCOPE,
-    "review-user-impact-approve": "A verdict whose only findings are `[follow-up]` is `APPROVE` with `ac=met`;",
     "review-ship-pinned": "Ship is pinned to the covered head. A reviewer never merges.",
     "review-agent-approval": "Another agent's approval is never treated as Max's.",
     "review-ac-met": "`ac=met`: every acceptance criterion in the ticket is met at the reviewed head.",
@@ -174,11 +167,6 @@ CONTRADICTIONS = (
     ("push-reviewer-vs-builder", "Do not push to the PR.", "Push, then post the ready handoff below"),
     ("merge-only-vs-rebase", "no rebase, no force-push", "git push --force-with-lease"),
     ("budget-review-vs-builder", "Near it, post the verdict you can support", "Near it, push what you have"),
-    (
-        "follow-up-bar-user-impact-vs-any-failure",
-        "A verdict whose only findings are `[follow-up]` is",
-        "A verdict whose only findings are `[follow-up]` or `[minor]` is",
-    ),
     ("ci-gate-vs-no-ci", "CI runs the full suite and is the gate", "CI does not run on `"),
     ("decided-builder-vs-reviewer", "build to them and do not ask them again", "is not raised again as a `[blocking]` finding"),
     ("proof-ready-vs-verdict", "The ready names the pushed head", "The verdict names each `ac-<n>`"),
