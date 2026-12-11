@@ -8094,3 +8094,187 @@ def test_direct_qa_evidence_run_status(direct_qa: SimpleNamespace, qa_calls: dic
             head = _qa_get(port, path, "HEAD")
             assert (head[0], _without_date(head[1]), head[2]) == (status, _without_date(headers), b""), path
     assert qa_calls["serve_qa"] == 6
+
+
+QA_DETAIL_RUN = "0123456789abcdef" * 2
+
+
+@pytest.fixture
+def qa_detail(tmp_path, monkeypatch, actions_site, serve_actions, fake_github):
+    from lib import qa_run_detail
+    from tests.test_dashboard_direct import state
+    from tests.test_qa_evidence_recycle import _run
+
+    where = state(tmp_path)
+    monkeypatch.setenv("ORCH_STATE_DIR", str(where.root))
+    evidence = (tmp_path / "evidence").resolve()
+    evidence.mkdir()
+    with contextlib.closing(sqlite3.connect(where.db)) as connection:
+        _run(connection, QA_DETAIL_RUN, collect_run(evidence))
+
+    calls = {"db_open": 0, "read_qa_run_detail": 0}
+    evidence_roots: list[Path | None] = []
+    real_open, real_read = dashboard.open_readonly, qa_run_detail.read_qa_run_detail
+    real_source_read = server_module.DirectSource.qa_run_detail
+
+    def source_read(source, run_id):
+        calls["db_open"] += 1
+        return real_source_read(source, run_id)
+
+    def reading(*args, **kwargs):
+        calls["read_qa_run_detail"] += 1
+        evidence_roots.append(kwargs["evidence_root"])
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(server_module.DirectSource, "qa_run_detail", source_read)
+    monkeypatch.setattr(qa_run_detail, "read_qa_run_detail", reading)
+
+    def start(sign_in: bool = True, evidence_root: bool = True, **kwargs) -> Client:
+        extra = {"DASHBOARD_QA_EVIDENCE_DIR": str(evidence)} if evidence_root else {}
+        direct = server_module.load_config(
+            _direct_env(actions_site, where.db, **extra), process_user="x")[3]
+        client = serve_actions(direct=direct, **kwargs)
+        if sign_in:
+            assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+        return client
+
+    def expected(evidence_root: Path | None) -> dict | None:
+        with contextlib.closing(real_open(where.db)) as connection:
+            return real_read(connection, QA_DETAIL_RUN, evidence_root=evidence_root)
+
+    return SimpleNamespace(start=start, db=where.db, evidence=evidence, calls=calls, expected=expected,
+                           reading=real_read, evidence_roots=evidence_roots)
+
+
+def _qa_detail_get(client: Client, run_id: str = QA_DETAIL_RUN, csrf: str | None = "session"):
+    sent = client.csrf if csrf == "session" else csrf
+    headers = {} if sent is None else {"X-Factory-CSRF": sent}
+    status, body = client.raw("GET", f"/api/qa/runs/{run_id}", headers=headers)
+    return status, dict(client.seen[-1][1]), body
+
+
+@pytest.mark.parametrize("evidence_root", [True, False])
+def test_qa_run_detail_returns_reader_payload_and_security_headers(qa_detail, evidence_root: bool) -> None:
+    client = qa_detail.start(evidence_root=evidence_root)
+    status, headers, body = _qa_detail_get(client)
+    root = qa_detail.evidence if evidence_root else None
+    expected = qa_detail.expected(root)
+    assert status == 200 and expected is not None
+    assert json.loads(body) == expected
+    assert headers["Content-Type"] == "application/json"
+    assert all(headers.get(key) == value for key, value in server_module.SECURITY_HEADERS.items())
+    assert qa_detail.calls == {"db_open": 1, "read_qa_run_detail": 1}
+    assert qa_detail.evidence_roots == [root]
+
+
+def test_qa_run_detail_gates_and_validates_before_any_db_read(qa_detail) -> None:
+    unlisted = qa_detail.start(sign_in=False, clients=("100.64.0.9",))
+    assert _qa_detail_get(unlisted)[::2] == (403, b'{"error": "forbidden-client"}')
+    anonymous = qa_detail.start(sign_in=False)
+    assert _qa_detail_get(anonymous, csrf=None)[::2] == (401, b'{"error": "no-session"}')
+
+    approver = qa_detail.start()
+    assert _qa_detail_get(approver, csrf=None)[::2] == (403, b'{"error": "csrf"}')
+    assert _qa_detail_get(approver, csrf="wrong")[::2] == (403, b'{"error": "csrf"}')
+    for bad in (QA_DETAIL_RUN.upper(), QA_DETAIL_RUN[:31], QA_DETAIL_RUN + "0", "g" * 32, "..",
+                "run-7", "%2e%2e", QA_DETAIL_RUN[:16] + "%2f" + QA_DETAIL_RUN[16:]):
+        assert _qa_detail_get(approver, bad)[::2] == (400, b'{"error": "bad-run-id"}'), bad
+
+    for login in ("someone-else", "maxharris1[bot]"):
+        _forge(anonymous, login)
+        assert _qa_detail_get(anonymous)[::2] == (403, b'{"error": "not-approver"}'), login
+    assert qa_detail.calls == {"db_open": 0, "read_qa_run_detail": 0}
+
+
+def test_qa_run_detail_returns_404_for_unknown_run_and_non_direct_mode(qa_detail, serve_actions,
+                                                                     fake_github) -> None:
+    plain = serve_actions()
+    assert plain.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    assert _qa_detail_get(plain)[::2] == (404, NOT_FOUND)
+    assert qa_detail.calls == {"db_open": 0, "read_qa_run_detail": 0}
+
+    client = qa_detail.start()
+    assert _qa_detail_get(client, "f" * 32)[::2] == (404, NOT_FOUND)
+    assert qa_detail.calls == {"db_open": 1, "read_qa_run_detail": 1}
+
+
+def _assert_unavailable(client: Client, tmp_path: Path, db: Path) -> None:
+    status, headers, body = _qa_detail_get(client)
+    assert (status, headers["Content-Type"], body) == (503, "application/json", b'{"error": "unavailable"}')
+    assert str(tmp_path).encode() not in body and str(db).encode() not in body and b"Traceback" not in body
+
+
+def test_qa_run_detail_returns_503_for_a_corrupt_db(qa_detail, tmp_path: Path) -> None:
+    client = qa_detail.start()
+    for sidecar in ("-wal", "-shm"):
+        Path(f"{qa_detail.db}{sidecar}").unlink(missing_ok=True)
+    qa_detail.db.write_bytes(b"not a database" * 512)
+    _assert_unavailable(client, tmp_path, qa_detail.db)
+    assert qa_detail.calls == {"db_open": 1, "read_qa_run_detail": 0}
+
+
+def test_qa_run_detail_returns_503_for_a_locked_db(qa_detail, tmp_path: Path, monkeypatch) -> None:
+    with contextlib.closing(sqlite3.connect(qa_detail.db)) as connection:
+        assert connection.execute("PRAGMA journal_mode = DELETE").fetchone()[0] == "delete"
+    client = qa_detail.start()
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: real_connect(*args, **{**kwargs,
+                                                                                         "timeout": 0.05}))
+    locker = real_connect(qa_detail.db, isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        _assert_unavailable(client, tmp_path, qa_detail.db)
+    finally:
+        locker.close()
+    assert qa_detail.calls == {"db_open": 1, "read_qa_run_detail": 0}
+
+
+def test_qa_run_detail_returns_503_for_a_sqlite_error_mid_read(qa_detail, tmp_path: Path, monkeypatch) -> None:
+    from lib import qa_run_detail
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError(f"database is locked: {qa_detail.db}")
+
+    monkeypatch.setattr(qa_run_detail, "read_qa_run_detail", locked)
+    _assert_unavailable(qa_detail.start(), tmp_path, qa_detail.db)
+
+
+def test_qa_run_detail_opens_db_readonly_and_leaves_state_files_byte_identical(
+    qa_detail, tmp_path: Path, monkeypatch
+) -> None:
+    from lib import qa_run_detail
+    from tests.test_dashboard_direct import READ_PRAGMAS, WRITES, _files
+
+    client = qa_detail.start()
+    opened: list[tuple[str, bool]] = []
+    writes: list[tuple] = []
+    query_only: list[int] = []
+    real_connect = sqlite3.connect
+
+    def watched(target, *args, **kwargs):
+        opened.append((str(target), kwargs.get("uri", False)))
+        connection = real_connect(target, *args, **kwargs)
+
+        def authorizer(action, arg1, arg2, database, trigger):
+            if action in WRITES or (
+                action == sqlite3.SQLITE_PRAGMA and arg2 is not None and arg1 not in READ_PRAGMAS
+            ):
+                writes.append((action, arg1, arg2, database))
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorizer)
+        return connection
+
+    def reading(connection, *args, **kwargs):
+        query_only.append(connection.execute("PRAGMA query_only").fetchone()[0])
+        return qa_detail.reading(connection, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", watched)
+    monkeypatch.setattr(qa_run_detail, "read_qa_run_detail", reading)
+    before = _files(tmp_path)
+    for _ in range(3):
+        assert _qa_detail_get(client)[0] == 200
+    assert _files(tmp_path) == before
+    assert query_only == [1, 1, 1]
+    assert opened and all("mode=ro" in target and uri for target, uri in opened), opened
+    assert writes == []
