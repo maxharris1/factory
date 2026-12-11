@@ -56,6 +56,7 @@ from lib.feeder.store import (
     _merged_issues,
     ensure_tables,
     last_feeder_poll,
+    unsettled_merged_sources,
 )
 from lib.feeder.template import (
     ORCHESTRATOR,
@@ -483,6 +484,7 @@ class Feeder:
             self.log("feeder: abandoned rows not retired, orch.db is locked; retrying next poll")
         contexts, context_errors = self._contexts()
         context_errors += self._close_split_parents(contexts, now)
+        context_errors += self._close_merged_sources(contexts)
         mains, main_errors = self._main_reads(contexts)
         main_errors += self._file_main_fixes(mains, now)
         candidates, read_repos, read_errors = self._candidates(contexts)
@@ -843,6 +845,54 @@ class Feeder:
             )
 
         bookkeeping_write(self.queue.connect, work, site="_close_split_parents", ledger=self.ledger)
+        return errors
+
+    def _close_merged_sources(self, contexts: Sequence[tuple[Project, FactoryContext]]) -> int:
+        """GitHub closes `Closes #N` only on a merge into the default branch, so the
+        feeder closes the source issue of a ticket merged into the project's base."""
+        from lib.poll_source import QuotaDeferred
+
+        errors = 0
+        settled: list[tuple[str, str]] = []
+        for project, context in contexts:
+            label = github_intake_label(project, context.config.tickets)
+            if label is None:
+                continue
+            repo = project.repo
+            base = project.base_for(None) or context.config.base_branch
+            with self.queue.connect() as connection:
+                unsettled = unsettled_merged_sources(connection, repo)
+            for issue, merged_into in unsettled:
+                if (merged_into or base) != base:
+                    self.log(f"feeder: left {repo}#{issue} open: merged into {merged_into}, not {base}")
+                    settled.append((repo.lower(), str(issue)))
+                    continue
+                try:
+                    state = self.github.issue_state(repo, issue)
+                    self.github.remove_issue_label(repo, issue, label)
+                    if state == "open":
+                        self.github.close_issue(repo, issue, None, completed=True)
+                except QuotaDeferred as exc:
+                    errors += 1
+                    self.log(f"feeder: deferring merged issue closes for {repo} at #{issue}: {safe_ship_error(exc)}")
+                    break
+                except Exception as exc:
+                    errors += 1
+                    self.log(f"feeder: cannot close merged issue {repo}#{issue}: {safe_ship_error(exc)}")
+                    continue
+                if state == "open":
+                    self.log(f"feeder: closed {repo}#{issue} (its ticket merged into {base})")
+                settled.append((repo.lower(), str(issue)))
+        if not settled:
+            return errors
+
+        def work(connection: sqlite3.Connection) -> None:
+            connection.executemany(
+                f"UPDATE {FEEDER_TABLE} SET source_settled = 1 WHERE repo = ? AND issue = ?",
+                settled,
+            )
+
+        bookkeeping_write(self.queue.connect, work, site="_close_merged_sources", ledger=self.ledger)
         return errors
 
     def _merged_issues(self, repo: str, *, unnoted: bool = False) -> frozenset[int]:
