@@ -8115,18 +8115,23 @@ def qa_detail(tmp_path, monkeypatch, actions_site, serve_actions, fake_github):
     calls = {"db_open": 0, "read_qa_run_detail": 0}
     evidence_roots: list[Path | None] = []
     real_open, real_read = dashboard.open_readonly, qa_run_detail.read_qa_run_detail
-    real_source_read = server_module.DirectSource.qa_run_detail
 
-    def source_read(source, run_id):
+    def opening(db):
         calls["db_open"] += 1
-        return real_source_read(source, run_id)
+        return real_open(db)
 
     def reading(*args, **kwargs):
         calls["read_qa_run_detail"] += 1
         evidence_roots.append(kwargs["evidence_root"])
         return real_read(*args, **kwargs)
 
-    monkeypatch.setattr(server_module.DirectSource, "qa_run_detail", source_read)
+    real_init = server_module.DirectSource.__init__
+
+    def init(source, *args, **kwargs):
+        real_init(source, *args, **kwargs)
+        source._dashboard = SimpleNamespace(open_readonly=opening, DashboardError=dashboard.DashboardError)
+
+    monkeypatch.setattr(server_module.DirectSource, "__init__", init)
     monkeypatch.setattr(qa_run_detail, "read_qa_run_detail", reading)
 
     def start(sign_in: bool = True, evidence_root: bool = True, **kwargs) -> Client:
@@ -8275,6 +8280,195 @@ def test_qa_run_detail_opens_db_readonly_and_leaves_state_files_byte_identical(
     for _ in range(3):
         assert _qa_detail_get(client)[0] == 200
     assert _files(tmp_path) == before
-    assert query_only == [1, 1, 1]
+    assert query_only == [1]
     assert opened and all("mode=ro" in target and uri for target, uri in opened), opened
     assert writes == []
+
+
+def _qa_set_reason(db: Path, run_id: str, reason: str) -> None:
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        connection.execute("UPDATE qa_runs SET reason = ? WHERE run_id = ?", (reason, run_id))
+        connection.commit()
+
+
+def _qa_reason(client: Client, run_id: str = QA_DETAIL_RUN) -> str | None:
+    status, _, body = _qa_detail_get(client, run_id)
+    assert status == 200, body
+    return json.loads(body)["reason"]
+
+
+def test_qa_run_detail_caches_a_reported_run_until_ttl(qa_detail, advance_clock) -> None:
+    client = qa_detail.start()
+    first = _qa_detail_get(client)[2]
+    assert json.loads(first)["state"] == "reported"
+    assert _qa_detail_get(client)[2] == first
+    assert qa_detail.calls == {"db_open": 1, "read_qa_run_detail": 1}
+
+    _qa_set_reason(qa_detail.db, QA_DETAIL_RUN, "changed")
+    assert _qa_detail_get(client)[2] == first
+    assert qa_detail.calls == {"db_open": 2, "read_qa_run_detail": 1}
+
+    advance_clock(59)
+    assert _qa_detail_get(client)[2] == first
+    assert qa_detail.calls == {"db_open": 2, "read_qa_run_detail": 1}
+
+    advance_clock(2)
+    assert _qa_reason(client) == "changed"
+    assert qa_detail.calls == {"db_open": 3, "read_qa_run_detail": 2}
+
+
+@pytest.mark.parametrize("state", ["cancelled", "stale", "queued", "running"])
+def test_qa_run_detail_reads_live_once_a_cached_run_leaves_reported(qa_detail, state: str) -> None:
+    client = qa_detail.start()
+    assert json.loads(_qa_detail_get(client)[2])["state"] == "reported"
+    with contextlib.closing(sqlite3.connect(qa_detail.db)) as connection:
+        connection.execute("UPDATE qa_runs SET state = ?, reason = 'rerun-qa' WHERE run_id = ?",
+                           (state, QA_DETAIL_RUN))
+        connection.commit()
+
+    for _ in range(2):
+        status, _, body = _qa_detail_get(client)
+        assert status == 200, body
+        assert (json.loads(body)["state"], json.loads(body)["reason"]) == (state, "rerun-qa")
+    assert qa_detail.calls == {"db_open": 3, "read_qa_run_detail": 3}
+
+
+def test_qa_run_detail_prunes_entries_expired_by_admission_time(qa_detail, monkeypatch) -> None:
+    from lib import qa_run_detail
+    from tests.test_qa_evidence_recycle import _run
+
+    runs = [f"{index:032x}" for index in range(1, 66)]
+    with contextlib.closing(sqlite3.connect(qa_detail.db)) as connection:
+        for run_id in runs:
+            _run(connection, run_id, None)
+    sources = []
+    init = server_module.DirectSource.__init__
+
+    def recording(source, *args, **kwargs):
+        init(source, *args, **kwargs)
+        sources.append(source)
+
+    monkeypatch.setattr(server_module.DirectSource, "__init__", recording)
+    qa_detail.start(sign_in=False)
+    source = sources[-1]
+    clock = [1000.0]
+    monkeypatch.setattr(server_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def advance_clock(seconds: float) -> None:
+        clock[0] += seconds
+
+    reading = qa_run_detail.read_qa_run_detail
+    during: dict[str, Callable[[], None]] = {}
+
+    def hooked(connection, run_id, **kwargs):
+        detail = reading(connection, run_id, **kwargs)
+        during.pop(run_id, lambda: None)()
+        return detail
+
+    monkeypatch.setattr(qa_run_detail, "read_qa_run_detail", hooked)
+    first, second = runs[0], runs[1]
+
+    def read_second_first() -> None:
+        advance_clock(0.010)
+        source.qa_run_detail(second)
+
+    during[first] = read_second_first
+    source.qa_run_detail(first)
+    advance_clock(1 - 0.010)
+    for run_id in runs[2:64]:
+        source.qa_run_detail(run_id)
+    advance_clock(58.995)
+    during[runs[64]] = lambda: advance_clock(0.010)
+    source.qa_run_detail(runs[64])
+
+    opened = qa_detail.calls["db_open"]
+    source.qa_run_detail(second)
+    assert qa_detail.calls["db_open"] == opened
+
+
+@pytest.mark.parametrize("state", ["queued", "running", "cancelled", "stale"])
+def test_qa_run_detail_reads_live_for_unreported_runs(qa_detail, state: str) -> None:
+    from tests.test_qa_evidence_recycle import _run
+
+    run_id = "a" * 32
+    with contextlib.closing(sqlite3.connect(qa_detail.db)) as connection:
+        _run(connection, run_id, None, state=state)
+    client = qa_detail.start()
+    assert _qa_reason(client, run_id) is None
+    _qa_set_reason(qa_detail.db, run_id, "changed")
+    assert _qa_reason(client, run_id) == "changed"
+    assert qa_detail.calls == {"db_open": 2, "read_qa_run_detail": 2}
+
+
+def test_qa_run_detail_evicts_the_oldest_of_65_reported_runs(qa_detail) -> None:
+    from tests.test_qa_evidence_recycle import _run
+
+    assert server_module.MAX_QA_DETAIL_CACHE == 64
+    runs = [QA_DETAIL_RUN] + [f"{index:032x}" for index in range(1, 65)]
+    with contextlib.closing(sqlite3.connect(qa_detail.db)) as connection:
+        for run_id in runs[1:]:
+            _run(connection, run_id, None)
+    client = qa_detail.start()
+    reasons = {run_id: _qa_reason(client, run_id) for run_id in runs}
+    assert qa_detail.calls["db_open"] == 65
+    for run_id in (runs[0], runs[-1]):
+        _qa_set_reason(qa_detail.db, run_id, "changed")
+
+    assert _qa_reason(client, runs[-1]) == reasons[runs[-1]] != "changed"
+    assert qa_detail.calls == {"db_open": 66, "read_qa_run_detail": 65}
+    assert _qa_reason(client, runs[0]) == "changed"
+    assert qa_detail.calls == {"db_open": 67, "read_qa_run_detail": 66}
+
+
+QA_WRITER = """
+import sqlite3, sys
+writer = sqlite3.connect(sys.argv[1])
+assert writer.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+for line in sys.stdin:
+    first, count = line.split()
+    for index in range(int(count)):
+        text = first if int(count) == 1 else f"update {index}"
+        writer.execute("UPDATE qa_runs SET reason = ? WHERE run_id = ?", (text, sys.argv[2]))
+        writer.commit()
+    print("ok", flush=True)
+"""
+
+
+def test_qa_run_detail_keeps_a_concurrent_readers_snapshot_through_checkpoints(
+    qa_detail, monkeypatch
+) -> None:
+    sources = []
+    init = server_module.DirectSource.__init__
+
+    def recording(source, *args, **kwargs):
+        init(source, *args, **kwargs)
+        sources.append(source)
+
+    monkeypatch.setattr(server_module.DirectSource, "__init__", recording)
+    qa_detail.start(sign_in=False)
+    source = sources[-1]
+    reason = "SELECT reason FROM qa_runs WHERE run_id = ?"
+    writer = subprocess.Popen(
+        [sys.executable, "-c", QA_WRITER, str(qa_detail.db), QA_DETAIL_RUN],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+
+    def commit(text: str, count: int = 1) -> None:
+        writer.stdin.write(f"{text} {count}\n")
+        writer.stdin.flush()
+        assert writer.stdout.readline() == "ok\n"
+
+    try:
+        with contextlib.closing(dashboard.open_readonly(qa_detail.db)) as reader:
+            commit("first")
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM jobs").fetchone()
+            commit("second")
+            assert source.qa_run_detail(QA_DETAIL_RUN)["reason"] == "second"
+            commit("update", 1002)
+            assert reader.execute(reason, (QA_DETAIL_RUN,)).fetchone()[0] == "first"
+            reader.execute("COMMIT")
+            assert reader.execute(reason, (QA_DETAIL_RUN,)).fetchone()[0] == "update 1001"
+    finally:
+        writer.stdin.close()
+        assert writer.wait(timeout=30) == 0

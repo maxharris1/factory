@@ -96,7 +96,11 @@ before the database is opened: an unlisted client is 403 forbidden-client, no
 session 401 no-session, a bad CSRF 403 csrf, a non-approver 403 not-approver.
 Then a run id outside [0-9a-f]{32} is 400 bad-run-id, an unknown run 404
 not-found, and a database that cannot be read 503 unavailable. Outside
-direct mode the route is 404 not-found.
+direct mode the route is 404 not-found. A reported run's detail is cached
+per run id for 60 seconds, at most 64 runs at a time, and served without
+opening the database while its files are unchanged; after any commit the
+run's state is checked first, so a run that left reported reads live. Every
+other state reads the database on each request.
 Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
 outside the standard library is imported unless DASHBOARD_STEER_SPOOL is set.
 
@@ -304,6 +308,8 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
+    import sqlite3
+
     from lib.steer_control import SteerRequest
 
 
@@ -873,6 +879,8 @@ JOB_BROWSER_FRAME = re.compile(r"/api/jobs/([^/]+)/browser/frames/([^/]+)\.jpg")
 STEER_PATH = re.compile(r"/api/jobs/([^/]+)/steer")
 QA_RUN_DETAIL_PATH = re.compile(r"/api/qa/runs/([^/]+)")
 QA_RUN_DETAIL_ID = re.compile(r"[0-9a-f]{32}")
+QA_DETAIL_CACHE_SECONDS = 60
+MAX_QA_DETAIL_CACHE = 64
 
 
 class _Tail:
@@ -1201,12 +1209,24 @@ class DirectSource:
     ):
         checkout = checkout or DirectCheckout(config.factory)
         try:
-            from lib import dashboard_direct
+            import sqlite3
+
+            from lib import dashboard, dashboard_direct, qa_run_detail
         except Exception as exc:
             raise ConfigError(
                 f"DASHBOARD_FACTORY_DIR's lib does not import: {type(exc).__name__}: {exc}"
             ) from None
+        self._dashboard = dashboard
+        self._qa_run_detail = qa_run_detail
+        self._qa_db_errors = (dashboard.DashboardError, sqlite3.Error)
+        self._db = config.db
         self._qa_evidence = config.qa_evidence
+        self._qa_cache: dict[str, tuple[float, tuple, dict]] = {}
+        self._qa_cache_lock = threading.Lock()
+        self._sqlite = sqlite3
+        self._qa_probe: tuple[tuple[int, int], sqlite3.Connection, int] | None = None
+        self._qa_probe_generation = 0
+        self._qa_probe_lock = threading.Lock()
         self._unavailable = dashboard_direct.SnapshotUnavailable
         self._snapshot = dashboard_direct.DirectSnapshot(
             config.db, ttl=config.ttl, script_health=checkout.script_health,
@@ -1223,15 +1243,88 @@ class DirectSource:
         return self._snapshot.replay_metadata(job_id)
 
     def qa_run_detail(self, run_id: str) -> dict | None:
+        now = time.monotonic()
+        version = self._qa_db_version()
+        with self._qa_cache_lock:
+            cached = self._qa_cache.get(run_id)
+        if cached is not None and now - cached[0] >= QA_DETAIL_CACHE_SECONDS:
+            cached = None
+        if cached is not None and version is not None and cached[1] == version:
+            return cached[2]
         try:
-            return self._snapshot.qa_run_detail(run_id, evidence_root=self._qa_evidence)
-        except self._unavailable:
+            with contextlib.closing(self._dashboard.open_readonly(self._db)) as connection:
+                if cached is None:
+                    stamp, detail = now, self._read_qa_run_detail(connection, run_id)
+                else:
+                    stamp, detail = cached[0], cached[2]
+                version = None
+                if detail is not None and detail["state"] == "reported":
+                    version = self._qa_db_version()
+                    row = connection.execute(
+                        "SELECT state FROM qa_runs WHERE run_id = ?", (run_id,)
+                    ).fetchone()
+                    if row is None or row[0] != "reported":
+                        version, detail = None, self._read_qa_run_detail(connection, run_id)
+        except self._qa_db_errors:
             raise ApiError(503, "unavailable") from None
+        with self._qa_cache_lock:
+            admitted = time.monotonic()
+            self._qa_cache = {key: entry for key, entry in self._qa_cache.items()
+                              if key != run_id and admitted - entry[0] < QA_DETAIL_CACHE_SECONDS}
+            if version is not None and admitted - stamp < QA_DETAIL_CACHE_SECONDS:
+                while len(self._qa_cache) >= MAX_QA_DETAIL_CACHE:
+                    self._qa_cache.pop(min(self._qa_cache, key=lambda key: self._qa_cache[key][0]))
+                self._qa_cache[run_id] = (stamp, version, detail)
+        return detail
+
+    def _read_qa_run_detail(self, connection: sqlite3.Connection, run_id: str) -> dict | None:
+        return self._qa_run_detail.read_qa_run_detail(
+            connection, run_id, evidence_root=self._qa_evidence
+        )
+
+    def _qa_db_version(self) -> tuple | None:
+        """The database file's identity and a long-lived probe connection's data_version.
+
+        data_version changes whenever another connection commits. The probe
+        is a SQLite connection rather than raw reads of the database, -wal
+        and -shm files: closing a raw descriptor drops every POSIX lock this
+        process holds on that file, including the read locks that keep other
+        connections' snapshots consistent while the poller checkpoints.
+        """
+        try:
+            facts = os.stat(self._db)
+        except OSError:
+            return None
+        identity = (facts.st_dev, facts.st_ino)
+        with self._qa_probe_lock:
+            try:
+                if self._qa_probe is None or self._qa_probe[0] != identity:
+                    self._close_qa_probe()
+                    real = self._db.resolve(strict=True)
+                    connection = self._sqlite.connect(
+                        real.as_uri() + "?mode=ro", uri=True, check_same_thread=False
+                    )
+                    self._qa_probe_generation += 1
+                    self._qa_probe = (identity, connection, self._qa_probe_generation)
+                    connection.execute("PRAGMA query_only = ON")
+                _, connection, generation = self._qa_probe
+                (data_version,) = connection.execute("PRAGMA data_version").fetchone()
+            except (OSError, RuntimeError, self._sqlite.Error):
+                self._close_qa_probe()
+                return None
+        return identity, generation, data_version
+
+    def _close_qa_probe(self) -> None:
+        if self._qa_probe is not None:
+            self._qa_probe[1].close()
+            self._qa_probe = None
 
     def warm(self) -> None:
         self._snapshot.warm()
 
     def close(self) -> None:
+        with self._qa_probe_lock:
+            self._close_qa_probe()
         self._snapshot.close()
 
 
