@@ -59,6 +59,9 @@ each request it has not seen:
   returns the outcome recorded with it.
 * A body with `target: "job", op: "stop"` asks the queue to cancel a job
   on behalf of the approver and records the queue's outcome.
+* A body with `target: "qa-ruling"` records the approver's right or wrong
+  ruling, with an optional scrubbed reason, on one reported `qa_runs` row by
+  run id (lib/dispatch/qa.py `rule_run`), on a ticket in any state.
 * A body with `target: "restart"` asks to restart one service on one device
   (lib/device_requests.py): its service script runs once, if this account
   owns it and heal, judging the host as it is just then, would not hold it,
@@ -139,6 +142,7 @@ from lib.load import is_strict_int, load_yaml
 from lib.machines_yml import Device, MachinesConfig, load_machines_yml
 from lib.orch_yml import load_orch_yml
 from lib.queue import QueueError, SQLiteJobQueue
+from lib.redact import redact
 from lib.remote import (
     _UNTRACE,
     PICK_PYTHON,
@@ -194,6 +198,8 @@ ROUTING_OP_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
 _ROUTING_MIX_KEYS = ("pools", "name")
 INTAKE_KEYS = frozenset({"id", "actor", "requested_at", "target", "expect", "value"})
 JOB_STOP_KEYS = frozenset({"id", "actor", "requested_at", "target", "op", "job_id"})
+QA_RULING_KEYS = frozenset({"id", "actor", "requested_at", "target", "run_id", "ruling"})
+QA_RULING_REASON_MAX = 2000
 PREPARE_PROG = "orch accounts prepare"
 
 
@@ -271,6 +277,16 @@ class JobStopRequest:
     job_id: str
 
 
+@dataclass(frozen=True)
+class QaRulingRequest:
+    id: str
+    actor: str
+    requested_at: str
+    run_id: str
+    ruling: Literal["right", "wrong"]
+    reason: str | None
+
+
 class BadRequest(ValueError):
     pass
 
@@ -298,6 +314,22 @@ def _parse_job_stop(data: dict, stem: str) -> JobStopRequest:
     if not isinstance(data["job_id"], str) or not data["job_id"].strip():
         raise BadRequest("bad-job_id")
     return JobStopRequest(data["id"], data["actor"], data["requested_at"], data["job_id"])
+
+
+def _parse_qa_ruling(data: dict, stem: str) -> QaRulingRequest:
+    if not QA_RULING_KEYS <= frozenset(data) <= QA_RULING_KEYS | {"reason"}:
+        raise BadRequest("bad-keys")
+    _validate_envelope(data, stem)
+    if not isinstance(data["run_id"], str) or not data["run_id"].strip():
+        raise BadRequest("bad-run_id")
+    if data["ruling"] not in ("right", "wrong"):
+        raise BadRequest("bad-ruling")
+    reason = data.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        raise BadRequest("bad-reason")
+    if reason is not None:
+        reason = redact(reason)[:QA_RULING_REASON_MAX].strip() or None
+    return QaRulingRequest(data["id"], data["actor"], data["requested_at"], data["run_id"], data["ruling"], reason)
 
 
 def _parse_intake(data: dict, stem: str) -> IntakeRequest:
@@ -349,6 +381,7 @@ def parse_request(
     | RemoveModelRequest
     | IntakeRequest
     | JobStopRequest
+    | QaRulingRequest
     | RestartRequest
     | UpdateCodeRequest
     | LinearActRequest
@@ -373,6 +406,8 @@ def parse_request(
             return _parse_job_stop(data, stem)
         if data["target"] == "intake":
             return _parse_intake(data, stem)
+        if data["target"] == "qa-ruling":
+            return _parse_qa_ruling(data, stem)
         if data["target"] in ("restart", "update-code", "bootstrap"):
             from lib import device_requests
 
@@ -1052,6 +1087,7 @@ class Applier:
             | AddModelRequest
             | IntakeRequest
             | JobStopRequest
+            | QaRulingRequest
             | RestartRequest
             | UpdateCodeRequest
             | LinearActRequest
@@ -1066,6 +1102,8 @@ class Applier:
             return self._apply_remove_model(request)
         if isinstance(request, JobStopRequest):
             return self._apply_job_stop(request)
+        if isinstance(request, QaRulingRequest):
+            return self._apply_qa_ruling(request)
         if isinstance(request, IntakeRequest):
             return self._apply_intake(request)
         if isinstance(request, item_owner.OwnerRequest):
@@ -1218,6 +1256,33 @@ class Applier:
         if stop.outcome == "stopped":
             return entry(APPLIED, previous=stop.previous, new="cancelled")
         return entry(REFUSED, previous=stop.previous, error=stop.outcome)
+
+    def _apply_qa_ruling(self, request: QaRulingRequest) -> AuditEntry:
+        authorized = is_approver(request.actor, self.approver)
+
+        def entry(result: str, previous: str | None = None, error: str | None = None) -> AuditEntry:
+            return AuditEntry(
+                id=request.id, actor=self.approver if authorized else "(other)",
+                requested_at=request.requested_at, applied_at=heal.stamp(self.clock()),
+                device=None, field="ruling", previous=previous, new=request.ruling,
+                result=result, error=error, target="qa-ruling",
+            )
+
+        if not authorized:
+            return entry(REFUSED, error="not-approver")
+        if self.db is None or not _has_file(self.db):
+            return entry(REFUSED, error="no-orch-db")
+        from lib.dispatch.qa import rule_run
+
+        try:
+            with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
+                previous, error = rule_run(
+                    connection, request.run_id, ruling=request.ruling, by=self.approver,
+                    at=self.clock(), reason=request.reason,
+                )
+        except sqlite3.Error:
+            return entry(FAILED, error="qa-db")
+        return entry(APPLIED if error is None else REFUSED, previous, error)
 
     def _apply_intake(self, request: IntakeRequest) -> AuditEntry:
         now = self.clock()
@@ -1882,7 +1947,7 @@ def describe(entry: AuditEntry) -> str:
     subject = entry.device
     if entry.target == "account":
         subject = f"account {entry.account}" + (f"@{entry.device}" if entry.device else "")
-    elif entry.target in ("routing", "intake", "owner", "job", "linear-act"):
+    elif entry.target in ("routing", "intake", "owner", "job", "linear-act", "qa-ruling"):
         subject = entry.target
     text = (f"settings: {entry.id} {entry.result} {subject}.{entry.field} "
             f"{json.dumps(entry.previous)} -> {json.dumps(entry.new)}")

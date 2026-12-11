@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+import pwd
 import sqlite3
 from pathlib import Path
 
@@ -11,6 +14,7 @@ from lib.approver_commands import SlashQa, parse_slash_qa
 from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.orch_yml import Approvals
 from lib.queue import SQLiteJobQueue
+from lib.settings_apply import AUDIT_NAME, Applier, AuditEntry, LocalSpool, describe, run_pass
 from lib.update_check import HeadDiff
 from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready, scenarios, verdict
 
@@ -260,3 +264,175 @@ def test_an_existing_qa_runs_table_gains_the_ruling_columns_and_keeps_its_rows(t
         with pytest.raises(sqlite3.IntegrityError):
             connection.execute("UPDATE qa_runs SET ruling = 'maybe'")
     assert [tuple(row) for row in rows] == [("run-1", "FAIL", None, None, None, None)]
+
+
+SPOOL_RULING = "SELECT ruling, ruled_by, ruled_at, ruling_reason FROM qa_runs WHERE run_id = ?"
+APPLIED_AT = 5000.0
+
+
+class Spool:
+    def __init__(self, tmp_path: Path, run: Harness) -> None:
+        self.dir = tmp_path / "spool"
+        self.dir.mkdir()
+        self.dir.chmod(0o755)
+        self.state = tmp_path / "state"
+        self.state.mkdir()
+        self.now = [APPLIED_AT]
+        self.applier = Applier(
+            machines=tmp_path / "machines.yml", state_dir=self.state, deploy=tmp_path / "deploy",
+            approver="maxharris1", environ={}, restart=(), pending=(), claims=None,
+            clock=lambda: self.now[0], db=run.queue.path,
+        )
+        self.count = 0
+
+    def request(self, run_id: str, ruling: object = "wrong", **fields: object) -> str:
+        self.count += 1
+        rid = f"ruling-{self.count:04d}-abcdefghij"
+        body = {"id": rid, "actor": "maxharris1", "requested_at": "2026-12-11T10:00:00Z",
+                "target": "qa-ruling", "run_id": run_id, "ruling": ruling, **fields}
+        path = self.dir / f"{rid}.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        path.chmod(0o640)
+        return rid
+
+    def run(self) -> list[AuditEntry]:
+        return run_pass(self.applier, LocalSpool(self.dir), pwd.getpwuid(os.getuid()).pw_name)
+
+    def audit(self) -> list[dict]:
+        return [json.loads(line) for line in (self.state / AUDIT_NAME).read_text().splitlines()]
+
+
+def _run_id(run: Harness, arm: str = "primary") -> str:
+    [(run_id,)] = run.rows("SELECT run_id FROM qa_runs WHERE arm = ?", arm)
+    return run_id
+
+
+def test_a_spooled_ruling_lands_on_a_reported_run_of_a_merged_ticket(tmp_path: Path) -> None:
+    run = Harness(tmp_path, qa_config(gate="block"))
+    _reported_fail(run)
+    run.thread.merged = True
+    run.poll()
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("merged",)]
+    spool = Spool(tmp_path, run)
+    run_id = _run_id(run)
+
+    rid = spool.request(run_id, "wrong", reason="line one\nline two\nline three")
+    [entry] = spool.run()
+
+    assert run.rows(SPOOL_RULING, run_id) == [("wrong", "maxharris1", APPLIED_AT, "line one\nline two\nline three")]
+    [line] = spool.audit()
+    assert (line["id"], line["result"], line["error"], line["target"], line["field"]) == (
+        rid, "applied", None, "qa-ruling", "ruling")
+    assert (line["actor"], line["previous"], line["new"]) == ("maxharris1", None, "wrong")
+    assert describe(entry) == f'settings: {rid} applied qa-ruling.ruling null -> "wrong"'
+
+
+def test_a_spooled_ruling_rules_a_shootout_run_without_touching_the_primary(tmp_path: Path) -> None:
+    run = Harness(tmp_path, qa_config(shootout=True))
+    _shootout_reported(run)
+    spool = Spool(tmp_path, run)
+
+    spool.request(_run_id(run, "shootout"), "right")
+    spool.run()
+
+    assert run.rows(RULING) == [
+        (HEAD_A, "claude-cloud", "primary", None, None, None, None),
+        (HEAD_A, "cursor-cloud", "shootout", "right", "maxharris1", APPLIED_AT, None),
+    ]
+
+
+def test_a_later_spooled_ruling_replaces_the_earlier_one(tmp_path: Path) -> None:
+    run = Harness(tmp_path, qa_config(gate="block"))
+    _reported_fail(run)
+    spool = Spool(tmp_path, run)
+    run_id = _run_id(run)
+    spool.request(run_id, "wrong", reason=REASON)
+    spool.run()
+
+    spool.now[0] += 60
+    spool.request(run_id, "right")
+    spool.run()
+
+    assert run.rows(SPOOL_RULING, run_id) == [("right", "maxharris1", APPLIED_AT + 60, None)]
+    assert [(line["previous"], line["new"]) for line in spool.audit()] == [(None, "wrong"), ("wrong", "right")]
+
+
+def test_a_spooled_reason_is_scrubbed_and_clipped(tmp_path: Path) -> None:
+    run = Harness(tmp_path, qa_config(gate="block"))
+    _reported_fail(run)
+    spool = Spool(tmp_path, run)
+    run_id = _run_id(run)
+    secret = "ghp_" + "A" * 36
+
+    spool.request(run_id, reason=f"leaked {secret}\r\n" + "x" * 3000)
+    spool.run()
+
+    [(reason,)] = run.rows("SELECT ruling_reason FROM qa_runs WHERE run_id = ?", run_id)
+    assert secret not in reason
+    assert reason.startswith("leaked [redacted-token]\nxxx")
+    assert len(reason) == 2000
+
+
+@pytest.mark.parametrize(
+    ("known", "error"), [(True, "not-reported"), (False, "no-run")], ids=["not-reported", "no-run"]
+)
+def test_a_spooled_ruling_on_an_unreported_or_unknown_run_writes_nothing(
+    tmp_path: Path, known: bool, error: str
+) -> None:
+    run = Harness(tmp_path, qa_config(gate="block"))
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    assert run.rows("SELECT state FROM qa_runs") == [("queued",)]
+    spool = Spool(tmp_path, run)
+
+    rid = spool.request(_run_id(run) if known else "no-such-run", reason=REASON)
+    spool.run()
+
+    assert [row[3:] for row in run.rows(RULING)] == [(None, None, None, None)]
+    [line] = spool.audit()
+    assert (line["id"], line["result"], line["error"], line["target"]) == (rid, "refused", error, "qa-ruling")
+
+
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({"extra": 1}, "bad-keys"),
+        ({"run_id": " "}, "bad-run_id"),
+        ({"run_id": 7}, "bad-run_id"),
+        ({"ruling": "maybe"}, "bad-ruling"),
+        ({"reason": ["a"]}, "bad-reason"),
+        ({"actor": "someone-else"}, "not-approver"),
+    ],
+)
+def test_a_malformed_or_unapproved_spooled_ruling_writes_nothing(
+    tmp_path: Path, fields: dict[str, object], error: str
+) -> None:
+    run = Harness(tmp_path, qa_config(gate="block"))
+    _reported_fail(run)
+    spool = Spool(tmp_path, run)
+    run_id = fields.pop("run_id", _run_id(run))
+
+    spool.request(run_id, **fields)
+    spool.run()
+
+    assert [row[3:] for row in run.rows(RULING)] == [(None, None, None, None)]
+    [line] = spool.audit()
+    assert (line["result"], line["error"]) == ("refused", error)
+    assert "someone-else" not in json.dumps(line)
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["applied", "refused"])
+def test_replaying_a_spooled_ruling_changes_nothing(tmp_path: Path, known: bool) -> None:
+    run = Harness(tmp_path, qa_config(gate="block"))
+    _reported_fail(run)
+    spool = Spool(tmp_path, run)
+    spool.request(_run_id(run) if known else "no-such-run", reason=REASON)
+    assert len(spool.run()) == 1
+    row = run.rows(RULING)
+    audit = (spool.state / AUDIT_NAME).read_bytes()
+
+    spool.now[0] += 60
+    assert spool.run() == []
+
+    assert run.rows(RULING) == row
+    assert (spool.state / AUDIT_NAME).read_bytes() == audit

@@ -777,13 +777,8 @@ class QaCoordinator:
                 (ticket.repo.lower(), ticket.ticket_id, ticket.current_head, *args),
             ).fetchone()
             if row is not None:
-                connection.execute(
-                    """
-                    UPDATE qa_runs SET ruling = ?, ruled_by = ?, ruled_at = ?, ruling_reason = ?
-                    WHERE run_id = ?
-                    """,
-                    (command.ruling, comment.author, self.queue.now(), command.reason, row["run_id"]),
-                )
+                _set_ruling(connection, row["run_id"], command.ruling, comment.author, self.queue.now(),
+                            command.reason)
             connection.commit()
         return "qa-ruling-no-run" if row is None else "qa-ruled"
 
@@ -1574,6 +1569,32 @@ def _followed(row: sqlite3.Row, current_head: str | None) -> tuple[str, str | No
     if row["job_state"] in ("running", "queued"):
         return row["job_state"], None
     return row["state"], None
+
+
+def rule_run(
+    connection: sqlite3.Connection, run_id: str, *, ruling: str, by: str, at: float, reason: str | None
+) -> tuple[str | None, str | None]:
+    """Rule one run by id, of any arm and ticket state: (previous ruling, error)."""
+    connection.execute("BEGIN IMMEDIATE")
+    row = connection.execute("SELECT state, ruling FROM qa_runs WHERE run_id = ?", (run_id,)).fetchone()
+    if row is None:
+        error = "no-run"
+    elif row[0] != "reported":
+        error = "not-reported"
+    else:
+        error = None
+        _set_ruling(connection, run_id, ruling, by, at, reason)
+    connection.commit()
+    return (None if row is None else row[1]), error
+
+
+def _set_ruling(
+    connection: sqlite3.Connection, run_id: str, ruling: str, by: str, at: float, reason: str | None
+) -> None:
+    connection.execute(
+        "UPDATE qa_runs SET ruling = ?, ruled_by = ?, ruled_at = ?, ruling_reason = ? WHERE run_id = ?",
+        (ruling, by, at, reason, run_id),
+    )
 
 
 def record_runner_moved(connection: sqlite3.Connection, run_id: str, runner: str) -> None:
