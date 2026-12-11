@@ -237,14 +237,15 @@ def _repeats(value: object) -> int | None:
 def _findings(value: object) -> list[dict[str, str | None]]:
     if not isinstance(value, list):
         return []
+    tagged = (item for item in value if isinstance(item, dict) and _enum_or_none(item.get("tag"), _FINDING_TAGS))
     return [
         {
-            "tag": _enum_or_none(item.get("tag"), _FINDING_TAGS),
+            "tag": item["tag"],
             "steps": _scrub(item.get("steps"), FINDING_LIMIT),
             "expected": _scrub(item.get("expected"), FINDING_LIMIT),
             "observed": _scrub(item.get("observed"), FINDING_LIMIT),
         }
-        for item in islice((item for item in value if isinstance(item, dict)), FINDINGS_MAX)
+        for item in islice(tagged, FINDINGS_MAX)
     ]
 
 

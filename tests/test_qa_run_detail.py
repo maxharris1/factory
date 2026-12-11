@@ -827,12 +827,31 @@ def test_scenario_wording_and_results_are_scrubbed_and_capped(tmp_path: Path) ->
     assert all("/" not in name and not name.startswith(".") for name in qa1["save"])
     assert qa1["observed"].startswith("saw [redacted") and "[path]" in qa1["observed"] and len(qa1["observed"]) <= 1000
     assert len(qa1["findings"]) == 12
-    first, nit, wrong, *rest = qa1["findings"]
+    first, *rest = qa1["findings"]
     assert first["tag"] == "[blocking]" and "[redacted" in first["steps"]
     assert len(first["expected"]) == 600 and first["observed"] == "crash at [path]"
-    assert (nit["tag"], nit["steps"]) == (None, "s")
-    assert wrong == {"tag": None, "steps": None, "expected": None, "observed": None}
     assert all(item["tag"] == "[follow-up]" for item in rest)
+    assert [item["steps"] for item in rest] == [f"step {n}" for n in range(11)]
+
+
+def test_findings_with_invalid_tags_are_dropped_before_the_cap(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    invalid = [
+        {"tag": "[nit]", "steps": "s"},
+        {"tag": ["[blocking]"], "steps": "s"},
+        {"tag": None, "steps": "s"},
+        {"steps": "untagged"},
+        {"tag": "[BLOCKING]", "steps": "s"},
+    ] * 3
+    findings = invalid + [{"tag": "[follow-up]", "steps": f"step {n}"} for n in range(12)]
+    _seed(db, detail={"live": [{"id": "qa-1"}]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "failed", findings=findings)))
+
+    (qa1,) = _detail(db)["scenarios"]
+
+    assert [item["tag"] for item in qa1["findings"]] == ["[follow-up]"] * 12
+    assert [item["steps"] for item in qa1["findings"]] == [f"step {n}" for n in range(12)]
 
 
 @pytest.mark.parametrize(
