@@ -1179,7 +1179,7 @@ def test_a_killed_runner_leaves_the_scratch_of_its_live_harness_until_it_ends(
             waiter.step()
             assert (job_dir / "tmp" / "needed").is_file()
         release.touch()
-        _wait_for(lambda: result.exists() and not alive(worker), 10)
+        _wait_for(lambda: result.exists() and not alive(worker) and not waiter.alive(worker, None), 10)
         waiter.step()
         assert result.read_text() == "scratch"
         assert not (job_dir / "tmp").exists()
