@@ -79,6 +79,8 @@ _TELEMETRY_FINISH_DB_RESERVE = 0.18
 BROWSER_INGEST_TIMEOUT = 0.1
 BROWSER_META_CAP = 64 * 1024
 _CAPTURE_FRAME = re.compile(r"(\d{1,12})\.jpg")
+_CAPTURE_SCENARIO = re.compile(r"(\d{1,12})\.scenario\.json")
+SCENARIO_MARKER_CAP = 256
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
 
@@ -285,9 +287,12 @@ class _BrowserCapture:
         self.warn = warn
         self.seen: set[str] = set()
 
-    def ingest(self, record: Callable[[str, str, str, bool, str | None], None], deadline: float) -> None:
-        if not self.store.available:
-            return
+    def ingest(
+        self,
+        record: Callable[[str, str, str, bool, str | None], None],
+        deadline: float,
+        scenario: Callable[[object, object], None],
+    ) -> None:
         try:
             dir_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except OSError as exc:
@@ -297,17 +302,33 @@ class _BrowserCapture:
             with os.scandir(dir_fd) as entries:
                 names = {entry.name for entry in entries}
             fresh = sorted(
-                (int(match[1]), match[0]) for name in names - self.seen if (match := _CAPTURE_FRAME.fullmatch(name))
+                (int(match[1]), pattern is _CAPTURE_FRAME, match[0])
+                for name in names - self.seen
+                for pattern in (_CAPTURE_SCENARIO, _CAPTURE_FRAME)
+                if (match := pattern.fullmatch(name))
             )
-            for _, name in fresh:
-                if time.monotonic() >= deadline or not self.store.available:
+            for _, is_frame, name in fresh:
+                if time.monotonic() >= deadline:
                     return
-                self.seen.add(name)
-                self._one(dir_fd, name, names, record)
+                if not is_frame:
+                    self.seen.add(name)
+                    self._marker(dir_fd, name, scenario)
+                elif self.store.available:
+                    self.seen.add(name)
+                    self._one(dir_fd, name, names, record)
         except OSError as exc:
             self.warn("browser-dir", f"browser capture dir unreadable: {type(exc).__name__}: {exc.strerror or exc}")
         finally:
             os.close(dir_fd)
+
+    def _marker(self, dir_fd: int, name: str, scenario: Callable[[object, object], None]) -> None:
+        try:
+            marker = json.loads(_read_capture(dir_fd, name, SCENARIO_MARKER_CAP)[0])
+        except (OSError, ValueError) as exc:
+            self.warn("scenario-marker", f"scenario marker skipped: {type(exc).__name__}")
+            return
+        if isinstance(marker, dict):
+            scenario(marker.get("id"), marker.get("phase"))
 
     def _one(
         self, dir_fd: int, name: str, names: set[str], record: Callable[[str, str, str, bool, str | None], None],
@@ -573,7 +594,7 @@ class _LocalLaneTelemetry:
                 store = FrameStore(self._replay_target, session.scrub,
                                    lambda line: self._warn("browser-store", line))
                 self._browser = _BrowserCapture(self._capture_dir, store, self._warn)
-            self._browser.ingest(session.record_browser_frame, deadline)
+            self._browser.ingest(session.record_browser_frame, deadline, session.record_scenario)
         except Exception as exc:
             self._warn("browser", f"browser capture failed: {type(exc).__name__}: {_safe_log_detail(exc)}")
 

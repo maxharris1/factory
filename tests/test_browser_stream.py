@@ -1200,7 +1200,7 @@ def test_browser_capture_sidecar_detail_reaches_timeline_and_stream(tmp_path, me
     (capture / "1.json").write_text(json.dumps(meta))
     session = _secret_session(tmp_path, telemetry.Scrubber({"API_TOKEN": SECRET}))
     store = _store(telemetry.ReplayTarget(tmp_path / "job"))
-    _BrowserCapture(capture, store, lambda key, text: None).ingest(session.record_browser_frame, float("inf"))
+    _BrowserCapture(capture, store, lambda key, text: None).ingest(session.record_browser_frame, float("inf"), session.record_scenario)
     session.finish(0)
     assert _details(tmp_path, tmp_path / "job") == ([detail], [detail])
 
@@ -1228,7 +1228,7 @@ def test_sidecar_detail_with_a_whitespace_secret_is_redacted(tmp_path, secret):
     store = FrameStore(telemetry.ReplayTarget(tmp_path / "job"), scrub, lambda line: None)
     calls: list[tuple] = []
     _BrowserCapture(capture, store, lambda key, text: None).ingest(
-        lambda *args: (calls.append(args), session.record_browser_frame(*args)), float("inf"))
+        lambda *args: (calls.append(args), session.record_browser_frame(*args)), float("inf"), session.record_scenario)
     session.finish(0)
     expected = "Example error: [redacted-env]"
     assert [call[-1] for call in calls] == [expected]
