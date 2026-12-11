@@ -11,7 +11,7 @@ from lib.evidence import TEXT_LIMIT
 from lib.dispatch.plan import _split_child_risk
 from lib.factory_md import HoldConfig, effective_estimate, padded_estimate, parse_factory_context
 from lib.feeder import parse_intake
-from lib.dispatch.types import TrackedTicket
+from lib.dispatch.types import AlreadyMergedShip, RetryableStateError, TrackedTicket
 from lib.followups import SplitPart, has_marker, proposed_split, split_link_marker
 from lib.queue import Job
 from tests.test_approver_credential import APP_BOT, MAX, grok_wakes
@@ -302,12 +302,25 @@ class FlakyCreates(FollowupActions):
     def __init__(self, fail_at: int = 0) -> None:
         super().__init__()
         self.fail_at = fail_at
+        self.pr_closed = False
+        self.close_error: Exception | None = None
+        self.close_merged = False
 
     def file_issue(self, *args) -> int:
         if self.fail_at and self.creates + 1 == self.fail_at:
             self.fail_at = 0
             raise RuntimeError("transient GitHub failure")
         return super().file_issue(*args)
+
+    def close_pull(self, ticket: TrackedTicket) -> None:
+        if self.close_error is not None:
+            error, self.close_error = self.close_error, None
+            raise error
+        if self.close_merged:
+            raise AlreadyMergedShip(f"PR #{ticket.ticket_id} is merged")
+        if not self.pr_closed:
+            super().close_pull(ticket)
+        self.pr_closed = True
 
 
 class SplitFlow(SizeFlow):
@@ -363,6 +376,13 @@ def test_an_over_size_parsed_split_files_its_parts_and_abandons(tmp_path: Path) 
     assert flow.transitions("abandoned") == [("plan-check", "plan-auto-split")]
     assert job_count(flow.queue, "build") == 0
     assert size_wakes(flow) == []
+    assert flow.actions.pulls_closed == ["42"]
+
+    flow.closed = True
+    flow.poll()
+
+    assert flow.transitions("abandoned") == [("plan-check", "plan-auto-split")]
+    assert size_wakes(flow) == []
 
 
 class RecordingActions(FlakyCreates):
@@ -386,10 +406,62 @@ def test_an_auto_split_leaves_the_parent_issue_open(tmp_path: Path) -> None:
 
     assert list(flow.actions.issues) == [300, 301]
     assert flow.state()["workflow_state"] == "abandoned"
-    assert "file_issue" in flow.actions.called
-    assert not [name for name in flow.actions.called if "close" in name]
+    called = flow.actions.called
+    assert "file_issue" in called
+    assert not [name for name in called if "close" in name and name != "close_pull"]
     assert 1117 not in flow.actions.closed
     assert 1117 not in flow.actions.issue_comments
+    last_write = max(i for i, name in enumerate(called) if name in ("file_issue", "comment_once"))
+    assert called.index("close_pull") > last_write
+
+
+def test_a_transient_close_failure_stays_at_plan_check_and_the_next_poll_closes_once(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path)
+    flow.actions.close_error = RetryableStateError("transient")
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+
+    assert flow.state()["workflow_state"] == "plan-check"
+    assert flow.actions.pulls_closed == []
+    assert list(flow.actions.issues) == [300, 301]
+    assert len(flow.links()) == 1
+    assert any(ref.ticket_id == "42" for ref in flow.dispatcher._tracked_refs(flow.now[0]))
+
+    flow.poll()
+
+    assert flow.actions.creates == 2
+    assert len(flow.links()) == 1
+    assert flow.actions.pulls_closed == ["42"]
+    assert flow.state()["workflow_state"] == "abandoned"
+    assert flow.transitions("abandoned") == [("plan-check", "plan-auto-split")]
+
+
+def test_an_auto_split_whose_pr_is_already_closed_still_abandons(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path)
+    flow.actions.pr_closed = True
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+
+    assert flow.actions.pulls_closed == []
+    assert flow.state()["workflow_state"] == "abandoned"
+    assert flow.transitions("abandoned") == [("plan-check", "plan-auto-split")]
+
+
+def test_an_auto_split_whose_pr_merged_concurrently_is_not_closed(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path)
+    flow.actions.close_merged = True
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+
+    assert flow.actions.pulls_closed == []
+    assert flow.transitions("abandoned") == []
+
+    flow.poll()
+
+    assert flow.actions.creates == 2
+    assert len(flow.links()) == 1
+    assert flow.actions.pulls_closed == []
+    assert flow.transitions("abandoned") == []
 
 
 def test_a_failed_filing_leaves_the_ticket_at_plan_check_and_the_next_poll_finishes(tmp_path: Path) -> None:

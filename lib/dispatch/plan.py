@@ -20,7 +20,13 @@ from lib.dispatch.helpers import (
     plan_slot_for as plan_slot_for,
 )
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, RetryableStateError, ReviewActions, TrackedTicket
+from lib.dispatch.types import (
+    AlreadyMergedShip,
+    Comment,
+    RetryableStateError,
+    ReviewActions,
+    TrackedTicket,
+)
 from lib.factory_md import effective_estimate, padded_estimate, padding_text
 from lib.feeder_gates import FILE_PATH, matches_at_or_under
 from lib.followups import (
@@ -562,6 +568,12 @@ class PlanCoordinator:
             split_comment(comment_id, tuple(numbers)),
             split_link_marker(comment_id),
         )
+        try:
+            actions.close_pull(ticket)
+        except AlreadyMergedShip:
+            if self.log is not None:
+                self.log(f"auto-split: {ticket.repo}#{ticket.ticket_id} merged before its PR closed; left open")
+            return
         self._abandon_split(ticket, comment_id)
 
     def _abandon_split(self, ticket: TrackedTicket, comment_id: str) -> None:
