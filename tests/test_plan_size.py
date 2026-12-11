@@ -11,7 +11,7 @@ from lib.evidence import TEXT_LIMIT
 from lib.dispatch.plan import _split_child_risk
 from lib.factory_md import HoldConfig, effective_estimate, padded_estimate, parse_factory_context
 from lib.feeder import parse_intake
-from lib.dispatch.types import TrackedTicket
+from lib.dispatch.types import AlreadyMergedShip, TrackedTicket
 from lib.followups import SplitPart, has_marker, proposed_split, split_link_marker
 from lib.queue import Job
 from tests.test_approver_credential import APP_BOT, MAX, grok_wakes
@@ -302,12 +302,25 @@ class FlakyCreates(FollowupActions):
     def __init__(self, fail_at: int = 0) -> None:
         super().__init__()
         self.fail_at = fail_at
+        self.pr_closed = False
+        self.close_error: Exception | None = None
+        self.close_merged = False
 
     def file_issue(self, *args) -> int:
         if self.fail_at and self.creates + 1 == self.fail_at:
             self.fail_at = 0
             raise RuntimeError("transient GitHub failure")
         return super().file_issue(*args)
+
+    def close_pull(self, ticket: TrackedTicket) -> None:
+        if self.close_error is not None:
+            error, self.close_error = self.close_error, None
+            raise error
+        if self.close_merged:
+            raise AlreadyMergedShip(f"PR #{ticket.ticket_id} is merged")
+        if not self.pr_closed:
+            super().close_pull(ticket)
+        self.pr_closed = True
 
 
 class SplitFlow(SizeFlow):
@@ -363,33 +376,13 @@ def test_an_over_size_parsed_split_files_its_parts_and_abandons(tmp_path: Path) 
     assert flow.transitions("abandoned") == [("plan-check", "plan-auto-split")]
     assert job_count(flow.queue, "build") == 0
     assert size_wakes(flow) == []
+    assert flow.actions.pulls_closed == ["42"]
 
+    flow.closed = True
+    flow.poll()
 
-class RecordingActions(FlakyCreates):
-    def __init__(self) -> None:
-        super().__init__()
-        self.called: list[str] = []
-
-    def __getattribute__(self, name: str):
-        value = super().__getattribute__(name)
-        if callable(value) and not name.startswith("_"):
-            super().__getattribute__("called").append(name)
-        return value
-
-
-def test_an_auto_split_leaves_the_parent_issue_open(tmp_path: Path) -> None:
-    flow = SplitFlow(tmp_path)
-    flow.actions = RecordingActions()
-    flow.dispatcher.review_actions = flow.actions
-
-    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
-
-    assert list(flow.actions.issues) == [300, 301]
-    assert flow.state()["workflow_state"] == "abandoned"
-    assert "file_issue" in flow.actions.called
-    assert not [name for name in flow.actions.called if "close" in name]
-    assert 1117 not in flow.actions.closed
-    assert 1117 not in flow.actions.issue_comments
+    assert flow.transitions("abandoned") == [("plan-check", "plan-auto-split")]
+    assert size_wakes(flow) == []
 
 
 def test_a_failed_filing_leaves_the_ticket_at_plan_check_and_the_next_poll_finishes(tmp_path: Path) -> None:

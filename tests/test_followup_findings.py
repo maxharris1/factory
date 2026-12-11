@@ -312,6 +312,11 @@ class FollowupActions(FakeReviewActions):
         self.crash_after_create = False
         self.crash_after_post = False
         self.crash_after_addition = False
+        self.pulls_closed: list[str] = []
+
+    def close_pull(self, ticket) -> None:
+        if ticket.ticket_id not in self.pulls_closed:
+            self.pulls_closed.append(ticket.ticket_id)
 
     def file_issue(self, ticket, title, body, labels, marker, since) -> int:
         del ticket, since

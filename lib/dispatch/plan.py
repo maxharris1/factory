@@ -20,7 +20,13 @@ from lib.dispatch.helpers import (
     plan_slot_for as plan_slot_for,
 )
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, RetryableStateError, ReviewActions, TrackedTicket
+from lib.dispatch.types import (
+    AlreadyMergedShip,
+    Comment,
+    RetryableStateError,
+    ReviewActions,
+    TrackedTicket,
+)
 from lib.factory_md import effective_estimate, padded_estimate, padding_text
 from lib.feeder_gates import FILE_PATH, matches_at_or_under
 from lib.followups import (
@@ -562,7 +568,39 @@ class PlanCoordinator:
             split_comment(comment_id, tuple(numbers)),
             split_link_marker(comment_id),
         )
+        self._mark_split_closing(ticket, comment_id)
+        try:
+            actions.close_pull(ticket)
+        except AlreadyMergedShip:
+            if self.log is not None:
+                self.log(f"auto-split: {ticket.repo}#{ticket.ticket_id} merged before its PR closed; left open")
+            return
         self._abandon_split(ticket, comment_id)
+
+    def _mark_split_closing(self, ticket: TrackedTicket, comment_id: str) -> None:
+        with self.connect() as connection:
+            connection.execute(
+                """
+                UPDATE ticket_state SET split_close_comment_id = ?
+                WHERE repo = ? AND ticket_id = ?
+                  AND workflow_state = 'plan-check' AND plan_check_comment_id = ?
+                """,
+                (comment_id, ticket.repo.lower(), ticket.ticket_id, comment_id),
+            )
+            connection.commit()
+
+    def closing_split(self, ticket: TrackedTicket) -> bool:
+        """True when this split filed every child, posted its link, and sent
+        the parent PR's close, so a closed PR is the split's own close."""
+        pending = self._pending_split(ticket)
+        if pending is None:
+            return False
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT split_close_comment_id FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        return row is not None and row["split_close_comment_id"] == pending.comment_id
 
     def _abandon_split(self, ticket: TrackedTicket, comment_id: str) -> None:
         with self.connect() as connection:
@@ -576,7 +614,11 @@ class PlanCoordinator:
                 at=self.queue.now(),
                 guard="workflow_state = 'plan-check' AND plan_check_comment_id = ?",
                 guard_args=(comment_id,),
-                also={"plan_check_comment_id": None, "paused_plan_text": None},
+                also={
+                    "plan_check_comment_id": None,
+                    "paused_plan_text": None,
+                    "split_close_comment_id": None,
+                },
             )
             if not written:
                 connection.rollback()
