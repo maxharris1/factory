@@ -1103,10 +1103,19 @@ for raw in sys.stdin.buffer:
         text = frame["params"]["input"][0]["text"]
         send({{"id": frame["id"], "result": {{"turn": {{"id": turn_id}}}}}})
         send({{"method": "turn/started", "params": {{"threadId": "thr-1", "turn": {{"id": turn_id}}}}}})
-        send({{"method": "item/completed", "params": {{
-            "threadId": "thr-1",
-            "item": {{"id": f"msg-{{turn_n}}", "type": "agentMessage", "text": f"echo:{{text}}"}},
-        }}}})
+        if os.environ.get("FAKE_FLOOD"):
+            (state / "flooding").touch()
+            payload = "x" * 4096
+            for i in range(1024):
+                send({{"method": "item/completed", "params": {{
+                    "threadId": "thr-1",
+                    "item": {{"id": f"flood-{{i}}", "type": "agentMessage", "text": payload}},
+                }}}})
+        else:
+            send({{"method": "item/completed", "params": {{
+                "threadId": "thr-1",
+                "item": {{"id": f"msg-{{turn_n}}", "type": "agentMessage", "text": f"echo:{{text}}"}},
+            }}}})
         send({{"method": "thread/tokenUsage/updated", "params": {{
             "threadId": "thr-1",
             "tokenUsage": {{"total": {{
@@ -1303,3 +1312,23 @@ def test_steer_run_falls_back_to_direct_codex_exec_on_refusal(tmp_path: Path) ->
     assert child == (state / "printed").read_bytes()
     assert proc.stderr is not None
     assert b"steer-run: steering off: --profile has no app-server form" in proc.stderr.read()
+
+
+def test_steer_run_stops_codex_while_its_reader_is_stalled(tmp_path: Path) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    (bin_dir / "codex").write_text(FAKE_CODEX.format(python=sys.executable))
+    (bin_dir / "codex").chmod(0o755)
+    spool = tmp_path / "spool"
+    proc = _steer_run(bin_dir, state, spool, "codex", list(CODEX_ARGV), stdin=subprocess.PIPE, FAKE_FLOOD="1")
+    assert proc.stdin is not None
+    proc.stdin.write(BRIEF.encode())
+    proc.stdin.close()
+    try:
+        _wait(lambda: (state / "flooding").exists(), "codex to start flooding")
+        time.sleep(1.0)
+        stop = enqueue_request(spool, new_request(JOB, "stop", "max"))
+        assert proc.wait(20) == 143
+    finally:
+        _reap(proc, state)
+    assert _outcomes(spool, [stop]) == [("applied", "")]
+    assert all(_gone(int(pid)) for pid in _lines(state / "pids"))

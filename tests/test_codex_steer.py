@@ -1479,3 +1479,149 @@ def test_cli_job_run_steers_a_codex_job_only_with_a_spool_and_an_option_launch_k
 def test_cli_job_run_fails_a_steered_codex_job_whose_turn_or_thread_or_pipe_failed(tmp_path: Path, fail: str) -> None:
     done = _cli_run(tmp_path, "set", [], FAIL=fail)
     assert done.returncode == 1, done.stderr
+
+
+class _BlockingSession:
+    def __init__(self, release: threading.Event) -> None:
+        self._release = release
+        self.lines: list[bytes] = []
+
+    def consume(self, stream) -> None:
+        self._release.wait()
+        while line := stream.readline():
+            self.lines.append(line)
+
+    def record_steer(self, *_args) -> None:
+        pass
+
+    def set_paused(self, _paused: bool) -> None:
+        pass
+
+
+def test_stop_acks_while_telemetry_consumer_is_stalled_and_stdin_fills(tmp_path: Path, app_server) -> None:
+    release = threading.Event()
+    stop_flood = threading.Event()
+    session = _BlockingSession(release)
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool, poll_seconds=0.05))
+    peer.start()
+    payload = "x" * 4096
+
+    def flood() -> None:
+        fd = peer._out.fileno()
+        for i in range(256):
+            while not stop_flood.is_set() and not select.select([], [fd], [], 0.05)[1]:
+                pass
+            if stop_flood.is_set():
+                return
+            peer.notify(
+                "item/completed",
+                item={"id": f"flood-{i}", "type": "agentMessage", "text": payload},
+            )
+
+    flooder = threading.Thread(target=flood, daemon=True)
+    flooder.start()
+    try:
+        time.sleep(0.2)
+        nudges = [_enqueue(spool, "nudge", "\U0001f600" * 4000) for _ in range(3)]
+        time.sleep(0.2)
+        stop = _enqueue(spool, "stop")
+        deadline = time.monotonic() + 3.0
+        while _ack(spool, stop) is None:
+            assert time.monotonic() < deadline, "stop was not acked while telemetry consumer was stalled"
+            time.sleep(0.02)
+        assert _ack(spool, stop)["status"] == "applied"
+    finally:
+        stop_flood.set()
+        release.set()
+        flooder.join(5)
+        peer.close()
+    assert all(_ack(spool, nudge) is not None for nudge in nudges)
+
+
+def test_slow_telemetry_consumer_receives_all_events_without_loss(tmp_path: Path, app_server) -> None:
+    release = threading.Event()
+    session = _BlockingSession(release)
+    spool = _spool(tmp_path)
+    adapter = _adapter(session, spool, poll_seconds=0.05)
+    peer = app_server(adapter)
+    peer.start()
+    payload = "y" * 4096
+
+    def emit_and_finish() -> None:
+        for i in range(128):
+            peer.notify(
+                "item/completed",
+                item={"id": f"msg-{i}", "type": "agentMessage", "text": payload},
+            )
+        peer.notify("turn/completed", turn={"id": "turn-1", "status": "completed"})
+
+    sender = threading.Thread(target=emit_and_finish, daemon=True)
+    sender.start()
+    try:
+        time.sleep(0.3)
+        release.set()
+        assert peer.receive(timeout=5.0) is None
+    finally:
+        release.set()
+        sender.join(5)
+        peer.close()
+    assert adapter.failure is None
+    events = [json.loads(line) for line in session.lines]
+    items = [event for event in events if event["type"] == "item.completed"]
+    assert len(items) == 128
+    assert events[-1]["type"] == "turn.completed"
+
+
+class _TrickleSession:
+    def __init__(self, release: threading.Event) -> None:
+        self._release = release
+
+    def consume(self, stream) -> None:
+        while stream.read(1024):
+            if not self._release.is_set():
+                time.sleep(0.01)
+
+    def record_steer(self, *_args) -> None:
+        pass
+
+    def set_paused(self, _paused: bool) -> None:
+        pass
+
+
+def test_stop_is_not_starved_by_a_slow_trickle_telemetry_consumer(tmp_path: Path, app_server) -> None:
+    release = threading.Event()
+    stop_flood = threading.Event()
+    session = _TrickleSession(release)
+    spool = _spool(tmp_path)
+    peer = app_server(_adapter(session, spool, poll_seconds=0.1))
+    peer.start()
+    payload = "z" * 4096
+
+    def flood() -> None:
+        fd = peer._out.fileno()
+        for i in range(256):
+            while not stop_flood.is_set() and not select.select([], [fd], [], 0.05)[1]:
+                pass
+            if stop_flood.is_set():
+                return
+            peer.notify(
+                "item/completed",
+                item={"id": f"trickle-{i}", "type": "agentMessage", "text": payload},
+            )
+
+    flooder = threading.Thread(target=flood, daemon=True)
+    flooder.start()
+    try:
+        time.sleep(0.2)
+        stop = _enqueue(spool, "stop")
+        deadline = time.monotonic() + 3.0
+        while _ack(spool, stop) is None:
+            assert time.monotonic() < deadline, "stop was starved by slow trickle consumer"
+            time.sleep(0.02)
+        assert _ack(spool, stop)["status"] == "applied"
+    finally:
+        stop_flood.set()
+        release.set()
+        flooder.join(5)
+        peer.close()

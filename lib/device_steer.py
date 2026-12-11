@@ -411,9 +411,13 @@ class _RemoteCodexSteer(codex_steer.CodexSteer):
             log=_log,
             poll_seconds=POLL_SECONDS,
         )
+        self.bridge = bridge
         self.out = out
         self.stopped = False
         self.closing = False
+
+    def _on_stdout_eof(self) -> None:
+        self.out.release(self.bridge)
 
     def _hold(self, paused: bool) -> None:
         if self.paused != paused:
@@ -425,7 +429,9 @@ class _RemoteCodexSteer(codex_steer.CodexSteer):
         record = Record(request.actor, request.op, request.text, status, request.pin_to_pr)
         self.out.steer(_steer_line(None, (Ack(request.id, status, detail), record)))
         super()._finish(request, status, detail)
-        self.stopped = self.stopped or (request.op == "stop" and status == "applied")
+        if request.op == "stop" and status == "applied":
+            self.stopped = True
+            self.out.release(self.bridge)
 
     def _act(self, request: SteerRequest, paused: bool | None = None) -> None:
         if self.closing:
