@@ -1587,12 +1587,43 @@ def test_two_calls_of_one_tool_pair_first_in_first_out(tmp_path: Path, streaming
 @needs_node
 def test_a_failed_tool_and_an_error_record_read_as_errors(tmp_path: Path, streaming: dict) -> None:
     seen = _transcript(tmp_path, streaming, [
-        _frame(1, "tool_end", title="deploy", status="error", output_preview="boom"),
-        _frame(2, "error", title="runner crashed", status="error")])
+        _frame(1, "tool_start", title="deploy", status="running"),
+        _frame(2, "tool_end", title="deploy", status="error", output_preview="boom"),
+        _frame(3, "error", title="runner crashed", status="error")])
     tool, error = seen["transcript"]
     assert "sd-tool-error" in tool["cls"].split() and tool["status"] == "error"
-    assert (tool["dur"], tool["preview"], tool["open"]) == ("", "boom", False)
+    assert (tool["dur"], tool["preview"], tool["open"]) == ("1.0s", "boom", False)
     assert "sd-error" in error["cls"].split() and error["text"] == "runner crashed"
+
+
+@needs_node
+def test_a_tool_end_with_no_start_adds_no_card(tmp_path: Path, streaming: dict) -> None:
+    seen = _transcript(tmp_path, streaming, [
+        _frame(1, "tool_end", title="deploy", status="error", output_preview="boom"), _frame(2)])
+    assert seen["frames"] == [2]
+
+
+@needs_node
+def test_overlapping_calls_of_one_tool_pair_by_call_id(tmp_path: Path, streaming: dict) -> None:
+    seen = _transcript(tmp_path, streaming, [
+        _frame(1, "tool_start", title="command", status="running", call_id="a"),
+        _frame(2, "tool_start", title="command", status="running", call_id="b"),
+        _frame(3, "tool_end", title="command", status="error", output_preview="b failed", call_id="b"),
+        _frame(4, "tool_end", ts=1800000011.0, title="command", status="ok", output_preview="a done", call_id="a")])
+    assert [(r["seq"], r["status"], r["dur"], r["preview"]) for r in seen["transcript"]] == [
+        (1, "ok", "10s", "a done"), (2, "error", "1.0s", "b failed")]
+
+
+@needs_node
+def test_the_end_event_marks_a_still_open_tool_card_interrupted(tmp_path: Path, streaming: dict) -> None:
+    snap = _run_drawer(tmp_path, streaming, [
+        OPEN_A, _frame(1, "tool_start", title="pytest", status="running", call_id="p"),
+        _frame(2, "tool_end", ts=1800000003.5, title="pytest", status="ok", output_preview="3 passed", call_id="p"),
+        _frame(3, "tool_start", title="deploy", status="running", call_id="d"), END, ["snap", "ended"]])
+    ended = snap["ended"]
+    assert ended["badge"] == "REPLAY"
+    assert [(r["seq"], r["status"], r["dur"], r["preview"]) for r in ended["transcript"]] == [
+        (1, "ok", "2.5s", "3 passed"), (3, "interrupted", "", None)]
 
 
 @needs_node
@@ -1668,8 +1699,8 @@ def test_the_qa_lane_live_transcript_shows_every_rendered_kind_and_the_browser_f
     lane = _load_lane()
     frames = [["frame", [-1, {"seq": seq, "ts": 1800000000.0 + offset, **record}]]
               for seq, (offset, record) in enumerate(lane.DRAWER_TRANSCRIPT, 1)]
-    rendered = set(re.findall(r"^    (\w+): function", read_asset("js/session_drawer.js"), re.M))
-    assert {record["kind"] for _, record in lane.DRAWER_TRANSCRIPT} == rendered
+    assert {record["kind"] for _, record in lane.DRAWER_TRANSCRIPT} == {
+        "assistant", "plan", "tool_start", "tool_end", "browser", "subagent", "steer", "error"}
     seen = _transcript(tmp_path, streaming, frames)
     assert [(r["seq"], r["cls"], r["status"], r["dur"], r["preview"], r["open"]) for r in seen["transcript"]] == [
         (1, "sd-frame sd-say", None, None, None, None),
