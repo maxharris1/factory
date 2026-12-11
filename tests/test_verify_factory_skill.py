@@ -1574,3 +1574,25 @@ def test_session_drawer_journey_drives_pin_to_pr_and_the_steering_reviewer_badge
     assert all(f"- `session-drawer-{name}` " in sub for name in ("pin", "reviewer"))
     assert [job[:2] for job in lane.JOBS] == [("1", "build"), ("2", "review"), ("3", "plan")]
     assert lane.TICKETS[0][:2] == ("4", "fixing")
+
+
+def test_session_drawer_journey_drives_both_run_view_gates_on_the_ticket_page() -> None:
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    signed_out, empty = _journey_step(drive, "Run view signed out"), _journey_step(drive, "Run view no stream")
+    for step, job in ((signed_out, "<live>"), (empty, "<none>")):
+        for token in (f"&job={job}`", "`#tk-view .rv`", "`#run-thread`", "wait 3 s (two polls)",
+                      "`window.__sources` gained no entry", "no `/api/jobs/*/stream` request was made"):
+            assert token in step, (job, token)
+    assert "`Read-only view. Sign in with GitHub to watch the live transcript.`" in signed_out
+    assert "`Sign in with GitHub` button" in signed_out and "do not sign in" in signed_out
+    assert "`No live transcript recorded for this run`" in empty and "Sign in with GitHub" not in empty
+    steps = [line for line in drive.splitlines() if line.startswith("- **")]
+    assert steps.index(empty) == steps.index(_journey_step(drive, "No stream")) + 1
+    assert steps.index(signed_out) == steps.index(_journey_step(drive, "Replay signed out")) + 1
+    sub = _section(doc, "Sub-features")
+    for name in ("signin", "empty"):
+        (line,) = [line for line in sub.splitlines() if line.startswith(f"- `session-drawer-{name}` ")]
+        assert "`#run-thread`" in line, name
+    assert {"lib/dashboard_static/js/run_view.js", "lib/dashboard_static/css/run_view.css"} <= set(
+        parse_source_paths(doc))
