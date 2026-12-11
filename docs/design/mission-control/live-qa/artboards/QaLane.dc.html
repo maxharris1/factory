@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>QA lane, live: watch the browser agent</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;min-height:36px;box-sizing:border-box;padding:7px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.row{display:flex;gap:14px;padding:7px 0}
+.t{flex:0 0 40px;padding-top:3px;font:400 11px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8;text-align:right}
+.say{margin:0;max-width:74ch;font-size:15px;line-height:1.6;color:#c0caf5}
+.stp{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-top:10px;padding:12px 0 4px;border-top:1px solid #2a2e42;font:600 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5;scroll-margin-top:12px}
+.grp{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;width:100%;box-sizing:border-box;min-height:36px;padding:7px 10px;border:0;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.07);color:#a9b1d6;font:500 12px/1.5 'JetBrains Mono',ui-monospace,monospace;text-align:left;cursor:pointer}
+.grp:hover{box-shadow:0 0 0 1px #414868}
+.tl{display:flex;align-items:baseline;gap:10px;padding:4px 10px;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.kv b{font-weight:500;color:#c0caf5}
+.pl{display:flex;gap:9px;align-items:baseline;padding:5px 6px;font-size:13px;line-height:1.4;color:#a9b1d6}
+.tile{min-width:0;padding:8px 10px;background:#1a1b26}
+.big{display:block;font:600 20px/1.2 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.shot{position:relative;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;padding:10px;background:#0e0e14;box-shadow:0 0 0 1px #414868;overflow:hidden}
+.wf{display:block;background:#24283b}
+.cap{margin:6px 0 0;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.qt{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:13px;line-height:1.45}
+.qt th,.qt td{padding:8px 10px;border-top:1px solid #24283b;text-align:left;vertical-align:top}
+.qt thead th{border-top:0;font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.scr::-webkit-scrollbar{width:6px;height:6px}
+.scr::-webkit-scrollbar-track{background:transparent}
+.scr::-webkit-scrollbar-thumb{background:#414868}
+.scr::-webkit-scrollbar-thumb:hover{background:#5a6184}
+.scr::-webkit-scrollbar-button{display:none}
+@supports not selector(::-webkit-scrollbar){.scr{scrollbar-width:thin;scrollbar-color:#414868 transparent}}
+</style>
+</helmet>
+<div style="min-height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="tickets" pulse="{{ false }}" hint-size="100%,72px"></dc-import>
+<dc-import name="TicketBand" ticket="cleffy" current="qa 2" hint-size="100%,116px"></dc-import>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; max-width: 1320px; margin: 0 auto; padding: 16px 24px 28px; display: flex; flex-direction: column; gap: 14px">
+
+<nav aria-label="Lanes in this QA run" class="m" style="display: flex; flex-wrap: wrap; align-items: stretch; gap: 2px; font-size: 12px">
+<a href="QaRun.dc.html" style="align-self: center; margin-right: 12px; color: #a9b1d6; text-decoration: underline">qa 2 verdicts</a>
+<span aria-current="page" style="display: flex; align-items: center; gap: 7px; padding: 6px 12px; background: #24283b; box-shadow: inset 0 -2px 0 #7dcfff; color: #c0caf5; font-weight: 600"><span aria-hidden="true" style="width: 6px; height: 6px; background: #9ece6a"></span>lane 1 · this change · live</span>
+<a href="#" style="padding: 6px 12px; background: #1f2230; color: #a9b1d6">lane 2 · before it · reported</a>
+</nav>
+
+<section class="pan" style="padding: 0">
+<div aria-hidden="true" style="height: 14px"><dc-import name="PixelStrip" effect="scan" tint="#a9b1d6" strip-height="14" seed="4" hint-size="100%,14px"></dc-import></div>
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px 28px; padding: 14px 18px 16px">
+<div style="flex: 999 1 520px; min-width: 0; display: flex; flex-direction: column; gap: 6px">
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: #8b93b8"><span class="chip" style="color: #a9b1d6; border-color: rgba(169,177,214,.4); background: rgba(169,177,214,.09)">qa</span><span style="color: #c0caf5">head 3c9e1f2</span><span style="font-weight: 600; letter-spacing: .06em; color: #9ece6a">LIVE</span><span>local-docker · watch only</span></div>
+<h1 style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 2px 0 0; font-size: 24px; line-height: 1.3; font-weight: 500"><span class="m" style="font-size: 13px; font-weight: 400; color: #8b93b8">qa-2</span>On the last page, Next is disabled<span class="chip" style="color: #f7768e; border-color: rgba(247,118,142,.5); background: rgba(247,118,142,.09)">browser error</span></h1>
+<p style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; color: #a9b1d6">Passes when Next is disabled on page 3 and the counter still reads 3 of 3.<dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></p>
+</div>
+<div class="m" style="flex: 1 1 300px; min-width: 0; display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: #8b93b8">
+<div style="display: flex; justify-content: space-between; gap: 10px"><span><b style="color: #c0caf5">6m 44s</b> in</span><span>last event <b style="color: #c0caf5">2s ago</b></span></div>
+<span aria-hidden="true" style="display: flex; gap: 2px; height: 4px"><span style="flex: 1; background: #9ece6a"></span><span style="flex: 1; background: #9ece6a"></span><span style="flex: 1; background: #7dcfff"></span><span style="flex: 1; background: #414868"></span><span style="flex: 1; background: #414868"></span><span style="flex: 1; background: #414868"></span></span>
+<span>step 3 of 6 · verdicts arrive when it reports</span>
+</div>
+</div>
+</section>
+
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px">
+
+<section class="pan" style="flex: 999 1 640px; display: flex; flex-direction: column; gap: 12px">
+<div class="shot" style="padding: 0; gap: 0">
+<div class="m" style="display: flex; align-items: center; gap: 12px; padding: 7px 12px; background: #13141c; font-size: 12px"><span style="flex: 1; min-width: 0; overflow-wrap: anywhere; color: #c0caf5">localhost:5173/score/three-page</span><span style="color: #f7768e">error</span><span style="color: #8b93b8">6:39</span></div>
+<div class="m" style="padding: 0 12px 7px; background: #13141c; font-size: 12px; color: #f7768e; overflow-wrap: anywhere">TypeError: Cannot read properties of undefined (reading &#39;svg&#39;)</div>
+<div style="display: flex; flex-direction: column; gap: 10px; padding: 18px 22px 20px">
+<span style="display: flex; justify-content: space-between; align-items: center"><span class="wf" style="width: 120px; height: 14px"></span><span class="wf" style="width: 64px; height: 14px"></span></span>
+<span class="wf" style="height: 310px; background: #1a1b26; box-shadow: inset 0 0 0 1px #24283b"></span>
+<span style="display: flex; align-items: center; justify-content: space-between; gap: 8px"><span class="wf m" style="padding: 8px 18px; font-size: 13px; color: #c0caf5">Prev</span><span class="m" style="font-size: 15px; font-weight: 600; color: #c0caf5">4 of 3</span><span class="wf m" style="padding: 8px 18px; background: #414868; font-size: 13px; color: #c0caf5">Next</span></span>
+</div>
+</div>
+
+<div>
+<div style="display: flex; align-items: center; gap: 8px">
+<button type="button" class="btn" aria-label="Previous key moment">◀</button>
+<div style="flex: 1; min-width: 0">
+<div aria-hidden="true" style="height: 6px; background: #414868"></div>
+<div aria-hidden="true" style="position: relative; height: 10px"><sc-for list="{{ ticks }}" as="k" hint-placeholder-count="10"><span style="position: absolute; top: 2px; left: {{ k.x }}; width: 3px; height: 8px; background: {{ k.c }}"></span></sc-for></div>
+</div>
+<button type="button" class="btn" aria-label="Next key moment" disabled style="opacity: .5">▶</button>
+</div>
+<div class="m" style="display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 4px; font-size: 11px; color: #8b93b8"><span><span style="color: #9ece6a">■</span> page load</span><span><span style="color: #7dcfff">■</span> click</span><span><span style="color: #f7768e">■</span> error</span><span style="margin-left: auto">following live</span></div>
+</div>
+
+<div style="display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px">
+<a href="#" class="shot" style="padding: 6px"><span class="wf" style="height: 44px; background: repeating-linear-gradient(#1a1b26 0 8px, #414868 8px 9px)"></span><span class="m" style="font-size: 11px; color: #a9b1d6">5:31 <span style="color: #9ece6a">page load</span></span></a>
+<a href="#" class="shot" style="padding: 6px"><span class="wf" style="height: 44px; background: repeating-linear-gradient(#1a1b26 0 8px, #414868 8px 9px)"></span><span class="m" style="font-size: 11px; color: #a9b1d6">5:44 <span style="color: #7dcfff">click</span></span></a>
+<a href="#" class="shot" style="padding: 6px"><span class="m" style="display: flex; align-items: center; justify-content: center; height: 44px; font-size: 11px; color: #8b93b8">frame expired</span><span class="m" style="font-size: 11px; color: #a9b1d6">6:12 <span style="color: #7dcfff">click</span></span></a>
+<a href="#" class="shot" style="padding: 6px"><span class="wf" style="height: 44px; background: repeating-linear-gradient(#1a1b26 0 8px, #414868 8px 9px)"></span><span class="m" style="font-size: 11px; color: #a9b1d6">6:38 <span style="color: #7dcfff">click</span></span></a>
+<a href="#" class="shot" style="padding: 6px; box-shadow: 0 0 0 1px #f7768e"><span class="wf" style="height: 44px; background: #1a1b26"></span><span class="m" style="font-size: 11px; color: #a9b1d6">6:39 <span style="color: #f7768e">error</span></span></a>
+</div>
+</section>
+
+<div style="flex: 1 1 360px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>In its own words</span><a href="#" class="sub" style="color: #7dcfff">full transcript</a></h2>
+<p class="say" style="padding: 5px 0; font-size: 14px; color: #a9b1d6">qa-1 holds. Next moved from page 1 to page 2 and the counter read 2 of 3. Screenshot saved.</p>
+<p class="say" style="padding: 5px 0; font-size: 14px; color: #a9b1d6">Starting qa-2. I&#39;ll go to the last page, then press Next once more. It should be disabled.</p>
+<p class="say" style="padding: 5px 0; font-size: 14px">Next is still enabled on page 3. I pressed it: the page is blank and the counter reads 4 of 3. Repeating once to rule out a fluke.</p>
+<div class="m" style="display: flex; align-items: center; gap: 10px; margin-top: 6px; padding: 7px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(125,207,255,.5); font-size: 12px"><span aria-hidden="true" style="width: 8px; height: 8px; background: #7dcfff"></span><b style="color: #7dcfff">command · running</b><span style="color: #a9b1d6">1s</span></div>
+</section>
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Plan</span><span class="sub">2 of 6 done</span></h2>
+<span class="pl" style="color: #8b93b8"><span aria-hidden="true" style="flex: 0 0 7px; height: 7px; background: #9ece6a"></span>Boot the app and pass the health check</span>
+<span class="pl" style="color: #8b93b8"><span aria-hidden="true" style="flex: 0 0 7px; height: 7px; background: #9ece6a"></span>qa-1 Next shows the following page</span>
+<span class="pl" style="background: #24283b; color: #c0caf5"><span aria-hidden="true" style="flex: 0 0 7px; height: 7px; background: #7dcfff"></span>qa-2 On the last page, Next is disabled</span>
+<span class="pl"><span aria-hidden="true" style="flex: 0 0 7px; height: 7px; background: #414868"></span>qa-3 The right arrow key turns the page</span>
+<span class="pl"><span aria-hidden="true" style="flex: 0 0 7px; height: 7px; background: #414868"></span>qa-4 At 390 wide, both buttons stay in view</span>
+<span class="pl"><span aria-hidden="true" style="flex: 0 0 7px; height: 7px; background: #414868"></span>Write the result and hand over</span>
+</section>
+
+</div>
+</div>
+</main>
+<dc-import name="StatusLine" hint-size="100%,30px"></dc-import>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1150}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var load = '#9ece6a', click = '#7dcfff', err = '#f7768e';
+    var marks = [[6, load], [14, click], [22, click], [41, load], [48, click], [63, load], [82, load], [85, click], [92, click], [98, click], [99.2, err]];
+    return { ticks: marks.map(function (m) { return { x: m[0] + '%', c: m[1] }; }) };
+  }
+}
+</script>
+</body>
+</html>

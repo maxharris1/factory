@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>QA lane on a cloud runner, on a phone</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;min-height:36px;box-sizing:border-box;padding:7px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.row{display:flex;gap:14px;padding:7px 0}
+.t{flex:0 0 40px;padding-top:3px;font:400 11px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8;text-align:right}
+.say{margin:0;max-width:74ch;font-size:15px;line-height:1.6;color:#c0caf5}
+.stp{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-top:10px;padding:12px 0 4px;border-top:1px solid #2a2e42;font:600 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5;scroll-margin-top:12px}
+.grp{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;width:100%;box-sizing:border-box;min-height:36px;padding:7px 10px;border:0;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.07);color:#a9b1d6;font:500 12px/1.5 'JetBrains Mono',ui-monospace,monospace;text-align:left;cursor:pointer}
+.grp:hover{box-shadow:0 0 0 1px #414868}
+.tl{display:flex;align-items:baseline;gap:10px;padding:4px 10px;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.kv b{font-weight:500;color:#c0caf5}
+.pl{display:flex;gap:9px;align-items:baseline;padding:5px 6px;font-size:13px;line-height:1.4;color:#a9b1d6}
+.tile{min-width:0;padding:8px 10px;background:#1a1b26}
+.big{display:block;font:600 20px/1.2 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.shot{position:relative;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;padding:10px;background:#0e0e14;box-shadow:0 0 0 1px #414868;overflow:hidden}
+.wf{display:block;background:#24283b}
+.cap{margin:6px 0 0;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.qt{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:13px;line-height:1.45}
+.qt th,.qt td{padding:8px 10px;border-top:1px solid #24283b;text-align:left;vertical-align:top}
+.qt thead th{border-top:0;font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.scr::-webkit-scrollbar{width:6px;height:6px}
+.scr::-webkit-scrollbar-track{background:transparent}
+.scr::-webkit-scrollbar-thumb{background:#414868}
+.scr::-webkit-scrollbar-thumb:hover{background:#5a6184}
+.scr::-webkit-scrollbar-button{display:none}
+@supports not selector(::-webkit-scrollbar){.scr{scrollbar-width:thin;scrollbar-color:#414868 transparent}}
+.nosb{scrollbar-width:none}
+.nosb::-webkit-scrollbar{display:none}
+</style>
+</helmet>
+<div style="width: 390px; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="tickets" pulse="{{ false }}" compact="{{ true }}" hint-size="100%,72px"></dc-import>
+<main style="box-sizing: border-box; padding: 12px 12px 16px; display: flex; flex-direction: column; gap: 12px">
+
+<div class="m" style="display: flex; align-items: center; min-height: 32px; font-size: 12px; color: #a9b1d6"><a href="#" style="font-weight: 600">cleffy#412</a>&nbsp;·&nbsp;<a href="#" style="text-decoration: underline">qa 2</a>&nbsp;· lane 1 of 3</div>
+
+<section class="pan" style="padding: 0">
+<div aria-hidden="true" style="height: 12px"><dc-import name="PixelStrip" effect="scan" tint="#a9b1d6" strip-height="12" seed="4" hint-size="100%,12px"></dc-import></div>
+<div style="display: flex; flex-direction: column; gap: 8px; padding: 12px 14px 14px">
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: #8b93b8"><span class="chip" style="color: #a9b1d6; border-color: rgba(169,177,214,.4); background: rgba(169,177,214,.09)">qa</span><span style="font-weight: 600; letter-spacing: .06em; color: #9ece6a">RUNNING</span><span style="margin-left: auto">claude-cloud · 6m 44s</span></div>
+<h1 style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 2px 0 0; font-size: 19px; line-height: 1.3; font-weight: 500">2 of 4 scenarios checked<span class="chip" style="color: #f7768e; border-color: rgba(247,118,142,.5); background: rgba(247,118,142,.09)">1 failed</span></h1>
+<div aria-hidden="true" style="display: flex; gap: 3px; height: 6px"><span style="flex: 1; background: #9ece6a"></span><span style="flex: 1; background: #f7768e"></span><span style="flex: 1; background: #7dcfff"></span><span style="flex: 1; background: #414868"></span></div>
+<a href="#" class="btn" style="display: flex; align-items: center; justify-content: center; min-height: 44px; margin-top: 4px; border-color: #7dcfff; color: #7dcfff">Open cloud session ↗</a>
+</div>
+</section>
+
+<section class="pan" style="padding: 4px 14px 8px">
+<div style="display: flex; gap: 10px; padding: 12px 0"><span class="m" style="flex: 0 0 32px; font-size: 12px; line-height: 1.8; color: #8b93b8">qa-1</span><span style="flex: 1; min-width: 0">Page 2 is shown and the counter reads 2 of 3.<span style="display: block; margin-top: 4px; color: #a9b1d6">Pressed Next on page 1. Page 2 rendered and the counter reads 2 of 3.</span><a href="#" class="m" style="display: flex; align-items: center; min-height: 44px; font-size: 12px; color: #7dcfff; text-decoration: underline">screenshot · 4m ago</a></span><span class="m" style="font-size: 12px; line-height: 1.8; color: #9ece6a">verified</span></div>
+<div style="display: flex; gap: 10px; padding: 12px 0; border-top: 1px solid #24283b"><span class="m" style="flex: 0 0 32px; font-size: 12px; line-height: 1.8; color: #8b93b8">qa-2</span><span style="flex: 1; min-width: 0">Next is disabled on page 3 and the counter still reads 3 of 3.<span style="display: block; margin-top: 4px; color: #c0caf5">Next stayed enabled on page 3. Pressing it showed a blank page and the counter read 4 of 3.</span><span class="shot" style="margin-top: 8px; box-shadow: 0 0 0 1px #f7768e"><span class="wf" style="height: 110px; background: #1a1b26"></span><span style="display: flex; align-items: center; justify-content: space-between; gap: 8px"><span class="wf m" style="padding: 4px 10px; font-size: 11px; color: #c0caf5">Prev</span><span class="m" style="font-size: 12px; font-weight: 600; color: #c0caf5">4 of 3</span><span class="wf m" style="padding: 4px 10px; background: #414868; font-size: 11px; color: #c0caf5">Next</span></span></span><span class="m" style="display: block; margin-top: 6px; font-size: 11px; color: #8b93b8">40s ago</span></span><span class="m" style="font-size: 12px; line-height: 1.8; font-weight: 600; color: #f7768e">failed</span></div>
+<div style="display: flex; gap: 10px; padding: 12px 0; border-top: 1px solid #24283b"><span class="m" style="flex: 0 0 32px; font-size: 12px; line-height: 1.8; color: #8b93b8">qa-3</span><span style="flex: 1; min-width: 0">The right arrow key does what Next does.<span class="m" style="display: block; margin-top: 4px; font-size: 11px; color: #8b93b8">started 40s ago</span></span><span class="m" style="font-size: 12px; line-height: 1.8; color: #7dcfff">checking</span></div>
+<div style="display: flex; gap: 10px; padding: 12px 0; border-top: 1px solid #24283b"><span class="m" style="flex: 0 0 32px; font-size: 12px; line-height: 1.8; color: #8b93b8">qa-4</span><span style="flex: 1; min-width: 0">Both buttons are visible and at least 44 px tall.</span><span class="m" style="font-size: 12px; line-height: 1.8; color: #8b93b8">waiting</span></div>
+</section>
+
+</main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":1000}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

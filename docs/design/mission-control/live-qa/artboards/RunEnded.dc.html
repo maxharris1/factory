@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ticket with an ended run: replay with its outcome</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;min-height:36px;box-sizing:border-box;padding:7px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.row{display:flex;gap:14px;padding:7px 0}
+.t{flex:0 0 40px;padding-top:3px;font:400 11px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8;text-align:right}
+.say{margin:0;max-width:74ch;font-size:15px;line-height:1.6;color:#c0caf5}
+.stp{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-top:10px;padding:12px 0 4px;border-top:1px solid #2a2e42;font:600 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5;scroll-margin-top:12px}
+.grp{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;width:100%;box-sizing:border-box;min-height:36px;padding:7px 10px;border:0;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.07);color:#a9b1d6;font:500 12px/1.5 'JetBrains Mono',ui-monospace,monospace;text-align:left;cursor:pointer}
+.grp:hover{box-shadow:0 0 0 1px #414868}
+.tl{display:flex;align-items:baseline;gap:10px;padding:4px 10px;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.kv b{font-weight:500;color:#c0caf5}
+.pl{display:flex;gap:9px;align-items:baseline;padding:5px 6px;font-size:13px;line-height:1.4;color:#a9b1d6}
+.tile{min-width:0;padding:8px 10px;background:#1a1b26}
+.big{display:block;font:600 20px/1.2 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.shot{position:relative;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;padding:10px;background:#0e0e14;box-shadow:0 0 0 1px #414868;overflow:hidden}
+.wf{display:block;background:#24283b}
+.cap{margin:6px 0 0;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.qt{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:13px;line-height:1.45}
+.qt th,.qt td{padding:8px 10px;border-top:1px solid #24283b;text-align:left;vertical-align:top}
+.qt thead th{border-top:0;font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.scr::-webkit-scrollbar{width:6px;height:6px}
+.scr::-webkit-scrollbar-track{background:transparent}
+.scr::-webkit-scrollbar-thumb{background:#414868}
+.scr::-webkit-scrollbar-thumb:hover{background:#5a6184}
+.scr::-webkit-scrollbar-button{display:none}
+@supports not selector(::-webkit-scrollbar){.scr{scrollbar-width:thin;scrollbar-color:#414868 transparent}}
+</style>
+</helmet>
+<div style="height: 100vh; min-height: 720px; box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="tickets" pulse="{{ false }}" hint-size="100%,72px"></dc-import>
+<dc-import name="TicketBand" ticket="factory" current="review 1" hint-size="100%,116px"></dc-import>
+<main style="flex: 1 1 0; min-height: 0; box-sizing: border-box; width: 100%; max-width: 1320px; margin: 0 auto; padding: 14px 24px; display: flex; gap: 16px">
+
+<section class="pan" style="flex: 1 1 0; min-height: 0; padding: 0; display: flex; flex-direction: column">
+<div aria-hidden="true" style="flex: none; height: 14px"><dc-import name="PixelStrip" effect="static" tint="#7aa2f7" strip-height="14" seed="2" hint-size="100%,14px"></dc-import></div>
+<div style="flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; padding: 12px 22px 12px; border-bottom: 1px solid #2a2e42">
+<div style="flex: 999 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 4px">
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: #8b93b8"><span class="chip" style="color: #7aa2f7; border-color: rgba(122,162,247,.4); background: rgba(122,162,247,.09)">codex</span><span style="color: #c0caf5">review · round 1</span><span style="font-weight: 600; letter-spacing: .06em">REPLAY</span><span>gpt-5.4 · high · box</span></div>
+<h1 style="margin: 0; font-size: 22px; line-height: 1.3; font-weight: 500"><span style="color: #ff9e64">Changes requested</span>, 2 blocking findings</h1>
+</div>
+<div class="m" style="flex: 0 1 250px; min-width: 0; display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #8b93b8">
+<div style="display: flex; justify-content: space-between; gap: 10px"><span>ran <b style="color: #c0caf5">11m 04s</b> of 30m</span><span>ended <b style="color: #c0caf5">9:12 PM</b></span></div>
+<span aria-hidden="true" style="display: block; height: 4px; background: #414868"><span style="display: block; width: 37%; height: 4px; background: #a9b1d6"></span></span>
+</div>
+</div>
+
+<div class="scr" style="flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column-reverse; padding: 0 22px">
+<div style="padding: 10px 0 16px">
+<p class="say" style="padding: 6px 0">Reviewing PR #2129 against the four acceptance criteria on issue #2045. I&#39;ll start with the pool module and its tests.</p>
+<button type="button" class="grp" style="margin-top: 4px"><b style="color: #c0caf5">14 actions</b><span>Read 9 · command 5</span><span style="margin-left: auto">2m 40s</span><span style="color: #8b93b8">show</span></button>
+<p class="say" style="padding: 14px 0 6px">ac-1 and ac-2 hold: each lane maps to one account and the mapping survives a restart. ac-3 does not hold. The cap check and the claim are two separate writes, so two lanes can both pass the check.</p>
+<button type="button" class="grp" style="margin-top: 4px"><b style="color: #c0caf5">8 actions</b><span>Read 5 · command 3</span><span style="margin-left: auto">3m 12s</span><span style="color: #8b93b8">show</span></button>
+<p class="say" style="padding: 14px 0 6px">Confirmed by running two claims in one process: a third lane opened on an account capped at 2. No test covers concurrent claims, which is why CI stayed green.</p>
+<button type="button" class="grp" style="margin-top: 4px"><b style="color: #c0caf5">8 actions</b><span>Read 4 · command 4</span><span style="margin-left: auto">3m 00s</span><span style="color: #8b93b8">show</span></button>
+<p class="say" style="padding: 14px 0 6px">Verdict: changes requested, with two blocking findings. Posting it to the pull request now.</p>
+
+<div style="margin-top: 14px; padding: 14px 16px; background: #1a1b26; box-shadow: inset 0 0 0 1px #414868">
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font-size: 12px; color: #8b93b8"><b style="font-size: 13px; color: #c0caf5">How this run ended</b><a href="https://github.com/maxharris1/factory/pull/2129" style="margin-left: auto; color: #7dcfff">verdict on the PR ↗</a></div>
+<div style="display: flex; gap: 12px; margin-top: 8px; padding: 8px 0; border-top: 1px solid #24283b"><b class="m" style="flex: 0 0 34px; font-size: 12px; line-height: 1.8; color: #ff9e64">f-1</b><span>The pool can hand out an account that is already at its lane cap, because the cap check and the claim are separate writes.</span></div>
+<div style="display: flex; gap: 12px; padding: 8px 0; border-top: 1px solid #24283b"><b class="m" style="flex: 0 0 34px; font-size: 12px; line-height: 1.8; color: #ff9e64">f-2</b><span>No test covers two lanes claiming at the same moment.</span></div>
+</div>
+</div>
+</div>
+
+<div style="flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 22px 12px; background: #13141c; border-top: 1px solid #2a2e42">
+<span style="flex: 999 1 240px; min-width: 0; color: #a9b1d6"><b style="color: #c0caf5">Next:</b> fix round 2, which Claude is working on now.</span>
+<button type="button" class="btn">Comment on the PR…</button>
+<a href="Main.dc.html" class="btn" style="border-color: #9ece6a; color: #9ece6a">Open fix 2 · live</a>
+</div>
+</section>
+
+<div class="scr" style="flex: 0 0 320px; min-width: 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding: 1px">
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #a9b1d6"></span>This run</span><span class="sub">final</span></h2>
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px">
+<div class="tile"><span class="big">$0.31</span><span class="m" style="font-size: 12px; color: #8b93b8">cost</span></div>
+<div class="tile"><span class="big">96k</span><span class="m" style="font-size: 12px; color: #8b93b8">tokens in · 71% cached</span></div>
+</div>
+<div style="margin-top: 8px">
+<div class="kv"><span>tool calls</span><b>30</b></div>
+<div class="kv"><span>files touched</span><b>0</b></div>
+<div class="kv"><span>exit</span><b>ok</b></div>
+</div>
+<details class="m" style="padding-top: 8px; border-top: 1px solid #24283b; font-size: 12px; color: #8b93b8"><summary style="cursor: pointer">run facts</summary><span style="display: block; padding-top: 6px; line-height: 1.7">6.2k tokens out · 12 commands<br>job 90a1b2c3 · cli 0.48.1<br>factory 6450e95 · 7 skill paths</span></details>
+</section>
+<p class="m" style="margin: 0; padding: 0 4px; font-size: 12px; color: #8b93b8">This run published no plan and ran no tests, so those cards are not shown.</p>
+</div>
+
+</main>
+<dc-import name="StatusLine" hint-size="100%,30px"></dc-import>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>
