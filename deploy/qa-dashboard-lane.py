@@ -237,6 +237,41 @@ DRAWER_FRAME = base64.b64decode(
     "g4eTk5ubm7q6srLZ2eD/////xABMAAEBAAAAAAAAAAAAAAAAAAAABwEBAQAAAAAAAAAAAAAAAAAAAgQQAQAAAAAAAAAAAAAA"
     "AAAAAAARAQAAAAAAAAAAAAAAAAAAAAD/wAARCAAKABADASIAAhEAAxEA/9oADAMBAAIRAxEAPwCQgKBf/9k="
 )
+HELD_TICKET = "7"
+HELD_QA_RUN = "7777777777777777" * 2
+HELD_QA_JOB_COMMENT = "9000000077"
+HELD_APPROVE_COMMENT = "9000000070"
+HELD_HEAD = "7a" * 20
+HELD_BASE = "7b" * 20
+HELD_LANES = {"head": "7777aaaa7777bbbb" * 2, "base-check": "7777cccc7777dddd" * 2}
+HELD_AGENT_URL = "https://cursor.com/agents?id=bc-qa-held-base"
+HELD_SCENARIOS = tuple(
+    {"id": f"qa-{n}", "criterion": f"ac-{n}", "steps": f"Open the run view and check criterion {n}.",
+     "passes": f"Criterion {n} reads as the brief says."}
+    for n in range(1, 5)
+)
+HELD_REPORT = {"scenarios": [
+    {"id": "s-1", "result": "verified"},
+    {"id": "s-2", "result": "failed", "repeats": 2,
+     "observed": "The sign-off bar stayed disabled after the run loaded.",
+     "findings": [{"tag": "[blocking]", "steps": "Open the run view, then click Merge OK.",
+                   "expected": "The button posts the OK.", "observed": "The button stays disabled."}]},
+    {"id": "s-3", "result": "verified"},
+    {"id": "s-4", "result": "needs-human", "observed": "The chart colours need a person to judge contrast."},
+]}
+HELD_BASE_REPORT = {"scenarios": [{"id": "s-2", "result": "verified"}]}
+HELD_MISSING = "qa-4/recycled.png"
+HELD_LANE_TRANSCRIPT = tuple(
+    (offset, record) for offset, record in enumerate((
+        {"kind": "assistant", "text": "Running the held ticket's QA scenarios."},
+        *(record for n in range(1, 5) for record in (
+            {"kind": "scenario", "id": f"qa-{n}", "phase": "start"},
+            {"kind": "browser", "frame_id": f"00000{n}", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/held-{n}",
+             "action": "navigate", "key_moment": True},
+            {"kind": "scenario", "id": f"qa-{n}", "phase": "end"},
+        )),
+    ))
+)
 DRAWER_BURST = 40
 DRAWER_HEARTBEAT_SECONDS = 15.0
 DRAWER_PLAN = (("Read the drawer", "done"), ("Render tool cards", "in_progress"), ("Write the tests", "pending"))
@@ -491,9 +526,92 @@ def seed_drawer_qa_lanes(connection: sqlite3.Connection, run: Path, replay: Path
         insert_telemetry(connection, lane_id, runner, now, directory, finished_at=finished_at)
 
 
+def write_held_evidence(root: Path) -> Path:
+    folder = root / REPO / HELD_TICKET / HELD_QA_RUN
+    lane = folder / "lane-1"
+    written = []
+    for n, scenario in enumerate(HELD_SCENARIOS):
+        sid = scenario["id"]
+        (lane / sid).mkdir(parents=True)
+        files = {"after-screenshot.png": png((40 * n, 120, 200)),
+                 "pass-test-output.txt": f"{scenario['passes']}\n".encode()}
+        if sid == "qa-2":
+            files |= {"video.webm": b"\x1aE\xdf\xa3held-qa-2", "trace.zip": b"PK\x05\x06" + bytes(18)}
+        for name, data in files.items():
+            (lane / sid / name).write_bytes(data)
+            written.append({"path": f"{sid}/{name}", "size": len(data)})
+    (lane / "result.json").write_text(json.dumps(HELD_REPORT))
+    (lane / "manifest.json").write_text(json.dumps({"files": [*written, {"path": HELD_MISSING, "size": 2048}]}))
+    return folder
+
+
+def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
+    states = ("intake", "building", "review", "ship", "awaiting-ok")
+    at = walked(states, now)
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, 'github', ?)",
+            (REPO, HELD_TICKET, at["intake"]),
+        )
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, gate_count, stuck, workflow_state, review_round) "
+            "VALUES (?, ?, 0, 0, 'awaiting-ok', 1)",
+            (REPO, HELD_TICKET),
+        )
+        connection.executemany(
+            "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+            "VALUES (?, ?, ?, ?, ?, 'poller')",
+            [(REPO, HELD_TICKET, before, after, at[after]) for before, after in zip((None, *states), states)],
+        )
+        connection.execute(
+            "INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES (?, ?, '#7', '7')",
+            (REPO, HELD_TICKET),
+        )
+        connection.execute(
+            "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at) "
+            "VALUES (?, ?, ?, ?, 'visual-qa-review', ?, ?)",
+            (REPO, HELD_TICKET, HELD_HEAD, AUTH_LOGIN, HELD_APPROVE_COMMENT, at["awaiting-ok"]),
+        )
+    queue.enqueue(JobRequest(
+        repo=REPO, ticket_id=HELD_TICKET, action="qa", recipient="qa", source_comment_id="qa-7-qa",
+        timeout_seconds=600, detail=json.dumps({
+            "pr_number": 7, "base_commit": HELD_BASE, "live": list(HELD_SCENARIOS), "new": ["qa-3"],
+            "not_live": [{"criterion": "ac-5", "reason": "Needs a real GitHub merge, which the lane cannot do."}],
+        }),
+    ), dedupe_key="qa-lane-7-qa")
+    job = queue.claim("qa")
+    queue.finish(job.id, owner="qa", handoff_comment_id=HELD_QA_JOB_COMMENT)
+    started, finished = at["ship"] + 5, at["awaiting-ok"] - 5
+    scenarios = json.dumps([scenario["id"] for scenario in HELD_SCENARIOS])
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
+            "comment_id, started_at, finished_at, evidence_dir) "
+            "VALUES (?, ?, ?, ?, 1, 'full', 'local-docker', 'primary', ?, 'reported', 'FAIL', ?, ?, ?, ?)",
+            (HELD_QA_RUN, REPO, HELD_TICKET, HELD_HEAD, job.id, HELD_QA_JOB_COMMENT, started, finished,
+             str(write_held_evidence(evidence_root(run)))),
+        )
+        connection.executemany(
+            "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
+            "runner, agent_url, state, attempt, result, started_at, finished_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reported', 1, ?, ?, ?)",
+            [
+                (HELD_LANES["head"], HELD_QA_RUN, job.id, 0, "head", 1, scenarios, HELD_HEAD, HELD_BASE,
+                 "local-docker", None, json.dumps(HELD_REPORT), started + 5, finished - 5),
+                (HELD_LANES["base-check"], HELD_QA_RUN, job.id, 1, "base-check", 2, json.dumps(["qa-2"]), HELD_BASE,
+                 HELD_BASE, "cursor-cloud", HELD_AGENT_URL, json.dumps(HELD_BASE_REPORT), started + 5, finished - 5),
+            ],
+        )
+        directory = run / "replay" / HELD_LANES["head"]
+        _write_lane_stream(directory, started + 5, HELD_LANE_TRANSCRIPT)
+        insert_telemetry(connection, HELD_LANES["head"], "local-docker", now, directory, finished_at=finished - 5,
+                         has_browser=True)
+    return HELD_QA_RUN
+
+
 def insert_telemetry(
     connection: sqlite3.Connection, job: str, recipient: str, now: float, directory: Path | None,
-    finished_at: float | None = None, attention: dict | None = None,
+    finished_at: float | None = None, attention: dict | None = None, has_browser: bool = False,
 ) -> None:
     row = {
         "job_id": job, "bot": f"{recipient}-bot", "harness": recipient, "repo": REPO,
@@ -502,6 +620,7 @@ def insert_telemetry(
         "tokens_cached": 0, "tokens_out": 0, "steps": "[]",
         "replay_dir": None if directory is None else str(directory), "finished_at": finished_at,
         "attention": None if attention is None else json.dumps(attention),
+        "has_browser": 1 if has_browser else None,
     }
     connection.execute(
         f"INSERT INTO job_telemetry ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
@@ -746,7 +865,9 @@ class SessionDrawer(SignInLane):
 
     def __init__(self, http, run: Path, now: float):
         self.run = run = run.resolve()
-        self.jobs = seed_drawer_jobs(seed(run, now), run, now)
+        queue = seed(run, now)
+        self.jobs = seed_drawer_jobs(queue, run, now)
+        self.qa_run = seed_held_qa(queue, run, now)
         super().__init__(auth_server(http, run))
         self.stopped = threading.Event()
         heartbeat(run)
@@ -767,6 +888,7 @@ class SessionDrawer(SignInLane):
             "<p>This browser now sees the sign-in lane. "
             f'<a href="/">Open the Floor</a> or <a href="{DRAWER_PREFIX}/leave">leave</a>.</p>'
             f'<p id="drawer-jobs">{escape(jobs)}</p>'
+            f'<p id="drawer-qa-run">{self.qa_run}</p>'
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/deliver"><button>Deliver steer</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/reject"><button>Reject steer</button></form>'
@@ -1173,6 +1295,7 @@ def main() -> int:
     print(f"session drawer: http://127.0.0.1:{actual_port}{DRAWER_PREFIX}/", flush=True)
     print(f"inbox acts: http://127.0.0.1:{actual_port}{INBOX_ACTS_PREFIX}/", flush=True)
     print(" ".join(f"{name}: {job}" for name, job in drawer.jobs.items()), flush=True)
+    print(f"session drawer qa run: {drawer.qa_run}", flush=True)
     print(f"ticket qa: http://127.0.0.1:{actual_port}{TICKET_QA_PREFIX}/ticket.html", flush=True)
     print(f"ready: http://127.0.0.1:{actual_port}/", flush=True)
     server.serve_forever()

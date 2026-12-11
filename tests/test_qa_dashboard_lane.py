@@ -888,3 +888,50 @@ def test_delivered_pause_and_resume_flip_the_jobs_paused_attention(tmp_path: Pat
     _queue(lane, run, jobs["none"], "pause")
     assert lane.settle_steer(run, "rejected") == "rejected seq 2"
     assert _paused(run, jobs["none"]) is False
+
+
+def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -> None:
+    from lib.qa_run_detail import read_qa_run_detail
+
+    lane = _load_lane()
+    process = boot(tmp_path, free_port())
+    try:
+        printed: list[str] = []
+        origin = ready_url(process, before=printed).rstrip("/")
+        browser = _signed_in_drawer(origin, lane)
+        page = browser.call(f"{lane.DRAWER_PREFIX}/")[1].decode()
+        run_id = re.search(r'<p id="drawer-qa-run">([0-9a-f]{32})</p>', page).group(1)
+        assert f"session drawer qa run: {run_id}" in printed
+        status, detail = browser.json(f"/api/qa/runs/{run_id}")
+        records = browser.json("/tickets.json")[1]["tickets"]
+        rows = browser.json("/status.json")[1]["tickets"]
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    assert status == 200, detail
+    assert detail["verdict"] == "FAIL"
+    assert [scenario["result"] for scenario in detail["scenarios"]] == ["verified", "failed", "verified", "needs-human"]
+    assert len(detail["lanes"]) == 2
+    assert records["maxharris1/factory#7"]["state"] == "awaiting-ok"
+    (held,) = (row for row in rows if row["record"] == "maxharris1/factory#7")
+    assert held["wait"]["why"] == "visual-qa-review"
+    assert {"ok", "request-changes", "rerun-qa"} <= set(held["actions"])
+
+    run = tmp_path / "lane" / "run" / "session-drawer"
+    with sqlite3.connect(run / "orch.db") as connection:
+        read = read_qa_run_detail(connection, run_id, evidence_root=lane.evidence_root(run))
+    assert read["pr_number"] == 7
+    assert [entry["criterion"] for entry in read["not_live"]] == ["ac-5"]
+    files = [entry for scenario in read["scenarios"] for entry in scenario["files"]]
+    assert [entry["path"] for entry in files if entry["exists"] is False] == [lane.HELD_MISSING]
+    by_id = {scenario["id"]: scenario for scenario in read["scenarios"]}
+    failed = by_id["qa-2"]
+    assert (failed["base_result"], failed["base_kind"], failed["repeats"]) == ("verified", "base-check", 2)
+    assert [finding["tag"] for finding in failed["findings"]] == ["[blocking]"]
+    assert all(failed["findings"][0][key] for key in ("steps", "expected", "observed")) and failed["observed"]
+    assert {entry["path"] for entry in failed["files"]} >= {"qa-2/video.webm", "qa-2/trace.zip"}
+    assert by_id["qa-3"]["is_new"] is True
+    assert by_id["qa-4"]["observed"]
+    head, base = read["lanes"]
+    assert (head["kind"], head["has_stream"], head["has_browser"]) == ("head", True, True)
+    assert (base["kind"], base["has_stream"]) == ("base-check", False) and base["agent_url"]
