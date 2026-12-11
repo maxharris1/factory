@@ -1299,12 +1299,14 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
         live_lane = fixture.DRAWER_QA_LANES["live"]
         done_lane = fixture.DRAWER_QA_LANES["done"]
         cloud_lane = fixture.DRAWER_QA_LANES["cloud"]
-        assert set(qa_lanes) == {live_lane, done_lane, cloud_lane}
+        held_head, held_base = fixture.HELD_LANES["head"], fixture.HELD_LANES["base-check"]
         assert {lane: (row["lane_no"], row["runner"], row["state"], row["has_stream"], row["agent_url"])
                 for lane, row in qa_lanes.items()} == {
             live_lane: (2, "local-docker", "running", True, None),
             done_lane: (1, "cursor-cloud", "reported", True, "https://cursor.com/agents?id=bc-qa-drawer-done"),
             cloud_lane: (3, "claude-cloud", "running", False, "https://claude.ai/code/session_qa-drawer-cloud"),
+            held_head: (1, "local-docker", "reported", True, None),
+            held_base: (2, "cursor-cloud", "reported", False, fixture.HELD_AGENT_URL),
         }
 
         connection, response = browser.request("GET", "/")
