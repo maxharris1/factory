@@ -17,7 +17,7 @@ import pytest
 from lib.brief import BriefError, render_qa_brief
 from lib.brief.qa import WORKTREE, LaneFacts, Scenario, pack_ids
 from lib.factory_md import QaLane
-from lib.qa_storage import DownloadLink
+from lib.qa_storage import CheckpointLinks, DownloadLink
 from tests.regenerate_brief_snapshots import (
     BASE_COMMIT,
     HEAD,
@@ -27,6 +27,7 @@ from tests.regenerate_brief_snapshots import (
     UPLOADS,
     download_link,
     render_qa_snapshot,
+    upload_link,
 )
 
 HEADINGS = [
@@ -614,3 +615,56 @@ def test_every_bad_fact_case_differs_from_a_valid_lane_in_one_fact() -> None:
 def test_bad_fact_is_refused(case: str) -> None:
     with pytest.raises(BriefError):
         render_qa_brief(BAD_FACTS[case], "claude-cloud")
+
+
+def _with_checkpoints(facts: LaneFacts = QA_FACTS) -> LaneFacts:
+    checkpoints = tuple(
+        CheckpointLinks(s.id, image=upload_link(f"live/{s.id}.png"), note=upload_link(f"live/{s.id}.json"))
+        for s in facts.scenarios
+    )
+    return replace(facts, links=replace(facts.links, checkpoints=checkpoints))
+
+
+def test_cloud_lane_uploads_one_screenshot_and_one_note_per_scenario() -> None:
+    facts = _with_checkpoints()
+    evidence = sections(render_qa_brief(facts, "claude-cloud"))["Evidence"]
+    commands = [line for line in evidence.splitlines() if line.startswith("curl ")]
+    assert len(commands) == 2 * len(facts.scenarios)
+    for checkpoint in facts.links.checkpoints:
+        sid = checkpoint.scenario_id
+        image = f"/tmp/swarm-42/worker-1/{sid}/after-screenshot.png"
+        note = f"/tmp/swarm-42/checkpoint-1-{sid}.json"
+        assert f"{_join(_form_post(checkpoint.image, image))} || true" in commands
+        assert f"{_join(_form_post(checkpoint.note, note))} || true" in commands
+    assert all(line.endswith(" || true") for line in commands)
+    assert '{"scenario": "<id>", "result": "verified|failed|inconclusive|needs-human"' in evidence
+    assert "at most 400 characters" in evidence
+    assert "never retry" in evidence and "never changes the scenario's result" in evidence
+
+
+def _join(words: list[str]) -> str:
+    return " ".join(w if w in ("|", "||") else shlex.quote(w) for w in words)
+
+
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_lane_without_checkpoint_links_keeps_its_brief(case: str) -> None:
+    facts = QA_CASES[case]
+    assert facts.links.checkpoints == ()
+    assert "checkpoint-" not in render_qa_brief(facts, "claude-cloud")
+
+
+def test_http_checkpoint_link_is_refused() -> None:
+    facts = _with_checkpoints()
+    first = facts.links.checkpoints[0]
+    for bad in (replace(first, image=replace(first.image, url="http://uploads.example.com/a")),
+                replace(first, note=replace(first.note, url="http://uploads.example.com/a"))):
+        with pytest.raises(BriefError, match="https://"):
+            render_qa_brief(replace(facts, links=replace(facts.links, checkpoints=(bad, *facts.links.checkpoints[1:]))),
+                            "claude-cloud")
+
+
+def test_checkpoint_links_must_match_the_lane_scenarios() -> None:
+    facts = _with_checkpoints()
+    with pytest.raises(BriefError):
+        render_qa_brief(replace(facts, links=replace(facts.links, checkpoints=facts.links.checkpoints[:1])),
+                        "claude-cloud")
