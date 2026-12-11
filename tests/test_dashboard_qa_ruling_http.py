@@ -1,15 +1,16 @@
 import contextlib
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
 
-from lib import settings_apply
+from lib import dashboard_direct, settings_apply
 from lib.dispatch import qa as dispatch_qa
 from tests.test_dashboard_http import (  # noqa: F401
     MAX_TOKEN, NOT_FOUND, QA_DETAIL_RUN, Client, _forge, _qa_detail_get, actions_site, change,
-    fake_github, qa_detail, serve_actions, server_module, site, spool,
+    fake_github, get, qa_detail, serve_actions, server_module, site, spool,
 )
 
 RULING = {"ruling": "wrong", "reason": "line one\nline two"}
@@ -104,6 +105,12 @@ def test_a_ruling_is_404_without_a_spool_or_outside_direct_mode(qa_detail, serve
     assert _spooled(spool) == []
 
 
+def test_a_ruling_is_404_where_the_qa_detail_route_is_not_served(get) -> None:
+    path = f"/api/qa/runs/{QA_DETAIL_RUN}"
+    assert get(path)[0] == 404
+    assert get(f"{path}/ruling", "POST")[::2] == (404, NOT_FOUND)
+
+
 def test_an_unknown_or_unreported_run_is_refused_and_writes_nothing(qa_detail, spool: Path) -> None:
     client = qa_detail.start(spool=spool)
     assert _rule(client, "f" * 32) == (404, {"error": "not-found"})
@@ -146,3 +153,37 @@ def test_a_ruling_applied_after_a_refresh_shows_without_waiting_for_the_ttl(qa_d
     detail = _detail(client)
     assert (detail["ruling"], detail["ruled_by"]) == ("wrong", "maxharris1")
     assert detail == qa_detail.expected(qa_detail.evidence)
+
+
+def test_a_read_that_began_before_a_ruling_does_not_refill_the_cache(qa_detail, spool: Path,
+                                                                    monkeypatch) -> None:
+    first = qa_detail.start(spool=spool)
+    second = Client(first.port)
+    second.cookies, second.csrf = dict(first.cookies), first.csrf
+    returning, release = threading.Event(), threading.Event()
+    real_read = dashboard_direct.QaRunDetails._read
+    held = []
+
+    def read(self, connection, run_id):
+        detail = real_read(self, connection, run_id)
+        if not held:
+            held.append(run_id)
+            returning.set()
+            assert release.wait(10)
+        return detail
+
+    monkeypatch.setattr(dashboard_direct.QaRunDetails, "_read", read)
+    older = threading.Thread(target=_detail, args=(first,))
+    older.start()
+    try:
+        assert returning.wait(10)
+        assert _rule(second) == (202, {"queued": True})
+        assert len(_spooled(spool)) == 1
+    finally:
+        release.set()
+        older.join(10)
+    assert not older.is_alive()
+
+    read_count = qa_detail.calls["read_qa_run_detail"]
+    _detail(second)
+    assert qa_detail.calls["read_qa_run_detail"] == read_count + 1

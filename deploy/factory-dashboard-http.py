@@ -3907,7 +3907,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         assert isinstance(self.server, SnapshotServer)
         actions = self.server.actions
         path = urlsplit(self.path).path
-        if actions is None and STEER_PATH.fullmatch(path):
+        if actions is None and (STEER_PATH.fullmatch(path) or QA_RULING_PATH.fullmatch(path)):
             self._json(404, {"error": "not-found"})
             return
         if actions is None:
