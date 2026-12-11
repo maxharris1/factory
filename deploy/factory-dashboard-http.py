@@ -88,6 +88,15 @@ serve a job's retained browser JPEG frames (up to 2 MiB, Cache-Control:
 private, max-age=86400) under the same approver gate and replay-root
 confinement. No session answers 401. An unlisted client or a non-approver
 gets 403. Every other case answers 404.
+GET /api/qa/runs/<run_id>, in direct mode with GitHub actions on, answers
+the signed-in approver (session and X-Factory-CSRF) with one QA run's detail
+as JSON: lib/qa_run_detail.py's read_qa_run_detail over orch.db opened
+read-only, with DASHBOARD_QA_EVIDENCE_DIR, when set, as its evidence root. The gate runs
+before the database is opened: an unlisted client is 403 forbidden-client, no
+session 401 no-session, a bad CSRF 403 csrf, a non-approver 403 not-approver.
+Then a run id outside [0-9a-f]{32} is 400 bad-run-id, an unknown run 404
+not-found, and a database that cannot be read 503 unavailable. Outside
+direct mode the route is 404 not-found.
 Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
 outside the standard library is imported unless DASHBOARD_STEER_SPOOL is set.
 
@@ -277,6 +286,7 @@ import secrets
 import select
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -862,6 +872,8 @@ BROWSER_FRAME_HEADERS = {**SECURITY_HEADERS, "Cache-Control": "private, max-age=
 FRAME_ID = re.compile(r"[0-9]{1,8}")
 JOB_BROWSER_FRAME = re.compile(r"/api/jobs/([^/]+)/browser/frames/([^/]+)\.jpg")
 STEER_PATH = re.compile(r"/api/jobs/([^/]+)/steer")
+QA_RUN_DETAIL_PATH = re.compile(r"/api/qa/runs/([^/]+)")
+QA_RUN_DETAIL_ID = re.compile(r"[0-9a-f]{32}")
 
 
 class _Tail:
@@ -1190,11 +1202,15 @@ class DirectSource:
     ):
         checkout = checkout or DirectCheckout(config.factory)
         try:
-            from lib import dashboard_direct
+            from lib import dashboard, dashboard_direct, qa_run_detail
         except Exception as exc:
             raise ConfigError(
                 f"DASHBOARD_FACTORY_DIR's lib does not import: {type(exc).__name__}: {exc}"
             ) from None
+        self._dashboard = dashboard
+        self._qa_run_detail = qa_run_detail
+        self._db = config.db
+        self._qa_evidence = config.qa_evidence
         self._unavailable = dashboard_direct.SnapshotUnavailable
         self._snapshot = dashboard_direct.DirectSnapshot(
             config.db, ttl=config.ttl, script_health=checkout.script_health,
@@ -1209,6 +1225,15 @@ class DirectSource:
 
     def replay_metadata(self, job_id: str) -> tuple[str, int | float | None] | None:
         return self._snapshot.replay_metadata(job_id)
+
+    def qa_run_detail(self, run_id: str) -> dict | None:
+        try:
+            with contextlib.closing(self._dashboard.open_readonly(self._db)) as connection:
+                return self._qa_run_detail.read_qa_run_detail(
+                    connection, run_id, evidence_root=self._qa_evidence
+                )
+        except (self._dashboard.DashboardError, sqlite3.Error):
+            raise ApiError(503, "unavailable") from None
 
     def warm(self) -> None:
         self._snapshot.warm()
@@ -3929,10 +3954,14 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         replay_source = self.server._replay_source
         stream = JOB_STREAM.fullmatch(path) if replay_source else None
         frame = JOB_BROWSER_FRAME.fullmatch(path) if replay_source and stream is None else None
+        source = self.server.source
+        qa_run = QA_RUN_DETAIL_PATH.fullmatch(path) if isinstance(source, DirectSource) else None
         if stream is not None:
             self._job_stream(actions, client_ip, stream[1])
         elif frame is not None:
             self._job_browser_frame(actions, client_ip, frame[1], frame[2], body=True)
+        elif qa_run is not None:
+            self._qa_run(actions, source, client_ip, qa_run[1])
         elif not actions.allows(client_ip):
             self._json(404, {"error": "not-found"})
         elif path == "/api/session":
@@ -3966,6 +3995,22 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             self._json(exc.status, exc.body, body=body)
             return False
         return True
+
+    def _qa_run(self, actions: Actions, source: DirectSource, client_ip: str, run_id: str) -> None:
+        if not actions.allows(client_ip):
+            self._json(403, {"error": "forbidden-client"})
+            return
+        try:
+            require_approver(actions, self._session(actions))
+            if QA_RUN_DETAIL_ID.fullmatch(run_id) is None:
+                raise ApiError(400, "bad-run-id")
+            detail = source.qa_run_detail(run_id)
+            if detail is None:
+                raise ApiError(404, "not-found")
+        except ApiError as exc:
+            self._json(exc.status, exc.body)
+            return
+        self._json(200, detail)
 
     def _job_stream(self, actions: Actions, client_ip: str, job_id: str) -> None:
         if not self._require_replay_approver(actions, client_ip):
