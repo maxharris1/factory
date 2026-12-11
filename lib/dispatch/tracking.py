@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import replace
 
-from lib import verify_upkeep
+from lib import merged_sources, verify_upkeep
 from lib.dispatch.constants import (
     _NOT_FINISHED,
     HANDED_OFF_EXTERNALLY,
@@ -21,7 +21,7 @@ from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PollSource, TicketRef, TrackedTicket
 from lib.handoff import HandoffError, parse_comment
 from lib.pr_title import SOURCES_TABLE, TITLE_LIMIT, prefixed
-from lib.queue import QA_RECIPIENT
+from lib.queue import QA_RECIPIENT, _has_table
 
 
 def _staggered_first_read(now: float, key: tuple[str, str]) -> float:
@@ -69,6 +69,7 @@ class TrackingMixin:
                         "merged before tracking" if ticket.merged else "closed before tracking",
                     )
                     if ticket.merged:
+                        self._record_merged_source(connection, ref.repo, ref.ticket_id, ticket)
                         self._capture_upkeep(connection, ticket, ticket.current_head, merged=True)
                 continue
             self._discover((ticket,), tracker=ref.tracker)
@@ -238,11 +239,44 @@ class TrackingMixin:
         self._cancel_queued_on_merge(connection, key, reason, keep_qa_head)
         newly_merged = prior is None or prior["workflow_state"] != "merged"
         if newly_merged:
+            self._record_merged_source(connection, repo, ticket_id, ticket)
             self.merged_this_poll.add(repo.lower())
             self._log_plan_calibration(
                 connection, repo, ticket_id, merged_head, changed_lines, "merged"
             )
         return newly_merged
+
+    def _record_merged_source(
+        self,
+        connection: sqlite3.Connection,
+        repo: str,
+        ticket_id: str,
+        ticket: TrackedTicket | None,
+    ) -> None:
+        """Queue the merged ticket's source issue for the feeder to close.
+
+        The source is the ticket's, else the one _title_pull recorded, else
+        the feeder row's issue.
+        """
+        from lib.feeder.store import FEEDER_TABLE
+
+        key = (repo.lower(), ticket_id)
+        source = ticket.source_issue if ticket is not None else None
+        pr_number = ticket.pr_number if ticket is not None else None
+        if source is None:
+            row = connection.execute(
+                f"SELECT source, pr_number FROM {SOURCES_TABLE} WHERE repo = ? AND ticket_id = ?",
+                key,
+            ).fetchone()
+            if row is None and _has_table(connection, FEEDER_TABLE):
+                row = connection.execute(
+                    f"SELECT '#' || issue, pr_number FROM {FEEDER_TABLE} "
+                    "WHERE repo = ? AND ticket_id = ? AND tracker = 'github'",
+                    key,
+                ).fetchone()
+            if row is not None:
+                source, pr_number = row[0], pr_number or row[1]
+        merged_sources.record(connection, repo, pr_number, source, self.queue.now())
 
     def _follow_current_pull(self, ticket: TrackedTicket) -> None:
         if ticket.pr_number is None:

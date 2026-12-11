@@ -1,12 +1,26 @@
 from __future__ import annotations
 
+import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
-from tests.test_feeder import FACTORY_MD, GITHUB_ORCH, FakeGitHub, make_feeder, rows
+from lib import merged_sources
+from lib.dispatcher import TicketRef, TrackedTicket
+from tests.test_dispatcher import factory
+from tests.test_feeder import (
+    FACTORY_MD,
+    GITHUB_ORCH,
+    FakeGitHub,
+    FeederSource,
+    dispatcher_for,
+    make_feeder,
+    rows,
+)
+from tests.test_feeder import issue as intake_issue
 
 REPO = "owner/app"
 ISSUE = 11
-TICKET = "501"
+PR = 501
 START = 10_000.0
 DEV_ORCH = GITHUB_ORCH.replace("factory_ref: main", "factory_ref: dev")
 DEV_FACTORY_MD = FACTORY_MD.replace("base_branch: main", "base_branch: dev")
@@ -29,24 +43,11 @@ def board(tmp_path: Path, *, state: str = "open", dev: bool = False):
     return feeder, queue, github, clock
 
 
-def merge(queue, *, base: str | None, stack_parent: str | None = None) -> None:
+def merge(queue, github: FakeGitHub, *, into: str, issue: int = ISSUE, pr: int = PR) -> None:
+    """The factory saw PR merge into `into`; its source issue is `issue`."""
+    github.pulls[(REPO, pr)] = {"head": f"factory/issue-{issue}", "base": into, "merged": True}
     with queue.connect() as connection:
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS ticket_state "
-            "(repo TEXT NOT NULL, ticket_id TEXT NOT NULL, workflow_state TEXT, "
-            "PRIMARY KEY (repo, ticket_id))"
-        )
-        connection.execute(
-            "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, "
-            "issue_created_at, first_seen_at, seen_at, ticket_id, pr_number, base_branch, "
-            "stack_parent_branch) "
-            "VALUES (?, ?, 'github', 'Ticket', 'claude', 'done', 'high', 1, 1, 1, ?, ?, ?, ?)",
-            (REPO, str(ISSUE), TICKET, TICKET, base, stack_parent),
-        )
-        connection.execute(
-            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES (?, ?, 'merged')",
-            (REPO, TICKET),
-        )
+        merged_sources.record(connection, REPO, str(pr), f"#{issue}", START)
 
 
 def poll(feeder, clock: list[float]) -> None:
@@ -58,15 +59,20 @@ def writes(github: FakeGitHub) -> list[str]:
     return [call for call in github.calls if call.startswith(("close:", "unlabel:"))]
 
 
-def issue(github: FakeGitHub) -> dict:
-    return github.filed[(REPO, ISSUE)]
+def issue(github: FakeGitHub, number: int = ISSUE) -> dict:
+    return github.filed[(REPO, number)]
+
+
+def unsettled(queue) -> list[tuple[int, int]]:
+    with queue.connect() as connection:
+        return merged_sources.pending(connection, REPO)
 
 
 def test_a_merge_into_a_non_default_base_closes_the_issue_and_strips_the_label(
     tmp_path: Path,
 ) -> None:
     feeder, queue, github, clock = board(tmp_path, dev=True)
-    merge(queue, base="dev")
+    merge(queue, github, into="dev")
 
     poll(feeder, clock)
 
@@ -74,12 +80,12 @@ def test_a_merge_into_a_non_default_base_closes_the_issue_and_strips_the_label(
     assert issue(github)["state"] == "closed"
     assert issue(github)["reason"] == "completed"
     assert "factory:ready" not in issue(github)["labels"]
-    assert rows(queue.path)[str(ISSUE)]["source_settled"] == 1
+    assert unsettled(queue) == []
 
 
 def test_an_issue_github_already_closed_is_not_closed_again(tmp_path: Path) -> None:
     feeder, queue, github, clock = board(tmp_path, state="closed")
-    merge(queue, base="main")
+    merge(queue, github, into="main")
 
     poll(feeder, clock)
     assert writes(github) == [f"unlabel:{REPO}#{ISSUE}:factory:ready"]
@@ -92,7 +98,7 @@ def test_an_issue_github_already_closed_is_not_closed_again(tmp_path: Path) -> N
 def test_an_issue_without_the_label_still_closes(tmp_path: Path) -> None:
     feeder, queue, github, clock = board(tmp_path)
     issue(github)["labels"] = ()
-    merge(queue, base="main")
+    merge(queue, github, into="main")
 
     poll(feeder, clock)
 
@@ -102,11 +108,11 @@ def test_an_issue_without_the_label_still_closes(tmp_path: Path) -> None:
 def test_a_failed_close_retries_next_poll(tmp_path: Path) -> None:
     feeder, queue, github, clock = board(tmp_path, dev=True)
     github.fail["close"] = 1
-    merge(queue, base="dev")
+    merge(queue, github, into="dev")
 
     poll(feeder, clock)
     assert issue(github)["state"] == "open"
-    assert rows(queue.path)[str(ISSUE)]["source_settled"] == 0
+    assert unsettled(queue) == [(PR, ISSUE)]
 
     poll(feeder, clock)
     assert issue(github)["state"] == "closed"
@@ -119,7 +125,7 @@ def test_a_failed_close_retries_next_poll(tmp_path: Path) -> None:
 def test_a_failed_unlabel_retries_next_poll(tmp_path: Path) -> None:
     feeder, queue, github, clock = board(tmp_path, dev=True)
     github.fail["unlabel"] = 1
-    merge(queue, base="dev")
+    merge(queue, github, into="dev")
 
     poll(feeder, clock)
     assert issue(github)["state"] == "open"
@@ -134,24 +140,195 @@ def test_a_stacked_child_merged_into_its_parent_branch_leaves_the_issue_open(
     tmp_path: Path,
 ) -> None:
     feeder, queue, github, clock = board(tmp_path, dev=True)
-    merge(queue, base="factory/issue-10", stack_parent="factory/issue-10")
+    merge(queue, github, into="factory/issue-10")
 
     poll(feeder, clock)
     poll(feeder, clock)
 
     assert writes(github) == []
     assert issue(github)["state"] == "open"
-    assert rows(queue.path)[str(ISSUE)]["source_settled"] == 1
+    assert unsettled(queue) == []
 
 
-def test_a_merge_before_the_upgrade_is_never_closed(tmp_path: Path) -> None:
-    _, queue, github, clock = board(tmp_path)
-    merge(queue, base="main")
+def fed_row(queue, *, base: str, stack_parent: str | None) -> None:
     with queue.connect() as connection:
-        connection.execute("ALTER TABLE feeder_items DROP COLUMN source_settled")
+        connection.execute(
+            "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, "
+            "issue_created_at, first_seen_at, seen_at, ticket_id, pr_number, base_branch, "
+            "stack_parent_branch) "
+            "VALUES (?, ?, 'github', 'Ticket', 'claude', 'done', 'high', 1, 1, 1, ?, ?, ?, ?)",
+            (REPO, str(ISSUE), str(PR), str(PR), base, stack_parent),
+        )
 
-    feeder, _, github, _ = make_feeder(tmp_path, github=github, now=clock)
+
+def test_a_pr_retargeted_to_a_stack_parent_before_merging_leaves_the_issue_open(
+    tmp_path: Path,
+) -> None:
+    feeder, queue, github, clock = board(tmp_path)
+    fed_row(queue, base="main", stack_parent=None)
+    merge(queue, github, into="factory/issue-6")
+
     poll(feeder, clock)
 
     assert writes(github) == []
     assert issue(github)["state"] == "open"
+
+
+def test_a_stacked_pr_retargeted_to_the_base_before_merging_closes_the_issue(
+    tmp_path: Path,
+) -> None:
+    feeder, queue, github, clock = board(tmp_path)
+    fed_row(queue, base="factory/issue-6", stack_parent="factory/issue-6")
+    merge(queue, github, into="main")
+
+    poll(feeder, clock)
+
+    assert issue(github)["state"] == "closed"
+    assert issue(github)["labels"] == ()
+
+
+def split_part(parent: int, part: int) -> str:
+    return f"Split from #{parent}.\n\n<!-- orch-split plan=77 part={part} -->\n"
+
+
+def test_a_split_parent_whose_old_pr_merges_closes_only_with_its_parts(tmp_path: Path) -> None:
+    feeder, queue, github, clock = board(tmp_path)
+    github.filed[(REPO, 12)] = {
+        "title": "Part 1", "body": split_part(ISSUE, 1), "state": "closed",
+        "reason": "completed", "labels": (), "closed_at": START,
+    }
+    github.filed[(REPO, 13)] = {
+        "title": "Part 2", "body": split_part(ISSUE, 2), "state": "open",
+        "labels": ("factory:ready",),
+    }
+    merge(queue, github, into="main")
+
+    poll(feeder, clock)
+    poll(feeder, clock)
+
+    assert issue(github)["state"] == "open"
+    assert f"close:{REPO}#{ISSUE}" not in github.calls
+    assert unsettled(queue) == []
+
+    clock[0] += 60
+    github.filed[(REPO, 13)].update(state="closed", reason="completed", closed_at=clock[0])
+    poll(feeder, clock)
+
+    assert issue(github)["state"] == "closed"
+    assert issue(github)["reason"] == "completed"
+
+
+# --- every merge the dispatcher sees records the source --------------------
+
+
+def tracked(*, merged: bool = False) -> TrackedTicket:
+    return TrackedTicket(
+        repo=REPO,
+        ticket_id=str(PR),
+        factory=replace(factory(), base_branch="dev"),
+        comments=(),
+        current_head="b" * 40,
+        ci={},
+        risk="low",
+        pr_number=str(PR),
+        pr_base="dev",
+        source_issue=f"#{ISSUE}",
+        merged=merged,
+    )
+
+
+def test_an_observed_merge_of_a_pr_the_feeder_never_fed_closes_its_source(
+    tmp_path: Path,
+) -> None:
+    feeder, queue, github, clock = board(tmp_path, dev=True)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    github.pulls[(REPO, PR)] = {"head": "topic", "base": "dev", "merged": True}
+
+    dispatcher.record_terminal(REPO, str(PR), "merged", tracked())
+    poll(feeder, clock)
+
+    assert rows(queue.path) == {}
+    assert issue(github)["state"] == "closed"
+    assert "factory:ready" not in issue(github)["labels"]
+
+
+def test_a_merge_seen_without_a_ticket_uses_the_recorded_source(tmp_path: Path) -> None:
+    feeder, queue, github, clock = board(tmp_path, dev=True)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    github.pulls[(REPO, PR)] = {"head": "topic", "base": "dev", "merged": True}
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
+            (REPO, str(PR), f"#{ISSUE}", str(PR)),
+        )
+
+    dispatcher.record_terminal(REPO, str(PR), "merged")
+    poll(feeder, clock)
+
+    assert issue(github)["state"] == "closed"
+
+
+def test_a_merge_recorded_before_the_upgrade_is_never_closed(tmp_path: Path) -> None:
+    feeder, queue, github, clock = board(tmp_path, dev=True)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    github.pulls[(REPO, PR)] = {"head": "topic", "base": "dev", "merged": True}
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state, gate_count, stuck) "
+            "VALUES (?, ?, 'merged', 0, 0)",
+            (REPO, str(PR)),
+        )
+        connection.execute(f"DROP TABLE IF EXISTS {merged_sources.TABLE}")
+
+    dispatcher.record_terminal(REPO, str(PR), "merged", tracked())
+    poll(feeder, clock)
+
+    assert writes(github) == []
+    assert issue(github)["state"] == "open"
+
+
+class MergedOnDiscovery(FeederSource):
+    """The PR the feeder opened is already merged when the poll first reads it."""
+
+    def _ticket(self, ref: TicketRef) -> TrackedTicket | None:
+        ticket = super()._ticket(ref)
+        return None if ticket is None else replace(ticket, merged=True)
+
+
+def test_a_pr_merged_before_tracking_closes_its_source(tmp_path: Path) -> None:
+    feeder, queue, github, clock = board(tmp_path, dev=True)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    github.issues[REPO] = [intake_issue(ISSUE)]
+
+    dispatcher.poll_once(MergedOnDiscovery(github))
+    assert rows(queue.path)[str(ISSUE)]["error"] == "merged before tracking"
+    github.pulls[(REPO, PR)]["merged"] = True
+    github.issues[REPO] = []
+    poll(feeder, clock)
+
+    assert issue(github)["state"] == "closed"
+    assert issue(github)["reason"] == "completed"
+
+
+def test_an_interrupted_feed_whose_pr_merges_closes_its_source(tmp_path: Path) -> None:
+    feeder, queue, github, clock = board(tmp_path, dev=True)
+    github.issues[REPO] = [intake_issue(ISSUE)]
+    github.fail["labels"] = 1
+
+    poll(feeder, clock)
+    assert rows(queue.path)[str(ISSUE)]["pr_number"] == str(PR)
+    github.pulls[(REPO, PR)]["merged"] = True
+    poll(feeder, clock)
+    assert rows(queue.path)[str(ISSUE)]["error"] == f"PR #{PR} is merged"
+    github.issues[REPO] = []
+    poll(feeder, clock)
+
+    assert issue(github)["state"] == "closed"
+
+
+def test_the_table_holds_only_numeric_same_repo_sources(tmp_path: Path) -> None:
+    connection = sqlite3.connect(tmp_path / "x.db")
+    merged_sources.record(connection, REPO, "501", "AUT-7", START)
+    merged_sources.record(connection, REPO, "501", "#501", START)
+    merged_sources.record(connection, REPO, None, "#11", START)
+    assert merged_sources.pending(connection, REPO) == []

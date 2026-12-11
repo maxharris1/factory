@@ -148,7 +148,7 @@ def test_a_part_merged_in_orch_counts_as_done(tmp_path: Path) -> None:
     assert parent(github)["state"] == "closed"
 
 
-def merge_in_orch(queue, issue: int, *, source_settled: bool = True) -> None:
+def merge_in_orch(queue, issue: int) -> None:
     with queue.connect() as connection:
         connection.execute(
             "CREATE TABLE IF NOT EXISTS ticket_state "
@@ -157,9 +157,9 @@ def merge_in_orch(queue, issue: int, *, source_settled: bool = True) -> None:
         )
         connection.execute(
             "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, "
-            "issue_created_at, first_seen_at, seen_at, ticket_id, pr_number, source_settled) "
-            "VALUES (?, ?, 'github', 'Part', 'claude', 'done', 'high', 1, 1, 1, ?, ?, ?)",
-            (REPO, str(issue), str(issue + 490), str(issue + 490), int(source_settled)),
+            "issue_created_at, first_seen_at, seen_at, ticket_id, pr_number) "
+            "VALUES (?, ?, 'github', 'Part', 'claude', 'done', 'high', 1, 1, 1, ?, ?)",
+            (REPO, str(issue), str(issue + 490), str(issue + 490)),
         )
         connection.execute(
             "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES (?, ?, 'merged')",
@@ -185,22 +185,6 @@ def test_parts_merged_in_orch_whose_issues_stay_open_close_the_parent(tmp_path: 
     assert [call for call in github.calls if call.startswith("issue-record:")] == [
         f"issue-record:{REPO}#11", f"issue-record:{REPO}#12",
     ]
-
-
-def test_parts_merged_in_orch_close_their_issues_then_the_parent(tmp_path: Path) -> None:
-    feeder, queue, github, clock = board(tmp_path, {11: auto_part(1), 12: auto_part(2)})
-
-    merge_in_orch(queue, 11, source_settled=False)
-    poll(feeder, clock)
-    assert github.filed[(REPO, 11)]["state"] == "closed"
-    assert parent(github)["state"] == "open"
-
-    merge_in_orch(queue, 12, source_settled=False)
-    poll(feeder, clock)
-
-    assert github.filed[(REPO, 12)]["state"] == "closed"
-    assert parent(github)["state"] == "closed"
-    assert parent(github)["reason"] == "completed"
 
 
 def test_a_follow_up_merged_after_its_siblings_closed_long_ago_closes_the_parent(
@@ -445,7 +429,7 @@ def test_a_follow_up_merged_after_a_locked_first_poll_closes_the_parent(
     for _ in range(5):
         poll(feeder, clock)
 
-    assert github.filed[(REPO, 12)]["state"] == "closed"
+    assert github.filed[(REPO, 12)]["state"] == "open"
     assert f"issue-record:{REPO}#12" in github.calls
     assert parent(github)["state"] == "closed"
 

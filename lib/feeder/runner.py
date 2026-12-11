@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import NamedTuple, Protocol, TypeVar
 
-from lib import attention, intake_pause, lane_limit, live_settings
+from lib import attention, intake_pause, lane_limit, live_settings, merged_sources
 from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
 from lib.device_pool import account_loads, free_slots, harness_placeable, placement_blocked, slots_in_use
 from lib.device_sync import Blocked
@@ -56,7 +56,6 @@ from lib.feeder.store import (
     _merged_issues,
     ensure_tables,
     last_feeder_poll,
-    unsettled_merged_sources,
 )
 from lib.feeder.template import (
     ORCHESTRATOR,
@@ -848,12 +847,17 @@ class Feeder:
         return errors
 
     def _close_merged_sources(self, contexts: Sequence[tuple[Project, FactoryContext]]) -> int:
-        """GitHub closes `Closes #N` only on a merge into the default branch, so the
-        feeder closes the source issue of a ticket merged into the project's base."""
+        """Close the source issue of each PR merged into the project's base branch.
+
+        GitHub closes `Closes #N` only on a merge into the default branch.
+        The PR's own base is where it merged, so a stacked child merged
+        into its parent branch leaves its issue open. A split parent is left
+        to close_split_parent. A row is settled once its writes succeed or
+        it is left open; any error retries it next poll.
+        """
         from lib.poll_source import QuotaDeferred
 
         errors = 0
-        settled: list[tuple[str, str]] = []
         for project, context in contexts:
             label = github_intake_label(project, context.config.tickets)
             if label is None:
@@ -861,14 +865,20 @@ class Feeder:
             repo = project.repo
             base = project.base_for(None) or context.config.base_branch
             with self.queue.connect() as connection:
-                unsettled = unsettled_merged_sources(connection, repo)
-            for issue, merged_into in unsettled:
-                if (merged_into or base) != base:
-                    self.log(f"feeder: left {repo}#{issue} open: merged into {merged_into}, not {base}")
-                    settled.append((repo.lower(), str(issue)))
-                    continue
+                waiting = merged_sources.pending(connection, repo)
+            settled: list[int] = []
+            for pr, issue in waiting:
                 try:
+                    into = self.github.pull_base(repo, pr)
+                    if into != base:
+                        self.log(f"feeder: left {repo}#{issue} open: PR #{pr} merged into {into}, not {base}")
+                        settled.append(pr)
+                        continue
                     state = self.github.issue_state(repo, issue)
+                    if state == "open" and self._is_split_parent(repo, issue):
+                        self.log(f"feeder: left split parent {repo}#{issue} to close with its parts")
+                        settled.append(pr)
+                        continue
                     self.github.remove_issue_label(repo, issue, label)
                     if state == "open":
                         self.github.close_issue(repo, issue, None, completed=True)
@@ -881,19 +891,27 @@ class Feeder:
                     self.log(f"feeder: cannot close merged issue {repo}#{issue}: {safe_ship_error(exc)}")
                     continue
                 if state == "open":
-                    self.log(f"feeder: closed {repo}#{issue} (its ticket merged into {base})")
-                settled.append((repo.lower(), str(issue)))
-        if not settled:
-            return errors
-
-        def work(connection: sqlite3.Connection) -> None:
-            connection.executemany(
-                f"UPDATE {FEEDER_TABLE} SET source_settled = 1 WHERE repo = ? AND issue = ?",
-                settled,
-            )
-
-        bookkeeping_write(self.queue.connect, work, site="_close_merged_sources", ledger=self.ledger)
+                    self.log(f"feeder: closed {repo}#{issue} (PR #{pr} merged into {base})")
+                settled.append(pr)
+            if settled:
+                bookkeeping_write(
+                    self.queue.connect,
+                    lambda connection, repo=repo, settled=settled: merged_sources.settle(
+                        connection, repo, settled, self.queue.now()
+                    ),
+                    site="_close_merged_sources",
+                    ledger=self.ledger,
+                )
         return errors
+
+    def _is_split_parent(self, repo: str, issue: int) -> bool:
+        with self.queue.connect() as connection:
+            known = connection.execute(
+                f"SELECT 1 FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ? AND state = 'split-parent' "
+                f"UNION ALL SELECT 1 FROM {SPLIT_UNSETTLED_TABLE} WHERE repo = ? AND parent = ?",
+                (repo.lower(), str(issue), repo.lower(), issue),
+            ).fetchone()
+        return known is not None or bool(self.github.split_children(repo, issue))
 
     def _merged_issues(self, repo: str, *, unnoted: bool = False) -> frozenset[int]:
         with self.queue.connect() as connection:
@@ -2432,6 +2450,21 @@ class Feeder:
             [_state_write(candidate, state, error=error, reason=reason)], site="_set_state"
         )
 
+    def _close_merged_feed(self, candidate: _Candidate, number: int) -> None:
+        write = _state_write(candidate, "closed", error=f"PR #{number} is merged")
+
+        def work(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                f"UPDATE {FEEDER_TABLE} SET state = ?, error = ?, waiting_reason = ? "
+                f"WHERE repo = ? AND issue = ? AND state NOT IN ({_FINAL_SQL})",
+                write,
+            )
+            merged_sources.record(
+                connection, write.repo, str(number), f"#{candidate.issue.key}", self.queue.now()
+            )
+
+        bookkeeping_write(self.queue.connect, work, site="_close_merged_feed", ledger=self.ledger)
+
     def _set_states(self, writes: Sequence[_StateWrite], *, site: str = "_set_states") -> bool:
         if not writes:
             return True
@@ -2505,6 +2538,9 @@ class Feeder:
         if row["pr_number"]:
             number = int(row["pr_number"])
             pull = self.github.pull_state(repo, number)
+            if pull == "merged" and issue.tracker == "github":
+                self._close_merged_feed(candidate, number)
+                return None
             if pull != "open":
                 self._set_state(candidate, "closed", error=f"PR #{number} is {pull}")
                 return None

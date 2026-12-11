@@ -60,7 +60,6 @@ _COLUMNS = (
     ("stack_parent_head_at_feed", "TEXT"),
     ("pending_retarget", "TEXT"),
     ("retarget_at", "REAL"),
-    ("source_settled", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -108,12 +107,10 @@ def ensure_tables(connection: sqlite3.Connection) -> None:
     for name, kind in _COLUMNS:
         if name not in present:
             connection.execute(f"ALTER TABLE {FEEDER_TABLE} ADD COLUMN {name} {kind}")
-    for flag in ("split_noted", "source_settled"):
-        if flag in present or not _has_merge_states(connection):
-            continue
+    if "split_noted" not in present and _has_merge_states(connection):
         connection.execute(
             f"""
-            UPDATE {FEEDER_TABLE} SET {flag} = 1
+            UPDATE {FEEDER_TABLE} SET split_noted = 1
             WHERE tracker = 'github' AND EXISTS (
                 SELECT 1 FROM ticket_state AS ticket
                 WHERE lower(ticket.repo) = {FEEDER_TABLE}.repo
@@ -208,26 +205,6 @@ def _merged_issues(
         (repo.lower(),),
     ).fetchall()
     return frozenset(int(issue) for (issue,) in rows if str(issue).isdigit())
-
-
-def unsettled_merged_sources(
-    connection: sqlite3.Connection, repo: str
-) -> list[tuple[int, str | None]]:
-    """(issue, base_branch) of each GitHub row whose ticket merged and whose
-    source issue the feeder has not settled yet."""
-    if not _has_merge_states(connection):
-        return []
-    rows = connection.execute(
-        f"""
-        SELECT feed.issue, feed.base_branch FROM {FEEDER_TABLE} AS feed
-        JOIN ticket_state AS ticket
-          ON lower(ticket.repo) = feed.repo AND ticket.ticket_id = feed.ticket_id
-        WHERE feed.repo = ? AND feed.tracker = 'github' AND feed.source_settled = 0
-          AND ticket.workflow_state = 'merged'
-        """,
-        (repo.lower(),),
-    ).fetchall()
-    return sorted((int(issue), base) for issue, base in rows if str(issue).isdigit())
 
 
 def fed_untracked(
