@@ -1,5 +1,7 @@
 import hashlib
+import itertools
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -7,7 +9,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from lib.qa_evidence import record_evidence_dir, recycle
+from lib.qa_evidence import MANIFEST_CAP, record_evidence_dir, recycle
 from lib.qa_run_detail import read_qa_run_detail
 from tests.dashboard_test_support import dashboard_server
 from lib.telemetry import ensure_table as ensure_telemetry_table
@@ -957,7 +959,9 @@ def _evidence_root(tmp_path: Path, db: Path) -> tuple[Path, Path]:
     return root, folder
 
 
-def _evidence(folder: Path, lane_no: int, files: dict[str, bytes], *, listed: list[object] = ()) -> None:
+def _evidence(
+    folder: Path, lane_no: int, files: dict[str, bytes], *, listed: list[object] = (), mismatches: object = (),
+) -> None:
     lane_dir = folder / f"lane-{lane_no}"
     lane_dir.mkdir(parents=True, exist_ok=True)
     for rel, data in files.items():
@@ -967,7 +971,9 @@ def _evidence(folder: Path, lane_no: int, files: dict[str, bytes], *, listed: li
         {"path": rel, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
         for rel, data in sorted(files.items())
     ]
-    manifest = {"run_id": RUN_ID, "lane": lane_no, "files": [*entries, *listed], "mismatches": []}
+    if isinstance(mismatches, tuple):
+        mismatches = list(mismatches)
+    manifest = {"run_id": RUN_ID, "lane": lane_no, "files": [*entries, *listed], "mismatches": mismatches}
     (lane_dir / "manifest.json").write_text(json.dumps(manifest))
 
 
@@ -1159,3 +1165,275 @@ def test_files_recycled_by_qa_evidence_read_as_missing(tmp_path: Path) -> None:
         "s-1/shot.png": (True, 4, "screenshot", True),
         "s-1/trace.zip": (False, 6, "trace", True),
     }
+
+
+def _lane_files(db: Path, root: Path) -> list[dict]:
+    detail = _detail(db, evidence_root=root)
+    assert detail is not None
+    (lane,) = detail["lanes"]
+    return lane["files"]
+
+
+def _one_lane(tmp_path: Path) -> tuple[Path, Path, Path]:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1))
+    root, folder = _evidence_root(tmp_path, db)
+    return db, root, folder
+
+
+def _status(entries: list[dict]) -> dict[str, tuple[bool, str | None]]:
+    return {entry["path"]: (entry["hash_ok"], entry["mismatch_reason"]) for entry in entries}
+
+
+def test_size_and_sha256_mismatches_mark_entries_not_ok(tmp_path: Path) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 1, {"a.log": b"a", "b.log": b"b", "c.log": b"c"}, mismatches=[
+        {"path": "a.log", "reason": "size"}, {"path": "b.log", "reason": "sha256"},
+    ])
+
+    assert _status(_lane_files(db, root)) == {
+        "a.log": (False, "size"), "b.log": (False, "sha256"), "c.log": (True, None),
+    }
+
+
+@pytest.mark.parametrize("order", [("size", "sha256"), ("sha256", "size")])
+def test_sha256_takes_precedence_over_size(tmp_path: Path, order: tuple[str, str]) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 1, {"a.log": b"a"}, mismatches=[{"path": "a.log", "reason": reason} for reason in order])
+
+    assert _status(_lane_files(db, root)) == {"a.log": (False, "sha256")}
+
+
+PRECEDENCE = ("sha256", "size", "missing", "invalid network.json", "bad path")
+
+
+@pytest.mark.parametrize("reasons", [
+    ("size", "sha256", "missing"),
+    tuple(reversed(PRECEDENCE)),
+    *itertools.permutations(PRECEDENCE, 2),
+], ids=", ".join)
+def test_mixed_mismatches_follow_the_planned_precedence(tmp_path: Path, reasons: tuple[str, ...]) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 1, {"a.log": b"a"}, mismatches=[{"path": "a.log", "reason": reason} for reason in reasons])
+
+    expected = min(reasons, key=PRECEDENCE.index)
+    assert _status(_lane_files(db, root)) == {"a.log": (False, expected)}
+
+
+@pytest.mark.parametrize("reason", ["missing", "size", "sha256", "bad path", "invalid network.json"])
+def test_each_closed_enum_reason_is_reported(tmp_path: Path, reason: str) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 1, {"network.json": b"[]"}, mismatches=[{"path": "network.json", "reason": reason}])
+
+    assert _status(_lane_files(db, root)) == {"network.json": (False, reason)}
+
+
+@pytest.mark.parametrize("mismatches", [{}, "x", None, 7])
+def test_a_mismatches_value_that_is_not_a_list_is_ignored(tmp_path: Path, mismatches: object) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 1, {"a.log": b"a"}, mismatches=mismatches)
+
+    assert _status(_lane_files(db, root)) == {"a.log": (True, None)}
+
+
+def test_unknown_or_malformed_mismatches_are_ignored(tmp_path: Path) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 1, {"a.log": b"a", "b.log": b"b"}, listed=[
+        {"path": "../x", "size": 1}, {"path": ".env", "size": 1},
+    ], mismatches=[
+        {"path": "a.log", "reason": "SHA256"},
+        {"path": "a.log", "reason": "evil<script>"},
+        {"path": "a.log", "reason": 7},
+        {"path": "a.log", "reason": None},
+        {"path": "a.log"},
+        {"path": ["a.log"], "reason": "sha256"},
+        "a.log",
+        ["b.log", "sha256"],
+        {"path": "../x", "reason": "sha256"},
+        {"path": ".env", "reason": "sha256"},
+        {"path": "./b.log", "reason": "sha256"},
+        {"path": "a.log/", "reason": "sha256"},
+    ])
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    assert _status(detail["lanes"][0]["files"]) == {"a.log": (True, None), "b.log": (True, None)}
+    assert "evil" not in json.dumps(detail) and "SHA256" not in json.dumps(detail)
+
+
+def test_a_mismatch_for_an_unlisted_path_adds_no_entry(tmp_path: Path) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 1, {"a.log": b"a"}, mismatches=[{"path": "gone.png", "reason": "missing"}])
+
+    assert _status(_lane_files(db, root)) == {"a.log": (True, None)}
+
+
+def test_recycled_and_mismatched_files_combine(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified")))
+    root, folder = _evidence_root(tmp_path, db)
+    result = json.dumps({"lane": 1, "scenarios": [{"id": "s-1", "result": "verified"}]}).encode()
+    _evidence(folder, 1, {
+        "result.json": result, "s-1/shot.png": b"png!", "s-1/trace.zip": b"zipzip", "s-1/console.log": b"log",
+    }, mismatches=[
+        {"path": "s-1/trace.zip", "reason": "sha256"}, {"path": "s-1/shot.png", "reason": "sha256"},
+    ])
+    with sqlite3.connect(db) as connection:
+        recycle(connection, root=root, repo="maxharris1/factory", now=NOW)
+    assert not (folder / "lane-1" / "s-1" / "trace.zip").exists()
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    files = {entry["path"]: entry for entry in detail["scenarios"][0]["files"]}
+    assert {path: (e["exists"], e["hash_ok"], e["mismatch_reason"]) for path, e in files.items()} == {
+        "s-1/console.log": (False, True, None),
+        "s-1/shot.png": (True, False, "sha256"),
+        "s-1/trace.zip": (False, False, "sha256"),
+    }
+
+
+def _assert_confined(detail: dict, root: Path) -> None:
+    entries = [entry for lane in detail["lanes"] for entry in lane["files"]]
+    entries += [entry for scenario in detail["scenarios"] for entry in scenario["files"]]
+    for entry in entries:
+        assert entry["url"].startswith(f"/qa/runs/{RUN_ID}/lane-{entry['lane_no']}/")
+        assert ".." not in entry["path"].split("/") and not entry["path"].startswith("/")
+        if entry["exists"]:
+            lane_dir = root / "maxharris1" / "factory" / "4388" / RUN_ID / f"lane-{entry['lane_no']}"
+            assert (lane_dir / entry["path"]).resolve().is_relative_to(root)
+
+
+def _no_files(detail: dict | None) -> None:
+    assert detail is not None
+    assert [(lane["manifest_present"], lane["files"]) for lane in detail["lanes"]] == [(False, [])]
+
+
+@pytest.mark.parametrize("linked", ["root", "run folder"])
+def test_a_symlinked_evidence_root_or_run_folder_yields_no_files(tmp_path: Path, linked: str) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 1, {"a.log": b"a"})
+    if linked == "root":
+        link = tmp_path / "root-link"
+        link.symlink_to(root, target_is_directory=True)
+        _no_files(_detail(db, evidence_root=link))
+    else:
+        moved = tmp_path / "elsewhere"
+        folder.rename(moved)
+        folder.symlink_to(moved, target_is_directory=True)
+        _no_files(_detail(db, evidence_root=root))
+
+
+@pytest.mark.parametrize("linked", ["lane", "manifest"])
+def test_a_symlinked_lane_dir_or_manifest_reads_as_absent(tmp_path: Path, linked: str) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 2, {"a.log": b"a"})
+    if linked == "lane":
+        (folder / "lane-1").symlink_to(folder / "lane-2", target_is_directory=True)
+    else:
+        (folder / "lane-1").mkdir()
+        (folder / "lane-1" / "manifest.json").symlink_to(folder / "lane-2" / "manifest.json")
+
+    _no_files(_detail(db, evidence_root=root))
+
+
+def test_a_hardlinked_manifest_reads_as_absent(tmp_path: Path) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 1, {"a.log": b"a"})
+    os.link(folder / "lane-1" / "manifest.json", tmp_path / "manifest-copy.json")
+
+    _no_files(_detail(db, evidence_root=root))
+
+
+def test_symlinked_and_hardlinked_files_read_as_missing(tmp_path: Path) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    outside = tmp_path / "secret.log"
+    outside.write_bytes(b"secret contents")
+    _evidence(folder, 1, {"plain.log": b"plain"}, listed=[
+        {"path": "linked.log", "size": 3}, {"path": "hard.log", "size": 4},
+    ])
+    (folder / "lane-1" / "linked.log").symlink_to(outside)
+    os.link(outside, folder / "lane-1" / "hard.log")
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    files = detail["lanes"][0]["files"]
+    assert {e["path"]: (e["exists"], e["size"]) for e in files} == {
+        "plain.log": (True, 5), "linked.log": (False, 3), "hard.log": (False, 4),
+    }
+    assert "secret" not in json.dumps(detail)
+    _assert_confined(detail, root)
+
+
+def test_traversal_and_dot_paths_never_escape(tmp_path: Path) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    (folder / "x.png").write_bytes(b"beside the lane")
+    (folder / ".hidden").write_bytes(b"h")
+    _evidence(folder, 1, {"ok.log": b"ok"}, listed=[
+        {"path": "../x.png", "size": 1}, {"path": "s-1/../../x.png", "size": 1},
+        {"path": "../.hidden", "size": 1}, {"path": ".hidden", "size": 1}, {"path": "s-1/.git/config", "size": 1},
+    ])
+    (folder / "lane-1" / ".hidden").write_bytes(b"dot")
+    (folder / "lane-1" / "s-1" / ".git").mkdir(parents=True)
+    (folder / "lane-1" / "s-1" / ".git" / "config").write_bytes(b"cfg")
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    assert _paths(detail["lanes"][0]["files"]) == ["ok.log"]
+    _assert_confined(detail, root)
+
+
+@pytest.mark.parametrize("where", ["outside", "dotdot", "etc"])
+def test_an_escaped_evidence_dir_yields_no_files(tmp_path: Path, where: str) -> None:
+    db, root, _folder = _one_lane(tmp_path)
+    outside = tmp_path / "outside" / "maxharris1" / "factory" / "4388" / RUN_ID
+    outside.mkdir(parents=True)
+    _evidence(outside, 1, {"a.log": b"a"})
+    evidence_dir = {
+        "outside": str(outside.resolve()),
+        "dotdot": f"{root}/../outside/maxharris1/factory/4388/{RUN_ID}",
+        "etc": "/etc",
+    }[where]
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE qa_runs SET evidence_dir = ? WHERE run_id = ?", (evidence_dir, RUN_ID))
+
+    _no_files(_detail(db, evidence_root=root))
+
+
+@pytest.mark.parametrize("manifest", [None, b"{not json", b"[]", b"oversized"])
+def test_missing_corrupt_or_oversized_manifest_reads_as_absent(tmp_path: Path, manifest: bytes | None) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    _evidence(folder, 1, {"a.log": b"a"})
+    path = folder / "lane-1" / "manifest.json"
+    if manifest is None:
+        path.unlink()
+    elif manifest == b"oversized":
+        valid = {"files": [{"path": "a.log", "size": 1}], "pad": "x" * MANIFEST_CAP}
+        path.write_text(json.dumps(valid))
+    else:
+        path.write_bytes(manifest)
+
+    _no_files(_detail(db, evidence_root=root))
+
+
+def test_more_than_200_real_files_cap_at_200(tmp_path: Path) -> None:
+    db, root, folder = _one_lane(tmp_path)
+    outside = tmp_path / "secret.log"
+    outside.write_bytes(b"secret")
+    _evidence(folder, 1, {f"f-{n:03}.log": b"x" for n in range(230)}, listed=[{"path": "z-link.log", "size": 6}])
+    (folder / "lane-1" / "z-link.log").symlink_to(outside)
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    files = detail["lanes"][0]["files"]
+    assert _paths(files) == [f"f-{n:03}.log" for n in range(200)]
+    assert all(entry["exists"] for entry in files)
+    _assert_confined(detail, root)
