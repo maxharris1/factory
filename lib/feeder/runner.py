@@ -508,22 +508,30 @@ class Feeder:
             candidates, refusable, begun, split | malformed | targets.keys()
         )
         targets.update(parent_holds)
-        unread, map_errors = self._add_map_defects(candidates, states, targets.keys())
-        refused = {
-            candidate.ref
-            for candidate in candidates
-            if candidate.ref in refusable
-            and candidate.template.defects
-            and candidate.ref not in split
-        }
+        unread, unlanded, map_errors = self._add_map_defects(candidates, states, targets.keys())
+
+        def refusals() -> set[Ref]:
+            return {
+                candidate.ref
+                for candidate in candidates
+                if candidate.ref in refusable
+                and candidate.template.defects
+                and candidate.ref not in split
+            }
+
+        waits, critical, holds, capped, gate_read, unblocks, tiers = self._gates(
+            candidates, states, refusals() | split
+        )
+        for candidate in candidates:
+            if candidate.ref in unlanded and candidate.ref not in waits:
+                template = candidate.template
+                candidate.template = replace(template, defects=template.defects + unlanded[candidate.ref])
+        refused = refusals()
         skip = refused | split
         writes = [self._refuse(candidate) for candidate in candidates if candidate.ref in refused]
         writes += [_state_write(c, "eligible") for c in candidates if c.ref in unread - skip]
         self._sync_intake_attention(
             [c for c in candidates if c.ref in refused], read_repos, now
-        )
-        waits, critical, holds, capped, gate_read, unblocks, tiers = self._gates(
-            candidates, states, skip
         )
         stops, stop_errors = self._line_stops(candidates, begun, skip | targets.keys(), mains)
         for candidate in candidates:
@@ -1203,9 +1211,13 @@ class Feeder:
 
     def _add_map_defects(
         self, candidates: Sequence[_Candidate], states: Mapping[Ref, str], held: Collection[Ref]
-    ) -> tuple[set[Ref], int]:
+    ) -> tuple[set[Ref], dict[Ref, tuple[Defect, ...]], int]:
+        """Adds each candidate's feature-map defects. A journey missing from the
+        map of a ticket with blockers is returned instead, as the blockers may
+        add it: it is a defect only once the ticket no longer waits on them."""
         maps: dict[tuple[str, str | None, str], frozenset[str] | None] = {}
         unread: set[Ref] = set()
+        unlanded: dict[Ref, tuple[Defect, ...]] = {}
         errors = 0
         for candidate in candidates:
             journeys = candidate.template.journeys
@@ -1225,11 +1237,15 @@ class Feeder:
                     unread.add(candidate.ref)
                     continue
                 found = map_problems(journeys, ids)
+            if candidate.lines.blocked_by:
+                if missing := tuple(Defect(*problem) for problem in found if problem[0] == "features-unknown"):
+                    unlanded[candidate.ref] = missing
+                found = [problem for problem in found if problem[0] != "features-unknown"]
             if found:
                 defects = tuple(Defect(code, reason) for code, reason in found)
                 template = candidate.template
                 candidate.template = replace(template, defects=template.defects + defects)
-        return unread, errors
+        return unread, unlanded, errors
 
     def _map_ids(self, repo: str, base: str | None, verify: str) -> frozenset[str] | None:
         try:
