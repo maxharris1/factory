@@ -2770,6 +2770,119 @@ def test_remote_claude_steer_lines_drive_the_session_and_budget_only_when_steere
     assert messages == []
 
 
+CODEX_EXEC = ["codex", "exec", "--json", "-"]
+CODEX_TARGET = remote.RemoteTarget(
+    device="pc", alias="fakepc-codex-bot", user="codex-bot", workdir_root="/w", job_id="job1", tag="0" * 32,
+)
+
+
+def _codex_runner(argv: list[str], spool: Path | None, factory_root: str | None = "/home/{bot}/factory"):
+    device = Device(name="pc", slot_max=1, harnesses={"codex": "codex-bot"}, factory_root=factory_root)
+    return placed_run._remote_steer_runner(CODEX_TARGET, device, "codex", argv, spool)
+
+
+@pytest.mark.parametrize("argv", [
+    ["codex", "exec", "-"],
+    ["/usr/local/bin/codex", "exec", "--json", "-s", "workspace-write", "-"],
+    ["codex", "e", "--full-auto", "Fix bug"],
+], ids=["stdin", "absolute-sandboxed", "alias-prompt"])
+def test_remote_steer_runner_steers_an_accepted_codex_exec_run(argv: list[str], tmp_path: Path) -> None:
+    assert _codex_runner(argv, tmp_path) == remote.orch_runner(
+        "/home/codex-bot/factory", "steer-run", "--spool", remote.run_file(CODEX_TARGET, "steer"),
+        "--job-id", "job1", "--harness", "codex", "--",
+    )
+
+
+@pytest.mark.parametrize(("argv", "spooled", "factory_root"), [
+    (CODEX_EXEC, False, "/home/{bot}/factory"),
+    (CODEX_EXEC, True, None),
+    (["codex", "exec", "--add-dir", "/tmp/x", "-"], True, "/home/{bot}/factory"),
+    (["codex", "exec", "--profile", "dev", "-"], True, "/home/{bot}/factory"),
+    (["codex", "exec", "--image", "a.png", "-"], True, "/home/{bot}/factory"),
+    (["codex", "exec", "-a", "on-request", "-"], True, "/home/{bot}/factory"),
+    (["codex", "login"], True, "/home/{bot}/factory"),
+    (["codex", "exec", "resume", "--last"], True, "/home/{bot}/factory"),
+    (["/opt/bin/run-codex", "exec", "-"], True, "/home/{bot}/factory"),
+], ids=["no-spool", "no-factory-root", "add-dir", "profile", "image", "on-request", "login", "resume", "wrapper"])
+def test_remote_steer_runner_leaves_refused_codex_runs_unsteered(
+    argv: list[str], spooled: bool, factory_root: str | None, tmp_path: Path
+) -> None:
+    assert _codex_runner(argv, tmp_path if spooled else None, factory_root) == ()
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "refused"])
+def test_a_placed_codex_run_is_steered_only_when_codex_steer_accepts_it(
+    accepted: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_detached_remote import acks, enqueue, launch_of, make_spool, placed_follow
+
+    argv = CODEX_EXEC if accepted else ["codex", "exec", "--profile", "dev", "-"]
+    spool = make_spool(tmp_path)
+    request = enqueue(spool)
+    budget = job_run.Budget(100.4, clock=lambda: 50.0, max_pause_seconds=1800)
+    transport, target, launch, run = placed_follow(monkeypatch, "codex", argv, spool, budget=budget)
+
+    runner = remote.orch_runner(
+        "/home/codex-bot/fac tory", "steer-run", "--spool", remote.run_file(target, "steer"),
+        "--job-id", "job1", "--harness", "codex", "--",
+    ) if accepted else ()
+    assert launch == launch_of(target, argv, runner, budget=1901 if accepted else 101, grace=math.ceil(budget.grace))
+    assert run.steers(argv) is accepted
+    assert len(transport.steers) == int(accepted)
+    assert acks(spool)[request.id]["status"] == ("applied" if accepted else "rejected")
+
+
+def _codex_hold_line(paused: bool) -> bytes:
+    return device_steer._steer_line(None, (PauseBudget() if paused else ResumeBudget(), SetPaused(paused)))
+
+
+def _codex_finish_line(op: str, text: str | None = None, pinned: bool = False) -> bytes:
+    request = new_request("job1", op, "max", text=text, pin_to_pr=pinned)
+    return device_steer._steer_line(None, (Ack(request.id, "applied", ""), Record("max", op, text, "applied", pinned)))
+
+
+CODEX_STEER_FEED = [
+    ([_codex_finish_line("nudge", "rebase", pinned=True)], ("max", "nudge", "rebase", "applied", True), False, False),
+    ([_codex_hold_line(True), _codex_finish_line("pause")], ("max", "pause", None, "applied", False), True, True),
+    ([_codex_hold_line(False), _codex_finish_line("resume")], ("max", "resume", None, "applied", False), False, False),
+    ([_codex_finish_line("stop")], ("max", "stop", None, "applied", False), False, False),
+]
+CODEX_EVENT = json.dumps(
+    {"type": "item.completed", "item": {"id": "a", "type": "agent_message", "text": "hi"}}
+).encode() + b"\n"
+
+
+@pytest.mark.parametrize("steered", [True, False], ids=["steered", "unsteered"])
+def test_remote_codex_steer_lines_drive_the_session_and_budget_only_when_steered(
+    steered: bool, tmp_path: Path
+) -> None:
+    from tests.test_telemetry import _driven, _row
+
+    session, db, _, messages, clock, _ = _driven(tmp_path, harness="codex")
+    (tmp_path / "twin").mkdir()
+    twin, _, _, _, twin_clock, _ = _driven(tmp_path / "twin", harness="codex")
+    budget = job_run.Budget(60, clock=lambda: clock["wall"])
+    callback = (lambda op: budget.pause() if op == "pause" else budget.resume()) if steered else None
+    rows = []
+    for lines, row, paused, budget_paused in CODEX_STEER_FEED:
+        twin.consume(io.BytesIO(CODEX_EVENT))
+        session.consume(io.BytesIO(CODEX_EVENT), on_steer_budget=callback)
+        for wall in (clock, twin_clock):
+            wall["wall"] += 1
+        session.consume(io.BytesIO(b"".join(lines)), on_steer_budget=callback)
+        session.flush()
+        if steered:
+            rows.append(row)
+        assert json.loads(_row(db)["attention"])["paused"] is (paused and steered), lines
+        assert budget.paused is (budget_paused and steered), lines
+    assert session.summary.events == twin.summary.events
+    session.finish(0)
+    stream = [json.loads(entry) for entry in (tmp_path / "state" / "stream.jsonl").read_text().splitlines()]
+    assert [(r["actor"], r["op"], r["text"], r["status"], r["pinned_to_pr"])
+            for r in stream if r["kind"] == "steer"] == rows
+    assert messages == []
+
+
 TELEMETRY_OFF_MACHINES = """\
 devices:
   - name: box
@@ -2799,6 +2912,7 @@ ACKED_WORKER = (
 @pytest.mark.parametrize(("harness", "argv"), [
     ("claude", ["claude", "-p", "--output-format", "stream-json", "--verbose"]),
     ("gemini", ["agy", *HARNESSES["gemini"][1:]]),
+    ("codex", CODEX_EXEC),
 ])
 def test_cli_job_run_does_not_steer_a_remote_run_with_telemetry_off(
     harness: str, argv: list[str], tmp_path: Path
