@@ -26,9 +26,16 @@ def test_every_fast_test_file_exists() -> None:
 
 
 def test_fast_selects_the_listed_files_and_no_other() -> None:
-    collected = _collected("-m", "fast", "tests/test_spec_approved_ready.py", "tests/test_pr_title.py")
+    collected = _collected(
+        "-m", "fast",
+        "tests/test_spec_approved_ready.py",
+        "tests/golden/test_shell_golden.py",
+        "tests/test_pr_title.py",
+    )
     assert collected, "a listed file has fast tests"
-    assert all(node.startswith("tests/test_spec_approved_ready.py::") for node in collected)
+    prefixes = ("tests/test_spec_approved_ready.py::", "tests/golden/test_shell_golden.py::")
+    assert all(node.startswith(prefixes) for node in collected)
+    assert any(node.startswith("tests/golden/test_shell_golden.py::") for node in collected)
 
 
 def test_pre_ready_runs_the_fast_tests_alongside_the_eval_report_check() -> None:

@@ -34,6 +34,7 @@ ALWAYS_INCLUDE: tuple[str, ...] = (
     "tests/test_fast_tests.py",
     "tests/test_repo_invariants.py",
     "tests/test_ci_workflow.py",
+    "tests/golden/test_shell_golden.py",
 )
 
 FULL_SUITE_PATHS: frozenset[str] = frozenset({
