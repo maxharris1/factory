@@ -362,11 +362,13 @@ class _LocalLaneTelemetry:
         lane_no: int,
         run_id: str,
         log: Callable[[str], None],
+        scenarios: tuple[str, ...] = (),
     ) -> None:
         self.lane_id = lane_id
         self.parent_job_id = parent_job_id
         self.lane_no = lane_no
         self.run_id = run_id
+        self.scenarios = scenarios
         self._log = log
         self._state_lock = threading.Lock()
         self._ready = threading.Event()
@@ -501,6 +503,7 @@ class _LocalLaneTelemetry:
                     _cleanup_proc(proc, stream)
                     return
                 session.stdout = None
+                session.watch_scenario_receipts(self.scenarios)
                 with self._state_lock:
                     if self._finished:
                         self._proc = None
@@ -2167,6 +2170,7 @@ class QaWorker:
             lane_no=row.lane_no,
             run_id=row.run_id,
             log=self.log,
+            scenarios=tuple(map(s_id, row.scenarios)),
         )
         if entry.start(
             queue=self.queue,

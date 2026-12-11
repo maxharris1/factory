@@ -466,6 +466,7 @@ _REPLAY_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
 HARNESS_SESSION_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 SCENARIO_ID = re.compile(r"(?:s|qa)-[1-9][0-9]{0,29}")
 SCENARIO_PHASES = frozenset({"start", "end"})
+_SCENARIO_RECEIPT = re.compile(r"(?<![\w-])(s-[1-9][0-9]{0,29})/(?:after-screenshot\.png|pass-test-output\.txt)(?![\w.-])")
 _T = TypeVar("_T")
 STEER_EVENT = "orch_steer"
 
@@ -3722,6 +3723,8 @@ class Summary:
     ):
         self.harness = harness
         self.replay = replay
+        self.receipt_scenarios: frozenset[str] = frozenset()
+        self.receipt_ends: list[str] = []
         self._replay_live = {"plan": "[]", "subagents": "[]"}
         self.scrub = scrub
         self.live = LiveRun() if text else None
@@ -4456,10 +4459,12 @@ class Summary:
                 call_id=replay_call_id, raw_call_id=raw_id, call_seq=call_seq, detail=detail,
             )
             self._command_activity(step, command)
+            self._note_receipts(command)
         else:
             path = data.get("file_path") or data.get("notebook_path")
             if name in _EDIT_TOOLS:
                 self._touch(path)
+                self._note_receipts(path)
             detail = self._path_detail(path) if name in _EDIT_TOOLS or name == "Read" else None
             step = self._step(
                 now, "tool", label, "running",
@@ -4474,6 +4479,12 @@ class Summary:
             self.skills.claude_tool(call_id, name, data)
         if self.live is not None:
             self.live.tool_use(name, call_id, data, now)
+
+    def _note_receipts(self, text: object) -> None:
+        if self.receipt_scenarios and isinstance(text, str):
+            self.receipt_ends.extend(
+                scenario_id for scenario_id in _SCENARIO_RECEIPT.findall(text) if scenario_id in self.receipt_scenarios
+            )
 
     @staticmethod
     def _claude_models(models: object) -> tuple[int, int, int] | None:
@@ -5282,7 +5293,10 @@ class Session:
                     if self.replay is not None:
                         self.replay.invalidate_pending()
                     self._warn("parse", f"telemetry: skipped an event ({type(exc).__name__})")
+                receipt_ends, self.summary.receipt_ends = self.summary.receipt_ends, []
             self._drain_replay()
+            for scenario_id in receipt_ends:
+                self.record_scenario(scenario_id, "end")
             immediate = False
             if not self.observe_only:
                 if self._limit is None:
@@ -5909,6 +5923,10 @@ class Session:
             self._drain_replay()
         except Exception as exc:
             self._warn("scenario", f"telemetry: scenario marker skipped ({type(exc).__name__})")
+
+    def watch_scenario_receipts(self, scenario_ids: Collection[str]) -> None:
+        with self._lock:
+            self.summary.receipt_scenarios = frozenset(scenario_ids)
 
     def _load_prior_scenarios(self, replay: Replay) -> bool:
         if self._prior_scenarios_loaded:
