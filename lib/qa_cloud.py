@@ -1774,8 +1774,8 @@ class QaWorker:
             prefix = lane_prefix(repo, row.run_id, row.lane_no) + LIVE_DIR
             keys = storage.list_keys(prefix)
         except (StorageError, ValueError) as exc:
-            self.log(f"{where}: checkpoints: {type(exc).__name__}: {_safe_log_detail(exc)}")
-            return True
+            self._note(row, f"checkpoints: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            return False
         sids = {s_id(item): s_id(item) for item in row.scenarios} | {item: s_id(item) for item in row.scenarios}
         pairs: dict[str, dict[str, str]] = {}
         for key in keys:
@@ -2451,11 +2451,11 @@ def _fetch(storage: Storage, key: str, cap: int) -> bytes | None:
 def _checkpoint_note(data: bytes | None, sids: Mapping[str, str], sid: str) -> tuple[str, str] | None:
     try:
         note = json.loads(data) if data is not None else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if (
         not isinstance(note, dict) or note.get("result") not in SCENARIO_RESULTS or not isinstance(note.get("note"), str)
-        or ("scenario" in note and sids.get(note["scenario"]) != sid)
+        or ("scenario" in note and (not isinstance(note["scenario"], str) or sids.get(note["scenario"]) != sid))
     ):
         return None
     return note["result"], note["note"]

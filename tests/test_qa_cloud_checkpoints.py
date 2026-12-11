@@ -160,3 +160,61 @@ def test_a_checkpoint_note_is_scrubbed_and_clipped(tmp_path: Path, replay_root: 
     [assistant] = [r for r in checkpoint_events(replay_root, lab) if r["kind"] == "assistant"]
     assert "[redacted" in assistant["text"]
     assert len(assistant["text"]) <= 400
+
+
+@pytest.mark.parametrize(
+    "bad_note",
+    [
+        json.dumps({"scenario": ["qa-1"], "result": "verified", "note": "x"}).encode(),
+        json.dumps({"scenario": {"id": "qa-1"}, "result": "verified", "note": "x"}).encode(),
+        json.dumps({"scenario": "qa-1", "result": ["verified"], "note": "x"}).encode(),
+        b"[" * 4000,
+        b"\xff\xfe not utf-8",
+    ],
+    ids=["scenario-list", "scenario-object", "result-list", "deeply-nested", "not-utf8"],
+)
+def test_a_malformed_note_is_skipped_without_losing_its_image_or_sibling_checkpoints(
+    tmp_path: Path, replay_root: Path, bad_note: bytes,
+) -> None:
+    lab = checkpoint_lab(tmp_path, replay_root, ids=2)
+    lab.storage.objects[live_key("qa-1.png")] = png()
+    lab.storage.objects[live_key("qa-1.json")] = bad_note
+    lab.storage.objects[live_key("qa-2.png")] = png()
+    lab.storage.objects[live_key("qa-2.json")] = note("qa-2", "the list is empty")
+    lab.tick()
+
+    events = checkpoint_events(replay_root, lab)
+    assert sorted(r["kind"] for r in events) == [
+        "assistant", "browser", "browser", "scenario",
+    ]
+    assert [r["id"] for r in events if r["kind"] == "scenario"] == ["s-2"]
+    assert [r["text"] for r in events if r["kind"] == "assistant"] == ["the list is empty"]
+    assert f"qa lane 1 of {RUN_ID}: checkpoint note for s-1 skipped" in lab.logs
+    assert not [line for line in lab.logs if "activity stream" in line]
+
+
+@pytest.mark.parametrize("activity", [True, False], ids=["activity", "checkpoints-only"])
+def test_a_listing_error_on_the_closing_drain_leaves_the_last_checkpoint_retryable(
+    tmp_path: Path, replay_root: Path, activity: bool,
+) -> None:
+    lab = checkpoint_lab(tmp_path, replay_root, activity=activity)
+    lab.tick()
+    assert checkpoint_events(replay_root, lab) == []
+    lab.storage.objects[live_key("qa-1.png")] = png()
+    lab.storage.objects[live_key("qa-1.json")] = note("qa-1", "the title shows")
+    list_keys = lab.storage.list_keys
+
+    def unavailable(prefix: str) -> list[str]:
+        raise StorageError("list qa/: 503")
+
+    lab.storage.list_keys = unavailable
+    lab.silent.clear()
+    lab.tick()
+    assert [lane[3] for lane in lab.lanes()] == ["reported"]
+    assert checkpoint_events(replay_root, lab) == []
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") != [(-1,)]
+
+    lab.storage.list_keys = list_keys
+    lab.tick(2)
+    assert sorted(r["kind"] for r in checkpoint_events(replay_root, lab)) == ["assistant", "browser", "scenario"]
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(-1,)]
