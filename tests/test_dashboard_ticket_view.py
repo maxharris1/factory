@@ -114,6 +114,7 @@ def _with_state(snapshot: dict, state: str) -> dict:
 @needs_node
 def test_the_job_view_is_the_run_view_and_its_host_is_the_same_node_across_five_polls(tmp_path: Path) -> None:
     snapshot = _live_snapshot(tmp_path, LIVE_ROW)
+    next(r for r in snapshot["running"] if r["ticket_id"] == "40")["telemetry"]["has_stream"] = True
     states = ["running", "stale", "dead", "running", "stale"]
     actions: list = [["mark", None], ["look", None], ["view", None]]
     for state in states:
