@@ -48,6 +48,7 @@ LANE_FILES_MAX = 200
 MISMATCH_RANK = {"sha256": 4, "size": 3, "missing": 2, "invalid network.json": 1, "bad path": 0}
 
 _SHA = re.compile(r"[0-9a-f]{7,40}")
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _CRITERION = re.compile(r"ac-[1-9][0-9]*")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _LANE_KINDS = frozenset(get_args(SliceKind))
@@ -87,10 +88,13 @@ def read_qa_run_detail(
         "pr_number": _positive_int(detail.get("pr_number")),
         "round": row["round"],
         "head_sha_short": _short_sha(row["head"]),
+        "head_parts": _sha_parts(row["head"]),
         "base_sha_short": _short_sha(detail.get("base_commit")),
         "state": row["state"],
         "verdict": row["result"],
         "cause": row["cause"],
+        "arm": row["arm"] if isinstance(row["arm"], str) else None,
+        "has_comment": row["comment_id"] is not None,
         "reason": _scrub(row["reason"], REASON_LIMIT),
         "ruling": row["ruling"],
         "ruled_by": _scrub(row["ruled_by"], RULED_BY_LIMIT),
@@ -201,6 +205,10 @@ def _scrub(value: object, limit: int) -> str | None:
 
 def _short_sha(value: object) -> str | None:
     return value[:12] if isinstance(value, str) and _SHA.fullmatch(value) else None
+
+
+def _sha_parts(value: object) -> list[str] | None:
+    return [value[:20], value[20:]] if isinstance(value, str) and _FULL_SHA.fullmatch(value) else None
 
 
 def _positive_int(value: object) -> int | None:
