@@ -90,12 +90,24 @@ def _dispatcher(tmp_path: Path, refused: tuple[str, ...]) -> tuple[Dispatcher, S
     ],
 )
 def test_review_is_queued_for_the_reviewer_choose_route_picked(
-    tmp_path: Path, configure, refused, reviewer: tuple[str, str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configure, refused, reviewer: tuple[str, str]
 ) -> None:
+    from lib.role_router import central_routing
+
     config = configure(_root_factory())
     refused_harnesses = refused()
+    routing = None
+    if config.routing is not None and config.routing.slots:
+        base = central_routing()
+        assert base is not None
+        routing = replace(
+            base,
+            roles={**base.roles, **{slot: "inherit" for slot in config.routing.slots}},
+        )
+        monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: routing)
     decision = choose_route(
         RouteRequest(config, "high", False, "feature", ("x.py",)),
+        routing=routing,
         refused_harnesses=refused_harnesses,
     )
     assert (decision.reviewer_harness, decision.reviewer_model) == reviewer

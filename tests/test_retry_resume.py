@@ -77,6 +77,25 @@ def test_retry_retires_the_failure_t6_left_unsettled(tmp_path: Path) -> None:
     assert b.queue.claim("codex") is not None
 
 
+def test_retry_fix_replay_advances_head_on_same_builder(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    _stuck_fix_with_unsettled_failure(b, p)
+
+    p.push(sha(2))
+    b.post(p, "retry-fix", REASON, "grok-login")
+    b.now[0] += 600
+    b.poll()
+
+    assert b.outcome("retry-fix") == "queued-retry-fix"
+    replayed = b.claim("claude")
+    assert replayed.request.action == "fix"
+    assert replayed.request.head == sha(2)
+    detail = json.loads(replayed.request.detail or "{}")
+    assert detail["head"] == sha(2)
+    assert detail["resume"] is True
+
+
 def test_retry_after_update_failed_2_queues_another_update(tmp_path: Path) -> None:
     b = Board(tmp_path)
     p = b.open("42", sha(1))

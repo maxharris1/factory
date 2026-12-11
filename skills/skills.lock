@@ -587,7 +587,7 @@ factory:
   headless-engineering/SKILL.md: ab341851b0f8c77373522249800048a2bc63fd321d4e0bf7f64bc166ce984338
   headless-plan/SKILL.md: 5e1c946c46958498decec5109df3681e0809f42de655a6abeba63fed823a3496
   headless-review/SKILL.md: d2b5780faea43a069b215be648b7bda2e97423aa612affcae07d4a4ef4c336c3
-  orchestrator/SKILL.md: 31eca7b8eb280ed5fb3cce9808a22b829c9a6b1843887f3571a95211a08a1525
+  orchestrator/SKILL.md: 63f29c30c3cd3e2c11886e096cbe8dc36d876d6aabc04580a21d8bc4991984f8
   verify-factory/SKILL.md: 41945f3fdf194232a6f35d3bbce9b48ccbae111b105b43dc58383d0f915d59ea
   verify-factory/browser_errors.py: 59fa58613fd4714de802d469429a161a5471582ae583cf060befd29cb10ad22f
   verify-factory/features/README.md: 5474ba8087b4a3261e0b15a4954b0a6cd592ff3988fe55658fcc7acb9a01792a

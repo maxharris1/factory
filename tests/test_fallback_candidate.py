@@ -157,9 +157,15 @@ def test_off_sets_ignore_factory_override_and_legacy_fallback(action, legacy):
     override = FactoryRouting(slots={action: (("gemini", "gemini-override", "high"),)})
     off = {"gemini", legacy.harness}
     select = partial(pick, action=action, off_build=off, off_review=off)
+    # When central routing defines the slot, factory routing overrules factory.md slots.
     assert select(
         factory=replace(base, routing=override),
         central=RoutingConfig("medium", {action: (CURSOR,)}),
+    ) == CURSOR
+    # When central routing specifies inherit, factory.md slots act as fallback before legacy.
+    assert select(
+        factory=replace(base, routing=override),
+        central=RoutingConfig("medium", {action: "inherit"}),
     ) == Candidate("gemini", "gemini-override", "high")
     assert select(factory=base, central=RoutingConfig("medium", {action: "inherit"})) == legacy
 

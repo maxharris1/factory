@@ -599,9 +599,12 @@ def test_skill_distinguishes_central_routing_pool_from_legacy_schema_order() -> 
         c,
         routing=FactoryRouting(slots={"review": (("gemini", None, None), ("claude", None, None))}),
     )
+    from lib.role_router import central_routing
+    inherited_review = replace(central_routing(), roles={**central_routing().roles, "review": "inherit"})
     assert (
         choose_route(
             RouteRequest(cfg, "low", False, "re-review", ("x",), built_by=("codex", None)),
+            routing=inherited_review,
             refused_harnesses=(),
         ).reviewer_harness
         == "gemini"

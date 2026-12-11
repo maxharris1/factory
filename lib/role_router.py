@@ -8,7 +8,8 @@ Codex, Gemini, and Cursor, with:
 - mechanical cross-family review enforcement (filtering out any candidate
   whose resolved model family matches the builder's family, failing closed),
 - automatic filtering of refused or unavailable harnesses,
-- per-repo `factory.md` override precedence and legacy `builder:`/`reviewer:`
+- central routing (`saved_pools` / `config/routing.yml`) precedence ahead of
+  per-repo `factory.md` `routing.slots` and legacy `builder:`/`reviewer:`
   fallback when `config/routing.yml` is absent or specifies `inherit`, and
 - strict token validation before adding model/effort flags to harness argv.
 """
@@ -717,12 +718,12 @@ SlotSource = Literal["factory-override", "routing.yml", "factory-fallback"]
 def _pool(
     role: str, routing: RoutingConfig | None, factory: FactoryConfig | None, budget: str
 ) -> tuple[tuple[Candidate, ...], SlotSource, bool]:
-    override = _factory_override_entry(factory, role)
-    if override is not None and override != "inherit":
-        return override, "factory-override", False
     central, central_source = _central_entry(routing, role, budget) if routing is not None else (None, "roles")
     if central is not None and central != "inherit":
         return central, "routing.yml", central_source == "roles"
+    override = _factory_override_entry(factory, role)
+    if override is not None and override != "inherit":
+        return override, "factory-override", False
     return _legacy_fallback(factory, role), "factory-fallback", False
 
 
@@ -761,8 +762,8 @@ def resolve_slot(
     """Resolve the best eligible `(harness, model, effort)` for `role`.
 
     Precedence:
-    1. Per-repo `factory.md` `routing.slots` override (unless `"inherit"`).
-    2. Saved role pool, then `config/routing.yml` (`budget_overrides[budget]` then `roles`, unless `"inherit"`).
+    1. Saved role pool, then `config/routing.yml` (`budget_overrides[budget]` then `roles`, unless `"inherit"`).
+    2. Per-repo `factory.md` `routing.slots` fallback (when central routing is absent or `"inherit"`).
     3. Legacy `factory.md` `builder:` / `reviewer:` fallback.
 
     For `role == "review"` with `built_by` provided, mechanically filters out

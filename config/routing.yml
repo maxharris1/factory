@@ -8,9 +8,11 @@
 #   family (anthropic / openai / google / xai) and fails closed if none is eligible.
 # - Harnesses listed in orch.yml `refused_harnesses` (or currently paused /
 #   unavailable) are skipped automatically in preference order.
-# - Individual repositories may override `budget` or specific slots via an
-#   optional `routing:` block in `factory.md`, or specify `inherit` to fall back
-#   to legacy `builder:` / `reviewer:` front matter.
+# - Factory routing (saved Mission Control mix and `config/routing.yml`) takes
+#   precedence over per-repo `factory.md` `routing.slots`. Individual
+#   repositories may still choose a `budget` via `routing:` in `factory.md`,
+#   and `routing.slots` / legacy `builder:` / `reviewer:` act as fallbacks when
+#   `config/routing.yml` is absent or specifies `inherit`.
 # - `shares.gemini` sends a share of builds and reviews to Gemini
 #   (docs/decisions/1830-gemini-shares.md). `roles.review` is the default
 #   order; a won draw is the only thing that puts Gemini first. Set `build` or

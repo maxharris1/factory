@@ -501,7 +501,7 @@ def _launched(text_path: Path, role: str, factory, waiter: tuple[str, ...]) -> e
 
 
 @pytest.mark.parametrize(("text", "extra", "builder", "source", "runs"), [
-    (ROUTING, SONNET_SLOT, "  harness: claude\n", "factory-override",
+    (INHERITED_BUILD, SONNET_SLOT, "  harness: claude\n", "factory-override",
      {"model": "claude-sonnet-4-6", "model_source": "factory.md", "effort": "medium", "effort_source": "factory.md"}),
     (INHERITED_BUILD, "routing:\n  budget: medium\n", SONNET_BUILDER, "factory-fallback",
      {"model": "claude-sonnet-4-6", "model_source": "factory.md", "effort": "low",
@@ -644,7 +644,8 @@ def test_a_repository_budget_reports_routing_yml_at_that_budget(tmp_path: Path) 
 
 
 def test_the_plan_row_plans_on_a_repositorys_own_builder(tmp_path: Path) -> None:
-    matrix = _matrix(tmp_path, TWO_PLANS, BOTH_WAITERS, {"acme/widgets": RepoRouting.of(_factory(CODEX_BUILD))})
+    inherited_build = re.sub(r"  build:\n(?:    .*\n)+", "  build: inherit\n", TWO_PLANS)
+    matrix = _matrix(tmp_path, inherited_build, BOTH_WAITERS, {"acme/widgets": RepoRouting.of(_factory(CODEX_BUILD))})
     plan = _row(matrix, "plan")
     assert plan["candidates"][1]["plans_for"] == []
     [entry] = plan["repos"]
