@@ -99,8 +99,16 @@ not-found, and a database that cannot be read 503 unavailable. Outside
 direct mode the route is 404 not-found. A reported run's detail is cached
 per run id for 60 seconds, at most 64 runs at a time, and served without
 opening the database while its files are unchanged; after any commit the
-run's state is checked first, so a run that left reported reads live. Every
-other state reads the database on each request.
+run's state and ruling are checked first, so a run that left reported or was
+ruled reads live. Every other state reads the database on each request.
+POST /api/qa/runs/<run_id>/ruling, in direct mode with a settings spool,
+takes {"ruling": "right" | "wrong", "reason": optional text of at most 2,000
+characters} from the signed-in approver under the POST /api/settings gate.
+A run id outside [0-9a-f]{32} is 400 bad-run-id, a bad body 400, an unknown
+run 404 not-found and a run that has not reported 409 not-reported.
+Otherwise it spools one qa-ruling request (actor = the session's login),
+drops the run's cached detail and answers 202 {"queued": true}. Without a
+spool or outside direct mode the route is 404 not-found.
 Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
 outside the standard library is imported unless DASHBOARD_STEER_SPOOL is set.
 
@@ -877,6 +885,8 @@ JOB_BROWSER_FRAME = re.compile(r"/api/jobs/([^/]+)/browser/frames/([^/]+)\.jpg")
 STEER_PATH = re.compile(r"/api/jobs/([^/]+)/steer")
 QA_RUN_DETAIL_PATH = re.compile(r"/api/qa/runs/([^/]+)")
 QA_RUN_DETAIL_ID = re.compile(r"[0-9a-f]{32}")
+QA_RULING_PATH = re.compile(r"/api/qa/runs/([^/]+)/ruling")
+QA_RULING_REASON_LIMIT = 2000
 
 
 class _Tail:
@@ -1231,6 +1241,9 @@ class DirectSource:
             return self._qa_details.read(run_id)
         except self._unavailable:
             raise ApiError(503, "unavailable") from None
+
+    def forget_qa_run(self, run_id: str) -> None:
+        self._qa_details.forget(run_id)
 
     def warm(self) -> None:
         self._snapshot.warm()
@@ -3894,7 +3907,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         assert isinstance(self.server, SnapshotServer)
         actions = self.server.actions
         path = urlsplit(self.path).path
-        if actions is None and STEER_PATH.fullmatch(path):
+        if actions is None and (STEER_PATH.fullmatch(path) or QA_RULING_PATH.fullmatch(path)):
             self._json(404, {"error": "not-found"})
             return
         if actions is None:
@@ -3903,6 +3916,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         route = self.server.post_routes.get(path)
         if route is None and self.server.steer is not None and STEER_PATH.fullmatch(path):
             route = (SnapshotHandler._steer, True)
+        if (route is None and self.server.spool is not None and isinstance(self.server.source, DirectSource)
+                and QA_RULING_PATH.fullmatch(path)):
+            route = (SnapshotHandler._qa_ruling, True)
         if route is None or not actions.allows(self._action_client()):
             self._json(404, {"error": "not-found"})
             return
@@ -4011,6 +4027,33 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             self._json(exc.status, exc.body)
             return
         self._json(200, detail)
+
+    def _qa_ruling(self, actions: Actions, session: Session | None, payload: dict):
+        assert session is not None and isinstance(self.server, SnapshotServer)
+        require_approver(actions, session)
+        run_id = QA_RULING_PATH.fullmatch(urlsplit(self.path).path)[1]
+        if QA_RUN_DETAIL_ID.fullmatch(run_id) is None:
+            raise ApiError(400, "bad-run-id")
+        if not {"ruling"} <= payload.keys() <= {"ruling", "reason"}:
+            raise ApiError(400, "bad-keys")
+        if payload["ruling"] not in ("right", "wrong"):
+            raise ApiError(400, "bad-ruling")
+        if "reason" in payload and not (
+            _is_utf8_string(payload["reason"]) and len(payload["reason"]) <= QA_RULING_REASON_LIMIT
+        ):
+            raise ApiError(400, "bad-reason")
+        source = self.server.source
+        assert isinstance(source, DirectSource)
+        detail = source.qa_run_detail(run_id)
+        if detail is None:
+            raise ApiError(404, "not-found")
+        if detail["state"] != "reported":
+            raise ApiError(409, "not-reported")
+        request = {**payload, "target": "qa-ruling", "run_id": run_id,
+                   "id": secrets.token_urlsafe(16), "actor": session.login}
+        self.server.spool.submit(request, applied_ids(read_status(source)))
+        source.forget_qa_run(run_id)
+        return 202, {"queued": True}, []
 
     def _job_stream(self, actions: Actions, client_ip: str, job_id: str) -> None:
         if not self._require_replay_approver(actions, client_ip):
