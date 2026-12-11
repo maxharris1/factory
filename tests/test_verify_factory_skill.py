@@ -622,13 +622,13 @@ def test_mission_control_journey_selects_by_address_and_falls_back_on_a_foreign_
         "`fix r1 claude live` cell has `aria-current=\"true\"`",
         "the `qa r1 passed` cell's link",
         "Open `/ticket.html#t=maxharris1%2Ffactory%234&job=<that id>`",
-        "only the `fix r1 claude live` cell has `aria-current=\"true\"`, the `Live run` panel "
-        "(`[data-sec=\"liverun\"]`) is visible in `section#tk-view`, and the address still ends `&job=<that id>`",
+        "only the `fix r1 claude live` cell has `aria-current=\"true\"`, the run view (`#tk-view .rv`) shows "
+        "`Open live transcript` for the running job, and the address still ends `&job=<that id>`",
         "the click and Back load no new document",
         "a script error here fails the journey",
     ):
         assert phrase in step, phrase
-    assert "lib/dashboard_static/js/ticket_view.js" in parse_source_paths(doc)
+    assert {"lib/dashboard_static/js/ticket_view.js", "lib/dashboard_static/js/run_view.js"} <= set(parse_source_paths(doc))
 
     jobs = _seeded_job_ids(tmp_path)
     assert [len(job) for job in jobs["4"]] == [32, 32, 32]

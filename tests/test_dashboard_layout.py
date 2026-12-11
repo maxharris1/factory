@@ -439,7 +439,7 @@ def test_every_running_and_queued_job_opens_on_its_ticket_page(tmp_path: Path) -
         article = _story(tmp_path / row["job"], snapshot, _query(ticket_address(row)))
         assert article.startswith(
             f'<article class="jobpage ticketpage st-page" data-ticket="{ticket_address(row)}">'), row["job"]
-        assert 'id="liverun-job-' in article, row["job"]
+        assert 'data-px-key="job-' in article, row["job"]
     board = _section(html, "mc-tk-body") + _section(html, "mc-tk-shipped-body")
     for row in snapshot["tickets"]:
         assert f'href="{ticket_page_href(row)}"' in board, ticket_address(row)
@@ -672,7 +672,7 @@ def test_jobs_on_a_database_without_ticket_tables_still_render(tmp_path: Path) -
     # bridge, so it stays a jump.
     assert job["flow"]["path"] == ["intake", "review"]
     pages = render_pages(snapshot)
-    assert 'id="liverun-job-r-codex-"' in _story(
+    assert 'data-px-key="job-r-codex-"' in _story(
         tmp_path / "story", snapshot, _query(ticket_address(_job_row(snapshot, "r-codex-")))
     )
     assert "3/3" in _text(_section(_no_script(pages[FLOOR_PAGE]), "fl-work"))

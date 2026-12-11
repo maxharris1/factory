@@ -1,7 +1,7 @@
 """Job telemetry on the dashboard (issue #93, lib/dashboard_telemetry.py).
 
-The Story live-run counters, "no telemetry" for a job without a row (or a
-database without the table), the rollup per harness, repo and job with the
+The telemetry rows in status.json, "no telemetry" for a database without
+the table, the rollup per harness, repo and job with the
 report's usage panel, value checks and redaction, and the page script
 drawing the same.
 """
@@ -34,14 +34,7 @@ from tests.dashboard_test_support import (
     needs_node,
 )
 from tests.test_dashboard_report import IDS as REPORT_IDS
-from tests.test_dashboard_story import _panel, _query, _run as _story_run
 from tests.test_telemetry import _todos, _use, readable
-
-CODEX = "maxharris1/cleffy#13"
-
-
-def _liverun(tmp_path: Path, snapshot: dict) -> str:
-    return _panel(_story_run(tmp_path, snapshot, _query(CODEX))["html"]["storyview"], "liverun")
 
 
 def _usage(snapshot: dict) -> str:
@@ -52,21 +45,16 @@ def _usage_script(tmp_path: Path, snapshot: dict) -> str:
     return _run_page(tmp_path, snapshot, "report", REPORT_IDS)["html"]["mc-rp-usage"]
 
 
-@needs_node
 def test_a_database_without_the_table_shows_no_telemetry(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     snapshot = collect_snapshot(db, log, now=NOW)
     assert all(row["telemetry"] is None for row in snapshot["running"] + snapshot["queued"])
     assert snapshot["telemetry"]["state"] == "none"
     assert snapshot["telemetry"]["totals"]["jobs"] == 0
-    liverun = _liverun(tmp_path, snapshot)
-    assert "Live run" in liverun and '<p class="empty">no telemetry</p>' in liverun
-    assert "lr-tile" not in liverun
     usage = _usage(snapshot)
     assert "Where the tokens went" in usage and '<p class="mc-rp-empty">no telemetry</p>' in usage
 
 
-@needs_node
 def test_a_running_job_gets_its_counters_and_no_step_feed(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     add_telemetry(db, "r-codex-review")
@@ -88,25 +76,14 @@ def test_a_running_job_gets_its_counters_and_no_step_feed(tmp_path: Path) -> Non
         ("error", "command", 40),
         ("running", "mcp:github.get_pr", 5),
     ]
-    article = _liverun(tmp_path, snapshot)
-    for needle in ("<b>25k</b><span>tokens in · 99% cached</span>", "<b>1.2k</b><span>tokens out</span>",
-                   "<b>no data</b><span>cost so far</span>", "<b>2 files · 7 commands</b><span>touched and run</span>"):
-        assert needle in article, needle
-    for gone in ("shell ×7", "file_change", "mcp:github.get_pr", "edit 2 files", "tele-steps", "tele-tools",
-                 "turns", "tests pass / fail"):
-        assert gone not in article, gone
 
 
-@needs_node
-def test_a_job_with_a_row_but_no_events_shows_its_tiles(tmp_path: Path) -> None:
+def test_a_job_with_a_row_but_no_events_reports_zero_events(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     add_telemetry(db, "r-codex-review", events=0, last_event_at=None, steps="[]", tokens_in=0, tokens_cached=0,
                   tokens_out=0, files_touched=0, commands=0)
     snapshot = collect_snapshot(db, log, now=NOW)
     assert _running(snapshot)["13"]["telemetry"]["events"] == 0
-    article = _liverun(tmp_path, snapshot)
-    assert "<b>no data</b><span>tokens in</span>" in article
-    assert "<b>0 files · 0 commands</b><span>touched and run</span>" in article
 
 
 def test_secrets_and_bad_values_in_the_table_never_reach_the_snapshot(tmp_path: Path) -> None:
@@ -572,7 +549,7 @@ def test_a_secret_is_redacted_whole_before_any_later_transform(tmp_path: Path, s
 
 
 @needs_node
-def test_script_draws_the_counters_on_the_ticket_page_and_the_rollup(tmp_path: Path) -> None:
+def test_script_draws_the_rollup(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     add_telemetry(db, "r-codex-review")
     add_telemetry(
@@ -580,12 +557,6 @@ def test_script_draws_the_counters_on_the_ticket_page_and_the_rollup(tmp_path: P
         updated_at=NOW - 100, exit_code=0, exit_reason="success; exit 0",
     )
     snapshot = collect_snapshot(db, log, now=NOW)
-    liverun = _liverun(tmp_path / "story", snapshot)
-    for needle in ("Live run", "25k", "tokens in · 99% cached", "1.2k", "2 files · 7 commands"):
-        assert needle in liverun, needle
-    assert '<div class="lr"' in liverun
-    for gone in ("shell ×7", "file_change", "mcp:github.get_pr", "edit 2 files", "tele-steps", "tele-tools"):
-        assert gone not in liverun, gone
     usage = _usage_script(tmp_path / "report", snapshot)
     assert usage == _usage(snapshot)
     for needle in ("Where the tokens went", "$0.42", report.tokens_view(snapshot).foot):
@@ -593,10 +564,9 @@ def test_script_draws_the_counters_on_the_ticket_page_and_the_rollup(tmp_path: P
 
 
 @needs_node
-def test_script_shows_no_telemetry_for_a_job_without_a_row(tmp_path: Path) -> None:
+def test_script_shows_no_telemetry_without_a_row(tmp_path: Path) -> None:
     db, log = seeded(tmp_path)
     snapshot = collect_snapshot(db, log, now=NOW)
-    assert "no telemetry" in _liverun(tmp_path / "story", snapshot)
     assert "no telemetry" in _usage_script(tmp_path / "report", snapshot)
 
 

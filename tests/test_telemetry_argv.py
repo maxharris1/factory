@@ -22,9 +22,7 @@ import pytest
 from lib import dashboard_telemetry, telemetry
 from lib.dashboard_pages import report
 from lib.telemetry import STREAM_REASONS, Scrubber, Summary, stream_flags, stream_flags_line
-from tests.dashboard_test_support import needs_node
 from tests.pool_helpers import LOCAL_BOX_MACHINES
-from tests.test_dashboard_story import RUNNING, _fixture, _panel, _query, _story
 from tests.test_telemetry import _orch, _row, _running_job, _session, fixture_lines
 
 CLAUDE_FLAGS = ["--output-format", "stream-json", "--verbose"]
@@ -207,8 +205,7 @@ def test_a_stream_without_usage_stores_tokens_unknown(harness: str, fixture: str
     assert reported.row()["tokens_unknown"] == 0
 
 
-@needs_node
-def test_the_dashboard_shows_no_data_for_a_job_without_usage(tmp_path: Path) -> None:
+def test_the_report_shows_no_data_for_a_job_without_usage(tmp_path: Path) -> None:
     session, db, _, _ = _session(tmp_path)
     for event in _without_usage("claude_stream.jsonl"):
         session.consume(io.BytesIO((json.dumps(event) + "\n").encode()))
@@ -222,14 +219,6 @@ def test_the_dashboard_shows_no_data_for_a_job_without_usage(tmp_path: Path) -> 
     recent = rollup["recent"][0]
     assert recent["tokens_known"] is False
     assert rollup["totals"]["unmetered_jobs"] == 1
-    story_dir = tmp_path / "story"
-    story_dir.mkdir()
-    story_shot = _fixture(story_dir)
-    row = next(r for r in story_shot["running"] if f"{r['repo']}#{r['ticket_id']}" == RUNNING)
-    row["telemetry"] = recent
-    panel = _panel(_story(story_dir, story_shot, _query(RUNNING)), "liverun")
-    assert panel is not None
-    assert "<b>no data</b><span>tokens in</span>" in panel and "<b>no data</b><span>tokens out</span>" in panel
     page = report._tokens_html(report.tokens_view({"telemetry": rollup}))
     assert "1 report no token usage" in page
 

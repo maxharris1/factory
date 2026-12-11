@@ -607,15 +607,12 @@ def test_what_can_happen_next_lists_the_successors_of_a_shipped_ticket_s_state(t
 
 @needs_node
 @pytest.mark.parametrize("kind", list(TRACKED))
-def test_live_run_shows_for_a_running_or_queued_ticket_only(tmp_path: Path, kind: str) -> None:
-    panel = _panel(_story(tmp_path, _fixture(tmp_path), _query(TRACKED[kind])), "liverun")
-    if kind in ("running", "queued"):
-        assert panel and "Live run" in panel
-    else:
-        assert panel is None
+def test_every_ticket_shows_the_run_view_and_no_live_run_panel(tmp_path: Path, kind: str) -> None:
+    markup = _story(tmp_path, _fixture(tmp_path), _query(TRACKED[kind]))
+    assert _panel(markup, "liverun") is None and "Live run" not in markup
+    assert '<div class="rv-side"><div class="rv-rail" id="run-rail"></div></div>' in markup
 
 
-LIVE_FIELDS = ("plan", "current_task", "last_finished", "subagents")
 LIVE_PLAN = [
     {"text": "Read the codex verdict", "status": "done"},
     {"text": "Rerun the golden digests", "status": "done"},
@@ -634,17 +631,6 @@ LIVE_ROW = {
     "current_task": "Port the tile grid to classes", "last_finished": "Rerun the golden digests",
     "subagents": json.dumps(LIVE_AGENTS),
 }
-LIVE_FIXTURES = {
-    "none": None,
-    "counters": dict.fromkeys(LIVE_FIELDS),
-    "empty-lists": {"plan": "[]", "subagents": "[]", "current_task": None, "last_finished": None},
-    "live": LIVE_ROW,
-    "tokens-unknown": {**dict.fromkeys(LIVE_FIELDS), "tokens_in": 0, "tokens_cached": 0, "tokens_out": 0,
-                       "tokens_unknown": 1},
-    "no-cost": {**LIVE_ROW, "cost_usd": None, "subagents": None},
-}
-LIVE_SAMPLE = ("Read the review", "Reproduce the failing test", "Fixing finding", "find every caller",
-               "run the slow tests", "Explore", "184k", "6.9k", "$0.42", "82%", "Sample content", "Handed off")
 
 
 def _live_snapshot(tmp_path: Path, row: dict | None) -> dict:
@@ -654,110 +640,6 @@ def _live_snapshot(tmp_path: Path, row: dict | None) -> dict:
     if row is not None:
         add_telemetry(db, "h-review2", **row)
     return collect_snapshot(db, log, now=NOW)
-
-
-def _live_panel(tmp_path: Path, snapshot: dict) -> str:
-    panel = _panel(_story(tmp_path, snapshot, _query(RUNNING)), "liverun")
-    assert panel and "Live run" in panel
-    return panel
-
-
-@needs_node
-def test_live_run_tiles_and_live_text_come_from_telemetry(tmp_path: Path) -> None:
-    text = _text(_live_panel(tmp_path, _live_snapshot(tmp_path, LIVE_ROW)))
-    for needle in ("184k", "tokens in · 82% cached", "6.9k", "tokens out", "$0.42", "cost so far",
-                   "3 files · 6 commands", "touched and run", "working on", "Port the tile grid to classes",
-                   "last finished: Rerun the golden digests", "2 of 6 done", "1 spawned · 1 running",
-                   "comment-sicko", "Sweep the diff for narration", "running"):
-        assert needle in text, needle
-
-
-@needs_node
-@pytest.mark.parametrize(
-    "field, value, before, after",
-    [
-        ("tokens_in", 2_500_000, "184k", "2.5M"),
-        ("tokens_out", 999, "6.9k", "999"),
-        ("cost_usd", 1.0061, "$0.42", "$1.01"),
-        ("commands", 11, "6 commands", "11 commands"),
-        ("current_task", "Render both screenshots", 'lr-task">Port the tile grid', 'lr-task">Render both screenshots'),
-    ],
-)
-def test_live_run_each_tile_and_line_follows_its_own_field(tmp_path: Path, field, value, before, after) -> None:
-    base = _live_panel(tmp_path / "a", _live_snapshot(tmp_path / "a", LIVE_ROW))
-    changed = _live_panel(tmp_path / "b", _live_snapshot(tmp_path / "b", {**LIVE_ROW, field: value}))
-    assert before in base and before not in changed and after in changed
-    assert base.count('class="lr-tile"') == changed.count('class="lr-tile"') == 4
-
-
-@needs_node
-def test_live_run_no_telemetry_says_no_telemetry(tmp_path: Path) -> None:
-    panel = _live_panel(tmp_path, _live_snapshot(tmp_path, None))
-    assert panel.split("</h2>", 1)[1] == '<p class="empty">no telemetry</p>'
-
-
-@needs_node
-def test_live_run_counters_only_shows_tiles_and_no_task_text(tmp_path: Path) -> None:
-    panel = _live_panel(tmp_path, _live_snapshot(tmp_path, LIVE_FIXTURES["counters"]))
-    assert panel.count('class="lr-tile"') == 4
-    assert "25k" in panel and "tokens in · 99% cached" in panel and "1.2k" in panel
-    assert "no data</b><span>cost so far" in panel and "2 files · 7 commands" in panel
-    for gone in ("working on", "last finished", "Its plan", "Sub-agents", "working alone so far",
-                 "no task in progress", "<li", "lr-kind", "lr-head", "<canvas"):
-        assert gone not in panel, gone
-
-
-@needs_node
-@pytest.mark.parametrize("name", LIVE_FIXTURES)
-def test_live_run_renders_no_sample_data_and_handles_edge_fixtures(tmp_path: Path, name: str) -> None:
-    panel = _live_panel(tmp_path, _live_snapshot(tmp_path, LIVE_FIXTURES[name]))
-    allowed = {"live": {"184k", "6.9k", "$0.42", "82%"}, "no-cost": {"184k", "6.9k", "82%"}}.get(name, set())
-    for sample in LIVE_SAMPLE:
-        if sample not in allowed:
-            assert sample not in panel, sample
-    if name == "no-cost":
-        assert "working alone so far" not in panel and "no sub-agent data" in panel
-    if name == "empty-lists":
-        assert "working alone so far" in panel and "no plan yet" in panel and "no task in progress" in panel
-        assert "nothing yet" in panel
-    if name == "tokens-unknown":
-        assert re.findall(r"<b>([^<]*)</b>", panel)[:3] == ["no data", "no data", "no data"]
-
-
-@needs_node
-def test_live_run_escapes_hostile_live_text(tmp_path: Path) -> None:
-    evil = "<img onerror=alert(1)>"
-    panel = _live_panel(tmp_path, _live_snapshot(tmp_path, {
-        **LIVE_ROW, "current_task": evil,
-        "plan": json.dumps([{"text": evil, "status": "in_progress"}]),
-        "subagents": json.dumps([{"kind": evil, "description": evil, "status": "failed"}]),
-    }))
-    assert "<img" not in panel and panel.count("&lt;img onerror=alert(1)&gt;") == 4
-
-
-def _live_strips(panel: str) -> dict[str, tuple[str, bool]]:
-    return {key: (effect, 'data-still="true"' in tag)
-            for tag, effect, key in re.findall(r'(<canvas [^>]*data-px="([a-z0-9]+)"[^>]*data-px-key="live-([a-z]+)-[^"]*"[^>]*>)', panel)}
-
-
-def _break_live(snapshot: dict, change: str) -> None:
-    row = next(r for r in snapshot["running"] if r["job"] == "h-review")
-    if change == "overdue":
-        row["overdue"] = True
-    else:
-        row["job_state"] = change
-
-
-@needs_node
-@pytest.mark.parametrize("change", ["dead", "stale", "overdue"])
-def test_live_run_holds_broken_job_strips_still(tmp_path: Path, change: str) -> None:
-    snapshot = _live_snapshot(tmp_path, LIVE_ROW)
-    active = _live_panel(tmp_path / "active", snapshot)
-    assert _live_strips(active) == {"head": ("spin3", False), "plan": ("fill", False), "agent": ("scan", False)}
-    _break_live(snapshot, change)
-    panel = _live_panel(tmp_path / "broken", snapshot)
-    assert _live_strips(panel) == {"head": ("off", True), "plan": ("fill", True), "agent": ("off", True)}
-    assert re.search(r'data-px="fill"[^>]*data-progress="0.333"[^>]*data-px-key="live-plan-h-review"', panel)
 
 
 def _with_ci(snapshot: dict, pr: str, ci_pr: str | None = None, job_name: str = "statechart") -> dict:

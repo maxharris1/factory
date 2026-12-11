@@ -49,6 +49,19 @@ DETACH_HARNESS = _patched(STORY_HARNESS, [
      "        value: input ? input.value : null, focused: !!input && at === input}});\n"
      "    } else if (kind === 'record') {"),
     ("eval(script);", "ready = true;\neval(script);"),
+    ("    } else if (kind === 'record') {",
+     "    } else if (kind === 'view') {\n"
+     "      const host = inView(n => n.attrs.id === 'tk-view');\n"
+     "      const root = host.children[0];\n"
+     "      if (!window.rvRoot) window.rvRoot = root;\n"
+     "      const slots = {};\n"
+     "      ['run-head', 'run-thread', 'run-composer', 'run-rail'].forEach(id => {\n"
+     "        const n = find(host, x => x.attrs.id === id); slots[id] = n ? n.children.length : null; });\n"
+     "      const rail = find(host, x => x.attrs.id === 'run-rail');\n"
+     "      const strip = find(host, x => x.tagName === 'canvas');\n"
+     "      steps.push({view: {root: host.children.map(c => c.className), same: root === window.rvRoot, slots,\n"
+     "        rail_in: rail && rail.parentNode.className, strip: strip && strip.attrs['data-px']}});\n"
+     "    } else if (kind === 'record') {"),
 ])
 
 STUB = """
@@ -67,7 +80,7 @@ def _run(tmp_path: Path, snapshot: dict, actions: list, stub: bool = False) -> d
     assert 'data-page="story"' in render_pages(snapshot)["ticket.html"]
     script = render_static_assets(snapshot)["app.js"]
     if stub:
-        script = _patched(script, [("  tkRegister('job', TK_JOB);\n", "  tkRegister('job', TK_JOB);\n" + STUB)])
+        script = _patched(script, [("  tkRegister('job', RUN_VIEW);\n", "  tkRegister('job', RUN_VIEW);\n" + STUB)])
         actions = actions + [["mounts", None]]
     harness = _patched(DETACH_HARNESS, [("    } else if (kind === 'mark') {",
                                        "    } else if (kind === 'mounts') {\n"
@@ -88,20 +101,33 @@ def _with_commands(snapshot: dict, commands: int) -> dict:
     return {"running": running}
 
 
+RUN_SLOTS = ("run-head", "run-thread", "run-composer", "run-rail")
+
+
+def _with_state(snapshot: dict, state: str) -> dict:
+    running = copy.deepcopy(snapshot["running"])
+    row = next(r for r in running if r["ticket_id"] == "40")
+    row["job_state"] = state
+    return {"running": running}
+
+
 @needs_node
-def test_the_view_host_is_the_same_node_across_five_polls_and_its_content_updates(tmp_path: Path) -> None:
+def test_the_job_view_is_the_run_view_and_its_host_is_the_same_node_across_five_polls(tmp_path: Path) -> None:
     snapshot = _live_snapshot(tmp_path, LIVE_ROW)
-    actions: list = [["mark", None], ["look", None]]
-    for commands in range(7, 12):
-        actions += [["poll", _with_commands(snapshot, commands)], ["look", None]]
-    looks = _looks(_run(tmp_path, snapshot, actions))
-    assert len(looks) == 6
+    states = ["running", "stale", "dead", "running", "stale"]
+    actions: list = [["mark", None], ["look", None], ["view", None]]
+    for state in states:
+        actions += [["poll", _with_state(snapshot, state)], ["look", None], ["view", None]]
+    out = _run(tmp_path, snapshot, actions)
+    looks, views = _looks(out), [step["view"] for step in out["steps"] if "view" in step]
+    assert len(looks) == len(views) == 6
     assert all(look["same"] for look in looks), "every poll keeps the one #tk-view node"
     assert looks[-1]["detaches"] == 0, "no poll took #tk-view out of the page"
-    texts = [look["text"] for look in looks]
-    assert "Live run" in texts[0] and "6 commands" in texts[0]
-    for commands, text in zip(range(7, 12), texts[1:]):
-        assert f"{commands} commands" in text, text
+    assert all(v["root"] == ["rv"] and v["same"] for v in views), "the run view mounts once and is never rebuilt"
+    assert all(v["slots"] == dict.fromkeys(RUN_SLOTS, 0) for v in views), "head, thread, composer and rail are empty"
+    assert all(v["rail_in"] == "rv-side" for v in views)
+    assert all("Live run" not in look["text"] and "commands" not in look["text"] for look in looks)
+    assert [v["strip"] for v in views] == ["scan", "scan", "decay", "static", "scan", "decay"], "the strip follows the job state"
 
 
 @needs_node
@@ -167,9 +193,9 @@ def test_a_strip_cell_selects_its_job_and_back_returns_to_the_live_cell(tmp_path
     live, oldest, back = strips
     assert live["current"] == [first["cells"][-1]] and live["current"][0].endswith(" live")
     assert (oldest["hash"], oldest["current"]) == (oldest_href, [first["cells"][0]])
-    assert "Live run" in live["view"] and "Live run" not in oldest["view"]
+    assert "Open live transcript" in live["view"] and "Open live transcript" not in oldest["view"]
     assert (back["hash"], back["current"]) == (HASH, live["current"])
-    assert "Live run" in back["view"]
+    assert "Open live transcript" in back["view"]
     assert [s["errors"] for s in strips] == [[], [], []] and "RELOAD" not in raw
 
 
@@ -181,7 +207,7 @@ def test_an_unknown_job_id_falls_back_to_the_default(tmp_path: Path, tail: str) 
     (strip,), raw = _pick(tmp_path, snapshot, HASH + tail, [LOOK])
     assert strip["hash"] == HASH + tail
     assert (strip["current"], strip["view"]) == (default["current"], default["view"])
-    assert "Live run" in strip["view"] and strip["errors"] == [] and "RELOAD" not in raw
+    assert "Open live transcript" in strip["view"] and strip["errors"] == [] and "RELOAD" not in raw
 
 
 QA_RUN = {"run": ["0123456789abcdef", "fedcba9876543210"], "runner": "claude-cloud", "arm": "primary",
@@ -194,6 +220,6 @@ QA_RUN = {"run": ["0123456789abcdef", "fedcba9876543210"], "runner": "claude-clo
 def test_a_qa_run_and_lane_select_by_address(tmp_path: Path, tail: str, lane: bool) -> None:
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     (strip,), _ = _pick(tmp_path, snapshot, HASH + "&qa=0123456789abcdeffedcba9876543210" + tail, [LOOK], [QA_RUN])
-    assert "QA PASS" in strip["view"] and "Live run" not in strip["view"]
+    assert "QA PASS" in strip["view"] and "Open live transcript" not in strip["view"]
     assert ("lane 2 of 2" in strip["view"]) is lane
     assert strip["errors"] == []
