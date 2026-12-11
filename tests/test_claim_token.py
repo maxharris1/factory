@@ -451,6 +451,99 @@ def test_a_retired_run_leaves_the_later_claims_telemetry_alone(
     assert (later[0][3][2] is None) == (later_state == "running")
 
 
+def test_a_retired_claim_cannot_record_the_later_claims_steerability(tmp_path: Path) -> None:
+    from lib import job_token
+    from lib.queue import ClaimProofError, Proof
+    from tests.test_waiter import enqueue, local_pool, make_queue
+
+    db, queue = make_queue(tmp_path)
+    pool = local_pool(queue)
+    job_id = enqueue(queue, "steer-reclaim")
+    old, old_hash = job_token.mint()
+    pool.claim("claude", token_hash=old_hash)
+    queue.release(job_id, owner="claude")
+    new, new_hash = job_token.mint()
+    pool.claim("claude", token_hash=new_hash)
+
+    def steer() -> tuple:
+        with sqlite3.connect(db) as connection:
+            return connection.execute(
+                "SELECT steerable, steer_reason FROM device_slots WHERE job_id = ?", (job_id,)
+            ).fetchone()
+
+    with pytest.raises(ClaimProofError):
+        pool.record_steer(job_id, False, "no-spool", proof=Proof(old))
+    assert steer() == (None, None)
+    pool.record_steer(job_id, True, "ok", proof=Proof(new))
+    assert steer() == (1, "ok")
+    pool.release(job_id, owner="claude", proof=Proof(new))
+    pool.record_steer(job_id, False, "no-spool", proof=Proof(new))
+    assert steer() is None
+
+
+REMOTE_ONLY = """\
+devices:
+  - name: box
+    local: true
+    enabled: false
+    slot_max: 3
+    harnesses: {{claude: claude-bot}}
+  - name: pc
+    tailscale_name: pc.example.ts.net
+    slot_max: 3
+    harnesses: {{claude: claude-bot}}
+    workdir_root: {root}/work/{{bot}}
+    ssh_alias: fakepc-{{bot}}
+    factory_root: {root}/factory
+"""
+
+
+@pytest.mark.parametrize("telemetry", ["on", "off"])
+def test_a_remote_run_retired_after_prepare_leaves_the_later_claims_slot_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, telemetry: str
+) -> None:
+    from lib import cli, job_token, placed_run
+    from lib.device_pool import DevicePool
+    from lib.machines_yml import load_machines_yml
+    from lib.queue import _ensure_job_events
+    from tests.pool_helpers import poller_adopts
+    from tests.test_waiter import enqueue, make_queue
+
+    machines = tmp_path / "machines.yml"
+    machines.write_text(REMOTE_ONLY.format(root=tmp_path))
+    db, queue = make_queue(tmp_path)
+    config, findings = load_machines_yml(machines)
+    assert config is not None, findings
+    poller_adopts(queue, machines)
+    pool = DevicePool(queue, config, machines_path=machines)
+    with queue.connect() as connection:
+        _ensure_job_events(connection)
+    job_id = enqueue(queue, "remote-steer-reclaim")
+    old, old_hash = job_token.mint()
+    pool.claim("claude", token_hash=old_hash)
+    monkeypatch.setenv(PROOF_ENV, old)
+    monkeypatch.setenv("ORCH_TELEMETRY", telemetry)
+    prepare = placed_run.prepare
+    later: list[tuple] = []
+
+    def prepare_then_reclaim(*args, **kwargs):
+        placed = prepare(*args, **kwargs)
+        queue.release(job_id, owner="claude")
+        _, new_hash = job_token.mint()
+        pool.claim("claude", token_hash=new_hash)
+        later.append(successor(db, job_id))
+        return placed
+
+    monkeypatch.setattr(placed_run, "prepare", prepare_then_reclaim)
+    cli.main([
+        "job", "run", "claude-bot", job_id, "--db", str(db), "--machines", str(machines),
+        "--", "claude", "-p", "hi",
+    ])
+
+    assert later and later[0][1] is not None
+    assert [successor(db, job_id)] == later, "retired remote run wrote the later claim's slot"
+
+
 @pytest.mark.parametrize("later_state", ["running", "done", "failed"])
 def test_a_run_retired_before_prepare_leaves_the_later_claims_slot_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later_state: str

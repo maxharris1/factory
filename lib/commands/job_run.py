@@ -396,6 +396,29 @@ def _write_status(path: Path, code: int) -> None:
         print(f"orch job run: cannot write {path}: {exc}", file=sys.stderr)
 
 
+class SteerOff(steer_control.SteerError):
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _off_reason(exc: Exception) -> str:
+    if isinstance(exc, SteerOff):
+        return exc.reason
+    if isinstance(exc, steer_control.SteerError):
+        return "no-spool"
+    return "unsupported-harness"
+
+
+def _record_steer(
+    placed: placed_run.PlacedRun, job_id: str, state: tuple[bool, str], log: Callable[[str], None]
+) -> None:
+    try:
+        retry_locked(lambda: placed.pool.record_steer(job_id, *state, proof=placed.proof))
+    except (QueueError, sqlite3.Error) as exc:
+        log(f"steer flag: not recorded ({' '.join(str(exc).split())})")
+
+
 def _local_resume_steer(
     *,
     session: telemetry.Session | None,
@@ -404,18 +427,21 @@ def _local_resume_steer(
     argv: list[str],
     budget: job_run.Budget,
     log: Callable[[str], None],
-) -> steer_loop.SteerLoop | None:
-    if session is None or session.harness not in resume_steer.RESUME_SPECS:
-        return None
+) -> tuple[steer_loop.SteerLoop | None, str]:
+    if session is None:
+        return None, "telemetry-off"
+    if steer_control.SPOOL_ENV not in environment:
+        return None, "no-spool"
+    if session.harness not in resume_steer.RESUME_SPECS:
+        return None, "unsupported-harness"
     try:
         spool = steer_control.spool_dir(environment)
     except steer_control.SteerError as exc:
         log(f"steer: off ({exc})")
-        return None
-    if spool is None:
-        return None
+        return None, "no-spool"
+    assert spool is not None
     resume = resume_steer.resume_command(session.harness, argv)
-    return steer_loop.SteerLoop(spool, job_id, resume, session, budget, log)
+    return steer_loop.SteerLoop(spool, job_id, resume, session, budget, log), "ok"
 
 
 def _job_run_command(argv: list[str]) -> int:
@@ -763,10 +789,12 @@ def _job_run_command(argv: list[str]) -> int:
     try:
         if placed.remote:
             remote_output = session.consume if session is not None else None
-            if session is not None and placed.steers(harness):
+            remote_steer = placed.steer_state(harness, telemetry=session is not None)
+            if session is not None and remote_steer[0]:
                 remote_output = functools.partial(
                     session.consume, on_steer_budget=lambda op: budget.pause() if op == "pause" else budget.resume()
                 )
+            _record_steer(placed, args.job_id, remote_steer, log)
             code = job_run.follow(
                 lambda control: placed.follow(
                     harness,
@@ -792,17 +820,19 @@ def _job_run_command(argv: list[str]) -> int:
             run_argv = command
             steered: list[codex_steer.CodexSteer] = []
             resume_loop = None
+            steer_state = (True, "ok")
             if claude_steer.requested(owner, environment):
                 try:
                     if session is None:
-                        raise steer_control.SteerError("telemetry off")
+                        raise SteerOff("telemetry-off", "telemetry off")
                     if not claude_steer.streams_results(command):
-                        raise steer_control.SteerError("Claude print mode needs stream-json output")
+                        raise SteerOff("claude-no-stream", "Claude print mode needs stream-json output")
                     spool = steer_control.spool_dir(environment)
                     assert spool is not None
                     data = _read_brief(box_brief)
                 except (steer_control.SteerError, placed_run.CheckoutError) as exc:
                     log(f"steer: off ({exc})")
+                    steer_state = (False, _off_reason(exc))
                 else:
                     def stdin_text() -> str:
                         return _stdin_brief(allow_pipe=True).decode("utf-8", errors="replace")
@@ -817,20 +847,22 @@ def _job_run_command(argv: list[str]) -> int:
             elif codex_steer.requested(owner, environment):
                 try:
                     if session is None:
-                        raise steer_control.SteerError("telemetry off")
+                        raise SteerOff("telemetry-off", "telemetry off")
                     spool = steer_control.spool_dir(environment)
                     assert spool is not None
                     plan = codex_steer.launch(command, Path.cwd())
                     if isinstance(plan, codex_steer.Refusal):
-                        raise steer_control.SteerError(f"{plan.option} {plan.reason}")
+                        raise SteerOff("codex-refusal", f"{plan.option} {plan.reason}")
                     data = _read_brief(box_brief)
                     if data is None and plan.prompt is None:
                         data = _stdin_brief(allow_pipe=True)
                 except BriefTooLarge as exc:
                     log(f"steer: off ({exc})")
                     feed = _replay_stdin(exc.head)
+                    steer_state = (False, "unsupported-harness")
                 except (steer_control.SteerError, placed_run.CheckoutError) as exc:
                     log(f"steer: off ({exc})")
+                    steer_state = (False, _off_reason(exc))
                 else:
                     brief_text = (data or b"").decode("utf-8", errors="replace")
 
@@ -844,10 +876,12 @@ def _job_run_command(argv: list[str]) -> int:
 
                     run_argv, output, duplex = plan.argv, None, codex_duplex
             else:
-                resume_loop = _local_resume_steer(
+                resume_loop, resume_reason = _local_resume_steer(
                     session=session, environment=environment, job_id=args.job_id,
                     argv=command, budget=budget, log=log,
                 )
+                steer_state = (resume_loop is not None, resume_reason)
+            _record_steer(placed, args.job_id, steer_state, log)
             code = job_run.run(
                 run_argv,
                 beat=beat,

@@ -1134,7 +1134,7 @@ def test_a_placed_cursor_or_agy_job_starts_under_steer_run_and_relays_steers(
         "--job-id", "job1", "--harness", owner, "--",
     )
     assert launch == launch_of(target, argv, runner)
-    assert run.steers(argv)
+    assert run.steer_state(argv, telemetry=True) == (True, "ok")
     assert len(transport.steers) == 1
     assert acks(spool)[request.id]["status"] == "applied"
 
@@ -1158,7 +1158,7 @@ def test_a_placed_job_that_cannot_be_steered_starts_as_before_and_rejects_steers
     )
 
     assert launch == launch_of(target, argv)
-    assert not run.steers(argv)
+    assert not run.steer_state(argv, telemetry=True)[0]
     assert transport.steers == []
     if spooled:
         assert acks(spool)[request.id] | {"acked_at": 0} == {
@@ -1174,7 +1174,9 @@ def steer_target(workdir_root: str = "/w", tag: str = "0" * 32) -> remote.Remote
 
 def steer_runner(target: remote.RemoteTarget, root: Path, spool: Path) -> tuple[str, ...]:
     device = Device(name="pc", slot_max=1, harnesses={"cursor": "cursor-bot"}, factory_root=str(root))
-    return placed_run._remote_steer_runner(target, device, "cursor", ["cursor-agent", "-p"], spool)
+    runner, reason = placed_run._remote_steer_runner(target, device, "cursor", ["cursor-agent", "-p"], spool)
+    assert reason == "ok"
+    return runner
 
 
 def steer_argv(target: remote.RemoteTarget, *command: str) -> list[str]:
@@ -1255,7 +1257,7 @@ def test_a_steered_launch_carries_its_pause_credit_and_an_unsteered_one_its_exac
     ) if padded else ()
     expected = 1901 if padded else 101
     assert launch == launch_of(target, argv, runner, budget=expected, grace=math.ceil(budget.grace))
-    assert run.steers(argv) is padded
+    assert run.steer_state(argv, telemetry=True)[0] is padded
 
 
 STEER_STATES = {phase: State(phase, resume_command("cursor", ("cursor-agent", "-p", "--force"))) for phase in Phase}

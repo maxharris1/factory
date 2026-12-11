@@ -157,8 +157,8 @@ class PlacementError(Exception):
 
 def _remote_steer_runner(
     target: RemoteTarget, device: Device, owner: str, argv: Sequence[str], spool: Path | None
-) -> tuple[str, ...]:
-    """`orch steer-run` words to start argv under, or none when the job cannot be steered.
+) -> tuple[tuple[str, ...], str]:
+    """`orch steer-run` words to start argv under (none when the job cannot be steered), and why.
 
     It can be when the box has a steer spool, the device names its
     factory_root, and either the harness's driver resumes for steering
@@ -166,24 +166,25 @@ def _remote_steer_runner(
     argv is a codex exec run that codex_steer can launch under app-server.
     """
     if spool is None or not argv:
-        return ()
+        return (), "no-spool"
     driver = harnesses.driver_for_command(os.path.basename(argv[0]), owner)
+    if driver is None:
+        return (), "unsupported-harness"
     root = device.factory_root_for(owner)
-    if driver is None or root is None:
-        return ()
-    if not (
-        driver.name in RESUME_SPECS
-        or (driver.name == claude_steer.DRIVER.name and claude_steer.streams_results(argv))
-        or (
-            driver.name == codex_steer.DRIVER.name
-            and isinstance(codex_steer.launch(argv, Path("/")), codex_steer.AppServerLaunch)
-        )
+    if root is None:
+        return (), "no-factory-root"
+    if driver.name == claude_steer.DRIVER.name and not claude_steer.streams_results(argv):
+        return (), "claude-no-stream"
+    if driver.name == codex_steer.DRIVER.name and not isinstance(
+        codex_steer.launch(argv, Path("/")), codex_steer.AppServerLaunch
     ):
-        return ()
+        return (), "codex-refusal"
+    if driver.name not in (*RESUME_SPECS, claude_steer.DRIVER.name, codex_steer.DRIVER.name):
+        return (), "unsupported-harness"
     return orch_runner(
         root, "steer-run", "--spool", run_file(target, "steer"),
         "--job-id", target.job_id, "--harness", driver.name, "--",
-    )
+    ), "ok"
 
 
 @dataclass
@@ -324,7 +325,7 @@ class PlacedRun:
         # codex command runs by its bare name (the device's login PATH finds
         # it) and keeps each --add-dir only where the device has it.
         device = for_device(command)
-        steer_spool, runner = self._steering(device.argv, os.environ, self.log)
+        steer_spool, runner, _ = self._steering(device.argv, os.environ, self.log)
         if not steer:
             runner = ()
         start = start_script(
@@ -390,15 +391,20 @@ class PlacedRun:
             self.log(f"job {self.placement.job_id}: {self.device.name} refused the launch: {end.detail}")
         return end.code if end.code is not None else 255
 
-    def steers(self, command: Sequence[str], environ: Mapping[str, str] | None = None) -> bool:
-        """Whether follow starts command under `orch steer-run`, relaying its steers."""
+    def steer_state(
+        self, command: Sequence[str], *, telemetry: bool, environ: Mapping[str, str] | None = None
+    ) -> tuple[bool, str]:
+        """Whether follow starts command under `orch steer-run`, relaying its steers, and why."""
         if self.target is None:
-            return False
-        return bool(self._steering(for_device(command).argv, os.environ if environ is None else environ)[1])
+            return False, "unsupported-harness"
+        if not telemetry:
+            return False, "telemetry-off"
+        _, runner, reason = self._steering(for_device(command).argv, os.environ if environ is None else environ)
+        return bool(runner), reason
 
     def _steering(
         self, argv: Sequence[str], environ: Mapping[str, str], log: Log | None = None
-    ) -> tuple[Path | None, tuple[str, ...]]:
+    ) -> tuple[Path | None, tuple[str, ...], str]:
         assert self.target is not None
         try:
             spool = steer_control.spool_dir(environ)
@@ -406,7 +412,7 @@ class PlacedRun:
             if log is not None:
                 log(f"steer relay: off ({exc})")
             spool = None
-        return spool, _remote_steer_runner(self.target, self.device, self.owner, argv, spool)
+        return spool, *_remote_steer_runner(self.target, self.device, self.owner, argv, spool)
 
     def before_start(self) -> None:
         """Record a remote start before ssh is spawned (a crash then still checks)."""
