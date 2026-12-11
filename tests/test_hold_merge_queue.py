@@ -15,6 +15,7 @@ from lib.secret_scan import ScanResult
 from lib.status import SQLiteStatusReader, build_status, render
 from lib.update_check import MovedHead
 from tests.merge_queue_support import Board, BoardActions, sha
+from tests.qa_support import qa_config, qa_report, scenarios
 from tests.test_github_actions import (
     HEAD,
     MARK_READY,
@@ -464,3 +465,45 @@ def test_removing_the_label_from_a_path_held_head_does_not_wake_again(
     assert board.state("1")["queue_hold_head"] == sha(2)
     held = [wake for wake in board.wakes("awaiting-ok") if wake["head"] == sha(2)]
     assert len(held) == 1
+
+
+def test_a_held_queue_head_with_qa_wakes_once_with_qa_detail_and_updates_behind(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path, ship="merge", hold=HoldConfig(approver=APPROVER))
+    board.factory = replace(board.factory, qa=qa_config())
+    pr1 = board.open("1", sha(1))
+    pr1.mergeable, pr1.mergeable_state = None, None
+    board.go(pr1, "go-1")
+    board.poll()
+    board.finish("claude")
+    board.ready(pr1, sha(1), body=scenarios("qa-1"))
+    board.poll()
+    board.finish("codex")
+    board.approve(pr1)
+    board.poll()
+    board.finish("qa")
+    board.post(pr1, "qa-1", qa_report(sha(1), "PASS"), "grok-login")
+    board.poll()
+    pr2 = board.open("2", sha(2))
+    board.build_and_approve(pr2, mergeable=None)
+
+    pr1.labels = ("factory:hold",)
+    pr1.label_events = (relabel(board, "e1"),)
+    pr1.mergeable, pr1.mergeable_state = True, "clean"
+    pr2.conflict()
+    board.poll()
+
+    with board.queue.connect() as connection:
+        errors = [row["error"] for row in connection.execute("SELECT error FROM poll_errors")]
+    assert "merge-queue:AttributeError" not in errors
+    [wake] = board.wakes("awaiting-ok")
+    assert wake["head"] == sha(1)
+    assert wake["qa"]["result"] == "PASS"
+    assert board.state("1")["queue_hold_head"] == sha(1)
+    assert board.actions.merges == []
+    assert [job["ticket_id"] for job in board.jobs("update-from-main")] == ["2"]
+    assert board.state("2")["workflow_state"] == "updating"
+
+    board.poll()
+    assert len(board.wakes("awaiting-ok")) == 1
