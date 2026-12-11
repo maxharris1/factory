@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import NamedTuple, Protocol, TypeVar
 
-from lib import attention, intake_pause, lane_limit, live_settings
+from lib import attention, intake_pause, lane_limit, live_settings, merged_sources
 from lib.branch_stack import OpenPull, stack_wait, stacked_pulls
 from lib.device_pool import account_loads, free_slots, harness_placeable, placement_blocked, slots_in_use
 from lib.device_sync import Blocked
@@ -483,6 +483,7 @@ class Feeder:
             self.log("feeder: abandoned rows not retired, orch.db is locked; retrying next poll")
         contexts, context_errors = self._contexts()
         context_errors += self._close_split_parents(contexts, now)
+        context_errors += self._close_merged_sources(contexts)
         mains, main_errors = self._main_reads(contexts)
         main_errors += self._file_main_fixes(mains, now)
         candidates, read_repos, read_errors = self._candidates(contexts)
@@ -844,6 +845,85 @@ class Feeder:
 
         bookkeeping_write(self.queue.connect, work, site="_close_split_parents", ledger=self.ledger)
         return errors
+
+    def _close_merged_sources(self, contexts: Sequence[tuple[Project, FactoryContext]]) -> int:
+        """Close the source issue of each PR merged into the project's base branch.
+
+        GitHub closes `Closes #N` only on a merge into the default branch.
+        The PR's own base is where it merged, so a stacked child merged
+        into its parent branch leaves its issue open. A split parent is left
+        to close_split_parent. A row is settled once its writes succeed or
+        it is left open; any error retries it next poll.
+        """
+        from lib.poll_source import QuotaDeferred
+
+        errors = 0
+        for project, context in contexts:
+            label = github_intake_label(project, context.config.tickets)
+            if label is None:
+                continue
+            repo = project.repo
+            base = project.base_for(None) or context.config.base_branch
+            with self.queue.connect() as connection:
+                waiting = merged_sources.pending(connection, repo)
+            settled: list[int] = []
+            for pr, issue in waiting:
+                try:
+                    into = self.github.pull_base(repo, pr)
+                    if into != base:
+                        self.log(f"feeder: left {repo}#{issue} open: PR #{pr} merged into {into}, not {base}")
+                        settled.append(pr)
+                        continue
+                    record = self.github.issue_record(repo, issue)
+                    state = record.state
+                    if state == "open" and self._is_split_parent(project, record, pr):
+                        self.log(f"feeder: left split parent {repo}#{issue} to close with its parts")
+                        settled.append(pr)
+                        continue
+                    self.github.remove_issue_label(repo, issue, label)
+                    if state == "open":
+                        self.github.close_issue(repo, issue, None, completed=True)
+                except QuotaDeferred as exc:
+                    errors += 1
+                    self.log(f"feeder: deferring merged issue closes for {repo} at #{issue}: {safe_ship_error(exc)}")
+                    break
+                except Exception as exc:
+                    errors += 1
+                    self.log(f"feeder: cannot close merged issue {repo}#{issue}: {safe_ship_error(exc)}")
+                    continue
+                if state == "open":
+                    self.log(f"feeder: closed {repo}#{issue} (PR #{pr} merged into {base})")
+                settled.append(pr)
+            if settled:
+                bookkeeping_write(
+                    self.queue.connect,
+                    lambda connection, repo=repo, settled=settled: merged_sources.settle(
+                        connection, repo, settled, self.queue.now()
+                    ),
+                    site="_close_merged_sources",
+                    ledger=self.ledger,
+                )
+        return errors
+
+    def _is_split_parent(self, project: Project, issue: IssueRecord, pr: int) -> bool:
+        """Whether issue is a split parent, by the feeder's row or the evidence _feed refuses on."""
+        repo = project.repo
+        with self.queue.connect() as connection:
+            known = connection.execute(
+                f"SELECT 1 FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ? AND state = 'split-parent' "
+                f"UNION ALL SELECT 1 FROM {SPLIT_UNSETTLED_TABLE} WHERE repo = ? AND parent = ?",
+                (repo.lower(), str(issue.number), repo.lower(), issue.number),
+            ).fetchone()
+            fed = connection.execute(
+                f"SELECT branch, pr_number FROM {FEEDER_TABLE} "
+                "WHERE repo = ? AND issue = ? AND tracker = 'github'",
+                (repo.lower(), str(issue.number)),
+            ).fetchone()
+        if known is not None:
+            return True
+        branch = (fed[0] if fed is not None else None) or f"factory/issue-{issue.number}"
+        pulls = {pr} | ({int(fed[1])} if fed is not None and fed[1] else set())
+        return self._split_record(project, issue.number, issue.body, branch, pulls) is not None
 
     def _merged_issues(self, repo: str, *, unnoted: bool = False) -> frozenset[int]:
         with self.queue.connect() as connection:
@@ -2382,6 +2462,21 @@ class Feeder:
             [_state_write(candidate, state, error=error, reason=reason)], site="_set_state"
         )
 
+    def _close_merged_feed(self, candidate: _Candidate, number: int) -> None:
+        write = _state_write(candidate, "closed", error=f"PR #{number} is merged")
+
+        def work(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                f"UPDATE {FEEDER_TABLE} SET state = ?, error = ?, waiting_reason = ? "
+                f"WHERE repo = ? AND issue = ? AND state NOT IN ({_FINAL_SQL})",
+                write,
+            )
+            merged_sources.record(
+                connection, write.repo, str(number), f"#{candidate.issue.key}", self.queue.now()
+            )
+
+        bookkeeping_write(self.queue.connect, work, site="_close_merged_feed", ledger=self.ledger)
+
     def _set_states(self, writes: Sequence[_StateWrite], *, site: str = "_set_states") -> bool:
         if not writes:
             return True
@@ -2455,6 +2550,9 @@ class Feeder:
         if row["pr_number"]:
             number = int(row["pr_number"])
             pull = self.github.pull_state(repo, number)
+            if pull == "merged" and issue.tracker == "github":
+                self._close_merged_feed(candidate, number)
+                return None
             if pull != "open":
                 self._set_state(candidate, "closed", error=f"PR #{number} is {pull}")
                 return None
@@ -2787,17 +2885,21 @@ class Feeder:
         issue = candidate.issue
         if issue.tracker != "github":
             return None
-        repo = candidate.project.repo
-        number = int(issue.key)
+        pulls = {int(row["pr_number"])} if row["pr_number"] else set()
+        branch = row["branch"] or self._branch_for(issue)
+        return self._split_record(candidate.project, int(issue.key), issue.body, branch, pulls)
+
+    def _split_record(
+        self, project: Project, number: int, body: str, branch: str, pulls: set[int]
+    ) -> str | None:
+        """The split evidence on a GitHub issue, its known PRs, and every PR of its branch."""
+        repo = project.repo
         children = self.github.split_children(repo, number)
-        pulls = set(self.github.branch_pulls(repo, row["branch"] or self._branch_for(issue)))
-        if row["pr_number"]:
-            pulls.add(int(row["pr_number"]))
         comments = list(self.github.comments(repo, number))
-        for pull in sorted(pulls):
+        for pull in sorted(pulls | set(self.github.branch_pulls(repo, branch))):
             comments += self.github.comments(repo, pull)
-        trusted = intake_trusted(self.config, candidate.project) | self._orchestrator_authors("github")
-        return split_evidence(issue.body, comments, trusted, children)
+        trusted = intake_trusted(self.config, project) | self._orchestrator_authors("github")
+        return split_evidence(body, comments, trusted, children)
 
     def _orchestrator_authors(self, tracker: str) -> frozenset[str]:
         """Who may have posted the orchestrator's own brief or go (#87 F1.3).

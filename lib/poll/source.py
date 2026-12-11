@@ -2376,6 +2376,7 @@ class LivePollSource:
             job_timeout_minutes=resolve_job_timeout(self.config, project.repo),
             brief_comment=canonical_brief(comments or (), self._trusted),
             brief_unread=comments is None,
+            source_issue=None if ticket_id is not None else github_source(pull, project.repo, number),
             **_pull_facts(pull, fresh=True),
         )
 
