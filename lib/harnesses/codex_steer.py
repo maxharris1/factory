@@ -18,6 +18,7 @@ stop interrupts the active turn and closes stdin.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import select
@@ -258,9 +259,74 @@ class ReplyError(ValueError):
         self.code = code
 
 
-def _write_frame(stream: IO[bytes], frame: dict) -> None:
-    stream.write(json.dumps(frame, separators=(",", ":")).encode() + b"\n")
-    stream.flush()
+def _encode_frame(frame: dict) -> bytes:
+    return json.dumps(frame, separators=(",", ":")).encode() + b"\n"
+
+
+class _PipeWriter:
+    def __init__(self, stream: IO[bytes], *, nonblocking: bool) -> None:
+        self._stream = stream
+        self._fd: int | None = None
+        self._buf = bytearray()
+        self.broken = False
+        if nonblocking:
+            try:
+                fd = stream.fileno()
+            except (AttributeError, OSError, io.UnsupportedOperation):
+                fd = None
+            else:
+                os.set_blocking(fd, False)
+                self._fd = fd
+
+    @property
+    def pending(self) -> bool:
+        return bool(self._buf) and not self.broken and not self._stream.closed
+
+    @property
+    def fd(self) -> int | None:
+        return self._fd if self.pending else None
+
+    def write(self, data: bytes) -> bool:
+        if self._stream.closed or self.broken:
+            return False
+        if self._fd is None:
+            try:
+                self._stream.write(data)
+                self._stream.flush()
+            except BrokenPipeError:
+                self.broken = True
+                return False
+            return True
+        self._buf.extend(data)
+        return self.flush()
+
+    def flush(self, *, block: bool = False) -> bool:
+        if self._fd is None or self._stream.closed or self.broken:
+            return not self.broken
+        while self._buf:
+            if block:
+                select.select([], [self._fd], [])
+            try:
+                wrote = os.write(self._fd, self._buf[:65536])
+            except BlockingIOError:
+                if block:
+                    continue
+                return True
+            except OSError:
+                self._buf.clear()
+                self.broken = True
+                return False
+            if wrote == 0:
+                self._buf.clear()
+                self.broken = True
+                return False
+            del self._buf[:wrote]
+        return True
+
+    def close(self) -> None:
+        self._buf.clear()
+        with suppress(BrokenPipeError, OSError):
+            self._stream.close()
 
 
 def _result_id(result: dict, key: str) -> str:
@@ -314,9 +380,12 @@ class CodexSteer:
         self._ack_failing: set[str] = set()
         self._stdin: IO[bytes]
         self._events: IO[bytes]
+        self._stdin_writer: _PipeWriter
+        self._events_writer: _PipeWriter
 
     def run(self, stdin: IO[bytes], stdout: IO[bytes]) -> None:
         self._stdin = stdin
+        self._stdin_writer = _PipeWriter(stdin, nonblocking=self.spool is not None)
         read_fd, write_fd = os.pipe()
 
         def consume() -> None:
@@ -326,7 +395,8 @@ class CodexSteer:
         reader = threading.Thread(target=consume, name="codex-telemetry", daemon=True)
         reader.start()
         try:
-            with os.fdopen(write_fd, "wb") as self._events:
+            with os.fdopen(write_fd, "wb", buffering=0) as self._events:
+                self._events_writer = _PipeWriter(self._events, nonblocking=self.spool is not None)
                 client = {"name": "factory-steer", "version": "1"}
                 self._request("initialize", {"clientInfo": client}, self._initialized)
                 for line in self._lines(stdout):
@@ -341,10 +411,16 @@ class CodexSteer:
                     self.failure = self.failure or "app-server exited mid-run"
                 for request in list(self._awaiting.values()):
                     self._finish(request, "failed", "app-server exited before replying")
+                self._on_stdout_eof()
+                self._events_writer.flush(block=True)
         finally:
             self._close_stdin()
+            self._on_stdout_eof()
             reader.join()
         self._drain()
+
+    def _on_stdout_eof(self) -> None:
+        pass
 
     def _drain(self) -> None:
         deadline = time.monotonic() + self.retry_seconds
@@ -359,8 +435,20 @@ class CodexSteer:
             return
         fd, buffer = stdout.fileno(), b""
         while True:
-            if not select.select([fd], [], [], self.poll_seconds)[0]:
-                yield None
+            self._events_writer.flush()
+            self._flush_stdin()
+            rlist = [] if self._events_writer.pending else [fd]
+            wlist = [wfd for wfd in (self._events_writer.fd, self._stdin_writer.fd) if wfd is not None]
+            timeout = self.poll_seconds if self._next_poll == 0.0 else max(0.0, self._next_poll - time.monotonic())
+            readable, writable, _ = select.select(rlist, wlist, [], timeout)
+            if writable:
+                if self._events_writer.fd in writable:
+                    self._events_writer.flush()
+                if self._stdin_writer.fd in writable:
+                    self._flush_stdin()
+            if not readable:
+                if not writable or self._next_poll == 0.0 or time.monotonic() >= self._next_poll:
+                    yield None
                 continue
             chunk = os.read(fd, 65536)
             if not chunk:
@@ -375,15 +463,15 @@ class CodexSteer:
         self._close_stdin()
 
     def _close_stdin(self) -> None:
-        with suppress(BrokenPipeError):
-            self._stdin.close()
+        self._stdin_writer.close()
+
+    def _flush_stdin(self) -> None:
+        if not self._stdin_writer.flush():
+            self._close_stdin()
 
     def _send(self, frame: dict) -> None:
-        if not self._stdin.closed:
-            try:
-                _write_frame(self._stdin, frame)
-            except BrokenPipeError:
-                self._close_stdin()
+        if not self._stdin.closed and not self._stdin_writer.write(_encode_frame(frame)):
+            self._close_stdin()
 
     def _request(
         self, method: str, params: dict, reply: Callable[[dict], None],
@@ -493,7 +581,7 @@ class CodexSteer:
     def _emit(self, method: str, params: dict) -> None:
         events, self._usage = translate(method, params, self._usage)
         for event in events:
-            _write_frame(self._events, event)
+            self._events_writer.write(_encode_frame(event))
 
     def _notification(self, method: str, params: dict) -> None:
         if params.get("threadId", self.thread_id) != self.thread_id:
