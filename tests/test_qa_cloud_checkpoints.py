@@ -218,3 +218,33 @@ def test_a_listing_error_on_the_closing_drain_leaves_the_last_checkpoint_retryab
     lab.tick(2)
     assert sorted(r["kind"] for r in checkpoint_events(replay_root, lab)) == ["assistant", "browser", "scenario"]
     assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(-1,)]
+
+
+def test_a_checkpoint_is_emitted_once_across_polls_and_a_worker_restart(tmp_path: Path, replay_root: Path) -> None:
+    lab = checkpoint_lab(tmp_path, replay_root, ids=2)
+    first = png()
+    lab.storage.objects[live_key("qa-1.png")] = first
+    lab.storage.objects[live_key("qa-1.json")] = note("qa-1", "the title shows")
+    lab.tick()
+    emitted = checkpoint_events(replay_root, lab)
+    [first_id] = [r["frame_id"] for r in emitted if r["kind"] == "browser"]
+
+    lab.tick()
+    assert checkpoint_events(replay_root, lab) == emitted
+
+    lab.worker = lab.new_worker()
+    lab.tick()
+    assert checkpoint_events(replay_root, lab) == emitted
+
+    lab.storage.objects[live_key("qa-2.png")] = png(3, 3)
+    lab.storage.objects[live_key("qa-2.json")] = note("qa-2", "the list is empty", "failed")
+    lab.tick()
+    events = checkpoint_events(replay_root, lab)
+    assert events[:len(emitted)] == emitted
+    [second_id] = [r["frame_id"] for r in events[len(emitted):] if r["kind"] == "browser"]
+    assert second_id != first_id
+    frames = replay_root / "qa" / lane_id(lab) / "browser" / "frames"
+    assert (frames / f"{first_id}.jpg").read_bytes() == first
+    assert (frames / f"{second_id}.jpg").read_bytes() == png(3, 3)
+    timeline = (frames.parent / "timeline.jsonl").read_text().splitlines()
+    assert [json.loads(line)["frame_id"] for line in timeline] == [first_id, second_id]
