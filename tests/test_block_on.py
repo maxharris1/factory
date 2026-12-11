@@ -109,6 +109,7 @@ def test_user_impact_files_a_round_one_follow_up(tmp_path: Path) -> None:
     assert title == "Follow-ups from #42 r1"
     assert labels == ()
     assert "> 1. [follow-up] lib/a.py:10 breaks the path-format rule from round 2." in body
+    assert "[minor]" not in body
 
 
 def test_any_failure_files_nothing_before_followup_from_round(tmp_path: Path) -> None:
@@ -127,14 +128,25 @@ def box(kind: str) -> str:
     return snapshots.render_snapshot(kind).split("===== remote (")[0]
 
 
-def test_round_one_states_the_bar_and_drops_minor() -> None:
+def test_round_one_states_the_bar_and_offers_minor() -> None:
     brief = box("review-user-impact")
     assert "So REVISE only for an unmet acceptance criterion, a failed gate" in brief
     assert "A problem the base already has does not block unless the PR copies it or newly reaches it." in brief
-    assert "The tag is one of `[blocking]` or `[follow-up]` and" in brief
-    assert "[minor]" not in brief
+    assert "The tag is one of `[blocking]`, `[follow-up]` or `[minor]` and" in brief
+    assert review_brief.FOLLOWUP_SCOPE in brief
+    assert "A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`;" in brief
     assert "Run interrogate and blast-radius, and say which checks did not run." in brief
     assert "Mode: `full`." in brief
+
+
+def test_the_follow_up_bar_files_only_runtime_and_correctness_bugs() -> None:
+    scope = review_brief.FOLLOWUP_SCOPE
+    assert "only for a concrete non-blocking runtime, security, data-loss or correctness bug" in scope
+    for excluded in ("test-coverage or mutation-test gaps", "minor refactors", "cosmetic nits"):
+        assert excluded in scope
+    assert "keep those as `[minor]` in this verdict, or omit them." in scope
+    for dropped in ("missing edge-case test", "architectural debt"):
+        assert dropped not in box("review-user-impact")
 
 
 def test_round_two_checks_the_fix_only() -> None:
@@ -145,7 +157,6 @@ def test_round_two_checks_the_fix_only() -> None:
     assert "Do not run interrogate or blast-radius: the dispatcher picked `fix-check`." in brief
     assert "Close the earlier rounds first" not in brief
     assert "Run interrogate and blast-radius, and say which checks did not run." not in brief
-    assert "[minor]" not in brief
 
 
 UNCONDITIONAL_PASS = ("Run interrogate and blast-radius, and say",)

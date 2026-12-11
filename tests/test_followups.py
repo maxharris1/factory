@@ -60,12 +60,11 @@ from tests import regenerate_brief_snapshots as snapshots
 
 ROOT = Path(__file__).resolve().parents[1]
 
-PERMITTED_CATEGORIES = (
-    "concrete non-blocking bug",
-    "missing edge-case test",
-    "architectural debt worth scheduling",
+PERMITTED_CATEGORIES = ("concrete non-blocking runtime, security, data-loss or correctness bug worth scheduling",)
+OMISSION_PHRASE = (
+    "Never use it for test-coverage or mutation-test gaps, minor refactors, or style, "
+    "naming, docstring or cosmetic nits: keep those as `[minor]` in this verdict, or omit them."
 )
-OMISSION_PHRASE = "Omit cosmetic naming, docstring and style-preference nits."
 FORBIDDEN_CATCHALLS = (
     "Mark every other finding",
     "everything else goes in a follow-up",
@@ -82,8 +81,7 @@ USER_IMPACT_CRITERIA = (
     "a shipped doc this PR made wrong",
 )
 BASE_PROBLEM_RULE = "A problem the base already has does not block unless the PR copies it or newly reaches it."
-USER_IMPACT_APPROVE = "A verdict whose only findings are `[follow-up]` is `APPROVE` with `ac=met`;"
-ANY_FAILURE_APPROVE = "A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`;"
+FOLLOWUPS_APPROVE = "A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`;"
 NEW_FAILURE_BLOCKS = "A real new failure still blocks at any round."
 VARIANT_RULE = "a rule an earlier round already raised"
 
@@ -160,7 +158,7 @@ def test_filing_enabled_review_brief_narrows_followup_scope_without_catchalls(
         pytest.param("review-update", 4, "4/5", id="user-impact-f4-r4-update"),
     ],
 )
-def test_user_impact_brief_preserves_blocking_bar_and_drops_minor(
+def test_user_impact_brief_preserves_blocking_bar_and_offers_minor(
     case: str,
     followup_from: int | None,
     round_text: str,
@@ -169,8 +167,8 @@ def test_user_impact_brief_preserves_blocking_bar_and_drops_minor(
     for criterion in USER_IMPACT_CRITERIA:
         assert criterion in brief
     assert BASE_PROBLEM_RULE in brief
-    assert USER_IMPACT_APPROVE in brief
-    assert "[minor]" not in brief
+    assert FOLLOWUPS_APPROVE in brief
+    assert "`[minor]`" in brief
 
 
 @pytest.mark.parametrize(
@@ -185,7 +183,7 @@ def test_any_failure_followup_brief_preserves_blocking_and_round_policy(case: st
     brief = _render_review(case, block_on="any-failure", followup_from=2, round_text=round_text)
     assert NEW_FAILURE_BLOCKS in brief
     assert VARIANT_RULE in brief
-    assert ANY_FAILURE_APPROVE in brief
+    assert FOLLOWUPS_APPROVE in brief
 
 
 @pytest.mark.parametrize(

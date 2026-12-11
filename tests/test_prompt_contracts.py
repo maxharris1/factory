@@ -534,7 +534,6 @@ GUIDANCE: dict[str, Callable[[], None]] = {
     "review-gate-retries": wording("review-gate-retries"),
     "review-follow-ups": wording_follow_up_variants,
     "review-user-impact-bar": lambda: wording_user_impact("review-user-impact-bar"),
-    "review-user-impact-approve": lambda: wording_user_impact("review-user-impact-approve"),
     "review-ship-pinned": wording("review-ship-pinned"),
     "review-ac-met": wording("review-ac-met"),
     "review-ac-unmet": wording("review-ac-unmet"),

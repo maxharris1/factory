@@ -563,6 +563,19 @@ def test_the_done_wake_names_the_parked_issue(tmp_path: Path) -> None:
     ] == []
 
 
+def test_a_user_impact_minor_only_approve_files_nothing_and_wakes_no_one(tmp_path: Path) -> None:
+    assert followup_findings("1. [minor] a\n2. [minor] b\n") == ()
+    actions = FollowupActions()
+    dispatcher, queue = at_round(tmp_path, actions, 1)
+    approve = verdict_ticket("APPROVE", 1, (MINOR, "4. [minor] tests/test_b.py: no mutation test."), followup=None)
+    dispatcher.process(replace(approve, factory=replace(approve.factory, block_on="user-impact")))
+
+    assert handled_outcome(queue, VERDICT_ID) == "merged"
+    assert filings(queue) == []
+    assert actions.issues == {}
+    assert [job for job in FakeBot(queue, "grok").drain() if job.request.action == "done"] == []
+
+
 class FailingCreates(FollowupActions):
     def __init__(self, failures: int) -> None:
         super().__init__()
