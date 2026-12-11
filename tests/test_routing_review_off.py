@@ -415,3 +415,149 @@ def test_t6_auto_retry_enqueues_directly_on_enabled_reviewer_when_cursor_turned_
     assert "failover_of" not in detail
     assert detail["reviewer_harness"] == "codex"
     assert detail["routing"]["reviewer"] == "codex"
+
+
+def _aut0_slots_factory():
+    """Mirrors aut0-code/aut0 factory.md after AUT-2598 pinned build/review slots."""
+    return replace(
+        factory(),
+        builder_harness="codex",
+        reviewer_harness="cursor",
+        reviewer_model="grok-4.7-xhigh",
+        routing=FactoryRouting(
+            budget="medium",
+            slots={
+                "build": (
+                    ("codex", "gpt-6.2-sol", "high"),
+                    ("cursor", "grok-4.7-xhigh", "high"),
+                ),
+                "review": (
+                    ("cursor", "grok-4.7-xhigh", "high"),
+                    ("codex", "gpt-6.2-sol", "high"),
+                ),
+            },
+        ),
+    )
+
+
+def test_live_routing_overrules_factory_md_slots_on_review_retry(tmp_path: Path) -> None:
+    """AUT-2449 regression: repo factory.md routing.slots pinning Cursor for
+    review must not bypass Mission Control live routing (Cursor OFF, Gemini ON)."""
+    now = [100.0]
+    dispatcher, queue = setup(tmp_path, now)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    dispatcher.trusted_logins["github"]["gemini-login"] = frozenset({"gemini-bot"})
+    config = central_routing()
+    assert config is not None
+    # Start with codex building and cursor reviewing so a failed cursor review exists.
+    v1 = _save_settings(
+        queue,
+        config,
+        _override(codex={"build": 100}, cursor={"review": 100}),
+        now=now[0],
+    )
+    repo_cfg = _aut0_slots_factory()
+    go = comment("go-1", _go(), author="grok-login", created_at=1)
+    dispatcher.process(ticket(go, factory_config=repo_cfg))
+    build = queue.claim("codex")
+    assert build is not None
+    queue.finish(build.id, owner="codex", handoff_comment_id="ready-1")
+
+    ready = comment("ready-1", _ready("codex"), author="codex-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=repo_cfg)
+    )
+    for _ in range(2):
+        rev = queue.claim("cursor")
+        assert rev is not None and rev.request.action == "review"
+        queue.finish(rev.id, owner="cursor", handoff_comment_id=None)
+        dispatcher.reconcile_jobs()
+
+    # Live routing turns Cursor review OFF and enables Codex 95 / Gemini 5.
+    _save_settings(
+        queue,
+        config,
+        _override(claude={"build": 100}, codex={"review": 95}, gemini={"review": 5}),
+        now=now[0] + 1,
+        expect=v1,
+    )
+    retry = comment("retry-1", _retry_comment(), author="grok-login", created_at=10)
+    dispatcher.process(
+        ticket(go, ready, retry, head=HEAD, ci={HEAD: CIResult("success")}, factory_config=repo_cfg)
+    )
+
+    assert queue.claim("cursor") is None
+    replayed = queue.claim("gemini")
+    assert replayed is not None and replayed.request.action == "review"
+    detail = json.loads(replayed.request.detail)
+    assert detail["reviewer_harness"] == "gemini"
+    assert detail["routing"]["reviewer"] == "gemini"
+
+
+def test_manual_retry_replay_moves_failed_fix_off_disabled_builder_and_advances_head(
+    tmp_path: Path,
+) -> None:
+    """AUT-2590 regression: retrying a failed fix job after live routing turns
+    Codex build OFF (even with factory.md pinning build to Codex/Cursor) must
+    replay on the enabled builder, advance head to current_head, refresh
+    routing, clear resume, and preserve the fix instruction."""
+    now = [100.0]
+    dispatcher, queue = setup(tmp_path, now)
+    dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
+    config = central_routing()
+    assert config is not None
+    v1 = _save_settings(
+        queue,
+        config,
+        _override(codex={"build": 100}, claude={"review": 100}),
+        now=now[0],
+    )
+    repo_cfg = _aut0_slots_factory()
+    go = comment("go-1", _go(), author="grok-login", created_at=1)
+    dispatcher.process(ticket(go, factory_config=repo_cfg))
+    build = queue.claim("codex")
+    assert build is not None
+    queue.finish(build.id, owner="codex", handoff_comment_id="ready-1")
+
+    ready = comment("ready-1", _ready("codex", HEAD), author="codex-login", created_at=2)
+    dispatcher.process(
+        ticket(go, ready, head=HEAD, ci={HEAD: CIResult("failure", log="dep audit red")}, factory_config=repo_cfg)
+    )
+    for _ in range(2):
+        fix = queue.claim("codex")
+        assert fix is not None and fix.request.action == "fix"
+        queue.finish(fix.id, owner="codex", handoff_comment_id=None)
+        dispatcher.reconcile_jobs()
+
+    # Live routing turns Codex build OFF and Cursor review OFF (Claude builds, Gemini reviews),
+    # and PR head moves forward.
+    _save_settings(
+        queue,
+        config,
+        _override(claude={"build": 100}, gemini={"review": 100}),
+        now=now[0] + 1,
+        expect=v1,
+    )
+    new_head = "b" * 40
+    retry = comment("retry-1", _retry_comment(), author="grok-login", created_at=10)
+    dispatcher.process(
+        ticket(
+            go,
+            ready,
+            retry,
+            head=new_head,
+            ci={new_head: CIResult("success")},
+            factory_config=repo_cfg,
+        )
+    )
+
+    assert queue.claim("codex") is None
+    replayed = queue.claim("claude")
+    assert replayed is not None and replayed.request.action == "fix"
+    assert replayed.request.head == new_head
+    detail = json.loads(replayed.request.detail)
+    assert detail["head"] == new_head
+    assert detail["routing"]["builder"] == "claude"
+    assert detail["reviewer_harness"] == "gemini"
+    assert detail.get("resume") is not True
+    assert "dep audit red" in detail.get("instruction", "")

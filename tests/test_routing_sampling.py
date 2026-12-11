@@ -441,7 +441,13 @@ def test_a_route_stored_on_a_review_is_replayed_by_the_fix(
 def test_a_factory_md_slots_pool_takes_no_draw_and_leaves_the_review_chance_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guard_reads: list[GuardFacts]
 ) -> None:
+    from lib.dispatch import helpers as dispatch_helpers
+
     _shares(monkeypatch, build=0.5, review=0.25)
+    base_central = dispatch_helpers.central_routing()
+    assert base_central is not None
+    inherited = replace(base_central, roles={**base_central.roles, "build": "inherit"})
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: inherited)
     pinned = replace(
         factory(),
         routing=FactoryRouting(budget="medium", slots={"build": (("claude", "claude-opus-5-5", "medium"),)}),
@@ -1010,7 +1016,13 @@ def test_an_unnamed_go_replay_under_a_factory_md_build_pin_ignores_the_stored_sk
     assert again is not None and again.factory.builder_harness == "claude"
 
 
-def test_an_unnamed_go_repicks_a_refused_builder_from_factory_md_slots(tmp_path: Path) -> None:
+def test_an_unnamed_go_repicks_a_refused_builder_from_factory_md_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_central = central_routing()
+    assert base_central is not None
+    inherited = replace(base_central, roles={**base_central.roles, "build": "inherit", "review": "inherit"})
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: inherited)
     pinned = replace(
         factory(),
         routing=FactoryRouting(
@@ -1668,11 +1680,17 @@ _GEMINI_PINNED = replace(
 )
 
 
-def test_a_saved_gemini_review_share_loses_to_the_cross_family_rule_on_a_gemini_build(tmp_path: Path) -> None:
+def test_a_saved_gemini_review_share_loses_to_the_cross_family_rule_on_a_gemini_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     dispatcher, queue = setup(tmp_path)
     version = _change(
         tmp_path, "save", None, _override(claude={"build": 100}, gemini={"review": 100}, codex={"review": 0})
     )
+    base_central = central_routing()
+    assert base_central is not None
+    inherited = replace(base_central, roles={**base_central.roles, "build": "inherit"})
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: inherited)
 
     routing = _new_ticket(dispatcher, queue, "42", _GEMINI_PINNED)
 
@@ -1682,9 +1700,15 @@ def test_a_saved_gemini_review_share_loses_to_the_cross_family_rule_on_a_gemini_
     assert routing["builder"] == "gemini" and routing["reviewer"] == "codex"
 
 
-def test_a_save_leaving_only_the_builders_family_on_for_review_fails_closed(tmp_path: Path) -> None:
+def test_a_save_leaving_only_the_builders_family_on_for_review_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     dispatcher, queue = setup(tmp_path)
     _change(tmp_path, "save", None, _override(claude={"build": 100}, gemini={"review": 100}))
+    base_central = central_routing()
+    assert base_central is not None
+    inherited = replace(base_central, roles={**base_central.roles, "build": "inherit"})
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: inherited)
 
     with pytest.raises(RouteError) as raised:
         dispatcher._fresh_route(ticket(factory_config=_GEMINI_PINNED), None)

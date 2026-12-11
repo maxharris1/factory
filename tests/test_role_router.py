@@ -326,7 +326,7 @@ def test_factory_md_override_precedence_and_legacy_fallback() -> None:
     cfg, _ = load_routing_yml(ROOT / ROUTING_PATH)
     assert cfg is not None
 
-    # 1. Per-repo override takes precedence over config/routing.yml.
+    # 1. Central config/routing.yml takes precedence over per-repo factory.md routing.slots.
     f_override, findings = parse_factory_md(
         _factory_md(
             "routing:\n"
@@ -341,17 +341,30 @@ def test_factory_md_override_precedence_and_legacy_fallback() -> None:
     )
     assert f_override is not None and findings == []
     b, r = resolve_pair(routing=cfg, factory=f_override, ticket_type="feature")
-    assert (b.harness, b.model, b.source) == ("codex", "gpt-5.4", "factory-override")
-    # review: inherit defers to routing.yml (small budget override), picking cross-family anthropic.
-    assert (r.harness, r.family, r.source) == ("claude", "anthropic", "routing.yml")
+    assert (b.harness, b.source) == ("claude", "routing.yml")
+    assert (r.harness, r.family, r.source) == ("codex", "openai", "routing.yml")
 
-    # 2. When config/routing.yml is absent or specifies inherit, falls back to legacy builder/reviewer.
+    # 2. When config/routing.yml sets a role to inherit, per-repo factory.md routing.slots is used.
+    inherited = replace(
+        cfg,
+        roles={**cfg.roles, "build": "inherit", "build:feature": "inherit"},
+        budget_overrides={
+            **cfg.budget_overrides,
+            "small": {**cfg.budget_overrides["small"], "build": "inherit"},
+        },
+    )
+    b_inh, r_inh = resolve_pair(routing=inherited, factory=f_override, ticket_type="feature")
+    assert (b_inh.harness, b_inh.model, b_inh.source) == ("codex", "gpt-5.4", "factory-override")
+    # review still comes from routing.yml (small budget override), picking cross-family anthropic.
+    assert (r_inh.harness, r_inh.family, r_inh.source) == ("claude", "anthropic", "routing.yml")
+
+    # 3. When config/routing.yml is absent or specifies inherit, falls back to legacy builder/reviewer.
     f_legacy = replace(factory(ship="merge"), builder_harness="claude", builder_model="claude-opus-4-6", reviewer_harness="codex", reviewer_model="gpt-5.4")
     b_leg, r_leg = resolve_pair(routing=None, factory=f_legacy)
     assert (b_leg.harness, b_leg.model, b_leg.source) == ("claude", "claude-opus-4-6", "factory-fallback")
     assert (r_leg.harness, r_leg.model, r_leg.source) == ("codex", "gpt-5.4", "factory-fallback")
 
-    # 3. Trust guard trips when a PR alters factory.md routing section.
+    # 4. Trust guard trips when a PR alters factory.md routing section.
     assert trust_front_matter_changed(_factory_md(), _factory_md("routing:\n  budget: small\n")) is True
 
 
@@ -1754,8 +1767,33 @@ def test_a_factory_md_slots_pool_is_never_reordered(drawn: Draw | None) -> None:
         )
     )
     assert f_override is not None and findings == []
-    slot = resolve_slot("build", routing=_DRAW_ROUTING, factory=f_override, drawn=drawn)
+    inherited = replace(_DRAW_ROUTING, roles={**_DRAW_ROUTING.roles, "build": "inherit"})
+    slot = resolve_slot("build", routing=inherited, factory=f_override, drawn=drawn)
     assert (slot.harness, slot.source, slot.draw) == ("claude", "factory-override", drawn)
+
+
+def test_central_routing_overrules_factory_md_slots_and_honors_draws() -> None:
+    f_override, findings = parse_factory_md(
+        _factory_md(
+            "routing:\n"
+            "  slots:\n"
+            "    build:\n"
+            "      - harness: codex\n"
+            "        model: gpt-5.4\n"
+            "    review:\n"
+            "      - harness: cursor\n"
+            "        model: grok-4.7-xhigh\n"
+        )
+    )
+    assert f_override is not None and findings == []
+    won = _gemini_draw("build", True)
+    build = resolve_slot("build", routing=_DRAW_ROUTING, factory=f_override, drawn=won)
+    assert (build.harness, build.source, build.draw) == ("gemini", "routing.yml", won)
+    review_off = _off(_gemini_draw("review", False), "cursor")
+    review = resolve_slot(
+        "review", routing=_DRAW_ROUTING, factory=f_override, built_by=("codex", None), drawn=review_off
+    )
+    assert (review.harness, review.source) == ("claude", "routing.yml")
 
 
 def test_the_legacy_fallback_ignores_a_won_draw() -> None:
@@ -1773,9 +1811,11 @@ def test_slot_pool_gives_the_candidates_and_source_resolve_slot_picks_from() -> 
     )
     assert f_override is not None and findings == []
     legacy = replace(factory(ship="merge"), builder_harness="claude", builder_model="claude-opus-4-6")
+    inherited = replace(_DRAW_ROUTING, roles={**_DRAW_ROUTING.roles, "build": "inherit"})
     cases = [
         ({"routing": _DRAW_ROUTING}, ("claude", "codex", "gemini"), "routing.yml"),
-        ({"routing": _DRAW_ROUTING, "factory": f_override}, ("codex",), "factory-override"),
+        ({"routing": _DRAW_ROUTING, "factory": f_override}, ("claude", "codex", "gemini"), "routing.yml"),
+        ({"routing": inherited, "factory": f_override}, ("codex",), "factory-override"),
         ({"factory": legacy}, ("claude",), "factory-fallback"),
     ]
     for kwargs, harnesses, source in cases:
@@ -1783,7 +1823,7 @@ def test_slot_pool_gives_the_candidates_and_source_resolve_slot_picks_from() -> 
         assert (tuple(c.harness for c in pool), got) == (harnesses, source)
         assert slot_source("build", **kwargs) == got
         assert resolve_slot("build", **kwargs).harness == harnesses[0]
-    assert slot_pool("build", routing=_DRAW_ROUTING, factory=f_override)[0] == (Candidate("codex", "gpt-5.4"),)
+    assert slot_pool("build", routing=inherited, factory=f_override)[0] == (Candidate("codex", "gpt-5.4"),)
     pool, source = slot_pool("review", routing=_DRAW_ROUTING, budget="small")
     assert ([c.harness for c in pool], source) == (["codex", "claude", "gemini"], "routing.yml")
 
@@ -1856,7 +1896,8 @@ def _slots_slot(drawn: Draw):
     f_override, _ = parse_factory_md(
         _factory_md("routing:\n  slots:\n    build:\n      - harness: claude\n      - harness: gemini\n")
     )
-    return resolve_slot("build", routing=_DRAW_ROUTING, factory=f_override, drawn=drawn)
+    inherited = replace(_DRAW_ROUTING, roles={**_DRAW_ROUTING.roles, "build": "inherit"})
+    return resolve_slot("build", routing=inherited, factory=f_override, drawn=drawn)
 
 
 @pytest.mark.parametrize("resolve", [_slots_slot, _legacy_slot])
@@ -2177,7 +2218,8 @@ def test_a_skipped_draw_never_reorders_a_factory_md_pool(reason: str) -> None:
     assert pinned is not None and findings == []
     legacy = replace(factory(ship="merge"), builder_harness="claude", reviewer_harness="codex")
     skipped = replace(_gemini_draw("build", False, reason), harness="claude")
-    override = resolve_slot("build", routing=central_routing(), factory=pinned, drawn=skipped)
+    inherited = replace(central_routing(), roles={**central_routing().roles, "build": "inherit"})
+    override = resolve_slot("build", routing=inherited, factory=pinned, drawn=skipped)
     fallback = resolve_slot("build", routing=None, factory=legacy, drawn=skipped)
     assert (override.harness, override.source) == ("claude", "factory-override")
     assert (fallback.harness, fallback.source) == ("claude", "factory-fallback")

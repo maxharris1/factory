@@ -582,12 +582,23 @@ def _override_config():
     )
 
 
+def _inherit_central(monkeypatch: pytest.MonkeyPatch, *roles: str) -> None:
+    from lib.role_router import central_routing
+
+    base = central_routing()
+    assert base is not None
+    inherited = replace(base, roles={**base.roles, **{role: "inherit" for role in roles}})
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: inherited)
+
+
 def test_factory_routing_override_picks_the_recipient_and_its_model(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from lib.role_router import central_routing, resolve_slot, routing_argv_for_detail
     from lib.schema import HARNESSES
 
+    _inherit_central(monkeypatch, "build", "review")
     config = _override_config()
     plan = resolve_slot(
         "plan",
@@ -714,7 +725,10 @@ def _gemini_only_build_pool():
     )
 
 
-def test_routing_pool_of_only_gemini_queues_the_build_for_gemini(tmp_path: Path) -> None:
+def test_routing_pool_of_only_gemini_queues_the_build_for_gemini(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _inherit_central(monkeypatch, "build")
     dispatcher, queue = setup(tmp_path)
     go = comment("go-1", _go(""), author="grok-login")
     dispatcher.process(ticket(go, factory_config=_gemini_only_build_pool()))
@@ -727,7 +741,10 @@ def test_routing_pool_of_only_gemini_queues_the_build_for_gemini(tmp_path: Path)
     assert (routing["builder"], routing["builder_model"]) == ("gemini", "gemini-2.5-pro")
 
 
-def test_routing_pool_whose_only_harness_is_refused_holds_the_go(tmp_path: Path) -> None:
+def test_routing_pool_whose_only_harness_is_refused_holds_the_go(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _inherit_central(monkeypatch, "build")
     dispatcher, queue = setup(tmp_path)
     dispatcher.refused_harnesses = frozenset({"gemini"})
     go = comment("go-1", _go(""), author="grok-login")
@@ -791,8 +808,9 @@ def test_explicit_go_pair_routes_past_an_exhausted_default_pool(tmp_path: Path) 
     ids=["untrusted", "same-family", "unnamed"],
 )
 def test_go_that_cannot_name_a_cross_family_pair_stays_held(
-    tmp_path: Path, extra: str, author: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: str, author: str
 ) -> None:
+    _inherit_central(monkeypatch, "build", "review")
     dispatcher, queue = setup(tmp_path)
     go = comment("go-1", _go(extra), author=author)
     dispatcher.process(ticket(go, factory_config=_claude_only_pools()))
@@ -801,7 +819,10 @@ def test_go_that_cannot_name_a_cross_family_pair_stays_held(
     assert _is_stuck(queue)
 
 
-def test_ready_cannot_bypass_an_exhausted_routing_pool(tmp_path: Path) -> None:
+def test_ready_cannot_bypass_an_exhausted_routing_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _inherit_central(monkeypatch, "build", "review")
     config = _claude_only_pools()
     dispatcher, queue = setup(tmp_path)
     ready = comment("ready-1", _ready("claude"), author="claude-login")
@@ -1286,10 +1307,12 @@ def test_a_dispatched_plan_runs_on_the_plan_slot_and_the_build_keeps_the_build_s
 
 def test_an_effort_only_plan_slot_keeps_the_waiter_model_on_a_dispatched_plan(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from lib.factory_md import load_factory_md
     from lib.role_router import Candidate, routing_argv_for_detail
 
+    _inherit_central(monkeypatch, "plan")
     shipped, _ = load_factory_md(Path(__file__).resolve().parents[1] / "factory.md")
     assert shipped.routing is not None
     config = replace(
@@ -1492,10 +1515,12 @@ def test_unannounced_green_legacy_cursor_mismatched_waiter_refuses_codex_review(
 
 def test_routed_cursor_build_with_opaque_wrapper_exposure_fails_closed(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from lib.factory_md import FactoryRouting
     from lib.role_router import routing_argv_for_detail
 
+    _inherit_central(monkeypatch, "build", "review")
     dispatcher, queue = setup(tmp_path)
     dispatcher.trusted_logins["github"]["cursor-login"] = frozenset({"cursor-bot"})
     cfg = replace(

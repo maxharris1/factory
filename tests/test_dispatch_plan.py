@@ -813,11 +813,18 @@ def test_light_plan_downgrades_to_full_when_light_slot_unavailable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     if case == "override-excludes-builder":
+        from lib.role_router import Candidate, central_routing
+
         base = _factory_config()
         assert base.routing is not None
-        slots = dict(base.routing.slots)
-        slots["plan:light"] = (("codex", "gpt-6.2-astra", "medium"),)
-        config = replace(base, routing=FactoryRouting(budget=base.routing.budget, slots=slots))
+        central = central_routing()
+        assert central is not None
+        edited = replace(
+            central,
+            roles={**central.roles, "plan:light": (Candidate("codex", "gpt-6.2-astra", "medium"),)},
+        )
+        monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: edited)
+        config = base
     elif case == "central-missing-routed":
         config = _factory_config()
         monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: None)

@@ -24,6 +24,7 @@ from lib.dispatch.helpers import (
     _matching_head,
     _planner_harness,
     _queue_state,
+    _routing_payload,
     _scope,
     _stored_plan_mode,
 )
@@ -145,13 +146,17 @@ def _retry_step(
     return step
 
 
-def _with_fields(detail: str | None, **fields: object) -> str | None:
+def _with_fields(
+    detail: str | None, *, remove: tuple[str, ...] = (), **fields: object
+) -> str | None:
     try:
         context = json.loads(detail) if detail else {}
     except ValueError:
         return detail
     if not isinstance(context, dict):
         return detail
+    for key in remove:
+        context.pop(key, None)
     context.update(fields)
     return json.dumps(context, separators=(",", ":"), sort_keys=True)
 
@@ -822,9 +827,27 @@ class RetryCoordinator:
                 "retry_comment": comment.id,
                 "resume": True,
             }
+            remove: tuple[str, ...] = ()
+            recipient = target.request.recipient
             head = target.request.head
-            if target.request.action == "fix" and state in FIX_REPLAY_STATES:
-                extra["workflow_state"] = state
+            if target.request.action == "fix":
+                if state in FIX_REPLAY_STATES:
+                    extra["workflow_state"] = state
+                builder_changed = target.request.recipient != ticket.factory.builder_harness
+                if builder_changed:
+                    recipient = ticket.factory.builder_harness
+                    extra.pop("resume", None)
+                    remove = ("resume",)
+                current_head = ticket.current_head
+                if current_head is not None and (
+                    target.request.head is None
+                    or _matching_head(target.request.head, current_head) is None
+                ):
+                    head = current_head
+                    extra["head"] = current_head
+                extra["reviewer_harness"] = ticket.factory.reviewer_harness
+                if ticket.factory_md is not None:
+                    extra["routing"] = _routing_payload(ticket)
             elif target.request.action == "review":
                 current_head = ticket.current_head
                 assert current_head is not None
@@ -868,12 +891,33 @@ class RetryCoordinator:
                 head = current_head
                 if _detail_field(target.request.detail, "head") != current_head:
                     extra["head"] = current_head
+                if target.request.recipient != ticket.factory.builder_harness:
+                    recipient = ticket.factory.builder_harness
+                    extra.pop("resume", None)
+                    remove = ("resume",)
+                extra["reviewer_harness"] = ticket.factory.reviewer_harness
+                if ticket.factory_md is not None:
+                    extra["routing"] = _routing_payload(ticket)
+            elif target.request.action in ("build", "plan"):
+                live_recipient = (
+                    _planner_harness(ticket)
+                    if target.request.action == "plan"
+                    else ticket.factory.builder_harness
+                )
+                if target.request.recipient != live_recipient:
+                    recipient = live_recipient
+                    extra.pop("resume", None)
+                    remove = ("resume",)
+                extra["reviewer_harness"] = ticket.factory.reviewer_harness
+                if ticket.factory_md is not None:
+                    extra["routing"] = _routing_payload(ticket)
             return replace(
                 target.request,
+                recipient=recipient,
                 generation=generation,
                 attempt=attempt,
                 head=head,
-                detail=_with_fields(target.request.detail, **extra),
+                detail=_with_fields(target.request.detail, remove=remove, **extra),
             )
         head = None
         round_number = int(row["review_round"]) + 1
