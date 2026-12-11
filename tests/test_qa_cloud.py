@@ -32,6 +32,7 @@ from lib import lane_limit
 from lib import telemetry
 from lib import usage_readings
 from lib.commands import qa as qa_command
+from lib.brief.qa import SCENARIO_MARKER_TEMP
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import QaRunner
 from lib.handoff import parse_comment
@@ -632,7 +633,8 @@ def test_lane_brief_carries_scenario_markers_and_keeps_the_result_shape(tmp_path
     for phrase in (
         "When `QA_BROWSER_CAPTURE_DIR` is set", "`$QA_BROWSER_CAPTURE_DIR/<n>.scenario.json`",
         '`{"id": "<scenario id>", "phase": "start"}`', '`"end"`',
-        f"under {SCENARIO_MARKER_CAP} bytes", "When the variable is unset, write no marker",
+        f"under {SCENARIO_MARKER_CAP} bytes", f"to `{SCENARIO_MARKER_TEMP}` in that folder",
+        "close it, then rename it to `<n>.scenario.json`", "When the variable is unset, write no marker",
     ):
         assert phrase in evidence
     assert all(telemetry.SCENARIO_ID.fullmatch(scenario_id) for scenario_id in brief_ids(lane.brief))
@@ -4759,6 +4761,27 @@ def test_scenario_markers_ingest_in_order_once(tmp_path: Path) -> None:
         ("scenario", "s-1", "start"), ("browser", None, None), ("scenario", "s-1", "end"),
         ("scenario", "qa-2", "start"),
     ]
+    assert warned == []
+
+
+def test_scenario_marker_published_as_the_brief_says_records_despite_a_poll_mid_write(tmp_path: Path) -> None:
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    session = _scenario_session(tmp_path)
+    store = FrameStore(telemetry.ReplayTarget(tmp_path / "job"), session.scrub, lambda line: None)
+    warned: list[str] = []
+    reader = _BrowserCapture(capture, store, lambda key, detail: warned.append(detail))
+
+    with (capture / SCENARIO_MARKER_TEMP).open("w") as marker:
+        reader.ingest(session.record_browser_frame, time.monotonic() + 5, session.record_scenario)
+        json.dump({"id": "s-1", "phase": "start"}, marker)
+    (capture / SCENARIO_MARKER_TEMP).rename(capture / "1.scenario.json")
+    reader.ingest(session.record_browser_frame, time.monotonic() + 5, session.record_scenario)
+    session.finish(0)
+
+    events = [(event["id"], event["phase"]) for event in _stream(tmp_path / "state" / telemetry.REPLAY_LOG_NAME)
+              if event["kind"] == "scenario"]
+    assert events == [("s-1", "start")]
     assert warned == []
 
 
