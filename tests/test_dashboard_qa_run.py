@@ -18,11 +18,18 @@ HARNESS = _patched(PICK_HARNESS, [
     ("        view: host ? host.textContent : null}});",
      "        view: host ? host.textContent : null, asks: asks.slice(),\n"
      "        pages: host ? (function walk(n, out) { if (n.tagName === 'a') out.push(n.attrs.href);"
-     " (n.children || []).forEach(c => walk(c, out)); return out; })(host, []) : []}});"),
+     " (n.children || []).forEach(c => walk(c, out)); return out; })(host, []) : [],\n"
+     "        rows: host ? (function walk(n, out) { if (n.tagName === 'tr' && n.children[0].tagName === 'th'"
+     " && n.children[0].attrs.scope === 'row') out.push(n.children.map(c => c.textContent));"
+     " (n.children || []).forEach(c => walk(c, out)); return out; })(host, []) : [],\n"
+     "        selected: host ? (function walk(n) { if (n.attrs['aria-selected'] === 'true') return n.children[0].textContent;"
+     " for (const c of n.children || []) { const f = walk(c); if (f) return f; } return null; })(host) : null,\n"
+     "        rereads: held.filter(t => t.ms === 5000).length}});"),
+    ("  const t = {fn}; held.push(t);", "  const t = {fn, ms}; held.push(t);"),
 ])
 
 
-def _qa_cell(tmp_path: Path, api: dict, polls: int = 0) -> list[dict]:
+def _qa_cell(tmp_path: Path, api: dict, polls: int = 0, clicks: tuple = ()) -> list[dict]:
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     row = next(r for r in snapshot["running"] if r["ticket_id"] == "40")
     job = [j for v in row["flow"]["visits"] for j in v.get("jobs") or []][0]
@@ -32,6 +39,8 @@ def _qa_cell(tmp_path: Path, api: dict, polls: int = 0) -> list[dict]:
     cell = HASH + "&job=" + "".join(job["job_parts"])
     actions = [["settle", None], ["hashchange", cell], ["settle", None], ["strip", None]]
     actions += [["poll", {}], ["strip", None]] * polls
+    for click in clicks:
+        actions += [["click", click], ["settle", None], ["strip", None]]
     out = run_harness(tmp_path, HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
                       actions, HASH, json.dumps(records), api)
     strips = [step["strip"] for step in out["steps"] if "strip" in step]
@@ -75,6 +84,81 @@ def test_a_failed_detail_read_offers_try_again(tmp_path: Path) -> None:
     (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
                                    f"/api/qa/runs/{RUN_ID}": {"status": 500, "body": {"error": "boom"}}})
     assert "Could not load this run's detail." in strip["view"] and "Try again" in strip["view"]
+
+
+GRADED = {
+    "run_id": RUN_ID, "state": "reported", "verdict": "FAIL",
+    "scenarios": [
+        {"id": "qa-1", "criterion": "ac-1", "pass_test": "Next shows the following page", "result": "verified"},
+        {"id": "qa-2", "criterion": "ac-2", "pass_test": "On the last page, Next is disabled", "result": "failed",
+         "base_result": "verified"},
+        {"id": "qa-3", "criterion": "ac-3", "pass_test": "The arrow key turns the page", "result": "verified"},
+        {"id": "qa-4", "criterion": "ac-4", "pass_test": "Both buttons stay in view", "result": "needs-human"},
+    ],
+    "not_live": [{"criterion": "ac-5", "reason": "Not tagged for live QA. Verified outside it."}],
+    "lanes": [
+        {"lane_no": 1, "kind": "head", "state": "reported", "has_stream": True, "agent_url": None},
+        {"lane_no": 2, "kind": "base-check", "state": "reported", "has_stream": False,
+         "agent_url": "https://cursor.com/agents?id=bc-1"},
+    ],
+}
+
+
+@needs_node
+def test_a_reported_run_is_graded_with_scenarios_not_live_rows_and_lanes(tmp_path: Path) -> None:
+    first, picked = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
+                                        f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": GRADED}},
+                             clicks=[{"attr": {"aria-selected": "false"}}])
+    view = first["view"]
+    assert "FAIL" in view and "2 of 4 verified" in view
+    assert "1 scenario failed, and it passes without this change. 1 needs your eyes." in view
+    assert first["rows"] == [
+        ["qa-1", "Next shows the following pageac-1", "verified"],
+        ["qa-2", "On the last page, Next is disabledac-2", "failed"],
+        ["qa-3", "The arrow key turns the pageac-3", "verified"],
+        ["qa-4", "Both buttons stay in viewac-4", "needs you"],
+        ["ac-5", "Not tagged for live QA. Verified outside it.", "not run live"],
+    ]
+    assert first["selected"] == "qa-2"
+    lane = "#t=" + HASH[3:] + f"&qa={RUN_ID}&lane=1"
+    assert lane in first["pages"] and "https://cursor.com/agents?id=bc-1" in first["pages"]
+    assert "replay" in view and "cloud session ↗" in view
+    assert picked["selected"] == "qa-1"
+    assert picked["asks"] == [f"/api/qa/runs/{RUN_ID}"]
+
+
+@needs_node
+def test_an_all_verified_run_says_so_and_counts_criteria_not_run_live(tmp_path: Path) -> None:
+    passed = {**GRADED, "verdict": "PASS",
+              "scenarios": [{**s, "result": "verified"} for s in GRADED["scenarios"]]}
+    (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
+                                   f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": passed}})
+    assert "All 4 scenarios verified. 1 criterion was not run live." in strip["view"]
+    assert strip["selected"] == "qa-1"
+
+
+@needs_node
+def test_a_run_that_has_not_reported_shows_waiting_rows_and_is_read_again(tmp_path: Path) -> None:
+    running = {**GRADED, "state": "running", "verdict": None,
+               "scenarios": [{**s, "result": None} for s in GRADED["scenarios"]],
+               "lanes": [{**GRADED["lanes"][0], "state": "running"}, GRADED["lanes"][1]]}
+    (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
+                                   f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": running}})
+    assert "No verdicts yet. 1 of 2 lanes are still running." in strip["view"]
+    assert [row[2] for row in strip["rows"]] == ["waiting"] * 4
+    assert strip["rereads"] == 1
+
+
+@needs_node
+def test_a_blocked_run_shows_its_reason_and_each_lanes_doctor_line(tmp_path: Path) -> None:
+    blocked = {**GRADED, "verdict": "BLOCKED", "reason": "No lane could boot the dashboard.",
+               "lanes": [{**lane, "doctor": f"doctor {lane['lane_no']}: docker is not running"}
+                         for lane in GRADED["lanes"]]}
+    (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
+                                   f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": blocked}})
+    assert "BLOCKED" in strip["view"] and "No lane could boot the dashboard." in strip["view"]
+    assert "doctor 1: docker is not running" in strip["view"] and "doctor 2" in strip["view"]
+    assert strip["rows"] == [] and "verified" not in strip["view"]
 
 
 SESSION_HARNESS = _patched(HARNESS_BASE, [
