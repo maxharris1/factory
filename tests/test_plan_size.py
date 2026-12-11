@@ -741,3 +741,30 @@ def test_an_auto_split_keeps_a_held_test_part_high(tmp_path: Path) -> None:
     assert flow.plan("500", "ac=met", estimated(600, CALIBRATED_PARTS)) == "auto-split"
 
     assert all("Risk: high\n" in body for _, body, _ in flow.actions.issues.values())
+
+
+JOURNEY_PARTS = (
+    "## Proposed split\n\n"
+    "### Export zip\n- ac-1: qa(bulk-export): Export writes a zip.\n\nEstimate: 140\n\n"
+    "### Export list\n- ac-2: qa(bulk-export): Export lists the notes.\n\nEstimate: 160\n"
+)
+JOURNEY_PARENT = (
+    "Risk: high\nPlan first: no\nDepends on: none\nFeatures: new:bulk-export\n\n## Acceptance criteria\n\n"
+    "- qa(bulk-export): Export writes a zip.\n- qa(bulk-export): Export lists the notes.\n"
+)
+
+
+class JourneySplitFlow(SplitFlow):
+    def snapshot(self) -> TrackedTicket:
+        return replace(super().snapshot(), issue_body=JOURNEY_PARENT)
+
+
+def test_only_the_first_filed_child_adds_the_journey_its_successor_uses(tmp_path: Path) -> None:
+    flow = JourneySplitFlow(tmp_path)
+    plan = f"## Plan\n- ac-1: zip.\n- ac-2: list.\n\n{JOURNEY_PARTS}\n## Out of scope\nNothing.\n"
+
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+
+    (_, first, _), (_, second, _) = flow.actions.issues.values()
+    assert "Features: new:bulk-export\n" in first
+    assert "Depends on: #300" in second and "Features: bulk-export\n" in second

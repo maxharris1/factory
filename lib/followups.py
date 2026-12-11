@@ -16,13 +16,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 from markdown_it import MarkdownIt
 
 from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines, unfenced_lines
 from lib.handoff import plan_estimate
+from lib.journeys import Journey, qa_tag
 
 ISSUE_BODY_LIMIT = 65536
 FOLLOWUP_STALE_SECONDS = 14 * 24 * 60 * 60
@@ -403,16 +404,50 @@ def split_issue(
     part: SplitPart,
     risk: str,
     depends_on: tuple[int, ...],
+    journeys: tuple[Journey, ...] = (),
 ) -> tuple[str, str]:
+    """The child issue's title and body; `journeys` are the parent's `Features:` journeys."""
     depends = ", ".join(f"#{ref}" for ref in depends_on) or "none"
     criteria = "".join(f"- {criterion}\n" for criterion in part.criteria)
     estimate = "" if part.estimate is None else f"Estimate: {part.estimate}\n\n"
     body = (
         f"Split from #{issue} (plan {plan_url}).\n\n"
-        f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n\n"
+        f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n"
+        f"{_split_features(part.criteria, journeys)}\n"
         f"## Acceptance criteria\n\n{criteria}\n{estimate}{split_marker(comment_id, number)}"
     )
     return (part.title or f"Part {number} of #{issue}")[:256], body
+
+
+def _split_named(criteria: tuple[str, ...], parent: tuple[Journey, ...]) -> tuple[str, ...]:
+    """The journey ids the part's qa criteria drive, in order."""
+    tags = [tag for criterion in criteria if (tag := qa_tag(criterion)) is not None]
+    named = dict.fromkeys(i for tag in tags for i in tag.journeys)
+    if any(not tag.journeys for tag in tags):
+        named.update(dict.fromkeys(journey.id for journey in parent))
+    return tuple(named)
+
+
+def _split_features(criteria: tuple[str, ...], parent: tuple[Journey, ...]) -> str:
+    """The `Features:` line naming the journeys the part's qa criteria drive, or nothing."""
+    new = {journey.id for journey in parent if journey.new}
+    ids = [f"new:{i}" if i in new else i for i in _split_named(criteria, parent)]
+    return f"Features: {', '.join(ids)}\n" if ids else ""
+
+
+def split_journeys(
+    parts: tuple[SplitPart, ...], parent: tuple[Journey, ...]
+) -> tuple[tuple[Journey, ...], ...]:
+    """The parent's journeys as each part sees them: one a dependency ancestor names has landed, so is not new."""
+    landed: list[frozenset[str]] = []
+    for depends in split_dependencies(parts):
+        landed.append(frozenset().union(
+            *(landed[ref - 1] | set(_split_named(parts[ref - 1].criteria, parent)) for ref in depends)
+        ))
+    return tuple(
+        tuple(replace(journey, new=journey.new and journey.id not in ids) for journey in parent)
+        for ids in landed
+    )
 
 
 def split_parent(body: str) -> int | None:

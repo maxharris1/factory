@@ -508,22 +508,30 @@ class Feeder:
             candidates, refusable, begun, split | malformed | targets.keys()
         )
         targets.update(parent_holds)
-        unread, map_errors = self._add_map_defects(candidates, states, targets.keys())
-        refused = {
-            candidate.ref
-            for candidate in candidates
-            if candidate.ref in refusable
-            and candidate.template.defects
-            and candidate.ref not in split
-        }
+        unread, unlanded, map_errors = self._add_map_defects(candidates, states, targets.keys())
+
+        def refusals() -> set[Ref]:
+            return {
+                candidate.ref
+                for candidate in candidates
+                if candidate.ref in refusable
+                and candidate.template.defects
+                and candidate.ref not in split
+            }
+
+        waits, critical, holds, capped, gate_read, unblocks, tiers = self._gates(
+            candidates, states, refusals() | split, unlanded.keys() & refusable - split
+        )
+        for candidate in candidates:
+            if candidate.ref in unlanded and candidate.ref not in waits:
+                template = candidate.template
+                candidate.template = replace(template, defects=template.defects + unlanded[candidate.ref])
+        refused = refusals()
         skip = refused | split
         writes = [self._refuse(candidate) for candidate in candidates if candidate.ref in refused]
         writes += [_state_write(c, "eligible") for c in candidates if c.ref in unread - skip]
         self._sync_intake_attention(
             [c for c in candidates if c.ref in refused], read_repos, now
-        )
-        waits, critical, holds, capped, gate_read, unblocks, tiers = self._gates(
-            candidates, states, skip
         )
         stops, stop_errors = self._line_stops(candidates, begun, skip | targets.keys(), mains)
         for candidate in candidates:
@@ -1203,9 +1211,13 @@ class Feeder:
 
     def _add_map_defects(
         self, candidates: Sequence[_Candidate], states: Mapping[Ref, str], held: Collection[Ref]
-    ) -> tuple[set[Ref], int]:
+    ) -> tuple[set[Ref], dict[Ref, tuple[Defect, ...]], int]:
+        """Adds each candidate's feature-map defects. A journey missing from the
+        map of a ticket with blockers is returned instead, as the blockers may
+        add it: it is a defect only once the ticket no longer waits on them."""
         maps: dict[tuple[str, str | None, str], frozenset[str] | None] = {}
         unread: set[Ref] = set()
+        unlanded: dict[Ref, tuple[Defect, ...]] = {}
         errors = 0
         for candidate in candidates:
             journeys = candidate.template.journeys
@@ -1225,11 +1237,15 @@ class Feeder:
                     unread.add(candidate.ref)
                     continue
                 found = map_problems(journeys, ids)
+            if candidate.lines.blocked_by:
+                if missing := tuple(Defect(*problem) for problem in found if problem[0] == "features-unknown"):
+                    unlanded[candidate.ref] = missing
+                found = [problem for problem in found if problem[0] != "features-unknown"]
             if found:
                 defects = tuple(Defect(code, reason) for code, reason in found)
                 template = candidate.template
                 candidate.template = replace(template, defects=template.defects + defects)
-        return unread, errors
+        return unread, unlanded, errors
 
     def _map_ids(self, repo: str, base: str | None, verify: str) -> frozenset[str] | None:
         try:
@@ -1713,6 +1729,7 @@ class Feeder:
         candidates: Sequence[_Candidate],
         states: Mapping[Ref, str],
         refused: Collection[Ref] = frozenset(),
+        unless_waiting: Collection[Ref] = frozenset(),
     ) -> tuple[
         dict[Ref, Wait],
         dict[tuple[str, str, str], str],
@@ -1727,11 +1744,9 @@ class Feeder:
         status read (when one was needed) succeeded, how many tickets each
         candidate unblocks, and each candidate's effective tier. A ticket
         refused at intake is not gated, but every candidate, fed or not,
-        passes its tier to its blockers."""
+        passes its tier to its blockers. A ticket in `unless_waiting` is
+        refused too once the statuses show it waits on no blocker."""
         rows = self._feeder_rows()
-        unstarted = [
-            c for c in candidates if states[c.ref] in UNSTARTED and c.ref not in refused
-        ]
         linear_refs = {ref.key: ref for ref in rows if ref.tracker == "linear"}
         linear_refs.update({c.ref.key: c.ref for c in candidates if c.ref.tracker == "linear"})
 
@@ -1746,25 +1761,28 @@ class Feeder:
             for c in candidates
             if c.lines.blocked_by
         }
-        gated = {c.ref: lines_of[c.ref] for c in unstarted if c.ref in lines_of}
-        conflicts = {ref for c in unstarted for ref in c.lines.conflicts_with}
         pull_of = {ref: row.pull for ref, row in rows.items() if row.pull is not None}
         known = set(rows) | set(pull_of.values()) | {c.ref for c in candidates}
-        holders = {
-            ref: row
-            for ref, row in rows.items()
-            if not row.released and (row.lines or ref in conflicts or row.pull in conflicts)
-        }
         watched = {ref: row.pull for ref, row in rows.items() if row.watch and row.pull is not None}
         tracked = {project.repo.lower() for project in self.config.projects}
+
+        def scope(refused: Collection[Ref]):
+            unstarted = [
+                c for c in candidates if states[c.ref] in UNSTARTED and c.ref not in refused
+            ]
+            gated = {c.ref: lines_of[c.ref] for c in unstarted if c.ref in lines_of}
+            conflicts = {ref for c in unstarted for ref in c.lines.conflicts_with}
+            flaggable = {ref: lines for ref, lines in lines_of.items() if ref not in refused}
+            outside = {
+                ref
+                for lines in flaggable.values()
+                for ref in lines.blocked_by
+                if ref not in known and ref.repo in tracked
+            }
+            return unstarted, gated, conflicts, flaggable, outside
+
+        unstarted, gated, conflicts, flaggable, outside = scope(refused)
         blockers = {ref for lines in gated.values() for ref in lines.blocked_by}
-        flaggable = {ref: lines for ref, lines in lines_of.items() if ref not in refused}
-        outside = {
-            ref
-            for lines in flaggable.values()
-            for ref in lines.blocked_by
-            if ref not in known and ref.repo in tracked
-        }
         via = {ref: pull_of[ref] for ref in blockers if ref in pull_of}
         linear = {
             linear_ref(c.issue.repo, key): linear_status(state_type)
@@ -1787,6 +1805,14 @@ class Feeder:
         for blocker, pull in via.items():
             if _progress(statuses, pull) is Progress.DONE:
                 statuses[blocker] = statuses[pull]
+        if late := set(unless_waiting) - set(refused) - blocker_waits(gated, statuses).keys():
+            unstarted, gated, conflicts, flaggable, outside = scope({*refused, *late})
+            external = {ref for ref in conflicts if ref not in known}
+        holders = {
+            ref: row
+            for ref, row in rows.items()
+            if not row.released and (row.lines or ref in conflicts or row.pull in conflicts)
+        }
         holds = Holds(policies={
             c.ref.repo: PathPolicy(
                 shared=c.context.config.shared_paths,
