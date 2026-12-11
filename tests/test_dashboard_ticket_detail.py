@@ -286,6 +286,24 @@ def test_the_run_view_button_opens_the_drawer_and_it_follows_each_poll(tmp_path:
 
 
 @needs_node
+def test_the_run_view_button_follows_a_new_job_whose_shown_id_matches_the_last(tmp_path: Path) -> None:
+    from tests.test_dashboard_floor import _run_drawer
+    snapshot = _with_parts(_snapshot(tmp_path))
+    later = copy.deepcopy(snapshot)
+    later["generated_at_epoch"] += 2
+    second = DRAWER_JOB[:8] + "e5" * 12
+    _with_parts(later, parts=(second[:16], second[16:]))
+    assert _review(later)["job"] == _review(snapshot)["job"]
+    root, hash_ = DRAWER_PAGES["story"]
+    snap = _run_drawer(tmp_path, snapshot, [["click", {"attr": {"data-drawer-job": DRAWER_JOB}}], ["key", "Escape"],
+                                            ["poll", later], ["click", {"attr": {"data-drawer-job": second}}],
+                                            ["snap", "second"], ["key", "Escape"], ["snap", "closed"]],
+                       page="story", root=root, hash_=hash_)
+    assert snap["second"]["hidden"] is False
+    assert snap["closed"]["focus"] == {"cls": "lr-open", "job": second, "connected": True}
+
+
+@needs_node
 def test_the_script_resolves_like_the_server(tmp_path: Path) -> None:
     snapshot = _snapshot(tmp_path)
     snapshot["running"].insert(0, {**_review(snapshot), "job": "h-old", "elapsed_seconds": 9000})

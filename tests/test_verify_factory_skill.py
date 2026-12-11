@@ -596,16 +596,20 @@ def test_verify_factory_source_paths_cover_documented_cli_and_dashboard_entry_po
 
 
 
-def _seeded_job_ids(lane_dir: Path) -> dict[str, list[str]]:
+def _seeded_snapshot(lane_dir: Path) -> dict:
     lane = _lane()
     run = lane_dir / "run"
     run.mkdir(parents=True)
     lane.seed(run, time.time())
     config, job_states, poll_seconds, orch = lane.dashboard_cli.load_config(None, "qa-lane")
-    snapshot = lane.dashboard_cli.collect(
+    return lane.dashboard_cli.collect(
         run / "orch.db", now=time.time(), evals_dir=run / "evals", refresh_seconds=config.refresh_seconds,
         job_states=job_states, poll_seconds=poll_seconds, orch=orch,
     )
+
+
+def _seeded_job_ids(lane_dir: Path) -> dict[str, list[str]]:
+    snapshot = _seeded_snapshot(lane_dir)
     tickets = json.loads(dashboard.tickets_json(snapshot))["tickets"]
     return {
         key.split("#")[1]: ["".join(job["job_parts"]) for visit in record["visits"] for job in visit["jobs"]]
@@ -634,6 +638,35 @@ def test_mission_control_journey_selects_by_address_and_falls_back_on_a_foreign_
     assert [len(job) for job in jobs["4"]] == [32, 32, 32]
     (foreign,) = jobs["5"]
     assert len(foreign) == 32 and foreign not in jobs["4"]
+
+
+def test_mission_control_journey_checks_the_run_view_across_five_polls(tmp_path: Path) -> None:
+    doc = (FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8")
+    step = _driving_step(doc, "Ticket run view.")
+    for phrase in (
+        "At a 1440x900 viewport, open `/ticket.html#t=maxharris1%2Ffactory%234`",
+        "`section#tk-view` holds one child, `div.rv`, and no `[data-sec=\"liverun\"]` panel",
+        "no `Live run` heading",
+        "an empty `#run-head`",
+        "the thread area `#run-thread`",
+        "an empty `#run-composer`",
+        "its `data-px` is `patch`",
+        "`data-px-key` is `job-` followed by the first 8 hex of `data-drawer-job`",
+        "The right column `div.rv-side` is 320px wide",
+        "holds only an empty `#run-rail`",
+        "wait for five more `/status.json` responses",
+        "`document.getElementById('tk-view')` is the kept node",
+        "its only child is still the kept `div.rv`",
+        "a script error here fails the journey",
+    ):
+        assert phrase in step, phrase
+    assert ".rv{display:grid;grid-template-columns:minmax(0,1fr) 320px;" in (
+        ROOT / "lib" / "dashboard_static" / "css" / "run_view.css").read_text(encoding="utf-8")
+
+    (row,) = [r for r in _seeded_snapshot(tmp_path)["running"] if r["ticket_id"] == "4"]
+    assert (row["action"], row["job_state"]) == ("fix", "running")
+    table = dashboard_page.px_table()
+    assert table["states"][table["actions"]["fix"]]["effect"] == "patch"
 
 
 INBOX_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_order"
