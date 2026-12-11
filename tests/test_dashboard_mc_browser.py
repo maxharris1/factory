@@ -955,11 +955,12 @@ STORY_LAYOUT = r"""
   return {
     strip: box(art.querySelector('.jd-hero > canvas.px')),
     tiles: [...art.querySelectorAll('.jd-tiles .jd-tile')].map(box),
-    main: box(art.querySelector('.st-main')), side: box(art.querySelector('.st-side')),
-    panels: [...art.querySelectorAll('.st-cols section[data-sec]')]
+    band: box(art.querySelector('.tb-band')), view: box(art.querySelector('#tk-view')),
+    main: box(art.querySelector('.st-main')),
+    panels: [...art.querySelectorAll('.st-cols section[data-sec], #tk-view > section[data-sec]')]
       .map(n => [n.getAttribute('data-sec'), box(n)]).sort((a, b) => a[1][1] - b[1][1] || a[1][0] - b[1][0]),
     main_secs: [...art.querySelectorAll('.st-main > section')].map(n => n.getAttribute('data-sec')),
-    side_secs: [...art.querySelectorAll('.st-side > section')].map(n => n.getAttribute('data-sec')),
+    view_secs: [...art.querySelectorAll('#tk-view > section')].map(n => n.getAttribute('data-sec')),
     tabs: !!document.querySelector('nav.mc-tabs') && document.querySelector('nav.mc-tabs').checkVisibility(),
   };
 })()
@@ -1042,9 +1043,9 @@ def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
     assert seen["strip"][3] - seen["strip"][1] == 40, seen
     assert len(seen["tiles"]) == 4 and len({tile[1] for tile in seen["tiles"]}) == 1, seen
     assert seen["main_secs"] == ["story"], seen
-    assert seen["side_secs"] == ["liverun"], seen
-    assert seen["main"][1] == seen["side"][1] and seen["main"][2] + 16 == seen["side"][0], seen
-    assert seen["side"][2] - seen["side"][0] == 380 and seen["side"][2] == seen["strip"][2], seen
+    assert seen["view_secs"] == ["liverun"], seen
+    assert seen["band"][3] < seen["view"][1] < seen["main"][1], seen
+    assert seen["view"][0] == seen["main"][0] and seen["view"][2] == seen["main"][2] == seen["strip"][2], seen
     assert seen["tabs"] is False
 
 
@@ -1057,7 +1058,7 @@ def test_the_story_stacks_as_ticketphone_at_390(tmp_path: Path) -> None:
     assert seen["strip"][3] - seen["strip"][1] == 24, seen
     rows = sorted({tile[1] for tile in seen["tiles"]})
     assert len(seen["tiles"]) == 4 and len(rows) == 2, seen
-    assert [name for name, _ in seen["panels"]] == ["story", "liverun"], seen
+    assert [name for name, _ in seen["panels"]] == ["liverun", "story"], seen
     assert {(box[0], box[2]) for _, box in seen["panels"]} == {(12, 378)}, seen
     assert seen["tabs"] is True
 
@@ -1116,9 +1117,9 @@ def _story_frames(chrome: _Chrome) -> dict:
 
 
 def _story_rerendered(chrome: _Chrome, site: _Site) -> None:
-    chrome.run("window.__article = document.querySelector('#storyview article'); true")
+    chrome.run("window.__hero = document.querySelector('#storyview .jd-hero'); true")
     site.next_snapshot()
-    chrome.wait_for("document.querySelector('#storyview article') !== window.__article", "the story re-rendered by a poll")
+    chrome.wait_for("document.querySelector('#storyview .jd-hero') !== window.__hero", "the story re-rendered by a poll")
 
 
 def test_the_story_strip_holds_a_still_frame_under_reduced_motion(tmp_path: Path) -> None:
@@ -1165,13 +1166,13 @@ TICKET_VIEWS = r"""
 """
 
 
-SIDE_FIT = r"""
+VIEW_FIT = r"""
 (() => {
-  const side = document.querySelector('#storyview .st-side');
+  const side = document.querySelector('#storyview #tk-view');
   const lines = n => Math.round(n.getBoundingClientRect().height / parseFloat(getComputedStyle(n).lineHeight));
   return {
     width: Math.round(side.getBoundingClientRect().width),
-    tiles: document.querySelectorAll('.st-side .lr-tile').length,
+    tiles: document.querySelectorAll('#tk-view .lr-tile').length,
     overflow: [...side.querySelectorAll('*')]
       .filter(n => n.checkVisibility() && n.clientWidth > 0 && n.scrollWidth > n.clientWidth)
       .map(n => [n.tagName + '.' + n.className, n.clientWidth, n.scrollWidth]),
@@ -1182,7 +1183,7 @@ SIDE_FIT = r"""
 """
 
 
-def test_the_story_side_column_fits_its_widgets_at_1440(tmp_path: Path) -> None:
+def test_the_live_run_view_fits_its_widgets_at_1440(tmp_path: Path) -> None:
     (tmp_path / "fixture").mkdir()
     snapshot = _with_ci(_fixture(tmp_path / "fixture"), "601")
     row = next(r for r in snapshot["running"] if f"{r['repo']}#{r['ticket_id']}" == RUNNING)
@@ -1190,8 +1191,8 @@ def test_the_story_side_column_fits_its_widgets_at_1440(tmp_path: Path) -> None:
                         "files_touched": 0, "commands": 0}
     with _chrome(tmp_path, snapshot=snapshot) as (chrome, site):
         _open_story(chrome, site)
-        seen = chrome.run(SIDE_FIT)
-    assert seen["width"] == 380 and seen["tiles"] == 4, seen
+        seen = chrome.run(VIEW_FIT)
+    assert seen["tiles"] == 4, seen
     assert seen["overflow"] == [], seen
     assert seen["wrapped"] == [], seen
 

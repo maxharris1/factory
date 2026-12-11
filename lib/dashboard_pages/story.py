@@ -166,7 +166,8 @@ CSS = read_asset("css/story.css") + read_asset("css/ticket_band.css")
 SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({
     "tiles": STORY_TILES, "unread": STORY_UNREAD, "stoppedReason": STOPPED_BY_APPROVER,
     "hold": STORY_HOLD,
-})) + read_asset("js/ticket_band.js").replace("__BAND__", json.dumps({"lane": LANE, "then": BAND_THEN}))
+})) + read_asset("js/ticket_band.js").replace("__BAND__", json.dumps({"lane": LANE, "then": BAND_THEN})) + read_asset(
+    "js/ticket_view.js")
 
 
 def _no_ticket(address: str | None, loaded: bool) -> str:
