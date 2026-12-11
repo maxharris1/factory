@@ -272,6 +272,8 @@ class _Frame:
         self.title = title if isinstance(title, str) else ""
         self.action = action if isinstance(action, str) and action else "frame"
         self.key_moment = meta.get("key_moment") is True
+        self.detail = next(
+            (text for key in ("detail", "error") if isinstance(text := meta.get(key), str) and text.strip()), None)
 
 
 class _BrowserCapture:
@@ -283,7 +285,7 @@ class _BrowserCapture:
         self.warn = warn
         self.seen: set[str] = set()
 
-    def ingest(self, record: Callable[[str, str, str, bool], None], deadline: float) -> None:
+    def ingest(self, record: Callable[[str, str, str, bool, str | None], None], deadline: float) -> None:
         if not self.store.available:
             return
         try:
@@ -307,7 +309,9 @@ class _BrowserCapture:
         finally:
             os.close(dir_fd)
 
-    def _one(self, dir_fd: int, name: str, names: set[str], record: Callable[[str, str, str, bool], None]) -> None:
+    def _one(
+        self, dir_fd: int, name: str, names: set[str], record: Callable[[str, str, str, bool, str | None], None],
+    ) -> None:
         try:
             data, mtime = _read_capture(dir_fd, name, self.store.cap)
         except OSError as exc:
@@ -322,9 +326,10 @@ class _BrowserCapture:
                 self.warn("browser-meta", f"browser frame metadata skipped: {type(exc).__name__}")
         frame = _Frame(meta, mtime)
         action = self.store.scrub(frame.action, telemetry.TASK_TEXT_LIMIT)
-        frame_id = self.store.add(data, frame.ts, frame.url, frame.title, action, frame.key_moment)
+        detail = telemetry.scrub_browser_detail(self.store.scrub, frame.detail)
+        frame_id = self.store.add(data, frame.ts, frame.url, frame.title, action, frame.key_moment, detail)
         if frame_id is not None:
-            record(frame_id, frame.url, action, frame.key_moment)
+            record(frame_id, frame.url, action, frame.key_moment, detail)
 
 
 class _LocalLaneTelemetry:

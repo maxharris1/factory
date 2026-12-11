@@ -15,7 +15,9 @@ from types import TracebackType
 from typing import Any, NamedTuple, NoReturn
 from urllib.parse import SplitResult, urlsplit
 
-from lib.telemetry import TASK_TEXT_LIMIT, Log, ReplayTarget, Scrubber, _publish_fd, _shared_job_dir, scrub_url
+from lib.telemetry import (
+    TASK_TEXT_LIMIT, Log, ReplayTarget, Scrubber, _publish_fd, _shared_job_dir, scrub_browser_detail, scrub_url,
+)
 
 MAX_MESSAGE = 16 * 1024 * 1024
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -241,7 +243,9 @@ class FrameStore:
         except OSError as exc:
             self._fail(exc)
 
-    def add(self, data: bytes, ts: float, url: str, title: str, action: str, key_moment: bool) -> str | None:
+    def add(
+        self, data: bytes, ts: float, url: str, title: str, action: str, key_moment: bool, detail: str | None = None,
+    ) -> str | None:
         if not self.available:
             return None
         try:
@@ -273,6 +277,8 @@ class FrameStore:
                 "frame_id": f"{seq:06d}", "ts": ts, "url": scrub_url(self.scrub, url),
                 "title": self.scrub(title, TASK_TEXT_LIMIT), "action": action, "key_moment": bool(key_moment),
             }
+            if scrubbed := scrub_browser_detail(self.scrub, detail):
+                record["detail"] = scrubbed
             _write_all(self._fd, (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8", errors="replace"))
             return record["frame_id"]
         except OSError as exc:
@@ -323,8 +329,25 @@ class Capture(NamedTuple):
     title: str
 
 
+def _first_line(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return next((line for line in value.splitlines() if line.strip()), None)
+
+
+def _exception_detail(params: dict[str, Any]) -> str | None:
+    details = params.get("exceptionDetails")
+    if not isinstance(details, dict):
+        return None
+    exception = details.get("exception")
+    exception = exception if isinstance(exception, dict) else {}
+    return _first_line(exception.get("description")) or _first_line(exception.get("value")) or _first_line(
+        details.get("text"))
+
+
 class BrowserStreamRecorder:
-    def __init__(self, endpoint: str, store: FrameStore, on_frame: Callable[[str, str, str, bool], None],
+    def __init__(self, endpoint: str, store: FrameStore,
+                 on_frame: Callable[[str, str, str, bool, str | None], None],
                  clock: Callable[[], float] = time.time, *, connect: Callable[[str], CdpSocket] = CdpSocket) -> None:
         self.endpoint = endpoint
         self.target_id = urlsplit(endpoint).path.rstrip("/").rsplit("/", 1)[-1]
@@ -338,7 +361,7 @@ class BrowserStreamRecorder:
         self._latest: Capture | None = None
         self._pending: Capture | None = None
         self._shown: Capture | None = None
-        self._marks: list[str] = []
+        self._marks: list[tuple[str, str | None]] = []
         self._last_frame_id: str | None = None
         self._last_write: float | None = None
         self._stopped = threading.Event()
@@ -349,9 +372,8 @@ class BrowserStreamRecorder:
             "Page.frameNavigated":
                 lambda params: None if params.get("frame", {}).get("parentId") else self.mark("navigation"),
             "Runtime.bindingCalled": lambda params: self.mark("click") if params.get("name") == CLICK_BINDING else None,
-            "Runtime.exceptionThrown": lambda params: self.mark("error"),
-            "Log.entryAdded":
-                lambda params: self.mark("error") if params.get("entry", {}).get("level") == "error" else None,
+            "Runtime.exceptionThrown": lambda params: self.mark("error", _exception_detail(params)),
+            "Log.entryAdded": self._on_log_entry,
         }
 
     def _send(self, method: str, params: dict[str, Any] | None = None) -> int:
@@ -392,8 +414,8 @@ class BrowserStreamRecorder:
     def stop(self) -> None:
         self._stopped.set()
 
-    def mark(self, action: str) -> None:
-        self._marks.append(action)
+    def mark(self, action: str, detail: str | None = None) -> None:
+        self._marks.append((action, scrub_browser_detail(self.store.scrub, detail)))
         latest = self._latest
         if latest is not None and self._shown is not None and latest.data == self._shown.data:
             self._pending = None
@@ -405,6 +427,11 @@ class BrowserStreamRecorder:
     def _on_frame(self, params: dict[str, Any]) -> None:
         self._send("Page.screencastFrameAck", {"sessionId": params.get("sessionId")})
         self._latest = self._pending = Capture(base64.b64decode(params.get("data", "")), self.url, self.title)
+
+    def _on_log_entry(self, params: dict[str, Any]) -> None:
+        entry = params.get("entry")
+        if isinstance(entry, dict) and entry.get("level") == "error":
+            self.mark("error", entry.get("text"))
 
     def _on_target(self, params: dict[str, Any]) -> None:
         info = params.get("targetInfo", {})
@@ -427,11 +454,11 @@ class BrowserStreamRecorder:
 
     def _publish(self, capture: Capture, now: float) -> None:
         marks, self._marks = self._marks, []
-        for action, key in [(mark, True) for mark in marks] or [("frame", False)]:
-            frame_id = self.store.add(capture.data, now, capture.url, capture.title, action, key)
+        for action, detail, key in [(*mark, True) for mark in marks] or [("frame", None, False)]:
+            frame_id = self.store.add(capture.data, now, capture.url, capture.title, action, key, detail)
             if frame_id is None:
                 continue
             if frame_id != self._last_frame_id:
                 self._last_frame_id, self._last_write = frame_id, now
             self._shown = capture
-            self.on_frame(frame_id, capture.url, action, key)
+            self.on_frame(frame_id, capture.url, action, key, detail)
