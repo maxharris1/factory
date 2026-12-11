@@ -34,6 +34,7 @@ def _seed(
     started_at: float = NOW - 900,
     finished_at: float = NOW - 300,
     ruled_at: float = NOW - 100,
+    state: str = "reported",
 ) -> None:
     make_db(db)
     with sqlite3.connect(db) as connection:
@@ -46,9 +47,9 @@ def _seed(
         connection.execute(
             "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
             "result, cause, reason, started_at, finished_at, ruling, ruled_by, ruled_at, ruling_reason) "
-            "VALUES (?, 'maxharris1/factory', '4388', ?, 2, 'full', 'claude-cloud', 'primary', ?, 'reported', "
+            "VALUES (?, 'maxharris1/factory', '4388', ?, 2, 'full', 'claude-cloud', 'primary', ?, ?, "
             "'FAIL', 'product', ?, ?, ?, 'wrong', ?, ?, ?)",
-            (RUN_ID, head, JOB_ID, reason, started_at, finished_at, ruled_by, ruled_at, ruling_reason),
+            (RUN_ID, head, JOB_ID, state, reason, started_at, finished_at, ruled_by, ruled_at, ruling_reason),
         )
 
 
@@ -111,6 +112,7 @@ def test_a_reported_run_carries_its_full_metadata(tmp_path: Path) -> None:
         "finished_at": NOW - 300,
         "design_refs": ["https://example.com/design", "docs/design/run-page.md"],
         "not_live": [{"criterion": "ac-2", "reason": "needs a real phone"}],
+        "scenarios": [],
         "lanes": [],
     }
     assert HEAD not in json.dumps(detail) and BASE not in json.dumps(detail)
@@ -625,3 +627,293 @@ def test_malformed_lane_results_degrade_to_none_without_raising(tmp_path: Path, 
     assert lane1["scenarios"] == ["qa-1", "qa-2"]
     assert (lane2["status"], lane2["method"], lane2["boot_seconds"], lane2["doctor"]) == (None, None, None, None)
     assert lane2["scenarios"] == []
+
+
+LIVE = [
+    {
+        "id": "qa-1",
+        "criterion": "ac-1",
+        "steps": "Open the run page.",
+        "passes": "The run header shows the verdict.",
+        "pack": "dashboard",
+        "saves": ["run header", "verdict.txt"],
+    },
+    {
+        "id": "qa-2",
+        "criterion": "ac-2",
+        "steps": "Open lane 2.",
+        "passes": "Lane 2 shows its doctor line.",
+        "pack": None,
+        "saves": [],
+    },
+    {
+        "id": "qa-3",
+        "criterion": "ac-3",
+        "steps": "Open the base comparison.",
+        "passes": "The base result is shown.",
+        "pack": "dashboard",
+        "saves": ["base"],
+    },
+]
+
+
+def _reported(*items: dict) -> dict:
+    return {"status": "ISSUES", "method": "verify-factory", "scenarios": list(items)}
+
+
+def _item(scenario: str, result: str, **extra: object) -> dict:
+    return {"id": scenario, "result": result, "cause": "product" if result == "failed" else None, **extra}
+
+
+@pytest.mark.parametrize("run_state", ["queued", "running"])
+def test_an_active_run_lists_its_asked_scenarios_without_results(tmp_path: Path, run_state: str) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE, "new": ["qa-2"]}, state=run_state)
+    if run_state == "running":
+        with sqlite3.connect(db) as connection:
+            _add_lane(connection, lane_id=_lane_id(1), scenarios=["qa-1", "qa-2"], state="running", finished_at=None)
+            _add_lane(connection, lane_id=_lane_id(2), slice_no=1, lane_no=2, scenarios=["qa-3"], state="launching")
+
+    detail = _detail(db)
+
+    assert detail is not None
+    scenarios = detail["scenarios"]
+    assert scenarios[0] == {
+        "id": "qa-1",
+        "criterion": "ac-1",
+        "steps": "Open the run page.",
+        "pass_test": "The run header shows the verdict.",
+        "pack": "dashboard",
+        "save": ["run-header.png", "verdict.txt", "after-screenshot.png", "pass-test-output.txt"],
+        "is_new": False,
+        "asked_lane_no": 1 if run_state == "running" else None,
+        "result": None,
+        "cause": None,
+        "repeats": None,
+        "observed": None,
+        "findings": [],
+        "base_result": None,
+        "base_kind": None,
+    }
+    assert [item["id"] for item in scenarios] == ["qa-1", "qa-2", "qa-3"]
+    assert (scenarios[1]["is_new"], scenarios[1]["pack"], scenarios[1]["save"]) == (
+        True, "none", ["after-screenshot.png", "pass-test-output.txt"],
+    )
+    assert scenarios[2]["asked_lane_no"] == (2 if run_state == "running" else None)
+
+
+def test_a_reported_run_reads_results_from_the_newest_head_and_base_lanes(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE, "new": ["qa-3"]})
+    finding = {
+        "tag": "[blocking]",
+        "steps": "Open lane 2.",
+        "expected": "a doctor line",
+        "observed": "nothing, failed 2 of 2",
+    }
+    with sqlite3.connect(db) as connection:
+        _add_lane(
+            connection, lane_id=_lane_id(1), slice_no=0, lane_no=1, attempt=1, scenarios=["qa-1"],
+            result=_reported(_item("s-1", "failed", observed="old attempt", findings=[finding])),
+        )
+        _add_lane(
+            connection, lane_id=_lane_id(2), slice_no=1, lane_no=2, attempt=1, scenarios=["qa-2", "qa-3"],
+            result=_reported(
+                _item("s-2", "failed", repeats=1, observed="no doctor line", findings=[finding]),
+                _item("s-3", "verified", repeats=0, observed="base shown", findings=[]),
+            ),
+        )
+        _add_lane(
+            connection, lane_id=_lane_id(3), slice_no=0, lane_no=3, attempt=2, scenarios=["qa-1"],
+            result=_reported(_item("s-1", "verified", repeats=0, observed="verdict FAIL shown", findings=[])),
+        )
+        _add_lane(
+            connection, lane_id=_lane_id(4), slice_no=2, lane_no=4, kind="regression", scenarios=["qa-1"],
+            result=_reported(_item("s-1", "verified")),
+        )
+        _add_lane(
+            connection, lane_id=_lane_id(5), slice_no=3, lane_no=5, kind="base-check", attempt=1,
+            scenarios=["qa-2"], result=_reported(_item("s-2", "verified")),
+        )
+        _add_lane(
+            connection, lane_id=_lane_id(6), slice_no=3, lane_no=6, kind="base-check", attempt=2,
+            scenarios=["qa-2"], result=_reported(_item("s-2", "failed")),
+        )
+
+    detail = _detail(db)
+
+    assert detail is not None
+    qa1, qa2, qa3 = detail["scenarios"]
+    assert {key: qa1[key] for key in ("asked_lane_no", "result", "cause", "repeats", "observed", "findings")} == {
+        "asked_lane_no": 3,
+        "result": "verified",
+        "cause": None,
+        "repeats": 0,
+        "observed": "verdict FAIL shown",
+        "findings": [],
+    }
+    assert (qa1["base_result"], qa1["base_kind"]) == ("verified", "regression")
+    assert {key: qa2[key] for key in ("asked_lane_no", "result", "cause", "repeats", "observed", "findings")} == {
+        "asked_lane_no": 2,
+        "result": "failed",
+        "cause": "product",
+        "repeats": 1,
+        "observed": "no doctor line",
+        "findings": [finding],
+    }
+    assert (qa2["base_result"], qa2["base_kind"]) == ("failed", "base-check")
+    assert (qa3["result"], qa3["is_new"], qa3["base_result"], qa3["base_kind"]) == ("verified", True, None, None)
+    assert len(detail["lanes"]) == 6
+
+
+def test_a_running_retry_shadows_its_reported_first_attempt(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE[:1]}, state="running")
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), attempt=1, result=_reported(_item("s-1", "failed")))
+        _add_lane(connection, lane_id=_lane_id(2), lane_no=2, attempt=2, state="running", finished_at=None)
+
+    detail = _detail(db)
+
+    assert detail is not None
+    (qa1,) = detail["scenarios"]
+    assert (qa1["asked_lane_no"], qa1["result"], qa1["cause"], qa1["observed"]) == (2, None, None, None)
+
+
+def test_scenario_wording_and_results_are_scrubbed_and_capped(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    live = [
+        {
+            "id": "qa-1",
+            "criterion": "ac-1",
+            "steps": f"log in with {TOKEN}\x1b[31m then open /Users/x/.ssh/id_rsa",
+            "passes": f"no \x00{AWS_KEY} " + "p" * 700,
+            "pack": "p" * 100,
+            "saves": ["../../etc/passwd", "/abs/shot.png", 7, ""] + [f"shot {n}" for n in range(40)],
+        }
+    ]
+    findings = [
+        {
+            "tag": "[blocking]",
+            "steps": f"curl -H 'Authorization: token {TOKEN}'",
+            "expected": "e" * 900,
+            "observed": "crash at /home/runner/work/factory/secret.log\x85",
+        },
+        {"tag": "[nit]", "steps": "s", "expected": "x", "observed": "o"},
+        {"tag": ["[blocking]"], "steps": 1, "expected": None, "observed": {"a": 1}},
+        "not a finding",
+    ] + [{"tag": "[follow-up]", "steps": f"step {n}", "expected": "x", "observed": "o"} for n in range(30)]
+    _seed(db, detail={"live": live})
+    with sqlite3.connect(db) as connection:
+        _add_lane(
+            connection, lane_id=_lane_id(1),
+            result=_reported(
+                _item("s-1", "failed", repeats=1, observed=f"saw {AWS_KEY} in /Users/x/log " + "o" * 2000,
+                      findings=findings),
+            ),
+        )
+
+    detail = _detail(db)
+
+    assert detail is not None
+    text = json.dumps(detail, ensure_ascii=False)
+    for leaked in (TOKEN, AWS_KEY, "/Users/", "/home/runner", "\\u001b", "\\u0000", "\x85", "/etc/passwd"):
+        assert leaked not in text
+    (qa1,) = detail["scenarios"]
+    assert qa1["steps"].startswith("log in with [redacted") and qa1["steps"].endswith("[path]")
+    assert len(qa1["pass_test"]) == 600 and qa1["pass_test"].endswith("…")
+    assert len(qa1["pack"]) == 64
+    assert len(qa1["save"]) == 20 and qa1["save"][:2] == ["etc-passwd.png", "abs-shot.png"]
+    assert all("/" not in name and not name.startswith(".") for name in qa1["save"])
+    assert qa1["observed"].startswith("saw [redacted") and "[path]" in qa1["observed"] and len(qa1["observed"]) <= 1000
+    assert len(qa1["findings"]) == 12
+    first, nit, wrong, *rest = qa1["findings"]
+    assert first["tag"] == "[blocking]" and "[redacted" in first["steps"]
+    assert len(first["expected"]) == 600 and first["observed"] == "crash at [path]"
+    assert (nit["tag"], nit["steps"]) == (None, "s")
+    assert wrong == {"tag": None, "steps": None, "expected": None, "observed": None}
+    assert all(item["tag"] == "[follow-up]" for item in rest)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"id": "s-1", "result": "passed", "cause": "bug", "repeats": True, "observed": 5, "findings": "none"},
+        {"id": "s-1", "result": ["verified"], "cause": ["drift"], "repeats": 11, "observed": [], "findings": None},
+        {"id": "s-1", "result": None, "cause": None, "repeats": -1, "observed": None, "findings": {"tag": "x"}},
+        {"id": "s-1", "result": 1, "repeats": "1", "findings": [None, 3, []]},
+        {"id": "s-1", "repeats": 1.0},
+        {"id": 1, "result": "verified", "repeats": 1, "observed": "wrong id type"},
+    ],
+)
+def test_wrong_typed_scenario_results_read_as_none(tmp_path: Path, item: dict) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(item))
+        _add_lane(
+            connection, lane_id=_lane_id(2), slice_no=1, lane_no=2, kind="regression",
+            result=_reported({**item, "result": "drifted"}),
+        )
+
+    detail = _detail(db)
+
+    assert detail is not None
+    (qa1,) = detail["scenarios"]
+    assert {key: qa1[key] for key in ("result", "cause", "repeats", "observed", "findings", "base_result")} == {
+        "result": None, "cause": None, "repeats": None, "observed": None, "findings": [], "base_result": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "{not json",
+        "[]",
+        "null",
+        '{"scenarios": "s-1"}',
+        '{"scenarios": [null, 1, "s-1", []]}',
+        '{"scenarios": {"s-1": {"result": "verified"}}}',
+        "[" * 100000 + "]" * 100000,
+    ],
+)
+def test_a_malformed_result_file_leaves_scenarios_unreported(tmp_path: Path, payload: str) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=payload)
+        _add_lane(connection, lane_id=_lane_id(2), slice_no=1, lane_no=2, kind="base-check", result=payload)
+
+    detail = _detail(db)
+
+    assert detail is not None
+    (qa1,) = detail["scenarios"]
+    assert (qa1["result"], qa1["base_result"], qa1["base_kind"]) == (None, None, None)
+
+
+@pytest.mark.parametrize(
+    "job_detail",
+    [
+        {"live": "qa-1"},
+        {"live": {"id": "qa-1"}},
+        {"live": [None, 3, "qa-1", {"id": 1}, {"id": "s-1"}, {"id": "qa-0"}, {"id": "qa-1; rm"}]},
+        {"live": [{"id": "qa-1", "criterion": 1, "steps": [], "passes": {}, "pack": 3, "saves": "shot"}],
+         "new": "qa-1"},
+    ],
+)
+def test_malformed_live_scenarios_are_dropped_or_read_as_none(tmp_path: Path, job_detail: dict) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail=job_detail)
+
+    detail = _detail(db)
+
+    assert detail is not None
+    assert detail["scenarios"] in (
+        [],
+        [{
+            "id": "qa-1", "criterion": None, "steps": None, "pass_test": None, "pack": None,
+            "save": ["after-screenshot.png", "pass-test-output.txt"], "is_new": False, "asked_lane_no": None,
+            "result": None, "cause": None, "repeats": None, "observed": None, "findings": [],
+            "base_result": None, "base_kind": None,
+        }],
+    )
