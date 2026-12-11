@@ -8727,15 +8727,30 @@ def gemini_first_review_pool() -> FactoryConfig:
     )
 
 
+def _inherit_reroute_snapshot():
+    from lib.role_router import central_routing, defaults_table
+
+    central = central_routing()
+    assert central is not None
+    inherited = replace(
+        central,
+        roles={**central.roles, "build": "inherit", "review": "inherit"},
+    )
+    return inherited, defaults_table(inherited)
+
+
 def reroute_ticket(
     *comments: Comment, head: str = REROUTE_HEAD, config: FactoryConfig | None = None
 ) -> TrackedTicket:
-    return ticket(
-        REROUTE_GO,
-        *comments,
-        head=head,
-        ci={head: CIResult("success")},
-        factory_config=config or gemini_first_review_pool(),
+    return replace(
+        ticket(
+            REROUTE_GO,
+            *comments,
+            head=head,
+            ci={head: CIResult("success")},
+            factory_config=config or gemini_first_review_pool(),
+        ),
+        routing_snapshot=_inherit_reroute_snapshot(),
     )
 
 
@@ -8758,7 +8773,12 @@ def reroute_verdict(
 
 
 def build_with_gemini_reviewer(dispatcher: Dispatcher, queue: SQLiteJobQueue) -> None:
-    dispatcher.process(ticket(REROUTE_GO, factory_config=gemini_first_review_pool()))
+    dispatcher.process(
+        replace(
+            ticket(REROUTE_GO, factory_config=gemini_first_review_pool()),
+            routing_snapshot=_inherit_reroute_snapshot(),
+        )
+    )
     build = queue.claim("claude")
     assert build is not None and build.request.action == "build"
     assert json.loads(build.request.detail)["routing"]["reviewer"] == "gemini"
@@ -9028,7 +9048,12 @@ def cursor_review_pool() -> FactoryConfig:
 
 
 def review_rerouted_to_cursor(dispatcher: Dispatcher, queue: SQLiteJobQueue) -> Job:
-    dispatcher.process(ticket(REROUTE_GO, factory_config=cursor_review_pool()))
+    dispatcher.process(
+        replace(
+            ticket(REROUTE_GO, factory_config=cursor_review_pool()),
+            routing_snapshot=_inherit_reroute_snapshot(),
+        )
+    )
     build = queue.claim("claude")
     assert build is not None and build.request.action == "build"
     queue.finish(build.id, owner="claude", handoff_comment_id="ready-reroute")
