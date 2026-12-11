@@ -2,6 +2,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -37,6 +38,8 @@ def _seed(
     ruled_by: object = None,
     ruling_reason: object = None,
     head: str = HEAD,
+    arm: str = "primary",
+    comment_id: str | None = None,
     started_at: float = NOW - 900,
     finished_at: float = NOW - 300,
     ruled_at: float = NOW - 100,
@@ -52,10 +55,13 @@ def _seed(
         connection.execute("UPDATE jobs SET finished_at = ? WHERE id = ?", (finished_at, JOB_ID))
         connection.execute(
             "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
-            "result, cause, reason, started_at, finished_at, ruling, ruled_by, ruled_at, ruling_reason) "
-            "VALUES (?, 'maxharris1/factory', '4388', ?, 2, 'full', 'claude-cloud', 'primary', ?, ?, "
-            "'FAIL', 'product', ?, ?, ?, 'wrong', ?, ?, ?)",
-            (RUN_ID, head, JOB_ID, state, reason, started_at, finished_at, ruled_by, ruled_at, ruling_reason),
+            "result, cause, reason, comment_id, started_at, finished_at, ruling, ruled_by, ruled_at, ruling_reason) "
+            "VALUES (?, 'maxharris1/factory', '4388', ?, 2, 'full', 'claude-cloud', ?, ?, ?, "
+            "'FAIL', 'product', ?, ?, ?, ?, 'wrong', ?, ?, ?)",
+            (
+                RUN_ID, head, arm, JOB_ID, state, reason, comment_id, started_at, finished_at, ruled_by, ruled_at,
+                ruling_reason,
+            ),
         )
 
 
@@ -105,10 +111,13 @@ def test_a_reported_run_carries_its_full_metadata(tmp_path: Path) -> None:
         "pr_number": 4391,
         "round": 2,
         "head_sha_short": HEAD[:12],
+        "head_parts": [HEAD[:20], HEAD[20:]],
         "base_sha_short": BASE[:12],
         "state": "reported",
         "verdict": "FAIL",
         "cause": "product",
+        "arm": "primary",
+        "has_comment": False,
         "reason": "lane 2 failed",
         "ruling": "wrong",
         "ruled_by": "maxharris1",
@@ -122,6 +131,62 @@ def test_a_reported_run_carries_its_full_metadata(tmp_path: Path) -> None:
         "lanes": [],
     }
     assert HEAD not in json.dumps(detail) and BASE not in json.dumps(detail)
+
+
+def _strings(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _strings(item)]
+    if isinstance(value, list):
+        return [text for item in value for text in _strings(item)]
+    return []
+
+
+def test_a_40_hex_head_is_published_as_two_halves_and_never_whole(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"base_commit": BASE})
+
+    detail = _detail(db)
+
+    assert detail is not None
+    parts = detail["head_parts"]
+    assert [len(part) for part in parts] == [20, 20] and "".join(parts) == HEAD
+    assert not [text for text in _strings(detail) if re.search(r"[0-9a-f]{40}", text)]
+
+
+@pytest.mark.parametrize("head", ["", "not-a-sha", HEAD[:39], HEAD + "8", HEAD.upper(), HEAD[:39] + "g"])
+def test_a_missing_or_malformed_head_has_null_parts_and_an_otherwise_unchanged_detail(
+    tmp_path: Path, head: str
+) -> None:
+    good, bad = tmp_path / "good.db", tmp_path / "bad.db"
+    _seed(good, detail={"base_commit": BASE})
+    _seed(bad, detail={"base_commit": BASE}, head=head)
+
+    expected, detail = _detail(good), _detail(bad)
+
+    assert expected is not None and detail is not None
+    assert detail["head_parts"] is None
+    assert {**detail, "head_sha_short": None, "head_parts": None} == {
+        **expected, "head_sha_short": None, "head_parts": None
+    }
+
+
+@pytest.mark.parametrize(
+    ("arm", "comment_id", "has_comment"),
+    [("primary", "7612899520", True), ("shootout", None, False)],
+)
+def test_arm_and_has_comment_reflect_the_row(
+    tmp_path: Path, arm: str, comment_id: str | None, has_comment: bool
+) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={}, arm=arm, comment_id=comment_id)
+
+    detail = _detail(db)
+
+    assert detail is not None
+    assert (detail["arm"], detail["has_comment"]) == (arm, has_comment)
+    assert comment_id is None or comment_id not in json.dumps(detail)
 
 
 def test_a_run_whose_job_is_missing_reads_with_empty_job_facts(tmp_path: Path) -> None:
