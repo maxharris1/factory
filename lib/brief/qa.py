@@ -18,6 +18,8 @@ AFTER_SCREENSHOT = "after-screenshot.png"
 PASS_OUTPUT = "pass-test-output.txt"
 RECEIPTS = (AFTER_SCREENSHOT, PASS_OUTPUT)
 WORKTREE = "/tmp/lane-worktree"
+SCENARIO_MARKER_CAP = 256
+SCENARIO_MARKER_TEMP = ".scenario.tmp"
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 QA_ROUTER = (FACTORY_DIR / "factory-qa" / "SKILL.md").as_posix()
@@ -424,7 +426,14 @@ def _evidence(facts: LaneFacts) -> str:
         f"`{PASS_OUTPUT}`, the text of what its pass test observed. "
         "Wait for the page to settle, with the network idle and no animation running, before a screenshot. "
         f"{_VIDEO[facts.evidence.video]} {_TRACE[facts.evidence.trace]} "
-        "Never delete evidence during cleanup."
+        "Never delete evidence during cleanup.\n\n"
+        "When `QA_BROWSER_CAPTURE_DIR` is set, mark each scenario's start and end there for the replay. "
+        "Just before a scenario's first step, publish `$QA_BROWSER_CAPTURE_DIR/<n>.scenario.json` holding "
+        '`{"id": "<scenario id>", "phase": "start"}`, and just after its pass test, one with `"end"`. '
+        "`<n>` is one more than the largest number that starts a file name in that folder. Publish each marker "
+        f"atomically: write it, under {SCENARIO_MARKER_CAP} bytes, to `{SCENARIO_MARKER_TEMP}` in that folder, "
+        "close it, then rename it to `<n>.scenario.json`. Never change or delete a marker. Markers are not "
+        "evidence, so leave them out of `artifacts`. When the variable is unset, write no marker."
     )
 
 

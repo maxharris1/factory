@@ -32,6 +32,7 @@ from lib import lane_limit
 from lib import telemetry
 from lib import usage_readings
 from lib.commands import qa as qa_command
+from lib.brief.qa import SCENARIO_MARKER_TEMP
 from lib.dispatch.schema import ensure_qa_lanes
 from lib.factory_md import QaRunner
 from lib.handoff import parse_comment
@@ -615,6 +616,42 @@ def test_regression_lane_brief_names_the_base_commit(tmp_path: Path) -> None:
     heads = [brief for ids, brief in briefs.items() if ids != {"s-2"}]
     assert len(heads) == 2 and all(f"Test commit `{HEAD_A}`" in brief for brief in heads)
     assert [row[1] for row in lab.lanes()] == ["head", "head", "regression"]
+
+
+def _brief_section(brief: str, heading: str) -> str:
+    return brief.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_lane_brief_carries_scenario_markers_and_keeps_the_result_shape(tmp_path: Path, runner: str) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+    lab.enqueue(ids=2, runner=runner)
+    lab.tick(4)
+
+    [lane] = lab.launched()
+    evidence = _brief_section(lane.brief, "Evidence")
+    for phrase in (
+        "When `QA_BROWSER_CAPTURE_DIR` is set", "`$QA_BROWSER_CAPTURE_DIR/<n>.scenario.json`",
+        '`{"id": "<scenario id>", "phase": "start"}`', '`"end"`',
+        f"under {SCENARIO_MARKER_CAP} bytes", f"to `{SCENARIO_MARKER_TEMP}` in that folder",
+        "close it, then rename it to `<n>.scenario.json`", "When the variable is unset, write no marker",
+    ):
+        assert phrase in evidence
+    assert all(telemetry.SCENARIO_ID.fullmatch(scenario_id) for scenario_id in brief_ids(lane.brief))
+
+    result = _brief_section(lane.brief, "Result file")
+    assert "scenario.json" not in result and "QA_BROWSER_CAPTURE_DIR" not in result
+    skeleton = json.loads(result.split("```\n", 1)[1].split("\n```", 1)[0])
+    assert list(skeleton) == [
+        "run_id", "lane", "kind", "commit", "base_commit", "method", "status", "boot_seconds", "doctor",
+        "cpus", "memory", "scenarios",
+    ]
+    assert [list(scenario) for scenario in skeleton["scenarios"]] == [
+        ["id", "criterion", "result", "cause", "repeats", "artifacts", "observed", "findings"],
+    ] * 2
+    assert {artifact["path"].split("/", 1)[1] for scenario in skeleton["scenarios"]
+            for artifact in scenario["artifacts"]} == {"after-screenshot.png", "pass-test-output.txt"}
+    assert lab.header()["result"] == "PASS"
 
 
 def test_qa_and_s_ids_round_trip() -> None:
@@ -4724,6 +4761,27 @@ def test_scenario_markers_ingest_in_order_once(tmp_path: Path) -> None:
         ("scenario", "s-1", "start"), ("browser", None, None), ("scenario", "s-1", "end"),
         ("scenario", "qa-2", "start"),
     ]
+    assert warned == []
+
+
+def test_scenario_marker_published_as_the_brief_says_records_despite_a_poll_mid_write(tmp_path: Path) -> None:
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    session = _scenario_session(tmp_path)
+    store = FrameStore(telemetry.ReplayTarget(tmp_path / "job"), session.scrub, lambda line: None)
+    warned: list[str] = []
+    reader = _BrowserCapture(capture, store, lambda key, detail: warned.append(detail))
+
+    with (capture / SCENARIO_MARKER_TEMP).open("w") as marker:
+        reader.ingest(session.record_browser_frame, time.monotonic() + 5, session.record_scenario)
+        json.dump({"id": "s-1", "phase": "start"}, marker)
+    (capture / SCENARIO_MARKER_TEMP).rename(capture / "1.scenario.json")
+    reader.ingest(session.record_browser_frame, time.monotonic() + 5, session.record_scenario)
+    session.finish(0)
+
+    events = [(event["id"], event["phase"]) for event in _stream(tmp_path / "state" / telemetry.REPLAY_LOG_NAME)
+              if event["kind"] == "scenario"]
+    assert events == [("s-1", "start")]
     assert warned == []
 
 

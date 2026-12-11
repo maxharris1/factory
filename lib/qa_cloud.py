@@ -29,7 +29,9 @@ from typing import IO, Literal, Protocol, get_args
 
 from lib import attention, device_pool, job_detail, lane_limit, live_settings, telemetry
 from lib.browser_stream import FrameStore
-from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, LaneFacts, Scenario, pack_ids, render_qa_brief
+from lib.brief.qa import (
+    AFTER_SCREENSHOT, PASS_OUTPUT, SCENARIO_MARKER_CAP, LaneFacts, Scenario, pack_ids, render_qa_brief,
+)
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
 from lib.dispatch.schema import ensure_qa_lanes
@@ -80,7 +82,6 @@ BROWSER_INGEST_TIMEOUT = 0.1
 BROWSER_META_CAP = 64 * 1024
 _CAPTURE_FRAME = re.compile(r"(\d{1,12})\.jpg")
 _CAPTURE_SCENARIO = re.compile(r"(\d{1,12})\.scenario\.json")
-SCENARIO_MARKER_CAP = 256
 GIB = 2**30
 LINEAR_ATTEMPTS = 3
 
