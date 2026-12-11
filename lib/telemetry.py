@@ -1033,7 +1033,14 @@ class _PriorReplay(NamedTuple):
     current_ends_newline: bool
     redacted: dict[int, dict[str, Any]]
     open_call_ids: dict[int, str]
-    scenarios: frozenset[tuple[str, str]]
+    scenarios: dict[int, tuple[str, str]]
+
+
+class PriorScenarios(NamedTuple):
+    """Scenario records an adopted run's replay already holds, by seq, and the last seq it holds."""
+
+    slots: dict[int, tuple[str, str]]
+    last_seq: int
 
 
 class _PriorRow(NamedTuple):
@@ -1204,7 +1211,7 @@ def _record_prior_line(line: bytes, state: dict[str, Any]) -> None:
     state["hash"].update(token)
     kind = parsed.get("kind")
     if kind == "scenario" and isinstance(parsed.get("id"), str) and isinstance(parsed.get("phase"), str):
-        state["scenarios"].add((parsed["id"], parsed["phase"]))
+        state["scenarios"][seq] = (parsed["id"], parsed["phase"])
     call_id = parsed.get("call_id")
     if isinstance(call_id, str) and call_id:
         if kind == "tool_start":
@@ -1248,7 +1255,7 @@ def _scan_prior_replay(
         "redacted_other": {},
         "redacted_live": {},
         "open_calls": {},
-        "scenarios": set(),
+        "scenarios": {},
     }
     try:
         rot_fd = os.open(rotated, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -1278,7 +1285,7 @@ def _scan_prior_replay(
         current_ends_newline=state["ends_newline"],
         redacted={**state["redacted_other"], **state["redacted_live"]},
         open_call_ids={seq: cid for cid, seqs in state["open_calls"].items() for seq in seqs},
-        scenarios=frozenset(state["scenarios"]),
+        scenarios=state["scenarios"],
     )
 
 
@@ -1295,7 +1302,7 @@ class EventLog:
         self.shared_root = shared_root
         self._pending_reset = records and defer_truncate
         self._prior_scanned = not self._pending_reset
-        self._prior_scenarios: frozenset[tuple[str, str]] = frozenset()
+        self._prior_scenarios = PriorScenarios({}, 0)
         self._cancel_scan = cancel_scan or threading.Event()
         self._staged_prev: list[bytes] = []
         self._staged_curr: list[bytes] = []
@@ -1390,7 +1397,7 @@ class EventLog:
         if prior is None:
             return False
         self._prior_scanned = True
-        self._prior_scenarios = prior.scenarios
+        self._prior_scenarios = PriorScenarios(prior.scenarios, prior.last_seq if prior.records else 0)
         if prior.lines == 0 and prior.total_bytes == 0:
             self._pending_reset = False
         else:
@@ -1414,7 +1421,7 @@ class EventLog:
     def load_prior_redacted(self) -> dict[int, dict[str, Any]]:
         return self.load_prior_state()[0]
 
-    def prior_scenarios(self) -> frozenset[tuple[str, str]] | None:
+    def prior_scenarios(self) -> PriorScenarios | None:
         """Scenario markers an adopted run's log already holds; None while the scan is cancelled."""
         if self._pending_reset and self._fd >= 0:
             try:
@@ -1546,16 +1553,30 @@ class Replay:
         self._io_lock = threading.Lock()
         self._closed = False
         self._on_emit: Callable[[int, str, str], None] | None = None
+        self._scenario_slots: dict[int, tuple[str, str]] = {}
+        self._catchup_seq = 0
+        self._held_scenarios: list[tuple[str, str]] = []
 
     def load_prior_state(self) -> tuple[dict[int, dict[str, Any]], dict[int, str]]:
         if not self.log.available or not self.log.pending_reset:
             return {}, {}
         return self._read_log(self.log.load_prior_state, ({}, {}))
 
-    def prior_scenarios(self) -> frozenset[tuple[str, str]] | None:
+    def prior_scenarios(self) -> PriorScenarios | None:
         if not self.log.available:
-            return frozenset()
+            return PriorScenarios({}, 0)
         return self._read_log(self.log.prior_scenarios, None)
+
+    def adopt_scenarios(self, prior: PriorScenarios) -> None:
+        """Re-emit prior scenario records at their own seqs so catch-up matches; hold new ones until past it."""
+        self._scenario_slots = {seq: pair for seq, pair in prior.slots.items() if seq > self.seq}
+        self._catchup_seq = prior.last_seq
+
+    def scenario(self, now: float, scenario_id: str, phase: str) -> None:
+        if self.seq < self._catchup_seq:
+            self._held_scenarios.append((scenario_id, phase))
+        else:
+            self.emit(now, "scenario", id=scenario_id, phase=phase)
 
     def _read_log(self, read: Callable[[], _T], closed_result: _T) -> _T:
         if not self._defer_io:
@@ -1587,6 +1608,21 @@ class Replay:
         return text.encode("utf-8", errors="replace")[:PREVIEW_BYTES].decode("utf-8", errors="ignore")
 
     def emit(self, now: float, kind: str, **fields: Any) -> int | None:
+        self._fill_scenario_slots(now)
+        seq = self._emit_one(now, kind, **fields)
+        if self._held_scenarios and self.seq >= self._catchup_seq:
+            held, self._held_scenarios = self._held_scenarios, []
+            for scenario_id, phase in held:
+                self._fill_scenario_slots(now)
+                self._emit_one(now, "scenario", id=scenario_id, phase=phase)
+        return seq
+
+    def _fill_scenario_slots(self, now: float) -> None:
+        while (pair := self._scenario_slots.pop(self.seq + 1, None)) is not None:
+            if self._emit_one(now, "scenario", id=pair[0], phase=pair[1]) is None:
+                return
+
+    def _emit_one(self, now: float, kind: str, **fields: Any) -> int | None:
         if not self.log.available:
             return None
         data = {"seq": self.seq + 1, "ts": now, "kind": kind, **fields}
@@ -5145,6 +5181,10 @@ class Session:
                 prior_replay, prior_open_calls = self.replay.load_prior_state()
             except Exception:
                 prior_replay, prior_open_calls = {}, {}
+            try:
+                self._load_prior_scenarios(self.replay)
+            except Exception:
+                pass
         prior_row: _PriorRow | None = None
         if not self._finish_requested and (self._cancel_scan is None or not self._cancel_scan.is_set()):
             try:
@@ -5857,23 +5897,29 @@ class Session:
             ):
                 return
             replay = self.replay
-            if replay is None:
+            if replay is None or not self._load_prior_scenarios(replay):
                 return
-            if not self._prior_scenarios_loaded:
-                prior = replay.prior_scenarios()
-                if prior is None:
-                    return
-                with self._lock:
-                    self._scenarios |= prior
-                    self._prior_scenarios_loaded = True
             with self._lock:
                 if self._finished or (scenario_id, phase) in self._scenarios:
                     return
                 self._scenarios.add((scenario_id, phase))
-                self.replay.emit(self.clock(), "scenario", id=scenario_id, phase=phase)
+                replay.scenario(self.clock(), scenario_id, phase)
             self._drain_replay()
         except Exception as exc:
             self._warn("scenario", f"telemetry: scenario marker skipped ({type(exc).__name__})")
+
+    def _load_prior_scenarios(self, replay: Replay) -> bool:
+        if self._prior_scenarios_loaded:
+            return True
+        prior = replay.prior_scenarios()
+        if prior is None:
+            return False
+        with self._lock:
+            if not self._prior_scenarios_loaded:
+                self._scenarios.update(prior.slots.values())
+                replay.adopt_scenarios(prior)
+                self._prior_scenarios_loaded = True
+        return True
 
     def add_usage(self, readings: list[Reading], account: str | None = None, own_login: bool = False) -> None:
         """Keep each window's newest reading per account; the next flush stores them (#151)."""

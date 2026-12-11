@@ -4773,8 +4773,10 @@ def _assistant(message_id: str, text: str) -> dict:
 
 
 @pytest.mark.parametrize("markers_first", [False, True])
+@pytest.mark.parametrize("adopted_log", [("msg_a",), ("msg_a", "msg_b")])
+@pytest.mark.parametrize("end_before_catch_up", [False, True])
 def test_scenario_markers_stay_once_only_when_a_running_lane_is_adopted(
-    tmp_path: Path, markers_first: bool,
+    tmp_path: Path, markers_first: bool, adopted_log: tuple[str, ...], end_before_catch_up: bool,
 ) -> None:
     first = _adopted_session(tmp_path)
     first.record_scenario("s-1", "start")
@@ -4784,7 +4786,9 @@ def test_scenario_markers_stay_once_only_when_a_running_lane_is_adopted(
     adopted = _adopted_session(tmp_path)
     if markers_first:
         adopted.record_scenario("s-1", "start")
-    adopted.consume(io.BytesIO(_claude_stream_lines(_assistant("msg_a", "Message A"), _assistant("msg_b", "Message B"))))
+    if end_before_catch_up:
+        adopted.record_scenario("s-1", "end")
+    adopted.consume(io.BytesIO(_claude_stream_lines(*(_assistant(key, key) for key in adopted_log))))
     adopted.record_scenario("s-1", "start")
     adopted.record_scenario("s-1", "end")
     adopted.record_scenario("s-1", "end")
@@ -4794,6 +4798,7 @@ def test_scenario_markers_stay_once_only_when_a_running_lane_is_adopted(
     assert [(event["id"], event["phase"]) for event in records if event["kind"] == "scenario"] == [
         ("s-1", "start"), ("s-1", "end"),
     ]
+    assert [event["kind"] for event in records].count("assistant") == len(adopted_log)
     assert [event["seq"] for event in records] == list(range(1, len(records) + 1))
 
 
