@@ -526,6 +526,8 @@
    "device": "box",
    "elapsed_seconds": 600,
    "elapsed_from": "queued",
+   "steerable": null,
+   "steer_reason": null,
    "exposure": {
     "round": "unknown",
     "model": "unknown",

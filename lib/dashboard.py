@@ -79,6 +79,12 @@ waiting_on} (who a held PR waits on, or None), or None for a ticket with
 no record. A running or queued job is not in `now`: the page joins it
 from `running` and `queued`.
 
+Steering (#4382): each `running` row's `steerable` is whether its run can
+be steered (true, false, or null when its slot recorded nothing, it holds
+no slot, or the database predates the columns) and `steer_reason` is why:
+one of lib/device_pool.py STEER_REASONS, "other" for an unknown stored
+value, or null.
+
 Exposure (#1014): each `running` row's `exposure`, and each job in a
 ticket flow visit's `jobs`, is its job_exposure row (lib/exposure.py):
 {model, effort, harness, cli_version, brief_sha256, skill_paths, host,
@@ -383,6 +389,7 @@ from lib.handoff import STATES as WORKFLOW_STATES
 from lib.handoff import plan_estimate
 from lib.followups import split_parts
 from lib import heal
+from lib.device_pool import STEER_REASONS
 from lib.job_state import (
     DEAD,
     JOB_STATES,
@@ -2856,16 +2863,19 @@ def _read_db(
     held: dict[str, int] = {}
     placed: set[str] = set()
     placements: dict[str, tuple[str, float | None]] = {}
+    steering: dict[str, tuple[object, object]] = {}
     if "device_slots" in tables:
         columns = {
             str(row["name"])
             for row in connection.execute("PRAGMA table_info(device_slots)")
         }
         placed_at = "placed_at" if "placed_at" in columns else "NULL"
+        steer = "steerable, steer_reason" if {"steerable", "steer_reason"} <= columns else "NULL AS steerable, NULL AS steer_reason"
         for row in connection.execute(
-            f"SELECT job_id, device, {placed_at} AS placed_at FROM device_slots"
+            f"SELECT job_id, device, {placed_at} AS placed_at, {steer} FROM device_slots"
         ):
             placed.add(str(row["job_id"]))
+            steering[str(row["job_id"])] = (row["steerable"], row["steer_reason"])
             held[str(row["device"])] = held.get(str(row["device"]), 0) + 1
             placements[str(row["job_id"])] = (
                 str(row["device"]),
@@ -2921,6 +2931,7 @@ def _read_db(
                     started = row["created_at"]
                     elapsed_from = "queued"
                 slot = slots.get(str(row["id"]))
+                steerable, steer_reason = steering.get(str(row["id"]), (None, None))
                 facts = liveness(slot, alive)
                 job_state = _enum(
                     derive(
@@ -2945,6 +2956,8 @@ def _read_db(
                     "device": device,
                     "elapsed_seconds": _age(now, started) or 0,
                     "elapsed_from": elapsed_from,
+                    "steerable": None if steerable is None else bool(steerable),
+                    "steer_reason": None if steer_reason is None else _enum(steer_reason, STEER_REASONS),
                     "exposure": _exposure(
                         exposures.get(str(row["id"])),
                         _review_round(

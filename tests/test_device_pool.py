@@ -1170,7 +1170,7 @@ def test_a_slot_row_from_before_the_account_column_gains_it_in_place(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'device_slots'"
         ).fetchone()
     assert "account" in columns
-    assert after == [(*before[0], None)]
+    assert after == [(*before[0], None, None, None)]
     assert sql.startswith(PRE_1077_SLOTS.removesuffix(")"))
     placement = pool.placement("old-1")
     assert placement.account is None
