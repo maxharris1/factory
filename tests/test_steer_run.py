@@ -15,6 +15,7 @@ from typing import NamedTuple
 
 import pytest
 
+import lib.dashboard as dashboard
 from lib import device_steer, job_run, placed_run, remote, steer_loop
 from lib.device_pool import DevicePool
 from lib.harnesses.resume_steer import (
@@ -2951,3 +2952,91 @@ def test_cli_job_run_does_not_steer_a_remote_run_with_telemetry_off(
     assert _lines(relay) == [], "no budget consumer, so the device must not steer the run"
     assert _lines(tmp_path / "launches.jsonl") == [argv[1:]]
     assert (_ack(spool, request)["status"], _ack(spool, request)["detail"]) == ("rejected", STEER_UNAVAILABLE)
+
+
+def _steer_cells(queue: SQLiteJobQueue) -> list[tuple[object, object]]:
+    with sqlite3.connect(queue.path) as connection:
+        return connection.execute("SELECT steerable, steer_reason FROM device_slots").fetchall()
+
+
+def test_device_slots_migration_adds_steer_columns_idempotently(tmp_path: Path) -> None:
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=time.time)
+    with sqlite3.connect(queue.path) as connection:
+        connection.execute(
+            "CREATE TABLE device_slots (job_id TEXT PRIMARY KEY, device TEXT NOT NULL, "
+            "harness TEXT NOT NULL, os_user TEXT NOT NULL, placed_at REAL NOT NULL)"
+        )
+        connection.execute("INSERT INTO device_slots VALUES ('old', 'box', 'cursor', 'cursor-bot', 1.0)")
+    path = tmp_path / "machines.yml"
+    path.write_text(SWAP_MACHINES)
+    config, _ = load_machines_yml(path)
+    DevicePool(queue, config)
+    DevicePool(queue, config)
+    with sqlite3.connect(queue.path) as connection:
+        names = [row[1] for row in connection.execute("PRAGMA table_info(device_slots)")]
+    assert names.count("steerable") == 1
+    assert names.count("steer_reason") == 1
+    assert _steer_cells(queue) == [(None, None)]
+
+
+def test_record_steer_writes_the_slot_and_ignores_a_released_slot(tmp_path: Path) -> None:
+    queue, job, machines = _claimed(tmp_path, "cursor", SWAP_MACHINES)
+    config, _ = load_machines_yml(machines)
+    pool = DevicePool(queue, config)
+    pool.record_steer(job.id, True, "ok")
+    assert _steer_cells(queue) == [(1, "ok")]
+    pool.record_steer(job.id, False, "no-spool")
+    assert _steer_cells(queue) == [(0, "no-spool")]
+    with pytest.raises(ValueError):
+        pool.record_steer(job.id, True, "bogus")
+    assert _steer_cells(queue) == [(0, "no-spool")]
+    assert pool.release(job.id, owner="cursor")
+    pool.record_steer(job.id, True, "ok")
+    assert _steer_cells(queue) == []
+
+
+def _running_item(queue: SQLiteJobQueue, job: Job, tmp_path: Path) -> dict:
+    log = tmp_path / "orch.log"
+    log.touch()
+    snapshot = dashboard.collect_snapshot(queue.path, log, now=time.time())
+    (item,) = [row for row in snapshot["running"] if row["job"] == job.id[:8]]
+    return item
+
+
+def test_status_running_publishes_recorded_steerability(tmp_path: Path) -> None:
+    queue, job, machines = _claimed(tmp_path, "cursor", SWAP_MACHINES)
+    config, _ = load_machines_yml(machines)
+    pool = DevicePool(queue, config)
+    before = _running_item(queue, job, tmp_path)
+    assert (before["steerable"], before["steer_reason"]) == (None, None)
+    for steerable, reason in ((True, "ok"), (False, "codex-refusal")):
+        pool.record_steer(job.id, steerable, reason)
+        item = _running_item(queue, job, tmp_path)
+        assert item["steerable"] is steerable
+        assert item["steer_reason"] == reason
+        assert (item["stoppable"], item["job_parts"]) == (before["stoppable"], before["job_parts"])
+    with sqlite3.connect(queue.path) as connection:
+        connection.execute("UPDATE device_slots SET steer_reason = '<b>raw</b>'")
+    assert _running_item(queue, job, tmp_path)["steer_reason"] == "other"
+
+
+def test_status_running_degrades_on_a_db_without_steer_columns(tmp_path: Path) -> None:
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=time.time)
+    job = queue.enqueue(
+        JobRequest(repo="acme/widgets", ticket_id="12", action="build", recipient="cursor",
+                   source_comment_id="1", timeout_seconds=600),
+        dedupe_key="k-cursor",
+    )
+    with sqlite3.connect(queue.path) as connection:
+        connection.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (job.id,))
+        connection.execute(
+            "CREATE TABLE device_slots (job_id TEXT PRIMARY KEY, device TEXT NOT NULL, "
+            "harness TEXT NOT NULL, os_user TEXT NOT NULL, placed_at REAL NOT NULL)"
+        )
+        connection.execute(
+            "INSERT INTO device_slots VALUES (?, 'box', 'cursor', 'cursor-bot', ?)", (job.id, time.time())
+        )
+    item = _running_item(queue, job, tmp_path)
+    assert item["device"] == "box"
+    assert item["stoppable"] is True
+    assert (item["steerable"], item["steer_reason"]) == (None, None)

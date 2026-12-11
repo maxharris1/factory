@@ -150,6 +150,17 @@ _SLOT_COLUMNS = (
     ("run_tag", "TEXT"),
     ("run_scope", "TEXT"),
     ("account", "TEXT"),
+    ("steerable", "INTEGER"),
+    ("steer_reason", "TEXT"),
+)
+STEER_REASONS = (
+    "ok",
+    "no-spool",
+    "telemetry-off",
+    "unsupported-harness",
+    "no-factory-root",
+    "codex-refusal",
+    "claude-no-stream",
 )
 
 
@@ -1169,6 +1180,16 @@ class DevicePool:
             )
             connection.commit()
         return row
+
+    def record_steer(self, job_id: str, steerable: bool, reason: str) -> None:
+        if reason not in STEER_REASONS:
+            raise ValueError(f"unknown steer reason {reason!r}")
+        with self.queue.connect() as connection:
+            connection.execute(
+                f"UPDATE {SLOTS_TABLE} SET steerable = ?, steer_reason = ? WHERE job_id = ?",
+                (int(steerable), reason, job_id),
+            )
+            connection.commit()
 
     def used(self) -> dict[str, int]:
         with self.queue.connect() as connection:
