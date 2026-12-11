@@ -172,7 +172,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import IO, Any, Literal, NamedTuple
+from typing import IO, Any, Literal, NamedTuple, TypeVar
 
 from lib.handoff_marker import marker_line
 from lib.job_token import PROOF_ENV
@@ -466,6 +466,7 @@ _REPLAY_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
 HARNESS_SESSION_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 SCENARIO_ID = re.compile(r"(?:s|qa)-[1-9][0-9]{0,29}")
 SCENARIO_PHASES = frozenset({"start", "end"})
+_T = TypeVar("_T")
 STEER_EVENT = "orch_steer"
 
 
@@ -1032,6 +1033,7 @@ class _PriorReplay(NamedTuple):
     current_ends_newline: bool
     redacted: dict[int, dict[str, Any]]
     open_call_ids: dict[int, str]
+    scenarios: frozenset[tuple[str, str]]
 
 
 class _PriorRow(NamedTuple):
@@ -1201,6 +1203,8 @@ def _record_prior_line(line: bytes, state: dict[str, Any]) -> None:
     state["records"] += 1
     state["hash"].update(token)
     kind = parsed.get("kind")
+    if kind == "scenario" and isinstance(parsed.get("id"), str) and isinstance(parsed.get("phase"), str):
+        state["scenarios"].add((parsed["id"], parsed["phase"]))
     call_id = parsed.get("call_id")
     if isinstance(call_id, str) and call_id:
         if kind == "tool_start":
@@ -1244,6 +1248,7 @@ def _scan_prior_replay(
         "redacted_other": {},
         "redacted_live": {},
         "open_calls": {},
+        "scenarios": set(),
     }
     try:
         rot_fd = os.open(rotated, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -1273,6 +1278,7 @@ def _scan_prior_replay(
         current_ends_newline=state["ends_newline"],
         redacted={**state["redacted_other"], **state["redacted_live"]},
         open_call_ids={seq: cid for cid, seqs in state["open_calls"].items() for seq in seqs},
+        scenarios=frozenset(state["scenarios"]),
     )
 
 
@@ -1289,6 +1295,7 @@ class EventLog:
         self.shared_root = shared_root
         self._pending_reset = records and defer_truncate
         self._prior_scanned = not self._pending_reset
+        self._prior_scenarios: frozenset[tuple[str, str]] = frozenset()
         self._cancel_scan = cancel_scan or threading.Event()
         self._staged_prev: list[bytes] = []
         self._staged_curr: list[bytes] = []
@@ -1383,6 +1390,7 @@ class EventLog:
         if prior is None:
             return False
         self._prior_scanned = True
+        self._prior_scenarios = prior.scenarios
         if prior.lines == 0 and prior.total_bytes == 0:
             self._pending_reset = False
         else:
@@ -1405,6 +1413,16 @@ class EventLog:
 
     def load_prior_redacted(self) -> dict[int, dict[str, Any]]:
         return self.load_prior_state()[0]
+
+    def prior_scenarios(self) -> frozenset[tuple[str, str]] | None:
+        """Scenario markers an adopted run's log already holds; None while the scan is cancelled."""
+        if self._pending_reset and self._fd >= 0:
+            try:
+                if not self._ensure_prior_scanned():
+                    return None
+            except OSError as exc:
+                self._fail(exc)
+        return self._prior_scenarios
 
     def _stage_and_check_caught_up(self, data: bytes) -> str:
         self._staged_count += 1
@@ -1532,15 +1550,23 @@ class Replay:
     def load_prior_state(self) -> tuple[dict[int, dict[str, Any]], dict[int, str]]:
         if not self.log.available or not self.log.pending_reset:
             return {}, {}
+        return self._read_log(self.log.load_prior_state, ({}, {}))
+
+    def prior_scenarios(self) -> frozenset[tuple[str, str]] | None:
+        if not self.log.available:
+            return frozenset()
+        return self._read_log(self.log.prior_scenarios, None)
+
+    def _read_log(self, read: Callable[[], _T], closed_result: _T) -> _T:
         if not self._defer_io:
-            return self.log.load_prior_state()
-        result: tuple[dict[int, dict[str, Any]], dict[int, str]] = ({}, {})
+            return read()
+        result = closed_result
         with self._io_lock:
             try:
                 with self._outbox_lock:
                     closed = self._closed
                 if not closed:
-                    result = self.log.load_prior_state()
+                    result = read()
             finally:
                 with self._outbox_lock:
                     should_close = self._closed
@@ -5055,6 +5081,7 @@ class Session:
         self._signout_recorded = False
         self._has_browser = False
         self._scenarios: set[tuple[str, str]] = set()
+        self._prior_scenarios_loaded = False
 
     def request_finish(self) -> None:
         self._finish_requested = True
@@ -5829,8 +5856,18 @@ class Session:
                 and isinstance(phase, str) and phase in SCENARIO_PHASES
             ):
                 return
+            replay = self.replay
+            if replay is None:
+                return
+            if not self._prior_scenarios_loaded:
+                prior = replay.prior_scenarios()
+                if prior is None:
+                    return
+                with self._lock:
+                    self._scenarios |= prior
+                    self._prior_scenarios_loaded = True
             with self._lock:
-                if self._finished or self.replay is None or (scenario_id, phase) in self._scenarios:
+                if self._finished or (scenario_id, phase) in self._scenarios:
                     return
                 self._scenarios.add((scenario_id, phase))
                 self.replay.emit(self.clock(), "scenario", id=scenario_id, phase=phase)

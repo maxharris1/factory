@@ -4757,6 +4757,46 @@ def test_scenario_markers_refuse_invalid_symlink_and_oversize(tmp_path: Path) ->
     assert warned == ["scenario-marker"] * 4
 
 
+def _adopted_session(tmp_path: Path) -> telemetry.Session:
+    return telemetry.Session(
+        connect=lambda: sqlite3.connect(tmp_path / "orch.db"), job_id="lane-scenario-1", bot="qa",
+        repo="acme/widgets", harness="claude", flags=telemetry.stream_flags(["claude"]),
+        raw_log=telemetry.EventLog(tmp_path / "state" / "events.jsonl", log=lambda line: None),
+        scrub=telemetry.Scrubber({}), log=lambda line: None, stdout=io.BytesIO(),
+        observe_only=True, defer_replay_truncate=True,
+    )
+
+
+def _assistant(message_id: str, text: str) -> dict:
+    return {"type": "assistant", "message": {"id": message_id, "role": "assistant",
+                                             "content": [{"type": "text", "text": text}]}}
+
+
+@pytest.mark.parametrize("markers_first", [False, True])
+def test_scenario_markers_stay_once_only_when_a_running_lane_is_adopted(
+    tmp_path: Path, markers_first: bool,
+) -> None:
+    first = _adopted_session(tmp_path)
+    first.record_scenario("s-1", "start")
+    first.consume(io.BytesIO(_claude_stream_lines(_assistant("msg_a", "Message A"))))
+    first.replay.close()
+
+    adopted = _adopted_session(tmp_path)
+    if markers_first:
+        adopted.record_scenario("s-1", "start")
+    adopted.consume(io.BytesIO(_claude_stream_lines(_assistant("msg_a", "Message A"), _assistant("msg_b", "Message B"))))
+    adopted.record_scenario("s-1", "start")
+    adopted.record_scenario("s-1", "end")
+    adopted.record_scenario("s-1", "end")
+    adopted.finish(0)
+
+    records = _stream(tmp_path / "state" / telemetry.REPLAY_LOG_NAME)
+    assert [(event["id"], event["phase"]) for event in records if event["kind"] == "scenario"] == [
+        ("s-1", "start"), ("s-1", "end"),
+    ]
+    assert [event["seq"] for event in records] == list(range(1, len(records) + 1))
+
+
 @pytest.mark.parametrize("mode", ["full", telemetry.COUNTERS_ONLY])
 def test_local_docker_lane_streams_scenario_markers_unless_counters_only(
     tmp_path: Path,
