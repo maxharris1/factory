@@ -181,9 +181,9 @@ class QaRunDetails:
                 if detail is not None and detail["state"] == "reported":
                     version = self._db_version()
                     row = connection.execute(
-                        "SELECT state FROM qa_runs WHERE run_id = ?", (run_id,)
+                        "SELECT state, ruling, ruled_at FROM qa_runs WHERE run_id = ?", (run_id,)
                     ).fetchone()
-                    if row is None or row[0] != "reported":
+                    if row is None or tuple(row) != ("reported", detail["ruling"], detail["ruled_at"]):
                         version, detail = None, self._read(connection, run_id)
         except (DashboardError, sqlite3.Error) as exc:
             raise SnapshotUnavailable(f"qa run detail unavailable: {exc}") from None
@@ -196,6 +196,10 @@ class QaRunDetails:
                     self._cache.pop(min(self._cache, key=lambda key: self._cache[key][0]))
                 self._cache[run_id] = (stamp, version, detail)
         return detail
+
+    def forget(self, run_id: str) -> None:
+        with self._cache_lock:
+            self._cache.pop(run_id, None)
 
     def _read(self, connection: sqlite3.Connection, run_id: str) -> dict | None:
         return qa_run_detail.read_qa_run_detail(
