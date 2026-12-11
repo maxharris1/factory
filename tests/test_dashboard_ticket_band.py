@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+import time
+from datetime import date
 from pathlib import Path
 
 from lib.dashboard_pages import story
 from tests.dashboard_test_support import SHIPPED, needs_node
 from tests.test_dashboard_story import JOB_PARTS, RUNNING, _fixture, _query, _run, _running, _text
+from tests.test_verify_factory_skill import FEATURES_DIR, _journey_step, _lane, _section
 
 TITLE = "Ticket band: id, title and strip of runs"
 
@@ -73,3 +77,24 @@ def test_a_ticket_with_no_jobs_says_no_runs_yet(tmp_path: Path) -> None:
     assert band["title"] is None
     assert band["strip"] == "no runs yet"
     assert band["cells"] == []
+
+
+EMPTY_TICKET = "107"
+
+
+def test_the_live_journey_opens_a_ticket_with_no_jobs_and_checks_no_runs_yet(tmp_path: Path) -> None:
+    lane = _lane()
+    lane.write_weeks(tmp_path, date.today())
+    lane.seed_ticket_qa(tmp_path / "ticket-qa.db", tmp_path, time.time())
+    with sqlite3.connect(tmp_path / "ticket-qa.db") as connection:
+        counts = [connection.execute(f"SELECT COUNT(*) FROM {table} WHERE ticket_id = ?", (EMPTY_TICKET,)).fetchone()[0]
+                  for table in ("tracked_tickets", "jobs", "qa_runs")]
+    assert counts == [1, 0, 0], "the ticket-qa site seeds the ticket with no jobs and no QA runs"
+
+    drive = _section((FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8"),
+                     "Driving it with verify-factory")
+    step = _journey_step(drive, "Ticket band")
+    for token in (f"{lane.TICKET_QA_PREFIX}/ticket.html#t=maxharris1%2Ffactory%23{EMPTY_TICKET}", "`li.tb-empty`",
+                  "`no runs yet`", "no `li.tb-cell` other than `li.tb-then`", "band-empty.png"):
+        assert token in step, token
+    assert "browser-events.json" in _journey_step(drive, "Proof")
