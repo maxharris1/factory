@@ -99,6 +99,8 @@ def load(directory: Path | None, job_id: str, detail: str | None) -> str | None:
     if directory is None:
         raise JobDetailError(f"job {job_id}: spilled detail but no database directory")
     names = data.pop(MARKER)
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise JobDetailError(f"job {job_id}: spilled marker is not a list of key names")
     spill = _spilled(directory, job_id)
     return _dump({**data, **{key: spill[key] for key in names if key in spill}})
 

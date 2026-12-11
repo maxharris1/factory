@@ -298,3 +298,9 @@ def spill_while_abandoned(queue: SQLiteJobQueue, job_id: str) -> None:
     finally:
         connection.close()
     assert set(json.loads(detail)[job_detail.MARKER]) - set(job_detail.SPILLED)
+
+
+@pytest.mark.parametrize("marker", [None, 7, True, "evidence", {"evidence": 1}, [["evidence"]], [{"key": "evidence"}]])
+def test_a_malformed_spill_marker_is_a_job_detail_error(tmp_path: Path, marker: object) -> None:
+    with pytest.raises(job_detail.JobDetailError, match="spilled marker"):
+        job_detail.load(tmp_path, "job-1", _dump({"pr_number": "90", job_detail.MARKER: marker}))

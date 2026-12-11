@@ -130,6 +130,13 @@ def test_a_run_whose_job_is_missing_reads_with_empty_job_facts(tmp_path: Path) -
         {"pr_number": True, "base_commit": 12, "design_refs": "docs/x.md", "not_live": {"criterion": "ac-1"}},
         {"pr_number": "4391", "base_commit": BASE.upper(), "design_refs": None, "not_live": "ac-1"},
         {"pr_number": -1, "base_commit": "abc", "not_live": [None, 3, "ac-1", {"criterion": 1}]},
+        {"spilled": None},
+        {"spilled": 7},
+        {"spilled": True},
+        {"spilled": [["evidence"]]},
+        {"spilled": [{"key": "evidence"}]},
+        {"spilled": "evidence"},
+        {"spilled": {"evidence": 1}},
     ],
 )
 def test_malformed_job_detail_degrades_without_raising(tmp_path: Path, job_detail: object) -> None:
@@ -141,6 +148,19 @@ def test_malformed_job_detail_degrades_without_raising(tmp_path: Path, job_detai
     assert detail is not None
     assert (detail["pr_number"], detail["base_sha_short"]) == (None, None)
     assert (detail["design_refs"], detail["not_live"]) == ([], [])
+
+
+@pytest.mark.parametrize("spill", ["{not json", "[]", "null", "\xff\xfe"])
+def test_a_malformed_spill_file_degrades_without_raising(tmp_path: Path, spill: str) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"pr_number": 4391, "spilled": ["evidence"]})
+    (tmp_path / "job-detail").mkdir()
+    (tmp_path / "job-detail" / f"{JOB_ID}.json").write_bytes(spill.encode("latin-1"))
+
+    detail = _detail(db)
+
+    assert detail is not None
+    assert (detail["pr_number"], detail["design_refs"], detail["not_live"]) == (None, [], [])
 
 
 def test_secret_path_and_control_wording_in_run_fields_is_scrubbed(tmp_path: Path) -> None:
