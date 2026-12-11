@@ -16,6 +16,7 @@ import pytest
 
 from lib import cli, device_steer
 from lib.device_steer import transition_line
+from lib.harnesses import codex_steer
 from lib.harnesses.claude_steer import continuation, interrupt_frame, steer_argv, user_frame
 from lib.harnesses.resume_steer import RESUME_TEXT, ChildExited, Phase, State, Steer, resume_command, step
 from lib.steer_control import enqueue_request, new_request, poll_requests
@@ -1062,3 +1063,243 @@ def test_steer_run_ends_on_signal_while_a_detached_helper_holds_claudes_full_std
     finally:
         _reap(proc, state)
     reader.join()
+
+
+FAKE_CODEX = """#!{python}
+import json, os, sys, time
+from pathlib import Path
+
+state = Path(os.environ["FAKE_STATE"])
+(state / "argv.log").write_text(json.dumps(sys.argv[1:]))
+with (state / "pids").open("a") as pids:
+    pids.write(f"{{os.getpid()}}\\n")
+
+def send(frame):
+    sys.stdout.buffer.write(json.dumps(frame, separators=(",", ":")).encode() + b"\\n")
+    sys.stdout.buffer.flush()
+
+if "app-server" not in sys.argv:
+    (state / "stdin.raw").write_bytes(sys.stdin.buffer.read())
+    line = json.dumps({{"type": "thread.started", "thread_id": "exec-1"}}, separators=(",", ":")).encode() + b"\\n"
+    (state / "printed").write_bytes(line)
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+    while True:
+        time.sleep(60)
+
+turn_n = 0
+for raw in sys.stdin.buffer:
+    with (state / "stdin.log").open("ab") as log:
+        log.write(raw)
+    frame = json.loads(raw)
+    method = frame.get("method")
+    if method == "initialize":
+        send({{"id": frame["id"], "result": {{}}}})
+    elif method == "thread/start":
+        send({{"id": frame["id"], "result": {{"thread": {{"id": "thr-1"}}}}}})
+    elif method == "turn/start":
+        turn_n += 1
+        turn_id = f"turn-{{turn_n}}"
+        text = frame["params"]["input"][0]["text"]
+        send({{"id": frame["id"], "result": {{"turn": {{"id": turn_id}}}}}})
+        send({{"method": "turn/started", "params": {{"threadId": "thr-1", "turn": {{"id": turn_id}}}}}})
+        send({{"method": "item/completed", "params": {{
+            "threadId": "thr-1",
+            "item": {{"id": f"msg-{{turn_n}}", "type": "agentMessage", "text": f"echo:{{text}}"}},
+        }}}})
+        send({{"method": "thread/tokenUsage/updated", "params": {{
+            "threadId": "thr-1",
+            "tokenUsage": {{"total": {{
+                "inputTokens": turn_n * 10, "cachedInputTokens": 0, "outputTokens": turn_n * 5,
+            }}}},
+        }}}})
+        if os.environ.get("FAKE_FINISH") or text == os.environ.get("FAKE_COMPLETE_TEXT"):
+            send({{"method": "turn/completed", "params": {{
+                "threadId": "thr-1", "turn": {{"id": turn_id, "status": "completed"}},
+            }}}})
+    elif method == "turn/steer":
+        text = frame["params"]["input"][0]["text"]
+        send({{"id": frame["id"], "result": {{}}}})
+        send({{"method": "item/completed", "params": {{
+            "threadId": "thr-1",
+            "item": {{"id": f"steer-{{turn_n}}", "type": "agentMessage", "text": f"steered:{{text}}"}},
+        }}}})
+    elif method == "turn/interrupt":
+        send({{"method": "turn/completed", "params": {{
+            "threadId": "thr-1", "turn": {{"id": frame["params"]["turnId"], "status": "interrupted"}},
+        }}}})
+        send({{"id": frame["id"], "result": {{}}}})
+"""
+CODEX_ARGV = ("codex", "exec", "--json", "-m", "gpt-5.3-codex", "-s", "workspace-write", "-")
+
+
+def _codex_steer_run(
+    tmp_path: Path,
+    argv: tuple[str, ...] | list[str] = CODEX_ARGV,
+    *,
+    brief: str | None = BRIEF,
+    close_stdin: bool = True,
+    **env: str,
+) -> tuple[subprocess.Popen, _Reader, Path, Path]:
+    bin_dir, state = _install_fakes(tmp_path)
+    (bin_dir / "codex").write_text(FAKE_CODEX.format(python=sys.executable))
+    (bin_dir / "codex").chmod(0o755)
+    spool = tmp_path / "spool"
+    proc = _steer_run(bin_dir, state, spool, "codex", list(argv), stdin=subprocess.PIPE, **env)
+    assert proc.stdin is not None
+    if brief is not None:
+        proc.stdin.write(brief.encode())
+        proc.stdin.flush()
+    if close_stdin:
+        proc.stdin.close()
+    return proc, _Reader(proc.stdout), state, spool
+
+
+def test_steer_run_translates_codex_exec_forwards_brief_and_relays_translated_jsonl(tmp_path: Path) -> None:
+    proc, reader, state, _ = _codex_steer_run(tmp_path, FAKE_FINISH="1")
+    try:
+        assert proc.wait(10) == 0
+    finally:
+        _reap(proc, state)
+    stdout = reader.join()
+    expected_plan = codex_steer.launch(CODEX_ARGV, Path.cwd())
+    assert isinstance(expected_plan, codex_steer.AppServerLaunch)
+    assert json.loads((state / "argv.log").read_text()) == list(expected_plan.argv[1:])
+    sent = [json.loads(line) for line in _lines(state / "stdin.log")]
+    assert [frame.get("method") for frame in sent] == ["initialize", "initialized", "thread/start", "turn/start"]
+    assert sent[2]["params"]["sandbox"] == "workspace-write"
+    assert sent[2]["params"]["approvalPolicy"] == "never"
+    assert sent[2]["params"]["ephemeral"] is False
+    assert sent[3]["params"]["input"][0]["text"] == BRIEF
+    child, steer = _split_steer(stdout)
+    assert steer == []
+    events = [json.loads(line) for line in child.splitlines()]
+    assert events == [
+        {"type": "thread.started", "thread_id": "thr-1"},
+        {"type": "turn.started"},
+        {"type": "item.completed", "item": {"id": "msg-1", "type": "agent_message", "text": f"echo:{BRIEF}"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5}},
+    ]
+
+
+def test_steer_run_uses_inline_codex_prompt_without_reading_stdin(tmp_path: Path) -> None:
+    argv = ["codex", "exec", "--json", "-s", "workspace-write", "Fix the bug"]
+    proc, reader, state, _ = _codex_steer_run(tmp_path, argv, brief=None, close_stdin=False, FAKE_FINISH="1")
+    try:
+        assert proc.wait(10) == 0
+    finally:
+        assert proc.stdin is not None
+        proc.stdin.close()
+        _reap(proc, state)
+    sent = [json.loads(line) for line in _lines(state / "stdin.log")]
+    assert sent[3]["params"]["input"][0]["text"] == "Fix the bug"
+    child, steer = _split_steer(reader.join())
+    assert steer == []
+    events = [json.loads(line) for line in child.splitlines()]
+    assert events[2] == {
+        "type": "item.completed",
+        "item": {"id": "msg-1", "type": "agent_message", "text": "echo:Fix the bug"},
+    }
+
+
+def test_steer_run_drives_codex_nudge_pause_resume_and_stop(tmp_path: Path) -> None:
+    proc, reader, state, spool = _codex_steer_run(tmp_path, FAKE_COMPLETE_TEXT="check logs")
+    try:
+        _wait(lambda: b'"type":"turn.started"' in reader.data, "initial turn.started")
+        nudge = _steer(spool, "nudge", "rebase", pin_to_pr=True)
+        pause = _steer(spool, "pause")
+        paused_nudge = _steer(spool, "nudge", "check logs")
+        _wait(lambda: b'"type":"turn.completed"' in reader.data, "paused nudge turn.completed")
+        resume = _steer(spool, "resume")
+        _wait(lambda: reader.data.count(b'"type":"turn.started"') == 3, "resumed turn.started")
+        stop = _steer(spool, "stop")
+        assert proc.wait(10) == 143
+    finally:
+        _reap(proc, state)
+    stdout = reader.join()
+    ids = [json.loads(path.read_bytes())["id"] for path in (nudge, pause, paused_nudge, resume, stop)]
+    assert _outcomes(spool, [nudge, pause, paused_nudge, resume, stop]) == [("applied", "")] * 5
+
+    sent = [json.loads(line) for line in _lines(state / "stdin.log")]
+    assert [frame.get("method") for frame in sent] == [
+        "initialize",
+        "initialized",
+        "thread/start",
+        "turn/start",
+        "turn/steer",
+        "turn/interrupt",
+        "turn/start",
+        "turn/start",
+        "turn/interrupt",
+    ]
+    assert sent[4]["params"] == {
+        "threadId": "thr-1",
+        "expectedTurnId": "turn-1",
+        "input": [{"type": "text", "text": "rebase", "text_elements": []}],
+    }
+    assert sent[5]["params"] == {"threadId": "thr-1", "turnId": "turn-1"}
+    assert sent[6]["params"]["input"][0]["text"] == "check logs"
+    assert sent[7]["params"]["input"][0]["text"] == continuation(None)
+    assert sent[8]["params"] == {"threadId": "thr-1", "turnId": "turn-3"}
+
+    child, steer = _split_steer(stdout)
+    assert all(list(line) == KEYS for line in steer)
+
+    def steer_event(request_id=None, op=None, actor=None, status=None, detail=None, text=None, pinned=None, budget=None,
+                    paused=None):
+        return {
+            "type": "orch_steer", "phase": None, "request_id": request_id, "op": op, "actor": actor,
+            "status": status, "detail": detail, "text": text, "pinned_to_pr": pinned, "budget": budget,
+            "paused": paused, "cancel": False,
+        }
+
+    assert steer == [
+        steer_event(ids[0], "nudge", "max", "applied", "", "rebase", True),
+        steer_event(budget="pause", paused=True),
+        steer_event(ids[1], "pause", "max", "applied", "", None, False),
+        steer_event(ids[2], "nudge", "max", "applied", "", "check logs", False),
+        steer_event(budget="resume", paused=False),
+        steer_event(ids[3], "resume", "max", "applied", "", None, False),
+        steer_event(ids[4], "stop", "max", "applied", "", None, False),
+    ]
+    events = [json.loads(line) for line in child.splitlines()]
+    assert [event["type"] for event in events] == [
+        "thread.started",
+        "turn.started",
+        "item.completed",
+        "item.completed",
+        "turn.started",
+        "item.completed",
+        "turn.completed",
+        "turn.started",
+        "item.completed",
+    ]
+    assert events[3]["item"]["text"] == "steered:rebase"
+    assert events[5]["item"]["text"] == "echo:check logs"
+
+
+def test_steer_run_falls_back_to_direct_codex_exec_on_refusal(tmp_path: Path) -> None:
+    argv = ["codex", "exec", "--json", "--profile", "dev", "-"]
+    proc, reader, state, spool = _codex_steer_run(tmp_path, argv)
+    try:
+        _wait(lambda: b'"thread_id":"exec-1"' in reader.data, "direct codex exec output")
+        nudge = enqueue_request(spool, new_request(JOB, "nudge", "max", text="rebase"))
+        pause = enqueue_request(spool, new_request(JOB, "pause", "max"))
+        resume = enqueue_request(spool, new_request(JOB, "resume", "max"))
+        _wait(lambda: all(_ack(p) for p in (nudge, pause, resume)), "unsupported steer acks")
+        stop = enqueue_request(spool, new_request(JOB, "stop", "max"))
+        assert proc.wait(10) == 143
+    finally:
+        _reap(proc, state)
+    assert _outcomes(spool, [nudge, pause, resume, stop]) == [
+        ("rejected", "steer-unsupported"),
+        ("rejected", "steer-unsupported"),
+        ("rejected", "steer-unsupported"),
+        ("applied", ""),
+    ]
+    assert json.loads((state / "argv.log").read_text()) == argv[1:]
+    assert (state / "stdin.raw").read_bytes() == BRIEF.encode()
+    child, _ = _split_steer(reader.join())
+    assert child == (state / "printed").read_bytes()
+    assert proc.stderr is not None
+    assert b"steer-run: steering off: --profile has no app-server form" in proc.stderr.read()

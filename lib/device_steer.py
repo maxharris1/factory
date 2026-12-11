@@ -16,7 +16,7 @@ from pathlib import Path
 from types import FrameType
 from typing import BinaryIO, Literal, TextIO
 
-from lib.harnesses import claude_steer
+from lib.harnesses import claude_steer, codex_steer
 from lib.harnesses.resume_steer import (
     Ack,
     Action,
@@ -105,7 +105,7 @@ class _Output:
         self.lost = False
         threading.Thread(target=self._write_all, daemon=True).start()
 
-    def child(self, copier: _Copier, chunk: bytes) -> None:
+    def child(self, copier: _Copier | _CodexBridge, chunk: bytes) -> None:
         with self._ready:
             self._ready.wait_for(lambda: copier.released or self._backlog < OUTPUT_BACKLOG_BYTES)
             if not copier.abandoned:
@@ -117,7 +117,7 @@ class _Output:
             self._push(b"\n" + line if self._open else line, False)
             self._open = False
 
-    def release(self, copier: _Copier, *, abandon: bool = False) -> None:
+    def release(self, copier: _Copier | _CodexBridge, *, abandon: bool = False) -> None:
         with self._ready:
             copier.released = True
             copier.abandoned = abandon
@@ -375,6 +375,133 @@ def _run_claude(spool: Path, job_id: str, argv: Sequence[str], out: _Output, sig
     return 128 - child.returncode if child.returncode < 0 else child.returncode
 
 
+class _CodexBridge(_Session, _NullBudget):
+    def __init__(self, out: _Output) -> None:
+        self._out = out
+        self.released = False
+        self.abandoned = False
+        self.error: Exception | None = None
+
+    def consume(self, stream: BinaryIO) -> None:
+        try:
+            while chunk := stream.readline():
+                self._out.child(self, chunk)
+        except Exception as error:
+            self.error = error
+
+
+class _RemoteCodexSteer(codex_steer.CodexSteer):
+    def __init__(
+        self,
+        launch: codex_steer.AppServerLaunch,
+        brief: str,
+        bridge: _CodexBridge,
+        out: _Output,
+        *,
+        spool: Path,
+        job_id: str,
+    ) -> None:
+        super().__init__(
+            launch,
+            brief,
+            bridge,
+            budget=bridge,
+            spool=spool,
+            job_id=job_id,
+            log=_log,
+            poll_seconds=POLL_SECONDS,
+        )
+        self.out = out
+        self.stopped = False
+        self.closing = False
+
+    def _hold(self, paused: bool) -> None:
+        if self.paused != paused:
+            super()._hold(paused)
+            action = PauseBudget() if paused else ResumeBudget()
+            self.out.steer(_steer_line(None, (action, SetPaused(paused))))
+
+    def _finish(self, request: SteerRequest, status: str, detail: str = "") -> None:
+        record = Record(request.actor, request.op, request.text, status, request.pin_to_pr)
+        self.out.steer(_steer_line(None, (Ack(request.id, status, detail), record)))
+        super()._finish(request, status, detail)
+        self.stopped = self.stopped or (request.op == "stop" and status == "applied")
+
+    def _act(self, request: SteerRequest, paused: bool | None = None) -> None:
+        if self.closing:
+            self._finish(request, *codex_steer.SESSION_ENDED)
+        else:
+            super()._act(request, paused)
+
+    def reject_queued(self) -> None:
+        self.closing = True
+        self._drain()
+
+
+def _run_codex(
+    spool: Path,
+    job_id: str,
+    plan: codex_steer.AppServerLaunch,
+    out: _Output,
+    signals: _Signals,
+) -> int:
+    bridge = _CodexBridge(out)
+    brief = (
+        ""
+        if plan.prompt is not None or signals.received is not None
+        else sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    )
+    steer = _RemoteCodexSteer(plan, brief, bridge, out, spool=spool, job_id=job_id)
+    if signals.received is not None:
+        steer.reject_queued()
+        out.flush(OUTPUT_GRACE_SECONDS)
+        return 128 + signals.received
+    try:
+        child = subprocess.Popen(plan.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+    except OSError as error:
+        _log(f"cannot start {plan.argv[0]}: {error}")
+        steer.reject_queued()
+        out.flush(OUTPUT_GRACE_SECONDS)
+        return 127
+    assert child.stdin is not None and child.stdout is not None
+    driver = threading.Thread(target=steer.run, args=(child.stdin, child.stdout), daemon=True)
+    driver.start()
+    while signals.received is None and bridge.error is None and not out.lost and not steer.stopped:
+        try:
+            child.wait(POLL_SECONDS)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+    steer.closing = True
+    out.release(bridge)
+    deadline = time.monotonic() + STOP_GRACE_SECONDS
+    while steer.stopped and signals.received is None and child.poll() is None and time.monotonic() < deadline:
+        time.sleep(REAP_SECONDS)
+    _end_group(child, signals.received or signal.SIGTERM)
+    driver.join(OUTPUT_GRACE_SECONDS)
+    if driver.is_alive():
+        out.release(bridge, abandon=True)
+        _log(f"{plan.argv[0]} output is still open after its process group ended")
+    else:
+        child.stdout.close()
+        steer.reject_queued()
+    if signals.received is not None:
+        out.flush(OUTPUT_GRACE_SECONDS)
+        return 128 + signals.received
+    if steer.stopped:
+        out.flush(OUTPUT_GRACE_SECONDS)
+        return STOPPED_EXIT
+    out.flush(None)
+    if bridge.error is not None or out.lost:
+        _log(f"copying {plan.argv[0]} output failed: {bridge.error or out.error}")
+        return 1
+    code = 128 - child.returncode if child.returncode < 0 else child.returncode
+    if code == 0 and steer.failure is not None:
+        _log(f"codex app-server exited 0 but the job failed: {steer.failure}")
+        return 1
+    return code
+
+
 def run(spool: Path, job_id: str, harness: str, argv: Sequence[str]) -> int:
     try:
         spool.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -386,6 +513,11 @@ def run(spool: Path, job_id: str, harness: str, argv: Sequence[str]) -> int:
         out = _Output(sys.stdout.fileno())
         if harness == claude_steer.DRIVER.name:
             return _run_claude(spool, job_id, argv, out, signals)
+        if harness == codex_steer.DRIVER.name:
+            plan = codex_steer.launch(argv, Path.cwd())
+            if isinstance(plan, codex_steer.AppServerLaunch):
+                return _run_codex(spool, job_id, plan, out, signals)
+            _log(str(plan))
         session = _Session()
         loop = SteerLoop(
             spool,
