@@ -271,8 +271,6 @@ APPLIED_AT = 5000.0
 
 
 class Spool:
-    """The settings spool and its applier, pointed at a Harness's orch.db."""
-
     def __init__(self, tmp_path: Path, run: Harness) -> None:
         self.dir = tmp_path / "spool"
         self.dir.mkdir()
