@@ -464,6 +464,8 @@ class ReplayTarget(NamedTuple):
 
 _REPLAY_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
 HARNESS_SESSION_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+SCENARIO_ID = re.compile(r"(?:s|qa)-[1-9][0-9]{0,29}")
+SCENARIO_PHASES = frozenset({"start", "end"})
 STEER_EVENT = "orch_steer"
 
 
@@ -5052,6 +5054,7 @@ class Session:
         self._signout = False
         self._signout_recorded = False
         self._has_browser = False
+        self._scenarios: set[tuple[str, str]] = set()
 
     def request_finish(self) -> None:
         self._finish_requested = True
@@ -5817,6 +5820,23 @@ class Session:
                 self._coalesce_live_flush()
         except Exception as exc:
             self._warn("browser", f"telemetry: browser frame skipped ({type(exc).__name__})")
+
+    def record_scenario(self, scenario_id: object, phase: object) -> None:
+        """Add one scenario start or end to the replay log, once per id and phase; anything else is dropped."""
+        try:
+            if not (
+                isinstance(scenario_id, str) and SCENARIO_ID.fullmatch(scenario_id)
+                and isinstance(phase, str) and phase in SCENARIO_PHASES
+            ):
+                return
+            with self._lock:
+                if self._finished or self.replay is None or (scenario_id, phase) in self._scenarios:
+                    return
+                self._scenarios.add((scenario_id, phase))
+                self.replay.emit(self.clock(), "scenario", id=scenario_id, phase=phase)
+            self._drain_replay()
+        except Exception as exc:
+            self._warn("scenario", f"telemetry: scenario marker skipped ({type(exc).__name__})")
 
     def add_usage(self, readings: list[Reading], account: str | None = None, own_login: bool = False) -> None:
         """Keep each window's newest reading per account; the next flush stores them (#151)."""

@@ -40,7 +40,7 @@ from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
 from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
-    BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, Decision, LaneRow, QaWorker, Stale, _BrowserCapture, _LocalLaneTelemetry,
+    BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, Decision, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
     audited, decide, newest,
     plan_slices, qa_id, render_comment, s_id, save_name, _safe_log_detail,
 )
@@ -4645,13 +4645,153 @@ def test_browser_capture_ingest_stops_at_its_deadline_and_resumes(tmp_path: Path
     reader = _BrowserCapture(capture, store, lambda key, detail: warned.append(detail))
     recorded: list[tuple[str, str, str, bool]] = []
 
-    reader.ingest(lambda *frame: recorded.append(frame), deadline=0.0)
+    reader.ingest(lambda *frame: recorded.append(frame), 0.0, lambda *marker: None)
     assert recorded == []
-    reader.ingest(lambda *frame: recorded.append(frame), deadline=time.monotonic() + 5)
-    reader.ingest(lambda *frame: recorded.append(frame), deadline=time.monotonic() + 5)
+    reader.ingest(lambda *frame: recorded.append(frame), time.monotonic() + 5, lambda *marker: None)
+    reader.ingest(lambda *frame: recorded.append(frame), time.monotonic() + 5, lambda *marker: None)
 
     assert [frame[0] for frame in recorded] == ["000001", "000002", "000003"]
     assert warned == []
+
+
+def _scenario_session(tmp_path: Path, *, text: bool = True) -> telemetry.Session:
+    ticks = iter(range(2000, 100000))
+    return telemetry.Session(
+        connect=lambda: sqlite3.connect(tmp_path / "orch.db"), job_id="lane-scenario-1", bot="qa",
+        repo="acme/widgets", harness="claude", flags=telemetry.stream_flags(["claude"]),
+        raw_log=telemetry.EventLog(tmp_path / "state" / "events.jsonl", log=lambda line: None),
+        scrub=telemetry.Scrubber({}), log=lambda line: None, stdout=io.BytesIO(),
+        clock=lambda: float(next(ticks)), text=text,
+    )
+
+
+def _stream(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def _write_marker(capture: Path, n: int, body: object) -> None:
+    (capture / f"{n}.scenario.json").write_text(body if isinstance(body, str) else json.dumps(body))
+
+
+def test_record_scenario_emits_closed_shape_and_ignores_invalid(tmp_path: Path) -> None:
+    session = _scenario_session(tmp_path)
+    for scenario_id, phase in [
+        ("s-1", "start"), ("qa-2", "end"), ("s-0", "start"), ("s-1x", "end"), ("s-01", "start"),
+        ("x-1", "start"), ("s-1", "pause"), ("s-1", "START"), (None, "start"), ("s-1", None),
+        (1, "start"), ("s-" + "1" * 31, "start"), ("s-1\n", "start"), ("s-1", "start"),
+    ]:
+        session.record_scenario(scenario_id, phase)
+    session.finish(0)
+
+    records = [event for event in _stream(tmp_path / "state" / telemetry.REPLAY_LOG_NAME)
+               if event["kind"] == "scenario"]
+    assert [(event["id"], event["phase"]) for event in records] == [("s-1", "start"), ("qa-2", "end")]
+    assert all(set(event) == {"seq", "ts", "kind", "id", "phase"} for event in records)
+    assert records[0]["seq"] < records[1]["seq"]
+
+
+def test_record_scenario_writes_nothing_without_a_replay_log(tmp_path: Path) -> None:
+    session = _scenario_session(tmp_path, text=False)
+    session.record_scenario("s-1", "start")
+    session.finish(0)
+
+    assert session.replay is None
+    assert not (tmp_path / "state" / telemetry.REPLAY_LOG_NAME).exists()
+
+
+def test_scenario_markers_ingest_in_order_once(tmp_path: Path) -> None:
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    _write_marker(capture, 1, {"id": "s-1", "phase": "start"})
+    (capture / "2.jpg").write_bytes(b"\xff\xd8frame")
+    _write_marker(capture, 3, {"id": "s-1", "phase": "end"})
+    _write_marker(capture, 10, {"id": "s-1", "phase": "end"})
+    session = _scenario_session(tmp_path)
+    store = FrameStore(telemetry.ReplayTarget(tmp_path / "job"), session.scrub, lambda line: None)
+    warned: list[str] = []
+    reader = _BrowserCapture(capture, store, lambda key, detail: warned.append(detail))
+
+    reader.ingest(session.record_browser_frame, time.monotonic() + 5, session.record_scenario)
+    _write_marker(capture, 11, {"id": "s-1", "phase": "start"})
+    _write_marker(capture, 12, {"id": "qa-2", "phase": "start"})
+    reader.ingest(session.record_browser_frame, time.monotonic() + 5, session.record_scenario)
+    session.finish(0)
+
+    events = [(event["kind"], event.get("id"), event.get("phase"))
+              for event in _stream(tmp_path / "state" / telemetry.REPLAY_LOG_NAME)
+              if event["kind"] in {"scenario", "browser"}]
+    assert events == [
+        ("scenario", "s-1", "start"), ("browser", None, None), ("scenario", "s-1", "end"),
+        ("scenario", "qa-2", "start"),
+    ]
+    assert warned == []
+
+
+def test_scenario_markers_refuse_invalid_symlink_and_oversize(tmp_path: Path) -> None:
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    _write_marker(capture, 1, {"id": "s-0", "phase": "start"})
+    _write_marker(capture, 2, {"id": "s-1", "phase": "pause"})
+    _write_marker(capture, 3, "{not json")
+    _write_marker(capture, 4, [{"id": "s-1", "phase": "start"}])
+    _write_marker(capture, 5, {"id": "s-1", "phase": "start", "pad": "x" * SCENARIO_MARKER_CAP})
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"id": "s-1", "phase": "end"}))
+    (capture / "6.scenario.json").symlink_to(outside)
+    _write_marker(capture, 7, {"id": "s-2", "phase": "end"})
+    os.link(capture / "7.scenario.json", tmp_path / "linked.json")
+    (capture / "8.jpg").write_bytes(b"\xff\xd8frame")
+    _write_marker(capture, 9, {"id": "s-3", "phase": "start"})
+    session = _scenario_session(tmp_path)
+    store = FrameStore(telemetry.ReplayTarget(tmp_path / "job"), session.scrub, lambda line: None)
+    warned: list[str] = []
+    reader = _BrowserCapture(capture, store, lambda key, detail: warned.append(key))
+
+    reader.ingest(session.record_browser_frame, time.monotonic() + 5, session.record_scenario)
+    session.finish(0)
+
+    events = [(event["kind"], event.get("id"), event.get("phase"))
+              for event in _stream(tmp_path / "state" / telemetry.REPLAY_LOG_NAME)
+              if event["kind"] in {"scenario", "browser"}]
+    assert events == [("browser", None, None), ("scenario", "s-3", "start")]
+    assert warned == ["scenario-marker"] * 4
+
+
+@pytest.mark.parametrize("mode", ["full", telemetry.COUNTERS_ONLY])
+def test_local_docker_lane_streams_scenario_markers_unless_counters_only(
+    tmp_path: Path,
+    _local_docker_replay_root: Path,
+    mode: str,
+) -> None:
+    _skip_non_fake_local_docker()
+    capture = tmp_path / "browser-capture"
+    capture.mkdir()
+    _write_marker(capture, 1, {"id": "s-1", "phase": "start"})
+    _write_marker(capture, 2, {"id": "s-1", "phase": "end"})
+    _write_marker(capture, 3, {"id": "s-1", "phase": "end"})
+    environ = {} if mode == "full" else {telemetry.TELEMETRY_ENV: mode}
+    lab = _browser_lab(tmp_path, _local_docker_replay_root, _CapturingDockerRunner(capture), **environ)
+    lab.tick()
+    stream = _local_docker_replay_root / "qa" / lab.lane_id() / telemetry.REPLAY_LOG_NAME
+
+    def scenarios() -> list[tuple[str, str]]:
+        return [(event["id"], event["phase"]) for event in _stream(stream) if event["kind"] == "scenario"]
+
+    if mode == "full":
+        def live() -> bool:
+            lab.tick()
+            return len(scenarios()) == 2
+
+        _wait_until(live)
+    lab.tick(2)
+    lab.silent.discard((0, 1))
+    lab.tick(2)
+
+    assert lab.header()["result"] == "PASS"
+    assert scenarios() == ([("s-1", "start"), ("s-1", "end")] if mode == "full" else [])
+    if mode != "full":
+        assert not stream.exists()
+    assert not [line for line in lab.logs if "scenario" in line or "browser" in line]
 
 
 def test_local_docker_telemetry_noop_when_replay_root_unset(tmp_path: Path) -> None:
