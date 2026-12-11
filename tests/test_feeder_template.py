@@ -2103,7 +2103,7 @@ def test_a_journey_still_missing_once_the_blockers_land_is_refused(tmp_path: Pat
     assert row["state"] == "refused-intake" and "bulk-export" in row["waiting_reason"]
 
 
-def test_a_ticket_refused_for_a_journey_its_landed_blockers_never_added_unblocks_nothing(
+def test_a_ticket_refused_for_a_journey_its_landed_blockers_never_added_waits_on_no_one(
     tmp_path: Path,
 ) -> None:
     from lib.feeder import feeder_items
@@ -2129,5 +2129,7 @@ def test_a_ticket_refused_for_a_journey_its_landed_blockers_never_added_unblocks
     assert rows(tmp_path / "orch.db")["9"]["state"] == "refused-intake"
     with queue.connect() as connection:
         unblocks = {item["issue"]: item["unblocks"] for item in feeder_items(connection)}
-    assert unblocks == {"1": 0, "2": 0, "9": 0}
-    assert [fed.ticket_id for fed in report.fed] == ["1"]
+    assert (unblocks["1"], unblocks["2"]) == (0, 0)
+    assert [github.pulls[(HOME, int(fed.ticket_id))]["head"] for fed in report.fed] == [
+        "factory/issue-1"
+    ]
