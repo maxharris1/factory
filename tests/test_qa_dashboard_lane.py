@@ -4,6 +4,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -16,7 +17,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from lib import dashboard_usage, usage_readings
+from lib import dashboard_usage, telemetry, usage_readings
 from lib.dashboard_pages import backlog, inbox, story
 from tests import test_dashboard_inbox as inbox_test
 from tests.dashboard_test_support import _snapshot, needs_node, run_harness
@@ -765,3 +766,125 @@ def test_the_inbox_acts_lane_offers_sign_in_on_every_row_card_while_signed_out(t
     assert f"<code>{lane.AUTH_USER_CODE}</code>" in code
     assert all(f'data-act="{name}"' in signed for name in ("retry", "close", "hand-off"))
     assert "Sign in with GitHub" not in signed
+
+
+def _signed_in_drawer(origin: str, lane) -> _Browser:
+    browser = _Browser(origin)
+    assert browser.call(f"{lane.DRAWER_PREFIX}/")[0] == 200
+    assert browser.json("/api/signin", {})[1]["user_code"] == lane.AUTH_USER_CODE
+    deadline = time.monotonic() + 15
+    while (signed := browser.json("/api/signin/poll", {})[1])["state"] == "pending":
+        assert time.monotonic() < deadline
+        time.sleep(0.5)
+    browser.csrf = signed["csrf"]
+    return browser
+
+
+def _drawer_button(origin: str, lane, action: str) -> str:
+    request = urllib.request.Request(f"{origin}{lane.DRAWER_PREFIX}/{action}", data=b"", method="POST")
+    with urllib.request.urlopen(request, timeout=5) as response:
+        page = response.read().decode()
+    return re.search(r'<output id="drawer-result">(.*?)</output>', page).group(1)
+
+
+def test_the_session_drawer_fixture_delivers_a_queued_nudge_into_the_live_stream(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path, free_port())
+    try:
+        origin = ready_url(process).rstrip("/")
+        browser = _signed_in_drawer(origin, lane)
+        page = browser.call(f"{lane.DRAWER_PREFIX}/")[1].decode()
+        assert "Deliver steer" in page and "Reject steer" in page and "Emit frame" in page
+        run = tmp_path / "lane" / "run" / "session-drawer"
+        live = json.loads((run / "drawer.json").read_text())["live"]
+        status, sent = browser.json(f"/api/jobs/{live}/steer", {"op": "nudge", "text": "Check the cap."})
+        assert status in (200, 201, 202), sent
+        assert len(list((run / "steer").glob("*.json"))) == 1
+        stream = run / "replay" / live / "stream.jsonl"
+        seq = len(stream.read_text().splitlines()) + 1
+
+        assert _drawer_button(origin, lane, "deliver") == f"delivered seq {seq}"
+        record = json.loads(stream.read_text().splitlines()[-1])
+        assert {key: record[key] for key in ("seq", "kind", "actor", "op", "text", "status", "pinned_to_pr")} == {
+            "seq": seq, "kind": "steer", "actor": lane.AUTH_LOGIN, "op": "nudge", "text": "Check the cap.",
+            "status": "delivered", "pinned_to_pr": False}
+        assert list((run / "steer").glob("*.json")) == []
+        assert _drawer_button(origin, lane, "deliver") == "no queued steer"
+        assert _drawer_button(origin, lane, "reject") == "no queued steer"
+        assert len(stream.read_text().splitlines()) == seq
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def _steer_run(lane, tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    run = tmp_path / "run"
+    jobs = {"live": "job-live", "none": "job-paused"}
+    (run / "steer").mkdir(parents=True, mode=0o700)
+    (run / "drawer.json").write_text(json.dumps(jobs))
+    with sqlite3.connect(run / "orch.db") as connection:
+        telemetry.ensure_table(connection)
+        lane.insert_telemetry(connection, jobs["live"], "claude", time.time(), run / "replay" / jobs["live"])
+        lane.insert_telemetry(connection, jobs["none"], "codex", time.time(), None,
+                              attention=lane.DRAWER_PAUSED_ATTENTION)
+    return run, jobs
+
+
+def _queue(lane, run: Path, job: str, op: str, text: str | None = None) -> None:
+    lane.steer_control.enqueue_request(run / "steer", lane.steer_control.new_request(job, op, "qa-approver", text=text))
+
+
+def _paused(run: Path, job: str) -> bool | None:
+    with sqlite3.connect(run / "orch.db") as connection:
+        (raw,) = connection.execute("SELECT attention FROM job_telemetry WHERE job_id = ?", (job,)).fetchone()
+    return None if raw is None else json.loads(raw)["paused"]
+
+
+def _records(run: Path, job: str) -> list[dict]:
+    return [json.loads(line) for line in (run / "replay" / job / "stream.jsonl").read_text().splitlines()]
+
+
+def test_reject_steer_appends_a_rejected_record_and_empties_the_spool(tmp_path: Path) -> None:
+    lane = _load_lane()
+    run, jobs = _steer_run(lane, tmp_path)
+    _queue(lane, run, jobs["live"], "nudge", "Check the cap.")
+
+    assert lane.settle_steer(run, "rejected") == "rejected seq 1"
+    (record,) = _records(run, jobs["live"])
+    assert {key: value for key, value in record.items() if key != "ts"} == {
+        "seq": 1, "kind": "steer", "actor": "qa-approver", "op": "nudge", "text": "Check the cap.",
+        "status": "rejected", "pinned_to_pr": False, "reason": "fixture"}
+    assert list((run / "steer").iterdir()) == []
+    assert _paused(run, jobs["live"]) is None
+
+
+def test_settle_steer_takes_the_oldest_request_first(tmp_path: Path) -> None:
+    lane = _load_lane()
+    run, jobs = _steer_run(lane, tmp_path)
+    _queue(lane, run, jobs["live"], "nudge", "first")
+    _queue(lane, run, jobs["live"], "nudge", "second")
+
+    assert lane.settle_steer(run, "delivered") == "delivered seq 1"
+    assert lane.settle_steer(run, "rejected") == "rejected seq 2"
+    assert [(r["text"], r["status"]) for r in _records(run, jobs["live"])] == [
+        ("first", "delivered"), ("second", "rejected")]
+
+
+def test_delivered_pause_and_resume_flip_the_jobs_paused_attention(tmp_path: Path) -> None:
+    lane = _load_lane()
+    run, jobs = _steer_run(lane, tmp_path)
+    _queue(lane, run, jobs["live"], "pause")
+    assert lane.settle_steer(run, "delivered") == "delivered seq 1"
+    assert _paused(run, jobs["live"]) is True
+
+    _queue(lane, run, jobs["live"], "resume")
+    assert lane.settle_steer(run, "delivered") == "delivered seq 2"
+    assert _paused(run, jobs["live"]) is False
+
+    _queue(lane, run, jobs["none"], "resume")
+    assert lane.settle_steer(run, "delivered") == "delivered seq 1"
+    assert _paused(run, jobs["none"]) is False
+
+    _queue(lane, run, jobs["none"], "pause")
+    assert lane.settle_steer(run, "rejected") == "rejected seq 2"
+    assert _paused(run, jobs["none"]) is False

@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from lib import dashboard_cli, item_owner, telemetry, usage_readings, wait_brief  # noqa: E402
+from lib import dashboard_cli, item_owner, steer_control, telemetry, usage_readings, wait_brief  # noqa: E402
 from lib.dashboard import wait_key, write_snapshot_pages  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
@@ -531,8 +531,12 @@ def emit_browser(run: Path) -> tuple[int, str]:
 
 
 def emit(run: Path, fields: dict | None = None, name: str = "live") -> int:
-    job = json.loads((run / "drawer.json").read_text())[name]
+    return append(run, json.loads((run / "drawer.json").read_text())[name], fields)
+
+
+def append(run: Path, job: str, fields: dict | None = None) -> int:
     stream = run / "replay" / job / "stream.jsonl"
+    stream.parent.mkdir(parents=True, exist_ok=True)
     seq = len(stream.read_text(encoding="utf-8").splitlines()) + 1 if stream.exists() else 1
     record = {"seq": seq, "ts": time.time(), **(fields or {"kind": "assistant", "text": f"frame {seq}"})}
     with stream.open("a", encoding="utf-8") as handle:
@@ -543,6 +547,31 @@ def emit(run: Path, fields: dict | None = None, name: str = "live") -> int:
 def burst(run: Path) -> str:
     seqs = [emit(run) for _ in range(DRAWER_BURST)]
     return f"{seqs[0]}-{seqs[-1]}"
+
+
+def settle_steer(run: Path, status: str) -> str:
+    spool = run / "steer"
+    for path in sorted(spool.iterdir()):
+        if steer_control.SPOOL_NAME_PATTERN.fullmatch(path.name) is None:
+            continue
+        request = steer_control.parse_request(json.loads(path.read_text(encoding="utf-8")))
+        path.unlink()
+        record = {"kind": "steer", "actor": request.actor, "op": request.op, "text": request.text,
+                  "status": status, "pinned_to_pr": request.pin_to_pr}
+        if status == "rejected":
+            record["reason"] = "fixture"
+        seq = append(run, request.job_id, record)
+        if status == "delivered" and request.op in ("pause", "resume"):
+            set_paused(run, request.job_id, request.op == "pause")
+        return f"{status} seq {seq}"
+    return "no queued steer"
+
+
+def set_paused(run: Path, job: str, paused: bool) -> None:
+    with sqlite3.connect(run / "orch.db") as connection:
+        (raw,) = connection.execute("SELECT attention FROM job_telemetry WHERE job_id = ?", (job,)).fetchone()
+        attention = {**(json.loads(raw) if raw else DRAWER_PAUSED_ATTENTION), "paused": paused}
+        connection.execute("UPDATE job_telemetry SET attention = ? WHERE job_id = ?", (json.dumps(attention), job))
 
 
 def heartbeat(run: Path) -> None:
@@ -739,6 +768,8 @@ class SessionDrawer(SignInLane):
             f'<a href="/">Open the Floor</a> or <a href="{DRAWER_PREFIX}/leave">leave</a>.</p>'
             f'<p id="drawer-jobs">{escape(jobs)}</p>'
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/deliver"><button>Deliver steer</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/reject"><button>Reject steer</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/browser"><button>Emit browser frame</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/burst"><button>Emit burst</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/plan"><button>Advance plan</button></form>'
@@ -756,6 +787,10 @@ class SessionDrawer(SignInLane):
             return f"emitted seq {burst(self.run)}"
         if path == f"{DRAWER_PREFIX}/plan":
             return f"emitted seq {advance_plan(self.run)}"
+        if path == f"{DRAWER_PREFIX}/deliver":
+            return settle_steer(self.run, "delivered")
+        if path == f"{DRAWER_PREFIX}/reject":
+            return settle_steer(self.run, "rejected")
         if path == f"{DRAWER_PREFIX}/end":
             end(self.run)
             return "ended"
