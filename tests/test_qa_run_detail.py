@@ -1,11 +1,15 @@
+import hashlib
 import json
 import sqlite3
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 
+from lib.qa_evidence import record_evidence_dir, recycle
 from lib.qa_run_detail import read_qa_run_detail
+from tests.dashboard_test_support import dashboard_server
 from lib.telemetry import ensure_table as ensure_telemetry_table
 from tests.test_dashboard import NOW, add_job, make_db
 
@@ -53,9 +57,9 @@ def _seed(
         )
 
 
-def _detail(db: Path, run_id: str = RUN_ID) -> dict | None:
+def _detail(db: Path, run_id: str = RUN_ID, evidence_root: Path | None = None) -> dict | None:
     with _connect(db) as connection:
-        return read_qa_run_detail(connection, run_id)
+        return read_qa_run_detail(connection, run_id, evidence_root=evidence_root)
 
 
 @pytest.mark.parametrize(
@@ -500,6 +504,8 @@ def test_a_lane_carries_telemetry_and_result_facts(tmp_path: Path) -> None:
         "method": "verify-factory",
         "boot_seconds": 12.5,
         "doctor": "health check passed",
+        "manifest_present": False,
+        "files": [],
     }
     assert (lane2["has_stream"], lane2["has_browser"], lane2["elapsed_seconds"]) == (False, False, 75.0)
     assert (lane2["agent_url"], lane2["status"], lane2["method"], lane2["boot_seconds"]) == (
@@ -694,6 +700,7 @@ def test_an_active_run_lists_its_asked_scenarios_without_results(tmp_path: Path,
         "findings": [],
         "base_result": None,
         "base_kind": None,
+        "files": [],
     }
     assert [item["id"] for item in scenarios] == ["qa-1", "qa-2", "qa-3"]
     assert (scenarios[1]["is_new"], scenarios[1]["pack"], scenarios[1]["save"]) == (
@@ -933,6 +940,222 @@ def test_malformed_live_scenarios_are_dropped_or_read_as_none(tmp_path: Path, jo
             "id": "qa-1", "criterion": None, "steps": None, "pass_test": None, "pack": None,
             "save": ["after-screenshot.png", "pass-test-output.txt"], "is_new": False, "asked_lane_no": None,
             "result": None, "cause": None, "repeats": None, "observed": None, "findings": [],
-            "base_result": None, "base_kind": None,
+            "base_result": None, "base_kind": None, "files": [],
         }],
     )
+
+
+FILE_KEYS = {"path", "url", "lane_no", "kind", "size", "exists", "hash_ok", "mismatch_reason"}
+
+
+def _evidence_root(tmp_path: Path, db: Path) -> tuple[Path, Path]:
+    root = (tmp_path / "evidence").resolve()
+    folder = root / "maxharris1" / "factory" / "4388" / RUN_ID
+    folder.mkdir(parents=True)
+    with sqlite3.connect(db) as connection:
+        record_evidence_dir(connection, RUN_ID, folder)
+    return root, folder
+
+
+def _evidence(folder: Path, lane_no: int, files: dict[str, bytes], *, listed: list[object] = ()) -> None:
+    lane_dir = folder / f"lane-{lane_no}"
+    lane_dir.mkdir(parents=True, exist_ok=True)
+    for rel, data in files.items():
+        (lane_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+        (lane_dir / rel).write_bytes(data)
+    entries = [
+        {"path": rel, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        for rel, data in sorted(files.items())
+    ]
+    manifest = {"run_id": RUN_ID, "lane": lane_no, "files": [*entries, *listed], "mismatches": []}
+    (lane_dir / "manifest.json").write_text(json.dumps(manifest))
+
+
+def _paths(entries: list[dict]) -> list[str]:
+    return [entry["path"] for entry in entries]
+
+
+def test_without_an_evidence_root_files_are_empty(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1))
+    _root, folder = _evidence_root(tmp_path, db)
+    _evidence(folder, 1, {"s-1/shot.png": b"png", "network.json": b"{}"})
+
+    detail = _detail(db)
+
+    assert detail is not None
+    assert [scenario["files"] for scenario in detail["scenarios"]] == [[]]
+    assert [(lane["manifest_present"], lane["files"]) for lane in detail["lanes"]] == [(False, [])]
+
+
+def test_more_than_twelve_screenshots_attach_across_scenarios(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), scenarios=["qa-1", "qa-2", "qa-3"])
+    root, folder = _evidence_root(tmp_path, db)
+    shots = {f"{scenario}/shot-{n:02}.png": b"png" for scenario in ("s-1", "s-2", "qa-3") for n in range(5)}
+    _evidence(folder, 1, shots)
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    qa1, qa2, qa3 = detail["scenarios"]
+    assert _paths(qa1["files"]) == [f"s-1/shot-{n:02}.png" for n in range(5)]
+    assert _paths(qa2["files"]) == [f"s-2/shot-{n:02}.png" for n in range(5)]
+    assert _paths(qa3["files"]) == [f"qa-3/shot-{n:02}.png" for n in range(5)]
+    assert {entry["kind"] for scenario in (qa1, qa2, qa3) for entry in scenario["files"]} == {"screenshot"}
+    (lane,) = detail["lanes"]
+    assert (lane["manifest_present"], lane["files"]) == (True, [])
+
+
+def test_file_entries_have_the_exact_shape_and_a_routable_url(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1))
+    root, folder = _evidence_root(tmp_path, db)
+    _evidence(folder, 1, {"s-1/run header #1.png": b"12345"})
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    (entry,) = detail["scenarios"][0]["files"]
+    assert set(entry) == FILE_KEYS
+    assert entry == {
+        "path": "s-1/run header #1.png",
+        "url": f"/qa/runs/{RUN_ID}/lane-1/s-1/run%20header%20%231.png",
+        "lane_no": 1,
+        "kind": "screenshot",
+        "size": 5,
+        "exists": True,
+        "hash_ok": True,
+        "mismatch_reason": None,
+    }
+    route = dashboard_server().qa_route(urlparse(entry["url"]).path)
+    assert route is not None
+    assert (route.run_id, route.lane) == (RUN_ID, ("lane-1", "s-1", "run header #1.png"))
+
+
+def test_unsafe_capped_and_reserved_paths_are_dropped(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1))
+    root, folder = _evidence_root(tmp_path, db)
+    unsafe = [
+        "../x.png", "s-1/../x.png", "s-1/.hidden.png", ".env", "s-1/a\\b.png", "s-1/nul\x00.png",
+        "s-1/c1\x85.png", "s-1/tab\t.png", "s-1//x.png", "/abs.png", "", "x" * 201, "result.json",
+        7, None,
+    ]
+    sha = "f" * 64
+    listed = [{"path": path, "sha256": sha, "size": 1} for path in unsafe]
+    listed += ["not-a-dict", {"path": "valid-000.log", "size": 1}]
+    listed += [{"path": f"valid-{n:03}.log", "sha256": sha, "size": 1} for n in range(205)]
+    _evidence(folder, 1, {}, listed=listed)
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    (lane,) = detail["lanes"]
+    assert _paths(lane["files"]) == [f"valid-{n:03}.log" for n in range(200)]
+    assert all(set(entry) == FILE_KEYS for entry in lane["files"])
+    assert sha not in json.dumps(detail) and "sha256" not in json.dumps(detail)
+
+
+def test_lane_level_files_and_manifest_presence(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1))
+        _add_lane(connection, lane_id=_lane_id(2), slice_no=1, lane_no=2, scenarios=["qa-2"])
+    root, folder = _evidence_root(tmp_path, db)
+    _evidence(folder, 1, {
+        "result.json": b"{}", "network.json": b"[]", "trace.zip": b"zip", "s-1/shot.png": b"png",
+    })
+    (folder / "lane-2").mkdir()
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    lane1, lane2 = detail["lanes"]
+    assert lane1["manifest_present"] is True
+    assert [(entry["path"], entry["kind"]) for entry in lane1["files"]] == [
+        ("network.json", "log"), ("trace.zip", "trace"),
+    ]
+    assert (lane2["manifest_present"], lane2["files"]) == (False, [])
+    assert _paths(detail["scenarios"][0]["files"]) == ["s-1/shot.png"]
+    assert "result.json" not in json.dumps(detail)
+
+
+def test_kinds_are_classified_from_qa_evidence(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1))
+    root, folder = _evidence_root(tmp_path, db)
+    _evidence(folder, 1, {
+        "s-1/pass-test-output.txt": b"ok", "s-1/trace.zip": b"z", "s-1/console.log": b"l",
+        "s-1/run.webm": b"v", "s-1/shot.png": b"p",
+    })
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    assert {entry["path"]: entry["kind"] for entry in detail["scenarios"][0]["files"]} == {
+        "s-1/console.log": "log",
+        "s-1/pass-test-output.txt": "other",
+        "s-1/run.webm": "video",
+        "s-1/shot.png": "screenshot",
+        "s-1/trace.zip": "trace",
+    }
+
+
+def test_retry_precedence_attaches_files_from_latest_lanes_head_first(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), lane_no=1, attempt=1, result=_reported(_item("s-1", "failed")))
+        _add_lane(connection, lane_id=_lane_id(2), slice_no=1, lane_no=2, kind="regression")
+        _add_lane(connection, lane_id=_lane_id(3), lane_no=3, attempt=2, result=_reported(_item("s-1", "verified")))
+    root, folder = _evidence_root(tmp_path, db)
+    _evidence(folder, 1, {"s-1/old.png": b"old", "network.json": b"[]"})
+    _evidence(folder, 2, {"s-1/base.png": b"base"})
+    _evidence(folder, 3, {"s-1/new.png": b"new"})
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    (qa1,) = detail["scenarios"]
+    assert [(entry["path"], entry["lane_no"]) for entry in qa1["files"]] == [
+        ("s-1/new.png", 3), ("s-1/base.png", 2),
+    ]
+    lane1 = next(lane for lane in detail["lanes"] if lane["lane_no"] == 1)
+    assert [(entry["path"], entry["lane_no"]) for entry in lane1["files"]] == [("network.json", 1)]
+
+
+def test_files_recycled_by_qa_evidence_read_as_missing(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified")))
+    root, folder = _evidence_root(tmp_path, db)
+    result = json.dumps({"lane": 1, "scenarios": [{"id": "s-1", "result": "verified"}]}).encode()
+    _evidence(folder, 1, {
+        "result.json": result, "s-1/shot.png": b"png!", "s-1/trace.zip": b"zipzip", "s-1/console.log": b"log",
+    })
+    with sqlite3.connect(db) as connection:
+        recycled = recycle(connection, root=root, repo="maxharris1/factory", now=NOW)
+    assert not (folder / "lane-1" / "s-1" / "trace.zip").exists(), recycled
+
+    detail = _detail(db, evidence_root=root)
+
+    assert detail is not None
+    files = {entry["path"]: entry for entry in detail["scenarios"][0]["files"]}
+    assert {path: (e["exists"], e["size"], e["kind"], e["hash_ok"]) for path, e in files.items()} == {
+        "s-1/console.log": (False, 3, "log", True),
+        "s-1/shot.png": (True, 4, "screenshot", True),
+        "s-1/trace.zip": (False, 6, "trace", True),
+    }
