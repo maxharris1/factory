@@ -4839,6 +4839,76 @@ def test_local_docker_lane_streams_scenario_markers_unless_counters_only(
     assert not [line for line in lab.logs if "scenario" in line or "browser" in line]
 
 
+def _tool_use(message: str, call_id: str, name: str, **tool_input: str) -> dict:
+    return {
+        "type": "assistant",
+        "message": {
+            "id": message, "role": "assistant",
+            "content": [{"type": "tool_use", "id": call_id, "name": name, "input": tool_input}],
+        },
+    }
+
+
+def test_receipt_write_emits_end_once_for_each_asked_scenario(tmp_path: Path) -> None:
+    session = _scenario_session(tmp_path)
+    session.watch_scenario_receipts(("s-1", "s-2", "s-3"))
+    session.record_scenario("s-2", "end")
+    session.consume(io.BytesIO(_claude_stream_lines(
+        _tool_use("m1", "t1", "Write", file_path="/tmp/swarm-42/worker-1/s-1/pass-test-output.txt", content="ok"),
+        _tool_use("m2", "t2", "Bash", command="npx playwright screenshot http://app /tmp/swarm-42/worker-1/s-1/after-screenshot.png"),
+        _tool_use("m3", "t3", "Bash", command="cp shot.png /tmp/swarm-42/worker-1/s-9/after-screenshot.png"),
+        _tool_use("m4", "t4", "Write", file_path="/tmp/swarm-42/worker-1/s-2/pass-test-output.txt", content="ok"),
+        _tool_use("m5", "t5", "Write", file_path="/tmp/swarm-42/worker-1/s-3/notes.txt", content="ok"),
+        _tool_use("m6", "t6", "Write", file_path="/tmp/swarm-42/worker-1/s-31/pass-test-output.txt", content="ok"),
+        _tool_use("m7", "t7", "Read", file_path="/tmp/swarm-42/worker-1/s-3/pass-test-output.txt"),
+    )))
+    session.record_scenario("s-1", "end")
+    session.finish(0)
+
+    records = [event for event in _stream(tmp_path / "state" / telemetry.REPLAY_LOG_NAME)
+               if event["kind"] == "scenario"]
+    assert [(event["id"], event["phase"]) for event in records] == [("s-2", "end"), ("s-1", "end")]
+    assert all(set(event) == {"seq", "ts", "kind", "id", "phase"} for event in records)
+    assert "swarm" not in json.dumps(records)
+
+
+def test_receipt_write_emits_nothing_when_no_scenario_is_watched(tmp_path: Path) -> None:
+    session = _scenario_session(tmp_path)
+    session.consume(io.BytesIO(_claude_stream_lines(
+        _tool_use("m1", "t1", "Write", file_path="/tmp/swarm-42/worker-1/s-1/pass-test-output.txt", content="ok"),
+    )))
+    session.finish(0)
+
+    assert not [event for event in _stream(tmp_path / "state" / telemetry.REPLAY_LOG_NAME)
+                if event["kind"] == "scenario"]
+
+
+def test_local_docker_lane_emits_end_when_an_asked_receipt_is_written(
+    tmp_path: Path, _local_docker_replay_root: Path,
+) -> None:
+    _skip_non_fake_local_docker()
+    lines = _claude_stream_lines(
+        _tool_use("m1", "t1", "Bash", command="cp shot.png /tmp/swarm-42/worker-1/s-9/after-screenshot.png"),
+        _tool_use("m2", "t2", "Write", file_path="/tmp/swarm-42/worker-1/s-1/pass-test-output.txt", content="ok"),
+        _tool_use("m3", "t3", "Bash", command="cp shot.png /tmp/swarm-42/worker-1/s-1/after-screenshot.png"),
+    )
+    runner = _FakeLocalDockerRunner(lambda agent_id: _FakeLogProc(io.BytesIO(lines), already_exited=True))
+    lab = _browser_lab(tmp_path, _local_docker_replay_root, runner)
+    lab.tick()
+    stream = _local_docker_replay_root / "qa" / lab.lane_id() / telemetry.REPLAY_LOG_NAME
+
+    def scenarios() -> list[dict]:
+        return [event for event in _stream(stream) if event["kind"] == "scenario"]
+
+    _wait_until(lambda: bool(scenarios()))
+    lab.silent.discard((0, 1))
+    lab.tick(2)
+
+    assert lab.header()["result"] == "PASS"
+    assert [(event["id"], event["phase"]) for event in scenarios()] == [("s-1", "end")]
+    assert "swarm" not in json.dumps(scenarios())
+
+
 def test_local_docker_telemetry_noop_when_replay_root_unset(tmp_path: Path) -> None:
     _skip_non_fake_local_docker()
     runner = _FakeLocalDockerRunner(lambda agent_id: _FakeLogProc(io.BytesIO(b""), already_exited=True))
