@@ -1223,6 +1223,10 @@ class DirectSource:
         self._qa_evidence = config.qa_evidence
         self._qa_cache: dict[str, tuple[float, tuple, dict]] = {}
         self._qa_cache_lock = threading.Lock()
+        self._sqlite = sqlite3
+        self._qa_probe: tuple[tuple[int, int], sqlite3.Connection, int] | None = None
+        self._qa_probe_generation = 0
+        self._qa_probe_lock = threading.Lock()
         self._unavailable = dashboard_direct.SnapshotUnavailable
         self._snapshot = dashboard_direct.DirectSnapshot(
             config.db, ttl=config.ttl, script_health=checkout.script_health,
@@ -1279,36 +1283,48 @@ class DirectSource:
         )
 
     def _qa_db_version(self) -> tuple | None:
-        """The database's, -wal's and -shm's inode, size, mtime and header bytes.
+        """The database file's identity and a long-lived probe connection's data_version.
 
-        Every commit changes one of them: the rollback change counter, the WAL
-        salts, or the wal-index change counter. Readers touch the -shm, so its
-        mtime is left out. Reading them opens no SQLite connection, so an
-        unchanged database serves a cached run unopened.
+        data_version changes whenever another connection commits. The probe
+        is a SQLite connection rather than raw reads of the database, -wal
+        and -shm files: closing a raw descriptor drops every POSIX lock this
+        process holds on that file, including the read locks that keep other
+        connections' snapshots consistent while the poller checkpoints.
         """
         try:
-            real = self._db.resolve(strict=True)
-        except (OSError, RuntimeError):
+            facts = os.stat(self._db)
+        except OSError:
             return None
-        version = []
-        for suffix, start, end in (("", 24, 28), ("-wal", 0, 32), ("-shm", 0, 48)):
+        identity = (facts.st_dev, facts.st_ino)
+        with self._qa_probe_lock:
             try:
-                with open(f"{real}{suffix}", "rb") as file:
-                    facts = os.fstat(file.fileno())
-                    head = file.read(end)[start:]
-            except FileNotFoundError:
-                version.append(None)
-            except OSError:
+                if self._qa_probe is None or self._qa_probe[0] != identity:
+                    self._close_qa_probe()
+                    real = self._db.resolve(strict=True)
+                    connection = self._sqlite.connect(
+                        real.as_uri() + "?mode=ro", uri=True, check_same_thread=False
+                    )
+                    self._qa_probe_generation += 1
+                    self._qa_probe = (identity, connection, self._qa_probe_generation)
+                    connection.execute("PRAGMA query_only = ON")
+                _, connection, generation = self._qa_probe
+                (data_version,) = connection.execute("PRAGMA data_version").fetchone()
+            except (OSError, RuntimeError, self._sqlite.Error):
+                self._close_qa_probe()
                 return None
-            else:
-                mtime = None if suffix == "-shm" else facts.st_mtime_ns
-                version.append((facts.st_ino, facts.st_size, mtime, head))
-        return tuple(version)
+        return identity, generation, data_version
+
+    def _close_qa_probe(self) -> None:
+        if self._qa_probe is not None:
+            self._qa_probe[1].close()
+            self._qa_probe = None
 
     def warm(self) -> None:
         self._snapshot.warm()
 
     def close(self) -> None:
+        with self._qa_probe_lock:
+            self._close_qa_probe()
         self._snapshot.close()
 
 

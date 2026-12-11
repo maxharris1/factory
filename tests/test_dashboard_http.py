@@ -8418,3 +8418,57 @@ def test_qa_run_detail_evicts_the_oldest_of_65_reported_runs(qa_detail) -> None:
     assert qa_detail.calls == {"db_open": 66, "read_qa_run_detail": 65}
     assert _qa_reason(client, runs[0]) == "changed"
     assert qa_detail.calls == {"db_open": 67, "read_qa_run_detail": 66}
+
+
+QA_WRITER = """
+import sqlite3, sys
+writer = sqlite3.connect(sys.argv[1])
+assert writer.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+for line in sys.stdin:
+    first, count = line.split()
+    for index in range(int(count)):
+        text = first if int(count) == 1 else f"update {index}"
+        writer.execute("UPDATE qa_runs SET reason = ? WHERE run_id = ?", (text, sys.argv[2]))
+        writer.commit()
+    print("ok", flush=True)
+"""
+
+
+def test_qa_run_detail_keeps_a_concurrent_readers_snapshot_through_checkpoints(
+    qa_detail, monkeypatch
+) -> None:
+    sources = []
+    init = server_module.DirectSource.__init__
+
+    def recording(source, *args, **kwargs):
+        init(source, *args, **kwargs)
+        sources.append(source)
+
+    monkeypatch.setattr(server_module.DirectSource, "__init__", recording)
+    qa_detail.start(sign_in=False)
+    source = sources[-1]
+    reason = "SELECT reason FROM qa_runs WHERE run_id = ?"
+    writer = subprocess.Popen(
+        [sys.executable, "-c", QA_WRITER, str(qa_detail.db), QA_DETAIL_RUN],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+
+    def commit(text: str, count: int = 1) -> None:
+        writer.stdin.write(f"{text} {count}\n")
+        writer.stdin.flush()
+        assert writer.stdout.readline() == "ok\n"
+
+    try:
+        with contextlib.closing(dashboard.open_readonly(qa_detail.db)) as reader:
+            commit("first")
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM jobs").fetchone()
+            commit("second")
+            assert source.qa_run_detail(QA_DETAIL_RUN)["reason"] == "second"
+            commit("update", 1002)
+            assert reader.execute(reason, (QA_DETAIL_RUN,)).fetchone()[0] == "first"
+            reader.execute("COMMIT")
+            assert reader.execute(reason, (QA_DETAIL_RUN,)).fetchone()[0] == "update 1001"
+    finally:
+        writer.stdin.close()
+        assert writer.wait(timeout=30) == 0
