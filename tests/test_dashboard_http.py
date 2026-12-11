@@ -398,6 +398,8 @@ REPO = "maxharris1/widgets"
 HEAD = "a" * 40
 CANARY = "GITHUB-BODY-CANARY"
 MOVED = "b" * 40
+NO_LIVE_ROUTES = {"direct": False, "replay": False, "qa_detail": False}
+
 SNAPSHOT = {
     "schema": "factory-dashboard/v1",
     "tickets": [
@@ -809,7 +811,7 @@ def test_actions_off_answers_the_steer_route_not_found(site: Path, get) -> None:
 
 def test_the_approver_signs_in_and_comments_as_himself(max_client: Client, fake_github) -> None:
     assert max_client.session() == {"signed_in": True, "login": "maxharris1",
-                                     "csrf": max_client.csrf, "account_signin": False, "steer": False}
+                                     "csrf": max_client.csrf, "account_signin": False, "steer": False, **NO_LIVE_ROUTES}
     status, answer = comment(max_client)
     assert status == 201
     assert answer["url"].startswith(f"https://github.com/{REPO}/issues/12#issuecomment-")
@@ -824,7 +826,7 @@ def test_the_approver_signs_in_and_comments_as_himself(max_client: Client, fake_
 def test_a_token_that_is_not_the_approver_is_refused(serve_actions, fake_github, token) -> None:
     client = serve_actions()
     assert client.sign_in(fake_github, token) == "refused"
-    assert client.session() == {"signed_in": False, "account_signin": False}
+    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert "factory_session" not in client.cookies
     assert comment(client)[0] == 401
     assert fake_github.posts == []
@@ -834,7 +836,7 @@ def test_a_post_github_attributes_to_an_app_ends_the_session(serve_actions, fake
     client = serve_actions()
     assert client.sign_in(fake_github, OAUTH_VIA_APP_TOKEN) == "signed-in"
     assert comment(client) == (502, {"error": "wrong-author"})
-    assert client.session() == {"signed_in": False, "account_signin": False}
+    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert comment(client)[0] == 401
     assert ok(client)[0] == 401
     assert len(fake_github.posts) == 1
@@ -1071,7 +1073,7 @@ def test_malformed_targets_are_400(max_client: Client, target) -> None:
 
 def test_sign_out_ends_the_session(max_client: Client, fake_github) -> None:
     assert max_client.post("/api/signout") == (200, {})
-    assert max_client.session() == {"signed_in": False, "account_signin": False}
+    assert max_client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert comment(max_client)[0] == 401
     assert fake_github.posts == []
 
@@ -1092,7 +1094,7 @@ def test_multiple_devices_stay_signed_in_and_re_signin_replaces_own_cookie(
     stale = Client(max_client.port)
     stale.cookies["factory_session"] = old_cookie
     stale.csrf = old_csrf
-    assert stale.session() == {"signed_in": False, "account_signin": False}
+    assert stale.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert comment(stale)[0] == 401
     assert comment(max_client)[0] == 201
     assert comment(laptop)[0] == 201
@@ -2054,7 +2056,7 @@ def test_github_401_on_head_clears_session_cookie_and_signs_out(
         for c in set_cookies
     ), set_cookies
     assert "factory_session" not in client.cookies
-    assert client.session() == {"signed_in": False, "account_signin": False}
+    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
 
 
 ASK_ID = "9003"
@@ -2444,7 +2446,7 @@ def test_github_401_reading_a_comment_ends_the_session_and_clears_the_cookie(
         for c in set_cookies
     ), set_cookies
     assert "factory_session" not in client.cookies
-    assert client.session() == {"signed_in": False, "account_signin": False}
+    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
 
 
 def test_ask_caches_a_comment_for_60_seconds(
@@ -4475,7 +4477,7 @@ def test_without_a_relay_account_signin_is_an_unknown_route(settings_client: Cli
 def test_the_session_says_whether_account_signin_is_on(signin_client: Client) -> None:
     assert signin_client.session()["account_signin"] is True
     assert signin_client.post("/api/signout") == (200, {})
-    assert signin_client.session() == {"signed_in": False, "account_signin": True}
+    assert signin_client.session() == {"signed_in": False, "account_signin": True, **NO_LIVE_ROUTES}
 
 
 def test_account_signin_poll_before_the_broker_answers_is_accepted(signin_client: Client) -> None:
@@ -5430,10 +5432,10 @@ def test_persistent_sessions_survive_server_restart_for_multiple_devices(
         assert phone.raw("GET", "/")[0] == 200
         assert laptop.raw("GET", "/")[0] == 200
         assert phone.session() == {
-            "signed_in": True, "login": "maxharris1", "csrf": phone_csrf, "account_signin": False, "steer": False,
+            "signed_in": True, "login": "maxharris1", "csrf": phone_csrf, "account_signin": False, "steer": False, **NO_LIVE_ROUTES,
         }
         assert laptop.session() == {
-            "signed_in": True, "login": "maxharris1", "csrf": laptop_csrf, "account_signin": False, "steer": False,
+            "signed_in": True, "login": "maxharris1", "csrf": laptop_csrf, "account_signin": False, "steer": False, **NO_LIVE_ROUTES,
         }
         assert comment(phone, "from phone after reboot")[0] == 201
         assert comment(laptop, "from laptop after reboot")[0] == 201
@@ -5550,7 +5552,7 @@ def test_sign_out_removes_only_calling_device_and_sign_out_all_clears_store(
         assert len(list(session_store.iterdir())) == 2
 
         assert phone.post("/api/signout") == (200, {})
-        assert phone.session() == {"signed_in": False, "account_signin": False}
+        assert phone.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
         assert laptop.session()["signed_in"] is True
         assert len(list(session_store.iterdir())) == 1
     finally:
@@ -5565,8 +5567,8 @@ def test_sign_out_removes_only_calling_device_and_sign_out_all_clears_store(
         assert len(list(session_store.iterdir())) == 2
 
         assert laptop.post("/api/signout", {"all": True}) == (200, {})
-        assert laptop.session() == {"signed_in": False, "account_signin": False}
-        assert tablet.session() == {"signed_in": False, "account_signin": False}
+        assert laptop.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
+        assert tablet.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
         assert list(session_store.iterdir()) == []
     finally:
         _stop_server(srv2, t2)
@@ -5617,7 +5619,7 @@ def test_revoked_github_token_401_clears_persisted_session(
     cur = client.server.actions.sessions[sid]
     client.server.actions.sessions[sid] = cur._replace(token="gho_revoked_token")
     assert comment(client) == (502, {"error": "github", "github_status": 401})
-    assert client.session() == {"signed_in": False, "account_signin": False}
+    assert client.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert list(session_store.iterdir()) == []
 
 
@@ -5634,7 +5636,7 @@ def test_session_store_evicts_oldest_beyond_max_sessions(
 
     assert len(list(session_store.iterdir())) == server_module.MAX_SESSIONS
     assert len(first.server.actions.sessions) == server_module.MAX_SESSIONS
-    assert clients[0].session() == {"signed_in": False, "account_signin": False}
+    assert clients[0].session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert clients[-1].session()["signed_in"] is True
 
 
@@ -5804,7 +5806,7 @@ def test_sign_out_revokes_a_session_whose_renewal_is_in_flight(
     assert result == [(200, {})]
     probe = Client(phone.port)
     probe.cookies = {"factory_session": phone_cookie}
-    assert probe.session() == {"signed_in": False, "account_signin": False}
+    assert probe.session() == {"signed_in": False, "account_signin": False, **NO_LIVE_ROUTES}
     assert len(list(session_store.iterdir())) == (0 if scope == "all-from-another-device" else 1)
     assert laptop.session()["signed_in"] is (scope == "own-device")
 

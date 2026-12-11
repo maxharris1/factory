@@ -4052,7 +4052,9 @@ class SnapshotHandler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not-found"})
         elif path == "/api/session":
             session = self._current(actions)
-            signin = {"account_signin": relay is not None}
+            direct = isinstance(source, DirectSource)
+            signin = {"account_signin": relay is not None, "direct": direct,
+                      "replay": replay_source is not None, "qa_detail": direct}
             if session is None:
                 self._json(200, {"signed_in": False, **signin})
             else:
