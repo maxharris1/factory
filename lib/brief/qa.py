@@ -184,6 +184,11 @@ def _check_links(facts: LaneFacts) -> None:
             raise BriefError(f"the {name} upload needs an https:// link")
     if not all(_URL.fullmatch(link.url) for link in links.packs):
         raise BriefError("each pack download needs an https:// link")
+    checkpoints = links.checkpoints
+    if checkpoints and [c.scenario_id for c in checkpoints] != [s.id for s in facts.scenarios]:
+        raise BriefError("checkpoint links must name each of the lane's scenarios once, in order")
+    if not all(_URL.fullmatch(link.url) for c in checkpoints for link in (c.image, c.note)):
+        raise BriefError("each checkpoint upload needs an https:// link")
     try:
         expected = {pack_key(pack) for pack in pack_ids(facts.scenarios)}
     except ValueError:
@@ -434,6 +439,29 @@ def _evidence(facts: LaneFacts) -> str:
         f"atomically: write it, under {SCENARIO_MARKER_CAP} bytes, to `{SCENARIO_MARKER_TEMP}` in that folder, "
         "close it, then rename it to `<n>.scenario.json`. Never change or delete a marker. Markers are not "
         "evidence, so leave them out of `artifacts`. When the variable is unset, write no marker."
+        + _checkpoints(facts)
+    )
+
+
+def _checkpoints(facts: LaneFacts) -> str:
+    if not facts.links.checkpoints:
+        return ""
+    note = f"/tmp/swarm-{facts.pr}/checkpoint-{facts.lane}-<scenario id>.json"
+    commands = "\n".join(
+        f"{_post(link, path)} || true"
+        for c in facts.links.checkpoints
+        for link, path in (
+            (c.image, f"{_folder(facts)}/{c.scenario_id}/{AFTER_SCREENSHOT}"),
+            (c.note, note.replace("<scenario id>", c.scenario_id)),
+        )
+    )
+    return (
+        "\n\nPost one checkpoint per scenario, never per step, right after it saves "
+        f"`{AFTER_SCREENSHOT}`: first that screenshot, then a note written to `{note}` holding "
+        '`{"scenario": "<id>", "result": "verified|failed|inconclusive|needs-human", '
+        '"note": "<what you saw, at most 400 characters>"}`. Run each scenario\'s two lines below once and never '
+        "retry them. A failed upload never changes the scenario's result and never stops the lane.\n\n"
+        + fenced(commands)
     )
 
 

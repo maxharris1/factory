@@ -46,6 +46,8 @@ CYCLE_END = re.compile(
     r"orch poll: cycle end ((\w{3}) (\d{1,2}) (\d{1,2}):(\d\d):(\d\d) ([AP]M) ET)"
 )
 SCAN_CHUNK = 64 * 1024
+QA_DETAIL_CACHE_SECONDS = 60
+MAX_QA_DETAIL_CACHE = 64
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
@@ -150,6 +152,98 @@ def _stderr(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
+class QaRunDetails:
+    def __init__(self, db: Path, evidence_root: Path | None) -> None:
+        self._db = db
+        self._evidence_root = evidence_root
+        self._cache: dict[str, tuple[float, tuple, dict]] = {}
+        self._cache_lock = threading.Lock()
+        self._probe: tuple[tuple[int, int], sqlite3.Connection, int] | None = None
+        self._probe_generation = 0
+        self._probe_lock = threading.Lock()
+
+    def read(self, run_id: str) -> dict | None:
+        now = time.monotonic()
+        version = self._db_version()
+        with self._cache_lock:
+            cached = self._cache.get(run_id)
+        if cached is not None and now - cached[0] >= QA_DETAIL_CACHE_SECONDS:
+            cached = None
+        if cached is not None and version is not None and cached[1] == version:
+            return cached[2]
+        try:
+            with contextlib.closing(open_readonly(self._db)) as connection:
+                if cached is None:
+                    stamp, detail = now, self._read(connection, run_id)
+                else:
+                    stamp, detail = cached[0], cached[2]
+                version = None
+                if detail is not None and detail["state"] == "reported":
+                    version = self._db_version()
+                    row = connection.execute(
+                        "SELECT state FROM qa_runs WHERE run_id = ?", (run_id,)
+                    ).fetchone()
+                    if row is None or row[0] != "reported":
+                        version, detail = None, self._read(connection, run_id)
+        except (DashboardError, sqlite3.Error) as exc:
+            raise SnapshotUnavailable(f"qa run detail unavailable: {exc}") from None
+        with self._cache_lock:
+            admitted = time.monotonic()
+            self._cache = {key: entry for key, entry in self._cache.items()
+                           if key != run_id and admitted - entry[0] < QA_DETAIL_CACHE_SECONDS}
+            if version is not None and admitted - stamp < QA_DETAIL_CACHE_SECONDS:
+                while len(self._cache) >= MAX_QA_DETAIL_CACHE:
+                    self._cache.pop(min(self._cache, key=lambda key: self._cache[key][0]))
+                self._cache[run_id] = (stamp, version, detail)
+        return detail
+
+    def _read(self, connection: sqlite3.Connection, run_id: str) -> dict | None:
+        return qa_run_detail.read_qa_run_detail(
+            connection, run_id, evidence_root=self._evidence_root
+        )
+
+    def _db_version(self) -> tuple | None:
+        """The database file's identity and a long-lived probe connection's data_version.
+
+        data_version changes whenever another connection commits. The probe
+        is a SQLite connection rather than raw reads of the database, -wal
+        and -shm files: closing a raw descriptor drops every POSIX lock this
+        process holds on that file, including the read locks that keep other
+        connections' snapshots consistent while the poller checkpoints.
+        """
+        try:
+            facts = os.stat(self._db)
+        except OSError:
+            return None
+        identity = (facts.st_dev, facts.st_ino)
+        with self._probe_lock:
+            try:
+                if self._probe is None or self._probe[0] != identity:
+                    self._close_probe()
+                    real = self._db.resolve(strict=True)
+                    connection = sqlite3.connect(
+                        real.as_uri() + "?mode=ro", uri=True, check_same_thread=False
+                    )
+                    self._probe_generation += 1
+                    self._probe = (identity, connection, self._probe_generation)
+                    connection.execute("PRAGMA query_only = ON")
+                _, connection, generation = self._probe
+                (data_version,) = connection.execute("PRAGMA data_version").fetchone()
+            except (OSError, RuntimeError, sqlite3.Error):
+                self._close_probe()
+                return None
+        return identity, generation, data_version
+
+    def close(self) -> None:
+        with self._probe_lock:
+            self._close_probe()
+
+    def _close_probe(self) -> None:
+        if self._probe is not None:
+            self._probe[1].close()
+            self._probe = None
+
+
 class DirectSnapshot:
     def __init__(
         self,
@@ -232,6 +326,7 @@ class DirectSnapshot:
     def qa_run_detail(
         self, run_id: str, *, evidence_root: Path | None = None
     ) -> dict | None:
+        """Uncached QA run detail for root-installed servers older than QaRunDetails."""
         try:
             with contextlib.closing(open_readonly(self._db)) as connection:
                 return qa_run_detail.read_qa_run_detail(

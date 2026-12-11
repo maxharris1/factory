@@ -17,6 +17,8 @@ import pytest
 
 from lib.qa_storage import (
     BUNDLE_CAP,
+    CHECKPOINT_IMAGE_CAP,
+    CHECKPOINT_NOTE_CAP,
     RESULT_CAP,
     VERDICT_CAP,
     LaneLinks,
@@ -137,6 +139,65 @@ def test_ac1_bad_ids_raise_before_anything_is_signed(bad, which):
     with pytest.raises(ValueError):
         links_for_lane(run_id, 1, packs, 600, storage=storage, repo="acme/widgets")
     assert storage.signed == []
+
+
+def test_ac1_checkpoint_links_sign_one_capped_image_and_note_per_scenario():
+    links = links_for_lane("run-42", 3, [], 1800, storage=FakeStorage(), repo="acme/widgets",
+                           scenario_ids=["qa-1", "qa-2"])
+
+    assert [c.scenario_id for c in links.checkpoints] == ["qa-1", "qa-2"]
+    pairs = [(c.image, c.note) for c in links.checkpoints]
+    assert [(i.key, n.key) for i, n in pairs] == [
+        ("qa/widgets/run-42/lane-3/live/qa-1.png", "qa/widgets/run-42/lane-3/live/qa-1.json"),
+        ("qa/widgets/run-42/lane-3/live/qa-2.png", "qa/widgets/run-42/lane-3/live/qa-2.json"),
+    ]
+    assert [(i.max_bytes, n.max_bytes) for i, n in pairs] == [(2 * 1024 * 1024, 4096)] * 2
+    assert (CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP) == (2 * 1024 * 1024, 4096)
+    assert {link.expires_s for pair in pairs for link in pair} == {1800}
+
+
+def test_ac1_checkpoint_post_policy_pins_key_and_size():
+    links = links_for_lane("run-42", 3, [], 300, storage=_storage(), repo="acme/widgets",
+                           scenario_ids=["qa-1"])
+    image, note = links.checkpoints[0].image, links.checkpoints[0].note
+
+    for link, key, cap in ((image, "live/qa-1.png", 2097152), (note, "live/qa-1.json", 4096)):
+        policy = json.loads(base64.b64decode(link.fields["policy"]))
+        assert policy["expiration"] == "2026-11-17T12:35:05Z"
+        assert {"key": f"qa/widgets/run-42/lane-3/{key}"} in policy["conditions"]
+        assert ["content-length-range", 0, cap] in policy["conditions"]
+
+
+@pytest.mark.parametrize("bad", ["../x", "a/b", "..", ".", "", "x" * 65, 7])
+def test_ac2_bad_scenario_id_raises_storage_error_and_signs_nothing(bad):
+    storage = FakeStorage()
+
+    with pytest.raises(StorageError):
+        links_for_lane("run-1", 1, ["ok"], 600, storage=storage, repo="acme/widgets",
+                       scenario_ids=["qa-1", bad])
+    assert storage.signed == []
+
+
+def test_ac2_bad_scenario_id_last_in_a_generator_signs_nothing():
+    storage = FakeStorage()
+
+    with pytest.raises(StorageError):
+        links_for_lane("run-1", 1, [], 600, storage=storage, repo="acme/widgets",
+                       scenario_ids=(s for s in ["qa-1", "../x"]))
+    assert storage.signed == []
+
+
+def test_ac3_without_scenario_ids_links_match_today_and_hold_no_checkpoints():
+    today = links_for_lane("run-42", 3, ["pack-a"], 1800, storage=_storage(), repo="acme/widgets")
+    empty = links_for_lane("run-42", 3, ["pack-a"], 1800, storage=_storage(), repo="acme/widgets",
+                           scenario_ids=[])
+    with_ids = links_for_lane("run-42", 3, ["pack-a"], 1800, storage=_storage(), repo="acme/widgets",
+                              scenario_ids=["qa-1"])
+
+    for links in (empty, with_ids):
+        assert (links.result, links.bundle, links.verdict, links.packs) == (
+            today.result, today.bundle, today.verdict, today.packs)
+    assert today.checkpoints == () == empty.checkpoints
 
 
 def test_presign_matches_aws_published_example():
