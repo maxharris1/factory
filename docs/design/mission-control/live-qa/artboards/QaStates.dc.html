@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>QA states: runners, files, rulings and fallbacks</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;min-height:36px;box-sizing:border-box;padding:7px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.row{display:flex;gap:14px;padding:7px 0}
+.t{flex:0 0 40px;padding-top:3px;font:400 11px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8;text-align:right}
+.say{margin:0;max-width:74ch;font-size:15px;line-height:1.6;color:#c0caf5}
+.stp{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-top:10px;padding:12px 0 4px;border-top:1px solid #2a2e42;font:600 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5;scroll-margin-top:12px}
+.grp{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;width:100%;box-sizing:border-box;min-height:36px;padding:7px 10px;border:0;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.07);color:#a9b1d6;font:500 12px/1.5 'JetBrains Mono',ui-monospace,monospace;text-align:left;cursor:pointer}
+.grp:hover{box-shadow:0 0 0 1px #414868}
+.tl{display:flex;align-items:baseline;gap:10px;padding:4px 10px;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.kv b{font-weight:500;color:#c0caf5}
+.pl{display:flex;gap:9px;align-items:baseline;padding:5px 6px;font-size:13px;line-height:1.4;color:#a9b1d6}
+.tile{min-width:0;padding:8px 10px;background:#1a1b26}
+.big{display:block;font:600 20px/1.2 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.shot{position:relative;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;padding:10px;background:#0e0e14;box-shadow:0 0 0 1px #414868;overflow:hidden}
+.wf{display:block;background:#24283b}
+.cap{margin:6px 0 0;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.qt{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:13px;line-height:1.45}
+.qt th,.qt td{padding:8px 10px;border-top:1px solid #24283b;text-align:left;vertical-align:top}
+.qt thead th{border-top:0;font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.scr::-webkit-scrollbar{width:6px;height:6px}
+.scr::-webkit-scrollbar-track{background:transparent}
+.scr::-webkit-scrollbar-thumb{background:#414868}
+.scr::-webkit-scrollbar-thumb:hover{background:#5a6184}
+.scr::-webkit-scrollbar-button{display:none}
+@supports not selector(::-webkit-scrollbar){.scr{scrollbar-width:thin;scrollbar-color:#414868 transparent}}
+.nosb{scrollbar-width:none}
+.nosb::-webkit-scrollbar{display:none}
+</style>
+</helmet>
+<div style="box-sizing: border-box; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+
+<header style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px">
+<h1 class="m" style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em">QA states the data can put the page in</h1>
+<p style="margin: 0; flex: 1 1 520px; color: #a9b1d6">Each card names the field that drives it. Fields come from GET /api/qa/runs/&lt;run&gt; unless a card says status.json.</p>
+</header>
+
+<div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start">
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true"></span>What a lane can show, by runner</span></h2>
+<div class="kv" style="border-top: 0"><span>local-docker</span><b>browser, words, plan, replay</b></div>
+<div class="kv"><span>cursor-cloud</span><b>checkpoints, words · link out</b></div>
+<div class="kv"><span>claude-cloud</span><b>checkpoints · link out</b></div>
+<p class="cap" style="margin: 0">Driven by lanes[].feed (replay or checkpoints), has_stream and agent_url. A checkpoint is one screenshot, result and note per finished scenario. The page never names a runner in its logic; it shows what the lane has.</p>
+<div style="padding: 8px 10px; background: #1a1b26"><div class="kv" style="border-top: 0"><span>1 · this change · reported</span><b style="color: #7dcfff">replay</b></div><div class="kv"><span>2 · before it · reported</span><b style="color: #7dcfff">cloud session ↗</b></div><div class="kv"><span>3 · before it · dropped</span><b>runner lost</b></div></div>
+<p class="cap" style="margin: 0">Lanes card with one of each. A lane with neither a stream nor a link shows its state and reason.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true"></span>A scenario&#39;s files</span></h2>
+<div class="m" style="display: flex; flex-direction: column; font-size: 12px">
+<a href="#" style="display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; color: #a9b1d6"><span>Video of the scenario</span><span style="color: #8b93b8">2.1 MB</span></a>
+<div style="display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid #24283b; color: #8b93b8"><span>Browser trace</span><span>recycled</span></div>
+<a href="#" style="display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid #24283b; color: #a9b1d6"><span>Pass-test output</span><span style="color: #f7768e">does not match the lane&#39;s report</span></a>
+</div>
+<p class="cap" style="margin: 0">files[].exists false reads &ldquo;recycled&rdquo; and is not a link: traces and logs are removed once a scenario is verified, and everything but the manifest once a run is superseded. files[].hash_ok false shows the mismatch_reason. A file that matches shows nothing extra.</p>
+<div class="shot" style="align-items: center; justify-content: center; height: 90px"><span class="m" style="font-size: 12px; color: #8b93b8">screenshot recycled</span></div>
+<p class="cap" style="margin: 0">The screenshot slot when after-screenshot.png no longer exists.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true"></span>Beside a verdict</span></h2>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><span class="m" style="font-size: 12px; color: #f7768e">failed</span><span class="chip" style="color: #a9b1d6; border-color: rgba(169,177,214,.4)">passes without this change</span></div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><span class="m" style="font-size: 12px; color: #f7768e">failed</span><span class="chip" style="color: #a9b1d6; border-color: rgba(169,177,214,.4)">already failing before this change</span></div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><span class="m" style="font-size: 12px; color: #f7768e">failed</span><span class="chip" style="color: #a9b1d6; border-color: rgba(169,177,214,.4)">the QA skill is out of date, not the product</span></div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px"><span class="m" style="font-size: 12px; color: #f7768e">failed</span><span class="m" style="font-size: 12px; color: #8b93b8">new in this ticket, so nothing beside it</span></div>
+<p class="cap" style="margin: 0">Only on a failed scenario. base_result verified or failed gives the first two; cause drift gives the third; is_new true or base_result null shows no chip. &ldquo;Failed twice&rdquo; comes from repeats.</p>
+<div style="display: flex; gap: 12px; padding-top: 8px; border-top: 1px solid #24283b"><b class="m" style="flex: 0 0 34px; font-size: 12px; color: #8b93b8">ac-5</b><span style="color: #8b93b8">Not tagged for live QA. Verified outside it.</span></div>
+<div style="display: flex; gap: 12px"><b class="m" style="flex: 0 0 34px; font-size: 12px; color: #8b93b8">ac-6</b><span style="color: #8b93b8">Needs a second signed-in user.</span></div>
+<p class="cap" style="margin: 0">not_live[] rows carry a criterion id and a reason only, never the criterion&#39;s wording.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true"></span>When the detail cannot load</span></h2>
+<div style="padding: 10px 12px; background: #1a1b26; box-shadow: inset 0 0 0 1px #414868"><b>Summary only.</b> <span style="color: #a9b1d6">This copy of Mission Control has verdicts and screenshots, not what each scenario checked or saw.</span></div>
+<p class="cap" style="margin: 0">On a pushed static snapshot /api/session reports qa_detail false, so the page never asks for the detail. It links to the static /qa/runs page and shows the run header, the id and verdict of each scenario, and up to 12 screenshots and videos from tickets.json, and hides should, saw, files and lanes.</p>
+<div style="padding: 10px 12px; background: #1a1b26; box-shadow: inset 0 0 0 1px #414868; color: #a9b1d6">No verdicts yet. 2 of 3 lanes are still running.</div>
+<p class="cap" style="margin: 0">A run that has not reported: scenarios[].result is null. The table shows what each scenario must show and &ldquo;waiting&rdquo;.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true"></span>After someone has ruled</span></h2>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 12px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(255,158,100,.45)"><span style="flex: 999 1 200px"><b style="color: #ff9e64">Ruled wrong</b> <span style="color: #a9b1d6">by maxharris1 at 9:40 PM</span></span><span style="flex: 1 1 100%; color: #a9b1d6">The lane tested the wrong score. Next is disabled on the real last page.</span></div>
+<p class="cap" style="margin: 0">ruling is right or wrong: a person&#39;s judgement of the QA verdict, with ruled_by, ruled_at and ruling_reason. Shown under the verdict sentence when set. Right and Wrong post to /api/qa/runs/&lt;run&gt;/ruling, on any run of the ticket, with a reason of any length.</p>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 12px; background: #1a1b26; box-shadow: inset 0 0 0 1px #414868"><b>Wrong, sent 20s ago.</b> <span style="color: #a9b1d6">Waiting for the factory to record it.</span></div>
+<p class="cap" style="margin: 0">Between the post and the first detail read that carries the ruling. Both buttons are off; a refusal puts them back with the reason.</p>
+<div style="padding: 10px 12px; background: #1a1b26; color: #a9b1d6"><b style="color: #c0caf5">Blocked before it started.</b> The app did not pass its health check on lane 1.</div>
+<p class="cap" style="margin: 0">verdict BLOCKED with the run&#39;s reason and each lane&#39;s doctor line. No scenario rows are graded.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true"></span>Why a run cannot be nudged</span></h2>
+<div class="kv" style="border-top: 0"><span>no-spool</span><b>Steering is off on this factory</b></div>
+<div class="kv"><span>telemetry-off</span><b>This run is not recorded</b></div>
+<div class="kv"><span>unsupported-harness</span><b>This agent takes no nudges</b></div>
+<div class="kv"><span>codex-refusal</span><b>Codex started in a mode it cannot be steered in</b></div>
+<div class="kv"><span>claude-no-stream</span><b>Claude started without a live pipe</b></div>
+<div class="kv"><span>no-factory-root</span><b>The device has no factory checkout</b></div>
+<p class="cap" style="margin: 0">status.json running[].steerable and steer_reason. The composer is live only when steerable is true; otherwise it shows the line for the reason, and Stop still works by the slower route. A null means the runner has not said yet, and the composer waits.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true" style="background: #ff9e64"></span>A scenario that needs your eyes</span></h2>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 16px; font-weight: 500"><span class="m" style="font-size: 12px; font-weight: 400; color: #8b93b8">qa-4 · ac-4</span>At 390 wide, both buttons stay in view<span class="chip" style="color: #ff9e64; border-color: rgba(255,158,100,.5); background: rgba(255,158,100,.09)">needs you</span></div>
+<div style="padding: 10px 12px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(255,158,100,.45)"><span class="lab">saw, in its own words</span><p style="margin: 6px 0 0">Both buttons are visible and 44 px tall. Whether the gap between them looks right is a judgement call I cannot make.</p></div>
+<div class="shot"><span class="wf" style="height: 70px; background: repeating-linear-gradient(#1a1b26 0 8px, #414868 8px 9px)"></span></div>
+<p class="cap" style="margin: 0">result needs-human. Same layout as any other scenario; the screenshot is the point. Your answer is the run&#39;s sign-off, with a note on this scenario if you send it back.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true"></span>A run where everything passed</span></h2>
+<div style="padding: 12px 14px; background: #1a1b26">
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: #8b93b8"><span class="chip" style="color: #9ece6a; border-color: #9ece6a; font-weight: 600; letter-spacing: .06em">PASS</span><span style="color: #c0caf5">4 of 4 verified</span></div>
+<p style="margin: 6px 0 0; font-size: 18px; font-weight: 500">All 4 scenarios verified. 1 criterion was not run live.</p>
+<div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px"><button type="button" class="btn" style="border-color: #9ece6a; color: #9ece6a">Merge OK</button><button type="button" class="btn">Request changes…</button></div>
+</div>
+<p class="cap" style="margin: 0">The first scenario is selected so its proof shows. The sign-off row appears only when the ticket is waiting on you; a passing run on a ticket with no hold has no buttons. Labels are the factory&#39;s own: Merge OK, Request changes, Re-run QA.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true" style="background: #414868"></span>Loading, failed, reconnecting</span></h2>
+<div style="display: flex; flex-direction: column; gap: 6px; padding: 12px; background: #1a1b26"><span class="wf" style="width: 55%; height: 12px"></span><span class="wf" style="width: 80%; height: 12px"></span><span class="wf" style="width: 40%; height: 12px"></span></div>
+<p class="cap" style="margin: 0">While the detail call is out: the header from tickets.json shows at once, the rest as bars. No spinner.</p>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 12px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(247,118,142,.45)"><span style="flex: 999 1 180px">Could not load this run&#39;s detail.</span><button type="button" class="btn">Try again</button></div>
+<p class="cap" style="margin: 0">Any answer other than 200 or 404. The summary stays on screen.</p>
+<div class="m" style="display: flex; align-items: center; gap: 10px; padding: 7px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(255,158,100,.5); font-size: 12px; color: #ff9e64">Stream dropped. Reconnecting from event 141…</div>
+<p class="cap" style="margin: 0">On a run page, in place of the &ldquo;following live&rdquo; row. The thread keeps what it has and resumes from the last event id.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true" style="background: #7dcfff"></span>A cloud lane before its first checkpoint</span></h2>
+<div style="display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; background: #1a1b26">
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: #8b93b8"><span style="font-weight: 600; letter-spacing: .06em; color: #9ece6a">RUNNING</span><span>claude-cloud · 1m 10s in</span></div>
+<p style="margin: 0; font-size: 18px; font-weight: 500">Starting the app. No scenario has finished yet.</p>
+<div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px"><a href="#" class="btn" style="border-color: #7dcfff; color: #7dcfff">Open cloud session ↗</a></div>
+</div>
+<p class="cap" style="margin: 0">From launch until the first scenario event. The table lists every scenario as waiting. On a lane with has_stream the agent&#39;s words fill this space as they arrive; without it, this line and the link are all there is.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true" style="background: #414868"></span>Controls the page leaves out</span></h2>
+<div class="kv" style="border-top: 0"><span>Request changes, Re-run QA</span><b>only on a QA hold</b></div>
+<div class="kv"><span>Pause</span><b>off when steerable is false</b></div>
+<div class="kv"><span>Linear ticket, no PR yet</span><b>no comment, labels or pin</b></div>
+<div class="kv"><span>Pushed snapshot, no actions</span><b>read-only</b></div>
+<p class="cap" style="margin: 0">Buttons come from the row&#39;s actions in tickets.json and the flags on /api/session (direct, replay, qa_detail). The page never offers a control the server would refuse, and never probes for one. Stop always works: by steer when it can, by /api/settings when it cannot. Head-bound actions send the full head from head_parts.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true" style="background: #414868"></span>Test output opens on demand</span></h2>
+<div style="display: flex; flex-direction: column; gap: 6px; padding: 12px; background: #1a1b26"><span class="lab">pass-test output</span><span class="wf" style="width: 70%; height: 10px"></span><span class="wf" style="width: 45%; height: 10px"></span></div>
+<p class="cap" style="margin: 0">pass-test-output.txt is read when a scenario&#39;s proof opens, not for every scenario at page load, and only once intake scrubs it. The same rule holds on the Inbox QA card: the detail loads when the card is selected.</p>
+</section>
+
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1730}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

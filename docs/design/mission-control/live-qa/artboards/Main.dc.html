@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ticket with a live run: the ticket on top, the run's chat below</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;min-height:36px;box-sizing:border-box;padding:7px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.row{display:flex;gap:14px;padding:7px 0}
+.t{flex:0 0 40px;padding-top:3px;font:400 11px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8;text-align:right}
+.say{margin:0;max-width:74ch;font-size:15px;line-height:1.6;color:#c0caf5}
+.stp{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-top:10px;padding:12px 0 4px;border-top:1px solid #2a2e42;font:600 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5;scroll-margin-top:12px}
+.grp{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;width:100%;box-sizing:border-box;min-height:36px;padding:7px 10px;border:0;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.07);color:#a9b1d6;font:500 12px/1.5 'JetBrains Mono',ui-monospace,monospace;text-align:left;cursor:pointer}
+.grp:hover{box-shadow:0 0 0 1px #414868}
+.tl{display:flex;align-items:baseline;gap:10px;padding:4px 10px;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.kv b{font-weight:500;color:#c0caf5}
+.pl{display:flex;gap:9px;align-items:baseline;padding:5px 6px;font-size:13px;line-height:1.4;color:#a9b1d6}
+.tile{min-width:0;padding:8px 10px;background:#1a1b26}
+.big{display:block;font:600 20px/1.2 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.shot{position:relative;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;padding:10px;background:#0e0e14;box-shadow:0 0 0 1px #414868;overflow:hidden}
+.wf{display:block;background:#24283b}
+.cap{margin:6px 0 0;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.qt{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:13px;line-height:1.45}
+.qt th,.qt td{padding:8px 10px;border-top:1px solid #24283b;text-align:left;vertical-align:top}
+.qt thead th{border-top:0;font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.scr::-webkit-scrollbar{width:6px;height:6px}
+.scr::-webkit-scrollbar-track{background:transparent}
+.scr::-webkit-scrollbar-thumb{background:#414868}
+.scr::-webkit-scrollbar-thumb:hover{background:#5a6184}
+.scr::-webkit-scrollbar-button{display:none}
+@supports not selector(::-webkit-scrollbar){.scr{scrollbar-width:thin;scrollbar-color:#414868 transparent}}
+</style>
+</helmet>
+<div style="height: 100vh; min-height: 720px; box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="tickets" pulse="{{ false }}" hint-size="100%,72px"></dc-import>
+<dc-import name="TicketBand" ticket="factory" current="fix 2" hint-size="100%,116px"></dc-import>
+<main style="flex: 1 1 0; min-height: 0; box-sizing: border-box; width: 100%; max-width: 1320px; margin: 0 auto; padding: 14px 24px; display: flex; gap: 16px">
+
+<section class="pan" style="flex: 1 1 0; min-height: 0; padding: 0; display: flex; flex-direction: column">
+<div aria-hidden="true" style="flex: none; height: 14px"><dc-import name="PixelStrip" effect="patch" tint="#e0af68" strip-height="14" seed="5" hint-size="100%,14px"></dc-import></div>
+<div style="flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; padding: 12px 22px 12px; border-bottom: 1px solid #2a2e42">
+<div style="flex: 999 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 4px">
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: #8b93b8"><span class="chip" style="color: #e0af68; border-color: rgba(224,175,104,.4); background: rgba(224,175,104,.09)">claude</span><span style="color: #c0caf5">fix · round 2 of 3</span><span style="font-weight: 600; letter-spacing: .06em; color: #9ece6a">LIVE</span><span>claude-opus-5-5 · medium · box</span></div>
+<h1 style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0; font-size: 22px; line-height: 1.3; font-weight: 500"><span aria-hidden="true" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; width: 11px; height: 11px"><span style="background: {{ q.a }}"></span><span style="background: {{ q.b }}"></span><span style="background: {{ q.d }}"></span><span style="background: {{ q.c }}"></span></span>Running tests<span class="chip" style="color: #ff9e64; border-color: rgba(255,158,100,.4); background: rgba(255,158,100,.09)">tests failing</span></h1>
+</div>
+<div class="m" style="flex: 0 1 250px; min-width: 0; display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #8b93b8">
+<div style="display: flex; justify-content: space-between; gap: 10px"><span><b style="color: #c0caf5">8m 12s</b> of 30m</span><span>last event <b style="color: #c0caf5">3s ago</b></span></div>
+<span aria-hidden="true" style="display: block; height: 4px; background: #414868"><span style="display: block; width: 27%; height: 4px; background: #7dcfff"></span></span>
+</div>
+<div style="display: flex; gap: 8px"><button type="button" class="btn">Pause</button><button type="button" class="btn" style="border-color: #f7768e; color: #f7768e">Stop</button></div>
+</div>
+
+<div class="scr" style="flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column-reverse; padding: 0 22px">
+<div style="padding: 6px 0 14px">
+<div style="display: flex; justify-content: flex-end"><button type="button" class="m" onClick="{{ flip }}" aria-pressed="{{ all }}" style="min-height: 28px; padding: 0; border: 0; background: transparent; color: #8b93b8; font-size: 12px; cursor: pointer">{{ flipWord }}</button></div>
+
+<div id="s1" class="stp" style="margin-top: 0; padding-top: 2px; border-top: 0"><span aria-hidden="true" style="width: 8px; height: 8px; background: #9ece6a"></span>Read the review findings<span style="margin-left: auto; font-weight: 400; color: #8b93b8">1m 12s</span></div>
+<p class="say" style="padding: 6px 0">Round 1 left two blocking findings. f-1: the pool can hand out an account that is already at its lane cap. f-2: no test covers two lanes asking at the same moment. I&#39;ll reproduce f-1 with a failing test before touching the pool.</p>
+<button type="button" class="grp" onClick="{{ g1.toggle }}" aria-expanded="{{ g1.open }}" style="margin-top: 4px"><b style="color: #c0caf5">9 actions</b><span>Read 6 · Grep 2 · command 1</span><span style="margin-left: auto">38s</span><span style="color: #8b93b8">{{ g1.word }}</span></button>
+<sc-if value="{{ g1.open }}" hint-placeholder-val="{{ false }}"><div style="background: #1a1b26"><sc-for list="{{ g1.rows }}" as="r" hint-placeholder-count="9"><div class="tl"><span style="flex: 0 0 74px; color: #c0caf5">{{ r.t }}</span><span style="flex: 1; min-width: 0; overflow-wrap: anywhere">{{ r.what }}</span><span style="color: {{ r.c }}">{{ r.s }}</span><span style="flex: 0 0 48px; text-align: right">{{ r.d }}</span></div></sc-for></div></sc-if>
+
+<div id="s2" class="stp"><span aria-hidden="true" style="width: 8px; height: 8px; background: #9ece6a"></span>Write a failing test for the lane cap<span style="margin-left: auto; font-weight: 400; color: #8b93b8">3m 05s</span></div>
+<p class="say" style="padding: 6px 0">The cap check reads the open-lane count before the claim is written, so two claims can both pass it. I wrote a test that makes two lanes claim at once. It fails the way the reviewer described.</p>
+<button type="button" class="grp" onClick="{{ g2.toggle }}" aria-expanded="{{ g2.open }}" style="margin-top: 4px"><b style="color: #c0caf5">7 actions</b><span>Read 3 · Edit 2 · command 2</span><span style="color: #f7768e">1 error</span><span style="margin-left: auto">1m 50s</span><span style="color: #8b93b8">{{ g2.word }}</span></button>
+<sc-if value="{{ g2.open }}" hint-placeholder-val="{{ false }}"><div style="background: #1a1b26"><sc-for list="{{ g2.rows }}" as="r" hint-placeholder-count="7"><div class="tl"><span style="flex: 0 0 74px; color: #c0caf5">{{ r.t }}</span><span style="flex: 1; min-width: 0; overflow-wrap: anywhere">{{ r.what }}</span><span style="color: {{ r.c }}">{{ r.s }}</span><span style="flex: 0 0 48px; text-align: right">{{ r.d }}</span></div></sc-for></div></sc-if>
+<div style="margin-top: 2px; padding: 8px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(247,118,142,.45)">
+<span class="m" style="font-size: 12px; color: #f7768e">command · Running tests · error · 12s</span>
+<pre class="m" style="margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; color: #a9b1d6">AssertionError: 3 lanes open on an account capped at 2
+1 failed, 48 passed in 9.41s</pre>
+</div>
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-top: 8px; padding: 0 10px; font-size: 12px; color: #a9b1d6"><span style="color: #bb9af7">sub-agent</span><span>Explore: find all callers of claim_account</span><span style="margin-left: auto; color: #8b93b8">finished · 42s</span></div>
+
+<div id="s3" class="stp"><span aria-hidden="true" style="width: 8px; height: 8px; background: #7dcfff"></span>Check the cap and write the claim in one step<span style="margin-left: auto; font-weight: 400; color: #7dcfff">3m 55s so far</span></div>
+<button type="button" class="grp" onClick="{{ th.toggle }}" aria-expanded="{{ th.open }}" style="min-height: 28px; padding: 2px 0; background: transparent; box-shadow: none; color: #8b93b8"><span>thought for 9s</span><span style="margin-left: auto">{{ th.word }}</span></button>
+<sc-if value="{{ th.open }}" hint-placeholder-val="{{ false }}"><p class="m" style="margin: 0 0 4px; padding: 8px 10px; background: #1a1b26; font-size: 12px; line-height: 1.6; color: #8b93b8">Three callers pass their own connection. If the lock is taken outside, each of them has to change. If it is taken inside, the signature can stay. The reviewer only asked for the cap to hold.</p></sc-if>
+<p class="say" style="padding: 6px 0">I&#39;m moving the cap check inside the same transaction as the claim. Three callers pass their own connection, so one option is to change the signature and take the lock outside.</p>
+<div style="display: flex; justify-content: flex-end; padding: 8px 0"><div style="max-width: 60ch; padding: 10px 14px; background: #24283b; box-shadow: 0 0 0 1px #414868">
+<p class="m" style="display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 0; font-size: 12px; color: #8b93b8"><b style="color: #c0caf5">maxharris1</b><span style="color: #9ece6a">delivered</span><span>pinned to PR</span></p>
+<p style="margin: 6px 0 0; font-size: 15px; line-height: 1.5">Keep the public signature of claim_account as it is. Cleffy&#39;s lane scripts call it.</p>
+</div></div>
+<p class="say" style="padding: 6px 0">Understood. The signature stays and the lock moves inside the function.</p>
+<button type="button" class="grp" onClick="{{ g3.toggle }}" aria-expanded="{{ g3.open }}" style="margin-top: 4px"><b style="color: #c0caf5">12 actions</b><span>Read 5 · Edit 4 · command 3</span><span style="margin-left: auto">2m 31s</span><span style="color: #8b93b8">{{ g3.word }}</span></button>
+<sc-if value="{{ g3.open }}" hint-placeholder-val="{{ false }}"><div style="background: #1a1b26"><sc-for list="{{ g3.rows }}" as="r" hint-placeholder-count="12"><div class="tl"><span style="flex: 0 0 74px; color: #c0caf5">{{ r.t }}</span><span style="flex: 1; min-width: 0; overflow-wrap: anywhere">{{ r.what }}</span><span style="color: {{ r.c }}">{{ r.s }}</span><span style="flex: 0 0 48px; text-align: right">{{ r.d }}</span></div></sc-for></div></sc-if>
+<div class="m" style="display: flex; align-items: center; gap: 10px; margin-top: 6px; padding: 7px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(125,207,255,.5); font-size: 12px"><span aria-hidden="true" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; width: 9px; height: 9px"><span style="background: {{ q.a }}"></span><span style="background: {{ q.b }}"></span><span style="background: {{ q.d }}"></span><span style="background: {{ q.c }}"></span></span><b style="color: #7dcfff">command · running</b><span style="color: #a9b1d6">Running tests · 14s</span><span style="margin-left: auto; color: #8b93b8">following live</span></div>
+</div>
+</div>
+
+<div style="flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 22px 12px; background: #13141c; border-top: 1px solid #2a2e42">
+<input type="text" aria-label="Message to the running job" placeholder="Nudge claude. It reads this mid-turn." style="flex: 999 1 300px; min-width: 0; min-height: 38px; box-sizing: border-box; padding: 8px 12px; border: 1px solid #414868; background: #1a1b26; color: #c0caf5; font: 15px/1.4 'Geist', system-ui, sans-serif">
+<button type="button" class="btn" style="min-height: 38px; border-color: #9ece6a; color: #9ece6a">Send</button>
+<label class="m" style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #a9b1d6"><input type="checkbox">Pin to PR</label>
+</div>
+</section>
+
+<div class="scr" style="flex: 0 0 320px; min-width: 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 16px; padding: 1px">
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Plan</span><span class="sub">2 of 5 done</span></h2>
+<span aria-hidden="true" style="display: flex; gap: 2px; height: 5px; margin-bottom: 8px"><span style="flex: 1; background: #9ece6a"></span><span style="flex: 1; background: #9ece6a"></span><span style="flex: 1; background: #7dcfff"></span><span style="flex: 1; background: #414868"></span><span style="flex: 1; background: #414868"></span></span>
+<a href="#s1" class="pl" style="color: #8b93b8"><span aria-hidden="true" style="flex: 0 0 7px; height: 7px; background: #9ece6a"></span>Read the review findings</a>
+<a href="#s2" class="pl" style="color: #8b93b8"><span aria-hidden="true" style="flex: 0 0 7px; height: 7px; background: #9ece6a"></span>Write a failing test for the lane cap</a>
+<a href="#s3" class="pl" style="background: #24283b; color: #c0caf5"><span aria-hidden="true" style="flex: 0 0 7px; height: 7px; background: #7dcfff"></span>Check the cap and write the claim in one step</a>
+<span class="pl"><span aria-hidden="true" style="flex: 0 0 7px; height: 7px; background: #414868"></span>Cover two lanes claiming at once</span>
+<span class="pl"><span aria-hidden="true" style="flex: 0 0 7px; height: 7px; background: #414868"></span>Run the suite and hand off</span>
+</section>
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #ff9e64"></span>Tests</span><span class="sub">2 runs</span></h2>
+<span aria-hidden="true" style="display: flex; height: 5px; background: #414868"><span style="width: 98%; background: #9ece6a"></span><span style="width: 2%; background: #f7768e"></span></span>
+<p class="m" style="margin: 8px 0 0; font-size: 12px; color: #a9b1d6"><b style="color: #c0caf5">48</b> passed · <b style="color: #f7768e">1 failed</b></p>
+</section>
+
+<section class="pan">
+<h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #a9b1d6"></span>This run</span></h2>
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px">
+<div class="tile"><span class="big">$0.42</span><span class="m" style="font-size: 12px; color: #8b93b8">cost</span></div>
+<div class="tile"><span class="big">184k</span><span class="m" style="font-size: 12px; color: #8b93b8">tokens in · 83% cached</span></div>
+</div>
+<div style="margin-top: 8px">
+<div class="kv"><span>tool calls</span><b>29</b></div>
+<div class="kv"><span>files touched</span><b>4</b></div>
+<div class="kv"><span>sub-agents</span><b>1 finished</b></div>
+</div>
+<details class="m" style="padding-top: 8px; border-top: 1px solid #24283b; font-size: 12px; color: #8b93b8"><summary style="cursor: pointer">run facts</summary><span style="display: block; padding-top: 6px; line-height: 1.7">9.4k tokens out · 7 commands<br>job 3f715b63 · cli 2.1.322<br>factory 6450e95 · 12 skill paths</span></details>
+</section>
+
+</div>
+</main>
+<dc-import name="StatusLine" hint-size="100%,30px"></dc-import>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  componentDidMount() {
+    var self = this;
+    var mq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    if (mq && mq.matches) return;
+    this._timer = window.setInterval(function () {
+      self.setState({ tick: ((self.state || {}).tick || 0) + 1 });
+    }, 250);
+  }
+
+  componentWillUnmount() {
+    if (this._timer) window.clearInterval(this._timer);
+  }
+
+  renderVals() {
+    var self = this;
+    var st = this.state || {};
+    var all = st.all === true;
+    var ok = '#8b93b8', bad = '#f7768e';
+    function group(key, list) {
+      var open = all || st[key] === true;
+      return {
+        open: open, word: open ? 'hide' : 'show',
+        rows: list.map(function (x) { return { t: x[0], what: x[1], d: x[2] + 's', s: x[3] || 'ok', c: x[3] === 'error' ? bad : ok }; }),
+        toggle: function () { var next = {}; next[key] = !(self.state || {})[key]; self.setState(next); }
+      };
+    }
+    var step = (st.tick || 0) % 4, tint = '#7dcfff', dim = '#414868';
+    return {
+      all: all,
+      flipWord: all ? 'fold all actions' : 'show all actions',
+      flip: function () { self.setState({ all: !(self.state || {}).all, g1: false, g2: false, g3: false }); },
+      q: { a: step === 0 ? tint : dim, b: step === 1 ? tint : dim, c: step === 2 ? tint : dim, d: step === 3 ? tint : dim },
+      th: { open: st.th === true, word: st.th === true ? 'hide' : 'show', toggle: function () { self.setState({ th: !(self.state || {}).th }); } },
+      g1: group('g1', [['Read', 'docs/reviews/2129-r1.md', 2.1], ['Read', 'lib/qa_runners/pool.py', 1.4], ['Grep', '', 3.2], ['Read', 'lib/qa_cloud.py', 2.8], ['Read', 'tests/test_qa_pool.py', 1.9], ['Grep', '', 2.6], ['Read', 'lib/dispatch/qa.py', 3.3], ['Read', 'config/orch.yml', 2.2], ['command', 'Running tests', 18.5]]),
+      g2: group('g2', [['Read', 'lib/qa_runners/pool.py', 2.4], ['Read', 'tests/conftest.py', 1.8], ['Edit', 'tests/test_qa_pool.py', 21], ['Edit', 'tests/test_qa_pool.py', 34], ['command', 'Running tests', 12, 'error'], ['Read', 'tests/test_qa_pool.py', 3.1], ['command', 'Running tests', 35.7]]),
+      g3: group('g3', [['Read', 'lib/qa_runners/pool.py', 2], ['Read', 'lib/dispatch/schema.py', 3.4], ['Edit', 'lib/qa_runners/pool.py', 18], ['Read', 'lib/qa_cloud.py', 1.6], ['Edit', 'lib/qa_runners/pool.py', 26], ['command', 'ruff', 11.2], ['Read', 'tests/test_qa_pool.py', 2.2], ['Edit', 'tests/test_qa_pool.py', 22], ['Edit', 'lib/qa_runners/pool.py', 15.4], ['Read', 'lib/qa_runners/pool.py', 1.9], ['command', 'ruff', 23], ['command', 'Running tests', 24.3]])
+    };
+  }
+}
+</script>
+</body>
+</html>

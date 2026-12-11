@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ended run on a phone</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;min-height:36px;box-sizing:border-box;padding:7px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.row{display:flex;gap:14px;padding:7px 0}
+.t{flex:0 0 40px;padding-top:3px;font:400 11px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8;text-align:right}
+.say{margin:0;max-width:74ch;font-size:15px;line-height:1.6;color:#c0caf5}
+.stp{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-top:10px;padding:12px 0 4px;border-top:1px solid #2a2e42;font:600 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5;scroll-margin-top:12px}
+.grp{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;width:100%;box-sizing:border-box;min-height:36px;padding:7px 10px;border:0;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.07);color:#a9b1d6;font:500 12px/1.5 'JetBrains Mono',ui-monospace,monospace;text-align:left;cursor:pointer}
+.grp:hover{box-shadow:0 0 0 1px #414868}
+.tl{display:flex;align-items:baseline;gap:10px;padding:4px 10px;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.kv b{font-weight:500;color:#c0caf5}
+.pl{display:flex;gap:9px;align-items:baseline;padding:5px 6px;font-size:13px;line-height:1.4;color:#a9b1d6}
+.tile{min-width:0;padding:8px 10px;background:#1a1b26}
+.big{display:block;font:600 20px/1.2 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.shot{position:relative;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;padding:10px;background:#0e0e14;box-shadow:0 0 0 1px #414868;overflow:hidden}
+.wf{display:block;background:#24283b}
+.cap{margin:6px 0 0;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.qt{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:13px;line-height:1.45}
+.qt th,.qt td{padding:8px 10px;border-top:1px solid #24283b;text-align:left;vertical-align:top}
+.qt thead th{border-top:0;font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.scr::-webkit-scrollbar{width:6px;height:6px}
+.scr::-webkit-scrollbar-track{background:transparent}
+.scr::-webkit-scrollbar-thumb{background:#414868}
+.scr::-webkit-scrollbar-thumb:hover{background:#5a6184}
+.scr::-webkit-scrollbar-button{display:none}
+@supports not selector(::-webkit-scrollbar){.scr{scrollbar-width:thin;scrollbar-color:#414868 transparent}}
+.nosb{scrollbar-width:none}
+.nosb::-webkit-scrollbar{display:none}
+</style>
+</helmet>
+<div style="width: 390px; height: 844px; box-sizing: border-box; display: flex; flex-direction: column; overflow: hidden; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" current="tickets" pulse="{{ false }}" compact="{{ true }}" hint-size="100%,72px"></dc-import>
+
+<nav aria-label="Runs on this ticket" class="m nosb" style="flex: none; display: flex; align-items: stretch; gap: 2px; overflow-x: auto; padding: 0 12px; background: #1f2230; border-bottom: 1px solid #2a2e42; font-size: 12px; white-space: nowrap">
+<a href="#" style="display: flex; align-items: center; min-height: 44px; padding-right: 10px; font-weight: 600">factory#2045</a>
+<a href="#" style="display: flex; align-items: center; min-height: 44px; padding: 0 10px; color: #a9b1d6">build</a>
+<span aria-current="page" style="display: flex; align-items: center; min-height: 44px; padding: 0 10px; background: #24283b; box-shadow: inset 0 -2px 0 #7dcfff; font-weight: 600">review 1</span>
+<a href="#" style="display: flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 10px; color: #a9b1d6"><span aria-hidden="true" style="width: 6px; height: 6px; background: #9ece6a"></span>fix 2</a>
+</nav>
+
+<section style="flex: none; background: #1f2230; border-bottom: 1px solid #2a2e42">
+<div aria-hidden="true" style="height: 10px"><dc-import name="PixelStrip" effect="static" tint="#7aa2f7" strip-height="10" seed="2" hint-size="100%,10px"></dc-import></div>
+<div style="display: flex; flex-direction: column; gap: 4px; padding: 10px 12px 12px">
+<div class="m" style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #8b93b8"><span class="chip" style="color: #7aa2f7; border-color: rgba(122,162,247,.4); background: rgba(122,162,247,.09)">codex</span><span style="font-weight: 600; letter-spacing: .06em">REPLAY</span><span style="margin-left: auto">ran 11m 04s</span></div>
+<h1 style="margin: 0; font-size: 19px; line-height: 1.3; font-weight: 500"><span style="color: #ff9e64">Changes requested</span>, 2 blocking findings</h1>
+</div>
+</section>
+
+<div class="scr" style="flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column-reverse; padding: 0 12px">
+<div style="padding: 8px 0 12px">
+<p class="say" style="padding: 6px 0">ac-1 and ac-2 hold. ac-3 does not: the cap check and the claim are two separate writes, so two lanes can both pass the check.</p>
+<button type="button" class="grp" style="min-height: 44px; margin-top: 4px"><b style="color: #c0caf5">8 actions</b><span>Read 5 · command 3</span><span style="margin-left: auto">3m 12s</span></button>
+<p class="say" style="padding: 12px 0 6px">Confirmed by running two claims in one process: a third lane opened on an account capped at 2. No test covers concurrent claims, which is why CI stayed green.</p>
+<button type="button" class="grp" style="min-height: 44px; margin-top: 4px"><b style="color: #c0caf5">8 actions</b><span>Read 4 · command 4</span><span style="margin-left: auto">3m 00s</span></button>
+<p class="say" style="padding: 12px 0 6px">Verdict: changes requested, with two blocking findings. Posting it to the pull request now.</p>
+<div style="margin-top: 8px; padding: 12px; background: #1a1b26; box-shadow: inset 0 0 0 1px #414868">
+<b class="m" style="font-size: 13px">How this run ended</b>
+<div style="display: flex; gap: 10px; margin-top: 8px; padding-top: 8px; border-top: 1px solid #24283b"><b class="m" style="flex: 0 0 28px; font-size: 12px; line-height: 1.8; color: #ff9e64">f-1</b><span>The pool can hand out an account that is already at its lane cap.</span></div>
+<div style="display: flex; gap: 10px; margin-top: 8px; padding-top: 8px; border-top: 1px solid #24283b"><b class="m" style="flex: 0 0 28px; font-size: 12px; line-height: 1.8; color: #ff9e64">f-2</b><span>No test covers two lanes claiming at the same moment.</span></div>
+</div>
+</div>
+</div>
+
+<div style="flex: none; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px 12px 12px; background: #13141c; border-top: 1px solid #2a2e42">
+<button type="button" class="btn" style="min-height: 44px">Comment on the PR…</button>
+<a href="#" class="btn" style="display: flex; align-items: center; justify-content: center; min-height: 44px; border-color: #9ece6a; color: #9ece6a">Open fix 2 · live</a>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

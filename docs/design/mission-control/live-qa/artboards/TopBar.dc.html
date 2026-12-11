@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Top bar and pulse line</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<header style="background: #13141c; color: #ced8ff; font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums">
+<div style="box-sizing: border-box; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 20px; min-height: 48px; padding: 8px {{ pad }}">
+<a href="#" style="display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: #ced8ff; text-decoration: none">Factory <span style="color: #acdc7e">Mission Control</span><span aria-hidden="true" style="display: block; width: 8px; height: 14px"><dc-import name="PixelStrip" effect="caret" tint="#9ece6a" strip-height="14" cell="4" rate="1" hint-size="8px,14px"></dc-import></span></a>
+<sc-if value="{{ full }}" hint-placeholder-val="{{ true }}">
+<nav aria-label="Screens" style="display: flex; flex-wrap: wrap; gap: 2px; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px">
+<a href="#" style="padding: 5px 12px; color: #ced8ff; text-decoration: none; background: {{ bg.floor }}; box-shadow: inset 0 -2px 0 {{ ln.floor }}">Floor</a>
+<a href="#" style="padding: 5px 12px; color: #ced8ff; text-decoration: none; background: {{ bg.inbox }}; box-shadow: inset 0 -2px 0 {{ ln.inbox }}">Inbox <span style="margin-left: 4px; padding: 0 5px; border: 1px solid rgba(255,158,100,0.4); background: rgba(255,158,100,0.09); color: #ff9e64; font: 500 11px/1.6 'JetBrains Mono', monospace">15</span></a>
+<a href="#" style="padding: 5px 12px; color: #ced8ff; text-decoration: none; background: {{ bg.tickets }}; box-shadow: inset 0 -2px 0 {{ ln.tickets }}">Tickets</a>
+<a href="#" style="padding: 5px 12px; color: #ced8ff; text-decoration: none; background: {{ bg.report }}; box-shadow: inset 0 -2px 0 {{ ln.report }}">Report</a>
+<a href="#" style="padding: 5px 12px; color: #ced8ff; text-decoration: none; background: {{ bg.machine }}; box-shadow: inset 0 -2px 0 {{ ln.machine }}">Machine</a>
+</nav>
+<a href="#" style="margin-left: auto; display: flex; align-items: center; gap: 10px; min-width: 190px; padding: 5px 10px; border: 1px solid #414868; background: #0e0e14; color: #8b93b8; text-decoration: none">Find a ticket<span style="margin-left: auto; padding: 0 5px; border: 1px solid #414868; color: #a9b1d6">/</span></a>
+</sc-if>
+<span style="display: flex; align-items: center; gap: 7px; margin-left: {{ liveGap }}; font-weight: 600; letter-spacing: 0.06em; color: #9ece6a"><span aria-hidden="true" style="width: 8px; height: 8px; background: #9ece6a"></span>LIVE</span>
+<sc-if value="{{ full }}" hint-placeholder-val="{{ true }}">
+<span style="color: #b7bfea">snapshot 14s ago</span>
+<span style="color: #b7bfea">maxharris1</span>
+</sc-if>
+</div>
+<div aria-hidden="true" style="height: 24px; background: #0e0e14">
+<dc-import name="PixelStrip" effect="field" tint="#9ece6a" load="0.17" strip-height="24" cell="4" seed="3" hint-size="100%,24px"></dc-import>
+</div>
+<sc-if value="{{ showPulse }}" hint-placeholder-val="{{ true }}">
+<div style="box-sizing: border-box; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 22px; min-height: 36px; padding: 7px {{ pad }}; background: #1a1b26; border-bottom: 1px solid #24283b; color: #a9b1d6">
+<a href="#" style="color: #a9b1d6; text-decoration: none"><b style="color: #c0caf5">4</b> working</a>
+<a href="#" style="color: #a9b1d6; text-decoration: none"><b style="color: #c0caf5">34</b> waiting</a>
+<sc-if value="{{ full }}" hint-placeholder-val="{{ true }}">
+<a href="#" style="color: #a9b1d6; text-decoration: none"><b style="color: #9ece6a">10</b> shipped in 75m</a>
+<a href="#" style="display: flex; align-items: center; gap: 7px; color: #ff9e64; text-decoration: none"><span aria-hidden="true" style="width: 8px; height: 8px; background: #ff9e64"></span>slowest point: CI · 11 waiting 4d for a runner</a>
+</sc-if>
+<span style="margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px">
+<sc-if value="{{ full }}" hint-placeholder-val="{{ true }}"><span style="font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: #8b93b8">waits on</span></sc-if>
+<a href="#" style="color: #ff9e64; text-decoration: none">you <b>15</b></a>
+<sc-if value="{{ full }}" hint-placeholder-val="{{ true }}"><a href="#" style="color: #a9b1d6; text-decoration: none">driver <b>29</b></a></sc-if>
+<a href="#" style="display: flex; align-items: center; gap: 7px; color: #f7768e; text-decoration: none"><span aria-hidden="true" style="width: 8px; height: 8px; background: repeating-conic-gradient(#f7768e 0 25%, #5a2c3a 0 50%) 0 0 / 4px 4px"></span>machine <b>4 down</b></a>
+</span>
+</div>
+</sc-if>
+</header>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"current":{"editor":"enum","options":["floor","inbox","tickets","report","machine"],"default":"floor"},"pulse":{"editor":"boolean","default":true},"compact":{"editor":"boolean","default":false},"$preview":{"width":1440,"height":108}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var cur = String(this.props.current || 'floor');
+    var pulse = !(this.props.pulse === false || this.props.pulse === 'false');
+    var compact = this.props.compact === true || this.props.compact === 'true';
+    var bg = {}, ln = {};
+    ['inbox', 'floor', 'tickets', 'report', 'machine', 'settings'].forEach(function (k) {
+      bg[k] = k === cur ? '#24283b' : 'transparent';
+      ln[k] = k === cur ? '#9ece6a' : 'transparent';
+    });
+    return { bg: bg, ln: ln, full: !compact, liveGap: compact ? 'auto' : '0', pad: compact ? '12px' : '24px', showPulse: pulse };
+  }
+}
+</script>
+</body>
+</html>

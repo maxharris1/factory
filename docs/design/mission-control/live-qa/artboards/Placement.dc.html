@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Where it plugs in, and what it replaces</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;min-height:36px;box-sizing:border-box;padding:7px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.row{display:flex;gap:14px;padding:7px 0}
+.t{flex:0 0 40px;padding-top:3px;font:400 11px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8;text-align:right}
+.say{margin:0;max-width:74ch;font-size:15px;line-height:1.6;color:#c0caf5}
+.stp{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-top:10px;padding:12px 0 4px;border-top:1px solid #2a2e42;font:600 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5;scroll-margin-top:12px}
+.grp{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;width:100%;box-sizing:border-box;min-height:36px;padding:7px 10px;border:0;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.07);color:#a9b1d6;font:500 12px/1.5 'JetBrains Mono',ui-monospace,monospace;text-align:left;cursor:pointer}
+.grp:hover{box-shadow:0 0 0 1px #414868}
+.tl{display:flex;align-items:baseline;gap:10px;padding:4px 10px;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.kv b{font-weight:500;color:#c0caf5}
+.pl{display:flex;gap:9px;align-items:baseline;padding:5px 6px;font-size:13px;line-height:1.4;color:#a9b1d6}
+.tile{min-width:0;padding:8px 10px;background:#1a1b26}
+.big{display:block;font:600 20px/1.2 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.shot{position:relative;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;padding:10px;background:#0e0e14;box-shadow:0 0 0 1px #414868;overflow:hidden}
+.wf{display:block;background:#24283b}
+.cap{margin:6px 0 0;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.qt{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:13px;line-height:1.45}
+.qt th,.qt td{padding:8px 10px;border-top:1px solid #24283b;text-align:left;vertical-align:top}
+.qt thead th{border-top:0;font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.scr::-webkit-scrollbar{width:6px;height:6px}
+.scr::-webkit-scrollbar-track{background:transparent}
+.scr::-webkit-scrollbar-thumb{background:#414868}
+.scr::-webkit-scrollbar-thumb:hover{background:#5a6184}
+.scr::-webkit-scrollbar-button{display:none}
+@supports not selector(::-webkit-scrollbar){.scr{scrollbar-width:thin;scrollbar-color:#414868 transparent}}
+.nosb{scrollbar-width:none}
+.nosb::-webkit-scrollbar{display:none}
+</style>
+</helmet>
+<div style="box-sizing: border-box; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+
+<header style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px">
+<h1 class="m" style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em">One page per ticket, reached from everywhere</h1>
+<p style="margin: 0; flex: 1 1 520px; color: #a9b1d6">The Ticket page is reworked in place. The session drawer goes away, and everything that opened it now opens the ticket on that run.</p>
+</header>
+
+<div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px">
+
+<section class="pan" style="flex: 1 1 560px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true"></span>Floor</span></h2>
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px">
+<a href="Main.dc.html" style="display: block; min-width: 0; background: #24283b; color: #c0caf5">
+<span aria-hidden="true" style="display: block; height: 16px"><dc-import name="PixelStrip" effect="patch" tint="#e0af68" strip-height="16" seed="5" hint-size="100%,16px"></dc-import></span>
+<span class="m" style="display: flex; flex-direction: column; gap: 4px; padding: 8px 10px 10px; font-size: 12px">
+<span style="display: flex; align-items: center; gap: 8px"><span class="chip" style="color: #e0af68; border-color: rgba(224,175,104,.4); background: rgba(224,175,104,.09)">claude</span><b style="font-size: 13px">factory#2045</b><span style="margin-left: auto; color: #8b93b8">T+ <b style="color: #c0caf5">8m 12s</b></span></span>
+<span style="font-size: 14px; font-weight: 600">Patching…</span>
+<span>Running tests (48 passed, 1 failed)</span>
+<span style="display: flex; align-items: center; gap: 8px; color: #a9b1d6"><span aria-hidden="true" style="flex: 0 0 70px; display: flex; gap: 2px; height: 5px"><span style="flex: 1; background: #9ece6a"></span><span style="flex: 1; background: #9ece6a"></span><span style="flex: 1; background: #7dcfff"></span><span style="flex: 1; background: #414868"></span><span style="flex: 1; background: #414868"></span></span>step 3 of 5</span>
+<span style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: #8b93b8">fix 2/3 · box<span class="chip" style="color: #ff9e64; border-color: rgba(255,158,100,.4); background: rgba(255,158,100,.09)">tests failing</span></span>
+</span>
+</a>
+<a href="QaLane.dc.html" style="display: block; min-width: 0; background: #24283b; color: #c0caf5">
+<span aria-hidden="true" style="display: block; height: 16px"><dc-import name="PixelStrip" effect="scan" tint="#a9b1d6" strip-height="16" seed="4" hint-size="100%,16px"></dc-import></span>
+<span class="m" style="display: flex; flex-direction: column; gap: 4px; padding: 8px 10px 10px; font-size: 12px">
+<span style="display: flex; align-items: center; gap: 8px"><span class="chip" style="color: #a9b1d6; border-color: rgba(169,177,214,.4); background: rgba(169,177,214,.09)">qa</span><b style="font-size: 13px">cleffy#412</b><span style="margin-left: auto; color: #8b93b8">T+ <b style="color: #c0caf5">6m 44s</b></span></span>
+<span style="font-size: 14px; font-weight: 600">Scrutinizing…</span>
+<span>qa-2 of 4 · lane 1</span>
+<span style="color: #8b93b8">claude-cloud · this change</span>
+</span>
+</a>
+</div>
+<p class="cap">The tile keeps everything it has and gains a plan bar. The whole tile opens the ticket on its live run; the Live button is gone. A QA lane is a tile of the same shape and opens the ticket on that lane. A lane with no telemetry shows its scenario count, runner and time only.</p>
+</section>
+
+<section class="pan" style="flex: 1 1 560px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #ff9e64"></span>Inbox</span></h2>
+<div style="padding: 12px 14px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(255,158,100,.45)">
+<div class="m" style="display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: #8b93b8"><b style="color: #c0caf5">cleffy#412</b><span>visual QA review · head 3c9e1f2</span></div>
+<p style="margin: 6px 0 0; font-size: 16px; line-height: 1.4">QA failed 1 of 4 scenarios and needs your eyes on 1.</p>
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 10px">
+<div class="shot" style="padding: 6px; box-shadow: 0 0 0 1px #f7768e"><span class="wf" style="height: 50px; background: #1a1b26"></span><span class="m" style="font-size: 11px; color: #a9b1d6">qa-2 <span style="color: #f7768e">failed</span></span></div>
+<div class="shot" style="padding: 6px; box-shadow: 0 0 0 1px #ff9e64"><span class="wf" style="height: 50px; background: repeating-linear-gradient(#1a1b26 0 8px, #414868 8px 9px)"></span><span class="m" style="font-size: 11px; color: #a9b1d6">qa-4 <span style="color: #ff9e64">needs you</span></span></div>
+</div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px"><button type="button" class="btn" style="border-color: #9ece6a; color: #9ece6a">Merge OK</button><button type="button" class="btn">Request changes…</button><a href="QaRun.dc.html" class="m" style="margin-left: auto; font-size: 12px; color: #7dcfff">open the QA run</a></div>
+</div>
+<p class="cap">A QA card leads with the scenarios that did not pass and their screenshots, from tickets.json alone. Wording comes only on the QA run page. Every card&#39;s &ldquo;inspect last run&rdquo; opens the ticket on the run that asked, at its last message.</p>
+</section>
+
+<section class="pan" style="flex: 1 1 560px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #a9b1d6"></span>One page, four views</span></h2>
+<table class="qt">
+<thead><tr><th scope="col" style="width: 34%">You arrive from</th><th scope="col" style="width: 66%">The page opens on</th></tr></thead>
+<tbody>
+<tr><td style="color: #a9b1d6">A Floor tile, a running row</td><td>The live run, following</td></tr>
+<tr><td style="color: #a9b1d6">Tickets board or table</td><td>The live run if one is running, else the newest run</td></tr>
+<tr><td style="color: #a9b1d6">An Inbox card</td><td>The run that asked, at its last message</td></tr>
+<tr><td style="color: #a9b1d6">A QA card or QA tile</td><td>That QA run, or that lane</td></tr>
+<tr><td style="color: #a9b1d6">A link someone sent</td><td>Exactly the run, QA run or lane in the address</td></tr>
+</tbody>
+</table>
+<p class="cap">The band stays; only the area under it changes. The address carries the ticket and the selected run, QA run or lane, so the back button and shared links work.</p>
+</section>
+
+<section class="pan" style="flex: 1 1 560px">
+<h2 class="h2"><span><span class="sq" aria-hidden="true" style="background: #a9b1d6"></span>What replaces what</span></h2>
+<table class="qt">
+<thead><tr><th scope="col" style="width: 46%">Today</th><th scope="col" style="width: 54%">After</th></tr></thead>
+<tbody>
+<tr><td style="color: #a9b1d6">Ticket page: journey, story, checks, state chart as panels</td><td>Ticket band, with those as sections that open from it</td></tr>
+<tr><td style="color: #a9b1d6">Story rows and Replay buttons</td><td>The band&#39;s strip of runs</td></tr>
+<tr><td style="color: #a9b1d6">Live run side panel</td><td>The run view under the band</td></tr>
+<tr><td style="color: #a9b1d6">Session drawer and its four openers</td><td>Removed; each opener links to the ticket on that run</td></tr>
+<tr><td style="color: #a9b1d6">Unstyled /qa/runs page and the drawer&#39;s evidence grid</td><td>QA run view under the band</td></tr>
+<tr><td style="color: #a9b1d6">One-line QA row on the Floor</td><td>QA lane tiles</td></tr>
+</tbody>
+</table>
+</section>
+
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

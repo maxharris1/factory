@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Run page: parts and states</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sub{font-weight:400;font-size:12px;color:#8b93b8}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.chip{display:inline-block;padding:0 6px;border:1px solid;font:500 11px/1.6 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.02em;white-space:nowrap}
+.btn{display:inline-block;min-height:36px;box-sizing:border-box;padding:7px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.row{display:flex;gap:14px;padding:7px 0}
+.t{flex:0 0 40px;padding-top:3px;font:400 11px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8;text-align:right}
+.say{margin:0;max-width:74ch;font-size:15px;line-height:1.6;color:#c0caf5}
+.stp{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-top:10px;padding:12px 0 4px;border-top:1px solid #2a2e42;font:600 12px/1.4 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5;scroll-margin-top:12px}
+.grp{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;width:100%;box-sizing:border-box;min-height:36px;padding:7px 10px;border:0;background:#1a1b26;box-shadow:0 0 0 1px rgba(255,255,255,.07);color:#a9b1d6;font:500 12px/1.5 'JetBrains Mono',ui-monospace,monospace;text-align:left;cursor:pointer}
+.grp:hover{box-shadow:0 0 0 1px #414868}
+.tl{display:flex;align-items:baseline;gap:10px;padding:4px 10px;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#a9b1d6}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-top:1px solid #24283b;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.kv b{font-weight:500;color:#c0caf5}
+.pl{display:flex;gap:9px;align-items:baseline;padding:5px 6px;font-size:13px;line-height:1.4;color:#a9b1d6}
+.tile{min-width:0;padding:8px 10px;background:#1a1b26}
+.big{display:block;font:600 20px/1.2 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+.shot{position:relative;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;padding:10px;background:#0e0e14;box-shadow:0 0 0 1px #414868;overflow:hidden}
+.wf{display:block;background:#24283b}
+.cap{margin:6px 0 0;font:400 12px/1.5 'JetBrains Mono',ui-monospace,monospace;color:#8b93b8}
+.qt{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:13px;line-height:1.45}
+.qt th,.qt td{padding:8px 10px;border-top:1px solid #24283b;text-align:left;vertical-align:top}
+.qt thead th{border-top:0;font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.scr::-webkit-scrollbar{width:6px;height:6px}
+.scr::-webkit-scrollbar-track{background:transparent}
+.scr::-webkit-scrollbar-thumb{background:#414868}
+.scr::-webkit-scrollbar-thumb:hover{background:#5a6184}
+.scr::-webkit-scrollbar-button{display:none}
+@supports not selector(::-webkit-scrollbar){.scr{scrollbar-width:thin;scrollbar-color:#414868 transparent}}
+</style>
+</helmet>
+<div style="box-sizing: border-box; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5; padding: 24px; display: flex; flex-direction: column; gap: 16px">
+
+<header style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px">
+<h1 class="m" style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em">Run page: every other state</h1>
+<p style="margin: 0; flex: 1 1 520px; color: #a9b1d6">States the two run boards do not show. Each caption names the event or field behind it.</p>
+</header>
+
+<div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start">
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true"></span>Your message in the thread</span></h2>
+<div style="padding: 10px 14px; background: #24283b; box-shadow: 0 0 0 1px #414868; outline: 1px dashed #8b93b8; outline-offset: -4px"><p class="m" style="display: flex; gap: 10px; margin: 0; font-size: 12px; color: #8b93b8"><b style="color: #c0caf5">you</b><span style="color: #ff9e64">queued</span></p><p style="margin: 6px 0 0">Keep the public signature as it is.</p></div>
+<p class="cap" style="margin: 0">Drawn on the 202, before the runner has it.</p>
+<div style="padding: 10px 14px; background: #24283b; box-shadow: 0 0 0 1px #414868"><p class="m" style="display: flex; gap: 10px; margin: 0; font-size: 12px; color: #8b93b8"><b style="color: #c0caf5">maxharris1</b><span style="color: #9ece6a">delivered</span><span>pinned to PR</span></p><p style="margin: 6px 0 0">Keep the public signature as it is.</p></div>
+<p class="cap" style="margin: 0">steer event, status applied. The name is the event&#39;s actor, so the driver&#39;s nudges read the same.</p>
+<div style="padding: 10px 14px; background: #24283b; box-shadow: 0 0 0 1px rgba(247,118,142,.6)"><p class="m" style="display: flex; gap: 10px; margin: 0; font-size: 12px; color: #8b93b8"><b style="color: #c0caf5">maxharris1</b><span style="color: #f7768e">not delivered</span></p><p style="margin: 6px 0 0">Keep the public signature as it is.</p><p class="m" style="margin: 6px 0 0; font-size: 12px; color: #a9b1d6">Cursor had not started its session yet. Your text is back in the box.</p></div>
+<p class="cap" style="margin: 0">status rejected or failed. One look for both; the line under it says why.</p>
+<div class="m" style="display: flex; align-items: center; gap: 10px; font-size: 12px; color: #ff9e64"><span aria-hidden="true" style="flex: 1; height: 1px; background: #414868"></span>maxharris1 paused the run<span aria-hidden="true" style="flex: 1; height: 1px; background: #414868"></span></div>
+<div class="m" style="display: flex; align-items: center; gap: 10px; font-size: 12px; color: #f7768e"><span aria-hidden="true" style="flex: 1; height: 1px; background: #414868"></span>driver stopped the run<span aria-hidden="true" style="flex: 1; height: 1px; background: #414868"></span></div>
+<p class="cap" style="margin: 0">Pause, resume and stop are one-line markers.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true"></span>In the thread</span></h2>
+<div class="m" style="display: flex; justify-content: space-between; font-size: 12px; color: #8b93b8"><span>thought for 9s</span><span>show</span></div>
+<p class="cap" style="margin: 0">Thinking event, folded. Opens to the scrubbed text.</p>
+<div style="background: #1a1b26; box-shadow: 0 0 0 1px rgba(255,255,255,.07)">
+<div class="m" style="display: flex; gap: 14px; padding: 7px 10px; font-size: 12px; color: #a9b1d6"><b style="color: #c0caf5">3 actions</b><span>Read 1 · Edit 1 · command 1</span><span style="margin-left: auto">41s</span><span style="color: #8b93b8">hide</span></div>
+<div class="tl"><span style="flex: 0 0 74px; color: #c0caf5">Read</span><span style="flex: 1; min-width: 0">lib/qa_runners/pool.py</span><span style="color: #8b93b8">ok</span><span style="flex: 0 0 48px; text-align: right">2s</span></div>
+<div class="tl"><span style="flex: 0 0 74px; color: #c0caf5">Edit</span><span style="flex: 1; min-width: 0">lib/qa_runners/pool.py</span><span style="color: #8b93b8">ok</span><span style="flex: 0 0 48px; text-align: right">18s</span></div>
+<div class="tl"><span style="flex: 0 0 74px; color: #c0caf5">command</span><span style="flex: 1; min-width: 0">Running tests · 49 passed</span><span style="color: #8b93b8">ok</span><span style="flex: 0 0 48px; text-align: right">21s</span></div>
+</div>
+<p class="cap" style="margin: 0">A burst, open. Rows pair by call_id. detail is a repo path, a command&#39;s name, or a test count; never arguments. A row opens to its output_preview.</p>
+<div class="m" style="display: flex; align-items: center; gap: 10px; font-size: 12px; color: #8b93b8"><span aria-hidden="true" style="flex: 1; height: 1px; background: repeating-linear-gradient(90deg, #414868 0 4px, transparent 4px 8px)"></span>quiet for 1m 10s<span aria-hidden="true" style="flex: 1; height: 1px; background: repeating-linear-gradient(90deg, #414868 0 4px, transparent 4px 8px)"></span></div>
+<p class="cap" style="margin: 0">A gap of a minute or more between events is drawn.</p>
+<div style="display: flex; align-items: center; gap: 10px"><span class="shot" style="flex: 0 0 84px; padding: 4px"><span class="wf" style="height: 40px; background: repeating-linear-gradient(#1a1b26 0 8px, #414868 8px 9px)"></span></span><span class="m" style="font-size: 12px; color: #a9b1d6"><span style="color: #9ece6a">page load</span> · localhost:3000/settings</span></div>
+<p class="cap" style="margin: 0">browser events marked key_moment only: page loads, clicks, errors.</p>
+<div class="m" style="font-size: 12px; color: #8b93b8">… message cut at 4 KB by the recorder</div>
+<div class="m" style="display: flex; gap: 10px; font-size: 12px; color: #8b93b8"><span style="text-decoration: line-through">Add a retry around the claim</span><span>dropped from its plan</span></div>
+<div style="display: flex; justify-content: center"><button type="button" class="btn" style="border-color: #7dcfff; color: #7dcfff">12 new · jump to live</button></div>
+<p class="cap" style="margin: 0">Scroll up and the thread stops following. The pill counts what arrived since.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true"></span>Run header and controls</span></h2>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 12px; background: #1a1b26"><span style="flex: 999 1 160px; font-size: 18px; font-weight: 500">Paused <span class="m" style="font-size: 12px; font-weight: 400; color: #ff9e64">2m 10s · budget frozen</span></span><button type="button" class="btn" style="border-color: #9ece6a; color: #9ece6a">Resume</button><button type="button" class="btn" style="border-color: #f7768e; color: #f7768e">Stop</button></div>
+<p class="cap" style="margin: 0">attention.paused. Sending a message also resumes.</p>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 12px; background: #1a1b26; box-shadow: inset 0 0 0 1px #f7768e"><span style="flex: 999 1 160px">Stop this run? The ticket lands in your Inbox.</span><button type="button" class="btn" style="border-color: #f7768e; color: #f7768e">Confirm stop</button><button type="button" class="btn">Cancel</button></div>
+<p class="cap" style="margin: 0">Stop asks once, where the buttons were.</p>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 12px; background: #1a1b26; font-size: 18px; font-weight: 500"><span aria-hidden="true" style="width: 10px; height: 10px; background: #ff9e64"></span>No event for 2m 14s<span class="chip" style="color: #ff9e64; border-color: rgba(255,158,100,.4); background: rgba(255,158,100,.09)">stuck</span></div>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 12px; background: #1a1b26; font-size: 18px; font-weight: 500"><span aria-hidden="true" style="width: 10px; height: 10px; background: #f7768e"></span>Running command<span class="chip" style="color: #f7768e; border-color: rgba(247,118,142,.5); background: rgba(247,118,142,.09)">looping</span></div>
+<p class="cap" style="margin: 0">attention.stuck and attention.looping. The flag sits beside what the job reports; it never replaces it.</p>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 12px; background: #13141c; box-shadow: 0 0 0 1px #414868"><span style="flex: 999 1 200px; color: #a9b1d6">This agent takes no nudges. Stop still works.</span><button type="button" class="btn" style="border-color: #f7768e; color: #f7768e">Stop this job</button></div>
+<p class="cap" style="margin: 0">The composer when steerable is not true. The line comes from steer_reason; the six wordings are on the QA states sheet.</p>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 12px; background: #13141c; box-shadow: 0 0 0 1px #414868"><span style="flex: 999 1 200px; color: #a9b1d6">Sign in with GitHub to watch this run.</span><button type="button" class="btn" style="border-color: #9ece6a; color: #9ece6a">Sign in</button></div>
+<p class="cap" style="margin: 0">Signed out: the band and run header show, the thread does not.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true" style="background: #ff9e64"></span>A run that ends by asking you</span></h2>
+<div style="padding: 12px 14px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(255,158,100,.45)">
+<p style="margin: 0; font-size: 16px; line-height: 1.4">Should a lane wait for a free account, or fail right away when every account is at its cap?</p>
+<div style="display: flex; flex-direction: column; gap: 6px; margin-top: 10px">
+<label style="display: flex; gap: 8px; align-items: baseline; padding: 7px 10px; background: #24283b; box-shadow: inset 0 0 0 1px #9ece6a"><input type="radio" name="ans" checked><span>Wait up to 5 minutes, then fail <span class="m" style="font-size: 11px; color: #8b93b8">its default</span></span></label>
+<label style="display: flex; gap: 8px; align-items: baseline; padding: 7px 10px; background: #24283b"><input type="radio" name="ans"><span>Fail right away</span></label>
+</div>
+<input type="text" aria-label="Answer in your own words" placeholder="Or in your own words" style="width: 100%; min-height: 36px; box-sizing: border-box; margin-top: 8px; padding: 7px 10px; border: 1px solid #414868; background: #13141c; color: #c0caf5; font: 14px/1.4 'Geist', system-ui, sans-serif">
+<div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px"><button type="button" class="btn" style="border-color: #9ece6a; color: #9ece6a">Answer</button><button type="button" class="btn">Hand off</button><button type="button" class="btn">Close</button></div>
+</div>
+<p class="cap" style="margin: 0">The Inbox&#39;s card at the foot of the thread, in place of the composer. Same call to /api/act. The next run appears in the band&#39;s strip 1 to 4 minutes later.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true" style="background: #f7768e"></span>A run that ends badly</span></h2>
+<div style="padding: 12px 14px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(247,118,142,.45)"><p style="margin: 0; font-size: 16px">Timed out at 30 minutes, on step 4 of 5.</p><div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px"><button type="button" class="btn" style="border-color: #9ece6a; color: #9ece6a">Requeue</button><button type="button" class="btn">Hand off</button><button type="button" class="btn">Close</button></div></div>
+<div style="padding: 12px 14px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(255,158,100,.45)"><p style="margin: 0; font-size: 16px">Finding f-1 came back a second time, so the factory stopped for you.</p><div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px"><button type="button" class="btn" style="border-color: #9ece6a; color: #9ece6a">Another round</button><button type="button" class="btn">Overrule the finding</button><button type="button" class="btn">Split</button></div></div>
+<p class="cap" style="margin: 0">exit_reason, then the ticket&#39;s wait and actions. Each ending carries the buttons the Inbox offers for it.</p>
+</section>
+
+<section class="pan" style="display: flex; flex-direction: column; gap: 10px">
+<h2 class="h2" style="margin: 0"><span><span class="sq" aria-hidden="true" style="background: #414868"></span>When there is no thread</span></h2>
+<div class="m" style="padding: 10px 12px; background: #1a1b26; font-size: 12px; color: #a9b1d6">No transcript was recorded for this run.</div>
+<p class="cap" style="margin: 0">has_stream false on a job. The run header and rail still show.</p>
+<div class="m" style="padding: 10px 12px; background: #1a1b26; font-size: 12px; color: #a9b1d6">This run&#39;s transcript was kept for 14 days and is gone.</div>
+<p class="cap" style="margin: 0">Stream answers 404 on a job that had one.</p>
+<div class="m" style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; background: #1a1b26; font-size: 12px; color: #a9b1d6"><span style="flex: 1 1 160px">The verdict is on the Linear issue.</span><a href="#" class="btn" style="border-color: #7dcfff; color: #7dcfff">Open in Linear ↗</a></div>
+<p class="cap" style="margin: 0">An ended run whose verdict is not a GitHub comment: the page links to it and shows no findings.</p>
+<div class="m" style="display: flex; align-items: center; gap: 10px; padding: 7px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(255,158,100,.5); font-size: 12px; color: #ff9e64">Stream dropped. Reconnecting from event 141…</div>
+<p class="cap" style="margin: 0">In place of the &ldquo;following live&rdquo; row until the stream resumes.</p>
+</section>
+
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1190}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>

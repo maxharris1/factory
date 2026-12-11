@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ticket band: the ticket at a glance, above any run</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<section aria-label="Ticket" style="box-sizing: border-box; background: #1f2230; border-bottom: 1px solid #2a2e42; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<div style="box-sizing: border-box; max-width: 1320px; margin: 0 auto; padding: 12px 24px 12px; display: flex; flex-direction: column; gap: 8px">
+
+<div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px">
+<a href="#" style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 16px; font-weight: 600; color: #c0caf5; text-decoration: none">{{ id }}</a>
+<span style="font-size: 16px">{{ title }}</span>
+<span style="margin-left: auto; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px">
+<a href="#" style="color: #7dcfff; text-decoration: none">issue ↗</a>
+<a href="#" style="color: #7dcfff; text-decoration: none">{{ pr }} ↗</a>
+</span>
+</div>
+
+<nav aria-label="Runs on this ticket" style="display: flex; flex-wrap: wrap; align-items: stretch; gap: 2px; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; font-variant-numeric: tabular-nums">
+<sc-for list="{{ steps }}" as="s" hint-placeholder-count="4"><a href="{{ s.href }}" style="display: flex; align-items: center; gap: 7px; padding: 6px 12px; background: {{ s.bg }}; box-shadow: inset 0 -2px 0 {{ s.line }}; color: {{ s.ink }}; font-weight: {{ s.weight }}; text-decoration: none"><sc-if value="{{ s.live }}" hint-placeholder-val="{{ false }}"><span aria-hidden="true" style="width: 6px; height: 6px; background: #9ece6a"></span></sc-if>{{ s.label }}<span style="display: {{ s.whoShow }}; color: {{ s.tint }}">{{ s.who }}</span><span style="color: {{ s.endInk }}">{{ s.end }}</span></a></sc-for>
+<span style="align-self: center; padding: 0 4px 0 12px; color: #8b93b8">then</span>
+<sc-for list="{{ ahead }}" as="a" hint-placeholder-count="2"><span style="padding: 6px 10px; color: #8b93b8; box-shadow: inset 0 0 0 1px #2a2e42">{{ a.label }}</span></sc-for>
+</nav>
+
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; color: #8b93b8; font-variant-numeric: tabular-nums">
+<b style="color: {{ stateInk }}">{{ state }}</b>
+<sc-for list="{{ tabs }}" as="t" hint-placeholder-count="3"><button type="button" onClick="{{ t.pick }}" aria-expanded="{{ t.on }}" style="min-height: 24px; padding: 0; border: 0; background: transparent; box-shadow: inset 0 -1px 0 {{ t.line }}; color: {{ t.ink }}; font: inherit; cursor: pointer">{{ t.label }} <span style="color: {{ t.factInk }}">{{ t.fact }}</span></button></sc-for>
+<span style="margin-left: auto">QA <b style="color: {{ qaInk }}">{{ qa }}</b></span>
+<span>cost so far <b style="color: #c0caf5">{{ cost }}</b></span>
+</div>
+
+<sc-if value="{{ showJourney }}" hint-placeholder-val="{{ false }}">
+<div style="padding: 12px 0 4px; border-top: 1px solid #2a2e42">
+<div aria-hidden="true" style="display: flex; gap: 2px; height: 10px"><sc-for list="{{ journey }}" as="j" hint-placeholder-count="5"><span style="flex: {{ j.w }} 1 0; background: {{ j.c }}"></span></sc-for></div>
+<div style="display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 8px; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; color: #a9b1d6"><sc-for list="{{ journey }}" as="j" hint-placeholder-count="5"><span><span aria-hidden="true" style="display: inline-block; width: 7px; height: 7px; margin-right: 6px; background: {{ j.c }}"></span>{{ j.label }} <b style="color: #c0caf5">{{ j.len }}</b></span></sc-for></div>
+<p style="margin: 8px 0 0; font-size: 13px; color: #a9b1d6">{{ journeyNote }}</p>
+</div>
+</sc-if>
+
+<sc-if value="{{ showChecks }}" hint-placeholder-val="{{ false }}">
+<div style="padding: 8px 0 4px; border-top: 1px solid #2a2e42; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 32px; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px">
+<sc-for list="{{ checks }}" as="c" hint-placeholder-count="6"><div style="display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; border-bottom: 1px solid #24283b; color: #a9b1d6"><span>{{ c.name }}</span><span style="color: {{ c.ink }}">{{ c.result }}</span></div></sc-for>
+</div>
+</sc-if>
+
+<sc-if value="{{ showNext }}" hint-placeholder-val="{{ false }}">
+<div style="padding: 8px 0 4px; border-top: 1px solid #2a2e42; display: flex; flex-direction: column; font-size: 13px">
+<sc-for list="{{ next }}" as="n" hint-placeholder-count="3"><div style="display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 5px 0; border-bottom: 1px solid #24283b"><span style="flex: 0 0 260px; color: #a9b1d6">{{ n.when }}</span><span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; color: #c0caf5">{{ n.then }}</span></div></sc-for>
+</div>
+</sc-if>
+
+</div>
+</section>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"ticket":{"editor":"enum","options":["factory","cleffy"],"default":"factory"},"current":{"editor":"text","default":"fix 2"},"section":{"editor":"enum","options":["none","journey","checks","next"],"default":"none"},"$preview":{"width":1440,"height":116}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var self = this;
+    var tints = { claude: '#e0af68', codex: '#7aa2f7' };
+    var work = '#7dcfff', wait = '#414868', ok = '#9ece6a', bad = '#f7768e', dim = '#8b93b8';
+    var all = {
+      factory: {
+        id: 'factory#2045', title: 'Pool claude-cloud QA lanes across mapped accounts', pr: 'PR #2129',
+        state: 'Fixing, round 2 of 3', stateInk: '#7dcfff',
+        qa: 'not run yet', qaInk: dim, cost: '$3.10',
+        steps: [['clarify', 'codex', '2m', 'RunEnded.dc.html'], ['build', 'claude', '41m', 'RunEnded.dc.html'], ['review 1', 'codex', 'changes asked', 'RunEnded.dc.html'], ['fix 2', 'claude', 'live', 'Main.dc.html']],
+        ahead: ['review 2', 'qa', 'ship'],
+        facts: { journey: '1h 09m', checks: '1 failed', next: '2 steps to ship' }, checksBad: true,
+        journey: [['clarify', 2, work], ['build', 41, work], ['waiting on CI', 6, wait], ['review 1', 11, work], ['waiting for a slot', 1, wait], ['fix 2, so far', 8, work]],
+        journeyNote: '1h 09m since intake: 1h 02m working, 7m waiting. 4 runs, no retries.',
+        checks: [['unit (py3.12)', 'failed · 2m 10s', bad], ['unit (py3.11)', 'passed · 2m 04s', ok], ['lint', 'passed · 41s', ok], ['types', 'passed · 1m 12s', ok], ['dashboard fixtures', 'passed · 58s', ok], ['14 more', 'passed', ok]],
+        next: [['If this fix passes review 2', 'qa → ship'], ['If review 2 asks for changes', 'fix 3 of 3, the last round'], ['If round 3 still fails review', 'stops and waits on you']]
+      },
+      cleffy: {
+        id: 'cleffy#412', title: 'Keep the page-turn buttons in view on small screens', pr: 'PR #418',
+        state: 'Waiting on you: visual QA review', stateInk: '#ff9e64',
+        qa: 'failed 1 of 4', qaInk: bad, cost: '$5.85',
+        steps: [['build', 'claude', '52m', '#'], ['review 1', 'codex', 'approved', '#'], ['qa 1', '', 'passed', '#'], ['fix 2', 'claude', '14m', '#'], ['qa 2', '', 'failed', 'QaRun.dc.html']],
+        ahead: ['your review', 'ship'],
+        facts: { journey: '2h 40m', checks: '22 passed', next: 'your call' }, checksBad: false,
+        journey: [['build', 52, work], ['review 1', 9, work], ['qa 1', 16, work], ['fix 2', 14, work], ['qa 2', 14, work], ['waiting on you', 55, '#ff9e64']],
+        journeyNote: '2h 40m since intake: 1h 45m working, 55m waiting on you. 5 runs, no retries.',
+        checks: [['unit', 'passed · 3m 02s', ok], ['e2e smoke', 'passed · 4m 40s', ok], ['lint', 'passed · 38s', ok], ['types', 'passed · 1m 05s', ok], ['build', 'passed · 2m 11s', ok], ['17 more', 'passed', ok]],
+        next: [['If you press Merge OK', 'ship'], ['If you request changes', 'fix 3 of 3, then qa again'], ['If you re-run QA', 'qa 3 on the same head']]
+      }
+    };
+    var t = all[this.props.ticket] || all.factory;
+    var cur = String(this.props.current ?? 'fix 2');
+    var st = this.state || {};
+    var open = st.open !== undefined ? st.open : String(this.props.section ?? 'none');
+    var steps = t.steps.map(function (s) {
+      var on = s[0] === cur, flag = s[2] === 'failed' || s[2] === 'changes asked';
+      return {
+        label: s[0], who: s[1], whoShow: s[1] ? 'inline' : 'none', end: '· ' + s[2], href: s[3], live: s[2] === 'live',
+        tint: tints[s[1]] || '#a9b1d6', endInk: flag ? '#ff9e64' : on ? '#c0caf5' : '#a9b1d6',
+        bg: on ? '#24283b' : '#1a1b26', line: on ? '#7dcfff' : 'transparent', ink: on ? '#c0caf5' : '#a9b1d6', weight: on ? 600 : 400
+      };
+    });
+    var tabs = [['journey', 'journey'], ['checks', 'CI'], ['next', 'what can happen next']].map(function (x) {
+      var on = open === x[0];
+      return {
+        label: x[1], fact: t.facts[x[0]], on: on,
+        ink: on ? '#c0caf5' : '#a9b1d6', line: on ? '#7dcfff' : '#414868',
+        factInk: x[0] === 'checks' && t.checksBad ? bad : '#c0caf5',
+        pick: function () { self.setState({ open: on ? 'none' : x[0] }); }
+      };
+    });
+    return {
+      id: t.id, title: t.title, pr: t.pr, state: t.state, stateInk: t.stateInk,
+      qa: t.qa, qaInk: t.qaInk, cost: t.cost, tabs: tabs,
+      steps: steps, ahead: t.ahead.map(function (a) { return { label: a }; }),
+      showJourney: open === 'journey', showChecks: open === 'checks', showNext: open === 'next',
+      journey: t.journey.map(function (j) { return { label: j[0], w: j[1], len: j[1] + 'm', c: j[2] }; }),
+      journeyNote: t.journeyNote,
+      checks: t.checks.map(function (c) { return { name: c[0], result: c[1], ink: c[2] }; }),
+      next: t.next.map(function (n) { return { when: n[0], then: n[1] }; })
+    };
+  }
+}
+</script>
+</body>
+</html>
