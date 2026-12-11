@@ -617,6 +617,41 @@ def test_regression_lane_brief_names_the_base_commit(tmp_path: Path) -> None:
     assert [row[1] for row in lab.lanes()] == ["head", "head", "regression"]
 
 
+def _brief_section(brief: str, heading: str) -> str:
+    return brief.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_lane_brief_carries_scenario_markers_and_keeps_the_result_shape(tmp_path: Path, runner: str) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+    lab.enqueue(ids=2, runner=runner)
+    lab.tick(4)
+
+    [lane] = lab.launched()
+    evidence = _brief_section(lane.brief, "Evidence")
+    for phrase in (
+        "When `QA_BROWSER_CAPTURE_DIR` is set", "`$QA_BROWSER_CAPTURE_DIR/<n>.scenario.json`",
+        '`{"id": "<scenario id>", "phase": "start"}`', '`"end"`',
+        f"under {SCENARIO_MARKER_CAP} bytes", "When the variable is unset, write no marker",
+    ):
+        assert phrase in evidence
+    assert all(telemetry.SCENARIO_ID.fullmatch(scenario_id) for scenario_id in brief_ids(lane.brief))
+
+    result = _brief_section(lane.brief, "Result file")
+    assert "scenario.json" not in result and "QA_BROWSER_CAPTURE_DIR" not in result
+    skeleton = json.loads(result.split("```\n", 1)[1].split("\n```", 1)[0])
+    assert list(skeleton) == [
+        "run_id", "lane", "kind", "commit", "base_commit", "method", "status", "boot_seconds", "doctor",
+        "cpus", "memory", "scenarios",
+    ]
+    assert [list(scenario) for scenario in skeleton["scenarios"]] == [
+        ["id", "criterion", "result", "cause", "repeats", "artifacts", "observed", "findings"],
+    ] * 2
+    assert {artifact["path"].split("/", 1)[1] for scenario in skeleton["scenarios"]
+            for artifact in scenario["artifacts"]} == {"after-screenshot.png", "pass-test-output.txt"}
+    assert lab.header()["result"] == "PASS"
+
+
 def test_qa_and_s_ids_round_trip() -> None:
     assert s_id("qa-12") == "s-12"
     assert qa_id(s_id("qa-12")) == "qa-12"

@@ -126,6 +126,8 @@ A scenario that needs a real email, a payment, an SMS, an outside sign-in or a p
 ## Evidence
 Save every artifact under `/tmp/swarm-42/worker-2/<flow-id>/`, where the flow id is the scenario id, for example `/tmp/swarm-42/worker-2/s-1/`. Name each file as the scenario's `save` list does. Each scenario saves `after-screenshot.png`, a screenshot of the page after its last step, and `pass-test-output.txt`, the text of what its pass test observed. Wait for the page to settle, with the network idle and no animation running, before a screenshot. Record a video of each scenario that has more than one step. Save a browser trace of each scenario that fails. Never delete evidence during cleanup.
 
+When `QA_BROWSER_CAPTURE_DIR` is set, mark each scenario's start and end there for the replay. Just before a scenario's first step, write `$QA_BROWSER_CAPTURE_DIR/<n>.scenario.json` holding `{"id": "<scenario id>", "phase": "start"}`, and just after its pass test, one with `"end"`. `<n>` is one more than the largest number that starts a file name in that folder. Write each marker as a plain file under 256 bytes, and never change or delete one. Markers are not evidence, so leave them out of `artifacts`. When the variable is unset, write no marker.
+
 ## Caches and scratch
 Keep `PLAYWRIGHT_BROWSERS_PATH`, `npm_config_cache`, `DENO_DIR`, `UV_CACHE_DIR` and `TMPDIR` when the machine sets them. Never point one at a fresh `/tmp/*-browsers` or `/tmp/*-npm-cache` path. Make a scratch folder that is not evidence under `${TMPDIR:-/tmp}` with `mktemp -d`, and remove it in an EXIT trap. Never delete evidence during cleanup.
 
