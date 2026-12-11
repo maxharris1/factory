@@ -1625,16 +1625,20 @@ class Replay:
         if done:
             self.flush(now, key)
 
-    def thinking(self, now: float, key: str, text: str, *, done: bool, snapshot: bool = False) -> None:
+    def thinking(
+        self, now: float, key: str, text: str, *, done: bool, started: bool = False, snapshot: bool = False
+    ) -> None:
         if key not in self.thinking_pending and len(self.thinking_pending) >= MAX_TRACKED:
             self.flush_thinking(now, next(iter(self.thinking_pending)))
-        started, before = self.thinking_pending.get(key, (None if done else now, ""))
+        started_at, before = self.thinking_pending.get(key, (None, ""))
+        if started and started_at is None:
+            started_at = now
         if snapshot and before is not None:
             before = ""
         joined = None if before is None else before + text
         if joined is not None and (len(joined) > SCRUB_LIMIT or (self.scrub.blind and joined.strip())):
             joined = None
-        self.thinking_pending[key] = (started, joined)
+        self.thinking_pending[key] = (started_at, joined)
         if done:
             self.flush_thinking(now, key)
 
@@ -4667,7 +4671,7 @@ class Summary:
         elif kind in ("item.started", "item.updated", "item.completed"):
             item = event.get("item")
             if isinstance(item, dict):
-                self._codex_item(item, now, done=kind == "item.completed")
+                self._codex_item(item, now, started=kind == "item.started", done=kind == "item.completed")
 
     def codex_total(self, totals: object) -> None:
         if not isinstance(totals, dict):
@@ -4686,7 +4690,7 @@ class Summary:
         self._version += 1
         self._update_peaks()
 
-    def _codex_item(self, item: dict, now: float, *, done: bool) -> None:
+    def _codex_item(self, item: dict, now: float, *, started: bool, done: bool) -> None:
         item_type = item.get("type")
         ident = str(item.get("id") or f"item-{self.events}")
         if self.live is not None:
@@ -4708,7 +4712,9 @@ class Summary:
                     self._seen_items.add(ident)
                 if self.replay is not None:
                     text = item.get("text")
-                    self.replay.thinking(now, ident, text if isinstance(text, str) else "", done=done, snapshot=True)
+                    self.replay.thinking(
+                        now, ident, text if isinstance(text, str) else "", done=done, started=started, snapshot=True
+                    )
             return
         if ident not in self._seen_items:
             self._seen_items.add(ident)

@@ -4428,6 +4428,25 @@ def test_replay_codex_reasoning_emits_one_timed_thinking_record(tmp_path: Path) 
     ]
 
 
+@pytest.mark.parametrize(
+    "events",
+    [
+        [("item.updated", "checking"), ("item.completed", "checking result")],
+        [("item.updated", "checking")],
+    ],
+    ids=["updated-then-completed", "updated-left-open"],
+)
+def test_replay_codex_reasoning_without_item_started_has_null_duration(
+    tmp_path: Path, events: list[tuple[str, str]]
+) -> None:
+    clock = iter([100.0, 100.0, 104.0, 104.0, 104.0, 104.0])
+    session, _, _, _ = _session(tmp_path, harness="codex", environ={}, clock=lambda: next(clock, 108.0))
+    session.consume(io.BytesIO(_stream(*(_reasoning(kind, text, ident="r1") for kind, text in events))))
+    session.finish(0)
+    [event] = _thinking(_replay(tmp_path))
+    assert (event["text"], event["duration_ms"]) == (events[-1][1], None)
+
+
 def test_replay_codex_reasoning_left_open_flushes_at_stream_end(tmp_path: Path) -> None:
     session, _, _, _ = _session(tmp_path, harness="codex")
     session.consume(io.BytesIO(_stream(_reasoning("item.started", "still thinking"))))
