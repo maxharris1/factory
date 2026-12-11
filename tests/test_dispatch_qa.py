@@ -7,9 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from lib import qa_cloud
+from lib.dispatch.qa import NOT_QA_REASON, _live_from_detail, _not_live_payload
 from lib.dispatcher import Comment
+from lib.evidence.scenarios import LiveScenarios, NotLive
 from lib.queue import SQLiteJobQueue, job_from_row
-from tests.qa_support import HEAD_A, Harness, approve_evidence_check, qa_config, ready, scenarios, verdict
+from tests.qa_support import HEAD_A, Harness, approve_evidence_check, qa_config, qa_report, ready, scenarios, verdict
 from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab
 from tests.test_qa_ruling import OLD_QA_RUNS
 
@@ -87,8 +90,10 @@ def _brief_with_refs(*refs: str) -> Comment:
     return replace(NEW_JOURNEY_BRIEF, body=NEW_JOURNEY_BRIEF.body + section)
 
 
-def _qa_job(tmp_path: Path, brief: Comment) -> dict:
-    run = Harness(tmp_path, qa_config(gate="block"), brief=brief, issue_body=NEW_JOURNEY_ISSUE)
+def _qa_job(
+    tmp_path: Path, brief: Comment, *, issue_body: str | None = NEW_JOURNEY_ISSUE
+) -> dict:
+    run = Harness(tmp_path, qa_config(gate="block"), brief=brief, issue_body=issue_body)
     run.post("r1", ready(HEAD_A), head=HEAD_A)
     run.poll()
     [job] = run.qa_jobs()
@@ -125,3 +130,95 @@ def test_design_refs_reach_the_lane_brief(tmp_path: Path) -> None:
     for brief in briefs:
         visual = brief.split("## Visual reference\n", 1)[1].split("\n## ", 1)[0]
         assert all(ref in visual for ref in DESIGN_REFS)
+
+
+MULTI_CRITERIA_ISSUE = (
+    "## Acceptance criteria\n"
+    "- qa(bulk-export): export works\n"
+    "- unit tests cover payload bounds\n"
+    "- docs mention the new field\n"
+)
+
+
+def test_qa_job_detail_persists_legacy_not_live(tmp_path: Path) -> None:
+    body = (
+        "\n## Verify, live\n"
+        "- qa-1 (ac-1): open the page. Pass: tests/test_x.py\n"
+        "- Not live: ac-2 (unit tests cover it), ac-3 (docs only)\n"
+    )
+    run = Harness(tmp_path, qa_config(gate="block"))
+    run.post("r1", ready(HEAD_A, body=body), head=HEAD_A)
+    run.poll()
+    [job] = run.qa_jobs()
+    assert job["not_live"] == [
+        {"criterion": "ac-2", "reason": "unit tests cover it"},
+        {"criterion": "ac-3", "reason": "docs only"},
+    ]
+    assert qa_cloud.Detail.of(job).ids == ("qa-1",)
+
+
+def test_qa_job_detail_lists_non_qa_criteria_as_not_live(tmp_path: Path) -> None:
+    job = _qa_job(tmp_path, NEW_JOURNEY_BRIEF, issue_body=MULTI_CRITERIA_ISSUE)
+    assert job["live"][0]["criterion"] == "ac-1"
+    assert job["not_live"] == [
+        {"criterion": "ac-2", "reason": NOT_QA_REASON},
+        {"criterion": "ac-3", "reason": NOT_QA_REASON},
+    ]
+    assert all(item["criterion"] != job["live"][0]["criterion"] for item in job["not_live"])
+    assert qa_cloud.Detail.of(job).ids == ("qa-1",)
+
+
+@pytest.mark.parametrize(
+    "issue_body",
+    [NEW_JOURNEY_ISSUE, None, "No acceptance criteria section\n"],
+    ids=["all-live", "missing-issue-body", "no-ac-section"],
+)
+def test_qa_job_detail_has_empty_not_live_when_every_criterion_is_live(
+    tmp_path: Path, issue_body: str | None
+) -> None:
+    job = _qa_job(tmp_path, NEW_JOURNEY_BRIEF, issue_body=issue_body)
+    assert job["not_live"] == []
+
+
+def test_env_retry_keeps_not_live(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, gate="block")
+    body = [MULTI_CRITERIA_ISSUE]
+    lab.run.thread.base = replace(
+        lab.run.thread.base,
+        brief_comment=NEW_JOURNEY_BRIEF,
+        issue_body=MULTI_CRITERIA_ISSUE,
+        read_issue_body=lambda: body[0],
+    )
+    lab.run.post("r1", ready(HEAD_A), head=HEAD_A)
+    lab.run.poll()
+    lab.run.finish("codex", "v1")
+    lab.run.post("v1", verdict(HEAD_A, "APPROVE"))
+    lab.run.poll()
+    lab.run.post("q1", qa_report(HEAD_A, "BLOCKED"))
+    lab.run.finish("qa", "q1")
+    body[0] = "## Acceptance criteria\n- export works\n"
+    lab.run.poll(2)
+
+    first, retry = lab.run.qa_jobs()
+    assert retry["not_live"] == first["not_live"] == [
+        {"criterion": "ac-2", "reason": NOT_QA_REASON},
+        {"criterion": "ac-3", "reason": NOT_QA_REASON},
+    ]
+
+
+def test_not_live_payload_is_bounded() -> None:
+    entries = tuple(
+        NotLive(f"ac-{i}-" + "x" * 40, f"reason-{i}-" + "y" * 300)
+        for i in range(1, 26)
+    )
+    payload = _not_live_payload(LiveScenarios(not_live=entries))
+    assert len(payload) == 20
+    assert len(payload[0]["criterion"]) == 32
+    assert len(payload[0]["reason"]) == 200
+    assert _not_live_payload(None) == []
+
+
+def test_live_from_detail_handles_missing_not_live() -> None:
+    rebuilt = _live_from_detail({"live": [], "regression": ["qa-1"], "new": []})
+    assert rebuilt.not_live == ()
+    assert rebuilt.regression == ("qa-1",)
