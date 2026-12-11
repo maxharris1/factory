@@ -576,6 +576,38 @@ def test_a_user_impact_minor_only_approve_files_nothing_and_wakes_no_one(tmp_pat
     assert [job for job in FakeBot(queue, "grok").drain() if job.request.action == "done"] == []
 
 
+MINOR_CITING_THE_TAG = (
+    "1. [minor] f-1. Rule: `[follow-up]` excludes test-coverage gaps. tests/test_block_on.py:131. "
+    "A mutation-test case could be kept in the PR."
+)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        MINOR_CITING_THE_TAG,
+        "1. [blocking] f-2. Rule: not a [follow-up]. lib/a.py:1.",
+        "1. [closed] f-3. Was [follow-up] material; fixed.",
+        "1. f-4. Untagged, mentions [follow-up] later.",
+    ],
+)
+def test_only_a_leading_follow_up_tag_makes_a_finding(item: str) -> None:
+    assert followup_findings(item + "\n") == ()
+    assert followup_findings(f"{item}\n2. [Follow-up] lib/c.py:7 crashes.\n") == ("2. [Follow-up] lib/c.py:7 crashes.",)
+
+
+def test_a_user_impact_minor_citing_the_follow_up_tag_files_nothing_and_wakes_no_one(tmp_path: Path) -> None:
+    actions = FollowupActions()
+    dispatcher, queue = at_round(tmp_path, actions, 1)
+    approve = verdict_ticket("APPROVE", 1, (MINOR_CITING_THE_TAG,), followup=None)
+    dispatcher.process(replace(approve, factory=replace(approve.factory, block_on="user-impact")))
+
+    assert handled_outcome(queue, VERDICT_ID) == "merged"
+    assert filings(queue) == []
+    assert actions.issues == {}
+    assert [job for job in FakeBot(queue, "grok").drain() if job.request.action == "done"] == []
+
+
 class FailingCreates(FollowupActions):
     def __init__(self, failures: int) -> None:
         super().__init__()

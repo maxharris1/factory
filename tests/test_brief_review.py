@@ -775,7 +775,7 @@ def test_review_mode_precedence(overrides: dict[str, object], expected_mode: str
 
 _FOLLOWUP_DELTA_RULE = (
     "A new finding in code the delta did not change is not blocking unless it fails a criterion: "
-    "tag it `[follow-up]` only if it fits the follow-up bar, otherwise omit it."
+    "tag it `[follow-up]` only if it fits the follow-up bar, otherwise tag it `[minor]` or omit it."
 )
 _MINOR_DELTA_RULE = "A new finding in code the delta did not change is `[minor]` unless it fails a criterion."
 
@@ -783,14 +783,14 @@ _MINOR_DELTA_RULE = "A new finding in code the delta did not change is `[minor]`
 @pytest.mark.parametrize(
     ("block_on", "followup_from", "expected_rule", "absent_tag"),
     [
-        ("user-impact", None, _FOLLOWUP_DELTA_RULE, "`[minor]`"),
-        ("any-failure", 2, _FOLLOWUP_DELTA_RULE, "`[minor]`"),
+        ("user-impact", None, _FOLLOWUP_DELTA_RULE, None),
+        ("any-failure", 2, _FOLLOWUP_DELTA_RULE, None),
         ("any-failure", None, _MINOR_DELTA_RULE, "`[follow-up]`"),
     ],
     ids=["user-impact", "any-failure-with-followup-from", "any-failure-without-followup-from"],
 )
 def test_fix_check_tags_unchanged_code_with_active_verdict_tag(
-    block_on: str, followup_from: int | None, expected_rule: str, absent_tag: str
+    block_on: str, followup_from: int | None, expected_rule: str, absent_tag: str | None
 ) -> None:
     facts = {
         "base": "dev",
@@ -818,19 +818,19 @@ def test_fix_check_tags_unchanged_code_with_active_verdict_tag(
     fix_step = next(line for line in lines if "Fix-check:" in line)
     assert "Mode: `fix-check`." in method
     assert expected_rule in fix_step
-    assert absent_tag not in fix_step
+    assert absent_tag is None or absent_tag not in fix_step
 
 
 @pytest.mark.parametrize(
     ("block_on", "followup_from", "expected_rule", "absent_tag"),
     [
-        ("any-failure", 2, _FOLLOWUP_DELTA_RULE, "`[minor]`"),
+        ("any-failure", 2, _FOLLOWUP_DELTA_RULE, None),
         ("any-failure", None, _MINOR_DELTA_RULE, "`[follow-up]`"),
     ],
     ids=["any-failure-with-followup-from", "any-failure-without-followup-from"],
 )
 def test_full_later_round_tags_unchanged_code_with_active_verdict_tag(
-    block_on: str, followup_from: int | None, expected_rule: str, absent_tag: str
+    block_on: str, followup_from: int | None, expected_rule: str, absent_tag: str | None
 ) -> None:
     facts = {
         "base": "dev",
@@ -859,10 +859,10 @@ def test_full_later_round_tags_unchanged_code_with_active_verdict_tag(
     close_step = next(line for line in lines if "Close the earlier rounds first:" in line)
     assert "Mode: `full`." in method
     assert expected_rule in close_step
-    assert absent_tag not in close_step
+    assert absent_tag is None or absent_tag not in close_step
 
 
-def test_user_impact_force_pushed_review_never_prescribes_minor_and_reaches_followup_filer() -> None:
+def test_user_impact_force_pushed_review_keeps_minor_out_of_the_followup_filer() -> None:
     action, recipient, attempt, head, extra = snapshots.CASES["review-rebased"]
     job = snapshots._job(action, recipient, attempt, head, extra)
     context, findings = parse_factory_context(snapshots.FACTORY_MD.replace("review:\n", USER_IMPACT))
@@ -876,7 +876,6 @@ def test_user_impact_force_pushed_review_never_prescribes_minor_and_reaches_foll
     )
     assert "Mode: `fix-check`." in rendered
     assert _FOLLOWUP_DELTA_RULE in rendered
-    assert "[minor]" not in rendered
     tag = re.search(
         r"A new finding in code the delta did not change is not blocking unless it fails a criterion: "
         r"tag it `(\[[^\]]+\])`",
@@ -886,6 +885,7 @@ def test_user_impact_force_pushed_review_never_prescribes_minor_and_reaches_foll
     assert followup_findings(f"1. {tag.group(1)} f-3. Rule: wrong links. See tests.") == (
         "1. [follow-up] f-3. Rule: wrong links. See tests.",
     )
+    assert followup_findings("1. [minor] f-4. Rule: a `[follow-up]` needs a bug. See tests.") == ()
 
 
 def test_a_fix_check_round_closes_findings_by_id_and_reruns_the_gates() -> None:
