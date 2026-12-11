@@ -83,7 +83,7 @@ def test_main_workflow_coalesces_pushes_and_runs_full_sharded_suite() -> None:
     jobs = workflow["jobs"]
     assert set(jobs) == {"test", "checks"}
     test = jobs["test"]
-    assert test["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, 5, 6]
+    assert test["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert any(
         "scripts/shard_files.py --shard ${{ matrix.shard }}/${{ strategy.job-total }}" in step.get("run", "")
         and "--dist worksteal" in step.get("run", "")
@@ -99,7 +99,8 @@ def test_browser_workflow_is_path_gated_and_lists_every_chrome_test_file() -> No
     triggers = workflow[True]
     assert "lib/dashboard*.py" in triggers["pull_request"]["paths"]
     assert "lib/dashboard_static/**" in triggers["pull_request"]["paths"]
-    assert triggers["push"]["branches"] == ["main"]
+    assert "push" not in triggers
+    assert "schedule" in triggers and "workflow_dispatch" in triggers
     job = workflow["jobs"]["browser"]
     assert job["runs-on"] == "ubuntu-latest"
     assert FORK_GUARD in job.get("if", "")
@@ -118,16 +119,18 @@ def test_browser_workflow_is_path_gated_and_lists_every_chrome_test_file() -> No
 def test_statechart_is_path_gated_in_its_own_workflow() -> None:
     workflow = _workflow("statechart.yml")
     triggers = workflow[True]
-    expected_pr_paths = ["model/**", "skills/pstack/skills/statechart/**", ".github/workflows/statechart.yml"]
-    expected_push_paths = ["model/**", "lib/dispatch/**", "skills/pstack/skills/statechart/**", ".github/workflows/statechart.yml"]
-    assert triggers["pull_request"]["paths"] == expected_pr_paths
-    assert triggers["push"] == {"branches": ["main"], "paths": expected_push_paths}
-    assert "workflow_dispatch" in triggers
-    for name, part in (("statechart", "safety"), ("liveness", "liveness")):
-        job = workflow["jobs"][name]
-        assert job["runs-on"] == "ubuntu-latest"
-        assert FORK_GUARD in job.get("if", "")
-        assert [step["run"] for step in job["steps"] if "run" in step] == [f"bash model/check.sh {part}"]
+    expected_paths = ["model/**", "skills/pstack/skills/statechart/**", ".github/workflows/statechart.yml"]
+    assert triggers["pull_request"]["paths"] == expected_paths
+    assert triggers["push"] == {"branches": ["main"], "paths": expected_paths}
+    assert "schedule" in triggers and "workflow_dispatch" in triggers
+    safety_job = workflow["jobs"]["statechart"]
+    assert safety_job["runs-on"] == "ubuntu-latest"
+    assert FORK_GUARD in safety_job.get("if", "")
+    assert [step["run"] for step in safety_job["steps"] if "run" in step] == ["bash model/check.sh safety"]
+    liveness_job = workflow["jobs"]["liveness"]
+    assert liveness_job["runs-on"] == "ubuntu-latest"
+    assert liveness_job.get("if") == "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
+    assert [step["run"] for step in liveness_job["steps"] if "run" in step] == ["bash model/check.sh liveness"]
 
 
 def test_statechart_job_has_room_for_the_full_model_checks() -> None:
