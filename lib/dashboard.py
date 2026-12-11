@@ -226,7 +226,8 @@ every <, > and & is written as a JSON escape:
     {schema: 1, generated_at_epoch, tickets: {"<repo>#<ticket_id>": record}}
     record:   {repo, ticket_id, state, state_age_seconds, round, hops,
                off_chart_count, terminal, hops_to_shipped, all_durations_known,
-               visits, shipped, stopped, spend, jobs, qa}
+               visits, shipped, stopped, spend, jobs, qa, actions}
+    actions:  the ticket's status.json row `actions`, the same list
     spend:    {jobs, tokens_in, tokens_out, cost_usd} over every job the
                ticket ever had (ticket_totals), NO_SPEND with none
     visits:   job_flow's visits, unchanged: [{state, who, started_at,
@@ -3162,6 +3163,8 @@ def _read_db(
         key: _ticket_record(info, flows[key], tracked_at.get(key), spent.get(key), chart, qa_runs.history.get(key, []))
         for key, info in ticket_info.items()
     }
+    for item, key in ticket_rows:
+        ticket_records[key]["actions"] = item["actions"]
     record_keys = _record_keys(ticket_info)
     for item, key in ticket_rows:
         item["record"] = record_keys[key]

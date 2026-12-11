@@ -41,6 +41,7 @@ CLEFFY = "maxharris1/cleffy"
 RECORD_KEYS = {
     "repo", "ticket_id", "state", "state_age_seconds", "round", "hops", "off_chart_count",
     "terminal", "hops_to_shipped", "all_durations_known", "visits", "shipped", "stopped", "spend", "jobs", "qa",
+    "actions",
 }
 VISIT_KEYS = {
     "state", "who", "started_at", "duration_seconds", "time_known", "off_chart", "reason", "current",
@@ -141,6 +142,15 @@ def test_every_tracked_ticket_has_a_record_keyed_by_repo_and_ticket(tmp_path: Pa
     }
     for key, record in tickets.items():
         assert f"{record['repo']}#{record['ticket_id']}" == key
+
+
+def test_each_record_carries_its_status_rows_actions(tmp_path: Path) -> None:
+    db, log = _mixed(tmp_path)
+    status, published, _ = publish(db, log, tmp_path / "out")
+    rows = {row["record"]: row for row in status["tickets"]}
+    assert any(row["actions"] for row in rows.values())
+    for key, record in published["tickets"].items():
+        assert record["actions"] == rows[key]["actions"]
 
 
 def test_a_shipped_ticket_with_no_job_has_its_state_and_visits(tmp_path: Path) -> None:

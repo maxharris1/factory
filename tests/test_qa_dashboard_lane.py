@@ -913,6 +913,7 @@ def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -
     assert [scenario["result"] for scenario in detail["scenarios"]] == ["verified", "failed", "verified", "needs-human"]
     assert len(detail["lanes"]) == 2
     assert records["maxharris1/factory#7"]["state"] == "awaiting-ok"
+    assert {"ok", "request-changes", "rerun-qa"} <= set(records["maxharris1/factory#7"]["actions"])
     (held,) = (row for row in rows if row["record"] == "maxharris1/factory#7")
     assert held["wait"]["why"] == "visual-qa-review"
     assert {"ok", "request-changes", "rerun-qa"} <= set(held["actions"])
