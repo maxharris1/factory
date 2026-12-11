@@ -520,7 +520,7 @@ class Feeder:
             }
 
         waits, critical, holds, capped, gate_read, unblocks, tiers = self._gates(
-            candidates, states, refusals() | split
+            candidates, states, refusals() | split, unlanded.keys() & refusable - split
         )
         for candidate in candidates:
             if candidate.ref in unlanded and candidate.ref not in waits:
@@ -1729,6 +1729,7 @@ class Feeder:
         candidates: Sequence[_Candidate],
         states: Mapping[Ref, str],
         refused: Collection[Ref] = frozenset(),
+        unless_waiting: Collection[Ref] = frozenset(),
     ) -> tuple[
         dict[Ref, Wait],
         dict[tuple[str, str, str], str],
@@ -1743,11 +1744,9 @@ class Feeder:
         status read (when one was needed) succeeded, how many tickets each
         candidate unblocks, and each candidate's effective tier. A ticket
         refused at intake is not gated, but every candidate, fed or not,
-        passes its tier to its blockers."""
+        passes its tier to its blockers. A ticket in `unless_waiting` is
+        refused too once the statuses show it waits on no blocker."""
         rows = self._feeder_rows()
-        unstarted = [
-            c for c in candidates if states[c.ref] in UNSTARTED and c.ref not in refused
-        ]
         linear_refs = {ref.key: ref for ref in rows if ref.tracker == "linear"}
         linear_refs.update({c.ref.key: c.ref for c in candidates if c.ref.tracker == "linear"})
 
@@ -1762,25 +1761,28 @@ class Feeder:
             for c in candidates
             if c.lines.blocked_by
         }
-        gated = {c.ref: lines_of[c.ref] for c in unstarted if c.ref in lines_of}
-        conflicts = {ref for c in unstarted for ref in c.lines.conflicts_with}
         pull_of = {ref: row.pull for ref, row in rows.items() if row.pull is not None}
         known = set(rows) | set(pull_of.values()) | {c.ref for c in candidates}
-        holders = {
-            ref: row
-            for ref, row in rows.items()
-            if not row.released and (row.lines or ref in conflicts or row.pull in conflicts)
-        }
         watched = {ref: row.pull for ref, row in rows.items() if row.watch and row.pull is not None}
         tracked = {project.repo.lower() for project in self.config.projects}
+
+        def scope(refused: Collection[Ref]):
+            unstarted = [
+                c for c in candidates if states[c.ref] in UNSTARTED and c.ref not in refused
+            ]
+            gated = {c.ref: lines_of[c.ref] for c in unstarted if c.ref in lines_of}
+            conflicts = {ref for c in unstarted for ref in c.lines.conflicts_with}
+            flaggable = {ref: lines for ref, lines in lines_of.items() if ref not in refused}
+            outside = {
+                ref
+                for lines in flaggable.values()
+                for ref in lines.blocked_by
+                if ref not in known and ref.repo in tracked
+            }
+            return unstarted, gated, conflicts, flaggable, outside
+
+        unstarted, gated, conflicts, flaggable, outside = scope(refused)
         blockers = {ref for lines in gated.values() for ref in lines.blocked_by}
-        flaggable = {ref: lines for ref, lines in lines_of.items() if ref not in refused}
-        outside = {
-            ref
-            for lines in flaggable.values()
-            for ref in lines.blocked_by
-            if ref not in known and ref.repo in tracked
-        }
         via = {ref: pull_of[ref] for ref in blockers if ref in pull_of}
         linear = {
             linear_ref(c.issue.repo, key): linear_status(state_type)
@@ -1803,6 +1805,14 @@ class Feeder:
         for blocker, pull in via.items():
             if _progress(statuses, pull) is Progress.DONE:
                 statuses[blocker] = statuses[pull]
+        if late := set(unless_waiting) - set(refused) - blocker_waits(gated, statuses).keys():
+            unstarted, gated, conflicts, flaggable, outside = scope({*refused, *late})
+            external = {ref for ref in conflicts if ref not in known}
+        holders = {
+            ref: row
+            for ref, row in rows.items()
+            if not row.released and (row.lines or ref in conflicts or row.pull in conflicts)
+        }
         holds = Holds(policies={
             c.ref.repo: PathPolicy(
                 shared=c.context.config.shared_paths,

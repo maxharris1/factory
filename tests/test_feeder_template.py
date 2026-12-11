@@ -2101,3 +2101,33 @@ def test_a_journey_still_missing_once_the_blockers_land_is_refused(tmp_path: Pat
     assert (report.fed, report.refused) == ((), 1)
     row = rows(tmp_path / "orch.db")["9"]
     assert row["state"] == "refused-intake" and "bulk-export" in row["waiting_reason"]
+
+
+def test_a_ticket_refused_for_a_journey_its_landed_blockers_never_added_unblocks_nothing(
+    tmp_path: Path,
+) -> None:
+    from lib.feeder import feeder_items
+    from lib.feeder_gates import Progress, RefStatus, github_ref
+
+    feeder, queue, github, _ = make_feeder(tmp_path, factory_text=QA_FACTORY_MD, box=1)
+    github.trees[HOME] = (("README.md", f"{SKILL}/SKILL.md", f"{SKILL}/features/search.md"), False)
+    github.dirs[MAP] = ("README.md", "create-note.md", "search.md")
+    github.statuses[github_ref(HOME, 8)] = RefStatus(Progress.DONE)
+    late = body(
+        criteria=("- [ ] qa(bulk-export): Export writes a zip.",),
+        extra="Touches: lib/x.py\nFeatures: bulk-export",
+        depends="Depends on: #8",
+    )
+    github.issues[HOME] = [
+        issue(1, created_at=1.0, body=body(extra="Touches: docs/y.md"), template=False),
+        issue(2, created_at=2.0, body=body(extra="Touches: lib/x.py"), template=False),
+        issue(9, created_at=9.0, body=late, template=False),
+    ]
+
+    report = feeder.feed_once()
+
+    assert rows(tmp_path / "orch.db")["9"]["state"] == "refused-intake"
+    with queue.connect() as connection:
+        unblocks = {item["issue"]: item["unblocks"] for item in feeder_items(connection)}
+    assert unblocks == {"1": 0, "2": 0, "9": 0}
+    assert [fed.ticket_id for fed in report.fed] == ["1"]
