@@ -205,3 +205,57 @@ def test_each_section_holds_the_panel_it_held_before(tmp_path: Path) -> None:
     assert '<canvas class="jd-journey"' in band
     assert "Checks on PR #601" in band
     assert "What can happen next" in band and 'class="jd-next"' in band
+
+
+SEEDED_LIVE = "maxharris1/factory#4"
+
+
+def _seeded_snapshot(tmp_path: Path) -> dict:
+    from lib import dashboard_cli
+
+    run = tmp_path / "run"
+    _lane().seed(run, time.time())
+    config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
+    return dashboard_cli.collect(run / "orch.db", now=time.time(), evals_dir=run / "evals",
+                                 refresh_seconds=config.refresh_seconds, job_states=job_states,
+                                 poll_seconds=poll_seconds, orch=orch)
+
+
+def _open_panel(markup: str) -> tuple[str, str, str]:
+    band = markup.split('<nav class="jd-crumb"', 1)[0]
+    opened = [(sec, body) for sec, hidden, body in
+              re.findall(r'<section class="jd-panel[^"]*" data-sec="(\w+)"( hidden)?>(.*?)</section>', band, re.S)
+              if not hidden]
+    assert len(opened) == 1, opened
+    sec, body = opened[0]
+    count = re.search(r'<span class="count">(.*?)</span>(?:<a|</h2>)', body, re.S)
+    return sec, _text(re.search(r'<span class="t">(.*?)</span>', body, re.S).group(1)), _text(count.group(1))
+
+
+@needs_node
+def test_the_band_step_quotes_what_the_seeded_live_ticket_shows(tmp_path: Path) -> None:
+    snapshot = _seeded_snapshot(tmp_path)
+    clicks = [["click", {"attr": {"data-band": name}}] for name in ("journey", "checks")]
+    shut = _run(tmp_path / "shut", snapshot, _query(SEEDED_LIVE))["html"]["storyview"]
+    journey = _run(tmp_path / "journey", snapshot, _query(SEEDED_LIVE), clicks[:1])["html"]["storyview"]
+    checks = _run(tmp_path / "checks", snapshot, _query(SEEDED_LIVE), clicks)["html"]["storyview"]
+    step = _journey_step(_section((FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8"),
+                                  "Driving it with verify-factory"), "Ticket band")
+
+    band = _band(shut)
+    quoted = [f"`.tb-id` reads `{band['id']}`", f"`.tb-title` reads `{band['title']}`"]
+    quoted += [f"`{cell['text']}`" for cell in band["cells"]]
+    say, *facts = _state(shut)
+    quoted.append(f"`.tb-say` reading `{say[0]}`")
+    quoted += ["`" + re.sub(r"^journey \d.*", "journey <duration>", fact) + "`" for fact, _ in facts]
+    assert _open_panel(journey)[:2] == ("journey", "Journey")
+    sec, heading, count = _open_panel(checks)
+    quoted.append(f"`[data-sec={sec}]` (`{heading}`, `{count}`)")
+    shipped = _run(tmp_path / "shipped", snapshot, _query("maxharris1/factory#5"))["html"]["storyview"]
+    qa_cell = next(cell["text"] for cell in _band(shipped)["cells"] if cell["text"].startswith("qa "))
+    quoted += [f"`{qa_cell}` cell", "the state line reads `" + next(f for f, _ in _state(shipped) if f.startswith("QA ")) + "`"]
+    stuck = _run(tmp_path / "stuck", snapshot, _query("maxharris1/factory#6"))["html"]["storyview"]
+    stuck_say, stuck_cls = _state(stuck)[0]
+    quoted.append(f"`.tb-say` reads `{stuck_say}` with class `{' '.join(sorted(stuck_cls))}`")
+    for token in quoted:
+        assert token in step, token
