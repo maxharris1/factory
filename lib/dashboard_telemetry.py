@@ -43,7 +43,9 @@ Snapshot shape:
 * the top-level `telemetry` holds the rollup over the last WINDOW_DAYS:
   totals, then tokens and cost per harness and per repo, and the summaries
   of the RECENT_JOBS most recently finished jobs (so a job modal opened on
-  a job that has just finished can still show how it ended).
+  a job that has just finished can still show how it ended);
+* each open QA lane gets `telemetry` too (`summaries`): the summary of the
+  row whose job_id is exactly its lane_id, or null.
 """
 
 from __future__ import annotations
@@ -52,7 +54,7 @@ import json
 import math
 import re
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 
 from lib.telemetry import (
     LABEL_LIMIT,
@@ -348,6 +350,34 @@ def _optional_columns(names: Iterable[str], present: set[str]) -> str:
     return ", ".join(f"t.{name}" if name in present else f"NULL AS {name}" for name in names)
 
 
+def _summary_columns(cols: set[str]) -> str:
+    live = _optional_columns((*LIVE_RUN_COLUMNS, "live_activity", "attention"), cols)
+    has_stream = "typeof(t.replay_dir) = 'text' AND t.replay_dir <> ''" if "replay_dir" in cols else "0"
+    has_browser = "t.has_browser IS 1" if "has_browser" in cols else "0"
+    flags = _optional_columns(("tokens_unknown", "cost_estimated"), cols)
+    return ", ".join(
+        [*(f"t.{c}" for c in _COLUMNS), live, f"{has_stream} AS has_stream", f"{has_browser} AS has_browser", flags]
+    )
+
+
+def summaries(connection: sqlite3.Connection, job_ids: Collection[str], now: float) -> dict[str, dict]:
+    """{job id: summary} for the rows whose job_id is exactly one of `job_ids`."""
+    if not job_ids:
+        return {}
+    try:
+        cols = {str(row[1]) for row in connection.execute(f"PRAGMA table_info({TABLE})")}
+        if not set(_COLUMNS) <= cols:
+            return {}
+        rows = connection.execute(
+            f"SELECT {_summary_columns(cols)} FROM {TABLE} t "
+            f"WHERE t.job_id IN ({', '.join('?' * len(job_ids))})",
+            tuple(job_ids),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {str(row["job_id"]): summary(row, now) for row in rows}
+
+
 def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
     """{"rows": {job id prefix: row}, "rollup": {...}} from the last WINDOW_DAYS."""
     present = connection.execute(
@@ -414,12 +444,7 @@ def read_telemetry(connection: sqlite3.Connection, now: float) -> dict:
         for h_bucket in harness.values():
             if h_bucket["effective_cost_usd"] is not None:
                 h_bucket["effective_cost_usd"] = round(h_bucket["effective_cost_usd"], 4)
-        live = _optional_columns((*LIVE_RUN_COLUMNS, "live_activity", "attention"), cols)
-        has_stream = "typeof(t.replay_dir) = 'text' AND t.replay_dir <> ''" if "replay_dir" in cols else "0"
-        has_browser = "t.has_browser IS 1" if "has_browser" in cols else "0"
-        col_list = ", ".join(
-            [*(f"t.{c}" for c in _COLUMNS), live, f"{has_stream} AS has_stream", f"{has_browser} AS has_browser", flags]
-        )
+        col_list = _summary_columns(cols)
         detail_rows = connection.execute(
             f"SELECT {col_list} FROM {TABLE} t WHERE {updated_at} >= ? "
             f"ORDER BY {updated_at} DESC LIMIT ?",

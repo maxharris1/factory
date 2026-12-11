@@ -18,14 +18,16 @@ from pathlib import Path
 import pytest
 
 from lib import dashboard_telemetry, telemetry
-from lib.dashboard import collect_snapshot, redact, render_pages, write_snapshot_pages
+from lib.dashboard import NO_SPEND, collect_snapshot, redact, render_pages, write_snapshot_pages
 from lib.dashboard_pages import report
 from tests.test_dashboard import GH_CLASSIC, NOW, add_job, add_ticket, make_db, seeded
 from tests.dashboard_test_support import (
     STEPS,
     _inner,
+    _lane,
     _no_script,
     _run_page,
+    _run as _qa_run,
     _running,
     _strict,
     add_telemetry,
@@ -923,3 +925,68 @@ def test_a_session_written_wake_attempt_counts_under_its_parent(tmp_path: Path) 
     assert grown(rollup0["totals"], rollup2["totals"]) == grown(ticket0, ticket2) == attempt
     assert ticket2["jobs"] == ticket0["jobs"]
     assert [row["exit_code"] for row in rollup2["recent"] if row["job"] == "wake-run"] == [0]
+
+
+def test_running_tickets_publish_their_spend_on_the_row_and_the_record(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/cleffy", "12", state="building")
+        add_ticket(connection, "maxharris1/cleffy", "14", state="building")
+        add_ticket(connection, "maxharris1/cleffy", "15", state="merged")
+        add_job(connection, "build", state="done")
+        add_job(connection, "review", recipient="codex", state="running")
+        add_job(connection, "shipped", ticket_id="15", state="done")
+    add_telemetry(db, "build", harness="claude", tokens_unknown=0, cost_usd=1.5, finished_at=NOW - 60)
+    add_telemetry(db, "shipped", harness="claude", tokens_unknown=0, cost_usd=0.75, finished_at=NOW - 60)
+
+    snapshot = collect_snapshot(db, tmp_path / "poller.log", now=NOW)
+    with sqlite3.connect(db) as connection:
+        connection.row_factory = sqlite3.Row
+        totals = dashboard_telemetry.ticket_totals(connection)
+    rows = {row["ticket_id"]: row for row in snapshot["tickets"]}
+    records = snapshot["ticket_records"]
+    running = totals[("maxharris1/cleffy", "12")]
+    assert running == {"jobs": 2, "tokens_in": 24763, "tokens_out": 1220, "cost_usd": 1.5}
+    assert rows["12"]["spend"] == records["maxharris1/cleffy#12"]["spend"] == running
+    assert records["maxharris1/cleffy#12"]["shipped"] is None
+    assert rows["14"]["spend"] == records["maxharris1/cleffy#14"]["spend"] == NO_SPEND
+    shipped = records["maxharris1/cleffy#15"]
+    assert shipped["spend"] == rows["15"]["spend"] == totals[("maxharris1/cleffy", "15")]
+    assert (shipped["shipped"]["jobs"], shipped["shipped"]["cost_usd"]) == (1, 0.75)
+
+
+def test_a_local_docker_lane_full_row_publishes_a_scrubbed_summary(tmp_path: Path) -> None:
+    lane_id = "d" * 32
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        _qa_run(connection, "e" * 32, "12", state="running", started_at=NOW - 700)
+        _lane(connection, "e" * 32, 0, ["qa-1"], lane_id=lane_id, runner="local-docker", state="running",
+              agent_url=None, started_at=NOW - 600)
+    session = telemetry.Session(
+        connect=lambda: sqlite3.connect(db),
+        job_id=lane_id,
+        bot="qa",
+        repo="maxharris1/cleffy",
+        harness="claude",
+        flags=telemetry.stream_flags(["claude"]),
+        raw_log=telemetry.EventLog(tmp_path / "state" / "events.jsonl", log=lambda _line: None),
+        scrub=telemetry.Scrubber({}),
+        log=lambda _line: None,
+        stdout=io.BytesIO(),
+        clock=lambda: NOW,
+        parent_job_id="j",
+    )
+    task = f"Check {GH_CLASSIC} in /Users/someone/LANE_SENTINEL/app.py"
+    session.consume(io.BytesIO((json.dumps(_use("plan", "TodoWrite", _todos((task, "in_progress")))) + "\n").encode()))
+
+    status = write_snapshot_pages(tmp_path / "out", collect_snapshot(db, log, now=NOW))[0].read_text()
+    [lane] = [lane for lane in _strict(status)["qa"]["lanes"] if lane["lane"] == [lane_id[:16], lane_id[16:]]]
+    live = lane["telemetry"]
+    assert live["job"] == lane_id[:8] and live["finished"] is False and live["has_stream"] is True
+    assert live["plan"] == [{"text": live["current_task"].removeprefix("Doing "), "status": "in_progress"}]
+    assert live["live_activity"] == live["current_task"]
+    assert live["current_task"].startswith("Doing Check ") and live["current_task"].endswith(" in [path]")
+    assert live["attention"]["stuck"] is False
+    for fragment in ("LANE_SENTINEL", "ghp_A1", str(tmp_path / "state")):
+        assert fragment not in status

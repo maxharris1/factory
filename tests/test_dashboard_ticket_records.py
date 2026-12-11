@@ -40,7 +40,7 @@ CLEFFY = "maxharris1/cleffy"
 
 RECORD_KEYS = {
     "repo", "ticket_id", "state", "state_age_seconds", "round", "hops", "off_chart_count",
-    "terminal", "hops_to_shipped", "all_durations_known", "visits", "shipped", "stopped", "jobs", "qa",
+    "terminal", "hops_to_shipped", "all_durations_known", "visits", "shipped", "stopped", "spend", "jobs", "qa",
 }
 VISIT_KEYS = {
     "state", "who", "started_at", "duration_seconds", "time_known", "off_chart", "reason", "current",
@@ -808,7 +808,7 @@ def test_the_qa_lanes_of_every_run_are_read_in_one_query(tmp_path: Path, monkeyp
         and qa["media"] == []
         for qa in qa_jobs
     )
-    assert len(spy.reading("qa_lanes", "scenarios")) == 1
+    assert len(spy.reading("qa_lanes", "result")) == 1
 
 
 @pytest.mark.parametrize(

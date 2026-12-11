@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from lib import telemetry
-from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, collect_snapshot
+from lib.dashboard import QA_LANE_WINDOW, RECENT_QA_LANES, _qa_agent_url, _qa_lanes, collect_snapshot
 from lib.dashboard_pages import common
 from lib.orch_yml import OrchConfig, QaWorkerConfig
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
@@ -481,10 +481,10 @@ def _lanes_db(connection) -> None:
 
 
 def _lane_entry(lane_id: str, lane_no: int, runner: str, state: str, agent_url: str | None,
-                has_stream: bool) -> dict:
+                has_stream: bool, scenarios: list[str]) -> dict:
     return {"repo": REPO, "ticket_id": RUNNING[0], "run": [LANE_RUN[:16], LANE_RUN[16:]],
             "lane": [lane_id[:16], lane_id[16:]], "lane_no": lane_no, "runner": runner, "state": state,
-            "agent_url": agent_url, "has_stream": has_stream}
+            "agent_url": agent_url, "has_stream": has_stream, "scenarios": scenarios}
 
 
 def test_lanes_list_active_lanes_then_recently_closed_ones_with_links_for_both_runners(tmp_path: Path) -> None:
@@ -496,11 +496,15 @@ def test_lanes_list_active_lanes_then_recently_closed_ones_with_links_for_both_r
         _telemetry(connection, "j-" + CLOSED_CLAUDE, "/srv/replay/claude-bot/other-job")
 
     snapshot = _one_ticket(tmp_path, build)
-    assert snapshot["qa"]["lanes"] == [
-        _lane_entry(ACTIVE_CURSOR, 1, "cursor-cloud", "launching", CURSOR_URL, True),
-        _lane_entry(ACTIVE_CLAUDE, 1, "claude-cloud", "running", CLAUDE_URL, False),
-        _lane_entry(CLOSED_CLAUDE, 1, "claude-cloud", "dropped", None, False),
-        _lane_entry(CLOSED_CURSOR, 1, "cursor-cloud", "reported", None, False),
+    lanes = snapshot["qa"]["lanes"]
+    assert [lane["telemetry"] and lane["telemetry"]["job"] for lane in lanes] == [
+        ACTIVE_CURSOR[:8], ACTIVE_CLAUDE[:8], None, None,
+    ]
+    assert [{k: v for k, v in lane.items() if k != "telemetry"} for lane in lanes] == [
+        _lane_entry(ACTIVE_CURSOR, 1, "cursor-cloud", "launching", CURSOR_URL, True, ["qa-2"]),
+        _lane_entry(ACTIVE_CLAUDE, 1, "claude-cloud", "running", CLAUDE_URL, False, ["qa-1"]),
+        _lane_entry(CLOSED_CLAUDE, 1, "claude-cloud", "dropped", None, False, ["qa-4"]),
+        _lane_entry(CLOSED_CURSOR, 1, "cursor-cloud", "reported", None, False, ["qa-3"]),
     ]
     shown = json.dumps(snapshot)
     assert "abcdef0123" not in shown and "/srv/replay" not in shown
@@ -557,6 +561,82 @@ def test_without_the_telemetry_table_or_its_replay_dir_column_no_lane_has_a_stre
         _lanes_db(connection)
 
     lanes = _one_ticket(tmp_path, build)["qa"]["lanes"]
-    assert [(lane["state"], lane["has_stream"]) for lane in lanes] == [
-        ("launching", False), ("running", False), ("dropped", False), ("reported", False),
+    assert [(lane["state"], lane["has_stream"], lane["telemetry"]) for lane in lanes] == [
+        ("launching", False, None), ("running", False, None), ("dropped", False, None), ("reported", False, None),
     ]
+
+
+@pytest.mark.parametrize(("stored", "published"), [
+    (json.dumps(["qa-1", "s-2"]), ["qa-1", "qa-2"]),
+    (json.dumps(["qa-" + "x" * 100]), ["qa-" + "x" * 60 + "…"]),
+    ("not json", []),
+    ('{"a": 1}', []),
+    ('[1, null, " "]', []),
+])
+def test_lane_scenarios_are_validated_ids_or_empty(tmp_path: Path, stored: str | None, published: list[str]) -> None:
+    def build(connection) -> None:
+        _lanes_db(connection)
+        connection.execute("UPDATE qa_lanes SET scenarios = ? WHERE lane_id = ?", (stored, ACTIVE_CURSOR))
+
+    [lane, *_] = _one_ticket(tmp_path, build)["qa"]["lanes"]
+    assert lane["lane"][0] == ACTIVE_CURSOR[:16]
+    assert lane["scenarios"] == published
+    assert all(len(sid) <= 64 for sid in lane["scenarios"])
+
+
+@pytest.mark.parametrize("scenarios_column", ["", ", scenarios TEXT"])
+def test_lanes_with_null_or_no_scenarios_column_read_as_no_scenarios(scenarios_column: str) -> None:
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    connection.execute(
+        "CREATE TABLE qa_lanes (lane_id TEXT, run_id TEXT, lane_no INTEGER, runner TEXT, state TEXT, "
+        f"agent_url TEXT, started_at REAL, finished_at REAL{scenarios_column})"
+    )
+    connection.execute(
+        "INSERT INTO qa_lanes (lane_id, run_id, lane_no, runner, state, started_at) "
+        "VALUES (?, ?, 1, 'claude-cloud', 'running', ?)",
+        (ACTIVE_CLAUDE, LANE_RUN, NOW - 60),
+    )
+    [lane] = _qa_lanes(connection, {"qa_lanes"}, NOW)
+    assert (lane["scenarios"], lane["telemetry"]) == ([], None)
+
+
+def _skeleton_telemetry(connection, lane_id: str, events: int) -> None:
+    telemetry.ensure_table(connection)
+    connection.execute(
+        "INSERT INTO job_telemetry (job_id, bot, harness, repo, started_at, updated_at, elapsed_seconds, events, "
+        "turns, tool_calls, files_touched, commands, test_runs, tokens_in, tokens_cached, tokens_out, steps, "
+        "replay_dir, parent_job_id) VALUES (?, 'qa', 'cursor-cloud', ?, ?, ?, ?, ?, 0, '{}', 0, 0, 0, 0, 0, 0, "
+        "'[]', ?, 'j')",
+        (lane_id, REPO, NOW - 300, NOW - 5, 295.0, events, "/srv/replay/qa/" + lane_id),
+    )
+
+
+def test_open_lane_telemetry_matches_the_lane_id_exactly(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        _lanes_db(connection)
+        _skeleton_telemetry(connection, ACTIVE_CURSOR, 7)
+        _telemetry(connection, ACTIVE_CLAUDE[:8], None)
+        _telemetry(connection, "j-" + ACTIVE_CLAUDE, None)
+
+    snapshot = _one_ticket(tmp_path, build)
+    cursor, claude, *closed = snapshot["qa"]["lanes"]
+    assert (cursor["runner"], claude["runner"]) == ("cursor-cloud", "claude-cloud")
+    live = cursor["telemetry"]
+    assert live["job"] == ACTIVE_CURSOR[:8]
+    assert (live["events"], live["elapsed_seconds"], live["cost_usd"], live["finished"]) == (7, 295, None, False)
+    assert (live["live_activity"], live["plan"], live["attention"], live["subagents"]) == (None, None, None, None)
+    assert live["has_stream"] is True
+    assert claude["telemetry"] is None
+    assert [lane["telemetry"] for lane in closed] == [None, None]
+    assert "/srv/replay" not in json.dumps(snapshot)
+
+
+def test_finished_lanes_never_carry_telemetry(tmp_path: Path) -> None:
+    def build(connection) -> None:
+        _lanes_db(connection)
+        for lane_id in (CLOSED_CURSOR, CLOSED_CLAUDE):
+            _skeleton_telemetry(connection, lane_id, 3)
+
+    lanes = _one_ticket(tmp_path, build)["qa"]["lanes"]
+    assert [(lane["state"], lane["telemetry"]) for lane in lanes[2:]] == [("dropped", None), ("reported", None)]
