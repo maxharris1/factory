@@ -208,7 +208,9 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 class FrameStore:
-    def __init__(self, target: ReplayTarget, scrub: Scrubber, log: Log, cap: int = FRAME_CAP) -> None:
+    def __init__(
+        self, target: ReplayTarget, scrub: Scrubber, log: Log, cap: int = FRAME_CAP, *, resume: bool = False,
+    ) -> None:
         self.scrub = scrub
         self.log = log
         self.cap = cap
@@ -234,11 +236,14 @@ class FrameStore:
                 self._gid = _shared_job_dir(target.shared_root, target.directory, subdirs=("browser", "frames"))
             self._fd = os.open(self.browser / "timeline.jsonl",
                                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            _publish_fd(self._fd, self._gid, truncate=True)
-            with os.scandir(self.frames) as entries:
-                for entry in entries:
-                    if _FRAME_NAME.fullmatch(entry.name):
-                        os.unlink(entry.path)
+            _publish_fd(self._fd, self._gid, truncate=not resume)
+            if resume:
+                self._resume()
+            else:
+                with os.scandir(self.frames) as entries:
+                    for entry in entries:
+                        if _FRAME_NAME.fullmatch(entry.name):
+                            os.unlink(entry.path)
             self.available = True
         except OSError as exc:
             self._fail(exc)
@@ -284,6 +289,29 @@ class FrameStore:
         except OSError as exc:
             self._fail(exc)
             return None
+
+    def _resume(self) -> None:
+        keys: set[int] = set()
+        fd = os.open(self.browser / "timeline.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as timeline:
+            for line in timeline:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                frame_id = record.get("frame_id") if isinstance(record, dict) else None
+                if isinstance(frame_id, str) and frame_id.isdigit():
+                    self._seq = max(self._seq, int(frame_id))
+                    if record.get("key_moment") is True:
+                        keys.add(int(frame_id))
+        with os.scandir(self.frames) as entries:
+            found = sorted(
+                (int(entry.name[:-4]), entry.stat(follow_symlinks=False).st_size)
+                for entry in entries if _FRAME_NAME.fullmatch(entry.name)
+            )
+        self._ring = [FrameEntry(seq, size, seq in keys) for seq, size in found]
+        self._total = sum(size for _, size in found)
+        self._seq = max([self._seq, *(seq for seq, _ in found)])
 
     def _key_bytes(self) -> int:
         return sum(entry.size for entry in self._ring if entry.key_moment)

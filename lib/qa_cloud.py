@@ -1829,7 +1829,9 @@ class QaWorker:
                     return False
             if image is not None:
                 if stream.frames is None:
-                    stream.frames = FrameStore(target, replay.scrub, lambda line: self._note(row, line))
+                    stream.frames = FrameStore(
+                        target, replay.scrub, lambda line: self._note(row, line), resume=True
+                    )
                 frame_id = stream.frames.add(
                     image, self.queue.now(), url="", title=sid, action="checkpoint", key_moment=True
                 )
