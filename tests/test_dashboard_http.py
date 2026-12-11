@@ -8177,8 +8177,6 @@ def test_qa_run_detail_gates_and_validates_before_any_db_read(qa_detail) -> None
     assert _qa_detail_get(anonymous, csrf=None)[::2] == (401, b'{"error": "no-session"}')
 
     approver = qa_detail.start()
-    assert _qa_detail_get(approver, csrf=None)[::2] == (403, b'{"error": "csrf"}')
-    assert _qa_detail_get(approver, csrf="wrong")[::2] == (403, b'{"error": "csrf"}')
     for bad in (QA_DETAIL_RUN.upper(), QA_DETAIL_RUN[:31], QA_DETAIL_RUN + "0", "g" * 32, "..",
                 "run-7", "%2e%2e", QA_DETAIL_RUN[:16] + "%2f" + QA_DETAIL_RUN[16:]):
         assert _qa_detail_get(approver, bad)[::2] == (400, b'{"error": "bad-run-id"}'), bad
@@ -8187,6 +8185,14 @@ def test_qa_run_detail_gates_and_validates_before_any_db_read(qa_detail) -> None
         _forge(anonymous, login)
         assert _qa_detail_get(anonymous)[::2] == (403, b'{"error": "not-approver"}'), login
     assert qa_detail.calls == {"db_open": 0, "read_qa_run_detail": 0}
+
+
+@pytest.mark.parametrize("csrf", [None, "wrong"])
+def test_qa_run_detail_answers_the_approvers_address_bar_get_on_the_session_cookie_alone(
+    qa_detail, csrf: str | None
+) -> None:
+    status, _, body = _qa_detail_get(qa_detail.start(), csrf=csrf)
+    assert (status, json.loads(body)) == (200, qa_detail.expected(qa_detail.evidence))
 
 
 def test_qa_run_detail_returns_404_for_unknown_run_and_non_direct_mode(qa_detail, serve_actions,
