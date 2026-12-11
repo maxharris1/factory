@@ -695,8 +695,17 @@ def _serve_with_source_issue(repo: Repo, argv: list[str], timeout: float) -> GhR
     return repo(argv, timeout)
 
 
+# The fallback repo spends the whole hold inside its budget, so the budget
+# leaves it a second to spare. The independent repo has the budget less its
+# slow factory read, which is shorter than the hold: a read stalled behind
+# the write would be deferred.
+_CACHE_WRITE_BUDGET = 2.2
+_CACHE_WRITE_HOLD = 1.1
+_SLOW_FACTORY_READ = 1.2
+
+
 class _BlockedCacheWriter:
-    def __init__(self, db: Path, hold_seconds: float = 0.8) -> None:
+    def __init__(self, db: Path, hold_seconds: float = _CACHE_WRITE_HOLD) -> None:
         init = sqlite3.connect(str(db), timeout=30, isolation_level=None)
         try:
             init.execute("PRAGMA journal_mode=WAL")
@@ -766,7 +775,7 @@ def test_cli_cache_write_does_not_spend_unrelated_native_repo_budget(tmp_path: P
                 if repo_of(argv) != independent_name:
                     return None
                 if any("contents/factory.md" in part for part in argv):
-                    time.sleep(0.5)
+                    time.sleep(_SLOW_FACTORY_READ)
                 elif f"repos/{independent_name}/pulls/30" in argv:
                     writer.pull_started.set()
                     assert writer.delete_attempted.wait(5)
@@ -801,7 +810,7 @@ def test_cli_cache_write_does_not_spend_unrelated_native_repo_budget(tmp_path: P
             clock=time.monotonic,
             wall=lambda: WALL,
             sleep=lambda seconds: None,
-            tracked_read_budget_seconds=1.0,
+            tracked_read_budget_seconds=_CACHE_WRITE_BUDGET,
             read_workers=2,
         )
         try:
@@ -868,7 +877,7 @@ def test_cli_cache_write_does_not_spend_unrelated_cli_repo_budget(tmp_path: Path
             call = list(argv)
             if repo_of(call) == independent_name:
                 if any("contents/factory.md" in part for part in call):
-                    time.sleep(0.5)
+                    time.sleep(_SLOW_FACTORY_READ)
                 elif f"repos/{independent_name}/pulls/30" in call:
                     writer.pull_started.set()
                     assert writer.delete_attempted.wait(5)
@@ -891,7 +900,7 @@ def test_cli_cache_write_does_not_spend_unrelated_cli_repo_budget(tmp_path: Path
             clock=time.monotonic,
             wall=lambda: WALL,
             sleep=lambda seconds: None,
-            tracked_read_budget_seconds=1.0,
+            tracked_read_budget_seconds=_CACHE_WRITE_BUDGET,
             read_workers=2,
         )
         try:
