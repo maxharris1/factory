@@ -4627,6 +4627,13 @@ def test_replay_command_detail_reads_the_executable_through_env_options(tmp_path
     ("env -S 'pr\"in\"tf %s' hello", "printf"),
     ("env -S 'printf # \\_ignored' hello", "printf"),
     ("env -S '\\c printf' hello", "hello"),
+    ("env -S 'printf %s ${DEMO}'", "printf"),
+    ("env -S 'printf \"a${DEMO}b\"' hello", "printf"),
+    ("env -S 'FOO=${DEMO} printf %s' hello", "printf"),
+    ("env -S '-u ${DEMO} printf %s' hello", "printf"),
+    ("env -S '-C${DEMO} printf %s' hello", "printf"),
+    ("env -S 'bash -c printf ${DEMO}' hello", "printf"),
+    ("env -S 'bash ${DEMO} -c printf' hello", "bash"),
 ])
 def test_replay_command_detail_splits_env_split_strings_as_env_does(
     tmp_path: Path, command: str, executable: str,
@@ -4646,6 +4653,15 @@ def test_replay_command_detail_splits_env_split_strings_as_env_does(
     "env -S 'printf\\t%s' hello",
     "env -S \"'printf\\_%s'\" hello",
     "env -S '\"\\c\" printf' hello",
+    "env -S 'pr${CMD}' hello",
+    "env -S '\"${CMD}\" x' hello",
+    "env -S '-${OPT} printf' hello",
+    "env -S '${NAME}=1 printf' hello",
+    "env -S '-S ${CMD} printf' hello",
+    "env -S 'bash -c ${CMD}' hello",
+    "env -S 'printf ${1X}' hello",
+    "env -S 'printf ${X' hello",
+    "env -S 'printf $X' hello",
 ])
 def test_replay_command_detail_is_null_for_env_split_strings_env_rejects_or_expands(
     tmp_path: Path, command: str,

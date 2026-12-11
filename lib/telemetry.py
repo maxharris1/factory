@@ -3354,22 +3354,43 @@ def _remote_activity_path(root: str, value: object) -> str | None:
     return "/".join(parts)
 
 
+_ENV_VARIABLE = re.compile(r"[A-Za-z_]\w*", re.ASCII)
+
+
+class _Expanded(str):
+    """An `env -S` word holding a ${VARIABLE}, kept as its unexpanded text.
+
+    `prefix` is its text before the first expansion, the part env's own parsing can rely on."""
+
+    prefix: str
+
+    def __new__(cls, text: str, prefix: str) -> "_Expanded":
+        word = super().__new__(cls, text)
+        word.prefix = prefix
+        return word
+
+
 _ENV_ESCAPES = {"f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "#": "#", "$": "$", "\\": "\\", '"': '"', "'": "'"}
 
 
 def _env_split(value: str) -> list[str] | None:
-    """The words `env -S value` makes, or None where env would fail or expand a ${VARIABLE}."""
+    """The words `env -S value` makes, or None where env would fail.
+
+    A word with a ${VARIABLE} in it comes back as an _Expanded of its unexpanded text."""
     words: list[str] = []
     word: list[str] = []
     started = False
+    prefix: str | None = None
     quote = ""
 
     def close() -> None:
-        nonlocal started
+        nonlocal started, prefix
         if started:
-            words.append("".join(word))
+            text = "".join(word)
+            words.append(text if prefix is None else _Expanded(text, prefix))
             word.clear()
             started = False
+            prefix = None
 
     chars = iter(value)
     for char in chars:
@@ -3398,7 +3419,21 @@ def _env_split(value: str) -> list[str] | None:
             else:
                 return None
         elif char == "$":
-            return None
+            if next(chars, None) != "{":
+                return None
+            name = ""
+            for char in chars:
+                if char == "}":
+                    break
+                name += char
+            else:
+                return None
+            if not _ENV_VARIABLE.fullmatch(name):
+                return None
+            if prefix is None:
+                prefix = "".join(word)
+            word.append("${" + name + "}")
+            started = True
         elif quote:
             if char == '"':
                 quote = ""
@@ -3420,11 +3455,29 @@ def _env_split(value: str) -> list[str] | None:
     return words
 
 
+def _expansion_is_a_value(word: _Expanded) -> bool:
+    """Whether env reads the ${VARIABLE} in `word` only as an assignment or option value, never as a split string."""
+    if _ASSIGNMENT.match(word.prefix):
+        return True
+    if word.prefix.startswith("--"):
+        option, equals, _ = word.prefix.partition("=")
+        return bool(equals) and option in _ENV_VALUED_LONG and option not in _ENV_SPLIT
+    if word.prefix.startswith("-"):
+        for flag in word.prefix[1:]:
+            if flag in _ENV_VALUED_SHORT:
+                return flag != "S"
+    return False
+
+
 def _env_command(args: list[str]) -> list[str] | None:
-    """The command `env <args>` runs, with -S/--split-string values split back in."""
+    """The command `env <args>` runs, with -S/--split-string values split back in.
+
+    None where an `env -S` ${VARIABLE} could change which command that is."""
     args = list(args)
     while args:
         word = args.pop(0)
+        if isinstance(word, _Expanded) and not _expansion_is_a_value(word):
+            return None
         if word == "--":
             break
         if _ASSIGNMENT.match(word) or word == "-":
@@ -3436,7 +3489,7 @@ def _env_command(args: list[str]) -> list[str] | None:
                     return None
                 value = args.pop(0)
             if option in _ENV_SPLIT:
-                split = _env_split(value)
+                split = None if isinstance(value, _Expanded) else _env_split(value)
                 if split is None:
                     return None
                 args[:0] = split
@@ -3452,12 +3505,13 @@ def _env_command(args: list[str]) -> list[str] | None:
                         return None
                     value = args.pop(0)
                 if flag == "S":
-                    split = _env_split(value)
+                    split = None if isinstance(value, _Expanded) else _env_split(value)
                     if split is None:
                         return None
                     args[:0] = split
                 break
-    return list(itertools.dropwhile(lambda word: _ASSIGNMENT.match(word), args))
+    command = list(itertools.dropwhile(lambda word: _ASSIGNMENT.match(word), args))
+    return None if command and isinstance(command[0], _Expanded) else command
 
 
 def _command_name(command: str) -> str | None:
@@ -3477,6 +3531,9 @@ def _command_name(command: str) -> str | None:
         if verb in _SHELLS:
             parsed = _shell_c_script(words[1:])
             if parsed is not None:
+                script = next(index for index, word in enumerate(words) if word is parsed[0])
+                if any(isinstance(word, _Expanded) for word in words[1 : script + 1]):
+                    return None
                 return _command_name(parsed[0])
         return verb
     return None
