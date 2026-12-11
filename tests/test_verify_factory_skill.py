@@ -595,6 +595,47 @@ def test_verify_factory_source_paths_cover_documented_cli_and_dashboard_entry_po
         assert qa_only not in all_seeded, qa_only
 
 
+
+def _seeded_job_ids(lane_dir: Path) -> dict[str, list[str]]:
+    lane = _lane()
+    run = lane_dir / "run"
+    run.mkdir(parents=True)
+    lane.seed(run, time.time())
+    config, job_states, poll_seconds, orch = lane.dashboard_cli.load_config(None, "qa-lane")
+    snapshot = lane.dashboard_cli.collect(
+        run / "orch.db", now=time.time(), evals_dir=run / "evals", refresh_seconds=config.refresh_seconds,
+        job_states=job_states, poll_seconds=poll_seconds, orch=orch,
+    )
+    tickets = json.loads(dashboard.tickets_json(snapshot))["tickets"]
+    return {
+        key.split("#")[1]: ["".join(job["job_parts"]) for visit in record["visits"] for job in visit["jobs"]]
+        for key, record in tickets.items() if key in ("maxharris1/factory#4", "maxharris1/factory#5")
+    }
+
+
+def test_mission_control_journey_selects_by_address_and_falls_back_on_a_foreign_job(tmp_path: Path) -> None:
+    doc = (FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8")
+    step = _driving_step(doc, "Ticket selection.")
+    for phrase in (
+        "Click the oldest cell, `build r1 claude`: the address becomes `#t=maxharris1%2Ffactory%234&job=`",
+        "Press the browser's Back button: the address is `#t=maxharris1%2Ffactory%234` again and only the "
+        "`fix r1 claude live` cell has `aria-current=\"true\"`",
+        "the `qa r1 passed` cell's link",
+        "Open `/ticket.html#t=maxharris1%2Ffactory%234&job=<that id>`",
+        "only the `fix r1 claude live` cell has `aria-current=\"true\"`, the `Live run` panel "
+        "(`[data-sec=\"liverun\"]`) is visible in `section#tk-view`, and the address still ends `&job=<that id>`",
+        "the click and Back load no new document",
+        "a script error here fails the journey",
+    ):
+        assert phrase in step, phrase
+    assert "lib/dashboard_static/js/ticket_view.js" in parse_source_paths(doc)
+
+    jobs = _seeded_job_ids(tmp_path)
+    assert [len(job) for job in jobs["4"]] == [32, 32, 32]
+    (foreign,) = jobs["5"]
+    assert len(foreign) == 32 and foreign not in jobs["4"]
+
+
 INBOX_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_order"
 INBOX_ORDER = {
     "inbox-order-initial": {

@@ -4,6 +4,7 @@
 .tb-title{min-width:0;overflow:hidden;text-overflow:ellipsis;font-family:var(--sans);font-size:14px;color:var(--text-2)}
 .tb-strip{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0;padding:0;list-style:none}
 .tb-cell{padding:2px 8px;white-space:nowrap;color:var(--text);background:var(--field);border:1px solid var(--line-hi)}
+.tb-pick{color:inherit;text-decoration:none}
 .tb-cell.live{color:var(--accent);border-color:var(--accent)}
 .tb-cell[aria-current="true"]{box-shadow:inset 0 -2px 0 var(--accent)}
 .tb-cell.tb-then{color:var(--muted);background:transparent;border-style:dashed;border-color:var(--line)}
