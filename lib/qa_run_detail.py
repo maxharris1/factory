@@ -12,15 +12,16 @@ import json
 import math
 import re
 import sqlite3
+from itertools import islice
 from typing import get_args
 
-from lib.brief.qa import design_ref_ok
+from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, design_ref_ok
 from lib.dashboard import _id_parts, _qa_agent_url
 from lib.dashboard_telemetry import _text
 from lib.dispatch.schema import QA_LANE_STATES
 from lib.factory_md import _SKILL
 from lib.job_detail import as_object, load_row
-from lib.qa_cloud import FALLBACK_METHODS, LANE_STATUSES, SliceKind
+from lib.qa_cloud import FALLBACK_METHODS, LANE_STATUSES, SCENARIO_RESULTS, Cause, SliceKind, qa_id, save_name
 
 REASON_LIMIT = 200
 RULED_BY_LIMIT = 64
@@ -30,6 +31,13 @@ METHOD_LIMIT = 64
 CRITERION_LIMIT = 32
 DESIGN_REFS_MAX = 12
 NOT_LIVE_MAX = 20
+STEPS_LIMIT = 600
+PACK_LIMIT = 64
+SAVE_MAX = 20
+OBSERVED_LIMIT = 1000
+FINDING_LIMIT = 600
+FINDINGS_MAX = 12
+REPEATS_MAX = 10
 
 _SHA = re.compile(r"[0-9a-f]{7,40}")
 _CRITERION = re.compile(r"ac-[1-9][0-9]*")
@@ -38,6 +46,10 @@ _LANE_KINDS = frozenset(get_args(SliceKind))
 _LANE_STATES = frozenset(QA_LANE_STATES)
 _LANE_STATUSES = frozenset(LANE_STATUSES)
 _FALLBACK_METHODS = frozenset(FALLBACK_METHODS)
+_QA_ID = re.compile(r"qa-[1-9][0-9]{0,8}")
+_SCENARIO_RESULTS = frozenset(SCENARIO_RESULTS)
+_CAUSES = frozenset(get_args(Cause))
+_FINDING_TAGS = frozenset(("[blocking]", "[follow-up]"))
 
 
 def read_qa_run_detail(connection: sqlite3.Connection, run_id: str) -> dict | None:
@@ -52,6 +64,7 @@ def read_qa_run_detail(connection: sqlite3.Connection, run_id: str) -> dict | No
         return None
     row = dict(zip([column[0] for column in cursor.description], found))
     detail = _job_detail(connection, row["job_id"]) if "jobs" in tables else {}
+    lanes = _lane_rows(connection, run_id, tables)
     return {
         "run": _id_parts(run_id),
         "repo": row["repo"],
@@ -72,7 +85,8 @@ def read_qa_run_detail(connection: sqlite3.Connection, run_id: str) -> dict | No
         "finished_at": row["finished_at"],
         "design_refs": _design_refs(detail.get("design_refs")),
         "not_live": _not_live(detail.get("not_live")),
-        "lanes": _lanes(connection, run_id, tables),
+        "scenarios": _scenarios(detail, lanes),
+        "lanes": [_lane(lane) for lane in lanes],
     }
 
 
@@ -122,7 +136,7 @@ def _not_live(value: object) -> list[dict[str, str | None]]:
     return entries
 
 
-def _lanes(connection: sqlite3.Connection, run_id: str, tables: set[str]) -> list[dict[str, object]]:
+def _lane_rows(connection: sqlite3.Connection, run_id: str, tables: set[str]) -> list[dict[str, object]]:
     if "qa_lanes" not in tables:
         return []
     telemetry = (
@@ -142,7 +156,97 @@ def _lanes(connection: sqlite3.Connection, run_id: str, tables: set[str]) -> lis
         (run_id,),
     )
     columns = [column[0] for column in cursor.description]
-    return [_lane(dict(zip(columns, found))) for found in cursor.fetchall()]
+    return [dict(zip(columns, found)) for found in cursor.fetchall()]
+
+
+def _scenarios(detail: dict[str, object], lanes: list[dict[str, object]]) -> list[dict[str, object]]:
+    live = detail.get("live")
+    if not isinstance(live, list):
+        return []
+    new = detail.get("new")
+    new_ids = {item for item in new if isinstance(item, str)} if isinstance(new, list) else set()
+    latest = {lane["slice"]: lane for lane in sorted(lanes, key=lambda row: (row["slice"], row["attempt"]))}
+    asked: dict[str, object] = {}
+    head: dict[str, dict] = {}
+    base: dict[str, tuple[str, dict]] = {}
+    for lane in latest.values():
+        kind = lane["kind"]
+        if kind == "head":
+            for item in _lane_scenarios(lane["scenarios"]):
+                asked.setdefault(item, lane["lane_no"])
+        if lane["state"] != "reported":
+            continue
+        reported = _json_object(lane["result"]).get("scenarios")
+        for item in reported if isinstance(reported, list) else ():
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                if kind == "head":
+                    head[qa_id(item["id"])] = item
+                else:
+                    base[qa_id(item["id"])] = (kind, item)
+    entries = []
+    seen: set[str] = set()
+    for item in live:
+        if not isinstance(item, dict):
+            continue
+        scenario_id = item.get("id")
+        if not isinstance(scenario_id, str) or not _QA_ID.fullmatch(scenario_id) or scenario_id in seen:
+            continue
+        seen.add(scenario_id)
+        reported = head.get(scenario_id, {})
+        base_kind, base_reported = base.get(scenario_id, (None, {}))
+        entries.append({
+            "id": scenario_id,
+            "criterion": _criterion(item.get("criterion")),
+            "steps": _scrub(item.get("steps"), STEPS_LIMIT),
+            "pass_test": _scrub(item.get("passes"), STEPS_LIMIT),
+            "pack": _pack(item.get("pack")),
+            "save": _save(item.get("saves")),
+            "is_new": scenario_id in new_ids,
+            "asked_lane_no": asked.get(scenario_id),
+            "result": _enum_or_none(reported.get("result"), _SCENARIO_RESULTS),
+            "cause": _enum_or_none(reported.get("cause"), _CAUSES),
+            "repeats": _repeats(reported.get("repeats")),
+            "observed": _scrub(reported.get("observed"), OBSERVED_LIMIT),
+            "findings": _findings(reported.get("findings")),
+            "base_result": _enum_or_none(base_reported.get("result"), _SCENARIO_RESULTS),
+            "base_kind": base_kind,
+        })
+    return entries
+
+
+def _criterion(value: object) -> str | None:
+    if isinstance(value, str) and len(value) <= CRITERION_LIMIT and _CRITERION.fullmatch(value):
+        return value
+    return None
+
+
+def _pack(value: object) -> str | None:
+    return "none" if value is None or value == "" else _scrub(value, PACK_LIMIT)
+
+
+def _save(value: object) -> list[str]:
+    phrases = value[:SAVE_MAX] if isinstance(value, list) else []
+    named = [name for name in (save_name(item) for item in phrases if isinstance(item, str)) if name]
+    return list(dict.fromkeys([*named, AFTER_SCREENSHOT, PASS_OUTPUT]))
+
+
+def _repeats(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value <= REPEATS_MAX else None
+
+
+def _findings(value: object) -> list[dict[str, str | None]]:
+    if not isinstance(value, list):
+        return []
+    tagged = (item for item in value if isinstance(item, dict) and _enum_or_none(item.get("tag"), _FINDING_TAGS))
+    return [
+        {
+            "tag": item["tag"],
+            "steps": _scrub(item.get("steps"), FINDING_LIMIT),
+            "expected": _scrub(item.get("expected"), FINDING_LIMIT),
+            "observed": _scrub(item.get("observed"), FINDING_LIMIT),
+        }
+        for item in islice(tagged, FINDINGS_MAX)
+    ]
 
 
 def _lane(row: dict[str, object]) -> dict[str, object]:
