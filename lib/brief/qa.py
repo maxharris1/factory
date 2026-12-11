@@ -9,13 +9,12 @@ from typing import Literal
 from lib.brief.common import _REPO, _SKILL, _URL, BriefError, code_span, fenced
 from lib.factory_md import QA_RUNNERS, QaEvidence, QaLane
 from lib.pstack_pin import FACTORY_DIR
-from lib.qa_storage import LaneLinks, UploadLink, pack_key
+from lib.qa_storage import PASS_OUTPUT, LaneLinks, UploadLink, pack_key
 
 LaneKind = Literal["head", "regression", "base-check"]
 
 RESULT = "result.json"
 AFTER_SCREENSHOT = "after-screenshot.png"
-PASS_OUTPUT = "pass-test-output.txt"
 RECEIPTS = (AFTER_SCREENSHOT, PASS_OUTPUT)
 WORKTREE = "/tmp/lane-worktree"
 SCENARIO_MARKER_CAP = 256
