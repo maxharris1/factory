@@ -1548,6 +1548,7 @@ class QaWorker:
         links = links_for_lane(
             row.run_id, row.lane_no, pack_ids(scenarios), plan.qa.timeout_minutes * 60,
             storage=self.storage(plan.repo), repo=plan.repo,
+            scenario_ids=() if runner == LOCAL_DOCKER_RUNNER else [s.id for s in scenarios],
         )
         facts = LaneFacts(
             repo=plan.repo,
