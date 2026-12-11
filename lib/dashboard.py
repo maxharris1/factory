@@ -163,7 +163,8 @@ its lanes launching or running. `queued` is {repo, count} of queued qa
 jobs per repo, by repo. `lanes` lists the launching and running lanes,
 newest started first, then up to RECENT_QA_LANES other lanes that finished
 within QA_LANE_WINDOW seconds, newest finished first. Each is {repo,
-ticket_id, run, lane, lane_no, runner, state, agent_url, has_stream}.
+ticket_id, run, lane, lane_no, runner, state, agent_url, has_stream,
+scenarios, telemetry}.
 `repo` and `ticket_id` come from the lane's qa_runs row, or None without
 one. `run` and `lane` are the run and lane ids as two 16-character halves,
 or None when an id is not 32 hex. A page can open `/replay/<lane_id>` from
@@ -174,8 +175,12 @@ label is numeric, no userinfo, only characters from a strict allowlist and
 no secret-shaped part, else it is None. It is a QaAgentUrl, so the final
 scrub keeps it. `has_stream` is true when a job_telemetry row keyed by the
 lane_id has a non-empty replay_dir. It is false when that table or column
-is missing. Missing tables read as no runs, no open lanes, no queued jobs
-and no lanes.
+is missing. `scenarios` is the lane's asked scenario ids, each through
+`_qa_scenario_id`, or [] when qa_lanes.scenarios is null, not a JSON list of
+strings, or absent. `telemetry` is lib/dashboard_telemetry.py's summary of
+the job_telemetry row whose job_id equals the lane_id for a launching or
+running lane, else null (a finished lane, or no such row). Missing tables
+read as no runs, no open lanes, no queued jobs and no lanes.
 
 Ticket rows (#670, #671): each status.json `tickets` row carries
 `state_age_seconds`, its record's value below (null when unknown), and
@@ -183,6 +188,7 @@ Ticket rows (#670, #671): each status.json `tickets` row carries
 (both null when the ticket is not shipped; `shipped_at` is also null when
 the time is unknown). An `abandoned` ticket with a stored `closed_at` (#991)
 counts its current visit, and so its age and `stopped.at`, from that close.
+Each row also carries `spend`, its record's value below.
 
 Urgent (#3294): each `tickets` row carries `urgent`, its ticket_priority
 mark looked up by lowercased repo and ticket id; false with no mark or no
@@ -214,7 +220,9 @@ every <, > and & is written as a JSON escape:
     {schema: 1, generated_at_epoch, tickets: {"<repo>#<ticket_id>": record}}
     record:   {repo, ticket_id, state, state_age_seconds, round, hops,
                off_chart_count, terminal, hops_to_shipped, all_durations_known,
-               visits, shipped, stopped, jobs, qa}
+               visits, shipped, stopped, spend, jobs, qa}
+    spend:    {jobs, tokens_in, tokens_out, cost_usd} over every job the
+               ticket ever had (ticket_totals), NO_SPEND with none
     visits:   job_flow's visits, unchanged: [{state, who, started_at,
                duration_seconds, time_known, off_chart, reason, current,
                jobs: [{job, action, recipient, exposure, suite_wait_seconds,
@@ -340,7 +348,7 @@ from lib.dashboard_flow import (
     stop_facts,
 )
 from lib.dashboard_telemetry import attach as attach_telemetry
-from lib.dashboard_telemetry import _maybe_count, read_telemetry, ticket_totals
+from lib.dashboard_telemetry import _maybe_count, read_telemetry, summaries, ticket_totals
 from lib.dashboard_usage import read_usage
 from lib.dispatch.constants import (
     CI_BASE_RED,
@@ -1352,8 +1360,17 @@ def _qa_scenarios(lanes: list[sqlite3.Row]) -> tuple[int, int]:
     return passed, total
 
 
+def _qa_lane_scenarios(connection: sqlite3.Connection, table: str = "") -> str:
+    columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(qa_lanes)")}
+    return f"{table}scenarios" if "scenarios" in columns else "NULL AS scenarios"
+
+
 def _qa_scenario_id(value: str) -> str:
     return _clean(value if value.startswith("qa-") else qa_id(value), 64)
+
+
+def _qa_asked(raw: object) -> list[str]:
+    return [_qa_scenario_id(item) for item in _list(_json(raw)) if isinstance(item, str) and item.strip()]
 
 
 def _qa_scenario_results(lanes: list[sqlite3.Row]) -> list[dict[str, str]]:
@@ -1380,12 +1397,7 @@ def _qa_scenario_results(lanes: list[sqlite3.Row]) -> list[dict[str, str]]:
             if not isinstance(raw_id, str) or not raw_id.strip() or outcome not in SCENARIO_RESULTS:
                 continue
             reported.setdefault(_qa_scenario_id(raw_id), outcome)
-        asked = [
-            _qa_scenario_id(item)
-            for item in _list(_json(lane["scenarios"]))
-            if isinstance(item, str) and item.strip()
-        ]
-        for sid in (*asked, *reported):
+        for sid in (*_qa_asked(lane["scenarios"]), *reported):
             if sid in reported and sid not in seen:
                 seen.add(sid)
                 entries.append({"id": sid, "result": reported[sid]})
@@ -1490,7 +1502,7 @@ def _qa_runs(
     lanes: dict[str, list[sqlite3.Row]] = {}
     if "qa_lanes" in tables and run_ids:
         for lane in connection.execute(
-            "SELECT run_id, slice, kind, attempt, scenarios, state, result FROM qa_lanes "
+            f"SELECT run_id, slice, kind, attempt, {_qa_lane_scenarios(connection)}, state, result FROM qa_lanes "
             "WHERE kind != 'base-check' AND run_id IN (SELECT value FROM json_each(?))",
             (json.dumps(run_ids),),
         ):
@@ -1684,9 +1696,10 @@ def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> l
         if {"job_id", "replay_dir"} <= telemetry else "0"
     )
     runs = "qa_runs" in tables
+    scenarios = _qa_lane_scenarios(connection, "l.")
     select = (
         f"SELECT {'r.repo, r.ticket_id' if runs else 'NULL AS repo, NULL AS ticket_id'}, l.run_id, l.lane_id, "
-        f"l.lane_no, l.runner, l.state, l.agent_url, {stream} AS has_stream FROM qa_lanes AS l "
+        f"l.lane_no, l.runner, l.state, l.agent_url, {scenarios}, {stream} AS has_stream FROM qa_lanes AS l "
         + ("LEFT JOIN qa_runs AS r ON r.run_id = l.run_id " if runs else "")
     )
     rows = [
@@ -1699,6 +1712,8 @@ def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> l
             (now - QA_LANE_WINDOW, RECENT_QA_LANES),
         ),
     ]
+    open_states = ("launching", "running")
+    live = summaries(connection, [str(row["lane_id"]) for row in rows if row["state"] in open_states], now)
     return [
         {
             "repo": _clean(row["repo"], REPO_LIMIT) if row["repo"] is not None else None,
@@ -1710,6 +1725,8 @@ def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> l
             "state": _enum(row["state"], QA_LANE_STATES),
             "agent_url": _qa_agent_url(row["agent_url"]),
             "has_stream": bool(row["has_stream"]),
+            "scenarios": _qa_asked(row["scenarios"]),
+            "telemetry": live.get(str(row["lane_id"])) if row["state"] in open_states else None,
         }
         for row in rows
     ]
@@ -2241,7 +2258,9 @@ def _ship_holds(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[
 
 def _held_qa(connection: sqlite3.Connection, tables: set[str], run: sqlite3.Row) -> dict:
     lanes = connection.execute(
-        "SELECT slice, attempt, scenarios, result, state FROM qa_lanes WHERE run_id = ? AND kind = 'head'", (run["run_id"],)
+        f"SELECT slice, attempt, {_qa_lane_scenarios(connection)}, result, state FROM qa_lanes "
+        "WHERE run_id = ? AND kind = 'head'",
+        (run["run_id"],),
     ).fetchall() if run["state"] == "reported" and "qa_lanes" in tables else None
     passed, total = (None, None) if lanes is None else _qa_scenarios(lanes)
     return {
@@ -3133,6 +3152,7 @@ def _read_db(
     record_keys = _record_keys(ticket_info)
     for item, key in ticket_rows:
         item["record"] = record_keys[key]
+        item["spend"] = spent.get(key, dict(NO_SPEND))
         qa_rev = _qa_history_rev(qa_runs.history.get(key, []))
         if qa_rev is not None:
             item["qa_rev"] = qa_rev
@@ -3523,7 +3543,7 @@ def _ticket_record(
                 else int(max(0.0, shipped["at"] - began))
             ),
             revise_rounds=info.round,
-            **(totals or {"jobs": 0, "tokens_in": None, "tokens_out": None, "cost_usd": None}),
+            **(totals or NO_SPEND),
         )
     stopped = stop_facts(chart, flow, str(info.state), info.stuck)
     if stopped is not None:
@@ -3544,6 +3564,7 @@ def _ticket_record(
         "visits": visits,
         "shipped": shipped,
         "stopped": stopped,
+        "spend": totals or dict(NO_SPEND),
         "qa": qa,
     }
 

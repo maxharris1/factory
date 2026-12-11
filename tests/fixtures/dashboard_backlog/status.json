@@ -363,7 +363,13 @@
    "state_age_seconds": 3600,
    "shipped_at": null,
    "shipped_how": null,
-   "record": "maxharris1/cleffy#60"
+   "record": "maxharris1/cleffy#60",
+   "spend": {
+    "jobs": 0,
+    "tokens_in": null,
+    "tokens_out": null,
+    "cost_usd": null
+   }
   },
   {
    "repo": "maxharris1/cleffy",
@@ -384,7 +390,13 @@
    "state_age_seconds": 3600,
    "shipped_at": null,
    "shipped_how": null,
-   "record": "maxharris1/cleffy#51"
+   "record": "maxharris1/cleffy#51",
+   "spend": {
+    "jobs": 0,
+    "tokens_in": null,
+    "tokens_out": null,
+    "cost_usd": null
+   }
   },
   {
    "repo": "maxharris1/cleffy",
@@ -405,7 +417,13 @@
    "state_age_seconds": 3600,
    "shipped_at": null,
    "shipped_how": null,
-   "record": "maxharris1/cleffy#52"
+   "record": "maxharris1/cleffy#52",
+   "spend": {
+    "jobs": 0,
+    "tokens_in": null,
+    "tokens_out": null,
+    "cost_usd": null
+   }
   },
   {
    "repo": "maxharris1/cleffy",
@@ -426,7 +444,13 @@
    "state_age_seconds": 3600,
    "shipped_at": null,
    "shipped_how": null,
-   "record": "maxharris1/cleffy#53"
+   "record": "maxharris1/cleffy#53",
+   "spend": {
+    "jobs": 0,
+    "tokens_in": null,
+    "tokens_out": null,
+    "cost_usd": null
+   }
   },
   {
    "repo": "maxharris1/cleffy",
@@ -447,7 +471,13 @@
    "state_age_seconds": 3600,
    "shipped_at": null,
    "shipped_how": null,
-   "record": "maxharris1/cleffy#54"
+   "record": "maxharris1/cleffy#54",
+   "spend": {
+    "jobs": 0,
+    "tokens_in": null,
+    "tokens_out": null,
+    "cost_usd": null
+   }
   },
   {
    "repo": "maxharris1/cleffy",
@@ -468,7 +498,13 @@
    "state_age_seconds": 3600,
    "shipped_at": null,
    "shipped_how": null,
-   "record": "maxharris1/cleffy#131"
+   "record": "maxharris1/cleffy#131",
+   "spend": {
+    "jobs": 0,
+    "tokens_in": null,
+    "tokens_out": null,
+    "cost_usd": null
+   }
   }
  ],
  "running": [
