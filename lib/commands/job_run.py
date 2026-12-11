@@ -414,7 +414,7 @@ def _record_steer(
     placed: placed_run.PlacedRun, job_id: str, state: tuple[bool, str], log: Callable[[str], None]
 ) -> None:
     try:
-        retry_locked(lambda: placed.pool.record_steer(job_id, *state))
+        retry_locked(lambda: placed.pool.record_steer(job_id, *state, proof=placed.proof))
     except (QueueError, sqlite3.Error) as exc:
         log(f"steer flag: not recorded ({' '.join(str(exc).split())})")
 

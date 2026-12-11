@@ -1181,10 +1181,14 @@ class DevicePool:
             connection.commit()
         return row
 
-    def record_steer(self, job_id: str, steerable: bool, reason: str) -> None:
+    def record_steer(
+        self, job_id: str, steerable: bool, reason: str, *, proof: Proof | None = None
+    ) -> None:
         if reason not in STEER_REASONS:
             raise ValueError(f"unknown steer reason {reason!r}")
         with self.queue.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            require_latest_claim(connection, job_id, proof)
             connection.execute(
                 f"UPDATE {SLOTS_TABLE} SET steerable = ?, steer_reason = ? WHERE job_id = ?",
                 (int(steerable), reason, job_id),
