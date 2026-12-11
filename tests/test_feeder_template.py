@@ -2024,3 +2024,41 @@ def test_a_design_ref_keeps_its_literal_characters(line: str, refs: tuple[str, .
     assert parsed.defects == ()
     assert parsed.design_refs == refs
     assert parse_brief_design_refs(_render_ui_brief(text)) == refs
+
+
+BULK_EXPORT = "Fix the thing in lib/x.py.\n\nRisk: low\nPlan first: no\nDepends on: none\nFeatures: new:bulk-export\n\n" \
+    "## Acceptance criteria\n\n- [ ] qa(bulk-export): Export writes a zip.\n- [ ] qa(bulk-export): Export lists the notes.\n"
+
+
+def bulk_export_children(*depends: tuple[int, ...] | None) -> list[str]:
+    from lib.followups import SplitPart, split_issue, split_journeys
+
+    parent = parse_intake(BULK_EXPORT, ())
+    parts = tuple(
+        SplitPart(f"Part {n}", (criterion,), 10, dep)
+        for n, (criterion, dep) in enumerate(zip(parent.criteria, depends), 1)
+    )
+    return [
+        split_issue("7", "url", "77", n, part, "low", (), journeys)[1]
+        for n, (part, journeys) in enumerate(zip(parts, split_journeys(parts, parent.journeys)), 1)
+    ]
+
+
+def test_only_the_split_child_that_adds_a_journey_names_it_new() -> None:
+    first, second = bulk_export_children(None, None)
+    assert "Features: new:bulk-export\n" in first
+    assert "Features: bulk-export\n" in second
+
+
+def test_independent_split_children_each_add_the_journey() -> None:
+    first, second = bulk_export_children((), ())
+    assert "Features: new:bulk-export\n" in first and "Features: new:bulk-export\n" in second
+
+
+def test_a_split_child_using_a_journey_its_predecessor_added_is_fed(tmp_path: Path) -> None:
+    feeder, github = map_feeder(tmp_path)
+    github.dirs[MAP] = (*github.dirs[MAP], "bulk-export.md")
+    _, second = bulk_export_children(None, (1,))
+    github.issues[HOME] = [issue(8, template=False, body=second)]
+    report = feeder.feed_once()
+    assert len(report.fed) == 1 and report.refused == 0
