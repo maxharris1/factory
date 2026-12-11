@@ -12,7 +12,7 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args, runtime_checkable
 
@@ -47,6 +47,10 @@ _SCENARIO_ROW = re.compile(r"^\s*\|\s*(qa-[1-9][0-9]*)\s*\|(.*)\|\s*$")
 _RESULT_WORDS = ("Verified", "Failed", "Drift")
 _HTTPS_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 _QA_RESULTS = ("PASS", "PARTIAL", "FAIL", "BLOCKED")
+NOT_QA_REASON = "not tagged qa: (verified outside live QA)"
+_NOT_LIVE_MAX_ENTRIES = 20
+_NOT_LIVE_MAX_CRITERION = 32
+_NOT_LIVE_MAX_REASON = 200
 
 
 @dataclass(frozen=True)
@@ -311,6 +315,42 @@ def _design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
     return tuple(ref for ref in parse_brief_design_refs(ticket.brief_comment.body) if design_ref_ok(ref))
 
 
+def _not_live_payload(live: LiveScenarios | None) -> list[dict[str, str]]:
+    if live is None:
+        return []
+    return [
+        {
+            "criterion": item.criterion[:_NOT_LIVE_MAX_CRITERION],
+            "reason": item.reason[:_NOT_LIVE_MAX_REASON],
+        }
+        for item in live.not_live[:_NOT_LIVE_MAX_ENTRIES]
+    ]
+
+
+def _live_from_detail(detail: Mapping[str, object]) -> LiveScenarios:
+    from lib.evidence.scenarios import LiveScenarios, NotLive, Scenario
+
+    return LiveScenarios(
+        scenarios=tuple(
+            Scenario(
+                item["id"],
+                item["criterion"],
+                item["steps"],
+                item["passes"],
+                item["pack"],
+                tuple(item["saves"]),
+            )
+            for item in detail.get("live") or ()
+        ),
+        regression=tuple(detail.get("regression") or ()),
+        new=tuple(detail.get("new") or ()),
+        not_live=tuple(
+            NotLive(item["criterion"], item["reason"])
+            for item in detail.get("not_live") or ()
+        ),
+    )
+
+
 def _base_commit(diff: HeadDiff | None, ticket: TrackedTicket, head: str) -> str | None:
     if diff is not None and diff.base_commit is not None and diff.base_commit != head:
         return diff.base_commit
@@ -569,6 +609,7 @@ class QaCoordinator:
             ],
             "regression": [qa_id for qa_id in (live.regression if live else ()) if qa_id in run.scenario_ids],
             "new": [qa_id for qa_id in (live.new if live else ()) if qa_id in run.scenario_ids],
+            "not_live": _not_live_payload(live),
             "run_id": run_id,
             "pr_number": ticket.pr_number,
         }
@@ -637,15 +678,32 @@ class QaCoordinator:
 
     def _live(self, ticket: TrackedTicket) -> LiveScenarios | None:
         from lib.evidence.criteria import issue_criteria
-        from lib.evidence.scenarios import LiveScenarios, qa_scenarios
+        from lib.evidence.scenarios import LiveScenarios, NotLive, qa_scenarios
+        from lib.journeys import QaPlan
 
+        criteria = issue_criteria(ticket.issue_body)
         found = qa_scenarios(
             ticket.brief_comment,
-            issue_criteria(ticket.issue_body),
+            criteria,
             [comment for comment in ticket.comments if self._trusted_builder_post(ticket, comment)],
         )
         if not isinstance(found, LiveScenarios) or not found.scenarios:
             return None
+        if (
+            ticket.brief_comment is not None
+            and QaPlan.parse(ticket.brief_comment.body) is not None
+            and criteria is not None
+        ):
+            covered = {scenario.criterion for scenario in found.scenarios} | {
+                item.criterion for item in found.not_live
+            }
+            derived = tuple(
+                NotLive(criterion.id, NOT_QA_REASON)
+                for criterion in criteria
+                if criterion.id not in covered
+            )
+            if derived:
+                return replace(found, not_live=found.not_live + derived)
         return found
 
     def _trusted_builder_post(self, ticket: TrackedTicket, comment: Comment) -> bool:
@@ -885,8 +943,6 @@ class QaCoordinator:
                 return EnvFailed(sum(_env_failure(item) for item in rows))
 
     def retry(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
-        from lib.evidence.scenarios import LiveScenarios, Scenario
-
         qa = ticket.factory.qa
         assert qa is not None
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -906,17 +962,7 @@ class QaCoordinator:
             ).fetchone()
             detail = json.loads(job_detail.load_row(connection, last["job_id"], last["detail"]))
             scenarios = tuple(detail.get("scenarios") or ())
-            live = LiveScenarios(
-                scenarios=tuple(
-                    Scenario(
-                        item["id"], item["criterion"], item["steps"], item["passes"], item["pack"],
-                        tuple(item["saves"]),
-                    )
-                    for item in detail.get("live") or ()
-                ),
-                regression=tuple(detail.get("regression") or ()),
-                new=tuple(detail.get("new") or ()),
-            )
+            live = _live_from_detail(detail)
             connection.execute(
                 """
                 UPDATE qa_runs SET state = 'cancelled', reason = 'env-retry'
@@ -951,8 +997,6 @@ class QaCoordinator:
         generation: int,
         dedupe_key: str,
     ) -> None:
-        from lib.evidence.scenarios import LiveScenarios, Scenario
-
         qa = ticket.factory.qa
         if qa is None or head is None:
             return
@@ -984,17 +1028,7 @@ class QaCoordinator:
             return
         detail = json.loads(job_detail.load_row(connection, last["job_id"], last["detail"]))
         scenarios = tuple(detail.get("scenarios") or ())
-        live = LiveScenarios(
-            scenarios=tuple(
-                Scenario(
-                    item["id"], item["criterion"], item["steps"], item["passes"], item["pack"],
-                    tuple(item["saves"]),
-                )
-                for item in detail.get("live") or ()
-            ),
-            regression=tuple(detail.get("regression") or ()),
-            new=tuple(detail.get("new") or ()),
-        )
+        live = _live_from_detail(detail)
         self._queue_run(
             connection,
             ticket,
@@ -1025,8 +1059,6 @@ class QaCoordinator:
         head_patch_id: str | None,
         head_round: int | None,
     ) -> _RerunPlan | None:
-        from lib.evidence.scenarios import LiveScenarios, Scenario
-
         last = (
             None
             if head_skipped
@@ -1046,21 +1078,7 @@ class QaCoordinator:
             detail = json.loads(job_detail.load_row(connection, last["job_id"], last["detail"]))
             scenarios = tuple(detail.get("scenarios") or ())
             if scenarios:
-                live = LiveScenarios(
-                    scenarios=tuple(
-                        Scenario(
-                            item["id"],
-                            item["criterion"],
-                            item["steps"],
-                            item["passes"],
-                            item["pack"],
-                            tuple(item["saves"]),
-                        )
-                        for item in detail.get("live") or ()
-                    ),
-                    regression=tuple(detail.get("regression") or ()),
-                    new=tuple(detail.get("new") or ()),
-                )
+                live = _live_from_detail(detail)
                 return _RerunPlan(
                     run=Run(last["scope"], scenarios),
                     runner=str(last["runner"]),
