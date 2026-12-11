@@ -35,6 +35,8 @@ LIVE_STATE_ENV_PREFIXES = ("ORCH_", "FACTORY_", "LINEAR_WEBHOOK_", "XDG_")
 _live_state_env: dict[str, str] = {}
 _unguarded_env: dict[str, str] = {}
 
+_TESTS_DIR = Path(__file__).resolve().parent
+
 FAST_TEST_FILES: frozenset[str] = frozenset({
     "test_factory_md.py",
     "test_orch_yml.py",
@@ -45,7 +47,15 @@ FAST_TEST_FILES: frozenset[str] = frozenset({
     "test_spec_approved_ready.py",
     "test_fast_tests.py",
     "test_repo_invariants.py",
+    "golden/test_shell_golden.py",
 })
+
+
+def _fast_test_key(path: Path) -> str:
+    resolved = path.resolve()
+    if resolved.is_relative_to(_TESTS_DIR):
+        return resolved.relative_to(_TESTS_DIR).as_posix()
+    return path.name
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -67,7 +77,7 @@ def unguarded_env() -> dict[str, str]:
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
-        if item.path.name in FAST_TEST_FILES:
+        if _fast_test_key(item.path) in FAST_TEST_FILES:
             item.add_marker(pytest.mark.fast)
         if any(
             "chrome" in str(m.kwargs.get("reason", "")).lower()
