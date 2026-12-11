@@ -83,7 +83,8 @@ def _state(markup: str) -> list[tuple[str, set[str]]]:
     line = re.search(r'<div class="tb-state">(.*?)</div>', markup, re.S)
     assert line, "the band holds a state line"
     say = re.search(r'<span class="(tb-say[^"]*)">(.*?)</span>', line.group(1), re.S)
-    facts = re.findall(r'<span class="tb-fact[^"]*"><span class="tb-label">(.*?)</span><span class="([^"]*)">(.*?)</span>',
+    facts = re.findall(r'<(?:span|button) class="tb-fact[^"]*"[^>]*><span class="tb-label">(.*?)</span>'
+                       r'<span class="([^"]*)">(.*?)</span>',
                        line.group(1), re.S)
     return [(_text(say.group(2)), set(say.group(1).split()) - {"tb-say"})] + [
         (f"{_text(label)} {_text(fact)}", set(cls.split()) - {"tb-val"}) for label, cls, fact in facts]
@@ -155,3 +156,106 @@ def test_the_live_journey_opens_a_ticket_with_no_jobs_and_checks_no_runs_yet(tmp
                   "`no runs yet`", "no `li.tb-cell` other than `li.tb-then`", "band-empty.png"):
         assert token in step, token
     assert "browser-events.json" in _journey_step(drive, "Proof")
+
+
+SECTIONS = ("journey", "checks", "next")
+
+
+def _sections(tmp_path: Path, clicks: list[str], poll: bool = False) -> dict:
+    tmp_path.mkdir(exist_ok=True)
+    actions = [["click", {"attr": {"data-band": name}}] for name in clicks] + ([["poll", {}]] if poll else [])
+    markup = _run(tmp_path, _with_ci(_live_fixture(tmp_path), "601"), _query(RUNNING), actions)["html"]["storyview"]
+    band, rest = markup.split('<nav class="jd-crumb"', 1)
+    toggles = dict(re.findall(r'<button class="tb-fact tb-toggle" data-band="(\w+)" type="button" aria-expanded="(\w+)">',
+                              band))
+    shown = re.findall(r'<section class="jd-panel[^"]*" data-sec="(\w+)"[^>]*?( hidden)?>', band)
+    return {"toggles": toggles, "open": [sec for sec, hidden in shown if not hidden],
+            "in_band": [sec for sec, _ in shown], "outside": re.findall(r'data-sec="(journey|checks|next)"', rest)}
+
+
+@needs_node
+def test_the_journey_checks_and_next_panels_live_closed_in_the_band(tmp_path: Path) -> None:
+    seen = _sections(tmp_path, [])
+    assert seen["in_band"] == list(SECTIONS)
+    assert seen["outside"] == []
+    assert seen["open"] == []
+    assert seen["toggles"] == dict.fromkeys(SECTIONS, "false")
+
+
+@needs_node
+def test_opening_a_section_closes_the_other_and_a_second_click_closes_it(tmp_path: Path) -> None:
+    assert _sections(tmp_path / "one", ["journey"])["open"] == ["journey"]
+    seen = _sections(tmp_path / "two", ["journey", "checks"])
+    assert seen["open"] == ["checks"]
+    assert seen["toggles"] == {"journey": "false", "checks": "true", "next": "false"}
+    assert _sections(tmp_path / "again", ["next", "next"])["open"] == []
+
+
+@needs_node
+def test_the_open_section_survives_the_poll(tmp_path: Path) -> None:
+    seen = _sections(tmp_path, ["journey", "checks"], poll=True)
+    assert seen["open"] == ["checks"]
+    assert seen["toggles"]["checks"] == "true"
+
+
+@needs_node
+def test_each_section_holds_the_panel_it_held_before(tmp_path: Path) -> None:
+    markup = _run(tmp_path, _with_ci(_live_fixture(tmp_path), "601"), _query(RUNNING))["html"]["storyview"]
+    band = markup.split('<nav class="jd-crumb"', 1)[0]
+    assert '<canvas class="jd-journey"' in band
+    assert "Checks on PR #601" in band
+    assert "What can happen next" in band and 'class="jd-next"' in band
+
+
+SEEDED_LIVE = "maxharris1/factory#4"
+
+
+def _seeded_snapshot(tmp_path: Path) -> dict:
+    from lib import dashboard_cli
+
+    run = tmp_path / "run"
+    _lane().seed(run, time.time())
+    config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
+    return dashboard_cli.collect(run / "orch.db", now=time.time(), evals_dir=run / "evals",
+                                 refresh_seconds=config.refresh_seconds, job_states=job_states,
+                                 poll_seconds=poll_seconds, orch=orch)
+
+
+def _open_panel(markup: str) -> tuple[str, str, str]:
+    band = markup.split('<nav class="jd-crumb"', 1)[0]
+    opened = [(sec, body) for sec, hidden, body in
+              re.findall(r'<section class="jd-panel[^"]*" data-sec="(\w+)"( hidden)?>(.*?)</section>', band, re.S)
+              if not hidden]
+    assert len(opened) == 1, opened
+    sec, body = opened[0]
+    count = re.search(r'<span class="count">(.*?)</span>(?:<a|</h2>)', body, re.S)
+    return sec, _text(re.search(r'<span class="t">(.*?)</span>', body, re.S).group(1)), _text(count.group(1))
+
+
+@needs_node
+def test_the_band_step_quotes_what_the_seeded_live_ticket_shows(tmp_path: Path) -> None:
+    snapshot = _seeded_snapshot(tmp_path)
+    clicks = [["click", {"attr": {"data-band": name}}] for name in ("journey", "checks")]
+    shut = _run(tmp_path / "shut", snapshot, _query(SEEDED_LIVE))["html"]["storyview"]
+    journey = _run(tmp_path / "journey", snapshot, _query(SEEDED_LIVE), clicks[:1])["html"]["storyview"]
+    checks = _run(tmp_path / "checks", snapshot, _query(SEEDED_LIVE), clicks)["html"]["storyview"]
+    step = _journey_step(_section((FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8"),
+                                  "Driving it with verify-factory"), "Ticket band")
+
+    band = _band(shut)
+    quoted = [f"`.tb-id` reads `{band['id']}`", f"`.tb-title` reads `{band['title']}`"]
+    quoted += [f"`{cell['text']}`" for cell in band["cells"]]
+    say, *facts = _state(shut)
+    quoted.append(f"`.tb-say` reading `{say[0]}`")
+    quoted += ["`" + re.sub(r"^journey \d.*", "journey <duration>", fact) + "`" for fact, _ in facts]
+    assert _open_panel(journey)[:2] == ("journey", "Journey")
+    sec, heading, count = _open_panel(checks)
+    quoted.append(f"`[data-sec={sec}]` (`{heading}`, `{count}`)")
+    shipped = _run(tmp_path / "shipped", snapshot, _query("maxharris1/factory#5"))["html"]["storyview"]
+    qa_cell = next(cell["text"] for cell in _band(shipped)["cells"] if cell["text"].startswith("qa "))
+    quoted += [f"`{qa_cell}` cell", "the state line reads `" + next(f for f, _ in _state(shipped) if f.startswith("QA ")) + "`"]
+    stuck = _run(tmp_path / "stuck", snapshot, _query("maxharris1/factory#6"))["html"]["storyview"]
+    stuck_say, stuck_cls = _state(stuck)[0]
+    quoted.append(f"`.tb-say` reads `{stuck_say}` with class `{' '.join(sorted(stuck_cls))}`")
+    for token in quoted:
+        assert token in step, token

@@ -966,12 +966,15 @@ STORY_LAYOUT = r"""
 """
 
 
-def _open_story(chrome: _Chrome, site: _Site, address: str = RUNNING) -> None:
+def _open_story(chrome: _Chrome, site: _Site, address: str = RUNNING, band: str | None = None) -> None:
     chrome.send("Page.navigate", chrome.session, url=site.url("ticket.html" + _query(address)))
     chrome.wait_for("location.pathname === '/ticket.html' && document.readyState === 'complete' && "
                     "document.getElementById('link-text').textContent === 'LIVE' && "
                     "!!document.querySelector('#storyview article.st-page')", f"the story of {address}")
     chrome.run("document.fonts.ready.then(() => true)")
+    if band:
+        chrome.run(f"document.querySelector('#storyview .tb-toggle[data-band={band}]').click()")
+        chrome.wait_for(f"!document.querySelector('#storyview .tb-band > [data-sec={band}]').hidden", f"the {band} section")
 
 
 @contextlib.contextmanager
@@ -1038,8 +1041,8 @@ def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
     assert scroll == {"page": 0, "wider": []}
     assert seen["strip"][3] - seen["strip"][1] == 40, seen
     assert len(seen["tiles"]) == 4 and len({tile[1] for tile in seen["tiles"]}) == 1, seen
-    assert seen["main_secs"] == ["journey", "story"], seen
-    assert seen["side_secs"] == ["liverun", "checks", "next"], seen
+    assert seen["main_secs"] == ["story"], seen
+    assert seen["side_secs"] == ["liverun"], seen
     assert seen["main"][1] == seen["side"][1] and seen["main"][2] + 16 == seen["side"][0], seen
     assert seen["side"][2] - seen["side"][0] == 380 and seen["side"][2] == seen["strip"][2], seen
     assert seen["tabs"] is False
@@ -1054,9 +1057,34 @@ def test_the_story_stacks_as_ticketphone_at_390(tmp_path: Path) -> None:
     assert seen["strip"][3] - seen["strip"][1] == 24, seen
     rows = sorted({tile[1] for tile in seen["tiles"]})
     assert len(seen["tiles"]) == 4 and len(rows) == 2, seen
-    assert [name for name, _ in seen["panels"]] == ["story", "checks", "next", "liverun", "journey"], seen
+    assert [name for name, _ in seen["panels"]] == ["story", "liverun"], seen
     assert {(box[0], box[2]) for _, box in seen["panels"]} == {(12, 378)}, seen
     assert seen["tabs"] is True
+
+
+BAND_SECTIONS = r"""
+(() => {
+  const band = document.querySelector('#storyview .tb-band');
+  return {height: Math.round(band.getBoundingClientRect().height),
+          open: [...band.querySelectorAll(':scope > [data-sec]')].filter(n => n.checkVisibility()).map(n => n.dataset.sec),
+          expanded: [...band.querySelectorAll('.tb-toggle[aria-expanded=true]')].map(b => b.dataset.band)};
+})()
+"""
+
+
+def test_a_band_toggle_opens_one_section_under_the_band_and_it_stays_open_across_polls(tmp_path: Path) -> None:
+    with _story_chrome(tmp_path) as (chrome, site):
+        _open_story(chrome, site)
+        closed = chrome.run(BAND_SECTIONS)
+        chrome.run("document.querySelector('#storyview .tb-toggle[data-band=journey]').click()")
+        journey = chrome.run(BAND_SECTIONS)
+        chrome.run("document.querySelector('#storyview .tb-toggle[data-band=checks]').click()")
+        checks = chrome.run(BAND_SECTIONS)
+        _story_rerendered(chrome, site)
+        polled = chrome.run(BAND_SECTIONS)
+    assert (closed["open"], journey["open"], checks["open"], polled["open"]) == ([], ["journey"], ["checks"], ["checks"])
+    assert polled["expanded"] == ["checks"]
+    assert polled["height"] == checks["height"] > closed["height"]
 
 
 @pytest.mark.parametrize("width", [1440, 390])
@@ -1144,7 +1172,6 @@ SIDE_FIT = r"""
   return {
     width: Math.round(side.getBoundingClientRect().width),
     tiles: document.querySelectorAll('.st-side .lr-tile').length,
-    jobs: document.querySelectorAll('.st-side .ci-job').length,
     overflow: [...side.querySelectorAll('*')]
       .filter(n => n.checkVisibility() && n.clientWidth > 0 && n.scrollWidth > n.clientWidth)
       .map(n => [n.tagName + '.' + n.className, n.clientWidth, n.scrollWidth]),
@@ -1164,7 +1191,7 @@ def test_the_story_side_column_fits_its_widgets_at_1440(tmp_path: Path) -> None:
     with _chrome(tmp_path, snapshot=snapshot) as (chrome, site):
         _open_story(chrome, site)
         seen = chrome.run(SIDE_FIT)
-    assert seen["width"] == 380 and seen["tiles"] == 4 and seen["jobs"] == 2, seen
+    assert seen["width"] == 380 and seen["tiles"] == 4, seen
     assert seen["overflow"] == [], seen
     assert seen["wrapped"] == [], seen
 
