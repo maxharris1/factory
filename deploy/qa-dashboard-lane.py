@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 from lib import dashboard_cli, item_owner, steer_control, telemetry, usage_readings, wait_brief  # noqa: E402
 from lib.dashboard import wait_key, write_snapshot_pages  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
+from lib.feeder import ensure_tables as ensure_feeder_tables  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
 
 REPO = "maxharris1/factory"
@@ -33,6 +34,8 @@ TICKETS = (
     ("5", "merged", 1, None, ("intake", "questions", "building", "review", "ship", "merged")),
     ("6", "stuck", 0, "the build never went green", ("intake", "questions", "building", "stuck")),
 )
+TITLES = {"4": "Show the live run on the ticket page", "5": "Publish QA evidence for each lane",
+          "6": "Retry the build on a fresh worker"}
 WEEKS = (
     {"max-interventions": 14, "first-pass-approve-rate": 0.62, "cycle-time-p50-hours": 1.4,
      "cycle-time-p90-hours": 5.25, "productive-cost-usd": 412.37, "wasted-cost-usd": 38.915},
@@ -328,6 +331,7 @@ def write_qa_evidence(root: Path, ticket: str = "5", run_id: str = QA_RUN["run_i
 def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float, evidence: Path | None = None) -> None:
     StateSchema(state_path=queue.path, connect=queue.connect).initialize()
     with queue.connect() as connection:
+        ensure_feeder_tables(connection)
         for ticket, state, review_round, stuck_reason, states in TICKETS:
             at = walked(states, now)
             connection.execute(
@@ -344,12 +348,17 @@ def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float, evidence
                 "VALUES (?, ?, ?, ?, ?, 'poller')",
                 [(REPO, ticket, before, after, at[after]) for before, after in zip((None, *states), states)],
             )
+            connection.execute(
+                "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, issue_created_at, "
+                "first_seen_at, seen_at, ticket_id) VALUES (?, ?, 'github', ?, 'claude', 'fed', 'low', ?, ?, ?, ?)",
+                (REPO.lower(), ticket, TITLES[ticket], at["intake"], at["intake"], at["intake"], ticket),
+            )
     at = walked(TICKETS[0][4], now)
     for state, action, recipient, handoff in IN_FLIGHT:
         clock[0] = at[state] + 5
         queue.enqueue(JobRequest(
             repo=REPO, ticket_id="4", action=action, recipient=recipient,
-            source_comment_id=f"qa-4-{action}", timeout_seconds=600,
+            source_comment_id=f"qa-4-{action}", timeout_seconds=600, detail='{"round": "1/2"}',
         ), dedupe_key=f"qa-lane-4-{action}")
         job = queue.claim(recipient)
         if handoff is not None:

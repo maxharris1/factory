@@ -1,0 +1,10 @@
+.tb-band{display:flex;flex-direction:column;gap:8px;min-width:0;padding:10px 16px;background:var(--panel);box-shadow:var(--elev);font:12px/1.5 var(--mono)}
+.tb-head{display:flex;align-items:baseline;gap:12px;min-width:0;white-space:nowrap}
+.tb-id{font-weight:600;color:var(--text)}
+.tb-title{min-width:0;overflow:hidden;text-overflow:ellipsis;font-family:var(--sans);font-size:14px;color:var(--text-2)}
+.tb-strip{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0;padding:0;list-style:none}
+.tb-cell{padding:2px 8px;white-space:nowrap;color:var(--text);background:var(--field);border:1px solid var(--line-hi)}
+.tb-cell.live{color:var(--accent);border-color:var(--accent)}
+.tb-cell[aria-current="true"]{box-shadow:inset 0 -2px 0 var(--accent)}
+.tb-cell.tb-then{color:var(--muted);background:transparent;border-style:dashed;border-color:var(--line)}
+.tb-sep,.tb-empty{color:var(--muted)}
