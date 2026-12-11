@@ -248,3 +248,20 @@ def test_a_checkpoint_is_emitted_once_across_polls_and_a_worker_restart(tmp_path
     assert (frames / f"{second_id}.jpg").read_bytes() == png(3, 3)
     timeline = (frames.parent / "timeline.jsonl").read_text().splitlines()
     assert [json.loads(line)["frame_id"] for line in timeline] == [first_id, second_id]
+
+
+@pytest.mark.parametrize("activity", [True, False], ids=["activity", "checkpoints-only"])
+def test_first_checkpoint_sets_has_browser_and_live_activity(
+    tmp_path: Path, replay_root: Path, activity: bool,
+) -> None:
+    lab = checkpoint_lab(tmp_path, replay_root, activity=activity)
+    text = "".join(chr(ord("a") + i % 26) for i in range(200))
+    lab.storage.objects[live_key("qa-1.png")] = png()
+    lab.storage.objects[live_key("qa-1.json")] = note("qa-1", text)
+    lab.tick()
+    query = f"SELECT has_browser, live_activity FROM {telemetry.TABLE} WHERE job_id = ?"
+    assert lab.run.rows(query, lane_id(lab)) == [(1, text[:120])]
+
+    lab.tick()
+    assert lab.run.rows(query, lane_id(lab)) == [(1, text[:120])]
+

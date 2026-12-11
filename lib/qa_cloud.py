@@ -1798,6 +1798,8 @@ class QaWorker:
             stream.written.add(str(fields["id"]))
             return True
 
+        browser = False
+        activity = None
         for sid, halves in pairs.items():
             pending = {kind: key for kind, key in halves.items() if key not in stream.settled}
             if not pending or (len(halves) == 1 and wait(next(iter(halves.values())))):
@@ -1835,14 +1837,23 @@ class QaWorker:
                 frame_id = stream.frames.add(
                     image, self.queue.now(), url="", title=sid, action="checkpoint", key_moment=True
                 )
-                if frame_id is not None and not emit(
-                    "browser", frame_id=frame_id, url="", action="checkpoint", key_moment=True, id=frame_key
-                ):
-                    return False
+                if frame_id is not None:
+                    if not emit(
+                        "browser", frame_id=frame_id, url="", action="checkpoint", key_moment=True, id=frame_key
+                    ):
+                        return False
+                    browser = True
             if checkpoint is not None and note_key not in stream.written:
-                if not emit("assistant", text=replay.scrub(checkpoint[1], CHECKPOINT_NOTE_TEXT), id=note_key):
+                text = replay.scrub(checkpoint[1], CHECKPOINT_NOTE_TEXT)
+                if not emit("assistant", text=text, id=note_key):
                     return False
+                activity = text[:LIVE_ACTIVITY_LIMIT]
             stream.settled.update(pending.values())
+        if browser or activity is not None:
+            with self.queue.connect() as connection:
+                _upsert_lane_telemetry(
+                    connection, row, repo, replay, self.queue.now(), activity=activity, browser=browser
+                )
         return True
 
     def _note(self, row: LaneRow, line: str) -> None:
@@ -2439,6 +2450,7 @@ class QaWorker:
 
 _CHECKPOINT_KEY = re.compile(r"([A-Za-z0-9._-]+)\.(png|json)")
 CHECKPOINT_NOTE_TEXT = 400
+LIVE_ACTIVITY_LIMIT = 120
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 _ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
@@ -2529,22 +2541,27 @@ def _written(path: Path) -> tuple[int, set[str]]:
 
 
 def _upsert_lane_telemetry(
-    connection: sqlite3.Connection, row: LaneRow, repo: str, replay: telemetry.Replay, now: float
+    connection: sqlite3.Connection, row: LaneRow, repo: str, replay: telemetry.Replay, now: float,
+    *, activity: str | None = None, browser: bool = False,
 ) -> None:
     connection.execute(
         f"""
         INSERT INTO {telemetry.TABLE} (
             job_id, bot, harness, repo, started_at, updated_at, elapsed_seconds, events, turns, tool_calls,
-            files_touched, commands, test_runs, tokens_in, tokens_cached, tokens_out, steps, replay_dir, parent_job_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '{{}}', 0, 0, 0, 0, 0, 0, '[]', ?, ?)
+            files_touched, commands, test_runs, tokens_in, tokens_cached, tokens_out, steps, replay_dir, parent_job_id,
+            live_activity, has_browser
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '{{}}', 0, 0, 0, 0, 0, 0, '[]', ?, ?, ?, ?)
         ON CONFLICT(job_id) DO UPDATE SET
             updated_at = excluded.updated_at, elapsed_seconds = excluded.elapsed_seconds,
-            events = excluded.events, replay_dir = excluded.replay_dir
+            events = excluded.events, replay_dir = excluded.replay_dir,
+            live_activity = COALESCE(excluded.live_activity, {telemetry.TABLE}.live_activity),
+            has_browser = COALESCE(excluded.has_browser, {telemetry.TABLE}.has_browser)
         WHERE {telemetry.TABLE}.parent_job_id = excluded.parent_job_id
         """,
         (
             row.lane_id, QA_RECIPIENT, row.runner, repo, row.started_at, now,
             max(0.0, now - row.started_at), replay.seq, str(replay.log.path.parent.absolute()), row.job_id,
+            activity, 1 if browser else None,
         ),
     )
 

@@ -25,7 +25,16 @@ from lib.dashboard_telemetry import _text
 from lib.dispatch.schema import QA_LANE_STATES
 from lib.factory_md import _SKILL
 from lib.job_detail import as_object, load_row
-from lib.qa_cloud import FALLBACK_METHODS, LANE_STATUSES, SCENARIO_RESULTS, Cause, SliceKind, qa_id, save_name
+from lib.qa_cloud import (
+    FALLBACK_METHODS,
+    LANE_STATUSES,
+    LOCAL_DOCKER_RUNNER,
+    SCENARIO_RESULTS,
+    Cause,
+    SliceKind,
+    qa_id,
+    save_name,
+)
 from lib.qa_storage import RESULT_NAME
 
 REASON_LIMIT = 200
@@ -357,6 +366,12 @@ def _findings(value: object) -> list[dict[str, str | None]]:
     ]
 
 
+def _feed(row: dict[str, object]) -> str | None:
+    if row["t_has_browser"] != 1:
+        return None
+    return "replay" if row["runner"] == LOCAL_DOCKER_RUNNER else "checkpoints"
+
+
 def _lane(row: dict[str, object], files: list[dict[str, object]] | None) -> dict[str, object]:
     result = _json_object(row["result"])
     return {
@@ -374,6 +389,7 @@ def _lane(row: dict[str, object], files: list[dict[str, object]] | None) -> dict
         "scenarios": _lane_scenarios(row["scenarios"]),
         "has_stream": isinstance(row["t_replay_dir"], str) and bool(row["t_replay_dir"]),
         "has_browser": row["t_has_browser"] == 1,
+        "feed": _feed(row),
         "elapsed_seconds": _elapsed_seconds(row["t_elapsed_seconds"], row["started_at"], row["finished_at"]),
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],

@@ -564,6 +564,7 @@ def test_a_lane_carries_telemetry_and_result_facts(tmp_path: Path) -> None:
         "scenarios": ["qa-1", "qa-2"],
         "has_stream": True,
         "has_browser": True,
+        "feed": "checkpoints",
         "elapsed_seconds": 42.5,
         "started_at": NOW - 600,
         "finished_at": NOW - 500,
@@ -596,6 +597,7 @@ def test_lanes_work_without_job_telemetry_or_newer_columns(tmp_path: Path) -> No
     assert len(detail["lanes"]) == 1
     lane = detail["lanes"][0]
     assert (lane["has_stream"], lane["has_browser"], lane["elapsed_seconds"]) == (False, False, 80.0)
+    assert lane["feed"] is None
 
     with sqlite3.connect(db) as connection:
         connection.execute("CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY, elapsed_seconds REAL NOT NULL)")
@@ -608,6 +610,7 @@ def test_lanes_work_without_job_telemetry_or_newer_columns(tmp_path: Path) -> No
     assert (lane_partial["has_stream"], lane_partial["has_browser"], lane_partial["elapsed_seconds"]) == (
         False, False, 33.5,
     )
+    assert lane_partial["feed"] is None
 
     with sqlite3.connect(db) as connection:
         detail_tuple = read_qa_run_detail(connection, RUN_ID)
@@ -617,6 +620,26 @@ def test_lanes_work_without_job_telemetry_or_newer_columns(tmp_path: Path) -> No
         connection.execute("DROP TABLE qa_lanes")
     detail_no_lanes = _detail(db)
     assert detail_no_lanes is not None and detail_no_lanes["lanes"] == []
+
+
+def test_lane_feed_names_replay_checkpoints_or_none(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={})
+    with sqlite3.connect(db) as connection:
+        for index, runner, has_browser in (
+            (1, "local-docker", 1),
+            (2, "claude-cloud", 1),
+            (3, "claude-cloud", None),
+            (4, "local-docker", 0),
+        ):
+            _add_lane(connection, lane_id=_lane_id(index), slice_no=index, lane_no=index, runner=runner)
+            if has_browser is not None:
+                _add_telemetry(connection, job_id=_lane_id(index), has_browser=has_browser)
+
+    detail = _detail(db)
+
+    assert detail is not None
+    assert [lane["feed"] for lane in detail["lanes"]] == ["replay", "checkpoints", None, None]
 
 
 def test_lane_untrusted_strings_are_scrubbed_and_capped(tmp_path: Path) -> None:
