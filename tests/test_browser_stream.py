@@ -29,6 +29,7 @@ from lib.browser_stream import (
     ConnectionClosed,
     FrameStore,
 )
+from lib.qa_cloud import _BrowserCapture
 
 TEXT, CONTINUATION, CLOSE, PING, PONG = 0x1, 0x0, 0x8, 0x9, 0xA
 
@@ -744,7 +745,7 @@ def target_info(target_id: str, url: str, title: str) -> dict:
 
 class Run(NamedTuple):
     cdp: FakeCdp
-    calls: list[tuple[str, str, str, bool]]
+    calls: list[tuple[str, str, str, bool, str | None]]
     directory: Path
 
 
@@ -752,7 +753,7 @@ def _record(tmp_path: Path, script: list[tuple[float, dict | None]], on_frame=No
     now = [0.0]
     cdp = FakeCdp(script, now)
     directory = tmp_path / "job"
-    calls: list[tuple[str, str, str, bool]] = []
+    calls: list[tuple[str, str, str, bool, str | None]] = []
     recorder = BrowserStreamRecorder(ENDPOINT, _store(telemetry.ReplayTarget(directory)),
                                      on_frame or (lambda *args: calls.append(args)), lambda: now[0],
                                      connect=lambda endpoint: cdp)
@@ -800,7 +801,7 @@ def test_throttle_writes_at_most_two_frames_a_second_latest_wins(tmp_path):
     assert [record["ts"] for record in records] == [0.0, 0.5, 1.0]
     assert list(_jpgs(run.directory).values()) == [b"jpeg 0", b"jpeg 5", b"jpeg 7"]
     assert all(later - earlier >= 0.5 for earlier, later in zip([r["ts"] for r in records], [r["ts"] for r in records][1:]))
-    assert [(frame_id, action, key) for frame_id, _, action, key in run.calls] == [
+    assert [(frame_id, action, key) for frame_id, _, action, key, _ in run.calls] == [
         ("000001", "frame", False), ("000002", "frame", False), ("000003", "frame", False)]
 
 
@@ -823,7 +824,7 @@ def test_key_moments_mark_the_next_written_frame(tmp_path, message, action):
     run = _record(tmp_path, [(0.0, frames(b"one")), (0.3, frames(b"two")), (0.4, message), (0.6, None)])
     records = _timeline(run.directory)
     assert [(record["action"], record["key_moment"]) for record in records] == [("frame", False), (action, True)]
-    assert run.calls[-1][2:] == (action, True)
+    assert run.calls[-1][2:4] == (action, True)
 
 
 @pytest.mark.parametrize("message", [
@@ -846,7 +847,7 @@ def test_key_moment_on_an_idle_page_lands_on_the_last_frame(tmp_path):
     assert [(record["frame_id"], record["action"], record["key_moment"]) for record in _timeline(run.directory)] == [
         ("000001", "frame", False), ("000001", "click", True)]
     assert list(_jpgs(run.directory)) == ["000001.jpg"]
-    assert run.calls == [("000001", "", "frame", False), ("000001", "", "click", True)]
+    assert run.calls == [("000001", "", "frame", False, None), ("000001", "", "click", True, None)]
 
 
 def test_url_and_title_come_from_the_watched_target_only(tmp_path):
@@ -858,7 +859,7 @@ def test_url_and_title_come_from_the_watched_target_only(tmp_path):
     ])
     [record] = _timeline(run.directory)
     assert (record["url"], record["title"]) == ("https://host.example/a", "Page A")
-    assert run.calls == [("000001", "https://host.example/a", "frame", False)]
+    assert run.calls == [("000001", "https://host.example/a", "frame", False, None)]
 
 
 def test_every_sent_method_is_allowlisted_and_none_is_input(tmp_path):
@@ -1046,7 +1047,7 @@ def test_a_key_moment_on_a_shown_frame_keeps_that_frames_page(tmp_path):
     ])
     assert [(record["url"], record["title"], record["action"]) for record in _timeline(run.directory)] == [
         (home, "Home", "frame"), (home, "Home", "error")]
-    assert run.calls[-1] == ("000001", home, "error", True)
+    assert run.calls[-1] == ("000001", home, "error", True, "boom")
 
 
 @pytest.mark.parametrize("before", [[], [(0.05, b"home changed")]])
@@ -1067,3 +1068,137 @@ def test_a_key_moment_on_a_pending_duplicate_of_the_shown_frame_reuses_it_before
     assert [record["ts"] for record in _timeline(run.directory)] == [0.0, 0.2, 0.5]
     assert list(_jpgs(run.directory).values()) == [b"A", b"B"]
     assert messages == []
+
+
+GH_TOKEN = "gh" + "p_" + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2"
+
+
+def _details(tmp_path: Path, directory: Path) -> tuple[list[str | None], list[str | None]]:
+    events = [json.loads(line) for line in (tmp_path / "state" / "stream.jsonl").read_text().splitlines()]
+    streamed = [item.get("detail") for item in events if item["kind"] == "browser"]
+    return streamed, [record.get("detail") for record in _timeline(directory)]
+
+
+def _error_run(tmp_path: Path, message: dict, session: telemetry.Session) -> tuple[list, list]:
+    frames = Frames()
+    run = _record(tmp_path, [(0.0, frames(b"one")), (0.3, frames(b"two")), (0.4, message), (0.6, None)],
+                  on_frame=session.record_browser_frame)
+    session.finish(0)
+    return _details(tmp_path, run.directory)
+
+
+@pytest.mark.parametrize(("details", "detail"), [
+    ({"text": "Uncaught", "exception": {"description": "TypeError: x is undefined\n    at main.js:1:2"}},
+     "TypeError: x is undefined"),
+    ({"text": "Uncaught", "exception": {"value": "\nthrown string\nsecond"}}, "thrown string"),
+    ({"text": "Uncaught boom", "exception": {"description": "  ", "value": 7}}, "Uncaught boom"),
+    ({"text": "", "exception": {}}, None),
+    ("not a dict", None),
+])
+def test_runtime_exception_thrown_records_its_message_as_detail(tmp_path, details, detail):
+    session = _session(tmp_path, [])
+    message = event("Runtime.exceptionThrown", timestamp=1, exceptionDetails=details)
+    assert _error_run(tmp_path, message, session) == ([None, detail], [None, detail])
+
+
+def test_log_entry_added_error_records_its_text_as_detail(tmp_path):
+    session = _session(tmp_path, [])
+    message = event("Log.entryAdded", entry={"level": "error", "text": "Failed to load resource", "source": "network"})
+    detail = "Failed to load resource"
+    assert _error_run(tmp_path, message, session) == ([None, detail], [None, detail])
+
+
+def test_frames_without_detail_omit_the_key(tmp_path):
+    session = _session(tmp_path, [])
+    click = event("Runtime.bindingCalled", name=CLICK_BINDING, payload="", executionContextId=1)
+    _error_run(tmp_path, click, session)
+    events = [json.loads(line) for line in (tmp_path / "state" / "stream.jsonl").read_text().splitlines()]
+    assert all("detail" not in item for item in events if item["kind"] == "browser")
+    assert all("detail" not in record for record in _timeline(tmp_path / "job"))
+
+
+def _secret_session(tmp_path: Path, scrubber: telemetry.Scrubber) -> telemetry.Session:
+    import sqlite3
+
+    ticks = iter(range(2000, 100000))
+    return telemetry.Session(
+        connect=lambda: sqlite3.connect(tmp_path / "orch.db"), job_id=JOB, bot=BOT, repo="acme/widgets",
+        harness="claude", flags=telemetry.stream_flags(["claude"]),
+        raw_log=telemetry.EventLog(tmp_path / "state" / "events.jsonl", log=lambda line: None),
+        scrub=scrubber, log=lambda line: None, stdout=io.BytesIO(), clock=lambda: float(next(ticks)), text=True,
+    )
+
+
+def test_error_detail_scrubs_secrets_tokens_url_queries_and_host_paths(tmp_path):
+    session = _secret_session(tmp_path, telemetry.Scrubber({"API_TOKEN": SECRET}))
+    text = (f"leaked {SECRET} with Bearer {GH_TOKEN} from https://api.example/v1?key=queryvalue#frag "
+            "then read /Users/someone/repo/app.js")
+    streamed, timeline = _error_run(tmp_path, event("Log.entryAdded", entry={"level": "error", "text": text}),
+                                    session)
+    assert streamed == timeline
+    detail = timeline[1]
+    assert detail == "leaked [redacted-env] with Bearer [redacted] from [redacted-url] then read [path]"
+    for leak in (SECRET, GH_TOKEN, "queryvalue", "frag", "/Users/"):
+        assert leak not in (tmp_path / "state" / "stream.jsonl").read_text()
+        assert leak not in (tmp_path / "job" / "browser" / "timeline.jsonl").read_text()
+
+
+def test_url_query_and_fragment_are_stripped_before_scrubbing():
+    seen: list[str] = []
+
+    class Spy(telemetry.Scrubber):
+        def __call__(self, value: object, limit: int = telemetry.LABEL_LIMIT) -> str:
+            seen.append(str(value))
+            return str(value)
+
+    telemetry.scrub_browser_detail(Spy({}), "GET https://h.example/a?b=c#d and http://x.example?t=1 failed")
+    assert seen == ["GET https://h.example/a and http://x.example failed"]
+
+
+def test_a_blind_scrubber_suppresses_detail_but_keeps_the_error_key_moment(tmp_path):
+    session = _secret_session(tmp_path, telemetry.Scrubber({}, blind=True))
+    frames = Frames()
+    store = FrameStore(telemetry.ReplayTarget(tmp_path / "job"), telemetry.Scrubber({}, blind=True), lambda line: None)
+    cdp = FakeCdp([(0.0, frames(b"one")), (0.3, frames(b"two")),
+                   (0.4, event("Runtime.exceptionThrown", exceptionDetails={"text": f"boom {SECRET}"})),
+                   (0.6, None)], [0.0])
+    recorder = BrowserStreamRecorder(ENDPOINT, store, session.record_browser_frame, lambda: cdp.now[0],
+                                     connect=lambda endpoint: cdp)
+    recorder.start()
+    recorder.run()
+    session.finish(0)
+    records = _timeline(tmp_path / "job")
+    assert [(record["action"], record["key_moment"]) for record in records] == [("frame", False), ("error", True)]
+    assert _details(tmp_path, tmp_path / "job") == ([None, None], [None, None])
+    assert all("detail" not in record for record in records)
+
+
+def test_detail_is_one_line_clipped_to_240_after_scrubbing():
+    scrub = telemetry.Scrubber({"API_TOKEN": SECRET})
+    detail = telemetry.scrub_browser_detail(scrub, "a\x00b\x07c\r\n\td " + "x" * 300)
+    assert detail is not None and detail.startswith("abc d x") and len(detail) == telemetry.BROWSER_DETAIL_LIMIT
+    assert detail.endswith("…") and "\n" not in detail
+    straddling = telemetry.scrub_browser_detail(scrub, "y" * 230 + " " + SECRET + " /home/user/repo/app.js")
+    assert straddling is not None and len(straddling) <= telemetry.BROWSER_DETAIL_LIMIT
+    assert SECRET[:4] not in straddling and "/home" not in straddling
+    assert telemetry.scrub_browser_detail(scrub, "\x00 \n\t") is None
+    assert telemetry.scrub_browser_detail(scrub, None) is None
+
+
+@pytest.mark.parametrize(("meta", "detail"), [
+    ({"action": "error", "key_moment": True, "detail": "Uncaught ReferenceError: y"}, "Uncaught ReferenceError: y"),
+    ({"action": "error", "key_moment": True, "error": f"console error {SECRET}"}, "console error [redacted-env]"),
+    ({"action": "error", "key_moment": True, "detail": " ", "error": "fallback"}, "fallback"),
+    ({"action": "error", "key_moment": True, "detail": 3}, None),
+    ({"action": "frame"}, None),
+])
+def test_browser_capture_sidecar_detail_reaches_timeline_and_stream(tmp_path, meta, detail):
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    (capture / "1.jpg").write_bytes(b"\xff\xd8frame")
+    (capture / "1.json").write_text(json.dumps(meta))
+    session = _secret_session(tmp_path, telemetry.Scrubber({"API_TOKEN": SECRET}))
+    store = _store(telemetry.ReplayTarget(tmp_path / "job"))
+    _BrowserCapture(capture, store, lambda key, text: None).ingest(session.record_browser_frame, float("inf"))
+    session.finish(0)
+    assert _details(tmp_path, tmp_path / "job") == ([detail], [detail])

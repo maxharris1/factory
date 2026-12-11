@@ -913,6 +913,21 @@ def scrub_url(scrub: Scrubber, url: str) -> str:
     return _clip(text, TASK_TEXT_LIMIT)
 
 
+BROWSER_DETAIL_LIMIT = 240
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_URL_QUERY = re.compile(r"(\bhttps?://[^\s?#'\"<>]*)[?#][^\s'\"<>]*", re.IGNORECASE)
+
+
+def scrub_browser_detail(scrub: Scrubber, value: object) -> str | None:
+    if not isinstance(value, str) or scrub.blind:
+        return None
+    text = " ".join(_CONTROL_CHARS.sub("", value[: SCRUB_LIMIT + 1]).split())
+    if not text:
+        return None
+    text = " ".join(cut_host_paths(scrub(_URL_QUERY.sub(r"\1", text), SCRUB_LIMIT)).split())
+    return _clip(text, BROWSER_DETAIL_LIMIT) if text else None
+
+
 def worker_environ(line: bytes) -> dict[str, str] | None:
     """The environment a remote start reported (lib/remote.py WORKER_ENV_MARK),
     or None when `line` is not a whole report."""
@@ -5778,7 +5793,9 @@ class Session:
         )
         self._signout_recorded = True
 
-    def record_browser_frame(self, frame_id: object, url: str, action: object, key_moment: bool) -> None:
+    def record_browser_frame(
+        self, frame_id: object, url: str, action: object, key_moment: bool, detail: str | None = None,
+    ) -> None:
         """`has_browser` is on the row from the next flush on."""
         try:
             with self._lock:
@@ -5789,10 +5806,13 @@ class Session:
                 if first:
                     self._state_version += 1
                 if self.replay is not None:
-                    self.replay.emit(
-                        self.clock(), "browser", frame_id=self.scrub(frame_id), url=scrub_url(self.scrub, url),
-                        action=self.scrub(action), key_moment=bool(key_moment),
-                    )
+                    fields: dict[str, Any] = {
+                        "frame_id": self.scrub(frame_id), "url": scrub_url(self.scrub, url),
+                        "action": self.scrub(action), "key_moment": bool(key_moment),
+                    }
+                    if scrubbed := scrub_browser_detail(self.scrub, detail):
+                        fields["detail"] = scrubbed
+                    self.replay.emit(self.clock(), "browser", **fields)
             self._drain_replay()
             if first:
                 self._coalesce_live_flush()
