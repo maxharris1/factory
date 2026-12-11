@@ -24,7 +24,7 @@ from urllib.parse import quote, urljoin, urlsplit
 
 import pytest
 
-from lib import dashboard, health, item_owner
+from lib import dashboard, dashboard_direct, health, item_owner
 from lib.dashboard import collect_snapshot, write_snapshot_pages
 from lib.dashboard_pages import machine
 from lib.dashboard_pages.qa_evidence import run_page
@@ -5679,13 +5679,15 @@ def test_sign_out_fails_when_the_session_store_cannot_revoke(
 def advance_clock(monkeypatch) -> Callable[[float], None]:
     real = server_module.time
     offset = [0.0]
-    monkeypatch.setattr(server_module, "time", SimpleNamespace(
+    shifted = SimpleNamespace(
         time=lambda: real.time() + offset[0],
         time_ns=lambda: real.time_ns() + int(offset[0] * 1_000_000_000),
         monotonic=lambda: real.monotonic() + offset[0],
         strftime=real.strftime,
         gmtime=real.gmtime,
-    ))
+    )
+    monkeypatch.setattr(server_module, "time", shifted)
+    monkeypatch.setattr(dashboard_direct, "time", shifted)
 
     def advance(seconds: float) -> None:
         offset[0] += seconds
@@ -8127,13 +8129,7 @@ def qa_detail(tmp_path, monkeypatch, actions_site, serve_actions, fake_github):
         evidence_roots.append(kwargs["evidence_root"])
         return real_read(*args, **kwargs)
 
-    real_init = server_module.DirectSource.__init__
-
-    def init(source, *args, **kwargs):
-        real_init(source, *args, **kwargs)
-        source._dashboard = SimpleNamespace(open_readonly=opening, DashboardError=dashboard.DashboardError)
-
-    monkeypatch.setattr(server_module.DirectSource, "__init__", init)
+    monkeypatch.setattr(dashboard_direct, "open_readonly", opening)
     monkeypatch.setattr(qa_run_detail, "read_qa_run_detail", reading)
 
     def start(sign_in: bool = True, evidence_root: bool = True, **kwargs) -> Client:
@@ -8354,7 +8350,7 @@ def test_qa_run_detail_prunes_entries_expired_by_admission_time(qa_detail, monke
     qa_detail.start(sign_in=False)
     source = sources[-1]
     clock = [1000.0]
-    monkeypatch.setattr(server_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(dashboard_direct, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
     def advance_clock(seconds: float) -> None:
         clock[0] += seconds
@@ -8405,7 +8401,7 @@ def test_qa_run_detail_reads_live_for_unreported_runs(qa_detail, state: str) -> 
 def test_qa_run_detail_evicts_the_oldest_of_65_reported_runs(qa_detail) -> None:
     from tests.test_qa_evidence_recycle import _run
 
-    assert server_module.MAX_QA_DETAIL_CACHE == 64
+    assert dashboard_direct.MAX_QA_DETAIL_CACHE == 64
     runs = [QA_DETAIL_RUN] + [f"{index:032x}" for index in range(1, 65)]
     with contextlib.closing(sqlite3.connect(qa_detail.db)) as connection:
         for run_id in runs[1:]:
