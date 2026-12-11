@@ -148,7 +148,7 @@ def _click_canvas(chrome: _Chrome, x: int, y: int) -> None:
 def test_under_reduced_motion_a_scale_change_repaints_the_bars_it_hit_tests(tmp_path: Path) -> None:
     canvas = "document.querySelector('article.st-page .jd-journey').toDataURL()"
     with _story_chrome(tmp_path, reduced=True, edit=_fully_timed) as (chrome, site):
-        _open_story(chrome, site)
+        _open_story(chrome, site, band="journey")
         _wait(chrome, _journey_drawn(REVIEW))
         even = chrome.run(canvas)
         chrome.run("document.querySelector('article.st-page [data-scale=scale]').click()")
@@ -295,8 +295,8 @@ def test_the_script_resolves_like_the_server(tmp_path: Path) -> None:
     assert 'data-ticket="MaxHarris1/Cleffy#40"' in exact and 'id="liverun-job-q-caps"' in exact
 
 
-STORY_LIVE = ["journey", "story", "liverun", "checks", "next"]
-STORY_NO_JOB = ["journey", "story", "checks", "next"]
+STORY_LIVE = ["journey", "checks", "next", "story", "liverun"]
+STORY_NO_JOB = ["journey", "checks", "next", "story"]
 STORY_LOADING = ('<section class="panel"><h1><span>Loading ticket</span></h1><p class="empty">Loading ticket {}… '
                  'Pick a ticket on the <a href="tickets.html">Tickets page</a>.</p></section>')
 ELAPSED_TILE = '<div class="jd-tile"><b>{}</b><span>T+ on box</span></div>'
@@ -558,7 +558,7 @@ def test_on_a_phone_a_tap_picks_a_step_in_place_before_and_after_a_rebuild(tmp_p
     with _story_chrome(tmp_path, width=375) as (chrome, site):
         visits = (_review(site.snapshot)["flow"] if kind in LIVE else site.snapshot[RECORDS][ADDRESS[kind]])["visits"]
         chrome.send("Emulation.setTouchEmulationEnabled", chrome.session, enabled=True, maxTouchPoints=1)
-        _open_story(chrome, site, ADDRESS[kind])
+        _open_story(chrome, site, ADDRESS[kind], band="journey")
         _wait(chrome, _journey_drawn("article.st-page"))
         for n, visit in enumerate(TAPS[kind]):
             if n:
@@ -607,7 +607,7 @@ def test_under_reduced_motion_a_resize_refits_and_repaints_the_journey(tmp_path:
                 chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=width, height=height,
                             deviceScaleFactor=1, mobile=mobile)
                 if width == 375:
-                    _open_story(chrome, site, ADDRESS[kind])
+                    _open_story(chrome, site, ADDRESS[kind], band="journey")
                     _wait(chrome, _journey_drawn("article.st-page"))
                 found[kind, width, height] = chrome.run(f"{REFIT}({json.dumps(width < 700)})")
     for (kind, width, height), got in found.items():

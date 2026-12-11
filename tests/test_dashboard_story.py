@@ -576,7 +576,7 @@ def test_a_comment_that_holds_no_verdict_says_so_and_still_links_it(tmp_path: Pa
 
 
 def _panel(markup: str, sec: str) -> str | None:
-    found = re.search(rf'<section class="jd-panel[^"]*"[^>]*data-sec="{sec}">(.*?)</section>', markup, re.S)
+    found = re.search(rf'<section class="jd-panel[^"]*"[^>]*data-sec="{sec}"[^>]*>(.*?)</section>', markup, re.S)
     return found.group(1) if found else None
 
 

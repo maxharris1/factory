@@ -198,11 +198,6 @@
 .st-page .jd-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
 .st-cols{flex-direction:column;flex-wrap:nowrap;align-items:stretch;gap:12px}
 .st-main,.st-side{display:contents}
-.st-cols [data-sec=story]{order:1}
-.st-cols [data-sec=checks]{order:2}
-.st-cols [data-sec=next]{order:3}
-.st-cols [data-sec=liverun]{order:4}
-.st-cols [data-sec=journey]{order:5}
 .st-page .st-dur{margin-left:auto}
 .st-page :is(.st-note,.st-body,.st-facts){margin-left:0}
 .st-page .st-facts{display:block;word-break:break-word}

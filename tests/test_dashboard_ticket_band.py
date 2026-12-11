@@ -83,7 +83,8 @@ def _state(markup: str) -> list[tuple[str, set[str]]]:
     line = re.search(r'<div class="tb-state">(.*?)</div>', markup, re.S)
     assert line, "the band holds a state line"
     say = re.search(r'<span class="(tb-say[^"]*)">(.*?)</span>', line.group(1), re.S)
-    facts = re.findall(r'<span class="tb-fact[^"]*"><span class="tb-label">(.*?)</span><span class="([^"]*)">(.*?)</span>',
+    facts = re.findall(r'<(?:span|button) class="tb-fact[^"]*"[^>]*><span class="tb-label">(.*?)</span>'
+                       r'<span class="([^"]*)">(.*?)</span>',
                        line.group(1), re.S)
     return [(_text(say.group(2)), set(say.group(1).split()) - {"tb-say"})] + [
         (f"{_text(label)} {_text(fact)}", set(cls.split()) - {"tb-val"}) for label, cls, fact in facts]
@@ -155,3 +156,52 @@ def test_the_live_journey_opens_a_ticket_with_no_jobs_and_checks_no_runs_yet(tmp
                   "`no runs yet`", "no `li.tb-cell` other than `li.tb-then`", "band-empty.png"):
         assert token in step, token
     assert "browser-events.json" in _journey_step(drive, "Proof")
+
+
+SECTIONS = ("journey", "checks", "next")
+
+
+def _sections(tmp_path: Path, clicks: list[str], poll: bool = False) -> dict:
+    tmp_path.mkdir(exist_ok=True)
+    actions = [["click", {"attr": {"data-band": name}}] for name in clicks] + ([["poll", {}]] if poll else [])
+    markup = _run(tmp_path, _with_ci(_live_fixture(tmp_path), "601"), _query(RUNNING), actions)["html"]["storyview"]
+    band, rest = markup.split('<nav class="jd-crumb"', 1)
+    toggles = dict(re.findall(r'<button class="tb-fact tb-toggle" data-band="(\w+)" type="button" aria-expanded="(\w+)">',
+                              band))
+    shown = re.findall(r'<section class="jd-panel[^"]*" data-sec="(\w+)"[^>]*?( hidden)?>', band)
+    return {"toggles": toggles, "open": [sec for sec, hidden in shown if not hidden],
+            "in_band": [sec for sec, _ in shown], "outside": re.findall(r'data-sec="(journey|checks|next)"', rest)}
+
+
+@needs_node
+def test_the_journey_checks_and_next_panels_live_closed_in_the_band(tmp_path: Path) -> None:
+    seen = _sections(tmp_path, [])
+    assert seen["in_band"] == list(SECTIONS)
+    assert seen["outside"] == []
+    assert seen["open"] == []
+    assert seen["toggles"] == dict.fromkeys(SECTIONS, "false")
+
+
+@needs_node
+def test_opening_a_section_closes_the_other_and_a_second_click_closes_it(tmp_path: Path) -> None:
+    assert _sections(tmp_path / "one", ["journey"])["open"] == ["journey"]
+    seen = _sections(tmp_path / "two", ["journey", "checks"])
+    assert seen["open"] == ["checks"]
+    assert seen["toggles"] == {"journey": "false", "checks": "true", "next": "false"}
+    assert _sections(tmp_path / "again", ["next", "next"])["open"] == []
+
+
+@needs_node
+def test_the_open_section_survives_the_poll(tmp_path: Path) -> None:
+    seen = _sections(tmp_path, ["journey", "checks"], poll=True)
+    assert seen["open"] == ["checks"]
+    assert seen["toggles"]["checks"] == "true"
+
+
+@needs_node
+def test_each_section_holds_the_panel_it_held_before(tmp_path: Path) -> None:
+    markup = _run(tmp_path, _with_ci(_live_fixture(tmp_path), "601"), _query(RUNNING))["html"]["storyview"]
+    band = markup.split('<nav class="jd-crumb"', 1)[0]
+    assert '<canvas class="jd-journey"' in band
+    assert "Checks on PR #601" in band
+    assert "What can happen next" in band and 'class="jd-next"' in band
