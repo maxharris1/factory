@@ -97,8 +97,10 @@ session 401 no-session, a bad CSRF 403 csrf, a non-approver 403 not-approver.
 Then a run id outside [0-9a-f]{32} is 400 bad-run-id, an unknown run 404
 not-found, and a database that cannot be read 503 unavailable. Outside
 direct mode the route is 404 not-found. A reported run's detail is cached
-per run id for 60 seconds, at most 64 runs at a time; every other state
-reads the database on each request.
+per run id for 60 seconds, at most 64 runs at a time, and served without
+opening the database while its files are unchanged; after any commit the
+run's state is checked first, so a run that left reported reads live. Every
+other state reads the database on each request.
 Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
 outside the standard library is imported unless DASHBOARD_STEER_SPOOL is set.
 
@@ -1215,7 +1217,7 @@ class DirectSource:
         self._qa_run_detail = qa_run_detail
         self._db = config.db
         self._qa_evidence = config.qa_evidence
-        self._qa_cache: dict[str, tuple[float, dict]] = {}
+        self._qa_cache: dict[str, tuple[float, tuple, dict]] = {}
         self._qa_cache_lock = threading.Lock()
         self._unavailable = dashboard_direct.SnapshotUnavailable
         self._snapshot = dashboard_direct.DirectSnapshot(
@@ -1234,25 +1236,70 @@ class DirectSource:
 
     def qa_run_detail(self, run_id: str) -> dict | None:
         now = time.monotonic()
+        version = self._qa_db_version()
         with self._qa_cache_lock:
             cached = self._qa_cache.get(run_id)
-        if cached is not None and now - cached[0] < QA_DETAIL_CACHE_SECONDS:
-            return cached[1]
+        if cached is not None and now - cached[0] >= QA_DETAIL_CACHE_SECONDS:
+            cached = None
+        if cached is not None and version is not None and cached[1] == version:
+            return cached[2]
         try:
             with contextlib.closing(self._dashboard.open_readonly(self._db)) as connection:
-                detail = self._qa_run_detail.read_qa_run_detail(
-                    connection, run_id, evidence_root=self._qa_evidence
-                )
+                if cached is None:
+                    stamp, detail = now, self._read_qa_run_detail(connection, run_id)
+                else:
+                    stamp, detail = cached[0], cached[2]
+                version = None
+                if detail is not None and detail["state"] == "reported":
+                    version = self._qa_db_version()
+                    row = connection.execute(
+                        "SELECT state FROM qa_runs WHERE run_id = ?", (run_id,)
+                    ).fetchone()
+                    if row is None or row[0] != "reported":
+                        version, detail = None, self._read_qa_run_detail(connection, run_id)
         except (self._dashboard.DashboardError, sqlite3.Error):
             raise ApiError(503, "unavailable") from None
-        if detail is not None and detail["state"] == "reported":
-            with self._qa_cache_lock:
-                self._qa_cache = {key: entry for key, entry in self._qa_cache.items()
-                                  if key != run_id and now - entry[0] < QA_DETAIL_CACHE_SECONDS}
+        with self._qa_cache_lock:
+            admitted = time.monotonic()
+            self._qa_cache = {key: entry for key, entry in self._qa_cache.items()
+                              if key != run_id and admitted - entry[0] < QA_DETAIL_CACHE_SECONDS}
+            if version is not None and admitted - stamp < QA_DETAIL_CACHE_SECONDS:
                 while len(self._qa_cache) >= MAX_QA_DETAIL_CACHE:
-                    self._qa_cache.pop(next(iter(self._qa_cache)))
-                self._qa_cache[run_id] = (now, detail)
+                    self._qa_cache.pop(min(self._qa_cache, key=lambda key: self._qa_cache[key][0]))
+                self._qa_cache[run_id] = (stamp, version, detail)
         return detail
+
+    def _read_qa_run_detail(self, connection: sqlite3.Connection, run_id: str) -> dict | None:
+        return self._qa_run_detail.read_qa_run_detail(
+            connection, run_id, evidence_root=self._qa_evidence
+        )
+
+    def _qa_db_version(self) -> tuple | None:
+        """The database's, -wal's and -shm's inode, size, mtime and header bytes.
+
+        Every commit changes one of them: the rollback change counter, the WAL
+        salts, or the wal-index change counter. Readers touch the -shm, so its
+        mtime is left out. Reading them opens no SQLite connection, so an
+        unchanged database serves a cached run unopened.
+        """
+        try:
+            real = self._db.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        version = []
+        for suffix, start, end in (("", 24, 28), ("-wal", 0, 32), ("-shm", 0, 48)):
+            try:
+                with open(f"{real}{suffix}", "rb") as file:
+                    facts = os.fstat(file.fileno())
+                    head = file.read(end)[start:]
+            except FileNotFoundError:
+                version.append(None)
+            except OSError:
+                return None
+            else:
+                mtime = None if suffix == "-shm" else facts.st_mtime_ns
+                version.append((facts.st_ino, facts.st_size, mtime, head))
+        return tuple(version)
 
     def warm(self) -> None:
         self._snapshot.warm()
