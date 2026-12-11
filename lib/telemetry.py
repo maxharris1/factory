@@ -1573,6 +1573,7 @@ class Replay:
         self._catchup_seq = prior.last_seq
 
     def scenario(self, now: float, scenario_id: str, phase: str) -> None:
+        self._fill_scenario_slots(now)
         if self.seq < self._catchup_seq:
             self._held_scenarios.append((scenario_id, phase))
         else:
@@ -1610,6 +1611,7 @@ class Replay:
     def emit(self, now: float, kind: str, **fields: Any) -> int | None:
         self._fill_scenario_slots(now)
         seq = self._emit_one(now, kind, **fields)
+        self._fill_scenario_slots(now)
         if self._held_scenarios and self.seq >= self._catchup_seq:
             held, self._held_scenarios = self._held_scenarios, []
             for scenario_id, phase in held:

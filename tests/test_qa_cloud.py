@@ -4772,15 +4772,27 @@ def _assistant(message_id: str, text: str) -> dict:
                                              "content": [{"type": "text", "text": text}]}}
 
 
+_START = ("s-1", "start")
+
+
 @pytest.mark.parametrize("markers_first", [False, True])
-@pytest.mark.parametrize("adopted_log", [("msg_a",), ("msg_a", "msg_b")])
+@pytest.mark.parametrize(("prior_events", "adopted_log"), [
+    pytest.param([_START, "msg_a"], ("msg_a",), id="a-only"),
+    pytest.param([_START, "msg_a"], ("msg_a", "msg_b"), id="a-plus-b"),
+    pytest.param(["msg_a", _START], ("msg_a",), id="trailing-marker"),
+    pytest.param([_START], (), id="empty-log"),
+])
 @pytest.mark.parametrize("end_before_catch_up", [False, True])
 def test_scenario_markers_stay_once_only_when_a_running_lane_is_adopted(
-    tmp_path: Path, markers_first: bool, adopted_log: tuple[str, ...], end_before_catch_up: bool,
+    tmp_path: Path, markers_first: bool, prior_events: list, adopted_log: tuple[str, ...],
+    end_before_catch_up: bool,
 ) -> None:
     first = _adopted_session(tmp_path)
-    first.record_scenario("s-1", "start")
-    first.consume(io.BytesIO(_claude_stream_lines(_assistant("msg_a", "Message A"))))
+    for event in prior_events:
+        if isinstance(event, tuple):
+            first.record_scenario(*event)
+        else:
+            first.consume(io.BytesIO(_claude_stream_lines(_assistant(event, event))))
     first.replay.close()
 
     adopted = _adopted_session(tmp_path)
@@ -4788,7 +4800,8 @@ def test_scenario_markers_stay_once_only_when_a_running_lane_is_adopted(
         adopted.record_scenario("s-1", "start")
     if end_before_catch_up:
         adopted.record_scenario("s-1", "end")
-    adopted.consume(io.BytesIO(_claude_stream_lines(*(_assistant(key, key) for key in adopted_log))))
+    if adopted_log:
+        adopted.consume(io.BytesIO(_claude_stream_lines(*(_assistant(key, key) for key in adopted_log))))
     adopted.record_scenario("s-1", "start")
     adopted.record_scenario("s-1", "end")
     adopted.record_scenario("s-1", "end")
