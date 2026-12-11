@@ -4425,7 +4425,16 @@ class Summary:
 
     def _cursor(self, kind: str, event: dict, now: float) -> None:
         if kind == "thinking":
+            if self.replay is not None:
+                self.replay.flush(now, "assistant")
+                done = event.get("subtype") == "completed"
+                text = event.get("text")
+                self.replay.thinking(
+                    now, "cursor-thinking", text if isinstance(text, str) else "", done=done, started=not done
+                )
             return
+        if self.replay is not None:
+            self.replay.flush_thinking(now)
         if kind == "tool_call":
             if self.replay is not None:
                 self.replay.flush(now, "assistant")
@@ -4565,6 +4574,18 @@ class Summary:
             if totals is not None:
                 self._record_usage(self._step_usage, call_id, totals)
         step_type = step.get("step_type")
+        if step_type in ("thinking", "thought", "reasoning"):
+            if call_id not in self._seen_items:
+                if terminal:
+                    self._seen_items.add(call_id)
+                if self.replay is not None:
+                    delta = step.get("text_delta")
+                    self.replay.thinking(
+                        now, call_id, delta if isinstance(delta, str) else "", done=terminal, started=not terminal
+                    )
+            return
+        if self.replay is not None:
+            self.replay.flush_thinking(now)
         if step_type == "agent_response":
             if self.replay is not None and call_id not in self._seen_items:
                 delta = step.get("text_delta")

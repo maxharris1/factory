@@ -4514,14 +4514,15 @@ def test_replay_thinking_buffered_across_a_dropped_line_is_hidden(tmp_path: Path
     assert [event["text"] for event in _replay(tmp_path)] == [telemetry.HIDDEN]
 
 
-@pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize("harness", ["claude", "codex", "cursor", "gemini"])
 def test_thinking_never_reaches_the_table_or_a_counters_stream(tmp_path: Path, harness: str) -> None:
     marker = "THINKING_MARKER_" + harness
-    event = (
-        _claude_thinking(_thought(marker), {"type": "text", "text": "visible"})
-        if harness == "claude"
-        else _reasoning("item.completed", marker)
-    )
+    event = {
+        "claude": lambda: _claude_thinking(_thought(marker), {"type": "text", "text": "visible"}),
+        "codex": lambda: _reasoning("item.completed", marker),
+        "cursor": lambda: _cursor_thought(marker),
+        "gemini": lambda: _agy_thought(marker, state="DONE"),
+    }[harness]()
     for mode, text in (("full", True), ("counters", False)):
         (tmp_path / mode).mkdir()
         session, db, _, _ = _session(tmp_path / mode, harness=harness, text=text)
@@ -4567,6 +4568,131 @@ def test_replay_adoption_learns_redactions_from_prior_thinking(tmp_path: Path, h
     assert lines[:1] == prior_lines
     assert [json.loads(line)["text"] for line in lines] == ["first [redacted-env]", "later [redacted-env]"]
     assert secret not in json.dumps(_row(db))
+
+
+def _cursor_thought(text: str | None = None, subtype: str = "delta") -> dict:
+    event = {"type": "thinking", "subtype": subtype}
+    if text is not None:
+        event["text"] = text
+    return event
+
+
+def _agy_thought(
+    text: str | None = None, *, step_index: int = 1, state: str = "ACTIVE", step_type: str = "thinking"
+) -> dict:
+    step = {"step_index": step_index, "state": state, "step_type": step_type}
+    if text is not None:
+        step["text_delta"] = text
+    return {"event": "step_update", "step_update": step}
+
+
+def _agy_response(text: str, *, step_index: int, state: str = "DONE") -> dict:
+    return {
+        "event": "step_update",
+        "step_update": {"step_index": step_index, "state": state, "step_type": "agent_response", "text_delta": text},
+    }
+
+
+_HALF = len(ENV_SECRET) // 2
+
+
+@pytest.mark.parametrize(
+    ("harness", "phase", "lone"),
+    [
+        (
+            "cursor",
+            [_cursor_thought(f"weighing {ENV_SECRET[:_HALF]}"), _cursor_thought(f"{ENV_SECRET[_HALF:]} first"),
+             _cursor_thought(subtype="completed")],
+            [_cursor_thought(subtype="completed")],
+        ),
+        *(
+            (
+                "gemini",
+                [_agy_thought(f"weighing {ENV_SECRET[:_HALF]}", step_type=step_type),
+                 _agy_thought(f"{ENV_SECRET[_HALF:]} first", step_type=step_type),
+                 _agy_thought(state=state, step_type=step_type),
+                 _agy_thought(state=state, step_type=step_type)],
+                [_agy_thought(step_index=2, state=state, step_type=step_type)],
+            )
+            for step_type, state in (("thinking", "DONE"), ("thought", "ERROR"), ("reasoning", "CANCELLED"))
+        ),
+    ],
+    ids=["cursor", "gemini-thinking-done", "gemini-thought-error", "gemini-reasoning-cancelled"],
+)
+def test_replay_streamed_thinking_joins_split_secret_into_one_timed_record(
+    tmp_path: Path, harness: str, phase: list[dict], lone: list[dict]
+) -> None:
+    session, _, _, _ = _session(tmp_path, harness=harness, environ={"API_KEY": ENV_SECRET})
+    session.consume(io.BytesIO(_stream(*phase, *lone)))
+    session.finish(0)
+    events = _replay(tmp_path)
+    assert [event["kind"] for event in events] == ["thinking", "thinking"]
+    timed, untimed = events
+    assert timed["text"] == "weighing [redacted-env] first"
+    assert isinstance(timed["duration_ms"], int) and timed["duration_ms"] > 0
+    assert (untimed["text"], untimed["duration_ms"]) == (None, None)
+    assert ENV_SECRET[_HALF:] not in (tmp_path / "state" / "stream.jsonl").read_text()
+
+
+@pytest.mark.parametrize(
+    ("next_event", "next_kind"),
+    [
+        ({"type": "tool_call", "subtype": "started", "call_id": "c1",
+          "tool_call": {"shellToolCall": {"args": {"command": "true"}}}}, "tool_start"),
+        (_assistant("answer"), "assistant"),
+        ({"type": "user", "message": {"content": [{"type": "text", "text": "more"}]}}, None),
+        ({"type": "result", "subtype": "success", "is_error": False}, None),
+    ],
+    ids=["tool_call", "assistant", "user", "result"],
+)
+def test_replay_cursor_thinking_flushes_before_the_next_event(
+    tmp_path: Path, next_event: dict, next_kind: str | None
+) -> None:
+    session, _, _, _ = _session(tmp_path, harness="cursor")
+    session.consume(io.BytesIO(_stream(
+        _cursor_thought("first"), next_event, _cursor_thought("second"), _cursor_thought(subtype="completed"),
+    )))
+    session.finish(0)
+    events = _replay(tmp_path)
+    assert [(event["text"], event["kind"]) for event in _thinking(events)] == [
+        ("first", "thinking"), ("second", "thinking"),
+    ]
+    assert events[0]["kind"] == "thinking" and events[-1]["kind"] == "thinking"
+    if next_kind is not None:
+        assert [event["kind"] for event in events[1:-1]] == [next_kind]
+    assert [event["seq"] for event in events] == list(range(1, len(events) + 1))
+
+
+def test_replay_cursor_thinking_follows_assistant_text_streamed_before_it(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, harness="cursor")
+    session.consume(io.BytesIO(_stream(
+        _assistant("partial", delta=True), _cursor_thought("then"), _cursor_thought(subtype="completed"),
+    )))
+    session.finish(0)
+    assert [(event["kind"], event["text"]) for event in _replay(tmp_path)] == [
+        ("assistant", "partial"), ("thinking", "then"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("next_event", "next_kind"),
+    [
+        (_agy_tool_step("view_file", {"AbsolutePath": "src/main.py"}, step_index=2), "tool_start"),
+        (_agy_response("answer", step_index=2), "assistant"),
+        ({"event": "result", "result": {"status": "SUCCESS"}}, None),
+    ],
+    ids=["tool", "agent_response", "result"],
+)
+def test_replay_gemini_thinking_flushes_before_the_next_event(
+    tmp_path: Path, next_event: dict, next_kind: str | None
+) -> None:
+    session, _, _, _ = _session(tmp_path, harness="gemini")
+    session.consume(io.BytesIO(_stream(_agy_thought("pondering"), next_event)))
+    session.finish(0)
+    events = _replay(tmp_path)
+    assert [event["kind"] for event in events] == ["thinking", *([next_kind] if next_kind else [])]
+    assert events[0]["text"] == "pondering"
+    assert isinstance(events[0]["duration_ms"], int) and events[0]["duration_ms"] > 0
 
 
 def test_replay_rotation_caps_each_generation_and_keeps_sequence(tmp_path: Path) -> None:
