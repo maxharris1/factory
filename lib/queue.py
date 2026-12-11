@@ -149,6 +149,7 @@ _TICKET_STATE_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("own_close_at", "REAL"),
     ("queue_hold_head", "TEXT"),
     ("merged_head", "TEXT"),
+    ("split_close_comment_id", "TEXT"),
 )
 SUBMITTED_INVALID = "submitted-invalid"
 PRE_READY_FAILED = "pre-ready-failed"

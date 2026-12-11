@@ -1307,6 +1307,9 @@ class MergeQueueMixin:
         )
 
     def _abandon_closed(self, ticket: TrackedTicket) -> None:
+        if self.plan.closing_split(ticket):
+            self.plan.finish_auto_split(ticket)
+            return
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")

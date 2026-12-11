@@ -1,11 +1,14 @@
 import ast
 import importlib
 import pkgutil
+import subprocess
 from pathlib import Path
 
 import lib.dispatch
 import lib.dispatcher
 from lib.dispatcher import Dispatcher
+from lib.dispatch.types import RetryableStateError
+from tests.test_plan_size import SPLIT_BODY, FlakyCreates, SplitFlow, estimated
 from tests.test_wait import _exec_calls
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -189,3 +192,102 @@ def test_the_moved_code_keeps_the_dispatcher_invariants() -> None:
         assert "lib.dispatcher" not in _runtime_imports(path), path
 
 
+class RecordingActions(FlakyCreates):
+    def __init__(self) -> None:
+        super().__init__()
+        self.called: list[str] = []
+
+    def __getattribute__(self, name: str):
+        value = super().__getattribute__(name)
+        if callable(value) and not name.startswith("_"):
+            super().__getattribute__("called").append(name)
+        return value
+
+
+def test_an_auto_split_leaves_the_parent_issue_open(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path)
+    flow.actions = RecordingActions()
+    flow.dispatcher.review_actions = flow.actions
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+    assert flow.state()["workflow_state"] == "abandoned"
+    called = flow.actions.called
+    assert "file_issue" in called
+    assert not [name for name in called if "close" in name and name != "close_pull"]
+    assert 1117 not in flow.actions.closed
+    assert 1117 not in flow.actions.issue_comments
+    last_write = max(i for i, name in enumerate(called) if name in ("file_issue", "comment_once"))
+    assert called.index("close_pull") > last_write
+
+
+def test_a_transient_close_failure_stays_at_plan_check_and_the_next_poll_closes_once(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path)
+    flow.actions.close_error = RetryableStateError("transient")
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+
+    assert flow.state()["workflow_state"] == "plan-check"
+    assert flow.actions.pulls_closed == []
+    assert list(flow.actions.issues) == [300, 301]
+    assert len(flow.links()) == 1
+    assert any(ref.ticket_id == "42" for ref in flow.dispatcher._tracked_refs(flow.now[0]))
+
+    flow.poll()
+
+    assert flow.actions.creates == 2
+    assert len(flow.links()) == 1
+    assert flow.actions.pulls_closed == ["42"]
+    assert flow.state()["workflow_state"] == "abandoned"
+    assert flow.transitions("abandoned") == [("plan-check", "plan-auto-split")]
+
+
+def test_an_auto_split_whose_pr_is_already_closed_still_abandons(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path)
+    flow.actions.pr_closed = True
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+
+    assert flow.actions.pulls_closed == []
+    assert flow.state()["workflow_state"] == "abandoned"
+    assert flow.transitions("abandoned") == [("plan-check", "plan-auto-split")]
+
+
+def test_an_auto_split_whose_pr_merged_concurrently_is_not_closed(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path)
+    flow.actions.close_merged = True
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+
+    assert flow.actions.pulls_closed == []
+    assert flow.transitions("abandoned") == []
+
+    flow.poll()
+
+    assert flow.actions.creates == 2
+    assert len(flow.links()) == 1
+    assert flow.actions.pulls_closed == []
+    assert flow.transitions("abandoned") == []
+
+
+def test_an_auto_split_close_that_landed_before_a_timeout_finishes_the_split_next_poll(
+    tmp_path: Path,
+) -> None:
+    flow = SplitFlow(tmp_path)
+    flow.actions.close_error = subprocess.TimeoutExpired(["gh", "api"], 30)
+    flow.actions.pr_closed = True
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+
+    assert flow.state()["workflow_state"] == "plan-check"
+    flow.closed = True
+    flow.poll()
+
+    state = flow.state()
+    assert (state["workflow_state"], state["plan_check_comment_id"], state["paused_plan_text"]) == (
+        "abandoned", None, None
+    )
+    assert flow.transitions("abandoned") == [("plan-check", "plan-auto-split")]
+    assert flow.actions.creates == 2
+    assert len(flow.links()) == 1
