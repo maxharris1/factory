@@ -51,7 +51,7 @@ from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
 from tests.qa_fakes import FakeRunner
 from lib.poll_source import HTTPResult
-from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, VERDICT_NAME, StorageError
+from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, VERDICT_NAME, StorageError
 from lib.queue import JobRequest, SQLiteJobQueue, job_from_row
 from lib.dispatcher import Comment
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
@@ -719,7 +719,8 @@ def test_lane_brief_carries_signed_links(tmp_path: Path) -> None:
         assert f"{prefix}bundle.tar.gz?up={SIGNATURE}" in lane.brief
         assert f"{prefix}{VERDICT_NAME}?up={SIGNATURE}" in lane.brief
         uploads = set(re.findall(rf"{re.escape(STORE)}/qa/[^?]+\?up=", lane.brief))
-        assert uploads == {f"{prefix}{name}?up=" for name in (RESULT_NAME, BUNDLE_NAME, VERDICT_NAME)}
+        checkpoints = {f"{LIVE_DIR}{sid}{ext}" for sid in brief_ids(lane.brief) for ext in (".png", ".json")}
+        assert uploads == {f"{prefix}{name}?up=" for name in (RESULT_NAME, BUNDLE_NAME, VERDICT_NAME, *checkpoints)}
         downloads = re.findall(rf"{re.escape(STORE)}/packs/([^?]+)\?down={SIGNATURE}", lane.brief)
         assert sorted(downloads) == sorted(packs[n])
         assert SIGNATURE not in repr(lane)

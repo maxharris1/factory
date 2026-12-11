@@ -11,7 +11,7 @@ import pytest
 from lib import qa_evidence
 from lib.dispatch.errors_text import scrub_detail
 from lib.qa_evidence import EvidenceRefused, collect
-from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, StorageError, lane_prefix
+from lib.qa_storage import BUNDLE_NAME, PASS_OUTPUT, RESULT_NAME, StorageError, lane_prefix
 from tests.qa_support import FakeStorage, bundle as _bundle
 
 REPO = "acme/shop"
@@ -451,3 +451,53 @@ def test_untrusted_failure_text_never_reaches_the_refusal(root: Path, result: di
     assert SIGNATURE not in "".join(traceback.format_exception(error))
     assert error.__context__ is None and error.__cause__ is None
     _assert_nothing_stored(root)
+
+
+HOME_TOKEN_TEXT = b"saw /home/alice/proj/out.txt and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab ok\n"
+
+
+@pytest.mark.parametrize("name", ["logs/app.log", f"qa-1/{PASS_OUTPUT}"])
+def test_pass_output_is_scrubbed_like_a_log(root: Path, name: str) -> None:
+    _collect(root, _storage(_result(), _bundle(_file(name, HOME_TOKEN_TEXT))))
+
+    stored = (_lane_dir(root) / name).read_text()
+    assert "alice" not in stored and "ghp_" not in stored
+    assert stored.splitlines() == ["saw <home> and <secret> ok"]
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(b"ok \xff\xfe\n", "ok <body omitted>\n"), (b"", "")])
+def test_pass_output_with_bad_utf8_or_no_bytes_is_stored(root: Path, raw: bytes, expected: str) -> None:
+    returned = _collect(root, _storage(_result(), _bundle(_file(f"qa-1/{PASS_OUTPUT}", raw))))
+
+    assert returned is not None
+    assert (_lane_dir(root) / "qa-1" / PASS_OUTPUT).read_text() == expected
+
+
+def test_scrubbed_pass_output_is_not_a_mismatch(root: Path) -> None:
+    path = f"qa-1/{PASS_OUTPUT}"
+    artifacts = [{"path": path, "sha256": _sha(HOME_TOKEN_TEXT), "size": len(HOME_TOKEN_TEXT)}]
+
+    returned = _collect(root, _storage(_result(artifacts=artifacts), _bundle(_file(path, HOME_TOKEN_TEXT))))
+
+    assert returned is not None and returned["mismatches"] == []
+    manifest = json.loads((_lane_dir(root) / "manifest.json").read_text())
+    assert manifest["mismatches"] == []
+    entry = next(f for f in manifest["files"] if f["path"] == path)
+    stored = (_lane_dir(root) / path).read_bytes()
+    assert entry["sha256"] == _sha(stored) != _sha(HOME_TOKEN_TEXT)
+
+
+def test_other_scenario_files_are_stored_byte_identical(root: Path) -> None:
+    png = b"\x89PNG\r\n\x1a\n" + HOME_TOKEN_TEXT
+    bundle = _bundle(
+        _file(f"qa-1/{PASS_OUTPUT}", HOME_TOKEN_TEXT),
+        _file("qa-1/notes.txt", HOME_TOKEN_TEXT),
+        _file("qa-1/after-screenshot.png", png),
+    )
+
+    _collect(root, _storage(_result(), bundle))
+
+    scenario = _lane_dir(root) / "qa-1"
+    assert (scenario / "notes.txt").read_bytes() == HOME_TOKEN_TEXT
+    assert (scenario / "after-screenshot.png").read_bytes() == png
+    assert (scenario / PASS_OUTPUT).read_bytes() != HOME_TOKEN_TEXT

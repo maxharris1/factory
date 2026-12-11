@@ -6,7 +6,7 @@ from lib.dashboard_pages.common import _e
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/session_drawer.css")
-SCRIPT = read_asset("js/session_drawer.js")
+SCRIPT = read_asset("js/live_thread.js") + read_asset("js/session_drawer.js")
 
 _HEX16 = re.compile(r"[a-f0-9]{16}")
 QA_ACTIVE_STATES = frozenset({"launching", "running"})
