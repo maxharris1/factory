@@ -2466,13 +2466,19 @@ def test_a_failed_attach_after_the_forget_leaves_the_slot_free_for_the_next_chil
 ROOT = Path(__file__).resolve().parent.parent
 
 SPY = (
-    "import json, os, sys\n"
+    "import json, os, sqlite3, sys\n"
     f"sys.path.insert(0, {str(ROOT)!r})\n"
     "from lib import cli, job_run\n"
+    "def slot():\n"
+    "    with sqlite3.connect(sys.argv[sys.argv.index('--db') + 1]) as connection:\n"
+    "        return connection.execute('SELECT steerable, steer_reason FROM device_slots WHERE job_id = ?',\n"
+    "                                  (sys.argv[4],)).fetchone()\n"
     "def spy(name, real):\n"
     "    def call(*args, **kwargs):\n"
+    "        steerable, reason = slot()\n"
     "        with open(os.environ['SPY_LOG'], 'a') as f:\n"
-    "            f.write(json.dumps({'call': name, 'steer': type(kwargs.get('steer')).__name__}) + '\\n')\n"
+    "            f.write(json.dumps({'call': name, 'steer': type(kwargs.get('steer')).__name__,\n"
+    "                                'steerable': steerable, 'steer_reason': reason}) + '\\n')\n"
     "        return real(*args, **kwargs)\n"
     "    return call\n"
     "job_run.run = spy('run', job_run.run)\n"
@@ -2553,7 +2559,9 @@ def test_cli_job_run_steers_a_local_resume_harness_and_swaps_its_slot_worker(
             proc.communicate()
 
     assert proc.returncode == 128 + signal.SIGTERM, stderr
-    assert _lines(tmp_path / "spy.jsonl") == [{"call": "run", "steer": "SteerLoop"}]
+    assert _lines(tmp_path / "spy.jsonl") == [
+        {"call": "run", "steer": "SteerLoop", "steerable": 1, "steer_reason": "ok"},
+    ]
     assert [_ack(spool, request)["status"] for request in (nudge, stop)] == ["applied", "applied"]
     markers = [json.loads(line) for line in events.read_text().splitlines() if "fake_marker" in line]
     assert [entry["launch"] for entry in markers] == [1, 2]
@@ -2596,7 +2604,11 @@ def test_cli_job_run_leaves_a_local_run_unsteered(case: str, tmp_path: Path) -> 
                           text=True, timeout=60, check=False)
 
     assert done.returncode == 0, done.stderr
-    assert _lines(tmp_path / "spy.jsonl") == [{"call": "run", "steer": "NoneType"}]
+    reason = {"invalid": "no-spool", "unset": "no-spool", "telemetry-off": "telemetry-off",
+              "other-harness": "unsupported-harness"}[case]
+    assert _lines(tmp_path / "spy.jsonl") == [
+        {"call": "run", "steer": "NoneType", "steerable": 0, "steer_reason": reason},
+    ]
     assert _ack(spool, request) is None
     off = [line for line in done.stderr.splitlines() if "steer: off" in line]
     assert off == ([f"orch job run: steer: off ({SPOOL_ENV} must not grant world access)"]
@@ -2655,7 +2667,9 @@ def test_cli_job_run_follows_a_remote_resume_harness_without_a_local_steer(tmp_p
                           text=True, timeout=60, check=False)
 
     assert done.returncode == 0, done.stderr
-    assert _lines(tmp_path / "spy.jsonl") == [{"call": "follow", "steer": "NoneType"}]
+    assert _lines(tmp_path / "spy.jsonl") == [
+        {"call": "follow", "steer": "NoneType", "steerable": 1, "steer_reason": "ok"},
+    ]
     assert [argv[0] for argv in _lines(relay)] == ["steer-run"], "the device's relay steers it, not this runner"
     assert [launch["argv"][-1] for launch in _lines(tmp_path / "launches.jsonl")] == ["quick"]
     assert _ack(spool, request)["detail"] == "relayed to pc"
@@ -2679,24 +2693,25 @@ def _claude_runner(argv: list[str], spool: Path | None, factory_root: str | None
     ["claude-harness", "-p", "--output-format", "stream-json"],
 ], ids=["claude", "absolute-print", "claude-harness"])
 def test_remote_steer_runner_steers_a_streaming_claude_print_run(argv: list[str], tmp_path: Path) -> None:
-    assert _claude_runner(argv, tmp_path) == remote.orch_runner(
+    assert _claude_runner(argv, tmp_path) == (remote.orch_runner(
         "/home/claude-bot/factory", "steer-run", "--spool", remote.run_file(CLAUDE_TARGET, "steer"),
         "--job-id", "job1", "--harness", "claude", "--",
-    )
+    ), "ok")
 
 
-@pytest.mark.parametrize(("argv", "spooled", "factory_root"), [
-    (CLAUDE_STREAM, False, "/home/{bot}/factory"),
-    (CLAUDE_STREAM, True, None),
-    (["claude", "-p"], True, "/home/{bot}/factory"),
-    (["claude", "-p", "--output-format", "json"], True, "/home/{bot}/factory"),
-    (["claude", "--output-format", "stream-json"], True, "/home/{bot}/factory"),
-    (["/opt/bin/run-claude", "-p", "--output-format", "stream-json"], True, "/home/{bot}/factory"),
+@pytest.mark.parametrize(("argv", "spooled", "factory_root", "reason"), [
+    (CLAUDE_STREAM, False, "/home/{bot}/factory", "no-spool"),
+    (CLAUDE_STREAM, True, None, "no-factory-root"),
+    (["claude", "-p"], True, "/home/{bot}/factory", "claude-no-stream"),
+    (["claude", "-p", "--output-format", "json"], True, "/home/{bot}/factory", "claude-no-stream"),
+    (["claude", "--output-format", "stream-json"], True, "/home/{bot}/factory", "claude-no-stream"),
+    (["/opt/bin/run-claude", "-p", "--output-format", "stream-json"], True, "/home/{bot}/factory",
+     "claude-no-stream"),
 ], ids=["no-spool", "no-factory-root", "no-output-format", "json-output", "not-print", "wrapper"])
 def test_remote_steer_runner_leaves_other_claude_runs_unsteered(
-    argv: list[str], spooled: bool, factory_root: str | None, tmp_path: Path
+    argv: list[str], spooled: bool, factory_root: str | None, reason: str, tmp_path: Path
 ) -> None:
-    assert _claude_runner(argv, tmp_path if spooled else None, factory_root) == ()
+    assert _claude_runner(argv, tmp_path if spooled else None, factory_root) == ((), reason)
 
 
 @pytest.mark.parametrize("streaming", [True, False], ids=["stream-json", "plain"])
@@ -2716,7 +2731,8 @@ def test_a_placed_claude_run_is_steered_only_when_it_streams_results(
         "--job-id", "job1", "--harness", "claude", "--",
     ) if streaming else ()
     assert launch == launch_of(target, argv, runner, budget=1901 if streaming else 101, grace=math.ceil(budget.grace))
-    assert run.steers(argv) is streaming
+    assert run.steer_state(argv, telemetry=True) == (streaming, "ok" if streaming else "claude-no-stream")
+    assert run.steer_state(argv, telemetry=False) == (False, "telemetry-off")
     assert len(transport.steers) == int(streaming)
     assert acks(spool)[request.id]["status"] == ("applied" if streaming else "rejected")
 
@@ -2788,27 +2804,27 @@ def _codex_runner(argv: list[str], spool: Path | None, factory_root: str | None 
     ["codex", "e", "--full-auto", "Fix bug"],
 ], ids=["stdin", "absolute-sandboxed", "alias-prompt"])
 def test_remote_steer_runner_steers_an_accepted_codex_exec_run(argv: list[str], tmp_path: Path) -> None:
-    assert _codex_runner(argv, tmp_path) == remote.orch_runner(
+    assert _codex_runner(argv, tmp_path) == (remote.orch_runner(
         "/home/codex-bot/factory", "steer-run", "--spool", remote.run_file(CODEX_TARGET, "steer"),
         "--job-id", "job1", "--harness", "codex", "--",
-    )
+    ), "ok")
 
 
-@pytest.mark.parametrize(("argv", "spooled", "factory_root"), [
-    (CODEX_EXEC, False, "/home/{bot}/factory"),
-    (CODEX_EXEC, True, None),
-    (["codex", "exec", "--add-dir", "/tmp/x", "-"], True, "/home/{bot}/factory"),
-    (["codex", "exec", "--profile", "dev", "-"], True, "/home/{bot}/factory"),
-    (["codex", "exec", "--image", "a.png", "-"], True, "/home/{bot}/factory"),
-    (["codex", "exec", "-a", "on-request", "-"], True, "/home/{bot}/factory"),
-    (["codex", "login"], True, "/home/{bot}/factory"),
-    (["codex", "exec", "resume", "--last"], True, "/home/{bot}/factory"),
-    (["/opt/bin/run-codex", "exec", "-"], True, "/home/{bot}/factory"),
+@pytest.mark.parametrize(("argv", "spooled", "factory_root", "reason"), [
+    (CODEX_EXEC, False, "/home/{bot}/factory", "no-spool"),
+    (CODEX_EXEC, True, None, "no-factory-root"),
+    (["codex", "exec", "--add-dir", "/tmp/x", "-"], True, "/home/{bot}/factory", "codex-refusal"),
+    (["codex", "exec", "--profile", "dev", "-"], True, "/home/{bot}/factory", "codex-refusal"),
+    (["codex", "exec", "--image", "a.png", "-"], True, "/home/{bot}/factory", "codex-refusal"),
+    (["codex", "exec", "-a", "on-request", "-"], True, "/home/{bot}/factory", "codex-refusal"),
+    (["codex", "login"], True, "/home/{bot}/factory", "codex-refusal"),
+    (["codex", "exec", "resume", "--last"], True, "/home/{bot}/factory", "codex-refusal"),
+    (["/opt/bin/run-codex", "exec", "-"], True, "/home/{bot}/factory", "codex-refusal"),
 ], ids=["no-spool", "no-factory-root", "add-dir", "profile", "image", "on-request", "login", "resume", "wrapper"])
 def test_remote_steer_runner_leaves_refused_codex_runs_unsteered(
-    argv: list[str], spooled: bool, factory_root: str | None, tmp_path: Path
+    argv: list[str], spooled: bool, factory_root: str | None, reason: str, tmp_path: Path
 ) -> None:
-    assert _codex_runner(argv, tmp_path if spooled else None, factory_root) == ()
+    assert _codex_runner(argv, tmp_path if spooled else None, factory_root) == ((), reason)
 
 
 @pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "refused"])
@@ -2828,7 +2844,8 @@ def test_a_placed_codex_run_is_steered_only_when_codex_steer_accepts_it(
         "--job-id", "job1", "--harness", "codex", "--",
     ) if accepted else ()
     assert launch == launch_of(target, argv, runner, budget=1901 if accepted else 101, grace=math.ceil(budget.grace))
-    assert run.steers(argv) is accepted
+    assert run.steer_state(argv, telemetry=True) == (accepted, "ok" if accepted else "codex-refusal")
+    assert run.steer_state(argv, telemetry=False) == (False, "telemetry-off")
     assert len(transport.steers) == int(accepted)
     assert acks(spool)[request.id]["status"] == ("applied" if accepted else "rejected")
 
@@ -2952,6 +2969,77 @@ def test_cli_job_run_does_not_steer_a_remote_run_with_telemetry_off(
     assert _lines(relay) == [], "no budget consumer, so the device must not steer the run"
     assert _lines(tmp_path / "launches.jsonl") == [argv[1:]]
     assert (_ack(spool, request)["status"], _ack(spool, request)["detail"]) == ("rejected", STEER_UNAVAILABLE)
+    assert _lines(tmp_path / "spy.jsonl") == [
+        {"call": "follow", "steer": "NoneType", "steerable": 0, "steer_reason": "telemetry-off"},
+    ]
+
+
+LOCAL_MACHINES = """\
+devices:
+  - name: box
+    local: true
+    slot_max: 3
+    harnesses: {{{harness}: {harness}-bot}}
+"""
+FAKE_CLAUDE = (
+    "import json, sys\n"
+    "sys.stdin.readline()\n"
+    "print(json.dumps({'type': 'result', 'terminal_reason': 'completed'}), flush=True)\n"
+    "sys.stdin.read()\n"
+)
+
+
+@pytest.mark.parametrize(("options", "steer", "steerable", "reason"), [
+    (["--output-format", "stream-json", "--verbose"], "ok", 1, "ok"),
+    (["--output-format", "json"], "off", 0, "claude-no-stream"),
+], ids=["stream-json", "json"])
+def test_cli_job_run_records_a_local_claude_runs_steerability(
+    options: list[str], steer: str, steerable: int, reason: str, tmp_path: Path
+) -> None:
+    _, job, machines = _claimed(tmp_path, "claude", LOCAL_MACHINES.format(harness="claude"))
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    claude = _fake(tmp_path / "bin", "claude", FAKE_CLAUDE)
+    command, environ = _cli_command(tmp_path, "claude-bot", job, machines, [str(claude), "-p", *options],
+                                    **{SPOOL_ENV: str(spool)})
+
+    done = subprocess.run(command, env=environ, input="the brief", capture_output=True,
+                          text=True, timeout=60, check=False)
+
+    assert done.returncode == 0, done.stderr
+    assert _lines(tmp_path / "spy.jsonl") == [
+        {"call": "run", "steer": "NoneType", "steerable": steerable, "steer_reason": reason},
+    ]
+    off = [line for line in done.stderr.splitlines() if "steer: off" in line]
+    assert off == ([] if steer == "ok" else
+                   ["orch job run: steer: off (Claude print mode needs stream-json output)"])
+
+
+@pytest.mark.parametrize(("options", "runs", "steerable", "reason"), [
+    ([], "app-server", 1, "ok"),
+    (["--add-dir", "/data"], "exec", 0, "codex-refusal"),
+], ids=["accepted", "refused"])
+def test_cli_job_run_records_a_local_codex_runs_steerability(
+    options: list[str], runs: str, steerable: int, reason: str, tmp_path: Path
+) -> None:
+    from tests.test_codex_steer import FAKE_CODEX
+
+    _, job, machines = _claimed(tmp_path, "codex", LOCAL_MACHINES.format(harness="codex"))
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    codex = _fake(tmp_path / "bin", "codex", FAKE_CODEX)
+    command, environ = _cli_command(tmp_path, "codex-bot", job, machines, [str(codex), "exec", *options, "-"],
+                                    CODEX_LOG=str(tmp_path / "codex.jsonl"), **{SPOOL_ENV: str(spool)})
+
+    done = subprocess.run(command, env=environ, input="the brief", capture_output=True,
+                          text=True, timeout=60, check=False)
+
+    assert done.returncode == 0, done.stderr
+    assert _lines(tmp_path / "spy.jsonl") == [
+        {"call": "run", "steer": "NoneType", "steerable": steerable, "steer_reason": reason},
+    ]
+    [ran] = [entry for entry in _lines(tmp_path / "codex.jsonl") if entry["argv"] != ["--version"]]
+    assert ran["argv"][0] == runs
 
 
 def _steer_cells(queue: SQLiteJobQueue) -> list[tuple[object, object]]:
