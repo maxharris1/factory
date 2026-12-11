@@ -17,9 +17,12 @@ import re
 import shutil
 import sqlite3
 import stat
+import struct
+import tempfile
 import threading
 import time
 import uuid
+import zlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -51,7 +54,10 @@ from lib.qa_runners import (
 )
 from lib.qa_runners._claude_cloud_exec import _sanitize_error_text
 from lib.qa_runners.claude_cloud import ClaudeCloudRunner
-from lib.qa_storage import LaneLinks, Storage, StorageError, links_for_lane, pack_key, run_prefix
+from lib.qa_storage import (
+    CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, LaneLinks, Storage, StorageError, lane_prefix, links_for_lane,
+    pack_key, run_prefix,
+)
 
 SliceKind = Literal["head", "regression", "base-check"]
 Result = Literal["PASS", "PARTIAL", "FAIL", "BLOCKED"]
@@ -1205,6 +1211,9 @@ class LaneStream:
     replay: telemetry.Replay
     written: set[str]
     recorded: bool = False
+    frames: FrameStore | None = None
+    settled: set[str] = field(default_factory=set)
+    waited: set[str] = field(default_factory=set)
 
 
 _ACTIVE_QA_JOB = (
@@ -1620,7 +1629,12 @@ class QaWorker:
             self._drop(row, "evidence-refused", stop=trigger not in FINAL_INTAKE)
 
     def _streams_activity(self, runner: str) -> bool:
-        return bool(self.environ.get(telemetry.REPLAY_ROOT_ENV)) and hasattr(self.runners.get(runner), "activity")
+        return bool(self.environ.get(telemetry.REPLAY_ROOT_ENV)) and (
+            hasattr(self.runners.get(runner), "activity") or self._gets_checkpoints(runner)
+        )
+
+    def _gets_checkpoints(self, runner: str) -> bool:
+        return runner != LOCAL_DOCKER_RUNNER and self.storage is not None
 
     def _owe_activity(self, row: LaneRow) -> None:
         if self._streams_activity(row.runner):
@@ -1682,7 +1696,7 @@ class QaWorker:
             if target.refused is not None:
                 self._note(row, f"replay log off ({target.refused})")
                 polled, whole = times, True
-            elif activity is None:
+            elif activity is None and not self._gets_checkpoints(row.runner):
                 polled, whole = times, True
             else:
                 polled, whole = self._poll(row, repo, target, activity, times)
@@ -1716,38 +1730,118 @@ class QaWorker:
 
     def _poll(
         self, row: LaneRow, repo: str, target: telemetry.ReplayTarget,
-        activity: Callable[[str], list[ActivityEntry]], times: int,
+        activity: Callable[[str], list[ActivityEntry]] | None, times: int,
     ) -> tuple[int, bool]:
         stream = self._streams.get(row.lane_id) or self._open_stream(row, target)
         if stream is None:
             return 0, False
         self._streams[row.lane_id] = stream
         replay = stream.replay
-        if not stream.recorded:
+        if activity is not None and not stream.recorded:
             with self.queue.connect() as connection:
                 _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
             stream.recorded = True
-        for polled in range(1, times + 1):
-            try:
-                entries = activity(row.agent_id)
-            except Exception as exc:
-                self.log(
-                    f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
-                    f"{type(exc).__name__}: {_safe_log_detail(exc)}"
-                )
-                continue
-            for entry in entries:
-                key = _entry_key(row.lane_id, entry.id)
-                if key in stream.written:
+        if activity is not None:
+            for polled in range(1, times + 1):
+                try:
+                    entries = activity(row.agent_id)
+                except Exception as exc:
+                    self.log(
+                        f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
+                        f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+                    )
                     continue
-                replay.emit(self.queue.now(), entry.kind, text=replay.preview(entry.text), id=key)
-                if not replay.log.available:
-                    del self._streams[row.lane_id]
-                    return polled, False
-                stream.written.add(key)
-        with self.queue.connect() as connection:
-            _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
+                for entry in entries:
+                    key = _entry_key(row.lane_id, entry.id)
+                    if key in stream.written:
+                        continue
+                    replay.emit(self.queue.now(), entry.kind, text=replay.preview(entry.text), id=key)
+                    if not replay.log.available:
+                        del self._streams[row.lane_id]
+                        return polled, False
+                    stream.written.add(key)
+        if self._gets_checkpoints(row.runner) and not self._checkpoints(row, repo, target, stream):
+            return times, False
+        if activity is not None:
+            with self.queue.connect() as connection:
+                _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
         return times, True
+
+    def _checkpoints(self, row: LaneRow, repo: str, target: telemetry.ReplayTarget, stream: LaneStream) -> bool:
+        where = f"qa lane {row.lane_no} of {row.run_id}"
+        storage = self.storage(repo)
+        try:
+            prefix = lane_prefix(repo, row.run_id, row.lane_no) + LIVE_DIR
+            keys = storage.list_keys(prefix)
+        except (StorageError, ValueError) as exc:
+            self.log(f"{where}: checkpoints: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            return True
+        sids = {s_id(item): s_id(item) for item in row.scenarios} | {item: s_id(item) for item in row.scenarios}
+        pairs: dict[str, dict[str, str]] = {}
+        for key in keys:
+            if (found := _CHECKPOINT_KEY.fullmatch(key.removeprefix(prefix))) and found[1] in sids:
+                pairs.setdefault(sids[found[1]], {})[found[2]] = key
+        closed = row.state not in OPEN
+        replay = stream.replay
+
+        def wait(key: str) -> bool:
+            if closed or key in stream.waited:
+                return False
+            stream.waited.add(key)
+            return True
+
+        def emit(kind: str, **fields: object) -> bool:
+            replay.emit(self.queue.now(), kind, **fields)
+            if not replay.log.available:
+                self._end_stream(row)
+                return False
+            stream.written.add(str(fields["id"]))
+            return True
+
+        for sid, halves in pairs.items():
+            pending = {kind: key for kind, key in halves.items() if key not in stream.settled}
+            if not pending or (len(halves) == 1 and wait(next(iter(halves.values())))):
+                continue
+            frame_key = _entry_key(row.lane_id, f"checkpoint/{sid}/frame")
+            note_key = _entry_key(row.lane_id, f"checkpoint/{sid}/note")
+            image = None
+            if "png" in pending and frame_key not in stream.written:
+                try:
+                    image = _fetch(storage, pending["png"], CHECKPOINT_IMAGE_CAP)
+                except StorageError as exc:
+                    if wait(pending["png"]):
+                        continue
+                    self.log(f"{where}: checkpoint image for {sid} skipped ({_safe_log_detail(exc)})")
+                else:
+                    if image is not None and not _png_ok(image):
+                        image = None
+                        self.log(f"{where}: checkpoint image for {sid} skipped (not a PNG)")
+            checkpoint = None
+            if "json" in pending and not {sid, note_key} <= stream.written:
+                try:
+                    checkpoint = _checkpoint_note(_fetch(storage, pending["json"], CHECKPOINT_NOTE_CAP), sids, sid)
+                except StorageError:
+                    pass
+                if checkpoint is None:
+                    self.log(f"{where}: checkpoint note for {sid} skipped")
+            if checkpoint is not None and sid not in stream.written:
+                if not emit("scenario", id=sid, phase="end", result=checkpoint[0]):
+                    return False
+            if image is not None:
+                if stream.frames is None:
+                    stream.frames = FrameStore(target, replay.scrub, lambda line: self._note(row, line))
+                frame_id = stream.frames.add(
+                    image, self.queue.now(), url="", title=sid, action="checkpoint", key_moment=True
+                )
+                if frame_id is not None and not emit(
+                    "browser", frame_id=frame_id, url="", action="checkpoint", key_moment=True, id=frame_key
+                ):
+                    return False
+            if checkpoint is not None and note_key not in stream.written:
+                if not emit("assistant", text=replay.scrub(checkpoint[1], CHECKPOINT_NOTE_TEXT), id=note_key):
+                    return False
+            stream.settled.update(pending.values())
+        return True
 
     def _note(self, row: LaneRow, line: str) -> None:
         if self._replay_notes.get(row.lane_id) != line:
@@ -1771,6 +1865,8 @@ class QaWorker:
         stream = self._streams.pop(row.lane_id, None)
         if stream is not None:
             stream.replay.log.close()
+            if stream.frames is not None:
+                stream.frames.close()
 
     def _mark_final_intake(self, row: LaneRow, trigger: str) -> None:
         with self.queue.connect() as connection:
@@ -2337,6 +2433,71 @@ class QaWorker:
         if taken:
             self.log(f"qa job {job.id}: qa-detail-old")
             self.queue.finish(job.id, owner=QA_RECIPIENT, handoff_comment_id=None)
+
+
+_CHECKPOINT_KEY = re.compile(r"([A-Za-z0-9._-]+)\.(png|json)")
+CHECKPOINT_NOTE_TEXT = 400
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+
+
+def _fetch(storage: Storage, key: str, cap: int) -> bytes | None:
+    with tempfile.TemporaryDirectory() as scratch:
+        dest = Path(scratch, "object")
+        return dest.read_bytes() if storage.fetch(key, dest, cap) else None
+
+
+def _checkpoint_note(data: bytes | None, sids: Mapping[str, str], sid: str) -> tuple[str, str] | None:
+    try:
+        note = json.loads(data) if data is not None else None
+    except ValueError:
+        return None
+    if (
+        not isinstance(note, dict) or note.get("result") not in SCENARIO_RESULTS or not isinstance(note.get("note"), str)
+        or ("scenario" in note and sids.get(note["scenario"]) != sid)
+    ):
+        return None
+    return note["result"], note["note"]
+
+
+def _png_ok(data: bytes) -> bool:
+    if not data.startswith(_PNG_SIGNATURE):
+        return False
+    chunks: list[tuple[bytes, bytes]] = []
+    at = len(_PNG_SIGNATURE)
+    while at < len(data):
+        if at + 12 > len(data):
+            return False
+        length, kind = struct.unpack(">I4s", data[at:at + 8])
+        end = at + 12 + length
+        body = data[at + 8:end - 4]
+        if end > len(data) or zlib.crc32(kind + body) != int.from_bytes(data[end - 4:end], "big"):
+            return False
+        chunks.append((kind, body))
+        at = end
+    if len(chunks) < 3 or chunks[0][0] != b"IHDR" or chunks[-1][0] != b"IEND" or len(chunks[0][1]) != 13:
+        return False
+    width, height, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", chunks[0][1])
+    channels = _PNG_CHANNELS.get(color)
+    if not width or not height or channels is None or depth not in (1, 2, 4, 8, 16) or interlace > 1:
+        return False
+    passes = _ADAM7 if interlace else ((0, 0, 1, 1),)
+    expected = 0
+    for x, y, dx, dy in passes:
+        columns, rows = (width - x + dx - 1) // dx, (height - y + dy - 1) // dy
+        if columns and rows:
+            expected += rows * (1 + (columns * channels * depth + 7) // 8)
+    inflate = zlib.decompressobj()
+    pending = b"".join(body for kind, body in chunks if kind == b"IDAT")
+    size = 0
+    try:
+        while pending and size <= expected:
+            size += len(inflate.decompress(pending, 1 << 20))
+            pending = inflate.unconsumed_tail
+    except zlib.error:
+        return False
+    return inflate.eof and size == expected
 
 
 def _entry_key(lane_id: str, entry_id: str) -> str:

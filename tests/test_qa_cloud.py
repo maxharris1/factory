@@ -390,7 +390,7 @@ class LabStorage(FakeStorage):
 
     def fetch(self, key: str, dest: Path, max_bytes: int) -> bool:
         folder = key.rsplit("/", 1)[0]
-        if f"{folder}/{RESULT_NAME}" not in self.objects:
+        if f"/{LIVE_DIR}" not in key and f"{folder}/{RESULT_NAME}" not in self.objects:
             self._upload(folder)
         return super().fetch(key, dest, max_bytes)
 
