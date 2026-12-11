@@ -8,7 +8,7 @@ from pathlib import Path
 
 from lib.dashboard_pages import story
 from tests.dashboard_test_support import SHIPPED, needs_node
-from tests.test_dashboard_story import JOB_PARTS, RUNNING, _fixture, _query, _run, _running, _text
+from tests.test_dashboard_story import JOB_PARTS, RECORD, RUNNING, _fixture, _query, _run, _running, _text, _with_ci
 from tests.test_verify_factory_skill import FEATURES_DIR, _journey_step, _lane, _section
 
 TITLE = "Ticket band: id, title and strip of runs"
@@ -77,6 +77,63 @@ def test_a_ticket_with_no_jobs_says_no_runs_yet(tmp_path: Path) -> None:
     assert band["title"] is None
     assert band["strip"] == "no runs yet"
     assert band["cells"] == []
+
+
+def _state(markup: str) -> list[tuple[str, set[str]]]:
+    line = re.search(r'<div class="tb-state">(.*?)</div>', markup, re.S)
+    assert line, "the band holds a state line"
+    say = re.search(r'<span class="(tb-say[^"]*)">(.*?)</span>', line.group(1), re.S)
+    facts = re.findall(r'<span class="tb-fact[^"]*"><span class="tb-label">(.*?)</span><span class="([^"]*)">(.*?)</span>',
+                       line.group(1), re.S)
+    return [(_text(say.group(2)), set(say.group(1).split()) - {"tb-say"})] + [
+        (f"{_text(label)} {_text(fact)}", set(cls.split()) - {"tb-val"}) for label, cls, fact in facts]
+
+
+def _ticket(snapshot: dict, ticket_id: str) -> dict:
+    return next(t for t in snapshot["tickets"] if t["ticket_id"] == ticket_id)
+
+
+@needs_node
+def test_the_state_line_reads_the_state_journey_ci_next_qa_and_cost_with_no_tint_when_healthy(tmp_path: Path) -> None:
+    snapshot = _with_ci(_live_fixture(tmp_path), "601")
+    _ticket(snapshot, "40")["spend"]["cost_usd"] = 3.104
+    snapshot["ticket_records"][RUNNING]["qa"] = [{"result": "PASS"}]
+    line = _state(_run(tmp_path, snapshot, _query(RUNNING))["html"]["storyview"])
+    assert line == [("Review, round 2 of 3", set()), ("journey 1h 23m", set()), ("CI 1 passed", set()),
+                    ("what can happen next 2 steps to ship", set()), ("QA passed", set()),
+                    ("cost so far $3.10", set())]
+
+
+@needs_node
+def test_failing_ci_and_a_failed_qa_are_tinted(tmp_path: Path) -> None:
+    snapshot = _with_ci(_live_fixture(tmp_path), "601")
+    snapshot["ci_lane"]["cards"][RUNNING]["progress"]["failed"] = 2
+    snapshot["ticket_records"][RUNNING]["qa"] = [{"result": "FAIL"}, {"result": "PASS"}]
+    line = dict(_state(_run(tmp_path, snapshot, _query(RUNNING))["html"]["storyview"]))
+    assert (line["CI 2 failed"], line["QA failed"]) == ({"tb-bad"}, {"tb-bad"})
+
+
+@needs_node
+def test_a_wait_on_a_person_tints_the_sentence_and_a_ticket_with_no_qa_run_says_not_run_yet(tmp_path: Path) -> None:
+    line = _state(_run(tmp_path, _fixture(tmp_path), _query(RECORD["idle"]))["html"]["storyview"])
+    assert line[0] == ("Waiting on you: question", {"tb-wait"})
+    assert ("QA not run yet", set()) in line
+    assert [cls for _, cls in line[1:]] == [set()] * 5
+
+
+@needs_node
+def test_a_qa_run_with_no_result_yet_reads_its_state(tmp_path: Path) -> None:
+    snapshot = _live_fixture(tmp_path)
+    snapshot["ticket_records"][RUNNING]["qa"] = [{"result": None, "state": "running"}]
+    assert ("QA running", set()) in _state(_run(tmp_path, snapshot, _query(RUNNING))["html"]["storyview"])
+
+
+@needs_node
+def test_a_shipped_ticket_reads_its_whole_journey_and_nothing_next(tmp_path: Path) -> None:
+    line = _state(_run(tmp_path, _fixture(tmp_path), _query(SHIPPED))["html"]["storyview"])
+    assert line == [("Merged", set()), ("journey 1h 30m", set()), ("CI no CI", set()),
+                    ("what can happen next shipped", set()), ("QA not run yet", set()),
+                    ("cost so far no reading", set())]
 
 
 EMPTY_TICKET = "107"

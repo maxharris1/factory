@@ -8,3 +8,10 @@
 .tb-cell[aria-current="true"]{box-shadow:inset 0 -2px 0 var(--accent)}
 .tb-cell.tb-then{color:var(--muted);background:transparent;border-style:dashed;border-color:var(--line)}
 .tb-sep,.tb-empty{color:var(--muted)}
+.tb-state{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;min-width:0;white-space:nowrap;color:var(--text-2)}
+.tb-say{max-width:100%;overflow:hidden;text-overflow:ellipsis;font-family:var(--sans);color:var(--text)}
+.tb-label{margin-right:6px;color:var(--muted)}
+.tb-val{color:var(--text)}
+.tb-right{margin-left:auto}
+.tb-wait{color:var(--warn)}
+.tb-bad{color:var(--bad)}
