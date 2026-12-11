@@ -290,7 +290,6 @@ import secrets
 import select
 import signal
 import socket
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -309,6 +308,8 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
+    import sqlite3
+
     from lib.steer_control import SteerRequest
 
 
@@ -1208,6 +1209,8 @@ class DirectSource:
     ):
         checkout = checkout or DirectCheckout(config.factory)
         try:
+            import sqlite3
+
             from lib import dashboard, dashboard_direct, qa_run_detail
         except Exception as exc:
             raise ConfigError(
@@ -1215,6 +1218,7 @@ class DirectSource:
             ) from None
         self._dashboard = dashboard
         self._qa_run_detail = qa_run_detail
+        self._qa_db_errors = (dashboard.DashboardError, sqlite3.Error)
         self._db = config.db
         self._qa_evidence = config.qa_evidence
         self._qa_cache: dict[str, tuple[float, tuple, dict]] = {}
@@ -1257,7 +1261,7 @@ class DirectSource:
                     ).fetchone()
                     if row is None or row[0] != "reported":
                         version, detail = None, self._read_qa_run_detail(connection, run_id)
-        except (self._dashboard.DashboardError, sqlite3.Error):
+        except self._qa_db_errors:
             raise ApiError(503, "unavailable") from None
         with self._qa_cache_lock:
             admitted = time.monotonic()
