@@ -1142,9 +1142,9 @@ def test_a_placed_cursor_or_agy_job_starts_under_steer_run_and_relays_steers(
 @pytest.mark.parametrize(("owner", "argv", "spooled", "factory_root"), [
     ("cursor", ["cursor-agent", "-p"], False, "/home/{bot}/factory"),
     ("claude", ["claude", "-p"], True, "/home/{bot}/factory"),
-    ("codex", ["codex", "exec", "-"], True, "/home/{bot}/factory"),
+    ("codex", ["codex", "exec", "--profile", "dev", "-"], True, "/home/{bot}/factory"),
     ("cursor", ["cursor-agent", "-p"], True, None),
-], ids=["no-spool", "claude", "codex", "no-factory-root"])
+], ids=["no-spool", "claude", "codex-refused", "no-factory-root"])
 def test_a_placed_job_that_cannot_be_steered_starts_as_before_and_rejects_steers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str, argv: list[str], spooled: bool,
     factory_root: str | None,
@@ -1237,9 +1237,10 @@ STEERED_ROOT = "/home/{bot}/factory"
     ("gemini", ["agy", "-p"], True, STEERED_ROOT, True),
     ("cursor", ["cursor-agent", "-p"], False, STEERED_ROOT, False),
     ("claude", ["claude", "-p"], True, STEERED_ROOT, False),
-    ("codex", ["codex", "exec", "-"], True, STEERED_ROOT, False),
+    ("codex", ["codex", "exec", "-"], True, STEERED_ROOT, True),
+    ("codex", ["codex", "exec", "--profile", "dev", "-"], True, STEERED_ROOT, False),
     ("cursor", ["cursor-agent", "-p"], True, None, False),
-], ids=["cursor", "agy", "no-spool", "claude", "codex", "no-factory-root"])
+], ids=["cursor", "agy", "no-spool", "claude", "codex", "codex-refused", "no-factory-root"])
 def test_a_steered_launch_carries_its_pause_credit_and_an_unsteered_one_its_exact_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str, argv: list[str], spooled: bool,
     factory_root: str | None, padded: bool,

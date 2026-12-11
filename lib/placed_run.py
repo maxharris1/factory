@@ -84,7 +84,7 @@ from lib.codex_sandbox import for_device
 from lib.device_monitor import remote_target
 from lib.device_pool import DevicePool, Placement, link_drop_detail, read_autostart, run_account
 from lib.harness_env import account_unset
-from lib.harnesses import claude_steer
+from lib.harnesses import claude_steer, codex_steer
 from lib.harnesses.resume_steer import RESUME_SPECS
 from lib.job_run import OUTPUT_GRACE_SECONDS, Budget
 from lib.job_state import (
@@ -162,7 +162,8 @@ def _remote_steer_runner(
 
     It can be when the box has a steer spool, the device names its
     factory_root, and either the harness's driver resumes for steering
-    (cursor, gemini) or argv is a Claude print run streaming stream-json.
+    (cursor, gemini), argv is a Claude print run streaming stream-json, or
+    argv is a codex exec run that codex_steer can launch under app-server.
     """
     if spool is None or not argv:
         return ()
@@ -170,8 +171,13 @@ def _remote_steer_runner(
     root = device.factory_root_for(owner)
     if driver is None or root is None:
         return ()
-    if driver.name not in RESUME_SPECS and not (
-        driver.name == claude_steer.DRIVER.name and claude_steer.streams_results(argv)
+    if not (
+        driver.name in RESUME_SPECS
+        or (driver.name == claude_steer.DRIVER.name and claude_steer.streams_results(argv))
+        or (
+            driver.name == codex_steer.DRIVER.name
+            and isinstance(codex_steer.launch(argv, Path("/")), codex_steer.AppServerLaunch)
+        )
     ):
         return ()
     return orch_runner(

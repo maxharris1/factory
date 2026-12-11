@@ -444,6 +444,18 @@ class _RemoteCodexSteer(codex_steer.CodexSteer):
         self._drain()
 
 
+def _read_brief(stream: BinaryIO, signals: _Signals) -> str:
+    """Read stream to EOF, or until a signal arrives (PEP 475 would retry a bare read across it)."""
+    fd = stream.fileno()
+    chunks = []
+    while signals.received is None:
+        if select.select([fd], [], [], POLL_SECONDS)[0]:
+            if not (chunk := os.read(fd, 65536)):
+                break
+            chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def _run_codex(
     spool: Path,
     job_id: str,
@@ -452,11 +464,7 @@ def _run_codex(
     signals: _Signals,
 ) -> int:
     bridge = _CodexBridge(out)
-    brief = (
-        ""
-        if plan.prompt is not None or signals.received is not None
-        else sys.stdin.buffer.read().decode("utf-8", errors="replace")
-    )
+    brief = "" if plan.prompt is not None else _read_brief(sys.stdin.buffer, signals)
     steer = _RemoteCodexSteer(plan, brief, bridge, out, spool=spool, job_id=job_id)
     if signals.received is not None:
         steer.reject_queued()

@@ -1066,7 +1066,7 @@ def test_steer_run_ends_on_signal_while_a_detached_helper_holds_claudes_full_std
 
 
 FAKE_CODEX = """#!{python}
-import json, os, sys, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 state = Path(os.environ["FAKE_STATE"])
@@ -1077,6 +1077,20 @@ with (state / "pids").open("a") as pids:
 def send(frame):
     sys.stdout.buffer.write(json.dumps(frame, separators=(",", ":")).encode() + b"\\n")
     sys.stdout.buffer.flush()
+
+if os.environ.get("FAKE_HELPER"):
+    sleeper = subprocess.Popen(["sleep", "90"], stdout=subprocess.DEVNULL)
+    (state / "helpers").write_text(f"{{sleeper.pid}}\\n")
+if os.environ.get("FAKE_RECORD_SIGNALS"):
+    def _record(sig, _):
+        with (state / "signals").open("a") as log:
+            log.write(f"{{signal.Signals(sig).name}}\\n")
+        send({{"method": "item/completed", "params": {{
+            "threadId": "thr-1", "item": {{"id": "bye", "type": "agentMessage", "text": "z" * 200000}},
+        }}}})
+        os._exit(128 + sig)
+    for _sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(_sig, _record)
 
 if "app-server" not in sys.argv:
     (state / "stdin.raw").write_bytes(sys.stdin.buffer.read())
@@ -1095,6 +1109,9 @@ for raw in sys.stdin.buffer:
     method = frame.get("method")
     if method == "initialize":
         send({{"id": frame["id"], "result": {{}}}})
+    elif method == "thread/start" and os.environ.get("FAKE_ABORT_THREAD"):
+        send({{"id": frame["id"], "error": {{"code": -32600, "message": "no threads today"}}}})
+        sys.exit(0)
     elif method == "thread/start":
         send({{"id": frame["id"], "result": {{"thread": {{"id": "thr-1"}}}}}})
     elif method == "turn/start":
@@ -1103,6 +1120,8 @@ for raw in sys.stdin.buffer:
         text = frame["params"]["input"][0]["text"]
         send({{"id": frame["id"], "result": {{"turn": {{"id": turn_id}}}}}})
         send({{"method": "turn/started", "params": {{"threadId": "thr-1", "turn": {{"id": turn_id}}}}}})
+        if os.environ.get("FAKE_EXIT_MID_RUN"):
+            sys.exit(0)
         if os.environ.get("FAKE_FLOOD"):
             (state / "flooding").touch()
             payload = "x" * 4096
@@ -1122,6 +1141,12 @@ for raw in sys.stdin.buffer:
                 "inputTokens": turn_n * 10, "cachedInputTokens": 0, "outputTokens": turn_n * 5,
             }}}},
         }}}})
+        if os.environ.get("FAKE_FAIL_TURN"):
+            send({{"method": "turn/completed", "params": {{
+                "threadId": "thr-1",
+                "turn": {{"id": turn_id, "status": "failed", "error": {{"message": "model melted"}}}},
+            }}}})
+            sys.exit(0)
         if os.environ.get("FAKE_FINISH") or text == os.environ.get("FAKE_COMPLETE_TEXT"):
             send({{"method": "turn/completed", "params": {{
                 "threadId": "thr-1", "turn": {{"id": turn_id, "status": "completed"}},
@@ -1332,3 +1357,92 @@ def test_steer_run_stops_codex_while_its_reader_is_stalled(tmp_path: Path) -> No
         _reap(proc, state)
     assert _outcomes(spool, [stop]) == [("applied", "")]
     assert all(_gone(int(pid)) for pid in _lines(state / "pids"))
+
+
+@pytest.mark.parametrize("knob", ["FAKE_FAIL_TURN", "FAKE_ABORT_THREAD", "FAKE_EXIT_MID_RUN"],
+                         ids=["turn-failed", "protocol-abort", "mid-run-exit"])
+def test_steer_run_propagates_codex_failure_on_zero_child_exit(tmp_path: Path, knob: str) -> None:
+    proc, reader, state, _ = _codex_steer_run(tmp_path, **{knob: "1"})
+    try:
+        assert proc.wait(10) == 1
+    finally:
+        _reap(proc, state)
+    assert proc.stderr is not None
+    assert b"codex app-server exited 0 but the job failed" in proc.stderr.read()
+    child, steer = _split_steer(reader.join())
+    assert steer == []
+    events = [json.loads(line) for line in child.splitlines()]
+    if knob != "FAKE_ABORT_THREAD":
+        assert events[:2] == [{"type": "thread.started", "thread_id": "thr-1"}, {"type": "turn.started"}]
+
+
+def _rejected_line(queued: Path) -> dict:
+    return {
+        "type": "orch_steer", "phase": None, "request_id": json.loads(queued.read_bytes())["id"], "op": "nudge",
+        "actor": "max", "status": "rejected", "detail": "session ended", "text": "early", "pinned_to_pr": True,
+        "budget": None, "paused": None, "cancel": False,
+    }
+
+
+def test_steer_run_rejects_queued_codex_requests_when_codex_cannot_start(tmp_path: Path) -> None:
+    bin_dir, state = _install_fakes(tmp_path)
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    queued = enqueue_request(spool, new_request(JOB, "nudge", "max", text="early", pin_to_pr=True))
+    proc = _steer_run(bin_dir, state, spool, "codex", ["/nonexistent/codex", "exec", "-"])
+    stdout, stderr = proc.communicate(timeout=10)
+    assert proc.returncode == 127, stderr
+    assert _outcomes(spool, [queued]) == [("rejected", "session ended")]
+    assert _split_steer(stdout)[1] == [_rejected_line(queued)]
+
+
+def _catches_forwarded_signals(pid: int) -> bool:
+    status = Path(f"/proc/{pid}/status").read_text()
+    caught = int(next(line for line in status.splitlines() if line.startswith("SigCgt:")).split()[1], 16)
+    return all(caught & (1 << (signum - 1)) for signum in device_steer.FORWARDED_SIGNALS)
+
+
+@pytest.mark.skipif(not Path("/proc/self/status").is_file(), reason="needs /proc to see the signal handlers")
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_steer_run_rejects_queued_codex_requests_on_pre_spawn_signal(tmp_path: Path, signum: signal.Signals) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir(mode=0o700)
+    queued = enqueue_request(spool, new_request(JOB, "nudge", "max", text="early", pin_to_pr=True))
+    proc, reader, state, _ = _codex_steer_run(tmp_path, brief="half a brief", close_stdin=False)
+    try:
+        _wait(lambda: _catches_forwarded_signals(proc.pid), "steer-run to catch its signals")
+        proc.send_signal(signum)
+        assert proc.wait(10) == 128 + signum
+    finally:
+        assert proc.stdin is not None
+        proc.stdin.close()
+        _reap(proc, state)
+    assert not (state / "pids").exists(), "codex must not start after the signal"
+    assert _outcomes(spool, [queued]) == [("rejected", "session ended")]
+    assert _split_steer(reader.join())[1] == [_rejected_line(queued)]
+
+
+@pytest.mark.parametrize("paused", [False, True], ids=["running", "paused"])
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_steer_run_ends_codexs_process_group_on_signal_and_flushes_its_output(
+    tmp_path: Path, signum: signal.Signals, paused: bool
+) -> None:
+    proc, reader, state, spool = _codex_steer_run(tmp_path, FAKE_HELPER="1", FAKE_RECORD_SIGNALS="1")
+    try:
+        _wait(lambda: b'"type":"turn.started"' in reader.data and (state / "helpers").exists(), "the turn and helper")
+        if paused:
+            _steer(spool, "pause")
+        [codex] = [int(pid) for pid in _lines(state / "pids")]
+        [helper] = [int(pid) for pid in _lines(state / "helpers")]
+        proc.send_signal(signum)
+        assert proc.wait(10) == 128 + signum
+        assert _lines(state / "signals") == [signum.name]
+        assert _gone(codex) and _gone(helper)
+    finally:
+        _reap(proc, state)
+    child, steer = _split_steer(reader.join())
+    last = json.loads(child.splitlines()[-1])
+    assert last == {"type": "item.completed", "item": {"id": "bye", "type": "agent_message", "text": "z" * 200000}}
+    assert [(line["op"], line["budget"], line["paused"]) for line in steer] == (
+        [(None, "pause", True), ("pause", None, None)] if paused else []
+    )
