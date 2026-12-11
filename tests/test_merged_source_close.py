@@ -7,6 +7,7 @@ from pathlib import Path
 
 from lib import merged_sources
 from lib.dispatcher import Comment, TicketRef, TrackedTicket
+from lib.followups import split_comment
 from lib.github_actions import GhResult
 from lib.poll_source import LivePollSource
 from tests.test_dispatcher import factory
@@ -428,3 +429,47 @@ def test_a_fed_parent_split_by_a_trusted_comment_stays_open_while_search_lags(
     assert writes(github) == []
     assert issue(github)["state"] == "open"
     assert issue(github)["labels"] == ("factory:ready",)
+
+
+def test_a_parent_split_on_an_earlier_pr_of_its_branch_stays_open_when_the_replacement_merges(
+    tmp_path: Path,
+) -> None:
+    feeder, queue, github, clock = board(tmp_path, dev=True)
+    fed_row(queue, base="dev", stack_parent=None)
+    with queue.connect() as connection:
+        connection.execute(
+            "UPDATE feeder_items SET branch = ? WHERE repo = ? AND issue = ?",
+            (f"factory/issue-{ISSUE}", REPO, str(ISSUE)),
+        )
+    github.pulls[(REPO, 500)] = {"head": f"factory/issue-{ISSUE}", "base": "dev", "state": "closed"}
+    github.posted[(REPO, 500)] = [Comment("c-1", "maxharris1", split_comment("77", (12, 13)), START)]
+    for number, part in ((12, 1), (13, 2)):
+        github.filed[(REPO, number)] = {
+            "title": f"Part {part}", "body": split_part(ISSUE, part), "state": "open",
+            "labels": ("factory:ready",),
+        }
+    github.split_children = lambda repo, parent: ()
+    merge(queue, github, into="dev")
+
+    poll(feeder, clock)
+
+    assert writes(github) == []
+    assert issue(github)["state"] == "open"
+    assert issue(github)["labels"] == ("factory:ready",)
+    assert unsettled(queue) == []
+
+
+def test_a_split_parent_never_fed_is_found_through_its_default_branch_pulls(
+    tmp_path: Path,
+) -> None:
+    feeder, queue, github, clock = board(tmp_path, dev=True)
+    github.pulls[(REPO, 500)] = {"head": f"factory/issue-{ISSUE}", "base": "dev", "state": "closed"}
+    github.posted[(REPO, 500)] = [Comment("c-1", "maxharris1", split_comment("77", (12, 13)), START)]
+    github.split_children = lambda repo, parent: ()
+    merge(queue, github, into="dev")
+    github.pulls[(REPO, PR)]["head"] = "topic"
+
+    poll(feeder, clock)
+
+    assert writes(github) == []
+    assert issue(github)["state"] == "open"

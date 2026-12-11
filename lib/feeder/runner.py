@@ -915,18 +915,15 @@ class Feeder:
                 (repo.lower(), str(issue.number), repo.lower(), issue.number),
             ).fetchone()
             fed = connection.execute(
-                f"SELECT pr_number FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ? AND tracker = 'github'",
+                f"SELECT branch, pr_number FROM {FEEDER_TABLE} "
+                "WHERE repo = ? AND issue = ? AND tracker = 'github'",
                 (repo.lower(), str(issue.number)),
             ).fetchone()
         if known is not None:
             return True
-        pulls = {pr} | ({int(fed[0])} if fed is not None and fed[0] else set())
-        comments = list(self.github.comments(repo, issue.number))
-        for pull in sorted(pulls):
-            comments += self.github.comments(repo, pull)
-        trusted = intake_trusted(self.config, project) | self._orchestrator_authors("github")
-        children = self.github.split_children(repo, issue.number)
-        return split_evidence(issue.body, comments, trusted, children) is not None
+        branch = (fed[0] if fed is not None else None) or f"factory/issue-{issue.number}"
+        pulls = {pr} | ({int(fed[1])} if fed is not None and fed[1] else set())
+        return self._split_record(project, issue.number, issue.body, branch, pulls) is not None
 
     def _merged_issues(self, repo: str, *, unnoted: bool = False) -> frozenset[int]:
         with self.queue.connect() as connection:
@@ -2888,17 +2885,21 @@ class Feeder:
         issue = candidate.issue
         if issue.tracker != "github":
             return None
-        repo = candidate.project.repo
-        number = int(issue.key)
+        pulls = {int(row["pr_number"])} if row["pr_number"] else set()
+        branch = row["branch"] or self._branch_for(issue)
+        return self._split_record(candidate.project, int(issue.key), issue.body, branch, pulls)
+
+    def _split_record(
+        self, project: Project, number: int, body: str, branch: str, pulls: set[int]
+    ) -> str | None:
+        """The split evidence on a GitHub issue, its known PRs, and every PR of its branch."""
+        repo = project.repo
         children = self.github.split_children(repo, number)
-        pulls = set(self.github.branch_pulls(repo, row["branch"] or self._branch_for(issue)))
-        if row["pr_number"]:
-            pulls.add(int(row["pr_number"]))
         comments = list(self.github.comments(repo, number))
-        for pull in sorted(pulls):
+        for pull in sorted(pulls | set(self.github.branch_pulls(repo, branch))):
             comments += self.github.comments(repo, pull)
-        trusted = intake_trusted(self.config, candidate.project) | self._orchestrator_authors("github")
-        return split_evidence(issue.body, comments, trusted, children)
+        trusted = intake_trusted(self.config, project) | self._orchestrator_authors("github")
+        return split_evidence(body, comments, trusted, children)
 
     def _orchestrator_authors(self, tracker: str) -> frozenset[str]:
         """Who may have posted the orchestrator's own brief or go (#87 F1.3).
