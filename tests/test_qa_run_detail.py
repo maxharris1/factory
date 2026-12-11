@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -30,19 +31,24 @@ def _seed(
     ruled_by: object = None,
     ruling_reason: object = None,
     head: str = HEAD,
+    started_at: float = NOW - 900,
+    finished_at: float = NOW - 300,
+    ruled_at: float = NOW - 100,
 ) -> None:
     make_db(db)
     with sqlite3.connect(db) as connection:
         add_job(
             connection, JOB_ID, action="qa", recipient="qa", state="done", repo="maxharris1/factory",
-            ticket_id="4388", detail=detail if isinstance(detail, str) else json.dumps(detail),
+            ticket_id="4388", created_at=started_at, last_activity_at=finished_at,
+            detail=detail if isinstance(detail, str) else json.dumps(detail),
         )
+        connection.execute("UPDATE jobs SET finished_at = ? WHERE id = ?", (finished_at, JOB_ID))
         connection.execute(
             "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
             "result, cause, reason, started_at, finished_at, ruling, ruled_by, ruled_at, ruling_reason) "
             "VALUES (?, 'maxharris1/factory', '4388', ?, 2, 'full', 'claude-cloud', 'primary', ?, 'reported', "
             "'FAIL', 'product', ?, ?, ?, 'wrong', ?, ?, ?)",
-            (RUN_ID, head, JOB_ID, reason, NOW - 900, NOW - 300, ruled_by, NOW - 100, ruling_reason),
+            (RUN_ID, head, JOB_ID, reason, started_at, finished_at, ruled_by, ruled_at, ruling_reason),
         )
 
 
@@ -283,8 +289,17 @@ def _add_telemetry(
 
 def test_every_lane_of_an_old_run_is_listed(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
-    _seed(db, detail={})
-    three_days_ago = NOW - 3 * 86400
+    three_days_ago = min(NOW, time.time()) - 3 * 86400
+    run_started_at = three_days_ago - 600
+    run_finished_at = three_days_ago
+    run_ruled_at = three_days_ago + 200
+    _seed(
+        db,
+        detail={},
+        started_at=run_started_at,
+        finished_at=run_finished_at,
+        ruled_at=run_ruled_at,
+    )
     other_run = "9" * 32
     other_lane = "e" * 32
     specs = [
@@ -325,6 +340,19 @@ def test_every_lane_of_an_old_run_is_listed(tmp_path: Path) -> None:
     detail = _detail(db)
 
     assert detail is not None
+    assert (detail["started_at"], detail["finished_at"], detail["ruled_at"]) == (
+        run_started_at, run_finished_at, run_ruled_at,
+    )
+    assert all(
+        NOW - stamp > 86400 and time.time() - stamp > 86400
+        for stamp in (detail["started_at"], detail["finished_at"], detail["ruled_at"])
+    )
+    with sqlite3.connect(db) as connection:
+        job_stamps = connection.execute(
+            "SELECT created_at, last_activity_at, finished_at FROM jobs WHERE id = ?",
+            (JOB_ID,),
+        ).fetchone()
+    assert job_stamps == (run_started_at, run_finished_at, run_finished_at)
     lanes = detail["lanes"]
     assert len(lanes) == 25
     assert [(lane["lane_no"], lane["attempt"]) for lane in lanes] == sorted(
