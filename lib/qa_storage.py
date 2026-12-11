@@ -26,6 +26,7 @@ from urllib.request import urlopen
 
 RESULT_NAME = "result.json"
 BUNDLE_NAME = "bundle.tar.gz"
+PASS_OUTPUT = "pass-test-output.txt"
 VERDICT_NAME = "verdict.json"
 RESULT_CAP = 1024 * 1024
 BUNDLE_CAP = 500 * 1024 * 1024

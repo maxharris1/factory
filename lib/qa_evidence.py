@@ -31,6 +31,7 @@ from lib.qa_audit import canonical_path
 from lib.qa_storage import (
     BUNDLE_CAP,
     BUNDLE_NAME,
+    PASS_OUTPUT,
     RESULT_CAP,
     RESULT_NAME,
     VERDICT_CAP,
@@ -43,6 +44,7 @@ from lib.qa_storage import (
 MANIFEST_NAME = "manifest.json"
 MANIFEST_CAP = 2 * 1024 * 1024
 NETWORK_NAME = "network.json"
+_HOME_PATH = re.compile(r"(?:/home/|/Users/)\S+|/root(?![^\s/])\S*")
 MAX_MEMBERS = 10_000
 _RESERVED = {RESULT_NAME, MANIFEST_NAME}
 _CHUNK = 1024 * 1024
@@ -367,7 +369,7 @@ def _safe_parts(path: object) -> tuple[str, ...] | None:
 def _scrub(unpack: Path) -> list[dict[str, str]]:
     mismatches = []
     for file in sorted(p for p in unpack.rglob("*") if p.is_file()):
-        if file.name.endswith(".log"):
+        if file.name.endswith(".log") or file.name == PASS_OUTPUT:
             _scrub_log(file)
         elif file.name == NETWORK_NAME and not _scrub_network(file):
             file.unlink()
@@ -379,7 +381,7 @@ def _scrub_log(file: Path) -> None:
     fd, scrubbed = tempfile.mkstemp(dir=file.parent)
     with open(file, encoding="utf-8", errors="replace") as source, open(fd, "w", encoding="utf-8") as out:
         for line in source:
-            out.write(scrub_detail(line) + "\n")
+            out.write(_HOME_PATH.sub("<home>", scrub_detail(line)) + "\n")
     os.replace(scrubbed, file)
 
 
