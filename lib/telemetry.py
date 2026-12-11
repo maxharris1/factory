@@ -119,8 +119,8 @@ its line is kept, the report itself never. Until a whole report is read
 the scrubber is blind and every tool name and live run text is stored as
 `[redacted-env]`. Assistant text and tool output are never stored in the table. In full
 telemetry mode, a private, normalized stream.jsonl beside events.jsonl
-stores replay events (assistant, tool_start, tool_end, plan, subagent,
-error, browser, steer), with a sequence and timestamp. Text previews are scrubbed before
+stores replay events (assistant, thinking, tool_start, tool_end, plan,
+subagent, error, browser, steer), with a sequence and timestamp. Text previews are scrubbed before
 being clipped to 4096 UTF-8 bytes. A browser event's URL keeps only its
 scheme, host, port and path (`scrub_url`). Prompts, raw tool arguments and the
 worker environment report are excluded. Like the raw log it is capped at
@@ -1090,10 +1090,10 @@ def _extract_prior_redacted(parsed: dict[str, Any]) -> tuple[str, dict[str, Any]
                 "call_id": call_id if isinstance(call_id, str) else None,
             }
         return None
-    if kind == "assistant":
+    if kind in ("assistant", "thinking"):
         text = parsed.get("text")
         if isinstance(text, str) and HIDDEN in text:
-            return "other", {"kind": "assistant", "text": text}
+            return "other", {"kind": kind, "text": text}
     return None
 
 
@@ -1503,6 +1503,7 @@ class Replay:
         self.scrub = scrub
         self.seq = 0
         self.pending: dict[str, str | None] = {}
+        self.thinking_pending: dict[str, tuple[float | None, str | None]] = {}
         self._overflowed = False
         self._defer_io = defer_io
         self._outbox_lock = threading.Lock()
@@ -1624,10 +1625,52 @@ class Replay:
         if done:
             self.flush(now, key)
 
+    def thinking(
+        self, now: float, key: str, text: str, *, done: bool, started: bool = False, snapshot: bool = False
+    ) -> None:
+        if key not in self.thinking_pending and len(self.thinking_pending) >= MAX_TRACKED:
+            self.flush_thinking(now, next(iter(self.thinking_pending)))
+        started_at, before = self.thinking_pending.get(key, (None, ""))
+        if started and started_at is None:
+            started_at = now
+        if snapshot and before is not None:
+            before = ""
+        joined = None if before is None else before + text
+        if joined is not None and (len(joined) > SCRUB_LIMIT or (self.scrub.blind and joined.strip())):
+            joined = None
+        self.thinking_pending[key] = (started_at, joined)
+        if done:
+            self.flush_thinking(now, key)
+
+    def flush_thinking(self, now: float, key: str | None = None) -> None:
+        for ident in tuple(self.thinking_pending) if key is None else (key,):
+            if ident not in self.thinking_pending:
+                continue
+            started, text = self.thinking_pending.pop(ident)
+            seq = self.emit(
+                now,
+                "thinking",
+                text=HIDDEN if text is None else self.preview(text) if text.strip() else None,
+                duration_ms=None if started is None else max(0, round((now - started) * 1000)),
+            )
+            if seq is not None and text is not None and self._on_emit is not None:
+                self._on_emit(seq, "thinking", text)
+
+    @property
+    def has_pending(self) -> bool:
+        return bool(self.pending or self.thinking_pending)
+
+    def clear_pending(self) -> None:
+        self.pending.clear()
+        self.thinking_pending.clear()
+
     def invalidate_pending(self) -> None:
         self.pending = dict.fromkeys(self.pending)
+        self.thinking_pending = {key: (started, None) for key, (started, _) in self.thinking_pending.items()}
 
     def flush(self, now: float, key: str | None = None) -> None:
+        if key is None:
+            self.flush_thinking(now)
         for ident in tuple(self.pending) if key is None else (key,):
             if ident not in self.pending:
                 continue
@@ -4230,6 +4273,17 @@ class Summary:
             else:
                 self._messages.setdefault(ident, (0, 0, 0))
             if self.replay is not None:
+                thoughts = [
+                    block.get("thinking") if block.get("type") == "thinking" else ""
+                    for block in blocks
+                    if isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking")
+                ]
+                if thoughts:
+                    self.replay.flush(now, "assistant")
+                for at, thought in enumerate(thoughts):
+                    self.replay.thinking(
+                        now, f"{ident}:thinking:{at}", thought if isinstance(thought, str) else "", done=True
+                    )
                 text = "".join(block["text"] for block in blocks
                                if isinstance(block, dict) and block.get("type") == "text"
                                and isinstance(block.get("text"), str))
@@ -4617,7 +4671,7 @@ class Summary:
         elif kind in ("item.started", "item.updated", "item.completed"):
             item = event.get("item")
             if isinstance(item, dict):
-                self._codex_item(item, now, done=kind == "item.completed")
+                self._codex_item(item, now, started=kind == "item.started", done=kind == "item.completed")
 
     def codex_total(self, totals: object) -> None:
         if not isinstance(totals, dict):
@@ -4636,7 +4690,7 @@ class Summary:
         self._version += 1
         self._update_peaks()
 
-    def _codex_item(self, item: dict, now: float, *, done: bool) -> None:
+    def _codex_item(self, item: dict, now: float, *, started: bool, done: bool) -> None:
         item_type = item.get("type")
         ident = str(item.get("id") or f"item-{self.events}")
         if self.live is not None:
@@ -4651,6 +4705,16 @@ class Summary:
                     seq = self.replay.emit(now, "assistant", text=self.replay.preview(item["text"]))
                     if seq is not None and self._prior_replay:
                         self._align_prior_assistant(seq, "assistant", item["text"])
+            return
+        if item_type == "reasoning":
+            if ident not in self._seen_items:
+                if done:
+                    self._seen_items.add(ident)
+                if self.replay is not None:
+                    text = item.get("text")
+                    self.replay.thinking(
+                        now, ident, text if isinstance(text, str) else "", done=done, started=started, snapshot=True
+                    )
             return
         if ident not in self._seen_items:
             self._seen_items.add(ident)
@@ -4672,7 +4736,7 @@ class Summary:
             self._step(now, "error", "error", "error")
             return
         if item_type not in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
-            return  # agent_message, reasoning, todo_list: not steps
+            return
         replay_call_id, raw_id, call_seq, pinned = self._allocate_replay_call_id(item.get("id"))
         command: str | None = None
         detail: str | None = None
@@ -4953,7 +5017,7 @@ class Session:
                     self._read_error = True
                     if self.replay is not None:
                         if self._preserve_prior and self.replay.log.pending_reset:
-                            self.replay.pending.clear()
+                            self.replay.clear_pending()
                         else:
                             self.replay.invalidate_pending()
             else:
@@ -4974,7 +5038,7 @@ class Session:
             self._drain_replay(timeout=drain_timeout)
             flushed = False
             with self._lock:
-                if self.replay is not None and self.replay.pending:
+                if self.replay is not None and self.replay.has_pending:
                     if not (self._preserve_prior and (self._read_error or self.replay.log.pending_reset)):
                         self.replay.flush(self.clock())
                         flushed = True

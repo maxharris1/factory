@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths:
       - "model/**"
-      - "lib/dispatch/**"
       - "skills/pstack/skills/statechart/**"
       - ".github/workflows/statechart.yml"
   pull_request:
@@ -13,6 +12,8 @@ on:
       - "model/**"
       - "skills/pstack/skills/statechart/**"
       - ".github/workflows/statechart.yml"
+  schedule:
+    - cron: "15 8 * * *"
   workflow_dispatch:
 
 permissions:
@@ -44,9 +45,9 @@ jobs:
           key: statechart-${{ hashFiles('model/check.sh') }}
       - run: bash model/check.sh safety
 
-  # TLC runs the liveness check on one worker, so it gets its own job and timeout.
+  # TLC runs the liveness check on one worker (~75-90m), so run it nightly and on manual dispatch.
   liveness:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:

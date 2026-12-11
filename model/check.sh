@@ -196,7 +196,7 @@ expect_clean() {
   fi
 }
 
-check_safety() {
+_safety_step_1() {
   echo "1/21 phase 1 model (T9 off)"
   run_statechart "$root/model/Orchestrator.cfg"
   expect_clean "phase 1" 0
@@ -231,7 +231,9 @@ check_safety() {
   if grep -q ' breaks$' "$RUN_OUT/report.md"; then
     fail "phase 1 report contains a broken rule"
   fi
+}
 
+_safety_step_2() {
   echo "2/21 model with T9 enabled"
   run_statechart "$root/model/OrchestratorAll.cfg"
   expect_clean "T9-enabled" 0
@@ -259,7 +261,9 @@ check_safety() {
   if grep -q ' breaks$' "$RUN_OUT/report.md"; then
     fail "T9-enabled report contains a broken rule"
   fi
+}
 
+_safety_steps_3_to_15() {
   echo "3/21 phase 1 chart"
   run_statechart "$root/model/chart.cfg"
   expect_clean "phase 1 chart" 0
@@ -355,7 +359,9 @@ check_safety() {
   run_statechart "$root/model/fixtures/omit-stall.cfg"
   expect_clean "omit-stall" 1
   expect_break "omit-stall" StalledStops fixing
+}
 
+_safety_step_16() {
   echo "16/21 convergence against the REVISEs of earlier rounds"
   run_statechart "$root/model/Convergence.cfg" "$root/model/Convergence.tla"
   expect_clean "convergence probe" 0
@@ -365,7 +371,9 @@ check_safety() {
   if grep -q ' breaks$' "$RUN_OUT/report.md"; then
     fail "convergence probe report contains a broken rule"
   fi
+}
 
+_safety_steps_17_to_19() {
   echo "17/21 fixture dropping the CI guard on APPROVE"
   run_statechart "$root/model/fixtures/omit-ci-guard.cfg"
   expect_clean "omit-ci-guard" 1
@@ -386,6 +394,42 @@ check_safety() {
     python3 -I "$root/model/export_transitions.py" --check --tla2tools "$TLA2TOOLS"
   else
     python3 -I "$root/model/export_transitions.py" --tla2tools "$TLA2TOOLS"
+  fi
+}
+
+# Each TLC invocation runs with -workers 1; fan out the four independent
+# safety lanes across the 4 runner vCPUs and replay output in 1..19 order.
+check_safety() {
+  safety_dir=$(mktemp -d)
+  ( _safety_step_1 ) >"$safety_dir/1.out" 2>"$safety_dir/1.err" &
+  p1=$!
+  ( _safety_step_2 ) >"$safety_dir/2.out" 2>"$safety_dir/2.err" &
+  p2=$!
+  ( _safety_step_16 ) >"$safety_dir/16.out" 2>"$safety_dir/16.err" &
+  p3=$!
+  (
+    _safety_steps_3_to_15 >"$safety_dir/3_15.out" 2>"$safety_dir/3_15.err" &&
+      _safety_steps_17_to_19 >"$safety_dir/17_19.out" 2>"$safety_dir/17_19.err"
+  ) &
+  p4=$!
+
+  rc=0
+  wait "$p1" || rc=1
+  wait "$p2" || rc=1
+  wait "$p3" || rc=1
+  wait "$p4" || rc=1
+
+  for seg in 1 2 3_15 16 17_19; do
+    if [ -f "$safety_dir/$seg.out" ]; then
+      cat "$safety_dir/$seg.out"
+    fi
+    if [ -f "$safety_dir/$seg.err" ]; then
+      cat "$safety_dir/$seg.err" >&2
+    fi
+  done
+  rm -rf "$safety_dir"
+  if [ "$rc" -ne 0 ]; then
+    exit "$rc"
   fi
 }
 

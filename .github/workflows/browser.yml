@@ -1,16 +1,6 @@
 name: browser
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "lib/dashboard*.py"
-      - "lib/dashboard_pages/**"
-      - "lib/dashboard_static/**"
-      - "deploy/*dashboard*"
-      - "tests/test_dashboard*.py"
-      - "tests/conftest.py"
-      - ".github/workflows/browser.yml"
   pull_request:
     paths:
       - "lib/dashboard*.py"
@@ -20,6 +10,8 @@ on:
       - "tests/test_dashboard*.py"
       - "tests/conftest.py"
       - ".github/workflows/browser.yml"
+  schedule:
+    - cron: "30 8 * * *"
   workflow_dispatch:
 
 permissions:

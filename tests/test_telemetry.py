@@ -4366,6 +4366,209 @@ def test_steer_records_are_dropped_without_a_replay_log(tmp_path: Path) -> None:
     assert messages == []
 
 
+def _claude_thinking(*blocks: dict, ident: str = "msg-1") -> dict:
+    return {"type": "assistant", "message": {"id": ident, "content": list(blocks)}}
+
+
+def _thought(text: str) -> dict:
+    return {"type": "thinking", "thinking": text, "signature": "SIGNATURE_BYTES"}
+
+
+def _reasoning(event: str, text: str | None = None, ident: str = "rs-1") -> dict:
+    item = {"id": ident, "type": "reasoning"}
+    if text is not None:
+        item["text"] = text
+    return {"type": event, "item": item}
+
+
+def _thinking(events: list[dict]) -> list[dict]:
+    return [event for event in events if event["kind"] == "thinking"]
+
+
+def test_replay_claude_thinking_precedes_the_same_messages_text_and_tools(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, environ={"API_KEY": ENV_SECRET})
+    session.consume(io.BytesIO(_stream(
+        _claude_thinking(
+            _thought(f"weighing {ENV_SECRET} first"),
+            {"type": "redacted_thinking", "data": "OPAQUE_REDACTED_DATA"},
+            {"type": "text", "text": "answer"},
+            {"type": "tool_use", "id": "t-1", "name": "Bash", "input": {"command": "true"}},
+        ),
+        _claude_thinking(_thought(" \n\t "), ident="msg-2"),
+    )))
+    session.finish(0)
+    events = _replay(tmp_path)
+    assert [event["kind"] for event in events] == ["thinking", "thinking", "assistant", "tool_start", "thinking"]
+    assert [(event["text"], event["duration_ms"]) for event in _thinking(events)] == [
+        ("weighing [redacted-env] first", None), (None, None), (None, None),
+    ]
+    assert [event["seq"] for event in events] == list(range(1, len(events) + 1))
+    serialized = json.dumps(events)
+    for private in (ENV_SECRET, "OPAQUE_REDACTED_DATA", "SIGNATURE_BYTES"):
+        assert private not in serialized
+
+
+def test_replay_codex_reasoning_emits_one_timed_thinking_record(tmp_path: Path) -> None:
+    clock = iter([100.0, 100.0, 101.25, 101.25, 101.25, 101.25, 102.0, 102.0, 102.0, 102.0, 103.0, 103.0])
+    session, _, _, _ = _session(
+        tmp_path, harness="codex", environ={"API_KEY": ENV_SECRET}, clock=lambda: next(clock, 200.0),
+    )
+    session.consume(io.BytesIO(_stream(
+        _reasoning("item.started", ""),
+        _reasoning("item.updated", "**Plan**"),
+        _reasoning("item.completed", f"**Plan** with {ENV_SECRET}"),
+        _reasoning("item.completed", f"**Plan** with {ENV_SECRET}"),
+        _reasoning("item.completed", ident="rs-2"),
+    )))
+    session.finish(0)
+    events = _replay(tmp_path)
+    assert [(event["kind"], event["text"], event["duration_ms"]) for event in events] == [
+        ("thinking", "**Plan** with [redacted-env]", 2000),
+        ("thinking", None, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [("item.updated", "checking"), ("item.completed", "checking result")],
+        [("item.updated", "checking")],
+    ],
+    ids=["updated-then-completed", "updated-left-open"],
+)
+def test_replay_codex_reasoning_without_item_started_has_null_duration(
+    tmp_path: Path, events: list[tuple[str, str]]
+) -> None:
+    clock = iter([100.0, 100.0, 104.0, 104.0, 104.0, 104.0])
+    session, _, _, _ = _session(tmp_path, harness="codex", environ={}, clock=lambda: next(clock, 108.0))
+    session.consume(io.BytesIO(_stream(*(_reasoning(kind, text, ident="r1") for kind, text in events))))
+    session.finish(0)
+    [event] = _thinking(_replay(tmp_path))
+    assert (event["text"], event["duration_ms"]) == (events[-1][1], None)
+
+
+def test_replay_codex_reasoning_left_open_flushes_at_stream_end(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, harness="codex")
+    session.consume(io.BytesIO(_stream(_reasoning("item.started", "still thinking"))))
+    session.finish(0)
+    [event] = _replay(tmp_path)
+    assert event["kind"] == "thinking" and event["text"] == "still thinking"
+    assert isinstance(event["duration_ms"], int) and event["duration_ms"] >= 0
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_replay_thinking_scrubs_whole_text_before_clipping(tmp_path: Path, harness: str) -> None:
+    def thinking(text: str, ident: str) -> dict:
+        if harness == "claude":
+            return _claude_thinking(_thought(text), ident=ident)
+        return _reasoning("item.completed", text, ident=ident)
+
+    session, _, _, _ = _session(tmp_path, harness=harness, environ={"API_KEY": ENV_SECRET})
+    session.consume(io.BytesIO(_stream(
+        thinking("é" * 2050 + ENV_SECRET, "long"),
+        thinking("x" * (telemetry.SCRUB_LIMIT + 1) + ENV_SECRET, "over"),
+        thinking("   ", "blank"),
+    )))
+    session.finish(0)
+    clipped, over, blank = [event["text"] for event in _thinking(_replay(tmp_path))]
+    assert clipped.startswith("é") and len(clipped.encode("utf-8")) <= telemetry.PREVIEW_BYTES
+    assert over == telemetry.HIDDEN
+    assert blank is None
+    assert ENV_SECRET[:8] not in (tmp_path / "state" / "stream.jsonl").read_text()
+
+
+def test_replay_thinking_is_hidden_while_the_scrubber_is_blind(tmp_path: Path) -> None:
+    (tmp_path / "claude").mkdir()
+    session, _, _, _ = _session(tmp_path / "claude", worker_env=True)
+    session.consume(io.BytesIO(
+        _stream(_claude_thinking(_thought(f"blind {WORKER_SECRET}")))
+        + _report({"DEPLOY_PASSWORD": WORKER_SECRET})
+        + _stream(_claude_thinking(_thought(f"known {WORKER_SECRET}"), ident="msg-2"))
+    ))
+    session.finish(0)
+    assert [event["text"] for event in _replay(tmp_path / "claude")] == [telemetry.HIDDEN, "known [redacted-env]"]
+
+    (tmp_path / "codex").mkdir()
+    session, _, _, _ = _session(tmp_path / "codex", harness="codex", worker_env=True)
+    session.consume(io.BytesIO(
+        _stream(_reasoning("item.started", f"buffered {WORKER_SECRET}"))
+        + _report({"DEPLOY_PASSWORD": WORKER_SECRET})
+        + _stream(
+            _reasoning("item.completed", f"buffered {WORKER_SECRET}"),
+            _reasoning("item.started", "", ident="rs-2"),
+            _reasoning("item.completed", f"known {WORKER_SECRET}", ident="rs-2"),
+        )
+    ))
+    session.finish(0)
+    assert [event["text"] for event in _replay(tmp_path / "codex")] == [telemetry.HIDDEN, "known [redacted-env]"]
+
+
+def test_replay_thinking_buffered_across_a_dropped_line_is_hidden(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, harness="codex")
+    session.consume(io.BytesIO(
+        _stream(_reasoning("item.started", "before the drop"))
+        + b'{"type": "item.updated", "item": {"id": "rs-1", "type": "reasoning", "text": "torn\n'
+        + _stream(_reasoning("item.completed", "after the drop"))
+    ))
+    session.finish(0)
+    assert [event["text"] for event in _replay(tmp_path)] == [telemetry.HIDDEN]
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_thinking_never_reaches_the_table_or_a_counters_stream(tmp_path: Path, harness: str) -> None:
+    marker = "THINKING_MARKER_" + harness
+    event = (
+        _claude_thinking(_thought(marker), {"type": "text", "text": "visible"})
+        if harness == "claude"
+        else _reasoning("item.completed", marker)
+    )
+    for mode, text in (("full", True), ("counters", False)):
+        (tmp_path / mode).mkdir()
+        session, db, _, _ = _session(tmp_path / mode, harness=harness, text=text)
+        session.consume(io.BytesIO(_stream(event)))
+        session.finish(0)
+        row = _row(db)
+        assert marker not in json.dumps(row)
+        assert row["events"] == 1
+        stream = tmp_path / mode / "state" / "stream.jsonl"
+        if text:
+            assert row["replay_dir"] == str(tmp_path / mode / "state")
+            assert marker in stream.read_text()
+        else:
+            assert row["replay_dir"] is None and not stream.exists()
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_replay_adoption_learns_redactions_from_prior_thinking(tmp_path: Path, harness: str) -> None:
+    secret = "delta-adopt-thinking-secret"
+
+    def thinking(text: str, ident: str) -> dict:
+        if harness == "claude":
+            return _claude_thinking(_thought(text), ident=ident)
+        return _reasoning("item.completed", text, ident=ident)
+
+    before = [thinking(f"first {secret}", "one")]
+    first, db, _, _ = _session(
+        tmp_path, harness=harness, environ={"API_KEY": secret}, observe_only=True, defer_replay_truncate=True,
+    )
+    first.consume(io.BytesIO(_stream(*before)))
+    first.flush()
+    first.raw_log.close()
+    first.replay.close()
+    stream_path = tmp_path / "state" / "stream.jsonl"
+    prior_lines = stream_path.read_text().splitlines()
+    assert [json.loads(line)["text"] for line in prior_lines] == ["first [redacted-env]"]
+
+    adopted, _, _, messages = _session(tmp_path, harness=harness, observe_only=True, defer_replay_truncate=True)
+    adopted.consume(io.BytesIO(_stream(*before, thinking(f"later {secret}", "two"))))
+    adopted.finish(0)
+    assert messages == []
+    lines = stream_path.read_text().splitlines()
+    assert lines[:1] == prior_lines
+    assert [json.loads(line)["text"] for line in lines] == ["first [redacted-env]", "later [redacted-env]"]
+    assert secret not in json.dumps(_row(db))
+
+
 def test_replay_rotation_caps_each_generation_and_keeps_sequence(tmp_path: Path) -> None:
     session, _, _, _ = _session(tmp_path, max_bytes=200)
     session.consume(io.BytesIO(_stream(*[_assistant("message " + str(n)) for n in range(20)])))

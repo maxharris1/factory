@@ -1143,7 +1143,7 @@ class MergeQueueMixin:
             ),
         }
         if ticket.factory.qa is not None:
-            qa = self._held_qa(ticket, head, VISUAL_QA_REASON in decision.reasons)
+            qa = self.qa.held(ticket, head, VISUAL_QA_REASON in decision.reasons)
             if qa is None:
                 return
             detail["qa"] = qa

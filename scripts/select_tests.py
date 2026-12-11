@@ -135,6 +135,7 @@ def _build_reverse_graph(root: Path) -> tuple[dict[str, set[str]], dict[str, set
 
 
 HUB_TEST_THRESHOLD = 50
+SECOND_HOP_TEST_THRESHOLD = 15
 
 
 def _affected_tests_for_seeds(
@@ -148,11 +149,14 @@ def _affected_tests_for_seeds(
     - Walk 1 hop to parent lib/script modules that import a seed, and include
       their direct tests (skipping `tests.*` infrastructure modules like
       `tests.conftest` and skipping mega-hub facades imported by >50 test files
-      unless the hub itself was changed, so a leaf edit does not cascade into
-      every dashboard/dispatcher test).
+      unless the hub itself was changed or is an enclosing package barrel).
+    - Walk a 2nd hop only through narrow non-hub parents (<=15 direct tests)
+      so two-hop leaf -> helper -> caller chains (e.g. lib.evidence.scenarios ->
+      lib.dispatch.qa -> lib.qa_cloud) are caught without cascading through hubs.
     """
     tests: set[str] = set()
     affected_mods = set(seeds)
+    narrow_hop1: set[str] = set()
     for mod in seeds:
         tests.update(mod_to_tests.get(mod, ()))
         for parent in rev_mod.get(mod, ()):
@@ -161,6 +165,16 @@ def _affected_tests_for_seeds(
             parent_tests = mod_to_tests.get(parent, ())
             is_enclosing_pkg = mod.startswith(parent + ".")
             if is_enclosing_pkg or len(parent_tests) <= HUB_TEST_THRESHOLD:
+                affected_mods.add(parent)
+                tests.update(parent_tests)
+            if len(parent_tests) <= SECOND_HOP_TEST_THRESHOLD:
+                narrow_hop1.add(parent)
+    for mid in narrow_hop1:
+        for parent in rev_mod.get(mid, ()):
+            if parent.startswith("tests.") or parent in affected_mods:
+                continue
+            parent_tests = mod_to_tests.get(parent, ())
+            if len(parent_tests) <= SECOND_HOP_TEST_THRESHOLD:
                 affected_mods.add(parent)
                 tests.update(parent_tests)
     return tests, affected_mods
@@ -262,6 +276,10 @@ def select_tests(
 
         if rel.startswith("lib/commands/") or rel in ("lib/wait.py", "lib/cli.py"):
             selected.add("tests/test_wait.py")
+
+        if rel.startswith("lib/dispatch/"):
+            selected.add("tests/test_dispatch_split.py")
+            selected.add("tests/test_dispatcher_composition.py")
 
         for pkg_dir, facade in FACADE_PACKAGES.items():
             if rel.startswith(pkg_dir):

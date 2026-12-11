@@ -85,3 +85,16 @@ def test_submodule_change_traverses_enclosing_package_barrel() -> None:
     selected = select_tests(["lib/brief/review.py"], root=ROOT)
     assert selected is not None
     assert "tests/test_followups.py" in selected
+
+
+def test_dispatch_submodule_selects_split_and_composition_invariants() -> None:
+    selected = select_tests(["lib/dispatch/poll.py"], root=ROOT)
+    assert selected is not None
+    assert "tests/test_dispatch_split.py" in selected
+    assert "tests/test_dispatcher_composition.py" in selected
+
+
+def test_two_hop_non_hub_chain_selects_downstream_caller_tests() -> None:
+    selected = select_tests(["lib/evidence/scenarios.py"], root=ROOT)
+    assert selected is not None
+    assert "tests/test_qa_cloud.py" in selected
