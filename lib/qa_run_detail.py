@@ -45,6 +45,7 @@ FINDINGS_MAX = 12
 REPEATS_MAX = 10
 PATH_LIMIT = 200
 LANE_FILES_MAX = 200
+MISMATCH_RANK = {"missing": 4, "bad path": 3, "invalid network.json": 2, "sha256": 1, "size": 0}
 
 _SHA = re.compile(r"[0-9a-f]{7,40}")
 _CRITERION = re.compile(r"ac-[1-9][0-9]*")
@@ -121,6 +122,7 @@ def _lane_files(run_fd: int, run_id: str, lane_no: object) -> list[dict[str, obj
         if manifest is None:
             return None
         listed = manifest.get("files")
+        mismatches = _mismatches(manifest)
         entries: list[dict[str, object]] = []
         seen: set[tuple[str, ...]] = set()
         for item in listed if isinstance(listed, list) else ():
@@ -132,6 +134,7 @@ def _lane_files(run_fd: int, run_id: str, lane_no: object) -> list[dict[str, obj
             seen.add(parts)
             on_disk = qa_evidence.confined_file_size(lane_fd, parts)
             size = item.get("size")
+            reason = mismatches.get(parts)
             entries.append({
                 "path": "/".join(parts),
                 "url": f"/qa/runs/{run_id}/lane-{lane_no}/" + "/".join(quote(part, safe="") for part in parts),
@@ -139,10 +142,25 @@ def _lane_files(run_fd: int, run_id: str, lane_no: object) -> list[dict[str, obj
                 "kind": qa_evidence.kind(PurePosixPath(*parts)),
                 "size": size if type(size) is int and size >= 0 else on_disk or 0,
                 "exists": on_disk is not None,
-                "hash_ok": True,
-                "mismatch_reason": None,
+                "hash_ok": reason is None,
+                "mismatch_reason": reason,
             })
         return entries
+
+
+def _mismatches(manifest: dict[str, object]) -> dict[tuple[str, ...], str]:
+    listed = manifest.get("mismatches")
+    reasons: dict[tuple[str, ...], str] = {}
+    for item in listed if isinstance(listed, list) else ():
+        if not isinstance(item, dict):
+            continue
+        reason = item.get("reason")
+        parts = _safe_parts(item.get("path"))
+        if not isinstance(reason, str) or reason not in MISMATCH_RANK or parts is None:
+            continue
+        if parts not in reasons or MISMATCH_RANK[reason] > MISMATCH_RANK[reasons[parts]]:
+            reasons[parts] = reason
+    return reasons
 
 
 def _safe_parts(path: object) -> tuple[str, ...] | None:
