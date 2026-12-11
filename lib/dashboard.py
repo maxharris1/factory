@@ -1360,6 +1360,11 @@ def _qa_scenarios(lanes: list[sqlite3.Row]) -> tuple[int, int]:
     return passed, total
 
 
+def _qa_lane_scenarios(connection: sqlite3.Connection, table: str = "") -> str:
+    columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(qa_lanes)")}
+    return f"{table}scenarios" if "scenarios" in columns else "NULL AS scenarios"
+
+
 def _qa_scenario_id(value: str) -> str:
     return _clean(value if value.startswith("qa-") else qa_id(value), 64)
 
@@ -1497,7 +1502,7 @@ def _qa_runs(
     lanes: dict[str, list[sqlite3.Row]] = {}
     if "qa_lanes" in tables and run_ids:
         for lane in connection.execute(
-            "SELECT run_id, slice, kind, attempt, scenarios, state, result FROM qa_lanes "
+            f"SELECT run_id, slice, kind, attempt, {_qa_lane_scenarios(connection)}, state, result FROM qa_lanes "
             "WHERE kind != 'base-check' AND run_id IN (SELECT value FROM json_each(?))",
             (json.dumps(run_ids),),
         ):
@@ -1691,8 +1696,7 @@ def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> l
         if {"job_id", "replay_dir"} <= telemetry else "0"
     )
     runs = "qa_runs" in tables
-    lane_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(qa_lanes)")}
-    scenarios = "l.scenarios" if "scenarios" in lane_columns else "NULL AS scenarios"
+    scenarios = _qa_lane_scenarios(connection, "l.")
     select = (
         f"SELECT {'r.repo, r.ticket_id' if runs else 'NULL AS repo, NULL AS ticket_id'}, l.run_id, l.lane_id, "
         f"l.lane_no, l.runner, l.state, l.agent_url, {scenarios}, {stream} AS has_stream FROM qa_lanes AS l "
@@ -2254,7 +2258,9 @@ def _ship_holds(connection: sqlite3.Connection, tables: set[str]) -> list[tuple[
 
 def _held_qa(connection: sqlite3.Connection, tables: set[str], run: sqlite3.Row) -> dict:
     lanes = connection.execute(
-        "SELECT slice, attempt, scenarios, result, state FROM qa_lanes WHERE run_id = ? AND kind = 'head'", (run["run_id"],)
+        f"SELECT slice, attempt, {_qa_lane_scenarios(connection)}, result, state FROM qa_lanes "
+        "WHERE run_id = ? AND kind = 'head'",
+        (run["run_id"],),
     ).fetchall() if run["state"] == "reported" and "qa_lanes" in tables else None
     passed, total = (None, None) if lanes is None else _qa_scenarios(lanes)
     return {

@@ -728,6 +728,15 @@ def test_hold_qa_is_the_held_heads_run_not_a_newer_heads(tmp_path: Path) -> None
     assert found["substance"]["qa"] == {"result": "PASS", "passed": 1, "total": 2}
 
 
+def test_hold_qa_counts_no_scenarios_when_qa_lanes_has_no_scenarios_column(tmp_path: Path) -> None:
+    def seed(connection: sqlite3.Connection) -> None:
+        _awaiting_ok(connection)
+        connection.execute("ALTER TABLE qa_lanes DROP COLUMN scenarios")
+
+    found = packet(*substance_db(tmp_path, seed))
+    assert found["substance"]["qa"] == {"result": "PASS", "passed": 0, "total": 0}
+
+
 def test_hold_qa_is_the_current_attempt_while_a_rerun_is_queued(tmp_path: Path) -> None:
     def seed(connection: sqlite3.Connection) -> None:
         _visual_qa_review(connection)

@@ -584,13 +584,12 @@ def test_lane_scenarios_are_validated_ids_or_empty(tmp_path: Path, stored: str |
     assert all(len(sid) <= 64 for sid in lane["scenarios"])
 
 
-@pytest.mark.parametrize("scenarios_column", ["", ", scenarios TEXT"])
-def test_lanes_with_null_or_no_scenarios_column_read_as_no_scenarios(scenarios_column: str) -> None:
+def test_lanes_with_null_scenarios_read_as_no_scenarios() -> None:
     connection = sqlite3.connect(":memory:")
     connection.row_factory = sqlite3.Row
     connection.execute(
         "CREATE TABLE qa_lanes (lane_id TEXT, run_id TEXT, lane_no INTEGER, runner TEXT, state TEXT, "
-        f"agent_url TEXT, started_at REAL, finished_at REAL{scenarios_column})"
+        "agent_url TEXT, started_at REAL, finished_at REAL, scenarios TEXT)"
     )
     connection.execute(
         "INSERT INTO qa_lanes (lane_id, run_id, lane_no, runner, state, started_at) "
@@ -599,6 +598,21 @@ def test_lanes_with_null_or_no_scenarios_column_read_as_no_scenarios(scenarios_c
     )
     [lane] = _qa_lanes(connection, {"qa_lanes"}, NOW)
     assert (lane["scenarios"], lane["telemetry"]) == ([], None)
+
+
+def test_a_qa_lanes_table_without_a_scenarios_column_publishes_no_scenarios(tmp_path: Path) -> None:
+    reported = "d" * 32
+
+    def build(connection) -> None:
+        _lanes_db(connection)
+        _run(connection, reported, RUNNING[0], head="h1", result="PASS", finished_at=NOW - 900)
+        _lane(connection, reported, 0, ["qa-1"], results={"qa-1": "verified"})
+        connection.execute("ALTER TABLE qa_lanes DROP COLUMN scenarios")
+
+    snapshot = _one_ticket(tmp_path, build)
+    lanes = snapshot["qa"]["lanes"]
+    assert lanes and all(lane["scenarios"] == [] for lane in lanes)
+    assert all(run["total"] in (None, 0) for run in snapshot["qa"]["runs"])
 
 
 def _skeleton_telemetry(connection, lane_id: str, events: int) -> None:
