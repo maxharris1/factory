@@ -15,6 +15,7 @@ from lib.dispatch.constants import (
     APPROVE_REJECTION_NOTES,
     GROK_WAKE_REASONS,
     GROK_WAKE_SKIP,
+    ORCHESTRATOR_COMMAND_KINDS,
     REBASE_REJECTION_NOTES,
     RETRY_REJECTION_NOTES,
 )
@@ -357,6 +358,7 @@ class DetailMixin:
         detail: str,
         head: str | None = None,
         once_key: str | None = None,
+        skip_allowed: bool = True,
     ) -> None:
         """T7: one Grok wake per stop, across restarts.
 
@@ -407,7 +409,7 @@ class DetailMixin:
                 "SELECT 1 FROM skipped_wakes WHERE dedupe_key = ?", (dedupe_key,)
             ).fetchone():
                 return
-            if self._skips_wake(connection, ticket, reason):
+            if skip_allowed and self._skips_wake(connection, ticket, reason):
                 if not connection.execute(
                     "SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
                 ).fetchone():
@@ -1024,12 +1026,29 @@ class DetailMixin:
             )
         if note is not None:
             detail["note"] = note
+        orchestrator_command = self._is_orchestrator_command(ticket, comment)
+        if orchestrator_command:
+            workflow_state = self._review_context(ticket)[0]
+            if workflow_state is not None:
+                detail["workflow_state"] = workflow_state
         self.wake_grok_once(
             ticket,
             reason=reason,
             source_comment_id=comment.id,
             detail=json.dumps(detail, separators=(",", ":"), sort_keys=True),
             head=ticket.current_head,
+            skip_allowed=not orchestrator_command,
+        )
+
+    def _is_orchestrator_command(self, ticket: TrackedTicket, comment: Comment) -> bool:
+        try:
+            fields = parse_comment(comment.body).as_dict()
+        except HandoffError:
+            return False
+        return (
+            fields.get("kind") in ORCHESTRATOR_COMMAND_KINDS
+            and fields.get("from") == "grok-bot"
+            and self._trusted(ticket, comment, fields, "grok-bot", role="orchestrator")
         )
 
     def _project_wake_detail(

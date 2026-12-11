@@ -8064,6 +8064,11 @@ def rejected_wakes(queue: SQLiteJobQueue) -> list[dict]:
     return skip_facts(queue, "rejected")
 
 
+def rejected_grok_wakes(queue: SQLiteJobQueue) -> list[dict]:
+    assert skip_facts(queue, "rejected") == []
+    return [json.loads(row["detail"]) for row in jobs_of(queue, "rejected")]
+
+
 def test_retry_on_live_ticket_is_noop(tmp_path: Path) -> None:
     dispatcher, queue = setup(tmp_path)
     seed_state(queue, state="fixing")
@@ -8072,9 +8077,10 @@ def test_retry_on_live_ticket_is_noop(tmp_path: Path) -> None:
 
     assert handled_outcome(queue, "retry-1") == "rejected-retry-not-stuck"
     assert queued_harness_jobs(queue) == []
-    (wake,) = rejected_wakes(queue)
+    (wake,) = rejected_grok_wakes(queue)
     assert wake["outcome"] == "rejected-retry-not-stuck"
     assert "not stuck" in wake["note"]
+    assert wake["workflow_state"] == "fixing"
 
 
 FACTORY_PR = "1462"
@@ -8368,7 +8374,9 @@ def test_retry_while_job_active_is_noop(tmp_path: Path) -> None:
     assert handled_outcome(queue, "retry-1") == "rejected-retry-job-active"
     assert len(queued_harness_jobs(queue)) == 1
     assert ticket_row(queue)["stuck"] == 1
-    assert rejected_wakes(queue)[0]["outcome"] == "rejected-retry-job-active"
+    (wake,) = rejected_grok_wakes(queue)
+    assert wake["outcome"] == "rejected-retry-job-active"
+    assert wake["workflow_state"] == workflow_state(queue)
 
 
 def test_retry_untrusted_author(tmp_path: Path) -> None:

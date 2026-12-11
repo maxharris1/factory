@@ -369,7 +369,13 @@ def test_refused_harnesses_enforced_in_config_dispatcher_and_feeder(tmp_path: Pa
     assert [(r["comment_id"], r["outcome"]) for r in outcomes] == [
         ("g1", "rejected-go-refused-harness")
     ]
-    assert jobs == []
+    [wake] = jobs
+    assert (wake["recipient"], wake["action"], wake["source_comment_id"]) == (
+        "grok",
+        "rejected",
+        "g1",
+    )
+    assert json.loads(wake["detail"])["outcome"] == "rejected-go-refused-harness"
 
     # Dispatcher T2 rejects ready when reviewer/builder is refused (e.g. ready_starts_review)
     ready_ticket = TrackedTicket(

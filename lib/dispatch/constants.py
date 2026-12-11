@@ -100,6 +100,7 @@ GROK_WAKE_REASONS = (
     UPDATE_CI_WAIT_REASON,
 )
 GROK_WAKE_SKIP = frozenset({"done", "refused", "rejected", "unparsed", "stale"})
+ORCHESTRATOR_COMMAND_KINDS = frozenset({"retry", "rebase", "answers", "go"})
 CORE_KINDS = ("go", "plan", "ready", "retry", "rebase")
 REJECTED_QA_NO_SCENARIOS: Final = "rejected-qa-no-scenarios"
 RETRY_REJECTION_NOTES = {
