@@ -651,7 +651,8 @@ def test_every_job_sits_in_exactly_one_visit(chart: str, transitions: list[Trans
 
 RECORD_JOB_KEYS = {"action", "device", "elapsed_from", "elapsed_seconds", "exposure", "heartbeat_age_seconds",
                    "heartbeat_at", "job", "job_parts", "job_state", "overdue", "pr", "recipient", "repo", "round",
-                   "source", "stale_cause", "stoppable", "stuck", "telemetry", "ticket_id", "timeout_seconds", "tracker"}
+                   "source", "stale_cause", "steer_reason", "steerable", "stoppable", "stuck", "telemetry",
+                   "ticket_id", "timeout_seconds", "tracker"}
 
 
 def test_each_visit_job_carries_its_id_halves_whether_it_streamed_and_whether_it_finished(tmp_path: Path) -> None:

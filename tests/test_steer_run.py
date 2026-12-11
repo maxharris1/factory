@@ -3040,3 +3040,29 @@ def test_status_running_degrades_on_a_db_without_steer_columns(tmp_path: Path) -
     assert item["device"] == "box"
     assert item["stoppable"] is True
     assert (item["steerable"], item["steer_reason"]) == (None, None)
+
+
+def test_a_ticket_record_job_carries_the_running_rows_steerability(tmp_path: Path) -> None:
+    from lib.dashboard import tickets_json
+    from tests.test_dashboard import add_job, add_ticket, seeded
+
+    db, log = seeded(tmp_path)
+    running = "c3" * 16
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/cleffy", "60", state="review")
+        add_job(connection, running, action="review", state="running", ticket_id="60", created_at=time.time() - 60)
+        connection.execute(
+            "CREATE TABLE device_slots (job_id TEXT PRIMARY KEY, device TEXT NOT NULL, harness TEXT NOT NULL, "
+            "os_user TEXT NOT NULL, placed_at REAL NOT NULL, steerable INTEGER, steer_reason TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO device_slots (job_id, device, harness, os_user, placed_at, steerable, steer_reason) "
+            "VALUES (?, 'box', 'claude', 'claude-bot', ?, 0, 'no-spool')",
+            (running, time.time()),
+        )
+    snapshot = dashboard.collect_snapshot(db, log, now=time.time())
+    (row,) = [r for r in snapshot["running"] if r["ticket_id"] == "60"]
+    (record,) = [r for r in json.loads(tickets_json(snapshot))["tickets"].values() if r["ticket_id"] == "60"]
+    (job,) = [j for j in record["jobs"] if j["job"] == running[:8]]
+    assert (row["steerable"], row["steer_reason"]) == (False, "no-spool")
+    assert (job["steerable"], job["steer_reason"]) == (row["steerable"], row["steer_reason"])
