@@ -96,7 +96,9 @@ before the database is opened: an unlisted client is 403 forbidden-client, no
 session 401 no-session, a bad CSRF 403 csrf, a non-approver 403 not-approver.
 Then a run id outside [0-9a-f]{32} is 400 bad-run-id, an unknown run 404
 not-found, and a database that cannot be read 503 unavailable. Outside
-direct mode the route is 404 not-found.
+direct mode the route is 404 not-found. A reported run's detail is cached
+per run id for 60 seconds, at most 64 runs at a time; every other state
+reads the database on each request.
 Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
 outside the standard library is imported unless DASHBOARD_STEER_SPOOL is set.
 
@@ -874,6 +876,8 @@ JOB_BROWSER_FRAME = re.compile(r"/api/jobs/([^/]+)/browser/frames/([^/]+)\.jpg")
 STEER_PATH = re.compile(r"/api/jobs/([^/]+)/steer")
 QA_RUN_DETAIL_PATH = re.compile(r"/api/qa/runs/([^/]+)")
 QA_RUN_DETAIL_ID = re.compile(r"[0-9a-f]{32}")
+QA_DETAIL_CACHE_SECONDS = 60
+MAX_QA_DETAIL_CACHE = 64
 
 
 class _Tail:
@@ -1211,6 +1215,8 @@ class DirectSource:
         self._qa_run_detail = qa_run_detail
         self._db = config.db
         self._qa_evidence = config.qa_evidence
+        self._qa_cache: dict[str, tuple[float, dict]] = {}
+        self._qa_cache_lock = threading.Lock()
         self._unavailable = dashboard_direct.SnapshotUnavailable
         self._snapshot = dashboard_direct.DirectSnapshot(
             config.db, ttl=config.ttl, script_health=checkout.script_health,
@@ -1227,13 +1233,26 @@ class DirectSource:
         return self._snapshot.replay_metadata(job_id)
 
     def qa_run_detail(self, run_id: str) -> dict | None:
+        now = time.monotonic()
+        with self._qa_cache_lock:
+            cached = self._qa_cache.get(run_id)
+        if cached is not None and now - cached[0] < QA_DETAIL_CACHE_SECONDS:
+            return cached[1]
         try:
             with contextlib.closing(self._dashboard.open_readonly(self._db)) as connection:
-                return self._qa_run_detail.read_qa_run_detail(
+                detail = self._qa_run_detail.read_qa_run_detail(
                     connection, run_id, evidence_root=self._qa_evidence
                 )
         except (self._dashboard.DashboardError, sqlite3.Error):
             raise ApiError(503, "unavailable") from None
+        if detail is not None and detail["state"] == "reported":
+            with self._qa_cache_lock:
+                self._qa_cache = {key: entry for key, entry in self._qa_cache.items()
+                                  if key != run_id and now - entry[0] < QA_DETAIL_CACHE_SECONDS}
+                while len(self._qa_cache) >= MAX_QA_DETAIL_CACHE:
+                    self._qa_cache.pop(next(iter(self._qa_cache)))
+                self._qa_cache[run_id] = (now, detail)
+        return detail
 
     def warm(self) -> None:
         self._snapshot.warm()
