@@ -286,7 +286,6 @@ import secrets
 import select
 import signal
 import socket
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -1202,14 +1201,11 @@ class DirectSource:
     ):
         checkout = checkout or DirectCheckout(config.factory)
         try:
-            from lib import dashboard, dashboard_direct, qa_run_detail
+            from lib import dashboard_direct
         except Exception as exc:
             raise ConfigError(
                 f"DASHBOARD_FACTORY_DIR's lib does not import: {type(exc).__name__}: {exc}"
             ) from None
-        self._dashboard = dashboard
-        self._qa_run_detail = qa_run_detail
-        self._db = config.db
         self._qa_evidence = config.qa_evidence
         self._unavailable = dashboard_direct.SnapshotUnavailable
         self._snapshot = dashboard_direct.DirectSnapshot(
@@ -1228,11 +1224,8 @@ class DirectSource:
 
     def qa_run_detail(self, run_id: str) -> dict | None:
         try:
-            with contextlib.closing(self._dashboard.open_readonly(self._db)) as connection:
-                return self._qa_run_detail.read_qa_run_detail(
-                    connection, run_id, evidence_root=self._qa_evidence
-                )
-        except (self._dashboard.DashboardError, sqlite3.Error):
+            return self._snapshot.qa_run_detail(run_id, evidence_root=self._qa_evidence)
+        except self._unavailable:
             raise ApiError(503, "unavailable") from None
 
     def warm(self) -> None:

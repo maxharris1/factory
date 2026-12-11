@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
+from lib import qa_run_detail
 from lib.dashboard import RAW_LINE_LIMIT, SNAPSHOT_FILES, DashboardError, open_readonly, snapshot_text
 from lib.dashboard_cli import collect, load_config, poll_log
 from lib.health import et
@@ -227,6 +228,17 @@ class DirectSnapshot:
         ):
             return None
         return directory, finished_at
+
+    def qa_run_detail(
+        self, run_id: str, *, evidence_root: Path | None = None
+    ) -> dict | None:
+        try:
+            with contextlib.closing(open_readonly(self._db)) as connection:
+                return qa_run_detail.read_qa_run_detail(
+                    connection, run_id, evidence_root=evidence_root
+                )
+        except (DashboardError, sqlite3.Error) as exc:
+            raise SnapshotUnavailable(f"qa run detail unavailable: {exc}") from None
 
     def _first_build(self) -> dict[str, bytes]:
         with self._lock:
