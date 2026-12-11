@@ -1732,14 +1732,17 @@ def test_retry_legacy_stopped_ci_fix_in_building_keeps_building_and_advances(
     assert b.claim("codex").request.action == "review"
 
 
-def _rejected_notice(b: Board, comment_id: str) -> str:
+def _rejected_wake(b: Board, comment_id: str) -> dict:
     with b.queue.connect() as connection:
-        row = connection.execute(
-            "SELECT body FROM skipped_wakes WHERE reason = 'rejected' AND once_key = ?",
-            (comment_id,),
+        assert not connection.execute(
+            "SELECT 1 FROM skipped_wakes WHERE once_key = ?", (comment_id,)
         ).fetchone()
-    assert row is not None
-    return str(row["body"])
+        [row] = connection.execute(
+            "SELECT detail FROM jobs WHERE recipient = 'grok' AND action = 'rejected'"
+            " AND source_comment_id = ?",
+            (comment_id,),
+        ).fetchall()
+    return json.loads(row["detail"])
 
 
 def test_retry_replayed_review_on_moved_head_strips_stale_context_and_advances(
@@ -1951,9 +1954,8 @@ def test_retry_stopped_review_at_cap_refuses_without_clearing_stuck(
         "capped",
     )
     assert [r for r in b.jobs("review") if r["state"] == "queued"] == []
-    assert RETRY_REJECTION_NOTES["rejected-retry-over-cap"] in _rejected_notice(
-        b, "retry-capped-review"
-    )
+    wake = _rejected_wake(b, "retry-capped-review")
+    assert wake["note"] == RETRY_REJECTION_NOTES["rejected-retry-over-cap"]
 
 
 def test_retry_stopped_rebase_review_same_head_past_cap_replays_and_advances(
@@ -2196,9 +2198,8 @@ def test_retry_stopped_update_from_main_without_approval_refuses_without_clearin
         "updating",
     )
     assert [r for r in b.jobs("update-from-main") if r["state"] == "queued"] == []
-    assert RETRY_REJECTION_NOTES["rejected-retry-not-approved"] in _rejected_notice(
-        b, "retry-unapproved-update"
-    )
+    wake = _rejected_wake(b, "retry-unapproved-update")
+    assert wake["note"] == RETRY_REJECTION_NOTES["rejected-retry-not-approved"]
 
 
 @pytest.mark.parametrize("action", ["review", "update-from-main"])
@@ -2239,9 +2240,8 @@ def test_retry_stopped_job_without_pr_head_refuses_without_clearing_stuck(
         expected_state,
     )
     assert [r for r in b.jobs(action) if r["state"] == "queued"] == []
-    assert RETRY_REJECTION_NOTES["rejected-retry-no-head"] in _rejected_notice(
-        b, "retry-no-head"
-    )
+    wake = _rejected_wake(b, "retry-no-head")
+    assert wake["note"] == RETRY_REJECTION_NOTES["rejected-retry-no-head"]
 
 
 def test_retry_stopped_update_from_main_aligns_moved_head(tmp_path: Path) -> None:

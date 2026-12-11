@@ -21,6 +21,7 @@ from tests.test_dispatcher import (
     handled_outcome,
     jobs_of,
     queued_harness_jobs,
+    rejected_grok_wakes,
     rejected_wakes,
     seed_builder_job,
     seed_state,
@@ -28,6 +29,7 @@ from tests.test_dispatcher import (
     ticket_row,
     workflow_state,
 )
+from tests.test_hooks import skip_facts
 from tests.test_max_actions import MAX_TRUST, body
 
 HANDOFF = (
@@ -98,9 +100,11 @@ def test_max_hands_off_a_ticket_that_waits_on_him(tmp_path: Path, state, stuck, 
     assert queue.claim("claude") is None
 
 
-@pytest.mark.parametrize("author,wakes", [("grok-login", 1), ("claude-login", 1), ("stranger", 0)])
+@pytest.mark.parametrize(
+    "author,grok_wakes,skips", [("grok-login", 1, 0), ("claude-login", 0, 1), ("stranger", 0, 0)]
+)
 def test_a_hand_off_from_anyone_but_an_approver_changes_nothing(
-    tmp_path: Path, author: str, wakes: int
+    tmp_path: Path, author: str, grok_wakes: int, skips: int
 ) -> None:
     dispatcher, queue = setup(tmp_path)
     seed(queue, "capped")
@@ -110,7 +114,8 @@ def test_a_hand_off_from_anyone_but_an_approver_changes_nothing(
     assert (workflow_state(queue), handled_outcome(queue, "handoff-1")) == (
         "capped", "rejected-handoff-author")
     assert len(queued_harness_jobs(queue)) == 1
-    assert len(rejected_wakes(queue)) == wakes
+    assert len(jobs_of(queue, "rejected")) == grok_wakes
+    assert len(skip_facts(queue, "rejected")) == skips
 
 
 def test_with_no_approver_logins_every_hand_off_is_refused(tmp_path: Path) -> None:
@@ -121,7 +126,8 @@ def test_with_no_approver_logins_every_hand_off_is_refused(tmp_path: Path) -> No
 
     assert (workflow_state(queue), handled_outcome(queue, "handoff-1")) == (
         "capped", "rejected-handoff-author")
-    assert len(rejected_wakes(queue)) == 1
+    (wake,) = rejected_grok_wakes(queue)
+    assert wake["workflow_state"] == "capped"
 
 
 @pytest.mark.parametrize("state,columns", [
