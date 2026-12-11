@@ -1504,6 +1504,7 @@ class Replay:
         self.seq = 0
         self.pending: dict[str, str | None] = {}
         self.thinking_pending: dict[str, tuple[float | None, str | None]] = {}
+        self._thinking_closed: dict[str, None] = {}
         self._overflowed = False
         self._defer_io = defer_io
         self._outbox_lock = threading.Lock()
@@ -1626,8 +1627,23 @@ class Replay:
             self.flush(now, key)
 
     def thinking(
-        self, now: float, key: str, text: str, *, done: bool, started: bool = False, snapshot: bool = False
+        self,
+        now: float,
+        key: str,
+        text: str,
+        *,
+        done: bool,
+        started: bool = False,
+        snapshot: bool = False,
+        reopen: bool = False,
     ) -> None:
+        """A phase flushed before it finished stays closed until its terminal update; `reopen` starts a new one."""
+        if key in self._thinking_closed:
+            if done or not reopen:
+                if done:
+                    del self._thinking_closed[key]
+                return
+            del self._thinking_closed[key]
         if key not in self.thinking_pending and len(self.thinking_pending) >= MAX_TRACKED:
             self.flush_thinking(now, next(iter(self.thinking_pending)))
         started_at, before = self.thinking_pending.get(key, (None, ""))
@@ -1640,13 +1656,17 @@ class Replay:
             joined = None
         self.thinking_pending[key] = (started_at, joined)
         if done:
-            self.flush_thinking(now, key)
+            self.flush_thinking(now, key, close=False)
 
-    def flush_thinking(self, now: float, key: str | None = None) -> None:
+    def flush_thinking(self, now: float, key: str | None = None, *, close: bool = True) -> None:
         for ident in tuple(self.thinking_pending) if key is None else (key,):
             if ident not in self.thinking_pending:
                 continue
             started, text = self.thinking_pending.pop(ident)
+            if close:
+                if len(self._thinking_closed) >= MAX_TRACKED:
+                    del self._thinking_closed[next(iter(self._thinking_closed))]
+                self._thinking_closed[ident] = None
             seq = self.emit(
                 now,
                 "thinking",
@@ -1663,6 +1683,7 @@ class Replay:
     def clear_pending(self) -> None:
         self.pending.clear()
         self.thinking_pending.clear()
+        self._thinking_closed.clear()
 
     def invalidate_pending(self) -> None:
         self.pending = dict.fromkeys(self.pending)
@@ -4425,7 +4446,17 @@ class Summary:
 
     def _cursor(self, kind: str, event: dict, now: float) -> None:
         if kind == "thinking":
+            if self.replay is not None:
+                self.replay.flush(now, "assistant")
+                done = event.get("subtype") == "completed"
+                text = event.get("text")
+                self.replay.thinking(
+                    now, "cursor-thinking", text if isinstance(text, str) else "", done=done, started=not done,
+                    reopen=True,
+                )
             return
+        if self.replay is not None:
+            self.replay.flush_thinking(now)
         if kind == "tool_call":
             if self.replay is not None:
                 self.replay.flush(now, "assistant")
@@ -4565,6 +4596,18 @@ class Summary:
             if totals is not None:
                 self._record_usage(self._step_usage, call_id, totals)
         step_type = step.get("step_type")
+        if step_type in ("thinking", "thought", "reasoning"):
+            if call_id not in self._seen_items:
+                if terminal:
+                    self._seen_items.add(call_id)
+                if self.replay is not None:
+                    delta = step.get("text_delta")
+                    self.replay.thinking(
+                        now, call_id, delta if isinstance(delta, str) else "", done=terminal, started=not terminal
+                    )
+            return
+        if self.replay is not None:
+            self.replay.flush_thinking(now)
         if step_type == "agent_response":
             if self.replay is not None and call_id not in self._seen_items:
                 delta = step.get("text_delta")
