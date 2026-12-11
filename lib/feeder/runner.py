@@ -874,8 +874,9 @@ class Feeder:
                         self.log(f"feeder: left {repo}#{issue} open: PR #{pr} merged into {into}, not {base}")
                         settled.append(pr)
                         continue
-                    state = self.github.issue_state(repo, issue)
-                    if state == "open" and self._is_split_parent(repo, issue):
+                    record = self.github.issue_record(repo, issue)
+                    state = record.state
+                    if state == "open" and self._is_split_parent(project, record, pr):
                         self.log(f"feeder: left split parent {repo}#{issue} to close with its parts")
                         settled.append(pr)
                         continue
@@ -904,14 +905,28 @@ class Feeder:
                 )
         return errors
 
-    def _is_split_parent(self, repo: str, issue: int) -> bool:
+    def _is_split_parent(self, project: Project, issue: IssueRecord, pr: int) -> bool:
+        """Whether issue is a split parent, by the feeder's row or the evidence _feed refuses on."""
+        repo = project.repo
         with self.queue.connect() as connection:
             known = connection.execute(
                 f"SELECT 1 FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ? AND state = 'split-parent' "
                 f"UNION ALL SELECT 1 FROM {SPLIT_UNSETTLED_TABLE} WHERE repo = ? AND parent = ?",
-                (repo.lower(), str(issue), repo.lower(), issue),
+                (repo.lower(), str(issue.number), repo.lower(), issue.number),
             ).fetchone()
-        return known is not None or bool(self.github.split_children(repo, issue))
+            fed = connection.execute(
+                f"SELECT pr_number FROM {FEEDER_TABLE} WHERE repo = ? AND issue = ? AND tracker = 'github'",
+                (repo.lower(), str(issue.number)),
+            ).fetchone()
+        if known is not None:
+            return True
+        pulls = {pr} | ({int(fed[0])} if fed is not None and fed[0] else set())
+        comments = list(self.github.comments(repo, issue.number))
+        for pull in sorted(pulls):
+            comments += self.github.comments(repo, pull)
+        trusted = intake_trusted(self.config, project) | self._orchestrator_authors("github")
+        children = self.github.split_children(repo, issue.number)
+        return split_evidence(issue.body, comments, trusted, children) is not None
 
     def _merged_issues(self, repo: str, *, unnoted: bool = False) -> frozenset[int]:
         with self.queue.connect() as connection:

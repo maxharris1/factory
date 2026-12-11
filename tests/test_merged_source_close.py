@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
 from lib import merged_sources
-from lib.dispatcher import TicketRef, TrackedTicket
+from lib.dispatcher import Comment, TicketRef, TrackedTicket
+from lib.github_actions import GhResult
+from lib.poll_source import LivePollSource
 from tests.test_dispatcher import factory
 from tests.test_feeder import (
     FACTORY_MD,
@@ -17,6 +20,9 @@ from tests.test_feeder import (
     rows,
 )
 from tests.test_feeder import issue as intake_issue
+from tests.test_live_poll import FACTORY as LIVE_FACTORY
+from tests.test_live_poll import FakeGh
+from tests.test_live_poll import config as live_config
 
 REPO = "owner/app"
 ISSUE = 11
@@ -332,3 +338,93 @@ def test_the_table_holds_only_numeric_same_repo_sources(tmp_path: Path) -> None:
     merged_sources.record(connection, REPO, "501", "#501", START)
     merged_sources.record(connection, REPO, None, "#11", START)
     assert merged_sources.pending(connection, REPO) == []
+
+
+# --- the merged PR's own payload names its source -------------------------
+
+
+def merged_pull_payload(head: str) -> str:
+    return json.dumps(
+        {
+            "number": PR,
+            "merged": True,
+            "title": "Ship it",
+            "body": "Closes acme/widgets#11\n",
+            "html_url": f"https://github.com/acme/widgets/pull/{PR}",
+            "head": {"sha": head, "ref": "topic"},
+            "base": {"ref": "dev", "sha": "c" * 40},
+        }
+    )
+
+
+def live_source(sink) -> tuple[LivePollSource, FakeGh]:
+    gh = FakeGh(LIVE_FACTORY.format(tickets="github", ship="merge"))
+    gh.issues = [{"number": PR, "pull_request": {}, "labels": [{"name": "orch:state/intake"}]}]
+
+    def runner(argv, timeout):
+        if f"repos/acme/widgets/pulls/{PR}" in argv:
+            return GhResult(0, merged_pull_payload(gh.head), "")
+        return gh(argv, timeout)
+
+    return LivePollSource(live_config(), gh_runner=runner, terminal_sink=sink), gh
+
+
+def settle_through_the_dispatcher(tmp_path: Path, seen: list[TrackedTicket]) -> None:
+    feeder, queue, github, clock = board(tmp_path, dev=True)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    github.pulls[(REPO, PR)] = {"head": "topic", "base": "dev", "merged": True}
+    assert [ticket.source_issue for ticket in seen] == [f"#{ISSUE}"]
+
+    dispatcher.record_terminal(REPO, str(PR), "merged", replace(seen[0], repo=REPO))
+    for _ in range(3):
+        poll(feeder, clock)
+
+    assert issue(github)["state"] == "closed"
+    assert issue(github)["reason"] == "completed"
+    assert "factory:ready" not in issue(github)["labels"]
+    assert unsettled(queue) == []
+
+
+def test_a_tracked_pr_merged_externally_with_no_recorded_source_closes_its_source(
+    tmp_path: Path,
+) -> None:
+    seen: list[TrackedTicket] = []
+    source, _ = live_source(lambda repo, ticket_id, state, ticket: seen.append(ticket))
+
+    assert source.tracked_tickets((TicketRef("acme/widgets", str(PR), "github"),)) == ()
+
+    settle_through_the_dispatcher(tmp_path, seen)
+
+
+def test_a_pr_merged_between_listing_and_detail_closes_its_source(tmp_path: Path) -> None:
+    seen: list[TrackedTicket] = []
+    source, _ = live_source(lambda repo, ticket_id, state, ticket: seen.append(ticket))
+    source.begin_cycle()
+
+    assert source.github_candidates("orch:state/") == ()
+    source.end_cycle()
+
+    settle_through_the_dispatcher(tmp_path, seen)
+
+
+def test_a_fed_parent_split_by_a_trusted_comment_stays_open_while_search_lags(
+    tmp_path: Path,
+) -> None:
+    feeder, queue, github, clock = board(tmp_path, dev=True)
+    fed_row(queue, base="dev", stack_parent=None)
+    github.posted[(REPO, ISSUE)] = [
+        Comment("c-1", "maxharris1", "Split into #12 and #13.", START)
+    ]
+    for number, part in ((12, 1), (13, 2)):
+        github.filed[(REPO, number)] = {
+            "title": f"Part {part}", "body": split_part(ISSUE, part), "state": "open",
+            "labels": ("factory:ready",),
+        }
+    github.split_children = lambda repo, parent: ()
+    merge(queue, github, into="dev")
+
+    poll(feeder, clock)
+
+    assert writes(github) == []
+    assert issue(github)["state"] == "open"
+    assert issue(github)["labels"] == ("factory:ready",)
