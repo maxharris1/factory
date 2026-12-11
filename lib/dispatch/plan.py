@@ -40,6 +40,7 @@ from lib.followups import (
     split_parts,
 )
 from lib.handoff import HandoffError, parse_comment, plan_deletions, plan_estimate
+from lib.journeys import Journey
 from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
 
 
@@ -94,12 +95,21 @@ def _child_risk(ticket: TrackedTicket, part: SplitPart) -> str:
     return _split_child_risk(ticket.risk, part, hold.paths if hold is not None else ())
 
 
+def _parent_journeys(ticket: TrackedTicket) -> tuple[Journey, ...]:
+    from lib.feeder import parse_intake
+
+    return parse_intake(ticket.issue_body or "", ()).journeys
+
+
 def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...]:
     from lib.feeder import parse_intake
 
     parts = split_parts(plan_text)
+    journeys = _parent_journeys(ticket)
     for number, part in enumerate(parts, 1):
-        _, body = split_issue(_split_issue_number(ticket), "", "", number, part, _child_risk(ticket, part), ())
+        _, body = split_issue(
+            _split_issue_number(ticket), "", "", number, part, _child_risk(ticket, part), (), journeys
+        )
         child = parse_intake(body, (ticket.intake_label,))
         if child.defects:
             codes = ", ".join(defect.code for defect in child.defects)
@@ -552,6 +562,7 @@ class PlanCoordinator:
                 part,
                 _child_risk(ticket, part),
                 tuple(numbers[ref - 1] for ref in depends),
+                _parent_journeys(ticket),
             )
             numbers.append(
                 actions.file_issue(

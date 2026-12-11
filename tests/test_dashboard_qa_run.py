@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import render_static_assets, tickets_json
-from tests.dashboard_test_support import needs_node, run_harness
+from tests.dashboard_test_support import BAR, _snapshot, needs_node, run_harness
+from tests.dashboard_test_support import HARNESS as HARNESS_BASE
 from tests.test_dashboard_story import LIVE_ROW, RUNNING, STORY_IDS, _live_snapshot, _patched
 from tests.test_dashboard_ticket_view import HASH, PICK_HARNESS, QA_RUN, _with_ids
 
@@ -74,3 +75,37 @@ def test_a_failed_detail_read_offers_try_again(tmp_path: Path) -> None:
     (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
                                    f"/api/qa/runs/{RUN_ID}": {"status": 500, "body": {"error": "boom"}}})
     assert "Could not load this run's detail." in strip["view"] and "Try again" in strip["view"]
+
+
+SESSION_HARNESS = _patched(HARNESS_BASE, [
+    ("global.fetch = (url, opts) => {\n",
+     "global.fetch = (url, opts) => {\n"
+     "  if (url === '/api/session') { const how = JSON.parse(evalsText).session;\n"
+     "    if (how === 'throws') throw new Error('bad fetch ' + url);\n"
+     "    if (how === 'rejects') return Promise.reject(new Error('offline'));\n"
+     "    if (how === 'pending') return new Promise(() => {});\n"
+     "    return Promise.resolve({ok: false, status: 404, json: () => Promise.resolve({error: 'not-found'})}); }\n"),
+    ("process.stdout.write(JSON.stringify({fetches, steps,",
+     "process.stdout.write(JSON.stringify({renders: global.renders || 0, fetches, steps,"),
+])
+
+
+SESSION_PAGES = {"floor": ["fl-work"], "story": ["storyview"], "backlog": ["bl-gates-body"],
+                 "machine": ["mc-fix", "mc-devices"], "routing_mix": ["routing"]}
+
+
+def _renders(tmp_path: Path, page: str, how: str) -> int:
+    snapshot = _snapshot(tmp_path / page / how)
+    script = _patched(render_static_assets(snapshot)["app.js"],
+                      [("  function render(d) {\n", "  function render(d) {\n    global.renders = (global.renders || 0) + 1;\n")])
+    out = run_harness(tmp_path / page / how, SESSION_HARNESS, script, snapshot, page, BAR + SESSION_PAGES[page], [], "",
+                      tickets_json(snapshot), {"session": how})
+    return out["renders"]
+
+
+@needs_node
+@pytest.mark.parametrize("how", ["throws", "rejects", "404"])
+@pytest.mark.parametrize("page", SESSION_PAGES)
+def test_a_session_that_settles_without_an_answer_does_not_repaint_the_page(
+        tmp_path: Path, page: str, how: str) -> None:
+    assert _renders(tmp_path, page, how) == _renders(tmp_path, page, "pending")

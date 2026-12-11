@@ -422,3 +422,37 @@ def test_live_section_refusal(body: str, created_at: float, refused: bool) -> No
 def test_an_inline_triple_backtick_span_does_not_hide_the_section() -> None:
     body = f"{PLAN_HEADER}\n```npm test```\n\n{ONE_SCENARIO.format(n=1)}"
     assert qa_scenarios(None, None, [comment("1", body, CUTOFF - 1)]).scenarios == (opens(1),)
+
+
+SPLIT_QA = (
+    "ac-2: qa(dashboard-mission-control): click the strip's `qa` cell: the view shows `Summary only.`",
+    "ac-4: With `qa_detail` false, no request to `/api/qa/runs/` is made.",
+    "ac-5: qa: the page still loads.",
+)
+
+
+@pytest.mark.parametrize(
+    ("criteria", "parent", "features", "covered"),
+    [
+        (SPLIT_QA[:2], (), "dashboard-mission-control", ["ac-1"]),
+        (SPLIT_QA, (Journey("search"), Journey("notes", new=True)), "dashboard-mission-control, search, new:notes",
+         ["ac-1", "ac-3"]),
+    ],
+    ids=["tagged", "untagged-takes-the-parent-features"],
+)
+def test_a_split_child_s_qa_criteria_reach_qa_as_live_scenarios(
+        criteria: tuple[str, ...], parent: tuple[Journey, ...], features: str, covered: list[str]) -> None:
+    from lib.evidence.criteria import numbered
+    from lib.feeder import parse_intake
+    from lib.followups import SplitPart, split_issue
+    from lib.journeys import qa_plan
+
+    _, body = split_issue("4449", "url", "77", 1, SplitPart("A", criteria, 245, ()), "low", (), parent)
+    intake = parse_intake(body, ())
+    assert intake.defects == () and f"Features: {features}\n" in body
+    written = numbered(body)
+    plan = qa_plan("verify-factory", SHA, intake.journeys, ((c.id, c.text) for c in written))
+    text = "\n".join([BRIEF_HEADER, "**Brief for #4524**", "", *plan.render()])
+    found = qa_scenarios(Comment(id="20", author="grok-bot", body=text, created_at=1.0, url="u"), written, [])
+    assert isinstance(found, LiveScenarios)
+    assert [scenario.criterion for scenario in found.scenarios] == covered
