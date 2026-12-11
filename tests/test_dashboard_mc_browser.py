@@ -32,12 +32,9 @@ from tests.test_dashboard_mc_accounts import PACK as ACCOUNTS_PACK
 from tests.test_dashboard_report import _distinct, _shipping
 from tests.test_dashboard_static import _load_server
 from tests.test_dashboard_story import (
-    LIVE_AGENTS,
-    LIVE_ROW,
     QUEUED,
     RUNNING,
     _fixture,
-    _live_snapshot,
     _query,
     _stop_fixture,
     _with_ci,
@@ -956,7 +953,8 @@ STORY_LAYOUT = r"""
     strip: box(art.querySelector('.jd-hero > canvas.px')),
     tiles: [...art.querySelectorAll('.jd-tiles .jd-tile')].map(box),
     band: box(art.querySelector('.tb-band')), view: box(art.querySelector('#tk-view')),
-    main: box(art.querySelector('.st-main')),
+    main: box(art.querySelector('.st-main')), run: box(art.querySelector('#tk-view .rv-main')),
+    rail: box(art.querySelector('#tk-view .rv-side')),
     panels: [...art.querySelectorAll('.st-cols section[data-sec], #tk-view > section[data-sec]')]
       .map(n => [n.getAttribute('data-sec'), box(n)]).sort((a, b) => a[1][1] - b[1][1] || a[1][0] - b[1][0]),
     main_secs: [...art.querySelectorAll('.st-main > section')].map(n => n.getAttribute('data-sec')),
@@ -1043,7 +1041,9 @@ def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
     assert seen["strip"][3] - seen["strip"][1] == 40, seen
     assert len(seen["tiles"]) == 4 and len({tile[1] for tile in seen["tiles"]}) == 1, seen
     assert seen["main_secs"] == ["story"], seen
-    assert seen["view_secs"] == ["liverun"], seen
+    assert seen["view_secs"] == [], seen
+    assert seen["rail"][2] - seen["rail"][0] == 320 and seen["rail"][2] == seen["view"][2], seen
+    assert seen["run"][0] == seen["view"][0] and seen["run"][2] < seen["rail"][0], seen
     assert seen["band"][3] < seen["view"][1] < seen["main"][1], seen
     assert seen["view"][0] == seen["main"][0] and seen["view"][2] == seen["main"][2] == seen["strip"][2], seen
     assert seen["tabs"] is False
@@ -1058,7 +1058,9 @@ def test_the_story_stacks_as_ticketphone_at_390(tmp_path: Path) -> None:
     assert seen["strip"][3] - seen["strip"][1] == 24, seen
     rows = sorted({tile[1] for tile in seen["tiles"]})
     assert len(seen["tiles"]) == 4 and len(rows) == 2, seen
-    assert [name for name, _ in seen["panels"]] == ["liverun", "story"], seen
+    assert [name for name, _ in seen["panels"]] == ["story"], seen
+    assert (seen["run"][0], seen["run"][2]) == (seen["rail"][0], seen["rail"][2]) == (12, 378), seen
+    assert seen["run"][3] <= seen["rail"][1], seen
     assert {(box[0], box[2]) for _, box in seen["panels"]} == {(12, 378)}, seen
     assert seen["tabs"] is True
 
@@ -1172,7 +1174,6 @@ VIEW_FIT = r"""
   const lines = n => Math.round(n.getBoundingClientRect().height / parseFloat(getComputedStyle(n).lineHeight));
   return {
     width: Math.round(side.getBoundingClientRect().width),
-    tiles: document.querySelectorAll('#tk-view .lr-tile').length,
     overflow: [...side.querySelectorAll('*')]
       .filter(n => n.checkVisibility() && n.clientWidth > 0 && n.scrollWidth > n.clientWidth)
       .map(n => [n.tagName + '.' + n.className, n.clientWidth, n.scrollWidth]),
@@ -1183,60 +1184,15 @@ VIEW_FIT = r"""
 """
 
 
-def test_the_live_run_view_fits_its_widgets_at_1440(tmp_path: Path) -> None:
+def test_the_run_view_fits_its_widgets_at_1440(tmp_path: Path) -> None:
     (tmp_path / "fixture").mkdir()
     snapshot = _with_ci(_fixture(tmp_path / "fixture"), "601")
-    row = next(r for r in snapshot["running"] if f"{r['repo']}#{r['ticket_id']}" == RUNNING)
-    row["telemetry"] = {"tokens_in": 184321, "tokens_cached": 151143, "tokens_out": 6890, "cost_usd": 12.34,
-                        "files_touched": 0, "commands": 0}
     with _chrome(tmp_path, snapshot=snapshot) as (chrome, site):
         _open_story(chrome, site)
         seen = chrome.run(VIEW_FIT)
-    assert seen["tiles"] == 4, seen
     assert seen["overflow"] == [], seen
     assert seen["wrapped"] == [], seen
 
-
-
-LIVE_LONG = "Verify every dashboard renderer against the current snapshot schema and record the results for the next review round."
-LIVE_UNBROKEN = "x" * 120
-LIVE_LINE_HEIGHT = {"lr-task": 1.35, "lr-kind": 1.6, "lr-tile b": 1.25}
-LIVE_LAYOUT = r"""
-(() => {
-  const panel = document.querySelector('#storyview .lr'), box = panel.getBoundingClientRect();
-  return {
-    width: document.documentElement.scrollWidth,
-    spill: [...panel.querySelectorAll('*')].filter(e => {
-      const b = e.getBoundingClientRect();
-      return b.width && (b.left < box.left - 0.5 || b.right > box.right + 0.5);
-    }).map(e => e.className),
-    text: [...panel.querySelectorAll('*')]
-      .filter(e => [...e.childNodes].some(n => n.nodeType === 3 && n.data.trim()))
-      .map(e => {
-        const s = getComputedStyle(e), owner = e.closest('[class]');
-        return [owner.className.split(' ')[0] + (owner === e ? '' : ' ' + e.localName), s.lineHeight, parseFloat(s.fontSize)];
-      }),
-  };
-})()
-"""
-
-
-def test_story_live_run_wraps_and_keeps_line_heights_at_375(tmp_path: Path) -> None:
-    assert len(LIVE_LONG) <= 120
-    row = {**LIVE_ROW, "current_task": LIVE_UNBROKEN, "last_finished": LIVE_LONG,
-           "plan": json.dumps([{"text": LIVE_UNBROKEN, "status": "in_progress"}, {"text": LIVE_LONG, "status": "pending"}]),
-           "subagents": json.dumps([{**LIVE_AGENTS[0], "kind": LIVE_UNBROKEN, "description": LIVE_UNBROKEN}])}
-    (tmp_path / "fixture").mkdir()
-    with _chrome(tmp_path, width=375, snapshot=_live_snapshot(tmp_path / "fixture", row)) as (chrome, site):
-        _open_story(chrome, site)
-        scroll = chrome.run(SCROLL)
-        seen = chrome.run(LIVE_LAYOUT)
-    assert scroll == {"page": 0, "wider": []}, scroll
-    assert seen["width"] == 375 and seen["spill"] == [], seen
-    assert {"lr-text", "lr-desc", "lr-task", "lr-kind", "lr-tile b"} <= {cls for cls, _, _ in seen["text"]}
-    wrong = [(cls, height, size) for cls, height, size in seen["text"]
-             if height == "normal" or abs(float(height[:-2]) / size - LIVE_LINE_HEIGHT.get(cls, 1.5)) > 0.01]
-    assert not wrong, wrong
 
 def _pick_view(chrome: _Chrome, view: str) -> dict:
     chrome.run(f"document.querySelector('#mc-tk-views [data-tk-view={view}]').click(); true")

@@ -60,7 +60,7 @@ HB_TONE = {"live": "ok", "warn": "warn", "bad": "bad", "none": ""}
 HEARTBEAT_TONE = {name: HB_TONE[spec["hb"]] for name, spec in TILE_STATE.items()}
 STOP_TINT = STOP
 TRACKER_NAMES = {"github": "GitHub", "linear": "Linear"}
-SECTION_ORDER = ("liverun", "journey", "next", "chart")
+SECTION_ORDER = ("journey", "next", "chart")
 PHONE = "(max-width:699.98px)"
 EXPOSURE_FIELDS = (("round", "review round", ""), ("model", "model", ""), ("effort", "effort", ""),
                    ("harness", "harness", ""), ("cli_version", "CLI version", ""),
@@ -73,7 +73,7 @@ _ENDED = ("journey", "chart")
 TICKET_KINDS = {
     "running": {"started": True, "still": False, "tail": "device", "strip": {},
                 "tiles": ("elapsed", "heartbeat", "round", "hops"),
-                "sections": ("liverun", "journey", "next", "exposure", "chart")},
+                "sections": ("journey", "next", "exposure", "chart")},
     "queued": {"started": False, "still": True, "tail": "queued", "strip": {},
                "tiles": ("waiting", "not_started", "round", "hops"), "sections": SECTION_ORDER},
     "stopped": {"started": False, "still": True, "tail": "", "line": "stopped",
@@ -162,12 +162,13 @@ _CORE_DETAIL = {"VERBS": VERBS, "HB": HEARTBEAT_TONE, "TRACKERS": TRACKER_NAMES,
 _CORE_SCRIPT = re.sub(r"__([A-Z]+)__", lambda m: json.dumps(_CORE_DETAIL[m.group(1)]), read_asset("js/story_core.js"))
 SCRIPT_CORE = JOURNEY_SCRIPT + _CORE_SCRIPT
 
-CSS = read_asset("css/story.css") + read_asset("css/ticket_band.css") + read_asset("css/qa_run.css")
+CSS = read_asset("css/story.css") + read_asset("css/ticket_band.css") + read_asset("css/run_view.css") + read_asset(
+    "css/qa_run.css")
 SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({
     "tiles": STORY_TILES, "unread": STORY_UNREAD, "stoppedReason": STOPPED_BY_APPROVER,
     "hold": STORY_HOLD,
 })) + read_asset("js/ticket_band.js").replace("__BAND__", json.dumps({"lane": LANE, "then": BAND_THEN})) + read_asset(
-    "js/ticket_view.js") + read_asset("js/qa_run.js")
+    "js/ticket_view.js") + read_asset("js/run_view.js") + read_asset("js/qa_run.js")
 
 
 def _no_ticket(address: str | None, loaded: bool) -> str:
