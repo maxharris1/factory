@@ -13,7 +13,11 @@ import math
 import re
 import sqlite3
 from itertools import islice
+from pathlib import Path, PurePosixPath
 from typing import get_args
+from urllib.parse import quote
+
+from lib import qa_evidence
 
 from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, design_ref_ok
 from lib.dashboard import _id_parts, _qa_agent_url
@@ -22,6 +26,7 @@ from lib.dispatch.schema import QA_LANE_STATES
 from lib.factory_md import _SKILL
 from lib.job_detail import as_object, load_row
 from lib.qa_cloud import FALLBACK_METHODS, LANE_STATUSES, SCENARIO_RESULTS, Cause, SliceKind, qa_id, save_name
+from lib.qa_storage import RESULT_NAME
 
 REASON_LIMIT = 200
 RULED_BY_LIMIT = 64
@@ -38,6 +43,8 @@ OBSERVED_LIMIT = 1000
 FINDING_LIMIT = 600
 FINDINGS_MAX = 12
 REPEATS_MAX = 10
+PATH_LIMIT = 200
+LANE_FILES_MAX = 200
 
 _SHA = re.compile(r"[0-9a-f]{7,40}")
 _CRITERION = re.compile(r"ac-[1-9][0-9]*")
@@ -47,12 +54,18 @@ _LANE_STATES = frozenset(QA_LANE_STATES)
 _LANE_STATUSES = frozenset(LANE_STATUSES)
 _FALLBACK_METHODS = frozenset(FALLBACK_METHODS)
 _QA_ID = re.compile(r"qa-[1-9][0-9]{0,8}")
+_SLICE_SCENARIO = re.compile(r"s-[1-9][0-9]{0,8}")
 _SCENARIO_RESULTS = frozenset(SCENARIO_RESULTS)
 _CAUSES = frozenset(get_args(Cause))
 _FINDING_TAGS = frozenset(("[blocking]", "[follow-up]"))
 
 
-def read_qa_run_detail(connection: sqlite3.Connection, run_id: str) -> dict | None:
+Inventory = dict[int, list[dict[str, object]] | None]
+
+
+def read_qa_run_detail(
+    connection: sqlite3.Connection, run_id: str, *, evidence_root: Path | None = None
+) -> dict | None:
     if not isinstance(run_id, str) or _id_parts(run_id) is None:
         return None
     tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -65,6 +78,7 @@ def read_qa_run_detail(connection: sqlite3.Connection, run_id: str) -> dict | No
     row = dict(zip([column[0] for column in cursor.description], found))
     detail = _job_detail(connection, row["job_id"]) if "jobs" in tables else {}
     lanes = _lane_rows(connection, run_id, tables)
+    inventory = _inventory(evidence_root, run_id, row.get("evidence_dir"), lanes)
     return {
         "run": _id_parts(run_id),
         "repo": row["repo"],
@@ -85,9 +99,68 @@ def read_qa_run_detail(connection: sqlite3.Connection, run_id: str) -> dict | No
         "finished_at": row["finished_at"],
         "design_refs": _design_refs(detail.get("design_refs")),
         "not_live": _not_live(detail.get("not_live")),
-        "scenarios": _scenarios(detail, lanes),
-        "lanes": [_lane(lane) for lane in lanes],
+        "scenarios": _scenarios(detail, lanes, inventory),
+        "lanes": [_lane(lane, inventory.get(lane["lane_no"])) for lane in lanes],
     }
+
+
+def _inventory(
+    evidence_root: Path | None, run_id: str, evidence_dir: object, lanes: list[dict[str, object]]
+) -> Inventory:
+    if evidence_root is None:
+        return {}
+    with qa_evidence.open_run_evidence(evidence_root, run_id, evidence_dir) as run_fd:
+        if run_fd is None:
+            return {}
+        return {lane_no: _lane_files(run_fd, run_id, lane_no) for lane_no in {lane["lane_no"] for lane in lanes}}
+
+
+def _lane_files(run_fd: int, run_id: str, lane_no: object) -> list[dict[str, object]] | None:
+    with qa_evidence.open_lane_dir(run_fd, lane_no) as lane_fd:
+        manifest = None if lane_fd is None else qa_evidence.read_confined_json(lane_fd, qa_evidence.MANIFEST_NAME)
+        if manifest is None:
+            return None
+        listed = manifest.get("files")
+        entries: list[dict[str, object]] = []
+        seen: set[tuple[str, ...]] = set()
+        for item in listed if isinstance(listed, list) else ():
+            if len(entries) >= LANE_FILES_MAX:
+                break
+            parts = _safe_parts(item.get("path") if isinstance(item, dict) else None)
+            if parts is None or parts == (RESULT_NAME,) or parts in seen:
+                continue
+            seen.add(parts)
+            on_disk = qa_evidence.confined_file_size(lane_fd, parts)
+            size = item.get("size")
+            entries.append({
+                "path": "/".join(parts),
+                "url": f"/qa/runs/{run_id}/lane-{lane_no}/" + "/".join(quote(part, safe="") for part in parts),
+                "lane_no": lane_no,
+                "kind": qa_evidence.kind(PurePosixPath(*parts)),
+                "size": size if type(size) is int and size >= 0 else on_disk or 0,
+                "exists": on_disk is not None,
+                "hash_ok": True,
+                "mismatch_reason": None,
+            })
+        return entries
+
+
+def _safe_parts(path: object) -> tuple[str, ...] | None:
+    if not isinstance(path, str) or not 0 < len(path) <= PATH_LIMIT:
+        return None
+    parts = tuple(path.split("/"))
+    if any(not part or part.startswith(".") or "\\" in part or _CONTROL.search(part) for part in parts):
+        return None
+    return parts
+
+
+def _file_scenario(entry: dict[str, object]) -> str | None:
+    folder, *rest = str(entry["path"]).split("/")
+    if not rest:
+        return None
+    if _QA_ID.fullmatch(folder):
+        return folder
+    return qa_id(folder) if _SLICE_SCENARIO.fullmatch(folder) else None
 
 
 def _job_detail(connection: sqlite3.Connection, job_id: object) -> dict[str, object]:
@@ -159,7 +232,9 @@ def _lane_rows(connection: sqlite3.Connection, run_id: str, tables: set[str]) ->
     return [dict(zip(columns, found)) for found in cursor.fetchall()]
 
 
-def _scenarios(detail: dict[str, object], lanes: list[dict[str, object]]) -> list[dict[str, object]]:
+def _scenarios(
+    detail: dict[str, object], lanes: list[dict[str, object]], inventory: Inventory
+) -> list[dict[str, object]]:
     live = detail.get("live")
     if not isinstance(live, list):
         return []
@@ -183,6 +258,12 @@ def _scenarios(detail: dict[str, object], lanes: list[dict[str, object]]) -> lis
                     head[qa_id(item["id"])] = item
                 else:
                     base[qa_id(item["id"])] = (kind, item)
+    files: dict[str, list[dict[str, object]]] = {}
+    for lane in sorted(latest.values(), key=lambda row: (row["kind"] != "head", row["lane_no"])):
+        for entry in inventory.get(lane["lane_no"]) or ():
+            scenario_id = _file_scenario(entry)
+            if scenario_id is not None:
+                files.setdefault(scenario_id, []).append(entry)
     entries = []
     seen: set[str] = set()
     for item in live:
@@ -210,6 +291,7 @@ def _scenarios(detail: dict[str, object], lanes: list[dict[str, object]]) -> lis
             "findings": _findings(reported.get("findings")),
             "base_result": _enum_or_none(base_reported.get("result"), _SCENARIO_RESULTS),
             "base_kind": base_kind,
+            "files": files.get(scenario_id, []),
         })
     return entries
 
@@ -249,7 +331,7 @@ def _findings(value: object) -> list[dict[str, str | None]]:
     ]
 
 
-def _lane(row: dict[str, object]) -> dict[str, object]:
+def _lane(row: dict[str, object], files: list[dict[str, object]] | None) -> dict[str, object]:
     result = _json_object(row["result"])
     return {
         "lane": _id_parts(row["lane_id"]) if isinstance(row["lane_id"], str) else None,
@@ -273,6 +355,8 @@ def _lane(row: dict[str, object]) -> dict[str, object]:
         "method": _method(result.get("method")),
         "boot_seconds": _non_negative_float(result.get("boot_seconds")),
         "doctor": _scrub(result.get("doctor"), DOCTOR_LIMIT),
+        "manifest_present": files is not None,
+        "files": [entry for entry in files or () if _file_scenario(entry) is None],
     }
 
 
