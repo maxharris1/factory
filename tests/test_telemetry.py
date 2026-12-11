@@ -4695,6 +4695,72 @@ def test_replay_gemini_thinking_flushes_before_the_next_event(
     assert isinstance(events[0]["duration_ms"], int) and events[0]["duration_ms"] > 0
 
 
+@pytest.mark.parametrize("late", [
+    _agy_thought(state="DONE"), _agy_thought(" more", state="DONE"), _agy_thought(" more"),
+    _agy_thought(state="ERROR", step_type="reasoning"),
+], ids=["done", "done-with-text", "active", "error"])
+@pytest.mark.parametrize(
+    ("boundary", "boundary_kinds"),
+    [
+        ([_agy_tool_step("view_file", {"AbsolutePath": "src/main.py"}, step_index=2)], ["tool_start"]),
+        ([_agy_response("answer", step_index=2)], ["assistant"]),
+    ],
+    ids=["tool", "agent_response"],
+)
+def test_replay_gemini_late_update_after_a_boundary_flush_emits_no_second_thinking(
+    tmp_path: Path, late: dict, boundary: list[dict], boundary_kinds: list[str]
+) -> None:
+    session, _, _, _ = _session(tmp_path, harness="gemini")
+    session.consume(io.BytesIO(_stream(_agy_thought("plan", step_type="reasoning"), *boundary, late)))
+    session.finish(0)
+    events = _replay(tmp_path)
+    assert [event["kind"] for event in events] == ["thinking", *boundary_kinds]
+    assert events[0]["text"] == "plan"
+
+
+def test_replay_gemini_terminal_thinking_after_a_tool_keeps_one_record_per_phase(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, harness="gemini")
+    session.consume(io.BytesIO(_stream(
+        _agy_thought("plan", step_type="reasoning"),
+        _agy_tool_step("view_file", {"AbsolutePath": "src/main.py"}, step_index=2),
+        _agy_thought(state="DONE", step_type="reasoning"),
+        _agy_tool_step("view_file", {"AbsolutePath": "src/main.py"}, step_index=2, state="DONE"),
+        _agy_thought("next", step_index=3),
+        _agy_thought(step_index=3, state="DONE"),
+    )))
+    session.finish(0)
+    assert [(event["kind"], event.get("text")) for event in _replay(tmp_path)] == [
+        ("thinking", "plan"), ("tool_start", None), ("tool_end", None), ("thinking", "next"),
+    ]
+
+
+def test_replay_cursor_completion_after_a_boundary_flush_emits_no_second_thinking(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, harness="cursor")
+    session.consume(io.BytesIO(_stream(
+        _cursor_thought("first"),
+        {"type": "tool_call", "subtype": "started", "call_id": "c1",
+         "tool_call": {"shellToolCall": {"args": {"command": "true"}}}},
+        _cursor_thought(subtype="completed"),
+        _cursor_thought("second"),
+        _cursor_thought(subtype="completed"),
+    )))
+    session.finish(0)
+    assert [(event["kind"], event.get("text")) for event in _replay(tmp_path)] == [
+        ("thinking", "first"), ("tool_start", None), ("thinking", "second"),
+    ]
+
+
+def test_replay_codex_completion_after_an_overflow_flush_emits_no_second_thinking(tmp_path: Path) -> None:
+    session, _, _, _ = _session(tmp_path, harness="codex")
+    idents = [f"rs-{n}" for n in range(telemetry.MAX_TRACKED + 1)]
+    session.consume(io.BytesIO(_stream(
+        *(_reasoning("item.started", "", ident=ident) for ident in idents),
+        *(_reasoning("item.completed", f"done {ident}", ident=ident) for ident in idents),
+    )))
+    session.finish(0)
+    assert len(_thinking(_replay(tmp_path))) == len(idents)
+
+
 def test_replay_rotation_caps_each_generation_and_keeps_sequence(tmp_path: Path) -> None:
     session, _, _, _ = _session(tmp_path, max_bytes=200)
     session.consume(io.BytesIO(_stream(*[_assistant("message " + str(n)) for n in range(20)])))
