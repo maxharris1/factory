@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -12,7 +14,19 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard_pages.qa_evidence import run_page
-from lib.qa_evidence import QaFile, QaMissing, QaPage, QaUnavailable, serve_qa
+from lib.qa_evidence import (
+    MANIFEST_CAP,
+    MANIFEST_NAME,
+    QaFile,
+    QaMissing,
+    QaPage,
+    QaUnavailable,
+    confined_file_size,
+    open_lane_dir,
+    open_run_evidence,
+    read_confined_json,
+    serve_qa,
+)
 from tests.test_dispatcher import setup
 from tests.test_qa_evidence import RUN
 from tests.test_qa_evidence_page import LANES, MISSING, PNG, Page, collect_run, expected_links, linked_files
@@ -348,3 +362,206 @@ def test_unknown_run_is_missing_run(db: sqlite3.Connection, root: Path, present:
 def test_malformed_run_id_is_missing_run(tmp_path: Path, root: Path, run_id: str) -> None:
     with serve_qa(tmp_path / "absent.db", root, run_id, ()) as result:
         assert result == QaMissing("run")
+
+
+def _flat_run(root: Path) -> Path:
+    flat = root / RUN
+    shutil.copytree(collect_run(root / "nested"), flat)
+    return flat
+
+
+@pytest.mark.parametrize("layout", ["nested", "flat"])
+def test_run_evidence_reads_manifest_and_sizes_in_both_layouts(root: Path, layout: str) -> None:
+    if layout == "nested":
+        run, evidence_dir = (folder := collect_run(root)), str(folder)
+    else:
+        run, evidence_dir = _flat_run(root), None
+
+    with open_run_evidence(root, RUN, evidence_dir) as run_fd, open_lane_dir(run_fd, 1) as lane_fd:
+        manifest = read_confined_json(lane_fd, MANIFEST_NAME)
+        size = confined_file_size(run_fd, SHOT)
+
+    assert manifest == json.loads((run / "lane-1" / MANIFEST_NAME).read_text())
+    assert manifest["run_id"] == RUN and manifest["lane"] == 1
+    assert size == run.joinpath(*SHOT).stat().st_size
+
+
+@pytest.mark.parametrize("lane_no", [0, -1, 99, True, "1"])
+def test_missing_lane_is_none(root: Path, lane_no: object) -> None:
+    with open_run_evidence(root, RUN, str(collect_run(root))) as run_fd, open_lane_dir(run_fd, lane_no) as lane_fd:
+        assert lane_fd is None
+
+
+def _closed(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return True
+    return False
+
+
+def test_run_and_lane_descriptors_close_when_their_blocks_exit(root: Path) -> None:
+    with open_run_evidence(root, RUN, str(collect_run(root))) as run_fd, open_lane_dir(run_fd, 1) as lane_fd:
+        assert run_fd is not None and lane_fd is not None
+        assert not _closed(run_fd) and not _closed(lane_fd)
+
+    assert _closed(run_fd) and _closed(lane_fd)
+
+
+def test_run_and_lane_descriptors_close_when_their_blocks_raise(root: Path) -> None:
+    held: list[int] = []
+    with pytest.raises(LookupError):
+        with open_run_evidence(root, RUN, str(collect_run(root))) as run_fd, open_lane_dir(run_fd, 1) as lane_fd:
+            held += [run_fd, lane_fd]
+            raise LookupError
+
+    assert len(held) == 2 and all(_closed(fd) for fd in held)
+
+
+@pytest.mark.parametrize("place", REFUSED.values(), ids=REFUSED.keys())
+def test_refused_evidence_dir_fails_closed_without_flat_fallback(
+    tmp_path: Path, root: Path, place: Callable[[Path, Path], tuple[str, str]]
+) -> None:
+    run_id, evidence_dir = place(tmp_path, root)
+    (root / run_id).mkdir(exist_ok=True)
+
+    with opened_paths() as paths:
+        with open_run_evidence(root, run_id, evidence_dir) as run_fd:
+            assert run_fd is None
+
+    assert not [path for path in paths if MARK in os.fsdecode(path if isinstance(path, (str, bytes)) else "")]
+
+
+def test_flat_fallback_refuses_a_symlinked_run_folder(tmp_path: Path, root: Path) -> None:
+    (root / RUN).symlink_to(collect_run(tmp_path / MARK), target_is_directory=True)
+
+    with open_run_evidence(root, RUN) as run_fd:
+        assert run_fd is None
+
+
+@pytest.mark.parametrize("run_id", ["..", "../run-7", ""])
+def test_malformed_run_id_opens_nothing(root: Path, run_id: str) -> None:
+    with open_run_evidence(root, run_id) as run_fd:
+        assert run_fd is None
+
+
+def test_unopenable_root_is_none(tmp_path: Path) -> None:
+    with open_run_evidence(tmp_path / "gone", RUN) as run_fd:
+        assert run_fd is None
+
+
+def _write(lane: Path, data: bytes) -> None:
+    (lane / MANIFEST_NAME).write_bytes(data)
+
+
+UNREADABLE: dict[str, Callable[[Path], object]] = {
+    "absent": lambda lane: (lane / MANIFEST_NAME).unlink(),
+    "symlinked": lambda lane: (
+        (lane / MANIFEST_NAME).unlink(),
+        (lane / MANIFEST_NAME).symlink_to(lane / "result.json"),
+    ),
+    "hard-linked": lambda lane: os.link(lane / MANIFEST_NAME, lane / "copy.json"),
+    "fifo": lambda lane: ((lane / MANIFEST_NAME).unlink(), os.mkfifo(lane / MANIFEST_NAME)),
+    "folder": lambda lane: ((lane / MANIFEST_NAME).unlink(), (lane / MANIFEST_NAME).mkdir()),
+    "oversized": lambda lane: _write(lane, b'"' + b"x" * MANIFEST_CAP + b'"'),
+    "corrupt": lambda lane: _write(lane, b'{"run_id": "run-7",'),
+    "not utf-8": lambda lane: _write(lane, b'"\xff\xfe"'),
+    "too deep": lambda lane: _write(lane, b'{"a":' * 100_000 + b"1" + b"}" * 100_000),
+}
+
+
+@pytest.mark.parametrize("damage", UNREADABLE.values(), ids=UNREADABLE.keys())
+def test_unreadable_manifest_is_none(root: Path, damage: Callable[[Path], object]) -> None:
+    run = collect_run(root)
+    damage(run / "lane-1")
+
+    with open_run_evidence(root, RUN, str(run)) as run_fd, open_lane_dir(run_fd, 1) as lane_fd:
+        assert read_confined_json(lane_fd, MANIFEST_NAME) is None
+
+
+def test_manifest_at_the_cap_is_read(root: Path) -> None:
+    run = collect_run(root)
+    _write(run / "lane-1", b'{"k": "' + b"x" * (MANIFEST_CAP - 9) + b'"}')
+
+    with open_run_evidence(root, RUN, str(run)) as run_fd, open_lane_dir(run_fd, 1) as lane_fd:
+        assert read_confined_json(lane_fd, MANIFEST_NAME) == {"k": "x" * (MANIFEST_CAP - 9)}
+
+
+@pytest.mark.parametrize("data", [b"[]", b'"x"', b"1", b"null", b"true", b'[{"run_id": "run-7"}]'])
+def test_manifest_that_is_not_a_json_object_is_none(root: Path, data: bytes) -> None:
+    run = collect_run(root)
+    _write(run / "lane-1", data)
+
+    with open_run_evidence(root, RUN, str(run)) as run_fd, open_lane_dir(run_fd, 1) as lane_fd:
+        assert read_confined_json(lane_fd, MANIFEST_NAME) is None
+
+
+@pytest.mark.parametrize("name", ["../lane-1/manifest.json", "..", "", "lane-1/manifest.json", "a\x00b"])
+def test_manifest_name_must_be_one_plain_part(root: Path, name: str) -> None:
+    with open_run_evidence(root, RUN, str(collect_run(root))) as run_fd:
+        assert read_confined_json(run_fd, name) is None
+
+
+UNSIZABLE = {name: case for name, case in UNSERVABLE.items() if name != "hidden"}
+
+
+@pytest.mark.parametrize("damage, parts", UNSIZABLE.values(), ids=UNSIZABLE.keys())
+def test_unsizable_file_is_none(root: Path, damage: Callable[[Path], object], parts: tuple[str, ...]) -> None:
+    run = collect_run(root)
+    damage(run)
+
+    with open_run_evidence(root, RUN, str(run)) as run_fd:
+        assert confined_file_size(run_fd, parts) is None
+
+
+_CONFINED_FD_CHECK = """
+import os, sys, threading
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from lib.qa_evidence import MANIFEST_NAME, confined_file_size, open_lane_dir, open_run_evidence, read_confined_json
+
+root, run = map(Path, sys.argv[2:4])
+fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+
+def open_fds():
+    return set(os.listdir(fd_dir))
+
+before = open_fds()
+for evidence_dir in (str(run), str(root / "elsewhere"), "relative", None):
+    with open_run_evidence(root, "run-7", evidence_dir) as run_fd:
+        if run_fd is None:
+            continue
+        for lane_no in (1, 2, 99):
+            with open_lane_dir(run_fd, lane_no) as lane_fd:
+                if lane_fd is None:
+                    continue
+                for name in (MANIFEST_NAME, "result.json", "absent.json", "linked.json", "fifo.json", "login"):
+                    read_confined_json(lane_fd, name)
+                    read_confined_json(lane_fd, name, cap=8)
+                    confined_file_size(lane_fd, (name,))
+                confined_file_size(lane_fd, ("login", "shot.png"))
+                confined_file_size(lane_fd, ("alias", "shot.png"))
+with open_run_evidence(root.parent / "gone", "run-7") as run_fd:
+    assert run_fd is None
+after = open_fds()
+assert after == before, (after - before, before - after)
+assert threading.active_count() == 1
+""".strip()
+
+
+def test_confined_helpers_release_their_descriptors(root: Path) -> None:
+    run = collect_run(root)
+    lane = run / "lane-1"
+    (lane / "linked.json").symlink_to(lane / MANIFEST_NAME)
+    os.mkfifo(lane / "fifo.json")
+    (lane / "alias").symlink_to(lane / "login", target_is_directory=True)
+    _flat_run(root)
+
+    result = subprocess.run(
+        [sys.executable, "-c", _CONFINED_FD_CHECK, str(ROOT), str(root), str(run)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout

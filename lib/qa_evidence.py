@@ -41,6 +41,7 @@ from lib.qa_storage import (
 )
 
 MANIFEST_NAME = "manifest.json"
+MANIFEST_CAP = 2 * 1024 * 1024
 NETWORK_NAME = "network.json"
 MAX_MEMBERS = 10_000
 _RESERVED = {RESULT_NAME, MANIFEST_NAME}
@@ -728,6 +729,76 @@ def _serve(stack: ExitStack, db_path: Path, evidence_root: Path, run_id: str, la
     except OSError:
         return QaMissing("file")
     return QaFile(handle, os.fstat(handle.fileno()).st_size)
+
+
+@contextmanager
+def open_run_evidence(evidence_root: Path, run_id: str, evidence_dir: str | None = None) -> Iterator[int | None]:
+    """A descriptor for the run's evidence folder, or None, closed when the
+    block exits. A recorded `evidence_dir` must pass `_resolve`; only a run
+    with none recorded falls back to `<evidence_root>/<run_id>`."""
+    try:
+        check_id(run_id, "run_id")
+        root_fd = open_evidence_root(evidence_root)
+    except (ValueError, OSError):
+        yield None
+        return
+    try:
+        parts = (run_id,) if evidence_dir is None else _resolve(run_id, evidence_dir, os.fspath(evidence_root))
+        run_fd = _open_run(root_fd, parts)
+    finally:
+        os.close(root_fd)
+    with _owned(run_fd) as fd:
+        yield fd
+
+
+@contextmanager
+def open_lane_dir(run_fd: int, lane_no: int) -> Iterator[int | None]:
+    """A descriptor for `lane-<lane_no>` under `run_fd`, or None, closed when
+    the block exits."""
+    valid = type(run_fd) is int and type(lane_no) is int and lane_no > 0
+    with _owned(_open_run(run_fd, (f"lane-{lane_no}",)) if valid else None) as fd:
+        yield fd
+
+
+@contextmanager
+def _owned(fd: int | None) -> Iterator[int | None]:
+    try:
+        yield fd
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def read_confined_json(dir_fd: int, name: str, *, cap: int = MANIFEST_CAP) -> dict[str, Any] | None:
+    """The JSON object in file `name` directly under `dir_fd`, or None when it
+    is not a singly linked regular file of at most `cap` bytes holding one."""
+    if not _plain_parts((name,)):
+        return None
+    try:
+        with _open_file(dir_fd, (name,)) as handle:
+            data = handle.read(cap + 1)
+        if len(data) > cap:
+            return None
+        value = json.loads(data)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def confined_file_size(dir_fd: int, parts: tuple[str, ...]) -> int | None:
+    """The byte size of the singly linked regular file at `parts` under
+    `dir_fd`, reached without following links, or None."""
+    if not parts or not _plain_parts(parts):
+        return None
+    try:
+        with _open_file(dir_fd, parts) as handle:
+            return os.fstat(handle.fileno()).st_size
+    except OSError:
+        return None
+
+
+def _plain_parts(parts: tuple[str, ...]) -> bool:
+    return all(part not in {"", ".", ".."} and not {"/", "\\", "\x00"} & set(part) for part in parts)
 
 
 def _lane_file(parts: tuple[str, ...]) -> bool:
