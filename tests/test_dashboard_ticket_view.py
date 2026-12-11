@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import copy
+import json
+import re
+import urllib.parse
 from pathlib import Path
+
+import pytest
 
 from lib.dashboard import render_pages, render_static_assets, tickets_json
 from tests.dashboard_test_support import needs_node, run_harness
@@ -112,3 +117,83 @@ def test_a_stub_view_keeps_a_typed_draft_and_focus_across_three_polls(tmp_path: 
     counts = [int(look["text"].removeprefix("update ")) for look in looks]
     assert counts == sorted(set(counts)), "each poll calls update"
     assert out["steps"][-1] == {"mounts": 1}, "a poll updates the view and never mounts it again"
+
+
+PICK_HARNESS = _patched(DETACH_HARNESS, [
+    ("const steps = [];",
+     "const steps = [];\nconst errors = [];\nconsole.error = (...args) => { errors.push(args.map(String).join(' ')); };"),
+    ("    } else if (kind === 'mark') {",
+     "    } else if (kind === 'strip') {\n"
+     "      const host = inView(n => n.attrs.id === 'tk-view');\n"
+     "      const cells = [];\n"
+     "      (function walk(n) { if (/^tb-cell( live)?$/.test(n.className || '')) cells.push(n);"
+     " (n.children || []).forEach(walk); })(ids.storyview);\n"
+     "      steps.push({strip: {hash: location.hash, errors: errors.slice(), cells: cells.map(c => c.textContent),\n"
+     "        hrefs: cells.map(c => { const a = find(c, n => n.tagName === 'a'); return a ? a.attrs.href : null; }),\n"
+     "        current: cells.filter(c => c.attrs['aria-current'] === 'true').map(c => c.textContent),\n"
+     "        view: host ? host.textContent : null}});\n"
+     "    } else if (kind === 'mark') {"),
+])
+HASH = "#t=" + urllib.parse.quote(RUNNING, safe="")
+LOOK = ["strip", None]
+
+
+def _with_ids(snapshot: dict) -> dict:
+    row = next(r for r in snapshot["running"] if r["ticket_id"] == "40")
+    jobs = [j for v in row["flow"]["visits"] for j in v.get("jobs") or []]
+    for n, job in enumerate(jobs):
+        job["job_parts"] = [f"{n:016x}", "f" * 16]
+    row["job_parts"] = jobs[-1]["job_parts"]
+    return snapshot
+
+
+def _pick(tmp_path: Path, snapshot: dict, hash_: str, actions: list, qa: list | None = None) -> tuple[list[dict], str]:
+    script = render_static_assets(snapshot)["app.js"]
+    records = json.loads(tickets_json(snapshot))
+    if qa is not None:
+        records["tickets"][RUNNING]["qa"] = qa
+    out = run_harness(tmp_path, PICK_HARNESS, script, snapshot, "story", STORY_IDS, actions, hash_,
+                      json.dumps(records))
+    return [step["strip"] for step in out["steps"] if "strip" in step], json.dumps(out)
+
+
+@needs_node
+def test_a_strip_cell_selects_its_job_and_back_returns_to_the_live_cell(tmp_path: Path) -> None:
+    snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
+    (first,), _ = _pick(tmp_path, snapshot, HASH, [LOOK])
+    oldest_href = first["hrefs"][0]
+    assert all(re.fullmatch(re.escape(HASH) + "&job=[0-9a-f]{32}", h) for h in first["hrefs"]), first["hrefs"]
+    strips, raw = _pick(tmp_path, snapshot, HASH, [LOOK, ["hashchange", oldest_href], LOOK, ["hashchange", HASH], LOOK])
+    live, oldest, back = strips
+    assert live["current"] == [first["cells"][-1]] and live["current"][0].endswith(" live")
+    assert (oldest["hash"], oldest["current"]) == (oldest_href, [first["cells"][0]])
+    assert "Live run" in live["view"] and "Live run" not in oldest["view"]
+    assert (back["hash"], back["current"]) == (HASH, live["current"])
+    assert "Live run" in back["view"]
+    assert [s["errors"] for s in strips] == [[], [], []] and "RELOAD" not in raw
+
+
+@needs_node
+@pytest.mark.parametrize("tail", ["&job=" + "ab" * 16, "&job=garbage", "&job=", "&qa=" + "cd" * 16 + "&lane=9"])
+def test_an_unknown_job_id_falls_back_to_the_default(tmp_path: Path, tail: str) -> None:
+    snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
+    (default,), _ = _pick(tmp_path, snapshot, HASH, [LOOK])
+    (strip,), raw = _pick(tmp_path, snapshot, HASH + tail, [LOOK])
+    assert strip["hash"] == HASH + tail
+    assert (strip["current"], strip["view"]) == (default["current"], default["view"])
+    assert "Live run" in strip["view"] and strip["errors"] == [] and "RELOAD" not in raw
+
+
+QA_RUN = {"run": ["0123456789abcdef", "fedcba9876543210"], "runner": "claude-cloud", "arm": "primary",
+          "state": "reported", "scope": "full", "result": "PASS", "lanes": 2, "passed": 2, "total": 2,
+          "evidence": "none", "evidence_label": "no evidence", "elapsed_seconds": 41}
+
+
+@needs_node
+@pytest.mark.parametrize(("tail", "lane"), [("", False), ("&lane=2", True), ("&lane=3", False)])
+def test_a_qa_run_and_lane_select_by_address(tmp_path: Path, tail: str, lane: bool) -> None:
+    snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
+    (strip,), _ = _pick(tmp_path, snapshot, HASH + "&qa=0123456789abcdeffedcba9876543210" + tail, [LOOK], [QA_RUN])
+    assert "QA PASS" in strip["view"] and "Live run" not in strip["view"]
+    assert ("lane 2 of 2" in strip["view"]) is lane
+    assert strip["errors"] == []
