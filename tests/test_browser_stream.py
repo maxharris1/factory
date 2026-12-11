@@ -1143,7 +1143,7 @@ def test_error_detail_scrubs_secrets_tokens_url_queries_and_host_paths(tmp_path)
         assert leak not in (tmp_path / "job" / "browser" / "timeline.jsonl").read_text()
 
 
-def test_url_query_and_fragment_are_stripped_before_scrubbing():
+def test_secrets_are_matched_on_the_raw_text_and_url_queries_are_stripped():
     seen: list[str] = []
 
     class Spy(telemetry.Scrubber):
@@ -1151,8 +1151,9 @@ def test_url_query_and_fragment_are_stripped_before_scrubbing():
             seen.append(str(value))
             return str(value)
 
-    telemetry.scrub_browser_detail(Spy({}), "GET https://h.example/a?b=c#d and http://x.example?t=1 failed")
-    assert seen == ["GET https://h.example/a and http://x.example failed"]
+    raw = "GET https://h.example/a?b=c#d and\x07 http://x.example?t=1  failed"
+    telemetry.scrub_browser_detail(Spy({}), raw)
+    assert seen == [raw, "GET https://h.example/a and http://x.example  failed"]
 
 
 def test_a_blind_scrubber_suppresses_detail_but_keeps_the_error_key_moment(tmp_path):
@@ -1202,3 +1203,56 @@ def test_browser_capture_sidecar_detail_reaches_timeline_and_stream(tmp_path, me
     _BrowserCapture(capture, store, lambda key, text: None).ingest(session.record_browser_frame, float("inf"))
     session.finish(0)
     assert _details(tmp_path, tmp_path / "job") == ([detail], [detail])
+
+
+FIXTURE_SECRETS = ["review dummy passphrase", "review  dummy  passphrase", "review\tdummy\npassphrase",
+                   "review dummy\x07 passphrase", "review?dummy#passphrase"]
+
+
+@pytest.mark.parametrize("secret", FIXTURE_SECRETS)
+def test_secret_matching_runs_before_lossy_normalization(secret):
+    scrub = telemetry.Scrubber({"PASSWORD": secret})
+    assert scrub("Example error: " + secret) == "Example error: [redacted-env]"
+    assert telemetry.scrub_browser_detail(scrub, "Example error: " + secret) == "Example error: [redacted-env]"
+
+
+@pytest.mark.parametrize("secret", FIXTURE_SECRETS)
+def test_sidecar_detail_with_a_whitespace_secret_is_redacted(tmp_path, secret):
+    scrub = telemetry.Scrubber({"PASSWORD": secret})
+    capture = tmp_path / "capture"
+    capture.mkdir()
+    (capture / "1.jpg").write_bytes(b"\xff\xd8frame")
+    (capture / "1.json").write_text(json.dumps({"action": "error", "key_moment": True,
+                                                "detail": "Example error: " + secret}))
+    session = _secret_session(tmp_path, scrub)
+    store = FrameStore(telemetry.ReplayTarget(tmp_path / "job"), scrub, lambda line: None)
+    calls: list[tuple] = []
+    _BrowserCapture(capture, store, lambda key, text: None).ingest(
+        lambda *args: (calls.append(args), session.record_browser_frame(*args)), float("inf"))
+    session.finish(0)
+    expected = "Example error: [redacted-env]"
+    assert [call[-1] for call in calls] == [expected]
+    assert _details(tmp_path, tmp_path / "job") == ([expected], [expected])
+
+
+@pytest.mark.parametrize("secret", FIXTURE_SECRETS)
+@pytest.mark.parametrize("handler", ["exception", "log"])
+def test_cdp_error_detail_with_a_whitespace_secret_is_redacted(tmp_path, secret, handler):
+    scrub = telemetry.Scrubber({"PASSWORD": secret})
+    text = "Example error: " + secret
+    message = (event("Runtime.exceptionThrown", exceptionDetails={"text": text}) if handler == "exception"
+               else event("Log.entryAdded", entry={"level": "error", "text": text}))
+    session = _secret_session(tmp_path, scrub)
+    frames = Frames()
+    cdp = FakeCdp([(0.0, frames(b"one")), (0.3, frames(b"two")), (0.4, message), (0.6, None)], [0.0])
+    calls: list[tuple] = []
+    store = FrameStore(telemetry.ReplayTarget(tmp_path / "job"), scrub, lambda line: None)
+    recorder = BrowserStreamRecorder(
+        ENDPOINT, store, lambda *args: (calls.append(args), session.record_browser_frame(*args)),
+        lambda: cdp.now[0], connect=lambda endpoint: cdp)
+    recorder.start()
+    recorder.run()
+    session.finish(0)
+    expected = "Example error: [redacted-env]"
+    assert [call[-1] for call in calls] == [None, expected]
+    assert _details(tmp_path, tmp_path / "job") == ([None, expected], [None, expected])

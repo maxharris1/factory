@@ -921,10 +921,9 @@ _URL_QUERY = re.compile(r"(\bhttps?://[^\s?#'\"<>]*)[?#][^\s'\"<>]*", re.IGNOREC
 def scrub_browser_detail(scrub: Scrubber, value: object) -> str | None:
     if not isinstance(value, str) or scrub.blind:
         return None
-    text = " ".join(_CONTROL_CHARS.sub("", value[: SCRUB_LIMIT + 1]).split())
-    if not text:
-        return None
-    text = " ".join(cut_host_paths(scrub(_URL_QUERY.sub(r"\1", text), SCRUB_LIMIT)).split())
+    text = scrub(value[: SCRUB_LIMIT + 1], SCRUB_LIMIT)
+    text = scrub(_URL_QUERY.sub(r"\1", _CONTROL_CHARS.sub("", text)), SCRUB_LIMIT)
+    text = " ".join(cut_host_paths(text).split())
     return _clip(text, BROWSER_DETAIL_LIMIT) if text else None
 
 
