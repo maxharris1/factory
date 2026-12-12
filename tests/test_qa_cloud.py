@@ -4923,12 +4923,13 @@ def _tool_use(message: str, call_id: str, name: str, **tool_input: str) -> dict:
 
 def test_receipt_write_emits_end_once_for_each_asked_scenario(tmp_path: Path) -> None:
     session = _scenario_session(tmp_path)
-    session.watch_scenario_receipts(("s-1", "s-2", "s-3"))
+    session.watch_scenario_receipts(("s-1", "s-2", "s-3", "s-4"))
     session.record_scenario("s-2", "end")
     session.consume(io.BytesIO(_claude_stream_lines(
         _tool_use("m1", "t1", "Write", file_path="/tmp/swarm-42/worker-1/s-1/pass-test-output.txt", content="ok"),
         _tool_use("m2", "t2", "Bash", command="npx playwright screenshot http://app /tmp/swarm-42/worker-1/s-1/after-screenshot.png"),
         _tool_use("m3", "t3", "Bash", command="cp shot.png /tmp/swarm-42/worker-1/s-9/after-screenshot.png"),
+        _tool_use("m3b", "t3b", "Bash", command="npx playwright screenshot http://app /tmp/swarm-42/worker-1/s-4/after-screenshot.png"),
         _tool_use("m4", "t4", "Write", file_path="/tmp/swarm-42/worker-1/s-2/pass-test-output.txt", content="ok"),
         _tool_use("m5", "t5", "Write", file_path="/tmp/swarm-42/worker-1/s-3/notes.txt", content="ok"),
         _tool_use("m6", "t6", "Write", file_path="/tmp/swarm-42/worker-1/s-31/pass-test-output.txt", content="ok"),
@@ -4939,7 +4940,7 @@ def test_receipt_write_emits_end_once_for_each_asked_scenario(tmp_path: Path) ->
 
     records = [event for event in _stream(tmp_path / "state" / telemetry.REPLAY_LOG_NAME)
                if event["kind"] == "scenario"]
-    assert [(event["id"], event["phase"]) for event in records] == [("s-2", "end"), ("s-1", "end")]
+    assert [(event["id"], event["phase"]) for event in records] == [("s-2", "end"), ("s-1", "end"), ("s-4", "end")]
     assert all(set(event) == {"seq", "ts", "kind", "id", "phase"} for event in records)
     assert "swarm" not in json.dumps(records)
 
