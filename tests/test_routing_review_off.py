@@ -13,7 +13,7 @@ from lib.factory_md import FactoryRouting
 from lib.machines_yml import Device, MachinesConfig
 from lib.queue import JobRequest, _job
 from lib.role_router import Candidate, RoutingConfig, central_routing
-from tests.test_dispatcher import CIResult, TRUSTED_LOGINS, comment, factory, setup, ticket
+from tests.test_dispatcher import CIResult, TRUSTED_LOGINS, FakeSource, comment, factory, setup, ticket
 from tests.test_routing_sampling import _CODEX_BUILDS, _outside, _override, _ready_comment
 
 HEAD = "a" * 40
@@ -480,3 +480,22 @@ def test_an_outside_builders_review_keeps_a_cross_family_model_of_a_mixed_harnes
     review = queue.claim("cursor")
     assert review is not None and review.request.action == "review"
     assert json.loads(review.request.detail)["routing"]["reviewer_model"] == "grok-4.7-xhigh"
+
+
+def test_a_replacement_builder_that_never_wrote_stays_out_of_the_writers(
+    tmp_path: Path, monkeypatch
+) -> None:
+    dispatcher, queue, _, config = _rig(tmp_path, monkeypatch)
+    outside = _outside(_ready_comment())
+    dispatcher.process(outside)
+
+    for i, (builder, reviewer) in enumerate((("codex", "gemini"), ("claude", "cursor"), ("claude", "codex"))):
+        settings = _override(**{builder: {"build": 100}, reviewer: {"review": 100}})
+        _save_settings(queue, config, settings, expect=i or None, now=101 + i)
+        dispatcher.poll_once(FakeSource(outside, github=(outside,)))
+
+    assert not [job for job in _jobs(queue) if job.request.action == "stuck"]
+    review = queue.claim("codex")
+    assert review is not None and review.request.action == "review"
+    writers = json.loads(review.request.detail)["routing"]["writers"]
+    assert [writer["harness"] for writer in writers] == ["claude"]

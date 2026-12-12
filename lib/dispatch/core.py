@@ -639,8 +639,9 @@ class DispatcherBase:
             ticket, row, actual_built_by.harness
         )
         built_outside_queue = str(row["action"]) == "review" and not actual_executed
-        wrote_code = actual_executed or built_outside_queue
         stored_writers = () if picks is None else picks.writers
+        # Stored writers mean the outside builder was already replaced: its replacement writes only by running a job.
+        wrote_code = actual_executed or (built_outside_queue and not stored_writers)
         built_by = actual_built_by
         if not (named_builder and named_reviewer):
             ticket = self._with_live_routing(ticket)
