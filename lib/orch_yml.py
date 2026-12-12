@@ -9,7 +9,9 @@ project both omit it, the timeout is 60 minutes. refused_harnesses
 waiter for them. Unknown fields are refused so v1 stays closed. A
 gitignored orch.local.yml beside the file is merged in before validation
 (lib/config_overlay.py). The optional wait_brief section names the LLM
-endpoint that summarizes wait briefs; absent means off.
+endpoint that summarizes wait briefs; absent means off. The optional
+security_scan section names the LLM endpoint that scans diffs; absent or
+mode off means off.
 """
 
 from __future__ import annotations
@@ -59,6 +61,9 @@ DEFAULT_TUNNEL_ALERT_MINUTES = 30
 WAIT_BRIEF_TIMEOUT_SECONDS = 10
 WAIT_BRIEF_TIMEOUT_MIN = 1
 WAIT_BRIEF_TIMEOUT_MAX = 30
+SECURITY_SCAN_TIMEOUT_SECONDS = 30
+SECURITY_SCAN_TIMEOUT_MIN = 1
+SECURITY_SCAN_TIMEOUT_MAX = 60
 
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ISSUE_REF = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})$")
@@ -94,6 +99,7 @@ _TOP_KEYS = {
     "poller_reads_app",
     "qa",
     "wait_brief",
+    "security_scan",
 }
 _QA_KEYS = {"max_cloud_lanes", "shares_usage_with"}
 DEFAULT_MAX_CLOUD_LANES = 10
@@ -257,6 +263,14 @@ class WaitBriefConfig:
 
 
 @dataclass(frozen=True)
+class SecurityScanSettings:
+    endpoint: str
+    api_key_env: str
+    model: str
+    timeout_seconds: int = SECURITY_SCAN_TIMEOUT_SECONDS
+
+
+@dataclass(frozen=True)
 class ClaudeDriverConfig:
     fire_url_env: str
     fire_token_env: str
@@ -371,6 +385,7 @@ class OrchConfig:
     approver_gh_config_dir: Path | None = None
     qa: QaWorkerConfig = field(default_factory=QaWorkerConfig)
     wait_brief: WaitBriefConfig | None = None
+    security_scan: SecurityScanSettings | None = None
 
     @property
     def secret_env_names(self) -> tuple[str, ...]:
@@ -389,6 +404,8 @@ class OrchConfig:
             names.extend((self.claude.fire_url_env, self.claude.fire_token_env))
         if self.wait_brief is not None:
             names.append(self.wait_brief.api_key_env)
+        if self.security_scan is not None:
+            names.append(self.security_scan.api_key_env)
         return tuple(dict.fromkeys(names))
 
 
@@ -674,6 +691,7 @@ def _validate(
     linear = _linear(data, findings)
     grok = _grok(data, findings)
     wait_brief = _wait_brief(data, findings)
+    security_scan = _security_scan(data, findings)
     driver = _driver(data, findings)
     claude = _claude(data, findings)
     if driver == "claude" and data.get("claude") is None:
@@ -750,6 +768,7 @@ def _validate(
             approver_gh_config_dir=approver_gh_config_dir,
             qa=qa,
             wait_brief=wait_brief,
+            security_scan=security_scan,
         ),
         findings,
     )
@@ -1825,6 +1844,54 @@ def _wait_brief(data: dict, findings: list[Finding]) -> WaitBriefConfig | None:
     if len(findings) > before or api_key_env is None:
         return None
     return WaitBriefConfig(endpoint, api_key_env, model, timeout)
+
+
+def _security_scan(data: dict, findings: list[Finding]) -> SecurityScanSettings | None:
+    value = data.get("security_scan")
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        findings.append(Finding("error", "security_scan must be a mapping"))
+        return None
+    before = len(findings)
+    _unknown_keys(
+        value,
+        {"mode", "endpoint", "api_key_env", "model", "timeout_seconds"},
+        "security_scan",
+        findings,
+    )
+    # YAML 1.1 loads a bare `off` as False.
+    mode = value.get("mode", "off")
+    if mode is False:
+        mode = "off"
+    if mode not in ("off", "report"):
+        findings.append(Finding("error", "security_scan.mode must be off or report"))
+    required = mode == "report"
+    endpoint = value.get("endpoint")
+    if (required or "endpoint" in value) and not _https_url(endpoint):
+        findings.append(Finding("error", "security_scan.endpoint must be an https URL"))
+    api_key_env = value.get("api_key_env")
+    if required or "api_key_env" in value:
+        api_key_env = _env_name(api_key_env, "security_scan.api_key_env", findings)
+    model = value.get("model")
+    if (required or "model" in value) and (
+        not isinstance(model, str) or _MODEL.fullmatch(model) is None
+    ):
+        findings.append(Finding("error", "security_scan.model must be a model name"))
+    timeout = value.get("timeout_seconds", SECURITY_SCAN_TIMEOUT_SECONDS)
+    if (
+        not is_strict_int(timeout)
+        or not SECURITY_SCAN_TIMEOUT_MIN <= timeout <= SECURITY_SCAN_TIMEOUT_MAX
+    ):
+        findings.append(
+            Finding(
+                "error",
+                f"security_scan.timeout_seconds must be an integer from {SECURITY_SCAN_TIMEOUT_MIN} to {SECURITY_SCAN_TIMEOUT_MAX}",
+            )
+        )
+    if len(findings) > before or not required:
+        return None
+    return SecurityScanSettings(endpoint, api_key_env, model, timeout)
 
 
 def _driver(data: dict, findings: list[Finding]) -> Driver:
