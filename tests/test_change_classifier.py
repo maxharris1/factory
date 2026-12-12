@@ -1,16 +1,23 @@
 import json
 from dataclasses import FrozenInstanceError, replace
+from types import SimpleNamespace
+from urllib.error import URLError
 
 import pytest
 
 from lib.change_classifier import (
     Classification,
+    Classified,
+    ClassifierConfig,
     ClassifierInput,
+    Failed,
     Rejected,
     RejectReason,
     build_messages,
+    classify,
     parse_classification,
 )
+from lib.poll.errors import PollSourceError
 
 _STANDARD = {
     "risk_level": "low",
@@ -227,3 +234,128 @@ def test_parse_rejects(raw: str, reason: RejectReason) -> None:
 def test_parse_requires_boolean_for_scope_check() -> None:
     assert parse_classification(_reply(), scope_check=True) == Rejected("scope-mismatch")
     assert parse_classification(_reply(ok_scope_preserved=1), scope_check=True) == Rejected("wrong-type")
+
+
+_URL = "https://classifier.example.test/v1/chat/completions"
+_KEY = "sk-classifier-secret-1234567890"
+_CONFIG = ClassifierConfig(endpoint=_URL, api_key=_KEY, model="classifier-model", timeout_seconds=7)
+
+
+def _envelope(content: object) -> str:
+    return json.dumps({"choices": [{"message": {"content": content}}]})
+
+
+def _transport(status: object = 200, body: object = None, raises: Exception | None = None):
+    calls = []
+
+    def send(url, headers, data, timeout):
+        calls.append((url, headers, data, timeout))
+        if raises is not None:
+            raise raises
+        return SimpleNamespace(status=status, body=_envelope(_reply()) if body is None else body)
+
+    send.calls = calls
+    return send
+
+
+def test_classify_posts_chat_completions_and_returns_classified() -> None:
+    send = _transport()
+
+    result = classify(replace(_CONFIG, api_key=f"  {_KEY} "), _CHANGE, send)
+
+    assert result == Classified(parse_classification(_reply()))
+    [(url, headers, data, timeout)] = send.calls
+    assert url == _URL
+    assert headers == {"Authorization": f"Bearer {_KEY}", "Content-Type": "application/json"}
+    payload = json.loads(data.decode("utf-8"))
+    assert payload["model"] == "classifier-model"
+    assert payload["temperature"] == 0
+    assert payload["max_tokens"] > 0
+    assert payload["messages"] == [dict(message) for message in build_messages(_CHANGE)]
+    assert timeout == 7.0 and type(timeout) is float
+
+
+def test_classify_scope_check_follows_prior_ok() -> None:
+    followup = replace(_CHANGE, prior_ok_comment="/ok ship the reports", followup_diff="+more")
+    scoped = _transport(body=_envelope(_reply(ok_scope_preserved=True)))
+
+    assert classify(_CONFIG, followup, scoped) == Classified(
+        parse_classification(_reply(ok_scope_preserved=True), scope_check=True)
+    )
+    assert classify(_CONFIG, _CHANGE, scoped) == Rejected("scope-mismatch")
+    assert classify(_CONFIG, followup, _transport()) == Rejected("scope-mismatch")
+
+
+def test_classify_propagates_rejected() -> None:
+    assert classify(_CONFIG, _CHANGE, _transport(body=_envelope("not json"))) == Rejected("not-json")
+    assert classify(_CONFIG, _CHANGE, _transport(body=_envelope(_reply(risk_level="medium")))) == Rejected(
+        "bad-enum"
+    )
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), URLError(TimeoutError())])
+def test_classify_timeout(error: Exception) -> None:
+    assert classify(_CONFIG, _CHANGE, _transport(raises=error)) == Failed("timeout")
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (OSError(f"{_URL} {_KEY}"), "OSError"),
+        (URLError(f"{_URL} {_KEY}"), "URLError"),
+        (PollSourceError("Linear request failed: ConnectionResetError"), "ConnectionResetError"),
+        (PollSourceError(f"Linear request failed: {_URL}"), "transport"),
+        (type(_KEY.replace("-", "_"), (Exception,), {})(_KEY), "transport"),
+    ],
+)
+def test_classify_transport_failure_hides_key_and_url(error: Exception, reason: str) -> None:
+    result = classify(replace(_CONFIG, api_key=_KEY.replace("-", "_")), _CHANGE, _transport(raises=error))
+
+    assert result == Failed(reason)
+    assert _KEY.replace("-", "_") not in repr(result) and _URL not in repr(result)
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "reason"),
+    [
+        (500, f"{_URL} {_KEY}", "http-500"),
+        (401, None, "http-401"),
+        (True, None, "bad-response"),
+        (600, None, "bad-response"),
+        ("200", None, "bad-response"),
+        (200, b"{}", "bad-response"),
+        (200, "not json", "bad-response"),
+        (200, "[]", "bad-response"),
+        (200, json.dumps({"choices": []}), "bad-response"),
+        (200, json.dumps({"choices": [{"message": {}}]}), "bad-response"),
+        (200, _envelope(None), "bad-response"),
+        (200, "[" * 100_000, "bad-response"),
+    ],
+)
+def test_classify_http_error_and_bad_envelope(status: object, body: object, reason: str) -> None:
+    assert classify(_CONFIG, _CHANGE, _transport(status=status, body=body)) == Failed(reason)
+
+
+@pytest.mark.parametrize(
+    ("config", "reason"),
+    [
+        (replace(_CONFIG, endpoint=" "), "disabled"),
+        (replace(_CONFIG, api_key=""), "disabled"),
+        (replace(_CONFIG, api_key=" \t"), "disabled"),
+        (replace(_CONFIG, api_key=f"{_KEY}\r"), "bad-api-key"),
+        (replace(_CONFIG, api_key=f"{_KEY}\nX-Evil: 1"), "bad-api-key"),
+        (replace(_CONFIG, api_key=f"{_KEY}\x00"), "bad-api-key"),
+    ],
+)
+def test_classify_disabled_and_bad_key(config: ClassifierConfig, reason: str) -> None:
+    send = _transport()
+
+    assert classify(config, _CHANGE, send) == Failed(reason)
+    assert send.calls == []
+
+
+def test_config_repr_hides_api_key_and_endpoint() -> None:
+    assert _KEY not in repr(_CONFIG) and _URL not in repr(_CONFIG)
+    assert "classifier-model" in repr(_CONFIG)
+    with pytest.raises(FrozenInstanceError):
+        _CONFIG.api_key = "other"
