@@ -1,17 +1,19 @@
 import json
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from lib import change_classifier
+from lib import change_classifier, security_scan, wait_brief
 from lib.change_classifier import ClassifierConfig, ClassifierInput, build_messages, classify, classify_messages
 from lib.dispatch.schema import StateSchema
+from lib.orch_yml import ChangeClassifierSettings, load_orch_yml
 from lib.queue import SQLiteJobQueue
+from tests.test_security_scan_drain import _holder, _release, scripted
 
 _CHANGE = ClassifierInput(
     repo="Org/repo",
@@ -153,3 +155,110 @@ def test_classify_messages_sends_stored_messages(db: sqlite3.Connection, change:
 
     assert posted[0]["messages"] == [dict(m) for m in build_messages(change)]
     assert result == classify(config, change, send)
+
+
+SETTINGS = ChangeClassifierSettings("https://classifier.test/v1", "CLASSIFIER_KEY", "m", 30)
+ENV = {"CLASSIFIER_KEY": "k"}
+NOW = 1_000_000_000.0
+
+
+def _off_config(tmp_path: Path) -> ChangeClassifierSettings | None:
+    example = Path(__file__).resolve().parents[1] / "config/orch.example.yml"
+    path = tmp_path / "orch.yml"
+    path.write_text(example.read_text() + "\nchange_classifier: {mode: off}\n")
+    config, _findings = load_orch_yml(path, allow_placeholders=True)
+    assert config is not None
+    return config.change_classifier
+
+
+@pytest.mark.parametrize(
+    ("settings", "environ"),
+    [
+        pytest.param(None, ENV, id="absent"),
+        pytest.param("off", ENV, id="mode-off"),
+        pytest.param(SETTINGS, {}, id="env-unset"),
+        pytest.param(SETTINGS, {"CLASSIFIER_KEY": ""}, id="env-empty"),
+        pytest.param(SETTINGS, {"CLASSIFIER_KEY": "  "}, id="env-blank"),
+    ],
+)
+def test_disabled_drain_opens_nothing(tmp_path: Path, settings, environ) -> None:
+    if settings == "off":
+        settings = _off_config(tmp_path)
+    missing = tmp_path / "absent"
+    send = scripted()
+
+    summary = change_classifier.drain(missing / "orch.db", settings, environ, transport=send, clock=lambda: NOW)
+
+    assert summary == change_classifier.DrainSummary()
+    assert not missing.exists()
+    assert send.calls == []
+
+
+def _drain(path: Path, send) -> change_classifier.DrainSummary:
+    return change_classifier.drain(path, SETTINGS, ENV, transport=send, clock=lambda: NOW)
+
+
+@contextmanager
+def _held(path: Path, suffix: str) -> Iterator[None]:
+    holder = _holder(Path(f"{path.resolve()}{suffix}"))
+    try:
+        yield
+    finally:
+        _release(holder)
+
+
+def _rows(db: sqlite3.Connection) -> list[sqlite3.Row]:
+    return db.execute("SELECT * FROM change_classifications ORDER BY repo, ticket_id, head").fetchall()
+
+
+def test_drain_busy_while_lock_held(db: sqlite3.Connection, tmp_path: Path) -> None:
+    path = tmp_path / "orch.db"
+    change_classifier.enqueue(db, _CHANGE, (), NOW)
+    db.commit()
+    before = _rows(db)
+    send = scripted()
+
+    with _held(path, ".change-classifier.lock"):
+        assert _drain(path, send) == change_classifier.DrainSummary(busy=True)
+        assert _rows(db) == before
+        assert send.calls == []
+
+    with _held(path, wait_brief.DRAIN_LOCK_SUFFIX), _held(path, security_scan.DRAIN_LOCK_SUFFIX):
+        assert _drain(path, send) == change_classifier.DrainSummary()
+        assert _rows(db) == before
+        assert send.calls == []
+
+
+def test_drain_never_creates_db(tmp_path: Path) -> None:
+    path = tmp_path / "orch.db"
+    send = scripted()
+    with _held(path, ".change-classifier.lock"):
+        assert _drain(path, send) == change_classifier.DrainSummary(busy=True)
+    with pytest.raises(sqlite3.OperationalError):
+        _drain(path, send)
+    assert not path.exists()
+    assert send.calls == []
+
+
+def test_drain_without_table_creates_nothing(tmp_path: Path) -> None:
+    path = tmp_path / "orch.db"
+    send = scripted()
+    with closing(sqlite3.connect(path)) as connection:
+        assert _drain(path, send) == change_classifier.DrainSummary()
+        assert connection.execute("SELECT * FROM sqlite_master").fetchall() == []
+    assert send.calls == []
+
+
+def test_drain_leaves_pending_rows(db: sqlite3.Connection, tmp_path: Path) -> None:
+    for head in ("abc", "def", "claimed"):
+        assert change_classifier.enqueue(db, replace(_CHANGE, head=head), (), NOW)
+    db.execute("UPDATE change_classifications SET attempts = 1 WHERE head = 'claimed'")
+    db.commit()
+    before = _rows(db)
+    dump = list(db.iterdump())
+    send = scripted()
+
+    assert _drain(tmp_path / "orch.db", send) == change_classifier.DrainSummary()
+    assert _rows(db) == before
+    assert list(db.iterdump()) == dump
+    assert send.calls == []

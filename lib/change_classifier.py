@@ -11,22 +11,42 @@ exactly the fields of `Classification`.
 pending classification per repository, ticket and head in the caller's
 transaction, storing only the redacted, capped messages and whether the reply
 must carry a scope check.
+
+`drain` opens no files unless it has settings and a nonblank API key. It
+returns `DrainSummary(busy=True)` if another drain holds
+`<db>.change-classifier.lock`. It never creates `orch.db` or the ledger
+and leaves pending rows unchanged.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import math
 import sqlite3
+import time
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
-from typing import Literal, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Literal, TypeVar, cast, get_args
 from urllib.error import URLError
 
 from lib.redact import redact
-from lib.wait_brief import BIDI_CONTROLS, FAILURE_NAME, FENCED_JSON, POLL_SOURCE_FAILURE, ResponseLike, Transport
+from lib.wait_brief import (
+    BIDI_CONTROLS,
+    FAILURE_NAME,
+    FENCED_JSON,
+    POLL_SOURCE_FAILURE,
+    ResponseLike,
+    Transport,
+    drain_lock,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from lib.orch_yml import ChangeClassifierSettings
 
 RiskLevel = Literal["low", "high"]
 Confidence = Literal["low", "medium", "high"]
@@ -61,6 +81,7 @@ MAX_COMPLETION_TOKENS = 1000
 LedgerStatus = Literal["pending", "ready", "rejected", "failed"]
 LEDGER_STATUSES: frozenset[LedgerStatus] = frozenset(get_args(LedgerStatus))
 CHANGE_CLASSIFICATIONS_TABLE = "change_classifications"
+DRAIN_LOCK_SUFFIX = ".change-classifier.lock"
 
 
 @dataclass(frozen=True)
@@ -404,3 +425,39 @@ def enqueue(
         (inp.repo, inp.ticket_id, inp.head, json.dumps(stored), json.dumps(list(policy_sources)), now, now),
     )
     return cursor.rowcount == 1
+
+
+@dataclass(frozen=True)
+class DrainSummary:
+    busy: bool = False
+
+
+def enabled(settings: ChangeClassifierSettings | None, environ: Mapping[str, str]) -> bool:
+    if settings is None:
+        return False
+    value = environ.get(settings.api_key_env)
+    return isinstance(value, str) and bool(value.strip())
+
+
+def drain(
+    db_path: Path,
+    settings: ChangeClassifierSettings | None,
+    environ: Mapping[str, str],
+    *,
+    transport: Transport | None = None,
+    clock: Callable[[], float] = time.time,
+) -> DrainSummary:
+    if not enabled(settings, environ):
+        return DrainSummary()
+    with drain_lock(db_path, DRAIN_LOCK_SUFFIX) as taken:
+        if not taken:
+            return DrainSummary(busy=True)
+        uri = db_path.resolve().as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30)
+        with contextlib.closing(connection):
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (CHANGE_CLASSIFICATIONS_TABLE,)
+            ).fetchone()
+            if exists is None:
+                return DrainSummary()
+    return DrainSummary()
