@@ -32,6 +32,7 @@ from lib.dispatch.helpers import (
     _fallback_deprioritized,
     _family_errors,
     _is_planner_only_picks,
+    _live_pick,
     _matching_head,
     _normalize_trusted_logins,
     _plan_pick,
@@ -69,6 +70,7 @@ from lib.role_router import (
     RoutingError,
     build_role_for_ticket_type,
     family_for,
+    routed_pool,
     slot_pool,
 )
 from lib.ticket_type import ticket_type_of
@@ -656,11 +658,9 @@ class DispatcherBase:
             facts = guards(builder)
             builder_guarded = facts.refused or facts.signed_out or facts.usage_held
 
+        brief = ticket.brief_comment
+        build_role = build_role_for_ticket_type(None if brief is None else ticket_type_of(brief.body))
         if (builder_unavailable or builder_guarded) and central is not None and not named_builder:
-            brief = ticket.brief_comment
-            build_role = build_role_for_ticket_type(
-                None if brief is None else ticket_type_of(brief.body)
-            )
             build_pool, build_source = slot_pool(build_role, routing=central, factory=base)
             if build_source == "routing.yml":
                 zero_build = _zero_shares(live, "build")
@@ -752,6 +752,13 @@ class DispatcherBase:
                             if picks is None
                             else replace(picks, builder=fresh_builder, planner=planner)
                         )
+
+        if picks is not None and central is not None:
+            if not named_builder and built_by is actual_built_by:
+                built_by = _live_pick(built_by, *routed_pool(build_role, routing=central, factory=base))
+            if not named_reviewer:
+                reviewer_pick = _live_pick(picks.reviewer, *routed_pool("review", routing=central, factory=base))
+                picks = replace(picks, reviewer=reviewer_pick)
 
         reviewer_model = (
             picks.reviewer.model

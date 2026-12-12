@@ -212,12 +212,12 @@ def test_an_unknown_job_id_falls_back_to_the_default(tmp_path: Path, tail: str) 
 
 
 QA_RUN = {"run": ["0123456789abcdef", "fedcba9876543210"], "runner": "claude-cloud", "arm": "primary",
-          "state": "reported", "scope": "full", "result": "PASS", "lanes": 2, "passed": 2, "total": 2,
-          "evidence": "none", "evidence_label": "no evidence", "elapsed_seconds": 41}
+          "state": "reported", "scope": "full", "result": "PASS", "lanes": 1, "lane_nos": [1, 2],
+          "passed": 2, "total": 2, "evidence": "none", "evidence_label": "no evidence", "elapsed_seconds": 41}
 
 
 @needs_node
-@pytest.mark.parametrize(("tail", "lane"), [("", False), ("&lane=2", True), ("&lane=3", False)])
+@pytest.mark.parametrize(("tail", "lane"), [("", False), ("&lane=2", True), ("&lane=3", False), ("&lane=0", False)])
 def test_a_qa_run_and_lane_select_by_address(tmp_path: Path, tail: str, lane: bool) -> None:
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     (strip,), _ = _pick(tmp_path, snapshot, HASH + "&qa=0123456789abcdeffedcba9876543210" + tail, [LOOK], [QA_RUN])
