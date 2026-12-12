@@ -1,8 +1,21 @@
+import json
 import subprocess
+from collections.abc import Sequence
+from typing import get_args
 
 import pytest
 
-from lib.security_scan import SURFACES, sensitive_surfaces
+from lib.security_scan import (
+    MAX_FINDINGS,
+    SURFACES,
+    Category,
+    Finding,
+    Rejected,
+    ScanResult,
+    Severity,
+    parse_findings,
+    sensitive_surfaces,
+)
 
 
 def _diff(path: str, *lines: str) -> str:
@@ -175,3 +188,105 @@ def test_sensitive_surfaces_test_only_paths_are_benign(path):
 def test_sensitive_surfaces_path_open_in_git_diff(tmp_path, call):
     diff = _git_diff(tmp_path, {"lib/report.py": f"from pathlib import Path\nwith {call} as stream: pass"})
     assert sensitive_surfaces(["lib/report.py"], diff) == ("file-io",)
+
+
+def _finding(**overrides: object) -> dict[str, object]:
+    return {
+        "severity": "high",
+        "category": "injection",
+        "file": "lib/db.py",
+        "summary": "SQL built from request input.",
+        "evidence": 'conn.execute(f"SELECT * FROM t WHERE id={uid}")',
+        **overrides,
+    }
+
+
+def _payload(status: str = "findings", findings: Sequence[object] | None = None, **extra: object) -> str:
+    return json.dumps({"status": status, "findings": [_finding()] if findings is None else list(findings), **extra})
+
+
+def test_parse_findings_accepts_clean() -> None:
+    assert parse_findings('{"status": "clean", "findings": []}') == ScanResult(status="clean", findings=())
+
+
+def test_parse_findings_accepts_findings_plain_and_fenced() -> None:
+    expected = ScanResult(
+        status="findings",
+        findings=(
+            Finding(
+                severity="high",
+                category="injection",
+                file="lib/db.py",
+                summary="SQL built from request input.",
+                evidence='conn.execute(f"SELECT * FROM t WHERE id={uid}")',
+            ),
+        ),
+    )
+    assert parse_findings(_payload()) == expected
+    assert parse_findings(f"```json\n{_payload()}\n```") == expected
+    assert parse_findings(f"  ```\n{_payload()}\n```\n") == expected
+
+
+@pytest.mark.parametrize("severity", get_args(Severity))
+@pytest.mark.parametrize("category", get_args(Category))
+def test_parse_findings_keeps_enum_literals(severity: str, category: str) -> None:
+    result = parse_findings(_payload(findings=[_finding(severity=severity, category=category)]))
+    assert isinstance(result, ScanResult)
+    assert (result.findings[0].severity, result.findings[0].category) == (severity, category)
+
+
+def test_parse_findings_redacts_accepted_strings() -> None:
+    token = "ghp_" + "a" * 36
+    url = "https://scan.internal.example/v1"
+    result = parse_findings(
+        _payload(findings=[_finding(file=f"lib/{token}.py", summary=f"posts to {url}", evidence=f"key = '{token}'")])
+    )
+    assert isinstance(result, ScanResult)
+    finding = result.findings[0]
+    assert token not in finding.file + finding.evidence
+    assert url not in finding.summary
+    assert "[redacted" in finding.evidence
+
+
+@pytest.mark.parametrize(
+    ("raw", "reason"),
+    [
+        ("not json", "not-json"),
+        ('{"status": "clean", "findings": [], "x": NaN}', "not-json"),
+        ("[]", "not-json"),
+        ("", "not-json"),
+        ('{"status": "clean", "status": "clean", "findings": []}', "duplicate-key"),
+        (_payload(extra="x"), "unknown-key"),
+        (_payload(findings=[_finding(cwe="CWE-89")]), "unknown-key"),
+        ('{"status": "clean"}', "missing-key"),
+        (_payload(findings=[{k: v for k, v in _finding().items() if k != "evidence"}]), "missing-key"),
+        (_payload(status="dirty"), "bad-enum"),
+        (_payload(findings=[_finding(severity="urgent")]), "bad-enum"),
+        (_payload(findings=[_finding(category="xss")]), "bad-enum"),
+        (_payload(findings=[_finding(severity="High")]), "bad-enum"),
+        ('{"status": "findings", "findings": {}}', "wrong-type"),
+        (_payload(findings=["nope"]), "wrong-type"),
+        (_payload(findings=[_finding(summary=3)]), "wrong-type"),
+        (_payload(findings=[_finding(severity=1)]), "wrong-type"),
+        ('{"status": null, "findings": []}', "wrong-type"),
+        (_payload(findings=[_finding(summary="bell\x07")]), "control"),
+        (_payload(findings=[_finding(evidence="a‮b")]), "control"),
+        (_payload(findings=[_finding(file="lib/⁦x.py")]), "control"),
+        (_payload(findings=[_finding(summary="   ")]), "empty"),
+        (_payload(findings=[_finding(evidence="")]), "empty"),
+        (_payload(findings=[_finding(file="a" * 301)]), "oversize"),
+        (_payload(findings=[_finding(summary="s" * 301)]), "oversize"),
+        (_payload(findings=[_finding(evidence="e" * 1001)]), "oversize"),
+        (_payload(findings=[_finding()] * (MAX_FINDINGS + 1)), "finding-count"),
+        (_payload(status="clean"), "status-mismatch"),
+        (_payload(status="findings", findings=[]), "status-mismatch"),
+    ],
+)
+def test_parse_findings_rejects(raw: str, reason: str) -> None:
+    assert parse_findings(raw) == Rejected(reason)
+
+
+def test_parse_findings_accepts_max_findings() -> None:
+    result = parse_findings(_payload(findings=[_finding()] * MAX_FINDINGS))
+    assert isinstance(result, ScanResult)
+    assert len(result.findings) == MAX_FINDINGS

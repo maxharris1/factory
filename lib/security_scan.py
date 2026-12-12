@@ -8,13 +8,29 @@ A `diff --git` line starts a new file, so a hunk under a header that does not pa
 is not charged to the previous file. Docs, style sheets and tests are
 benign: neither their paths nor their hunks are scanned, so a docs-, style- or
 test-only change has no surfaces.
+
+`parse_findings` accepts one JSON object, optionally inside one backtick code
+fence, whose keys are exactly the fields of `ScanResult` and `Finding`. Every
+accepted string passes through `lib.redact.redact`. Text fields must be strings
+free of Unicode `Cc` and bidi control characters, and after redaction hold
+non-whitespace text within their `*_CAP` length. `status`, `severity` and `category`
+must be one of their literals both before and after redaction. A result has at
+most `MAX_FINDINGS` findings, none when `clean` and at least one when `findings`.
+Anything else is `Rejected(reason)`.
 """
 
 from __future__ import annotations
 
+import json
+import math
 import re
+import unicodedata
 from collections.abc import Iterable
-from typing import Literal, get_args
+from dataclasses import dataclass, fields
+from typing import Literal, TypeVar, cast, get_args
+
+from lib.redact import redact
+from lib.wait_brief import BIDI_CONTROLS, FENCED_JSON
 
 Surface = Literal["auth", "sql-rls", "subprocess-ssh", "http-webhook", "file-io", "secrets-env", "ci-workflow"]
 SURFACES: tuple[Surface, ...] = get_args(Surface)
@@ -144,3 +160,157 @@ def sensitive_surfaces(changed_files: Iterable[str], diff_text: str | None = Non
         elif line_rule is not None and any(line_rule.search(text) for text in lines):
             found.add(surface)
     return tuple(s for s in SURFACES if s in found)
+
+
+Status = Literal["clean", "findings"]
+Severity = Literal["critical", "high", "medium", "low"]
+Category = Literal["injection", "authz", "ssrf", "path-traversal", "secret-leak", "privilege-escalation", "other"]
+RejectReason = Literal[
+    "not-json",
+    "duplicate-key",
+    "unknown-key",
+    "missing-key",
+    "wrong-type",
+    "bad-enum",
+    "control",
+    "empty",
+    "oversize",
+    "finding-count",
+    "status-mismatch",
+]
+STATUSES: frozenset[Status] = frozenset(get_args(Status))
+SEVERITIES: frozenset[Severity] = frozenset(get_args(Severity))
+CATEGORIES: frozenset[Category] = frozenset(get_args(Category))
+MAX_FINDINGS = 20
+T = TypeVar("T", bound=str)
+
+
+FILE_CAP = 300
+SUMMARY_CAP = 300
+EVIDENCE_CAP = 1000
+
+
+@dataclass(frozen=True)
+class Finding:
+    severity: Severity
+    category: Category
+    file: str
+    summary: str
+    evidence: str
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    status: Status
+    findings: tuple[Finding, ...]
+
+
+@dataclass(frozen=True)
+class Rejected:
+    reason: RejectReason
+
+
+class _Reject(Exception):
+    def __init__(self, reason: RejectReason) -> None:
+        super().__init__(reason)
+        self.reason: RejectReason = reason
+
+
+def parse_findings(raw_text: str) -> ScanResult | Rejected:
+    try:
+        return _result(_load(raw_text))
+    except _Reject as error:
+        return Rejected(error.reason)
+
+
+def _load(text: str) -> dict[str, object]:
+    stripped = text.strip()
+    fenced = FENCED_JSON.fullmatch(stripped)
+    try:
+        raw = json.loads(
+            fenced.group(1) if fenced else stripped,
+            object_pairs_hook=_unique,
+            parse_constant=_not_json,
+            parse_float=_finite,
+        )
+    except (ValueError, RecursionError) as error:
+        raise _Reject("not-json") from error
+    if not isinstance(raw, dict):
+        raise _Reject("not-json")
+    return raw
+
+
+def _not_json(literal: str) -> object:
+    raise _Reject("not-json")
+
+
+def _finite(literal: str) -> float:
+    number = float(literal)
+    if not math.isfinite(number):
+        raise _Reject("not-json")
+    return number
+
+
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    raw = dict(pairs)
+    if len(raw) != len(pairs):
+        raise _Reject("duplicate-key")
+    return raw
+
+
+def _keys(raw: object, shape: type) -> dict[str, object]:
+    if not isinstance(raw, dict):
+        raise _Reject("wrong-type")
+    names = {field.name for field in fields(shape)}
+    if raw.keys() - names:
+        raise _Reject("unknown-key")
+    if names - raw.keys():
+        raise _Reject("missing-key")
+    return raw
+
+
+def _result(raw: dict[str, object]) -> ScanResult:
+    top = _keys(raw, ScanResult)
+    status = _literal(top["status"], STATUSES)
+    findings = top["findings"]
+    if not isinstance(findings, list):
+        raise _Reject("wrong-type")
+    if len(findings) > MAX_FINDINGS:
+        raise _Reject("finding-count")
+    parsed = tuple(_finding(finding) for finding in findings)
+    if (status == "findings") != bool(parsed):
+        raise _Reject("status-mismatch")
+    return ScanResult(status=status, findings=parsed)
+
+
+def _finding(raw: object) -> Finding:
+    entry = _keys(raw, Finding)
+    return Finding(
+        severity=_literal(entry["severity"], SEVERITIES),
+        category=_literal(entry["category"], CATEGORIES),
+        file=_text(entry["file"], FILE_CAP),
+        summary=_text(entry["summary"], SUMMARY_CAP),
+        evidence=_text(entry["evidence"], EVIDENCE_CAP),
+    )
+
+
+def _literal(value: object, allowed: frozenset[T]) -> T:
+    if not isinstance(value, str):
+        raise _Reject("wrong-type")
+    redacted = redact(value)
+    if value not in allowed or redacted not in allowed:
+        raise _Reject("bad-enum")
+    return cast(T, redacted)
+
+
+def _text(value: object, cap: int) -> str:
+    if not isinstance(value, str):
+        raise _Reject("wrong-type")
+    if any(unicodedata.category(ch) == "Cc" or ch in BIDI_CONTROLS for ch in value):
+        raise _Reject("control")
+    text = redact(value)
+    if not text.strip():
+        raise _Reject("empty")
+    if len(text) > cap:
+        raise _Reject("oversize")
+    return text
