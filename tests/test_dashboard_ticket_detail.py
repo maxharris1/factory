@@ -748,7 +748,7 @@ def test_replay_opens_the_drawer_on_the_finished_job_s_stream(tmp_path: Path, pa
                         ["end", -1], ["snap", "ended"], ["key", "Escape"], ["snap", "closed"]],
                        page=page, root=root, hash_=hash_)
     assert snap["open"]["hidden"] is False and f"job {DRAWER_JOB[:8]}" in snap["open"]["head"]
-    assert snap["streams"] == [("open", stream), ("close", stream)]
+    assert snap["streams"] == [("open", stream), ("open", stream), ("close", stream)], "the run view keeps its own"
     assert snap["ended"]["badge"] == "REPLAY"
     assert [(r["seq"], r["cls"], r["actor"], r["op"], r["status"], r["said"]) for r in snap["ended"]["transcript"]] == [
         (1, "sd-frame sd-steer-event", "maxharris1", "nudge", "delivered", "Run the tests again.")]

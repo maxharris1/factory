@@ -10,6 +10,7 @@ import pytest
 
 from lib.dashboard import render_pages, render_static_assets, tickets_json
 from tests.dashboard_test_support import needs_node, run_harness
+from tests.test_dashboard_floor import EVENT_SOURCE
 from tests.test_dashboard_story import (
     LIVE_ROW,
     RUNNING,
@@ -26,7 +27,7 @@ DETACH_HARNESS = _patched(STORY_HARNESS, [
     ("    this.children = kids; kids.forEach(c => { c.parentNode = this; }); this._text = ''; }",
      "    this.children = kids; kids.forEach(c => { c.parentNode = this; }); this._text = ''; settle(); }"),
     ("const steps = [];",
-     "const steps = [];\n"
+     "const steps = [];\n" + EVENT_SOURCE + "\n"
      "let marked = null, detaches = 0, blurs = 0, ready = false;\n"
      "function settle() {\n"
      "  if (!ready) return;\n"
@@ -101,9 +102,6 @@ def _with_commands(snapshot: dict, commands: int) -> dict:
     return {"running": running}
 
 
-RUN_SLOTS = ("run-head", "run-thread", "run-composer", "run-rail")
-
-
 def _with_state(snapshot: dict, state: str) -> dict:
     running = copy.deepcopy(snapshot["running"])
     row = next(r for r in running if r["ticket_id"] == "40")
@@ -125,7 +123,9 @@ def test_the_job_view_is_the_run_view_and_its_host_is_the_same_node_across_five_
     assert all(look["same"] for look in looks), "every poll keeps the one #tk-view node"
     assert looks[-1]["detaches"] == 0, "no poll took #tk-view out of the page"
     assert all(v["root"] == ["rv"] and v["same"] for v in views), "the run view mounts once and is never rebuilt"
-    assert all(v["slots"] == dict.fromkeys(RUN_SLOTS, 0) for v in views), "head, thread, composer and rail are empty"
+    streamed = {"run-head": 1, "run-thread": 2, "run-composer": 0, "run-rail": 2}
+    assert all(v["slots"] == streamed for v in views), "badge, rows and drop line, empty composer, plan and agents"
+    assert [s["stream"] for s in out["steps"] if "stream" in s] == ["open"], "five polls open one stream"
     assert all(v["rail_in"] == "rv-side" for v in views)
     assert all("Live run" not in look["text"] and "commands" not in look["text"] for look in looks)
     assert [v["strip"] for v in views] == ["scan", "scan", "decay", "static", "scan", "decay"], "the strip follows the job state"
