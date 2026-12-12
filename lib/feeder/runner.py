@@ -444,6 +444,17 @@ def resolve_verify_dir(github: GitHubIntake, repo: str, verify: str, sha: str) -
     return best.removesuffix("/SKILL.md")
 
 
+def _dispatcher_merged(connection: sqlite3.Connection, repo: str, pr_number: str) -> bool:
+    """The dispatcher's merge already queued the source, or predates merged_sources and must not."""
+    if not _has_table(connection, "ticket_state"):
+        return False
+    row = connection.execute(
+        "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'merged'",
+        (repo.lower(), pr_number),
+    ).fetchone()
+    return row is not None
+
+
 class Feeder:
     def __init__(
         self,
@@ -2523,7 +2534,8 @@ class Feeder:
                 f"WHERE repo = ? AND issue = ? AND state NOT IN ({_FINAL_SQL})",
                 write,
             )
-            merged_sources.record(connection, repo, str(number), f"#{issue}", self.queue.now())
+            if not _dispatcher_merged(connection, repo, str(number)):
+                merged_sources.record(connection, repo, str(number), f"#{issue}", self.queue.now())
 
         bookkeeping_write(self.queue.connect, work, site="_close_merged_feed", ledger=self.ledger)
 

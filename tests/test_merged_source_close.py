@@ -5,6 +5,8 @@ import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from lib import merged_sources
 from lib.dispatcher import Comment, TicketRef, TrackedTicket
 from lib.followups import split_comment
@@ -331,6 +333,41 @@ def test_an_interrupted_feed_whose_pr_merges_closes_its_source(tmp_path: Path) -
     poll(feeder, clock)
 
     assert issue(github)["state"] == "closed"
+
+
+def merged_before_the_upgrade(queue) -> None:
+    """The dispatcher recorded PR's merge before merged_sources existed."""
+    with queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state, gate_count, stuck) "
+            "VALUES (?, ?, 'merged', 0, 0)",
+            (REPO, str(PR)),
+        )
+        connection.execute(f"DROP TABLE IF EXISTS {merged_sources.TABLE}")
+
+
+@pytest.mark.parametrize("listed", [False, True], ids=["left-intake", "still-in-intake"])
+def test_an_interrupted_feed_merged_before_the_upgrade_retires_without_closing_its_source(
+    tmp_path: Path, listed: bool
+) -> None:
+    feeder, queue, github, clock = board(tmp_path, dev=True)
+    dispatcher_for(tmp_path, queue, feeder=feeder)
+    github.issues[REPO] = [intake_issue(ISSUE)]
+    github.fail["labels"] = 1
+    poll(feeder, clock)
+    assert rows(queue.path)[str(ISSUE)]["pr_number"] == str(PR)
+    github.pulls[(REPO, PR)]["merged"] = True
+    merged_before_the_upgrade(queue)
+    if not listed:
+        github.issues[REPO] = []
+
+    for _ in range(3):
+        poll(feeder, clock)
+
+    assert rows(queue.path)[str(ISSUE)]["state"] == "closed"
+    assert unsettled(queue) == []
+    assert writes(github) == []
+    assert issue(github)["state"] == "open"
 
 
 def test_the_table_holds_only_numeric_same_repo_sources(tmp_path: Path) -> None:
