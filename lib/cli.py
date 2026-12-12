@@ -67,6 +67,7 @@ from lib.commands.wait import (
 )
 from lib.commands.ops import (
     _accounts,
+    _classify,
     _eval_corpus,
     _eval_report,
     _linear_webhook,
@@ -136,6 +137,7 @@ commands:
   maint-weekly     record one Sunday WSL VHDX shrink run (deploy/wsl-weekly)
   wait-brief       drain pending wait briefs: ask the configured model for each
   security-scan    drain pending security scans or export their predictions
+  classify         drain pending change classifications or compare them with path holds currently recorded
 
 check-config [--orch PATH] [--machines PATH] [--factory [owner/name=]PATH ...]
              [--allow-placeholders] [--digest]
@@ -366,6 +368,26 @@ security-scan predictions --db PATH --out PATH
   eval-corpus score --predictions reads. Never creates PATH; a database
   with no security_scans table writes an empty file. Prints predictions=N.
   Exit 1 when PATH is missing or unreadable or --out is PATH; 2 usage.
+
+classify drain [--db PATH] [--orch PATH]
+  Classify each pending change in PATH (default $ORCH_DB) once using the
+  change_classifier section of --orch (default orch.yml). Writes only to
+  change_classifications and never creates the database. Prints outcome
+  counts or busy if another drain holds the lock. If the section is missing,
+  its mode is off or its api_key_env variable is unset or blank, prints
+  classify disabled before resolving PATH. Exits 0 when drained, busy or
+  disabled, 1 for invalid orch.yml, a missing database or a drain error,
+  and 2 for usage errors, including no --db and no $ORCH_DB when enabled.
+
+classify compare --db PATH [--json] [--predictions-out PATH]
+  Open the database read-only and compare each ticket's newest ready
+  classification with the path holds currently recorded in ship_holds.
+  Cleared holds do not count. Print both_held, classifier_only,
+  hold_paths_only, neither and decision_flags as counts or one sorted JSON
+  object with --json. Use --predictions-out to write sorted JSONL for
+  eval-corpus score --predictions. Never creates the database. Exits 0 on
+  success, 1 for a read or export error or if --predictions-out names the
+  same file as --db, and 2 for usage errors.
 
 db-spill-detail [--db PATH] [--dir PATH] [--dry-run | --vacuum]
   Move bulky job detail out of the database (#653, #1777). --dry-run opens
@@ -830,6 +852,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_wait_brief, argv[1:])
     if argv[0] == "security-scan":
         return _call(_security_scan, argv[1:])
+    if argv[0] == "classify":
+        return _call(_classify, argv[1:])
     if argv[0] == "orchestrator":
         return _call(_orchestrator, argv[1:])
     print(f"unknown command: {argv[0]}", file=sys.stderr)

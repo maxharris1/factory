@@ -1302,3 +1302,11 @@ def test_usage_documents_security_scan() -> None:
     assert "security-scan drain pending security scans or export their predictions" in text
     assert "security-scan drain [--db PATH] [--orch PATH]" in text
     assert "security-scan predictions --db PATH --out PATH" in text
+
+
+def test_usage_documents_classify() -> None:
+    text = " ".join(cli.USAGE.split())
+    assert "classify drain pending change classifications or compare them with path holds" in text
+    assert "classify drain [--db PATH] [--orch PATH]" in text
+    assert "classify compare --db PATH [--json] [--predictions-out PATH]" in text
+    assert "holds currently recorded" in text
