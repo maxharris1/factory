@@ -27,7 +27,7 @@ LANE_HASH = RUN + "&lane=1"
 LONG_URL = "https://example.org/" + "x" * 300
 
 
-def _handler(detail: dict, records: list[dict]) -> type:
+def _handler(detail: dict, records: list[dict], held: list[dict], gate: threading.Event | None) -> type:
     class Handler(QuietHandler):
         def _send(self, kind: str, body: bytes) -> None:
             self.send_response(200)
@@ -42,9 +42,16 @@ def _handler(detail: dict, records: list[dict]) -> type:
                 self._send("application/json", json.dumps({**QA_SESSION["body"], "replay": True}).encode())
             elif path == "/api/qa/runs/" + RUN_ID:
                 self._send("application/json", json.dumps(detail).encode())
+            elif path == STREAM and gate:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(_events(records))
+                self.wfile.flush()
+                gate.wait(30)
+                self.wfile.write(_events(held) + b"event: end\ndata: {}\n\n")
             elif path == STREAM:
-                lines = [f"data: {json.dumps(record)}\n\n" for record in records] + ["event: end\ndata: {}\n\n"]
-                self._send("text/event-stream", "".join(lines).encode())
+                self._send("text/event-stream", _events(records) + b"event: end\ndata: {}\n\n")
             elif path.startswith(JOB + "/browser/frames/"):
                 self._send("image/png", png(64, 36))
             else:
@@ -53,8 +60,13 @@ def _handler(detail: dict, records: list[dict]) -> type:
     return Handler
 
 
+def _events(records: list[dict]) -> bytes:
+    return "".join(f"data: {json.dumps(record)}\n\n" for record in records).encode()
+
+
 @contextlib.contextmanager
-def _lane_page(tmp_path: Path, width: int, height: int, detail: dict, records: list[dict]):
+def _lane_page(tmp_path: Path, width: int, height: int, detail: dict, records: list[dict],
+               held: list[dict] = [], gate: threading.Event | None = None):
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     tickets = json.loads(tickets_json(snapshot))
     tickets["tickets"][TICKET]["qa"] = [QA_RUN]
@@ -65,7 +77,7 @@ def _lane_page(tmp_path: Path, width: int, height: int, detail: dict, records: l
     publish_assets(root, snapshot)
     (root / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
     (root / "tickets.json").write_text(json.dumps(tickets), encoding="utf-8")
-    handler = functools.partial(_handler(detail, records), directory=str(root))
+    handler = functools.partial(_handler(detail, records, held, gate), directory=str(root))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     chrome = _Chrome(tmp_path / "profile")
@@ -84,14 +96,17 @@ def _lane_page(tmp_path: Path, width: int, height: int, detail: dict, records: l
         server.server_close()
 
 
-def _replay_records() -> list[dict]:
+def _said(first: int, count: int) -> list[dict]:
+    return [{"kind": "assistant", "seq": 100 + n, "text": f"Step {n}: pressed Next and read the counter."}
+            for n in range(first, first + count)]
+
+
+def _replay_records(url: str = LONG_URL) -> list[dict]:
     records = [{"kind": "scenario", "seq": 1, "id": "qa-1", "phase": "start"}]
     for n in range(12):
         frame = _frame(10 + n, "navigate" if n % 2 else "click")[1]
-        records.append({**frame, "url": LONG_URL} if n == 11 else frame)
-    records += [{"kind": "assistant", "seq": 100 + n, "text": f"Step {n}: pressed Next and read the counter."}
-                for n in range(30)]
-    return records
+        records.append({**frame, "url": url} if n == 11 else frame)
+    return records + _said(0, 30)
 
 
 def _checkpoint_records() -> list[dict]:
@@ -227,3 +242,79 @@ def test_lane_views_keep_the_desktop_layout_at_1280(tmp_path: Path, feed: str) -
         assert facts["open"] == [False] and facts["out"] == [True], facts
         assert facts["inline"] == 0 and facts["thead"] == [True], facts
 
+
+def _resize(chrome: _Chrome, width: int, height: int) -> None:
+    chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=width, height=height,
+                deviceScaleFactor=1, mobile=width < 600)
+
+
+DESKTOP_CHECKPOINT = "!!document.querySelector('#tk-view .qa-left .qc-shot img') && " \
+                     "!!document.querySelector('#tk-view .qa-left .qc-title') && " \
+                     "!document.querySelector('#tk-view .qc-inline')"
+PHONE_CHECKPOINT = "!!document.querySelector('tr.qa-sel .qc-inline img') && " \
+                   "!document.querySelector('#tk-view .qa-left .qc-title')"
+
+
+def test_reported_checkpoint_lane_follows_the_breakpoint(tmp_path: Path) -> None:
+    detail = {**RUNNING, "state": "reported", "lanes": [{**CLOUD, "state": "reported"}]}
+    with _lane_page(tmp_path, 390, 844, detail, _checkpoint_records()) as chrome:
+        _ready(chrome, PHONE_CHECKPOINT)
+        _resize(chrome, 1280, 900)
+        _ready(chrome, DESKTOP_CHECKPOINT)
+        _resize(chrome, 390, 844)
+        _ready(chrome, PHONE_CHECKPOINT)
+
+
+READABLE = BOX + r"""
+const area = document.querySelector('.ql-replay'), screen = box(document.querySelector('.ql-screen'));
+const seen = {words: false, plan: false}, under = box(area);
+for (let top = 0; top <= area.scrollHeight; top += 20) {
+  area.scrollTop = top;
+  for (let y = screen.bottom + 2; y < under.bottom - 2; y += 10) {
+    const hit = document.elementFromPoint(150, y);
+    if (hit && hit.closest('.ql-words p')) seen.words = true;
+    if (hit && hit.closest('.ql-plan')) seen.plan = true;
+  }
+}
+return {seen, screen, area: under, image: box(document.querySelector('.ql-stage img')),
+  range: box(document.querySelector('.ql-track input')), page: document.scrollingElement.scrollHeight}; })()
+"""
+
+
+@pytest.mark.parametrize("width,height,url", [(390, 844, LONG_URL), (375, 667, "https://example.org/21")])
+def test_replay_words_and_plan_stay_readable_under_the_frame(tmp_path: Path, width: int, height: int,
+                                                             url: str) -> None:
+    with _lane_page(tmp_path, width, height, REPLAY, _replay_records(url)) as chrome:
+        _ready(chrome, "document.querySelectorAll('.ql-shot').length === 12 && "
+                       "document.querySelectorAll('.ql-words p').length === 30")
+        seen = chrome.run(READABLE)
+    assert seen["seen"] == {"words": True, "plan": True}, seen
+    assert seen["area"]["bottom"] - seen["screen"]["bottom"] >= 0.4 * (seen["area"]["bottom"] - seen["area"]["top"]), seen
+    assert seen["page"] <= height, seen
+    for part in ("image", "range"):
+        assert seen[part]["height"] > 0 and 0 <= seen[part]["top"] and seen[part]["bottom"] <= height, (part, seen)
+
+
+@pytest.mark.parametrize("back", [0, 120])
+def test_live_replay_follows_the_end_of_the_words_at_390(tmp_path: Path, back: int) -> None:
+    gate = threading.Event()
+    records = [{"kind": "scenario", "seq": 1, "id": "qa-1", "phase": "start"},
+               {**_frame(10, "navigate")[1], "url": "https://example.org/1"}] + _said(0, 20)
+    live = {**REPLAY, "state": "running", "lanes": [{**REPLAY["lanes"][0], "state": "running"}, REPLAY["lanes"][1]]}
+    with _lane_page(tmp_path, 390, 844, live, records, _said(20, 10), gate) as chrome:
+        _ready(chrome, "document.querySelectorAll('.ql-words p').length === 20 && !!document.querySelector('.ql-stage img')")
+        state = "(() => { const area = document.querySelector('.ql-replay'), " \
+                "last = document.querySelector('.ql-words p:last-child').getBoundingClientRect(); " \
+                "return {top: area.scrollTop, gap: last.bottom - area.getBoundingClientRect().bottom, lastTop: last.top, " \
+                "screen: document.querySelector('.ql-screen').getBoundingClientRect().bottom}; })()"
+        before = chrome.run("(() => { const area = document.querySelector('.ql-replay'); "
+                            "area.scrollTop += document.querySelector('.ql-words p:last-child').getBoundingClientRect()"
+                            f".bottom - area.getBoundingClientRect().bottom - {back}; return {state}; }})()")
+        gate.set()
+        _ready(chrome, "document.querySelectorAll('.ql-words p').length === 30")
+        after = chrome.run(state)
+    assert before["top"] > 0 and abs(before["gap"] - back) < 2, before
+    if back:
+        assert after["top"] == before["top"], (before, after)
+    else:
+        assert abs(after["gap"]) < 2 and after["lastTop"] >= after["screen"], (before, after)

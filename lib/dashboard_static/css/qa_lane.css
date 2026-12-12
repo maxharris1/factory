@@ -54,8 +54,12 @@ body:has(.ql-replay) #hud{flex:1;min-height:0;display:flex;flex-direction:column
 #storyview:has(.ql-replay),.st-page:has(.ql-replay),.tk-view:has(.ql-replay),.tk-view>div:has(>.ql-replay){
 flex:1;min-height:0;display:flex;flex-direction:column}
 .tk-view:has(.ql-replay){gap:0}
-.ql-replay{flex:1;min-height:0;margin-top:12px;overflow-y:auto;align-content:start}
+.ql-replay{flex:1;min-height:0;margin-top:12px;overflow-y:auto;align-content:start;container-type:size}
 .ql-replay>.ql-browser{display:contents}
-.ql-screen{position:sticky;top:0;z-index:1;padding-bottom:4px;background:var(--panel)}
+.ql-screen{position:sticky;top:0;z-index:1;display:flex;flex-direction:column;max-height:60cqh;padding-bottom:4px;
+background:var(--panel)}
+.ql-screen>.ql-stage{flex:0 1 auto;min-height:0}
+.ql-screen>.ql-address{flex-wrap:nowrap;white-space:nowrap;overflow:hidden}
+.ql-screen>.ql-address>*{overflow:hidden;text-overflow:ellipsis}
 .ql-replay .ql-words{max-height:none;overflow:visible}
 }
