@@ -352,6 +352,8 @@ def test_classify_disabled_and_bad_key(config: ClassifierConfig, reason: str) ->
     send = _transport()
 
     assert classify(config, _CHANGE, send) == Failed(reason)
+    assert classify(config, replace(_CHANGE, followup_diff="+more"), send) == Failed(reason)
+    assert classify_messages(config, build_messages(_CHANGE), False, send) == Failed(reason)
     assert send.calls == []
 
 
@@ -362,9 +364,12 @@ def test_classify_messages_scope_check_follows_parameter() -> None:
     assert classify_messages(_CONFIG, messages, False, _transport()) == Classified(parse_classification(_reply()))
 
 
-def test_classify_builds_messages_before_config_checks() -> None:
+def test_classify_rejects_invalid_input_after_config_checks() -> None:
+    send = _transport()
+
     with pytest.raises(ValueError, match="followup_diff requires prior_ok_comment"):
-        classify(replace(_CONFIG, api_key=""), replace(_CHANGE, followup_diff="+more"), _transport())
+        classify(_CONFIG, replace(_CHANGE, followup_diff="+more"), send)
+    assert send.calls == []
 
 
 def test_config_repr_hides_api_key_and_endpoint() -> None:

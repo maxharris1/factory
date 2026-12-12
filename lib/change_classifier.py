@@ -287,7 +287,17 @@ def parse_classification(raw_text: str, *, scope_check: bool = False) -> Classif
 def classify(
     config: ClassifierConfig, inp: ClassifierInput, transport: Transport | None = None
 ) -> Classified | Rejected | Failed:
-    return classify_messages(config, build_messages(inp), inp.prior_ok_comment is not None, transport)
+    return _config_failure(config) or classify_messages(
+        config, build_messages(inp), inp.prior_ok_comment is not None, transport
+    )
+
+
+def _config_failure(config: ClassifierConfig) -> Failed | None:
+    if not config.endpoint.strip() or not config.api_key.strip():
+        return Failed("disabled")
+    if any(ch in config.api_key for ch in "\r\n\x00"):
+        return Failed("bad-api-key")
+    return None
 
 
 def classify_messages(
@@ -296,11 +306,10 @@ def classify_messages(
     scope_check: bool,
     transport: Transport | None = None,
 ) -> Classified | Rejected | Failed:
+    failure = _config_failure(config)
+    if failure:
+        return failure
     key = config.api_key.strip()
-    if not config.endpoint.strip() or not key:
-        return Failed("disabled")
-    if any(ch in config.api_key for ch in "\r\n\x00"):
-        return Failed("bad-api-key")
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     payload = {
         "model": config.model,
