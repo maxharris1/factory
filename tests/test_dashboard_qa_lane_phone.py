@@ -27,7 +27,9 @@ LANE_HASH = RUN + "&lane=1"
 LONG_URL = "https://example.org/" + "x" * 300
 
 
-def _handler(detail: dict, records: list[dict], held: list[dict], gate: threading.Event | None) -> type:
+def _handler(detail: dict | list[dict], records: list[dict], held: list[dict], gate: threading.Event | None) -> type:
+    polls = list(detail) if isinstance(detail, list) else [detail]
+
     class Handler(QuietHandler):
         def _send(self, kind: str, body: bytes) -> None:
             self.send_response(200)
@@ -41,7 +43,7 @@ def _handler(detail: dict, records: list[dict], held: list[dict], gate: threadin
             if path == "/api/session":
                 self._send("application/json", json.dumps({**QA_SESSION["body"], "replay": True}).encode())
             elif path == "/api/qa/runs/" + RUN_ID:
-                self._send("application/json", json.dumps(detail).encode())
+                self._send("application/json", json.dumps(polls.pop(0) if len(polls) > 1 else polls[0]).encode())
             elif path == STREAM and gate:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -65,7 +67,7 @@ def _events(records: list[dict]) -> bytes:
 
 
 @contextlib.contextmanager
-def _lane_page(tmp_path: Path, width: int, height: int, detail: dict, records: list[dict],
+def _lane_page(tmp_path: Path, width: int, height: int, detail: dict | list[dict], records: list[dict],
                held: list[dict] = [], gate: threading.Event | None = None):
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     tickets = json.loads(tickets_json(snapshot))
@@ -318,3 +320,76 @@ def test_live_replay_follows_the_end_of_the_words_at_390(tmp_path: Path, back: i
         assert after["top"] == before["top"], (before, after)
     else:
         assert abs(after["gap"]) < 2 and after["lastTop"] >= after["screen"], (before, after)
+
+
+FRAMES = "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))"
+LIVE = {**REPLAY, "state": "running", "lanes": [{**REPLAY["lanes"][0], "state": "running"}, REPLAY["lanes"][1]]}
+WORDS_END = "(() => { const log = document.querySelector('.ql-words'), " \
+            "last = log.querySelector('p:last-child').getBoundingClientRect(), box = log.getBoundingClientRect(); " \
+            "return {top: log.scrollTop, gap: last.bottom - box.bottom, " \
+            "inside: last.bottom > box.top && last.bottom <= box.bottom + 1}; })()"
+
+
+@pytest.mark.parametrize("back", [0, 120])
+def test_live_replay_keeps_following_across_the_breakpoint(tmp_path: Path, back: int) -> None:
+    gate = threading.Event()
+    with _lane_page(tmp_path, 390, 844, LIVE, _replay_records("https://example.org/21")[:-10],
+                    _said(20, 10), gate) as chrome:
+        _ready(chrome, "document.querySelectorAll('.ql-words p').length === 20 && "
+                       "document.querySelectorAll('.ql-shot').length === 12")
+        chrome.run("(() => { const area = document.querySelector('.ql-replay'); "
+                   "area.scrollTop += document.querySelector('.ql-words p:last-child').getBoundingClientRect()"
+                   f".bottom - area.getBoundingClientRect().bottom - {back}; return true; }})()")
+        chrome.run(FRAMES)
+        _resize(chrome, 1280, 900)
+        _ready(chrome, "getComputedStyle(document.querySelector('.ql-words')).overflowY === 'auto'")
+        chrome.run(FRAMES)
+        moved = chrome.run(WORDS_END)
+        gate.set()
+        _ready(chrome, "document.querySelectorAll('.ql-words p').length === 30")
+        after = chrome.run(WORDS_END)
+    if back:
+        assert after["top"] == moved["top"] and not after["inside"], (moved, after)
+    else:
+        assert moved["inside"] and after["inside"] and abs(after["gap"]) < 2, (moved, after)
+
+
+STRIP = "(() => { const strip = document.querySelector('.ql-shots').getBoundingClientRect(), " \
+        "shot = document.querySelector('.ql-shot[aria-current]').getBoundingClientRect(); " \
+        "return {strip: [strip.left, strip.right], shot: [shot.left, shot.right]}; })()"
+
+
+@pytest.mark.parametrize("pick", [None, 5])
+def test_selected_replay_thumbnail_stays_in_the_strip_across_the_breakpoint(tmp_path: Path, pick: int | None) -> None:
+    gate = threading.Event()
+    with _lane_page(tmp_path, 390, 844, LIVE, _replay_records("https://example.org/21")[:-10],
+                    _said(20, 10), gate) as chrome:
+        _ready(chrome, "document.querySelectorAll('.ql-shot').length === 12")
+        if pick is not None:
+            chrome.run(f"document.querySelectorAll('.ql-shot')[{pick}].click()")
+        for width, height in ((1280, 900), (390, 844), (1280, 900)):
+            _resize(chrome, width, height)
+            _ready(chrome, f"window.innerWidth === {width}")
+            chrome.run(FRAMES)
+            seen = chrome.run(STRIP)
+            assert seen["strip"][0] - 1 <= seen["shot"][0] and seen["shot"][1] <= seen["strip"][1] + 1, (width, seen)
+        gate.set()
+
+
+TIMED_OUT = "Array.from(document.querySelectorAll('#tk-view .rv-notice'))" \
+            ".some(n => n.textContent.includes('no-result-in-time'))"
+
+
+def test_timed_out_lane_keeps_its_notice_across_the_breakpoint(tmp_path: Path) -> None:
+    waiting = {**CLOUD, "has_stream": False, "has_browser": False}
+    out = {**RUNNING, "state": "reported",
+           "lanes": [{**waiting, "state": "timed_out", "reason": "no-result-in-time"}]}
+    with _lane_page(tmp_path, 390, 844, [{**RUNNING, "lanes": [waiting]}, out], []) as chrome:
+        _ready(chrome, "!!document.querySelector('#tk-view .ql-head')")
+        _ready(chrome, TIMED_OUT)
+        for width, height in ((1280, 900), (390, 844)):
+            _resize(chrome, width, height)
+            _ready(chrome, f"window.innerWidth === {width}")
+            chrome.run("new Promise(r => setTimeout(() => r(true), 300))")
+            seen = chrome.run("({notice: " + TIMED_OUT + ", head: !!document.querySelector('#tk-view .ql-head')})")
+            assert seen == {"notice": True, "head": False}, (width, seen)
