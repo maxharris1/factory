@@ -57,6 +57,7 @@ from tests.test_dashboard_inbox_keys import _run as _keys_run
 SKILL_ROOT = ROOT / "skills" / "factory" / "verify-factory"
 SKILL_MD = SKILL_ROOT / "SKILL.md"
 FEATURES_DIR = SKILL_ROOT / "features"
+RAIL_ASSETS = {"lib/dashboard_static/js/run_rail.js", "lib/dashboard_static/css/run_rail.css"}
 EXPECTED_JOURNEYS = frozenset({
     "dashboard-mission-control",
     "dashboard-backlog-gates",
@@ -642,6 +643,9 @@ def test_mission_control_journey_selects_by_address_and_falls_back_on_a_foreign_
 
 def test_mission_control_journey_checks_the_run_view_across_five_polls(tmp_path: Path) -> None:
     doc = (FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8")
+    ticket = next(line for line in _section(doc, "Sub-features").splitlines()
+                  if line.startswith("- `mission-control-ticket` "))
+    assert "`Plan` card" in ticket and "`No plan published`" in ticket
     step = _driving_step(doc, "Ticket run view.")
     for phrase in (
         "At a 1440x900 viewport, open `/ticket.html#t=maxharris1%2Ffactory%234`",
@@ -653,13 +657,17 @@ def test_mission_control_journey_checks_the_run_view_across_five_polls(tmp_path:
         "its `data-px` is `patch`",
         "`data-px-key` is `job-` followed by the first 8 hex of `data-drawer-job`",
         "The right column `div.rv-side` is 320px wide",
-        "holds only an empty `#run-rail`",
+        "`#run-rail`",
+        "`Plan` card",
+        "`No plan published`",
         "wait for five more `/status.json` responses",
         "`document.getElementById('tk-view')` is the kept node",
         "its only child is still the kept `div.rv`",
         "a script error here fails the journey",
     ):
         assert phrase in step, phrase
+    assert "empty `#run-rail`" not in step
+    assert RAIL_ASSETS <= set(parse_source_paths(doc))
     assert ".rv{display:grid;grid-template-columns:minmax(0,1fr) 320px;" in (
         ROOT / "lib" / "dashboard_static" / "css" / "run_view.css").read_text(encoding="utf-8")
 
@@ -1596,6 +1604,38 @@ def test_session_drawer_journey_drives_both_run_view_gates_on_the_ticket_page() 
         assert "`#run-thread`" in line, name
     assert {"lib/dashboard_static/js/run_view.js", "lib/dashboard_static/css/run_view.css"} <= set(
         parse_source_paths(doc))
+
+
+def test_session_drawer_journey_checks_plan_progress_and_dropped_steps() -> None:
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    assert "`No plan published`" in _journey_step(drive, "Run view no stream")
+    plan = _journey_step(drive, "Run view plan")
+    updates = _journey_step(drive, "Live updates")
+    assert drive.index(plan) < drive.index(updates)
+    for token in ("#run-rail", "Plan · 1 of 3 done", ".rr-bar", "green", "cyan", "grey", "squares"):
+        assert token in plan, token
+    after = updates.partition("`Advance plan`")[2]
+    assert "#run-rail" in after and "Plan · 3 of 3 done" in after and "green" in after
+    dropped = _journey_step(drive, "Dropped plan")
+    for token in ("fresh boot", "`End stream`", "`REPLAY`", "`plan dropped`", "struck through"):
+        assert token in dropped, token
+    for text, status in _lane().DRAWER_PLAN:
+        assert text in plan
+        if status != "done":
+            assert text in dropped
+    assert RAIL_ASSETS <= set(parse_source_paths(doc))
+
+
+def test_session_drawer_journey_measures_a_plan_chapter_after_scrolling_to_it() -> None:
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    jump = _journey_step(drive, "Plan chapter")
+    assert drive.index(_journey_step(drive, "Auto-scroll")) < drive.index(jump)
+    current = next(text for text, status in _lane().DRAWER_PLAN if status == "in_progress")
+    for token in (current, "button.rr-step", "li.rv-chapter", "#run-thread", "getBoundingClientRect()",
+                  "chapter.bottom <= thread.top", "chapter.top >= thread.top", "chapter.bottom <= thread.bottom"):
+        assert token in jump, token
 
 
 def test_session_drawer_journey_checks_every_seeded_qa_proof_file_row_on_qa_4() -> None:
