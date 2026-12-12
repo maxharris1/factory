@@ -173,13 +173,15 @@ SCRIPT_CORE = JOURNEY_SCRIPT + _CORE_SCRIPT
 
 CSS = read_asset("css/story.css") + read_asset("css/ticket_band.css") + read_asset("css/run_view.css") + read_asset(
     "css/run_rail.css") + read_asset("css/run_steer.css") + read_asset("css/qa_run.css") + read_asset(
-    "css/qa_proof.css") + read_asset("css/qa_lane.css") + read_asset("css/qa_lane_checkpoints.css")
+    "css/qa_proof.css") + read_asset("css/qa_run_actions.css") + read_asset("css/qa_lane.css") + read_asset(
+    "css/qa_lane_checkpoints.css")
 SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({
     "tiles": STORY_TILES, "unread": STORY_UNREAD, "stoppedReason": STOPPED_BY_APPROVER,
     "hold": STORY_HOLD, "steerLines": STEER_LINES,
 })) + read_asset("js/ticket_band.js").replace("__BAND__", json.dumps({"lane": LANE, "then": BAND_THEN})) + read_asset(
     "js/ticket_view.js") + read_asset("js/run_rail.js") + read_asset("js/run_view.js") + read_asset(
     "js/run_steer.js") + read_asset("js/qa_run.js") + read_asset("js/qa_proof.js") + read_asset(
+    "js/qa_run_actions.js") + read_asset(
     "js/qa_lane.js") + read_asset("js/qa_lane_checkpoints.js")
 
 
