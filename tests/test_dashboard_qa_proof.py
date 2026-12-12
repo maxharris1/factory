@@ -142,3 +142,59 @@ def test_without_a_head_screenshot_the_base_lanes_is_not_featured(tmp_path: Path
     ))
     assert "<img" not in proof and "qp-shot" not in proof
     assert _row(proof, "Screenshot · lane 2 · base-check").startswith(f'<a class="qp-file" href="{BASE_LANE}')
+
+
+
+def _output(sid: str) -> dict:
+    return _file(f"{sid}/pass-test-output.txt", 64)
+
+
+def _outputs(*sids: str) -> dict:
+    return {f"{LANE}{sid}/pass-test-output.txt": f"{sid} pass test: 1 passed" for sid in sids}
+
+
+def _shown(proof: str) -> str | None:
+    found = re.search(r'<span class="qp-lab">pass-test output</span><pre class="qp-pre">([^<]*)</pre>', proof)
+    return found and found.group(1)
+
+
+@needs_node
+def test_the_selected_scenario_shows_its_pass_test_output_and_a_verified_one_has_no_chips(tmp_path: Path) -> None:
+    failed = {**FAILED, "files": [*FAILED["files"], _output("qa-2")]}
+    verified = {**GRADED["scenarios"][2], "asked_lane_no": 1, "files": [_output("qa-3")]}
+    api = {"/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": {**PROOF, "scenarios": [
+        failed, verified]}}, **_outputs("qa-2", "qa-3")}
+    first, picked = (html.unescape(s["proof"]) for s in _qa_cell(tmp_path, api, clicks=[{"attr": {
+        "aria-selected": "false"}}]))
+    assert '<span class="qa-h">qa-2 · ac-2</span>' in first
+    assert _chips(first) == ["failed twice", "passes without this change", "[blocking]"]
+    assert _shown(first) == "qa-2 pass test: 1 passed"
+    assert f'<img src="{LANE}qa-2/after-screenshot.png"' in first
+    assert "Video of the scenario" in first and "Browser trace" in first
+    assert '<span class="qa-h">qa-3 · ac-3</span>' in picked and _chips(picked) == []
+    assert _shown(picked) == "qa-3 pass test: 1 passed"
+
+
+@needs_node
+def test_pass_test_output_is_fetched_once_per_selected_scenario(tmp_path: Path) -> None:
+    results = {"qa-1": "verified", "qa-2": "failed", "qa-3": "inconclusive", "qa-4": "needs-human"}
+    scenarios = [{"id": sid, "criterion": "ac-" + sid[-1], "pass_test": sid, "result": result, "asked_lane_no": 1,
+                  "files": [_output(sid)]} for sid, result in results.items()]
+    api = {"/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": {**GRADED, "scenarios": scenarios}},
+           **_outputs(*results)}
+    tones = [{"attr": {"data-tone": tone, "aria-selected": "false"}} for tone in ("ok", "muted", "warn", "bad")]
+    strips = _qa_cell(tmp_path, api, polls=2, clicks=tones)
+    outputs = [[url for url in s["asks"] if url.endswith("pass-test-output.txt")] for s in strips]
+    assert outputs[0] == [f"{LANE}qa-2/pass-test-output.txt"]
+    assert outputs[-1] == [f"{LANE}{sid}/pass-test-output.txt" for sid in ("qa-2", "qa-1", "qa-3", "qa-4")]
+    assert [s["selected"] for s in strips] == ["qa-2", "qa-2", "qa-2", "qa-1", "qa-3", "qa-4", "qa-2"]
+    assert _shown(html.unescape(strips[-1]["proof"])) == "qa-2 pass test: 1 passed"
+
+
+@needs_node
+def test_an_output_that_will_not_load_says_so_once(tmp_path: Path) -> None:
+    failed = {**FAILED, "files": [_output("qa-2")]}
+    api = {"/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": {**PROOF, "scenarios": [failed]}}}
+    strips = _qa_cell(tmp_path, api, polls=2)
+    assert _shown(html.unescape(strips[-1]["proof"])) == "Could not load the pass-test output."
+    assert [url for url in strips[-1]["asks"] if url.startswith("/qa/")] == [f"{LANE}qa-2/pass-test-output.txt"]
