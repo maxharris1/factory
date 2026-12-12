@@ -1,5 +1,7 @@
 import json
 import os
+import resource
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -671,6 +673,37 @@ def test_cli_predictions_without_table_writes_empty_file(tmp_path: Path, capsys)
     assert cli.main(["security-scan", "predictions", "--db", str(path), "--out", str(out)]) == 0
     assert capsys.readouterr().out.strip() == "predictions=0"
     assert out.read_bytes() == b""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_FSIZE and SIGXFSZ are POSIX")
+def test_cli_predictions_failed_export_keeps_previous_file(db: sqlite3.Connection, tmp_path: Path) -> None:
+    db.execute(
+        "INSERT INTO security_scans (repo, ticket_id, head, status, input_json, surfaces_json, created_at, "
+        "updated_at) VALUES ('Org/repo', '1', 'abc', 'findings', '{}', '[]', 1, 1)"
+    )
+    db.commit()
+    # SQLite WAL makes even a read-only connection write -shm, so RLIMIT_FSIZE would fail there before the export runs.
+    db.execute("PRAGMA journal_mode=DELETE")
+    argv = ["security-scan", "predictions", "--db", str(tmp_path / "orch.db"), "--out", str(tmp_path / "predictions.jsonl")]
+    assert cli.main(argv) == 0
+    out = tmp_path / "predictions.jsonl"
+    good = out.read_bytes()
+
+    def tiny_file_limit() -> None:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (16, resource.RLIM_INFINITY))
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import sys; from lib import cli; sys.exit(cli.main(sys.argv[1:]))", *argv],
+        cwd=ROOT, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, preexec_fn=tiny_file_limit,
+        capture_output=True, text=True, timeout=60,
+    )
+
+    assert result.returncode == 1
+    assert result.stderr.startswith("orch security-scan predictions:")
+    assert "File too large" in result.stderr
+    assert out.read_bytes() == good
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["orch.db", "predictions.jsonl"]
 
 
 @pytest.mark.parametrize("case", ["missing-db", "out-is-db"])

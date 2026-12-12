@@ -11,6 +11,7 @@ import signal
 import sqlite3
 import sys
 import time
+import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -539,9 +540,15 @@ def _security_scan(argv: list[str]) -> int:
                 records = security_scan.prediction_records(connection)
             if args.out.exists() and args.out.samefile(args.db):
                 raise ValueError("--out must differ from --db")
-            with args.out.open("w", encoding="utf-8", newline="\n") as handle:
-                for record in records:
-                    handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+            out = args.out.resolve()
+            temporary = out.with_name(f".{out.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+                    for record in records:
+                        handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+                os.replace(temporary, out)
+            finally:
+                temporary.unlink(missing_ok=True)
         except (sqlite3.Error, OSError, ValueError) as exc:
             return fail(exc)
         print(f"predictions={len(records)}")
