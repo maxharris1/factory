@@ -230,6 +230,15 @@ def fed_untracked(
     return [(str(repo), str(ticket), str(tracker), float(at)) for repo, ticket, tracker, at in rows]
 
 
+def interrupted_feeds(connection: sqlite3.Connection) -> list[tuple[str, str, str, int]]:
+    """(repo, issue, tracker, pr_number) of each in-flight row that recorded a PR."""
+    rows = connection.execute(
+        f"SELECT repo, issue, tracker, pr_number FROM {FEEDER_TABLE} "
+        f"WHERE state IN {IN_FLIGHT!r} AND pr_number IS NOT NULL ORDER BY repo, issue"
+    ).fetchall()
+    return [(str(repo), str(issue), str(tracker), int(pr)) for repo, issue, tracker, pr in rows]
+
+
 def close_fed(connection: sqlite3.Connection, repo: str, ticket_id: str, error: str) -> None:
     connection.execute(
         f"UPDATE {FEEDER_TABLE} SET state = 'closed', error = ? "

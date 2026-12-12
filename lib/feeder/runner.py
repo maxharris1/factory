@@ -55,6 +55,7 @@ from lib.feeder.store import (
     _key_order,
     _merged_issues,
     ensure_tables,
+    interrupted_feeds,
     last_feeder_poll,
 )
 from lib.feeder.template import (
@@ -443,6 +444,17 @@ def resolve_verify_dir(github: GitHubIntake, repo: str, verify: str, sha: str) -
     return best.removesuffix("/SKILL.md")
 
 
+def _dispatcher_merged(connection: sqlite3.Connection, repo: str, pr_number: str) -> bool:
+    """The dispatcher's merge already queued the source, or predates merged_sources and must not."""
+    if not _has_table(connection, "ticket_state"):
+        return False
+    row = connection.execute(
+        "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'merged'",
+        (repo.lower(), pr_number),
+    ).fetchone()
+    return row is not None
+
+
 class Feeder:
     def __init__(
         self,
@@ -492,6 +504,7 @@ class Feeder:
             self.log("feeder: intake not recorded, orch.db is locked; feeding next poll")
             return FeedReport(eligible=len(candidates), errors=read_errors + 1)
         self._mark_done()
+        read_errors += self._recover_interrupted(candidates, read_repos)
         with self.queue.connect() as connection:
             paused = intake_pause.read(connection)
         states = {candidate.ref: self._state(candidate) for candidate in candidates}
@@ -2488,8 +2501,32 @@ class Feeder:
             [_state_write(candidate, state, error=error, reason=reason)], site="_set_state"
         )
 
-    def _close_merged_feed(self, candidate: _Candidate, number: int) -> None:
-        write = _state_write(candidate, "closed", error=f"PR #{number} is merged")
+    def _recover_interrupted(self, candidates: Sequence[_Candidate], read_repos: set[str]) -> int:
+        """_feed reads a recorded PR only for candidates; this reads it once the source left intake."""
+        listed = {(c.issue.repo.lower(), c.issue.key) for c in candidates}
+        with self.queue.connect() as connection:
+            rows = interrupted_feeds(connection)
+        errors = 0
+        for repo, issue, tracker, number in rows:
+            if repo not in read_repos or (repo, issue) in listed:
+                continue
+            try:
+                pull = self.github.pull_state(repo, number)
+            except Exception as exc:
+                errors += 1
+                self.log(f"feeder: cannot read PR #{number} of {repo} {issue}: {safe_ship_error(exc)}")
+                continue
+            if pull == "merged" and tracker == "github":
+                self._close_merged_feed(repo, issue, number)
+            elif pull != "open":
+                self._set_states(
+                    [_StateWrite("closed", f"PR #{number} is {pull}", None, repo, issue)],
+                    site="_recover_interrupted",
+                )
+        return errors
+
+    def _close_merged_feed(self, repo: str, issue: str, number: int) -> None:
+        write = _StateWrite("closed", f"PR #{number} is merged", None, repo, issue)
 
         def work(connection: sqlite3.Connection) -> None:
             connection.execute(
@@ -2497,9 +2534,8 @@ class Feeder:
                 f"WHERE repo = ? AND issue = ? AND state NOT IN ({_FINAL_SQL})",
                 write,
             )
-            merged_sources.record(
-                connection, write.repo, str(number), f"#{candidate.issue.key}", self.queue.now()
-            )
+            if not _dispatcher_merged(connection, repo, str(number)):
+                merged_sources.record(connection, repo, str(number), f"#{issue}", self.queue.now())
 
         bookkeeping_write(self.queue.connect, work, site="_close_merged_feed", ledger=self.ledger)
 
@@ -2577,7 +2613,7 @@ class Feeder:
             number = int(row["pr_number"])
             pull = self.github.pull_state(repo, number)
             if pull == "merged" and issue.tracker == "github":
-                self._close_merged_feed(candidate, number)
+                self._close_merged_feed(candidate.issue.repo.lower(), candidate.issue.key, number)
                 return None
             if pull != "open":
                 self._set_state(candidate, "closed", error=f"PR #{number} is {pull}")
