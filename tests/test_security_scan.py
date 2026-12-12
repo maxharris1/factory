@@ -227,6 +227,35 @@ def test_parse_findings_accepts_findings_plain_and_fenced() -> None:
     assert parse_findings(f"  ```\n{_payload()}\n```\n") == expected
 
 
+@pytest.mark.parametrize("status", ["clean", "findings"])
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        "```json\r\n{}\r\n```",
+        "```\r\n{}\r\n```",
+        "```json \r\n{}\r\n```\r\n",
+        "\r\n```json\r\n{}\n```",
+        "```json\n{}\r\n```",
+        " \t\r\n{}\r\n\t ",
+    ],
+)
+def test_parse_findings_accepts_crlf_and_json_whitespace(status: str, wrap: str) -> None:
+    payload = _payload(status, None if status == "findings" else [])
+    expected = parse_findings(payload)
+    assert isinstance(expected, ScanResult)
+    assert parse_findings(wrap.replace("{}", payload)) == expected
+
+
+@pytest.mark.parametrize("pad", ["\x0c", "\x0b", "\x1c", "\x85", "\xa0", "\u2028", "\u3000"])
+@pytest.mark.parametrize("fenced", [False, True])
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_parse_findings_rejects_non_json_whitespace_around_payload(pad: str, fenced: bool, side: str) -> None:
+    body = '{"status":"clean","findings":[]}'
+    text = f"```json\n{body}\n```" if fenced else body
+    raw = pad + text if side == "before" else text + pad
+    assert parse_findings(raw) == Rejected("not-json")
+
+
 @pytest.mark.parametrize("severity", get_args(Severity))
 @pytest.mark.parametrize("category", get_args(Category))
 def test_parse_findings_keeps_enum_literals(severity: str, category: str) -> None:

@@ -10,10 +10,10 @@ benign: neither their paths nor their hunks are scanned, so a docs-, style- or
 test-only change has no surfaces.
 
 `parse_findings` accepts one JSON object, optionally inside one backtick code
-fence, whose keys are exactly the fields of `ScanResult` and `Finding`. Every
-accepted string passes through `lib.redact.redact`. Text fields must be strings
-free of Unicode `Cc` and bidi control characters, and after redaction hold
-non-whitespace text within their `*_CAP` length. `status`, `severity` and `category`
+fence with LF or CRLF line ends, with only JSON whitespace around it, whose keys
+are exactly the fields of `ScanResult` and `Finding`. Every accepted string
+passes through `lib.redact.redact`. Text fields must be strings free of Unicode
+`Cc` and bidi control characters, and after redaction hold non-whitespace text within their `*_CAP` length. `status`, `severity` and `category`
 must be one of their literals both before and after redaction. A result has at
 most `MAX_FINDINGS` findings, none when `clean` and at least one when `findings`.
 Anything else is `Rejected(reason)`.
@@ -224,7 +224,7 @@ def parse_findings(raw_text: str) -> ScanResult | Rejected:
 
 
 def _load(text: str) -> dict[str, object]:
-    stripped = text.strip()
+    stripped = text.replace("\r\n", "\n").strip(" \t\r\n")
     fenced = FENCED_JSON.fullmatch(stripped)
     try:
         raw = json.loads(
