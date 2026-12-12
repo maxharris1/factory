@@ -24,7 +24,8 @@ HARNESS = _patched(PICK_HARNESS, [
      " (n.children || []).forEach(c => walk(c, out)); return out; })(host, []) : [],\n"
      "        selected: host ? (function walk(n) { if (n.attrs['aria-selected'] === 'true') return n.children[0].textContent;"
      " for (const c of n.children || []) { const f = walk(c); if (f) return f; } return null; })(host) : null,\n"
-     "        rereads: held.filter(t => t.ms === 5000).length}});"),
+     "        rereads: held.filter(t => t.ms === 5000).length,\n"
+     "        proof: ids['qa-proof'] && ids['qa-proof'].isConnected ? ids['qa-proof'].html() : null}});"),
     ("  const t = {fn}; held.push(t);", "  const t = {fn, ms}; held.push(t);"),
     ("    const answer = (evalsAnswer || {})[path] ||",
      "    const given = (evalsAnswer || {})[path];\n"

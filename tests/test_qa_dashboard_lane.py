@@ -928,6 +928,8 @@ def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -
     assert [entry["criterion"] for entry in read["not_live"]] == ["ac-5"]
     files = [entry for scenario in read["scenarios"] for entry in scenario["files"]]
     assert [entry["path"] for entry in files if entry["exists"] is False] == [lane.HELD_MISSING]
+    assert [(entry["path"], entry["mismatch_reason"]) for entry in files if entry["hash_ok"] is False] == [
+        (lane.HELD_MISMATCH["path"], lane.HELD_MISMATCH["reason"])]
     by_id = {scenario["id"]: scenario for scenario in read["scenarios"]}
     failed = by_id["qa-2"]
     assert (failed["base_result"], failed["base_kind"], failed["repeats"]) == ("verified", "base-check", 2)
