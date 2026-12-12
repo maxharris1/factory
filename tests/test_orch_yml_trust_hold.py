@@ -46,7 +46,8 @@ def test_routine_edit_does_not_hold(edit: str) -> None:
     base = ORCH_YML.read_text(encoding="utf-8")
     data = yaml.safe_load(base)
     if edit == "priority_labels":
-        data["projects"][0].setdefault("intake", {})[edit] = ["priority:urgent"]
+        intake = next(project["intake"] for project in data["projects"] if "intake" in project)
+        intake[edit] = ["priority:urgent"]
     elif edit == "poll_seconds":
         data[edit] = 60 if data[edit] == 30 else 30
     elif edit == "job_timeout":
@@ -101,6 +102,28 @@ def test_project_trust_edit_or_unknown_schema_holds(head: str) -> None:
     assert orch_yml.trust_values(base) != orch_yml.trust_values(head)
     result = poll_decision(base, head, True)
     assert result.paths == ("orch.yml",)
+    assert result.blocks
+
+
+@pytest.mark.parametrize("before,after", [
+    ("qa_storage: {endpoint: https://old.example}", "qa_storage: {endpoint: https://new.example}"),
+    ("qa_storage: {access_key_env: OLD_KEY}", "qa_storage: {access_key_env: NEW_KEY}"),
+    ("qa_storage: {secret_key_env: OLD_SECRET}", "qa_storage: {secret_key_env: NEW_SECRET}"),
+    ("ready_starts_review: false", "ready_starts_review: true"),
+    ("", "driver_inbox: a/b#42"),
+    ("", "intake: {}"),
+    ("intake: {}", "intake: {trusted: [alice]}"),
+    ("intake: {linear_assignees: {abc: [alice]}}", "intake: {}"),
+    ("intake: {base_branches: {abc: main}}", "intake: {base_branches: {abc: next}}"),
+    ("intake: {label: ready}", "intake: {label: approved}"),
+    ("intake: {}", "intake: {natural_label: idea}"),
+    ("intake: {linear_state: Ready}", "intake: {linear_state: Backlog}"),
+    ("intake: {}", "intake: {natural_linear_state: Idea}"),
+])
+def test_project_trust_edit_keeps_path_hold(before: str, after: str) -> None:
+    project = "projects:\n  - repo: a/b\n    "
+    result = poll_decision(project + before, project + after, True)
+    assert result == HoldDecision(reasons=("paths",), paths=("orch.yml",))
     assert result.blocks
 
 

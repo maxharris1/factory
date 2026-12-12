@@ -114,18 +114,18 @@ _JOB_STATES_KEYS = {
 _LINEAR_WEBHOOK_KEYS = {
     "bind", "path", "secret_file", "reconcile_seconds", "public_url", "tunnel_alert_minutes",
 }
-_PROJECT_TRUST_KEYS = ("repo", "factory_ref", "linear_project_id", "linear_project_ids", "grok_bot")
+_PROJECT_TRUST_KEYS = (
+    "repo", "factory_ref", "linear_project_id", "linear_project_ids", "grok_bot",
+    "ready_starts_review", "driver_inbox", "qa_storage",
+)
 _PROJECT_KEYS = {
     *_PROJECT_TRUST_KEYS,
     "job_timeout",
     "linear_ready_for_review",
     "linear_handoff_states",
     "linear_rework_states",
-    "ready_starts_review",
     "intake",
-    "driver_inbox",
     "grok_webhook",
-    "qa_storage",
     "devices",
 }
 _QA_STORAGE_KEYS = {
@@ -136,18 +136,21 @@ _QA_STORAGE_REQUIRED = ("bucket", "region", "access_key_env", "secret_key_env", 
 _LINKABLE_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 _BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _REGION = re.compile(r"^[a-z0-9-]{1,32}$")
-_INTAKE_KEYS = {
+_INTAKE_TRUST_KEYS = (
     "label",
     "natural_label",
     "linear_state",
     "natural_linear_state",
     "trusted",
+    "linear_assignees",
+    "base_branches",
+)
+_INTAKE_KEYS = {
+    *_INTAKE_TRUST_KEYS,
     "priority_labels",
     "priority_from_linear",
     "critical_path_order",
     "capacity_share",
-    "linear_assignees",
-    "base_branches",
 }
 DEFAULT_INTAKE_LABEL = "factory:ready"
 DEFAULT_NATURAL_INTAKE_LABEL = "factory:idea"
@@ -657,8 +660,8 @@ def _trust_sections(data: dict) -> dict[str, object]:
         if not _known_mapping(intake, _INTAKE_KEYS) or not _known_mapping(storage, _QA_STORAGE_KEYS):
             return {"unknown_schema": _typed(data)}
         entry = {key: _typed(project[key]) for key in _PROJECT_TRUST_KEYS if key in project}
-        if "trusted" in intake:
-            entry["intake.trusted"] = _typed(intake["trusted"])
+        if "intake" in project:
+            entry["intake"] = {key: _typed(intake[key]) for key in _INTAKE_TRUST_KEYS if key in intake}
         entries.append(entry)
     values["projects"] = entries
     return values
