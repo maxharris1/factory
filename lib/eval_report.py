@@ -154,6 +154,12 @@ without the column, prints not ruled. A head with a reported primary
 and a reported shootout run is a pair, and each disagreeing pair lists
 both QA comment links. A window with no run prints one line.
 
+When the snapshot has model scorecard rows, render_metrics ends with
+each row's escape_pct: the percent of its shipped tickets whose
+lib.post_ship outcome regressed, among those settled by --until (or
+now). Tickets still in their post-ship watch are left out; a row with
+none settled prints -.
+
 This module does not correct, reflect, run blinded evals, or maintain.
 """
 
@@ -169,6 +175,7 @@ from pathlib import Path
 from typing import Iterator, Literal, Mapping, NamedTuple, Sequence, assert_never
 
 import lib.epoch as epoch
+import lib.post_ship as post_ship
 from lib.factory_md import FactoryConfig, load_factory_md
 from lib.handoff import STATES, HandoffError, matching_head, parse_comment
 from lib.job_detail import load as load_job_detail
@@ -443,6 +450,7 @@ class ModelScorecardRow:
     shadow_usd_per_ticket: float | None
     avg_total_tokens: float | None
     exit0_fail_pct: float | None
+    escape_pct: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1320,6 +1328,12 @@ def render_metrics(current: Metrics, baseline: Metrics | None = None) -> str:
         lines.extend(" ".join(row) for row in current.followups)
         if not current.followups:
             lines.append("none")
+    if current.model_scorecard:
+        lines.append("model scorecard escape_pct")
+        lines.extend(
+            f"{row.role} {row.harness} {row.model} {row.effort} {'-' if row.escape_pct is None else row.escape_pct}"
+            for row in current.model_scorecard
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -2501,22 +2515,29 @@ def shipped(repo: str, to_state: str) -> bool:
     return to_state in ("merged", "done") or (repo == AUT0_REPO and to_state == "handed-off")
 
 
-def _cycle_times(
-    connection: sqlite3.Connection, tables: set[str], window: MetricWindow
-) -> tuple[MetricValue, MetricValue]:
-    if "ticket_transitions" not in tables:
-        missing = _missing("ticket_transitions")
-        return missing, missing
+def _first_and_ship_times(
+    connection: sqlite3.Connection,
+) -> tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]:
     first_at: dict[tuple[str, str], float] = {}
-    finished_at: dict[tuple[str, str], float] = {}
+    shipped_at: dict[tuple[str, str], float] = {}
     for repo, ticket_id, to_state, at in connection.execute(
         "SELECT lower(repo), ticket_id, to_state, at FROM ticket_transitions ORDER BY at, id"
     ):
         key = (str(repo), str(ticket_id))
         ts = float(at)
         first_at.setdefault(key, ts)
-        if shipped(key[0], to_state) and key not in finished_at:
-            finished_at[key] = ts
+        if shipped(key[0], to_state) and key not in shipped_at:
+            shipped_at[key] = ts
+    return first_at, shipped_at
+
+
+def _cycle_times(
+    connection: sqlite3.Connection, tables: set[str], window: MetricWindow
+) -> tuple[MetricValue, MetricValue]:
+    if "ticket_transitions" not in tables:
+        missing = _missing("ticket_transitions")
+        return missing, missing
+    first_at, finished_at = _first_and_ship_times(connection)
     hours = [
         max(0.0, (end - first_at[key]) / 3600.0)
         for key, end in finished_at.items()
@@ -3068,6 +3089,25 @@ def _scorecard_verdicts(connection: sqlite3.Connection, tables: set[str]) -> dic
     return verdicts
 
 
+def _settled_escapes(
+    connection: sqlite3.Connection, tables: set[str], window: MetricWindow
+) -> dict[tuple[str, str], bool]:
+    if "ticket_transitions" not in tables:
+        return {}
+    _, ship_times = _first_and_ship_times(connection)
+    schema = {
+        table: {column.lower() for column in _columns(connection, table)}
+        for table in ("feeder_items", "feeder_main_fix", "ticket_state", "shipped_outcomes")
+        if table in tables
+    }
+    now = datetime.now(timezone.utc).timestamp() if window.until is None else window.until
+    return {
+        outcome.key: outcome.regressed
+        for outcome in post_ship.outcomes(connection, schema, ship_times)
+        if outcome.settled_at <= now
+    }
+
+
 def _model_scorecard(
     connection: sqlite3.Connection, tables: set[str], window: MetricWindow
 ) -> tuple[ModelScorecardRow, ...]:
@@ -3186,6 +3226,7 @@ def _model_scorecard(
 
     if not groups:
         return ()
+    settled = _settled_escapes(connection, tables, window)
     verdicts = _scorecard_verdicts(connection, tables)
     rows: list[ModelScorecardRow] = []
     for (role, harness, model, effort), members in groups.items():
@@ -3210,11 +3251,13 @@ def _model_scorecard(
         priced_usd = [job.shadow_usd for job in members if job.shadow_usd is not None]
         priced_tickets = {job.ticket for job in members if job.shadow_usd is not None}
         shadow_usd_per_ticket = round(sum(priced_usd) / len(priced_tickets), 4) if priced_tickets else None
+        evaluable = [settled[ticket] for ticket in tickets if ticket in settled]
+        escape_pct = round(100.0 * sum(evaluable) / len(evaluable), 4) if evaluable else None
         rows.append(
             ModelScorecardRow(
                 role, harness, model, effort, len(members), len(tickets),
                 r1_approve_pct, avg_review_rounds, fail_pct, median_elapsed, shadow_usd_per_ticket,
-                avg_total_tokens, exit0_fail_pct,
+                avg_total_tokens, exit0_fail_pct, escape_pct,
             )
         )
     rows.sort(key=lambda row: (_SCORECARD_ROLE_ORDER.get(row.role, 99), row.harness, row.model, row.effort))
