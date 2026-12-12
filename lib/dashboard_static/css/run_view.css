@@ -40,10 +40,7 @@
 .rv-steer-bad{box-shadow:0 0 0 1px var(--bad)}
 .rv-steer-head{display:flex;flex-wrap:wrap;gap:4px 10px;margin:0;color:var(--muted);font-size:12px}
 .rv-steer-head b{color:var(--text)}
-.rv-tone-ok{color:var(--ok)}
-.rv-tone-warn{color:var(--warn)}
-.rv-tone-bad{color:var(--bad)}
-.rv-steer-text{margin:6px 0 0;color:var(--text);font:15px/1.5 var(--sans)}
+.rv-steer-text{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0;color:var(--text);font:15px/1.5 var(--sans)}
 .rv-chapter{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-top:10px;padding:12px 0 4px;border-top:1px solid var(--line);color:var(--text);font-weight:600;font-size:12px}
 .rv-mark{width:8px;height:8px;background:var(--muted)}
 .rv-mark-done{background:var(--ok)}

@@ -7,3 +7,34 @@
 .ql-words{max-height:50vh;overflow-y:auto;font:14px/1.5 var(--sans)}
 .ql-words p{margin:0;padding:5px 0}
 .ql-words p:not(:last-child){color:var(--text-2)}
+.ql-layout{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:16px;align-items:start}
+.ql-layout>.qa-left:only-child{grid-column:1/-1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+.ql-browser{font:12px/1.5 var(--mono)}
+.ql-address{display:flex;flex-wrap:wrap;gap:4px 12px;padding:7px 12px;background:var(--dim);overflow-wrap:anywhere}
+.ql-url{flex:1;min-width:0}
+.ql-detail{width:100%}
+.ql-stage,.ql-preview{position:relative;display:grid;place-items:center;aspect-ratio:16/9;background:var(--field);color:var(--muted)}
+.ql-stage img,.ql-preview img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.ql-controls,.ql-legend,.ql-shots{display:flex;align-items:center;gap:8px;margin-top:12px}
+.ql-track{flex:1;min-width:0}
+.ql-track input{display:block;width:100%;margin:0;accent-color:var(--accent);cursor:pointer}
+.ql-ticks{position:relative;height:12px;margin:0 7px}
+.ql-ticks span{position:absolute;left:calc(100% * var(--index) / var(--last));top:1px;width:3px;height:7px;margin-left:-1px;background:currentColor}
+.ql-ticks .ql-scenario{top:9px;height:3px;width:7px;margin-left:-3px}
+.ql-legend{flex-wrap:wrap;gap:4px 16px;margin-top:4px;font-size:11px;color:var(--muted)}
+.ql-legend button{margin-left:auto;color:var(--ok)}
+.ql-legend button[aria-pressed=true]{color:var(--warn)}
+.ql-controls button:disabled{opacity:.5;cursor:default}
+.ql-shots{overflow-x:auto;padding:2px}
+.ql-shot{flex:0 0 max(112px,calc((100% - 32px)/5));padding:6px;border:1px solid var(--line-hi);background:var(--dim);
+color:var(--text-2);font:11px/1.5 var(--mono);overflow-wrap:anywhere;cursor:pointer}
+.ql-shot:hover,.ql-shot[aria-current]{border-color:var(--accent)}
+.ql-preview{margin-bottom:4px}
+.ql-lanes{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;margin-bottom:12px;font:12px/1.5 var(--mono)}
+.ql-tab{color:var(--muted);text-decoration:none}
+.ql-tab:hover{color:var(--accent)}
+.ql-tab[aria-current=page]{color:var(--text);text-decoration:underline;text-underline-offset:4px}
+.ql-jump{padding:0;border:0;background:none;color:inherit;font-size:inherit;line-height:inherit;text-align:left;
+text-decoration:underline;cursor:pointer}
+.ql-jump:hover{color:var(--accent)}
+@media (max-width:900px){.ql-layout,.ql-layout>.qa-left:only-child{grid-template-columns:minmax(0,1fr)}}

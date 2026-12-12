@@ -85,6 +85,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -110,7 +111,7 @@ from lib.heal import (
 )
 from lib.grok_delivery import send_webhook
 from lib.machines_yml import DEFAULT_ORCH_HOST, orch_host
-from lib.queue import SQLiteJobQueue
+from lib.queue import QueueError, SQLiteJobQueue
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -707,6 +708,22 @@ def _lock_paths(checkout: Path, state_dir: Path, db: Path | None, device: str,
     return paths
 
 
+def _record_deploy(
+    queue: SQLiteJobQueue, checkout: Path, outcome: Outcome, now: float, log: Callable[[str], None],
+) -> None:
+    repo = own_repo(checkout)
+    if repo is None:
+        return
+    try:
+        with queue.connect() as connection:
+            connection.execute(
+                "INSERT INTO deploy_events (repo, old_sha, new_sha, deployed_at) VALUES (?, ?, ?, ?)",
+                (repo, outcome.old, outcome.new, now),
+            )
+    except (sqlite3.Error, QueueError) as exc:
+        log(f"deploy_events write failed ({type(exc).__name__})")
+
+
 def deploy(
     checkout: Path,
     state_dir: Path,
@@ -803,8 +820,11 @@ def deploy(
             log(f"escalate deploy @ {device} ({action.reason}) {result}")
             state["escalated"] = key
         save_state(state_path, state)
-        if outcome.kind == DEPLOYED and key is not None:
-            return Outcome(INSTALL_FAILED, escalation or "", outcome.old, outcome.new)
+        if outcome.kind == DEPLOYED:
+            if key is not None:
+                return Outcome(INSTALL_FAILED, escalation or "", outcome.old, outcome.new)
+            if queue is not None:
+                _record_deploy(queue, checkout, outcome, now, log)
         return outcome
 
 

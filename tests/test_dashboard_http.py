@@ -6179,17 +6179,16 @@ def test_without_a_db_path_the_server_imports_only_the_standard_library(tmp_path
     site = tmp_path / "site"
     site.mkdir()
     probe = (
-        "import importlib.util, sys, sysconfig\n"
+        "import importlib.util, sys\n"
         "before = set(sys.modules)\n"
         "spec = importlib.util.spec_from_file_location('server', sys.argv[1])\n"
         "server = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(server)\n"
         "assert server.main(['--check']) == 0\n"
-        "roots = tuple({sysconfig.get_path('stdlib'), sysconfig.get_path('platstdlib')})\n"
-        "print(sorted(name for name, module in list(sys.modules.items())\n"
+        "print(sorted(name for name in list(sys.modules)\n"
         "             if name not in before and name != 'server'\n"
-        "             and getattr(module, '__file__', None)\n"
-        "             and not module.__file__.startswith(roots)))\n"
+        "             and name.partition('.')[0] not in sys.stdlib_module_names\n"
+        "             and not name.startswith('_sysconfigdata_')))\n"
     )
     env = _env(site, DASHBOARD_FACTORY_DIR=str(ROOT), DASHBOARD_DB_TTL_SECONDS="5")
     result = subprocess.run(

@@ -32,6 +32,7 @@ from lib.qa_cloud import (
     SCENARIO_RESULTS,
     Cause,
     SliceKind,
+    checkpoint_keys,
     qa_id,
     save_name,
 )
@@ -367,13 +368,15 @@ def _findings(value: object) -> list[dict[str, str | None]]:
 
 
 def _feed(row: dict[str, object]) -> str | None:
-    if row["t_has_browser"] != 1:
-        return None
-    return "replay" if row["runner"] == LOCAL_DOCKER_RUNNER else "checkpoints"
+    if row["runner"] == LOCAL_DOCKER_RUNNER:
+        return "replay" if row["t_has_browser"] == 1 else None
+    return "checkpoints" if row["t_has_browser"] == 1 or _qa_agent_url(row["agent_url"]) else None
 
 
 def _lane(row: dict[str, object], files: list[dict[str, object]] | None) -> dict[str, object]:
     result = _json_object(row["result"])
+    scenarios = _lane_scenarios(row["scenarios"])
+    feed = _feed(row)
     return {
         "lane": _id_parts(row["lane_id"]) if isinstance(row["lane_id"], str) else None,
         "lane_no": row["lane_no"],
@@ -386,10 +389,12 @@ def _lane(row: dict[str, object], files: list[dict[str, object]] | None) -> dict
         "state": _enum_or_none(row["state"], _LANE_STATES),
         "reason": _scrub(row["reason"], REASON_LIMIT),
         "agent_url": _qa_agent_url(row["agent_url"]),
-        "scenarios": _lane_scenarios(row["scenarios"]),
+        "scenarios": scenarios,
         "has_stream": isinstance(row["t_replay_dir"], str) and bool(row["t_replay_dir"]),
         "has_browser": row["t_has_browser"] == 1,
-        "feed": _feed(row),
+        "feed": feed,
+        "checkpoint_keys": checkpoint_keys(row["lane_id"], scenarios)
+        if feed == "checkpoints" and isinstance(row["lane_id"], str) else {},
         "elapsed_seconds": _elapsed_seconds(row["t_elapsed_seconds"], row["started_at"], row["finished_at"]),
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],

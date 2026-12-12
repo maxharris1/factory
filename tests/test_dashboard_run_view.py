@@ -38,8 +38,10 @@ HARNESS = _patched(STORY_HARNESS, [
      "      const pill = find(view, n => n.className === 'rv-pill'), all = find(thread, n => n.className === 'rv-all');\n"
      "      const running = find(thread, n => n.className === 'rv-running');\n"
      "      const rail = walk(slot('run-rail'), n => n.tagName === 'summary').map(n => n.textContent);\n"
+     "      const agents = walk(slot('run-rail'), n => n.tagName === 'dd')[2];\n"
      "      const notice = find(thread, n => n.className === 'rv-notice');\n"
-     "      steps.push({run: {badge: slot('run-head').textContent, rows, rail, notice: notice ? notice.textContent : null,\n"
+     "      steps.push({run: {badge: slot('run-head').textContent, rows, rail, agents: agents.textContent,\n"
+     "        notice: notice ? notice.textContent : null,\n"
      "        drop: drop && !drop.hidden ? drop.textContent : null,\n"
      "        sources: sources.map(s => [s.url, s.readyState])},\n"
      "        follow: {top: thread.scrollTop, pill: pill.hidden ? null : pill.textContent, all: all ? all.textContent : null,\n"
@@ -164,7 +166,7 @@ SAID = {"seq": "1", "cls": "rv-say", "text": ["Reading the drawer code."]}
 FAILED = ["command \u00b7 pytest \u00b7 error \u00b7 9.0s", "1 failed"]
 FOLDED = {"seq": "2", "cls": "rv-burst", "text": ["2 actions", "Read 1 \u00b7 command 1", "1 error", "12s", "show", *FAILED]}
 GAP = {"seq": "6", "cls": "rv-gap", "text": ["earlier events rotated"]}
-SEEDED = ["Plan \u00b7 2 of 6 done", "Sub-agents \u00b7 1 spawned \u00b7 1 running"]
+SEEDED = ["Plan \u00b7 2 of 6 done", "Tests \u00b7 2 runs", "This run", "run facts"]
 
 
 def _job_snapshot(tmp_path: Path) -> dict:
@@ -188,7 +190,7 @@ STREAM = f"/api/jobs/{JOB}/stream"
 @needs_node
 def test_a_live_stream_shows_agent_text_gaps_and_folded_bursts_then_turns_to_replay_on_end(tmp_path: Path) -> None:
     seeded, live, ended = _runs(tmp_path, [RUN, *_frames(SAY, *BURST, AFTER_GAP), RUN, ["end", None], RUN])
-    assert seeded == {"badge": "LIVE", "rows": [], "rail": SEEDED, "notice": None, "drop": None,
+    assert seeded == {"badge": "LIVE", "rows": [], "rail": SEEDED, "agents": "1 running", "notice": None, "drop": None,
                       "sources": [[STREAM, 0]]}, "plan and sub-agents come from status.json before any record"
     assert live["badge"] == "LIVE" and live["sources"] == [[STREAM, 1]]
     assert live["rows"] == [SAID, FOLDED, GAP, {"seq": "8", "cls": "rv-say", "text": [AFTER_GAP["text"]]}]
@@ -199,7 +201,7 @@ def test_a_live_stream_shows_agent_text_gaps_and_folded_bursts_then_turns_to_rep
 @needs_node
 def test_a_stream_that_answers_404_before_its_first_record_says_no_transcript_was_recorded(tmp_path: Path) -> None:
     (gone,) = _runs(tmp_path, [["error", 2], ["poll", {}], RUN])
-    assert gone == {"badge": "", "rows": [], "rail": SEEDED, "notice": NO_STREAM, "drop": None,
+    assert gone == {"badge": "", "rows": [], "rail": SEEDED, "agents": "1 running", "notice": NO_STREAM, "drop": None,
                     "sources": [[STREAM, 2]]}
 
 
@@ -348,7 +350,7 @@ def test_each_sub_agent_keeps_its_own_row_when_two_share_a_label(tmp_path: Path)
         live.codex_collab(f"call-{seq}", item, now, done=done)
         records.append(_agents(live, seq, now))
     (run,) = _view(tmp_path, [*_frames(*records), RUN])
-    assert run["rail"][1] == "Sub-agents · 2 spawned · 1 running"
+    assert run["agents"] == "1 running · 1 finished"
     assert _agent_rows(run) == [["sub-agent", "general-purpose", "finished · 42s"],
                                 ["sub-agent", "general-purpose", "running"]]
 
@@ -410,7 +412,7 @@ def test_every_sub_agent_ends_in_the_thread_even_after_it_leaves_the_rail_snapsh
     tmp_path: Path, events: list,
 ) -> None:
     (run,) = _view(tmp_path, [*_frames(*_replayed(tmp_path, events)), ["end", None], RUN])
-    assert run["badge"] == "REPLAY" and run["rail"][1].endswith("0 running")
+    assert run["badge"] == "REPLAY" and "running" not in run["agents"]
     assert [row[1] for row in _agent_rows(run)] == [f"Explore: agent {c}" for c in NINE]
     assert [row[2].split(" · ")[0] for row in _agent_rows(run)] == ["finished"] * 9
 

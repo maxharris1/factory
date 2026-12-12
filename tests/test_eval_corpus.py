@@ -1,0 +1,404 @@
+import json
+import sqlite3
+import subprocess
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from lib import cli, epoch
+from lib.feeder import store as feeder
+from lib.redact import redact
+from tests.test_dashboard import make_db
+from tests.test_post_ship import DAY, HEAD, REPO, _item, _main_fix, _merged, _ship
+
+
+def _write(path: Path, rows: list) -> Path:
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    return path
+
+
+def _corpus_row(id_: str, label: str) -> dict:
+    source = "revert" if label == "positive" else "clean-shipped"
+    return {"id": id_, "label": label, "source": source, "files": [], "summary": ""}
+
+
+@pytest.fixture
+def scored(tmp_path):
+    corpus = [_corpus_row(f"p{i}", "positive") for i in range(4)]
+    corpus += [_corpus_row(f"n{i}", "negative") for i in range(6)]
+    predictions = [{"id": f"p{i}", "flagged": True} for i in range(3)]
+    predictions += [{"id": "n0", "flagged": True, "category": "risk", "reason": "x"}]
+    predictions += [{"id": f"n{i}", "flagged": False} for i in range(1, 6)]
+    predictions += [{"id": "ghost", "flagged": True}]
+    return (
+        str(_write(tmp_path / "corpus.jsonl", corpus)),
+        str(_write(tmp_path / "predictions.jsonl", predictions)),
+    )
+
+
+def _run(capsys, *argv: str) -> tuple[int, str, str]:
+    code = cli.main(["eval-corpus", "score", *argv])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def test_score_json_has_exact_counts_ratios_and_ids(capsys, scored):
+    corpus, predictions = scored
+    code, out, err = _run(capsys, "--corpus", corpus, "--predictions", predictions, "--json")
+    assert (code, err) == (0, "")
+    assert json.loads(out) == {
+        "total": 10,
+        "tp": 3,
+        "fp": 1,
+        "tn": 5,
+        "fn": 1,
+        "recall": 0.75,
+        "precision": 0.75,
+        "f1": 0.75,
+        "fp_rate": 0.1667,
+        "missing": ["p3"],
+        "extra": ["ghost"],
+        "thresholds": {"min_recall": None, "max_fp_rate": None},
+        "passed": True,
+    }
+
+
+def test_score_text_lists_every_metric(capsys, scored):
+    corpus, predictions = scored
+    code, out, _ = _run(capsys, "--corpus", corpus, "--predictions", predictions)
+    assert code == 0
+    assert out.splitlines() == [
+        "total: 10",
+        "tp: 3",
+        "fp: 1",
+        "tn: 5",
+        "fn: 1",
+        "recall: 0.7500",
+        "precision: 0.7500",
+        "f1: 0.7500",
+        "fp_rate: 0.1667",
+        "missing: p3",
+        "extra: ghost",
+    ]
+
+
+def test_zero_denominators_are_null_and_na(capsys, tmp_path):
+    corpus = str(_write(tmp_path / "c.jsonl", [_corpus_row("n0", "negative")]))
+    predictions = str(_write(tmp_path / "p.jsonl", []))
+    code, out, _ = _run(capsys, "--corpus", corpus, "--predictions", predictions, "--json")
+    payload = json.loads(out)
+    assert code == 0
+    assert (payload["tn"], payload["missing"]) == (1, ["n0"])
+    assert [payload[k] for k in ("recall", "precision", "f1", "fp_rate")] == [None, None, None, 0.0]
+    _, text, _ = _run(capsys, "--corpus", corpus, "--predictions", predictions)
+    assert "recall: n/a" in text and "f1: n/a" in text and "extra: none" in text
+
+
+@pytest.mark.parametrize(
+    ("gates", "code", "message"),
+    [
+        (("--min-recall", "0.75", "--max-fp-rate", "0.1667"), 0, None),
+        (("--min-recall", "0.8"), 2, "recall 0.7500 is below --min-recall 0.8"),
+        (("--max-fp-rate", "0.1"), 2, "fp_rate 0.1667 is above --max-fp-rate 0.1"),
+    ],
+)
+def test_gates_set_the_exit_code(capsys, scored, gates, code, message):
+    corpus, predictions = scored
+    got, out, err = _run(capsys, "--corpus", corpus, "--predictions", predictions, "--json", *gates)
+    assert got == code
+    assert json.loads(out)["passed"] is (code == 0)
+    assert err == ("" if message is None else message + "\n")
+
+
+def test_undefined_gated_ratio_fails(capsys, tmp_path):
+    corpus = str(_write(tmp_path / "c.jsonl", [_corpus_row("n0", "negative")]))
+    predictions = str(_write(tmp_path / "p.jsonl", [{"id": "n0", "flagged": False}]))
+    code, _, err = _run(capsys, "--corpus", corpus, "--predictions", predictions, "--min-recall", "0")
+    assert code == 2
+    assert "recall n/a is below --min-recall 0.0" in err
+
+
+@pytest.mark.parametrize(
+    ("which", "lines", "line", "reason"),
+    [
+        ("corpus", ['{"id": "a", "label": "positive", "source": "revert"}', "{oops"], 2, "bad JSON"),
+        ("corpus", ["[1, 2]"], 1, "not a JSON object"),
+        ("corpus", ['{"label": "positive", "source": "revert"}'], 1, "missing or non-string id"),
+        ("corpus", ['{"id": 7, "label": "positive", "source": "revert"}'], 1, "missing or non-string id"),
+        ("corpus", ['{"id": "a", "label": "maybe", "source": "revert"}'], 1, "label must be one of"),
+        ("corpus", ['{"id": "a", "label": "negative", "source": "nope"}'], 1, "source must be one of"),
+        ("corpus", ['{"id": "a", "label": "negative"}'], 1, "source must be one of"),
+        (
+            "corpus",
+            ['{"id": "a", "label": "negative", "source": "clean-shipped"}'] * 2,
+            2,
+            "duplicate id 'a'",
+        ),
+        ("predictions", ['{"id": "a", "flagged": "yes"}'], 1, "flagged must be true or false"),
+        ("predictions", ['{"id": "a"}'], 1, "flagged must be true or false"),
+        ("predictions", ['{"id": "a", "flagged": true}', "", '{"id": "b", "flagged": true}'], 2, "bad JSON"),
+        ("predictions", ['{"id": "a", "flagged": true}', '{"id": "a", "flagged": false}'], 2, "duplicate id"),
+        ("predictions", ['{"id": "a", "flagged": true, "reason": NaN}'], 1, "bad JSON"),
+        ("predictions", ['{"id": "a", "flagged": true, "score": Infinity}'], 1, "bad JSON"),
+        ("corpus", ['{"id": "a", "label": "positive", "source": "revert", "w": -Infinity}'], 1, "bad JSON"),
+        ("predictions", ["[" * 100_000 + "]" * 100_000], 1, "bad JSON"),
+        ("predictions", ['{"id": "\\ud800", "flagged": true}'], 1, "id is not valid Unicode"),
+        ("corpus", ['{"id": "\\udc00", "label": "positive", "source": "revert"}'], 1, "id is not valid Unicode"),
+        ("corpus", ['{"id": "a", "label": [], "source": "revert"}'], 1, "label must be one of"),
+        ("corpus", ['{"id": "a", "label": {}, "source": "revert"}'], 1, "label must be one of"),
+        ("corpus", ['{"id": "a", "label": "positive", "source": []}'], 1, "source must be one of"),
+        ("corpus", ['{"id": "a", "label": "positive", "source": {"k": 1}}'], 1, "source must be one of"),
+    ],
+)
+def test_malformed_jsonl_exits_1_naming_path_and_line(capsys, tmp_path, which, lines, line, reason):
+    files = {
+        "corpus": tmp_path / "c.jsonl",
+        "predictions": tmp_path / "p.jsonl",
+    }
+    _write(files["corpus"], [_corpus_row("a", "positive")])
+    _write(files["predictions"], [{"id": "a", "flagged": True}])
+    files[which].write_text("\n".join(lines) + "\n", encoding="utf-8")
+    code, out, err = _run(
+        capsys, "--corpus", str(files["corpus"]), "--predictions", str(files["predictions"]), "--json"
+    )
+    assert (code, out) == (1, "")
+    assert err.startswith(f"{files[which]}:{line}: {reason}")
+
+
+def test_invalid_utf8_names_its_line(capsys, tmp_path):
+    corpus = str(_write(tmp_path / "c.jsonl", [_corpus_row("a", "positive"), _corpus_row("b", "negative")]))
+    predictions = tmp_path / "p.jsonl"
+    predictions.write_bytes(b'{"id": "a", "flagged": true}\n{"id": "b", "flagged": false, "reason": "\xff"}\n')
+    code, out, err = _run(capsys, "--corpus", corpus, "--predictions", str(predictions))
+    assert (code, out) == (1, "")
+    assert err.startswith(f"{predictions}:2: not UTF-8")
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"])
+def test_unicode_line_breaks_inside_strings_stay_in_one_record(capsys, tmp_path, separator):
+    corpus = tmp_path / "c.jsonl"
+    corpus.write_text(
+        f'{{"id": "a", "label": "positive", "source": "revert", "summary": "x{separator}y"}}\n',
+        encoding="utf-8",
+    )
+    predictions = tmp_path / "p.jsonl"
+    predictions.write_text(f'{{"id": "a", "flagged": true, "reason": "ok{separator}yes"}}\n', encoding="utf-8")
+    code, out, err = _run(capsys, "--corpus", str(corpus), "--predictions", str(predictions), "--json")
+    assert (code, err) == (0, "")
+    assert json.loads(out)["tp"] == 1
+
+
+def test_carriage_return_whitespace_stays_in_one_record(capsys, tmp_path):
+    corpus = tmp_path / "c.jsonl"
+    corpus.write_bytes(b'{"id": "a",\r"label": "positive", "source": "revert"}\r\n')
+    predictions = tmp_path / "p.jsonl"
+    predictions.write_bytes(b'{"id": "a",\r"flagged": true}\r\n')
+    code, out, err = _run(capsys, "--corpus", str(corpus), "--predictions", str(predictions), "--json")
+    assert (code, err) == (0, "")
+    assert json.loads(out)["tp"] == 1
+
+
+def test_trailing_blank_lines_are_allowed(capsys, tmp_path):
+    corpus = tmp_path / "c.jsonl"
+    corpus.write_text(json.dumps(_corpus_row("a", "positive")) + "\n\n\n", encoding="utf-8")
+    predictions = str(_write(tmp_path / "p.jsonl", [{"id": "a", "flagged": True}]))
+    code, out, _ = _run(capsys, "--corpus", str(corpus), "--predictions", predictions)
+    assert code == 0
+    assert "recall: 1.0000" in out
+
+
+def test_unreadable_file_exits_1(capsys, tmp_path):
+    predictions = str(_write(tmp_path / "p.jsonl", []))
+    code, out, err = _run(capsys, "--corpus", str(tmp_path / "absent.jsonl"), "--predictions", predictions)
+    assert (code, out) == (1, "")
+    assert err.startswith(f"{tmp_path / 'absent.jsonl'}: ")
+
+
+def test_unknown_subcommand_is_a_usage_error(capsys):
+    assert cli.main(["eval-corpus", "unknown"]) == 2
+    assert "expected subcommand: score or export" in capsys.readouterr().err
+
+
+@pytest.fixture
+def snapshot(tmp_path):
+    path = tmp_path / "orch #1.db"
+    make_db(path)
+    ship_at = epoch.read("2026-01-01T00:00:00Z")
+    with closing(sqlite3.connect(path)) as db, db:
+        feeder.ensure_tables(db)
+        for ticket in ("15", "11", "14", "12", "13"):
+            _ship(db, ticket, ship_at, repo=REPO.upper())
+        _ship(db, "15", ship_at + DAY)
+        _ship(db, "16", ship_at + 1)
+        _ship(db, "10", ship_at - 1)
+        _ship(db, "17", ship_at + 6 * DAY)
+        db.execute(
+            "INSERT INTO ticket_transitions (repo, ticket_id, to_state, at, source) "
+            "VALUES (?, '18', 'building', ?, 'test')",
+            (REPO, ship_at + 7 * DAY),
+        )
+        _merged(db, "12", HEAD.upper())
+        _merged(db, "13", "invalid-head")
+        _item(db, "90", 'Revert "#11: change"', ship_at + DAY)
+        _main_fix(db, ship_at + 60, last_head=HEAD, title="Main broke after #11")
+        _item(db, "91", "fix: repair #12 and #13", ship_at + DAY)
+        title = "Contact dev@example.org with ghp_" + "x" * 24
+        _item(db, "92", title, ship_at - DAY, ticket="12")
+        db.executemany(
+            "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, ?, '1', ?)",
+            [(REPO, t, "overruled-finding") for t in ("13", "14", "17", "18")]
+            + [(REPO, "15", "approved")],
+        )
+    return path
+
+
+def _export(db, out, *args):
+    return cli.main(["eval-corpus", "export", "--db", str(db), "--out", str(out), *args])
+
+
+def test_export_orders_one_record_per_shipment_and_prioritizes_positive_sources(snapshot, tmp_path):
+    out = tmp_path / "corpus.jsonl"
+    assert _export(snapshot, out, "--since", "2026-01-01T00:00:00Z") == 0
+    rows = [json.loads(line) for line in out.read_bytes().splitlines()]
+    assert [(row["ticket_id"], row["label"], row["source"]) for row in rows] == [
+        ("11", "positive", "revert"),
+        ("12", "positive", "main-fix"),
+        ("13", "positive", "regression-fix"),
+        ("14", "positive", "overruled-hold"),
+        ("15", "negative", "clean-shipped"),
+        ("17", "positive", "overruled-hold"),
+    ]
+    assert rows[2]["head"] is None
+    assert rows[4]["summary"] == ""
+    assert out.read_bytes() == b"".join(
+        (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode() for row in rows
+    )
+
+
+@pytest.mark.parametrize(
+    ("until", "expected"),
+    [
+        ("2026-01-06T23:59:59Z", ["11", "12", "13", "14"]),
+        ("2026-01-07T23:59:59Z", ["10", "11", "12", "13", "14", "17"]),
+        ("2026-01-08T00:00:01Z", ["10", "11", "12", "13", "14", "15", "16", "17"]),
+    ],
+)
+def test_export_until_bounds_shipments_and_closes_clean_windows(snapshot, tmp_path, until, expected):
+    out = tmp_path / "corpus.jsonl"
+    assert _export(snapshot, out, "--until", until) == 0
+    rows = [json.loads(line) for line in out.read_bytes().splitlines()]
+    assert [row["ticket_id"] for row in rows] == expected
+
+
+def test_export_is_repeatable_read_only_and_redacts_summary_but_keeps_hex_head(snapshot, tmp_path):
+    snapshot.chmod(0o444)
+    before = snapshot.read_bytes()
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    assert _export(snapshot, first) == _export(snapshot, second) == 0
+    assert snapshot.read_bytes() == before
+    assert first.read_bytes() == second.read_bytes()
+    rows = [json.loads(line) for line in first.read_bytes().splitlines()]
+    assert next(row for row in rows if row["ticket_id"] == "12") == {
+        "id": f"{REPO}#12",
+        "repo": REPO,
+        "ticket_id": "12",
+        "head": HEAD.upper(),
+        "label": "positive",
+        "source": "main-fix",
+        "files": [],
+        "summary": "Contact [redacted-email] with [redacted-token]",
+    }
+
+
+def test_export_missing_optional_tables_writes_empty_corpus(tmp_path):
+    db, out = tmp_path / "minimal.db", tmp_path / "corpus.jsonl"
+    with closing(sqlite3.connect(db)) as connection:
+        connection.executescript("""
+            CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo, ticket_id, to_state, at);
+            INSERT INTO ticket_transitions VALUES (1, 'a/b', '1', 'merged', 1), (2, 'a/b', '2', 'building', 900000);
+        """)
+    assert _export(db, out) == 0
+    assert out.read_bytes() == b""
+
+
+def test_export_rejects_output_alias_of_database(snapshot, tmp_path):
+    before = snapshot.read_bytes()
+    alias = tmp_path / "alias"
+    alias.hardlink_to(snapshot)
+    assert _export(snapshot, alias) == 1
+    assert snapshot.read_bytes() == before
+
+
+def test_export_rejects_bad_time_and_missing_database(snapshot, tmp_path, capsys):
+    out = tmp_path / "corpus.jsonl"
+    assert _export(snapshot, out, "--since", "yesterday") == 1
+    assert "--since" in capsys.readouterr().err
+    missing = tmp_path / "missing.db"
+    assert _export(missing, out) == 1
+    assert str(missing) in capsys.readouterr().err
+    assert not missing.exists() and not out.exists()
+
+
+def _git(repo: Path, *args: str) -> str:
+    config = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
+    return subprocess.run(
+        ["git", "-C", str(repo), *config, *args], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def test_export_with_repo_fills_files_and_missing_summary_without_touching_git(snapshot, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    for name in ("z.py", "a/b.py", "ops@example.org.txt", "old.py"):
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_text("x\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "mv", "old.py", "new.py")
+    for name in ("z.py", "a/b.py", "ops@example.org.txt"):
+        (repo / name).write_text("y\n")
+    _git(repo, "commit", "-qam", "Contact dev@example.org about #14")
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        _merged(db, "14", sha.upper())
+        _merged(db, "11", "f" * 40)
+    status = _git(repo, "status", "--porcelain")
+
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    assert _export(snapshot, first, "--repo", str(repo)) == _export(snapshot, second, "--repo", str(repo)) == 0
+    assert first.read_bytes() == second.read_bytes()
+    assert _git(repo, "status", "--porcelain") == status
+    assert _git(repo, "rev-parse", "HEAD").strip() == sha
+
+    rows = {row["ticket_id"]: row for row in map(json.loads, first.read_bytes().splitlines())}
+    assert rows["14"]["files"] == ["[redacted-email]", "a/b.py", "new.py", "old.py", "z.py"]
+    assert rows["14"]["summary"] == "Contact [redacted-email] about #14"
+    assert (rows["11"]["files"], rows["11"]["summary"]) == ([], "")
+    assert (rows["12"]["files"], rows["12"]["summary"]) == ([], "Contact [redacted-email] with [redacted-token]")
+    assert rows["13"]["files"] == []
+
+
+def test_export_with_repo_lists_real_paths_git_would_quote(snapshot, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    names = (
+        "café.txt", "test@example.org", "z.md", 'say "hi"\t.txt', "back\\slash.txt", "two\nlines.txt",
+        "a\rb.txt", "a\nb.txt", "c\r\nd.txt", "test@\rexample.org",
+    )
+    for name in names:
+        (repo / name).write_text("x\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "Ajouter café")
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        _merged(db, "14", sha)
+
+    out = tmp_path / "corpus.jsonl"
+    assert _export(snapshot, out, "--repo", str(repo)) == 0
+    rows = {row["ticket_id"]: row for row in map(json.loads, out.read_bytes().splitlines())}
+    assert rows["14"]["files"] == sorted(map(redact, names))
+    assert rows["14"]["files"][:4] == ["[redacted-email]", "[redacted-email]", "a\nb.txt", "ab.txt"]
+    assert rows["14"]["summary"] == "Ajouter café"
