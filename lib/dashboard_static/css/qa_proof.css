@@ -10,6 +10,9 @@
 .qp-steps{margin:8px 0 0;font:13px/1.5 var(--sans);color:var(--muted);overflow-wrap:anywhere}
 .qp-finding>.qp-text{font-size:13px}
 .qp-shot{margin:0}
+.qp-pre{margin:6px 0 0;max-height:240px;overflow:auto;font:12px/1.5 var(--mono);color:var(--text-2);white-space:pre-wrap;overflow-wrap:anywhere}
+.qp-bars{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.qp-bars>.qa-bar{background:var(--panel)}
 .qp-frame{display:block;box-shadow:0 0 0 1px var(--line)}
 .qp-frame img{display:block;width:100%;height:auto;max-height:360px;object-fit:contain;background:var(--field)}
 .qp-gone{padding:48px 12px;background:var(--field);font:12px/1.5 var(--mono);color:var(--muted);text-align:center}

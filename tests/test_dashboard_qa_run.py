@@ -27,6 +27,14 @@ HARNESS = _patched(PICK_HARNESS, [
      "        rereads: held.filter(t => t.ms === 5000).length,\n"
      "        proof: ids['qa-proof'] && ids['qa-proof'].isConnected ? ids['qa-proof'].html() : null}});"),
     ("  const t = {fn}; held.push(t);", "  const t = {fn, ms}; held.push(t);"),
+    ("  if (String(url).startsWith('/api/')) {\n",
+     "  if (String(url).startsWith('/qa/runs/')) {\n"
+     "    asks.push(url);\n"
+     "    const text = (evalsAnswer || {})[url];\n"
+     "    return Promise.resolve({ok: text !== undefined, status: text !== undefined ? 200 : 404,"
+     " text: () => Promise.resolve(text || '')});\n"
+     "  }\n"
+     "  if (String(url).startsWith('/api/')) {\n"),
     ("    const answer = (evalsAnswer || {})[path] ||",
      "    const given = (evalsAnswer || {})[path];\n"
      "    const answer = (Array.isArray(given) ? (given.length > 1 ? given.shift() : given[0]) : given) ||"),
