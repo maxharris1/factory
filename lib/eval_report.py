@@ -1264,13 +1264,16 @@ WINDOWED_METRICS = (
 )
 
 
-def build_metrics(db: Path, *, since: str | None = None, until: str | None = None) -> Metrics:
-    window = MetricWindow(
+def metric_window(since: str | None, until: str | None) -> MetricWindow:
+    return MetricWindow(
         *(
             None if bound is None else bound.timestamp()
             for bound in (_bound(since, "--since"), _bound(until, "--until"))
         )
     )
+
+
+def open_snapshot(db: Path) -> sqlite3.Connection:
     if not db.is_file():
         raise EvalError(f"database not found: {db}")
     try:
@@ -1281,7 +1284,15 @@ def build_metrics(db: Path, *, since: str | None = None, until: str | None = Non
     if magic == b"\x1f\x8b":
         raise EvalError(f"{db} is gzip-compressed; decompress it first: gunzip -k {db}")
     try:
-        connection = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+        return sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        raise EvalError(f"{db}: {exc}") from exc
+
+
+def build_metrics(db: Path, *, since: str | None = None, until: str | None = None) -> Metrics:
+    window = metric_window(since, until)
+    connection = open_snapshot(db)
+    try:
         directory = db.resolve().parent
         connection.create_function(
             "job_detail",
@@ -1289,9 +1300,6 @@ def build_metrics(db: Path, *, since: str | None = None, until: str | None = Non
             lambda job_id, detail: load_job_detail(directory, str(job_id), detail),
             deterministic=True,
         )
-    except sqlite3.Error as exc:
-        raise EvalError(f"{db}: {exc}") from exc
-    try:
         tables = {
             str(row[0])
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")

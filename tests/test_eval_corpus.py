@@ -1,9 +1,14 @@
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from lib import cli
+from lib import cli, epoch
+from lib.feeder import store as feeder
+from tests.test_dashboard import make_db
+from tests.test_post_ship import DAY, HEAD, REPO, _item, _main_fix, _merged, _ship
 
 
 def _write(path: Path, rows: list) -> Path:
@@ -209,5 +214,125 @@ def test_unreadable_file_exits_1(capsys, tmp_path):
 
 
 def test_unknown_subcommand_is_a_usage_error(capsys):
-    assert cli.main(["eval-corpus", "export"]) == 2
-    assert "expected subcommand: score" in capsys.readouterr().err
+    assert cli.main(["eval-corpus", "unknown"]) == 2
+    assert "expected subcommand: score or export" in capsys.readouterr().err
+
+
+@pytest.fixture
+def snapshot(tmp_path):
+    path = tmp_path / "orch #1.db"
+    make_db(path)
+    ship_at = epoch.read("2026-01-01T00:00:00Z")
+    with closing(sqlite3.connect(path)) as db, db:
+        feeder.ensure_tables(db)
+        for ticket in ("15", "11", "14", "12", "13"):
+            _ship(db, ticket, ship_at, repo=REPO.upper())
+        _ship(db, "15", ship_at + DAY)
+        _ship(db, "16", ship_at + 1)
+        _ship(db, "10", ship_at - 1)
+        _ship(db, "17", ship_at + 6 * DAY)
+        db.execute(
+            "INSERT INTO ticket_transitions (repo, ticket_id, to_state, at, source) "
+            "VALUES (?, '18', 'building', ?, 'test')",
+            (REPO, ship_at + 7 * DAY),
+        )
+        _merged(db, "12", HEAD.upper())
+        _merged(db, "13", "invalid-head")
+        _item(db, "90", 'Revert "#11: change"', ship_at + DAY)
+        _main_fix(db, ship_at + 60, last_head=HEAD, title="Main broke after #11")
+        _item(db, "91", "fix: repair #12 and #13", ship_at + DAY)
+        title = "Contact dev@example.org with ghp_" + "x" * 24
+        _item(db, "92", title, ship_at - DAY, ticket="12")
+        db.executemany(
+            "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) VALUES (?, ?, '1', ?)",
+            [(REPO, t, "overruled-finding") for t in ("13", "14", "17", "18")]
+            + [(REPO, "15", "approved")],
+        )
+    return path
+
+
+def _export(db, out, *args):
+    return cli.main(["eval-corpus", "export", "--db", str(db), "--out", str(out), *args])
+
+
+def test_export_orders_one_record_per_shipment_and_prioritizes_positive_sources(snapshot, tmp_path):
+    out = tmp_path / "corpus.jsonl"
+    assert _export(snapshot, out, "--since", "2026-01-01T00:00:00Z") == 0
+    rows = [json.loads(line) for line in out.read_bytes().splitlines()]
+    assert [(row["ticket_id"], row["label"], row["source"]) for row in rows] == [
+        ("11", "positive", "revert"),
+        ("12", "positive", "main-fix"),
+        ("13", "positive", "regression-fix"),
+        ("14", "positive", "overruled-hold"),
+        ("15", "negative", "clean-shipped"),
+        ("17", "positive", "overruled-hold"),
+    ]
+    assert rows[2]["head"] is None
+    assert rows[4]["summary"] == ""
+    assert out.read_bytes() == b"".join(
+        (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode() for row in rows
+    )
+
+
+@pytest.mark.parametrize(
+    ("until", "expected"),
+    [
+        ("2026-01-06T23:59:59Z", ["11", "12", "13", "14"]),
+        ("2026-01-07T23:59:59Z", ["10", "11", "12", "13", "14", "17"]),
+        ("2026-01-08T00:00:01Z", ["10", "11", "12", "13", "14", "15", "16", "17"]),
+    ],
+)
+def test_export_until_bounds_shipments_and_closes_clean_windows(snapshot, tmp_path, until, expected):
+    out = tmp_path / "corpus.jsonl"
+    assert _export(snapshot, out, "--until", until) == 0
+    rows = [json.loads(line) for line in out.read_bytes().splitlines()]
+    assert [row["ticket_id"] for row in rows] == expected
+
+
+def test_export_is_repeatable_read_only_and_redacts_summary_but_keeps_hex_head(snapshot, tmp_path):
+    snapshot.chmod(0o444)
+    before = snapshot.read_bytes()
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    assert _export(snapshot, first) == _export(snapshot, second) == 0
+    assert snapshot.read_bytes() == before
+    assert first.read_bytes() == second.read_bytes()
+    rows = [json.loads(line) for line in first.read_bytes().splitlines()]
+    assert next(row for row in rows if row["ticket_id"] == "12") == {
+        "id": f"{REPO}#12",
+        "repo": REPO,
+        "ticket_id": "12",
+        "head": HEAD.upper(),
+        "label": "positive",
+        "source": "main-fix",
+        "files": [],
+        "summary": "Contact [redacted-email] with [redacted-token]",
+    }
+
+
+def test_export_missing_optional_tables_writes_empty_corpus(tmp_path):
+    db, out = tmp_path / "minimal.db", tmp_path / "corpus.jsonl"
+    with closing(sqlite3.connect(db)) as connection:
+        connection.executescript("""
+            CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo, ticket_id, to_state, at);
+            INSERT INTO ticket_transitions VALUES (1, 'a/b', '1', 'merged', 1), (2, 'a/b', '2', 'building', 900000);
+        """)
+    assert _export(db, out) == 0
+    assert out.read_bytes() == b""
+
+
+def test_export_rejects_output_alias_of_database(snapshot, tmp_path):
+    before = snapshot.read_bytes()
+    alias = tmp_path / "alias"
+    alias.hardlink_to(snapshot)
+    assert _export(snapshot, alias) == 1
+    assert snapshot.read_bytes() == before
+
+
+def test_export_rejects_bad_time_and_missing_database(snapshot, tmp_path, capsys):
+    out = tmp_path / "corpus.jsonl"
+    assert _export(snapshot, out, "--since", "yesterday") == 1
+    assert "--since" in capsys.readouterr().err
+    missing = tmp_path / "missing.db"
+    assert _export(missing, out) == 1
+    assert str(missing) in capsys.readouterr().err
+    assert not missing.exists() and not out.exists()
