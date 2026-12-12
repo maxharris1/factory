@@ -626,20 +626,23 @@ def test_lane_feed_names_replay_checkpoints_or_none(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     _seed(db, detail={})
     with sqlite3.connect(db) as connection:
-        for index, runner, has_browser in (
-            (1, "local-docker", 1),
-            (2, "claude-cloud", 1),
-            (3, "claude-cloud", None),
-            (4, "local-docker", 0),
+        for index, runner, has_browser, agent_url in (
+            (1, "local-docker", 1, None),
+            (2, "claude-cloud", 1, None),
+            (3, "claude-cloud", None, None),
+            (4, "local-docker", 0, None),
+            (5, "claude-cloud", None, "https://cursor.com/agents?id=bc-5"),
+            (6, "local-docker", None, "https://cursor.com/agents?id=bc-6"),
         ):
-            _add_lane(connection, lane_id=_lane_id(index), slice_no=index, lane_no=index, runner=runner)
+            _add_lane(connection, lane_id=_lane_id(index), slice_no=index, lane_no=index, runner=runner,
+                      agent_url=agent_url)
             if has_browser is not None:
                 _add_telemetry(connection, job_id=_lane_id(index), has_browser=has_browser)
 
     detail = _detail(db)
 
     assert detail is not None
-    assert [lane["feed"] for lane in detail["lanes"]] == ["replay", "checkpoints", None, None]
+    assert [lane["feed"] for lane in detail["lanes"]] == ["replay", "checkpoints", None, None, "checkpoints", None]
 
 
 def test_lane_untrusted_strings_are_scrubbed_and_capped(tmp_path: Path) -> None:
