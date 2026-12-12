@@ -393,6 +393,18 @@ def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float, evidence
                 "first_seen_at, seen_at, ticket_id) VALUES (?, ?, 'github', ?, 'claude', 'fed', 'low', ?, ?, ?, ?)",
                 (REPO.lower(), ticket, TITLES[ticket], at["intake"], at["intake"], at["intake"], ticket),
             )
+        merged = walked(TICKETS[1][4], now)["merged"]
+        connection.execute(
+            "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, bug, issue_created_at, "
+            "first_seen_at, seen_at) VALUES (?, '7', 'github', 'fix: keep QA evidence links after #5', 'claude', "
+            "'closed', 'low', 1, ?, ?, ?)",
+            (REPO.lower(), merged + 20, merged + 20, merged + 20),
+        )
+        connection.execute(
+            "INSERT INTO feeder_main_fix (marker, repo, base, state, issue, last_head, filed_at, title, body) "
+            "VALUES ('qa-lane-main-fix', ?, 'main', 'closed', 8, ?, ?, 'Main is red', 'Broken after #5.')",
+            (REPO, "0" * 40, merged + 30),
+        )
     at = walked(TICKETS[0][4], now)
     for state, action, recipient, handoff in IN_FLIGHT:
         clock[0] = at[state] + 5
