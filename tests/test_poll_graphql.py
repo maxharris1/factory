@@ -4,6 +4,7 @@ import pytest
 
 from lib.dispatch.types import FailedCheck
 from lib.github_actions import CheckFacts, GhResult, check_facts_from_rollup
+from lib.poll.graphql import PULL_KEYS, parse_pull
 from tests.test_github_actions import CHECKS, HEAD, REPO, STATUS, WORKFLOW_RUNS, adapter, pr_workflow_runs, served
 
 
@@ -275,3 +276,105 @@ def test_facts_for_another_head_read_rest():
     _assert_same(via, rest)
     assert via.status == "success"
     assert gh.keys() == [CHECKS, STATUS]
+
+
+BASE = "2b954628a960aaef81d7b2d4521929579f3541e6"
+
+
+def _payload(**overrides):
+    payload = {
+        "number": 12, "state": "OPEN", "isDraft": False, "updatedAt": "2026-12-11T12:03:00Z",
+        "title": "Add snapshots", "body": "", "url": "https://github.com/owner/repo/pull/12",
+        "headRefName": "feature", "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": BASE,
+        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+        "additions": 95, "deletions": 3, "changedFiles": 2, "closedAt": None,
+        "commitCount": {"totalCount": 4},
+        "labels": {"totalCount": 2, "pageInfo": {"hasNextPage": False}, "nodes": [{"name": "risk"}, {"name": "hold"}]},
+        "comments": {"totalCount": 1, "nodes": [{"databaseId": 5, "updatedAt": "2026-12-11T12:04:00Z"}]},
+        "reviews": {"totalCount": 0},
+        "commits": {"nodes": [{"commit": _commit(_action())}]},
+    }
+    return payload | overrides
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({"state": "OPEN"}, {"state": "open", "merged": False}),
+        ({"state": "CLOSED"}, {"state": "closed", "merged": False}),
+        ({"state": "MERGED"}, {"state": "closed", "merged": True}),
+        ({"mergeable": "MERGEABLE"}, {"mergeable": True}),
+        ({"mergeable": "CONFLICTING"}, {"mergeable": False}),
+        ({"mergeable": "UNKNOWN"}, {"mergeable": None}),
+        ({"mergeStateStatus": "BEHIND"}, {"mergeable_state": "behind"}),
+        ({"mergeStateStatus": "BLOCKED"}, {"mergeable_state": "blocked"}),
+        ({"mergeStateStatus": "CLEAN"}, {"mergeable_state": "clean"}),
+        ({"mergeStateStatus": "DIRTY"}, {"mergeable_state": "dirty"}),
+        ({"mergeStateStatus": "DRAFT"}, {"mergeable_state": "draft"}),
+        ({"mergeStateStatus": "HAS_HOOKS"}, {"mergeable_state": "has_hooks"}),
+        ({"mergeStateStatus": "UNKNOWN"}, {"mergeable_state": "unknown"}),
+        ({"mergeStateStatus": "UNSTABLE"}, {"mergeable_state": "unstable"}),
+    ],
+)
+def test_maps_each_enum(overrides, expected):
+    pull = parse_pull("12", _payload(**overrides)).pull
+
+    assert {key: pull[key] for key in expected} == expected
+
+
+def test_parses_a_full_payload():
+    payload = _payload()
+
+    snapshot = parse_pull("12", payload)
+
+    assert snapshot.number == "12"
+    assert snapshot.pull == {
+        "number": 12, "state": "open", "merged": False, "draft": False,
+        "title": "Add snapshots", "body": None, "html_url": "https://github.com/owner/repo/pull/12",
+        "head": {"ref": "feature", "sha": HEAD}, "base": {"ref": "main", "sha": BASE},
+        "mergeable": True, "mergeable_state": "clean",
+        "additions": 95, "deletions": 3, "changed_files": 2, "commits": 4, "closed_at": None,
+    }
+    assert snapshot.pull.keys() == PULL_KEYS
+    assert snapshot.labels == ("hold", "risk")
+    assert snapshot.checks == check_facts_from_rollup(HEAD, _commit(_action()))
+    assert snapshot.fingerprint == json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def test_a_new_comment_changes_the_fingerprint():
+    comments = {"totalCount": 2, "nodes": [
+        {"databaseId": 5, "updatedAt": "2026-12-11T12:04:00Z"},
+        {"databaseId": 6, "updatedAt": "2026-12-11T12:05:00Z"},
+    ]}
+
+    assert parse_pull("12", _payload(comments=comments)).fingerprint != parse_pull("12", _payload()).fingerprint
+
+
+def _truncated_contexts():
+    commit = _commit(_action())
+    commit["statusCheckRollup"]["contexts"]["pageInfo"]["hasNextPage"] = True
+    return {"nodes": [{"commit": commit}]}
+
+
+def _unknown_conclusion():
+    return {"nodes": [{"commit": _commit(_action() | {"conclusion": "EXPLODED"})}]}
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({"state": "DRAFTED"}, id="unknown-state"),
+        pytest.param({"mergeable": "MAYBE"}, id="unknown-mergeable"),
+        pytest.param({"mergeStateStatus": "STALLED"}, id="unknown-merge-state"),
+        pytest.param(
+            {"labels": {"totalCount": 101, "pageInfo": {"hasNextPage": True}, "nodes": [{"name": "risk"}]}},
+            id="truncated-labels",
+        ),
+        pytest.param({"commits": _truncated_contexts()}, id="truncated-contexts"),
+        pytest.param({"headRefOid": "0" * 40}, id="wrong-head"),
+        pytest.param({"commits": {"nodes": []}}, id="no-last-commit"),
+        pytest.param({"commits": _unknown_conclusion()}, id="unknown-conclusion"),
+    ],
+)
+def test_unmappable_pull_is_none(overrides):
+    assert parse_pull("12", _payload(**overrides)) is None
