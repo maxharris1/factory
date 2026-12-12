@@ -2,16 +2,18 @@ import json
 import re
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import replace
 
 import pytest
 
-from lib.dispatch.types import FailedCheck, TicketRef
+from lib.dispatch.types import FailedCheck, TicketRef, TrackedTicket
 from lib.github_actions import CheckFacts, GhResult, GitHubAdapterError, GitHubReviewActions, check_facts_from_rollup
-from lib.orch_yml import OrchConfig, Project
+from lib.orch_yml import LinearConfig, OrchConfig, Project
 from lib.poll.graphql import PULL_KEYS, SNAPSHOT_FIELDS, fetch_snapshots, parse_pull
-from lib.poll_source import LivePollSource
+from lib.poll_source import HTTPResult, LivePollSource
 from tests.test_github_actions import CHECKS, HEAD, REPO, STATUS, WORKFLOW_RUNS, adapter, pr_workflow_runs, served
-from tests.test_live_poll import FakeGh
+from tests.test_live_poll import FakeGh, linear_issue
+from tests.test_poll_tracked_read_cost import REPO as WIDGETS
 from tests.test_poll_tracked_read_cost import FULL_READ, NO_READ, SNAPSHOT_READ, GitHub, Poller, Pull, add_comment, push
 
 
@@ -580,6 +582,111 @@ def test_a_new_comment_changes_the_fingerprint_not_the_pull():
 
     assert after.fingerprint != before.fingerprint
     assert after.pull == before.pull
+
+
+GADGETS = "acme/gadgets"
+LINEAR_REF = TicketRef(GADGETS, "AUT-42", "linear", pr_number="22")
+
+
+class GadgetsAsWidgets:
+    def __init__(self, widgets: GitHub, gadgets: GitHub):
+        self.widgets, self.gadgets = widgets, gadgets
+
+    def __call__(self, argv, timeout):
+        if not any(GADGETS in part or part == "name=gadgets" for part in argv):
+            return self.widgets(argv, timeout)
+        renamed = [part.replace(GADGETS, WIDGETS).replace("name=gadgets", "name=widgets") for part in argv]
+        return self.gadgets(renamed, timeout)
+
+
+def _linear_issue_transport(url, headers, body, timeout):
+    issue = linear_issue()
+    del issue["gitBranchName"]
+    return HTTPResult(200, json.dumps({"data": {"issue": issue}}))
+
+
+def _two_project_poller(widgets: GitHub, gadgets: GitHub, refs: tuple[TicketRef, ...]) -> Poller:
+    poller = Poller(widgets)
+    poller.refs = refs
+    poller.source = LivePollSource(
+        OrchConfig(
+            poll_seconds=60,
+            projects=(
+                Project(WIDGETS, factory_ref="main"),
+                Project(GADGETS, factory_ref="main", linear_project_ids=frozenset({"project-1"})),
+            ),
+            linear=LinearConfig("LINEAR_KEY"),
+            trusted_logins={"grok-login": frozenset({"grok-bot"})},
+            trusted_linear_users={"linear:user-1": frozenset({"grok-bot"})},
+        ),
+        environ={"LINEAR_KEY": "key"},
+        gh_runner=GadgetsAsWidgets(widgets, gadgets),
+        linear_transport=_linear_issue_transport,
+        clock=lambda: poller.now,
+        sleep=lambda seconds: None,
+        deferral_sink=poller.deferrals.append,
+    )
+    return poller
+
+
+def _cycle(poller: Poller, *githubs: GitHub) -> dict[str, TrackedTicket]:
+    for github in githubs:
+        github.calls.clear()
+    return poller.cycle()
+
+
+def test_tracked_reads_after_the_first_take_one_graphql_call_per_repo_linear_included():
+    widgets = GitHub(*(Pull(number, head=sha * 40) for number, sha in ((12, "a"), (13, "b"), (14, "c"))))
+    gadgets = GitHub(Pull(21, head="d" * 40), Pull(22, head="e" * 40))
+    refs = (
+        *(TicketRef(WIDGETS, number, "github") for number in ("12", "13", "14")),
+        TicketRef(GADGETS, "21", "github"),
+        LINEAR_REF,
+    )
+    poller = _two_project_poller(widgets, gadgets, refs)
+    first = _cycle(poller, widgets, gadgets)
+    gadgets.pulls["22"].check_runs[0]["status"] = "in_progress"
+    gadgets.pulls["22"].check_runs[0]["conclusion"] = None
+    gadgets.pulls["22"].labels = ["orch:state/reviewing"]
+
+    second = _cycle(poller, widgets, gadgets)
+
+    assert widgets.calls["probe", "-"] == gadgets.calls["probe", "-"] == 1
+    assert [widgets.reads(number) for number in ("12", "13", "14")] == [SNAPSHOT_READ] * 3
+    assert [gadgets.reads(number) for number in ("21", "22")] == [SNAPSHOT_READ] * 2
+    assert first["AUT-42"].ci[first["AUT-42"].current_head].status == "success"
+    assert second["AUT-42"].ci[second["AUT-42"].current_head].status == "pending"
+    assert second["AUT-42"].labels == ("orch:state/reviewing",)
+    assert poller.deferrals == []
+
+
+def test_a_failed_chunk_of_linear_refs_alone_reads_rest_with_no_deferral():
+    widgets = GitHub()
+    gadgets = GitHub(Pull(22, head="e" * 40))
+    poller = _two_project_poller(widgets, gadgets, (LINEAR_REF,))
+    first = _cycle(poller, widgets, gadgets)
+    gadgets.probe_down = True
+
+    second = _cycle(poller, widgets, gadgets)
+
+    assert gadgets.calls["probe", "-"] == 1
+    assert gadgets.reads("22") == FULL_READ
+    assert second["AUT-42"] == first["AUT-42"]
+    assert poller.deferrals == []
+
+
+def test_closed_refs_are_read_fresh_and_never_join_the_batch():
+    widgets = GitHub()
+    gadgets = GitHub(Pull(21, head="d" * 40), Pull(22, head="e" * 40))
+    github_ref = TicketRef(GADGETS, "21", "github")
+    poller = _two_project_poller(widgets, gadgets, (github_ref, LINEAR_REF))
+    _cycle(poller, widgets, gadgets)
+    poller.refs = tuple(replace(ref, closed=True) for ref in poller.refs)
+
+    _cycle(poller, widgets, gadgets)
+
+    assert gadgets.calls["probe", "-"] == 0
+    assert [gadgets.reads(number) for number in ("21", "22")] == [FULL_READ] * 2
 
 
 class TwoRepoGitHub(GitHub):
