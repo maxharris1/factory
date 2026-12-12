@@ -231,10 +231,14 @@ def fed_untracked(
 
 
 def interrupted_feeds(connection: sqlite3.Connection) -> list[tuple[str, str, str, int]]:
-    """(repo, issue, tracker, pr_number) of each in-flight row that recorded a PR."""
+    """(repo, issue, tracker, pr_number) of each unsettled row that recorded a PR.
+
+    A split parent is left out: it settles when its last part merges, not from its own PR.
+    """
     rows = connection.execute(
         f"SELECT repo, issue, tracker, pr_number FROM {FEEDER_TABLE} "
-        f"WHERE state IN {IN_FLIGHT!r} AND pr_number IS NOT NULL ORDER BY repo, issue"
+        f"WHERE state NOT IN ({_FINAL_SQL}, 'split-parent') AND pr_number IS NOT NULL "
+        "ORDER BY repo, issue"
     ).fetchall()
     return [(str(repo), str(issue), str(tracker), int(pr)) for repo, issue, tracker, pr in rows]
 

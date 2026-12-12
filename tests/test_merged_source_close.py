@@ -512,7 +512,10 @@ def test_a_split_parent_never_fed_is_found_through_its_default_branch_pulls(
     assert issue(github)["state"] == "open"
 
 
-def interrupted_feed_leaves_intake(tmp_path: Path, *, dev: bool = False, **pull: object):
+def interrupted_feed_leaves_intake(
+    tmp_path: Path, *, dev: bool = False, refused: bool = False, split_parent: bool = False,
+    **pull: object,
+):
     """The labels call fails after PR is recorded; the PR then lands and the issue leaves intake."""
     feeder, queue, github, clock = board(tmp_path, dev=dev)
     dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
@@ -522,6 +525,19 @@ def interrupted_feed_leaves_intake(tmp_path: Path, *, dev: bool = False, **pull:
     dispatcher.poll_once(FeederSource(github))
     assert rows(queue.path)[str(ISSUE)]["state"] == "error"
     assert rows(queue.path)[str(ISSUE)]["pr_number"] == str(PR)
+    if refused:
+        config = feeder.config
+        feeder.config = replace(config, refused_harnesses=("claude",))
+        clock[0] += 60
+        dispatcher.poll_once(FeederSource(github))
+        assert rows(queue.path)[str(ISSUE)]["state"] == "waiting-blocked"
+        assert rows(queue.path)[str(ISSUE)]["pr_number"] == str(PR)
+        feeder.config = config
+    if split_parent:
+        with sqlite3.connect(queue.path) as connection:
+            connection.execute(
+                "UPDATE feeder_items SET state = 'split-parent' WHERE issue = ?", (str(ISSUE),)
+            )
     github.pulls[(REPO, PR)].update(pull)
     if pull.get("merged") and not dev:
         issue(github).update(state="closed", reason="completed")
@@ -572,4 +588,23 @@ def test_an_interrupted_feed_whose_pr_is_open_after_leaving_intake_is_left_alone
     queue, github = interrupted_feed_leaves_intake(tmp_path)
 
     assert rows(queue.path)[str(ISSUE)]["state"] == "error"
+    assert writes(github) == []
+
+
+def test_a_refused_feed_whose_source_left_intake_before_the_merge_settles_it(
+    tmp_path: Path,
+) -> None:
+    queue, github = interrupted_feed_leaves_intake(tmp_path, refused=True, merged=True)
+
+    row = rows(queue.path)[str(ISSUE)]
+    assert (row["state"], row["error"]) == ("closed", f"PR #{PR} is merged")
+    assert unsettled(queue) == []
+    assert "factory:ready" not in issue(github)["labels"]
+    assert writes(github) == [f"unlabel:{REPO}#{ISSUE}:factory:ready"]
+
+
+def test_a_split_parent_row_is_not_settled_from_its_own_closed_pr(tmp_path: Path) -> None:
+    queue, github = interrupted_feed_leaves_intake(tmp_path, split_parent=True, state="closed")
+
+    assert rows(queue.path)[str(ISSUE)]["state"] == "split-parent"
     assert writes(github) == []
