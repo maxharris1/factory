@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import getpass
 import json
 import os
@@ -12,7 +13,6 @@ import sqlite3
 import stat
 import sys
 import time
-import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -516,41 +516,68 @@ def _wait_brief(argv: list[str]) -> int:
     return 0
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _reserve(fd: int, size: int) -> None:
+    fallocate = getattr(os, "posix_fallocate", None)
+    if fallocate is not None:
+        try:
+            fallocate(fd, 0, size)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EOPNOTSUPP, errno.EINVAL):
+                raise
+    os.ftruncate(fd, size)
+
+
 def _write_predictions(out: Path, db: Path, records: list[dict]) -> None:
+    """Rewrite --out in place so it keeps its inode, mode, owner, ACL and xattrs.
+
+    The new size is reserved before any byte changes, so a full disk or a file size limit fails with the
+    previous file intact. A later write error puts the previous bytes back; a new file is removed.
+    """
     if out.exists() and out.samefile(db):
         raise ValueError("--out must differ from --db")
+    data = "".join(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n" for record in records).encode()
     try:
-        current = out.stat()
-    except FileNotFoundError:
-        current = None
-    if current is not None and not stat.S_ISREG(current.st_mode):
-        with out.open("w", encoding="utf-8", newline="\n") as handle:
-            for record in records:
-                handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
-        return
-    if current is None:
-        umask = os.umask(0)
-        os.umask(umask)
-        mode = 0o666 & ~umask
-    else:
-        # Opening without O_TRUNC raises PermissionError for a write-protected file and leaves its bytes alone.
-        os.close(os.open(out, os.O_WRONLY))
-        mode = stat.S_IMODE(current.st_mode)
-    temporary = out.with_name(f".{out.name}.{uuid.uuid4().hex}.tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        created = True
+    except FileExistsError:
+        fd = os.open(out, os.O_WRONLY)
+        created = False
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            for record in records:
-                handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
-            handle.flush()
-            if current is not None:
-                written = os.fstat(handle.fileno())
-                if (written.st_uid, written.st_gid) != (current.st_uid, current.st_gid):
-                    os.fchown(handle.fileno(), current.st_uid, current.st_gid)
-            os.fchmod(handle.fileno(), mode)
-        os.replace(temporary, out)
+        current = os.fstat(fd)
+        if not stat.S_ISREG(current.st_mode):
+            _write_all(fd, data)
+            return
+        previous = None
+        if not created:
+            with contextlib.suppress(OSError):
+                previous = out.read_bytes()
+        started = False
+        try:
+            if len(data) > current.st_size:
+                _reserve(fd, len(data))
+            started = True
+            _write_all(fd, data)
+            os.ftruncate(fd, len(data))
+        except BaseException:
+            with contextlib.suppress(OSError):
+                if created:
+                    out.unlink()
+                elif not started:
+                    os.ftruncate(fd, current.st_size)
+                elif previous is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _write_all(fd, previous)
+                    os.ftruncate(fd, len(previous))
+            raise
     finally:
-        temporary.unlink(missing_ok=True)
+        os.close(fd)
 
 
 def _security_scan(argv: list[str]) -> int:
