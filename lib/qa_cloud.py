@@ -1804,8 +1804,8 @@ class QaWorker:
             pending = {kind: key for kind, key in halves.items() if key not in stream.settled}
             if not pending or (len(halves) == 1 and wait(next(iter(halves.values())))):
                 continue
-            frame_key = _entry_key(row.lane_id, f"checkpoint/{sid}/frame")
-            note_key = _entry_key(row.lane_id, f"checkpoint/{sid}/note")
+            frame_key = checkpoint_key(row.lane_id, sid, "frame")
+            note_key = checkpoint_key(row.lane_id, sid, "note")
             image = None
             if "png" in pending and frame_key not in stream.written:
                 try:
@@ -1839,13 +1839,14 @@ class QaWorker:
                 )
                 if frame_id is not None:
                     if not emit(
-                        "browser", frame_id=frame_id, url="", action="checkpoint", key_moment=True, id=frame_key
+                        "browser", frame_id=frame_id, url="", action="checkpoint", key_moment=True,
+                        scenario=sid, id=frame_key,
                     ):
                         return False
                     browser = True
             if checkpoint is not None and note_key not in stream.written:
                 text = replay.scrub(checkpoint[1], CHECKPOINT_NOTE_TEXT)
-                if not emit("assistant", text=text, id=note_key):
+                if not emit("assistant", text=text, scenario=sid, id=note_key):
                     return False
                 activity = text[:LIVE_ACTIVITY_LIMIT]
             stream.settled.update(pending.values())
@@ -2516,6 +2517,17 @@ def _png_ok(data: bytes) -> bool:
 
 def _entry_key(lane_id: str, entry_id: str) -> str:
     return hashlib.sha256(f"{lane_id}\0{entry_id}".encode("utf-8", errors="replace")).hexdigest()[:32]
+
+
+def checkpoint_key(lane_id: str, sid: str, half: Literal["frame", "note"]) -> str:
+    return _entry_key(lane_id, f"checkpoint/{sid}/{half}")
+
+
+def checkpoint_keys(lane_id: str, scenarios: Sequence[str]) -> dict[str, str]:
+    return {
+        checkpoint_key(lane_id, s_id(item), half): qa_id(s_id(item))
+        for item in scenarios for half in ("frame", "note")
+    }
 
 
 def _written(path: Path) -> tuple[int, set[str]]:

@@ -230,8 +230,10 @@ DRAWER_REPLAY_BROWSER = (
 DRAWER_QA_RUN = "4444444444444444" * 2
 DRAWER_QA_LIVE_RUN = "4444444444444445" * 2
 DRAWER_QA_CLOUD_RUN = "4444444444444446" * 2
+DRAWER_QA_NOTE_RUN = "4444444444444447" * 2
 DRAWER_QA_COMMENT = "9000000044"
-DRAWER_QA_LANES = {"live": "aaaa4444bbbb4444" * 2, "done": "cccc4444dddd4444" * 2, "cloud": "eeee4444ffff4444" * 2}
+DRAWER_QA_LANES = {"live": "aaaa4444bbbb4444" * 2, "done": "cccc4444dddd4444" * 2, "cloud": "eeee4444ffff4444" * 2,
+                   "note": "eeee4444aaaa4444" * 2}
 DRAWER_QA_LIVE_COMMENT = "9000000045"
 DRAWER_QA_LIVE_SCENARIOS = tuple(
     {"id": qa, "criterion": f"ac-{n}", "steps": f"Open the run view and check criterion {n}.",
@@ -240,13 +242,18 @@ DRAWER_QA_LIVE_SCENARIOS = tuple(
 )
 DRAWER_QA_CLOUD_SCENARIOS = json.dumps([f"qa-{n}" for n in range(1, 5)])
 DRAWER_QA_AGENT_URLS = {"done": "https://cursor.com/agents?id=bc-qa-drawer-done",
-                        "cloud": "https://claude.ai/code/session_qa-drawer-cloud"}
+                        "cloud": "https://claude.ai/code/session_qa-drawer-cloud",
+                        "note": "https://claude.ai/code/session_qa-drawer-note"}
 DRAWER_QA_LIVE_TRANSCRIPT = (
     (0.0, {"kind": "assistant", "text": "Checking QA lane live stream."}),
     (1.0, {"kind": "browser", "frame_id": "000001", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/qa-live-1",
            "action": "navigate", "key_moment": True}),
     (2.0, {"kind": "browser", "frame_id": "000002", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/qa-live-2",
            "action": "click", "key_moment": True}),
+)
+DRAWER_QA_NOTE_TRANSCRIPT = (
+    (0.0, {"kind": "scenario", "id": "s-1", "phase": "end", "result": "inconclusive"}),
+    (1.0, {"kind": "assistant", "text": "The page never loaded, so there is no screenshot.", "scenario": "s-1"}),
 )
 DRAWER_QA_DONE_TRANSCRIPT = (
     (0.0, {"kind": "assistant", "text": "Finished QA lane replay stream."}),
@@ -560,6 +567,8 @@ def seed_drawer_qa_lanes(
              None, now - 50, None, None),
             (DRAWER_QA_CLOUD_RUN, REPO, "qa-drawer-head", "claude-cloud", "qa-drawer-job-4-cloud", "running", None,
              None, now - 40, None, None),
+            (DRAWER_QA_NOTE_RUN, REPO, "qa-drawer-note-head", "claude-cloud", "qa-drawer-job-4-note", "running", None,
+             None, now - 40, None, None),
         ],
     )
     connection.executemany(
@@ -573,11 +582,14 @@ def seed_drawer_qa_lanes(
              None, "running", None, now - 45, None),
             (DRAWER_QA_LANES["cloud"], DRAWER_QA_CLOUD_RUN, "qa-drawer-job-4-cloud", 3, DRAWER_QA_CLOUD_SCENARIOS,
              "claude-cloud", DRAWER_QA_AGENT_URLS["cloud"], "running", None, now - 35, None),
+            (DRAWER_QA_LANES["note"], DRAWER_QA_NOTE_RUN, "qa-drawer-job-4-note", 4, DRAWER_QA_CLOUD_SCENARIOS,
+             "claude-cloud", DRAWER_QA_AGENT_URLS["note"], "running", None, now - 35, None),
         ],
     )
     for key, runner, finished_at, records in (
         ("done", "cursor-cloud", now - 20, DRAWER_QA_DONE_TRANSCRIPT),
         ("live", "local-docker", None, DRAWER_QA_LIVE_TRANSCRIPT),
+        ("note", "claude-cloud", None, DRAWER_QA_NOTE_TRANSCRIPT),
     ):
         lane_id = DRAWER_QA_LANES[key]
         directory = replay / lane_id

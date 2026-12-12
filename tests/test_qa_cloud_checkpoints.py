@@ -69,6 +69,7 @@ def test_one_poll_turns_a_checkpoint_pair_into_scenario_browser_and_assistant_ev
         "s-1", "end", "verified",
     )
     assert (by_kind["browser"]["action"], by_kind["browser"]["key_moment"]) == ("checkpoint", True)
+    assert (by_kind["browser"]["scenario"], by_kind["assistant"]["scenario"]) == ("s-1", "s-1")
     assert by_kind["assistant"]["text"] == "the title shows"
     browser = replay_root / "qa" / lane_id(lab) / "browser"
     frame_id = by_kind["browser"]["frame_id"]

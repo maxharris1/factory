@@ -1381,12 +1381,14 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
         live_lane = fixture.DRAWER_QA_LANES["live"]
         done_lane = fixture.DRAWER_QA_LANES["done"]
         cloud_lane = fixture.DRAWER_QA_LANES["cloud"]
+        note_lane = fixture.DRAWER_QA_LANES["note"]
         held_head, held_base = fixture.HELD_LANES["head"], fixture.HELD_LANES["base-check"]
         assert {lane: (row["lane_no"], row["runner"], row["state"], row["has_stream"], row["agent_url"])
                 for lane, row in qa_lanes.items()} == {
             live_lane: (2, "local-docker", "running", True, None),
             done_lane: (1, "cursor-cloud", "reported", True, "https://cursor.com/agents?id=bc-qa-drawer-done"),
             cloud_lane: (3, "claude-cloud", "running", False, "https://claude.ai/code/session_qa-drawer-cloud"),
+            note_lane: (4, "claude-cloud", "running", True, "https://claude.ai/code/session_qa-drawer-note"),
             held_head: (1, "local-docker", "reported", True, None),
             held_base: (2, "cursor-cloud", "reported", False, fixture.HELD_AGENT_URL),
         }
@@ -1437,6 +1439,16 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
         finally:
             connection.close()
         assert browser.json("GET", f"/api/jobs/{cloud_lane}/stream")[0] == 404
+        status, noted = browser.json("GET", f"/api/qa/runs/{fixture.DRAWER_QA_NOTE_RUN}")
+        assert status == 200 and [lane["feed"] for lane in noted["lanes"]] == ["checkpoints"]
+        connection, response = browser.request("GET", f"/api/jobs/{note_lane}/stream")
+        try:
+            assert response.status == 200
+            records = [json.loads(_sse_block(response)["data"]) for _ in range(2)]
+            assert [(r["kind"], r.get("result"), r.get("scenario")) for r in records] == [
+                ("scenario", "inconclusive", None), ("assistant", None, "s-1")]
+        finally:
+            connection.close()
     finally:
         lane.terminate()
         lane.wait(timeout=10)
