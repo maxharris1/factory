@@ -1413,6 +1413,10 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
         assert browser.status(f"/qa/runs/{fixture.DRAWER_QA_RUN}") == 200
 
         assert browser.sign_in() == "signed-in"
+        status, cloud = browser.json("GET", f"/api/qa/runs/{fixture.DRAWER_QA_CLOUD_RUN}")
+        assert status == 200
+        assert [(lane["feed"], lane["scenarios"]) for lane in cloud["lanes"]] == [
+            ("checkpoints", ["qa-1", "qa-2", "qa-3", "qa-4"])]
         connection, response = browser.request("GET", f"/api/jobs/{live_lane}/stream")
         try:
             assert response.status == 200

@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from tests.dashboard_test_support import needs_node
+from tests.test_dashboard_qa_lane import LANE, REPLAY, STREAM, _frame, _lane
+from tests.test_dashboard_ticket_view import LOOK
+
+SESSION = "https://cursor.com/agents?id=bc-1"
+CLOUD = {**LANE, "runner": "claude-cloud", "state": "running", "feed": "checkpoints", "agent_url": SESSION,
+         "scenarios": ["qa-1", "qa-2", "qa-3", "qa-4"]}
+RUNNING = {**REPLAY, "state": "running"}
+
+
+def _end(seq: int, scenario: str, result: str) -> list:
+    return ["message", {"kind": "scenario", "seq": seq, "id": scenario, "phase": "end", "result": result}]
+
+
+def _checkpoint(seq: int) -> list:
+    return ["message", {"kind": "browser", "seq": seq, "ts": 1800000000 + seq, "frame_id": f"{seq:06d}",
+                        "url": "", "action": "checkpoint", "key_moment": True}]
+
+
+@needs_node
+def test_no_checkpoint_yet(tmp_path: Path) -> None:
+    waiting = {**CLOUD, "has_stream": False, "has_browser": False, "elapsed_seconds": 75}
+    (lane,) = _lane(tmp_path, [LOOK], detail={**RUNNING, "lanes": [waiting]})
+    assert lane["heading"] == "Starting the app. No scenario has finished yet."
+    assert [row[0] for row in lane["rows"]] == ["qa-1", "qa-2", "qa-3", "qa-4"]
+    assert [row[-1] for row in lane["rows"]] == ["waiting"] * 4
+    assert "RUNNING" in lane["view"] and "claude-cloud · 1m 15s in" in lane["view"]
+    assert "Open cloud session ↗" in lane["view"] and SESSION in lane["pages"]
+    assert lane["sources"] == [] and lane["range"] is None
+
+
+@needs_node
+def test_feed_picks_the_view(tmp_path: Path) -> None:
+    actions = [_end(1, "s-1", "verified"), _checkpoint(2), _end(3, "s-2", "failed"), _checkpoint(4), LOOK]
+    (tmp_path / "replay").mkdir()
+    (replay,) = _lane(tmp_path / "replay", [_frame(1, "navigate"), LOOK])
+    (cloud,) = _lane(tmp_path, actions, detail={**RUNNING, "lanes": [CLOUD]})
+    assert replay["range"] is not None and replay.get("stage") is not None
+    assert cloud["sources"] == [[STREAM, 1]]
+    assert cloud["range"] is None and cloud.get("ticks") is None and cloud.get("stage") is None
+    assert "LIVE" not in cloud["view"] and "Scrubbing" not in cloud["view"]
+    assert cloud["heading"] == "2 of 4 scenarios checked1 failed"
+    assert [row[-1] for row in cloud["rows"]] == ["verified", "failed", "waiting", "waiting"]
+
+
+@needs_node
+def test_a_lane_whose_feed_changes_swaps_the_view(tmp_path: Path) -> None:
+    replay, cloud = _lane(tmp_path, [LOOK, ["poll", {}], LOOK], detail=[RUNNING, {**RUNNING, "lanes": [CLOUD]}])
+    assert replay["sources"] == [[STREAM, 0]] and "Plan" in replay["view"]
+    assert cloud["sources"] == [[STREAM, 2], [STREAM, 0]] and "Plan" not in cloud["view"]
+    assert cloud["heading"] == "Starting the app. No scenario has finished yet."
+
+
+@needs_node
+def test_a_lane_that_times_out_before_a_stream_keeps_its_reason(tmp_path: Path) -> None:
+    silent = {**CLOUD, "has_stream": False, "has_browser": False}
+    over = {**silent, "state": "timed-out", "reason": "no-result-in-time"}
+    detail = [{**RUNNING, "lanes": [silent]}, {**RUNNING, "lanes": [over]}]
+    running, ended = _lane(tmp_path, [LOOK, ["poll", {}], LOOK], detail=detail)
+    assert running["heading"] == "Starting the app. No scenario has finished yet."
+    assert "No stream for lane 1 · timed-out · no-result-in-time" in ended["view"]
+    assert "Starting the app" not in ended["view"] and "Open cloud session ↗" in ended["view"]
+
+
+@needs_node
+def test_a_lane_that_times_out_with_a_stream_keeps_its_reason(tmp_path: Path) -> None:
+    over = {**CLOUD, "state": "timed-out", "reason": "no-result-in-time"}
+    (lane,) = _lane(tmp_path, [_checkpoint(1), LOOK], detail={**RUNNING, "lanes": [over]})
+    assert "Starting the app" not in lane["view"] and "no-result-in-time" in lane["view"]
+    assert lane["heading"] == "No scenario finished. The lane timed-out."
+    assert [row[-1] for row in lane["rows"]] == ["waiting"] * 4
+
+
+@needs_node
+def test_a_reported_lane_counts_its_reported_results(tmp_path: Path) -> None:
+    done = {**CLOUD, "state": "reported", "scenarios": ["qa-1", "qa-2"]}
+    rows = [{"id": "qa-1", "result": "verified"}, {"id": "qa-2", "result": "failed"}]
+    (lane,) = _lane(tmp_path, [_checkpoint(1), LOOK], detail={**REPLAY, "lanes": [done], "scenarios": rows})
+    assert lane["heading"] == "2 of 2 scenarios checked1 failed"
+    assert [row[-1] for row in lane["rows"]] == ["verified", "failed"]

@@ -367,9 +367,9 @@ def _findings(value: object) -> list[dict[str, str | None]]:
 
 
 def _feed(row: dict[str, object]) -> str | None:
-    if row["t_has_browser"] != 1:
-        return None
-    return "replay" if row["runner"] == LOCAL_DOCKER_RUNNER else "checkpoints"
+    if row["runner"] == LOCAL_DOCKER_RUNNER:
+        return "replay" if row["t_has_browser"] == 1 else None
+    return "checkpoints" if row["t_has_browser"] == 1 or _qa_agent_url(row["agent_url"]) else None
 
 
 def _lane(row: dict[str, object], files: list[dict[str, object]] | None) -> dict[str, object]:
