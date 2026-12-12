@@ -20,7 +20,17 @@ RULE_HARNESS = _patched(SIGN_HARNESS, [
      "        rule: (function () { const box = pick({cls: 'qa-rule'}); if (!box) return null;\n"
      "          const buttons = []; (function walk(n) { if (n.tagName === 'button') buttons.push([n.textContent, !!n.disabled]);"
      " n.children.forEach(walk); })(box);\n"
-     "          return {text: box.textContent, html: box.html(), buttons}; })(),\n"),
+     "          return {text: box.textContent, html: box.html(), buttons}; })(),\n"
+     "        clock: nowMs,\n"),
+    ("  const t = {fn, ms}; held.push(t);", "  const t = {fn, ms, due: nowMs + ms}; held.push(t);"),
+    ("    } else if (kind === 'record') {",
+     "    } else if (kind === 'tick') {\n"
+     "      nowMs += arg * 1000;\n"
+     "      for (let due; (due = held.filter(t => t.due <= nowMs)).length;) {\n"
+     "        due.forEach(t => { held.splice(held.indexOf(t), 1); t.fn(); });\n"
+     "        await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+     "      }\n"
+     "    } else if (kind === 'record') {"),
 ])
 RULE_PATH = f"/api/qa/runs/{RUN_ID}/ruling"
 DETAIL_PATH = f"/api/qa/runs/{RUN_ID}"
@@ -69,10 +79,17 @@ def test_ruling_post_body_path_and_csrf(tmp_path: Path, clicks: tuple, body: dic
     assert sent["posts"] == [{"path": RULE_PATH, "method": "POST", "csrf": "x", "body": body}]
 
 
+TICK = ["tick", 5]
+SENT_AT = 1_800_000_003  # the harness clock when the 202 lands
+
+
+def _waiting(strip: dict) -> bool:
+    return "Waiting for the factory to record it." in strip["rule"]["text"]
+
+
 @needs_node
 def test_sent_ruling_rereads_every_5s_until_recorded(tmp_path: Path) -> None:
-    *_, sent, once, recorded, later = _ruled(tmp_path, (*WRONG, ["poll", {}], ["poll", {}], ["poll", {}]),
-                                             detail=[SHOWN, SHOWN, RULED])
+    *_, sent, once, recorded, later = _ruled(tmp_path, (*WRONG, TICK, TICK, TICK), detail=[SHOWN, SHOWN, RULED])
     assert _enabled(sent) == [False, False] and sent["rereads"] == 1 and _rereads(sent) == 0
     assert _enabled(once) == [False, False] and once["rereads"] == 1 and _rereads(once) == 1
     clock = time.strftime("%H:%M:%S", time.localtime(RULED_AT))
@@ -83,11 +100,65 @@ def test_sent_ruling_rereads_every_5s_until_recorded(tmp_path: Path) -> None:
 
 
 @needs_node
-def test_sent_ruling_gives_up_after_two_minutes(tmp_path: Path) -> None:
-    *_, last, after = _ruled(tmp_path, (*WRONG, *[["poll", {}]] * 25))
-    assert _rereads(last) == _rereads(after) == 24 and last["rereads"] == 0
-    assert _enabled(last) == [True, True]
-    assert "Waiting for the factory to record it." in last["rule"]["text"]
+def test_sent_ruling_stops_rereading_two_minutes_after_the_202(tmp_path: Path) -> None:
+    strips = _ruled(tmp_path, (*WRONG, *[TICK] * 26))[3:]
+    waited = [s for s in strips if s["clock"] < (SENT_AT + 120) * 1000]
+    after = [s for s in strips if s["clock"] >= (SENT_AT + 120) * 1000]
+    assert all(_enabled(s) == [False, False] for s in waited)
+    assert all(_enabled(s) == [True, True] and s["rereads"] == 0 and _waiting(s) for s in after)
+    assert _rereads(waited[-1]) == _rereads(after[-1]) == 23
+
+
+@needs_node
+def test_a_slow_reread_does_not_stretch_the_two_minutes(tmp_path: Path) -> None:
+    slow = {"status": 200, "body": SHOWN, "defer": True}
+    cycle = (["tick", 5], ["tick", 1], ["release", {}])
+    api = {"/api/session": QA_SESSION, DETAIL_PATH: [{"status": 200, "body": SHOWN}, slow], RULE_PATH: QUEUED}
+    strips = _qa_cell(tmp_path, api, then=(*WRONG, *cycle * 22), harness=RULE_HARNESS, ticket=HELD)[3:]
+    after = [s for s in strips if s["clock"] >= (SENT_AT + 120) * 1000]
+    assert after and after[0]["clock"] == (SENT_AT + 120) * 1000
+    assert all(_enabled(s) == [True, True] and s["rereads"] == 0 for s in after)
+    assert _rereads(after[0]) == _rereads(after[-1]) == 20
+    assert all(_enabled(s) == [False, False] for s in strips if s["clock"] < (SENT_AT + 120) * 1000)
+
+
+@needs_node
+def test_an_earlier_ruling_landing_does_not_end_the_wait_for_a_new_one(tmp_path: Path) -> None:
+    first = {**RULED, "ruling_reason": "earlier reason"}
+    second = {**RULED, "ruled_at": RULED_AT + 60, "ruling_reason": "different reason"}
+    def wrong(reason: str) -> tuple:
+        return (_click("Wrong…"), ["fill", {"cls": "qa-rule-box", "text": reason}], ["click", {"cls": "qa-rule-send"}])
+    strips = _ruled(tmp_path, (*wrong("earlier reason"), *[TICK] * 24, *wrong("different reason"), TICK, TICK),
+                    detail=[*[SHOWN] * 24, first, second])
+    gave_up, resent, landed_first, landed_second = strips[27], strips[30], strips[31], strips[32]
+    assert _enabled(gave_up) == [True, True]
+    assert _enabled(resent) == [False, False]
+    assert _enabled(landed_first) == [False, False] and landed_first["rereads"] == 1 and _waiting(landed_first)
+    assert _enabled(landed_second) == [True, True] and landed_second["rereads"] == 0
+    assert "different reason" in landed_second["rule"]["text"] and "earlier reason" not in landed_second["rule"]["text"]
+
+
+@needs_node
+@pytest.mark.parametrize("lost,said", [
+    ({"status": 401, "body": {"error": "no-session"}}, "Your GitHub sign-in has ended."),
+    ({"status": 403, "body": {"error": "not-approver"}}, "Only the factory's approver can act from the dashboard."),
+], ids=["signed out", "not the approver"])
+def test_losing_access_while_waiting_takes_both_rows_away_and_stops(tmp_path: Path, lost: dict, said: str) -> None:
+    detail = [{"status": 200, "body": SHOWN}, lost]
+    api = {"/api/session": QA_SESSION, DETAIL_PATH: detail, RULE_PATH: QUEUED}
+    *_, ended, later = _qa_cell(tmp_path, api, then=(*WRONG, TICK, TICK), harness=RULE_HARNESS, ticket=HELD)
+    for strip in (ended, later):
+        assert strip["sign"] is None and strip["rule"] is None and strip["rereads"] == 0
+        assert said in strip["view"] and "Did QA call this run correctly?" not in strip["view"]
+    assert _rereads(later) == _rereads(ended) == 1
+
+
+@needs_node
+def test_a_not_approver_ruling_then_try_again_gives_the_buttons_back(tmp_path: Path) -> None:
+    denied = {"status": 403, "body": {"error": "not-approver"}}
+    *_, refused, again = _ruled(tmp_path, (_click("Right"), _click("Try again")), ruling=denied)
+    assert refused["rule"] is None and "Only the factory's approver can act from the dashboard." in refused["view"]
+    assert _enabled(again) == [True, True] and "Waiting for the factory" not in again["rule"]["text"]
 
 
 @needs_node
