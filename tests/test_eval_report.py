@@ -983,6 +983,7 @@ def test_eval_report_imports_and_does_not_touch_network(
         "lib.job_detail",
         "lib.load",
         "lib.orch_yml",
+        "lib.post_ship",
         "lib.pricing",
         "lib.rule_engine",
         "lib.schema",
@@ -1589,7 +1590,7 @@ def test_model_scorecard_aggregates_roles_dimensions_and_verdicts(tmp_path: Path
             tickets=r.tickets, r1_approve_pct=r.r1_approve_pct, avg_review_rounds=r.avg_review_rounds,
             fail_pct=r.fail_pct, median_elapsed_seconds=r.median_elapsed_seconds,
             shadow_usd_per_ticket=r.shadow_usd_per_ticket, avg_total_tokens=r.avg_total_tokens,
-            exit0_fail_pct=r.exit0_fail_pct,
+            exit0_fail_pct=r.exit0_fail_pct, escape_pct=r.escape_pct,
         )
         for r in expected
     ]
@@ -1699,7 +1700,7 @@ def test_model_scorecard_reads_sidecar_detail_strictly_read_only(tmp_path: Path)
                 role="build", harness="claude", model="claude-opus-4-6", effort="high",
                 jobs=1, tickets=1, r1_approve_pct=None, avg_review_rounds=None,
                 fail_pct=0.0, median_elapsed_seconds=42.0, shadow_usd_per_ticket=0.75,
-                avg_total_tokens=0.0, exit0_fail_pct=0.0,
+                avg_total_tokens=0.0, exit0_fail_pct=0.0, escape_pct=None,
             )
         ]
         assert hashlib.sha256(path.read_bytes()).hexdigest() == before_sha

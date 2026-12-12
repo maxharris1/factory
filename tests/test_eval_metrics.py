@@ -329,7 +329,7 @@ def test_each_metric_prints_beside_the_baseline(tmp_path: Path) -> None:
     assert rows["prs-capped"] == ["2", "unrecorded(no-ticket_state-table)"]
     assert rows["rounds-per-pr"] == ["1.40", "unrecorded(no-ticket_state-table)"]
     assert rows["submitted-invalid"] == ["2", "unrecorded(no-job_events-table)"]
-    assert lines[end + 1 :] == ["none"]
+    assert lines[end + 1 : lines.index("model scorecard escape_pct")] == ["none"]
 
 
 def test_skill_reads_per_job_kind_come_from_files_read_not_the_skill_tool(
@@ -810,9 +810,10 @@ def test_review_loop_measures_cover_the_prs_first_reviewed_in_the_window(
     )
     text = render_metrics(metrics, metrics)
     assert "window 2026-11-02T00:00:00Z to 2026-11-10T00:00:00Z\n" in text
-    assert text.endswith(
+    assert (
         "merged PRs with follow-ups\nowner/repo 14 https://github.com/owner/repo/issues/901\n"
-    )
+        "model scorecard escape_pct\n"
+    ) in text
 
 
 def test_without_a_window_the_earlier_pr_joins_the_cohort(tmp_path: Path) -> None:

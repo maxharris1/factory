@@ -79,6 +79,7 @@ ROLLUP_SCHEMA = {
         "r1_approve_pct": "nullable_number", "avg_review_rounds": "nullable_number", "fail_pct": "nullable_number",
         "median_elapsed_seconds": "nullable_number", "shadow_usd_per_ticket": "nullable_number",
         "avg_total_tokens": "optional_number", "exit0_fail_pct": "optional_number",
+        "escape_pct": "optional_number",
     }],
 }
 

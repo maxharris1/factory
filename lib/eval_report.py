@@ -154,6 +154,14 @@ without the column, prints not ruled. A head with a reported primary
 and a reported shootout run is a pair, and each disagreeing pair lists
 both QA comment links. A window with no run prints one line.
 
+When the snapshot has model scorecard rows, render_metrics ends with
+each row's escape_pct: the percent of its shipped tickets whose
+lib.post_ship outcome regressed, among those whose outcome settled in
+the window (until now when --until is unset). A ticket counts for every
+bucket that ran a job on it, whenever that job ran, so a bucket with no
+job in the window still gets a row with 0 jobs. Tickets still in their
+post-ship watch are left out; a row with none settled prints -.
+
 This module does not correct, reflect, run blinded evals, or maintain.
 """
 
@@ -169,6 +177,7 @@ from pathlib import Path
 from typing import Iterator, Literal, Mapping, NamedTuple, Sequence, assert_never
 
 import lib.epoch as epoch
+import lib.post_ship as post_ship
 from lib.factory_md import FactoryConfig, load_factory_md
 from lib.handoff import STATES, HandoffError, matching_head, parse_comment
 from lib.job_detail import load as load_job_detail
@@ -443,6 +452,7 @@ class ModelScorecardRow:
     shadow_usd_per_ticket: float | None
     avg_total_tokens: float | None
     exit0_fail_pct: float | None
+    escape_pct: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1320,6 +1330,12 @@ def render_metrics(current: Metrics, baseline: Metrics | None = None) -> str:
         lines.extend(" ".join(row) for row in current.followups)
         if not current.followups:
             lines.append("none")
+    if current.model_scorecard:
+        lines.append("model scorecard escape_pct")
+        lines.extend(
+            f"{row.role} {row.harness} {row.model} {row.effort} {'-' if row.escape_pct is None else row.escape_pct}"
+            for row in current.model_scorecard
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -2501,22 +2517,29 @@ def shipped(repo: str, to_state: str) -> bool:
     return to_state in ("merged", "done") or (repo == AUT0_REPO and to_state == "handed-off")
 
 
-def _cycle_times(
-    connection: sqlite3.Connection, tables: set[str], window: MetricWindow
-) -> tuple[MetricValue, MetricValue]:
-    if "ticket_transitions" not in tables:
-        missing = _missing("ticket_transitions")
-        return missing, missing
+def _first_and_ship_times(
+    connection: sqlite3.Connection,
+) -> tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]:
     first_at: dict[tuple[str, str], float] = {}
-    finished_at: dict[tuple[str, str], float] = {}
+    shipped_at: dict[tuple[str, str], float] = {}
     for repo, ticket_id, to_state, at in connection.execute(
         "SELECT lower(repo), ticket_id, to_state, at FROM ticket_transitions ORDER BY at, id"
     ):
         key = (str(repo), str(ticket_id))
         ts = float(at)
         first_at.setdefault(key, ts)
-        if shipped(key[0], to_state) and key not in finished_at:
-            finished_at[key] = ts
+        if shipped(key[0], to_state) and key not in shipped_at:
+            shipped_at[key] = ts
+    return first_at, shipped_at
+
+
+def _cycle_times(
+    connection: sqlite3.Connection, tables: set[str], window: MetricWindow
+) -> tuple[MetricValue, MetricValue]:
+    if "ticket_transitions" not in tables:
+        missing = _missing("ticket_transitions")
+        return missing, missing
+    first_at, finished_at = _first_and_ship_times(connection)
     hours = [
         max(0.0, (end - first_at[key]) / 3600.0)
         for key, end in finished_at.items()
@@ -3068,6 +3091,27 @@ def _scorecard_verdicts(connection: sqlite3.Connection, tables: set[str]) -> dic
     return verdicts
 
 
+def _settled_escapes(
+    connection: sqlite3.Connection, tables: set[str], window: MetricWindow
+) -> dict[tuple[str, str], bool]:
+    if "ticket_transitions" not in tables:
+        return {}
+    _, ship_times = _first_and_ship_times(connection)
+    schema = {
+        table: {column.lower() for column in _columns(connection, table)}
+        for table in ("feeder_items", "feeder_main_fix", "ticket_state", "shipped_outcomes")
+        if table in tables
+    }
+    settled_window = MetricWindow(
+        window.since, datetime.now(timezone.utc).timestamp() if window.until is None else window.until
+    )
+    return {
+        outcome.key: outcome.regressed
+        for outcome in post_ship.outcomes(connection, schema, ship_times)
+        if settled_window.contains(outcome.settled_at)
+    }
+
+
 def _model_scorecard(
     connection: sqlite3.Connection, tables: set[str], window: MetricWindow
 ) -> tuple[ModelScorecardRow, ...]:
@@ -3095,22 +3139,22 @@ def _model_scorecard(
                   "tokens_unknown", "tokens_in", "tokens_cached", "tokens_out", "exit_code")
     )
 
-    clause, bounds = window.sql(epoch.sql("j.created_at"))
     actions = tuple(_SCORECARD_ROLES)
     marks = ", ".join("?" for _ in actions)
     query = (
-        f"SELECT lower(j.repo), j.ticket_id, j.action, j.state, {recipient_col}, {detail_col}, "
-        f"{exp_present}, {exp_fields}, {tel_present}, {tel_fields} FROM jobs j {exp_join} {tel_join} "
-        f"WHERE j.state IN ('done', 'failed') AND j.action IN ({marks}) AND {clause}"
+        f"SELECT {epoch.sql('j.created_at')}, lower(j.repo), j.ticket_id, j.action, j.state, {recipient_col}, "
+        f"{detail_col}, {exp_present}, {exp_fields}, {tel_present}, {tel_fields} FROM jobs j {exp_join} {tel_join} "
+        f"WHERE j.state IN ('done', 'failed') AND j.action IN ({marks})"
     )
 
     groups: dict[tuple[str, str, str, str], list[_ScorecardJob]] = defaultdict(list)
+    bucket_tickets: dict[tuple[str, str, str, str], set[tuple[str, str]]] = defaultdict(set)
     for (
-        repo, ticket_id, action, state, recipient, raw_detail,
+        created_at, repo, ticket_id, action, state, recipient, raw_detail,
         has_exposure, exp_harness, exp_model, exp_effort,
         has_telemetry, tel_harness, elapsed_seconds, cost_usd, cost_estimated,
         tokens_unknown, t_in, cached, t_out, exit_code,
-    ) in connection.execute(query, (*actions, *bounds)):
+    ) in connection.execute(query, actions):
         detail = _parse_detail(raw_detail)
         if detail.get("kind") == "merge-only":
             continue
@@ -3162,6 +3206,12 @@ def _model_scorecard(
         else:
             effort = "unknown"
 
+        bucket = (_SCORECARD_ROLES[action_str], harness, model, effort)
+        ticket = (str(repo).lower(), str(ticket_id))
+        bucket_tickets[bucket].add(ticket)
+        if not window.contains(created_at):
+            continue
+
         shadow_usd: float | None = None
         eff_harness = _known_text(tel_harness) or harness
         norm_in, _, norm_cached, norm_out = _normalize_tokens(eff_harness, t_in, cached, t_out)
@@ -3177,18 +3227,32 @@ def _model_scorecard(
             if type(tokens_unknown) is int and tokens_unknown == 0
             else None
         )
-        groups[(_SCORECARD_ROLES[action_str], harness, model, effort)].append(
+        groups[bucket].append(
             _ScorecardJob(
-                (str(repo).lower(), str(ticket_id)), str(state), _finite_elapsed(elapsed_seconds), shadow_usd,
+                ticket, str(state), _finite_elapsed(elapsed_seconds), shadow_usd,
                 known_total, exit_code if type(exit_code) is int else None,
             )
         )
 
-    if not groups:
-        return ()
+    settled = _settled_escapes(connection, tables, window) if bucket_tickets else {}
+    escapes = {
+        bucket: [settled[ticket] for ticket in tickets if ticket in settled]
+        for bucket, tickets in bucket_tickets.items()
+    }
     verdicts = _scorecard_verdicts(connection, tables)
     rows: list[ModelScorecardRow] = []
-    for (role, harness, model, effort), members in groups.items():
+    for bucket in sorted(groups.keys() | {bucket for bucket, evaluable in escapes.items() if evaluable}):
+        role, harness, model, effort = bucket
+        evaluable = escapes.get(bucket, [])
+        escape_pct = round(100.0 * sum(evaluable) / len(evaluable), 4) if evaluable else None
+        members = groups.get(bucket, [])
+        if not members:
+            rows.append(
+                ModelScorecardRow(
+                    role, harness, model, effort, 0, 0, None, None, None, None, None, None, None, escape_pct,
+                )
+            )
+            continue
         tickets = {job.ticket for job in members}
         reviewed = [ticket for ticket in tickets if verdicts.get(ticket)]
         r1_approve_pct = (
@@ -3214,7 +3278,7 @@ def _model_scorecard(
             ModelScorecardRow(
                 role, harness, model, effort, len(members), len(tickets),
                 r1_approve_pct, avg_review_rounds, fail_pct, median_elapsed, shadow_usd_per_ticket,
-                avg_total_tokens, exit0_fail_pct,
+                avg_total_tokens, exit0_fail_pct, escape_pct,
             )
         )
     rows.sort(key=lambda row: (_SCORECARD_ROLE_ORDER.get(row.role, 99), row.harness, row.model, row.effort))
