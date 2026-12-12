@@ -22,6 +22,8 @@ from lib.security_scan import (
     SecurityScanConfig,
     Severity,
     build_messages,
+    capped_input,
+    messages_from,
     parse_findings,
     scan,
     sensitive_surfaces,
@@ -360,6 +362,21 @@ def test_build_messages_redacts_token_crossing_diff_cap() -> None:
     _, user = build_messages(replace(CHANGE, diff_text=diff))
     assert "ghp_" not in user["content"]
     assert "[redacted" in user["content"]
+
+
+def test_capped_input_round_trip_preserves_truncation_markers() -> None:
+    change = replace(
+        CHANGE,
+        changed_files=tuple(f"lib/{i}.py" for i in range(203)),
+        diff_text="+abc\n" * 11_998 + "ghp_" + "a" * 36,
+    )
+    stored = json.loads(json.dumps(capped_input(change)))
+    messages = messages_from(stored, change.surfaces)
+    assert messages == build_messages(change)
+    content = messages[1]["content"]
+    assert "ghp_" not in content
+    assert content.count("[truncated ") == 1
+    assert content.count("[+3 more files]") == 1
 
 
 def test_build_messages_caps() -> None:

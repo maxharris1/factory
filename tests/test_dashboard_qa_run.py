@@ -42,8 +42,9 @@ HARNESS = _patched(PICK_HARNESS, [
 
 
 def _qa_cell(tmp_path: Path, api: dict, polls: int = 0, clicks: tuple = (), then: tuple = (),
-             same_hash: bool = True) -> list[dict]:
+             same_hash: bool = True, harness: str = HARNESS, ticket: dict | None = None) -> list[dict]:
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
+    next(t for t in snapshot["tickets"] if t["ticket_id"] == "40").update(ticket or {})
     row = next(r for r in snapshot["running"] if r["ticket_id"] == "40")
     job = [j for v in row["flow"]["visits"] for j in v.get("jobs") or []][0]
     job["qa"] = {**QA_RUN, "result": "PASS"}
@@ -56,7 +57,7 @@ def _qa_cell(tmp_path: Path, api: dict, polls: int = 0, clicks: tuple = (), then
         actions += [["click", click], ["settle", None], ["strip", None]]
     for action in then:
         actions += [action, ["settle", None], ["strip", None]]
-    out = run_harness(tmp_path, HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
+    out = run_harness(tmp_path, harness, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
                       actions, HASH, json.dumps(records), api)
     strips = [step["strip"] for step in out["steps"] if "strip" in step]
     assert all(s["errors"] == [] for s in strips), strips

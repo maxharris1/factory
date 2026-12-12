@@ -9,6 +9,11 @@ is not charged to the previous file. Docs, style sheets and tests are
 benign: neither their paths nor their hunks are scanned, so a docs-, style- or
 test-only change has no surfaces.
 
+`enqueue` records one scan per repository, ticket and head in the caller's
+transaction. It detects surfaces before redaction and stores the capped input
+for `messages_from`. `prediction_records` exports the latest clean, findings
+or skipped result for each ticket.
+
 `build_messages` redacts PR text before truncating it. `scan` sends the
 messages to a chat completions endpoint with a whole-request deadline.
 It returns `ScanOk` for a validated result, `Rejected` for invalid model
@@ -30,10 +35,11 @@ import functools
 import json
 import math
 import re
+import sqlite3
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, fields
-from typing import Literal, TypeVar, cast, get_args
+from typing import Literal, TypedDict, TypeVar, cast, get_args
 from urllib.error import URLError
 
 from lib.redact import redact
@@ -170,6 +176,7 @@ def sensitive_surfaces(changed_files: Iterable[str], diff_text: str | None = Non
 
 
 Status = Literal["clean", "findings"]
+LedgerStatus = Literal["pending", "clean", "findings", "skipped", "rejected", "failed"]
 Severity = Literal["critical", "high", "medium", "low"]
 Category = Literal["injection", "authz", "ssrf", "path-traversal", "secret-leak", "privilege-escalation", "other"]
 RejectReason = Literal[
@@ -186,10 +193,12 @@ RejectReason = Literal[
     "status-mismatch",
 ]
 STATUSES: frozenset[Status] = frozenset(get_args(Status))
+LEDGER_STATUSES: frozenset[LedgerStatus] = frozenset(get_args(LedgerStatus))
 SEVERITIES: frozenset[Severity] = frozenset(get_args(Severity))
 CATEGORIES: frozenset[Category] = frozenset(get_args(Category))
 T = TypeVar("T", bound=str)
 
+SECURITY_SCANS_TABLE = "security_scans"
 INPUT_REPO_CAP = 200
 INPUT_TITLE_CAP = 200
 INPUT_MAX_FILES = 200
@@ -209,6 +218,13 @@ class ScanInput:
     changed_files: tuple[str, ...]
     diff_text: str
     surfaces: tuple[Surface, ...]
+
+
+class CappedInput(TypedDict):
+    repo: str
+    pr_title: str
+    changed_files: list[str]
+    diff_text: str
 
 
 @dataclass(frozen=True)
@@ -271,23 +287,36 @@ def _redacted_prefix(text: str, cap: int) -> str:
     return f"{safe[:cap]}\n[truncated {len(safe) - cap} chars]"
 
 
-def build_messages(scan_input: ScanInput) -> tuple[dict[str, str], dict[str, str]]:
-    from lib.brief.common import fenced
-
+def capped_input(scan_input: ScanInput) -> CappedInput:
     files = scan_input.changed_files
     paths = [_redacted_prefix(path, INPUT_PATH_CAP) for path in files[:INPUT_MAX_FILES]]
     if len(files) > INPUT_MAX_FILES:
         paths.append(f"[+{len(files) - INPUT_MAX_FILES} more files]")
-    surfaces = ", ".join(s for s in SURFACES if s in scan_input.surfaces)
+    return {
+        "repo": _redacted_prefix(scan_input.repo, INPUT_REPO_CAP),
+        "pr_title": _redacted_prefix(scan_input.pr_title, INPUT_TITLE_CAP),
+        "changed_files": paths,
+        "diff_text": _redacted_prefix(scan_input.diff_text, INPUT_DIFF_CAP),
+    }
+
+
+def messages_from(capped: CappedInput, surfaces: Collection[Surface]) -> tuple[dict[str, str], dict[str, str]]:
+    from lib.brief.common import fenced
+
+    labels = ", ".join(s for s in SURFACES if s in surfaces)
     lines = [
-        f"Repository: {_redacted_prefix(scan_input.repo, INPUT_REPO_CAP)}",
-        f"PR title: {_redacted_prefix(scan_input.pr_title, INPUT_TITLE_CAP)}",
-        f"Security surfaces: {surfaces}",
+        f"Repository: {capped['repo']}",
+        f"PR title: {capped['pr_title']}",
+        f"Security surfaces: {labels}",
         "Changed files:",
-        *paths,
-        fenced(_redacted_prefix(scan_input.diff_text, INPUT_DIFF_CAP), "diff"),
+        *capped["changed_files"],
+        fenced(capped["diff_text"], "diff"),
     ]
     return {"role": "system", "content": _SYSTEM_MESSAGE}, {"role": "user", "content": "\n".join(lines)}
+
+
+def build_messages(scan_input: ScanInput) -> tuple[dict[str, str], dict[str, str]]:
+    return messages_from(capped_input(scan_input), scan_input.surfaces)
 
 
 class _Reject(Exception):
@@ -454,3 +483,76 @@ def _failure_reason(exc: Exception, key: str) -> str:
         match = POLL_SOURCE_FAILURE.fullmatch(str(exc))
         name = match.group(1) if match else "transport"
     return name if FAILURE_NAME.fullmatch(name) and key not in name else "transport"
+
+
+def ensure_table(connection: sqlite3.Connection) -> None:
+    statuses = ", ".join(f"'{status}'" for status in sorted(LEDGER_STATUSES))
+    connection.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {SECURITY_SCANS_TABLE} (
+            repo TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            head TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ({statuses})),
+            input_json TEXT NOT NULL,
+            surfaces_json TEXT NOT NULL,
+            findings_json TEXT,
+            detail TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (repo, ticket_id, head)
+        )
+        """
+    )
+    connection.execute(
+        f"CREATE INDEX IF NOT EXISTS security_scans_status ON {SECURITY_SCANS_TABLE} (status, updated_at)"
+    )
+
+
+def enqueue(
+    connection: sqlite3.Connection,
+    repo: str,
+    ticket_id: str | int,
+    head: str,
+    pr_title: str,
+    changed_files: Iterable[str],
+    diff_text: str,
+    now: float,
+) -> bool:
+    files = tuple(changed_files)
+    surfaces = sensitive_surfaces(files, diff_text)
+    payload = capped_input(ScanInput(repo, pr_title, files, diff_text, surfaces))
+    cursor = connection.execute(
+        f"INSERT OR IGNORE INTO {SECURITY_SCANS_TABLE} "
+        "(repo, ticket_id, head, status, input_json, surfaces_json, attempts, created_at, updated_at) "
+        "VALUES (?, ?, ?, 'pending', ?, ?, 0, ?, ?)",
+        (repo, str(ticket_id), head, json.dumps(payload), json.dumps(surfaces), now, now),
+    )
+    return cursor.rowcount == 1
+
+
+def prediction_records(connection: sqlite3.Connection) -> list[dict[str, str | bool]]:
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (SECURITY_SCANS_TABLE,)
+    ).fetchone()
+    if exists is None:
+        return []
+    rows = connection.execute(
+        f"""
+        SELECT repo, ticket_id, head, status FROM (
+            SELECT repo, ticket_id, head, status,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY repo, ticket_id ORDER BY updated_at DESC, created_at DESC, head DESC
+                   ) AS position
+            FROM {SECURITY_SCANS_TABLE}
+            WHERE status IN ('clean', 'findings', 'skipped')
+        )
+        WHERE position = 1
+        ORDER BY repo, ticket_id
+        """
+    )
+    return [
+        {"id": f"{repo}#{ticket_id}", "head": head, "flagged": status == "findings"}
+        for repo, ticket_id, head, status in rows
+    ]
