@@ -388,7 +388,6 @@ CHANGES = {
         lambda before, after: after.labels == ("hold", "orch:state/building")
         and len(after.label_events) == 2,
     ),
-    "check run result": (fail_check, ci_failed),
     "check rerun at the same head": (rerun_check, lambda before, after: after == before),
     "commit status result": (fail_status, ci_failed),
 }
@@ -417,18 +416,53 @@ def test_a_change_on_a_pr_brings_a_full_read_of_that_pr_alone(
     github.probe_down = batch_down
     after = poller.cycle()["12"]
 
-    snapshot_read = FAILED_RUN_READ if change is fail_check else SNAPSHOT_READ
-    assert github.reads("12") == changed_read(batch_down, snapshot_read)
+    assert github.reads("12") == changed_read(batch_down)
     assert github.reads("13") == (FULL_READ if batch_down else NO_READ)
     assert seen(before, after)
 
     github.probe_down = False
     assert poller.cycle()["12"] == after
-    assert github.reads("12") == (snapshot_read if batch_down else NO_READ)
+    assert github.reads("12") == (SNAPSHOT_READ if batch_down else NO_READ)
 
 
 @BATCH_DOWN
-def test_a_new_check_run_summary_at_the_same_result_is_read_and_reclassified(batch_down: bool) -> None:
+def test_a_newly_failed_check_run_also_reads_its_failure_details(batch_down: bool) -> None:
+    github = GitHub(Pull(12, head="a" * 40), Pull(13, head="b" * 40))
+    poller = Poller(github, "12", "13")
+    poller.cycle()
+    before = poller.cycle()["12"]
+
+    fail_check(github.pulls["12"])
+    github.probe_down = batch_down
+    after = poller.cycle()["12"]
+
+    assert github.reads("12") == changed_read(batch_down, FAILED_RUN_READ)
+    assert github.reads("13") == (FULL_READ if batch_down else NO_READ)
+    assert ci_failed(before, after)
+
+
+@BATCH_DOWN
+def test_a_new_check_run_summary_on_a_green_run_is_read_from_the_snapshot(batch_down: bool) -> None:
+    pull = Pull(12, head="a" * 40)
+    pull.check_runs[0]["output"] = {"title": "Passed", "summary": "12 tests passed"}
+    github = GitHub(pull)
+    poller = Poller(github, "12")
+    poller.cycle()
+    before = poller.cycle()["12"]
+
+    pull.check_runs[0]["output"] = {"title": "Passed", "summary": "13 tests passed"}
+    github.probe_down = batch_down
+    after = poller.cycle()["12"]
+
+    assert github.reads("12") == changed_read(batch_down)
+    assert after.ci[after.current_head].status == "success"
+    assert after == before
+
+
+@BATCH_DOWN
+def test_a_new_check_run_summary_at_the_same_failure_reads_its_details_and_reclassifies(
+    batch_down: bool,
+) -> None:
     pull = Pull(12, head="a" * 40)
     pull.check_runs[0].update(
         conclusion="failure",
