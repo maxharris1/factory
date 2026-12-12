@@ -238,6 +238,7 @@ DRAWER_QA_LIVE_SCENARIOS = tuple(
      "passes": f"Criterion {n} reads as the brief says."}
     for n, qa in enumerate(QA_SCENARIOS, start=1)
 )
+DRAWER_QA_CLOUD_SCENARIOS = json.dumps([f"qa-{n}" for n in range(1, 5)])
 DRAWER_QA_AGENT_URLS = {"done": "https://cursor.com/agents?id=bc-qa-drawer-done",
                         "cloud": "https://claude.ai/code/session_qa-drawer-cloud"}
 DRAWER_QA_LIVE_TRANSCRIPT = (
@@ -570,8 +571,8 @@ def seed_drawer_qa_lanes(
              DRAWER_QA_AGENT_URLS["done"], "reported", scenario_result, now - 85, now - 20),
             (DRAWER_QA_LANES["live"], DRAWER_QA_LIVE_RUN, "qa-drawer-job-4-live", 2, scenario_list, "local-docker",
              None, "running", None, now - 45, None),
-            (DRAWER_QA_LANES["cloud"], DRAWER_QA_CLOUD_RUN, "qa-drawer-job-4-cloud", 3, scenario_list, "claude-cloud",
-             DRAWER_QA_AGENT_URLS["cloud"], "running", None, now - 35, None),
+            (DRAWER_QA_LANES["cloud"], DRAWER_QA_CLOUD_RUN, "qa-drawer-job-4-cloud", 3, DRAWER_QA_CLOUD_SCENARIOS,
+             "claude-cloud", DRAWER_QA_AGENT_URLS["cloud"], "running", None, now - 35, None),
         ],
     )
     for key, runner, finished_at, records in (
