@@ -19,8 +19,26 @@ STEPS = [READ, RENDER, WRITE]
 RAIL = _patched(HARNESS, [
     ("  scrollIntoView() {}", "  scrollIntoView() { steps.push({scroll: [this.className, this.attrs['data-seq']]}); }"),
     ("    } else if (kind === 'record') {", """
-    } else if (kind === 'plan') {
+    } else if (kind === 'cards') {
       const rail = pick({id: 'run-rail'});
+      const all = (node, test) => node.children.flatMap(c => (test(c) ? [c] : []).concat(all(c, test)));
+      const texts = (node, tag) => all(node, n => n.tagName === tag).map(n => n.textContent);
+      const [tests] = all(rail, n => n.classList.contains('rr-tests') && n.tagName === 'details');
+      const [run] = all(rail, n => n.classList.contains('rr-run'));
+      const [facts] = all(run, n => n.tagName === 'details');
+      steps.push({cards: {shown: rail.children.filter(n => !n.hidden).map(n => n.className.split(' ').pop()),
+        tests: tests.hidden ? null : {text: tests.textContent,
+          bar: all(tests, n => n.classList.contains('rr-tests-bar')).flatMap(b => b.children.map(c => c.className)),
+          red: all(tests, n => n.tagName === 'span' && n.classList.contains('rr-fail') && n.textContent).map(n => n.textContent)},
+        run: {title: run.children[0].textContent, tiles: all(run, n => n.className === 'rr-tile').map(n => texts(n, 'b').concat(texts(n, 'span'))),
+          rows: texts(run, 'dt').map((dt, i) => [dt, texts(run, 'dd')[i]]),
+          facts: {open: !!facts.open, text: facts.textContent}}}});
+    } else if (kind === 'open-facts') {
+      const rail = pick({id: 'run-rail'});
+      const all = (node, test) => node.children.flatMap(c => (test(c) ? [c] : []).concat(all(c, test)));
+      all(rail, n => n.className === 'rr-facts')[0].open = true;
+    } else if (kind === 'plan') {
+      const rail = pick({id: 'run-rail'}).children[0];
       const all = (node, test) => node.children.flatMap(c => (test(c) ? [c] : []).concat(all(c, test)));
       const tags = tag => all(rail, n => n.tagName === tag).map(n => n.textContent);
       const bar = find(rail, n => n.classList.contains('rr-bar'));
@@ -31,6 +49,9 @@ RAIL = _patched(HARNESS, [
 ])
 
 
+CARDS = ["cards", None]
+
+
 def _plan(seq: int, steps: list[dict]) -> dict:
     return {"kind": "plan", "seq": seq, "ts": 100 + seq, "plan": steps}
 
@@ -38,7 +59,7 @@ def _plan(seq: int, steps: list[dict]) -> dict:
 def _rail(tmp_path: Path, snapshot: dict, actions: list, where: str = _query(RUNNING)) -> list:
     out = run_harness(tmp_path, RAIL, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
                       actions, where, tickets_json(snapshot), SIGNED_IN)
-    return [s.get("plan") or s["scroll"] for s in out["steps"] if "plan" in s or "scroll" in s]
+    return [s.get("plan") or s.get("cards") or s["scroll"] for s in out["steps"] if {"plan", "cards", "scroll"} & set(s)]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -137,3 +158,82 @@ def test_plan_click_brings_the_whole_chapter_inside_the_thread(tmp_path: Path) -
         chrome.close()
         process.kill()
         process.wait(timeout=10)
+
+
+def _telemetry(snapshot: dict, **values) -> dict:
+    _running(snapshot)["telemetry"].update(values)
+    return snapshot
+
+
+def test_a_job_with_no_test_runs_has_no_tests_card(tmp_path: Path) -> None:
+    snapshot = _telemetry(_job_snapshot(tmp_path), test_runs=0, tests_passed=None, tests_failed=None)
+    (cards,) = _rail(tmp_path, snapshot, [CARDS])
+    assert cards["tests"] is None and cards["shown"] == ["rr-plan", "rr-run"]
+
+
+def test_tests_card_reads_runs_a_bar_and_failed_in_red(tmp_path: Path) -> None:
+    snapshot = _telemetry(_job_snapshot(tmp_path), test_runs=2, tests_passed=48, tests_failed=1)
+    (cards,) = _rail(tmp_path, snapshot, [CARDS])
+    assert cards["shown"] == ["rr-plan", "rr-tests", "rr-run"]
+    assert cards["tests"] == {"text": "Tests \u00b7 2 runs48 passed \u00b7 1 failed", "bar": ["rr-pass", "rr-fail"],
+                              "red": ["1 failed"]}
+
+
+def test_this_run_shows_tiles_then_rows_then_closed_run_facts(tmp_path: Path) -> None:
+    snapshot = _telemetry(_job_snapshot(tmp_path), cost_usd=0.42, tokens_in=184000, tokens_cached=152720,
+                          tokens_known=True, tokens_out=9400, commands=7, tool_calls_total=29, files_touched=4,
+                          subagents=[{"kind": "Explore", "description": "d", "status": "finished"}])
+    (cards,) = _rail(tmp_path, snapshot, [CARDS])
+    run = cards["run"]
+    assert run["title"] == "This run"
+    assert run["tiles"] == [["$0.42", "cost"], ["184k", "tokens in \u00b7 83% cached"]]
+    assert run["rows"] == [["tool calls", "29"], ["files touched", "4"], ["sub-agents", "1 finished"]]
+    assert run["facts"]["open"] is False
+    assert run["facts"]["text"].startswith("run facts9.4k tokens out \u00b7 7 commands")
+
+
+def test_a_number_with_no_reading_says_so_instead_of_zero(tmp_path: Path) -> None:
+    snapshot = _telemetry(_job_snapshot(tmp_path), cost_usd=None, tokens_known=False, subagents=None)
+    (cards,) = _rail(tmp_path, snapshot, [CARDS])
+    run = cards["run"]
+    assert run["tiles"] == [["no reading", "cost"], ["no reading", "tokens in"]]
+    assert run["rows"][2] == ["sub-agents", "no reading"]
+    assert "no reading tokens out" in run["facts"]["text"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_finished_job_reads_this_run_final_from_telemetry_recent(tmp_path: Path, stream: bool) -> None:
+    snapshot = _job_snapshot(tmp_path)
+    job = _finished_job(snapshot, stream)
+    snapshot["telemetry"]["recent"] = [
+        {"job": "deadbeef", "cost_usd": 9.99},
+        {"job": job[:8], "finished": True, "cost_usd": 0.31, "tokens_in": 96000, "tokens_cached": 68160,
+         "tokens_known": True, "tool_calls_total": 30, "files_touched": 0, "subagents": [], "test_runs": 0}]
+    (cards,) = _rail(tmp_path, snapshot, [CARDS], HASH + "&job=" + job)
+    run = cards["run"]
+    assert run["title"] == "This run \u00b7 final" and cards["tests"] is None
+    assert run["tiles"] == [["$0.31", "cost"], ["96k", "tokens in \u00b7 71% cached"]]
+    assert run["rows"] == [["tool calls", "30"], ["files touched", "0"], ["sub-agents", "none"]]
+
+
+def test_a_finished_job_outside_telemetry_recent_reads_no_reading(tmp_path: Path) -> None:
+    snapshot = _job_snapshot(tmp_path)
+    job = _finished_job(snapshot, False)
+    snapshot["telemetry"]["recent"] = []
+    (cards,) = _rail(tmp_path, snapshot, [CARDS], HASH + "&job=" + job)
+    run = cards["run"]
+    assert run["title"] == "This run \u00b7 final"
+    assert [t[0] for t in run["tiles"]] == ["no reading"] * 2
+    assert [v for _, v in run["rows"]] == ["no reading"] * 3
+
+
+def test_stream_sub_agents_update_the_row_and_run_facts_stay_open_across_polls(tmp_path: Path) -> None:
+    agents = {"kind": "subagent", "seq": 1, "ts": 101, "subagents": [
+        {"id": 1, "kind": "Explore", "description": "a", "status": "finished", "started_at": 100, "finished_at": 101},
+        {"id": 2, "kind": "Explore", "description": "b", "status": "failed", "started_at": 100, "finished_at": 101}]}
+    snapshot = _job_snapshot(tmp_path)
+    before, after = _rail(tmp_path, snapshot, [
+        CARDS, *_frames(agents), ["open-facts", None], ["poll", {}], CARDS])
+    assert before["run"]["rows"][2] == ["sub-agents", "1 running"]
+    assert after["run"]["rows"][2] == ["sub-agents", "1 finished \u00b7 1 failed"]
+    assert after["run"]["facts"]["open"] is True
