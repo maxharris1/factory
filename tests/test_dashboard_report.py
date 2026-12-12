@@ -652,6 +652,14 @@ MEASURES = {
         "last_7_days": {"tickets": 8, "working_share_p50": 0.42},
         "last_28_days": {"tickets": 31, "working_share_p50": 0.2749},
     },
+    "landing_to_prod": {
+        "last_7_days": {"p50_seconds": 185, "p90_seconds": 782},
+        "last_28_days": {"p50_seconds": 46, "p90_seconds": 4020},
+    },
+    "capacity": {
+        "last_7_days": {"busy_share": 0.37, "jobs_timed": 41},
+        "last_28_days": {"busy_share": 0.512, "jobs_timed": 160},
+    },
     "ci": {
         "last_7_days": {"runner_waits": 17, "runner_wait_p50_seconds": 95, "runner_wait_p90_seconds": 610,
                         "red_runs": 2},
@@ -1207,6 +1215,14 @@ LEAVES = [
     for span in SPANS.values()
     for field, label in (("working_share_p50", "median working share"), ("tickets", "shipped tickets timed"))
 ] + [
+    ("landing_to_prod", span, field, label)
+    for span in SPANS.values()
+    for field, label in (("p50_seconds", "landing to prod median"), ("p90_seconds", "landing to prod 90th"))
+] + [
+    ("capacity", span, field, label)
+    for span in SPANS.values()
+    for field, label in (("busy_share", "slots busy"), ("jobs_timed", "jobs timed"))
+] + [
     ("ci", span, field, label)
     for span in SPANS.values()
     for field, label in (("runner_wait_p50_seconds", "runner wait median"),
@@ -1222,16 +1238,19 @@ KNOWN = {
     "week": {"median wait": "3h 20m", "90th percentile": "8h 20m", "tickets timed": "6",
              "waiting on you now": "3", "oldest waiting": "2d 7h",
              "median working share": "42%", "shipped tickets timed": "8",
+             "landing to prod median": "3m 05s", "landing to prod 90th": "13m 02s",
+             "slots busy": "37%", "jobs timed": "41",
              "runner wait median": "1m 35s", "runner wait 90th": "10m 10s", "runner waits": "17", "red runs": "2",
              "held cleanly": "83%", "shipped timed": "6", "regressions": "1", "reverts": "0", "main breaks": "1"},
     "four_weeks": {"median wait": "1h 15m", "90th percentile": "1d 3h", "tickets timed": "9",
                    "waiting on you now": "3", "oldest waiting": "2d 7h",
                    "median working share": "27%", "shipped tickets timed": "31",
+                   "landing to prod median": "46s", "landing to prod 90th": "1h 07m",
+                   "slots busy": "51%", "jobs timed": "160",
                    "runner wait median": "2m 10s", "runner wait 90th": "15m 05s", "runner waits": "57",
                    "red runs": "5", "held cleanly": "91%", "shipped timed": "23", "regressions": "2",
                    "reverts": "1", "main breaks": "0"},
 }
-NOT_MEASURED = ["Is the capacity used?"]
 
 
 def _measured(seeded: dict, measures: dict | None) -> dict:
@@ -1250,11 +1269,11 @@ def test_measures_draw_the_snapshot_values(seeded: dict) -> None:
         sub = {"week": "last 7 days", "four_weeks": "last 28 days"}[key]
         assert f'Worth measuring next</span><span class="mc-rp-sub">{sub}</span>' in html
     cards = re.findall(r'<div class="mc-rp-mcard"><span class="mc-rp-lab">([^<]*)</span>'
-                       r'<b class="mc-rp-metric">([^<]*)</b>(<span class="mc-rp-cap">not measured yet</span>)?',
+                       r'<b class="mc-rp-metric">[^<]*</b><div class="mc-rp-mf">',
                        _measures_html(report.render_main(snap)))
-    assert [(q, bool(cap)) for q, _, cap in cards] == [
-        ("How long do I hold things up?", False), ("How much of a ticket is waiting?", False),
-        ("Is the capacity used?", True), ("Does CI slow the line?", False), ("Did shipped work hold?", False)]
+    assert cards == [
+        "How long do I hold things up?", "How much of a ticket is waiting?",
+        "Is the capacity used?", "Does CI slow the line?", "Did shipped work hold?"]
 
 
 @pytest.mark.parametrize("block, span, field, label", LEAVES)
@@ -1274,8 +1293,10 @@ def test_ac5_known_zero_reads_zero_and_missing_reads_unknown(seeded: dict) -> No
         zeros[block][span][field] = 0
     zero = {label: "0" for label in KNOWN["week"]}
     zero.update({label: "0s" for label in ("median wait", "90th percentile", "oldest waiting",
+                                             "landing to prod median", "landing to prod 90th",
                                              "runner wait median", "runner wait 90th")})
     zero["median working share"] = "0%"
+    zero["slots busy"] = "0%"
     zero["held cleanly"] = "0%"
     for key in SPANS:
         assert _mfacts(report.render_main(_measured(seeded, zeros), _window(key))) == zero, key
@@ -1283,7 +1304,7 @@ def test_ac5_known_zero_reads_zero_and_missing_reads_unknown(seeded: dict) -> No
     for key in KEYS:
         html = report.render_main(_measured(seeded, None), _window(key))
         assert _mfacts(html) == {label: "unknown" for label in KNOWN["week"]}, key
-        assert _measures_html(html).count('<span class="mc-rp-cap">not measured yet</span>') == 1
+        assert "not measured yet" not in _measures_html(html)
 
     partial = copy.deepcopy(MEASURES)
     del partial["ci"]
@@ -1305,8 +1326,12 @@ def test_ac5_known_zero_reads_zero_and_missing_reads_unknown(seeded: dict) -> No
 
 @needs_node
 @pytest.mark.parametrize("key", KEYS)
-def test_script_measures_match_the_server(tmp_path: Path, five: dict, key: str) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_script_measures_match_the_server(tmp_path: Path, five: dict, key: str, legacy: bool) -> None:
     partial = copy.deepcopy(MEASURES)
+    if legacy:
+        del partial["capacity"]
+        del partial["landing_to_prod"]
     partial["ci"]["last_7_days"]["red_runs"] = "unknown"
     partial["flow"]["last_28_days"]["working_share_p50"] = 0
     snap = _measured(five, partial)

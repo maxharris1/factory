@@ -54,7 +54,6 @@ def test_the_shipped_hold_card_reads_the_shipped_hold_block() -> None:
         FactSpec("reverts", "shipped_hold", None, "reverts", "count"),
         FactSpec("main breaks", "shipped_hold", None, "main_breaks", "count"),
     )
-    assert specs["Is the capacity used?"] is None
 
 
 @pytest.mark.parametrize("key", ["week", "four_weeks"])
