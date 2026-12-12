@@ -2491,11 +2491,7 @@ class Feeder:
         )
 
     def _recover_interrupted(self, candidates: Sequence[_Candidate], read_repos: set[str]) -> int:
-        """Settle in-flight feeds whose PR was recorded before their source left intake.
-
-        Only _feed reads a recorded PR, and only for this poll's candidates,
-        so a source GitHub auto-closed on the merge would stay in flight.
-        """
+        """_feed reads a recorded PR only for candidates; this reads it once the source left intake."""
         listed = {(c.issue.repo.lower(), c.issue.key) for c in candidates}
         with self.queue.connect() as connection:
             rows = interrupted_feeds(connection)
