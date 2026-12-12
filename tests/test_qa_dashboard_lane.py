@@ -1006,11 +1006,12 @@ def test_the_sign_in_lane_spools_a_qa_ruling_on_the_held_run_and_inbox_acts_does
         run_id = re.search(r'<p id="drawer-qa-run">([0-9a-f]{32})</p>', page).group(1)
         path = f"/api/qa/runs/{run_id}/ruling"
         ruling = {"ruling": "wrong", "reason": "The base check failed too."}
-        assert browser.json(path, ruling) == (202, {"queued": True})
+        status, queued = browser.json(path, ruling)
 
         run = tmp_path / "lane" / "run"
         (written,) = (run / "session-drawer" / "settings").iterdir()
         request = json.loads(written.read_bytes())
+        assert (status, queued) == (202, {"queued": True, "id": request["id"]})
         assert {key: request[key] for key in ("target", "run_id", "actor", "ruling", "reason")} == {
             "target": "qa-ruling", "run_id": run_id, "actor": "qa-approver", **ruling,
         }

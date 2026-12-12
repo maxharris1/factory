@@ -8,7 +8,7 @@
 .qa-act:disabled{cursor:default;opacity:.6}
 .qa-act:focus-visible,.qa-drop:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .qa-ask{display:flex;flex-direction:column;align-items:flex-start;gap:8px}
-.qa-ask-box{box-sizing:border-box;width:100%;min-height:96px;padding:8px 10px;font:13px/1.5 var(--sans);color:var(--text);background:var(--field);border:1px solid var(--line-hi)}
+.qa-ask-box,.qa-rule-box{box-sizing:border-box;width:100%;min-height:96px;padding:8px 10px;font:13px/1.5 var(--sans);color:var(--text);background:var(--field);border:1px solid var(--line-hi)}
 .qa-out{margin:0;font:12px/1.5 var(--sans);overflow-wrap:anywhere}
 .qa-out.ok{color:var(--ok)}
 .qa-out.bad{color:var(--bad)}
@@ -19,3 +19,9 @@
 .qa-notes>li{display:flex;justify-content:space-between;gap:12px;padding:4px 0;overflow-wrap:anywhere}
 .qa-drop{padding:0;font:12px var(--mono);color:var(--muted);background:none;border:0;cursor:pointer}
 .qa-drop:hover{color:var(--text)}
+.qa-rule{display:flex;flex-direction:column;gap:6px;margin-top:8px;font:12px/1.5 var(--mono);color:var(--muted)}
+.qa-rule-said{margin:0}
+.qa-rule-is.right{color:var(--ok)}
+.qa-rule-is.wrong{color:var(--warn)}
+.qa-rule-why{margin:0;font:13px/1.5 var(--sans);color:var(--text-2);white-space:pre-line;overflow-wrap:anywhere}
+.qa-rule-ask{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
