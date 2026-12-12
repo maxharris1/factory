@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import getpass
 import json
+import math
 import os
 import signal
 import sqlite3
@@ -106,6 +107,16 @@ def _eval_report(argv: list[str]) -> int:
     return 0
 
 
+def _finite_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid float value: {text!r}") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be a finite number: {text!r}")
+    return value
+
+
 def _eval_corpus(argv: list[str]) -> int:
     if argv[:1] == ["export"]:
         parser = _Parser(prog="orch eval-corpus export", add_help=True)
@@ -126,8 +137,8 @@ def _eval_corpus(argv: list[str]) -> int:
     parser = _Parser(prog="orch eval-corpus score", add_help=True)
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--predictions", type=Path, required=True)
-    parser.add_argument("--min-recall", type=float)
-    parser.add_argument("--max-fp-rate", type=float)
+    parser.add_argument("--min-recall", type=_finite_float)
+    parser.add_argument("--max-fp-rate", type=_finite_float)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv[1:])
     try:
