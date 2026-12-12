@@ -221,6 +221,12 @@ DRAWER_QA_LIVE_RUN = "4444444444444445" * 2
 DRAWER_QA_CLOUD_RUN = "4444444444444446" * 2
 DRAWER_QA_COMMENT = "9000000044"
 DRAWER_QA_LANES = {"live": "aaaa4444bbbb4444" * 2, "done": "cccc4444dddd4444" * 2, "cloud": "eeee4444ffff4444" * 2}
+DRAWER_QA_LIVE_COMMENT = "9000000045"
+DRAWER_QA_LIVE_SCENARIOS = tuple(
+    {"id": qa, "criterion": f"ac-{n}", "steps": f"Open the run view and check criterion {n}.",
+     "passes": f"Criterion {n} reads as the brief says."}
+    for n, qa in enumerate(QA_SCENARIOS, start=1)
+)
 DRAWER_QA_AGENT_URLS = {"done": "https://cursor.com/agents?id=bc-qa-drawer-done",
                         "cloud": "https://claude.ai/code/session_qa-drawer-cloud"}
 DRAWER_QA_LIVE_TRANSCRIPT = (
@@ -446,6 +452,12 @@ def seed_usage(queue: SQLiteJobQueue, now: float) -> None:
 def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, str]:
     replay = run / "replay"
     jobs = {name: queue.claim(recipient).id for name, (_, _, recipient) in zip(DRAWER_JOBS, JOBS)}
+    queue.enqueue(JobRequest(
+        repo=REPO, ticket_id="4", action="qa", recipient="qa", source_comment_id="qa-4-live-qa",
+        timeout_seconds=600, detail=json.dumps({"live": list(DRAWER_QA_LIVE_SCENARIOS)}),
+    ), dedupe_key="qa-lane-4-live-qa")
+    live_qa = queue.claim("qa").id
+    queue.finish(live_qa, owner="qa", handoff_comment_id=DRAWER_QA_LIVE_COMMENT)
     with sqlite3.connect(queue.path) as connection:
         telemetry.ensure_table(connection)
         for name, (_, _, recipient) in zip(DRAWER_JOBS, JOBS):
@@ -469,7 +481,7 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
         for record in DRAWER_REPLAY_BROWSER:
             (frames / f"{record['frame_id']}.jpg").write_bytes(DRAWER_FRAME)
         insert_telemetry(connection, jobs[DRAWER_REPLAY], "claude", now, directory, finished_at=now - 30)
-        seed_drawer_qa_lanes(connection, run, replay, now)
+        seed_drawer_qa_lanes(connection, run, replay, now, live_qa)
     (run / "drawer.json").write_text(json.dumps(jobs), encoding="utf-8")
     for offset, record in DRAWER_TRANSCRIPT:
         emit(run, {"ts": now - 30 + offset, **record})
@@ -493,7 +505,9 @@ def _write_lane_stream(directory: Path, start_ts: float, records: tuple[tuple[fl
     (directory / "stream.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def seed_drawer_qa_lanes(connection: sqlite3.Connection, run: Path, replay: Path, now: float) -> None:
+def seed_drawer_qa_lanes(
+    connection: sqlite3.Connection, run: Path, replay: Path, now: float, live_qa: str
+) -> None:
     qa_ev = write_qa_evidence(evidence_root(run), ticket="4", run_id=DRAWER_QA_RUN)
     scenario_list = json.dumps(list(QA_SCENARIOS))
     scenario_result = json.dumps(
@@ -506,7 +520,7 @@ def seed_drawer_qa_lanes(connection: sqlite3.Connection, run: Path, replay: Path
         [
             (DRAWER_QA_RUN, REPO, "qa-drawer-head", "cursor-cloud", "qa-drawer-job-4-done", "reported", "PASS",
              DRAWER_QA_COMMENT, now - 90, now - 15, str(qa_ev)),
-            (DRAWER_QA_LIVE_RUN, REPO, "qa-drawer-head", "local-docker", "qa-drawer-job-4-live", "running", None,
+            (DRAWER_QA_LIVE_RUN, REPO, "qa-drawer-head", "local-docker", live_qa, "running", None,
              None, now - 50, None, None),
             (DRAWER_QA_CLOUD_RUN, REPO, "qa-drawer-head", "claude-cloud", "qa-drawer-job-4-cloud", "running", None,
              None, now - 40, None, None),
@@ -713,6 +727,23 @@ def end(run: Path) -> None:
         connection.execute("UPDATE job_telemetry SET finished_at = ? WHERE job_id = ?", (time.time(), job))
 
 
+def report_qa(run: Path) -> str:
+    result = {"scenarios": [{"id": "s-" + k.removeprefix("qa-"), "result": v} for k, v in QA_SCENARIOS.items()]}
+    now = time.time()
+    with sqlite3.connect(run / "orch.db") as connection:
+        reported = connection.execute(
+            "UPDATE qa_runs SET state = 'reported', result = 'PASS', finished_at = ? "
+            "WHERE run_id = ? AND state = 'running'", (now, DRAWER_QA_LIVE_RUN),
+        ).rowcount
+        if not reported:
+            return "no running qa run"
+        connection.execute(
+            "UPDATE qa_lanes SET state = 'reported', result = ?, finished_at = ? WHERE lane_id = ?",
+            (json.dumps(result), now, DRAWER_QA_LANES["live"]),
+        )
+    return f"reported {DRAWER_QA_LIVE_RUN}"
+
+
 class FakeGitHub(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -898,6 +929,7 @@ class SessionDrawer(SignInLane):
             f'<a href="/">Open the Floor</a> or <a href="{DRAWER_PREFIX}/leave">leave</a>.</p>'
             f'<p id="drawer-jobs">{escape(jobs)}</p>'
             f'<p id="drawer-qa-run">{self.qa_run}</p>'
+            f'<p id="drawer-qa-live-run">{DRAWER_QA_LIVE_RUN}</p>'
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/deliver"><button>Deliver steer</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/reject"><button>Reject steer</button></form>'
@@ -905,6 +937,7 @@ class SessionDrawer(SignInLane):
             f'<form method="post" action="{DRAWER_PREFIX}/burst"><button>Emit burst</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/plan"><button>Advance plan</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/end"><button>End stream</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/report-qa"><button>Report QA run</button></form>'
             f'<output id="drawer-result">{escape(result)}</output>'
         ).encode()
 
@@ -925,6 +958,8 @@ class SessionDrawer(SignInLane):
         if path == f"{DRAWER_PREFIX}/end":
             end(self.run)
             return "ended"
+        if path == f"{DRAWER_PREFIX}/report-qa":
+            return report_qa(self.run)
         return None
 
 
