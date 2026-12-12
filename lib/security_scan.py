@@ -21,11 +21,12 @@ SURFACES: tuple[Surface, ...] = get_args(Surface)
 
 _SEP = r"(?:^|[/_.-]|(?-i:(?<=[a-z])(?=[A-Z])))"
 _END = r"(?=[/_.-]|(?-i:[A-Z])|$)"
+_WORD_END = r"(?=[/_.-]|(?-i:(?<=[a-z])[A-Z])|$)"
 
 SURFACE_RULES: dict[Surface, tuple[re.Pattern[str] | None, re.Pattern[str] | None]] = {
     "auth": (
         re.compile(
-            rf"{_SEP}(?:o?auth(?!or(?:s|ed|ing|ship)?{_END})[a-z0-9]*|log[_-]?ins?|sign[_-]?ins?|sessions?|"
+            rf"{_SEP}(?:o?auth(?!or(?:s|ed|ing|ship)?{_WORD_END})[a-z0-9]*|log[_-]?ins?|sign[_-]?ins?|sessions?|"
             rf"permissions?|acl|rbac|passwords?)\d*{_END}",
             re.I,
         ),
@@ -62,7 +63,8 @@ SURFACE_RULES: dict[Surface, tuple[re.Pattern[str] | None, re.Pattern[str] | Non
         None,
         re.compile(
             r"(?<![\w.])open\(|\b(?:os|io|codecs|tokenize|gzip|bz2|lzma|tarfile)\.(?:fd)?open\(|"
-            r"\.open\(\s*(?:[\"'][rwaxbt+]+[\"']|(?:mode|encoding|errors|buffering|newline)\s*=)|\bshutil\.|"
+            r"\.open\(\s*(?:\)|[\"'][rwaxbt+]+[\"']|(?:mode|encoding|errors|buffering|newline)\s*=)|"
+            r"\bPath\(.*\)\.open\(|\bshutil\.|"
             r"\.(?:write|read)_(?:text|bytes)\(|"
             r"\bos\.(?:remove|unlink|rename|replace|makedirs|chmod|chown)\(|\.unlink\(|\.rmdir\(|\btempfile\."
         ),

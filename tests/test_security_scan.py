@@ -89,13 +89,14 @@ def test_sensitive_surfaces_benign(changed, diff):
 @pytest.mark.parametrize(
     "path",
     ["lib/authorization.py", "lib/oauth2.py", "lib/authorize.py", "lib/authz.py", "lib/auth_v2.py",
-     "web/useAuth.ts", "ui/LoginForm.tsx", "lib/logins.py", "lib/session2.py", "lib/sign_in.py"],
+     "web/useAuth.ts", "ui/LoginForm.tsx", "lib/logins.py", "lib/session2.py", "lib/sign_in.py",
+     "src/AUTHORIZATION.ts", "lib/AUTHORIZE.py", "src/Authorization.ts", "src/OAUTHORIZE.ts", "web/AuthorizeForm.tsx"],
 )
 def test_sensitive_surfaces_auth_paths(path):
     assert sensitive_surfaces([path]) == ("auth",)
 
 
-@pytest.mark.parametrize("path", ["lib/author.py", "lib/authors.py", "web/AuthorList.tsx", "lib/authorship.py"])
+@pytest.mark.parametrize("path", ["lib/author.py", "lib/authors.py", "web/AuthorList.tsx", "lib/authorship.py", "lib/AUTHORS.py", "web/AUTHOR_LIST.tsx"])
 def test_sensitive_surfaces_author_paths_are_not_auth(path):
     assert sensitive_surfaces([path]) == ()
 
@@ -110,14 +111,21 @@ def test_sensitive_surfaces_author_paths_are_not_auth(path):
         '+    with os.fdopen(fd, "wb") as handle:',
         "+    with io.open(p) as handle:",
         "+    with tokenize.open(path) as handle:",
+        "+    with Path(filename).open() as stream: pass",
+        "+    with Path(filename).open(mode) as stream: pass",
+        "+    with pathlib.Path(os.path.join(root, name)).open(mode) as stream: pass",
+        "+    with path.open() as stream: pass",
     ],
 )
 def test_sensitive_surfaces_file_opens(line):
     assert sensitive_surfaces(["lib/x.py"], _diff("lib/x.py", line)) == ("file-io",)
 
 
-def test_sensitive_surfaces_url_opener_is_not_file_io():
-    line = "+    with opener.open(request, timeout=5) as response:"
+@pytest.mark.parametrize(
+    "line",
+    ["+    with opener.open(request, timeout=5) as response:", "+    webbrowser.open(url)", "+    opener.open(req)"],
+)
+def test_sensitive_surfaces_url_opener_is_not_file_io(line):
     assert sensitive_surfaces(["lib/x.py"], _diff("lib/x.py", line)) == ()
 
 
@@ -161,3 +169,9 @@ def test_sensitive_surfaces_unparsed_header_does_not_inherit_previous_file():
 def test_sensitive_surfaces_test_only_paths_are_benign(path):
     diff = _diff(path, "+it('renders', () => expect(form).toBeDefined())", "+subprocess.run(cmd)")
     assert sensitive_surfaces([path], diff) == ()
+
+
+@pytest.mark.parametrize("call", ["Path(filename).open()", "Path(filename).open(mode)"])
+def test_sensitive_surfaces_path_open_in_git_diff(tmp_path, call):
+    diff = _git_diff(tmp_path, {"lib/report.py": f"from pathlib import Path\nwith {call} as stream: pass"})
+    assert sensitive_surfaces(["lib/report.py"], diff) == ("file-io",)
