@@ -60,7 +60,7 @@ def _titles(connection: sqlite3.Connection, schema: post_ship.Schema) -> dict[po
 def _git_show(repo: Path, head: str) -> tuple[str, list[str]] | None:
     try:
         result = subprocess.run(
-            ["git", "-C", str(repo), "show", "--no-renames", "--name-only", "--format=%s", head],
+            ["git", "-C", str(repo), "show", "-z", "--no-renames", "--name-only", "--format=%s", head],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -72,7 +72,8 @@ def _git_show(repo: Path, head: str) -> tuple[str, list[str]] | None:
         return None
     if result.returncode != 0:
         return None
-    subject, *files = result.stdout.split("\n")
+    subject, _, names = result.stdout.partition("\0")
+    files = names.removeprefix("\n").split("\0")
     return subject, sorted(redact(name) for name in files if name)
 
 

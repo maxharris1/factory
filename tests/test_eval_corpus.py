@@ -8,6 +8,7 @@ import pytest
 
 from lib import cli, epoch
 from lib.feeder import store as feeder
+from lib.redact import redact
 from tests.test_dashboard import make_db
 from tests.test_post_ship import DAY, HEAD, REPO, _item, _main_fix, _merged, _ship
 
@@ -377,3 +378,24 @@ def test_export_with_repo_fills_files_and_missing_summary_without_touching_git(s
     assert (rows["11"]["files"], rows["11"]["summary"]) == ([], "")
     assert (rows["12"]["files"], rows["12"]["summary"]) == ([], "Contact [redacted-email] with [redacted-token]")
     assert rows["13"]["files"] == []
+
+
+def test_export_with_repo_lists_real_paths_git_would_quote(snapshot, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    names = ("café.txt", "test@example.org", "z.md", 'say "hi"\t.txt', "back\\slash.txt", "two\nlines.txt")
+    for name in names:
+        (repo / name).write_text("x\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "Ajouter café")
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        _merged(db, "14", sha)
+
+    out = tmp_path / "corpus.jsonl"
+    assert _export(snapshot, out, "--repo", str(repo)) == 0
+    rows = {row["ticket_id"]: row for row in map(json.loads, out.read_bytes().splitlines())}
+    assert rows["14"]["files"] == sorted(map(redact, names))
+    assert rows["14"]["files"][:3] == ["[redacted-email]", "back\\slash.txt", "café.txt"]
+    assert rows["14"]["summary"] == "Ajouter café"
