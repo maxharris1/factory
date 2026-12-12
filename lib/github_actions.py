@@ -1078,7 +1078,12 @@ class GitHubReviewActions:
         return _created_at(run.get("created_at"))
 
     def ci_status(
-        self, repo: str, head: str, *, required_checks: Sequence[str] = ()
+        self,
+        repo: str,
+        head: str,
+        *,
+        required_checks: Sequence[str] = (),
+        facts: CheckFacts | None = None,
     ) -> CIResult:
         """Check runs and commit statuses on head.
 
@@ -1104,8 +1109,24 @@ class GitHubReviewActions:
         latest attempt so the board sees each completion; a discarded run's
         row has gates=False. A short workflow-runs read is pending with
         every row ungated.
+
+        facts on head replace the check-runs and status reads. A run in
+        facts that concluded in CHECK_FAILED, even a superseded attempt,
+        falls back to those reads: its failure texts need the annotation
+        count the rollup lacks.
         """
         head = _sha(head, "head")
+        if facts is None or facts.head != head or any(
+            run.get("conclusion") in CHECK_FAILED for run in facts.runs
+        ):
+            facts = self._read_check_facts(repo, head)
+            if facts is None:
+                return CIResult("pending", observation_complete=False)
+        if not facts.runs and not facts.combined["total_count"]:
+            return CIResult("pending", reported=False)
+        return self._judge(repo, head, list(facts.runs), facts.combined, required_checks)
+
+    def _read_check_facts(self, repo: str, head: str) -> CheckFacts | None:
         commit = f"{_repo_path(repo)}/commits/{head}"
         runs: list[dict[str, Any]] = []
         counted: set[int] = set()
@@ -1116,12 +1137,10 @@ class GitHubReviewActions:
             counted.add(_count(_object(page).get("total_count"), "check-runs"))
             runs.extend(_object(item) for item in listed)
         combined = _object(self._json(f"{commit}/status"))
-        total = _count(combined.get("total_count"), "combined status")
+        _count(combined.get("total_count"), "combined status")
         if counted != {len(runs)}:
-            return CIResult("pending", observation_complete=False)
-        if not runs and not total:
-            return CIResult("pending", reported=False)
-        return self._judge(repo, head, runs, combined, required_checks)
+            return None
+        return CheckFacts(head, tuple(runs), combined)
 
     def _judge(
         self,
