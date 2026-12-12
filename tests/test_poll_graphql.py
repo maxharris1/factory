@@ -1,11 +1,13 @@
 import json
+import re
 
 import pytest
 
 from lib.dispatch.types import FailedCheck
-from lib.github_actions import CheckFacts, GhResult, check_facts_from_rollup
-from lib.poll.graphql import PULL_KEYS, parse_pull
+from lib.github_actions import CheckFacts, GhResult, GitHubAdapterError, GitHubReviewActions, check_facts_from_rollup
+from lib.poll.graphql import PULL_KEYS, SNAPSHOT_FIELDS, fetch_snapshots, parse_pull
 from tests.test_github_actions import CHECKS, HEAD, REPO, STATUS, WORKFLOW_RUNS, adapter, pr_workflow_runs, served
+from tests.test_live_poll import FakeGh
 
 
 def _commit(*nodes):
@@ -404,3 +406,172 @@ def _labels(**overrides):
 )
 def test_truncated_labels_are_none(labels):
     assert parse_pull("12", _payload(labels=labels)) is None
+
+
+_MERGEABLE_NAMES = {True: "MERGEABLE", False: "CONFLICTING", None: "UNKNOWN"}
+
+
+class BatchGh(FakeGh):
+    def __init__(self):
+        super().__init__("")
+        self.broken: set[str] = set()
+        self.nulls: set[str] = set()
+        self.down: GhResult | None = None
+
+    def __call__(self, argv, timeout):
+        query = next((part for part in argv if part.startswith("query=")), "")
+        if not query.endswith(f"fragment pull on PullRequest {{ {SNAPSHOT_FIELDS} }}"):
+            return super().__call__(argv, timeout)
+        self.calls.append(list(argv))
+        if self.down is not None:
+            return self.down
+        aliases = re.findall(r"(p[0-9]+): pullRequest", query)
+        repository = {alias: None if alias in self.nulls else self._node(alias[1:]) for alias in aliases}
+        document = {"data": {"repository": repository}}
+        if self.broken:
+            document["errors"] = [{"type": "FORBIDDEN", "path": ["repository", alias]} for alias in sorted(self.broken)]
+        return GhResult(1 if self.broken else 0, json.dumps(document), "")
+
+    def _rest(self, endpoint):
+        result = FakeGh.__call__(self, ["api", f"repos/acme/widgets/{endpoint}"], 1)
+        self.calls.pop()
+        return json.loads(result.stdout)
+
+    def _node(self, number):
+        pull = self._rest(f"pulls/{number}")
+        sha = pull["head"]["sha"]
+        labels = self._rest(f"issues/{number}/labels?per_page=100")
+        comments = self._rest(f"issues/{number}/comments?per_page=100")
+        runs = self._rest(f"commits/{sha}/check-runs?per_page=100")["check_runs"]
+        statuses = self._rest(f"commits/{sha}/status").get("statuses", [])
+        contexts = [
+            {
+                "__typename": "CheckRun", "databaseId": index + 1, "name": run["name"],
+                "status": run["status"].upper(), "conclusion": run["conclusion"] and run["conclusion"].upper(),
+                "startedAt": run.get("started_at"), "completedAt": run.get("completed_at"),
+                "detailsUrl": run.get("details_url"), "title": None, "summary": None,
+                "checkSuite": {"databaseId": index + 100, "app": {"databaseId": index + 200}},
+            }
+            for index, run in enumerate(runs)
+        ] + [
+            {"__typename": "StatusContext", "context": status["context"],
+             "state": status["state"].upper(), "createdAt": status["created_at"]}
+            for status in statuses
+        ]
+        return {
+            "number": pull["number"],
+            "state": "MERGED" if pull["merged"] else pull["state"].upper(),
+            "isDraft": pull["draft"], "updatedAt": pull["updated_at"],
+            "title": pull["title"], "body": pull["body"] or "", "url": pull["html_url"],
+            "headRefName": pull["head"]["ref"], "headRefOid": sha,
+            "baseRefName": pull["base"]["ref"], "baseRefOid": pull["base"]["sha"],
+            "mergeable": _MERGEABLE_NAMES[pull["mergeable"]],
+            "mergeStateStatus": pull["mergeable_state"].upper(),
+            "additions": pull["additions"], "deletions": pull["deletions"],
+            "changedFiles": pull["changed_files"], "closedAt": pull["closed_at"],
+            "commitCount": {"totalCount": pull["commits"]},
+            "labels": {"totalCount": len(labels), "pageInfo": {"hasNextPage": False},
+                       "nodes": [{"name": label["name"]} for label in labels]},
+            "comments": {"totalCount": len(comments),
+                         "nodes": [{"databaseId": c["id"], "updatedAt": c["updated_at"]} for c in comments]},
+            "reviews": {"totalCount": 0},
+            "commits": {"nodes": [{"commit": {"oid": sha, "statusCheckRollup": {"contexts": {
+                "totalCount": len(contexts), "pageInfo": {"hasNextPage": False}, "nodes": contexts,
+            }}}}]},
+        }
+
+
+def _batch_gh(**pull):
+    gh = BatchGh()
+    gh.pull = {
+        "number": 12, "state": "open", "merged": False, "draft": False,
+        "title": "Add snapshots", "body": "Fixes #4744", "html_url": "https://github.com/acme/widgets/pull/12",
+        "head": {"ref": "feature", "sha": gh.head, "label": "acme:feature"},
+        "base": {"ref": "main", "sha": BASE, "label": "acme:main"},
+        "mergeable": True, "mergeable_state": "clean",
+        "additions": 95, "deletions": 3, "changed_files": 2, "commits": 4, "closed_at": None,
+        "updated_at": "2026-12-11T12:03:00Z",
+    } | pull
+    gh.issues = [{"number": 12, "labels": [{"name": "risk"}, {"name": "hold"}]}]
+    gh.comments = [{"id": 5, "updated_at": "2026-12-11T12:04:00Z", "body": "hi"}]
+    return gh, GitHubReviewActions(gh)
+
+
+def _graphql_calls(gh):
+    return [call for call in gh.calls if "graphql" in call]
+
+
+CLOSED_AT = "2026-12-11T13:00:00Z"
+
+
+@pytest.mark.parametrize("pull", [
+    pytest.param({}, id="open"),
+    pytest.param({"state": "closed", "closed_at": CLOSED_AT}, id="closed"),
+    pytest.param({"state": "closed", "merged": True, "closed_at": CLOSED_AT, "mergeable": None}, id="merged"),
+    pytest.param({"draft": True, "mergeable_state": "draft", "body": None}, id="draft"),
+    pytest.param({"mergeable": False, "mergeable_state": "dirty"}, id="conflicting"),
+    pytest.param({"mergeable": None, "mergeable_state": "unknown"}, id="mergeable-unknown"),
+])
+def test_snapshot_round_trips_the_rest_pull(pull):
+    gh, actions = _batch_gh(**pull)
+    rest = gh._rest("pulls/12")
+
+    snapshot = fetch_snapshots(actions, "acme/widgets", ["12"])["12"]
+
+    expected = {key: rest[key] for key in PULL_KEYS}
+    expected["head"] = {"ref": rest["head"]["ref"], "sha": rest["head"]["sha"]}
+    expected["base"] = {"ref": rest["base"]["ref"], "sha": rest["base"]["sha"]}
+    assert snapshot.pull == expected
+    assert snapshot.labels == actions.pull_labels("acme/widgets", "12")
+    assert snapshot.checks.head == gh.head
+
+
+def test_120_numbers_take_two_graphql_calls():
+    gh, actions = _batch_gh()
+    numbers = [str(n) for n in range(1, 121)]
+
+    snapshots = fetch_snapshots(actions, "acme/widgets", [*numbers, "7"])
+
+    calls = _graphql_calls(gh)
+    assert [len(re.findall(r"p[0-9]+: pullRequest", " ".join(call))) for call in calls] == [100, 20]
+    assert list(snapshots) == numbers
+
+
+def test_error_and_null_aliases_are_left_out():
+    gh, actions = _batch_gh()
+    gh.broken = {"p13"}
+    gh.nulls = {"p14"}
+
+    assert list(fetch_snapshots(actions, "acme/widgets", ["12", "13", "14"])) == ["12"]
+
+
+@pytest.mark.parametrize("down", [
+    pytest.param(GhResult(1, "", "HTTP 502"), id="http-502"),
+    pytest.param(GhResult(0, json.dumps({"errors": [{"type": "RATE_LIMITED", "message": "slow down"}]}), ""),
+                 id="rate-limited"),
+])
+def test_a_whole_query_failure_raises(down):
+    gh, actions = _batch_gh()
+    gh.down = down
+
+    with pytest.raises(GitHubAdapterError):
+        fetch_snapshots(actions, "acme/widgets", [str(n) for n in range(1, 121)])
+
+
+def test_a_bad_number_raises_before_any_call():
+    gh, actions = _batch_gh()
+
+    with pytest.raises(GitHubAdapterError):
+        fetch_snapshots(actions, "acme/widgets", ["12", "12) { x }"])
+    assert gh.calls == []
+
+
+def test_a_new_comment_changes_the_fingerprint_not_the_pull():
+    gh, actions = _batch_gh()
+    before = fetch_snapshots(actions, "acme/widgets", ["12"])["12"]
+    gh.comments.append({"id": 6, "updated_at": "2026-12-11T12:05:00Z", "body": "again"})
+
+    after = fetch_snapshots(actions, "acme/widgets", ["12"])["12"]
+
+    assert after.fingerprint != before.fingerprint
+    assert after.pull == before.pull

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from lib.github_actions import ROLLUP_FIELDS, CheckFacts, check_facts_from_rollup
+from lib.github_actions import ROLLUP_FIELDS, CheckFacts, GitHubReviewActions, check_facts_from_rollup
 
 
 PULL_BATCH_SIZE = 100
@@ -78,6 +78,25 @@ def parse_pull(number: str, payload: Mapping[str, Any]) -> PullSnapshot | None:
         labels=labels,
         checks=checks,
     )
+
+
+def fetch_snapshots(
+    github: GitHubReviewActions, repo: str, numbers: Sequence[str]
+) -> dict[str, PullSnapshot]:
+    """Leaves out numbers whose alias has an error, a null payload or an
+    unmappable pull; raises when a query fails as a whole."""
+    wanted = list(dict.fromkeys(numbers))
+    snapshots: dict[str, PullSnapshot] = {}
+    for start in range(0, len(wanted), PULL_BATCH_SIZE):
+        chunk = wanted[start : start + PULL_BATCH_SIZE]
+        pulls, broken = github.pull_batch(repo, chunk, SNAPSHOT_FIELDS)
+        for number in chunk:
+            payload = pulls.get(f"p{number}")
+            if f"p{number}" in broken or not isinstance(payload, dict):
+                continue
+            if (snapshot := parse_pull(number, payload)) is not None:
+                snapshots[number] = snapshot
+    return snapshots
 
 
 def _label_names(labels: Any) -> tuple[str, ...] | None:
