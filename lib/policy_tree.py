@@ -10,9 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lib.load import split_front_matter
+from lib.markdown_items import MARKDOWN
 
 MAX_FACTORY_MD_BYTES = 1 << 20
-RISK_HEADING = re.compile(r"##\s+risk\s*&\s*invariants\s*", re.IGNORECASE)
+RISK_TITLE = re.compile(r"risk\s*&\s*invariants", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -49,15 +50,17 @@ def _risk_section(text: str) -> str:
         _, text = split_front_matter(text)
     except ValueError:
         pass
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if RISK_HEADING.fullmatch(line):
-            body = []
-            for following in lines[index + 1 :]:
-                if following.startswith("## "):
-                    break
-                body.append(following)
-            return "\n".join(body).strip()
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    tokens = MARKDOWN.parse(text)
+    h2s = [
+        (index, token.map)
+        for index, token in enumerate(tokens)
+        if token.type == "heading_open" and token.tag == "h2" and token.level == 0 and token.map
+    ]
+    for position, (index, heading_map) in enumerate(h2s):
+        if tokens[index].markup == "##" and RISK_TITLE.fullmatch(tokens[index + 1].content):
+            end = h2s[position + 1][1][0] if position + 1 < len(h2s) else None
+            return "\n".join(text.split("\n")[heading_map[1] : end]).strip()
     return ""
 
 

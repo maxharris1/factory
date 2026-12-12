@@ -127,3 +127,24 @@ def test_module_is_pure():
     banned = ("lib.dashboard", "lib.dispatch", "urllib", "http", "socket", "requests", "subprocess")
     assert names
     assert not [name for name in names if name.startswith(banned)]
+
+
+def test_heading_inside_fenced_code_does_not_start_section():
+    text = "## Context\n~~~md\n## Risk & Invariants\nExample only\n~~~\n"
+    assert load_policy_context(Path("/nonexistent"), factory_md_text=text) == PolicyContext()
+
+
+def test_real_section_after_fenced_example_heading_is_used():
+    text = "## Context\n```md\n## Risk & Invariants\nExample only\n```\n## Risk & Invariants\nKeep backups.\n"
+    assert load_policy_context(Path("/nonexistent"), factory_md_text=text).text == "Keep backups."
+
+
+def test_heading_inside_fenced_code_does_not_end_section():
+    body = "Run this:\n```sh\n## not a heading\necho ok\n```\nAfter."
+    text = f"## Risk & Invariants\n{body}\n## Other\nDrop.\n"
+    assert load_policy_context(Path("/nonexistent"), factory_md_text=text).text == body
+
+
+def test_heading_inside_blockquote_or_indented_code_is_ignored():
+    text = "> ## Risk & Invariants\n> quoted\n\n    ## Risk & Invariants\n    code\n"
+    assert load_policy_context(Path("/nonexistent"), factory_md_text=text) == PolicyContext()
