@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import functools
 import json
 import math
 import unicodedata
-from dataclasses import dataclass, fields
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
 from typing import Literal, TypeVar, cast, get_args
+from urllib.error import URLError
 
 from lib.redact import redact
-from lib.wait_brief import BIDI_CONTROLS, FENCED_JSON
+from lib.wait_brief import BIDI_CONTROLS, FAILURE_NAME, FENCED_JSON, POLL_SOURCE_FAILURE, ResponseLike, Transport
 
 RiskLevel = Literal["low", "high"]
 Confidence = Literal["low", "medium", "high"]
@@ -38,6 +41,15 @@ INPUT_DIFF_CAP = 20_000
 INPUT_OK_COMMENT_CAP = 2000
 INPUT_FOLLOWUP_DIFF_CAP = 20_000
 USER_MESSAGE_CAP = 59_999
+MAX_COMPLETION_TOKENS = 1000
+
+
+@dataclass(frozen=True)
+class ClassifierConfig:
+    endpoint: str = field(repr=False)
+    api_key: str = field(repr=False)
+    model: str
+    timeout_seconds: float
 
 
 @dataclass(frozen=True)
@@ -251,3 +263,63 @@ def parse_classification(raw_text: str, *, scope_check: bool = False) -> Classif
     if scope_check != (result.ok_scope_preserved is not None):
         return Rejected("scope-mismatch")
     return result
+
+
+def classify(
+    config: ClassifierConfig, inp: ClassifierInput, transport: Transport | None = None
+) -> Classified | Rejected | Failed:
+    key = config.api_key.strip()
+    if not config.endpoint.strip() or not key:
+        return Failed("disabled")
+    if any(ch in config.api_key for ch in "\r\n\x00"):
+        return Failed("bad-api-key")
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    payload = {
+        "model": config.model,
+        "temperature": 0,
+        "max_tokens": MAX_COMPLETION_TOKENS,
+        "messages": build_messages(inp),
+    }
+    body = json.dumps(payload).encode("utf-8")
+    send = transport or _default_transport()
+    try:
+        response = send(config.endpoint, headers, body, float(config.timeout_seconds))
+    except Exception as exc:
+        return Failed(_failure_reason(exc, key))
+    status = response.status
+    if type(status) is not int or not 100 <= status <= 599:
+        return Failed("bad-response")
+    if status != 200:
+        return Failed(f"http-{status}")
+    if not isinstance(response.body, str):
+        return Failed("bad-response")
+    try:
+        content = json.loads(response.body)["choices"][0]["message"]["content"]
+    except (ValueError, TypeError, KeyError, IndexError, RecursionError):
+        return Failed("bad-response")
+    if not isinstance(content, str):
+        return Failed("bad-response")
+    result = parse_classification(content, scope_check=inp.prior_ok_comment is not None)
+    return Classified(result) if isinstance(result, Classification) else result
+
+
+@functools.cache
+def _default_transport() -> Transport:
+    from lib import poll_source
+
+    calls = poll_source.Abandoning(max_running=2)
+
+    def send(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> ResponseLike:
+        return calls.run(timeout, lambda: poll_source.post_json(url, headers, body, timeout))
+
+    return send
+
+
+def _failure_reason(exc: Exception, key: str) -> str:
+    if isinstance(exc, TimeoutError) or (isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError)):
+        return "timeout"
+    name = type(exc).__name__
+    if name == "PollSourceError":
+        match = POLL_SOURCE_FAILURE.fullmatch(str(exc))
+        name = match.group(1) if match else "transport"
+    return name if FAILURE_NAME.fullmatch(name) and key not in name else "transport"
