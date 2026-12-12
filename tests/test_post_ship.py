@@ -42,12 +42,13 @@ def _item(
     ticket: str | None = None,
     bug: int = 0,
     repo: str = REPO,
+    tracker: str = "github",
 ) -> None:
     db.execute(
         "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, bug, risk, "
         "issue_created_at, ticket_id, first_seen_at, seen_at) "
-        "VALUES (?, ?, 'github', ?, 'claude', 'fed', ?, 'low', ?, ?, ?, ?)",
-        (repo, issue, title, bug, at, ticket, at, at),
+        "VALUES (?, ?, ?, ?, 'claude', 'fed', ?, 'low', ?, ?, ?, ?)",
+        (repo, issue, tracker, title, bug, at, ticket, at, at),
     )
 
 
@@ -126,6 +127,62 @@ def test_an_unrelated_ticket_leaves_the_ticket_held(db: sqlite3.Connection, titl
     hold = _hold(db)
 
     assert (hold["tickets"], hold["regressions"], hold["held_share"]) == (1, 0, 1.0)
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        f"fix(measures): repair https://github.com/{REPO}/pull/10",
+        f"fix(measures): repair https://github.com/{REPO.upper()}/issues/10",
+        f"fix(measures): repair {REPO}#10",
+        "fix(measures): repair #010",
+    ],
+)
+def test_a_github_reference_to_the_ticket_in_its_repo_regresses_it(db: sqlite3.Connection, title: str) -> None:
+    _ship(db, "10", NOW - 20 * DAY)
+    _item(db, "90", title, NOW - 19 * DAY)
+
+    assert _hold(db)["regressions"] == 1
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "fix(measures): repair maxharris1/other#10",
+        "fix(measures): repair https://github.com/maxharris1/other/pull/10",
+        "Revert maxharris1/other#10",
+    ],
+)
+def test_a_reference_to_another_repo_leaves_the_ticket_held(db: sqlite3.Connection, title: str) -> None:
+    _ship(db, "10", NOW - 20 * DAY)
+    _item(db, "90", title, NOW - 19 * DAY)
+
+    hold = _hold(db)
+
+    assert (hold["tickets"], hold["regressions"], hold["held_share"]) == (1, 0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("title", "regressions", "reverts"),
+    [
+        ("Revert AUT-10", 1, 1),
+        ("fix(x): repair AUT-10", 1, 0),
+        ("fix(x): repair https://linear.app/acme/issue/AUT-10/slug", 1, 0),
+        ("fix(x): repair AUT-100", 0, 0),
+        ("fix(x): repair AUT-1", 0, 0),
+    ],
+)
+def test_a_linear_ticket_regresses_on_a_reference_to_its_key(
+    db: sqlite3.Connection, title: str, regressions: int, reverts: int
+) -> None:
+    _ship(db, "AUT-10", NOW - 20 * DAY)
+    _item(db, "AUT-10", "feat(x): the ticket", NOW - 21 * DAY, ticket="AUT-10", tracker="linear")
+    _item(db, "AUT-90", title, NOW - 18 * DAY, tracker="linear")
+
+    hold = _hold(db)
+
+    assert (hold["tickets"], hold["regressions"], hold["reverts"]) == (1, regressions, reverts)
+    assert hold["held_share"] == 1.0 - regressions
 
 
 def test_a_fix_after_seven_days_leaves_the_ticket_held(db: sqlite3.Connection) -> None:

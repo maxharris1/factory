@@ -2,13 +2,15 @@ import re
 import sqlite3
 from typing import NamedTuple
 
+from lib.feeder_gates import github_refs
+
 OBSERVED_SECONDS = 7 * 86400
 UNKNOWN = "unknown"
 
 Key = tuple[str, str]
 Schema = dict[str, set[str]]
 
-_REFERENCE = re.compile(r"#(\d+)(?!\d)")
+_LINEAR_KEY = re.compile(r"(?<![\w-])[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}(?![\w-])", re.IGNORECASE)
 _FEEDER_COLUMNS = {"repo", "issue", "title", "issue_created_at"}
 
 
@@ -45,7 +47,7 @@ def outcomes(
             and ship_at < item.at <= ship_at + OBSERVED_SECONDS
             and item.ticket_id not in own
             and item.issue not in own
-            and own & set(_REFERENCE.findall(item.title))
+            and own & _references(item)
         )
         if hits:
             result.append(Outcome(key, hits[0][0], True, any(revert for _, revert in hits)))
@@ -83,6 +85,11 @@ def _feeder_items(connection: sqlite3.Connection, schema: Schema) -> list[Follow
             "FROM feeder_items WHERE instant IS NOT NULL"
         )
     ]
+
+
+def _references(item: FollowUp) -> set[str]:
+    found = {ref.key for ref in github_refs(item.title, item.repo) if ref.repo == item.repo}
+    return found | {key.upper() for key in _LINEAR_KEY.findall(item.title)}
 
 
 def _kind(item: FollowUp) -> str | None:
