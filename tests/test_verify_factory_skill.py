@@ -1638,23 +1638,42 @@ def test_session_drawer_journey_measures_a_plan_chapter_after_scrolling_to_it() 
         assert token in jump, token
 
 
+def test_session_drawer_journey_expires_a_frame_in_the_signed_in_qa_lane() -> None:
+    lane = _lane()
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    step = _journey_step(drive, "QA lane expired frame")
+    assert drive.index(_journey_step(drive, "Sign in and watch live")) < drive.index(step) < drive.index(
+        _journey_step(drive, "Replay signed out"))
+    last = [record for _, record in lane.HELD_LANE_TRANSCRIPT if record["kind"] == "browser"][-1]
+    assert last["key_moment"]
+    frame = f"/api/jobs/{lane.HELD_LANES['head']}/browser/frames/{last['frame_id']}.jpg"
+    url = f"/ticket.html#t=maxharris1%2Ffactory%23{lane.HELD_TICKET}&qa={lane.HELD_QA_RUN}&lane=1"
+    route = f'page.route("**{frame}", lambda route: route.fulfill(status=404))'
+    assert step.index(route) < step.index(url)
+    for token in (f"`GET {frame}` answers 404", "`.ql-stage`", '`.ql-shot[aria-current="true"] .ql-preview`',
+                  "`frame expired`", "no `img`", "zero pageerrors", "qa-lane-expired.png"):
+        assert token in step, token
+    proof = _journey_step(drive, "Proof")
+    assert f"`GET {frame} -> 404`" in proof and "qa-lane-expired.png" in proof
+
+
 def test_session_drawer_journey_drives_signed_out_qa_lanes() -> None:
     from tests.test_dashboard_run_view import NO_SESSION, SIGN_IN
 
     lane = _lane()
     doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
     drive = _section(doc, "Driving it with verify-factory")
-    for ticket, run, setup, notice, button in (
-        (lane.HELD_TICKET, lane.HELD_QA_RUN, "open", SIGN_IN, "one"),
-        ("5", lane.QA_RUN["run_id"], "skip", NO_SESSION, "no"),
+    for name, ticket, run, setup, notice, button in (
+        ("QA lane signed out", lane.HELD_TICKET, lane.HELD_QA_RUN, "open", SIGN_IN, "one"),
+        ("QA lane without sign-in", "5", lane.QA_RUN["run_id"], "skip", NO_SESSION, "no"),
     ):
         url = f"/ticket.html#t=maxharris1%2Ffactory%23{ticket}&qa={run}&lane=1"
-        steps = [line for line in drive.splitlines() if line.startswith("- **") and url in line]
-        assert len(steps) == 1, url
-        for token in (f"{setup} `{lane.DRAWER_PREFIX}/`", "#tk-view .rv-notice", notice,
+        step = _journey_step(drive, name)
+        for token in (url, f"{setup} `{lane.DRAWER_PREFIX}/`", "#tk-view .rv-notice", notice,
                       f"{button} `Sign in with GitHub` button", "two polls", "`window.__sources` is empty",
                       "no `/api/jobs/*/stream`", "no `/api/jobs/*/browser/frames/*`"):
-            assert token in steps[0], (url, token)
+            assert token in step, (url, token)
     feature_map = load_feature_map("verify-factory", "skills/factory/verify-factory", {
         "dashboard-session-drawer.md": doc})
     for asset in ("js/ticket_view.js", "js/qa_lane.js", "css/qa_lane.css"):
