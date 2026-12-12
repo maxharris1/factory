@@ -278,6 +278,64 @@ def box_queue(tmp_path: Path) -> tuple[SQLiteJobQueue, DevicePool]:
     return queue, DevicePool(queue, config)
 
 
+def test_deploy_events_only_record_successful_deploys(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(self_deploy, "own_repo", lambda checkout: "acme/factory")
+    queue, _ = box_queue(tmp_path)
+    old = repo.head()
+    write(repo.upstream, "lib/code.py", "VERSION = 2\n")
+    new = repo.commit("code")
+
+    assert run(repo, db=queue.path)[0].kind == self_deploy.DEPLOYED
+    assert run(repo, db=queue.path, now=NOW + 1)[0].kind == self_deploy.UP_TO_DATE
+    write(repo.upstream, "requirements.txt", "pyyaml\n")
+    repo.commit("deps")
+    failed, _, _ = run(repo, db=queue.path, now=NOW + 2, runs=Runs(code=3))
+    assert failed.kind == self_deploy.INSTALL_FAILED
+    write(repo.box, "lib/code.py", "local edit\n")
+    assert run(repo, db=queue.path, now=NOW + 3)[0].kind == self_deploy.REFUSED
+
+    with queue.connect() as connection:
+        rows = connection.execute("SELECT repo, old_sha, new_sha, deployed_at FROM deploy_events")
+        assert [tuple(row) for row in rows] == [("acme/factory", old, new, NOW)]
+
+
+def test_deploy_events_skip_a_missing_database(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(self_deploy, "own_repo", lambda checkout: "acme/factory")
+    db = tmp_path / "missing.db"
+    write(repo.upstream, "lib/code.py", "VERSION = 2\n")
+    new = repo.commit("code")
+
+    outcome, _, _ = run(repo, db=db)
+
+    assert (outcome.kind, repo.head()) == (self_deploy.DEPLOYED, new)
+    assert not db.exists()
+
+
+def test_deploy_events_write_failure_does_not_fail_the_deploy(
+    repo: Repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(self_deploy, "own_repo", lambda checkout: "acme/factory")
+    queue, _ = box_queue(tmp_path)
+    with queue.connect() as connection:
+        connection.execute(
+            """CREATE TRIGGER reject_deploy BEFORE INSERT ON deploy_events
+               BEGIN SELECT RAISE(ABORT, 'write failed'); END"""
+        )
+    write(repo.upstream, "lib/code.py", "VERSION = 2\n")
+    new = repo.commit("code")
+
+    outcome, _, posts = run(repo, db=queue.path)
+
+    assert (outcome.kind, repo.head()) == (self_deploy.DEPLOYED, new)
+    assert box_rows(queue) == []
+    assert posts.calls == []
+    assert any("deploy_events write failed" in line for line in log(repo))
+
+
 def enqueue(queue: SQLiteJobQueue, ticket: str) -> None:
     queue.enqueue(JobRequest(repo="o/r", ticket_id=ticket, action="review", recipient="codex",
                              source_comment_id=f"c{ticket}", timeout_seconds=60),
