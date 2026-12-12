@@ -11,6 +11,7 @@ import pytest
 
 from lib import dashboard_usage, lane_limit, usage_readings
 from lib.device_pool import BALANCE_WINDOW_SECONDS, UNREAD_RATE, DevicePool, account_loads
+from lib.dashboard_pages import accounts, floor
 from lib.dispatcher import Dispatcher
 from lib.job_state import USAGE_LIMIT, record_job_event
 from lib.machines_yml import Account, Device, MachinesConfig, load_machines_yml
@@ -260,6 +261,22 @@ def _start_and_hit_usage_limit(
     with queue.connect() as connection:
         assert not lane_limit.account_limits(connection, clock[0])
     return str(placement.account)
+
+
+def test_the_dashboard_shows_raw_headroom_while_placement_ranks_by_rate(tmp_path: Path) -> None:
+    _pool, queue, config = _setup(tmp_path, TWO_CLAUDE)
+    with queue.connect() as connection:
+        usage_readings.store(
+            connection, harness="claude", bot="claude-bot", device="box", job_id="probe", account="claude-a",
+            readings=[usage_readings.Reading("seven_day", 0.40, int(NOW) + 3 * 86400, NOW),
+                      usage_readings.Reading("five_hour", 0.05, int(NOW) + 4 * 3600, NOW)],
+        )
+        usage = dashboard_usage.read_usage(connection, NOW, config)
+    entry = next(entry for entry in usage["accounts"] if entry["account"] == "claude-a")
+    assert (entry["headroom"], entry["effective_score"]) == (0.6, 0.2)
+    assert accounts._view(entry, NOW)["pct"] == 60
+    room = next(room for room in floor.headroom_model({"generated_at_epoch": NOW, "usage": usage}) if room.name == "claude-a")
+    assert room.left == "60%"
 
 
 def test_started_retries_of_one_job_keep_every_placement_and_rotate_three_accounts(tmp_path: Path) -> None:
