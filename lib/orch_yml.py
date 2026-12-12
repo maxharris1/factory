@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import yaml
 
@@ -2061,10 +2061,12 @@ def _https_url(value: object) -> bool:
         port = parts.port
     except ValueError:
         return False
+    host = unquote(parts.netloc)
     return (
         parts.scheme == "https"
         and port != 0
         and bool(parts.hostname)
+        and not any(c.isspace() or not c.isprintable() for c in host)
         and not parts.username
         and not parts.password
         and not parts.query

@@ -1,5 +1,6 @@
 from dataclasses import replace
 from pathlib import Path
+import urllib.request
 
 import pytest
 
@@ -905,6 +906,7 @@ _MODEL_MESSAGE = "wait_brief.model must be a model name"
         ("wait_brief:\n" + _WAIT_BRIEF_KEY_ENV + _WAIT_BRIEF_MODEL, _HTTPS_MESSAGE),
         (WAIT_BRIEF_SECTION.replace("api.example.com", "bad host.example"), _HTTPS_MESSAGE),
         (WAIT_BRIEF_SECTION.replace("/chat/completions", "/chat completions"), _HTTPS_MESSAGE),
+        (WAIT_BRIEF_SECTION.replace("api.example.com", "bad%20host.example"), _HTTPS_MESSAGE),
         (WAIT_BRIEF_SECTION + "  timeout_seconds: 0\n", _TIMEOUT_MESSAGE),
         (WAIT_BRIEF_SECTION + "  timeout_seconds: 31\n", _TIMEOUT_MESSAGE),
         (WAIT_BRIEF_SECTION + '  timeout_seconds: "10"\n', _TIMEOUT_MESSAGE),
@@ -1048,6 +1050,9 @@ def test_security_scan_is_off_when_omitted_or_mode_off(tmp_path: Path, extra: st
         (SECURITY_SCAN_SECTION.replace("endpoint: https://api.example.com/v1/chat/completions", 'endpoint: "https://api.example.com/v1\\tx"'), _SCAN_HTTPS_MESSAGE),
         ("security_scan:\n  mode: off\n  endpoint: https://bad host.example/v1\n", _SCAN_HTTPS_MESSAGE),
         ("security_scan:\n  mode: off\n  endpoint: https://api.example.com/v 1\n", _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("api.example.com", "bad%20host.example"), _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("api.example.com", "bad%09host.example"), _SCAN_HTTPS_MESSAGE),
+        ("security_scan:\n  mode: off\n  endpoint: https://bad%20host.example/v1\n", _SCAN_HTTPS_MESSAGE),
         ("security_scan:\n  mode: off\n  api_key_env: sk-ant-api03-abc123\n", _SCAN_KEY_ENV_MESSAGE),
         ("security_scan: [x]\n", "security_scan must be a mapping"),
     ],
@@ -1056,6 +1061,32 @@ def test_security_scan_section_is_validated(tmp_path: Path, section: str, messag
     config, findings = _driver_config(tmp_path, section)
     assert config is None
     assert [finding.message for finding in findings] == [message]
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://bad%20host.example/v1",
+        "https://bad%09host.example/v1",
+        "https://bad%0Ahost.example/v1",
+        "https://bad%00host.example/v1",
+        "https://api.example.com%20/v1",
+        "https://api.example.com/v1/a%20b",
+    ],
+)
+def test_security_scan_endpoint_host_the_transport_decodes_has_no_whitespace(
+    tmp_path: Path, endpoint: str
+) -> None:
+    section = SECURITY_SCAN_SECTION.replace("https://api.example.com/v1/chat/completions", endpoint)
+    config, findings = _driver_config(tmp_path, section)
+    host = urllib.request.Request(endpoint).host
+    if any(c.isspace() or not c.isprintable() for c in host):
+        assert config is None
+        assert [finding.message for finding in findings] == [_SCAN_HTTPS_MESSAGE]
+    else:
+        assert findings == []
+        assert config is not None and config.security_scan is not None
+        assert config.security_scan.endpoint == endpoint
 
 
 def test_security_scan_findings_never_echo_a_literal_key(tmp_path: Path) -> None:
