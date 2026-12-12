@@ -939,6 +939,7 @@ class GitHubReviewActions:
         """One aliased query (alias pN) for at most PULL_FINGERPRINT_CHUNK
         numbers. Returns the repository object and the aliases with errors;
         raises when the query failed as a whole."""
+        numbers = [_number(number) for number in numbers]
         owner, _, name = _repo_path(repo).removeprefix("repos/").partition("/")
         aliases = " ".join(
             f"p{number}: pullRequest(number: {number}) {{ ...pull }}" for number in numbers
