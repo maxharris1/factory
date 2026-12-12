@@ -11,6 +11,7 @@ from tests.test_qa_dashboard_lane import _drawer_button, _load_lane, boot, ready
 
 pytestmark = needs_node
 PLAN = ["plan", None]
+HEAD = ["head", None]
 READ = {"text": "Read the drawer", "status": "done"}
 RENDER = {"text": "Render tool cards", "status": "in_progress"}
 WRITE = {"text": "Write the tests", "status": "pending"}
@@ -27,6 +28,13 @@ RAIL = _patched(HARNESS, [
       steps.push({plan: {text: rail.textContent, buttons: tags('button'), dropped: tags('del'),
         segments: bar ? bar.children.map(n => n.className) : [],
         squares: all(rail, n => n.closest('li') && n.classList.contains('rv-mark')).map(n => n.className)}});
+    } else if (kind === 'head') {
+      const head = pick({id: 'run-head'});
+      const all = (node, test) => node.children.flatMap(c => (test(c) ? [c] : []).concat(all(c, test)));
+      const cls = c => all(head, n => n.classList.contains(c));
+      steps.push({head: {text: head.textContent, badge: cls('sd-badge').map(n => n.textContent),
+        harness: cls('bot').map(n => n.className), chips: cls('rr-chip').map(n => n.textContent),
+        warn: cls('rr-warn').map(n => n.className.replace(' rr-warn', ''))}});
     } else if (kind === 'record') {"""),
 ])
 
@@ -35,10 +43,18 @@ def _plan(seq: int, steps: list[dict]) -> dict:
     return {"kind": "plan", "seq": seq, "ts": 100 + seq, "plan": steps}
 
 
+def _probe(tmp_path: Path, snapshot: dict, actions: list, where: str) -> list:
+    return run_harness(tmp_path, RAIL, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
+                       actions, where, tickets_json(snapshot), SIGNED_IN)["steps"]
+
+
 def _rail(tmp_path: Path, snapshot: dict, actions: list, where: str = _query(RUNNING)) -> list:
-    out = run_harness(tmp_path, RAIL, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
-                      actions, where, tickets_json(snapshot), SIGNED_IN)
-    return [s.get("plan") or s["scroll"] for s in out["steps"] if "plan" in s or "scroll" in s]
+    steps = _probe(tmp_path, snapshot, actions, where)
+    return [s.get("plan") or s["scroll"] for s in steps if "plan" in s or "scroll" in s]
+
+
+def _heads(tmp_path: Path, snapshot: dict, actions: list, where: str = _query(RUNNING)) -> list:
+    return [s["head"] for s in _probe(tmp_path, snapshot, actions, where) if "head" in s]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -94,6 +110,73 @@ def test_clicking_a_plan_step_scrolls_to_its_latest_chapter(tmp_path: Path) -> N
     assert scrolls == [["rv-chapter", "2"], ["rv-chapter", "3"]]
 
 
+def test_a_live_header_shows_the_harness_chip_live_badge_and_elapsed_of_budget(tmp_path: Path) -> None:
+    (head,) = _heads(tmp_path, _job_snapshot(tmp_path), [HEAD])
+    assert head["harness"] == ["bot codex"] and head["badge"] == ["LIVE"]
+    for text in ("review · round 2 of 3", "box", "Port the tile grid to classes", "33m 20s of 1h 30m",
+                 "last event 5s ago"):
+        assert text in head["text"]
+    assert head["chips"] == [] and head["warn"] == []
+
+
+def test_the_header_names_the_plans_current_step_as_the_stream_moves_it(tmp_path: Path) -> None:
+    write = [READ, dict(RENDER, status="done"), dict(WRITE, status="in_progress")]
+    render, tests = _heads(tmp_path, _job_snapshot(tmp_path),
+                           [*_frames(_plan(1, STEPS)), HEAD, *_frames(_plan(2, write)), HEAD])
+    assert RENDER["text"] in render["text"] and WRITE["text"] not in render["text"]
+    assert WRITE["text"] in tests["text"] and RENDER["text"] not in tests["text"]
+
+
+def test_an_ended_stream_reads_ran_and_drops_last_event(tmp_path: Path) -> None:
+    live, ended = _heads(tmp_path, _job_snapshot(tmp_path), [HEAD, ["end", None], HEAD])
+    assert "last event" in live["text"] and "ran" not in live["text"]
+    assert ended["badge"] == ["REPLAY"] and "ran 33m 20s of 1h 30m" in ended["text"]
+    assert "last event" not in ended["text"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_finished_job_reads_ran_and_its_duration_with_no_last_event(tmp_path: Path, stream: bool) -> None:
+    snapshot = _job_snapshot(tmp_path)
+    job = _finished_job(snapshot, stream)
+    snapshot["telemetry"]["recent"] = [{"job": job[:8], "harness": "claude", "elapsed_seconds": 290, "finished": True,
+                                        "last_activity_age_seconds": 900}]
+    (head,) = _heads(tmp_path, snapshot, [HEAD], HASH + "&job=" + job)
+    assert "ran 4m 50s" in head["text"] and "last event" not in head["text"]
+    assert head["harness"] == ["bot claude"] and head["chips"] == []
+
+
+ATTENTION = {"quiet_seconds": 5, "stuck": False, "looping": False, "tests_failing": False, "paused": False}
+
+
+@pytest.mark.parametrize(("flags", "chips"), [
+    ({}, []),
+    ({"looping": True}, ["looping"]),
+    ({"stuck": True, "looping": True}, ["stuck"]),
+    ({"stuck": True, "looping": True, "tests_failing": True}, ["tests failing"]),
+])
+def test_the_header_shows_at_most_one_exception_chip(tmp_path: Path, flags: dict, chips: list) -> None:
+    snapshot = _job_snapshot(tmp_path)
+    _running(snapshot)["telemetry"]["attention"] = dict(ATTENTION, **flags)
+    (head,) = _heads(tmp_path, snapshot, [HEAD])
+    assert head["chips"] == chips
+
+
+@pytest.mark.parametrize(("elapsed", "quiet", "warn"), [
+    (5400, 120, []),
+    (5401, 120, ["rr-elapsed", "rr-meter"]),
+    (2000, 121, ["rr-last"]),
+])
+def test_past_the_budget_or_quiet_over_two_minutes_turns_orange(
+    tmp_path: Path, elapsed: int, quiet: int, warn: list,
+) -> None:
+    snapshot = _job_snapshot(tmp_path)
+    row = _running(snapshot)
+    row["elapsed_seconds"] = elapsed
+    row["telemetry"]["attention"] = dict(ATTENTION, quiet_seconds=quiet)
+    (head,) = _heads(tmp_path, snapshot, [HEAD])
+    assert head["warn"] == warn and head["chips"] == []
+
+
 def _check_chapter_jump(chrome: _Chrome) -> None:
     bounds = """['#run-thread', 'li.rv-chapter'].map(selector => {
         const {top, bottom} = document.querySelector(selector).getBoundingClientRect();
@@ -104,6 +187,17 @@ def _check_chapter_jump(chrome: _Chrome) -> None:
     chrome.run("document.querySelector('#run-rail button.rr-step').click()")
     (top, bottom), (start, end) = chrome.run(bounds)
     assert top <= start < end <= bottom
+
+
+def _check_header_stays_put(chrome: _Chrome) -> None:
+    assert chrome.run("""[...document.querySelectorAll('#run-head .bot, #run-head .sd-badge, #run-head .rr-elapsed')]
+        .map(n => n.textContent).join('|')""").split("|")[1] == "LIVE"
+    where = """[document.querySelector('#run-head').getBoundingClientRect().top,
+        document.querySelector('#run-thread').scrollTop]"""
+    head, top = chrome.run(where)
+    chrome.run("document.querySelector('#run-thread').scrollTop = 1e6")
+    moved, scrolled = chrome.run(where)
+    assert moved == head and scrolled > top
 
 
 @needs_chrome
@@ -128,9 +222,10 @@ def test_plan_click_brings_the_whole_chapter_inside_the_thread(tmp_path: Path) -
         chrome.wait_for(f"document.querySelector('.rv-rows li:last-child').textContent === 'frame {last}'",
                         "last burst frame")
         _check_chapter_jump(chrome)
+        _check_header_stays_put(chrome)
 
         _drawer_button(origin, lane, "end")
-        chrome.wait_for("document.querySelector('#run-head').textContent === 'REPLAY'", "replay")
+        chrome.wait_for("document.querySelector('#run-head .sd-badge').textContent === 'REPLAY'", "replay")
         chrome.run("const thread = document.querySelector('#run-thread'); thread.scrollTop = thread.scrollHeight")
         _check_chapter_jump(chrome)
     finally:

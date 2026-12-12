@@ -651,7 +651,7 @@ def test_mission_control_journey_checks_the_run_view_across_five_polls(tmp_path:
         "At a 1440x900 viewport, open `/ticket.html#t=maxharris1%2Ffactory%234`",
         "`section#tk-view` holds one child, `div.rv`, and no `[data-sec=\"liverun\"]` panel",
         "no `Live run` heading",
-        "an empty `#run-head`",
+        "`#run-head` with a harness chip `.bot`, no `.sd-badge`",
         "the thread area `#run-thread`",
         "an empty `#run-composer`",
         "its `data-px` is `patch`",
@@ -1617,6 +1617,11 @@ def test_session_drawer_journey_checks_plan_progress_and_dropped_steps() -> None
         assert token in plan, token
     after = updates.partition("`Advance plan`")[2]
     assert "#run-rail" in after and "Plan · 3 of 3 done" in after and "green" in after
+    for token in ("`#run-head` badge `.sd-badge`", "harness chip `.bot`", "`.rr-elapsed`", "`last event <n> ago`"):
+        assert token in plan, token
+    scroll = _journey_step(drive, "Auto-scroll")
+    assert "`#run-head`'s top has not moved" in scroll
+    assert "`ran <duration>` with no `last event`" in _journey_step(drive, "End turns LIVE into REPLAY")
     dropped = _journey_step(drive, "Dropped plan")
     for token in ("fresh boot", "`End stream`", "`REPLAY`", "`plan dropped`", "struck through"):
         assert token in dropped, token
