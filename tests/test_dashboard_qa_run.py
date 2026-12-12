@@ -29,7 +29,8 @@ HARNESS = _patched(PICK_HARNESS, [
 ])
 
 
-def _qa_cell(tmp_path: Path, api: dict, polls: int = 0, clicks: tuple = ()) -> list[dict]:
+def _qa_cell(tmp_path: Path, api: dict, polls: int = 0, clicks: tuple = (), then: tuple = (),
+             same_hash: bool = True) -> list[dict]:
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     row = next(r for r in snapshot["running"] if r["ticket_id"] == "40")
     job = [j for v in row["flow"]["visits"] for j in v.get("jobs") or []][0]
@@ -41,11 +42,15 @@ def _qa_cell(tmp_path: Path, api: dict, polls: int = 0, clicks: tuple = ()) -> l
     actions += [["poll", {}], ["strip", None]] * polls
     for click in clicks:
         actions += [["click", click], ["settle", None], ["strip", None]]
+    for action in then:
+        actions += [action, ["settle", None], ["strip", None]]
     out = run_harness(tmp_path, HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
                       actions, HASH, json.dumps(records), api)
     strips = [step["strip"] for step in out["steps"] if "strip" in step]
-    assert all(s["hash"] == cell and s["errors"] == [] for s in strips), strips
-    assert all(s["current"] == [s["cells"][0]] for s in strips), "the qa cell stays the current one"
+    assert all(s["errors"] == [] for s in strips), strips
+    if same_hash:
+        assert all(s["hash"] == cell for s in strips), strips
+        assert all(s["current"] == [s["cells"][0]] for s in strips), "the qa cell stays the current one"
     return strips
 
 
@@ -125,6 +130,47 @@ def test_a_reported_run_is_graded_with_scenarios_not_live_rows_and_lanes(tmp_pat
     assert "replay" in view and "cloud session ↗" in view
     assert picked["selected"] == "qa-1"
     assert picked["asks"] == [f"/api/qa/runs/{RUN_ID}"]
+
+
+SIGN_IN = {"/api/session": QA_SESSION,
+           "/api/signin": {"status": 200, "body": {"user_code": "ABCD-1234",
+                                                   "verification_uri": "https://github.com/login/device", "interval": 1}},
+           "/api/signin/poll": {"status": 200, "body": {"state": "signed-in", "login": "max", "csrf": "y"}}}
+SIGN_OUT_AND_IN = (["click", {"button": "Sign out"}], ["poll", {}], ["click", {"button": "Sign in with GitHub"}],
+                   ["poll", {}], ["poll", {}])
+
+
+def _detail_reads(strip: dict) -> list[str]:
+    return [url for url in strip["asks"] if url.startswith("/api/qa/runs/")]
+
+
+@needs_node
+@pytest.mark.parametrize("state", ["reported", "running"])
+def test_run_detail_reads_stop_on_sign_out_and_resume_once_on_sign_in(tmp_path: Path, state: str) -> None:
+    detail = GRADED if state == "reported" else {**GRADED, "state": "running", "verdict": None}
+    strips = _qa_cell(tmp_path, {**SIGN_IN, f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": detail}},
+                      then=SIGN_OUT_AND_IN)
+    opened, out, out_polled, signing, back, polled = strips
+    assert _detail_reads(opened) == [f"/api/qa/runs/{RUN_ID}"]
+    assert "Summary only." in out["view"] and "Summary only." in out_polled["view"]
+    assert _detail_reads(signing) == _detail_reads(opened), "no detail read while signed out"
+    assert _detail_reads(back) == [f"/api/qa/runs/{RUN_ID}"] * 2, "one read on sign-in"
+    assert "Summary only." not in back["view"]
+    rereads = 0 if state == "reported" else 1
+    assert len(_detail_reads(polled)) == 2 + rereads
+
+
+@needs_node
+def test_each_replay_link_selects_its_lane_base_checks_included(tmp_path: Path) -> None:
+    streamed = {**GRADED, "lanes": [{**lane, "has_stream": True} for lane in GRADED["lanes"]]}
+    hashes = ["#t=" + HASH[3:] + f"&qa={RUN_ID}&lane={n}" for n in (1, 2)]
+    opened, *followed = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
+                                            f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": streamed}},
+                                 then=tuple(["hashchange", h] for h in hashes), same_hash=False)
+    assert [h for h in hashes if h in opened["pages"]] == hashes, opened["pages"]
+    for n, (hash_, strip) in enumerate(zip(hashes, followed), 1):
+        assert strip["hash"] == hash_
+        assert f"lane {n} of 2" in strip["view"] and "2 of 4 verified" not in strip["view"], strip["view"]
 
 
 @needs_node

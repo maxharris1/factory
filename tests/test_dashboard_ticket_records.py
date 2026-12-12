@@ -722,8 +722,8 @@ def test_tickets_json_size_is_bounded(tmp_path: Path, count: int) -> None:
 
 QA_TICKET = f"{REPO}#501"
 RUN_KEYS = {
-    "repo", "ticket_id", "runner", "arm", "state", "scope", "result", "lanes", "passed", "total",
-    "elapsed_seconds", "run", "evidence", "evidence_label", "comment", "pr", "scenarios", "media",
+    "repo", "ticket_id", "runner", "arm", "state", "scope", "result", "lanes", "lane_nos", "passed",
+    "total", "elapsed_seconds", "run", "evidence", "evidence_label", "comment", "pr", "scenarios", "media",
 }
 
 
