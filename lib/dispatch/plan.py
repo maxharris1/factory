@@ -35,11 +35,13 @@ from lib.followups import (
     split_comment,
     split_dependencies,
     split_issue,
+    split_journeys,
     split_link_marker,
     split_marker,
     split_parts,
 )
 from lib.handoff import HandoffError, parse_comment, plan_deletions, plan_estimate
+from lib.journeys import Journey
 from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
 
 
@@ -94,12 +96,21 @@ def _child_risk(ticket: TrackedTicket, part: SplitPart) -> str:
     return _split_child_risk(ticket.risk, part, hold.paths if hold is not None else ())
 
 
+def _parent_journeys(ticket: TrackedTicket) -> tuple[Journey, ...]:
+    from lib.feeder import parse_intake
+
+    return parse_intake(ticket.issue_body or "", ()).journeys
+
+
 def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...]:
     from lib.feeder import parse_intake
 
     parts = split_parts(plan_text)
+    journeys = split_journeys(parts, _parent_journeys(ticket))
     for number, part in enumerate(parts, 1):
-        _, body = split_issue(_split_issue_number(ticket), "", "", number, part, _child_risk(ticket, part), ())
+        _, body = split_issue(
+            _split_issue_number(ticket), "", "", number, part, _child_risk(ticket, part), (), journeys[number - 1]
+        )
         child = parse_intake(body, (ticket.intake_label,))
         if child.defects:
             codes = ", ".join(defect.code for defect in child.defects)
@@ -543,6 +554,7 @@ class PlanCoordinator:
         )
         actions = self.port._review_actions(ticket)
         numbers: list[int] = []
+        journeys = split_journeys(parts, _parent_journeys(ticket))
         for number, (part, depends) in enumerate(zip(parts, split_dependencies(parts)), 1):
             title, body = split_issue(
                 issue,
@@ -552,6 +564,7 @@ class PlanCoordinator:
                 part,
                 _child_risk(ticket, part),
                 tuple(numbers[ref - 1] for ref in depends),
+                journeys[number - 1],
             )
             numbers.append(
                 actions.file_issue(

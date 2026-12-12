@@ -2024,3 +2024,112 @@ def test_a_design_ref_keeps_its_literal_characters(line: str, refs: tuple[str, .
     assert parsed.defects == ()
     assert parsed.design_refs == refs
     assert parse_brief_design_refs(_render_ui_brief(text)) == refs
+
+
+BULK_EXPORT = "Fix the thing in lib/x.py.\n\nRisk: low\nPlan first: no\nDepends on: none\nFeatures: new:bulk-export\n\n" \
+    "## Acceptance criteria\n\n- [ ] qa(bulk-export): Export writes a zip.\n- [ ] qa(bulk-export): Export lists the notes.\n"
+
+
+def bulk_export_children(*depends: tuple[int, ...] | None) -> list[str]:
+    """The child bodies, filed as #8, #9, ... with their `Depends on:` lines."""
+    from lib.followups import SplitPart, split_dependencies, split_issue, split_journeys
+
+    parent = parse_intake(BULK_EXPORT, ())
+    parts = tuple(
+        SplitPart(f"Part {n}", (criterion,), 10, dep)
+        for n, (criterion, dep) in enumerate(zip(parent.criteria, depends), 1)
+    )
+    return [
+        split_issue("7", "url", "77", n, part, "low", tuple(7 + ref for ref in refs), journeys)[1]
+        for n, (part, refs, journeys) in enumerate(
+            zip(parts, split_dependencies(parts), split_journeys(parts, parent.journeys)), 1
+        )
+    ]
+
+
+def test_only_the_split_child_that_adds_a_journey_names_it_new() -> None:
+    first, second = bulk_export_children(None, None)
+    assert "Features: new:bulk-export\n" in first
+    assert "Features: bulk-export\n" in second
+
+
+def test_independent_split_children_each_add_the_journey() -> None:
+    first, second = bulk_export_children((), ())
+    assert "Features: new:bulk-export\n" in first and "Features: new:bulk-export\n" in second
+
+
+def test_a_split_child_using_a_journey_its_predecessor_added_is_fed(tmp_path: Path) -> None:
+    from lib.feeder_gates import Progress, RefStatus, github_ref
+
+    feeder, github = map_feeder(tmp_path)
+    github.dirs[MAP] = (*github.dirs[MAP], "bulk-export.md")
+    github.statuses[github_ref(HOME, 8)] = RefStatus(Progress.DONE)
+    _, second = bulk_export_children(None, (1,))
+    github.issues[HOME] = [issue(8, template=False, body=second)]
+    report = feeder.feed_once()
+    assert len(report.fed) == 1 and report.refused == 0
+
+
+def test_a_split_child_waits_on_the_open_predecessor_that_adds_its_journey(tmp_path: Path) -> None:
+    from lib.feeder_gates import Progress, RefStatus, github_ref
+
+    feeder, github = map_feeder(tmp_path)
+    first, second = bulk_export_children(None, None)
+    github.issues[HOME] = [issue(8, template=False, body=first), issue(9, template=False, body=second)]
+    github.statuses[github_ref(HOME, 8)] = RefStatus(Progress.OPEN)
+
+    report = feeder.feed_once()
+
+    assert (len(report.fed), report.blocked, report.refused) == (1, 1, 0)
+    assert rows(tmp_path / "orch.db")["9"]["waiting_reason"] == "waiting on #8"
+    assert wakes(tmp_path) == []
+    assert flags(tmp_path) == set()
+
+
+def test_a_journey_still_missing_once_the_blockers_land_is_refused(tmp_path: Path) -> None:
+    from lib.feeder_gates import Progress, RefStatus, github_ref
+
+    feeder, github = map_feeder(tmp_path)
+    _, second = bulk_export_children(None, None)
+    github.issues[HOME] = [issue(9, template=False, body=second)]
+    github.statuses[github_ref(HOME, 8)] = RefStatus(Progress.OPEN)
+    assert feeder.feed_once().blocked == 1
+
+    github.statuses[github_ref(HOME, 8)] = RefStatus(Progress.DONE)
+    report = feeder.feed_once()
+
+    assert (report.fed, report.refused) == ((), 1)
+    row = rows(tmp_path / "orch.db")["9"]
+    assert row["state"] == "refused-intake" and "bulk-export" in row["waiting_reason"]
+
+
+def test_a_ticket_refused_for_a_journey_its_landed_blockers_never_added_waits_on_no_one(
+    tmp_path: Path,
+) -> None:
+    from lib.feeder import feeder_items
+    from lib.feeder_gates import Progress, RefStatus, github_ref
+
+    feeder, queue, github, _ = make_feeder(tmp_path, factory_text=QA_FACTORY_MD, box=1)
+    github.trees[HOME] = (("README.md", f"{SKILL}/SKILL.md", f"{SKILL}/features/search.md"), False)
+    github.dirs[MAP] = ("README.md", "create-note.md", "search.md")
+    github.statuses[github_ref(HOME, 8)] = RefStatus(Progress.DONE)
+    late = body(
+        criteria=("- [ ] qa(bulk-export): Export writes a zip.",),
+        extra="Touches: lib/x.py\nFeatures: bulk-export",
+        depends="Depends on: #8",
+    )
+    github.issues[HOME] = [
+        issue(1, created_at=1.0, body=body(extra="Touches: docs/y.md"), template=False),
+        issue(2, created_at=2.0, body=body(extra="Touches: lib/x.py"), template=False),
+        issue(9, created_at=9.0, body=late, template=False),
+    ]
+
+    report = feeder.feed_once()
+
+    assert rows(tmp_path / "orch.db")["9"]["state"] == "refused-intake"
+    with queue.connect() as connection:
+        unblocks = {item["issue"]: item["unblocks"] for item in feeder_items(connection)}
+    assert (unblocks["1"], unblocks["2"]) == (0, 0)
+    assert [github.pulls[(HOME, int(fed.ticket_id))]["head"] for fed in report.fed] == [
+        "factory/issue-1"
+    ]

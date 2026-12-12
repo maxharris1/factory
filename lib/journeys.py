@@ -31,6 +31,7 @@ _VERIFY_LINE = re.compile(r"^- Verify skill: `(?P<verify>[^`\s]+)`$")
 _BASE_LINE = re.compile(r"^- Base: `(?P<sha>[0-9a-f]{40,64})`$")
 _JOURNEY_LINE = re.compile(rf"^- `(?P<new>new:)?(?P<id>{ID.pattern})`(?: \(.*\))?$")
 _CHECK_LINE = re.compile(r"^- (?P<ac>ac-[1-9][0-9]*) \[(?P<ids>[^\]]+)\]:(?: (?P<text>.*))?$")
+_AC_PREFIX = re.compile(r"^ac-[0-9]+\s*:\s*", re.IGNORECASE)
 _QA_TAG = re.compile(r"^(?:qa\s*(?:\((?P<ids>[^)]*)\))?\s*:|\(qa\)|\[qa\])\s*", re.IGNORECASE)
 _SOURCE_PATH_BULLET = re.compile(r"^\s*[-*+]\s+(?:`([^`]+)`|(\S+))\s*$")
 
@@ -357,6 +358,8 @@ def parse_features(value: str | None) -> tuple[tuple[Journey, ...], tuple[str, .
 
 
 def qa_tag(item: str) -> QaCriterion | None:
+    """The qa tag opening item, read past a written `ac-<n>:` id; None when item has none."""
+    item = item[written.end():] if (written := _AC_PREFIX.match(item)) else item
     tag = _QA_TAG.match(item)
     if tag is None:
         return None

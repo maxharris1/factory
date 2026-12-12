@@ -1632,6 +1632,56 @@ def test_headroom_is_the_tighter_fresh_window(tmp_path: Path) -> None:
     assert entry["headroom"] == 0.4
 
 
+BURN_NOW = 1_800_000_000.0
+HOUR = 3600
+DAY = 24 * HOUR
+
+
+def _week(used: float, resets_in: float, window: str = "seven_day") -> Reading:
+    return Reading(window, used, int(BURN_NOW + resets_in), BURN_NOW)
+
+
+def test_burn_rate_ranks_staggered_weekly_resets() -> None:
+    fresh_week = usage_readings.burn_rate([_week(0.0, 7 * DAY)], BURN_NOW)
+    ending_week = usage_readings.burn_rate([_week(0.72, DAY)], BURN_NOW)
+    assert (fresh_week, ending_week) == (0.142857, 0.28)
+    assert ending_week > fresh_week
+
+
+def test_burn_rate_takes_the_tighter_window_until_it_resets() -> None:
+    readings = [_week(0.60, DAY), _week(0.94, 5 * HOUR, "five_hour")]
+    assert usage_readings.burn_rate(readings[:1], BURN_NOW) == 0.4
+    assert usage_readings.burn_rate(readings, BURN_NOW) == 0.288
+    assert usage_readings.burn_rate(readings, BURN_NOW + 5 * HOUR + 1) == 0.505271
+
+
+def test_burn_rate_clamps_a_window_about_to_reset() -> None:
+    assert usage_readings.burn_rate([_week(0.5, 60)], BURN_NOW) == 12.0
+
+
+def test_burn_rate_uses_the_nominal_horizon_without_a_reset() -> None:
+    def rate(window: str, used: float) -> float | None:
+        return usage_readings.burn_rate([Reading(window, used, None, BURN_NOW)], BURN_NOW)
+
+    assert (rate("five_hour", 0.5), rate("seven_day", 0.3), rate("monthly", 0.3)) == (2.4, 0.1, 0.1)
+
+
+def test_burn_rate_is_none_without_a_fresh_window() -> None:
+    old = Reading("seven_day", 0.2, None, BURN_NOW - usage_readings.STALE_SECONDS - 1)
+    unread = Reading("seven_day", None, int(BURN_NOW + DAY), BURN_NOW)
+    reset = _week(0.2, 0)
+    for readings in ([], [old], [unread], [reset]):
+        assert usage_readings.burn_rate(readings, BURN_NOW) is None
+
+
+def test_burn_rate_subtracts_the_pending_charge_from_each_window() -> None:
+    ending_week = [_week(0.72, DAY)]
+    assert usage_readings.burn_rate(ending_week, BURN_NOW, pending_charge=0.02) == 0.26
+    assert usage_readings.burn_rate(ending_week, BURN_NOW, pending_charge=0.04) == 0.24
+    both = [_week(0.60, DAY), _week(0.94, 5 * HOUR, "five_hour")]
+    assert usage_readings.burn_rate(both, BURN_NOW, pending_charge=0.07) == 0.0
+
+
 def test_bad_rows_never_reach_the_snapshot(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     with sqlite3.connect(db) as connection:
