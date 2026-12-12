@@ -547,7 +547,10 @@ def _security_scan(argv: list[str]) -> int:
         print(f"predictions={len(records)}")
         return 0
     orch_path = args.orch or ROOT / "orch.yml"
-    config, findings = load_orch_yml(orch_path, allow_placeholders=True)
+    try:
+        config, findings = load_orch_yml(orch_path, allow_placeholders=True)
+    except (OSError, ValueError) as exc:
+        return fail(exc)
     errors = [item for item in findings if item.severity == "error"]
     if config is None or errors:
         for item in errors or findings:
@@ -561,10 +564,10 @@ def _security_scan(argv: list[str]) -> int:
     except WaitError as exc:
         print(f"{prog}: {exc}", file=sys.stderr)
         return 2
-    if not db.is_file():
-        print(f"{prog}: no database at {redact(str(db))}", file=sys.stderr)
-        return 1
     try:
+        if not db.is_file():
+            print(f"{prog}: no database at {redact(str(db))}", file=sys.stderr)
+            return 1
         summary = security_scan.drain(db, config.security_scan, os.environ)
     except (sqlite3.Error, OSError, ValueError) as exc:
         return fail(exc)

@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -569,6 +570,48 @@ def test_cli_drain_error_exits_1_with_redacted_stderr(tmp_path: Path, monkeypatc
     assert err.startswith("orch security-scan drain:")
     assert SENTINEL not in err
     assert "ghp_" not in err
+    assert send.calls == []
+
+
+def test_cli_drain_undecodable_orch_exits_1(db: sqlite3.Connection, tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("SCAN_KEY", "k")
+    send = _cli_transport(monkeypatch, CLEAN)
+    orch = tmp_path / SENTINEL / "orch.yml"
+    orch.parent.mkdir()
+    orch.write_text("projects: []\n", encoding="utf-16")
+
+    assert cli.main(_drain_argv(tmp_path / "orch.db", orch)) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("orch security-scan drain:")
+    assert SENTINEL not in err
+    assert send.calls == []
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs file permissions that bind")
+@pytest.mark.parametrize("case", ["unreadable-orch", "inaccessible-db-dir"])
+def test_cli_drain_os_error_exits_1_with_redacted_stderr(tmp_path: Path, monkeypatch, capsys, case) -> None:
+    monkeypatch.setenv("SCAN_KEY", "k")
+    send = _cli_transport(monkeypatch, CLEAN)
+    locked = tmp_path / SENTINEL
+    if case == "unreadable-orch":
+        orch = _orch_yml(locked)
+        path = tmp_path / "orch.db"
+        orch.chmod(0)
+    else:
+        orch = _orch_yml(tmp_path / "config")
+        locked.mkdir()
+        path = locked / "orch.db"
+        locked.chmod(0)
+    try:
+        assert cli.main(_drain_argv(path, orch)) == 1
+    finally:
+        locked.chmod(0o700)
+        if case == "unreadable-orch":
+            orch.chmod(0o600)
+    err = capsys.readouterr().err
+    assert err.startswith("orch security-scan drain:")
+    assert "Traceback" not in err
+    assert SENTINEL not in err
     assert send.calls == []
 
 
