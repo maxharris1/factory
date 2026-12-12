@@ -169,7 +169,7 @@ import threading
 import time
 import urllib.parse
 from collections import Counter, deque
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import IO, Any, Literal, NamedTuple, TypeVar
@@ -2299,33 +2299,29 @@ class LiveRun:
         }
 
     def row(self, scrub: Callable[..., str]) -> dict[str, Any]:
-        scrub_live = getattr(scrub, "scrub_live", None)
-        if callable(scrub_live):
-            def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
-                return scrub_live(value, limit) if value else ""
-        else:
-            def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
-                return cut_host_paths(scrub(value, limit)) if value else ""
-
+        text = _live_text(scrub)
         current_task = self.current_task_raw()
         return {
             "plan": json.dumps([{"text": text(item["text"]), "status": item["status"]} for item in self._window()]),
             "current_task": text(current_task),
             "last_finished": text(self.last_done),
-            "subagents": json.dumps(
-                [
-                    {
-                        "id": agent["id"],
-                        "kind": text(agent["kind"], LABEL_LIMIT),
-                        "description": text(agent["description"]),
-                        "status": agent["status"],
-                        "started_at": agent["started_at"],
-                        "finished_at": agent["finished_at"],
-                    }
-                    for agent in self._kept_subagents()
-                ]
-            ),
+            "subagents": json.dumps(self.subagent_rows(scrub, self._kept_subagents())),
         }
+
+    @staticmethod
+    def subagent_rows(scrub: Callable[..., str], agents: Iterable[dict]) -> list[dict[str, Any]]:
+        text = _live_text(scrub)
+        return [
+            {
+                "id": agent["id"],
+                "kind": text(agent["kind"], LABEL_LIMIT),
+                "description": text(agent["description"]),
+                "status": agent["status"],
+                "started_at": agent["started_at"],
+                "finished_at": agent["finished_at"],
+            }
+            for agent in agents
+        ]
 
     def _window(self) -> list[dict]:
         """PLAN_ITEMS items: from up to two before the one in progress, else the first."""
@@ -2342,6 +2338,17 @@ class LiveRun:
         room = SUBAGENTS - len(kept)
         chosen = {id(agent) for agent in kept + (ended[len(ended) - room :] if room else [])}
         return [agent for agent in agents if id(agent) in chosen]
+
+
+def _live_text(scrub: Callable[..., str]) -> Callable[..., str]:
+    scrub_live = getattr(scrub, "scrub_live", None)
+    if callable(scrub_live):
+        def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
+            return scrub_live(value, limit) if value else ""
+    else:
+        def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
+            return cut_host_paths(scrub(value, limit)) if value else ""
+    return text
 
 
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash"})
@@ -3730,6 +3737,7 @@ class Summary:
         self.receipt_scenarios: frozenset[str] = frozenset()
         self.receipt_ends: list[str] = []
         self._replay_live = {"plan": "[]", "subagents": "[]"}
+        self._replay_agents: dict[int, tuple[str, float | None]] = {}  # each sub-agent's state as replay last sent it
         self.scrub = scrub
         self.live = LiveRun() if text else None
         self.checkout_root = checkout_root
@@ -4129,9 +4137,17 @@ class Summary:
                     dirty = {
                         column for column in ("plan", "subagents") if live[column] != self._replay_live[column]
                     }
+                    updates = self._off_rail_updates()
+                    if updates:
+                        dirty.add("subagents")
                     for column, replay_kind in (("plan", "plan"), ("subagents", "subagent")):
                         if column in dirty:
-                            seq = self.replay.emit(now, replay_kind, **{column: json.loads(live[column])})
+                            fields = {column: json.loads(live[column])}
+                            if column == "subagents":
+                                if updates:
+                                    fields["updates"] = self.live.subagent_rows(self.scrub, updates)
+                                self._sent_subagents(updates)
+                            seq = self.replay.emit(now, replay_kind, **fields)
                             self._replay_live[column] = live[column]
                             dirty.discard(column)
                             if (
@@ -4154,6 +4170,20 @@ class Summary:
             elif self.events > self._prior_row.events:
                 self._prior_row = None
                 self._maybe_finish_prior_redaction()
+
+    def _off_rail_updates(self) -> list[dict]:
+        """Sub-agents outside the rail snapshot whose state changed since replay last sent them."""
+        kept = {agent["id"] for agent in self.live._kept_subagents()}
+        return [
+            agent for agent in self.live.subagents.values()
+            if agent["id"] not in kept and self._replay_agents.get(agent["id"]) != (agent["status"], agent["finished_at"])
+        ]
+
+    def _sent_subagents(self, updates: list[dict]) -> None:
+        tracked = {agent["id"]: agent for agent in self.live.subagents.values()}
+        self._replay_agents = {ident: state for ident, state in self._replay_agents.items() if ident in tracked}
+        for agent in [*self.live._kept_subagents(), *updates]:
+            self._replay_agents[agent["id"]] = (agent["status"], agent["finished_at"])
 
     def _tool(self, name: str) -> str:
         """Count a call of the harness's tool `name`; its label for the step."""

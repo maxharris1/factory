@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import render_static_assets, tickets_json
-from lib.telemetry import LiveRun
+from lib.telemetry import EventLog, LiveRun, Replay, Scrubber, Summary
 from tests.dashboard_test_support import needs_node, run_harness
 from tests.test_dashboard_floor import EVENT_SOURCE
 from tests.test_dashboard_story import LIVE_ROW, RUNNING, STORY_HARNESS, STORY_IDS, _live_snapshot, _patched, _query
@@ -369,6 +369,50 @@ def test_a_sub_agent_keeps_its_row_after_a_twin_leaves_the_snapshot(tmp_path: Pa
     (run,) = _view(tmp_path, [*_frames(*records), ["end", None], RUN])
     assert run["badge"] == "REPLAY"
     assert [row[2] for row in _agent_rows(run)] == ["finished · 42s", "finished · 1m 40s"] + ["finished · 2.0s"] * 7
+
+
+def _replayed(tmp_path: Path, events: list[tuple[float, dict]]) -> list[dict]:
+    path = tmp_path / "replay" / "stream.jsonl"
+    path.parent.mkdir()
+    scrub = Scrubber({})
+    summary = Summary("claude", scrub, replay=Replay(EventLog(path, log=lambda _line: None, records=True), scrub))
+    for now, event in events:
+        summary.feed(event, now)
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def _spawn(*calls: str) -> dict:
+    return {"type": "assistant", "message": {"id": "m-" + calls[0], "content": [
+        {"type": "tool_use", "id": call, "name": "Agent",
+         "input": {"subagent_type": "Explore", "description": f"agent {call}", "run_in_background": True}}
+        for call in calls]}}
+
+
+def _launched(call: str) -> dict:
+    return {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": call, "content": "Async agent launched"}]}}
+
+
+def _done(call: str) -> dict:
+    return {"type": "system", "subtype": "task_notification", "tool_use_id": call, "status": "completed"}
+
+
+NINE = "ABCDEFGHI"
+
+
+@needs_node
+@pytest.mark.parametrize("events", [
+    [e for n, c in enumerate(NINE) for e in ((100.0 + n, _spawn(c)), (100.1 + n, _launched(c)))]
+    + [(142.0 + n, _done(c)) for n, c in enumerate(NINE)],
+    [(100.0, _spawn(*NINE))] + [(100.1, _launched(c)) for c in NINE] + [(142.0 + n, _done(c)) for n, c in enumerate(NINE)],
+], ids=["one-by-one", "one-batch"])
+def test_every_sub_agent_ends_in_the_thread_even_after_it_leaves_the_rail_snapshot(
+    tmp_path: Path, events: list,
+) -> None:
+    (run,) = _view(tmp_path, [*_frames(*_replayed(tmp_path, events)), ["end", None], RUN])
+    assert run["badge"] == "REPLAY" and run["rail"][1].endswith("0 running")
+    assert [row[1] for row in _agent_rows(run)] == [f"Explore: agent {c}" for c in NINE]
+    assert [row[2].split(" · ")[0] for row in _agent_rows(run)] == ["finished"] * 9
 
 
 @needs_node
