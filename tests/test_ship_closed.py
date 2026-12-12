@@ -207,6 +207,58 @@ def test_the_closed_probe_reads_only_each_pulls_state(monkeypatch) -> None:
     assert "fragment pull on PullRequest { state }" in queries[0]
 
 
+def test_pull_states_sends_one_query_per_hundred_numbers(monkeypatch) -> None:
+    from lib.github_actions import GitHubReviewActions
+
+    sizes: list[int] = []
+
+    def answer(*args: str, **kwargs) -> dict:
+        query = next(arg for arg in args if arg.startswith("query="))
+        numbers = re.findall(r"p(\d+): pullRequest", query)
+        sizes.append(len(numbers))
+        return {"data": {"repository": {f"p{number}": {"state": "OPEN"} for number in numbers}}}
+
+    actions = GitHubReviewActions()
+    monkeypatch.setattr(actions, "_json", answer)
+    numbers = [str(number) for number in range(1, 121)]
+
+    assert actions.pull_states("owner/repo", numbers) == dict.fromkeys(numbers, "OPEN")
+    assert sizes == [100, 20]
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"data": {"repository": None}},
+        {"data": {"repository": {"p1": None}}, "errors": [{"message": "rate limited"}]},
+        {"data": {"repository": {"p1": None}}, "errors": [{"path": ["repository"], "message": "x"}]},
+    ],
+    ids=["no-repository", "no-path", "repository-path"],
+)
+def test_pull_batch_raises_when_the_whole_query_failed(monkeypatch, document) -> None:
+    from lib.github_actions import GitHubReviewActions
+
+    actions = GitHubReviewActions()
+    monkeypatch.setattr(actions, "_json", lambda *args, **kwargs: document)
+
+    with pytest.raises(GitHubAdapterError):
+        actions.pull_batch("owner/repo", ["1"], "state")
+
+
+def test_pull_batch_returns_the_repository_and_its_broken_aliases(monkeypatch) -> None:
+    from lib.github_actions import GitHubReviewActions
+
+    repository = {"p1": {"state": "OPEN"}, "p2": None}
+    document = {
+        "data": {"repository": repository},
+        "errors": [{"path": ["repository", "p2"], "message": "not found"}],
+    }
+    actions = GitHubReviewActions()
+    monkeypatch.setattr(actions, "_json", lambda *args, **kwargs: document)
+
+    assert actions.pull_batch("owner/repo", ["1", "2"], "state") == (repository, {"p2"})
+
+
 def live_source(dispatcher, gh, now, requests=None, **kwargs) -> LivePollSource:
     def transport(url, headers, body, timeout):
         request = json.loads(body)

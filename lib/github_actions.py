@@ -71,7 +71,7 @@ import re
 import signal
 import subprocess
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -175,7 +175,7 @@ PULL_FINGERPRINT_FIELDS = """
       }
     } } } } }
 """
-PULL_FINGERPRINT_CHUNK = 25
+PULL_FINGERPRINT_CHUNK = 100
 
 _CHECK_NOT_RUN = ("neutral", "skipped")
 
@@ -870,7 +870,8 @@ class GitHubReviewActions:
 
     def pull_fingerprints(self, repo: str, numbers: Sequence[str]) -> dict[str, str]:
         found: dict[str, str] = {}
-        for chunk, pulls, broken in self._pull_batches(repo, numbers, PULL_FINGERPRINT_FIELDS):
+        for chunk in _pull_chunks(numbers):
+            pulls, broken = self.pull_batch(repo, chunk, PULL_FINGERPRINT_FIELDS)
             for number in chunk:
                 pull = pulls.get(f"p{number}")
                 whole = isinstance(pull, dict) and _whole_fingerprint(pull)
@@ -882,7 +883,8 @@ class GitHubReviewActions:
         """Each observed number's PR state: OPEN, CLOSED or MERGED. A number
         missing from the result was not observed, never assumed open."""
         states: dict[str, str] = {}
-        for chunk, pulls, broken in self._pull_batches(repo, numbers, "state"):
+        for chunk in _pull_chunks(numbers):
+            pulls, broken = self.pull_batch(repo, chunk, "state")
             for number in chunk:
                 pull = pulls.get(f"p{number}")
                 if f"p{number}" not in broken and isinstance(pull, dict):
@@ -891,33 +893,34 @@ class GitHubReviewActions:
                         states[number] = state
         return states
 
-    def _pull_batches(
+    def pull_batch(
         self, repo: str, numbers: Sequence[str], fields: str
-    ) -> Iterator[tuple[list[str], dict[str, Any], set[str | None]]]:
+    ) -> tuple[dict[str, Any], set[str]]:
+        """One aliased query (alias pN) for at most PULL_FINGERPRINT_CHUNK
+        numbers. Returns the repository object and the aliases with errors;
+        raises when the query failed as a whole."""
         owner, _, name = _repo_path(repo).removeprefix("repos/").partition("/")
-        wanted = list(dict.fromkeys(_number(number) for number in numbers))
-        for start in range(0, len(wanted), PULL_FINGERPRINT_CHUNK):
-            chunk = wanted[start : start + PULL_FINGERPRINT_CHUNK]
-            aliases = " ".join(
-                f"p{number}: pullRequest(number: {number}) {{ ...pull }}" for number in chunk
+        aliases = " ".join(
+            f"p{number}: pullRequest(number: {number}) {{ ...pull }}" for number in numbers
+        )
+        query = (
+            "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) "
+            f"{{ {aliases} }} }} fragment pull on PullRequest {{ {fields} }}"
+        )
+        document = _object(
+            self._json(
+                "-X", "POST", "graphql",
+                "-f", f"query={query}",
+                "-f", f"owner={owner}",
+                "-f", f"name={name}",
+                partial_graphql=True,
             )
-            query = (
-                "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) "
-                f"{{ {aliases} }} }} fragment pull on PullRequest {{ {fields} }}"
-            )
-            document = _object(
-                self._json(
-                    "-X", "POST", "graphql",
-                    "-f", f"query={query}",
-                    "-f", f"owner={owner}",
-                    "-f", f"name={name}",
-                    partial_graphql=True,
-                )
-            )
-            pulls = _object(document.get("data")).get("repository")
-            broken = _error_aliases(document)
-            if isinstance(pulls, dict) and None not in broken:
-                yield chunk, pulls, broken
+        )
+        pulls = _object(document.get("data")).get("repository")
+        broken = _error_aliases(document)
+        if not isinstance(pulls, dict) or None in broken:
+            raise GitHubAdapterError("pull request batch query failed")
+        return pulls, {alias for alias in broken if alias is not None}
 
     def pull_labels(self, repo: str, number: str) -> tuple[str, ...]:
         """The PR's labels, all pages (issue #86 hold label)."""
@@ -1934,6 +1937,14 @@ def _whole_fingerprint(pull: dict[str, Any]) -> bool:
         and (connection.get("pageInfo") or {}).get("hasNextPage") is False
         for connection in connections
     )
+
+
+def _pull_chunks(numbers: Sequence[str]) -> list[list[str]]:
+    wanted = list(dict.fromkeys(_number(number) for number in numbers))
+    return [
+        wanted[start : start + PULL_FINGERPRINT_CHUNK]
+        for start in range(0, len(wanted), PULL_FINGERPRINT_CHUNK)
+    ]
 
 
 def _error_aliases(document: dict[str, Any]) -> set[str | None]:

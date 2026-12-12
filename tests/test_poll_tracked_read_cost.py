@@ -461,7 +461,7 @@ class SlowProbes(GitHub):
 def test_probes_that_spend_the_budget_still_let_tracked_tickets_progress(
     failing_probe: int | None,
 ) -> None:
-    numbers = [str(number) for number in range(12, 163)]
+    numbers = [str(number) for number in range(12, 712)]
     github = SlowProbes(
         *(Pull(int(number), head=f"{int(number):040x}") for number in numbers),
         failing_probe=failing_probe,
@@ -474,7 +474,7 @@ def test_probes_that_spend_the_budget_still_let_tracked_tickets_progress(
 
     cycles = [poller.cycle(at=at) for at in (200, 400, 600)]
 
-    assert all(len(tickets) >= len(numbers) - 25 for tickets in cycles)
+    assert all(len(tickets) >= len(numbers) - 100 for tickets in cycles)
     assert set().union(*cycles[:2]) == set(numbers)
     first = next(tickets["12"] for tickets in cycles if "12" in tickets)
     assert first.ci[first.current_head].failed
@@ -510,10 +510,10 @@ class TimedOutWidgetsProbes(GitHub):
 
 
 def test_a_repos_timed_out_probe_costs_no_other_repo_its_reads() -> None:
-    numbers = range(12, 38)
+    numbers = range(12, 113)
     github = TimedOutWidgetsProbes(
         *(Pull(number, head=f"{number:040x}") for number in numbers),
-        Pull(100, head=f"{100:040x}"),
+        Pull(200, head=f"{200:040x}"),
     )
     source = LivePollSource(
         OrchConfig(
@@ -526,7 +526,7 @@ def test_a_repos_timed_out_probe_costs_no_other_repo_its_reads() -> None:
         read_workers=1,
     )
     refs = tuple(TicketRef(REPO, str(number), "github") for number in numbers) + (
-        TicketRef(OTHER, "100", "github"),
+        TicketRef(OTHER, "200", "github"),
     )
 
     def cycle(at: float) -> dict[tuple[str, str], TrackedTicket]:
@@ -540,14 +540,14 @@ def test_a_repos_timed_out_probe_costs_no_other_repo_its_reads() -> None:
     cycle(0)
     cycle(30)
     github.slow = True
-    fail_check(github.pulls["100"])
+    fail_check(github.pulls["200"])
 
     for at in (60, 240, 420):
         tickets = cycle(at)
 
-        assert len(tickets) == 27
-        assert len(github.widgets_probed) == 25
-        gadget = tickets[OTHER, "100"]
+        assert len(tickets) == 102
+        assert len(github.widgets_probed) == 100
+        gadget = tickets[OTHER, "200"]
         assert gadget.ci[gadget.current_head].status == "failure"
 
 
