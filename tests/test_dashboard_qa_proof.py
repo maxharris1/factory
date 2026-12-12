@@ -8,26 +8,29 @@ from tests.dashboard_test_support import needs_node
 from tests.test_dashboard_qa_run import GRADED, QA_SESSION, RUN_ID, _qa_cell
 
 LANE = f"/qa/runs/{RUN_ID}/lane-1/"
+BASE_LANE = f"/qa/runs/{RUN_ID}/lane-2/"
 
 
-def _file(path: str, size: int = 2048, **over: object) -> dict:
-    return {"path": path, "url": LANE + path, "lane_no": 1, "kind": "other", "size": size, "exists": True,
-            "hash_ok": True, "mismatch_reason": None, **over}
+def _file(path: str, size: int = 2048, lane_no: int = 1, **over: object) -> dict:
+    return {"path": path, "url": f"/qa/runs/{RUN_ID}/lane-{lane_no}/{path}", "lane_no": lane_no, "kind": "other",
+            "size": size, "exists": True, "hash_ok": True, "mismatch_reason": None, **over}
 
 
 FAILED = {
-    **GRADED["scenarios"][1], "repeats": 2, "is_new": False, "asked_lane_no": 2,
+    **GRADED["scenarios"][1], "repeats": 2, "is_new": False, "asked_lane_no": 1,
     "steps": "Open the last page.", "observed": "Next stayed enabled.",
     "findings": [{"tag": "[blocking]", "steps": "Press Next.", "expected": "It is disabled.",
                   "observed": "It moves on."}],
     "files": [_file("qa-2/after-screenshot.png", kind="image"), _file("qa-2/video.webm", 2_202_009, kind="video"),
               _file("qa-2/trace.zip", kind="trace")],
 }
-NEEDS_YOU = {**GRADED["scenarios"][3], "observed": "The gap is a judgement call.",
+NEEDS_YOU = {**GRADED["scenarios"][3], "asked_lane_no": 1, "observed": "The gap is a judgement call.",
              "files": [_file("qa-4/after-screenshot.png", kind="image"),
                        _file("qa-4/recycled.png", exists=False, kind="image"),
                        _file("qa-4/pass-test-output.txt", hash_ok=False, mismatch_reason="sha256")]}
 PROOF = {**GRADED, "design_refs": ["https://claude.ai/artifact/x", "docs/design/board.png"],
+         "lanes": [{**GRADED["lanes"][0], "agent_url": "https://cursor.com/agents?id=bc-1"},
+                   {**GRADED["lanes"][1], "agent_url": None}],
          "scenarios": [GRADED["scenarios"][0], FAILED, GRADED["scenarios"][2], NEEDS_YOU]}
 NEEDS_YOU_FIRST = {**PROOF, "scenarios": [GRADED["scenarios"][0], NEEDS_YOU]}
 
@@ -100,3 +103,42 @@ def test_each_base_and_cause_chip_shows_only_on_a_failed_scenario(tmp_path: Path
     assert _chips(proof) == ["already failing before this change", "the QA skill is out of date, not the product"]
     (proof,) = _proofs(tmp_path / "verified", {**PROOF, "scenarios": [{**drift, "result": "verified"}]})
     assert _chips(proof) == []
+
+
+@needs_node
+def test_a_recycled_file_that_also_fails_its_hash_check_shows_both_and_is_not_a_link(tmp_path: Path) -> None:
+    both = {**NEEDS_YOU, "files": [_file("qa-4/trace.zip", kind="trace", exists=False, hash_ok=False,
+                                          mismatch_reason="sha256")]}
+    (proof,) = _proofs(tmp_path, {**PROOF, "scenarios": [both]})
+    row = _row(proof, "Browser trace")
+    assert row.startswith('<div class="qp-file">') and "qa-4/trace.zip" not in proof
+    assert '<span class="qp-side">recycled</span>' in row
+    assert "<span class=\"qp-bad\">does not match the lane's report: sha256</span>" in row
+
+
+def _head_and_base(*files: dict) -> dict:
+    failed = {**FAILED, "base_kind": "base-check", "findings": [], "files": list(files)}
+    return {**PROOF, "design_refs": [], "scenarios": [failed]}
+
+
+@needs_node
+def test_the_featured_screenshot_is_the_asked_head_lanes_and_base_evidence_names_its_lane(tmp_path: Path) -> None:
+    (proof,) = _proofs(tmp_path, _head_and_base(
+        _file("qa-2/after-screenshot.png", kind="image"), _file("qa-2/pass-test-output.txt"),
+        _file("qa-2/after-screenshot.png", kind="image", lane_no=2), _file("qa-2/pass-test-output.txt", lane_no=2),
+    ))
+    assert re.findall(r'<img src="([^"]+)"', proof) == [f"{LANE}qa-2/after-screenshot.png"]
+    assert _row(proof, "Pass-test output").startswith(f'<a class="qp-file" href="{LANE}qa-2/pass-test-output.txt"')
+    base_shot = _row(proof, "Screenshot · lane 2 · base-check")
+    assert base_shot.startswith(f'<a class="qp-file" href="{BASE_LANE}qa-2/after-screenshot.png"')
+    base_output = _row(proof, "Pass-test output · lane 2 · base-check")
+    assert base_output.startswith(f'<a class="qp-file" href="{BASE_LANE}qa-2/pass-test-output.txt"')
+
+
+@needs_node
+def test_without_a_head_screenshot_the_base_lanes_is_not_featured(tmp_path: Path) -> None:
+    (proof,) = _proofs(tmp_path, _head_and_base(
+        _file("qa-2/pass-test-output.txt"), _file("qa-2/after-screenshot.png", kind="image", lane_no=2),
+    ))
+    assert "<img" not in proof and "qp-shot" not in proof
+    assert _row(proof, "Screenshot · lane 2 · base-check").startswith(f'<a class="qp-file" href="{BASE_LANE}')
