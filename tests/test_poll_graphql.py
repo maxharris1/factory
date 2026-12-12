@@ -373,8 +373,34 @@ def _unknown_conclusion():
         pytest.param({"commits": _truncated_contexts()}, id="truncated-contexts"),
         pytest.param({"headRefOid": "0" * 40}, id="wrong-head"),
         pytest.param({"commits": {"nodes": []}}, id="no-last-commit"),
+        pytest.param({"commits": {"nodes": [None]}}, id="null-last-commit-node"),
+        pytest.param({"commits": {"nodes": [{"commit": None}]}}, id="null-last-commit"),
+        pytest.param({"commits": {"nodes": [{}]}}, id="last-commit-missing"),
+        pytest.param({"commits": {"nodes": None}}, id="null-commit-nodes"),
+        pytest.param({"commits": None}, id="null-commits"),
         pytest.param({"commits": _unknown_conclusion()}, id="unknown-conclusion"),
     ],
 )
 def test_unmappable_pull_is_none(overrides):
     assert parse_pull("12", _payload(**overrides)) is None
+
+
+def _labels(**overrides):
+    return {"totalCount": 2, "pageInfo": {"hasNextPage": False}, "nodes": [{"name": "risk"}, {"name": "hold"}]} | overrides
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        pytest.param(_labels(nodes=[{"name": "risk"}]), id="fewer-nodes-than-count"),
+        pytest.param(_labels(totalCount=None), id="no-count"),
+        pytest.param(_labels(nodes=[{"name": "risk"}, None]), id="null-node"),
+        pytest.param(_labels(nodes=[{"name": "risk"}, {}]), id="node-without-name"),
+        pytest.param(_labels(nodes=[{"name": "risk"}, {"name": None}]), id="null-name"),
+        pytest.param(_labels(nodes=None), id="null-nodes"),
+        pytest.param(_labels(pageInfo=None), id="null-page-info"),
+        pytest.param(None, id="null-labels"),
+    ],
+)
+def test_truncated_labels_are_none(labels):
+    assert parse_pull("12", _payload(labels=labels)) is None

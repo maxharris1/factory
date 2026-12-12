@@ -45,13 +45,11 @@ def parse_pull(number: str, payload: Mapping[str, Any]) -> PullSnapshot | None:
     mergeable_state = payload["mergeStateStatus"]
     if state is None or payload["mergeable"] not in _MERGEABLE or mergeable_state not in _MERGE_STATES:
         return None
-    labels = payload["labels"]
-    if labels["pageInfo"]["hasNextPage"] is not False:
+    labels = _label_names(payload["labels"])
+    commit = _last_commit(payload["commits"])
+    if labels is None or commit is None:
         return None
-    commits = payload["commits"]["nodes"]
-    if not commits:
-        return None
-    checks = check_facts_from_rollup(payload["headRefOid"], commits[0]["commit"])
+    checks = check_facts_from_rollup(payload["headRefOid"], commit)
     if checks is None:
         return None
 
@@ -77,6 +75,26 @@ def parse_pull(number: str, payload: Mapping[str, Any]) -> PullSnapshot | None:
         number=number,
         fingerprint=json.dumps(payload, sort_keys=True, separators=(",", ":")),
         pull=pull,
-        labels=tuple(sorted(node["name"] for node in labels["nodes"])),
+        labels=labels,
         checks=checks,
     )
+
+
+def _label_names(labels: Any) -> tuple[str, ...] | None:
+    if not isinstance(labels, dict) or (labels.get("pageInfo") or {}).get("hasNextPage") is not False:
+        return None
+    nodes, count = labels.get("nodes"), labels.get("totalCount")
+    if not isinstance(nodes, list) or type(count) is not int or len(nodes) != count:
+        return None
+    names = [node.get("name") if isinstance(node, dict) else None for node in nodes]
+    if not all(isinstance(name, str) for name in names):
+        return None
+    return tuple(sorted(names))
+
+
+def _last_commit(commits: Any) -> Mapping[str, Any] | None:
+    nodes = commits.get("nodes") if isinstance(commits, dict) else None
+    if not isinstance(nodes, list) or len(nodes) != 1 or not isinstance(nodes[0], dict):
+        return None
+    commit = nodes[0].get("commit")
+    return commit if isinstance(commit, dict) else None
