@@ -1532,15 +1532,15 @@ def _run(connection, run_id: str, ticket_id: str, *, repo: str = QA_REPO, head: 
 def _lane(connection, run_id: str, slice_: int, asked: list[str], *, kind: str = "head", attempt: int = 1,
           state: str = "reported", runner: str = "claude-cloud", results: dict[str, str] | None = None,
           lane_id: str | None = None, agent_url: str | None = AGENT_URL, started_at: float = NOW - 600,
-          finished_at: float | None = None) -> None:
+          finished_at: float | None = None, lane_no: int = 1) -> None:
     result = None if results is None else json.dumps(
         {"scenarios": [{"id": "s-" + item.removeprefix("qa-"), "result": word} for item, word in results.items()]}
     )
     connection.execute(
         "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
         "runner, agent_url, state, attempt, result, started_at, finished_at) "
-        "VALUES (?, ?, 'j', ?, ?, 1, ?, 'c', 'b', ?, ?, ?, ?, ?, ?, ?)",
-        (lane_id or f"{run_id}-{slice_}-{attempt}", run_id, slice_, kind, json.dumps(asked), runner, agent_url,
+        "VALUES (?, ?, 'j', ?, ?, ?, ?, 'c', 'b', ?, ?, ?, ?, ?, ?, ?)",
+        (lane_id or f"{run_id}-{slice_}-{attempt}", run_id, slice_, kind, lane_no, json.dumps(asked), runner, agent_url,
          state, attempt, result, started_at, finished_at),
     )
 

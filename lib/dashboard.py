@@ -138,10 +138,12 @@ qa_lanes tables the QA worker writes. `runs` holds each tracked ticket's
 runs at the head of its newest run row of any scope or state, by ticket
 and primary before shootout, then leaves out that head's scope none and
 cancelled or stale runs, so an older head never shows: {repo,
-ticket_id, runner, arm, state, scope, result, lanes, passed, total,
-elapsed_seconds, run, evidence, evidence_label, comment, pr, scenarios,
-media}. `lanes`
-counts the distinct slices launched (base checks left out). `passed` and
+ticket_id, runner, arm, state, scope, result, lanes, lane_nos, passed,
+total, elapsed_seconds, run, evidence, evidence_label, comment, pr,
+scenarios, media}. `lanes`
+counts the distinct slices launched (base checks left out). `lane_nos` is
+the run's distinct qa_lanes lane numbers, base checks included, ascending:
+the lanes a `&lane=` address may select. `passed` and
 `total` are set only once the run is reported: over the newest attempt of
 each head slice (regression slices run on the base commit and are left
 out), `total` is the scenarios asked and `passed` those its lane result
@@ -1429,6 +1431,7 @@ def _copy_qa_view(view: dict) -> dict:
         **view,
         "run": None if view["run"] is None else list(view["run"]),
         "scenarios": [dict(item) for item in view["scenarios"]],
+        "lane_nos": list(view["lane_nos"]),
         "media": _copy_qa_media(view["media"]),
     }
 
@@ -1515,9 +1518,18 @@ def _qa_runs(
             (json.dumps(run_ids),),
         ):
             lanes.setdefault(lane["run_id"], []).append(lane)
+    lane_nos: dict[str, list[int]] = {}
+    if "qa_lanes" in tables and run_ids:
+        for run_id, lane_no in connection.execute(
+            "SELECT DISTINCT run_id, lane_no FROM qa_lanes WHERE run_id IN (SELECT value FROM json_each(?)) "
+            "ORDER BY lane_no",
+            (json.dumps(run_ids),),
+        ):
+            lane_nos.setdefault(str(run_id), []).append(int(lane_no))
     media_cache: dict[tuple[str, str], list[dict[str, object]]] = {}
     views = {
-        rowid: _qa_run_view(row, lanes.get(str(row["run_id"]), []), now, media_cache)
+        rowid: _qa_run_view(row, lanes.get(str(row["run_id"]), []), lane_nos.get(str(row["run_id"]), []), now,
+                            media_cache)
         for rowid, row in rows.items()
     }
     qa_jobs = {
@@ -1543,6 +1555,7 @@ def _qa_runs(
 def _qa_run_view(
     row: sqlite3.Row,
     lanes: list[sqlite3.Row],
+    lane_nos: list[int],
     now: float,
     media_cache: dict[tuple[str, str], list[dict[str, object]]],
 ) -> dict:
@@ -1559,6 +1572,7 @@ def _qa_run_view(
         "arm": _enum(row["arm"], QA_ARMS),
         "scope": _enum(row["scope"], QA_SCOPES),
         "lanes": len({lane["slice"] for lane in lanes}),
+        "lane_nos": lane_nos,
         "passed": passed,
         "total": total,
         "elapsed_seconds": _age(epoch.read(row["finished_at"]) if reported else now, row["started_at"]),
@@ -1587,6 +1601,7 @@ def _qa_history_rev(runs: list[dict]) -> str | None:
                 run.get("scope"),
                 run.get("result"),
                 run.get("lanes"),
+                run.get("lane_nos"),
                 run.get("passed"),
                 run.get("total"),
                 run.get("evidence"),

@@ -97,8 +97,8 @@ def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
             })]
             assert shipped["qa"] == [{
                 "repo": "maxharris1/factory", "ticket_id": "5", "runner": "cursor-cloud", "arm": "primary",
-                "state": "reported", "scope": "full", "result": "PASS", "lanes": 1, "passed": 1, "total": 2,
-                "elapsed_seconds": 75, "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present",
+                "state": "reported", "scope": "full", "result": "PASS", "lanes": 1, "lane_nos": [1], "passed": 1,
+                "total": 2, "elapsed_seconds": 75, "run": ["0123456789abcdef", "0123456789abcdef"], "evidence": "present",
                 "evidence_label": None, "comment": "9000000005", "pr": None, "scenarios": scenarios, "media": media,
             }]
             run_url = f"{url}qa/runs/{'0123456789abcdef' * 2}"
