@@ -73,3 +73,12 @@ def test_a_lane_that_times_out_with_a_stream_keeps_its_reason(tmp_path: Path) ->
     assert "Starting the app" not in lane["view"] and "no-result-in-time" in lane["view"]
     assert lane["heading"] == "No scenario finished. The lane timed-out."
     assert [row[-1] for row in lane["rows"]] == ["waiting"] * 4
+
+
+@needs_node
+def test_a_reported_lane_counts_its_reported_results(tmp_path: Path) -> None:
+    done = {**CLOUD, "state": "reported", "scenarios": ["qa-1", "qa-2"]}
+    rows = [{"id": "qa-1", "result": "verified"}, {"id": "qa-2", "result": "failed"}]
+    (lane,) = _lane(tmp_path, [_checkpoint(1), LOOK], detail={**REPLAY, "lanes": [done], "scenarios": rows})
+    assert lane["heading"] == "2 of 2 scenarios checked1 failed"
+    assert [row[-1] for row in lane["rows"]] == ["verified", "failed"]
