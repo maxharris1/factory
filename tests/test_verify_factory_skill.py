@@ -1596,3 +1596,25 @@ def test_session_drawer_journey_drives_both_run_view_gates_on_the_ticket_page() 
         assert "`#run-thread`" in line, name
     assert {"lib/dashboard_static/js/run_view.js", "lib/dashboard_static/css/run_view.css"} <= set(
         parse_source_paths(doc))
+
+
+def test_session_drawer_journey_checks_every_seeded_qa_proof_file_row_on_qa_4() -> None:
+    lane = _lane()
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    step = _journey_step(drive, "QA proof panel")
+    missing, mismatch = lane.HELD_MISSING.split("/")[-1], lane.HELD_MISMATCH
+    for token in (
+        f"/ticket.html#t=maxharris1%2Ffactory%23{lane.HELD_TICKET}`", "`qa` cell", "`qa-4`", "`#qa-proof`",
+        f"`{missing}`", "`recycled`", "not a link",
+        "`Pass-test output`", f"`does not match the lane's report: {mismatch['reason']}`",
+    ):
+        assert token in step, token
+    steps = [line for line in drive.splitlines() if line.startswith("- **")]
+    assert steps.index(_journey_step(drive, "Sign in and watch live")) < steps.index(step) < steps.index(
+        _journey_step(drive, "Replay signed out"))
+    sub = _section(doc, "Sub-features")
+    (line,) = [line for line in sub.splitlines() if line.startswith("- `session-drawer-qa-proof` ")]
+    assert "`recycled`" in line and "`does not match the lane's report`" in line
+    assert {"lib/dashboard_static/js/qa_proof.js", "lib/dashboard_static/css/qa_proof.css"} <= set(
+        parse_source_paths(doc))
