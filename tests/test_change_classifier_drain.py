@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import change_classifier, eval_corpus, security_scan, wait_brief
+from lib import change_classifier, cli, eval_corpus, security_scan, wait_brief
 from lib.change_classifier import (
     Classification,
     ClassifierConfig,
@@ -275,12 +275,25 @@ SETTINGS = ChangeClassifierSettings("https://classifier.test/v1", "CLASSIFIER_KE
 ENV = {"CLASSIFIER_KEY": "k"}
 NOW = 1_000_000_000.0
 
+_SHADOW = """
+change_classifier:
+  mode: shadow
+  base_url: https://classifier.test/v1
+  api_key_env: CLASSIFIER_KEY
+  model: m
+"""
+_OFF = "\nchange_classifier: {mode: off}\n"
 
-def _off_config(tmp_path: Path) -> ChangeClassifierSettings | None:
+
+def _orch_yml(tmp_path: Path, block: str = _SHADOW) -> Path:
     example = Path(__file__).resolve().parents[1] / "config/orch.example.yml"
     path = tmp_path / "orch.yml"
-    path.write_text(example.read_text() + "\nchange_classifier: {mode: off}\n")
-    config, _findings = load_orch_yml(path, allow_placeholders=True)
+    path.write_text(example.read_text() + block)
+    return path
+
+
+def _off_config(tmp_path: Path) -> ChangeClassifierSettings | None:
+    config, _findings = load_orch_yml(_orch_yml(tmp_path, _OFF), allow_placeholders=True)
     assert config is not None
     return config.change_classifier
 
@@ -682,3 +695,174 @@ def test_drain_writes_only_change_classifications(db: sqlite3.Connection, tmp_pa
     assert db.execute("SELECT * FROM ticket_state").fetchall() == tickets
     assert db.execute("SELECT * FROM ship_holds").fetchall() == holds
     assert len(send.calls) == 1
+
+
+@pytest.fixture
+def cli_transport(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("CLASSIFIER_KEY", "k")
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    send = scripted(_ok(_reply(None)))
+    monkeypatch.setattr(change_classifier, "_default_transport", lambda: send)
+    return send
+
+
+def test_cli_drain_prints_counts_then_zero_on_repeat(db, tmp_path, cli_transport, monkeypatch, capsys) -> None:
+    _seed_mixed(db)
+    db.commit()
+    monkeypatch.setenv("ORCH_DB", str(tmp_path / "orch.db"))
+    argv = ["classify", "drain", "--orch", str(_orch_yml(tmp_path))]
+
+    assert cli.main(argv) == 0
+    assert capsys.readouterr().out == "ready=1 rejected=0 failed=1 interrupted=1 deleted=1\n"
+    settled = _rows(db)
+
+    assert cli.main(argv) == 0
+    assert capsys.readouterr().out == "ready=0 rejected=0 failed=0 interrupted=0 deleted=0\n"
+    assert _rows(db) == settled
+    assert len(cli_transport.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("block", "key"), [("", "k"), (_OFF, "k"), (_SHADOW, None), (_SHADOW, "  ")],
+    ids=["absent", "mode-off", "env-unset", "env-blank"],
+)
+def test_cli_drain_disabled_opens_nothing(tmp_path, cli_transport, monkeypatch, capsys, block, key) -> None:
+    if key is None:
+        monkeypatch.delenv("CLASSIFIER_KEY")
+    else:
+        monkeypatch.setenv("CLASSIFIER_KEY", key)
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: pytest.fail("opened database"))
+    missing = tmp_path / "absent"
+    argv = ["classify", "drain", "--orch", str(_orch_yml(tmp_path, block))]
+
+    for extra in ([], ["--db", str(missing / "orch.db")]):
+        assert cli.main(argv + extra) == 0
+        assert capsys.readouterr().out == "classify disabled\n"
+    assert cli_transport.calls == []
+    assert not missing.exists()
+
+
+def test_cli_drain_busy_while_lock_held(db, tmp_path, cli_transport, capsys) -> None:
+    _seed_mixed(db)
+    db.commit()
+    before = _rows(db)
+    path = tmp_path / "orch.db"
+
+    with _held(path, ".change-classifier.lock"):
+        assert cli.main(["classify", "drain", "--db", str(path), "--orch", str(_orch_yml(tmp_path))]) == 0
+    assert capsys.readouterr().out == "busy\n"
+    assert _rows(db) == before
+    assert cli_transport.calls == []
+
+
+@pytest.mark.parametrize("case", ["invalid-orch", "missing-db", "drain-error"])
+def test_cli_drain_error_exits_1_with_redacted_stderr(tmp_path, cli_transport, capsys, case) -> None:
+    sentinel = "max@example.com"
+    path = tmp_path / sentinel / "orch.db"
+    if case == "invalid-orch":
+        path.parent.mkdir()
+        token = "ghp_" + "A1b2" * 9
+        orch = _orch_yml(path.parent, _SHADOW.replace("https://", f"http://{token}@"))
+    else:
+        orch = _orch_yml(tmp_path)
+    if case == "drain-error":
+        path.parent.mkdir()
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("CREATE TABLE change_classifications (status TEXT)")
+
+    assert cli.main(["classify", "drain", "--db", str(path), "--orch", str(orch)]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("orch classify drain:")
+    assert sentinel not in err and "ghp_" not in err
+    assert cli_transport.calls == []
+    if case == "missing-db":
+        assert "no database at" in err
+        assert not path.parent.exists()
+    elif case == "invalid-orch":
+        assert "base_url" in err
+
+
+@pytest.mark.parametrize("argv", [[], ["drain", "--bogus"], ["nope"], ["drain"], ["compare"]])
+def test_cli_usage_errors_exit_2(tmp_path, cli_transport, monkeypatch, capsys, argv) -> None:
+    monkeypatch.chdir(tmp_path)
+    extra = ["--orch", str(_orch_yml(tmp_path))] if argv[:1] == ["drain"] else []
+    assert cli.main(["classify", *argv, *extra]) == 2
+    assert "orch classify" in capsys.readouterr().err
+    assert cli_transport.calls == []
+    assert not (tmp_path / "orch.db").exists()
+
+
+def test_cli_compare_prints_buckets(db: sqlite3.Connection, tmp_path: Path, capsys) -> None:
+    _seed_buckets(db)
+    db.commit()
+    argv = ["classify", "compare", "--db", str(tmp_path / "orch.db")]
+    expected = dict(both_held=2, classifier_only=1, hold_paths_only=1, neither=2, decision_flags=2)
+
+    assert cli.main(argv) == 0
+    assert capsys.readouterr().out == "both_held=2 classifier_only=1 hold_paths_only=1 neither=2 decision_flags=2\n"
+    assert cli.main([*argv, "--json"]) == 0
+    output = capsys.readouterr().out
+    assert json.loads(output) == expected
+    assert output == json.dumps(expected, sort_keys=True) + "\n"
+
+
+def test_cli_compare_opens_db_read_only(tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "orch.db"
+    sqlite3.connect(path).close()
+    before = path.read_bytes()
+    compare = change_classifier.compare
+
+    def check_read_only(connection):
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            connection.execute("CREATE TABLE probe (id INTEGER)")
+        return compare(connection)
+
+    monkeypatch.setattr(change_classifier, "compare", check_read_only)
+    assert cli.main(["classify", "compare", "--db", str(path)]) == 0
+    assert capsys.readouterr().out == "both_held=0 classifier_only=0 hold_paths_only=0 neither=0 decision_flags=0\n"
+    assert path.read_bytes() == before
+
+
+def test_cli_compare_predictions_score_with_eval_corpus(db: sqlite3.Connection, tmp_path: Path, capsys) -> None:
+    _classified(db, "Org/repo", "2", "b")
+    _classified(db, "Org/repo", "1", "a", risk=True)
+    db.commit()
+    out = tmp_path / "predictions.jsonl"
+    argv = ["classify", "compare", "--db", str(tmp_path / "orch.db"), "--predictions-out", str(out)]
+
+    assert cli.main(argv) == 0
+    assert "classifier_only=1" in capsys.readouterr().out
+    assert out.read_text() == (
+        '{"flagged":true,"head":"a","id":"org/repo#1"}\n'
+        '{"flagged":false,"head":"b","id":"org/repo#2"}\n'
+    )
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text(
+        '{"id":"org/repo#1","label":"positive","source":"revert"}\n'
+        '{"id":"org/repo#2","label":"negative","source":"clean-shipped"}\n'
+    )
+    assert cli.main(["eval-corpus", "score", "--corpus", str(corpus), "--predictions", str(out)]) == 0
+    assert capsys.readouterr().out.splitlines()[:5] == ["total: 2", "tp: 1", "fp: 0", "tn: 1", "fn: 0"]
+
+
+@pytest.mark.parametrize("case", ["missing-db", "same-db", "hard-link"])
+def test_cli_compare_error_exits_1(tmp_path: Path, capsys, case: str) -> None:
+    path = tmp_path / "orch.db"
+    out = tmp_path / "predictions.jsonl"
+    if case != "missing-db":
+        with closing(sqlite3.connect(path)) as connection:
+            change_classifier.ensure_table(connection)
+        before = path.read_bytes()
+        if case == "hard-link":
+            out.hardlink_to(path)
+        else:
+            out = path
+
+    assert cli.main(["classify", "compare", "--db", str(path), "--predictions-out", str(out)]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("orch classify compare:")
+    if case == "missing-db":
+        assert not path.exists() and not out.exists()
+    else:
+        assert "--predictions-out must differ from --db" in err
+        assert path.read_bytes() == before
