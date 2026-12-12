@@ -939,3 +939,29 @@ def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -
     head, base = read["lanes"]
     assert (head["kind"], head["has_stream"], head["has_browser"]) == ("head", True, True)
     assert (base["kind"], base["has_stream"]) == ("base-check", False) and base["agent_url"]
+
+
+def test_the_session_drawer_lane_reports_its_running_qa_run_on_a_button(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path, free_port())
+    try:
+        origin = ready_url(process).rstrip("/")
+        browser = _signed_in_drawer(origin, lane)
+        page = browser.call(f"{lane.DRAWER_PREFIX}/")[1].decode()
+        run_id = re.search(r'<p id="drawer-qa-live-run">([0-9a-f]{32})</p>', page).group(1)
+        assert "Report QA run" in page
+        waiting = json.loads(browser.call(f"/api/qa/runs/{run_id}", address_bar=True)[1])
+        reported = _drawer_button(origin, lane, "report-qa")
+        graded = json.loads(browser.call(f"/api/qa/runs/{run_id}", address_bar=True)[1])
+        again = _drawer_button(origin, lane, "report-qa")
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    assert (waiting["state"], waiting["verdict"]) == ("running", None)
+    assert [lane_row["state"] for lane_row in waiting["lanes"]] == ["running"]
+    assert [(scenario["id"], scenario["result"]) for scenario in waiting["scenarios"]] == [
+        (qa, None) for qa in lane.QA_SCENARIOS]
+    assert reported == f"reported {run_id}"
+    assert (graded["state"], graded["verdict"]) == ("reported", "PASS")
+    assert [scenario["result"] for scenario in graded["scenarios"]] == list(lane.QA_SCENARIOS.values())
+    assert again == "no running qa run"
