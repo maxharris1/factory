@@ -1,4 +1,6 @@
-"""orch eval-report, eval-corpus, log-message, linear-webhook, usage, accounts, maint-weekly and wait-brief handlers."""
+"""orch eval-report, eval-corpus, log-message, linear-webhook, usage, accounts,
+maint-weekly, wait-brief, security-scan and classify handlers.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ from typing import get_args
 from lib import (
     account_doctor,
     account_home,
+    change_classifier,
     health,
     linear_webhook,
     maint_weekly,
@@ -579,3 +582,71 @@ def _security_scan(argv: list[str]) -> int:
         f"failed={summary.failed} interrupted={summary.interrupted} deleted={summary.deleted}"
     )
     return 0
+
+
+def _classify(argv: list[str]) -> int:
+    from lib.redact import redact
+
+    parser = _Parser(prog="orch classify", allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    drain = commands.add_parser("drain", allow_abbrev=False)
+    drain.add_argument("--db", type=Path)
+    drain.add_argument("--orch", type=Path, default=ROOT / "orch.yml")
+    compare = commands.add_parser("compare", allow_abbrev=False)
+    compare.add_argument("--db", type=Path, required=True)
+    compare.add_argument("--json", action="store_true")
+    compare.add_argument("--predictions-out", type=Path)
+    args = parser.parse_args(argv)
+    prog = f"orch classify {args.command}"
+
+    try:
+        if args.command == "compare":
+            _classify_compare(args.db, args.predictions_out, args.json)
+            return 0
+
+        config, findings = load_orch_yml(args.orch, allow_placeholders=True)
+        errors = [item for item in findings if item.severity == "error"]
+        if config is None or errors:
+            for item in errors or findings:
+                print(f"{prog}: {redact(item.format(str(args.orch)))}", file=sys.stderr)
+            return 1
+        settings = config.change_classifier
+        if not change_classifier.enabled(settings, os.environ):
+            print("classify disabled")
+            return 0
+        db = _db_path(args.db)
+        if not db.is_file():
+            raise ValueError(f"no database at {db}")
+        summary = change_classifier.drain(db, settings, os.environ)
+    except WaitError as exc:
+        print(f"{prog}: {redact(str(exc))}", file=sys.stderr)
+        return 2
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        print(f"{prog}: {redact(' '.join(str(exc).split()) or type(exc).__name__)}", file=sys.stderr)
+        return 1
+    if summary.busy:
+        print("busy")
+    else:
+        print(
+            f"ready={summary.ready} rejected={summary.rejected} failed={summary.failed} "
+            f"interrupted={summary.interrupted} deleted={summary.deleted}"
+        )
+    return 0
+
+
+def _classify_compare(db: Path, out: Path | None, as_json: bool) -> None:
+    if out is not None and out.exists() and out.samefile(db):
+        raise ValueError("--predictions-out must differ from --db")
+    uri = db.resolve(strict=True).as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
+        connection.execute("BEGIN")
+        counts = asdict(change_classifier.compare(connection))
+        records = change_classifier.prediction_records(connection) if out is not None else []
+    if out is not None:
+        with out.open("w", encoding="utf-8", newline="\n") as handle:
+            for record in records:
+                handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+    if as_json:
+        print(json.dumps(counts, sort_keys=True))
+    else:
+        print(" ".join(f"{name}={value}" for name, value in counts.items()))
