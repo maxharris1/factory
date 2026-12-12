@@ -39,3 +39,4 @@ jobs:
           tests/test_dashboard_mc_browser.py
           tests/test_dashboard_lanes.py
           tests/test_dashboard_ticket_detail.py
+          tests/test_dashboard_qa_lane_phone.py
