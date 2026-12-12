@@ -639,6 +639,8 @@ class DispatcherBase:
         actual_executed, _, _ = self._builder_job_provenance(
             ticket, row, actual_built_by.harness
         )
+        built_outside_queue = str(row["action"]) == "review" and not actual_executed
+        wrote_code = actual_executed or built_outside_queue
         built_by = actual_built_by
         if not (named_builder and named_reviewer):
             ticket = self._with_live_routing(ticket)
@@ -753,7 +755,6 @@ class DispatcherBase:
                             else replace(picks, builder=fresh_builder, planner=planner)
                         )
 
-        built_outside_queue = str(row["action"]) == "review" and not actual_executed
         if picks is not None and central is not None and (base.routing is not None or mix_active):
             if not named_builder and not built_outside_queue and built_by is actual_built_by:
                 built_by = _live_pick(built_by, *routed_pool(build_role, routing=central, factory=base))
@@ -768,10 +769,10 @@ class DispatcherBase:
         )
         actual_family = (
             family_for(actual_built_by.harness, actual_built_by.model)[0]
-            if actual_executed
+            if wrote_code
             else None
         )
-        same_family_with_actual = actual_executed and any(
+        same_family_with_actual = wrote_code and any(
             finding.severity == "error"
             for finding in family_findings(
                 actual_built_by.harness,
@@ -875,7 +876,7 @@ class DispatcherBase:
         else:
             routed = _route_picks(ticket, replace(picks, builder=built_by))
         errors = _family_errors(routed.factory)
-        if actual_executed:
+        if wrote_code:
             errors.extend(
                 finding.message
                 for finding in family_findings(

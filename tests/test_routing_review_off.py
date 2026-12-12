@@ -5,6 +5,8 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from lib import account_doctor, routing_settings
 from lib.dispatch.helpers import _router_picks
 from lib.factory_md import FactoryRouting
@@ -12,7 +14,7 @@ from lib.machines_yml import Device, MachinesConfig
 from lib.queue import JobRequest, _job
 from lib.role_router import Candidate, RoutingConfig, central_routing
 from tests.test_dispatcher import CIResult, TRUSTED_LOGINS, comment, factory, setup, ticket
-from tests.test_routing_sampling import _override
+from tests.test_routing_sampling import _CODEX_BUILDS, _outside, _override, _ready_comment
 
 HEAD = "a" * 40
 ROUTED = replace(factory(), routing=FactoryRouting(budget="medium"))
@@ -415,3 +417,30 @@ def test_t6_auto_retry_enqueues_directly_on_enabled_reviewer_when_cursor_turned_
     assert "failover_of" not in detail
     assert detail["reviewer_harness"] == "codex"
     assert detail["routing"]["reviewer"] == "codex"
+
+
+@pytest.mark.parametrize(
+    ("settings", "reviewer"),
+    [
+        (_CODEX_BUILDS, None),
+        (_override(codex={"build": 100}, claude={"review": 50}, gemini={"review": 50}), "gemini"),
+    ],
+)
+def test_an_outside_builders_family_stays_off_its_review_after_its_builds_turn_off(
+    tmp_path: Path, monkeypatch, settings: dict, reviewer: str | None
+) -> None:
+    dispatcher, queue, _, config = _rig(tmp_path, monkeypatch)
+    outside = _outside(_ready_comment())
+    dispatcher.process(outside)
+    _save_settings(queue, config, settings)
+
+    dispatcher.process(outside)
+
+    assert queue.claim("claude") is None
+    reviews = [job for job in _jobs(queue) if job.request.action == "review" and job.state == "queued"]
+    if reviewer is None:
+        assert reviews == []
+        stuck = [job for job in _jobs(queue) if job.request.action == "stuck"]
+        assert "no eligible cross-family reviewer for claude" in json.loads(stuck[0].request.detail)["detail"]
+    else:
+        assert [job.request.recipient for job in reviews] == [reviewer]
