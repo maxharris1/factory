@@ -52,6 +52,7 @@ from lib.role_router import (
     family_for,
     parse_sample,
     resolve_slot,
+    sample_json,
     slot_pool,
 )
 from lib.schema import HARNESSES
@@ -801,6 +802,31 @@ def _detail_routing(
         sample=sample,
     )
     return builder, reviewer, picks
+
+
+def _routing_payload(
+    ticket: TrackedTicket, *, planner: Candidate | None = None
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "builder": ticket.factory.builder_harness,
+        "reviewer": ticket.factory.reviewer_harness,
+    }
+    picks = ticket.router_picks
+    sides: list[tuple[str, Candidate]] = []
+    if picks is not None:
+        sides.extend([("builder", picks.builder), ("reviewer", picks.reviewer)])
+    resolved_planner = planner if planner is not None else (None if picks is None else picks.planner)
+    if resolved_planner is not None:
+        payload["planner"] = resolved_planner.harness
+        sides.append(("plan", resolved_planner))
+    for side, pick in sides:
+        if pick.model is not None:
+            payload[f"{side}_model"] = pick.model
+        if pick.effort is not None:
+            payload[f"{side}_effort"] = pick.effort
+    if picks is not None and picks.sample is not None:
+        payload["sample"] = sample_json(picks.sample)
+    return payload
 
 
 def _route(ticket: TrackedTicket, builder: str, reviewer: str) -> TrackedTicket:
