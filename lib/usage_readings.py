@@ -116,6 +116,9 @@ GET_USAGE_ID = "orch-usage"
 RESET_HORIZON_SECONDS = 30 * 24 * 3600
 CLOCK_SKEW_SECONDS = 300
 STALE_SECONDS = 24 * 3600
+DAY_SECONDS = 24 * 3600
+MIN_HORIZON_SECONDS = 3600
+WINDOW_SECONDS = {window: minutes * 60 for minutes, window in CODEX_WINDOW_MINUTES.items()}
 NOT_ON_PLAN_READINGS = 3
 PLAN_INFERRED = frozenset({"codex"})
 MAX_REPLY_BYTES = 256 * 1024
@@ -851,6 +854,23 @@ def headroom(readings: list[Reading], now: float) -> float | None:
     """The least `1 - used` over fresh windows, or None when none is fresh."""
     fresh = [1.0 - r.used for r in readings if r.used is not None and window_state(r, now) == "ok"]
     return round(min(fresh), 6) if fresh else None
+
+
+def burn_rate(readings: list[Reading], now: float, pending_charge: float = 0.0) -> float | None:
+    """The least share of a window left per day until it resets, after
+    `pending_charge`, over fresh windows, or None when none is fresh. A window
+    with no reset time counts its nominal length."""
+    rates = [
+        max(0.0, 1.0 - r.used - pending_charge)
+        * DAY_SECONDS
+        / max(
+            MIN_HORIZON_SECONDS,
+            r.resets_at - now if r.resets_at is not None else WINDOW_SECONDS.get(r.window, 7 * DAY_SECONDS),
+        )
+        for r in readings
+        if r.used is not None and window_state(r, now) == "ok"
+    ]
+    return round(min(rates), 6) if rates else None
 
 
 def account_reading(readings: Sequence[Reading], now: float, harness: object) -> Reading:
