@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import copy
+import json
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from lib.dashboard import render_static_assets, tickets_json
+from lib.telemetry import LiveRun
 from tests.dashboard_test_support import needs_node, run_harness
 from tests.test_dashboard_floor import EVENT_SOURCE
 from tests.test_dashboard_story import LIVE_ROW, RUNNING, STORY_HARNESS, STORY_IDS, _live_snapshot, _patched, _query
@@ -325,3 +327,52 @@ def test_the_thread_follows_live_until_scrolled_up_then_offers_a_jump_to_live_pi
     assert held["top"] == 0 and held["pill"] == "2 new · jump to live", "scrolled up, the view does not move"
     assert jumped["top"] == 900 and jumped["pill"] is None
     assert ended["badge"] == "REPLAY" and ended["running"] is None
+
+
+def _agents(live: LiveRun, seq: int, now: float) -> dict:
+    return {"seq": seq, "ts": now, "kind": "subagent", "subagents": json.loads(live.row(lambda v, _limit: v)["subagents"])}
+
+
+def _agent_rows(run: dict) -> list[list[str]]:
+    return [row["text"] for row in run["rows"] if row["cls"] == "rv-agent"]
+
+
+@needs_node
+def test_each_sub_agent_keeps_its_own_row_when_two_share_a_label(tmp_path: Path) -> None:
+    live, records = LiveRun(), []
+    for seq, (now, item, done) in enumerate([
+        (100.0, {"tool": "spawn_agent", "status": "completed", "receiver_thread_ids": ["A"]}, True),
+        (105.0, {"tool": "spawn_agent", "status": "completed", "receiver_thread_ids": ["B"]}, True),
+        (142.0, {"tool": "wait", "agents_states": {"A": {"status": "completed"}}}, True),
+    ], start=1):
+        live.codex_collab(f"call-{seq}", item, now, done=done)
+        records.append(_agents(live, seq, now))
+    (run,) = _view(tmp_path, [*_frames(*records), RUN])
+    assert run["rail"][1] == "Sub-agents · 2 spawned · 1 running"
+    assert _agent_rows(run) == [["sub-agent", "general-purpose", "finished · 42s"],
+                                ["sub-agent", "general-purpose", "running"]]
+
+
+@needs_node
+def test_a_finished_sub_agent_shows_how_long_it_ran(tmp_path: Path) -> None:
+    live = LiveRun()
+    live.tool_use("Task", "t", {"subagent_type": "Explore", "description": "find callers"}, 100.0)
+    spawned = _agents(live, 1, 100.0)
+    live.tool_result("t", False, "done", 142.0)
+    (run,) = _view(tmp_path, [*_frames(spawned, _agents(live, 2, 142.0)), RUN])
+    assert _agent_rows(run) == [["sub-agent", "Explore: find callers", "finished · 42s"]]
+
+
+@needs_node
+@pytest.mark.parametrize("side", [
+    {"kind": "browser", "url": "http://localhost/"},
+    {"kind": "scenario", "name": "sign in"},
+])
+def test_the_jump_to_live_pill_counts_only_records_that_change_the_thread(tmp_path: Path, side: dict) -> None:
+    said = [{"seq": n, "ts": T, "kind": "assistant", "text": f"frame {n}"} for n in range(1, 41)]
+    held, more = _view(tmp_path, [
+        *_frames(*said), ["scroll", {"scrollHeight": 1000, "clientHeight": 300, "scrollTop": 0}],
+        ["frame", {**side, "seq": 41, "ts": T}], RUN,
+        ["frame", {"seq": 42, "ts": T, "kind": "assistant", "text": "frame 42"}], RUN])
+    assert held["pill"] is None and len(held["rows"]) == 40, "a side event adds nothing to the thread"
+    assert more["pill"] == "1 new · jump to live"
