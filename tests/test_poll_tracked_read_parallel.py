@@ -607,7 +607,7 @@ def test_factories_and_every_probe_chunk_run_on_the_main_thread_before_any_ticke
     main = threading.get_ident()
     events: list[tuple[str, int, bool]] = []
     lock = threading.Lock()
-    world.widgets = Repo(REPO, *(pull(number) for number in range(100, 126)))
+    world.widgets = Repo(REPO, *(pull(number) for number in range(100, 201)))
 
     def log(argv: list[str], timeout: float) -> GhResult:
         on_main = threading.get_ident() == main
@@ -621,26 +621,26 @@ def test_factories_and_every_probe_chunk_run_on_the_main_thread_before_any_ticke
         return world.widgets(argv, timeout)
 
     world.routes[REPO] = log
-    refs = tuple(TicketRef(REPO, str(number), "github") for number in range(100, 126))
+    refs = tuple(TicketRef(REPO, str(number), "github") for number in range(100, 201))
     for number in (1, 2):
         events.clear()
         cycle = world.cycle(refs)
 
-        assert len(cycle["tickets"]) == 26, f"cycle {number}"
+        assert len(cycle["tickets"]) == 101, f"cycle {number}"
         first_pull = next(index for index, event in enumerate(events) if event[0] == "pull")
         warm = [event for event in events if event[0] != "pull"]
         assert all(on_main for _, _, on_main in warm), f"cycle {number}: {warm}"
         assert all(event[0] == "pull" for event in events[first_pull:]), f"cycle {number}: {events}"
-    assert [chunk for kind, chunk, _ in events if kind == "probe"] == [25, 1]
+    assert [chunk for kind, chunk, _ in events if kind == "probe"] == [100, 1]
 
 
 @pytest.mark.parametrize("read_workers", [1, 6])
 def test_probe_chunks_stop_once_the_repo_budget_is_spent(read_workers: int) -> None:
     world = World(read_workers)
-    world.widgets = Repo(REPO, *(pull(number) for number in range(100, 251)))
+    world.widgets = Repo(REPO, *(pull(number) for number in range(100, 801)))
     world.routes[REPO] = world.widgets
-    refs = tuple(TicketRef(REPO, str(number), "github") for number in range(100, 251))
-    assert len(world.cycle(refs)["tickets"]) == 151
+    refs = tuple(TicketRef(REPO, str(number), "github") for number in range(100, 801))
+    assert len(world.cycle(refs)["tickets"]) == 701
     probes: list[int] = []
 
     def slow_probes(argv: list[str], timeout: float) -> GhResult:
@@ -654,9 +654,9 @@ def test_probe_chunks_stop_once_the_repo_budget_is_spent(read_workers: int) -> N
     cycle = world.cycle(refs)
 
     assert world.now - started == 120
-    assert probes == [25] * 6
-    assert len(cycle["tickets"]) == 125
-    assert world.deferrals == [f"tracked-read budget deferred {REPO} x26"]
+    assert probes == [100] * 6
+    assert len(cycle["tickets"]) == 500
+    assert world.deferrals == [f"tracked-read budget deferred {REPO} x201"]
 
 
 @pytest.mark.parametrize("read_workers", [1, 6])

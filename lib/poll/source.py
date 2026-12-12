@@ -56,6 +56,7 @@ from lib.github_actions import (
     LinearReviewActions,
     PULL_FILES_LIMIT,
     PULL_FINGERPRINT_CHUNK,
+    PartialPullStates,
     Runner,
     _route,
     rate_limited,
@@ -1288,10 +1289,12 @@ class LivePollSource:
         for repo, numbers in wanted.items():
             try:
                 states = self.github.pull_states(projects[repo].repo, list(numbers))
-            except Exception:
+            except Exception as exc:
                 failed.add(repo)
                 self._defer(f"GitHub closed probe failed for {projects[repo].repo}")
-                continue
+                if not isinstance(exc, PartialPullStates):
+                    continue
+                states = exc.states
             for number, state in states.items():
                 for ticket_id in numbers[number]:
                     if state == "OPEN":
