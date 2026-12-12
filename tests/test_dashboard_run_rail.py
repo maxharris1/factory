@@ -3,10 +3,11 @@ from pathlib import Path
 import pytest
 
 from lib.dashboard import render_static_assets, tickets_json
-from tests.dashboard_test_support import needs_node, run_harness
+from tests.dashboard_test_support import _Chrome, _open, needs_chrome, needs_node, run_harness
 from tests.test_dashboard_run_view import HARNESS, SIGNED_IN, _finished_job, _frames, _job_snapshot, _running
 from tests.test_dashboard_story import RUNNING, STORY_IDS, _patched, _query
 from tests.test_dashboard_ticket_view import HASH
+from tests.test_qa_dashboard_lane import _drawer_button, _load_lane, boot, ready_url
 
 pytestmark = needs_node
 PLAN = ["plan", None]
@@ -91,3 +92,48 @@ def test_clicking_a_plan_step_scrolls_to_its_latest_chapter(tmp_path: Path) -> N
         *_frames(_plan(1, STEPS), _plan(2, write), _plan(3, STEPS)),
         ["click", {"button": WRITE["text"]}], ["click", {"button": RENDER["text"]}]])
     assert scrolls == [["rv-chapter", "2"], ["rv-chapter", "3"]]
+
+
+def _check_chapter_jump(chrome: _Chrome) -> None:
+    bounds = """['#run-thread', 'li.rv-chapter'].map(selector => {
+        const {top, bottom} = document.querySelector(selector).getBoundingClientRect();
+        return [top, bottom];
+    })"""
+    (top, _), (_, end) = chrome.run(bounds)
+    assert end <= top
+    chrome.run("document.querySelector('#run-rail button.rr-step').click()")
+    (top, bottom), (start, end) = chrome.run(bounds)
+    assert top <= start < end <= bottom
+
+
+@needs_chrome
+def test_plan_click_brings_the_whole_chapter_inside_the_thread(tmp_path: Path) -> None:
+    lane = _load_lane()
+    chrome = _Chrome(tmp_path / "profile")
+    process = boot(tmp_path, 0)
+    try:
+        origin = ready_url(process).rstrip("/")
+        chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=1440, height=900,
+                    deviceScaleFactor=1, mobile=False)
+        _open(chrome, origin + "/session-drawer/", "document.querySelector('#drawer-jobs')")
+        job = chrome.run(r"document.querySelector('#drawer-jobs').textContent.match(/live: (\w+)/)[1]")
+        live = f"""document.querySelector('button[data-drawer-job="{job}"]')"""
+        _open(chrome, origin + "/", live)
+        ticket = chrome.run(f"{live}.closest('.tile-wrap').querySelector('a.tile').href")
+        _open(chrome, f"{ticket}&job={job}", "document.querySelector('.rv-auth button')")
+        chrome.run("document.querySelector('.rv-auth button').click()")
+        chrome.wait_for("document.querySelector('#run-rail button.rr-step')?.textContent === 'Render tool cards'",
+                        "linked plan step")
+        last = _drawer_button(origin, lane, "burst").split("-")[-1]
+        chrome.wait_for(f"document.querySelector('.rv-rows li:last-child').textContent === 'frame {last}'",
+                        "last burst frame")
+        _check_chapter_jump(chrome)
+
+        _drawer_button(origin, lane, "end")
+        chrome.wait_for("document.querySelector('#run-head').textContent === 'REPLAY'", "replay")
+        chrome.run("const thread = document.querySelector('#run-thread'); thread.scrollTop = thread.scrollHeight")
+        _check_chapter_jump(chrome)
+    finally:
+        chrome.close()
+        process.kill()
+        process.wait(timeout=10)
