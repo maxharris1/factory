@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
+from lib import job_detail
 from lib.device_monitor import retry_stranded
 from lib.device_pool import HEALTH_TABLE
 from lib.dispatch.constants import (
@@ -24,6 +25,8 @@ from lib.dispatch.helpers import (
     _matching_head,
     _planner_harness,
     _queue_state,
+    _resolve_plan_routing,
+    _routing_payload,
     _scope,
     _stored_plan_mode,
 )
@@ -44,6 +47,7 @@ from lib.queue import (
     _job,
     plan_round,
 )
+from lib.schema import routed_slot
 
 if TYPE_CHECKING:
     from lib.dispatch.holds import HoldCoordinator
@@ -337,6 +341,7 @@ def _clear_stuck(
 class RetryPort(Protocol):
     holds: HoldCoordinator
     qa: QaCoordinator
+    refused_harnesses: frozenset[str]
 
     def _effective_cap(
         self,
@@ -798,6 +803,30 @@ class RetryCoordinator:
         )
         return job
 
+    def _replay_routing(
+        self, ticket: TrackedTicket, request: JobRequest
+    ) -> dict[str, object] | None:
+        action = request.action
+        if action not in ("review", "build", "fix", "plan"):
+            return None
+        detail = job_detail.as_object(request.detail)
+        if detail is None or not isinstance(old := detail.get("routing"), dict):
+            return None
+        mode = _stored_plan_mode(detail)
+        planner = None
+        if action == "plan":
+            _, ticket, planner = _resolve_plan_routing(
+                ticket, mode or "full", self.port.refused_harnesses
+            )
+        elif ticket.factory_md is None:
+            return None
+        current = _routing_payload(ticket, planner=planner)
+        harness = request.recipient
+        slot = routed_slot(current, action=action, harness=harness, plan_mode=mode)
+        if slot == (None, None) or slot == routed_slot(old, action=action, harness=harness, plan_mode=mode):
+            return None
+        return current
+
     def _retry_request(
         self,
         connection: sqlite3.Connection,
@@ -868,6 +897,8 @@ class RetryCoordinator:
                 head = current_head
                 if _detail_field(target.request.detail, "head") != current_head:
                     extra["head"] = current_head
+            if (routing := self._replay_routing(ticket, target.request)) is not None:
+                extra["routing"] = routing
             return replace(
                 target.request,
                 generation=generation,

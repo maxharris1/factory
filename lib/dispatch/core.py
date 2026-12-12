@@ -43,13 +43,13 @@ from lib.dispatch.helpers import (
     _review_pick,
     _router_picks,
     _routing_config,
+    _routing_payload,
     _zero_shares,
     action_pull_number,
     plan_mode_of,
     plan_slot_for,
     trusted_bots,
 )
-from lib.dispatch.detail import _routing_payload
 from lib.dispatch.eval_log import EvalLog
 from lib.dispatch.followups import FollowupReadClient, FollowupWriteClient, Followups
 from lib.dispatch.holds import HoldCoordinator
