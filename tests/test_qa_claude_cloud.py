@@ -29,7 +29,7 @@ from lib import account_doctor, cli, lane_limit, live_settings, qa_evidence, qa_
 from lib.brief import render_qa_brief
 from lib.brief.qa import WORKTREE, LaneFacts, pack_ids
 from lib.commands import qa as qa_command
-from lib.device_pool import UNREAD_HEADROOM
+from lib.device_pool import UNREAD_RATE
 from lib.factory_md import QA_RUNNERS, QaRunner, parse_factory_md
 from lib.handoff import parse_comment
 from lib.machines_yml import Account, Device, MachinesConfig, load_machines_yml, orch_host
@@ -3224,8 +3224,8 @@ def test_read_account_states_without_machines_reads_only_the_database(tmp_path: 
                 (config_dir / ".credentials.json").read_text()
 
     assert states == {
-        "acct-a": AccountState(score=0.3),
-        "acct-b": AccountState(score=UNREAD_HEADROOM, limited=True),
+        "acct-a": AccountState(score=7.2),
+        "acct-b": AccountState(score=UNREAD_RATE, limited=True),
     }
 
 

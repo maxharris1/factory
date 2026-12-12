@@ -7,7 +7,16 @@ from types import SimpleNamespace
 import pytest
 
 from lib import usage_readings
-from lib.device_pool import DevicePool, free_slots, placement_blocks, used_slots
+from lib.device_pool import (
+    PENDING_CHARGE,
+    UNREAD_HEADROOM,
+    UNREAD_RATE,
+    DevicePool,
+    account_loads,
+    free_slots,
+    placement_blocks,
+    used_slots,
+)
 from lib.dispatcher import Dispatcher
 from lib.machines_yml import MachinesConfig, load_machines_yml
 from lib.queue import JobRequest, SQLiteJobQueue
@@ -17,6 +26,8 @@ from tests.test_pair_placement import claims, local, remote
 from tests.test_usage_readings import reply
 
 NOW = 1_800_000_000.0
+HOUR = 3600
+DAY = 24 * HOUR
 
 TWO_ON_BOX = (
     "accounts:\n"
@@ -51,6 +62,25 @@ def read(
     queue: SQLiteJobQueue, account: str, used: float, at: float, windows: tuple[str, ...] = usage_readings.WINDOWS
 ) -> None:
     store(queue, account, "box", [usage_readings.Reading(window, used, int(NOW) + 3600, at) for window in windows])
+
+
+def week(
+    queue: SQLiteJobQueue,
+    account: str,
+    used: float,
+    resets_in: float,
+    five_hour: tuple[float, float] = (0.0, 5 * HOUR),
+    at: float = NOW - 60,
+) -> None:
+    store(
+        queue,
+        account,
+        "box",
+        [
+            usage_readings.Reading("seven_day", used, int(NOW + resets_in), at),
+            usage_readings.Reading("five_hour", five_hour[0], int(NOW + five_hour[1]), at),
+        ],
+    )
 
 
 def store(queue: SQLiteJobQueue, account: str, device: str, readings: list[usage_readings.Reading]) -> None:
@@ -102,13 +132,25 @@ def test_a_probe_with_no_number_keeps_the_pending_charge(tmp_path: Path) -> None
     assert claims(pool, queue, 1) == [("box", "claude-b")], "the empty probe measured none of claude-a's jobs"
 
 
-def test_an_account_with_no_fresh_reading_ranks_at_half(tmp_path: Path) -> None:
-    pool, queue, _ = build(tmp_path, [NOW])
+def test_an_account_with_no_fresh_reading_ranks_at_the_unread_rate(tmp_path: Path) -> None:
+    pool, queue, config = build(tmp_path, [NOW])
     read(queue, "claude-a", 0.99, NOW - 2 * usage_readings.STALE_SECONDS)
-    read(queue, "claude-b", 0.49, NOW - 60)
+    with queue.connect() as connection:
+        first = account_loads(connection, config, NOW)
+        again = account_loads(connection, config, NOW)
+    assert first.score_of("claude-a") == UNREAD_RATE, "a stale reading"
+    assert first.score_of("claude-b") == UNREAD_RATE, "no row at all"
+    assert first.score == again.score
 
-    assert claims(pool, queue, 1) == [("box", "claude-b")], "0.51 left beats the stale reading's 0.5"
-    assert claims(pool, queue, 1) == [("box", "claude-a")], "a stale reading is no floor; 0.5 beats 0.49"
+    week(queue, "claude-b", 0.60, 7 * DAY)
+    assert claims(pool, queue, 1) == [("box", "claude-a")], "0.057 a day is under the unread rate"
+    with queue.connect() as connection:
+        loads = account_loads(connection, config, NOW)
+        assert loads.score_of("claude-a") == round((UNREAD_HEADROOM - PENDING_CHARGE) / 7, 6)
+        assert loads.score == account_loads(connection, config, NOW).score
+
+    week(queue, "claude-b", 0.30, 7 * DAY, at=NOW - 30)
+    assert claims(pool, queue, 1) == [("box", "claude-b")], "0.1 a day beats the unread rate"
 
 
 def test_a_floored_account_is_skipped(tmp_path: Path) -> None:
@@ -237,3 +279,47 @@ def test_a_queued_job_keeps_its_timeout_while_a_floor_blocks_the_only_free_alter
         (state,) = connection.execute("SELECT state FROM jobs WHERE id = ?", (waiting,)).fetchone()
     assert state == "queued", "the floor's hold did not use up its timeout"
     assert pool.claim("claude")[1].account == "claude-b"
+
+
+def test_expiring_quota_beats_a_fresh_week(tmp_path: Path) -> None:
+    pool, queue, _ = build(tmp_path, [NOW])
+    week(queue, "claude-a", 0.0, 7 * DAY)
+    week(queue, "claude-b", 0.72, DAY, five_hour=(0.10, 4 * HOUR))
+
+    assert claims(pool, queue, 1) == [("box", "claude-b")], "0.28 a day beats 0.143"
+
+
+def test_a_tight_five_hour_window_shifts_work_until_it_resets(tmp_path: Path) -> None:
+    now = [NOW]
+    pool, queue, _ = build(tmp_path, now)
+    week(queue, "claude-a", 0.0, 3 * DAY)
+    week(queue, "claude-b", 0.60, DAY, five_hour=(0.94, 5 * HOUR))
+
+    assert claims(pool, queue, 1) == [("box", "claude-a")], "b's five_hour leaves 0.288 a day against a's 0.333"
+
+    now[0] = NOW + 5 * HOUR
+    assert claims(pool, queue, 1) == [("box", "claude-b")], "b's five_hour reset: 0.505 a day"
+
+
+def test_a_five_hour_window_under_the_floor_holds_the_account(tmp_path: Path) -> None:
+    pool, queue, _ = build(tmp_path, [NOW])
+    week(queue, "claude-a", 0.0, 7 * DAY)
+    week(queue, "claude-b", 0.60, DAY, five_hour=(0.97, 5 * HOUR))
+
+    assert claims(pool, queue, 2) == [("box", "claude-a")] * 2
+
+
+def test_the_pending_charge_moves_a_burst_to_the_other_account(tmp_path: Path) -> None:
+    pool, queue, _ = build(tmp_path, [NOW])
+    week(queue, "claude-a", 0.0, 7 * DAY)
+    week(queue, "claude-b", 0.85, DAY)
+
+    assert claims(pool, queue, 2) == [("box", "claude-b"), ("box", "claude-a")], "0.15, then 0.13 under 0.143"
+
+
+def test_a_high_burn_rate_under_the_floor_is_still_held(tmp_path: Path) -> None:
+    pool, queue, _ = build(tmp_path, [NOW])
+    week(queue, "claude-a", 0.0, 7 * DAY)
+    week(queue, "claude-b", 0.97, HOUR)
+
+    assert claims(pool, queue, 3) == [("box", "claude-a")] * 3, "0.72 a day, but 0.03 left is under the floor"
