@@ -12,6 +12,8 @@ with green CI does not ship while the PR is held:
   the current head on every poll, so a PR that grows into those files
   gets held. A matched repo-root factory.md holds only when its
   factory_md.TRUST_KEYS front matter differs from base (issue #564).
+  A matched repo-root orch.yml holds on changes to trust settings
+  or an unknown schema (issue #4601).
 
 The hold clears on a comment from the approver, either kind=ok
 head=<40-char sha> or a first line of /ok <40-char sha>, whose
@@ -46,6 +48,7 @@ from lib.factory_md import HoldConfig
 from lib.handoff import HandoffError, parse_comment
 
 FACTORY_MD = "factory.md"
+ORCH_YML = "orch.yml"
 VISUAL_QA_REASON = "visual-qa-review"
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _SLASH_OK = re.compile(r"/ok[ \t]+([0-9a-f]{40})")
@@ -204,6 +207,7 @@ def decide(
     approver_allowed: bool,
     covers: Callable[[str], bool],
     factory_md_trust_changed: bool | None,
+    orch_yml_trust_changed: bool | None = None,
     check_configured_hold: bool = True,
     visual_qa_hold: bool = False,
     approvers: Collection[str] | None = None,
@@ -244,11 +248,13 @@ def decide(
     )
     label_hold = on_pr or (latest is not None and latest.action == "unlabeled" and not removed_by_approver)
     paths = held_paths(hold.paths, changed_files)
-    if FACTORY_MD in paths:
-        if factory_md_trust_changed is None:
-            return HoldDecision(unread="factory.md trust sections")
-        if not factory_md_trust_changed:
-            paths = tuple(path for path in paths if path != FACTORY_MD)
+    for config, changed in ((FACTORY_MD, factory_md_trust_changed), (ORCH_YML, orch_yml_trust_changed)):
+        if config not in paths:
+            continue
+        if changed is None:
+            return HoldDecision(unread=f"{config} trust sections")
+        if not changed:
+            paths = tuple(path for path in paths if path != config)
     reasons = tuple(
         name
         for name, active in (

@@ -145,6 +145,7 @@ def snapshot(
     ci: str = "success",
     risk: str = "high",
     trust: bool | None = False,
+    orch_trust: bool | None = True,
 ) -> TrackedTicket:
     return TrackedTicket(
         repo="owner/repo",
@@ -160,6 +161,7 @@ def snapshot(
         changed_files=files,
         label_events=events,
         factory_md_trust_changed=trust,
+        orch_yml_trust_changed=orch_trust,
     )
 
 
@@ -1856,11 +1858,12 @@ PROSE = "\n## Context\nProse.\n"
 
 
 class TrustGh(HoldGh):
-    def __init__(self, base: str | None, head: str | None, *, files=("factory.md",)):
-        super().__init__(HOLD_FACTORY.format(ship="handoff", hold=TRUST_HOLD))
+    def __init__(self, base: str | None, head: str | None, *, path="factory.md", files=None):
+        super().__init__(HOLD_FACTORY.format(ship="handoff", hold=TRUST_HOLD.replace("factory.md", path)))
+        self.path = path
         self.inner.pull = {"base": {"ref": "main", "sha": BASE_SHA}}
         self.texts = {BASE_SHA: base, self.inner.head: head}
-        self.files = files
+        self.files = (path,) if files is None else files
 
     def __call__(self, argv, timeout):
         from lib.github_actions import GhResult
@@ -1872,7 +1875,7 @@ class TrustGh(HoldGh):
             self.calls.append(call)
             value = [{"filename": name, "status": "modified"} for name in self.files]
             return GhResult(0, json.dumps(value), "")
-        if endpoint.endswith("/contents/factory.md") and ref in self.texts:
+        if endpoint.endswith(f"/contents/{self.path}") and ref in self.texts:
             self.calls.append(call)
             text = self.texts[ref]
             if text is None:
@@ -1887,7 +1890,7 @@ class TrustGh(HoldGh):
         return [
             call
             for call in self.calls
-            if any(part.endswith("/contents/factory.md") for part in call)
+            if any(part.endswith(f"/contents/{self.path}") for part in call)
             and any(part in (f"ref={BASE_SHA}", f"ref={self.inner.head}") for part in call)
         ]
 

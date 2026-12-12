@@ -21,7 +21,7 @@ from typing import Any, Final, Literal, NamedTuple, TypeVar, cast
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from lib import journeys, verify_upkeep, worktrees
+from lib import journeys, orch_yml, verify_upkeep, worktrees
 from lib.dispatch.cycle_clock import CallKind, CycleClock
 from lib.dispatch.types import (
     CIChange,
@@ -63,7 +63,7 @@ from lib.github_actions import (
 )
 from lib.github_app_token import BrokerError, owner_from_args, reads_prefix
 from lib.github_http import GitHubHttp, MAX_READ_WORKERS
-from lib.hold import FACTORY_MD, glob_matches
+from lib.hold import FACTORY_MD, ORCH_YML, glob_matches
 from lib.intake_live import GitHubIntakeClient
 from lib.linear_webhook import DirtyRow, missed_delivery
 from lib.orch_yml import LINEAR_POLL_SECONDS, OrchConfig, Project, resolve_job_timeout
@@ -2490,6 +2490,9 @@ class LivePollSource:
         found["factory_md_trust_changed"] = self._factory_md_trust_changed(
             repo, number, pull, found["changed_files"]
         )
+        found["orch_yml_trust_changed"] = self._orch_yml_trust_changed(
+            repo, number, pull, found["changed_files"]
+        )
         return found
 
     def _factory_md_trust_changed(
@@ -2499,29 +2502,49 @@ class LivePollSource:
         pull: Mapping[str, Any],
         changed_files: Sequence[str] | None,
     ) -> bool | None:
+        return self._trust_changed(repo, number, pull, changed_files, FACTORY_MD, trust_front_matter_changed)
+
+    def _orch_yml_trust_changed(
+        self,
+        repo: str,
+        number: str,
+        pull: Mapping[str, Any],
+        changed_files: Sequence[str] | None,
+    ) -> bool | None:
+        return self._trust_changed(repo, number, pull, changed_files, ORCH_YML, orch_yml.trust_changed)
+
+    def _trust_changed(
+        self,
+        repo: str,
+        number: str,
+        pull: Mapping[str, Any],
+        changed_files: Sequence[str] | None,
+        path: str,
+        compare: Callable[[str | None, str | None], bool | None],
+    ) -> bool | None:
         if changed_files is None:
             return None
-        if FACTORY_MD not in changed_files:
+        if path not in changed_files:
             return False
 
-        def read() -> bool:
+        def read() -> bool | None:
             base = _object(pull.get("base") or {}, "GitHub pull request base").get("sha")
             if not isinstance(base, str):
                 raise PollSourceError(f"{repo}#{number} has no base sha")
-            return trust_front_matter_changed(
-                self._factory_text_at(repo, base),
-                self._factory_text_at(repo, _pr_head(pull, repo, number)),
+            return compare(
+                self._text_at(repo, path, base),
+                self._text_at(repo, path, _pr_head(pull, repo, number)),
             )
 
         try:
-            return self._per_head("factory-trust", repo, number, pull, read)
+            return self._per_head(f"{path}-trust", repo, number, pull, read)
         except Exception as exc:
             self._record(repo, number, exc)
             return None
 
-    def _factory_text_at(self, repo: str, sha: str) -> str | None:
+    def _text_at(self, repo: str, path: str, sha: str) -> str | None:
         try:
-            return self._factory_text(repo, sha)
+            return self._content_text(repo, path, sha)
         except GhHttpError as exc:
             if exc.status == 404:
                 return None
