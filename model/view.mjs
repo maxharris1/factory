@@ -113,13 +113,19 @@ export const step = (action, from, to) => {
   if (action === "QueueMerge") {
     return "poller squash-merges the queue head (clean, CI green, approval covers the head), or the merge is observed";
   }
+  if (action === "QueueConflict" && from.state === "waiting-external") {
+    return "PR waiting on an approver conflicts with base, update-from-main queued";
+  }
   if (action === "QueueConflict") return "PR conflicts with base, update-from-main queued";
   if (action === "QueueClosed") return "PR closed unmerged";
   if (action === "QueueGoPlan") return "trusted kind=go, queue plan";
   if (action === "QueueGoBuild") return "trusted kind=go, queue build";
+  if (action === "UpdateTrivial" && to.state === "waiting-external") {
+    return "trivial update, approval carried, back to waiting on an approver";
+  }
   if (action === "UpdateTrivial") return "trivial update, approval carried";
   if (action === "UpdateNonTrivial") return "non-trivial update, cross-family re-review";
-  if (action === "UpdateRetry") return "update fails, one more update";
+  if (action === "UpdateFailed") return "update fails once, back to the queue state";
   if (action === "UpdateStuck") return "two failed updates (update-failed-2)";
   if (action === "RebaseQueued") return "trusted kind=rebase, rebase-only fix";
   if (action === "RebaseReady") return "ready, CI green";

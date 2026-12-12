@@ -388,6 +388,34 @@ def test_visual_hold_labels_are_charted() -> None:
         assert drawn == want
 
 
+def test_waiting_external_update_edges_are_charted() -> None:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    for edge in (("waiting-external", "updating"), ("updating", "waiting-external")):
+        assert edge in CHART_TRANSITIONS
+        assert edge in mmd_edges(text)
+    names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
+    for label, want in (
+        (
+            "PR waiting on an approver conflicts with base, update-from-main queued",
+            [("waiting-external", "updating")],
+        ),
+        (
+            "trivial update, approval carried, back to waiting on an approver",
+            [("updating", "waiting-external")],
+        ),
+        (
+            "update fails once, back to the queue state",
+            [("updating", "merge-queue"), ("updating", "waiting-external")],
+        ),
+    ):
+        drawn = sorted(
+            (names[a], names[b])
+            for a, b, rest in re.findall(r"^  s(\d+) --> s(\d+): (.+)$", text, re.MULTILINE)
+            if label in rest
+        )
+        assert drawn == want
+
+
 @pytest.mark.parametrize(
     ("bad", "message"),
     [

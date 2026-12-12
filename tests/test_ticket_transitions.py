@@ -549,6 +549,14 @@ def test_unmodeled_dispatch_transitions_meta_invariants() -> None:
     assert isinstance(UNMODELED_DISPATCH_TRANSITIONS, MappingProxyType)
 
 
+@pytest.mark.parametrize(
+    "edge", [("waiting-external", "updating"), ("updating", "waiting-external")]
+)
+def test_waiting_external_update_edges_are_modeled(edge: tuple[str, str]) -> None:
+    assert is_allowed_transition(*edge)
+    assert edge not in UNMODELED_DISPATCH_TRANSITIONS
+
+
 @pytest.mark.parametrize("target", ["building", "planning"])
 def test_go_after_failed_merge_transitions_out_of_ship(
     tmp_path: Path, target: str
