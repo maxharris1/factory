@@ -68,8 +68,10 @@ def _events(records: list[dict]) -> bytes:
 
 @contextlib.contextmanager
 def _lane_page(tmp_path: Path, width: int, height: int, detail: dict | list[dict], records: list[dict],
-               held: list[dict] = [], gate: threading.Event | None = None):
+               held: list[dict] = [], gate: threading.Event | None = None, hash: str = LANE_HASH,
+               ticket: dict | None = None):
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
+    next(t for t in snapshot["tickets"] if t["ticket_id"] == "40").update(ticket or {})
     tickets = json.loads(tickets_json(snapshot))
     tickets["tickets"][TICKET]["qa"] = [QA_RUN]
     root = tmp_path / "site"
@@ -87,7 +89,7 @@ def _lane_page(tmp_path: Path, width: int, height: int, detail: dict | list[dict
         chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=width, height=height,
                     deviceScaleFactor=1, mobile=width < 600)
         chrome.send("Page.navigate", chrome.session,
-                    url=f"http://127.0.0.1:{server.server_address[1]}/ticket.html{LANE_HASH}")
+                    url=f"http://127.0.0.1:{server.server_address[1]}/ticket.html{hash}")
         chrome.wait_for("document.readyState === 'complete' && "
                         "document.getElementById('link-text').textContent === 'LIVE'", "the ticket page live")
         chrome.run("document.fonts.ready.then(() => true)")
