@@ -16,19 +16,29 @@ RUN = HASH + "&qa=" + RUN_ID
 DETAIL = "/api/qa/runs/" + RUN_ID
 LANE = {**GRADED["lanes"][0], "lane": ["a" * 16, "b" * 16], "runner": "local-docker", "commit_short": "123abcd",
         "feed": "replay", "elapsed_seconds": 41}
-STREAM = "/api/jobs/" + "".join(LANE["lane"]) + "/stream"
+JOB = "/api/jobs/" + "".join(LANE["lane"])
+STREAM = JOB + "/stream"
+FRAMES = JOB + "/browser/frames/"
 REPLAY = {**GRADED, "lanes": [LANE]}
 LANE_HARNESS = _patched(HARNESS, [
+    ("const steps = [];", "const steps = [], images = [];"),
     ("  setAttribute(k, v) {", "  set src(v) { this.setAttribute('src', v); }\n"
-     "  setAttribute(k, v) { if (k === 'src') asks.push(String(v));"),
+     "  setAttribute(k, v) { if (k === 'src') { asks.push(String(v)); images.push(this); }"),
     ("        view: host ? host.textContent : null, asks: asks.slice(),",
      "        view: host.textContent, asks: asks.slice(), sources: sources.map(s => [s.url, s.readyState]),\n"
-     "        heading: (find(host, n => n.tagName === 'h2') || {}).textContent,"),
+     "        heading: (find(host, n => n.tagName === 'h2') || {}).textContent,\n"
+     "        stage: pick({cls: 'ql-stage'})?.html(), shots: pick({cls: 'ql-shots'})?.html(),\n"
+     "        ticks: pick({cls: 'ql-ticks'})?.children.map(t => t.title),\n"
+     "        range: (s => s && [s.value, s.attrs.max, s.disabled])(pick({attr: {type: 'range'}})),"),
     ("    } else if (kind === 'strip') {",
      "    } else if (kind === 'message') {\n"
      "      const s = source(-1); s.readyState = 1; s.emit('message', {data: JSON.stringify(arg)});\n"
      "    } else if (kind === 'end') {\n"
      "      source(-1).emit('end', {});\n"
+     "    } else if (kind === 'expire') {\n"
+     "      images.filter(img => img.attrs.src === arg).forEach(img => fire(img, 'error'));\n"
+     "    } else if (kind === 'scrub') {\n"
+     "      const s = pick({attr: {type: 'range'}}); s.value = String(arg); fire(s, 'input');\n"
      "    } else if (kind === 'strip') {"),
 ])
 
@@ -44,6 +54,58 @@ def _lane(tmp_path: Path, actions: list, session: dict = QA_SESSION, detail: dic
     strips = [step["strip"] for step in out["steps"] if "strip" in step]
     assert all(not s["errors"] for s in strips), strips
     return strips
+
+
+def _frame(seq: int, action: str, key: bool = True, detail: str = "") -> list:
+    return ["message", {"kind": "browser", "seq": seq, "ts": 1800000000 + seq, "frame_id": f"{seq:06d}",
+                        "url": f"https://example.org/{seq}", "action": action, "key_moment": key, "detail": detail}]
+
+
+@needs_node
+def test_a_404_frame_reads_frame_expired_without_a_script_error(tmp_path: Path) -> None:
+    missing = FRAMES + "000002.jpg"
+    shown, expired, back = _lane(tmp_path, [
+        _frame(1, "navigate"), _frame(2, "click"), LOOK, ["expire", missing], LOOK, ["scrub", 0], LOOK,
+    ])
+    for area in ("stage", "shots"):
+        assert missing in shown[area]
+        assert missing not in expired[area] and expired[area].count("frame expired") == 1
+    assert expired["range"] == ["1", "1", False]
+    assert FRAMES + "000001.jpg" in back["stage"] and "frame expired" not in back["stage"]
+    assert "frame expired" in back["shots"]
+
+
+@needs_node
+def test_late_frame_error_only_expires_the_old_thumbnail(tmp_path: Path) -> None:
+    held, live = _lane(tmp_path, [
+        _frame(1, "error"), ["click", {"button": "LIVE"}], _frame(2, "click"), LOOK,
+        ["click", {"button": "Scrubbing"}], ["expire", FRAMES + "000001.jpg"], LOOK,
+    ])
+    assert "000001.jpg" in held["stage"] and "browser error" not in held["view"]
+    assert "000002.jpg" in live["stage"] and "frame expired" not in live["stage"]
+    assert live["shots"].count("frame expired") == 1
+
+
+@needs_node
+def test_scrubbing_holds_the_frame_while_live_extends_the_timeline(tmp_path: Path) -> None:
+    latest, held, resumed, ended, thumb = _lane(tmp_path, [
+        ["message", {"kind": "scenario", "seq": 1, "id": "qa-1", "phase": "start"}],
+        _frame(2, "navigation"), _frame(3, "scroll", key=False), _frame(4, "click"), LOOK,
+        ["click", {"button": "◀ key"}], _frame(5, "error", detail="Next failed"), LOOK,
+        ["click", {"button": "Scrubbing"}], LOOK,
+        ["end", None], ["scrub", 1], ["click", {"button": "key ▶"}], LOOK,
+        ["click", {"cls": "ql-shot"}], LOOK,
+    ])
+    assert latest["range"] == ["2", "2", False] and "LIVE" in latest["view"]
+    assert "000003.jpg" not in latest["shots"]
+    assert held["range"] == ["0", "3", False] and "000002.jpg" in held["stage"]
+    assert "Scrubbing" in held["view"] and "Next failed" not in held["view"]
+    assert held["ticks"] == ["qa-1", "navigation", "click", "error"]
+    assert held["view"].count("browser error") == 1
+    assert resumed["range"] == ["3", "3", False] and "LIVE" in resumed["view"]
+    assert "https://example.org/5" in resumed["view"] and "Next failed" in resumed["view"]
+    assert ended["range"] == ["2", "3", False] and "000004.jpg" in ended["stage"]
+    assert thumb["range"] == ["0", "3", False]
 
 
 @needs_node
