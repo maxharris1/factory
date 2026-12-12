@@ -21,6 +21,9 @@ STREAM = JOB + "/stream"
 FRAMES = JOB + "/browser/frames/"
 REPLAY = {**GRADED, "round": 1, "lanes": [LANE, GRADED["lanes"][1]]}
 LANE_HARNESS = _patched(HARNESS, [
+    ("    return Promise.resolve({ok: answer.status >= 200",
+     "    if (answer.status === 0) return Promise.reject(new Error('offline'));\n"
+     "    return Promise.resolve({ok: answer.status >= 200"),
     ("const steps = [];", "const steps = [], images = [];"),
     ("  setAttribute(k, v) {", "  set src(v) { this.setAttribute('src', v); }\n"
      "  setAttribute(k, v) { if (k === 'src') { asks.push(String(v)); images.push(this); }"),
@@ -48,7 +51,7 @@ def _lane(tmp_path: Path, actions: list, session: dict = QA_SESSION, detail: dic
     records = json.loads(tickets_json(snapshot))
     records["tickets"][RUNNING]["qa"] = [QA_RUN]
     reads = detail if isinstance(detail, list) else [detail]
-    api = {"/api/session": session, DETAIL: [{"status": 200, "body": d} for d in reads]}
+    api = {"/api/session": session, DETAIL: [d if "status" in d else {"status": 200, "body": d} for d in reads]}
     out = run_harness(tmp_path, LANE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
                       actions, RUN + "&lane=1", json.dumps(records), api)
     strips = [step["strip"] for step in out["steps"] if "strip" in step]
@@ -159,6 +162,33 @@ def test_five_polls_keep_one_event_source_and_leaving_the_lane_closes_it(tmp_pat
     assert polls[-1]["asks"].count(DETAIL) == 6
     assert polls[-1]["view"].count("Checking Next.") == 1
     assert left["sources"] == [[STREAM, 2]] and "No verdicts yet." in left["view"]
+
+
+@needs_node
+@pytest.mark.parametrize("status", [502, 0], ids=["bad-gateway", "offline"])
+def test_failed_detail_poll_keeps_the_stream_and_retries(tmp_path: Path, status: int) -> None:
+    live = {**REPLAY, "state": "running", "lanes": [{**LANE, "state": "running"}]}
+    actions = [
+        ["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}],
+        ["poll", {}], LOOK,
+        ["message", {"kind": "assistant", "seq": 2, "text": "Next works."}],
+        ["poll", {}], LOOK, ["poll", {}], LOOK,
+    ]
+    failed, recovered, reported = _lane(tmp_path, actions, detail=[live, {"status": status}, live, REPLAY])
+    assert failed["sources"] == [[STREAM, 1]]
+    assert failed["asks"].count(DETAIL) == 2 and failed["rereads"] == 1
+    assert "Checking Next." in failed["view"] and "Try again" not in failed["view"]
+    assert recovered["asks"].count(DETAIL) == 3 and "Next works." in recovered["view"]
+    assert reported["asks"].count(DETAIL) == 4 and "REPORTED" in reported["view"]
+    assert reported["sources"] == [[STREAM, 1]] and reported["rereads"] == 0
+
+
+@needs_node
+def test_failed_initial_detail_read_offers_manual_retry(tmp_path: Path) -> None:
+    failed, retried = _lane(tmp_path, [LOOK, ["click", {"button": "Try again"}], ["settle", None], LOOK],
+                            detail=[{"status": 502}, REPLAY])
+    assert "Could not load this run's detail." in failed["view"] and failed["sources"] == []
+    assert retried["sources"] == [[STREAM, 0]] and "Plan" in retried["view"]
 
 
 @needs_node
