@@ -2,23 +2,29 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tests.dashboard_test_support import needs_node
 from tests.test_dashboard_qa_lane import FRAMES, LANE, REPLAY, RUN, STREAM, _frame, _lane
 from tests.test_dashboard_ticket_view import LOOK
+from tests.test_qa_cloud import lane_id, replay_root, stream_records
+from tests.test_qa_cloud_checkpoints import checkpoint_lab, live_key, note, png
 
 SESSION = "https://cursor.com/agents?id=bc-1"
 CLOUD = {**LANE, "runner": "claude-cloud", "state": "running", "feed": "checkpoints", "agent_url": SESSION,
          "scenarios": ["qa-1", "qa-2", "qa-3", "qa-4"]}
 RUNNING = {**REPLAY, "state": "running"}
 
+__all__ = ["replay_root"]
+
 
 def _end(seq: int, scenario: str, result: str) -> list:
     return ["message", {"kind": "scenario", "seq": seq, "id": scenario, "phase": "end", "result": result}]
 
 
-def _checkpoint(seq: int) -> list:
+def _checkpoint(seq: int, scenario: str) -> list:
     return ["message", {"kind": "browser", "seq": seq, "ts": 1800000000 + seq, "frame_id": f"{seq:06d}",
-                        "url": "", "action": "checkpoint", "key_moment": True}]
+                        "url": "", "action": "checkpoint", "key_moment": True, "scenario": scenario}]
 
 
 @needs_node
@@ -35,7 +41,8 @@ def test_no_checkpoint_yet(tmp_path: Path) -> None:
 
 @needs_node
 def test_feed_picks_the_view(tmp_path: Path) -> None:
-    actions = [_end(1, "s-1", "verified"), _checkpoint(2), _end(3, "s-2", "failed"), _checkpoint(4), LOOK]
+    actions = [_end(1, "s-1", "verified"), _checkpoint(2, "s-1"), _end(3, "s-2", "failed"), _checkpoint(4, "s-2")]
+    actions += [LOOK]
     (tmp_path / "replay").mkdir()
     (replay,) = _lane(tmp_path / "replay", [_frame(1, "navigate"), LOOK])
     (cloud,) = _lane(tmp_path, actions, detail={**RUNNING, "lanes": [CLOUD]})
@@ -69,7 +76,7 @@ def test_a_lane_that_times_out_before_a_stream_keeps_its_reason(tmp_path: Path) 
 @needs_node
 def test_a_lane_that_times_out_with_a_stream_keeps_its_reason(tmp_path: Path) -> None:
     over = {**CLOUD, "state": "timed-out", "reason": "no-result-in-time"}
-    (lane,) = _lane(tmp_path, [_checkpoint(1), LOOK], detail={**RUNNING, "lanes": [over]})
+    (lane,) = _lane(tmp_path, [_checkpoint(1, "s-1"), LOOK], detail={**RUNNING, "lanes": [over]})
     assert "Starting the app" not in lane["view"] and "no-result-in-time" in lane["view"]
     assert lane["heading"] == "No scenario finished. The lane timed-out."
     assert [row[-1] for row in lane["rows"]] == ["waiting"] * 4
@@ -79,7 +86,7 @@ def test_a_lane_that_times_out_with_a_stream_keeps_its_reason(tmp_path: Path) ->
 def test_a_reported_lane_counts_its_reported_results(tmp_path: Path) -> None:
     done = {**CLOUD, "state": "reported", "scenarios": ["qa-1", "qa-2"]}
     rows = [{"id": "qa-1", "result": "verified"}, {"id": "qa-2", "result": "failed"}]
-    (lane,) = _lane(tmp_path, [_checkpoint(1), LOOK], detail={**REPLAY, "lanes": [done], "scenarios": rows})
+    (lane,) = _lane(tmp_path, [_checkpoint(1, "s-1"), LOOK], detail={**REPLAY, "lanes": [done], "scenarios": rows})
     assert lane["heading"] == "2 of 2 scenarios checked1 failed"
     assert [row[-1] for row in lane["rows"]] == ["verified", "failed"]
 
@@ -92,8 +99,8 @@ def _ran(seq: int, scenario: str, result: str, note: str, age: int, image: bool 
     ts = NOW - age
     out = [["message", {"kind": "scenario", "seq": seq, "ts": ts, "id": scenario, "phase": "end", "result": result}]]
     if image:
-        out.append(["message", {**_checkpoint(seq + 1)[1], "ts": ts}])
-    return out + [["message", {"kind": "assistant", "seq": seq + 2, "ts": ts, "text": note}]]
+        out.append(["message", {**_checkpoint(seq + 1, scenario)[1], "ts": ts}])
+    return out + [["message", {"kind": "assistant", "seq": seq + 2, "ts": ts, "text": note, "scenario": scenario}]]
 
 
 @needs_node
@@ -132,7 +139,7 @@ def test_a_picked_checkpoint_holds_as_new_ones_arrive(tmp_path: Path) -> None:
 @needs_node
 def test_checkpoint_without_image(tmp_path: Path) -> None:
     actions = _ran(1, "s-1", "inconclusive", "The page never loaded.", 30, image=False) + [LOOK]
-    actions += [_checkpoint(10), LOOK]
+    actions += [_checkpoint(10, "s-1"), LOOK]
     bare, late = _lane(tmp_path, actions, detail=LIVE)
     assert "No screenshot for this checkpoint" in bare["view"]
     assert "The page never loaded." in bare["view"] and "qa-1 · after it ran" in bare["view"]
@@ -151,3 +158,51 @@ def test_words_beyond_the_notes_and_a_reported_lane(tmp_path: Path) -> None:
     assert lane["view"].count("Pressed Next.") == 1
     assert "This lane has reported." in lane["view"] and RUN in lane["pages"]
     assert "checking" not in [row[-1] for row in lane["rows"]]
+
+
+SHOTS = {"qa-1": png(2, 2), "qa-2": png(3, 3)}
+
+
+def _upload(lab, *stems: str) -> None:
+    for stem in stems:
+        if stem.endswith(".png"):
+            lab.storage.objects[live_key(stem)] = SHOTS[stem[:-4]]
+        else:
+            sid = stem[:-5]
+            lab.storage.objects[live_key(stem)] = note(sid, f"{sid} note", "failed" if sid == "qa-2" else "verified")
+
+
+ORDERS = {
+    "notes-then-one-image": [(["qa-1.json", "qa-2.json"], 2), (["qa-1.png"], 1)],
+    "notes-then-both-images": [(["qa-1.json", "qa-2.json"], 2), (["qa-1.png", "qa-2.png"], 1)],
+    "images-before-notes": [(["qa-1.png", "qa-2.png"], 2), (["qa-1.json", "qa-2.json"], 2)],
+}
+
+
+@needs_node
+@pytest.mark.parametrize("order", ORDERS)
+def test_each_checkpoint_shows_its_own_screenshot_whatever_the_upload_order(
+    tmp_path: Path, replay_root: Path, order: str,
+) -> None:
+    lab = checkpoint_lab(tmp_path / "lab", replay_root, activity=False, ids=4)
+    uploaded = set()
+    for stems, ticks in ORDERS[order]:
+        _upload(lab, *stems)
+        uploaded |= {stem[:-4] for stem in stems if stem.endswith(".png")}
+        lab.tick(ticks)
+    frames = replay_root / "qa" / lane_id(lab) / "browser" / "frames"
+    actions = [["message", record] for record in stream_records(replay_root, lab)]
+    actions += [LOOK, ["click", {"attr": {"aria-selected": "false"}}], LOOK]
+    (tmp_path / "view").mkdir()
+    newest, first = _lane(tmp_path / "view", actions, detail=LIVE)
+
+    assert [(row[0], "screenshot" in row[2]) for row in newest["rows"][:2]] == [
+        (sid, sid in uploaded) for sid in ("qa-1", "qa-2")
+    ]
+    for strip, sid in ((newest, "qa-2"), (first, "qa-1")):
+        assert strip["selected"] == sid and f"{sid} · after it ran" in strip["view"]
+        shown = [url for url in strip["asks"] if url.startswith(FRAMES)]
+        if sid in uploaded:
+            assert (frames / shown[-1].removeprefix(FRAMES)).read_bytes() == SHOTS[sid]
+        else:
+            assert "No screenshot for this checkpoint" in strip["view"]

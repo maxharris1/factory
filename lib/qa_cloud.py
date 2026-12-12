@@ -1839,13 +1839,14 @@ class QaWorker:
                 )
                 if frame_id is not None:
                     if not emit(
-                        "browser", frame_id=frame_id, url="", action="checkpoint", key_moment=True, id=frame_key
+                        "browser", frame_id=frame_id, url="", action="checkpoint", key_moment=True,
+                        scenario=sid, id=frame_key,
                     ):
                         return False
                     browser = True
             if checkpoint is not None and note_key not in stream.written:
                 text = replay.scrub(checkpoint[1], CHECKPOINT_NOTE_TEXT)
-                if not emit("assistant", text=text, id=note_key):
+                if not emit("assistant", text=text, scenario=sid, id=note_key):
                     return False
                 activity = text[:LIVE_ACTIVITY_LIMIT]
             stream.settled.update(pending.values())
