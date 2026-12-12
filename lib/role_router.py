@@ -767,6 +767,7 @@ def resolve_slot(
     drawn: Draw | None = None,
     zero_share_harnesses: Collection[str] = (),
     deprioritized_harnesses: Collection[str] = (),
+    excluded_families: Collection[str] = (),
 ) -> ResolvedSlot:
     """Resolve the best eligible `(harness, model, effort)` for `role`.
 
@@ -788,7 +789,8 @@ def resolve_slot(
     positive-share candidates and ahead of `deprioritized_harnesses`
     (guard-skipped fallbacks). A review draw whose harness and model share the
     builder's family is recorded as lost with reason `same-family`, unless a
-    guard already skipped it.
+    guard already skipped it. A review also skips each model whose family is
+    in `excluded_families`: the families of code's earlier writers.
     """
     if role not in _ROLE_SET:
         raise RoutingError(f"unknown routing role {role!r}")
@@ -852,7 +854,7 @@ def resolve_slot(
             continue
         if hint_fam is not None and fam != hint_fam:
             continue
-        if excluded_family is not None and fam == excluded_family:
+        if (excluded_family is not None and fam == excluded_family) or fam in excluded_families:
             continue
         effort = _clamp_effort(candidate.effort, effective_budget) if clamp_budget else candidate.effort
         return ResolvedSlot(
@@ -869,6 +871,8 @@ def resolve_slot(
     reasons: list[str] = []
     if excluded_family is not None:
         reasons.append(f"must differ from builder family {excluded_family!r}")
+    if excluded_families:
+        reasons.append(f"must differ from writer families {', '.join(sorted(excluded_families))}")
     if blocked:
         reasons.append(f"blocked harnesses: {', '.join(sorted(blocked))}")
     if toggled:

@@ -444,3 +444,39 @@ def test_an_outside_builders_family_stays_off_its_review_after_its_builds_turn_o
         assert "no eligible cross-family reviewer for claude" in json.loads(stuck[0].request.detail)["detail"]
     else:
         assert [job.request.recipient for job in reviews] == [reviewer]
+
+
+def test_an_outside_builders_family_stays_off_its_review_through_failover(tmp_path: Path, monkeypatch) -> None:
+    dispatcher, queue, _, config = _rig(tmp_path, monkeypatch)
+    outside = _outside(_ready_comment())
+    dispatcher.process(outside)
+    settings = _override(codex={"build": 100}, claude={"review": 50}, gemini={"review": 50})
+    _save_settings(queue, config, settings)
+    dispatcher.process(outside)
+    with queue.connect() as connection:
+        account_doctor.hold(connection, "gemini-default", "gemini", "runtime", account_doctor.NOT_LOGGED_IN, 100.0)
+    _save_settings(queue, config, settings, expect=1)
+
+    dispatcher.process(outside)
+    dispatcher.reconcile_jobs()
+
+    assert queue.claim("claude") is None
+
+
+def test_an_outside_builders_review_keeps_a_cross_family_model_of_a_mixed_harness(
+    tmp_path: Path, monkeypatch
+) -> None:
+    dispatcher, queue, _, config = _rig(tmp_path, monkeypatch)
+    pool = (REVIEW_POOL[0], REVIEW_POOL[2], Candidate("cursor", "claude-opus-5-5", "medium"))
+    roles = {**config.roles, "review": pool}
+    config = RoutingConfig("medium", roles)
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: config)
+    outside = _outside(_ready_comment())
+    dispatcher.process(outside)
+    _save_settings(queue, config, _override(codex={"build": 100}, cursor={"review": 100}))
+
+    dispatcher.process(outside)
+
+    review = queue.claim("cursor")
+    assert review is not None and review.request.action == "review"
+    assert json.loads(review.request.detail)["routing"]["reviewer_model"] == "grok-4.7-xhigh"
