@@ -177,7 +177,25 @@ PULL_FINGERPRINT_FIELDS = """
 """
 PULL_FINGERPRINT_CHUNK = 100
 
+ROLLUP_FIELDS = """
+    oid
+    statusCheckRollup { contexts(first: 100) {
+      totalCount pageInfo { hasNextPage }
+      nodes {
+        __typename
+        ... on CheckRun {
+          databaseId name status conclusion startedAt completedAt detailsUrl
+          title summary checkSuite { databaseId app { databaseId } }
+        }
+        ... on StatusContext { context state createdAt }
+      }
+    } }
+"""
+
 _CHECK_NOT_RUN = ("neutral", "skipped")
+_CHECK_STATUSES = ("queued", "in_progress", "completed", "waiting", "requested", "pending")
+_CHECK_CONCLUSIONS = (*CHECK_FAILED, "success", *_CHECK_NOT_RUN, None)
+_CONTEXT_STATES = ("success", "pending", "failure", "error")
 
 
 LINEAR_NO_READY_STATE_NOTE = "linear-not-moved: team has no Ready for Review state"
@@ -1641,6 +1659,83 @@ class LinearReviewActions(GitHubReviewActions):
             return LINEAR_NOT_REOPENED_NOTE
         self.linear_reopen(ticket)
         return None
+
+
+@dataclass(frozen=True)
+class CheckFacts:
+    head: str
+    runs: tuple[dict[str, Any], ...]
+    combined: dict[str, Any]
+
+
+def _rollup_run(node: Mapping[str, Any]) -> dict[str, Any] | None:
+    suite = node.get("checkSuite") or {}
+    run_id = _int(node.get("databaseId"))
+    suite_id = _int(suite.get("databaseId"))
+    app_id = _int((suite.get("app") or {}).get("databaseId"))
+    if run_id is None or suite_id is None or app_id is None:
+        return None
+    status = str(node.get("status")).lower()
+    conclusion = node.get("conclusion")
+    if conclusion is not None:
+        conclusion = str(conclusion).lower()
+    if status not in _CHECK_STATUSES or conclusion not in _CHECK_CONCLUSIONS:
+        return None
+    return {
+        "id": run_id,
+        "name": node["name"],
+        "status": status,
+        "conclusion": conclusion,
+        "started_at": node.get("startedAt"),
+        "completed_at": node.get("completedAt"),
+        "details_url": node.get("detailsUrl"),
+        "output": {"title": node.get("title"), "summary": node.get("summary")},
+        "app": {"id": app_id},
+        "check_suite": {"id": suite_id},
+    }
+
+
+def check_facts_from_rollup(head: str, commit: Mapping[str, Any]) -> CheckFacts | None:
+    if commit.get("oid") != head or "statusCheckRollup" not in commit:
+        return None
+    rollup = commit["statusCheckRollup"]
+    if rollup is None:
+        return CheckFacts(head, (), {"total_count": 0, "state": "pending", "statuses": []})
+    contexts = rollup.get("contexts") or {}
+    nodes = contexts.get("nodes")
+    if (contexts.get("pageInfo") or {}).get("hasNextPage") is not False:
+        return None
+    if not isinstance(nodes, list) or len(nodes) != _int(contexts.get("totalCount")):
+        return None
+
+    runs = []
+    statuses = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            return None
+        if node.get("__typename") == "CheckRun":
+            run = _rollup_run(node)
+            if run is None:
+                return None
+            runs.append(run)
+        elif node.get("__typename") == "StatusContext":
+            state = str(node.get("state")).lower()
+            if state not in _CONTEXT_STATES:
+                return None
+            statuses.append({"context": node["context"], "state": state, "created_at": node["createdAt"]})
+        else:
+            return None
+
+    runs.sort(key=lambda run: run["id"], reverse=True)
+    states = {status["state"] for status in statuses}
+    if states & {"failure", "error"}:
+        combined_state = "failure"
+    elif not states or "pending" in states:
+        combined_state = "pending"
+    else:
+        combined_state = "success"
+    combined = {"total_count": len(statuses), "state": combined_state, "statuses": statuses}
+    return CheckFacts(head, tuple(runs), combined)
 
 
 _NON_PR_EVENTS = frozenset({"workflow_dispatch", "schedule"})
