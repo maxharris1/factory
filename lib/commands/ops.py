@@ -9,6 +9,7 @@ import json
 import os
 import signal
 import sqlite3
+import stat
 import sys
 import time
 import uuid
@@ -515,6 +516,43 @@ def _wait_brief(argv: list[str]) -> int:
     return 0
 
 
+def _write_predictions(out: Path, db: Path, records: list[dict]) -> None:
+    if out.exists() and out.samefile(db):
+        raise ValueError("--out must differ from --db")
+    try:
+        current = out.stat()
+    except FileNotFoundError:
+        current = None
+    if current is not None and not stat.S_ISREG(current.st_mode):
+        with out.open("w", encoding="utf-8", newline="\n") as handle:
+            for record in records:
+                handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+        return
+    if current is None:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    else:
+        # Opening without O_TRUNC raises PermissionError for a write-protected file and leaves its bytes alone.
+        os.close(os.open(out, os.O_WRONLY))
+        mode = stat.S_IMODE(current.st_mode)
+    temporary = out.with_name(f".{out.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            for record in records:
+                handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+            handle.flush()
+            if current is not None:
+                written = os.fstat(handle.fileno())
+                if (written.st_uid, written.st_gid) != (current.st_uid, current.st_gid):
+                    os.fchown(handle.fileno(), current.st_uid, current.st_gid)
+            os.fchmod(handle.fileno(), mode)
+        os.replace(temporary, out)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _security_scan(argv: list[str]) -> int:
     from lib.redact import redact
 
@@ -538,17 +576,7 @@ def _security_scan(argv: list[str]) -> int:
             uri = args.db.resolve().as_uri() + "?mode=ro"
             with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
                 records = security_scan.prediction_records(connection)
-            if args.out.exists() and args.out.samefile(args.db):
-                raise ValueError("--out must differ from --db")
-            out = args.out.resolve()
-            temporary = out.with_name(f".{out.name}.{uuid.uuid4().hex}.tmp")
-            try:
-                with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-                    for record in records:
-                        handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
-                os.replace(temporary, out)
-            finally:
-                temporary.unlink(missing_ok=True)
+            _write_predictions(args.out.resolve(), args.db.resolve(), records)
         except (sqlite3.Error, OSError, ValueError) as exc:
             return fail(exc)
         print(f"predictions={len(records)}")

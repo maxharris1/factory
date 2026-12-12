@@ -706,13 +706,19 @@ def test_cli_predictions_failed_export_keeps_previous_file(db: sqlite3.Connectio
     assert sorted(path.name for path in tmp_path.iterdir()) == ["orch.db", "predictions.jsonl"]
 
 
-@pytest.mark.parametrize("case", ["missing-db", "out-is-db"])
+@pytest.mark.parametrize("case", ["missing-db", "out-is-db", "out-is-db-via-missing-dir", "out-is-db-via-symlink"])
 def test_cli_predictions_error_exits_1(db: sqlite3.Connection, tmp_path: Path, capsys, case) -> None:
+    path = tmp_path / "orch.db"
     if case == "missing-db":
         path = tmp_path / SENTINEL / "orch.db"
         out = tmp_path / "predictions.jsonl"
+    elif case == "out-is-db":
+        out = path
+    elif case == "out-is-db-via-missing-dir":
+        out = Path(f"{tmp_path}/missing/../orch.db")
     else:
-        path = out = tmp_path / "orch.db"
+        out = tmp_path / "link.db"
+        out.symlink_to(path)
     before = path.read_bytes() if path.exists() else None
 
     assert cli.main(["security-scan", "predictions", "--db", str(path), "--out", str(out)]) == 1
@@ -723,3 +729,75 @@ def test_cli_predictions_error_exits_1(db: sqlite3.Connection, tmp_path: Path, c
         assert not path.parent.exists() and not out.exists()
     else:
         assert path.read_bytes() == before
+        assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+def _predictions_argv(db: sqlite3.Connection, tmp_path: Path) -> list[str]:
+    db.execute(
+        "INSERT INTO security_scans (repo, ticket_id, head, status, input_json, surfaces_json, created_at, "
+        "updated_at) VALUES ('Org/repo', '1', 'abc', 'findings', '{}', '[]', 1, 1)"
+    )
+    db.commit()
+    return ["security-scan", "predictions", "--db", str(tmp_path / "orch.db"), "--out", str(tmp_path / "predictions.jsonl")]
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o604])
+def test_cli_predictions_refresh_keeps_destination_mode(db: sqlite3.Connection, tmp_path: Path, mode: int) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    out = tmp_path / "predictions.jsonl"
+    out.write_text("previous\n")
+    out.chmod(mode)
+    old_umask = os.umask(0o022)
+    try:
+        assert cli.main(argv) == 0
+    finally:
+        os.umask(old_umask)
+    assert out.read_text() != "previous\n"
+    assert out.stat().st_mode & 0o7777 == mode
+
+
+def test_cli_predictions_new_file_follows_umask(db: sqlite3.Connection, tmp_path: Path) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    old_umask = os.umask(0o077)
+    try:
+        assert cli.main(argv) == 0
+    finally:
+        os.umask(old_umask)
+    assert (tmp_path / "predictions.jsonl").stat().st_mode & 0o7777 == 0o600
+
+
+def test_cli_predictions_temporary_file_is_private_while_records_are_written(
+    db: sqlite3.Connection, tmp_path: Path, monkeypatch
+) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    out = tmp_path / "predictions.jsonl"
+    out.write_text("previous\n")
+    out.chmod(0o600)
+    real_dumps = json.dumps
+    seen: list[int] = []
+
+    def dumps(*args, **kwargs):
+        seen.extend(p.stat().st_mode & 0o077 for p in tmp_path.iterdir() if p.name.endswith(".tmp"))
+        return real_dumps(*args, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", dumps)
+    old_umask = os.umask(0o022)
+    try:
+        assert cli.main(argv) == 0
+    finally:
+        os.umask(old_umask)
+    assert seen and set(seen) == {0}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores write permission bits")
+def test_cli_predictions_write_protected_destination_exits_1(db: sqlite3.Connection, tmp_path: Path, capsys) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    out = tmp_path / "predictions.jsonl"
+    out.write_text("previous\n")
+    out.chmod(0o444)
+
+    assert cli.main(argv) == 1
+    assert capsys.readouterr().err.startswith("orch security-scan predictions:")
+    assert out.read_text() == "previous\n"
+    assert out.stat().st_mode & 0o7777 == 0o444
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
