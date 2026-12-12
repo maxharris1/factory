@@ -1473,7 +1473,7 @@ def test_snapshot_usage_has_one_entry_per_account(tmp_path: Path) -> None:
         "limited_until": None,
         "limit_label": None,
         "recent_placements": 0,
-        "effective_score": 0.655,
+        "effective_score": 0.106547,
         "placement_share": None,
         "skew": "none",
     }

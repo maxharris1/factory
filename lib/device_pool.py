@@ -10,9 +10,11 @@ schedulable, not draining, and list that harness (issue #85). Of the
 accounts signed in for the harness on a free device that are neither
 paused, usage-limited, at max_jobs across every device nor under FLOOR fresh
 headroom, the one with the highest score wins (then fewer running jobs, its
-best device, its id) and takes its best-ranked device. The score is fresh
-headroom (UNREAD_HEADROOM with none) less PENDING_CHARGE per job placed
-since the account's newest numeric reading (#1316). A job of a project pinned
+best device, its id) and takes its best-ranked device. The score is the
+burn rate (usage_readings.burn_rate, #4538): the least share of a fresh window
+left per day until it resets, after PENDING_CHARGE per job placed since the
+account's newest numeric reading (#1316); with no fresh reading it is
+UNREAD_HEADROOM less those charges, spread over 7 days. A job of a project pinned
 to devices (orch.yml projects[].devices, #1172) takes only a listed device;
 with none free it stays queued and the next job in claim order is tried.
 Both writes happen
@@ -232,6 +234,7 @@ def run_account(config: MachinesConfig, placement: Placement) -> tuple[str, str 
 FLOOR = 0.05
 PENDING_CHARGE = 0.02
 UNREAD_HEADROOM = 0.5
+UNREAD_RATE = round(UNREAD_HEADROOM / 7, 6)
 
 
 @dataclass(frozen=True)
@@ -279,7 +282,7 @@ class AccountLoads:
         return found
 
     def score_of(self, account: str) -> float:
-        return self.score.get(account, UNREAD_HEADROOM)
+        return self.score.get(account, UNREAD_RATE)
 
 
 @dataclass(frozen=True)
@@ -329,14 +332,11 @@ def account_loads(
     read_at = {account: usage_readings.measured_at(windows.values()) for account, windows in newest.items()}
     pending = Counter(account for account, at in placed if at > (read_at.get(account) or -math.inf))
     fresh = {account: usage_readings.headroom(list(windows.values()), now) for account, windows in newest.items()}
-    score = {
-        account: round(
-            (UNREAD_HEADROOM if fresh.get(account) is None else fresh[account])
-            - PENDING_CHARGE * pending[account],
-            6,
-        )
-        for account in running.keys() | fresh.keys()
-    }
+    score: dict[str, float] = {}
+    for account in running.keys() | fresh.keys():
+        charge = PENDING_CHARGE * pending[account]
+        rate = usage_readings.burn_rate(list(newest.get(account, {}).values()), now, charge)
+        score[account] = round(max(0.0, UNREAD_HEADROOM - charge) / 7 if rate is None else rate, 6)
     held = set(lane_limit.account_limits(connection, now))
     held.update(account for account, left in fresh.items() if left is not None and left < FLOOR)
     closed = set(held)

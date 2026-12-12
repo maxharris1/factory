@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from lib import dashboard_usage, lane_limit, usage_readings
-from lib.device_pool import BALANCE_WINDOW_SECONDS, DevicePool, account_loads
+from lib.device_pool import BALANCE_WINDOW_SECONDS, UNREAD_RATE, DevicePool, account_loads
 from lib.dispatcher import Dispatcher
 from lib.job_state import USAGE_LIMIT, record_job_event
 from lib.machines_yml import Account, Device, MachinesConfig, load_machines_yml
@@ -196,7 +196,7 @@ def test_rolling_window_prunes_old_placements_and_dashboard_reports_balance_and_
     assert by_acct["claude-b"]["placement_share"] == pytest.approx(0.5)
     assert by_acct["claude-a"]["skew"] == "balanced"
     assert by_acct["claude-b"]["skew"] == "balanced"
-    assert by_acct["claude-a"]["effective_score"] == pytest.approx(0.5)
+    assert by_acct["claude-a"]["effective_score"] == UNREAD_RATE
 
     # Skew claude-b heavily via headroom reading and verify skew indicator flags it.
     _write_reading(queue, "claude-a", 0.80, now[0])
