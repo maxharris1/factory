@@ -71,6 +71,19 @@ def test_command_module_change_selects_test_wait_exec_guard() -> None:
     assert "tests/test_wait.py" in selected
 
 
+def test_dashboard_lane_change_selects_both_loaders_and_their_callers() -> None:
+    selected = select_tests(["deploy/qa-dashboard-lane.py"], root=ROOT)
+    assert selected is not None
+    assert {
+        "tests/test_qa_dashboard_lane.py",
+        "tests/test_verify_factory_skill.py",
+        "tests/test_dashboard_floor.py",
+        "tests/test_dashboard_http.py",
+        "tests/test_dashboard_run_rail.py",
+        "tests/test_dashboard_ticket_band.py",
+    } <= set(selected)
+
+
 def test_deploy_and_model_static_readers_are_selected() -> None:
     deploy_sel = select_tests(["deploy/factory-dashboard-http.py"], root=ROOT)
     assert deploy_sel is not None

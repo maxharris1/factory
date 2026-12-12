@@ -238,6 +238,9 @@ def select_tests(
                 selected.update(_glob_tests(root, "test_deploy*.py"))
 
         if rel.startswith("deploy/"):
+            if rel == "deploy/qa-dashboard-lane.py":
+                selected.add("tests/test_verify_factory_skill.py")
+                seed_mods.update(("tests.test_qa_dashboard_lane", "tests.test_verify_factory_skill"))
             selected.update(_glob_tests(root, "test_deploy*.py"))
             selected.update(_glob_tests(root, "test_poller_service*.py"))
             selected.update(_glob_tests(root, "test_qa_worker_service*.py"))

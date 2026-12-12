@@ -278,6 +278,8 @@ def _grey_frame(level: int) -> bytes:
 
 HELD_TICKET = "7"
 HELD_QA_RUN = "7777777777777777" * 2
+DRAWER_QA_CHECKPOINT_RUN = "7777888877778888" * 2
+DRAWER_QA_CHECKPOINT_LANE = "7777eeee7777ffff" * 2
 HELD_QA_JOB_COMMENT = "9000000077"
 HELD_APPROVE_COMMENT = "9000000070"
 HELD_HEAD = "7a" * 20
@@ -617,6 +619,45 @@ def write_held_evidence(root: Path) -> Path:
     return folder
 
 
+def seed_checkpoint_qa(connection: sqlite3.Connection, run: Path, now: float, job: str, scenarios: str) -> None:
+    connection.execute(
+        "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at) "
+        "VALUES (?, ?, ?, ?, 1, 'full', 'claude-cloud', 'primary', ?, 'running', ?)",
+        (DRAWER_QA_CHECKPOINT_RUN, REPO, HELD_TICKET, HELD_HEAD, job, now - 60),
+    )
+    connection.execute(
+        "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
+        "runner, agent_url, state, attempt, started_at) "
+        "VALUES (?, ?, ?, 0, 'head', 1, ?, ?, ?, 'claude-cloud', ?, 'running', 1, ?)",
+        (DRAWER_QA_CHECKPOINT_LANE, DRAWER_QA_CHECKPOINT_RUN, job, scenarios, HELD_HEAD, HELD_BASE,
+         "https://claude.ai/code/session_qa-drawer-checkpoints", now - 55),
+    )
+    directory = run / "replay" / DRAWER_QA_CHECKPOINT_LANE
+    (directory / "browser" / "frames").mkdir(parents=True)
+    for _ in range(2):
+        emit_checkpoint(run)
+    insert_telemetry(connection, DRAWER_QA_CHECKPOINT_LANE, "claude-cloud", now, directory, has_browser=True)
+
+
+def emit_checkpoint(run: Path) -> str:
+    frames = run / "replay" / DRAWER_QA_CHECKPOINT_LANE / "browser" / "frames"
+    n = len(list(frames.glob("*.jpg"))) + 1
+    if n > len(HELD_SCENARIOS):
+        return "no scenario left"
+    sid, frame_id = f"s-{n}", f"{n:06d}"
+    if n == 2:
+        result, note = "failed", HELD_REPORT["scenarios"][1]["observed"]
+    else:
+        result, note = "verified", HELD_SCENARIOS[n - 1]["passes"]
+    (frames / f"{frame_id}.jpg").write_bytes(HELD_LANE_FRAMES[frame_id])
+    append(run, DRAWER_QA_CHECKPOINT_LANE, {"kind": "scenario", "id": sid, "phase": "end", "result": result})
+    append(run, DRAWER_QA_CHECKPOINT_LANE, {
+        "kind": "browser", "frame_id": frame_id, "url": "", "action": "checkpoint", "key_moment": True, "scenario": sid,
+    })
+    append(run, DRAWER_QA_CHECKPOINT_LANE, {"kind": "assistant", "text": note, "scenario": sid})
+    return f"checkpoint qa-{n}"
+
+
 def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
     states = ("intake", "building", "review", "ship", "awaiting-ok")
     at = walked(states, now)
@@ -656,6 +697,7 @@ def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
     started, finished = at["ship"] + 5, at["awaiting-ok"] - 5
     scenarios = json.dumps([scenario["id"] for scenario in HELD_SCENARIOS])
     with queue.connect() as connection:
+        seed_checkpoint_qa(connection, run, now, job.id, scenarios)
         connection.execute(
             "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
             "comment_id, started_at, finished_at, evidence_dir) "
@@ -981,6 +1023,7 @@ class SessionDrawer(SignInLane):
             f'<p id="drawer-jobs">{escape(jobs)}</p>'
             f'<p id="drawer-qa-run">{self.qa_run}</p>'
             f'<p id="drawer-qa-live-run">{DRAWER_QA_LIVE_RUN}</p>'
+            f'<p id="drawer-qa-live">{DRAWER_QA_CHECKPOINT_RUN}</p>'
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/deliver"><button>Deliver steer</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/reject"><button>Reject steer</button></form>'
@@ -989,6 +1032,7 @@ class SessionDrawer(SignInLane):
             f'<form method="post" action="{DRAWER_PREFIX}/plan"><button>Advance plan</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/end"><button>End stream</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/report-qa"><button>Report QA run</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/checkpoint"><button>Emit checkpoint</button></form>'
             f'<output id="drawer-result">{escape(result)}</output>'
         ).encode()
 
@@ -1012,6 +1056,8 @@ class SessionDrawer(SignInLane):
                 return "ended"
             if path == f"{DRAWER_PREFIX}/report-qa":
                 return report_qa(self.run)
+            if path == f"{DRAWER_PREFIX}/checkpoint":
+                return emit_checkpoint(self.run)
             return None
 
 
