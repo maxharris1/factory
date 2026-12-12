@@ -738,6 +738,16 @@ def slot_pool(
     return pool, source
 
 
+def routed_pool(
+    role: str, *, routing: RoutingConfig, factory: FactoryConfig
+) -> tuple[tuple[Candidate, ...], SlotSource]:
+    budget = _effective_budget(routing, factory, None)
+    pool, source, clamp = _pool(role, routing, factory, budget)
+    if clamp:
+        pool = tuple(replace(c, effort=_clamp_effort(c.effort, budget)) for c in pool)
+    return pool, source
+
+
 def slot_source(
     role: str, *, routing: RoutingConfig | None = None, factory: FactoryConfig | None = None
 ) -> SlotSource:

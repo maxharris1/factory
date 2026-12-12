@@ -43,6 +43,7 @@ from lib.role_router import (
     RoutingError,
     Sample,
     ShareTable,
+    SlotSource,
     TicketFacts,
     _skip_reason,
     build_role_for_ticket_type,
@@ -1215,6 +1216,12 @@ def _neutral_off_draw(role: DrawRole, off: frozenset[str], *, versioned: bool) -
         shares_version=1 if versioned else "defaults",
         off=off,
     )
+
+
+def _live_pick(pick: Candidate, pool: tuple[Candidate, ...], source: SlotSource) -> Candidate:
+    if source != "routing.yml" or pick in pool:
+        return pick
+    return next((candidate for candidate in pool if candidate.harness == pick.harness), pick)
 
 
 def _builder_pick(
