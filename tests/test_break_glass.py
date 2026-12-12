@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,7 @@ from lib.brief import render_brief
 from lib.brief.common import detail_of, facts_of
 from lib.brief.review import LIGHT_MAX_LINES, lead, review_mode
 from lib.factory_md import parse_factory_context, parse_factory_md, trust_front_matter_changed
+from lib.followups import followup_start, followups_active
 
 
 def policy(value: str | None, text: str = snapshots.FACTORY_MD) -> str:
@@ -127,11 +129,32 @@ def test_active_review_brief_audits_the_incident_and_keeps_high_risk(block_on):
     assert "headless-review/SKILL.md" not in brief
     audit = next(line for line in brief.splitlines() if "Break glass" in line)
     for term in (
-        "Keep CI green", "fix the incident", "security", "data loss", "[follow-up]",
+        "Keep CI green", "fix the incident", "security", "data loss",
         "hold.paths", "approve_rule", "secret scanning", "required checks",
     ):
         assert term in audit
-    assert "The tag is one of `[blocking]`, `[follow-up]` or `[minor]`" in brief
+    if block_on == "user-impact":
+        assert "Tag non-critical debt `[follow-up]` for post-incident cleanup." in audit
+        assert "The tag is one of `[blocking]`, `[follow-up]` or `[minor]`" in brief
+    else:
+        assert "Tag non-critical debt `[minor]`." in audit
+        assert "[follow-up]" not in audit
+        assert "The tag is one of `[blocking]` or `[minor]`" in brief
+
+
+@pytest.mark.parametrize(
+    ("block_on", "followup_from_round"),
+    [("any-failure", None), ("any-failure", 1), ("any-failure", 2), ("user-impact", None)],
+)
+def test_break_glass_offers_follow_up_only_when_dispatcher_files_it(block_on, followup_from_round):
+    context, findings = parse_factory_context(policy("true"))
+    assert context is not None, findings
+    config = replace(context.config, block_on=block_on, followup_from_round=followup_from_round)
+    brief = render_brief(
+        review_job(), bot="codex-bot", context=replace(context, config=config), factory_root=snapshots.BOX_FACTORY_ROOT
+    )
+    start = followup_start(config.followup_from_round, config.block_on)
+    assert ("[follow-up]" in brief) == followups_active(start, 1)
 
 
 def test_evidence_only_review_has_no_incident_audit():
