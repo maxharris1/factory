@@ -227,7 +227,7 @@ commands:
   doctor           canary the pinned poteto-mode skill
   doctor-runtime   check PyYAML, markdown-it-py and the shared dispatcher database
   eval-report      weekly eval report from a local log directory
-  eval-corpus      score offline classifier predictions against a labeled corpus
+  eval-corpus      export a labeled corpus or score offline classifier predictions
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
@@ -314,6 +314,11 @@ eval-report --db PATH --baseline PATH
   beside those of the --baseline snapshot (O4's), then the --db
   snapshot's QA section, split by runner. Both must be plain SQLite
   files; gunzip -k a .db.gz snapshot first.
+
+eval-corpus export --db PATH [--since TIME] [--until TIME] --out PATH
+  Open an orch.db snapshot read-only and write sorted JSONL for tickets
+  shipped within the bounds (UTC, YYYY-MM-DDTHH:MM:SSZ). Clean tickets
+  need seven days of observation by --until or the latest transition.
 
 eval-corpus score --corpus PATH --predictions PATH [--min-recall FLOAT]
                   [--max-fp-rate FLOAT] [--json]
