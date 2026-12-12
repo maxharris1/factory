@@ -148,3 +148,17 @@ def test_heading_inside_fenced_code_does_not_end_section():
 def test_heading_inside_blockquote_or_indented_code_is_ignored():
     text = "> ## Risk & Invariants\n> quoted\n\n    ## Risk & Invariants\n    code\n"
     assert load_policy_context(Path("/nonexistent"), factory_md_text=text) == PolicyContext()
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_setext_heading_does_not_end_section(tmp_path, newline):
+    body = "Keep backups.\n\nRestore checks\n---\nRequire restore tests."
+    text = f"## Risk & Invariants\n{body}\n## Next\nIgnore\n"
+    assert load_policy_context(Path("/nonexistent"), factory_md_text=text).text == body
+    (tmp_path / "factory.md").write_bytes(text.replace("\n", newline).encode("utf-8"))
+    assert load_policy_context(tmp_path).text == body
+
+
+def test_setext_heading_does_not_start_section():
+    text = "Risk & Invariants\n---\nNot a policy.\n"
+    assert load_policy_context(Path("/nonexistent"), factory_md_text=text) == PolicyContext()

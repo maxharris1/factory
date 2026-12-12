@@ -55,10 +55,13 @@ def _risk_section(text: str) -> str:
     h2s = [
         (index, token.map)
         for index, token in enumerate(tokens)
-        if token.type == "heading_open" and token.tag == "h2" and token.level == 0 and token.map
+        if token.type == "heading_open"
+        and token.markup == "##"
+        and token.level == 0
+        and token.map
     ]
     for position, (index, heading_map) in enumerate(h2s):
-        if tokens[index].markup == "##" and RISK_TITLE.fullmatch(tokens[index + 1].content):
+        if RISK_TITLE.fullmatch(tokens[index + 1].content):
             end = h2s[position + 1][1][0] if position + 1 < len(h2s) else None
             return "\n".join(text.split("\n")[heading_map[1] : end]).strip()
     return ""
