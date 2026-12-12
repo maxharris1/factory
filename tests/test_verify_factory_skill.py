@@ -1618,3 +1618,29 @@ def test_session_drawer_journey_checks_every_seeded_qa_proof_file_row_on_qa_4() 
     assert "`recycled`" in line and "`does not match the lane's report`" in line
     assert {"lib/dashboard_static/js/qa_proof.js", "lib/dashboard_static/css/qa_proof.css"} <= set(
         parse_source_paths(doc))
+
+
+@needs_node
+def test_session_drawer_journey_names_the_qa_4_panel_frame_and_file_rows_the_seed_renders(tmp_path: Path) -> None:
+    from lib.qa_run_detail import read_qa_run_detail
+    from tests.test_dashboard_qa_proof import _proofs
+
+    lane = _lane()
+    run, now = tmp_path / "run", time.time()
+    lane.seed_held_qa(lane.seed(run, now), run, now)
+    with sqlite3.connect(run / "orch.db") as connection:
+        detail = read_qa_run_detail(connection, lane.HELD_QA_RUN, evidence_root=lane.evidence_root(run))
+    (qa_4,) = [scenario for scenario in detail["scenarios"] if scenario["id"] == "qa-4"]
+    (proof,) = _proofs(tmp_path / "panel", {**detail, "scenarios": [qa_4]})
+    frames = [url.rsplit("/", 1)[-1] for url in re.findall(r'<a class="qp-frame" href="([^"]+)"', proof)]
+    rows = re.findall(r'class="qp-file"[^>]*><span>([^<]*)</span>', proof)
+    assert frames == ["after-screenshot.png"] and "after-screenshot.png" not in rows
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    step = _journey_step(_section(doc, "Driving it with verify-factory"), "QA proof panel")
+    claim = re.search(r"its file rows `\.qp-file` are exactly (.+?)[.:;](?:\s|$)", step)
+    assert claim, step
+    assert re.findall(r"`([^`]+)`", claim.group(1)) == rows
+    assert f"`{frames[0]}` as the frame `.qp-frame`" in step and "no `.qp-file` row" in step
+    (line,) = [line for line in _section(doc, "Sub-features").splitlines()
+               if line.startswith("- `session-drawer-qa-proof` ")]
+    assert "`.qp-frame`" in line and "each other saved file as a row `.qp-file`" in line
