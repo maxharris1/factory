@@ -1,5 +1,7 @@
 import json
 import re
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import replace
 
 import pytest
@@ -12,7 +14,7 @@ from lib.poll_source import HTTPResult, LivePollSource
 from tests.test_github_actions import CHECKS, HEAD, REPO, STATUS, WORKFLOW_RUNS, adapter, pr_workflow_runs, served
 from tests.test_live_poll import FakeGh, linear_issue
 from tests.test_poll_tracked_read_cost import REPO as WIDGETS
-from tests.test_poll_tracked_read_cost import FULL_READ, SNAPSHOT_READ, GitHub, Poller, Pull
+from tests.test_poll_tracked_read_cost import FULL_READ, NO_READ, SNAPSHOT_READ, GitHub, Poller, Pull, add_comment, push
 
 
 def _commit(*nodes):
@@ -685,3 +687,161 @@ def test_closed_refs_are_read_fresh_and_never_join_the_batch():
 
     assert gadgets.calls["probe", "-"] == 0
     assert [gadgets.reads(number) for number in ("21", "22")] == [FULL_READ] * 2
+
+
+class TwoRepoGitHub(GitHub):
+    def __init__(self, *pulls):
+        super().__init__(*pulls)
+        self.graphql = Counter()
+
+    def __call__(self, argv, timeout):
+        if "graphql" in argv:
+            owner = next(arg.removeprefix("owner=") for arg in argv if arg.startswith("owner="))
+            name = next(arg.removeprefix("name=") for arg in argv if arg.startswith("name="))
+            self.graphql[f"{owner}/{name}"] += 1
+        return super().__call__(
+            [
+                arg.replace("repos/acme/gadgets/", "repos/acme/widgets/").replace("name=gadgets", "name=widgets")
+                for arg in argv
+            ],
+            timeout,
+        )
+
+
+def test_one_graphql_call_per_repo_and_no_rest_pull_check_status_or_label_reads():
+    repos = {"acme/widgets": (12, 13, 14), "acme/gadgets": (20, 21)}
+    refs = tuple(TicketRef(repo, str(n), "github") for repo, numbers in repos.items() for n in numbers)
+    github = TwoRepoGitHub(*(Pull(n, head=f"{n:040x}") for numbers in repos.values() for n in numbers))
+    source = LivePollSource(
+        OrchConfig(poll_seconds=30, projects=tuple(Project(repo, factory_ref="main") for repo in repos)),
+        gh_runner=github,
+    )
+
+    def cycle():
+        source.begin_cycle()
+        tickets = source.tracked_tickets(refs)
+        source.end_cycle()
+        return {(ticket.repo, ticket.ticket_id): ticket for ticket in tickets}
+
+    cycle()
+    for pull in github.pulls.values():
+        add_comment(pull)
+    github.calls.clear()
+    github.graphql.clear()
+    tickets = cycle()
+
+    assert github.graphql == {"acme/widgets": 1, "acme/gadgets": 1}
+    for ref in refs:
+        assert github.reads(ref.ticket_id) == SNAPSHOT_READ
+        assert [c.body for c in tickets[ref.repo, ref.ticket_id].comments] == ["first", "second"]
+
+
+def test_120_tracked_prs_take_two_graphql_calls():
+    github = GitHub(*(Pull(n, head=f"{n:040x}") for n in range(1, 121)))
+    poller = Poller(github, *github.pulls)
+    poller.cycle()
+    for pull in github.pulls.values():
+        add_comment(pull)
+
+    tickets = poller.cycle()
+
+    assert github.calls["probe", "-"] == 2
+    assert len(tickets) == 120
+    for number in github.pulls:
+        assert github.reads(number) == SNAPSHOT_READ
+        assert tickets[number].comments[-1].body == "second"
+
+
+class OddGitHub(GitHub):
+    def __init__(self, *pulls):
+        super().__init__(*pulls)
+        self.down: GhResult | None = None
+        self.tweaks: dict[str, Callable[[dict], None]] = {}
+
+    def _probe(self, call):
+        result = super()._probe(call)
+        if self.down is not None:
+            return self.down
+        if not self.tweaks:
+            return result
+        document = json.loads(result.stdout)
+        for number, tweak in self.tweaks.items():
+            tweak(document["data"]["repository"][f"p{number}"])
+        return GhResult(result.returncode, json.dumps(document), result.stderr)
+
+
+def _warm_poller():
+    github = OddGitHub(Pull(12, head="a" * 40), Pull(13, head="b" * 40))
+    poller = Poller(github, "12", "13")
+    poller.cycle()
+    poller.cycle()
+    tickets = poller.cycle()
+    assert set(tickets) == {"12", "13"}
+    assert github.reads("12") == github.reads("13") == NO_READ
+    return github, poller, tickets
+
+
+@pytest.mark.parametrize("failure", ["whole-query", "rootless", "rate-limited"])
+def test_a_failed_batch_reads_the_repo_in_full(failure):
+    github, poller, before = _warm_poller()
+    match failure:
+        case "whole-query":
+            github.probe_down = True
+        case "rootless":
+            github.errors = [{"type": "INTERNAL"}]
+        case "rate-limited":
+            github.down = GhResult(0, '{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}', "")
+
+    assert poller.cycle() == before
+    assert github.reads("12") == github.reads("13") == FULL_READ
+    assert poller.deferrals == ["GitHub probe failed for acme/widgets, read in full x1"]
+
+
+@pytest.mark.parametrize("failure", [
+    "alias-error", "null", "truncated-labels", "truncated-contexts", "wrong-head", "unknown-enum",
+])
+def test_a_pr_the_batch_cannot_map_reads_in_full_alone(failure):
+    github, poller, before = _warm_poller()
+    match failure:
+        case "alias-error":
+            github.errors = [{"type": "INTERNAL", "path": ["repository", "p12", "body"]}]
+        case "null":
+            github.unprobed.add("12")
+        case "truncated-labels":
+            github.tweaks["12"] = lambda node: node["labels"]["pageInfo"].update(hasNextPage=True)
+        case "truncated-contexts":
+            github.pulls["12"].contexts_truncated = True
+        case "wrong-head":
+            github.tweaks["12"] = lambda node: node["commits"]["nodes"][0]["commit"].update(oid="0" * 40)
+        case "unknown-enum":
+            github.tweaks["12"] = lambda node: node.update(mergeStateStatus="NEW")
+
+    for _ in range(2):
+        assert poller.cycle() == before
+        assert github.reads("12") == FULL_READ
+        assert github.reads("13") == NO_READ
+        assert poller.deferrals == []
+
+
+@pytest.mark.parametrize("failure", ["repo", "pr"])
+def test_a_snapshot_never_serves_a_later_cycle_whose_batch_fails(failure):
+    pull = Pull(12, head="a" * 40)
+    github = GitHub(pull)
+    poller = Poller(github, "12")
+    poller.cycle()
+    add_comment(pull)
+    before = poller.cycle()["12"]
+    assert github.reads("12") == SNAPSHOT_READ
+    assert before.current_head == "a" * 40
+
+    push(pull)
+    if failure == "repo":
+        github.probe_down = True
+    else:
+        github.unprobed.add("12")
+    after = poller.cycle()["12"]
+
+    assert github.calls["probe", "-"] == 1
+    assert after.current_head == "d" * 40
+    assert set(after.ci) == {"d" * 40}
+    assert github.reads("12") == FULL_READ
