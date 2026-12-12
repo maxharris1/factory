@@ -38,7 +38,7 @@ from lib.job_state import RUNNING, derive, read_placements
 from lib.machines_yml import load_machines_yml, orch_host
 from lib.orch_yml import load_orch_yml
 from lib.queue import JobRequest, SQLiteJobQueue
-from lib.remote import Called
+from lib.remote import SSH_UNREACHABLE, Called
 from lib.stacks import stack_name
 from lib.waiter import (
     CleanupStreak,
@@ -969,9 +969,12 @@ def test_the_sweep_never_puts_a_listed_id_that_is_not_hex_into_a_script() -> Non
     assert scripts[1].endswith("docker rm -f -v 0123456789ab >/dev/null\n")
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_the_sweep_reaches_a_remote_device_over_the_bots_own_login(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+@pytest.mark.parametrize(
+    "configured, live", [(True, True), (False, True), (True, False)],
+    ids=["enabled", "disabled-in-config", "disabled-live"],
+)
+def test_remote_sweep_uses_the_bots_login_and_skips_disabled_devices_after_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: bool, live: bool
 ) -> None:
     from tests.test_remote_start import Ssh
     from tests.test_waiter_remote import remote_machines
@@ -983,20 +986,60 @@ def test_the_sweep_reaches_a_remote_device_over_the_bots_own_login(
     monkeypatch.setenv("PATH", f"{ssh.bin}{os.pathsep}{Docker(tmp_path / 'box').path('/usr/bin:/bin')}")
     monkeypatch.setenv("FAKE_SSH_HOME", str(docker.login_home()))
     db, queue = make_queue(tmp_path)
-    config, findings = load_machines_yml(remote_machines(tmp_path, pc=enabled))
+    config, findings = load_machines_yml(remote_machines(tmp_path))
     assert config is not None, findings
     done, running = enqueue(queue, "done"), enqueue(queue, "running")
     set_state(db, done, "done")
-    set_state(db, running, "running")
+    claimed, placement = DevicePool(queue, config).claim("claude")
+    assert (claimed.id, placement.device) == (running, "pc")
+    config, findings = load_machines_yml(remote_machines(tmp_path, pc=configured))
+    assert config is not None, findings
+    machines = remote_machines(tmp_path, pc=live)
+    poller_adopts(queue, machines)
+    pool = DevicePool(queue, config, machines_path=machines)
     docker.start_for(done)
     docker.start_for(running)
     log: list[str] = []
-    waiter, now = sweeping_waiter(tmp_path, queue, db, log, pool=DevicePool(queue, config))
+    waiter, now = sweeping_waiter(tmp_path, queue, db, log, pool=pool)
     now[0] = waiter_module.CONTAINER_SWEEP_SECONDS
     waiter._reap()
     assert docker.labelled() == [running]
     assert any(f"on pc of finished job {done}" in line for line in log), log
     assert {(call["alias"], call["user"]) for call in ssh.calls()} == {("fakepc-claude-bot", "claude-bot")}
+
+    before = len(ssh.calls())
+    assert pool.release(running, owner="claude")
+    now[0] += waiter_module.CONTAINER_SWEEP_SECONDS
+    waiter._reap()
+    assert len(ssh.calls()) - before == (4 if configured and live else 0)
+
+
+@pytest.mark.parametrize("code, attempts", [(SSH_UNREACHABLE, 1), (124, 1), (1, 4)])
+def test_remote_sweep_stops_only_for_an_unreachable_host_and_retries_next_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, attempts: int
+) -> None:
+    from tests.test_waiter_remote import remote_machines
+
+    monkeypatch.setenv("PATH", Docker(tmp_path).path("/usr/bin:/bin"))
+    db, queue = make_queue(tmp_path)
+    config, findings = load_machines_yml(remote_machines(tmp_path))
+    assert config is not None, findings
+    log: list[str] = []
+    waiter, now = sweeping_waiter(tmp_path, queue, db, log, pool=DevicePool(queue, config))
+    calls = []
+
+    def call(argv, *, timeout):
+        calls.append(argv)
+        return Called(code if len(calls) == 1 else 0, "", "failed")
+
+    monkeypatch.setattr(waiter.transport, "call", call)
+    now[0] += waiter_module.CONTAINER_SWEEP_SECONDS
+    waiter._reap()
+    assert len(calls) == attempts
+    assert any("could not list factory.job containers on pc" in line for line in log)
+    now[0] += waiter_module.CONTAINER_SWEEP_SECONDS
+    waiter._reap()
+    assert len(calls) == attempts + 4
 
 
 STACK_REPO = "aut0-code/aut0"

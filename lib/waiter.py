@@ -190,7 +190,7 @@ from lib.queue import (
     job_from_row,
     require_proof,
 )
-from lib.remote import ByteTransport, CaptureTransport, SshTransport
+from lib.remote import SSH_UNREACHABLE, ByteTransport, Called, CaptureTransport, SshTransport
 from lib.scratch import remove as remove_scratch
 from lib.self_deploy import git_env, own_repo
 from lib import skill_preflight
@@ -655,6 +655,18 @@ def read_status(path: Path) -> int | None:
         return int(text)
     except ValueError:
         return 255
+
+
+@dataclass
+class _SweepRunner:
+    run: containers.Runner
+    unreachable: bool = False
+
+    def __call__(self, script: str) -> Called:
+        result = self.run(script)
+        if result.code in (SSH_UNREACHABLE, 124):
+            self.unreachable = True
+        return result
 
 
 class Waiter:
@@ -1403,17 +1415,27 @@ class Waiter:
         self._remove_scratch_once_workers_exit()
         self._sweep_containers()
 
+    def _remote_sweep_devices(self, note: Log) -> list[Device]:
+        devices = [device for device in self.pool.config.devices if not device.local]
+        if not devices:
+            return []
+        try:
+            eligible = {device.name for device in devices if device.enabled}
+            if eligible and self.pool.machines_path is not None:
+                live = retry_locked(self.pool.placement_config)
+                eligible.intersection_update(device.name for device in live.devices if device.enabled)
+            if len(eligible) < len(devices):
+                eligible.update(retry_locked(self.pool.used))
+        except (QueueError, sqlite3.Error, OSError) as exc:
+            note(f"remote sweep skipped, cannot read device pool ({_one_line(exc)})")
+            return []
+        return [device for device in devices if device.name in eligible]
+
     def _sweep_containers(self) -> None:
         now = self.clock()
         if now - self._containers_swept_at < CONTAINER_SWEEP_SECONDS:
             return
         self._containers_swept_at = now
-        runners = [(orch_host(self.pool.config), containers.local_runner(), [str(work_root(None))], None)]
-        for device in self.pool.config.devices:
-            target = remote_target(device, self.recipient, "containers")
-            if target is not None:
-                roots = [root for harness in device.harnesses if (root := device.workdir_for(harness))]
-                runners.append((device.name, containers.remote_runner(self.transport, target), roots, target))
         lines: set[str] = set()
 
         def note(line: str) -> None:
@@ -1421,11 +1443,20 @@ class Waiter:
                 self.log(line)
             lines.add(line)
 
+        runners = [(orch_host(self.pool.config), containers.local_runner(), [str(work_root(None))], None)]
+        for device in self._remote_sweep_devices(note):
+            target = remote_target(device, self.recipient, "containers")
+            if target is not None:
+                roots = [root for harness in device.harnesses if (root := device.workdir_for(harness))]
+                runners.append((device.name, containers.remote_runner(self.transport, target), roots, target))
         ledger = functools.cache(lambda: self._stack_ledger(note))
         held_tags = functools.cache(lambda: self._held_tags(note))
-        for name, runner, roots, target in runners:
+        for name, run, roots, target in runners:
+            runner = _SweepRunner(run)
             for line in containers.sweep(runner, self._job_state_name, name):
                 note(line)
+            if target is not None and runner.unreachable:
+                continue
             for line in stacks.sweep(runner, ledger, name, roots):
                 note(line)
             if target is not None:
