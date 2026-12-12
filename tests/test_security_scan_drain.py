@@ -882,3 +882,54 @@ def test_cli_predictions_write_protected_destination_exits_1(db: sqlite3.Connect
     assert out.read_text() == "previous\n"
     assert out.stat().st_mode & 0o7777 == 0o444
     assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores read permission bits")
+def test_cli_predictions_unreadable_destination_fails_before_writing(db: sqlite3.Connection, tmp_path: Path, capsys) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    out = tmp_path / "predictions.jsonl"
+    out.write_text("previous\n")
+    out.chmod(0o200)
+    try:
+        assert cli.main(argv) == 1
+    finally:
+        out.chmod(0o600)
+    assert capsys.readouterr().err.startswith("orch security-scan predictions:")
+    assert out.read_text() == "previous\n"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_FSIZE and SIGXFSZ are POSIX")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores read permission bits")
+def test_cli_predictions_failed_refresh_of_unreadable_destination_keeps_previous(
+    db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    db.execute(
+        "INSERT INTO security_scans (repo, ticket_id, head, status, input_json, surfaces_json, created_at, "
+        "updated_at) VALUES ('Org/repo', '1', 'abc', 'clean', '{}', '[]', 1, 1)"
+    )
+    db.commit()
+    db.execute("PRAGMA journal_mode=DELETE")
+    out = tmp_path / "predictions.jsonl"
+    argv = ["security-scan", "predictions", "--db", str(tmp_path / "orch.db"), "--out", str(out)]
+    assert cli.main(argv) == 0
+    good = out.read_bytes()
+    db.execute("UPDATE security_scans SET status = 'findings'")
+    db.commit()
+    out.chmod(0o200)
+
+    def tiny_file_limit() -> None:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (16, resource.RLIM_INFINITY))
+
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", "import sys; from lib import cli; sys.exit(cli.main(sys.argv[1:]))", *argv],
+            cwd=ROOT, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, preexec_fn=tiny_file_limit,
+            capture_output=True, text=True, timeout=60,
+        )
+    finally:
+        out.chmod(0o600)
+
+    assert result.returncode == 1
+    assert result.stderr.startswith("orch security-scan predictions:")
+    assert out.read_bytes() == good

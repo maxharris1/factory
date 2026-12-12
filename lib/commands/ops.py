@@ -534,11 +534,23 @@ def _reserve(fd: int, size: int) -> None:
     os.ftruncate(fd, size)
 
 
+def _read_same_file(path: Path, expected: os.stat_result) -> bytes:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if not os.path.samestat(os.fstat(fd), expected):
+            raise OSError(errno.ESTALE, "--out changed while it was opened", str(path))
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    finally:
+        os.close(fd)
+
+
 def _write_predictions(out: Path, db: Path, records: list[dict]) -> None:
     """Rewrite --out in place so it keeps its inode, mode, owner, ACL and xattrs.
 
-    The new size is reserved before any byte changes, so a full disk or a file size limit fails with the
-    previous file intact. A later write error puts the previous bytes back; a new file is removed.
+    The previous bytes are read first, so an unreadable destination fails before any byte changes. The new
+    size is reserved before writing, so a full disk fails with the previous file intact. A later write
+    error puts the previous bytes back; a new file is removed.
     """
     if out.exists() and out.samefile(db):
         raise ValueError("--out must differ from --db")
@@ -554,10 +566,7 @@ def _write_predictions(out: Path, db: Path, records: list[dict]) -> None:
         if not stat.S_ISREG(current.st_mode):
             _write_all(fd, data)
             return
-        previous = None
-        if not created:
-            with contextlib.suppress(OSError):
-                previous = out.read_bytes()
+        previous = b"" if created else _read_same_file(out, current)
         started = False
         try:
             if len(data) > current.st_size:
@@ -571,7 +580,7 @@ def _write_predictions(out: Path, db: Path, records: list[dict]) -> None:
                     out.unlink()
                 elif not started:
                     os.ftruncate(fd, current.st_size)
-                elif previous is not None:
+                else:
                     os.lseek(fd, 0, os.SEEK_SET)
                     _write_all(fd, previous)
                     os.ftruncate(fd, len(previous))
