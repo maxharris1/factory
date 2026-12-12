@@ -30,7 +30,7 @@ import yaml
 
 from lib.config_overlay import apply_overlay
 from lib.dashboard_config import DashboardConfig, parse_dashboard
-from lib.factory_md import QA_RUNNERS, HoldConfig, QaConfig
+from lib.factory_md import QA_RUNNERS, HoldConfig, QaConfig, _typed
 from lib.job_state import (
     DEFAULT_DRIVER_WAKE_MINUTES,
     DEFAULT_RELEASE_CLAIMED_MINUTES,
@@ -79,10 +79,7 @@ _PUBLIC_URL = re.compile(
     r"(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~-]+)+$"
 )
 _BIND = re.compile(r"^(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<v4>[0-9.]+)):(?P<port>[0-9]{1,5})$")
-_TOP_KEYS = {
-    "poll_seconds",
-    "job_timeout",
-    "projects",
+TRUST_KEYS = (
     "linear",
     "grok",
     "driver",
@@ -91,18 +88,17 @@ _TOP_KEYS = {
     "trusted_linear_users",
     "dashboard",
     "linear_webhook",
-    "job_states",
     "refused_harnesses",
     "approver_logins",
     "approver_linear_users",
     "approver_gh_config_dir",
     "github_app",
     "poller_reads_app",
-    "qa",
     "wait_brief",
     "security_scan",
     "change_classifier",
-}
+)
+_TOP_KEYS = {*TRUST_KEYS, "poll_seconds", "job_timeout", "projects", "job_states", "qa"}
 _QA_KEYS = {"max_cloud_lanes", "shares_usage_with"}
 DEFAULT_MAX_CLOUD_LANES = 10
 _GITHUB_APP_KEYS = {"enabled", "apps", "default_app"}
@@ -118,22 +114,17 @@ _JOB_STATES_KEYS = {
 _LINEAR_WEBHOOK_KEYS = {
     "bind", "path", "secret_file", "reconcile_seconds", "public_url", "tunnel_alert_minutes",
 }
+_PROJECT_TRUST_KEYS = (
+    "repo", "factory_ref", "linear_project_id", "linear_project_ids", "grok_bot",
+    "ready_starts_review", "driver_inbox", "grok_webhook", "qa_storage", "devices",
+)
 _PROJECT_KEYS = {
-    "repo",
+    *_PROJECT_TRUST_KEYS,
     "job_timeout",
-    "factory_ref",
-    "linear_project_id",
-    "linear_project_ids",
-    "grok_bot",
     "linear_ready_for_review",
     "linear_handoff_states",
     "linear_rework_states",
-    "ready_starts_review",
     "intake",
-    "driver_inbox",
-    "grok_webhook",
-    "qa_storage",
-    "devices",
 }
 _QA_STORAGE_KEYS = {
     "bucket", "region", "endpoint", "access_key_env", "secret_key_env", "evidence_root",
@@ -143,18 +134,21 @@ _QA_STORAGE_REQUIRED = ("bucket", "region", "access_key_env", "secret_key_env", 
 _LINKABLE_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 _BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _REGION = re.compile(r"^[a-z0-9-]{1,32}$")
-_INTAKE_KEYS = {
+_INTAKE_TRUST_KEYS = (
     "label",
     "natural_label",
     "linear_state",
     "natural_linear_state",
     "trusted",
+    "linear_assignees",
+    "base_branches",
+)
+_INTAKE_KEYS = {
+    *_INTAKE_TRUST_KEYS,
     "priority_labels",
     "priority_from_linear",
     "critical_path_order",
     "capacity_share",
-    "linear_assignees",
-    "base_branches",
 }
 DEFAULT_INTAKE_LABEL = "factory:ready"
 DEFAULT_NATURAL_INTAKE_LABEL = "factory:idea"
@@ -628,6 +622,58 @@ def resolve_job_timeout(config: OrchConfig, repo: str) -> int:
     if config.job_timeout is not None:
         return config.job_timeout
     return DEFAULT_JOB_TIMEOUT_MINUTES
+
+
+def trust_values(raw_yaml_text: str) -> dict[str, object] | None:
+    """Return type-sensitive hold inputs, or None for unreadable YAML."""
+    try:
+        data = load_yaml(raw_yaml_text)
+        return _trust_sections(data) if isinstance(data, dict) else None
+    except (yaml.YAMLError, RecursionError):
+        return None
+
+
+def _known_mapping(value: object, keys: set[str]) -> bool:
+    return isinstance(value, dict) and value.keys() <= keys
+
+
+def _trust_sections(data: dict) -> dict[str, object]:
+    projects = data.get("projects", [])
+    qa = data.get("qa", {})
+    if (
+        data.keys() - _TOP_KEYS
+        or not _known_mapping(qa, _QA_KEYS)
+        or not _known_mapping(qa.get("shares_usage_with", {}), set(QA_RUNNERS))
+        or not _known_mapping(data.get("job_states", {}), _JOB_STATES_KEYS)
+        or not isinstance(projects, list)
+    ):
+        return {"unknown_schema": _typed(data)}
+    values = {key: _typed(data[key]) for key in TRUST_KEYS if key in data}
+    entries = []
+    for project in projects:
+        if not _known_mapping(project, _PROJECT_KEYS):
+            return {"unknown_schema": _typed(data)}
+        intake = project.get("intake", {})
+        storage = project.get("qa_storage", {})
+        if not _known_mapping(intake, _INTAKE_KEYS) or not _known_mapping(storage, _QA_STORAGE_KEYS):
+            return {"unknown_schema": _typed(data)}
+        entry = {key: _typed(project[key]) for key in _PROJECT_TRUST_KEYS if key in project}
+        if "intake" in project:
+            entry["intake"] = {key: _typed(intake[key]) for key in _INTAKE_TRUST_KEYS if key in intake}
+        entries.append(entry)
+    values["projects"] = entries
+    return values
+
+
+def trust_changed(base_text: str | None, head_text: str | None) -> bool | None:
+    if base_text is None or head_text is None:
+        present = head_text if base_text is None else base_text
+        return True if present is not None and trust_values(present) is not None else None
+    base = trust_values(base_text)
+    head = trust_values(head_text)
+    if base is None or head is None:
+        return None
+    return "unknown_schema" in base or "unknown_schema" in head or base != head
 
 
 def load_orch_yml(

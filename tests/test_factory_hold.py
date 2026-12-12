@@ -172,6 +172,7 @@ def test_the_factory_repo_applies_its_hold_on_ship_handoff(tmp_path: Path) -> No
         approver_allowed=True,
         covers=lambda _head: False,
         factory_md_trust_changed=False,
+        orch_yml_trust_changed=True,
     )
     assert would_block.blocks is True
 
@@ -206,6 +207,7 @@ def root_decision(files, trust):
         approver_allowed=True,
         covers=lambda _head: False,
         factory_md_trust_changed=trust,
+        orch_yml_trust_changed=True,
     )
 
 

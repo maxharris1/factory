@@ -52,6 +52,7 @@ class PR:
     closed: bool = False
     labels: tuple[str, ...] = ()
     changed_files: tuple[str, ...] = ()
+    orch_yml_trust_changed: bool | None = None
     label_events: tuple[LabelEvent, ...] = ()
 
     def push(self, head: str, *, ci: str = "success", state: str = "clean") -> None:
@@ -182,6 +183,7 @@ class Board:
             hold = {
                 "labels": pr.labels,
                 "changed_files": pr.changed_files,
+                "orch_yml_trust_changed": pr.orch_yml_trust_changed,
                 "label_events": pr.label_events,
             }
         return TrackedTicket(

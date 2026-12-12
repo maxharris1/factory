@@ -31,6 +31,7 @@ def held_by_paths(*comments, approver_allowed: bool = True):
         approver_allowed=approver_allowed,
         covers=lambda head: head == HEAD,
         factory_md_trust_changed=False,
+        orch_yml_trust_changed=True,
     )
 
 
