@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from tests.test_dashboard_ticket_view import HASH, _with_ids
 SIGN_IN = "Read-only view. Sign in with GitHub to watch the live transcript."
 NO_SESSION = "Read-only view. The live transcript needs a signed-in session."
 NO_STREAM = "No live transcript recorded for this run"
+SHOW_ALL = "show all actions"
 
 HARNESS = _patched(STORY_HARNESS, [
     ("const steps = [];", "const steps = [];\n" + EVENT_SOURCE),
@@ -28,16 +30,24 @@ HARNESS = _patched(STORY_HARNESS, [
      "      const slot = id => find(view, n => n.attrs.id === id);\n"
      "      const walk = (n, pred) => n.children.flatMap(c => (pred(c) ? [c] : []).concat(walk(c, pred)));\n"
      "      const thread = slot('run-thread'), drop = find(thread, n => n.className === 'rv-drop');\n"
+     "      const leaves = n => n.children.length ? [n._text].concat(...n.children.map(leaves)).filter(Boolean) : [n._text];\n"
      "      const rows = walk(thread, n => n.tagName === 'li').map(n => ({seq: n.attrs['data-seq'], cls: n.className,\n"
-     "        text: n.children.length ? n.children.map(c => c.textContent) : n.textContent}));\n"
+     "        text: leaves(n)}));\n"
+     "      const pill = find(view, n => n.className === 'rv-pill'), all = find(thread, n => n.className === 'rv-all');\n"
+     "      const running = find(thread, n => n.className === 'rv-running');\n"
      "      const rail = walk(slot('run-rail'), n => n.tagName === 'summary').map(n => n.textContent);\n"
      "      const notice = find(thread, n => n.className === 'rv-notice');\n"
      "      steps.push({run: {badge: slot('run-head').textContent, rows, rail, notice: notice ? notice.textContent : null,\n"
      "        drop: drop && !drop.hidden ? drop.textContent : null,\n"
-     "        sources: sources.map(s => [s.url, s.readyState])}});\n"
+     "        sources: sources.map(s => [s.url, s.readyState])},\n"
+     "        follow: {top: thread.scrollTop, pill: pill.hidden ? null : pill.textContent, all: all ? all.textContent : null,\n"
+     "        running: running && !running.hidden ? leaves(running) : null}});\n"
      "    } else if (kind === 'frame') {\n"
      "      const src = source(-1); src.readyState = 1;\n"
      "      src.emit('message', {data: JSON.stringify(arg), lastEventId: String(arg.seq)});\n"
+     "    } else if (kind === 'scroll') {\n"
+     "      const thread = find(ids.storyview, n => n.attrs.id === 'run-thread');\n"
+     "      Object.assign(thread, arg); fire(thread, 'scroll');\n"
      "    } else if (kind === 'reopen') {\n"
      "      const src = source(-1); src.readyState = 1; src.emit('open', {});\n"
      "    } else if (kind === 'end') {\n"
@@ -109,28 +119,29 @@ def _finished_job(snapshot: dict, has_stream: bool) -> str:
 
 
 @needs_node
-@pytest.mark.parametrize(("has_stream", "text"), [(False, NO_STREAM), (True, "")])
+@pytest.mark.parametrize(("has_stream", "text"), [(False, NO_STREAM), (True, SHOW_ALL)])
 def test_a_finished_job_shows_the_no_stream_line_unless_it_recorded_one(
     tmp_path: Path, has_stream: bool, text: str,
 ) -> None:
     snapshot = _live_snapshot(tmp_path, LIVE_ROW)
     job = _finished_job(snapshot, has_stream)
     (thread,), out = _threads(tmp_path, snapshot, SIGNED_IN, HASH + "&job=" + job)
-    assert thread == {"text": text, "button": None, "sources": int(has_stream)}
+    assert thread == {"text": text, "button": SHOW_ALL if has_stream else None, "sources": int(has_stream)}
     if not has_stream:
         _no_stream_request(out)
 
 
 @needs_node
 @pytest.mark.parametrize(("api", "text"), [
-    (SIGNED_IN, ""),
+    (SIGNED_IN, SHOW_ALL),
     (_session(signed_in=True, login="max", csrf="x", replay=False), NO_STREAM),
 ])
 def test_a_server_without_replay_shows_the_no_stream_line(tmp_path: Path, api: dict, text: str) -> None:
     snapshot = _streamed(_live_snapshot(tmp_path, LIVE_ROW), True)
     (thread,), out = _threads(tmp_path, snapshot, api)
-    assert thread == {"text": text, "button": None, "sources": int(not text)}
-    if text:
+    streams = text == SHOW_ALL
+    assert thread == {"text": text, "button": SHOW_ALL if streams else None, "sources": int(streams)}
+    if not streams:
         _no_stream_request(out)
 
 
@@ -147,9 +158,10 @@ BURST = [
      "output_preview": "1 failed"},
 ]
 AFTER_GAP = {"seq": 8, "ts": 120.0, "kind": "assistant", "text": "The test fails as expected."}
-SAID = {"seq": "1", "cls": "rv-say", "text": "Reading the drawer code."}
-FOLDED = {"seq": "2", "cls": "rv-burst", "text": ["2 actions", "Read 1 \u00b7 command 1", "1 error", "12s"]}
-GAP = {"seq": "6", "cls": "rv-gap", "text": "earlier events rotated"}
+SAID = {"seq": "1", "cls": "rv-say", "text": ["Reading the drawer code."]}
+FAILED = ["command \u00b7 pytest \u00b7 error \u00b7 9.0s", "1 failed"]
+FOLDED = {"seq": "2", "cls": "rv-burst", "text": ["2 actions", "Read 1 \u00b7 command 1", "1 error", "12s", "show", *FAILED]}
+GAP = {"seq": "6", "cls": "rv-gap", "text": ["earlier events rotated"]}
 SEEDED = ["Plan \u00b7 2 of 6 done", "Sub-agents \u00b7 1 spawned \u00b7 1 running"]
 
 
@@ -177,7 +189,7 @@ def test_a_live_stream_shows_agent_text_gaps_and_folded_bursts_then_turns_to_rep
     assert seeded == {"badge": "LIVE", "rows": [], "rail": SEEDED, "notice": None, "drop": None,
                       "sources": [[STREAM, 0]]}, "plan and sub-agents come from status.json before any record"
     assert live["badge"] == "LIVE" and live["sources"] == [[STREAM, 1]]
-    assert live["rows"] == [SAID, FOLDED, GAP, {"seq": "8", "cls": "rv-say", "text": AFTER_GAP["text"]}]
+    assert live["rows"] == [SAID, FOLDED, GAP, {"seq": "8", "cls": "rv-say", "text": [AFTER_GAP["text"]]}]
     assert ended["badge"] == "REPLAY" and ended["rows"] == live["rows"]
     assert ended["sources"] == [[STREAM, 2]], "end closes the one stream"
 
@@ -194,7 +206,7 @@ def test_a_dropped_stream_keeps_its_rows_and_resumes_without_repeating_them(tmp_
     dropped, resumed = _runs(tmp_path, [*_frames(SAY, *BURST[:2]), ["error", 0], RUN,
                                         ["reopen", None], *_frames(*BURST), RUN])
     assert dropped["drop"] == "Stream dropped. Reconnecting from event 3\u2026"
-    assert dropped["badge"] == "LIVE" and dropped["rows"] == [SAID, {**FOLDED, "text": ["1 action", "Read 1", "2.0s"]}]
+    assert dropped["badge"] == "LIVE" and dropped["rows"] == [SAID, {**FOLDED, "text": ["1 action", "Read 1", "2.0s", "show"]}]
     assert resumed["drop"] is None and resumed["rows"] == [SAID, FOLDED]
     assert resumed["sources"] == [[STREAM, 1]], "the browser reconnected the same EventSource"
 
@@ -236,3 +248,80 @@ def test_a_stream_that_closes_after_a_drop_hides_the_reconnect_notice(tmp_path: 
     (closed,) = _runs(tmp_path, [["frame", SAY], ["error", 0], ["error", 2], ["poll", {}], RUN])
     assert closed["drop"] is None, "a closed stream is not reconnecting"
     assert closed["badge"] == "REPLAY" and closed["rows"] == [SAID] and closed["sources"] == [[STREAM, 2]]
+
+
+T = 1800000000.0
+ROWS = [
+    {"seq": 1, "ts": T - 60, "kind": "assistant", "text": "Reading the drawer code."},
+    {"seq": 2, "ts": T - 59, "kind": "plan", "plan": [{"text": "Read the drawer", "status": "in_progress"},
+                                                     {"text": "Write the tests", "status": "pending"}]},
+    {"seq": 3, "ts": T - 58, "kind": "thinking", "text": "Check the callers first.", "duration_ms": 9000},
+    {"seq": 4, "ts": T - 57, "kind": "tool_start", "call_id": "r", "title": "Read", "detail": "run_view.js",
+     "status": "running", "input": {"file_path": "/secret/arguments"}},
+    {"seq": 5, "ts": T - 55, "kind": "tool_end", "call_id": "r", "title": "Read", "status": "ok", "output_preview": "x"},
+    {"seq": 6, "ts": T - 54, "kind": "tool_start", "call_id": "c", "title": "command", "detail": "pytest",
+     "status": "running"},
+    {"seq": 7, "ts": T - 45, "kind": "tool_end", "call_id": "c", "title": "command", "status": "error",
+     "output_preview": "1 failed"},
+    {"seq": 8, "ts": T - 44, "kind": "subagent",
+     "subagents": [{"kind": "Explore", "description": "find callers", "status": "running"}]},
+    {"seq": 9, "ts": T - 40, "kind": "steer", "actor": "qa-approver", "op": "nudge", "text": "Run the tests again.",
+     "status": "applied", "pinned_to_pr": True},
+    {"seq": 10, "ts": T - 5, "kind": "plan", "plan": [{"text": "Read the drawer", "status": "done"},
+                                                      {"text": "Write the tests", "status": "in_progress"}]},
+    {"seq": 11, "ts": T - 3, "kind": "tool_start", "call_id": "e", "title": "Edit", "detail": "run_view.js",
+     "status": "running"},
+    {"seq": 12, "ts": T - 2, "kind": "subagent",
+     "subagents": [{"kind": "Explore", "description": "find callers", "status": "finished"}]},
+]
+
+
+def _clock(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+
+
+def _view(tmp_path: Path, actions: list) -> list[dict]:
+    _, out = _threads(tmp_path, _job_snapshot(tmp_path), SIGNED_IN, actions=actions)
+    return [{**step["run"], **step["follow"]} for step in out["steps"] if "run" in step]
+
+
+@needs_node
+def test_thread_rows_render_thinking_bursts_failures_sub_agents_steers_chapters_and_the_running_row(
+    tmp_path: Path,
+) -> None:
+    folded, thought, shown, refolded = _view(tmp_path, [
+        *_frames(*ROWS), RUN, ["click", {"cls": "rv-fold"}], RUN, ["click", {"cls": "rv-all"}], RUN,
+        ["click", {"cls": "rv-all"}], RUN])
+    burst = ["2 actions", "Read 1 · command 1", "1 error", "12s"]
+    assert folded["rows"] == [
+        SAID,
+        {"seq": "2", "cls": "rv-chapter", "text": ["Read the drawer", "54s"]},
+        {"seq": "3", "cls": "rv-thinking", "text": ["thought for 9s", "show"]},
+        {"seq": "4", "cls": "rv-burst", "text": [*burst, "show", *FAILED]},
+        {"cls": "rv-agent", "text": ["sub-agent", "Explore: find callers", "finished"]},
+        {"seq": "9", "cls": "rv-steer", "text": ["qa-approver", "delivered", "pinned to PR", "Run the tests again."]},
+        {"seq": "10", "cls": "rv-chapter", "text": ["Write the tests"]},
+        {"seq": "11", "cls": "rv-burst", "text": ["1 action", "Edit 1", "show"]},
+    ]
+    assert folded["running"] == ["Edit · running", "run_view.js · 6.0s", "following live"]
+    assert folded["all"] == "show all actions"
+    assert thought["rows"][2]["text"] == ["thought for 9s", "hide", "Check the callers first."]
+    assert shown["all"] == "fold all actions"
+    assert shown["rows"][3]["text"] == [*burst, "hide", _clock(T - 57), "Read", "run_view.js", "ok", "2.0s",
+                                        _clock(T - 54), "command", "pytest", "error", "9.0s", *FAILED]
+    assert shown["rows"][7]["text"] == ["1 action", "Edit 1", "hide", _clock(T - 3), "Edit", "run_view.js", "running"]
+    assert "/secret/arguments" not in str(shown["rows"]), "a tool line never shows its arguments"
+    assert refolded["rows"] == thought["rows"] and refolded["all"] == "show all actions"
+
+
+@needs_node
+def test_the_thread_follows_live_until_scrolled_up_then_offers_a_jump_to_live_pill(tmp_path: Path) -> None:
+    said = [{"seq": n, "ts": T, "kind": "assistant", "text": f"frame {n}"} for n in range(1, 5)]
+    bottom, held, jumped, ended = _view(tmp_path, [
+        ["frame", said[0]], ["scroll", {"scrollHeight": 900, "clientHeight": 300, "scrollTop": 600}],
+        ["frame", said[1]], RUN, ["scroll", {"scrollTop": 0}], ["frame", said[2]], ["frame", said[3]], RUN,
+        ["click", {"cls": "rv-pill"}], RUN, ["end", None], RUN])
+    assert bottom["top"] == 900 and bottom["pill"] is None, "at the end, a new record keeps the thread at the end"
+    assert held["top"] == 0 and held["pill"] == "2 new · jump to live", "scrolled up, the view does not move"
+    assert jumped["top"] == 900 and jumped["pill"] is None
+    assert ended["badge"] == "REPLAY" and ended["running"] is None
