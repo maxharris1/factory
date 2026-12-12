@@ -19,7 +19,7 @@ LANE = {**GRADED["lanes"][0], "lane": ["a" * 16, "b" * 16], "runner": "local-doc
 JOB = "/api/jobs/" + "".join(LANE["lane"])
 STREAM = JOB + "/stream"
 FRAMES = JOB + "/browser/frames/"
-REPLAY = {**GRADED, "lanes": [LANE]}
+REPLAY = {**GRADED, "round": 1, "lanes": [LANE, GRADED["lanes"][1]]}
 LANE_HARNESS = _patched(HARNESS, [
     ("const steps = [];", "const steps = [], images = [];"),
     ("  setAttribute(k, v) {", "  set src(v) { this.setAttribute('src', v); }\n"
@@ -59,6 +59,29 @@ def _lane(tmp_path: Path, actions: list, session: dict = QA_SESSION, detail: dic
 def _frame(seq: int, action: str, key: bool = True, detail: str = "") -> list:
     return ["message", {"kind": "browser", "seq": seq, "ts": 1800000000 + seq, "frame_id": f"{seq:06d}",
                         "url": f"https://example.org/{seq}", "action": action, "key_moment": key, "detail": detail}]
+
+
+@needs_node
+def test_replay_lane_shows_frame_scrubber_plan_and_words_and_walks_back(tmp_path: Path) -> None:
+    actions = [["message", {"kind": "assistant", "seq": 1, "text": "Running the QA scenarios."}]]
+    for n in range(1, 5):
+        actions += [["message", {"kind": "scenario", "seq": 10 * n, "id": f"qa-{n}", "phase": "start"}],
+                    _frame(10 * n + 1, "navigate"),
+                    ["message", {"kind": "scenario", "seq": 10 * n + 2, "id": f"qa-{n}", "phase": "end"}]]
+    actions += [LOOK, ["click", {"button": "◀ key"}], LOOK, ["click", {"button": "qa-2"}], LOOK,
+                ["hashchange", RUN], ["settle", None], LOOK]
+    shown, back, jumped, left = _lane(tmp_path, actions)
+    assert shown["hash"] == RUN + "&lane=1"
+    assert FRAMES + "000041.jpg" in shown["stage"] and shown["range"] == ["3", "3", False]
+    assert shown["ticks"] == ["qa-1", "navigate", "qa-2", "navigate", "qa-3", "navigate", "qa-4", "navigate"]
+    assert "Plan" in shown["view"] and all(f"qa-{n}" in shown["view"] for n in range(1, 5))
+    assert "In its own words" in shown["view"] and "Running the QA scenarios." in shown["view"]
+    assert "qa 1 verdicts" in shown["view"] and "lane 2 · before it · reported" in shown["view"]
+    assert RUN in shown["pages"] and RUN + "&lane=2" in shown["pages"]
+    assert FRAMES + "000031.jpg" in back["stage"] and back["range"][0] == "2" and "Scrubbing" in back["view"]
+    assert FRAMES + "000021.jpg" in jumped["stage"] and jumped["range"][0] == "1" and "Scrubbing" in jumped["view"]
+    assert left["hash"] == RUN and left["sources"] == [[STREAM, 2]]
+    assert "2 of 4 verified" in left["view"] and "Plan" not in left["view"]
 
 
 @needs_node
