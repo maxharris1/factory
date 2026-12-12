@@ -1,10 +1,26 @@
+"""Risk and decision classification of a PR's change (#4599).
+
+`build_messages` redacts every input field before capping it. `classify` builds
+them and `classify_messages` sends them to a chat completions endpoint with a
+whole-request deadline. It returns `Classified` for a validated result,
+`Rejected` for invalid model output or `Failed` for configuration, transport or
+envelope errors. `parse_classification` accepts one JSON object whose keys are
+exactly the fields of `Classification`.
+
+`ensure_table` creates the `change_classifications` ledger. `enqueue` records one
+pending classification per repository, ticket and head in the caller's
+transaction, storing only the redacted, capped messages and whether the reply
+must carry a scope check.
+"""
+
 from __future__ import annotations
 
 import functools
 import json
 import math
+import sqlite3
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from typing import Literal, TypeVar, cast, get_args
 from urllib.error import URLError
@@ -42,6 +58,9 @@ INPUT_OK_COMMENT_CAP = 2000
 INPUT_FOLLOWUP_DIFF_CAP = 20_000
 USER_MESSAGE_CAP = 59_999
 MAX_COMPLETION_TOKENS = 1000
+LedgerStatus = Literal["pending", "ready", "rejected", "failed"]
+LEDGER_STATUSES: frozenset[LedgerStatus] = frozenset(get_args(LedgerStatus))
+CHANGE_CLASSIFICATIONS_TABLE = "change_classifications"
 
 
 @dataclass(frozen=True)
@@ -268,17 +287,35 @@ def parse_classification(raw_text: str, *, scope_check: bool = False) -> Classif
 def classify(
     config: ClassifierConfig, inp: ClassifierInput, transport: Transport | None = None
 ) -> Classified | Rejected | Failed:
-    key = config.api_key.strip()
-    if not config.endpoint.strip() or not key:
+    return _config_failure(config) or classify_messages(
+        config, build_messages(inp), inp.prior_ok_comment is not None, transport
+    )
+
+
+def _config_failure(config: ClassifierConfig) -> Failed | None:
+    if not config.endpoint.strip() or not config.api_key.strip():
         return Failed("disabled")
     if any(ch in config.api_key for ch in "\r\n\x00"):
         return Failed("bad-api-key")
+    return None
+
+
+def classify_messages(
+    config: ClassifierConfig,
+    messages: Iterable[Mapping[str, str]],
+    scope_check: bool,
+    transport: Transport | None = None,
+) -> Classified | Rejected | Failed:
+    failure = _config_failure(config)
+    if failure:
+        return failure
+    key = config.api_key.strip()
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     payload = {
         "model": config.model,
         "temperature": 0,
         "max_tokens": MAX_COMPLETION_TOKENS,
-        "messages": build_messages(inp),
+        "messages": list(messages),
     }
     body = json.dumps(payload).encode("utf-8")
     send = transport or _default_transport()
@@ -299,7 +336,7 @@ def classify(
         return Failed("bad-response")
     if not isinstance(content, str):
         return Failed("bad-response")
-    result = parse_classification(content, scope_check=inp.prior_ok_comment is not None)
+    result = parse_classification(content, scope_check=scope_check)
     return Classified(result) if isinstance(result, Classification) else result
 
 
@@ -323,3 +360,47 @@ def _failure_reason(exc: Exception, key: str) -> str:
         match = POLL_SOURCE_FAILURE.fullmatch(str(exc))
         name = match.group(1) if match else "transport"
     return name if FAILURE_NAME.fullmatch(name) and key not in name else "transport"
+
+
+def ensure_table(connection: sqlite3.Connection) -> None:
+    statuses = ", ".join(f"'{status}'" for status in sorted(LEDGER_STATUSES))
+    connection.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {CHANGE_CLASSIFICATIONS_TABLE} (
+            repo TEXT NOT NULL,
+            ticket_id TEXT NOT NULL,
+            head TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ({statuses})),
+            input_json TEXT NOT NULL,
+            policy_sources_json TEXT NOT NULL,
+            risk_level TEXT,
+            needs_human_risk INTEGER,
+            needs_human_decision INTEGER,
+            ok_scope_preserved INTEGER,
+            confidence TEXT,
+            payload_json TEXT,
+            detail TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (repo, ticket_id, head)
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS change_classifications_status "
+        f"ON {CHANGE_CLASSIFICATIONS_TABLE} (status, updated_at)"
+    )
+
+
+def enqueue(
+    connection: sqlite3.Connection, inp: ClassifierInput, policy_sources: Iterable[str], now: float
+) -> bool:
+    stored = {"messages": list(build_messages(inp)), "scope_check": inp.prior_ok_comment is not None}
+    cursor = connection.execute(
+        f"INSERT OR IGNORE INTO {CHANGE_CLASSIFICATIONS_TABLE} "
+        "(repo, ticket_id, head, status, input_json, policy_sources_json, attempts, created_at, updated_at) "
+        "VALUES (?, ?, ?, 'pending', ?, ?, 0, ?, ?)",
+        (inp.repo, inp.ticket_id, inp.head, json.dumps(stored), json.dumps(list(policy_sources)), now, now),
+    )
+    return cursor.rowcount == 1

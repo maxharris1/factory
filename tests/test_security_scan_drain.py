@@ -1,14 +1,23 @@
 import json
+import os
 import sqlite3
+import subprocess
+import sys
+from dataclasses import asdict
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from lib import eval_corpus, security_scan
+from lib import cli, eval_corpus, security_scan
 from lib.dispatch.schema import StateSchema
+from lib.orch_yml import SecurityScanSettings
+from lib.poll_source import HTTPResult
 from lib.queue import SQLiteJobQueue
+from lib.wait_brief import DRAIN_LOCK_SUFFIX, RETENTION_SECONDS
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
@@ -106,3 +115,578 @@ def test_prediction_records_export_newest_eligible_head_per_ticket(db: sqlite3.C
 def test_prediction_records_without_table() -> None:
     with closing(sqlite3.connect(":memory:")) as connection:
         assert security_scan.prediction_records(connection) == []
+
+
+ENDPOINT = "https://scan.example/v1"
+SETTINGS = SecurityScanSettings(ENDPOINT, "SCAN_KEY", "m", 30)
+ENV = {"SCAN_KEY": "k"}
+NOW = 1_000_000_000.0
+DAY = 86400
+
+
+STORED = json.dumps({"repo": "Org/repo", "pr_title": "Auth", "changed_files": ["auth.py"], "diff_text": "+login()"})
+
+
+def _envelope(content: object) -> str:
+    return json.dumps({"choices": [{"message": {"content": content}}]})
+
+
+CLEAN = HTTPResult(200, _envelope('{"status": "clean", "findings": []}'))
+FINDING = {"severity": "high", "category": "authz", "file": "auth.py", "summary": "s", "evidence": "e"}
+FINDINGS_PAYLOAD = json.dumps({"status": "findings", "findings": [FINDING]})
+
+
+def scripted(*replies):
+    calls = []
+    queue = list(replies)
+
+    def send(url, headers, data, timeout):
+        calls.append((url, headers, data, timeout))
+        if not queue:
+            raise AssertionError("the drain called the transport")
+        reply = queue.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    send.calls = calls
+    return send
+
+
+def _drain(path: Path, send, now: float = NOW, config=SETTINGS) -> security_scan.DrainSummary:
+    return security_scan.drain(path, config, ENV, transport=send, clock=lambda: now)
+
+
+def _insert(
+    db: sqlite3.Connection,
+    head: str,
+    *,
+    surfaces_json: str = "[]",
+    input_json: str = STORED,
+    status: str = "pending",
+    attempts: int = 0,
+    updated_at: float = NOW - 10,
+) -> None:
+    db.execute(
+        "INSERT INTO security_scans (repo, ticket_id, head, status, input_json, surfaces_json, attempts, "
+        "created_at, updated_at) VALUES ('Org/repo', '7', ?, ?, ?, ?, ?, ?, ?)",
+        (head, status, input_json, surfaces_json, attempts, updated_at, updated_at),
+    )
+    db.commit()
+
+
+def _rows(db: sqlite3.Connection) -> list[tuple]:
+    return [tuple(row) for row in db.execute("SELECT * FROM security_scans ORDER BY repo, ticket_id, head")]
+
+
+def _row(db: sqlite3.Connection, head: str) -> sqlite3.Row:
+    return db.execute("SELECT * FROM security_scans WHERE head = ?", (head,)).fetchone()
+
+
+def _seed_mixed(db: sqlite3.Connection) -> None:
+    security_scan.enqueue(db, "Org/repo", "7", "docs", "Docs", ["docs/a.md"], "", NOW - 10)
+    security_scan.enqueue(db, "Org/repo", "7", "auth", "Auth", ["auth.py"], "+login()", NOW - 10)
+    db.commit()
+    _insert(db, "bad", surfaces_json="not json")
+    _insert(db, "claimed", surfaces_json='["auth"]', attempts=1)
+    _insert(db, "old", status="clean", updated_at=NOW - 31 * DAY)
+
+
+def _holder(path: Path) -> subprocess.Popen:
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl, sys; f = open(sys.argv[1], 'a+'); fcntl.flock(f, fcntl.LOCK_EX); "
+            "print('locked', flush=True); sys.stdin.read()",
+            str(path),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert holder.stdout is not None and holder.stdout.readline().strip() == "locked"
+    return holder
+
+
+def _release(holder: subprocess.Popen) -> None:
+    assert holder.stdin is not None
+    holder.stdin.close()
+    holder.wait(timeout=10)
+
+
+def _off_config(tmp_path: Path) -> SecurityScanSettings | None:
+    from lib.orch_yml import load_orch_yml
+
+    source = (ROOT / "config/orch.example.yml").read_text()
+    path = tmp_path / "orch.yml"
+    path.write_text(
+        source + f"\nsecurity_scan:\n  mode: off\n  endpoint: {ENDPOINT}\n  api_key_env: SCAN_KEY\n  model: m\n"
+    )
+    config, _findings = load_orch_yml(path, allow_placeholders=True)
+    assert config is not None
+    return config.security_scan
+
+
+@pytest.mark.parametrize(
+    ("config", "environ"),
+    [
+        pytest.param(None, ENV, id="absent"),
+        pytest.param("off", ENV, id="mode-off"),
+        pytest.param(SETTINGS, {}, id="env-unset"),
+        pytest.param(SETTINGS, {"SCAN_KEY": ""}, id="env-empty"),
+        pytest.param(SETTINGS, {"SCAN_KEY": "  "}, id="env-blank"),
+    ],
+)
+def test_disabled_drain_opens_nothing(tmp_path: Path, config, environ) -> None:
+    if config == "off":
+        config = _off_config(tmp_path)
+    missing = tmp_path / "absent"
+    send = scripted()
+
+    summary = security_scan.drain(missing / "orch.db", config, environ, transport=send, clock=lambda: NOW)
+
+    assert summary == security_scan.DrainSummary()
+    assert not missing.exists()
+    assert send.calls == []
+
+
+def test_drain_never_creates_db(tmp_path: Path) -> None:
+    send = scripted()
+    with pytest.raises(sqlite3.OperationalError):
+        _drain(tmp_path / "orch.db", send)
+    assert not (tmp_path / "orch.db").exists()
+    assert send.calls == []
+
+
+def test_drain_without_table_creates_nothing(tmp_path: Path) -> None:
+    path = tmp_path / "orch.db"
+    sqlite3.connect(path).close()
+    send = scripted()
+    assert _drain(path, send) == security_scan.DrainSummary()
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("SELECT * FROM sqlite_master").fetchall() == []
+    assert send.calls == []
+
+
+def test_drain_writes_only_security_scans(db: sqlite3.Connection, tmp_path: Path) -> None:
+    _seed_mixed(db)
+    db.execute(
+        "INSERT INTO wait_briefs (repo, ticket_id, wait_key, status, input_json, attempts, created_at, updated_at) "
+        "VALUES ('Org/repo', '7', 'k', 'pending', '{}', 1, 1, 1)"
+    )
+    db.commit()
+
+    def others() -> list[str]:
+        return [line for line in db.iterdump() if "security_scans" not in line]
+
+    before = others()
+    send = scripted(CLEAN)
+    summary = _drain(tmp_path / "orch.db", send)
+    assert summary == security_scan.DrainSummary(clean=1, skipped=1, failed=1, interrupted=1, deleted=1)
+    assert others() == before
+    assert len(send.calls) == 1
+
+
+def test_drain_busy_while_lock_held(db: sqlite3.Connection, tmp_path: Path) -> None:
+    path = tmp_path / "orch.db"
+    _seed_mixed(db)
+    before = _rows(db)
+    send = scripted(CLEAN)
+    holder = _holder(Path(f"{path.resolve()}.security-scan.lock"))
+    try:
+        assert _drain(path, send) == security_scan.DrainSummary(busy=True)
+        assert _rows(db) == before
+        assert send.calls == []
+    finally:
+        _release(holder)
+
+    other = _holder(Path(f"{path.resolve()}{DRAIN_LOCK_SUFFIX}"))
+    try:
+        assert _drain(path, send) == security_scan.DrainSummary(
+            clean=1, skipped=1, failed=1, interrupted=1, deleted=1
+        )
+    finally:
+        _release(other)
+    assert len(send.calls) == 1
+
+
+def test_drain_skips_rows_without_surfaces(db: sqlite3.Connection, tmp_path: Path) -> None:
+    security_scan.enqueue(db, "Org/repo", "7", "docs", "Docs", ["docs/auth.md"], "", NOW - 10)
+    db.commit()
+    send = scripted()
+    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(skipped=1)
+    row = _row(db, "docs")
+    assert (row["status"], row["attempts"], row["detail"], row["updated_at"]) == ("skipped", 0, None, NOW)
+    assert send.calls == []
+
+
+@pytest.mark.parametrize("surfaces_json", ["not json", "{}", '"auth"', '["nope"]'])
+def test_drain_fails_unparsable_surfaces(db: sqlite3.Connection, tmp_path: Path, surfaces_json: str) -> None:
+    _insert(db, "bad", surfaces_json=surfaces_json)
+    send = scripted()
+    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(failed=1)
+    row = _row(db, "bad")
+    assert (row["status"], row["detail"], row["attempts"], row["updated_at"]) == ("failed", "bad-input", 0, NOW)
+    assert send.calls == []
+
+
+def test_repeat_drain_changes_nothing(db: sqlite3.Connection, tmp_path: Path) -> None:
+    path = tmp_path / "orch.db"
+    _seed_mixed(db)
+    send = scripted(CLEAN)
+    _drain(path, send)
+    settled = _rows(db)
+    assert _drain(path, send, now=NOW + 29 * DAY) == security_scan.DrainSummary()
+    assert _rows(db) == settled
+    assert len(send.calls) == 1
+
+
+def test_drain_fails_interrupted_claims(db: sqlite3.Connection, tmp_path: Path) -> None:
+    _insert(db, "one", surfaces_json='["auth"]', attempts=1)
+    _insert(db, "two", surfaces_json='["auth"]', attempts=2)
+    send = scripted()
+    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(interrupted=2)
+    for head in ("one", "two"):
+        row = _row(db, head)
+        assert (row["status"], row["detail"], row["updated_at"]) == ("failed", "interrupted", NOW)
+    assert send.calls == []
+
+
+def test_drain_prunes_terminal_rows_after_30_days(db: sqlite3.Connection, tmp_path: Path) -> None:
+    terminal = ("clean", "findings", "skipped", "rejected", "failed")
+    for status in terminal:
+        _insert(db, f"expired-{status}", status=status, updated_at=NOW - RETENTION_SECONDS - 1)
+        _insert(db, f"kept-{status}", status=status, updated_at=NOW - RETENTION_SECONDS)
+    _insert(db, "pending", surfaces_json='["auth"]', updated_at=NOW - 90 * DAY)
+    send = scripted(CLEAN)
+    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(clean=1, deleted=5)
+    heads = [row[2] for row in _rows(db)]
+    assert heads == sorted(["pending", *(f"kept-{status}" for status in terminal)])
+    assert len(send.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "status", "detail", "field"),
+    [
+        pytest.param(CLEAN, "clean", None, "clean", id="clean"),
+        pytest.param(HTTPResult(200, _envelope(FINDINGS_PAYLOAD)), "findings", None, "findings", id="findings"),
+        pytest.param(HTTPResult(200, _envelope("garbage")), "rejected", "not-json", "rejected", id="rejected"),
+        pytest.param(HTTPResult(500, "oops"), "failed", "http-500", "failed", id="http-500"),
+        pytest.param(TimeoutError(), "failed", "timeout", "failed", id="timeout"),
+    ],
+)
+def test_drain_records_each_outcome(
+    db: sqlite3.Connection, tmp_path: Path, reply, status: str, detail: str | None, field: str
+) -> None:
+    _insert(db, "auth", surfaces_json='["auth"]')
+    send = scripted(reply)
+    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(**{field: 1})
+    row = _row(db, "auth")
+    assert (row["status"], row["detail"], row["attempts"], row["updated_at"]) == (status, detail, 1, NOW)
+    if status == "findings":
+        parsed = security_scan.parse_findings(FINDINGS_PAYLOAD)
+        assert json.loads(row["findings_json"]) == [asdict(f) for f in parsed.findings]
+    else:
+        assert row["findings_json"] is None
+    assert len(send.calls) == 1
+
+
+def test_drain_claims_before_scanning(db: sqlite3.Connection, tmp_path: Path) -> None:
+    path = tmp_path / "orch.db"
+    _insert(db, "a", surfaces_json='["auth"]')
+    _insert(db, "b", surfaces_json='["auth"]')
+    seen = []
+    inner = scripted(CLEAN, CLEAN)
+
+    def send(url, headers, data, timeout):
+        with closing(sqlite3.connect(path)) as other:
+            seen.append(other.execute("SELECT head, status, attempts FROM security_scans ORDER BY head").fetchall())
+        return inner(url, headers, data, timeout)
+
+    assert _drain(path, send) == security_scan.DrainSummary(clean=2)
+    assert seen == [
+        [("a", "pending", 1), ("b", "pending", 0)],
+        [("a", "clean", 1), ("b", "pending", 1)],
+    ]
+    assert len(inner.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "input_json",
+    [
+        "not json",
+        "[]",
+        "{}",
+        json.dumps({"repo": "r", "pr_title": "t", "changed_files": []}),
+        json.dumps({"repo": "r", "pr_title": "t", "changed_files": [], "diff_text": "", "extra": 1}),
+        json.dumps({"repo": "r", "pr_title": "t", "changed_files": "a.py", "diff_text": ""}),
+    ],
+)
+def test_drain_fails_unparsable_input_without_call(db: sqlite3.Connection, tmp_path: Path, input_json: str) -> None:
+    _insert(db, "auth", surfaces_json='["auth"]', input_json=input_json)
+    send = scripted()
+    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(failed=1)
+    row = _row(db, "auth")
+    assert (row["status"], row["detail"], row["attempts"], row["updated_at"]) == ("failed", "bad-input", 0, NOW)
+    assert send.calls == []
+
+
+def test_drain_sends_stored_input_unchanged(db: sqlite3.Connection, tmp_path: Path) -> None:
+    token = "ghp_apikey" + "a" * 36
+    diff = f'--- a/main.py\n+++ b/main.py\n+value = "{token}"\n' + "+abc\n" * 12_000
+    security_scan.enqueue(db, "Org/repo", 7, "abc", token, ["main.py"], diff, NOW - 10)
+    db.commit()
+    row = _row(db, "abc")
+    send = scripted(CLEAN)
+    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(clean=1)
+    ((url, headers, data, timeout),) = send.calls
+    expected = security_scan.messages_from(json.loads(row["input_json"]), json.loads(row["surfaces_json"]))
+    messages = json.loads(data)["messages"]
+    assert messages == list(expected)
+    assert messages[1]["content"].count("[truncated ") == 1
+    assert b"ghp_" not in data
+    assert (url, headers["Authorization"], timeout) == (ENDPOINT, "Bearer k", 30.0)
+
+
+def test_crashed_scan_becomes_interrupted(db: sqlite3.Connection, tmp_path: Path) -> None:
+    class Crash(BaseException):
+        pass
+
+    path = tmp_path / "orch.db"
+    _insert(db, "auth", surfaces_json='["auth"]')
+    send = scripted(Crash())
+    with pytest.raises(Crash):
+        _drain(path, send)
+    with closing(sqlite3.connect(path)) as other:
+        assert other.execute("SELECT status, attempts FROM security_scans").fetchall() == [("pending", 1)]
+    assert _drain(path, send) == security_scan.DrainSummary(interrupted=1)
+    row = _row(db, "auth")
+    assert (row["status"], row["detail"], row["attempts"]) == ("failed", "interrupted", 1)
+    assert len(send.calls) == 1
+
+
+SECURITY_SCAN_YML = f"\nsecurity_scan:\n  mode: report\n  endpoint: {ENDPOINT}\n  api_key_env: SCAN_KEY\n  model: m\n"
+SENTINEL = "max@example.com"
+ZERO = "clean=0 findings=0 rejected=0 skipped=0 failed=0 interrupted=0 deleted=0"
+
+
+def _orch_yml(directory: Path, block: str = SECURITY_SCAN_YML) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "orch.yml"
+    path.write_text((ROOT / "config/orch.example.yml").read_text() + block)
+    return path
+
+
+def _cli_transport(monkeypatch: pytest.MonkeyPatch, *replies):
+    send = scripted(*replies)
+    monkeypatch.setattr("lib.security_scan._default_transport", lambda: send)
+    return send
+
+
+def _drain_argv(path: Path, orch: Path) -> list[str]:
+    return ["security-scan", "drain", "--db", str(path), "--orch", str(orch)]
+
+
+def test_cli_drain_prints_counts_then_zero_on_repeat(db: sqlite3.Connection, tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("SCAN_KEY", "k")
+    send = _cli_transport(monkeypatch, CLEAN)
+    _seed_mixed(db)
+    argv = _drain_argv(tmp_path / "orch.db", _orch_yml(tmp_path / "config"))
+
+    assert cli.main(argv) == 0
+    assert capsys.readouterr().out.strip() == "clean=1 findings=0 rejected=0 skipped=1 failed=1 interrupted=1 deleted=1"
+    settled = _rows(db)
+
+    assert cli.main(argv) == 0
+    assert capsys.readouterr().out.strip() == ZERO
+    assert _rows(db) == settled
+    assert len(send.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("block", "environ"),
+    [
+        pytest.param("", {"SCAN_KEY": "k"}, id="absent"),
+        pytest.param(SECURITY_SCAN_YML.replace("mode: report", "mode: off"), {"SCAN_KEY": "k"}, id="mode-off"),
+        pytest.param(SECURITY_SCAN_YML, {}, id="env-unset"),
+        pytest.param(SECURITY_SCAN_YML, {"SCAN_KEY": "  "}, id="env-blank"),
+    ],
+)
+def test_cli_drain_disabled_opens_nothing(tmp_path: Path, monkeypatch, capsys, block, environ) -> None:
+    monkeypatch.delenv("SCAN_KEY", raising=False)
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    send = _cli_transport(monkeypatch)
+    monkeypatch.setattr("lib.security_scan.sqlite3.connect", lambda *a, **k: pytest.fail("opened the database"))
+    missing = tmp_path / "absent"
+
+    assert cli.main(_drain_argv(missing / "orch.db", _orch_yml(tmp_path / "config", block))) == 0
+    assert capsys.readouterr().out.strip() == "security-scan disabled"
+    assert send.calls == []
+    assert not missing.exists()
+
+
+def test_cli_drain_busy_while_lock_held(db: sqlite3.Connection, tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("SCAN_KEY", "k")
+    send = _cli_transport(monkeypatch, CLEAN)
+    path = tmp_path / "orch.db"
+    _seed_mixed(db)
+    before = _rows(db)
+    holder = _holder(Path(f"{path.resolve()}.security-scan.lock"))
+    try:
+        assert cli.main(_drain_argv(path, _orch_yml(tmp_path / "config"))) == 0
+    finally:
+        _release(holder)
+    assert capsys.readouterr().out.strip() == "busy"
+    assert _rows(db) == before
+    assert send.calls == []
+
+
+@pytest.mark.parametrize("case", ["invalid-orch", "missing-db", "drain-error"])
+def test_cli_drain_error_exits_1_with_redacted_stderr(tmp_path: Path, monkeypatch, capsys, case) -> None:
+    monkeypatch.setenv("SCAN_KEY", "k")
+    send = _cli_transport(monkeypatch, CLEAN)
+    orch = _orch_yml(tmp_path / "config")
+    path = tmp_path / "orch.db"
+    if case == "invalid-orch":
+        token = "ghp_" + "A1b2" * 9
+        orch = _orch_yml(tmp_path / SENTINEL, SECURITY_SCAN_YML.replace("https://", f"http://{token}@"))
+    elif case == "missing-db":
+        path = tmp_path / SENTINEL / "orch.db"
+    else:
+        path = tmp_path / SENTINEL / "orch.db"
+        path.parent.mkdir()
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "CREATE TABLE security_scans (repo TEXT, ticket_id TEXT, head TEXT, status TEXT, "
+                "input_json TEXT, surfaces_json TEXT, attempts INTEGER, created_at REAL)"
+            )
+            connection.commit()
+
+    assert cli.main(_drain_argv(path, orch)) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("orch security-scan drain:")
+    assert SENTINEL not in err
+    assert "ghp_" not in err
+    assert send.calls == []
+
+
+def test_cli_drain_undecodable_orch_exits_1(db: sqlite3.Connection, tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("SCAN_KEY", "k")
+    send = _cli_transport(monkeypatch, CLEAN)
+    orch = tmp_path / SENTINEL / "orch.yml"
+    orch.parent.mkdir()
+    orch.write_text("projects: []\n", encoding="utf-16")
+
+    assert cli.main(_drain_argv(tmp_path / "orch.db", orch)) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("orch security-scan drain:")
+    assert SENTINEL not in err
+    assert send.calls == []
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs file permissions that bind")
+@pytest.mark.parametrize("case", ["unreadable-orch", "inaccessible-db-dir"])
+def test_cli_drain_os_error_exits_1_with_redacted_stderr(tmp_path: Path, monkeypatch, capsys, case) -> None:
+    monkeypatch.setenv("SCAN_KEY", "k")
+    send = _cli_transport(monkeypatch, CLEAN)
+    locked = tmp_path / SENTINEL
+    if case == "unreadable-orch":
+        orch = _orch_yml(locked)
+        path = tmp_path / "orch.db"
+        orch.chmod(0)
+    else:
+        orch = _orch_yml(tmp_path / "config")
+        locked.mkdir()
+        path = locked / "orch.db"
+        locked.chmod(0)
+    try:
+        assert cli.main(_drain_argv(path, orch)) == 1
+    finally:
+        locked.chmod(0o700)
+        if case == "unreadable-orch":
+            orch.chmod(0o600)
+    err = capsys.readouterr().err
+    assert err.startswith("orch security-scan drain:")
+    assert "Traceback" not in err
+    assert SENTINEL not in err
+    assert send.calls == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param([], id="no-subcommand"),
+        pytest.param(["drain", "--bogus"], id="unknown-flag"),
+        pytest.param(["nope"], id="unknown-subcommand"),
+        pytest.param(["drain"], id="drain-no-db"),
+        pytest.param(["predictions", "--db", "orch.db"], id="predictions-no-out"),
+    ],
+)
+def test_cli_usage_errors_exit_2(tmp_path: Path, monkeypatch, argv) -> None:
+    monkeypatch.setenv("SCAN_KEY", "k")
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    monkeypatch.chdir(tmp_path)
+    send = _cli_transport(monkeypatch)
+    extra = ["--orch", str(_orch_yml(tmp_path / "config"))] if argv[:1] == ["drain"] else []
+
+    assert cli.main(["security-scan", *argv, *extra]) == 2
+    assert send.calls == []
+    assert not (tmp_path / "orch.db").exists()
+
+
+def test_cli_predictions_score_with_eval_corpus(db: sqlite3.Connection, tmp_path: Path, capsys) -> None:
+    for ticket, status in [("1", "findings"), ("2", "clean"), ("3", "skipped"), ("4", "rejected"), ("5", "pending")]:
+        db.execute(
+            "INSERT INTO security_scans (repo, ticket_id, head, status, input_json, surfaces_json, created_at, "
+            "updated_at) VALUES ('Org/repo', ?, 'abc', ?, '{}', '[]', 1, 1)",
+            (ticket, status),
+        )
+    db.commit()
+    out = tmp_path / "predictions.jsonl"
+
+    assert cli.main(["security-scan", "predictions", "--db", str(tmp_path / "orch.db"), "--out", str(out)]) == 0
+    assert capsys.readouterr().out.strip() == "predictions=3"
+    expected = security_scan.prediction_records(db)
+    assert out.read_text().splitlines() == [
+        json.dumps(record, sort_keys=True, separators=(",", ":")) for record in expected
+    ]
+
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text(
+        '{"id": "Org/repo#1", "label": "positive", "source": "revert"}\n'
+        '{"id": "Org/repo#2", "label": "negative", "source": "clean-shipped"}\n'
+        '{"id": "Org/repo#3", "label": "negative", "source": "clean-shipped"}\n'
+    )
+    assert cli.main(["eval-corpus", "score", "--corpus", str(corpus), "--predictions", str(out)]) == 0
+    assert capsys.readouterr().out.splitlines()[:5] == ["total: 3", "tp: 1", "fp: 0", "tn: 2", "fn: 0"]
+
+
+def test_cli_predictions_without_table_writes_empty_file(tmp_path: Path, capsys) -> None:
+    path = tmp_path / "orch.db"
+    sqlite3.connect(path).close()
+    out = tmp_path / "predictions.jsonl"
+    assert cli.main(["security-scan", "predictions", "--db", str(path), "--out", str(out)]) == 0
+    assert capsys.readouterr().out.strip() == "predictions=0"
+    assert out.read_bytes() == b""
+
+
+@pytest.mark.parametrize("case", ["missing-db", "out-is-db"])
+def test_cli_predictions_error_exits_1(db: sqlite3.Connection, tmp_path: Path, capsys, case) -> None:
+    if case == "missing-db":
+        path = tmp_path / SENTINEL / "orch.db"
+        out = tmp_path / "predictions.jsonl"
+    else:
+        path = out = tmp_path / "orch.db"
+    before = path.read_bytes() if path.exists() else None
+
+    assert cli.main(["security-scan", "predictions", "--db", str(path), "--out", str(out)]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("orch security-scan predictions:")
+    assert SENTINEL not in err
+    if before is None:
+        assert not path.parent.exists() and not out.exists()
+    else:
+        assert path.read_bytes() == before

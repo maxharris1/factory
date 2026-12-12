@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from lib import attention, item_owner, project_rules, security_scan, wait_brief
+from lib import attention, change_classifier, item_owner, project_rules, security_scan, wait_brief
 from lib.dispatch.helpers import _matching_head, preserve_finished_own_closes
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.pr_title import SOURCES_TABLE
@@ -652,6 +652,7 @@ class StateSchema:
             item_owner.ensure_table(connection)
             wait_brief.ensure_table(connection)
             security_scan.ensure_table(connection)
+            change_classifier.ensure_table(connection)
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ci_silence (

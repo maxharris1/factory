@@ -191,6 +191,7 @@ from lib.commands.ops import (
     _linear_webhook,
     _log_message,
     _maint_weekly,
+    _security_scan,
     _usage,
     _usage_line,
     _usage_migrate,
@@ -258,6 +259,7 @@ commands:
   accounts         prepare account folders, check sign-ins, run the dashboard sign-in broker
   maint-weekly     record one Sunday WSL VHDX shrink run (deploy/wsl-weekly)
   wait-brief       drain pending wait briefs: ask the configured model for each
+  security-scan    drain pending security scans or export their predictions
 
 check-config [--orch PATH] [--machines PATH] [--factory [owner/name=]PATH ...]
              [--allow-placeholders] [--digest]
@@ -469,6 +471,25 @@ wait-brief drain [--db PATH] [--orch PATH]
   missing or its api_key_env variable is unset or blank. Exit 0 drained, busy
   or disabled; 1 invalid orch.yml, missing database or drain error; 2 usage,
   including no --db and no $ORCH_DB.
+
+security-scan drain [--db PATH] [--orch PATH]
+  Scan each pending security_scans row in PATH (default $ORCH_DB) once,
+  using the security_scan section of --orch (default orch.yml;
+  REPLACE_WITH_ values are allowed). A row with no sensitive surface is
+  skipped without a call. Writes no table but security_scans and never
+  creates PATH. Prints the outcome counts, busy when another drain holds the
+  lock, or security-scan disabled when the section is missing, its mode is
+  off or its api_key_env variable is unset or blank; a disabled drain exits
+  before PATH is resolved. Exit 0 drained, busy or disabled; 1 invalid
+  orch.yml, missing database or drain error; 2 usage, including no --db and
+  no $ORCH_DB.
+
+security-scan predictions --db PATH --out PATH
+  Open PATH read-only and write the newest clean, findings or skipped scan
+  of each ticket to --out as sorted JSONL ({"id", "head", "flagged"}) that
+  eval-corpus score --predictions reads. Never creates PATH; a database
+  with no security_scans table writes an empty file. Prints predictions=N.
+  Exit 1 when PATH is missing or unreadable or --out is PATH; 2 usage.
 
 db-spill-detail [--db PATH] [--dir PATH] [--dry-run | --vacuum]
   Move bulky job detail out of the database (#653, #1777). --dry-run opens
@@ -931,6 +952,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_maint_weekly, argv[1:])
     if argv[0] == "wait-brief":
         return _call(_wait_brief, argv[1:])
+    if argv[0] == "security-scan":
+        return _call(_security_scan, argv[1:])
     if argv[0] == "orchestrator":
         return _call(_orchestrator, argv[1:])
     print(f"unknown command: {argv[0]}", file=sys.stderr)
