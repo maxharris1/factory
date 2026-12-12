@@ -103,8 +103,21 @@ def _eval_report(argv: list[str]) -> int:
 
 
 def _eval_corpus(argv: list[str]) -> int:
+    if argv[:1] == ["export"]:
+        parser = _Parser(prog="orch eval-corpus export", add_help=True)
+        parser.add_argument("--db", type=Path, required=True)
+        parser.add_argument("--since")
+        parser.add_argument("--until")
+        parser.add_argument("--out", type=Path, required=True)
+        args = parser.parse_args(argv[1:])
+        try:
+            eval_corpus.export(args.db, args.out, args.since, args.until)
+        except (EvalError, eval_corpus.EvalCorpusError, OSError, sqlite3.DatabaseError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
     if argv[:1] != ["score"]:
-        _Parser(prog="orch eval-corpus").error("expected subcommand: score")
+        _Parser(prog="orch eval-corpus").error("expected subcommand: score or export")
     parser = _Parser(prog="orch eval-corpus score", add_help=True)
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--predictions", type=Path, required=True)

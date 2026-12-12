@@ -48,19 +48,24 @@ class FollowUp(NamedTuple):
 
 
 def outcomes(
-    connection: sqlite3.Connection, schema: Schema, ship_times: dict[Key, float]
+    connection: sqlite3.Connection,
+    schema: Schema,
+    ship_times: dict[Key, float],
+    *,
+    heads: dict[Key, str] | None = None,
 ) -> list[Outcome]:
     items = _feeder_items(connection, schema)
     sources = {(item.repo, item.ticket_id): item.issue for item in items if item.ticket_id}
     follow_ups = [item for item in items if _kind(item) is not None]
     main_fixes = _main_fixes(connection, schema)
-    heads = _merged_heads(connection, schema)
+    if heads is None:
+        heads = merged_heads(connection, schema)
     recorded = _recorded(connection, schema)
     result = []
     for key, ship_at in ship_times.items():
         repo, ticket_id = key
         own = {ticket_id, sources.get(key)} - {None}
-        head = heads.get(key)
+        head = heads.get(key, "").lower()
         hits = [
             Hit(item.at, _kind(item) == "revert", False)
             for item in follow_ups
@@ -75,7 +80,7 @@ def outcomes(
             for fix in main_fixes
             if fix.repo == repo
             and ship_at < fix.at <= ship_at + MAIN_BREAK_SECONDS
-            and (own & fix.references or (head is not None and any(head.startswith(h) for h in fix.heads)))
+            and (own & fix.references or any(head.startswith(h) for h in fix.heads))
         ]
         if key in recorded:
             hits.append(Hit(ship_at, recorded[key], False))
@@ -142,11 +147,11 @@ def _main_fixes(connection: sqlite3.Connection, schema: Schema) -> list[MainFix]
     ]
 
 
-def _merged_heads(connection: sqlite3.Connection, schema: Schema) -> dict[Key, str]:
+def merged_heads(connection: sqlite3.Connection, schema: Schema) -> dict[Key, str]:
     if not {"repo", "ticket_id", "merged_head"} <= schema.get("ticket_state", set()):
         return {}
     return {
-        (repo, str(ticket_id)): head.lower()
+        (repo, str(ticket_id)): head
         for repo, ticket_id, head in connection.execute(
             "SELECT lower(repo), ticket_id, merged_head FROM ticket_state WHERE length(merged_head) >= 7"
         )
