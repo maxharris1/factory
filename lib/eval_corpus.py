@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,7 +57,28 @@ def _titles(connection: sqlite3.Connection, schema: post_ship.Schema) -> dict[po
     }
 
 
-def export_records(db: Path, since: str | None = None, until: str | None = None) -> list[dict]:
+def _git_show(repo: Path, head: str) -> tuple[str, list[str]] | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), "show", "--no-renames", "--name-only", "--format=%s", head],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    subject, *files = result.stdout.split("\n")
+    return subject, sorted(redact(name) for name in files if name)
+
+
+def export_records(
+    db: Path, since: str | None = None, until: str | None = None, git_repo: Path | None = None
+) -> list[dict]:
     window = eval_report.metric_window(since, until)
     with closing(eval_report.open_snapshot(db)) as connection:
         epoch.register(connection)
@@ -83,24 +106,31 @@ def export_records(db: Path, since: str | None = None, until: str | None = None)
             types.ticket_id(ticket)
         except ValueError:
             raise EvalCorpusError("invalid repository or ticket id in snapshot") from None
-        head = heads.get(outcome.key, "")
+        merged = heads.get(outcome.key, "")
+        head = merged if HEAD_SHA.fullmatch(merged.lower()) else None
+        files: list[str] = []
+        summary = redact(titles.get(outcome.key, ""))
+        shown = _git_show(git_repo, head.lower()) if git_repo is not None and head else None
+        if shown is not None:
+            subject, files = shown
+            summary = summary or redact(subject)
         records.append(
             {
                 "id": f"{repo}#{ticket}",
                 "repo": repo,
                 "ticket_id": ticket,
-                "head": head if HEAD_SHA.fullmatch(head.lower()) else None,
+                "head": head,
                 "label": "negative" if source == "clean-shipped" else "positive",
                 "source": source,
-                "files": [],
-                "summary": redact(titles.get(outcome.key, "")),
+                "files": files,
+                "summary": summary,
             }
         )
     return records
 
 
-def export(db: Path, out: Path, since: str | None, until: str | None) -> None:
-    records = export_records(db, since, until)
+def export(db: Path, out: Path, since: str | None, until: str | None, repo: Path | None = None) -> None:
+    records = export_records(db, since, until, repo)
     if out.exists() and out.samefile(db):
         raise EvalCorpusError("--out must differ from --db")
     with out.open("w", encoding="utf-8", newline="\n") as handle:
