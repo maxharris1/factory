@@ -616,7 +616,7 @@ def test_factories_and_every_probe_chunk_run_on_the_main_thread_before_any_ticke
                 events.append(("factory", 0, on_main))
             elif "graphql" in argv:
                 events.append(("probe", sum(len(ALIAS.findall(part)) for part in argv), on_main))
-            elif any(part.startswith(f"repos/{REPO}/pulls/") for part in argv):
+            elif any(part.startswith((f"repos/{REPO}/pulls/", f"repos/{REPO}/issues/")) for part in argv):
                 events.append(("pull", 0, on_main))
         return world.widgets(argv, timeout)
 

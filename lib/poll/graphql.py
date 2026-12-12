@@ -7,10 +7,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from lib.github_actions import ROLLUP_FIELDS, CheckFacts, GitHubReviewActions, check_facts_from_rollup
+from lib.github_actions import (
+    PULL_BATCH_SIZE,
+    ROLLUP_FIELDS,
+    CheckFacts,
+    GitHubReviewActions,
+    check_facts_from_rollup,
+)
 
 
-PULL_BATCH_SIZE = 100
 PULL_KEYS = frozenset({
     "number", "state", "merged", "draft", "title", "body", "html_url", "head", "base",
     "mergeable", "mergeable_state", "additions", "deletions", "changed_files", "commits", "closed_at",
