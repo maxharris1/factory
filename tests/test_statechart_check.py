@@ -132,9 +132,9 @@ breaks() {{
 }}
 case $cfg in
   Orchestrator.cfg)
-    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, QaRunsInReview, VisualHoldNeedsOk, RebaseDecided, RebaseSpendsNoRound, UpdateSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, QaRunsInReview, VisualHoldNeedsOk, RebaseDecided, UpdateDecided, RebaseSpendsNoRound, UpdateSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
   OrchestratorAll.cfg)
-    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseSpendsNoRound, UpdateSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, QaRunsInReview, VisualHoldNeedsOk, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, UpdateDecided, RebaseSpendsNoRound, UpdateSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, QaRunsInReview, VisualHoldNeedsOk, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
   chart.cfg) grep -v ': post-merge$' "$chart" > "$out/chart.mmd" ;;
   chart-all.cfg) cp "$chart" "$out/chart.mmd" ;;
   omit-t1.cfg) breaks T1KindGo '{t1_steps}' ;;
@@ -149,6 +149,7 @@ case $cfg in
   omit-tst.cfg) {omit_tst} ;;
   omit-stack-round.cfg) {omit_stack_round} ;;
   omit-stall.cfg) {omit_stall} ;;
+  omit-tu.cfg) {omit_tu} ;;
   omit-ci-guard.cfg) {omit_ci_guard} ;;
   omit-visual-guard.cfg) {omit_visual_guard} ;;
   Convergence.cfg) {convergence} ;;
@@ -185,6 +186,11 @@ BREAK_FIXTURES = {
         "StalledStops",
         "REVISE at the cap, still converging, one more round",
         "fixing",
+    ),
+    "omit-tu": (
+        "UpdateDecided",
+        "PR waiting on an approver conflicts with base, update-from-main queued",
+        "updating",
     ),
     "omit-ci-guard": ("ShipNeedsGreenCi", "APPROVE on the current head", "ship"),
     "omit-visual-guard": ("VisualHoldNeedsOk", "ship = merge, QA covers the head", "merged"),
@@ -240,7 +246,7 @@ def test_check_sh_fails_when_the_break_trace_ends_elsewhere(
 
     if passes:
         assert result.returncode == 0, result.stderr
-        assert "19/21 model transitions export" in result.stdout
+        assert "20/22 model transitions export" in result.stdout
         assert "statechart ok" in result.stdout
         assert json.loads((tmp_path / "transitions.json").read_text())["transitions"] == [["intake", "planning"]]
     else:
@@ -382,6 +388,7 @@ def test_check_sh_fails_when_a_break_fixture_does_not_break(
         "EngineDecided",
         "EngineEscalatesConvergence",
         "EngineScopedToStops",
+        "UpdateDecided",
     ],
 )
 @pytest.mark.parametrize(
@@ -753,7 +760,7 @@ def test_check_sh_check_passes_when_fresh(tmp_path: Path) -> None:
     result = run_check(env, "--check")
 
     assert result.returncode == 0, result.stderr
-    assert "19/21 model transitions export" in result.stdout
+    assert "20/22 model transitions export" in result.stdout
     assert "statechart ok" in result.stdout
     assert target.read_bytes() == written
 
@@ -872,11 +879,11 @@ def test_check_sh_fails_when_the_no_fairness_fixture_does_not_break(tmp_path: Pa
 
 
 def steps_run(stdout: str) -> list[int]:
-    return [int(n) for n in re.findall(r"^(\d+)/21 ", stdout, re.M)]
+    return [int(n) for n in re.findall(r"^(\d+)/22 ", stdout, re.M)]
 
 
 @pytest.mark.parametrize("args", [["safety"], ["--check", "safety"], ["safety", "--check"]])
-def test_check_sh_safety_runs_steps_1_to_19(tmp_path: Path, args: list[str]) -> None:
+def test_check_sh_safety_runs_steps_1_to_20(tmp_path: Path, args: list[str]) -> None:
     env = passing_env(tmp_path, liveness="exit 1", no_fairness="exit 1")
     if "--check" in args:
         assert run_check(env, "safety").returncode == 0
@@ -884,17 +891,17 @@ def test_check_sh_safety_runs_steps_1_to_19(tmp_path: Path, args: list[str]) -> 
     result = run_check(env, *args)
 
     assert result.returncode == 0, result.stderr
-    assert steps_run(result.stdout) == list(range(1, 20))
+    assert steps_run(result.stdout) == list(range(1, 21))
     assert result.stdout.endswith("statechart ok\n")
 
 
-def test_check_sh_liveness_runs_steps_20_and_21(tmp_path: Path) -> None:
+def test_check_sh_liveness_runs_steps_21_and_22(tmp_path: Path) -> None:
     env = passing_env(tmp_path, convergence="exit 1", ci_resume="exit 1")
 
     result = run_check(env, "liveness")
 
     assert result.returncode == 0, result.stderr
-    assert steps_run(result.stdout) == [20, 21]
+    assert steps_run(result.stdout) == [21, 22]
     assert result.stdout.endswith("statechart ok\n")
     assert not (tmp_path / "transitions.json").exists()
 

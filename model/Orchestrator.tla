@@ -56,7 +56,7 @@ Covered == {
   "post-merge", "done"
 }
 
-Decided == {"T1", "T1P", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "TL", "TQ", "TRB", "TST"}
+Decided == {"T1", "T1P", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "TL", "TQ", "TRB", "TST", "TU"}
 
 \* #749. States a Linear handoff name (orch.yml linear_handoff_states) parks
 \* in handed-off-externally. orch.db keeps stuck as a flag on one of the
@@ -1158,7 +1158,7 @@ QueueGoBuild == GoFresh /\ state' = "building"
 \* ticket goes back to the queue state it left. Otherwise a cross-family
 \* re-review at the approved round (the round does not move).
 UpdateTrivial ==
-  /\ "T2" \notin Omit
+  /\ "TU" \notin Omit
   /\ state = "updating"
   /\ state' = flags.left
   /\ keep
@@ -1168,7 +1168,7 @@ UpdateTrivial ==
   /\ CiFollowsHead
 
 UpdateNonTrivial ==
-  /\ "T2" \notin Omit
+  /\ "TU" \notin Omit
   /\ state = "updating"
   /\ state' = "review"
   /\ keep
@@ -1185,7 +1185,7 @@ UpdateNonTrivial ==
 \* state with counts and approval unchanged. The model abstracts them: the
 \* next QueueConflict re-queues the update with the same counters.
 UpdateFailed ==
-  /\ "T6" \notin Omit
+  /\ "TU" \notin Omit
   /\ state = "updating"
   /\ counts.updates = 0
   /\ state' = flags.left
@@ -1196,7 +1196,7 @@ UpdateFailed ==
   /\ CiFollowsHead
 
 UpdateStuck ==
-  /\ "T6" \notin Omit
+  /\ "TU" \notin Omit
   /\ state = "updating"
   /\ counts.updates = 1
   /\ state' = "stuck"
@@ -1688,9 +1688,7 @@ StackHeldStartsNoJob ==
   flags.stack = "held" => ~ENABLED (Factory /\ StartsJob)
 
 \* #130. A ticket in merge-queue can always leave it: merged, abandoned,
-\* updating, or back to work on a go or a ready. An update can always end:
-\* back in the queue state it left, a re-review, merged, or stuck after its
-\* second failure.
+\* updating, or back to work on a go or a ready.
 MergeQueueDecided ==
   /\ state = "merge-queue" =>
        /\ ENABLED QueueMerge /\ ENABLED MergeObserved
@@ -1698,6 +1696,12 @@ MergeQueueDecided ==
        /\ ENABLED QueueGoPlan /\ ENABLED QueueGoBuild
   /\ state = "merge-queue" /\ counts.round + 1 < cap + counts.extra =>
        ENABLED ReenterAfterHandoff
+
+\* #130. A queued PR waiting on an approver can be abandoned or start an
+\* update. An update can always end: back in the queue state it left, a
+\* re-review, merged, or stuck after its second failure.
+UpdateDecided ==
+  /\ state = "waiting-external" => ENABLED QueueConflict /\ ENABLED QueueClosed
   /\ state = "updating" =>
        ENABLED UpdateTrivial /\ ENABLED UpdateNonTrivial /\ ENABLED MergeObserved
   /\ state = "updating" /\ counts.updates = 0 => ENABLED UpdateFailed
