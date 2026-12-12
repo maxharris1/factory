@@ -1017,8 +1017,24 @@ class SQLiteJobQueue:
                 ensure_priority_table(connection)
                 exposure.ensure_table(connection)
                 ensure_verify_upkeep_tables(connection)
+                ensure_deploy_events_table(connection)
         except sqlite3.DatabaseError as exc:
             raise QueueError("database file is not valid SQLite") from exc
+
+
+def ensure_deploy_events_table(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS deploy_events (
+            id INTEGER PRIMARY KEY,
+            repo TEXT NOT NULL,
+            old_sha TEXT,
+            new_sha TEXT NOT NULL,
+            deployed_at REAL NOT NULL
+        )"""
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_deploy_events_deployed_at ON deploy_events(deployed_at)"
+    )
 
 
 def ensure_verify_upkeep_tables(connection: sqlite3.Connection) -> None:
