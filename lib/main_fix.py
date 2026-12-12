@@ -10,18 +10,24 @@ This module decides and renders; lib/feeder.py reads GitHub and writes the row.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from lib.evidence.ci import CIEvidence, MainRed, failing_tests
+from lib.feeder_gates import MAIN_FIX_LABEL
 
 MAIN_FIX_TABLE = "feeder_main_fix"
+BREAK_GLASS_LABEL = "incident:break-glass"
 LOGGED_JOBS = 3
 LINE_CHARS = 300
 CHECKS_CHARS = 2_000
 TESTS_CHARS = 3_000
 _FENCE_LINE = re.compile(r"^( {0,3})(?=```|~~~)")
+
+
+def is_break_glass(labels: Collection[str], *, enabled: bool) -> bool:
+    return enabled is True and any(label.lower() in (MAIN_FIX_LABEL, BREAK_GLASS_LABEL) for label in labels)
 
 
 @dataclass(frozen=True)
