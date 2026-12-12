@@ -354,6 +354,24 @@ def test_each_sub_agent_keeps_its_own_row_when_two_share_a_label(tmp_path: Path)
 
 
 @needs_node
+def test_a_sub_agent_keeps_its_row_after_a_twin_leaves_the_snapshot(tmp_path: Path) -> None:
+    later = [chr(c) for c in range(ord("C"), ord("J"))]
+    steps = [(100.0, {"tool": "spawn_agent", "status": "completed", "receiver_thread_ids": ["A", "B"]}),
+             (142.0, {"tool": "wait", "agents_states": {"A": {"status": "completed"}}})]
+    for at, name in zip(range(150, 185, 5), later):
+        steps += [(float(at), {"tool": "spawn_agent", "status": "completed", "receiver_thread_ids": [name]}),
+                  (at + 2.0, {"tool": "wait", "agents_states": {name: {"status": "completed"}}})]
+    steps.append((200.0, {"tool": "wait", "agents_states": {"B": {"status": "completed"}}}))
+    live, records = LiveRun(), []
+    for seq, (now, item) in enumerate(steps, start=1):
+        live.codex_collab(f"call-{seq}", item, now, done=True)
+        records.append(_agents(live, seq, now))
+    (run,) = _view(tmp_path, [*_frames(*records), ["end", None], RUN])
+    assert run["badge"] == "REPLAY"
+    assert [row[2] for row in _agent_rows(run)] == ["finished · 42s", "finished · 1m 40s"] + ["finished · 2.0s"] * 7
+
+
+@needs_node
 def test_a_finished_sub_agent_shows_how_long_it_ran(tmp_path: Path) -> None:
     live = LiveRun()
     live.tool_use("Task", "t", {"subagent_type": "Explore", "description": "find callers"}, 100.0)

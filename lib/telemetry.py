@@ -1954,6 +1954,7 @@ class LiveRun:
         self.plan: list[dict] = []
         self.last_done: str | None = None
         self.subagents: dict[str, dict] = {}
+        self._spawned = 0
         self._tasks: dict[str, str] = {}  # a stream task id -> the sub-agent's tool_use id
         self._creating: dict[str, dict] = {}  # a TaskCreate call -> its item, until its id comes back
         self._agy_boundaries: dict[str, tuple[str | None, str | None]] = {}
@@ -2077,6 +2078,8 @@ class LiveRun:
         })
 
     def _remember_subagent(self, ident: str, agent: dict) -> None:
+        self._spawned += 1
+        agent["id"] = self._spawned
         self.subagents[ident] = agent
         if len(self.subagents) > MAX_TRACKED:
             done = next((key for key, agent in self.subagents.items() if agent["status"] != "running"), None)
@@ -2312,6 +2315,7 @@ class LiveRun:
             "subagents": json.dumps(
                 [
                     {
+                        "id": agent["id"],
                         "kind": text(agent["kind"], LABEL_LIMIT),
                         "description": text(agent["description"]),
                         "status": agent["status"],
