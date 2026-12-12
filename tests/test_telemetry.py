@@ -1797,16 +1797,16 @@ def test_claude_subagents_fixture_fills_the_live_run() -> None:
     assert live["last_finished"] == "Write the fixture tests in [path]"
     assert live["subagents"] == [
         # background: the launch acknowledgement leaves it running; task_notification finishes it
-        {"kind": "Explore", "description": "Find the stream parser", "status": "finished",
+        {"id": 1, "kind": "Explore", "description": "Find the stream parser", "status": "finished",
          "started_at": 1003.0, "finished_at": 1015.0},
         # run_in_background false: its tool_result is the finish, an error result is a failure
-        {"kind": "general-purpose", "description": "Check the CI config", "status": "failed",
+        {"id": 2, "kind": "general-purpose", "description": "Check the CI config", "status": "failed",
          "started_at": 1012.0, "finished_at": 1013.0},
         # finished, resumed by SendMessage (matched by task id), then stopped
-        {"kind": "Plan", "description": "Review the diff", "status": "failed",
+        {"id": 3, "kind": "Plan", "description": "Review the diff", "status": "failed",
          "started_at": 1016.0, "finished_at": 1023.0},
         # no subagent_type: Claude Code's default; still running when the stream ends
-        {"kind": "general-purpose", "description": "Summarize the run", "status": "running",
+        {"id": 4, "kind": "general-purpose", "description": "Summarize the run", "status": "running",
          "started_at": 1024.0, "finished_at": None},
     ]
     assert json.loads(summary.row()["tool_calls"]) == {"Agent": 4, "TodoWrite": 3, "Bash": 1, "SendMessage": 1}
@@ -1818,7 +1818,7 @@ def test_a_resumed_subagent_runs_again_until_its_next_notification() -> None:
     resumed = next(index for index, event in enumerate(lines) if event.get("tool_use_id") == "toolu_send")
     summary = _feed(Summary("claude", Scrubber({})), *lines[: resumed + 1])
     review = [agent for agent in _live(summary)["subagents"] if agent["description"] == "Review the diff"]
-    assert review == [{"kind": "Plan", "description": "Review the diff", "status": "running",
+    assert review == [{"id": 3, "kind": "Plan", "description": "Review the diff", "status": "running",
                        "started_at": 1016.0, "finished_at": None}]
 
 
@@ -2061,10 +2061,10 @@ def test_codex_collab_reports_only_subagent_kind_and_status(tmp_path: Path) -> N
     spawn_at = next(index for index, event in enumerate(events) if event.get("item", {}).get("tool") == "spawn_agent")
     summary = _feed(Summary("codex", Scrubber({})), *events[:spawn_at + 1])
     assert _live(summary)["subagents"] == [
-        {"kind": "general-purpose", "description": "", "status": "running",
+        {"id": 1, "kind": "general-purpose", "description": "", "status": "running",
          "started_at": 1006.0, "finished_at": None}]
     summary.feed(events[spawn_at + 1], 1007.0)
-    expected = [{"kind": "general-purpose", "description": "", "status": "finished",
+    expected = [{"id": 1, "kind": "general-purpose", "description": "", "status": "finished",
                  "started_at": 1006.0, "finished_at": 1007.0}]
     assert _live(summary)["subagents"] == expected
     summary.feed(events[spawn_at + 1], 1009.0)
@@ -2368,7 +2368,7 @@ def test_the_old_task_tool_finishes_on_its_result() -> None:
         _use("t1", "Task", {"description": "Legacy helper", "subagent_type": "general-purpose", "prompt": "PROMPT-SENTINEL"}),
         _result("t1", "RESULT-SENTINEL"),
     )
-    assert _live(summary)["subagents"] == [{"kind": "general-purpose", "description": "Legacy helper",
+    assert _live(summary)["subagents"] == [{"id": 1, "kind": "general-purpose", "description": "Legacy helper",
                                             "status": "finished", "started_at": 1000.0, "finished_at": 1001.0}]
 
 
@@ -2396,7 +2396,7 @@ def test_a_malformed_todo_input_is_dropped_and_counters_still_update(data: dict)
     assert summary.events == 7
     assert json.loads(summary.row()["tool_calls"]) == {"TodoWrite": 2, "TaskUpdate": 1, "Agent": 1}
     live = _live(summary)
-    assert live["subagents"] == [{"kind": "general-purpose", "description": "", "status": "running",
+    assert live["subagents"] == [{"id": 1, "kind": "general-purpose", "description": "", "status": "running",
                                   "started_at": 1002.0, "finished_at": None}]
 
 
@@ -6522,3 +6522,38 @@ def test_steer_transition_lines_leave_the_summary_untouched(fed) -> None:
     assert summary.row(now=2000.0) == before
     summary.feed({"type": "mystery"}, 1500.0)
     assert summary.row(now=2000.0)["events"] == before["events"] + 1
+
+
+def test_replay_adoption_keeps_redactions_from_prior_off_rail_subagent_updates(tmp_path: Path) -> None:
+    secret = "plum orchard marker"
+    launches = {"type": "assistant", "message": {"id": "m-launch", "content": [
+        {"type": "tool_use", "id": f"a{n}", "name": "Agent", "input": {
+            "description": f"check {secret}" if n == 0 else f"helper {n}",
+            "subagent_type": "Explore", "run_in_background": True}}
+        for n in range(9)
+    ]}}
+    before = [launches, *(_result(f"a{n}", "launched") for n in range(9))]
+    first, db, _, _ = _session(
+        tmp_path, environ={"SYNTHETIC_KEY": secret}, observe_only=True, defer_replay_truncate=True,
+    )
+    first.consume(io.BytesIO(_stream(*before)))
+    first.flush()
+    first.raw_log.close()
+    first.replay.close()
+    prior = _replay(tmp_path)
+    hidden = [row for event in prior for row in event.get("updates", []) if row["id"] == 1]
+    assert hidden and all(secret not in row["description"] for row in hidden)
+
+    adopted, _, _, messages = _session(tmp_path, environ={}, observe_only=True, defer_replay_truncate=True)
+    done = {"type": "system", "subtype": "task_notification", "tool_use_id": "a0", "status": "completed"}
+    adopted.consume(io.BytesIO(_stream(*before, done)))
+    adopted.finish(0)
+    assert messages == []
+    events = _replay(tmp_path)
+    finished = [
+        row for event in events for row in [*event.get("subagents", []), *event.get("updates", [])]
+        if row["id"] == 1 and row["status"] == "finished"
+    ]
+    assert finished
+    assert secret not in json.dumps(events)
+    assert secret not in json.dumps(_row(db))

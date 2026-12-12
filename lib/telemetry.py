@@ -169,7 +169,7 @@ import threading
 import time
 import urllib.parse
 from collections import Counter, deque
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import IO, Any, Literal, NamedTuple, TypeVar
@@ -1090,16 +1090,21 @@ def _extract_prior_redacted(parsed: dict[str, Any]) -> tuple[str, dict[str, Any]
             return "live", {"kind": "plan", "plan": plan}
         return None
     if kind == "subagent":
-        subagents = parsed.get("subagents")
-        if isinstance(subagents, list) and any(
+        rows = {
+            column: value
+            for column in ("subagents", "updates")
+            if isinstance(value := parsed.get(column), list)
+        }
+        if any(
             isinstance(item, dict)
             and (
                 (isinstance(item.get("kind"), str) and HIDDEN in item["kind"])
                 or (isinstance(item.get("description"), str) and HIDDEN in item["description"])
             )
-            for item in subagents
+            for column in rows.values()
+            for item in column
         ):
-            return "live", {"kind": "subagent", "subagents": subagents}
+            return "live", {"kind": "subagent", **rows}
         return None
     if kind in ("tool_start", "tool_end", "error"):
         title = parsed.get("title")
@@ -1954,6 +1959,7 @@ class LiveRun:
         self.plan: list[dict] = []
         self.last_done: str | None = None
         self.subagents: dict[str, dict] = {}
+        self._spawned = 0
         self._tasks: dict[str, str] = {}  # a stream task id -> the sub-agent's tool_use id
         self._creating: dict[str, dict] = {}  # a TaskCreate call -> its item, until its id comes back
         self._agy_boundaries: dict[str, tuple[str | None, str | None]] = {}
@@ -2077,6 +2083,8 @@ class LiveRun:
         })
 
     def _remember_subagent(self, ident: str, agent: dict) -> None:
+        self._spawned += 1
+        agent["id"] = self._spawned
         self.subagents[ident] = agent
         if len(self.subagents) > MAX_TRACKED:
             done = next((key for key, agent in self.subagents.items() if agent["status"] != "running"), None)
@@ -2296,32 +2304,29 @@ class LiveRun:
         }
 
     def row(self, scrub: Callable[..., str]) -> dict[str, Any]:
-        scrub_live = getattr(scrub, "scrub_live", None)
-        if callable(scrub_live):
-            def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
-                return scrub_live(value, limit) if value else ""
-        else:
-            def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
-                return cut_host_paths(scrub(value, limit)) if value else ""
-
+        text = _live_text(scrub)
         current_task = self.current_task_raw()
         return {
             "plan": json.dumps([{"text": text(item["text"]), "status": item["status"]} for item in self._window()]),
             "current_task": text(current_task),
             "last_finished": text(self.last_done),
-            "subagents": json.dumps(
-                [
-                    {
-                        "kind": text(agent["kind"], LABEL_LIMIT),
-                        "description": text(agent["description"]),
-                        "status": agent["status"],
-                        "started_at": agent["started_at"],
-                        "finished_at": agent["finished_at"],
-                    }
-                    for agent in self._kept_subagents()
-                ]
-            ),
+            "subagents": json.dumps(self.subagent_rows(scrub, self._kept_subagents())),
         }
+
+    @staticmethod
+    def subagent_rows(scrub: Callable[..., str], agents: Iterable[dict]) -> list[dict[str, Any]]:
+        text = _live_text(scrub)
+        return [
+            {
+                "id": agent["id"],
+                "kind": text(agent["kind"], LABEL_LIMIT),
+                "description": text(agent["description"]),
+                "status": agent["status"],
+                "started_at": agent["started_at"],
+                "finished_at": agent["finished_at"],
+            }
+            for agent in agents
+        ]
 
     def _window(self) -> list[dict]:
         """PLAN_ITEMS items: from up to two before the one in progress, else the first."""
@@ -2338,6 +2343,17 @@ class LiveRun:
         room = SUBAGENTS - len(kept)
         chosen = {id(agent) for agent in kept + (ended[len(ended) - room :] if room else [])}
         return [agent for agent in agents if id(agent) in chosen]
+
+
+def _live_text(scrub: Callable[..., str]) -> Callable[..., str]:
+    scrub_live = getattr(scrub, "scrub_live", None)
+    if callable(scrub_live):
+        def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
+            return scrub_live(value, limit) if value else ""
+    else:
+        def text(value: str | None, limit: int = TASK_TEXT_LIMIT) -> str:
+            return cut_host_paths(scrub(value, limit)) if value else ""
+    return text
 
 
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash"})
@@ -3726,6 +3742,7 @@ class Summary:
         self.receipt_scenarios: frozenset[str] = frozenset()
         self.receipt_ends: list[str] = []
         self._replay_live = {"plan": "[]", "subagents": "[]"}
+        self._replay_agents: dict[int, tuple[str, float | None]] = {}  # each sub-agent's state as replay last sent it
         self.scrub = scrub
         self.live = LiveRun() if text else None
         self.checkout_root = checkout_root
@@ -3979,17 +3996,27 @@ class Summary:
         return learned
 
     def _align_prior_subagents(self, prior_subagents: Sequence[Any]) -> bool:
+        """Learn what a prior run hid in sub-agent rows: by stable id, else by rail position."""
         if self.live is None:
             return False
         learn = getattr(self.scrub, "learn_prior_redaction", None)
         if not callable(learn):
             return False
+        by_id = {agent["id"]: agent for agent in self.live.subagents.values()}
         kept = self.live._kept_subagents()
-        if len(kept) != len(prior_subagents):
+        if all(isinstance(prior, dict) and isinstance(prior.get("id"), int) for prior in prior_subagents):
+            pairs = [(by_id.get(prior["id"]), prior) for prior in prior_subagents]
+        elif len(kept) == len(prior_subagents):
+            pairs = list(zip(kept, prior_subagents))
+        else:
             return False
         learned = False
-        for raw_agent, prior_agent in zip(kept, prior_subagents):
-            if not isinstance(prior_agent, dict) or prior_agent.get("status") != raw_agent.get("status"):
+        for raw_agent, prior_agent in pairs:
+            if (
+                raw_agent is None
+                or not isinstance(prior_agent, dict)
+                or prior_agent.get("status") != raw_agent.get("status")
+            ):
                 continue
             prior_kind = prior_agent.get("kind")
             if isinstance(prior_kind, str) and HIDDEN in prior_kind and raw_agent.get("kind"):
@@ -4008,9 +4035,10 @@ class Summary:
                 if isinstance(prior_plan, list):
                     learned = self._align_prior_plan(prior_plan)
             elif replay_kind == "subagent":
-                prior_subagents = prior_rec.get("subagents")
-                if isinstance(prior_subagents, list):
-                    learned = self._align_prior_subagents(prior_subagents)
+                for column in ("subagents", "updates"):
+                    prior_subagents = prior_rec.get(column)
+                    if isinstance(prior_subagents, list):
+                        learned |= self._align_prior_subagents(prior_subagents)
             if learned:
                 self._rescrub_accumulated()
         self._prune_prior_replay(seq)
@@ -4125,9 +4153,17 @@ class Summary:
                     dirty = {
                         column for column in ("plan", "subagents") if live[column] != self._replay_live[column]
                     }
+                    updates = self._off_rail_updates()
+                    if updates:
+                        dirty.add("subagents")
                     for column, replay_kind in (("plan", "plan"), ("subagents", "subagent")):
                         if column in dirty:
-                            seq = self.replay.emit(now, replay_kind, **{column: json.loads(live[column])})
+                            fields = {column: json.loads(live[column])}
+                            if column == "subagents":
+                                if updates:
+                                    fields["updates"] = self.live.subagent_rows(self.scrub, updates)
+                                self._sent_subagents(updates)
+                            seq = self.replay.emit(now, replay_kind, **fields)
                             self._replay_live[column] = live[column]
                             dirty.discard(column)
                             if (
@@ -4150,6 +4186,20 @@ class Summary:
             elif self.events > self._prior_row.events:
                 self._prior_row = None
                 self._maybe_finish_prior_redaction()
+
+    def _off_rail_updates(self) -> list[dict]:
+        """Sub-agents outside the rail snapshot whose state changed since replay last sent them."""
+        kept = {agent["id"] for agent in self.live._kept_subagents()}
+        return [
+            agent for agent in self.live.subagents.values()
+            if agent["id"] not in kept and self._replay_agents.get(agent["id"]) != (agent["status"], agent["finished_at"])
+        ]
+
+    def _sent_subagents(self, updates: list[dict]) -> None:
+        tracked = {agent["id"]: agent for agent in self.live.subagents.values()}
+        self._replay_agents = {ident: state for ident, state in self._replay_agents.items() if ident in tracked}
+        for agent in [*self.live._kept_subagents(), *updates]:
+            self._replay_agents[agent["id"]] = (agent["status"], agent["finished_at"])
 
     def _tool(self, name: str) -> str:
         """Count a call of the harness's tool `name`; its label for the step."""
