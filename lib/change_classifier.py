@@ -17,10 +17,13 @@ repository and ticket. `compare` counts only classified tickets, so a hold with
 no `ready` classification is not counted. `ship_holds` keeps only each ticket's
 current hold, so a hold that was later cleared is not seen.
 
-`drain` writes only `change_classifications`, in one transaction. It fails a
+`drain` writes only `change_classifications`. In one transaction it fails a
 pending row with `attempts >= 1` as `interrupted` and a pending row whose
 `input_json` is not the shape `enqueue` writes as `bad-input`, then deletes
-`ready`, `rejected` and `failed` rows not updated in `RETENTION_SECONDS`.
+`ready`, `rejected` and `failed` rows not updated in `RETENTION_SECONDS`. It then
+claims each other pending row (`attempts = 1`) in its own transaction, classifies
+it once outside any transaction against `base_url + "/chat/completions"`, and
+settles it as `ready`, `rejected` or `failed`.
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ import sqlite3
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from typing import TYPE_CHECKING, Literal, TypeVar, cast, get_args
 from urllib.error import URLError
 
@@ -497,6 +500,8 @@ def prediction_records(connection: sqlite3.Connection) -> list[dict[str, str | b
 
 @dataclass(frozen=True)
 class DrainSummary:
+    ready: int = 0
+    rejected: int = 0
     failed: int = 0
     interrupted: int = 0
     deleted: int = 0
@@ -536,7 +541,7 @@ def drain(
     transport: Transport | None = None,
     clock: Callable[[], float] = time.time,
 ) -> DrainSummary:
-    if not enabled(settings, environ):
+    if settings is None or not enabled(settings, environ):
         return DrainSummary()
     with drain_lock(db_path, DRAIN_LOCK_SUFFIX) as taken:
         if not taken:
@@ -551,6 +556,8 @@ def drain(
                 return DrainSummary()
             now = clock()
             terminal = sorted(LEDGER_STATUSES - {"pending"})
+            counts = dict.fromkeys(LEDGER_STATUSES, 0)
+            queued: list[tuple[tuple[str, str, str], list[dict[str, str]], bool]] = []
             with immediate(connection):
                 interrupted = connection.execute(
                     f"UPDATE {CHANGE_CLASSIFICATIONS_TABLE} SET status = 'failed', detail = 'interrupted', "
@@ -564,15 +571,68 @@ def drain(
                 ).rowcount
                 pending = connection.execute(
                     f"SELECT repo, ticket_id, head, input_json FROM {CHANGE_CLASSIFICATIONS_TABLE} "
-                    "WHERE status = 'pending' AND attempts = 0"
+                    "WHERE status = 'pending' AND attempts = 0 ORDER BY created_at, repo, ticket_id, head"
                 ).fetchall()
-                failed = 0
                 for repo, ticket_id, head, input_json in pending:
-                    if _stored_input(input_json) is None:
-                        failed += connection.execute(
-                            f"UPDATE {CHANGE_CLASSIFICATIONS_TABLE} SET status = 'failed', detail = 'bad-input', "
-                            "updated_at = ? WHERE repo = ? AND ticket_id = ? AND head = ? "
-                            "AND status = 'pending' AND attempts = 0",
-                            (now, repo, ticket_id, head),
-                        ).rowcount
-    return DrainSummary(failed=failed, interrupted=interrupted, deleted=deleted)
+                    key = (repo, ticket_id, head)
+                    stored = _stored_input(input_json)
+                    if stored is None:
+                        counts["failed"] += _move(
+                            connection, key, "failed", claimed=0, attempts=0, now=now, detail="bad-input"
+                        )
+                    else:
+                        queued.append((key, *stored))
+            config = ClassifierConfig(
+                settings.base_url.rstrip("/") + "/chat/completions",
+                environ[settings.api_key_env],
+                settings.model,
+                settings.timeout_seconds,
+            )
+            for key, messages, scope_check in queued:
+                with immediate(connection):
+                    if not _move(connection, key, "pending", claimed=0, attempts=1, now=clock()):
+                        continue
+                outcome = classify_messages(config, messages, scope_check, transport)
+                with immediate(connection):
+                    if isinstance(outcome, Classified):
+                        counts["ready"] += _move(
+                            connection, key, "ready", claimed=1, attempts=1, now=clock(), result=outcome.result
+                        )
+                    else:
+                        status: LedgerStatus = "rejected" if isinstance(outcome, Rejected) else "failed"
+                        counts[status] += _move(
+                            connection, key, status, claimed=1, attempts=1, now=clock(), detail=outcome.reason
+                        )
+    return DrainSummary(
+        ready=counts["ready"],
+        rejected=counts["rejected"],
+        failed=counts["failed"],
+        interrupted=interrupted,
+        deleted=deleted,
+    )
+
+
+def _move(
+    connection: sqlite3.Connection,
+    key: tuple[str, str, str],
+    status: LedgerStatus,
+    *,
+    claimed: int,
+    attempts: int,
+    now: float,
+    detail: str | None = None,
+    result: Classification | None = None,
+) -> int:
+    flags = (
+        (result.risk_level, result.needs_human_risk, result.needs_human_decision, result.ok_scope_preserved,
+         result.confidence, json.dumps(asdict(result), sort_keys=True))
+        if result
+        else (None,) * 6
+    )
+    return connection.execute(
+        f"UPDATE {CHANGE_CLASSIFICATIONS_TABLE} SET status = ?, attempts = ?, detail = ?, risk_level = ?, "
+        "needs_human_risk = ?, needs_human_decision = ?, ok_scope_preserved = ?, confidence = ?, "
+        "payload_json = ?, updated_at = ? "
+        "WHERE repo = ? AND ticket_id = ? AND head = ? AND status = 'pending' AND attempts = ?",
+        (status, attempts, detail, *flags, now, *key, claimed),
+    ).rowcount
