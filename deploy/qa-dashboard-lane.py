@@ -694,6 +694,8 @@ def append(run: Path, job: str, fields: dict | None = None) -> int:
     record = {"seq": seq, "ts": time.time(), **(fields or {"kind": "assistant", "text": f"frame {seq}"})}
     with stream.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\n")
+    with sqlite3.connect(run / "orch.db") as connection:
+        connection.execute("UPDATE job_telemetry SET last_event_at = ? WHERE job_id = ?", (record["ts"], job))
     return seq
 
 
