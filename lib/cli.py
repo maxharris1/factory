@@ -315,10 +315,12 @@ eval-report --db PATH --baseline PATH
   snapshot's QA section, split by runner. Both must be plain SQLite
   files; gunzip -k a .db.gz snapshot first.
 
-eval-corpus export --db PATH [--since TIME] [--until TIME] --out PATH
+eval-corpus export --db PATH [--since TIME] [--until TIME] [--repo PATH]
+                   --out PATH
   Open an orch.db snapshot read-only and write sorted JSONL for tickets
   shipped within the bounds (UTC, YYYY-MM-DDTHH:MM:SSZ). Clean tickets
   need seven days of observation by --until or the latest transition.
+  --repo fills files and a missing summary from read-only git show.
 
 eval-corpus score --corpus PATH --predictions PATH [--min-recall FLOAT]
                   [--max-fp-rate FLOAT] [--json]

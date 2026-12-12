@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import subprocess
 from contextlib import closing
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 
 from lib import cli, epoch
 from lib.feeder import store as feeder
+from lib.redact import redact
 from tests.test_dashboard import make_db
 from tests.test_post_ship import DAY, HEAD, REPO, _item, _main_fix, _merged, _ship
 
@@ -336,3 +338,67 @@ def test_export_rejects_bad_time_and_missing_database(snapshot, tmp_path, capsys
     assert _export(missing, out) == 1
     assert str(missing) in capsys.readouterr().err
     assert not missing.exists() and not out.exists()
+
+
+def _git(repo: Path, *args: str) -> str:
+    config = ("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false")
+    return subprocess.run(
+        ["git", "-C", str(repo), *config, *args], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def test_export_with_repo_fills_files_and_missing_summary_without_touching_git(snapshot, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    for name in ("z.py", "a/b.py", "ops@example.org.txt", "old.py"):
+        (repo / name).parent.mkdir(exist_ok=True)
+        (repo / name).write_text("x\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "mv", "old.py", "new.py")
+    for name in ("z.py", "a/b.py", "ops@example.org.txt"):
+        (repo / name).write_text("y\n")
+    _git(repo, "commit", "-qam", "Contact dev@example.org about #14")
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        _merged(db, "14", sha.upper())
+        _merged(db, "11", "f" * 40)
+    status = _git(repo, "status", "--porcelain")
+
+    first, second = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    assert _export(snapshot, first, "--repo", str(repo)) == _export(snapshot, second, "--repo", str(repo)) == 0
+    assert first.read_bytes() == second.read_bytes()
+    assert _git(repo, "status", "--porcelain") == status
+    assert _git(repo, "rev-parse", "HEAD").strip() == sha
+
+    rows = {row["ticket_id"]: row for row in map(json.loads, first.read_bytes().splitlines())}
+    assert rows["14"]["files"] == ["[redacted-email]", "a/b.py", "new.py", "old.py", "z.py"]
+    assert rows["14"]["summary"] == "Contact [redacted-email] about #14"
+    assert (rows["11"]["files"], rows["11"]["summary"]) == ([], "")
+    assert (rows["12"]["files"], rows["12"]["summary"]) == ([], "Contact [redacted-email] with [redacted-token]")
+    assert rows["13"]["files"] == []
+
+
+def test_export_with_repo_lists_real_paths_git_would_quote(snapshot, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    names = (
+        "café.txt", "test@example.org", "z.md", 'say "hi"\t.txt', "back\\slash.txt", "two\nlines.txt",
+        "a\rb.txt", "a\nb.txt", "c\r\nd.txt", "test@\rexample.org",
+    )
+    for name in names:
+        (repo / name).write_text("x\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "Ajouter café")
+    sha = _git(repo, "rev-parse", "HEAD").strip()
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        _merged(db, "14", sha)
+
+    out = tmp_path / "corpus.jsonl"
+    assert _export(snapshot, out, "--repo", str(repo)) == 0
+    rows = {row["ticket_id"]: row for row in map(json.loads, out.read_bytes().splitlines())}
+    assert rows["14"]["files"] == sorted(map(redact, names))
+    assert rows["14"]["files"][:4] == ["[redacted-email]", "[redacted-email]", "a\nb.txt", "ab.txt"]
+    assert rows["14"]["summary"] == "Ajouter café"
