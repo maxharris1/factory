@@ -753,8 +753,9 @@ class DispatcherBase:
                             else replace(picks, builder=fresh_builder, planner=planner)
                         )
 
-        if picks is not None and central is not None:
-            if not named_builder and built_by is actual_built_by:
+        built_outside_queue = str(row["action"]) == "review" and not actual_executed
+        if picks is not None and central is not None and (base.routing is not None or mix_active):
+            if not named_builder and not built_outside_queue and built_by is actual_built_by:
                 built_by = _live_pick(built_by, *routed_pool(build_role, routing=central, factory=base))
             if not named_reviewer:
                 reviewer_pick = _live_pick(picks.reviewer, *routed_pool("review", routing=central, factory=base))

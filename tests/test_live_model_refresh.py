@@ -4,8 +4,8 @@ import pytest
 
 from lib.dispatch.types import RouteError
 from lib.factory_md import FactoryRouting
-from lib.role_router import Candidate
-from tests.test_dispatcher import comment, ticket
+from lib.role_router import Candidate, RoutingConfig
+from tests.test_dispatcher import comment, factory, ticket
 from tests.test_routing_review_off import ROUTED, _enqueue_review, _go, _jobs, _rig, _save_settings
 
 BUILD = Candidate("claude", "claude-opus-5-5", "medium")
@@ -125,3 +125,44 @@ def test_refresh_excludes_both_actual_and_prospective_builder_families(tmp_path,
     _save_settings(queue, config, _pools(changed, REVIEW, BUILD), now=102, expect=version)
     with pytest.raises(RouteError, match="same-family"):
         dispatcher._routed(tracked)
+
+
+def test_outside_queue_builder_keeps_its_family_for_review(tmp_path, monkeypatch):
+    dispatcher, queue, _, _ = _rig(tmp_path, monkeypatch)
+    build_pool = (Candidate("cursor", "gpt-6.2-astra", "high"),)
+    roles = {
+        role: build_pool for role in ("build", "build:feature", "plan", "plan:light")
+    } | {"review": (REVIEW, Candidate("cursor", "grok-4.7-xhigh", "high"))}
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: RoutingConfig("medium", roles))
+    route = {
+        "builder": "cursor",
+        "builder_model": "grok-4.7-xhigh",
+        "reviewer": REVIEW.harness,
+        "reviewer_model": REVIEW.model,
+    }
+    _enqueue_review(queue, recipient="codex", builder="cursor", routing=route)
+
+    routed = dispatcher._routed(ticket(factory_config=ROUTED))
+    assert routed.router_picks.builder.model == "grok-4.7-xhigh"
+    assert routed.router_picks.reviewer == REVIEW
+
+
+def test_no_routing_repo_without_live_mix_keeps_stored_models(tmp_path, monkeypatch):
+    dispatcher, queue, _, _ = _rig(tmp_path, monkeypatch)
+    route = {
+        "builder": BUILD.harness,
+        "builder_model": BUILD.model,
+        "reviewer": REVIEW.harness,
+        "reviewer_model": "gpt-5-legacy",
+    }
+    _enqueue_review(queue, recipient="codex", routing=route)
+
+    routed = dispatcher._routed(ticket(factory_config=factory()))
+    assert routed.router_picks.reviewer == Candidate("codex", "gpt-5-legacy", None)
+    assert routed.factory.reviewer_model == "gpt-5-legacy"
+    assert routed.router_picks.builder.effort is None
+
+
+def test_no_routing_repo_with_live_mix_still_refreshes(tmp_path, monkeypatch):
+    routed = _after_change(tmp_path, monkeypatch, factory=factory())
+    assert (routed.router_picks.builder, routed.router_picks.reviewer) == (NEW_BUILD, NEW_REVIEW)
