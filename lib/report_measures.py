@@ -1,4 +1,5 @@
 import sqlite3
+from bisect import bisect_left
 from typing import NamedTuple
 
 from lib import epoch, post_ship
@@ -37,6 +38,7 @@ _TABLES = (
     "feeder_items",
     "feeder_main_fix",
     "shipped_outcomes",
+    "deploy_events",
     "review_events",
 )
 
@@ -73,12 +75,17 @@ def measures(
     capacity = {
         name: _capacity_window(timed, now - span, now, total_slots) for name, span in WINDOWS
     }
+    deploy_times = _deploy_times(connection, schema, now)
+    landing_to_prod = {
+        name: _landing_window(shipped_spans, deploy_times, now - span, now) for name, span in WINDOWS
+    }
     return {
         "wait_on_approver": wait,
         "flow": flow,
         "ci": ci,
         "shipped_hold": shipped_hold,
         "capacity": capacity,
+        "landing_to_prod": landing_to_prod,
     }
 
 
@@ -298,6 +305,45 @@ def _capacity_window(
         "slot_hours_used": round(used / 3600, 1),
         "slot_hours_available": round(available / 3600, 1) if available else UNKNOWN,
         "jobs_timed": len(elapsed),
+    }
+
+
+def _deploy_times(connection: sqlite3.Connection, schema: Schema, now: float) -> dict[str, list[float]]:
+    times: dict[str, list[float]] = {}
+    if not _has(schema, deploy_events={"repo", "deployed_at"}):
+        return times
+    for repo, at in connection.execute(
+        "SELECT lower(repo), epoch(deployed_at) AS instant FROM deploy_events "
+        "WHERE instant <= ? ORDER BY instant",
+        (now,),
+    ):
+        times.setdefault(repo, []).append(at)
+    return times
+
+
+def _landing_window(
+    shipped_spans: dict[Key, tuple[float, float]],
+    deploy_times: dict[str, list[float]],
+    since: float,
+    now: float,
+) -> dict[str, object]:
+    latencies: list[float] = []
+    excluded = 0
+    for (repo, _), (ship_at, _) in shipped_spans.items():
+        times = deploy_times.get(repo)
+        if not times or not since <= ship_at <= now:
+            continue
+        index = bisect_left(times, ship_at)
+        if ship_at < times[0] or index == len(times):
+            excluded += 1
+        else:
+            latencies.append(times[index] - ship_at)
+    return {
+        "since": since,
+        "deploys": len(latencies),
+        "p50_seconds": _seconds(percentile(latencies, 0.5)),
+        "p90_seconds": _seconds(percentile(latencies, 0.9)),
+        "excluded": excluded,
     }
 
 
