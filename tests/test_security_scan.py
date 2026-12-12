@@ -1,3 +1,5 @@
+import subprocess
+
 import pytest
 
 from lib.security_scan import SURFACES, sensitive_surfaces
@@ -82,3 +84,80 @@ def test_sensitive_surfaces_deleted_file_uses_old_path():
 )
 def test_sensitive_surfaces_benign(changed, diff):
     assert sensitive_surfaces(changed, diff) == ()
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["lib/authorization.py", "lib/oauth2.py", "lib/authorize.py", "lib/authz.py", "lib/auth_v2.py",
+     "web/useAuth.ts", "ui/LoginForm.tsx", "lib/logins.py", "lib/session2.py", "lib/sign_in.py"],
+)
+def test_sensitive_surfaces_auth_paths(path):
+    assert sensitive_surfaces([path]) == ("auth",)
+
+
+@pytest.mark.parametrize("path", ["lib/author.py", "lib/authors.py", "web/AuthorList.tsx", "lib/authorship.py"])
+def test_sensitive_surfaces_author_paths_are_not_auth(path):
+    assert sensitive_surfaces([path]) == ()
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "+    fd = os.open(path, os.O_RDONLY)",
+        '+    handle = path.open("rb")',
+        '+    with lock.open("a+", encoding="utf-8") as handle:',
+        '+    with path.open(encoding="utf-8") as handle:',
+        '+    with os.fdopen(fd, "wb") as handle:',
+        "+    with io.open(p) as handle:",
+        "+    with tokenize.open(path) as handle:",
+    ],
+)
+def test_sensitive_surfaces_file_opens(line):
+    assert sensitive_surfaces(["lib/x.py"], _diff("lib/x.py", line)) == ("file-io",)
+
+
+def test_sensitive_surfaces_url_opener_is_not_file_io():
+    line = "+    with opener.open(request, timeout=5) as response:"
+    assert sensitive_surfaces(["lib/x.py"], _diff("lib/x.py", line)) == ()
+
+
+def _git_diff(tmp_path, edits):
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
+
+    git("init", "-q")
+    for path in edits:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("x = 1\n", encoding="utf-8")
+    git("add", ".")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    for path, added in edits.items():
+        with (tmp_path / path).open("a", encoding="utf-8") as stream:
+            stream.write(added + "\n")
+    return git("-c", "core.quotePath=true", "diff")
+
+
+def test_sensitive_surfaces_reads_quoted_git_paths(tmp_path):
+    diff = _git_diff(tmp_path, {"lib/café.py": "with open(path) as stream: pass"})
+    assert '"b/lib/caf\\303\\251.py"' in diff
+    assert sensitive_surfaces(["lib/café.py"], diff) == ("file-io",)
+
+
+def test_sensitive_surfaces_quoted_doc_hunk_is_not_charged_to_previous_file(tmp_path):
+    diff = _git_diff(tmp_path, {"app.py": "y = 2", "docs/résumé.md": "Run `subprocess.run(cmd)`."})
+    assert diff.index("app.py") < diff.index("docs/r")
+    assert sensitive_surfaces(["app.py", "docs/résumé.md"], diff) == ()
+
+
+def test_sensitive_surfaces_unparsed_header_does_not_inherit_previous_file():
+    diff = _diff("lib/x.py", "+y = 2") + 'diff --git "a/q" "b/q"\n--- odd\n+++ odd\n@@ -1 +1,2 @@\n+subprocess.run(cmd)\n'
+    assert sensitive_surfaces(["lib/x.py"], diff) == ()
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["ui/__tests__/login.tsx", "ui/__mocks__/auth.ts", "spec/login_spec.rb", "lib/conftest.py", "ui/login.test.mjs"],
+)
+def test_sensitive_surfaces_test_only_paths_are_benign(path):
+    diff = _diff(path, "+it('renders', () => expect(form).toBeDefined())", "+subprocess.run(cmd)")
+    assert sensitive_surfaces([path], diff) == ()
