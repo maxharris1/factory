@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import change_classifier
+from lib import change_classifier, eval_corpus
 from lib.change_classifier import ClassifierConfig, ClassifierInput, build_messages, classify, classify_messages
 from lib.dispatch.schema import StateSchema
 from lib.queue import SQLiteJobQueue
@@ -153,3 +153,101 @@ def test_classify_messages_sends_stored_messages(db: sqlite3.Connection, change:
 
     assert posted[0]["messages"] == [dict(m) for m in build_messages(change)]
     assert result == classify(config, change, send)
+
+
+def _classified(
+    db: sqlite3.Connection, repo: str, ticket: str, head: str, *,
+    status: str = "ready", risk: bool = False, decision: bool = False, at: float = 1.0,
+) -> None:
+    db.execute(
+        "INSERT INTO change_classifications (repo, ticket_id, head, status, input_json, policy_sources_json, "
+        "needs_human_risk, needs_human_decision, created_at, updated_at) VALUES (?, ?, ?, ?, '{}', '[]', ?, ?, ?, ?)",
+        (repo, ticket, head, status, risk, decision, at, at),
+    )
+
+
+def _hold(db: sqlite3.Connection, repo: str, ticket: str, reasons: str) -> None:
+    db.execute(
+        "INSERT INTO ship_holds (repo, ticket_id, head, approver, reasons, approve_comment_id, held_at) "
+        "VALUES (?, ?, 'h', 'max', ?, '1', 1)",
+        (repo, ticket, reasons),
+    )
+
+
+def _seed_buckets(db: sqlite3.Connection) -> None:
+    _classified(db, "org/repo", "1", "a1", risk=True, decision=True)
+    _hold(db, "org/repo", "1", "paths")
+    _classified(db, "org/repo", "2", "a2", risk=True)
+    _hold(db, "org/repo", "2", "label,paths")
+    _classified(db, "org/repo", "3", "a3", risk=True)
+    _classified(db, "org/repo", "4", "a4", decision=True)
+    _hold(db, "org/repo", "4", "paths,visual-qa-review")
+    _classified(db, "org/repo", "5", "a5")
+    _hold(db, "org/repo", "5", "label")
+    _classified(db, "org/repo", "6", "a6")
+    _hold(db, "org/repo", "9", "paths")
+    _classified(db, "org/repo", "10", "p", status="pending", risk=True, decision=True)
+    _classified(db, "org/repo", "11", "r", status="rejected", risk=True, decision=True)
+    _classified(db, "org/repo", "12", "f", status="failed", risk=True, decision=True)
+
+
+def test_compare_counts_each_bucket(db: sqlite3.Connection) -> None:
+    _seed_buckets(db)
+
+    assert change_classifier.compare(db) == change_classifier.Comparison(
+        both_held=2, classifier_only=1, hold_paths_only=1, neither=2, decision_flags=2
+    )
+
+
+def test_compare_newest_ready_row_wins(db: sqlite3.Connection) -> None:
+    _classified(db, "org/repo", "7", "old", risk=True, decision=True, at=1)
+    _classified(db, "org/repo", "7", "new", at=2)
+    _classified(db, "org/repo", "7", "newest", status="rejected", risk=True, decision=True, at=3)
+
+    assert change_classifier.compare(db) == change_classifier.Comparison(0, 0, 0, 1, 0)
+    assert change_classifier.prediction_records(db) == [{"id": "org/repo#7", "head": "new", "flagged": False}]
+
+
+def test_compare_folds_repo_case(db: sqlite3.Connection) -> None:
+    _classified(db, "Org/Repo", "7", "new", risk=True, at=2)
+    _classified(db, "org/repo", "7", "old", at=1)
+    _hold(db, "org/repo", "7", "paths")
+
+    assert change_classifier.compare(db) == change_classifier.Comparison(1, 0, 0, 0, 0)
+    assert change_classifier.prediction_records(db) == [{"id": "org/repo#7", "head": "new", "flagged": True}]
+
+
+def test_compare_missing_tables_count_as_empty(db: sqlite3.Connection) -> None:
+    _seed_buckets(db)
+    db.execute("DROP TABLE ship_holds")
+
+    assert change_classifier.compare(db) == change_classifier.Comparison(0, 3, 0, 3, 2)
+    with closing(sqlite3.connect(":memory:")) as bare:
+        assert change_classifier.compare(bare) == change_classifier.Comparison(0, 0, 0, 0, 0)
+        assert change_classifier.prediction_records(bare) == []
+
+
+def test_prediction_records_round_trip_through_eval_corpus(db: sqlite3.Connection, tmp_path: Path) -> None:
+    _classified(db, "Org/Repo", "7", "old", at=1)
+    _classified(db, "Org/Repo", "7", "new", risk=True, at=2)
+    _classified(db, "org/repo", "10", "b", at=1)
+    _classified(db, "a/b", "3", "c", risk=True, at=1)
+
+    records = change_classifier.prediction_records(db)
+
+    assert records == [
+        {"id": "a/b#3", "head": "c", "flagged": True},
+        {"id": "org/repo#10", "head": "b", "flagged": False},
+        {"id": "org/repo#7", "head": "new", "flagged": True},
+    ]
+    path = tmp_path / "predictions.jsonl"
+    path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    predictions = eval_corpus.read_jsonl(path, "predictions")
+    corpus = {
+        "a/b#3": {"id": "a/b#3", "label": "negative"},
+        "org/repo#7": {"id": "org/repo#7", "label": "positive"},
+        "org/repo#10": {"id": "org/repo#10", "label": "negative"},
+    }
+    result = eval_corpus.score(corpus, predictions)
+    assert (result.tp, result.fp, result.tn, result.fn) == (1, 1, 1, 0)
+    assert result.missing == result.extra == ()
