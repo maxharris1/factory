@@ -237,3 +237,29 @@ def test_stream_sub_agents_update_the_row_and_run_facts_stay_open_across_polls(t
     assert before["run"]["rows"][2] == ["sub-agents", "1 running"]
     assert after["run"]["rows"][2] == ["sub-agents", "1 finished \u00b7 1 failed"]
     assert after["run"]["facts"]["open"] is True
+
+
+@pytest.mark.parametrize(("passed", "failed"), [(None, None), (0, 0), (None, 3), (5, None)])
+def test_tests_card_keeps_a_neutral_bar_when_there_is_no_ratio(tmp_path: Path, passed, failed) -> None:
+    snapshot = _telemetry(_job_snapshot(tmp_path), test_runs=2, tests_passed=passed, tests_failed=failed)
+    (cards,) = _rail(tmp_path, snapshot, [CARDS])
+    assert cards["tests"]["bar"] == ["rr-none"]
+
+
+def _finished_replay(tmp_path: Path, recent: list) -> tuple[list, str]:
+    snapshot = _job_snapshot(tmp_path)
+    job = _finished_job(snapshot, True)
+    snapshot["telemetry"]["recent"] = [dict(r, job=job[:8]) for r in recent]
+    running = {"kind": "subagent", "seq": 1, "ts": 101, "subagents": [
+        {"id": 1, "kind": "Explore", "description": "a", "status": "running", "started_at": 100}]}
+    return _rail(tmp_path, snapshot, [*_frames(running), ["end", None], ["poll", {}], CARDS],
+                 HASH + "&job=" + job), job
+
+
+@pytest.mark.parametrize(("recent", "row"), [
+    ([{"finished": True, "subagents": [{"kind": "Explore", "description": "a", "status": "finished"}]}], "1 finished"),
+    ([], "no reading")])
+def test_a_finished_replay_keeps_its_sub_agents_from_telemetry_recent(tmp_path: Path, recent: list, row: str) -> None:
+    (cards,), _ = _finished_replay(tmp_path, recent)
+    assert cards["run"]["title"] == "This run · final"
+    assert cards["run"]["rows"][2] == ["sub-agents", row]

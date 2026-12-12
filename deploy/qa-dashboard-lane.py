@@ -199,6 +199,15 @@ DRAWER_PAUSED = "none"
 DRAWER_PAUSED_ATTENTION = {"quiet_seconds": 0, "stuck": False, "looping": False, "tests_failing": False, "paused": True}
 DRAWER_REPLAY_STEER = {"kind": "steer", "actor": "qa-approver", "op": "pause", "text": None, "status": "queued",
                        "pinned_to_pr": False}
+DRAWER_TELEMETRY = {
+    "live": {"test_runs": 2, "tests_passed": 48, "tests_failed": 1, "cost_usd": 0.42, "tokens_in": 184000,
+             "tokens_cached": 152720, "tokens_out": 9400, "commands": 7, "files_touched": 4,
+             "tool_calls": json.dumps({"Bash": 20, "Read": 9})},
+    DRAWER_REPLAY: {"test_runs": 1, "tests_passed": 3, "tests_failed": 0, "cost_usd": 0.31, "tokens_in": 96000,
+                    "tokens_cached": 68160, "tokens_out": 4100, "commands": 5, "files_touched": 2,
+                    "tool_calls": json.dumps({"Bash": 12}), "subagents": json.dumps(
+                        [{"kind": "explore", "description": "Map the replay", "status": "finished"}])},
+}
 DRAWER_PREFIX = "/session-drawer"
 LANE_COOKIE = "qa_lane"
 COMMENT_PATH = re.compile(r"/repos/([\w.-]+/[\w.-]+)/issues/(\d+)/comments")
@@ -481,7 +490,8 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
                     if record["kind"] == "browser":
                         (frames / f"{record['frame_id']}.jpg").write_bytes(DRAWER_FRAME)
             insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory,
-                             attention=DRAWER_PAUSED_ATTENTION if name == DRAWER_PAUSED else None)
+                             attention=DRAWER_PAUSED_ATTENTION if name == DRAWER_PAUSED else None,
+                             **DRAWER_TELEMETRY.get(name, {}))
         jobs[DRAWER_REPLAY] = connection.execute(
             "SELECT id FROM jobs WHERE repo = ? AND ticket_id = '4' AND action = 'build' AND state = 'done'", (REPO,),
         ).fetchone()[0]
@@ -490,7 +500,8 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
         frames.mkdir(parents=True)
         for record in DRAWER_REPLAY_BROWSER:
             (frames / f"{record['frame_id']}.jpg").write_bytes(DRAWER_FRAME)
-        insert_telemetry(connection, jobs[DRAWER_REPLAY], "claude", now, directory, finished_at=now - 30)
+        insert_telemetry(connection, jobs[DRAWER_REPLAY], "claude", now, directory, finished_at=now - 30,
+                         **DRAWER_TELEMETRY[DRAWER_REPLAY])
         seed_drawer_qa_lanes(connection, run, replay, now, live_qa)
     (run / "drawer.json").write_text(json.dumps(jobs), encoding="utf-8")
     for offset, record in DRAWER_TRANSCRIPT:
@@ -645,7 +656,7 @@ def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
 
 def insert_telemetry(
     connection: sqlite3.Connection, job: str, recipient: str, now: float, directory: Path | None,
-    finished_at: float | None = None, attention: dict | None = None, has_browser: bool = False,
+    finished_at: float | None = None, attention: dict | None = None, has_browser: bool = False, **fields: object,
 ) -> None:
     row = {
         "job_id": job, "bot": f"{recipient}-bot", "harness": recipient, "repo": REPO,
@@ -655,6 +666,7 @@ def insert_telemetry(
         "replay_dir": None if directory is None else str(directory), "finished_at": finished_at,
         "attention": None if attention is None else json.dumps(attention),
         "has_browser": 1 if has_browser else None,
+        **fields,
     }
     connection.execute(
         f"INSERT INTO job_telemetry ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",

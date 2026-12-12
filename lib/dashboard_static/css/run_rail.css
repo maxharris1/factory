@@ -11,6 +11,7 @@ button.rr-step:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .rr-tests-bar span{height:5px}
 .rr-tests-bar .rr-pass{background:var(--ok)}
 .rr-tests-bar .rr-fail{background:var(--bad)}
+.rr-tests-bar .rr-none{background:var(--line-hi)}
 .rr-tests{margin-top:6px}
 .rr-tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:6px}
 .rr-tile{padding:8px 10px;background:var(--bg);box-shadow:var(--elev)}
