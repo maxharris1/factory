@@ -1,6 +1,7 @@
 from dataclasses import replace
 from pathlib import Path
 import urllib.request
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -1063,30 +1064,47 @@ def test_security_scan_section_is_validated(tmp_path: Path, section: str, messag
     assert [finding.message for finding in findings] == [message]
 
 
+_ENDPOINT_SECTIONS = {
+    "security_scan": (SECURITY_SCAN_SECTION, "https://api.example.com/v1/chat/completions", _SCAN_HTTPS_MESSAGE),
+    "wait_brief": (WAIT_BRIEF_SECTION, "https://api.example.com/v1/chat/completions", _HTTPS_MESSAGE),
+}
+
+
+@pytest.mark.parametrize("field", sorted(_ENDPOINT_SECTIONS))
 @pytest.mark.parametrize(
-    "endpoint",
+    ("endpoint", "accepted"),
     [
-        "https://bad%20host.example/v1",
-        "https://bad%09host.example/v1",
-        "https://bad%0Ahost.example/v1",
-        "https://bad%00host.example/v1",
-        "https://api.example.com%20/v1",
-        "https://api.example.com/v1/a%20b",
+        ("https://bad%20host.example/v1", False),
+        ("https://bad%09host.example/v1", False),
+        ("https://bad%0Ahost.example/v1", False),
+        ("https://bad%00host.example/v1", False),
+        ("https://api.example.com%20/v1", False),
+        ("https://api.example.com%3Awrong/v1", False),
+        ("https://api.example.com%3A0/v1", False),
+        ("https://api.example.com%3A99999/v1", False),
+        ("https://api.example.com%3a8443/v1", False),
+        ("https://user%40api.example.com/v1", False),
+        ("https://api.example.com%2Fx/v1", False),
+        ("https://api.example.com%3Fx/v1", False),
+        ("https://api%2Eexample.com/v1", False),
+        ("https://api.example.com:8443/v1", True),
+        ("https://api.example.com/v1/a%20b", True),
     ],
 )
-def test_security_scan_endpoint_host_the_transport_decodes_has_no_whitespace(
-    tmp_path: Path, endpoint: str
+def test_endpoint_authority_is_validated_as_the_transport_decodes_it(
+    tmp_path: Path, field: str, endpoint: str, accepted: bool
 ) -> None:
-    section = SECURITY_SCAN_SECTION.replace("https://api.example.com/v1/chat/completions", endpoint)
-    config, findings = _driver_config(tmp_path, section)
+    section, default, message = _ENDPOINT_SECTIONS[field]
+    config, findings = _driver_config(tmp_path, section.replace(default, endpoint))
     host = urllib.request.Request(endpoint).host
-    if any(c.isspace() or not c.isprintable() for c in host):
-        assert config is None
-        assert [finding.message for finding in findings] == [_SCAN_HTTPS_MESSAGE]
-    else:
+    assert (host == urlsplit(endpoint).netloc) is accepted
+    if accepted:
         assert findings == []
-        assert config is not None and config.security_scan is not None
-        assert config.security_scan.endpoint == endpoint
+        assert config is not None
+        assert getattr(config, field).endpoint == endpoint
+    else:
+        assert config is None
+        assert [finding.message for finding in findings] == [message]
 
 
 def test_security_scan_findings_never_echo_a_literal_key(tmp_path: Path) -> None:
