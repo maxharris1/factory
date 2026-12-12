@@ -467,6 +467,27 @@ def test_reopen_truncates_timeline_and_removes_numeric_frames(tmp_path):
     assert _frames(directory) == ["000001.jpg", "notes.txt"]
 
 
+def test_resume_at_the_cap_evicts_the_oldest_plain_frame_and_never_reuses_a_missing_frame_id(tmp_path):
+    directory = tmp_path / "job"
+    store = _store(telemetry.ReplayTarget(directory), cap=6)
+    _add(store, b"aa")
+    _add(store, b"bb", key_moment=True)
+    _add(store, b"cc")
+    store.close()
+
+    store = _store(telemetry.ReplayTarget(directory), cap=6, resume=True)
+    assert _add(store, b"dd") == "000004"
+    assert _frames(directory) == ["000002.jpg", "000003.jpg", "000004.jpg"]
+    store.close()
+
+    (directory / "browser" / "frames" / "000004.jpg").unlink()
+    store = _store(telemetry.ReplayTarget(directory), cap=6, resume=True)
+    assert _add(store, b"ee") == "000005"
+    assert _add(store, b"ff") == "000006"
+    assert _frames(directory) == ["000002.jpg", "000005.jpg", "000006.jpg"]
+    assert [record["frame_id"] for record in _timeline(directory)] == [f"{seq:06d}" for seq in range(1, 7)]
+
+
 def test_unwritable_target_turns_store_off_with_one_line(tmp_path):
     (tmp_path / "job").write_text("not a directory")
     log: list[str] = []

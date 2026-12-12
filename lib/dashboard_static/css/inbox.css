@@ -71,6 +71,14 @@ a.in-own:hover{box-shadow:inset 0 0 0 1px #7dcfff}
 .in-waited{margin-left:auto;color:var(--text-2)}
 .in-waited b{color:#ff9e64}
 .in-card-title{margin:-10px 0 0;font-size:16px;line-height:1.4;font-weight:400;color:var(--text-2);overflow-wrap:anywhere}
+.in-qa{display:flex;flex-direction:column;gap:8px;padding:10px 14px;background:var(--dim)}
+.in-qa a{margin-left:auto;color:var(--accent)}
+.in-qa-block{min-height:calc(3 * 1.5em);font-size:13px;line-height:1.5}
+.in-qa-block p{margin:0;overflow-wrap:anywhere}
+.in-qa-test .qa-id{margin-right:4px;font-family:var(--mono)}
+.in-qa-obs{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;color:var(--text-2)}
+.in-qa-bar{background:var(--panel)}
+.in-qa-note{margin:0;font-size:13px;color:var(--text-2)}
 .in-ask{padding:14px 16px 16px;background:#0e0e14;box-shadow:0 0 0 1px rgba(255,158,100,.5)}
 .in-ask-top{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin-bottom:8px}
 .in-ask-top .lab{color:#ff9e64}
@@ -213,7 +221,7 @@ button.in-choice:focus-visible{outline:2px solid #7dcfff;outline-offset:2px}
 .in-cause{padding:14px 12px}
 .in-cause-link{margin-left:0;max-width:100%;overflow-wrap:anywhere}
 .in-fk,.in-fv{flex:1 1 100%}
-.in-act-send,.in-q-choice,.in-q-defaults,.in-card-head a,.in-skip,.in-cause-link,.in-bulk-btn,.in-bulk-cancel,.in-auth :is(a,button),.in-bulk-res a{min-height:44px;box-sizing:border-box;display:inline-flex;align-items:center}}
+.in-act-send,.in-q-choice,.in-q-defaults,.in-card-head a,.in-qa a,.in-skip,.in-cause-link,.in-bulk-btn,.in-bulk-cancel,.in-auth :is(a,button),.in-bulk-res a{min-height:44px;box-sizing:border-box;display:inline-flex;align-items:center}}
 .in-toast{position:fixed;left:16px;right:16px;bottom:44px;z-index:10;box-sizing:border-box;max-width:560px;margin:0 auto;display:flex;flex-direction:column;gap:10px;padding:12px 14px;background:#1f2230;box-shadow:0 0 0 1px #7dcfff,0 8px 24px rgba(0,0,0,.5);color:var(--text);font-size:14px;line-height:1.5}
 .in-toast[hidden]{display:none}
 .in-toast-item{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}

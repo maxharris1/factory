@@ -270,6 +270,7 @@ HELD_REPORT = {"scenarios": [
 ]}
 HELD_BASE_REPORT = {"scenarios": [{"id": "s-2", "result": "verified"}]}
 HELD_MISSING = "qa-4/recycled.png"
+HELD_MISMATCH = {"path": "qa-4/pass-test-output.txt", "reason": "sha256"}
 HELD_LANE_TRANSCRIPT = tuple(
     (offset, record) for offset, record in enumerate((
         {"kind": "assistant", "text": "Running the held ticket's QA scenarios."},
@@ -564,7 +565,8 @@ def write_held_evidence(root: Path) -> Path:
             (lane / sid / name).write_bytes(data)
             written.append({"path": f"{sid}/{name}", "size": len(data)})
     (lane / "result.json").write_text(json.dumps(HELD_REPORT))
-    (lane / "manifest.json").write_text(json.dumps({"files": [*written, {"path": HELD_MISSING, "size": 2048}]}))
+    (lane / "manifest.json").write_text(json.dumps({"files": [*written, {"path": HELD_MISSING, "size": 2048}],
+                                                    "mismatches": [HELD_MISMATCH]}))
     return folder
 
 
