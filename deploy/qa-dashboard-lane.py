@@ -180,6 +180,8 @@ TICKET_QA_TICKETS = (
     ("105", "merged", 1, None, ("intake", "building", "review", "ship", "merged")),
     ("106", "review", 0, None, ("intake", "review")),
     ("107", "review", 0, None, ("intake", "review")),
+    ("108", "waiting-external", 1, None,
+     ("intake", "questions", "building", "review", "ship", "waiting-external", "updating", "waiting-external")),
 )
 IN_FLIGHT = (("building", "build", "claude", "9000000003"),
              ("review", "review", "codex", "9000000004"),
@@ -1206,10 +1208,10 @@ def seed_ticket_qa(db: Path, evals: Path, now: float) -> dict:
     StateSchema(state_path=db, connect=queue.connect).initialize()
     with queue.connect() as connection:
         for ticket, state, review_round, stuck_reason, states in TICKET_QA_TICKETS:
-            at = walked(states, now)
+            at = [now - 50 - 100 * (len(states) - 1 - index) for index in range(len(states))]
             connection.execute(
                 "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, 'github', ?)",
-                (REPO, ticket, at["intake"]),
+                (REPO, ticket, at[0]),
             )
             connection.execute(
                 "INSERT INTO ticket_state (repo, ticket_id, gate_count, stuck, workflow_state, review_round, "
@@ -1219,7 +1221,7 @@ def seed_ticket_qa(db: Path, evals: Path, now: float) -> dict:
             connection.executemany(
                 "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
                 "VALUES (?, ?, ?, ?, ?, 'poller')",
-                [(REPO, ticket, before, after, at[after]) for before, after in zip((None, *states), states)],
+                [(REPO, ticket, before, after, when) for before, after, when in zip((None, *states), states, at)],
             )
     clock[0] = now - 80
     queue.enqueue(JobRequest(

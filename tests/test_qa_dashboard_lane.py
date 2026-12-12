@@ -439,6 +439,19 @@ def test_the_default_boot_serves_the_ticket_qa_site_for_all_five_kinds_and_hidde
         process.wait(timeout=10)
 
 
+def test_the_ticket_qa_site_walks_factory_108_through_an_update_and_back_on_charted_hops(tmp_path: Path) -> None:
+    (tmp_path / "evals").mkdir()
+    snapshot = _load_lane().seed_ticket_qa(tmp_path / "ticket-qa.db", tmp_path / "evals", time.time())
+    visits = snapshot["ticket_records"]["maxharris1/factory#108"]["visits"]
+    assert [visit["state"] for visit in visits][-3:] == ["waiting-external", "updating", "waiting-external"]
+    assert [visit["off_chart"] for visit in visits] == [False] * len(visits)
+    assert [visit["reason"] for visit in visits][-2:] == [
+        "PR waiting on an approver conflicts with base, update-from-main queued",
+        "trivial update, approval carried, back to waiting on an approver"
+        " or update fails once, back to the queue state",
+    ]
+
+
 def test_the_default_boot_serves_the_inbox_briefs_site_with_ready_neutral_and_polled_briefs(tmp_path: Path) -> None:
     process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="2")
     try:
