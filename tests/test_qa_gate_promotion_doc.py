@@ -27,8 +27,24 @@ def test_the_spec_states_the_report_then_block_rule() -> None:
 def test_a_stand_in_proof_does_not_count() -> None:
     rule = promotion_section()
     assert "A stand-in proof does not count" in rule
-    for stand_in in ("local rehearsal", "`verify-factory`", "test fake", "`qa-no-scenarios`", "`PARTIAL`"):
+    for stand_in in ("standalone rehearsal", "test fake", "`qa-no-scenarios`", "`PARTIAL`"):
         assert stand_in in rule, f"stand-in list is missing {stand_in}"
+
+
+def test_a_queued_live_pass_counts_whatever_verify_method_the_lane_uses() -> None:
+    rule = promotion_section()
+    assert "local rehearsal" not in rule
+    assert "scratch-DB run" not in rule
+    assert "dispatcher queued it" in rule
+    assert "`verify-factory`" in rule and "scratch state" in rule
+    assert "still counts" in rule
+
+
+def test_the_lane_environment_is_the_configured_environment_or_default_image() -> None:
+    rule = promotion_section()
+    assert "image other than the one `qa.runners` names" not in rule
+    assert "`environment`" in rule
+    assert "default image" in rule
 
 
 def test_the_flip_is_not_automatic_and_needs_max() -> None:
