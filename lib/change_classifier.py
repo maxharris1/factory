@@ -11,6 +11,11 @@ exactly the fields of `Classification`.
 pending classification per repository, ticket and head in the caller's
 transaction, storing only the redacted, capped messages and whether the reply
 must carry a scope check.
+
+`compare` and `prediction_records` read the newest `ready` row per lowercased
+repository and ticket. `compare` counts only classified tickets, so a hold with
+no `ready` classification is not counted. `ship_holds` keeps only each ticket's
+current hold, so a hold that was later cleared is not seen.
 """
 
 from __future__ import annotations
@@ -404,3 +409,64 @@ def enqueue(
         (inp.repo, inp.ticket_id, inp.head, json.dumps(stored), json.dumps(list(policy_sources)), now, now),
     )
     return cursor.rowcount == 1
+
+
+@dataclass(frozen=True)
+class Comparison:
+    both_held: int
+    classifier_only: int
+    hold_paths_only: int
+    neither: int
+    decision_flags: int
+
+
+def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
+    row = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
+    return row is not None
+
+
+def _newest_ready(connection: sqlite3.Connection) -> list[tuple[str, str, str, bool, bool]]:
+    if not _table_exists(connection, CHANGE_CLASSIFICATIONS_TABLE):
+        return []
+    rows = connection.execute(
+        f"""
+        SELECT key_repo, ticket_id, head, needs_human_risk, needs_human_decision FROM (
+            SELECT lower(repo) AS key_repo, ticket_id, head, needs_human_risk, needs_human_decision,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY lower(repo), ticket_id ORDER BY updated_at DESC, created_at DESC, head DESC
+                   ) AS position
+            FROM {CHANGE_CLASSIFICATIONS_TABLE}
+            WHERE status = 'ready'
+        )
+        WHERE position = 1
+        ORDER BY key_repo, ticket_id
+        """
+    )
+    return [(repo, ticket_id, head, bool(risk), bool(decision)) for repo, ticket_id, head, risk, decision in rows]
+
+
+def compare(connection: sqlite3.Connection) -> Comparison:
+    held: set[tuple[str, str]] = set()
+    if _table_exists(connection, "ship_holds"):
+        rows = connection.execute("SELECT lower(repo), ticket_id, reasons FROM ship_holds")
+        held = {(repo, ticket_id) for repo, ticket_id, reasons in rows if "paths" in reasons.split(",")}
+    both_held = classifier_only = hold_paths_only = neither = decision_flags = 0
+    for repo, ticket_id, _, flagged, decision in _newest_ready(connection):
+        hold = (repo, ticket_id) in held
+        if flagged and hold:
+            both_held += 1
+        elif flagged:
+            classifier_only += 1
+        elif hold:
+            hold_paths_only += 1
+        else:
+            neither += 1
+        decision_flags += decision
+    return Comparison(both_held, classifier_only, hold_paths_only, neither, decision_flags)
+
+
+def prediction_records(connection: sqlite3.Connection) -> list[dict[str, str | bool]]:
+    return [
+        {"id": f"{repo}#{ticket_id}", "head": head, "flagged": flagged}
+        for repo, ticket_id, head, flagged, _ in _newest_ready(connection)
+    ]
