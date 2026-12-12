@@ -822,8 +822,8 @@ Packets = dict[tuple[str, str], ShownWait]
 
 
 @contextlib.contextmanager
-def _drain_lock(db_path: Path) -> Iterator[bool]:
-    path = Path(f"{db_path.resolve()}{DRAIN_LOCK_SUFFIX}")
+def drain_lock(db_path: Path, suffix: str) -> Iterator[bool]:
+    path = Path(f"{db_path.resolve()}{suffix}")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_CREAT, 0o666), "rb") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -834,7 +834,7 @@ def _drain_lock(db_path: Path) -> Iterator[bool]:
 
 
 @contextlib.contextmanager
-def _immediate(connection: sqlite3.Connection) -> Iterator[None]:
+def immediate(connection: sqlite3.Connection) -> Iterator[None]:
     connection.execute("BEGIN IMMEDIATE")
     try:
         yield
@@ -856,7 +856,7 @@ def drain(
 ) -> DrainSummary:
     if not enabled(config, environ):
         return DrainSummary()
-    with _drain_lock(db_path) as taken:
+    with drain_lock(db_path, DRAIN_LOCK_SUFFIX) as taken:
         if not taken:
             return DrainSummary(busy=True)
         uri = db_path.resolve().as_uri() + "?mode=rw"
@@ -869,7 +869,7 @@ def drain(
                 return DrainSummary()
             now = clock()
             terminal = sorted(TERMINAL)
-            with _immediate(connection):
+            with immediate(connection):
                 interrupted = connection.execute(
                     f"UPDATE {WAIT_BRIEFS_TABLE} SET status = 'failed', detail = 'interrupted', updated_at = ? "
                     "WHERE status = 'pending' AND attempts >= 1",
@@ -927,10 +927,10 @@ def _settle(
     repo, ticket_id, key, input_json = row
     shown = packets.get((str(repo).casefold(), str(ticket_id)))
     if shown is None or shown.wait_key != key:
-        with _immediate(connection):
+        with immediate(connection):
             return _move(connection, row, "stale", claimed=0, attempts=0, detail="wait-changed", now=clock())
     brief_input = _brief_input(input_json)
-    with _immediate(connection):
+    with immediate(connection):
         live = ticket_wait(connection, repo, ticket_id)
         if live is None or live.wait is None or dashboard.wait_key(live.state, live.wait.as_dict()) != key:
             return _move(connection, row, "stale", claimed=0, attempts=0, detail="wait-changed", now=clock())
@@ -942,7 +942,7 @@ def _settle(
         result = generate(config, environ, brief_input, shown.packet, transport=transport)
     except Exception as exc:
         result = Failed(_failure_reason(exc))
-    with _immediate(connection):
+    with immediate(connection):
         if isinstance(result, Brief):
             return _move(
                 connection, row, "ready", claimed=1, attempts=1, detail=None, now=clock(),

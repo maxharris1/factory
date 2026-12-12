@@ -598,6 +598,15 @@ class _Browser:
         status, body = self.call(path, payload)
         return status, json.loads(body)
 
+    def sign_in(self, lane) -> None:
+        assert self.json("/api/signin", {})[1]["user_code"] == lane.AUTH_USER_CODE
+        deadline = time.monotonic() + 15
+        while (signed := self.json("/api/signin/poll", {})[1])["state"] == "pending":
+            assert time.monotonic() < deadline
+            time.sleep(0.5)
+        assert signed["login"] == "qa-approver"
+        self.csrf = signed["csrf"]
+
 
 def test_the_inbox_acts_lane_signs_in_as_qa_approver_and_sinks_a_queued_act_locally(tmp_path: Path) -> None:
     lane = _load_lane()
@@ -773,12 +782,7 @@ def test_the_inbox_acts_lane_offers_sign_in_on_every_row_card_while_signed_out(t
 def _signed_in_drawer(origin: str, lane) -> _Browser:
     browser = _Browser(origin)
     assert browser.call(f"{lane.DRAWER_PREFIX}/")[0] == 200
-    assert browser.json("/api/signin", {})[1]["user_code"] == lane.AUTH_USER_CODE
-    deadline = time.monotonic() + 15
-    while (signed := browser.json("/api/signin/poll", {})[1])["state"] == "pending":
-        assert time.monotonic() < deadline
-        time.sleep(0.5)
-    browser.csrf = signed["csrf"]
+    browser.sign_in(lane)
     return browser
 
 
@@ -990,6 +994,35 @@ def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -
     assert (base["kind"], base["has_stream"]) == ("base-check", False) and base["agent_url"]
     frames = run / "replay" / lane.HELD_LANES["head"] / "browser" / "frames"
     assert len({frame.read_bytes() for frame in frames.glob("*.jpg")}) == 4
+
+
+def test_the_sign_in_lane_spools_a_qa_ruling_on_the_held_run_and_inbox_acts_does_not(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path, free_port())
+    try:
+        origin = ready_url(process).rstrip("/")
+        browser = _signed_in_drawer(origin, lane)
+        page = browser.call(f"{lane.DRAWER_PREFIX}/")[1].decode()
+        run_id = re.search(r'<p id="drawer-qa-run">([0-9a-f]{32})</p>', page).group(1)
+        path = f"/api/qa/runs/{run_id}/ruling"
+        ruling = {"ruling": "wrong", "reason": "The base check failed too."}
+        assert browser.json(path, ruling) == (202, {"queued": True})
+
+        run = tmp_path / "lane" / "run"
+        (written,) = (run / "session-drawer" / "settings").iterdir()
+        request = json.loads(written.read_bytes())
+        assert {key: request[key] for key in ("target", "run_id", "actor", "ruling", "reason")} == {
+            "target": "qa-ruling", "run_id": run_id, "actor": "qa-approver", **ruling,
+        }
+
+        inbox_browser = _Browser(origin)
+        assert inbox_browser.call(f"{lane.INBOX_ACTS_PREFIX}/")[0] == 200
+        inbox_browser.sign_in(lane)
+        assert inbox_browser.json(path, ruling) == (404, {"error": "not-found"})
+        assert not (run / "inbox-acts" / "settings").exists()
+    finally:
+        process.kill()
+        process.wait(timeout=10)
 
 
 def test_the_session_drawer_emits_cloud_qa_checkpoints(tmp_path: Path) -> None:

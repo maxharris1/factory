@@ -143,7 +143,6 @@ TEXT = {
     "and": " and ",
     "days_ago": " days ago",
     "measures": "Worth measuring next",
-    "not_measured": "not measured yet",
     "digest": "Weekly failure & overrule digest",
     "scorecard": "RSI model scorecard",
     "latest_report": "latest weekly report",
@@ -422,7 +421,7 @@ class FactSpec(NamedTuple):
     format: str
 
 
-MEASURES: tuple[tuple[str, str, tuple[FactSpec, ...] | None], ...] = (
+MEASURES: tuple[tuple[str, str, tuple[FactSpec, ...]], ...] = (
     ("How long do I hold things up?", "Time a ticket waits on you", (
         FactSpec("median wait", "wait_on_approver", None, "p50_seconds", "duration"),
         FactSpec("90th percentile", "wait_on_approver", None, "p90_seconds", "duration"),
@@ -433,8 +432,13 @@ MEASURES: tuple[tuple[str, str, tuple[FactSpec, ...] | None], ...] = (
     ("How much of a ticket is waiting?", "Working time against total time", (
         FactSpec("median working share", "flow", None, "working_share_p50", "share"),
         FactSpec("shipped tickets timed", "flow", None, "tickets", "count"),
+        FactSpec("landing to prod median", "landing_to_prod", None, "p50_seconds", "duration"),
+        FactSpec("landing to prod 90th", "landing_to_prod", None, "p90_seconds", "duration"),
     )),
-    ("Is the capacity used?", "Share of slots busy", None),
+    ("Is the capacity used?", "Share of slots busy", (
+        FactSpec("slots busy", "capacity", None, "busy_share", "share"),
+        FactSpec("jobs timed", "capacity", None, "jobs_timed", "count"),
+    )),
     ("Does CI slow the line?", "Wait for a runner, and red runs", (
         FactSpec("runner wait median", "ci", None, "runner_wait_p50_seconds", "duration"),
         FactSpec("runner wait 90th", "ci", None, "runner_wait_p90_seconds", "duration"),
@@ -459,7 +463,7 @@ FORMATS: dict[str, Callable[[float], str]] = {
 class Measure(NamedTuple):
     question: str
     metric: str
-    facts: list[Fact] | None
+    facts: list[Fact]
 
 
 def _known(value: object) -> float | None:
@@ -575,12 +579,10 @@ def _leaf(snapshot: dict, window: Window, block: str, span: str | None, field: s
 def measures_view(snapshot: dict, window: Window = WINDOWS[0]) -> list[Measure]:
     measures = []
     for question, metric, specs in MEASURES:
-        facts = None
-        if specs is not None:
-            facts = []
-            for spec in specs:
-                value = _leaf(snapshot, window, spec.block, spec.span, spec.field)
-                facts.append(Fact(spec.label, None if value is None else FORMATS[spec.format](value)))
+        facts = []
+        for spec in specs:
+            value = _leaf(snapshot, window, spec.block, spec.span, spec.field)
+            facts.append(Fact(spec.label, None if value is None else FORMATS[spec.format](value)))
         measures.append(Measure(question, metric, facts))
     return measures
 
@@ -971,11 +973,8 @@ def _shipped_html(view: Shipped) -> str:
 
 
 def _measure_html(measure: Measure) -> str:
-    if measure.facts is None:
-        body = f'<span class="mc-rp-cap">{_e(TEXT["not_measured"])}</span>'
-    else:
-        body = "".join(f'<div class="mc-rp-mf"><span>{_e(fact.label)}</span>'
-                       f'<b>{_e(fact.value or TEXT["unknown"])}</b></div>' for fact in measure.facts)
+    body = "".join(f'<div class="mc-rp-mf"><span>{_e(fact.label)}</span>'
+                   f'<b>{_e(fact.value or TEXT["unknown"])}</b></div>' for fact in measure.facts)
     return (f'<div class="mc-rp-mcard"><span class="mc-rp-lab">{_e(measure.question)}</span>'
             f'<b class="mc-rp-metric">{_e(measure.metric)}</b>{body}</div>')
 

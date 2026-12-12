@@ -1,5 +1,7 @@
 from dataclasses import replace
 from pathlib import Path
+import urllib.request
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -7,6 +9,7 @@ from lib.orch_yml import (
     DEFAULT_JOB_TIMEOUT_MINUTES,
     POLL_SECONDS,
     DriverInbox,
+    SecurityScanSettings,
     WaitBriefConfig,
     load_orch_yml,
     resolve_job_timeout,
@@ -902,6 +905,9 @@ _MODEL_MESSAGE = "wait_brief.model must be a model name"
             _HTTPS_MESSAGE,
         ),
         ("wait_brief:\n" + _WAIT_BRIEF_KEY_ENV + _WAIT_BRIEF_MODEL, _HTTPS_MESSAGE),
+        (WAIT_BRIEF_SECTION.replace("api.example.com", "bad host.example"), _HTTPS_MESSAGE),
+        (WAIT_BRIEF_SECTION.replace("/chat/completions", "/chat completions"), _HTTPS_MESSAGE),
+        (WAIT_BRIEF_SECTION.replace("api.example.com", "bad%20host.example"), _HTTPS_MESSAGE),
         (WAIT_BRIEF_SECTION + "  timeout_seconds: 0\n", _TIMEOUT_MESSAGE),
         (WAIT_BRIEF_SECTION + "  timeout_seconds: 31\n", _TIMEOUT_MESSAGE),
         (WAIT_BRIEF_SECTION + '  timeout_seconds: "10"\n', _TIMEOUT_MESSAGE),
@@ -963,8 +969,190 @@ def test_wait_brief_api_key_env_is_a_secret_env_name(tmp_path: Path) -> None:
     assert config.secret_env_names == baseline.secret_env_names + ("WAIT_BRIEF_API_KEY",)
 
 
-def test_shipped_files_leave_wait_brief_off() -> None:
+def test_shipped_files_leave_wait_brief_and_security_scan_off() -> None:
     for name in ("orch.yml", "config/orch.example.yml"):
         config, _findings = load_orch_yml(ROOT / name, allow_placeholders=True)
         assert config is not None
         assert config.wait_brief is None
+        assert config.security_scan is None
+
+
+_SCAN_ENDPOINT = "  endpoint: https://api.example.com/v1/chat/completions\n"
+_SCAN_KEY_ENV = "  api_key_env: SECURITY_SCAN_API_KEY\n"
+_SCAN_MODEL = "  model: some-small-model\n"
+SECURITY_SCAN_SECTION = "security_scan:\n  mode: report\n" + _SCAN_ENDPOINT + _SCAN_KEY_ENV + _SCAN_MODEL
+_SCAN_MODE_MESSAGE = "security_scan.mode must be off or report"
+_SCAN_HTTPS_MESSAGE = "security_scan.endpoint must be an https URL"
+_SCAN_KEY_ENV_MESSAGE = "security_scan.api_key_env must be an environment variable name"
+_SCAN_MODEL_MESSAGE = "security_scan.model must be a model name"
+_SCAN_TIMEOUT_MESSAGE = "security_scan.timeout_seconds must be an integer from 1 to 60"
+
+
+def test_security_scan_report_section_parses(tmp_path: Path) -> None:
+    config, findings = _driver_config(tmp_path, SECURITY_SCAN_SECTION + "  timeout_seconds: 45\n")
+    assert findings == []
+    assert config is not None
+    assert config.security_scan == SecurityScanSettings(
+        "https://api.example.com/v1/chat/completions",
+        "SECURITY_SCAN_API_KEY",
+        "some-small-model",
+        45,
+    )
+    for extra, seconds in (("", 30), ("  timeout_seconds: 1\n", 1), ("  timeout_seconds: 60\n", 60)):
+        config, findings = _driver_config(tmp_path, SECURITY_SCAN_SECTION + extra)
+        assert findings == []
+        assert config is not None and config.security_scan is not None
+        assert config.security_scan.timeout_seconds == seconds
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "",
+        "security_scan:\n",
+        "security_scan:\n  mode: off\n",
+        'security_scan:\n  mode: "off"\n',
+        "security_scan:\n" + _SCAN_ENDPOINT + _SCAN_KEY_ENV + _SCAN_MODEL,
+        "security_scan:\n  mode: off\n" + _SCAN_ENDPOINT + _SCAN_KEY_ENV + _SCAN_MODEL,
+    ],
+)
+def test_security_scan_is_off_when_omitted_or_mode_off(tmp_path: Path, extra: str) -> None:
+    config, findings = _driver_config(tmp_path, extra)
+    assert findings == []
+    assert config is not None
+    assert config.security_scan is None
+
+
+@pytest.mark.parametrize(
+    ("section", "message"),
+    [
+        (SECURITY_SCAN_SECTION + "  api_key: sk-live-abc123\n", "unknown field 'security_scan.api_key'"),
+        (SECURITY_SCAN_SECTION.replace("mode: report", "mode: block"), _SCAN_MODE_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("mode: report", "mode: on"), _SCAN_MODE_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("mode: report", "mode: 1"), _SCAN_MODE_MESSAGE),
+        (SECURITY_SCAN_SECTION + "  timeout_seconds: 0\n", _SCAN_TIMEOUT_MESSAGE),
+        (SECURITY_SCAN_SECTION + "  timeout_seconds: 61\n", _SCAN_TIMEOUT_MESSAGE),
+        (SECURITY_SCAN_SECTION + '  timeout_seconds: "30"\n', _SCAN_TIMEOUT_MESSAGE),
+        (SECURITY_SCAN_SECTION + "  timeout_seconds: true\n", _SCAN_TIMEOUT_MESSAGE),
+        (SECURITY_SCAN_SECTION + "  timeout_seconds: 1.5\n", _SCAN_TIMEOUT_MESSAGE),
+        (
+            SECURITY_SCAN_SECTION.replace("SECURITY_SCAN_API_KEY", "sk-ant-api03-abc123"),
+            _SCAN_KEY_ENV_MESSAGE,
+        ),
+        (SECURITY_SCAN_SECTION.replace("https://", "http://"), _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("https://", "https://user:pw@"), _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("api.example.com", "api.example.com:0"), _SCAN_HTTPS_MESSAGE),
+        ("security_scan:\n  mode: report\n" + _SCAN_KEY_ENV + _SCAN_MODEL, _SCAN_HTTPS_MESSAGE),
+        ("security_scan:\n  mode: report\n" + _SCAN_ENDPOINT + _SCAN_MODEL, _SCAN_KEY_ENV_MESSAGE),
+        ("security_scan:\n  mode: report\n" + _SCAN_ENDPOINT + _SCAN_KEY_ENV, _SCAN_MODEL_MESSAGE),
+        ("security_scan:\n  mode: off\n  endpoint: http://api.example.com/v1\n", _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("api.example.com", "bad host.example"), _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("/chat/completions", "/chat completions"), _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("endpoint: https://api.example.com/v1/chat/completions", 'endpoint: "https://api.example.com/v1\\tx"'), _SCAN_HTTPS_MESSAGE),
+        ("security_scan:\n  mode: off\n  endpoint: https://bad host.example/v1\n", _SCAN_HTTPS_MESSAGE),
+        ("security_scan:\n  mode: off\n  endpoint: https://api.example.com/v 1\n", _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("api.example.com", "bad%20host.example"), _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("api.example.com", "bad%09host.example"), _SCAN_HTTPS_MESSAGE),
+        ("security_scan:\n  mode: off\n  endpoint: https://bad%20host.example/v1\n", _SCAN_HTTPS_MESSAGE),
+        ("security_scan:\n  mode: off\n  api_key_env: sk-ant-api03-abc123\n", _SCAN_KEY_ENV_MESSAGE),
+        ("security_scan: [x]\n", "security_scan must be a mapping"),
+    ],
+)
+def test_security_scan_section_is_validated(tmp_path: Path, section: str, message: str) -> None:
+    config, findings = _driver_config(tmp_path, section)
+    assert config is None
+    assert [finding.message for finding in findings] == [message]
+
+
+_ENDPOINT_SECTIONS = {
+    "security_scan": (SECURITY_SCAN_SECTION, "https://api.example.com/v1/chat/completions", _SCAN_HTTPS_MESSAGE),
+    "wait_brief": (WAIT_BRIEF_SECTION, "https://api.example.com/v1/chat/completions", _HTTPS_MESSAGE),
+}
+
+
+@pytest.mark.parametrize("field", sorted(_ENDPOINT_SECTIONS))
+@pytest.mark.parametrize(
+    ("endpoint", "accepted"),
+    [
+        ("https://bad%20host.example/v1", False),
+        ("https://bad%09host.example/v1", False),
+        ("https://bad%0Ahost.example/v1", False),
+        ("https://bad%00host.example/v1", False),
+        ("https://api.example.com%20/v1", False),
+        ("https://api.example.com%3Awrong/v1", False),
+        ("https://api.example.com%3A0/v1", False),
+        ("https://api.example.com%3A99999/v1", False),
+        ("https://api.example.com%3a8443/v1", False),
+        ("https://user%40api.example.com/v1", False),
+        ("https://api.example.com%2Fx/v1", False),
+        ("https://api.example.com%3Fx/v1", False),
+        ("https://api%2Eexample.com/v1", False),
+        ("https://api.example.com:8443/v1", True),
+        ("https://api.example.com/v1/a%20b", True),
+    ],
+)
+def test_endpoint_authority_is_validated_as_the_transport_decodes_it(
+    tmp_path: Path, field: str, endpoint: str, accepted: bool
+) -> None:
+    section, default, message = _ENDPOINT_SECTIONS[field]
+    config, findings = _driver_config(tmp_path, section.replace(default, endpoint))
+    host = urllib.request.Request(endpoint).host
+    assert (host == urlsplit(endpoint).netloc) is accepted
+    if accepted:
+        assert findings == []
+        assert config is not None
+        assert getattr(config, field).endpoint == endpoint
+    else:
+        assert config is None
+        assert [finding.message for finding in findings] == [message]
+
+
+def test_security_scan_findings_never_echo_a_literal_key(tmp_path: Path) -> None:
+    _config, findings = _driver_config(
+        tmp_path,
+        SECURITY_SCAN_SECTION.replace("SECURITY_SCAN_API_KEY", "sk-ant-api03-abc123")
+        + "  api_key: sk-live-abc123\n",
+    )
+    assert findings
+    for finding in findings:
+        assert "sk-ant-api03-abc123" not in finding.message
+        assert "sk-live-abc123" not in finding.message
+
+
+def test_security_scan_api_key_env_is_a_secret_env_name_even_when_off(tmp_path: Path) -> None:
+    baseline, _findings = _driver_config(tmp_path, "")
+    config, _findings = _driver_config(tmp_path, SECURITY_SCAN_SECTION)
+    off, _findings = _driver_config(tmp_path, SECURITY_SCAN_SECTION.replace("mode: report", "mode: off"))
+    shared, _findings = _driver_config(
+        tmp_path,
+        WAIT_BRIEF_SECTION + SECURITY_SCAN_SECTION.replace("SECURITY_SCAN_API_KEY", "WAIT_BRIEF_API_KEY"),
+    )
+    assert baseline is not None and config is not None and off is not None and shared is not None
+    assert config.secret_env_names == baseline.secret_env_names + ("SECURITY_SCAN_API_KEY",)
+    assert off.security_scan is None
+    assert off.secret_env_names == baseline.secret_env_names + ("SECURITY_SCAN_API_KEY",)
+    assert shared.secret_env_names == baseline.secret_env_names + ("WAIT_BRIEF_API_KEY",)
+
+
+def test_service_env_drops_the_security_scan_key_when_scanning_is_off(tmp_path: Path) -> None:
+    from lib import settings_apply
+
+    off, _findings = _driver_config(
+        tmp_path, SECURITY_SCAN_SECTION.replace("mode: report", "mode: off").replace("SECURITY_SCAN_API_KEY", "REVIEW_SCAN_NAME")
+    )
+    assert off is not None
+    assert settings_apply.scrubbed_env({"REVIEW_SCAN_NAME": "marker", "KEEP": "1"}, off) == {"KEEP": "1"}
+
+
+def test_the_documented_security_scan_example_parses(tmp_path: Path) -> None:
+    lines = (ROOT / "config/orch.example.yml").read_text(encoding="utf-8").splitlines()
+    start = lines.index("# security_scan:")
+    block = []
+    for line in lines[start:]:
+        if line != "# security_scan:" and not line.startswith("#   "):
+            break
+        block.append(line.removeprefix("# ") + "\n")
+    config, findings = _driver_config(tmp_path, "".join(block))
+    assert findings == []
+    assert config is not None
+    assert isinstance(config.security_scan, SecurityScanSettings)

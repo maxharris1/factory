@@ -394,6 +394,10 @@ def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float, evidence
                 (REPO.lower(), ticket, TITLES[ticket], at["intake"], at["intake"], at["intake"], ticket),
             )
         merged = walked(TICKETS[1][4], now)["merged"]
+        connection.executemany(
+            "INSERT INTO deploy_events (repo, new_sha, deployed_at) VALUES (?, ?, ?)",
+            [(REPO, "a" * 40, merged - 60), (REPO, "b" * 40, merged + 40)],
+        )
         connection.execute(
             "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, bug, issue_created_at, "
             "first_seen_at, seen_at) VALUES (?, '7', 'github', 'fix: keep QA evidence links after #5', 'claude', "
@@ -916,14 +920,20 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             self._reply({"message": "Not Found"}, 404)
 
 
-def auth_server(http, run: Path, comments: Path | None = None, asks: dict[str, tuple[str, str]] | None = None):
+def auth_server(
+    http, run: Path, comments: Path | None = None, asks: dict[str, tuple[str, str]] | None = None,
+    *, settings: bool = False,
+):
+    settings_spool = run / "settings" if settings else None
+    if settings_spool is not None:
+        settings_spool.mkdir(mode=0o700, exist_ok=True)
     github = FakeGitHub(comments, asks)
     threading.Thread(target=github.serve_forever, daemon=True).start()
     actions = http.ActionsConfig(
         client_id="Ov23liQALANE", approver=AUTH_LOGIN,
         clients=frozenset({http.ipaddress.IPv4Address("127.0.0.1")}),
         api_base=github.base, web_base=github.base,
-        audit=run / "audit.jsonl", steer_spool=run / "steer",
+        audit=run / "audit.jsonl", steer_spool=run / "steer", settings_spool=settings_spool,
     )
     direct = http.DirectConfig(run / "orch.db", ROOT, 1, run / "replay", evidence_root(run))
     for name in ("site", "replay"):
@@ -1012,7 +1022,7 @@ class SessionDrawer(SignInLane):
         queue = seed(run, now)
         self.jobs = seed_drawer_jobs(queue, run, now)
         self.qa_run = seed_held_qa(queue, run, now)
-        super().__init__(auth_server(http, run))
+        super().__init__(auth_server(http, run, settings=True))
         self.stopped = threading.Event()
         self.controls = threading.Lock()
         heartbeat(run)

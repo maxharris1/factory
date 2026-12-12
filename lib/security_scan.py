@@ -14,8 +14,8 @@ transaction. It detects surfaces before redaction and stores the capped input
 for `messages_from`. `prediction_records` exports the latest clean, findings
 or skipped result for each ticket.
 
-`build_messages` redacts PR text before truncating it. `scan` sends the
-messages to a chat completions endpoint with a whole-request deadline.
+`build_messages` redacts PR text before truncating it. `scan` builds them and
+`scan_messages` sends them to a chat completions endpoint with a whole-request deadline.
 It returns `ScanOk` for a validated result, `Rejected` for invalid model
 output or `Failed` for configuration, transport or envelope errors.
 
@@ -27,23 +27,49 @@ passes through `lib.redact.redact`. Text fields must be strings free of Unicode
 must be one of their literals both before and after redaction. A result has at
 most `MAX_FINDINGS` findings, none when `clean` and at least one when `findings`.
 Anything else is `Rejected(reason)`.
+
+`drain` settles the ledger under a non-blocking `flock` on `<db>.security-scan.lock`,
+returning `busy` when another drain holds it. It never creates orch.db. It fails
+pending rows a crashed drain had claimed as `interrupted`, marks rows with no
+surfaces `skipped` and rows whose surfaces or input do not parse `failed/bad-input`.
+Each other pending row is claimed (`attempts = 1` committed) before one
+`scan_messages` call on its stored input, made outside any transaction, and then
+settles as `clean`, `findings` (with `findings_json`), `rejected` or `failed`
+with the reason in `detail`. Terminal rows not updated in 30 days are deleted.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import math
 import re
 import sqlite3
+import time
 import unicodedata
-from collections.abc import Collection, Iterable, Mapping
-from dataclasses import dataclass, field, fields
-from typing import Literal, TypedDict, TypeVar, cast, get_args
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import asdict, dataclass, field, fields
+from typing import TYPE_CHECKING, Literal, TypedDict, TypeVar, cast, get_args
 from urllib.error import URLError
 
 from lib.redact import redact
-from lib.wait_brief import BIDI_CONTROLS, FAILURE_NAME, FENCED_JSON, POLL_SOURCE_FAILURE, ResponseLike, Transport
+from lib.wait_brief import (
+    BIDI_CONTROLS,
+    FAILURE_NAME,
+    FENCED_JSON,
+    POLL_SOURCE_FAILURE,
+    RETENTION_SECONDS,
+    ResponseLike,
+    Transport,
+    drain_lock,
+    immediate,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from lib.orch_yml import SecurityScanSettings
 
 Surface = Literal["auth", "sql-rls", "subprocess-ssh", "http-webhook", "file-io", "secrets-env", "ci-workflow"]
 SURFACES: tuple[Surface, ...] = get_args(Surface)
@@ -199,6 +225,7 @@ CATEGORIES: frozenset[Category] = frozenset(get_args(Category))
 T = TypeVar("T", bound=str)
 
 SECURITY_SCANS_TABLE = "security_scans"
+DRAIN_LOCK_SUFFIX = ".security-scan.lock"
 INPUT_REPO_CAP = 200
 INPUT_TITLE_CAP = 200
 INPUT_MAX_FILES = 200
@@ -428,6 +455,12 @@ def _text(value: object, cap: int) -> str:
 def scan(
     config: SecurityScanConfig, scan_input: ScanInput, transport: Transport | None = None
 ) -> ScanOk | Rejected | Failed:
+    return scan_messages(config, build_messages(scan_input), transport)
+
+
+def scan_messages(
+    config: SecurityScanConfig, messages: Iterable[Mapping[str, str]], transport: Transport | None = None
+) -> ScanOk | Rejected | Failed:
     key = config.api_key.strip()
     if not config.endpoint.strip() or not key:
         return Failed("disabled")
@@ -438,7 +471,7 @@ def scan(
         "model": config.model,
         "temperature": 0,
         "max_tokens": MAX_COMPLETION_TOKENS,
-        "messages": build_messages(scan_input),
+        "messages": list(messages),
     }
     body = json.dumps(payload).encode("utf-8")
     send = transport or _default_transport()
@@ -556,3 +589,148 @@ def prediction_records(connection: sqlite3.Connection) -> list[dict[str, str | b
         {"id": f"{repo}#{ticket_id}", "head": head, "flagged": status == "findings"}
         for repo, ticket_id, head, status in rows
     ]
+
+
+@dataclass(frozen=True)
+class DrainSummary:
+    clean: int = 0
+    findings: int = 0
+    rejected: int = 0
+    skipped: int = 0
+    failed: int = 0
+    interrupted: int = 0
+    deleted: int = 0
+    busy: bool = False
+
+
+def enabled(config: SecurityScanSettings | None, environ: Mapping[str, str]) -> bool:
+    if config is None:
+        return False
+    value = environ.get(config.api_key_env)
+    return isinstance(value, str) and bool(value.strip())
+
+
+def drain(
+    db_path: Path,
+    config: SecurityScanSettings | None,
+    environ: Mapping[str, str],
+    *,
+    transport: Transport | None = None,
+    clock: Callable[[], float] = time.time,
+) -> DrainSummary:
+    if config is None or not enabled(config, environ):
+        return DrainSummary()
+    with drain_lock(db_path, DRAIN_LOCK_SUFFIX) as taken:
+        if not taken:
+            return DrainSummary(busy=True)
+        uri = db_path.resolve().as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30)
+        with contextlib.closing(connection):
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (SECURITY_SCANS_TABLE,)
+            ).fetchone()
+            if exists is None:
+                return DrainSummary()
+            now = clock()
+            terminal = sorted(LEDGER_STATUSES - {"pending"})
+            counts = dict.fromkeys(LEDGER_STATUSES, 0)
+            queued: list[tuple[tuple[str, str, str], CappedInput, list[Surface]]] = []
+            with immediate(connection):
+                interrupted = connection.execute(
+                    f"UPDATE {SECURITY_SCANS_TABLE} SET status = 'failed', detail = 'interrupted', updated_at = ? "
+                    "WHERE status = 'pending' AND attempts >= 1",
+                    (now,),
+                ).rowcount
+                deleted = connection.execute(
+                    f"DELETE FROM {SECURITY_SCANS_TABLE} WHERE status IN ({', '.join('?' * len(terminal))}) "
+                    "AND updated_at < ?",
+                    (*terminal, now - RETENTION_SECONDS),
+                ).rowcount
+                pending = connection.execute(
+                    f"SELECT repo, ticket_id, head, surfaces_json, input_json FROM {SECURITY_SCANS_TABLE} "
+                    "WHERE status = 'pending' AND attempts = 0 ORDER BY created_at, repo, ticket_id, head"
+                ).fetchall()
+                for repo, ticket_id, head, surfaces_json, input_json in pending:
+                    key = (repo, ticket_id, head)
+                    surfaces = _surfaces(surfaces_json)
+                    capped = _capped_input(input_json)
+                    if surfaces == []:
+                        counts["skipped"] += _move(connection, key, "skipped", claimed=0, attempts=0, now=now)
+                    elif surfaces is None or capped is None:
+                        counts["failed"] += _move(
+                            connection, key, "failed", claimed=0, attempts=0, detail="bad-input", now=now
+                        )
+                    else:
+                        queued.append((key, capped, surfaces))
+            scan_config = SecurityScanConfig(
+                config.endpoint, environ[config.api_key_env], config.model, config.timeout_seconds
+            )
+            for key, capped, surfaces in queued:
+                with immediate(connection):
+                    if not _move(connection, key, "pending", claimed=0, attempts=1, now=clock()):
+                        continue
+                outcome = scan_messages(scan_config, messages_from(capped, surfaces), transport)
+                with immediate(connection):
+                    if isinstance(outcome, ScanOk):
+                        found = outcome.result.findings
+                        status: LedgerStatus = outcome.result.status
+                        findings_json = json.dumps([asdict(f) for f in found]) if found else None
+                        counts[status] += _move(
+                            connection, key, status, claimed=1, attempts=1, now=clock(), findings_json=findings_json
+                        )
+                    else:
+                        status = "rejected" if isinstance(outcome, Rejected) else "failed"
+                        counts[status] += _move(
+                            connection, key, status, claimed=1, attempts=1, detail=outcome.reason, now=clock()
+                        )
+    return DrainSummary(
+        clean=counts["clean"],
+        findings=counts["findings"],
+        rejected=counts["rejected"],
+        skipped=counts["skipped"],
+        failed=counts["failed"],
+        interrupted=interrupted,
+        deleted=deleted,
+    )
+
+
+def _surfaces(surfaces_json: str) -> list[Surface] | None:
+    try:
+        surfaces = json.loads(surfaces_json)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(surfaces, list) or not all(isinstance(s, str) and s in SURFACES for s in surfaces):
+        return None
+    return surfaces
+
+
+def _capped_input(input_json: str) -> CappedInput | None:
+    try:
+        raw = json.loads(input_json)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(raw, dict) or raw.keys() != CappedInput.__annotations__.keys():
+        return None
+    files = raw["changed_files"]
+    texts = (raw["repo"], raw["pr_title"], raw["diff_text"])
+    if not isinstance(files, list) or not all(isinstance(t, str) for t in (*texts, *files)):
+        return None
+    return cast(CappedInput, raw)
+
+
+def _move(
+    connection: sqlite3.Connection,
+    key: tuple[str, str, str],
+    status: LedgerStatus,
+    *,
+    claimed: int,
+    attempts: int,
+    now: float,
+    detail: str | None = None,
+    findings_json: str | None = None,
+) -> int:
+    return connection.execute(
+        f"UPDATE {SECURITY_SCANS_TABLE} SET status = ?, attempts = ?, detail = ?, findings_json = ?, updated_at = ? "
+        "WHERE repo = ? AND ticket_id = ? AND head = ? AND status = 'pending' AND attempts = ?",
+        (status, attempts, detail, findings_json, now, *key, claimed),
+    ).rowcount
