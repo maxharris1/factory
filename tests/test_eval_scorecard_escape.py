@@ -102,3 +102,50 @@ def test_escape_pct_renders_in_text_and_json(tmp_path: Path) -> None:
     assert [(row["harness"], row["jobs"], row["tickets"], row["escape_pct"]) for row in rows] == [
         ("claude", 2, 1, 100.0), ("cursor", 1, 1, None), ("gemini", 3, 3, 50.0), ("codex", 2, 2, 50.0),
     ]
+
+
+def _late_window_snapshot(tmp_path: Path, first_job_day: int) -> Path:
+    _dispatcher, queue = setup(tmp_path)
+    for job_id, ticket, day in (("b1", "1", first_job_day), ("b2", "2", 17)):
+        queue.enqueue(
+            JobRequest(repo=REPO, ticket_id=ticket, action="build", recipient="claude",
+                       source_comment_id=job_id, timeout_seconds=3600),
+            dedupe_key=job_id,
+        )
+    with sqlite3.connect(queue.path) as connection:
+        connection.execute("UPDATE jobs SET state = 'done'")
+        for job_id, day in (("b1", first_job_day), ("b2", 17)):
+            connection.execute("UPDATE jobs SET created_at = ? WHERE dedupe_key = ?", (_at(day), job_id))
+        feeder.ensure_tables(connection)
+        connection.execute(
+            f"INSERT INTO {feeder.FEEDER_TABLE} (repo, issue, tracker, title, harness, state, risk, "
+            "issue_created_at, first_seen_at, seen_at) "
+            "VALUES (?, '902', 'github', 'fix: regression in #2', 'claude', 'fed', 'low', ?, 0, 0)",
+            (REPO, _at(19)),
+        )
+        for ticket, start, merged in (("1", 16, 17), ("2", 17, 18)):
+            connection.executemany(
+                "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+                "VALUES (?, ?, NULL, ?, ?, 'test')",
+                [(REPO, ticket, "building", _at(start)), (REPO, ticket, "merged", _at(merged))],
+            )
+    return queue.path
+
+
+def test_escape_pct_counts_tickets_whose_jobs_started_before_the_window(tmp_path: Path) -> None:
+    for first_job_day in (16, 15):
+        path = _late_window_snapshot(tmp_path / str(first_job_day), first_job_day)
+        metrics = build_metrics(path, since="2026-11-16T00:00:00Z", until="2026-11-30T00:00:00Z")
+        assert [(row.role, row.harness, row.jobs, row.escape_pct) for row in metrics.model_scorecard] == [
+            ("build", "claude", 2 if first_job_day == 16 else 1, 50.0),
+        ]
+
+
+def test_escape_pct_counts_each_outcome_in_the_window_it_settles(tmp_path: Path) -> None:
+    path = _late_window_snapshot(tmp_path, 16)
+    first = build_metrics(path, since="2026-11-16T00:00:00Z", until="2026-11-22T23:59:59Z")
+    second = build_metrics(path, since="2026-11-23T00:00:00Z", until="2026-11-29T23:59:59Z")
+    assert [(row.jobs, row.escape_pct) for row in first.model_scorecard] == [(2, 100.0)]
+    assert [(row.jobs, row.tickets, row.fail_pct, row.escape_pct) for row in second.model_scorecard] == [
+        (0, 0, None, 0.0),
+    ]
