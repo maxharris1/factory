@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from tests.dashboard_test_support import needs_node
-from tests.test_dashboard_qa_lane import LANE, REPLAY, STREAM, _frame, _lane
+from tests.test_dashboard_qa_lane import FRAMES, LANE, REPLAY, RUN, STREAM, _frame, _lane
 from tests.test_dashboard_ticket_view import LOOK
 
 SESSION = "https://cursor.com/agents?id=bc-1"
@@ -44,7 +44,7 @@ def test_feed_picks_the_view(tmp_path: Path) -> None:
     assert cloud["range"] is None and cloud.get("ticks") is None and cloud.get("stage") is None
     assert "LIVE" not in cloud["view"] and "Scrubbing" not in cloud["view"]
     assert cloud["heading"] == "2 of 4 scenarios checked1 failed"
-    assert [row[-1] for row in cloud["rows"]] == ["verified", "failed", "waiting", "waiting"]
+    assert [row[-1] for row in cloud["rows"]] == ["verified", "failed", "checking", "waiting"]
 
 
 @needs_node
@@ -82,3 +82,72 @@ def test_a_reported_lane_counts_its_reported_results(tmp_path: Path) -> None:
     (lane,) = _lane(tmp_path, [_checkpoint(1), LOOK], detail={**REPLAY, "lanes": [done], "scenarios": rows})
     assert lane["heading"] == "2 of 2 scenarios checked1 failed"
     assert [row[-1] for row in lane["rows"]] == ["verified", "failed"]
+
+
+NOW = 1800000003
+LIVE = {**RUNNING, "lanes": [CLOUD]}
+
+
+def _ran(seq: int, scenario: str, result: str, note: str, age: int, image: bool = True) -> list:
+    ts = NOW - age
+    out = [["message", {"kind": "scenario", "seq": seq, "ts": ts, "id": scenario, "phase": "end", "result": result}]]
+    if image:
+        out.append(["message", {**_checkpoint(seq + 1)[1], "ts": ts}])
+    return out + [["message", {"kind": "assistant", "seq": seq + 2, "ts": ts, "text": note}]]
+
+
+@needs_node
+def test_checkpoints_fill_in_live_and_the_newest_is_selected(tmp_path: Path) -> None:
+    actions = _ran(1, "s-1", "verified", "Pressed Next on page 1.", 240)
+    actions += _ran(4, "s-2", "failed", "Next stayed enabled on page 3.", 40) + [LOOK]
+    actions += _ran(7, "s-3", "verified", "The right arrow turned the page.", 0) + [LOOK]
+    two, three = _lane(tmp_path, actions, detail=LIVE)
+    assert two["heading"] == "2 of 4 scenarios checked1 failed"
+    assert [(row[0], row[2], row[-1]) for row in two["rows"]] == [
+        ("qa-1", "Pressed Next on page 1.screenshot · 4m 00s ago", "verified"),
+        ("qa-2", "Next stayed enabled on page 3.screenshot · 40s ago", "failed"),
+        ("qa-3", "started 40s ago", "checking"),
+        ("qa-4", "", "waiting"),
+    ]
+    assert two["selected"] == "qa-2"
+    assert "qa-2 · after it ran40s ago" in two["view"]
+    assert two["asks"][-1] == FRAMES + "000005.jpg"
+    assert "shouldOn the last page, Next is disabled" in two["view"]
+    assert "video, trace, test outputwhen the lane reports" in two["view"]
+    assert three["heading"] == "3 of 4 scenarios checked1 failed"
+    assert [row[-1] for row in three["rows"]] == ["verified", "failed", "verified", "checking"]
+    assert three["selected"] == "qa-3" and three["asks"][-1] == FRAMES + "000008.jpg"
+
+
+@needs_node
+def test_a_picked_checkpoint_holds_as_new_ones_arrive(tmp_path: Path) -> None:
+    actions = _ran(1, "s-1", "verified", "Pressed Next.", 240) + _ran(4, "s-2", "failed", "Next stayed on.", 40)
+    actions += [["click", {"attr": {"aria-selected": "false"}}], LOOK]
+    actions += _ran(7, "s-3", "verified", "Arrow works.", 0) + [LOOK]
+    picked, held = _lane(tmp_path, actions, detail=LIVE)
+    assert picked["selected"] == "qa-1" and "qa-1 · after it ran4m 00s ago" in picked["view"]
+    assert held["selected"] == "qa-1" and "3 of 4 scenarios checked" in held["heading"]
+
+
+@needs_node
+def test_checkpoint_without_image(tmp_path: Path) -> None:
+    actions = _ran(1, "s-1", "inconclusive", "The page never loaded.", 30, image=False) + [LOOK]
+    actions += [_checkpoint(10), LOOK]
+    bare, late = _lane(tmp_path, actions, detail=LIVE)
+    assert "No screenshot for this checkpoint" in bare["view"]
+    assert "The page never loaded." in bare["view"] and "qa-1 · after it ran" in bare["view"]
+    assert [row[-1] for row in bare["rows"]] == ["inconclusive", "checking", "waiting", "waiting"]
+    assert not [url for url in bare["asks"] if "/browser/frames/" in url]
+    assert "No screenshot for this checkpoint" not in late["view"] and FRAMES + "000010.jpg" in late["asks"]
+
+
+@needs_node
+def test_words_beyond_the_notes_and_a_reported_lane(tmp_path: Path) -> None:
+    done = {**CLOUD, "state": "reported"}
+    actions = [["message", {"kind": "assistant", "seq": 1, "text": "Opening the app."}]]
+    actions += _ran(2, "s-1", "verified", "Pressed Next.", 60) + [LOOK]
+    (lane,) = _lane(tmp_path, actions, detail={**REPLAY, "lanes": [done]})
+    assert "In its own words" in lane["view"] and "Opening the app." in lane["view"]
+    assert lane["view"].count("Pressed Next.") == 1
+    assert "This lane has reported." in lane["view"] and RUN in lane["pages"]
+    assert "checking" not in [row[-1] for row in lane["rows"]]
