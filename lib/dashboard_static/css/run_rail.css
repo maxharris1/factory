@@ -1,0 +1,9 @@
+.rr-bar{display:flex;gap:3px;margin-top:8px}
+.rr-bar .rv-mark{flex:1;height:5px}
+.rr-step{display:flex;gap:8px;align-items:baseline;width:100%;padding:2px 0;border:0;background:none;color:var(--text);font:inherit;text-align:left;overflow-wrap:anywhere}
+.rr-step .rv-mark{flex:none}
+.rr-step del,.rr-note{color:var(--muted)}
+.rr-note{margin-top:6px}
+button.rr-step{cursor:pointer}
+button.rr-step:hover{color:var(--accent);text-decoration:underline}
+button.rr-step:focus-visible{outline:2px solid var(--brand);outline-offset:2px}

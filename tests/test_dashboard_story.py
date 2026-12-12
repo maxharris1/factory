@@ -610,7 +610,8 @@ def test_what_can_happen_next_lists_the_successors_of_a_shipped_ticket_s_state(t
 def test_every_ticket_shows_the_run_view_and_no_live_run_panel(tmp_path: Path, kind: str) -> None:
     markup = _story(tmp_path, _fixture(tmp_path), _query(TRACKED[kind]))
     assert _panel(markup, "liverun") is None and "Live run" not in markup
-    assert '<div class="rv-side"><div class="rv-rail" id="run-rail"></div></div>' in markup
+    assert '<div class="rv-side"><div class="rv-rail" id="run-rail">' in markup
+    assert 'No plan published' in markup
 
 
 LIVE_PLAN = [

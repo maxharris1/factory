@@ -39,7 +39,9 @@ _TABLES = (
 )
 
 
-def measures(connection: sqlite3.Connection, now: float) -> dict[str, object]:
+def measures(
+    connection: sqlite3.Connection, now: float, *, total_slots: int | None = None
+) -> dict[str, object]:
     epoch.register(connection)
     schema = _schema(connection)
     moves = _moves(connection, schema)
@@ -66,7 +68,17 @@ def measures(connection: sqlite3.Connection, now: float) -> dict[str, object]:
     shipped_hold = {
         name: post_ship.hold_window(outcomes, untimed, now - span, now) for name, span in WINDOWS
     }
-    return {"wait_on_approver": wait, "flow": flow, "ci": ci, "shipped_hold": shipped_hold}
+    timed = _capacity_rows(connection, schema, now)
+    capacity = {
+        name: _capacity_window(timed, now - span, now, total_slots) for name, span in WINDOWS
+    }
+    return {
+        "wait_on_approver": wait,
+        "flow": flow,
+        "ci": ci,
+        "shipped_hold": shipped_hold,
+        "capacity": capacity,
+    }
 
 
 def _schema(connection: sqlite3.Connection) -> Schema:
@@ -257,6 +269,34 @@ def _working(connection: sqlite3.Connection, schema: Schema) -> dict[Key, float]
             GROUP BY lower(j.repo), j.ticket_id
             """
         )
+    }
+
+
+def _capacity_rows(connection: sqlite3.Connection, schema: Schema, now: float) -> list[tuple[float, float]]:
+    if not _has(schema, job_telemetry={"finished_at", "elapsed_seconds"}):
+        return []
+    query = (
+        "SELECT epoch(finished_at) AS finished, elapsed_seconds FROM job_telemetry "
+        "WHERE finished BETWEEN ? AND ? AND typeof(elapsed_seconds) IN ('integer', 'real')"
+    )
+    if "parent_job_id" in schema["job_telemetry"]:
+        query += " AND parent_job_id IS NULL"
+    since = now - max(span for _, span in WINDOWS)
+    return connection.execute(query, (since, now)).fetchall()
+
+
+def _capacity_window(
+    timed: list[tuple[float, float]], since: float, now: float, total_slots: int | None
+) -> dict[str, object]:
+    elapsed = [seconds for finished, seconds in timed if since <= finished <= now]
+    used = sum(elapsed)
+    available = max(0, total_slots or 0) * (now - since)
+    return {
+        "since": since,
+        "busy_share": _share(min(1.0, max(0.0, used / available))) if available and elapsed else UNKNOWN,
+        "slot_hours_used": round(used / 3600, 1),
+        "slot_hours_available": round(available / 3600, 1) if available else UNKNOWN,
+        "jobs_timed": len(elapsed),
     }
 
 
