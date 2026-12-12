@@ -34,6 +34,8 @@ _TABLES = (
     "job_telemetry",
     "ci_job_history",
     "feeder_items",
+    "feeder_main_fix",
+    "shipped_outcomes",
 )
 
 

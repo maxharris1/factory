@@ -52,6 +52,26 @@ def _item(
     )
 
 
+HEAD = "4f2a9c1e7b3d5a60c8e1f2a3b4c5d6e7f8091a2b"
+
+
+def _merged(db: sqlite3.Connection, ticket: str, head: str) -> None:
+    db.execute(
+        "INSERT INTO ticket_state (repo, ticket_id, workflow_state, merged_head) VALUES (?, ?, 'merged', ?)",
+        (REPO, ticket, head),
+    )
+
+
+def _main_fix(
+    db: sqlite3.Connection, at: float, *, last_head: str = "0" * 40, title: str = "Main is red", body: str = ""
+) -> None:
+    db.execute(
+        "INSERT INTO feeder_main_fix (marker, repo, base, state, issue, last_head, filed_at, title, body) "
+        "VALUES (?, ?, 'main', 'open', 1, ?, ?, ?, ?)",
+        (f"m{at}", REPO, last_head, at, title, body),
+    )
+
+
 def _hold(db: sqlite3.Connection, window: str = "last_28_days") -> dict:
     return report_measures.measures(db, NOW)["shipped_hold"][window]
 
@@ -255,3 +275,86 @@ def test_shipped_hold_tolerates_old_feeder_columns() -> None:
         hold = report_measures.measures(connection, NOW)["shipped_hold"]["last_28_days"]
 
     assert (hold["tickets"], hold["regressions"], hold["excluded"]) == (1, 1, 0)
+
+
+@pytest.mark.parametrize(
+    ("last_head", "title", "body"),
+    [
+        (HEAD, "Main is red", ""),
+        (HEAD[:12], "Main is red", ""),
+        ("0" * 40, "Main is red", f"Red at {HEAD[:7]} on main"),
+        ("0" * 40, "Main is red after #10", ""),
+        ("0" * 40, "Main is red", "Likely from #10: feat(x): y"),
+    ],
+)
+def test_a_main_fix_linked_to_the_shipped_ticket_is_a_main_break(
+    db: sqlite3.Connection, last_head: str, title: str, body: str
+) -> None:
+    _ship(db, "10", NOW - 20 * DAY)
+    _ship(db, "11", NOW - 20 * DAY)
+    _merged(db, "10", HEAD)
+    _main_fix(db, NOW - 20 * DAY + 3600, last_head=last_head, title=title, body=body)
+
+    hold = _hold(db)
+
+    assert (hold["tickets"], hold["regressions"], hold["main_breaks"], hold["held_share"]) == (2, 1, 1, 0.5)
+
+
+@pytest.mark.parametrize(
+    ("filed_at", "last_head", "title"),
+    [
+        (NOW - 19 * DAY + 1, HEAD, "Main is red after #10"),
+        (NOW - 20 * DAY - 1, HEAD, "Main is red after #10"),
+        (NOW - 20 * DAY + 3600, HEAD[:6], "Main is red"),
+        (NOW - 20 * DAY + 3600, "0" * 40, "Main is red after #100"),
+    ],
+)
+def test_a_main_fix_outside_a_day_or_unlinked_is_not_a_main_break(
+    db: sqlite3.Connection, filed_at: float, last_head: str, title: str
+) -> None:
+    _ship(db, "10", NOW - 20 * DAY)
+    _merged(db, "10", HEAD)
+    _main_fix(db, filed_at, last_head=last_head, title=title)
+
+    hold = _hold(db)
+
+    assert (hold["regressions"], hold["main_breaks"], hold["held_share"]) == (0, 0, 1.0)
+
+
+def test_a_shipped_outcomes_row_regresses_the_ticket(db: sqlite3.Connection) -> None:
+    db.execute("CREATE TABLE shipped_outcomes (repo TEXT, ticket_id TEXT, revert INTEGER)")
+    db.execute("INSERT INTO shipped_outcomes VALUES (?, '10', 1)", (REPO.upper(),))
+    db.execute("INSERT INTO shipped_outcomes VALUES (?, '11', 0)", (REPO,))
+    for ticket in ("10", "11", "12"):
+        _ship(db, ticket, NOW - 20 * DAY)
+
+    hold = _hold(db)
+
+    assert (hold["tickets"], hold["regressions"], hold["reverts"], hold["main_breaks"]) == (3, 2, 1, 0)
+
+
+def test_main_breaks_tolerate_a_database_without_their_tables() -> None:
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute(
+            "CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, "
+            "to_state TEXT, at REAL)"
+        )
+        connection.execute("CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, workflow_state TEXT)")
+        connection.execute(
+            "CREATE TABLE feeder_main_fix (repo TEXT, last_head TEXT, filed_at REAL, title TEXT, body TEXT)"
+        )
+        connection.execute(
+            "INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '10', 'merged', ?)",
+            (REPO, NOW - 20 * DAY),
+        )
+        connection.execute("INSERT INTO ticket_state VALUES (?, '10', 'merged')", (REPO,))
+        connection.execute(
+            "INSERT INTO feeder_main_fix VALUES (?, ?, ?, 'Main is red after #10', '')",
+            (REPO, HEAD, NOW - 20 * DAY + 3600),
+        )
+        tables = connection.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
+
+        hold = report_measures.measures(connection, NOW)["shipped_hold"]["last_28_days"]
+
+        assert connection.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall() == tables
+    assert (hold["tickets"], hold["regressions"], hold["main_breaks"]) == (1, 1, 1)
