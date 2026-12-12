@@ -1278,7 +1278,7 @@ class Applier:
             with closing(sqlite3.connect(self.db, timeout=30, isolation_level=None)) as connection:
                 previous, error = rule_run(
                     connection, request.run_id, ruling=request.ruling, by=self.approver,
-                    at=self.clock(), reason=request.reason,
+                    at=self.clock(), reason=request.reason, request_id=request.id,
                 )
         except sqlite3.Error:
             return entry(FAILED, error="qa-db")

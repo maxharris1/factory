@@ -110,6 +110,7 @@ def read_qa_run_detail(
         "ruled_by": _scrub(row["ruled_by"], RULED_BY_LIMIT),
         "ruled_at": row["ruled_at"],
         "ruling_reason": _scrub(row["ruling_reason"], RULING_REASON_LIMIT),
+        "ruling_request": row.get("ruling_request"),
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
         "design_refs": _design_refs(detail.get("design_refs")),

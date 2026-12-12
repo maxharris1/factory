@@ -38,6 +38,7 @@ def _seed(
     reason: object = None,
     ruled_by: object = None,
     ruling_reason: object = None,
+    ruling_request: str | None = "spooled-request-1",
     head: str = HEAD,
     arm: str = "primary",
     comment_id: str | None = None,
@@ -56,12 +57,13 @@ def _seed(
         connection.execute("UPDATE jobs SET finished_at = ? WHERE id = ?", (finished_at, JOB_ID))
         connection.execute(
             "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
-            "result, cause, reason, comment_id, started_at, finished_at, ruling, ruled_by, ruled_at, ruling_reason) "
+            "result, cause, reason, comment_id, started_at, finished_at, ruling, ruled_by, ruled_at, ruling_reason, "
+            "ruling_request) "
             "VALUES (?, 'maxharris1/factory', '4388', ?, 2, 'full', 'claude-cloud', ?, ?, ?, "
-            "'FAIL', 'product', ?, ?, ?, ?, 'wrong', ?, ?, ?)",
+            "'FAIL', 'product', ?, ?, ?, ?, 'wrong', ?, ?, ?, ?)",
             (
                 RUN_ID, head, arm, JOB_ID, state, reason, comment_id, started_at, finished_at, ruled_by, ruled_at,
-                ruling_reason,
+                ruling_reason, ruling_request,
             ),
         )
 
@@ -124,6 +126,7 @@ def test_a_reported_run_carries_its_full_metadata(tmp_path: Path) -> None:
         "ruled_by": "maxharris1",
         "ruled_at": NOW - 100,
         "ruling_reason": "the product is wrong",
+        "ruling_request": "spooled-request-1",
         "started_at": NOW - 900,
         "finished_at": NOW - 300,
         "design_refs": ["https://example.com/design", "docs/design/run-page.md"],
