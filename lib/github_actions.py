@@ -211,6 +211,20 @@ class NotFastForwardError(GitHubAdapterError):
     pass
 
 
+class PartialPullStates(GitHubAdapterError):
+    """A pull_states read where a batch failed; states holds the batches that did not."""
+
+    def __init__(self, failure: GitHubAdapterError, states: dict[str, str]):
+        super().__init__(
+            str(failure),
+            safe_detail=failure.safe_detail,
+            http_status=failure.http_status,
+            api_message=failure.api_message,
+            rate_limited=failure.rate_limited,
+        )
+        self.states = states
+
+
 class HeadMismatchError(GitHubAdapterError):
     pass
 
@@ -881,16 +895,24 @@ class GitHubReviewActions:
 
     def pull_states(self, repo: str, numbers: Sequence[str]) -> dict[str, str]:
         """Each observed number's PR state: OPEN, CLOSED or MERGED. A number
-        missing from the result was not observed, never assumed open."""
+        missing from the result was not observed, never assumed open. A failed
+        batch raises PartialPullStates after every other batch is read."""
         states: dict[str, str] = {}
+        failure: GitHubAdapterError | None = None
         for chunk in _pull_chunks(numbers):
-            pulls, broken = self.pull_batch(repo, chunk, "state")
+            try:
+                pulls, broken = self.pull_batch(repo, chunk, "state")
+            except GitHubAdapterError as exc:
+                failure = failure or exc
+                continue
             for number in chunk:
                 pull = pulls.get(f"p{number}")
                 if f"p{number}" not in broken and isinstance(pull, dict):
                     state = pull.get("state")
                     if isinstance(state, str):
                         states[number] = state
+        if failure is not None:
+            raise PartialPullStates(failure, states)
         return states
 
     def pull_batch(
