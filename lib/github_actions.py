@@ -1062,8 +1062,6 @@ class GitHubReviewActions:
         row has gates=False. A short workflow-runs read is pending with
         every row ungated.
         """
-        from lib.evidence.ci import classify_failure
-
         head = _sha(head, "head")
         commit = f"{_repo_path(repo)}/commits/{head}"
         runs: list[dict[str, Any]] = []
@@ -1080,6 +1078,18 @@ class GitHubReviewActions:
             return CIResult("pending", observation_complete=False)
         if not runs and not total:
             return CIResult("pending", reported=False)
+        return self._judge(repo, head, runs, combined, required_checks)
+
+    def _judge(
+        self,
+        repo: str,
+        head: str,
+        runs: list[dict[str, Any]],
+        combined: dict[str, Any],
+        required_checks: Sequence[str],
+    ) -> CIResult:
+        from lib.evidence.ci import classify_failure
+
         runs = _latest_attempts(runs)
         keep = [True] * len(runs)
         if any(
@@ -1116,7 +1126,7 @@ class GitHubReviewActions:
                 passed = True
             elif conclusion not in _CHECK_NOT_RUN:
                 raise GitHubAdapterError(f"check run {name} concluded {conclusion!r}")
-        if total:
+        if combined["total_count"]:
             state = combined.get("state")
             if state in ("failure", "error"):
                 cause, signal = classify_failure(state, ())
