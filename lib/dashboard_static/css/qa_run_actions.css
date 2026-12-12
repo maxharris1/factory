@@ -25,3 +25,9 @@
 .qa-rule-is.wrong{color:var(--warn)}
 .qa-rule-why{margin:0;font:13px/1.5 var(--sans);color:var(--text-2);white-space:pre-line;overflow-wrap:anywhere}
 .qa-rule-ask{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+@media (max-width:480px){
+.qa-acts,.qa-note-add{flex-direction:column}
+.qa-act,.qa-drop,.qa-note-in{min-height:44px}
+.qa-acts>.qa-act,.qa-ask>.qa-act{width:100%}
+.qa-ask-box,.qa-rule-box,.qa-note-in{font-size:16px}
+}
