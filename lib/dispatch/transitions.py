@@ -73,7 +73,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     (("stuck",), ("plan-check", "waiting-max"), ("retry",)),
     (
         (
-            "building", "review", "fixing", "updating", "awaiting-ok", "waiting-external",
+            "building", "review", "fixing", "awaiting-ok", "waiting-external",
             "ship", "capped", "blocked", "handed-off", "waiting-max", "stuck",
         ),
         ("planning",),
@@ -81,14 +81,14 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     ),
     (
         (
-            "planning", "review", "fixing", "updating", "awaiting-ok", "waiting-external",
+            "planning", "review", "fixing", "awaiting-ok", "waiting-external",
             "ship", "capped", "blocked", "handed-off", "stuck",
         ),
         ("building",),
         ("retry",),
     ),
     (("planning", "plan-check", "waiting-external", "stuck"), ("review",), ("retry",)),
-    (("planning", "plan-check", "building", "updating", "ship", "blocked", "stuck"), ("fixing",), ("retry",)),
+    (("planning", "plan-check", "building", "ship", "blocked", "stuck"), ("fixing",), ("retry",)),
     (
         (
             "planning", "plan-check", "building", "review", "fixing",
@@ -127,7 +127,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     # lib/dispatch/questions.py:313
     (
         (
-            "intake", "refused", "planning", "updating", "merge-queue", "waiting-external",
+            "intake", "refused", "planning", "merge-queue", "waiting-external",
             "ship", "capped", "handed-off", "post-merge", "stuck",
         ),
         ("waiting-max",),
@@ -138,7 +138,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
         ("waiting-max",),
         (
             "intake", "planning", "plan-check", "awaiting-ok", "merge-queue",
-            "waiting-external", "updating", "ship", "capped", "blocked", "stuck",
+            "waiting-external", "ship", "capped", "blocked", "stuck",
         ),
         ("t5-ci-handoff-answers", "t5-answers"),
     ),
@@ -152,7 +152,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     # lib/dispatch/core.py:560
     (
         (
-            "intake", "refused", "review", "fixing", "updating",
+            "intake", "refused", "review", "fixing",
             "waiting-external", "awaiting-ok", "ship", "capped", "blocked", "post-merge", "stuck",
         ),
         ("planning", "building"),
@@ -161,7 +161,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     (("building", "waiting-max"), ("planning",), ("set-state",)),
     (("planning",), ("building",), ("set-state",)),
     (("intake", "questions", "refused", "waiting-external", "post-merge"), ("review",), ("set-state",)),
-    (("building", "updating", "ship"), ("fixing",), ("set-state",)),
+    (("building", "ship"), ("fixing",), ("set-state",)),
     (("building", "stuck"), ("plan-check",), ("set-state",)),
     # lib/dispatch/tracking.py:106
     (("intake", "questions", "refused", "abandoned"), ("done",), ("terminal",)),

@@ -39,6 +39,7 @@ export const step = (action, from, to) => {
   if (action === "IntakeBrief") return "brief and acceptance criteria posted";
   if (action === "T5Ask") return "a product question";
   if (action === "T5Answer" && to.state === "questions") return "Max answers";
+  if (action === "T5Answer" && to.state === "updating") return "answer, the update resumes";
   if (action === "T5Answer") return "answer, same step resumes";
   if (action === "T5Abandon") return "Max drops it";
   if (action === "T5Handoff") return "Max hands it off (answers state=handed-off)";
@@ -118,6 +119,8 @@ export const step = (action, from, to) => {
   }
   if (action === "QueueConflict") return "PR conflicts with base, update-from-main queued";
   if (action === "QueueClosed") return "PR closed unmerged";
+  if (action === "QueueGoPlan" && from.state === "updating") return "trusted kind=go during an update, queue plan";
+  if (action === "QueueGoBuild" && from.state === "updating") return "trusted kind=go during an update, queue build";
   if (action === "QueueGoPlan") return "trusted kind=go, queue plan";
   if (action === "QueueGoBuild") return "trusted kind=go, queue build";
   if (action === "UpdateTrivial" && to.state === "waiting-external") {
@@ -125,6 +128,9 @@ export const step = (action, from, to) => {
   }
   if (action === "UpdateTrivial") return "trivial update, approval carried";
   if (action === "UpdateNonTrivial") return "non-trivial update, cross-family re-review";
+  if (action === "UpdateCiRed") return "update's ready on red CI, CI fix";
+  if (action === "UpdateCiRedStuck") return "3rd red CI on an update";
+  if (action === "UpdateAsk") return "the update job asks a question";
   if (action === "UpdateFailed") return "update fails once, back to the queue state";
   if (action === "UpdateStuck") return "two failed updates (update-failed-2)";
   if (action === "RebaseQueued") return "trusted kind=rebase, rebase-only fix";
