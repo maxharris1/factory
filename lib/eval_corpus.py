@@ -62,9 +62,6 @@ def _git_show(repo: Path, head: str) -> tuple[str, list[str]] | None:
         result = subprocess.run(
             ["git", "-C", str(repo), "show", "-z", "--no-renames", "--name-only", "--format=%s", head],
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
             check=False,
         )
@@ -72,7 +69,7 @@ def _git_show(repo: Path, head: str) -> tuple[str, list[str]] | None:
         return None
     if result.returncode != 0:
         return None
-    subject, _, names = result.stdout.partition("\0")
+    subject, _, names = result.stdout.decode("utf-8", errors="replace").partition("\0")
     files = names.removeprefix("\n").split("\0")
     return subject, sorted(redact(name) for name in files if name)
 

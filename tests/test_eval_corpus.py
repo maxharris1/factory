@@ -384,7 +384,10 @@ def test_export_with_repo_lists_real_paths_git_would_quote(snapshot, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q")
-    names = ("café.txt", "test@example.org", "z.md", 'say "hi"\t.txt', "back\\slash.txt", "two\nlines.txt")
+    names = (
+        "café.txt", "test@example.org", "z.md", 'say "hi"\t.txt', "back\\slash.txt", "two\nlines.txt",
+        "a\rb.txt", "a\nb.txt", "c\r\nd.txt", "test@\rexample.org",
+    )
     for name in names:
         (repo / name).write_text("x\n")
     _git(repo, "add", ".")
@@ -397,5 +400,5 @@ def test_export_with_repo_lists_real_paths_git_would_quote(snapshot, tmp_path):
     assert _export(snapshot, out, "--repo", str(repo)) == 0
     rows = {row["ticket_id"]: row for row in map(json.loads, out.read_bytes().splitlines())}
     assert rows["14"]["files"] == sorted(map(redact, names))
-    assert rows["14"]["files"][:3] == ["[redacted-email]", "back\\slash.txt", "café.txt"]
+    assert rows["14"]["files"][:4] == ["[redacted-email]", "[redacted-email]", "a\nb.txt", "ab.txt"]
     assert rows["14"]["summary"] == "Ajouter café"
