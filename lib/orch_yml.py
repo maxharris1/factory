@@ -386,6 +386,7 @@ class OrchConfig:
     qa: QaWorkerConfig = field(default_factory=QaWorkerConfig)
     wait_brief: WaitBriefConfig | None = None
     security_scan: SecurityScanSettings | None = None
+    security_scan_key_env: str | None = None
 
     @property
     def secret_env_names(self) -> tuple[str, ...]:
@@ -404,8 +405,8 @@ class OrchConfig:
             names.extend((self.claude.fire_url_env, self.claude.fire_token_env))
         if self.wait_brief is not None:
             names.append(self.wait_brief.api_key_env)
-        if self.security_scan is not None:
-            names.append(self.security_scan.api_key_env)
+        if self.security_scan_key_env is not None:
+            names.append(self.security_scan_key_env)
         return tuple(dict.fromkeys(names))
 
 
@@ -691,7 +692,7 @@ def _validate(
     linear = _linear(data, findings)
     grok = _grok(data, findings)
     wait_brief = _wait_brief(data, findings)
-    security_scan = _security_scan(data, findings)
+    security_scan, security_scan_key_env = _security_scan(data, findings)
     driver = _driver(data, findings)
     claude = _claude(data, findings)
     if driver == "claude" and data.get("claude") is None:
@@ -769,6 +770,7 @@ def _validate(
             qa=qa,
             wait_brief=wait_brief,
             security_scan=security_scan,
+            security_scan_key_env=security_scan_key_env,
         ),
         findings,
     )
@@ -1846,13 +1848,15 @@ def _wait_brief(data: dict, findings: list[Finding]) -> WaitBriefConfig | None:
     return WaitBriefConfig(endpoint, api_key_env, model, timeout)
 
 
-def _security_scan(data: dict, findings: list[Finding]) -> SecurityScanSettings | None:
+def _security_scan(
+    data: dict, findings: list[Finding]
+) -> tuple[SecurityScanSettings | None, str | None]:
     value = data.get("security_scan")
     if value is None:
-        return None
+        return None, None
     if not isinstance(value, dict):
         findings.append(Finding("error", "security_scan must be a mapping"))
-        return None
+        return None, None
     before = len(findings)
     _unknown_keys(
         value,
@@ -1889,9 +1893,11 @@ def _security_scan(data: dict, findings: list[Finding]) -> SecurityScanSettings 
                 f"security_scan.timeout_seconds must be an integer from {SECURITY_SCAN_TIMEOUT_MIN} to {SECURITY_SCAN_TIMEOUT_MAX}",
             )
         )
-    if len(findings) > before or not required:
-        return None
-    return SecurityScanSettings(endpoint, api_key_env, model, timeout)
+    if len(findings) > before:
+        return None, None
+    if not required:
+        return None, api_key_env
+    return SecurityScanSettings(endpoint, api_key_env, model, timeout), api_key_env
 
 
 def _driver(data: dict, findings: list[Finding]) -> Driver:
@@ -2048,7 +2054,7 @@ def _evidence_base(value: object) -> str | None:
 
 
 def _https_url(value: object) -> bool:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or any(c.isspace() or not c.isprintable() for c in value):
         return False
     try:
         parts = urlsplit(value)

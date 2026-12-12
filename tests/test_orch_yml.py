@@ -903,6 +903,8 @@ _MODEL_MESSAGE = "wait_brief.model must be a model name"
             _HTTPS_MESSAGE,
         ),
         ("wait_brief:\n" + _WAIT_BRIEF_KEY_ENV + _WAIT_BRIEF_MODEL, _HTTPS_MESSAGE),
+        (WAIT_BRIEF_SECTION.replace("api.example.com", "bad host.example"), _HTTPS_MESSAGE),
+        (WAIT_BRIEF_SECTION.replace("/chat/completions", "/chat completions"), _HTTPS_MESSAGE),
         (WAIT_BRIEF_SECTION + "  timeout_seconds: 0\n", _TIMEOUT_MESSAGE),
         (WAIT_BRIEF_SECTION + "  timeout_seconds: 31\n", _TIMEOUT_MESSAGE),
         (WAIT_BRIEF_SECTION + '  timeout_seconds: "10"\n', _TIMEOUT_MESSAGE),
@@ -1041,6 +1043,11 @@ def test_security_scan_is_off_when_omitted_or_mode_off(tmp_path: Path, extra: st
         ("security_scan:\n  mode: report\n" + _SCAN_ENDPOINT + _SCAN_MODEL, _SCAN_KEY_ENV_MESSAGE),
         ("security_scan:\n  mode: report\n" + _SCAN_ENDPOINT + _SCAN_KEY_ENV, _SCAN_MODEL_MESSAGE),
         ("security_scan:\n  mode: off\n  endpoint: http://api.example.com/v1\n", _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("api.example.com", "bad host.example"), _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("/chat/completions", "/chat completions"), _SCAN_HTTPS_MESSAGE),
+        (SECURITY_SCAN_SECTION.replace("endpoint: https://api.example.com/v1/chat/completions", 'endpoint: "https://api.example.com/v1\\tx"'), _SCAN_HTTPS_MESSAGE),
+        ("security_scan:\n  mode: off\n  endpoint: https://bad host.example/v1\n", _SCAN_HTTPS_MESSAGE),
+        ("security_scan:\n  mode: off\n  endpoint: https://api.example.com/v 1\n", _SCAN_HTTPS_MESSAGE),
         ("security_scan:\n  mode: off\n  api_key_env: sk-ant-api03-abc123\n", _SCAN_KEY_ENV_MESSAGE),
         ("security_scan: [x]\n", "security_scan must be a mapping"),
     ],
@@ -1063,7 +1070,7 @@ def test_security_scan_findings_never_echo_a_literal_key(tmp_path: Path) -> None
         assert "sk-live-abc123" not in finding.message
 
 
-def test_security_scan_api_key_env_is_a_secret_env_name_only_when_on(tmp_path: Path) -> None:
+def test_security_scan_api_key_env_is_a_secret_env_name_even_when_off(tmp_path: Path) -> None:
     baseline, _findings = _driver_config(tmp_path, "")
     config, _findings = _driver_config(tmp_path, SECURITY_SCAN_SECTION)
     off, _findings = _driver_config(tmp_path, SECURITY_SCAN_SECTION.replace("mode: report", "mode: off"))
@@ -1073,8 +1080,19 @@ def test_security_scan_api_key_env_is_a_secret_env_name_only_when_on(tmp_path: P
     )
     assert baseline is not None and config is not None and off is not None and shared is not None
     assert config.secret_env_names == baseline.secret_env_names + ("SECURITY_SCAN_API_KEY",)
-    assert off.secret_env_names == baseline.secret_env_names
+    assert off.security_scan is None
+    assert off.secret_env_names == baseline.secret_env_names + ("SECURITY_SCAN_API_KEY",)
     assert shared.secret_env_names == baseline.secret_env_names + ("WAIT_BRIEF_API_KEY",)
+
+
+def test_service_env_drops_the_security_scan_key_when_scanning_is_off(tmp_path: Path) -> None:
+    from lib import settings_apply
+
+    off, _findings = _driver_config(
+        tmp_path, SECURITY_SCAN_SECTION.replace("mode: report", "mode: off").replace("SECURITY_SCAN_API_KEY", "REVIEW_SCAN_NAME")
+    )
+    assert off is not None
+    assert settings_apply.scrubbed_env({"REVIEW_SCAN_NAME": "marker", "KEEP": "1"}, off) == {"KEEP": "1"}
 
 
 def test_the_documented_security_scan_example_parses(tmp_path: Path) -> None:
