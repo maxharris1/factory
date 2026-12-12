@@ -1,5 +1,6 @@
 import json
 import re
+from dataclasses import replace
 
 import pytest
 
@@ -670,3 +671,17 @@ def test_a_failed_chunk_of_linear_refs_alone_reads_rest_with_no_deferral():
     assert gadgets.reads("22") == FULL_READ
     assert second["AUT-42"] == first["AUT-42"]
     assert poller.deferrals == []
+
+
+def test_closed_refs_are_read_fresh_and_never_join_the_batch():
+    widgets = GitHub()
+    gadgets = GitHub(Pull(21, head="d" * 40), Pull(22, head="e" * 40))
+    github_ref = TicketRef(GADGETS, "21", "github")
+    poller = _two_project_poller(widgets, gadgets, (github_ref, LINEAR_REF))
+    _cycle(poller, widgets, gadgets)
+    poller.refs = tuple(replace(ref, closed=True) for ref in poller.refs)
+
+    _cycle(poller, widgets, gadgets)
+
+    assert gadgets.calls["probe", "-"] == 0
+    assert [gadgets.reads(number) for number in ("21", "22")] == [FULL_READ] * 2

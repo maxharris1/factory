@@ -1287,7 +1287,7 @@ class LivePollSource:
             if ref.tracker == "github"
             else ref.tracker == "linear" and ref.ticket_id in self._linear_branch_pulls
         )
-        if not read_before or (ref.tracker, *key) in self._ticket_cache:
+        if ref.closed or not read_before or (ref.tracker, *key) in self._ticket_cache:
             return None
         return self._probe_number(repo, ref)
 
