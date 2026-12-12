@@ -186,6 +186,7 @@ from lib.commands.ops import (
     _accounts,
     _accounts_doctor,
     _accounts_prepare,
+    _eval_corpus,
     _eval_report,
     _linear_webhook,
     _log_message,
@@ -226,6 +227,7 @@ commands:
   doctor           canary the pinned poteto-mode skill
   doctor-runtime   check PyYAML, markdown-it-py and the shared dispatcher database
   eval-report      weekly eval report from a local log directory
+  eval-corpus      score offline classifier predictions against a labeled corpus
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
@@ -312,6 +314,15 @@ eval-report --db PATH --baseline PATH
   beside those of the --baseline snapshot (O4's), then the --db
   snapshot's QA section, split by runner. Both must be plain SQLite
   files; gunzip -k a .db.gz snapshot first.
+
+eval-corpus score --corpus PATH --predictions PATH [--min-recall FLOAT]
+                  [--max-fp-rate FLOAT] [--json]
+  Score JSONL predictions ({"id", "flagged"}) against a JSONL corpus
+  ({"id", "label", "source"}) and print tp, fp, tn, fn, recall,
+  precision, f1 and fp_rate, plus missing and extra ids. A corpus id with
+  no prediction counts as unflagged. Exits 2 when recall is below
+  --min-recall or fp_rate is above --max-fp-rate, or the gated ratio is
+  undefined. Exits 1 naming path:line on a malformed line.
 
 log-message --repo OWNER/NAME [--pr N] --from BOT --to BOT [--kind KIND]
             [--log PATH]
@@ -841,6 +852,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(doctor_runtime, argv[1:])
     if argv[0] == "eval-report":
         return _call(_eval_report, argv[1:])
+    if argv[0] == "eval-corpus":
+        return _call(_eval_corpus, argv[1:])
     if argv[0] == "log-message":
         return _call(_log_message, argv[1:])
     if argv[0] == "poll":
