@@ -1,19 +1,29 @@
 import json
 import subprocess
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import get_args
+from unittest.mock import Mock
+from urllib.error import URLError
 
 import pytest
 
+from lib.poll_source import HTTPResult, PollSourceError
 from lib.security_scan import (
     MAX_FINDINGS,
     SURFACES,
     Category,
+    Failed,
     Finding,
     Rejected,
+    ScanInput,
+    ScanOk,
     ScanResult,
+    SecurityScanConfig,
     Severity,
+    build_messages,
     parse_findings,
+    scan,
     sensitive_surfaces,
 )
 
@@ -319,3 +329,123 @@ def test_parse_findings_accepts_max_findings() -> None:
     result = parse_findings(_payload(findings=[_finding()] * MAX_FINDINGS))
     assert isinstance(result, ScanResult)
     assert len(result.findings) == MAX_FINDINGS
+
+
+CHANGE = ScanInput("org/repo", "Update login", ("lib/login.py",), "+check_password(user)", ("auth",))
+CONFIG = SecurityScanConfig("https://scan.internal.example/v1/chat/completions", "mockPrivateKey", "audit", 7)
+
+
+def test_build_messages_redacts_before_truncating_and_fences_diff() -> None:
+    token = "ghp_" + "a" * 36
+    key = "sk-" + "b" * 32
+    change = ScanInput(
+        f"org/{token}",
+        "t" * 190 + " " + key,
+        (f"lib/{key}.py",),
+        f"+send('{token}', 'https://private.example/api')\n````\n+check()",
+        ("auth", "http-webhook"),
+    )
+    system, user = build_messages(change)
+    assert system["role"] == "system" and user["role"] == "user"
+    assert system == build_messages(CHANGE)[0]
+    for secret in ("ghp_", "sk-b", "private.example"):
+        assert secret not in system["content"] + user["content"]
+    assert "org/[redacted" in user["content"] and "lib/[redacted" in user["content"]
+    assert "auth" in user["content"] and "http-webhook" in user["content"]
+    assert "`````diff\n+send" in user["content"] and user["content"].endswith("+check()\n`````")
+
+
+def test_build_messages_redacts_token_crossing_diff_cap() -> None:
+    diff = "+abc\n" * 11_998 + "ghp_" + "a" * 36
+    _, user = build_messages(replace(CHANGE, diff_text=diff))
+    assert "ghp_" not in user["content"]
+    assert "[redacted" in user["content"]
+
+
+def test_build_messages_caps() -> None:
+    paths = ("p" * 301,) + tuple(f"lib/{i}.py" for i in range(1, 500))
+    change = ScanInput("r" * 210, "t" * 201, paths, "+abc\n" * 40_000, ("auth",) * 500)
+    messages = build_messages(change)
+    assert messages == build_messages(change)
+    content = messages[1]["content"]
+    assert "r" * 200 + "\n[truncated 10 chars]" in content
+    assert "t" * 200 + "\n[truncated 1 chars]" in content
+    assert "p" * 300 + "\n[truncated 1 chars]" in content
+    assert "lib/199.py" in content and "lib/200.py" not in content
+    assert "[+300 more files]" in content and content.count("auth") == 1
+    assert content.split("````diff\n")[1] == "+abc\n" * 12_000 + "\n[truncated 140000 chars]\n````"
+
+
+def _envelope(content: object) -> str:
+    return json.dumps({"choices": [{"message": {"content": content}}]})
+
+
+def test_scan_sends_redacted_request_and_parses_findings() -> None:
+    token = "ghp_" + "a" * 36
+    change = replace(CHANGE, diff_text=f"+send('{token}')")
+    send = Mock(return_value=HTTPResult(200, _envelope(_payload())))
+    result = scan(CONFIG, change, send)
+    assert isinstance(result, ScanOk) and result.result == parse_findings(_payload())
+    send.assert_called_once()
+    url, headers, data, timeout = send.call_args.args
+    assert url == CONFIG.endpoint and timeout == 7.0
+    assert headers == {"Authorization": f"Bearer {CONFIG.api_key}", "Content-Type": "application/json"}
+    assert json.loads(data) == {
+        "model": CONFIG.model,
+        "temperature": 0,
+        "max_tokens": 2000,
+        "messages": list(build_messages(change)),
+    }
+    assert token.encode() not in data and CONFIG.api_key.encode() not in data
+    assert CONFIG.api_key not in repr(CONFIG)
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (HTTPResult(200, _envelope(_payload("clean", []))), ScanOk(ScanResult("clean", ()))),
+        (HTTPResult(200, _envelope("garbage")), Rejected("not-json")),
+        (HTTPResult(500, CONFIG.api_key), Failed("http-500")),
+        (HTTPResult(200, CONFIG.endpoint), Failed("bad-response")),
+        (HTTPResult(200, '{"choices":[]}'), Failed("bad-response")),
+        (HTTPResult(200, _envelope(None)), Failed("bad-response")),
+        (Mock(status=CONFIG.api_key), Failed("bad-response")),
+    ],
+)
+def test_scan_response(response, expected) -> None:
+    assert scan(CONFIG, CHANGE, Mock(return_value=response)) == expected
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (TimeoutError(CONFIG.endpoint), "timeout"),
+        (URLError(TimeoutError(CONFIG.api_key)), "timeout"),
+        (URLError(f"connect {CONFIG.endpoint} failed"), "URLError"),
+        (OSError(CONFIG.api_key), "OSError"),
+        (type(CONFIG.api_key, (Exception,), {})(), "transport"),
+    ],
+)
+def test_scan_transport_failure(error, reason) -> None:
+    assert scan(CONFIG, CHANGE, Mock(side_effect=error)) == Failed(reason)
+
+
+def test_scan_default_transport(monkeypatch) -> None:
+    post = Mock(side_effect=PollSourceError("Linear request failed: URLError"))
+    monkeypatch.setattr("lib.poll_source.post_json", post)
+    assert scan(CONFIG, CHANGE) == Failed("URLError")
+    post.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("config", "reason"),
+    [
+        (replace(CONFIG, endpoint=" "), "disabled"),
+        (replace(CONFIG, api_key=" "), "disabled"),
+        *[(replace(CONFIG, api_key="key" + ch), "bad-api-key") for ch in "\r\n\x00"],
+    ],
+)
+def test_scan_skips_invalid_config(config, reason) -> None:
+    send = Mock()
+    assert scan(config, CHANGE, send) == Failed(reason)
+    send.assert_not_called()
