@@ -14,8 +14,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from lib import cli as cli_module
 from lib.cli import main as cli_main
+from lib.commands import job as job_command
 from lib.dispatcher import Comment, Dispatcher, TrackedTicket
 from lib.factory_md import FactoryConfig
 from lib import wait as wait_module
@@ -1198,7 +1198,7 @@ def test_heartbeat_and_done_retry_a_held_write_lock(
     expected_out: str,
 ) -> None:
     # The handoff read (#191) waits on gh with the time.sleep these tests count.
-    monkeypatch.setattr(cli_module, "_check_handoff", lambda *_args: None)
+    monkeypatch.setattr(job_command, "_check_handoff", lambda *_args: None)
     monkeypatch.setattr(wait_module, "BUSY_TIMEOUT_SECONDS", 0.05)
     db, queue = make_db(tmp_path)
     job = queue.enqueue(request(), dedupe_key="a")
@@ -1235,7 +1235,7 @@ def test_heartbeat_and_done_give_up_after_bounded_lock_retries(
     command: list[str],
 ) -> None:
     # The handoff read (#191) waits on gh with the time.sleep these tests count.
-    monkeypatch.setattr(cli_module, "_check_handoff", lambda *_args: None)
+    monkeypatch.setattr(job_command, "_check_handoff", lambda *_args: None)
     monkeypatch.setattr(wait_module, "BUSY_TIMEOUT_SECONDS", 0.01)
     db, queue = make_db(tmp_path)
     job = queue.enqueue(request(), dedupe_key="a")
