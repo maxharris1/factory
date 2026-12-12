@@ -5,13 +5,16 @@ from typing import NamedTuple
 from lib.feeder_gates import github_refs
 
 OBSERVED_SECONDS = 7 * 86400
+MAIN_BREAK_SECONDS = 86400
 UNKNOWN = "unknown"
 
 Key = tuple[str, str]
 Schema = dict[str, set[str]]
 
 _LINEAR_KEY = re.compile(r"(?<![\w-])[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,9}(?![\w-])", re.IGNORECASE)
+_HEX = re.compile(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])", re.IGNORECASE)
 _FEEDER_COLUMNS = {"repo", "issue", "title", "issue_created_at"}
+_MAIN_FIX_COLUMNS = {"repo", "last_head", "filed_at", "title", "body"}
 
 
 class Outcome(NamedTuple):
@@ -19,6 +22,20 @@ class Outcome(NamedTuple):
     settled_at: float
     regressed: bool
     revert: bool
+    main_break: bool
+
+
+class Hit(NamedTuple):
+    at: float
+    revert: bool
+    main_break: bool
+
+
+class MainFix(NamedTuple):
+    repo: str
+    at: float
+    references: set[str]
+    heads: set[str]
 
 
 class FollowUp(NamedTuple):
@@ -36,23 +53,44 @@ def outcomes(
     items = _feeder_items(connection, schema)
     sources = {(item.repo, item.ticket_id): item.issue for item in items if item.ticket_id}
     follow_ups = [item for item in items if _kind(item) is not None]
+    main_fixes = _main_fixes(connection, schema)
+    heads = _merged_heads(connection, schema)
+    recorded = _recorded(connection, schema)
     result = []
     for key, ship_at in ship_times.items():
         repo, ticket_id = key
         own = {ticket_id, sources.get(key)} - {None}
-        hits = sorted(
-            (item.at, _kind(item) == "revert")
+        head = heads.get(key)
+        hits = [
+            Hit(item.at, _kind(item) == "revert", False)
             for item in follow_ups
             if item.repo == repo
             and ship_at < item.at <= ship_at + OBSERVED_SECONDS
             and item.ticket_id not in own
             and item.issue not in own
-            and own & _references(item)
-        )
+            and own & _references(item.title, item.repo)
+        ]
+        hits += [
+            Hit(fix.at, False, True)
+            for fix in main_fixes
+            if fix.repo == repo
+            and ship_at < fix.at <= ship_at + MAIN_BREAK_SECONDS
+            and (own & fix.references or (head is not None and any(head.startswith(h) for h in fix.heads)))
+        ]
+        if key in recorded:
+            hits.append(Hit(ship_at, recorded[key], False))
         if hits:
-            result.append(Outcome(key, hits[0][0], True, any(revert for _, revert in hits)))
+            result.append(
+                Outcome(
+                    key,
+                    min(hit.at for hit in hits),
+                    True,
+                    any(hit.revert for hit in hits),
+                    any(hit.main_break for hit in hits),
+                )
+            )
         else:
-            result.append(Outcome(key, ship_at + OBSERVED_SECONDS, False, False))
+            result.append(Outcome(key, ship_at + OBSERVED_SECONDS, False, False, False))
     return result
 
 
@@ -67,7 +105,7 @@ def hold_window(
         "held_share": round((len(settled) - regressions) / len(settled), 4) if settled else UNKNOWN,
         "regressions": regressions,
         "reverts": sum(outcome.revert for outcome in settled),
-        "main_breaks": 0,
+        "main_breaks": sum(outcome.main_break for outcome in settled),
         "excluded": len({key for key, at in untimed if since <= at <= now}),
     }
 
@@ -87,9 +125,51 @@ def _feeder_items(connection: sqlite3.Connection, schema: Schema) -> list[Follow
     ]
 
 
-def _references(item: FollowUp) -> set[str]:
-    found = {ref.key for ref in github_refs(item.title, item.repo) if ref.repo == item.repo}
-    return found | {key.upper() for key in _LINEAR_KEY.findall(item.title)}
+def _main_fixes(connection: sqlite3.Connection, schema: Schema) -> list[MainFix]:
+    if not _MAIN_FIX_COLUMNS <= schema.get("feeder_main_fix", set()):
+        return []
+    return [
+        MainFix(
+            repo,
+            at,
+            _references(f"{title or ''}\n{body or ''}", repo),
+            {head.lower() for head in _HEX.findall(f"{last_head or ''}\n{body or ''}")},
+        )
+        for repo, last_head, at, title, body in connection.execute(
+            "SELECT lower(repo), last_head, epoch(filed_at) AS instant, title, body "
+            "FROM feeder_main_fix WHERE instant IS NOT NULL"
+        )
+    ]
+
+
+def _merged_heads(connection: sqlite3.Connection, schema: Schema) -> dict[Key, str]:
+    if not {"repo", "ticket_id", "merged_head"} <= schema.get("ticket_state", set()):
+        return {}
+    return {
+        (repo, str(ticket_id)): head.lower()
+        for repo, ticket_id, head in connection.execute(
+            "SELECT lower(repo), ticket_id, merged_head FROM ticket_state WHERE length(merged_head) >= 7"
+        )
+    }
+
+
+def _recorded(connection: sqlite3.Connection, schema: Schema) -> dict[Key, bool]:
+    columns = schema.get("shipped_outcomes", set())
+    if not {"repo", "ticket_id"} <= columns:
+        return {}
+    revert = "revert" if "revert" in columns else "0"
+    recorded: dict[Key, bool] = {}
+    for repo, ticket_id, flag in connection.execute(
+        f"SELECT lower(repo), ticket_id, {revert} FROM shipped_outcomes"
+    ):
+        key = (repo, str(ticket_id))
+        recorded[key] = recorded.get(key, False) or bool(flag)
+    return recorded
+
+
+def _references(text: str, repo: str) -> set[str]:
+    found = {ref.key for ref in github_refs(text, repo) if ref.repo == repo}
+    return found | {key.upper() for key in _LINEAR_KEY.findall(text)}
 
 
 def _kind(item: FollowUp) -> str | None:
