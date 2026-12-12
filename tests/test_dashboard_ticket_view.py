@@ -221,6 +221,7 @@ QA_RUN = {"run": ["0123456789abcdef", "fedcba9876543210"], "runner": "claude-clo
 def test_a_qa_run_and_lane_select_by_address(tmp_path: Path, tail: str, lane: bool) -> None:
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     (strip,), _ = _pick(tmp_path, snapshot, HASH + "&qa=0123456789abcdeffedcba9876543210" + tail, [LOOK], [QA_RUN])
-    assert "QA PASS" in strip["view"] and "Open live transcript" not in strip["view"]
-    assert ("lane 2 of 2" in strip["view"]) is lane
+    assert "Open live transcript" not in strip["view"]
+    assert ("QA PASS" in strip["view"]) is (not lane)
+    assert ("Read-only view." in strip["view"]) is lane
     assert strip["errors"] == []

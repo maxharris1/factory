@@ -921,6 +921,7 @@ class SessionDrawer(SignInLane):
         self.qa_run = seed_held_qa(queue, run, now)
         super().__init__(auth_server(http, run))
         self.stopped = threading.Event()
+        self.controls = threading.Lock()
         heartbeat(run)
         threading.Thread(target=self.beat, daemon=True).start()
 
@@ -953,25 +954,26 @@ class SessionDrawer(SignInLane):
         ).encode()
 
     def post(self, path: str) -> str | None:
-        if path == f"{DRAWER_PREFIX}/emit":
-            return f"emitted seq {emit(self.run)}"
-        if path == f"{DRAWER_PREFIX}/browser":
-            seq, frame_id = emit_browser(self.run)
-            return f"emitted seq {seq} (frame {frame_id})"
-        if path == f"{DRAWER_PREFIX}/burst":
-            return f"emitted seq {burst(self.run)}"
-        if path == f"{DRAWER_PREFIX}/plan":
-            return f"emitted seq {advance_plan(self.run)}"
-        if path == f"{DRAWER_PREFIX}/deliver":
-            return settle_steer(self.run, "delivered")
-        if path == f"{DRAWER_PREFIX}/reject":
-            return settle_steer(self.run, "rejected")
-        if path == f"{DRAWER_PREFIX}/end":
-            end(self.run)
-            return "ended"
-        if path == f"{DRAWER_PREFIX}/report-qa":
-            return report_qa(self.run)
-        return None
+        with self.controls:
+            if path == f"{DRAWER_PREFIX}/emit":
+                return f"emitted seq {emit(self.run)}"
+            if path == f"{DRAWER_PREFIX}/browser":
+                seq, frame_id = emit_browser(self.run)
+                return f"emitted seq {seq} (frame {frame_id})"
+            if path == f"{DRAWER_PREFIX}/burst":
+                return f"emitted seq {burst(self.run)}"
+            if path == f"{DRAWER_PREFIX}/plan":
+                return f"emitted seq {advance_plan(self.run)}"
+            if path == f"{DRAWER_PREFIX}/deliver":
+                return settle_steer(self.run, "delivered")
+            if path == f"{DRAWER_PREFIX}/reject":
+                return settle_steer(self.run, "rejected")
+            if path == f"{DRAWER_PREFIX}/end":
+                end(self.run)
+                return "ended"
+            if path == f"{DRAWER_PREFIX}/report-qa":
+                return report_qa(self.run)
+            return None
 
 
 class InboxActs(SignInLane):

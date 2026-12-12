@@ -1618,7 +1618,32 @@ def test_session_drawer_journey_exercises_run_composer_and_its_gates() -> None:
     for token in ("empty spool", "Deliver steer", "Reject steer", "li.rv-steer", "`delivered`", "`rejected`"):
         assert token in outcomes, token
     assert "two `POST /api/jobs/<live>/steer -> 400`" in _journey_step(drive, "Proof")
-    assert "lib/dashboard_static/js/run_steer.js" in parse_source_paths(doc)
+    for asset in ("js/run_steer.js", "css/run_steer.css"):
+        assert f"lib/dashboard_static/{asset}" in parse_source_paths(doc)
+
+
+def test_session_drawer_journey_drives_signed_out_qa_lanes() -> None:
+    from tests.test_dashboard_run_view import NO_SESSION, SIGN_IN
+
+    lane = _lane()
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    for ticket, run, setup, notice, button in (
+        (lane.HELD_TICKET, lane.HELD_QA_RUN, "open", SIGN_IN, "one"),
+        ("5", lane.QA_RUN["run_id"], "skip", NO_SESSION, "no"),
+    ):
+        url = f"/ticket.html#t=maxharris1%2Ffactory%23{ticket}&qa={run}&lane=1"
+        steps = [line for line in drive.splitlines() if line.startswith("- **") and url in line]
+        assert len(steps) == 1, url
+        for token in (f"{setup} `{lane.DRAWER_PREFIX}/`", "#tk-view .rv-notice", notice,
+                      f"{button} `Sign in with GitHub` button", "two polls", "`window.__sources` is empty",
+                      "no `/api/jobs/*/stream`", "no `/api/jobs/*/browser/frames/*`"):
+            assert token in steps[0], (url, token)
+    feature_map = load_feature_map("verify-factory", "skills/factory/verify-factory", {
+        "dashboard-session-drawer.md": doc})
+    for asset in ("js/ticket_view.js", "js/qa_lane.js", "css/qa_lane.css"):
+        hit = match_pr_surface([f"lib/dashboard_static/{asset}"], feature_map=feature_map)
+        assert "dashboard-session-drawer" in hit.source_path_journeys, asset
 
 
 def test_session_drawer_journey_checks_every_seeded_qa_proof_file_row_on_qa_4() -> None:
