@@ -54,8 +54,8 @@ from lib.github_actions import (
     GhResult,
     GitHubReviewActions,
     LinearReviewActions,
+    PULL_BATCH_SIZE,
     PULL_FILES_LIMIT,
-    PULL_FINGERPRINT_CHUNK,
     PartialPullStates,
     Runner,
     _route,
@@ -109,6 +109,7 @@ from lib.poll.cache import (
     quota_state,
     reusable,
 )
+from lib.poll.graphql import PullSnapshot, fetch_snapshots
 from lib.poll.errors import (
     FactoryParseError,
     GhHttpError,
@@ -262,7 +263,7 @@ _TrackedRead = TrackedTicket | None | Literal["deferred"]
 class _ProbeChunk:
     numbers: list[str]
     seconds: float
-    fingerprints: dict[str, str] | None
+    snapshots: dict[str, PullSnapshot] | None
 
 
 @dataclass
@@ -1093,7 +1094,7 @@ class LivePollSource:
         busy = _RepoBusyTime(self.tracked_read_budget_seconds, self.read_deadline_seconds, self.clock)
         prewarms = self._prewarm(known, urgent)
         walk = self._ordered_reads(len(known))
-        probes: dict[tuple[str, str], str] = {}
+        probes: dict[tuple[str, str], PullSnapshot] = {}
         try:
             for index, (ref, project) in enumerate(known):
                 first_closed_read = ref in urgent
@@ -1115,13 +1116,13 @@ class LivePollSource:
                     chunk = warm.chunks.pop(0)
                     if not busy.charge(repo, chunk.seconds):
                         warm.chunks.clear()
-                    elif chunk.fingerprints is None:
+                    elif chunk.snapshots is None:
                         warm.chunks.clear()
                         self._defer(f"GitHub probe failed for {project.repo}, read in full")
                     else:
                         probes.update(
-                            ((repo, number), fingerprint)
-                            for number, fingerprint in chunk.fingerprints.items()
+                            ((repo, number), snapshot)
+                            for number, snapshot in chunk.snapshots.items()
                         )
                 walk.reserve()
                 walk.start(
@@ -1173,8 +1174,8 @@ class LivePollSource:
         for repo, (project, repo_refs) in refs.items():
             wanted = [ref.ticket_id for ref in repo_refs if self._wants_probe(ref)]
             chunks = [
-                wanted[at : at + PULL_FINGERPRINT_CHUNK]
-                for at in range(0, len(wanted), PULL_FINGERPRINT_CHUNK)
+                wanted[at : at + PULL_BATCH_SIZE]
+                for at in range(0, len(wanted), PULL_BATCH_SIZE)
             ]
             warm = prewarms[repo] = _Prewarm(0.0, None, [])
             spent = 0.0
@@ -1189,7 +1190,7 @@ class LivePollSource:
                 spent += self._prewarm_factory(project, left, warm)
             for numbers in chunks:
                 if spent >= self.tracked_read_budget_seconds or (
-                    warm.chunks and warm.chunks[-1].fingerprints is None
+                    warm.chunks and warm.chunks[-1].snapshots is None
                 ):
                     break
                 spent += self._probe(project, numbers, warm)
@@ -1210,9 +1211,9 @@ class LivePollSource:
 
     def _probe(self, project: Project, numbers: list[str], warm: _Prewarm) -> float:
         started = self.clock()
-        found: dict[str, str] | None
+        found: dict[str, PullSnapshot] | None
         try:
-            found = self.github.pull_fingerprints(project.repo, numbers)
+            found = fetch_snapshots(self.github, project.repo, numbers)
         except Exception:
             found = None
         seconds = self.clock() - started
@@ -1225,7 +1226,7 @@ class LivePollSource:
         project: Project,
         busy: _RepoBusyTime,
         deadline: float | None,
-        probed: str | None = None,
+        snapshot: PullSnapshot | None = None,
         carried: float = 0.0,
         factory_error: Exception | None = None,
     ) -> _TrackedRead:
@@ -1240,7 +1241,7 @@ class LivePollSource:
                 raise factory_error
             if carried:
                 self._require_budget()
-            ticket = self._tracked_ticket(ref, project, probed)
+            ticket = self._tracked_ticket(ref, project, snapshot)
         except _TerminalTicket:
             raise
         except Exception as exc:
@@ -1427,7 +1428,7 @@ class LivePollSource:
         self,
         ref: TicketRef,
         project: Project,
-        probed: str | None = None,
+        snapshot: PullSnapshot | None = None,
     ) -> TrackedTicket | None:
         if ref.tracker == "linear":
             cached = ref.ticket_id in self._linear_issue_cache
@@ -1463,7 +1464,7 @@ class LivePollSource:
             self._factory(project),
             ref.ticket_id,
             allow_merged=ref.allow_merged,
-            probed=probed,
+            snapshot=snapshot,
             uncached=ref.closed,
         )
 
@@ -2214,7 +2215,7 @@ class LivePollSource:
         allow_merged: bool = False,
         comments: tuple[Comment, ...] | None = None,
         listed: dict[str, Any] | None = None,
-        probed: str | None = None,
+        snapshot: PullSnapshot | None = None,
         uncached: bool = False,
     ) -> TrackedTicket:
         default_branch = factory.base_branch
@@ -2236,22 +2237,19 @@ class LivePollSource:
             if fresh or uncached or probe_failed
             else self._last_reads.get((project.repo.lower(), number))
         )
+        probed = None if snapshot is None else snapshot.fingerprint
         if (
             not reusable(last, probed, read_at)
             or bool(last.hold_inputs) != factory.configured_hold_applies
             or last.required_checks != _required_checks_for(factory, last.pull)
         ):
             last = None
-        if last is None:
-            # gh's --cache could serve a body older than the probe, which
-            # would then be stored under the probe's fingerprint.
-            pull = self._github_pull(
-                project.repo,
-                number,
-                fresh=fresh or uncached or probe_failed or probed is not None,
-            )
-        else:
+        if last is not None:
             pull = last.pull
+        elif snapshot is not None:
+            pull = dict(snapshot.pull)
+        else:
+            pull = self._github_pull(project.repo, number, fresh=fresh or uncached or probe_failed)
         merged = pull.get("merged") is True
         head = _pr_head(pull, project.repo, number)
         if merged and not fresh:
@@ -2277,9 +2275,16 @@ class LivePollSource:
                     if listed is None
                     else self._comments_for(project.repo, number, listed)
                 )
-            hold_inputs = self._hold_inputs(project.repo, number, factory, pull)
+            hold_inputs = self._hold_inputs(
+                project.repo, number, factory, pull, labels=None if snapshot is None else snapshot.labels
+            )
             required_checks = _required_checks_for(factory, pull)
-            ci = self.github.ci_status(project.repo, head, required_checks=required_checks)
+            ci = self.github.ci_status(
+                project.repo,
+                head,
+                required_checks=required_checks,
+                facts=None if snapshot is None else snapshot.checks,
+            )
             reviews = self._reviews(project.repo, number, factory)
             if not fresh and None not in hold_inputs.values():
                 self._last_reads[(project.repo.lower(), number)] = LastRead(
@@ -2464,6 +2469,8 @@ class LivePollSource:
         number: str,
         factory: FactoryConfig,
         pull: Mapping[str, Any],
+        *,
+        labels: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Issue #86: labels, diff paths and label events for a hold.
 
@@ -2477,7 +2484,7 @@ class LivePollSource:
         if not factory.configured_hold_applies:
             return {}
         reads = {
-            "labels": self.github.pull_labels,
+            "labels": self.github.pull_labels if labels is None else lambda r, n: labels,
             "changed_files": lambda r, n: self._per_head(
                 "files", r, n, pull, lambda: self.github.pull_files(r, n)
             ),

@@ -23,8 +23,9 @@ HELD_FACTORY = FACTORY.format(tickets="github", ship="merge").replace(
 PER_PR = ("pull", "comments", "check-runs", "status", "labels", "events")
 FULL_READ = dict.fromkeys(PER_PR, 1)
 NO_READ = dict.fromkeys(PER_PR, 0)
+SNAPSHOT_READ = {**NO_READ, "comments": 1, "events": 1}
 ALIAS = re.compile(r"\bp(\d+): pullRequest\(number: (\d+)\)")
-CHECK_RUN_FIELDS = re.compile(r"\.\.\. on CheckRun \{ ([^}]*) \}")
+CHECK_RUN_FIELDS = re.compile(r"\.\.\. on CheckRun \{(.*?)\}\s*\.\.\. on StatusContext", re.DOTALL)
 
 
 def comment(number: int, body: str, at: str = "2026-11-18T09:00:00Z") -> dict:
@@ -87,8 +88,13 @@ class Pull:
             "base": {"sha": self.base_sha, "ref": "main"},
             "additions": 3,
             "deletions": 1,
+            "changed_files": 1,
             "commits": 1,
+            "closed_at": self.closed_at(),
         }
+
+    def closed_at(self) -> str | None:
+        return None if self.state == "open" else "2026-11-18T09:30:00Z"
 
     def check_runs_page(self) -> dict:
         return {"total_count": len(self.check_runs), "check_runs": self.check_runs}
@@ -114,8 +120,13 @@ class Pull:
                     "databaseId": run["id"],
                     "status": run["status"].upper(),
                     "conclusion": run["conclusion"] and run["conclusion"].upper(),
+                    "name": run["name"],
+                    "startedAt": None,
+                    "completedAt": None,
+                    "detailsUrl": None,
                     "title": (run.get("output") or {}).get("title"),
                     "summary": (run.get("output") or {}).get("summary"),
+                    "checkSuite": {"databaseId": run["id"], "app": {"databaseId": 1}},
                 }.items()
                 if key == "__typename" or key in check_run_fields
             }
@@ -125,6 +136,7 @@ class Pull:
                 "__typename": "StatusContext",
                 "context": status["context"],
                 "state": status["state"].upper(),
+                "createdAt": "2026-11-18T09:00:00Z",
             }
             for status in self.statuses
         ]
@@ -140,17 +152,24 @@ class Pull:
             else None
         )
         return {
+            "number": self.number,
             "state": "MERGED" if self.merged else self.state.upper(),
-            "merged": self.merged,
             "isDraft": False,
             "updatedAt": self.updated_at,
             "title": "Make the widget faster",
+            "body": None,
+            "url": f"https://github.com/{REPO}/pull/{self.number}",
             "headRefName": f"widget-{self.number}",
             "headRefOid": self.head,
             "baseRefName": "main",
             "baseRefOid": self.base_sha,
             "mergeable": "MERGEABLE",
             "mergeStateStatus": "CLEAN",
+            "additions": 3,
+            "deletions": 1,
+            "changedFiles": 1,
+            "closedAt": self.closed_at(),
+            "commitCount": {"totalCount": 1},
             "labels": {
                 "totalCount": len(self.labels),
                 "pageInfo": {"hasNextPage": False},
@@ -349,6 +368,7 @@ def ci_failed(before: TrackedTicket, after: TrackedTicket) -> bool:
     )
 
 
+FAILED_RUN_READ = {**SNAPSHOT_READ, "check-runs": 1, "status": 1}
 CHANGES = {
     "new comment": (
         add_comment,
@@ -368,16 +388,24 @@ CHANGES = {
         lambda before, after: after.labels == ("hold", "orch:state/building")
         and len(after.label_events) == 2,
     ),
-    "check run result": (fail_check, ci_failed),
     "check rerun at the same head": (rerun_check, lambda before, after: after == before),
     "commit status result": (fail_status, ci_failed),
 }
 
 
+BATCH_DOWN = pytest.mark.parametrize("batch_down", [False, True], ids=["snapshot", "batch down"])
+
+
+def changed_read(batch_down: bool, snapshot_read: dict[str, int] = SNAPSHOT_READ) -> dict[str, int]:
+    return FULL_READ if batch_down else snapshot_read
+
+
+@BATCH_DOWN
 @pytest.mark.parametrize("change, seen", CHANGES.values(), ids=CHANGES.keys())
 def test_a_change_on_a_pr_brings_a_full_read_of_that_pr_alone(
     change: Callable[[Pull], None],
     seen: Callable[[TrackedTicket, TrackedTicket], bool],
+    batch_down: bool,
 ) -> None:
     github = GitHub(Pull(12, head="a" * 40), Pull(13, head="b" * 40))
     poller = Poller(github, "12", "13")
@@ -385,17 +413,56 @@ def test_a_change_on_a_pr_brings_a_full_read_of_that_pr_alone(
     before = poller.cycle()["12"]
 
     change(github.pulls["12"])
+    github.probe_down = batch_down
     after = poller.cycle()["12"]
 
-    assert github.reads("12") == FULL_READ
-    assert github.reads("13") == NO_READ
+    assert github.reads("12") == changed_read(batch_down)
+    assert github.reads("13") == (FULL_READ if batch_down else NO_READ)
     assert seen(before, after)
 
+    github.probe_down = False
     assert poller.cycle()["12"] == after
-    assert github.reads("12") == NO_READ
+    assert github.reads("12") == (SNAPSHOT_READ if batch_down else NO_READ)
 
 
-def test_a_new_check_run_summary_at_the_same_result_is_read_and_reclassified() -> None:
+@BATCH_DOWN
+def test_a_newly_failed_check_run_also_reads_its_failure_details(batch_down: bool) -> None:
+    github = GitHub(Pull(12, head="a" * 40), Pull(13, head="b" * 40))
+    poller = Poller(github, "12", "13")
+    poller.cycle()
+    before = poller.cycle()["12"]
+
+    fail_check(github.pulls["12"])
+    github.probe_down = batch_down
+    after = poller.cycle()["12"]
+
+    assert github.reads("12") == changed_read(batch_down, FAILED_RUN_READ)
+    assert github.reads("13") == (FULL_READ if batch_down else NO_READ)
+    assert ci_failed(before, after)
+
+
+@BATCH_DOWN
+def test_a_new_check_run_summary_on_a_green_run_is_read_from_the_snapshot(batch_down: bool) -> None:
+    pull = Pull(12, head="a" * 40)
+    pull.check_runs[0]["output"] = {"title": "Passed", "summary": "12 tests passed"}
+    github = GitHub(pull)
+    poller = Poller(github, "12")
+    poller.cycle()
+    before = poller.cycle()["12"]
+
+    pull.check_runs[0]["output"] = {"title": "Passed", "summary": "13 tests passed"}
+    github.probe_down = batch_down
+    after = poller.cycle()["12"]
+
+    assert github.reads("12") == changed_read(batch_down)
+    assert after.ci[after.current_head].status == "success"
+    assert after == before
+
+
+@BATCH_DOWN
+def test_a_new_check_run_summary_at_the_same_failure_reads_its_details_and_reclassifies(
+    batch_down: bool,
+) -> None:
     pull = Pull(12, head="a" * 40)
     pull.check_runs[0].update(
         conclusion="failure",
@@ -407,9 +474,10 @@ def test_a_new_check_run_summary_at_the_same_result_is_read_and_reclassified() -
     before = poller.cycle()["12"]
 
     pull.check_runs[0]["output"] = {"title": "Failed", "summary": "AssertionError: wrong widget"}
+    github.probe_down = batch_down
     after = poller.cycle()["12"]
 
-    assert github.reads("12") == FULL_READ
+    assert github.reads("12") == changed_read(batch_down, FAILED_RUN_READ)
     assert before.ci[before.current_head].failed[0].cause == "infra"
     assert after.ci[after.current_head].failed[0].cause == "code"
 
@@ -426,7 +494,7 @@ class SlowGitHub(GitHub):
 
 
 def test_the_probe_is_charged_to_its_repos_tracked_read_budget() -> None:
-    numbers = [str(number) for number in range(12, 19)]
+    numbers = [str(number) for number in range(12, 32)]
     github = SlowGitHub(*(Pull(int(number), head=f"{int(number):040x}") for number in numbers))
     poller = Poller(github, *numbers, read_workers=1)
     poller.cycle(at=0)
@@ -551,29 +619,33 @@ def test_a_repos_timed_out_probe_costs_no_other_repo_its_reads() -> None:
         assert gadget.ci[gadget.current_head].status == "failure"
 
 
-def test_a_reopened_pr_is_read_in_full_and_open() -> None:
+@BATCH_DOWN
+def test_a_reopened_pr_is_read_in_full_and_open(batch_down: bool) -> None:
     github = GitHub(Pull(12, head="a" * 40, state="closed"))
     poller = Poller(github, "12")
     poller.cycle()
     assert poller.cycle()["12"].closed is True
 
     github.pulls["12"].state = "open"
+    github.probe_down = batch_down
     reopened = poller.cycle()["12"]
 
-    assert github.reads("12") == FULL_READ
+    assert github.reads("12") == changed_read(batch_down)
     assert reopened.closed is False
 
 
-def test_a_merged_pr_read_on_purpose_sees_a_new_comment() -> None:
+@BATCH_DOWN
+def test_a_merged_pr_read_on_purpose_sees_a_new_comment(batch_down: bool) -> None:
     github = GitHub(Pull(12, head="a" * 40, state="closed", merged=True))
     poller = Poller(github, "12", allow_merged=True)
     poller.cycle()
     poller.cycle()
 
     add_comment(github.pulls["12"])
+    github.probe_down = batch_down
     ticket = poller.cycle()["12"]
 
-    assert github.reads("12") == FULL_READ
+    assert github.reads("12") == changed_read(batch_down)
     assert [c.body for c in ticket.comments] == ["first", "second"]
 
 
@@ -588,7 +660,8 @@ def test_a_merged_pr_is_ended_every_cycle_from_its_pull_read_alone() -> None:
     assert poller.terminal == [(REPO, "12", "merged")] * 3
 
 
-def test_an_unchanged_pr_is_read_in_full_once_its_last_full_read_is_600_seconds_old() -> None:
+@BATCH_DOWN
+def test_an_unchanged_pr_is_read_in_full_once_its_last_full_read_is_600_seconds_old(batch_down: bool) -> None:
     github = GitHub(Pull(12, head="a" * 40))
     poller = Poller(github, "12")
     poller.cycle(at=0)
@@ -597,8 +670,9 @@ def test_an_unchanged_pr_is_read_in_full_once_its_last_full_read_is_600_seconds_
     assert poller.cycle(at=10 + 599)["12"] == second
     assert github.reads("12") == NO_READ
 
+    github.probe_down = batch_down
     assert poller.cycle(at=10 + 600)["12"] == second
-    assert github.reads("12") == FULL_READ
+    assert github.reads("12") == changed_read(batch_down)
 
 
 def test_a_failed_probe_is_deferred_and_falls_back_to_full_reads() -> None:

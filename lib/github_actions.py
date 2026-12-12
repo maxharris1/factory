@@ -160,22 +160,7 @@ MARK_READY_QUERY = (
     "{ pullRequest { id isDraft headRefOid } } }"
 )
 
-PULL_FINGERPRINT_FIELDS = """
-    state merged isDraft updatedAt title
-    headRefName headRefOid baseRefName baseRefOid mergeable mergeStateStatus
-    labels(first: 100) { totalCount pageInfo { hasNextPage } nodes { name } }
-    comments(last: 100) { totalCount nodes { databaseId updatedAt } }
-    reviews { totalCount }
-    commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) {
-      totalCount pageInfo { hasNextPage }
-      nodes {
-        __typename
-        ... on CheckRun { databaseId status conclusion title summary }
-        ... on StatusContext { context state }
-      }
-    } } } } }
-"""
-PULL_FINGERPRINT_CHUNK = 100
+PULL_BATCH_SIZE = 100
 
 ROLLUP_FIELDS = """
     oid
@@ -900,17 +885,6 @@ class GitHubReviewActions:
             reviews.extend(review for item in page if (review := _review(item)) is not None)
         return tuple(sorted(reviews, key=lambda item: (item.submitted_at, int(item.id))))
 
-    def pull_fingerprints(self, repo: str, numbers: Sequence[str]) -> dict[str, str]:
-        found: dict[str, str] = {}
-        for chunk in _pull_chunks(numbers):
-            pulls, broken = self.pull_batch(repo, chunk, PULL_FINGERPRINT_FIELDS)
-            for number in chunk:
-                pull = pulls.get(f"p{number}")
-                whole = isinstance(pull, dict) and _whole_fingerprint(pull)
-                if whole and f"p{number}" not in broken:
-                    found[number] = json.dumps(pull, sort_keys=True, separators=(",", ":"))
-        return found
-
     def pull_states(self, repo: str, numbers: Sequence[str]) -> dict[str, str]:
         """Each observed number's PR state: OPEN, CLOSED or MERGED. A number
         missing from the result was not observed, never assumed open. A failed
@@ -936,7 +910,7 @@ class GitHubReviewActions:
     def pull_batch(
         self, repo: str, numbers: Sequence[str], fields: str
     ) -> tuple[dict[str, Any], set[str]]:
-        """One aliased query (alias pN) for at most PULL_FINGERPRINT_CHUNK
+        """One aliased query (alias pN) for at most PULL_BATCH_SIZE
         numbers. Returns the repository object and the aliases with errors;
         raises when the query failed as a whole."""
         numbers = [_number(number) for number in numbers]
@@ -2072,25 +2046,11 @@ def _route(args: Sequence[str]) -> str:
     return f"{method} {route or '<route>'}"
 
 
-def _whole_fingerprint(pull: dict[str, Any]) -> bool:
-    commits = pull.get("commits") or {}
-    rollups = [
-        ((node or {}).get("commit") or {}).get("statusCheckRollup")
-        for node in commits.get("nodes") or ()
-    ]
-    connections = [pull.get("labels"), *(rollup.get("contexts") for rollup in rollups if rollup)]
-    return all(
-        isinstance(connection, dict)
-        and (connection.get("pageInfo") or {}).get("hasNextPage") is False
-        for connection in connections
-    )
-
-
 def _pull_chunks(numbers: Sequence[str]) -> list[list[str]]:
     wanted = list(dict.fromkeys(_number(number) for number in numbers))
     return [
-        wanted[start : start + PULL_FINGERPRINT_CHUNK]
-        for start in range(0, len(wanted), PULL_FINGERPRINT_CHUNK)
+        wanted[start : start + PULL_BATCH_SIZE]
+        for start in range(0, len(wanted), PULL_BATCH_SIZE)
     ]
 
 
