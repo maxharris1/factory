@@ -69,7 +69,8 @@ the server interrupts reads and gives admitted mutations up to 15 seconds
 to finish. A running refresh can finish in the remaining time before exit.
 Every 10 seconds it checks the checkout HEAD. A new commit that passes
 an isolated `--check` triggers a clean close and re-exec of the installed
-script. A failed check keeps the listener up and is retried after a minute.
+script. `--check` also refuses a checkout whose lib lacks a method this script
+calls. A failed check keeps the listener up and is retried after a minute.
 `--check` also does one build.
 DASHBOARD_REPLAY_ROOT optionally names an absolute, existing replay
 directory with no symlink components, separate from DASHBOARD_DIR and not
@@ -1221,37 +1222,47 @@ class DirectSource:
             raise ConfigError(
                 f"DASHBOARD_FACTORY_DIR's lib does not import: {type(exc).__name__}: {exc}"
             ) from None
-        self._qa_details = dashboard_direct.QaRunDetails(config.db, config.qa_evidence)
-        self._unavailable = dashboard_direct.SnapshotUnavailable
-        self._snapshot = dashboard_direct.DirectSnapshot(
-            config.db, ttl=config.ttl, script_health=checkout.script_health,
-            **({} if report is None else {"report": report}),
-        )
+        try:
+            details = dashboard_direct.QaRunDetails(config.db, config.qa_evidence)
+            self._unavailable = dashboard_direct.SnapshotUnavailable
+            snapshot = dashboard_direct.DirectSnapshot(
+                config.db, ttl=config.ttl, script_health=checkout.script_health,
+                **({} if report is None else {"report": report}),
+            )
+            self._snapshot_read = snapshot.read
+            self._replay_metadata = snapshot.replay_metadata
+            self._warm = snapshot.warm
+            self._snapshot_close = snapshot.close
+            self._qa_read = details.read
+            self._qa_forget = details.forget
+            self._qa_close = details.close
+        except AttributeError as exc:
+            raise ConfigError(f"DASHBOARD_FACTORY_DIR's lib does not match this script: {exc}") from None
 
     def read(self, name: str) -> bytes | None:
         try:
-            return self._snapshot.read(name)
+            return self._snapshot_read(name)
         except self._unavailable as exc:
             raise SnapshotUnavailable(str(exc)) from None
 
     def replay_metadata(self, job_id: str) -> tuple[str, int | float | None] | None:
-        return self._snapshot.replay_metadata(job_id)
+        return self._replay_metadata(job_id)
 
     def qa_run_detail(self, run_id: str) -> dict | None:
         try:
-            return self._qa_details.read(run_id)
+            return self._qa_read(run_id)
         except self._unavailable:
             raise ApiError(503, "unavailable") from None
 
     def forget_qa_run(self, run_id: str) -> None:
-        self._qa_details.forget(run_id)
+        self._qa_forget(run_id)
 
     def warm(self) -> None:
-        self._snapshot.warm()
+        self._warm()
 
     def close(self) -> None:
-        self._qa_details.close()
-        self._snapshot.close()
+        self._qa_close()
+        self._snapshot_close()
 
 
 class DirectEvidence:

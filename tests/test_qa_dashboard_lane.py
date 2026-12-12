@@ -892,6 +892,50 @@ def test_delivered_pause_and_resume_flip_the_jobs_paused_attention(tmp_path: Pat
     assert _paused(run, jobs["none"]) is False
 
 
+def test_overlapping_drawer_controls_settle_a_queued_steer_once(tmp_path: Path, monkeypatch) -> None:
+    lane = _load_lane()
+    spec = importlib.util.spec_from_file_location("factory_dashboard_http", ROOT / "deploy" / "factory-dashboard-http.py")
+    http = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(http)
+    drawer = lane.SessionDrawer(http, tmp_path / "session-drawer", time.time() - 600)
+    try:
+        parse = lane.steer_control.parse_request
+        both_read = threading.Barrier(2)
+
+        def parse_once_both_read(raw):
+            try:
+                both_read.wait(timeout=0.5)
+            except threading.BrokenBarrierError:
+                pass
+            return parse(raw)
+
+        monkeypatch.setattr(lane.steer_control, "parse_request", parse_once_both_read)
+        live = drawer.jobs["live"]
+        _queue(lane, drawer.run, live, "nudge", "Only once.")
+        start = threading.Barrier(2)
+        results: list[str | BaseException] = []
+
+        def deliver() -> None:
+            start.wait()
+            try:
+                results.append(drawer.post(f"{lane.DRAWER_PREFIX}/deliver"))
+            except BaseException as error:
+                results.append(error)
+
+        threads = [threading.Thread(target=deliver) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        seq = len(_records(drawer.run, live))
+        assert sorted(map(str, results)) == sorted([f"delivered seq {seq}", "no queued steer"])
+        assert [r["text"] for r in _records(drawer.run, live) if r["kind"] == "steer"].count("Only once.") == 1
+    finally:
+        drawer.stop()
+        drawer.server.server_close()
+
+
 def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -> None:
     from lib.qa_run_detail import read_qa_run_detail
 
@@ -967,3 +1011,29 @@ def test_the_session_drawer_lane_reports_its_running_qa_run_on_a_button(tmp_path
     assert (graded["state"], graded["verdict"]) == ("reported", "PASS")
     assert [scenario["result"] for scenario in graded["scenarios"]] == list(lane.QA_SCENARIOS.values())
     assert again == "no running qa run"
+
+
+def test_the_sign_in_lane_lists_the_live_drawer_job_as_steerable_on_its_floor_tile(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path, free_port())
+    try:
+        origin = ready_url(process).rstrip("/")
+        browser = _signed_in_drawer(origin, lane)
+        status, body = browser.call("/status.json", address_bar=True)
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    assert status == 200
+    snapshot = json.loads(body)
+    jobs = json.loads((tmp_path / "lane" / "run" / "session-drawer" / "drawer.json").read_text())
+    rows = {row["job"]: row for row in snapshot["running"]}
+    live, missing, none = (rows[jobs[name][:8]] for name in lane.DRAWER_JOBS)
+    assert (live["steerable"], live["steer_reason"]) == (True, "ok")
+    assert [(row["steerable"], row["steer_reason"]) for row in (missing, none)] == [(None, None)] * 2
+    chips = ("device", "job_state", "stale_cause", "stuck", "overdue", "stoppable", "round")
+    assert {key: live[key] for key in chips} == {key: missing[key] for key in chips} == {
+        "device": "pc", "job_state": "running", "stale_cause": None, "stuck": False, "overdue": False,
+        "stoppable": True, "round": None}
+    (pc,) = (device for device in snapshot["slots"]["devices"] if device["name"] == "pc")
+    assert (pc["held"], snapshot["slots"]["held"]) == (len(rows), {"pc": len(rows)})
+    assert snapshot["slots"]["box"] == {"name": "pc", "running": len(rows), "slot_max": pc["slot_max"]}

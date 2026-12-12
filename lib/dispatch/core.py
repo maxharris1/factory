@@ -44,6 +44,8 @@ from lib.dispatch.helpers import (
     _router_picks,
     _routing_config,
     _routing_payload,
+    _stored_writers,
+    _writers,
     _zero_shares,
     action_pull_number,
     plan_mode_of,
@@ -309,18 +311,15 @@ class DispatcherBase:
             return None
         routing = _detail_routing(job["detail"])
         model = routing[2].reviewer.model if routing is not None and routing[2] else None
-        built_harness, built_model = (
-            ticket.factory.builder_harness,
-            ticket.factory.builder_model,
-        )
+        writers = [Candidate(ticket.factory.builder_harness, ticket.factory.builder_model)]
         if ticket.factory_md is None and (row := self._stored_route(ticket)) is not None:
-            built_by = self._stored_builder(ticket, row, require_proven=True)
-            built_harness, built_model = built_by.harness, built_by.model
+            writers = [self._stored_builder(ticket, row, require_proven=True), *_stored_writers(row)]
         if any(
             finding.severity == "error"
+            for writer in writers
             for finding in family_findings(
-                built_harness,
-                built_model,
+                writer.harness,
+                writer.model,
                 reviewer_harness=harness,
                 reviewer_model=model,
             )
@@ -639,6 +638,10 @@ class DispatcherBase:
         actual_executed, _, _ = self._builder_job_provenance(
             ticket, row, actual_built_by.harness
         )
+        built_outside_queue = str(row["action"]) == "review" and not actual_executed
+        stored_writers = () if picks is None else picks.writers
+        # Stored writers mean the outside builder was already replaced: its replacement writes only by running a job.
+        wrote_code = actual_executed or (built_outside_queue and not stored_writers)
         built_by = actual_built_by
         if not (named_builder and named_reviewer):
             ticket = self._with_live_routing(ticket)
@@ -753,7 +756,6 @@ class DispatcherBase:
                             else replace(picks, builder=fresh_builder, planner=planner)
                         )
 
-        built_outside_queue = str(row["action"]) == "review" and not actual_executed
         if picks is not None and central is not None and (base.routing is not None or mix_active):
             if not named_builder and not built_outside_queue and built_by is actual_built_by:
                 built_by = _live_pick(built_by, *routed_pool(build_role, routing=central, factory=base))
@@ -766,16 +768,23 @@ class DispatcherBase:
             if picks is not None
             else (base.reviewer_model if reviewer == base.reviewer_harness else None)
         )
-        actual_family = (
-            family_for(actual_built_by.harness, actual_built_by.model)[0]
-            if actual_executed
-            else None
+        writers = _writers(((actual_built_by,) if wrote_code else ()) + stored_writers)
+        if (
+            picks is not None
+            and wrote_code
+            and family_for(built_by.harness, built_by.model)[0]
+            != family_for(actual_built_by.harness, actual_built_by.model)[0]
+        ):
+            picks = replace(picks, writers=writers)
+        writer_families = frozenset(
+            family for family in (family_for(w.harness, w.model)[0] for w in writers) if family is not None
         )
-        same_family_with_actual = actual_executed and any(
+        same_family_with_actual = any(
             finding.severity == "error"
+            for writer in writers
             for finding in family_findings(
-                actual_built_by.harness,
-                actual_built_by.model,
+                writer.harness,
+                writer.model,
                 reviewer_harness=reviewer,
                 reviewer_model=reviewer_model,
             )
@@ -802,16 +811,9 @@ class DispatcherBase:
         if reviewer_unavailable or reviewer_guarded:
             zero_review = _zero_shares(live, "review")
             deprioritized_review: frozenset[str] = frozenset()
-            actual_family_reviewers: set[str] = set()
             can_repick = reviewer_unavailable
             if central is not None:
                 review_pool, review_source = slot_pool("review", routing=central, factory=base)
-                if actual_family is not None:
-                    actual_family_reviewers = {
-                        c.harness
-                        for c in review_pool
-                        if family_for(c.harness, c.model)[0] == actual_family
-                    }
                 if share_override and review_source == "routing.yml":
                     builder_family = family_for(built_by.harness, built_by.model)[0]
                     deprioritized_review = _fallback_deprioritized(
@@ -819,13 +821,9 @@ class DispatcherBase:
                         review_pool,
                         guards,
                         central.shares,
-                        skip_already=(
-                            self.refused_harnesses
-                            | review_off
-                            | set(_UNQUEUEABLE)
-                            | actual_family_reviewers
-                        ),
+                        skip_already=self.refused_harnesses | review_off | set(_UNQUEUEABLE),
                         excluded_family=builder_family,
+                        excluded_families=writer_families,
                     )
                     if not can_repick:
                         can_repick = any(
@@ -834,10 +832,9 @@ class DispatcherBase:
                                 self.refused_harnesses
                                 | review_off
                                 | set(_UNQUEUEABLE)
-                                | actual_family_reviewers
                                 | deprioritized_review
                             )
-                            and family_for(c.harness, c.model)[0] != builder_family
+                            and family_for(c.harness, c.model)[0] not in writer_families | {builder_family}
                             for c in review_pool
                         )
             if can_repick:
@@ -848,7 +845,7 @@ class DispatcherBase:
                     drawn=picks.sample.review if picks is not None and picks.sample is not None else None,
                     routing=central,
                     off=review_off if not named_reviewer else frozenset(),
-                    unavailable=actual_family_reviewers,
+                    excluded_families=writer_families,
                     zero_share=zero_review,
                     deprioritized=deprioritized_review,
                     mix_active=mix_active,
@@ -857,7 +854,7 @@ class DispatcherBase:
                 if fresh is not None:
                     reviewer = fresh.harness
                     picks = (
-                        RouterPicks(built_by, fresh, None)
+                        RouterPicks(built_by, fresh, None, writers=writers)
                         if picks is None
                         else replace(picks, reviewer=fresh)
                     )
@@ -875,17 +872,17 @@ class DispatcherBase:
         else:
             routed = _route_picks(ticket, replace(picks, builder=built_by))
         errors = _family_errors(routed.factory)
-        if actual_executed:
-            errors.extend(
-                finding.message
-                for finding in family_findings(
-                    actual_built_by.harness,
-                    actual_built_by.model,
-                    reviewer_harness=routed.factory.reviewer_harness,
-                    reviewer_model=routed.factory.reviewer_model,
-                )
-                if finding.severity == "error"
+        errors.extend(
+            finding.message
+            for writer in writers
+            for finding in family_findings(
+                writer.harness,
+                writer.model,
+                reviewer_harness=routed.factory.reviewer_harness,
+                reviewer_model=routed.factory.reviewer_model,
             )
+            if finding.severity == "error"
+        )
         if errors:
             raise RouteError(
                 f"{ticket.repo}#{ticket.ticket_id} routing "
@@ -1175,9 +1172,10 @@ class DispatcherBase:
         )
         errors = [
             finding.message
+            for writer in (built_by, *_stored_writers(row))
             for finding in family_findings(
-                built_by.harness,
-                built_by.model,
+                writer.harness,
+                writer.model,
                 target_harness,
                 target_model,
             )

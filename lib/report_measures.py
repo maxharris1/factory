@@ -1,7 +1,7 @@
 import sqlite3
 from typing import NamedTuple
 
-from lib import epoch
+from lib import epoch, post_ship
 from lib.dispatch.types import CHECK_FAILED
 from lib.eval_report import NoRatio, percentile, shipped
 from lib.telemetry import owner_job
@@ -33,6 +33,9 @@ _TABLES = (
     "jobs",
     "job_telemetry",
     "ci_job_history",
+    "feeder_items",
+    "feeder_main_fix",
+    "shipped_outcomes",
 )
 
 
@@ -50,13 +53,20 @@ def measures(connection: sqlite3.Connection, now: float) -> dict[str, object]:
     shipped_spans = _shipped_spans(moves)
     working = _working(connection, schema)
     shipped_states = _shipped_states(connection, schema)
+    untimed = [(key, at) for key, at in handled if key not in moves and key in shipped_states]
     flow: dict[str, object] = {
-        name: _flow_window(shipped_spans, working, moves, shipped_states, handled, now - span, now)
+        name: _flow_window(shipped_spans, working, untimed, now - span, now)
         for name, span in WINDOWS
     }
     jobs = _ci_jobs(connection, schema)
     ci = {name: _ci_window(jobs, set(moves), now - span, now) for name, span in WINDOWS}
-    return {"wait_on_approver": wait, "flow": flow, "ci": ci}
+    outcomes = post_ship.outcomes(
+        connection, schema, {key: ship_at for key, (ship_at, _) in shipped_spans.items()}
+    )
+    shipped_hold = {
+        name: post_ship.hold_window(outcomes, untimed, now - span, now) for name, span in WINDOWS
+    }
+    return {"wait_on_approver": wait, "flow": flow, "ci": ci, "shipped_hold": shipped_hold}
 
 
 def _schema(connection: sqlite3.Connection) -> Schema:
@@ -266,9 +276,7 @@ def _shipped_states(connection: sqlite3.Connection, schema: Schema) -> set[Key]:
 def _flow_window(
     shipped_spans: dict[Key, tuple[float, float]],
     working: dict[Key, float],
-    moves: dict[Key, list[tuple[str, float]]],
-    shipped_states: set[Key],
-    handled: list[tuple[Key, float]],
+    untimed: list[tuple[Key, float]],
     since: float,
     now: float,
 ) -> dict[str, object]:
@@ -281,13 +289,10 @@ def _flow_window(
             unmeasured += 1
         else:
             shares.append(working[key] / total)
-    untimed = {
-        key for key, at in handled if key not in moves and key in shipped_states and since <= at <= now
-    }
     return {
         "since": since,
         "tickets": len(shares),
         "working_share_p50": _share(percentile(shares, 0.5)),
-        "excluded": len(untimed),
+        "excluded": len({key for key, at in untimed if since <= at <= now}),
         "unmeasured": unmeasured,
     }

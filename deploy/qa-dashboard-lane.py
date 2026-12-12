@@ -23,8 +23,10 @@ sys.path.insert(0, str(ROOT))
 
 from lib import dashboard_cli, item_owner, steer_control, telemetry, usage_readings, wait_brief  # noqa: E402
 from lib.dashboard import wait_key, write_snapshot_pages  # noqa: E402
+from lib.device_pool import SLOTS_TABLE, DevicePool  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.feeder import ensure_tables as ensure_feeder_tables  # noqa: E402
+from lib.machines_yml import load_machines_yml  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
 
 REPO = "maxharris1/factory"
@@ -459,6 +461,13 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
     ), dedupe_key="qa-lane-4-live-qa")
     live_qa = queue.claim("qa").id
     queue.finish(live_qa, owner="qa", handoff_comment_id=DRAWER_QA_LIVE_COMMENT)
+    pool = DevicePool(queue, load_machines_yml(ROOT / "machines.yml")[0])
+    with queue.connect() as connection:
+        connection.execute(
+            f"INSERT INTO {SLOTS_TABLE} (job_id, device, harness, os_user, placed_at) VALUES (?, ?, ?, ?, ?)",
+            (jobs["live"], pool.config.orch_host, "claude", "claude-bot", now),
+        )
+    pool.record_steer(jobs["live"], True, "ok")
     with sqlite3.connect(queue.path) as connection:
         telemetry.ensure_table(connection)
         for name, (_, _, recipient) in zip(DRAWER_JOBS, JOBS):
@@ -912,6 +921,7 @@ class SessionDrawer(SignInLane):
         self.qa_run = seed_held_qa(queue, run, now)
         super().__init__(auth_server(http, run))
         self.stopped = threading.Event()
+        self.controls = threading.Lock()
         heartbeat(run)
         threading.Thread(target=self.beat, daemon=True).start()
 
@@ -944,25 +954,26 @@ class SessionDrawer(SignInLane):
         ).encode()
 
     def post(self, path: str) -> str | None:
-        if path == f"{DRAWER_PREFIX}/emit":
-            return f"emitted seq {emit(self.run)}"
-        if path == f"{DRAWER_PREFIX}/browser":
-            seq, frame_id = emit_browser(self.run)
-            return f"emitted seq {seq} (frame {frame_id})"
-        if path == f"{DRAWER_PREFIX}/burst":
-            return f"emitted seq {burst(self.run)}"
-        if path == f"{DRAWER_PREFIX}/plan":
-            return f"emitted seq {advance_plan(self.run)}"
-        if path == f"{DRAWER_PREFIX}/deliver":
-            return settle_steer(self.run, "delivered")
-        if path == f"{DRAWER_PREFIX}/reject":
-            return settle_steer(self.run, "rejected")
-        if path == f"{DRAWER_PREFIX}/end":
-            end(self.run)
-            return "ended"
-        if path == f"{DRAWER_PREFIX}/report-qa":
-            return report_qa(self.run)
-        return None
+        with self.controls:
+            if path == f"{DRAWER_PREFIX}/emit":
+                return f"emitted seq {emit(self.run)}"
+            if path == f"{DRAWER_PREFIX}/browser":
+                seq, frame_id = emit_browser(self.run)
+                return f"emitted seq {seq} (frame {frame_id})"
+            if path == f"{DRAWER_PREFIX}/burst":
+                return f"emitted seq {burst(self.run)}"
+            if path == f"{DRAWER_PREFIX}/plan":
+                return f"emitted seq {advance_plan(self.run)}"
+            if path == f"{DRAWER_PREFIX}/deliver":
+                return settle_steer(self.run, "delivered")
+            if path == f"{DRAWER_PREFIX}/reject":
+                return settle_steer(self.run, "rejected")
+            if path == f"{DRAWER_PREFIX}/end":
+                end(self.run)
+                return "ended"
+            if path == f"{DRAWER_PREFIX}/report-qa":
+                return report_qa(self.run)
+            return None
 
 
 class InboxActs(SignInLane):
