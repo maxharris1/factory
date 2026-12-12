@@ -42,12 +42,6 @@ PSTACK_FIX_ROUND = (
     "merge-conflict resolution, or a minor fix gets a single verifier at the new head"
 )
 LIGHT_MAX_LINES = 150
-_BREAK_GLASS_AUDIT = (
-    "Break glass for an incident or a red base branch. Keep CI green. "
-    "Block on code findings only if the PR fails to fix the incident, introduces a security "
-    "vulnerability or risks data loss. Tag non-critical debt `[follow-up]` for post-incident cleanup. "
-    "`hold.paths`, `approve_rule`, secret scanning and required checks still apply."
-)
 
 
 @dataclass(frozen=True)
@@ -122,10 +116,20 @@ def filing_active(facts: dict) -> bool:
 
 def _tags(facts: dict) -> str:
     tags = ["`[blocking]`"]
-    if filing_active(facts) or (facts.get("break_glass") and not facts.get("qa_evidence_check")):
+    if filing_active(facts):
         tags.append("`[follow-up]`")
     tags.append("`[minor]`")
     return ", ".join(tags[:-1]) + " or " + tags[-1]
+
+
+def _break_glass_audit(filing: bool) -> str:
+    debt = "`[follow-up]` for post-incident cleanup" if filing else "`[minor]`"
+    return (
+        "Break glass for an incident or a red base branch. Keep CI green. "
+        "Block on code findings only if the PR fails to fix the incident, introduces a security "
+        f"vulnerability or risks data loss. Tag non-critical debt {debt}. "
+        "`hold.paths`, `approve_rule`, secret scanning and required checks still apply."
+    )
 
 
 def evidence_sections(detail: dict[str, object], facts: dict) -> list[str]:
@@ -291,7 +295,8 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
     if mode == "light":
         gate = gate.format(purpose="an incident repair" if break_glass else "a small low-risk PR")
     read = mode_spec.read_prompt
-    delta_unchanged, update_unchanged = _UNCHANGED_CODE[filing_active(facts)]
+    filing = filing_active(facts)
+    delta_unchanged, update_unchanged = _UNCHANGED_CODE[filing]
     steps = [
         "Requirements first. Before the diff, tag each `ac-<n>` in the Ticket section below with one "
         "owner, `review` or `qa`, and mark it `met`, "
@@ -338,7 +343,7 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
             ]
         ),
         "Mark a finding `[blocking]` only when you have run it and seen it fail, and give the repro.",
-        *([_BREAK_GLASS_AUDIT] if break_glass else []),
+        *([_break_glass_audit(filing)] if break_glass else []),
         *([_bar_step(variant)] if user_impact and not break_glass else []),
         "Give each finding an id `f-<n>` and name the rule it breaks. Reuse an earlier round's id for the same "
         "finding and number new ones after the highest earlier id. The same problem means the same broken rule, "
