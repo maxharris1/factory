@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from lib import qa_run_detail
 from tests.dashboard_test_support import needs_node
 from tests.test_dashboard_qa_run import QA_SESSION, RUN_ID, SUMMARY_SESSIONS, _qa_cell
 from tests.test_dashboard_qa_run_actions import HELD, SHOWN, SIGN_HARNESS, _click
@@ -34,10 +35,12 @@ RULE_HARNESS = _patched(SIGN_HARNESS, [
 ])
 RULE_PATH = f"/api/qa/runs/{RUN_ID}/ruling"
 DETAIL_PATH = f"/api/qa/runs/{RUN_ID}"
-QUEUED = {"status": 202, "body": {"queued": True}}
+QUEUED = {"status": 202, "body": {"queued": True, "id": "req-1"}}
+QUEUED_AGAIN = {"status": 202, "body": {"queued": True, "id": "req-2"}}
 REASON = "line one\nline two"
 RULED_AT = 1_800_000_000
-RULED = {**SHOWN, "ruling": "wrong", "ruled_by": "qa-approver", "ruled_at": RULED_AT, "ruling_reason": REASON}
+RULED = {**SHOWN, "ruling": "wrong", "ruled_by": "qa-approver", "ruled_at": RULED_AT, "ruling_reason": REASON,
+         "ruling_request": "req-1"}
 WRONG = (_click("Wrong…"), ["fill", {"cls": "qa-rule-box", "text": REASON}], ["click", {"cls": "qa-rule-send"}])
 CLOCK = r"\d\d:\d\d:\d\d"
 
@@ -122,14 +125,16 @@ def test_a_slow_reread_does_not_stretch_the_two_minutes(tmp_path: Path) -> None:
     assert all(_enabled(s) == [False, False] for s in strips if s["clock"] < (SENT_AT + 120) * 1000)
 
 
+def _wrong(reason: str) -> tuple:
+    return (_click("Wrong…"), ["fill", {"cls": "qa-rule-box", "text": reason}], ["click", {"cls": "qa-rule-send"}])
+
+
 @needs_node
 def test_an_earlier_ruling_landing_does_not_end_the_wait_for_a_new_one(tmp_path: Path) -> None:
     first = {**RULED, "ruling_reason": "earlier reason"}
-    second = {**RULED, "ruled_at": RULED_AT + 60, "ruling_reason": "different reason"}
-    def wrong(reason: str) -> tuple:
-        return (_click("Wrong…"), ["fill", {"cls": "qa-rule-box", "text": reason}], ["click", {"cls": "qa-rule-send"}])
-    strips = _ruled(tmp_path, (*wrong("earlier reason"), *[TICK] * 24, *wrong("different reason"), TICK, TICK),
-                    detail=[*[SHOWN] * 24, first, second])
+    second = {**RULED, "ruled_at": RULED_AT + 60, "ruling_reason": "different reason", "ruling_request": "req-2"}
+    strips = _ruled(tmp_path, (*_wrong("earlier reason"), *[TICK] * 24, *_wrong("different reason"), TICK, TICK),
+                    ruling=[QUEUED, QUEUED_AGAIN], detail=[*[SHOWN] * 24, first, second])
     gave_up, resent, landed_first, landed_second = strips[27], strips[30], strips[31], strips[32]
     assert _enabled(gave_up) == [True, True]
     assert _enabled(resent) == [False, False]
@@ -151,6 +156,50 @@ def test_losing_access_while_waiting_takes_both_rows_away_and_stops(tmp_path: Pa
         assert strip["sign"] is None and strip["rule"] is None and strip["rereads"] == 0
         assert said in strip["view"] and "Did QA call this run correctly?" not in strip["view"]
     assert _rereads(later) == _rereads(ended) == 1
+
+
+@needs_node
+def test_the_same_ruling_sent_again_waits_for_its_own_submission(tmp_path: Path) -> None:
+    first = {**RULED, "ruling": "right", "ruling_reason": None, "ruled_at": RULED_AT + 121}
+    second = {**first, "ruled_at": RULED_AT + 128, "ruling_request": "req-2"}
+    strips = _ruled(tmp_path, (_click("Right"), *[TICK] * 24, _click("Right"), TICK, TICK),
+                    ruling=[QUEUED, QUEUED_AGAIN], detail=[*[SHOWN] * 24, first, second])
+    gave_up, resent, landed_first, landed_second = strips[25], strips[26], strips[27], strips[28]
+    assert _enabled(gave_up) == [True, True]
+    assert _enabled(resent) == [False, False]
+    assert _enabled(landed_first) == [False, False] and landed_first["rereads"] == 1 and _waiting(landed_first)
+    assert _enabled(landed_second) == [True, True] and landed_second["rereads"] == 0
+    clock = time.strftime("%H:%M:%S", time.localtime(RULED_AT + 128))
+    assert landed_second["rule"]["text"].startswith(f"Ruled right by qa-approver at {clock}")
+
+
+@needs_node
+@pytest.mark.parametrize("reason", ["x" * 301, "see /home/qa-approver/notes/draft.txt for the lost draft"],
+                         ids=["clipped", "hidden path"])
+def test_a_ruling_whose_reason_reads_back_changed_still_ends_the_wait(tmp_path: Path, reason: str) -> None:
+    shown = qa_run_detail._scrub(reason, qa_run_detail.RULING_REASON_LIMIT)
+    assert shown != reason
+    *_, sent, recorded = _ruled(tmp_path, (*_wrong(reason), TICK), detail=[SHOWN, {**RULED, "ruling_reason": shown}])
+    assert _enabled(sent) == [False, False]
+    assert _enabled(recorded) == [True, True] and recorded["rereads"] == 0 and not _waiting(recorded)
+    assert recorded["rule"]["text"].startswith("Ruled wrong by qa-approver")
+
+
+@needs_node
+@pytest.mark.parametrize("lost,said", [
+    ({"status": 401, "body": {"error": "no-session"}}, "Your GitHub sign-in has ended."),
+    ({"status": 403, "body": {"error": "not-approver"}}, "Only the factory's approver can act from the dashboard."),
+], ids=["signed out", "not the approver"])
+def test_losing_access_on_a_reread_that_outlives_the_wait_takes_both_rows_away(
+        tmp_path: Path, lost: dict, said: str) -> None:
+    detail = [*[{"status": 200, "body": SHOWN}] * 23, {**lost, "defer": True}]
+    api = {"/api/session": QA_SESSION, DETAIL_PATH: detail, RULE_PATH: QUEUED}
+    strips = _qa_cell(tmp_path, api, then=(_click("Right"), *[TICK] * 24, ["release", {}]),
+                      harness=RULE_HARNESS, ticket=HELD)
+    expired, ended = strips[-2], strips[-1]
+    assert _rereads(expired) == 23 and _enabled(expired) == [True, True]
+    assert ended["sign"] is None and ended["rule"] is None and ended["rereads"] == 0
+    assert said in ended["view"] and "Did QA call this run correctly?" not in ended["view"]
 
 
 @needs_node
