@@ -892,6 +892,50 @@ def test_delivered_pause_and_resume_flip_the_jobs_paused_attention(tmp_path: Pat
     assert _paused(run, jobs["none"]) is False
 
 
+def test_overlapping_drawer_controls_settle_a_queued_steer_once(tmp_path: Path, monkeypatch) -> None:
+    lane = _load_lane()
+    spec = importlib.util.spec_from_file_location("factory_dashboard_http", ROOT / "deploy" / "factory-dashboard-http.py")
+    http = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(http)
+    drawer = lane.SessionDrawer(http, tmp_path / "session-drawer", time.time() - 600)
+    try:
+        parse = lane.steer_control.parse_request
+        both_read = threading.Barrier(2)
+
+        def parse_once_both_read(raw):
+            try:
+                both_read.wait(timeout=0.5)
+            except threading.BrokenBarrierError:
+                pass
+            return parse(raw)
+
+        monkeypatch.setattr(lane.steer_control, "parse_request", parse_once_both_read)
+        live = drawer.jobs["live"]
+        _queue(lane, drawer.run, live, "nudge", "Only once.")
+        start = threading.Barrier(2)
+        results: list[str | BaseException] = []
+
+        def deliver() -> None:
+            start.wait()
+            try:
+                results.append(drawer.post(f"{lane.DRAWER_PREFIX}/deliver"))
+            except BaseException as error:
+                results.append(error)
+
+        threads = [threading.Thread(target=deliver) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        seq = len(_records(drawer.run, live))
+        assert sorted(map(str, results)) == sorted([f"delivered seq {seq}", "no queued steer"])
+        assert [r["text"] for r in _records(drawer.run, live) if r["kind"] == "steer"].count("Only once.") == 1
+    finally:
+        drawer.stop()
+        drawer.server.server_close()
+
+
 def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -> None:
     from lib.qa_run_detail import read_qa_run_detail
 
