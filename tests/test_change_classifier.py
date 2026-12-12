@@ -15,6 +15,7 @@ from lib.change_classifier import (
     RejectReason,
     build_messages,
     classify,
+    classify_messages,
     parse_classification,
 )
 from lib.poll.errors import PollSourceError
@@ -352,6 +353,18 @@ def test_classify_disabled_and_bad_key(config: ClassifierConfig, reason: str) ->
 
     assert classify(config, _CHANGE, send) == Failed(reason)
     assert send.calls == []
+
+
+def test_classify_messages_scope_check_follows_parameter() -> None:
+    messages = build_messages(_CHANGE)
+
+    assert classify_messages(_CONFIG, messages, True, _transport()) == Rejected("scope-mismatch")
+    assert classify_messages(_CONFIG, messages, False, _transport()) == Classified(parse_classification(_reply()))
+
+
+def test_classify_builds_messages_before_config_checks() -> None:
+    with pytest.raises(ValueError, match="followup_diff requires prior_ok_comment"):
+        classify(replace(_CONFIG, api_key=""), replace(_CHANGE, followup_diff="+more"), _transport())
 
 
 def test_config_repr_hides_api_key_and_endpoint() -> None:
