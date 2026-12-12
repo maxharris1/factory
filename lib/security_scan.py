@@ -27,23 +27,46 @@ passes through `lib.redact.redact`. Text fields must be strings free of Unicode
 must be one of their literals both before and after redaction. A result has at
 most `MAX_FINDINGS` findings, none when `clean` and at least one when `findings`.
 Anything else is `Rejected(reason)`.
+
+`drain` settles the ledger under a non-blocking `flock` on `<db>.security-scan.lock`,
+returning `busy` when another drain holds it. It never creates orch.db. It fails
+pending rows a crashed drain had claimed as `interrupted`, marks rows with no
+surfaces `skipped` and rows whose surfaces do not parse `failed/bad-input`, and
+leaves sensitive rows pending. Terminal rows not updated in 30 days are deleted.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import math
 import re
 import sqlite3
+import time
 import unicodedata
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, fields
-from typing import Literal, TypedDict, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Literal, TypedDict, TypeVar, cast, get_args
 from urllib.error import URLError
 
 from lib.redact import redact
-from lib.wait_brief import BIDI_CONTROLS, FAILURE_NAME, FENCED_JSON, POLL_SOURCE_FAILURE, ResponseLike, Transport
+from lib.wait_brief import (
+    BIDI_CONTROLS,
+    FAILURE_NAME,
+    FENCED_JSON,
+    POLL_SOURCE_FAILURE,
+    RETENTION_SECONDS,
+    ResponseLike,
+    Transport,
+    drain_lock,
+    immediate,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from lib.orch_yml import SecurityScanSettings
 
 Surface = Literal["auth", "sql-rls", "subprocess-ssh", "http-webhook", "file-io", "secrets-env", "ci-workflow"]
 SURFACES: tuple[Surface, ...] = get_args(Surface)
@@ -199,6 +222,7 @@ CATEGORIES: frozenset[Category] = frozenset(get_args(Category))
 T = TypeVar("T", bound=str)
 
 SECURITY_SCANS_TABLE = "security_scans"
+DRAIN_LOCK_SUFFIX = ".security-scan.lock"
 INPUT_REPO_CAP = 200
 INPUT_TITLE_CAP = 200
 INPUT_MAX_FILES = 200
@@ -556,3 +580,92 @@ def prediction_records(connection: sqlite3.Connection) -> list[dict[str, str | b
         {"id": f"{repo}#{ticket_id}", "head": head, "flagged": status == "findings"}
         for repo, ticket_id, head, status in rows
     ]
+
+
+@dataclass(frozen=True)
+class DrainSummary:
+    skipped: int = 0
+    failed: int = 0
+    interrupted: int = 0
+    deleted: int = 0
+    busy: bool = False
+
+
+def enabled(config: SecurityScanSettings | None, environ: Mapping[str, str]) -> bool:
+    if config is None:
+        return False
+    value = environ.get(config.api_key_env)
+    return isinstance(value, str) and bool(value.strip())
+
+
+def drain(
+    db_path: Path,
+    config: SecurityScanSettings | None,
+    environ: Mapping[str, str],
+    *,
+    transport: Transport | None = None,
+    clock: Callable[[], float] = time.time,
+) -> DrainSummary:
+    if not enabled(config, environ):
+        return DrainSummary()
+    with drain_lock(db_path, DRAIN_LOCK_SUFFIX) as taken:
+        if not taken:
+            return DrainSummary(busy=True)
+        uri = db_path.resolve().as_uri() + "?mode=rw"
+        connection = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=30)
+        with contextlib.closing(connection):
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (SECURITY_SCANS_TABLE,)
+            ).fetchone()
+            if exists is None:
+                return DrainSummary()
+            now = clock()
+            terminal = sorted(LEDGER_STATUSES - {"pending"})
+            with immediate(connection):
+                interrupted = connection.execute(
+                    f"UPDATE {SECURITY_SCANS_TABLE} SET status = 'failed', detail = 'interrupted', updated_at = ? "
+                    "WHERE status = 'pending' AND attempts >= 1",
+                    (now,),
+                ).rowcount
+                deleted = connection.execute(
+                    f"DELETE FROM {SECURITY_SCANS_TABLE} WHERE status IN ({', '.join('?' * len(terminal))}) "
+                    "AND updated_at < ?",
+                    (*terminal, now - RETENTION_SECONDS),
+                ).rowcount
+                pending = connection.execute(
+                    f"SELECT repo, ticket_id, head, surfaces_json FROM {SECURITY_SCANS_TABLE} "
+                    "WHERE status = 'pending' AND attempts = 0 ORDER BY created_at, repo, ticket_id, head"
+                ).fetchall()
+                skipped = failed = 0
+                for repo, ticket_id, head, surfaces_json in pending:
+                    surfaces = _surfaces(surfaces_json)
+                    if surfaces is None:
+                        failed += _move(connection, (repo, ticket_id, head), "failed", detail="bad-input", now=now)
+                    elif not surfaces:
+                        skipped += _move(connection, (repo, ticket_id, head), "skipped", detail=None, now=now)
+    return DrainSummary(skipped=skipped, failed=failed, interrupted=interrupted, deleted=deleted)
+
+
+def _surfaces(surfaces_json: str) -> list[Surface] | None:
+    try:
+        surfaces = json.loads(surfaces_json)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(surfaces, list) or not all(isinstance(s, str) and s in SURFACES for s in surfaces):
+        return None
+    return surfaces
+
+
+def _move(
+    connection: sqlite3.Connection,
+    key: tuple[str, str, str],
+    status: LedgerStatus,
+    *,
+    detail: str | None,
+    now: float,
+) -> int:
+    return connection.execute(
+        f"UPDATE {SECURITY_SCANS_TABLE} SET status = ?, detail = ?, updated_at = ? "
+        "WHERE repo = ? AND ticket_id = ? AND head = ? AND status = 'pending' AND attempts = 0",
+        (status, detail, now, *key),
+    ).rowcount
