@@ -185,6 +185,17 @@ def test_unsteerable_job_explains_why_and_stops_via_settings(tmp_path: Path, rea
                             "post": {"target": "job", "op": "stop", "job_id": JOB}}]
 
 
+@pytest.mark.parametrize("options", [
+    {"telemetry": {"has_stream": False}},
+    {"session": _session(signed_in=True, login="qa-approver", csrf="x", steer=True, replay=False)},
+])
+def test_steerable_job_without_a_stream_hides_only_the_composer(tmp_path: Path, options: dict) -> None:
+    out = _drive(tmp_path, [READ, ["poll", {}], READ], **options)
+    assert _read(out) == [None, None]
+    for state in _controls(out):
+        assert state["buttons"] == ["Pause", "Stop"] and not state["disabled"]
+
+
 def test_waiting_for_the_runner_disables_input_and_pause(tmp_path: Path) -> None:
     snapshot = _job_snapshot(tmp_path)
     ready = {**_running(snapshot), "stoppable": True, "steerable": True}
