@@ -101,7 +101,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     (
         (
             "planning", "plan-check", "building", "review", "fixing",
-            "awaiting-ok", "waiting-external", "ship",
+            "awaiting-ok", "ship",
             "capped", "blocked", "handed-off", "waiting-max", "stuck",
         ),
         ("updating",),
@@ -118,7 +118,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     (
         (
             "planning", "plan-check", "building", "review", "fixing",
-            "updating", "awaiting-ok", "merge-queue",
+            "awaiting-ok", "merge-queue",
             "capped", "blocked", "handed-off", "waiting-max", "stuck",
         ),
         ("waiting-external",),
@@ -144,14 +144,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     ),
     # lib/dispatch/qa.py:1174
     (("merge-queue", "waiting-external"), ("waiting-max",), ("waiting-max-qa",)),
-    # lib/dispatch/merge_queue.py:1409
-    (("waiting-external",), ("updating",), ("update-queued",)),
-    # lib/dispatch/merge_queue.py:304,378,400,1477
-    (
-        ("updating",),
-        ("waiting-external",),
-        ("update-settled", "update-conflicts-anew", "update-base-workflow-anew", "update-failed"),
-    ),
+    # lib/dispatch/merge_queue.py:303
     (("merge-queue",), ("waiting-external",), ("update-settled",)),
     (("waiting-external",), ("merge-queue",), ("update-settled",)),
     # lib/dispatch/merge_queue.py:1313
