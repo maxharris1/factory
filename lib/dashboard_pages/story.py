@@ -99,6 +99,15 @@ STORY_TILES = {
     "stopped": ("stopped_for", "hops_before", "stop_round", "jobs"),
 }
 
+STEER_LINES = {
+    "no-spool": "Steering is off on this factory",
+    "telemetry-off": "This run is not recorded",
+    "unsupported-harness": "This agent takes no nudges",
+    "codex-refusal": "Codex started in a mode it cannot be steered in",
+    "claude-no-stream": "Claude started without a live pipe",
+    "no-factory-root": "The device has no factory checkout",
+}
+
 STORY_UNREAD = {
     "no-id": "no verdict comment is recorded for this round",
     "no-session": "you are not signed in to GitHub",
@@ -167,7 +176,7 @@ CSS = read_asset("css/story.css") + read_asset("css/ticket_band.css") + read_ass
     "css/qa_proof.css") + read_asset("css/qa_lane.css") + read_asset("css/qa_lane_checkpoints.css")
 SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({
     "tiles": STORY_TILES, "unread": STORY_UNREAD, "stoppedReason": STOPPED_BY_APPROVER,
-    "hold": STORY_HOLD,
+    "hold": STORY_HOLD, "steerLines": STEER_LINES,
 })) + read_asset("js/ticket_band.js").replace("__BAND__", json.dumps({"lane": LANE, "then": BAND_THEN})) + read_asset(
     "js/ticket_view.js") + read_asset("js/run_rail.js") + read_asset("js/run_view.js") + read_asset(
     "js/run_steer.js") + read_asset("js/qa_run.js") + read_asset("js/qa_proof.js") + read_asset(

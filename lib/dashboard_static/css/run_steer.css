@@ -1,10 +1,17 @@
+.rv-head,.rv-controls{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.rv-controls{margin-left:auto}
+.rv-controls button{min-height:32px;padding:0 12px;border:1px solid var(--line-hi);background:var(--field);
+color:var(--text);font:500 13px var(--mono);cursor:pointer}
+.rv-controls .rv-stop{border-color:currentColor;color:var(--bad)}
+.rv-result,.rv-reason{color:var(--text-2);font:13px/1.4 var(--mono);overflow-wrap:anywhere}
+.rv-result:empty{display:none}
 .rv-composer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;border-top:1px solid var(--line);padding-top:10px}
 .rv-input{flex:999 1 300px;min-width:0;min-height:38px;max-height:calc(4lh + 18px);field-sizing:content;resize:none;
 padding:8px 12px;border:1px solid var(--line-hi);background:var(--field);color:var(--text);font:15px/1.4 var(--sans)}
 .rv-send{min-height:38px;padding:0 14px;border:1px solid currentColor;background:var(--field);color:var(--ok);
 font:500 13px var(--mono);cursor:pointer}
-.rv-send:disabled,.rv-pin:has(:disabled){opacity:.6;cursor:default}
-.rv-composer :focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.rv-controls button:disabled,.rv-send:disabled,.rv-pin:has(:disabled){opacity:.6;cursor:default}
+.rv-controls :focus-visible,.rv-composer :focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .rv-pin{display:inline-flex;align-items:center;gap:6px;color:var(--text-2);font:12px var(--mono)}
 .rv-response{flex-basis:100%;overflow-wrap:anywhere;color:var(--bad);font:12px/1.4 var(--mono)}
 .rv-response:empty{display:none}
