@@ -1263,7 +1263,7 @@ def test_a_reset_under_drift_draws_from_the_tracked_defaults_with_nobody_off(
     assert "review" not in routing["sample"]
 
 
-def test_an_undrawn_saved_route_without_repo_routing_keeps_the_stored_triples(tmp_path: Path) -> None:
+def test_an_undrawn_saved_route_without_repo_routing_refreshes_the_stored_triples(tmp_path: Path) -> None:
     dispatcher, queue = unconfigured_setup(tmp_path)
     first = _pair_mix(("claude", "claude-first", "high"), ("codex", "gpt-first", "high"))
     version = _change(tmp_path, "save", None, first)
@@ -1278,8 +1278,9 @@ def test_an_undrawn_saved_route_without_repo_routing_keeps_the_stored_triples(tm
     replay = _route_go(routed, {"kind": "go", "state": "building"})
     assert replay is not None
     assert replay.router_picks == routed.router_picks
-    assert replay.factory.builder_model == "claude-first"
-    assert replay.factory.reviewer_model == "gpt-first"
+    assert replay.factory.builder_model == "claude-next"
+    assert replay.factory.reviewer_model == "gpt-next"
+    assert replay.router_picks.sample is None
 
 
 def test_removing_a_builder_from_the_saved_pool_retargets_its_unclaimed_job(tmp_path: Path) -> None:
@@ -1297,11 +1298,11 @@ def test_removing_a_builder_from_the_saved_pool_retargets_its_unclaimed_job(tmp_
     assert queue.claim("claude") is None
     updated, _ = _claimed(queue, "gemini", "build", "ready-1")
     assert (updated["builder_model"], updated["builder_effort"]) == ("gemini-next", "xhigh")
-    assert (updated["reviewer_model"], updated["reviewer_effort"]) == ("gpt-first", "high")
+    assert (updated["reviewer_model"], updated["reviewer_effort"]) == ("gpt-next", "medium")
     assert updated["sample"] == original["sample"]
 
 
-def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(tmp_path: Path) -> None:
+def test_a_routed_ticket_refreshes_models_but_keeps_harnesses_and_sample_after_a_save(tmp_path: Path) -> None:
     dispatcher, queue = setup(tmp_path)
     go = comment("go-1", _go(), author="grok-login")
     ready = _handoff("ready-1", "ready", "gemini", "builder", 3, f"head={HEAD} ")
@@ -1344,7 +1345,14 @@ def test_a_routed_ticket_keeps_its_stored_route_and_sample_after_a_save(tmp_path
     poll(unnamed, ready, verdict)
     fixed, _ = _claimed(queue, "gemini", "fix", "fix-1")
 
-    assert built == reviewed == fixed == stored
+    assert built == stored
+    assert reviewed == fixed == {
+        **stored,
+        "builder_model": "gemini-build-second",
+        "builder_effort": "high",
+        "reviewer_model": "gpt-review-second",
+        "reviewer_effort": "high",
+    }
 
     new = _new_ticket(dispatcher, queue, "43")
     assert (new["builder"], new["builder_model"], new["builder_effort"]) == (
