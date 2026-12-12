@@ -26,6 +26,9 @@ HARNESS = _patched(PICK_HARNESS, [
      " for (const c of n.children || []) { const f = walk(c); if (f) return f; } return null; })(host) : null,\n"
      "        rereads: held.filter(t => t.ms === 5000).length}});"),
     ("  const t = {fn}; held.push(t);", "  const t = {fn, ms}; held.push(t);"),
+    ("    const answer = (evalsAnswer || {})[path] ||",
+     "    const given = (evalsAnswer || {})[path];\n"
+     "    const answer = (Array.isArray(given) ? (given.length > 1 ? given.shift() : given[0]) : given) ||"),
 ])
 
 
@@ -193,6 +196,20 @@ def test_a_run_that_has_not_reported_shows_waiting_rows_and_is_read_again(tmp_pa
     assert "No verdicts yet. 1 of 2 lanes are still running." in strip["view"]
     assert [row[2] for row in strip["rows"]] == ["waiting"] * 4
     assert strip["rereads"] == 1
+
+
+@needs_node
+def test_a_waiting_run_is_read_again_until_it_reports(tmp_path: Path) -> None:
+    running = {**GRADED, "state": "running", "verdict": None,
+               "scenarios": [{**s, "result": None} for s in GRADED["scenarios"]]}
+    reads = [{"status": 200, "body": running}] * 2 + [{"status": 200, "body": GRADED}]
+    strips = _qa_cell(tmp_path, {"/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": reads}, polls=4)
+    waiting, still, reported, *after = strips
+    for strip in (waiting, still):
+        assert "No verdicts yet." in strip["view"] and strip["rereads"] == 1
+    assert "2 of 4 verified" in reported["view"] and "No verdicts yet." not in reported["view"]
+    assert reported["rereads"] == 0
+    assert all(_detail_reads(s) == [f"/api/qa/runs/{RUN_ID}"] * 3 for s in [reported, *after])
 
 
 @needs_node
