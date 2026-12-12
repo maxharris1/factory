@@ -142,8 +142,7 @@ def _status(name, state):
     return rest, _context(name, state.upper())
 
 
-def _twins(runs=(), statuses=(), state="pending"):
-    """One GitHub state as a REST check-runs page, a REST combined status and a rollup commit."""
+def _github_state(runs=(), statuses=(), state="pending"):
     rest_runs = sorted((rest for rest, _ in runs), key=lambda run: run["id"], reverse=True)
     checks = GhResult(0, json.dumps({"total_count": len(rest_runs), "check_runs": rest_runs}), "")
     combined = {"state": state, "total_count": len(statuses), "statuses": [rest for rest, _ in statuses]}
@@ -200,7 +199,7 @@ PARITY = [
 
 @pytest.mark.parametrize(("runs", "statuses", "state"), PARITY)
 def test_facts_judge_like_rest_with_no_rest_read(runs, statuses, state):
-    checks, status, commit = _twins(runs, statuses, state)
+    checks, status, commit = _github_state(runs, statuses, state)
     rest = _rest(checks, status)[0].ci_status("owner/repo", HEAD)
     actions, gh = adapter()
 
@@ -221,7 +220,7 @@ def test_nothing_reported_facts_are_unreported_pending():
 
 
 def test_commit_status_failure_needs_no_rest_read():
-    checks, status, commit = _twins([_run(8)], [_status("lint", "failure")], "failure")
+    checks, status, commit = _github_state([_run(8)], [_status("lint", "failure")], "failure")
     actions, gh = adapter()
 
     via = actions.ci_status("owner/repo", HEAD, facts=check_facts_from_rollup(HEAD, commit))
@@ -234,7 +233,7 @@ ANNOTATIONS_8 = ("--paginate", f"{REPO}/check-runs/8/annotations?per_page=100")
 
 
 def test_a_failed_run_in_facts_reads_rest_for_its_failure_texts():
-    checks, status, commit = _twins([_run(8, "macos", conclusion="failure", annotations=3)])
+    checks, status, commit = _github_state([_run(8, "macos", conclusion="failure", annotations=3)])
     extra = [(WORKFLOW_RUNS, pr_workflow_runs(7)), (ANNOTATIONS_8, served("annotations-not-acquired.json"))]
     rest_actions, rest_gh = _rest(checks, status, *extra)
     rest = rest_actions.ci_status("owner/repo", HEAD)
@@ -253,7 +252,7 @@ def test_a_superseded_failure_in_facts_still_reads_rest():
         _run(8, conclusion="failure"),
         _run(9, started="2026-12-11T12:05:00Z"),
     ]
-    checks, status, commit = _twins(runs)
+    checks, status, commit = _github_state(runs)
     rest = _rest(checks, status)[0].ci_status("owner/repo", HEAD)
     actions, gh = _rest(checks, status)
 
@@ -265,7 +264,7 @@ def test_a_superseded_failure_in_facts_still_reads_rest():
 
 
 def test_facts_for_another_head_read_rest():
-    checks, status, _ = _twins([_run(8)])
+    checks, status, _ = _github_state([_run(8)])
     rest = _rest(checks, status)[0].ci_status("owner/repo", HEAD)
     actions, gh = _rest(checks, status)
 
