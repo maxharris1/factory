@@ -985,6 +985,8 @@ def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -
     head, base = read["lanes"]
     assert (head["kind"], head["has_stream"], head["has_browser"]) == ("head", True, True)
     assert (base["kind"], base["has_stream"]) == ("base-check", False) and base["agent_url"]
+    frames = run / "replay" / lane.HELD_LANES["head"] / "browser" / "frames"
+    assert len({frame.read_bytes() for frame in frames.glob("*.jpg")}) == 4
 
 
 def test_the_session_drawer_lane_reports_its_running_qa_run_on_a_button(tmp_path: Path) -> None:
@@ -1037,3 +1039,27 @@ def test_the_sign_in_lane_lists_the_live_drawer_job_as_steerable_on_its_floor_ti
     (pc,) = (device for device in snapshot["slots"]["devices"] if device["name"] == "pc")
     assert (pc["held"], snapshot["slots"]["held"]) == (len(rows), {"pc": len(rows)})
     assert snapshot["slots"]["box"] == {"name": "pc", "running": len(rows), "slot_max": pc["slot_max"]}
+
+
+def test_the_sign_in_lane_seeds_rail_telemetry_for_the_live_none_and_replay_jobs(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path, free_port())
+    try:
+        origin = ready_url(process).rstrip("/")
+        status, body = _signed_in_drawer(origin, lane).call("/status.json", address_bar=True)
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    assert status == 200
+    snapshot = json.loads(body)
+    jobs = json.loads((tmp_path / "lane" / "run" / "session-drawer" / "drawer.json").read_text())
+    rows = {row["job"]: row["telemetry"] for row in snapshot["running"]}
+    live, none = rows[jobs["live"][:8]], rows[jobs["none"][:8]]
+    (replay,) = (t for t in snapshot["telemetry"]["recent"] if t["job"] == jobs[lane.DRAWER_REPLAY][:8])
+    keys = ("test_runs", "tests_passed", "tests_failed", "cost_usd", "tokens_in", "tokens_cached",
+            "tokens_known", "tool_calls_total", "files_touched")
+    assert {k: live[k] for k in keys} == dict(zip(keys, (2, 48, 1, 0.42, 184000, 152720, True, 29, 4)))
+    assert {k: none[k] for k in keys} == dict(zip(keys, (0, None, None, None, 0, 0, False, 0, 0)))
+    assert {k: replay[k] for k in keys} == dict(zip(keys, (1, 3, 0, 0.31, 96000, 68160, True, 12, 2)))
+    assert replay["finished"] is True
+    assert [a["status"] for a in replay["subagents"]] == ["finished"]

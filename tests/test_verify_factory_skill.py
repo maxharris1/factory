@@ -57,6 +57,7 @@ from tests.test_dashboard_inbox_keys import _run as _keys_run
 SKILL_ROOT = ROOT / "skills" / "factory" / "verify-factory"
 SKILL_MD = SKILL_ROOT / "SKILL.md"
 FEATURES_DIR = SKILL_ROOT / "features"
+RAIL_ASSETS = {"lib/dashboard_static/js/run_rail.js", "lib/dashboard_static/css/run_rail.css"}
 EXPECTED_JOURNEYS = frozenset({
     "dashboard-mission-control",
     "dashboard-backlog-gates",
@@ -642,6 +643,9 @@ def test_mission_control_journey_selects_by_address_and_falls_back_on_a_foreign_
 
 def test_mission_control_journey_checks_the_run_view_across_five_polls(tmp_path: Path) -> None:
     doc = (FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8")
+    ticket = next(line for line in _section(doc, "Sub-features").splitlines()
+                  if line.startswith("- `mission-control-ticket` "))
+    assert "`Plan` card" in ticket and "`No plan published`" in ticket
     step = _driving_step(doc, "Ticket run view.")
     for phrase in (
         "At a 1440x900 viewport, open `/ticket.html#t=maxharris1%2Ffactory%234`",
@@ -653,13 +657,17 @@ def test_mission_control_journey_checks_the_run_view_across_five_polls(tmp_path:
         "its `data-px` is `patch`",
         "`data-px-key` is `job-` followed by the first 8 hex of `data-drawer-job`",
         "The right column `div.rv-side` is 320px wide",
-        "holds only an empty `#run-rail`",
+        "`#run-rail`",
+        "`Plan` card",
+        "`No plan published`",
         "wait for five more `/status.json` responses",
         "`document.getElementById('tk-view')` is the kept node",
         "its only child is still the kept `div.rv`",
         "a script error here fails the journey",
     ):
         assert phrase in step, phrase
+    assert "empty `#run-rail`" not in step
+    assert RAIL_ASSETS <= set(parse_source_paths(doc))
     assert ".rv{display:grid;grid-template-columns:minmax(0,1fr) 320px;" in (
         ROOT / "lib" / "dashboard_static" / "css" / "run_view.css").read_text(encoding="utf-8")
 
@@ -1373,12 +1381,14 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
         live_lane = fixture.DRAWER_QA_LANES["live"]
         done_lane = fixture.DRAWER_QA_LANES["done"]
         cloud_lane = fixture.DRAWER_QA_LANES["cloud"]
+        note_lane = fixture.DRAWER_QA_LANES["note"]
         held_head, held_base = fixture.HELD_LANES["head"], fixture.HELD_LANES["base-check"]
         assert {lane: (row["lane_no"], row["runner"], row["state"], row["has_stream"], row["agent_url"])
                 for lane, row in qa_lanes.items()} == {
             live_lane: (2, "local-docker", "running", True, None),
             done_lane: (1, "cursor-cloud", "reported", True, "https://cursor.com/agents?id=bc-qa-drawer-done"),
             cloud_lane: (3, "claude-cloud", "running", False, "https://claude.ai/code/session_qa-drawer-cloud"),
+            note_lane: (4, "claude-cloud", "running", True, "https://claude.ai/code/session_qa-drawer-note"),
             held_head: (1, "local-docker", "reported", True, None),
             held_base: (2, "cursor-cloud", "reported", False, fixture.HELD_AGENT_URL),
         }
@@ -1405,6 +1415,10 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
         assert browser.status(f"/qa/runs/{fixture.DRAWER_QA_RUN}") == 200
 
         assert browser.sign_in() == "signed-in"
+        status, cloud = browser.json("GET", f"/api/qa/runs/{fixture.DRAWER_QA_CLOUD_RUN}")
+        assert status == 200
+        assert [(lane["feed"], lane["scenarios"]) for lane in cloud["lanes"]] == [
+            ("checkpoints", ["qa-1", "qa-2", "qa-3", "qa-4"])]
         connection, response = browser.request("GET", f"/api/jobs/{live_lane}/stream")
         try:
             assert response.status == 200
@@ -1425,6 +1439,16 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
         finally:
             connection.close()
         assert browser.json("GET", f"/api/jobs/{cloud_lane}/stream")[0] == 404
+        status, noted = browser.json("GET", f"/api/qa/runs/{fixture.DRAWER_QA_NOTE_RUN}")
+        assert status == 200 and [lane["feed"] for lane in noted["lanes"]] == ["checkpoints"]
+        connection, response = browser.request("GET", f"/api/jobs/{note_lane}/stream")
+        try:
+            assert response.status == 200
+            records = [json.loads(_sse_block(response)["data"]) for _ in range(2)]
+            assert [(r["kind"], r.get("result"), r.get("scenario")) for r in records] == [
+                ("scenario", "inconclusive", None), ("assistant", None, "s-1")]
+        finally:
+            connection.close()
     finally:
         lane.terminate()
         lane.wait(timeout=10)
@@ -1601,10 +1625,10 @@ def test_session_drawer_journey_drives_both_run_view_gates_on_the_ticket_page() 
 def test_session_drawer_journey_exercises_run_composer_and_its_gates() -> None:
     doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
     drive = _section(doc, "Driving it with verify-factory")
-    for name in ("Run view signed out", "Run view finished", "End turns LIVE into REPLAY"):
+    for name in ("Run view signed out", "Run view final", "End turns LIVE into REPLAY"):
         assert "`#run-composer` is empty" in _journey_step(drive, name), name
-    assert "&job=<replay>" in _journey_step(drive, "Run view finished")
-    assert "%23<n>&job=<live>" in _journey_step(drive, "Run view live")
+    assert "&job=<replay>" in _journey_step(drive, "Run view final")
+    assert "%23<n>&job=<live>" in _journey_step(drive, "Run view plan")
     assert not re.search(r"factory#\d+", _journey_step(drive, "Steer"))
     composer = _journey_step(drive, "Run view composer")
     for token in (".rv-input", "`Send`", "Write a message first", "no `POST /api/jobs/<live>/steer`",
@@ -1615,11 +1639,64 @@ def test_session_drawer_journey_exercises_run_composer_and_its_gates() -> None:
     for token in ("/status.json", ".rv-pin input", '"pin_to_pr": true', '"github_status": 401', "GET /api/session"):
         assert token in pin, token
     outcomes = _journey_step(drive, "Run view outcomes")
-    for token in ("empty spool", "Deliver steer", "Reject steer", "li.rv-steer", "`delivered`", "`rejected`"):
+    for token in ("empty spool", "**Run view plan**", "Deliver steer", "Reject steer", "li.rv-steer",
+                  "`delivered`", "`rejected`"):
         assert token in outcomes, token
     assert "two `POST /api/jobs/<live>/steer -> 400`" in _journey_step(drive, "Proof")
     for asset in ("js/run_steer.js", "css/run_steer.css"):
         assert f"lib/dashboard_static/{asset}" in parse_source_paths(doc)
+
+
+def test_session_drawer_journey_checks_plan_progress_and_dropped_steps() -> None:
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    assert "`No plan published`" in _journey_step(drive, "Run view no stream")
+    plan = _journey_step(drive, "Run view plan")
+    updates = _journey_step(drive, "Live updates")
+    assert drive.index(plan) < drive.index(updates)
+    for token in ("#run-rail", "Plan · 1 of 3 done", ".rr-bar", "green", "cyan", "grey", "squares"):
+        assert token in plan, token
+    after = updates.partition("`Advance plan`")[2]
+    assert "#run-rail" in after and "Plan · 3 of 3 done" in after and "green" in after
+    dropped = _journey_step(drive, "Dropped plan")
+    for token in ("fresh boot", "`End stream`", "`REPLAY`", "`plan dropped`", "struck through"):
+        assert token in dropped, token
+    for text, status in _lane().DRAWER_PLAN:
+        assert text in plan
+        if status != "done":
+            assert text in dropped
+    assert RAIL_ASSETS <= set(parse_source_paths(doc))
+
+
+def test_session_drawer_journey_measures_a_plan_chapter_after_scrolling_to_it() -> None:
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    jump = _journey_step(drive, "Plan chapter")
+    assert drive.index(_journey_step(drive, "Auto-scroll")) < drive.index(jump)
+    current = next(text for text, status in _lane().DRAWER_PLAN if status == "in_progress")
+    for token in (current, "button.rr-step", "li.rv-chapter", "#run-thread", "getBoundingClientRect()",
+                  "chapter.bottom <= thread.top", "chapter.top >= thread.top", "chapter.bottom <= thread.bottom"):
+        assert token in jump, token
+
+
+def test_session_drawer_journey_expires_a_frame_in_the_signed_in_qa_lane() -> None:
+    lane = _lane()
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    step = _journey_step(drive, "QA lane expired frame")
+    assert drive.index(_journey_step(drive, "Sign in and watch live")) < drive.index(step) < drive.index(
+        _journey_step(drive, "Replay signed out"))
+    last = [record for _, record in lane.HELD_LANE_TRANSCRIPT if record["kind"] == "browser"][-1]
+    assert last["key_moment"]
+    frame = f"/api/jobs/{lane.HELD_LANES['head']}/browser/frames/{last['frame_id']}.jpg"
+    url = f"/ticket.html#t=maxharris1%2Ffactory%23{lane.HELD_TICKET}&qa={lane.HELD_QA_RUN}&lane=1"
+    route = f'page.route("**{frame}", lambda route: route.fulfill(status=404))'
+    assert step.index(route) < step.index(url)
+    for token in (f"`GET {frame}` answers 404", "`.ql-stage`", '`.ql-shot[aria-current="true"] .ql-preview`',
+                  "`frame expired`", "no `img`", "zero pageerrors", "qa-lane-expired.png"):
+        assert token in step, token
+    proof = _journey_step(drive, "Proof")
+    assert f"`GET {frame} -> 404`" in proof and "qa-lane-expired.png" in proof
 
 
 def test_session_drawer_journey_drives_signed_out_qa_lanes() -> None:
@@ -1628,17 +1705,16 @@ def test_session_drawer_journey_drives_signed_out_qa_lanes() -> None:
     lane = _lane()
     doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
     drive = _section(doc, "Driving it with verify-factory")
-    for ticket, run, setup, notice, button in (
-        (lane.HELD_TICKET, lane.HELD_QA_RUN, "open", SIGN_IN, "one"),
-        ("5", lane.QA_RUN["run_id"], "skip", NO_SESSION, "no"),
+    for name, ticket, run, setup, notice, button in (
+        ("QA lane signed out", lane.HELD_TICKET, lane.HELD_QA_RUN, "open", SIGN_IN, "one"),
+        ("QA lane without sign-in", "5", lane.QA_RUN["run_id"], "skip", NO_SESSION, "no"),
     ):
         url = f"/ticket.html#t=maxharris1%2Ffactory%23{ticket}&qa={run}&lane=1"
-        steps = [line for line in drive.splitlines() if line.startswith("- **") and url in line]
-        assert len(steps) == 1, url
-        for token in (f"{setup} `{lane.DRAWER_PREFIX}/`", "#tk-view .rv-notice", notice,
+        step = _journey_step(drive, name)
+        for token in (url, f"{setup} `{lane.DRAWER_PREFIX}/`", "#tk-view .rv-notice", notice,
                       f"{button} `Sign in with GitHub` button", "two polls", "`window.__sources` is empty",
                       "no `/api/jobs/*/stream`", "no `/api/jobs/*/browser/frames/*`"):
-            assert token in steps[0], (url, token)
+            assert token in step, (url, token)
     feature_map = load_feature_map("verify-factory", "skills/factory/verify-factory", {
         "dashboard-session-drawer.md": doc})
     for asset in ("js/ticket_view.js", "js/qa_lane.js", "css/qa_lane.css"):

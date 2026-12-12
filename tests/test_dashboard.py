@@ -774,6 +774,24 @@ def test_snapshot_publishes_ci(tmp_path: Path) -> None:
             "since", "runner_waits", "runner_wait_p50_seconds", "runner_wait_p90_seconds", "red_runs", "excluded",
         }
 
+
+def test_snapshot_publishes_capacity_for_enabled_devices(tmp_path: Path) -> None:
+    machines = tmp_path / "machines.yml"
+    machines.write_text(
+        "devices:\n"
+        "  - {name: box, local: true, slot_max: 3}\n"
+        "  - {name: pc, enabled: true, slot_max: 2}\n"
+        "  - {name: mac, enabled: false, slot_max: 4}\n"
+        "  - {name: invalid, slot_max: true}\n"
+        "  - {name: negative, slot_max: -1}\n",
+        encoding="utf-8",
+    )
+    capacity = snapshot_for(tmp_path, machines_path=machines)["measures"]["capacity"]
+    for name, days in (("last_7_days", 7), ("last_28_days", 28)):
+        assert set(capacity[name]) == {"since", "busy_share", "slot_hours_used", "slot_hours_available", "jobs_timed"}
+        assert capacity[name]["slot_hours_available"] == 5 * days * 24
+
+
 def test_queue_counts_by_recipient_and_action(tmp_path: Path) -> None:
     queue = snapshot_for(tmp_path)["queue"]
     assert queue["totals"] == {"queued": 2, "running": 2, "done": 3, "failed": 1, "cancelled": 0}
