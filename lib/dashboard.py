@@ -840,7 +840,10 @@ def collect_snapshot(
                 harness_report.Window(since=mix["saved_at"], mix=version),
             ],
         )
-        measures = report_measures.measures(connection, now)
+        total_slots = sum(
+            max(0, _slot_max(item) or 0) for item in machine_items if item.get("enabled", True) is True
+        )
+        measures = report_measures.measures(connection, now, total_slots=total_slots or None)
         open_faults = fault_wake.read_open_faults(connection, lambda: self_deploy.own_repo(ROOT))
         connection.execute("COMMIT")
     except sqlite3.Error as exc:
@@ -3751,6 +3754,11 @@ def _machines_yaml(path: Path | None) -> tuple[str, list[dict], str]:
     return "present", items, host
 
 
+def _slot_max(item: dict) -> int | None:
+    slots = item.get("slot_max")
+    return slots if isinstance(slots, int) and not isinstance(slots, bool) else None
+
+
 def _machines(
     items: list[dict],
     host: str,
@@ -3762,12 +3770,7 @@ def _machines(
     devices: list[dict] = []
     box_max = None
     for item in items:
-        slot_max = item.get("slot_max")
-        slot_max = (
-            slot_max
-            if isinstance(slot_max, int) and not isinstance(slot_max, bool)
-            else None
-        )
+        slot_max = _slot_max(item)
         harnesses = item.get("harnesses")
         names = harnesses.keys() if isinstance(harnesses, dict) else (
             harnesses if isinstance(harnesses, list) else ()

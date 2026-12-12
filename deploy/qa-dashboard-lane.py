@@ -23,8 +23,10 @@ sys.path.insert(0, str(ROOT))
 
 from lib import dashboard_cli, item_owner, steer_control, telemetry, usage_readings, wait_brief  # noqa: E402
 from lib.dashboard import wait_key, write_snapshot_pages  # noqa: E402
+from lib.device_pool import SLOTS_TABLE, DevicePool  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.feeder import ensure_tables as ensure_feeder_tables  # noqa: E402
+from lib.machines_yml import load_machines_yml  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
 
 REPO = "maxharris1/factory"
@@ -197,6 +199,15 @@ DRAWER_PAUSED = "none"
 DRAWER_PAUSED_ATTENTION = {"quiet_seconds": 0, "stuck": False, "looping": False, "tests_failing": False, "paused": True}
 DRAWER_REPLAY_STEER = {"kind": "steer", "actor": "qa-approver", "op": "pause", "text": None, "status": "queued",
                        "pinned_to_pr": False}
+DRAWER_TELEMETRY = {
+    "live": {"test_runs": 2, "tests_passed": 48, "tests_failed": 1, "cost_usd": 0.42, "tokens_in": 184000,
+             "tokens_cached": 152720, "tokens_out": 9400, "commands": 7, "files_touched": 4,
+             "tool_calls": json.dumps({"Bash": 20, "Read": 9})},
+    DRAWER_REPLAY: {"test_runs": 1, "tests_passed": 3, "tests_failed": 0, "cost_usd": 0.31, "tokens_in": 96000,
+                    "tokens_cached": 68160, "tokens_out": 4100, "commands": 5, "files_touched": 2,
+                    "tool_calls": json.dumps({"Bash": 12}), "subagents": json.dumps(
+                        [{"kind": "explore", "description": "Map the replay", "status": "finished"}])},
+}
 DRAWER_PREFIX = "/session-drawer"
 LANE_COOKIE = "qa_lane"
 COMMENT_PATH = re.compile(r"/repos/([\w.-]+/[\w.-]+)/issues/(\d+)/comments")
@@ -219,22 +230,30 @@ DRAWER_REPLAY_BROWSER = (
 DRAWER_QA_RUN = "4444444444444444" * 2
 DRAWER_QA_LIVE_RUN = "4444444444444445" * 2
 DRAWER_QA_CLOUD_RUN = "4444444444444446" * 2
+DRAWER_QA_NOTE_RUN = "4444444444444447" * 2
 DRAWER_QA_COMMENT = "9000000044"
-DRAWER_QA_LANES = {"live": "aaaa4444bbbb4444" * 2, "done": "cccc4444dddd4444" * 2, "cloud": "eeee4444ffff4444" * 2}
+DRAWER_QA_LANES = {"live": "aaaa4444bbbb4444" * 2, "done": "cccc4444dddd4444" * 2, "cloud": "eeee4444ffff4444" * 2,
+                   "note": "eeee4444aaaa4444" * 2}
 DRAWER_QA_LIVE_COMMENT = "9000000045"
 DRAWER_QA_LIVE_SCENARIOS = tuple(
     {"id": qa, "criterion": f"ac-{n}", "steps": f"Open the run view and check criterion {n}.",
      "passes": f"Criterion {n} reads as the brief says."}
     for n, qa in enumerate(QA_SCENARIOS, start=1)
 )
+DRAWER_QA_CLOUD_SCENARIOS = json.dumps([f"qa-{n}" for n in range(1, 5)])
 DRAWER_QA_AGENT_URLS = {"done": "https://cursor.com/agents?id=bc-qa-drawer-done",
-                        "cloud": "https://claude.ai/code/session_qa-drawer-cloud"}
+                        "cloud": "https://claude.ai/code/session_qa-drawer-cloud",
+                        "note": "https://claude.ai/code/session_qa-drawer-note"}
 DRAWER_QA_LIVE_TRANSCRIPT = (
     (0.0, {"kind": "assistant", "text": "Checking QA lane live stream."}),
     (1.0, {"kind": "browser", "frame_id": "000001", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/qa-live-1",
            "action": "navigate", "key_moment": True}),
     (2.0, {"kind": "browser", "frame_id": "000002", "url": f"http://127.0.0.1/{DRAWER_IGNORED}/qa-live-2",
            "action": "click", "key_moment": True}),
+)
+DRAWER_QA_NOTE_TRANSCRIPT = (
+    (0.0, {"kind": "scenario", "id": "s-1", "phase": "end", "result": "inconclusive"}),
+    (1.0, {"kind": "assistant", "text": "The page never loaded, so there is no screenshot.", "scenario": "s-1"}),
 )
 DRAWER_QA_DONE_TRANSCRIPT = (
     (0.0, {"kind": "assistant", "text": "Finished QA lane replay stream."}),
@@ -246,8 +265,21 @@ DRAWER_FRAME = base64.b64decode(
     "g4eTk5ubm7q6srLZ2eD/////xABMAAEBAAAAAAAAAAAAAAAAAAAABwEBAQAAAAAAAAAAAAAAAAAAAgQQAQAAAAAAAAAAAAAA"
     "AAAAAAARAQAAAAAAAAAAAAAAAAAAAAD/wAARCAAKABADASIAAhEAAxEA/9oADAMBAAIRAxEAPwCQgKBf/9k="
 )
+
+
+def _grey_frame(level: int) -> bytes:
+    # DRAWER_FRAME's scan opens with the luma DC: Huffman code 10 (size 7), then 7 value bits that set its grey.
+    # JPEG writes a negative value v as v + 127, so level - 128 must lie in -127..-64 or 64..127.
+    value = level - 128
+    bits = value if value > 0 else value + 127
+    scan = DRAWER_FRAME.rindex(b"\x90\x80")
+    return DRAWER_FRAME[:scan] + bytes((0b10 << 6 | bits >> 1, (bits & 1) << 7)) + DRAWER_FRAME[scan + 2:]
+
+
 HELD_TICKET = "7"
 HELD_QA_RUN = "7777777777777777" * 2
+DRAWER_QA_CHECKPOINT_RUN = "7777888877778888" * 2
+DRAWER_QA_CHECKPOINT_LANE = "7777eeee7777ffff" * 2
 HELD_QA_JOB_COMMENT = "9000000077"
 HELD_APPROVE_COMMENT = "9000000070"
 HELD_HEAD = "7a" * 20
@@ -271,6 +303,7 @@ HELD_REPORT = {"scenarios": [
 HELD_BASE_REPORT = {"scenarios": [{"id": "s-2", "result": "verified"}]}
 HELD_MISSING = "qa-4/recycled.png"
 HELD_MISMATCH = {"path": "qa-4/pass-test-output.txt", "reason": "sha256"}
+HELD_LANE_FRAMES = {f"00000{n}": _grey_frame(level) for n, level in enumerate((34, 64, 192, 248), 1)}
 HELD_LANE_TRANSCRIPT = tuple(
     (offset, record) for offset, record in enumerate((
         {"kind": "assistant", "text": "Running the held ticket's QA scenarios."},
@@ -459,6 +492,13 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
     ), dedupe_key="qa-lane-4-live-qa")
     live_qa = queue.claim("qa").id
     queue.finish(live_qa, owner="qa", handoff_comment_id=DRAWER_QA_LIVE_COMMENT)
+    pool = DevicePool(queue, load_machines_yml(ROOT / "machines.yml")[0])
+    with queue.connect() as connection:
+        connection.execute(
+            f"INSERT INTO {SLOTS_TABLE} (job_id, device, harness, os_user, placed_at) VALUES (?, ?, ?, ?, ?)",
+            (jobs["live"], pool.config.orch_host, "claude", "claude-bot", now),
+        )
+    pool.record_steer(jobs["live"], True, "ok")
     with sqlite3.connect(queue.path) as connection:
         telemetry.ensure_table(connection)
         for name, (_, _, recipient) in zip(DRAWER_JOBS, JOBS):
@@ -472,7 +512,8 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
                     if record["kind"] == "browser":
                         (frames / f"{record['frame_id']}.jpg").write_bytes(DRAWER_FRAME)
             insert_telemetry(connection, jobs[name], recipient, now, None if name == "none" else directory,
-                             attention=DRAWER_PAUSED_ATTENTION if name == DRAWER_PAUSED else None)
+                             attention=DRAWER_PAUSED_ATTENTION if name == DRAWER_PAUSED else None,
+                             **DRAWER_TELEMETRY.get(name, {}))
         jobs[DRAWER_REPLAY] = connection.execute(
             "SELECT id FROM jobs WHERE repo = ? AND ticket_id = '4' AND action = 'build' AND state = 'done'", (REPO,),
         ).fetchone()[0]
@@ -481,7 +522,8 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
         frames.mkdir(parents=True)
         for record in DRAWER_REPLAY_BROWSER:
             (frames / f"{record['frame_id']}.jpg").write_bytes(DRAWER_FRAME)
-        insert_telemetry(connection, jobs[DRAWER_REPLAY], "claude", now, directory, finished_at=now - 30)
+        insert_telemetry(connection, jobs[DRAWER_REPLAY], "claude", now, directory, finished_at=now - 30,
+                         **DRAWER_TELEMETRY[DRAWER_REPLAY])
         seed_drawer_qa_lanes(connection, run, replay, now, live_qa)
     (run / "drawer.json").write_text(json.dumps(jobs), encoding="utf-8")
     for offset, record in DRAWER_TRANSCRIPT:
@@ -494,14 +536,16 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
     return jobs
 
 
-def _write_lane_stream(directory: Path, start_ts: float, records: tuple[tuple[float, dict], ...]) -> None:
+def _write_lane_stream(
+    directory: Path, start_ts: float, records: tuple[tuple[float, dict], ...], images: dict[str, bytes] | None = None
+) -> None:
     frames = directory / "browser" / "frames"
     frames.mkdir(parents=True, exist_ok=True)
     lines = []
     for seq, (offset, record) in enumerate(records, 1):
         if record["kind"] == "browser":
             frame_id = record["frame_id"]
-            (frames / f"{frame_id}.jpg").write_bytes(DRAWER_FRAME)
+            (frames / f"{frame_id}.jpg").write_bytes((images or {}).get(frame_id, DRAWER_FRAME))
         lines.append(json.dumps({"seq": seq, "ts": start_ts + offset, **record}))
     (directory / "stream.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -525,6 +569,8 @@ def seed_drawer_qa_lanes(
              None, now - 50, None, None),
             (DRAWER_QA_CLOUD_RUN, REPO, "qa-drawer-head", "claude-cloud", "qa-drawer-job-4-cloud", "running", None,
              None, now - 40, None, None),
+            (DRAWER_QA_NOTE_RUN, REPO, "qa-drawer-note-head", "claude-cloud", "qa-drawer-job-4-note", "running", None,
+             None, now - 40, None, None),
         ],
     )
     connection.executemany(
@@ -536,13 +582,16 @@ def seed_drawer_qa_lanes(
              DRAWER_QA_AGENT_URLS["done"], "reported", scenario_result, now - 85, now - 20),
             (DRAWER_QA_LANES["live"], DRAWER_QA_LIVE_RUN, "qa-drawer-job-4-live", 2, scenario_list, "local-docker",
              None, "running", None, now - 45, None),
-            (DRAWER_QA_LANES["cloud"], DRAWER_QA_CLOUD_RUN, "qa-drawer-job-4-cloud", 3, scenario_list, "claude-cloud",
-             DRAWER_QA_AGENT_URLS["cloud"], "running", None, now - 35, None),
+            (DRAWER_QA_LANES["cloud"], DRAWER_QA_CLOUD_RUN, "qa-drawer-job-4-cloud", 3, DRAWER_QA_CLOUD_SCENARIOS,
+             "claude-cloud", DRAWER_QA_AGENT_URLS["cloud"], "running", None, now - 35, None),
+            (DRAWER_QA_LANES["note"], DRAWER_QA_NOTE_RUN, "qa-drawer-job-4-note", 4, DRAWER_QA_CLOUD_SCENARIOS,
+             "claude-cloud", DRAWER_QA_AGENT_URLS["note"], "running", None, now - 35, None),
         ],
     )
     for key, runner, finished_at, records in (
         ("done", "cursor-cloud", now - 20, DRAWER_QA_DONE_TRANSCRIPT),
         ("live", "local-docker", None, DRAWER_QA_LIVE_TRANSCRIPT),
+        ("note", "claude-cloud", None, DRAWER_QA_NOTE_TRANSCRIPT),
     ):
         lane_id = DRAWER_QA_LANES[key]
         directory = replay / lane_id
@@ -568,6 +617,45 @@ def write_held_evidence(root: Path) -> Path:
     (lane / "manifest.json").write_text(json.dumps({"files": [*written, {"path": HELD_MISSING, "size": 2048}],
                                                     "mismatches": [HELD_MISMATCH]}))
     return folder
+
+
+def seed_checkpoint_qa(connection: sqlite3.Connection, run: Path, now: float, job: str, scenarios: str) -> None:
+    connection.execute(
+        "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at) "
+        "VALUES (?, ?, ?, ?, 1, 'full', 'claude-cloud', 'primary', ?, 'running', ?)",
+        (DRAWER_QA_CHECKPOINT_RUN, REPO, HELD_TICKET, HELD_HEAD, job, now - 60),
+    )
+    connection.execute(
+        "INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha, base_commit, "
+        "runner, agent_url, state, attempt, started_at) "
+        "VALUES (?, ?, ?, 0, 'head', 1, ?, ?, ?, 'claude-cloud', ?, 'running', 1, ?)",
+        (DRAWER_QA_CHECKPOINT_LANE, DRAWER_QA_CHECKPOINT_RUN, job, scenarios, HELD_HEAD, HELD_BASE,
+         "https://claude.ai/code/session_qa-drawer-checkpoints", now - 55),
+    )
+    directory = run / "replay" / DRAWER_QA_CHECKPOINT_LANE
+    (directory / "browser" / "frames").mkdir(parents=True)
+    for _ in range(2):
+        emit_checkpoint(run)
+    insert_telemetry(connection, DRAWER_QA_CHECKPOINT_LANE, "claude-cloud", now, directory, has_browser=True)
+
+
+def emit_checkpoint(run: Path) -> str:
+    frames = run / "replay" / DRAWER_QA_CHECKPOINT_LANE / "browser" / "frames"
+    n = len(list(frames.glob("*.jpg"))) + 1
+    if n > len(HELD_SCENARIOS):
+        return "no scenario left"
+    sid, frame_id = f"s-{n}", f"{n:06d}"
+    if n == 2:
+        result, note = "failed", HELD_REPORT["scenarios"][1]["observed"]
+    else:
+        result, note = "verified", HELD_SCENARIOS[n - 1]["passes"]
+    (frames / f"{frame_id}.jpg").write_bytes(HELD_LANE_FRAMES[frame_id])
+    append(run, DRAWER_QA_CHECKPOINT_LANE, {"kind": "scenario", "id": sid, "phase": "end", "result": result})
+    append(run, DRAWER_QA_CHECKPOINT_LANE, {
+        "kind": "browser", "frame_id": frame_id, "url": "", "action": "checkpoint", "key_moment": True, "scenario": sid,
+    })
+    append(run, DRAWER_QA_CHECKPOINT_LANE, {"kind": "assistant", "text": note, "scenario": sid})
+    return f"checkpoint qa-{n}"
 
 
 def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
@@ -609,6 +697,7 @@ def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
     started, finished = at["ship"] + 5, at["awaiting-ok"] - 5
     scenarios = json.dumps([scenario["id"] for scenario in HELD_SCENARIOS])
     with queue.connect() as connection:
+        seed_checkpoint_qa(connection, run, now, job.id, scenarios)
         connection.execute(
             "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, result, "
             "comment_id, started_at, finished_at, evidence_dir) "
@@ -628,7 +717,7 @@ def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
             ],
         )
         directory = run / "replay" / HELD_LANES["head"]
-        _write_lane_stream(directory, started + 5, HELD_LANE_TRANSCRIPT)
+        _write_lane_stream(directory, started + 5, HELD_LANE_TRANSCRIPT, HELD_LANE_FRAMES)
         insert_telemetry(connection, HELD_LANES["head"], "local-docker", now, directory, finished_at=finished - 5,
                          has_browser=True)
     return HELD_QA_RUN
@@ -636,7 +725,7 @@ def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
 
 def insert_telemetry(
     connection: sqlite3.Connection, job: str, recipient: str, now: float, directory: Path | None,
-    finished_at: float | None = None, attention: dict | None = None, has_browser: bool = False,
+    finished_at: float | None = None, attention: dict | None = None, has_browser: bool = False, **fields: object,
 ) -> None:
     row = {
         "job_id": job, "bot": f"{recipient}-bot", "harness": recipient, "repo": REPO,
@@ -646,6 +735,7 @@ def insert_telemetry(
         "replay_dir": None if directory is None else str(directory), "finished_at": finished_at,
         "attention": None if attention is None else json.dumps(attention),
         "has_browser": 1 if has_browser else None,
+        **fields,
     }
     connection.execute(
         f"INSERT INTO job_telemetry ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
@@ -912,6 +1002,7 @@ class SessionDrawer(SignInLane):
         self.qa_run = seed_held_qa(queue, run, now)
         super().__init__(auth_server(http, run))
         self.stopped = threading.Event()
+        self.controls = threading.Lock()
         heartbeat(run)
         threading.Thread(target=self.beat, daemon=True).start()
 
@@ -932,6 +1023,7 @@ class SessionDrawer(SignInLane):
             f'<p id="drawer-jobs">{escape(jobs)}</p>'
             f'<p id="drawer-qa-run">{self.qa_run}</p>'
             f'<p id="drawer-qa-live-run">{DRAWER_QA_LIVE_RUN}</p>'
+            f'<p id="drawer-qa-live">{DRAWER_QA_CHECKPOINT_RUN}</p>'
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/deliver"><button>Deliver steer</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/reject"><button>Reject steer</button></form>'
@@ -940,29 +1032,33 @@ class SessionDrawer(SignInLane):
             f'<form method="post" action="{DRAWER_PREFIX}/plan"><button>Advance plan</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/end"><button>End stream</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/report-qa"><button>Report QA run</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/checkpoint"><button>Emit checkpoint</button></form>'
             f'<output id="drawer-result">{escape(result)}</output>'
         ).encode()
 
     def post(self, path: str) -> str | None:
-        if path == f"{DRAWER_PREFIX}/emit":
-            return f"emitted seq {emit(self.run)}"
-        if path == f"{DRAWER_PREFIX}/browser":
-            seq, frame_id = emit_browser(self.run)
-            return f"emitted seq {seq} (frame {frame_id})"
-        if path == f"{DRAWER_PREFIX}/burst":
-            return f"emitted seq {burst(self.run)}"
-        if path == f"{DRAWER_PREFIX}/plan":
-            return f"emitted seq {advance_plan(self.run)}"
-        if path == f"{DRAWER_PREFIX}/deliver":
-            return settle_steer(self.run, "delivered")
-        if path == f"{DRAWER_PREFIX}/reject":
-            return settle_steer(self.run, "rejected")
-        if path == f"{DRAWER_PREFIX}/end":
-            end(self.run)
-            return "ended"
-        if path == f"{DRAWER_PREFIX}/report-qa":
-            return report_qa(self.run)
-        return None
+        with self.controls:
+            if path == f"{DRAWER_PREFIX}/emit":
+                return f"emitted seq {emit(self.run)}"
+            if path == f"{DRAWER_PREFIX}/browser":
+                seq, frame_id = emit_browser(self.run)
+                return f"emitted seq {seq} (frame {frame_id})"
+            if path == f"{DRAWER_PREFIX}/burst":
+                return f"emitted seq {burst(self.run)}"
+            if path == f"{DRAWER_PREFIX}/plan":
+                return f"emitted seq {advance_plan(self.run)}"
+            if path == f"{DRAWER_PREFIX}/deliver":
+                return settle_steer(self.run, "delivered")
+            if path == f"{DRAWER_PREFIX}/reject":
+                return settle_steer(self.run, "rejected")
+            if path == f"{DRAWER_PREFIX}/end":
+                end(self.run)
+                return "ended"
+            if path == f"{DRAWER_PREFIX}/report-qa":
+                return report_qa(self.run)
+            if path == f"{DRAWER_PREFIX}/checkpoint":
+                return emit_checkpoint(self.run)
+            return None
 
 
 class InboxActs(SignInLane):

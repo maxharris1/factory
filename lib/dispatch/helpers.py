@@ -783,7 +783,8 @@ def _detail_routing(
     if builder not in HARNESSES or reviewer not in HARNESSES:
         return None
     sample = parse_sample(routing.get("sample"))
-    if sample is None and not any(isinstance(routing.get(key), str) for key in _PICK_KEYS):
+    writers = _parse_writers(routing.get("writers"))
+    if sample is None and not writers and not any(isinstance(routing.get(key), str) for key in _PICK_KEYS):
         return builder, reviewer, None
 
     def text(key: str) -> str | None:
@@ -800,8 +801,41 @@ def _detail_routing(
             else None
         ),
         sample=sample,
+        writers=writers,
     )
     return builder, reviewer, picks
+
+
+def _parse_writers(value: object) -> tuple[Candidate, ...]:
+    """The earlier code writers a route stores once its builder was replaced."""
+    if not isinstance(value, list):
+        return ()
+    return tuple(
+        Candidate(
+            item["harness"],
+            item.get("model") if isinstance(item.get("model"), str) else None,
+            item.get("effort") if isinstance(item.get("effort"), str) else None,
+        )
+        for item in value
+        if isinstance(item, dict) and item.get("harness") in HARNESSES
+    )
+
+
+def _writers(candidates: tuple[Candidate, ...]) -> tuple[Candidate, ...]:
+    """Each code writer once, by harness and model, in first-seen order."""
+    seen: dict[tuple[str, str | None], Candidate] = {}
+    for writer in candidates:
+        seen.setdefault((writer.harness, writer.model), writer)
+    return tuple(seen.values())
+
+
+def _stored_writers(row: sqlite3.Row) -> tuple[Candidate, ...]:
+    routing = _detail_routing(row["detail"])
+    return () if routing is None or routing[2] is None else routing[2].writers
+
+
+def _writer_pairs(picks: RouterPicks | None) -> tuple[tuple[str, str | None], ...]:
+    return () if picks is None else tuple((writer.harness, writer.model) for writer in picks.writers)
 
 
 def _routing_payload(
@@ -826,6 +860,11 @@ def _routing_payload(
             payload[f"{side}_effort"] = pick.effort
     if picks is not None and picks.sample is not None:
         payload["sample"] = sample_json(picks.sample)
+    if picks is not None and picks.writers:
+        payload["writers"] = [
+            {key: value for key, value in (("harness", w.harness), ("model", w.model), ("effort", w.effort)) if value is not None}
+            for w in picks.writers
+        ]
     return payload
 
 
@@ -1000,6 +1039,7 @@ def _fallback_deprioritized(
     *,
     skip_already: Collection[str] = (),
     excluded_family: str | None = None,
+    excluded_families: Collection[str] = (),
 ) -> frozenset[str]:
     if guards is None:
         return frozenset()
@@ -1008,7 +1048,8 @@ def _fallback_deprioritized(
     for candidate in pool:
         if candidate.harness in checked:
             continue
-        if excluded_family is not None and family_for(candidate.harness, candidate.model)[0] == excluded_family:
+        family = family_for(candidate.harness, candidate.model)[0]
+        if (excluded_family is not None and family == excluded_family) or family in excluded_families:
             continue
         checked.add(candidate.harness)
         if _skip_reason(role, guards(candidate.harness), shares.get(candidate.harness)) is not None:
@@ -1297,6 +1338,7 @@ def _review_pick(
     deprioritized: Collection[str] = (),
     mix_active: bool = False,
     share_override: bool = False,
+    excluded_families: Collection[str] = (),
 ) -> Candidate | None:
     base = ticket.factory_md or ticket.factory
     if base.routing is None and not mix_active:
@@ -1333,6 +1375,7 @@ def _review_pick(
             drawn=effective_drawn,
             zero_share_harnesses=zero_share,
             deprioritized_harnesses=deprioritized_set,
+            excluded_families=excluded_families,
         )
     except RoutingError:
         return None
@@ -1380,8 +1423,10 @@ def fallback_candidate(
     factory: FactoryConfig | None,
     central: RoutingConfig | None,
     off_plan: Collection[str] = (),
+    writers: Collection[tuple[str, str | None]] = (),
 ) -> Candidate | None:
-    """Return the first placeable candidate outside the opposing side's family."""
+    """Return the first placeable candidate outside the opposing side's family,
+    and for a review outside each earlier writer's family too."""
     if not routing_enabled or recipient == "grok":
         return None
     if action == "review":
@@ -1398,6 +1443,9 @@ def fallback_candidate(
     excluded_family, _ = family_for(*opposing)
     if excluded_family is None:
         return None
+    excluded = {excluded_family}
+    if action == "review":
+        excluded.update(family_for(*writer)[0] for writer in writers)
 
     pool, source = slot_pool(slot, routing=central, factory=factory)
     blocked = set(refused).union(used)
@@ -1407,7 +1455,7 @@ def fallback_candidate(
         if candidate.harness in blocked:
             continue
         family, hint = family_for(candidate.harness, candidate.model)
-        if family is None or family == excluded_family or (hint is not None and hint != family):
+        if family is None or family in excluded or (hint is not None and hint != family):
             continue
         if placeable(candidate.harness):
             return candidate

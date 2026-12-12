@@ -67,6 +67,10 @@ yet: the review brief tells the reviewer to list it as not run there
 instead of returning BLOCKED for its missing result. The brief reads only
 this key, never the Review prose.
 
+review.break_glass is an optional boolean that defaults to false (issue #4600).
+It permits a focused first review for confirmed incident and main fixes.
+Changing this key requires trust approval.
+
 hold is optional (issue #86): a mapping with label (default
 factory:hold), approver (default max, a GitHub login) and paths (a list
 of repo-relative globs, default none). It acts on ship: merge and ship:
@@ -369,6 +373,7 @@ class FactoryConfig:
     block_on: str = "any-failure"
     stop_on: str = "rounds"
     verify_unavailable: bool = False
+    break_glass: bool = False
     max_holders_per_path: int = DEFAULT_MAX_HOLDERS_PER_PATH
     exclusive_paths: tuple[str, ...] = ()
     required_checks: tuple[str, ...] = ()
@@ -433,7 +438,11 @@ def _trust_sections(text: str | None) -> dict[str, object] | None:
         return None
     if not isinstance(data, dict):
         return None
-    return {key: _typed(data.get(key)) for key in TRUST_KEYS}
+    sections = {key: _typed(data.get(key)) for key in TRUST_KEYS}
+    review = data.get("review")
+    if isinstance(review, dict) and "break_glass" in review:
+        sections["review.break_glass"] = _typed(review["break_glass"])
+    return sections
 
 
 def _typed(value: object) -> object:
@@ -527,6 +536,7 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
         block_on,
         stop_on,
         verify_unavailable,
+        break_glass,
     ) = _review(
         data, findings, unknown
     )
@@ -626,6 +636,7 @@ def _validate(data: dict, strict: bool) -> tuple[FactoryConfig | None, list[Find
         block_on=block_on,
         stop_on=stop_on,
         verify_unavailable=verify_unavailable,
+        break_glass=break_glass,
         max_holders_per_path=max_holders_per_path,
         exclusive_paths=exclusive_paths,
         required_checks=required_checks,
@@ -715,16 +726,16 @@ def _review(
     data: dict,
     findings: list[Finding],
     unknown: str,
-) -> tuple[int | None, int | None, str | None, int | None, int, bool, CheckCommand | None, str, str, bool]:
+) -> tuple[int | None, int | None, str | None, int | None, int, bool, CheckCommand | None, str, str, bool, bool]:
     if "review" not in data:
         findings.append(Finding("error", "missing required field 'review.rounds.low'"))
         findings.append(Finding("error", "missing required field 'review.rounds.high'"))
         findings.append(Finding("error", "missing required field 'review.verify'"))
-        return None, None, None, None, 0, False, None, "any-failure", "rounds", False
+        return None, None, None, None, 0, False, None, "any-failure", "rounds", False, False
     review = data["review"]
     if not isinstance(review, dict):
         findings.append(Finding("error", "review must be a mapping"))
-        return None, None, None, None, 0, False, None, "any-failure", "rounds", False
+        return None, None, None, None, 0, False, None, "any-failure", "rounds", False, False
     findings.extend(
         _unknown(
             review,
@@ -738,6 +749,7 @@ def _review(
                 "block_on",
                 "stop_on",
                 "verify_unavailable",
+                "break_glass",
             },
             "review",
             unknown,
@@ -772,11 +784,12 @@ def _review(
         verify,
         _followup_from_round(review, findings, unknown),
         _auto_extra_rounds(review, findings, unknown),
-        _start_before_ci(review, findings, unknown),
+        _review_bool(review, "start_before_ci", findings, unknown),
         _command_spec(review, "pre_ready", "review.", PRE_READY_MAX_TIMEOUT, findings, unknown),
         _block_on(review, findings, unknown),
         _stop_on(review, findings, unknown),
-        _verify_unavailable(review, findings, unknown),
+        _review_bool(review, "verify_unavailable", findings, unknown),
+        _review_bool(review, "break_glass", findings, unknown),
     )
 
 
@@ -871,18 +884,10 @@ def _routing(data: dict, findings: list[Finding], unknown: str) -> FactoryRoutin
     return FactoryRouting(budget=budget, slots=MappingProxyType(encoded))
 
 
-def _verify_unavailable(review: dict, findings: list[Finding], unknown: str) -> bool:
-    value = review.get("verify_unavailable", False)
+def _review_bool(review: dict, key: str, findings: list[Finding], unknown: str) -> bool:
+    value = review.get(key, False)
     if not isinstance(value, bool):
-        findings.append(Finding(unknown, "review.verify_unavailable must be true or false"))
-        return False
-    return value
-
-
-def _start_before_ci(review: dict, findings: list[Finding], unknown: str) -> bool:
-    value = review.get("start_before_ci", False)
-    if not isinstance(value, bool):
-        findings.append(Finding(unknown, "review.start_before_ci must be true or false"))
+        findings.append(Finding(unknown, f"review.{key} must be true or false"))
         return False
     return value
 

@@ -249,6 +249,12 @@ def test_only_the_newest_readable_reports_rollups_are_published(tmp_path: Path) 
         {"weekly_digest": DIGEST},
     ),
     (
+        {"model_scorecard": [dict(SCORE_ROW, escape_pct=12.5), dict(SCORE_ROW, escape_pct=None), SCORE_ROW]},
+        {"model_scorecard": [dict(SCORE_ROW, escape_pct=12.5), dict(SCORE_ROW, escape_pct=None), SCORE_ROW]},
+    ),
+    ({"weekly_digest": DIGEST, "model_scorecard": [dict(SCORE_ROW, escape_pct=False)]}, {"weekly_digest": DIGEST}),
+    ({"weekly_digest": DIGEST, "model_scorecard": [dict(SCORE_ROW, escape_pct="x")]}, {"weekly_digest": DIGEST}),
+    (
         {"weekly_digest": dict(DIGEST, qa_by_runner=[LANE_RUNNER])},
         {"weekly_digest": dict(DIGEST, qa_by_runner=[LANE_RUNNER])},
     ),
@@ -258,7 +264,8 @@ def test_only_the_newest_readable_reports_rollups_are_published(tmp_path: Path) 
     ),
 ], ids=["legacy", "empty scorecard", "digest alone", "missing counts", "wrong container",
         "boolean jobs", "unsafe tickets", "unrepresentable measurement",
-        "optional scorecard measures", "false exit-0 rate", "qa lane hours", "non-numeric lane hours"])
+        "optional scorecard measures", "false exit-0 rate", "escape rate", "false escape rate",
+        "text escape rate", "qa lane hours", "non-numeric lane hours"])
 def test_newest_sections_are_independent(tmp_path: Path, sections: dict, expected: dict) -> None:
     write_week(tmp_path, BAD, dict(report(), weekly_digest=DIGEST, model_scorecard=[SCORE_ROW]))
     write_week(tmp_path, GOOD, dict(report(), **sections))

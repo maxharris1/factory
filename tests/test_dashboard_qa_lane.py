@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from lib.dashboard import render_static_assets, tickets_json
+from tests.dashboard_test_support import needs_node, run_harness
+from tests.test_dashboard_qa_run import GRADED, HARNESS, QA_SESSION, RUN_ID
+from tests.test_dashboard_run_view import NO_SESSION, SIGN_IN
+from tests.test_dashboard_story import LIVE_ROW, RUNNING, STORY_IDS, _live_snapshot, _patched
+from tests.test_dashboard_ticket_view import HASH, LOOK, QA_RUN, _with_ids
+
+RUN = HASH + "&qa=" + RUN_ID
+DETAIL = "/api/qa/runs/" + RUN_ID
+LANE = {**GRADED["lanes"][0], "lane": ["a" * 16, "b" * 16], "runner": "local-docker", "commit_short": "123abcd",
+        "feed": "replay", "elapsed_seconds": 41}
+JOB = "/api/jobs/" + "".join(LANE["lane"])
+STREAM = JOB + "/stream"
+FRAMES = JOB + "/browser/frames/"
+REPLAY = {**GRADED, "round": 1, "lanes": [LANE, GRADED["lanes"][1]]}
+LANE_HARNESS = _patched(HARNESS, [
+    ("const steps = [];", "const steps = [], images = [];"),
+    ("  setAttribute(k, v) {", "  set src(v) { this.setAttribute('src', v); }\n"
+     "  setAttribute(k, v) { if (k === 'src') { asks.push(String(v)); images.push(this); }"),
+    ("        view: host ? host.textContent : null, asks: asks.slice(),",
+     "        view: host.textContent, asks: asks.slice(), sources: sources.map(s => [s.url, s.readyState]),\n"
+     "        heading: (find(host, n => n.tagName === 'h2') || {}).textContent,\n"
+     "        stage: pick({cls: 'ql-stage'})?.html(), shots: pick({cls: 'ql-shots'})?.html(),\n"
+     "        ticks: pick({cls: 'ql-ticks'})?.children.map(t => t.title),\n"
+     "        range: (s => s && [s.value, s.attrs.max, s.disabled])(pick({attr: {type: 'range'}})),"),
+    ("    } else if (kind === 'strip') {",
+     "    } else if (kind === 'message') {\n"
+     "      const s = source(-1); s.readyState = 1; s.emit('message', {data: JSON.stringify(arg)});\n"
+     "    } else if (kind === 'end') {\n"
+     "      source(-1).emit('end', {});\n"
+     "    } else if (kind === 'expire') {\n"
+     "      images.filter(img => img.attrs.src === arg).forEach(img => fire(img, 'error'));\n"
+     "    } else if (kind === 'scrub') {\n"
+     "      const s = pick({attr: {type: 'range'}}); s.value = String(arg); fire(s, 'input');\n"
+     "    } else if (kind === 'strip') {"),
+])
+
+
+def _lane(tmp_path: Path, actions: list, session: dict = QA_SESSION, detail: dict | list[dict] = REPLAY) -> list[dict]:
+    snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
+    records = json.loads(tickets_json(snapshot))
+    records["tickets"][RUNNING]["qa"] = [QA_RUN]
+    reads = detail if isinstance(detail, list) else [detail]
+    api = {"/api/session": session, DETAIL: [{"status": 200, "body": d} for d in reads]}
+    out = run_harness(tmp_path, LANE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
+                      actions, RUN + "&lane=1", json.dumps(records), api)
+    strips = [step["strip"] for step in out["steps"] if "strip" in step]
+    assert all(not s["errors"] for s in strips), strips
+    return strips
+
+
+def _frame(seq: int, action: str, key: bool = True, detail: str = "") -> list:
+    return ["message", {"kind": "browser", "seq": seq, "ts": 1800000000 + seq, "frame_id": f"{seq:06d}",
+                        "url": f"https://example.org/{seq}", "action": action, "key_moment": key, "detail": detail}]
+
+
+@needs_node
+def test_replay_lane_shows_frame_scrubber_plan_and_words_and_walks_back(tmp_path: Path) -> None:
+    actions = [["message", {"kind": "assistant", "seq": 1, "text": "Running the QA scenarios."}]]
+    for n in range(1, 5):
+        actions += [["message", {"kind": "scenario", "seq": 10 * n, "id": f"qa-{n}", "phase": "start"}],
+                    _frame(10 * n + 1, "navigate"),
+                    ["message", {"kind": "scenario", "seq": 10 * n + 2, "id": f"qa-{n}", "phase": "end"}]]
+    actions += [LOOK, ["click", {"button": "◀ key"}], LOOK, ["click", {"button": "qa-2"}], LOOK,
+                ["hashchange", RUN], ["settle", None], LOOK]
+    shown, back, jumped, left = _lane(tmp_path, actions)
+    assert shown["hash"] == RUN + "&lane=1"
+    assert FRAMES + "000041.jpg" in shown["stage"] and shown["range"] == ["3", "3", False]
+    assert shown["ticks"] == ["qa-1", "navigate", "qa-2", "navigate", "qa-3", "navigate", "qa-4", "navigate"]
+    assert "Plan" in shown["view"] and all(f"qa-{n}" in shown["view"] for n in range(1, 5))
+    assert "In its own words" in shown["view"] and "Running the QA scenarios." in shown["view"]
+    assert "qa 1 verdicts" in shown["view"] and "lane 2 · before it · reported" in shown["view"]
+    assert RUN in shown["pages"] and RUN + "&lane=2" in shown["pages"]
+    assert FRAMES + "000031.jpg" in back["stage"] and back["range"][0] == "2" and "Scrubbing" in back["view"]
+    assert FRAMES + "000021.jpg" in jumped["stage"] and jumped["range"][0] == "1" and "Scrubbing" in jumped["view"]
+    assert left["hash"] == RUN and left["sources"] == [[STREAM, 2]]
+    assert "2 of 4 verified" in left["view"] and "Plan" not in left["view"]
+
+
+@needs_node
+def test_a_404_frame_reads_frame_expired_without_a_script_error(tmp_path: Path) -> None:
+    missing = FRAMES + "000002.jpg"
+    shown, expired, back = _lane(tmp_path, [
+        _frame(1, "navigate"), _frame(2, "click"), LOOK, ["expire", missing], LOOK, ["scrub", 0], LOOK,
+    ])
+    for area in ("stage", "shots"):
+        assert missing in shown[area]
+        assert missing not in expired[area] and expired[area].count("frame expired") == 1
+    assert expired["range"] == ["1", "1", False]
+    assert FRAMES + "000001.jpg" in back["stage"] and "frame expired" not in back["stage"]
+    assert "frame expired" in back["shots"]
+
+
+@needs_node
+def test_late_frame_error_only_expires_the_old_thumbnail(tmp_path: Path) -> None:
+    held, live = _lane(tmp_path, [
+        _frame(1, "error"), ["click", {"button": "LIVE"}], _frame(2, "click"), LOOK,
+        ["click", {"button": "Scrubbing"}], ["expire", FRAMES + "000001.jpg"], LOOK,
+    ])
+    assert "000001.jpg" in held["stage"] and "browser error" not in held["view"]
+    assert "000002.jpg" in live["stage"] and "frame expired" not in live["stage"]
+    assert live["shots"].count("frame expired") == 1
+
+
+@needs_node
+def test_scrubbing_holds_the_frame_while_live_extends_the_timeline(tmp_path: Path) -> None:
+    latest, held, resumed, ended, thumb = _lane(tmp_path, [
+        ["message", {"kind": "scenario", "seq": 1, "id": "qa-1", "phase": "start"}],
+        _frame(2, "navigation"), _frame(3, "scroll", key=False), _frame(4, "click"), LOOK,
+        ["click", {"button": "◀ key"}], _frame(5, "error", detail="Next failed"), LOOK,
+        ["click", {"button": "Scrubbing"}], LOOK,
+        ["end", None], ["scrub", 1], ["click", {"button": "key ▶"}], LOOK,
+        ["click", {"cls": "ql-shot"}], LOOK,
+    ])
+    assert latest["range"] == ["2", "2", False] and "LIVE" in latest["view"]
+    assert "000003.jpg" not in latest["shots"]
+    assert held["range"] == ["0", "3", False] and "000002.jpg" in held["stage"]
+    assert "Scrubbing" in held["view"] and "Next failed" not in held["view"]
+    assert held["ticks"] == ["qa-1", "navigation", "click", "error"]
+    assert held["view"].count("browser error") == 1
+    assert resumed["range"] == ["3", "3", False] and "LIVE" in resumed["view"]
+    assert "https://example.org/5" in resumed["view"] and "Next failed" in resumed["view"]
+    assert ended["range"] == ["2", "3", False] and "000004.jpg" in ended["stage"]
+    assert thumb["range"] == ["0", "3", False]
+
+
+@needs_node
+@pytest.mark.parametrize(("session", "notice"), [
+    ({"status": 200, "body": {"signed_in": False, "qa_detail": True}}, SIGN_IN + "Sign in with GitHub"),
+    ({"status": 404, "body": {}}, NO_SESSION),
+    ({"status": 200, "body": {**QA_SESSION["body"], "replay": False}}, "Read-only view."),
+    ({"status": 200, "body": {**QA_SESSION["body"], "qa_detail": False}}, "Read-only view."),
+], ids=["signed-out", "no-session", "no-replay", "no-detail"])
+def test_signed_out_lane_shows_the_notice_and_asks_for_no_stream_or_frame(
+    tmp_path: Path, session: dict, notice: str,
+) -> None:
+    (lane,) = _lane(tmp_path, [["poll", {}], LOOK], session)
+    assert notice in lane["view"]
+    assert lane["sources"] == []
+    assert not [url for url in lane["asks"] if "/stream" in url or "/browser/frames/" in url or url == DETAIL]
+
+
+@needs_node
+def test_five_polls_keep_one_event_source_and_leaving_the_lane_closes_it(tmp_path: Path) -> None:
+    live = {**REPLAY, "state": "running", "lanes": [{**LANE, "state": "running"}]}
+    actions = [LOOK, ["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}]]
+    actions += [["poll", {}], LOOK] * 5
+    actions += [["hashchange", RUN], ["settle", None], LOOK]
+    first, *polls, left = _lane(tmp_path, actions, detail=live)
+    assert first["sources"] == [[STREAM, 0]]
+    assert len(polls) == 5 and all(s["sources"] == [[STREAM, 1]] for s in polls)
+    assert polls[-1]["asks"].count(DETAIL) == 6
+    assert polls[-1]["view"].count("Checking Next.") == 1
+    assert left["sources"] == [[STREAM, 2]] and "No verdicts yet." in left["view"]
+
+
+@needs_node
+def test_scenario_and_words_follow_the_stream_and_end_keeps_the_replay(tmp_path: Path) -> None:
+    actions = [["message", {"kind": "scenario", "seq": 1, "id": "qa-2", "phase": "start"}],
+               ["message", {"kind": "assistant", "seq": 2, "text": "Checking Next."}],
+               ["message", {"kind": "thinking", "seq": 3, "text": "Hidden thought"}], LOOK,
+               ["end", None], ["poll", {}], LOOK]
+    lane, ended = _lane(tmp_path, actions)
+    assert "head 123abcd" in lane["view"] and "local-docker" in lane["view"] and "REPORTED" in lane["view"]
+    assert "qa-2" in lane["heading"] and "Passes when " + GRADED["scenarios"][1]["pass_test"] in lane["heading"]
+    assert "Plan" in lane["view"] and all(s["id"] in lane["view"] for s in GRADED["scenarios"])
+    assert "In its own words" in lane["view"] and "Checking Next." in lane["view"]
+    assert "Hidden thought" not in lane["view"]
+    assert ended["view"] == lane["view"] and ended["sources"] == [[STREAM, 2]]
+    assert ended["asks"].count(DETAIL) == 1
+
+
+@needs_node
+def test_cloud_lane_shows_its_reason_and_session_link_without_a_stream(tmp_path: Path) -> None:
+    cloud = {**GRADED["lanes"][1], "lane_no": 1, "reason": "Check the cloud log"}
+    (lane,) = _lane(tmp_path, [LOOK], detail={**REPLAY, "lanes": [cloud]})
+    assert "Check the cloud log" in lane["view"] and "Open cloud session" in lane["view"]
+    assert cloud["agent_url"] in lane["pages"] and lane["sources"] == []
+
+
+@needs_node
+def test_signing_out_closes_the_lane_and_stops_detail_reads(tmp_path: Path) -> None:
+    actions = [["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}],
+               ["click", {"button": "Sign out"}], ["settle", None], ["poll", {}], LOOK]
+    (out,) = _lane(tmp_path, actions, detail={**REPLAY, "state": "running"})
+    assert SIGN_IN in out["view"] and "Checking Next." not in out["view"]
+    assert out["sources"] == [[STREAM, 2]] and out["asks"].count(DETAIL) == 1
+
+
+@needs_node
+def test_a_lane_can_gain_and_lose_its_stream_between_detail_reads(tmp_path: Path) -> None:
+    waiting = {**REPLAY, "state": "running", "lanes": [{**LANE, "has_stream": False}]}
+    live = {**REPLAY, "state": "running"}
+    before, opened, gone, back = _lane(tmp_path, [LOOK] + [["poll", {}], LOOK] * 3,
+                                       detail=[waiting, live, waiting, REPLAY])
+    assert before["sources"] == [] and opened["sources"] == [[STREAM, 0]]
+    assert gone["sources"] == [[STREAM, 2]]
+    assert back["sources"] == [[STREAM, 2], [STREAM, 0]] and "Plan" in back["view"]

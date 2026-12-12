@@ -6151,21 +6151,44 @@ def test_direct_check_does_one_build_under_isolated_python(
     assert failed.stderr.count("\n") == 1
 
 
+@pytest.mark.parametrize("removed,missing", [
+    ("del QaRunDetails.forget", "'QaRunDetails' object has no attribute 'forget'"),
+    ("del DirectSnapshot.replay_metadata", "'DirectSnapshot' object has no attribute 'replay_metadata'"),
+    ("del QaRunDetails", "has no attribute 'QaRunDetails'"),
+])
+def test_direct_check_refuses_a_checkout_whose_lib_lacks_a_method_the_script_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, removed: str, missing: str
+) -> None:
+    where, site = _direct_state(tmp_path, monkeypatch)
+    older = tmp_path / "older"
+    shutil.copytree(ROOT / "lib", older / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+    (older / "deploy").mkdir()
+    shutil.copy2(SERVER_PATH, older / "deploy" / SERVER_PATH.name)
+    with (older / "lib" / "dashboard_direct.py").open("a") as module:
+        module.write(f"\n{removed}\n")
+    failed = _check({**_direct_env(site, where.db), "DASHBOARD_FACTORY_DIR": str(older)})
+    assert failed.returncode == 1, failed.stdout
+    assert failed.stdout == ""
+    assert failed.stderr.startswith(
+        "factory-dashboard-http: DASHBOARD_FACTORY_DIR's lib does not match this script: ")
+    assert missing in failed.stderr
+    assert failed.stderr.count("\n") == 1
+
+
 def test_without_a_db_path_the_server_imports_only_the_standard_library(tmp_path: Path) -> None:
     site = tmp_path / "site"
     site.mkdir()
     probe = (
-        "import importlib.util, sys, sysconfig\n"
+        "import importlib.util, sys\n"
         "before = set(sys.modules)\n"
         "spec = importlib.util.spec_from_file_location('server', sys.argv[1])\n"
         "server = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(server)\n"
         "assert server.main(['--check']) == 0\n"
-        "roots = tuple({sysconfig.get_path('stdlib'), sysconfig.get_path('platstdlib')})\n"
-        "print(sorted(name for name, module in list(sys.modules.items())\n"
+        "print(sorted(name for name in list(sys.modules)\n"
         "             if name not in before and name != 'server'\n"
-        "             and getattr(module, '__file__', None)\n"
-        "             and not module.__file__.startswith(roots)))\n"
+        "             and name.partition('.')[0] not in sys.stdlib_module_names\n"
+        "             and not name.startswith('_sysconfigdata_')))\n"
     )
     env = _env(site, DASHBOARD_FACTORY_DIR=str(ROOT), DASHBOARD_DB_TTL_SECONDS="5")
     result = subprocess.run(

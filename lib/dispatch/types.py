@@ -99,6 +99,7 @@ class RouterPicks:
     reviewer: Candidate
     planner: Candidate | None = None
     sample: Sample | None = None
+    writers: tuple[Candidate, ...] = ()
 
 
 @dataclass(frozen=True)

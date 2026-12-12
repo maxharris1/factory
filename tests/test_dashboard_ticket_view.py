@@ -123,11 +123,11 @@ def test_the_job_view_is_the_run_view_and_its_host_is_the_same_node_across_five_
     assert all(look["same"] for look in looks), "every poll keeps the one #tk-view node"
     assert looks[-1]["detaches"] == 0, "no poll took #tk-view out of the page"
     assert all(v["root"] == ["rv"] and v["same"] for v in views), "the run view mounts once and is never rebuilt"
-    streamed = {"run-head": 1, "run-thread": 4, "run-composer": 0, "run-rail": 2}
-    assert all(v["slots"] == streamed for v in views), "badge, toggle, rows, running and drop lines, empty composer, plan and agents"
+    streamed = {"run-head": 1, "run-thread": 4, "run-composer": 0, "run-rail": 3}
+    assert all(v["slots"] == streamed for v in views), "badge, toggle, rows, running and drop lines, empty composer, plan, tests and this run"
     assert [s["stream"] for s in out["steps"] if "stream" in s] == ["open"], "five polls open one stream"
     assert all(v["rail_in"] == "rv-side" for v in views)
-    assert all("Live run" not in look["text"] and "commands" not in look["text"] for look in looks)
+    assert all("Live run" not in look["text"] for look in looks)
     assert [v["strip"] for v in views] == ["scan", "scan", "decay", "static", "scan", "decay"], "the strip follows the job state"
 
 
@@ -221,6 +221,7 @@ QA_RUN = {"run": ["0123456789abcdef", "fedcba9876543210"], "runner": "claude-clo
 def test_a_qa_run_and_lane_select_by_address(tmp_path: Path, tail: str, lane: bool) -> None:
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     (strip,), _ = _pick(tmp_path, snapshot, HASH + "&qa=0123456789abcdeffedcba9876543210" + tail, [LOOK], [QA_RUN])
-    assert "QA PASS" in strip["view"] and "Open live transcript" not in strip["view"]
-    assert ("lane 2 of 2" in strip["view"]) is lane
+    assert "Open live transcript" not in strip["view"]
+    assert ("QA PASS" in strip["view"]) is (not lane)
+    assert ("Read-only view." in strip["view"]) is lane
     assert strip["errors"] == []

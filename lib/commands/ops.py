@@ -1,4 +1,4 @@
-"""orch eval-report, log-message, linear-webhook, usage, accounts, maint-weekly and wait-brief handlers."""
+"""orch eval-report, eval-corpus, log-message, linear-webhook, usage, accounts, maint-weekly and wait-brief handlers."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from lib import (
     usage_refresh,
     wait_brief,
 )
+from lib import eval_corpus
 from lib.eval_report import (
     EvalError,
     append_message,
@@ -99,6 +100,47 @@ def _eval_report(argv: list[str]) -> int:
         print(warning, file=sys.stderr)
     print((render_json if args.json else render)(built.report), end="")
     return 0
+
+
+def _eval_corpus(argv: list[str]) -> int:
+    if argv[:1] == ["export"]:
+        parser = _Parser(prog="orch eval-corpus export", add_help=True)
+        parser.add_argument("--db", type=Path, required=True)
+        parser.add_argument("--since")
+        parser.add_argument("--until")
+        parser.add_argument("--out", type=Path, required=True)
+        parser.add_argument("--repo", type=Path)
+        args = parser.parse_args(argv[1:])
+        try:
+            eval_corpus.export(args.db, args.out, args.since, args.until, args.repo)
+        except (EvalError, eval_corpus.EvalCorpusError, OSError, sqlite3.DatabaseError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
+    if argv[:1] != ["score"]:
+        _Parser(prog="orch eval-corpus").error("expected subcommand: score or export")
+    parser = _Parser(prog="orch eval-corpus score", add_help=True)
+    parser.add_argument("--corpus", type=Path, required=True)
+    parser.add_argument("--predictions", type=Path, required=True)
+    parser.add_argument("--min-recall", type=float)
+    parser.add_argument("--max-fp-rate", type=float)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv[1:])
+    try:
+        corpus = eval_corpus.read_jsonl(args.corpus, "corpus")
+        predictions = eval_corpus.read_jsonl(args.predictions, "predictions")
+    except eval_corpus.EvalCorpusError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    result = eval_corpus.score(corpus, predictions)
+    failures = eval_corpus.check(result, args.min_recall, args.max_fp_rate)
+    if args.json:
+        print(eval_corpus.render_score_json(result, args.min_recall, args.max_fp_rate, not failures), end="")
+    else:
+        print(eval_corpus.render_score(result), end="")
+    for failure in failures:
+        print(failure, file=sys.stderr)
+    return 2 if failures else 0
 
 
 def _log_message(argv: list[str]) -> int:

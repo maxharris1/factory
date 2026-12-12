@@ -300,11 +300,11 @@ def parse_gate_lines(body: str, repo: str) -> GateLines:
             if ":" in separator:
                 touches.update(_paths(rest))
         else:
-            (conflicts if kind == "conflicts with" else blocked).update(_refs(rest, repo))
+            (conflicts if kind == "conflicts with" else blocked).update(github_refs(rest, repo))
     return GateLines(frozenset(blocked), frozenset(touches), frozenset(conflicts))
 
 
-def _refs(text: str, repo: str) -> set[Ref]:
+def github_refs(text: str, repo: str) -> set[Ref]:
     found: set[Ref] = set()
     for match in _REF.finditer(text):
         if match.group("url_repo"):

@@ -42,6 +42,12 @@ PSTACK_FIX_ROUND = (
     "merge-conflict resolution, or a minor fix gets a single verifier at the new head"
 )
 LIGHT_MAX_LINES = 150
+_BREAK_GLASS_AUDIT = (
+    "Break glass for an incident or a red base branch. Keep CI green. "
+    "Block on code findings only if the PR fails to fix the incident, introduces a security "
+    "vulnerability or risks data loss. Tag non-critical debt `[follow-up]` for post-incident cleanup. "
+    "`hold.paths`, `approve_rule`, secret scanning and required checks still apply."
+)
 
 
 @dataclass(frozen=True)
@@ -60,7 +66,7 @@ REVIEW_MODES: dict[str, ReviewMode] = {
     "light": ReviewMode(
         "light",
         "Do not run `headless-review`, interrogate or blast-radius, and spawn no helpers: the dispatcher "
-        "picked `light` for a small low-risk PR. In the verdict, say which checks did not run.",
+        "picked `light` for {purpose}. In the verdict, say which checks did not run.",
         "Read the whole diff",
     ),
     "fix-check": ReviewMode(
@@ -116,7 +122,7 @@ def filing_active(facts: dict) -> bool:
 
 def _tags(facts: dict) -> str:
     tags = ["`[blocking]`"]
-    if filing_active(facts):
+    if filing_active(facts) or (facts.get("break_glass") and not facts.get("qa_evidence_check")):
         tags.append("`[follow-up]`")
     tags.append("`[minor]`")
     return ", ".join(tags[:-1]) + " or " + tags[-1]
@@ -240,6 +246,8 @@ def review_mode(facts: dict) -> tuple[str, str]:
             f'`autopilot-full.md` step 4 says: "{PSTACK_FIX_ROUND}".'
         )
     if round_number == 1:
+        if facts.get("break_glass"):
+            return "light", "Round 1 of a break-glass PR gets one focused pass under factory.md `review.break_glass`."
         if facts.get("rebase") or facts.get("rebased"):
             return "full", "The branch was force-pushed without a stack retarget, so review the whole PR."
         changed = facts.get("changed_lines")
@@ -276,9 +284,12 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
     tip = facts["head"] or "<pr-head>"
     variant = followups_active(facts["followup_from"], facts["round_number"])
     user_impact = facts["block_on"] == "user-impact"
+    break_glass = facts.get("break_glass")
     mode, reason = review_mode(facts)
     mode_spec = REVIEW_MODES[mode]
     gate = mode_spec.gate
+    if mode == "light":
+        gate = gate.format(purpose="an incident repair" if break_glass else "a small low-risk PR")
     read = mode_spec.read_prompt
     delta_unchanged, update_unchanged = _UNCHANGED_CODE[filing_active(facts)]
     steps = [
@@ -327,7 +338,8 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
             ]
         ),
         "Mark a finding `[blocking]` only when you have run it and seen it fail, and give the repro.",
-        *([_bar_step(variant)] if user_impact else []),
+        *([_BREAK_GLASS_AUDIT] if break_glass else []),
+        *([_bar_step(variant)] if user_impact and not break_glass else []),
         "Give each finding an id `f-<n>` and name the rule it breaks. Reuse an earlier round's id for the same "
         "finding and number new ones after the highest earlier id. The same problem means the same broken rule, "
         "not the same line."
@@ -350,7 +362,7 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
                 f"block on it). {FOLLOWUP_SCOPE} A real new failure still blocks at any round. "
                 "Each finding names the rule it breaks."
             ]
-            if variant and not user_impact
+            if variant and not user_impact and not break_glass
             else []
         ),
         *([_size_flag_step(facts)] if facts["size_flag"] else []),

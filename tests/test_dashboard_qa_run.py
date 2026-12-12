@@ -175,7 +175,8 @@ def test_run_detail_reads_stop_on_sign_out_and_resume_once_on_sign_in(tmp_path: 
 
 @needs_node
 def test_each_replay_link_selects_its_lane_base_checks_included(tmp_path: Path) -> None:
-    streamed = {**GRADED, "lanes": [{**lane, "has_stream": True} for lane in GRADED["lanes"]]}
+    lanes = [{**lane, "has_stream": True, "lane": [str(lane["lane_no"]) * 16, "b" * 16]} for lane in GRADED["lanes"]]
+    streamed = {**GRADED, "lanes": lanes}
     hashes = ["#t=" + HASH[3:] + f"&qa={RUN_ID}&lane={n}" for n in (1, 2)]
     opened, *followed = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
                                             f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": streamed}},
@@ -183,7 +184,16 @@ def test_each_replay_link_selects_its_lane_base_checks_included(tmp_path: Path) 
     assert [h for h in hashes if h in opened["pages"]] == hashes, opened["pages"]
     for n, (hash_, strip) in enumerate(zip(hashes, followed), 1):
         assert strip["hash"] == hash_
-        assert f"lane {n} of 2" in strip["view"] and "2 of 4 verified" not in strip["view"], strip["view"]
+        assert f"lane {n}" in strip["view"] and "Plan" in strip["view"] and "2 of 4 verified" not in strip["view"]
+
+
+@needs_node
+def test_a_checkpoints_lane_offers_its_cloud_session_instead_of_a_replay(tmp_path: Path) -> None:
+    cloud = {**GRADED["lanes"][0], "has_stream": True, "feed": "checkpoints",
+             "agent_url": "https://cursor.com/agents?id=bc-0"}
+    (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
+                                   f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": {**GRADED, "lanes": [cloud]}}})
+    assert cloud["agent_url"] in strip["pages"] and not [p for p in strip["pages"] if "&lane=" in p]
 
 
 @needs_node
