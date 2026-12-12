@@ -658,6 +658,10 @@ MEASURES = {
         "last_28_days": {"runner_waits": 57, "runner_wait_p50_seconds": 130, "runner_wait_p90_seconds": 905,
                          "red_runs": 5},
     },
+    "shipped_hold": {
+        "last_7_days": {"tickets": 6, "held_share": 0.8333, "regressions": 1, "reverts": 0, "main_breaks": 1},
+        "last_28_days": {"tickets": 23, "held_share": 0.913, "regressions": 2, "reverts": 1, "main_breaks": 0},
+    },
 }
 
 
@@ -1208,19 +1212,26 @@ LEAVES = [
     for field, label in (("runner_wait_p50_seconds", "runner wait median"),
                          ("runner_wait_p90_seconds", "runner wait 90th"),
                          ("runner_waits", "runner waits"), ("red_runs", "red runs"))
+] + [
+    ("shipped_hold", span, field, label)
+    for span in SPANS.values()
+    for field, label in (("held_share", "held cleanly"), ("tickets", "shipped timed"),
+                         ("regressions", "regressions"), ("reverts", "reverts"), ("main_breaks", "main breaks"))
 ]
 KNOWN = {
     "week": {"median wait": "3h 20m", "90th percentile": "8h 20m", "tickets timed": "6",
              "waiting on you now": "3", "oldest waiting": "2d 7h",
              "median working share": "42%", "shipped tickets timed": "8",
-             "runner wait median": "1m 35s", "runner wait 90th": "10m 10s", "runner waits": "17", "red runs": "2"},
+             "runner wait median": "1m 35s", "runner wait 90th": "10m 10s", "runner waits": "17", "red runs": "2",
+             "held cleanly": "83%", "shipped timed": "6", "regressions": "1", "reverts": "0", "main breaks": "1"},
     "four_weeks": {"median wait": "1h 15m", "90th percentile": "1d 3h", "tickets timed": "9",
                    "waiting on you now": "3", "oldest waiting": "2d 7h",
                    "median working share": "27%", "shipped tickets timed": "31",
                    "runner wait median": "2m 10s", "runner wait 90th": "15m 05s", "runner waits": "57",
-                   "red runs": "5"},
+                   "red runs": "5", "held cleanly": "91%", "shipped timed": "23", "regressions": "2",
+                   "reverts": "1", "main breaks": "0"},
 }
-NOT_MEASURED = ["Is the capacity used?", "Did shipped work hold?"]
+NOT_MEASURED = ["Is the capacity used?"]
 
 
 def _measured(seeded: dict, measures: dict | None) -> dict:
@@ -1243,7 +1254,7 @@ def test_measures_draw_the_snapshot_values(seeded: dict) -> None:
                        _measures_html(report.render_main(snap)))
     assert [(q, bool(cap)) for q, _, cap in cards] == [
         ("How long do I hold things up?", False), ("How much of a ticket is waiting?", False),
-        ("Is the capacity used?", True), ("Does CI slow the line?", False), ("Did shipped work hold?", True)]
+        ("Is the capacity used?", True), ("Does CI slow the line?", False), ("Did shipped work hold?", False)]
 
 
 @pytest.mark.parametrize("block, span, field, label", LEAVES)
@@ -1265,21 +1276,24 @@ def test_ac5_known_zero_reads_zero_and_missing_reads_unknown(seeded: dict) -> No
     zero.update({label: "0s" for label in ("median wait", "90th percentile", "oldest waiting",
                                              "runner wait median", "runner wait 90th")})
     zero["median working share"] = "0%"
+    zero["held cleanly"] = "0%"
     for key in SPANS:
         assert _mfacts(report.render_main(_measured(seeded, zeros), _window(key))) == zero, key
 
     for key in KEYS:
         html = report.render_main(_measured(seeded, None), _window(key))
         assert _mfacts(html) == {label: "unknown" for label in KNOWN["week"]}, key
-        assert _measures_html(html).count('<span class="mc-rp-cap">not measured yet</span>') == 2
+        assert _measures_html(html).count('<span class="mc-rp-cap">not measured yet</span>') == 1
 
     partial = copy.deepcopy(MEASURES)
     del partial["ci"]
+    del partial["shipped_hold"]
     partial["flow"]["last_7_days"] = None
     partial["wait_on_approver"]["last_7_days"]["tickets"] = True
     facts = _mfacts(report.render_main(_measured(seeded, partial)))
     for label in ("runner wait median", "runner wait 90th", "runner waits", "red runs", "median working share",
-                  "shipped tickets timed", "tickets timed"):
+                  "shipped tickets timed", "tickets timed", "held cleanly", "shipped timed", "regressions",
+                  "reverts", "main breaks"):
         assert facts[label] == "unknown", label
 
     every = _mfacts(report.render_main(_measured(seeded, MEASURES), _window("all")))

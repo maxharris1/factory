@@ -441,7 +441,13 @@ MEASURES: tuple[tuple[str, str, tuple[FactSpec, ...] | None], ...] = (
         FactSpec("runner waits", "ci", None, "runner_waits", "count"),
         FactSpec("red runs", "ci", None, "red_runs", "count"),
     )),
-    ("Did shipped work hold?", "Fixes or reverts within 7 days of ship", None),
+    ("Did shipped work hold?", "Fixes or reverts within 7 days of ship", (
+        FactSpec("held cleanly", "shipped_hold", None, "held_share", "share"),
+        FactSpec("shipped timed", "shipped_hold", None, "tickets", "count"),
+        FactSpec("regressions", "shipped_hold", None, "regressions", "count"),
+        FactSpec("reverts", "shipped_hold", None, "reverts", "count"),
+        FactSpec("main breaks", "shipped_hold", None, "main_breaks", "count"),
+    )),
 )
 FORMATS: dict[str, Callable[[float], str]] = {
     "count": _num,
