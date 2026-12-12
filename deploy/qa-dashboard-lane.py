@@ -394,6 +394,10 @@ def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float, evidence
                 (REPO.lower(), ticket, TITLES[ticket], at["intake"], at["intake"], at["intake"], ticket),
             )
         merged = walked(TICKETS[1][4], now)["merged"]
+        connection.executemany(
+            "INSERT INTO deploy_events (repo, new_sha, deployed_at) VALUES (?, ?, ?)",
+            [(REPO, "a" * 40, merged - 60), (REPO, "b" * 40, merged + 40)],
+        )
         connection.execute(
             "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, bug, issue_created_at, "
             "first_seen_at, seen_at) VALUES (?, '7', 'github', 'fix: keep QA evidence links after #5', 'claude', "
