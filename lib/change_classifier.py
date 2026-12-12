@@ -16,6 +16,11 @@ must carry a scope check.
 repository and ticket. `compare` counts only classified tickets, so a hold with
 no `ready` classification is not counted. `ship_holds` keeps only each ticket's
 current hold, so a hold that was later cleared is not seen.
+
+`drain` writes only `change_classifications`, in one transaction. It fails a
+pending row with `attempts >= 1` as `interrupted` and a pending row whose
+`input_json` is not the shape `enqueue` writes as `bad-input`, then deletes
+`ready`, `rejected` and `failed` rows not updated in `RETENTION_SECONDS`.
 """
 
 from __future__ import annotations
@@ -38,9 +43,11 @@ from lib.wait_brief import (
     FAILURE_NAME,
     FENCED_JSON,
     POLL_SOURCE_FAILURE,
+    RETENTION_SECONDS,
     ResponseLike,
     Transport,
     drain_lock,
+    immediate,
 )
 
 if TYPE_CHECKING:
@@ -490,7 +497,28 @@ def prediction_records(connection: sqlite3.Connection) -> list[dict[str, str | b
 
 @dataclass(frozen=True)
 class DrainSummary:
+    failed: int = 0
+    interrupted: int = 0
+    deleted: int = 0
     busy: bool = False
+
+
+def _stored_input(input_json: str) -> tuple[list[dict[str, str]], bool] | None:
+    try:
+        raw = json.loads(input_json)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(raw, dict) or raw.keys() != {"messages", "scope_check"}:
+        return None
+    messages, scope_check = raw["messages"], raw["scope_check"]
+    if type(scope_check) is not bool or not isinstance(messages, list) or len(messages) != 2:
+        return None
+    for message in messages:
+        if not isinstance(message, dict) or message.keys() != {"role", "content"}:
+            return None
+        if not all(isinstance(value, str) for value in message.values()):
+            return None
+    return messages, scope_check
 
 
 def enabled(settings: ChangeClassifierSettings | None, environ: Mapping[str, str]) -> bool:
@@ -521,4 +549,30 @@ def drain(
             ).fetchone()
             if exists is None:
                 return DrainSummary()
-    return DrainSummary()
+            now = clock()
+            terminal = sorted(LEDGER_STATUSES - {"pending"})
+            with immediate(connection):
+                interrupted = connection.execute(
+                    f"UPDATE {CHANGE_CLASSIFICATIONS_TABLE} SET status = 'failed', detail = 'interrupted', "
+                    "updated_at = ? WHERE status = 'pending' AND attempts >= 1",
+                    (now,),
+                ).rowcount
+                deleted = connection.execute(
+                    f"DELETE FROM {CHANGE_CLASSIFICATIONS_TABLE} WHERE status IN ({', '.join('?' * len(terminal))}) "
+                    "AND updated_at < ?",
+                    (*terminal, now - RETENTION_SECONDS),
+                ).rowcount
+                pending = connection.execute(
+                    f"SELECT repo, ticket_id, head, input_json FROM {CHANGE_CLASSIFICATIONS_TABLE} "
+                    "WHERE status = 'pending' AND attempts = 0"
+                ).fetchall()
+                failed = 0
+                for repo, ticket_id, head, input_json in pending:
+                    if _stored_input(input_json) is None:
+                        failed += connection.execute(
+                            f"UPDATE {CHANGE_CLASSIFICATIONS_TABLE} SET status = 'failed', detail = 'bad-input', "
+                            "updated_at = ? WHERE repo = ? AND ticket_id = ? AND head = ? "
+                            "AND status = 'pending' AND attempts = 0",
+                            (now, repo, ticket_id, head),
+                        ).rowcount
+    return DrainSummary(failed=failed, interrupted=interrupted, deleted=deleted)

@@ -347,10 +347,10 @@ def test_drain_without_table_creates_nothing(tmp_path: Path) -> None:
     assert send.calls == []
 
 
-def test_drain_leaves_pending_rows(db: sqlite3.Connection, tmp_path: Path) -> None:
-    for head in ("abc", "def", "claimed"):
-        assert change_classifier.enqueue(db, replace(_CHANGE, head=head), (), NOW)
-    db.execute("UPDATE change_classifications SET attempts = 1 WHERE head = 'claimed'")
+def test_drain_leaves_enqueued_rows(db: sqlite3.Connection, tmp_path: Path) -> None:
+    followup = replace(_CHANGE, head="def", prior_ok_comment="/ok ship it", followup_diff="+more")
+    for change in (_CHANGE, followup):
+        assert change_classifier.enqueue(db, change, (), NOW)
     db.commit()
     before = _rows(db)
     dump = list(db.iterdump())
@@ -359,4 +359,153 @@ def test_drain_leaves_pending_rows(db: sqlite3.Connection, tmp_path: Path) -> No
     assert _drain(tmp_path / "orch.db", send) == change_classifier.DrainSummary()
     assert _rows(db) == before
     assert list(db.iterdump()) == dump
+    assert send.calls == []
+
+
+def _settled(db: sqlite3.Connection) -> list[tuple[str, str, str, int, float]]:
+    return [
+        (row["head"], row["status"], row["detail"], row["attempts"], row["updated_at"])
+        for row in _rows(db)
+    ]
+
+
+def test_drain_fails_interrupted_claims(db: sqlite3.Connection, tmp_path: Path) -> None:
+    for head, attempts in (("one", 1), ("two", 2)):
+        assert change_classifier.enqueue(db, replace(_CHANGE, head=head), (), 5)
+        db.execute("UPDATE change_classifications SET attempts = ? WHERE head = ?", (attempts, head))
+    db.commit()
+    send = scripted()
+
+    assert _drain(tmp_path / "orch.db", send) == change_classifier.DrainSummary(interrupted=2)
+    assert _settled(db) == [("one", "failed", "interrupted", 1, NOW), ("two", "failed", "interrupted", 2, NOW)]
+    assert send.calls == []
+
+
+_MESSAGES = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+
+
+@pytest.mark.parametrize(
+    "input_json",
+    [
+        pytest.param("not json", id="not-json"),
+        pytest.param("[]", id="list"),
+        pytest.param("{}", id="empty"),
+        pytest.param(json.dumps({"scope_check": False}), id="no-messages"),
+        pytest.param(json.dumps({"messages": _MESSAGES}), id="no-scope-check"),
+        pytest.param(json.dumps({"messages": _MESSAGES, "scope_check": False, "x": 1}), id="extra-key"),
+        pytest.param(json.dumps({"messages": _MESSAGES, "scope_check": 1}), id="scope-int"),
+        pytest.param(json.dumps({"messages": _MESSAGES, "scope_check": "true"}), id="scope-str"),
+        pytest.param(json.dumps({"messages": _MESSAGES[0], "scope_check": False}), id="messages-dict"),
+        pytest.param(json.dumps({"messages": _MESSAGES[:1], "scope_check": False}), id="one-message"),
+        pytest.param(json.dumps({"messages": [*_MESSAGES, _MESSAGES[1]], "scope_check": False}), id="three"),
+        pytest.param(
+            json.dumps({"messages": [{"role": "system"}, _MESSAGES[1]], "scope_check": False}), id="no-content"
+        ),
+        pytest.param(
+            json.dumps({"messages": [{**_MESSAGES[0], "name": "x"}, _MESSAGES[1]], "scope_check": False}),
+            id="message-extra-key",
+        ),
+        pytest.param(
+            json.dumps({"messages": [{"role": "system", "content": None}, _MESSAGES[1]], "scope_check": False}),
+            id="content-null",
+        ),
+        pytest.param(
+            json.dumps({"messages": [{"role": 1, "content": "s"}, _MESSAGES[1]], "scope_check": False}),
+            id="role-int",
+        ),
+    ],
+)
+def test_drain_fails_bad_input_without_call(db: sqlite3.Connection, tmp_path: Path, input_json: str) -> None:
+    db.execute(
+        "INSERT INTO change_classifications "
+        "(repo, ticket_id, head, status, input_json, policy_sources_json, created_at, updated_at) "
+        "VALUES ('Org/repo', '7', 'bad', 'pending', ?, '[]', 5, 5)",
+        (input_json,),
+    )
+    db.commit()
+    send = scripted()
+
+    assert _drain(tmp_path / "orch.db", send) == change_classifier.DrainSummary(failed=1)
+    assert _settled(db) == [("bad", "failed", "bad-input", 0, NOW)]
+    assert send.calls == []
+
+
+def test_drain_prunes_terminal_rows_after_30_days(db: sqlite3.Connection, tmp_path: Path) -> None:
+    boundary = NOW - wait_brief.RETENTION_SECONDS
+    for status in ("ready", "rejected", "failed"):
+        _classified(db, "org/repo", "1", f"{status}-old", status=status, at=boundary - 1)
+        _classified(db, "org/repo", "1", f"{status}-kept", status=status, at=boundary)
+    old = NOW - 90 * 86400
+    assert change_classifier.enqueue(db, replace(_CHANGE, repo="org/repo", ticket_id="1", head="queued"), (), old)
+    assert change_classifier.enqueue(db, replace(_CHANGE, repo="org/repo", ticket_id="1", head="claimed"), (), old)
+    db.execute("UPDATE change_classifications SET attempts = 1 WHERE head = 'claimed'")
+    db.commit()
+    path = tmp_path / "orch.db"
+    send = scripted()
+
+    assert _drain(path, send) == change_classifier.DrainSummary(interrupted=1, deleted=3)
+    assert _settled(db) == [
+        ("claimed", "failed", "interrupted", 1, NOW),
+        ("failed-kept", "failed", None, 0, boundary),
+        ("queued", "pending", None, 0, old),
+        ("ready-kept", "ready", None, 0, boundary),
+        ("rejected-kept", "rejected", None, 0, boundary),
+    ]
+    after = _rows(db)
+    assert _drain(path, send) == change_classifier.DrainSummary()
+    assert _rows(db) == after
+    assert send.calls == []
+
+
+def _seed_mixed(db: sqlite3.Connection) -> None:
+    assert change_classifier.enqueue(db, _CHANGE, (), NOW)
+    assert change_classifier.enqueue(db, replace(_CHANGE, head="claimed"), (), 5)
+    db.execute("UPDATE change_classifications SET attempts = 1 WHERE head = 'claimed'")
+    db.execute(
+        "INSERT INTO change_classifications "
+        "(repo, ticket_id, head, status, input_json, policy_sources_json, created_at, updated_at) "
+        "VALUES ('Org/repo', '4652', 'bad', 'pending', '{}', '[]', 5, 5)"
+    )
+    _classified(db, "org/repo", "1", "expired", status="ready", at=1)
+
+
+def test_repeat_drain_changes_nothing(db: sqlite3.Connection, tmp_path: Path) -> None:
+    _seed_mixed(db)
+    db.commit()
+    path = tmp_path / "orch.db"
+    send = scripted()
+
+    assert _drain(path, send) == change_classifier.DrainSummary(failed=1, interrupted=1, deleted=1)
+    rows = _rows(db)
+    dump = list(db.iterdump())
+    assert _drain(path, send) == change_classifier.DrainSummary()
+    assert _rows(db) == rows
+    assert list(db.iterdump()) == dump
+    assert send.calls == []
+
+
+def test_drain_writes_only_change_classifications(db: sqlite3.Connection, tmp_path: Path) -> None:
+    _seed_mixed(db)
+    db.execute(
+        "INSERT INTO ticket_state (repo, ticket_id, workflow_state, gate_count, stuck) "
+        "VALUES ('Org/repo', '4652', 'building', 0, 0)"
+    )
+    _hold(db, "Org/repo", "4652", "paths")
+    wait_brief.ensure_table(db)
+    db.execute(
+        "INSERT INTO wait_briefs (repo, ticket_id, wait_key, status, input_json, attempts, created_at, updated_at) "
+        "VALUES ('Org/repo', '4652', '1', 'pending', '{}', 1, 5, 5)"
+    )
+    db.commit()
+    others = [line for line in db.iterdump() if "change_classifications" not in line]
+    tickets = db.execute("SELECT * FROM ticket_state").fetchall()
+    holds = db.execute("SELECT * FROM ship_holds").fetchall()
+    send = scripted()
+
+    summary = _drain(tmp_path / "orch.db", send)
+
+    assert summary == change_classifier.DrainSummary(failed=1, interrupted=1, deleted=1)
+    assert [line for line in db.iterdump() if "change_classifications" not in line] == others
+    assert db.execute("SELECT * FROM ticket_state").fetchall() == tickets
+    assert db.execute("SELECT * FROM ship_holds").fetchall() == holds
     assert send.calls == []
