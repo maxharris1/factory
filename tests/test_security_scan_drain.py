@@ -2,6 +2,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from dataclasses import asdict
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 from lib import eval_corpus, security_scan
 from lib.dispatch.schema import StateSchema
 from lib.orch_yml import SecurityScanSettings
+from lib.poll_source import HTTPResult
 from lib.queue import SQLiteJobQueue
 from lib.wait_brief import DRAIN_LOCK_SUFFIX, RETENTION_SECONDS
 
@@ -121,12 +123,30 @@ NOW = 1_000_000_000.0
 DAY = 86400
 
 
-def fake_transport():
+STORED = json.dumps({"repo": "Org/repo", "pr_title": "Auth", "changed_files": ["auth.py"], "diff_text": "+login()"})
+
+
+def _envelope(content: object) -> str:
+    return json.dumps({"choices": [{"message": {"content": content}}]})
+
+
+CLEAN = HTTPResult(200, _envelope('{"status": "clean", "findings": []}'))
+FINDING = {"severity": "high", "category": "authz", "file": "auth.py", "summary": "s", "evidence": "e"}
+FINDINGS_PAYLOAD = json.dumps({"status": "findings", "findings": [FINDING]})
+
+
+def scripted(*replies):
     calls = []
+    queue = list(replies)
 
     def send(url, headers, data, timeout):
         calls.append((url, headers, data, timeout))
-        raise AssertionError("the drain called the transport")
+        if not queue:
+            raise AssertionError("the drain called the transport")
+        reply = queue.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
 
     send.calls = calls
     return send
@@ -141,14 +161,15 @@ def _insert(
     head: str,
     *,
     surfaces_json: str = "[]",
+    input_json: str = STORED,
     status: str = "pending",
     attempts: int = 0,
     updated_at: float = NOW - 10,
 ) -> None:
     db.execute(
         "INSERT INTO security_scans (repo, ticket_id, head, status, input_json, surfaces_json, attempts, "
-        "created_at, updated_at) VALUES ('Org/repo', '7', ?, ?, '{}', ?, ?, ?, ?)",
-        (head, status, surfaces_json, attempts, updated_at, updated_at),
+        "created_at, updated_at) VALUES ('Org/repo', '7', ?, ?, ?, ?, ?, ?, ?)",
+        (head, status, input_json, surfaces_json, attempts, updated_at, updated_at),
     )
     db.commit()
 
@@ -220,7 +241,7 @@ def test_disabled_drain_opens_nothing(tmp_path: Path, config, environ) -> None:
     if config == "off":
         config = _off_config(tmp_path)
     missing = tmp_path / "absent"
-    send = fake_transport()
+    send = scripted()
 
     summary = security_scan.drain(missing / "orch.db", config, environ, transport=send, clock=lambda: NOW)
 
@@ -230,7 +251,7 @@ def test_disabled_drain_opens_nothing(tmp_path: Path, config, environ) -> None:
 
 
 def test_drain_never_creates_db(tmp_path: Path) -> None:
-    send = fake_transport()
+    send = scripted()
     with pytest.raises(sqlite3.OperationalError):
         _drain(tmp_path / "orch.db", send)
     assert not (tmp_path / "orch.db").exists()
@@ -240,7 +261,7 @@ def test_drain_never_creates_db(tmp_path: Path) -> None:
 def test_drain_without_table_creates_nothing(tmp_path: Path) -> None:
     path = tmp_path / "orch.db"
     sqlite3.connect(path).close()
-    send = fake_transport()
+    send = scripted()
     assert _drain(path, send) == security_scan.DrainSummary()
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("SELECT * FROM sqlite_master").fetchall() == []
@@ -259,37 +280,40 @@ def test_drain_writes_only_security_scans(db: sqlite3.Connection, tmp_path: Path
         return [line for line in db.iterdump() if "security_scans" not in line]
 
     before = others()
-    send = fake_transport()
+    send = scripted(CLEAN)
     summary = _drain(tmp_path / "orch.db", send)
-    assert summary == security_scan.DrainSummary(skipped=1, failed=1, interrupted=1, deleted=1)
+    assert summary == security_scan.DrainSummary(clean=1, skipped=1, failed=1, interrupted=1, deleted=1)
     assert others() == before
-    assert send.calls == []
+    assert len(send.calls) == 1
 
 
 def test_drain_busy_while_lock_held(db: sqlite3.Connection, tmp_path: Path) -> None:
     path = tmp_path / "orch.db"
     _seed_mixed(db)
     before = _rows(db)
-    send = fake_transport()
+    send = scripted(CLEAN)
     holder = _holder(Path(f"{path.resolve()}.security-scan.lock"))
     try:
         assert _drain(path, send) == security_scan.DrainSummary(busy=True)
         assert _rows(db) == before
+        assert send.calls == []
     finally:
         _release(holder)
 
     other = _holder(Path(f"{path.resolve()}{DRAIN_LOCK_SUFFIX}"))
     try:
-        assert _drain(path, send) == security_scan.DrainSummary(skipped=1, failed=1, interrupted=1, deleted=1)
+        assert _drain(path, send) == security_scan.DrainSummary(
+            clean=1, skipped=1, failed=1, interrupted=1, deleted=1
+        )
     finally:
         _release(other)
-    assert send.calls == []
+    assert len(send.calls) == 1
 
 
 def test_drain_skips_rows_without_surfaces(db: sqlite3.Connection, tmp_path: Path) -> None:
     security_scan.enqueue(db, "Org/repo", "7", "docs", "Docs", ["docs/auth.md"], "", NOW - 10)
     db.commit()
-    send = fake_transport()
+    send = scripted()
     assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(skipped=1)
     row = _row(db, "docs")
     assert (row["status"], row["attempts"], row["detail"], row["updated_at"]) == ("skipped", 0, None, NOW)
@@ -299,38 +323,28 @@ def test_drain_skips_rows_without_surfaces(db: sqlite3.Connection, tmp_path: Pat
 @pytest.mark.parametrize("surfaces_json", ["not json", "{}", '"auth"', '["nope"]'])
 def test_drain_fails_unparsable_surfaces(db: sqlite3.Connection, tmp_path: Path, surfaces_json: str) -> None:
     _insert(db, "bad", surfaces_json=surfaces_json)
-    send = fake_transport()
+    send = scripted()
     assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(failed=1)
     row = _row(db, "bad")
     assert (row["status"], row["detail"], row["attempts"], row["updated_at"]) == ("failed", "bad-input", 0, NOW)
     assert send.calls == []
 
 
-def test_drain_leaves_sensitive_rows_pending(db: sqlite3.Connection, tmp_path: Path) -> None:
-    security_scan.enqueue(db, "Org/repo", "7", "auth", "Auth", ["auth.py"], "+login()", NOW - 10)
-    db.commit()
-    before = _rows(db)
-    send = fake_transport()
-    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary()
-    assert _rows(db) == before
-    assert send.calls == []
-
-
 def test_repeat_drain_changes_nothing(db: sqlite3.Connection, tmp_path: Path) -> None:
     path = tmp_path / "orch.db"
     _seed_mixed(db)
-    send = fake_transport()
+    send = scripted(CLEAN)
     _drain(path, send)
     settled = _rows(db)
     assert _drain(path, send, now=NOW + 29 * DAY) == security_scan.DrainSummary()
     assert _rows(db) == settled
-    assert send.calls == []
+    assert len(send.calls) == 1
 
 
 def test_drain_fails_interrupted_claims(db: sqlite3.Connection, tmp_path: Path) -> None:
     _insert(db, "one", surfaces_json='["auth"]', attempts=1)
     _insert(db, "two", surfaces_json='["auth"]', attempts=2)
-    send = fake_transport()
+    send = scripted()
     assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(interrupted=2)
     for head in ("one", "two"):
         row = _row(db, head)
@@ -344,8 +358,108 @@ def test_drain_prunes_terminal_rows_after_30_days(db: sqlite3.Connection, tmp_pa
         _insert(db, f"expired-{status}", status=status, updated_at=NOW - RETENTION_SECONDS - 1)
         _insert(db, f"kept-{status}", status=status, updated_at=NOW - RETENTION_SECONDS)
     _insert(db, "pending", surfaces_json='["auth"]', updated_at=NOW - 90 * DAY)
-    send = fake_transport()
-    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(deleted=5)
+    send = scripted(CLEAN)
+    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(clean=1, deleted=5)
     heads = [row[2] for row in _rows(db)]
     assert heads == sorted(["pending", *(f"kept-{status}" for status in terminal)])
+    assert len(send.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("reply", "status", "detail", "field"),
+    [
+        pytest.param(CLEAN, "clean", None, "clean", id="clean"),
+        pytest.param(HTTPResult(200, _envelope(FINDINGS_PAYLOAD)), "findings", None, "findings", id="findings"),
+        pytest.param(HTTPResult(200, _envelope("garbage")), "rejected", "not-json", "rejected", id="rejected"),
+        pytest.param(HTTPResult(500, "oops"), "failed", "http-500", "failed", id="http-500"),
+        pytest.param(TimeoutError(), "failed", "timeout", "failed", id="timeout"),
+    ],
+)
+def test_drain_records_each_outcome(
+    db: sqlite3.Connection, tmp_path: Path, reply, status: str, detail: str | None, field: str
+) -> None:
+    _insert(db, "auth", surfaces_json='["auth"]')
+    send = scripted(reply)
+    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(**{field: 1})
+    row = _row(db, "auth")
+    assert (row["status"], row["detail"], row["attempts"], row["updated_at"]) == (status, detail, 1, NOW)
+    if status == "findings":
+        parsed = security_scan.parse_findings(FINDINGS_PAYLOAD)
+        assert json.loads(row["findings_json"]) == [asdict(f) for f in parsed.findings]
+    else:
+        assert row["findings_json"] is None
+    assert len(send.calls) == 1
+
+
+def test_drain_claims_before_scanning(db: sqlite3.Connection, tmp_path: Path) -> None:
+    path = tmp_path / "orch.db"
+    _insert(db, "a", surfaces_json='["auth"]')
+    _insert(db, "b", surfaces_json='["auth"]')
+    seen = []
+    inner = scripted(CLEAN, CLEAN)
+
+    def send(url, headers, data, timeout):
+        with closing(sqlite3.connect(path)) as other:
+            seen.append(other.execute("SELECT head, status, attempts FROM security_scans ORDER BY head").fetchall())
+        return inner(url, headers, data, timeout)
+
+    assert _drain(path, send) == security_scan.DrainSummary(clean=2)
+    assert seen == [
+        [("a", "pending", 1), ("b", "pending", 0)],
+        [("a", "clean", 1), ("b", "pending", 1)],
+    ]
+    assert len(inner.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "input_json",
+    [
+        "not json",
+        "[]",
+        "{}",
+        json.dumps({"repo": "r", "pr_title": "t", "changed_files": []}),
+        json.dumps({"repo": "r", "pr_title": "t", "changed_files": [], "diff_text": "", "extra": 1}),
+        json.dumps({"repo": "r", "pr_title": "t", "changed_files": "a.py", "diff_text": ""}),
+    ],
+)
+def test_drain_fails_unparsable_input_without_call(db: sqlite3.Connection, tmp_path: Path, input_json: str) -> None:
+    _insert(db, "auth", surfaces_json='["auth"]', input_json=input_json)
+    send = scripted()
+    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(failed=1)
+    row = _row(db, "auth")
+    assert (row["status"], row["detail"], row["attempts"], row["updated_at"]) == ("failed", "bad-input", 0, NOW)
     assert send.calls == []
+
+
+def test_drain_sends_stored_input_unchanged(db: sqlite3.Connection, tmp_path: Path) -> None:
+    token = "ghp_apikey" + "a" * 36
+    diff = f'--- a/main.py\n+++ b/main.py\n+value = "{token}"\n' + "+abc\n" * 12_000
+    security_scan.enqueue(db, "Org/repo", 7, "abc", token, ["main.py"], diff, NOW - 10)
+    db.commit()
+    row = _row(db, "abc")
+    send = scripted(CLEAN)
+    assert _drain(tmp_path / "orch.db", send) == security_scan.DrainSummary(clean=1)
+    ((url, headers, data, timeout),) = send.calls
+    expected = security_scan.messages_from(json.loads(row["input_json"]), json.loads(row["surfaces_json"]))
+    messages = json.loads(data)["messages"]
+    assert messages == list(expected)
+    assert messages[1]["content"].count("[truncated ") == 1
+    assert b"ghp_" not in data
+    assert (url, headers["Authorization"], timeout) == (ENDPOINT, "Bearer k", 30.0)
+
+
+def test_crashed_scan_becomes_interrupted(db: sqlite3.Connection, tmp_path: Path) -> None:
+    class Crash(BaseException):
+        pass
+
+    path = tmp_path / "orch.db"
+    _insert(db, "auth", surfaces_json='["auth"]')
+    send = scripted(Crash())
+    with pytest.raises(Crash):
+        _drain(path, send)
+    with closing(sqlite3.connect(path)) as other:
+        assert other.execute("SELECT status, attempts FROM security_scans").fetchall() == [("pending", 1)]
+    assert _drain(path, send) == security_scan.DrainSummary(interrupted=1)
+    row = _row(db, "auth")
+    assert (row["status"], row["detail"], row["attempts"]) == ("failed", "interrupted", 1)
+    assert len(send.calls) == 1
