@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from lib.qa_cloud import checkpoint_key, checkpoint_keys
 from lib.qa_evidence import MANIFEST_CAP, record_evidence_dir, recycle
 from lib.qa_run_detail import read_qa_run_detail
 from tests.dashboard_test_support import dashboard_server
@@ -565,6 +566,7 @@ def test_a_lane_carries_telemetry_and_result_facts(tmp_path: Path) -> None:
         "has_stream": True,
         "has_browser": True,
         "feed": "checkpoints",
+        "checkpoint_keys": checkpoint_keys(_lane_id(1), ["qa-1", "qa-2"]),
         "elapsed_seconds": 42.5,
         "started_at": NOW - 600,
         "finished_at": NOW - 500,
@@ -643,6 +645,17 @@ def test_lane_feed_names_replay_checkpoints_or_none(tmp_path: Path) -> None:
 
     assert detail is not None
     assert [lane["feed"] for lane in detail["lanes"]] == ["replay", "checkpoints", None, None, "checkpoints", None]
+    assert [bool(lane["checkpoint_keys"]) for lane in detail["lanes"]] == [False, True, False, False, True, False]
+
+
+def test_checkpoint_keys_name_the_stream_ids_the_cloud_worker_gives_each_checkpoint() -> None:
+    keys = checkpoint_keys(_lane_id(1), ["qa-1", "qa-2"])
+    assert keys == {
+        checkpoint_key(_lane_id(1), "s-1", "frame"): "qa-1",
+        checkpoint_key(_lane_id(1), "s-1", "note"): "qa-1",
+        checkpoint_key(_lane_id(1), "s-2", "frame"): "qa-2",
+        checkpoint_key(_lane_id(1), "s-2", "note"): "qa-2",
+    }
 
 
 def test_lane_untrusted_strings_are_scrubbed_and_capped(tmp_path: Path) -> None:

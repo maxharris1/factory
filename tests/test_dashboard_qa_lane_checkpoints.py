@@ -8,6 +8,7 @@ from tests.dashboard_test_support import needs_node
 from tests.test_dashboard_qa_lane import FRAMES, LANE, REPLAY, RUN, STREAM, _frame, _lane
 from tests.test_dashboard_ticket_view import LOOK
 from tests.test_qa_cloud import lane_id, replay_root, stream_records
+from lib.qa_cloud import checkpoint_keys
 from tests.test_qa_cloud_checkpoints import checkpoint_lab, live_key, note, png
 
 SESSION = "https://cursor.com/agents?id=bc-1"
@@ -206,3 +207,36 @@ def test_each_checkpoint_shows_its_own_screenshot_whatever_the_upload_order(
             assert (frames / shown[-1].removeprefix(FRAMES)).read_bytes() == SHOTS[sid]
         else:
             assert "No screenshot for this checkpoint" in strip["view"]
+
+
+@needs_node
+def test_checkpoints_streamed_before_records_named_their_scenario_keep_their_screenshots_and_notes(
+    tmp_path: Path, replay_root: Path,
+) -> None:
+    lab = checkpoint_lab(tmp_path / "lab", replay_root, activity=False, ids=4)
+    _upload(lab, "qa-1.json", "qa-1.png", "qa-2.json", "qa-2.png")
+    lab.tick()
+    old = [{key: value for key, value in record.items() if key != "scenario"}
+           for record in stream_records(replay_root, lab)]
+    lab.storage.objects[live_key("qa-3.png")] = png(4, 4)
+    lab.storage.objects[live_key("qa-3.json")] = note("qa-3", "qa-3 note")
+    lab.tick()
+    new = stream_records(replay_root, lab)[len(old):]
+    assert not [record for record in old if "scenario" in record]
+    lane = {**CLOUD, "checkpoint_keys": checkpoint_keys(lane_id(lab), CLOUD["scenarios"])}
+    actions = [["message", record] for record in old] + [LOOK, ["click", {"attr": {"aria-selected": "false"}}], LOOK]
+    actions += [["message", record] for record in new] + [LOOK]
+    (tmp_path / "view").mkdir()
+    two, first, three = _lane(tmp_path / "view", actions, detail={**RUNNING, "lanes": [lane]})
+
+    frames = replay_root / "qa" / lane_id(lab) / "browser" / "frames"
+    shots = {**SHOTS, "qa-3": png(4, 4)}
+    for strip, sid in ((two, "qa-2"), (first, "qa-1"), (three, "qa-1")):
+        assert strip["selected"] == sid and f"{sid} · after it ran" in strip["view"]
+        shown = [url for url in strip["asks"] if url.startswith(FRAMES)]
+        assert (frames / shown[-1].removeprefix(FRAMES)).read_bytes() == shots[sid]
+    assert [(row[0], row[2].startswith(f"{row[0]} note"), "screenshot · " in row[2]) for row in three["rows"][:3]] == [
+        (sid, True, True) for sid in ("qa-1", "qa-2", "qa-3")
+    ]
+    assert [row[-1] for row in three["rows"]] == ["verified", "failed", "verified", "checking"]
+    assert "In its own words" not in three["view"]
