@@ -1624,6 +1624,31 @@ def test_session_drawer_journey_drives_both_run_view_gates_on_the_ticket_page() 
         parse_source_paths(doc))
 
 
+def test_session_drawer_journey_exercises_run_composer_and_its_gates() -> None:
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    for name in ("Run view signed out", "Run view final", "End turns LIVE into REPLAY"):
+        assert "`#run-composer` is empty" in _journey_step(drive, name), name
+    assert "&job=<replay>" in _journey_step(drive, "Run view final")
+    assert "%23<n>&job=<live>" in _journey_step(drive, "Run view plan")
+    assert not re.search(r"factory#\d+", _journey_step(drive, "Steer"))
+    composer = _journey_step(drive, "Run view composer")
+    for token in (".rv-input", "`Send`", "Write a message first", "no `POST /api/jobs/<live>/steer`",
+                  "`/ok`", "reserved-body", ".rv-response", "still holds `/ok`", ".rv-pin input",
+                  "disabled", "This ticket has no GitHub issue or PR", "`draft`", "4 s", "focus"):
+        assert token in composer, token
+    pin = _journey_step(drive, "Run view pin")
+    for token in ("/status.json", ".rv-pin input", '"pin_to_pr": true', '"github_status": 401', "GET /api/session"):
+        assert token in pin, token
+    outcomes = _journey_step(drive, "Run view outcomes")
+    for token in ("empty spool", "**Run view plan**", "Deliver steer", "Reject steer", "li.rv-steer",
+                  "`delivered`", "`rejected`"):
+        assert token in outcomes, token
+    assert "two `POST /api/jobs/<live>/steer -> 400`" in _journey_step(drive, "Proof")
+    for asset in ("js/run_steer.js", "css/run_steer.css"):
+        assert f"lib/dashboard_static/{asset}" in parse_source_paths(doc)
+
+
 def test_session_drawer_journey_checks_plan_progress_and_dropped_steps() -> None:
     doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
     drive = _section(doc, "Driving it with verify-factory")
