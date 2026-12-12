@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 
 import pytest
@@ -210,3 +211,28 @@ def test_five_polls_construct_one_event_source_and_duplicate_no_row(tmp_path: Pa
     assert run["sources"] == [[STREAM, 1]], "exactly one EventSource across five polls"
     assert seqs == ["1", "2", "6", "7"] and len(seqs) == len(set(seqs)), "replayed seqs 4-6 added no row"
     assert run["rows"][1] == FOLDED
+
+
+def _rerun(snapshot: dict, parts: list[str]) -> dict:
+    running = copy.deepcopy(snapshot["running"])
+    _running({"running": running})["job_parts"] = parts
+    return {"running": running}
+
+
+@needs_node
+def test_a_new_job_on_the_same_ticket_keeps_one_event_source_and_its_rows_across_polls(tmp_path: Path) -> None:
+    snapshot = _job_snapshot(tmp_path)
+    nxt = "c" * 16 + "d" * 16
+    actions = [RUN, ["poll", _rerun(snapshot, ["c" * 16, "d" * 16])], ["frame", SAY], *[["poll", {}]] * 5, RUN]
+    _, out = _threads(tmp_path, snapshot, SIGNED_IN, HASH, actions)
+    first, after = [step["run"] for step in out["steps"] if "run" in step]
+    assert first["sources"] == [[STREAM, 0]]
+    assert after["sources"] == [[STREAM, 2], [f"/api/jobs/{nxt}/stream", 1]], "one stream for the new job"
+    assert after["badge"] == "LIVE" and after["rows"] == [SAID], "polls keep the new job's rows"
+
+
+@needs_node
+def test_a_stream_that_closes_after_a_drop_hides_the_reconnect_notice(tmp_path: Path) -> None:
+    (closed,) = _runs(tmp_path, [["frame", SAY], ["error", 0], ["error", 2], ["poll", {}], RUN])
+    assert closed["drop"] is None, "a closed stream is not reconnecting"
+    assert closed["badge"] == "REPLAY" and closed["rows"] == [SAID] and closed["sources"] == [[STREAM, 2]]
