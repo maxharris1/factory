@@ -1090,16 +1090,21 @@ def _extract_prior_redacted(parsed: dict[str, Any]) -> tuple[str, dict[str, Any]
             return "live", {"kind": "plan", "plan": plan}
         return None
     if kind == "subagent":
-        subagents = parsed.get("subagents")
-        if isinstance(subagents, list) and any(
+        rows = {
+            column: value
+            for column in ("subagents", "updates")
+            if isinstance(value := parsed.get(column), list)
+        }
+        if any(
             isinstance(item, dict)
             and (
                 (isinstance(item.get("kind"), str) and HIDDEN in item["kind"])
                 or (isinstance(item.get("description"), str) and HIDDEN in item["description"])
             )
-            for item in subagents
+            for column in rows.values()
+            for item in column
         ):
-            return "live", {"kind": "subagent", "subagents": subagents}
+            return "live", {"kind": "subagent", **rows}
         return None
     if kind in ("tool_start", "tool_end", "error"):
         title = parsed.get("title")
@@ -3991,17 +3996,27 @@ class Summary:
         return learned
 
     def _align_prior_subagents(self, prior_subagents: Sequence[Any]) -> bool:
+        """Learn what a prior run hid in sub-agent rows: by stable id, else by rail position."""
         if self.live is None:
             return False
         learn = getattr(self.scrub, "learn_prior_redaction", None)
         if not callable(learn):
             return False
+        by_id = {agent["id"]: agent for agent in self.live.subagents.values()}
         kept = self.live._kept_subagents()
-        if len(kept) != len(prior_subagents):
+        if all(isinstance(prior, dict) and isinstance(prior.get("id"), int) for prior in prior_subagents):
+            pairs = [(by_id.get(prior["id"]), prior) for prior in prior_subagents]
+        elif len(kept) == len(prior_subagents):
+            pairs = list(zip(kept, prior_subagents))
+        else:
             return False
         learned = False
-        for raw_agent, prior_agent in zip(kept, prior_subagents):
-            if not isinstance(prior_agent, dict) or prior_agent.get("status") != raw_agent.get("status"):
+        for raw_agent, prior_agent in pairs:
+            if (
+                raw_agent is None
+                or not isinstance(prior_agent, dict)
+                or prior_agent.get("status") != raw_agent.get("status")
+            ):
                 continue
             prior_kind = prior_agent.get("kind")
             if isinstance(prior_kind, str) and HIDDEN in prior_kind and raw_agent.get("kind"):
@@ -4020,9 +4035,10 @@ class Summary:
                 if isinstance(prior_plan, list):
                     learned = self._align_prior_plan(prior_plan)
             elif replay_kind == "subagent":
-                prior_subagents = prior_rec.get("subagents")
-                if isinstance(prior_subagents, list):
-                    learned = self._align_prior_subagents(prior_subagents)
+                for column in ("subagents", "updates"):
+                    prior_subagents = prior_rec.get(column)
+                    if isinstance(prior_subagents, list):
+                        learned |= self._align_prior_subagents(prior_subagents)
             if learned:
                 self._rescrub_accumulated()
         self._prune_prior_replay(seq)
