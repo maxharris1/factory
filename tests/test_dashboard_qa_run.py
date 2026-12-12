@@ -187,6 +187,15 @@ def test_each_replay_link_selects_its_lane_base_checks_included(tmp_path: Path) 
 
 
 @needs_node
+def test_a_checkpoints_lane_offers_its_cloud_session_instead_of_a_replay(tmp_path: Path) -> None:
+    cloud = {**GRADED["lanes"][0], "has_stream": True, "feed": "checkpoints",
+             "agent_url": "https://cursor.com/agents?id=bc-0"}
+    (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
+                                   f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": {**GRADED, "lanes": [cloud]}}})
+    assert cloud["agent_url"] in strip["pages"] and not [p for p in strip["pages"] if "&lane=" in p]
+
+
+@needs_node
 def test_an_all_verified_run_says_so_and_counts_criteria_not_run_live(tmp_path: Path) -> None:
     passed = {**GRADED, "verdict": "PASS",
               "scenarios": [{**s, "result": "verified"} for s in GRADED["scenarios"]]}

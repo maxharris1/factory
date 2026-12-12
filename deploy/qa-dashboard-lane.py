@@ -257,6 +257,17 @@ DRAWER_FRAME = base64.b64decode(
     "g4eTk5ubm7q6srLZ2eD/////xABMAAEBAAAAAAAAAAAAAAAAAAAABwEBAQAAAAAAAAAAAAAAAAAAAgQQAQAAAAAAAAAAAAAA"
     "AAAAAAARAQAAAAAAAAAAAAAAAAAAAAD/wAARCAAKABADASIAAhEAAxEA/9oADAMBAAIRAxEAPwCQgKBf/9k="
 )
+
+
+def _grey_frame(level: int) -> bytes:
+    # DRAWER_FRAME's scan opens with the luma DC: Huffman code 10 (size 7), then 7 value bits that set its grey.
+    # JPEG writes a negative value v as v + 127, so level - 128 must lie in -127..-64 or 64..127.
+    value = level - 128
+    bits = value if value > 0 else value + 127
+    scan = DRAWER_FRAME.rindex(b"\x90\x80")
+    return DRAWER_FRAME[:scan] + bytes((0b10 << 6 | bits >> 1, (bits & 1) << 7)) + DRAWER_FRAME[scan + 2:]
+
+
 HELD_TICKET = "7"
 HELD_QA_RUN = "7777777777777777" * 2
 HELD_QA_JOB_COMMENT = "9000000077"
@@ -282,6 +293,7 @@ HELD_REPORT = {"scenarios": [
 HELD_BASE_REPORT = {"scenarios": [{"id": "s-2", "result": "verified"}]}
 HELD_MISSING = "qa-4/recycled.png"
 HELD_MISMATCH = {"path": "qa-4/pass-test-output.txt", "reason": "sha256"}
+HELD_LANE_FRAMES = {f"00000{n}": _grey_frame(level) for n, level in enumerate((34, 64, 192, 248), 1)}
 HELD_LANE_TRANSCRIPT = tuple(
     (offset, record) for offset, record in enumerate((
         {"kind": "assistant", "text": "Running the held ticket's QA scenarios."},
@@ -514,14 +526,16 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
     return jobs
 
 
-def _write_lane_stream(directory: Path, start_ts: float, records: tuple[tuple[float, dict], ...]) -> None:
+def _write_lane_stream(
+    directory: Path, start_ts: float, records: tuple[tuple[float, dict], ...], images: dict[str, bytes] | None = None
+) -> None:
     frames = directory / "browser" / "frames"
     frames.mkdir(parents=True, exist_ok=True)
     lines = []
     for seq, (offset, record) in enumerate(records, 1):
         if record["kind"] == "browser":
             frame_id = record["frame_id"]
-            (frames / f"{frame_id}.jpg").write_bytes(DRAWER_FRAME)
+            (frames / f"{frame_id}.jpg").write_bytes((images or {}).get(frame_id, DRAWER_FRAME))
         lines.append(json.dumps({"seq": seq, "ts": start_ts + offset, **record}))
     (directory / "stream.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -648,7 +662,7 @@ def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
             ],
         )
         directory = run / "replay" / HELD_LANES["head"]
-        _write_lane_stream(directory, started + 5, HELD_LANE_TRANSCRIPT)
+        _write_lane_stream(directory, started + 5, HELD_LANE_TRANSCRIPT, HELD_LANE_FRAMES)
         insert_telemetry(connection, HELD_LANES["head"], "local-docker", now, directory, finished_at=finished - 5,
                          has_browser=True)
     return HELD_QA_RUN

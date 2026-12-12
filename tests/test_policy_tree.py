@@ -162,3 +162,136 @@ def test_setext_heading_does_not_end_section(tmp_path, newline):
 def test_setext_heading_does_not_start_section():
     text = "Risk & Invariants\n---\nNot a policy.\n"
     assert load_policy_context(Path("/nonexistent"), factory_md_text=text) == PolicyContext()
+
+
+def _policy(root: Path, rel: str, text: str) -> None:
+    path = root / rel / "POLICY.md" if rel else root / "POLICY.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_policy_files_root_to_leaf_deduplicated_after_root_section(tmp_path):
+    (tmp_path / "factory.md").write_text("## Risk & Invariants\nroot rule\n", encoding="utf-8")
+    for rel in ("", "lib", "lib/b", "lib/a", "docs", "lib/a/deep"):
+        _policy(tmp_path, rel, f"{rel or 'top'} rule\n")
+    changed = ["lib/b/x.py", "lib/a/deep/y.py", "./lib/a/z.py", "docs/readme.md", "lib/b/x.py"]
+    ctx = load_policy_context(tmp_path, changed)
+    assert ctx.sources == (
+        "factory.md",
+        "POLICY.md",
+        "docs/POLICY.md",
+        "lib/POLICY.md",
+        "lib/a/POLICY.md",
+        "lib/b/POLICY.md",
+        "lib/a/deep/POLICY.md",
+    )
+    assert ctx.text == "\n\n".join(
+        ["root rule", "top rule", "docs rule", "lib rule", "lib/a rule", "lib/b rule", "lib/a/deep rule"]
+    )
+    assert ctx.truncated is False
+    assert load_policy_context(tmp_path, list(reversed(changed))) == ctx
+
+
+def test_sibling_and_descendant_policy_not_on_ancestry_is_ignored(tmp_path):
+    for rel in ("lib", "lib/sub", "other"):
+        _policy(tmp_path, rel, f"{rel} rule\n")
+    ctx = load_policy_context(tmp_path, ["lib/x.py"])
+    assert ctx == PolicyContext(text="lib rule", sources=("lib/POLICY.md",), truncated=False)
+
+
+def test_no_changed_files_reads_no_policy_files(tmp_path):
+    _policy(tmp_path, "", "top rule\n")
+    assert load_policy_context(tmp_path) == PolicyContext()
+
+
+def test_rejects_dotdot_absolute_and_empty_paths(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _policy(tmp_path, "", "outside rule\n")
+    _policy(tmp_path, "sib", "sibling rule\n")
+    _policy(repo, "lib", "lib rule\n")
+    changed = [
+        "../x.py",
+        "../sib/x.py",
+        "lib/../../sib/x.py",
+        f"{tmp_path}/sib/x.py",
+        "/x.py",
+        "",
+        "lib/\0x.py",
+        "lib/ok.py",
+    ]
+    ctx = load_policy_context(repo, changed)
+    assert ctx == PolicyContext(text="lib rule", sources=("lib/POLICY.md",), truncated=False)
+
+
+def test_symlinked_policy_file_outside_root_is_skipped(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("outside rule\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    (repo / "lib").mkdir(parents=True)
+    (repo / "lib" / "POLICY.md").symlink_to(outside / "secret.md")
+    (repo / "POLICY.md").symlink_to(outside / "secret.md")
+    assert load_policy_context(repo, ["lib/x.py"]) == PolicyContext()
+
+
+def test_symlinked_directory_is_not_traversed(tmp_path):
+    outside = tmp_path / "outside"
+    _policy(outside, "", "outside rule\n")
+    _policy(outside, "inner", "inner rule\n")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "linked").symlink_to(outside, target_is_directory=True)
+    assert load_policy_context(repo, ["linked/x.py", "linked/inner/y.py"]) == PolicyContext()
+
+
+@pytest.mark.parametrize("payload", [b"bin\x00ary rule\n", b"bad \xff\xfe utf8\n"])
+def test_binary_or_non_utf8_policy_is_skipped(tmp_path, payload):
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "POLICY.md").write_bytes(payload)
+    _policy(tmp_path, "lib/a", "a rule\n")
+    ctx = load_policy_context(tmp_path, ["lib/a/x.py"])
+    assert ctx == PolicyContext(text="a rule", sources=("lib/a/POLICY.md",), truncated=False)
+
+
+def test_non_regular_policy_and_missing_dirs_are_skipped(tmp_path):
+    (tmp_path / "lib" / "POLICY.md").mkdir(parents=True)
+    assert load_policy_context(tmp_path, ["lib/x.py", "gone/dir/y.py"]) == PolicyContext()
+
+
+def test_budget_fills_root_section_then_shallowest_and_clips_at_utf8_boundary(tmp_path):
+    (tmp_path / "factory.md").write_text("## Risk & Invariants\nroot\n", encoding="utf-8")
+    _policy(tmp_path, "a", "shallow\n")
+    _policy(tmp_path, "a/b", "deep é€\n")
+    _policy(tmp_path, "a/b/c", "deepest\n")
+    full = load_policy_context(tmp_path, ["a/b/c/x.py"])
+    assert full.text == "root\n\nshallow\n\ndeep é€\n\ndeepest"
+    limit = len("root\n\nshallow\n\ndeep é€".encode()) - 1
+    ctx = load_policy_context(tmp_path, ["a/b/c/x.py"], max_bytes=limit)
+    assert ctx == PolicyContext(
+        text="root\n\nshallow\n\ndeep é",
+        sources=("factory.md", "a/POLICY.md", "a/b/POLICY.md"),
+        truncated=True,
+    )
+    assert len(ctx.text.encode()) <= limit
+
+
+def test_budget_ending_on_separator_drops_next_source(tmp_path):
+    (tmp_path / "factory.md").write_text("## Risk & Invariants\nroot\n", encoding="utf-8")
+    _policy(tmp_path, "a", "shallow\n")
+    ctx = load_policy_context(tmp_path, ["a/x.py"], max_bytes=len("root\n\n"))
+    assert ctx == PolicyContext(text="root", sources=("factory.md",), truncated=True)
+
+
+def test_budget_exact_fit_across_files_is_not_truncated(tmp_path):
+    _policy(tmp_path, "", "top\n")
+    _policy(tmp_path, "a", "é\n")
+    ctx = load_policy_context(tmp_path, ["a/x.py"], max_bytes=len("top\n\né".encode()))
+    assert ctx == PolicyContext(text="top\n\né", sources=("POLICY.md", "a/POLICY.md"), truncated=False)
+
+
+def test_no_section_and_no_policy_returns_empty(tmp_path):
+    (tmp_path / "factory.md").write_text(f"{FRONT}## Other\nx\n", encoding="utf-8")
+    (tmp_path / "lib").mkdir()
+    assert load_policy_context(tmp_path, ["lib/x.py", "missing/y.py", "z.py"]) == PolicyContext()
+    assert load_policy_context(tmp_path / "absent", ["lib/x.py"]) == PolicyContext()

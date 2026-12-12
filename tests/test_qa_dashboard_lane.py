@@ -985,6 +985,8 @@ def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -
     head, base = read["lanes"]
     assert (head["kind"], head["has_stream"], head["has_browser"]) == ("head", True, True)
     assert (base["kind"], base["has_stream"]) == ("base-check", False) and base["agent_url"]
+    frames = run / "replay" / lane.HELD_LANES["head"] / "browser" / "frames"
+    assert len({frame.read_bytes() for frame in frames.glob("*.jpg")}) == 4
 
 
 def test_the_session_drawer_lane_reports_its_running_qa_run_on_a_button(tmp_path: Path) -> None:
