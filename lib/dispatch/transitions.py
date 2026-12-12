@@ -102,7 +102,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
         (
             "planning", "plan-check", "building", "review", "fixing",
             "awaiting-ok", "ship",
-            "capped", "blocked", "handed-off", "waiting-max", "stuck",
+            "capped", "blocked", "handed-off", "stuck",
         ),
         ("updating",),
         ("retry",),
