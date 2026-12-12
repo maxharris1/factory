@@ -1604,6 +1604,8 @@ def test_session_drawer_journey_exercises_run_composer_and_its_gates() -> None:
     for name in ("Run view signed out", "Run view finished", "End turns LIVE into REPLAY"):
         assert "`#run-composer` is empty" in _journey_step(drive, name), name
     assert "&job=<replay>" in _journey_step(drive, "Run view finished")
+    assert "%23<n>&job=<live>" in _journey_step(drive, "Run view live")
+    assert not re.search(r"factory#\d+", _journey_step(drive, "Steer"))
     composer = _journey_step(drive, "Run view composer")
     for token in (".rv-input", "`Send`", "Write a message first", "no `POST /api/jobs/<live>/steer`",
                   "`/ok`", "reserved-body", ".rv-response", "still holds `/ok`", ".rv-pin input",
