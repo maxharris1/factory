@@ -119,6 +119,23 @@ def test_undefined_gated_ratio_fails(capsys, tmp_path):
     assert "recall n/a is below --min-recall 0.0" in err
 
 
+@pytest.mark.parametrize("flag", ["--min-recall", "--max-fp-rate"])
+@pytest.mark.parametrize(
+    ("value", "reason"),
+    [
+        ("nan", "must be a finite number: 'nan'"),
+        ("inf", "must be a finite number: 'inf'"),
+        ("-inf", "must be a finite number: '-inf'"),
+        ("abc", "invalid float value: 'abc'"),
+    ],
+)
+def test_bad_threshold_is_a_usage_error(capsys, scored, flag, value, reason):
+    code, out, err = _run(capsys, "--corpus", scored[0], "--predictions", scored[1], f"{flag}={value}", "--json")
+    assert code == 2
+    assert out == ""
+    assert f"argument {flag}: {reason}" in err
+
+
 @pytest.mark.parametrize(
     ("which", "lines", "line", "reason"),
     [
