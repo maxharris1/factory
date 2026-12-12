@@ -64,6 +64,18 @@ dashboard:
 #   api_key_env: SECURITY_SCAN_API_KEY
 #   model: some-small-model
 #   timeout_seconds: 30
+# Optional (#4690): the LLM endpoint the shadow change classifier calls.
+# mode shadow records classifications without enforcing them; omit
+# `change_classifier` or set mode off to keep it off. base_url is the API
+# base the classifier appends /chat/completions to. api_key_env names the
+# variable holding the key, never the key itself. timeout_seconds is 1 to
+# 60 (default 30).
+# change_classifier:
+#   mode: shadow
+#   base_url: https://api.example.com/v1
+#   api_key_env: CHANGE_CLASSIFIER_API_KEY
+#   model: some-small-model
+#   timeout_seconds: 30
 # Host-specific values belong in a gitignored orch.local.yml beside this
 # file, merged in at load (config/orch.local.example.yml).
 # Optional job states (README "Job states"), whole minutes, defaults shown:

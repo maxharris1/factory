@@ -8,6 +8,7 @@ import pytest
 from lib.orch_yml import (
     DEFAULT_JOB_TIMEOUT_MINUTES,
     POLL_SECONDS,
+    ChangeClassifierSettings,
     DriverInbox,
     SecurityScanSettings,
     WaitBriefConfig,
@@ -969,12 +970,13 @@ def test_wait_brief_api_key_env_is_a_secret_env_name(tmp_path: Path) -> None:
     assert config.secret_env_names == baseline.secret_env_names + ("WAIT_BRIEF_API_KEY",)
 
 
-def test_shipped_files_leave_wait_brief_and_security_scan_off() -> None:
+def test_shipped_files_leave_llm_blocks_off() -> None:
     for name in ("orch.yml", "config/orch.example.yml"):
         config, _findings = load_orch_yml(ROOT / name, allow_placeholders=True)
         assert config is not None
         assert config.wait_brief is None
         assert config.security_scan is None
+        assert config.change_classifier is None
 
 
 _SCAN_ENDPOINT = "  endpoint: https://api.example.com/v1/chat/completions\n"
@@ -1064,9 +1066,124 @@ def test_security_scan_section_is_validated(tmp_path: Path, section: str, messag
     assert [finding.message for finding in findings] == [message]
 
 
+_CLASSIFIER_BASE_URL = "  base_url: https://api.example.com/v1\n"
+_CLASSIFIER_KEY_ENV = "  api_key_env: CHANGE_CLASSIFIER_API_KEY\n"
+_CLASSIFIER_MODEL = "  model: some-small-model\n"
+CHANGE_CLASSIFIER_SECTION = (
+    "change_classifier:\n  mode: shadow\n" + _CLASSIFIER_BASE_URL + _CLASSIFIER_KEY_ENV + _CLASSIFIER_MODEL
+)
+_CLASSIFIER_MODE_MESSAGE = "change_classifier.mode must be off or shadow"
+_CLASSIFIER_HTTPS_MESSAGE = "change_classifier.base_url must be an https URL"
+_CLASSIFIER_KEY_ENV_MESSAGE = "change_classifier.api_key_env must be an environment variable name"
+_CLASSIFIER_MODEL_MESSAGE = "change_classifier.model must be a model name"
+_CLASSIFIER_TIMEOUT_MESSAGE = "change_classifier.timeout_seconds must be an integer from 1 to 60"
+
+
+def test_change_classifier_shadow_section_parses(tmp_path: Path) -> None:
+    config, findings = _driver_config(tmp_path, CHANGE_CLASSIFIER_SECTION)
+    assert findings == []
+    assert config is not None
+    assert config.change_classifier == ChangeClassifierSettings(
+        "https://api.example.com/v1", "CHANGE_CLASSIFIER_API_KEY", "some-small-model", 30
+    )
+    for seconds in (1, 60):
+        config, findings = _driver_config(tmp_path, CHANGE_CLASSIFIER_SECTION + f"  timeout_seconds: {seconds}\n")
+        assert findings == []
+        assert config is not None and config.change_classifier is not None
+        assert config.change_classifier.timeout_seconds == seconds
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "",
+        "change_classifier:\n",
+        "change_classifier:\n  mode: off\n",
+        'change_classifier:\n  mode: "off"\n',
+        "change_classifier:\n" + _CLASSIFIER_BASE_URL + _CLASSIFIER_KEY_ENV + _CLASSIFIER_MODEL,
+        "change_classifier:\n  mode: off\n" + _CLASSIFIER_BASE_URL + _CLASSIFIER_KEY_ENV + _CLASSIFIER_MODEL,
+    ],
+)
+def test_change_classifier_is_off_when_omitted_or_mode_off(tmp_path: Path, extra: str) -> None:
+    config, findings = _driver_config(tmp_path, extra)
+    assert findings == []
+    assert config is not None
+    assert config.change_classifier is None
+
+
+@pytest.mark.parametrize(
+    ("section", "message"),
+    [
+        (CHANGE_CLASSIFIER_SECTION + "  extra: 1\n", "unknown field 'change_classifier.extra'"),
+        (CHANGE_CLASSIFIER_SECTION.replace("mode: shadow", "mode: report"), _CLASSIFIER_MODE_MESSAGE),
+        (CHANGE_CLASSIFIER_SECTION.replace("mode: shadow", "mode: true"), _CLASSIFIER_MODE_MESSAGE),
+        (CHANGE_CLASSIFIER_SECTION.replace("https://", "http://"), _CLASSIFIER_HTTPS_MESSAGE),
+        ("change_classifier:\n  mode: shadow\n" + _CLASSIFIER_KEY_ENV + _CLASSIFIER_MODEL, _CLASSIFIER_HTTPS_MESSAGE),
+        (CHANGE_CLASSIFIER_SECTION.replace("CHANGE_CLASSIFIER_API_KEY", "lower-case"), _CLASSIFIER_KEY_ENV_MESSAGE),
+        ("change_classifier:\n  mode: shadow\n" + _CLASSIFIER_BASE_URL + _CLASSIFIER_MODEL, _CLASSIFIER_KEY_ENV_MESSAGE),
+        (CHANGE_CLASSIFIER_SECTION.replace("some-small-model", '"bad model"'), _CLASSIFIER_MODEL_MESSAGE),
+        ("change_classifier:\n  mode: shadow\n" + _CLASSIFIER_BASE_URL + _CLASSIFIER_KEY_ENV, _CLASSIFIER_MODEL_MESSAGE),
+        (CHANGE_CLASSIFIER_SECTION + "  timeout_seconds: 0\n", _CLASSIFIER_TIMEOUT_MESSAGE),
+        (CHANGE_CLASSIFIER_SECTION + "  timeout_seconds: 61\n", _CLASSIFIER_TIMEOUT_MESSAGE),
+        (CHANGE_CLASSIFIER_SECTION + '  timeout_seconds: "30"\n', _CLASSIFIER_TIMEOUT_MESSAGE),
+        (CHANGE_CLASSIFIER_SECTION + "  timeout_seconds: true\n", _CLASSIFIER_TIMEOUT_MESSAGE),
+        (CHANGE_CLASSIFIER_SECTION + "  timeout_seconds: 1.5\n", _CLASSIFIER_TIMEOUT_MESSAGE),
+        ("change_classifier:\n  mode: off\n  base_url: http://x\n", _CLASSIFIER_HTTPS_MESSAGE),
+        ("change_classifier: [1]\n", "change_classifier must be a mapping"),
+    ],
+)
+def test_change_classifier_section_is_validated(tmp_path: Path, section: str, message: str) -> None:
+    config, findings = _driver_config(tmp_path, section)
+    assert config is None
+    assert [finding.message for finding in findings] == [message]
+
+
+def test_change_classifier_findings_never_echo_a_literal_key(tmp_path: Path) -> None:
+    _config, findings = _driver_config(
+        tmp_path, CHANGE_CLASSIFIER_SECTION.replace("CHANGE_CLASSIFIER_API_KEY", "sk-ant-api03-abc123")
+    )
+    assert findings
+    for finding in findings:
+        assert "sk-ant-api03-abc123" not in finding.message
+
+
+def test_change_classifier_api_key_env_is_a_secret_env_name_even_when_off(tmp_path: Path) -> None:
+    baseline, _findings = _driver_config(tmp_path, "")
+    shadow, _findings = _driver_config(tmp_path, CHANGE_CLASSIFIER_SECTION)
+    off, _findings = _driver_config(tmp_path, CHANGE_CLASSIFIER_SECTION.replace("mode: shadow", "mode: off"))
+    assert baseline is not None and shadow is not None and off is not None
+    assert off.change_classifier is None
+    for config in (shadow, off):
+        assert config.secret_env_names == baseline.secret_env_names + ("CHANGE_CLASSIFIER_API_KEY",)
+
+
+def test_service_env_drops_the_change_classifier_key_when_off(tmp_path: Path) -> None:
+    from lib import settings_apply
+
+    off, _findings = _driver_config(tmp_path, CHANGE_CLASSIFIER_SECTION.replace("mode: shadow", "mode: off"))
+    assert off is not None
+    env = {"CHANGE_CLASSIFIER_API_KEY": "marker", "KEEP": "1"}
+    assert settings_apply.scrubbed_env(env, off) == {"KEEP": "1"}
+
+
+def test_the_documented_change_classifier_example_parses(tmp_path: Path) -> None:
+    lines = (ROOT / "config/orch.example.yml").read_text(encoding="utf-8").splitlines()
+    start = lines.index("# change_classifier:")
+    block = []
+    for line in lines[start:]:
+        if line != "# change_classifier:" and not line.startswith("#   "):
+            break
+        block.append(line.removeprefix("# ") + "\n")
+    config, findings = _driver_config(tmp_path, "".join(block))
+    assert findings == []
+    assert config is not None
+    assert isinstance(config.change_classifier, ChangeClassifierSettings)
+
+
 _ENDPOINT_SECTIONS = {
-    "security_scan": (SECURITY_SCAN_SECTION, "https://api.example.com/v1/chat/completions", _SCAN_HTTPS_MESSAGE),
-    "wait_brief": (WAIT_BRIEF_SECTION, "https://api.example.com/v1/chat/completions", _HTTPS_MESSAGE),
+    "change_classifier": (CHANGE_CLASSIFIER_SECTION, "https://api.example.com/v1", "base_url", _CLASSIFIER_HTTPS_MESSAGE),
+    "security_scan": (SECURITY_SCAN_SECTION, "https://api.example.com/v1/chat/completions", "endpoint", _SCAN_HTTPS_MESSAGE),
+    "wait_brief": (WAIT_BRIEF_SECTION, "https://api.example.com/v1/chat/completions", "endpoint", _HTTPS_MESSAGE),
 }
 
 
@@ -1094,14 +1211,14 @@ _ENDPOINT_SECTIONS = {
 def test_endpoint_authority_is_validated_as_the_transport_decodes_it(
     tmp_path: Path, field: str, endpoint: str, accepted: bool
 ) -> None:
-    section, default, message = _ENDPOINT_SECTIONS[field]
+    section, default, url_attr, message = _ENDPOINT_SECTIONS[field]
     config, findings = _driver_config(tmp_path, section.replace(default, endpoint))
     host = urllib.request.Request(endpoint).host
     assert (host == urlsplit(endpoint).netloc) is accepted
     if accepted:
         assert findings == []
         assert config is not None
-        assert getattr(config, field).endpoint == endpoint
+        assert getattr(getattr(config, field), url_attr) == endpoint
     else:
         assert config is None
         assert [finding.message for finding in findings] == [message]
