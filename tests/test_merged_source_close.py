@@ -473,3 +473,66 @@ def test_a_split_parent_never_fed_is_found_through_its_default_branch_pulls(
 
     assert writes(github) == []
     assert issue(github)["state"] == "open"
+
+
+def interrupted_feed_leaves_intake(tmp_path: Path, *, dev: bool = False, **pull: object):
+    """The labels call fails after PR is recorded; the PR then lands and the issue leaves intake."""
+    feeder, queue, github, clock = board(tmp_path, dev=dev)
+    dispatcher = dispatcher_for(tmp_path, queue, feeder=feeder)
+    github.issues[REPO] = [intake_issue(ISSUE)]
+    github.fail["labels"] = 1
+
+    dispatcher.poll_once(FeederSource(github))
+    assert rows(queue.path)[str(ISSUE)]["state"] == "error"
+    assert rows(queue.path)[str(ISSUE)]["pr_number"] == str(PR)
+    github.pulls[(REPO, PR)].update(pull)
+    if pull.get("merged") and not dev:
+        issue(github).update(state="closed", reason="completed")
+    github.issues[REPO] = []
+    for _ in range(3):
+        clock[0] += 60
+        dispatcher.poll_once(FeederSource(github))
+    return queue, github
+
+
+def test_an_interrupted_feed_whose_source_left_intake_before_the_merge_settles_it(
+    tmp_path: Path,
+) -> None:
+    queue, github = interrupted_feed_leaves_intake(tmp_path, merged=True)
+
+    row = rows(queue.path)[str(ISSUE)]
+    assert (row["state"], row["error"]) == ("closed", f"PR #{PR} is merged")
+    assert unsettled(queue) == []
+    assert "factory:ready" not in issue(github)["labels"]
+    assert writes(github) == [f"unlabel:{REPO}#{ISSUE}:factory:ready"]
+
+
+def test_an_interrupted_feed_merged_into_a_non_default_base_closes_its_source(
+    tmp_path: Path,
+) -> None:
+    queue, github = interrupted_feed_leaves_intake(tmp_path, dev=True, merged=True)
+
+    assert rows(queue.path)[str(ISSUE)]["state"] == "closed"
+    assert unsettled(queue) == []
+    assert (issue(github)["state"], issue(github)["reason"]) == ("closed", "completed")
+    assert "factory:ready" not in issue(github)["labels"]
+
+
+def test_an_interrupted_feed_whose_pr_closed_unmerged_after_leaving_intake_writes_nothing(
+    tmp_path: Path,
+) -> None:
+    queue, github = interrupted_feed_leaves_intake(tmp_path, state="closed")
+
+    row = rows(queue.path)[str(ISSUE)]
+    assert (row["state"], row["error"]) == ("closed", f"PR #{PR} is closed")
+    assert unsettled(queue) == []
+    assert writes(github) == []
+
+
+def test_an_interrupted_feed_whose_pr_is_open_after_leaving_intake_is_left_alone(
+    tmp_path: Path,
+) -> None:
+    queue, github = interrupted_feed_leaves_intake(tmp_path)
+
+    assert rows(queue.path)[str(ISSUE)]["state"] == "error"
+    assert writes(github) == []

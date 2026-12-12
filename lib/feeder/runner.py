@@ -55,6 +55,7 @@ from lib.feeder.store import (
     _key_order,
     _merged_issues,
     ensure_tables,
+    interrupted_feeds,
     last_feeder_poll,
 )
 from lib.feeder.template import (
@@ -492,6 +493,7 @@ class Feeder:
             self.log("feeder: intake not recorded, orch.db is locked; feeding next poll")
             return FeedReport(eligible=len(candidates), errors=read_errors + 1)
         self._mark_done()
+        read_errors += self._recover_interrupted(candidates, read_repos)
         with self.queue.connect() as connection:
             paused = intake_pause.read(connection)
         states = {candidate.ref: self._state(candidate) for candidate in candidates}
@@ -2488,8 +2490,36 @@ class Feeder:
             [_state_write(candidate, state, error=error, reason=reason)], site="_set_state"
         )
 
-    def _close_merged_feed(self, candidate: _Candidate, number: int) -> None:
-        write = _state_write(candidate, "closed", error=f"PR #{number} is merged")
+    def _recover_interrupted(self, candidates: Sequence[_Candidate], read_repos: set[str]) -> int:
+        """Settle in-flight feeds whose PR was recorded before their source left intake.
+
+        Only _feed reads a recorded PR, and only for this poll's candidates,
+        so a source GitHub auto-closed on the merge would stay in flight.
+        """
+        listed = {(c.issue.repo.lower(), c.issue.key) for c in candidates}
+        with self.queue.connect() as connection:
+            rows = interrupted_feeds(connection)
+        errors = 0
+        for repo, issue, tracker, number in rows:
+            if repo not in read_repos or (repo, issue) in listed:
+                continue
+            try:
+                pull = self.github.pull_state(repo, number)
+            except Exception as exc:
+                errors += 1
+                self.log(f"feeder: cannot read PR #{number} of {repo} {issue}: {safe_ship_error(exc)}")
+                continue
+            if pull == "merged" and tracker == "github":
+                self._close_merged_feed(repo, issue, number)
+            elif pull != "open":
+                self._set_states(
+                    [_StateWrite("closed", f"PR #{number} is {pull}", None, repo, issue)],
+                    site="_recover_interrupted",
+                )
+        return errors
+
+    def _close_merged_feed(self, repo: str, issue: str, number: int) -> None:
+        write = _StateWrite("closed", f"PR #{number} is merged", None, repo, issue)
 
         def work(connection: sqlite3.Connection) -> None:
             connection.execute(
@@ -2497,9 +2527,7 @@ class Feeder:
                 f"WHERE repo = ? AND issue = ? AND state NOT IN ({_FINAL_SQL})",
                 write,
             )
-            merged_sources.record(
-                connection, write.repo, str(number), f"#{candidate.issue.key}", self.queue.now()
-            )
+            merged_sources.record(connection, repo, str(number), f"#{issue}", self.queue.now())
 
         bookkeeping_write(self.queue.connect, work, site="_close_merged_feed", ledger=self.ledger)
 
@@ -2577,7 +2605,7 @@ class Feeder:
             number = int(row["pr_number"])
             pull = self.github.pull_state(repo, number)
             if pull == "merged" and issue.tracker == "github":
-                self._close_merged_feed(candidate, number)
+                self._close_merged_feed(candidate.issue.repo.lower(), candidate.issue.key, number)
                 return None
             if pull != "open":
                 self._set_state(candidate, "closed", error=f"PR #{number} is {pull}")
