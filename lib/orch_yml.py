@@ -116,7 +116,7 @@ _LINEAR_WEBHOOK_KEYS = {
 }
 _PROJECT_TRUST_KEYS = (
     "repo", "factory_ref", "linear_project_id", "linear_project_ids", "grok_bot",
-    "ready_starts_review", "driver_inbox", "qa_storage",
+    "ready_starts_review", "driver_inbox", "grok_webhook", "qa_storage", "devices",
 )
 _PROJECT_KEYS = {
     *_PROJECT_TRUST_KEYS,
@@ -125,8 +125,6 @@ _PROJECT_KEYS = {
     "linear_handoff_states",
     "linear_rework_states",
     "intake",
-    "grok_webhook",
-    "devices",
 }
 _QA_STORAGE_KEYS = {
     "bucket", "region", "endpoint", "access_key_env", "secret_key_env", "evidence_root",

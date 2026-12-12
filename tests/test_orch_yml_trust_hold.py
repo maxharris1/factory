@@ -111,6 +111,8 @@ def test_project_trust_edit_or_unknown_schema_holds(head: str) -> None:
     ("qa_storage: {secret_key_env: OLD_SECRET}", "qa_storage: {secret_key_env: NEW_SECRET}"),
     ("ready_starts_review: false", "ready_starts_review: true"),
     ("", "driver_inbox: a/b#42"),
+    ("devices: [pc]", "devices: [pc, laptop]"),
+    ("driver_inbox: a/b#42\n    grok_webhook: true", "driver_inbox: a/b#42\n    grok_webhook: false"),
     ("", "intake: {}"),
     ("intake: {}", "intake: {trusted: [alice]}"),
     ("intake: {linear_assignees: {abc: [alice]}}", "intake: {}"),
