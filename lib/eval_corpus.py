@@ -36,10 +36,10 @@ class Score:
 
 def read_jsonl(path: Path, kind: Literal["corpus", "predictions"]) -> dict[str, dict]:
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        data = path.read_bytes()
+    except OSError as exc:
         raise EvalCorpusError(f"{path}: {exc}") from exc
-    lines = text.splitlines()
+    lines = data.split(b"\n")
     while lines and not lines[-1].strip():
         lines.pop()
     records: dict[str, dict] = {}
@@ -52,25 +52,51 @@ def read_jsonl(path: Path, kind: Literal["corpus", "predictions"]) -> dict[str, 
     return records
 
 
-def _record(line: str, kind: str, seen: dict[str, dict]) -> dict:
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def _record(raw: bytes, kind: str, seen: dict[str, dict]) -> dict:
     try:
-        record = json.loads(line)
+        line = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"not UTF-8: {exc.reason} at byte {exc.start}") from None
+    try:
+        record = json.loads(line, parse_constant=_reject_constant)
     except json.JSONDecodeError as exc:
         raise ValueError(f"bad JSON: {exc.msg}") from None
+    except ValueError as exc:
+        raise ValueError(f"bad JSON: {exc}") from None
+    except RecursionError:
+        raise ValueError("bad JSON: nested too deeply") from None
     if not isinstance(record, dict):
         raise ValueError("not a JSON object")
     if not isinstance(record.get("id"), str):
         raise ValueError("missing or non-string id")
+    if not _encodable(record["id"]):
+        raise ValueError("id is not valid Unicode")
     if record["id"] in seen:
         raise ValueError(f"duplicate id {record['id']!r}")
     if kind == "predictions":
         if not isinstance(record.get("flagged"), bool):
             raise ValueError("flagged must be true or false")
-    elif record.get("label") not in LABELS:
+    elif not _member(record.get("label"), LABELS):
         raise ValueError(f"label must be one of {', '.join(sorted(LABELS))}")
-    elif record.get("source") not in SOURCES:
+    elif not _member(record.get("source"), SOURCES):
         raise ValueError(f"source must be one of {', '.join(sorted(SOURCES))}")
     return record
+
+
+def _encodable(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _member(value: object, allowed: frozenset[str]) -> bool:
+    return isinstance(value, str) and value in allowed
 
 
 def score(corpus: dict[str, dict], predictions: dict[str, dict]) -> Score:

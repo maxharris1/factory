@@ -132,6 +132,16 @@ def test_undefined_gated_ratio_fails(capsys, tmp_path):
         ("predictions", ['{"id": "a"}'], 1, "flagged must be true or false"),
         ("predictions", ['{"id": "a", "flagged": true}', "", '{"id": "b", "flagged": true}'], 2, "bad JSON"),
         ("predictions", ['{"id": "a", "flagged": true}', '{"id": "a", "flagged": false}'], 2, "duplicate id"),
+        ("predictions", ['{"id": "a", "flagged": true, "reason": NaN}'], 1, "bad JSON"),
+        ("predictions", ['{"id": "a", "flagged": true, "score": Infinity}'], 1, "bad JSON"),
+        ("corpus", ['{"id": "a", "label": "positive", "source": "revert", "w": -Infinity}'], 1, "bad JSON"),
+        ("predictions", ["[" * 100_000 + "]" * 100_000], 1, "bad JSON"),
+        ("predictions", ['{"id": "\\ud800", "flagged": true}'], 1, "id is not valid Unicode"),
+        ("corpus", ['{"id": "\\udc00", "label": "positive", "source": "revert"}'], 1, "id is not valid Unicode"),
+        ("corpus", ['{"id": "a", "label": [], "source": "revert"}'], 1, "label must be one of"),
+        ("corpus", ['{"id": "a", "label": {}, "source": "revert"}'], 1, "label must be one of"),
+        ("corpus", ['{"id": "a", "label": "positive", "source": []}'], 1, "source must be one of"),
+        ("corpus", ['{"id": "a", "label": "positive", "source": {"k": 1}}'], 1, "source must be one of"),
     ],
 )
 def test_malformed_jsonl_exits_1_naming_path_and_line(capsys, tmp_path, which, lines, line, reason):
@@ -147,6 +157,39 @@ def test_malformed_jsonl_exits_1_naming_path_and_line(capsys, tmp_path, which, l
     )
     assert (code, out) == (1, "")
     assert err.startswith(f"{files[which]}:{line}: {reason}")
+
+
+def test_invalid_utf8_names_its_line(capsys, tmp_path):
+    corpus = str(_write(tmp_path / "c.jsonl", [_corpus_row("a", "positive"), _corpus_row("b", "negative")]))
+    predictions = tmp_path / "p.jsonl"
+    predictions.write_bytes(b'{"id": "a", "flagged": true}\n{"id": "b", "flagged": false, "reason": "\xff"}\n')
+    code, out, err = _run(capsys, "--corpus", corpus, "--predictions", str(predictions))
+    assert (code, out) == (1, "")
+    assert err.startswith(f"{predictions}:2: not UTF-8")
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"])
+def test_unicode_line_breaks_inside_strings_stay_in_one_record(capsys, tmp_path, separator):
+    corpus = tmp_path / "c.jsonl"
+    corpus.write_text(
+        f'{{"id": "a", "label": "positive", "source": "revert", "summary": "x{separator}y"}}\n',
+        encoding="utf-8",
+    )
+    predictions = tmp_path / "p.jsonl"
+    predictions.write_text(f'{{"id": "a", "flagged": true, "reason": "ok{separator}yes"}}\n', encoding="utf-8")
+    code, out, err = _run(capsys, "--corpus", str(corpus), "--predictions", str(predictions), "--json")
+    assert (code, err) == (0, "")
+    assert json.loads(out)["tp"] == 1
+
+
+def test_carriage_return_whitespace_stays_in_one_record(capsys, tmp_path):
+    corpus = tmp_path / "c.jsonl"
+    corpus.write_bytes(b'{"id": "a",\r"label": "positive", "source": "revert"}\r\n')
+    predictions = tmp_path / "p.jsonl"
+    predictions.write_bytes(b'{"id": "a",\r"flagged": true}\r\n')
+    code, out, err = _run(capsys, "--corpus", str(corpus), "--predictions", str(predictions), "--json")
+    assert (code, err) == (0, "")
+    assert json.loads(out)["tp"] == 1
 
 
 def test_trailing_blank_lines_are_allowed(capsys, tmp_path):
