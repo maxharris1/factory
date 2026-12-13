@@ -2,12 +2,16 @@ import ast
 import importlib
 import pkgutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 import lib.dispatch
 import lib.dispatcher
 from lib.dispatcher import Dispatcher
-from lib.dispatch.types import RetryableStateError
+from lib.dispatch.types import RetryableStateError, TrackedTicket
+from lib.journeys import Journey, QaCheck, QaPlan
 from tests.test_plan_size import SPLIT_BODY, FlakyCreates, SplitFlow, estimated
 from tests.test_wait import _exec_calls
 
@@ -291,3 +295,195 @@ def test_an_auto_split_close_that_landed_before_a_timeout_finishes_the_split_nex
     assert flow.transitions("abandoned") == [("plan-check", "plan-auto-split")]
     assert flow.actions.creates == 2
     assert len(flow.links()) == 1
+
+
+QA_BASE = "a" * 40
+REPLAY_JOURNEY = "dashboard-session-drawer"
+REPLAY_TEXT = "In the sign-in lane, click `replay` on lane 1: the page shows a frame image and a scrubber."
+
+
+class QaSplitFlow(SplitFlow):
+    def __init__(self, tmp_path: Path, qa_plan: QaPlan, *, features: str) -> None:
+        self.qa_plan = qa_plan
+        self.parent_body = (
+            f"Risk: high\nPlan first: yes\nDepends on: none\nFeatures: {features}\n\n"
+            "## Acceptance criteria\n- Placeholder.\n"
+        )
+        super().__init__(tmp_path)
+
+    def snapshot(self) -> TrackedTicket:
+        ticket = super().snapshot()
+        assert ticket.brief_comment is not None
+        qa_block = "\n".join(self.qa_plan.render())
+        brief_comment = replace(ticket.brief_comment, body=f"{ticket.brief_comment.body}\n\n{qa_block}\n")
+        return replace(ticket, brief_comment=brief_comment, issue_body=self.parent_body)
+
+
+def _qa_plan(journeys: tuple[Journey, ...], checks: tuple[QaCheck, ...]) -> QaPlan:
+    return QaPlan("verify-app", QA_BASE, journeys, checks)
+
+
+def test_qa_unowned_split_repeating_check_without_tag_files_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan_obj = _qa_plan(
+        (Journey(REPLAY_JOURNEY),),
+        (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features=REPLAY_JOURNEY)
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### Replay lane\n- ac-1: {REPLAY_TEXT}\n\nEstimate: 150\n\n"
+        "### Header\n- ac-2: The header shows a bar with one segment per scenario.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert f"qa-unowned: ac-1 [{REPLAY_JOURNEY}]: {REPLAY_TEXT}" in capsys.readouterr().err
+
+
+def test_qa_unowned_split_dropping_one_journey_names_that_journey(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_text = "Save updates both views."
+    plan_obj = _qa_plan(
+        (Journey("alpha"), Journey("beta")),
+        (QaCheck("ac-1", ("alpha", "beta"), check_text),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="alpha, beta")
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### Alpha view\n- ac-1: qa(alpha): {check_text}\n\nEstimate: 150\n\n"
+        "### Cleanup\n- ac-2: Backend persists the state.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert f"qa-unowned: ac-1 [beta]: {check_text}" in capsys.readouterr().err
+
+
+def test_qa_unowned_finish_auto_split_files_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan_obj = _qa_plan(
+        (Journey(REPLAY_JOURNEY),),
+        (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features=REPLAY_JOURNEY)
+    bad_plan = estimated(
+        300,
+        "## Proposed split\n\n"
+        f"### Replay lane\n- ac-1: {REPLAY_TEXT}\n\nEstimate: 150\n\n"
+        "### Header\n- ac-2: The header shows a bar.\n\nEstimate: 150\n",
+    )
+    with flow.queue.connect() as connection:
+        connection.execute(
+            """
+            UPDATE ticket_state
+            SET workflow_state = 'plan-check', plan_check_comment_id = '500', paused_plan_text = ?
+            WHERE repo = 'owner/repo' AND ticket_id = '42'
+            """,
+            (bad_plan,),
+        )
+        connection.execute(
+            "INSERT INTO plan_events (repo, ticket_id, comment_id, outcome) VALUES ('owner/repo', '42', '500', 'auto-split')"
+        )
+        connection.commit()
+
+    flow.poll()
+
+    assert flow.actions.issues == {}
+    assert flow.links() == []
+    assert flow.actions.pulls_closed == []
+    assert flow.state()["workflow_state"] == "plan-check"
+    assert f"qa-unowned: ac-1 [{REPLAY_JOURNEY}]: {REPLAY_TEXT}" in capsys.readouterr().err
+
+
+def test_qa_reordered_split_with_renumbered_ac_ids_files_its_parts(tmp_path: Path) -> None:
+    plan_obj = _qa_plan(
+        (Journey("alpha"), Journey("beta")),
+        (
+            QaCheck("ac-1", ("alpha",), "Export writes a zip."),
+            QaCheck("ac-2", ("beta",), "Export lists the notes."),
+        ),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="alpha, beta")
+    split_plan = (
+        "## Proposed split\n\n"
+        "### List first\n- ac-1: qa(beta): Export lists the notes.\n\nEstimate: 150\n\n"
+        "### Zip second\n- ac-2: qa(alpha): Export writes a zip.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+    assert flow.state()["workflow_state"] == "abandoned"
+
+
+def test_qa_new_journey_from_dependency_still_owns_its_check(tmp_path: Path) -> None:
+    plan_obj = _qa_plan(
+        (Journey("bulk-export", new=True),),
+        (
+            QaCheck("ac-1", ("bulk-export",), "Export writes a zip."),
+            QaCheck("ac-2", ("bulk-export",), "Export lists the notes."),
+        ),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="new:bulk-export")
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Export zip\n- ac-1: qa(bulk-export): Export writes a zip.\nDepends on: none\n\nEstimate: 140\n\n"
+        "### Export list\n- ac-2: qa(bulk-export): Export lists the notes.\nDepends on: part 1\n\nEstimate: 160\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+    (_, first, _), (_, second, _) = flow.actions.issues.values()
+    assert "Features: new:bulk-export\n" in first
+    assert "Depends on: #300" in second
+    assert "Features: bulk-export\n" in second
+    assert "Features: new:bulk-export\n" not in second
+
+
+def test_qa_unowned_duplicating_unrelated_check_does_not_cover_dropped_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan_obj = _qa_plan(
+        (Journey("bulk-export"),),
+        (
+            QaCheck("ac-1", ("bulk-export",), "Export writes a zip."),
+            QaCheck("ac-2", ("bulk-export",), "Export lists the notes."),
+        ),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="bulk-export")
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Export zip\n- ac-1: Export writes a zip.\n"
+        "- ac-2: qa(bulk-export): Export lists the notes.\n\nEstimate: 150\n\n"
+        "### Export list\n- ac-1: qa(bulk-export): Export lists the notes.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert "qa-unowned: ac-1 [bulk-export]: Export writes a zip." in capsys.readouterr().err
+
+
+def test_qa_bare_tag_on_child_covers_all_parent_journeys(tmp_path: Path) -> None:
+    plan_obj = _qa_plan(
+        (Journey("alpha"), Journey("beta")),
+        (QaCheck("ac-1", ("alpha", "beta"), "Save updates both views."),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="alpha, beta")
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Save views\n- ac-1: qa: Save updates both views.\n\nEstimate: 150\n\n"
+        "### Cleanup\n- ac-2: Backend persists the state.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]

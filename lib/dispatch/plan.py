@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from lib.dispatch.helpers import (
     _comment_link,
@@ -41,8 +41,11 @@ from lib.followups import (
     split_parts,
 )
 from lib.handoff import HandoffError, parse_comment, plan_deletions, plan_estimate
-from lib.journeys import Journey
+from lib.journeys import Journey, QaCheck, QaPlan
 from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
+
+if TYPE_CHECKING:
+    from lib.feeder.template import IntakeTemplate
 
 
 def _split_issue_number(ticket: TrackedTicket) -> str:
@@ -102,11 +105,41 @@ def _parent_journeys(ticket: TrackedTicket) -> tuple[Journey, ...]:
     return parse_intake(ticket.issue_body or "", ()).journeys
 
 
+def _norm(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _child_owns(child: IntakeTemplate, check_text: str, journey: str) -> bool:
+    features = {item.id for item in child.journeys}
+    if journey not in features:
+        return False
+    needle = _norm(check_text)
+    for criterion in child.qa_criteria:
+        bound = features & set(criterion.journeys) if criterion.journeys else features
+        if journey not in bound:
+            continue
+        haystack = _norm(criterion.text)
+        if needle in haystack if needle else haystack == "":
+            return True
+    return False
+
+
+def _unowned(plan: QaPlan, children: Collection[IntakeTemplate]) -> tuple[QaCheck, str] | None:
+    for check in plan.checks:
+        for journey in check.journeys:
+            if not any(_child_owns(child, check.text, journey) for child in children):
+                return check, journey
+    return None
+
+
 def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...]:
     from lib.feeder import parse_intake
 
     parts = split_parts(plan_text)
+    if not parts:
+        return ()
     journeys = split_journeys(parts, _parent_journeys(ticket))
+    children: list[IntakeTemplate] = []
     for number, part in enumerate(parts, 1):
         _, body = split_issue(
             _split_issue_number(ticket), "", "", number, part, _child_risk(ticket, part), (), journeys[number - 1]
@@ -119,9 +152,20 @@ def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...
             codes = "criteria-mismatch"
             reasons = f"expected {len(part.criteria)} criteria, intake read {len(child.criteria)}"
         else:
+            children.append(child)
             continue
         print(
             f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split part {number} rejected: {codes}: {reasons}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return ()
+    qa_plan = QaPlan.parse(ticket.brief_comment.body) if ticket.brief_comment is not None else None
+    if qa_plan is not None and (missing := _unowned(qa_plan, children)) is not None:
+        check, journey = missing
+        print(
+            f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split rejected: "
+            f"qa-unowned: {check.ac} [{journey}]: {check.text}",
             file=sys.stderr,
             flush=True,
         )
@@ -543,6 +587,8 @@ class PlanCoordinator:
             return
         comment_id = pending.comment_id
         parts = _intake_split(ticket, pending.plan_text)
+        if not parts:
+            return
         issue = _split_issue_number(ticket)
         plan_url = next(
             (
