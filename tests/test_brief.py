@@ -283,9 +283,9 @@ def test_plan_brief_split_guidance_keeps_each_criterion_obligations() -> None:
     size = next(line for line in text.splitlines() if line.startswith("4. The size check "))
     assert "word for word" in size
     assert "`ac-<n>` id" in size and "`qa(<journey>):` tag" in size
-    assert "journeys, files or commands it targets" in size
-    assert "every test or obligation it names" in size
-    assert "names it in `Depends on:`" in size
+    assert "targeted journey, file or command" in size
+    assert "named test or obligation" in size
+    assert "`Depends on: part <k>` for each part it needs" in size
 
 
 @pytest.mark.parametrize(("plan", "estimate", "deletions"), [(LIGHT_PLAN, 40, 0), (FULL_PLAN, 260, 30)])
