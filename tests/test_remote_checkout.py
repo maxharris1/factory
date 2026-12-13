@@ -461,12 +461,122 @@ def test_an_unreachable_device_fails_fast_and_requeues(tmp_path: Path) -> None:
 
 
 def test_requeued_job_can_be_claimed_again(tmp_path: Path) -> None:
-    device = Device(tmp_path, login_tools=("git", "harness"))
+    device = Device(tmp_path)
     machines, queue, pool, job_id = remote_job(tmp_path, head=device.feature)
-    code, err = run_job(tmp_path, device, machines, job_id)
+    code, err = run_job(
+        tmp_path, device, machines, job_id, template=f"file://{tmp_path}/missing/{{repo}}.git"
+    )
     assert code == 75, err
     claimed = pool.claim("codex")
     assert claimed is not None and claimed[0].id == job_id
+
+
+def test_preflight_raises_preflight_error_for_remote_failures_only() -> None:
+    target = remote.RemoteTarget("pc", "fakepc-codex-bot", "codex-bot", "/tmp/work", "job1")
+
+    class StubTransport:
+        def __init__(self, result: remote.Called) -> None:
+            self.result = result
+
+        def run(self, argv, *, timeout: float) -> int:
+            return self.result.code
+
+        def call(self, argv, *, timeout: float, input: bytes | None = None) -> remote.Called:
+            return self.result
+
+    for called, expected in (
+        (remote.Called(3, "", "orch-preflight: missing codex\n"), "missing under bash -lc on pc: codex"),
+        (remote.Called(127, "", ""), "bash not found on pc"),
+        (remote.Called(2, "", ""), "preflight on pc exited 2"),
+    ):
+        with pytest.raises(remote.PreflightError) as raised:
+            remote.preflight(StubTransport(called), target, "codex")
+        assert isinstance(raised.value, remote.CheckoutError)
+        assert str(raised.value) == expected
+
+    with pytest.raises(remote.CheckoutError) as raised:
+        remote.preflight(StubTransport(remote.Called(remote.SSH_UNREACHABLE, "", "")), target, "codex")
+    assert not isinstance(raised.value, remote.PreflightError)
+
+
+def test_missing_binary_records_per_harness_backoff_and_fails_over_without_affecting_other_harnesses(
+    tmp_path: Path,
+) -> None:
+    device = Device(tmp_path, login_tools=("git", "gh"))
+    machines = machines_file(tmp_path, box_enabled=True, pc=True)
+    queue = SQLiteJobQueue(tmp_path / "orch.db", clock=time.time)
+    job_id = queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="7",
+            action="review",
+            recipient="codex",
+            source_comment_id="go-7",
+            timeout_seconds=3600,
+            head=device.feature,
+            detail=json.dumps({"round": "1/3", "risk": "high"}),
+        ),
+        dedupe_key="7",
+    ).id
+    pool = DevicePool(queue, config_of(machines))
+    claimed = pool.claim("codex")
+    assert claimed is not None and claimed[1].device == "pc"
+    before = row(queue, job_id)
+
+    code, err = run_job(tmp_path, device, machines, job_id)
+
+    assert_requeued(queue, pool, job_id, before, code, err)
+    assert "missing under bash -lc on pc: fakeharness" in err
+    with queue.connect() as connection:
+        rows = connection.execute(
+            "SELECT device, harness, until, reason FROM device_backoff"
+        ).fetchall()
+    assert len(rows) == 1
+    assert (str(rows[0][0]), str(rows[0][1])) == ("pc", "codex")
+    assert float(rows[0][2]) > time.time()
+    assert str(rows[0][3]) == "missing under bash -lc on pc: fakeharness"
+
+    failover = pool.claim("codex")
+    assert failover is not None and failover[0].id == job_id and failover[1].device == "box"
+
+    claude_id = queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="8",
+            action="build",
+            recipient="claude",
+            source_comment_id="go-8",
+            timeout_seconds=3600,
+            head=device.feature,
+            detail=json.dumps({"round": "1/3", "risk": "high"}),
+        ),
+        dedupe_key="8",
+    ).id
+    claude_claim = pool.claim("claude")
+    assert claude_claim is not None and claude_claim[0].id == claude_id and claude_claim[1].device == "pc"
+
+
+def test_missing_binary_keeps_job_queued_when_every_device_is_backed_off(tmp_path: Path) -> None:
+    device = Device(tmp_path, login_tools=("git", "gh"))
+    machines, queue, pool, job_id = remote_job(tmp_path, head=device.feature)
+    before = row(queue, job_id)
+
+    code, err = run_job(tmp_path, device, machines, job_id)
+
+    assert_requeued(queue, pool, job_id, before, code, err)
+    assert pool.claim("codex") is None
+    assert row(queue, job_id)["state"] == "queued"
+
+    with queue.connect() as connection:
+        until = float(
+            connection.execute(
+                "SELECT until FROM device_backoff WHERE device = 'pc' AND harness = 'codex'"
+            ).fetchone()[0]
+        )
+    later_queue = SQLiteJobQueue(tmp_path / "orch.db", clock=lambda: until + 1.0)
+    later_pool = DevicePool(later_queue, config_of(machines))
+    recovered = later_pool.claim("codex")
+    assert recovered is not None and recovered[0].id == job_id and recovered[1].device == "pc"
 
 
 @pytest.mark.parametrize(

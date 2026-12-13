@@ -907,8 +907,13 @@ def _job_run_command(argv: list[str]) -> int:
         return code
     except placed_run.CheckoutError as exc:
         reason = " ".join(str(exc).split())
+        backoff_seconds = (
+            placed_run.PREFLIGHT_BACKOFF_SECONDS
+            if isinstance(exc, placed_run.PreflightError)
+            else None
+        )
         try:
-            requeued = placed.requeue(reason)
+            requeued = placed.requeue(reason, backoff_seconds=backoff_seconds)
         except (QueueError, sqlite3.Error, OSError) as error:
             log(f"job {args.job_id} not started: {reason}; could not requeue it: "
                 f"{' '.join(str(error).split())}")
@@ -916,9 +921,14 @@ def _job_run_command(argv: list[str]) -> int:
         if not requeued:
             log(f"job {args.job_id} not started: {reason}; it changed meanwhile, not requeued")
             return 1
+        backoff_note = (
+            f"; {placed.device.name}/{placed.owner} backed off {int(backoff_seconds)}s"
+            if backoff_seconds is not None
+            else ""
+        )
         log(
             f"job {args.job_id} not started: {reason}; slot released and job requeued "
-            "(no round or attempt charged)"
+            f"(no round or attempt charged){backoff_note}"
         )
         return REQUEUED_EXIT
     except worktrees.WorktreeError as exc:
