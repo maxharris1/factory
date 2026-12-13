@@ -1568,6 +1568,10 @@ class CheckoutError(Exception):
     """The job cannot start on its device: preflight or checkout failed. One line."""
 
 
+class PreflightError(CheckoutError):
+    """Remote preflight failed on the device (missing tool/module, shell, or non-zero exit)."""
+
+
 def brief_path(target: RemoteTarget) -> str:
     """Where the job's brief is written on the device: beside its checkout."""
     return f"{target.job_dir}.brief.md"
@@ -1671,10 +1675,10 @@ def preflight(transport: CaptureTransport, target: RemoteTarget, harness: str) -
         raise CheckoutError(f"{target.device} is unreachable over ssh ({target.alias})")
     missing = _marked(result.stderr, _PREFLIGHT_MARK)
     if missing:
-        raise CheckoutError(f"missing under bash -lc on {target.device}: {missing}")
+        raise PreflightError(f"missing under bash -lc on {target.device}: {missing}")
     if result.code == 127:
-        raise CheckoutError(f"{LOGIN_SHELL} not found on {target.device}")
-    raise CheckoutError(f"preflight on {target.device} exited {result.code}")
+        raise PreflightError(f"{LOGIN_SHELL} not found on {target.device}")
+    raise PreflightError(f"preflight on {target.device} exited {result.code}")
 
 
 def checkout(

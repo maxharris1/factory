@@ -55,6 +55,14 @@ DIGEST = {
     "account_totals": [{"account": "primary", "jobs": 1, "tokens_in": 45, "tokens_cached": 0,
                         "tokens_out": 70, "shadow_usd": 0.125}],
 }
+SHADOW = {
+    "security_scans": {"total": 3, "clean": 1, "findings": 2, "skipped": 0, "failed": 0, "critical_high": 1},
+    "change_classifications": {
+        "total": 2, "ready": 2, "failed": 0, "needs_human_risk": 1, "needs_human_decision": 0,
+        "both_held": 1, "classifier_only": 0, "hold_paths_only": 1,
+    },
+}
+SHADOW_DIGEST = dict(DIGEST, shadow_calibration=SHADOW)
 LANE_RUNNER = dict(DIGEST["qa_by_runner"][0], lanes=3, lane_hours=1.25, queue_wait_hours=0.5)
 SCORE_ROW = {
     "role": "review", "harness": "codex", "model": "sample", "effort": "high", "jobs": 1, "tickets": 0,
@@ -262,10 +270,17 @@ def test_only_the_newest_readable_reports_rollups_are_published(tmp_path: Path) 
         {"weekly_digest": dict(DIGEST, qa_by_runner=[dict(LANE_RUNNER, lane_hours="x")]), "model_scorecard": []},
         {"model_scorecard": []},
     ),
+    ({"weekly_digest": SHADOW_DIGEST}, {"weekly_digest": SHADOW_DIGEST}),
+    (
+        {"weekly_digest": dict(DIGEST, shadow_calibration=dict(SHADOW, security_scans={"total": 1})),
+         "model_scorecard": []},
+        {"model_scorecard": []},
+    ),
 ], ids=["legacy", "empty scorecard", "digest alone", "missing counts", "wrong container",
         "boolean jobs", "unsafe tickets", "unrepresentable measurement",
         "optional scorecard measures", "false exit-0 rate", "escape rate", "false escape rate",
-        "text escape rate", "qa lane hours", "non-numeric lane hours"])
+        "text escape rate", "qa lane hours", "non-numeric lane hours", "shadow calibration",
+        "shadow calibration missing counts"])
 def test_newest_sections_are_independent(tmp_path: Path, sections: dict, expected: dict) -> None:
     write_week(tmp_path, BAD, dict(report(), weekly_digest=DIGEST, model_scorecard=[SCORE_ROW]))
     write_week(tmp_path, GOOD, dict(report(), **sections))
@@ -687,8 +702,8 @@ def test_the_script_fetches_evals_json_once_per_new_snapshot(tmp_path: Path) -> 
 @needs_node
 @pytest.mark.parametrize("sections", [
     {}, {"weekly_digest": DIGEST}, {"model_scorecard": [SCORE_ROW]},
-    {"weekly_digest": DIGEST, "model_scorecard": [SCORE_ROW]},
-], ids=["legacy", "digest", "scorecard", "both"])
+    {"weekly_digest": DIGEST, "model_scorecard": [SCORE_ROW]}, {"weekly_digest": SHADOW_DIGEST},
+], ids=["legacy", "digest", "scorecard", "both", "shadow calibration"])
 def test_the_script_draws_a_newer_week_with_optional_sections(tmp_path: Path, sections: dict) -> None:
     newer = {**BOTH_WEEKS, **sections}
     out, snapshot = polled(tmp_path, lambda epoch: [
@@ -836,6 +851,10 @@ MALFORMED = {
     "digest false count": {"weekly_digest": dict(DIGEST, decisions=dict(DIGEST["decisions"], overrule=False))},
     "digest wrong row list": {"weekly_digest": dict(DIGEST, conflict_files={})},
     "digest missing row key": {"weekly_digest": dict(DIGEST, account_totals=[without(DIGEST["account_totals"][0], "jobs")])},
+    "shadow calibration not an object": {"weekly_digest": dict(DIGEST, shadow_calibration=[])},
+    "shadow calibration unknown key": {"weekly_digest": dict(SHADOW_DIGEST, shadow_calibration=dict(SHADOW, x={}))},
+    "shadow calibration false count": {"weekly_digest": dict(DIGEST, shadow_calibration=dict(
+        SHADOW, security_scans=dict(SHADOW["security_scans"], critical_high=False)))},
     "scorecard wrong container": {"model_scorecard": {}},
     "scorecard unknown row key": {"model_scorecard": [dict(SCORE_ROW, extra=0)]},
     "scorecard unsafe count": {"model_scorecard": [dict(SCORE_ROW, tickets=2**53)]},

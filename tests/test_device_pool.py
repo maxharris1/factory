@@ -1429,3 +1429,114 @@ def test_clearing_a_memory_hold_that_was_never_set_is_a_no_op(
     clear_memory(queue, "pc")
 
     assert pool.claim("claude") is not None
+
+
+def test_per_harness_backoff_isolates_harnesses_and_expires(tmp_path: Path) -> None:
+    now = [100.0]
+    pool, queue = make_pool(
+        tmp_path,
+        device("pc", 4, "claude", "codex"),
+        device("box", 4, "claude", "codex"),
+        now=now,
+    )
+    with queue.connect() as connection:
+        device_pool.back_off(
+            connection,
+            "pc",
+            until=400.0,
+            reason="missing under bash -lc on pc: codex",
+            harness="codex",
+        )
+
+    blocks = device_pool.placement_blocks(queue, pool.config, None)
+    assert ("pc", "codex") in blocks.pairs
+    assert "pc" not in blocks.devices
+    assert device_pool.backed_off_through(queue, pool.config) == {"codex": 100.0}
+
+    now[0] = 399.0
+    blocks = device_pool.placement_blocks(queue, pool.config, None)
+    assert choose_device(pool.config, "codex", {}, blocks).name == "box"
+    assert choose_device(pool.config, "claude", {}, blocks).name == "pc"
+    assert device_pool.backed_off_through(queue, pool.config) == {"codex": 399.0}
+
+    now[0] = 400.0
+    blocks = device_pool.placement_blocks(queue, pool.config, None)
+    assert ("pc", "codex") not in blocks.pairs
+    assert choose_device(pool.config, "codex", {}, blocks).name == "pc"
+
+
+def test_legacy_device_backoff_table_migrates_in_place_and_reads_safely(tmp_path: Path) -> None:
+    now = [100.0]
+    pool, queue = make_pool(
+        tmp_path,
+        device("pc", 4, "claude", "codex"),
+        device("box", 4, "claude", "codex"),
+        now=now,
+    )
+    with queue.connect() as connection:
+        connection.execute(
+            """
+            CREATE TABLE device_backoff (
+                device TEXT PRIMARY KEY,
+                until REAL NOT NULL,
+                reason TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO device_backoff (device, until, reason) VALUES ('box', 300.0, 'unreachable')"
+        )
+        connection.commit()
+
+    blocks = device_pool.placement_blocks(queue, pool.config, None)
+    assert "box" in blocks.devices
+    assert device_pool.backed_off_through(queue, pool.config) == {"claude": 100.0, "codex": 100.0}
+    with queue.connect() as connection:
+        cols = {str(r[1]) for r in connection.execute("PRAGMA table_info(device_backoff)")}
+    assert "harness" not in cols
+
+    with queue.connect() as connection:
+        device_pool.back_off(connection, "pc", until=400.0, reason="missing codex", harness="codex")
+        device_pool.back_off(connection, "pc", until=250.0, reason="unreachable")
+
+    with queue.connect() as connection:
+        rows = {
+            (str(d), str(h)): (float(u), str(r))
+            for d, h, u, r in connection.execute(
+                "SELECT device, harness, until, reason FROM device_backoff"
+            )
+        }
+    assert rows == {
+        ("box", ""): (300.0, "unreachable"),
+        ("pc", "codex"): (400.0, "missing codex"),
+        ("pc", ""): (250.0, "unreachable"),
+    }
+
+
+def test_requeue_unstarted_records_per_harness_backoff_only_when_guard_holds(tmp_path: Path) -> None:
+    now = [100.0]
+    pool, queue = make_pool(tmp_path, device("pc", 4, "codex"), now=now)
+    enqueue(queue, "codex", "1")
+    claimed = pool.claim("codex")
+    assert claimed is not None
+    job = claimed[0]
+    pool.attach_runner(job.id, owner="codex", pid=11, start="s1", alive=lambda *_: True)
+
+    assert not pool.requeue_unstarted(
+        job.id, owner="codex", runner=99, reason="missing codex", backoff_seconds=300.0
+    )
+    with queue.connect() as connection:
+        assert not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'device_backoff'"
+        ).fetchone()
+
+    assert pool.requeue_unstarted(
+        job.id, owner="codex", runner=11, reason="missing codex", backoff_seconds=300.0
+    )
+    with queue.connect() as connection:
+        rows = connection.execute(
+            "SELECT device, harness, until, reason FROM device_backoff"
+        ).fetchall()
+    assert [(str(r[0]), str(r[1]), float(r[2]), str(r[3])) for r in rows] == [
+        ("pc", "codex", 400.0, "missing codex")
+    ]

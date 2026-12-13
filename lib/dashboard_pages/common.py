@@ -211,6 +211,25 @@ def full_job_id(parts: object) -> str | None:
     return None
 
 
+QA_LANE_TONES = {
+    "launching": "accent",
+    "running": "accent",
+    "reported": "ok",
+    "dropped": "bad",
+    "gap": "warn",
+    "cancelled": "muted",
+    "timed-out": "bad",
+}
+
+
+def qa_lane_id(lane: dict) -> str | None:
+    return full_job_id(lane.get("lane"))
+
+
+def qa_lane_tone(lane: dict) -> str:
+    return QA_LANE_TONES.get(str(lane.get("state") or ""), "muted")
+
+
 def run_page_href(row: dict) -> str:
     job = full_job_id(row.get("job_parts"))
     return ticket_page_href(row) + (f"&job={job}" if job else "")

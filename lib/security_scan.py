@@ -58,6 +58,7 @@ from lib.wait_brief import (
     BIDI_CONTROLS,
     FAILURE_NAME,
     FENCED_JSON,
+    HAS_PENDING_TIMEOUT_SECONDS,
     POLL_SOURCE_FAILURE,
     RETENTION_SECONDS,
     ResponseLike,
@@ -601,6 +602,19 @@ class DrainSummary:
     interrupted: int = 0
     deleted: int = 0
     busy: bool = False
+
+
+def has_pending(db_path: Path) -> bool:
+    if not db_path.exists():
+        return False
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=HAS_PENDING_TIMEOUT_SECONDS)) as connection:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (SECURITY_SCANS_TABLE,)
+        ).fetchone()
+        return exists is not None and connection.execute(
+            f"SELECT 1 FROM {SECURITY_SCANS_TABLE} WHERE status = 'pending' LIMIT 1"
+        ).fetchone() is not None
 
 
 def enabled(config: SecurityScanSettings | None, environ: Mapping[str, str]) -> bool:

@@ -130,6 +130,7 @@ BALANCE_WINDOW_SECONDS = 6 * 3600
 SKEW_THRESHOLD = 0.20
 SKEW_MIN_PLACEMENTS = 4
 UNREACHABLE_BACKOFF_SECONDS = 5 * 60
+PREFLIGHT_BACKOFF_SECONDS = 5 * 60
 # Columns F2-02 added to the F2-01 slot table, added in place on an old database.
 _SLOT_COLUMNS = (
     ("runner_pid", "INTEGER"),
@@ -821,7 +822,14 @@ class DevicePool:
         return True
 
     def requeue_unstarted(
-        self, job_id: str, *, owner: str, runner: int, reason: str, proof: Proof | None = None
+        self,
+        job_id: str,
+        *,
+        owner: str,
+        runner: int,
+        reason: str,
+        proof: Proof | None = None,
+        backoff_seconds: float | None = None,
     ) -> bool:
         """Requeue a placed job whose start failed before any worker (#94).
 
@@ -830,7 +838,9 @@ class DevicePool:
         worker recorded, local or remote. The job goes back to queued with
         its queue-wait clock restarted (created_at is kept, so it keeps its
         place in line), its slot is freed, and nothing else changes: no
-        round, no attempt, no failure. Records a `requeued-unstarted` job
+        round, no attempt, no failure. When `backoff_seconds` is positive,
+        records a per-(device, owner) backoff in the same transaction before
+        freeing the slot (#4837). Records a `requeued-unstarted` job
         event when the dispatcher's job_events table exists. On a finished
         ticket, or for a restored claim, the job is cancelled instead
         (retire_requeued, #108). False (nothing changed) when the guard does
@@ -857,6 +867,19 @@ class DevicePool:
             if changed != 1:
                 connection.commit()
                 return False
+            if backoff_seconds is not None and backoff_seconds > 0:
+                slot = connection.execute(
+                    f"SELECT device FROM {SLOTS_TABLE} WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if slot is not None:
+                    back_off(
+                        connection,
+                        str(slot["device"]),
+                        until=now + backoff_seconds,
+                        reason=reason,
+                        harness=owner,
+                    )
             release_unstarted_claim(connection, job_id)
             if retire_requeued(connection, job_id, reason, now=now) is None and _has_table(
                 connection, "job_events"
@@ -1293,25 +1316,59 @@ def _backoff_table(connection: sqlite3.Connection) -> None:
     connection.execute(
         f"""
         CREATE TABLE IF NOT EXISTS {BACKOFF_TABLE} (
-            device TEXT PRIMARY KEY,
+            device TEXT NOT NULL,
+            harness TEXT NOT NULL DEFAULT '',
             until REAL NOT NULL,
-            reason TEXT NOT NULL
+            reason TEXT NOT NULL,
+            PRIMARY KEY (device, harness)
         )
         """
     )
+    if "harness" in _columns(connection, BACKOFF_TABLE):
+        return
+    next_table = f"{BACKOFF_TABLE}_next"
+    connection.execute(f"DROP TABLE IF EXISTS {next_table}")
+    connection.execute(
+        f"""
+        CREATE TABLE {next_table} (
+            device TEXT NOT NULL,
+            harness TEXT NOT NULL DEFAULT '',
+            until REAL NOT NULL,
+            reason TEXT NOT NULL,
+            PRIMARY KEY (device, harness)
+        )
+        """
+    )
+    connection.execute(
+        f"""
+        INSERT INTO {next_table} (device, harness, until, reason)
+        SELECT device, '', until, reason FROM {BACKOFF_TABLE}
+        """
+    )
+    connection.execute(f"DROP TABLE {BACKOFF_TABLE}")
+    connection.execute(f"ALTER TABLE {next_table} RENAME TO {BACKOFF_TABLE}")
 
 
-def back_off(connection: sqlite3.Connection, device: str, *, until: float, reason: str) -> None:
-    """Keep new placements off device until `until`, in the caller's transaction (#460)."""
+def back_off(
+    connection: sqlite3.Connection,
+    device: str,
+    *,
+    until: float,
+    reason: str,
+    harness: str = "",
+) -> None:
+    """Keep new placements off device (or (device, harness) when harness is set) until `until`, in the caller's transaction (#460, #4837)."""
+    if harness and harness not in HARNESSES:
+        raise QueueError(f"unknown harness {harness!r}")
     _backoff_table(connection)
     connection.execute(
         f"""
-        INSERT INTO {BACKOFF_TABLE} (device, until, reason) VALUES (?, ?, ?)
-        ON CONFLICT(device) DO UPDATE SET
+        INSERT INTO {BACKOFF_TABLE} (device, harness, until, reason) VALUES (?, ?, ?, ?)
+        ON CONFLICT(device, harness) DO UPDATE SET
             until = MAX(until, excluded.until),
             reason = excluded.reason
         """,
-        (device, until, reason),
+        (device, harness, until, reason),
     )
 
 
@@ -1414,14 +1471,28 @@ def device_blocked(
     memory: bool = True,
 ) -> Blocked:
     blocked = device_sync.checkout_blocks(device_sync.read(connection), head, orch_host(config))
-    tables = (BACKOFF_TABLE, MEMORY_HOLDS_TABLE) if memory else (BACKOFF_TABLE,)
-    backed_off = {
-        str(row[0])
-        for table in tables
-        if _has_table(connection, table)
-        for row in connection.execute(f"SELECT device FROM {table} WHERE until > ?", (now,))
-    }
-    return replace(blocked, devices=blocked.devices | backed_off)
+    devices: set[str] = set()
+    pairs: set[tuple[str, str]] = set()
+    if _has_table(connection, BACKOFF_TABLE):
+        if "harness" in _columns(connection, BACKOFF_TABLE):
+            for device, harness in connection.execute(
+                f"SELECT device, harness FROM {BACKOFF_TABLE} WHERE until > ?", (now,)
+            ):
+                if harness:
+                    pairs.add((str(device), str(harness)))
+                else:
+                    devices.add(str(device))
+        else:
+            for (device,) in connection.execute(
+                f"SELECT device FROM {BACKOFF_TABLE} WHERE until > ?", (now,)
+            ):
+                devices.add(str(device))
+    if memory and _has_table(connection, MEMORY_HOLDS_TABLE):
+        for (device,) in connection.execute(
+            f"SELECT device FROM {MEMORY_HOLDS_TABLE} WHERE until > ?", (now,)
+        ):
+            devices.add(str(device))
+    return replace(blocked, devices=blocked.devices | devices, pairs=blocked.pairs | pairs)
 
 
 def placement_blocked(
@@ -1452,19 +1523,40 @@ def placement_blocks(
 
 def backed_off_through(queue: SQLiteJobQueue, config: MachinesConfig) -> dict[str, float]:
     now = queue.now()
-    until: dict[str, float] = {}
+    device_until: dict[str, float] = {}
+    pair_until: dict[tuple[str, str], float] = {}
     with queue.connect() as connection:
-        for table in (BACKOFF_TABLE, MEMORY_HOLDS_TABLE):
-            if _has_table(connection, table):
-                for device, at in connection.execute(f"SELECT device, until FROM {table}"):
-                    until[str(device)] = max(until.get(str(device), 0.0), min(float(at), now))
+        if _has_table(connection, BACKOFF_TABLE):
+            if "harness" in _columns(connection, BACKOFF_TABLE):
+                for device, harness, at in connection.execute(
+                    f"SELECT device, harness, until FROM {BACKOFF_TABLE}"
+                ):
+                    capped = min(float(at), now)
+                    if harness:
+                        key = (str(device), str(harness))
+                        pair_until[key] = max(pair_until.get(key, 0.0), capped)
+                    else:
+                        name = str(device)
+                        device_until[name] = max(device_until.get(name, 0.0), capped)
+            else:
+                for device, at in connection.execute(f"SELECT device, until FROM {BACKOFF_TABLE}"):
+                    name = str(device)
+                    device_until[name] = max(device_until.get(name, 0.0), min(float(at), now))
+        if _has_table(connection, MEMORY_HOLDS_TABLE):
+            for device, at in connection.execute(f"SELECT device, until FROM {MEMORY_HOLDS_TABLE}"):
+                name = str(device)
+                device_until[name] = max(device_until.get(name, 0.0), min(float(at), now))
     through: dict[str, float] = {}
     for device in config.devices:
-        if device.name not in until:
-            continue
+        whole = device_until.get(device.name)
         for harness in HARNESSES:
-            if device.eligible(harness):
-                through[harness] = max(through.get(harness, 0.0), until[device.name])
+            if not device.eligible(harness):
+                continue
+            pair = pair_until.get((device.name, harness))
+            if whole is None and pair is None:
+                continue
+            at = max(v for v in (whole, pair) if v is not None)
+            through[harness] = max(through.get(harness, 0.0), at)
     return through
 
 

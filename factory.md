@@ -71,3 +71,23 @@ hold:
 - Run targeted tests for touched files with `env -u ORCH_DB`, plus `python scripts/check_invariants.py --check-prose`.
 - Never read credentials, runner tokens, or `FACTORY_WEBHOOK_*` values. Exception: an account's own process may use its own login to read its usage, and the token does not leave that process (Max, 2:23 PM ET Dec 5, 2026: "lets proceed wit hthe cursor usage read fix").
 - Run GitHub CLI as `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh`.
+
+## Risk & Invariants
+
+Factory autonomously polls GitHub and Linear across repositories, dispatches
+jobs to remote harnesses, runs live QA and publishes read-only snapshots to
+the Mission Control dashboard. A retry can duplicate work if the poller
+loses track of jobs it already dispatched.
+
+Require human review for changes to trust roots, approver checks, credential
+or token handling, redaction, GitHub Actions workflows, and merge or ship
+gates (including `rule_engine`). A stale approval must never authorize new
+work. SQLite schema migrations and changes to locking also need human
+review because a stalled poller blocks every repository.
+
+Isolated unit tests, documentation, and read-only metrics or UI tweaks can
+merge without human sign-off when they preserve those boundaries and
+redaction, no hold applies, and CI and required QA pass.
+
+Ask Max before changing approval policy, switching enforcement gates on or
+off, altering user-visible workflow states or adding paid providers or secrets.

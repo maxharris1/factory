@@ -339,18 +339,19 @@ maint-weekly record --db PATH
   unreadable PATH, or a failed run when no wake could be queued (this
   checkout's origin names no repo).
 
-wait-brief drain [--db PATH] [--orch PATH]
+wait-brief drain [--db PATH] [--orch PATH] [--no-local-overlay]
   Generate the brief for each pending wait_briefs row in PATH (default
   $ORCH_DB) whose ticket still shows that wait, using the wait_brief section
   of --orch (default orch.yml; REPLACE_WITH_ values are allowed). Ready briefs
   appear in inbox.json on the next dashboard snapshot. Writes no table but
   wait_briefs and never creates PATH. Prints the outcome counts, busy when
   another drain holds the lock, or wait-brief disabled when the section is
-  missing or its api_key_env variable is unset or blank. Exit 0 drained, busy
-  or disabled; 1 invalid orch.yml, missing database or drain error; 2 usage,
-  including no --db and no $ORCH_DB.
+  missing or its api_key_env variable is unset or blank. --no-local-overlay
+  ignores orch.local.yml; the poller passes it when ORCH_NO_LOCAL_OVERLAY is
+  set. Exit 0 drained, busy or disabled; 1 invalid orch.yml, missing
+  database or drain error; 2 usage, including no --db and no $ORCH_DB.
 
-security-scan drain [--db PATH] [--orch PATH]
+security-scan drain [--db PATH] [--orch PATH] [--no-local-overlay]
   Scan each pending security_scans row in PATH (default $ORCH_DB) once,
   using the security_scan section of --orch (default orch.yml;
   REPLACE_WITH_ values are allowed). A row with no sensitive surface is
@@ -358,9 +359,9 @@ security-scan drain [--db PATH] [--orch PATH]
   creates PATH. Prints the outcome counts, busy when another drain holds the
   lock, or security-scan disabled when the section is missing, its mode is
   off or its api_key_env variable is unset or blank; a disabled drain exits
-  before PATH is resolved. Exit 0 drained, busy or disabled; 1 invalid
-  orch.yml, missing database or drain error; 2 usage, including no --db and
-  no $ORCH_DB.
+  before PATH is resolved. --no-local-overlay is as for wait-brief drain.
+  Exit 0 drained, busy or disabled; 1 invalid orch.yml, missing database or
+  drain error; 2 usage, including no --db and no $ORCH_DB.
 
 security-scan predictions --db PATH --out PATH
   Open PATH read-only and write the newest clean, findings or skipped scan

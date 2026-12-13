@@ -41,6 +41,7 @@ from lib.commands.common import (
     _device_pool,
     _machines_config,
 )
+from lib.device_pool import PREFLIGHT_BACKOFF_SECONDS
 from lib.dispatch.helpers import _retry_of
 from lib.handoff_check import ExpectedError, body_problems, resolve_expected
 from lib.harness_env import CPU_CAP, account_environ, harness_env, never_index, shared_cache_env
@@ -55,7 +56,7 @@ from lib.queue import (
     require_latest_claim,
     require_proof,
 )
-from lib.remote import SshTransport
+from lib.remote import PreflightError, SshTransport
 from lib.role_router import RoutingError, routing_argv_for_detail
 from lib.scratch import remove as remove_scratch
 from lib.wait import WaitError, open_queue, owned_job, recipient_for, retry_locked
@@ -907,8 +908,13 @@ def _job_run_command(argv: list[str]) -> int:
         return code
     except placed_run.CheckoutError as exc:
         reason = " ".join(str(exc).split())
+        backoff_seconds = (
+            PREFLIGHT_BACKOFF_SECONDS
+            if isinstance(exc, PreflightError)
+            else None
+        )
         try:
-            requeued = placed.requeue(reason)
+            requeued = placed.requeue(reason, backoff_seconds=backoff_seconds)
         except (QueueError, sqlite3.Error, OSError) as error:
             log(f"job {args.job_id} not started: {reason}; could not requeue it: "
                 f"{' '.join(str(error).split())}")
@@ -916,9 +922,14 @@ def _job_run_command(argv: list[str]) -> int:
         if not requeued:
             log(f"job {args.job_id} not started: {reason}; it changed meanwhile, not requeued")
             return 1
+        backoff_note = (
+            f"; {placed.device.name}/{placed.owner} backed off {int(backoff_seconds)}s"
+            if backoff_seconds is not None
+            else ""
+        )
         log(
             f"job {args.job_id} not started: {reason}; slot released and job requeued "
-            "(no round or attempt charged)"
+            f"(no round or attempt charged){backoff_note}"
         )
         return REQUEUED_EXIT
     except worktrees.WorktreeError as exc:

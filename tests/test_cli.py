@@ -1300,7 +1300,7 @@ def test_db_spill_detail_docs_name_the_sequence_and_the_restore() -> None:
 def test_usage_documents_security_scan() -> None:
     text = " ".join(cli.USAGE.split())
     assert "security-scan drain pending security scans or export their predictions" in text
-    assert "security-scan drain [--db PATH] [--orch PATH]" in text
+    assert "security-scan drain [--db PATH] [--orch PATH] [--no-local-overlay]" in text
     assert "security-scan predictions --db PATH --out PATH" in text
 
 

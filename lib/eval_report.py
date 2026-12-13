@@ -162,6 +162,14 @@ bucket that ran a job on it, whenever that job ran, so a bucket with no
 job in the window still gets a row with 0 jobs. Tickets still in their
 post-ship watch are left out; a row with none settled prints -.
 
+The weekly digest's shadow_calibration counts security_scans and
+change_classifications rows updated in the window, by status.
+critical_high counts scans with a critical or high finding.
+both_held, classifier_only and hold_paths_only compare each ticket's
+newest ready classification in the window (needs_human_risk) with a
+ship_holds row whose reasons include paths. With no such row in the
+window the section is left out of the JSON and the text.
+
 This module does not correct, reflect, run blinded evals, or maintain.
 """
 
@@ -171,7 +179,7 @@ import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Literal, Mapping, NamedTuple, Sequence, assert_never
@@ -428,6 +436,34 @@ class AccountTotals:
 
 
 @dataclass(frozen=True)
+class SecurityScanDigest:
+    total: int = 0
+    clean: int = 0
+    findings: int = 0
+    skipped: int = 0
+    failed: int = 0
+    critical_high: int = 0
+
+
+@dataclass(frozen=True)
+class ChangeClassificationDigest:
+    total: int = 0
+    ready: int = 0
+    failed: int = 0
+    needs_human_risk: int = 0
+    needs_human_decision: int = 0
+    both_held: int = 0
+    classifier_only: int = 0
+    hold_paths_only: int = 0
+
+
+@dataclass(frozen=True)
+class ShadowCalibrationDigest:
+    security_scans: SecurityScanDigest = SecurityScanDigest()
+    change_classifications: ChangeClassificationDigest = ChangeClassificationDigest()
+
+
+@dataclass(frozen=True)
 class WeeklyDigest:
     failure_causes: tuple[CauseCount, ...] = ()
     conflict_files: tuple[ConflictFileCount, ...] = ()
@@ -435,6 +471,7 @@ class WeeklyDigest:
     decisions: DecisionBreakdown = DecisionBreakdown()
     qa_by_runner: tuple[QaRunnerDigest, ...] = ()
     account_totals: tuple[AccountTotals, ...] = ()
+    shadow_calibration: ShadowCalibrationDigest | None = None
 
 
 @dataclass(frozen=True)
@@ -1338,6 +1375,11 @@ def render_metrics(current: Metrics, baseline: Metrics | None = None) -> str:
         lines.extend(" ".join(row) for row in current.followups)
         if not current.followups:
             lines.append("none")
+    shadow = current.weekly_digest.shadow_calibration
+    if shadow is not None:
+        lines.append("shadow calibration")
+        for name, counts in asdict(shadow).items():
+            lines.append(" ".join([name, *(f"{key}={value}" for key, value in counts.items())]))
     if current.model_scorecard:
         lines.append("model scorecard escape_pct")
         lines.extend(
@@ -1398,7 +1440,10 @@ def _metrics_payload(metrics: Metrics) -> dict[str, object]:
             ]
         ),
         "qa": qa_payload,
-        "weekly_digest": asdict(metrics.weekly_digest),
+        "weekly_digest": {
+            key: value for key, value in asdict(metrics.weekly_digest).items()
+            if not (key == "shadow_calibration" and value is None)
+        },
         "model_scorecard": [asdict(row) for row in metrics.model_scorecard],
     }
 
@@ -1880,6 +1925,64 @@ def _weekly_digest(db: sqlite3.Connection, window: MetricWindow) -> WeeklyDigest
             for name, counts in sorted(qa.items())
         ),
         account_totals=_account_totals(db, window),
+        shadow_calibration=_shadow_calibration(db, window),
+    )
+
+
+def _has_critical_high(raw: str | None) -> bool:
+    try:
+        findings = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(findings, list) and any(
+        isinstance(finding, dict) and finding.get("severity") in ("critical", "high") for finding in findings
+    )
+
+
+def _shadow_calibration(db: sqlite3.Connection, window: MetricWindow) -> ShadowCalibrationDigest | None:
+    scans = Counter()
+    for status, findings in _digest_rows(db, "security_scans", "status findings_json", "updated_at", window):
+        scans["total"] += 1
+        scans[status] += 1
+        scans["critical_high"] += status == "findings" and _has_critical_high(findings)
+
+    classified = Counter()
+    newest: dict[tuple[str, str], tuple[tuple[float, float, str], bool, bool]] = {}
+    rows = _digest_rows(
+        db, "change_classifications",
+        "repo ticket_id head status needs_human_risk needs_human_decision created_at updated_at",
+        "updated_at", window,
+    )
+    for repo, ticket_id, head, status, risk, decision, created, updated in rows:
+        classified["total"] += 1
+        classified[status] += 1
+        if status != "ready":
+            continue
+        key = (str(repo).lower(), str(ticket_id))
+        order = (epoch.cell(updated) or 0.0, epoch.cell(created) or 0.0, str(head))
+        if key not in newest or order > newest[key][0]:
+            newest[key] = (order, bool(risk), bool(decision))
+    if not scans["total"] and not classified["total"]:
+        return None
+
+    held: set[tuple[str, str]] = set()
+    if {"repo", "ticket_id", "reasons"} <= _columns(db, "ship_holds"):
+        held = {
+            (str(repo).lower(), str(ticket_id))
+            for repo, ticket_id, reasons in db.execute("SELECT repo, ticket_id, reasons FROM ship_holds")
+            if "paths" in (reasons or "").split(",")
+        }
+    for key, (_, risk, decision) in newest.items():
+        classified["needs_human_risk"] += risk
+        classified["needs_human_decision"] += decision
+        if risk:
+            classified["both_held" if key in held else "classifier_only"] += 1
+        elif key in held:
+            classified["hold_paths_only"] += 1
+
+    return ShadowCalibrationDigest(
+        SecurityScanDigest(*(scans[f.name] for f in fields(SecurityScanDigest))),
+        ChangeClassificationDigest(*(classified[f.name] for f in fields(ChangeClassificationDigest))),
     )
 
 
