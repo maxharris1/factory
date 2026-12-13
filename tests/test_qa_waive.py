@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,9 +11,10 @@ from lib.dispatch import constants, questions
 from lib.dispatch.qa import Covered, Missing, Proceed, Running, decide_gate
 from lib.dispatch.schema import StateSchema
 from lib.dispatcher import Comment
+from lib.factory_md import HoldConfig
 from lib.queue import SQLiteJobQueue
-from tests.qa_support import HEAD_A, HEAD_B, REPO, TICKET, Harness, qa_config, ready, scenarios, verdict
-from tests.test_qa_gate_table import _lane_reports, _reviewing
+from tests.qa_support import HEAD_A, HEAD_B, REPO, TICKET, Harness, qa_config, qa_report, ready, scenarios, verdict
+from tests.test_qa_gate_table import DRIFT_BODY, _approved_with, _outcome, _reviewing
 
 SHA_LOWER = "0123456789abcdef0123456789abcdef01234567"
 SHA_UPPER = SHA_LOWER.upper()
@@ -282,13 +284,13 @@ def test_new_head_ignores_an_older_waiver(tmp_path: Path) -> None:
     assert held is not None and held["reason"] == "timeout"
 
 
-@pytest.fixture
-def parked(tmp_path: Path) -> Harness:
-    run = _harness(tmp_path)
+def _park_qa(run: Harness) -> Harness:
     _reviewing(run)
     run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
     for report in ("q1", "q2"):
-        _lane_reports(run, report, HEAD_A, "BLOCKED")
+        run.post(report, qa_report(HEAD_A, "BLOCKED", body="QA lane timed out."))
+        run.finish("qa", report)
         run.poll(2)
     assert run.rows("SELECT workflow_state, review_round, paused_action FROM ticket_state") == [
         ("waiting-max", 0, "qa")
@@ -296,6 +298,22 @@ def parked(tmp_path: Path) -> Harness:
     assert run.actions.handoffs == []
     assert len(run.qa_jobs()) == 2
     return run
+
+
+@pytest.fixture
+def parked(tmp_path: Path) -> Harness:
+    return _park_qa(_harness(tmp_path))
+
+
+@pytest.fixture
+def held_parked(tmp_path: Path) -> Harness:
+    run = _harness(tmp_path)
+    base = run.thread.base
+    hold = HoldConfig(approver="maxharris1")
+    run.thread.base = replace(
+        base, factory=replace(base.factory, hold=hold), labels=(hold.label,), label_events=(), changed_files=()
+    )
+    return _park_qa(run)
 
 
 def _waive(run: Harness, head: str = HEAD_A, reason: str | None = None) -> str:
@@ -389,3 +407,151 @@ def test_waive_releases_the_parked_approve_on_the_next_poll(parked: Harness) -> 
     parked.poll()
     assert parked.actions.handoffs == [HEAD_A]
     assert len(parked.qa_jobs()) == 2
+
+
+def test_4704_hold_ok_then_slash_waive_ships_without_another_run(held_parked: Harness) -> None:
+    run = held_parked
+    runs = run.qa_runs()
+    assert run.rows("SELECT result FROM qa_runs") == [("BLOCKED",), ("BLOCKED",)]
+    assert _outcome(run, "v1") is None
+    run.post("ok", f"<!-- orch:v1 kind=ok head={HEAD_A} -->")
+    run.poll()
+    assert _outcome(run, "ok") == ("hold-ok",)
+    assert run.rows("SELECT workflow_state, paused_action FROM ticket_state") == [("waiting-max", "qa")]
+    assert run.rows("SELECT * FROM qa_waivers") == []
+    assert run.qa_runs() == runs
+    assert len(run.qa_jobs()) == 2
+
+    run.post("w1", f"/qa waive {HEAD_A}\nVerified locally")
+    run.poll()
+    assert _outcome(run, "w1") == ("qa-waived",)
+    assert run.rows("SELECT head, author, reason FROM qa_waivers") == [(HEAD_A, "maxharris1", "Verified locally")]
+    assert run.rows("SELECT workflow_state, paused_action FROM ticket_state") == [("review", None)]
+    assert run.actions.handoffs == []
+    run.poll()
+    assert run.actions.handoffs == [HEAD_A]
+    assert _outcome(run, "v1") == ("handed-off",)
+    assert run.qa_runs() == runs
+    assert len(run.qa_jobs()) == 2
+
+
+def test_slash_waive_releases_parked_approve(parked: Harness) -> None:
+    parked.post("w1", f"/qa waive {HEAD_A}")
+    parked.poll()
+    assert _outcome(parked, "w1") == ("qa-waived",)
+    assert parked.rows("SELECT workflow_state, paused_head FROM ticket_state") == [("review", None)]
+    parked.poll()
+    assert parked.actions.handoffs == [HEAD_A]
+    assert len(parked.qa_jobs()) == len(parked.qa_runs()) == 2
+
+
+def test_slash_waive_does_not_clear_a_ship_hold(held_parked: Harness) -> None:
+    held_parked.post("w1", f"/qa waive {HEAD_A}")
+    held_parked.poll(2)
+    assert _outcome(held_parked, "w1") == ("qa-waived",)
+    assert held_parked.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+    assert held_parked.actions.handoffs == []
+    assert len(held_parked.qa_jobs()) == len(held_parked.qa_runs()) == 2
+
+
+def _assert_rejected(run: Harness, outcome: str) -> None:
+    expected = _waiver_snapshot(run)
+    labels = run.actions.states.copy()
+    run.poll(2)
+    assert _outcome(run, "w1") == (outcome,)
+    assert run.rows(
+        "SELECT recipient, json_extract(detail, '$.outcome') FROM jobs "
+        "WHERE action = 'rejected' AND source_comment_id = 'w1'"
+    ) == [("grok", outcome)]
+    expected["jobs"] += run.rows("SELECT * FROM jobs WHERE action = 'rejected' AND source_comment_id = 'w1'")
+    assert _waiver_snapshot(run) == expected
+    assert run.actions.states == labels
+    assert run.actions.handoffs == []
+
+
+@pytest.mark.parametrize(
+    ("login", "bot"),
+    [("builder", "claude-bot"), ("reviewer", "codex-bot"), ("qa", "grok-bot"), ("orchestrator", "grok-bot")],
+)
+def test_slash_waive_from_non_approver_is_rejected(parked: Harness, login: str, bot: str) -> None:
+    parked.dispatcher.trusted_logins["github"][login] = frozenset({bot})
+    parked.post("w1", f"/qa waive {HEAD_A}", author=login)
+    _assert_rejected(parked, "rejected-qa-waive-author")
+
+
+def test_untrusted_slash_waive_cannot_wake_the_orchestrator(parked: Harness) -> None:
+    before = _waiver_snapshot(parked)
+    parked.post("w1", f"/qa waive {HEAD_A}", author="stranger")
+    parked.poll()
+    assert _outcome(parked, "w1") == ("rejected-qa-waive-author",)
+    assert _waiver_snapshot(parked) == before
+
+
+def test_edited_slash_waive_is_rejected(parked: Harness) -> None:
+    now = parked.now[0]
+    parked.thread.post("w1", f"/qa waive {HEAD_A}", at=now - 1, edited_at=now)
+    _assert_rejected(parked, "rejected-edited")
+    assert parked.rows("SELECT reason FROM needs_attention") == [("edited-comment",)]
+
+
+@pytest.mark.parametrize(
+    ("command_head", "current_head"),
+    [(HEAD_B, HEAD_A), (HEAD_B, HEAD_B), (HEAD_A, HEAD_B)],
+    ids=["neither", "current-only", "paused-only"],
+)
+def test_slash_waive_requires_both_heads(parked: Harness, command_head: str, current_head: str) -> None:
+    parked.post("w1", f"/qa waive {command_head}", head=current_head)
+    _assert_rejected(parked, "rejected-qa-waive-other-head")
+
+
+def test_slash_waive_cannot_override_skill_drift(tmp_path: Path) -> None:
+    run = _approved_with(tmp_path, "drift", DRIFT_BODY)
+    assert run.rows("SELECT workflow_state, paused_action FROM ticket_state") == [("waiting-max", "qa")]
+    run.post("w1", f"/qa waive {HEAD_A}")
+    _assert_rejected(run, "rejected-qa-waive-drift")
+
+
+@pytest.mark.parametrize(
+    ("state", "evidence", "rejection"),
+    [("review", None, "not-paused"), ("waiting-max", None, "not-qa-pause"), ("waiting-max", "review", "evidence-check")],
+)
+def test_slash_waive_requires_a_qa_pause(tmp_path: Path, state: str, evidence: str | None, rejection: str) -> None:
+    run = _harness(tmp_path)
+    _reviewing(run)
+    if state == "waiting-max":
+        with run.queue.connect() as connection:
+            connection.execute(
+                "UPDATE ticket_state SET workflow_state = ?, paused_action = 'review', paused_evidence_state = ?",
+                (state, evidence),
+            )
+    run.post("w1", f"/qa waive {HEAD_A}")
+    _assert_rejected(run, f"rejected-qa-waive-{rejection}")
+
+
+def test_answers_on_qa_pause_still_requeues_qa(parked: Harness) -> None:
+    parked.post("a1", "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nRetry QA.")
+    parked.poll(2)
+    assert _outcome(parked, "a1") == ("resumed-qa",)
+    assert parked.rows("SELECT state, reason FROM qa_runs ORDER BY rowid") == [
+        ("cancelled", "resumed-qa"),
+        ("cancelled", "resumed-qa"),
+        ("queued", None),
+    ]
+    assert [job["state"] for job in parked.qa_jobs()] == ["done", "done", "queued"]
+    assert parked.rows("SELECT * FROM qa_waivers") == []
+
+
+def test_new_head_after_slash_waive_requires_qa(parked: Harness) -> None:
+    parked.post("w1", f"/qa waive {HEAD_A}")
+    parked.poll()
+    assert _outcome(parked, "w1") == ("qa-waived",)
+    parked.thread.head = HEAD_B
+    parked.poll()
+    parked.finish("codex", "v2")
+    parked.post("v2", verdict(HEAD_B, "APPROVE"))
+    parked.poll()
+    assert _outcome(parked, "v2") is None
+    assert parked.rows("SELECT arm, state FROM qa_runs WHERE head = ?", HEAD_B) == [("primary", "queued")]
+    assert [job["head"] for job in parked.qa_jobs()] == [HEAD_A, HEAD_A, HEAD_B]
+    assert parked.dispatcher.qa.status(parked.thread.snapshot(), HEAD_B) == Running()
+    assert parked.actions.handoffs == []
