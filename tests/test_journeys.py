@@ -480,7 +480,7 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
 def test_match_pr_surface_factory_cli_handlers_pr_2525_and_shared_dashboard_runtime() -> None:
     qa_paths, feature_map = _real_factory_surface()
 
-    for path in ("lib/status.py", "lib/commands/db.py", "lib/commands/common.py"):
+    for path in ("lib/status.py", "lib/commands/db.py", "lib/commands/common.py", "lib/commands/job.py"):
         hit = match_pr_surface([path], qa_paths=qa_paths, feature_map=feature_map, qa_plan=None)
         assert hit.matched is True, path
         assert hit.qa_paths == (), path

@@ -1511,7 +1511,7 @@ class MergeQueueMixin:
                 key,
             ).fetchall():
                 self.queue.cancel(str(job["id"]), "update-failed-2", connection=connection)
-            self._set_stuck_in_transaction(
+            updated = self._set_stuck_in_transaction(
                 connection,
                 repo=repo,
                 ticket_id=ticket_id,
@@ -1534,7 +1534,7 @@ class MergeQueueMixin:
                     },
                     separators=(",", ":"),
                     sort_keys=True,
-                ),
+                ) if updated else None,
             )
             connection.commit()
         return "stuck-update-failed-2"

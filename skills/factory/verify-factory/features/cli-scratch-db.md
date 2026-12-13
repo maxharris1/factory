@@ -42,6 +42,7 @@ Preconditions:
 - `lib/commands/common.py`
 - `lib/commands/config.py`
 - `lib/commands/db.py`
+- `lib/commands/job.py`
 - `lib/status.py`
 - `lib/trace.py`
 - `lib/harness_report.py`
