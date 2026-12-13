@@ -10,6 +10,7 @@ import pytest
 
 from lib.brief import brief_kind, render_brief
 from lib.factory_md import parse_factory_context
+from lib.handoff import parse_header_line
 from lib.queue import Job
 from tests.regenerate_brief_snapshots import BOX_FACTORY_ROOT, FACTORY_MD, HEAD, REMOTE_DEVICE, _job
 from tests.test_brief import contradictions_in
@@ -203,3 +204,52 @@ def test_a_rebase_without_a_valid_onto_from_gets_todays_brief(onto_from: object)
     assert text.split("## Job data\n")[0] == today.split("## Job data\n")[0]
     assert section(today, "Method") == section(render(rebase_job("main"), "box"), "Method")
     assert "--onto" not in today
+
+
+def test_a_conflict_names_assumptions_overlap_and_proofs_before_any_edit(method: str, base: str) -> None:
+    (step,) = [line for line in method.splitlines() if line.startswith("3. ")]
+    assert step.startswith("3. Resolve each conflict without changing behavior, then `git rebase --continue`.")
+    for item in (
+        f"what `origin/{base}` changed there and what the PR changed",
+        "the assumption each change relied on",
+        "where the two overlap",
+        "the tests that prove each one",
+        "Keep both intended changes.",
+    ):
+        assert item in step
+
+
+def test_both_a_conflicted_and_a_clean_rebase_rerun_their_proofs(method: str, base: str) -> None:
+    (step,) = [line for line in method.splitlines() if line.startswith("5. ")]
+    assert "the tests that prove each side of a conflict" in step
+    assert "When the rebase applies cleanly, run the PR's own tests too" in step
+    assert f"a change on `origin/{base}` can still break an assumption they rely on" in step
+
+
+def test_the_ready_reports_the_reconciliation(text: str) -> None:
+    proof = section(text, "Proof")
+    assert "For each conflicted file, it names the assumption each side changed, where they overlap" in proof
+    assert "the tests you ran at the pushed head" in proof
+    assert "With no conflict, it says the rebase applied cleanly" in proof
+
+
+def test_an_open_product_decision_takes_the_existing_stop_path(method: str) -> None:
+    (paragraph,) = [line for line in method.splitlines() if "git rebase --abort" in line]
+    assert paragraph.startswith("Never reinterpret what either change is for: that is a product decision, not yours.")
+    assert "cannot be resolved without changing behavior or making that decision" in paragraph
+    assert paragraph.endswith(
+        "post a `questions` handoff that names each file and the decision it leaves open. "
+        "That questions handoff is the job's handoff."
+    )
+
+
+def test_parsed_handoff_and_finish_contracts_are_unchanged(text: str) -> None:
+    handoff = section(text, "Handoff comment")
+    assert re.findall(r"<!-- orch:v1 .*? -->", handoff) == [
+        "<!-- orch:v1 kind=ready from=claude-bot role=builder head=<pushed-head-sha> -->",
+        "<!-- orch:v1 kind=questions from=claude-bot role=builder -->",
+    ]
+    fields = parse_header_line(f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={HEAD} -->")
+    assert (fields["kind"], fields["head"]) == ("ready", HEAD)
+    assert "Near it, take the conflict steps above: push nothing and post `questions`." in section(text, "Job")
+    assert "## Finish the job\n" in text
