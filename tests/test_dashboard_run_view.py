@@ -203,7 +203,7 @@ def test_a_live_stream_shows_agent_text_gaps_and_folded_bursts_then_turns_to_rep
 @needs_node
 def test_a_stream_that_answers_404_before_its_first_record_says_no_transcript_was_recorded(tmp_path: Path) -> None:
     (gone,) = _runs(tmp_path, [["error", 2], ["poll", {}], RUN])
-    assert gone == {"badge": "", "rows": [], "rail": SEEDED, "agents": "1 running", "notice": NO_STREAM, "drop": None,
+    assert gone == {"badge": "LIVE", "rows": [], "rail": SEEDED, "agents": "1 running", "notice": NO_STREAM, "drop": None,
                     "sources": [[STREAM, 2]]}
 
 

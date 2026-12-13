@@ -1,8 +1,10 @@
+import urllib.parse
 from pathlib import Path
 
 from lib.dashboard import render_static_assets, tickets_json
 from tests.dashboard_test_support import needs_node, run_harness
-from tests.test_dashboard_run_view import HARNESS, RUN, SIGNED_IN, _finished_job, _running, _session
+from tests.test_dashboard_run_rail import _drawer_lane, _lane_snapshot
+from tests.test_dashboard_run_view import HARNESS, NO_STREAM, RUN, SIGNED_IN, _finished_job, _running, _session
 from tests.test_dashboard_story import LIVE_ROW, STORY_IDS, _live_snapshot, _patched
 from tests.test_dashboard_ticket_view import HASH
 
@@ -57,3 +59,31 @@ def test_signed_out_footer_shows_next_only(tmp_path: Path) -> None:
     assert ended["heading"] == "How this run ended"
     assert ended["foot"] == "Next: fix round 1, which Claude is working on now."
     assert ended["buttons"] == []
+
+
+def _seeded_fix(tmp_path: Path) -> tuple:
+    lane, run, now, jobs = _drawer_lane(tmp_path)
+    snapshot = _lane_snapshot(run, now)
+    where = "#t=" + urllib.parse.quote(f"{lane.REPO}#4", safe="")
+    fix = next(r for r in snapshot["running"] if r["action"] == "fix" and r["ticket_id"] == "4")
+    assert (fix.get("telemetry") or {}).get("has_stream") is not True, "the seeded fix records no transcript"
+    return snapshot, where + "&job=" + jobs[lane.DRAWER_REPLAY], where + "&job=" + "".join(fix["job_parts"])
+
+
+def test_open_fix_shows_live_on_the_seeded_running_fix_without_a_transcript(tmp_path: Path) -> None:
+    snapshot, build, picked = _seeded_fix(tmp_path)
+    out = _ended(tmp_path, snapshot, build,
+                 [["end", None], END, ["click", {"button": "Open fix 1 · live"}], END, ["hashchange", picked],
+                  RUN, ["poll", {}], RUN])
+    clicked = [s["ended"] for s in out["steps"] if "ended" in s][-1]
+    assert clicked["hash"] == picked
+    seeded, polled = [s["run"] for s in out["steps"] if "run" in s]
+    assert seeded["notice"] == NO_STREAM and seeded["badge"] == "LIVE"
+    assert polled["badge"] == "LIVE"
+
+
+def test_a_signed_out_viewer_still_sees_the_seeded_running_fix_as_live(tmp_path: Path) -> None:
+    snapshot, _, picked = _seeded_fix(tmp_path)
+    out = _ended(tmp_path, snapshot, picked, [RUN], _session(signed_in=False))
+    (run,) = [s["run"] for s in out["steps"] if "run" in s]
+    assert run["badge"] == "LIVE" and run["sources"] == []
