@@ -12,6 +12,6 @@ Every project turns QA on at `gate: report`. `gate: block` is a later step, take
 
 ## Waiving parked QA
 
-When QA exhausts its environment retries, the dispatcher parks the ticket in `waiting-max` and holds the APPROVE. The command `/qa waive <head>` takes a full 40-digit hexadecimal commit SHA on the first line and an optional reason on the following lines. The SHA must match both the paused head and the current PR head. An open primary QA run, an evidence check, or a pause for verification skill drift prevents a waiver.
+When QA exhausts its environment retries, the dispatcher parks the ticket in `waiting-max` and holds the APPROVE. The dispatcher accepts `/qa waive <head>` only as a plain, unedited PR comment from an approver. Use the full 40-digit hexadecimal commit SHA on the first line and an optional reason on the following lines. The SHA must match both the paused head and the current PR head. An open primary QA run, an evidence check, or a pause for verification skill drift prevents a waiver.
 
-`QaCoordinator.waive()` records the head, comment, author, time and reason in `qa_waivers`, clears the pause and returns the ticket to `review`. On the next poll the dispatcher can ship the pending APPROVE without queuing another QA job. The waiver covers only that commit. Pushing a new head restores the usual QA checks.
+`QaCoordinator.waive()` records the head, comment, author, time and reason in `qa_waivers`, clears the pause and returns the ticket to `review`. On the next poll the dispatcher can ship the pending APPROVE without queuing another QA job. A ship hold still requires its own OK. The waiver covers only that commit. Pushing a new head restores the usual QA checks.

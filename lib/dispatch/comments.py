@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Mapping, Sequence
 
-from lib.approver_commands import SlashQa, parse_slash_go, parse_slash_qa
+from lib.approver_commands import SlashQa, SlashQaWaive, parse_slash_go, parse_slash_qa, parse_slash_qa_waive
 from lib.dispatch.constants import FINISHED_STATES, OK_UNREAD, WATCHED_STATES
 from lib.dispatch.errors_text import safe_ship_error
 from lib.dispatch.helpers import (
@@ -249,6 +249,8 @@ class CommentsMixin:
                         deferred.clear()
                 elif (ruling := parse_slash_qa(comment.body)) is not None:
                     self._mark_handled(ticket, comment.id, self._slash_qa(ticket, comment, ruling))
+                elif (waiver := parse_slash_qa_waive(comment.body)) is not None:
+                    self._slash_qa_waive(ticket, comment, waiver)
                 continue
             kind = fields["kind"]
             if kind == "ok" and _holds(ticket):
@@ -432,6 +434,18 @@ class CommentsMixin:
             return "qa-ruling-not-from-approver"
         return self.qa.ruling(ticket, comment, command)
 
+    def _slash_qa_waive(self, ticket: TrackedTicket, comment: Comment, command: SlashQaWaive) -> None:
+        if comment.edited_at is not None:
+            self._reject_edited(ticket, comment, skip_allowed=False)
+            return
+        if self.approvals.may_approve(comment.author):
+            outcome = self.qa.waive(ticket, comment, command)
+        else:
+            outcome = "rejected-qa-waive-author"
+        if outcome.startswith("rejected-"):
+            self._wake_comment_problem(ticket, comment, "rejected", outcome, skip_allowed=False)
+        self._mark_handled(ticket, comment.id, outcome)
+
     def _after_finish(
         self, ticket: TrackedTicket, comment: Comment, fields: Mapping[str, str] | None
     ) -> bool:
@@ -444,7 +458,7 @@ class CommentsMixin:
         self._mark_handled(ticket, comment.id, "after-merge")
         return True
 
-    def _reject_edited(self, ticket: TrackedTicket, comment: Comment) -> None:
+    def _reject_edited(self, ticket: TrackedTicket, comment: Comment, *, skip_allowed: bool = True) -> None:
         """#18: an orch:v1 comment edited before it was handled is refused."""
         if self._trusted_bots(comment):
             self.flag_attention(
@@ -454,7 +468,7 @@ class CommentsMixin:
                 f"orch:v1 comment {comment.id} was edited before it was handled; "
                 "post a new comment instead",
             )
-            self._wake_comment_problem(ticket, comment, "rejected", "rejected-edited")
+            self._wake_comment_problem(ticket, comment, "rejected", "rejected-edited", skip_allowed=skip_allowed)
         self._mark_handled(ticket, comment.id, "rejected-edited")
 
     def _duplicate_verdict(

@@ -1003,6 +1003,8 @@ class DetailMixin:
         comment: Comment,
         reason: str,
         outcome: str,
+        *,
+        skip_allowed: bool = True,
     ) -> None:
         if not self._trusted_bots(comment):
             return
@@ -1038,7 +1040,7 @@ class DetailMixin:
             source_comment_id=comment.id,
             detail=json.dumps(detail, separators=(",", ":"), sort_keys=True),
             head=ticket.current_head,
-            skip_allowed=not orchestrator_command,
+            skip_allowed=skip_allowed and not orchestrator_command,
         )
 
     def _is_orchestrator_command(self, ticket: TrackedTicket, comment: Comment) -> bool:
