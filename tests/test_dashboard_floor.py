@@ -2151,3 +2151,14 @@ def test_the_steering_reviewer_badge_shows_only_for_review_jobs(tmp_path: Path, 
                        session=STEERER)
     assert snap["open"]["steer"]["role"] is (action == "review")
     assert snap["polled"]["steer"]["role"] is True
+
+
+def test_no_script_outside_session_drawer_calls_drawer_triggers() -> None:
+    js_dir = Path(__file__).resolve().parents[1] / "lib/dashboard_static/js"
+    pattern = re.compile(r"\b(drawerOpen|drawerTrigger|replayTrigger|qaDrawerTrigger)\b")
+    hits = {
+        path.name: pattern.findall(path.read_text(encoding="utf-8"))
+        for path in sorted(js_dir.glob("*.js"))
+        if path.name != "session_drawer.js"
+    }
+    assert {name: found for name, found in hits.items() if found} == {}

@@ -575,7 +575,8 @@ def test_the_default_boot_seeds_factory_6_with_a_brief_history_drill_down_and_se
     assert lane.STUCK_BRIEF["tldr"] in card
     assert '<ul class="in-history" aria-label="History"><li>stuck</li>' in html
     assert '<details class="in-drill"><summary class="in-drill-sum">' in html
-    assert f'data-drawer-job="{full}"' in html and "Inspect last run" in card
+    assert f'<a class="in-inspect" href="ticket.html#t=maxharris1%2Ffactory%236&amp;job={full}">Open the run</a>' in html
+    assert "data-drawer-job" not in html and "Open the run" in card
     assert [call for call in out["api"] if call.startswith("/api/ask")] == []
     assert out["tickets"] == 1
 

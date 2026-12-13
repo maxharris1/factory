@@ -1505,9 +1505,13 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
     ):
         assert token in drive, token
     assert "button.tile-live" not in drive and "button.replay" not in drive and "button.lr-open" not in drive
+    assert "button.in-inspect" not in drive and "Inspect last run" not in drive
     assert 'a.tile[href$="&job=<live>"]' in _journey_step(drive, "Signed out")
     assert "Click `Sign in with GitHub` in `#run-thread`" in _journey_step(drive, "Sign in and watch live")
     assert 'a.tile[href$="&job=<missing>"]' in _journey_step(drive, "Stream 404")
+    inbox_step = _journey_step(drive, "Inbox opens the run")
+    for token in ("/inbox.html", "Open the run", 'aria-current="true"', "/ticket.html#t=maxharris1%2Ffactory%236&job="):
+        assert token in inbox_step, token
     assert lane.DRAWER_JOBS == ("live", "missing", "none") and lane.DRAWER_PAUSED == "none"
 
 
