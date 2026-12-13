@@ -1,3 +1,4 @@
+import json
 import re
 import sqlite3
 from typing import NamedTuple
@@ -45,6 +46,8 @@ class FollowUp(NamedTuple):
     title: str
     bug: bool
     at: float
+    pr_number: str | None
+    touches: frozenset[str]
 
 
 def outcomes(
@@ -55,8 +58,9 @@ def outcomes(
     heads: dict[Key, str] | None = None,
 ) -> list[Outcome]:
     items = _feeder_items(connection, schema)
-    sources = {(item.repo, item.ticket_id): item.issue for item in items if item.ticket_id}
+    tickets = {(item.repo, item.ticket_id): item for item in items if item.ticket_id}
     follow_ups = [item for item in items if _kind(item) is not None]
+    overlap = _overlap_hits(follow_ups, tickets, ship_times)
     main_fixes = _main_fixes(connection, schema)
     if heads is None:
         heads = merged_heads(connection, schema)
@@ -64,7 +68,8 @@ def outcomes(
     result = []
     for key, ship_at in ship_times.items():
         repo, ticket_id = key
-        own = {ticket_id, sources.get(key)} - {None}
+        row = tickets.get(key)
+        own = {ticket_id} | ({row.issue, row.pr_number} - {None} if row else set())
         head = heads.get(key, "").lower()
         hits = [
             Hit(item.at, _kind(item) == "revert", False)
@@ -75,6 +80,7 @@ def outcomes(
             and item.issue not in own
             and own & _references(item.title, item.repo)
         ]
+        hits += overlap.get(key, [])
         hits += [
             Hit(fix.at, False, True)
             for fix in main_fixes
@@ -121,13 +127,50 @@ def _feeder_items(connection: sqlite3.Connection, schema: Schema) -> list[Follow
         return []
     bug = "bug" if "bug" in columns else "0"
     ticket_id = "ticket_id" if "ticket_id" in columns else "NULL"
+    pr_number = "pr_number" if "pr_number" in columns else "NULL"
+    touches = "touches" if "touches" in columns else "NULL"
     return [
-        FollowUp(repo, str(issue), None if ticket is None else str(ticket), title or "", bool(flag), at)
-        for repo, issue, ticket, title, flag, at in connection.execute(
-            f"SELECT lower(repo), issue, {ticket_id}, title, {bug}, epoch(issue_created_at) AS instant "
-            "FROM feeder_items WHERE instant IS NOT NULL"
+        FollowUp(
+            repo,
+            str(issue),
+            None if ticket is None else str(ticket),
+            title or "",
+            bool(flag),
+            at,
+            None if pr is None else str(pr),
+            frozenset(json.loads(paths or "[]")),
+        )
+        for repo, issue, ticket, title, flag, at, pr, paths in connection.execute(
+            f"SELECT lower(repo), issue, {ticket_id}, title, {bug}, epoch(issue_created_at) AS instant, "
+            f"{pr_number}, {touches} FROM feeder_items WHERE instant IS NOT NULL"
         )
     ]
+
+
+def _overlap_hits(
+    follow_ups: list[FollowUp], tickets: dict[Key, FollowUp], ship_times: dict[Key, float]
+) -> dict[Key, list[Hit]]:
+    hits: dict[Key, list[Hit]] = {}
+    for item in follow_ups:
+        sources = {path for path in item.touches if _is_source(path)}
+        candidates = [
+            (ship_at, key)
+            for key, ship_at in ship_times.items()
+            if key[0] == item.repo
+            and item.at - OBSERVED_SECONDS <= ship_at < item.at
+            and key[1] != item.ticket_id
+            and key in tickets
+            and tickets[key].issue != item.issue
+            and sources & tickets[key].touches
+        ]
+        if candidates:
+            _, key = max(candidates)
+            hits.setdefault(key, []).append(Hit(item.at, _kind(item) == "revert", False))
+    return hits
+
+
+def _is_source(path: str) -> bool:
+    return not path.startswith(("tests/", "docs/")) and not path.endswith(".md")
 
 
 def _main_fixes(connection: sqlite3.Connection, schema: Schema) -> list[MainFix]:
