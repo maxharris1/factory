@@ -124,7 +124,12 @@ stateDiagram-v2
   s5 --> s21: answer, the update resumes
   s18 --> s22: REVISE at the cap
   s21 --> s13: two failed updates (update-failed-2)
+  s16 --> s18: rebase changed nothing or retarget carried, approval restored
+  s16 --> s11: rebase changed nothing or retarget carried, approval restored
+  s16 --> s19: rebase changed nothing or retarget carried, approval restored
+  s16 --> s20: rebase changed nothing or retarget carried, approval restored
   s17 --> s22: Linear back to a started state, the prior state resumes
+  s16 --> s22: rebase done, back to capped
   s20 --> s13: 3rd decline
   s3 --> s3: CI red, fix
   s16 --> s16: CI red, fix

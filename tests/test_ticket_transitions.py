@@ -557,6 +557,22 @@ def test_waiting_external_update_edges_are_modeled(edge: tuple[str, str]) -> Non
     assert edge not in UNMODELED_DISPATCH_TRANSITIONS
 
 
+@pytest.mark.parametrize(
+    "edge",
+    [
+        ("fixing", "awaiting-ok"),
+        ("fixing", "capped"),
+        ("fixing", "handed-off"),
+        ("fixing", "merge-queue"),
+        ("fixing", "waiting-external"),
+        ("stuck", "updating"),
+    ],
+)
+def test_rebase_returns_and_update_retry_are_modeled(edge: tuple[str, str]) -> None:
+    assert is_allowed_transition(*edge)
+    assert edge not in UNMODELED_DISPATCH_TRANSITIONS
+
+
 @pytest.mark.parametrize("target", ["building", "planning"])
 def test_go_after_failed_merge_transitions_out_of_ship(
     tmp_path: Path, target: str

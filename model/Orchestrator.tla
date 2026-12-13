@@ -56,7 +56,7 @@ Covered == {
   "post-merge", "done"
 }
 
-Decided == {"T1", "T1P", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "TL", "TQ", "TRB", "TST", "TU"}
+Decided == {"T1", "T1P", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "TL", "TQ", "TR", "TRB", "TST", "TU"}
 
 \* #749. States a Linear handoff name (orch.yml linear_handoff_states) parks
 \* in handed-off-externally. orch.db keeps stuck as a flag on one of the
@@ -80,6 +80,10 @@ QaRuns == {"none", "running", "pass", "partial", "fail", "blocked", "env-failed"
 ASSUME AllowPostMerge \in BOOLEAN
 ASSUME Omit \subseteq Decided \cup Guards
 
+QueueStates == {"merge-queue", "waiting-external"}
+
+RebaseReturnTo == QueueStates \cup {"awaiting-ok", "capped", "handed-off"}
+
 TypeOK ==
   /\ state \in States
   /\ paused \in {"none", "questions", "building", "fixing", "review", "qa", "repeat", "updating"}
@@ -90,7 +94,7 @@ TypeOK ==
        reopenHold: BOOLEAN, rebase: {"none", "capped", "other", "review"},
        stack: {"none", "parent", "held"}, stopOn: {"rounds", "convergence"},
        startBeforeCi: BOOLEAN, enginePending: BOOLEAN,
-       left: {"none", "merge-queue", "waiting-external"}
+       left: {"none"} \cup RebaseReturnTo
      ]
   /\ external \in {"none"} \cup HandoffFrom
   /\ counts \in [
@@ -448,7 +452,7 @@ T2CiRed ==
   /\ counts.gate < 2
   /\ state' = state
   /\ keep
-  /\ flags' = [flags EXCEPT !.rebase = "none"]
+  /\ flags' = [flags EXCEPT !.rebase = "none", !.left = "none"]
   /\ counts' = RebaseCounts([counts EXCEPT !.gate = @ + 1, !.deaths = 0, !.round = RebaseRound])
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -459,7 +463,7 @@ T2CiRedStuck ==
   /\ counts.gate = 2
   /\ state' = "stuck"
   /\ keep
-  /\ flags' = [flags EXCEPT !.rebase = "none"]
+  /\ flags' = [flags EXCEPT !.rebase = "none", !.left = "none"]
   /\ counts' = [counts EXCEPT !.gate = 3, !.deaths = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -502,7 +506,7 @@ T6JobStuck ==
   /\ counts.deaths = 1
   /\ state' = "stuck"
   /\ keep
-  /\ flags' = [flags EXCEPT !.rebase = "none"]
+  /\ flags' = [flags EXCEPT !.rebase = "none", !.left = "none"]
   /\ counts' = [counts EXCEPT !.deaths = 2]
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -1034,10 +1038,7 @@ ReopenAfterHandoff ==
   /\ QaFollowsHead
   /\ CiFollowsHead
 
-RebaseFrom == {
-  "review", "fixing", "awaiting-ok", "capped", "handed-off", "merge-queue",
-  "waiting-external"
-}
+RebaseFrom == RebaseReturnTo \cup {"review", "fixing"}
 
 RebaseQueued ==
   /\ "TRB" \notin Omit
@@ -1046,8 +1047,24 @@ RebaseQueued ==
   /\ cap' \in HandoffCaps
   /\ configOk' = configOk /\ paused' = "none" /\ external' = external
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.byHand = FALSE,
+       !.left = IF state \in RebaseReturnTo /\ (state = "capped" \/ (flags.covered /\ ~flags.byHand))
+                THEN state ELSE "none",
        !.rebase = IF state = "capped" THEN "capped" ELSE "other", !.enginePending = FALSE]
   /\ counts' = [counts EXCEPT !.deaths = 0, !.updates = 0]
+  /\ QaFollowsHead
+  /\ CiFollowsHead
+
+\* #4717. ready._rebase_noop and verdict.carry._carry_retarget_approval
+\* restore the saved approval. A capped ticket has no approval to carry.
+RebaseReturn ==
+  /\ "TRB" \notin Omit
+  /\ state = "fixing"
+  /\ flags.rebase \in {"capped", "other"}
+  /\ flags.left \in RebaseReturnTo
+  /\ state' = flags.left
+  /\ keep
+  /\ flags' = [flags EXCEPT !.left = "none", !.rebase = "none", !.covered = flags.left # "capped"]
+  /\ counts' = [counts EXCEPT !.deaths = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -1057,7 +1074,7 @@ RebaseReady ==
   /\ flags.rebase \in {"capped", "other"}
   /\ state' = "review"
   /\ keep
-  /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "review"]
+  /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "review", !.left = "none"]
   /\ QaFollowsHead
   /\ GreenResetsGateOrPending(RebaseCounts([counts EXCEPT !.deaths = 0, !.round = RebaseRound]))
 
@@ -1115,7 +1132,7 @@ QueueMerge ==
 \* #130. The queue head conflicts with base: an update-from-main job is queued.
 QueueConflict ==
   /\ "TQ" \notin Omit
-  /\ state \in {"merge-queue", "waiting-external"}
+  /\ state \in QueueStates
   /\ state' = "updating"
   /\ keep
   /\ flags' = [flags EXCEPT !.left = state]
@@ -1126,7 +1143,7 @@ QueueConflict ==
 \* #130. The PR is closed unmerged.
 QueueClosed ==
   /\ "TQ" \notin Omit
-  /\ \/ state \in {"merge-queue", "waiting-external"}
+  /\ \/ state \in QueueStates
      \/ "TU" \notin Omit /\ state = "updating"
   /\ state' = "abandoned"
   /\ keep
@@ -1230,6 +1247,17 @@ UpdateStuck ==
   /\ keep
   /\ flags' = [flags EXCEPT !.left = "none"]
   /\ counts' = [counts EXCEPT !.updates = 2]
+  /\ QaFollowsHead
+  /\ CiFollowsHead
+
+UpdateRetry ==
+  /\ "TR" \notin Omit
+  /\ state = "stuck"
+  /\ counts.updates = 2
+  /\ state' = "updating"
+  /\ keep
+  /\ \E q \in QueueStates : flags' = [flags EXCEPT !.left = q]
+  /\ counts' = [counts EXCEPT !.updates = 1]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -1403,8 +1431,8 @@ Factory ==
   \/ T4ShipQueue \/ QueueMerge \/ QueueConflict \/ QueueClosed
   \/ QueueGoPlan \/ QueueGoBuild
   \/ UpdateTrivial \/ UpdateNonTrivial \/ UpdateFailed \/ UpdateStuck
-  \/ UpdateCiRed \/ UpdateCiRedStuck \/ UpdateAsk
-  \/ RebaseQueued \/ RebaseReady
+  \/ UpdateCiRed \/ UpdateCiRedStuck \/ UpdateAsk \/ UpdateRetry
+  \/ RebaseQueued \/ RebaseReady \/ RebaseReturn
   \/ StackHold \/ StackRetarget
   \/ QaStart \/ QaPass \/ QaPartial \/ QaFail \/ QaNotRequired \/ QaEnvFail \/ QaEnvFailPark \/ QaBlocked \/ QaBlockedPark \/ QaDriftPark
   \/ End
@@ -1487,7 +1515,7 @@ QuestionResumes ==
   /\ paused = "qa" => flags.questionsDone /\ cap \in {1, 3}
   /\ paused = "repeat" => flags.questionsDone /\ cap \in {1, 3} /\ counts.round >= 1
   /\ paused = "updating" =>
-       flags.questionsDone /\ cap \in {1, 3} /\ flags.left \in {"merge-queue", "waiting-external"}
+       flags.questionsDone /\ cap \in {1, 3} /\ flags.left \in QueueStates
 
 MappedBeforeBuilding ==
   /\ state \in {"planning", "plan-check"} => flags.questionsDone /\ ~flags.planOk
@@ -1503,8 +1531,9 @@ CountersBounded ==
   /\ counts.planGaps = 2 => Prior = "stuck"
   /\ counts.deaths = 2 => Prior = "stuck"
   /\ counts.updates = 2 => Prior = "stuck"
-  /\ counts.updates = 1 => InUpdate \/ Prior \in {"merge-queue", "waiting-external"}
-  /\ flags.left # "none" <=> InUpdate
+  /\ counts.updates = 1 => InUpdate \/ Prior \in QueueStates
+  /\ InUpdate => flags.left \in QueueStates
+  /\ flags.left # "none" => InUpdate \/ flags.rebase \in {"capped", "other"}
   /\ ~Conv => counts.flat = 0 /\ counts.revised = 0
   /\ counts.revised = 0 => counts.flat = 0
   /\ counts.round = 0 => counts.revised = 0
@@ -1682,6 +1711,10 @@ RebaseDecided ==
   /\ state \in RebaseFrom => ENABLED RebaseQueued
   /\ state = "fixing" /\ flags.rebase \in {"capped", "other"} => ENABLED RebaseReady
 
+RebaseReturns ==
+  state = "fixing" /\ flags.left \in RebaseReturnTo =>
+    ENABLED (RebaseReturn /\ state' = flags.left /\ flags'.covered = (flags.left # "capped"))
+
 StackDecided ==
   StackWaits => ENABLED StackRetarget /\ ENABLED StackHold
 
@@ -1689,11 +1722,11 @@ StackSpendsNoRound ==
   [][StackRetarget => counts'.round = counts.round /\ counts'.extra = counts.extra]_vars
 
 RebaseSpendsNoRound ==
-  [][RebaseQueued => counts'.round = counts.round /\ counts'.extra = counts.extra]_vars
+  [][(RebaseQueued \/ RebaseReturn) => counts'.round = counts.round /\ counts'.extra = counts.extra]_vars
 
 UpdateMove ==
   \/ QueueConflict \/ UpdateTrivial \/ UpdateNonTrivial \/ UpdateFailed \/ UpdateStuck
-  \/ UpdateCiRed \/ UpdateCiRedStuck \/ UpdateAsk
+  \/ UpdateCiRed \/ UpdateCiRedStuck \/ UpdateAsk \/ UpdateRetry
 
 UpdateSpendsNoRound ==
   [][UpdateMove => counts'.round = counts.round /\ counts'.extra = counts.extra]_vars
@@ -1743,6 +1776,8 @@ UpdateDecided ==
   /\ state = "updating" /\ counts.gate = 2 => ENABLED (UpdateCiRedStuck /\ counts'.gate = 3)
   /\ state = "updating" /\ counts.updates = 0 => ENABLED UpdateFailed
   /\ state = "updating" /\ counts.updates = 1 => ENABLED UpdateStuck
+  /\ state = "stuck" /\ counts.updates = 2 =>
+       ENABLED (UpdateRetry /\ state' = "updating" /\ counts'.updates = 1)
 
 T9Decided ==
   /\ AllowPostMerge /\ state = "merged" => ENABLED T9PostMerge
@@ -1949,8 +1984,7 @@ ChartAbandoned ==
 \* only rebases after a REVISE are drawn, to stay under statechart's
 \* 500-state drawing limit. The rebase in fixing is a self-loop the chart
 \* does not draw. Naming RebaseQueued here bounds nothing under TLC 1.7.4, so
-\* the constraint names the step's effect. A rebase is drawn up to the fixing
-\* it starts. Its ready is the fixing to review arrow every ready draws.
+\* the constraint names the step's effect.
 ChartRebase ==
   /\ (/\ state' = "fixing"
       /\ state \in RebaseFrom
@@ -1959,12 +1993,13 @@ ChartRebase ==
       /\ counts'.extra = counts.extra
       /\ counts'.gate = 0
       /\ counts'.deaths = 0)
-     => state # "fixing" /\ counts.round >= 1
-  /\ flags.rebase = "none"
+     => state # "fixing" /\ (counts.round = 1 \/ state = "capped")
+  /\ flags.rebase = "none" \/ (state' = flags.left /\ flags'.rebase = "none")
 
 \* #4719, #4721. Draw first-round updates on the direct build path to stay
 \* under statechart's 500-state drawing limit.
 ChartUpdate ==
-  state' = "updating" /\ state # "updating" => counts.round = 0 /\ ~flags.planOk
+  state' = "updating" /\ state # "updating" =>
+    state # "stuck" /\ counts.round = 0 /\ ~flags.planOk
 
 ====

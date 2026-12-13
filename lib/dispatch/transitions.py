@@ -49,21 +49,15 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     # lib/dispatch/holds.py:474
     (("awaiting-ok",), ("building",), ("hold-changes",)),
     # lib/dispatch/holds.py:284
-    (("review", "fixing", "merge-queue", "waiting-external"), ("awaiting-ok",), ("hold-gate",)),
+    (("review", "merge-queue", "waiting-external"), ("awaiting-ok",), ("hold-gate",)),
     # lib/dispatch/holds.py:369
     (("building", "ship"), ("fixing",), ("held-base-update",)),
-    # lib/dispatch/verdict/carry.py:76 and lib/dispatch/ready.py:1751
-    (
-        ("fixing",),
-        ("awaiting-ok", "capped", "handed-off", "merge-queue", "waiting-external"),
-        ("retarget-carry", "rebase-noop"),
-    ),
     # lib/dispatch/ship.py:279,305
     (("awaiting-ok", "building", "merge-queue", "waiting-external"), ("ship",), ("ship-intent", "ship-hold")),
     # lib/dispatch/ship.py:672
     (("building",), ("handed-off",), ("handoff-reconcile",)),
     # lib/dispatch/ship.py:683
-    (("building", "fixing", "review"), ("merge-queue", "waiting-external", "handed-off"), ("ship-state",)),
+    (("building", "review"), ("merge-queue", "waiting-external", "handed-off"), ("ship-state",)),
     (("awaiting-ok", "merge-queue"), ("waiting-external",), ("ship-state",)),
     (("merge-queue",), ("handed-off",), ("ship-state",)),
     (("waiting-external",), ("merge-queue",), ("ship-state",)),
@@ -91,7 +85,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     (("planning", "plan-check", "building", "ship", "blocked", "stuck"), ("fixing",), ("retry",)),
     (
         (
-            "planning", "plan-check", "building", "review", "fixing",
+            "planning", "plan-check", "building", "review",
             "updating", "merge-queue", "waiting-external",
             "capped", "blocked", "handed-off", "waiting-max", "stuck",
         ),
@@ -102,14 +96,14 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
         (
             "planning", "plan-check", "building", "review", "fixing",
             "awaiting-ok", "ship",
-            "capped", "blocked", "handed-off", "stuck",
+            "capped", "blocked", "handed-off",
         ),
         ("updating",),
         ("retry",),
     ),
     (
         (
-            "planning", "plan-check", "building", "review", "fixing", "waiting-external",
+            "planning", "plan-check", "building", "review", "waiting-external",
             "capped", "blocked", "handed-off", "waiting-max", "stuck",
         ),
         ("merge-queue",),
@@ -117,7 +111,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     ),
     (
         (
-            "planning", "plan-check", "building", "review", "fixing",
+            "planning", "plan-check", "building", "review",
             "awaiting-ok", "merge-queue",
             "capped", "blocked", "handed-off", "waiting-max", "stuck",
         ),
@@ -168,7 +162,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     (
         (
             "intake", "questions", "refused", "abandoned", "planning", "plan-check",
-            "building", "review", "fixing", "updating", "merge-queue",
+            "building", "review", "updating", "merge-queue",
             "handed-off-externally", "post-merge",
         ),
         ("handed-off",),
@@ -180,14 +174,14 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     (("intake", "questions", "refused", "post-merge"), ("abandoned",), ("t5-abandoned",)),
     # lib/dispatch/jobs.py:283
     (
-        ("planning", "plan-check", "building", "review", "fixing", "updating", "merge-queue", "post-merge"),
+        ("planning", "plan-check", "building", "review", "updating", "merge-queue", "post-merge"),
         ("handed-off",),
         ("answers-handoff",),
     ),
     # lib/dispatch/linear_states.py:367
     (("post-merge",), ("abandoned",), ("linear-canceled",)),
     # lib/dispatch/verdict/t3.py:297,394 and lib/dispatch/verdict/repeat.py:497
-    (("fixing", "merge-queue", "waiting-external", "ship"), ("capped",), ("t3",)),
+    (("merge-queue", "waiting-external", "ship"), ("capped",), ("t3",)),
     (("ship",), ("fixing",), ("t3",)),
     (("merge-queue", "waiting-external", "ship"), ("waiting-max",), ("t3-unsat", "t3-repeat")),
 )
