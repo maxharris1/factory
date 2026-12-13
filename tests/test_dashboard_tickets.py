@@ -457,6 +457,23 @@ def test_script_matches_server_markup_across_snapshots(tmp_path: Path, request, 
 
 
 @needs_node
+def test_ship_order_requires_review_on_the_same_path(tmp_path: Path, seeded: dict) -> None:
+    edges = [
+        ("intake", "review"), ("intake", "waiting-max"), ("intake", "fixing"),
+        ("waiting-max", "updating"), ("fixing", "ship"),
+        ("review", "fixing"), ("review", "waiting-max"), ("review", "merge-queue"),
+        ("merge-queue", "waiting-external"),
+    ]
+    snapshot = copy.deepcopy(seeded)
+    snapshot["statechart"]["edges"] = [{"from": a, "to": b, "label": ""} for a, b in edges]
+    script = render_static_assets(snapshot)["app.js"]
+    out = run_harness(tmp_path, POLL_HARNESS, script, snapshot, "tickets", ["mc-tk-body"], [])
+    expected = "merge-queue · ship · updating · waiting-external"
+    assert expected in out["html"]["mc-tk-body"]
+    assert expected in _panel_body(render_page(snapshot, "tickets.html"))
+
+
+@needs_node
 def test_live_poll_updates_board_and_preserves_panel_heading(tmp_path: Path, seeded: dict, empty: dict) -> None:
     later = copy.deepcopy(empty)
     later["generated_at_epoch"] = seeded["generated_at_epoch"] + 5
