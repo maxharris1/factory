@@ -156,6 +156,7 @@ case $cfg in
   CiResume.cfg) {ci_resume} ;;
   OrchestratorLiveness.cfg) {liveness} ;;
   no-fairness.cfg) {no_fairness} ;;
+  external-wait.cfg) {external_wait} ;;
 esac
 exit 0
 """
@@ -206,6 +207,7 @@ def fixture_breaks(**override: str) -> dict[str, str]:
     cases["ci_resume"] = CI_PROBE_HOLDS
     cases["liveness"] = LIVENESS_HOLDS
     cases["no_fairness"] = NO_FAIRNESS_BREAKS
+    cases["external_wait"] = "breaks ExternalWaitEnds '1. waiting-external'"
     cases.update(override)
     return {"stack_rules": STACK_RULES, **cases}
 
@@ -246,7 +248,7 @@ def test_check_sh_fails_when_the_break_trace_ends_elsewhere(
 
     if passes:
         assert result.returncode == 0, result.stderr
-        assert "20/22 model transitions export" in result.stdout
+        assert "20/23 model transitions export" in result.stdout
         assert "statechart ok" in result.stdout
         assert json.loads((tmp_path / "transitions.json").read_text())["transitions"] == [["intake", "planning"]]
     else:
@@ -763,7 +765,7 @@ def test_check_sh_check_passes_when_fresh(tmp_path: Path) -> None:
     result = run_check(env, "--check")
 
     assert result.returncode == 0, result.stderr
-    assert "20/22 model transitions export" in result.stdout
+    assert "20/23 model transitions export" in result.stdout
     assert "statechart ok" in result.stdout
     assert target.read_bytes() == written
 
@@ -843,6 +845,7 @@ def test_check_sh_runs_the_liveness_steps(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "liveness under weak fairness" in result.stdout
     assert "fixture with no fairness" in result.stdout
+    assert "fixture waiting on an external approver" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -872,22 +875,29 @@ def test_check_sh_fails_when_the_liveness_check_does_not_hold(
     assert message in result.stderr
 
 
-def test_check_sh_fails_when_the_no_fairness_fixture_does_not_break(tmp_path: Path) -> None:
-    env = passing_env(tmp_path, no_fairness="printf '## Rules that hold\\nNoSilentStall\\n' > \"$out/report.md\"")
+@pytest.mark.parametrize(
+    ("fixture", "rule"),
+    [("no-fairness", "NoSilentStall"), ("external-wait", "ExternalWaitEnds")],
+)
+def test_check_sh_fails_when_a_liveness_fixture_does_not_break(
+    tmp_path: Path, fixture: str, rule: str
+) -> None:
+    holds = f"printf '## Rules that hold\\n{rule}\\n' > \"$out/report.md\""
+    env = passing_env(tmp_path, **{fixture.replace("-", "_"): holds})
 
-    result = run_check(env)
+    result = run_check(env, "liveness")
 
     assert result.returncode != 0
-    assert "no-fairness exited 0, expected 1" in result.stderr
+    assert f"{fixture} exited 0, expected 1" in result.stderr
 
 
 def steps_run(stdout: str) -> list[int]:
-    return [int(n) for n in re.findall(r"^(\d+)/22 ", stdout, re.M)]
+    return [int(n) for n in re.findall(r"^(\d+)/23 ", stdout, re.M)]
 
 
 @pytest.mark.parametrize("args", [["safety"], ["--check", "safety"], ["safety", "--check"]])
 def test_check_sh_safety_runs_steps_1_to_20(tmp_path: Path, args: list[str]) -> None:
-    env = passing_env(tmp_path, liveness="exit 1", no_fairness="exit 1")
+    env = passing_env(tmp_path, liveness="exit 1", no_fairness="exit 1", external_wait="exit 1")
     if "--check" in args:
         assert run_check(env, "safety").returncode == 0
 
@@ -898,13 +908,13 @@ def test_check_sh_safety_runs_steps_1_to_20(tmp_path: Path, args: list[str]) -> 
     assert result.stdout.endswith("statechart ok\n")
 
 
-def test_check_sh_liveness_runs_steps_21_and_22(tmp_path: Path) -> None:
+def test_check_sh_liveness_runs_steps_21_to_23(tmp_path: Path) -> None:
     env = passing_env(tmp_path, convergence="exit 1", ci_resume="exit 1")
 
     result = run_check(env, "liveness")
 
     assert result.returncode == 0, result.stderr
-    assert steps_run(result.stdout) == [21, 22]
+    assert steps_run(result.stdout) == [21, 22, 23]
     assert result.stdout.endswith("statechart ok\n")
     assert not (tmp_path / "transitions.json").exists()
 
