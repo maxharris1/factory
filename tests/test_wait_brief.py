@@ -945,32 +945,45 @@ def test_system_message_matches_parse_brief_schema_contract(why):
     assert re.search(r"recommended: null[^\n]*`is_default: false`", content) is not None
 
 
+QA_RUN_EVIDENCE = ["/qa/runs/", "0a1b2c3d4e5f6a7b", "8c9d0e1f2a3b4c5d"]
 STOP_FIXTURES = {
     "blocked-qa": (
         "qa-parked",
-        {"why": "qa-parked", "history": {"qa_runs": [{"head": "abc1234", "result": "doctor-failed"}] * 2},
+        BriefInput(
+            goal="Ship the change.",
+            criteria=("ac-1 (review): the upload parser rejects empty files.",),
+            comment=TriggerComment(
+                body="QA BLOCKED on abc1234: the doctor got 401 from the staging login; no journey ran.",
+                author="qa-bot",
+            ),
+        ),
+        {"why": "qa-parked",
+         "history": {"round": 1, "round_cap": 2, "retries": 1,
+                     "qa": {"result": "BLOCKED", "passed": 0, "total": 1, "evidence": QA_RUN_EVIDENCE}},
          "substance": {"head": "abc1234"}},
         {
-            "tldr": "QA cannot log in on head abc1234, so the upload journey never ran.",
+            "tldr": "QA cannot log in to staging on head abc1234, so the upload journey never ran.",
             "decision_prompt": "Waive QA for abc1234 or supply a test login?",
             "why_it_matters": "The ticket cannot merge until QA passes or is waived.",
-            "recommended": {"kind": "action", "id": "waive-qa", "reason": "Unit proof covers the change."},
+            "recommended": {"kind": "action", "id": "waive-qa",
+                            "reason": "The only criterion, ac-1, is proved by review, not QA."},
             "choices": [
                 {"label": "Waive QA", "detail": "", "reply_text": "Waive QA for abc1234.", "is_default": False},
                 {"label": "Give a login", "detail": "", "reply_text": "Use the staging QA login.", "is_default": False},
             ],
             "action_context": {
-                "disputed_fact": "Whether QA can reach the upload page without a login.",
-                "prior_attempts": "Two QA runs on abc1234 both stopped at the doctor.",
-                "evidence": "QA run on head abc1234: doctor-failed.",
+                "disputed_fact": "Whether QA can reach the upload page without a staging login.",
+                "prior_attempts": "One retry; the QA run on abc1234 ended BLOCKED with 0 of 1 journeys run.",
+                "evidence": f"QA run {' '.join(QA_RUN_EVIDENCE)}: the doctor got 401 from the staging login.",
             },
             "confidence": "medium",
         },
-        "abc1234",
+        lambda packet: " ".join(packet["history"]["qa"]["evidence"]),
     ),
     "ambiguity": (
         "question",
-        {"why": "question", "history": {},
+        BriefInput(goal="Ship the change."),
+        {"why": "question", "history": {"round": 0, "round_cap": 2, "retries": 0},
          "substance": {"questions": [{"text": "Per-repo or global cap?", "options": ["Per repo", "Global"],
                                       "default": None}], "asked_on": "github"}},
         {
@@ -984,47 +997,54 @@ STOP_FIXTURES = {
             ],
             "action_context": {
                 "disputed_fact": "Whether the 2 GB cache cap applies per repo or globally.",
-                "prior_attempts": "None; this is the first question on the ticket.",
+                "prior_attempts": "None; round 0 with no retries.",
                 "evidence": "Builder question: Per-repo or global cap?",
             },
             "confidence": "medium",
         },
-        "Per-repo or global cap?",
+        lambda packet: packet["substance"]["questions"][0]["text"],
     ),
     "exhausted-retries": (
         "capped",
-        {"why": "capped", "history": {"rounds": [{"verdict": "request-changes", "finding": "F2"}] * 3},
+        BriefInput(goal="Ship the change."),
+        {"why": "capped", "history": {"round": 3, "round_cap": 3, "retries": 0},
          "substance": {"finding_ids": ["F2"], "qa_failed": [], "engine_outcome": "escalated"}},
         {
             "tldr": "Three fix rounds have not cleared finding F2 and the round cap is spent.",
             "decision_prompt": "Split F2 into its own ticket or give one more round?",
-            "why_it_matters": "Every other finding is fixed; F2 alone holds the merge.",
+            "why_it_matters": "F2 alone holds the merge and no round is left.",
             "recommended": {"kind": "action", "id": "split-stop", "reason": "Three rounds show F2 is its own task."},
             "choices": [],
             "action_context": {
                 "disputed_fact": "Whether finding F2 is a defect in this change.",
-                "prior_attempts": "Three fix rounds each ended with request-changes on F2.",
+                "prior_attempts": "Round 3 of 3 ended with F2 still open.",
                 "evidence": "Finding F2; engine outcome escalated.",
             },
             "confidence": "high",
         },
-        "F2",
+        lambda packet: packet["substance"]["finding_ids"][0],
     ),
 }
 
 
+def _rendered_packet(content):
+    history = re.search(r"^History:\n(.*?)\n\nSubstance:\n", content, re.S | re.M).group(1)
+    substance = re.search(r"^Substance:\n(\{.*?^\})", content, re.S | re.M).group(1)
+    return {"history": json.loads(history), "substance": json.loads(substance)}
+
+
 @pytest.mark.parametrize("name", STOP_FIXTURES)
 def test_stop_fixtures_give_one_actionable_decision(name):
-    why, packet, reply, cited = STOP_FIXTURES[name]
-    system, user = build_messages(BriefInput(goal="Ship the change."), packet)
+    why, brief_in, packet, reply, reference = STOP_FIXTURES[name]
+    system, user = build_messages(brief_in, packet)
     brief = parse_brief(json.dumps(reply), why)
 
     assert isinstance(brief, Brief)
     for key in DECISION_FACTS:
         assert f"`{key}`" in system["content"]
         assert brief.action_context[key].strip()
+    cited = reference(_rendered_packet(user["content"]))
     assert cited in brief.action_context["evidence"]
-    assert cited in user["content"]
     assert brief.decision_prompt.endswith("?")
     assert brief.recommended is not None
     if brief.recommended.kind == "action":
@@ -1033,12 +1053,29 @@ def test_stop_fixtures_give_one_actionable_decision(name):
         assert [choice.label for choice in brief.choices if choice.is_default] == [brief.recommended.id]
 
 
+def test_blocked_qa_fixture_cites_its_run_evidence_and_supports_each_claim():
+    why, brief_in, packet, reply, reference = STOP_FIXTURES["blocked-qa"]
+    _, user = build_messages(brief_in, packet)
+    brief = parse_brief(json.dumps(reply), why)
+    evidence = brief.action_context["evidence"]
+
+    assert reference(_rendered_packet(user["content"])) == " ".join(QA_RUN_EVIDENCE)
+    assert " ".join(QA_RUN_EVIDENCE) in evidence
+    for claim in ("401 from the staging login", "BLOCKED", "ac-1 (review)"):
+        assert claim in user["content"]
+    assert "401 from the staging login" in evidence
+    assert "ac-1" in brief.recommended.reason
+
+
 @pytest.mark.parametrize("why", WHYS)
 def test_system_message_pins_one_decision_and_hold_authority(why):
     content = build_messages(BriefInput(goal="Ship fix."), {"why": why})[0]["content"]
 
     for key in DECISION_FACTS:
         assert f"`{key}`" in content
+    assert re.search(r"evidence link that proves the fact, copied verbatim", content)
+    assert "`history.qa.evidence` parts joined by spaces" in content
+    assert "a head or result alone is not evidence" in content
     assert re.search(r"already decided this stop, never ask it again", content)
     assert re.search(r"only options that can still work", content)
     assert re.search(r"keep `recommended: null` for consequential calls", content)
