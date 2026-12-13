@@ -316,8 +316,9 @@ def test_reports_offending_field_for_invalid_journeys() -> None:
         skill_dir="skills/factory/verify-factory",
         journeys=(FeatureJourney("inbox-empty", "skills/factory/verify-factory/features/inbox-empty.md"),),
     )
+    unblocked_ui = UI_SLICE_DRAFT.replace("Depends on: #12, maxharris1/other#34", "Depends on: none")
     contradicted = preview_ticket(
-        UI_SLICE_DRAFT,
+        unblocked_ui,
         repo=REPO,
         factory=_factory(verify="verify-factory"),
         feature_map=fmap,
@@ -325,6 +326,16 @@ def test_reports_offending_field_for_invalid_journeys() -> None:
     codes_and_fields = [(d.code, d.field) for d in contradicted.defects]
     assert ("features-unknown", "Features") in codes_and_fields
     assert ("features-exists", "Features") in codes_and_fields
+
+    blocked_contradicted = preview_ticket(
+        UI_SLICE_DRAFT,
+        repo=REPO,
+        factory=_factory(verify="verify-factory"),
+        feature_map=fmap,
+    )
+    assert ("features-exists", "Features") in [(d.code, d.field) for d in blocked_contradicted.defects]
+    assert ("features-unknown", "Features") not in [(d.code, d.field) for d in blocked_contradicted.defects]
+    assert ("features-unknown-pending", "Features") in [(w.code, w.field) for w in blocked_contradicted.warnings]
 
 
 @pytest.mark.parametrize(
@@ -592,3 +603,292 @@ Depends on the caller passing the draft string.
     assert ("no-criteria", "Acceptance criteria") in codes_and_fields
     assert not any(code == "criteria-clipped" for code, _ in codes_and_fields)
 
+
+@pytest.mark.parametrize(
+    ("header", "expected_field", "expected_value"),
+    [
+        ("Depends on: #12, other#34", "Depends on", "other#34"),
+        ("Blocked by: #12, other#34", "Blocked by", "other#34"),
+        ("Conflicts with: #12, other#34", "Conflicts with", "other#34"),
+        ("Depends on #12, other#34", "Depends on", "other#34"),
+        ("Depends on: none, #oops", "Depends on", "#oops"),
+        ("Blocked by: none, #oops", "Blocked by", "#oops"),
+        ("Conflicts with: none, #oops", "Conflicts with", "#oops"),
+        ("Depends on: none, #12", "Depends on", "none"),
+        ("Depends on: none, 123", "Depends on", "123"),
+        ("Depends on: #12, a/b/c#34", "Depends on", "a/b/c#34"),
+        ("Depends on: #12, /repo#34", "Depends on", "/repo#34"),
+        ("Depends on: #12, owner/#34", "Depends on", "owner/#34"),
+        ("Depends on: #12, PR#34", "Depends on", "PR#34"),
+        ("Depends on: #12, #34#56", "Depends on", "#34#56"),
+        ("Depends on: #12, #34/#56", "Depends on", "#34/#56"),
+        ("Depends on: #12, github.com/owner/other/issues/34", "Depends on", "github.com/owner/other/issues/34"),
+        ("Depends on: #12, owner/other/issues/34", "Depends on", "owner/other/issues/34"),
+    ],
+)
+def test_bad_references_with_valid_refs_and_non_standalone_none(
+    header: str, expected_field: str, expected_value: str
+) -> None:
+    if header.startswith("Depends on"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    assert res.ok is False
+    matches = [
+        d for d in res.defects
+        if d.code == "bad-reference" and d.field == expected_field and d.value == expected_value
+    ]
+    assert matches, f"expected bad-reference({expected_field!r}, {expected_value!r}), got {res.defects}"
+
+
+def test_standalone_none_variants_still_pass() -> None:
+    for line in ("Depends on: none", "Depends on: none.", "Depends on: `none`"):
+        res = preview_ticket(BUG_DRAFT.replace("Depends on: none", line), repo="home/repo")
+        assert res.ok is True, f"{line!r} produced {res.defects}"
+
+
+@pytest.mark.parametrize(
+    ("mutated_body", "expected_field"),
+    [
+        (f"__Design ref__: <url-or-path>\n{BUG_DRAFT}", "Design ref"),
+        (f"__Design ref:__ <url-or-path>\n{BUG_DRAFT}", "Design ref"),
+        (f"**Design ref:** <url-or-path>\n{BUG_DRAFT}", "Design ref"),
+        (f"**Design ref: <url-or-path>**\n{BUG_DRAFT}", "Design ref"),
+        (BUG_DRAFT.replace("Plan first: no", "Plan first (yes/no): <yes|no>"), "Plan first"),
+        (BUG_DRAFT.replace("Plan first: no", "__Plan first (yes/no)__: <yes|no>"), "Plan first"),
+        (BUG_DRAFT.replace("Plan first: no", "**Plan first (yes/no):** <yes|no>"), "Plan first"),
+        (BUG_DRAFT.replace("Risk: low", "__Risk__: <low|high>"), "Risk"),
+        (BUG_DRAFT.replace("Depends on: none", "- __Depends on__: #<N>"), "Depends on"),
+        (
+            BUG_DRAFT.replace(
+                "Touches: lib/feeder/template.py, tests/test_feeder_template.py",
+                "__Touches__: <path>",
+            ),
+            "Touches",
+        ),
+        (f"__Features__: <journey-id>\n{BUG_DRAFT}", "Features"),
+        (f"__Target branch__: <branch>\n{BUG_DRAFT}", "Target branch"),
+    ],
+)
+def test_placeholders_name_their_field_across_feeder_header_variants(
+    mutated_body: str, expected_field: str
+) -> None:
+    res = preview_ticket(mutated_body, repo="home/repo")
+    assert res.ok is False
+    placeholder_fields = [d.field for d in res.defects if d.code == "unresolved-placeholder"]
+    assert placeholder_fields == [expected_field], f"got {res.defects}"
+
+
+def test_prose_prefix_words_and_dunder_paths_stay_accurate() -> None:
+    prose = BUG_DRAFT.replace(
+        "Stop dropping wrapped list lines when an acceptance criterion spans two lines.",
+        "Risky: <value> and Types: <value>.",
+    )
+    res = preview_ticket(prose, repo="home/repo")
+    assert [(d.field, d.value) for d in res.defects if d.code == "unresolved-placeholder"] == [("Goal", "<value>")]
+
+    dunder = f"Design ref: __init__.svg\n{BUG_DRAFT}"
+    res_dunder = preview_ticket(dunder, repo="home/repo")
+    assert res_dunder.ok is True
+    assert res_dunder.design_refs == ("__init__.svg",)
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_deps", "expected_conflicts"),
+    [
+        (
+            "Depends on: https://github.com/owner/other/issues/34#issuecomment-123",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Depends on: https://github.com/owner/other/pull/34#discussion_r123",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Depends on: https://github.com/owner/other/pull/34/files#diff-abc123",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Depends on: https://github.com/owner/other/issues/34?foo=bar#issuecomment-123",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Depends on: [issue 34](https://github.com/owner/other/issues/34#issuecomment-123)",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Depends on: [owner/other#34](https://github.com/owner/other/issues/34#issuecomment-123)",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Conflicts with: https://github.com/owner/other/pull/34/files#diff-abc123",
+            (),
+            (Ref("github", "owner/other", "34"),),
+        ),
+    ],
+)
+def test_valid_github_issue_links_preserve_feeder_reference_grammar(
+    header: str, expected_deps: tuple[Ref, ...], expected_conflicts: tuple[Ref, ...]
+) -> None:
+    if header.startswith("Depends on:"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    gates = parse_gate_lines(body, "home/repo")
+    assert res.ok is True, f"unexpected defects: {res.defects}"
+    assert res.dependencies == expected_deps == tuple(sorted(gates.blocked_by, key=Ref.sort_key))
+    assert res.conflicts == expected_conflicts == tuple(sorted(gates.conflicts_with, key=Ref.sort_key))
+
+
+def test_url_fragments_do_not_create_spurious_hash_errors_on_linear_or_bad_urls() -> None:
+    linear_frag = BUG_DRAFT.replace(
+        "Depends on: none",
+        "Depends on: https://linear.app/acme/issue/ENG-42#comment-123",
+    )
+    linear_res = preview_ticket(linear_frag, repo="home/repo", factory=_factory(tickets="linear"))
+    assert linear_res.ok is True, f"unexpected defects: {linear_res.defects}"
+
+    oversized_frag = BUG_DRAFT.replace(
+        "Depends on: none",
+        "Depends on: https://github.com/owner/other/issues/12345678901234567890#issuecomment-1",
+    )
+    over_res = preview_ticket(oversized_frag, repo="home/repo")
+    assert len(over_res.defects) == 1
+    assert over_res.defects[0].code == "bad-reference"
+    assert over_res.defects[0].field == "Depends on"
+    assert "issuecomment-1" not in [d.value for d in over_res.defects if d.value and d.value.startswith("#")]
+
+    mixed = BUG_DRAFT.replace(
+        "Depends on: none",
+        "Depends on: https://github.com/owner/other/issues/34#issuecomment-123, #oops",
+    )
+    mixed_res = preview_ticket(mixed, repo="home/repo")
+    assert [(d.code, d.field, d.value) for d in mixed_res.defects] == [("bad-reference", "Depends on", "#oops")]
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "See [Add account](docs/account.md).",
+        "See ![Add account](assets/add-account.png).",
+        "See [Add account](docs/account.md \"Add account\").",
+        "See [Insert row][insert-doc].\n\n[insert-doc]: docs/insert.md",
+        "See [Fill in form][].\n\n[Fill in form]: docs/form.md",
+        "See [Replace token].\n\n[Replace token]: docs/token.md",
+    ],
+)
+def test_resolved_markdown_links_do_not_count_as_placeholders(addition: str) -> None:
+    body = BUG_DRAFT.replace(
+        "Stop dropping wrapped list lines when an acceptance criterion spans two lines.",
+        f"Stop dropping wrapped list lines.\n{addition}",
+    )
+    res = preview_ticket(body, repo="home/repo")
+    assert res.ok is True, f"unexpected defects for {addition!r}: {res.defects}"
+
+
+@pytest.mark.parametrize(
+    ("addition", "expected_value"),
+    [
+        ("See [Add account].", "[Add account]"),
+        ("See [Add account]().", "[Add account]"),
+        ("See [Add account][missing-ref].", "[Add account]"),
+        ("See [Add account](<url>).", "<url>"),
+        ("See [TODO](docs/account.md).", "TODO"),
+        ("See [Add account](docs/account.md) and [Insert metric].", "[Insert metric]"),
+    ],
+)
+def test_unresolved_brackets_and_placeholder_link_targets_still_fail(
+    addition: str, expected_value: str
+) -> None:
+    body = BUG_DRAFT.replace(
+        "Stop dropping wrapped list lines when an acceptance criterion spans two lines.",
+        f"Stop dropping wrapped list lines.\n{addition}",
+    )
+    res = preview_ticket(body, repo="home/repo")
+    assert res.ok is False
+    matches = [(d.code, d.field, d.value) for d in res.defects if d.code == "unresolved-placeholder"]
+    assert matches == [("unresolved-placeholder", "Goal", expected_value)]
+
+
+def test_predecessor_supplied_journeys_match_feeder_conditional_handling() -> None:
+    from tests.test_feeder_template import bulk_export_children
+
+    second = bulk_export_children(None, None)[1]
+    blocked_res = preview_ticket(second, repo="home/repo", feature_ids=("create-note", "search"))
+    assert blocked_res.ok is True
+    assert blocked_res.intake_accepted is True
+    assert blocked_res.defects == ()
+    assert [(w.code, w.field) for w in blocked_res.warnings] == [("features-unknown-pending", "Features")]
+    assert "#8" in blocked_res.warnings[0].message
+    assert "bulk-export" in blocked_res.warnings[0].message
+
+    unblocked_res = preview_ticket(
+        second.replace("Depends on: #8", "Depends on: none"),
+        repo="home/repo",
+        feature_ids=("create-note", "search"),
+    )
+    assert unblocked_res.ok is False
+    assert unblocked_res.intake_accepted is False
+    assert [(d.code, d.field) for d in unblocked_res.defects] == [("features-unknown", "Features")]
+    assert unblocked_res.warnings == ()
+
+    linear_draft = second.replace("Depends on: #8", "Depends on: ENG-8")
+    linear_open = preview_ticket(
+        linear_draft,
+        repo="home/repo",
+        factory=_factory(tickets="linear"),
+        feature_ids=("create-note", "search"),
+        linear_blocked_by=(("ENG-8", "started"),),
+    )
+    assert linear_open.ok is True
+    assert linear_open.intake_accepted is True
+    assert [(w.code, w.field) for w in linear_open.warnings] == [("features-unknown-pending", "Features")]
+
+    linear_done = preview_ticket(
+        linear_draft,
+        repo="home/repo",
+        factory=_factory(tickets="linear"),
+        feature_ids=("create-note", "search"),
+        linear_blocked_by=(("ENG-8", "completed"),),
+    )
+    assert linear_done.ok is False
+    assert linear_done.intake_accepted is False
+    assert [(d.code, d.field) for d in linear_done.defects] == [("features-unknown", "Features")]
+
+    existing_new = preview_ticket(
+        second.replace("Features: bulk-export", "Features: new:search").replace("qa(bulk-export)", "qa(search)"),
+        repo="home/repo",
+        feature_ids=("create-note", "search"),
+    )
+    assert existing_new.ok is False
+    assert existing_new.intake_accepted is False
+    assert ("features-exists", "Features") in [(d.code, d.field) for d in existing_new.defects]
+
+    no_verify = preview_ticket(
+        second,
+        repo="home/repo",
+        factory=_factory(verify=None),
+        feature_ids=("create-note", "search"),
+    )
+    assert no_verify.ok is False
+    assert no_verify.intake_accepted is False
+    assert ("features-no-verify", "Features") in [(d.code, d.field) for d in no_verify.defects]
+
+    bad_syntax = preview_ticket(
+        second.replace("Features: bulk-export", "Features: Bad_Journey!"),
+        repo="home/repo",
+        feature_ids=("create-note", "search"),
+    )
+    assert bad_syntax.ok is False
+    assert bad_syntax.intake_accepted is False
+    assert ("features-unknown", "Features") in [(d.code, d.field) for d in bad_syntax.defects]

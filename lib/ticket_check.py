@@ -7,7 +7,7 @@ dispatch, disk I/O, or fixture-existence checks.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -18,7 +18,7 @@ from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence
 from lib.factory_md import FactoryConfig
 from lib.feeder.gates import PlanMode, plan_mode_for
 from lib.feeder.template import BODY_LIMIT, parse_intake, ui_surface_warnings
-from lib.feeder_gates import Ref, github_refs, is_main_fix, parse_gate_lines
+from lib.feeder_gates import Progress, Ref, github_refs, is_main_fix, linear_status, parse_gate_lines
 from lib.journeys import NO_VERIFY, FeatureMap, Journey, map_problems, qa_tag
 
 CriterionOwner = Literal["review", "qa", "operator"]
@@ -62,37 +62,57 @@ _HEADER_NAMES: dict[str, str] = {
 }
 
 _HEADER_LINE = re.compile(
-    r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*"
+    r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?"
+    r"(?P<open>\*\*|__)?\s*"
     r"(?P<kind>risk|plan\s+first(?:\s*\(yes\s*/\s*no\))?|depends\s+on|blocked\s+by|"
-    r"conflicts\s+with|touches|type|target\s+branch|features|design\s+ref)\b(?P<rest>.*)$",
+    r"conflicts\s+with|touches|type|target\s+branch|features|design\s+ref)"
+    r"(?:\s*(?P<close>\*\*|__))?"
+    r"(?:"
+    r"\s*(?P<colon>:)(?(open)(?(close)|(?P<after>(?P=open))?))\s*(?P<colon_val>.*)"
+    r"|\s+(?P<bare_val>.*)"
+    r")$",
     re.IGNORECASE,
 )
-_GATE_LEAD = re.compile(r"^[\s:*_]*")
-_NONE_VALUE = re.compile(r"^none(?=$|[\s.,;:()\]])", re.IGNORECASE)
+_WRAPPED_EMPHASIS = re.compile(r"^(\*\*|__)(?P<inner>.+)\1$")
+_STANDALONE_NONE = re.compile(r"^[`'\"]?none[`'\"]?\.?$", re.IGNORECASE)
+_STARTS_WITH_NONE = re.compile(r"^[`'\"]?none\b", re.IGNORECASE)
 _LINEAR_KEY = re.compile(r"\b[A-Z][A-Z0-9]*-\d+\b")
 _LINEAR_ISSUE_URL = re.compile(
-    r"https?://linear\.app/[^/\s()]+/issue/[A-Z][A-Z0-9]*-\d+(?:/[^\s()]*)?",
+    r"https?://linear\.app/[^/\s()]+/issue/[A-Z][A-Z0-9]*-\d+(?:[/?#][^\s,;)\]>]*)?",
     re.IGNORECASE,
 )
 _VALID_GH_URL = re.compile(
-    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d{1,18}(?:\b|$)",
+    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d{1,18}(?:[/?#][^\s,;)\]>]*|(?=[\s,;)\]>.:!?]|$))",
+    re.IGNORECASE,
+)
+_VALID_GH_MD_LINK = re.compile(
+    r"\[[^\]\n#]*\]\(\s*"
+    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d{1,18}(?:[/?#][^\s,;)\]>]*)?"
+    r"\s*\)",
+    re.IGNORECASE,
+)
+_VALID_LINEAR_MD_LINK = re.compile(
+    r"\[[^\]\n#]*\]\(\s*"
+    r"https?://linear\.app/[^/\s()]+/issue/[A-Z][A-Z0-9]*-\d+(?:[/?#][^\s,;)\]>]*)?"
+    r"\s*\)",
     re.IGNORECASE,
 )
 _OVERSIZED_REF = re.compile(
-    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d{19,}"
-    r"|(?<![\w/.-])[\w.-]+/[\w.-]+#\d{19,}"
-    r"|(?<![\w/&#])#\d{19,}",
+    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d{19,}[^\s,;)\]>]*"
+    r"|(?<![\w/.-])[\w.-]+/[\w.-]+#\d{19,}[^\s,;)\]>]*"
+    r"|(?<![\w/&#])#\d{19,}[^\s,;)\]>]*",
     re.IGNORECASE,
 )
 _BAD_GH_URL = re.compile(
-    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/(?!\d{1,18}(?:\b|$))[^\s,;)<>]*",
+    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/(?!\d{1,18}(?:[/?#\s,;)\]>.:!?]|$))[^\s,;)\]>]*",
     re.IGNORECASE,
 )
-_BAD_HASH_REF = re.compile(
-    r"(?<![\w/.-])[\w.-]+/[\w.-]+#(?![0-9]+\b)[^\s,;.)]*"
-    r"|(?<![\w/&#])#(?![0-9]+\b)[^\s,;.)]*",
+_VALID_HASH_REF = re.compile(r"^(?:[\w.-]+/[\w.-]+)?#\d{1,18}$")
+_SCHEMELESS_REF_URL = re.compile(
+    r"^(?:(?:www\.)?(?:github\.com|linear\.app)/|[\w.-]+/[\w.-]+/(?:issues|pull)/)",
+    re.IGNORECASE,
 )
-_ANY_URL = re.compile(r"https?://[^\s,;)<>]+", re.IGNORECASE)
+_ANY_URL = re.compile(r"https?://[^\s,;)\]>]+", re.IGNORECASE)
 _BARE_NUMBER_REF = re.compile(
     r"(?:^|[\s,])(?:(?:PR|pull\s+request|issue)\s+)?(?P<num>\d+)\b",
     re.IGNORECASE,
@@ -309,9 +329,12 @@ def _heading_plain_text(inline: Token) -> str:
     return "".join(parts).strip()
 
 
-def _visible_lines(body: str) -> list[_VisibleLine]:
+def _visible_lines(body: str) -> tuple[list[_VisibleLine], Mapping[str, object] | None]:
     text = re.sub(r"\r\n?", "\n", body or "")
-    tokens = _MARKDOWN.parse(text)
+    env: dict[str, object] = {}
+    tokens = _MARKDOWN.parse(text, env)
+    raw_refs = env.get("references")
+    references = raw_refs if isinstance(raw_refs, Mapping) else None
     visible: list[_VisibleLine] = []
     section = "body"
     in_comment = False
@@ -348,7 +371,7 @@ def _visible_lines(body: str) -> list[_VisibleLine]:
             for line in stripped.split("\n"):
                 if line.strip():
                     visible.append(_VisibleLine(line, section, blockquote_depth > 0))
-    return visible
+    return visible, references
 
 
 def _normalize_header_name(raw: str) -> str:
@@ -363,11 +386,14 @@ def _match_header(line: str) -> tuple[str, bool, str] | None:
     if match is None:
         return None
     name = _normalize_header_name(match.group("kind"))
-    rest = match.group("rest")
-    lead = _GATE_LEAD.match(rest)
-    separator = lead.group(0) if lead else ""
-    has_colon = ":" in separator
-    value = rest[len(separator):].strip("*_ ").strip()
+    has_colon = match.group("colon") is not None
+    value = (match.group("colon_val") if has_colon else match.group("bare_val")).strip()
+    open_mark = match.group("open")
+    if open_mark and not (match.group("close") or match.group("after")) and value.endswith(open_mark):
+        value = value[: -len(open_mark)].strip()
+    wrapped = _WRAPPED_EMPHASIS.match(value)
+    if wrapped is not None:
+        value = wrapped.group("inner").strip()
     if not has_colon:
         if name not in ("Depends on", "Blocked by", "Conflicts with"):
             return None
@@ -395,11 +421,81 @@ def _is_angle_placeholder(inner: str) -> bool:
     return False
 
 
-def _placeholder_tokens(text: str, *, is_header: bool) -> list[str]:
+def _non_link_text(
+    text: str,
+    *,
+    is_header: bool,
+    references: Mapping[str, object] | None = None,
+) -> str:
+    env: dict[str, object] = {}
+    if references:
+        env["references"] = references
+    tokens = _MARKDOWN.parseInline(text, env)
+    parts: list[str] = []
+
+    def walk(children: Sequence[Token]) -> None:
+        idx = 0
+        total = len(children)
+        while idx < total:
+            token = children[idx]
+            if token.type == "link_open":
+                href = str(token.attrs.get("href", "")).strip()
+                depth = 1
+                inner: list[Token] = []
+                idx += 1
+                while idx < total and depth > 0:
+                    cur = children[idx]
+                    if cur.type == "link_open":
+                        depth += 1
+                    elif cur.type == "link_close":
+                        depth -= 1
+                        if depth == 0:
+                            idx += 1
+                            break
+                    if depth > 0:
+                        inner.append(cur)
+                    idx += 1
+                if href:
+                    parts.append(" ")
+                else:
+                    parts.append("[")
+                    walk(inner)
+                    parts.append("]")
+                continue
+            if token.type == "image":
+                src = str(token.attrs.get("src", "")).strip()
+                parts.append(" " if src else f"[{token.content}]")
+            elif token.type == "text":
+                parts.append(token.content)
+            elif token.type == "code_inline":
+                parts.append(token.content if is_header else " ")
+            elif token.type in ("softbreak", "hardbreak"):
+                parts.append(" ")
+            elif token.children:
+                walk(token.children)
+            idx += 1
+
+    for token in tokens:
+        walk(token.children or ())
+    return "".join(parts)
+
+
+def _placeholder_tokens(
+    text: str,
+    *,
+    is_header: bool,
+    references: Mapping[str, object] | None = None,
+) -> list[str]:
     target = text if is_header else _INLINE_CODE.sub(" ", text)
+    bracket_target = _non_link_text(text, is_header=is_header, references=references)
     found: list[str] = []
-    for pattern in (_REPLACE_WITH, _MUSTACHE, _BRACKET_PLACEHOLDER, _WORD_PLACEHOLDER):
-        for match in pattern.finditer(target):
+    for pattern, source in (
+        (_REPLACE_WITH, target),
+        (_MUSTACHE, target),
+        (_BRACKET_PLACEHOLDER, bracket_target),
+        (_WORD_PLACEHOLDER, target),
+    ):
+        for match in pattern.finditer(source):
             token = match.group(0).strip()
             if token not in found:
                 found.append(token)
@@ -414,6 +510,7 @@ def _placeholder_tokens(text: str, *, is_header: bool) -> list[str]:
 def _mask_placeholders(text: str, tokens: Sequence[str]) -> str:
     masked = text
     for token in tokens:
+        masked = re.sub(rf"(?:[\w.-]+/[\w.-]+)?#{re.escape(token)}", " ", masked)
         masked = masked.replace(token, " ")
     return masked
 
@@ -463,7 +560,7 @@ def _check_gate_references(
             )
         return findings
 
-    if _NONE_VALUE.match(value):
+    if _STANDALONE_NONE.fullmatch(value):
         return findings
 
     masked = _mask_placeholders(value, placeholders).strip()
@@ -480,13 +577,16 @@ def _check_gate_references(
     for match in _OVERSIZED_REF.finditer(masked):
         token = match.group(0)
         _add(token, f"`{field}:` reference `{token}` exceeds the 18-digit GitHub issue/PR limit")
-    for match in _BAD_GH_URL.finditer(masked):
+    remaining = _OVERSIZED_REF.sub(" ", masked)
+
+    for match in _BAD_GH_URL.finditer(remaining):
         token = match.group(0)
         _add(token, f"`{field}:` URL `{token}` does not end in a GitHub issue or PR number")
+    remaining = _BAD_GH_URL.sub(" ", remaining)
 
-    without_urls = _VALID_GH_URL.sub(" ", _BAD_GH_URL.sub(" ", _OVERSIZED_REF.sub(" ", masked)))
+    without_urls = _VALID_GH_URL.sub(" ", _VALID_GH_MD_LINK.sub(" ", remaining))
     if is_linear:
-        without_urls = _LINEAR_ISSUE_URL.sub(" ", without_urls)
+        without_urls = _LINEAR_ISSUE_URL.sub(" ", _VALID_LINEAR_MD_LINK.sub(" ", without_urls))
 
     if has_colon:
         for match in _ANY_URL.finditer(without_urls):
@@ -494,15 +594,21 @@ def _check_gate_references(
             _add(token, f"`{field}:` URL `{token}` is not a supported issue or PR reference")
         without_urls = _ANY_URL.sub(" ", without_urls)
 
-    for match in _BAD_HASH_REF.finditer(without_urls):
-        token = match.group(0)
-        _add(token, f"`{field}:` reference `{token}` is not a valid `#N` or `owner/repo#N` reference")
+    for raw in re.split(r"[\s,;()\[\]]+", without_urls):
+        token = raw.lstrip("`'\"<*").rstrip("`'\">*.!?:")
+        if not token:
+            continue
+        if "#" in token:
+            if not _VALID_HASH_REF.fullmatch(token):
+                _add(token, f"`{field}:` reference `{token}` is not a valid `#N` or `owner/repo#N` reference")
+        elif has_colon and _SCHEMELESS_REF_URL.match(token):
+            _add(
+                token,
+                f"`{field}:` entry `{token}` is not a valid `#N`, `owner/repo#N`, or `https://` issue/PR URL",
+            )
 
     if has_colon:
-        without_valid_refs = _PARENS.sub(
-            " ",
-            re.sub(r"(?<![\w/.-])[\w.-]+/[\w.-]+#\d+|(?<![\w/&#])#\d+", " ", without_urls),
-        )
+        without_valid_refs = _PARENS.sub(" ", re.sub(r"\S*#\S*", " ", without_urls))
         if is_linear:
             without_valid_refs = _LINEAR_KEY.sub(" ", without_valid_refs)
         for match in _BARE_NUMBER_REF.finditer(without_valid_refs):
@@ -513,6 +619,8 @@ def _check_gate_references(
             )
 
         has_valid_ref = bool(github_refs(masked, repo)) or (is_linear and bool(_LINEAR_KEY.search(masked)))
+        if has_valid_ref and _STARTS_WITH_NONE.match(masked) and not findings:
+            _add("none", f"`{field}:` mixes `none` with issue/PR references")
         if not has_valid_ref and not findings:
             _add(
                 value,
@@ -579,8 +687,13 @@ def preview_ticket(
     gates = parse_gate_lines(body, repo)
 
     blocked = set(gates.blocked_by)
+    pending_blockers = set(gates.blocked_by)
     if linear_blocked_by:
-        blocked.update(Ref("linear", repo.lower(), key) for key, _ in linear_blocked_by)
+        for key, state_type in linear_blocked_by:
+            ref = Ref("linear", repo.lower(), key)
+            blocked.add(ref)
+            if linear_status(state_type).progress is not Progress.DONE:
+                pending_blockers.add(ref)
 
     main_fix = is_main_fix(labels)
     plan_mode: PlanMode = (
@@ -594,6 +707,7 @@ def preview_ticket(
     ]
 
     map_defects: list[TicketFinding] = []
+    map_warnings: list[TicketFinding] = []
     if template.journeys:
         if factory is not None and (factory.qa is None or factory.qa.verify is None):
             map_defects.append(TicketFinding("error", NO_VERIFY[0], "Features", NO_VERIFY[1]))
@@ -601,13 +715,30 @@ def preview_ticket(
             known_ids = _known_feature_ids(feature_ids, feature_map)
             if known_ids is not None:
                 for code, reason in map_problems(template.journeys, known_ids):
-                    map_defects.append(TicketFinding("error", code, "Features", reason))
+                    if code == "features-unknown" and pending_blockers:
+                        blocker_labels = ", ".join(
+                            ref.label(repo) for ref in sorted(pending_blockers, key=Ref.sort_key)
+                        )
+                        map_warnings.append(
+                            TicketFinding(
+                                "warning",
+                                "features-unknown-pending",
+                                "Features",
+                                f"{reason}; conditional while waiting on {blocker_labels} "
+                                "(refused at intake only if blockers finish without adding it)",
+                            )
+                        )
+                    else:
+                        map_defects.append(TicketFinding("error", code, "Features", reason))
     defects.extend(map_defects)
     intake_accepted = not template.defects and not map_defects
 
     warnings: list[TicketFinding] = [
-        TicketFinding("warning", "unbounded-criterion", "Out of scope", message)
-        for message in template.warnings
+        *map_warnings,
+        *(
+            TicketFinding("warning", "unbounded-criterion", "Out of scope", message)
+            for message in template.warnings
+        ),
     ]
     if factory is not None and factory.qa is not None:
         for message in ui_surface_warnings(body, gates.touches, factory.qa.paths, template.qa_criteria):
@@ -663,41 +794,40 @@ def preview_ticket(
             )
         )
 
-    visible = _visible_lines(body)
+    visible, references = _visible_lines(body)
     seen_placeholders: set[tuple[str, str]] = set()
     is_linear = factory is not None and factory.tickets == "linear"
 
-    if normalized_title is not None:
-        for token in _placeholder_tokens(normalized_title, is_header=True):
-            if ("title", token) not in seen_placeholders:
-                seen_placeholders.add(("title", token))
+    def _record_placeholders(
+        field_name: str,
+        text: str,
+        *,
+        is_header: bool,
+        link_refs: Mapping[str, object] | None = None,
+    ) -> list[str]:
+        tokens = _placeholder_tokens(text, is_header=is_header, references=link_refs)
+        for token in tokens:
+            if (field_name, token) not in seen_placeholders:
+                seen_placeholders.add((field_name, token))
                 defects.append(
                     TicketFinding(
                         "error",
                         "unresolved-placeholder",
-                        "title",
-                        f"`title` contains unresolved placeholder `{token}`",
+                        field_name,
+                        f"`{field_name}` contains unresolved placeholder `{token}`",
                         value=token,
                     )
                 )
+        return tokens
+
+    if normalized_title is not None:
+        _record_placeholders("title", normalized_title, is_header=True)
 
     for item in visible:
         header = None if item.in_blockquote else _match_header(item.text)
         if header is not None:
             field_name, has_colon, value = header
-            placeholders = _placeholder_tokens(value, is_header=True)
-            for token in placeholders:
-                if (field_name, token) not in seen_placeholders:
-                    seen_placeholders.add((field_name, token))
-                    defects.append(
-                        TicketFinding(
-                            "error",
-                            "unresolved-placeholder",
-                            field_name,
-                            f"`{field_name}` contains unresolved placeholder `{token}`",
-                            value=token,
-                        )
-                    )
+            placeholders = _record_placeholders(field_name, value, is_header=True, link_refs=references)
             defects.extend(
                 _check_gate_references(
                     field_name,
@@ -709,23 +839,12 @@ def preview_ticket(
                 )
             )
         else:
-            for token in _placeholder_tokens(item.text, is_header=False):
-                if (item.section, token) not in seen_placeholders:
-                    seen_placeholders.add((item.section, token))
-                    defects.append(
-                        TicketFinding(
-                            "error",
-                            "unresolved-placeholder",
-                            item.section,
-                            f"`{item.section}` contains unresolved placeholder `{token}`",
-                            value=token,
-                        )
-                    )
+            _record_placeholders(item.section, item.text, is_header=False, link_refs=references)
 
     if not body_over_limit:
         for section, marker in _iter_cut_markers(visible):
             clipped = True
-            if section.casefold() == "acceptance criteria" and not criteria_over_limit:
+            if section.rstrip(":").strip().casefold() == "acceptance criteria" and not criteria_over_limit:
                 defects.append(
                     TicketFinding(
                         "error",
