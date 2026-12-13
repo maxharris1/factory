@@ -77,7 +77,7 @@ def test_dashboard_lane_change_selects_both_loaders_and_their_callers() -> None:
     assert {
         "tests/test_qa_dashboard_lane.py",
         "tests/test_verify_factory_skill.py",
-        "tests/test_dashboard_floor.py",
+        "tests/test_dashboard_mc_browser.py",
         "tests/test_dashboard_http.py",
         "tests/test_dashboard_run_rail.py",
         "tests/test_dashboard_ticket_band.py",
