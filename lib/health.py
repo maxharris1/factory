@@ -178,7 +178,7 @@ from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Literal, NamedTuple, TextIO, TypeVar
 
 from lib import device_sync, job_times, usage_refresh
-from lib.checkout_sha import checkout_sha
+from lib.checkout_sha import STARTED_SHA, checkout_sha
 from lib.dashboard_config import EVERY_MINUTES_MAX
 from lib.device_monitor import remote_target
 from lib.machines_yml import DEFAULT_ORCH_HOST, MachinesConfig, load_machines_yml, orch_host
@@ -339,7 +339,7 @@ def factory_version(root: Path = ROOT) -> str:
     return sha[:12] if sha is not None else "unknown"
 
 
-LOADED_VERSION = factory_version()
+LOADED_VERSION = STARTED_SHA[:12] if STARTED_SHA is not None else "unknown"
 CODE_COMPONENTS = frozenset({POLLER, WAITER, LISTENER, SIGNIN_BROKER, QA_WORKER})
 
 
