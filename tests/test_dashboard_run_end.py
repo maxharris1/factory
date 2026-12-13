@@ -1,10 +1,11 @@
+import sqlite3
 import urllib.parse
 from pathlib import Path
 
 from lib.dashboard import render_static_assets, tickets_json
 from tests.dashboard_test_support import needs_node, run_harness
 from tests.test_dashboard_run_rail import _drawer_lane, _lane_snapshot
-from tests.test_dashboard_run_view import HARNESS, NO_STREAM, RUN, SIGNED_IN, _finished_job, _running, _session
+from tests.test_dashboard_run_view import HARNESS, NO_STREAM, RUN, SIGNED_IN, _finished_job, _rerun, _running, _session
 from tests.test_dashboard_story import LIVE_ROW, STORY_IDS, _live_snapshot, _patched
 from tests.test_dashboard_ticket_view import HASH
 
@@ -23,7 +24,8 @@ ENDED = _patched(HARNESS, [
       const inside = n => n ? n === thread || inside(n.parentNode) : false;
       const buttons = n => n.hidden ? [] : n.children.flatMap(c => c.tagName === 'button' ? [c.textContent] : buttons(c));
       steps.push({ended: {last: last.textContent, heading: find(last, n => n.tagName === 'b')?.textContent,
-        foot: foot.textContent, buttons: buttons(foot), pinned: !inside(foot), hash: location.hash}});
+        foot: foot.textContent, buttons: buttons(foot), pinned: !inside(foot), hash: location.hash,
+        draft: find(foot, n => n.tagName === 'textarea')?.value}});
     } else if (kind === 'type') {
       const foot = find(ids.storyview, n => n.attrs.id === 'run-composer');
       find(foot, n => n.tagName === 'textarea').value = arg;
@@ -126,4 +128,38 @@ def test_no_pr_no_comment_no_ask(tmp_path: Path) -> None:
     for ended in [s["ended"] for s in out["steps"] if "ended" in s]:
         assert ended["heading"] == "How this run ended"
         assert not [b for b in ended["buttons"] if "Comment on the PR" in b]
+    assert not [u for u in out["asks"] if u.startswith("/api/ask")]
+
+
+def test_a_poll_keeps_an_unsent_comment_when_the_later_job_changes(tmp_path: Path) -> None:
+    snapshot, build, _ = _fix_snapshot(tmp_path)
+    later = "c" * 16 + "d" * 16
+    out = _ended(tmp_path, snapshot, HASH + "&job=" + build,
+                 [["click", {"button": COMMENT}], ["type", "please add a test"], ["poll", {}], END,
+                  ["poll", _rerun(snapshot, ["c" * 16, "d" * 16])], END], SIGNED_IN)
+    kept, moved = [s["ended"] for s in out["steps"] if "ended" in s]
+    assert kept["buttons"] == ["Open fix 1 \u00b7 live", COMMENT, "Post"] and kept["draft"] == "please add a test"
+    assert moved["buttons"] == ["Open fix 1 \u00b7 live", COMMENT, "Post"], "the form stays open"
+    assert moved["draft"] == "please add a test"
+    assert moved["foot"].startswith("Next: fix round 1"), "the Next line still comes first"
+    out = _ended(tmp_path, snapshot, HASH + "&job=" + build,
+                 [["poll", _rerun(snapshot, ["c" * 16, "d" * 16])], ["click", {"button": "Open fix 1 \u00b7 live"}], END])
+    (clicked,) = [s["ended"] for s in out["steps"] if "ended" in s]
+    assert clicked["hash"] == HASH + "&job=" + later, "the rebuilt Open button follows the later job"
+
+
+def test_the_sign_in_lane_seeds_an_ended_run_on_a_ticket_without_a_pr(tmp_path: Path) -> None:
+    lane, run, now, _ = _drawer_lane(tmp_path)
+    snapshot = _lane_snapshot(run, now)
+    (ticket,) = [t for t in snapshot["tickets"] if t["ticket_id"] == lane.NO_PR_TICKET]
+    assert (ticket["pr"], ticket["source"]) == (None, f"#{lane.NO_PR_TICKET}")
+    with sqlite3.connect(run / "orch.db") as connection:
+        (build,) = connection.execute(
+            "SELECT id FROM jobs WHERE ticket_id = ? AND action = 'build' AND state = 'failed'", (lane.NO_PR_TICKET,),
+        ).fetchone()
+    where = "#t=" + urllib.parse.quote(f"{lane.REPO}#{lane.NO_PR_TICKET}", safe="") + "&job=" + build
+    out = _ended(tmp_path, snapshot, where, [END, ["poll", {}], END])
+    ended = [s["ended"] for s in out["steps"] if "ended" in s]
+    assert len(ended) == 2 and all(e["heading"] == "How this run ended" for e in ended)
+    assert [e["buttons"] for e in ended] == [[], []], "no Comment on the PR button before or after a poll"
     assert not [u for u in out["asks"] if u.startswith("/api/ask")]
