@@ -1,4 +1,4 @@
-"""The run view in headless Chrome: one fixed column on a phone, the desktop grid at 1280px (#4803)."""
+"""The run view in headless Chrome: one fixed column on a phone, the desktop grid at 1280px (#4803, #4804)."""
 
 from __future__ import annotations
 
@@ -73,6 +73,7 @@ def _handler(closing: threading.Event, session: dict) -> type:
 def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool, session: dict = SESSION):
     snapshot = _job_snapshot(tmp_path)
     _running(snapshot).update({"stoppable": True, "steerable": True})
+    next(t for t in snapshot["tickets"] if t["ticket_id"] == "40")["title"] = "Fit the run view on a phone"
     where = HASH + "&job=" + _finished_job(snapshot, True) if ended else _query(RUNNING)
     root = tmp_path / "site"
     root.mkdir()
@@ -172,9 +173,95 @@ def test_an_ended_run_at_390_pins_its_next_footer_in_view(tmp_path: Path) -> Non
     assert at["head"]["top"] >= 0 and min(at["folds"]) >= 44, at
 
 
+def _tap(chrome, selector: str | None = None, x: float = 0, y: float = 0) -> None:
+    if selector:
+        box = chrome.run(f"(() => {{ const r = document.querySelector({json.dumps(selector)}).getBoundingClientRect(); "
+                         "return {x: r.left + r.width / 2, y: r.top + r.height / 2}; })()")
+        x, y = box["x"], box["y"]
+    for kind in ("mousePressed", "mouseReleased"):
+        chrome.send("Input.dispatchMouseEvent", chrome.session, type=kind, button="left", clickCount=1, x=x, y=y)
+
+
+SHEET = r"""(() => {
+const d = document.querySelector('dialog.rr-sheet');
+if (!d || !d.open) return null;
+const r = d.getBoundingClientRect();
+return {top: r.top, bottom: r.bottom, title: d.querySelector('h2').textContent,
+        band: {title: !!d.querySelector('.tb-title'), state: !!d.querySelector('.tb-state'),
+               panels: d.querySelectorAll('.jd-panel').length},
+        cards: [...d.querySelectorAll('.sd-section:not([hidden]) > summary')].map(n => n.textContent)};
+})()"""
+
+CLOSED = "!(document.querySelector('dialog.rr-sheet') || {}).open"
+
+
+def _closes_three_ways(chrome, opener: str) -> list[dict]:
+    seen = []
+    for close in ("button", "outside", "back"):
+        _tap(chrome, opener)
+        chrome.wait_for("!" + CLOSED, "the sheet")
+        seen.append(chrome.run(SHEET))
+        if close == "button":
+            _tap(chrome, ".rr-sheet-close")
+        elif close == "outside":
+            _tap(chrome, x=195, y=20)
+        else:
+            chrome.run("history.back(), true")
+        chrome.wait_for(CLOSED, f"the sheet closed by its {close}")
+    return seen
+
+
+BAND = r"""(() => {
+const band = document.querySelector('.tb-band'), r = band.getBoundingClientRect(), s = getComputedStyle(band);
+const shown = s => [...band.querySelectorAll(s)].filter(n => n.getClientRects().length);
+return {height: r.height, overflowX: s.overflowX, scrollWidth: band.scrollWidth, clientWidth: band.clientWidth,
+        cells: shown('.tb-cell').map(n => n.getBoundingClientRect().height), opener: shown('.tb-open').length,
+        hidden: ['.tb-title', '.tb-state', '.jd-panel'].every(c => !shown(c).length),
+        tops: new Set(shown('.tb-open, .tb-cell').map(n => n.getBoundingClientRect().top)).size,
+        page: {width: document.scrollingElement.scrollWidth, height: document.scrollingElement.scrollHeight}};
+})()"""
+
+
+def test_a_live_run_at_390_shows_its_band_as_one_row_whose_id_opens_a_sheet(tmp_path: Path) -> None:
+    with _run_view_page(tmp_path, 390, 844, ended=False) as chrome:
+        chrome.run("(() => { const s = document.querySelector('.tb-strip'); for (let i = 0; i < 8; i++) "
+                   "s.append(s.lastElementChild.cloneNode(true)); return true; })()")
+        band = chrome.run(BAND)
+        sheets = _closes_three_ways(chrome, ".tb-open")
+        at = chrome.run(MEASURE)
+    assert band["height"] == 44 and band["overflowX"] == "auto" and band["scrollWidth"] > band["clientWidth"], band
+    assert band["cells"] and min(band["cells"]) >= 44 and band["tops"] == 1, band
+    assert band["opener"] == 1 and band["hidden"] and band["page"] == {"width": 390, "height": 844}, band
+    for sheet in sheets:
+        assert sheet["title"].startswith("Ticket ") and sheet["bottom"] <= 844, sheet
+        assert sheet["band"] == {"title": True, "state": True, "panels": 3}, sheet
+    assert at["page"] == {"width": 390, "height": 844, "top": 0} and at["scrollers"] == ["run-thread"], at
+
+
+def test_a_live_run_at_390_opens_its_rail_from_more_in_the_header(tmp_path: Path) -> None:
+    with _run_view_page(tmp_path, 390, 844, ended=False) as chrome:
+        at = chrome.run(MEASURE)
+        row = chrome.run("(() => { const r = document.querySelector('#run-head .rr-sum'), b = r.getBoundingClientRect(); "
+                         "return {height: b.height, bottom: b.bottom, text: r.textContent}; })()")
+        sheets = _closes_three_ways(chrome, ".rr-sum")
+        back = chrome.run("document.getElementById('run-rail').parentNode.className")
+        after = chrome.run(MEASURE)
+    assert row["height"] >= 44 and row["bottom"] <= at["thread"]["top"] and row["text"].endswith("more"), row
+    for sheet in sheets:
+        assert sheet["title"] == "This run" and sheet["cards"][0].startswith("Plan"), sheet
+    assert back == "rv-side", back
+    assert after["page"] == {"width": 390, "height": 844, "top": 0}, after
+    assert after["badge"]["bottom"] <= 844 and after["stop"]["bottom"] <= 844, after
+    assert after["composer"]["bottom"] <= after["tabs"]["top"], after
+
+
 def test_at_1280_the_run_view_keeps_its_desktop_layout(tmp_path: Path) -> None:
     with _run_view_page(tmp_path, 1280, 900, ended=False) as chrome:
         at = chrome.run(MEASURE)
+        band = chrome.run(BAND)
+        extra = chrome.run("document.querySelectorAll('.rr-sum, .tb-open').length === 2 && "
+                           "[...document.querySelectorAll('.rr-sum, .tb-open')].every(n => !n.getClientRects().length)")
+    assert extra is True and band["opener"] == 0 and band["overflowX"] == "visible", band
     assert at["page"]["height"] > 900 and at["page"]["top"] == 1, at
     assert len(at["columns"].split()) == 2 and at["side"] and at["strip"] and at["crumb"], at
     assert at["pause"]["height"] == at["stop"]["height"] == 32 and at["send"]["height"] == 38, at
