@@ -7,8 +7,8 @@ PR), so a later job knows whether a listed issue won over a quoted ticket.
 
 Each requirement has a stable id, `req-<hash>` of its outcome text with the
 prose's case, whitespace, emphasis and trailing punctuation dropped but each
-code span's content and each intraword `_` kept, beside the ticket-local
-`ac-<n>` the proof uses. Reordering or reformatting the criteria keeps every
+code span's content (spaces included, as CommonMark reads it) and each
+intraword `_` kept, beside the ticket-local `ac-<n>` the proof uses. Reordering or reformatting the criteria keeps every
 id; editing an outcome gives it a new id. A repeated outcome gets `-2`, `-3`.
 Its owner is `qa` when the evidence lists it under QA criteria, else `review`.
 
@@ -147,10 +147,18 @@ def _key(text: str) -> str:
     parts = []
     end = 0
     for code in _CODE.finditer(text):
-        parts += [_prose(text[end : code.start()]), code[2].strip()]
+        parts += [_prose(text[end : code.start()]), _code(code[2])]
         end = code.end()
     parts.append(_TRAILING.sub("", _prose(text[end:])))
-    return "".join(parts).strip()
+    parts[0] = parts[0].lstrip()
+    return "".join(parts)
+
+
+def _code(content: str) -> str:
+    content = content.replace("\r\n", " ").replace("\n", " ")
+    if content.startswith(" ") and content.endswith(" ") and content.strip(" "):
+        return content[1:-1]
+    return content
 
 
 def _prose(text: str) -> str:

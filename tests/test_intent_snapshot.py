@@ -246,3 +246,45 @@ def test_an_answer_or_exclusion_literal_edit_changes_the_revision():
     base = revision("`user_id`", "No `snake_case` keys.")
     assert revision("`userid`", "No `snake_case` keys.") != base
     assert revision("`user_id`", "No `snakecase` keys.") != base
+
+
+COMMA = "Join names with `,`."
+COMMA_SPACE = "Join names with `, `."
+
+
+def test_a_space_inside_a_code_literal_is_part_of_the_outcome():
+    comma = freeze(_evidence(COMMA))
+    comma_space = freeze(_evidence(COMMA_SPACE))
+
+    assert comma.requirements[0].id != comma_space.requirements[0].id
+    assert comma.revision != comma_space.revision
+    assert freeze(_evidence(" Join names with ` , `")).requirements[0].id == comma.requirements[0].id
+
+
+def test_reordering_outcomes_that_differ_only_in_a_code_space_keeps_their_ids():
+    snapshot = freeze(_evidence(COMMA, COMMA_SPACE))
+    reordered = freeze(_evidence(COMMA_SPACE, COMMA))
+
+    ids = {req.outcome: req.id for req in snapshot.requirements}
+    assert {req.outcome: req.id for req in reordered.requirements} == ids
+    assert not any(req.id.endswith("-2") for req in snapshot.requirements)
+
+
+def test_answers_that_differ_only_in_a_code_space_conflict():
+    ann = _decision("1", "Which separator?", "`,`", author="ann")
+    lee = _decision("2", "Which separator?", "`, `", author="lee")
+
+    snapshot = freeze(_evidence("A."), decisions=(ann, lee), authorities={"ann", "lee"})
+
+    assert [r.status for r in snapshot.decisions] == ["conflict", "conflict"]
+
+
+def test_a_code_space_edit_in_an_answer_question_or_exclusion_changes_the_revision():
+    def revision(question: str, answer: str, exclusion: str) -> str:
+        decision = _decision("1", question, answer)
+        return freeze(_evidence("A."), exclusions=(exclusion,), decisions=(decision,), authorities={"max"}).revision
+
+    base = revision("Split on `,`?", "`,`", "No `,` joins.")
+    assert revision("Split on `, `?", "`,`", "No `,` joins.") != base
+    assert revision("Split on `,`?", "`, `", "No `,` joins.") != base
+    assert revision("Split on `,`?", "`,`", "No `, ` joins.") != base
