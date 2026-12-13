@@ -13,6 +13,7 @@ from lib.project_identity import (
     InvalidProjectIdError,
     InvalidRepoError,
     ProjectId,
+    ProjectIdentityError,
     ProjectIdentityRegistry,
     ProjectRecord,
     RepoBinding,
@@ -20,6 +21,7 @@ from lib.project_identity import (
     UnknownProjectError,
     UnknownRepoError,
     default_project_id,
+    default_repo_key,
     normalize_repo,
     project_id,
 )
@@ -413,6 +415,192 @@ def test_long_valid_github_repo_slug_derives_valid_default_project_id():
     long_repo = f"{'a' * 39}/{'b' * 100}"
     pid = default_project_id(long_repo)
     assert pid == ProjectId(f"repo:{'a' * 39}:{'b' * 100}")
+
+
+def test_long_slug_and_max_repo_id_keep_identity_through_rename():
+    long_slug = f"{'a' * 39}/{'b' * 100}"
+    short_slug = f"{'a' * 39}/short"
+    shorter_slug = f"{'a' * 39}/shorter"
+
+    registry = ProjectIdentityRegistry.from_orch_projects([Project(long_slug)])
+    original_pid = registry.resolve_project_id(long_slug)
+    original_boundary = registry.knowledge_boundary(long_slug)
+
+    renamed = registry.rename_repo(long_slug, short_slug)
+    assert renamed.resolve_project_id(short_slug) == original_pid
+    assert renamed.knowledge_boundary(short_slug).repo_key == original_boundary.repo_key
+    assert renamed.knowledge_boundary(short_slug).product_scope == original_boundary.product_scope
+    assert renamed.knowledge_boundary(short_slug).engineering_scope == original_boundary.engineering_scope
+
+    renamed_again = renamed.rename_repo(short_slug, shorter_slug)
+    assert renamed_again.resolve_project_id(shorter_slug) == original_pid
+    assert renamed_again.knowledge_boundary(shorter_slug).engineering_scope == original_boundary.engineering_scope
+
+    max_repo_id = "x" * 128
+    pid = project_id("long-id-proj")
+    id_registry = ProjectIdentityRegistry.empty().register_project(pid).bind_repo(
+        pid, "acme/web", repo_id=max_repo_id
+    )
+    original_key = id_registry.resolve_binding("acme/web").repo_key
+    assert original_key == default_repo_key("acme/web", repo_id=max_repo_id)
+
+    id_renamed = id_registry.rename_repo("acme/web", "acme/frontend")
+    assert id_renamed.resolve_project_id("acme/frontend") == pid
+    assert id_renamed.resolve_binding("acme/frontend").repo_key == original_key
+
+    id_renamed_again = id_renamed.rename_repo_by_id(max_repo_id, "acme/ui")
+    assert id_renamed_again.resolve_project_id("acme/ui") == pid
+    assert id_renamed_again.resolve_binding("acme/ui").repo_key == original_key
+
+
+@pytest.mark.parametrize(
+    "bad_repo_key",
+    [
+        "repo:",
+        "repo:acme",
+        "repo:acme:",
+        "repo::web",
+        "repo:Acme:Web",
+        "repo:acme:web:extra",
+        "repo:.:web",
+        "repo:acme:..",
+        "id:",
+        f"id:{'x' * 129}",
+        "has space",
+        "x" * 129,
+    ],
+)
+def test_invalid_repo_keys_rejected(bad_repo_key):
+    with pytest.raises(ProjectIdentityError):
+        RepoBinding(project_id=project_id("acme"), repo="acme/web", repo_key=RepoKey(bad_repo_key))
+
+
+def test_engineering_scope_keys_unambiguously_identify_single_repository():
+    registry = (
+        ProjectIdentityRegistry.empty()
+        .register_project("alpha")
+        .register_project("alpha:id")
+        .bind_repo("alpha", "one/web", repo_id="repo:two:web")
+        .bind_repo("alpha:id", "two/web")
+    )
+    one_boundary = registry.knowledge_boundary("one/web")
+    two_boundary = registry.knowledge_boundary("two/web")
+    assert one_boundary.engineering_scope != two_boundary.engineering_scope
+    assert one_boundary.product_scope != two_boundary.product_scope
+
+    encoded_collision = (
+        ProjectIdentityRegistry.empty()
+        .register_project("alpha")
+        .register_project("alpha:id:b")
+        .bind_repo("alpha", "acme/a", repo_id="b:c")
+        .bind_repo("alpha", "acme/b", repo_id="foo%3Abar")
+        .bind_repo("alpha", "acme/c", repo_id="foo:bar")
+        .bind_repo("alpha:id:b", "acme/d", repo_id="c")
+    )
+    scopes = [
+        encoded_collision.knowledge_boundary(repo).engineering_scope
+        for repo in ("acme/a", "acme/b", "acme/c", "acme/d")
+    ]
+    assert len(set(scopes)) == 4
+
+
+def test_reusing_any_former_repo_name_without_distinct_repo_id_fails_closed():
+    chained = (
+        ProjectIdentityRegistry.from_orch_projects([Project("acme/a")])
+        .rename_repo("acme/a", "acme/b")
+        .rename_repo("acme/b", "acme/c")
+        .register_project("other")
+    )
+    orig_pid = chained.resolve_project_id("acme/c")
+
+    with pytest.raises(AmbiguousOwnershipError):
+        chained.bind_repo("other", "acme/a")
+    with pytest.raises(AmbiguousOwnershipError):
+        chained.bind_repo("other", "acme/b")
+    with pytest.raises(AmbiguousOwnershipError):
+        chained.bind_repo("other", "ACME/B")
+
+    with pytest.raises(DuplicateBindingError):
+        chained.bind_repo(orig_pid, "acme/b")
+
+    rebound_same = chained.bind_repo(orig_pid, "acme/b", repo_id="gh:4004")
+    assert rebound_same.resolve_project_id("acme/b") == orig_pid
+    assert rebound_same.authorize_repo_sharing("acme/c", "acme/b", scope="engineering").allowed is False
+
+    rebound_other = chained.bind_repo("other", "acme/b", repo_id="gh:2002")
+    assert rebound_other.authorize_access("acme/b", "other", scope="product").allowed is True
+    assert rebound_other.knowledge_boundary("acme/b").engineering_scope != rebound_other.knowledge_boundary("acme/c").engineering_scope
+
+    with_other_repo = chained.bind_repo("other", "other/x")
+    with pytest.raises(AmbiguousOwnershipError):
+        with_other_repo.rename_repo("other/x", "acme/a")
+    with pytest.raises(AmbiguousOwnershipError):
+        with_other_repo.rename_repo("other/x", "acme/b")
+
+    renamed_with_id = with_other_repo.rename_repo("other/x", "acme/b", repo_id="gh:3003")
+    assert renamed_with_id.resolve_project_id("acme/b") == project_id("other")
+
+    id_originally = (
+        ProjectIdentityRegistry.empty()
+        .register_project("p1")
+        .bind_repo("p1", "acme/a", repo_id="gh:1001")
+        .rename_repo("acme/a", "acme/b")
+        .register_project("other")
+    )
+    with pytest.raises(AmbiguousOwnershipError):
+        id_originally.bind_repo("other", "acme/a")
+    distinct_after_id = id_originally.bind_repo("other", "acme/a", repo_id="gh:2002")
+    assert distinct_after_id.resolve_project_id("acme/a") == project_id("other")
+
+    with pytest.raises(AmbiguousOwnershipError):
+        ProjectIdentityRegistry.from_records(
+            [
+                ProjectRecord(
+                    project_id=project_id("other"),
+                    repos=(RepoBinding(project_id=project_id("other"), repo="acme/b", repo_key=RepoKey("custom-key")),),
+                ),
+                ProjectRecord(
+                    project_id=project_id("p1"),
+                    repos=(
+                        RepoBinding(
+                            project_id=project_id("p1"),
+                            repo="acme/c",
+                            previous_repos=frozenset({"acme/a", "acme/b"}),
+                        ),
+                    ),
+                ),
+            ]
+        )
+
+    with pytest.raises(AmbiguousOwnershipError):
+        ProjectIdentityRegistry.from_records(
+            [
+                ProjectRecord(
+                    project_id=project_id("p1"),
+                    repos=(
+                        RepoBinding(
+                            project_id=project_id("p1"),
+                            repo="acme/c",
+                            previous_repos=frozenset({"acme/b"}),
+                        ),
+                    ),
+                ),
+                ProjectRecord(
+                    project_id=project_id("other"),
+                    repos=(
+                        RepoBinding(
+                            project_id=project_id("other"),
+                            repo="other/d",
+                            previous_repos=frozenset({"acme/b"}),
+                        ),
+                    ),
+                ),
+            ]
+        )
+
+    moved_distinct = rebound_other.rename_repo("acme/b", "other/moved")
+    assert moved_distinct.resolve_project_id("other/moved") == project_id("other")
+    assert moved_distinct.resolve_project_id("acme/c") == orig_pid
 
 
 def test_string_passed_as_linear_project_ids_or_previous_repos_fails_closed():

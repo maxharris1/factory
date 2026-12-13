@@ -7,6 +7,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NewType
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     from lib.orch_yml import OrchConfig
@@ -100,6 +101,27 @@ def _validate_opaque_id(value: object, field_name: str) -> str:
     return value
 
 
+def _validate_repo_key(value: object) -> RepoKey:
+    if not isinstance(value, str) or not value:
+        raise ProjectIdentityError(f"invalid repo_key {value!r}")
+    if value.startswith("repo:"):
+        owner, sep, name = value[5:].partition(":")
+        if not sep or ":" in name:
+            raise ProjectIdentityError(f"invalid repo_key {value!r}")
+        try:
+            parsed_owner, parsed_name = split_repo(f"{owner}/{name}")
+        except InvalidRepoError as exc:
+            raise ProjectIdentityError(f"invalid repo_key {value!r}") from exc
+        if (parsed_owner, parsed_name) != (owner, name):
+            raise ProjectIdentityError(f"invalid repo_key {value!r}")
+        return RepoKey(value)
+    if value.startswith("id:"):
+        _validate_opaque_id(value[3:], "repo_key")
+        return RepoKey(value)
+    _validate_opaque_id(value, "repo_key")
+    return RepoKey(value)
+
+
 def _validate_trusted_ref(value: object) -> str | None:
     if value is None:
         return None
@@ -153,9 +175,10 @@ class RepoBinding:
         if self.binding_source not in _VALID_BINDING_SOURCES:
             raise ProjectIdentityError(f"invalid binding_source {self.binding_source!r}")
         if self.repo_key == "":
-            object.__setattr__(self, "repo_key", default_repo_key(self.repo, repo_id=self.repo_id))
+            generated = default_repo_key(self.repo, repo_id=self.repo_id)
+            object.__setattr__(self, "repo_key", _validate_repo_key(generated))
         else:
-            _validate_opaque_id(self.repo_key, "repo_key")
+            _validate_repo_key(self.repo_key)
         if isinstance(self.previous_repos, (str, bytes)):
             raise InvalidRepoError("previous_repos must be an iterable of owner/name slugs, not a string")
         normalized_prev = frozenset(normalize_repo(item) for item in self.previous_repos)
@@ -188,7 +211,8 @@ class ProjectRecord:
         project_id(self.project_id)
         bindings = tuple(self.repos)
         object.__setattr__(self, "repos", bindings)
-        seen_repos: set[str] = set()
+        by_repo: dict[str, RepoBinding] = {}
+        by_previous: dict[str, list[RepoBinding]] = {}
         seen_repo_ids: set[str] = set()
         seen_repo_keys: set[RepoKey] = set()
         single_repo_count = 0
@@ -201,9 +225,11 @@ class ProjectRecord:
                     f"not {self.project_id!r}"
                 )
             norm = binding.normalized_repo
-            if norm in seen_repos:
+            if norm in by_repo:
                 raise DuplicateBindingError(f"duplicate binding for repo {binding.repo!r} in {self.project_id!r}")
-            seen_repos.add(norm)
+            by_repo[norm] = binding
+            for prev_repo in binding.previous_repos:
+                by_previous.setdefault(prev_repo, []).append(binding)
             if binding.repo_id is not None:
                 if binding.repo_id in seen_repo_ids:
                     raise DuplicateBindingError(
@@ -222,6 +248,18 @@ class ProjectRecord:
                         f"project {self.project_id!r} has multiple single_repo bindings; "
                         "additional repos require an explicit binding"
                     )
+        for prev_repo, prior_bindings in by_previous.items():
+            active = by_repo.get(prev_repo)
+            if active is not None and active.repo_id is None:
+                raise DuplicateBindingError(
+                    f"former repo {active.repo!r} cannot be reused in {self.project_id!r} without a distinct repo_id"
+                )
+            unidentified = [item for item in prior_bindings if item.repo_id is None]
+            if len(unidentified) > 1:
+                raise DuplicateBindingError(
+                    f"former repo {prev_repo!r} is claimed by multiple bindings without distinct repo_ids "
+                    f"in {self.project_id!r}"
+                )
 
 
 @dataclass(frozen=True)
@@ -256,25 +294,24 @@ class ProjectIdentityRegistry:
         projects: Mapping[ProjectId, ProjectRecord],
         by_repo: Mapping[str, RepoBinding],
         by_repo_id: Mapping[str, RepoBinding],
-        by_repo_key: Mapping[RepoKey, RepoBinding],
         by_linear_id: Mapping[str, tuple[ProjectId, ...]],
     ) -> None:
         self._projects = MappingProxyType(dict(projects))
         self._by_repo = MappingProxyType(dict(by_repo))
         self._by_repo_id = MappingProxyType(dict(by_repo_id))
-        self._by_repo_key = MappingProxyType(dict(by_repo_key))
         self._by_linear_id = MappingProxyType(dict(by_linear_id))
 
     @classmethod
     def empty(cls) -> ProjectIdentityRegistry:
-        return cls(projects={}, by_repo={}, by_repo_id={}, by_repo_key={}, by_linear_id={})
+        return cls(projects={}, by_repo={}, by_repo_id={}, by_linear_id={})
 
     @classmethod
     def from_records(cls, records: Iterable[ProjectRecord]) -> ProjectIdentityRegistry:
         projects: dict[ProjectId, ProjectRecord] = {}
         by_repo: dict[str, RepoBinding] = {}
         by_repo_id: dict[str, RepoBinding] = {}
-        by_repo_key: dict[RepoKey, RepoBinding] = {}
+        by_previous_repo: dict[str, list[RepoBinding]] = {}
+        all_bindings: list[RepoBinding] = []
         linear_owners: dict[str, list[ProjectId]] = {}
 
         for record in records:
@@ -292,6 +329,8 @@ class ProjectIdentityRegistry:
                         f"repo {binding.repo!r} is owned by both {owner!r} and {record.project_id!r}"
                     )
                 by_repo[norm] = binding
+                for prev_repo in binding.previous_repos:
+                    by_previous_repo.setdefault(prev_repo, []).append(binding)
                 if binding.repo_id is not None:
                     if binding.repo_id in by_repo_id:
                         owner = by_repo_id[binding.repo_id].project_id
@@ -299,21 +338,41 @@ class ProjectIdentityRegistry:
                             f"repo_id {binding.repo_id!r} is owned by both {owner!r} and {record.project_id!r}"
                         )
                     by_repo_id[binding.repo_id] = binding
-                if binding.repo_key in by_repo_key:
-                    owner = by_repo_key[binding.repo_key].project_id
-                    raise AmbiguousOwnershipError(
-                        f"repo_key {binding.repo_key!r} is owned by both {owner!r} and {record.project_id!r}"
-                    )
-                by_repo_key[binding.repo_key] = binding
+                all_bindings.append(binding)
                 project_linear_ids.update(binding.linear_project_ids)
             for lin_id in sorted(project_linear_ids):
                 linear_owners.setdefault(lin_id, []).append(record.project_id)
+
+        for prev_repo, prior_bindings in by_previous_repo.items():
+            active = by_repo.get(prev_repo)
+            if active is not None and active.repo_id is None:
+                owners = sorted({item.project_id for item in prior_bindings if item.project_id != active.project_id})
+                if owners:
+                    raise AmbiguousOwnershipError(
+                        f"former repo {active.repo!r} from {', '.join(repr(owner) for owner in owners)} "
+                        f"cannot be reused by {active.project_id!r} without a distinct repo_id"
+                    )
+            unidentified = [item for item in prior_bindings if item.repo_id is None]
+            if len(unidentified) > 1:
+                owners = sorted({item.project_id for item in unidentified})
+                raise AmbiguousOwnershipError(
+                    f"former repo {prev_repo!r} is claimed by multiple bindings without distinct repo_ids: "
+                    f"{', '.join(repr(owner) for owner in owners)}"
+                )
+
+        seen_repo_keys: dict[RepoKey, RepoBinding] = {}
+        for binding in all_bindings:
+            if binding.repo_key in seen_repo_keys:
+                owner = seen_repo_keys[binding.repo_key].project_id
+                raise AmbiguousOwnershipError(
+                    f"repo_key {binding.repo_key!r} is owned by both {owner!r} and {binding.project_id!r}"
+                )
+            seen_repo_keys[binding.repo_key] = binding
 
         return cls(
             projects=projects,
             by_repo=by_repo,
             by_repo_id=by_repo_id,
-            by_repo_key=by_repo_key,
             by_linear_id={lin_id: tuple(owners) for lin_id, owners in linear_owners.items()},
         )
 
@@ -401,12 +460,14 @@ class ProjectIdentityRegistry:
 
     def knowledge_boundary(self, repo: str) -> KnowledgeBoundary:
         binding = self.resolve_binding(repo)
+        encoded_project = quote(binding.project_id, safe=".-_")
+        encoded_repo_key = quote(binding.repo_key, safe=".-_")
         return KnowledgeBoundary(
             project_id=binding.project_id,
             repo=binding.normalized_repo,
             repo_key=binding.repo_key,
             product_scope=f"product:{binding.project_id}",
-            engineering_scope=f"engineering:{binding.project_id}:{binding.repo_key}",
+            engineering_scope=f"engineering:{encoded_project}:{encoded_repo_key}",
         )
 
     def register_project(
