@@ -59,6 +59,13 @@ METRIC_KEYS = (
 )
 
 CAUSE_COUNT = {"cause": "text", "count": "count"}
+SHADOW_CALIBRATION = {
+    "security_scans": dict.fromkeys(("total", "clean", "findings", "skipped", "failed", "critical_high"), "count"),
+    "change_classifications": dict.fromkeys((
+        "total", "ready", "failed", "needs_human_risk", "needs_human_decision",
+        "both_held", "classifier_only", "hold_paths_only",
+    ), "count"),
+}
 ROLLUP_SCHEMA = {
     "weekly_digest": {
         "failure_causes": [CAUSE_COUNT],
@@ -73,6 +80,7 @@ ROLLUP_SCHEMA = {
             "account": "text", "jobs": "count", "tokens_in": "count", "tokens_cached": "count",
             "tokens_out": "count", "shadow_usd": "number",
         }],
+        "shadow_calibration": {"$optional": SHADOW_CALIBRATION},
     },
     "model_scorecard": [{
         "role": "text", "harness": "text", "model": "text", "effort": "text", "jobs": "count", "tickets": "count",
@@ -206,12 +214,18 @@ def _rollups(report: dict) -> dict:
     return sections
 
 
+def _optional(field: object) -> bool:
+    return field == "optional_number" or isinstance(field, dict) and list(field) == ["$optional"]
+
+
 def _project(shape: object, value: object) -> object:
+    if isinstance(shape, dict) and list(shape) == ["$optional"]:
+        return _project(shape["$optional"], value)
     if isinstance(shape, dict) and isinstance(value, dict):
         projected = {}
         for key, field in shape.items():
             if key not in value:
-                if field == "optional_number":
+                if _optional(field):
                     continue
                 raise KeyError(key)
             projected[key] = _project(field, value[key])
