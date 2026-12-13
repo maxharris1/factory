@@ -318,6 +318,23 @@ def test_a_poll_keeps_an_unsent_comment_when_the_later_job_changes(tmp_path: Pat
     assert clicked["hash"] == HASH + "&job=" + later, "the rebuilt Open button follows the later job"
 
 
+def test_sign_in_lane_crash_keeps_its_reason_when_retry_is_removed(tmp_path: Path) -> None:
+    lane, run, now, _ = _drawer_lane(tmp_path)
+    snapshot = _lane_snapshot(run, now)
+    key = f"{lane.REPO}#{lane.NO_PR_TICKET}"
+    (job,) = [j for visit in snapshot[RECORDS][key]["visits"] for j in visit["jobs"]]
+    assert (job["ended"], job["end_reason"]) == ("failed", "run-died")
+    ticket = next(t for t in snapshot["tickets"] if t["record"] == key)
+    assert "retry" in ticket["actions"]
+    limited = dict(ticket, actions=[action for action in ticket["actions"] if action != "retry"])
+    where = "#t=" + urllib.parse.quote(key, safe="") + "&job=" + "".join(job["job_parts"])
+    out = _ended(tmp_path, snapshot, where, [END, ["poll", {"tickets": [limited]}], END])
+    before, after = [s["ended"] for s in out["steps"] if "ended" in s]
+    assert before["failures"] == after["failures"] == ["The worker process crashed"]
+    assert before["buttons"] == ["Requeue", "Close", "Hand off"]
+    assert after["buttons"] == ["Close", "Hand off"]
+
+
 def test_the_sign_in_lane_seeds_an_ended_run_on_a_ticket_without_a_pr(tmp_path: Path) -> None:
     lane, run, now, _ = _drawer_lane(tmp_path)
     snapshot = _lane_snapshot(run, now)

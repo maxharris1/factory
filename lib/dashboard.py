@@ -3612,6 +3612,7 @@ def _ticket_record(
 
 
 def _end_reasons(connection: sqlite3.Connection, job_ids: list[str]) -> dict[str, str]:
+    epoch.register(connection)
     events = (*RUN_FAILURE_EVENTS, STOPPED_BY_APPROVER, "cancelled")
     reasons = {}
     for job, event, detail in connection.execute(
