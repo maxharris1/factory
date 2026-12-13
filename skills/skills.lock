@@ -591,7 +591,7 @@ factory:
   verify-factory/SKILL.md: 89c0851955edb3d6279380ec9d113367c1a8b8db2dfb56b5ef495fefeb16db6f
   verify-factory/browser_errors.py: 59fa58613fd4714de802d469429a161a5471582ae583cf060befd29cb10ad22f
   verify-factory/features/README.md: ea3538189bdf055b1dec976ebb897114460f32fe0f9591091901bce09c28f5c0
-  verify-factory/features/cli-scratch-db.md: 71754eea44c7571f282d7ca0a68d265fee6e5a547d69eab405891a56c076f9e6
+  verify-factory/features/cli-scratch-db.md: 348cf60d8df590d9739c5d90a20553c7fc1b88936c0bb290219057dae94396b9
   verify-factory/features/dashboard-backlog-gates.md: f6b0fdc2db6dd98ef216ff8247ac0fe97ab208016e51ff7db73d339632dc16ba
   verify-factory/features/dashboard-inbox-acts.md: 9c74e19e5b6523dc5013f48e3837757180bff037e079d616cc0c12c0b9f0bb3c
   verify-factory/features/dashboard-inbox-order.md: 33845509f95db543d0492936e44c1240f379ef297505a352f4531f3d280f35b4
