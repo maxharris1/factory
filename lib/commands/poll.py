@@ -14,6 +14,7 @@ from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
 from lib import (
+    change_classifier,
     device_wake,
     disk_wake,
     health,
@@ -37,7 +38,14 @@ from lib.hook_t8 import T8Hook
 from lib.intake_live import GitHubIntakeClient, LinearIntakeClient
 from lib.machines_yml import MachinesConfig
 from lib.config_overlay import overlay_enabled
-from lib.orch_yml import OrchConfig, SecurityScanSettings, WaitBriefConfig, approvals, load_orch_yml
+from lib.orch_yml import (
+    ChangeClassifierSettings,
+    OrchConfig,
+    SecurityScanSettings,
+    WaitBriefConfig,
+    approvals,
+    load_orch_yml,
+)
 from lib.poll_nudge import NudgeReader
 from lib.poll_source import (
     FedPulls,
@@ -84,10 +92,6 @@ from lib.commands.common import (
 
 
 class _AfterPoll:
-    """The poll loop's after-cycle hook: the #66 backup, the dashboard push,
-    the wait-brief and security-scan drain kicks, then the #219 self-deploy
-    kick after a merge of the factory's own repo."""
-
     def __init__(
         self,
         backup: Callable[[], None],
@@ -96,12 +100,14 @@ class _AfterPoll:
         *,
         briefs: Callable[[], None] | None = None,
         security_scans: Callable[[], None] | None = None,
+        change_classifications: Callable[[], None] | None = None,
     ) -> None:
         self.backup = backup
         self.pusher = pusher
         self.kick = kick
         self.briefs = briefs
         self.security_scans = security_scans
+        self.change_classifications = change_classifications
         self.cycle_clock: CycleClock | None = None
 
     def __call__(self) -> None:
@@ -116,6 +122,9 @@ class _AfterPoll:
         if self.security_scans is not None:
             with self._step("security-scans"):
                 self.security_scans()
+        if self.change_classifications is not None:
+            with self._step("change-classifications"):
+                self.change_classifications()
         if self.kick is not None:
             with self._step("self-deploy"):
                 self.kick()
@@ -197,10 +206,24 @@ def _security_scan_kicker(
     )
 
 
+def _change_classifier_kicker(
+    db_path: Path,
+    orch_path: Path | None,
+    *,
+    environ: Mapping[str, str] = os.environ,
+    spawn: Spawn | None = None,
+    log: Callable[[str], None] = _log_stderr,
+) -> Callable[[], None] | None:
+    return _drain_kick(
+        "classify", "change classifications", lambda config: config.change_classifier, change_classifier,
+        db_path, orch_path, environ=environ, spawn=spawn, log=log,
+    )
+
+
 def _drain_kick(
     command: str,
     label: str,
-    section: Callable[[OrchConfig], WaitBriefConfig | SecurityScanSettings | None],
+    section: Callable[[OrchConfig], WaitBriefConfig | SecurityScanSettings | ChangeClassifierSettings | None],
     module: types.ModuleType,
     db_path: Path,
     orch_path: Path | None,
@@ -539,6 +562,7 @@ def _poll(argv: list[str]) -> int:
                     _merge_kick(dispatcher, args.orch),
                     briefs=_wait_brief_kick(path, args.orch),
                     security_scans=_security_scan_kicker(path, args.orch),
+                    change_classifications=_change_classifier_kicker(path, args.orch),
                 )
                 if args.once:
                     PollLoop(dispatcher, source).run(max_polls=1, after_poll=after_poll)

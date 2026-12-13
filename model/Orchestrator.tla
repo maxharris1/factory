@@ -818,8 +818,12 @@ T4HoldBaseUpdate ==
   /\ QaFollowsHead
   /\ CiFollowsHead
 
-\* T8. ok head=<sha> on the previewed SHA ships. Decline fixes.
-\* The third decline is WaitingExternal --> Stuck.
+\* T8. ok head=<sha> on the previewed SHA ships. Decline fixes, also while
+\* an update is queued. The third decline marks the ticket stuck.
+T8Waiting ==
+  \/ state = "waiting-external"
+  \/ "TU" \notin Omit /\ state = "updating" /\ flags.left = "waiting-external"
+
 T8Ok ==
   /\ "T8" \notin Omit
   /\ state = "waiting-external"
@@ -832,22 +836,22 @@ T8Ok ==
 
 T8Decline ==
   /\ "T8" \notin Omit
-  /\ state = "waiting-external"
+  /\ T8Waiting
   /\ counts.declines < 2
   /\ state' = "fixing"
   /\ keep
-  /\ flags' = [flags EXCEPT !.covered = FALSE]
+  /\ flags' = [flags EXCEPT !.covered = FALSE, !.left = "none"]
   /\ counts' = [counts EXCEPT !.declines = @ + 1, !.deaths = 0, !.gate = 0, !.updates = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
 T8DeclineStuck ==
   /\ "T8" \notin Omit
-  /\ state = "waiting-external"
+  /\ T8Waiting
   /\ counts.declines = 2
   /\ state' = "stuck"
   /\ keep
-  /\ flags' = flags
+  /\ flags' = [flags EXCEPT !.left = "none"]
   /\ counts' = [counts EXCEPT !.declines = 3, !.deaths = 0, !.updates = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -1669,8 +1673,8 @@ T7Decided ==
 
 T8Decided ==
   /\ state = "waiting-external" => ENABLED T8Ok
-  /\ state = "waiting-external" /\ counts.declines < 2 => ENABLED T8Decline
-  /\ state = "waiting-external" /\ counts.declines = 2 => ENABLED T8DeclineStuck
+  /\ T8Waiting /\ counts.declines < 2 => ENABLED T8Decline
+  /\ T8Waiting /\ counts.declines = 2 => ENABLED T8DeclineStuck
 
 HandedOffDecided ==
   /\ state = "handed-off" => ENABLED MergeObserved
@@ -2000,10 +2004,12 @@ ChartRebase ==
      => state # "fixing" /\ (counts.round = 1 \/ state = "capped")
   /\ flags.rebase = "none" \/ (state' = flags.left /\ flags'.rebase = "none")
 
-\* #4719, #4721. Draw first-round updates on the direct build path to stay
-\* under statechart's 500-state drawing limit.
+\* #4719, #4721, #4793. Draw first-round updates on the direct build path,
+\* without declining out of updating, to stay under statechart's 500-state
+\* drawing limit.
 ChartUpdate ==
-  state' = "updating" /\ state # "updating" =>
-    state # "stuck" /\ counts.round = 0 /\ ~flags.planOk
+  /\ state' = "updating" /\ state # "updating" =>
+       state # "stuck" /\ counts.round = 0 /\ ~flags.planOk
+  /\ state = "updating" => counts'.declines <= counts.declines
 
 ====

@@ -16,6 +16,7 @@ import pytest
 from lib.dispatcher import ReviewShipper
 from lib.hook_t8 import T8Hook
 from tests.merge_queue_support import Board, PR, sha
+from tests.test_dispatcher import RETRY
 
 
 def approve_together(board: Board, *prs) -> None:
@@ -129,10 +130,10 @@ def test_an_ok_at_the_old_head_after_a_carry_is_refused(tmp_path: Path) -> None:
     assert board.actions.fast_forwards == []
 
 
-def post_decline(board: Board, pr: PR) -> None:
+def post_decline(board: Board, pr: PR, comment_id: str = "decline") -> None:
     board.post(
         pr,
-        "decline",
+        comment_id,
         "<!-- orch:v1 kind=decline from=tracy-site role=approver -->",
         "tracy-login",
     )
@@ -186,6 +187,55 @@ def test_decline_cancels_update_and_routes_fix_ready_to_review(tmp_path: Path) -
     assert board.outcome(ready) == "queued-review"
     assert board.state("42")["workflow_state"] == "review"
     assert board.claim("codex").request.head == pr.head
+
+
+def test_third_decline_cancels_the_queued_update_and_retires_the_approval(tmp_path: Path) -> None:
+    board = after_board(tmp_path)
+    pr = board.open("42", sha(1))
+    board.build_and_approve(pr)
+    for n in (1, 2):
+        post_decline(board, pr, f"decline-{n}")
+        board.poll()
+        assert board.outcome(f"decline-{n}") == "queued-decline-fix"
+        assert board.finish("claude").request.action == "fix"
+        pr.push(sha(n + 1))
+        board.ready(pr, pr.head)
+        board.poll()
+        assert board.finish("codex").request.action == "review"
+        board.approve(pr)
+        board.poll()
+
+    pr.conflict()
+    board.poll()
+    assert board.fail("claude").request.action == "update-from-main"
+    pr.mergeable, pr.mergeable_state = True, "clean"
+    board.poll()
+    row = board.state("42")
+    assert (row["workflow_state"], row["update_failures"]) == ("waiting-external", 1)
+
+    pr.conflict()
+    board.poll()
+    assert board.state("42")["workflow_state"] == "updating"
+    assert [job["state"] for job in board.jobs("update-from-main")] == ["failed", "queued"]
+
+    post_decline(board, pr, "decline-3")
+    board.poll()
+    assert board.outcome("decline-3") == "stuck-declined-3"
+    row = board.state("42")
+    assert row["stuck"] == 1
+    assert row["stuck_reason"] == "declined-3"
+    assert [job["state"] for job in board.jobs("update-from-main")] == ["failed", "cancelled"]
+    assert row["approved_head"] is None
+    assert row["approve_comment_id"] is None
+    assert row["update_failures"] == 0
+    assert row["workflow_state"] == "waiting-external"
+
+    board.post(pr, "retry-declined", RETRY.format(reason="Max: retry."), "grok-login")
+    board.dispatcher.poll_nudged(board, [(pr.repo, pr.number)])
+    assert board.outcome("retry-declined") == "retried-no-job"
+    assert [job["state"] for job in board.jobs("update-from-main")] == ["failed", "cancelled"]
+    assert board.state("42")["workflow_state"] == "waiting-external"
+    assert board.state("42")["approved_head"] is None
 
 
 @pytest.mark.parametrize("mergeable", [True, False])

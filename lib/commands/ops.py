@@ -676,6 +676,7 @@ def _classify(argv: list[str]) -> int:
     drain = commands.add_parser("drain", allow_abbrev=False)
     drain.add_argument("--db", type=Path)
     drain.add_argument("--orch", type=Path, default=ROOT / "orch.yml")
+    drain.add_argument("--no-local-overlay", action="store_true")
     compare = commands.add_parser("compare", allow_abbrev=False)
     compare.add_argument("--db", type=Path, required=True)
     compare.add_argument("--json", action="store_true")
@@ -688,7 +689,7 @@ def _classify(argv: list[str]) -> int:
             _classify_compare(args.db, args.predictions_out, args.json)
             return 0
 
-        config, findings = load_orch_yml(args.orch, allow_placeholders=True)
+        config, findings = load_orch_yml(args.orch, allow_placeholders=True, overlay=not args.no_local_overlay)
         errors = [item for item in findings if item.severity == "error"]
         if config is None or errors:
             for item in errors or findings:
