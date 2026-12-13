@@ -9195,6 +9195,73 @@ def test_repick_uses_recorded_builder_model(
     )
 
 
+@pytest.mark.parametrize(
+    "stuck, reason, expected_update, expected_since",
+    [(0, None, True, None), (1, None, True, 100.0), (1, "job-failed-2", False, 100.0)],
+)
+def test_set_stuck_preserves_current_reason_and_start_time(
+    tmp_path: Path, stuck: int, reason: str | None, expected_update: bool, expected_since: float | None
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    seed_state(
+        queue, state="building", stuck=stuck, stuck_reason=reason,
+        stuck_source_comment_id="go-1", stuck_since=100.0, timeout_seconds=300,
+    )
+    with queue.connect() as connection:
+        updated = dispatcher._set_stuck_in_transaction(
+            connection, repo="owner/repo", ticket_id="42", source_comment_id="go-2",
+            timeout_seconds=600, reason="route-same-family",
+        )
+
+    row = ticket_row(queue)
+    assert row["stuck"] == 1
+    assert row["stuck_since"] == expected_since
+    assert (row["stuck_reason"], row["stuck_source_comment_id"], row["timeout_seconds"]) == (
+        ("route-same-family", "go-2", 600) if expected_update else ("job-failed-2", "go-1", 300)
+    )
+    assert updated is expected_update
+
+
+@pytest.mark.parametrize("wake", ["live", "failed", "missing"])
+def test_route_same_family_preserves_original_stuck_reason_and_since(
+    tmp_path: Path, wake: str
+) -> None:
+    now = [100.0]
+    dispatcher, queue = setup(tmp_path, now)
+    seed_routed_build(queue, {"builder": "claude", "reviewer": "codex"})
+    if wake == "missing":
+        seed_state(
+            queue, state="building", stuck=1, stuck_reason="job-failed-2",
+            stuck_source_comment_id="go-1", stuck_since=now[0],
+        )
+    else:
+        dispatcher._mark_stuck_and_wake(
+            repo="owner/repo", ticket_id="42", source_comment_id="go-1",
+            timeout_seconds=300, reason="job-failed-2", detail="Build failed twice",
+        )
+        if wake == "failed":
+            first = queue.claim("grok")
+            assert first is not None
+            queue.finish(first.id, owner="grok", handoff_comment_id=None)
+
+    now[0] = 250.0
+    drifted = replace(factory(), builder_harness="codex", reviewer_model="claude-sonnet-4")
+    dispatcher.process(ticket(factory_config=drifted))
+
+    assert jobs_of(queue, "build")[0]["state"] == "cancelled"
+    row = ticket_row(queue)
+    assert (row["stuck_reason"], row["stuck_source_comment_id"], row["stuck_since"]) == (
+        "job-failed-2", "go-1", 100.0,
+    )
+    queued = queue.claim("grok")
+    assert queued is not None and queued.id == row["stuck_wake_job_id"]
+    assert queued.request.source_comment_id == "go-1"
+    assert queued.request.detail is not None
+    assert json.loads(queued.request.detail)["detail"] == (
+        "job-failed-2" if wake == "missing" else "Build failed twice"
+    )
+
+
 def test_stop_park_survives_route_same_family_without_stuck_wake(tmp_path: Path) -> None:
     grok = FakeGrokDelivery()
     dispatcher, queue = setup(tmp_path, grok_delivery=grok)
