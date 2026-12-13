@@ -17,7 +17,7 @@ If the ticket lists a dependency that has not merged, post `questions` before an
 This is a retry. Attempt 1 ended without a valid handoff comment: it failed, was stopped, or ran past its wall-clock budget. The factory retries a failed job once on its own, and this is that retry; if it fails too, the ticket is marked stuck and waits for a person. The working directory, or the branch you push to, may hold the last attempt's work: check `git status` and `git log @{u}..` before you start, and build on it rather than redo it.
 
 ## Proof
-The ready names the pushed head and each criterion's test or command with its output.
+The ready names the pushed head and each criterion's test or command with its output. It leads with the behavior before your change, the observed delta after it and each risk you leave unresolved.
 
 ## Job
 - action: build
@@ -136,7 +136,7 @@ If the ticket lists a dependency that has not merged, post `questions` before an
 This is a retry. Attempt 1 ended without a valid handoff comment: it failed, was stopped, or ran past its wall-clock budget. The factory retries a failed job once on its own, and this is that retry; if it fails too, the ticket is marked stuck and waits for a person. The working directory, or the branch you push to, may hold the last attempt's work: check `git status` and `git log @{u}..` before you start, and build on it rather than redo it.
 
 ## Proof
-The ready names the pushed head and each criterion's test or command with its output.
+The ready names the pushed head and each criterion's test or command with its output. It leads with the behavior before your change, the observed delta after it and each risk you leave unresolved.
 
 ## Job
 - action: build

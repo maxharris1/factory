@@ -19,6 +19,7 @@ If the ticket lists a dependency that has not merged, post `questions` before an
 ## Proof
 The ready names the pushed head and, for each finding, the rule, the paths fixed and the test that covers it.
 The ready's `## Proof` section has one entry for each criterion id below.
+Give each entry the smallest check that decides it: a runnable command and its output, or `unverified` where the shape below allows. Do not restate the ticket or wait on CI.
 - ac-1 (review)
 - ac-2 (qa): journeys start-free
 Its shape, with placeholders:
@@ -159,6 +160,7 @@ If the ticket lists a dependency that has not merged, post `questions` before an
 ## Proof
 The ready names the pushed head and, for each finding, the rule, the paths fixed and the test that covers it.
 The ready's `## Proof` section has one entry for each criterion id below.
+Give each entry the smallest check that decides it: a runnable command and its output, or `unverified` where the shape below allows. Do not restate the ticket or wait on CI.
 - ac-1 (review)
 - ac-2 (qa): journeys start-free
 Its shape, with placeholders:
