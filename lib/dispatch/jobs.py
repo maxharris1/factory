@@ -71,6 +71,7 @@ from lib.dispatch.types import (
     Comment,
     HandoffCandidate,
     RouteError,
+    RoutingUnavailable,
     TicketRef,
     TrackedTicket,
 )
@@ -126,7 +127,7 @@ from lib.queue import (
     restored_claim,
     retire_requeued,
 )
-from lib.role_router import GuardFacts, HeadroomReading
+from lib.role_router import GuardFacts, HeadroomReading, RoutingConfigError
 from lib.schema import HARNESSES
 
 
@@ -544,7 +545,11 @@ class JobsMixin:
         if _detail_routing(request.detail) is None:
             return False
         with self._connect() as connection:
-            central = helpers.central_routing()
+            try:
+                central = helpers.central_routing()
+            except RoutingConfigError as error:
+                self._defer_routing_unavailable(error)
+                return False
             off_build = off_review = off_plan = frozenset()
             share_override = False
             if central is not None:
@@ -583,7 +588,11 @@ class JobsMixin:
             ).fetchone() is not None:
                 return False
             placeable = self._harness_placeability(connection, placement, now)
-            central = helpers.central_routing()
+            try:
+                central = helpers.central_routing()
+            except RoutingConfigError as error:
+                self._defer_routing_unavailable(error)
+                return False
             off_build = off_review = off_plan = frozenset()
             share_override = False
             if central is not None:
@@ -695,7 +704,11 @@ class JobsMixin:
         routing = _detail_routing(request.detail)
         if detail is None or routing is None:
             return request
-        central = helpers.central_routing()
+        try:
+            central = helpers.central_routing()
+        except RoutingConfigError as error:
+            self._defer_routing_unavailable(error)
+            return request
         if central is None:
             return request
         named_builder, named_reviewer = (
@@ -2105,6 +2118,9 @@ class JobsMixin:
     def _reject_route(self, ticket: TrackedTicket, error: RouteError) -> None:
         """A restored same-family pair (#206): the ticket goes stuck and no
         job queued under that pair can be claimed."""
+        if isinstance(error, RoutingUnavailable):
+            self._defer_routing_unavailable(error)
+            return
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -2114,7 +2130,7 @@ class JobsMixin:
                 ticket_id=ticket.ticket_id,
                 source_comment_id=error.source_comment_id,
                 timeout_seconds=ticket.job_timeout_minutes * 60,
-                reason="route-same-family",
+                reason=error.reason,
             )
             for job in connection.execute(
                 """
@@ -2124,9 +2140,7 @@ class JobsMixin:
                 """,
                 key,
             ).fetchall():
-                self.queue.cancel(
-                    str(job["id"]), "route-same-family", connection=connection
-                )
+                self.queue.cancel(str(job["id"]), error.reason, connection=connection)
             self._ensure_stuck_wake_in_transaction(
                 connection,
                 repo=ticket.repo,

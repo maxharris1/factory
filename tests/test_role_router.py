@@ -29,6 +29,7 @@ from lib.role_router import (
     HeadroomReading,
     ReviewShare,
     RoutingConfig,
+    RoutingConfigError,
     RoutingError,
     Sample,
     ShareTable,
@@ -109,6 +110,21 @@ def test_shipped_config_routing_yml_loads_cleanly() -> None:
         cursor = next(c for c in cfg.roles[slot] if c.harness == "cursor")
         assert (cursor.model, cursor.effort) == ("grok-4.7-xhigh", "high")
         assert family_for(cursor.harness, cursor.model) == ("xai", "xai")
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["roles: [unclosed\n", "roles:\n  plan:bogus:\n    - harness: claude\n"],
+    ids=["yaml-syntax", "unknown-role"],
+)
+def test_an_unloadable_routing_yml_raises_a_config_error(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "routing.yml"
+    path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(RoutingConfigError) as raised:
+        central_routing(path)
+
+    assert isinstance(raised.value, RoutingError)
 
 
 @pytest.mark.parametrize(("slot", "effort"), [("plan", "high"), ("plan:light", "medium")])

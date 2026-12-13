@@ -750,9 +750,15 @@ class RouteError(RuntimeError):
     """A ticket's restored routing fails factory.md's cross-family rule, or
     factory.md's routing cannot pick a pair."""
 
-    def __init__(self, message: str, source_comment_id: str):
+    def __init__(self, message: str, source_comment_id: str, *, reason: str = "route-same-family"):
         super().__init__(message)
         self.source_comment_id = source_comment_id
+        self.reason = reason
+
+
+class RoutingUnavailable(RouteError):
+    def __init__(self, message: str, source_comment_id: str):
+        super().__init__(message, source_comment_id, reason="routing-config")
 
 
 class BaseMismatch(RuntimeError):

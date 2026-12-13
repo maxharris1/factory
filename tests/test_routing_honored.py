@@ -1867,3 +1867,141 @@ def test_saved_plan_build_and_review_reach_the_worker_and_reset_restores_the_fil
     assert routing_argv_for_detail(["codex", "exec", "-"], harness="codex", detail=reset.request.detail) == [
         "codex", "exec", "--model", "gpt-6.2-astra", "-c", "model_reasoning_effort=high", "-"
     ]
+
+
+def _break_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from lib.dispatch import helpers
+    from lib.role_router import central_routing
+
+    path = tmp_path / "routing.yml"
+    path.write_text("roles:\n  plan:bogus:\n    - harness: claude\n", encoding="utf-8")
+    monkeypatch.setattr(helpers, "central_routing", lambda: central_routing(path))
+    return path
+
+
+def _restore_routing(path: Path) -> None:
+    from lib.role_router import ROOT, ROUTING_PATH
+
+    path.write_text((ROOT / ROUTING_PATH).read_text(encoding="utf-8"), encoding="utf-8")
+
+
+def _rows(board, table: str) -> list[str]:
+    with board.queue.connect() as connection:
+        return [str(row[0]) for row in connection.execute(f"SELECT detail FROM {table}")]
+
+
+def _stuck_of(board, number: str) -> tuple[int, str | None]:
+    with board.queue.connect() as connection:
+        row = connection.execute(
+            "SELECT stuck, stuck_reason FROM ticket_state WHERE ticket_id = ?", (number,)
+        ).fetchone()
+    return (0, None) if row is None else (int(row["stuck"]), row["stuck_reason"])
+
+
+def _assert_deferred_once(board) -> None:
+    assert board.wakes("stuck") == []
+    assert _rows(board, "poll_errors") == []
+    deferrals = _rows(board, "poll_deferrals")
+    assert len(deferrals) == 1 and deferrals[0].startswith("routing.yml unavailable:")
+
+
+def test_unloadable_routing_yml_defers_the_poll_instead_of_sticking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib.factory_md import FactoryRouting
+
+    board = Board(tmp_path)
+    board.factory = replace(board.factory, routing=FactoryRouting(budget="medium"))
+    in_flight = board.open("41", sha(1))
+    board.go(in_flight, "go-41")
+    board.poll()
+    assert [job["state"] for job in board.jobs("build", "41")] == ["queued"]
+    routing = _break_routing(tmp_path, monkeypatch)
+    fresh = board.open("42", sha(2))
+    board.go(fresh, "go-42")
+
+    board.poll()
+
+    assert _stuck_of(board, "41") == (0, None)
+    assert _stuck_of(board, "42") == (0, None)
+    assert [job["state"] for job in board.jobs("build", "41")] == ["queued"]
+    assert board.jobs("build", "42") == []
+    assert board.outcome("go-42") is None
+    _assert_deferred_once(board)
+
+    _restore_routing(routing)
+    board.poll()
+
+    builds = board.jobs("build", "42")
+    assert [job["state"] for job in builds] == ["queued"]
+    assert "routing" in json.loads(builds[0]["detail"])
+    assert _stuck_of(board, "42") == (0, None)
+
+
+def test_a_route_error_sticks_with_its_own_reason(tmp_path: Path) -> None:
+    board, pr = _routed_board(tmp_path, conflict=False)
+
+    board.dispatcher._reject_route(
+        board.snapshot(pr), RouteError("routing.yml is broken", "", reason="routing-config")
+    )
+
+    assert _stuck_of(board, "42") == (1, "routing-config")
+    review = board.jobs("review")[0]
+    assert review["state"] == "cancelled"
+    with board.queue.connect() as connection:
+        cancelled = connection.execute(
+            "SELECT detail FROM job_events WHERE job_id = ? AND event = 'cancelled'",
+            (review["id"],),
+        ).fetchone()
+    assert cancelled["detail"] == "routing-config"
+
+
+def test_routing_turned_on_with_an_unloadable_routing_yml_defers_a_finished_legacy_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib.factory_md import FactoryRouting
+
+    board = Board(tmp_path)
+    pr = board.open("42", sha(1))
+    board.go(pr, "go-42")
+    board.poll()
+    build = board.finish("claude")
+    assert "routing" not in json.loads(build.request.detail)
+    ready = board.ready(pr, pr.head)
+    board.factory = replace(board.factory, routing=FactoryRouting(budget="medium"))
+    routing = _break_routing(tmp_path, monkeypatch)
+
+    board.poll()
+
+    assert _stuck_of(board, "42") == (0, None)
+    assert board.outcome(ready) is None
+    assert board.jobs("review") == []
+    _assert_deferred_once(board)
+
+    _restore_routing(routing)
+    board.poll()
+
+    reviews = board.jobs("review")
+    assert [(job["recipient"], job["state"]) for job in reviews] == [("codex", "queued")]
+    assert "routing" in json.loads(reviews[0]["detail"])
+    assert _stuck_of(board, "42") == (0, None)
+
+
+def test_routing_turned_on_with_an_unloadable_routing_yml_keeps_a_queued_legacy_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib.factory_md import FactoryRouting
+
+    board = Board(tmp_path)
+    pr = board.open("42", sha(1))
+    board.go(pr, "go-42")
+    board.poll()
+    assert "routing" not in json.loads(board.jobs("build")[0]["detail"])
+    board.factory = replace(board.factory, routing=FactoryRouting(budget="medium"))
+    _break_routing(tmp_path, monkeypatch)
+
+    board.poll()
+
+    assert _stuck_of(board, "42") == (0, None)
+    assert [job["state"] for job in board.jobs("build")] == ["queued"]
+    _assert_deferred_once(board)
