@@ -521,6 +521,7 @@ def test_a_process_that_cannot_pair_routing_leaves_a_go_for_its_restart(
     dispatcher, queue = setup(tmp_path)
     go = ticket(comment("go-1", GO.format(state="building"), author="grok-login"))
     monkeypatch.setattr(role_router, "_PAIRED", False)
+    monkeypatch.setattr(role_router, "STARTED_SHA", "0" * 40)
 
     dispatcher.process(go)
 
@@ -530,6 +531,27 @@ def test_a_process_that_cannot_pair_routing_leaves_a_go_for_its_restart(
     restarted, queue = setup(tmp_path)
     monkeypatch.setattr(role_router, "_PAIRED", True)
     restarted.process(go)
+    job = queue.claim("claude")
+    assert job is not None and job.request.action == "build"
+
+
+def test_a_poller_denied_the_lock_queues_the_build_once_it_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    go = ticket(comment("go-1", GO.format(state="building"), author="grok-login"))
+    monkeypatch.setattr(role_router, "_PAIRED", False)
+    with monkeypatch.context() as denied:
+        def unsynchronized(*_args: object) -> None:
+            raise role_router.Unsynchronized("lock denied")
+
+        denied.setattr(role_router, "synchronized", unsynchronized)
+        for _ in range(3):
+            dispatcher.process(go)
+        assert not dispatcher.is_stuck(go)
+        assert queue.claim("claude") is None
+
+    dispatcher.process(go)
     job = queue.claim("claude")
     assert job is not None and job.request.action == "build"
 

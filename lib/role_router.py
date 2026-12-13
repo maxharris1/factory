@@ -346,7 +346,7 @@ def central_routing(path: Path | None = None) -> RoutingConfig | None:
     if path is not None:
         return _parsed_routing(_read(path), str(path))
     path = ROOT / ROUTING_PATH
-    if not _PAIRED:
+    if not _pair():
         raise deferred_error()
     source = f"{path} as of {(STARTED_SHA or 'unknown')[:12]}"
     try:
@@ -360,14 +360,15 @@ def central_routing(path: Path | None = None) -> RoutingConfig | None:
 
 
 def routing_paired() -> bool:
-    """This process read routing.yml with the commit it loaded, so it may route."""
-    return _PAIRED
+    """True once this process has paired routing.yml with the commit it loaded.
+    Raises OSError when routing.yml cannot be read."""
+    return _pair()
 
 
 def deferred_error() -> RoutingDeferred:
     return RoutingDeferred(
         f"{ROOT / ROUTING_PATH}: this process could not pair routing with the commit it loaded; "
-        "waiting for restart"
+        "waiting for the checkout lock or a restart"
     )
 
 
@@ -384,15 +385,25 @@ def _read(path: Path) -> str | None:
     return path.read_text(encoding="utf-8") if path.is_file() else None
 
 
-def _load() -> tuple[bool, str | None]:
+def _pair() -> bool:
+    global _PAIRED, _snapshot
+    if _PAIRED:
+        return True
     try:
         sha, text = synchronized(lambda: _read(ROOT / ROUTING_PATH), ROOT)
     except Unsynchronized:
-        return False, None
-    return sha == STARTED_SHA, text if sha == STARTED_SHA else None
+        return False
+    if sha == STARTED_SHA:
+        _PAIRED, _snapshot = True, text
+    return _PAIRED
 
 
-_PAIRED, _snapshot = _load()
+_PAIRED: bool = False
+_snapshot: str | None = None
+try:
+    _pair()
+except OSError:
+    pass
 
 
 def _parsed_routing(text: str | None, source: str) -> RoutingConfig | None:
