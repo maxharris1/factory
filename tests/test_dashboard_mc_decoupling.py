@@ -204,6 +204,23 @@ def test_machine_and_accounts_own_the_system_js_bindings() -> None:
     assert SYSTEM_LOG_TO_ACCOUNTS <= _js_top_level_names(JS_DIR / "accounts.js")
 
 
+DRAWER_TO_COMMON_HEAD = frozenset({"fullJobId", "qaLaneTone", "SD_QA_TONE"})
+DRAWER_TO_RUN_VIEW = frozenset({
+    "SD_NO_STREAM", "SD_STATES", "SD_STEER_STATUS", "sdOwn", "sdList", "sdSecs", "sdSection", "replayable", "sdButton",
+})
+DRAWER_TO_RUN_RAIL = frozenset({"SD_MARK", "sdFill"})
+DRAWER_TO_QA_LANE = frozenset({"sdBrowserTickKind", "sdBrowserKey"})
+
+
+def test_run_files_own_the_drawer_shared_helpers() -> None:
+    assert DRAWER_TO_COMMON_HEAD <= _js_top_level_names(JS_DIR / "common_head.js")
+    assert DRAWER_TO_RUN_VIEW <= _js_top_level_names(JS_DIR / "run_view.js")
+    assert DRAWER_TO_RUN_RAIL <= _js_top_level_names(JS_DIR / "run_rail.js")
+    assert DRAWER_TO_QA_LANE <= _js_top_level_names(JS_DIR / "qa_lane.js")
+    moved = DRAWER_TO_COMMON_HEAD | DRAWER_TO_RUN_VIEW | DRAWER_TO_RUN_RAIL | DRAWER_TO_QA_LANE
+    assert moved.isdisjoint(_js_top_level_names(JS_DIR / "session_drawer.js"))
+
+
 def test_session_drawer_owns_the_media_gallery() -> None:
     assert COCKPIT_TO_SESSION_DRAWER <= _js_top_level_names(JS_DIR / "session_drawer.js")
     css = (REPO_ROOT / "lib" / "dashboard_static" / "css" / "session_drawer.css").read_text(encoding="utf-8")

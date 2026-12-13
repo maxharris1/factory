@@ -61,3 +61,6 @@ body:has(.rv) #hud{flex:1;min-height:0;display:flex;flex-direction:column;paddin
 .rv-all,.rv-fold,.rv-thinking .rv-fold,.rv-pill{min-height:44px}
 .rv-steer-box{max-width:none;margin-left:36px}
 }
+.sd-badge{padding:1px 6px;font:600 11px/1.4 var(--mono);letter-spacing:.06em;border:1px solid var(--line-hi);color:var(--muted)}
+.sd-badge-live{color:var(--ok);border-color:var(--ok)}
+.sd-badge-paused{color:var(--warn);border-color:var(--warn)}

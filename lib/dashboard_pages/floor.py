@@ -12,10 +12,9 @@ from lib.ci_lane import ci_lane
 from lib.dashboard_pages import accounts, ci, machine, mc_shell, slots, tickets
 from lib.dashboard_pages.common import (
     PX_STATE, _bot, _chip, _e, _panel, _short, _span, _ticket, _tile_label, _when, duration, px_strip,
-    qa_lane_page_href, ticket_page_href,
+    qa_lane_id, qa_lane_page_href, qa_lane_tone, ticket_page_href,
 )
 from lib.dashboard_pages.report import _utc
-from lib.dashboard_pages.session_drawer import qa_lane_id, qa_lane_tone
 from lib.dashboard_static import read_asset
 
 

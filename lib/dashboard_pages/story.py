@@ -181,7 +181,8 @@ SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({
     "hold": STORY_HOLD, "steerLines": STEER_LINES,
     "actionLabels": {name: spec.label for name, spec in ACTIONS.items()},
 })) + read_asset("js/ticket_band.js").replace("__BAND__", json.dumps({"lane": LANE, "then": BAND_THEN})) + read_asset(
-    "js/ticket_view.js") + read_asset("js/run_rail.js") + read_asset("js/run_view.js") + read_asset(
+    "js/ticket_view.js") + read_asset("js/live_thread.js") + read_asset("js/run_rail.js") + read_asset(
+    "js/run_view.js") + read_asset(
     "js/run_steer.js") + read_asset("js/run_end.js") + read_asset("js/qa_run.js") + read_asset("js/qa_proof.js") + read_asset(
     "js/qa_run_actions.js") + read_asset(
     "js/qa_lane.js") + read_asset("js/qa_lane_checkpoints.js")
