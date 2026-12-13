@@ -653,6 +653,49 @@ def test_ticket_page_drops_drawer_buttons_and_tickets_board_links_qa_lanes(floor
     assert chrome.run("location.pathname + location.hash") == f"/ticket.html#t=maxharris1%2Ffactory%237&qa={lane}&lane=1"
 
 
+def test_inbox_open_the_run_opens_the_ticket_page_with_that_job_selected(floor_lane) -> None:
+    chrome, url = floor_lane
+    chrome.send("Page.navigate", chrome.session, url=url + "session-drawer/")
+    chrome.wait_for("!!document.querySelector('#drawer-jobs')", "sign-in lane")
+    live = chrome.run(r"document.querySelector('#drawer-jobs').textContent.match(/live: (\w+)/)[1]")
+    chrome.run("[...document.querySelectorAll('a')].find(a => a.textContent.trim() === 'Open the Floor').click()")
+    tile = f"""document.querySelector('a.tile[href$="&job={live}"]')"""
+    chrome.wait_for(f"document.querySelector('#link-text')?.textContent === 'LIVE' && !!{tile}", "Floor live")
+    chrome.run(f"{tile}.click()")
+    chrome.wait_for("document.querySelector('#tk-view .rv-auth button')?.checkVisibility()", "run sign-in button")
+    chrome.run("document.querySelector('#tk-view .rv-auth button').click()")
+    chrome.wait_for(
+        "!document.querySelector('#tk-view .rv-notice') && "
+        "document.querySelector('#run-head .sd-badge')?.textContent === 'LIVE'",
+        "signed in live",
+    )
+    assert chrome.run("fetch('/api/session', {credentials: 'same-origin'}).then(r => r.json()).then(d => d.login)") == "qa-approver"
+
+    chrome.send("Page.navigate", chrome.session, url=url + "inbox.html")
+    chrome.wait_for(
+        "document.querySelector('#link-text')?.textContent === 'LIVE' && !!document.querySelector('#in-list .in-row')",
+        "Inbox live",
+    )
+    job = chrome.run(
+        "fetch('/tickets.json').then(r => r.json()).then(d => "
+        "d.tickets['maxharris1/factory#6'].visits.flatMap(v => v.jobs)[0].job_parts.join(''))"
+    )
+    chrome.run(
+        "[...document.querySelectorAll('#in-list .in-row')]"
+        ".find(r => r.textContent.includes('#6')).click()"
+    )
+    chrome.wait_for("document.querySelector('#in-card a.in-inspect')?.checkVisibility()", "Open the run link")
+    assert chrome.run("document.querySelector('#in-card a.in-inspect').textContent") == "Open the run"
+    assert not chrome.run("!!document.querySelector('[data-drawer-job]')")
+    chrome.run("document.querySelector('#in-card a.in-inspect').click()")
+    chrome.wait_for("document.querySelector('#tk-view .rv')?.checkVisibility()", "Ticket run view")
+    want = f"/ticket.html#t=maxharris1%2Ffactory%236&job={job}"
+    assert chrome.run("location.pathname + location.hash") == want
+    assert chrome.run("[...document.querySelectorAll('.tb-cell[aria-current=true] a')].map(a => a.hash)") == [
+        f"#t=maxharris1%2Ffactory%236&job={job}"
+    ]
+
+
 def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
     (tmp_path / "fourteen").mkdir()
     with _chrome(tmp_path, snapshot=_fourteen(tmp_path / "fourteen")) as (chrome, site):

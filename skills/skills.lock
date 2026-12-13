@@ -597,7 +597,7 @@ factory:
   verify-factory/features/dashboard-inbox-order.md: 33845509f95db543d0492936e44c1240f379ef297505a352f4531f3d280f35b4
   verify-factory/features/dashboard-inbox-repos.md: 9386ea1da82f605ba04ba889663b851d91b272feb6071fac6b4928d0dc47441e
   verify-factory/features/dashboard-mission-control.md: d24ba5fc91104ce78052757ae05fefaa8c1a6025d806522efdf116c210d40481
-  verify-factory/features/dashboard-session-drawer.md: 697c259dd54aaa3bd5f6751bfc1c3f13f03f8292554d050d54e856b0410d57bc
+  verify-factory/features/dashboard-session-drawer.md: 91b06004a290dfcf19dd0c14a6d564c0e499cecdca675397ff1cd1fe7e3e7978
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
   deslop/SKILL.md: 2f7b7def74af7ed11f5b44b4d32f0f91fca8c5d1f92bf2171e8d12fd33a0f810

@@ -14,6 +14,7 @@ import pytest
 from lib import dashboard
 from lib.dashboard import render_pages, render_static_assets
 from lib.dashboard_pages import inbox, mc_shell
+from lib.dashboard_pages.common import _e, ticket_page_href
 from lib.dashboard_pages.machine import QUEUED
 from lib.item_owner import NOTE_LIMIT
 from lib.dashboard_static import read_asset
@@ -5473,32 +5474,34 @@ def _running(seeded: dict) -> dict:
     return dict(seeded["running"][0], job_parts=[JOB_ID[:16], JOB_ID[16:]])
 
 
-def _record(row: dict) -> dict:
-    job = {"job": JOB_ID[:8], "job_parts": [JOB_ID[:16], JOB_ID[16:]], "has_stream": True, "finished": True}
+def _record(row: dict, *, has_stream: bool = True) -> dict:
+    job = {"job": JOB_ID[:8], "job_parts": [JOB_ID[:16], JOB_ID[16:]], "has_stream": has_stream, "finished": True}
     return {"schema": 1, "generated_at_epoch": 1, "tickets": {row["record"]: {"visits": [{"jobs": [job]}]}}}
 
 
 @needs_node
 @pytest.mark.parametrize("source", ["running", "records"])
-def test_inspect_last_run_opens_the_session_drawer_for_the_full_job_id(
-        tmp_path: Path, seeded: dict, source: str) -> None:
+@pytest.mark.parametrize("has_stream", [True, False], ids=["streamed", "no-stream"])
+def test_inspect_last_run_links_to_the_ticket_page_for_the_full_job_id(
+        tmp_path: Path, seeded: dict, source: str, has_stream: bool) -> None:
     row = _packet_row(seeded, "stuck", ("retry", "close"))
     snapshot = _sole(seeded, row)
     snapshot["running"] = [_running(seeded)] if source == "running" else []
     api = _with_history(SESSION | _inbox_json(row, substance={"stuck_reason": "lease lost"}),
-                        latest_job={"job_id": JOB_ID[:8], "has_stream": True})
-    out = _drill(tmp_path, snapshot, api, tickets=_record(row))
-    assert (f'<button class="in-inspect" type="button" data-drawer-job="{JOB_ID}" aria-haspopup="dialog" '
-            f'aria-label="Inspect the last run of job {JOB_ID[:8]}">Inspect last run</button>') in out["html"]["in-card"]
+                        latest_job={"job_id": JOB_ID[:8], "has_stream": has_stream})
+    out = _drill(tmp_path, snapshot, api, tickets=_record(row, has_stream=has_stream))
+    href = _e(f"{ticket_page_href(row)}&job={JOB_ID}")
+    assert f'<a class="in-inspect" href="{href}">Open the run</a>' in out["html"]["in-card"]
+    assert "data-drawer-job" not in out["html"]["in-card"]
     assert out["tickets"] == (1 if source == "records" else 0)
 
 
 @needs_node
-def test_no_inspect_button_or_records_read_without_a_streamed_run(tmp_path: Path, seeded: dict) -> None:
+def test_no_inspect_link_or_records_read_without_a_latest_job(tmp_path: Path, seeded: dict) -> None:
     row = _packet_row(seeded, "stuck", ("retry", "close"))
-    api = _with_history(SESSION | _inbox_json(row, substance={"stuck_reason": "lease lost"}),
-                        latest_job={"job_id": JOB_ID[:8], "has_stream": False})
+    api = _with_history(SESSION | _inbox_json(row, substance={"stuck_reason": "lease lost"}), latest_job=None)
     out = _drill(tmp_path, _sole(seeded, row), api, tickets=_record(row))
+    assert "in-inspect" not in out["html"]["in-card"]
     assert "data-drawer-job" not in out["html"]["in-card"]
     assert out["tickets"] == 0
 
