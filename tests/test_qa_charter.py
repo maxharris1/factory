@@ -108,6 +108,10 @@ def test_no_budget_changes_the_scenario_or_the_environment(intent: Intent) -> No
         ("retry the dashboard refresh", frozenset({"network-fault"}), set()),
         ("rename the project as an editor", frozenset({"viewer-account"}), {"role"}),
         ("save the project name as an editor", frozenset({"viewer-account"}), {"save", "role"}),
+        ("open the long list of saved searches", frozenset({"long-list", "network-fault"}), {"list"}),
+        ("list of recent changes as an admin", frozenset({"long-list", "viewer-account"}), {"list"}),
+        ("table of past edits and updates for a viewer", frozenset({"long-list", "viewer-account"}), {"list"}),
+        ("feed of game saves", frozenset({"long-list", "network-fault"}), {"list"}),
     ],
 )
 def test_write_and_role_probes_need_a_write_action_in_the_target(
@@ -118,3 +122,16 @@ def test_write_and_role_probes_need_a_write_action_in_the_target(
 
     considered = {probe.id for probe in result.probes} | {probe_id for probe_id, _ in result.excluded}
     assert {probe.trait for probe in CATALOG if probe.id in considered} == traits
+
+
+def test_a_read_only_list_of_saved_items_gets_only_list_probes() -> None:
+    intent = replace(
+        LIST,
+        scenario=Scenario("qa-4", "ac-2", "Open Saved Searches and scroll to the last one.", "the last search shows.", None, ()),
+        target="open the long list of saved searches",
+        consequences=frozenset({"stale-view"}),
+        fixtures=frozenset({"long-list", "network-fault"}),
+    )
+    result = charter(intent, Budget(3))
+
+    assert [probe.trait for probe in result.probes] == ["list", "list", "list"]

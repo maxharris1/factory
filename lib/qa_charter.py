@@ -61,10 +61,10 @@ class Charter:
     excluded: tuple[tuple[str, str], ...]
 
 
-SAVE_ACTION = re.compile(r"\b(?:save|saves|saved|saving|submit|submits|submitting)\b", re.IGNORECASE)
+SAVE_ACTION = re.compile(r"\b(?:save|saving|submit|submitting)\b", re.IGNORECASE)
 WRITE_ACTION = re.compile(
-    r"\b(?:save|saves|saved|saving|submit|submits|submitting|edit|edits|editing|rename|renames|renaming"
-    r"|update|updates|updating|change|changes|changing|delete|deletes|deleting|write|writes|writing)\b",
+    r"\b(?:save|saving|submit|submitting|edit|editing|rename|renaming"
+    r"|update|updating|change|changing|delete|deleting|write|writing)\b",
     re.IGNORECASE,
 )
 ROLE_TERM = re.compile(r"\b(?:role|roles|permission|permissions|admin|viewer|editor)\b", re.IGNORECASE)
@@ -72,7 +72,10 @@ LIST_TERM = re.compile(r"\b(?:list|lists|table|feed|results|pagination|paged)\b"
 
 
 def _traits(target: str) -> set[str]:
-    """Save and role probes need a write in the target: "retry" or "viewer" alone names none."""
+    """Save and role probes need a write in the target: "retry" or "viewer" alone names none.
+
+    Only the base and -ing forms count. "Saved searches" and "recent changes" name things to read.
+    """
     traits = set()
     if SAVE_ACTION.search(target):
         traits.add("save")
