@@ -97,3 +97,24 @@ def test_no_budget_changes_the_scenario_or_the_environment(intent: Intent) -> No
         assert result.scenario == intent.scenario
         assert (result.scenario.id, result.scenario.passes) == (intent.scenario.id, intent.scenario.passes)
         assert result.environment == intent.environment
+
+
+@pytest.mark.parametrize(
+    ("target", "fixtures", "traits"),
+    [
+        ("retry loading a long list of cases", frozenset({"long-list", "network-fault"}), {"list"}),
+        ("read-only PDF viewer", frozenset(), set()),
+        ("viewer for the case history", frozenset({"viewer-account"}), set()),
+        ("retry the dashboard refresh", frozenset({"network-fault"}), set()),
+        ("rename the project as an editor", frozenset({"viewer-account"}), {"role"}),
+        ("save the project name as an editor", frozenset({"viewer-account"}), {"save", "role"}),
+    ],
+)
+def test_write_and_role_probes_need_a_write_action_in_the_target(
+    target: str, fixtures: frozenset[str], traits: set[str]
+) -> None:
+    intent = replace(LIST, target=target, consequences=frozenset({"stale-view", "hidden-content"}), fixtures=fixtures)
+    result = charter(intent, Budget(MAX_PROBES))
+
+    considered = {probe.id for probe in result.probes} | {probe_id for probe_id, _ in result.excluded}
+    assert {probe.trait for probe in CATALOG if probe.id in considered} == traits

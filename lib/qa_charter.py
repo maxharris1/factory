@@ -61,11 +61,26 @@ class Charter:
     excluded: tuple[tuple[str, str], ...]
 
 
-TRAITS: dict[str, re.Pattern[str]] = {
-    "save": re.compile(r"\b(?:save|saves|saving|submit|retry|retryable)\b", re.IGNORECASE),
-    "list": re.compile(r"\b(?:list|lists|table|feed|results|pagination|paged)\b", re.IGNORECASE),
-    "role": re.compile(r"\b(?:role|roles|permission|permissions|admin|viewer|editor)\b", re.IGNORECASE),
-}
+SAVE_ACTION = re.compile(r"\b(?:save|saves|saved|saving|submit|submits|submitting)\b", re.IGNORECASE)
+WRITE_ACTION = re.compile(
+    r"\b(?:save|saves|saved|saving|submit|submits|submitting|edit|edits|editing|rename|renames|renaming"
+    r"|update|updates|updating|change|changes|changing|delete|deletes|deleting|write|writes|writing)\b",
+    re.IGNORECASE,
+)
+ROLE_TERM = re.compile(r"\b(?:role|roles|permission|permissions|admin|viewer|editor)\b", re.IGNORECASE)
+LIST_TERM = re.compile(r"\b(?:list|lists|table|feed|results|pagination|paged)\b", re.IGNORECASE)
+
+
+def _traits(target: str) -> set[str]:
+    """Save and role probes need a write in the target: "retry" or "viewer" alone names none."""
+    traits = set()
+    if SAVE_ACTION.search(target):
+        traits.add("save")
+    if LIST_TERM.search(target):
+        traits.add("list")
+    if ROLE_TERM.search(target) and WRITE_ACTION.search(target):
+        traits.add("role")
+    return traits
 
 CATALOG: tuple[Probe, ...] = (
     Probe(
@@ -189,7 +204,7 @@ CATALOG: tuple[Probe, ...] = (
 
 def charter(intent: Intent, budget: Budget) -> Charter:
     """The probes for `intent`, best first, the top probe of each kind leading."""
-    traits = {trait for trait, pattern in TRAITS.items() if pattern.search(intent.target)}
+    traits = _traits(intent.target)
     relevant = [probe for probe in CATALOG if probe.trait in traits]
     excluded = [
         (probe.id, f"needs fixture {probe.fixture}")
