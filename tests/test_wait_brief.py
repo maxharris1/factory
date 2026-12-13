@@ -29,6 +29,7 @@ from lib.max_actions import ACTIONS, WHYS, Wait
 from lib.orch_yml import WaitBriefConfig
 from lib.queue import SQLiteJobQueue
 from lib.wait_brief import (
+    DECISION_FACTS,
     DRAIN_LOCK_SUFFIX,
     INPUT_AUTHOR_CAP,
     INPUT_COMMENT_CAP,
@@ -36,6 +37,7 @@ from lib.wait_brief import (
     INPUT_GOAL_CAP,
     INPUT_MAX_CRITERIA,
     MAX_COMPLETION_TOKENS,
+    MAX_CONTEXT_KEYS,
     MAX_RUNNING_REQUESTS,
     RETENTION_SECONDS,
     STATUSES,
@@ -941,6 +943,111 @@ def test_system_message_matches_parse_brief_schema_contract(why):
     assert re.search(r"`choices`[^\n]*exact keys", content) is not None
     assert re.search(r'recommended\.kind == "choice"[^\n]*exact `label`[^\n]*`is_default: true`', content) is not None
     assert re.search(r"recommended: null[^\n]*`is_default: false`", content) is not None
+
+
+STOP_FIXTURES = {
+    "blocked-qa": (
+        "qa-parked",
+        {"why": "qa-parked", "history": {"qa_runs": [{"head": "abc1234", "result": "doctor-failed"}] * 2},
+         "substance": {"head": "abc1234"}},
+        {
+            "tldr": "QA cannot log in on head abc1234, so the upload journey never ran.",
+            "decision_prompt": "Waive QA for abc1234 or supply a test login?",
+            "why_it_matters": "The ticket cannot merge until QA passes or is waived.",
+            "recommended": {"kind": "action", "id": "waive-qa", "reason": "Unit proof covers the change."},
+            "choices": [
+                {"label": "Waive QA", "detail": "", "reply_text": "Waive QA for abc1234.", "is_default": False},
+                {"label": "Give a login", "detail": "", "reply_text": "Use the staging QA login.", "is_default": False},
+            ],
+            "action_context": {
+                "disputed_fact": "Whether QA can reach the upload page without a login.",
+                "prior_attempts": "Two QA runs on abc1234 both stopped at the doctor.",
+                "evidence": "QA run on head abc1234: doctor-failed.",
+            },
+            "confidence": "medium",
+        },
+        "abc1234",
+    ),
+    "ambiguity": (
+        "question",
+        {"why": "question", "history": {},
+         "substance": {"questions": [{"text": "Per-repo or global cap?", "options": ["Per repo", "Global"],
+                                      "default": None}], "asked_on": "github"}},
+        {
+            "tldr": "The builder cannot tell whether the cache cap is per repo or global.",
+            "decision_prompt": "Is the 2 GB cap per repo or global?",
+            "why_it_matters": "A global cap evicts other repos' caches.",
+            "recommended": {"kind": "choice", "id": "Per repo", "reason": "No repo can then starve another."},
+            "choices": [
+                {"label": "Per repo", "detail": "", "reply_text": "The cap is per repo.", "is_default": True},
+                {"label": "Global", "detail": "", "reply_text": "The cap is global.", "is_default": False},
+            ],
+            "action_context": {
+                "disputed_fact": "Whether the 2 GB cache cap applies per repo or globally.",
+                "prior_attempts": "None; this is the first question on the ticket.",
+                "evidence": "Builder question: Per-repo or global cap?",
+            },
+            "confidence": "medium",
+        },
+        "Per-repo or global cap?",
+    ),
+    "exhausted-retries": (
+        "capped",
+        {"why": "capped", "history": {"rounds": [{"verdict": "request-changes", "finding": "F2"}] * 3},
+         "substance": {"finding_ids": ["F2"], "qa_failed": [], "engine_outcome": "escalated"}},
+        {
+            "tldr": "Three fix rounds have not cleared finding F2 and the round cap is spent.",
+            "decision_prompt": "Split F2 into its own ticket or give one more round?",
+            "why_it_matters": "Every other finding is fixed; F2 alone holds the merge.",
+            "recommended": {"kind": "action", "id": "split-stop", "reason": "Three rounds show F2 is its own task."},
+            "choices": [],
+            "action_context": {
+                "disputed_fact": "Whether finding F2 is a defect in this change.",
+                "prior_attempts": "Three fix rounds each ended with request-changes on F2.",
+                "evidence": "Finding F2; engine outcome escalated.",
+            },
+            "confidence": "high",
+        },
+        "F2",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", STOP_FIXTURES)
+def test_stop_fixtures_give_one_actionable_decision(name):
+    why, packet, reply, cited = STOP_FIXTURES[name]
+    system, user = build_messages(BriefInput(goal="Ship the change."), packet)
+    brief = parse_brief(json.dumps(reply), why)
+
+    assert isinstance(brief, Brief)
+    for key in DECISION_FACTS:
+        assert f"`{key}`" in system["content"]
+        assert brief.action_context[key].strip()
+    assert cited in brief.action_context["evidence"]
+    assert cited in user["content"]
+    assert brief.decision_prompt.endswith("?")
+    assert brief.recommended is not None
+    if brief.recommended.kind == "action":
+        assert why in ACTIONS[brief.recommended.id].applies
+    else:
+        assert [choice.label for choice in brief.choices if choice.is_default] == [brief.recommended.id]
+
+
+@pytest.mark.parametrize("why", WHYS)
+def test_system_message_pins_one_decision_and_hold_authority(why):
+    content = build_messages(BriefInput(goal="Ship fix."), {"why": why})[0]["content"]
+
+    for key in DECISION_FACTS:
+        assert f"`{key}`" in content
+    assert re.search(r"already decided this stop, never ask it again", content)
+    assert re.search(r"only options that can still work", content)
+    assert re.search(r"keep `recommended: null` for consequential calls", content)
+    assert re.search(
+        r"may override a hold, change a ticket's priority, or take over deployment; never recommend, offer or "
+        r"write `reply_text`",
+        content,
+    )
+    assert len(DECISION_FACTS) < MAX_CONTEXT_KEYS
 
 
 def test_parse_brief_enforces_detail_and_prompt_compliant_shapes_across_whys():
