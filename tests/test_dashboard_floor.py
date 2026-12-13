@@ -1343,14 +1343,14 @@ def _run_drawer(tmp_path: Path, snapshot: dict, actions: list, session: dict | l
                 steer_replies: list[dict] | None = None) -> dict:
     tickets = "null" if page == "floor" else tickets_json(snapshot)
     buttons = []
-    if page == "floor":
+    if page in {"floor", "story", "tickets"}:
         jobs = {step[1]["attr"]["data-drawer-job"] for step in actions
                 if step[0] == "click" and "data-drawer-job" in step[1].get("attr", {})}
         buttons = [["seed", {"class": "sd-opener", "data-drawer-job": job}] for job in sorted(jobs)]
     steps = [*buttons, ["snap", "start"]]
     for action in actions:
         steps.append(action)
-        if action[0] == "poll":
+        if action[0] == "poll" and page != "story":
             steps.extend(buttons)
     out = run_harness(tmp_path, _drawer_harness(session, [], root, steer_replies),
                       render_static_assets(snapshot)["app.js"],

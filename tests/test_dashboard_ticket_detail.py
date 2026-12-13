@@ -292,11 +292,13 @@ def test_ended_run_ask_in_signed_in_qa_lane(tmp_path: Path) -> None:
 
 
 @needs_node
-def test_a_started_job_s_run_view_opens_its_live_transcript(tmp_path: Path) -> None:
+def test_a_started_job_s_run_view_offers_no_drawer_button(tmp_path: Path) -> None:
     snapshot = _with_parts(_snapshot(tmp_path))
     markup = _story_view(tmp_path, snapshot, LIVE["running"][0])
-    assert OPEN_TRANSCRIPT.findall(_run_view(markup)) == [DRAWER_JOB]
-    assert markup.count("data-drawer-job") == 1
+    view = _run_view(markup)
+    assert 'data-px-key="job-h-review"' in view
+    assert not OPEN_TRANSCRIPT.search(markup)
+    assert "Open live transcript" not in markup and "rv-bar" not in markup and "data-drawer-job" not in markup
 
 
 @needs_node
@@ -332,7 +334,7 @@ def test_the_run_view_button_opens_the_drawer_and_it_follows_each_poll(tmp_path:
     assert "looping" not in opened["head"]
     assert polled["hidden"] is False and polled["mounted"] == 1 and "looping" in polled["head"], polled["head"]
     assert closed["hidden"] is True
-    assert closed["focus"] == {"cls": "lr-open", "job": DRAWER_JOB, "connected": True}
+    assert closed["focus"] == {"cls": "sd-opener", "job": DRAWER_JOB, "connected": True}
 
 
 @needs_node
@@ -350,7 +352,7 @@ def test_the_run_view_button_follows_a_new_job_whose_shown_id_matches_the_last(t
                                             ["snap", "second"], ["key", "Escape"], ["snap", "closed"]],
                        page="story", root=root, hash_=hash_)
     assert snap["second"]["hidden"] is False
-    assert snap["closed"]["focus"] == {"cls": "lr-open", "job": second, "connected": True}
+    assert snap["closed"]["focus"] == {"cls": "sd-opener", "job": second, "connected": True}
 
 
 @needs_node
@@ -765,11 +767,10 @@ def _replayable(snapshot: dict, finished: object = True, has_stream: object = Tr
 
 
 @needs_node
-def test_a_finished_job_with_a_stream_offers_replay(tmp_path: Path) -> None:
+def test_a_finished_job_with_a_stream_renders_no_replay_button(tmp_path: Path) -> None:
     markup = _story_view(tmp_path, _replayable(_snapshot(tmp_path)), SHIPPED)
-    assert REPLAY_BUTTON.findall(markup) == [DRAWER_JOB]
-    assert markup.count("data-drawer-job") == 1
-    assert f'aria-label="Replay the session of job {DRAWER_JOB[:8]}"' in markup
+    assert not REPLAY_BUTTON.search(markup)
+    assert "data-drawer-job" not in markup and ">Replay<" not in markup and "st-replay" not in markup
 
 
 HIDDEN = {"no-stream": {"has_stream": False}, "unfinished": {"finished": False},
@@ -805,7 +806,7 @@ def test_replay_opens_the_drawer_on_the_finished_job_s_stream(tmp_path: Path, pa
     assert [(r["seq"], r["cls"], r["actor"], r["op"], r["status"], r["said"]) for r in snap["ended"]["transcript"]] == [
         (1, "sd-frame sd-steer-event", "maxharris1", "nudge", "delivered", "Run the tests again.")]
     assert snap["closed"]["hidden"] is True
-    assert snap["closed"]["focus"] == {"cls": "replay", "job": DRAWER_JOB, "connected": True}
+    assert snap["closed"]["focus"] == {"cls": "sd-opener", "job": DRAWER_JOB, "connected": True}
 
 
 def _stoppable(snapshot: dict) -> dict:
@@ -1170,19 +1171,18 @@ def test_qa_lane_triggers_on_floor_and_tickets_match_server_and_preserve_links(t
     for html_out in (server_floor, server_tickets):
         assert "BADHEX0000000000" not in html_out
         assert "lane 4" not in html_out and "Lane 4" not in html_out
-    for lane_id in (QA_LANE_LIVE, QA_LANE_DONE, QA_LANE_NO_STREAM):
-        assert f'data-drawer-job="{lane_id}"' in server_tickets
-    assert "data-drawer-job" not in server_floor
-    assert re.findall(r"&amp;qa=([0-9a-f]+)&amp;lane=(\d+)", server_floor) == [
-        (QA_RUN_ID, "1"), (QA_RUN_ID, "2"), (QA_RUN_ID, "3")]
+        assert "data-drawer-job" not in html_out
+        assert re.findall(r"&amp;qa=([0-9a-f]+)&amp;lane=(\d+)", html_out) == [
+            (QA_RUN_ID, "1"), (QA_RUN_ID, "2"), (QA_RUN_ID, "3")]
     assert re.search(r'<li><span class="[^"]+">lane 6</span><span class="what">local-docker · lane 6</span>', server_floor)
-    assert f'data-drawer-job="{QA_LANE_ORPHAN}"' not in server_tickets
+    assert QA_LANE_ORPHAN not in server_tickets
     assert 'href="ticket.html#t=maxharris1%2Fcleffy%2340"' in server_tickets
     assert 'href="ticket.html#t=MAXHARRIS1%2FCLEFFY%2340"' in server_floor
     assert re.search(
         r'<div class="mc-tk-item" data-card="maxharris1/cleffy#40">'
         r'<a [^>]*href="ticket\.html#t=maxharris1%2Fcleffy%2340"[^>]*>(?:(?!<button).)*?</a>'
-        r'<div class="mc-tk-qa">(?:<button class="qa-drawer"[^>]*>.*?</button>){3}</div></div>',
+        r'<div class="mc-tk-qa">(?:<a class="qa-lane-link" href="ticket\.html#t=[^"]*&amp;qa=' + QA_RUN_ID
+        + r'&amp;lane=[123]">Lane [123] · [^<]+</a>){3}</div></div>',
         server_tickets,
         flags=re.S,
     )
@@ -1217,8 +1217,7 @@ def test_qa_lane_drawer_opens_syncs_across_poll_and_returns_focus(tmp_path: Path
     assert polled["steer"]["hidden"] is True
     closed = snap["closed"]
     assert closed["hidden"] is True
-    opener = "qa-drawer" if page == "tickets" else "sd-opener"
-    assert closed["focus"] == {"cls": opener, "job": QA_LANE_LIVE, "connected": True}
+    assert closed["focus"] == {"cls": "sd-opener", "job": QA_LANE_LIVE, "connected": True}
 
 
 @needs_node
@@ -1407,8 +1406,7 @@ def test_qa_lane_drawer_renders_inline_qa_evidence_gallery_once_across_polls(
     later["generated_at_epoch"] += 2
     root, hash_ = QA_EVIDENCE_PAGES[page]
     snap = _run_drawer(tmp_path, snapshot,
-                       [["seed", {"data-drawer-job": QA_LANE_DONE, "class": "qa-drawer"}],
-                        ["click", {"attr": {"data-drawer-job": QA_LANE_DONE}}], ["snap", "open"],
+                       [["click", {"attr": {"data-drawer-job": QA_LANE_DONE}}], ["snap", "open"],
                         ["poll", later], ["snap", "poll1"], ["poll", later], ["snap", "poll2"]],
                        session=STEERER, page=page, root=root, hash_=hash_)
     base = f"/qa/runs/{QA_RUN_ID}/lane-1/"

@@ -195,9 +195,10 @@ def test_a_strip_cell_selects_its_job_and_back_returns_to_the_live_cell(tmp_path
     live, oldest, back = strips
     assert live["current"] == [first["cells"][-1]] and live["current"][0].endswith(" live")
     assert (oldest["hash"], oldest["current"]) == (oldest_href, [first["cells"][0]])
-    assert "Open live transcript" in live["view"] and "Open live transcript" not in oldest["view"]
+    assert "LIVE" in live["view"] and "LIVE" not in oldest["view"]
+    assert "Open live transcript" not in live["view"] and "Open live transcript" not in oldest["view"]
     assert (back["hash"], back["current"]) == (HASH, live["current"])
-    assert "Open live transcript" in back["view"]
+    assert "LIVE" in back["view"] and "Open live transcript" not in back["view"]
     assert [s["errors"] for s in strips] == [[], [], []] and "RELOAD" not in raw
 
 
@@ -209,7 +210,8 @@ def test_an_unknown_job_id_falls_back_to_the_default(tmp_path: Path, tail: str) 
     (strip,), raw = _pick(tmp_path, snapshot, HASH + tail, [LOOK])
     assert strip["hash"] == HASH + tail
     assert (strip["current"], strip["view"]) == (default["current"], default["view"])
-    assert "Open live transcript" in strip["view"] and strip["errors"] == [] and "RELOAD" not in raw
+    assert "LIVE" in strip["view"] and "Open live transcript" not in strip["view"]
+    assert strip["errors"] == [] and "RELOAD" not in raw
 
 
 QA_RUN = {"run": ["0123456789abcdef", "fedcba9876543210"], "runner": "claude-cloud", "arm": "primary",
