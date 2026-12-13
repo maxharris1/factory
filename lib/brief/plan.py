@@ -26,18 +26,20 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             "2. Write the light plan yourself in one pass. Map each acceptance criterion to the "
             "affected file, edit and proof. Then check one concrete edge case and say how to verify it."
         )
+        stance = _STANCE
     else:
         mapping = (
             "2. Map every acceptance criterion to the work that meets it, and name each criterion's "
             "proof: the test, command or observation that will show it is met."
         )
+        stance = f"{_STANCE} When a choice trades one cost for another that matters, name the options and why you chose one."
     return Lead(
         f"Plan {ticket_ref(facts)}: map every acceptance criterion to work and a proof.",
         (
             "Follow the router in Skills below.",
             f"1. {read_ticket_line(facts)}",
             *_first_plan_lines(facts),
-            f"{mapping} The plan lives in the plan handoff comment, never in a file in the repo.",
+            f"{mapping} The plan lives in the plan handoff comment, never in a file in the repo. {stance}",
             *(journey_lines("plan", facts["qa_plan"]) if facts["qa_plan"] else []),
             "3. Estimate all added and deleted lines in all files: production code, tests, test fixtures, "
             "snapshots, and docs. Put `Estimate: <n>` on its own line in the plan body before any "
@@ -49,6 +51,9 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             "criteria as `- ac-<n>: ...` lines, its expected lines as `Estimate: <n>`, and "
             "`Depends on: part <k>` naming the earlier parts it builds on, or `Depends on: none`. "
             "A part with no `Depends on:` line depends on the part before it. "
+            "Copy each criterion into its part word for word, keeping its `ac-<n>` id, its `qa(<journey>):` "
+            "tag and the journeys, files or commands it targets, and every test or obligation it names. "
+            "A part that needs another part's work names it in `Depends on:`. "
             "Such a plan does not start the build. On a GitHub-ticket repo the dispatcher files each "
             "part of a split it can parse as a ticket and leaves this ticket's issue open. The parent "
             "issue closes when its last part merges. A split it cannot parse waits for Max, who answers "
@@ -63,6 +68,13 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
         ),
         ("The plan maps every `ac-<n>` to work and a named proof, and carries the `Estimate:` line.",),
     )
+
+
+_STANCE = (
+    "Refer to each criterion by its `ac-<n>` id; do not reprint the ticket. Its goal and criteria bind, "
+    "and its implementation suggestions are yours to revise. Name each material unknown, one that "
+    "would change the work or a proof, and how you settled it, or say there is none."
+)
 
 
 def _first_plan_lines(facts: dict) -> list[str]:
