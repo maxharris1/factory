@@ -247,6 +247,68 @@ def test_squash_revert_resolves_repo_from_origin_without_branch_objects(tmp_path
     }
 
 
+@pytest.mark.parametrize("tracked", [True, False])
+@pytest.mark.parametrize("tips", ["absent", "original", "fork"])
+def test_squash_revert_ignores_tickets_of_secondary_remotes(tmp_path, tracked, tips):
+    repo = _repo(tmp_path)
+    _git(repo, "remote", "add", "origin", f"https://github.com/{REPO}.git")
+    heads = {"100": _branch_head(repo, T - 3600, "add widget", "lib/w.py") if tips == "original" else HEAD}
+    fork_head = _branch_head(repo, T, "fork widget", "lib/f.py") if tips == "fork" else "f" * 40
+    squash = _commit(repo, T, "#90: feat: add widget (#100)", "lib/w.py")
+    _git(repo, "revert", "--no-edit", squash, at=T + DAY)
+    if tracked:
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(repo, "branch", "-u", "origin/main")
+    db = _snapshot(tmp_path / "orch.db", {"100": T}, overruled=("100",))
+    _heads(db, heads)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        _ship(connection, "100", T + 3 * 3600, repo="other/factory")
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state, merged_head) "
+            "VALUES ('other/factory', '100', 'merged', ?)",
+            (fork_head,),
+        )
+        connection.execute(
+            "INSERT INTO review_events (repo, ticket_id, comment_id, outcome) "
+            "VALUES ('other/factory', '100', '2', 'overruled-finding')"
+        )
+    out = tmp_path / "c.jsonl"
+    until = ["--until", "2026-01-20T00:00:00Z"]
+    argv = ["eval-corpus", "export", "--db", str(db), "--out", str(out), "--repo", str(repo), *until]
+    expected = {
+        f"{REPO}#100": ("positive", "revert"),
+        "other/factory#100": ("negative", "overruled-false-positive"),
+    }
+    for remote in ("", "fork"):
+        if remote:
+            _git(repo, "remote", "add", remote, "git@github.com:other/factory.git")
+        assert cli.main(argv) == 0
+        rows = [json.loads(line) for line in out.read_bytes().splitlines()]
+        assert {row["id"]: (row["label"], row["source"]) for row in rows} == expected
+
+
+def test_squash_revert_ignores_single_repo_snapshot_of_another_remote(tmp_path):
+    repo = _repo(tmp_path)
+    _git(repo, "remote", "add", "origin", f"https://github.com/{REPO}.git")
+    squash = _commit(repo, T, "#90: feat: add widget (#100)", "lib/w.py")
+    _git(repo, "revert", "--no-edit", squash, at=T + DAY)
+    db = _snapshot(tmp_path / "orch.db", {})
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("DELETE FROM ticket_transitions")
+        _ship(connection, "100", T, repo="other/factory")
+        connection.execute(
+            "INSERT INTO ticket_transitions (repo, ticket_id, to_state, at, source) "
+            "VALUES ('other/factory', '99', 'building', ?, 'test')",
+            (T + 20 * DAY,),
+        )
+    out = tmp_path / "c.jsonl"
+    assert cli.main(["eval-corpus", "export", "--db", str(db), "--out", str(out), "--repo", str(repo)]) == 0
+    rows = [json.loads(line) for line in out.read_bytes().splitlines()]
+    assert {row["id"]: (row["label"], row["source"]) for row in rows} == {
+        "other/factory#100": ("negative", "clean-shipped"),
+    }
+
+
 def test_explicit_revert_sha_beats_matching_title(tmp_path):
     repo = _repo(tmp_path)
     heads = {

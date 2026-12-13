@@ -129,19 +129,31 @@ def _git(repo: Path, *args: str, stdin: bytes = b"") -> str:
     return result.stdout.decode("utf-8", errors="replace")
 
 
+def _head_slug(repo: Path) -> str | None:
+    remotes = {
+        name.removeprefix("remote.").removesuffix(".url"): match.group(1).lower()
+        for line in _git(repo, "config", "--get-regexp", r"^remote\..*\.url$").splitlines()
+        for name, _, url in [line.partition(" ")]
+        if (match := _REMOTE.search(url.strip()))
+    }
+    branch = _git(repo, "symbolic-ref", "-q", "--short", "HEAD").strip()
+    tracked = _git(repo, "config", "--get", f"branch.{branch}.remote").strip() if branch else ""
+    for name in (tracked, "origin"):
+        if name in remotes:
+            return remotes[name]
+    return next(iter(remotes.values())) if len(remotes) == 1 else None
+
+
 def _repo_slugs(repo: Path, ships: dict[post_ship.Key, float], heads: dict[post_ship.Key, str]) -> set[str]:
     slugs = {key[0] for key in ships}
+    if (slug := _head_slug(repo)) is not None:
+        return slugs & {slug}
     if len(slugs) <= 1:
         return slugs
-    remotes = {
-        match.group(1).lower()
-        for line in _git(repo, "config", "--get-regexp", r"^remote\..*\.url$").splitlines()
-        if (match := _REMOTE.search(line.partition(" ")[2].strip()))
-    }
     keys = [key for key in ships if HEAD_SHA.fullmatch(heads.get(key, "").lower())]
     wanted = "".join(f"{heads[key].lower()}\n" for key in keys).encode()
     found = _git(repo, "cat-file", "--batch-check=%(objecttype)", stdin=wanted).splitlines()
-    return (slugs & remotes) | {key[0] for key, kind in zip(keys, found) if kind == "commit"}
+    return {key[0] for key, kind in zip(keys, found) if kind == "commit"}
 
 
 def _git_regressions(
