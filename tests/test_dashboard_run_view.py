@@ -18,6 +18,7 @@ SIGN_IN = "Read-only view. Sign in with GitHub to watch the live transcript."
 NO_SESSION = "Read-only view. The live transcript needs a signed-in session."
 NO_STREAM = "No live transcript recorded for this run"
 SHOW_ALL = "show all actions"
+ENDED = "How this run endedHanded off to review: ready, CI green or ready, CI pending, start_before_ci."
 
 HARNESS = _patched(STORY_HARNESS, [
     ("const steps = [];", "const steps = [];\n" + EVENT_SOURCE),
@@ -40,7 +41,8 @@ HARNESS = _patched(STORY_HARNESS, [
      "      const rail = walk(slot('run-rail'), n => n.tagName === 'summary').map(n => n.textContent);\n"
      "      const agents = walk(slot('run-rail'), n => n.tagName === 'dd')[2];\n"
      "      const notice = find(thread, n => n.className === 'rv-notice');\n"
-     "      steps.push({run: {badge: slot('run-head').textContent, rows, rail, agents: agents.textContent,\n"
+     "      const badge = find(slot('run-head'), n => n.classList.contains('sd-badge'));\n"
+     "      steps.push({run: {badge: badge ? badge.textContent : '', rows, rail, agents: agents.textContent,\n"
      "        notice: notice ? notice.textContent : null,\n"
      "        drop: drop && !drop.hidden ? drop.textContent : null,\n"
      "        sources: sources.map(s => [s.url, s.readyState])},\n"
@@ -130,7 +132,7 @@ def test_a_finished_job_shows_the_no_stream_line_unless_it_recorded_one(
     snapshot = _live_snapshot(tmp_path, LIVE_ROW)
     job = _finished_job(snapshot, has_stream)
     (thread,), out = _threads(tmp_path, snapshot, SIGNED_IN, HASH + "&job=" + job)
-    assert thread == {"text": text, "button": SHOW_ALL if has_stream else None, "sources": int(has_stream)}
+    assert thread == {"text": text + ENDED, "button": SHOW_ALL if has_stream else None, "sources": int(has_stream)}
     if not has_stream:
         _no_stream_request(out)
 
@@ -201,7 +203,7 @@ def test_a_live_stream_shows_agent_text_gaps_and_folded_bursts_then_turns_to_rep
 @needs_node
 def test_a_stream_that_answers_404_before_its_first_record_says_no_transcript_was_recorded(tmp_path: Path) -> None:
     (gone,) = _runs(tmp_path, [["error", 2], ["poll", {}], RUN])
-    assert gone == {"badge": "", "rows": [], "rail": SEEDED, "agents": "1 running", "notice": NO_STREAM, "drop": None,
+    assert gone == {"badge": "LIVE", "rows": [], "rail": SEEDED, "agents": "1 running", "notice": NO_STREAM, "drop": None,
                     "sources": [[STREAM, 2]]}
 
 

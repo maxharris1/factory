@@ -165,8 +165,8 @@ class FakeGh:
                     }
                 ],
             }
-        elif endpoint.endswith("/status"):
-            value = {"total_count": 0, "state": "pending"}
+        elif endpoint.endswith("/status?per_page=100"):
+            value = {"total_count": 0, "state": "pending", "statuses": []}
         else:
             raise AssertionError(call)
         return GhResult(0, json.dumps(value), "")
@@ -2747,7 +2747,7 @@ def test_real_dispatcher_is_idempotent_across_two_once_runs(
 ADAPTER_READS = {
     "comments": "/issues/12/comments?per_page=100",
     "check-runs": "/check-runs?per_page=100",
-    "combined-status": "/status",
+    "combined-status": "/status?per_page=100",
 }
 
 

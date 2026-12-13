@@ -472,23 +472,30 @@ def _newest_ready(connection: sqlite3.Connection) -> list[tuple[str, str, str, b
 
 
 def compare(connection: sqlite3.Connection) -> Comparison:
-    held: set[tuple[str, str]] = set()
-    if _table_exists(connection, "ship_holds"):
-        rows = connection.execute("SELECT lower(repo), ticket_id, reasons FROM ship_holds")
-        held = {(repo, ticket_id) for repo, ticket_id, reasons in rows if "paths" in reasons.split(",")}
-    both_held = classifier_only = hold_paths_only = neither = decision_flags = 0
-    for repo, ticket_id, _, flagged, decision in _newest_ready(connection):
-        hold = (repo, ticket_id) in held
-        if flagged and hold:
-            both_held += 1
-        elif flagged:
-            classifier_only += 1
-        elif hold:
-            hold_paths_only += 1
-        else:
-            neither += 1
-        decision_flags += decision
-    return Comparison(both_held, classifier_only, hold_paths_only, neither, decision_flags)
+    own = not connection.in_transaction
+    if own:
+        connection.execute("BEGIN")
+    try:
+        held: set[tuple[str, str]] = set()
+        if _table_exists(connection, "ship_holds"):
+            rows = connection.execute("SELECT lower(repo), ticket_id, reasons FROM ship_holds")
+            held = {(repo, ticket_id) for repo, ticket_id, reasons in rows if "paths" in reasons.split(",")}
+        both_held = classifier_only = hold_paths_only = neither = decision_flags = 0
+        for repo, ticket_id, _, flagged, decision in _newest_ready(connection):
+            hold = (repo, ticket_id) in held
+            if flagged and hold:
+                both_held += 1
+            elif flagged:
+                classifier_only += 1
+            elif hold:
+                hold_paths_only += 1
+            else:
+                neither += 1
+            decision_flags += decision
+        return Comparison(both_held, classifier_only, hold_paths_only, neither, decision_flags)
+    finally:
+        if own and connection.in_transaction:
+            connection.execute("ROLLBACK")
 
 
 def prediction_records(connection: sqlite3.Connection) -> list[dict[str, str | bool]]:

@@ -69,6 +69,7 @@ from lib.factory_md import family_findings
 from lib.followups import OpenTicketRef
 from lib.role_router import (
     Candidate,
+    RoutingConfigError,
     RoutingError,
     build_role_for_ticket_type,
     family_for,
@@ -96,6 +97,7 @@ from lib.dispatch.types import (
     ReviewActions,
     RouteError,
     RouterPicks,
+    RoutingUnavailable,
     RunJob,
     ShipError,
     StackBoundsProbe,
@@ -107,6 +109,13 @@ from lib.handoff import HandoffError, parse_comment
 from lib.job_state import JobStateConfig
 from lib.orch_yml import Approvals, Project
 from lib.queue import QueueError, SQLiteJobQueue
+
+
+def _routing_unavailable(ticket: TrackedTicket, error: RoutingConfigError) -> RoutingUnavailable:
+    return RoutingUnavailable(
+        f"{ticket.repo}#{ticket.ticket_id} routing: {error}",
+        ticket.comments[-1].id if ticket.comments else "",
+    )
 
 
 class DispatcherBase:
@@ -214,6 +223,7 @@ class DispatcherBase:
         # #219: repos (lowercased) with a ticket that entered merged this
         # poll, for the self-deploy kick after the cycle.
         self.merged_this_poll: set[str] = set()
+        self._routing_deferred = False
         # #130: while the per-ticket pass runs, an approval later in it may
         # not be recorded yet, so an after: ok's ship waits for the pass end.
         self._ticket_pass = False
@@ -598,6 +608,12 @@ class DispatcherBase:
         return any(self._named_go_roles(ticket))
 
     def _routed(self, ticket: TrackedTicket) -> TrackedTicket:
+        try:
+            return self._restored_route(ticket)
+        except RoutingConfigError as error:
+            raise _routing_unavailable(ticket, error) from error
+
+    def _restored_route(self, ticket: TrackedTicket) -> TrackedTicket:
         if ticket.factory_md is not None:
             return ticket
         row = self._stored_route(ticket)
@@ -1206,6 +1222,8 @@ class DispatcherBase:
                 built_by=built_by,
                 guards=self._guards(ticket),
             )
+        except RoutingConfigError as error:
+            raise _routing_unavailable(ticket, error) from error
         except RoutingError as error:
             if built_by is None and not built_outside and self._pending_outside_ready(ticket):
                 return self._fresh_route(ticket, None, built_outside=True)

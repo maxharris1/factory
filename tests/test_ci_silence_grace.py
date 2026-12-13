@@ -467,7 +467,7 @@ def replaced_pull_source(
         if not reported and endpoint.endswith("/check-runs?per_page=100"):
             body = {"total_count": 0, "check_runs": []}
             return GhResult(0, json.dumps(body), "")
-        if not reported and endpoint.endswith("/status"):
+        if not reported and endpoint.endswith("/status?per_page=100"):
             body = {"total_count": 0, "statuses": [], "state": "pending"}
             return GhResult(0, json.dumps(body), "")
         return gh(argv, timeout)

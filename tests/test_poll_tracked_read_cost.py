@@ -126,6 +126,7 @@ class Pull:
                     "detailsUrl": None,
                     "title": (run.get("output") or {}).get("title"),
                     "summary": (run.get("output") or {}).get("summary"),
+                    "annotations": {"totalCount": (run.get("output") or {}).get("annotations_count", 0)},
                     "checkSuite": {"databaseId": run["id"], "app": {"databaseId": 1}},
                 }.items()
                 if key == "__typename" or key in check_run_fields

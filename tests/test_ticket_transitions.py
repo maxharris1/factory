@@ -64,6 +64,7 @@ WRITERS = {
     "unsat-fix": "lib/dispatch/caps/resume.py",
     "t-blocked": "lib/dispatch/verdict/blocked.py",
     "waiting-max-qa": "lib/dispatch/qa.py",
+    "qa-waived": "lib/dispatch/qa.py",
     "retry": "lib/dispatch/retry.py",
     "rebase-queued": "lib/dispatch/rebase.py",
     "rebase-noop": "lib/dispatch/ready.py",

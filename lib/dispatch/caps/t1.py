@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from lib.dispatch.constants import TERMINAL_STATES, WATCHED_STATES
+from lib.dispatch.constants import HARNESS_WORK, TERMINAL_STATES, WATCHED_STATES
 from lib.dispatch.helpers import _planner_harness, _route_go, _scope
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import Comment, TrackedTicket
@@ -104,6 +104,8 @@ class T1Mixin:
             # go, since the build that got it approved holds this generation.
             self._leave_merge_queue(ticket, "go")
             once = comment.id
+        elif once == f"g{generation}" and self._outstanding(ticket, comment, action, generation):
+            return True, f"deduped-{action}"
         job, answered = self._enqueue_or_flag(
             ticket,
             comment,
@@ -132,6 +134,23 @@ class T1Mixin:
         self._polled[(ticket.repo.lower(), ticket.ticket_id)] = ticket
         self._set_workflow_state(ticket, state)
         return True, f"answered-{action}" if answered else f"queued-{action}"
+
+    def _outstanding(
+        self, ticket: TrackedTicket, comment: Comment, action: str, generation: int
+    ) -> bool:
+        with self._connect() as connection:
+            return (
+                connection.execute(
+                    f"""
+                    SELECT 1 FROM jobs
+                    WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
+                      AND action = ? AND generation = ? AND state IN ('queued', 'running')
+                      AND source_comment_id IS NOT ?
+                    """,
+                    (ticket.repo.lower(), ticket.ticket_id, action, generation, comment.id),
+                ).fetchone()
+                is not None
+            )
 
     def _go_once(
         self,

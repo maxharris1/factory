@@ -71,6 +71,7 @@ from lib.dispatch.types import (
     Comment,
     HandoffCandidate,
     RouteError,
+    RoutingUnavailable,
     TicketRef,
     TrackedTicket,
 )
@@ -126,7 +127,7 @@ from lib.queue import (
     restored_claim,
     retire_requeued,
 )
-from lib.role_router import GuardFacts, HeadroomReading
+from lib.role_router import GuardFacts, HeadroomReading, RoutingConfigError
 from lib.schema import HARNESSES
 
 
@@ -776,7 +777,12 @@ class JobsMixin:
             paused = lane_limit.paused_through(connection, now, serving)
         backed_off = self._backed_off_through()
         for job in self.queue.outstanding():
-            if job.state == "queued" and self._failover_exhausted(job, placement, now):
+            try:
+                if job.state == "queued" and self._failover_exhausted(job, placement, now):
+                    continue
+            except RoutingConfigError as error:
+                # Without routing.yml its failover is unknown: it stays queued, untimed.
+                self._defer_routing_unavailable(error)
                 continue
             if job.state == "queued" and (job.request.recipient in limited or account_held(job)):
                 self._restart_queue_wait(job, now)
@@ -1457,7 +1463,12 @@ class JobsMixin:
                 head=job.request.head,
                 detail=_retry_detail(job),
             )
-            request = self._retarget_disabled_retry(job, request, polled)
+            try:
+                request = self._retarget_disabled_retry(job, request, polled)
+            except RoutingConfigError as error:
+                # The retry may target a disabled harness: the failure waits for routing.yml.
+                self._defer_routing_unavailable(error)
+                return
             self.queue.enqueue_retry(
                 job.id,
                 request,
@@ -2105,16 +2116,19 @@ class JobsMixin:
     def _reject_route(self, ticket: TrackedTicket, error: RouteError) -> None:
         """A restored same-family pair (#206): the ticket goes stuck and no
         job queued under that pair can be claimed."""
+        if isinstance(error, RoutingUnavailable):
+            self._defer_routing_unavailable(error)
+            return
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self._set_stuck_in_transaction(
+            updated = self._set_stuck_in_transaction(
                 connection,
                 repo=ticket.repo,
                 ticket_id=ticket.ticket_id,
                 source_comment_id=error.source_comment_id,
                 timeout_seconds=ticket.job_timeout_minutes * 60,
-                reason="route-same-family",
+                reason=error.reason,
             )
             for job in connection.execute(
                 """
@@ -2124,14 +2138,12 @@ class JobsMixin:
                 """,
                 key,
             ).fetchall():
-                self.queue.cancel(
-                    str(job["id"]), "route-same-family", connection=connection
-                )
+                self.queue.cancel(str(job["id"]), error.reason, connection=connection)
             self._ensure_stuck_wake_in_transaction(
                 connection,
                 repo=ticket.repo,
                 ticket_id=ticket.ticket_id,
-                detail=self._project_wake_detail(ticket, str(error)),
+                detail=self._project_wake_detail(ticket, str(error)) if updated else None,
             )
             connection.commit()
 
@@ -2148,7 +2160,7 @@ class JobsMixin:
     ) -> None:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            self._set_stuck_in_transaction(
+            updated = self._set_stuck_in_transaction(
                 connection,
                 repo=repo,
                 ticket_id=ticket_id,
@@ -2162,7 +2174,7 @@ class JobsMixin:
                 connection,
                 repo=repo,
                 ticket_id=ticket_id,
-                detail=detail,
+                detail=detail if updated else None,
             )
             connection.commit()
 
@@ -2175,8 +2187,8 @@ class JobsMixin:
         source_comment_id: str,
         timeout_seconds: int,
         reason: str,
-    ) -> None:
-        connection.execute(
+    ) -> bool:
+        cursor = connection.execute(
             """
             INSERT INTO ticket_state (
                 repo, ticket_id, gate_count, stuck, stuck_reason,
@@ -2186,21 +2198,16 @@ class JobsMixin:
             DO UPDATE SET
                 stuck = 1,
                 stuck_reason = excluded.stuck_reason,
+                stuck_since = CASE WHEN ticket_state.stuck = 1 THEN ticket_state.stuck_since END,
                 stuck_source_comment_id = excluded.stuck_source_comment_id,
                 timeout_seconds = excluded.timeout_seconds
             WHERE (ticket_state.workflow_state IS NULL
                 OR ticket_state.workflow_state NOT IN ('merged', 'done'))
-              AND NOT (ticket_state.stuck = 1 AND ticket_state.stuck_reason IS ?)
+              AND (ticket_state.stuck = 0 OR ticket_state.stuck_reason IS NULL)
             """,
-            (
-                repo.lower(),
-                ticket_id,
-                reason,
-                source_comment_id,
-                timeout_seconds,
-                STOPPED_BY_APPROVER,
-            ),
+            (repo.lower(), ticket_id, reason, source_comment_id, timeout_seconds),
         )
+        return cursor.rowcount == 1
 
     def _ensure_all_stuck_wakes(self) -> None:
         with self._connect() as connection:
@@ -2277,7 +2284,7 @@ class JobsMixin:
             return
         wake_job_id = state["stuck_wake_job_id"]
         previous_detail: str | None = None
-        stuck_since: float | None = None
+        stuck_since: float | None = state["stuck_since"]
         if wake_job_id is not None:
             wake = connection.execute(
                 "SELECT state, detail, created_at FROM jobs WHERE id = ?",
@@ -2285,7 +2292,6 @@ class JobsMixin:
             ).fetchone()
             if wake is not None and str(wake["state"]) != "failed":
                 return
-            stuck_since = state["stuck_since"]
             if stuck_since is None and wake is not None:
                 stuck_since = wake["created_at"]
             if wake is not None and isinstance(wake["detail"], str):

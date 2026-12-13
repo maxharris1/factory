@@ -3,6 +3,7 @@ import os
 import resource
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 from dataclasses import asdict
@@ -732,13 +733,14 @@ def test_cli_predictions_error_exits_1(db: sqlite3.Connection, tmp_path: Path, c
         assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
 
 
-def _predictions_argv(db: sqlite3.Connection, tmp_path: Path) -> list[str]:
+def _predictions_argv(db: sqlite3.Connection, tmp_path: Path, out: Path | None = None) -> list[str]:
     db.execute(
         "INSERT INTO security_scans (repo, ticket_id, head, status, input_json, surfaces_json, created_at, "
         "updated_at) VALUES ('Org/repo', '1', 'abc', 'findings', '{}', '[]', 1, 1)"
     )
     db.commit()
-    return ["security-scan", "predictions", "--db", str(tmp_path / "orch.db"), "--out", str(tmp_path / "predictions.jsonl")]
+    out = out or tmp_path / "predictions.jsonl"
+    return ["security-scan", "predictions", "--db", str(tmp_path / "orch.db"), "--out", str(out)]
 
 
 @pytest.mark.parametrize("mode", [0o600, 0o640, 0o604])
@@ -786,6 +788,45 @@ def test_cli_predictions_refresh_rewrites_destination_in_place(
     assert seen and all(names == before for names in seen)
     assert out.stat().st_ino == inode
     assert out.read_text().startswith('{"flagged":true')
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes require POSIX")
+def test_cli_predictions_writes_to_named_pipe_without_replacing_it(
+    db: sqlite3.Connection, tmp_path: Path, capsys
+) -> None:
+    fifo = tmp_path / "predictions"
+    os.mkfifo(fifo)
+    inode = fifo.lstat().st_ino
+    argv = _predictions_argv(db, tmp_path, fifo)
+    before = sorted(p.name for p in tmp_path.iterdir())
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        assert cli.main(argv) == 0
+        assert os.read(reader, 4096) == b'{"flagged":true,"head":"abc","id":"Org/repo#1"}\n'
+    finally:
+        os.close(reader)
+    assert capsys.readouterr().out.strip() == "predictions=1"
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+    assert fifo.lstat().st_ino == inode
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+def test_cli_predictions_accepts_230_byte_basename(db: sqlite3.Connection, tmp_path: Path, capsys) -> None:
+    if os.pathconf(tmp_path, "PC_NAME_MAX") < 230:
+        pytest.skip("filesystem limits names to under 230 bytes")
+    out = tmp_path / ("x" * 230)
+    argv = _predictions_argv(db, tmp_path, out)
+    before = sorted(p.name for p in tmp_path.iterdir())
+    assert cli.main(argv) == 0
+    assert capsys.readouterr().out.strip() == "predictions=1"
+    assert out.read_bytes() == b'{"flagged":true,"head":"abc","id":"Org/repo#1"}\n'
+    inode = out.stat().st_ino
+    db.execute("UPDATE security_scans SET status = 'clean'")
+    db.commit()
+    assert cli.main(argv) == 0
+    assert out.read_bytes() == b'{"flagged":false,"head":"abc","id":"Org/repo#1"}\n'
+    assert out.stat().st_ino == inode
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([*before, out.name])
 
 
 _ACL_ACCESS = "system.posix_acl_access"

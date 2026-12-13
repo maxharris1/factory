@@ -232,3 +232,13 @@ def test_clean_review_goes_through_ship_with_or_without_a_recorded_tail() -> Non
         rows = [flow.Transition(target, "merged", 3000.0, "set-state")]
         recorded = flow.job_flow(chart, jobs, "merged", 4000.0, rows)
         assert recorded["path"] == [*path, "merged"]
+
+
+def test_a_visit_job_carries_its_recorded_duration_once_finished() -> None:
+    jobs = [
+        flow.JobStep("build", "claude", 1000.0, 1010.0, 1070.0, finished=True, elapsed_seconds=60),
+        flow.JobStep("review", "codex", 2000.0, 2010.0, None, elapsed_seconds=30),
+    ]
+    result = flow.job_flow(flow.load_chart(CHART), jobs, "review", 3000.0)
+    durations = {j["action"]: j["elapsed_seconds"] for v in result["visits"] for j in v["jobs"]}
+    assert durations == {"build": 60, "review": None}

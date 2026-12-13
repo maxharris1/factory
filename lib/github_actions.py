@@ -170,7 +170,8 @@ ROLLUP_FIELDS = """
         __typename
         ... on CheckRun {
           databaseId name status conclusion startedAt completedAt detailsUrl
-          title summary checkSuite { databaseId app { databaseId } }
+          title summary annotations { totalCount }
+          checkSuite { databaseId app { databaseId } }
         }
         ... on StatusContext { context state createdAt }
       }
@@ -1064,9 +1065,11 @@ class GitHubReviewActions:
 
         success needs at least one check run that concluded success, or a
         success combined status, and nothing failing or pending. All
-        neutral or skipped, nothing reported, or runs received that do not
-        match total_count on every page is pending. Nothing reported at
-        all is pending with reported=False (#255).
+        neutral or skipped is pending. Nothing reported at all is pending
+        with reported=False (#255). A short read is pending with
+        observation_complete=False: runs or commit statuses received that
+        do not match total_count on every page, or status pages that
+        disagree on state or repeat a context.
 
         A short read is pending even when a run in view failed: a rerun on
         an unread page may supersede that failure, so pending is the safe
@@ -1087,8 +1090,8 @@ class GitHubReviewActions:
 
         facts on head replace the check-runs and status reads. A run in
         facts that concluded in CHECK_FAILED, even a superseded attempt,
-        falls back to those reads: its failure texts need the annotation
-        count the rollup lacks.
+        falls back to those reads because GitHub's rollup can omit runs
+        from issues, issue_comment and dynamic events.
         """
         head = _sha(head, "head")
         if facts is None or facts.head != head or any(
@@ -1111,10 +1114,32 @@ class GitHubReviewActions:
                 raise GitHubAdapterError("check-runs page has no check_runs list")
             counted.add(_count(_object(page).get("total_count"), "check-runs"))
             runs.extend(_object(item) for item in listed)
-        combined = _object(self._json(f"{commit}/status"))
-        _count(combined.get("total_count"), "combined status")
-        if counted != {len(runs)}:
+        statuses: list[dict[str, Any]] = []
+        status_counted: set[int] = set()
+        states: set[object] = set()
+        for page in self._pages(f"{commit}/status?per_page=100"):
+            listed = _object(page).get("statuses")
+            if not isinstance(listed, list):
+                raise GitHubAdapterError("combined status page has no statuses list")
+            total = _count(_object(page).get("total_count"), "combined status")
+            state = _object(page).get("state")
+            if total and state not in _CONTEXT_STATES:
+                raise GitHubAdapterError(f"combined status is {state!r}")
+            status_counted.add(total)
+            states.add(state)
+            for item in map(_object, listed):
+                if not isinstance(item.get("context"), str):
+                    raise GitHubAdapterError("combined status entry has no context")
+                statuses.append(item)
+        contexts = {status["context"] for status in statuses}
+        if (
+            counted != {len(runs)}
+            or status_counted != {len(statuses)}
+            or len(states) != 1
+            or len(contexts) != len(statuses)
+        ):
             return None
+        combined = {"total_count": len(statuses), "state": states.pop(), "statuses": statuses}
         return CheckFacts(head, tuple(runs), combined)
 
     def _judge(
@@ -1669,6 +1694,10 @@ def _rollup_run(node: Mapping[str, Any]) -> dict[str, Any] | None:
     app_id = _int((suite.get("app") or {}).get("databaseId"))
     if run_id is None or suite_id is None or app_id is None:
         return None
+    annotations = node.get("annotations")
+    annotations_count = _int(annotations.get("totalCount")) if isinstance(annotations, Mapping) else None
+    if annotations_count is None or annotations_count < 0:
+        return None
     status = str(node.get("status")).lower()
     conclusion = node.get("conclusion")
     if conclusion is not None:
@@ -1683,7 +1712,11 @@ def _rollup_run(node: Mapping[str, Any]) -> dict[str, Any] | None:
         "started_at": node.get("startedAt"),
         "completed_at": node.get("completedAt"),
         "details_url": node.get("detailsUrl"),
-        "output": {"title": node.get("title"), "summary": node.get("summary")},
+        "output": {
+            "title": node.get("title"),
+            "summary": node.get("summary"),
+            "annotations_count": annotations_count,
+        },
         "app": {"id": app_id},
         "check_suite": {"id": suite_id},
     }

@@ -1,0 +1,8 @@
+.re-card{margin-top:14px;padding:14px 16px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line-hi);font:13px/1.5 var(--sans)}
+.re-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;color:var(--text-2);font:12px var(--mono)}
+.re-head b{color:var(--text);font-size:13px}
+.re-line{margin:8px 0 0;padding-top:8px;border-top:1px solid var(--line);color:var(--text-2);overflow-wrap:anywhere}
+.re-next{flex:999 1 240px;min-width:0;color:var(--text-2);font:13px/1.4 var(--mono)}
+.re-next b{color:var(--text)}
+.re-open{min-height:36px;padding:0 12px;border:1px solid var(--line-hi);background:var(--field);color:var(--text);font:500 12px var(--mono);cursor:pointer}
+.re-primary{border-color:var(--ok);color:var(--ok)}

@@ -960,7 +960,7 @@ def test_holds_gate_clears_wait_owner_when_hold_head_or_reasons_change(tmp_path:
     assert "owner" not in ticket_reasons
 
 
-def test_set_stuck_in_transaction_clears_wait_owner_when_stuck_identity_changes(tmp_path: Path) -> None:
+def test_repeat_stuck_keeps_wait_owner_until_stuck_identity_changes(tmp_path: Path) -> None:
     dispatcher, _queue, _actions = ship_hold_setup(tmp_path)
     db = tmp_path / "d.db"
     with _connect(db) as connection:
@@ -999,35 +999,31 @@ def test_set_stuck_in_transaction_clears_wait_owner_when_stuck_identity_changes(
             timeout_seconds=300,
             reason="route-same-family",
         )
-        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) is None
+        assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) == keep
 
-    snap_both = _snapshot(tmp_path, db)
-    ticket_both = {row["ticket_id"]: row for row in snap_both["tickets"]}["42"]
-    assert ticket_both["wait"] == {"why": "stuck", "comment_id": "102", "detail": "route-same-family"}
-    assert "owner" not in ticket_both
+    repeated = _snapshot(tmp_path, db)
+    current = {row["ticket_id"]: row for row in repeated["tickets"]}["42"]
+    assert current["wait"] == ticket["wait"]
+    assert current["owner"]["who"] == "approver"
 
     with _connect(db) as connection:
-        _record_wait(connection, "42", repo="owner/repo", owner="approver", request_id="r-stuck-2")
-        dispatcher._set_stuck_in_transaction(
-            connection,
-            repo="owner/repo",
-            ticket_id="42",
-            source_comment_id="103",
-            timeout_seconds=300,
-            reason="route-same-family",
+        connection.execute(
+            "UPDATE ticket_state SET stuck_source_comment_id = '102' "
+            "WHERE repo = 'owner/repo' AND ticket_id = '42'"
         )
         assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) is None
 
-        _record_wait(connection, "42", repo="owner/repo", owner="approver", request_id="r-stuck-3")
-        dispatcher._set_stuck_in_transaction(
-            connection,
-            repo="owner/repo",
-            ticket_id="42",
-            source_comment_id="103",
-            timeout_seconds=300,
-            reason="fresh-reason",
+        _record_wait(connection, "42", repo="owner/repo", owner="approver", request_id="r-stuck-2")
+        connection.execute(
+            "UPDATE ticket_state SET stuck_reason = 'fresh-reason' "
+            "WHERE repo = 'owner/repo' AND ticket_id = '42'"
         )
         assert item_owner.current_owner(connection, "owner/repo", "42", item_owner.WAIT_SUBJECT) is None
+
+    changed = _snapshot(tmp_path, db)
+    current = {row["ticket_id"]: row for row in changed["tickets"]}["42"]
+    assert current["wait"] == {"why": "stuck", "comment_id": "102", "detail": "fresh-reason"}
+    assert "owner" not in current
 
 
 def test_record_queue_hold_keeps_owner_on_repeat_poll_and_clears_on_new_approval(tmp_path: Path) -> None:

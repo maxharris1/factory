@@ -653,11 +653,11 @@ def seed_checkpoint_qa(connection: sqlite3.Connection, run: Path, now: float, jo
     directory = run / "replay" / DRAWER_QA_CHECKPOINT_LANE
     (directory / "browser" / "frames").mkdir(parents=True)
     for _ in range(2):
-        emit_checkpoint(run)
+        emit_checkpoint(run, connection=connection)
     insert_telemetry(connection, DRAWER_QA_CHECKPOINT_LANE, "claude-cloud", now, directory, has_browser=True)
 
 
-def emit_checkpoint(run: Path) -> str:
+def emit_checkpoint(run: Path, *, connection: sqlite3.Connection | None = None) -> str:
     frames = run / "replay" / DRAWER_QA_CHECKPOINT_LANE / "browser" / "frames"
     n = len(list(frames.glob("*.jpg"))) + 1
     if n > len(HELD_SCENARIOS):
@@ -668,11 +668,11 @@ def emit_checkpoint(run: Path) -> str:
     else:
         result, note = "verified", HELD_SCENARIOS[n - 1]["passes"]
     (frames / f"{frame_id}.jpg").write_bytes(HELD_LANE_FRAMES[frame_id])
-    append(run, DRAWER_QA_CHECKPOINT_LANE, {"kind": "scenario", "id": sid, "phase": "end", "result": result})
+    append(run, DRAWER_QA_CHECKPOINT_LANE, {"kind": "scenario", "id": sid, "phase": "end", "result": result}, connection=connection)
     append(run, DRAWER_QA_CHECKPOINT_LANE, {
         "kind": "browser", "frame_id": frame_id, "url": "", "action": "checkpoint", "key_moment": True, "scenario": sid,
-    })
-    append(run, DRAWER_QA_CHECKPOINT_LANE, {"kind": "assistant", "text": note, "scenario": sid})
+    }, connection=connection)
+    append(run, DRAWER_QA_CHECKPOINT_LANE, {"kind": "assistant", "text": note, "scenario": sid}, connection=connection)
     return f"checkpoint qa-{n}"
 
 
@@ -786,13 +786,24 @@ def emit(run: Path, fields: dict | None = None, name: str = "live") -> int:
     return append(run, json.loads((run / "drawer.json").read_text())[name], fields)
 
 
-def append(run: Path, job: str, fields: dict | None = None) -> int:
+def append(
+    run: Path,
+    job: str,
+    fields: dict | None = None,
+    *,
+    connection: sqlite3.Connection | None = None,
+) -> int:
     stream = run / "replay" / job / "stream.jsonl"
     stream.parent.mkdir(parents=True, exist_ok=True)
     seq = len(stream.read_text(encoding="utf-8").splitlines()) + 1 if stream.exists() else 1
     record = {"seq": seq, "ts": time.time(), **(fields or {"kind": "assistant", "text": f"frame {seq}"})}
     with stream.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\n")
+    if connection is not None:
+        connection.execute("UPDATE job_telemetry SET last_event_at = ? WHERE job_id = ?", (record["ts"], job))
+    else:
+        with sqlite3.connect(run / "orch.db") as owned:
+            owned.execute("UPDATE job_telemetry SET last_event_at = ? WHERE job_id = ?", (record["ts"], job))
     return seq
 
 

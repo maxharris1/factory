@@ -23,7 +23,7 @@ from lib.dispatcher import (
     TrackedTicket,
     _comment_order,
 )
-from lib.dispatch.types import BaseCheck, CheckRow, PoolRunner, PullReview, RunJob
+from lib.dispatch.types import BaseCheck, CheckRow, CIChange, PoolRunner, PullReview, RunJob, ci_fresh
 from lib.followups import ISSUE_BODY_LIMIT
 from lib.github_actions import (
     GH,
@@ -74,7 +74,7 @@ HEAD = "1a954628a960aaef81d7b2d4521929579f3541e6"
 REPO = "repos/owner/repo"
 COMMENTS = ("--paginate", f"{REPO}/issues/42/comments?per_page=100")
 CHECKS = ("--paginate", f"{REPO}/commits/{HEAD}/check-runs?per_page=100")
-STATUS = (f"{REPO}/commits/{HEAD}/status",)
+STATUS = ("--paginate", f"{REPO}/commits/{HEAD}/status?per_page=100")
 WORKFLOW_RUNS = ("--paginate", f"{REPO}/actions/runs?head_sha={HEAD}&per_page=100")
 
 
@@ -963,6 +963,111 @@ def test_ci_status_names_the_checks_still_running() -> None:
     assert (result.status, result.pending) == ("pending", ("build", "Vercel"))
 
 
+RETARGET_AT = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc).timestamp()
+
+
+def status_page(total: int, contexts: Sequence[str], state: str = "success", **created: str) -> str:
+    statuses = [
+        {"context": context, "state": state, "created_at": created.get(context, "2026-12-11T12:05:00Z")}
+        for context in contexts
+    ]
+    return json.dumps({"total_count": total, "state": state, "statuses": statuses})
+
+
+def status_pages(*pages: str) -> GhResult:
+    return GhResult(0, "".join(pages), "")
+
+
+CONTEXTS = [f"c{index}" for index in range(1, 32)]
+
+
+def test_ci_status_reads_every_page_of_commit_statuses() -> None:
+    actions, gh = adapter()
+    gh.route(CHECKS, served("check-runs-empty.json"))
+    gh.route(
+        STATUS,
+        status_pages(
+            status_page(31, CONTEXTS[:30]),
+            status_page(31, CONTEXTS[30:], c31="2026-12-11T11:00:00Z"),
+        ),
+    )
+
+    result = actions.ci_status("owner/repo", HEAD)
+
+    assert (result.status, result.observation_complete) == ("success", True)
+    assert [row.name for row in result.statuses] == CONTEXTS
+    fresh = ci_fresh(result, (CIChange("retarget", RETARGET_AT),), ())
+    assert (fresh.status, fresh.pending) == ("pending", ("c31 (stale after retarget)",))
+
+
+def test_ci_status_names_a_pending_status_on_a_later_page() -> None:
+    actions, gh = adapter()
+    gh.route(CHECKS, served("check-runs-empty.json"))
+    gh.route(
+        STATUS,
+        status_pages(
+            status_page(31, CONTEXTS[:30], state="pending"),
+            json.dumps(
+                {
+                    "total_count": 31,
+                    "state": "pending",
+                    "statuses": [{"context": "c31", "state": "pending", "created_at": "2026-12-11T12:05:00Z"}],
+                }
+            ),
+        ),
+    )
+
+    result = actions.ci_status("owner/repo", HEAD)
+
+    assert result.status == "pending"
+    assert result.pending[-1] == "c31"
+
+
+@pytest.mark.parametrize(
+    "pages",
+    [
+        pytest.param([status_page(31, CONTEXTS[:30])], id="short-read"),
+        pytest.param([status_page(1, CONTEXTS[:2])], id="over-count"),
+        pytest.param([status_page(31, CONTEXTS[:30]), status_page(32, CONTEXTS[30:])], id="total-changed"),
+        pytest.param(
+            [status_page(31, CONTEXTS[:30]), status_page(31, CONTEXTS[30:], state="pending")],
+            id="state-changed",
+        ),
+        pytest.param([status_page(31, CONTEXTS[:30]), status_page(31, ["c30"])], id="context-on-two-pages"),
+    ],
+)
+def test_an_incomplete_commit_status_read_never_clears_ci(pages: list[str]) -> None:
+    actions, gh = adapter()
+    gh.route(CHECKS, served("check-runs-success.json"))
+    gh.route(STATUS, status_pages(*pages))
+
+    result = actions.ci_status("owner/repo", HEAD)
+
+    assert (result.status, result.observation_complete) == ("pending", False)
+    assert ci_fresh(result, (CIChange("retarget", RETARGET_AT),), ()).status == "pending"
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        pytest.param({"total_count": 0, "state": "pending"}, id="no-statuses-list"),
+        pytest.param({"total_count": 1, "state": "success", "statuses": "x"}, id="statuses-not-a-list"),
+        pytest.param({"total_count": 1, "state": "success", "statuses": [{"state": "success"}]}, id="no-context"),
+        pytest.param(
+            {"total_count": 1, "state": "green", "statuses": [{"context": "c1", "state": "success"}]},
+            id="unknown-state",
+        ),
+    ],
+)
+def test_a_malformed_commit_status_page_is_an_adapter_error(page: dict[str, object]) -> None:
+    actions, gh = adapter()
+    gh.route(CHECKS, served("check-runs-success.json"))
+    gh.route(STATUS, GhResult(0, json.dumps(page), ""))
+
+    with pytest.raises(GitHubAdapterError):
+        actions.ci_status("owner/repo", HEAD)
+
+
 def concluded_run(status: str, conclusion: str | None) -> GhResult:
     page = json.loads((FIXTURES / "check-runs-in-progress-concluded.json").read_text())
     page["check_runs"][0].update(status=status, conclusion=conclusion, check_suite={"id": 77})
@@ -1114,7 +1219,7 @@ def test_ci_status_over_recorded_gh_transcripts() -> None:
         ("--paginate", f"{commit}/check-runs?per_page=100"),
         transcript("check-runs-two-pages.json"),
     )
-    gh.route((f"{commit}/status",), transcript("status-none.json"))
+    gh.route(("--paginate", f"{commit}/status?per_page=100"), transcript("status-none.json"))
 
     assert actions.ci_status("maxharris1/factory", RECORDED_HEAD).status == "success"
 

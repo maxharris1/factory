@@ -21,7 +21,8 @@ from lib.poll_source import _linear_comment
 from lib.queue import PRE_READY_FAILED, STOPPED_BY_APPROVER, Job
 from tests.handoff_store import fitting_verdict
 from tests.merge_queue_support import APPROVE, PR, REPO, Board, sha
-from tests.test_dispatcher import PLAN, RETRY, TRUSTED_LOGINS, VERDICT
+from tests.test_approver_credential import MAX, AppFlow
+from tests.test_dispatcher import GO, PLAN, RETRY, TRUSTED_LOGINS, VERDICT, handled_outcome, job_count
 from tests.test_rebase_kind import REBASE
 from tests.test_remote_start import FakeTransport, config_of, machines_file
 
@@ -2263,3 +2264,284 @@ def test_retry_stopped_update_from_main_aligns_moved_head(tmp_path: Path) -> Non
     replayed = b.claim("claude")
     assert replayed.request.head == sha(2)
     assert json.loads(replayed.request.detail or "{}")["head"] == sha(2)
+
+
+def _stuck_by_grok(b: Board, p: PR, comment_id: str = "stuck-report") -> None:
+    b.dispatcher.hooks = (T7Hook(),)
+    b.post(p, comment_id, STUCK_FIXTURE.read_text(), "grok-login")
+    b.poll()
+    assert b.state("42")["stuck"] == 1
+
+
+def _stopped_poll(b: Board) -> None:
+    b.now[0] += STOPPED_POLL_SECONDS
+    b.poll()
+
+
+def _retry_outcome(b: Board, comment_id: str) -> str:
+    with b.queue.connect() as connection:
+        return str(
+            connection.execute(
+                "SELECT outcome FROM ticket_retries WHERE comment_id = ?", (comment_id,)
+            ).fetchone()["outcome"]
+        )
+
+
+def _retry_clears(b: Board, p: PR, outcome: str) -> None:
+    b.post(p, "retry-1", REASON, "grok-login")
+    _stopped_poll(b)
+    assert b.outcome("retry-1") == outcome
+    assert b.state("42")["stuck"] == 0
+
+
+def test_a_ready_consumed_while_stuck_queues_its_review_after_the_retry(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    _stuck_by_grok(b, p)
+    ready = b.ready(p, p.head)
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready)
+    _stopped_poll(b)
+    assert b.outcome(ready) == "ticket-stuck"
+    assert b.jobs("review") == []
+
+    _retry_clears(b, p, "retried-held-handoff")
+    assert b.outcome(ready) is None
+    b.poll()
+
+    assert b.outcome(ready) == "queued-review"
+    assert [job["source_comment_id"] for job in b.jobs("review")] == [ready]
+    b.claim("codex")
+    assert b.queue.claim("claude") is None
+
+
+def test_a_held_ready_for_an_old_head_does_not_cost_the_retry_its_build(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    _stuck_by_grok(b, p)
+    ready = b.ready(p, p.head)
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready)
+    _stopped_poll(b)
+    assert b.outcome(ready) == "ticket-stuck"
+    p.push(sha(2), ci="failure")
+
+    _retry_clears(b, p, "queued-retry-build")
+    for _ in range(3):
+        b.poll()
+
+    assert b.outcome(ready) == "stale-ready-head"
+    assert b.claim("claude").request.action == "build"
+
+
+def test_a_held_approve_for_an_old_head_does_not_cost_the_retry_its_job(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    b.finish("claude")
+    b.ready(p, p.head)
+    b.poll()
+    review = b.claim("codex")
+    _stuck_by_grok(b, p)
+    approve = b.approve(p)
+    b.queue.finish(review.id, owner="codex", handoff_comment_id=approve)
+    _stopped_poll(b)
+    assert b.outcome(approve) == "ticket-stuck"
+    p.push(sha(2), ci="failure")
+
+    b.post(p, "retry-1", REASON, "grok-login")
+    _stopped_poll(b)
+    for _ in range(3):
+        b.poll()
+
+    assert b.outcome("retry-1").startswith("queued-retry-")
+    assert b.outcome(approve) == "stale-approve"
+    assert b.queue.claim("codex") is not None
+
+
+def test_an_approve_consumed_while_stuck_ships_after_the_retry(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    b.finish("claude")
+    b.ready(p, p.head)
+    b.poll()
+    review = b.claim("codex")
+    _stuck_by_grok(b, p)
+    approve = b.approve(p)
+    b.queue.finish(review.id, owner="codex", handoff_comment_id=approve)
+    _stopped_poll(b)
+    assert b.outcome(approve) == "ticket-stuck"
+
+    _retry_clears(b, p, "retried-held-handoff")
+    assert b.outcome(approve) is None
+    b.poll()
+
+    assert b.outcome(approve) == "merge-queue"
+    assert b.state("42")["workflow_state"] == "merged"
+    assert b.queue.claim("codex") is None
+
+
+def test_a_go_consumed_while_stuck_does_not_queue_a_second_build(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    b.finish("claude")
+    _stuck_by_grok(b, p)
+    b.go(p, "go-again")
+    _stopped_poll(b)
+    assert b.outcome("go-again") == "ticket-stuck"
+
+    _retry_clears(b, p, "queued-retry-build")
+    b.poll()
+
+    assert b.outcome("go-again") == "deduped-build"
+    assert [job["source_comment_id"] for job in b.jobs("build") if job["state"] == "queued"] == [
+        "retry-1"
+    ]
+
+
+def test_ticket_stuck_rows_the_retry_does_not_release(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    b.finish("claude")
+    _stuck_by_grok(b, p)
+    b.go(p, "go-earlier")
+    b.post(p, "stuck-again", STUCK_FIXTURE.read_text(), "grok-login")
+    _stopped_poll(b)
+    assert (b.outcome("go-earlier"), b.outcome("stuck-again")) == ("ticket-stuck", "ticket-stuck")
+    with b.queue.connect() as connection:
+        connection.execute("UPDATE ticket_state SET stuck_since = ?", (b.now[0] + 1,))
+    b.now[0] += 1
+
+    _retry_clears(b, p, "queued-retry-build")
+    b.poll()
+
+    assert (b.outcome("go-earlier"), b.outcome("stuck-again")) == ("ticket-stuck", "ticket-stuck")
+
+
+def test_a_refused_retry_releases_nothing(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    _stuck_by_grok(b, p)
+    b.go(p, "go-again")
+    _stopped_poll(b)
+    assert b.outcome("go-again") == "ticket-stuck"
+
+    b.post(p, "retry-1", REASON, "grok-login")
+    _stopped_poll(b)
+    _stopped_poll(b)
+
+    assert b.outcome("retry-1") == "rejected-retry-job-active"
+    assert b.outcome("go-again") == "ticket-stuck"
+
+
+@pytest.mark.parametrize("body", ["/go", GO.format(state="building")])
+def test_an_approvers_go_consumed_while_stuck_raises_the_cap_after_the_retry(
+    tmp_path: Path, body: str
+) -> None:
+    flow = AppFlow(tmp_path, enabled=None)
+    flow.to_cap()
+    flow.dispatcher.hooks = (T7Hook(),)
+    flow.post("stuck-report", STUCK_FIXTURE.read_text(), "grok-login")
+    assert flow.state()["stuck"] == 1
+    fixes = job_count(flow.queue, "fix")
+    assert flow.post("go-max", body, MAX) == "ticket-stuck"
+
+    assert flow.post("retry-1", REASON, "grok-login") == "retried-no-job"
+    assert flow.dispatcher._handled_outcome(flow.snapshot(), "go-max") is None
+    flow.dispatcher.process(flow.snapshot())
+
+    assert handled_outcome(flow.queue, "go-max") == "queued-fix"
+    assert (flow.state()["workflow_state"], flow.state()["cap_extra"]) == ("fixing", 1)
+    assert job_count(flow.queue, "fix") == fixes + 1
+
+
+def test_a_go_held_across_two_stuck_episodes_runs_after_the_second_retry(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    _stuck_by_grok(b, p)
+    b.go(p, "9988776655")
+    _stopped_poll(b)
+    b.post(p, "r1", REASON, "grok-login")
+    b.post(p, "stuck-again", STUCK_FIXTURE.read_text(), "grok-login")
+    _stopped_poll(b)
+    _stopped_poll(b)
+    assert b.outcome("9988776655") == "ticket-stuck"
+    assert b.state("42")["stuck"] == 1
+
+    b.post(p, "r2", REASON, "grok-login")
+    _stopped_poll(b)
+    for _ in range(3):
+        b.poll()
+
+    assert b.state("42")["stuck"] == 0
+    assert b.outcome("9988776655") == "queued-build"
+    assert b.claim("claude").request.action == "build"
+
+
+def test_a_held_ready_the_head_outruns_after_the_retry_still_gets_its_build(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    _stuck_by_grok(b, p)
+    ready = b.ready(p, p.head)
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready)
+    _stopped_poll(b)
+    b.post(p, "r1", REASON, "grok-login")
+    _stopped_poll(b)
+    assert b.outcome("r1") == "retried-held-handoff"
+    p.push(sha(2), ci="failure")
+    for _ in range(3):
+        b.poll()
+    b.post(p, "r2", REASON, "grok-login")
+    for _ in range(4):
+        _stopped_poll(b)
+
+    assert b.outcome(ready) == "stale-ready-head"
+    assert _retry_outcome(b, "r1") == "queued-retry-build"
+    resumed = b.claim("claude")
+    assert (resumed.request.action, resumed.request.source_comment_id) == ("build", "r1")
+    assert b.queue.claim("claude") is None
+
+
+def test_a_held_approve_the_head_outruns_after_the_retry_still_gets_its_job(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    b.finish("claude")
+    b.ready(p, p.head)
+    b.poll()
+    review = b.claim("codex")
+    _stuck_by_grok(b, p)
+    approve = b.approve(p)
+    b.queue.finish(review.id, owner="codex", handoff_comment_id=approve)
+    _stopped_poll(b)
+    b.post(p, "r1", REASON, "grok-login")
+    _stopped_poll(b)
+    assert b.outcome("r1") == "retried-held-handoff"
+    p.push(sha(2), ci="failure")
+    for _ in range(3):
+        b.poll()
+
+    assert b.outcome(approve) == "approve-ci-red"
+    assert _retry_outcome(b, "r1") == "queued-retry-review"
+    assert b.queue.claim("codex") is not None
