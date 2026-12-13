@@ -1,0 +1,213 @@
+"""Versioned visual targets for each state (#4884, P06-03)."""
+
+from __future__ import annotations
+
+import json
+import struct
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from lib.design_contract import MODES, Rect, blob_version, resolve
+
+ROOT = Path(__file__).resolve().parents[1]
+LIVE_QA = "docs/design/mission-control/live-qa"
+REVISION = "1f05a0da"
+SIGNED = "https://bucket.s3.amazonaws.com/QaLanePhone.png?X-Amz-Signature=abc123&X-Amz-Expires=60"
+PRIVATE = "https://alice:hunter2@designs.example.com/QaLanePhone.png"
+
+
+def phone_board(**overrides):
+    board = {
+        "board": "QaLanePhone",
+        "approved": True,
+        "revision": REVISION,
+        "surface": {"x": 126, "y": 12, "width": 356, "height": 820},
+        "assets": {
+            "source": {"path": f"{LIVE_QA}/artboards/QaLanePhone.dc.html"},
+            "still": {"path": f"{LIVE_QA}/stills/QaLanePhone.png"},
+            "canvas": {"url": "https://claude.ai/artifact/ShVtSkNkaqwoEug8yY9keL", "required": False},
+        },
+        "states": [
+            {
+                "state": "lane-error",
+                "fidelity": "exact",
+                "sample_fields": ["ticket", "elapsed", "error text"],
+                "invariants": ["Next is disabled on the last page", "the lane header never scrolls away"],
+            },
+            {"state": "lane-replay", "fidelity": "adaptive", "revision": "9e8d7c6b"},
+            {"state": "lane-thread", "fidelity": "directional"},
+        ],
+    }
+    board.update(overrides)
+    return board
+
+
+def png(width: int, height: int) -> bytes:
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+
+
+def scratch_board(root: Path, name: str = "Tiny", **overrides):
+    (root / f"{name}.dc.html").write_text('<script data-props=\'{"$preview":{"width":390,"height":844}}\'></script>')
+    (root / f"{name}.png").write_bytes(png(500, 900))
+    board = {
+        "board": name,
+        "approved": True,
+        "revision": REVISION,
+        "surface": {"x": 55, "y": 28, "width": 390, "height": 844},
+        "assets": {"source": {"path": f"{name}.dc.html"}, "still": {"path": f"{name}.png"}},
+        "states": [{"state": "default", "fidelity": "exact"}],
+    }
+    board.update(overrides)
+    return board
+
+
+def test_phone_still_is_a_larger_canvas_around_a_390px_surface():
+    result = resolve({"boards": [phone_board()]}, ROOT)
+
+    assert result.gaps == ()
+    lane_error = result.targets[0]
+    assert lane_error.viewport == (390, 900)
+    assert lane_error.image == (608, 904)
+    assert lane_error.surface == Rect(126, 12, 356, 820)
+    assert lane_error.image[0] > lane_error.viewport[0]
+    assert lane_error.scale == pytest.approx(356 / 390, abs=1e-4)
+    assert lane_error.sample_fields == ("ticket", "elapsed", "error text")
+    assert "Next is disabled on the last page" in lane_error.invariants
+
+
+def test_asset_versions_are_git_blob_ids():
+    still = f"{LIVE_QA}/stills/QaLanePhone.png"
+    expected = subprocess.run(
+        ["git", "hash-object", still], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    target = resolve({"boards": [phone_board()]}, ROOT).targets[0]
+
+    assert {a.role: a.version for a in target.assets}["still"] == expected
+    assert blob_version((ROOT / still).read_bytes()) == expected
+
+
+def test_each_fidelity_mode_keeps_its_own_constraints_and_revision():
+    targets = {t.state: t for t in resolve({"boards": [phone_board()]}, ROOT).targets}
+
+    assert {s: t.fidelity for s, t in targets.items()} == {
+        "lane-error": "exact", "lane-replay": "adaptive", "lane-thread": "directional",
+    }
+    constraints = [targets[s].constraints for s in ("lane-error", "lane-replay", "lane-thread")]
+    assert constraints == [MODES["exact"], MODES["adaptive"], MODES["directional"]]
+    assert len(set(constraints)) == 3
+    assert not targets["lane-error"].constraints.reflow
+    assert targets["lane-thread"].constraints.advisory
+    assert {s: t.revision for s, t in targets.items()} == {
+        "lane-error": REVISION, "lane-replay": "9e8d7c6b", "lane-thread": REVISION,
+    }
+
+
+def test_missing_required_asset_is_a_gap_and_yields_no_target(tmp_path):
+    board = scratch_board(tmp_path)
+    (tmp_path / "Tiny.png").unlink()
+
+    result = resolve({"boards": [board]}, tmp_path)
+
+    assert result.targets == ()
+    assert [(g.kind, g.role) for g in result.gaps] == [("missing", "still")]
+
+
+def test_undeclared_required_asset_is_a_gap(tmp_path):
+    board = scratch_board(tmp_path)
+    del board["assets"]["source"]
+
+    result = resolve({"boards": [board]}, tmp_path)
+
+    assert result.targets == ()
+    assert ("missing", "source") in [(g.kind, g.role) for g in result.gaps]
+
+
+def test_unreadable_or_link_only_required_asset_is_inaccessible(tmp_path):
+    board = scratch_board(tmp_path)
+    board["assets"]["source"] = {"path": "../outside.dc.html"}
+    board["assets"]["still"] = {"url": "https://designs.example.com/Tiny.png"}
+
+    result = resolve({"boards": [board]}, tmp_path)
+
+    assert result.targets == ()
+    assert sorted((g.kind, g.role) for g in result.gaps) == [("inaccessible", "source"), ("inaccessible", "still")]
+
+
+def test_declared_version_that_does_not_match_the_file_is_a_conflict(tmp_path):
+    board = scratch_board(tmp_path)
+    board["assets"]["still"]["version"] = "0" * 40
+
+    result = resolve({"boards": [board]}, tmp_path)
+
+    assert result.targets == ()
+    assert [(g.kind, g.role) for g in result.gaps] == [("conflicting-version", "still")]
+
+
+def test_two_boards_declaring_one_asset_at_different_versions_conflict(tmp_path):
+    first = scratch_board(tmp_path, "Shared")
+    actual = blob_version((tmp_path / "Shared.png").read_bytes())
+    first["assets"]["still"]["version"] = actual
+    second = scratch_board(tmp_path, "Other")
+    second["assets"]["still"] = {"path": "Shared.png", "version": "f" * 40}
+
+    result = resolve({"boards": [first, second]}, tmp_path)
+
+    assert result.targets == ()
+    assert {(g.board, g.kind) for g in result.gaps} == {
+        ("Shared", "conflicting-version"), ("Other", "conflicting-version"),
+    }
+
+
+def test_unapproved_board_or_reference_is_a_gap(tmp_path):
+    unapproved_board = scratch_board(tmp_path, "Draft", approved=False)
+    reference = scratch_board(tmp_path, "Ok")
+    reference["assets"]["mood"] = {"url": "https://example.com/mood.png", "required": False, "approved": False}
+
+    result = resolve({"boards": [unapproved_board, reference]}, tmp_path)
+
+    assert [t.board for t in result.targets] == ["Ok"]
+    assert all(a.role != "mood" for a in result.targets[0].assets)
+    assert {(g.board, g.kind, g.role) for g in result.gaps} == {
+        ("Draft", "unapproved", "source"), ("Draft", "unapproved", "still"), ("Ok", "unapproved", "mood"),
+    }
+
+
+def test_surface_must_be_declared_and_fit_inside_the_still(tmp_path):
+    unplaced = scratch_board(tmp_path, "Unplaced")
+    del unplaced["surface"]
+    overflow = scratch_board(tmp_path, "Overflow", surface={"x": 200, "y": 0, "width": 390, "height": 844})
+
+    result = resolve({"boards": [unplaced, overflow]}, tmp_path)
+
+    assert result.targets == ()
+    assert [(g.board, g.kind) for g in result.gaps] == [("Unplaced", "invalid"), ("Overflow", "invalid")]
+
+
+def test_unknown_fidelity_is_a_gap(tmp_path):
+    board = scratch_board(tmp_path, states=[{"state": "default", "fidelity": "pixel-perfect"}])
+
+    result = resolve({"boards": [board]}, tmp_path)
+
+    assert result.targets == ()
+    assert [(g.kind, g.state) for g in result.gaps] == [("invalid", "default")]
+
+
+def test_private_and_signed_links_never_reach_persisted_output():
+    board = phone_board()
+    board["assets"]["signed"] = {"url": SIGNED, "required": False}
+    board["assets"]["private"] = {"url": PRIVATE, "required": False}
+    board["assets"]["flagged"] = {"url": "https://designs.example.com/x.png", "private": True, "required": False}
+
+    result = resolve({"boards": [board]}, ROOT)
+    persisted = json.dumps(result.record())
+
+    assert len(result.targets) == 3
+    assert {(g.kind, g.role) for g in result.gaps} == {
+        ("private-link", "signed"), ("private-link", "private"), ("private-link", "flagged"),
+    }
+    for secret in ("X-Amz-Signature", "abc123", "hunter2", "alice", "designs.example.com"):
+        assert secret not in persisted
+    assert "https://claude.ai/artifact/ShVtSkNkaqwoEug8yY9keL" in persisted
