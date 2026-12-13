@@ -118,7 +118,7 @@ SURFACE_RULES: dict[Surface, tuple[re.Pattern[str] | None, re.Pattern[str] | Non
         None,
         re.compile(
             r"(?<![\w.])open\(|\b(?:os|io|codecs|tokenize|gzip|bz2|lzma|tarfile)\.(?:fd)?open\(|"
-            r"\.open\(\s*(?:\)|[\"'][rwaxbt+]+[\"']|(?:mode|encoding|errors|buffering|newline)\s*=)|"
+            r"(?<!\bwindow)\.open\(\s*(?:\)|[\"'][rwaxbt+]+[\"']|(?:mode|encoding|errors|buffering|newline)\s*=)|"
             r"\bPath\(.*\)\.open\(|\bshutil\.|"
             r"\.(?:write|read)_(?:text|bytes)\(|"
             r"\bos\.(?:remove|unlink|rename|replace|makedirs|chmod|chown)\(|\.unlink\(|\.rmdir\(|\btempfile\."

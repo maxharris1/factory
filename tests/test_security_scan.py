@@ -202,6 +202,12 @@ def test_sensitive_surfaces_path_open_in_git_diff(tmp_path, call):
     assert sensitive_surfaces(["lib/report.py"], diff) == ("file-io",)
 
 
+@pytest.mark.parametrize("call", ["window.open()", "window.open(url)"])
+def test_sensitive_surfaces_browser_window_open_is_not_file_io(tmp_path, call):
+    diff = _git_diff(tmp_path, {"web/preview.ts": f"function preview() {{\n  const popup = {call};\n}}"})
+    assert sensitive_surfaces(["web/preview.ts"], diff) == ()
+
+
 def _finding(**overrides: object) -> dict[str, object]:
     return {
         "severity": "high",
