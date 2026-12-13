@@ -202,6 +202,7 @@ def test_refused_head_changed_disables_the_buttons_for_good(tmp_path: Path) -> N
 @pytest.mark.parametrize("actions,shown", [
     ([], []), (["ok"], ["Merge OK"]), (["request-changes", "rerun-qa"], BUTTONS[1:]),
     (["ok", "approve-plan", "answer", "another-round"], ["Merge OK"]),
+    (["waive-qa"], ["Waive QA"]), (["ok", "request-changes", "rerun-qa", "waive-qa"], [*BUTTONS, "Waive QA"]),
 ])
 def test_gate_each_button_needs_its_action_on_the_row(tmp_path: Path, actions: list, shown: list) -> None:
     (strip,) = _held(tmp_path, ticket={**HELD, "actions": actions})
@@ -256,3 +257,54 @@ def test_an_act_that_returns_after_sign_out_does_not_hold_the_buttons_on_sign_in
     assert [b[2] for b in sending["sign"]["buttons"]] == [True] * 3
     assert [b[2] for b in back["sign"]["buttons"]] == [False] * 3
     assert "Your GitHub sign-in has ended." not in back["view"]
+
+
+PARKED = {"state": "waiting-max", "wait": {"why": "qa-parked"}, "actions": ["answer", "waive-qa", "close", "hand-off"]}
+BLOCKED_RUN = {**SHOWN, "verdict": "BLOCKED", "reason": "No lane could boot the dashboard."}
+
+
+def _cancelled(reason: str) -> dict:
+    return {**SHOWN, "state": "cancelled", "verdict": None, "reason": reason}
+
+
+@needs_node
+def test_waive_qa_posts_the_full_head(tmp_path: Path) -> None:
+    _, done = _held(tmp_path, then=(_click("Waive QA"),), ticket=PARKED, detail=BLOCKED_RUN)
+    (post,) = done["posts"]
+    assert post == {"method": "POST", "csrf": "x", "body": {**_body("waive-qa"), "expect_state": "waiting-max",
+                                                            "expect_why": "qa-parked"}}
+    assert len(post["body"]["head"]) == 40 and post["body"]["head"] != SHOWN["head_sha_short"]
+    assert "Posted. The factory acts on its next poll" in done["sign"]["text"]
+    assert POSTED["body"]["url"] in done["sign"]["text"]
+    assert done["sign"]["buttons"] == [["Waive QA", "qa-act warn", True]]
+
+
+@needs_node
+def test_waive_qa_head_changed_disables_it_for_good(tmp_path: Path) -> None:
+    _, moved, polled = _held(tmp_path, then=(_click("Waive QA"), ["poll", {}]), ticket=PARKED,
+                             detail=_cancelled("job-failed"),
+                             act={"status": 409, "body": {"error": "head-changed", "head": "7b" * 20}})
+    for strip in (moved, polled):
+        assert "The head moved. Reload to see the new run." in strip["sign"]["text"]
+        assert strip["sign"]["buttons"] == [["Waive QA", "qa-act warn", True]]
+    assert len(polled["posts"]) == 1
+
+
+@needs_node
+@pytest.mark.parametrize("detail,said", [
+    (BLOCKED_RUN, "No lane could boot the dashboard."),
+    (_cancelled("job-failed"), "The QA job failed before it reported."),
+    (_cancelled("job-cancelled"), "The QA job was cancelled before it reported."),
+    (_cancelled("lane-lost"), "This QA run was cancelled."),
+], ids=["blocked", "job-failed", "job-cancelled", "other-reason"])
+def test_a_parked_terminal_run_offers_waive_qa(tmp_path: Path, detail: dict, said: str) -> None:
+    (strip,) = _held(tmp_path, ticket=PARKED, detail=detail, polls=2)[-1:]
+    sign = strip["sign"]
+    assert sign["buttons"] == [["Waive QA", "qa-act warn", False]]
+    assert sign["after"] == "qa-says"
+    assert "Waiting on you." in sign["text"] and f"Your answer is tied to head {HEAD[:12]}." in sign["text"]
+    assert said in strip["view"] and "No verdicts yet." not in strip["view"] and "verified" not in strip["view"]
+    assert strip["rereads"] == 0
+    cancelled = detail["state"] == "cancelled"
+    assert ("CANCELLED" in strip["view"]) == cancelled
+    assert ("Did QA call this run correctly?" in strip["view"]) != cancelled
