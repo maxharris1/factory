@@ -258,7 +258,8 @@ every <, > and & is written as a JSON escape:
                queued rows, each without `flow`
     qa:       the ticket's QA runs across every head, newest first, at most
                QA_RECORD_RUNS, each shaped as a qa.runs entry; runs of scope
-               none and cancelled or stale runs are left out
+               none and cancelled or stale runs are left out, except
+               runs cancelled job-failed or job-cancelled, which can park QA
 
 A key is the stored repo and ticket id, redacted but not cut short, so it
 can be longer than the record's shown `repo` and `ticket_id`. Tickets that
@@ -1431,6 +1432,7 @@ QA_EVIDENCE_LABELS = {"present": None, "none": "no evidence", "pruned": "evidenc
 
 
 QA_RECORD_RUNS = 20
+QA_PARKING_CANCELS = ("job-failed", "job-cancelled")
 QA_RECORD_COLUMNS = {"evidence_dir", "bucket_deleted_at"}
 QA_RUN_MEDIA_LIMIT = 12
 
@@ -1510,9 +1512,10 @@ def _qa_runs(
             if key not in tracked:
                 continue
             is_newest = newest.setdefault(key, row["head"]) == row["head"]
-            if row["scope"] == "none" or row["state"] in ("cancelled", "stale"):
+            parks = row["state"] == "cancelled" and row["reason"] in QA_PARKING_CANCELS
+            if row["scope"] == "none" or (row["state"] in ("cancelled", "stale") and not parks):
                 continue
-            if is_newest:
+            if is_newest and not parks:
                 heads.setdefault(key, []).append(row)
             if len(history.setdefault(key, [])) < record_runs:
                 history[key].append(row)

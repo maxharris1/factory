@@ -1151,3 +1151,40 @@ def test_the_sign_in_lane_seeds_rail_telemetry_for_the_live_none_and_replay_jobs
     assert {k: replay[k] for k in keys} == dict(zip(keys, (1, 3, 0, 0.31, 96000, 68160, True, 12, 2)))
     assert replay["finished"] is True
     assert [a["status"] for a in replay["subagents"]] == ["finished"]
+
+
+def test_the_session_drawer_lane_parks_qa_on_two_tickets_and_waives_only_the_unmoved_head(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path, free_port())
+    try:
+        printed: list[str] = []
+        origin = ready_url(process, before=printed).rstrip("/")
+        browser = _signed_in_drawer(origin, lane)
+        page = browser.call(f"{lane.DRAWER_PREFIX}/")[1].decode()
+        shown = {t: re.search(rf'<p id="drawer-qa-parked-{t}">([0-9a-f]{{32}})</p>', page).group(1) for t in "89"}
+        assert f"parked #8: {shown['8']} parked #9: {shown['9']}" in printed
+        rows = {row["ticket_id"]: row for row in browser.json("/status.json")[1]["tickets"]}
+        records = browser.json("/tickets.json")[1]["tickets"]
+        details = {t: browser.json(f"/api/qa/runs/{shown[t]}")[1] for t in "89"}
+        act = {"repo": lane.REPO, "action": "waive-qa", "head": lane.PARKED_HEAD,
+               "expect_state": "waiting-max", "expect_why": "qa-parked"}
+        waived = browser.json("/api/act", {**act, "ticket_id": "8"})
+        assert _drawer_button(origin, lane, "move-head") == f"moved #9 to {lane.PARKED_MOVED_HEAD[:12]}"
+        moved = browser.json("/api/act", {**act, "ticket_id": "9"})
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    for ticket in "89":
+        assert rows[ticket]["wait"]["why"] == "qa-parked"
+        assert "waive-qa" in rows[ticket]["actions"]
+        history = {"".join(run["run"]): run for run in records[f"maxharris1/factory#{ticket}"]["qa"]}
+        assert history.keys() == {run[0] for run in lane.PARKED_RUNS[ticket]}
+        assert "".join(details[ticket]["head_parts"]) == lane.PARKED_HEAD
+    assert history[shown["9"]]["result"] == "BLOCKED"
+    assert (details["8"]["state"], details["8"]["reason"]) == ("cancelled", "job-failed")
+    assert (details["9"]["state"], details["9"]["reason"]) == ("reported", lane.PARKED_BLOCKED)
+    assert waived[0] == 201 and waived[1]["url"].endswith("/maxharris1/factory/issues/8#issuecomment-9300000001")
+    assert moved == (409, {"error": "head-changed", "head": lane.PARKED_MOVED_HEAD})
+    comments = tmp_path / "lane" / "run" / "session-drawer" / "comments.jsonl"
+    (comment,) = [json.loads(line) for line in comments.read_text().splitlines()]
+    assert (comment["number"], comment["body"].splitlines()[0]) == (8, f"/qa waive {lane.PARKED_HEAD}")
