@@ -16,8 +16,9 @@ preview yet, and posts again after await_approver.
 - ok head=<40-char sha> equal to the previewed SHA, while the PR head is
   still that SHA, ships it. Any other sha is refused and the preview
   keeps waiting.
-- decline (optional head=, which must equal the preview) queues one fix
-  for the builder. The third decline on the ticket marks it stuck.
+- decline (optional head=, which must equal the preview) clears the merge
+  queue approval and queues one fix for the builder. The third decline
+  marks the ticket stuck instead.
 
 One ok or one decline claims a preview, through an insert into
 external_previews that only one dispatcher can win. A claimed ok calls
@@ -236,6 +237,7 @@ def _decline(
             ).fetchone()[0]
         )
         if won and declines < DECLINES_TO_STUCK:
+            dispatcher._clear_approval(connection, ticket, "decline")
             dispatcher.queue.enqueue_in_transaction(
                 connection,
                 JobRequest(

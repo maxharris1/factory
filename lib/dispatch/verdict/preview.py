@@ -9,7 +9,8 @@ class PreviewedHeadMixin:
 
         Its completed ship intent's head; on a finish_line: merge ticket, the
         approval the merge queue holds for that APPROVE now (#130): moved to
-        the new head by a carried update, cleared by a go or a re-review.
+        the new head by a carried update, cleared by a go, a re-review
+        or a decline that queues a fix.
         """
         intent = self.ship.intent(ticket, approve_id)
         if intent is None:

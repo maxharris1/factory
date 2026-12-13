@@ -1483,7 +1483,9 @@ LiveSpec ==
   /\ WF_vars(MergedDone) /\ WF_vars(T9Pass) /\ WF_vars(T9Fail)
   /\ WF_vars(EngineCapGrant) /\ WF_vars(EngineCapEscalate) /\ WF_vars(EngineRepeatGrant)
   /\ WF_vars(EngineRepeatEscalate) /\ WF_vars(T4ShipQueue) /\ WF_vars(QueueMerge)
-  /\ WF_vars(QueueConflict) /\ WF_vars(UpdateTrivial) /\ WF_vars(UpdateNonTrivial)
+  \* A conflict while waiting on an external approver is an outside event.
+  /\ WF_vars(QueueConflict /\ state = "merge-queue")
+  /\ WF_vars(UpdateTrivial) /\ WF_vars(UpdateNonTrivial)
   /\ WF_vars(UpdateFailed) /\ WF_vars(UpdateStuck) /\ WF_vars(RebaseReady)
   /\ WF_vars(UpdateCiRed) /\ WF_vars(UpdateCiRedStuck) /\ WF_vars(UpdateAsk)
   /\ WF_vars(StackHold) /\ WF_vars(QaStart) /\ WF_vars(QaPass)
@@ -1494,6 +1496,8 @@ LiveSpec ==
 \* A ticket the factory owns leaves its state or hands it to a person.
 NoSilentStall ==
   \A s \in States \ Terminal : (state = s /\ ~Waiting) ~> (state # s \/ Waiting)
+
+ExternalWaitEnds == (state = "waiting-external") ~> (state # "waiting-external")
 
 \* Every wait has a step out of it: an answer, a merge, Linear, an abandon.
 WaitingHasEscape == Waiting => ENABLED (Next /\ ~Waiting')

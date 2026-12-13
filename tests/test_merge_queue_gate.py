@@ -129,6 +129,36 @@ def test_an_ok_at_the_old_head_after_a_carry_is_refused(tmp_path: Path) -> None:
     assert board.actions.fast_forwards == []
 
 
+def test_a_decline_retires_the_queue_approval_when_it_queues_a_fix(tmp_path: Path) -> None:
+    board = after_board(tmp_path)
+    pr = board.open("42", sha(1))
+    approval = board.build_and_approve(pr, mergeable=False)
+    board.fail("claude")
+    pr.mergeable, pr.mergeable_state = True, "clean"
+    board.poll()
+    row = board.state("42")
+    assert (row["workflow_state"], row["update_failures"]) == ("waiting-external", 1)
+    assert (row["approved_head"], row["approve_comment_id"]) == (pr.head, approval)
+
+    board.post(
+        pr,
+        "decline",
+        "<!-- orch:v1 kind=decline from=tracy-site role=approver -->",
+        "tracy-login",
+    )
+    board.poll()
+    assert board.outcome("decline") == "queued-decline-fix"
+    assert [job["state"] for job in board.jobs("fix")] == ["queued"]
+    row = board.state("42")
+    assert row["approved_head"] is None
+    assert row["approve_comment_id"] is None
+    assert row["update_failures"] == 0
+
+    pr.conflict()
+    board.poll()
+    assert [job["state"] for job in board.jobs("update-from-main")] == ["failed"]
+
+
 def test_a_go_clears_the_approval_an_ok_would_ship(tmp_path: Path) -> None:
     board = after_board(tmp_path)
     pr = board.open("42", sha(1))
