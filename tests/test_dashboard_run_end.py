@@ -10,15 +10,23 @@ from tests.test_dashboard_ticket_view import HASH
 
 pytestmark = needs_node
 END = ["end-read", None]
-ENDED = _patched(HARNESS, [("    } else if (kind === 'record') {", """
+COMMENT = "Comment on the PR\u2026"
+ENDED = _patched(HARNESS, [
+    ("    if (path !== '/api/session') asks.push(url);\n",
+     "    if (path === '/api/comment') steps.push({comment: JSON.parse(opts.body), csrf: opts.headers['X-Factory-CSRF']});\n"
+     "    if (path !== '/api/session') asks.push(url);\n"),
+    ("    } else if (kind === 'record') {", """
     } else if (kind === 'end-read') {
       const thread = find(ids.storyview, n => n.attrs.id === 'run-thread');
       const foot = find(ids.storyview, n => n.attrs.id === 'run-composer');
       const last = thread.children[thread.children.length - 1];
       const inside = n => n ? n === thread || inside(n.parentNode) : false;
-      const buttons = n => n.children.flatMap(c => c.tagName === 'button' ? [c.textContent] : buttons(c));
+      const buttons = n => n.hidden ? [] : n.children.flatMap(c => c.tagName === 'button' ? [c.textContent] : buttons(c));
       steps.push({ended: {last: last.textContent, heading: find(last, n => n.tagName === 'b')?.textContent,
         foot: foot.textContent, buttons: buttons(foot), pinned: !inside(foot), hash: location.hash}});
+    } else if (kind === 'type') {
+      const foot = find(ids.storyview, n => n.attrs.id === 'run-composer');
+      find(foot, n => n.tagName === 'textarea').value = arg;
     } else if (kind === 'record') {"""),
 ])
 
@@ -46,7 +54,7 @@ def test_build_ended_card_and_open_fix(tmp_path: Path) -> None:
     assert before["heading"] == "How this run ended" and before["last"].startswith("How this run ended")
     assert before["foot"].startswith("Next: fix round 1, which Claude is working on now.")
     assert before["pinned"], "the footer sits outside the scrolling thread"
-    assert before["buttons"] == ["Open fix 1 \u00b7 live"]
+    assert before["buttons"] == ["Open fix 1 \u00b7 live", COMMENT]
     assert clicked["hash"] == picked
     run = out["steps"][-1]["run"]
     assert run["badge"] == "LIVE" and run["sources"][-1][0] == f"/api/jobs/{fix}/stream"
@@ -87,3 +95,35 @@ def test_a_signed_out_viewer_still_sees_the_seeded_running_fix_as_live(tmp_path:
     out = _ended(tmp_path, snapshot, picked, [RUN], _session(signed_in=False))
     (run,) = [s["run"] for s in out["steps"] if "run" in s]
     assert run["badge"] == "LIVE" and run["sources"] == []
+
+
+def _comment_out(out: dict) -> list:
+    return [(s["comment"], s["csrf"]) for s in out["steps"] if "comment" in s]
+
+
+def test_comment_on_the_pr_posts_through_api_comment(tmp_path: Path) -> None:
+    snapshot, build, _ = _fix_snapshot(tmp_path)
+    posted = {"/api/comment": {"status": 200, "body": {"url": "https://github.com/maxharris1/cleffy/pull/40#issuecomment-1"}}}
+    out = _ended(tmp_path, snapshot, HASH + "&job=" + build,
+                 [["click", {"button": COMMENT}], ["type", "please add a test"], ["click", {"button": "Post"}],
+                  ["settle", None], END], SIGNED_IN | posted)
+    assert _comment_out(out) == [({"repo": "maxharris1/cleffy", "kind": "pull", "number": 40,
+                                   "body": "please add a test"}, "x")]
+    (ended,) = [s["ended"] for s in out["steps"] if "ended" in s]
+    assert ended["buttons"] == ["Open fix 1 \u00b7 live", COMMENT, "Post"]
+    assert ended["foot"].endswith("posted https://github.com/maxharris1/cleffy/pull/40#issuecomment-1")
+
+
+def test_no_pr_no_comment_no_ask(tmp_path: Path) -> None:
+    snapshot, build, _ = _fix_snapshot(tmp_path)
+    for row in snapshot["running"] + snapshot["tickets"] + snapshot["relay"]["threads"]:
+        if row.get("ticket_id") == "40":
+            row["pr"] = None
+    ticket = next(t for t in snapshot["tickets"] if t["ticket_id"] == "40")
+    ticket.update(wait={"why": "question", "comment_id": "7c1e4a52-2f0b-4c8e-9d3a-0b6f1e2d3c4a",
+                        "detail": "Which approver signs off?"}, actions=["answer"])
+    out = _ended(tmp_path, snapshot, HASH + "&job=" + build, [END, ["poll", {}], END])
+    for ended in [s["ended"] for s in out["steps"] if "ended" in s]:
+        assert ended["heading"] == "How this run ended"
+        assert not [b for b in ended["buttons"] if "Comment on the PR" in b]
+    assert not [u for u in out["asks"] if u.startswith("/api/ask")]
