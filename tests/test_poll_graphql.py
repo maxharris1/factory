@@ -6,12 +6,14 @@ from dataclasses import replace
 
 import pytest
 
-from lib.dispatch.types import FailedCheck, TicketRef, TrackedTicket
+from lib.dispatch.types import CIChange, FailedCheck, TicketRef, TrackedTicket, ci_fresh
 from lib.github_actions import CheckFacts, GhResult, GitHubAdapterError, GitHubReviewActions, check_facts_from_rollup
 from lib.orch_yml import LinearConfig, OrchConfig, Project
 from lib.poll.graphql import PULL_KEYS, SNAPSHOT_FIELDS, fetch_snapshots, parse_pull
 from lib.poll_source import HTTPResult, LivePollSource
-from tests.test_github_actions import CHECKS, HEAD, REPO, STATUS, WORKFLOW_RUNS, adapter, pr_workflow_runs, served
+from tests.test_github_actions import (
+    CHECKS, CONTEXTS, HEAD, REPO, RETARGET_AT, STATUS, WORKFLOW_RUNS, adapter, pr_workflow_runs, served, status_page,
+)
 from tests.test_live_poll import FakeGh, linear_issue
 from tests.test_poll_tracked_read_cost import REPO as WIDGETS
 from tests.test_poll_tracked_read_cost import FULL_READ, NO_READ, SNAPSHOT_READ, GitHub, Poller, Pull, add_comment, push
@@ -228,6 +230,20 @@ def test_facts_judge_like_rest_with_no_rest_read(runs, statuses, state):
 
     _assert_same(via, rest)
     assert gh.keys() == []
+
+
+def test_31_statuses_on_two_rest_pages_judge_like_the_rollup():
+    nodes = [{**_context(name, "SUCCESS"), "createdAt": "2026-12-11T12:05:00Z"} for name in CONTEXTS]
+    nodes[-1]["createdAt"] = "2026-12-11T11:00:00Z"
+    pages = status_page(31, CONTEXTS[:30]) + status_page(31, CONTEXTS[30:], c31="2026-12-11T11:00:00Z")
+    rest_actions, _ = _rest(GhResult(0, json.dumps({"total_count": 0, "check_runs": []}), ""), GhResult(0, pages, ""))
+    rest = rest_actions.ci_status("owner/repo", HEAD)
+    via = adapter()[0].ci_status("owner/repo", HEAD, facts=check_facts_from_rollup(HEAD, _commit(*nodes)))
+
+    _assert_same(via, rest)
+    for result in (via, rest):
+        fresh = ci_fresh(result, (CIChange("retarget", RETARGET_AT),), ())
+        assert (fresh.status, fresh.pending) == ("pending", ("c31 (stale after retarget)",))
 
 
 def test_nothing_reported_facts_are_unreported_pending():
@@ -478,7 +494,7 @@ class BatchGh(FakeGh):
         labels = self._rest(f"issues/{number}/labels?per_page=100")
         comments = self._rest(f"issues/{number}/comments?per_page=100")
         runs = self._rest(f"commits/{sha}/check-runs?per_page=100")["check_runs"]
-        statuses = self._rest(f"commits/{sha}/status").get("statuses", [])
+        statuses = self._rest(f"commits/{sha}/status?per_page=100").get("statuses", [])
         contexts = [
             {
                 "__typename": "CheckRun", "databaseId": index + 1, "name": run["name"],
