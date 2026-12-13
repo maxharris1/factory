@@ -301,7 +301,8 @@ def assert_delivered_scope(brief, item):
         "preserve the documented expectation", "journey", "reproduction steps",
         "expected and observed behavior", "concrete evidence",
         f"orch qa upkeep-show {item.id}", f"<!-- orch-upkeep pass={item.id} -->",
-        "saved result", "open and closed PRs", "open one PR",
+        "If it has a saved result, stop.", "open and closed PRs", "then stop.", "open one PR",
+        "Use clean when verification passes without edits.",
     ):
         assert text in brief
     for result in ("clean", "blocked", "changed"):
@@ -392,6 +393,26 @@ def test_brief_resolves_a_top_level_skill(upkeep_cli, skill_tree):
     run, _ = upkeep_cli
     skill_tree[:] = ["verify-app/SKILL.md"]
     assert run("request", "weekly")["skill_dir"] == "verify-app"
+
+
+def test_brief_confirms_stale_journey_drift_and_sends_regressions_to_triage(upkeep_cli, skill_tree):
+    run, _ = upkeep_cli
+    item = run("request", "weekly")
+    brief = item["brief"]
+    for text in (
+        "changed behavior and fixture drift", "add no journeys or coverage",
+        f"rerun its steps at {item['revision']}", "product or fixture change that explains the difference",
+        "Record in the report the journey, step, expected and observed behavior, and that change.",
+        "for separate triage", "Never rewrite a journey to pass over a product regression.",
+    ):
+        assert text in brief
+
+
+def test_brief_keeps_existing_scope_within_its_size_budget(upkeep_cli, skill_tree):
+    run, original = upkeep_cli
+    item = verify_upkeep.get_pass(original.queue, run("request", "weekly")["id"])
+    assert_delivered_scope(item.brief, item)
+    assert len(item.brief.split()) <= 240
 
 
 PR_BASE = "a" * 40
