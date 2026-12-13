@@ -25,6 +25,7 @@ class Outcome(NamedTuple):
     regressed: bool
     revert: bool
     main_break: bool
+    undated: bool = False
 
 
 class Hit(NamedTuple):
@@ -67,6 +68,7 @@ def outcomes(
     if heads is None:
         heads = merged_heads(connection, schema)
     recorded = _recorded(connection, schema)
+    bounded = math.isfinite(until)
     result = []
     for key, ship_at in ship_times.items():
         repo = key[0]
@@ -89,8 +91,14 @@ def outcomes(
             and ship_at < fix.at <= ship_at + MAIN_BREAK_SECONDS
             and (own & fix.references or any(head.startswith(h) for h in fix.heads))
         ]
-        if key in recorded:
-            hits.append(Hit(ship_at, recorded[key], False))
+        undated = False
+        for at, revert in recorded.get(key, []):
+            if not bounded:
+                hits.append(Hit(ship_at, revert, False))
+            elif at is None:
+                undated = True
+            elif at <= until:
+                hits.append(Hit(max(at, ship_at), revert, False))
         if hits:
             result.append(
                 Outcome(
@@ -102,7 +110,7 @@ def outcomes(
                 )
             )
         else:
-            result.append(Outcome(key, ship_at + OBSERVED_SECONDS, False, False, False))
+            result.append(Outcome(key, ship_at + OBSERVED_SECONDS, False, False, False, undated))
     return result
 
 
@@ -210,17 +218,17 @@ def merged_heads(connection: sqlite3.Connection, schema: Schema) -> dict[Key, st
     }
 
 
-def _recorded(connection: sqlite3.Connection, schema: Schema) -> dict[Key, bool]:
+def _recorded(connection: sqlite3.Connection, schema: Schema) -> dict[Key, list[tuple[float | None, bool]]]:
     columns = schema.get("shipped_outcomes", set())
     if not {"repo", "ticket_id"} <= columns:
         return {}
     revert = "revert" if "revert" in columns else "0"
-    recorded: dict[Key, bool] = {}
-    for repo, ticket_id, flag in connection.execute(
-        f"SELECT lower(repo), ticket_id, {revert} FROM shipped_outcomes"
+    recorded_at = "epoch(recorded_at)" if "recorded_at" in columns else "NULL"
+    recorded: dict[Key, list[tuple[float | None, bool]]] = {}
+    for repo, ticket_id, flag, at in connection.execute(
+        f"SELECT lower(repo), ticket_id, {revert}, {recorded_at} FROM shipped_outcomes"
     ):
-        key = (repo, str(ticket_id))
-        recorded[key] = recorded.get(key, False) or bool(flag)
+        recorded.setdefault((repo, str(ticket_id)), []).append((at, bool(flag)))
     return recorded
 
 

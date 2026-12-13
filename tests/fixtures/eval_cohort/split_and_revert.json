@@ -3,10 +3,11 @@
   "baseline_revision": "1f05a0da589bd2fe1de0247a6b6f2e7caa01f91f",
   "cutoff": "2026-01-09T00:00:00Z",
   "inclusion": [
-    "first merged or done transition inside the window and at or before the cutoff",
+    "first merged or done transition (handed-off on aut0-code/aut0) inside the window and at or before the cutoff",
     "split parents and abandoned feeder items are administrative closures, not delivery",
     "outcome evidence and QA results after the cutoff are ignored; inputs are taken at or before the ship",
-    "an outcome not settled by the cutoff is unknown (immature); a snapshot with no outcome tables is unknown (missing)"
+    "revision is the merged head only when the ship is the merge; work type and risk only when the feeder row was last refreshed by the ship; otherwise unknown",
+    "an outcome not settled by the cutoff is unknown (immature); with no feeder observation after it settled, unknown (missing); a recorded regression without a date at or before the cutoff makes it unknown (undated)"
   ],
   "maturity_seconds": 604800,
   "records": [

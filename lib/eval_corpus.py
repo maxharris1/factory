@@ -304,10 +304,13 @@ def export(db: Path, out: Path, since: str | None, until: str | None, repo: Path
 BASELINE_REVISION = "1f05a0da589bd2fe1de0247a6b6f2e7caa01f91f"
 ADJUDICATION = "post-ship follow-ups, main fixes, shipped_outcomes and overruled review findings"
 INCLUSION = (
-    "first merged or done transition inside the window and at or before the cutoff",
+    "first merged or done transition (handed-off on aut0-code/aut0) inside the window and at or before the cutoff",
     "split parents and abandoned feeder items are administrative closures, not delivery",
     "outcome evidence and QA results after the cutoff are ignored; inputs are taken at or before the ship",
-    "an outcome not settled by the cutoff is unknown (immature); a snapshot with no outcome tables is unknown (missing)",
+    "revision is the merged head only when the ship is the merge; work type and risk only when the feeder "
+    "row was last refreshed by the ship; otherwise unknown",
+    "an outcome not settled by the cutoff is unknown (immature); with no feeder observation after it settled, "
+    "unknown (missing); a recorded regression without a date at or before the cutoff makes it unknown (undated)",
 )
 _ADMINISTRATIVE = frozenset({"split-parent", "abandoned"})
 _EXPOSURE = ("factory_revision", "skills_lock_sha", "brief_template_hash")
@@ -318,6 +321,7 @@ class _Ticket(NamedTuple):
     state: str
     work_type: str
     risk: str
+    seen_at: float | None
 
 
 def _iso(at: float) -> str:
@@ -325,15 +329,38 @@ def _iso(at: float) -> str:
 
 
 def _tickets(connection: sqlite3.Connection, schema: post_ship.Schema) -> dict[post_ship.Key, _Ticket]:
-    if not {"repo", "ticket_id", "state", "bug", "risk"} <= schema.get("feeder_items", set()):
+    columns = schema.get("feeder_items", set())
+    if not {"repo", "ticket_id", "state", "bug", "risk"} <= columns:
         return {}
+    seen_at = "epoch(seen_at)" if "seen_at" in columns else "NULL"
     return {
-        (repo, str(ticket)): _Ticket(state, "bug-fix" if bug else "feature", risk or post_ship.UNKNOWN)
-        for repo, ticket, state, bug, risk in connection.execute(
-            "SELECT lower(repo), ticket_id, state, bug, risk FROM feeder_items "
+        (repo, str(ticket)): _Ticket(state, "bug-fix" if bug else "feature", risk or post_ship.UNKNOWN, seen)
+        for repo, ticket, state, bug, risk, seen in connection.execute(
+            f"SELECT lower(repo), ticket_id, state, bug, risk, {seen_at} FROM feeder_items "
             "WHERE ticket_id IS NOT NULL ORDER BY issue DESC"
         )
     }
+
+
+def _observed_until(connection: sqlite3.Connection, schema: post_ship.Schema) -> float:
+    instants = []
+    if "seen_at" in schema.get("feeder_items", set()):
+        instants += [at for (at,) in connection.execute("SELECT max(epoch(seen_at)) FROM feeder_items")]
+    if "at" in eval_report._columns(connection, "feeder_poll"):
+        instants += [at for (at,) in connection.execute("SELECT max(epoch(at)) FROM feeder_poll")]
+    return max((at for at in instants if at is not None), default=-math.inf)
+
+
+def _cohort_source(outcome: post_ship.Outcome, overruled: bool, cutoff: float, observed: float) -> str:
+    if outcome.regressed:
+        return "revert" if outcome.revert else "main-fix" if outcome.main_break else "regression-fix"
+    if outcome.settled_at > cutoff:
+        return "immature"
+    if outcome.undated:
+        return "undated"
+    if observed < outcome.settled_at:
+        return "missing"
+    return "overruled-false-positive" if overruled else "clean-shipped"
 
 
 def _exposures(
@@ -386,7 +413,8 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
         elif window.until is not None:
             end = window.until
         else:
-            end = max((rows[-1][1] for rows in moves.values()), default=-math.inf)
+            last = max((rows[-1][1] for rows in moves.values()), default=None)
+            end = -math.inf if last is None else math.ceil(last)
         all_ships = report_measures.ship_times(moves)
         tickets = _tickets(connection, schema)
         ships = {
@@ -396,15 +424,24 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
             and at <= end
             and (key not in tickets or tickets[key].state not in _ADMINISTRATIVE)
         }
-        heads = post_ship.merged_heads(connection, schema)
+        merged_at = {
+            key: next(at for state, at in rows if state == "merged")
+            for key, rows in moves.items()
+            if any(state == "merged" for state, _ in rows)
+        }
+        heads = {
+            key: head
+            for key, head in post_ship.merged_heads(connection, schema).items()
+            if merged_at.get(key, math.inf) <= end
+        }
         outcomes = {
             outcome.key: outcome
             for outcome in post_ship.outcomes(connection, schema, all_ships, heads=heads, until=end)
         }
         overruled = _overruled(connection, schema)
+        observed = _observed_until(connection, schema)
         exposures = _exposures(connection, schema, ships)
         qa = _qa_results(connection, ships)
-    evidence = bool(schema.keys() & {"feeder_items", "feeder_main_fix", "shipped_outcomes", "review_events"})
     unknown_exposure = dict.fromkeys(_EXPOSURE, post_ship.UNKNOWN)
     records = []
     for key in sorted(ships):
@@ -414,10 +451,11 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
             types.ticket_id(ticket)
         except ValueError:
             raise EvalCorpusError("invalid repository or ticket id in snapshot") from None
-        source = _source(outcomes[key], key in overruled, end) if evidence else "missing"
-        source = source or "immature"
-        merged = heads.get(key, "")
+        source = _cohort_source(outcomes[key], key in overruled, end, observed)
+        merged = heads.get(key, "") if merged_at.get(key) == ships[key] else ""
         found = tickets.get(key)
+        if found is not None and (found.seen_at is None or found.seen_at > ships[key]):
+            found = found._replace(work_type=post_ship.UNKNOWN, risk=post_ship.UNKNOWN)
         records.append(
             {
                 "id": f"{repo}#{ticket}",
@@ -431,7 +469,7 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
                 "qa": qa.get(key, []),
                 "label": (
                     post_ship.UNKNOWN
-                    if source in ("immature", "missing")
+                    if source in ("immature", "missing", "undated")
                     else "positive" if source in POSITIVE_SOURCES else "negative"
                 ),
                 "source": source,

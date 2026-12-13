@@ -507,3 +507,94 @@ def test_cohort_rejects_a_cutoff_before_until(cohort_snapshot, tmp_path, capsys)
     assert _cohort(cohort_snapshot, out, "--until", CUTOFF, "--cutoff", "2026-01-02T00:00:00Z") == 1
     assert "--cutoff must not be before --until" in capsys.readouterr().err
     assert not out.exists()
+
+
+def _records(db, out, *args):
+    assert _cohort(db, out, *args) == 0
+    return {row["ticket_id"]: row for row in json.loads(out.read_text())["records"]}
+
+
+def test_the_recorded_cutoff_reproduces_the_default_cohort(cohort_snapshot, tmp_path):
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        _ship(db, "40", epoch.read("2026-01-14T00:00:00Z") + 0.75)
+    first, second = tmp_path / "a.json", tmp_path / "b.json"
+    assert _cohort(cohort_snapshot, first) == 0
+    frozen = json.loads(first.read_text())
+    assert "40" in {row["ticket_id"] for row in frozen["records"]}
+    assert _cohort(cohort_snapshot, second, "--cutoff", frozen["cutoff"]) == 0
+    assert second.read_bytes() == first.read_bytes()
+
+
+def test_an_outcome_table_without_post_ship_observation_stays_missing(tmp_path):
+    db, out = tmp_path / "state.db", tmp_path / "cohort.json"
+    make_db(db)
+    with closing(sqlite3.connect(db)) as connection, connection:
+        _ship(connection, "50", SHIP)
+    record = _records(db, out, "--cutoff", CUTOFF)["50"]
+    assert (record["label"], record["source"]) == ("unknown", "missing")
+
+
+def test_later_facts_do_not_change_inputs_at_an_earlier_cutoff(cohort_snapshot, tmp_path):
+    aut0 = "aut0-code/aut0"
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        db.execute(
+            "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+            "VALUES (?, '14', NULL, 'handed-off', ?, 'test')",
+            (aut0, SHIP + DAY),
+        )
+        _ship(db, "35", SHIP + 5 * DAY)
+        _item(db, "35", "#35: change", SHIP + 4 * DAY, ticket="35")
+    before = _records(cohort_snapshot, tmp_path / "before.json", "--cutoff", CUTOFF)
+    frozen = json.loads((tmp_path / "before.json").read_text())
+    assert any("handed-off" in rule for rule in frozen["inclusion"])
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        db.execute(
+            "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+            "VALUES (?, '14', 'handed-off', 'merged', ?, 'test')",
+            (aut0, SHIP + 12 * DAY),
+        )
+        db.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state, merged_head) VALUES (?, '14', 'merged', ?)",
+            (aut0, HEAD),
+        )
+        db.execute("UPDATE feeder_items SET bug = 1, seen_at = ? WHERE issue = '35'", (SHIP + 10 * DAY,))
+    after = _records(cohort_snapshot, tmp_path / "after.json", "--cutoff", CUTOFF)
+    assert before["14"]["revision"] is None
+    assert before["35"]["work_type"] == "feature"
+    assert after["35"]["work_type"] == after["35"]["risk"] == "unknown"
+    after["35"] |= {"work_type": "feature", "risk": "low"}
+    assert after == before
+
+
+def test_an_undated_recorded_regression_cannot_settle_a_historical_outcome(cohort_snapshot, tmp_path):
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        _ship(db, "36", SHIP + 6 * DAY)
+        _item(db, "36", "#36: change", SHIP + 4 * DAY, ticket="36")
+    before = _records(cohort_snapshot, tmp_path / "before.json", "--cutoff", CUTOFF)
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        db.execute("CREATE TABLE shipped_outcomes (repo TEXT, ticket_id TEXT, revert INTEGER)")
+        db.executemany("INSERT INTO shipped_outcomes VALUES (?, ?, 1)", [(REPO, "36"), (REPO, "31")])
+    after = _records(cohort_snapshot, tmp_path / "after.json", "--cutoff", CUTOFF)
+    assert (before["36"]["label"], before["36"]["source"]) == ("unknown", "immature")
+    assert (after["36"]["label"], after["36"]["source"]) == ("unknown", "immature")
+    assert (after["31"]["label"], after["31"]["source"]) == ("unknown", "undated")
+
+
+def test_a_dated_recorded_regression_settles_once_known(cohort_snapshot, tmp_path):
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        db.execute("CREATE TABLE shipped_outcomes (repo TEXT, ticket_id TEXT, revert INTEGER, recorded_at REAL)")
+        db.executemany(
+            "INSERT INTO shipped_outcomes VALUES (?, ?, 1, ?)",
+            [(REPO, "31", SHIP + 2 * DAY), (REPO, "32", SHIP + 10 * DAY)],
+        )
+    rows = _records(cohort_snapshot, tmp_path / "cohort.json", "--cutoff", CUTOFF)
+    assert (rows["31"]["label"], rows["31"]["source"]) == ("positive", "revert")
+    assert (rows["32"]["label"], rows["32"]["source"]) == ("negative", "clean-shipped")
+
+
+def test_cohort_of_a_snapshot_without_transitions_is_empty(tmp_path):
+    db, out = tmp_path / "empty.db", tmp_path / "cohort.json"
+    make_db(db)
+    assert _cohort(db, out) == 0
+    frozen = json.loads(out.read_text())
+    assert (frozen["cutoff"], frozen["records"]) == (None, [])
