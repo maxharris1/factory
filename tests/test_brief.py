@@ -285,7 +285,21 @@ def test_plan_brief_split_guidance_keeps_each_criterion_obligations() -> None:
     assert "`ac-<n>` id" in size and "`qa(<journey>):` tag" in size
     assert "targeted journey, file or command" in size
     assert "named test or obligation" in size
-    assert "`Depends on: part <k>` for each part it needs" in size
+    assert "one `Depends on: part <i>, <k>` line naming every part it needs" in size
+
+
+@pytest.mark.parametrize("context", ["none", "linear"])
+def test_plan_brief_says_only_a_github_intake_repo_files_split_parts(context: str) -> None:
+    project = None
+    if context == "linear":
+        project, findings = parse_factory_context(FACTORY_MD.replace("tickets: github", "tickets: linear", 1))
+        assert project is not None, findings
+    text = render_brief(job("plan"), bot="claude-bot", factory_root=FACTORY_ROOT, context=project)
+    size = next(line for line in text.splitlines() if line.startswith("4. The size check "))
+    filing = next(sentence for sentence in size.split(". ") if "files each parsed part" in sentence)
+    assert "GitHub" in filing and "intake label" in filing
+    assert "parent issue closes when its last part merges" in filing
+    assert "Otherwise the plan waits for Max." in size
 
 
 @pytest.mark.parametrize(("plan", "estimate", "deletions"), [(LIGHT_PLAN, 40, 0), (FULL_PLAN, 260, 30)])

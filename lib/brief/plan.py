@@ -50,13 +50,13 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             "`## Proposed split` with a `### <title>` block per part. Under each: its "
             "criteria as `- ac-<n>: ...` lines copied word for word, keeping each `ac-<n>` id, "
             "`qa(<journey>):` tag, targeted journey, file or command, and named test or obligation; "
-            "`Estimate: <n>`; and `Depends on: part <k>` for each part it needs, or "
-            "`Depends on: none` (no line means the part before). Such a plan does not start the build. "
-            "The dispatcher files each part it parses as a ticket. The parent issue closes when its "
-            "last part merges. A split it cannot parse waits for Max.",
+            "`Estimate: <n>`; and one `Depends on: part <i>, <k>` line naming every part it needs, "
+            "or `Depends on: none`. With GitHub tickets and an intake label, the dispatcher files each "
+            "parsed part as a ticket and the parent issue closes when its last part merges. Otherwise "
+            "the plan waits for Max. Neither starts the build.",
             f"5. Post the plan handoff below with `round={facts['plan_round']}/2`: "
-            "`ac=met` when every criterion is mapped, else `ac=unmet` and `unsat=<ac-n>` naming the "
-            "unmapped one; leave `unsat=` out otherwise.",
+            "`ac=met` when every criterion is mapped, else `ac=unmet unsat=<ac-n>` naming the "
+            "unmapped one; omit `unsat=` otherwise.",
             title_line(facts),
             *answers_lines(detail_of(job)),
             *resume_lines(detail_of(job)),
