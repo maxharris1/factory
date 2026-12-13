@@ -62,6 +62,16 @@ SETTLE_CLEARS = {
     "paused_question_id": None,
     "reopen_hold": None,
 }
+PAUSE_CLEARS = {
+    "paused_action": None,
+    "paused_recipient": None,
+    "paused_head": None,
+    "paused_generation": None,
+    "paused_question_id": None,
+    "paused_question_text": None,
+    "paused_plan_text": None,
+    "paused_evidence_state": None,
+}
 # #130: an approved ticket on a finish_line: merge project stays watched,
 # polled every cycle, until its PR merges or closes.
 WATCHED_STATES = ("merge-queue", "updating")

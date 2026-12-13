@@ -160,6 +160,26 @@ def test_a_verdict_carries_the_time_its_auto_extra_round_recorded(tmp_path: Path
     assert verdicts == {"42": 30}
 
 
+def test_a_verdict_carries_the_time_its_qa_waiver_recorded(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "INSERT INTO qa_waivers (repo, ticket_id, head, comment_id, author, waived_at, reason) "
+            "VALUES ('MaxHarris1/Cleffy', '42', '0123456789abcdef0123456789abcdef01234567', "
+            "'w-42', 'maxharris1', ?, 'manual check')",
+            (NOW - 25,))
+        _handled(connection, ("maxharris1/cleffy", "42", "w-42", "qa-waived"))
+    verdicts = {row["ticket_id"]: row["age_seconds"]
+                for row in collect_snapshot(db, log, now=NOW)["poller"]["verdicts"]}
+    assert verdicts == {"42": 25}
+
+    with sqlite3.connect(db) as connection:
+        connection.execute("DROP TABLE qa_waivers")
+    verdicts = {row["ticket_id"]: row["age_seconds"]
+                for row in collect_snapshot(db, log, now=NOW)["poller"]["verdicts"]}
+    assert verdicts == {"42": None}
+
+
 def test_every_table_that_times_a_comment_feeds_the_verdict_time(tmp_path: Path) -> None:
     db, _ = seeded(tmp_path)
     timed = set()

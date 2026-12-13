@@ -745,6 +745,7 @@ _VERDICT_TIMES = (
     ("handled_times", "MAX", "handled_at", "comment_id"),
     ("verdict_acceptances", "MAX", "accepted_at", "comment_id"),
     ("qa_runs", "MAX", "finished_at", "comment_id"),
+    ("qa_waivers", "MAX", "waived_at", "comment_id"),
 )
 
 
