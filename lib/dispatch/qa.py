@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args, runtime_checkable
 
 from lib import job_detail
-from lib.approver_commands import SlashQa
-from lib.dispatch.constants import ORCHESTRATOR, REJECTED_QA_NO_SCENARIOS, TERMINAL_STATES
+from lib.approver_commands import SlashQa, SlashQaWaive
+from lib.dispatch.constants import ORCHESTRATOR, PAUSE_CLEARS, REJECTED_QA_NO_SCENARIOS, TERMINAL_STATES
 from lib.dispatch.helpers import (
     _comment_link,
     _comment_order,
@@ -32,7 +32,7 @@ from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, QaDiff, RouteError, TrackedTicket
 from lib.factory_md import QaConfig
 from lib.feeder_gates import path_matches
-from lib.handoff import HandoffError, parse_comment
+from lib.handoff import HandoffError, matching_head, parse_comment
 from lib.qa_evidence import has_visual_evidence
 from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, cancel_queued
 from lib.update_check import HeadDiff
@@ -1184,6 +1184,62 @@ class QaCoordinator:
             )
             connection.commit()
         self.port._write_state_label(ticket, "waiting-max")
+
+    def waive(self, ticket: TrackedTicket, comment: Comment, command: SlashQaWaive) -> str:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT workflow_state, paused_action, paused_head, paused_evidence_state
+                FROM ticket_state WHERE repo = ? AND ticket_id = ?
+                """,
+                key,
+            ).fetchone()
+            if row is None or row["workflow_state"] != "waiting-max":
+                connection.rollback()
+                return "rejected-qa-waive-not-paused"
+            if row["paused_evidence_state"] is not None:
+                connection.rollback()
+                return "rejected-qa-waive-evidence-check"
+            if row["paused_action"] != "qa":
+                connection.rollback()
+                return "rejected-qa-waive-not-qa-pause"
+            head = matching_head(command.head, ticket.current_head)
+            if head is None or matching_head(command.head, row["paused_head"]) is None:
+                connection.rollback()
+                return "rejected-qa-waive-other-head"
+            status = _status(connection, *key, head)
+            if isinstance(status, Running):
+                connection.rollback()
+                return "rejected-qa-waive-qa-running"
+            if isinstance(status, Drifted):
+                connection.rollback()
+                return "rejected-qa-waive-drift"
+            if not isinstance(status, EnvFailed) or status.failures <= ENV_RETRIES:
+                connection.rollback()
+                return "rejected-qa-waive-not-parked"
+
+            now = self.queue.now()
+            connection.execute(
+                """
+                INSERT INTO qa_waivers (repo, ticket_id, head, comment_id, author, waived_at, reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (*key, head, comment.id, comment.author, now, command.reason),
+            )
+            write_workflow_state(
+                connection,
+                *key,
+                "review",
+                source="qa-waived",
+                at=now,
+                also=PAUSE_CLEARS,
+                guard="workflow_state = 'waiting-max' AND paused_action = 'qa' AND paused_evidence_state IS NULL",
+            )
+            connection.commit()
+        self.port._write_state_label(ticket, "review")
+        return "qa-waived"
 
     def cancel_open(self, ticket: TrackedTicket, reason: str) -> None:
         now = self.queue.now()
