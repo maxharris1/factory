@@ -83,7 +83,7 @@ def assess(qa: QaConfig, runner: str, probes: Iterable[Probe], *, browser: bool)
     for probe in probes:
         if probe.capability not in required:
             raise ValueError(f"unknown QA capability {probe.capability!r}")
-        if probe.ok or probe.capability not in results:
+        if probe.capability not in results or results[probe.capability].ok:
             results[probe.capability] = probe
     report = []
     for name, needed in required.items():

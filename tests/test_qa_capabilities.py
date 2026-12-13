@@ -84,6 +84,23 @@ def test_measured_unavailable_unverified_and_inapplicable_stay_distinct() -> Non
     assert len({caps.MEASURED, caps.UNAVAILABLE, caps.UNVERIFIED, caps.INAPPLICABLE}) == 4
 
 
+@pytest.mark.parametrize("success_first", [True, False], ids=["success-first", "failure-first"])
+def test_conflicting_browser_probes_require_a_fresh_assessment(success_first: bool) -> None:
+    qa = _qa("full-stack")
+    success = caps.Probe(caps.BROWSER, True, "page opened")
+    failure = caps.Probe(caps.BROWSER, False, "browser failed to start")
+    probes = (success, failure) if success_first else (failure, success)
+
+    browser = _by_name(caps.assess(qa, "claude-cloud", probes, browser=True))[caps.BROWSER]
+    assert not browser.verified
+    assert browser.detail == failure.detail
+    assert browser.remedy and "qa.lane.base_url" in browser.remedy and "claude-cloud" in browser.remedy
+
+    recheck = _by_name(caps.assess(qa, "claude-cloud", (success,), browser=True))[caps.BROWSER]
+    assert recheck.verified
+    assert recheck.remedy is None
+
+
 def test_probe_for_inapplicable_capability_stays_inapplicable() -> None:
     probes = (caps.Probe("isolated datastore", True, "ok"),)
     report = _by_name(caps.assess(_qa("none"), "local-docker", probes, browser=False))
