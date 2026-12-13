@@ -523,8 +523,8 @@ def test_verify_factory_source_paths_cover_documented_cli_and_dashboard_entry_po
         "check-config": cli._check_config,
         "init-db": cli._init_db,
         "status": cli.status_main,
-        "trace": cli.trace,
-        "harness-report": cli.harness_report,
+        "trace": cli._trace,
+        "harness-report": cli._harness_report,
         "dashboard": cli.dashboard_main,
     }
     assert documented_subcommands == set(subcommand_handlers)
@@ -534,6 +534,8 @@ def test_verify_factory_source_paths_cover_documented_cli_and_dashboard_entry_po
         "lib/cli.py",
         "deploy/qa-dashboard-lane.py",
         _source_rel(commands_common),
+        _source_rel(cli.trace),
+        _source_rel(cli.harness_report),
         _source_rel(dashboard),
         _source_rel(dashboard_evals),
         *(_source_rel(handler) for handler in subcommand_handlers.values()),
