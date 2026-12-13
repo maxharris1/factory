@@ -233,6 +233,7 @@ class PollMixin:
         self._read_started = None
         self._merged_repos = set()
         self.merged_this_poll = set()
+        self._routing_deferred = False
         self._fresh_reader = getattr(source, "fresh_ticket", None)
         self._cycle_failures: list[str] = []
         self.lock_ledger.reset()
@@ -626,6 +627,15 @@ class PollMixin:
                 "INSERT INTO poll_deferrals (detail, recorded_at) VALUES (?, ?)",
                 (detail, self.queue.now()),
             )
+
+    def _defer_routing_unavailable(self, error: Exception) -> None:
+        """Record one poll deferral per cycle."""
+        if self._routing_deferred:
+            return
+        self._routing_deferred = True
+        self.record_poll_deferral(f"routing.yml unavailable: {error}")
+        if self.log is not None:
+            self.log(f"routing.yml unavailable, deferring routed work: {error}")
 
     def flag_attention(
         self,

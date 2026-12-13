@@ -71,6 +71,7 @@ from lib.dispatch.types import (
     Comment,
     HandoffCandidate,
     RouteError,
+    RoutingUnavailable,
     TicketRef,
     TrackedTicket,
 )
@@ -126,7 +127,7 @@ from lib.queue import (
     restored_claim,
     retire_requeued,
 )
-from lib.role_router import GuardFacts, HeadroomReading
+from lib.role_router import GuardFacts, HeadroomReading, RoutingConfigError
 from lib.schema import HARNESSES
 
 
@@ -776,7 +777,12 @@ class JobsMixin:
             paused = lane_limit.paused_through(connection, now, serving)
         backed_off = self._backed_off_through()
         for job in self.queue.outstanding():
-            if job.state == "queued" and self._failover_exhausted(job, placement, now):
+            try:
+                if job.state == "queued" and self._failover_exhausted(job, placement, now):
+                    continue
+            except RoutingConfigError as error:
+                # Without routing.yml its failover is unknown: it stays queued, untimed.
+                self._defer_routing_unavailable(error)
                 continue
             if job.state == "queued" and (job.request.recipient in limited or account_held(job)):
                 self._restart_queue_wait(job, now)
@@ -1457,7 +1463,12 @@ class JobsMixin:
                 head=job.request.head,
                 detail=_retry_detail(job),
             )
-            request = self._retarget_disabled_retry(job, request, polled)
+            try:
+                request = self._retarget_disabled_retry(job, request, polled)
+            except RoutingConfigError as error:
+                # The retry may target a disabled harness: the failure waits for routing.yml.
+                self._defer_routing_unavailable(error)
+                return
             self.queue.enqueue_retry(
                 job.id,
                 request,
@@ -2105,6 +2116,9 @@ class JobsMixin:
     def _reject_route(self, ticket: TrackedTicket, error: RouteError) -> None:
         """A restored same-family pair (#206): the ticket goes stuck and no
         job queued under that pair can be claimed."""
+        if isinstance(error, RoutingUnavailable):
+            self._defer_routing_unavailable(error)
+            return
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -2114,7 +2128,7 @@ class JobsMixin:
                 ticket_id=ticket.ticket_id,
                 source_comment_id=error.source_comment_id,
                 timeout_seconds=ticket.job_timeout_minutes * 60,
-                reason="route-same-family",
+                reason=error.reason,
             )
             for job in connection.execute(
                 """
@@ -2124,9 +2138,7 @@ class JobsMixin:
                 """,
                 key,
             ).fetchall():
-                self.queue.cancel(
-                    str(job["id"]), "route-same-family", connection=connection
-                )
+                self.queue.cancel(str(job["id"]), error.reason, connection=connection)
             self._ensure_stuck_wake_in_transaction(
                 connection,
                 repo=ticket.repo,

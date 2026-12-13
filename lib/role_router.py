@@ -90,6 +90,10 @@ class RoutingError(ValueError):
     """Raised when a role cannot be routed safely (fail closed)."""
 
 
+class RoutingConfigError(RoutingError):
+    """routing.yml itself failed to load: a fleet-wide fault, not one ticket's."""
+
+
 @dataclass(frozen=True)
 class Candidate:
     harness: str
@@ -332,7 +336,7 @@ def central_routing(path: Path = ROOT / ROUTING_PATH) -> RoutingConfig | None:
     config, findings = parse_routing_yml(path.read_text(encoding="utf-8"))
     if config is None:
         errors = "; ".join(f.message for f in findings if f.severity == "error")
-        raise RoutingError(f"{path}: {errors}")
+        raise RoutingConfigError(f"{path}: {errors}")
     return config
 
 
