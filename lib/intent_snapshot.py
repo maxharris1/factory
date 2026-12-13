@@ -5,8 +5,9 @@ the caller read beside it: the ticket's exclusions and the author decisions
 answered on it. The snapshot keeps which source drove it (issue, brief or
 PR), so a later job knows whether a listed issue won over a quoted ticket.
 
-Each requirement has a stable id, `req-<hash>` of its outcome text with case,
-whitespace, emphasis and trailing punctuation dropped, beside the ticket-local
+Each requirement has a stable id, `req-<hash>` of its outcome text with the
+prose's case, whitespace, emphasis and trailing punctuation dropped but each
+code span's content and each intraword `_` kept, beside the ticket-local
 `ac-<n>` the proof uses. Reordering or reformatting the criteria keeps every
 id; editing an outcome gives it a new id. A repeated outcome gets `-2`, `-3`.
 Its owner is `qa` when the evidence lists it under QA criteria, else `review`.
@@ -41,7 +42,8 @@ VERSION = 1
 Owner = Literal["review", "qa"]
 Status = Literal["accepted", "superseded", "conflict", "missing-authority"]
 
-_MARKUP = re.compile(r"[*_`~]")
+_CODE = re.compile(r"(`+)(.+?)\1", re.DOTALL)
+_EMPHASIS = re.compile(r"(?<!\w)[*_~`]+|[*_~`]+(?!\w)")
 _SPACE = re.compile(r"\s+")
 _TRAILING = re.compile(r"[\s.!?;:,]+$")
 
@@ -142,7 +144,17 @@ def read_record(record: Mapping[str, object]) -> IntentSnapshot:
 
 
 def _key(text: str) -> str:
-    return _TRAILING.sub("", _SPACE.sub(" ", _MARKUP.sub("", text)).strip().casefold())
+    parts = []
+    end = 0
+    for code in _CODE.finditer(text):
+        parts += [_prose(text[end : code.start()]), code[2].strip()]
+        end = code.end()
+    parts.append(_TRAILING.sub("", _prose(text[end:])))
+    return "".join(parts).strip()
+
+
+def _prose(text: str) -> str:
+    return _SPACE.sub(" ", _EMPHASIS.sub("", text)).casefold()
 
 
 def _requirements(criteria: Iterable[tuple[str, str, Owner]]) -> tuple[Requirement, ...]:

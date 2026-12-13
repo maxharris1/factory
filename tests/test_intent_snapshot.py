@@ -193,3 +193,56 @@ def test_unknown_record_version_is_refused():
 
     with pytest.raises(ValueError, match="version 99"):
         read_record({**record, "version": 99})
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("Emit JSON key `user_id`.", "Emit JSON key `userid`."),
+        ("Emit JSON key user_id.", "Emit JSON key userid."),
+        ("Emit JSON key `UserId`.", "Emit JSON key `userid`."),
+        ("Emit JSON key `v1.`", "Emit JSON key `v1`"),
+    ],
+)
+def test_editing_a_literal_in_an_outcome_changes_its_id_and_the_revision(before, after):
+    old = freeze(_evidence(before))
+    new = freeze(_evidence(after))
+
+    assert old.requirements[0].id != new.requirements[0].id
+    assert old.revision != new.revision
+
+
+def test_reordering_outcomes_that_differ_only_in_a_literal_keeps_their_ids():
+    snapshot = freeze(_evidence("Emit JSON key `user_id`.", "Emit JSON key `userid`."))
+    reordered = freeze(_evidence("Emit JSON key `userid`.", "Emit JSON key `user_id`."))
+
+    ids = {req.outcome: req.id for req in snapshot.requirements}
+    assert {req.outcome: req.id for req in reordered.requirements} == ids
+    assert not any(req.id.endswith("-2") for req in snapshot.requirements)
+    assert reordered.revision == snapshot.revision
+
+
+def test_reformatting_emphasis_and_code_keeps_the_id():
+    plain = freeze(_evidence("Emit JSON key user_id."))
+
+    for text in ("Emit **JSON** key `user_id`", "emit _JSON_ key ``user_id``.", "Emit JSON   key *user_id*!"):
+        assert freeze(_evidence(text)).requirements[0].id == plain.requirements[0].id
+
+
+def test_answers_that_differ_only_in_a_literal_conflict():
+    ann = _decision("1", "Which JSON key?", "`user_id`", author="ann")
+    lee = _decision("2", "Which JSON key?", "`userid`", author="lee")
+
+    snapshot = freeze(_evidence("A."), decisions=(ann, lee), authorities={"ann", "lee"})
+
+    assert [r.status for r in snapshot.decisions] == ["conflict", "conflict"]
+
+
+def test_an_answer_or_exclusion_literal_edit_changes_the_revision():
+    def revision(answer: str, exclusion: str) -> str:
+        decision = _decision("1", "Which JSON key?", answer)
+        return freeze(_evidence("A."), exclusions=(exclusion,), decisions=(decision,), authorities={"max"}).revision
+
+    base = revision("`user_id`", "No `snake_case` keys.")
+    assert revision("`userid`", "No `snake_case` keys.") != base
+    assert revision("`user_id`", "No `snakecase` keys.") != base
