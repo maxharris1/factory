@@ -36,8 +36,6 @@
 .jd-panel h2 .t{display:flex;align-items:center;gap:9px}
 .jd-panel h2 .t::before{content:"";width:7px;height:7px;background:var(--ok)}
 .jd-panel h2 .count{font-weight:400;font-size:12px;color:var(--muted)}
-.replay{min-height:24px;padding:0 10px;font:12px var(--mono);color:var(--text);background:var(--field);border:1px solid var(--line-hi);cursor:pointer}
-.replay:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .jd-next{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:8px}
 .jd-next .card{display:flex;flex-direction:column;gap:4px;padding:10px 12px;background:var(--bg);border:1px dashed #6b7399}
 .jd-next .card.human{border-color:#ff9e64}.jd-next .card.stop{border-color:var(--bad)}
@@ -84,17 +82,17 @@
 .ticketpage .jd-hero .line{font-size:14px}
 .ticketpage .jd-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
 .ticketpage .jd-panel{padding:12px}
-.ticketpage .jd-panel h2{flex-wrap:wrap;gap:2px 8px;margin:0 0 10px}
-.ticketpage .jd-next .head{flex-wrap:wrap;gap:2px 8px}
-.ticketpage canvas.jd-journey{width:auto;max-width:100%}
-.ticketpage .journey{width:auto}
-.ticketpage .jd-cap{padding:8px 12px}
-.ticketpage .jd-cap .idx,.ticketpage .jd-cap .note,.ticketpage .jd-cap .end{display:none}
-.ticketpage .jd-ctl{gap:6px 10px;padding:0 12px 8px}
-.ticketpage .jd-ctl .axis,.ticketpage .jd-ctl .gap,.ticketpage .jd-ctl .key.stop,.ticketpage .jd-ctl .key.hop,.ticketpage .jd-ctl .endnote~.key{display:none}
-.ticketpage .jd-ctl .endnote{display:inline}
-.ticketpage .count .desk{display:none}
-.ticketpage .count .tap{display:inline}
+:is(.ticketpage,.rr-sheet) .jd-panel h2{flex-wrap:wrap;gap:2px 8px;margin:0 0 10px}
+:is(.ticketpage,.rr-sheet) .jd-next .head{flex-wrap:wrap;gap:2px 8px}
+:is(.ticketpage,.rr-sheet) canvas.jd-journey{width:auto;max-width:100%}
+:is(.ticketpage,.rr-sheet) .journey{width:auto}
+:is(.ticketpage,.rr-sheet) .jd-cap{padding:8px 12px}
+:is(.ticketpage,.rr-sheet) .jd-cap :is(.idx,.note,.end){display:none}
+:is(.ticketpage,.rr-sheet) .jd-ctl{gap:6px 10px;padding:0 12px 8px}
+:is(.ticketpage,.rr-sheet) .jd-ctl :is(.axis,.gap,.key.stop,.key.hop,.endnote~.key){display:none}
+:is(.ticketpage,.rr-sheet) .jd-ctl .endnote{display:inline}
+:is(.ticketpage,.rr-sheet) .count .desk{display:none}
+:is(.ticketpage,.rr-sheet) .count .tap{display:inline}
 }
 #storyview{grid-column:1/-1;min-width:0}
 .st-say{display:flex;flex-direction:column;gap:4px}
@@ -107,7 +105,6 @@
 .st-state{font-size:13px;line-height:1.5;font-weight:600;color:var(--text)}
 .st-row.now .st-state{color:var(--accent)}
 .st-who{font-size:11px;color:var(--m)}
-.st-replay{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0 0 28px}
 .st-page .st-dur{font-size:11px;color:var(--text-2)}
 .st-page .st-note{display:block;margin-left:28px;font:12px/1.5 var(--sans);color:var(--text-2)}
 .st-verdict>summary{cursor:pointer;list-style:none}

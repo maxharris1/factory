@@ -161,7 +161,7 @@ button.in-opt[aria-expanded="true"]{background:#292e42;box-shadow:inset 0 0 0 1p
 .in-history{display:flex;flex-wrap:wrap;gap:4px 6px;margin:2px 0 0;padding:0;list-style:none}
 .in-history li{padding:2px 8px;background:#24283b;font:12px/1.5 var(--mono);color:#c0caf5;font-variant-numeric:tabular-nums}
 .in-history li.in-inspect-item{padding:0;background:none}
-.in-inspect{padding:2px 8px;font:600 12px/1.5 var(--mono);color:#1a1b26;background:#7dcfff;border:0;cursor:pointer}
+.in-inspect{display:inline-flex;align-items:center;padding:2px 8px;font:600 12px/1.5 var(--mono);color:#1a1b26;background:#7dcfff;text-decoration:none}
 .in-inspect:focus-visible{outline:2px solid #7dcfff;outline-offset:2px}
 .in-drill{border-top:1px solid #24283b;padding-top:10px;font-size:13px;color:#c0caf5}
 .in-drill-sum{cursor:pointer;font:600 12px var(--mono);color:#8b93b8}

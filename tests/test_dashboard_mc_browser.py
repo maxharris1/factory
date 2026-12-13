@@ -39,6 +39,7 @@ from tests.test_dashboard_story import (
     _stop_fixture,
     _with_ci,
 )
+from tests.test_qa_dashboard_lane import _load_lane, boot, ready_url
 from tests.dashboard_test_support import CHROME, FLOOR_PAGE, QuietHandler, _Chrome, publish_assets
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
@@ -398,11 +399,17 @@ def test_the_tab_bar_shows_four_tabs_at_390_and_none_at_1440(tmp_path: Path, wid
         assert layout == {"tabs": None, "current": None, "atBottom": None, "nav": True}
 
 
+# A node that runs past the viewport inside a sideways scroller that fits it is reached by scrolling that scroller.
 SCROLL = r"""
 (() => ({
   page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
   wider: [...document.querySelectorAll('header *, main *, nav.mc-tabs *')]
     .filter(n => n.checkVisibility() && n.getBoundingClientRect().right > innerWidth + 0.5)
+    .filter(n => {
+      for (let p = n.parentElement; p; p = p.parentElement)
+        if (/auto|scroll/.test(getComputedStyle(p).overflowX)) return p.getBoundingClientRect().right > innerWidth + 0.5;
+      return true;
+    })
     .map(n => n.tagName + '.' + n.className),
 }))()
 """
@@ -578,6 +585,115 @@ SLOTS = r"""
   };
 })()
 """
+
+
+@pytest.fixture
+def floor_lane(tmp_path: Path):
+    chrome = _Chrome(tmp_path / "profile")
+    process = boot(tmp_path, 0)
+    try:
+        yield chrome, ready_url(process)
+    finally:
+        chrome.close()
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_floor_tile_opens_the_running_job_on_the_ticket_page(floor_lane) -> None:
+    chrome, url = floor_lane
+    chrome.send("Page.navigate", chrome.session, url=url)
+    chrome.wait_for("document.querySelector('#link-text')?.textContent === 'LIVE'", "Floor live")
+    job = chrome.run("fetch('/status.json').then(r => r.json()).then(d => d.running[0].job_parts.join(''))")
+    assert not chrome.run("[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Live')")
+    chrome.run("document.querySelector('.fl-dev[data-device=pc] a.tile').click()")
+    chrome.wait_for("document.querySelector('#tk-view .rv')?.checkVisibility()", "visible run view")
+    assert chrome.run("location.pathname + location.hash") == f"/ticket.html#t=maxharris1%2Ffactory%234&job={job}"
+    assert chrome.run("document.querySelector('.tb-cell[aria-current=true] a').hash === location.hash")
+
+
+def test_floor_qa_link_opens_the_lane_on_the_ticket_page(floor_lane) -> None:
+    chrome, url = floor_lane
+    chrome.send("Page.navigate", chrome.session, url=url + "session-drawer/")
+    chrome.wait_for("!!document.querySelector('#drawer-jobs')", "sign-in lane")
+    chrome.send("Page.navigate", chrome.session, url=url)
+    chrome.wait_for("document.querySelector('#link-text')?.textContent === 'LIVE'", "Floor live")
+    lane = _load_lane().HELD_QA_RUN
+    link = f"""document.querySelector('#fl-qa a[href$="&qa={lane}&lane=1"]')"""
+    assert chrome.run(f"{link}.textContent") == "Open lane 1"
+    assert not chrome.run("!!document.querySelector('#fl-qa button')")
+    chrome.run(f"{link}.click()")
+    chrome.wait_for("document.querySelector('#tk-view .rv-auth button')?.checkVisibility()", "lane sign-in")
+    assert chrome.run("location.pathname + location.hash") == f"/ticket.html#t=maxharris1%2Ffactory%237&qa={lane}&lane=1"
+
+
+def test_ticket_page_drops_drawer_buttons_and_tickets_board_links_qa_lanes(floor_lane) -> None:
+    chrome, url = floor_lane
+    chrome.send("Page.navigate", chrome.session, url=url + "ticket.html#t=maxharris1%2Ffactory%234")
+    chrome.wait_for("document.querySelector('#tk-view .rv')?.checkVisibility()", "visible run view")
+    buttons = chrome.run("[...document.querySelectorAll('button')].map(b => b.textContent.trim())")
+    assert "Open live transcript" not in buttons and "Replay" not in buttons, buttons
+    assert not chrome.run("!!document.querySelector('[data-sec=\"liverun\"], .rv-bar, .st-replay, #session-drawer')")
+    assert "Live run" not in chrome.run("document.body.innerText")
+
+    chrome.send("Page.navigate", chrome.session, url=url + "session-drawer/")
+    chrome.wait_for("!!document.querySelector('#drawer-jobs')", "sign-in lane")
+    chrome.send("Page.navigate", chrome.session, url=url + "ticket.html#t=maxharris1%2Ffactory%234")
+    chrome.wait_for("document.querySelector('#tk-view .rv')?.checkVisibility()", "sign-in ticket run view")
+    sign_in_buttons = chrome.run("[...document.querySelectorAll('button')].map(b => b.textContent.trim())")
+    assert "Open live transcript" not in sign_in_buttons and "Replay" not in sign_in_buttons, sign_in_buttons
+
+    chrome.send("Page.navigate", chrome.session, url=url + "tickets.html")
+    chrome.wait_for("document.querySelector('#link-text')?.textContent === 'LIVE'", "Tickets live")
+    lane = _load_lane().HELD_QA_RUN
+    link = f"""document.querySelector('.mc-tk-qa a.qa-lane-link[href$="&qa={lane}&lane=1"]')"""
+    assert chrome.run(f"!!{link}")
+    assert not chrome.run("!!document.querySelector('.mc-tk-qa button')")
+    chrome.run(f"{link}.click()")
+    chrome.wait_for("document.querySelector('#tk-view .rv-auth button')?.checkVisibility()", "lane sign-in")
+    assert chrome.run("location.pathname + location.hash") == f"/ticket.html#t=maxharris1%2Ffactory%237&qa={lane}&lane=1"
+
+
+def test_inbox_open_the_run_opens_the_ticket_page_with_that_job_selected(floor_lane) -> None:
+    chrome, url = floor_lane
+    chrome.send("Page.navigate", chrome.session, url=url + "session-drawer/")
+    chrome.wait_for("!!document.querySelector('#drawer-jobs')", "sign-in lane")
+    live = chrome.run(r"document.querySelector('#drawer-jobs').textContent.match(/live: (\w+)/)[1]")
+    chrome.run("[...document.querySelectorAll('a')].find(a => a.textContent.trim() === 'Open the Floor').click()")
+    tile = f"""document.querySelector('a.tile[href$="&job={live}"]')"""
+    chrome.wait_for(f"document.querySelector('#link-text')?.textContent === 'LIVE' && !!{tile}", "Floor live")
+    chrome.run(f"{tile}.click()")
+    chrome.wait_for("document.querySelector('#tk-view .rv-auth button')?.checkVisibility()", "run sign-in button")
+    chrome.run("document.querySelector('#tk-view .rv-auth button').click()")
+    chrome.wait_for(
+        "!document.querySelector('#tk-view .rv-notice') && "
+        "document.querySelector('#run-head .sd-badge')?.textContent === 'LIVE'",
+        "signed in live",
+    )
+    assert chrome.run("fetch('/api/session', {credentials: 'same-origin'}).then(r => r.json()).then(d => d.login)") == "qa-approver"
+
+    chrome.send("Page.navigate", chrome.session, url=url + "inbox.html")
+    chrome.wait_for(
+        "document.querySelector('#link-text')?.textContent === 'LIVE' && !!document.querySelector('#in-list .in-row')",
+        "Inbox live",
+    )
+    job = chrome.run(
+        "fetch('/tickets.json').then(r => r.json()).then(d => "
+        "d.tickets['maxharris1/factory#6'].visits.flatMap(v => v.jobs)[0].job_parts.join(''))"
+    )
+    chrome.run(
+        "[...document.querySelectorAll('#in-list .in-row')]"
+        ".find(r => r.textContent.includes('#6')).click()"
+    )
+    chrome.wait_for("document.querySelector('#in-card a.in-inspect')?.checkVisibility()", "Open the run link")
+    assert chrome.run("document.querySelector('#in-card a.in-inspect').textContent") == "Open the run"
+    assert not chrome.run("!!document.querySelector('[data-drawer-job]')")
+    chrome.run("document.querySelector('#in-card a.in-inspect').click()")
+    chrome.wait_for("document.querySelector('#tk-view .rv')?.checkVisibility()", "Ticket run view")
+    want = f"/ticket.html#t=maxharris1%2Ffactory%236&job={job}"
+    assert chrome.run("location.pathname + location.hash") == want
+    assert chrome.run("[...document.querySelectorAll('.tb-cell[aria-current=true] a')].map(a => a.hash)") == [
+        f"#t=maxharris1%2Ffactory%236&job={job}"
+    ]
 
 
 def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
@@ -919,6 +1035,29 @@ def test_redrawing_the_inbox_list_keeps_still_frames_under_reduced_motion(tmp_pa
     assert after == first
 
 
+def test_a_row_picked_before_the_first_poll_opens_its_card(tmp_path: Path) -> None:
+    polled = threading.Event()
+
+    class Held(QuietHandler):
+        def do_GET(self) -> None:
+            if self.path.startswith("/status.json"):
+                polled.wait(30)
+            super().do_GET()
+
+    with _chrome(tmp_path, handler=Held) as (chrome, site):
+        try:
+            chrome.send("Page.navigate", chrome.session, url=site.url("inbox.html"))
+            chrome.wait_for("document.readyState === 'complete' && !!document.querySelector('#in-list [data-key]')",
+                            "the server-drawn inbox rows")
+            key = chrome.run("document.querySelector('#in-list [data-key]').dataset.key")
+            chrome.run("document.querySelector('#in-list [data-key]').click()")
+        finally:
+            polled.set()
+        chrome.wait_for("document.getElementById('link-text').textContent === 'LIVE'", "the first poll")
+        assert chrome.run("document.querySelector('#in-list [aria-current=true]').dataset.key") == key
+        assert chrome.run("!!document.querySelector('#in-card .in-ask')")
+
+
 PAINT = r"""
 (() => {
   const paint = sel => {
@@ -972,8 +1111,11 @@ def _open_story(chrome: _Chrome, site: _Site, address: str = RUNNING, band: str 
                     "!!document.querySelector('#storyview article.st-page')", f"the story of {address}")
     chrome.run("document.fonts.ready.then(() => true)")
     if band:
-        chrome.run(f"document.querySelector('#storyview .tb-toggle[data-band={band}]').click()")
-        chrome.wait_for(f"!document.querySelector('#storyview .tb-band > [data-sec={band}]').hidden", f"the {band} section")
+        chrome.run("(o => (o.checkVisibility() && o.click(), true))(document.querySelector('#storyview .tb-open'))")
+        home = "(document.querySelector('dialog.rr-sheet[open] .rr-sheet-body') || document.querySelector('#storyview .tb-band'))"
+        chrome.run(f"{home}.querySelector('.tb-toggle[data-band={band}]').click()")
+        chrome.wait_for(f"(s => !s.hidden && s.checkVisibility())({home}.querySelector(':scope > [data-sec={band}]'))",
+                        f"the {band} section")
 
 
 @contextlib.contextmanager
@@ -1049,19 +1191,18 @@ def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
     assert seen["tabs"] is False
 
 
-def test_the_story_stacks_as_ticketphone_at_390(tmp_path: Path) -> None:
+def test_the_story_with_a_run_is_one_column_of_band_and_run_at_390(tmp_path: Path) -> None:
     with _story_chrome(tmp_path, width=390) as (chrome, site):
         _open_story(chrome, site)
         seen = chrome.run(STORY_LAYOUT)
         scroll = chrome.run(SCROLL)
+    hidden = [0, 0, 0, 0]
     assert scroll == {"page": 0, "wider": []}
-    assert seen["strip"][3] - seen["strip"][1] == 24, seen
-    rows = sorted({tile[1] for tile in seen["tiles"]})
-    assert len(seen["tiles"]) == 4 and len(rows) == 2, seen
-    assert [name for name, _ in seen["panels"]] == ["story"], seen
-    assert (seen["run"][0], seen["run"][2]) == (seen["rail"][0], seen["rail"][2]) == (12, 378), seen
-    assert seen["run"][3] <= seen["rail"][1], seen
-    assert {(box[0], box[2]) for _, box in seen["panels"]} == {(12, 378)}, seen
+    assert seen["strip"] == seen["rail"] == seen["main"] == hidden, seen
+    assert len(seen["tiles"]) == 4 and all(tile == hidden for tile in seen["tiles"]), seen
+    assert [name for name, _ in seen["panels"]] == ["story"] and seen["panels"][0][1] == hidden, seen
+    assert (seen["run"][0], seen["run"][2]) == (seen["band"][0], seen["band"][2]) == (12, 378), seen
+    assert seen["band"][3] < seen["view"][1] and seen["view"][3] <= 900, seen
     assert seen["tabs"] is True
 
 

@@ -464,17 +464,12 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
         "dashboard-inbox-order",
         "dashboard-inbox-repos",
         "dashboard-mission-control",
+        "dashboard-qa-lane",
+        "dashboard-qa-run",
         "dashboard-session-drawer",
+        "dashboard-ticket-run",
     )
-    assert shared_match.journeys == (
-        "cli-scratch-db",
-        "dashboard-backlog-gates",
-        "dashboard-inbox-acts",
-        "dashboard-inbox-order",
-        "dashboard-inbox-repos",
-        "dashboard-mission-control",
-        "dashboard-session-drawer",
-    )
+    assert shared_match.journeys == shared_match.source_path_journeys
 
 
 def test_match_pr_surface_factory_cli_handlers_pr_2525_and_shared_dashboard_runtime() -> None:

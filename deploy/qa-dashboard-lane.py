@@ -26,6 +26,7 @@ from lib.dashboard import wait_key, write_snapshot_pages  # noqa: E402
 from lib.device_pool import SLOTS_TABLE, DevicePool  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.feeder import ensure_tables as ensure_feeder_tables  # noqa: E402
+from lib.job_state import RUN_DIED, record_job_event  # noqa: E402
 from lib.machines_yml import load_machines_yml  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
 
@@ -477,6 +478,7 @@ def seed_stuck_run(queue: SQLiteJobQueue, clock: list[float], run: Path, now: fl
         json.dumps({"seq": seq, "ts": at + 5 + seq, **record}) + "\n" for seq, record in enumerate(STUCK_TRANSCRIPT, 1)
     ), encoding="utf-8")
     with queue.connect() as connection:
+        record_job_event(connection, job_id, RUN_DIED, "", at + 80)
         telemetry.ensure_table(connection)
         insert_telemetry(connection, job_id, "claude", at + 80, replay, finished_at=at + 80)
         wait_brief.ensure_table(connection)

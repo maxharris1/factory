@@ -1,7 +1,7 @@
 """index.html (Floor): the line bar, how many tickets sit at each stage of the line and who it waits on,
 and Working now, every slot of every device as its Lanes tile, then the CI lane's runners and runs with the
-PRs that wait for a runner folded into chips, then the QA lanes with their session buttons; Headroom, what is
-left in each account's fullest window, and the Tape, the newest finished handoffs."""
+PRs that wait for a runner folded into chips, then the QA lanes. Headroom shows what is left in each
+account's fullest window, and the Tape shows the newest finished handoffs."""
 
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ from lib.ci_lane import ci_lane
 from lib.dashboard_pages import accounts, ci, machine, mc_shell, slots, tickets
 from lib.dashboard_pages.common import (
     PX_STATE, _bot, _chip, _e, _panel, _short, _span, _ticket, _tile_label, _when, duration, px_strip,
-    ticket_page_href,
+    qa_lane_page_href, ticket_page_href,
 )
 from lib.dashboard_pages.report import _utc
-from lib.dashboard_pages.session_drawer import drawer_button, qa_drawer_button, qa_lane_id, qa_lane_tone
+from lib.dashboard_pages.session_drawer import qa_lane_id, qa_lane_tone
 from lib.dashboard_static import read_asset
 
 
@@ -149,11 +149,6 @@ def _out_of_reach(snapshot: dict, name: str) -> bool:
     return slots.probe_down(snapshot, name) or any(device["name"] == name for device in machine._out_of_reach(snapshot))
 
 
-def _slot_cell(row: dict, seed: int) -> str:
-    tile, live = slots._slot(row, seed), drawer_button(row, "tile-live", "Live")
-    return f'<span class="tile-wrap">{tile}{live}</span>' if live else tile
-
-
 def _device_row(snapshot: dict, device: dict, index: int) -> str:
     name, cap = device["name"], device["slot_max"]
     down = _out_of_reach(snapshot, name)
@@ -168,7 +163,7 @@ def _device_row(snapshot: dict, device: dict, index: int) -> str:
         f'<span class="fl-rail{"" if device["enabled"] else " off"}"><span class="fl-rail-n">· {idle} {word}</span>'
         f'<span class="fl-rail-sqs" aria-label="{idle} {word} slots">{"<i></i>" * idle}</span></span>'
     ) if idle else ""
-    tiles = [_slot_cell(row, seed) for seed, row in enumerate(device["jobs"], 1)]
+    tiles = [slots._slot(row, seed) for seed, row in enumerate(device["jobs"], 1)]
     seed = len(tiles)
     if down:
         rest = device["used"] - seed + _free(device)
@@ -268,7 +263,9 @@ def _qa_item(lane: dict) -> str:
     else:
         ref = _span("ticket", f"lane {lane['lane_no']}")
     what = f"{lane['runner']} · lane {lane['lane_no']}"
-    return f'<li>{ref}{_span("what", what)}{_chip(lane["state"], qa_lane_tone(lane))}{qa_drawer_button(lane)}</li>'
+    href = qa_lane_page_href(lane)
+    link = f'<a class="qa-lane-link" href="{_e(href)}">Open lane {_e(lane["lane_no"])}</a>' if href else ""
+    return f'<li>{ref}{_span("what", what)}{_chip(lane["state"], qa_lane_tone(lane))}{link}</li>'
 
 
 def qa_row(snapshot: dict) -> str:

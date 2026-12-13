@@ -2488,6 +2488,8 @@ def test_tickets_json_carries_a_finished_job_s_exposure(tmp_path: Path) -> None:
         "job_parts": [job.id[:16], job.id[16:]],
         "has_stream": False,
         "finished": True,
+        "ended": "done",
+        "end_reason": None,
         "elapsed_seconds": None,
     }]]
 
