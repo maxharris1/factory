@@ -266,8 +266,11 @@ def test_ended_run_ask_in_signed_in_qa_lane(tmp_path: Path) -> None:
             visits = records[row["record"]]["visits"]
             (build,) = (j for v in visits for j in v["jobs"] if j["handoff"] == row["wait"]["comment_id"])
             assert build["finished"] and build["action"] == "build"
-            href = ticket_page_href(row) + "&job=" + "".join(build["job_parts"])
-            _open(chrome, url + href, "document.querySelector('#run-composer button')")
+            job_id = "".join(build["job_parts"])
+            cell = f"""document.querySelector('.tb-strip a[href$="&job={job_id}"]')"""
+            _open(chrome, url + ticket_page_href(row), cell)
+            chrome.run(cell + ".click()")
+            _wait(chrome, f"location.hash.endsWith('&job={job_id}') && document.querySelector('#run-composer button')")
             assert chrome.run(buttons + ".map(b => b.textContent)") == [ACTIONS[name].label for name in row["actions"]]
             assert chrome.run(buttons + ".every(b => b.checkVisibility())")
             chrome.run(buttons + ".find(b => b.textContent === 'Answer').click()")

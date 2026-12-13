@@ -3,6 +3,8 @@
 This extends [the run footer plan](https://github.com/maxharris1/factory/pull/4781#issuecomment-7666195442)
 for #4785, **ac-2** (the split ticket’s ac-1). Use the default dashboard QA boot
 in `factory.md` and a fresh browser context. The lane handles sign-in and comments locally.
+The [Inbox Acts journey](../../skills/factory/verify-factory/features/dashboard-inbox-acts.md)
+uses #204 for this check after answering #202 from the inbox.
 
 1. Open `/inbox-acts/`, click **Open the inbox**, select a waiting row and click
    **Sign in with GitHub**. Wait for the action buttons and confirm that

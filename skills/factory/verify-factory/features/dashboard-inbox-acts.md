@@ -10,6 +10,7 @@ An approver signed in with GitHub acts on a waiting row from `/inbox.html`. Clic
 - `inbox-acts-advance` moves `aria-current` to the next row that is not dimmed when an act is held.
 - `inbox-acts-undo` drops the held act on `Undo`: no `POST /api/act`, no dim, and the pick back on the acted row.
 - `inbox-acts-sink` posts an act that is not undone once to `/api/act`, which answers 201. The toast then says `Posted. The factory acts on its next poll, usually within 4 minutes.`, and the act shows on `/inbox-acts/` in `#inbox-acts-audit` (result `posted`) and `#inbox-acts-comments` (the comment body).
+- `inbox-acts-run-ask` shows only the waiting row’s actions under its finished build on the Ticket page. Sending an answer replaces the buttons with `Answered by qa-approver`.
 
 ## How to get to it (user POV)
 
@@ -31,6 +32,8 @@ Collect browser events on the context, as `Browser-error check` in `../SKILL.md`
 - **Undo.** Within the 5 s, click `Undo`. Confirm the toast is gone, `maxharris1/factory#201` has no `in-dim`, `aria-current="true"` is back on it, and no `POST /api/act` was made, then or in the next 6 s.
 - **Send.** Click `maxharris1/factory#202`, then the suggested reply `SQLite local` (`button.in-choice[data-choice-label="SQLite local"]`). Confirm the toast reads `Answer on factory#202 sends in 5 seconds.` and the row is dimmed. Wait 6 s without clicking. Confirm one `POST /api/act` whose JSON body has `"ticket_id": "202"`, `"action": "answer"` and `"expect_comment_id": "9202"` answers 201, and the toast starts `Answer on factory#202. Posted. The factory acts on its next poll, usually within 4 minutes.`. Save `posted.png`.
 - **Sink.** Open `/inbox-acts/`. Confirm `#inbox-acts-audit` holds one line with `"login": "qa-approver"`, `"ticket_id": "202"`, `"action": "answer"` and `"result": "posted"`, and `#inbox-acts-comments` holds one comment on `"number": 202` whose body includes `Use SQLite in orch.db for wait briefs.`. Save `sink.png`.
+- **Ended build.** In the same signed-in browser, open `/ticket.html#t=maxharris1%2Ffactory%23204` and click the finished `build` cell. Confirm its `handoff` in `/tickets.json` matches the `waiting-max` row’s `wait.comment_id` in `/status.json` (`9204`). Compare all `#run-composer button` labels to the row’s `actions` in order. Expect exactly `Answer`, `Close`, `Hand off` for `answer`, `close`, `hand-off`. Fail on any extra button, including `Open` or `Comment on the PR…`. Save `run-ask.png`.
+- **Answer the build.** Click `Answer`, type `Cap at 60 seconds.` and click `Send`. Confirm one `POST /api/act` for ticket `204`, action `answer` and `expect_comment_id` `9204` returns 201. Without reloading, confirm `#run-composer` contains zero buttons and reads `Answered by qa-approver`. Save `run-answered.png`.
 - **Proof.** Write the events to `$EVIDENCE/browser-events.json` and judge them with `python3 -B skills/factory/verify-factory/browser_errors.py --origin "http://127.0.0.1:${QA_LANE_PORT:-8787}" "$EVIDENCE/browser-events.json"`, without `--read-only`, because this lane serves `/api/session`. This uses the recipe and `/favicon.ico` route in `Browser-error check` in `../SKILL.md`; the `--read-only` flag is for the default lane only. Save `after-screenshot.png` and `pass-test-output.txt` in the evidence directory.
 
 ## Gotchas
@@ -45,5 +48,6 @@ Collect browser events on the context, as `Browser-error check` in `../SKILL.md`
 - `deploy/factory-dashboard-http.py`
 - `lib/dashboard_pages/inbox.py`
 - `lib/dashboard_static/js/inbox.js`
+- `lib/dashboard_static/js/run_end.js`
 - `lib/dashboard_static/js/common_github.js`
 - `tests/test_qa_dashboard_lane.py`
