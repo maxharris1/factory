@@ -1670,5 +1670,3 @@ def test_same_head_round_two_preserves_hold_waiver_and_ci_gates(tmp_path: Path) 
     assert ci_red.rows("SELECT action, source_comment_id FROM jobs WHERE recipient = 'grok'") == [
         ("blocked", "v2")
     ]
-
-

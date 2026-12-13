@@ -2156,7 +2156,7 @@ class ReadyMixin:
                 detail = job_detail.load_row(connection, check["id"], check["detail"])
                 if (
                     _detail_field(detail, "source") == "qa-evidence"
-                    and _detail_round_number(detail) == review_round
+                    and (report_gate or _detail_round_number(detail) == review_round)
                     and _carried_report(connection, check) == report_id
                 ):
                     return False, None
