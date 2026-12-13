@@ -155,7 +155,7 @@ from lib.factory_md import FactoryContext, parse_factory_context
 from lib.load import load_yaml
 from lib.machines_yml import Device, MachinesConfig, orch_host
 from lib import account_doctor, attention, codex_sandbox, containers, device_deploy, job_token, leftovers
-from lib import stacks
+from lib import eval_prompt_cost, stacks
 from lib.device_monitor import remote_target
 from lib.harness_env import ApproverProfileExposed, harness_environ
 from lib.handoff_check import (
@@ -1071,6 +1071,10 @@ class Waiter:
             )
             brief_path = job_dir / "brief.md"
             _write_private(brief_path, brief.encode("utf-8"))
+            try:
+                eval_prompt_cost.record_prompt_cost(self.queue, job, claim, brief, remote=remote)
+            except Exception:
+                self.log(f"job {job.id}: prompt cost unavailable")
             offset = 0
             lock = -1
             if marker_finish:
