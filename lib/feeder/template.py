@@ -509,7 +509,7 @@ def _ticket_name(issue: IntakeIssue) -> str:
 
 def _start_commit_message(issue: IntakeIssue) -> str:
     subject = f"Start {_ticket_name(issue)}: {issue.title}"[:200]
-    return f"{subject}\n\n[skip ci]"
+    return f"{subject}\n\n\nskip-checks: true"
 
 
 def _pull_title(issue: IntakeIssue) -> str:
