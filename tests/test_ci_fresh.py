@@ -268,7 +268,7 @@ class StatusGh(FreshGh):
         self.statuses = statuses
 
     def __call__(self, argv, timeout):
-        if any(part.endswith("/status") for part in argv):
+        if any(part.endswith("/status?per_page=100") for part in argv):
             combined = {"total_count": len(self.statuses), "state": "success", "statuses": self.statuses}
             return GhResult(0, json.dumps(combined), "")
         return super().__call__(argv, timeout)

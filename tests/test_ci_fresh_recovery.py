@@ -57,7 +57,7 @@ def test_a_same_sha_rerun_after_a_base_workflow_change_updates_the_head_instead_
             rows = [check_run(11, "111", "00"), check_run(12, "111", "20")]
             rows = rows if "filter=all" in endpoint else rows[1:]
             result = {"total_count": len(rows), "check_runs": rows}
-        elif endpoint.endswith("/status"):
+        elif endpoint.endswith("/status?per_page=100"):
             result = {"total_count": 0, "statuses": []}
         elif "/commits?" in endpoint:
             result = [{"sha": sha(9), "commit": {"committer": {"date": "2026-11-22T10:10:00Z"}}}]
@@ -117,7 +117,7 @@ def test_a_post_change_dispatch_on_the_old_branch_does_not_refresh_the_base_work
         if "/check-runs?" in route:
             row = {**check_run(55, "222", "20"), "head_sha": old_head}
             result = {"total_count": 1, "check_runs": [row]}
-        elif route.endswith("/status"):
+        elif route.endswith("/status?per_page=100"):
             result = {"total_count": 0, "statuses": []}
         elif "/commits?" in route:
             result = [{"sha": base_head, "commit": {"committer": {"date": "2026-11-22T10:10:00Z"}}}]
@@ -260,7 +260,7 @@ def test_a_pull_request_run_on_the_old_base_cannot_clear_a_later_pushed_workflow
         endpoint = next(arg for arg in argv if arg.startswith("repos/"))
         if "/check-runs?" in endpoint:
             result = {"total_count": 1, "check_runs": [check_run(55, "222", "20")]}
-        elif endpoint.endswith("/status"):
+        elif endpoint.endswith("/status?per_page=100"):
             result = {"total_count": 0, "statuses": []}
         elif "/commits?" in endpoint:
             result = [{"sha": changed, "commit": {"committer": {"date": "2026-11-22T10:10:00Z"}}}]
@@ -326,7 +326,7 @@ def test_delayed_push_across_two_paths(tmp_path: Path) -> None:
         endpoint = next(arg for arg in argv if arg.startswith("repos/"))
         if "/check-runs?" in endpoint:
             result = {"total_count": 1, "check_runs": [check_run(55, "222", "27")]}
-        elif endpoint.endswith("/status"):
+        elif endpoint.endswith("/status?per_page=100"):
             result = {"total_count": 0, "statuses": []}
         elif "/commits?" in endpoint:
             path = endpoint.split("&path=")[1].split("&")[0]
