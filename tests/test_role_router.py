@@ -38,6 +38,7 @@ from lib.role_router import (
     ReviewShare,
     RoutingConfig,
     RoutingConfigError,
+    RoutingDeferred,
     RoutingError,
     Sample,
     ShareTable,
@@ -59,6 +60,7 @@ from lib.role_router import (
     role_matrix,
     routed_slot,
     routing_argv_for_detail,
+    routing_paired,
     sample_json,
     slot_pool,
     slot_source,
@@ -2454,3 +2456,144 @@ def test_central_routing_synchronizes_through_a_read_only_lock(
         SHIPPED_ROUTING + "  review: [{harness: claude}]\n", encoding="utf-8"
     )
     assert set(central_routing().roles) == {"build", "review"}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
+def test_an_unreadable_routing_file_fails_only_the_routing_call(tmp_path: Path) -> None:
+    for tree in ("lib", "bin"):
+        shutil.copytree(ROOT / tree, tmp_path / tree, ignore=shutil.ignore_patterns("__pycache__"))
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _commit_routing(tmp_path, SHIPPED_ROUTING)
+    routing = tmp_path / "config" / "routing.yml"
+    routing.chmod(0)
+    env = {**os.environ, "PYTHONPATH": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+    try:
+        status = subprocess.run(
+            [sys.executable, "-B", str(tmp_path / "bin" / "orch"), "status", "--help"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=120, env=env,
+        )
+        route = subprocess.run(
+            [sys.executable, "-B", "-c", "from lib import role_router; role_router.central_routing()"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=120, env=env,
+        )
+    finally:
+        routing.chmod(0o644)
+    assert status.returncode == 0, status.stderr
+    assert "usage" in status.stdout
+    assert route.returncode != 0
+    assert "PermissionError" in route.stderr
+
+
+def test_routing_pairs_once_the_checkout_lock_returns_on_the_loaded_commit(
+    loaded_at_shipped: tuple[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(role_router, "_PAIRED", False)
+    monkeypatch.setattr(role_router, "_snapshot", None)
+    _lock(tmp_path)
+    assert routing_paired()
+    assert set(central_routing().roles) == {"build"}
+
+
+def test_routing_stays_deferred_when_the_lock_returns_after_a_deploy(
+    loaded_at_shipped: tuple[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _, newer = loaded_at_shipped
+    monkeypatch.setattr(role_router, "_PAIRED", False)
+    monkeypatch.setattr(role_router, "_snapshot", None)
+    _lock(tmp_path)
+    _git(tmp_path, "merge", "-q", "--ff-only", newer)
+    with pytest.raises(RoutingDeferred):
+        central_routing()
+    assert not routing_paired()
+
+
+LOCK_RETURNS_AFTER_IMPORT = """
+import os, sys
+import lib.cli
+from lib import role_router
+print(role_router.routing_paired())
+os.chmod(sys.argv[1], 0o644)
+print(role_router.routing_paired(), sorted(role_router.central_routing().roles))
+"""
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
+def test_a_process_denied_the_lock_during_import_pairs_when_it_returns(tmp_path: Path) -> None:
+    shutil.copytree(ROOT / "lib", tmp_path / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _commit_routing(tmp_path, SHIPPED_ROUTING)
+    lock = _lock(tmp_path)
+    lock.chmod(0)
+    try:
+        run = subprocess.run(
+            [sys.executable, "-B", "-c", LOCK_RETURNS_AFTER_IMPORT, str(lock)], cwd=tmp_path,
+            capture_output=True, text=True, timeout=120,
+            env={**os.environ, "PYTHONPATH": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+    finally:
+        lock.chmod(0o644)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.split() == ["False", "True", "['build']"]
+
+
+UNKNOWN_SHA_ACROSS_A_DEPLOY = """
+import os, subprocess, sys
+import lib.cli
+from lib import role_router
+from lib.checkout_sha import deploy_lock
+lock, ref, newer = sys.argv[1:]
+print(role_router.STARTED_SHA, role_router.routing_paired())
+os.chmod(lock, 0o644)
+os.chmod(ref, 0o644)
+with deploy_lock(role_router.ROOT):
+    subprocess.run(["git", "merge", "-q", "--ff-only", newer], check=True)
+    os.chmod(ref, 0)
+try:
+    print(role_router.routing_paired())
+finally:
+    os.chmod(ref, 0o644)
+"""
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
+def test_a_retry_never_pairs_routing_when_the_loaded_commit_is_unknown(tmp_path: Path) -> None:
+    shutil.copytree(ROOT / "lib", tmp_path / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+    _git(tmp_path, "init", "-q", "-b", "main")
+    shipped = _commit_routing(tmp_path, SHIPPED_ROUTING)
+    newer = _commit_routing(tmp_path, SHIPPED_ROUTING + "  review: [{harness: claude}]\n")
+    _git(tmp_path, "reset", "-q", "--hard", shipped)
+    lock, ref = _lock(tmp_path), tmp_path / ".git" / "refs" / "heads" / "main"
+    lock.chmod(0)
+    ref.chmod(0)
+    try:
+        run = subprocess.run(
+            [sys.executable, "-B", "-c", UNKNOWN_SHA_ACROSS_A_DEPLOY, str(lock), str(ref), newer],
+            cwd=tmp_path, capture_output=True, text=True, timeout=120,
+            env={**os.environ, "PYTHONPATH": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+    finally:
+        lock.chmod(0o644)
+        ref.chmod(0o644)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.split() == ["None", "False", "False"]
+
+
+def test_routing_never_pairs_on_an_unknown_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(role_router, "STARTED_SHA", None)
+    monkeypatch.setattr(role_router, "_PAIRED", False)
+    monkeypatch.setattr(role_router, "_snapshot", None)
+    monkeypatch.setattr(role_router, "synchronized", lambda read, _root: (None, read()))
+    assert not routing_paired()
+    with pytest.raises(RoutingDeferred):
+        central_routing()
+
+
+def test_paired_routing_keeps_its_snapshot_when_the_commit_is_unknown(
+    loaded_at_shipped: tuple[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(role_router, "STARTED_SHA", None)
+    (tmp_path / "config" / "routing.yml").write_text(
+        SHIPPED_ROUTING + "  review: [{harness: claude}]\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(role_router, "synchronized", lambda read, _root: (None, read()))
+    assert set(central_routing().roles) == {"build"}
