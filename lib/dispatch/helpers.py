@@ -629,6 +629,21 @@ def _answering_outcome(outcome: str) -> bool:
     )
 
 
+# Verdict outcomes for a comment the dispatcher refused or ignored: a stale,
+# superseded or rejected verdict, a repeat, one posted after the handoff or
+# while another job blocked the ticket. Such an APPROVE authorizes nothing.
+IGNORED_VERDICT_OUTCOMES = frozenset(
+    {"after-handoff", "duplicate-verdict", "verdict-while-blocked"}
+)
+
+
+def _ignored_verdict(outcome: str | None) -> bool:
+    return outcome is not None and (
+        outcome in IGNORED_VERDICT_OUTCOMES
+        or outcome.startswith(("rejected-", "stale-", "superseded-"))
+    )
+
+
 def _acted_verdict(outcome: str | None) -> bool:
     return outcome is not None and (
         outcome in ACTED_VERDICT_OUTCOMES

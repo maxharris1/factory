@@ -23,6 +23,7 @@ from lib.dispatch.helpers import (
     _comment_link,
     _comment_order,
     _evidence_job_owns_handoff,
+    _ignored_verdict,
     _is_evidence_check_approve,
     _round_number,
     _scope,
@@ -236,6 +237,16 @@ def _carried_report(connection: sqlite3.Connection, job: sqlite3.Row) -> str | N
     qa = evidence.get("qa") if isinstance(evidence, dict) else None
     report_id = qa.get("report_id") if isinstance(qa, dict) else None
     return report_id if isinstance(report_id, str) else None
+
+
+def _handled_outcome(
+    connection: sqlite3.Connection, ticket: TrackedTicket, comment_id: str
+) -> str | None:
+    row = connection.execute(
+        "SELECT outcome FROM handled_comments WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+        (ticket.repo.lower(), ticket.ticket_id, comment_id),
+    ).fetchone()
+    return None if row is None else str(row["outcome"])
 
 
 def _approving_carried(
@@ -1428,7 +1439,7 @@ class QaCoordinator:
                 with self.connect() as connection:
                     if _evidence_job_owns_handoff(
                         connection, ticket.repo, ticket.ticket_id, comment.id
-                    ):
+                    ) or _ignored_verdict(_handled_outcome(connection, ticket, comment.id)):
                         continue
                 return comment
         return None

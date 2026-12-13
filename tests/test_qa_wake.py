@@ -84,6 +84,26 @@ def test_an_approve_after_the_fail_still_wakes_once(tmp_path: Path) -> None:
     assert [row[:3] for row in _wakes(run)] == [("grok", HEAD_A, "q1")]
 
 
+@pytest.mark.parametrize("approved", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+def test_a_stale_approve_after_the_fail_wakes_nobody(tmp_path: Path, approved: str) -> None:
+    run = Harness(tmp_path, qa_config(gate="block"))
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.post("q1", qa_report(HEAD_A, "FAIL", body=BLOCKING))
+    run.poll()
+    run.thread.base = replace(
+        run.thread.base, factory=replace(run.thread.base.factory, qa=qa_config(gate="report"))
+    )
+    run.finish("codex", "v1")
+    run.post("v1", verdict(approved, "APPROVE", "2/3"))
+    run.poll(12)
+
+    assert run.rows("SELECT outcome FROM handled_comments WHERE comment_id = 'v1'") == [
+        ("stale-approve",)
+    ]
+    assert _wakes(run) == []
+
+
 def test_a_drift_fail_wakes_skill_maintenance_and_not_qa_failed(tmp_path: Path) -> None:
     run = Harness(tmp_path, qa_config())
     _approved(run)

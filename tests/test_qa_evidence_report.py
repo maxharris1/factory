@@ -170,6 +170,43 @@ class TestAc1:
         assert run.rows("SELECT head FROM jobs WHERE id = ?", job_id) == [(HEAD_A,)]
         assert run.actions.handoffs == [HEAD_A]
 
+    @pytest.mark.parametrize("approved", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+    def test_stale_approve_after_gate_switch_queues_no_check(
+        self, tmp_path: Path, approved: str
+    ) -> None:
+        run = Harness(tmp_path, qa_config(gate="block"))
+        run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+        run.poll()
+        run.thread.base = replace(
+            run.thread.base,
+            factory=replace(run.thread.base.factory, qa=qa_config(gate="report")),
+        )
+        run.finish("codex", "v1")
+        run.post("v1", verdict(approved, "APPROVE", "2/3"))
+        run.poll()
+        assert _outcome(run, "v1") == "stale-approve"
+
+        _pass_and_queue_check(run, "q1")
+
+        assert _evidence_check_jobs(run) == []
+        assert run.actions.handoffs == []
+
+    @pytest.mark.parametrize("late", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+    def test_ignored_late_approve_leaves_check_on_accepted_approve(
+        self, tmp_path: Path, late: str
+    ) -> None:
+        run = _approved_report_run(tmp_path)
+        run.post("late", verdict(late, "APPROVE", "2/3"))
+
+        _pass_and_queue_check(run, "q1")
+
+        assert _outcome(run, "late") == "after-handoff"
+
+        [(job_id, _state, data)] = _evidence_check_jobs(run)
+        assert run.rows("SELECT source_comment_id FROM jobs WHERE id = ?", job_id) == [("v1",)]
+        assert data["round"] == "1/3"
+        assert run.actions.handoffs == [HEAD_A]
+
     @pytest.mark.parametrize("ship", ["handoff", "merge"])
     @pytest.mark.parametrize("check_verdict", ["queued", "REVISE", "BLOCKED"])
     def test_report_check_never_holds_ship(
@@ -865,14 +902,14 @@ class TestAc1:
         run.dispatcher.qa.enqueue(
             run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
         )
-        run.post("rebase-1", REBASE_COMMENT)
-        run.poll(2)
-        assert _outcome(run, "rebase-1") == "queued-rebase"
-
         run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
         run.finish("qa", "q1")
         run.poll(3)
         assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["queued"]
+
+        run.post("rebase-1", REBASE_COMMENT)
+        run.poll(2)
+        assert _outcome(run, "rebase-1") == "queued-rebase"
 
         fix = run.queue.claim("claude")
         assert fix is not None and json.loads(fix.request.detail)["kind"] == "rebase"
