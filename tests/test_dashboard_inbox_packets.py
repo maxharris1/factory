@@ -580,6 +580,24 @@ def _visual_qa_review(connection: sqlite3.Connection, *, ticket_id: str = WAITIN
     _lane(connection, run_id, 0, ["qa-1"], results={"qa-1": "verified"})
 
 
+QA_PARKED_HEAD = "a" * 40
+
+
+def _qa_parked(
+    connection: sqlite3.Connection,
+    *,
+    ticket_id: str = WAITING,
+    head: str = QA_PARKED_HEAD,
+    run_prefix: str = "parked",
+) -> None:
+    add_ticket(connection, REPO, ticket_id, state="waiting-max", paused_action="qa")
+    _ticket_state(connection, ticket_id, paused_head=head, paused_question_id="909")
+    _run(connection, f"{run_prefix}-1", ticket_id, repo=REPO, head=head, state="cancelled",
+         reason="job-failed", finished_at=NOW - 500)
+    _run(connection, f"{run_prefix}-2", ticket_id, repo=REPO, head=head, state="reported",
+         result="BLOCKED", finished_at=NOW - 400)
+
+
 SUBSTANCES = {
     "repeat-stop": (_repeat_stop, {
         "stop": "repeat",
@@ -624,6 +642,7 @@ SUBSTANCES = {
         ],
         "asked_on": "github",
     }),
+    "qa-parked": (_qa_parked, {"head": QA_PARKED_HEAD}),
     "stuck": (_stuck, {
         "stuck_reason": "job-timeout",
         "stuck_since": NOW - 700,
@@ -1037,7 +1056,7 @@ SHORT_FIELDS = {
 }
 FIELD_CAPS = {
     **{field: field for field in ("wait_key", "repo", "ticket_id", "source", "pr", "check", "job_id", "evidence",
-                                  "stuck_reason", "approver")},
+                                  "stuck_reason", "approver", "head")},
     "blocks": "block",
     "title": "part_title",
     "text": "question",
@@ -1086,6 +1105,8 @@ def _longest(connection: sqlite3.Connection, ticket_id: str, why: str, index: in
         )
         add_ticket(connection, REPO, ticket_id, state="waiting-max", paused_action="build")
         _ticket_state(connection, ticket_id, paused_question_id=comment_id, paused_question_text=questions)
+    elif why == "qa-parked":
+        _qa_parked(connection, ticket_id=ticket_id, head=LONG, run_prefix=f"parked-{index}")
     elif why == "stuck":
         add_ticket(connection, REPO, ticket_id, state="review", stuck=1, stuck_reason=LONG, paused_action="review")
         _ticket_state(connection, ticket_id, stuck_since=NOW - 700)

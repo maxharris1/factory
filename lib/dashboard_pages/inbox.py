@@ -33,6 +33,7 @@ KINDS = (
     Kind("A question for you", ("question",), "wait"),
     Kind("A criterion in dispute", ("unsat",), "wait"),
     Kind("Stopped, needs a call", ("stuck", "capped", "blocked"), "stop"),
+    Kind("QA failed on its environment", ("qa-parked",), "stop"),
     Kind("Waiting for your OK", ("awaiting-ok", "visual-qa-review"), "wait"),
     Kind("A plan to approve", ("plan-size",), "wait"),
 )
@@ -44,6 +45,7 @@ CHIPS: dict[Why, str] = {
     "stuck": "stuck",
     "capped": "capped",
     "blocked": "blocked",
+    "qa-parked": "QA parked",
     "awaiting-ok": "awaiting your OK",
     "visual-qa-review": "visual QA",
     "plan-size": "plan over size",
@@ -87,12 +89,18 @@ OPTIONS: dict[ActionName, Option] = {
     ),
     "retry": Option("Requeue", "Queues the failed step again."),
     "resume": Option("Resume", "Resumes the blocked review."),
+    "waive-qa": Option("Waive QA", "Waives QA for this head only. The review resumes and the approve ships without a QA run."),
     "close": Option("Close", "Ends the ticket. The factory does no more work on it."),
     "hand-off": Option("Hand off", "The ticket leaves the factory with its PR open."),
 }
 OPTION_FOR_WHY: dict[tuple[ActionName, Why], Option] = {
     ("another-round", "unsat"): Option(
         "Fix round", "The criterion stands. The builder gets a fix round and the reviewer checks again. The round counts."
+    ),
+    ("answer", "qa-parked"): Option(
+        "Resume QA",
+        "Posts your answer and runs QA again on this head.",
+        "Your words. They are posted on the PR, and QA runs again.",
     ),
 }
 

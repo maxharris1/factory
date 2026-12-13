@@ -435,7 +435,7 @@ class FakeGitHub(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), FakeGitHubHandler)
         self.grant: str | None = None
         self.expires_in = 900
-        self.heads = {(REPO, 34): HEAD, (REPO, 35): HEAD, (REPO, 58): HEAD}
+        self.heads = {(REPO, 34): HEAD, (REPO, 35): HEAD, (REPO, 58): HEAD, (REPO, 59): HEAD}
         self.posts: list[tuple[str, int, str, str]] = []
         self.comments: dict[tuple[str, str], dict] = {}
         self.calls: list[str] = []
@@ -1489,6 +1489,7 @@ import subprocess  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
+from lib.approver_commands import SlashQaWaive, parse_slash_qa_waive  # noqa: E402
 from lib.handoff import parse_comment  # noqa: E402
 from lib.hold import _approver_ok  # noqa: E402
 from lib.orchestrate import ClassifiedQuestion, questions_comment  # noqa: E402
@@ -1527,6 +1528,8 @@ ROWS = {
     "47": _row("47", "waiting-max", "repeat-stop", ["another-round", "close"], pr="57", comment_id="9007"),
     "50": _row("50", "awaiting-ok", "visual-qa-review", ["ok", "request-changes", "rerun-qa", "close", "hand-off"],
                pr="58", comment_id="9008"),
+    "51": _row("51", "waiting-max", "qa-parked", ["answer", "waive-qa", "close", "hand-off"],
+               pr="59", comment_id="9009"),
     "AUT-7": _row("AUT-7", "waiting-external", "waiting-external", ["close", "hand-off"],
                   repo=LINEAR_REPO, source="AUT-7"),
     "AUT-8": _row("AUT-8", "blocked", "blocked", ["resume", "close", "hand-off"], repo=LINEAR_REPO,
@@ -1996,6 +1999,34 @@ def test_act_ok_on_a_moved_head_is_409_and_posts_nothing(
     assert fake_github.posts == []
     (line,) = audit_lines(audit)
     assert (line["result"], line["head"], line["url"]) == ("head-changed", HEAD, None)
+
+
+def test_act_waive_qa_posts_slash_waive_for_the_head(
+    act_client: Client, fake_github, audit: Path
+) -> None:
+    status, answer = act(act_client, "51", "waive-qa", OMITTED, head=HEAD)
+    assert status == 201
+    ((posted_repo, posted_number, posted_body, author),) = fake_github.posts
+    assert (posted_repo, posted_number, author) == (REPO, 59, "maxharris1")
+    assert posted_body == f"/qa waive {HEAD}\n\n{_default('Waive QA.')}"
+    assert parse_slash_qa_waive(posted_body) == SlashQaWaive(head=HEAD, reason=_default("Waive QA.").strip())
+    (line,) = audit_lines(audit)
+    assert (line["action"], line["result"], line["head"], line["url"]) == ("waive-qa", "posted", HEAD, answer["url"])
+
+    fake_github.posts.clear()
+    status, _ = act(act_client, "51", "waive-qa", "first line\nsecond line", head=HEAD)
+    assert status == 201
+    assert fake_github.posts[0][2] == f"/qa waive {HEAD}\n\n{WINTER_WORDS}"
+
+
+def test_act_waive_qa_on_a_moved_head_is_409_and_posts_nothing(
+    act_client: Client, fake_github, audit: Path
+) -> None:
+    fake_github.heads[(REPO, 59)] = MOVED
+    assert act(act_client, "51", "waive-qa", OMITTED, head=HEAD) == (409, {"error": "head-changed", "head": MOVED})
+    assert fake_github.posts == []
+    (line,) = audit_lines(audit)
+    assert (line["action"], line["result"], line["head"], line["url"]) == ("waive-qa", "head-changed", HEAD, None)
 
 
 HINT = "OAuth app may need approval for this org / SSO"

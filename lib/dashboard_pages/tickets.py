@@ -77,6 +77,7 @@ _WHY_SHORT = {
     "plan-size": "plan size",
     "blocked": "blocked",
     "stuck": "stuck",
+    "qa-parked": "QA parked",
     "waiting-external": "someone else",
 }
 

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lib.approver_commands import SlashQaWaive, parse_slash_qa_waive
 from lib.dashboard import collect_snapshot
 from lib.device_pool import DevicePool
 from lib.dispatch import decisions as dispatch_decisions
@@ -87,6 +88,10 @@ PAUSED_BUILD = {"paused_action": "build"}
     ("waiting-max", False, {"parked_outcome": "waiting-max-unsat"}, {"paused_action": "review", "running": True},
      ["another-round", "close"]),
     ("waiting-max", False, {"question_id": "7"}, PAUSED_BUILD, ["answer", "close", "hand-off"]),
+    ("waiting-max", False, {"question_id": "7", "qa_parked": True}, {"paused_action": "qa"},
+     ["answer", "waive-qa", "close", "hand-off"]),
+    ("waiting-max", False, {"question_id": "7", "qa_parked": True}, {"paused_action": "qa", "running": True},
+     ["answer", "waive-qa", "close"]),
     ("waiting-max", False, {"question_id": "7"}, {"paused_action": "clarify"}, ["answer", "close"]),
     ("waiting-max", False, {"question_id": "7"}, {}, ["answer", "close"]),
     ("capped", False, {}, {}, ["another-round", "overrule", "split-stop", "close", "hand-off"]),
@@ -116,7 +121,7 @@ def test_the_server_knows_exactly_the_action_names() -> None:
 def test_the_server_binds_the_same_actions_to_a_head() -> None:
     assert {name for name, item in server.ACTIONS.items() if item.head_bound} == {
         name for name, item in ACTIONS.items() if item.head_bound
-    }
+    } == {"ok", "request-changes", "rerun-qa", "waive-qa"}
 
 
 def test_the_server_binds_the_same_actions_to_a_stop() -> None:
@@ -210,13 +215,27 @@ def test_each_default_body_parses_to_its_header(action: str, fields: dict) -> No
 
 
 def test_the_dispatcher_decodes_defaults_on_every_default_action_and_no_text_required_answer() -> None:
+    handoff_actions = {name: spec for name, spec in server.ACTIONS.items() if name != "waive-qa"}
     carries = {
         name: dispatch_decisions._carries_default(parse_comment(body(name, head=HEAD, plan_comment_id="9")))
-        for name in server.ACTIONS
+        for name in handoff_actions
     }
 
-    assert all(carries[name] for name, spec in server.ACTIONS.items() if spec.default is not None)
+    assert all(carries[name] for name, spec in handoff_actions.items() if spec.default is not None)
     assert not carries["answer"] and not carries["change-criterion"]
+
+
+def test_waive_qa_body_is_a_slash_waive_for_the_head() -> None:
+    default_body = body("waive-qa", None, head=HEAD)
+    assert parse_slash_qa_waive(default_body) == SlashQaWaive(
+        head=HEAD,
+        reason=server.default_block("Waive QA.", AT).strip(),
+    )
+    custom_body = body("waive-qa", "Verified on staging.", head=HEAD)
+    assert parse_slash_qa_waive(custom_body) == SlashQaWaive(
+        head=HEAD,
+        reason=server.words_block("Verified on staging.", AT).strip(),
+    )
 
 
 STOP_FOR_WHY = {
@@ -1300,3 +1319,97 @@ def test_dashboard_answer_words_give_back_each_question_and_choice() -> None:
         ("Which store?", {"sqlite", "postgres"}, "sqlite"),
         ("Ship behind a flag?", {"yes", "no"}, "yes\n\nKeep it small."),
     ]
+
+
+def test_wait_facts_parks_only_an_environment_failed_qa_pause(tmp_path: Path) -> None:
+    from tests.qa_support import HEAD_A, REPO as QA_REPO, TICKET as QA_TICKET
+    from tests.test_qa_gate_table import DRIFT_BODY, _approved_with
+    from tests.test_qa_waive import _harness, _park_qa, _seed_waiver
+
+    def read_wait(run):
+        with run.queue.connect() as connection:
+            facts = wait_facts(connection)
+            tw = ticket_wait(connection, QA_REPO, QA_TICKET)
+        return facts[(QA_REPO.lower(), QA_TICKET)], tw
+
+    parked = _park_qa(_harness(tmp_path / "parked"))
+    facts, tw = read_wait(parked)
+    assert facts["qa_parked"] is not None
+    assert tw is not None and tw.wait is not None and tw.wait.why == "qa-parked"
+    assert tw.actions == ["answer", "waive-qa", "close", "hand-off"]
+
+    drift = _approved_with(tmp_path / "drift", "drift", DRIFT_BODY)
+    assert drift.rows("SELECT workflow_state, paused_action FROM ticket_state") == [("waiting-max", "qa")]
+    drift_facts, drift_tw = read_wait(drift)
+    assert drift_facts["qa_parked"] is None
+    assert drift_tw is not None and drift_tw.wait is not None and drift_tw.wait.why == "question"
+    assert "waive-qa" not in drift_tw.actions
+
+    evidence = _park_qa(_harness(tmp_path / "evidence"))
+    with evidence.queue.connect() as connection:
+        connection.execute("UPDATE ticket_state SET paused_evidence_state = 'review'")
+        connection.commit()
+    ev_facts, ev_tw = read_wait(evidence)
+    assert ev_facts["qa_parked"] is None
+    assert ev_tw is not None and ev_tw.wait is not None and ev_tw.wait.why == "question"
+
+    waived = _park_qa(_harness(tmp_path / "waived"))
+    _seed_waiver(waived, HEAD_A)
+    waived_facts, waived_tw = read_wait(waived)
+    assert waived_facts["qa_parked"] is None
+    assert waived_tw is not None and waived_tw.wait is not None and waived_tw.wait.why == "question"
+
+    single_fail = _park_qa(_harness(tmp_path / "single-fail"))
+    with single_fail.queue.connect() as connection:
+        connection.execute("DELETE FROM qa_runs WHERE comment_id = 'q1'")
+        connection.commit()
+    single_facts, single_tw = read_wait(single_fail)
+    assert single_facts["qa_parked"] is None
+    assert single_tw is not None and single_tw.wait is not None and single_tw.wait.why == "question"
+
+    non_qa = _park_qa(_harness(tmp_path / "non-qa"))
+    with non_qa.queue.connect() as connection:
+        connection.execute("UPDATE ticket_state SET paused_action = 'build'")
+        connection.commit()
+    non_qa_facts, non_qa_tw = read_wait(non_qa)
+    assert non_qa_facts["qa_parked"] is None
+    assert non_qa_tw is not None and non_qa_tw.wait is not None and non_qa_tw.wait.why == "question"
+
+    running_qa = _park_qa(_harness(tmp_path / "running-qa"))
+    with running_qa.queue.connect() as connection:
+        connection.execute("UPDATE qa_runs SET state = 'running', result = NULL WHERE comment_id = 'q2'")
+        connection.commit()
+    running_facts, running_tw = read_wait(running_qa)
+    assert running_facts["qa_parked"] is None
+    assert running_tw is not None and running_tw.wait is not None and running_tw.wait.why == "question"
+
+    legacy = _park_qa(_harness(tmp_path / "legacy"))
+    with legacy.queue.connect() as connection:
+        connection.execute("DROP TABLE qa_runs")
+        connection.execute("DROP TABLE qa_waivers")
+        connection.commit()
+    legacy_facts, legacy_tw = read_wait(legacy)
+    assert legacy_facts["qa_parked"] is None
+    assert legacy_tw is not None and legacy_tw.wait is not None and legacy_tw.wait.why == "question"
+
+
+def test_max_waiving_qa_from_the_dashboard_resumes_review(tmp_path: Path) -> None:
+    from tests.qa_support import HEAD_A, HEAD_B
+    from tests.test_qa_gate_table import _outcome
+    from tests.test_qa_waive import _harness, _park_qa
+
+    run = _park_qa(_harness(tmp_path / "ok"))
+    run.post("w1", body("waive-qa", None, head=HEAD_A))
+    run.poll()
+    assert _outcome(run, "w1") == ("qa-waived",)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("review",)]
+    assert run.rows("SELECT head, author, reason FROM qa_waivers") == [
+        (HEAD_A, "maxharris1", server.default_block("Waive QA.", AT).strip()),
+    ]
+
+    stale = _park_qa(_harness(tmp_path / "stale"))
+    stale.post("w1", body("waive-qa", None, head=HEAD_B))
+    stale.poll()
+    assert _outcome(stale, "w1") == ("rejected-qa-waive-other-head",)
+    assert stale.rows("SELECT workflow_state FROM ticket_state") == [("waiting-max",)]
+    assert stale.rows("SELECT * FROM qa_waivers") == []
