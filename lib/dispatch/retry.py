@@ -17,6 +17,7 @@ from lib.dispatch.constants import (
     FIX_REPLAY_STATES,
     HARNESS_WORK,
     SETTLE_CLEARS,
+    TERMINAL_STATES,
     UPDATE_FAILURES_TO_STOP,
 )
 from lib.dispatch.helpers import (
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
 RetryStep = Literal["replay", "ci-fix", "plan", "build", "update"]
 
 _LAST_ATTEMPT = 2
+HELD_HANDOFF = "retried-held-handoff"
 _LAST_PLAN_GAP_COUNT = 1
 _STEP_BY_REASON: Mapping[str, RetryStep] = {
     "ci-red-3": "ci-fix",
@@ -352,6 +354,17 @@ def _answers_retry(ticket: TrackedTicket, target: Job | None, held: list[str]) -
     return _matching_head(head, ticket.current_head) is not None
 
 
+def _newest_retry(connection: sqlite3.Connection, ticket: TrackedTicket) -> sqlite3.Row | None:
+    return connection.execute(
+        """
+        SELECT comment_id, stuck_reason, outcome, recorded_at FROM ticket_retries
+        WHERE repo = ? AND ticket_id = ?
+        ORDER BY recorded_at DESC, rowid DESC LIMIT 1
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchone()
+
+
 def _release(connection: sqlite3.Connection, ticket: TrackedTicket, held: list[str]) -> None:
     for comment_id in held:
         for table in ("handled_comments", "handled_times"):
@@ -623,11 +636,94 @@ class RetryCoordinator:
             else _newest_harness_job(connection, key)
         )
         held = _held_by_stuck(connection, ticket, row["stuck_since"])
-        step = (
-            None
-            if _answers_retry(ticket, target, held)
-            else _retry_step(reason, row["workflow_state"], None if target is None else target.state)
+        if _answers_retry(ticket, target, held):
+            return self._run_step(
+                connection, ticket, comment, row, reason, None, target, held,
+                idle=HELD_HANDOFF,
+            )
+        step = _retry_step(reason, row["workflow_state"], None if target is None else target.state)
+        return self._run_step(connection, ticket, comment, row, reason, step, target, held)
+
+    def resume_after_held_handoff(self, ticket: TrackedTicket) -> None:
+        """Queue the job a retry skipped when the handoff it waited on was refused."""
+        with self.connect() as connection:
+            retry = _newest_retry(connection, ticket)
+            if retry is None or retry["outcome"] != HELD_HANDOFF:
+                return
+            connection.execute("BEGIN IMMEDIATE")
+            state = self._resume_after_held_handoff(connection, ticket)
+            connection.commit()
+        if state is not None:
+            self.port._write_state_label(ticket, state)
+
+    def _resume_after_held_handoff(
+        self, connection: sqlite3.Connection, ticket: TrackedTicket
+    ) -> str | None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        retry = _newest_retry(connection, ticket)
+        if retry is None or retry["outcome"] != HELD_HANDOFF:
+            return None
+        row = connection.execute(
+            """
+            SELECT stuck, stuck_reason, stuck_source_comment_id, stuck_since,
+                   workflow_state, review_round, plan_gap_count,
+                   plan_check_comment_id, generation, update_failures, approved_head
+            FROM ticket_state
+            WHERE repo = ? AND ticket_id = ?
+            """,
+            key,
+        ).fetchone()
+        if (
+            row is None
+            or row["stuck"]
+            or row["workflow_state"] in TERMINAL_STATES
+            or _harness_job_active(connection, key)
+        ):
+            return None
+        target = _newest_harness_job(connection, key)
+        if (
+            target is None
+            or target.state != "done"
+            or target.handoff_comment_id is None
+            or target.created_at >= retry["recorded_at"]
+        ):
+            return None
+        refused = connection.execute(
+            """
+            SELECT 1 FROM handled_comments
+            WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+              AND NOT EXISTS (
+                SELECT 1 FROM ticket_transitions
+                WHERE repo = ? AND ticket_id = ? AND at >= ?
+              )
+            """,
+            (*key, target.handoff_comment_id, *key, retry["recorded_at"]),
+        ).fetchone()
+        comment = next((c for c in ticket.comments if c.id == retry["comment_id"]), None)
+        if refused is None or comment is None:
+            return None
+        connection.execute(
+            "DELETE FROM ticket_retries WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+            (*key, comment.id),
         )
+        reason = retry["stuck_reason"]
+        step = _retry_step(reason, row["workflow_state"], target.state)
+        return self._run_step(connection, ticket, comment, row, reason, step, target, [])[1]
+
+    def _run_step(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment: Comment,
+        row: sqlite3.Row,
+        reason: str | None,
+        step: RetryStep | None,
+        target: Job | None,
+        held: list[str],
+        *,
+        idle: str = "retried-no-job",
+    ) -> tuple[str, str | None]:
+        key = (ticket.repo.lower(), ticket.ticket_id)
         if step == "replay" and target is not None:
             cap = self.port._effective_cap(ticket, connection)
             refusal = _replay_refusal(ticket, row, target, cap=cap)
@@ -683,7 +779,7 @@ class RetryCoordinator:
         )
         if request is None:
             return record_retry(
-                connection, ticket, comment, reason, None, "retried-no-job", at=self.queue.now()
+                connection, ticket, comment, reason, None, idle, at=self.queue.now()
             ), state
         job, _ = self.port._enqueue_step(
             connection,

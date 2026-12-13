@@ -117,6 +117,10 @@ class CommentsMixin:
         self.ship.settle_external_ships(ticket)
         self.followups.park(ticket)
         try:
+            self.retry.resume_after_held_handoff(self._polled.get(key, ticket))
+        except Exception as exc:
+            self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)
+        try:
             self.plan.finish_auto_split(ticket)
         except Exception as exc:
             self.record_poll_exception(ticket.repo, ticket.ticket_id, exc)

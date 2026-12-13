@@ -2278,6 +2278,15 @@ def _stopped_poll(b: Board) -> None:
     b.poll()
 
 
+def _retry_outcome(b: Board, comment_id: str) -> str:
+    with b.queue.connect() as connection:
+        return str(
+            connection.execute(
+                "SELECT outcome FROM ticket_retries WHERE comment_id = ?", (comment_id,)
+            ).fetchone()["outcome"]
+        )
+
+
 def _retry_clears(b: Board, p: PR, outcome: str) -> None:
     b.post(p, "retry-1", REASON, "grok-login")
     _stopped_poll(b)
@@ -2298,7 +2307,7 @@ def test_a_ready_consumed_while_stuck_queues_its_review_after_the_retry(tmp_path
     assert b.outcome(ready) == "ticket-stuck"
     assert b.jobs("review") == []
 
-    _retry_clears(b, p, "retried-no-job")
+    _retry_clears(b, p, "retried-held-handoff")
     assert b.outcome(ready) is None
     b.poll()
 
@@ -2370,7 +2379,7 @@ def test_an_approve_consumed_while_stuck_ships_after_the_retry(tmp_path: Path) -
     _stopped_poll(b)
     assert b.outcome(approve) == "ticket-stuck"
 
-    _retry_clears(b, p, "retried-no-job")
+    _retry_clears(b, p, "retried-held-handoff")
     assert b.outcome(approve) is None
     b.poll()
 
@@ -2480,3 +2489,59 @@ def test_a_go_held_across_two_stuck_episodes_runs_after_the_second_retry(tmp_pat
     assert b.state("42")["stuck"] == 0
     assert b.outcome("9988776655") == "queued-build"
     assert b.claim("claude").request.action == "build"
+
+
+def test_a_held_ready_the_head_outruns_after_the_retry_still_gets_its_build(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    _stuck_by_grok(b, p)
+    ready = b.ready(p, p.head)
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready)
+    _stopped_poll(b)
+    b.post(p, "r1", REASON, "grok-login")
+    _stopped_poll(b)
+    assert b.outcome("r1") == "retried-held-handoff"
+    p.push(sha(2), ci="failure")
+    for _ in range(3):
+        b.poll()
+    b.post(p, "r2", REASON, "grok-login")
+    for _ in range(4):
+        _stopped_poll(b)
+
+    assert b.outcome(ready) == "stale-ready-head"
+    assert _retry_outcome(b, "r1") == "queued-retry-build"
+    resumed = b.claim("claude")
+    assert (resumed.request.action, resumed.request.source_comment_id) == ("build", "r1")
+    assert b.queue.claim("claude") is None
+
+
+def test_a_held_approve_the_head_outruns_after_the_retry_still_gets_its_job(
+    tmp_path: Path,
+) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    b.finish("claude")
+    b.ready(p, p.head)
+    b.poll()
+    review = b.claim("codex")
+    _stuck_by_grok(b, p)
+    approve = b.approve(p)
+    b.queue.finish(review.id, owner="codex", handoff_comment_id=approve)
+    _stopped_poll(b)
+    b.post(p, "r1", REASON, "grok-login")
+    _stopped_poll(b)
+    assert b.outcome("r1") == "retried-held-handoff"
+    p.push(sha(2), ci="failure")
+    for _ in range(3):
+        b.poll()
+
+    assert b.outcome(approve) == "approve-ci-red"
+    assert _retry_outcome(b, "r1") == "queued-retry-review"
+    assert b.queue.claim("codex") is not None
