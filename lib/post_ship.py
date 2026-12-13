@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import sqlite3
 from typing import NamedTuple
@@ -56,12 +57,13 @@ def outcomes(
     ship_times: dict[Key, float],
     *,
     heads: dict[Key, str] | None = None,
+    until: float = math.inf,
 ) -> list[Outcome]:
     items = _feeder_items(connection, schema)
     tickets = {(item.repo, item.ticket_id): item for item in items if item.ticket_id}
-    follow_ups = [item for item in items if _kind(item) is not None]
+    follow_ups = [item for item in items if _kind(item) is not None and item.at <= until]
     overlap = _overlap_hits(follow_ups, tickets, ship_times)
-    main_fixes = _main_fixes(connection, schema)
+    main_fixes = [fix for fix in _main_fixes(connection, schema) if fix.at <= until]
     if heads is None:
         heads = merged_heads(connection, schema)
     recorded = _recorded(connection, schema)

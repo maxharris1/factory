@@ -9,7 +9,7 @@ import pytest
 from lib import cli, epoch
 from lib.feeder import store as feeder
 from lib.redact import redact
-from tests.test_dashboard import make_db
+from tests.test_dashboard import add_job, make_db
 from tests.test_post_ship import DAY, HEAD, REPO, _item, _main_fix, _merged, _ship
 
 
@@ -234,7 +234,7 @@ def test_unreadable_file_exits_1(capsys, tmp_path):
 
 def test_unknown_subcommand_is_a_usage_error(capsys):
     assert cli.main(["eval-corpus", "unknown"]) == 2
-    assert "expected subcommand: score or export" in capsys.readouterr().err
+    assert "expected subcommand: score, export or cohort" in capsys.readouterr().err
 
 
 @pytest.fixture
@@ -418,3 +418,92 @@ def test_export_with_repo_lists_real_paths_git_would_quote(snapshot, tmp_path):
     assert rows["14"]["files"] == sorted(map(redact, names))
     assert rows["14"]["files"][:4] == ["[redacted-email]", "[redacted-email]", "a\nb.txt", "ab.txt"]
     assert rows["14"]["summary"] == "Ajouter café"
+
+
+COHORT_FIXTURE = Path(__file__).parent / "fixtures" / "eval_cohort" / "split_and_revert.json"
+SHIP = epoch.read("2026-01-01T00:00:00Z")
+CUTOFF = "2026-01-09T00:00:00Z"
+
+
+@pytest.fixture
+def cohort_snapshot(tmp_path):
+    path = tmp_path / "cohort.db"
+    make_db(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        feeder.ensure_tables(db)
+        for ticket, at in (("20", SHIP), ("31", SHIP), ("32", SHIP + 1), ("33", SHIP + 5 * DAY), ("34", SHIP + 3 * DAY)):
+            _ship(db, ticket, at)
+            _item(db, ticket, f"#{ticket}: change for dev@example.org", at - 2 * DAY, ticket=ticket)
+        _ship(db, "30", SHIP)
+        _item(db, "30", "Split parent", SHIP - 3 * DAY, ticket="30")
+        db.execute("UPDATE feeder_items SET state = 'split-parent' WHERE issue = '30'")
+        db.execute("UPDATE feeder_items SET bug = 1, risk = 'medium' WHERE issue = '32'")
+        _merged(db, "20", HEAD)
+        _item(db, "90", 'Revert "#20: change"', SHIP + DAY)
+        _item(db, "91", 'Revert "#34: change"', SHIP + 9 * DAY)
+        add_job(db, "j1", repo=REPO, ticket_id="20", state="done", created_at=SHIP - DAY)
+        add_job(db, "j2", action="fix", repo=REPO, ticket_id="20", state="done", created_at=SHIP + DAY)
+        db.executemany(
+            "INSERT INTO job_exposure (job_id, model, cli_version, brief_sha256, skill_paths, host, "
+            "factory_revision, recorded_at, skills_lock_sha, brief_template_hash) "
+            "VALUES (?, 'm', '1.0', 'b', '[]', 'h', ?, ?, ?, ?)",
+            [
+                ("j1", "1f05a0da589bd2fe1de0247a6b6f2e7caa01f91f", SHIP - DAY, "a" * 40, "b" * 64),
+                ("j2", "c" * 40, SHIP + DAY, "d" * 40, "ghp_" + "x" * 36),
+            ],
+        )
+        db.executemany(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, job_id, scope, runner, arm, state, result, "
+            "started_at, finished_at) VALUES (?, ?, '20', ?, 1, 'j1', 'full', 'r', 'primary', ?, ?, ?, ?)",
+            [
+                ("q1", REPO, "1" * 40, "reported", "PARTIAL", SHIP - 7200, SHIP - 3600),
+                ("q2", REPO, "2" * 40, "running", None, SHIP - 3000, None),
+                ("q3", REPO, HEAD, "reported", "PASS", SHIP + 60, SHIP + 3600),
+            ],
+        )
+    return path
+
+
+def _cohort(db, out, *args):
+    return cli.main(["eval-corpus", "cohort", "--db", str(db), "--out", str(out), *args])
+
+
+def test_cohort_freezes_the_redacted_split_and_revert_fixture(cohort_snapshot, tmp_path):
+    first, second = tmp_path / "a.json", tmp_path / "b.json"
+    before = cohort_snapshot.read_bytes()
+    args = ("--since", "2026-01-01T00:00:00Z", "--until", "2026-01-08T00:00:00Z", "--cutoff", CUTOFF)
+    assert _cohort(cohort_snapshot, first, *args) == _cohort(cohort_snapshot, second, *args) == 0
+    assert cohort_snapshot.read_bytes() == before
+    assert first.read_bytes() == second.read_bytes() == COHORT_FIXTURE.read_bytes()
+    text = first.read_text()
+    assert "example.org" not in text and "ghp_" not in text
+
+
+def test_cohort_ignores_evidence_after_the_cutoff(cohort_snapshot, tmp_path):
+    out = tmp_path / "cohort.json"
+    labels = {}
+    for cutoff in (CUTOFF, "2026-01-12T00:00:00Z"):
+        assert _cohort(cohort_snapshot, out, "--cutoff", cutoff) == 0
+        labels[cutoff] = {row["ticket_id"]: (row["label"], row["source"]) for row in json.loads(out.read_text())["records"]}
+    assert labels[CUTOFF]["34"] == ("unknown", "immature")
+    assert labels["2026-01-12T00:00:00Z"]["34"] == ("positive", "revert")
+    assert labels[CUTOFF]["33"] == ("unknown", "immature")
+
+
+def test_cohort_without_outcome_tables_labels_every_ship_missing(tmp_path):
+    db, out = tmp_path / "minimal.db", tmp_path / "cohort.json"
+    with closing(sqlite3.connect(db)) as connection:
+        connection.executescript("""
+            CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo, ticket_id, to_state, at);
+            INSERT INTO ticket_transitions VALUES (1, 'a/b', '1', 'merged', 1), (2, 'a/b', '2', 'building', 900000);
+        """)
+    assert _cohort(db, out) == 0
+    [record] = json.loads(out.read_text())["records"]
+    assert (record["id"], record["label"], record["source"], record["risk"]) == ("a/b#1", "unknown", "missing", "unknown")
+
+
+def test_cohort_rejects_a_cutoff_before_until(cohort_snapshot, tmp_path, capsys):
+    out = tmp_path / "cohort.json"
+    assert _cohort(cohort_snapshot, out, "--until", CUTOFF, "--cutoff", "2026-01-02T00:00:00Z") == 1
+    assert "--cutoff must not be before --until" in capsys.readouterr().err
+    assert not out.exists()

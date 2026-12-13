@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
 import subprocess
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -297,6 +299,161 @@ def export(db: Path, out: Path, since: str | None, until: str | None, repo: Path
         for record in records:
             handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
 
+
+
+BASELINE_REVISION = "1f05a0da589bd2fe1de0247a6b6f2e7caa01f91f"
+ADJUDICATION = "post-ship follow-ups, main fixes, shipped_outcomes and overruled review findings"
+INCLUSION = (
+    "first merged or done transition inside the window and at or before the cutoff",
+    "split parents and abandoned feeder items are administrative closures, not delivery",
+    "outcome evidence and QA results after the cutoff are ignored; inputs are taken at or before the ship",
+    "an outcome not settled by the cutoff is unknown (immature); a snapshot with no outcome tables is unknown (missing)",
+)
+_ADMINISTRATIVE = frozenset({"split-parent", "abandoned"})
+_EXPOSURE = ("factory_revision", "skills_lock_sha", "brief_template_hash")
+_DIGEST = re.compile(r"[0-9a-f]{7,64}")
+
+
+class _Ticket(NamedTuple):
+    state: str
+    work_type: str
+    risk: str
+
+
+def _iso(at: float) -> str:
+    return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _tickets(connection: sqlite3.Connection, schema: post_ship.Schema) -> dict[post_ship.Key, _Ticket]:
+    if not {"repo", "ticket_id", "state", "bug", "risk"} <= schema.get("feeder_items", set()):
+        return {}
+    return {
+        (repo, str(ticket)): _Ticket(state, "bug-fix" if bug else "feature", risk or post_ship.UNKNOWN)
+        for repo, ticket, state, bug, risk in connection.execute(
+            "SELECT lower(repo), ticket_id, state, bug, risk FROM feeder_items "
+            "WHERE ticket_id IS NOT NULL ORDER BY issue DESC"
+        )
+    }
+
+
+def _exposures(
+    connection: sqlite3.Connection, schema: post_ship.Schema, ships: dict[post_ship.Key, float]
+) -> dict[post_ship.Key, dict[str, str]]:
+    if not {"id", "repo", "ticket_id"} <= schema.get("jobs", set()) or not {
+        "job_id", "recorded_at", *_EXPOSURE
+    } <= eval_report._columns(connection, "job_exposure"):
+        return {}
+    found: dict[post_ship.Key, dict[str, str]] = {}
+    for repo, ticket, at, *values in connection.execute(
+        f"SELECT lower(j.repo), j.ticket_id, e.recorded_at, {', '.join(f'e.{name}' for name in _EXPOSURE)} "
+        "FROM job_exposure AS e JOIN jobs AS j ON j.id = e.job_id ORDER BY e.recorded_at, e.job_id"
+    ):
+        key = (repo, str(ticket))
+        if key in ships and key not in found and at <= ships[key]:
+            found[key] = {
+                name: value if isinstance(value, str) and _DIGEST.fullmatch(value) else post_ship.UNKNOWN
+                for name, value in zip(_EXPOSURE, values)
+            }
+    return found
+
+
+def _qa_results(
+    connection: sqlite3.Connection, ships: dict[post_ship.Key, float]
+) -> dict[post_ship.Key, list[str]]:
+    if not {"repo", "ticket_id", "state", "result", "finished_at"} <= eval_report._columns(connection, "qa_runs"):
+        return {}
+    results: dict[post_ship.Key, list[str]] = {}
+    for repo, ticket, result, at in connection.execute(
+        "SELECT lower(repo), ticket_id, result, finished_at FROM qa_runs "
+        "WHERE state = 'reported' AND finished_at IS NOT NULL ORDER BY finished_at, rowid"
+    ):
+        key = (repo, str(ticket))
+        if key in ships and at <= ships[key] and result in eval_report.QA_RESULTS:
+            results.setdefault(key, []).append(result)
+    return results
+
+
+def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff: str | None = None) -> dict:
+    window = eval_report.metric_window(since, until)
+    with closing(eval_report.open_snapshot(db)) as connection:
+        epoch.register(connection)
+        schema = report_measures.snapshot_schema(connection)
+        moves = report_measures.ticket_moves(connection, schema)
+        if (bound := eval_report._bound(cutoff, "--cutoff")) is not None:
+            end = bound.timestamp()
+            if window.until is not None and end < window.until:
+                raise EvalCorpusError("--cutoff must not be before --until")
+        elif window.until is not None:
+            end = window.until
+        else:
+            end = max((rows[-1][1] for rows in moves.values()), default=-math.inf)
+        all_ships = report_measures.ship_times(moves)
+        tickets = _tickets(connection, schema)
+        ships = {
+            key: at
+            for key, at in all_ships.items()
+            if window.contains(at)
+            and at <= end
+            and (key not in tickets or tickets[key].state not in _ADMINISTRATIVE)
+        }
+        heads = post_ship.merged_heads(connection, schema)
+        outcomes = {
+            outcome.key: outcome
+            for outcome in post_ship.outcomes(connection, schema, all_ships, heads=heads, until=end)
+        }
+        overruled = _overruled(connection, schema)
+        exposures = _exposures(connection, schema, ships)
+        qa = _qa_results(connection, ships)
+    evidence = bool(schema.keys() & {"feeder_items", "feeder_main_fix", "shipped_outcomes", "review_events"})
+    unknown_exposure = dict.fromkeys(_EXPOSURE, post_ship.UNKNOWN)
+    records = []
+    for key in sorted(ships):
+        repo, ticket = key
+        try:
+            types.repo_slug(repo)
+            types.ticket_id(ticket)
+        except ValueError:
+            raise EvalCorpusError("invalid repository or ticket id in snapshot") from None
+        source = _source(outcomes[key], key in overruled, end) if evidence else "missing"
+        source = source or "immature"
+        merged = heads.get(key, "")
+        found = tickets.get(key)
+        records.append(
+            {
+                "id": f"{repo}#{ticket}",
+                "project": repo,
+                "ticket_id": ticket,
+                "work_type": found.work_type if found else post_ship.UNKNOWN,
+                "risk": found.risk if found else post_ship.UNKNOWN,
+                "revision": merged.lower() if HEAD_SHA.fullmatch(merged.lower()) else None,
+                **exposures.get(key, unknown_exposure),
+                "shipped_at": _iso(ships[key]),
+                "qa": qa.get(key, []),
+                "label": (
+                    post_ship.UNKNOWN
+                    if source in ("immature", "missing")
+                    else "positive" if source in POSITIVE_SOURCES else "negative"
+                ),
+                "source": source,
+            }
+        )
+    return {
+        "baseline_revision": BASELINE_REVISION,
+        "since": None if window.since is None else _iso(window.since),
+        "until": None if window.until is None else _iso(window.until),
+        "cutoff": _iso(end) if math.isfinite(end) else None,
+        "maturity_seconds": post_ship.OBSERVED_SECONDS,
+        "adjudication": ADJUDICATION,
+        "inclusion": list(INCLUSION),
+        "records": records,
+    }
+
+
+def export_cohort(db: Path, out: Path, since: str | None, until: str | None, cutoff: str | None) -> None:
+    frozen = cohort(db, since, until, cutoff)
+    if out.exists() and out.samefile(db):
+        raise EvalCorpusError("--out must differ from --db")
+    out.write_text(json.dumps(frozen, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 @dataclass(frozen=True)
 class Score:
