@@ -11,7 +11,7 @@ import pytest
 
 from lib.dashboard import collect_snapshot, render_pages, render_static_assets, write_snapshot_pages
 from lib.dashboard_page import PAGES, render_page, SCRIPT as APP_SCRIPT
-from lib.dashboard_pages import ci, common, floor, inbox, machine, mc_shell, session_drawer, slots, story
+from lib.dashboard_pages import ci, common, floor, inbox, machine, mc_shell, slots, story
 from tests.test_dashboard import NOW, make_db
 from tests.dashboard_test_support import POLL_HARNESS, _run_page, _snapshot, needs_node, run_harness
 from tests.test_dashboard_activity import activity_snapshot
@@ -590,7 +590,7 @@ LIVE_SCRIPTS = {
     "common.SCRIPT_TAIL": common.SCRIPT_TAIL,
     "mc_shell.SCRIPT": mc_shell.SCRIPT, "slots.SCRIPT": slots.SCRIPT, "ci.SCRIPT": ci.SCRIPT,
     "story.SCRIPT_CORE": story.SCRIPT_CORE, "story.SCRIPT": story.SCRIPT, "inbox.SCRIPT": inbox.SCRIPT,
-    "machine.SCRIPT": machine.SCRIPT, "session_drawer.SCRIPT": session_drawer.SCRIPT, "floor.SCRIPT": floor.SCRIPT,
+    "machine.SCRIPT": machine.SCRIPT, "floor.SCRIPT": floor.SCRIPT,
 }
 
 
