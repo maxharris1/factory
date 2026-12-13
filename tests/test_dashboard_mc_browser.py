@@ -632,7 +632,7 @@ def test_ticket_page_drops_drawer_buttons_and_tickets_board_links_qa_lanes(floor
     chrome.wait_for("document.querySelector('#tk-view .rv')?.checkVisibility()", "visible run view")
     buttons = chrome.run("[...document.querySelectorAll('button')].map(b => b.textContent.trim())")
     assert "Open live transcript" not in buttons and "Replay" not in buttons, buttons
-    assert not chrome.run("!!document.querySelector('[data-sec=\"liverun\"], .rv-bar, .st-replay, #session-drawer')")
+    assert not chrome.run("!!document.querySelector('[data-sec=\"liverun\"], .rv-bar, .st-replay')")
     assert "Live run" not in chrome.run("document.body.innerText")
 
     chrome.send("Page.navigate", chrome.session, url=url + "session-drawer/")

@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 from lib.dashboard_pages import (  # noqa: F401
-    ci, common, floor, inbox, machine, mc_shell, qa_evidence, session_drawer, slots, story, tickets,
+    ci, common, floor, inbox, machine, mc_shell, qa_evidence, slots, story, tickets,
 )
 from lib.dashboard_pages.common import (  # noqa: F401
     _BOTS, _JOB_STATE, _PX_BAD, _PX_HEX, _PX_LINK, LIST_MAX, PX_ACTIONS, PX_BOT_TINTS, PX_BROKEN, PX_EFFECTS,
@@ -39,12 +39,12 @@ FONTS = (
 
 CSS = "".join((
     common.CSS_BASE, common.CSS_PANEL, slots.CSS, common.CSS_PARTS, common.CSS_MISC, ci.CSS,
-    inbox.CSS, mc_shell.CSS, machine.CSS, story.CSS, floor.CSS, session_drawer.CSS,
+    inbox.CSS, mc_shell.CSS, machine.CSS, story.CSS, floor.CSS,
     common.CSS_TAIL,
 ))
 SCRIPT = "".join((
     common.SCRIPT_HEAD, common.SCRIPT_GITHUB, mc_shell.SCRIPT, slots.SCRIPT, ci.SCRIPT,
-    story.SCRIPT_CORE, inbox.SCRIPT, machine.SCRIPT, story.SCRIPT, session_drawer.SCRIPT, floor.SCRIPT,
+    story.SCRIPT_CORE, inbox.SCRIPT, machine.SCRIPT, story.SCRIPT, floor.SCRIPT,
     common.SCRIPT_TAIL,
 ))
 
