@@ -133,6 +133,9 @@ export const step = (action, from, to) => {
   if (action === "UpdateAsk") return "the update job asks a question";
   if (action === "UpdateFailed") return "update fails once, back to the queue state";
   if (action === "UpdateStuck") return "two failed updates (update-failed-2)";
+  if (action === "UpdateRetry") return "retry on update-failed-2, one failure counted";
+  if (action === "RebaseReturn" && to.state === "capped") return "rebase done, back to capped";
+  if (action === "RebaseReturn") return "rebase changed nothing or retarget carried, approval restored";
   if (action === "RebaseQueued") return "trusted kind=rebase, rebase-only fix";
   if (action === "RebaseReady") return "ready, CI green";
   if (action === "StackRetarget") return "parent merged, retarget rebase, one scoped review";

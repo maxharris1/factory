@@ -132,9 +132,9 @@ breaks() {{
 }}
 case $cfg in
   Orchestrator.cfg)
-    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, QaRunsInReview, VisualHoldNeedsOk, RebaseDecided, UpdateDecided, RebaseSpendsNoRound, UpdateSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT1KindGo, T1PDecided, Phase1T9Off, RepeatDecided, HandoffCountsApprovedRound, ReopenHoldOnlyAtWork, ShipNeedsCoveredQa, QaResultFromRun, QaRunsInReview, VisualHoldNeedsOk, RebaseDecided, RebaseReturns, UpdateDecided, RebaseSpendsNoRound, UpdateSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
   OrchestratorAll.cfg)
-    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, UpdateDecided, RebaseSpendsNoRound, UpdateSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, QaRunsInReview, VisualHoldNeedsOk, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
+    printf '## Rules that hold\\nT9Decided, RepeatDecided, RebaseDecided, RebaseReturns, UpdateDecided, RebaseSpendsNoRound, UpdateSpendsNoRound, RebaseKeepsExtra, RebaseReviewsAtR, RepeatCountsStoppedRound, QaRunsInReview, VisualHoldNeedsOk, ConvergenceDecided, StalledStops, ContinueNeverCaps, CiAtReviewedHead, ReadyRecordsGreen, ParkKeepsCi, ShipNeedsGreenCi, PendingReviewNeedsKey, StartBeforeCiDecided, ResumeKeepsCi, GrantKeepsGate, RedCountedOnce, EngineDecided, EngineEscalatesConvergence, EngineScopedToStops, {stack_rules}\\n' > "$out/report.md" ;;
   chart.cfg) grep -v ': post-merge$' "$chart" > "$out/chart.mmd" ;;
   chart-all.cfg) cp "$chart" "$out/chart.mmd" ;;
   omit-t1.cfg) breaks T1KindGo '{t1_steps}' ;;
@@ -389,6 +389,7 @@ def test_check_sh_fails_when_a_break_fixture_does_not_break(
         "EngineEscalatesConvergence",
         "EngineScopedToStops",
         "UpdateDecided",
+        "RebaseReturns",
     ],
 )
 @pytest.mark.parametrize(
@@ -531,10 +532,12 @@ STALLED = "REVISE with a second flat round, stalled"
         ("QA PASS with visual evidence, held for an approver's OK", "the visual QA hold"),
         ("PR waiting on an approver conflicts with base", "the waiting-external update"),
         ("trivial update, approval carried, back to waiting on an approver", "the update's return to waiting-external"),
+        ("rebase changed nothing or retarget carried, approval restored", "the rebase return to awaiting-ok"),
+        ("rebase done, back to capped", "the rebase return to capped"),
     ],
     ids=[
         "continue", "stalled", "pending-ready", "red-revise", "third-red", "qa-fail-fix", "qa-fail-cap", "qa-drift",
-        "visual-hold", "waiting-external-update", "update-return",
+        "visual-hold", "waiting-external-update", "update-return", "rebase-return", "rebase-capped",
     ],
 )
 def test_check_sh_fails_when_the_chart_leaves_out_a_convergence_label(

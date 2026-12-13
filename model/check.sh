@@ -211,6 +211,7 @@ _safety_step_1() {
   grep -q 'QaRunsInReview' "$RUN_OUT/report.md" || fail "phase 1 report did not check QaRunsInReview"
   grep -q 'VisualHoldNeedsOk' "$RUN_OUT/report.md" || fail "phase 1 report did not check VisualHoldNeedsOk"
   grep -q 'RebaseDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseDecided"
+  grep -q 'RebaseReturns' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseReturns"
   grep -q 'UpdateDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check UpdateDecided"
   grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RepeatDecided"
   grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseSpendsNoRound"
@@ -241,6 +242,7 @@ _safety_step_2() {
   expect_clean "T9-enabled" 0
   grep -q 'T9Decided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check T9Decided"
   grep -q 'RebaseDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseDecided"
+  grep -q 'RebaseReturns' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseReturns"
   grep -q 'UpdateDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check UpdateDecided"
   grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RepeatDecided"
   grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseSpendsNoRound"
@@ -312,6 +314,18 @@ _safety_steps_3_to_16() {
   grep -q 'trusted kind=go during an update, queue build' "$RUN_OUT/chart.mmd" || fail "chart is missing the update go to building"
   grep -q 'the update job asks a question' "$RUN_OUT/chart.mmd" || fail "chart is missing the update question"
   grep -q 'answer, the update resumes' "$RUN_OUT/chart.mmd" || fail "chart is missing the update resume"
+  edges=$(awk '
+    $1 ~ /^s[0-9]+:$/ { names[$1] = $2 }
+    $2 == "-->" { $1 = names[$1 ":"]; $3 = names[$3]; print }
+  ' "$RUN_OUT/chart.mmd")
+  for target in awaiting-ok handed-off merge-queue waiting-external; do
+    echo "$edges" | grep -q "^fixing --> $target rebase changed nothing or retarget carried, approval restored" ||
+      fail "chart is missing the rebase return to $target"
+  done
+  echo "$edges" | grep -q '^fixing --> capped rebase done, back to capped' || fail "chart is missing the rebase return to capped"
+  if echo "$edges" | grep -q '^stuck --> updating '; then
+    fail "chart draws the stuck update retry"
+  fi
   drawn=$(mktemp)
   add_ci_red_self_loops "$RUN_OUT/chart.mmd" >"$drawn"
   diff -u "$root/model/chart.mmd" "$drawn" || fail "model/chart.mmd is not the section 4.1 chart"

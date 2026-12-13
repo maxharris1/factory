@@ -309,6 +309,17 @@ def test_rebase_edges_are_charted() -> None:
     assert text.count("trusted kind=rebase, rebase-only fix") == len(REBASE_FROM)
 
 
+def test_rebase_return_edges_are_charted() -> None:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    chart = mmd_edges(text)
+    for state in set(REBASE_FROM) - {"review"}:
+        assert ("fixing", state) in CHART_TRANSITIONS
+        assert ("fixing", state) in chart
+    assert text.count("rebase changed nothing or retarget carried, approval restored") == 4
+    assert text.count("rebase done, back to capped") == 1
+    assert ("stuck", "updating") not in CHART_TRANSITIONS
+
+
 def test_convergence_labels_are_charted() -> None:
     text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
     names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
