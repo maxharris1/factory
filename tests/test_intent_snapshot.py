@@ -1,0 +1,195 @@
+"""Frozen ticket intent (#4879)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, replace
+
+import pytest
+
+from lib.dispatcher import Comment
+from lib.evidence import criteria_evidence
+from lib.intent_snapshot import Decision, freeze, read_record, to_record
+
+ISSUE_URL = "https://github.com/o/r/issues/4879"
+
+
+def _ticket(*criteria: str) -> str:
+    items = "\n".join(f"- {text}" for text in criteria)
+    return f"## Goal\nShip it.\n\n## Acceptance criteria\n{items}\n\n## Out of scope\n- Tables.\n"
+
+
+def _evidence(*criteria: str, qa: tuple[str, ...] | None = None, brief: Comment | None = None):
+    evidence = criteria_evidence(
+        issue_key="4879",
+        issue_url=ISSUE_URL,
+        brief=brief,
+        issue_body=_ticket(*criteria),
+        pr_body=None,
+        ready_starts_review=False,
+    )
+    return replace(evidence, qa_criteria=qa)
+
+
+def _decision(did: str, question: str, answer: str, author: str | None = "max", supersedes: tuple[str, ...] = ()):
+    return Decision(
+        id=did,
+        question=question,
+        answer=answer,
+        author=author,
+        url=f"https://github.com/o/r/issues/4879#issuecomment-{did}",
+        supersedes=supersedes,
+    )
+
+
+def _by_ac(snapshot):
+    return {req.ac: req for req in snapshot.requirements}
+
+
+def test_requirement_ids_are_stable_and_not_ticket_numbering():
+    snapshot = freeze(_evidence("Alpha works.", "Beta works."))
+    reordered = freeze(_evidence("  beta   **works**  ", "Alpha works."))
+
+    assert [req.ac for req in snapshot.requirements] == ["ac-1", "ac-2"]
+    assert all(req.id.startswith("req-") for req in snapshot.requirements)
+    assert _by_ac(snapshot)["ac-1"].id == _by_ac(reordered)["ac-2"].id
+    assert _by_ac(snapshot)["ac-2"].id == _by_ac(reordered)["ac-1"].id
+    assert _by_ac(reordered)["ac-1"].outcome == "beta   **works**"
+    assert reordered.revision == snapshot.revision
+
+
+def test_snapshot_is_deterministic():
+    decisions = (_decision("1", "Scope?", "Small."),)
+    first = freeze(_evidence("Alpha works."), exclusions=("Tables.",), decisions=decisions, authorities={"max"})
+    second = freeze(_evidence("Alpha works."), exclusions=("Tables.",), decisions=decisions, authorities={"max"})
+
+    assert first == second
+    assert json.dumps(to_record(first), sort_keys=True) == json.dumps(to_record(second), sort_keys=True)
+
+
+def test_duplicate_outcomes_get_distinct_ids():
+    snapshot = freeze(_evidence("Alpha works.", "Alpha works."))
+
+    first, second = snapshot.requirements
+    assert first.id != second.id
+
+
+def test_editing_an_outcome_changes_its_id_and_the_revision():
+    before = freeze(_evidence("Alpha works.", "Beta works."))
+    after = freeze(_evidence("Alpha works.", "Beta works twice."))
+
+    assert _by_ac(before)["ac-1"].id == _by_ac(after)["ac-1"].id
+    assert _by_ac(before)["ac-2"].id != _by_ac(after)["ac-2"].id
+    assert before.revision != after.revision
+
+
+def test_changing_an_owner_keeps_the_id_and_changes_the_revision():
+    review = freeze(_evidence("Alpha works.", "Beta works.", qa=()))
+    qa = freeze(_evidence("Alpha works.", "Beta works.", qa=("ac-2",)))
+
+    assert _by_ac(review)["ac-2"].owner == "review"
+    assert _by_ac(qa)["ac-2"].owner == "qa"
+    assert _by_ac(review)["ac-2"].id == _by_ac(qa)["ac-2"].id
+    assert review.revision != qa.revision
+
+
+def test_exclusions_and_accepted_answers_are_part_of_the_revision():
+    base = freeze(_evidence("Alpha works."), exclusions=("Tables.",))
+
+    assert freeze(_evidence("Alpha works."), exclusions=("Tables.", "UI.")).revision != base.revision
+    answered = freeze(
+        _evidence("Alpha works."),
+        exclusions=("Tables.",),
+        decisions=(_decision("1", "Scope?", "Small."),),
+        authorities={"max"},
+    )
+    assert answered.revision != base.revision
+
+
+def test_snapshot_keeps_the_source_that_drove_it():
+    header = "<!-- orch:v1 kind=brief from=grok-bot role=orchestrator risk=low -->"
+    brief = Comment(
+        id="9",
+        author="factory-app[bot]",
+        body=f"{header}\n## Ticket\n```\n{_ticket('From the brief.')}```\n",
+        created_at=1.0,
+        url="https://github.com/o/r/pull/4991#issuecomment-9",
+    )
+
+    snapshot = freeze(_evidence("From the issue.", brief=brief))
+
+    assert (snapshot.source, snapshot.source_url) == ("issue", ISSUE_URL)
+    assert [req.outcome for req in snapshot.requirements] == ["From the issue."]
+
+
+def test_superseded_decision_keeps_its_provenance():
+    old = _decision("1", "Scope?", "Large.")
+    new = _decision("2", "Scope?", "Small.", supersedes=("1",))
+
+    rulings = {r.decision.id: r for r in freeze(_evidence("A."), decisions=(old, new), authorities={"max"}).decisions}
+
+    assert rulings["1"].status == "superseded"
+    assert rulings["1"].superseded_by == "2"
+    assert rulings["1"].decision == old
+    assert rulings["2"].status == "accepted"
+
+
+def test_missing_authority_is_explicit_and_cannot_supersede():
+    accepted = _decision("1", "Scope?", "Large.")
+    stranger = _decision("2", "Scope?", "Small.", author="drive-by", supersedes=("1",))
+    anonymous = _decision("3", "Deadline?", "Friday.", author=None)
+
+    snapshot = freeze(_evidence("A."), decisions=(accepted, stranger, anonymous), authorities={"max"})
+    statuses = {r.decision.id: r.status for r in snapshot.decisions}
+
+    assert statuses == {"1": "accepted", "2": "missing-authority", "3": "missing-authority"}
+
+
+def test_conflicting_answers_are_explicit():
+    first = _decision("1", "Scope?", "Large.")
+    second = _decision("2", "scope?", "Small.", author="lead")
+    agreeing = _decision("3", "Deadline?", "Friday.")
+    echo = _decision("4", "Deadline?", "friday", author="lead")
+
+    snapshot = freeze(_evidence("A."), decisions=(first, second, agreeing, echo), authorities={"max", "lead"})
+    statuses = {r.decision.id: r.status for r in snapshot.decisions}
+
+    assert statuses == {"1": "conflict", "2": "conflict", "3": "accepted", "4": "accepted"}
+
+
+def test_record_round_trips_through_json():
+    snapshot = freeze(
+        _evidence("Alpha works.", "Beta works.", qa=("ac-1",)),
+        exclusions=("Tables.",),
+        decisions=(_decision("1", "Scope?", "Large."), _decision("2", "Scope?", "Small.", supersedes=("1",))),
+        authorities={"max"},
+    )
+
+    assert read_record(json.loads(json.dumps(to_record(snapshot)))) == snapshot
+
+
+def test_legacy_criteria_record_still_reads():
+    legacy = asdict(_evidence("Alpha works.", "Beta works.", qa=("ac-2",)))
+
+    snapshot = read_record(legacy)
+
+    assert snapshot == freeze(_evidence("Alpha works.", "Beta works.", qa=("ac-2",)))
+    assert [(req.ac, req.owner) for req in snapshot.requirements] == [("ac-1", "review"), ("ac-2", "qa")]
+
+
+def test_legacy_record_without_qa_criteria_still_reads():
+    legacy = asdict(_evidence("Alpha works."))
+    del legacy["qa_criteria"]
+    del legacy["cut"]
+
+    snapshot = read_record(legacy)
+
+    assert snapshot.source == "issue"
+    assert [req.owner for req in snapshot.requirements] == ["review"]
+
+
+def test_unknown_record_version_is_refused():
+    record = to_record(freeze(_evidence("A.")))
+
+    with pytest.raises(ValueError, match="version 99"):
+        read_record({**record, "version": 99})
