@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-import re
-
-from lib.dashboard_pages.common import _e
+from lib.dashboard_pages.common import _e, full_job_id
 from lib.dashboard_static import read_asset
 
 CSS = read_asset("css/session_drawer.css")
 SCRIPT = read_asset("js/live_thread.js") + read_asset("js/session_drawer.js")
 
-_HEX16 = re.compile(r"[a-f0-9]{16}")
 QA_ACTIVE_STATES = frozenset({"launching", "running"})
 QA_LANE_TONES = {
     "launching": "accent",
@@ -21,13 +18,6 @@ QA_LANE_TONES = {
 }
 
 
-def _full_job_id(parts: object) -> str | None:
-    if (isinstance(parts, list) and len(parts) == 2
-            and all(isinstance(p, str) and _HEX16.fullmatch(p) for p in parts)):
-        return "".join(parts)
-    return None
-
-
 def _drawer_button_id(job: str | None, cls: str, text: str, label: str) -> str:
     if not job:
         return ""
@@ -38,7 +28,7 @@ def _drawer_button_id(job: str | None, cls: str, text: str, label: str) -> str:
 
 
 def drawer_button(row: dict, cls: str, text: str, label: str = "Open the live session of job") -> str:
-    return _drawer_button_id(_full_job_id(row.get("job_parts")), cls, text, label)
+    return _drawer_button_id(full_job_id(row.get("job_parts")), cls, text, label)
 
 
 def replay_button(job: dict) -> str:
@@ -48,7 +38,7 @@ def replay_button(job: dict) -> str:
 
 
 def qa_lane_id(lane: dict) -> str | None:
-    return _full_job_id(lane.get("lane"))
+    return full_job_id(lane.get("lane"))
 
 
 def qa_lane_tone(lane: dict) -> str:

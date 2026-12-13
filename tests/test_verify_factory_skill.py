@@ -620,6 +620,14 @@ def _seeded_job_ids(lane_dir: Path) -> dict[str, list[str]]:
     }
 
 
+def test_mission_control_journey_opens_the_running_job_from_the_floor() -> None:
+    doc = (FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8")
+    tile = _driving_step(doc, "Floor tile.")
+    for token in ("no button on `/` reads `Live`", "a.tile", "/ticket.html#t=maxharris1%2Ffactory%234&job=",
+                  "32 hex", "#tk-view .rv", 'aria-current="true"'):
+        assert token in tile, token
+
+
 def test_mission_control_journey_selects_by_address_and_falls_back_on_a_foreign_job(tmp_path: Path) -> None:
     doc = (FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8")
     step = _driving_step(doc, "Ticket selection.")
@@ -1402,7 +1410,10 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
         connection.close()
         assert response.status == 200
         for lane_id in (live_lane, done_lane, cloud_lane):
-            assert f'data-drawer-job="{lane_id}"' in lanes_html
+            row = qa_lanes[lane_id]
+            run = "".join(row["run"])
+            assert f'&amp;qa={run}&amp;lane={row["lane_no"]}"' in lanes_html
+        assert "data-drawer-job" not in lanes_html
         assert 'href="ticket.html#t=maxharris1%2Ffactory%234"' in lanes_html
 
         connection, response = browser.request("GET", "/job.html")
@@ -1479,32 +1490,19 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
         assert forbidden not in doc, forbidden
     for token in (
         lane.DRAWER_PREFIX, "Emit frame", "Emit browser frame", "Advance plan", "End stream", "emitted seq 14",
-        "emitted seq 15", "emitted seq 16 (frame 000005)", "`ended`",
-        "Sign in with GitHub", ".sd-say", ".sd-tool", "sd-tool-error", ".sd-error", ".sd-status", ".sd-dur",
-        ".sd-preview", "`2.5s`", "`3 passed in 0.41s`", "`exit 1: deploy refused`", "`Rate limited, retrying`",
-        "`Plan · 1 of 3 done`", "`Plan · 3 of 3 done`", "`Sub-agents · 2 spawned · 1 running`", lane.DRAWER_IGNORED,
-        lane.AUTH_USER_CODE, "`LIVE`", "`REPLAY`", "No live transcript recorded for this run", "window.__sources",
-        "readyState", "Press Escape", ".sd-backdrop", "`Close` button", "GET /api/jobs/<missing>/stream -> 404",
-        "live: <job> missing: <job> none: <job> replay: <job>", "Emit burst", "emitted seq 17-56", "Jump to live",
-        ".sd-jump", ".sd-body", "mouse wheel", ".sd-steer-event", "`delivered`", "`pinned to PR`", "`nudge`",
-        "`pause`", "`queued`", "`PAUSED`", "`paused` chip", ".sd-badge-paused", "`Replay`",
-        "button.replay[data-drawer-job=\"<replay>\"]",
+        "emitted seq 15", "emitted seq 16 (frame 000005)", "`ended`", "Sign in with GitHub", lane.AUTH_USER_CODE,
+        "live: <job> missing: <job> none: <job> replay: <job>", "`LIVE`", "`REPLAY`", "window.__sources", "readyState",
+        "No live transcript recorded for this run", "GET /api/jobs/<missing>/stream -> 404", "`paused` chip",
+        "Emit burst", "emitted seq 17-56", "mouse wheel", "1 new · jump to live", "frame 58",
+        "li.rv-say", ".rv-tool", "`2.5s`", "`exit 1: deploy refused`", "`Rate limited, retrying`", lane.DRAWER_IGNORED,
+        "li.rv-steer", "`delivered`", "`pinned to PR`", "`queued`", "`Replay`", 'button.replay[data-drawer-job="<replay>"]',
         "/ticket.html#t=maxharris1%2Ffactory%234", "/story.html?ticket=maxharris1%2Ffactory%234",
-        "steer: true", ".sd-steer", ".sd-steer-input", ".sd-steer-send", ".sd-steer-out", "Send nudge",
-        "`error: write a message first`", "`error: reserved-body`", "POST /api/jobs/<live>/steer",
-        '`{"op": "nudge", "text": "Run the drawer tests again."}`', "answers 202", "wait 3 s (two polls)",
-        "ends above the top of `.sd-steer`", "Shift+Tab", "`.sd-steer` is hidden",
-        ".sd-steer-toggle", "`Pause`", "`Resume`", '`aria-pressed="false"`', '`aria-pressed="true"`',
-        '`{"op": "pause"}`', '`{"op": "resume"}`', '`{"op": "stop"}`', "POST /api/jobs/<none>/steer",
-        "`pause queued`", "`resume queued`", "`stop queued`", "`error: job-not-running`", "times=1",
-        ".sd-steer-stop", ".sd-steer-confirm", ".sd-steer-cancel", "`Confirm stop`", "`Cancel`",
-        "focus is on `Cancel`", "Press Escape again", "the stream ending dropped the confirmation",
-        "POST /api/jobs/<live>/steer -> 409",
-        "press Shift+Tab from `Close` and confirm focus lands on `.sd-steer-stop`",
     ):
         assert token in drive, token
-    sub = _section(doc, "Sub-features")
-    assert all(f"- `session-drawer-{name}` " in sub for name in ("autoscroll", "paused", "steer", "pause-stop"))
+    assert "button.tile-live" not in drive
+    assert 'a.tile[href$="&job=<live>"]' in _journey_step(drive, "Signed out")
+    assert "Click `Sign in with GitHub` in `#run-thread`" in _journey_step(drive, "Sign in and watch live")
+    assert 'a.tile[href$="&job=<missing>"]' in _journey_step(drive, "Stream 404")
     assert lane.DRAWER_JOBS == ("live", "missing", "none") and lane.DRAWER_PAUSED == "none"
 
 
@@ -1512,96 +1510,27 @@ def _journey_step(drive: str, name: str) -> str:
     return next(line for line in drive.splitlines() if line.startswith(f"- **{name}.**"))
 
 
-def test_session_drawer_tab_order_steps_match_where_the_pin_is_enabled_and_the_browser_panel_shows() -> None:
+def test_session_drawer_journey_drives_run_controls() -> None:
     drive = _section((FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8"),
                      "Driving it with verify-factory")
-    browser_no_pin = ("confirm focus visits `.sd-browser-mode`, `.sd-browser-prev`, `.sd-browser-scrub`, "
-                      "`.sd-steer-input`, `.sd-steer-send`, `.sd-steer-toggle` and `.sd-steer-stop` in that order")
-    pin_no_browser = ("confirm focus visits `.sd-steer-input`, `.sd-steer-send`, `.sd-steer-pin input`, "
-                      "`.sd-steer-toggle` and `.sd-steer-stop` in that order")
-    steer, pin = _journey_step(drive, "Steer"), _journey_step(drive, "Pin to PR")
-    assert any(record["kind"] == "browser" for _, record in _lane().DRAWER_TRANSCRIPT)
-    assert browser_no_pin in steer and pin_no_browser not in steer
-    assert "disabled `.sd-browser-next` and `.sd-steer-pin input` are skipped" in steer
-    assert ("Click the `.sd-browser` summary to collapse the panel, focus `Close` and press Tab: confirm focus lands on "
-            "`.sd-steer-input`, because the collapsed panel's `.sd-browser-mode`, `.sd-browser-prev` and "
-            "`.sd-browser-scrub` are skipped") in steer
-    assert pin_no_browser in pin and browser_no_pin not in pin and "`.sd-browser` is hidden" in pin
+    controls = _journey_step(drive, "Run controls")
+    for token in ("#run-head", ".rv-toggle", "`Pause`", 'aria-pressed="false"', "POST /api/jobs/<live>/steer",
+                  '{"op": "pause"}', "`pause queued`", "409", "job-not-running", "focus is on `Cancel`",
+                  "Press Escape", "`Confirm stop`", '{"op": "stop"}', "`stop queued`"):
+        assert token in controls, token
+    resume = _journey_step(drive, "Run view no stream")
+    for token in ("`Resume`", 'aria-pressed="true"', "button is disabled"):
+        assert token in resume, token
+    assert "POST /api/jobs/<live>/steer -> 409" in _journey_step(drive, "Proof")
 
 
-def test_session_drawer_journey_drives_an_expired_frame_live() -> None:
+def test_session_drawer_journey_checks_the_replay_browser_timeline() -> None:
+    frames = _lane().DRAWER_REPLAY_BROWSER
+    assert len(frames) >= 2 and all(frame.get("key_moment") is True for frame in frames)
     doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
-    drive = _section(doc, "Driving it with verify-factory")
-    route = '`page.route("**/api/jobs/<live>/browser/frames/000005.jpg", lambda route: route.fulfill(status=404), times=1)`'
-    expired = _journey_step(drive, "Expired frame")
-    for token in (route, "`GET /api/jobs/<live>/browser/frames/000005.jpg` answers 404", "`img.sd-browser-img` is hidden",
-                  "`.sd-browser-expired` is visible and reads `Frame expired`", "`emitted seq 59`", "`frame 59`",
-                  "no pageerror", "frame-expired.png"):
-        assert token in expired, token
-    proof = _journey_step(drive, "Proof")
-    assert "routed `GET /api/jobs/<live>/browser/frames/000005.jpg -> 404`" in proof and "frame-expired.png" in proof
-    assert "49 frames" in _journey_step(drive, "End turns LIVE into REPLAY")
-    assert "404 cases are covered by the Node harness" not in _section(doc, "Sub-features")
-
-
-def test_session_drawer_journey_drives_browser_timeline_ticks_jumps_and_scrubbing() -> None:
-    lane = _lane()
-    browsers = [record for _, record in lane.DRAWER_TRANSCRIPT if record["kind"] == "browser"]
-    assert len(browsers) >= 4
-    key_actions = {record["action"] for record in browsers if record.get("key_moment") is True}
-    assert {"navigate", "click", "error"} <= key_actions
-    assert any(record.get("key_moment") is False for record in browsers)
-    replay_browsers = [record for record in getattr(lane, "DRAWER_REPLAY_BROWSER", ())]
-    assert len(replay_browsers) >= 2 and all(record.get("key_moment") is True for record in replay_browsers)
-
-    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
-    sub = _section(doc, "Sub-features")
-    browser_sub = next(line for line in sub.splitlines() if line.startswith("- `session-drawer-browser` "))
-    for token in (".sd-browser-timeline", ".sd-browser-scrub", ".sd-browser-tick", ".sd-browser-prev",
-                  ".sd-browser-next", "`Scrubbing`", '`aria-pressed="true"`'):
-        assert token in browser_sub, token
-
-    drive = _section(doc, "Driving it with verify-factory")
-    panel = _journey_step(drive, "Browser panel")
-    for token in ("000004.jpg", ".sd-browser-timeline", ".sd-browser-scrub", '`max="3"`', '`value="3"`',
-                  ".sd-browser-tick", ".sd-browser-tick-navigation", ".sd-browser-tick-click",
-                  ".sd-browser-tick-error", "`.sd-browser-prev`", "`.sd-browser-next`"):
-        assert token in panel, token
-
-    timeline = _journey_step(drive, "Browser timeline")
-    for token in ("◀ key", "key ▶", ".sd-browser-prev", ".sd-browser-next", ".sd-browser-scrub",
-                  ".sd-browser-mode", "`Scrubbing`", '`aria-pressed="true"`', "`LIVE`", '`aria-pressed="false"`',
-                  "Emit browser frame", "emitted seq 16 (frame 000005)", "000003.jpg", "000005.jpg",
-                  '`max="4"`', "browser-timeline.png"):
-        assert token in timeline, token
-
-    replay_step = _journey_step(drive, "Replay on the ticket page, signed in")
+    replay = _driving_step(doc, "Replay on the ticket page, signed in.")
     for token in (".sd-browser-scrub", '`max="1"`', ".sd-browser-tick", "◀ key", "000001.jpg", "000002.jpg"):
-        assert token in replay_step, token
-
-    end_step = _journey_step(drive, "End turns LIVE into REPLAY")
-    assert ".sd-browser-scrub" in end_step and "◀ key" in end_step
-
-    proof = _journey_step(drive, "Proof")
-    assert "browser-timeline.png" in proof
-
-
-def test_session_drawer_journey_drives_pin_to_pr_and_the_steering_reviewer_badge() -> None:
-    lane = _lane()
-    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
-    drive = _section(doc, "Driving it with verify-factory")
-    for token in (
-        ".sd-steer-pin", "`Pin to PR`", "`This ticket has no GitHub issue or PR`", "maxharris1/factory#4 · fix",
-        '`{"op": "nudge", "text": "Pin this note.", "pin_to_pr": true}`', "`queued · pin failed: github (github 404)`",
-        "`queued · pinned`", "`pin_url`", '`target="_blank"`', '"github_status": 401',
-        "`queued · pin failed: github (github 401)`", "GET /api/session", ".sd-steer-role", "`Steering reviewer`",
-        "`action` to `review`", "pin.png", "steer-reviewer.png",
-    ):
-        assert token in drive, token
-    sub = _section(doc, "Sub-features")
-    assert all(f"- `session-drawer-{name}` " in sub for name in ("pin", "reviewer"))
-    assert [job[:2] for job in lane.JOBS] == [("1", "build"), ("2", "review"), ("3", "plan")]
-    assert lane.TICKETS[0][:2] == ("4", "fixing")
+        assert token in replay, token
 
 
 def test_session_drawer_journey_drives_both_run_view_gates_on_the_ticket_page() -> None:
@@ -1609,14 +1538,14 @@ def test_session_drawer_journey_drives_both_run_view_gates_on_the_ticket_page() 
     drive = _section(doc, "Driving it with verify-factory")
     signed_out, empty = _journey_step(drive, "Run view signed out"), _journey_step(drive, "Run view no stream")
     for step, job in ((signed_out, "<live>"), (empty, "<none>")):
-        for token in (f"&job={job}`", "`#tk-view .rv`", "`#run-thread`", "wait 3 s (two polls)",
+        for token in (f'a.tile[href$="&job={job}"]', "`#tk-view .rv`", "`#run-thread`", "wait 3 s (two polls)",
                       "`window.__sources` gained no entry", "no `/api/jobs/*/stream` request was made"):
             assert token in step, (job, token)
     assert "`Read-only view. Sign in with GitHub to watch the live transcript.`" in signed_out
-    assert "`Sign in with GitHub` button" in signed_out and "do not sign in" in signed_out
+    assert "`Sign in with GitHub` button" in signed_out and "Do not sign in" in signed_out
     assert "`No live transcript recorded for this run`" in empty and "Sign in with GitHub" not in empty
     steps = [line for line in drive.splitlines() if line.startswith("- **")]
-    assert steps.index(empty) == steps.index(_journey_step(drive, "No stream")) + 1
+    assert steps.index(empty) == steps.index(_journey_step(drive, "Paused tile")) + 1
     assert steps.index(signed_out) == steps.index(_journey_step(drive, "Replay signed out")) + 1
     sub = _section(doc, "Sub-features")
     for name in ("signin", "empty"):
@@ -1645,7 +1574,6 @@ def test_session_drawer_journey_exercises_run_composer_and_its_gates() -> None:
         assert "`#run-composer` is empty" in _journey_step(drive, name), name
     assert "&job=<replay>" in _journey_step(drive, "Run view final")
     assert "%23<n>&job=<live>" in _journey_step(drive, "Run view plan")
-    assert not re.search(r"factory#\d+", _journey_step(drive, "Steer"))
     composer = _journey_step(drive, "Run view composer")
     for token in (".rv-input", "`Send`", "Write a message first", "no `POST /api/jobs/<live>/steer`",
                   "`/ok`", "reserved-body", ".rv-response", "still holds `/ok`", ".rv-pin input",
@@ -1658,7 +1586,7 @@ def test_session_drawer_journey_exercises_run_composer_and_its_gates() -> None:
     for token in ("empty spool", "**Run view plan**", "Deliver steer", "Reject steer", "li.rv-steer",
                   "`delivered`", "`rejected`"):
         assert token in outcomes, token
-    assert "two `POST /api/jobs/<live>/steer -> 400`" in _journey_step(drive, "Proof")
+    assert "one `POST /api/jobs/<live>/steer -> 400`" in _journey_step(drive, "Proof")
     for asset in ("js/run_steer.js", "css/run_steer.css"):
         assert f"lib/dashboard_static/{asset}" in parse_source_paths(doc)
 
@@ -1726,6 +1654,8 @@ def test_session_drawer_journey_drives_signed_out_qa_lanes() -> None:
     lane = _lane()
     doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
     drive = _section(doc, "Driving it with verify-factory")
+    signed_out = _journey_step(drive, "QA lane signed out")
+    assert "`Open the Floor`" in signed_out and "`#fl-qa`" in signed_out and "`Open lane 1`" in signed_out
     for name, ticket, run, setup, notice, button in (
         ("QA lane signed out", lane.HELD_TICKET, lane.HELD_QA_RUN, "open", SIGN_IN, "one"),
         ("QA lane without sign-in", "5", lane.QA_RUN["run_id"], "skip", NO_SESSION, "no"),

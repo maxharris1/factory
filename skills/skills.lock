@@ -590,14 +590,14 @@ factory:
   orchestrator/SKILL.md: 31eca7b8eb280ed5fb3cce9808a22b829c9a6b1843887f3571a95211a08a1525
   verify-factory/SKILL.md: 89c0851955edb3d6279380ec9d113367c1a8b8db2dfb56b5ef495fefeb16db6f
   verify-factory/browser_errors.py: 59fa58613fd4714de802d469429a161a5471582ae583cf060befd29cb10ad22f
-  verify-factory/features/README.md: 31436e9aa8b149f051b522f03d820d7fd17a93871d8e77fac20571f6a7a5ada3
+  verify-factory/features/README.md: 85eb0be4fe5967b8a5535f1c99e956897a51d3ec96bb1005caa8348eb754c5c7
   verify-factory/features/cli-scratch-db.md: 348cf60d8df590d9739c5d90a20553c7fc1b88936c0bb290219057dae94396b9
   verify-factory/features/dashboard-backlog-gates.md: f6b0fdc2db6dd98ef216ff8247ac0fe97ab208016e51ff7db73d339632dc16ba
   verify-factory/features/dashboard-inbox-acts.md: 8864c5d356c29028cd305c13a5880c91e25f8c2e2e4b7878a89bc55aecb516b5
   verify-factory/features/dashboard-inbox-order.md: 33845509f95db543d0492936e44c1240f379ef297505a352f4531f3d280f35b4
   verify-factory/features/dashboard-inbox-repos.md: 9386ea1da82f605ba04ba889663b851d91b272feb6071fac6b4928d0dc47441e
-  verify-factory/features/dashboard-mission-control.md: 013d595f0b40b242269a8212f9d78ac7240ec8038935d0935738665165da133c
-  verify-factory/features/dashboard-session-drawer.md: adc5405d4b1e3286adf1148c0b845ec52f638782f758823ca1229d956e3c583b
+  verify-factory/features/dashboard-mission-control.md: f734da635ee0c982487771fd6480a6380720bcbf84546179f82bfbae98905893
+  verify-factory/features/dashboard-session-drawer.md: 84461997be0bb1372a23a80b9fffae09f867b156af3099024a81391ed433e3a9
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
   deslop/SKILL.md: 2f7b7def74af7ed11f5b44b4d32f0f91fca8c5d1f92bf2171e8d12fd33a0f810

@@ -368,20 +368,17 @@ def test_the_script_shows_an_unreachable_device_the_same_way(tmp_path: Path) -> 
     _assert_out_of_reach(_run_page(tmp_path, _down(tmp_path), "floor", ["fl-work"])["html"]["fl-work"])
 
 
-LIVE = re.compile(r'<button class="tile-live" type="button" data-drawer-job="([0-9a-f]{32})" aria-haspopup="dialog"'
-                  r' aria-label="[^"]+">Live</button>')
-
-
-def test_each_running_device_tile_has_one_live_button_beside_its_ticket_link(live: dict) -> None:
+def test_floor_tiles_link_to_the_run_or_fall_back_to_the_ticket(live: dict) -> None:
     work = _work(render_pages(live)[FLOOR_PAGE])
-    rows = _rows(work.split('<div class="fl-dev fl-ci"', 1)[0], "fl-dev", "fl-tgrid")
-    wraps = re.findall(r'<span class="tile-wrap">(<a class="tile .*?</a>)(.*?)</span>', rows["pc"])
-    assert [LIVE.fullmatch(button)[1] for _, button in wraps] == [JOB_A, JOB_B]
-    by_job = {row["job"]: row for row in live["running"]}
-    for (tile, _), job in zip(wraps, (JOB_A, JOB_B)):
-        assert f'href="{_e(ticket_page_href(by_job[job[:8]]))}"' in tile
-    assert "(job pc-bare)" in rows["pc"] and rows["pc"].count("tile-live") == 2
-    assert "tile-live" not in rows["grok-wakes"] and JOB_W not in work
+    links = _hrefs(_floor_tiles(work))
+    build, review, wake, bare = live["running"]
+    assert links["pc"][:3] == [
+        _e(ticket_page_href(build) + "&job=" + JOB_A),
+        _e(ticket_page_href(review) + "&job=" + JOB_B),
+        _e(ticket_page_href(bare)),
+    ]
+    assert links["grok-wakes"] == [_e(ticket_page_href(wake))]
+    assert "data-drawer-job" not in work and ">Live</button>" not in work
 
 
 def test_grok_wakes_get_a_row(tmp_path: Path) -> None:
@@ -634,7 +631,8 @@ def _qa_lane(lane_no: int, lane: list[str], repo: str | None = REPO, ticket_id: 
             "state": "running", "agent_url": None, "has_stream": True}
 
 
-QA_TICKET, QA_ORPHAN = _qa_lane(1, [JOB_A[:16], JOB_A[16:]]), _qa_lane(6, [JOB_B[:16], JOB_B[16:]], None, None)
+QA_TICKET = dict(_qa_lane(1, [JOB_A[:16], JOB_A[16:]]), run=[JOB_W[:16], JOB_W[16:]])
+QA_ORPHAN = _qa_lane(6, [JOB_B[:16], JOB_B[16:]], None, None)
 QA_BAD = _qa_lane(5, ["BADHEX0000000000", JOB_W[16:]])
 
 
@@ -659,7 +657,9 @@ def test_the_script_qa_lane_row_is_the_server_qa_lane_row(tmp_path: Path, seeded
     qa = _block(server, QA_ROW)
     assert _block(script, QA_ROW) == qa
     assert '<span class="ticket">lane 6</span>' in qa
-    assert re.findall(r'<button class="qa-drawer"[^>]*data-drawer-job="([0-9a-f]{32})"', qa) == [JOB_A, JOB_B]
+    assert "data-drawer-job" not in qa
+    href = _e(ticket_page_href(QA_TICKET) + "&qa=" + JOB_W + "&lane=1")
+    assert re.findall(r'<a class="qa-lane-link" href="([^"]+)">([^<]+)</a>', qa) == [(href, "Open lane 1")]
 
 
 @pytest.fixture
@@ -1342,9 +1342,19 @@ def _run_drawer(tmp_path: Path, snapshot: dict, actions: list, session: dict | l
                 page: str = "floor", root: str = "fl-work", hash_: str = "",
                 steer_replies: list[dict] | None = None) -> dict:
     tickets = "null" if page == "floor" else tickets_json(snapshot)
+    buttons = []
+    if page == "floor":
+        jobs = {step[1]["attr"]["data-drawer-job"] for step in actions
+                if step[0] == "click" and "data-drawer-job" in step[1].get("attr", {})}
+        buttons = [["seed", {"class": "sd-opener", "data-drawer-job": job}] for job in sorted(jobs)]
+    steps = [*buttons, ["snap", "start"]]
+    for action in actions:
+        steps.append(action)
+        if action[0] == "poll":
+            steps.extend(buttons)
     out = run_harness(tmp_path, _drawer_harness(session, [], root, steer_replies),
                       render_static_assets(snapshot)["app.js"],
-                      snapshot, page, [root, "mc-find"], [["snap", "start"], *actions], hash_, tickets)
+                      snapshot, page, [root, "mc-find"], steps, hash_, tickets)
     return {step["drawer"]: step for step in out["steps"] if "drawer" in step} | {
         "tabs": [step["prevented"] for step in out["steps"] if "tab" in step],
         "navigated": [step["navigated"] for step in out["steps"] if "navigated" in step],
@@ -1354,11 +1364,11 @@ def _run_drawer(tmp_path: Path, snapshot: dict, actions: list, session: dict | l
 
 
 OPEN_A = ["click", {"attr": {"data-drawer-job": JOB_A}}]
-BACK_ON_A = {"cls": "tile-live", "job": JOB_A, "connected": True}
+BACK_ON_A = {"cls": "sd-opener", "job": JOB_A, "connected": True}
 
 
 @needs_node
-def test_live_opens_the_drawer_once_on_the_body_with_the_job_header(tmp_path: Path, live: dict) -> None:
+def test_the_drawer_opens_once_on_the_body_with_the_job_header(tmp_path: Path, live: dict) -> None:
     snap = _run_drawer(tmp_path, live, [OPEN_A, ["snap", "open"]])
     assert snap["start"]["mounted"] == 0
     opened = snap["open"]
@@ -1371,14 +1381,14 @@ def test_live_opens_the_drawer_once_on_the_body_with_the_job_header(tmp_path: Pa
 @needs_node
 @pytest.mark.parametrize("close", [["key", "Escape"], ["click", {"cls": "sd-backdrop"}], ["click", {"cls": "sd-close"}]],
                          ids=["escape", "backdrop", "close-button"])
-def test_closing_hides_the_drawer_and_returns_focus_to_live(tmp_path: Path, live: dict, close: list) -> None:
+def test_closing_hides_the_drawer_and_returns_focus_to_the_opener(tmp_path: Path, live: dict, close: list) -> None:
     closed = _run_drawer(tmp_path, live, [OPEN_A, close, ["snap", "closed"]])["closed"]
     assert closed["hidden"] is True and closed["mounted"] == 1
     assert closed["focus"] == BACK_ON_A
 
 
 @needs_node
-def test_the_drawer_survives_a_poll_and_focus_returns_to_the_new_live_button(tmp_path: Path, live: dict) -> None:
+def test_the_drawer_survives_a_poll_and_focus_returns_to_the_new_opener(tmp_path: Path, live: dict) -> None:
     later = copy.deepcopy(live)
     later["generated_at_epoch"] += 2
     later["running"][0]["telemetry"] = {"attention": {"tests_failing": True, "looping": True}}
@@ -1391,12 +1401,8 @@ def test_the_drawer_survives_a_poll_and_focus_returns_to_the_new_live_button(tmp
 
 
 @needs_node
-def test_the_server_rendered_live_button_opens_the_drawer_before_the_first_status_reply(tmp_path: Path,
-                                                                                        live: dict) -> None:
-    button = LIVE.search(_work(render_pages(live)[FLOOR_PAGE]))
-    assert button[1] == JOB_A
-    snap = _run_drawer(tmp_path, live, [["seed", dict(re.findall(r'([\w-]+)="([^"]*)"', button[0]))], OPEN_A,
-                                        ["snap", "held"], ["release"], ["snap", "replied"]])
+def test_the_drawer_opens_before_the_first_status_reply(tmp_path: Path, live: dict) -> None:
+    snap = _run_drawer(tmp_path, live, [OPEN_A, ["snap", "held"], ["release"], ["snap", "replied"]])
     held = snap["held"]
     assert held["hidden"] is False and held["head"] == f"job {JOB_A[:8]}"
     assert held["focus"] == {"cls": "sd-close", "job": None, "connected": True}
@@ -1407,7 +1413,7 @@ def test_the_server_rendered_live_button_opens_the_drawer_before_the_first_statu
 def test_the_open_drawer_keeps_keyboard_focus_inside_it(tmp_path: Path, live: dict) -> None:
     snap = _run_drawer(tmp_path, live, [OPEN_A, ["snap", "open"], ["tab", True], ["snap", "back"], ["tab", False],
                                         ["snap", "on"], ["key", "Escape"], ["snap", "closed"]])
-    assert "tile-live" in snap["start"]["outside"]
+    assert "sd-opener" in snap["start"]["outside"]
     assert snap["open"]["outside"] == []
     assert snap["tabs"] == [True, True]
     for name in ("back", "on"):
