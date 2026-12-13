@@ -1049,19 +1049,18 @@ def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
     assert seen["tabs"] is False
 
 
-def test_the_story_stacks_as_ticketphone_at_390(tmp_path: Path) -> None:
+def test_the_story_with_a_run_is_one_column_of_band_and_run_at_390(tmp_path: Path) -> None:
     with _story_chrome(tmp_path, width=390) as (chrome, site):
         _open_story(chrome, site)
         seen = chrome.run(STORY_LAYOUT)
         scroll = chrome.run(SCROLL)
+    hidden = [0, 0, 0, 0]
     assert scroll == {"page": 0, "wider": []}
-    assert seen["strip"][3] - seen["strip"][1] == 24, seen
-    rows = sorted({tile[1] for tile in seen["tiles"]})
-    assert len(seen["tiles"]) == 4 and len(rows) == 2, seen
-    assert [name for name, _ in seen["panels"]] == ["story"], seen
-    assert (seen["run"][0], seen["run"][2]) == (seen["rail"][0], seen["rail"][2]) == (12, 378), seen
-    assert seen["run"][3] <= seen["rail"][1], seen
-    assert {(box[0], box[2]) for _, box in seen["panels"]} == {(12, 378)}, seen
+    assert seen["strip"] == seen["rail"] == seen["main"] == hidden, seen
+    assert len(seen["tiles"]) == 4 and all(tile == hidden for tile in seen["tiles"]), seen
+    assert [name for name, _ in seen["panels"]] == ["story"] and seen["panels"][0][1] == hidden, seen
+    assert (seen["run"][0], seen["run"][2]) == (seen["band"][0], seen["band"][2]) == (12, 378), seen
+    assert seen["band"][3] < seen["view"][1] and seen["view"][3] <= 900, seen
     assert seen["tabs"] is True
 
 

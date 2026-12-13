@@ -41,7 +41,7 @@ def _events(records: list[dict]) -> bytes:
     return "".join(f"id: {r['seq']}\ndata: {json.dumps(r)}\n\n" for r in records).encode()
 
 
-def _handler(closing: threading.Event) -> type:
+def _handler(closing: threading.Event, session: dict) -> type:
     live = f"/api/jobs/{JOB}/stream"
 
     class Handler(QuietHandler):
@@ -54,7 +54,7 @@ def _handler(closing: threading.Event) -> type:
             path = urllib.parse.urlsplit(self.path).path
             if path == "/api/session":
                 self._head("application/json")
-                self.wfile.write(json.dumps(SESSION).encode())
+                self.wfile.write(json.dumps(session).encode())
             elif path == live:
                 self._head("text/event-stream")
                 self.wfile.write(_events(_records()))
@@ -70,7 +70,7 @@ def _handler(closing: threading.Event) -> type:
 
 
 @contextlib.contextmanager
-def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool):
+def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool, session: dict = SESSION):
     snapshot = _job_snapshot(tmp_path)
     _running(snapshot).update({"stoppable": True, "steerable": True})
     where = HASH + "&job=" + _finished_job(snapshot, True) if ended else _query(RUNNING)
@@ -83,7 +83,7 @@ def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool):
     (root / "tickets.json").write_text(tickets_json(snapshot), encoding="utf-8")
     closing = threading.Event()
     server = http.server.ThreadingHTTPServer(
-        ("127.0.0.1", 0), functools.partial(_handler(closing), directory=str(root)))
+        ("127.0.0.1", 0), functools.partial(_handler(closing, session), directory=str(root)))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     chrome = _Chrome(tmp_path / "profile")
@@ -95,7 +95,8 @@ def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool):
         chrome.wait_for("document.readyState === 'complete' && "
                         "document.getElementById('link-text').textContent === 'LIVE' && "
                         "document.querySelectorAll('#run-thread .rv-fold').length === 12 && "
-                        "!!document.querySelector(" + ("'.re-next'" if ended else "'.rv-send'") + ")",
+                        "!!document.querySelector(" + ("'.re-next'" if ended else "'.rv-send'" if session["steer"]
+                                                     else "'.st-stop button'") + ")",
                         "the run view with its thread")
         chrome.run("document.fonts.ready.then(() => true)")
         yield chrome
@@ -124,6 +125,7 @@ return {
   folds: [...thread.querySelectorAll('.rv-fold')].map(n => box(n).height),
   opens: [...document.querySelectorAll('.re-open')].filter(n => n.getClientRects().length).map(box),
   next: (document.querySelector('.re-next') || {}).textContent || null, nextBox: one('.re-next'),
+  hero: one('.jd-hero'), heroStop: one('.st-stop button'),
   side: one('.rv-side'), strip: one('.rv-strip'), crumb: one('.jd-crumb'),
   columns: getComputedStyle(document.querySelector('.rv')).gridTemplateColumns,
 };
@@ -147,6 +149,15 @@ def test_a_live_run_at_390_scrolls_only_its_thread_with_44px_controls_in_view(tm
     assert at["pause"]["top"] == at["stop"]["top"] <= at["badge"]["top"], at
     assert at["badge"]["bottom"] <= at["pause"]["bottom"], at
     assert at["pin"] is None and typed == {"pin": 44, "above": True}, (at, typed)
+    assert at["hero"] is None and at["heroStop"] is None, at
+
+
+def test_a_live_run_at_390_keeps_the_job_stop_when_its_viewer_cannot_steer(tmp_path: Path) -> None:
+    with _run_view_page(tmp_path, 390, 844, ended=False, session=SESSION | {"steer": False}) as chrome:
+        at = chrome.run(MEASURE)
+    assert at["page"] == {"width": 390, "height": 844, "top": 0}, at
+    assert at["stop"] is None and at["heroStop"]["height"] >= 44, at
+    assert at["head"]["top"] >= 0 and at["thread"]["bottom"] <= at["hero"]["top"] and at["hero"]["bottom"] <= at["tabs"]["top"], at
 
 
 def test_an_ended_run_at_390_pins_its_next_footer_in_view(tmp_path: Path) -> None:
