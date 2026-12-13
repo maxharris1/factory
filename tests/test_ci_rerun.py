@@ -1001,8 +1001,8 @@ def check_runs_gh(posts: list[str], *, long_status: str):
                  "details_url": "https://github.com/owner/repo/actions/runs/888/job/12"},
             ]
             return GhResult(0, json.dumps({"total_count": 2, "check_runs": runs}), "")
-        if endpoint.endswith("/status"):
-            return GhResult(0, json.dumps({"total_count": 0, "state": "pending"}), "")
+        if endpoint.endswith("/status?per_page=100"):
+            return GhResult(0, json.dumps({"total_count": 0, "state": "pending", "statuses": []}), "")
         return GhResult(0, json.dumps({"status": "completed"}), "")
 
     return gh

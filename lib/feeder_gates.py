@@ -80,6 +80,7 @@ _REF = re.compile(
     r"|(?<![\w/&#])#(?P<local>\d+)",
     re.IGNORECASE,
 )
+_MAX_REF_DIGITS = 18
 _PATH_LEAD = "`'\"([<*"
 _PATH_TRAIL = "`'\")]>,;:.!?*"
 _PATH_WORDS = frozenset({"and", "or", "&"})
@@ -308,11 +309,13 @@ def github_refs(text: str, repo: str) -> set[Ref]:
     found: set[Ref] = set()
     for match in _REF.finditer(text):
         if match.group("url_repo"):
-            found.add(github_ref(match.group("url_repo"), match.group("url_number")))
+            owner, number = match.group("url_repo", "url_number")
         elif match.group("repo"):
-            found.add(github_ref(match.group("repo"), match.group("number")))
+            owner, number = match.group("repo", "number")
         else:
-            found.add(github_ref(repo, match.group("local")))
+            owner, number = repo, match.group("local")
+        if len(number) <= _MAX_REF_DIGITS:
+            found.add(github_ref(owner, number))
     return found
 
 
