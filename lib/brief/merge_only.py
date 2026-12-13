@@ -17,8 +17,10 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
             f"`{GH} pr view {facts['pr']} --json headRefOid --jq .headRefOid` prints exactly {head}."
         )
         push = (
-            "5. Push, confirm the PR head is now your merge commit and its first parent is "
-            f"{head}, then post the ready handoff below with that head and finish the job."
+            "5. Push, then confirm the PR head is now your merge commit and its first parent is "
+            f"{head}. If both hold, post the ready handoff below with that head and finish the job. "
+            "If either does not or the check does not settle, push nothing more, post nothing and "
+            "finish the job as failed (Finish the job)."
         )
     else:
         check_out = f"1. Check out the PR branch at {head} and run `git fetch origin {base}`."
@@ -60,9 +62,10 @@ def _shared_paths_note(shared: tuple[str, ...] | None) -> str:
 
 def _approved_notes(head: str, facts: dict) -> list[str]:
     return [
-        f"The approval covers {head} only. If the PR head is not exactly that, `git merge` reports "
-        "`Already up to date`, or a check above does not settle, push nothing, post nothing and "
-        "finish the job as failed (Finish the job): the poller re-checks the approval itself.",
+        f"The approval covers {head} only. Before you push, if the PR head is not exactly that, "
+        "`git merge` reports `Already up to date`, or a check in steps 1-4 does not settle, push "
+        "nothing, post nothing and finish the job as failed (Finish the job): the poller re-checks "
+        "the approval itself.",
         "Implement nothing, ask no one for a new approval or review, and wait for nothing.",
         "The PR is approved. Resolve each conflict hunk by taking exactly one side when you "
         "can, and change nothing else: the poller then carries the approval to your merge "

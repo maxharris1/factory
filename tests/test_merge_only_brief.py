@@ -66,25 +66,42 @@ def approved(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) ->
     return render_devices("update-from-main")[request.param]
 
 
+APPROVED_STEP_5 = (
+    "5. Push, then confirm the PR head is now your merge commit and its first parent is "
+    f"{HEAD}. If both hold, post the ready handoff below with that head and finish the job. "
+    "If either does not or the check does not settle, push nothing more, post nothing and "
+    "finish the job as failed (Finish the job)."
+)
+BEFORE_PUSH_REFUSAL = (
+    f"The approval covers {HEAD} only. Before you push, if the PR head is not exactly that, "
+    "`git merge` reports `Already up to date`, or a check in steps 1-4 does not settle, push "
+    "nothing, post nothing and finish the job as failed (Finish the job): the poller re-checks "
+    "the approval itself."
+)
+
+
 def test_approved_merge_checks_the_exact_head_before_and_after(approved: str) -> None:
     lines = method(approved).splitlines()
     assert (
         f"1. Check out the PR branch at {HEAD}, run `git fetch origin dev`, and confirm "
         f"`{GH} pr view 42 --json headRefOid --jq .headRefOid` prints exactly {HEAD}."
     ) in lines
-    assert (
-        "5. Push, confirm the PR head is now your merge commit and its first parent is "
-        f"{HEAD}, then post the ready handoff below with that head and finish the job."
-    ) in lines
+    assert APPROVED_STEP_5 in lines
 
 
 def test_a_moved_head_or_unsettled_check_stops_the_job_as_failed(approved: str) -> None:
-    assert (
-        f"The approval covers {HEAD} only. If the PR head is not exactly that, `git merge` reports "
-        "`Already up to date`, or a check above does not settle, push nothing, post nothing and "
-        "finish the job as failed (Finish the job): the poller re-checks the approval itself."
-    ) in method(approved).splitlines()
+    assert BEFORE_PUSH_REFUSAL in method(approved).splitlines()
     assert "If you cannot finish" in approved.split("## Finish the job\n", 1)[1]
+
+
+def test_a_verified_merge_from_the_approved_head_has_one_outcome(approved: str) -> None:
+    """After the push the PR head is the merge, never the approved head: only step 5 may decide."""
+    lines = method(approved).splitlines()
+    outcomes = [line for line in lines if "post nothing" in line or "post the ready" in line]
+    assert outcomes == [APPROVED_STEP_5, BEFORE_PUSH_REFUSAL]
+    refusal = BEFORE_PUSH_REFUSAL.split("Before you push, ", 1)
+    assert len(refusal) == 2 and "If the PR head is not exactly" not in refusal[1]
+    assert "a check above" not in method(approved)
 
 
 def test_approved_merge_asks_for_no_new_work_approval_wait_or_second_merge(approved: str) -> None:
