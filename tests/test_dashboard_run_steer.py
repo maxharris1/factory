@@ -95,12 +95,13 @@ def test_nudges_queue_then_show_the_stream_outcome_once(tmp_path: Path) -> None:
     assert rejected == [delivered[0], ["qa-approver", "rejected", "fixture", second]]
 
 
-def test_composer_keeps_draft_and_focus_across_polls_then_disappears_on_end(tmp_path: Path) -> None:
+def test_composer_keeps_draft_and_focus_across_polls_then_gives_way_to_the_footer_on_end(tmp_path: Path) -> None:
     out = _drive(tmp_path, [["type", {"text": "draft"}], *[["poll", {}]] * 5, READ, ["end", None], READ,
                             ["poll", {}], READ])
     draft, ended, polled = _read(out)
     assert draft["value"] == "draft" and draft["focus"]
-    assert ended is polled is None
+    for footer in (ended, polled):
+        assert "value" not in footer and footer["output"].startswith("Next:")
 
 
 @pytest.mark.parametrize("options", [
@@ -111,7 +112,8 @@ def test_composer_keeps_draft_and_focus_across_polls_then_disappears_on_end(tmp_
 ])
 def test_steering_requires_a_live_job_and_steering_access(tmp_path: Path, options: dict) -> None:
     out = _drive(tmp_path, [READ], **options)
-    assert _read(out) == [None]
+    (box,) = _read(out)
+    assert box is None or "value" not in box, "no message box"
     assert _controls(out)[0]["buttons"] == []
 
 

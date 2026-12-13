@@ -18,6 +18,7 @@ SIGN_IN = "Read-only view. Sign in with GitHub to watch the live transcript."
 NO_SESSION = "Read-only view. The live transcript needs a signed-in session."
 NO_STREAM = "No live transcript recorded for this run"
 SHOW_ALL = "show all actions"
+ENDED = "How this run endedHanded off to review: ready, CI green or ready, CI pending, start_before_ci."
 
 HARNESS = _patched(STORY_HARNESS, [
     ("const steps = [];", "const steps = [];\n" + EVENT_SOURCE),
@@ -131,7 +132,7 @@ def test_a_finished_job_shows_the_no_stream_line_unless_it_recorded_one(
     snapshot = _live_snapshot(tmp_path, LIVE_ROW)
     job = _finished_job(snapshot, has_stream)
     (thread,), out = _threads(tmp_path, snapshot, SIGNED_IN, HASH + "&job=" + job)
-    assert thread == {"text": text, "button": SHOW_ALL if has_stream else None, "sources": int(has_stream)}
+    assert thread == {"text": text + ENDED, "button": SHOW_ALL if has_stream else None, "sources": int(has_stream)}
     if not has_stream:
         _no_stream_request(out)
 
