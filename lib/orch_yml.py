@@ -9,7 +9,10 @@ project both omit it, the timeout is 60 minutes. refused_harnesses
 waiter for them. Unknown fields are refused so v1 stays closed. A
 gitignored orch.local.yml beside the file is merged in before validation
 (lib/config_overlay.py). The optional wait_brief section names the LLM
-endpoint that summarizes wait briefs; absent means off.
+endpoint that summarizes wait briefs; absent means off. The optional
+security_scan section names the LLM endpoint that scans diffs, and the
+optional change_classifier section names the one the shadow change
+classifier calls; absent or mode off means off for both.
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ import yaml
 
 from lib.config_overlay import apply_overlay
 from lib.dashboard_config import DashboardConfig, parse_dashboard
-from lib.factory_md import QA_RUNNERS, HoldConfig, QaConfig
+from lib.factory_md import QA_RUNNERS, HoldConfig, QaConfig, _typed
 from lib.job_state import (
     DEFAULT_DRIVER_WAKE_MINUTES,
     DEFAULT_RELEASE_CLAIMED_MINUTES,
@@ -59,6 +62,9 @@ DEFAULT_TUNNEL_ALERT_MINUTES = 30
 WAIT_BRIEF_TIMEOUT_SECONDS = 10
 WAIT_BRIEF_TIMEOUT_MIN = 1
 WAIT_BRIEF_TIMEOUT_MAX = 30
+LLM_BLOCK_TIMEOUT_SECONDS = 30
+LLM_BLOCK_TIMEOUT_MIN = 1
+LLM_BLOCK_TIMEOUT_MAX = 60
 
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _ISSUE_REF = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})$")
@@ -73,10 +79,7 @@ _PUBLIC_URL = re.compile(
     r"(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~-]+)+$"
 )
 _BIND = re.compile(r"^(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<v4>[0-9.]+)):(?P<port>[0-9]{1,5})$")
-_TOP_KEYS = {
-    "poll_seconds",
-    "job_timeout",
-    "projects",
+TRUST_KEYS = (
     "linear",
     "grok",
     "driver",
@@ -85,16 +88,17 @@ _TOP_KEYS = {
     "trusted_linear_users",
     "dashboard",
     "linear_webhook",
-    "job_states",
     "refused_harnesses",
     "approver_logins",
     "approver_linear_users",
     "approver_gh_config_dir",
     "github_app",
     "poller_reads_app",
-    "qa",
     "wait_brief",
-}
+    "security_scan",
+    "change_classifier",
+)
+_TOP_KEYS = {*TRUST_KEYS, "poll_seconds", "job_timeout", "projects", "job_states", "qa"}
 _QA_KEYS = {"max_cloud_lanes", "shares_usage_with"}
 DEFAULT_MAX_CLOUD_LANES = 10
 _GITHUB_APP_KEYS = {"enabled", "apps", "default_app"}
@@ -110,22 +114,17 @@ _JOB_STATES_KEYS = {
 _LINEAR_WEBHOOK_KEYS = {
     "bind", "path", "secret_file", "reconcile_seconds", "public_url", "tunnel_alert_minutes",
 }
+_PROJECT_TRUST_KEYS = (
+    "repo", "factory_ref", "linear_project_id", "linear_project_ids", "grok_bot",
+    "ready_starts_review", "driver_inbox", "grok_webhook", "qa_storage", "devices",
+)
 _PROJECT_KEYS = {
-    "repo",
+    *_PROJECT_TRUST_KEYS,
     "job_timeout",
-    "factory_ref",
-    "linear_project_id",
-    "linear_project_ids",
-    "grok_bot",
     "linear_ready_for_review",
     "linear_handoff_states",
     "linear_rework_states",
-    "ready_starts_review",
     "intake",
-    "driver_inbox",
-    "grok_webhook",
-    "qa_storage",
-    "devices",
 }
 _QA_STORAGE_KEYS = {
     "bucket", "region", "endpoint", "access_key_env", "secret_key_env", "evidence_root",
@@ -135,18 +134,21 @@ _QA_STORAGE_REQUIRED = ("bucket", "region", "access_key_env", "secret_key_env", 
 _LINKABLE_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 _BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 _REGION = re.compile(r"^[a-z0-9-]{1,32}$")
-_INTAKE_KEYS = {
+_INTAKE_TRUST_KEYS = (
     "label",
     "natural_label",
     "linear_state",
     "natural_linear_state",
     "trusted",
+    "linear_assignees",
+    "base_branches",
+)
+_INTAKE_KEYS = {
+    *_INTAKE_TRUST_KEYS,
     "priority_labels",
     "priority_from_linear",
     "critical_path_order",
     "capacity_share",
-    "linear_assignees",
-    "base_branches",
 }
 DEFAULT_INTAKE_LABEL = "factory:ready"
 DEFAULT_NATURAL_INTAKE_LABEL = "factory:idea"
@@ -254,6 +256,22 @@ class WaitBriefConfig:
     api_key_env: str
     model: str
     timeout_seconds: int = WAIT_BRIEF_TIMEOUT_SECONDS
+
+
+@dataclass(frozen=True)
+class SecurityScanSettings:
+    endpoint: str
+    api_key_env: str
+    model: str
+    timeout_seconds: int = LLM_BLOCK_TIMEOUT_SECONDS
+
+
+@dataclass(frozen=True)
+class ChangeClassifierSettings:
+    base_url: str
+    api_key_env: str
+    model: str
+    timeout_seconds: int = LLM_BLOCK_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -371,6 +389,10 @@ class OrchConfig:
     approver_gh_config_dir: Path | None = None
     qa: QaWorkerConfig = field(default_factory=QaWorkerConfig)
     wait_brief: WaitBriefConfig | None = None
+    security_scan: SecurityScanSettings | None = None
+    security_scan_key_env: str | None = None
+    change_classifier: ChangeClassifierSettings | None = None
+    change_classifier_key_env: str | None = None
 
     @property
     def secret_env_names(self) -> tuple[str, ...]:
@@ -389,6 +411,10 @@ class OrchConfig:
             names.extend((self.claude.fire_url_env, self.claude.fire_token_env))
         if self.wait_brief is not None:
             names.append(self.wait_brief.api_key_env)
+        if self.security_scan_key_env is not None:
+            names.append(self.security_scan_key_env)
+        if self.change_classifier_key_env is not None:
+            names.append(self.change_classifier_key_env)
         return tuple(dict.fromkeys(names))
 
 
@@ -598,6 +624,58 @@ def resolve_job_timeout(config: OrchConfig, repo: str) -> int:
     return DEFAULT_JOB_TIMEOUT_MINUTES
 
 
+def trust_values(raw_yaml_text: str) -> dict[str, object] | None:
+    """Return type-sensitive hold inputs, or None for unreadable YAML."""
+    try:
+        data = load_yaml(raw_yaml_text)
+        return _trust_sections(data) if isinstance(data, dict) else None
+    except (yaml.YAMLError, RecursionError):
+        return None
+
+
+def _known_mapping(value: object, keys: set[str]) -> bool:
+    return isinstance(value, dict) and value.keys() <= keys
+
+
+def _trust_sections(data: dict) -> dict[str, object]:
+    projects = data.get("projects", [])
+    qa = data.get("qa", {})
+    if (
+        data.keys() - _TOP_KEYS
+        or not _known_mapping(qa, _QA_KEYS)
+        or not _known_mapping(qa.get("shares_usage_with", {}), set(QA_RUNNERS))
+        or not _known_mapping(data.get("job_states", {}), _JOB_STATES_KEYS)
+        or not isinstance(projects, list)
+    ):
+        return {"unknown_schema": _typed(data)}
+    values = {key: _typed(data[key]) for key in TRUST_KEYS if key in data}
+    entries = []
+    for project in projects:
+        if not _known_mapping(project, _PROJECT_KEYS):
+            return {"unknown_schema": _typed(data)}
+        intake = project.get("intake", {})
+        storage = project.get("qa_storage", {})
+        if not _known_mapping(intake, _INTAKE_KEYS) or not _known_mapping(storage, _QA_STORAGE_KEYS):
+            return {"unknown_schema": _typed(data)}
+        entry = {key: _typed(project[key]) for key in _PROJECT_TRUST_KEYS if key in project}
+        if "intake" in project:
+            entry["intake"] = {key: _typed(intake[key]) for key in _INTAKE_TRUST_KEYS if key in intake}
+        entries.append(entry)
+    values["projects"] = entries
+    return values
+
+
+def trust_changed(base_text: str | None, head_text: str | None) -> bool | None:
+    if base_text is None or head_text is None:
+        present = head_text if base_text is None else base_text
+        return True if present is not None and trust_values(present) is not None else None
+    base = trust_values(base_text)
+    head = trust_values(head_text)
+    if base is None or head is None:
+        return None
+    return "unknown_schema" in base or "unknown_schema" in head or base != head
+
+
 def load_orch_yml(
     path: Path,
     *,
@@ -674,6 +752,8 @@ def _validate(
     linear = _linear(data, findings)
     grok = _grok(data, findings)
     wait_brief = _wait_brief(data, findings)
+    security_scan, security_scan_key_env = _security_scan(data, findings)
+    change_classifier, change_classifier_key_env = _change_classifier(data, findings)
     driver = _driver(data, findings)
     claude = _claude(data, findings)
     if driver == "claude" and data.get("claude") is None:
@@ -750,6 +830,10 @@ def _validate(
             approver_gh_config_dir=approver_gh_config_dir,
             qa=qa,
             wait_brief=wait_brief,
+            security_scan=security_scan,
+            security_scan_key_env=security_scan_key_env,
+            change_classifier=change_classifier,
+            change_classifier_key_env=change_classifier_key_env,
         ),
         findings,
     )
@@ -1827,6 +1911,64 @@ def _wait_brief(data: dict, findings: list[Finding]) -> WaitBriefConfig | None:
     return WaitBriefConfig(endpoint, api_key_env, model, timeout)
 
 
+def _security_scan(
+    data: dict, findings: list[Finding]
+) -> tuple[SecurityScanSettings | None, str | None]:
+    fields, key_env = _llm_block(data, "security_scan", "endpoint", "report", findings)
+    return (None if fields is None else SecurityScanSettings(*fields)), key_env
+
+
+def _change_classifier(
+    data: dict, findings: list[Finding]
+) -> tuple[ChangeClassifierSettings | None, str | None]:
+    fields, key_env = _llm_block(data, "change_classifier", "base_url", "shadow", findings)
+    return (None if fields is None else ChangeClassifierSettings(*fields)), key_env
+
+
+def _llm_block(
+    data: dict, name: str, url_key: str, live_mode: str, findings: list[Finding]
+) -> tuple[tuple[str, str, str, int] | None, str | None]:
+    value = data.get(name)
+    if value is None:
+        return None, None
+    if not isinstance(value, dict):
+        findings.append(Finding("error", f"{name} must be a mapping"))
+        return None, None
+    before = len(findings)
+    _unknown_keys(value, {"mode", url_key, "api_key_env", "model", "timeout_seconds"}, name, findings)
+    # YAML 1.1 loads a bare `off` as False.
+    mode = value.get("mode", "off")
+    if mode is False:
+        mode = "off"
+    if mode not in ("off", live_mode):
+        findings.append(Finding("error", f"{name}.mode must be off or {live_mode}"))
+    required = mode == live_mode
+    url = value.get(url_key)
+    if (required or url_key in value) and not _https_url(url):
+        findings.append(Finding("error", f"{name}.{url_key} must be an https URL"))
+    api_key_env = value.get("api_key_env")
+    if required or "api_key_env" in value:
+        api_key_env = _env_name(api_key_env, f"{name}.api_key_env", findings)
+    model = value.get("model")
+    if (required or "model" in value) and (
+        not isinstance(model, str) or _MODEL.fullmatch(model) is None
+    ):
+        findings.append(Finding("error", f"{name}.model must be a model name"))
+    timeout = value.get("timeout_seconds", LLM_BLOCK_TIMEOUT_SECONDS)
+    if not is_strict_int(timeout) or not LLM_BLOCK_TIMEOUT_MIN <= timeout <= LLM_BLOCK_TIMEOUT_MAX:
+        findings.append(
+            Finding(
+                "error",
+                f"{name}.timeout_seconds must be an integer from {LLM_BLOCK_TIMEOUT_MIN} to {LLM_BLOCK_TIMEOUT_MAX}",
+            )
+        )
+    if len(findings) > before:
+        return None, None
+    if not required:
+        return None, api_key_env
+    return (url, api_key_env, model, timeout), api_key_env
+
+
 def _driver(data: dict, findings: list[Finding]) -> Driver:
     value = data.get("driver", "grok")
     if value in ("grok", "claude", "pull"):
@@ -1981,15 +2123,18 @@ def _evidence_base(value: object) -> str | None:
 
 
 def _https_url(value: object) -> bool:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or any(c.isspace() or not c.isprintable() for c in value):
         return False
     try:
         parts = urlsplit(value)
         port = parts.port
     except ValueError:
         return False
+    # urllib percent-decodes the authority before http.client parses its port,
+    # so an escape there would bypass every rule below.
     return (
         parts.scheme == "https"
+        and "%" not in parts.netloc
         and port != 0
         and bool(parts.hostname)
         and not parts.username

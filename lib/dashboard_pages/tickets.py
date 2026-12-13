@@ -5,7 +5,9 @@ import re
 from collections import Counter
 from typing import NamedTuple
 
-from lib.dashboard_flow import NOT_FACTORY_STEPS, PHASE_OVERRIDES, PHASES, PIPELINE, ticket_phase, ticket_phases
+from lib.dashboard_flow import (
+    EARNED_IN, NOT_FACTORY_STEPS, PHASE_OVERRIDES, PHASES, PIPELINE, ticket_phase, ticket_phases,
+)
 from lib.dashboard_pages.backlog import FEEDER_WAITING
 from lib.dashboard_pages.common import (
     _BOTS, _JOB_STATE, _chip, _e, _num, _panel, _short, _span, _thread_key, checks_named, duration, px_job_strip,
@@ -87,6 +89,7 @@ def board_constants() -> dict:
     return {
         "columns": COLUMNS, "names": COLUMN_NAMES, "phases": PHASES, "overrides": PHASE_OVERRIDES,
         "not_factory_steps": sorted(NOT_FACTORY_STEPS),
+        "earned_in": [{"from": a, "to": b, "need": need} for (a, b), need in EARNED_IN.items()],
         "chips": JOB_CHIPS, "kinds": CARD_KINDS, "cap": CAP, "shelf_newest": SHELF_NEWEST, "shelf_page": SHELF_PAGE,
         "shelf_phone": SHELF_PHONE, "find_max": FIND_MAX, "stopped_window": STOPPED_WINDOW_SECONDS,
         "glyphs": {phase: _phase_glyph(phase) for phase in PHASE_GLYPH},

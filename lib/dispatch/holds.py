@@ -607,6 +607,7 @@ class HoldCoordinator:
             changed_files=ticket.changed_files,
             label_events=ticket.label_events,
             factory_md_trust_changed=ticket.factory_md_trust_changed,
+            orch_yml_trust_changed=ticket.orch_yml_trust_changed,
             comments=ticket.comments,
             approver_allowed=bool(allowed_approvers),
             covers=covers,

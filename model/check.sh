@@ -2,7 +2,7 @@
 # /statechart check for the section 4 ticket loop.
 # Phase 1 and the T9-enabled model must pass TLC. The drawing configs must
 # match the section 4.1 state names.
-# "safety" runs steps 1-19, "liveness" runs 20-21, and neither runs all.
+# "safety" runs steps 1-20, "liveness" runs 21-22, and neither runs all.
 set -eu
 
 usage() {
@@ -197,7 +197,7 @@ expect_clean() {
 }
 
 _safety_step_1() {
-  echo "1/21 phase 1 model (T9 off)"
+  echo "1/22 phase 1 model (T9 off)"
   run_statechart "$root/model/Orchestrator.cfg"
   expect_clean "phase 1" 0
   grep -q '^## Rules that hold$' "$RUN_OUT/report.md" || fail "phase 1 report has no holding rules"
@@ -211,8 +211,11 @@ _safety_step_1() {
   grep -q 'QaRunsInReview' "$RUN_OUT/report.md" || fail "phase 1 report did not check QaRunsInReview"
   grep -q 'VisualHoldNeedsOk' "$RUN_OUT/report.md" || fail "phase 1 report did not check VisualHoldNeedsOk"
   grep -q 'RebaseDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseDecided"
+  grep -q 'RebaseReturns' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseReturns"
+  grep -q 'UpdateDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check UpdateDecided"
   grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "phase 1 report did not check RepeatDecided"
   grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseSpendsNoRound"
+  grep -q 'UpdateSpendsNoRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check UpdateSpendsNoRound"
   grep -q 'RebaseKeepsExtra' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseKeepsExtra"
   grep -q 'RebaseReviewsAtR' "$RUN_OUT/report.md" || fail "phase 1 report did not check RebaseReviewsAtR"
   grep -q 'RepeatCountsStoppedRound' "$RUN_OUT/report.md" || fail "phase 1 report did not check RepeatCountsStoppedRound"
@@ -234,13 +237,16 @@ _safety_step_1() {
 }
 
 _safety_step_2() {
-  echo "2/21 model with T9 enabled"
+  echo "2/22 model with T9 enabled"
   run_statechart "$root/model/OrchestratorAll.cfg"
   expect_clean "T9-enabled" 0
   grep -q 'T9Decided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check T9Decided"
   grep -q 'RebaseDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseDecided"
+  grep -q 'RebaseReturns' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseReturns"
+  grep -q 'UpdateDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check UpdateDecided"
   grep -q 'RepeatDecided' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RepeatDecided"
   grep -q 'RebaseSpendsNoRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseSpendsNoRound"
+  grep -q 'UpdateSpendsNoRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check UpdateSpendsNoRound"
   grep -q 'RebaseKeepsExtra' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseKeepsExtra"
   grep -q 'RebaseReviewsAtR' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RebaseReviewsAtR"
   grep -q 'RepeatCountsStoppedRound' "$RUN_OUT/report.md" || fail "T9-enabled report did not check RepeatCountsStoppedRound"
@@ -263,8 +269,8 @@ _safety_step_2() {
   fi
 }
 
-_safety_steps_3_to_15() {
-  echo "3/21 phase 1 chart"
+_safety_steps_3_to_16() {
+  echo "3/22 phase 1 chart"
   run_statechart "$root/model/chart.cfg"
   expect_clean "phase 1 chart" 0
   got=$(state_labels "$RUN_OUT/chart.mmd")
@@ -275,7 +281,7 @@ _safety_steps_3_to_15() {
   fi
   grep -q 'kind=go' "$RUN_OUT/chart.mmd" || fail "phase 1 chart has no kind=go handoff"
 
-  echo "4/21 section 4.1 chart"
+  echo "4/22 section 4.1 chart"
   run_statechart "$root/model/chart-all.cfg"
   expect_clean "section 4.1 chart" 0
   got=$(state_labels "$RUN_OUT/chart.mmd")
@@ -301,68 +307,92 @@ _safety_steps_3_to_15() {
   grep -q 'APPROVE with QA FAIL at the cap' "$RUN_OUT/chart.mmd" || fail "chart is missing the QA FAIL cap"
   grep -q 'QA drift FAIL' "$RUN_OUT/chart.mmd" || fail "chart is missing the QA drift park"
   grep -q "QA PASS with visual evidence, held for an approver's OK" "$RUN_OUT/chart.mmd" || fail "chart is missing the visual QA hold"
+  grep -q 'PR waiting on an approver conflicts with base' "$RUN_OUT/chart.mmd" || fail "chart is missing the waiting-external update"
+  grep -q 'trivial update, approval carried, back to waiting on an approver' "$RUN_OUT/chart.mmd" || fail "chart is missing the update's return to waiting-external"
+  grep -q "update's ready on red CI, CI fix" "$RUN_OUT/chart.mmd" || fail "chart is missing the update CI fix"
+  grep -q 'trusted kind=go during an update, queue plan' "$RUN_OUT/chart.mmd" || fail "chart is missing the update go to planning"
+  grep -q 'trusted kind=go during an update, queue build' "$RUN_OUT/chart.mmd" || fail "chart is missing the update go to building"
+  grep -q 'the update job asks a question' "$RUN_OUT/chart.mmd" || fail "chart is missing the update question"
+  grep -q 'answer, the update resumes' "$RUN_OUT/chart.mmd" || fail "chart is missing the update resume"
+  edges=$(awk '
+    $1 ~ /^s[0-9]+:$/ { names[$1] = $2 }
+    $2 == "-->" { $1 = names[$1 ":"]; $3 = names[$3]; print }
+  ' "$RUN_OUT/chart.mmd")
+  for target in awaiting-ok handed-off merge-queue waiting-external; do
+    echo "$edges" | grep -q "^fixing --> $target rebase changed nothing or retarget carried, approval restored" ||
+      fail "chart is missing the rebase return to $target"
+  done
+  echo "$edges" | grep -q '^fixing --> capped rebase done, back to capped' || fail "chart is missing the rebase return to capped"
+  if echo "$edges" | grep -q '^stuck --> updating '; then
+    fail "chart draws the stuck update retry"
+  fi
   drawn=$(mktemp)
   add_ci_red_self_loops "$RUN_OUT/chart.mmd" >"$drawn"
   diff -u "$root/model/chart.mmd" "$drawn" || fail "model/chart.mmd is not the section 4.1 chart"
 
-  echo "5/21 fixture omitting T1"
+  echo "5/22 fixture omitting T1"
   run_statechart "$root/model/fixtures/omit-t1.cfg"
   expect_clean "omit-t1" 1
   expect_break "omit-t1" T1KindGo questions
 
-  echo "6/21 fixture omitting T1P"
+  echo "6/22 fixture omitting T1P"
   run_statechart "$root/model/fixtures/omit-t1p.cfg"
   expect_clean "omit-t1p" 1
   expect_break "omit-t1p" T1PDecided planning
 
-  echo "7/21 fixture dropping the covered guard on ship = merge"
+  echo "7/22 fixture dropping the covered guard on ship = merge"
   run_statechart "$root/model/fixtures/omit-ship-guard.cfg"
   expect_clean "omit-ship-guard" 1
   expect_break "omit-ship-guard" ShipPinnedToCoveredHead merged
 
-  echo "8/21 fixture dropping the QA guard on APPROVE"
+  echo "8/22 fixture dropping the QA guard on APPROVE"
   run_statechart "$root/model/fixtures/omit-qa-guard.cfg"
   expect_clean "omit-qa-guard" 1
   expect_break "omit-qa-guard" ShipNeedsCoveredQa merged
 
-  echo "9/21 fixture dropping the visual guard on ship = merge"
+  echo "9/22 fixture dropping the visual guard on ship = merge"
   run_statechart "$root/model/fixtures/omit-visual-guard.cfg"
   expect_clean "omit-visual-guard" 1
   expect_break "omit-visual-guard" VisualHoldNeedsOk merged
 
-  echo "10/21 fixture omitting TRB"
+  echo "10/22 fixture omitting TRB"
   run_statechart "$root/model/fixtures/omit-trb.cfg"
   expect_clean "omit-trb" 1
   expect_break "omit-trb" RebaseDecided review
 
-  echo "11/21 fixture dropping the stacked guard on ship = merge"
+  echo "11/22 fixture dropping the stacked guard on ship = merge"
   run_statechart "$root/model/fixtures/omit-stack-guard.cfg"
   expect_clean "omit-stack-guard" 1
   expect_break "omit-stack-guard" NoShipIntoParent merged
 
-  echo "12/21 fixture letting a held stacked child start a job"
+  echo "12/22 fixture letting a held stacked child start a job"
   run_statechart "$root/model/fixtures/omit-hold-guard.cfg"
   expect_clean "omit-hold-guard" 1
   expect_break "omit-hold-guard" StackHeldStartsNoJob ship
 
-  echo "13/21 fixture omitting TST"
+  echo "13/22 fixture omitting TST"
   run_statechart "$root/model/fixtures/omit-tst.cfg"
   expect_clean "omit-tst" 1
   expect_break "omit-tst" StackDecided ship
 
-  echo "14/21 fixture letting the scoped review spend a round"
+  echo "14/22 fixture letting the scoped review spend a round"
   run_statechart "$root/model/fixtures/omit-stack-round.cfg"
   expect_clean "omit-stack-round" 1
   expect_break "omit-stack-round" StackSpendsNoRound review
 
-  echo "15/21 fixture dropping the stall on a second flat round"
+  echo "15/22 fixture dropping the stall on a second flat round"
   run_statechart "$root/model/fixtures/omit-stall.cfg"
   expect_clean "omit-stall" 1
   expect_break "omit-stall" StalledStops fixing
+
+  echo "16/22 fixture omitting TU"
+  run_statechart "$root/model/fixtures/omit-tu.cfg"
+  expect_clean "omit-tu" 1
+  expect_break "omit-tu" UpdateDecided updating
 }
 
-_safety_step_16() {
-  echo "16/21 convergence against the REVISEs of earlier rounds"
+_safety_step_17() {
+  echo "17/22 convergence against the REVISEs of earlier rounds"
   run_statechart "$root/model/Convergence.cfg" "$root/model/Convergence.tla"
   expect_clean "convergence probe" 0
   for rule in EarlierRevises RebaseReviewGetsNoRound; do
@@ -373,13 +403,13 @@ _safety_step_16() {
   fi
 }
 
-_safety_steps_17_to_19() {
-  echo "17/21 fixture dropping the CI guard on APPROVE"
+_safety_steps_18_to_20() {
+  echo "18/22 fixture dropping the CI guard on APPROVE"
   run_statechart "$root/model/fixtures/omit-ci-guard.cfg"
   expect_clean "omit-ci-guard" 1
   expect_break "omit-ci-guard" ShipNeedsGreenCi ship
 
-  echo "18/21 CI and the red gate across same-head resumes and round grants"
+  echo "19/22 CI and the red gate across same-head resumes and round grants"
   run_statechart "$root/model/CiResume.cfg" "$root/model/CiResume.tla"
   expect_clean "CI resume probe" 0
   for rule in ShipOnlyOnGreenHead GateCountsRedHeads ThirdRedStops; do
@@ -389,7 +419,7 @@ _safety_steps_17_to_19() {
     fail "CI resume probe report contains a broken rule"
   fi
 
-  echo "19/21 model transitions export"
+  echo "20/22 model transitions export"
   if [ "$check_mode" -eq 1 ]; then
     python3 -I "$root/model/export_transitions.py" --check --tla2tools "$TLA2TOOLS"
   else
@@ -398,18 +428,18 @@ _safety_steps_17_to_19() {
 }
 
 # Each TLC invocation runs with -workers 1; fan out the four independent
-# safety lanes across the 4 runner vCPUs and replay output in 1..19 order.
+# safety lanes across the 4 runner vCPUs and replay output in 1..20 order.
 check_safety() {
   safety_dir=$(mktemp -d)
   ( _safety_step_1 ) >"$safety_dir/1.out" 2>"$safety_dir/1.err" &
   p1=$!
   ( _safety_step_2 ) >"$safety_dir/2.out" 2>"$safety_dir/2.err" &
   p2=$!
-  ( _safety_step_16 ) >"$safety_dir/16.out" 2>"$safety_dir/16.err" &
+  ( _safety_step_17 ) >"$safety_dir/17.out" 2>"$safety_dir/17.err" &
   p3=$!
   (
-    _safety_steps_3_to_15 >"$safety_dir/3_15.out" 2>"$safety_dir/3_15.err" &&
-      _safety_steps_17_to_19 >"$safety_dir/17_19.out" 2>"$safety_dir/17_19.err"
+    _safety_steps_3_to_16 >"$safety_dir/3_16.out" 2>"$safety_dir/3_16.err" &&
+      _safety_steps_18_to_20 >"$safety_dir/18_20.out" 2>"$safety_dir/18_20.err"
   ) &
   p4=$!
 
@@ -419,7 +449,7 @@ check_safety() {
   wait "$p3" || rc=1
   wait "$p4" || rc=1
 
-  for seg in 1 2 3_15 16 17_19; do
+  for seg in 1 2 3_16 17 18_20; do
     if [ -f "$safety_dir/$seg.out" ]; then
       cat "$safety_dir/$seg.out"
     fi
@@ -434,7 +464,7 @@ check_safety() {
 }
 
 check_liveness() {
-  echo "20/21 liveness under weak fairness"
+  echo "21/22 liveness under weak fairness"
   run_statechart "$root/model/OrchestratorLiveness.cfg"
   expect_clean liveness 0
   for rule in NoSilentStall WaitingHasEscape; do
@@ -448,7 +478,7 @@ check_liveness() {
   fi
 
   # A lasso has no single end state, so only the break itself is checked.
-  echo "21/21 fixture with no fairness"
+  echo "22/22 fixture with no fairness"
   run_statechart "$root/model/fixtures/no-fairness.cfg"
   expect_clean no-fairness 1
   grep -q '^## NoSilentStall breaks$' "$RUN_OUT/report.md" || fail "no-fairness did not break NoSilentStall"

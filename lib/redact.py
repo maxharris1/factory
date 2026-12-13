@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Sequence
 
 _URL = re.compile(r"(?i)\b[a-z][a-z0-9+.\-]*://[^\s'\"<>]+")
-_USERINFO = re.compile(r"[^\s:/@'\"]+:[^\s/@'\"]+@[A-Za-z0-9.\-]+")
+_USERINFO = re.compile(r"[^\s:/@'\"]+(:[^\s/@'\"]+@[A-Za-z0-9.\-]+)?")
 # The optional quote after a name catches JSON and repr keys ("token": ...).
 _AUTH_HEADER = re.compile(
     r"(?i)\b((?:proxy-)?authorization|x-api-key|api-key|cookie|set-cookie)"
@@ -39,7 +39,7 @@ _SECRET_ASSIGNMENT = re.compile(
     # or a bare value.
     r"(\"(?:[^\"\\\n]|\\.)*\"?|'(?:[^'\\\n]|\\.)*'?|[^\s,;}\]]+)"
 )
-_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+(@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,})?")
 # 32+ token characters; _opaque keeps ones that read like names, not keys.
 _OPAQUE = re.compile(r"(?<![A-Za-z0-9_\-+/=])[A-Za-z0-9_\-+/=]{32,}")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -70,6 +70,10 @@ Rule = Callable[[re.Match[str]], "tuple[int, str] | None"]
 
 def _whole(marker: str) -> Rule:
     return lambda match: (0, marker)
+
+
+def _with_address_suffix(marker: str) -> Rule:
+    return lambda match: (0, marker) if match[1] else None
 
 
 def _scheme_token(match: re.Match[str]) -> tuple[int, str] | None:
@@ -107,8 +111,8 @@ _RULES = (
     (_AUTH_HEADER, _auth_header),
     (_SCHEME_TOKEN, _scheme_token),
     (_KNOWN_TOKEN, _whole("[redacted-token]")),
-    (_USERINFO, _whole("[redacted-credentials]")),
-    (_EMAIL, _whole("[redacted-email]")),
+    (_USERINFO, _with_address_suffix("[redacted-credentials]")),
+    (_EMAIL, _with_address_suffix("[redacted-email]")),
     (_SECRET_ASSIGNMENT, _assignment),
     (_OPAQUE, _opaque),
 )

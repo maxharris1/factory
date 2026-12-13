@@ -1,11 +1,17 @@
-"""Score offline classifier predictions against a labeled escaped-defect corpus."""
-
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+import subprocess
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+
+from lib import epoch, eval_report, post_ship, report_measures, types
+from lib.handoff import HEAD_SHA
+from lib.redact import redact
 
 LABELS = frozenset({"positive", "negative"})
 SOURCES = frozenset({"revert", "main-fix", "regression-fix", "overruled-hold", "clean-shipped"})
@@ -14,6 +20,120 @@ RATIOS = ("recall", "precision", "f1", "fp_rate")
 
 class EvalCorpusError(Exception):
     pass
+
+
+def _source(outcome: post_ship.Outcome, overruled: bool, cutoff: float) -> str | None:
+    if outcome.revert:
+        return "revert"
+    if outcome.main_break:
+        return "main-fix"
+    if outcome.regressed:
+        return "regression-fix"
+    if overruled:
+        return "overruled-hold"
+    return "clean-shipped" if outcome.settled_at <= cutoff else None
+
+
+def _overruled(connection: sqlite3.Connection, schema: post_ship.Schema) -> set[post_ship.Key]:
+    if not {"repo", "ticket_id", "outcome"} <= schema.get("review_events", set()):
+        return set()
+    return {
+        (repo, str(ticket))
+        for repo, ticket in connection.execute(
+            "SELECT lower(repo), ticket_id FROM review_events WHERE outcome = 'overruled-finding'"
+        )
+    }
+
+
+def _titles(connection: sqlite3.Connection, schema: post_ship.Schema) -> dict[post_ship.Key, str]:
+    if not {"repo", "ticket_id", "title"} <= schema.get("feeder_items", set()):
+        return {}
+    return {
+        (repo, str(ticket)): title or ""
+        for repo, ticket, title in connection.execute(
+            "SELECT lower(repo), ticket_id, min(title) FROM feeder_items "
+            "WHERE ticket_id IS NOT NULL GROUP BY lower(repo), ticket_id"
+        )
+    }
+
+
+def _git_show(repo: Path, head: str) -> tuple[str, list[str]] | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), "show", "-z", "--no-renames", "--name-only", "--format=%s", head],
+            capture_output=True,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    subject, _, names = result.stdout.decode("utf-8", errors="replace").partition("\0")
+    files = names.removeprefix("\n").split("\0")
+    return subject, sorted(redact(name) for name in files if name)
+
+
+def export_records(
+    db: Path, since: str | None = None, until: str | None = None, git_repo: Path | None = None
+) -> list[dict]:
+    window = eval_report.metric_window(since, until)
+    with closing(eval_report.open_snapshot(db)) as connection:
+        epoch.register(connection)
+        schema = report_measures.snapshot_schema(connection)
+        if not schema.keys() & {"feeder_items", "feeder_main_fix", "shipped_outcomes", "review_events"}:
+            return []
+        moves = report_measures.ticket_moves(connection, schema)
+        ships = {key: at for key, at in report_measures.ship_times(moves).items() if window.contains(at)}
+        if not ships:
+            return []
+        cutoff = window.until if window.until is not None else max(rows[-1][1] for rows in moves.values())
+        heads = post_ship.merged_heads(connection, schema)
+        outcomes = post_ship.outcomes(connection, schema, ships, heads=heads)
+        overruled = _overruled(connection, schema)
+        titles = _titles(connection, schema)
+
+    records = []
+    for outcome in sorted(outcomes, key=lambda item: item.key):
+        source = _source(outcome, outcome.key in overruled, cutoff)
+        if source is None:
+            continue
+        repo, ticket = outcome.key
+        try:
+            types.repo_slug(repo)
+            types.ticket_id(ticket)
+        except ValueError:
+            raise EvalCorpusError("invalid repository or ticket id in snapshot") from None
+        merged = heads.get(outcome.key, "")
+        head = merged if HEAD_SHA.fullmatch(merged.lower()) else None
+        files: list[str] = []
+        summary = redact(titles.get(outcome.key, ""))
+        shown = _git_show(git_repo, head.lower()) if git_repo is not None and head else None
+        if shown is not None:
+            subject, files = shown
+            summary = summary or redact(subject)
+        records.append(
+            {
+                "id": f"{repo}#{ticket}",
+                "repo": repo,
+                "ticket_id": ticket,
+                "head": head,
+                "label": "negative" if source == "clean-shipped" else "positive",
+                "source": source,
+                "files": files,
+                "summary": summary,
+            }
+        )
+    return records
+
+
+def export(db: Path, out: Path, since: str | None, until: str | None, repo: Path | None = None) -> None:
+    records = export_records(db, since, until, repo)
+    if out.exists() and out.samefile(db):
+        raise EvalCorpusError("--out must differ from --db")
+    with out.open("w", encoding="utf-8", newline="\n") as handle:
+        for record in records:
+            handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
 
 
 @dataclass(frozen=True)

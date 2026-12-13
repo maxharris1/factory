@@ -1,7 +1,7 @@
 """Per-job CLI telemetry: the harness's event stream, summarized (issue #93).
 
-`orch job run` (lib/cli.py, lib/job_run.py) runs the harness with its
-stdout on a pipe and hands the pipe to a `Session` here:
+`orch job run` (lib/commands/job_run.py, lib/job_run.py) runs the harness
+with its stdout on a pipe and hands the pipe to a `Session` here:
 
 * `stream_flags` adds the fixed stream flags to the bot's own command:
   Claude Code (`claude -p ...`) gets `--output-format stream-json --verbose`

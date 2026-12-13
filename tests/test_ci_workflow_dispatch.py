@@ -9,7 +9,8 @@ import pytest
 
 from lib.dispatch.ci_board import record
 from lib.dispatch.types import ci_required
-from lib.github_actions import GhResult
+from lib.github_actions import CheckFacts, GhResult
+from lib.poll.graphql import PullSnapshot
 from lib.poll_source import LivePollSource
 from tests.test_github_actions import (
     CHECKS,
@@ -546,13 +547,15 @@ def test_last_read_cache_invalidates_when_required_checks_change() -> None:
     source = LivePollSource(config(), gh_runner=gh)
     project = config().projects[0]
     first_factory = source._factory(project)
-    first = source._github_ticket(project, first_factory, "12", probed="fp-1")
+    pull = source._github_pull(project.repo, "12")
+    snapshot = PullSnapshot("12", "fp-1", pull, (), CheckFacts(gh.head, tuple(checks), {"total_count": 0}))
+    first = source._github_ticket(project, first_factory, "12", snapshot=snapshot)
     assert first.ci[gh.head].status == "success"
 
     # Change factory.md required_checks while probe fingerprint stays identical.
     source._ticket_cache.clear()
     second_factory = replace(first_factory, ci_required_checks=("probe",))
-    second = source._github_ticket(project, second_factory, "12", probed="fp-1")
+    second = source._github_ticket(project, second_factory, "12", snapshot=snapshot)
     assert second.ci[gh.head].status == "failure"
     assert [c.name for c in second.ci[gh.head].failed] == ["probe"]
 

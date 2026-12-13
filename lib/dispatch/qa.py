@@ -1572,7 +1572,8 @@ def _followed(row: sqlite3.Row, current_head: str | None) -> tuple[str, str | No
 
 
 def rule_run(
-    connection: sqlite3.Connection, run_id: str, *, ruling: str, by: str, at: float, reason: str | None
+    connection: sqlite3.Connection, run_id: str, *, ruling: str, by: str, at: float, reason: str | None,
+    request_id: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Rule one run by id, of any arm and ticket state: (previous ruling, error)."""
     connection.execute("BEGIN IMMEDIATE")
@@ -1583,17 +1584,19 @@ def rule_run(
         error = "not-reported"
     else:
         error = None
-        _set_ruling(connection, run_id, ruling, by, at, reason)
+        _set_ruling(connection, run_id, ruling, by, at, reason, request_id)
     connection.commit()
     return (None if row is None else row[1]), error
 
 
 def _set_ruling(
-    connection: sqlite3.Connection, run_id: str, ruling: str, by: str, at: float, reason: str | None
+    connection: sqlite3.Connection, run_id: str, ruling: str, by: str, at: float, reason: str | None,
+    request_id: str | None = None,
 ) -> None:
     connection.execute(
-        "UPDATE qa_runs SET ruling = ?, ruled_by = ?, ruled_at = ?, ruling_reason = ? WHERE run_id = ?",
-        (ruling, by, at, reason, run_id),
+        "UPDATE qa_runs SET ruling = ?, ruled_by = ?, ruled_at = ?, ruling_reason = ?, ruling_request = ?"
+        " WHERE run_id = ?",
+        (ruling, by, at, reason, request_id, run_id),
     )
 
 

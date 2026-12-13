@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from lib import attention, item_owner, project_rules, wait_brief
+from lib import attention, change_classifier, item_owner, project_rules, security_scan, wait_brief
 from lib.dispatch.helpers import _matching_head, preserve_finished_own_closes
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.pr_title import SOURCES_TABLE
@@ -651,6 +651,8 @@ class StateSchema:
             attention.ensure_table(connection)
             item_owner.ensure_table(connection)
             wait_brief.ensure_table(connection)
+            security_scan.ensure_table(connection)
+            change_classifier.ensure_table(connection)
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ci_silence (
@@ -781,6 +783,7 @@ class StateSchema:
                     "ruled_by": "TEXT",
                     "ruled_at": "REAL",
                     "ruling_reason": "TEXT",
+                    "ruling_request": "TEXT",
                     "evidence_dir": "TEXT",
                     "visual": "INTEGER NOT NULL DEFAULT 0",
                     "cause": "TEXT CHECK (cause IS NULL OR cause IN ('product', 'drift'))",
@@ -1140,6 +1143,7 @@ def _qa_runs_table(name: str) -> str:
             ruled_by TEXT,
             ruled_at REAL,
             ruling_reason TEXT,
+            ruling_request TEXT,
             evidence_dir TEXT,
             visual INTEGER NOT NULL DEFAULT 0,
             bucket_deleted_at REAL,

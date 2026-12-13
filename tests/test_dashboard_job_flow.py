@@ -10,6 +10,7 @@
 
 import re
 import sqlite3
+from itertools import pairwise, product
 from pathlib import Path
 
 import lib.dashboard_flow as flow
@@ -196,13 +197,41 @@ def test_a_lone_build_job_draws_the_start_hop_off_chart() -> None:
     assert result["visits"][1]["off_chart"] is True
 
 
-def test_a_bridge_never_passes_through_a_human_wait_state() -> None:
+def test_bridges_never_infer_human_waits_or_approval_only_edges() -> None:
     chart = flow.load_chart(CHART)
     names = [state["name"] for state in chart["states"]]
-    for a in names:
-        for b in names:
-            path = flow.chart_path(chart, [a, b])
-            assert HUMAN_WAITS.isdisjoint(path[1:-1]), (a, b, path)
+    for a, b in product(names, repeat=2):
+        path = flow.chart_path(chart, [a, b])
+        assert HUMAN_WAITS.isdisjoint(path[1:-1]), (a, b, path)
+        if len(path) > 2:
+            assert flow.EARNED_IN.keys().isdisjoint(pairwise(path)), path
+
+
+def test_observed_approval_only_edges_stay_direct() -> None:
+    chart = flow.load_chart(CHART)
+    for a, b in flow.EARNED_IN:
+        assert flow.chart_path(chart, [a, b]) == [a, b]
+
+
+def test_fix_to_build_remains_a_jump_without_a_merge_queue_visit() -> None:
+    jobs = [flow.JobStep("fix", "claude", 1000.0, None, None)]
+    result = flow.job_flow(flow.load_chart(CHART), jobs, "building", 2000.0)
+    assert result["path"] == ["intake", "fixing", "building"]
+    assert result["visits"][-1]["off_chart"]
+
+
+def test_clean_review_goes_through_ship_with_or_without_a_recorded_tail() -> None:
+    chart = flow.load_chart(CHART)
+    jobs = [
+        flow.JobStep("build", "claude", 1000.0, None, None),
+        flow.JobStep("review", "codex", 2000.0, None, None),
+    ]
+    for target in ("handed-off", "merge-queue", "awaiting-ok", "waiting-external"):
+        path = ["intake", "building", "review", "ship", target]
+        assert flow.job_flow(chart, jobs, target, 4000.0)["path"] == path
+        rows = [flow.Transition(target, "merged", 3000.0, "set-state")]
+        recorded = flow.job_flow(chart, jobs, "merged", 4000.0, rows)
+        assert recorded["path"] == [*path, "merged"]
 
 
 def test_a_visit_job_carries_its_recorded_duration_once_finished() -> None:

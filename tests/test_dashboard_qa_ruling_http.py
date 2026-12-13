@@ -21,16 +21,22 @@ def _rule(client: Client, run_id: str = QA_DETAIL_RUN, payload: dict | None = No
     return client.post(f"/api/qa/runs/{run_id}/ruling", RULING if payload is None else payload, **headers)
 
 
+def _queued(answer: tuple) -> bool:
+    status, body = answer
+    return status == 202 and body.keys() == {"queued", "id"} and body["queued"] is True
+
+
 def _spooled(spool: Path) -> list[Path]:
     return sorted(spool.iterdir())
 
 
 def test_an_approver_ruling_answers_202_and_spools_one_qa_ruling_request(qa_detail, spool: Path) -> None:
     client = qa_detail.start(spool=spool)
-    assert _rule(client) == (202, {"queued": True})
+    status, body = _rule(client)
+    assert status == 202 and body == {"queued": True, "id": json.loads(_spooled(spool)[0].read_bytes())["id"]}
 
     [written] = _spooled(spool)
-    assert written.suffix == ".json"
+    assert written.suffix == ".json" and written.stem == body["id"]
     request = json.loads(written.read_bytes())
     assert {key: request[key] for key in ("target", "run_id", "actor", "ruling", "reason")} == {
         "target": "qa-ruling", "run_id": QA_DETAIL_RUN, "actor": "maxharris1",
@@ -43,7 +49,7 @@ def test_an_approver_ruling_answers_202_and_spools_one_qa_ruling_request(qa_deta
 
 def test_a_right_ruling_without_a_reason_spools_no_reason(qa_detail, spool: Path) -> None:
     client = qa_detail.start(spool=spool)
-    assert _rule(client, payload={"ruling": "right"}) == (202, {"queued": True})
+    assert _queued(_rule(client, payload={"ruling": "right"}))
     [written] = _spooled(spool)
     request = json.loads(written.read_bytes())
     assert request["ruling"] == "right" and "reason" not in request
@@ -67,7 +73,7 @@ def test_a_bad_ruling_body_is_400_and_writes_nothing(qa_detail, spool: Path, pay
 
 def test_a_reason_of_2000_characters_is_accepted(qa_detail, spool: Path) -> None:
     client = qa_detail.start(spool=spool)
-    assert _rule(client, payload={"ruling": "wrong", "reason": "x" * 2000}) == (202, {"queued": True})
+    assert _queued(_rule(client, payload={"ruling": "wrong", "reason": "x" * 2000}))
     [written] = _spooled(spool)
     assert json.loads(written.read_bytes())["reason"] == "x" * 2000
 
@@ -134,7 +140,7 @@ def test_a_ruling_drops_the_cached_detail(qa_detail, spool: Path) -> None:
     _detail(client)
     assert qa_detail.calls["read_qa_run_detail"] == 1
 
-    assert _rule(client) == (202, {"queued": True})
+    assert _queued(_rule(client))
     read = qa_detail.calls["read_qa_run_detail"]
     _detail(client)
     assert qa_detail.calls["read_qa_run_detail"] == read + 1
@@ -142,7 +148,7 @@ def test_a_ruling_drops_the_cached_detail(qa_detail, spool: Path) -> None:
 
 def test_a_ruling_applied_after_a_refresh_shows_without_waiting_for_the_ttl(qa_detail, spool: Path) -> None:
     client = qa_detail.start(spool=spool)
-    assert _rule(client) == (202, {"queued": True})
+    assert _queued(_rule(client))
     assert _detail(client)["ruling"] is None
     assert _detail(client)["ruling"] is None
 
@@ -177,7 +183,7 @@ def test_a_read_that_began_before_a_ruling_does_not_refill_the_cache(qa_detail, 
     older.start()
     try:
         assert returning.wait(10)
-        assert _rule(second) == (202, {"queued": True})
+        assert _queued(_rule(second))
         assert len(_spooled(spool)) == 1
     finally:
         release.set()

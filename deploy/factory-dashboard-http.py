@@ -109,7 +109,8 @@ characters} from the signed-in approver under the POST /api/settings gate.
 A run id outside [0-9a-f]{32} is 400 bad-run-id, a bad body 400, an unknown
 run 404 not-found and a run that has not reported 409 not-reported.
 Otherwise it spools one qa-ruling request (actor = the session's login),
-drops the run's cached detail and answers 202 {"queued": true}. Without a
+drops the run's cached detail and answers 202 {"queued": true, "id"}; once
+applied, the run detail's ruling_request is that id. Without a
 spool or outside direct mode the route is 404 not-found.
 Without DASHBOARD_DB_PATH the direct-mode settings are ignored and nothing
 outside the standard library is imported unless DASHBOARD_STEER_SPOOL is set.
@@ -4063,7 +4064,7 @@ class SnapshotHandler(BaseHTTPRequestHandler):
                    "id": secrets.token_urlsafe(16), "actor": session.login}
         self.server.spool.submit(request, applied_ids(read_status(source)))
         source.forget_qa_run(run_id)
-        return 202, {"queued": True}, []
+        return 202, {"queued": True, "id": request["id"]}, []
 
     def _job_stream(self, actions: Actions, client_ip: str, job_id: str) -> None:
         if not self._require_replay_approver(actions, client_ip):

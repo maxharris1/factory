@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from tests.dashboard_test_support import needs_node
+from tests.test_dashboard_qa_run import (
+    GRADED,
+    HARNESS,
+    QA_SESSION,
+    RUN_ID,
+    SIGN_IN,
+    SIGN_OUT_AND_IN,
+    SUMMARY_SESSIONS,
+    _qa_cell,
+)
+from tests.test_dashboard_story import _patched
+
+HEAD = "7a" * 20
+SHOWN = {**GRADED, "head_parts": [HEAD[:20], HEAD[20:]], "head_sha_short": HEAD[:12]}
+HELD = {"state": "awaiting-ok", "wait": {"why": "visual-qa-review"}, "actions": ["ok", "request-changes", "rerun-qa"]}
+POSTED = {"status": 201, "body": {"url": "https://github.com/maxharris1/cleffy/pull/40#issuecomment-1"}}
+SIGN_HARNESS = _patched(HARNESS, [
+    ("        proof: ids['qa-proof']",
+     "        sign: (function () { const box = pick({cls: 'qa-sign'}); if (!box) return null;\n"
+     "          const buttons = []; (function walk(n) { if (n.tagName === 'button') buttons.push([n.textContent, n.className, !!n.disabled]);"
+     " n.children.forEach(walk); })(box);\n"
+     "          const kids = box.parentNode.children;\n"
+     "          return {text: box.textContent, html: box.html(), buttons, after: kids[kids.indexOf(box) - 1].className}; })(),\n"
+     "        ask: (function () { const box = pick({cls: 'qa-ask-box'});"
+     " return box ? {value: box.value, send: !!pick({button: 'Send'}).disabled} : null; })(),\n"
+     "        note: (function () { const n = pick({cls: 'qa-note'}); return n ? n.textContent : null; })(),\n"
+     "        noteInput: !!pick({cls: 'qa-note-in'}),\n"
+     "        focused: !!document.activeElement && document.activeElement.className,\n"
+     "        posts: (global.posts || []).slice(),\n"
+     "        proof: ids['qa-proof']"),
+    ("    } else if (kind === 'record') {",
+     "    } else if (kind === 'fill') {\n"
+     "      const node = pick(arg);\n"
+     "      if (!node) throw new Error('nothing to fill: ' + JSON.stringify(arg));\n"
+     "      node.focus();\n"
+     "      node.value = arg.text;\n"
+     "      fire(node, 'input');\n"
+     "    } else if (kind === 'record') {"),
+    ("    return Promise.resolve({ok: answer.status >= 200 && answer.status < 300, status: answer.status,"
+     " json: () => Promise.resolve(answer.body)});\n",
+     "    const res = {ok: answer.status >= 200 && answer.status < 300, status: answer.status,"
+     " json: () => Promise.resolve(answer.body)};\n"
+     "    if (answer.defer) return new Promise(r => (global.deferred = global.deferred || []).push(() => r(res)));\n"
+     "    return Promise.resolve(res);\n"),
+    ("    } else if (kind === 'record') {",
+     "    } else if (kind === 'release') {\n"
+     "      (global.deferred || []).splice(0).forEach(fn => fn());\n"
+     "      await new Promise(resolve => realSetTimeout(resolve, 20));\n"
+     "    } else if (kind === 'record') {"),
+    ("    if (path === '/api/settings')",
+     "    if (path === '/api/act') (global.posts = global.posts || []).push({method: opts.method,"
+     " csrf: opts.headers['X-Factory-CSRF'], body: JSON.parse(opts.body)});\n"
+     "    if (path === '/api/settings')"),
+])
+BUTTONS = ["Merge OK", "Request changes…", "Re-run QA"]
+
+
+def _held(tmp_path: Path, then: tuple = (), act: object = POSTED, ticket: dict = HELD, detail: dict = SHOWN,
+          session: dict = QA_SESSION, polls: int = 0, api: dict | None = None) -> list[dict]:
+    return _qa_cell(tmp_path, {"/api/session": session, f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": detail},
+                               "/api/act": act, **(api or {})}, polls=polls, then=then, harness=SIGN_HARNESS,
+                    ticket=ticket)
+
+
+def _click(button: str) -> list:
+    return ["click", {"button": button}]
+
+
+def _note(text: str) -> list:
+    return ["fill", {"cls": "qa-note-in", "text": text}]
+
+
+@needs_node
+def test_sign_off_row_follows_the_verdict_with_the_three_qa_actions(tmp_path: Path) -> None:
+    (strip,) = _held(tmp_path)
+    sign = strip["sign"]
+    assert sign["after"] == "qa-says"
+    assert '<span class="qa-wait">Waiting on you.</span>' in sign["html"]
+    assert f"Your answer is tied to head {HEAD[:12]}." in sign["text"]
+    assert sign["buttons"] == [["Merge OK", "qa-act ok", False], ["Request changes…", "qa-act warn", False],
+                               ["Re-run QA", "qa-act", False]]
+
+
+@needs_node
+def test_a_note_on_a_failed_scenario_prefills_request_changes_and_can_be_removed(tmp_path: Path) -> None:
+    opened, typed, added, asked, removed, verified = _held(tmp_path, then=(
+        _note("Counter is wrong"), _click("Add to request changes"), _click("Request changes…"), _click("Remove"),
+        ["click", {"attr": {"aria-selected": "false"}}]))
+    assert opened["selected"] == "qa-2" and opened["noteInput"] and opened["ask"] is None
+    assert typed["note"] == "Add to request changes"
+    assert added["note"] == "Add to request changesqa-2: Counter is wrongRemove"
+    assert asked["ask"] == {"value": "qa-2: Counter is wrong", "send": False}
+    assert removed["note"] == "Add to request changes"
+    assert verified["selected"] == "qa-1" and not verified["noteInput"] and verified["note"] is None
+    assert all(s["posts"] == [] for s in (opened, typed, added, asked, removed, verified))
+
+
+@needs_node
+def test_a_note_added_while_the_box_is_open_is_appended(tmp_path: Path) -> None:
+    *_, appended = _held(tmp_path, then=(_click("Request changes…"), ["fill", {"cls": "qa-ask-box", "text": "Look"}],
+                                          _note("Counter is wrong"), _click("Add to request changes")))
+    assert appended["ask"]["value"] == "Look\nqa-2: Counter is wrong"
+
+
+@needs_node
+def test_typed_text_and_focus_survive_a_status_poll(tmp_path: Path) -> None:
+    *_, typed, polled = _held(tmp_path, then=(_click("Request changes…"),
+                                              ["fill", {"cls": "qa-ask-box", "text": "Half a thought"}], ["poll", {}]))
+    assert typed["ask"]["value"] == polled["ask"]["value"] == "Half a thought"
+    assert polled["focused"] == "qa-ask-box"
+
+
+@needs_node
+def test_removing_a_note_takes_its_line_out_of_the_request(tmp_path: Path) -> None:
+    *_, asked, removed = _held(tmp_path, then=(_note("Wrong count"), _click("Add to request changes"),
+                                               _click("Request changes…"), _click("Remove")))
+    assert asked["ask"] == {"value": "qa-2: Wrong count", "send": False}
+    assert removed["ask"] == {"value": "", "send": True}
+
+
+@needs_node
+def test_removing_a_note_keeps_the_words_typed_around_it(tmp_path: Path) -> None:
+    *_, added, removed = _held(tmp_path, then=(
+        _click("Request changes…"), ["fill", {"cls": "qa-ask-box", "text": "Look"}],
+        _note("Wrong count"), _click("Add to request changes"), _click("Remove")))
+    assert added["ask"]["value"] == "Look\nqa-2: Wrong count"
+    assert removed["ask"]["value"] == "Look"
+
+
+@needs_node
+def test_a_note_added_while_the_box_is_closed_is_sent_with_the_typed_words(tmp_path: Path) -> None:
+    *_, sent = _held(tmp_path, then=(
+        _click("Request changes…"), ["fill", {"cls": "qa-ask-box", "text": "Fix title"}], _click("Request changes…"),
+        _note("Wrong count"), _click("Add to request changes"), _click("Request changes…"), _click("Send")))
+    assert sent["posts"][0]["body"]["words"] == "Fix title\nqa-2: Wrong count"
+
+
+def _body(action: str, **extra) -> dict:
+    return {"repo": "maxharris1/cleffy", "ticket_id": "40", "action": action, "expect_state": "awaiting-ok",
+            "expect_why": "visual-qa-review", "head": HEAD, **extra}
+
+
+@needs_node
+@pytest.mark.parametrize("button,action", [("Merge OK", "ok"), ("Re-run QA", "rerun-qa")])
+def test_merge_ok_and_rerun_qa_posts_the_full_head(tmp_path: Path, button: str, action: str) -> None:
+    _, done = _held(tmp_path, then=(_click(button),))
+    (post,) = done["posts"]
+    assert post == {"method": "POST", "csrf": "x", "body": _body(action)}
+    assert len(post["body"]["head"]) == 40 and post["body"]["head"] != SHOWN["head_sha_short"]
+    assert "Posted. The factory acts on its next poll" in done["sign"]["text"]
+    assert POSTED["body"]["url"] in done["sign"]["text"]
+    assert [b[2] for b in done["sign"]["buttons"]] == [True] * 3
+
+
+@needs_node
+def test_request_changes_sends_only_with_words(tmp_path: Path) -> None:
+    _, opened, blank, sent = _held(tmp_path, then=(
+        _click("Request changes…"), ["fill", {"cls": "qa-ask-box", "text": "   "}],
+        ["fill", {"cls": "qa-ask-box", "text": "qa-2: Counter is wrong"}]))
+    assert opened["ask"] == {"value": "", "send": True}
+    assert blank["ask"]["send"] is True and sent["ask"]["send"] is False
+
+
+@needs_node
+def test_request_changes_send_posts_the_words(tmp_path: Path) -> None:
+    *_, posted = _held(tmp_path, then=(_click("Request changes…"),
+                                    ["fill", {"cls": "qa-ask-box", "text": "Fix the counter"}], _click("Send")))
+    assert posted["posts"] == [{"method": "POST", "csrf": "x", "body": _body("request-changes", words="Fix the counter")}]
+
+
+@needs_node
+def test_refused_act_shows_the_reason_and_gives_the_buttons_back(tmp_path: Path) -> None:
+    _, refused = _held(tmp_path, then=(_click("Merge OK"),),
+                       act={"status": 409, "body": {"error": "not-applicable"}})
+    assert "This action no longer applies to the ticket." in refused["sign"]["text"]
+    assert [b[2] for b in refused["sign"]["buttons"]] == [False] * 3
+
+
+@needs_node
+def test_refused_act_with_an_unknown_code_names_it(tmp_path: Path) -> None:
+    _, refused = _held(tmp_path, then=(_click("Re-run QA"),), act={"status": 400, "body": {"error": "odd"}})
+    assert "The server refused the action (odd)." in refused["sign"]["text"]
+
+
+@needs_node
+def test_refused_head_changed_disables_the_buttons_for_good(tmp_path: Path) -> None:
+    _, moved, polled = _held(tmp_path, then=(_click("Merge OK"), ["poll", {}]),
+                             act={"status": 409, "body": {"error": "head-changed", "head": "7b" * 20}})
+    for strip in (moved, polled):
+        assert "The head moved. Reload to see the new run." in strip["sign"]["text"]
+        assert [b[2] for b in strip["sign"]["buttons"]] == [True] * 3
+
+
+@needs_node
+@pytest.mark.parametrize("actions,shown", [
+    ([], []), (["ok"], ["Merge OK"]), (["request-changes", "rerun-qa"], BUTTONS[1:]),
+    (["ok", "approve-plan", "answer", "another-round"], ["Merge OK"]),
+])
+def test_gate_each_button_needs_its_action_on_the_row(tmp_path: Path, actions: list, shown: list) -> None:
+    (strip,) = _held(tmp_path, ticket={**HELD, "actions": actions})
+    assert "2 of 4 verified" in strip["view"]
+    assert [b[0] for b in (strip["sign"] or {"buttons": []})["buttons"]] == shown
+    assert ("Waiting on you." in strip["view"]) == bool(shown)
+    assert strip["noteInput"] == ("request-changes" in actions)
+
+
+@needs_node
+def test_gate_a_detail_with_no_full_head_has_no_sign_off(tmp_path: Path) -> None:
+    (strip,) = _held(tmp_path, detail=GRADED)
+    assert "2 of 4 verified" in strip["view"] and strip["sign"] is None and not strip["noteInput"]
+
+
+@needs_node
+@pytest.mark.parametrize("session", SUMMARY_SESSIONS.values(), ids=SUMMARY_SESSIONS.keys())
+def test_gate_without_qa_detail_there_is_no_sign_off(tmp_path: Path, session: dict) -> None:
+    (strip,) = _held(tmp_path, session=session)
+    assert "Summary only." in strip["view"] and "Waiting on you." not in strip["view"]
+
+
+@needs_node
+def test_gate_a_non_approver_has_no_sign_off(tmp_path: Path) -> None:
+    (strip,) = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
+                                   f"/api/qa/runs/{RUN_ID}": {"status": 403, "body": {"error": "not-approver"}}},
+                        harness=SIGN_HARNESS, ticket=HELD)
+    assert "Could not load this run's detail." in strip["view"] and strip["sign"] is None
+
+
+@needs_node
+@pytest.mark.parametrize("status,error,said", [
+    (401, "no-session", "Your GitHub sign-in has ended."),
+    (403, "csrf", "Your GitHub sign-in has ended."),
+    (403, "not-approver", "Only the factory's approver can act from the dashboard. Nothing was posted."),
+])
+def test_gate_a_refused_session_takes_the_sign_off_away_and_says_why(tmp_path: Path, status: int, error: str,
+                                                                     said: str) -> None:
+    _, refused, polled = _held(tmp_path, then=(_click("Merge OK"), ["poll", {}]),
+                               act={"status": status, "body": {"error": error}})
+    for strip in (refused, polled):
+        assert strip["sign"] is None and not strip["noteInput"], strip["view"]
+        assert said in strip["view"] and "2 of 4 verified" not in strip["view"]
+    assert len(polled["posts"]) == 1
+
+
+@needs_node
+def test_an_act_that_returns_after_sign_out_does_not_hold_the_buttons_on_sign_in(tmp_path: Path) -> None:
+    deferred = {"status": 409, "body": {"error": "not-applicable"}, "defer": True}
+    _, sending, *_, back = _held(tmp_path, api=SIGN_IN, act=deferred, then=(
+        _click("Merge OK"), SIGN_OUT_AND_IN[0], ["release", {}], *SIGN_OUT_AND_IN[1:], ["poll", {}]))
+    assert [b[2] for b in sending["sign"]["buttons"]] == [True] * 3
+    assert [b[2] for b in back["sign"]["buttons"]] == [False] * 3
+    assert "Your GitHub sign-in has ended." not in back["view"]

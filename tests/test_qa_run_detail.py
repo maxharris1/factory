@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 import pytest
 
+from lib.qa_cloud import checkpoint_key, checkpoint_keys
 from lib.qa_evidence import MANIFEST_CAP, record_evidence_dir, recycle
 from lib.qa_run_detail import read_qa_run_detail
 from tests.dashboard_test_support import dashboard_server
@@ -37,6 +38,7 @@ def _seed(
     reason: object = None,
     ruled_by: object = None,
     ruling_reason: object = None,
+    ruling_request: str | None = "spooled-request-1",
     head: str = HEAD,
     arm: str = "primary",
     comment_id: str | None = None,
@@ -55,12 +57,13 @@ def _seed(
         connection.execute("UPDATE jobs SET finished_at = ? WHERE id = ?", (finished_at, JOB_ID))
         connection.execute(
             "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
-            "result, cause, reason, comment_id, started_at, finished_at, ruling, ruled_by, ruled_at, ruling_reason) "
+            "result, cause, reason, comment_id, started_at, finished_at, ruling, ruled_by, ruled_at, ruling_reason, "
+            "ruling_request) "
             "VALUES (?, 'maxharris1/factory', '4388', ?, 2, 'full', 'claude-cloud', ?, ?, ?, "
-            "'FAIL', 'product', ?, ?, ?, ?, 'wrong', ?, ?, ?)",
+            "'FAIL', 'product', ?, ?, ?, ?, 'wrong', ?, ?, ?, ?)",
             (
                 RUN_ID, head, arm, JOB_ID, state, reason, comment_id, started_at, finished_at, ruled_by, ruled_at,
-                ruling_reason,
+                ruling_reason, ruling_request,
             ),
         )
 
@@ -123,6 +126,7 @@ def test_a_reported_run_carries_its_full_metadata(tmp_path: Path) -> None:
         "ruled_by": "maxharris1",
         "ruled_at": NOW - 100,
         "ruling_reason": "the product is wrong",
+        "ruling_request": "spooled-request-1",
         "started_at": NOW - 900,
         "finished_at": NOW - 300,
         "design_refs": ["https://example.com/design", "docs/design/run-page.md"],
@@ -565,6 +569,7 @@ def test_a_lane_carries_telemetry_and_result_facts(tmp_path: Path) -> None:
         "has_stream": True,
         "has_browser": True,
         "feed": "checkpoints",
+        "checkpoint_keys": checkpoint_keys(_lane_id(1), ["qa-1", "qa-2"]),
         "elapsed_seconds": 42.5,
         "started_at": NOW - 600,
         "finished_at": NOW - 500,
@@ -626,20 +631,34 @@ def test_lane_feed_names_replay_checkpoints_or_none(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
     _seed(db, detail={})
     with sqlite3.connect(db) as connection:
-        for index, runner, has_browser in (
-            (1, "local-docker", 1),
-            (2, "claude-cloud", 1),
-            (3, "claude-cloud", None),
-            (4, "local-docker", 0),
+        for index, runner, has_browser, agent_url in (
+            (1, "local-docker", 1, None),
+            (2, "claude-cloud", 1, None),
+            (3, "claude-cloud", None, None),
+            (4, "local-docker", 0, None),
+            (5, "claude-cloud", None, "https://cursor.com/agents?id=bc-5"),
+            (6, "local-docker", None, "https://cursor.com/agents?id=bc-6"),
         ):
-            _add_lane(connection, lane_id=_lane_id(index), slice_no=index, lane_no=index, runner=runner)
+            _add_lane(connection, lane_id=_lane_id(index), slice_no=index, lane_no=index, runner=runner,
+                      agent_url=agent_url)
             if has_browser is not None:
                 _add_telemetry(connection, job_id=_lane_id(index), has_browser=has_browser)
 
     detail = _detail(db)
 
     assert detail is not None
-    assert [lane["feed"] for lane in detail["lanes"]] == ["replay", "checkpoints", None, None]
+    assert [lane["feed"] for lane in detail["lanes"]] == ["replay", "checkpoints", None, None, "checkpoints", None]
+    assert [bool(lane["checkpoint_keys"]) for lane in detail["lanes"]] == [False, True, False, False, True, False]
+
+
+def test_checkpoint_keys_name_the_stream_ids_the_cloud_worker_gives_each_checkpoint() -> None:
+    keys = checkpoint_keys(_lane_id(1), ["qa-1", "qa-2"])
+    assert keys == {
+        checkpoint_key(_lane_id(1), "s-1", "frame"): "qa-1",
+        checkpoint_key(_lane_id(1), "s-1", "note"): "qa-1",
+        checkpoint_key(_lane_id(1), "s-2", "frame"): "qa-2",
+        checkpoint_key(_lane_id(1), "s-2", "note"): "qa-2",
+    }
 
 
 def test_lane_untrusted_strings_are_scrubbed_and_capped(tmp_path: Path) -> None:

@@ -101,21 +101,35 @@ stateDiagram-v2
   s19 --> s6: PR closed unmerged
   s19 --> s9: poller squash-merges the queue head (clean, CI green, approval covers the head), or the merge is observed
   s19 --> s21: PR conflicts with base, update-from-main queued
+  s20 --> s6: PR closed unmerged
   s20 --> s9: OK names the previewed SHA
+  s20 --> s21: PR waiting on an approver conflicts with base, update-from-main queued
   s20 --> s11: Max hands it off (answers state=handed-off)
   s16 --> s13: CI red three times or job dies twice (T6)
   s10 --> s22: REVISE at the cap or REVISE with a second flat round, stalled or APPROVE with QA FAIL at the cap
+  s21 --> s3: trusted kind=go during an update, queue build
+  s21 --> s4: trusted kind=go during an update, queue plan
   s21 --> s10: non-trivial update, cross-family re-review
-  s21 --> s19: trivial update, approval carried
-  s21 --> s13: two failed updates (update-failed-2)
+  s21 --> s6: PR closed unmerged
+  s21 --> s19: trivial update, approval carried or update fails once, back to the queue state
+  s21 --> s16: update's ready on red CI, CI fix
+  s21 --> s5: the update job asks a question
+  s21 --> s20: trivial update, approval carried, back to waiting on an approver or update fails once, back to the queue state
   s19 --> s16: trusted kind=rebase, rebase-only fix
   s20 --> s16: trusted kind=rebase, rebase-only fix or declined
   s22 --> s10: approver's go names Overrule the finding, review at the same round
   s22 --> s17: Max moves the Linear issue to a handoff state
   s22 --> s16: trusted kind=rebase, rebase-only fix or Max okays one more round
   s22 --> s11: Max hands it off (answers state=handed-off)
+  s5 --> s21: answer, the update resumes
   s18 --> s22: REVISE at the cap
+  s21 --> s13: two failed updates (update-failed-2)
+  s16 --> s18: rebase changed nothing or retarget carried, approval restored
+  s16 --> s11: rebase changed nothing or retarget carried, approval restored
+  s16 --> s19: rebase changed nothing or retarget carried, approval restored
+  s16 --> s20: rebase changed nothing or retarget carried, approval restored
   s17 --> s22: Linear back to a started state, the prior state resumes
+  s16 --> s22: rebase done, back to capped
   s20 --> s13: 3rd decline
   s3 --> s3: CI red, fix
   s16 --> s16: CI red, fix

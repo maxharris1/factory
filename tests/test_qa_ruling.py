@@ -320,6 +320,7 @@ def test_a_spooled_ruling_lands_on_a_reported_run_of_a_merged_ticket(tmp_path: P
     [entry] = spool.run()
 
     assert run.rows(SPOOL_RULING, run_id) == [("wrong", "maxharris1", APPLIED_AT, "line one\nline two\nline three")]
+    assert run.rows("SELECT ruling_request FROM qa_runs WHERE run_id = ?", run_id) == [(rid,)]
     [line] = spool.audit()
     assert (line["id"], line["result"], line["error"], line["target"], line["field"]) == (
         rid, "applied", None, "qa-ruling", "ruling")
@@ -355,6 +356,24 @@ def test_a_later_spooled_ruling_replaces_the_earlier_one(tmp_path: Path) -> None
 
     assert run.rows(SPOOL_RULING, run_id) == [("right", "maxharris1", APPLIED_AT + 60, None)]
     assert [(line["previous"], line["new"]) for line in spool.audit()] == [(None, "wrong"), ("wrong", "right")]
+
+
+def test_each_spooled_ruling_records_its_own_request_id_and_a_comment_ruling_clears_it(tmp_path: Path) -> None:
+    run = Harness(tmp_path, qa_config(gate="block"))
+    _reported_fail(run)
+    spool = Spool(tmp_path, run)
+    run_id = _run_id(run)
+    request = "SELECT ruling, ruling_request FROM qa_runs WHERE run_id = ?"
+
+    spool.request(run_id, "right")
+    spool.run()
+    again = spool.request(run_id, "right")
+    spool.run()
+    assert run.rows(request, run_id) == [("right", again)]
+
+    run.post("m1", f"/qa wrong\n{REASON}")
+    run.poll()
+    assert run.rows(request, run_id) == [("wrong", None)]
 
 
 def test_a_spooled_reason_is_scrubbed_and_clipped(tmp_path: Path) -> None:

@@ -56,7 +56,7 @@ Covered == {
   "post-merge", "done"
 }
 
-Decided == {"T1", "T1P", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "TL", "TRB", "TST"}
+Decided == {"T1", "T1P", "T2", "T3", "T4", "T5", "T6", "T7", "T8", "T9", "TL", "TQ", "TR", "TRB", "TST", "TU"}
 
 \* #749. States a Linear handoff name (orch.yml linear_handoff_states) parks
 \* in handed-off-externally. orch.db keeps stuck as a flag on one of the
@@ -80,16 +80,21 @@ QaRuns == {"none", "running", "pass", "partial", "fail", "blocked", "env-failed"
 ASSUME AllowPostMerge \in BOOLEAN
 ASSUME Omit \subseteq Decided \cup Guards
 
+QueueStates == {"merge-queue", "waiting-external"}
+
+RebaseReturnTo == QueueStates \cup {"awaiting-ok", "capped", "handed-off"}
+
 TypeOK ==
   /\ state \in States
-  /\ paused \in {"none", "questions", "building", "fixing", "review", "qa", "repeat"}
+  /\ paused \in {"none", "questions", "building", "fixing", "review", "qa", "repeat", "updating"}
   /\ cap \in {0, 1, 3}
   /\ configOk \in BOOLEAN
   /\ flags \in [
        covered: BOOLEAN, planOk: BOOLEAN, questionsDone: BOOLEAN, byHand: BOOLEAN,
        reopenHold: BOOLEAN, rebase: {"none", "capped", "other", "review"},
        stack: {"none", "parent", "held"}, stopOn: {"rounds", "convergence"},
-       startBeforeCi: BOOLEAN, enginePending: BOOLEAN
+       startBeforeCi: BOOLEAN, enginePending: BOOLEAN,
+       left: {"none"} \cup RebaseReturnTo
      ]
   /\ external \in {"none"} \cup HandoffFrom
   /\ counts \in [
@@ -117,7 +122,7 @@ Init ==
        covered: {FALSE}, planOk: {FALSE}, questionsDone: {FALSE},
        byHand: {FALSE}, reopenHold: {FALSE}, rebase: {"none"},
        stack: {"none", "parent"}, stopOn: {"rounds", "convergence"},
-       startBeforeCi: BOOLEAN, enginePending: {FALSE}
+       startBeforeCi: BOOLEAN, enginePending: {FALSE}, left: {"none"}
      ]
   /\ counts = [
        round |-> 0, gate |-> 0,
@@ -246,8 +251,9 @@ T5Abandon ==
   /\ external' = external
   /\ cap' = cap
   /\ configOk' = configOk
-  /\ flags' = [flags EXCEPT !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE]
-  /\ counts' = counts
+  /\ flags' = [flags EXCEPT !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE,
+       !.left = "none"]
+  /\ counts' = [counts EXCEPT !.updates = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -446,7 +452,7 @@ T2CiRed ==
   /\ counts.gate < 2
   /\ state' = state
   /\ keep
-  /\ flags' = [flags EXCEPT !.rebase = "none"]
+  /\ flags' = [flags EXCEPT !.rebase = "none", !.left = "none"]
   /\ counts' = RebaseCounts([counts EXCEPT !.gate = @ + 1, !.deaths = 0, !.round = RebaseRound])
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -457,7 +463,7 @@ T2CiRedStuck ==
   /\ counts.gate = 2
   /\ state' = "stuck"
   /\ keep
-  /\ flags' = [flags EXCEPT !.rebase = "none"]
+  /\ flags' = [flags EXCEPT !.rebase = "none", !.left = "none"]
   /\ counts' = [counts EXCEPT !.gate = 3, !.deaths = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -500,7 +506,7 @@ T6JobStuck ==
   /\ counts.deaths = 1
   /\ state' = "stuck"
   /\ keep
-  /\ flags' = [flags EXCEPT !.rebase = "none"]
+  /\ flags' = [flags EXCEPT !.rebase = "none", !.left = "none"]
   /\ counts' = [counts EXCEPT !.deaths = 2]
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -820,7 +826,7 @@ T8Ok ==
   /\ state' = "merged"
   /\ keep
   /\ flags' = flags
-  /\ counts' = counts
+  /\ counts' = [counts EXCEPT !.updates = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -831,7 +837,7 @@ T8Decline ==
   /\ state' = "fixing"
   /\ keep
   /\ flags' = [flags EXCEPT !.covered = FALSE]
-  /\ counts' = [counts EXCEPT !.declines = @ + 1, !.deaths = 0, !.gate = 0]
+  /\ counts' = [counts EXCEPT !.declines = @ + 1, !.deaths = 0, !.gate = 0, !.updates = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -842,7 +848,7 @@ T8DeclineStuck ==
   /\ state' = "stuck"
   /\ keep
   /\ flags' = flags
-  /\ counts' = [counts EXCEPT !.declines = 3, !.deaths = 0]
+  /\ counts' = [counts EXCEPT !.declines = 3, !.deaths = 0, !.updates = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -1018,7 +1024,7 @@ ReenterAfterHandoff ==
   /\ configOk' = configOk /\ paused' = "none" /\ external' = external
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.byHand = FALSE]
   /\ QaFollowsHead
-  /\ GreenResetsGateOrPending(Advanced([counts EXCEPT !.round = @ + 1, !.deaths = 0]))
+  /\ GreenResetsGateOrPending(Advanced([counts EXCEPT !.round = @ + 1, !.deaths = 0, !.updates = 0]))
 
 \* #1197. Max's go under the effective cap reopens a handed-off ticket.
 ReopenAfterHandoff ==
@@ -1032,10 +1038,7 @@ ReopenAfterHandoff ==
   /\ QaFollowsHead
   /\ CiFollowsHead
 
-RebaseFrom == {
-  "review", "fixing", "awaiting-ok", "capped", "handed-off", "merge-queue",
-  "waiting-external"
-}
+RebaseFrom == RebaseReturnTo \cup {"review", "fixing"}
 
 RebaseQueued ==
   /\ "TRB" \notin Omit
@@ -1044,7 +1047,23 @@ RebaseQueued ==
   /\ cap' \in HandoffCaps
   /\ configOk' = configOk /\ paused' = "none" /\ external' = external
   /\ flags' = [flags EXCEPT !.covered = FALSE, !.byHand = FALSE,
+       !.left = IF state \in RebaseReturnTo /\ (state = "capped" \/ (flags.covered /\ ~flags.byHand))
+                THEN state ELSE "none",
        !.rebase = IF state = "capped" THEN "capped" ELSE "other", !.enginePending = FALSE]
+  /\ counts' = [counts EXCEPT !.deaths = 0, !.updates = 0]
+  /\ QaFollowsHead
+  /\ CiFollowsHead
+
+\* #4717. ready._rebase_noop and verdict.carry._carry_retarget_approval
+\* restore the saved approval. A capped ticket has no approval to carry.
+RebaseReturn ==
+  /\ "TRB" \notin Omit
+  /\ state = "fixing"
+  /\ flags.rebase \in {"capped", "other"}
+  /\ flags.left \in RebaseReturnTo
+  /\ state' = flags.left
+  /\ keep
+  /\ flags' = [flags EXCEPT !.left = "none", !.rebase = "none", !.covered = flags.left # "capped"]
   /\ counts' = [counts EXCEPT !.deaths = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
@@ -1055,7 +1074,7 @@ RebaseReady ==
   /\ flags.rebase \in {"capped", "other"}
   /\ state' = "review"
   /\ keep
-  /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "review"]
+  /\ flags' = [flags EXCEPT !.covered = FALSE, !.rebase = "review", !.left = "none"]
   /\ QaFollowsHead
   /\ GreenResetsGateOrPending(RebaseCounts([counts EXCEPT !.deaths = 0, !.round = RebaseRound]))
 
@@ -1091,7 +1110,7 @@ MergeObserved ==
   /\ flags' = [flags EXCEPT !.byHand = ~flags.covered \/ ~QaCovers \/ state \notin
        {"ship", "awaiting-ok", "waiting-external", "handed-off", "merge-queue",
         "updating"} \/ flags.stack # "none" \/ (qa.visual /\ state = "ship"),
-       !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE]
+       !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE, !.left = "none"]
   /\ counts' = [counts EXCEPT !.gate = 0, !.deaths = 0, !.declines = 0,
        !.planGaps = 0, !.updates = 0]
   /\ QaFollowsHead
@@ -1106,44 +1125,42 @@ QueueMerge ==
   /\ state' = "merged"
   /\ keep
   /\ flags' = flags
-  /\ counts' = counts
+  /\ counts' = [counts EXCEPT !.updates = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
 \* #130. The queue head conflicts with base: an update-from-main job is queued.
 QueueConflict ==
-  /\ "T4" \notin Omit
-  /\ state = "merge-queue"
+  /\ "TQ" \notin Omit
+  /\ state \in QueueStates
   /\ state' = "updating"
   /\ keep
-  /\ flags' = flags
+  /\ flags' = [flags EXCEPT !.left = state]
   /\ counts' = counts
   /\ QaFollowsHead
   /\ CiFollowsHead
 
 \* #130. The PR is closed unmerged.
 QueueClosed ==
-  /\ "T4" \notin Omit
-  /\ state = "merge-queue"
+  /\ "TQ" \notin Omit
+  /\ \/ state \in QueueStates
+     \/ "TU" \notin Omit /\ state = "updating"
   /\ state' = "abandoned"
   /\ keep
-  /\ flags' = flags
-  /\ counts' = counts
+  /\ flags' = [flags EXCEPT !.left = "none"]
+  /\ counts' = [counts EXCEPT !.updates = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
-\* #130. A trusted go on a merge-queue ticket leaves the queue and queues a plan
-\* or a build; ship waits for a new APPROVE. The model draws the risk cap at
-\* the first review, so it starts the ticket over from the go: no cap, no
-\* mapped plan, and every counter cleared.
 GoFresh ==
   /\ "T1" \notin Omit
-  /\ state = "merge-queue"
+  /\ \/ state = "merge-queue"
+     \/ "TU" \notin Omit /\ state = "updating"
   /\ paused' = "none"
   /\ external' = external
   /\ cap' = 0
   /\ configOk' = configOk
-  /\ flags' = [flags EXCEPT !.covered = FALSE, !.planOk = FALSE]
+  /\ flags' = [flags EXCEPT !.covered = FALSE, !.planOk = FALSE, !.left = "none"]
   /\ counts' = [c \in DOMAIN counts |-> 0]
   /\ qa' = QaReset
   /\ ci' = "none"
@@ -1154,58 +1171,93 @@ QueueGoBuild == GoFresh /\ state' = "building"
 
 \* #130. The update job's ready. Trivial (each conflict hunk took one side and
 \* nothing else changed): the approval is carried to the new head and the
-\* ticket goes back in the queue. Otherwise a cross-family re-review at the
-\* approved round (the round does not move).
+\* ticket goes back to the queue state it left. Otherwise a cross-family
+\* re-review at the approved round (the round does not move).
 UpdateTrivial ==
-  /\ "T2" \notin Omit
+  /\ "TU" \notin Omit
   /\ state = "updating"
-  /\ state' = "merge-queue"
+  /\ state' = flags.left
   /\ keep
-  /\ flags' = flags
+  /\ flags' = [flags EXCEPT !.left = "none"]
   /\ counts' = [counts EXCEPT !.updates = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
 UpdateNonTrivial ==
-  /\ "T2" \notin Omit
+  /\ "TU" \notin Omit
   /\ state = "updating"
   /\ state' = "review"
   /\ keep
-  /\ flags' = [flags EXCEPT !.covered = FALSE]
+  /\ flags' = [flags EXCEPT !.covered = FALSE, !.left = "none"]
   /\ QaFollowsHead
   /\ GreenResetsGateOrPending([counts EXCEPT !.updates = 0, !.deaths = 0])
 
+UpdateRedHead ==
+  /\ "TU" \notin Omit
+  /\ state = "updating"
+  /\ keep
+  /\ flags' = [flags EXCEPT !.left = "none", !.covered = FALSE, !.rebase = "none"]
+  /\ counts' = [counts EXCEPT !.gate = @ + 1, !.deaths = 0, !.updates = 0]
+  /\ QaFollowsHead
+  /\ CiFollowsHead
+
+UpdateCiRed ==
+  /\ counts.gate < 2
+  /\ state' = "fixing"
+  /\ UpdateRedHead
+
+UpdateCiRedStuck ==
+  /\ counts.gate = 2
+  /\ state' = "stuck"
+  /\ UpdateRedHead
+
+UpdateAsk ==
+  /\ "TU" \notin Omit
+  /\ state = "updating"
+  /\ state' = "waiting-max"
+  /\ paused' = "updating"
+  /\ UNCHANGED <<cap, configOk, flags, counts, external>>
+  /\ QaFollowsHead
+  /\ CiFollowsHead
+
 \* #130. An update fails (the job fails, its ready is still dirty, or no ready
-\* arrives). Once: one more update. Twice: stuck, update-failed-2.
+\* arrives). Once: back to the queue state it left, update_failures = 1.
+\* Twice: stuck, update-failed-2.
 \* Two exits are not failures: a ready whose PR conflicts after a later merge
 \* (#559, update-conflicts-anew) and a ready whose CI is stale after a base
-\* workflow change (#2399, update-base-workflow-anew) go back to merge-queue
-\* with counts and approval unchanged (the approval is not carried to the new
-\* head) and update_from_head kept. The model abstracts them as stutter steps:
-\* the queue's next eligible pass, which may come only after the members ahead
-\* of the ticket move, queues one more update (updating again with the same
-\* counters, flags and approval), and a head that comes clean or whose CI
-\* finishes first is settled as its ready would have been (UpdateTrivial,
-\* UpdateNonTrivial, or a CI fix).
-UpdateRetry ==
-  /\ "T6" \notin Omit
+\* workflow change (#2399, update-base-workflow-anew) go back to the queue
+\* state with counts and approval unchanged. The model abstracts them: the
+\* next QueueConflict re-queues the update with the same counters.
+UpdateFailed ==
+  /\ "TU" \notin Omit
   /\ state = "updating"
   /\ counts.updates = 0
-  /\ state' = state
+  /\ state' = flags.left
   /\ keep
-  /\ flags' = flags
+  /\ flags' = [flags EXCEPT !.left = "none"]
   /\ counts' = [counts EXCEPT !.updates = 1]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
 UpdateStuck ==
-  /\ "T6" \notin Omit
+  /\ "TU" \notin Omit
   /\ state = "updating"
   /\ counts.updates = 1
   /\ state' = "stuck"
   /\ keep
-  /\ flags' = flags
+  /\ flags' = [flags EXCEPT !.left = "none"]
   /\ counts' = [counts EXCEPT !.updates = 2]
+  /\ QaFollowsHead
+  /\ CiFollowsHead
+
+UpdateRetry ==
+  /\ "TR" \notin Omit
+  /\ state = "stuck"
+  /\ counts.updates = 2
+  /\ state' = "updating"
+  /\ keep
+  /\ \E q \in QueueStates : flags' = [flags EXCEPT !.left = q]
+  /\ counts' = [counts EXCEPT !.updates = 1]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
@@ -1328,12 +1380,14 @@ LinearSettle ==
 LinearDone ==
   /\ LinearSettle
   /\ state' \in {"merged", "done"}
-  /\ flags' = [flags EXCEPT !.byHand = TRUE, !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE]
+  /\ flags' = [flags EXCEPT !.byHand = TRUE, !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE,
+       !.left = "none"]
 
 LinearCanceled ==
   /\ LinearSettle
   /\ state' = "abandoned"
-  /\ flags' = [flags EXCEPT !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE]
+  /\ flags' = [flags EXCEPT !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE,
+       !.left = "none"]
 
 \* #891. Max hands off a ticket that waits on him (answers state=handed-off,
 \* approver only). A ticket with a running job is not a source: that job's
@@ -1347,7 +1401,8 @@ T5Handoff ==
      \/ state = "waiting-max" /\ PastGo
   /\ state' = "handed-off"
   /\ keep
-  /\ flags' = [flags EXCEPT !.byHand = TRUE, !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE]
+  /\ flags' = [flags EXCEPT !.byHand = TRUE, !.reopenHold = FALSE, !.rebase = "none", !.enginePending = FALSE,
+       !.left = "none"]
   /\ counts' = [counts EXCEPT !.gate = 0, !.deaths = 0, !.declines = 0,
        !.planGaps = 0, !.updates = 0]
   /\ qa' = QaReset
@@ -1375,8 +1430,9 @@ Factory ==
   \/ MaxOkAfterHandoff \/ ReopenAfterHandoff
   \/ T4ShipQueue \/ QueueMerge \/ QueueConflict \/ QueueClosed
   \/ QueueGoPlan \/ QueueGoBuild
-  \/ UpdateTrivial \/ UpdateNonTrivial \/ UpdateRetry \/ UpdateStuck
-  \/ RebaseQueued \/ RebaseReady
+  \/ UpdateTrivial \/ UpdateNonTrivial \/ UpdateFailed \/ UpdateStuck
+  \/ UpdateCiRed \/ UpdateCiRedStuck \/ UpdateAsk \/ UpdateRetry
+  \/ RebaseQueued \/ RebaseReady \/ RebaseReturn
   \/ StackHold \/ StackRetarget
   \/ QaStart \/ QaPass \/ QaPartial \/ QaFail \/ QaNotRequired \/ QaEnvFail \/ QaEnvFailPark \/ QaBlocked \/ QaBlockedPark \/ QaDriftPark
   \/ End
@@ -1428,7 +1484,8 @@ LiveSpec ==
   /\ WF_vars(EngineCapGrant) /\ WF_vars(EngineCapEscalate) /\ WF_vars(EngineRepeatGrant)
   /\ WF_vars(EngineRepeatEscalate) /\ WF_vars(T4ShipQueue) /\ WF_vars(QueueMerge)
   /\ WF_vars(QueueConflict) /\ WF_vars(UpdateTrivial) /\ WF_vars(UpdateNonTrivial)
-  /\ WF_vars(UpdateRetry) /\ WF_vars(UpdateStuck) /\ WF_vars(RebaseReady)
+  /\ WF_vars(UpdateFailed) /\ WF_vars(UpdateStuck) /\ WF_vars(RebaseReady)
+  /\ WF_vars(UpdateCiRed) /\ WF_vars(UpdateCiRedStuck) /\ WF_vars(UpdateAsk)
   /\ WF_vars(StackHold) /\ WF_vars(QaStart) /\ WF_vars(QaPass)
   /\ WF_vars(QaPartial) /\ WF_vars(QaFail) /\ WF_vars(QaNotRequired)
   /\ WF_vars(QaEnvFail) /\ WF_vars(QaEnvFailPark) /\ WF_vars(QaBlocked)
@@ -1449,7 +1506,7 @@ QuestionsBeforeBuilding ==
 
 QuestionResumes ==
   /\ Prior = "waiting-max" =>
-       paused \in {"questions", "building", "fixing", "review", "qa", "repeat"}
+       paused \in {"questions", "building", "fixing", "review", "qa", "repeat", "updating"}
   /\ Prior # "waiting-max" => paused = "none"
   /\ paused = "questions" => ~flags.questionsDone /\ cap = 0
   /\ paused = "building" => flags.questionsDone /\ cap = 0
@@ -1457,10 +1514,14 @@ QuestionResumes ==
   /\ paused = "review" => flags.questionsDone /\ cap \in {1, 3}
   /\ paused = "qa" => flags.questionsDone /\ cap \in {1, 3}
   /\ paused = "repeat" => flags.questionsDone /\ cap \in {1, 3} /\ counts.round >= 1
+  /\ paused = "updating" =>
+       flags.questionsDone /\ cap \in {1, 3} /\ flags.left \in QueueStates
 
 MappedBeforeBuilding ==
   /\ state \in {"planning", "plan-check"} => flags.questionsDone /\ ~flags.planOk
   /\ flags.planOk => state \notin {"intake", "refused", "questions", "planning", "plan-check"}
+
+InUpdate == Prior = "updating" \/ (Prior = "waiting-max" /\ paused = "updating")
 
 CountersBounded ==
   /\ cap = 0 => counts.round = 0 /\ counts.extra = 0
@@ -1470,7 +1531,9 @@ CountersBounded ==
   /\ counts.planGaps = 2 => Prior = "stuck"
   /\ counts.deaths = 2 => Prior = "stuck"
   /\ counts.updates = 2 => Prior = "stuck"
-  /\ counts.updates = 1 => Prior = "updating"
+  /\ counts.updates = 1 => InUpdate \/ Prior \in QueueStates
+  /\ InUpdate => flags.left \in QueueStates
+  /\ flags.left # "none" => InUpdate \/ flags.rebase \in {"capped", "other"}
   /\ ~Conv => counts.flat = 0 /\ counts.revised = 0
   /\ counts.revised = 0 => counts.flat = 0
   /\ counts.round = 0 => counts.revised = 0
@@ -1648,6 +1711,10 @@ RebaseDecided ==
   /\ state \in RebaseFrom => ENABLED RebaseQueued
   /\ state = "fixing" /\ flags.rebase \in {"capped", "other"} => ENABLED RebaseReady
 
+RebaseReturns ==
+  state = "fixing" /\ flags.left \in RebaseReturnTo =>
+    ENABLED (RebaseReturn /\ state' = flags.left /\ flags'.covered = (flags.left # "capped"))
+
 StackDecided ==
   StackWaits => ENABLED StackRetarget /\ ENABLED StackHold
 
@@ -1655,7 +1722,14 @@ StackSpendsNoRound ==
   [][StackRetarget => counts'.round = counts.round /\ counts'.extra = counts.extra]_vars
 
 RebaseSpendsNoRound ==
-  [][RebaseQueued => counts'.round = counts.round /\ counts'.extra = counts.extra]_vars
+  [][(RebaseQueued \/ RebaseReturn) => counts'.round = counts.round /\ counts'.extra = counts.extra]_vars
+
+UpdateMove ==
+  \/ QueueConflict \/ UpdateTrivial \/ UpdateNonTrivial \/ UpdateFailed \/ UpdateStuck
+  \/ UpdateCiRed \/ UpdateCiRedStuck \/ UpdateAsk \/ UpdateRetry
+
+UpdateSpendsNoRound ==
+  [][UpdateMove => counts'.round = counts.round /\ counts'.extra = counts.extra]_vars
 
 RebaseInFlight ==
   /\ flags.rebase \in {"capped", "other"} =>
@@ -1683,8 +1757,7 @@ StackHeldStartsNoJob ==
   flags.stack = "held" => ~ENABLED (Factory /\ StartsJob)
 
 \* #130. A ticket in merge-queue can always leave it: merged, abandoned,
-\* updating, or back to work on a go or a ready. An update can always end:
-\* back in the queue, a re-review, merged, or stuck after its second failure.
+\* updating, or back to work on a go or a ready.
 MergeQueueDecided ==
   /\ state = "merge-queue" =>
        /\ ENABLED QueueMerge /\ ENABLED MergeObserved
@@ -1692,10 +1765,19 @@ MergeQueueDecided ==
        /\ ENABLED QueueGoPlan /\ ENABLED QueueGoBuild
   /\ state = "merge-queue" /\ counts.round + 1 < cap + counts.extra =>
        ENABLED ReenterAfterHandoff
+
+UpdateDecided ==
+  /\ state = "waiting-external" => ENABLED QueueConflict /\ ENABLED QueueClosed
   /\ state = "updating" =>
-       ENABLED UpdateTrivial /\ ENABLED UpdateNonTrivial /\ ENABLED MergeObserved
-  /\ state = "updating" /\ counts.updates = 0 => ENABLED UpdateRetry
+       /\ ENABLED UpdateTrivial /\ ENABLED UpdateNonTrivial /\ ENABLED MergeObserved
+       /\ ENABLED UpdateAsk /\ ENABLED QueueClosed
+       /\ ENABLED QueueGoPlan /\ ENABLED QueueGoBuild
+  /\ state = "updating" /\ counts.gate < 2 => ENABLED (UpdateCiRed /\ counts'.gate = counts.gate + 1)
+  /\ state = "updating" /\ counts.gate = 2 => ENABLED (UpdateCiRedStuck /\ counts'.gate = 3)
+  /\ state = "updating" /\ counts.updates = 0 => ENABLED UpdateFailed
   /\ state = "updating" /\ counts.updates = 1 => ENABLED UpdateStuck
+  /\ state = "stuck" /\ counts.updates = 2 =>
+       ENABLED (UpdateRetry /\ state' = "updating" /\ counts'.updates = 1)
 
 T9Decided ==
   /\ AllowPostMerge /\ state = "merged" => ENABLED T9PostMerge
@@ -1902,8 +1984,7 @@ ChartAbandoned ==
 \* only rebases after a REVISE are drawn, to stay under statechart's
 \* 500-state drawing limit. The rebase in fixing is a self-loop the chart
 \* does not draw. Naming RebaseQueued here bounds nothing under TLC 1.7.4, so
-\* the constraint names the step's effect. A rebase is drawn up to the fixing
-\* it starts. Its ready is the fixing to review arrow every ready draws.
+\* the constraint names the step's effect.
 ChartRebase ==
   /\ (/\ state' = "fixing"
       /\ state \in RebaseFrom
@@ -1912,7 +1993,13 @@ ChartRebase ==
       /\ counts'.extra = counts.extra
       /\ counts'.gate = 0
       /\ counts'.deaths = 0)
-     => state # "fixing" /\ counts.round >= 1
-  /\ flags.rebase = "none"
+     => state # "fixing" /\ (counts.round = 1 \/ state = "capped")
+  /\ flags.rebase = "none" \/ (state' = flags.left /\ flags'.rebase = "none")
+
+\* #4719, #4721. Draw first-round updates on the direct build path to stay
+\* under statechart's 500-state drawing limit.
+ChartUpdate ==
+  state' = "updating" /\ state # "updating" =>
+    state # "stuck" /\ counts.round = 0 /\ ~flags.planOk
 
 ====

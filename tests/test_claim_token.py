@@ -140,6 +140,7 @@ def test_a_reclaim_after_the_proof_check_still_refuses_the_old_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
     from lib import cli, job_token
+    from lib.commands import job as job_command
     from lib.commands import job_run as job_run_command
     from tests.test_waiter import MACHINES, enqueue, local_pool, make_queue
 
@@ -162,9 +163,9 @@ def test_a_reclaim_after_the_proof_check_still_refuses_the_old_proof(
             reclaimed.append(watched(db, job_id))
         return refusal
 
-    monkeypatch.setattr(cli, "_proof_refusal", check_then_reclaim)
+    monkeypatch.setattr(job_command, "_proof_refusal", check_then_reclaim)
     monkeypatch.setattr(job_run_command, "_proof_refusal", check_then_reclaim)
-    monkeypatch.setattr(cli, "_check_handoff", lambda *args: None)
+    monkeypatch.setattr(job_command, "_check_handoff", lambda *args: None)
     marker = tmp_path / "old-claim-command-ran"
     args = {
         "heartbeat": ["job", "heartbeat", "claude-bot", job_id],

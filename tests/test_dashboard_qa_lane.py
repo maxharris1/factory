@@ -16,19 +16,32 @@ RUN = HASH + "&qa=" + RUN_ID
 DETAIL = "/api/qa/runs/" + RUN_ID
 LANE = {**GRADED["lanes"][0], "lane": ["a" * 16, "b" * 16], "runner": "local-docker", "commit_short": "123abcd",
         "feed": "replay", "elapsed_seconds": 41}
-STREAM = "/api/jobs/" + "".join(LANE["lane"]) + "/stream"
-REPLAY = {**GRADED, "lanes": [LANE]}
+JOB = "/api/jobs/" + "".join(LANE["lane"])
+STREAM = JOB + "/stream"
+FRAMES = JOB + "/browser/frames/"
+REPLAY = {**GRADED, "round": 1, "lanes": [LANE, GRADED["lanes"][1]]}
 LANE_HARNESS = _patched(HARNESS, [
+    ("    return Promise.resolve({ok: answer.status >= 200",
+     "    if (answer.status === 0) return Promise.reject(new Error('offline'));\n"
+     "    return Promise.resolve({ok: answer.status >= 200"),
+    ("const steps = [];", "const steps = [], images = [];"),
     ("  setAttribute(k, v) {", "  set src(v) { this.setAttribute('src', v); }\n"
-     "  setAttribute(k, v) { if (k === 'src') asks.push(String(v));"),
+     "  setAttribute(k, v) { if (k === 'src') { asks.push(String(v)); images.push(this); }"),
     ("        view: host ? host.textContent : null, asks: asks.slice(),",
      "        view: host.textContent, asks: asks.slice(), sources: sources.map(s => [s.url, s.readyState]),\n"
-     "        heading: (find(host, n => n.tagName === 'h2') || {}).textContent,"),
+     "        heading: (find(host, n => n.tagName === 'h2') || {}).textContent,\n"
+     "        stage: pick({cls: 'ql-stage'})?.html(), shots: pick({cls: 'ql-shots'})?.html(),\n"
+     "        ticks: pick({cls: 'ql-ticks'})?.children.map(t => t.title),\n"
+     "        range: (s => s && [s.value, s.attrs.max, s.disabled])(pick({attr: {type: 'range'}})),"),
     ("    } else if (kind === 'strip') {",
      "    } else if (kind === 'message') {\n"
      "      const s = source(-1); s.readyState = 1; s.emit('message', {data: JSON.stringify(arg)});\n"
      "    } else if (kind === 'end') {\n"
      "      source(-1).emit('end', {});\n"
+     "    } else if (kind === 'expire') {\n"
+     "      images.filter(img => img.attrs.src === arg).forEach(img => fire(img, 'error'));\n"
+     "    } else if (kind === 'scrub') {\n"
+     "      const s = pick({attr: {type: 'range'}}); s.value = String(arg); fire(s, 'input');\n"
      "    } else if (kind === 'strip') {"),
 ])
 
@@ -38,12 +51,87 @@ def _lane(tmp_path: Path, actions: list, session: dict = QA_SESSION, detail: dic
     records = json.loads(tickets_json(snapshot))
     records["tickets"][RUNNING]["qa"] = [QA_RUN]
     reads = detail if isinstance(detail, list) else [detail]
-    api = {"/api/session": session, DETAIL: [{"status": 200, "body": d} for d in reads]}
+    api = {"/api/session": session, DETAIL: [d if "status" in d else {"status": 200, "body": d} for d in reads]}
     out = run_harness(tmp_path, LANE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
                       actions, RUN + "&lane=1", json.dumps(records), api)
     strips = [step["strip"] for step in out["steps"] if "strip" in step]
     assert all(not s["errors"] for s in strips), strips
     return strips
+
+
+def _frame(seq: int, action: str, key: bool = True, detail: str = "") -> list:
+    return ["message", {"kind": "browser", "seq": seq, "ts": 1800000000 + seq, "frame_id": f"{seq:06d}",
+                        "url": f"https://example.org/{seq}", "action": action, "key_moment": key, "detail": detail}]
+
+
+@needs_node
+def test_replay_lane_shows_frame_scrubber_plan_and_words_and_walks_back(tmp_path: Path) -> None:
+    actions = [["message", {"kind": "assistant", "seq": 1, "text": "Running the QA scenarios."}]]
+    for n in range(1, 5):
+        actions += [["message", {"kind": "scenario", "seq": 10 * n, "id": f"qa-{n}", "phase": "start"}],
+                    _frame(10 * n + 1, "navigate"),
+                    ["message", {"kind": "scenario", "seq": 10 * n + 2, "id": f"qa-{n}", "phase": "end"}]]
+    actions += [LOOK, ["click", {"button": "◀ key"}], LOOK, ["click", {"button": "qa-2"}], LOOK,
+                ["hashchange", RUN], ["settle", None], LOOK]
+    shown, back, jumped, left = _lane(tmp_path, actions)
+    assert shown["hash"] == RUN + "&lane=1"
+    assert FRAMES + "000041.jpg" in shown["stage"] and shown["range"] == ["3", "3", False]
+    assert shown["ticks"] == ["qa-1", "navigate", "qa-2", "navigate", "qa-3", "navigate", "qa-4", "navigate"]
+    assert "Plan" in shown["view"] and all(f"qa-{n}" in shown["view"] for n in range(1, 5))
+    assert "In its own words" in shown["view"] and "Running the QA scenarios." in shown["view"]
+    assert "qa 1 verdicts" in shown["view"] and "lane 2 · before it · reported" in shown["view"]
+    assert RUN in shown["pages"] and RUN + "&lane=2" in shown["pages"]
+    assert FRAMES + "000031.jpg" in back["stage"] and back["range"][0] == "2" and "Scrubbing" in back["view"]
+    assert FRAMES + "000021.jpg" in jumped["stage"] and jumped["range"][0] == "1" and "Scrubbing" in jumped["view"]
+    assert left["hash"] == RUN and left["sources"] == [[STREAM, 2]]
+    assert "2 of 4 verified" in left["view"] and "Plan" not in left["view"]
+
+
+@needs_node
+def test_a_404_frame_reads_frame_expired_without_a_script_error(tmp_path: Path) -> None:
+    missing = FRAMES + "000002.jpg"
+    shown, expired, back = _lane(tmp_path, [
+        _frame(1, "navigate"), _frame(2, "click"), LOOK, ["expire", missing], LOOK, ["scrub", 0], LOOK,
+    ])
+    for area in ("stage", "shots"):
+        assert missing in shown[area]
+        assert missing not in expired[area] and expired[area].count("frame expired") == 1
+    assert expired["range"] == ["1", "1", False]
+    assert FRAMES + "000001.jpg" in back["stage"] and "frame expired" not in back["stage"]
+    assert "frame expired" in back["shots"]
+
+
+@needs_node
+def test_late_frame_error_only_expires_the_old_thumbnail(tmp_path: Path) -> None:
+    held, live = _lane(tmp_path, [
+        _frame(1, "error"), ["click", {"button": "LIVE"}], _frame(2, "click"), LOOK,
+        ["click", {"button": "Scrubbing"}], ["expire", FRAMES + "000001.jpg"], LOOK,
+    ])
+    assert "000001.jpg" in held["stage"] and "browser error" not in held["view"]
+    assert "000002.jpg" in live["stage"] and "frame expired" not in live["stage"]
+    assert live["shots"].count("frame expired") == 1
+
+
+@needs_node
+def test_scrubbing_holds_the_frame_while_live_extends_the_timeline(tmp_path: Path) -> None:
+    latest, held, resumed, ended, thumb = _lane(tmp_path, [
+        ["message", {"kind": "scenario", "seq": 1, "id": "qa-1", "phase": "start"}],
+        _frame(2, "navigation"), _frame(3, "scroll", key=False), _frame(4, "click"), LOOK,
+        ["click", {"button": "◀ key"}], _frame(5, "error", detail="Next failed"), LOOK,
+        ["click", {"button": "Scrubbing"}], LOOK,
+        ["end", None], ["scrub", 1], ["click", {"button": "key ▶"}], LOOK,
+        ["click", {"cls": "ql-shot"}], LOOK,
+    ])
+    assert latest["range"] == ["2", "2", False] and "LIVE" in latest["view"]
+    assert "000003.jpg" not in latest["shots"]
+    assert held["range"] == ["0", "3", False] and "000002.jpg" in held["stage"]
+    assert "Scrubbing" in held["view"] and "Next failed" not in held["view"]
+    assert held["ticks"] == ["qa-1", "navigation", "click", "error"]
+    assert held["view"].count("browser error") == 1
+    assert resumed["range"] == ["3", "3", False] and "LIVE" in resumed["view"]
+    assert "https://example.org/5" in resumed["view"] and "Next failed" in resumed["view"]
+    assert ended["range"] == ["2", "3", False] and "000004.jpg" in ended["stage"]
+    assert thumb["range"] == ["0", "3", False]
 
 
 @needs_node
@@ -74,6 +162,33 @@ def test_five_polls_keep_one_event_source_and_leaving_the_lane_closes_it(tmp_pat
     assert polls[-1]["asks"].count(DETAIL) == 6
     assert polls[-1]["view"].count("Checking Next.") == 1
     assert left["sources"] == [[STREAM, 2]] and "No verdicts yet." in left["view"]
+
+
+@needs_node
+@pytest.mark.parametrize("status", [502, 0], ids=["bad-gateway", "offline"])
+def test_failed_detail_poll_keeps_the_stream_and_retries(tmp_path: Path, status: int) -> None:
+    live = {**REPLAY, "state": "running", "lanes": [{**LANE, "state": "running"}]}
+    actions = [
+        ["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}],
+        ["poll", {}], LOOK,
+        ["message", {"kind": "assistant", "seq": 2, "text": "Next works."}],
+        ["poll", {}], LOOK, ["poll", {}], LOOK,
+    ]
+    failed, recovered, reported = _lane(tmp_path, actions, detail=[live, {"status": status}, live, REPLAY])
+    assert failed["sources"] == [[STREAM, 1]]
+    assert failed["asks"].count(DETAIL) == 2 and failed["rereads"] == 1
+    assert "Checking Next." in failed["view"] and "Try again" not in failed["view"]
+    assert recovered["asks"].count(DETAIL) == 3 and "Next works." in recovered["view"]
+    assert reported["asks"].count(DETAIL) == 4 and "REPORTED" in reported["view"]
+    assert reported["sources"] == [[STREAM, 1]] and reported["rereads"] == 0
+
+
+@needs_node
+def test_failed_initial_detail_read_offers_manual_retry(tmp_path: Path) -> None:
+    failed, retried = _lane(tmp_path, [LOOK, ["click", {"button": "Try again"}], ["settle", None], LOOK],
+                            detail=[{"status": 502}, REPLAY])
+    assert "Could not load this run's detail." in failed["view"] and failed["sources"] == []
+    assert retried["sources"] == [[STREAM, 0]] and "Plan" in retried["view"]
 
 
 @needs_node
