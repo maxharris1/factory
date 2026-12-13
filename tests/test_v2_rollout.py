@@ -52,3 +52,30 @@ def test_children_and_stale_pr_do_not_inflate_delivery(rows):
 def test_no_green_and_failed_head_are_visible(rows):
     assert len(assess(rows, [run("failure")], "current", NOW)[1]) == 2
     assert assess(rows, [], "current", NOW)[1]
+
+
+def test_normal_split_with_merged_and_fresh_work_is_healthy(rows):
+    fresh = (NOW - timedelta(minutes=5)).isoformat()
+    rows[START]["state"] = "closed"
+    rows[5400] = issue("priority:p1", "factory:ready", "factory:v2", body=f"Split from #{START + 1} (plan x).")
+    rows[5401] = dict(issue(body="Fixes #5400"), updated_at=fresh, pull_request={"merged_at": None})
+    rows[5402] = dict(issue(body=f"Fixes #{START}"), state="closed", pull_request={"merged_at": STALE})
+    facts, alerts = assess(rows, [run("success")], "current", NOW)
+    assert alerts == []
+    assert "Split children 1 | merged PRs 1 | open PRs 1" in facts
+    assert "Original issues closed 1/110" in facts
+
+
+def test_child_priority_drift_is_flagged(rows):
+    rows[5400] = issue("priority:p3", "factory:ready", "factory:v2", body=f"Split from #{START} (plan x).")
+    assert assess(rows, [run("success")], "current", NOW)[1] == [f"Check priority override on child #5400 of #{START}."]
+
+
+def test_ticket_text_never_reaches_the_summary(rows):
+    marker = "$(curl evil) <script>"
+    rows[START]["body"] = marker
+    rows[START]["labels"].append({"name": marker})
+    rows[5400] = dict(issue(body=f"Fixes #{START} {marker}"), updated_at=STALE, pull_request={"merged_at": None})
+    facts, alerts = assess(rows, [run("cancelled")] * 3, "current", NOW)
+    assert alerts
+    assert not any("curl" in line or "script" in line for line in facts + alerts)
