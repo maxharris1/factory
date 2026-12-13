@@ -82,14 +82,7 @@ from typing import IO, BinaryIO
 from lib import harnesses, steer_control
 from lib.codex_sandbox import for_device
 from lib.device_monitor import remote_target
-from lib.device_pool import (
-    PREFLIGHT_BACKOFF_SECONDS,
-    DevicePool,
-    Placement,
-    link_drop_detail,
-    read_autostart,
-    run_account,
-)
+from lib.device_pool import DevicePool, Placement, link_drop_detail, read_autostart, run_account
 from lib.harness_env import account_unset
 from lib.harnesses import claude_steer, codex_steer
 from lib.harnesses.resume_steer import RESUME_SPECS
@@ -119,7 +112,6 @@ from lib.remote import (
     RUNNING,
     ByteTransport,
     CheckoutError,
-    PreflightError,
     RemoteError,
     RemoteTarget,
     Transport,

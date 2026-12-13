@@ -41,6 +41,7 @@ from lib.commands.common import (
     _device_pool,
     _machines_config,
 )
+from lib.device_pool import PREFLIGHT_BACKOFF_SECONDS
 from lib.dispatch.helpers import _retry_of
 from lib.handoff_check import ExpectedError, body_problems, resolve_expected
 from lib.harness_env import CPU_CAP, account_environ, harness_env, never_index, shared_cache_env
@@ -55,7 +56,7 @@ from lib.queue import (
     require_latest_claim,
     require_proof,
 )
-from lib.remote import SshTransport
+from lib.remote import PreflightError, SshTransport
 from lib.role_router import RoutingError, routing_argv_for_detail
 from lib.scratch import remove as remove_scratch
 from lib.wait import WaitError, open_queue, owned_job, recipient_for, retry_locked
@@ -908,8 +909,8 @@ def _job_run_command(argv: list[str]) -> int:
     except placed_run.CheckoutError as exc:
         reason = " ".join(str(exc).split())
         backoff_seconds = (
-            placed_run.PREFLIGHT_BACKOFF_SECONDS
-            if isinstance(exc, placed_run.PreflightError)
+            PREFLIGHT_BACKOFF_SECONDS
+            if isinstance(exc, PreflightError)
             else None
         )
         try:
