@@ -100,6 +100,8 @@ def _qa(argv: list[str]) -> int:
     smoke.add_argument("--repo", required=True)
     smoke.add_argument("--runner", required=True)
     smoke.add_argument("--orch", type=Path)
+    smoke.add_argument("--probe-project", type=Path, metavar="CHECKOUT",
+                       help="probe the committed HEAD offline in the configured local-docker image")
     sweeper = commands.add_parser("sweep", allow_abbrev=False)
     sweeper.add_argument("--repo", required=True)
     sweeper.add_argument("--orch", type=Path)
@@ -126,12 +128,18 @@ def _qa(argv: list[str]) -> int:
         config = _runtime_config(args.orch)
         machines = _machines_config(None, required=False)
     except ValueError as exc:
+        if args.probe_project is not None:
+            print("first issue: project: check orch.yml and machines.yml", file=sys.stderr)
+            return 1
         print(f"orch qa smoke: {' '.join(str(exc).split())}", file=sys.stderr)
         return 1
-    checks = qa_smoke.run(config, args.repo, args.runner, machines)
+    checks = qa_smoke.run(config, args.repo, args.runner, machines, probe_project=args.probe_project)
     for check in checks:
         print(check.line())
-    return 0 if all(check.ok for check in checks) else 1
+    first = next((check for check in checks if not check.ok), None)
+    if args.probe_project is not None and first:
+        print(f"first issue: {first.name}: {first.detail}")
+    return int(first is not None)
 
 
 def _qa_project(config: OrchConfig, repo: str) -> Project:
