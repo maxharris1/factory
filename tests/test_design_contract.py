@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 import subprocess
 from pathlib import Path
@@ -211,3 +212,139 @@ def test_private_and_signed_links_never_reach_persisted_output():
     for secret in ("X-Amz-Signature", "abc123", "hunter2", "alice", "designs.example.com"):
         assert secret not in persisted
     assert "https://claude.ai/artifact/ShVtSkNkaqwoEug8yY9keL" in persisted
+
+
+CANVAS = "https://claude.ai/artifact/ShVtSkNkaqwoEug8yY9keL"
+STILL = f"{LIVE_QA}/stills/QaLanePhone.png"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_unsearchable_directory_is_inaccessible_and_later_boards_still_resolve(tmp_path):
+    locked = scratch_board(tmp_path, "Locked")
+    (tmp_path / "restricted").mkdir()
+    (tmp_path / "Locked.dc.html").rename(tmp_path / "restricted" / "Locked.dc.html")
+    locked["assets"]["source"]["path"] = "restricted/Locked.dc.html"
+    second = scratch_board(tmp_path, "Second")
+    (tmp_path / "restricted").chmod(0)
+    try:
+        result = resolve({"boards": [locked, second]}, tmp_path)
+    finally:
+        (tmp_path / "restricted").chmod(0o755)
+
+    assert [t.board for t in result.targets] == ["Second"]
+    assert [(g.board, g.kind, g.role) for g in result.gaps] == [("Locked", "inaccessible", "source")]
+
+
+@pytest.mark.parametrize("failing", ["stat", "read_bytes"])
+def test_lookup_or_read_error_is_an_inaccessible_gap(tmp_path, monkeypatch, failing):
+    locked = scratch_board(tmp_path, "Locked")
+    second = scratch_board(tmp_path, "Second")
+    original = getattr(Path, failing)
+
+    def denied(self, *args, **kwargs):
+        if self.name == "Locked.png":
+            raise PermissionError(13, "Permission denied", str(self))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, failing, denied)
+    result = resolve({"boards": [locked, second]}, tmp_path)
+
+    assert [t.board for t in result.targets] == ["Second"]
+    assert [(g.board, g.kind, g.role) for g in result.gaps] == [("Locked", "inaccessible", "still")]
+
+
+@pytest.mark.parametrize("private_first", [True, False])
+def test_privacy_flag_on_one_board_withholds_that_link_everywhere(private_first):
+    flagged = phone_board(board="A")
+    flagged["assets"]["canvas"] = {"url": CANVAS, "required": False, "private": True}
+    plain = phone_board(board="B")
+    boards = [flagged, plain] if private_first else [plain, flagged]
+
+    result = resolve({"boards": boards}, ROOT)
+
+    assert len(result.targets) == 6
+    assert all(a.role != "canvas" for t in result.targets for a in t.assets)
+    assert {(g.board, g.kind, g.role) for g in result.gaps} == {
+        ("A", "private-link", "canvas"), ("B", "private-link", "canvas"),
+    }
+    assert CANVAS not in json.dumps(result.record())
+
+
+def test_link_shaped_paths_never_reach_diagnostics():
+    signed = phone_board(board="Signed")
+    signed["assets"]["still"] = {"path": SIGNED}
+    plain = phone_board(board="Plain")
+    plain["assets"]["still"] = {"path": "https://designs.example.com/QaLanePhone.png"}
+
+    result = resolve({"boards": [signed, plain]}, ROOT)
+    persisted = json.dumps(result.record())
+
+    assert result.targets == ()
+    assert [(g.board, g.kind, g.role) for g in result.gaps] == [
+        ("Signed", "private-link", "still"), ("Plain", "invalid", "still"),
+    ]
+    for leaked in ("X-Amz-Signature", "abc123", "bucket.s3", "designs.example.com", "://"):
+        assert leaked not in persisted
+
+
+def test_signed_link_in_free_text_is_not_persisted():
+    board = phone_board()
+    board["states"][0]["sample_fields"] = ["ticket", SIGNED]
+
+    persisted = json.dumps(resolve({"boards": [board]}, ROOT).record())
+
+    assert "abc123" not in persisted and "X-Amz-Signature" not in persisted
+
+
+def test_shared_link_declared_at_two_versions_is_a_conflict():
+    first = phone_board(board="A")
+    first["assets"]["canvas"]["version"] = "v1"
+    second = phone_board(board="B")
+    second["assets"]["canvas"]["version"] = "v2"
+
+    result = resolve({"boards": [first, second]}, ROOT)
+
+    assert all(a.role != "canvas" for t in result.targets for a in t.assets)
+    assert {(g.board, g.kind, g.role) for g in result.gaps} == {
+        ("A", "conflicting-version", "canvas"), ("B", "conflicting-version", "canvas"),
+    }
+
+
+def test_full_and_abbreviated_pins_of_one_blob_agree():
+    blob = blob_version((ROOT / STILL).read_bytes())
+    first = phone_board(board="A")
+    first["assets"]["still"]["version"] = blob
+    second = phone_board(board="B")
+    second["assets"]["still"]["version"] = blob[:8].upper()
+
+    result = resolve({"boards": [first, second]}, ROOT)
+
+    assert result.gaps == ()
+    assert len(result.targets) == 6
+    assert {a.version for t in result.targets for a in t.assets if a.role == "still"} == {blob}
+
+
+@pytest.mark.parametrize("spelling", [STILL, f"./{STILL}", f"{LIVE_QA}/artboards/../stills/QaLanePhone.png"])
+def test_differing_pins_conflict_however_the_shared_path_is_spelled(spelling):
+    blob = blob_version((ROOT / STILL).read_bytes())
+    first = phone_board(board="A")
+    first["assets"]["still"]["version"] = blob
+    second = phone_board(board="B")
+    second["assets"]["still"] = {"path": spelling, "version": "f" * 40}
+
+    result = resolve({"boards": [first, second]}, ROOT)
+
+    assert result.targets == ()
+    assert {(g.board, g.kind, g.role) for g in result.gaps} == {
+        ("A", "conflicting-version", "still"), ("B", "conflicting-version", "still"),
+    }
+
+
+def test_pin_too_short_to_name_one_blob_is_invalid():
+    board = phone_board()
+    board["assets"]["still"]["version"] = blob_version((ROOT / STILL).read_bytes())[:2]
+
+    result = resolve({"boards": [board]}, ROOT)
+
+    assert result.targets == ()
+    assert [(g.kind, g.role) for g in result.gaps] == [("invalid", "still")]

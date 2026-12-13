@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import re
+import stat
 import struct
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qsl, urlsplit
@@ -37,6 +38,8 @@ MODES: Mapping[str, Constraints] = {
 
 _PREVIEW = re.compile(r'"\$preview"\s*:\s*\{\s*"width"\s*:\s*(\d+)\s*,\s*"height"\s*:\s*(\d+)')
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
+_PIN = re.compile(r"[0-9a-f]{4,40}")
 _SIGNED_KEYS = frozenset({
     "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-goog-signature",
     "x-goog-credential", "signature", "sig", "token", "access_token", "googleaccessid", "se", "sv",
@@ -88,14 +91,16 @@ class Gap:
 class Resolution:
     targets: tuple[Target, ...]
     gaps: tuple[Gap, ...]
+    withheld: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
 
     def record(self) -> dict:
-        return {
+        """The persisted form, with every private or signed link scrubbed out."""
+        return _scrub({
             "targets": [
                 {**asdict(t), "assets": [_asset_record(a) for a in t.assets]} for t in self.targets
             ],
             "gaps": [asdict(g) for g in self.gaps],
-        }
+        }, self.withheld)
 
 
 def is_private_link(url: str, private: bool = False) -> bool:
@@ -125,27 +130,83 @@ def _asset_record(asset: Asset) -> dict:
     return {k: v for k, v in asdict(asset).items() if v is not None}
 
 
-def _version_conflicts(boards: list[Mapping]) -> set[str]:
-    declared: dict[str, set[str]] = {}
-    for board in boards:
-        for spec in (board.get("assets") or {}).values():
-            if isinstance(spec, Mapping) and spec.get("path") and spec.get("version"):
-                declared.setdefault(str(spec["path"]), set()).add(str(spec["version"]))
-    return {path for path, versions in declared.items() if len(versions) > 1}
+def _scrub(value: object, withheld: frozenset[str]) -> object:
+    if isinstance(value, str):
+        for link in withheld:
+            value = value.replace(link, "<private link>")
+        return _URL.sub(lambda m: "<private link>" if is_private_link(m[0]) else m[0], value)
+    if isinstance(value, Mapping):
+        return {k: _scrub(v, withheld) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub(v, withheld) for v in value]
+    return value
+
+
+def _is_link(value: str) -> bool:
+    parts = urlsplit(value)
+    return bool(parts.scheme and parts.netloc)
+
+
+def _asset_specs(boards: list[Mapping]) -> list[Mapping]:
+    return [
+        spec for board in boards for spec in (board.get("assets") or {}).values() if isinstance(spec, Mapping)
+    ]
+
+
+def _reference(spec: Mapping, root: Path) -> str | Path | None:
+    """What an asset spec points at: a link, or the resolved file however its path is spelled."""
+    if spec.get("url"):
+        return str(spec["url"])
+    rel = str(spec.get("path") or "")
+    if not rel or _is_link(rel):
+        return rel or None
+    try:
+        return (root / rel).resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _withheld(specs: list[Mapping], root: Path) -> frozenset[str]:
+    """Links flagged private anywhere in the manifest, or signed, are private everywhere."""
+    return frozenset(
+        ref for spec in specs
+        if isinstance(ref := _reference(spec, root), str)
+        and is_private_link(ref, spec.get("private") is True)
+    )
+
+
+def _pins_agree(ref: str | Path, pins: set[str]) -> bool:
+    if isinstance(ref, str):
+        return len(pins) <= 1
+    return all(a.startswith(b) or b.startswith(a) for a in pins for b in pins)
+
+
+def _version_conflicts(specs: list[Mapping], root: Path) -> frozenset[str | Path]:
+    """References two specs pin at versions that cannot both hold."""
+    pins: dict[str | Path, set[str]] = {}
+    for spec in specs:
+        ref = _reference(spec, root)
+        if ref is not None and spec.get("version"):
+            version = str(spec["version"]).strip()
+            pins.setdefault(ref, set()).add(version if isinstance(ref, str) else version.lower())
+    return frozenset(ref for ref, found in pins.items() if not _pins_agree(ref, found))
 
 
 class _Board:
-    def __init__(self, spec: Mapping, root: Path, conflicts: set[str]) -> None:
+    def __init__(
+        self, spec: Mapping, root: Path, conflicts: frozenset[str | Path], withheld: frozenset[str]
+    ) -> None:
         self.spec = spec
         self.name = str(spec.get("board") or "?")
-        self.root = root.resolve()
+        self.root = root
         self.conflicts = conflicts
+        self.withheld = withheld
         self.gaps: list[Gap] = []
         self.assets: dict[str, Asset] = {}
         self.data: dict[str, bytes] = {}
 
     def gap(self, kind: GapKind, detail: str, *, state: str | None = None, role: str | None = None) -> None:
-        self.gaps.append(Gap(kind, self.name, state, role, detail))
+        self.gaps.append(Gap(kind, self.name, state, role, _URL.sub("<link>", detail)))
 
     def load_assets(self) -> None:
         approved_board = self.spec.get("approved") is True
@@ -165,8 +226,10 @@ class _Board:
 
     def _link(self, role: str, spec: Mapping, required: bool) -> None:
         url = str(spec["url"])
-        if is_private_link(url, spec.get("private") is True):
+        if url in self.withheld:
             self.gap("private-link", f"{role} is a private or signed link and is not kept", role=role)
+        elif url in self.conflicts:
+            self.gap("conflicting-version", f"{role} link is declared at more than one version", role=role)
         elif required:
             self.gap("inaccessible", f"{role} is a link; a required asset must be a local file", role=role)
         else:
@@ -174,22 +237,36 @@ class _Board:
 
     def _file(self, role: str, spec: Mapping) -> None:
         rel = str(spec["path"])
-        path = (self.root / rel).resolve()
+        if rel in self.withheld:
+            self.gap("private-link", f"{role} path is a private or signed link and is not kept", role=role)
+            return
+        if _is_link(rel):
+            self.gap("invalid", f"{role} path is a link, not a file under the design root", role=role)
+            return
+        path = _reference(spec, self.root)
+        if path is None:
+            self.gap("inaccessible", f"{rel} cannot be resolved", role=role)
+            return
         if not path.is_relative_to(self.root):
             self.gap("inaccessible", f"{rel} is outside the design root", role=role)
             return
-        if not path.is_file():
+        try:
+            if not stat.S_ISREG(path.stat().st_mode):
+                self.gap("missing", f"{rel} is not a file", role=role)
+                return
+            data = path.read_bytes()
+        except (FileNotFoundError, NotADirectoryError):
             self.gap("missing", f"{rel} does not exist", role=role)
             return
-        try:
-            data = path.read_bytes()
         except OSError as exc:
             self.gap("inaccessible", f"{rel} cannot be read ({exc.strerror})", role=role)
             return
         actual = blob_version(data)
-        declared = str(spec.get("version") or "")
-        if rel in self.conflicts:
+        declared = str(spec.get("version") or "").strip().lower()
+        if path in self.conflicts:
             self.gap("conflicting-version", f"{rel} is declared at more than one version", role=role)
+        elif declared and not _PIN.fullmatch(declared):
+            self.gap("invalid", f"{rel} version {declared!r} is not a git blob id of 4 to 40 hex digits", role=role)
         elif declared and not actual.startswith(declared):
             self.gap("conflicting-version", f"{rel} is declared {declared} but is {actual}", role=role)
         else:
@@ -256,13 +333,16 @@ class _Board:
 
 
 def resolve(manifest: Mapping, root: Path) -> Resolution:
+    root = root.resolve()
     boards = [b for b in manifest.get("boards") or () if isinstance(b, Mapping)]
-    conflicts = _version_conflicts(boards)
+    specs = _asset_specs(boards)
+    conflicts = _version_conflicts(specs, root)
+    withheld = _withheld(specs, root)
     targets: list[Target] = []
     gaps: list[Gap] = []
     for spec in boards:
-        board = _Board(spec, root, conflicts)
+        board = _Board(spec, root, conflicts, withheld)
         targets.extend(board.targets())
         gaps.extend(board.gaps)
-    return Resolution(tuple(targets), tuple(gaps))
+    return Resolution(tuple(targets), tuple(gaps), withheld)
 
