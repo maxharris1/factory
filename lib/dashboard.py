@@ -235,11 +235,12 @@ every <, > and & is written as a JSON escape:
     visits:   job_flow's visits, unchanged: [{state, who, started_at,
                duration_seconds, time_known, off_chart, reason, current,
                jobs: [{job, action, recipient, exposure, suite_wait_seconds,
-               verdict, qa, job_parts, has_stream, finished,
+               handoff, verdict, qa, job_parts, has_stream, finished,
                elapsed_seconds}]}], every job
                of the ticket in exactly one visit;
-               `verdict` is a review job's handoff comment id when it is
-               all digits, else null; `qa` is null for a job with no
+               `handoff` is the job's public comment id or null.
+               `verdict` is the numeric handoff of a review job or null.
+               `qa` is null for a job with no
                qa_runs row, else {runner, state, result, run, evidence,
                evidence_label, comment, pr, scenarios, media} of its row
                (the primary arm's newest), each valued as in a QA run's
@@ -3606,12 +3607,6 @@ def _ticket_record(
     }
 
 
-def _verdict(action: object, handoff_comment_id: object) -> str | None:
-    if action != "review" or not isinstance(handoff_comment_id, str):
-        return None
-    return handoff_comment_id if re.fullmatch(r"[0-9]{1,20}", handoff_comment_id) else None
-
-
 def _ticket_flows(
     connection: sqlite3.Connection,
     keys: set[tuple[str, str]],
@@ -3673,7 +3668,7 @@ def _ticket_flows(
                     _review_round(_round(rounds.get(row["id"])), None if qa is None else qa.round),
                 ),
                 _maybe_count(row["suite_wait_seconds"]),
-                _verdict(row["action"], row["handoff_comment_id"]),
+                max_actions.public_comment_id(row["handoff_comment_id"]),
                 None if qa is None else qa.run,
                 _id_parts(str(row["id"])),
                 bool(row["has_stream"]),

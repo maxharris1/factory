@@ -7,6 +7,7 @@ from lib.dashboard_flow import FLOWMAP_TINT, STOP_RED
 from lib.dashboard_pages.common import _e
 from lib.dashboard_pages.slots import TILE_STATE
 from lib.dashboard_static import read_asset
+from lib.max_actions import ACTIONS
 from lib.queue import STOPPED_BY_APPROVER
 
 PANELS = {
@@ -178,6 +179,7 @@ CSS = read_asset("css/story.css") + read_asset("css/ticket_band.css") + read_ass
 SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({
     "tiles": STORY_TILES, "unread": STORY_UNREAD, "stoppedReason": STOPPED_BY_APPROVER,
     "hold": STORY_HOLD, "steerLines": STEER_LINES,
+    "actionLabels": {name: spec.label for name, spec in ACTIONS.items()},
 })) + read_asset("js/ticket_band.js").replace("__BAND__", json.dumps({"lane": LANE, "then": BAND_THEN})) + read_asset(
     "js/ticket_view.js") + read_asset("js/run_rail.js") + read_asset("js/run_view.js") + read_asset(
     "js/run_steer.js") + read_asset("js/run_end.js") + read_asset("js/qa_run.js") + read_asset("js/qa_proof.js") + read_asset(

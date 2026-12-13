@@ -2482,6 +2482,7 @@ def test_tickets_json_carries_a_finished_job_s_exposure(tmp_path: Path) -> None:
             "factory_revision": ["d" * 16, "d" * 16, "d" * 8],
         },
         "suite_wait_seconds": None,
+        "handoff": None,
         "verdict": None,
         "qa": None,
         "job_parts": [job.id[:16], job.id[16:]],
@@ -2511,14 +2512,14 @@ def test_review_visit_names_its_verdict_comment(tmp_path: Path) -> None:
     dashboard.write_snapshot_pages(tmp_path / "out", snapshot)
     records = json.loads((tmp_path / "out" / "tickets.json").read_text(encoding="utf-8"))["tickets"]
 
-    def verdicts(ticket_id: str) -> dict[str, str | None]:
+    def comments(ticket_id: str) -> dict[str, tuple[str | None, str | None]]:
         return {
-            job["action"]: job["verdict"]
+            job["action"]: (job["handoff"], job["verdict"])
             for visit in records[f"{repo}#{ticket_id}"]["visits"]
             for job in visit["jobs"]
         }
-    assert verdicts("2446") == {"build": None, "review": "9000000004"}
-    assert verdicts("2447") == {"build": None, "review": None}
+    assert comments("2446") == {"build": ("9000000003", None), "review": ("9000000004", "9000000004")}
+    assert comments("2447") == {"build": ("9000000005", None), "review": (None, None)}
 
 
 def _write_qa_media_dir(
