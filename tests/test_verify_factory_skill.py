@@ -64,7 +64,10 @@ EXPECTED_JOURNEYS = frozenset({
     "dashboard-inbox-acts",
     "dashboard-inbox-order",
     "dashboard-inbox-repos",
+    "dashboard-qa-lane",
+    "dashboard-qa-run",
     "dashboard-session-drawer",
+    "dashboard-ticket-run",
     "cli-scratch-db",
 })
 EXPECTED_PINNED = frozenset({
@@ -76,7 +79,10 @@ EXPECTED_PINNED = frozenset({
     "verify-factory/features/dashboard-inbox-order.md",
     "verify-factory/features/dashboard-inbox-repos.md",
     "verify-factory/features/dashboard-mission-control.md",
+    "verify-factory/features/dashboard-qa-lane.md",
+    "verify-factory/features/dashboard-qa-run.md",
     "verify-factory/features/dashboard-session-drawer.md",
+    "verify-factory/features/dashboard-ticket-run.md",
 })
 
 
