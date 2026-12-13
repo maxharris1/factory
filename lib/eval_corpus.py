@@ -85,6 +85,7 @@ class _Commit(NamedTuple):
 
 
 _REVERTS = re.compile(r"This reverts commit ([0-9a-f]{7,40})", re.IGNORECASE)
+_SQUASH = re.compile(r"\(#([1-9][0-9]*)\)\s*$")
 
 
 def _git_log(repo: Path, since: float, until: float) -> list[_Commit]:
@@ -111,16 +112,53 @@ def _git_log(repo: Path, since: float, until: float) -> list[_Commit]:
     return commits
 
 
+def _repo_slugs(repo: Path, ships: dict[post_ship.Key, float], heads: dict[post_ship.Key, str]) -> set[str]:
+    slugs = {key[0] for key in ships}
+    if len(slugs) <= 1:
+        return slugs
+    keys = [key for key in ships if HEAD_SHA.fullmatch(heads.get(key, "").lower())]
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "--batch-check=%(objecttype)"],
+            input="".join(f"{heads[key].lower()}\n" for key in keys).encode(),
+            capture_output=True,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            check=False,
+        )
+    except OSError:
+        return set()
+    found = result.stdout.decode("utf-8", errors="replace").splitlines()
+    return {key[0] for key, kind in zip(keys, found) if kind == "commit"}
+
+
 def _git_regressions(
-    repo: Path, ships: dict[post_ship.Key, float], heads: dict[post_ship.Key, str]
+    repo: Path,
+    ships: dict[post_ship.Key, float],
+    heads: dict[post_ship.Key, str],
+    refs: dict[post_ship.Key, set[str]],
+    since: float,
+    until: float,
 ) -> dict[post_ship.Key, bool]:
-    commits = _git_log(
-        repo,
-        min(ships.values()) - post_ship.OBSERVED_SECONDS,
-        max(ships.values()) + post_ship.OBSERVED_SECONDS,
-    )
+    commits = _git_log(repo, since, until + post_ship.OBSERVED_SECONDS)
     by_sha = {commit.sha: commit for commit in commits}
-    shipped = {key: by_sha[heads[key].lower()] for key in ships if heads.get(key, "").lower() in by_sha}
+    squashes: dict[str, list[_Commit]] = {}
+    for commit in commits:
+        if match := _SQUASH.search(commit.subject):
+            squashes.setdefault(match.group(1), []).append(commit)
+    slugs = _repo_slugs(repo, ships, heads)
+    shipped: dict[post_ship.Key, _Commit] = {}
+    for key, ship_at in ships.items():
+        if heads.get(key, "").lower() in by_sha:
+            shipped[key] = by_sha[heads[key].lower()]
+            continue
+        candidates = [
+            commit
+            for ref in refs[key]
+            for commit in squashes.get(ref, [])
+            if key[0] in slugs and abs(commit.at - ship_at) <= post_ship.MAIN_BREAK_SECONDS
+        ]
+        if candidates:
+            shipped[key] = min(candidates, key=lambda commit: abs(commit.at - ship_at))
     shipped_shas = {commit.sha for commit in shipped.values()}
     reverts: dict[post_ship.Key, bool] = {}
     for commit in commits:
@@ -134,11 +172,14 @@ def _git_regressions(
             reverted = [sha.lower() for sha in _REVERTS.findall(commit.body)]
             for _, key in in_window:
                 ship = shipped[key]
-                if (
-                    any(ship.sha.startswith(sha) for sha in reverted)
-                    or f'"{ship.subject.strip()}"' in subject
-                    or key[1] in post_ship._references(subject, key[0])
-                ):
+                if reverted:
+                    named = {ship.sha, heads.get(key, "").lower()}
+                    matched = any(sha.startswith(prefix) for sha in named if sha for prefix in reverted)
+                else:
+                    matched = f'"{ship.subject.strip()}"' in subject or bool(
+                        refs[key] & post_ship._references(subject, key[0])
+                    )
+                if matched:
                     reverts[key] = True
         elif subject.lower().startswith(("fix(", "fix:")) and commit.sha not in shipped_shas:
             sources = {path for path in commit.files if post_ship._is_source(path)}
@@ -158,17 +199,31 @@ def export_records(
         if not schema.keys() & {"feeder_items", "feeder_main_fix", "shipped_outcomes", "review_events"}:
             return []
         moves = report_measures.ticket_moves(connection, schema)
-        ships = {key: at for key, at in report_measures.ship_times(moves).items() if window.contains(at)}
+        all_ships = report_measures.ship_times(moves)
+        ships = {key: at for key, at in all_ships.items() if window.contains(at)}
         if not ships:
             return []
         cutoff = window.until if window.until is not None else max(rows[-1][1] for rows in moves.values())
         heads = post_ship.merged_heads(connection, schema)
-        outcomes = post_ship.outcomes(connection, schema, ships, heads=heads)
+        outcomes = [
+            outcome
+            for outcome in post_ship.outcomes(connection, schema, all_ships, heads=heads)
+            if outcome.key in ships
+        ]
         overruled = _overruled(connection, schema)
         titles = _titles(connection, schema)
+        tickets = post_ship.feeder_tickets(connection, schema)
 
     if git_repo is not None:
-        mined = _git_regressions(git_repo, ships, heads)
+        refs = {key: post_ship.own_refs(key, tickets.get(key)) for key in all_ships}
+        mined = _git_regressions(
+            git_repo,
+            all_ships,
+            heads,
+            refs,
+            min(ships.values()) - post_ship.OBSERVED_SECONDS,
+            max(ships.values()),
+        )
         outcomes = [
             outcome._replace(regressed=True, revert=outcome.revert or mined[outcome.key])
             if outcome.key in mined

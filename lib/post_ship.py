@@ -67,9 +67,8 @@ def outcomes(
     recorded = _recorded(connection, schema)
     result = []
     for key, ship_at in ship_times.items():
-        repo, ticket_id = key
-        row = tickets.get(key)
-        own = {ticket_id} | ({row.issue, row.pr_number} - {None} if row else set())
+        repo = key[0]
+        own = own_refs(key, tickets.get(key))
         head = heads.get(key, "").lower()
         hits = [
             Hit(item.at, _kind(item) == "revert", False)
@@ -103,6 +102,14 @@ def outcomes(
         else:
             result.append(Outcome(key, ship_at + OBSERVED_SECONDS, False, False, False))
     return result
+
+
+def own_refs(key: Key, row: FollowUp | None) -> set[str]:
+    return {key[1]} | ({row.issue, row.pr_number} - {None} if row else set())
+
+
+def feeder_tickets(connection: sqlite3.Connection, schema: Schema) -> dict[Key, FollowUp]:
+    return {(item.repo, item.ticket_id): item for item in _feeder_items(connection, schema) if item.ticket_id}
 
 
 def hold_window(
