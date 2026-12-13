@@ -1,0 +1,56 @@
+# Dashboard QA Lane
+
+Replay what a QA lane saw at each scenario or follow a cloud lane as it reports checkpoints. The lane view keeps the recording or screenshot next to the work it documents.
+
+## Sub-features
+
+- `qa-lane-replay` pairs a browser frame and scrubber with key moments, a clickable plan and the lane's narration.
+- `qa-lane-expired` replaces a missing frame in the stage and its thumbnail while other frames remain usable.
+- `qa-lane-checkpoints` shows progress, results, notes and screenshots, including the wait for the first result.
+- `qa-lane-phone` keeps the replay controls in reach and opens checkpoint screenshots inside the selected row.
+
+## How to get to it (user POV)
+
+1. Open `http://127.0.0.1:${QA_LANE_PORT:-8787}/session-drawer/` and note the `live` job. Click `Open the Floor`, then its tile and `Sign in with GitHub`.
+2. Open `/ticket.html#t=maxharris1%2Ffactory%237` and click the `qa r1 failed` cell.
+3. Under `Lanes` click `replay` for `1 · this change · reported`. Pick a scenario in `Plan` to jump to its frame.
+
+## Driving it with verify-factory
+
+Use the default boot and pass `Doctor` in `../SKILL.md`. See [Session Drawer](./dashboard-session-drawer.md) for the fixture preconditions. Set up **Proof** before navigating. Wait for `#link-text` to read `LIVE` and fonts to load on each dashboard page.
+
+### Replay lane 1
+
+- **Sign in.** Open `/session-drawer/`. Read `<live>` from `#drawer-jobs`, `<run>` from `#drawer-qa-run` and `<checkpoints>` from `#drawer-qa-live`. Click `Open the Floor`, then `a.tile[href$="&job=<live>"]`. Click `Sign in with GitHub` in the read-only notice. Wait up to 15 s for `qa-approver` and the `LIVE` run badge.
+- **Open replay.** Open `/ticket.html#t=maxharris1%2Ffactory%237` and click the `qa` cell in `.tb-strip`. From the [FAIL verdict](./dashboard-qa-run.md), click lane 1's `replay` link in `.qa-lanes`. Expect the address to end in `&qa=<run>&lane=1` and the selected tab to read `lane 1 · this change · reported`.
+- **Last frame.** Wait for `.ql-stage img` to load `000004.jpg`. The `Browser timeline` scrubber has ticks in `.ql-ticks`, range 0 to 3 and value 3. The fourth thumbnail is current. Under `Plan`, expect four buttons in order, `qa-1`, `qa-2`, `qa-3` and `qa-4`. Check `In its own words` for `Running the held ticket's QA scenarios.` Save `after-screenshot.png`.
+- **Seek.** Click `◀ key` for `000003.jpg`, value 2 and `Scrubbing`. Click `qa-2` in `Plan` for `000002.jpg` and value 1. Focus the scrubber and press Home for `000001.jpg`. Click `key ▶` to return to the second frame. Click `Scrubbing` to return to `LIVE` at frame four.
+- **Phone replay.** Resize to 390 by 844. Expect `factory#7 · qa 1 · lane 1 of 2` in `.ql-crumbs` in place of the lane tabs. Scroll inside `.ql-replay` to `Plan`. The stage and scrubber stay visible. Tap `qa-1` for `000001.jpg`. Save `replay-phone.png`. Restore desktop width and click `qa 1 verdicts`. The address ends in `&qa=<run>` and the `FAIL` chip and `Lanes` card return.
+
+### Follow checkpoints
+
+- **Before the first checkpoint.** Open `/ticket.html#t=maxharris1%2Ffactory%234&qa=44444444444444464444444444444446&lane=3`. Expect `RUNNING`, `Open cloud session ↗` and `Starting the app. No scenario has finished yet.` in `#tk-view`. All four rows from `qa-1` to `qa-4` say `waiting`. There is no scrubber or screenshot.
+- **Two checkpoints.** Open `/ticket.html#t=maxharris1%2Ffactory%237&qa=<checkpoints>&lane=1`. Wait for `2 of 4 scenarios checked` and `1 failed`. In `.qc-table`, expect `verified`, `failed`, `checking` and `waiting` in order. The selected `qa-2` row says `The sign-off bar stayed disabled after the run loaded.` Beside it, check `qa-2 · after it ran` and `.qc-shot img` ending in `000002.jpg`.
+- **Next checkpoint.** In a second tab open `/session-drawer/`. Click `Emit checkpoint` once. Expect `checkpoint qa-3` in `#drawer-result`. Without reloading, check `3 of 4 scenarios checked`, `qa-3` marked `verified` with `Criterion 3 reads as the brief says.` and `qa-4` marked `checking`. Click `qa-1` to see `qa-1 · after it ran` and `000001.jpg`.
+- **Phone checkpoints.** Resize to 390 by 844. Expect the `Open cloud session ↗` link below the progress bar. Tap `qa-2` to move the single `.qc-inline .qc-shot img` into that row with `000002.jpg`. Check that there is no `Browser timeline` slider. Save `checkpoints-phone.png` and restore desktop width.
+
+### Missing image
+
+- **Expired key frame.** In a new tab of the signed-in context, before navigation, route only the last seeded frame with `await page.route('**/api/jobs/7777aaaa7777bbbb7777aaaa7777bbbb/browser/frames/000004.jpg', route => route.fulfill({status: 404}))`. Open `/ticket.html#t=maxharris1%2Ffactory%237&qa=<run>&lane=1`. Wait for the fourth thumbnail to be current. Both `.ql-stage` and `.ql-shot[aria-current="true"] .ql-preview` must read `frame expired` and contain no `img`. Save `qa-lane-expired.png`. Click the third thumbnail for `000003.jpg` while the fourth preview still says `frame expired`. Close this tab.
+
+- **Proof.** Collect events with the recipe and `/favicon.ico` route in `Browser-error check` in `../SKILL.md`. Save `browser-events.json` before the expired-frame step and run `browser_errors.py --origin` as shown there without `--read-only`. Save the remaining events separately. Allow only the routed frame's GET 404 and matching console echoes, with zero page errors. Record both results, frame names, scrubber values, plan and checkpoint rows in `pass-test-output.txt` alongside the screenshots.
+
+## Gotchas
+
+- Use `#drawer-qa-run` for replay and `#drawer-qa-live` for `Emit checkpoint` on #7. The empty lane on #4 has its own fixed address. Leave the external cloud session links unopened.
+- The checkpoint fixture starts with two results and adds one per click. Use a fresh boot to repeat the transition. The replay's `LIVE` button follows the last frame even on a reported lane.
+
+## Source paths
+
+- `deploy/qa-dashboard-lane.py`
+- `lib/qa_run_detail.py`
+- `lib/dashboard_static/js/ticket_view.js`
+- `lib/dashboard_static/js/qa_lane.js`
+- `lib/dashboard_static/css/qa_lane.css`
+- `lib/dashboard_static/js/qa_lane_checkpoints.js`
+- `lib/dashboard_static/css/qa_lane_checkpoints.css`
