@@ -405,6 +405,8 @@ class QaPort(Protocol):
 
     def _record_job_event_once(self, job: Job, event: str, detail: str) -> None: ...
 
+    def _registered_review_head(self, ticket: TrackedTicket, approved_head: str) -> str: ...
+
     def _trusted(
         self,
         ticket: TrackedTicket,
@@ -1419,7 +1421,7 @@ class QaCoordinator:
             if (
                 fields["kind"] == "verdict"
                 and fields.get("verdict") == "APPROVE"
-                and fields.get("head") == head
+                and self._approves_head(ticket, fields.get("head"), head)
                 and not _is_evidence_check_approve(fields)
                 and self.port._trusted_reviewer(ticket, comment, fields)
             ):
@@ -1430,6 +1432,14 @@ class QaCoordinator:
                         continue
                 return comment
         return None
+
+    def _approves_head(self, ticket: TrackedTicket, approved: str | None, head: str) -> bool:
+        if not approved:
+            return False
+        try:
+            return self.port._registered_review_head(ticket, approved) == head
+        except ValueError:
+            return False
 
     def record_unhandled(self, ticket: TrackedTicket) -> None:
         for comment in ticket.comments:

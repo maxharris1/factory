@@ -14,7 +14,7 @@ from lib.cli import _retry_refusal
 from lib.device_pool import DevicePool
 from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.retry import _stopped_harness_job
-from lib.dispatch.types import CIResult
+from lib.dispatch.types import CIResult, Comment
 from lib.dispatcher import ShipError
 from lib.factory_md import QaLane, parse_factory_context
 from lib.handoff import parse_comment
@@ -107,20 +107,29 @@ def _approved_report_run(
     *,
     qa=None,
     ship: str = "handoff",
+    approved: str = HEAD_A,
 ) -> Harness:
     run = Harness(tmp_path, qa_config(gate="report") if qa is None else qa, ship=ship)
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
     run.finish("codex", "v1")
-    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.post("v1", verdict(approved, "APPROVE"))
     run.poll()
     return run
 
 
-def _pass_and_queue_check(run: Harness, report_id: str = "q1") -> None:
+def _pass_after_manual_qa(run: Harness, approve: Comment, head: str = HEAD_A) -> None:
+    run.poll()
+    run.dispatcher.qa.enqueue(
+        run.thread.snapshot(), approve, head=head, review_round=1, trigger="approve"
+    )
+    _pass_and_queue_check(run, "q1", head)
+
+
+def _pass_and_queue_check(run: Harness, report_id: str = "q1", head: str = HEAD_A) -> None:
     run.post(
         report_id,
-        qa_report(HEAD_A, "PASS", body=f"Evidence: https://evidence.example/run/{report_id}\n"),
+        qa_report(head, "PASS", body=f"Evidence: https://evidence.example/run/{report_id}\n"),
     )
     run.finish("qa", report_id)
     run.poll(12)
@@ -144,6 +153,22 @@ class TestAc1:
         run.poll(12)
 
         assert len(_evidence_check_jobs(run)) == 1
+
+    @pytest.mark.parametrize("approved", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+    def test_short_and_full_approve_each_queue_one_check(
+        self, tmp_path: Path, approved: str
+    ) -> None:
+        run = _approved_report_run(tmp_path, approved=approved)
+        assert run.actions.handoffs == [HEAD_A]
+
+        _pass_and_queue_check(run, "q1")
+        _slow_poll(run)
+
+        [(job_id, state, data)] = _evidence_check_jobs(run)
+        assert state == "queued"
+        assert data["evidence"]["qa"]["report_id"] == "q1"
+        assert run.rows("SELECT head FROM jobs WHERE id = ?", job_id) == [(HEAD_A,)]
+        assert run.actions.handoffs == [HEAD_A]
 
     @pytest.mark.parametrize("ship", ["handoff", "merge"])
     @pytest.mark.parametrize("check_verdict", ["queued", "REVISE", "BLOCKED"])
@@ -522,6 +547,12 @@ class TestAc1:
             "closed-pr",
             "no-pr",
             "gate-block",
+            "unrelated-short-approve",
+            "stale-short-approve",
+            "ambiguous-short-approve",
+            "edited-short-approve",
+            "untrusted-short-approve",
+            "evidence-check-short-approve",
         ],
     )
     def test_no_check_when(self, tmp_path: Path, case: str) -> None:
@@ -573,17 +604,62 @@ class TestAc1:
             )
             run.finish("qa", "q1")
             run.poll(12)
-        elif case == "untrusted-approve":
+        elif case in ("untrusted-approve", "untrusted-short-approve"):
+            approved = HEAD_A if case == "untrusted-approve" else HEAD_A[:12]
             run = Harness(tmp_path, qa_config(gate="report"))
             run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
             run.poll()
             run.finish("codex", "v1")
-            untrusted = run.post("v1", verdict(HEAD_A, "APPROVE"), author="stranger")
+            untrusted = run.post("v1", verdict(approved, "APPROVE"), author="stranger")
             run.poll()
             run.dispatcher.qa.enqueue(
                 run.thread.snapshot(), untrusted, head=HEAD_A, review_round=1, trigger="approve"
             )
             _pass_and_queue_check(run, "q1")
+        elif case == "unrelated-short-approve":
+            run = Harness(tmp_path, qa_config(gate="report"))
+            run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+            run.poll()
+            run.finish("codex", "v1")
+            approve = run.post("v1", verdict(HEAD_B[:12], "APPROVE"))
+            _pass_after_manual_qa(run, approve)
+        elif case == "stale-short-approve":
+            run = _approved_report_run(tmp_path, approved=HEAD_A[:12])
+            approve = next(comment for comment in run.thread.comments if comment.id == "v1")
+            run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1")), head=HEAD_B)
+            _pass_after_manual_qa(run, approve, HEAD_B)
+        elif case == "ambiguous-short-approve":
+            twin = HEAD_A[:12] + "b" * 28
+            run = Harness(tmp_path, qa_config(gate="report"))
+            run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+            run.poll()
+            run.finish("codex", "v1")
+            run.post("v1", verdict(HEAD_A, "REVISE"))
+            run.post("r2", ready(twin, "2/3", body=scenarios("qa-1")), head=twin)
+            run.poll()
+            run.finish("codex", "v2")
+            assert sorted(run.rows("SELECT DISTINCT head FROM jobs WHERE action = 'review'")) == [
+                (HEAD_A,),
+                (twin,),
+            ]
+            approve = run.post("v2", verdict(HEAD_A[:12], "APPROVE", "2/3"))
+            _pass_after_manual_qa(run, approve, twin)
+        elif case == "edited-short-approve":
+            run = Harness(tmp_path, qa_config(gate="report"))
+            run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+            run.poll()
+            run.finish("codex", "v1")
+            approve = run.thread.post(
+                "v1", verdict(HEAD_A[:12], "APPROVE"), at=run.now[0], edited_at=run.now[0]
+            )
+            _pass_after_manual_qa(run, approve)
+        elif case == "evidence-check-short-approve":
+            run = Harness(tmp_path, qa_config(gate="report"))
+            run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+            run.poll()
+            run.finish("codex", "v1")
+            approve = run.post("v1", evidence_verdict(HEAD_A[:12]))
+            _pass_after_manual_qa(run, approve)
         elif case == "no-approve":
             run = Harness(tmp_path, qa_config(gate="report"))
             ready_comment = run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
