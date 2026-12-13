@@ -41,18 +41,20 @@ TOUCHED_MODULES = (
 JOURNEY_CANVAS_REEXPORTS = ("LANE", "TINT", "STOP")
 # Split so the plan's retired-name `git grep` stays empty.
 PRE_RENAME_TICKETS = "tickets" + "2"
+RETIRED_DRAWER = "session" + "_drawer"
 RETIRED_MODULES = (
-    "activity", "cockpit", "counts", "efficiency", "evals", "lanes", "routing", "routing_editor", "settings", "shell",
-    "system", "ticket_detail", PRE_RENAME_TICKETS, "usage_chip",
+    "activity", "cockpit", "counts", "efficiency", "evals", "lanes", "routing", "routing_editor", RETIRED_DRAWER,
+    "settings", "shell", "system", "ticket_detail", PRE_RENAME_TICKETS, "usage_chip",
 )
 RETIRED_CSS = (
-    "activity", "cockpit", "counts", "efficiency", "evals", "lanes", "routing", "routing_editor", "settings", "shell",
-    "shell_nav", "system", "telemetry", "ticket_detail", "ticket_detail_phone", PRE_RENAME_TICKETS, "usage_chip",
+    "activity", "cockpit", "counts", "efficiency", "evals", "lanes", "routing", "routing_editor", RETIRED_DRAWER,
+    "settings", "shell", "shell_nav", "system", "telemetry", "ticket_detail", "ticket_detail_phone",
+    PRE_RENAME_TICKETS, "usage_chip",
 )
 RETIRED_JS = (
-    "activity", "cockpit", "counts", "efficiency", "evals", "flowmap", "lanes", "routing", "routing_editor", "settings",
-    "shell", "system_components", "system_health", "system_log", "telemetry", "ticket_detail", PRE_RENAME_TICKETS,
-    "usage_chip",
+    "activity", "cockpit", "counts", "efficiency", "evals", "flowmap", "lanes", "routing", "routing_editor",
+    RETIRED_DRAWER, "settings", "shell", "system_components", "system_health", "system_log", "telemetry", "ticket_detail",
+    PRE_RENAME_TICKETS, "usage_chip",
 )
 
 
@@ -196,7 +198,6 @@ SYSTEM_LOG_TO_MACHINE = frozenset({"LOG_KINDS", "logKinds"})
 SETTINGS_TO_MACHINE = frozenset({"stValue"})
 SYSTEM_LOG_TO_ACCOUNTS = frozenset({"projectLine"})
 SETTINGS_TO_COMMON_HEAD = frozenset({"stCount"})
-COCKPIT_TO_SESSION_DRAWER = frozenset({"CK_QA_PATH", "ckSafeQaUrl", "ckRunUrl", "ckMediaUrl", "ckMediaGallery"})
 
 
 def test_machine_and_accounts_own_the_system_js_bindings() -> None:
@@ -217,17 +218,12 @@ def test_run_files_own_the_drawer_shared_helpers() -> None:
     assert DRAWER_TO_RUN_VIEW <= _js_top_level_names(JS_DIR / "run_view.js")
     assert DRAWER_TO_RUN_RAIL <= _js_top_level_names(JS_DIR / "run_rail.js")
     assert DRAWER_TO_QA_LANE <= _js_top_level_names(JS_DIR / "qa_lane.js")
-    moved = DRAWER_TO_COMMON_HEAD | DRAWER_TO_RUN_VIEW | DRAWER_TO_RUN_RAIL | DRAWER_TO_QA_LANE
-    assert moved.isdisjoint(_js_top_level_names(JS_DIR / "session_drawer.js"))
 
 
-def test_session_drawer_owns_the_media_gallery() -> None:
-    assert COCKPIT_TO_SESSION_DRAWER <= _js_top_level_names(JS_DIR / "session_drawer.js")
-    css = (REPO_ROOT / "lib" / "dashboard_static" / "css" / "session_drawer.css").read_text(encoding="utf-8")
+def test_run_rail_owns_the_section_card_rules() -> None:
+    css = (STATIC_DIR / "css" / "run_rail.css").read_text(encoding="utf-8")
     rules = {line.split("{", 1)[0] for line in css.splitlines() if "{" in line}
-    assert {
-        ".ck-gallery", ".ck-media", ".ck-media img,.ck-media video", ".ck-media figcaption", ".ck-media figcaption a",
-    } <= rules
+    assert {".sd-section", ".sd-section>summary", ".sd-section ol,.sd-section ul", ".sd-section li"} <= rules
 
 
 def test_shared_headroom_and_format_helpers_live_in_mc_scripts() -> None:
@@ -367,8 +363,7 @@ BOARD_HELPERS = frozenset({
 })
 MC_SCRIPTS = (
     "common_github.js", "mc_shell.js", "backlog.js", "tickets.js", "report.js", "accounts.js", "routing_mix.js",
-    "slots.js", "ci.js", "inbox.js", "machine.js", "story_core.js", "story.js", "journey_canvas.js",
-    "session_drawer.js", "floor.js",
+    "slots.js", "ci.js", "inbox.js", "machine.js", "story_core.js", "story.js", "journey_canvas.js", "floor.js",
 )
 
 
