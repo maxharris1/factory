@@ -23,6 +23,7 @@ from lib.dashboard_pages import slots, story
 from lib.dashboard_pages.common import duration, ticket_address, ticket_page_href
 from lib.dashboard_static import read_asset
 from lib.dashboard_pages.journey_canvas import TINT
+from lib.max_actions import ACTIONS
 from tests.test_dashboard import NOW
 from tests.test_dashboard_story import STORY_IDS, _says
 from tests.dashboard_test_support import (
@@ -32,6 +33,7 @@ from tests.dashboard_test_support import (
     RECORD,
     SHIPPED,
     _Chrome,
+    _open,
     _quote,
     _wait,
     _with_shipped,
@@ -41,6 +43,7 @@ from tests.dashboard_test_support import (
     run_harness,
 )
 from tests.test_dashboard_mc_browser import _open_story, _story_chrome, _story_rerendered
+from tests.test_qa_dashboard_lane import boot, free_port, ready_url
 
 WHO = {"script", "claude", "codex", "cursor", "gemini", "grok", "human"}
 
@@ -239,6 +242,50 @@ def _run_view(markup: str) -> str:
 def _story_view(tmp_path: Path, snapshot: dict, address: str) -> str:
     from tests.test_dashboard_story import _query, _story
     return _story(tmp_path, snapshot, _query(address))
+
+
+@pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
+def test_ended_run_ask_in_signed_in_qa_lane(tmp_path: Path) -> None:
+    chrome = _Chrome(tmp_path / "profile")
+    process = boot(tmp_path, free_port())
+    try:
+        url = ready_url(process)
+        _open(chrome, url + "inbox-acts/", "document.querySelector('#inbox-acts-comments')")
+        _open(chrome, url + "inbox.html", "document.querySelector('#in-list [data-key]')")
+        chrome.run("document.querySelector('#in-list [data-key]').click()")
+        _wait(chrome, "document.querySelector('#in-card .in-auth button')")
+        chrome.run("document.querySelector('#in-card .in-auth button').click()")
+        _wait(chrome, "document.querySelector('#in-card [data-act]')")
+        rows = chrome.run("fetch('/status.json').then(r => r.json()).then(s => s.tickets)")
+        records = chrome.run("fetch('/tickets.json').then(r => r.json()).then(s => s.tickets)")
+        buttons = "[...document.querySelectorAll('#run-composer button')]"
+        replies = {"202": "Use SQLite.", "204": "Cap at 60 seconds."}
+        for ticket, reply in replies.items():
+            row = next(r for r in rows if r["ticket_id"] == ticket)
+            assert row["state"] == "waiting-max" and row["wait"]["comment_id"]
+            visits = records[row["record"]]["visits"]
+            (build,) = (j for v in visits for j in v["jobs"] if j["handoff"] == row["wait"]["comment_id"])
+            assert build["finished"] and build["action"] == "build"
+            href = ticket_page_href(row) + "&job=" + "".join(build["job_parts"])
+            _open(chrome, url + href, "document.querySelector('#run-composer button')")
+            assert chrome.run(buttons + ".map(b => b.textContent)") == [ACTIONS[name].label for name in row["actions"]]
+            assert chrome.run(buttons + ".every(b => b.checkVisibility())")
+            chrome.run(buttons + ".find(b => b.textContent === 'Answer').click()")
+            chrome.send("Input.insertText", chrome.session, text=reply)
+            chrome.run("document.querySelector('#run-composer .rv-send').click()")
+            _wait(chrome, "document.querySelector('#run-composer').innerText === 'Answered by qa-approver'")
+            assert chrome.run(buttons + ".length") == 0
+
+        _open(chrome, url + "inbox-acts/", "document.querySelector('#inbox-acts-comments')")
+        log = chrome.run("document.querySelector('#inbox-acts-comments').textContent")
+        comments = [json.loads(line) for line in log.splitlines()]
+        assert [str(c["number"]) for c in comments] == list(replies)
+        for comment in comments:
+            assert replies[str(comment["number"])] in comment["body"]
+    finally:
+        chrome.close()
+        process.kill()
+        process.wait(timeout=10)
 
 
 @needs_node
