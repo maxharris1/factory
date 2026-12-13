@@ -750,9 +750,10 @@ def test_review_and_fix_work_from_an_unlabelled_pr_hold_a_slot_on_the_dashboard(
     assert page_path.name == "index.html"
     floor = page_path.read_text(encoding="utf-8")
     assert 'data-page="floor"' in floor
-    assert re.search(
-        r'<a class="tile claude" href="ticket\.html#t=maxharris1%2Ffactory%2351" '
-        r'title="maxharris1/factory#51 · fix · round 2/3 ', floor)
+    assert (
+        f'<a class="tile claude" href="ticket.html#t=maxharris1%2Ffactory%2351&amp;job={fix.id}" '
+        'title="maxharris1/factory#51 · fix · round 2/3 '
+    ) in floor
 
 
 def test_with_the_flag_off_a_trusted_grok_brief_still_starts_tracking(
