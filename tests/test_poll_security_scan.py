@@ -295,3 +295,75 @@ def test_after_poll_runs_security_scans_after_wait_briefs():
     assert after.cycle_clock.end().endswith(
         "after-poll 0.0s [backup 0.0s, dashboard-push 0.0s, wait-briefs 0.0s, security-scans 0.0s, self-deploy 0.0s]"
     )
+
+
+def test_merged_pr_read_through_a_wake_is_not_enqueued(tmp_path):
+    from lib.factory_md import HoldConfig
+    from tests.merge_queue_support import Board, sha
+
+    board = Board(tmp_path, hold=HoldConfig())
+    board.dispatcher.security_scans = True
+    pr = board.open("42", sha(1))
+    pr.changed_files = ("lib/auth.py",)
+    pr.merged = True
+    with board.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO followup_wakes VALUES ('owner/repo', '42', 'notice', ?, 120, '{}')", (pr.head,)
+        )
+
+    board.poll()
+
+    with board.queue.connect() as connection:
+        state = connection.execute(
+            "SELECT workflow_state FROM ticket_state WHERE repo = 'owner/repo' AND ticket_id = '42'"
+        ).fetchone()[0]
+    assert state == "merged"
+    assert _scans(board.queue) == []
+
+
+def _overlay_config(tmp_path: Path) -> Path:
+    orch = _orch_yml(tmp_path / "config")
+    (orch.parent / "orch.local.yml").write_text("security_scan:\n  endpoint: https://local.example/v1\n")
+    return orch
+
+
+@pytest.mark.parametrize(
+    ("overlay", "endpoint"),
+    [
+        pytest.param("1", "https://scan.example/v1", id="overlay-off"),
+        pytest.param("", "https://local.example/v1", id="overlay-on"),
+    ],
+)
+def test_drain_child_uses_the_pollers_overlay_choice(tmp_path, monkeypatch, capsys, overlay, endpoint):
+    from lib import cli
+    from lib.dashboard_push import CHILD_ENV
+    from tests.test_security_scan_drain import CLEAN, scripted
+
+    db = tmp_path / "orch.db"
+    orch = _overlay_config(tmp_path)
+    with contextlib.closing(_schema_db(db)) as connection:
+        connection.execute(
+            "INSERT INTO security_scans "
+            "(repo, ticket_id, head, status, input_json, surfaces_json, attempts, created_at, updated_at) "
+            "VALUES ('owner/repo', '42', 'h1', 'pending', ?, '[\"auth\"]', 0, 1.0, 1.0)",
+            (json.dumps({"repo": "owner/repo", "pr_title": "t", "changed_files": ["auth.py"], "diff_text": ""}),),
+        )
+        connection.commit()
+    monkeypatch.setenv("ORCH_NO_LOCAL_OVERLAY", overlay)
+    spawn = _Spawn()
+    kick = _kicker(db, orch, environ={"ORCH_NO_LOCAL_OVERLAY": overlay, "SCAN_KEY": KEY}, spawn=spawn)
+    kick()
+    argv, kwargs = spawn.calls[0]
+    assert "ORCH_NO_LOCAL_OVERLAY" not in CHILD_ENV
+    assert set(kwargs["env"]) <= {*CHILD_ENV, "SCAN_KEY"}
+
+    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY")
+    for name, value in kwargs["env"].items():
+        monkeypatch.setenv(name, value)
+    send = scripted(CLEAN)
+    monkeypatch.setattr("lib.security_scan._default_transport", lambda: send)
+    assert cli.main(argv[argv.index("security-scan"):]) == 0
+    capsys.readouterr()
+
+    assert [call[0] for call in send.calls] == [endpoint]
+    assert security_scan.has_pending(db) is False

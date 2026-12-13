@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 import yaml
@@ -50,8 +51,8 @@ def overlay_path(path: Path) -> Path:
     return path.with_name(f"{path.stem}.local.yml")
 
 
-def overlay_enabled() -> bool:
-    return os.environ.get(DISABLE_ENV, "") in ("", "0")
+def overlay_enabled(environ: Mapping[str, str] = os.environ) -> bool:
+    return environ.get(DISABLE_ENV, "") in ("", "0")
 
 
 def read_overlay(path: Path) -> tuple[dict | None, list[Finding]]:

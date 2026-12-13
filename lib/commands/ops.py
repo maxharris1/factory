@@ -495,10 +495,11 @@ def _wait_brief(argv: list[str]) -> int:
     drain = commands.add_parser("drain", allow_abbrev=False)
     drain.add_argument("--db", type=Path)
     drain.add_argument("--orch", type=Path)
+    drain.add_argument("--no-local-overlay", action="store_true")
     args = parser.parse_args(argv)
     prog = "orch wait-brief drain"
     orch_path = args.orch or ROOT / "orch.yml"
-    config, findings = load_orch_yml(orch_path, allow_placeholders=True)
+    config, findings = load_orch_yml(orch_path, allow_placeholders=True, overlay=not args.no_local_overlay)
     errors = [item for item in findings if item.severity == "error"]
     if config is None or errors:
         for item in errors or findings:
@@ -611,6 +612,7 @@ def _security_scan(argv: list[str]) -> int:
     drain = commands.add_parser("drain", allow_abbrev=False)
     drain.add_argument("--db", type=Path)
     drain.add_argument("--orch", type=Path)
+    drain.add_argument("--no-local-overlay", action="store_true")
     predictions = commands.add_parser("predictions", allow_abbrev=False)
     predictions.add_argument("--db", type=Path, required=True)
     predictions.add_argument("--out", type=Path, required=True)
@@ -633,7 +635,7 @@ def _security_scan(argv: list[str]) -> int:
         return 0
     orch_path = args.orch or ROOT / "orch.yml"
     try:
-        config, findings = load_orch_yml(orch_path, allow_placeholders=True)
+        config, findings = load_orch_yml(orch_path, allow_placeholders=True, overlay=not args.no_local_overlay)
     except (OSError, ValueError) as exc:
         return fail(exc)
     errors = [item for item in findings if item.severity == "error"]

@@ -550,7 +550,12 @@ class PollMixin:
 
         def work(connection: sqlite3.Connection) -> None:
             for repo, ticket_id, head, title, files in scans:
-                security_scan.enqueue(connection, repo, ticket_id, head, title, files, "", now)
+                # A non-fresh read of a merged PR reports neither merged nor closed; the recorded merge does.
+                if connection.execute(
+                    "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'merged'",
+                    (repo.lower(), ticket_id),
+                ).fetchone() is None:
+                    security_scan.enqueue(connection, repo, ticket_id, head, title, files, "", now)
 
         self._queue_write("security_scans", "security-scans", work)
 

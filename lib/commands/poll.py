@@ -8,6 +8,7 @@ import signal
 import sqlite3
 import sys
 import time
+import types
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
@@ -35,7 +36,8 @@ from lib.hook_t7 import T7Hook
 from lib.hook_t8 import T8Hook
 from lib.intake_live import GitHubIntakeClient, LinearIntakeClient
 from lib.machines_yml import MachinesConfig
-from lib.orch_yml import OrchConfig, approvals, load_orch_yml
+from lib.config_overlay import overlay_enabled
+from lib.orch_yml import OrchConfig, SecurityScanSettings, WaitBriefConfig, approvals, load_orch_yml
 from lib.poll_nudge import NudgeReader
 from lib.poll_source import (
     FedPulls,
@@ -175,31 +177,10 @@ def _wait_brief_kick(
     spawn: Spawn | None = None,
     log: Callable[[str], None] = _log_stderr,
 ) -> Callable[[], None] | None:
-    config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
-    config, findings = load_orch_yml(config_path, allow_placeholders=True)
-    if config is None or any(item.severity == "error" for item in findings):
-        return None
-    if config.wait_brief is None or not wait_brief.enabled(config.wait_brief, environ):
-        return None
-    names = (*CHILD_ENV, config.wait_brief.api_key_env)
-    pusher = PollPusher(
-        [sys.executable, str(ROOT / "bin" / "orch"), "wait-brief", "drain",
-         "--db", str(db_path), "--orch", str(config_path)],
-        {name: environ[name] for name in names if name in environ},
-        0,
-        **({} if spawn is None else {"spawn": spawn}),
-        log=log,
-        label="wait briefs",
+    return _drain_kick(
+        "wait-brief", "wait briefs", lambda config: config.wait_brief, wait_brief,
+        db_path, orch_path, environ=environ, spawn=spawn, log=log,
     )
-
-    def kick() -> None:
-        try:
-            if wait_brief.has_pending(db_path):
-                pusher()
-        except Exception as exc:
-            log(f"wait briefs: {redact(' '.join(str(exc).split()) or type(exc).__name__)}")
-
-    return kick
 
 
 def _security_scan_kicker(
@@ -210,29 +191,53 @@ def _security_scan_kicker(
     spawn: Spawn | None = None,
     log: Callable[[str], None] = _log_stderr,
 ) -> Callable[[], None] | None:
+    return _drain_kick(
+        "security-scan", "security scans", lambda config: config.security_scan, security_scan,
+        db_path, orch_path, environ=environ, spawn=spawn, log=log,
+    )
+
+
+def _drain_kick(
+    command: str,
+    label: str,
+    section: Callable[[OrchConfig], WaitBriefConfig | SecurityScanSettings | None],
+    module: types.ModuleType,
+    db_path: Path,
+    orch_path: Path | None,
+    *,
+    environ: Mapping[str, str],
+    spawn: Spawn | None,
+    log: Callable[[str], None],
+) -> Callable[[], None] | None:
+    """A kick that spawns `orch <command> drain` while a row is pending.
+
+    The child gets only CHILD_ENV and the section's key, so the poller's
+    overlay opt-out travels as --no-local-overlay instead of in its env."""
     config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
-    config, findings = load_orch_yml(config_path, allow_placeholders=True)
+    overlay = overlay_enabled(environ)
+    config, findings = load_orch_yml(config_path, allow_placeholders=True, overlay=overlay)
     if config is None or any(item.severity == "error" for item in findings):
         return None
-    if config.security_scan is None or not security_scan.enabled(config.security_scan, environ):
+    settings = section(config)
+    if settings is None or not module.enabled(settings, environ):
         return None
-    names = (*CHILD_ENV, config.security_scan.api_key_env)
+    names = (*CHILD_ENV, settings.api_key_env)
     pusher = PollPusher(
-        [sys.executable, str(ROOT / "bin" / "orch"), "security-scan", "drain",
-         "--db", str(db_path), "--orch", str(config_path)],
+        [sys.executable, str(ROOT / "bin" / "orch"), command, "drain",
+         "--db", str(db_path), "--orch", str(config_path), *(() if overlay else ("--no-local-overlay",))],
         {name: environ[name] for name in names if name in environ},
         0,
         **({} if spawn is None else {"spawn": spawn}),
         log=log,
-        label="security scans",
+        label=label,
     )
 
     def kick() -> None:
         try:
-            if security_scan.has_pending(db_path):
+            if module.has_pending(db_path):
                 pusher()
         except Exception as exc:
-            log(f"security scans: {redact(' '.join(str(exc).split()) or type(exc).__name__)}")
+            log(f"{label}: {redact(' '.join(str(exc).split()) or type(exc).__name__)}")
 
     return kick
 
