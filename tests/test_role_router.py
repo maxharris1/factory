@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import get_args
 
 import pytest
 
-from lib import cli, exposure, job_detail
+from lib import cli, exposure, job_detail, role_router
 from lib.brief import render_brief
 from lib.brief.skills import pinned_paths
 from lib.factory_md import FactoryConfig, parse_factory_md, trust_front_matter_changed
@@ -2228,3 +2229,67 @@ def test_fallback_ranks_healthy_positive_share_ahead_of_zero_share_and_depriorit
         deprioritized_harnesses={"codex", "gemini", "cursor"},
     )
     assert last_resort.harness == "codex"
+
+
+SHIPPED_ROUTING = "roles:\n  build: [{harness: codex}]\n"
+NEWER_ROUTING = SHIPPED_ROUTING + "  plan:bogus: [{harness: claude}]\n"
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _commit_routing(root: Path, text: str) -> str:
+    (root / "config").mkdir(exist_ok=True)
+    (root / "config" / "routing.yml").write_text(text, encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "routing")
+    return _git(root, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def deployed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+    _git(tmp_path, "init", "-q")
+    shipped = _commit_routing(tmp_path, SHIPPED_ROUTING)
+    newer = _commit_routing(tmp_path, NEWER_ROUTING)
+    monkeypatch.setattr(role_router, "ROOT", tmp_path)
+    return shipped, newer
+
+
+def test_central_routing_reads_the_table_the_running_code_loaded(
+    deployed: tuple[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shipped, _ = deployed
+    monkeypatch.setattr(role_router, "LOADED_SHA", shipped)
+    assert set(central_routing().roles) == {"build"}
+
+
+def test_central_routing_after_restart_validates_the_new_table(
+    deployed: tuple[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, newer = deployed
+    monkeypatch.setattr(role_router, "LOADED_SHA", newer)
+    with pytest.raises(RoutingError, match="plan:bogus"):
+        central_routing()
+
+
+def test_central_routing_without_a_deploy_reads_the_working_tree(
+    deployed: tuple[str, str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _, newer = deployed
+    monkeypatch.setattr(role_router, "LOADED_SHA", newer)
+    (tmp_path / "config" / "routing.yml").write_text(
+        SHIPPED_ROUTING + "  review: [{harness: claude}]\n", encoding="utf-8"
+    )
+    assert set(central_routing().roles) == {"build", "review"}
+
+
+def test_central_routing_reads_the_working_tree_when_git_lacks_the_loaded_commit(
+    deployed: tuple[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(role_router, "LOADED_SHA", "0" * 40)
+    with pytest.raises(RoutingError, match="plan:bogus"):
+        central_routing()

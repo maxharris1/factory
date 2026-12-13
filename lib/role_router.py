@@ -15,9 +15,12 @@ Codex, Gemini, and Cursor, with:
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import hashlib
 import json
 import math
+import subprocess
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -27,6 +30,7 @@ from typing import Literal, get_args
 import yaml
 
 from lib import exposure, harnesses
+from lib.checkout_sha import checkout_sha
 from lib.factory_md import FactoryConfig, FactoryRouting, resolved_family
 from lib.load import Finding, load_yaml
 from lib.pstack_pin import ROOT
@@ -39,6 +43,7 @@ from lib.schema import (
 )
 
 ROUTING_PATH = Path("config") / "routing.yml"
+LOADED_SHA = checkout_sha(ROOT)
 
 BUDGETS: tuple[str, ...] = ("unlimited", "large", "medium", "small")
 _EFFORT_RANK: dict[str, int] = {name: idx for idx, name in enumerate(EFFORTS)}
@@ -329,14 +334,42 @@ def load_routing_yml(path: Path = ROOT / ROUTING_PATH) -> tuple[RoutingConfig | 
     return parse_routing_yml(path.read_text(encoding="utf-8"))
 
 
-def central_routing(path: Path = ROOT / ROUTING_PATH) -> RoutingConfig | None:
-    """The shipped routing table, None when absent. Raises RoutingError when invalid."""
-    if not path.is_file():
+@functools.cache
+def _routing_text_at(root: Path, sha: str) -> str | None:
+    git = ["git", "-C", str(root)]
+    listed = subprocess.run(
+        [*git, "ls-tree", sha, "--", ROUTING_PATH.as_posix()],
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    if not listed.stdout.strip():
         return None
-    config, findings = parse_routing_yml(path.read_text(encoding="utf-8"))
+    return subprocess.run(
+        [*git, "cat-file", "blob", f"{sha}:{ROUTING_PATH.as_posix()}"],
+        capture_output=True, text=True, check=True, timeout=10,
+    ).stdout
+
+
+def central_routing(path: Path | None = None) -> RoutingConfig | None:
+    """The shipped routing table, None when absent. Raises RoutingError when invalid.
+
+    With no path, a process whose checkout has moved past the commit it loaded
+    reads routing.yml from that commit, so its validator never sees a newer table.
+    """
+    if path is None:
+        path = ROOT / ROUTING_PATH
+        if LOADED_SHA is not None and checkout_sha(ROOT) != LOADED_SHA:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                return _parsed_routing(_routing_text_at(ROOT, LOADED_SHA), f"{path}@{LOADED_SHA[:12]}")
+    return _parsed_routing(path.read_text(encoding="utf-8") if path.is_file() else None, str(path))
+
+
+def _parsed_routing(text: str | None, source: str) -> RoutingConfig | None:
+    if text is None:
+        return None
+    config, findings = parse_routing_yml(text)
     if config is None:
         errors = "; ".join(f.message for f in findings if f.severity == "error")
-        raise RoutingConfigError(f"{path}: {errors}")
+        raise RoutingConfigError(f"{source}: {errors}")
     return config
 
 

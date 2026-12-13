@@ -10,6 +10,10 @@ waiter through deploy/waiter-service.sh, a busy waiter drained first
 cycle that merged a PR of the factory's own repo (MergeKick). Nothing
 here calls an LLM.
 
+Until heal restarts a component, its central_routing() keeps reading
+config/routing.yml from the commit that component loaded
+(lib/role_router.py), so its validator never sees a newer table.
+
 One pass, in order; the first guard that fails ends it:
 
 1. Only the account that owns the checkout and can write to it pulls;
