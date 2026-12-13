@@ -35,3 +35,19 @@
 .qa-offer{font-weight:500;color:var(--text);text-align:right;text-decoration:none;overflow-wrap:anywhere}
 a.qa-offer:hover{color:var(--accent)}
 @media (max-width:900px){.qa-cols{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:480px){
+.qa-says{font-size:19px}
+.qa-ac{white-space:nowrap}
+.qa-table,.qa-table tbody,.qa-open,.qa-open>td{display:block}
+.qa-table thead{display:none}
+.qa-table tr.qa-row{display:grid;grid-template-columns:40px minmax(0,1fr) auto;column-gap:10px;min-height:44px;
+padding:12px 8px;box-sizing:border-box;border-top:1px solid var(--line)}
+.qa-table tbody>tr:first-child{border-top:0}
+.qa-table th,.qa-table td{padding:0;border:0}
+.qa-table .qa-sel[data-tone]>th{box-shadow:none}
+.qa-sel[data-tone=ok]{box-shadow:inset 3px 0 0 var(--ok)}
+.qa-sel[data-tone=bad]{box-shadow:inset 3px 0 0 var(--bad)}
+.qa-sel[data-tone=warn]{box-shadow:inset 3px 0 0 var(--warn)}
+.qa-sel[data-tone=muted]{box-shadow:inset 3px 0 0 var(--muted)}
+.qa-open .qa-proof{padding:4px 8px 16px;box-shadow:none}
+}
