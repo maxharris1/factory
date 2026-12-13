@@ -279,6 +279,7 @@ def _grey_frame(level: int) -> bytes:
 
 
 HELD_TICKET = "7"
+NO_PR_TICKET = "6"
 HELD_QA_RUN = "7777777777777777" * 2
 DRAWER_QA_CHECKPOINT_RUN = "7777888877778888" * 2
 DRAWER_QA_CHECKPOINT_LANE = "7777eeee7777ffff" * 2
@@ -518,6 +519,10 @@ def seed_drawer_jobs(queue: SQLiteJobQueue, run: Path, now: float) -> dict[str, 
         )
     pool.record_steer(jobs["live"], True, "ok")
     with sqlite3.connect(queue.path) as connection:
+        connection.execute(
+            "INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, NULL)",
+            (REPO, NO_PR_TICKET, f"#{NO_PR_TICKET}"),
+        )
         telemetry.ensure_table(connection)
         for name, (_, _, recipient) in zip(DRAWER_JOBS, JOBS):
             directory = replay / jobs[name]
