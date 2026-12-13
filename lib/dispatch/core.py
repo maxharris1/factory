@@ -153,6 +153,7 @@ class DispatcherBase:
         followup_writer: FollowupWriteClient | None = None,
         followup_open_tickets: Callable[[], Sequence[OpenTicketRef]] | None = None,
         wait_briefs: bool = False,
+        security_scans: bool = False,
     ):
         if state_path.resolve() != queue.path.resolve():
             raise QueueError("dispatcher state and queue must use one database")
@@ -192,6 +193,7 @@ class DispatcherBase:
         self.followup_writer = followup_writer
         self.followup_open_tickets = followup_open_tickets
         self.wait_briefs = wait_briefs
+        self.security_scans = security_scans
         self.approvals = approvals if approvals is not None else Approvals()
         self.refused_harnesses = frozenset(refused_harnesses)
         self.ci_logs = ci_logs

@@ -1785,7 +1785,7 @@ def test_cli_drain_usage_errors_exit_2(tmp_path, monkeypatch, argv):
 
 
 def test_cli_usage_documents_wait_brief_drain():
-    assert "wait-brief drain [--db PATH] [--orch PATH]" in " ".join(cli.USAGE.split())
+    assert "wait-brief drain [--db PATH] [--orch PATH] [--no-local-overlay]" in " ".join(cli.USAGE.split())
 
 
 def _ticket_like(**overrides):
@@ -2520,3 +2520,33 @@ def test_drain_kick_failure_is_one_logged_line(tmp_path, monkeypatch, case):
     assert lines[0].startswith("wait briefs: ")
     assert token not in lines[0]
     assert spawn.calls == []
+
+
+@pytest.mark.parametrize(
+    ("overlay", "endpoint"),
+    [
+        pytest.param("1", "https://api.example/v1", id="overlay-off"),
+        pytest.param("", "https://local.example/v1", id="overlay-on"),
+    ],
+)
+def test_drain_child_uses_the_pollers_overlay_choice(tmp_path, monkeypatch, capsys, overlay, endpoint):
+    from lib.dashboard_push import CHILD_ENV
+
+    db, log = _asked_db(tmp_path, "40")
+    orch = _orch_yml(tmp_path / "config")
+    (orch.parent / "orch.local.yml").write_text("wait_brief:\n  endpoint: https://local.example/v1\n")
+    monkeypatch.setenv("ORCH_NO_LOCAL_OVERLAY", overlay)
+    spawn = _Spawn()
+    kick = _kick(db, orch, environ={"ORCH_NO_LOCAL_OVERLAY": overlay, "WAIT_BRIEF_KEY": KEY}, spawn=spawn)
+    kick()
+    argv, kwargs = spawn.calls[0]
+    assert set(kwargs["env"]) <= {*CHILD_ENV, "WAIT_BRIEF_KEY"}
+
+    monkeypatch.delenv("ORCH_NO_LOCAL_OVERLAY")
+    for name, value in kwargs["env"].items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("ORCH_POLL_LOG", str(log))
+    send = _cli_transport(monkeypatch)
+    assert cli.main(argv[argv.index("wait-brief"):]) == 0
+    capsys.readouterr()
+    assert [call[0] for call in send.calls] == [endpoint]
