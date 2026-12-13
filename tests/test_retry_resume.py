@@ -2308,6 +2308,53 @@ def test_a_ready_consumed_while_stuck_queues_its_review_after_the_retry(tmp_path
     assert b.queue.claim("claude") is None
 
 
+def test_a_held_ready_for_an_old_head_does_not_cost_the_retry_its_build(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    _stuck_by_grok(b, p)
+    ready = b.ready(p, p.head)
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready)
+    _stopped_poll(b)
+    assert b.outcome(ready) == "ticket-stuck"
+    p.push(sha(2), ci="failure")
+
+    _retry_clears(b, p, "queued-retry-build")
+    for _ in range(3):
+        b.poll()
+
+    assert b.outcome(ready) == "stale-ready-head"
+    assert b.claim("claude").request.action == "build"
+
+
+def test_a_held_approve_for_an_old_head_does_not_cost_the_retry_its_job(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    b.finish("claude")
+    b.ready(p, p.head)
+    b.poll()
+    review = b.claim("codex")
+    _stuck_by_grok(b, p)
+    approve = b.approve(p)
+    b.queue.finish(review.id, owner="codex", handoff_comment_id=approve)
+    _stopped_poll(b)
+    assert b.outcome(approve) == "ticket-stuck"
+    p.push(sha(2), ci="failure")
+
+    b.post(p, "retry-1", REASON, "grok-login")
+    _stopped_poll(b)
+    for _ in range(3):
+        b.poll()
+
+    assert b.outcome("retry-1").startswith("queued-retry-")
+    assert b.outcome(approve) == "stale-approve"
+    assert b.queue.claim("codex") is not None
+
+
 def test_an_approve_consumed_while_stuck_ships_after_the_retry(tmp_path: Path) -> None:
     b = Board(tmp_path)
     p = b.open("42", sha(1))

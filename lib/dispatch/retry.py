@@ -344,6 +344,14 @@ def _held_by_stuck(
     return held
 
 
+def _answers_retry(ticket: TrackedTicket, target: Job | None, held: list[str]) -> bool:
+    if target is None or target.state != "done" or target.handoff_comment_id not in held:
+        return False
+    handoff = next(c for c in ticket.comments if c.id == target.handoff_comment_id)
+    head = parse_comment(handoff.body).as_dict().get("head") or ""
+    return _matching_head(head, ticket.current_head) is not None
+
+
 def _release(connection: sqlite3.Connection, ticket: TrackedTicket, held: list[str]) -> None:
     for comment_id in held:
         for table in ("handled_comments", "handled_times"):
@@ -617,7 +625,7 @@ class RetryCoordinator:
         held = _held_by_stuck(connection, ticket, row["stuck_since"])
         step = (
             None
-            if target is not None and target.state == "done" and target.handoff_comment_id in held
+            if _answers_retry(ticket, target, held)
             else _retry_step(reason, row["workflow_state"], None if target is None else target.state)
         )
         if step == "replay" and target is not None:
