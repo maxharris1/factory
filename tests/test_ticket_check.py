@@ -1,0 +1,594 @@
+from __future__ import annotations
+
+import builtins
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from lib.factory_md import FactoryConfig, QaConfig, QaLane, QaRunner
+from lib.feeder import BODY_LIMIT, parse_intake, plan_mode_for
+from lib.feeder.template import ui_surface_warnings
+from lib.feeder_gates import Ref, parse_gate_lines
+from lib.journeys import FeatureJourney, FeatureMap, Journey
+from lib.proof import required as proof_required
+from lib.ticket_check import (
+    TITLE_LIMIT,
+    TicketPreview,
+    preview_ticket,
+)
+
+REPO = "maxharris1/factory"
+
+UI_SLICE_DRAFT = """\
+Risk: low
+Plan first: no
+Depends on: #12, maxharris1/other#34
+Conflicts with: #19
+Touches: lib/dashboard_pages/inbox.py, lib/dashboard_pages/layout.py, lib/dashboard_static/mc.css, tests/test_inbox.py
+Features: dashboard-inbox-order, new:inbox-empty
+Design ref: https://claude.ai/public/artifacts/example-inbox-empty, assets/inbox-empty.svg
+
+## Goal
+Show an actionable empty state on the Mission Control Inbox when no items await human action.
+
+## Design & UX Specification
+- Empty state card renders at desktop and mobile (<768px) viewports without horizontal overflow.
+
+## Context & Anchors
+- `lib/dashboard_pages/inbox.py:42` renders the inbox container.
+
+## Acceptance criteria
+- When zero inbox items exist, the rendered HTML contains heading "Inbox clear".
+- qa(dashboard-inbox-order): With an empty inbox, the Inbox page displays "Inbox clear" and links to `/floor`.
+- qa: The new empty state remains visible after reloading the page.
+- ops: Restart the dashboard preview process after deploying the static CSS bundle.
+
+## Out of scope
+- Filtering or snoozing inbox items.
+"""
+
+BUG_DRAFT = """\
+Type: bug-fix
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/feeder/template.py, tests/test_feeder_template.py
+
+## Goal
+Stop dropping wrapped list lines when an acceptance criterion spans two lines.
+
+## Acceptance criteria
+- Wrapped continuation lines stay attached to their acceptance criterion.
+- Existing single-line criteria parse identically.
+
+## Out of scope
+- Changing heading levels or section names.
+"""
+
+OPERATOR_ONLY_DRAFT = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: ops/deploy.sh
+
+## Goal
+Rotate the webhook signing secret on the production host.
+
+## Acceptance criteria
+- ops: Rotate the webhook signing secret on the box.
+- Restart the worker daemon after updating the secret.
+"""
+
+ISSUE_2704_DRAFT = """\
+Risk: high
+Plan first: no
+Depends on: #2702, #2703
+Touches: lib/feeder.py, lib/brief/common.py, docs/decisions/204-intake-template.md, tests/test_feeder_template.py
+
+## Goal
+Ensure planning-session research (`file:line` anchors, invariants, design links) survives intake cleanly into builder/reviewer briefs via `## Context & Anchors`, and flag missing `## Out of scope` on `Risk: high` tickets so reviewers don't creep scope.
+
+## Context & Anchors
+- `lib/feeder.py:571` (`parse_intake()`) currently parses `Acceptance criteria`, `Assumed environment`, and `Out of scope` (`docs/decisions/204-intake-template.md:60-66`), warning only when an unbounded quantifier appears without `Out of scope`.
+- 7-day telemetry: `57` human `"Overrule the finding"` clicks were largely scope-creep findings where ticket boundaries or prior research anchors were absent from the brief.
+
+## Acceptance criteria
+- ac-1: `lib/feeder.py` (`parse_intake()`) parses an optional `## Context & Anchors` section (levels 2-4, list items or paragraphs, identical heading rules to `## Out of scope`) and passes it cleanly into the rendered brief right before `## Acceptance criteria` (never refusing tickets that omit it).
+- ac-2: On `Risk: high` tickets with no `## Out of scope` section, `parse_intake()` emits a clear entry under `### Intake warnings` prompting for explicit scope boundaries (non-refusing warning, preserving existing unbounded-quantifier warnings).
+- ac-3: `docs/decisions/204-intake-template.md` records both additions cleanly, and unit tests in `tests/test_feeder_template.py` verify `## Context & Anchors` preservation and `Risk: high` missing-`Out of scope` warning behavior.
+
+## Out of scope
+- Hard-refusing tickets for missing `## Context & Anchors` or `## Out of scope` (keep backwards-compatible warnings).
+- Changing Linear or GitHub GraphQL/REST transport code in `lib/intake_live.py`.
+"""
+
+
+def _factory(*, tickets: str = "github", verify: str | None = "verify-factory", qa_paths: tuple[str, ...] = ()) -> FactoryConfig:
+    qa = (
+        QaConfig(
+            runners=(QaRunner("local-docker", "default"),),
+            lane=QaLane(boot="python3 -m http.server", base_url="http://127.0.0.1:8000"),
+            profile="none",
+            paths=qa_paths,
+            verify=verify,
+        )
+        if verify is not None or qa_paths
+        else None
+    )
+    return FactoryConfig(
+        base_branch="main",
+        tickets=tickets,
+        builder_harness="claude",
+        reviewer_harness="codex",
+        rounds_low=1,
+        rounds_high=3,
+        verify="verify-factory",
+        ship="handoff",
+        skills=(),
+        qa=qa,
+    )
+
+
+def _assert_parser_parity(
+    body: str,
+    *,
+    repo: str = REPO,
+    labels: tuple[str, ...] = (),
+    head: str | None = None,
+    factory: FactoryConfig | None = None,
+    feature_ids: tuple[str, ...] | None = None,
+) -> TicketPreview:
+    preview = preview_ticket(
+        body,
+        repo=repo,
+        labels=labels,
+        head=head,
+        factory=factory,
+        feature_ids=feature_ids,
+    )
+    template = parse_intake(body, labels, head=head)
+    gates = parse_gate_lines(body, repo)
+    expected_plan_mode = (
+        "none"
+        if "factory:main-fix" in {label.lower() for label in labels}
+        else plan_mode_for(body, template.plan_first, risk=template.risk or "low")
+    )
+    expected_proof = proof_required(body)
+
+    assert preview.risk == template.risk
+    assert preview.risk_source == template.risk_source
+    assert preview.plan_first == template.plan_first
+    assert preview.plan_mode == expected_plan_mode
+    assert preview.start_state == ("building" if expected_plan_mode == "none" else "planning")
+    assert preview.ticket_type == template.ticket_type
+    assert preview.paths == tuple(sorted(gates.touches))
+    assert preview.dependencies == tuple(sorted(gates.blocked_by, key=Ref.sort_key))
+    assert preview.conflicts == tuple(sorted(gates.conflicts_with, key=Ref.sort_key))
+    assert preview.journeys == template.journeys
+    assert preview.design_refs == template.design_refs
+    assert tuple((c.id, c.owner, c.journeys) for c in preview.builder_criteria) == tuple(
+        (item.id, item.kind, item.journeys) for item in expected_proof
+    )
+    assert tuple(c.text for c in preview.operator_criteria) == template.ops_criteria
+    assert all(c.id is None and c.owner == "operator" and c.journeys == () for c in preview.operator_criteria)
+    return preview
+
+
+def test_ui_slice_draft_matches_existing_parsers() -> None:
+    preview = _assert_parser_parity(
+        UI_SLICE_DRAFT,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+        feature_ids=("dashboard-inbox-order",),
+    )
+
+    assert preview.ok is True
+    assert preview.intake_accepted is True
+    assert preview.risk == "low"
+    assert preview.plan_mode == "light"
+    assert preview.start_state == "planning"
+    assert preview.paths == (
+        "lib/dashboard_pages/inbox.py",
+        "lib/dashboard_pages/layout.py",
+        "lib/dashboard_static/mc.css",
+        "tests/test_inbox.py",
+    )
+    assert preview.dependencies == (
+        Ref("github", "maxharris1/factory", "12"),
+        Ref("github", "maxharris1/other", "34"),
+    )
+    assert preview.conflicts == (Ref("github", "maxharris1/factory", "19"),)
+    assert preview.journeys == (
+        Journey("dashboard-inbox-order", new=False),
+        Journey("inbox-empty", new=True),
+    )
+    assert [(c.id, c.owner, c.journeys) for c in preview.criteria] == [
+        ("ac-1", "review", ()),
+        ("ac-2", "qa", ("dashboard-inbox-order",)),
+        ("ac-3", "qa", ("dashboard-inbox-order", "inbox-empty")),
+        (None, "operator", ()),
+    ]
+    assert preview.defects == ()
+    assert preview.warnings == ()
+
+
+def test_bug_draft_matches_existing_parsers_and_label_overrides() -> None:
+    preview = _assert_parser_parity(BUG_DRAFT, labels=("bug",))
+    assert preview.ok is True
+    assert preview.risk == "low"
+    assert preview.ticket_type == "bug-fix"
+    assert preview.effective_type == "bug-fix"
+    assert preview.plan_mode == "none"
+    assert preview.start_state == "building"
+    assert preview.paths == ("lib/feeder/template.py", "tests/test_feeder_template.py")
+    assert preview.dependencies == ()
+    assert preview.conflicts == ()
+    assert [(c.id, c.owner) for c in preview.criteria] == [("ac-1", "review"), ("ac-2", "review")]
+
+    high_risk = _assert_parser_parity(BUG_DRAFT, labels=("bug", "risk:high"))
+    assert high_risk.risk == "high"
+    assert high_risk.risk_source == "risk:high label"
+    assert high_risk.plan_mode == "full"
+    assert high_risk.start_state == "planning"
+
+    main_fix = _assert_parser_parity(UI_SLICE_DRAFT, labels=("factory:main-fix",))
+    assert main_fix.main_fix is True
+    assert main_fix.plan_mode == "none"
+    assert main_fix.start_state == "building"
+
+
+def test_operator_only_draft_matches_existing_parsers() -> None:
+    preview = _assert_parser_parity(OPERATOR_ONLY_DRAFT)
+
+    assert preview.ok is False
+    assert preview.intake_accepted is False
+    assert preview.risk == "low"
+    assert preview.plan_mode == "none"
+    assert preview.paths == ("ops/deploy.sh",)
+    assert preview.builder_criteria == ()
+    assert len(preview.operator_criteria) == 2
+    assert all(c.owner == "operator" and c.id is None for c in preview.operator_criteria)
+    assert [(d.code, d.field) for d in preview.defects] == [("no-criteria", "Acceptance criteria")]
+
+
+def test_issue_2704_high_risk_scope_and_anchors_parity() -> None:
+    preview = _assert_parser_parity(ISSUE_2704_DRAFT)
+    template = parse_intake(ISSUE_2704_DRAFT, ())
+
+    assert preview.ok is True
+    assert preview.risk == "high"
+    assert preview.plan_mode == "full"
+    assert preview.start_state == "planning"
+    assert preview.dependencies == (
+        Ref("github", REPO, "2702"),
+        Ref("github", REPO, "2703"),
+    )
+    assert preview.paths == (
+        "docs/decisions/204-intake-template.md",
+        "lib/brief/common.py",
+        "lib/feeder.py",
+        "tests/test_feeder_template.py",
+    )
+    assert [(c.id, c.owner) for c in preview.criteria] == [
+        ("ac-1", "review"),
+        ("ac-2", "review"),
+        ("ac-3", "review"),
+    ]
+    assert tuple(w.message for w in preview.warnings) == template.warnings
+
+    without_out_of_scope = ISSUE_2704_DRAFT.split("## Out of scope", 1)[0]
+    stripped_preview = _assert_parser_parity(without_out_of_scope)
+    stripped_template = parse_intake(without_out_of_scope, ())
+    assert tuple(d.code for d in stripped_preview.defects) == tuple(d.code for d in stripped_template.defects)
+    assert tuple(w.message for w in stripped_preview.warnings) == stripped_template.warnings
+
+
+def test_reports_offending_field_for_invalid_journeys() -> None:
+    bad_syntax = BUG_DRAFT.replace("Touches:", "Features: Bad_Journey!\nTouches:")
+    res = preview_ticket(bad_syntax, repo=REPO)
+    assert res.ok is False
+    assert ("features-unknown", "Features") in [(d.code, d.field) for d in res.defects]
+
+    missing_features = BUG_DRAFT.replace(
+        "- Wrapped continuation lines",
+        "- qa: Wrapped continuation lines",
+    )
+    res = preview_ticket(missing_features, repo=REPO)
+    assert ("qa-no-features", "Features") in [(d.code, d.field) for d in res.defects]
+
+    unbound = BUG_DRAFT.replace("Touches:", "Features: login\nTouches:").replace(
+        "- Wrapped continuation lines",
+        "- qa(checkout): Wrapped continuation lines",
+    )
+    res = preview_ticket(unbound, repo=REPO)
+    assert ("features-unbound", "Acceptance criteria") in [(d.code, d.field) for d in res.defects]
+
+    no_verify = preview_ticket(UI_SLICE_DRAFT, repo=REPO, factory=_factory(verify=None))
+    assert ("features-no-verify", "Features") in [(d.code, d.field) for d in no_verify.defects]
+
+    fmap = FeatureMap(
+        verify="verify-factory",
+        skill_dir="skills/factory/verify-factory",
+        journeys=(FeatureJourney("inbox-empty", "skills/factory/verify-factory/features/inbox-empty.md"),),
+    )
+    contradicted = preview_ticket(
+        UI_SLICE_DRAFT,
+        repo=REPO,
+        factory=_factory(verify="verify-factory"),
+        feature_map=fmap,
+    )
+    codes_and_fields = [(d.code, d.field) for d in contradicted.defects]
+    assert ("features-unknown", "Features") in codes_and_fields
+    assert ("features-exists", "Features") in codes_and_fields
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_code", "expected_field"),
+    [
+        ("Design ref: http://insecure.example/mock", "bad-design-ref", "Design ref"),
+        ("Design ref: ../outside.png", "bad-design-ref", "Design ref"),
+        ("Target branch: bad..branch", "bad-target-branch", "Target branch"),
+        ("Depends on: 123", "bad-reference", "Depends on"),
+        ("Depends on: #abc", "bad-reference", "Depends on"),
+        ("Depends on: #12, #", "bad-reference", "Depends on"),
+        ("Depends on: owner/repo#", "bad-reference", "Depends on"),
+        ("Depends on: #12345678901234567890", "bad-reference", "Depends on"),
+        ("Depends on: https://example.com/issues/12", "bad-reference", "Depends on"),
+        ("Blocked by: PR 42", "bad-reference", "Blocked by"),
+        ("Conflicts with: #12, #bad", "bad-reference", "Conflicts with"),
+        ("Touches: ../escape.py", "bad-reference", "Touches"),
+        ("Touches: /etc/passwd", "bad-reference", "Touches"),
+    ],
+)
+def test_reports_offending_field_for_bad_references(
+    header: str, expected_code: str, expected_field: str
+) -> None:
+    if header.startswith("Depends on:"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    elif header.startswith("Touches:"):
+        body = BUG_DRAFT.replace("Touches: lib/feeder/template.py, tests/test_feeder_template.py", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo=REPO)
+    assert res.ok is False
+    assert (expected_code, expected_field) in [(d.code, d.field) for d in res.defects]
+
+
+def test_reports_bad_references_for_other_prs_and_self_target_branch() -> None:
+    other_pr = BUG_DRAFT.replace(
+        "- Existing single-line criteria parse identically.",
+        "- PR #99 is merged first.",
+    )
+    res = preview_ticket(other_pr, repo=REPO)
+    assert ("other-prs-criterion", "Acceptance criteria") in [(d.code, d.field) for d in res.defects]
+
+    self_target = f"Target branch: factory/issue-4867\n{BUG_DRAFT}"
+    res = preview_ticket(self_target, repo=REPO, head="factory/issue-4867")
+    assert ("bad-target-branch", "Target branch") in [(d.code, d.field) for d in res.defects]
+
+
+def test_valid_reference_notes_and_linear_keys_do_not_false_positive() -> None:
+    body = BUG_DRAFT.replace(
+        "Depends on: none",
+        "Depends on: #116 landed\nBlocked by: #140 and #152 (phase 2 rollout).\nConflicts with: none",
+    )
+    res = preview_ticket(body, repo=REPO)
+    assert res.ok is True
+    assert res.defects == ()
+
+    linear_body = BUG_DRAFT.replace("Depends on: none", "Depends on: ENG-42")
+    linear_res = preview_ticket(
+        linear_body,
+        repo=REPO,
+        factory=_factory(tickets="linear"),
+        linear_blocked_by=(("ENG-42", "started"),),
+    )
+    assert linear_res.ok is True
+    assert linear_res.dependencies == (Ref("linear", REPO, "ENG-42"),)
+
+
+def test_reports_offending_field_for_clipping() -> None:
+    long_title = "feat(factory): " + "x" * TITLE_LIMIT
+    titled = preview_ticket(BUG_DRAFT, repo=REPO, title=long_title)
+    assert titled.ok is False
+    assert titled.clipped is True
+    assert ("title-clipped", "title") in [(d.code, d.field) for d in titled.defects]
+
+    long_body = BUG_DRAFT + "\n## Notes\n" + ("a" * (BODY_LIMIT + 50)) + "\n"
+    oversized = preview_ticket(long_body, repo=REPO)
+    assert oversized.ok is False
+    assert oversized.clipped is True
+    assert ("body-clipped", "body") in [(d.code, d.field) for d in oversized.defects]
+
+    long_criteria = BUG_DRAFT.replace(
+        "- Existing single-line criteria parse identically.",
+        "- " + ("criterion detail " * 1300),
+    )
+    cut_ac = preview_ticket(long_criteria, repo=REPO)
+    assert cut_ac.ok is False
+    assert cut_ac.clipped is True
+    assert ("criteria-clipped", "Acceptance criteria") in [(d.code, d.field) for d in cut_ac.defects]
+
+    already_cut = BUG_DRAFT.rstrip() + "\n[cut at 20000 characters]\n"
+    marked = preview_ticket(already_cut, repo=REPO)
+    assert marked.ok is False
+    assert marked.clipped is True
+    assert ("body-clipped", "body") in [(d.code, d.field) for d in marked.defects]
+
+
+@pytest.mark.parametrize(
+    ("mutated_body", "title", "expected_field"),
+    [
+        (BUG_DRAFT.replace("Risk: low", "Risk: <low|high>"), None, "Risk"),
+        (BUG_DRAFT.replace("Depends on: none", "Depends on: #<N>"), None, "Depends on"),
+        (BUG_DRAFT.replace("Depends on: none", "Depends on: {{parent_issue}}"), None, "Depends on"),
+        (BUG_DRAFT.replace("Touches: lib/feeder/template.py, tests/test_feeder_template.py", "Touches: [Ground in repo before filing]"), None, "Touches"),
+        (BUG_DRAFT.replace("Touches: lib/feeder/template.py, tests/test_feeder_template.py", "Touches: REPLACE_WITH_PATH"), None, "Touches"),
+        (f"Features: <journey-id>\n{BUG_DRAFT}", None, "Features"),
+        (f"Design ref: <url-or-path>\n{BUG_DRAFT}", None, "Design ref"),
+        (BUG_DRAFT.replace("Stop dropping wrapped list lines when an acceptance criterion spans two lines.", "TBD"), None, "Goal"),
+        (BUG_DRAFT.replace("## Acceptance criteria", "## Context & Anchors\n- [Ground in repo before filing]\n\n## Acceptance criteria"), None, "Context & Anchors"),
+        (BUG_DRAFT.replace("- Existing single-line criteria parse identically.", "- TODO: specify retry limit"), None, "Acceptance criteria"),
+        (BUG_DRAFT, "feat(ui): TODO finish title", "title"),
+    ],
+)
+def test_reports_offending_field_for_unresolved_placeholders(
+    mutated_body: str, title: str | None, expected_field: str
+) -> None:
+    res = preview_ticket(mutated_body, repo=REPO, title=title)
+    assert res.ok is False
+    matches = [d for d in res.defects if d.code == "unresolved-placeholder" and d.field == expected_field]
+    assert matches, f"expected unresolved-placeholder on {expected_field!r}, got {res.defects}"
+
+
+def test_ignores_placeholders_inside_fenced_code_html_comments_and_inline_code() -> None:
+    body = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/ticket_check.py
+
+<!-- factory-intelligence-v1:P00-07B TODO <placeholder> -->
+
+## Goal
+Reject `TODO` and `<id>` tokens in drafts without touching code examples.
+
+## Context & Anchors
+- See [spec](https://example.com/spec) and <https://example.com/guide>.
+- Supports mobile (<768px) layout and `dict[str, Any]` values.
+
+```python
+# TODO: example code comment
+x = "{{template}}"
+y = "<placeholder>"
+```
+
+## Acceptance criteria
+- [ ] Reports `TBD` tokens when written outside code spans.
+- [x] Ignores HTML comments and fenced examples.
+
+## Out of scope
+- Rewriting drafts automatically.
+"""
+    res = preview_ticket(body, repo=REPO)
+    assert res.ok is True
+    assert res.defects == ()
+
+
+def test_analysis_performs_no_network_dispatch_disk_io_or_fixture_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden(*args: object, **kwargs: object) -> object:
+        raise AssertionError(f"forbidden side effect during analysis: {args!r} {kwargs!r}")
+
+    monkeypatch.setattr(socket, "socket", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(sqlite3, "connect", forbidden)
+    monkeypatch.setattr(builtins, "open", forbidden)
+    monkeypatch.setattr(os, "open", forbidden)
+    monkeypatch.setattr(Path, "open", forbidden)
+    monkeypatch.setattr(Path, "exists", forbidden)
+    monkeypatch.setattr(Path, "is_file", forbidden)
+    monkeypatch.setattr(Path, "read_text", forbidden)
+    monkeypatch.setattr(Path, "write_text", forbidden)
+    monkeypatch.setattr(Path, "write_bytes", forbidden)
+    monkeypatch.setattr(Path, "mkdir", forbidden)
+
+    nonexistent_fixture_draft = UI_SLICE_DRAFT.replace(
+        "assets/inbox-empty.svg", "nonexistent/fixtures/never-created.svg"
+    ).replace(
+        "lib/dashboard_pages/inbox.py", "nonexistent/does_not_exist.py"
+    )
+    res = preview_ticket(
+        nonexistent_fixture_draft,
+        repo=REPO,
+        title="feat(ui): preview nonexistent fixture paths",
+        factory=_factory(verify="verify-factory", qa_paths=("nonexistent/**",)),
+        feature_ids=("dashboard-inbox-order",),
+    )
+    assert res.ok is True
+    assert "nonexistent/does_not_exist.py" in res.paths
+    assert "nonexistent/fixtures/never-created.svg" in res.design_refs
+
+
+def test_preserves_intake_and_ui_surface_warnings_and_json_serialization() -> None:
+    body = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_pages/inbox.py
+
+## Goal
+Update inbox spacing.
+
+## Acceptance criteria
+- Every inbox row aligns cleanly.
+"""
+    qa_paths = ("lib/dashboard_pages/**",)
+    factory = _factory(verify="verify-factory", qa_paths=qa_paths)
+    res = preview_ticket(body, repo=REPO, factory=factory)
+
+    template = parse_intake(body, ())
+    gates = parse_gate_lines(body, REPO)
+    expected_warnings = (
+        *template.warnings,
+        *ui_surface_warnings(body, gates.touches, qa_paths, template.qa_criteria),
+    )
+    assert res.ok is True
+    assert tuple(w.message for w in res.warnings) == expected_warnings
+
+    payload = json.loads(json.dumps(res.to_dict()))
+    assert payload["ok"] is True
+    assert payload["risk"] == "low"
+    assert payload["plan_mode"] == "none"
+    assert payload["paths"] == ["lib/dashboard_pages/inbox.py"]
+    assert payload["criteria"][0]["id"] == "ac-1"
+    assert payload["criteria"][0]["owner"] == "review"
+    assert len(payload["warnings"]) == 2
+
+
+def test_edge_cases_for_inline_comment_syntax_prose_leads_line_suffix_and_empty_ac_clipping() -> None:
+    prose_body = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: setup.py:42, lib/ticket_check.py:10-20
+
+## Goal
+Use `<!--` to explain HTML comment syntax.
+Risk of `TODO` tokens in inline code is ignored.
+Depends on the caller passing the draft string.
+
+## Acceptance criteria
+- Handles root files with line suffixes and prose starting with header words.
+
+## Out of scope
+- Changing parser grammar.
+"""
+    res = preview_ticket(prose_body, repo=REPO)
+    assert res.ok is True
+    assert res.paths == ("lib/ticket_check.py", "setup.py")
+
+    prose_after_backtick_comment = prose_body.replace(
+        "Depends on the caller passing the draft string.",
+        "Depends on the caller passing TBD text.",
+    )
+    bad = preview_ticket(prose_after_backtick_comment, repo=REPO)
+    assert ("unresolved-placeholder", "Goal") in [(d.code, d.field) for d in bad.defects]
+
+    huge_no_ac = "Risk: low\nPlan first: no\nDepends on: none\n\n## Goal\n" + ("x" * (BODY_LIMIT + 10))
+    clipped = preview_ticket(huge_no_ac, repo=REPO)
+    codes_and_fields = [(d.code, d.field) for d in clipped.defects]
+    assert ("body-clipped", "body") in codes_and_fields
+    assert ("no-criteria", "Acceptance criteria") in codes_and_fields
+    assert not any(code == "criteria-clipped" for code, _ in codes_and_fields)
+

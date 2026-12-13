@@ -1,0 +1,779 @@
+"""Read-only preview of what the feeder will do with a ticket draft (#4867, P00-07B).
+
+Composes parse_intake, parse_gate_lines, and plan_mode_for without network calls,
+dispatch, disk I/O, or fixture-existence checks.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Collection, Iterator, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
+
+from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence
+from lib.factory_md import FactoryConfig
+from lib.feeder.gates import PlanMode, plan_mode_for
+from lib.feeder.template import BODY_LIMIT, parse_intake, ui_surface_warnings
+from lib.feeder_gates import Ref, github_refs, is_main_fix, parse_gate_lines
+from lib.journeys import NO_VERIFY, FeatureMap, Journey, map_problems, qa_tag
+
+CriterionOwner = Literal["review", "qa", "operator"]
+FindingSeverity = Literal["error", "warning"]
+StartState = Literal["building", "planning"]
+
+TITLE_LIMIT = 180
+CRITERIA_TEXT_LIMIT = TEXT_LIMIT
+
+_MARKDOWN = MarkdownIt("commonmark").enable("strikethrough")
+_AC_PREFIX = re.compile(r"^(ac-\d+)\s*:\s*", re.IGNORECASE)
+
+_DEFECT_FIELD: dict[str, str] = {
+    "no-criteria": "Acceptance criteria",
+    "other-prs-criterion": "Acceptance criteria",
+    "no-risk": "Risk",
+    "no-plan-first": "Plan first",
+    "no-depends-on": "Depends on",
+    "bad-type": "Type",
+    "bad-target-branch": "Target branch",
+    "stack-without-depends": "Depends on",
+    "bad-design-ref": "Design ref",
+    "features-unknown": "Features",
+    "features-exists": "Features",
+    "features-no-verify": "Features",
+    "qa-no-features": "Features",
+    "features-unbound": "Acceptance criteria",
+}
+
+_HEADER_NAMES: dict[str, str] = {
+    "risk": "Risk",
+    "plan first": "Plan first",
+    "depends on": "Depends on",
+    "blocked by": "Blocked by",
+    "conflicts with": "Conflicts with",
+    "touches": "Touches",
+    "type": "Type",
+    "target branch": "Target branch",
+    "features": "Features",
+    "design ref": "Design ref",
+}
+
+_HEADER_LINE = re.compile(
+    r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*"
+    r"(?P<kind>risk|plan\s+first(?:\s*\(yes\s*/\s*no\))?|depends\s+on|blocked\s+by|"
+    r"conflicts\s+with|touches|type|target\s+branch|features|design\s+ref)\b(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+_GATE_LEAD = re.compile(r"^[\s:*_]*")
+_NONE_VALUE = re.compile(r"^none(?=$|[\s.,;:()\]])", re.IGNORECASE)
+_LINEAR_KEY = re.compile(r"\b[A-Z][A-Z0-9]*-\d+\b")
+_LINEAR_ISSUE_URL = re.compile(
+    r"https?://linear\.app/[^/\s()]+/issue/[A-Z][A-Z0-9]*-\d+(?:/[^\s()]*)?",
+    re.IGNORECASE,
+)
+_VALID_GH_URL = re.compile(
+    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d{1,18}(?:\b|$)",
+    re.IGNORECASE,
+)
+_OVERSIZED_REF = re.compile(
+    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d{19,}"
+    r"|(?<![\w/.-])[\w.-]+/[\w.-]+#\d{19,}"
+    r"|(?<![\w/&#])#\d{19,}",
+    re.IGNORECASE,
+)
+_BAD_GH_URL = re.compile(
+    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/(?!\d{1,18}(?:\b|$))[^\s,;)<>]*",
+    re.IGNORECASE,
+)
+_BAD_HASH_REF = re.compile(
+    r"(?<![\w/.-])[\w.-]+/[\w.-]+#(?![0-9]+\b)[^\s,;.)]*"
+    r"|(?<![\w/&#])#(?![0-9]+\b)[^\s,;.)]*",
+)
+_ANY_URL = re.compile(r"https?://[^\s,;)<>]+", re.IGNORECASE)
+_BARE_NUMBER_REF = re.compile(
+    r"(?:^|[\s,])(?:(?:PR|pull\s+request|issue)\s+)?(?P<num>\d+)\b",
+    re.IGNORECASE,
+)
+_PARENS = re.compile(r"\([^)]*\)")
+_LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
+_URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_PATH_LEAD = "`'\"([<*"
+_PATH_TRAIL = "`'\")]>,;:.!?*"
+_PATH_WORDS = frozenset({"and", "or", "&", "none"})
+
+_CUT_MARKER = re.compile(
+    r"\[cut at \d+(?: of \d+)? characters[^\]]*\]"
+    r"|\[cut \d+ characters and \d+ criteria from the end\]",
+    re.IGNORECASE,
+)
+
+_INLINE_CODE = re.compile(r"(`+)(?:(?!\1).)*?\1")
+_REPLACE_WITH = re.compile(r"\bREPLACE_WITH_[A-Z0-9_]+\b")
+_MUSTACHE = re.compile(r"\{\{[^{}\n]+\}\}")
+_BRACKET_PLACEHOLDER = re.compile(
+    r"\[\s*(?:Ground\s+in\s+repo[^\]]*|TBD|TODO|FIXME|XXX"
+    r"|(?:insert|fill\s+in|add|replace|placeholder)\b[^\]]*)\s*\]",
+    re.IGNORECASE,
+)
+_WORD_PLACEHOLDER = re.compile(r"\b(?:TODO|TBD|FIXME|XXX)\b")
+_ANGLE_CANDIDATE = re.compile(r"<(?![!/\s])([^<>\n]{1,64})>")
+
+_HTML_TAGS = frozenset({
+    "a", "abbr", "b", "blockquote", "br", "code", "dd", "del", "details", "div", "dl", "dt",
+    "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "input", "ins", "issue", "kbd",
+    "li", "mark", "ol", "p", "pre", "q", "s", "samp", "script", "section", "small", "span",
+    "strong", "style", "sub", "summary", "sup", "table", "tbody", "td", "textarea", "tfoot",
+    "th", "thead", "tr", "u", "ul", "var",
+})
+_ANGLE_PLACEHOLDER_WORDS = frozenset({
+    "branch", "command", "description", "feature", "field", "file", "id", "issue", "journey",
+    "key", "n", "name", "number", "output", "owner", "path", "placeholder", "pr", "ref", "repo",
+    "scope", "sha", "slug", "target", "tbd", "text", "ticket", "todo", "url", "value",
+})
+
+
+@dataclass(frozen=True)
+class CriterionPreview:
+    id: str | None
+    owner: CriterionOwner
+    text: str
+    journeys: tuple[str, ...] | None = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "owner": self.owner,
+            "text": self.text,
+            "journeys": None if self.journeys is None else list(self.journeys),
+        }
+
+
+@dataclass(frozen=True)
+class TicketFinding:
+    severity: FindingSeverity
+    code: str
+    field: str
+    message: str
+    value: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        data: dict[str, object] = {
+            "severity": self.severity,
+            "code": self.code,
+            "field": self.field,
+            "message": self.message,
+        }
+        if self.value is not None:
+            data["value"] = self.value
+        return data
+
+
+@dataclass(frozen=True)
+class TicketPreview:
+    repo: str
+    title: str | None
+    risk: str | None
+    risk_source: str | None
+    plan_first: bool | None
+    plan_mode: PlanMode
+    start_state: StartState
+    ticket_type: str | None
+    effective_type: str
+    main_fix: bool
+    target_branch: str | None
+    depends_on: str | None
+    paths: tuple[str, ...]
+    dependencies: tuple[Ref, ...]
+    conflicts: tuple[Ref, ...]
+    journeys: tuple[Journey, ...]
+    design_refs: tuple[str, ...]
+    criteria: tuple[CriterionPreview, ...]
+    assumed_environment: tuple[str, ...]
+    out_of_scope: tuple[str, ...]
+    defects: tuple[TicketFinding, ...]
+    warnings: tuple[TicketFinding, ...]
+    clipped: bool
+    intake_accepted: bool
+    body_length: int
+    body_limit: int = BODY_LIMIT
+    title_length: int | None = None
+    title_limit: int = TITLE_LIMIT
+
+    @property
+    def ok(self) -> bool:
+        return not self.defects
+
+    @property
+    def findings(self) -> tuple[TicketFinding, ...]:
+        return (*self.defects, *self.warnings)
+
+    @property
+    def builder_criteria(self) -> tuple[CriterionPreview, ...]:
+        return tuple(item for item in self.criteria if item.owner != "operator")
+
+    @property
+    def operator_criteria(self) -> tuple[CriterionPreview, ...]:
+        return tuple(item for item in self.criteria if item.owner == "operator")
+
+    @property
+    def qa_criteria(self) -> tuple[CriterionPreview, ...]:
+        return tuple(item for item in self.criteria if item.owner == "qa")
+
+    @property
+    def review_criteria(self) -> tuple[CriterionPreview, ...]:
+        return tuple(item for item in self.criteria if item.owner == "review")
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "ok": self.ok,
+            "intake_accepted": self.intake_accepted,
+            "repo": self.repo,
+            "title": self.title,
+            "risk": self.risk,
+            "risk_source": self.risk_source,
+            "plan_first": self.plan_first,
+            "plan_mode": self.plan_mode,
+            "start_state": self.start_state,
+            "ticket_type": self.ticket_type,
+            "effective_type": self.effective_type,
+            "main_fix": self.main_fix,
+            "target_branch": self.target_branch,
+            "depends_on": self.depends_on,
+            "paths": list(self.paths),
+            "dependencies": [ref.label(self.repo) for ref in self.dependencies],
+            "conflicts": [ref.label(self.repo) for ref in self.conflicts],
+            "journeys": [{"id": j.id, "new": j.new} for j in self.journeys],
+            "design_refs": list(self.design_refs),
+            "criteria": [item.to_dict() for item in self.criteria],
+            "assumed_environment": list(self.assumed_environment),
+            "out_of_scope": list(self.out_of_scope),
+            "defects": [item.to_dict() for item in self.defects],
+            "warnings": [item.to_dict() for item in self.warnings],
+            "clipped": self.clipped,
+            "body_length": self.body_length,
+            "body_limit": self.body_limit,
+            "title_length": self.title_length,
+            "title_limit": self.title_limit,
+        }
+
+
+@dataclass(frozen=True)
+class _VisibleLine:
+    text: str
+    section: str
+    in_blockquote: bool
+
+
+def _strip_html_comments(text: str, *, in_comment: bool, skip_code_spans: bool = False) -> tuple[str, bool]:
+    out: list[str] = []
+    pos = 0
+    length = len(text)
+    if in_comment:
+        end = text.find("-->")
+        if end == -1:
+            return "", True
+        pos = end + 3
+        in_comment = False
+    while pos < length:
+        if skip_code_spans and text[pos] == "`":
+            run = 1
+            while pos + run < length and text[pos + run] == "`":
+                run += 1
+            fence = "`" * run
+            close = text.find(fence, pos + run)
+            if close != -1:
+                out.append(text[pos : close + run])
+                pos = close + run
+                continue
+        if text.startswith("<!--", pos):
+            end = text.find("-->", pos + 4)
+            if end == -1:
+                return "".join(out), True
+            pos = end + 3
+            continue
+        out.append(text[pos])
+        pos += 1
+    return "".join(out), in_comment
+
+
+def _heading_plain_text(inline: Token) -> str:
+    parts: list[str] = []
+    for child in inline.children or ():
+        if child.type in ("text", "code_inline"):
+            parts.append(child.content)
+        elif child.type in ("softbreak", "hardbreak"):
+            parts.append(" ")
+    return "".join(parts).strip()
+
+
+def _visible_lines(body: str) -> list[_VisibleLine]:
+    text = re.sub(r"\r\n?", "\n", body or "")
+    tokens = _MARKDOWN.parse(text)
+    visible: list[_VisibleLine] = []
+    section = "body"
+    in_comment = False
+    blockquote_depth = 0
+    heading_level: int | None = None
+
+    for token in tokens:
+        if token.type == "blockquote_open":
+            blockquote_depth += 1
+        elif token.type == "blockquote_close":
+            blockquote_depth = max(0, blockquote_depth - 1)
+        elif token.type == "heading_open":
+            heading_level = token.level
+        elif token.type == "heading_close":
+            heading_level = None
+        elif token.type in ("fence", "code_block"):
+            continue
+        elif token.type == "html_block":
+            stripped, in_comment = _strip_html_comments(
+                token.content, in_comment=in_comment, skip_code_spans=True
+            )
+            for line in stripped.split("\n"):
+                if line.strip():
+                    visible.append(_VisibleLine(line, section, blockquote_depth > 0))
+        elif token.type == "inline":
+            if heading_level is not None:
+                title = _heading_plain_text(token)
+                if heading_level == 0 and blockquote_depth == 0 and title:
+                    section = title
+                continue
+            stripped, in_comment = _strip_html_comments(
+                token.content, in_comment=in_comment, skip_code_spans=True
+            )
+            for line in stripped.split("\n"):
+                if line.strip():
+                    visible.append(_VisibleLine(line, section, blockquote_depth > 0))
+    return visible
+
+
+def _normalize_header_name(raw: str) -> str:
+    collapsed = " ".join(raw.lower().split())
+    if collapsed.startswith("plan first"):
+        return "Plan first"
+    return _HEADER_NAMES[collapsed]
+
+
+def _match_header(line: str) -> tuple[str, bool, str] | None:
+    match = _HEADER_LINE.match(line)
+    if match is None:
+        return None
+    name = _normalize_header_name(match.group("kind"))
+    rest = match.group("rest")
+    lead = _GATE_LEAD.match(rest)
+    separator = lead.group(0) if lead else ""
+    has_colon = ":" in separator
+    value = rest[len(separator):].strip("*_ ").strip()
+    if not has_colon:
+        if name not in ("Depends on", "Blocked by", "Conflicts with"):
+            return None
+        if "#" not in value and "github.com/" not in value.lower():
+            return None
+    return name, has_colon, value
+
+
+def _is_angle_placeholder(inner: str) -> bool:
+    candidate = inner.strip()
+    if not candidate or candidate[0].isdigit():
+        return False
+    lower = candidate.lower()
+    if lower.startswith(("http://", "https://", "mailto:", "ftp://")) or "@" in candidate:
+        return False
+    if "=" in candidate or lower.rstrip("/") in _HTML_TAGS:
+        return False
+    if "|" in candidate:
+        return True
+    if lower in _ANGLE_PLACEHOLDER_WORDS:
+        return True
+    if re.fullmatch(r"[a-z0-9]+(?:[-_/][a-z0-9]+)+", lower):
+        parts = re.split(r"[-_/]", lower)
+        return any(part in _ANGLE_PLACEHOLDER_WORDS or part in ("your", "or") for part in parts)
+    return False
+
+
+def _placeholder_tokens(text: str, *, is_header: bool) -> list[str]:
+    target = text if is_header else _INLINE_CODE.sub(" ", text)
+    found: list[str] = []
+    for pattern in (_REPLACE_WITH, _MUSTACHE, _BRACKET_PLACEHOLDER, _WORD_PLACEHOLDER):
+        for match in pattern.finditer(target):
+            token = match.group(0).strip()
+            if token not in found:
+                found.append(token)
+    for match in _ANGLE_CANDIDATE.finditer(target):
+        if _is_angle_placeholder(match.group(1)):
+            token = match.group(0)
+            if token not in found:
+                found.append(token)
+    return found
+
+
+def _mask_placeholders(text: str, tokens: Sequence[str]) -> str:
+    masked = text
+    for token in tokens:
+        masked = masked.replace(token, " ")
+    return masked
+
+
+def _check_gate_references(
+    field: str,
+    has_colon: bool,
+    value: str,
+    *,
+    repo: str,
+    is_linear: bool,
+    placeholders: Sequence[str],
+) -> list[TicketFinding]:
+    findings: list[TicketFinding] = []
+    if field == "Touches":
+        if not has_colon:
+            return findings
+        cleaned = _PARENS.sub(" ", _mask_placeholders(value, placeholders))
+        for raw in re.split(r"[,\s]+", cleaned):
+            token = raw.lstrip(_PATH_LEAD).rstrip(_PATH_TRAIL)
+            token = _LINE_SUFFIX.sub("", token)
+            if not token or token.lower() in _PATH_WORDS:
+                continue
+            if (
+                _URI_SCHEME.match(token)
+                or token[0] in "/\\"
+                or ".." in re.split(r"[/\\]", token)
+            ):
+                findings.append(
+                    TicketFinding(
+                        "error",
+                        "bad-reference",
+                        "Touches",
+                        f"`Touches:` entry `{token}` is not a repo-relative path",
+                        value=token,
+                    )
+                )
+        return findings
+
+    if field not in ("Depends on", "Blocked by", "Conflicts with"):
+        return findings
+
+    if not value:
+        if has_colon and field != "Depends on":
+            findings.append(
+                TicketFinding("error", "bad-reference", field, f"`{field}:` has no reference or `none`")
+            )
+        return findings
+
+    if _NONE_VALUE.match(value):
+        return findings
+
+    masked = _mask_placeholders(value, placeholders).strip()
+    if placeholders and not re.sub(r"[\s,#*_:.-]+", "", masked):
+        return findings
+
+    seen: set[str] = set()
+
+    def _add(token: str, reason: str) -> None:
+        if token not in seen:
+            seen.add(token)
+            findings.append(TicketFinding("error", "bad-reference", field, reason, value=token))
+
+    for match in _OVERSIZED_REF.finditer(masked):
+        token = match.group(0)
+        _add(token, f"`{field}:` reference `{token}` exceeds the 18-digit GitHub issue/PR limit")
+    for match in _BAD_GH_URL.finditer(masked):
+        token = match.group(0)
+        _add(token, f"`{field}:` URL `{token}` does not end in a GitHub issue or PR number")
+
+    without_urls = _VALID_GH_URL.sub(" ", _BAD_GH_URL.sub(" ", _OVERSIZED_REF.sub(" ", masked)))
+    if is_linear:
+        without_urls = _LINEAR_ISSUE_URL.sub(" ", without_urls)
+
+    if has_colon:
+        for match in _ANY_URL.finditer(without_urls):
+            token = match.group(0)
+            _add(token, f"`{field}:` URL `{token}` is not a supported issue or PR reference")
+        without_urls = _ANY_URL.sub(" ", without_urls)
+
+    for match in _BAD_HASH_REF.finditer(without_urls):
+        token = match.group(0)
+        _add(token, f"`{field}:` reference `{token}` is not a valid `#N` or `owner/repo#N` reference")
+
+    if has_colon:
+        without_valid_refs = _PARENS.sub(
+            " ",
+            re.sub(r"(?<![\w/.-])[\w.-]+/[\w.-]+#\d+|(?<![\w/&#])#\d+", " ", without_urls),
+        )
+        if is_linear:
+            without_valid_refs = _LINEAR_KEY.sub(" ", without_valid_refs)
+        for match in _BARE_NUMBER_REF.finditer(without_valid_refs):
+            token = match.group(0).strip(" ,")
+            _add(
+                token,
+                f"`{field}:` entry `{token}` is missing `#` (use `#{match.group('num')}` or `owner/repo#{match.group('num')}`)",
+            )
+
+        has_valid_ref = bool(github_refs(masked, repo)) or (is_linear and bool(_LINEAR_KEY.search(masked)))
+        if not has_valid_ref and not findings:
+            _add(
+                value,
+                f"`{field}:` value `{value}` contains no valid issue/PR reference (use `#N`, `owner/repo#N`, a GitHub issue/PR URL, or `none`)",
+            )
+    return findings
+
+
+def _criteria_preview(
+    builder_items: Sequence[str],
+    ops_items: Sequence[str],
+    journeys: tuple[Journey, ...],
+) -> tuple[CriterionPreview, ...]:
+    every = tuple(journey.id for journey in journeys) or None
+    out: list[CriterionPreview] = []
+    for position, item in enumerate(builder_items, start=1):
+        prefix = _AC_PREFIX.match(item)
+        criterion_id = prefix.group(1).lower() if prefix else f"ac-{position}"
+        tag = qa_tag(item[prefix.end():] if prefix else item)
+        if tag is None:
+            out.append(CriterionPreview(id=criterion_id, owner="review", text=item, journeys=()))
+        else:
+            out.append(CriterionPreview(id=criterion_id, owner="qa", text=item, journeys=tag.journeys or every))
+    for item in ops_items:
+        out.append(CriterionPreview(id=None, owner="operator", text=item, journeys=()))
+    return tuple(out)
+
+
+def _known_feature_ids(
+    feature_ids: Collection[str] | None,
+    feature_map: FeatureMap | None,
+) -> frozenset[str] | None:
+    if feature_map is None and feature_ids is None:
+        return None
+    ids: set[str] = set()
+    if feature_map is not None:
+        ids.update(journey.id for journey in feature_map.journeys)
+    if feature_ids is not None:
+        ids.update(feature_ids)
+    return frozenset(ids)
+
+
+def _iter_cut_markers(visible: Sequence[_VisibleLine]) -> Iterator[tuple[str, str]]:
+    for item in visible:
+        match = _CUT_MARKER.search(item.text)
+        if match is not None:
+            yield item.section, match.group(0)
+
+
+def preview_ticket(
+    body: str,
+    *,
+    repo: str = "",
+    title: str | None = None,
+    labels: Collection[str] = (),
+    head: str | None = None,
+    factory: FactoryConfig | None = None,
+    feature_ids: Collection[str] | None = None,
+    feature_map: FeatureMap | None = None,
+    linear_blocked_by: Sequence[tuple[str, str | None]] = (),
+) -> TicketPreview:
+    """Preview what the feeder will parse and decide for a ticket draft, with zero I/O."""
+    template = parse_intake(body, labels, head=head)
+    gates = parse_gate_lines(body, repo)
+
+    blocked = set(gates.blocked_by)
+    if linear_blocked_by:
+        blocked.update(Ref("linear", repo.lower(), key) for key, _ in linear_blocked_by)
+
+    main_fix = is_main_fix(labels)
+    plan_mode: PlanMode = (
+        "none" if main_fix else plan_mode_for(body, template.plan_first, risk=template.risk or "low")
+    )
+    start_state: StartState = "building" if plan_mode == "none" else "planning"
+
+    defects: list[TicketFinding] = [
+        TicketFinding("error", defect.code, _DEFECT_FIELD.get(defect.code, "body"), defect.reason)
+        for defect in template.defects
+    ]
+
+    map_defects: list[TicketFinding] = []
+    if template.journeys:
+        if factory is not None and (factory.qa is None or factory.qa.verify is None):
+            map_defects.append(TicketFinding("error", NO_VERIFY[0], "Features", NO_VERIFY[1]))
+        else:
+            known_ids = _known_feature_ids(feature_ids, feature_map)
+            if known_ids is not None:
+                for code, reason in map_problems(template.journeys, known_ids):
+                    map_defects.append(TicketFinding("error", code, "Features", reason))
+    defects.extend(map_defects)
+    intake_accepted = not template.defects and not map_defects
+
+    warnings: list[TicketFinding] = [
+        TicketFinding("warning", "unbounded-criterion", "Out of scope", message)
+        for message in template.warnings
+    ]
+    if factory is not None and factory.qa is not None:
+        for message in ui_surface_warnings(body, gates.touches, factory.qa.paths, template.qa_criteria):
+            warnings.append(TicketFinding("warning", "ui-no-design-or-qa", "Design", message))
+
+    normalized_title = " ".join(title.split()) if title is not None else None
+    title_length = len(normalized_title) if normalized_title is not None else None
+    body_length = len((body or "").strip())
+    clipped = False
+
+    if title_length is not None and title_length > TITLE_LIMIT:
+        clipped = True
+        defects.append(
+            TicketFinding(
+                "error",
+                "title-clipped",
+                "title",
+                f"ticket title is {title_length} characters, exceeding the feeder's {TITLE_LIMIT}-character limit "
+                f"({title_length - TITLE_LIMIT} characters will be clipped)",
+            )
+        )
+
+    body_over_limit = body_length > BODY_LIMIT
+    if body_over_limit:
+        clipped = True
+        defects.append(
+            TicketFinding(
+                "error",
+                "body-clipped",
+                "body",
+                f"ticket body is {body_length} characters, exceeding the feeder's {BODY_LIMIT}-character brief limit "
+                f"({body_length - BODY_LIMIT} characters will be clipped)",
+            )
+        )
+
+    evidence = criteria_evidence(
+        issue_key="draft",
+        issue_url=None,
+        brief=None,
+        issue_body=body,
+        pr_body=None,
+        ready_starts_review=False,
+    )
+    criteria_over_limit = bool(template.criteria or template.ops_criteria) and evidence.cut is not None
+    if criteria_over_limit:
+        clipped = True
+        defects.append(
+            TicketFinding(
+                "error",
+                "criteria-clipped",
+                "Acceptance criteria",
+                f"Acceptance criteria section exceeds the {CRITERIA_TEXT_LIMIT}-character evidence limit: {evidence.cut}",
+            )
+        )
+
+    visible = _visible_lines(body)
+    seen_placeholders: set[tuple[str, str]] = set()
+    is_linear = factory is not None and factory.tickets == "linear"
+
+    if normalized_title is not None:
+        for token in _placeholder_tokens(normalized_title, is_header=True):
+            if ("title", token) not in seen_placeholders:
+                seen_placeholders.add(("title", token))
+                defects.append(
+                    TicketFinding(
+                        "error",
+                        "unresolved-placeholder",
+                        "title",
+                        f"`title` contains unresolved placeholder `{token}`",
+                        value=token,
+                    )
+                )
+
+    for item in visible:
+        header = None if item.in_blockquote else _match_header(item.text)
+        if header is not None:
+            field_name, has_colon, value = header
+            placeholders = _placeholder_tokens(value, is_header=True)
+            for token in placeholders:
+                if (field_name, token) not in seen_placeholders:
+                    seen_placeholders.add((field_name, token))
+                    defects.append(
+                        TicketFinding(
+                            "error",
+                            "unresolved-placeholder",
+                            field_name,
+                            f"`{field_name}` contains unresolved placeholder `{token}`",
+                            value=token,
+                        )
+                    )
+            defects.extend(
+                _check_gate_references(
+                    field_name,
+                    has_colon,
+                    value,
+                    repo=repo,
+                    is_linear=is_linear,
+                    placeholders=placeholders,
+                )
+            )
+        else:
+            for token in _placeholder_tokens(item.text, is_header=False):
+                if (item.section, token) not in seen_placeholders:
+                    seen_placeholders.add((item.section, token))
+                    defects.append(
+                        TicketFinding(
+                            "error",
+                            "unresolved-placeholder",
+                            item.section,
+                            f"`{item.section}` contains unresolved placeholder `{token}`",
+                            value=token,
+                        )
+                    )
+
+    if not body_over_limit:
+        for section, marker in _iter_cut_markers(visible):
+            clipped = True
+            if section.casefold() == "acceptance criteria" and not criteria_over_limit:
+                defects.append(
+                    TicketFinding(
+                        "error",
+                        "criteria-clipped",
+                        "Acceptance criteria",
+                        f"Acceptance criteria contains truncation marker `{marker}`",
+                        value=marker,
+                    )
+                )
+            else:
+                defects.append(
+                    TicketFinding(
+                        "error",
+                        "body-clipped",
+                        "body",
+                        f"ticket body contains truncation marker `{marker}`",
+                        value=marker,
+                    )
+                )
+            break
+
+    return TicketPreview(
+        repo=repo,
+        title=title,
+        risk=template.risk,
+        risk_source=template.risk_source,
+        plan_first=template.plan_first,
+        plan_mode=plan_mode,
+        start_state=start_state,
+        ticket_type=template.ticket_type,
+        effective_type=template.ticket_type or "feature",
+        main_fix=main_fix,
+        target_branch=template.target_branch,
+        depends_on=template.depends_on,
+        paths=tuple(sorted(gates.touches)),
+        dependencies=tuple(sorted(blocked, key=Ref.sort_key)),
+        conflicts=tuple(sorted(gates.conflicts_with, key=Ref.sort_key)),
+        journeys=template.journeys,
+        design_refs=template.design_refs,
+        criteria=_criteria_preview(template.criteria, template.ops_criteria, template.journeys),
+        assumed_environment=template.assumed_environment,
+        out_of_scope=template.out_of_scope,
+        defects=tuple(defects),
+        warnings=tuple(warnings),
+        clipped=clipped,
+        intake_accepted=intake_accepted,
+        body_length=body_length,
+        body_limit=BODY_LIMIT,
+        title_length=title_length,
+        title_limit=TITLE_LIMIT,
+    )
