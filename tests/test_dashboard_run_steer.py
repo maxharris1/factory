@@ -34,7 +34,7 @@ COMPOSER = _patched(HARNESS, [
         if (arg.pin) pin.checked = true;
       } else {
         const visibleButtons = node => node.children.flatMap(n =>
-          n.hidden ? [] : n.tagName === 'button' ? [n] : visibleButtons(n));
+          n.hidden || n.className === 'rr-sum' ? [] : n.tagName === 'button' ? [n] : visibleButtons(n));
         const buttons = visibleButtons(pick({id: 'run-head'}));
         const toggle = buttons.find(n => n.hasAttribute('aria-pressed'));
         steps.push({buttons: buttons.map(n => n.textContent), focus: document.activeElement?.textContent,

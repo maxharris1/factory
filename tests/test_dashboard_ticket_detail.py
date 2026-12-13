@@ -577,6 +577,8 @@ def test_ended_journeys_rest_and_reduced_motion_shows_the_rested_frame(tmp_path:
 
 
 ADDRESS = {**{k: a for k, (a, _) in LIVE.items()}, **RECORD}
+# At phone width the band's sections live in the ticket sheet, outside the article.
+STORY = ":is(article.st-page, dialog.rr-sheet)"
 
 
 def _fit(box_width: int) -> int:
@@ -585,7 +587,7 @@ def _fit(box_width: int) -> int:
 
 TAP_AT = r"""
 (i => {
-  const b = document.querySelector(`article.st-page ol.journey button[data-visit="${i}"]`);
+  const b = document.querySelector(`:is(article.st-page, dialog.rr-sheet) ol.journey button[data-visit="${i}"]`);
   b.closest('.jd-box').scrollIntoView({block: 'center'});
   const r = b.getBoundingClientRect();
   return {x: r.x + r.width / 2, y: r.y + r.height / 2, scrollY: window.scrollY};
@@ -594,12 +596,11 @@ TAP_AT = r"""
 TAPPED = r"""
 (async () => {
   await new Promise(r => setTimeout(r, 300));
-  const art = document.querySelector('article.st-page');
-  const sec = art.querySelector('[data-sec=journey]');
+  const sec = document.querySelector(':is(article.st-page, dialog.rr-sheet) [data-sec=journey]');
   const canvas = sec.querySelector('canvas.jd-journey');
   const text = s => (n => n && n.textContent)(sec.querySelector('.jd-cap ' + s));
   return {caption: {st: text('.st'), who: text('.who'), dur: text('.dur')},
-          bars: [...art.querySelectorAll('ol.journey [aria-pressed=true]')].map(b => b.dataset.visit),
+          bars: [...sec.querySelectorAll('ol.journey [aria-pressed=true]')].map(b => b.dataset.visit),
           buttons: [...sec.querySelectorAll('.jd-ctl button')].filter(b => b.offsetParent !== null).map(b => b.textContent),
           canvas: [canvas.width, canvas.height], box: canvas.closest('.jd-box').clientWidth, scrollY: window.scrollY};
 })()"""
@@ -627,11 +628,11 @@ def test_on_a_phone_a_tap_picks_a_step_in_place_before_and_after_a_rebuild(tmp_p
         visits = (_review(site.snapshot)["flow"] if kind in LIVE else site.snapshot[RECORDS][ADDRESS[kind]])["visits"]
         chrome.send("Emulation.setTouchEmulationEnabled", chrome.session, enabled=True, maxTouchPoints=1)
         _open_story(chrome, site, ADDRESS[kind], band="journey")
-        _wait(chrome, _journey_drawn("article.st-page"))
+        _wait(chrome, _journey_drawn(STORY))
         for n, visit in enumerate(TAPS[kind]):
             if n:
                 _story_rerendered(chrome, site)
-                _wait(chrome, _journey_drawn("article.st-page"))
+                _wait(chrome, _journey_drawn(STORY))
             before = _tap(chrome, visit)
             taps.append((visit, before, chrome.run(TAPPED)))
     assert len(taps) == len(TAPS[kind])
@@ -649,12 +650,12 @@ REFIT = r"""
 (async phone => {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const read = () => {
-    const c = document.querySelector('article.st-page canvas.jd-journey');
+    const c = document.querySelector(':is(article.st-page, dialog.rr-sheet) canvas.jd-journey');
     const box = c.closest('.jd-box').clientWidth;
     const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
     let drawn = 0;
     for (let i = 0; i < d.length; i += 4) if (d[i + 3] && (d[i] !== 14 || d[i + 1] !== 14 || d[i + 2] !== 20)) drawn++;
-    return {canvas: [c.width, c.height], box, drawn};
+    return {canvas: [c.width, c.height], box, drawn, home: c.closest('dialog') ? 'sheet' : 'page'};
   };
   const fits = g => g.drawn > 0 && g.canvas[0] === (phone ? Math.min(Math.max(Math.floor(g.box / 4), 56), 250) * 4 : 1000);
   await sleep(100);
@@ -676,11 +677,12 @@ def test_under_reduced_motion_a_resize_refits_and_repaints_the_journey(tmp_path:
                             deviceScaleFactor=1, mobile=mobile)
                 if width == 375:
                     _open_story(chrome, site, ADDRESS[kind], band="journey")
-                    _wait(chrome, _journey_drawn("article.st-page"))
+                    _wait(chrome, _journey_drawn(STORY))
                 found[kind, width, height] = chrome.run(f"{REFIT}({json.dumps(width < 700)})")
     for (kind, width, height), got in found.items():
         want = [_fit(got["box"]), 240] if width < 700 else [1000, 336]
         assert got["canvas"] == want, (kind, width, height, got)
+        assert got["home"] == ("sheet" if width <= 480 else "page"), ("only a phone keeps the sheet open", kind, width, got)
         assert got["drawn"] > 0, ("the refit canvas is painted", kind, width, height, got)
 
 
