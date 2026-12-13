@@ -32,7 +32,14 @@ PHASES = (
     "security-scans",
     "after-poll",
 )
-AFTER_POLL_STEPS = ("backup", "dashboard-push", "wait-briefs", "security-scans", "self-deploy")
+AFTER_POLL_STEPS = (
+    "backup",
+    "dashboard-push",
+    "wait-briefs",
+    "security-scans",
+    "change-classifications",
+    "self-deploy",
+)
 SLOW_STEP_SECONDS = 10.0
 SLOW_CYCLE_SECONDS = 300.0
 LOCKED_CYCLES = 3

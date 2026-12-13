@@ -45,6 +45,7 @@ from lib.wait_brief import (
     BIDI_CONTROLS,
     FAILURE_NAME,
     FENCED_JSON,
+    HAS_PENDING_TIMEOUT_SECONDS,
     POLL_SOURCE_FAILURE,
     RETENTION_SECONDS,
     ResponseLike,
@@ -531,6 +532,16 @@ def _stored_input(input_json: str) -> tuple[list[dict[str, str]], bool] | None:
         if not all(isinstance(value, str) for value in message.values()):
             return None
     return messages, scope_check
+
+
+def has_pending(db_path: Path) -> bool:
+    if not db_path.exists():
+        return False
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=HAS_PENDING_TIMEOUT_SECONDS)) as connection:
+        return _table_exists(connection, CHANGE_CLASSIFICATIONS_TABLE) and connection.execute(
+            f"SELECT 1 FROM {CHANGE_CLASSIFICATIONS_TABLE} WHERE status = 'pending' LIMIT 1"
+        ).fetchone() is not None
 
 
 def enabled(settings: ChangeClassifierSettings | None, environ: Mapping[str, str]) -> bool:

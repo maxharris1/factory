@@ -370,13 +370,14 @@ security-scan predictions --db PATH --out PATH
   with no security_scans table writes an empty file. Prints predictions=N.
   Exit 1 when PATH is missing or unreadable or --out is PATH; 2 usage.
 
-classify drain [--db PATH] [--orch PATH]
+classify drain [--db PATH] [--orch PATH] [--no-local-overlay]
   Classify each pending change in PATH (default $ORCH_DB) once using the
   change_classifier section of --orch (default orch.yml). Writes only to
   change_classifications and never creates the database. Prints outcome
   counts or busy if another drain holds the lock. If the section is missing,
   its mode is off or its api_key_env variable is unset or blank, prints
-  classify disabled before resolving PATH. Exits 0 when drained, busy or
+  classify disabled before resolving PATH. --no-local-overlay ignores
+  orch.local.yml as for wait-brief drain. Exits 0 when drained, busy or
   disabled, 1 for invalid orch.yml, a missing database or a drain error,
   and 2 for usage errors, including no --db and no $ORCH_DB when enabled.
 
