@@ -10,8 +10,8 @@ waiter through deploy/waiter-service.sh, a busy waiter drained first
 cycle that merged a PR of the factory's own repo (MergeKick). Nothing
 here calls an LLM.
 
-The fast-forward holds lib/checkout_sha.checkout_lock exclusively, so a
-running component never reads HEAD and files from two commits.
+The fast-forward holds lib/checkout_sha.deploy_lock and is refused without
+it, so a running component never reads HEAD and files from two commits.
 
 One pass, in order; the first guard that fails ends it:
 
@@ -100,7 +100,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lib import attention, device_sync, health, pstack_pin
-from lib.checkout_sha import checkout_lock
+from lib.checkout_sha import deploy_lock
 from lib.heal import (
     ESCALATE,
     LOG_NAME,
@@ -620,8 +620,12 @@ def _apply(
     homes: Sequence[Path],
 ) -> tuple[Outcome, dict]:
     checkout = git.checkout
-    folder = _backup(git, state_dir, dirty, now)
-    with checkout_lock(checkout, exclusive=True):
+    try:
+        lock = deploy_lock(checkout)
+    except OSError as exc:
+        return Outcome(REFUSED, f"checkout lock unusable ({exc})", old, new), {}
+    with lock:
+        folder = _backup(git, state_dir, dirty, now)
         try:
             if changed:
                 git.out("checkout", "--", *changed)

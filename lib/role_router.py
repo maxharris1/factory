@@ -27,7 +27,7 @@ from typing import Literal, get_args
 import yaml
 
 from lib import exposure, harnesses
-from lib.checkout_sha import STARTED_SHA, checkout_lock, checkout_sha
+from lib.checkout_sha import STARTED_SHA, Unsynchronized, synchronized
 from lib.factory_md import FactoryConfig, FactoryRouting, resolved_family
 from lib.load import Finding, load_yaml
 from lib.pstack_pin import ROOT
@@ -40,7 +40,6 @@ from lib.schema import (
 )
 
 ROUTING_PATH = Path("config") / "routing.yml"
-LOADED_SHA = STARTED_SHA
 
 BUDGETS: tuple[str, ...] = ("unlimited", "large", "medium", "small")
 _EFFORT_RANK: dict[str, int] = {name: idx for idx, name in enumerate(EFFORTS)}
@@ -94,6 +93,10 @@ class RoutingError(ValueError):
 
 class RoutingConfigError(RoutingError):
     """routing.yml itself failed to load: a fleet-wide fault, not one ticket's."""
+
+
+class RoutingDeferred(RoutingError):
+    """Routing waits for this process to restart; the ticket itself is not at fault."""
 
 
 @dataclass(frozen=True)
@@ -335,21 +338,46 @@ def central_routing(path: Path | None = None) -> RoutingConfig | None:
     """The shipped routing table, None when absent. Raises RoutingError when invalid.
 
     With no path, the table is routing.yml as the commit this process loaded has it:
-    once self-deploy moves the checkout on, the last copy read before the move.
-    A process that imported this module across a deploy defers routing until heal
-    restarts it, since its validator may come from either commit.
+    once self-deploy moves the checkout on, or while this process cannot synchronize
+    with self-deploy, the last copy read with the loaded commit's HEAD.
+    Raises RoutingDeferred when this process has no such copy.
     """
     global _snapshot
     if path is not None:
         return _parsed_routing(_read(path), str(path))
     path = ROOT / ROUTING_PATH
     if not _PAIRED:
-        raise RoutingError(f"{path}: the checkout moved while this process loaded; waiting for restart")
-    source = f"{path} as of {(LOADED_SHA or 'unknown')[:12]}"
-    with checkout_lock(ROOT):
-        if checkout_sha(ROOT) == LOADED_SHA:
-            _snapshot, source = _read(path), str(path)
+        raise deferred_error()
+    source = f"{path} as of {(STARTED_SHA or 'unknown')[:12]}"
+    try:
+        sha, text = synchronized(lambda: _read(path), ROOT)
+    except Unsynchronized:
+        pass
+    else:
+        if sha == STARTED_SHA:
+            _snapshot, source = text, str(path)
     return _parsed_routing(_snapshot, source)
+
+
+def routing_paired() -> bool:
+    """This process read routing.yml with the commit it loaded, so it may route."""
+    return _PAIRED
+
+
+def deferred_error() -> RoutingDeferred:
+    return RoutingDeferred(
+        f"{ROOT / ROUTING_PATH}: this process could not pair routing with the commit it loaded; "
+        "waiting for restart"
+    )
+
+
+def routing_deferred(error: BaseException | None) -> bool:
+    """`error` or an exception it was raised from is a RoutingDeferred."""
+    while error is not None:
+        if isinstance(error, RoutingDeferred):
+            return True
+        error = error.__cause__
+    return False
 
 
 def _read(path: Path) -> str | None:
@@ -357,10 +385,11 @@ def _read(path: Path) -> str | None:
 
 
 def _load() -> tuple[bool, str | None]:
-    with checkout_lock(ROOT):
-        if checkout_sha(ROOT) != LOADED_SHA:
-            return False, None
-        return True, _read(ROOT / ROUTING_PATH)
+    try:
+        sha, text = synchronized(lambda: _read(ROOT / ROUTING_PATH), ROOT)
+    except Unsynchronized:
+        return False, None
+    return sha == STARTED_SHA, text if sha == STARTED_SHA else None
 
 
 _PAIRED, _snapshot = _load()

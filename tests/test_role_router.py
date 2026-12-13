@@ -2273,7 +2273,7 @@ def loaded_at_shipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
     newer = _commit_routing(tmp_path, NEWER_ROUTING)
     _git(tmp_path, "reset", "-q", "--hard", shipped)
     monkeypatch.setattr(role_router, "ROOT", tmp_path)
-    monkeypatch.setattr(role_router, "LOADED_SHA", shipped)
+    monkeypatch.setattr(role_router, "STARTED_SHA", shipped)
     monkeypatch.setattr(role_router, "_PAIRED", True, raising=False)
     monkeypatch.setattr(role_router, "_snapshot", SHIPPED_ROUTING, raising=False)
     return shipped, newer
@@ -2343,7 +2343,7 @@ def test_central_routing_after_restart_validates_the_new_table(
 ) -> None:
     _, newer = loaded_at_shipped
     _git(tmp_path, "merge", "-q", "--ff-only", newer)
-    monkeypatch.setattr(role_router, "LOADED_SHA", newer)
+    monkeypatch.setattr(role_router, "STARTED_SHA", newer)
     with pytest.raises(RoutingError, match="plan:bogus"):
         central_routing()
 
@@ -2402,3 +2402,55 @@ def test_a_process_that_imports_across_a_deploy_defers_routing_and_reports_stale
     assert run.returncode == 0, run.stderr
     assert checkout_sha(tmp_path) == newer
     assert run.stdout.split() == ["deferred", shipped[:12], "True"]
+
+
+def _lock(root: Path) -> Path:
+    lock = root / ".git" / "orch-checkout.lock"
+    lock.touch()
+    return lock
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
+def test_self_deploy_refuses_to_move_the_checkout_without_its_lock(
+    loaded_at_shipped: tuple[str, str], tmp_path: Path,
+) -> None:
+    shipped, newer = loaded_at_shipped
+    lock = _lock(tmp_path)
+    lock.chmod(0)
+    try:
+        git = self_deploy.Git(tmp_path, {**os.environ, "GIT_CONFIG_NOSYSTEM": "1"})
+        outcome, _ = self_deploy._apply(
+            git, tmp_path / "state", [], [], {}, shipped, newer, environ={}, webhook=Webhook(),
+            now=0.0, install=lambda *a: 0, clock=lambda: 0.0, started=0.0, homes=[],
+        )
+    finally:
+        lock.chmod(0o644)
+    assert outcome.kind == self_deploy.REFUSED, outcome
+    assert checkout_sha(tmp_path) == shipped
+    assert (tmp_path / "config" / "routing.yml").read_text(encoding="utf-8") == SHIPPED_ROUTING
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
+def test_central_routing_keeps_the_loaded_table_when_it_cannot_synchronize(
+    loaded_at_shipped: tuple[str, str], tmp_path: Path,
+) -> None:
+    shipped, _ = loaded_at_shipped
+    lock = _lock(tmp_path)
+    lock.chmod(0)
+    try:
+        (tmp_path / "config" / "routing.yml").write_text(NEWER_ROUTING, encoding="utf-8")
+        assert checkout_sha(tmp_path) == shipped
+        assert set(central_routing().roles) == {"build"}
+    finally:
+        lock.chmod(0o644)
+
+
+def test_central_routing_synchronizes_through_a_read_only_lock(
+    loaded_at_shipped: tuple[str, str], tmp_path: Path,
+) -> None:
+    lock = _lock(tmp_path)
+    lock.chmod(0o444)
+    (tmp_path / "config" / "routing.yml").write_text(
+        SHIPPED_ROUTING + "  review: [{harness: claude}]\n", encoding="utf-8"
+    )
+    assert set(central_routing().roles) == {"build", "review"}

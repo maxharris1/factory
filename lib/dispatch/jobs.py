@@ -127,7 +127,7 @@ from lib.queue import (
     restored_claim,
     retire_requeued,
 )
-from lib.role_router import GuardFacts, HeadroomReading, RoutingConfigError
+from lib.role_router import GuardFacts, HeadroomReading, RoutingConfigError, routing_deferred
 from lib.schema import HARNESSES
 
 
@@ -2115,9 +2115,13 @@ class JobsMixin:
 
     def _reject_route(self, ticket: TrackedTicket, error: RouteError) -> None:
         """A restored same-family pair (#206): the ticket goes stuck and no
-        job queued under that pair can be claimed."""
+        job queued under that pair can be claimed. Routing deferred until this
+        process restarts is not the ticket's fault and leaves it as it is."""
         if isinstance(error, RoutingUnavailable):
             self._defer_routing_unavailable(error)
+            return
+        if routing_deferred(error):
+            self.record_poll_exception(ticket.repo, ticket.ticket_id, error)
             return
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self._connect() as connection:

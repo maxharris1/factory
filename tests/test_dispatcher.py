@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 import pytest
 
+from lib import role_router
 from lib.dispatcher import (
     CIResult,
     Comment,
@@ -19,6 +20,7 @@ from lib.dispatcher import (
     PollCycleFailed,
     PollLoop,
     RetryableShipError,
+    RouteError,
     TicketRef,
     TrackedTicket,
     ship_mode,
@@ -511,6 +513,40 @@ def test_t1_reads_kind_go_and_queues_the_builder(
     assert job.request.source_comment_id == "go-1"
     # The production default: 60 minutes of no heartbeat (Factory, Nov 11).
     assert job.request.timeout_seconds == 60 * 60
+
+
+def test_a_process_that_cannot_pair_routing_leaves_a_go_for_its_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dispatcher, queue = setup(tmp_path)
+    go = ticket(comment("go-1", GO.format(state="building"), author="grok-login"))
+    monkeypatch.setattr(role_router, "_PAIRED", False)
+
+    dispatcher.process(go)
+
+    assert not dispatcher.is_stuck(go)
+    assert queue.claim("grok") is None
+    assert queue.claim("claude") is None
+    restarted, queue = setup(tmp_path)
+    monkeypatch.setattr(role_router, "_PAIRED", True)
+    restarted.process(go)
+    job = queue.claim("claude")
+    assert job is not None and job.request.action == "build"
+
+
+def test_a_route_deferred_for_restart_never_marks_the_ticket_stuck(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path)
+    go = ticket(comment("go-1", GO.format(state="building"), author="grok-login"))
+    try:
+        try:
+            raise role_router.deferred_error()
+        except role_router.RoutingError as cause:
+            raise RouteError("owner/repo#1 routing: deferred", "go-1") from cause
+    except RouteError as error:
+        dispatcher._reject_route(go, error)
+
+    assert not dispatcher.is_stuck(go)
+    assert queue.claim("grok") is None
 
 
 def test_t1_job_detail_contains_tracker_pr_and_review_context(

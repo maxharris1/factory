@@ -29,6 +29,7 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.handoff import HandoffError, parse_comment
+from lib.role_router import deferred_error, routing_paired
 from lib.wait import is_locked
 
 _RECOVERS_EDITED = {
@@ -39,6 +40,9 @@ _RECOVERS_EDITED = {
 
 class CommentsMixin:
     def process(self, ticket: TrackedTicket) -> None:
+        if not routing_paired():
+            self.record_poll_exception(ticket.repo, ticket.ticket_id, deferred_error())
+            return
         try:
             self._process(ticket)
         finally:
