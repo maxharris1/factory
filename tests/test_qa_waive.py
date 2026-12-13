@@ -11,7 +11,8 @@ from lib.dispatch.qa import Covered, Missing, Proceed, Running, decide_gate
 from lib.dispatch.schema import StateSchema
 from lib.dispatcher import Comment
 from lib.queue import SQLiteJobQueue
-from tests.qa_support import HEAD_A, HEAD_B, REPO, TICKET, Harness, qa_config, ready, scenarios
+from tests.qa_support import HEAD_A, HEAD_B, REPO, TICKET, Harness, qa_config, ready, scenarios, verdict
+from tests.test_qa_gate_table import _lane_reports, _reviewing
 
 SHA_LOWER = "0123456789abcdef0123456789abcdef01234567"
 SHA_UPPER = SHA_LOWER.upper()
@@ -279,3 +280,112 @@ def test_new_head_ignores_an_older_waiver(tmp_path: Path) -> None:
     run.now[0] += 10**6
     held = run.dispatcher.qa.held(ticket, HEAD_B, False)
     assert held is not None and held["reason"] == "timeout"
+
+
+@pytest.fixture
+def parked(tmp_path: Path) -> Harness:
+    run = _harness(tmp_path)
+    _reviewing(run)
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    for report in ("q1", "q2"):
+        _lane_reports(run, report, HEAD_A, "BLOCKED")
+        run.poll(2)
+    assert run.rows("SELECT workflow_state, review_round, paused_action FROM ticket_state") == [
+        ("waiting-max", 0, "qa")
+    ]
+    assert run.actions.handoffs == []
+    assert len(run.qa_jobs()) == 2
+    return run
+
+
+def _waive(run: Harness, head: str = HEAD_A, reason: str | None = None) -> str:
+    body = f"/qa waive {head}" + (f"\n{reason}" if reason else "")
+    comment = run.post("w1", body)
+    command = parse_slash_qa_waive(body)
+    assert command is not None
+    return run.dispatcher.qa.waive(run.thread.snapshot(), comment, command)
+
+
+def test_waive_records_the_full_head_and_resumes_review(parked: Harness) -> None:
+    with parked.queue.connect() as connection:
+        connection.execute("UPDATE ticket_state SET paused_head = ?", (HEAD_A[:7],))
+    assert _waive(parked, reason="verified on staging") == "qa-waived"
+    assert parked.rows(
+        "SELECT repo, ticket_id, head, comment_id, author, waived_at, reason FROM qa_waivers"
+    ) == [(REPO, TICKET, HEAD_A, "w1", "maxharris1", parked.now[0], "verified on staging")]
+    columns = ", ".join(constants.PAUSE_CLEARS)
+    assert parked.rows(f"SELECT workflow_state, {columns} FROM ticket_state") == [
+        ("review", *constants.PAUSE_CLEARS.values())
+    ]
+    assert parked.rows(
+        "SELECT from_state, to_state, source FROM ticket_transitions ORDER BY rowid DESC LIMIT 1"
+    ) == [("waiting-max", "review", "qa-waived")]
+    assert parked.actions.states[-1] == "review"
+    assert len(parked.qa_jobs()) == 2
+
+
+def _waiver_snapshot(run: Harness) -> dict[str, list[tuple]]:
+    return {
+        table: run.rows(f"SELECT * FROM {table} ORDER BY rowid")
+        for table in ("ticket_state", "qa_waivers", "ticket_transitions", "jobs", "qa_runs")
+    }
+
+
+def test_waive_rolls_back_if_the_transition_fails(parked: Harness) -> None:
+    with parked.queue.connect() as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER reject_transition BEFORE INSERT ON ticket_transitions
+            BEGIN SELECT RAISE(ABORT, 'transition failed'); END
+            """
+        )
+    before = _waiver_snapshot(parked)
+    labels = parked.actions.states.copy()
+    with pytest.raises(sqlite3.IntegrityError, match="transition failed"):
+        _waive(parked)
+    assert _waiver_snapshot(parked) == before
+    assert parked.actions.states == labels
+
+
+@pytest.mark.parametrize(
+    ("rejection", "setup", "command_head", "current_head"),
+    [
+        ("not-paused", "DELETE FROM ticket_state", HEAD_A, HEAD_A),
+        ("not-paused", "UPDATE ticket_state SET workflow_state = 'review'", HEAD_A, HEAD_A),
+        (
+            "evidence-check",
+            "UPDATE ticket_state SET paused_evidence_state = 'review', paused_action = 'review'",
+            HEAD_A, HEAD_A,
+        ),
+        ("not-qa-pause", "UPDATE ticket_state SET paused_action = 'review'", HEAD_A, HEAD_A),
+        ("other-head", None, HEAD_B, HEAD_B),
+        ("other-head", None, HEAD_A, HEAD_B),
+        ("other-head", "UPDATE ticket_state SET paused_head = NULL", HEAD_A, HEAD_A),
+        ("other-head", None, HEAD_A, None),
+        ("qa-running", "UPDATE qa_runs SET state = 'queued', result = NULL WHERE comment_id = 'q2'", HEAD_A, HEAD_A),
+        ("drift", "UPDATE qa_runs SET result = 'FAIL', cause = 'drift' WHERE comment_id = 'q2'", HEAD_A, HEAD_A),
+        ("not-parked", "DELETE FROM qa_runs WHERE comment_id = 'q1'", HEAD_A, HEAD_A),
+        ("not-parked", "UPDATE qa_runs SET result = 'FAIL', cause = 'product' WHERE comment_id = 'q2'", HEAD_A, HEAD_A),
+    ],
+)
+def test_waive_rejects_without_writes(
+    parked: Harness, rejection: str, setup: str | None, command_head: str, current_head: str | None
+) -> None:
+    if setup:
+        with parked.queue.connect() as connection:
+            connection.execute(setup)
+    parked.thread.head = current_head
+
+    before = _waiver_snapshot(parked)
+    labels = parked.actions.states.copy()
+    assert _waive(parked, command_head) == f"rejected-qa-waive-{rejection}"
+    assert _waiver_snapshot(parked) == before
+    assert parked.actions.states == labels
+
+
+def test_waive_releases_the_parked_approve_on_the_next_poll(parked: Harness) -> None:
+    assert _waive(parked) == "qa-waived"
+    assert parked.actions.handoffs == []
+    parked.poll()
+    assert parked.actions.handoffs == [HEAD_A]
+    assert len(parked.qa_jobs()) == 2
