@@ -282,9 +282,8 @@ def test_export_orders_one_record_per_shipment_and_prioritizes_positive_sources(
         ("11", "positive", "revert"),
         ("12", "positive", "main-fix"),
         ("13", "positive", "regression-fix"),
-        ("14", "positive", "overruled-hold"),
+        ("14", "negative", "overruled-false-positive"),
         ("15", "negative", "clean-shipped"),
-        ("17", "positive", "overruled-hold"),
     ]
     assert rows[2]["head"] is None
     assert rows[4]["summary"] == ""
@@ -296,9 +295,9 @@ def test_export_orders_one_record_per_shipment_and_prioritizes_positive_sources(
 @pytest.mark.parametrize(
     ("until", "expected"),
     [
-        ("2026-01-06T23:59:59Z", ["11", "12", "13", "14"]),
-        ("2026-01-07T23:59:59Z", ["10", "11", "12", "13", "14", "17"]),
-        ("2026-01-08T00:00:01Z", ["10", "11", "12", "13", "14", "15", "16", "17"]),
+        ("2026-01-06T23:59:59Z", ["11", "12", "13"]),
+        ("2026-01-07T23:59:59Z", ["10", "11", "12", "13"]),
+        ("2026-01-08T00:00:01Z", ["10", "11", "12", "13", "14", "15", "16"]),
     ],
 )
 def test_export_until_bounds_shipments_and_closes_clean_windows(snapshot, tmp_path, until, expected):
