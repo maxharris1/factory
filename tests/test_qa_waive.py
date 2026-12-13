@@ -51,7 +51,7 @@ def test_parser_accepts_valid_qa_waive_commands(body: str, expected: SlashQaWaiv
         f"/qa waive {SHA_LOWER[:39]}",
         f"/qa waive {SHA_LOWER}0",
         f"/qa waive {'g' * 40}",
-        f"/qa waive {'\ufb00' * 20}",
+        "/qa waive " + "\ufb00" * 20,
         f"/qa waive {SHA_LOWER} extra",
         f"please /qa waive {SHA_LOWER}",
         "/qa right",
