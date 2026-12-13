@@ -8,7 +8,12 @@ import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
-from lib.dispatch.constants import CI_NEVER_STARTED, FINISHED_STATES, HANDED_OFF_EXTERNALLY
+from lib.dispatch.constants import (
+    CI_NEVER_STARTED,
+    FINISHED_STATES,
+    HANDED_OFF_EXTERNALLY,
+    PAUSE_CLEARS,
+)
 from lib.dispatch.decisions import (
     Decision,
     answer_blocks,
@@ -56,17 +61,6 @@ _LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
 _CLASSIFIED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
 _DEFAULT = re.compile(r"^(\s*)Default:\s*(\S.*?)\s*$")
 _STOP_DEFAULTS = {"repeat": "Another round", "unsat": "Change the criterion"}
-
-_PAUSE_CLEARS = {
-    "paused_action": None,
-    "paused_recipient": None,
-    "paused_head": None,
-    "paused_generation": None,
-    "paused_question_id": None,
-    "paused_question_text": None,
-    "paused_plan_text": None,
-    "paused_evidence_state": None,
-}
 
 
 @dataclass(frozen=True)
@@ -547,7 +541,7 @@ class QuestionsMixin:
                 state,
                 source="t5-ci-handoff-answers",
                 at=self.queue.now(),
-                also=_PAUSE_CLEARS,
+                also=PAUSE_CLEARS,
                 guard="workflow_state = 'waiting-max' AND paused_question_id = ? AND paused_ci_state = ?",
                 guard_args=(question_id, state),
             ):
@@ -668,7 +662,7 @@ class QuestionsMixin:
             resumed_state,
             source="t5-answers",
             at=self.queue.now(),
-            also=_PAUSE_CLEARS,
+            also=PAUSE_CLEARS,
         )
         return resumed_state
 

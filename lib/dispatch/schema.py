@@ -801,6 +801,20 @@ class StateSchema:
             ensure_qa_lanes(connection)
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS qa_waivers (
+                    repo TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    head TEXT NOT NULL,
+                    comment_id TEXT NOT NULL,
+                    author TEXT NOT NULL,
+                    waived_at REAL NOT NULL,
+                    reason TEXT,
+                    PRIMARY KEY (repo, ticket_id, head)
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS eval_log_cursor (
                     source TEXT PRIMARY KEY,
                     last INTEGER NOT NULL

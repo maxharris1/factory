@@ -1142,7 +1142,7 @@ def test_ticket_wait_details_a_long_stuck_reason_as_the_snapshot_does(tmp_path: 
 
 
 def test_ticket_wait_reads_one_snapshot_across_a_concurrent_commit(tmp_path: Path) -> None:
-    from lib.dispatch.questions import _PAUSE_CLEARS
+    from lib.dispatch.constants import PAUSE_CLEARS
     from lib.dispatch.transitions import write_workflow_state
 
     db = tmp_path / "orch.db"
@@ -1166,7 +1166,7 @@ def test_ticket_wait_reads_one_snapshot_across_a_concurrent_commit(tmp_path: Pat
             if len(seen) == 2:
                 write_workflow_state(
                     writer, "owner/repo", "3", "building",
-                    source="t5-answers", at=NOW, also=_PAUSE_CLEARS,
+                    source="t5-answers", at=NOW, also=PAUSE_CLEARS,
                 )
                 writer.commit()
 
@@ -1187,7 +1187,7 @@ def test_ticket_wait_ends_its_read_so_the_next_call_sees_a_later_commit(
 ) -> None:
     import sqlite3
 
-    from lib.dispatch.questions import _PAUSE_CLEARS
+    from lib.dispatch.constants import PAUSE_CLEARS
     from lib.dispatch.transitions import write_workflow_state
 
     db = tmp_path / "orch.db"
@@ -1206,7 +1206,7 @@ def test_ticket_wait_ends_its_read_so_the_next_call_sees_a_later_commit(
         with queue.connect() as writer:
             write_workflow_state(
                 writer, "owner/repo", "1", "building",
-                source="t5-answers", at=NOW, also=_PAUSE_CLEARS,
+                source="t5-answers", at=NOW, also=PAUSE_CLEARS,
             )
             writer.commit()
         second = ticket_wait(reader, "owner/repo", "1")

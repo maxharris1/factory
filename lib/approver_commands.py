@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
+
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 @dataclass(frozen=True)
@@ -15,6 +18,12 @@ class SlashGo:
 class SlashQa:
     ruling: Literal["right", "wrong"]
     runner: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class SlashQaWaive:
+    head: str
     reason: str | None
 
 
@@ -39,4 +48,20 @@ def parse_slash_qa(body: str) -> SlashQa | None:
         ruling=ruling,
         runner=words[2] if len(words) == 3 else None,
         reason=lines[1] if len(lines) == 2 else None,
+    )
+
+
+def parse_slash_qa_waive(body: str) -> SlashQaWaive | None:
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if not lines:
+        return None
+    words = lines[0].split()
+    if len(words) != 3 or words[0].casefold() != "/qa" or words[1].casefold() != "waive":
+        return None
+    head = words[2].lower()
+    if _FULL_SHA.fullmatch(head) is None:
+        return None
+    return SlashQaWaive(
+        head=head,
+        reason="\n".join(lines[1:]) if len(lines) > 1 else None,
     )
