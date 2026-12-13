@@ -267,7 +267,7 @@ class PlacedRun:
             f"{' (reused)' if reused else ''}"
         )
 
-    def requeue(self, reason: str) -> bool:
+    def requeue(self, reason: str, *, backoff_seconds: float | None = None) -> bool:
         """Put a job whose start failed back in the queue; free its slot (#94).
 
         Nothing ran and no worker was recorded, so no round or attempt is
@@ -282,6 +282,7 @@ class PlacedRun:
                 runner=self.runner,
                 reason=reason,
                 proof=self.proof,
+                backoff_seconds=backoff_seconds,
             )
         )
         self.requeued = bool(requeued)
