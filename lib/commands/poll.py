@@ -369,6 +369,13 @@ def _runtime(
     feeder = None
     if not create and any(project.intake is not None for project in config.projects):
         feeder = _feeder(config, queue, machines, source)
+    classify = False if create else change_classifier.enabled(config.change_classifier, os.environ)
+    policy_roots: dict[str, Path] = {}
+    if classify:
+        from lib import self_deploy
+
+        if own := self_deploy.own_repo(ROOT):
+            policy_roots[own] = ROOT
     dispatcher = Dispatcher(
         path,
         queue,
@@ -401,6 +408,8 @@ def _runtime(
         followup_open_tickets=source.open_linear_tickets,
         wait_briefs=False if create else wait_brief.enabled(config.wait_brief, os.environ),
         security_scans=False if create else security_scan.enabled(config.security_scan, os.environ),
+        change_classifications=classify,
+        policy_roots=policy_roots,
     )
     source.error_sink = dispatcher.record_poll_error
     source.warning_sink = lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True)

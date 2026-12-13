@@ -30,6 +30,7 @@ PHASES = (
     "followup-sweep",
     "wait-briefs",
     "security-scans",
+    "change-classifications",
     "after-poll",
 )
 AFTER_POLL_STEPS = (

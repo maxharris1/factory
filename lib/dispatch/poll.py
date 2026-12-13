@@ -10,7 +10,15 @@ from contextlib import contextmanager, nullcontext
 from itertools import islice
 from typing import TYPE_CHECKING
 
-from lib import project_rules, queue as queue_module, security_scan, verify_upkeep, wait_brief
+from lib import (
+    change_classifier,
+    policy_tree,
+    project_rules,
+    queue as queue_module,
+    security_scan,
+    verify_upkeep,
+    wait_brief,
+)
 from lib.dispatch import bookkeeping, ci_board
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write
 from lib.dispatch.constants import (
@@ -182,6 +190,8 @@ class PollMixin:
             self._queue_wait_briefs(cycle_tickets)
         with self._phase("security-scans"):
             self._queue_security_scans(cycle_tickets)
+        with self._phase("change-classifications"):
+            self._queue_change_classifications(cycle_tickets)
         self.eval_log.export()
         self._prune_poll_errors()
         if not self._send_attention(None):
@@ -558,6 +568,53 @@ class PollMixin:
                     security_scan.enqueue(connection, repo, ticket_id, head, title, files, "", now)
 
         self._queue_write("security_scans", "security-scans", work)
+
+    def _queue_change_classifications(self, tickets: Mapping[tuple[str, str], TrackedTicket]) -> None:
+        if not self.change_classifications:
+            return
+        eligible = [
+            (ticket, ticket.current_head, tuple(ticket.changed_files))
+            for ticket in tickets.values()
+            if not ticket.merged and not ticket.closed and not ticket.draft and ticket.current_head and ticket.changed_files
+        ]
+        if not eligible:
+            return
+        items: list[tuple[change_classifier.ClassifierInput, tuple[str, ...]]] = []
+        for ticket, head, files in eligible:
+            goal, criteria = wait_brief.goal_and_criteria(ticket, extra=(ticket.pr_body,))
+            ctx = policy_tree.PolicyContext()
+            if (root := self.policy_roots.get(ticket.repo.lower())) is not None:
+                try:
+                    ctx = policy_tree.load_policy_context(root, files)
+                except Exception as exc:
+                    if self.log is not None:
+                        self.log(f"change-classifications: {_queue_error(exc)}")
+            items.append(
+                (
+                    change_classifier.ClassifierInput(
+                        repo=ticket.repo,
+                        ticket_id=ticket.ticket_id,
+                        head=head,
+                        goal=goal,
+                        criteria=criteria,
+                        policy_text=ctx.text,
+                        changed_files=files,
+                        diff_summary="",
+                    ),
+                    ctx.sources,
+                )
+            )
+        now = self.queue.now()
+
+        def work(connection: sqlite3.Connection) -> None:
+            for inp, sources in items:
+                if connection.execute(
+                    "SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND workflow_state = 'merged'",
+                    (inp.repo.lower(), inp.ticket_id),
+                ).fetchone() is None:
+                    change_classifier.enqueue(connection, inp, sources, now)
+
+        self._queue_write("change_classifications", "change-classifications", work)
 
     def _queue_write(self, site: str, label: str, work: Callable[[sqlite3.Connection], object]) -> None:
         connection: sqlite3.Connection | None = None

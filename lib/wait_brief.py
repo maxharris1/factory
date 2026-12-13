@@ -150,6 +150,7 @@ class _TicketLike(Protocol):
     brief_comment: _CommentLike | None
     brief: str | None
     pr_title: str | None
+    pr_body: str | None
 
 
 @dataclass(frozen=True)
@@ -377,12 +378,15 @@ def _goal_bullet(text: str) -> str:
     return ""
 
 
-def brief_input(ticket: _TicketLike, wait: Wait) -> BriefInput:
+def goal_and_criteria(
+    ticket: _TicketLike, *, extra: Iterable[str | None] = ()
+) -> tuple[str, tuple[str, ...]]:
     from lib.evidence import criteria
 
     brief_body = _brief_body(ticket)
     quoted = criteria.quoted_ticket(brief_body) if brief_body else None
     has_quoted = bool(brief_body and quoted != brief_body)
+    extras = tuple(body for body in extra if body)
 
     raw_goal = _goal_section(ticket.issue_body)
     if not raw_goal and brief_body:
@@ -392,9 +396,12 @@ def brief_input(ticket: _TicketLike, wait: Wait) -> BriefInput:
             raw_goal = _goal_bullet(brief_body)
         if not raw_goal:
             raw_goal = _goal_section(brief_body)
+    for body in extras:
+        if raw_goal:
+            break
+        raw_goal = _goal_section(body)
     if not raw_goal:
         raw_goal = (ticket.pr_title or "").strip()
-    goal = _cap(_redact(raw_goal), INPUT_GOAL_CAP)
 
     found = criteria.issue_criteria(ticket.issue_body)
     if found is None and brief_body:
@@ -402,7 +409,17 @@ def brief_input(ticket: _TicketLike, wait: Wait) -> BriefInput:
             found = criteria.issue_criteria(quoted)
         if found is None:
             found = criteria.issue_criteria(brief_body)
-    items = tuple(_cap(_redact(item.text), INPUT_CRITERION_CAP) for item in (found or ())[:INPUT_MAX_CRITERIA])
+    for body in extras:
+        if found is not None:
+            break
+        found = criteria.issue_criteria(body)
+    return raw_goal, tuple(item.text for item in (found or ()))
+
+
+def brief_input(ticket: _TicketLike, wait: Wait) -> BriefInput:
+    raw_goal, raw_criteria = goal_and_criteria(ticket)
+    goal = _cap(_redact(raw_goal), INPUT_GOAL_CAP)
+    items = tuple(_cap(_redact(item), INPUT_CRITERION_CAP) for item in raw_criteria[:INPUT_MAX_CRITERIA])
 
     comment: TriggerComment | None = None
     if wait.comment_id is not None:
