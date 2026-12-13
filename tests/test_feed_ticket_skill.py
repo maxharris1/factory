@@ -156,8 +156,18 @@ def test_feed_ticket_skill_documents_first_principles_workflow() -> None:
         "QA self-containment rule",
         "20,000",
         "Pre-slice",
+        "Preserve the whole outcome",
+        "Maximize independent work",
+        "dependency graph",
+        "Check cycles",
+        "QA owner",
+        "Assign proof before filing",
+        "inaccessible",
+        "trusted account",
+        "No minimum length",
     ):
         assert token in text, f"missing workflow token: {token}"
+    assert "2,500" not in text
 
 
 def _ticket_with_criteria(criteria: list[str], extra_headers: str = "") -> str:
