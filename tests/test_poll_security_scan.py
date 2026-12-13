@@ -1,0 +1,297 @@
+import contextlib
+import dataclasses
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from lib import security_scan
+from lib.dispatch.cycle_clock import CycleClock
+from lib.queue import SQLiteJobQueue
+from tests.test_dashboard import add_ticket
+from tests.test_security_scan_drain import SECURITY_SCAN_YML, _orch_yml
+from tests.test_wait_brief import _Spawn
+
+KEY = "k-123"
+
+
+def _schema_db(path: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(path)
+    security_scan.ensure_table(connection)
+    connection.commit()
+    return connection
+
+
+def _insert(connection: sqlite3.Connection, head: str, status: str) -> None:
+    connection.execute(
+        "INSERT INTO security_scans "
+        "(repo, ticket_id, head, status, input_json, surfaces_json, attempts, created_at, updated_at) "
+        "VALUES ('owner/repo', '42', ?, ?, '{}', '[]', 0, 1.0, 1.0)",
+        (head, status),
+    )
+    connection.commit()
+
+
+def test_has_pending_is_false_for_a_missing_db_and_does_not_create_it(tmp_path):
+    db = tmp_path / "orch.db"
+    assert security_scan.has_pending(db) is False
+    assert not db.exists()
+
+
+def test_has_pending_is_false_without_the_table(tmp_path):
+    db = tmp_path / "orch.db"
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        connection.execute("CREATE TABLE other (x)")
+    assert security_scan.has_pending(db) is False
+
+
+def test_has_pending_is_true_only_with_a_pending_row(tmp_path):
+    db = tmp_path / "orch.db"
+    with contextlib.closing(_schema_db(db)) as connection:
+        assert security_scan.has_pending(db) is False
+        for index, status in enumerate(("clean", "findings", "skipped", "rejected", "failed")):
+            _insert(connection, f"h{index}", status)
+        assert security_scan.has_pending(db) is False
+        _insert(connection, "h-pending", "pending")
+    assert security_scan.has_pending(db) is True
+
+
+def _dispatcher(tmp_path: Path, now: list[float], *, security_scans: bool, log=None):
+    from lib.dispatcher import Dispatcher
+    from tests.test_dispatcher import TRUSTED_LOGINS, FakeGrokDelivery, FakeReviewActions
+
+    path = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(path, clock=lambda: now[0])
+    dispatcher = Dispatcher(
+        path,
+        queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=FakeReviewActions(),
+        grok_delivery=FakeGrokDelivery(),
+        log=log,
+        security_scans=security_scans,
+    )
+    return dispatcher, queue
+
+
+def _tracked(queue: SQLiteJobQueue, *ticket_ids: str) -> None:
+    with queue.connect() as connection:
+        for ticket_id in ticket_ids:
+            add_ticket(connection, "owner/repo", ticket_id)
+        connection.commit()
+
+
+def _pr(ticket_id: str, head: str | None = "abc", files: tuple[str, ...] | None = ("lib/auth.py",), **fields):
+    from tests.test_dispatcher import ticket
+
+    return dataclasses.replace(
+        ticket(head=head, ticket_id=ticket_id), changed_files=files, pr_title=f"PR {ticket_id}", **fields
+    )
+
+
+def _scans(queue: SQLiteJobQueue) -> list[tuple]:
+    with queue.connect() as connection:
+        return [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT ticket_id, head, status, surfaces_json, input_json FROM security_scans ORDER BY ticket_id, head"
+            )
+        ]
+
+
+def test_poll_writes_no_scans_when_off(tmp_path):
+    from tests.test_dispatcher import FakeSource
+
+    dispatcher, queue = _dispatcher(tmp_path, [1000.0], security_scans=False)
+    _tracked(queue, "42")
+    dispatcher.poll_once(FakeSource(_pr("42")))
+    assert _scans(queue) == []
+
+
+def test_poll_enqueues_open_non_draft_prs_once_per_head(tmp_path):
+    from tests.test_dispatcher import FakeSource
+
+    now = [1000.0]
+    dispatcher, queue = _dispatcher(tmp_path, now, security_scans=True)
+    _tracked(queue, "42", "43", "44", "45", "46", "47", "48")
+    eligible = _pr("42", draft=False)
+    others = (
+        _pr("43", draft=True),
+        _pr("44", merged=True),
+        _pr("45", closed=True),
+        _pr("46", head=None),
+        _pr("47", files=None),
+        _pr("48", files=()),
+    )
+    source = FakeSource(eligible, *others)
+
+    dispatcher.poll_once(source)
+    first = _scans(queue)
+    assert [row[:3] for row in first] == [("42", "abc", "pending")]
+    assert json.loads(first[0][3]) == ["auth"]
+    stored = json.loads(first[0][4])
+    assert (stored["pr_title"], stored["changed_files"], stored["diff_text"]) == ("PR 42", ["lib/auth.py"], "")
+
+    now[0] = 1060.0
+    dispatcher.poll_once(source)
+    assert _scans(queue) == first
+
+    now[0] = 1120.0
+    dispatcher.poll_once(FakeSource(dataclasses.replace(eligible, current_head="def"), *others))
+    assert [row[:3] for row in _scans(queue)] == [("42", "abc", "pending"), ("42", "def", "pending")]
+
+
+def test_enqueue_failure_is_logged_redacted_not_a_poll_error(tmp_path, monkeypatch):
+    from tests.test_dispatcher import FakeSource
+
+    lines: list[str] = []
+    dispatcher, queue = _dispatcher(tmp_path, [1000.0], security_scans=True, log=lines.append)
+    _tracked(queue, "42")
+    token = "ghp_" + "A1b2" * 9
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError(f"failed with {token}\nsecond line")
+
+    monkeypatch.setattr(security_scan, "enqueue", boom)
+    dispatcher.poll_once(FakeSource(_pr("42")))
+
+    with queue.connect() as connection:
+        assert connection.execute("SELECT * FROM poll_errors").fetchall() == []
+    scan_lines = [line for line in lines if line.startswith("security-scans:")]
+    assert len(scan_lines) == 1
+    assert "RuntimeError" in scan_lines[0]
+    assert token not in scan_lines[0]
+    assert "\n" not in scan_lines[0]
+    assert _scans(queue) == []
+
+
+def test_locked_db_is_a_lock_miss_not_a_poll_error(tmp_path, monkeypatch):
+    import lib.queue as queue_mod
+    from lib.dispatch import bookkeeping
+    from tests.test_dispatcher import FakeSource
+
+    monkeypatch.setattr(queue_mod, "BUSY_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(bookkeeping, "BOOKKEEPING_BUSY_SECONDS", 0.01)
+    lines: list[str] = []
+    dispatcher, queue = _dispatcher(tmp_path, [1000.0], security_scans=True, log=lines.append)
+    _tracked(queue, "42")
+    lock = sqlite3.connect(queue.path, isolation_level=None)
+    original = dispatcher._queue_wait_briefs
+
+    def lock_before_scans(tickets):
+        original(tickets)
+        lock.execute("BEGIN IMMEDIATE")
+
+    dispatcher._queue_wait_briefs = lock_before_scans
+    try:
+        dispatcher.poll_once(FakeSource(_pr("42")))
+    finally:
+        if lock.in_transaction:
+            lock.execute("ROLLBACK")
+        lock.close()
+
+    with queue.connect() as connection:
+        assert connection.execute("SELECT * FROM poll_errors").fetchall() == []
+    assert len([line for line in lines if line.startswith("security-scans:")]) == 1
+    assert any(line.startswith("lock misses:") and "security_scans" in line for line in lines), lines
+    assert _scans(queue) == []
+
+
+def _kicker(db, orch, environ=None, spawn=None, lines=None):
+    from lib.commands.poll import _security_scan_kicker
+
+    return _security_scan_kicker(
+        db,
+        orch,
+        environ={"SCAN_KEY": KEY} if environ is None else environ,
+        spawn=_Spawn() if spawn is None else spawn,
+        log=(lines if lines is not None else []).append,
+    )
+
+
+@pytest.mark.parametrize(
+    ("block", "environ"),
+    [
+        pytest.param("", {"SCAN_KEY": KEY}, id="no-section"),
+        pytest.param(SECURITY_SCAN_YML.replace("mode: report", "mode: off"), {"SCAN_KEY": KEY}, id="mode-off"),
+        pytest.param(SECURITY_SCAN_YML, {}, id="env-unset"),
+        pytest.param(SECURITY_SCAN_YML, {"SCAN_KEY": "  "}, id="env-blank"),
+    ],
+)
+def test_kicker_is_not_built_with_the_feature_off(tmp_path, block, environ):
+    from lib.commands.poll import _AfterPoll
+
+    scans = _kicker(tmp_path / "orch.db", _orch_yml(tmp_path / "config", block), environ=environ)
+    assert scans is None
+
+    after = _AfterPoll(lambda: None, lambda: None, lambda: None, security_scans=scans)
+    after.cycle_clock = CycleClock(wall=lambda: 0.0, monotonic=lambda: 0.0)
+    after.cycle_clock.start()
+    with after.cycle_clock.phase("after-poll"):
+        after()
+    assert "security-scans" not in after.cycle_clock.end()
+
+
+def test_kicker_spawns_drain_with_only_child_env_and_key_when_pending(tmp_path):
+    db = tmp_path / "orch.db"
+    orch = _orch_yml(tmp_path / "config")
+    kept = {"PATH": "/fake/bin", "HOME": "/fake/home", "ORCH_POLL_LOG": "/fake/poller.log", "SCAN_KEY": KEY}
+    decoys = {"GH_TOKEN": "fake-gh", "LINEAR_API_KEY": "fake-linear", "WAIT_BRIEF_KEY": "fake-wait"}
+    spawn = _Spawn()
+    kick = _kicker(db, orch, environ={**kept, **decoys}, spawn=spawn)
+
+    kick()
+    connection = _schema_db(db)
+    kick()
+    _insert(connection, "h1", "clean")
+    kick()
+    assert spawn.calls == []
+
+    _insert(connection, "h2", "pending")
+    connection.close()
+    kick()
+    kick()
+
+    assert len(spawn.calls) == 1
+    argv, kwargs = spawn.calls[0]
+    assert argv[-6:] == ["security-scan", "drain", "--db", str(db), "--orch", str(orch)]
+    assert kwargs["env"] == kept
+
+
+def test_kicker_failure_is_one_redacted_line(tmp_path, monkeypatch):
+    token = "ghp_" + "A1b2" * 9
+
+    def boom(_db):
+        raise RuntimeError(f"boom {token}")
+
+    monkeypatch.setattr(security_scan, "has_pending", boom)
+    lines: list[str] = []
+    kick = _kicker(tmp_path / "orch.db", _orch_yml(tmp_path / "config"), lines=lines)
+
+    assert kick() is None
+    assert len(lines) == 1
+    assert lines[0].startswith("security scans: ")
+    assert token not in lines[0]
+
+
+def test_after_poll_runs_security_scans_after_wait_briefs():
+    from lib.commands.poll import _AfterPoll
+
+    ran: list[str] = []
+    after = _AfterPoll(
+        lambda: ran.append("backup"),
+        lambda: ran.append("push"),
+        lambda: ran.append("kick"),
+        briefs=lambda: ran.append("briefs"),
+        security_scans=lambda: ran.append("scans"),
+    )
+    after.cycle_clock = CycleClock(wall=lambda: 0.0, monotonic=lambda: 0.0)
+    after.cycle_clock.start()
+    with after.cycle_clock.phase("after-poll"):
+        after()
+
+    assert ran == ["backup", "push", "briefs", "scans", "kick"]
+    assert after.cycle_clock.end().endswith(
+        "after-poll 0.0s [backup 0.0s, dashboard-push 0.0s, wait-briefs 0.0s, security-scans 0.0s, self-deploy 0.0s]"
+    )

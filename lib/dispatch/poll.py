@@ -10,7 +10,7 @@ from contextlib import contextmanager, nullcontext
 from itertools import islice
 from typing import TYPE_CHECKING
 
-from lib import project_rules, queue as queue_module, verify_upkeep, wait_brief
+from lib import project_rules, queue as queue_module, security_scan, verify_upkeep, wait_brief
 from lib.dispatch import bookkeeping, ci_board
 from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write
 from lib.dispatch.constants import (
@@ -177,8 +177,11 @@ class PollMixin:
             self._read_ci_pool(reads)
         with self._phase("followup-sweep"):
             self._sweep_followups(source)
+        cycle_tickets = self._cycle_tickets(tracked)
         with self._phase("wait-briefs"):
-            self._queue_wait_briefs(self._cycle_tickets(tracked))
+            self._queue_wait_briefs(cycle_tickets)
+        with self._phase("security-scans"):
+            self._queue_security_scans(cycle_tickets)
         self.eval_log.export()
         self._prune_poll_errors()
         if not self._send_attention(None):
@@ -528,6 +531,30 @@ class PollMixin:
     def _queue_wait_briefs(self, tickets: Mapping[tuple[str, str], TrackedTicket]) -> None:
         if not self.wait_briefs or not tickets:
             return
+        now = self.queue.now()
+        self._queue_write(
+            "wait_briefs", "wait-briefs", lambda connection: wait_brief.enqueue(connection, tickets.values(), now)
+        )
+
+    def _queue_security_scans(self, tickets: Mapping[tuple[str, str], TrackedTicket]) -> None:
+        if not self.security_scans:
+            return
+        scans = [
+            (ticket.repo, ticket.ticket_id, ticket.current_head, ticket.pr_title or "", ticket.changed_files)
+            for ticket in tickets.values()
+            if not ticket.merged and not ticket.closed and not ticket.draft and ticket.current_head and ticket.changed_files
+        ]
+        if not scans:
+            return
+        now = self.queue.now()
+
+        def work(connection: sqlite3.Connection) -> None:
+            for repo, ticket_id, head, title, files in scans:
+                security_scan.enqueue(connection, repo, ticket_id, head, title, files, "", now)
+
+        self._queue_write("security_scans", "security-scans", work)
+
+    def _queue_write(self, site: str, label: str, work: Callable[[sqlite3.Connection], object]) -> None:
         connection: sqlite3.Connection | None = None
         try:
             connection = self._connect()
@@ -538,7 +565,7 @@ class PollMixin:
             )
             connection.execute(f"PRAGMA busy_timeout = {timeout_ms}")
             connection.execute("BEGIN IMMEDIATE")
-            wait_brief.enqueue(connection, tickets.values(), self.queue.now())
+            work(connection)
             connection.commit()
         except Exception as exc:
             if connection is not None:
@@ -547,9 +574,9 @@ class PollMixin:
                 except sqlite3.Error:
                     pass
             if is_locked(exc):
-                self.lock_ledger.missed("wait_briefs")
+                self.lock_ledger.missed(site)
             if self.log is not None:
-                self.log(f"wait-briefs: {_wait_brief_error(exc)}")
+                self.log(f"{label}: {_queue_error(exc)}")
         finally:
             if connection is not None:
                 connection.close()
@@ -1095,7 +1122,7 @@ def _after_poll(hook: Callable[[], None]) -> None:
         print(f"dashboard push: {type(exc).__name__}", file=sys.stderr, flush=True)
 
 
-def _wait_brief_error(exc: Exception) -> str:
+def _queue_error(exc: Exception) -> str:
     try:
         from lib.redact import redact
 

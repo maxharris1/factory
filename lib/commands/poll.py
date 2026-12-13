@@ -12,7 +12,17 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
-from lib import device_wake, disk_wake, health, linear_webhook, usage_readings, usage_refresh, wait_brief, worktrees
+from lib import (
+    device_wake,
+    disk_wake,
+    health,
+    linear_webhook,
+    security_scan,
+    usage_readings,
+    usage_refresh,
+    wait_brief,
+    worktrees,
+)
 from lib.redact import redact
 from lib.dashboard_push import CHILD_ENV, LivePusher, PollPusher, Spawn, poll_pusher_for, push_timer_tick
 from lib.device_monitor import DeviceMonitor, read_memory
@@ -73,8 +83,8 @@ from lib.commands.common import (
 
 class _AfterPoll:
     """The poll loop's after-cycle hook: the #66 backup, the dashboard push,
-    the wait-brief drain kick, then the #219 self-deploy kick after a merge
-    of the factory's own repo."""
+    the wait-brief and security-scan drain kicks, then the #219 self-deploy
+    kick after a merge of the factory's own repo."""
 
     def __init__(
         self,
@@ -83,11 +93,13 @@ class _AfterPoll:
         kick: Callable[[], None] | None = None,
         *,
         briefs: Callable[[], None] | None = None,
+        security_scans: Callable[[], None] | None = None,
     ) -> None:
         self.backup = backup
         self.pusher = pusher
         self.kick = kick
         self.briefs = briefs
+        self.security_scans = security_scans
         self.cycle_clock: CycleClock | None = None
 
     def __call__(self) -> None:
@@ -99,6 +111,9 @@ class _AfterPoll:
         if self.briefs is not None:
             with self._step("wait-briefs"):
                 self.briefs()
+        if self.security_scans is not None:
+            with self._step("security-scans"):
+                self.security_scans()
         if self.kick is not None:
             with self._step("self-deploy"):
                 self.kick()
@@ -183,6 +198,41 @@ def _wait_brief_kick(
                 pusher()
         except Exception as exc:
             log(f"wait briefs: {redact(' '.join(str(exc).split()) or type(exc).__name__)}")
+
+    return kick
+
+
+def _security_scan_kicker(
+    db_path: Path,
+    orch_path: Path | None,
+    *,
+    environ: Mapping[str, str] = os.environ,
+    spawn: Spawn | None = None,
+    log: Callable[[str], None] = _log_stderr,
+) -> Callable[[], None] | None:
+    config_path = orch_path if orch_path is not None else ROOT / "orch.yml"
+    config, findings = load_orch_yml(config_path, allow_placeholders=True)
+    if config is None or any(item.severity == "error" for item in findings):
+        return None
+    if config.security_scan is None or not security_scan.enabled(config.security_scan, environ):
+        return None
+    names = (*CHILD_ENV, config.security_scan.api_key_env)
+    pusher = PollPusher(
+        [sys.executable, str(ROOT / "bin" / "orch"), "security-scan", "drain",
+         "--db", str(db_path), "--orch", str(config_path)],
+        {name: environ[name] for name in names if name in environ},
+        0,
+        **({} if spawn is None else {"spawn": spawn}),
+        log=log,
+        label="security scans",
+    )
+
+    def kick() -> None:
+        try:
+            if security_scan.has_pending(db_path):
+                pusher()
+        except Exception as exc:
+            log(f"security scans: {redact(' '.join(str(exc).split()) or type(exc).__name__)}")
 
     return kick
 
@@ -322,6 +372,7 @@ def _runtime(
         followup_reader=source.github,
         followup_open_tickets=source.open_linear_tickets,
         wait_briefs=False if create else wait_brief.enabled(config.wait_brief, os.environ),
+        security_scans=False if create else security_scan.enabled(config.security_scan, os.environ),
     )
     source.error_sink = dispatcher.record_poll_error
     source.warning_sink = lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True)
@@ -482,6 +533,7 @@ def _poll(argv: list[str]) -> int:
                     pusher,
                     _merge_kick(dispatcher, args.orch),
                     briefs=_wait_brief_kick(path, args.orch),
+                    security_scans=_security_scan_kicker(path, args.orch),
                 )
                 if args.once:
                     PollLoop(dispatcher, source).run(max_polls=1, after_poll=after_poll)
