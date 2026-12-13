@@ -20,7 +20,7 @@ Open a QA verdict on the Ticket page, compare the scenarios with their proof and
 
 ## Driving it with verify-factory
 
-Use the default boot and pass `Doctor` in `../SKILL.md`. See [Session Drawer](./dashboard-session-drawer.md) for the fixture preconditions. Set up **Proof** before navigating. Wait for `#link-text` to read `LIVE` and fonts to load on each dashboard page.
+Use the default boot and pass `Doctor` in `../SKILL.md`. See [Ticket Run](./dashboard-ticket-run.md) for the fixture preconditions. Set up **Proof** before navigating. Wait for `#link-text` to read `LIVE` and fonts to load on each dashboard page.
 
 ### Read the held run on maxharris1/factory#7
 

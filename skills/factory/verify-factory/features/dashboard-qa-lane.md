@@ -17,7 +17,7 @@ Replay what a QA lane saw at each scenario or follow a cloud lane as it reports 
 
 ## Driving it with verify-factory
 
-Use the default boot and pass `Doctor` in `../SKILL.md`. See [Session Drawer](./dashboard-session-drawer.md) for the fixture preconditions. Set up **Proof** before navigating. Wait for `#link-text` to read `LIVE` and fonts to load on each dashboard page.
+Use the default boot and pass `Doctor` in `../SKILL.md`. See [Ticket Run](./dashboard-ticket-run.md) for the fixture preconditions. Set up **Proof** before navigating. Wait for `#link-text` to read `LIVE` and fonts to load on each dashboard page.
 
 ### Replay lane 1
 

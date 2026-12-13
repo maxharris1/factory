@@ -217,7 +217,7 @@ def test_the_seeded_live_job_reads_last_event_ago_and_emitting_a_frame_resets_it
     assert re.search(r"last event [0-2]s ago", fresh["text"]), fresh["text"]
 
 
-JOURNEY = Path(__file__).resolve().parents[1] / "skills/factory/verify-factory/features/dashboard-session-drawer.md"
+JOURNEY = Path(__file__).resolve().parents[1] / "skills/factory/verify-factory/features/dashboard-ticket-run.md"
 
 
 def _journey_step(name: str) -> str:
@@ -229,7 +229,7 @@ def test_the_journeys_finished_header_matches_the_seeded_replay(tmp_path: Path) 
     where = "#t=" + urllib.parse.quote(f"{lane.REPO}#4", safe="") + "&job=" + jobs[lane.DRAWER_REPLAY]
     (head,) = _heads(tmp_path, _lane_snapshot(run, now), [["end", None], HEAD], where)
     assert head["badge"] == ["REPLAY"] and head["chips"] == [] and "last event" not in head["text"]
-    assert "ran 1m 00s" in head["text"] and "`ran 1m 00s`" in _journey_step("Run view finished header")
+    assert "ran 1m 00s" in head["text"] and "`ran 1m 00s`" in _journey_step("Finished build")
 
 
 ROUTED = [
@@ -240,14 +240,13 @@ ROUTED = [
 ]
 
 
-def test_the_journeys_routed_header_states_show_one_chip_and_orange_warnings(tmp_path: Path) -> None:
+def test_routed_header_states_show_one_chip_and_orange_warnings(tmp_path: Path) -> None:
     lane, run, now, jobs = _drawer_lane(tmp_path)
     live = jobs["live"]
     snapshot = _lane_snapshot(run, now)
     row = next(r for r in snapshot["running"] if "".join(r["job_parts"]) == live)
     where = "#t=" + urllib.parse.quote(f"{row['repo']}#{row['ticket_id']}", safe="") + "&job=" + live
-    step = _journey_step("Run view header states")
-    assert row["timeout_seconds"] == 600 and '"quiet_seconds": 121' in step and "`elapsed_seconds` to `60`" in step
+    assert row["timeout_seconds"] == 600
     actions = [HEAD]
     for flags, quiet, elapsed, _, _, _ in ROUTED:
         routed = copy.deepcopy(snapshot)
@@ -260,9 +259,8 @@ def test_the_journeys_routed_header_states_show_one_chip_and_orange_warnings(tmp
     assert len(heads) == len(ROUTED) + 2 and heads[0]["chips"] == heads[-1]["chips"] == []
     for head, (_, _, _, chips, warn, text) in zip(heads[1:], ROUTED):
         assert head["chips"] == chips and head["warn"] == warn, head
-        assert all(f"reading `{chip}`" in step for chip in chips)
         if text:
-            assert text in head["text"] and f"`{text}`" in step
+            assert text in head["text"]
 
 
 ATTENTION = {"quiet_seconds": 5, "stuck": False, "looping": False, "tests_failing": False, "paused": False}

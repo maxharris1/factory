@@ -9,7 +9,6 @@ An operator opens Mission Control on the default seeded lane and checks Floor, I
 - `mission-control-tickets` filters tickets through `#mc-tk-search` and switches between `board` and `table` views.
 - `mission-control-report` loads weekly evals, switches time windows (`week`, `last 4 weeks`, `all time`), and keeps the chosen window in the URL hash.
 - `mission-control-ticket` opens a shipped ticket's Ticket screen (`ticket.html`), which lists its visits oldest first under `Tickets` in the top navigation. A strip cell selects its job with `&job=` in the address, and a job id from another ticket falls back to the default selection. A job's view is the run view: its PixelStrip, an empty head, the thread area with its read-only notice, an empty composer, and a 320px right rail with a `Plan` card. The card reads `No plan published` for the seeded running job. Polls keep the same `#tk-view` node.
-- `mission-control-session-drawer` keeps `#session-drawer` absent on the Ticket page, which renders no `Open live transcript` or `Replay` buttons and no `Live run` panel.
 - `mission-control-machine` renders the Machine heading in read-only mode when no `/api/session` auth is configured.
 
 ## How to get to it (user POV)
@@ -34,7 +33,6 @@ Preconditions:
 - **Ticket update hops.** Open `/ticket-qa/ticket.html#t=maxharris1%2Ffactory%23108` (the ticket-qa site's `factory#108`, which went `ship → waiting-external → updating → waiting-external`) and wait for `#storyview article.st-page`. The Story panel holds 8 `li.st-row` visits. The `.st-note` of `data-visit="6"` (`updating`) reads `PR waiting on an approver conflicts with base, update-from-main queued`, and the `.st-note` of `data-visit="7"` (`waiting-external · now`) reads `trivial update, approval carried, back to waiting on an approver or update fails once, back to the queue state`; neither reads `no direct transition on the chart`. The `.st-say` line `How it got here.` ends with that second label in parentheses and `7 hops in all`, and the hops tile reads `7 hops` and `0 off-chart`. Save `ticket-update-hops.png`.
 - **Ticket run view.** At a 1440x900 viewport, open `/ticket.html#t=maxharris1%2Ffactory%234` and wait as on the Floor screen. `section#tk-view` holds one child, `div.rv`, and no `[data-sec="liverun"]` panel; the page has no `Live run` heading, no `.lr` element, no `.rv-bar`, and no button reading `Open live transcript` or `Replay`. The left panel `div.rv-main` holds, in order, `.rv-strip`, `#run-head` with a harness chip `.bot`, no `.sd-badge` and an elapsed time `.rr-elapsed`, the thread area `#run-thread` (`aria-label="Run thread"`) showing only `Read-only view. The live transcript needs a signed-in session.` and an empty `#run-composer`. The running `fix` job's PixelStrip is the one `canvas.px` in `.rv-strip`: its `data-px` is `patch` (the `fix` state) and its `data-px-key` is `job-` followed by the first 8 hex of the selected `fix` cell's `&job=` id. The right column `div.rv-side` is 320px wide, sits right of `div.rv-main` with its right edge on `#tk-view`'s right edge, and contains `#run-rail`. Confirm its open `Plan` card (`details.rr-plan`) shows `No plan published`. Save `ticket-run-view.png`. Keep a handle on `#tk-view` and on `div.rv` (`page.evaluateHandle`), wait for five more `/status.json` responses, and after each confirm `document.getElementById('tk-view')` is the kept node, `isConnected` is true, its only child is still the kept `div.rv`, the strip's `data-px` is still `patch`, and the card still shows `No plan published`. The `Proof` browser-error check covers this page, so a script error here fails the journey.
 - **Ticket selection.** Open `/ticket.html#t=maxharris1%2Ffactory%234` and wait as on the Floor screen. Each strip cell holds a link (`ol.tb-strip a.tb-pick`). Click the oldest cell, `build r1 claude`: the address becomes `#t=maxharris1%2Ffactory%234&job=` followed by 32 hex, and that cell alone has `aria-current="true"` (the cyan underline). Press the browser's Back button: the address is `#t=maxharris1%2Ffactory%234` again and only the `fix r1 claude live` cell has `aria-current="true"`. Then open `/ticket.html#t=maxharris1%2Ffactory%235`, wait as on the Floor screen, and read the 32 hex after `&job=` in the `href` of the `qa r1 passed` cell's link; that job is `factory#5`'s, not `factory#4`'s. Open `/ticket.html#t=maxharris1%2Ffactory%234&job=<that id>` and wait as on the Floor screen. The page falls back to the default selection: only the `fix r1 claude live` cell has `aria-current="true"`, the run view (`#tk-view .rv`) shows the running job's `patch` PixelStrip (`data-px="patch"`) with no `Open live transcript` button, and the address still ends `&job=<that id>`. Save `ticket-foreign-job.png`. Count document loads from before the first navigation: the click and Back load no new document. The `Proof` browser-error check covers these pages, so a script error here fails the journey.
-- **Ticket drawer absent.** Open `/ticket.html#t=maxharris1%2Ffactory%234` and wait as on the Floor screen. Confirm `#session-drawer` is absent and no button reads `Open live transcript` or `Replay`. Wait for two `/status.json` responses, then confirm `#session-drawer` stays absent.
 - **Machine screen.** Click the top-bar `Machine` link (`#mc-nav` `getByRole('link', { name: 'Machine', exact: true })`). Confirm the `Machine` heading (`h1.mc-m-title`) is visible and no write action controls are enabled without `/api/session`.
 - **Proof.** Collect browser events from before the first navigation, with the recipe and `/favicon.ico` route in `Browser-error check` in `../SKILL.md`, and judge them after the journey with `python3 -B skills/factory/verify-factory/browser_errors.py --origin "http://127.0.0.1:${QA_LANE_PORT:-8787}" --read-only "$EVIDENCE/browser-events.json"`. It must exit `0`. Save `after-screenshot.png`, `browser-events.json`, and `pass-test-output.txt` in the evidence directory.
 
@@ -56,7 +54,6 @@ Preconditions:
 - `lib/dashboard_pages/common.py`
 - `lib/dashboard_pages/slots.py`
 - `lib/dashboard_pages/floor.py`
-- `lib/dashboard_pages/session_drawer.py`
 - `lib/dashboard_pages/inbox.py`
 - `lib/dashboard_pages/tickets.py`
 - `lib/dashboard_pages/report.py`
@@ -66,7 +63,6 @@ Preconditions:
 - `lib/dashboard_static/js/common_head.js`
 - `lib/dashboard_static/js/slots.js`
 - `lib/dashboard_static/js/floor.js`
-- `lib/dashboard_static/js/session_drawer.js`
 - `lib/dashboard_static/js/inbox.js`
 - `lib/dashboard_static/js/tickets.js`
 - `lib/dashboard_static/js/report.js`
@@ -80,7 +76,6 @@ Preconditions:
 - `lib/dashboard_static/js/mc_shell.js`
 - `lib/dashboard_static/js/common_tail.js`
 - `lib/dashboard_static/css/floor.css`
-- `lib/dashboard_static/css/session_drawer.css`
 - `lib/dashboard_static/css/inbox.css`
 - `lib/dashboard_static/css/tickets.css`
 - `lib/dashboard_static/css/report.css`
