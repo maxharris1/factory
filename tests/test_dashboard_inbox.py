@@ -41,11 +41,12 @@ HEADING = {
     "stuck": "Stopped, needs a call",
     "capped": "Stopped, needs a call",
     "blocked": "Stopped, needs a call",
+    "qa-parked": "QA failed on its environment",
     "awaiting-ok": "Waiting for your OK",
     "visual-qa-review": "Waiting for your OK",
     "plan-size": "A plan to approve",
 }
-STOPS = {"stuck", "capped", "blocked"}
+STOPS = {"stuck", "capped", "blocked", "qa-parked"}
 HOSTILE_TITLE = "<img src=x onerror=y>"
 HOSTILE_REPO = "</script><script>x()</script>"
 
@@ -934,10 +935,10 @@ def _snaps(out: dict) -> list[dict]:
     return [step["snap"] for step in _snap_steps(out)]
 
 
-def test_self_contained_actions_match_the_eleven_words_free_options() -> None:
+def test_self_contained_actions_match_the_twelve_words_free_options() -> None:
     assert SELF_CONTAINED == [
         "ok", "rerun-qa", "approve-plan", "split", "another-round",
-        "overrule", "split-stop", "retry", "resume", "close", "hand-off",
+        "overrule", "split-stop", "retry", "resume", "waive-qa", "close", "hand-off",
     ]
 
 
@@ -5695,3 +5696,20 @@ def test_a_nudge_rereads_only_the_acted_on_ticket_and_moves_it_out_of_waiting_ma
     assert seen[1][1] == [("owner/repo", "42")]
     assert len(seen) == 3
     assert helpers.handled_outcome(queue, "answers-1") == "resumed-review"
+
+
+@needs_node
+def test_qa_parked_card_offers_waive_qa_and_resume_qa(tmp_path: Path, seeded: dict) -> None:
+    row = _packet_row(seeded, "qa-parked", ("answer", "waive-qa", "close", "hand-off"))
+    snapshot = _sole(seeded, row)
+    html = render_pages(snapshot)["inbox.html"]
+    assert "QA failed on its environment" in html
+    out = _card(tmp_path, snapshot, SESSION | HEAD_OK | _inbox_json(row, substance={"head": HEAD}, brief=None))
+    assert '<span class="in-chip stop">QA parked</span>' in out["html"]["in-card"]
+    assert f"QA failed on its environment at {HEAD[:7]}." in out["text"]["in-card"]
+    assert _acts(out["html"]["in-card"]) == [
+        ("answer", "Resume QA"),
+        ("waive-qa", "Waive QA"),
+        ("close", "Close"),
+        ("hand-off", "Hand off"),
+    ]

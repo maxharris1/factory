@@ -307,6 +307,7 @@ and `updated_at`; it is null when no row matches or the stored brief fails.
     blocked:          {finding_ids, qa_failed, engine_outcome}
     awaiting-ok:      {hold_reasons, approver, qa: {result, passed, total} | null}
     visual-qa-review: {hold_reasons, approver, qa: {result, passed, total} | null, media_count}
+    qa-parked:        {head}
 
 padded, cap_lines, criteria and cap_criteria come from the over-size line
 of the clarify job that parked the plan, all null without it. asked_on is
@@ -503,6 +504,7 @@ CAPS = {
     "stop_context": 600,
     "hold_reason": 64,
     "approver": 64,
+    "head": 40,
 }
 LIST_CAPS = {"blocks": 20, "parts": 10, "questions": 8, "options": 8, "finding_ids": 10, "hold_reasons": 8}
 NO_SPEND = {"jobs": 0, "tokens_in": None, "tokens_out": None, "cost_usd": None}
@@ -2100,6 +2102,10 @@ def _visual_qa_review_substance(facts: InboxFacts) -> dict:
     return {**_hold_substance(facts), "media_count": len((facts.ticket.get("visual_qa") or {}).get("media") or [])}
 
 
+def _qa_parked_substance(facts: InboxFacts) -> dict:
+    return {"head": _capped_or_none("head", facts.stored.get("paused_head"))}
+
+
 def _no_substance(facts: InboxFacts) -> dict:
     return {}
 
@@ -2108,6 +2114,7 @@ SUBSTANCE: dict[max_actions.Why, Callable[[InboxFacts], dict]] = {
     **dict.fromkeys(max_actions.WHYS, _no_substance),
     "plan-size": _plan_size_substance,
     "question": _question_substance,
+    "qa-parked": _qa_parked_substance,
     "stuck": _stuck_substance,
     "waiting-external": _waiting_external_substance,
     "repeat-stop": _parked_stop_substance,
@@ -2119,7 +2126,7 @@ SUBSTANCE: dict[max_actions.Why, Callable[[InboxFacts], dict]] = {
 }
 _PAUSED_FACTS = (
     "paused_plan_text", "paused_question_text", "stuck_reason", "paused_recipient",
-    "wake_action", "wake_recipient", "over_size",
+    "paused_head", "wake_action", "wake_recipient", "over_size",
 )
 
 
@@ -2169,7 +2176,8 @@ def _inbox_facts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple
     )
     held = [
         f"state.{name} IS NOT NULL" for name in (
-            "paused_plan_text", "paused_question_text", "stuck_reason", "paused_recipient", "stuck_wake_job_id",
+            "paused_plan_text", "paused_question_text", "stuck_reason", "paused_recipient",
+            "paused_head", "stuck_wake_job_id",
         ) if name in state_columns
     ]
     if held:
@@ -2198,6 +2206,7 @@ def _inbox_facts(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple
                    {column('paused_plan_text')} AS paused_plan_text,
                    {column('paused_question_text')} AS paused_question_text,
                    {column('stuck_reason')} AS stuck_reason, {column('paused_recipient')} AS paused_recipient,
+                   {column('paused_head')} AS paused_head,
                    {'wake.action' if jobs else 'NULL'} AS wake_action,
                    {'wake.recipient' if jobs else 'NULL'} AS wake_recipient,
                    {'clarify.over_size' if jobs else 'NULL'} AS over_size
