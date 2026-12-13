@@ -452,6 +452,10 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
     assert tickets_match.journeys == ("dashboard-mission-control",)
     assert tickets_match.matched_paths == ("lib/dashboard_pages/tickets.py",)
 
+    for path in ("lib/dashboard_direct.py", "lib/dashboard_telemetry.py"):
+        hit = match_pr_surface([path], qa_paths=qa_paths, feature_map=feature_map)
+        assert hit.source_path_journeys == ("dashboard-ticket-run",), path
+
     shared_match = match_pr_surface(
         ["deploy/qa-dashboard-lane.py"], qa_paths=qa_paths, feature_map=feature_map
     )
@@ -466,7 +470,6 @@ def test_match_pr_surface_factory_cli_and_dashboard_source_paths() -> None:
         "dashboard-mission-control",
         "dashboard-qa-lane",
         "dashboard-qa-run",
-        "dashboard-session-drawer",
         "dashboard-ticket-run",
     )
     assert shared_match.journeys == shared_match.source_path_journeys
@@ -499,7 +502,7 @@ def test_match_pr_surface_factory_cli_handlers_pr_2525_and_shared_dashboard_runt
     assert pr_2525_match.matched_paths == ("lib/status.py",)
 
     shared = ("dashboard-backlog-gates", "dashboard-inbox-order", "dashboard-inbox-repos",
-              "dashboard-mission-control", "dashboard-session-drawer")
+              "dashboard-mission-control")
     for path, journeys in (
         ("deploy/factory-dashboard-http.py", tuple(sorted((*shared, "dashboard-inbox-acts")))),
         ("lib/dashboard_static/js/common_tail.js", shared),

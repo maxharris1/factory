@@ -1069,7 +1069,7 @@ class GitHubReviewActions:
         with reported=False (#255). A short read is pending with
         observation_complete=False: runs or commit statuses received that
         do not match total_count on every page, or status pages that
-        disagree on state or repeat a context.
+        disagree on state or repeat a context in any letter case.
 
         A short read is pending even when a run in view failed: a rerun on
         an unread page may supersede that failure, so pending is the safe
@@ -1131,7 +1131,7 @@ class GitHubReviewActions:
                 if not isinstance(item.get("context"), str):
                     raise GitHubAdapterError("combined status entry has no context")
                 statuses.append(item)
-        contexts = {status["context"] for status in statuses}
+        contexts = {status["context"].casefold() for status in statuses}
         if (
             counted != {len(runs)}
             or status_counted != {len(statuses)}

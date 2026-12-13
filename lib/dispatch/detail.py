@@ -35,6 +35,7 @@ from lib.dispatch.helpers import (
 )
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import Comment, TrackedTicket
+from lib.feeder_gates import MAIN_FIX_LABEL
 from lib.grok_delivery import GrokDeliveryError, PullDriverDelivery, wake_body
 from lib.handoff import HandoffError, parse_comment
 from lib.max_actions import wait_facts, wait_of
@@ -825,6 +826,17 @@ class DetailMixin:
         )
         return UpdateScope.from_detail(prior, head), RebaseScope.from_detail(prior, head), source
 
+    def _break_glass(self, ticket: TrackedTicket) -> bool:
+        if not ticket.factory.break_glass:
+            return False
+        from lib.main_fix import is_break_glass
+
+        labels = ticket.labels
+        if labels is None:
+            main_fix = self.feeder is not None and self.feeder.main_fix_pr(ticket.repo, ticket.ticket_id)
+            labels = (MAIN_FIX_LABEL,) if main_fix else ()
+        return is_break_glass(labels, enabled=True)
+
     def _job_detail(
         self,
         ticket: TrackedTicket,
@@ -886,8 +898,11 @@ class DetailMixin:
             context["qa_gate"] = qa_gate
         if action == "build" and ticket.current_head is not None:
             context["start_head"] = ticket.current_head
-        if action == "review" and ticket.changed_lines is not None and ticket.current_head == head:
-            context["changed_lines"] = ticket.changed_lines
+        if action == "review":
+            if ticket.changed_lines is not None and ticket.current_head == head:
+                context["changed_lines"] = ticket.changed_lines
+            if self._break_glass(ticket):
+                context["break_glass"] = True
         if action in ("plan", "build") and ticket.brief_text:
             context.update(brief_text=ticket.brief_text, brief_url=ticket.brief_url)
         if action in ("build", "fix") and ticket.brief_text:

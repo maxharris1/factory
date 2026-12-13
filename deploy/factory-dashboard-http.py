@@ -2632,6 +2632,10 @@ def _rerun_qa_body(facts: ActFacts) -> str:
     )
 
 
+def _waive_qa_body(facts: ActFacts) -> str:
+    return f"/qa waive {facts.head}\n\n{facts.words}"
+
+
 class ActionSpec(NamedTuple):
     head_bound: bool
     body: Callable[[ActFacts], str]
@@ -2658,6 +2662,7 @@ ACTIONS: dict[str, ActionSpec] = {
     "answer": ActionSpec(False, lambda facts: f"{ANSWERS_HEADER}\n\n{facts.words}", None),
     "retry": ActionSpec(False, lambda facts: f"{RETRY_HEADER}\n\n{facts.words}", "Requeue the job."),
     "resume": ActionSpec(False, lambda facts: f"{GO_HEADER}\n\n{facts.words}", "Resume."),
+    "waive-qa": ActionSpec(True, _waive_qa_body, "Waive QA."),
     "close": ActionSpec(False, lambda facts: f"{CLOSE_HEADER}\n\n{facts.words}", "Close."),
     "hand-off": ActionSpec(False, lambda facts: f"{HANDOFF_HEADER}\n\n{facts.words}", "Hand off."),
 }

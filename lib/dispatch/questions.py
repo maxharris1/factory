@@ -650,11 +650,11 @@ class QuestionsMixin:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, grant.key, f"resumed-{step.action}"),
             )
-        evidence_state = connection.execute(
-            "SELECT paused_evidence_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+        paused = connection.execute(
+            "SELECT paused_evidence_state, paused_qa_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
             (ticket.repo.lower(), ticket.ticket_id),
-        ).fetchone()["paused_evidence_state"]
-        resumed_state = evidence_state or _state_for_action(step.action)
+        ).fetchone()
+        resumed_state = paused["paused_evidence_state"] or paused["paused_qa_state"] or _state_for_action(step.action)
         write_workflow_state(
             connection,
             ticket.repo,

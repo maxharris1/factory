@@ -2491,8 +2491,9 @@ def test_a_go_held_across_two_stuck_episodes_runs_after_the_second_retry(tmp_pat
     assert b.claim("claude").request.action == "build"
 
 
+@pytest.mark.parametrize("polls_before_r2", [0, 3])
 def test_a_held_ready_the_head_outruns_after_the_retry_still_gets_its_build(
-    tmp_path: Path,
+    tmp_path: Path, polls_before_r2: int
 ) -> None:
     b = Board(tmp_path)
     p = b.open("42", sha(1))
@@ -2507,13 +2508,16 @@ def test_a_held_ready_the_head_outruns_after_the_retry_still_gets_its_build(
     _stopped_poll(b)
     assert b.outcome("r1") == "retried-held-handoff"
     p.push(sha(2), ci="failure")
-    for _ in range(3):
+    for _ in range(polls_before_r2):
         b.poll()
     b.post(p, "r2", REASON, "grok-login")
+    for _ in range(polls_before_r2, 3):
+        b.poll()
     for _ in range(4):
         _stopped_poll(b)
 
     assert b.outcome(ready) == "stale-ready-head"
+    assert b.outcome("r2") == "rejected-retry-not-stuck"
     assert _retry_outcome(b, "r1") == "queued-retry-build"
     resumed = b.claim("claude")
     assert (resumed.request.action, resumed.request.source_comment_id) == ("build", "r1")

@@ -138,6 +138,7 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     ),
     # lib/dispatch/qa.py:1174
     (("merge-queue", "waiting-external"), ("waiting-max",), ("waiting-max-qa",)),
+    (("waiting-max",), ("awaiting-ok", "merge-queue", "waiting-external"), ("qa-waived",)),
     # lib/dispatch/merge_queue.py:303
     (("merge-queue",), ("waiting-external",), ("update-settled",)),
     (("waiting-external",), ("merge-queue",), ("update-settled",)),
@@ -304,6 +305,7 @@ def write_workflow_state(
         if "paused_question_id" in updates:
             updates.setdefault("paused_ci_state", None)
             updates.setdefault("paused_evidence_state", None)
+            updates.setdefault("paused_qa_state", None)
         if cleared_stop and "external_from_stuck" in updates:
             updates["external_from_stuck"] = 0
         written = connection.execute(

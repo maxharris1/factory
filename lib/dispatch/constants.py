@@ -71,6 +71,7 @@ PAUSE_CLEARS = {
     "paused_question_text": None,
     "paused_plan_text": None,
     "paused_evidence_state": None,
+    "paused_qa_state": None,
 }
 # #130: an approved ticket on a finish_line: merge project stays watched,
 # polled every cycle, until its PR merges or closes.

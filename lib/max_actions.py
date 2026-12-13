@@ -29,6 +29,7 @@ Why = Literal[
     "visual-qa-review",
     "plan-size",
     "question",
+    "qa-parked",
     "repeat-stop",
     "unsat",
     "capped",
@@ -41,6 +42,7 @@ WHYS: tuple[Why, ...] = (
     "visual-qa-review",
     "plan-size",
     "question",
+    "qa-parked",
     "repeat-stop",
     "unsat",
     "capped",
@@ -51,7 +53,7 @@ WHYS: tuple[Why, ...] = (
 
 ActionName = Literal[
     "ok", "request-changes", "rerun-qa", "approve-plan", "split", "change-criterion", "another-round", "overrule",
-    "split-stop", "answer", "retry", "resume", "close", "hand-off",
+    "split-stop", "answer", "retry", "resume", "waive-qa", "close", "hand-off",
 ]
 
 
@@ -77,9 +79,10 @@ ACTIONS: dict[ActionName, ActionSpec] = {
     "another-round": ActionSpec("Another round", frozenset({"capped", "repeat-stop", "unsat"})),
     "overrule": ActionSpec("Overrule the finding", frozenset({"repeat-stop", "capped"}), idle=True),
     "split-stop": ActionSpec("Split", frozenset({"repeat-stop", "capped", "unsat"}), idle=True),
-    "answer": ActionSpec("Answer", frozenset({"question"}), needs_words=True),
+    "answer": ActionSpec("Answer", frozenset({"question", "qa-parked"}), needs_words=True),
     "retry": ActionSpec("Requeue", frozenset({"stuck"})),
     "resume": ActionSpec("Resume", frozenset({"blocked"})),
+    "waive-qa": ActionSpec("Waive QA", frozenset({"qa-parked"}), head_bound=True),
     "close": ActionSpec("Close", frozenset(WHYS)),
     "hand-off": ActionSpec("Hand off", frozenset(WHYS)),
 }
@@ -162,6 +165,7 @@ def wait_of(
     hold_reasons: str | None = None,
     stop_comment_id: str | None = None,
     queue_hold_head: str | None = None,
+    qa_parked: bool = False,
 ) -> Wait | None:
     """Why a ticket in `state` waits on Max, or None when it does not.
     `parked_outcome` is the plan or review outcome recorded for the comment
@@ -169,7 +173,11 @@ def wait_of(
     if stuck:
         return Wait("stuck", stuck_comment_id, stuck_reason)
     if state == "waiting-max":
-        return Wait(_PARKED.get(parked_outcome or "", "question"), question_id)
+        if parked := _PARKED.get(parked_outcome or ""):
+            return Wait(parked, question_id)
+        if qa_parked:
+            return Wait("qa-parked", question_id)
+        return Wait("question", question_id)
     if state == "awaiting-ok":
         reasons = {part.strip() for part in (hold_reasons or "").split(",") if part.strip()}
         if "visual-qa-review" in reasons:
@@ -208,6 +216,7 @@ def ticket_wait_of(
         hold_reasons=facts.get("hold_reasons"),
         stop_comment_id=public_comment_id(facts.get("stop_comment_id")),
         queue_hold_head=facts.get("queue_hold_head"),
+        qa_parked=facts.get("qa_parked") is not None,
     )
     running = facts.get("running") is not None
     stopping = facts.get("stopping") is not None
@@ -347,6 +356,37 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
         if "jobs" in tables and SLOTS_TABLE in tables
         else "NULL"
     )
+    no_waiver = (
+        f"""AND NOT EXISTS (SELECT 1 FROM qa_waivers AS w
+             WHERE w.repo = state.repo AND w.ticket_id = state.ticket_id
+               AND w.head = {column("paused_head")})"""
+        if "qa_waivers" in tables
+        else ""
+    )
+    qa_parked = (
+        f"""CASE WHEN state.workflow_state = 'waiting-max'
+              AND {column("paused_action")} = 'qa'
+              AND {column("paused_evidence_state")} IS NULL
+              {no_waiver}
+              AND COALESCE((SELECT r.state NOT IN ('queued', 'running')
+                      AND COALESCE(r.result, '') NOT IN ('PASS', 'PARTIAL', 'FAIL')
+                      AND NOT (r.state = 'reported' AND r.result IS NULL
+                               AND COALESCE(r.reason, '') IN ('qa-not-required', 'qa-no-scenarios'))
+                   FROM qa_runs AS r
+                   WHERE r.repo = state.repo AND r.ticket_id = state.ticket_id
+                     AND r.head = {column("paused_head")} AND r.arm = 'primary'
+                   ORDER BY r.rowid DESC LIMIT 1), 0) = 1
+              AND (SELECT COUNT(*)
+                   FROM qa_runs AS r
+                   WHERE r.repo = state.repo AND r.ticket_id = state.ticket_id
+                     AND r.head = {column("paused_head")} AND r.arm = 'primary'
+                     AND COALESCE(r.reason, '') <> 'resumed-qa'
+                     AND (r.result = 'BLOCKED'
+                          OR (r.state = 'cancelled' AND r.reason IN ('job-failed', 'job-cancelled')))) > 1
+            THEN 1 END"""
+        if "qa_runs" in tables
+        else "NULL"
+    )
     facts: dict[tuple[str, str], dict[str, str | None]] = {}
     for row in connection.execute(
         f"""
@@ -359,7 +399,8 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
                {stop} AS stop_comment_id,
                {running} AS running,
                {stopping} AS stopping,
-               {column("queue_hold_head")} AS queue_hold_head
+               {column("queue_hold_head")} AS queue_hold_head,
+               {qa_parked} AS qa_parked
         FROM ticket_state AS state
         {f'''LEFT JOIN ({parked}) AS parked
           ON parked.repo = state.repo AND parked.ticket_id = state.ticket_id
@@ -375,7 +416,7 @@ def wait_facts(connection: sqlite3.Connection) -> dict[tuple[str, str], dict[str
             key: None if value is None else str(value)
             for key, value in zip(
                 ("question_id", "stuck_comment_id", "parked", "approve_comment_id",
-                 "hold_reasons", "stop_comment_id", "running", "stopping", "queue_hold_head"),
+                 "hold_reasons", "stop_comment_id", "running", "stopping", "queue_hold_head", "qa_parked"),
                 tuple(row)[2:],
             )
         }

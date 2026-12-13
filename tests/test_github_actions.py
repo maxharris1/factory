@@ -1034,6 +1034,7 @@ def test_ci_status_names_a_pending_status_on_a_later_page() -> None:
             id="state-changed",
         ),
         pytest.param([status_page(31, CONTEXTS[:30]), status_page(31, ["c30"])], id="context-on-two-pages"),
+        pytest.param([status_page(31, CONTEXTS[:30]), status_page(31, ["C30"])], id="context-in-another-case"),
     ],
 )
 def test_an_incomplete_commit_status_read_never_clears_ci(pages: list[str]) -> None:

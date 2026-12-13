@@ -28,7 +28,13 @@ VISUAL = {"repo": REPO, "ticket_id": "42", "pr": "42", "source": "#42", "state":
 QUESTION = {"repo": REPO, "ticket_id": "43", "pr": None, "source": "#43", "state": "waiting-max",
             "wait": {"why": "question", "comment_id": "77", "detail": None},
             "actions": applicable(Wait("question", "77"), hand_off=True)}
-HEAD_BOUND = [name for name in VISUAL["actions"] if ACTIONS[name].head_bound]
+QA_PARKED = {"repo": REPO, "ticket_id": "44", "pr": "44", "source": "#44", "state": "waiting-max",
+             "wait": {"why": "qa-parked", "comment_id": "88", "detail": None},
+             "actions": applicable(Wait("qa-parked", "88"), hand_off=True)}
+HEAD_BOUND = [
+    *((VISUAL, name) for name in VISUAL["actions"] if ACTIONS[name].head_bound),
+    *((QA_PARKED, name) for name in QA_PARKED["actions"] if ACTIONS[name].head_bound),
+]
 SETTLE = ["settle", None]
 SEND_NOW = ["button", "Send now"]
 
@@ -61,27 +67,65 @@ def _act_status(site_dir: Path, snap: dict) -> None:
 
 
 @support.needs_node
-@pytest.mark.parametrize("action", HEAD_BOUND)
+@pytest.mark.parametrize(("row", "action"), HEAD_BOUND, ids=[action for _, action in HEAD_BOUND])
 def test_every_head_bound_action_posts_the_head_it_read_and_the_server_takes_it(
-    tmp_path: Path, action: str, serve_actions, fake_github, actions_site: Path,  # noqa: F811
+    tmp_path: Path, row: dict, action: str, serve_actions, fake_github, actions_site: Path,  # noqa: F811
 ) -> None:
-    snap = _snapshot(tmp_path, [VISUAL])
+    assert {name for _, name in HEAD_BOUND} == {name for name, spec in ACTIONS.items() if spec.head_bound}
+    snap = _snapshot(tmp_path, [row])
+    pr_number = int(row["pr"])
     posts = _drive(tmp_path / "run", snap, [
-        _pick(VISUAL), SETTLE,
+        _pick(row), SETTLE,
         ["focus", NOTE_BAR], ["type", "Looks right on this head."], ["press", ["data-act", action]], SETTLE,
         SEND_NOW,
     ], {"/api/head": {"status": 200, "body": {"head": HEAD}},
-        "/api/act": {"status": 201, "body": {"url": f"https://github.com/{REPO}/pull/42"}}})
+        "/api/act": {"status": 201, "body": {"url": f"https://github.com/{REPO}/pull/{pr_number}"}}})
     assert [post["url"] for post in posts] == ["/api/head", "/api/act"]
     body = posts[1]["body"]
     assert (body["action"], body["head"]) == (action, HEAD)
 
     _act_status(actions_site, snap)
-    fake_github.heads[(REPO, 42)] = HEAD
+    fake_github.heads[(REPO, pr_number)] = HEAD
     client = serve_actions(audit=tmp_path / "audit.jsonl")
     assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
     assert client.post("/api/head", posts[0]["body"]) == (200, {"head": HEAD})
     assert client.post("/api/act", body)[0] == 201
+
+
+@support.needs_node
+def test_waive_qa_moved_head_refuses_409_and_shows_pr_head_moved(
+    tmp_path: Path, serve_actions, fake_github, actions_site: Path,  # noqa: F811
+) -> None:
+    moved = "b" * 40
+    snap = _snapshot(tmp_path, [QA_PARKED])
+    script = render_static_assets(snap)["app.js"]
+    out = support.run_harness(
+        tmp_path / "run",
+        INBOX_HARNESS,
+        script,
+        snap,
+        "inbox",
+        ["in-list", "in-card", "in-toast"],
+        [
+            SETTLE, _pick(QA_PARKED), SETTLE,
+            ["press", ["data-act", "waive-qa"]], SETTLE, SEND_NOW, SETTLE,
+        ],
+        evals=SESSION | {
+            "/api/head": {"status": 200, "body": {"head": HEAD}},
+            "/api/act": {"status": 409, "body": {"error": "head-changed", "head": moved}},
+        },
+    )
+    assert [post["url"] for post in out["posts"]] == ["/api/head", "/api/act"]
+    body = out["posts"][1]["body"]
+    assert (body["action"], body["head"]) == ("waive-qa", HEAD)
+    assert f"The PR head moved to {moved[:7]}." in out["text"]["in-toast"]
+
+    _act_status(actions_site, snap)
+    fake_github.heads[(REPO, 44)] = moved
+    client = serve_actions(audit=tmp_path / "audit.jsonl")
+    assert client.sign_in(fake_github, MAX_TOKEN) == "signed-in"
+    assert client.post("/api/act", body) == (409, {"error": "head-changed", "head": moved})
+    assert fake_github.posts == []
 
 
 @support.needs_node
