@@ -71,7 +71,7 @@ import re
 import signal
 import subprocess
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -160,24 +160,27 @@ MARK_READY_QUERY = (
     "{ pullRequest { id isDraft headRefOid } } }"
 )
 
-PULL_FINGERPRINT_FIELDS = """
-    state merged isDraft updatedAt title
-    headRefName headRefOid baseRefName baseRefOid mergeable mergeStateStatus
-    labels(first: 100) { totalCount pageInfo { hasNextPage } nodes { name } }
-    comments(last: 100) { totalCount nodes { databaseId updatedAt } }
-    reviews { totalCount }
-    commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) {
+PULL_BATCH_SIZE = 100
+
+ROLLUP_FIELDS = """
+    oid
+    statusCheckRollup { contexts(first: 100) {
       totalCount pageInfo { hasNextPage }
       nodes {
         __typename
-        ... on CheckRun { databaseId status conclusion title summary }
-        ... on StatusContext { context state }
+        ... on CheckRun {
+          databaseId name status conclusion startedAt completedAt detailsUrl
+          title summary checkSuite { databaseId app { databaseId } }
+        }
+        ... on StatusContext { context state createdAt }
       }
-    } } } } }
+    } }
 """
-PULL_FINGERPRINT_CHUNK = 25
 
 _CHECK_NOT_RUN = ("neutral", "skipped")
+_CHECK_STATUSES = ("queued", "in_progress", "completed", "waiting", "requested", "pending")
+_CHECK_CONCLUSIONS = (*CHECK_FAILED, "success", *_CHECK_NOT_RUN, None)
+_CONTEXT_STATES = ("success", "pending", "failure", "error")
 
 
 LINEAR_NO_READY_STATE_NOTE = "linear-not-moved: team has no Ready for Review state"
@@ -209,6 +212,20 @@ class GitHubAdapterError(ShipError, HttpAdapterError):
 
 class NotFastForwardError(GitHubAdapterError):
     pass
+
+
+class PartialPullStates(GitHubAdapterError):
+    """A pull_states read where a batch failed; states holds the batches that did not."""
+
+    def __init__(self, failure: GitHubAdapterError, states: dict[str, str]):
+        super().__init__(
+            str(failure),
+            safe_detail=failure.safe_detail,
+            http_status=failure.http_status,
+            api_message=failure.api_message,
+            rate_limited=failure.rate_limited,
+        )
+        self.states = states
 
 
 class HeadMismatchError(GitHubAdapterError):
@@ -868,56 +885,57 @@ class GitHubReviewActions:
             reviews.extend(review for item in page if (review := _review(item)) is not None)
         return tuple(sorted(reviews, key=lambda item: (item.submitted_at, int(item.id))))
 
-    def pull_fingerprints(self, repo: str, numbers: Sequence[str]) -> dict[str, str]:
-        found: dict[str, str] = {}
-        for chunk, pulls, broken in self._pull_batches(repo, numbers, PULL_FINGERPRINT_FIELDS):
-            for number in chunk:
-                pull = pulls.get(f"p{number}")
-                whole = isinstance(pull, dict) and _whole_fingerprint(pull)
-                if whole and f"p{number}" not in broken:
-                    found[number] = json.dumps(pull, sort_keys=True, separators=(",", ":"))
-        return found
-
     def pull_states(self, repo: str, numbers: Sequence[str]) -> dict[str, str]:
         """Each observed number's PR state: OPEN, CLOSED or MERGED. A number
-        missing from the result was not observed, never assumed open."""
+        missing from the result was not observed, never assumed open. A failed
+        batch raises PartialPullStates after every other batch is read."""
         states: dict[str, str] = {}
-        for chunk, pulls, broken in self._pull_batches(repo, numbers, "state"):
+        failure: GitHubAdapterError | None = None
+        for chunk in _pull_chunks(numbers):
+            try:
+                pulls, broken = self.pull_batch(repo, chunk, "state")
+            except GitHubAdapterError as exc:
+                failure = failure or exc
+                continue
             for number in chunk:
                 pull = pulls.get(f"p{number}")
                 if f"p{number}" not in broken and isinstance(pull, dict):
                     state = pull.get("state")
                     if isinstance(state, str):
                         states[number] = state
+        if failure is not None:
+            raise PartialPullStates(failure, states)
         return states
 
-    def _pull_batches(
+    def pull_batch(
         self, repo: str, numbers: Sequence[str], fields: str
-    ) -> Iterator[tuple[list[str], dict[str, Any], set[str | None]]]:
+    ) -> tuple[dict[str, Any], set[str]]:
+        """One aliased query (alias pN) for at most PULL_BATCH_SIZE
+        numbers. Returns the repository object and the aliases with errors;
+        raises when the query failed as a whole."""
+        numbers = [_number(number) for number in numbers]
         owner, _, name = _repo_path(repo).removeprefix("repos/").partition("/")
-        wanted = list(dict.fromkeys(_number(number) for number in numbers))
-        for start in range(0, len(wanted), PULL_FINGERPRINT_CHUNK):
-            chunk = wanted[start : start + PULL_FINGERPRINT_CHUNK]
-            aliases = " ".join(
-                f"p{number}: pullRequest(number: {number}) {{ ...pull }}" for number in chunk
+        aliases = " ".join(
+            f"p{number}: pullRequest(number: {number}) {{ ...pull }}" for number in numbers
+        )
+        query = (
+            "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) "
+            f"{{ {aliases} }} }} fragment pull on PullRequest {{ {fields} }}"
+        )
+        document = _object(
+            self._json(
+                "-X", "POST", "graphql",
+                "-f", f"query={query}",
+                "-f", f"owner={owner}",
+                "-f", f"name={name}",
+                partial_graphql=True,
             )
-            query = (
-                "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) "
-                f"{{ {aliases} }} }} fragment pull on PullRequest {{ {fields} }}"
-            )
-            document = _object(
-                self._json(
-                    "-X", "POST", "graphql",
-                    "-f", f"query={query}",
-                    "-f", f"owner={owner}",
-                    "-f", f"name={name}",
-                    partial_graphql=True,
-                )
-            )
-            pulls = _object(document.get("data")).get("repository")
-            broken = _error_aliases(document)
-            if isinstance(pulls, dict) and None not in broken:
-                yield chunk, pulls, broken
+        )
+        pulls = _object(document.get("data")).get("repository")
+        broken = _error_aliases(document)
+        if not isinstance(pulls, dict) or None in broken:
+            raise GitHubAdapterError("pull request batch query failed")
+        return pulls, {alias for alias in broken if alias is not None}
 
     def pull_labels(self, repo: str, number: str) -> tuple[str, ...]:
         """The PR's labels, all pages (issue #86 hold label)."""
@@ -1035,7 +1053,12 @@ class GitHubReviewActions:
         return _created_at(run.get("created_at"))
 
     def ci_status(
-        self, repo: str, head: str, *, required_checks: Sequence[str] = ()
+        self,
+        repo: str,
+        head: str,
+        *,
+        required_checks: Sequence[str] = (),
+        facts: CheckFacts | None = None,
     ) -> CIResult:
         """Check runs and commit statuses on head.
 
@@ -1061,10 +1084,24 @@ class GitHubReviewActions:
         latest attempt so the board sees each completion; a discarded run's
         row has gates=False. A short workflow-runs read is pending with
         every row ungated.
-        """
-        from lib.evidence.ci import classify_failure
 
+        facts on head replace the check-runs and status reads. A run in
+        facts that concluded in CHECK_FAILED, even a superseded attempt,
+        falls back to those reads: its failure texts need the annotation
+        count the rollup lacks.
+        """
         head = _sha(head, "head")
+        if facts is None or facts.head != head or any(
+            run.get("conclusion") in CHECK_FAILED for run in facts.runs
+        ):
+            facts = self._read_check_facts(repo, head)
+            if facts is None:
+                return CIResult("pending", observation_complete=False)
+        if not facts.runs and not facts.combined["total_count"]:
+            return CIResult("pending", reported=False)
+        return self._judge(repo, head, list(facts.runs), facts.combined, required_checks)
+
+    def _read_check_facts(self, repo: str, head: str) -> CheckFacts | None:
         commit = f"{_repo_path(repo)}/commits/{head}"
         runs: list[dict[str, Any]] = []
         counted: set[int] = set()
@@ -1075,11 +1112,21 @@ class GitHubReviewActions:
             counted.add(_count(_object(page).get("total_count"), "check-runs"))
             runs.extend(_object(item) for item in listed)
         combined = _object(self._json(f"{commit}/status"))
-        total = _count(combined.get("total_count"), "combined status")
+        _count(combined.get("total_count"), "combined status")
         if counted != {len(runs)}:
-            return CIResult("pending", observation_complete=False)
-        if not runs and not total:
-            return CIResult("pending", reported=False)
+            return None
+        return CheckFacts(head, tuple(runs), combined)
+
+    def _judge(
+        self,
+        repo: str,
+        head: str,
+        runs: list[dict[str, Any]],
+        combined: dict[str, Any],
+        required_checks: Sequence[str],
+    ) -> CIResult:
+        from lib.evidence.ci import classify_failure
+
         runs = _latest_attempts(runs)
         keep = [True] * len(runs)
         if any(
@@ -1116,7 +1163,7 @@ class GitHubReviewActions:
                 passed = True
             elif conclusion not in _CHECK_NOT_RUN:
                 raise GitHubAdapterError(f"check run {name} concluded {conclusion!r}")
-        if total:
+        if combined["total_count"]:
             state = combined.get("state")
             if state in ("failure", "error"):
                 cause, signal = classify_failure(state, ())
@@ -1608,6 +1655,83 @@ class LinearReviewActions(GitHubReviewActions):
         return None
 
 
+@dataclass(frozen=True)
+class CheckFacts:
+    head: str
+    runs: tuple[dict[str, Any], ...]
+    combined: dict[str, Any]
+
+
+def _rollup_run(node: Mapping[str, Any]) -> dict[str, Any] | None:
+    suite = node.get("checkSuite") or {}
+    run_id = _int(node.get("databaseId"))
+    suite_id = _int(suite.get("databaseId"))
+    app_id = _int((suite.get("app") or {}).get("databaseId"))
+    if run_id is None or suite_id is None or app_id is None:
+        return None
+    status = str(node.get("status")).lower()
+    conclusion = node.get("conclusion")
+    if conclusion is not None:
+        conclusion = str(conclusion).lower()
+    if status not in _CHECK_STATUSES or conclusion not in _CHECK_CONCLUSIONS:
+        return None
+    return {
+        "id": run_id,
+        "name": node["name"],
+        "status": status,
+        "conclusion": conclusion,
+        "started_at": node.get("startedAt"),
+        "completed_at": node.get("completedAt"),
+        "details_url": node.get("detailsUrl"),
+        "output": {"title": node.get("title"), "summary": node.get("summary")},
+        "app": {"id": app_id},
+        "check_suite": {"id": suite_id},
+    }
+
+
+def check_facts_from_rollup(head: str, commit: Mapping[str, Any]) -> CheckFacts | None:
+    if commit.get("oid") != head or "statusCheckRollup" not in commit:
+        return None
+    rollup = commit["statusCheckRollup"]
+    if rollup is None:
+        return CheckFacts(head, (), {"total_count": 0, "state": "pending", "statuses": []})
+    contexts = rollup.get("contexts") or {}
+    nodes = contexts.get("nodes")
+    if (contexts.get("pageInfo") or {}).get("hasNextPage") is not False:
+        return None
+    if not isinstance(nodes, list) or len(nodes) != _int(contexts.get("totalCount")):
+        return None
+
+    runs = []
+    statuses = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            return None
+        if node.get("__typename") == "CheckRun":
+            run = _rollup_run(node)
+            if run is None:
+                return None
+            runs.append(run)
+        elif node.get("__typename") == "StatusContext":
+            state = str(node.get("state")).lower()
+            if state not in _CONTEXT_STATES:
+                return None
+            statuses.append({"context": node["context"], "state": state, "created_at": node["createdAt"]})
+        else:
+            return None
+
+    runs.sort(key=lambda run: run["id"], reverse=True)
+    states = {status["state"] for status in statuses}
+    if states & {"failure", "error"}:
+        combined_state = "failure"
+    elif not states or "pending" in states:
+        combined_state = "pending"
+    else:
+        combined_state = "success"
+    combined = {"total_count": len(statuses), "state": combined_state, "statuses": statuses}
+    return CheckFacts(head, tuple(runs), combined)
+
+
 _NON_PR_EVENTS = frozenset({"workflow_dispatch", "schedule"})
 _WORKFLOW_RUNS_SHORT_READ = object()
 
@@ -1922,18 +2046,12 @@ def _route(args: Sequence[str]) -> str:
     return f"{method} {route or '<route>'}"
 
 
-def _whole_fingerprint(pull: dict[str, Any]) -> bool:
-    commits = pull.get("commits") or {}
-    rollups = [
-        ((node or {}).get("commit") or {}).get("statusCheckRollup")
-        for node in commits.get("nodes") or ()
+def _pull_chunks(numbers: Sequence[str]) -> list[list[str]]:
+    wanted = list(dict.fromkeys(_number(number) for number in numbers))
+    return [
+        wanted[start : start + PULL_BATCH_SIZE]
+        for start in range(0, len(wanted), PULL_BATCH_SIZE)
     ]
-    connections = [pull.get("labels"), *(rollup.get("contexts") for rollup in rollups if rollup)]
-    return all(
-        isinstance(connection, dict)
-        and (connection.get("pageInfo") or {}).get("hasNextPage") is False
-        for connection in connections
-    )
 
 
 def _error_aliases(document: dict[str, Any]) -> set[str | None]:

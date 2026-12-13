@@ -106,10 +106,11 @@ harness exited without `orch job done`) hands the job to T6 at once too.
 
 Each job gets exactly one handoff: the claim records this waiter on the
 job's slot (DevicePool.claim `autostart`), so only this waiter's own `orch
-job run` may run the job and only that run may `orch job done` it (lib/cli.py,
-lib/placed_run.py). One waiter runs per bot: it holds the bot's waiter lock
-for its whole life (`hold_waiter_lock`), and a plain `orch wait` for the bot
-is refused while it does. A waiter that dies between a claim and the start leaves a
+job run` may run the job and only that run may `orch job done` it
+(lib/commands/job_run.py, lib/commands/job.py, lib/placed_run.py). One
+waiter runs per bot: it holds the bot's waiter lock for its whole life
+(`hold_waiter_lock`), and a plain `orch wait` for the bot is refused while
+it does. A waiter that dies between a claim and the start leaves a
 claimed job, which the poller requeues after release_claimed_minutes (#77).
 
 Drain (#219): while the drain marker (`drain`, the state directory's

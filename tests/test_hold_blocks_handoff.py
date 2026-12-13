@@ -252,6 +252,7 @@ def test_the_queue_merges_the_cleared_factory_repo_pr_at_the_head(tmp_path: Path
     board.factory, _ = root_config()
     pr = board.open("42", sha(1))
     pr.changed_files = ("orch.yml",)
+    pr.orch_yml_trust_changed = True
     board.build_and_approve(pr)
     assert board.state("42")["workflow_state"] == "awaiting-ok"
     assert board.actions.handoffs == []
@@ -461,6 +462,7 @@ def test_the_queue_does_not_merge_on_a_stale_ok_edited_to_the_head(tmp_path: Pat
     board.factory, _ = root_config()
     pr = board.open("42", sha(1))
     pr.changed_files = ("orch.yml",)
+    pr.orch_yml_trust_changed = True
     board.build_and_approve(pr)
     board.post(pr, "ok-1", OK.format(head=sha(1)), MAX)
     pr.comments[-1] = edited(pr.comments[-1])

@@ -21,7 +21,7 @@ from typing import Any, Final, Literal, NamedTuple, TypeVar, cast
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from lib import journeys, verify_upkeep, worktrees
+from lib import journeys, orch_yml, verify_upkeep, worktrees
 from lib.dispatch.cycle_clock import CallKind, CycleClock
 from lib.dispatch.types import (
     CIChange,
@@ -54,8 +54,9 @@ from lib.github_actions import (
     GhResult,
     GitHubReviewActions,
     LinearReviewActions,
+    PULL_BATCH_SIZE,
     PULL_FILES_LIMIT,
-    PULL_FINGERPRINT_CHUNK,
+    PartialPullStates,
     Runner,
     _route,
     rate_limited,
@@ -63,7 +64,7 @@ from lib.github_actions import (
 )
 from lib.github_app_token import BrokerError, owner_from_args, reads_prefix
 from lib.github_http import GitHubHttp, MAX_READ_WORKERS
-from lib.hold import FACTORY_MD, glob_matches
+from lib.hold import FACTORY_MD, ORCH_YML, glob_matches
 from lib.intake_live import GitHubIntakeClient
 from lib.linear_webhook import DirtyRow, missed_delivery
 from lib.orch_yml import LINEAR_POLL_SECONDS, OrchConfig, Project, resolve_job_timeout
@@ -108,6 +109,7 @@ from lib.poll.cache import (
     quota_state,
     reusable,
 )
+from lib.poll.graphql import PullSnapshot, fetch_snapshots
 from lib.poll.errors import (
     FactoryParseError,
     GhHttpError,
@@ -259,9 +261,9 @@ _TrackedRead = TrackedTicket | None | Literal["deferred"]
 
 @dataclass
 class _ProbeChunk:
-    numbers: list[str]
+    refs: list[tuple[TicketRef, str]]
     seconds: float
-    fingerprints: dict[str, str] | None
+    snapshots: dict[str, PullSnapshot] | None
 
 
 @dataclass
@@ -1092,36 +1094,31 @@ class LivePollSource:
         busy = _RepoBusyTime(self.tracked_read_budget_seconds, self.read_deadline_seconds, self.clock)
         prewarms = self._prewarm(known, urgent)
         walk = self._ordered_reads(len(known))
-        probes: dict[tuple[str, str], str] = {}
+        probes: dict[tuple[str, str], PullSnapshot] = {}
         try:
             for index, (ref, project) in enumerate(known):
                 first_closed_read = ref in urgent
                 repo = ref.repo.lower()
+                warm = prewarms[repo]
+                self._take_probe(ref, project, warm, busy, probes)
                 if ref.tracker != "github":
                     walk.drain()
                     cursor = self._linear_tracked_cursor
                     try:
                         walk.outcomes[index] = _outcome(
                             lambda item: self._read_tracked(*item),
-                            (ref, project, busy, busy.start(repo, urgent=first_closed_read)),
+                            (
+                                ref,
+                                project,
+                                busy,
+                                busy.start(repo, urgent=first_closed_read),
+                                probes.get((repo, ref.ticket_id)),
+                            ),
                         )
                     finally:
                         if first_closed_read:
                             self._linear_tracked_cursor = cursor
                     continue
-                warm = prewarms[repo]
-                if warm.chunks and warm.chunks[0].numbers[0] == ref.ticket_id:
-                    chunk = warm.chunks.pop(0)
-                    if not busy.charge(repo, chunk.seconds):
-                        warm.chunks.clear()
-                    elif chunk.fingerprints is None:
-                        warm.chunks.clear()
-                        self._defer(f"GitHub probe failed for {project.repo}, read in full")
-                    else:
-                        probes.update(
-                            ((repo, number), fingerprint)
-                            for number, fingerprint in chunk.fingerprints.items()
-                        )
                 walk.reserve()
                 walk.start(
                     index,
@@ -1166,32 +1163,36 @@ class LivePollSource:
     ) -> dict[str, _Prewarm]:
         refs: dict[str, tuple[Project, list[TicketRef]]] = {}
         for ref, project in known:
-            if ref.tracker == "github":
-                refs.setdefault(ref.repo.lower(), (project, []))[1].append(ref)
+            refs.setdefault(ref.repo.lower(), (project, []))[1].append(ref)
         prewarms: dict[str, _Prewarm] = {}
         for repo, (project, repo_refs) in refs.items():
-            wanted = [ref.ticket_id for ref in repo_refs if self._wants_probe(ref)]
+            wanted = [
+                (ref, number)
+                for ref in repo_refs
+                if (number := self._probe_target(project.repo, ref)) is not None
+            ]
             chunks = [
-                wanted[at : at + PULL_FINGERPRINT_CHUNK]
-                for at in range(0, len(wanted), PULL_FINGERPRINT_CHUNK)
+                wanted[at : at + PULL_BATCH_SIZE]
+                for at in range(0, len(wanted), PULL_BATCH_SIZE)
             ]
             warm = prewarms[repo] = _Prewarm(0.0, None, [])
             spent = 0.0
-            if chunks and chunks[0][0] == repo_refs[0].ticket_id:
+            if chunks and chunks[0][0][0] == repo_refs[0]:
                 spent += self._probe(project, chunks.pop(0), warm)
+            first = next((ref for ref in repo_refs if ref.tracker == "github"), None)
             left = (
                 self.read_deadline_seconds
-                if repo_refs[0] in urgent
+                if first in urgent
                 else self.tracked_read_budget_seconds - spent
             )
-            if left > 0:
+            if first is not None and left > 0:
                 spent += self._prewarm_factory(project, left, warm)
-            for numbers in chunks:
+            for chunk in chunks:
                 if spent >= self.tracked_read_budget_seconds or (
-                    warm.chunks and warm.chunks[-1].fingerprints is None
+                    warm.chunks and warm.chunks[-1].snapshots is None
                 ):
                     break
-                spent += self._probe(project, numbers, warm)
+                spent += self._probe(project, chunk, warm)
         return prewarms
 
     def _prewarm_factory(self, project: Project, left: float, warm: _Prewarm) -> float:
@@ -1207,16 +1208,43 @@ class LivePollSource:
             warm.factory_seconds = self.clock() - started
         return warm.factory_seconds
 
-    def _probe(self, project: Project, numbers: list[str], warm: _Prewarm) -> float:
+    def _probe(
+        self, project: Project, refs: list[tuple[TicketRef, str]], warm: _Prewarm
+    ) -> float:
         started = self.clock()
-        found: dict[str, str] | None
+        found: dict[str, PullSnapshot] | None
         try:
-            found = self.github.pull_fingerprints(project.repo, numbers)
+            found = fetch_snapshots(self.github, project.repo, [number for _, number in refs])
         except Exception:
             found = None
         seconds = self.clock() - started
-        warm.chunks.append(_ProbeChunk(numbers, seconds, found))
+        warm.chunks.append(_ProbeChunk(refs, seconds, found))
         return seconds
+
+    def _take_probe(
+        self,
+        ref: TicketRef,
+        project: Project,
+        warm: _Prewarm,
+        busy: _RepoBusyTime,
+        probes: dict[tuple[str, str], PullSnapshot],
+    ) -> None:
+        if not warm.chunks or warm.chunks[0].refs[0][0] != ref:
+            return
+        repo = ref.repo.lower()
+        chunk = warm.chunks.pop(0)
+        if not busy.charge(repo, chunk.seconds):
+            warm.chunks.clear()
+        elif chunk.snapshots is None:
+            warm.chunks.clear()
+            if any(item.tracker == "github" for item, _ in chunk.refs):
+                self._defer(f"GitHub probe failed for {project.repo}, read in full")
+        else:
+            probes.update(
+                ((repo, item.ticket_id), chunk.snapshots[number])
+                for item, number in chunk.refs
+                if number in chunk.snapshots
+            )
 
     def _read_tracked(
         self,
@@ -1224,7 +1252,7 @@ class LivePollSource:
         project: Project,
         busy: _RepoBusyTime,
         deadline: float | None,
-        probed: str | None = None,
+        snapshot: PullSnapshot | None = None,
         carried: float = 0.0,
         factory_error: Exception | None = None,
     ) -> _TrackedRead:
@@ -1239,7 +1267,7 @@ class LivePollSource:
                 raise factory_error
             if carried:
                 self._require_budget()
-            ticket = self._tracked_ticket(ref, project, probed)
+            ticket = self._tracked_ticket(ref, project, snapshot)
         except _TerminalTicket:
             raise
         except Exception as exc:
@@ -1252,13 +1280,16 @@ class LivePollSource:
                 self._defer(f"tracked-read budget deferred {project.repo}")
         return None if self._read_budget.spent else ticket
 
-    def _wants_probe(self, ref: TicketRef) -> bool:
-        repo = ref.repo.lower()
-        return (
-            ref.tracker == "github"
-            and (repo, ref.ticket_id) in self._last_reads
-            and ("github", repo, ref.ticket_id) not in self._ticket_cache
+    def _probe_target(self, repo: str, ref: TicketRef) -> str | None:
+        key = (repo.lower(), ref.ticket_id)
+        read_before = (
+            key in self._last_reads
+            if ref.tracker == "github"
+            else ref.tracker == "linear" and ref.ticket_id in self._linear_branch_pulls
         )
+        if ref.closed or not read_before or (ref.tracker, *key) in self._ticket_cache:
+            return None
+        return self._probe_number(repo, ref)
 
     def closed_pulls(self, refs: tuple[TicketRef, ...]) -> frozenset[tuple[str, str]]:
         projects = {project.repo.lower(): project for project in self.config.projects}
@@ -1288,10 +1319,12 @@ class LivePollSource:
         for repo, numbers in wanted.items():
             try:
                 states = self.github.pull_states(projects[repo].repo, list(numbers))
-            except Exception:
+            except Exception as exc:
                 failed.add(repo)
                 self._defer(f"GitHub closed probe failed for {projects[repo].repo}")
-                continue
+                if not isinstance(exc, PartialPullStates):
+                    continue
+                states = exc.states
             for number, state in states.items():
                 for ticket_id in numbers[number]:
                     if state == "OPEN":
@@ -1424,7 +1457,7 @@ class LivePollSource:
         self,
         ref: TicketRef,
         project: Project,
-        probed: str | None = None,
+        snapshot: PullSnapshot | None = None,
     ) -> TrackedTicket | None:
         if ref.tracker == "linear":
             cached = ref.ticket_id in self._linear_issue_cache
@@ -1452,6 +1485,7 @@ class LivePollSource:
                 allow_merged=ref.allow_merged,
                 uncached=ref.closed,
                 known_pr=ref.pr_number,
+                snapshot=snapshot,
             )
         if ref.tracker != "github":
             return None
@@ -1460,7 +1494,7 @@ class LivePollSource:
             self._factory(project),
             ref.ticket_id,
             allow_merged=ref.allow_merged,
-            probed=probed,
+            snapshot=snapshot,
             uncached=ref.closed,
         )
 
@@ -2211,7 +2245,7 @@ class LivePollSource:
         allow_merged: bool = False,
         comments: tuple[Comment, ...] | None = None,
         listed: dict[str, Any] | None = None,
-        probed: str | None = None,
+        snapshot: PullSnapshot | None = None,
         uncached: bool = False,
     ) -> TrackedTicket:
         default_branch = factory.base_branch
@@ -2233,22 +2267,19 @@ class LivePollSource:
             if fresh or uncached or probe_failed
             else self._last_reads.get((project.repo.lower(), number))
         )
+        probed = None if snapshot is None else snapshot.fingerprint
         if (
             not reusable(last, probed, read_at)
             or bool(last.hold_inputs) != factory.configured_hold_applies
             or last.required_checks != _required_checks_for(factory, last.pull)
         ):
             last = None
-        if last is None:
-            # gh's --cache could serve a body older than the probe, which
-            # would then be stored under the probe's fingerprint.
-            pull = self._github_pull(
-                project.repo,
-                number,
-                fresh=fresh or uncached or probe_failed or probed is not None,
-            )
-        else:
+        if last is not None:
             pull = last.pull
+        elif snapshot is not None:
+            pull = dict(snapshot.pull)
+        else:
+            pull = self._github_pull(project.repo, number, fresh=fresh or uncached or probe_failed)
         merged = pull.get("merged") is True
         head = _pr_head(pull, project.repo, number)
         if merged and not fresh:
@@ -2274,9 +2305,16 @@ class LivePollSource:
                     if listed is None
                     else self._comments_for(project.repo, number, listed)
                 )
-            hold_inputs = self._hold_inputs(project.repo, number, factory, pull)
+            hold_inputs = self._hold_inputs(
+                project.repo, number, factory, pull, labels=None if snapshot is None else snapshot.labels
+            )
             required_checks = _required_checks_for(factory, pull)
-            ci = self.github.ci_status(project.repo, head, required_checks=required_checks)
+            ci = self.github.ci_status(
+                project.repo,
+                head,
+                required_checks=required_checks,
+                facts=None if snapshot is None else snapshot.checks,
+            )
             reviews = self._reviews(project.repo, number, factory)
             if not fresh and None not in hold_inputs.values():
                 self._last_reads[(project.repo.lower(), number)] = LastRead(
@@ -2461,6 +2499,8 @@ class LivePollSource:
         number: str,
         factory: FactoryConfig,
         pull: Mapping[str, Any],
+        *,
+        labels: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Issue #86: labels, diff paths and label events for a hold.
 
@@ -2474,7 +2514,7 @@ class LivePollSource:
         if not factory.configured_hold_applies:
             return {}
         reads = {
-            "labels": self.github.pull_labels,
+            "labels": self.github.pull_labels if labels is None else lambda r, n: labels,
             "changed_files": lambda r, n: self._per_head(
                 "files", r, n, pull, lambda: self.github.pull_files(r, n)
             ),
@@ -2490,6 +2530,9 @@ class LivePollSource:
         found["factory_md_trust_changed"] = self._factory_md_trust_changed(
             repo, number, pull, found["changed_files"]
         )
+        found["orch_yml_trust_changed"] = self._orch_yml_trust_changed(
+            repo, number, pull, found["changed_files"]
+        )
         return found
 
     def _factory_md_trust_changed(
@@ -2499,29 +2542,49 @@ class LivePollSource:
         pull: Mapping[str, Any],
         changed_files: Sequence[str] | None,
     ) -> bool | None:
+        return self._trust_changed(repo, number, pull, changed_files, FACTORY_MD, trust_front_matter_changed)
+
+    def _orch_yml_trust_changed(
+        self,
+        repo: str,
+        number: str,
+        pull: Mapping[str, Any],
+        changed_files: Sequence[str] | None,
+    ) -> bool | None:
+        return self._trust_changed(repo, number, pull, changed_files, ORCH_YML, orch_yml.trust_changed)
+
+    def _trust_changed(
+        self,
+        repo: str,
+        number: str,
+        pull: Mapping[str, Any],
+        changed_files: Sequence[str] | None,
+        path: str,
+        compare: Callable[[str | None, str | None], bool | None],
+    ) -> bool | None:
         if changed_files is None:
             return None
-        if FACTORY_MD not in changed_files:
+        if path not in changed_files:
             return False
 
-        def read() -> bool:
+        def read() -> bool | None:
             base = _object(pull.get("base") or {}, "GitHub pull request base").get("sha")
             if not isinstance(base, str):
                 raise PollSourceError(f"{repo}#{number} has no base sha")
-            return trust_front_matter_changed(
-                self._factory_text_at(repo, base),
-                self._factory_text_at(repo, _pr_head(pull, repo, number)),
+            return compare(
+                self._text_at(repo, path, base),
+                self._text_at(repo, path, _pr_head(pull, repo, number)),
             )
 
         try:
-            return self._per_head("factory-trust", repo, number, pull, read)
+            return self._per_head(f"{path}-trust", repo, number, pull, read)
         except Exception as exc:
             self._record(repo, number, exc)
             return None
 
-    def _factory_text_at(self, repo: str, sha: str) -> str | None:
+    def _text_at(self, repo: str, path: str, sha: str) -> str | None:
         try:
-            return self._factory_text(repo, sha)
+            return self._content_text(repo, path, sha)
         except GhHttpError as exc:
             if exc.status == 404:
                 return None
@@ -2604,6 +2667,7 @@ class LivePollSource:
         allow_merged: bool = False,
         uncached: bool = False,
         known_pr: str | None = None,
+        snapshot: PullSnapshot | None = None,
     ) -> TrackedTicket:
         identifier = issue.get("identifier")
         if not isinstance(identifier, str) or not identifier:
@@ -2648,9 +2712,13 @@ class LivePollSource:
         pull: Mapping[str, Any] = {}
         reviews: tuple[PullReview, ...] = ()
         stack = None
+        if snapshot is not None and snapshot.number != pr_number:
+            snapshot = None
         if pr_number is not None:
-            pull = self._github_pull(
-                project.repo, pr_number, fresh=fresh or uncached or probe_failed
+            pull = (
+                self._github_pull(project.repo, pr_number, fresh=fresh or uncached or probe_failed)
+                if snapshot is None
+                else dict(snapshot.pull)
             )
             if (stack := self._stack(project.repo, identifier, pull)) is not None:
                 factory = replace(factory, base_branch=stack.branch)
@@ -2668,7 +2736,10 @@ class LivePollSource:
                 )
             pr_title = _open_title(pull)
             raw = self.github.ci_status(
-                project.repo, head, required_checks=_required_checks_for(factory, pull)
+                project.repo,
+                head,
+                required_checks=_required_checks_for(factory, pull),
+                facts=None if snapshot is None else snapshot.checks,
             )
             ci[head] = self._gated_ci(
                 project.repo, identifier, pr_number, factory, pull, raw, {}, fresh=fresh
@@ -2688,7 +2759,13 @@ class LivePollSource:
                 PollSourceError("Linear issue has no linked GitHub PR"),
             )
         hold = (
-            self._hold_inputs(project.repo, pr_number, factory, pull)
+            self._hold_inputs(
+                project.repo,
+                pr_number,
+                factory,
+                pull,
+                labels=None if snapshot is None else snapshot.labels,
+            )
             if pr_number is not None
             else {}
         )

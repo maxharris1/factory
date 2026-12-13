@@ -70,6 +70,8 @@ this key, never the Review prose.
 review.break_glass is an optional boolean that defaults to false (issue #4600).
 It permits a focused first review for confirmed incident and main fixes.
 Changing this key requires trust approval.
+The break-glass brief offers [follow-up] only when filing is active for
+that round. Filing in round 1 requires review.block_on: user-impact.
 
 hold is optional (issue #86): a mapping with label (default
 factory:hold), approver (default max, a GitHub login) and paths (a list

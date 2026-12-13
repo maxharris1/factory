@@ -1,14 +1,19 @@
-"""orch eval-report, eval-corpus, log-message, linear-webhook, usage, accounts, maint-weekly and wait-brief handlers."""
+"""orch eval-report, eval-corpus, log-message, linear-webhook, usage, accounts,
+maint-weekly, wait-brief, security-scan and classify handlers.
+"""
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import getpass
 import json
+import math
 import os
 import signal
 import sqlite3
+import stat
 import sys
 import time
 from dataclasses import asdict
@@ -19,6 +24,7 @@ from typing import get_args
 from lib import (
     account_doctor,
     account_home,
+    change_classifier,
     health,
     linear_webhook,
     maint_weekly,
@@ -103,6 +109,16 @@ def _eval_report(argv: list[str]) -> int:
     return 0
 
 
+def _finite_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid float value: {text!r}") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be a finite number: {text!r}")
+    return value
+
+
 def _eval_corpus(argv: list[str]) -> int:
     if argv[:1] == ["export"]:
         parser = _Parser(prog="orch eval-corpus export", add_help=True)
@@ -123,8 +139,8 @@ def _eval_corpus(argv: list[str]) -> int:
     parser = _Parser(prog="orch eval-corpus score", add_help=True)
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--predictions", type=Path, required=True)
-    parser.add_argument("--min-recall", type=float)
-    parser.add_argument("--max-fp-rate", type=float)
+    parser.add_argument("--min-recall", type=_finite_float)
+    parser.add_argument("--max-fp-rate", type=_finite_float)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv[1:])
     try:
@@ -514,6 +530,79 @@ def _wait_brief(argv: list[str]) -> int:
     return 0
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _reserve(fd: int, size: int) -> None:
+    fallocate = getattr(os, "posix_fallocate", None)
+    if fallocate is not None:
+        try:
+            fallocate(fd, 0, size)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EOPNOTSUPP, errno.EINVAL):
+                raise
+    os.ftruncate(fd, size)
+
+
+def _read_same_file(path: Path, expected: os.stat_result) -> bytes:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if not os.path.samestat(os.fstat(fd), expected):
+            raise OSError(errno.ESTALE, "--out changed while it was opened", str(path))
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            return handle.read()
+    finally:
+        os.close(fd)
+
+
+def _write_predictions(out: Path, db: Path, records: list[dict]) -> None:
+    """Rewrite --out in place so it keeps its inode, mode, owner, ACL and xattrs.
+
+    The previous bytes are read first, so an unreadable destination fails before any byte changes. The new
+    size is reserved before writing, so a full disk fails with the previous file intact. A later write
+    error puts the previous bytes back; a new file is removed.
+    """
+    if out.exists() and out.samefile(db):
+        raise ValueError("--out must differ from --db")
+    data = "".join(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n" for record in records).encode()
+    try:
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        created = True
+    except FileExistsError:
+        fd = os.open(out, os.O_WRONLY)
+        created = False
+    try:
+        current = os.fstat(fd)
+        if not stat.S_ISREG(current.st_mode):
+            _write_all(fd, data)
+            return
+        previous = b"" if created else _read_same_file(out, current)
+        started = False
+        try:
+            if len(data) > current.st_size:
+                _reserve(fd, len(data))
+            started = True
+            _write_all(fd, data)
+            os.ftruncate(fd, len(data))
+        except BaseException:
+            with contextlib.suppress(OSError):
+                if created:
+                    out.unlink()
+                elif not started:
+                    os.ftruncate(fd, current.st_size)
+                else:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _write_all(fd, previous)
+                    os.ftruncate(fd, len(previous))
+            raise
+    finally:
+        os.close(fd)
+
+
 def _security_scan(argv: list[str]) -> int:
     from lib.redact import redact
 
@@ -537,11 +626,7 @@ def _security_scan(argv: list[str]) -> int:
             uri = args.db.resolve().as_uri() + "?mode=ro"
             with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
                 records = security_scan.prediction_records(connection)
-            if args.out.exists() and args.out.samefile(args.db):
-                raise ValueError("--out must differ from --db")
-            with args.out.open("w", encoding="utf-8", newline="\n") as handle:
-                for record in records:
-                    handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+            _write_predictions(args.out.resolve(), args.db.resolve(), records)
         except (sqlite3.Error, OSError, ValueError) as exc:
             return fail(exc)
         print(f"predictions={len(records)}")
@@ -579,3 +664,71 @@ def _security_scan(argv: list[str]) -> int:
         f"failed={summary.failed} interrupted={summary.interrupted} deleted={summary.deleted}"
     )
     return 0
+
+
+def _classify(argv: list[str]) -> int:
+    from lib.redact import redact
+
+    parser = _Parser(prog="orch classify", allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    drain = commands.add_parser("drain", allow_abbrev=False)
+    drain.add_argument("--db", type=Path)
+    drain.add_argument("--orch", type=Path, default=ROOT / "orch.yml")
+    compare = commands.add_parser("compare", allow_abbrev=False)
+    compare.add_argument("--db", type=Path, required=True)
+    compare.add_argument("--json", action="store_true")
+    compare.add_argument("--predictions-out", type=Path)
+    args = parser.parse_args(argv)
+    prog = f"orch classify {args.command}"
+
+    try:
+        if args.command == "compare":
+            _classify_compare(args.db, args.predictions_out, args.json)
+            return 0
+
+        config, findings = load_orch_yml(args.orch, allow_placeholders=True)
+        errors = [item for item in findings if item.severity == "error"]
+        if config is None or errors:
+            for item in errors or findings:
+                print(f"{prog}: {redact(item.format(str(args.orch)))}", file=sys.stderr)
+            return 1
+        settings = config.change_classifier
+        if not change_classifier.enabled(settings, os.environ):
+            print("classify disabled")
+            return 0
+        db = _db_path(args.db)
+        if not db.is_file():
+            raise ValueError(f"no database at {db}")
+        summary = change_classifier.drain(db, settings, os.environ)
+    except WaitError as exc:
+        print(f"{prog}: {redact(str(exc))}", file=sys.stderr)
+        return 2
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        print(f"{prog}: {redact(' '.join(str(exc).split()) or type(exc).__name__)}", file=sys.stderr)
+        return 1
+    if summary.busy:
+        print("busy")
+    else:
+        print(
+            f"ready={summary.ready} rejected={summary.rejected} failed={summary.failed} "
+            f"interrupted={summary.interrupted} deleted={summary.deleted}"
+        )
+    return 0
+
+
+def _classify_compare(db: Path, out: Path | None, as_json: bool) -> None:
+    if out is not None and out.exists() and out.samefile(db):
+        raise ValueError("--predictions-out must differ from --db")
+    uri = db.resolve(strict=True).as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
+        connection.execute("BEGIN")
+        counts = asdict(change_classifier.compare(connection))
+        records = change_classifier.prediction_records(connection) if out is not None else []
+    if out is not None:
+        with out.open("w", encoding="utf-8", newline="\n") as handle:
+            for record in records:
+                handle.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+    if as_json:
+        print(json.dumps(counts, sort_keys=True))
+    else:
+        print(" ".join(f"{name}={value}" for name, value in counts.items()))

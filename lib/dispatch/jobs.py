@@ -1320,8 +1320,8 @@ class JobsMixin:
         return job, detail
 
     def _t6(self, job: Job) -> None:
-        # One dispatcher runs T6 at a time: orch poll holds the single-poller
-        # flock (lib/cli.py _poll_lock), so these reads and writes do not race.
+        # One dispatcher runs T6 at a time: orch poll holds the single-poller flock
+        # (lib/commands/common.py _poll_lock), so these reads and writes do not race.
         if job.request.recipient == QA_RECIPIENT:
             self.qa.job_failed(job)
             return

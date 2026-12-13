@@ -309,6 +309,17 @@ def test_rebase_edges_are_charted() -> None:
     assert text.count("trusted kind=rebase, rebase-only fix") == len(REBASE_FROM)
 
 
+def test_rebase_return_edges_are_charted() -> None:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    chart = mmd_edges(text)
+    for state in set(REBASE_FROM) - {"review"}:
+        assert ("fixing", state) in CHART_TRANSITIONS
+        assert ("fixing", state) in chart
+    assert text.count("rebase changed nothing or retarget carried, approval restored") == 4
+    assert text.count("rebase done, back to capped") == 1
+    assert ("stuck", "updating") not in CHART_TRANSITIONS
+
+
 def test_convergence_labels_are_charted() -> None:
     text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
     names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
@@ -386,6 +397,56 @@ def test_visual_hold_labels_are_charted() -> None:
             if label in rest
         ]
         assert drawn == want
+
+
+def test_waiting_external_update_edges_are_charted() -> None:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    for edge in (("waiting-external", "updating"), ("updating", "waiting-external")):
+        assert edge in CHART_TRANSITIONS
+        assert edge in mmd_edges(text)
+    names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
+    for label, want in (
+        (
+            "PR waiting on an approver conflicts with base, update-from-main queued",
+            [("waiting-external", "updating")],
+        ),
+        (
+            "trivial update, approval carried, back to waiting on an approver",
+            [("updating", "waiting-external")],
+        ),
+        (
+            "update fails once, back to the queue state",
+            [("updating", "merge-queue"), ("updating", "waiting-external")],
+        ),
+    ):
+        drawn = sorted(
+            (names[a], names[b])
+            for a, b, rest in re.findall(r"^  s(\d+) --> s(\d+): (.+)$", text, re.MULTILINE)
+            if label in rest
+        )
+        assert drawn == want
+
+
+def test_update_exit_edges_are_charted() -> None:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    chart = mmd_edges(text)
+    exported = json.loads((ROOT / "model" / "transitions.json").read_text(encoding="utf-8"))
+    names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
+    arrows = re.findall(r"^  s(\d+) --> s(\d+): (.+)$", text, re.MULTILINE)
+    for edge, label in (
+        (("updating", "fixing"), "update's ready on red CI, CI fix"),
+        (("updating", "planning"), "trusted kind=go during an update, queue plan"),
+        (("updating", "building"), "trusted kind=go during an update, queue build"),
+        (("updating", "waiting-max"), "the update job asks a question"),
+        (("waiting-max", "updating"), "answer, the update resumes"),
+    ):
+        assert edge in CHART_TRANSITIONS
+        assert edge in chart
+        assert list(edge) in exported["transitions"]
+        assert [(names[a], names[b]) for a, b, rest in arrows if label in rest] == [edge]
+    assert ("updating", "abandoned", "PR closed unmerged") in {
+        (names[a], names[b], label) for a, b, label in arrows
+    }
 
 
 @pytest.mark.parametrize(

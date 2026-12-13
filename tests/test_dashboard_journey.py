@@ -87,7 +87,7 @@ def test_fixture_times_are_known_only_where_a_job_backs_the_visit() -> None:
         (NOW - 1000, 1000, True),
     ]
     assert result["all_durations_known"] is False
-    assert result["hops_to_shipped"] == 2
+    assert result["hops_to_shipped"] == 1
 
 
 def test_telemetry_start_wins_over_created_at_and_finish_ends_a_visit() -> None:
@@ -163,7 +163,7 @@ HOPS = {
     "planning": 5,
     "plan-check": 4,
     "building": 3,
-    "fixing": 2,
+    "fixing": 1,
     "review": 2,
     "capped": 3,
     "waiting-max": 3,

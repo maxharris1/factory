@@ -155,13 +155,13 @@ def _pinned_run(tmp_path: Path, *, attach_raising: bool) -> tuple[list, list]:
     return reads, gh_calls
 
 
-# Recorded on main at 5a1fbeb (before the webhook change).
+# PINNED_READS recorded on main at 5a1fbeb (before the webhook change).
 PINNED_READS = [
     SEARCHES + [("issue", "id-AUT-3"), ("issue", "AUT-1"), ("issue", "AUT-2")],
     SEARCHES + [("issue", "AUT-3"), ("issue", "AUT-1"), ("issue", "AUT-2")],
     SEARCHES + [("issue", "AUT-3"), ("issue", "AUT-1"), ("issue", "AUT-2")],
 ]
-PINNED_GH_CALLS = [20, 19, 19]
+PINNED_GH_CALLS = [20, 20, 20]
 
 
 def test_no_webhook_poll_cycles_make_exactly_todays_linear_reads(

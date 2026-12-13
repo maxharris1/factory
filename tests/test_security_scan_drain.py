@@ -1,5 +1,7 @@
 import json
 import os
+import resource
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -673,13 +675,50 @@ def test_cli_predictions_without_table_writes_empty_file(tmp_path: Path, capsys)
     assert out.read_bytes() == b""
 
 
-@pytest.mark.parametrize("case", ["missing-db", "out-is-db"])
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_FSIZE and SIGXFSZ are POSIX")
+def test_cli_predictions_failed_export_keeps_previous_file(db: sqlite3.Connection, tmp_path: Path) -> None:
+    db.execute(
+        "INSERT INTO security_scans (repo, ticket_id, head, status, input_json, surfaces_json, created_at, "
+        "updated_at) VALUES ('Org/repo', '1', 'abc', 'findings', '{}', '[]', 1, 1)"
+    )
+    db.commit()
+    # SQLite WAL makes even a read-only connection write -shm, so RLIMIT_FSIZE would fail there before the export runs.
+    db.execute("PRAGMA journal_mode=DELETE")
+    argv = ["security-scan", "predictions", "--db", str(tmp_path / "orch.db"), "--out", str(tmp_path / "predictions.jsonl")]
+    assert cli.main(argv) == 0
+    out = tmp_path / "predictions.jsonl"
+    good = out.read_bytes()
+
+    def tiny_file_limit() -> None:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (16, resource.RLIM_INFINITY))
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import sys; from lib import cli; sys.exit(cli.main(sys.argv[1:]))", *argv],
+        cwd=ROOT, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, preexec_fn=tiny_file_limit,
+        capture_output=True, text=True, timeout=60,
+    )
+
+    assert result.returncode == 1
+    assert result.stderr.startswith("orch security-scan predictions:")
+    assert "File too large" in result.stderr
+    assert out.read_bytes() == good
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["orch.db", "predictions.jsonl"]
+
+
+@pytest.mark.parametrize("case", ["missing-db", "out-is-db", "out-is-db-via-missing-dir", "out-is-db-via-symlink"])
 def test_cli_predictions_error_exits_1(db: sqlite3.Connection, tmp_path: Path, capsys, case) -> None:
+    path = tmp_path / "orch.db"
     if case == "missing-db":
         path = tmp_path / SENTINEL / "orch.db"
         out = tmp_path / "predictions.jsonl"
+    elif case == "out-is-db":
+        out = path
+    elif case == "out-is-db-via-missing-dir":
+        out = Path(f"{tmp_path}/missing/../orch.db")
     else:
-        path = out = tmp_path / "orch.db"
+        out = tmp_path / "link.db"
+        out.symlink_to(path)
     before = path.read_bytes() if path.exists() else None
 
     assert cli.main(["security-scan", "predictions", "--db", str(path), "--out", str(out)]) == 1
@@ -690,3 +729,207 @@ def test_cli_predictions_error_exits_1(db: sqlite3.Connection, tmp_path: Path, c
         assert not path.parent.exists() and not out.exists()
     else:
         assert path.read_bytes() == before
+        assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+def _predictions_argv(db: sqlite3.Connection, tmp_path: Path) -> list[str]:
+    db.execute(
+        "INSERT INTO security_scans (repo, ticket_id, head, status, input_json, surfaces_json, created_at, "
+        "updated_at) VALUES ('Org/repo', '1', 'abc', 'findings', '{}', '[]', 1, 1)"
+    )
+    db.commit()
+    return ["security-scan", "predictions", "--db", str(tmp_path / "orch.db"), "--out", str(tmp_path / "predictions.jsonl")]
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o604])
+def test_cli_predictions_refresh_keeps_destination_mode(db: sqlite3.Connection, tmp_path: Path, mode: int) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    out = tmp_path / "predictions.jsonl"
+    out.write_text("previous\n")
+    out.chmod(mode)
+    old_umask = os.umask(0o022)
+    try:
+        assert cli.main(argv) == 0
+    finally:
+        os.umask(old_umask)
+    assert out.read_text() != "previous\n"
+    assert out.stat().st_mode & 0o7777 == mode
+
+
+def test_cli_predictions_new_file_follows_umask(db: sqlite3.Connection, tmp_path: Path) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    old_umask = os.umask(0o077)
+    try:
+        assert cli.main(argv) == 0
+    finally:
+        os.umask(old_umask)
+    assert (tmp_path / "predictions.jsonl").stat().st_mode & 0o7777 == 0o600
+
+
+def test_cli_predictions_refresh_rewrites_destination_in_place(
+    db: sqlite3.Connection, tmp_path: Path, monkeypatch
+) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    out = tmp_path / "predictions.jsonl"
+    out.write_text("previous\n")
+    inode = out.stat().st_ino
+    before = sorted(p.name for p in tmp_path.iterdir())
+    real_write = os.write
+    seen: list[list[str]] = []
+
+    def write(fd, data):
+        seen.append(sorted(p.name for p in tmp_path.iterdir()))
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", write)
+    assert cli.main(argv) == 0
+    assert seen and all(names == before for names in seen)
+    assert out.stat().st_ino == inode
+    assert out.read_text().startswith('{"flagged":true')
+
+
+_ACL_ACCESS = "system.posix_acl_access"
+_ACL_DEFAULT = "system.posix_acl_default"
+_NOBODY = 65534
+
+
+def _acl(*entries: tuple[int, int, int]) -> bytes:
+    """Linux xattr form of a POSIX ACL: version 2, then (tag, perm, id) entries."""
+    undefined = 0xFFFFFFFF
+    body = b"".join(
+        tag.to_bytes(2, "little") + perm.to_bytes(2, "little") + (undefined if ident is None else ident).to_bytes(4, "little")
+        for tag, perm, ident in entries
+    )
+    return (2).to_bytes(4, "little") + body
+
+
+def _set_acl(path: Path, name: str, value: bytes) -> None:
+    try:
+        os.setxattr(path, name, value)
+    except OSError as exc:
+        pytest.skip(f"no POSIX ACLs here: {exc}")
+
+
+def _read_acl(path: Path) -> bytes | None:
+    try:
+        return os.getxattr(path, _ACL_ACCESS)
+    except OSError:
+        return None
+
+
+# USER_OBJ rw-, USER nobody ---, GROUP_OBJ r--, MASK r--, OTHER r--: mode 0644, but nobody may not read.
+_DENY_NOBODY = _acl((0x01, 6, None), (0x02, 0, _NOBODY), (0x04, 4, None), (0x10, 4, None), (0x20, 4, None))
+# USER_OBJ rw-, USER nobody r--, GROUP_OBJ r--, MASK r--, OTHER ---: new files in the directory let nobody read.
+_INHERIT_NOBODY_READ = _acl((0x01, 6, None), (0x02, 4, _NOBODY), (0x04, 4, None), (0x10, 4, None), (0x20, 0, None))
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="POSIX ACL xattrs are Linux")
+def test_cli_predictions_refresh_keeps_destination_acl(db: sqlite3.Connection, tmp_path: Path) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    out = tmp_path / "predictions.jsonl"
+    out.write_text("previous\n")
+    out.chmod(0o644)
+    _set_acl(out, _ACL_ACCESS, _DENY_NOBODY)
+
+    assert cli.main(argv) == 0
+    assert out.read_text() != "previous\n"
+    assert _read_acl(out) == _DENY_NOBODY
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="POSIX ACL xattrs are Linux")
+def test_cli_predictions_refresh_inherits_no_directory_acl(db: sqlite3.Connection, tmp_path: Path) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    out = tmp_path / "predictions.jsonl"
+    out.write_text("previous\n")
+    out.chmod(0o640)
+    _set_acl(tmp_path, _ACL_DEFAULT, _INHERIT_NOBODY_READ)
+
+    assert cli.main(argv) == 0
+    assert out.read_text() != "previous\n"
+    assert _read_acl(out) is None
+    assert out.stat().st_mode & 0o7777 == 0o640
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_FSIZE and SIGXFSZ are POSIX")
+def test_cli_predictions_failed_new_export_leaves_no_file(db: sqlite3.Connection, tmp_path: Path) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    db.execute("PRAGMA journal_mode=DELETE")
+
+    def tiny_file_limit() -> None:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (16, resource.RLIM_INFINITY))
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import sys; from lib import cli; sys.exit(cli.main(sys.argv[1:]))", *argv],
+        cwd=ROOT, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, preexec_fn=tiny_file_limit,
+        capture_output=True, text=True, timeout=60,
+    )
+
+    assert result.returncode == 1
+    assert "File too large" in result.stderr
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["orch.db"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores write permission bits")
+def test_cli_predictions_write_protected_destination_exits_1(db: sqlite3.Connection, tmp_path: Path, capsys) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    out = tmp_path / "predictions.jsonl"
+    out.write_text("previous\n")
+    out.chmod(0o444)
+
+    assert cli.main(argv) == 1
+    assert capsys.readouterr().err.startswith("orch security-scan predictions:")
+    assert out.read_text() == "previous\n"
+    assert out.stat().st_mode & 0o7777 == 0o444
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores read permission bits")
+def test_cli_predictions_unreadable_destination_fails_before_writing(db: sqlite3.Connection, tmp_path: Path, capsys) -> None:
+    argv = _predictions_argv(db, tmp_path)
+    out = tmp_path / "predictions.jsonl"
+    out.write_text("previous\n")
+    out.chmod(0o200)
+    try:
+        assert cli.main(argv) == 1
+    finally:
+        out.chmod(0o600)
+    assert capsys.readouterr().err.startswith("orch security-scan predictions:")
+    assert out.read_text() == "previous\n"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_FSIZE and SIGXFSZ are POSIX")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores read permission bits")
+def test_cli_predictions_failed_refresh_of_unreadable_destination_keeps_previous(
+    db: sqlite3.Connection, tmp_path: Path
+) -> None:
+    db.execute(
+        "INSERT INTO security_scans (repo, ticket_id, head, status, input_json, surfaces_json, created_at, "
+        "updated_at) VALUES ('Org/repo', '1', 'abc', 'clean', '{}', '[]', 1, 1)"
+    )
+    db.commit()
+    db.execute("PRAGMA journal_mode=DELETE")
+    out = tmp_path / "predictions.jsonl"
+    argv = ["security-scan", "predictions", "--db", str(tmp_path / "orch.db"), "--out", str(out)]
+    assert cli.main(argv) == 0
+    good = out.read_bytes()
+    db.execute("UPDATE security_scans SET status = 'findings'")
+    db.commit()
+    out.chmod(0o200)
+
+    def tiny_file_limit() -> None:
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (16, resource.RLIM_INFINITY))
+
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", "import sys; from lib import cli; sys.exit(cli.main(sys.argv[1:]))", *argv],
+            cwd=ROOT, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, preexec_fn=tiny_file_limit,
+            capture_output=True, text=True, timeout=60,
+        )
+    finally:
+        out.chmod(0o600)
+
+    assert result.returncode == 1
+    assert result.stderr.startswith("orch security-scan predictions:")
+    assert out.read_bytes() == good
