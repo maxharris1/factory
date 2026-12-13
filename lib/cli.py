@@ -198,9 +198,11 @@ eval-report --db PATH --baseline PATH
 eval-corpus export --db PATH [--since TIME] [--until TIME] [--repo PATH]
                    --out PATH
   Open an orch.db snapshot read-only and write sorted JSONL for tickets
-  shipped within the bounds (UTC, YYYY-MM-DDTHH:MM:SSZ). Clean tickets
-  need seven days of observation by --until or the latest transition.
-  --repo fills files and a missing summary from read-only git show.
+  shipped within the bounds (UTC, YYYY-MM-DDTHH:MM:SSZ). Clean and
+  overruled tickets are negative and need seven days of observation by
+  --until or the latest transition. --repo fills files and a missing
+  summary from read-only git show, and also mines git log for Revert
+  commits and 7-day same-file fix commits.
 
 eval-corpus score --corpus PATH --predictions PATH [--min-recall FLOAT]
                   [--max-fp-rate FLOAT] [--json]

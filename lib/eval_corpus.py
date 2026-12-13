@@ -2,19 +2,21 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from lib import epoch, eval_report, post_ship, report_measures, types
 from lib.handoff import HEAD_SHA
 from lib.redact import redact
 
 LABELS = frozenset({"positive", "negative"})
-SOURCES = frozenset({"revert", "main-fix", "regression-fix", "overruled-hold", "clean-shipped"})
+POSITIVE_SOURCES = frozenset({"revert", "main-fix", "regression-fix"})
+SOURCES = POSITIVE_SOURCES | {"overruled-false-positive", "clean-shipped"}
 RATIOS = ("recall", "precision", "f1", "fp_rate")
 
 
@@ -29,9 +31,9 @@ def _source(outcome: post_ship.Outcome, overruled: bool, cutoff: float) -> str |
         return "main-fix"
     if outcome.regressed:
         return "regression-fix"
-    if overruled:
-        return "overruled-hold"
-    return "clean-shipped" if outcome.settled_at <= cutoff else None
+    if outcome.settled_at > cutoff:
+        return None
+    return "overruled-false-positive" if overruled else "clean-shipped"
 
 
 def _overruled(connection: sqlite3.Connection, schema: post_ship.Schema) -> set[post_ship.Key]:
@@ -74,6 +76,78 @@ def _git_show(repo: Path, head: str) -> tuple[str, list[str]] | None:
     return subject, sorted(redact(name) for name in files if name)
 
 
+class _Commit(NamedTuple):
+    sha: str
+    at: float
+    subject: str
+    body: str
+    files: frozenset[str]
+
+
+_REVERTS = re.compile(r"This reverts commit ([0-9a-f]{7,40})", re.IGNORECASE)
+
+
+def _git_log(repo: Path, since: float, until: float) -> list[_Commit]:
+    try:
+        result = subprocess.run(
+            [
+                "git", "-C", str(repo), "log", "-z", "--no-renames", "--name-only",
+                "--format=%x1e%H%x1f%ct%x1f%s%x1f%b", f"--since=@{int(since)}", f"--until=@{int(until)}", "HEAD",
+            ],
+            capture_output=True,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            check=False,
+        )
+    except OSError:
+        return []
+    if result.returncode != 0:
+        return []
+    commits = []
+    for chunk in result.stdout.decode("utf-8", errors="replace").split("\x1e")[1:]:
+        header, _, names = chunk.partition("\0")
+        sha, at, subject, body = header.split("\x1f", 3)
+        files = frozenset(name for name in names.removeprefix("\n").split("\0") if name)
+        commits.append(_Commit(sha.lower(), float(at), subject, body, files))
+    return commits
+
+
+def _git_regressions(
+    repo: Path, ships: dict[post_ship.Key, float], heads: dict[post_ship.Key, str]
+) -> dict[post_ship.Key, bool]:
+    commits = _git_log(
+        repo,
+        min(ships.values()) - post_ship.OBSERVED_SECONDS,
+        max(ships.values()) + post_ship.OBSERVED_SECONDS,
+    )
+    by_sha = {commit.sha: commit for commit in commits}
+    shipped = {key: by_sha[heads[key].lower()] for key in ships if heads.get(key, "").lower() in by_sha}
+    shipped_shas = {commit.sha for commit in shipped.values()}
+    reverts: dict[post_ship.Key, bool] = {}
+    for commit in commits:
+        subject = commit.subject.strip()
+        in_window = [
+            (ship.at, key)
+            for key, ship in shipped.items()
+            if ship.at < commit.at <= ship.at + post_ship.OBSERVED_SECONDS
+        ]
+        if subject.lower().startswith("revert"):
+            reverted = [sha.lower() for sha in _REVERTS.findall(commit.body)]
+            for _, key in in_window:
+                ship = shipped[key]
+                if (
+                    any(ship.sha.startswith(sha) for sha in reverted)
+                    or f'"{ship.subject.strip()}"' in subject
+                    or key[1] in post_ship._references(subject, key[0])
+                ):
+                    reverts[key] = True
+        elif subject.lower().startswith(("fix(", "fix:")) and commit.sha not in shipped_shas:
+            sources = {path for path in commit.files if post_ship._is_source(path)}
+            overlapping = [(at, key) for at, key in in_window if sources & shipped[key].files]
+            if overlapping:
+                reverts.setdefault(max(overlapping)[1], False)
+    return reverts
+
+
 def export_records(
     db: Path, since: str | None = None, until: str | None = None, git_repo: Path | None = None
 ) -> list[dict]:
@@ -93,6 +167,14 @@ def export_records(
         overruled = _overruled(connection, schema)
         titles = _titles(connection, schema)
 
+    if git_repo is not None:
+        mined = _git_regressions(git_repo, ships, heads)
+        outcomes = [
+            outcome._replace(regressed=True, revert=outcome.revert or mined[outcome.key])
+            if outcome.key in mined
+            else outcome
+            for outcome in outcomes
+        ]
     records = []
     for outcome in sorted(outcomes, key=lambda item: item.key):
         source = _source(outcome, outcome.key in overruled, cutoff)
@@ -118,7 +200,7 @@ def export_records(
                 "repo": repo,
                 "ticket_id": ticket,
                 "head": head,
-                "label": "negative" if source == "clean-shipped" else "positive",
+                "label": "positive" if source in POSITIVE_SOURCES else "negative",
                 "source": source,
                 "files": files,
                 "summary": summary,
