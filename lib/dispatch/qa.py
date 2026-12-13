@@ -501,7 +501,7 @@ class QaCoordinator:
             if connection.execute(
                 "SELECT 1 FROM qa_runs WHERE repo = ? AND ticket_id = ? AND head = ? LIMIT 1",
                 (*key, head),
-            ).fetchone():
+            ).fetchone() or _waiver(connection, *key, head):
                 return
             baseline = _prior(
                 connection,
@@ -537,6 +537,9 @@ class QaCoordinator:
         now = self.queue.now()
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if _waiver(connection, *key, head):
+                connection.rollback()
+                return
             if isinstance(decision, NoRun):
                 connection.execute(
                     """
@@ -903,39 +906,7 @@ class QaCoordinator:
 
     def status(self, ticket: TrackedTicket, head: str) -> QaStatus:
         with self.connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT state, result, cause, reason, comment_id FROM qa_runs
-                WHERE repo = ? AND ticket_id = ? AND head = ? AND arm = 'primary'
-                ORDER BY rowid DESC
-                """,
-                (ticket.repo.lower(), ticket.ticket_id, head),
-            ).fetchall()
-            if not rows:
-                return Missing()
-            row = rows[0]
-            report_id, cause, carried = row["comment_id"], row["cause"], row["reason"] or ""
-            while row["result"] == "FAIL" and report_id is None and carried.startswith("carried:"):
-                source = connection.execute(
-                    "SELECT comment_id, cause, reason FROM qa_runs WHERE run_id = ?",
-                    (carried.removeprefix("carried:"),),
-                ).fetchone()
-                if source is None:
-                    break
-                report_id, cause, carried = source["comment_id"], source["cause"], source["reason"] or ""
-        match (row["state"], row["result"]):
-            case ("queued" | "running", _):
-                return Running()
-            case ("reported", "PASS" | "PARTIAL"):
-                return Covered(row["comment_id"])
-            case ("reported", None) if row["reason"] in COVERED_NO_RUN_REASONS:
-                return Covered()
-            case ("reported", "FAIL") if cause == "drift":
-                return Drifted(report_id or "")
-            case ("reported", "FAIL"):
-                return Failed(report_id or "")
-            case _:
-                return EnvFailed(sum(_env_failure(item) for item in rows))
+            return _status(connection, ticket.repo.lower(), ticket.ticket_id, head)
 
     def retry(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
         qa = ticket.factory.qa
@@ -1478,6 +1449,7 @@ class QaCoordinator:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, head),
             ).fetchone()
+            waiver = _waiver(connection, ticket.repo.lower(), ticket.ticket_id, head)
             visual_source = (
                 connection.execute(
                     """
@@ -1492,6 +1464,15 @@ class QaCoordinator:
                 if visual
                 else None
             )
+        if waiver is not None and (row is None or row["state"] not in OPEN_STATES):
+            note = f": {waiver['reason']}" if waiver["reason"] else ""
+            return {
+                "result": None,
+                "reason": "qa-waived",
+                "author": waiver["author"],
+                "note": waiver["reason"],
+                "summary": f"QA waived by {waiver['author']} at {head[:7]}{note}.",
+            }
         if row is not None and row["scope"] == "none":
             reason = (row["reason"] or "").removeprefix("rerun-qa:")
             if reason.startswith("carried:"):
@@ -1612,6 +1593,52 @@ def record_stale(connection: sqlite3.Connection, run_id: str, now: float) -> Non
         """,
         (now, run_id),
     )
+
+
+def _status(connection: sqlite3.Connection, repo: str, ticket_id: str, head: str) -> QaStatus:
+    rows = connection.execute(
+        """
+        SELECT state, result, cause, reason, comment_id FROM qa_runs
+        WHERE repo = ? AND ticket_id = ? AND head = ? AND arm = 'primary'
+        ORDER BY rowid DESC
+        """,
+        (repo, ticket_id, head),
+    ).fetchall()
+    if not any(row["state"] in OPEN_STATES for row in rows) and _waiver(connection, repo, ticket_id, head):
+        return Covered()
+    if not rows:
+        return Missing()
+    row = rows[0]
+    report_id, cause, carried = row["comment_id"], row["cause"], row["reason"] or ""
+    while row["result"] == "FAIL" and report_id is None and carried.startswith("carried:"):
+        source = connection.execute(
+            "SELECT comment_id, cause, reason FROM qa_runs WHERE run_id = ?",
+            (carried.removeprefix("carried:"),),
+        ).fetchone()
+        if source is None:
+            break
+        report_id, cause, carried = source["comment_id"], source["cause"], source["reason"] or ""
+    match (row["state"], row["result"]):
+        case ("queued" | "running", _):
+            return Running()
+        case ("reported", "PASS" | "PARTIAL"):
+            return Covered(row["comment_id"])
+        case ("reported", None) if row["reason"] in COVERED_NO_RUN_REASONS:
+            return Covered()
+        case ("reported", "FAIL") if cause == "drift":
+            return Drifted(report_id or "")
+        case ("reported", "FAIL"):
+            return Failed(report_id or "")
+        case _:
+            return EnvFailed(sum(_env_failure(item) for item in rows))
+
+
+def _waiver(connection: sqlite3.Connection, repo: str, ticket_id: str, head: str) -> sqlite3.Row | None:
+    return connection.execute(
+        "SELECT author, reason, comment_id, waived_at FROM qa_waivers"
+        " WHERE repo = ? AND ticket_id = ? AND head = ?",
+        (repo, ticket_id, head),
+    ).fetchone()
 
 
 def _prior(connection: sqlite3.Connection, where: str, args: tuple) -> Prior | None:
