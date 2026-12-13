@@ -419,6 +419,36 @@ def test_t6_auto_retry_enqueues_directly_on_enabled_reviewer_when_cursor_turned_
     assert detail["routing"]["reviewer"] == "codex"
 
 
+def test_t6_auto_retry_waits_for_routing_yml_when_it_cannot_load(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from lib.role_router import RoutingConfigError
+
+    dispatcher, queue, now, config = _rig(tmp_path, monkeypatch)
+    review = _enqueue_review(queue, recipient="cursor", builder="claude")
+    running = queue.claim("cursor")
+    assert running is not None and running.id == review.id
+    _save_settings(queue, config, CURSOR_REVIEW_OFF, now=now[0])
+    queue.finish(running.id, owner="cursor", handoff_comment_id=None)
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+
+    def broken():
+        raise RoutingConfigError("routing.yml: roles: [unclosed")
+
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", broken)
+    dispatcher.reconcile_jobs()
+
+    assert queue.claim("cursor") is None
+    assert [job.id for job in queue.unhandled_failures()] == [review.id]
+
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", lambda: config)
+    dispatcher.reconcile_jobs()
+
+    assert queue.claim("cursor") is None
+    retry = queue.claim("codex")
+    assert retry is not None and retry.request.attempt == 2
+
+
 @pytest.mark.parametrize(
     ("settings", "reviewer"),
     [

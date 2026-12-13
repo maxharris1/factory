@@ -545,11 +545,7 @@ class JobsMixin:
         if _detail_routing(request.detail) is None:
             return False
         with self._connect() as connection:
-            try:
-                central = helpers.central_routing()
-            except RoutingConfigError as error:
-                self._defer_routing_unavailable(error)
-                return False
+            central = helpers.central_routing()
             off_build = off_review = off_plan = frozenset()
             share_override = False
             if central is not None:
@@ -588,11 +584,7 @@ class JobsMixin:
             ).fetchone() is not None:
                 return False
             placeable = self._harness_placeability(connection, placement, now)
-            try:
-                central = helpers.central_routing()
-            except RoutingConfigError as error:
-                self._defer_routing_unavailable(error)
-                return False
+            central = helpers.central_routing()
             off_build = off_review = off_plan = frozenset()
             share_override = False
             if central is not None:
@@ -704,11 +696,7 @@ class JobsMixin:
         routing = _detail_routing(request.detail)
         if detail is None or routing is None:
             return request
-        try:
-            central = helpers.central_routing()
-        except RoutingConfigError as error:
-            self._defer_routing_unavailable(error)
-            return request
+        central = helpers.central_routing()
         if central is None:
             return request
         named_builder, named_reviewer = (
@@ -789,7 +777,12 @@ class JobsMixin:
             paused = lane_limit.paused_through(connection, now, serving)
         backed_off = self._backed_off_through()
         for job in self.queue.outstanding():
-            if job.state == "queued" and self._failover_exhausted(job, placement, now):
+            try:
+                if job.state == "queued" and self._failover_exhausted(job, placement, now):
+                    continue
+            except RoutingConfigError as error:
+                # Without routing.yml its failover is unknown: it stays queued, untimed.
+                self._defer_routing_unavailable(error)
                 continue
             if job.state == "queued" and (job.request.recipient in limited or account_held(job)):
                 self._restart_queue_wait(job, now)
@@ -1470,7 +1463,12 @@ class JobsMixin:
                 head=job.request.head,
                 detail=_retry_detail(job),
             )
-            request = self._retarget_disabled_retry(job, request, polled)
+            try:
+                request = self._retarget_disabled_retry(job, request, polled)
+            except RoutingConfigError as error:
+                # The retry may target a disabled harness: the failure waits for routing.yml.
+                self._defer_routing_unavailable(error)
+                return
             self.queue.enqueue_retry(
                 job.id,
                 request,

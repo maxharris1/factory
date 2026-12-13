@@ -481,3 +481,63 @@ def test_no_successor_when_every_fallback_is_unplaceable(rig):
     assert [(row.id, row.state) for row in rows] == [(original.id, "queued")]
     assert cancellations(queue) == []
     assert [row.dedupe_key for row in rows if row.dedupe_key.startswith("failover:")] == []
+
+
+def _routing_breaks(monkeypatch, *, on_calls):
+    from lib.dispatch import helpers
+    from lib.role_router import RoutingConfigError
+
+    good = helpers.central_routing
+    calls = [0]
+
+    def central_routing():
+        calls[0] += 1
+        if on_calls is None or calls[0] in on_calls:
+            raise RoutingConfigError("routing.yml: roles: [unclosed")
+        return good()
+
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", central_routing)
+    return good
+
+
+def deferrals(queue):
+    with queue.connect() as connection:
+        return [str(row[0]) for row in connection.execute("SELECT detail FROM poll_deferrals")]
+
+
+def test_a_routing_outage_keeps_an_exhausted_job_queued_past_its_timeout(rig, monkeypatch):
+    dispatcher, queue, now, _ = rig
+    original = enqueue(queue, "build")
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+    exhaust(dispatcher, queue, original, "refusal", now[0])
+    good = _routing_breaks(monkeypatch, on_calls=None)
+    now[0] += original.request.timeout_seconds
+
+    dispatcher.reconcile_jobs()
+
+    assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
+    assert len(deferrals(queue)) == 1
+
+    monkeypatch.setattr("lib.dispatch.helpers.central_routing", good)
+    dispatcher._routing_deferred = False
+    dispatcher.reconcile_jobs()
+
+    cancelled, replacement = jobs(queue)
+    assert cancelled.state == "cancelled" and replacement.state == "queued"
+    assert replacement.request.recipient != "claude"
+
+
+def test_a_routing_outage_inside_the_failover_transaction_defers_without_a_lock_wait(
+    rig, monkeypatch
+):
+    dispatcher, queue, now, _ = rig
+    monkeypatch.setattr("lib.queue.BUSY_TIMEOUT_SECONDS", 1)
+    original = enqueue(queue, "review", recipient="cursor")
+    dispatcher._polled[("owner/repo", "42")] = ticket(factory_config=ROUTED)
+    exhaust(dispatcher, queue, original, "lane", now[0])
+    _routing_breaks(monkeypatch, on_calls={2})
+
+    dispatcher.reconcile_jobs()
+
+    assert [(job.id, job.state) for job in jobs(queue)] == [(original.id, "queued")]
+    assert [d.startswith("routing.yml unavailable:") for d in deferrals(queue)] == [True]
