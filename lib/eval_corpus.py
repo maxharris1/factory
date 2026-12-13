@@ -112,23 +112,36 @@ def _git_log(repo: Path, since: float, until: float) -> list[_Commit]:
     return commits
 
 
-def _repo_slugs(repo: Path, ships: dict[post_ship.Key, float], heads: dict[post_ship.Key, str]) -> set[str]:
-    slugs = {key[0] for key in ships}
-    if len(slugs) <= 1:
-        return slugs
-    keys = [key for key in ships if HEAD_SHA.fullmatch(heads.get(key, "").lower())]
+_REMOTE = re.compile(r"github\.com[:/]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+
+
+def _git(repo: Path, *args: str, stdin: bytes = b"") -> str:
     try:
         result = subprocess.run(
-            ["git", "-C", str(repo), "cat-file", "--batch-check=%(objecttype)"],
-            input="".join(f"{heads[key].lower()}\n" for key in keys).encode(),
+            ["git", "-C", str(repo), *args],
+            input=stdin,
             capture_output=True,
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
             check=False,
         )
     except OSError:
-        return set()
-    found = result.stdout.decode("utf-8", errors="replace").splitlines()
-    return {key[0] for key, kind in zip(keys, found) if kind == "commit"}
+        return ""
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+def _repo_slugs(repo: Path, ships: dict[post_ship.Key, float], heads: dict[post_ship.Key, str]) -> set[str]:
+    slugs = {key[0] for key in ships}
+    if len(slugs) <= 1:
+        return slugs
+    remotes = {
+        match.group(1).lower()
+        for line in _git(repo, "config", "--get-regexp", r"^remote\..*\.url$").splitlines()
+        if (match := _REMOTE.search(line.partition(" ")[2].strip()))
+    }
+    keys = [key for key in ships if HEAD_SHA.fullmatch(heads.get(key, "").lower())]
+    wanted = "".join(f"{heads[key].lower()}\n" for key in keys).encode()
+    found = _git(repo, "cat-file", "--batch-check=%(objecttype)", stdin=wanted).splitlines()
+    return (slugs & remotes) | {key[0] for key, kind in zip(keys, found) if kind == "commit"}
 
 
 def _git_regressions(

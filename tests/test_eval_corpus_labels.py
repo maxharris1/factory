@@ -227,6 +227,26 @@ def test_revert_of_squash_commit_finds_shipped_pr(tmp_path):
     }
 
 
+def test_squash_revert_resolves_repo_from_origin_without_branch_objects(tmp_path):
+    repo = _repo(tmp_path)
+    _git(repo, "remote", "add", "origin", f"https://github.com/{REPO}.git")
+    squash = _commit(repo, T, "#90: feat: add widget (#100)", "lib/w.py")
+    _git(repo, "revert", "--no-edit", squash, at=T + DAY)
+    db = _snapshot(tmp_path / "orch.db", {"100": T}, overruled=("100",))
+    _heads(db, {"100": HEAD})
+    with closing(sqlite3.connect(db)) as connection, connection:
+        _ship(connection, "250", T - DAY, repo="other/project")
+        _ship(connection, "100", T, repo="other/project")
+    out = tmp_path / "c.jsonl"
+    assert cli.main(["eval-corpus", "export", "--db", str(db), "--out", str(out), "--repo", str(repo)]) == 0
+    rows = [json.loads(line) for line in out.read_bytes().splitlines()]
+    assert {row["id"]: (row["label"], row["source"]) for row in rows} == {
+        f"{REPO}#100": ("positive", "revert"),
+        "other/project#100": ("negative", "clean-shipped"),
+        "other/project#250": ("negative", "clean-shipped"),
+    }
+
+
 def test_explicit_revert_sha_beats_matching_title(tmp_path):
     repo = _repo(tmp_path)
     heads = {
