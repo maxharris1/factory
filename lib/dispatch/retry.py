@@ -9,6 +9,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from lib import job_detail
+from lib.approver_commands import parse_slash_go
 from lib.device_monitor import retry_stranded
 from lib.device_pool import HEALTH_TABLE
 from lib.dispatch.constants import (
@@ -34,7 +35,7 @@ from lib.dispatch.plan import gap_of
 from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, DeviceChecks, TrackedTicket
-from lib.handoff import parse_comment
+from lib.handoff import HandoffError, parse_comment
 from lib.job_state import requeue_link_drop
 from lib.queue import (
     HARNESS_ACTIONS,
@@ -308,11 +309,36 @@ def _stopped_harness_job(
     return None
 
 
+def _replayable(comment: Comment) -> bool:
+    try:
+        return parse_comment(comment.body).as_dict()["kind"] in ("go", "ready", "verdict")
+    except HandoffError:
+        return parse_slash_go(comment.body) is not None
+
+
+def _release_stuck_comments(
+    connection: sqlite3.Connection, ticket: TrackedTicket, stuck_since: float | None
+) -> None:
+    if stuck_since is None:
+        return
+    key = (ticket.repo.lower(), ticket.ticket_id)
+    for comment in ticket.comments:
+        if _replayable(comment) and not _predates_stop(connection, key, comment, stuck_since):
+            connection.execute(
+                """
+                DELETE FROM handled_comments
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND outcome = 'ticket-stuck'
+                """,
+                (*key, comment.id),
+            )
+
+
 def _clear_stuck(
     connection: sqlite3.Connection,
     ticket: TrackedTicket,
     state: str,
     at: float,
+    stuck_since: float | None,
     **also: object,
 ) -> None:
     clears: dict[str, object] = (
@@ -335,6 +361,7 @@ def _clear_stuck(
         at=at,
         also={**clears, **also},
     )
+    _release_stuck_comments(connection, ticket, stuck_since)
 
 
 @runtime_checkable
@@ -513,7 +540,7 @@ class RetryCoordinator:
             state = None
             if row is not None and row["stuck"]:
                 state = row["workflow_state"]
-                _clear_stuck(connection, ticket, state, now)
+                _clear_stuck(connection, ticket, state, now, row["stuck_since"])
                 self._supersede_stuck(connection, key, keep=job.id)
             if self.port._posted_handoff(job, ticket) is not None:
                 return record_retry(
@@ -603,6 +630,7 @@ class RetryCoordinator:
             ticket,
             state,
             self.queue.now(),
+            row["stuck_since"],
             generation=generation,
             plan_gap_count=gaps,
             plan_check_comment_id=plan_check,
