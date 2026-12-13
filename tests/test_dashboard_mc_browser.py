@@ -398,11 +398,17 @@ def test_the_tab_bar_shows_four_tabs_at_390_and_none_at_1440(tmp_path: Path, wid
         assert layout == {"tabs": None, "current": None, "atBottom": None, "nav": True}
 
 
+# A node that runs past the viewport inside a sideways scroller that fits it is reached by scrolling that scroller.
 SCROLL = r"""
 (() => ({
   page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
   wider: [...document.querySelectorAll('header *, main *, nav.mc-tabs *')]
     .filter(n => n.checkVisibility() && n.getBoundingClientRect().right > innerWidth + 0.5)
+    .filter(n => {
+      for (let p = n.parentElement; p; p = p.parentElement)
+        if (/auto|scroll/.test(getComputedStyle(p).overflowX)) return p.getBoundingClientRect().right > innerWidth + 0.5;
+      return true;
+    })
     .map(n => n.tagName + '.' + n.className),
 }))()
 """
@@ -995,8 +1001,11 @@ def _open_story(chrome: _Chrome, site: _Site, address: str = RUNNING, band: str 
                     "!!document.querySelector('#storyview article.st-page')", f"the story of {address}")
     chrome.run("document.fonts.ready.then(() => true)")
     if band:
-        chrome.run(f"document.querySelector('#storyview .tb-toggle[data-band={band}]').click()")
-        chrome.wait_for(f"!document.querySelector('#storyview .tb-band > [data-sec={band}]').hidden", f"the {band} section")
+        chrome.run("(o => (o.checkVisibility() && o.click(), true))(document.querySelector('#storyview .tb-open'))")
+        home = "(document.querySelector('dialog.rr-sheet[open] .rr-sheet-body') || document.querySelector('#storyview .tb-band'))"
+        chrome.run(f"{home}.querySelector('.tb-toggle[data-band={band}]').click()")
+        chrome.wait_for(f"(s => !s.hidden && s.checkVisibility())({home}.querySelector(':scope > [data-sec={band}]'))",
+                        f"the {band} section")
 
 
 @contextlib.contextmanager
