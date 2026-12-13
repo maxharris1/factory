@@ -170,7 +170,8 @@ ROLLUP_FIELDS = """
         __typename
         ... on CheckRun {
           databaseId name status conclusion startedAt completedAt detailsUrl
-          title summary checkSuite { databaseId app { databaseId } }
+          title summary annotations { totalCount }
+          checkSuite { databaseId app { databaseId } }
         }
         ... on StatusContext { context state createdAt }
       }
@@ -1087,8 +1088,8 @@ class GitHubReviewActions:
 
         facts on head replace the check-runs and status reads. A run in
         facts that concluded in CHECK_FAILED, even a superseded attempt,
-        falls back to those reads: its failure texts need the annotation
-        count the rollup lacks.
+        falls back to those reads because GitHub's rollup can omit runs
+        from issues, issue_comment and dynamic events.
         """
         head = _sha(head, "head")
         if facts is None or facts.head != head or any(
@@ -1669,6 +1670,10 @@ def _rollup_run(node: Mapping[str, Any]) -> dict[str, Any] | None:
     app_id = _int((suite.get("app") or {}).get("databaseId"))
     if run_id is None or suite_id is None or app_id is None:
         return None
+    annotations = node.get("annotations")
+    annotations_count = _int(annotations.get("totalCount")) if isinstance(annotations, Mapping) else None
+    if annotations_count is None or annotations_count < 0:
+        return None
     status = str(node.get("status")).lower()
     conclusion = node.get("conclusion")
     if conclusion is not None:
@@ -1683,7 +1688,11 @@ def _rollup_run(node: Mapping[str, Any]) -> dict[str, Any] | None:
         "started_at": node.get("startedAt"),
         "completed_at": node.get("completedAt"),
         "details_url": node.get("detailsUrl"),
-        "output": {"title": node.get("title"), "summary": node.get("summary")},
+        "output": {
+            "title": node.get("title"),
+            "summary": node.get("summary"),
+            "annotations_count": annotations_count,
+        },
         "app": {"id": app_id},
         "check_suite": {"id": suite_id},
     }

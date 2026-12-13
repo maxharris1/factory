@@ -358,3 +358,12 @@ def test_main_breaks_tolerate_a_database_without_their_tables() -> None:
 
         assert connection.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall() == tables
     assert (hold["tickets"], hold["regressions"], hold["main_breaks"]) == (1, 1, 1)
+
+
+def test_an_oversized_reference_in_a_main_fix_keeps_the_valid_ones(db: sqlite3.Connection) -> None:
+    _ship(db, "10", NOW - 20 * DAY)
+    _main_fix(db, NOW - 20 * DAY + 3600, body=f"sample #{'1' * 4500}\nLikely from #10")
+
+    hold = _hold(db)
+
+    assert (hold["regressions"], hold["main_breaks"]) == (1, 1)

@@ -29,6 +29,7 @@ def _action():
         "startedAt": "2026-12-11T12:00:00Z", "completedAt": "2026-12-11T12:01:00Z",
         "detailsUrl": "https://github.com/o/r/actions/runs/7/job/8",
         "title": "Tests passed", "summary": "42 passed",
+        "annotations": {"totalCount": 2},
         "checkSuite": {"databaseId": 71, "app": {"databaseId": 15368}},
     }
 
@@ -43,6 +44,7 @@ def test_maps_rollup_to_rest_shape():
         "status": "IN_PROGRESS", "conclusion": None,
         "startedAt": "2026-12-11T12:01:30Z", "completedAt": None,
         "detailsUrl": "https://example.org/preview", "title": None, "summary": None,
+        "annotations": {"totalCount": 0},
         "checkSuite": {"databaseId": 72, "app": {"databaseId": 123}},
     }
     commit = _commit(_action(), external, _context("lint", "SUCCESS"))
@@ -53,14 +55,14 @@ def test_maps_rollup_to_rest_shape():
                 "id": 19, "name": "preview", "status": "in_progress", "conclusion": None,
                 "started_at": "2026-12-11T12:01:30Z", "completed_at": None,
                 "details_url": "https://example.org/preview",
-                "output": {"title": None, "summary": None},
+                "output": {"title": None, "summary": None, "annotations_count": 0},
                 "app": {"id": 123}, "check_suite": {"id": 72},
             },
             {
                 "id": 8, "name": "tests", "status": "completed", "conclusion": "success",
                 "started_at": "2026-12-11T12:00:00Z", "completed_at": "2026-12-11T12:01:00Z",
                 "details_url": "https://github.com/o/r/actions/runs/7/job/8",
-                "output": {"title": "Tests passed", "summary": "42 passed"},
+                "output": {"title": "Tests passed", "summary": "42 passed", "annotations_count": 2},
                 "app": {"id": 15368}, "check_suite": {"id": 71},
             },
         ),
@@ -105,6 +107,13 @@ def test_combined_status(states, expected):
     pytest.param("context", "state", "EXPECTED", id="expected-context"),
     pytest.param("page", "hasNextPage", True, id="has-next-page"),
     pytest.param("contexts", "totalCount", 3, id="short-page"),
+    pytest.param("run", "annotations", None, id="null-annotations"),
+    pytest.param("run", "annotations", [], id="invalid-annotations"),
+    pytest.param("run", "annotations", {}, id="missing-annotation-count"),
+    pytest.param("annotations", "totalCount", None, id="null-annotation-count"),
+    pytest.param("annotations", "totalCount", True, id="boolean-annotation-count"),
+    pytest.param("annotations", "totalCount", "1", id="string-annotation-count"),
+    pytest.param("annotations", "totalCount", -1, id="negative-annotation-count"),
     pytest.param("run", "checkSuite", None, id="no-check-suite"),
     pytest.param("suite", "app", None, id="no-app"),
     pytest.param("run", "databaseId", True, id="invalid-run-id"),
@@ -120,6 +129,7 @@ def test_unmappable_rollup_is_none(target, key, value):
     contexts = commit["statusCheckRollup"]["contexts"]
     objects = {
         "commit": commit, "contexts": contexts, "page": contexts["pageInfo"],
+        "annotations": run["annotations"],
         "run": run, "suite": run["checkSuite"], "app": run["checkSuite"]["app"], "context": context,
     }
     objects[target][key] = value
@@ -142,6 +152,7 @@ def _run(run_id, name="tests", status="completed", conclusion="success", *,
         "status": status.upper(), "conclusion": conclusion and conclusion.upper(),
         "startedAt": started, "completedAt": completed, "detailsUrl": details,
         "title": f"{name} {conclusion}", "summary": "",
+        "annotations": {"totalCount": annotations},
         "checkSuite": {"databaseId": suite, "app": {"databaseId": app}},
     }
     return rest, node
@@ -240,6 +251,23 @@ def test_commit_status_failure_needs_no_rest_read():
 
 
 ANNOTATIONS_8 = ("--paginate", f"{REPO}/check-runs/8/annotations?per_page=100")
+
+
+def test_rollup_failure_annotation_identifies_runner_loss_like_rest():
+    checks, status, commit = _github_state([_run(8, conclusion="failure", annotations=1)])
+    lost = {"annotation_level": "failure", "message": "The runner has received a shutdown signal."}
+    extra = [(WORKFLOW_RUNS, pr_workflow_runs(7)), (ANNOTATIONS_8, GhResult(0, json.dumps([lost]), ""))]
+    rest = _rest(checks, status, *extra)[0].ci_status("owner/repo", HEAD)
+    facts = check_facts_from_rollup(HEAD, commit)
+    actions, gh = _rest(checks, status, *extra)
+
+    via = actions._judge("owner/repo", HEAD, list(facts.runs), facts.combined, ())
+
+    assert via.failed == rest.failed == (
+        FailedCheck("tests", run_id="7", job_id="8", run_url="https://github.com/owner/repo/actions/runs/7",
+                    cause="infra", signal="runner lost"),
+    )
+    assert gh.keys() == [WORKFLOW_RUNS, ANNOTATIONS_8]
 
 
 def test_a_failed_run_in_facts_reads_rest_for_its_failure_texts():
@@ -457,6 +485,7 @@ class BatchGh(FakeGh):
                 "status": run["status"].upper(), "conclusion": run["conclusion"] and run["conclusion"].upper(),
                 "startedAt": run.get("started_at"), "completedAt": run.get("completed_at"),
                 "detailsUrl": run.get("details_url"), "title": None, "summary": None,
+                "annotations": {"totalCount": (run.get("output") or {}).get("annotations_count", 0)},
                 "checkSuite": {"databaseId": index + 100, "app": {"databaseId": index + 200}},
             }
             for index, run in enumerate(runs)
