@@ -11,9 +11,8 @@ from lib.dashboard_flow import (
 from lib.dashboard_pages.backlog import FEEDER_WAITING
 from lib.dashboard_pages.common import (
     _BOTS, _JOB_STATE, _chip, _e, _num, _panel, _short, _span, _thread_key, checks_named, duration, px_job_strip,
-    px_strip, qa_lane_page_href, ticket_page_href,
+    px_strip, qa_lane_id, qa_lane_page_href, ticket_page_href,
 )
-from lib.dashboard_pages.session_drawer import qa_lane_id
 from lib.dashboard_pages.slots import TILE_STATE
 from lib.dashboard_static import read_asset
 
