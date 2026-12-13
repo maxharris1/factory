@@ -632,6 +632,16 @@ def test_mission_control_journey_opens_the_running_job_from_the_floor() -> None:
         assert token in tile, token
 
 
+def test_mission_control_journey_keeps_the_ticket_band_checks_open_across_a_poll() -> None:
+    doc = (FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    band = _journey_step(drive, "Ticket band")
+    assert "Click `CI`" in band
+    assert "wait 4 seconds, and confirm the checks section is still the only one open" in band
+    assert "the band's height is unchanged" in band
+    assert "Save `band-sections.png`" in band
+
+
 def test_mission_control_journey_selects_by_address_and_falls_back_on_a_foreign_job(tmp_path: Path) -> None:
     doc = (FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8")
     step = _driving_step(doc, "Ticket selection.")
@@ -754,6 +764,10 @@ def test_verify_factory_inbox_order_pack_keeps_passed_longest_first_and_bulk_in_
     doc = (FEATURES_DIR / "dashboard-inbox-order.md").read_text(encoding="utf-8")
     assert "`acme/app#21`, `acme/app#20`" in doc
     assert "`app#R-3`, `app#R-1`, `app#R-2`" in doc
+
+
+def _journey_step(drive: str, name: str) -> str:
+    return next(line for line in drive.splitlines() if line.startswith(f"- **{name}.**"))
 
 
 def _driving_step(doc: str, title: str) -> str:
