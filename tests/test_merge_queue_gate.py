@@ -231,8 +231,11 @@ def test_third_decline_cancels_the_queued_update_and_retires_the_approval(tmp_pa
     assert row["workflow_state"] == "waiting-external"
 
     board.post(pr, "retry-declined", RETRY.format(reason="Max: retry."), "grok-login")
-    board.poll()
+    board.dispatcher.poll_nudged(board, [(pr.repo, pr.number)])
+    assert board.outcome("retry-declined") == "retried-no-job"
     assert [job["state"] for job in board.jobs("update-from-main")] == ["failed", "cancelled"]
+    assert board.state("42")["workflow_state"] == "waiting-external"
+    assert board.state("42")["approved_head"] is None
 
 
 @pytest.mark.parametrize("mergeable", [True, False])

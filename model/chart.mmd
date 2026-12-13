@@ -112,7 +112,7 @@ stateDiagram-v2
   s21 --> s10: non-trivial update, cross-family re-review
   s21 --> s6: PR closed unmerged
   s21 --> s19: trivial update, approval carried or update fails once, back to the queue state
-  s21 --> s16: update's ready on red CI, CI fix or declined
+  s21 --> s16: update's ready on red CI, CI fix
   s21 --> s5: the update job asks a question
   s21 --> s20: trivial update, approval carried, back to waiting on an approver or update fails once, back to the queue state
   s19 --> s16: trusted kind=rebase, rebase-only fix
@@ -123,7 +123,7 @@ stateDiagram-v2
   s22 --> s11: Max hands it off (answers state=handed-off)
   s5 --> s21: answer, the update resumes
   s18 --> s22: REVISE at the cap
-  s21 --> s13: two failed updates (update-failed-2) or 3rd decline
+  s21 --> s13: two failed updates (update-failed-2)
   s16 --> s18: rebase changed nothing or retarget carried, approval restored
   s16 --> s11: rebase changed nothing or retarget carried, approval restored
   s16 --> s19: rebase changed nothing or retarget carried, approval restored

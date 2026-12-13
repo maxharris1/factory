@@ -738,6 +738,31 @@ def test_committed_transitions_json_matches_the_model() -> None:
     assert sorted(edges - pairs) == []
 
 
+def test_chart_update_bounds_decline_from_updating() -> None:
+    tla = (ROOT / "model" / "Orchestrator.tla").read_text(encoding="utf-8")
+    for cfg_name in ("chart.cfg", "chart-all.cfg"):
+        cfg = (ROOT / "model" / cfg_name).read_text(encoding="utf-8")
+        assert re.search(r"(?m)^\s*ChartUpdate\s*$", cfg), f"{cfg_name} missing ChartUpdate"
+
+    chart_update = re.search(r"(?ms)^ChartUpdate ==\n(.*?)(?:\n\n|\n====)", tla)
+    assert chart_update is not None
+    assert 'state = "updating" => counts\'.declines <= counts.declines' in chart_update.group(1)
+
+    t8_decided = re.search(r"(?ms)^T8Decided ==\n(.*?)\n\n", tla)
+    assert t8_decided is not None
+    assert "T8Waiting /\\ counts.declines < 2 => ENABLED T8Decline" in t8_decided.group(1)
+    assert "T8Waiting /\\ counts.declines = 2 => ENABLED T8DeclineStuck" in t8_decided.group(1)
+
+    chart_text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    labels = dict(re.findall(r"^  (s\d+): (.+)$", chart_text, re.MULTILINE))
+    arrows = {
+        (labels[src], labels[dst]): label
+        for src, dst, label in re.findall(r"^  (s\d+) --> (s\d+): (.+)$", chart_text, re.MULTILINE)
+    }
+    assert arrows[("updating", "fixing")] == "update's ready on red CI, CI fix"
+    assert arrows[("updating", "stuck")] == "two failed updates (update-failed-2)"
+
+
 def passing_env(tmp_path: Path, **override: str) -> dict[str, str]:
     _bin_dir, env = sandbox(tmp_path)
     fake = tmp_path / "statechart"
