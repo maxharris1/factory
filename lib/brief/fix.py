@@ -69,8 +69,7 @@ def _checkout(facts: dict) -> str:
     head = facts["head"] or "the PR head"
     return (
         f"1. Check out the PR branch (`gitBranchName` in Job data) and confirm `git rev-parse HEAD` is {head}. "
-        "If the branch has moved past it, work at the new tip and reproduce each failure there before you change "
-        "anything: the newer commits may already fix it or change it."
+        "If the branch moved past it, reproduce each failure at the new tip first."
     )
 
 
@@ -80,8 +79,7 @@ def _moved_head(detail: dict[str, object], facts: dict) -> list[str]:
     if not isinstance(reviewed, str) or not reviewed or not head or head.startswith(reviewed) or reviewed.startswith(head):
         return []
     return [
-        f"The verdict reviewed {reviewed}, and the head has since moved to {head}. Reproduce each finding at {head} "
-        "first; one the newer commits already fixed needs no change, only its reproduction in the ready."
+        f"The verdict reviewed {reviewed}; the head has since moved to {head}. A finding fixed there needs no change."
     ]
 
 
@@ -206,14 +204,12 @@ def _qa_fix(qa: dict[str, object], facts: dict) -> tuple[str, list[str], str]:
 def _class_fix_steps(facts: dict, item: str, narrow: str) -> list[str]:
     return [
         _checkout(facts),
-        f"2. For each {item}: reproduce it at the current head with the narrowest test or command that shows it. "
-        "Then name the rule it breaks, its root cause, and find every path that breaks that rule. Make the smallest "
-        f"correction that fixes them all, and add a test of the rule that fails on the current head. {narrow} "
-        f"A {item} that does not reproduce gets no change: give the command and its output in the ready instead.",
-        "3. Keep what earlier rounds proved. The acceptance criteria and the findings closed in earlier rounds stay "
-        "met, and the tests that pass on the current head still pass. A change that breaks one is not a fix.",
-        f"4. A {item} only about PR metadata, such as its title or body, is fixed with `{GH} pr edit` and no commit. "
-        "When that is all this round needs, post `ready` at the same head.",
+        f"2. For each {item}: reproduce it at the current head, name the rule it breaks and its root cause, and "
+        "find every path that breaks that rule. Make the smallest correction that fixes them all, with a test of "
+        f"the rule that fails on the current head. {narrow} One that does not reproduce gets no change.",
+        "3. Keep what earlier rounds proved: the acceptance criteria, closed findings and passing tests.",
+        f"4. A {item} only about PR metadata (title, body) needs `{GH} pr edit` and no commit; if that is all, "
+        "post `ready` at the same head.",
         f"5. Run only the new tests and the tests for the files you touched, plus a short smoke set, {TEST_SCOPE} "
         "Then run the router's \"Before ready\" steps.",
         "6. Push, then post the ready handoff below with the head you pushed.",
@@ -222,8 +218,8 @@ def _class_fix_steps(facts: dict, item: str, narrow: str) -> list[str]:
 
 def _class_fix_proof(item: str) -> str:
     return (
-        f"The ready names the pushed head and, for each {item}, the reproduction that failed before, the rule, "
-        "the paths fixed and the test that covers it, or the command showing it no longer reproduces. "
+        f"The ready names the pushed head and, for each {item}, the failing reproduction, the rule, the paths "
+        "fixed and the test that covers it, or the command and output showing it no longer reproduces. "
         "It claims no pass you did not run."
     )
 
@@ -266,24 +262,23 @@ def _ci_fix(detail: dict[str, object], facts: dict) -> tuple[str, list[str], str
     if ci.get("cause") == "infra":
         steps = _infra_steps(rerun)
         proof = (
-            "The ready names the same head and the one rerun you started, or the `questions` names the signal "
-            "and the runs. It claims no pass you did not see."
+            "The ready names the same head and the rerun you started, or the `questions` names the signal and "
+            "runs. It claims no pass you did not see."
         )
     else:
         steps = [
             "2. Reproduce the failure at the current head with the failing test or command from the log. "
             "If it's infrastructure, don't patch the repo; rerun the failed check and post `ready` at the same "
             f"head. Rerun it with {rerun}, once, and skip steps 3 and 4.",
-            "3. If this PR caused it: name its root cause, then write a test that fails on the current head and "
-            "covers the whole class of the failure. Make the smallest correction that fixes the class, and keep "
-            "what earlier rounds proved: the acceptance criteria stay met and the tests that pass on the current "
-            f"head still pass. Run only that test and the tests for the files you touched, plus a short smoke set, "
+            "3. If this PR caused it: name its root cause, write a test that fails on the current head and covers "
+            "the whole class, and make the smallest correction that fixes the class, keeping what earlier rounds "
+            "proved. Run only that test and the tests for the files you touched, plus a short smoke set, "
             f"{TEST_SCOPE} Then run the router's \"Before ready\" steps.",
             "4. Push, then post the ready handoff below with the head you pushed.",
         ]
         proof = (
-            "The ready names the pushed head and, for each failed check, the reproduction, the root cause and the "
-            "test that passes there, or the one rerun you started for infrastructure. It claims no pass you did not see."
+            "The ready names the pushed head and, for each failed check, the reproduction, root cause and passing "
+            "test, or the one infrastructure rerun. It claims no pass you did not see."
         )
     return (
         f"Fix the red CI on {pr_ref(facts)} at {head}.",
@@ -301,10 +296,9 @@ def _ci_fix(detail: dict[str, object], facts: dict) -> tuple[str, list[str], str
 def _infra_steps(rerun: str) -> list[str]:
     return [
         "2. Change nothing in the repo: the code did not cause this. If the failed run has not been rerun, rerun it "
-        f"with {rerun}, once, and post `ready` at the same head, saying you reran it and not that it passed.",
-        "3. If it was already rerun and failed again with the same signal, the environment is unchanged and "
-        "another rerun will not change it. Don't rerun or patch the code: post `questions` naming the signal "
-        "and the runs.",
+        f"with {rerun}, once, and post `ready` at the same head, saying you reran it, not that it passed.",
+        "3. If it was already rerun and failed again with the same signal, the environment is unchanged: don't "
+        "rerun or patch; post `questions` naming the signal and the runs.",
     ]
 
 

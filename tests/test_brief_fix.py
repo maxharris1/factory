@@ -134,17 +134,17 @@ def test_a_review_fix_asks_for_reproduction_root_cause_smallest_correction_and_p
         "2. For each finding: reproduce it at the current head",
         "its root cause",
         "Make the smallest correction that fixes them all",
-        "add a test of the rule that fails on the current head",
-        "3. Keep what earlier rounds proved.",
-        "the findings closed in earlier rounds stay met",
-        "## Proof\nThe ready names the pushed head and, for each finding, the reproduction that failed before",
+        "a test of the rule that fails on the current head",
+        "3. Keep what earlier rounds proved: the acceptance criteria, closed findings and passing tests.",
+        "## Proof\nThe ready names the pushed head and, for each finding, the failing reproduction",
     ]
     positions = [task.index(step) for step in steps]
     assert positions == sorted(positions)
 
 
 def test_a_fix_never_invites_a_pass_it_did_not_see():
-    assert "A finding that does not reproduce gets no change: give the command and its output" in _review_fix()
+    assert "One that does not reproduce gets no change." in _review_fix()
+    assert "or the command and output showing it no longer reproduces" in _review_fix()
     assert "It claims no pass you did not run." in _review_fix()
     assert "It claims no pass you did not see." in _ci_fix(FailedCheck("pytest", cause="code"), logs={})
 
@@ -153,10 +153,10 @@ def test_an_infra_failure_gets_one_rerun_and_questions_when_the_environment_is_u
     task = _ci_fix(FailedCheck("macos", cause="infra", signal="runner lost"), logs={})
 
     assert "2. Change nothing in the repo: the code did not cause this." in task
-    assert "saying you reran it and not that it passed" in task
+    assert "saying you reran it, not that it passed" in task
     assert (
-        "3. If it was already rerun and failed again with the same signal, the environment is unchanged and "
-        "another rerun will not change it. Don't rerun or patch the code: post `questions` naming the signal"
+        "3. If it was already rerun and failed again with the same signal, the environment is unchanged: don't "
+        "rerun or patch; post `questions` naming the signal and the runs."
     ) in task
     assert "Reproduce the failure" not in task
     assert "root cause" not in task
@@ -168,7 +168,7 @@ def test_a_code_failure_is_reproduced_and_fixed_at_its_root():
 
     assert "2. Reproduce the failure at the current head with the failing test or command from the log." in task
     assert "3. If this PR caused it: name its root cause" in task
-    assert "Make the smallest correction that fixes the class, and keep what earlier rounds proved" in task
+    assert "make the smallest correction that fixes the class, keeping what earlier rounds proved" in task
     assert "the environment is unchanged" not in task
 
 
@@ -176,8 +176,7 @@ def test_a_head_moved_since_the_verdict_is_named_with_both_heads():
     moved = _review_fix(OLD_HEAD)
 
     assert (
-        f"The verdict reviewed {OLD_HEAD}, and the head has since moved to {HEAD}. Reproduce each finding at {HEAD} "
-        "first; one the newer commits already fixed needs no change, only its reproduction in the ready."
+        f"The verdict reviewed {OLD_HEAD}; the head has since moved to {HEAD}. A finding fixed there needs no change."
     ) in moved
     assert "has since moved" not in _review_fix(HEAD)
     assert "has since moved" not in _review_fix(HEAD[:12])
@@ -185,7 +184,7 @@ def test_a_head_moved_since_the_verdict_is_named_with_both_heads():
 
 
 def test_every_fix_says_what_to_do_when_the_branch_moved_during_the_job():
-    said = "If the branch has moved past it, work at the new tip and reproduce each failure there"
+    said = "If the branch moved past it, reproduce each failure at the new tip first."
     assert said in _review_fix()
     assert said in _ci_fix(FailedCheck("pytest", cause="code"), logs={})
 
@@ -194,8 +193,8 @@ def test_a_metadata_only_finding_is_fixed_without_a_commit_at_the_same_head():
     task = _review_fix()
 
     assert (
-        f"4. A finding only about PR metadata, such as its title or body, is fixed with `{GH} pr edit` and no commit. "
-        "When that is all this round needs, post `ready` at the same head."
+        f"4. A finding only about PR metadata (title, body) needs `{GH} pr edit` and no commit; if that is all, "
+        "post `ready` at the same head."
     ) in task
 
 
