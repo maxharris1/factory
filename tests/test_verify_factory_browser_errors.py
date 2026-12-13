@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -33,11 +34,11 @@ def _check(tmp_path: Path, events: list[dict], *, read_only: bool = True) -> tup
 
 def test_allowed_session_404_and_its_echo_pass_in_either_order(tmp_path: Path) -> None:
     for events in ([SESSION_404, SESSION_ECHO], [SESSION_ECHO, SESSION_404]):
-        assert _check(tmp_path, events) == (0, {"pass": True, "allowed": events, "unexpected": []})
+        assert _check(tmp_path, events) == (0, {"pass": True, "allowed": events, "unexpected": [], "missing": []})
 
 
 def test_allowed_session_404_without_echo_passes(tmp_path: Path) -> None:
-    assert _check(tmp_path, [SESSION_404]) == (0, {"pass": True, "allowed": [SESSION_404], "unexpected": []})
+    assert _check(tmp_path, [SESSION_404]) == (0, {"pass": True, "allowed": [SESSION_404], "unexpected": [], "missing": []})
 
 
 def test_a_reload_pairs_each_echo_with_its_own_response(tmp_path: Path) -> None:
@@ -80,7 +81,7 @@ def test_ok_responses_and_non_error_console_lines_are_not_errors(tmp_path: Path)
         {"kind": "response", "method": "GET", "url": f"{ORIGIN}/status.json", "status": 200},
         {"kind": "console", "type": "warning", "text": "slow", "url": f"{ORIGIN}/backlog.js"},
     ]
-    assert _check(tmp_path, events) == (0, {"pass": True, "allowed": [], "unexpected": []})
+    assert _check(tmp_path, events) == (0, {"pass": True, "allowed": [], "unexpected": [], "missing": []})
 
 
 def test_skill_and_backlog_journey_name_the_same_check() -> None:
@@ -140,3 +141,63 @@ def test_the_skill_recipe_collects_errors_from_every_page_in_the_context(tmp_pat
         assert {"kind": "pageerror", "text": f"Error: {name} threw"} in events
     code, report = _check(tmp_path, [event for event in events if "popup" in json.dumps(event)])
     assert (code, len(report["unexpected"])) == (1, 3)
+
+
+ACT = f"{ORIGIN}/api/act"
+ACT_409 = {"kind": "response", "method": "POST", "url": ACT, "status": 409}
+ACT_ECHO = {"kind": "console", "type": "error", "url": ACT,
+            "text": "Failed to load resource: the server responded with a status of 409 (Conflict)"}
+EXPECT_ACT = ["--expect", "POST", "/api/act", "409"]
+
+
+def _run(tmp_path: Path, events: list[dict], *extra: str) -> tuple[int, dict]:
+    log = tmp_path / "browser-events.json"
+    log.write_text(json.dumps(events), encoding="utf-8")
+    run = subprocess.run([sys.executable, "-B", str(CLASSIFIER), "--origin", ORIGIN, *extra, str(log)],
+                         capture_output=True, text=True, check=False)
+    assert run.returncode in (0, 1), run.stderr
+    return run.returncode, json.loads(run.stdout)
+
+
+def test_an_expected_response_and_its_echo_pass_in_either_order(tmp_path: Path) -> None:
+    for events in ([ACT_409], [ACT_409, ACT_ECHO], [ACT_ECHO, ACT_409]):
+        code, report = _run(tmp_path, events, *EXPECT_ACT)
+        assert (code, report["allowed"], report["unexpected"], report["missing"]) == (0, events, [], [])
+
+
+EXPECT_NEGATIVE = {
+    "expected response never seen": [],
+    "echo without the expected response": [ACT_ECHO],
+    "a second 409": [ACT_409, ACT_ECHO, ACT_409],
+    "a second echo": [ACT_409, ACT_ECHO, ACT_ECHO],
+    "different status": [{**ACT_409, "status": 500}],
+    "different method": [{**ACT_409, "method": "GET"}],
+    "different origin": [{**ACT_409, "url": "http://127.0.0.1:9999/api/act"}],
+    "other error beside it": [ACT_409, {"kind": "pageerror", "text": "TypeError"}],
+}
+
+
+@pytest.mark.parametrize("events", list(EXPECT_NEGATIVE.values()), ids=list(EXPECT_NEGATIVE))
+def test_an_expected_response_must_appear_exactly_once_with_nothing_else(tmp_path: Path, events: list[dict]) -> None:
+    code, report = _run(tmp_path, events, *EXPECT_ACT)
+    assert (code, report["pass"]) == (1, False)
+    assert report["unexpected"] or report["missing"]
+
+
+def test_qa_run_waive_journey_accounts_for_the_moved_head_409(tmp_path: Path) -> None:
+    journey = (SKILL_ROOT / "features" / "dashboard-qa-run.md").read_text(encoding="utf-8")
+    waive = journey[journey.index("### Waive QA on parked runs"):]
+    proof = next(line for line in waive.splitlines() if line.startswith("- **Proof.**"))
+    command = re.search(r"`(python3 -B skills/factory/verify-factory/browser_errors\.py [^`]*)`", proof)
+    assert command is not None, proof
+    argv = shlex.split(command.group(1))[3:]
+    assert "--read-only" not in argv
+    origin = argv.index("--origin")
+    argv[origin + 1] = ORIGIN
+    argv = [arg for arg in argv if not arg.endswith("browser-events.json")]
+    log = tmp_path / "browser-events.json"
+    for events, code in (([ACT_409, ACT_ECHO], 0), ([ACT_409], 0), ([], 1), ([ACT_409, ACT_409], 1)):
+        log.write_text(json.dumps(events), encoding="utf-8")
+        run = subprocess.run([sys.executable, "-B", str(CLASSIFIER), *argv, str(log)],
+                             capture_output=True, text=True, check=False)
+        assert run.returncode == code, (events, run.stdout, run.stderr)

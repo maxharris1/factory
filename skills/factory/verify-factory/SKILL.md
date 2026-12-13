@@ -103,7 +103,7 @@ The lane serves no favicon, and new-headless Chromium logs a console error for i
 python3 -B skills/factory/verify-factory/browser_errors.py --origin "http://127.0.0.1:${QA_LANE_PORT:-8787}" --read-only "$EVIDENCE/browser-events.json"
 ```
 
-It prints the `allowed` and `unexpected` events and exits `0` only when `unexpected` is empty. Copy its output into `pass-test-output.txt`. Drop `--read-only` when the lane serves `/api/session`.
+It prints the `allowed` and `unexpected` events and exits `0` only when `unexpected` is empty. Copy its output into `pass-test-output.txt`. Drop `--read-only` when the lane serves `/api/session`. When a journey causes an error response on purpose, pass `--expect METHOD PATH STATUS` once for each such response, such as `--expect POST /api/act 409`, instead of editing the log. Each expected response must appear exactly once, with at most one matching console echo, and the check reports any that never arrived in `missing`.
 
 Scratch-DB `orch` CLI verification:
 
