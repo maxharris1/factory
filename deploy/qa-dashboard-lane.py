@@ -453,25 +453,32 @@ def seed_qa_job(queue: SQLiteJobQueue, clock: list[float], at: float, evidence: 
         )
 
 
+def seed_finished_build(queue: SQLiteJobQueue, clock: list[float], ticket: str, at: float, handoff: str | None) -> str:
+    now = clock[0]
+    clock[0] = at + 5
+    queue.enqueue(JobRequest(
+        repo=REPO, ticket_id=ticket, action="build", recipient="claude", source_comment_id=f"qa-{ticket}-build",
+        timeout_seconds=600,
+    ), dedupe_key=f"qa-lane-{ticket}-build")
+    job = queue.claim("claude")
+    clock[0] = at + 80
+    queue.finish(job.id, owner="claude", handoff_comment_id=handoff)
+    clock[0] = now
+    return job.id
+
+
 def seed_stuck_run(queue: SQLiteJobQueue, clock: list[float], run: Path, now: float) -> None:
     ticket, state, _, reason, states = TICKETS[2]
     at = walked(states, now)["building"]
-    clock[0] = at + 5
-    queue.enqueue(JobRequest(
-        repo=REPO, ticket_id=ticket, action="build", recipient="claude", source_comment_id="qa-6-build",
-        timeout_seconds=600,
-    ), dedupe_key="qa-lane-6-build")
-    job = queue.claim("claude")
-    clock[0] = at + 80
-    queue.finish(job.id, owner="claude", handoff_comment_id=None)
-    replay = run / "replay" / job.id
+    job_id = seed_finished_build(queue, clock, ticket, at, None)
+    replay = run / "replay" / job_id
     replay.mkdir(parents=True)
     (replay / "stream.jsonl").write_text("".join(
         json.dumps({"seq": seq, "ts": at + 5 + seq, **record}) + "\n" for seq, record in enumerate(STUCK_TRANSCRIPT, 1)
     ), encoding="utf-8")
     with queue.connect() as connection:
         telemetry.ensure_table(connection)
-        insert_telemetry(connection, job.id, "claude", at + 80, replay, finished_at=at + 80)
+        insert_telemetry(connection, job_id, "claude", at + 80, replay, finished_at=at + 80)
         wait_brief.ensure_table(connection)
         connection.execute(
             "INSERT INTO wait_briefs (repo, ticket_id, wait_key, status, input_json, brief_json, created_at, "
@@ -479,7 +486,6 @@ def seed_stuck_run(queue: SQLiteJobQueue, clock: list[float], run: Path, now: fl
             (REPO, ticket, wait_key(state, {"why": "stuck", "comment_id": None, "detail": reason}),
              json.dumps(STUCK_BRIEF), now - 60, now - 30),
         )
-    clock[0] = now
 
 
 def seed_usage(queue: SQLiteJobQueue, now: float) -> None:
@@ -1322,7 +1328,8 @@ def seed_ticket_qa(db: Path, evals: Path, now: float) -> dict:
 
 
 def seed_inbox_briefs(db: Path, evals: Path, now: float) -> tuple[dict, dict]:
-    queue = SQLiteJobQueue(db, clock=lambda: now)
+    clock = [now]
+    queue = SQLiteJobQueue(db, clock=lambda: clock[0])
     StateSchema(state_path=db, connect=queue.connect).initialize()
     tickets = (
         ("201", "stuck", 1, "CI migration check failed twice", None, None, None, ("intake", "building", "stuck")),
@@ -1332,6 +1339,9 @@ def seed_inbox_briefs(db: Path, evals: Path, now: float) -> tuple[dict, dict]:
         ("204", "waiting-max", 0, None, "build", "9204", INBOX_ACTS_ASKS["9204"][1],
          ("intake", "building", "waiting-max")),
     )
+    for ticket, _, _, _, _, question_id, _, states in tickets:
+        if question_id:
+            seed_finished_build(queue, clock, ticket, walked(states, now)["building"], question_id)
     with queue.connect() as connection:
         wait_brief.ensure_table(connection)
         for ticket, state, stuck, reason, paused_action, question_id, question_text, states in tickets:

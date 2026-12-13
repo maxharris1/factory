@@ -193,12 +193,18 @@ class JobStep(NamedTuple):
     job: str = ""
     exposure: dict | None = None
     suite_wait_seconds: int | None = None
-    verdict: str | None = None
+    handoff: str | None = None
     qa: dict | None = None
     job_parts: list[str] | None = None
     has_stream: bool = False
     finished: bool = False
     elapsed_seconds: int | None = None
+
+    @property
+    def verdict(self) -> str | None:
+        if self.action == "review" and self.handoff and self.handoff.isdigit():
+            return self.handoff
+        return None
 
 
 class Visit(NamedTuple):
@@ -584,8 +590,9 @@ def job_flow(
     {state, who, started_at, duration_seconds, time_known, off_chart,
     reason, current, jobs}, where `jobs` is the visit's steps, oldest
     first, as {job, action, recipient, exposure, suite_wait_seconds,
-    verdict, qa, job_parts, has_stream, finished, elapsed_seconds}, verdict being a review
-    job's handoff comment id, qa the job's QA run facts or None, job_parts
+    handoff, verdict, qa, job_parts, has_stream, finished, elapsed_seconds},
+    handoff being the job's public comment id, verdict the numeric handoff
+    of a review job, qa the job's QA run facts or None, job_parts
     the full job id's two halves or None, has_stream whether the job
     recorded a replayable stream, finished whether it is done or
     failed, and elapsed_seconds its telemetry row's recorded run time once
@@ -646,7 +653,8 @@ def job_flow(
             "current": i == at,
             "jobs": [
                 {"job": step.job, "action": step.action, "recipient": step.recipient, "exposure": step.exposure,
-                 "suite_wait_seconds": step.suite_wait_seconds, "verdict": step.verdict, "qa": step.qa,
+                 "suite_wait_seconds": step.suite_wait_seconds, "handoff": step.handoff,
+                 "verdict": step.verdict, "qa": step.qa,
                  "job_parts": step.job_parts, "has_stream": step.has_stream, "finished": step.finished,
                  "elapsed_seconds": step.elapsed_seconds if step.finished else None}
                 for step in sorted(jobs[i], key=lambda step: step.created_at)
