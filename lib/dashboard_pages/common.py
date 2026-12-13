@@ -204,6 +204,25 @@ def ticket_page_href(row: dict, open_ci: bool = False) -> str:
     return href + "&ci=1" if open_ci else href
 
 
+def full_job_id(parts: object) -> str | None:
+    if (isinstance(parts, list) and len(parts) == 2
+            and all(isinstance(p, str) and re.fullmatch(r"[a-f0-9]{16}", p) for p in parts)):
+        return "".join(parts)
+    return None
+
+
+def run_page_href(row: dict) -> str:
+    job = full_job_id(row.get("job_parts"))
+    return ticket_page_href(row) + (f"&job={job}" if job else "")
+
+
+def qa_lane_page_href(lane: dict) -> str | None:
+    run = full_job_id(lane.get("run"))
+    if not run or not lane.get("repo") or not lane.get("ticket_id"):
+        return None
+    return f"{ticket_page_href(lane)}&qa={run}&lane={lane['lane_no']}"
+
+
 def _b(value: object, cls: str = "") -> str:
     attr = f' class="{cls}"' if cls else ""
     return f"<b{attr}>{_num(value)}</b>"

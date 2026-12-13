@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 from lib.dashboard_pages.common import (
     _JOB_STATE, _bot, _chip, _e, _span, _ticket, _tile_label, duration, model_effort,
-    px_job_strip, px_state, px_strip, ticket_page_href,
+    px_job_strip, px_state, px_strip, run_page_href, ticket_page_href,
 )
 from lib.dashboard_static import read_asset
 
@@ -84,6 +84,7 @@ def _device_chip(device: dict, down: bool) -> str:
 
 
 def _slot(row: dict, seed: int = 1) -> str:
+    href = ticket_page_href(row) if row["device"] is None else run_page_href(row)
     name = px_state(row)
     spec = TILE_STATE.get(name, TILE_STATE["unknown"])
     who = row["recipient"] if row["recipient"] in ("claude", "codex", "cursor", "grok") else "other"
@@ -148,7 +149,7 @@ def _slot(row: dict, seed: int = 1) -> str:
         f'<span class="hbt{level}">{_e(hb_text)}</span>'
     )
     return (
-        f'<a class="tile {who}{" bad" if spec.get("bad") else ""}{highlight}" href="{_e(ticket_page_href(row))}" '
+        f'<a class="tile {who}{" bad" if spec.get("bad") else ""}{highlight}" href="{_e(href)}" '
         f'title="{_e(title)}">{px_job_strip(row, 16)}<div class="tile-body">'
         f'<div class="tile-l1">{line1}</div><div class="tile-l2">{line2}</div>'
         f'<div class="tile-l3">{line3}</div><div class="tile-l4">{line4}</div></div></a>'

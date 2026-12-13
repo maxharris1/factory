@@ -1168,12 +1168,13 @@ def test_qa_lane_triggers_on_floor_and_tickets_match_server_and_preserve_links(t
     assert script_floor == server_floor
     assert script_tickets == server_tickets
     for html_out in (server_floor, server_tickets):
-        assert f'data-drawer-job="{QA_LANE_LIVE}"' in html_out
-        assert f'data-drawer-job="{QA_LANE_DONE}"' in html_out
-        assert f'data-drawer-job="{QA_LANE_NO_STREAM}"' in html_out
         assert "BADHEX0000000000" not in html_out
         assert "lane 4" not in html_out and "Lane 4" not in html_out
-    assert f'data-drawer-job="{QA_LANE_ORPHAN}"' in server_floor
+    for lane_id in (QA_LANE_LIVE, QA_LANE_DONE, QA_LANE_NO_STREAM):
+        assert f'data-drawer-job="{lane_id}"' in server_tickets
+    assert "data-drawer-job" not in server_floor
+    assert re.findall(r"&amp;qa=([0-9a-f]+)&amp;lane=(\d+)", server_floor) == [
+        (QA_RUN_ID, "1"), (QA_RUN_ID, "2"), (QA_RUN_ID, "3")]
     assert re.search(r'<li><span class="[^"]+">lane 6</span><span class="what">local-docker · lane 6</span>', server_floor)
     assert f'data-drawer-job="{QA_LANE_ORPHAN}"' not in server_tickets
     assert 'href="ticket.html#t=maxharris1%2Fcleffy%2340"' in server_tickets
@@ -1216,7 +1217,8 @@ def test_qa_lane_drawer_opens_syncs_across_poll_and_returns_focus(tmp_path: Path
     assert polled["steer"]["hidden"] is True
     closed = snap["closed"]
     assert closed["hidden"] is True
-    assert closed["focus"] == {"cls": "qa-drawer", "job": QA_LANE_LIVE, "connected": True}
+    opener = "qa-drawer" if page == "tickets" else "sd-opener"
+    assert closed["focus"] == {"cls": opener, "job": QA_LANE_LIVE, "connected": True}
 
 
 @needs_node

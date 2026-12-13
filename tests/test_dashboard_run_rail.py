@@ -331,10 +331,10 @@ def test_plan_click_brings_the_whole_chapter_inside_the_thread(tmp_path: Path) -
                     deviceScaleFactor=1, mobile=False)
         _open(chrome, origin + "/session-drawer/", "document.querySelector('#drawer-jobs')")
         job = chrome.run(r"document.querySelector('#drawer-jobs').textContent.match(/live: (\w+)/)[1]")
-        live = f"""document.querySelector('button[data-drawer-job="{job}"]')"""
-        _open(chrome, origin + "/", live)
-        ticket = chrome.run(f"{live}.closest('.tile-wrap').querySelector('a.tile').href")
-        _open(chrome, f"{ticket}&job={job}", "document.querySelector('.rv-auth button')")
+        tile = f"""document.querySelector('a.tile[href$="&job={job}"]')"""
+        _open(chrome, origin + "/", tile)
+        chrome.run(f"{tile}.click()")
+        chrome.wait_for("!!document.querySelector('.rv-auth button')", "run view sign-in")
         chrome.run("document.querySelector('.rv-auth button').click()")
         chrome.wait_for("document.querySelector('#run-rail button.rr-step')?.textContent === 'Render tool cards'",
                         "linked plan step")

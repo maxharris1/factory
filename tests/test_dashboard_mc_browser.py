@@ -39,6 +39,7 @@ from tests.test_dashboard_story import (
     _stop_fixture,
     _with_ci,
 )
+from tests.test_qa_dashboard_lane import _load_lane, boot, ready_url
 from tests.dashboard_test_support import CHROME, FLOOR_PAGE, QuietHandler, _Chrome, publish_assets
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
@@ -584,6 +585,45 @@ SLOTS = r"""
   };
 })()
 """
+
+
+@pytest.fixture
+def floor_lane(tmp_path: Path):
+    chrome = _Chrome(tmp_path / "profile")
+    process = boot(tmp_path, 0)
+    try:
+        yield chrome, ready_url(process)
+    finally:
+        chrome.close()
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_floor_tile_opens_the_running_job_on_the_ticket_page(floor_lane) -> None:
+    chrome, url = floor_lane
+    chrome.send("Page.navigate", chrome.session, url=url)
+    chrome.wait_for("document.querySelector('#link-text')?.textContent === 'LIVE'", "Floor live")
+    job = chrome.run("fetch('/status.json').then(r => r.json()).then(d => d.running[0].job_parts.join(''))")
+    assert not chrome.run("[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Live')")
+    chrome.run("document.querySelector('.fl-dev[data-device=pc] a.tile').click()")
+    chrome.wait_for("document.querySelector('#tk-view .rv')?.checkVisibility()", "visible run view")
+    assert chrome.run("location.pathname + location.hash") == f"/ticket.html#t=maxharris1%2Ffactory%234&job={job}"
+    assert chrome.run("document.querySelector('.tb-cell[aria-current=true] a').hash === location.hash")
+
+
+def test_floor_qa_link_opens_the_lane_on_the_ticket_page(floor_lane) -> None:
+    chrome, url = floor_lane
+    chrome.send("Page.navigate", chrome.session, url=url + "session-drawer/")
+    chrome.wait_for("!!document.querySelector('#drawer-jobs')", "sign-in lane")
+    chrome.send("Page.navigate", chrome.session, url=url)
+    chrome.wait_for("document.querySelector('#link-text')?.textContent === 'LIVE'", "Floor live")
+    lane = _load_lane().HELD_QA_RUN
+    link = f"""document.querySelector('#fl-qa a[href$="&qa={lane}&lane=1"]')"""
+    assert chrome.run(f"{link}.textContent") == "Open lane 1"
+    assert not chrome.run("!!document.querySelector('#fl-qa button')")
+    chrome.run(f"{link}.click()")
+    chrome.wait_for("document.querySelector('#tk-view .rv-auth button')?.checkVisibility()", "lane sign-in")
+    assert chrome.run("location.pathname + location.hash") == f"/ticket.html#t=maxharris1%2Ffactory%237&qa={lane}&lane=1"
 
 
 def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
