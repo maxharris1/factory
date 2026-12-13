@@ -416,6 +416,28 @@ def test_waiting_external_update_edges_are_charted() -> None:
         assert drawn == want
 
 
+def test_update_exit_edges_are_charted() -> None:
+    text = (ROOT / "model" / "chart.mmd").read_text(encoding="utf-8")
+    chart = mmd_edges(text)
+    exported = json.loads((ROOT / "model" / "transitions.json").read_text(encoding="utf-8"))
+    names = dict(re.findall(r"^  s(\d+): (.+)$", text, re.MULTILINE))
+    arrows = re.findall(r"^  s(\d+) --> s(\d+): (.+)$", text, re.MULTILINE)
+    for edge, label in (
+        (("updating", "fixing"), "update's ready on red CI, CI fix"),
+        (("updating", "planning"), "trusted kind=go during an update, queue plan"),
+        (("updating", "building"), "trusted kind=go during an update, queue build"),
+        (("updating", "waiting-max"), "the update job asks a question"),
+        (("waiting-max", "updating"), "answer, the update resumes"),
+    ):
+        assert edge in CHART_TRANSITIONS
+        assert edge in chart
+        assert list(edge) in exported["transitions"]
+        assert [(names[a], names[b]) for a, b, rest in arrows if label in rest] == [edge]
+    assert ("updating", "abandoned", "PR closed unmerged") in {
+        (names[a], names[b], label) for a, b, label in arrows
+    }
+
+
 @pytest.mark.parametrize(
     ("bad", "message"),
     [

@@ -137,12 +137,16 @@
     ["stuck", "handed-off-externally"],
     ["stuck", "merged"],
     ["updating", "abandoned"],
+    ["updating", "building"],
     ["updating", "done"],
+    ["updating", "fixing"],
     ["updating", "merge-queue"],
     ["updating", "merged"],
+    ["updating", "planning"],
     ["updating", "review"],
     ["updating", "stuck"],
     ["updating", "waiting-external"],
+    ["updating", "waiting-max"],
     ["waiting-external", "abandoned"],
     ["waiting-external", "done"],
     ["waiting-external", "fixing"],
@@ -158,6 +162,7 @@
     ["waiting-max", "handed-off-externally"],
     ["waiting-max", "merged"],
     ["waiting-max", "questions"],
-    ["waiting-max", "review"]
+    ["waiting-max", "review"],
+    ["waiting-max", "updating"]
   ]
 }

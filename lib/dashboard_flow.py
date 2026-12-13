@@ -73,7 +73,7 @@ QUEUE_JOB_BEFORE_ROW = frozenset(
 # A transition that only an approval won in another state can take: fixing ->
 # ship ships the APPROVE a review left on red CI (T2ReadyCovered), so a path
 # that skips review never takes it.
-EARNED_IN = {("fixing", "ship"): "review"}
+EARNED_IN = {("fixing", "ship"): "review", ("waiting-max", "updating"): "review"}
 NOT_FACTORY_STEPS = frozenset({"Max hands it off (answers state=handed-off)"})
 # Plain words under a state's name. Only text: states and transitions all
 # come from the chart.
@@ -274,8 +274,8 @@ PHASE_OVERRIDES = {"capped": "Stop", **{name: "Shipped" for name in SHIPPED}}
 
 def ticket_phases(chart: dict | None) -> dict[str, str]:
     """Every chart state's board phase, from the legend item that shares its
-    colour group, then PHASE_OVERRIDES. In reading order: breadth first from
-    the start state, then any state the start cannot reach."""
+    colour group, then PHASE_OVERRIDES. In reading order: breadth first along
+    paths satisfying EARNED_IN, then any state the start cannot reach."""
     if chart is None:
         return {}
     return dict(chart_facts(chart).phases)
@@ -315,17 +315,9 @@ class ChartFacts:
         chart = self.chart
         legend = {item["group"]: item["name"] for item in chart["legend"]}
         groups = {state["name"]: state["group"] for state in chart["states"]}
-        adjacency = self.adjacency
-        order = [chart["start"]]
-        queue = deque(order)
-        while queue:
-            for nxt in adjacency[queue.popleft()]:
-                if nxt not in order:
-                    order.append(nxt)
-                    queue.append(nxt)
-        order += [name for name in groups if name not in order]
+        order = [name for name, _ in self._walk(chart["start"], to_shipped=False)]
         phases = {}
-        for name in order:
+        for name in dict.fromkeys([*order, *groups]):
             phase = PHASE_OVERRIDES.get(name) or legend.get(groups[name])
             phases[name] = phase if phase in PHASES else "Stop"
         return phases
@@ -351,9 +343,12 @@ class ChartFacts:
         return self._hops[state]
 
     def _hops_from(self, state: str) -> int | None:
+        return next((distance for name, distance in self._walk(state, to_shipped=True) if name in SHIPPED), None)
+
+    def _walk(self, state: str, *, to_shipped: bool) -> Iterable[tuple[str, int]]:
         adjacency = self.adjacency
         if state not in adjacency:
-            return None
+            return
         earners = frozenset(EARNED_IN.values())
         start = (state, earners & {state})
         hops = {start: 0}
@@ -361,21 +356,20 @@ class ChartFacts:
         while queue:
             node = queue.popleft()
             name, passed = node
-            if name in SHIPPED:
-                return hops[node]
-            at_origin = hops[node] == 0
+            yield name, hops[node]
+            # A ticket already in this state may have earned approval before the walk.
+            allow_prior_approval = to_shipped and hops[node] == 0
             for nxt in adjacency[name]:
                 # Max's move in Linear is not a step the factory takes (#749).
-                if nxt == HANDED_OFF_EXTERNALLY:
+                if to_shipped and nxt == HANDED_OFF_EXTERNALLY:
                     continue
                 need = EARNED_IN.get((name, nxt))
-                if need is not None and not at_origin and need not in passed:
+                if need is not None and not allow_prior_approval and need not in passed:
                     continue
                 ahead = (nxt, passed | (earners & {nxt}))
                 if ahead not in hops:
                     hops[ahead] = hops[node] + 1
                     queue.append(ahead)
-        return None
 
 
 _held: list = [None, None]

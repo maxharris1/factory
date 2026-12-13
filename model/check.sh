@@ -307,6 +307,11 @@ _safety_steps_3_to_16() {
   grep -q "QA PASS with visual evidence, held for an approver's OK" "$RUN_OUT/chart.mmd" || fail "chart is missing the visual QA hold"
   grep -q 'PR waiting on an approver conflicts with base' "$RUN_OUT/chart.mmd" || fail "chart is missing the waiting-external update"
   grep -q 'trivial update, approval carried, back to waiting on an approver' "$RUN_OUT/chart.mmd" || fail "chart is missing the update's return to waiting-external"
+  grep -q "update's ready on red CI, CI fix" "$RUN_OUT/chart.mmd" || fail "chart is missing the update CI fix"
+  grep -q 'trusted kind=go during an update, queue plan' "$RUN_OUT/chart.mmd" || fail "chart is missing the update go to planning"
+  grep -q 'trusted kind=go during an update, queue build' "$RUN_OUT/chart.mmd" || fail "chart is missing the update go to building"
+  grep -q 'the update job asks a question' "$RUN_OUT/chart.mmd" || fail "chart is missing the update question"
+  grep -q 'answer, the update resumes' "$RUN_OUT/chart.mmd" || fail "chart is missing the update resume"
   drawn=$(mktemp)
   add_ci_red_self_loops "$RUN_OUT/chart.mmd" >"$drawn"
   diff -u "$root/model/chart.mmd" "$drawn" || fail "model/chart.mmd is not the section 4.1 chart"
