@@ -359,6 +359,7 @@ def _newest_retry(connection: sqlite3.Connection, ticket: TrackedTicket) -> sqli
         """
         SELECT comment_id, stuck_reason, outcome, recorded_at FROM ticket_retries
         WHERE repo = ? AND ticket_id = ?
+          AND outcome NOT LIKE 'rejected-%'
         ORDER BY recorded_at DESC, rowid DESC LIMIT 1
         """,
         (ticket.repo.lower(), ticket.ticket_id),
