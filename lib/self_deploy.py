@@ -10,6 +10,9 @@ waiter through deploy/waiter-service.sh, a busy waiter drained first
 cycle that merged a PR of the factory's own repo (MergeKick). Nothing
 here calls an LLM.
 
+The fast-forward holds lib/checkout_sha.deploy_lock and is refused without
+it, so a running component never reads HEAD and files from two commits.
+
 One pass, in order; the first guard that fails ends it:
 
 1. Only the account that owns the checkout and can write to it pulls;
@@ -97,6 +100,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lib import attention, device_sync, health, pstack_pin
+from lib.checkout_sha import deploy_lock
 from lib.heal import (
     ESCALATE,
     LOG_NAME,
@@ -616,19 +620,24 @@ def _apply(
     homes: Sequence[Path],
 ) -> tuple[Outcome, dict]:
     checkout = git.checkout
-    folder = _backup(git, state_dir, dirty, now)
     try:
-        if changed:
-            git.out("checkout", "--", *changed)
-        git.out("merge", "--ff-only", "--quiet", new)
-        for name, body in merged.items():
-            (checkout / name).write_bytes(body)
-    except (GitError, OSError) as exc:
-        restored = _restore(git, folder, old, dirty)
-        detail = f"apply failed ({exc}); " + (
-            "restored the old HEAD and local edits" if restored
-            else f"restore incomplete, backup in {folder}")
-        return Outcome(ROLLED_BACK, detail, old, new), {}
+        lock = deploy_lock(checkout)
+    except OSError as exc:
+        return Outcome(REFUSED, f"checkout lock unusable ({exc})", old, new), {}
+    with lock:
+        folder = _backup(git, state_dir, dirty, now)
+        try:
+            if changed:
+                git.out("checkout", "--", *changed)
+            git.out("merge", "--ff-only", "--quiet", new)
+            for name, body in merged.items():
+                (checkout / name).write_bytes(body)
+        except (GitError, OSError) as exc:
+            restored = _restore(git, folder, old, dirty)
+            detail = f"apply failed ({exc}); " + (
+                "restored the old HEAD and local edits" if restored
+                else f"restore incomplete, backup in {folder}")
+            return Outcome(ROLLED_BACK, detail, old, new), {}
     extra = {"kept": ",".join(dirty) or "-", "merged": ",".join(changed) or "-",
              "seconds": clock() - started}
     env = {k: v for k, v in environ.items() if k not in webhook.secret_names}

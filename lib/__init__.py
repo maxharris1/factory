@@ -10,3 +10,6 @@
 - lib.pstack_pin: pinned pstack, install-skills, and the doctor canary
 - lib.eval_report: weekly eval report from a local log directory or orch.db snapshot
 """
+
+# Before any other lib module loads, so STARTED_SHA names the commit this process runs.
+from lib import checkout_sha as _checkout_sha  # noqa: E402,F401
