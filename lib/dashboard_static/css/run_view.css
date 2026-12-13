@@ -53,3 +53,12 @@
 .rv-follow{margin-left:auto;color:var(--muted)}
 .rv-pill{position:relative;align-self:center;margin-top:-48px;min-height:32px;padding:6px 12px;border:1px solid var(--accent);background:var(--field);color:var(--accent);font:500 12px var(--mono);cursor:pointer}
 .rv-pill[hidden]{display:none}
+@media (max-width:480px){
+body:has(.rv){height:100dvh;overflow:hidden}
+body:has(.rv) #hud{flex:1;min-height:0;display:flex;flex-direction:column;padding-bottom:12px}
+.st-page:has(.rv)>:not(.tk-view,.tb-band),.rv-strip,.rv-bar,.rv-side{display:none}
+#storyview:has(.rv),.st-page:has(.rv),.tk-view:has(.rv),.rv,.rv-main{flex:1;min-height:0;display:flex;flex-direction:column}
+.rv-thread{max-height:none}
+.rv-all,.rv-fold,.rv-thinking .rv-fold,.rv-pill{min-height:44px}
+.rv-steer-box{max-width:none;margin-left:36px}
+}
