@@ -626,6 +626,33 @@ def test_floor_qa_link_opens_the_lane_on_the_ticket_page(floor_lane) -> None:
     assert chrome.run("location.pathname + location.hash") == f"/ticket.html#t=maxharris1%2Ffactory%237&qa={lane}&lane=1"
 
 
+def test_ticket_page_drops_drawer_buttons_and_tickets_board_links_qa_lanes(floor_lane) -> None:
+    chrome, url = floor_lane
+    chrome.send("Page.navigate", chrome.session, url=url + "ticket.html#t=maxharris1%2Ffactory%234")
+    chrome.wait_for("document.querySelector('#tk-view .rv')?.checkVisibility()", "visible run view")
+    buttons = chrome.run("[...document.querySelectorAll('button')].map(b => b.textContent.trim())")
+    assert "Open live transcript" not in buttons and "Replay" not in buttons, buttons
+    assert not chrome.run("!!document.querySelector('[data-sec=\"liverun\"], .rv-bar, .st-replay, #session-drawer')")
+    assert "Live run" not in chrome.run("document.body.innerText")
+
+    chrome.send("Page.navigate", chrome.session, url=url + "session-drawer/")
+    chrome.wait_for("!!document.querySelector('#drawer-jobs')", "sign-in lane")
+    chrome.send("Page.navigate", chrome.session, url=url + "ticket.html#t=maxharris1%2Ffactory%234")
+    chrome.wait_for("document.querySelector('#tk-view .rv')?.checkVisibility()", "sign-in ticket run view")
+    sign_in_buttons = chrome.run("[...document.querySelectorAll('button')].map(b => b.textContent.trim())")
+    assert "Open live transcript" not in sign_in_buttons and "Replay" not in sign_in_buttons, sign_in_buttons
+
+    chrome.send("Page.navigate", chrome.session, url=url + "tickets.html")
+    chrome.wait_for("document.querySelector('#link-text')?.textContent === 'LIVE'", "Tickets live")
+    lane = _load_lane().HELD_QA_RUN
+    link = f"""document.querySelector('.mc-tk-qa a.qa-lane-link[href$="&qa={lane}&lane=1"]')"""
+    assert chrome.run(f"!!{link}")
+    assert not chrome.run("!!document.querySelector('.mc-tk-qa button')")
+    chrome.run(f"{link}.click()")
+    chrome.wait_for("document.querySelector('#tk-view .rv-auth button')?.checkVisibility()", "lane sign-in")
+    assert chrome.run("location.pathname + location.hash") == f"/ticket.html#t=maxharris1%2Ffactory%237&qa={lane}&lane=1"
+
+
 def test_floor_desktop_shows_every_slot(tmp_path: Path) -> None:
     (tmp_path / "fourteen").mkdir()
     with _chrome(tmp_path, snapshot=_fourteen(tmp_path / "fourteen")) as (chrome, site):

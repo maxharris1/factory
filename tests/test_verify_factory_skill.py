@@ -638,7 +638,8 @@ def test_mission_control_journey_selects_by_address_and_falls_back_on_a_foreign_
         "the `qa r1 passed` cell's link",
         "Open `/ticket.html#t=maxharris1%2Ffactory%234&job=<that id>`",
         "only the `fix r1 claude live` cell has `aria-current=\"true\"`, the run view (`#tk-view .rv`) shows "
-        "`Open live transcript` for the running job, and the address still ends `&job=<that id>`",
+        "the running job's `patch` PixelStrip (`data-px=\"patch\"`) with no `Open live transcript` button, "
+        "and the address still ends `&job=<that id>`",
         "the click and Back load no new document",
         "a script error here fails the journey",
     ):
@@ -661,11 +662,12 @@ def test_mission_control_journey_checks_the_run_view_across_five_polls(tmp_path:
         "At a 1440x900 viewport, open `/ticket.html#t=maxharris1%2Ffactory%234`",
         "`section#tk-view` holds one child, `div.rv`, and no `[data-sec=\"liverun\"]` panel",
         "no `Live run` heading",
+        "no button reading `Open live transcript` or `Replay`",
         "`#run-head` with a harness chip `.bot`, no `.sd-badge`",
         "the thread area `#run-thread`",
         "an empty `#run-composer`",
         "its `data-px` is `patch`",
-        "`data-px-key` is `job-` followed by the first 8 hex of `data-drawer-job`",
+        "`data-px-key` is `job-` followed by the first 8 hex of the selected `fix` cell's `&job=` id",
         "The right column `div.rv-side` is 320px wide",
         "`#run-rail`",
         "`Plan` card",
@@ -1426,7 +1428,10 @@ def test_session_drawer_lane_seeds_32_hex_qa_lanes_with_evidence_streams_and_bro
         connection.close()
         assert response.status == 200
         for lane_id in (live_lane, done_lane, cloud_lane):
-            assert f'data-drawer-job="{lane_id}"' in tickets_html
+            row = qa_lanes[lane_id]
+            run = "".join(row["run"])
+            assert f'&amp;qa={run}&amp;lane={row["lane_no"]}"' in tickets_html
+        assert "data-drawer-job" not in tickets_html
         assert browser.status(f"/qa/runs/{fixture.DRAWER_QA_RUN}") == 200
 
         assert browser.sign_in() == "signed-in"
@@ -1495,11 +1500,11 @@ def test_session_drawer_journey_runs_on_the_configured_boot_with_ui_input_only()
         "No live transcript recorded for this run", "GET /api/jobs/<missing>/stream -> 404", "`paused` chip",
         "Emit burst", "emitted seq 17-56", "mouse wheel", "1 new · jump to live", "frame 58",
         "li.rv-say", ".rv-tool", "`2.5s`", "`exit 1: deploy refused`", "`Rate limited, retrying`", lane.DRAWER_IGNORED,
-        "li.rv-steer", "`delivered`", "`pinned to PR`", "`queued`", "`Replay`", 'button.replay[data-drawer-job="<replay>"]',
+        "li.rv-steer", "`delivered`", "`pinned to PR`", "`queued`", "`Replay`", 'a.tb-pick[href$="&job=<replay>"]',
         "/ticket.html#t=maxharris1%2Ffactory%234", "/story.html?ticket=maxharris1%2Ffactory%234",
     ):
         assert token in drive, token
-    assert "button.tile-live" not in drive
+    assert "button.tile-live" not in drive and "button.replay" not in drive and "button.lr-open" not in drive
     assert 'a.tile[href$="&job=<live>"]' in _journey_step(drive, "Signed out")
     assert "Click `Sign in with GitHub` in `#run-thread`" in _journey_step(drive, "Sign in and watch live")
     assert 'a.tile[href$="&job=<missing>"]' in _journey_step(drive, "Stream 404")
@@ -1529,8 +1534,12 @@ def test_session_drawer_journey_checks_the_replay_browser_timeline() -> None:
     assert len(frames) >= 2 and all(frame.get("key_moment") is True for frame in frames)
     doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
     replay = _driving_step(doc, "Replay on the ticket page, signed in.")
-    for token in (".sd-browser-scrub", '`max="1"`', ".sd-browser-tick", "◀ key", "000001.jpg", "000002.jpg"):
+    for token in ('a.tb-pick[href$="&job=<replay>"]', "#run-thread", "li.rv-steer", "`REPLAY`",
+                  "no `Replay` or `Open live transcript` button"):
         assert token in replay, token
+    qa_replay = _driving_step(doc, "QA lane replay.")
+    for token in (".ql-stage img", ".ql-ticks", "◀ key", "000004.jpg", "000003.jpg", "000002.jpg"):
+        assert token in qa_replay, token
 
 
 def test_session_drawer_journey_drives_both_run_view_gates_on_the_ticket_page() -> None:

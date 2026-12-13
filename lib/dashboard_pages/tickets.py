@@ -11,9 +11,9 @@ from lib.dashboard_flow import (
 from lib.dashboard_pages.backlog import FEEDER_WAITING
 from lib.dashboard_pages.common import (
     _BOTS, _JOB_STATE, _chip, _e, _num, _panel, _short, _span, _thread_key, checks_named, duration, px_job_strip,
-    px_strip, ticket_page_href,
+    px_strip, qa_lane_page_href, ticket_page_href,
 )
-from lib.dashboard_pages.session_drawer import qa_drawer_button, qa_lane_id
+from lib.dashboard_pages.session_drawer import qa_lane_id
 from lib.dashboard_pages.slots import TILE_STATE
 from lib.dashboard_static import read_asset
 
@@ -132,7 +132,7 @@ def _first(rows: list | None) -> dict[str, dict]:
 def _qa_lanes_by_ticket(snapshot: dict) -> dict[str, list[dict]]:
     lanes: dict[str, list[dict]] = {}
     for lane in (snapshot.get("qa") or {}).get("lanes") or ():
-        if lane and qa_lane_id(lane) and lane.get("repo") and lane.get("ticket_id"):
+        if lane and qa_lane_id(lane) and qa_lane_page_href(lane):
             lanes.setdefault(_join(lane), []).append(lane)
     return lanes
 
@@ -699,8 +699,12 @@ def _age_html(card: TicketsCard) -> str:
 
 
 def _qa_html(lanes: tuple[dict, ...]) -> str:
-    buttons = "".join(qa_drawer_button(lane, f"Lane {lane['lane_no']} · {lane['state']}") for lane in lanes)
-    return f'<div class="mc-tk-qa">{buttons}</div>' if buttons else ""
+    links = "".join(
+        f'<a class="qa-lane-link" href="{_e(href)}">Lane {_e(lane["lane_no"])} · {_e(lane["state"])}</a>'
+        for lane in lanes
+        if (href := qa_lane_page_href(lane))
+    )
+    return f'<div class="mc-tk-qa">{links}</div>' if links else ""
 
 
 def _card_html(card: TicketsCard) -> str:
