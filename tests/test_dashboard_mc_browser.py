@@ -919,6 +919,29 @@ def test_redrawing_the_inbox_list_keeps_still_frames_under_reduced_motion(tmp_pa
     assert after == first
 
 
+def test_a_row_picked_before_the_first_poll_opens_its_card(tmp_path: Path) -> None:
+    polled = threading.Event()
+
+    class Held(QuietHandler):
+        def do_GET(self) -> None:
+            if self.path.startswith("/status.json"):
+                polled.wait(30)
+            super().do_GET()
+
+    with _chrome(tmp_path, handler=Held) as (chrome, site):
+        try:
+            chrome.send("Page.navigate", chrome.session, url=site.url("inbox.html"))
+            chrome.wait_for("document.readyState !== 'loading' && !!document.querySelector('#in-list [data-key]')",
+                            "the server-drawn inbox rows")
+            key = chrome.run("document.querySelector('#in-list [data-key]').dataset.key")
+            chrome.run("document.querySelector('#in-list [data-key]').click()")
+        finally:
+            polled.set()
+        chrome.wait_for("document.getElementById('link-text').textContent === 'LIVE'", "the first poll")
+        assert chrome.run("document.querySelector('#in-list [aria-current=true]').dataset.key") == key
+        assert chrome.run("!!document.querySelector('#in-card .in-ask')")
+
+
 PAINT = r"""
 (() => {
   const paint = sel => {
