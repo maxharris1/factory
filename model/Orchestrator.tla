@@ -818,8 +818,12 @@ T4HoldBaseUpdate ==
   /\ QaFollowsHead
   /\ CiFollowsHead
 
-\* T8. ok head=<sha> on the previewed SHA ships. Decline fixes.
-\* The third decline is WaitingExternal --> Stuck.
+\* T8. ok head=<sha> on the previewed SHA ships. Decline fixes, also while
+\* an update is queued. The third decline marks the ticket stuck.
+T8Waiting ==
+  \/ state = "waiting-external"
+  \/ "TU" \notin Omit /\ state = "updating" /\ flags.left = "waiting-external"
+
 T8Ok ==
   /\ "T8" \notin Omit
   /\ state = "waiting-external"
@@ -832,22 +836,22 @@ T8Ok ==
 
 T8Decline ==
   /\ "T8" \notin Omit
-  /\ state = "waiting-external"
+  /\ T8Waiting
   /\ counts.declines < 2
   /\ state' = "fixing"
   /\ keep
-  /\ flags' = [flags EXCEPT !.covered = FALSE]
+  /\ flags' = [flags EXCEPT !.covered = FALSE, !.left = "none"]
   /\ counts' = [counts EXCEPT !.declines = @ + 1, !.deaths = 0, !.gate = 0, !.updates = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead
 
 T8DeclineStuck ==
   /\ "T8" \notin Omit
-  /\ state = "waiting-external"
+  /\ T8Waiting
   /\ counts.declines = 2
   /\ state' = "stuck"
   /\ keep
-  /\ flags' = flags
+  /\ flags' = [flags EXCEPT !.left = "none"]
   /\ counts' = [counts EXCEPT !.declines = 3, !.deaths = 0, !.updates = 0]
   /\ QaFollowsHead
   /\ CiFollowsHead

@@ -17,8 +17,9 @@ preview yet, and posts again after await_approver.
   still that SHA, ships it. Any other sha is refused and the preview
   keeps waiting.
 - decline (optional head=, which must equal the preview) clears the merge
-  queue approval and queues one fix for the builder. The third decline
-  marks the ticket stuck instead.
+  queue approval and cancels any queued update-from-main job. The first
+  two declines queue one fix for the builder; the third returns an
+  updating ticket to waiting-external and marks the ticket stuck instead.
 
 One ok or one decline claims a preview, through an insert into
 external_previews that only one dispatcher can win. A claimed ok calls
@@ -231,44 +232,51 @@ def _decline(
                 connection.commit()
                 return True, "rejected-decline-not-waiting"
         declines = len(_decline_ids(connection, ticket))
-        if won and declines < DECLINES_TO_STUCK:
+        if won:
             dispatcher._clear_approval(connection, ticket, "decline")
+            if declines < DECLINES_TO_STUCK:
+                next_state = "fixing"
+                guard = "workflow_state IN ('waiting-external', 'updating', 'merge-queue')"
+            else:
+                next_state = "waiting-external"
+                guard = "workflow_state = 'updating'"
             write_workflow_state(
                 connection,
                 ticket.repo,
                 ticket.ticket_id,
-                "fixing",
+                next_state,
                 source="t8-decline",
                 at=dispatcher.queue.now(),
-                guard="workflow_state IN ('waiting-external', 'updating', 'merge-queue')",
+                guard=guard,
             )
-            dispatcher.queue.enqueue_in_transaction(
-                connection,
-                JobRequest(
-                    repo=ticket.repo,
-                    ticket_id=ticket.ticket_id,
-                    action="fix",
-                    recipient=ticket.factory.builder_harness,
-                    source_comment_id=comment.id,
-                    timeout_seconds=timeout_seconds,
-                    generation=generation,
-                    head=previewed,
-                    detail=dispatcher._job_detail(
-                        ticket,
+            if declines < DECLINES_TO_STUCK:
+                dispatcher.queue.enqueue_in_transaction(
+                    connection,
+                    JobRequest(
+                        repo=ticket.repo,
+                        ticket_id=ticket.ticket_id,
                         action="fix",
+                        recipient=ticket.factory.builder_harness,
+                        source_comment_id=comment.id,
+                        timeout_seconds=timeout_seconds,
+                        generation=generation,
                         head=previewed,
-                        instruction=(
-                            f"{approver} declined {previewed} "
-                            f"({declines} of {DECLINES_TO_STUCK}), "
-                            f"comment {comment.id}"
+                        detail=dispatcher._job_detail(
+                            ticket,
+                            action="fix",
+                            head=previewed,
+                            instruction=(
+                                f"{approver} declined {previewed} "
+                                f"({declines} of {DECLINES_TO_STUCK}), "
+                                f"comment {comment.id}"
+                            ),
+                            connection=connection,
                         ),
-                        connection=connection,
                     ),
-                ),
-                dedupe_key=(
-                    f"t8-fix:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}"
-                ),
-            )
+                    dedupe_key=(
+                        f"t8-fix:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}"
+                    ),
+                )
         connection.commit()
     if declines < DECLINES_TO_STUCK:
         return _queued_decline_fix(dispatcher, ticket)
