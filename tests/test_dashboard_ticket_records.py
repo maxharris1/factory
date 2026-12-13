@@ -760,6 +760,21 @@ def test_a_tickets_qa_lists_its_real_runs_across_every_head_newest_first(tmp_pat
     assert status["qa"]["runs"] == []
 
 
+@pytest.mark.parametrize("reason", ["job-failed", "job-cancelled"])
+def test_a_tickets_qa_keeps_the_cancelled_runs_that_park_qa(tmp_path: Path, reason: str) -> None:
+    def build(connection) -> None:
+        _run(connection, "a" * 32, "501", head="h1", result="BLOCKED", finished_at=NOW - 2000)
+        _run(connection, "b" * 32, "501", head="h1", state="cancelled", reason=reason)
+        _run(connection, "c" * 32, "501", head="h1", state="cancelled", reason="superseded")
+
+    db, log = _qa_db(tmp_path, build)
+    status, published, _ = publish(db, log, tmp_path / "out")
+    qa = published["tickets"][QA_TICKET]["qa"]
+    assert _run_ids(qa) == ["b" * 32, "a" * 32]
+    assert [run["state"] for run in qa] == ["cancelled", "reported"]
+    assert _run_ids(status["qa"]["runs"]) == ["a" * 32]
+
+
 def test_a_tickets_qa_keeps_only_its_newest_twenty_runs(tmp_path: Path) -> None:
     run_ids = [f"{n:032x}" for n in range(25)]
 

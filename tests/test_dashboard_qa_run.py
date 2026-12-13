@@ -42,15 +42,16 @@ HARNESS = _patched(PICK_HARNESS, [
 
 
 def _qa_cell(tmp_path: Path, api: dict, polls: int = 0, clicks: tuple = (), then: tuple = (),
-             same_hash: bool = True, harness: str = HARNESS, ticket: dict | None = None) -> list[dict]:
+             same_hash: bool = True, harness: str = HARNESS, ticket: dict | None = None,
+             qa: list[dict] | None = None, tail: str | None = None) -> list[dict]:
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     next(t for t in snapshot["tickets"] if t["ticket_id"] == "40").update(ticket or {})
     row = next(r for r in snapshot["running"] if r["ticket_id"] == "40")
     job = [j for v in row["flow"]["visits"] for j in v.get("jobs") or []][0]
     job["qa"] = {**QA_RUN, "result": "PASS"}
     records = json.loads(tickets_json(snapshot))
-    records["tickets"][RUNNING]["qa"] = [QA_RUN]
-    cell = HASH + "&job=" + "".join(job["job_parts"])
+    records["tickets"][RUNNING]["qa"] = [QA_RUN] if qa is None else qa
+    cell = HASH + (tail or "&job=" + "".join(job["job_parts"]))
     actions = [["settle", None], ["hashchange", cell], ["settle", None], ["strip", None]]
     actions += [["poll", {}], ["strip", None]] * polls
     for click in clicks:

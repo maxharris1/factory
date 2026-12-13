@@ -214,6 +214,7 @@ DRAWER_TELEMETRY = {
 DRAWER_PREFIX = "/session-drawer"
 LANE_COOKIE = "qa_lane"
 COMMENT_PATH = re.compile(r"/repos/([\w.-]+/[\w.-]+)/issues/(\d+)/comments")
+PULL_PATH = re.compile(r"/repos/([\w.-]+/[\w.-]+)/pulls/(\d+)")
 ASK_PATH = re.compile(r"/repos/([\w.-]+/[\w.-]+)/issues/comments/(\d+)")
 INBOX_ACTS_PREFIX = "/inbox-acts"
 INBOX_ACTS_PASSED = "203"
@@ -321,6 +322,16 @@ HELD_LANE_TRANSCRIPT = tuple(
 )
 DRAWER_BURST = 40
 DRAWER_HEARTBEAT_SECONDS = 15.0
+PARKED_HEAD = "8a" * 20
+PARKED_MOVED_HEAD = "8b" * 20
+PARKED_QUESTION = {"8": "9000000080", "9": "9000000090"}
+PARKED_BLOCKED = "No lane could boot the dashboard."
+PARKED_RUNS = {
+    "8": (("8888888888888880" * 2, "reported", "BLOCKED", PARKED_BLOCKED),
+          ("8888888888888888" * 2, "cancelled", None, "job-failed")),
+    "9": (("9999999999999990" * 2, "cancelled", None, "job-cancelled"),
+          ("9999999999999999" * 2, "reported", "BLOCKED", PARKED_BLOCKED)),
+}
 DRAWER_PLAN = (("Read the drawer", "done"), ("Render tool cards", "in_progress"), ("Write the tests", "pending"))
 DRAWER_TRANSCRIPT = (
     (0.0, {"kind": "assistant", "text": "Reading the drawer code."}),
@@ -754,6 +765,55 @@ def seed_held_qa(queue: SQLiteJobQueue, run: Path, now: float) -> str:
     return HELD_QA_RUN
 
 
+def seed_parked_qa(queue: SQLiteJobQueue, now: float) -> dict[str, str]:
+    """#8 and #9 park QA on PARKED_HEAD after two environment failures each:
+    #8 ends on a run cancelled job-failed, #9 on a BLOCKED run."""
+    states = ("intake", "building", "review", "waiting-max")
+    at = walked(states, now)
+    shown = {}
+    for ticket, runs in PARKED_RUNS.items():
+        with queue.connect() as connection:
+            connection.execute(
+                "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) VALUES (?, ?, 'github', ?)",
+                (REPO, ticket, at["intake"]),
+            )
+            connection.execute(
+                "INSERT INTO ticket_state (repo, ticket_id, gate_count, stuck, workflow_state, review_round, "
+                "paused_action, paused_recipient, paused_head, paused_question_id) "
+                "VALUES (?, ?, 0, 0, 'waiting-max', 1, 'qa', 'qa', ?, ?)",
+                (REPO, ticket, PARKED_HEAD, PARKED_QUESTION[ticket]),
+            )
+            connection.executemany(
+                "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+                "VALUES (?, ?, ?, ?, ?, 'poller')",
+                [(REPO, ticket, before, after, at[after]) for before, after in zip((None, *states), states)],
+            )
+            connection.execute(
+                "INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES (?, ?, ?, ?)",
+                (REPO, ticket, f"#{ticket}", ticket),
+            )
+        for n, (run_id, state, result, reason) in enumerate(runs):
+            job = queue.enqueue(JobRequest(
+                repo=REPO, ticket_id=ticket, action="qa", recipient="qa", source_comment_id=f"qa-{ticket}-qa-{n}",
+                timeout_seconds=600, detail=json.dumps({"pr_number": int(ticket)}),
+            ), dedupe_key=f"qa-lane-{ticket}-qa-{n}")
+            if reason == "job-cancelled":
+                queue.cancel(job.id, reason)
+            else:
+                job = queue.claim("qa")
+                queue.finish(job.id, owner="qa", handoff_comment_id=f"9000000{ticket}{n}1" if result else None)
+            started = at["review"] + 60 * (n + 1)
+            with queue.connect() as connection:
+                connection.execute(
+                    "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
+                    "result, reason, started_at, finished_at) "
+                    "VALUES (?, ?, ?, ?, 1, 'full', 'claude-cloud', 'primary', ?, ?, ?, ?, ?, ?)",
+                    (run_id, REPO, ticket, PARKED_HEAD, job.id, state, result, reason, started, started + 30),
+                )
+        shown[ticket] = runs[-1][0]
+    return shown
+
+
 def insert_telemetry(
     connection: sqlite3.Connection, job: str, recipient: str, now: float, directory: Path | None,
     finished_at: float | None = None, attention: dict | None = None, has_browser: bool = False, **fields: object,
@@ -885,6 +945,7 @@ class FakeGitHub(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), FakeGitHubHandler)
         self.comments = comments
         self.asks = asks or {}
+        self.heads: dict[int, str] = {}
         self.lock = threading.Lock()
 
     @property
@@ -942,18 +1003,21 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             self._reply({"login": AUTH_LOGIN, "type": "User"})
         elif ask and (comment := self.server.ask(ask[1], ask[2])) is not None:
             self._reply(comment)
+        elif (pull := PULL_PATH.fullmatch(self.path)) and pull[1] == REPO and int(pull[2]) in self.server.heads:
+            self._reply({"number": int(pull[2]), "head": {"sha": self.server.heads[int(pull[2])]}})
         else:
             self._reply({"message": "Not Found"}, 404)
 
 
 def auth_server(
     http, run: Path, comments: Path | None = None, asks: dict[str, tuple[str, str]] | None = None,
-    *, settings: bool = False,
+    *, settings: bool = False, heads: dict[int, str] | None = None,
 ):
     settings_spool = run / "settings" if settings else None
     if settings_spool is not None:
         settings_spool.mkdir(mode=0o700, exist_ok=True)
     github = FakeGitHub(comments, asks)
+    github.heads = dict(heads or {})
     threading.Thread(target=github.serve_forever, daemon=True).start()
     actions = http.ActionsConfig(
         client_id="Ov23liQALANE", approver=AUTH_LOGIN,
@@ -965,7 +1029,9 @@ def auth_server(
     for name in ("site", "replay"):
         (run / name).mkdir(exist_ok=True)
     (run / "steer").mkdir(mode=0o700, exist_ok=True)
-    return http.make_server("127.0.0.1", 0, run / "site", actions, direct)
+    server = http.make_server("127.0.0.1", 0, run / "site", actions, direct)
+    server.github = github
+    return server
 
 
 class SignInLane:
@@ -1048,8 +1114,10 @@ class SessionDrawer(SignInLane):
         queue = seed(run, now)
         self.jobs = seed_drawer_jobs(queue, run, now)
         self.qa_run = seed_held_qa(queue, run, now)
+        self.parked = seed_parked_qa(queue, now)
         heartbeat(run)
-        super().__init__(auth_server(http, run, settings=True))
+        super().__init__(auth_server(http, run, run / "comments.jsonl", settings=True,
+                                     heads={int(ticket): PARKED_HEAD for ticket in PARKED_RUNS}))
         self.stopped = threading.Event()
         self.controls = threading.Lock()
         threading.Thread(target=self.beat, daemon=True).start()
@@ -1072,6 +1140,7 @@ class SessionDrawer(SignInLane):
             f'<p id="drawer-qa-run">{self.qa_run}</p>'
             f'<p id="drawer-qa-live-run">{DRAWER_QA_LIVE_RUN}</p>'
             f'<p id="drawer-qa-live">{DRAWER_QA_CHECKPOINT_RUN}</p>'
+            + "".join(f'<p id="drawer-qa-parked-{ticket}">{run}</p>' for ticket, run in self.parked.items()) +
             f'<form method="post" action="{DRAWER_PREFIX}/emit"><button>Emit frame</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/deliver"><button>Deliver steer</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/reject"><button>Reject steer</button></form>'
@@ -1081,6 +1150,7 @@ class SessionDrawer(SignInLane):
             f'<form method="post" action="{DRAWER_PREFIX}/end"><button>End stream</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/report-qa"><button>Report QA run</button></form>'
             f'<form method="post" action="{DRAWER_PREFIX}/checkpoint"><button>Emit checkpoint</button></form>'
+            f'<form method="post" action="{DRAWER_PREFIX}/move-head"><button>Move the head of #9</button></form>'
             f'<output id="drawer-result">{escape(result)}</output>'
         ).encode()
 
@@ -1106,6 +1176,9 @@ class SessionDrawer(SignInLane):
                 return report_qa(self.run)
             if path == f"{DRAWER_PREFIX}/checkpoint":
                 return emit_checkpoint(self.run)
+            if path == f"{DRAWER_PREFIX}/move-head":
+                self.server.github.heads[9] = PARKED_MOVED_HEAD
+                return f"moved #9 to {PARKED_MOVED_HEAD[:12]}"
             return None
 
 
@@ -1490,6 +1563,7 @@ def main() -> int:
     print(f"inbox acts: http://127.0.0.1:{actual_port}{INBOX_ACTS_PREFIX}/", flush=True)
     print(" ".join(f"{name}: {job}" for name, job in drawer.jobs.items()), flush=True)
     print(f"session drawer qa run: {drawer.qa_run}", flush=True)
+    print(" ".join(f"parked #{ticket}: {run}" for ticket, run in drawer.parked.items()), flush=True)
     print(f"ticket qa: http://127.0.0.1:{actual_port}{TICKET_QA_PREFIX}/ticket.html", flush=True)
     print(f"ready: http://127.0.0.1:{actual_port}/", flush=True)
     server.serve_forever()

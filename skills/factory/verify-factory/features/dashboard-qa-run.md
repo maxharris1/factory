@@ -11,12 +11,14 @@ Open a QA verdict on the Ticket page, compare the scenarios with their proof and
 - `qa-run-ruling` asks whether QA judged the run correctly.
 - `qa-run-phone` opens proof directly under the selected row.
 - `qa-run-waiting` replaces waiting rows with verdicts when a running lane reports.
+- `qa-run-waive` offers `Waive QA` on a QA-parked ticket's cancelled `job-failed` or `job-cancelled` run and on its BLOCKED run, posts the run's full head and stays disabled once the head has moved.
 
 ## How to get to it (user POV)
 
 1. Open `http://127.0.0.1:${QA_LANE_PORT:-8787}/session-drawer/`, note the `live` job and click `Open the Floor`. Click its tile and choose `Sign in with GitHub` in the run view.
 2. In the same browser open `/ticket.html#t=maxharris1%2Ffactory%237`. Click `qa r1 failed` in the strip of runs.
 3. Select a scenario to read its proof. Use `Lanes` under the table to open a recording.
+4. For a QA-parked ticket open `/ticket.html#t=maxharris1%2Ffactory%238` or `%239` and click its last `qa` cell in the strip of runs. Click `Waive QA` in the sign-off bar.
 
 ## Driving it with verify-factory
 
@@ -42,16 +44,27 @@ Use the default boot and pass `Doctor` in `../SKILL.md`. See [Ticket Run](./dash
 - **Waiting.** Open `/ticket.html#t=maxharris1%2Ffactory%234&qa=<running>`. Check `No verdicts yet. 1 of 1 lanes are still running.` Both `qa-1` and `qa-2` read `waiting`.
 - **Report.** In a second tab open `/session-drawer/` and click `Report QA run`. Expect `reported <running>` in `#drawer-result`. Within two 5 s refreshes on the original tab, expect `PASS`, `1 of 2 verified`, `qa-1` verified and `qa-2` marked `needs you`.
 
-- **Proof.** Collect context events with the recipe and `/favicon.ico` route in `Browser-error check` in `../SKILL.md`. Save `browser-events.json`, run `browser_errors.py --origin` as shown there without `--read-only` and require zero unexpected events. Save its output, the verdict, rows, buttons and file states in `pass-test-output.txt` alongside the screenshots.
+### Waive QA on parked runs
+
+The sign-in lane parks QA on `#8` and `#9` at head `8a8a8a8a8a8a` after two environment failures each. On `#8` the newer run was cancelled `job-failed` after a BLOCKED run. On `#9` the newer run is BLOCKED after a run cancelled `job-cancelled`. Read `<run8>` from `#drawer-qa-parked-8` and `<run9>` from `#drawer-qa-parked-9` on `/session-drawer/`. The boot also prints them as `parked #8: <run8> parked #9: <run9>`. That lane's fake GitHub returns each PR's head and records each posted comment in `session-drawer/comments.jsonl` under the lane's run directory.
+
+- **Cancelled run.** Stay signed in from **Sign in**. Open `/ticket.html#t=maxharris1%2Ffactory%238`. Click the last `qa` cell's `a.tb-pick` in the strip, and expect the hash to end in `&job=<id>`. Check the `CANCELLED` chip in `.qa-head`, `The QA job failed before it reported.` and no `verified` count or `Did QA call this run correctly?` row. In `.qa-sign` check `Waiting on you. Your answer is tied to head 8a8a8a8a8a8a.` and exactly one enabled button, `Waive QA`. Open `/ticket.html#t=maxharris1%2Ffactory%238&qa=<run8>` and expect the same panel. Save `parked-cancelled.png`.
+- **Waive the full head.** Click `Waive QA`. Expect `Posted. The factory acts on its next poll` followed by a link that ends in `/maxharris1/factory/issues/8#issuecomment-<id>`, and a disabled `Waive QA`. The last line of `comments.jsonl` has `"number": 8`, and its `body` starts with `/qa waive 8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a`, the full 40-character run head.
+- **BLOCKED run.** Open `/ticket.html#t=maxharris1%2Ffactory%239`. Click the last `qa` cell, then `/ticket.html#t=maxharris1%2Ffactory%239&qa=<run9>`. On both routes expect the `BLOCKED` chip, `No lane could boot the dashboard.`, the `Did QA call this run correctly?` row and one enabled `Waive QA`. Save `parked-blocked.png`.
+- **Moved head.** In a second tab open `/session-drawer/` and click `Move the head of #9`. Expect `moved #9 to 8b8b8b8b8b8b` in `#drawer-result`. Back on the `#9` run, click `Waive QA`. Expect `The head moved. Reload to see the new run.` and a disabled `Waive QA`. Wait for the next `/status.json` refresh (up to 15 s). The message is unchanged, `Waive QA` stays disabled and `comments.jsonl` still has one line. Save `parked-moved.png`.
+
+- **Proof.** Collect context events with the recipe and `/favicon.ico` route in `Browser-error check` in `../SKILL.md`. Save the whole log unedited as `browser-events.json`. The **Moved head** click causes one `POST /api/act -> 409`, and Chromium may echo it as a console error at that URL. Judge the log with `python3 -B skills/factory/verify-factory/browser_errors.py --origin "http://127.0.0.1:${QA_LANE_PORT:-8787}" --expect POST /api/act 409 "$EVIDENCE/browser-events.json"`, without `--read-only`. It must exit `0`: `allowed` holds that one 409 and at most one echo, `missing` is empty, and any other error, or a second 409, is in `unexpected`. Save its output, the verdict, rows, buttons and file states in `pass-test-output.txt` alongside the screenshots.
 
 ## Gotchas
 
 - The strip selects a QA job by `&job=`. To reopen the same verdict by run id, use `/ticket.html#t=maxharris1%2Ffactory%237&qa=<run>`. Keep the sign-in cookie or the page shows `Summary only.`
+- `Move the head of #9` moves only `#9`, and nothing moves it back until the next boot. A second waive on `#8` posts another comment.
 - Leave external links unopened. The `Report QA run` button changes only the running report on #4 and works once per boot. The failed verdict on #7 remains available.
 
 ## Source paths
 
 - `deploy/qa-dashboard-lane.py`
+- `lib/dashboard.py`
 - `lib/qa_run_detail.py`
 - `lib/dashboard_static/js/ticket_view.js`
 - `lib/dashboard_static/js/qa_run.js`

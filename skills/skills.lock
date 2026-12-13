@@ -588,9 +588,9 @@ factory:
   headless-plan/SKILL.md: 5e1c946c46958498decec5109df3681e0809f42de655a6abeba63fed823a3496
   headless-review/SKILL.md: d2b5780faea43a069b215be648b7bda2e97423aa612affcae07d4a4ef4c336c3
   orchestrator/SKILL.md: 31eca7b8eb280ed5fb3cce9808a22b829c9a6b1843887f3571a95211a08a1525
-  verify-factory/SKILL.md: 11c5057f588ca3f3fffb3273914ed9c28de8b3bdabd37130782097f6e5a3a5fd
-  verify-factory/browser_errors.py: 59fa58613fd4714de802d469429a161a5471582ae583cf060befd29cb10ad22f
-  verify-factory/features/README.md: 1d6a89983ef0e330b177254050dafb55b9ca2ccc9a69389d82d1ad8ca9577433
+  verify-factory/SKILL.md: 2e284c85a43f125126c3c39c5050e8f25f6d320ead3beccad5912ed2bd1f2acd
+  verify-factory/browser_errors.py: 0d9daee3ebd281780056359f8d5323f09aef608121f5e1e804b4ac416c61f4dc
+  verify-factory/features/README.md: 07bd4d060c7018e26578aaa5f757b061d75f7e9eaf44264b4075948167342680
   verify-factory/features/cli-scratch-db.md: 348cf60d8df590d9739c5d90a20553c7fc1b88936c0bb290219057dae94396b9
   verify-factory/features/dashboard-backlog-gates.md: f6b0fdc2db6dd98ef216ff8247ac0fe97ab208016e51ff7db73d339632dc16ba
   verify-factory/features/dashboard-inbox-acts.md: f9e51911fc033743bd7a3705c7aaa847d242f67219b002d233d094084f7792c6
@@ -598,7 +598,7 @@ factory:
   verify-factory/features/dashboard-inbox-repos.md: 9386ea1da82f605ba04ba889663b851d91b272feb6071fac6b4928d0dc47441e
   verify-factory/features/dashboard-mission-control.md: 1ec5d4d9b6eb954ab7f1535c638d4f9ff9b4b1c06247fe96038d07d8ce438f27
   verify-factory/features/dashboard-qa-lane.md: 91a40e95b8ed2d2466e7c39516f1278524bfd56e51d9af8d171f6023ba25d216
-  verify-factory/features/dashboard-qa-run.md: 50d4fd224c63ffbbd50c3be0b2c41829e5cb0dd6572bfba3f5cb94028c4b49e9
+  verify-factory/features/dashboard-qa-run.md: 257a11235c2b3bdb39cd0a411dc63e0079a5ddeb5dd362deec8b0f25c22143bc
   verify-factory/features/dashboard-ticket-run.md: 9fe99df1270ed1be2e484b603838528b00139ea0f27244c1ce65d659f5b75a58
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
