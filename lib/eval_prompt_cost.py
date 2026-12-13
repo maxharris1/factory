@@ -28,7 +28,7 @@ _SECTIONS = {
     "qa evidence": "qa_evidence",
     "evidence": "qa_evidence",
 }
-_BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?")
+_BULLET = re.compile(r"^(?:[-*+]|\d+[.)])\s+(?P<checkbox>\[[ xX]\]\s+)?")
 _CRITERION = re.compile(r"^ac-\d+(?: \[[^]]+\])?:\s*", re.IGNORECASE)
 
 
@@ -77,11 +77,14 @@ def _repeat_unit(line: str) -> str:
     text = line.strip()
     if not text or text.startswith("#") or FENCE_OPEN.match(text):
         return ""
-    item = _BULLET.sub("", text)
+    bullet = _BULLET.match(text)
+    item = text[bullet.end():] if bullet else text
     if tag := qa_tag(item):
         return tag.text
     if prefix := _CRITERION.match(item):
         return item[prefix.end():]
+    if bullet and bullet["checkbox"]:
+        return item
     return line.rstrip("\r\n")
 
 

@@ -6,6 +6,7 @@ import pytest
 from lib.brief.common import fenced
 from lib.eval_prompt_cost import measure_prompt
 from lib.journeys import Journey, qa_plan
+from tests.test_brief_review_evidence import brief as review_brief
 
 
 def test_three_feeder_copies_count_two_extra_assertions():
@@ -85,3 +86,20 @@ def test_missing_usage_stays_unknown_even_with_an_estimate(usage):
 def test_measured_zero_and_missing_counters_are_distinct():
     report = measure_prompt("build", "", usage={"tokens_unknown": 0, "tokens_in": 0})
     assert asdict(report.provider) == {"tokens_in": 0, "tokens_cached": None, "tokens_out": None}
+
+
+def test_review_checkbox_and_numbered_criterion_count_one_extra_copy():
+    criterion = "Retain café after reload."
+    control = "Keep the draft list."
+    text = review_brief(
+        "review",
+        brief_text=f"- {control}\n{control}\n\n## Acceptance criteria\n- [ ] {criterion}\n- [ ] Show the saved count.\n",
+        evidence={"criteria": {"criteria": [{"id": "ac-1", "text": criterion}]}, "findings": None, "ci": None},
+    )
+    report = measure_prompt("review", text)
+    ticket = report.sections["ticket"]
+    assert f"- [ ] {criterion}" in text and f"ac-1: {criterion}" in text
+    assert ticket.redundant_bytes == len(criterion.encode())
+    assert ticket.unique_bytes == ticket.total_bytes - ticket.redundant_bytes
+    assert report.rendered.redundant_bytes == ticket.redundant_bytes
+    assert report.rendered.total_bytes == len(text.encode())
