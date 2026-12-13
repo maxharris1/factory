@@ -1219,6 +1219,13 @@ def test_the_sign_in_lane_keeps_its_running_jobs_running_however_long_the_lane_h
     http = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(http)
     monkeypatch.setattr(fixture, "DRAWER_HEARTBEAT_SECONDS", 0.05)
+    warm = http.DirectSource.warm
+
+    def warm_before_return(source) -> None:
+        warm(source)
+        source.read("status.json")
+
+    monkeypatch.setattr(http.DirectSource, "warm", warm_before_return)
     drawer = fixture.SessionDrawer(http, tmp_path / "session-drawer", time.time() - 600)
     server = drawer.server
     thread = threading.Thread(target=server.serve_forever, daemon=True)

@@ -1048,10 +1048,10 @@ class SessionDrawer(SignInLane):
         queue = seed(run, now)
         self.jobs = seed_drawer_jobs(queue, run, now)
         self.qa_run = seed_held_qa(queue, run, now)
+        heartbeat(run)
         super().__init__(auth_server(http, run, settings=True))
         self.stopped = threading.Event()
         self.controls = threading.Lock()
-        heartbeat(run)
         threading.Thread(target=self.beat, daemon=True).start()
 
     def beat(self) -> None:
