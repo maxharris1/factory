@@ -354,7 +354,7 @@ def central_routing(path: Path | None = None) -> RoutingConfig | None:
     except Unsynchronized:
         pass
     else:
-        if sha == STARTED_SHA:
+        if _on_loaded_commit(sha):
             _snapshot, source = text, str(path)
     return _parsed_routing(_snapshot, source)
 
@@ -393,9 +393,15 @@ def _pair() -> bool:
         sha, text = synchronized(lambda: _read(ROOT / ROUTING_PATH), ROOT)
     except Unsynchronized:
         return False
-    if sha == STARTED_SHA:
+    if _on_loaded_commit(sha):
         _PAIRED, _snapshot = True, text
     return _PAIRED
+
+
+def _on_loaded_commit(sha: str | None) -> bool:
+    """`sha` is known and names the commit this process loaded. An unknown sha
+    cannot tell the loaded commit from one a self-deploy moved the checkout to."""
+    return sha is not None and sha == STARTED_SHA
 
 
 _PAIRED: bool = False
