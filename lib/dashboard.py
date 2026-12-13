@@ -235,7 +235,8 @@ every <, > and & is written as a JSON escape:
     visits:   job_flow's visits, unchanged: [{state, who, started_at,
                duration_seconds, time_known, off_chart, reason, current,
                jobs: [{job, action, recipient, exposure, suite_wait_seconds,
-               verdict, qa, job_parts, has_stream, finished}]}], every job
+               verdict, qa, job_parts, has_stream, finished,
+               elapsed_seconds}]}], every job
                of the ticket in exactly one visit;
                `verdict` is a review job's handoff comment id when it is
                all digits, else null; `qa` is null for a job with no
@@ -246,7 +247,8 @@ every <, > and & is written as a JSON escape:
                two 16-hex halves, null unless it is 32 hex; `has_stream`
                is true when its job_telemetry row has a non-empty text
                replay_dir; `finished` is true when the job is done or
-               failed
+               failed; `elapsed_seconds` is its job_telemetry row's
+               elapsed_seconds once finished, else null
     shipped:  null | {at, how: "merged" | "handed-off", intake_to_ship_seconds,
                revise_rounds, jobs, tokens_in, tokens_out, cost_usd}
     stopped:  null | {state, at, stopped_in, reason, ways_out: [{to, label}]}
@@ -3633,7 +3635,7 @@ def _ticket_flows(
         joined = "job_id" in columns
         times = ", ".join(
             f"t.{name} AS {name}" if joined and name in columns else f"NULL AS {name}"
-            for name in ("started_at", "finished_at", "suite_wait_seconds")
+            for name in ("started_at", "finished_at", "suite_wait_seconds", "elapsed_seconds")
         )
         stream = (
             "EXISTS (SELECT 1 FROM job_telemetry AS s WHERE s.job_id = jobs.id "
@@ -3675,6 +3677,7 @@ def _ticket_flows(
                 _id_parts(str(row["id"])),
                 bool(row["has_stream"]),
                 row["state"] in ("done", "failed"),
+                _maybe_count(row["elapsed_seconds"]),
             ))
     recorded: dict[tuple[str, str], list[Transition]] = {key: [] for key in keys}
     if "ticket_transitions" in tables:
