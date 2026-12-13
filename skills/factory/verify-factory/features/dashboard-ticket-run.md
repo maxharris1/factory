@@ -19,7 +19,15 @@ Follow a running agent from the Floor, read its work and steer it. Use the same 
 
 ## Driving it with verify-factory
 
-Use the default boot and pass `Doctor` in `../SKILL.md`. See [Session Drawer](./dashboard-session-drawer.md) for the fixture preconditions. Start with a fresh stream and an empty steer queue. Set up **Proof** before navigating. Wait for `#link-text` to read `LIVE` and fonts to load on each dashboard page.
+Preconditions:
+
+- `deploy/qa-dashboard-lane.py` is running on the default boot that `factory.md`'s `qa.lane.boot` starts (no `QA_LANE_PACK`). Besides the default sites it serves a sign-in lane on the same port: opening `/session-drawer/` sets a cookie that sends this browser's later requests to a second scratch database with GitHub actions on against a fake GitHub on loopback that approves every device code, so sign-in needs no human and no real account. That lane also has a steer spool and an audit log in its run directory, so `GET /api/session` answers `steer: true` for the signed-in `qa-approver` and `POST /api/jobs/<job>/steer` queues a request for a running job (only `Deliver steer` and `Reject steer` consume the spool and append outcomes). Browsers without the cookie still see the default lane. Before `ready:` the boot prints `session drawer: <url>` and one line naming three running jobs and one finished job, `live: <job> missing: <job> none: <job> replay: <job>`; `/session-drawer/` shows the same line as `#drawer-jobs`. `live` has a 13-record stream, in order: an `assistant` narration `Reading the drawer code.`, a `plan` with one of three steps done, a `tool_start` for `pytest`, a `browser` record (frame `000001`, action `navigate`, `key_moment: true`), the `pytest` `tool_end` (`ok`, 2.5 s later, preview `3 passed in 0.41s`), a `subagent` record with one running and one finished agent, a `tool_start` and `tool_end` for `deploy` (`error`, preview `exit 1: deploy refused`), a `steer` record from `qa-approver` (op `nudge`, status `applied`, pinned to the PR, text `Run the drawer tests again.`), an `error` record `Rate limited, retrying`, and three more `browser` records: frame `000002` (`click`, `key_moment: true`), frame `000003` (`scroll`, `key_moment: false`) and frame `000004` (`error`, `key_moment: true`). The lane writes JPEGs `000001.jpg` to `000004.jpg` in `<live>`'s replay directory so each `GET /api/jobs/<live>/browser/frames/<id>.jpg` answers 200. Only the `browser` URLs hold `qa-lane-ignored`. `missing` has a replay directory with no stream file (its stream answers 404), and `none` has no replay directory (`has_stream: false`) and is paused (`attention.paused: true`, no other attention flag), so it is the only running job with a `paused` chip. Each stream record the lane writes, seeded or emitted, sets its job's `last_event_at`, so `<live>`'s run view header reads `last event <n> ago`. The lane heartbeats every running job in the sign-in lane every 15 s, so none of them turns `stale` and drops its chips however long the journey takes. `replay` is ticket `factory#4`'s `done` `build` job, with a finished 6-record stream: `assistant` frames `frame 1` to `frame 3`, a `steer` record from `qa-approver` (op `pause`, status `queued`, not pinned, no text), and two `key_moment: true` `browser` records (`000001` `navigate` and `000002` `click`, whose JPEGs are written to `<replay>`'s replay directory); it is the only finished job on that ticket with a recorded stream, because the ticket's `review` job (done) has no stream and its `fix` job is still running; no visit row renders a `Replay` button.
+- The `/session-drawer/` page has five buttons that change only the `<live>` job's fixture: `Emit frame` adds the next `assistant` frame with the text `frame <n>` and shows `emitted seq <n>` in `#drawer-result`, `Emit browser frame` writes the next JPEG (`000005.jpg`, etc.) and adds a `browser` record (`navigate`, `key_moment: false`) showing `emitted seq <n> (frame <frame_id>)`, `Emit burst` adds 40 `assistant` frames at once, enough to overflow the thread, and shows `emitted seq <first>-<last>`, `Advance plan` adds a `plan` record with every step done and shows `emitted seq <n>`, and `End stream` ends the job's stream and shows `ended`.
+- The page also names a running QA run on `factory#4` in `#drawer-qa-live-run`. Its `Report QA run` button reports that run with one `verified` and one `needs-human` scenario and shows `reported <run>` in `#drawer-result`, or `no running qa run` once it has. Only the QA Run journey presses this button.
+- `Doctor` in `../SKILL.md` passes.
+- Before the first navigation, add a Playwright init script that subclasses `window.EventSource` and keeps each constructed source in `window.__sources` as `{url, source}`, so the journey can read each source's `readyState` (`1` open, `2` closed): `window.__sources = []; window.EventSource = class extends window.EventSource { constructor(url, options) { super(url, options); window.__sources.push({url, source: this}); } };`. A plain wrapper function drops `EventSource.CLOSED`, and the run view then never shows the 404 fallback.
+
+Start with a fresh stream and an empty steer queue. Set up **Proof** before navigating. Wait for `#link-text` to read `LIVE` and fonts to load on each dashboard page.
 
 ### Open the live job
 
@@ -51,12 +59,15 @@ Use the default boot and pass `Doctor` in `../SKILL.md`. See [Session Drawer](./
 
 ## Gotchas
 
+- The sign-in cookie persists across pages. For journeys that use the default lane, open a fresh browser context or visit `/session-drawer/leave` first.
 - Read fresh job ids on each boot. The `live` key identifies the tile even when several jobs are running. The page's `#link-text` reports dashboard freshness. Use the badge inside `#run-head` for the stream.
 - Run the follow steps before steering. Each delivery or rejection consumes one queued request and adds a stream record. Only `End stream` ends the fixture stream. A fresh boot resets it.
 
 ## Source paths
 
 - `deploy/qa-dashboard-lane.py`
+- `lib/dashboard_direct.py`
+- `lib/dashboard_telemetry.py`
 - `lib/dashboard_pages/story.py`
 - `lib/dashboard_static/js/floor.js`
 - `lib/dashboard_static/js/ticket_band.js`
