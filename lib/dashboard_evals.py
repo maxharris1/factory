@@ -18,7 +18,8 @@ or when it is not UTF-8 JSON (NaN and Infinity included) with an object
 finite number or null, or an integer too large for a float, becomes
 "unrecorded", and a `since` or `until` that is not YYYY-MM-DDTHH:MM:SSZ
 becomes null. Only the newest readable report supplies the optional
-weekly_digest and model_scorecard at the root. Each section must match
+weekly_digest and model_scorecard at the root. Older `qa_by_runner` rows
+may omit the `partial` count. Each section must match
 the producer's fields and types, and its labels are redacted. Sections
 that fit alongside the newest week are kept in declaration order. Older
 weeks are dropped and counted as skipped until the published JSON fits
@@ -74,6 +75,7 @@ ROLLUP_SCHEMA = {
         "decisions": {"another_round": "count", "overrule": "count", "split": "count"},
         "qa_by_runner": [{
             "runner": "text", "passed": "count", "failed": "count", "blocked": "count", "cancelled": "count",
+            "partial": {"$optional": "count"},
             "lanes": "optional_number", "lane_hours": "optional_number", "queue_wait_hours": "optional_number",
         }],
         "account_totals": [{
