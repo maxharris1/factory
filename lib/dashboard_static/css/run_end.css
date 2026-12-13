@@ -10,3 +10,7 @@
 .re-form[hidden]{display:none}
 .re-form textarea{flex:1 1 100%;min-height:72px;padding:8px;border:1px solid var(--line-hi);background:var(--field);color:var(--text);font:13px/1.4 var(--sans);resize:vertical}
 .re-out{color:var(--text-2);font:12px var(--mono);overflow-wrap:anywhere}
+@media (max-width:480px){
+.re-next{flex-basis:100%}
+.re-open{flex:1 1 0;min-height:44px}
+}

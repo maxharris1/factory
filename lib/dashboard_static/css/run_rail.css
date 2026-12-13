@@ -34,3 +34,12 @@ button.rr-step:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
 .rr-rows dd{margin:0;text-align:right}
 .rr-facts{margin-top:8px;color:var(--muted)}
 .rr-facts summary{cursor:pointer}
+@media (max-width:480px){
+.rv-head{justify-content:flex-start;align-items:center;gap:6px 8px}
+.rr-head-main,.rr-head-time,.rr-head-main>.rr-head-line:first-child{display:contents}
+.rr-head-main .rr-muted,.rr-meter,.rv-head:has(.rr-now:not(:empty)) .rr-act{display:none}
+.rr-act,.rr-head-line:has(.rr-now){order:2;flex-basis:100%}
+.rr-act,.rr-now{font-size:19px;line-height:1.3}
+.rr-elapsed{flex:1 1 0;min-width:0}
+.rr-last{order:3;flex-basis:100%}
+}

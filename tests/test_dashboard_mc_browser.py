@@ -919,6 +919,29 @@ def test_redrawing_the_inbox_list_keeps_still_frames_under_reduced_motion(tmp_pa
     assert after == first
 
 
+def test_a_row_picked_before_the_first_poll_opens_its_card(tmp_path: Path) -> None:
+    polled = threading.Event()
+
+    class Held(QuietHandler):
+        def do_GET(self) -> None:
+            if self.path.startswith("/status.json"):
+                polled.wait(30)
+            super().do_GET()
+
+    with _chrome(tmp_path, handler=Held) as (chrome, site):
+        try:
+            chrome.send("Page.navigate", chrome.session, url=site.url("inbox.html"))
+            chrome.wait_for("document.readyState === 'complete' && !!document.querySelector('#in-list [data-key]')",
+                            "the server-drawn inbox rows")
+            key = chrome.run("document.querySelector('#in-list [data-key]').dataset.key")
+            chrome.run("document.querySelector('#in-list [data-key]').click()")
+        finally:
+            polled.set()
+        chrome.wait_for("document.getElementById('link-text').textContent === 'LIVE'", "the first poll")
+        assert chrome.run("document.querySelector('#in-list [aria-current=true]').dataset.key") == key
+        assert chrome.run("!!document.querySelector('#in-card .in-ask')")
+
+
 PAINT = r"""
 (() => {
   const paint = sel => {
@@ -1049,19 +1072,18 @@ def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
     assert seen["tabs"] is False
 
 
-def test_the_story_stacks_as_ticketphone_at_390(tmp_path: Path) -> None:
+def test_the_story_with_a_run_is_one_column_of_band_and_run_at_390(tmp_path: Path) -> None:
     with _story_chrome(tmp_path, width=390) as (chrome, site):
         _open_story(chrome, site)
         seen = chrome.run(STORY_LAYOUT)
         scroll = chrome.run(SCROLL)
+    hidden = [0, 0, 0, 0]
     assert scroll == {"page": 0, "wider": []}
-    assert seen["strip"][3] - seen["strip"][1] == 24, seen
-    rows = sorted({tile[1] for tile in seen["tiles"]})
-    assert len(seen["tiles"]) == 4 and len(rows) == 2, seen
-    assert [name for name, _ in seen["panels"]] == ["story"], seen
-    assert (seen["run"][0], seen["run"][2]) == (seen["rail"][0], seen["rail"][2]) == (12, 378), seen
-    assert seen["run"][3] <= seen["rail"][1], seen
-    assert {(box[0], box[2]) for _, box in seen["panels"]} == {(12, 378)}, seen
+    assert seen["strip"] == seen["rail"] == seen["main"] == hidden, seen
+    assert len(seen["tiles"]) == 4 and all(tile == hidden for tile in seen["tiles"]), seen
+    assert [name for name, _ in seen["panels"]] == ["story"] and seen["panels"][0][1] == hidden, seen
+    assert (seen["run"][0], seen["run"][2]) == (seen["band"][0], seen["band"][2]) == (12, 378), seen
+    assert seen["band"][3] < seen["view"][1] and seen["view"][3] <= 900, seen
     assert seen["tabs"] is True
 
 

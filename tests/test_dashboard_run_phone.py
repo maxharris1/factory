@@ -1,0 +1,181 @@
+"""The run view in headless Chrome: one fixed column on a phone, the desktop grid at 1280px (#4803)."""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import http.server
+import json
+import threading
+import urllib.parse
+from pathlib import Path
+
+import pytest
+
+from lib.dashboard import render_pages, tickets_json
+from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
+from tests.test_dashboard_run_view import JOB, _finished_job, _job_snapshot, _running
+from tests.test_dashboard_story import RUNNING, _query
+from tests.test_dashboard_ticket_view import HASH
+
+pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
+
+SESSION = {"signed_in": True, "login": "qa-approver", "csrf": "x", "steer": True, "replay": True}
+
+
+def _records() -> list[dict]:
+    records = []
+    for n in range(12):
+        seq, ts = 10 * n + 1, 100.0 + 20 * n
+        records += [
+            {"seq": seq, "ts": ts, "kind": "assistant", "text": f"Step {n}: reading the run view and its tests."},
+            {"seq": seq + 1, "ts": ts + 1, "kind": "tool_start", "call_id": f"c{n}", "title": "command",
+             "detail": "pytest", "status": "running"},
+            {"seq": seq + 2, "ts": ts + 9, "kind": "tool_end", "call_id": f"c{n}", "title": "command",
+             "status": "ok", "output_preview": "3 passed"},
+        ]
+    return records
+
+
+def _events(records: list[dict]) -> bytes:
+    return "".join(f"id: {r['seq']}\ndata: {json.dumps(r)}\n\n" for r in records).encode()
+
+
+def _handler(closing: threading.Event, session: dict) -> type:
+    live = f"/api/jobs/{JOB}/stream"
+
+    class Handler(QuietHandler):
+        def _head(self, kind: str) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/session":
+                self._head("application/json")
+                self.wfile.write(json.dumps(session).encode())
+            elif path == live:
+                self._head("text/event-stream")
+                self.wfile.write(_events(_records()))
+                self.wfile.flush()
+                closing.wait(60)
+            elif path.startswith("/api/jobs/") and path.endswith("/stream"):
+                self._head("text/event-stream")
+                self.wfile.write(_events(_records()) + b"event: end\ndata: {}\n\n")
+            else:
+                super().do_GET()
+
+    return Handler
+
+
+@contextlib.contextmanager
+def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool, session: dict = SESSION):
+    snapshot = _job_snapshot(tmp_path)
+    _running(snapshot).update({"stoppable": True, "steerable": True})
+    where = HASH + "&job=" + _finished_job(snapshot, True) if ended else _query(RUNNING)
+    root = tmp_path / "site"
+    root.mkdir()
+    for name, markup in render_pages(snapshot).items():
+        (root / name).write_text(markup, encoding="utf-8")
+    publish_assets(root, snapshot)
+    (root / "status.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    (root / "tickets.json").write_text(tickets_json(snapshot), encoding="utf-8")
+    closing = threading.Event()
+    server = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(_handler(closing, session), directory=str(root)))
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    chrome = _Chrome(tmp_path / "profile")
+    try:
+        chrome.send("Emulation.setDeviceMetricsOverride", chrome.session, width=width, height=height,
+                    deviceScaleFactor=1, mobile=width < 600)
+        chrome.send("Page.navigate", chrome.session,
+                    url=f"http://127.0.0.1:{server.server_address[1]}/ticket.html{where}")
+        chrome.wait_for("document.readyState === 'complete' && "
+                        "document.getElementById('link-text').textContent === 'LIVE' && "
+                        "document.querySelectorAll('#run-thread .rv-fold').length === 12 && "
+                        "!!document.querySelector(" + ("'.re-next'" if ended else "'.rv-send'" if session["steer"]
+                                                     else "'.st-stop button'") + ")",
+                        "the run view with its thread")
+        chrome.run("document.fonts.ready.then(() => true)")
+        yield chrome
+    finally:
+        closing.set()
+        chrome.close()
+        server.shutdown()
+        server.server_close()
+
+
+MEASURE = r"""(() => {
+const box = n => { const r = n.getBoundingClientRect(); return {top: r.top, bottom: r.bottom, height: r.height}; };
+const one = s => { const n = document.querySelector(s); return n && n.getClientRects().length ? box(n) : null; };
+const page = document.scrollingElement, thread = document.getElementById('run-thread');
+thread.scrollTop = 0;
+const scrollers = [...document.querySelectorAll('body *')].filter(n => {
+  const s = getComputedStyle(n);
+  return /auto|scroll/.test(s.overflowY) && n.scrollHeight > n.clientHeight + 1;
+}).map(n => n.id || n.className);
+return {
+  page: {width: page.scrollWidth, height: page.scrollHeight, top: (page.scrollTop = 1, page.scrollTop)},
+  view: {width: innerWidth, height: innerHeight}, scrollers,
+  head: one('#run-head'), thread: box(thread), composer: one('#run-composer'), tabs: one('.mc-tabs'),
+  badge: one('#run-head .sd-badge'), pause: one('.rv-toggle'), stop: one('.rv-stop'), send: one('.rv-send'),
+  pin: one('.rv-pin'),
+  folds: [...thread.querySelectorAll('.rv-fold')].map(n => box(n).height),
+  opens: [...document.querySelectorAll('.re-open')].filter(n => n.getClientRects().length).map(box),
+  next: (document.querySelector('.re-next') || {}).textContent || null, nextBox: one('.re-next'),
+  hero: one('.jd-hero'), heroStop: one('.st-stop button'),
+  side: one('.rv-side'), strip: one('.rv-strip'), crumb: one('.jd-crumb'),
+  columns: getComputedStyle(document.querySelector('.rv')).gridTemplateColumns,
+};
+})()"""
+
+
+def test_a_live_run_at_390_scrolls_only_its_thread_with_44px_controls_in_view(tmp_path: Path) -> None:
+    with _run_view_page(tmp_path, 390, 844, ended=False) as chrome:
+        at = chrome.run(MEASURE)
+        typed = chrome.run("(() => { const i = document.querySelector('.rv-input'); i.value = 'Run it again.'; "
+                           "i.dispatchEvent(new Event('input')); const p = document.querySelector('.rv-pin')"
+                           ".getBoundingClientRect(); return {pin: p.height, above: p.bottom <= "
+                           "i.getBoundingClientRect().top}; })()")
+    assert at["page"] == {"width": 390, "height": 844, "top": 0}, at
+    assert at["scrollers"] == ["run-thread"], at
+    assert at["head"]["top"] >= 0 and at["head"]["bottom"] <= at["thread"]["top"], at
+    assert at["thread"]["bottom"] <= at["composer"]["top"] and at["composer"]["bottom"] <= at["tabs"]["top"], at
+    for name in ("pause", "stop", "send"):
+        assert at[name]["height"] >= 44, (name, at)
+    assert len(at["folds"]) == 12 and min(at["folds"]) >= 44, at
+    assert at["pause"]["top"] == at["stop"]["top"] <= at["badge"]["top"], at
+    assert at["badge"]["bottom"] <= at["pause"]["bottom"], at
+    assert at["pin"] is None and typed == {"pin": 44, "above": True}, (at, typed)
+    assert at["hero"] is None and at["heroStop"] is None, at
+
+
+def test_a_live_run_at_390_keeps_the_job_stop_when_its_viewer_cannot_steer(tmp_path: Path) -> None:
+    with _run_view_page(tmp_path, 390, 844, ended=False, session=SESSION | {"steer": False}) as chrome:
+        at = chrome.run(MEASURE)
+    assert at["page"] == {"width": 390, "height": 844, "top": 0}, at
+    assert at["stop"] is None and at["heroStop"]["height"] >= 44, at
+    assert at["head"]["top"] >= 0 and at["thread"]["bottom"] <= at["hero"]["top"] and at["hero"]["bottom"] <= at["tabs"]["top"], at
+
+
+def test_an_ended_run_at_390_pins_its_next_footer_in_view(tmp_path: Path) -> None:
+    with _run_view_page(tmp_path, 390, 844, ended=True) as chrome:
+        at = chrome.run(MEASURE)
+    assert at["page"] == {"width": 390, "height": 844, "top": 0}, at
+    assert at["scrollers"] == ["run-thread"], at
+    assert at["next"].startswith("Next:"), at
+    assert at["thread"]["bottom"] <= at["nextBox"]["top"] and at["nextBox"]["bottom"] <= at["tabs"]["top"], at
+    assert len(at["opens"]) == 2 and len({b["top"] for b in at["opens"]}) == 1, at
+    assert min(b["height"] for b in at["opens"]) >= 44 and at["opens"][0]["top"] >= at["nextBox"]["bottom"], at
+    assert at["head"]["top"] >= 0 and min(at["folds"]) >= 44, at
+
+
+def test_at_1280_the_run_view_keeps_its_desktop_layout(tmp_path: Path) -> None:
+    with _run_view_page(tmp_path, 1280, 900, ended=False) as chrome:
+        at = chrome.run(MEASURE)
+    assert at["page"]["height"] > 900 and at["page"]["top"] == 1, at
+    assert len(at["columns"].split()) == 2 and at["side"] and at["strip"] and at["crumb"], at
+    assert at["pause"]["height"] == at["stop"]["height"] == 32 and at["send"]["height"] == 38, at
+    assert at["pin"] is not None and min(at["folds"]) == 32, at
