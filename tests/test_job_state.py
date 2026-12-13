@@ -722,16 +722,12 @@ def test_the_dashboard_shows_each_state_and_the_real_round(tmp_path: Path) -> No
     work_match = re.search(r'<section\b[^>]*\bid="fl-work"[^>]*>.*?</section>', floor_html, re.S)
     assert work_match, floor_html
     work = work_match.group(0)
-    card = re.search(
-        rf'<a class="tile [^"]*" href="{REVIEW_72}"[^>]*>.*?</a>',
-        work,
-        re.S,
-    )
-    assert card, work
-    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", card.group(0)))
-    assert "claimed" in text and 'aria-label="waiting to start"' in card.group(0)
-    assert 'title="round 1/1"' in card.group(0) and "round 0" not in text
-    assert "hb —" in text and '<i style="width:0%">' in card.group(0)
+    card = _tile_of(work, ids["claimed"])
+    assert f'href="{REVIEW_72}&amp;job={ids["claimed"]}"' in card
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", card))
+    assert "claimed" in text and 'aria-label="waiting to start"' in card
+    assert 'title="round 1/1"' in card and "round 0" not in text
+    assert "hb —" in text and '<i style="width:0%">' in card
     assert "no heartbeat" in work and "runner dead" in work
     assert "runner gone, worker alive" in _tile_of(work, ids["stale"])
     assert "runner gone, worker alive" not in _tile_of(work, ids["quiet"])
