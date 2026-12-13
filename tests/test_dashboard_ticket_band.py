@@ -140,6 +140,12 @@ def test_a_shipped_ticket_reads_its_whole_journey_and_nothing_next(tmp_path: Pat
 EMPTY_TICKET = "107"
 
 
+def _mission_control_step(name: str) -> str:
+    drive = _section((FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8"),
+                     "Driving it with verify-factory")
+    return _journey_step(drive, name)
+
+
 def test_the_live_journey_opens_a_ticket_with_no_jobs_and_checks_no_runs_yet(tmp_path: Path) -> None:
     lane = _lane()
     lane.write_weeks(tmp_path, date.today())
@@ -149,13 +155,11 @@ def test_the_live_journey_opens_a_ticket_with_no_jobs_and_checks_no_runs_yet(tmp
                   for table in ("tracked_tickets", "jobs", "qa_runs")]
     assert counts == [1, 0, 0], "the ticket-qa site seeds the ticket with no jobs and no QA runs"
 
-    drive = _section((FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8"),
-                     "Driving it with verify-factory")
-    step = _journey_step(drive, "Ticket band")
+    step = _mission_control_step("Ticket band")
     for token in (f"{lane.TICKET_QA_PREFIX}/ticket.html#t=maxharris1%2Ffactory%23{EMPTY_TICKET}", "`li.tb-empty`",
                   "`no runs yet`", "no `li.tb-cell` other than `li.tb-then`", "band-empty.png"):
         assert token in step, token
-    assert "browser-events.json" in _journey_step(drive, "Proof")
+    assert "browser-events.json" in _mission_control_step("Proof")
 
 
 SECTIONS = ("journey", "checks", "next")
@@ -233,14 +237,21 @@ def _open_panel(markup: str) -> tuple[str, str, str]:
 
 
 @needs_node
+def test_fixing_ticket_documents_only_the_rendered_one_step_to_ship(tmp_path: Path) -> None:
+    markup = _run(tmp_path, _seeded_snapshot(tmp_path), _query(SEEDED_LIVE))["html"]["storyview"]
+    rendered = [fact for fact, _ in _state(markup) if fact.startswith("what can happen next ")]
+    assert rendered == ["what can happen next 1 step to ship"]
+    assert re.findall(r"`(what can happen next [^`]+)`", _mission_control_step("Ticket band")) == rendered
+
+
+@needs_node
 def test_the_band_step_quotes_what_the_seeded_live_ticket_shows(tmp_path: Path) -> None:
     snapshot = _seeded_snapshot(tmp_path)
     clicks = [["click", {"attr": {"data-band": name}}] for name in ("journey", "checks")]
     shut = _run(tmp_path / "shut", snapshot, _query(SEEDED_LIVE))["html"]["storyview"]
     journey = _run(tmp_path / "journey", snapshot, _query(SEEDED_LIVE), clicks[:1])["html"]["storyview"]
     checks = _run(tmp_path / "checks", snapshot, _query(SEEDED_LIVE), clicks)["html"]["storyview"]
-    step = _journey_step(_section((FEATURES_DIR / "dashboard-mission-control.md").read_text(encoding="utf-8"),
-                                  "Driving it with verify-factory"), "Ticket band")
+    step = _mission_control_step("Ticket band")
 
     band = _band(shut)
     quoted = [f"`.tb-id` reads `{band['id']}`", f"`.tb-title` reads `{band['title']}`"]

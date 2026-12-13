@@ -10,8 +10,9 @@ A job's path is its ticket's history: the start state, then the state each
 of the ticket's jobs worked in (build -> building, review -> review, ...),
 then the ticket's current workflow state. Where two of those states have no
 direct transition, a bridge of at most MAX_BRIDGE steps through the chart is
-filled in, never through a human wait (HUMAN_WAITS); any other gap is kept
-as a jump with no edge drawn. Once the ticket has rows in ticket_transitions, those rows are
+filled in, avoiding human waits (HUMAN_WAITS) and transitions that require
+prior approval (EARNED_IN). Other gaps remain jumps with no edge drawn.
+Once the ticket has rows in ticket_transitions, those rows are
 the path from the first one on, with their times and no bridge.
 
 A state is finished (is_terminal) when the chart has no way back to work
@@ -166,14 +167,14 @@ def load_chart(path: Path | None = None) -> dict | None:
 def _bridge(
     adjacency: dict[str, list[str]], a: str, b: str, hops: int, avoid: frozenset[str]
 ) -> list[str] | None:
-    """The shortest chart path a .. b of at most `hops` transitions."""
+    """The shortest path of at most `hops` transitions that needs no prior approval."""
     queue = deque([[a]])
     while queue:
         path = queue.popleft()
         if len(path) - 1 >= hops:
             continue
         for nxt in adjacency.get(path[-1], ()):
-            if nxt in path:
+            if nxt in path or (path[-1], nxt) in EARNED_IN:
                 continue
             if nxt == b:
                 return [*path, b]
