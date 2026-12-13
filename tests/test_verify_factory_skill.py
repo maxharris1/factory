@@ -1626,6 +1626,18 @@ def test_session_drawer_journey_drives_both_run_view_gates_on_the_ticket_page() 
         parse_source_paths(doc))
 
 
+def test_session_drawer_journey_checks_crash_reason_and_retry_on_a_live_poll() -> None:
+    doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
+    drive = _section(doc, "Driving it with verify-factory")
+    step = _journey_step(drive, "Crashed build (ac-3)")
+    for token in (
+        "maxharris1/factory#6", "run-died", "How this run ended", ".re-card > .rv-fail",
+        "The worker process crashed", "box-shadow", "--bad", "/status.json", "actions",
+        "remove only `retry`", "#run-composer", "one `Requeue`", "neither `Retry` nor `Requeue`",
+    ):
+        assert token in step, token
+
+
 def test_session_drawer_journey_exercises_run_composer_and_its_gates() -> None:
     doc = (FEATURES_DIR / "dashboard-session-drawer.md").read_text(encoding="utf-8")
     drive = _section(doc, "Driving it with verify-factory")

@@ -704,6 +704,7 @@ READERS_THAT_ORDER_BY_EPOCH_IN_SQL = {
     "_handled": lambda connection, tables: dashboard._handled(connection, tables),
     "_relay": lambda connection, tables: dashboard._relay(connection, tables, {}, [], {}, {}, 0, NOW),
     "_inbox_facts": lambda connection, tables: dashboard._inbox_facts(connection, tables),
+    "_end_reasons": lambda connection, tables: dashboard._end_reasons(connection, ["job-b-pc"]),
     "_ticket_flows": lambda connection, tables: dashboard._ticket_flows(
         connection, {("maxharris1/cleffy", "50")}, {}, None, NOW, tables, {}, {}
     ),
