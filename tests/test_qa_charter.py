@@ -1,0 +1,99 @@
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from lib.evidence.scenarios import Scenario
+from lib.qa_charter import CATALOG, MAX_PROBES, Budget, Intent, charter
+
+SAVE = Intent(
+    scenario=Scenario("qa-1", "ac-1", "Edit the case title and save.", 'the title reads "Renamed".', None, ()),
+    target="retryable save of the case title",
+    consequences=frozenset({"duplicate-write", "data-loss"}),
+    fixtures=frozenset({"network-fault"}),
+    environment="staging",
+)
+LIST = Intent(
+    scenario=Scenario("qa-2", "ac-2", "Open the cases page.", "every case in pack big-01 is listed.", "big-01", ()),
+    target="long list of cases",
+    consequences=frozenset({"hidden-content"}),
+    fixtures=frozenset({"long-list", "empty-list"}),
+    environment="preview",
+)
+ROLE = Intent(
+    scenario=Scenario("qa-3", "ac-3", "As an editor, rename the project.", "the new name shows.", None, ()),
+    target="role-sensitive edit of the project name",
+    consequences=frozenset({"unauthorized-access"}),
+    fixtures=frozenset({"viewer-account"}),
+    environment="staging",
+)
+KINDS = {"boundary", "recovery", "state-transition"}
+
+
+@pytest.mark.parametrize(("intent", "trait"), [(SAVE, "save"), (LIST, "list"), (ROLE, "role")])
+def test_each_intent_gets_a_small_prioritized_mix_of_relevant_probes_with_evidence(intent: Intent, trait: str) -> None:
+    result = charter(intent, Budget(3))
+
+    assert 0 < len(result.probes) <= 3
+    assert {probe.kind for probe in result.probes} == KINDS
+    assert all(probe.trait == trait for probe in result.probes)
+    assert all(probe.evidence for probe in result.probes)
+
+
+def test_probes_guarding_declared_consequences_come_first() -> None:
+    probes = charter(SAVE, Budget(MAX_PROBES)).probes
+
+    assert probes[0].id == "save-retry-after-failure"
+    assert probes[0].guards == SAVE.consequences
+
+
+def test_unrelated_probes_are_excluded() -> None:
+    for intent, trait in [(SAVE, "save"), (LIST, "list"), (ROLE, "role")]:
+        result = charter(intent, Budget(MAX_PROBES))
+        others = {probe.id for probe in CATALOG if probe.trait != trait}
+        assert not others & {probe.id for probe in result.probes}
+        assert not others & {probe_id for probe_id, _ in result.excluded}
+
+
+def test_a_target_with_no_known_risk_gets_no_probes() -> None:
+    result = charter(replace(SAVE, target="the about page"), Budget(3))
+
+    assert result.probes == ()
+    assert result.excluded == ()
+
+
+def test_probes_needing_a_missing_fixture_are_excluded_with_the_reason() -> None:
+    result = charter(replace(SAVE, fixtures=frozenset()), Budget(MAX_PROBES))
+
+    assert "save-retry-after-failure" not in {probe.id for probe in result.probes}
+    assert ("save-retry-after-failure", "needs fixture network-fault") in result.excluded
+
+
+def test_the_budget_is_recorded_and_cuts_the_lowest_priority_probes() -> None:
+    full = charter(SAVE, Budget(MAX_PROBES))
+    small = charter(SAVE, Budget(1))
+
+    assert small.budget == Budget(1)
+    assert small.probes == full.probes[:1]
+    over = {probe_id for probe_id, reason in small.excluded if reason == "over budget"}
+    assert {probe.id for probe in full.probes[1:]} <= over
+
+
+def test_the_same_intent_and_budget_give_the_same_charter() -> None:
+    assert charter(LIST, Budget(2)) == charter(replace(LIST), Budget(2))
+
+
+@pytest.mark.parametrize("size", [0, MAX_PROBES + 1])
+def test_a_budget_outside_the_cap_is_refused(size: int) -> None:
+    with pytest.raises(ValueError, match="probes"):
+        Budget(size)
+
+
+@pytest.mark.parametrize("intent", [SAVE, LIST, ROLE])
+def test_no_budget_changes_the_scenario_or_the_environment(intent: Intent) -> None:
+    for size in range(1, MAX_PROBES + 1):
+        result = charter(intent, Budget(size))
+        assert result.scenario == intent.scenario
+        assert (result.scenario.id, result.scenario.passes) == (intent.scenario.id, intent.scenario.passes)
+        assert result.environment == intent.environment
