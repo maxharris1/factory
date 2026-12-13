@@ -42,6 +42,7 @@ import sqlite3
 from collections.abc import Mapping
 from typing import Protocol
 
+from lib.dispatch.transitions import write_workflow_state
 from lib.dispatcher import (
     Comment,
     Dispatcher,
@@ -115,15 +116,17 @@ class T8Hook:
                 orphan,
                 "ship has no recorded result; not shipping again",
             )
-        if (
-            not dispatcher.is_stuck(ticket)
-            and _declines(dispatcher, ticket) >= DECLINES_TO_STUCK
-        ):
+        # A concurrent decline can retire the preview. Read its claim last.
+        preview = _waiting_preview(dispatcher, ticket, comment)
+        with dispatcher.queue.connect() as connection:
+            declines = _decline_ids(connection, ticket)
+        if len(declines) >= DECLINES_TO_STUCK and not dispatcher.is_stuck(ticket):
             _mark_declined_stuck(dispatcher, ticket, comment.id, approver)
         if dispatcher.is_stuck(ticket):
             dispatcher._ensure_stuck_wake(ticket.repo, ticket.ticket_id)
             return True, "ticket-stuck"
-        preview = _waiting_preview(dispatcher, ticket, comment)
+        if kind == "decline" and comment.id in declines:
+            return _queued_decline_fix(dispatcher, ticket)
         if preview is None:
             return True, f"rejected-{kind}-not-waiting"
         approve_id, previewed = preview
@@ -227,17 +230,18 @@ def _decline(
             if str(owner["comment_id"]) != comment.id:
                 connection.commit()
                 return True, "rejected-decline-not-waiting"
-        declines = int(
-            connection.execute(
-                """
-                SELECT count(*) FROM external_previews
-                WHERE repo = ? AND ticket_id = ? AND outcome = 'declined'
-                """,
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()[0]
-        )
+        declines = len(_decline_ids(connection, ticket))
         if won and declines < DECLINES_TO_STUCK:
             dispatcher._clear_approval(connection, ticket, "decline")
+            write_workflow_state(
+                connection,
+                ticket.repo,
+                ticket.ticket_id,
+                "fixing",
+                source="t8-decline",
+                at=dispatcher.queue.now(),
+                guard="workflow_state IN ('waiting-external', 'updating', 'merge-queue')",
+            )
             dispatcher.queue.enqueue_in_transaction(
                 connection,
                 JobRequest(
@@ -249,10 +253,16 @@ def _decline(
                     timeout_seconds=timeout_seconds,
                     generation=generation,
                     head=previewed,
-                    detail=(
-                        f"{approver} declined {previewed} "
-                        f"({declines} of {DECLINES_TO_STUCK}), "
-                        f"comment {comment.id}"
+                    detail=dispatcher._job_detail(
+                        ticket,
+                        action="fix",
+                        head=previewed,
+                        instruction=(
+                            f"{approver} declined {previewed} "
+                            f"({declines} of {DECLINES_TO_STUCK}), "
+                            f"comment {comment.id}"
+                        ),
+                        connection=connection,
                     ),
                 ),
                 dedupe_key=(
@@ -261,21 +271,26 @@ def _decline(
             )
         connection.commit()
     if declines < DECLINES_TO_STUCK:
-        return True, "queued-decline-fix"
+        return _queued_decline_fix(dispatcher, ticket)
     _mark_declined_stuck(dispatcher, ticket, comment.id, approver)
     return True, "stuck-declined-3"
 
 
-def _declines(dispatcher: Dispatcher, ticket: TrackedTicket) -> int:
-    with dispatcher.queue.connect() as connection:
-        row = connection.execute(
-            """
-            SELECT count(*) FROM external_previews
-            WHERE repo = ? AND ticket_id = ? AND outcome = 'declined'
-            """,
-            (ticket.repo.lower(), ticket.ticket_id),
-        ).fetchone()
-    return int(row[0])
+def _queued_decline_fix(dispatcher: Dispatcher, ticket: TrackedTicket) -> tuple[bool, str]:
+    if dispatcher._review_context(ticket)[0] == "fixing":
+        dispatcher._write_state_label(ticket, "fixing")
+    return True, "queued-decline-fix"
+
+
+def _decline_ids(connection: sqlite3.Connection, ticket: TrackedTicket) -> tuple[str, ...]:
+    rows = connection.execute(
+        """
+        SELECT comment_id FROM external_previews
+        WHERE repo = ? AND ticket_id = ? AND outcome = 'declined'
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    )
+    return tuple(str(row["comment_id"]) for row in rows)
 
 
 def _mark_declined_stuck(

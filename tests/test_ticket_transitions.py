@@ -55,6 +55,7 @@ WRITERS = {
     "t3": "lib/dispatch/verdict/t3.py",
     "t3-unsat": "lib/dispatch/verdict/t3.py",
     "t3-repeat": "lib/dispatch/verdict/repeat.py",
+    "t8-decline": "lib/hook_t8.py",
     "cap-resume": "lib/dispatch/caps/resume.py",
     "handoff-reopen": "lib/dispatch/caps/resume.py",
     "blocked-resume": "lib/dispatch/caps/resume.py",

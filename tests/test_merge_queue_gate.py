@@ -15,7 +15,7 @@ import pytest
 
 from lib.dispatcher import ReviewShipper
 from lib.hook_t8 import T8Hook
-from tests.merge_queue_support import Board, sha
+from tests.merge_queue_support import Board, PR, sha
 
 
 def approve_together(board: Board, *prs) -> None:
@@ -129,6 +129,15 @@ def test_an_ok_at_the_old_head_after_a_carry_is_refused(tmp_path: Path) -> None:
     assert board.actions.fast_forwards == []
 
 
+def post_decline(board: Board, pr: PR) -> None:
+    board.post(
+        pr,
+        "decline",
+        "<!-- orch:v1 kind=decline from=tracy-site role=approver -->",
+        "tracy-login",
+    )
+
+
 def test_a_decline_retires_the_queue_approval_when_it_queues_a_fix(tmp_path: Path) -> None:
     board = after_board(tmp_path)
     pr = board.open("42", sha(1))
@@ -140,12 +149,7 @@ def test_a_decline_retires_the_queue_approval_when_it_queues_a_fix(tmp_path: Pat
     assert (row["workflow_state"], row["update_failures"]) == ("waiting-external", 1)
     assert (row["approved_head"], row["approve_comment_id"]) == (pr.head, approval)
 
-    board.post(
-        pr,
-        "decline",
-        "<!-- orch:v1 kind=decline from=tracy-site role=approver -->",
-        "tracy-login",
-    )
+    post_decline(board, pr)
     board.poll()
     assert board.outcome("decline") == "queued-decline-fix"
     assert [job["state"] for job in board.jobs("fix")] == ["queued"]
@@ -153,10 +157,68 @@ def test_a_decline_retires_the_queue_approval_when_it_queues_a_fix(tmp_path: Pat
     assert row["approved_head"] is None
     assert row["approve_comment_id"] is None
     assert row["update_failures"] == 0
+    assert row["workflow_state"] == "fixing"
 
     pr.conflict()
     board.poll()
     assert [job["state"] for job in board.jobs("update-from-main")] == ["failed"]
+
+
+def test_decline_cancels_update_and_routes_fix_ready_to_review(tmp_path: Path) -> None:
+    board = after_board(tmp_path)
+    pr = board.open("42", sha(1))
+    board.build_and_approve(pr, mergeable=False)
+    assert board.state("42")["workflow_state"] == "updating"
+    assert [job["state"] for job in board.jobs("update-from-main")] == ["queued"]
+
+    post_decline(board, pr)
+    board.poll()
+    assert board.outcome("decline") == "queued-decline-fix"
+    assert [job["state"] for job in board.jobs("update-from-main")] == ["cancelled"]
+    assert board.state("42")["approved_head"] is None
+    assert board.state("42")["workflow_state"] == "fixing"
+    assert board.actions.states[-1] == "fixing"
+    assert board.finish("claude").request.action == "fix"
+    pr.push(sha(2), state="dirty")
+    ready = board.ready(pr, pr.head)
+    board.poll()
+
+    assert board.outcome(ready) == "queued-review"
+    assert board.state("42")["workflow_state"] == "review"
+    assert board.claim("codex").request.head == pr.head
+
+
+@pytest.mark.parametrize("mergeable", [True, False])
+def test_decline_replay_after_commit_keeps_one_fix_without_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mergeable: bool
+) -> None:
+    board = after_board(tmp_path)
+    pr = board.open("42", sha(1))
+    board.build_and_approve(pr, mergeable=mergeable)
+    post_decline(board, pr)
+
+    def crash(ticket, comment_id, outcome):
+        assert (comment_id, outcome) == ("decline", "queued-decline-fix")
+        raise SystemExit("before marking handled")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(board.dispatcher, "_mark_handled", crash)
+        with pytest.raises(SystemExit, match="before marking handled"):
+            board.poll()
+    assert board.outcome("decline") is None
+    assert board.state("42")["approved_head"] is None
+    assert [job["state"] for job in board.jobs("fix")] == ["queued"]
+
+    board.poll()
+
+    assert board.outcome("decline") == "queued-decline-fix"
+    assert [job["state"] for job in board.jobs("fix")] == ["queued"]
+    assert board.actions.notices == []
+    with board.queue.connect() as connection:
+        assert connection.execute("SELECT error FROM poll_errors").fetchall() == []
+        assert connection.execute(
+            "SELECT 1 FROM skipped_wakes WHERE reason = 'rejected' AND once_key = 'decline'"
+        ).fetchone() is None
 
 
 def test_a_go_clears_the_approval_an_ok_would_ship(tmp_path: Path) -> None:
