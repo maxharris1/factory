@@ -269,6 +269,7 @@ _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
 _SPLIT_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*?)\s*$")
 _SPLIT_CRITERION = re.compile(r"ac-\w+:", re.IGNORECASE)
 _SPLIT_FIELD = re.compile(r"^(?:estimate|depends\s+on|risk):", re.IGNORECASE)
+_SPLIT_SCOPE = re.compile(r"^(?:scope:\s*(.*)|#+\s+scope:?)$", re.IGNORECASE)
 _SPLIT_RISK = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?risk:(?:\*\*)?\s*(\S*?)\.?$", re.IGNORECASE)
 _SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
 _SPLIT_REFS = re.compile(r"(?:parts?\s*)?\d+(?:\s*(?:,|and|&)\s*(?:parts?\s*)?\d+)*", re.IGNORECASE)
@@ -281,12 +282,13 @@ class SplitPart:
     estimate: int | None
     depends: tuple[int, ...] | None
     risk: str | None = None
+    scope: str = ""
 
 
-def _split_section(plan_text: str) -> list[str]:
+def _split_section(lines: Iterable[str]) -> list[str]:
     section: list[str] = []
     level = 0
-    for line in plan_text.splitlines():
+    for line in lines:
         heading = _HEADING.match(line.strip())
         if level and heading and len(heading.group(1)) <= level:
             break
@@ -299,9 +301,13 @@ def _split_section(plan_text: str) -> list[str]:
 
 
 def proposed_split(plan_text: str) -> str:
-    section = _split_section(plan_text)
+    section = _split_section(plan_text.splitlines())
     if not section:
         return "no split proposed"
+    return _bounded_split_text(section)
+
+
+def _bounded_split_text(section: list[str]) -> str:
     text = "\n".join(section).strip()
     if len(text) > SPLIT_LIMIT:
         return f"{text[:SPLIT_LIMIT]}\n[cut at {SPLIT_LIMIT} characters; read the rest in the plan]"
@@ -309,7 +315,7 @@ def proposed_split(plan_text: str) -> str:
 
 
 def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
-    section = _split_section(plan_text)
+    section = _split_section(unfenced_lines(plan_text))
     if not section:
         return ()
     child = len(_HEADING.match(section[0].strip()).group(1)) + 1
@@ -321,13 +327,14 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
         elif blocks:
             blocks[-1][1].append(line)
     kept = {}
-    for number, (title, lines) in enumerate(blocks, 1):
+    for number, (title, block) in enumerate(blocks, 1):
+        scope, lines = _split_scope(block)
         criteria, rest = _split_criteria(lines)
         if criteria:
-            kept[number] = (title, criteria, rest)
+            kept[number] = (title, criteria, rest, scope)
     renumber = {old: new for new, old in enumerate(kept, 1)}
     parts = []
-    for old, (title, criteria, lines) in kept.items():
+    for old, (title, criteria, lines, scope) in kept.items():
         depends = _split_depends(lines, old)
         if depends is not None and not set(depends) <= renumber.keys():
             depends = None
@@ -337,8 +344,32 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
             estimate=plan_estimate("\n".join(lines)),
             depends=None if depends is None else tuple(renumber[number] for number in depends),
             risk=_split_risk(lines),
+            scope=scope,
         ))
     return tuple(parts) if len(parts) >= 2 else ()
+
+
+def _split_scope(lines: list[str]) -> tuple[str, list[str]]:
+    for start, label in enumerate(lines):
+        match = _SPLIT_SCOPE.match(label.rstrip())
+        if not match:
+            continue
+        scope = [match.group(1)] if match.group(1) else []
+        end = start + 1
+        while end < len(lines):
+            line = lines[end]
+            item = _SPLIT_ITEM.match(line)
+            if _HEADING.match(line) or _SPLIT_FIELD.match(line):
+                break
+            if item and not line[0].isspace() and _SPLIT_CRITERION.match(item.group(1)):
+                break
+            if scope and not scope[-1].strip() and not item and line.strip():
+                break
+            if scope or line.strip():
+                scope.append(line)
+            end += 1
+        return _bounded_split_text(scope), lines[:start] + [""] + lines[end:]
+    return "", lines
 
 
 def _split_criteria(lines: list[str]) -> tuple[tuple[str, ...], list[str]]:
@@ -363,7 +394,8 @@ def _split_criteria(lines: list[str]) -> tuple[tuple[str, ...], list[str]]:
             criteria[-1] = f"{criteria[-1]} {line.strip()}"
         else:
             open_item = False
-            rest.append(line)
+            if not depth:
+                rest.append(line)
         blank = False
     return tuple(criteria), rest
 
@@ -413,11 +445,12 @@ def split_issue(
     """The child issue's title and body; `journeys` are the parent's `Features:` journeys."""
     depends = ", ".join(f"#{ref}" for ref in depends_on) or "none"
     criteria = "".join(f"- {criterion}\n" for criterion in part.criteria)
+    scope = f"## Scope\n\n{_defuse_gate_lines(part.scope)}\n\n" if part.scope else ""
     estimate = "" if part.estimate is None else f"Estimate: {part.estimate}\n\n"
     body = (
         f"Split from #{issue} (plan {plan_url}).\n\n"
         f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n"
-        f"{_split_features(part.criteria, journeys)}\n"
+        f"{_split_features(part.criteria, journeys)}\n{scope}"
         f"## Acceptance criteria\n\n{criteria}\n{estimate}{split_marker(comment_id, number)}"
     )
     return (part.title or f"Part {number} of #{issue}")[:256], body

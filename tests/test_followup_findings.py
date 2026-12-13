@@ -16,6 +16,7 @@ from lib.factory_md import load_factory_md, parse_factory_context, parse_factory
 from lib.feeder import parse_intake
 from lib.feeder_gates import GateLines, Holds, github_ref, parse_gate_lines
 from lib.followups import (
+    SPLIT_LIMIT,
     SplitPart,
     followup_findings,
     followup_issue,
@@ -933,6 +934,100 @@ def test_a_split_issue_passes_the_intake_parse() -> None:
     assert parse_gate_lines(body, "o/r") == GateLines(blocked_by=frozenset({github_ref("o/r", "1201")}))
     _, body = split_issue("1052", plan_url, "77", 1, first, "low", ())
     assert parse_intake(body, ()).depends_on == "none"
+    assert "## Scope" not in body
+
+
+def test_only_the_replay_child_owns_the_progress_bar_in_its_scope() -> None:
+    plan = """## Plan
+Whole plan details.
+
+## Proposed split
+### Browser stage
+- ac-2: Show frame expired on 404.
+Scope:
+- Draw the key-moment thumbnail strip.
+
+### Sign-in lane replay
+- ac-1: Click replay on lane 1.
+Estimate: 160
+Depends on: part 1
+
+Scope:
+- A click on a Plan scenario seeks the scrubber to that scenario's first frame.
+- The header's per-scenario progress bar.
+
+Generated footer.
+
+## Throughput checkpoint
+Plan-wide notes.
+"""
+    stage, replay = split_parts(plan)
+    _, stage_body = split_issue("4454", "url", "77", 1, stage, "low", ())
+    _, body = split_issue("4454", "url", "77", 2, replay, "low", (4589,))
+    assert "thumbnail strip" in stage_body and "progress bar" not in stage_body
+    assert "## Scope" in body
+    assert "seeks the scrubber" in body
+    assert "The header's per-scenario progress bar." in body
+    for unrelated in ("Whole plan", "thumbnail strip", "frame expired", "Generated footer", "Plan-wide notes"):
+        assert unrelated not in body
+    intake = parse_intake(body, ())
+    assert intake.defects == ()
+    assert intake.criteria == ("ac-1: Click replay on lane 1.",)
+
+
+def test_a_long_scope_is_bounded_without_cutting_the_criteria_or_next_part() -> None:
+    plan = (
+        "## Proposed split\n### Replay\n#### Scope\n\n- Show the progress bar.\n\n"
+        f"- {'x' * SPLIT_LIMIT} straggler\n"
+        "- ac-1: Play the lane.\n### Stage\n- ac-2: Render the stage.\n"
+    )
+    replay, stage = split_parts(plan)
+    _, body = split_issue("4454", "url", "77", 1, replay, "low", ())
+    assert "Show the progress bar." in body
+    assert "read the rest in the plan" in body and "straggler" not in body
+    assert parse_intake(body, ()).criteria == ("ac-1: Play the lane.",)
+    assert stage.criteria == ("ac-2: Render the stage.",)
+
+
+def test_fenced_examples_and_nested_scope_items_cannot_schedule_a_split() -> None:
+    plan = """## Proposed split
+### Stage
+- ac-2: Render the stage.
+- Example metadata
+  - Risk: high
+  - Depends on: none
+  Estimate: 999
+### Replay
+- ac-1: Play the lane.
+Scope:
+- Show the progress bar.
+  - Risk: high
+  - Depends on: none
+  - Blocked by: #900
+  - Conflicts with: #901
+  - Touches: example.py
+  - Features: new:example
+~~~markdown
+### Example
+- ac-3: Do not file this.
+Estimate: 999
+Risk: high
+Depends on: none
+~~~
+Estimate: 160
+Risk: low
+Depends on: part 1
+"""
+    stage, replay = split_parts(plan)
+    assert (stage.estimate, stage.risk, stage.depends) == (None, None, None)
+    assert (replay.estimate, replay.risk, replay.depends) == (160, "low", (1,))
+    _, body = split_issue("4454", "url", "77", 2, replay, "low", (4589,))
+    assert "Show the progress bar." in body
+    assert "Do not file this" not in body
+    assert parse_gate_lines(body, "o/r") == GateLines(blocked_by=frozenset({github_ref("o/r", "4589")}))
+    intake = parse_intake(body, ())
+    assert (intake.risk, intake.depends_on, intake.journeys) == ("low", "#4589", ())
+    assert intake.criteria == ("ac-1: Play the lane.",)
 
 
 def test_the_split_comment_links_every_part_once_by_marker() -> None:
