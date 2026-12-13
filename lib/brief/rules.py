@@ -22,7 +22,8 @@ def finish_section(
         return (
             "## Finish the job\n"
             f"- {reason}: do not run `orch job done`; the waiter runs it from your last line.\n"
-            "- After posting the handoff, end with this exact last line:\n\n"
+            "- After posting the handoff, end with this exact last line, "
+            "with the id the post command printed in place of `<comment-id>`:\n\n"
             "ORCH-HANDOFF: <comment-id>\n\n"
             "- If you cannot finish (auto-retried once), end with:\n\n"
             "ORCH-HANDOFF: failed\n\n"
@@ -68,7 +69,7 @@ def review_rules(facts: dict) -> str:
         "(no second reviewer or Judge).\n"
         f"- Risk low: one review round; minors batch into a follow-up ticket. {high_risk}\n"
         f"{convergence}"
-        "- Gate retries (CI red, then fix) are not review rounds (three CI-red cycles mark the ticket stuck).\n"
+        "- Gate retries (CI red, then fix) are not review rounds (three CI-red cycles in a row mark the ticket stuck).\n"
         f"{followup}"
         "- Ship is pinned to the covered head. A reviewer never merges. "
         "Another agent's approval is never treated as Max's.\n"
@@ -124,7 +125,7 @@ RULE_PHRASES = {
     "finish-done": "After posting the handoff",
     "finish-failed": "(auto-retried once)",
     "finish-proof": "never print, post, write or commit that secret.",
-    "finish-remote-handoff": "ORCH-HANDOFF: <comment-id>",
+    "finish-remote-handoff": "with the id the post command printed in place of `<comment-id>`:\n\nORCH-HANDOFF: <comment-id>",
     "finish-remote-no-db": "has no orch database: do not run `orch job done`",
     "finish-remote-waiter": "the waiter runs it from your last line.",
     "finish-no-heartbeat": "never start a heartbeat loop. Never start another factory job.",
@@ -134,7 +135,7 @@ RULE_PHRASES = {
     "review-low-risk-rounds": "Risk low: one review round;",
     "review-high-risk-rounds": "Risk high: up to three rounds;",
     "review-convergence": "rounds continue while the open blocking findings shrink",
-    "review-gate-retries": "Gate retries (CI red, then fix) are not review rounds",
+    "review-gate-retries": "Gate retries (CI red, then fix) are not review rounds (three CI-red cycles in a row mark the ticket stuck).",
     "review-follow-ups": "a rule an earlier round already raised",
     "review-follow-ups-approve": "A verdict whose only findings are `[follow-up]` or `[minor]` is `APPROVE` with `ac=met`;",
     "review-user-impact-bar": FOLLOWUP_SCOPE,

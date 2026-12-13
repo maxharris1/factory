@@ -186,7 +186,7 @@ Never edit a comment after you post it: the dispatcher refuses an edited `orch:v
 
 ## Finish the job
 - This device (mac) has no orch database: do not run `orch job done`; the waiter runs it from your last line.
-- After posting the handoff, end with this exact last line:
+- After posting the handoff, end with this exact last line, with the id the post command printed in place of `<comment-id>`:
 
 ORCH-HANDOFF: <comment-id>
 
