@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import change_classifier, cli, eval_corpus, security_scan, wait_brief
+from lib import change_classifier, cli, eval_corpus, eval_report, security_scan, wait_brief
 from lib.change_classifier import (
     Classification,
     ClassifierConfig,
@@ -243,6 +243,56 @@ def test_compare_missing_tables_count_as_empty(db: sqlite3.Connection) -> None:
     with closing(sqlite3.connect(":memory:")) as bare:
         assert change_classifier.compare(bare) == change_classifier.Comparison(0, 0, 0, 0, 0)
         assert change_classifier.prediction_records(bare) == []
+
+
+def test_compare_reads_one_snapshot(db: sqlite3.Connection, tmp_path: Path) -> None:
+    _classified(db, "org/repo", "1", "a1", status="pending")
+    _hold(db, "org/repo", "1", "paths")
+    db.commit()
+    interleaved = False
+
+    def on_sql(sql: str) -> None:
+        nonlocal interleaved
+        if not interleaved and "sqlite_master" in sql and "change_classifications" in sql:
+            interleaved = True
+            db.execute("DELETE FROM ship_holds WHERE repo = 'org/repo' AND ticket_id = '1'")
+            db.commit()
+            db.execute(
+                "UPDATE change_classifications SET status = 'ready', needs_human_risk = 1 "
+                "WHERE repo = 'org/repo' AND ticket_id = '1' AND head = 'a1'"
+            )
+            db.commit()
+
+    with closing(eval_report.open_snapshot(tmp_path / "orch.db")) as reader:
+        reader.set_trace_callback(on_sql)
+        assert change_classifier.compare(reader) == change_classifier.Comparison(0, 0, 0, 0, 0)
+        assert interleaved
+        assert change_classifier.compare(reader) == change_classifier.Comparison(0, 1, 0, 0, 0)
+
+
+def test_compare_keeps_caller_transaction(db: sqlite3.Connection, tmp_path: Path) -> None:
+    _seed_buckets(db)
+    db.commit()
+    expected = change_classifier.Comparison(2, 1, 1, 2, 2)
+
+    with closing(eval_report.open_snapshot(tmp_path / "orch.db")) as reader:
+        assert reader.in_transaction is False
+        assert change_classifier.compare(reader) == expected
+        assert reader.in_transaction is False
+
+        reader.execute("BEGIN")
+        assert reader.in_transaction is True
+        assert change_classifier.compare(reader) == expected
+        assert reader.in_transaction is True
+        reader.execute("ROLLBACK")
+
+    db.execute("BEGIN")
+    _classified(db, "org/repo", "99", "u1", risk=True)
+    assert change_classifier.compare(db) == change_classifier.Comparison(2, 2, 1, 2, 2)
+    assert db.in_transaction is True
+    db.rollback()
+    assert change_classifier.compare(db) == expected
+    assert db.in_transaction is False
 
 
 def test_prediction_records_round_trip_through_eval_corpus(db: sqlite3.Connection, tmp_path: Path) -> None:
