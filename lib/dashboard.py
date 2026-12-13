@@ -236,7 +236,7 @@ every <, > and & is written as a JSON escape:
                duration_seconds, time_known, off_chart, reason, current,
                jobs: [{job, action, recipient, exposure, suite_wait_seconds,
                handoff, verdict, qa, job_parts, has_stream, finished,
-               elapsed_seconds}]}], every job
+               ended, end_reason, elapsed_seconds}]}], every job
                of the ticket in exactly one visit;
                `handoff` is the job's public comment id or null.
                `verdict` is the numeric handoff of a review job or null.
@@ -247,9 +247,10 @@ every <, > and & is written as a JSON escape:
                entry; `job_parts` is the job id's
                two 16-hex halves, null unless it is 32 hex; `has_stream`
                is true when its job_telemetry row has a non-empty text
-               replay_dir; `finished` is true when the job is done or
-               failed; `elapsed_seconds` is its job_telemetry row's
-               elapsed_seconds once finished, else null
+               replay_dir. `ended` is done, failed, cancelled or null.
+               `finished` is true when `ended` is set. `end_reason` is the
+               failure or stop event name when known. `elapsed_seconds` is
+               its job_telemetry row's elapsed_seconds once finished, else null
     shipped:  null | {at, how: "merged" | "handed-off", intake_to_ship_seconds,
                revise_rounds, jobs, tokens_in, tokens_out, cost_usd}
     stopped:  null | {state, at, stopped_in, reason, ways_out: [{to, label}]}
@@ -379,6 +380,7 @@ from lib.dispatch.types import CHECK_FAILED
 from lib.dashboard_page import PAGES, STATIC_ASSETS, machine, qa_evidence, render_page, render_pages, render_static_assets
 from lib.dashboard_page import duration as _duration
 from lib.dispatch.schema import QA_LANE_STATES
+from lib.eval_report import RUN_FAILURE_EVENTS
 from lib.factory_md import QA_RUNNERS
 from lib.feeder import STATES as FEEDER_STATES
 from lib.dispatch.cycle_clock import LOCK_ERRORS, SLOW_CYCLE
@@ -399,6 +401,7 @@ from lib.device_pool import STEER_REASONS
 from lib.job_state import (
     DEAD,
     JOB_STATES,
+    RUN_DIED,
     RUNNER_GONE,
     STALE,
     Alive,
@@ -419,7 +422,8 @@ from lib.project_rules import read_routing as read_project_routing
 from lib.project_rules import read_rows as read_project_rules
 from lib.qa_cloud import SCENARIO_RESULTS, qa_id
 from lib.queue import (
-    ACTIONS, HARNESS_ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, PriorityMark, passed_head, priority_marks,
+    ACTIONS, HARNESS_ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, STOPPED_BY_APPROVER, PriorityMark,
+    passed_head, priority_marks,
 )
 from lib.role_router import ORCHESTRATOR_BOT, ROOT, ROUTING_PATH, role_matrix
 from lib.schema import TICKETS
@@ -3607,6 +3611,25 @@ def _ticket_record(
     }
 
 
+def _end_reasons(connection: sqlite3.Connection, job_ids: list[str]) -> dict[str, str]:
+    events = (*RUN_FAILURE_EVENTS, STOPPED_BY_APPROVER, "cancelled")
+    reasons = {}
+    for job, event, detail in connection.execute(
+        "SELECT job_id, event, detail FROM job_events WHERE job_id IN (SELECT value FROM json_each(?)) "
+        "AND (event IN (SELECT value FROM json_each(?)) OR event GLOB 'requeued*' OR event GLOB 'released-*') "
+        f"ORDER BY {epoch.sql('recorded_at')}, id", (json.dumps(job_ids), json.dumps(events)),
+    ):
+        if event.startswith(("requeued", "released-")):
+            reasons.pop(job, None)
+        elif event == "cancelled" and detail.partition(":")[0] == STOPPED_BY_APPROVER:
+            reasons[job] = STOPPED_BY_APPROVER
+        elif event == RUN_DIED:
+            reasons.setdefault(job, event)
+        else:
+            reasons[job] = event
+    return reasons
+
+
 def _ticket_flows(
     connection: sqlite3.Connection,
     keys: set[tuple[str, str]],
@@ -3653,6 +3676,8 @@ def _ticket_flows(
             f"SELECT jobs.id, {_DETAIL_ROUND} AS round FROM json_each(?) AS ids JOIN jobs ON jobs.id = ids.value",
             (json.dumps([row["id"] for _, row in kept]),),
         ).fetchall())
+        failed = [row["id"] for _, row in kept if row["state"] in ("failed", "cancelled")]
+        reasons = _end_reasons(connection, failed) if failed and "job_events" in tables else {}
         for key, row in kept:
             qa = qa_jobs.get(str(row["id"]))
             histories[key].append(JobStep(
@@ -3672,8 +3697,9 @@ def _ticket_flows(
                 None if qa is None else qa.run,
                 _id_parts(str(row["id"])),
                 bool(row["has_stream"]),
-                row["state"] in ("done", "failed"),
+                row["state"] if row["state"] in ("done", "failed", "cancelled") else None,
                 _maybe_count(row["elapsed_seconds"]),
+                reasons.get(row["id"]),
             ))
     recorded: dict[tuple[str, str], list[Transition]] = {key: [] for key in keys}
     if "ticket_transitions" in tables:

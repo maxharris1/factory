@@ -1,8 +1,10 @@
+import re
 import sqlite3
 import urllib.parse
 from pathlib import Path
 
 from lib.dashboard import RECORDS, collect_snapshot, render_static_assets, tickets_json
+from lib.job_state import record_job_event
 from tests.dashboard_test_support import needs_node, run_harness
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
 from tests.test_dashboard_run_rail import _drawer_lane, _lane_snapshot
@@ -26,6 +28,7 @@ ENDED = _patched(HARNESS, [
       const inside = n => n ? n === thread || inside(n.parentNode) : false;
       const buttons = n => n.hidden ? [] : n.children.flatMap(c => c.tagName === 'button' ? [c.textContent] : buttons(c));
       steps.push({ended: {last: last.textContent, heading: find(last, n => n.tagName === 'b')?.textContent,
+        failures: last.children.filter(n => n.classList.contains('rv-fail')).map(n => n.textContent),
         foot: foot.textContent, buttons: buttons(foot), pinned: !inside(foot), hash: location.hash,
         draft: find(foot, n => n.tagName === 'textarea')?.value}});
     } else if (kind === 'type') {
@@ -83,14 +86,63 @@ def test_signed_out_ask_has_no_buttons(tmp_path: Path) -> None:
     assert ended["buttons"] == [] and "Waiting on you" in ended["foot"]
 
 
-def test_stuck_wait_offers_only_the_actions_on_the_newest_run(tmp_path: Path) -> None:
-    snapshot = _ask_snapshot(tmp_path)
+def test_crashed_run_reason_line_and_retry_only_from_actions(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/cleffy", "40", stuck=1, stuck_reason="job-failed-2")
+        add_job(connection, ASK_JOB, ticket_id="40", state="failed")
+        record_job_event(connection, ASK_JOB, "run-died", "", NOW - 2)
+        record_job_event(connection, ASK_JOB, "timed-out", "private detail", NOW - 1)
+        record_job_event(connection, ASK_JOB, "handled", "", NOW)
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
+    (job,) = [j for v in snapshot[RECORDS]["maxharris1/cleffy#40"]["visits"] for j in v["jobs"]]
+    assert (job["ended"], job["end_reason"]) == ("failed", "timed-out")
+    assert "private detail" not in tickets_json(snapshot)
     (ticket,) = snapshot["tickets"]
-    ticket.update(wait={"why": "stuck", "comment_id": None}, actions=["retry"])
+    ticket.update(actions=["retry"])
     out = _ended(tmp_path, snapshot, ASK_URL, [END, ["poll", {"tickets": [dict(ticket, actions=[])]}], END])
     offered, stopped = [s["ended"] for s in out["steps"] if "ended" in s]
+    assert offered["failures"] == stopped["failures"] == ["Timed out"]
+    assert "Handed off" not in offered["last"]
+    css = render_static_assets(snapshot)["app.css"]
+    assert re.search(r"\.rv-fail\{[^}]*box-shadow:inset 0 0 0 1px var\(--bad\)", css)
     assert offered["buttons"] == ["Requeue"]
     assert stopped["buttons"] == [] and "Answered" not in stopped["foot"]
+
+
+def test_crashed_run_uses_only_the_last_attempt_on_each_job(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    make_db(db)
+    earlier = "a" * 32
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/cleffy", "40", stuck=1, stuck_reason="job-failed-2")
+        add_job(connection, earlier, ticket_id="40", state="failed", created_at=NOW - 900)
+        record_job_event(connection, earlier, "wall-clock", "", NOW - 800)
+        record_job_event(connection, earlier, "run-died", "", NOW - 799)
+        add_job(connection, ASK_JOB, ticket_id="40", state="failed")
+        record_job_event(connection, ASK_JOB, "usage-limit", "", NOW - 60)
+        record_job_event(connection, ASK_JOB, "requeued-usage-limit", "", NOW - 50)
+        record_job_event(connection, ASK_JOB, "run-died", "", NOW - 1)
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
+    out = _ended(tmp_path, snapshot, HASH + "&job=" + earlier, [END, ["hashchange", ASK_URL], END])
+    first, last = [s["ended"] for s in out["steps"] if "ended" in s]
+    assert first["failures"] == ["Hit its wall-clock budget"]
+    assert "Requeue" not in first["buttons"]
+    assert last["failures"] == ["The worker process crashed"]
+    assert "Requeue" in last["buttons"]
+
+
+def test_stopped_run_names_the_approver_stop(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    queue = make_db(db)
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/cleffy", "40")
+        add_job(connection, ASK_JOB, ticket_id="40", state="running")
+    queue.stop(ASK_JOB, actor="max")
+    snapshot = collect_snapshot(db, tmp_path / "missing.log", now=NOW)
+    out = _ended(tmp_path, snapshot, ASK_URL, [END])
+    assert out["steps"][-1]["ended"]["failures"] == ["Stopped by the approver"]
 
 
 def test_answer_posts_for_this_handoff_and_stays_answered_across_polls(tmp_path: Path) -> None:
@@ -171,6 +223,7 @@ def test_build_ended_card_and_open_fix(tmp_path: Path) -> None:
                  [END, ["click", {"button": "Open fix 1 \u00b7 live"}], END, ["hashchange", picked], RUN])
     before, clicked = [s["ended"] for s in out["steps"] if "ended" in s]
     assert before["heading"] == "How this run ended" and before["last"].startswith("How this run ended")
+    assert before["failures"] == []
     assert before["foot"].startswith("Next: fix round 1, which Claude is working on now.")
     assert before["pinned"], "the footer sits outside the scrolling thread"
     assert before["buttons"] == ["Open fix 1 \u00b7 live", COMMENT]

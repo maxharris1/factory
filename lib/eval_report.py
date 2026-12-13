@@ -1582,6 +1582,7 @@ _RUN_CAUSE_PRIORITY = (
     "released-unstarted", "preflight-lagging", "lag-blocked",
     "qa-no-plan", "run-died", "dead", "link-drop-budget-spent", "qa-no-retry",
 )
+RUN_FAILURE_EVENTS = (*_RUN_CAUSE_PRIORITY, *_HANDOFF_FAILURES)
 _REQUEUE_CAUSES = {
     "requeued-signed-out": "signed-out",
     "requeued-usage-limit": "usage-limit",
@@ -1744,7 +1745,7 @@ def _failure_causes(db: sqlite3.Connection, window: MetricWindow) -> Counter[str
     if {"event", "recorded_at"} <= columns:
         job_column = "job_id" if "job_id" in columns else "NULL"
         detail = "detail" if "detail" in columns else "NULL"
-        kinds = (*_RUN_CAUSE_PRIORITY, *_HANDOFF_FAILURES, "run-exited")
+        kinds = (*RUN_FAILURE_EVENTS, "run-exited")
         marks = ", ".join("?" for _ in kinds)
         rows = db.execute(
             f"""SELECT {job_column} AS job, event, {detail}, recorded_at FROM job_events
