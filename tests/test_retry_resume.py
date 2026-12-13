@@ -2298,12 +2298,14 @@ def test_a_ready_consumed_while_stuck_queues_its_review_after_the_retry(tmp_path
     assert b.outcome(ready) == "ticket-stuck"
     assert b.jobs("review") == []
 
-    _retry_clears(b, p, "queued-retry-build")
+    _retry_clears(b, p, "retried-no-job")
     assert b.outcome(ready) is None
     b.poll()
 
     assert b.outcome(ready) == "queued-review"
     assert [job["source_comment_id"] for job in b.jobs("review")] == [ready]
+    b.claim("codex")
+    assert b.queue.claim("claude") is None
 
 
 def test_an_approve_consumed_while_stuck_ships_after_the_retry(tmp_path: Path) -> None:
@@ -2321,12 +2323,13 @@ def test_an_approve_consumed_while_stuck_ships_after_the_retry(tmp_path: Path) -
     _stopped_poll(b)
     assert b.outcome(approve) == "ticket-stuck"
 
-    _retry_clears(b, p, "queued-retry-review")
+    _retry_clears(b, p, "retried-no-job")
     assert b.outcome(approve) is None
     b.poll()
 
     assert b.outcome(approve) == "merge-queue"
     assert b.state("42")["workflow_state"] == "merged"
+    assert b.queue.claim("codex") is None
 
 
 def test_a_go_consumed_while_stuck_does_not_queue_a_second_build(tmp_path: Path) -> None:
@@ -2407,3 +2410,26 @@ def test_an_approvers_go_consumed_while_stuck_raises_the_cap_after_the_retry(
     assert handled_outcome(flow.queue, "go-max") == "queued-fix"
     assert (flow.state()["workflow_state"], flow.state()["cap_extra"]) == ("fixing", 1)
     assert job_count(flow.queue, "fix") == fixes + 1
+
+
+def test_a_go_held_across_two_stuck_episodes_runs_after_the_second_retry(tmp_path: Path) -> None:
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    _stuck_by_grok(b, p)
+    b.go(p, "9988776655")
+    _stopped_poll(b)
+    b.post(p, "r1", REASON, "grok-login")
+    b.post(p, "stuck-again", STUCK_FIXTURE.read_text(), "grok-login")
+    _stopped_poll(b)
+    _stopped_poll(b)
+    assert b.outcome("9988776655") == "ticket-stuck"
+    assert b.state("42")["stuck"] == 1
+
+    b.post(p, "r2", REASON, "grok-login")
+    _stopped_poll(b)
+    for _ in range(3):
+        b.poll()
+
+    assert b.state("42")["stuck"] == 0
+    assert b.outcome("9988776655") == "queued-build"
+    assert b.claim("claude").request.action == "build"

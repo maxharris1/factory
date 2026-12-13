@@ -316,20 +316,40 @@ def _replayable(comment: Comment) -> bool:
         return parse_slash_go(comment.body) is not None
 
 
-def _release_stuck_comments(
+def _held_by_stuck(
     connection: sqlite3.Connection, ticket: TrackedTicket, stuck_since: float | None
-) -> None:
+) -> list[str]:
     if stuck_since is None:
-        return
-    key = (ticket.repo.lower(), ticket.ticket_id)
+        return []
+    held = []
     for comment in ticket.comments:
-        if _replayable(comment) and not _predates_stop(connection, key, comment, stuck_since):
+        if not _replayable(comment):
+            continue
+        row = connection.execute(
+            """
+            SELECT handled.outcome, times.handled_at FROM handled_comments AS handled
+            LEFT JOIN handled_times AS times USING (repo, ticket_id, comment_id)
+            WHERE handled.repo = ? AND handled.ticket_id = ? AND handled.comment_id = ?
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, comment.id),
+        ).fetchone()
+        if row is None or row["outcome"] != "ticket-stuck":
+            continue
+        if (
+            not comment.predates(stuck_since)
+            if row["handled_at"] is None
+            else row["handled_at"] >= stuck_since
+        ):
+            held.append(comment.id)
+    return held
+
+
+def _release(connection: sqlite3.Connection, ticket: TrackedTicket, held: list[str]) -> None:
+    for comment_id in held:
+        for table in ("handled_comments", "handled_times"):
             connection.execute(
-                """
-                DELETE FROM handled_comments
-                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND outcome = 'ticket-stuck'
-                """,
-                (*key, comment.id),
+                f"DELETE FROM {table} WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+                (ticket.repo.lower(), ticket.ticket_id, comment_id),
             )
 
 
@@ -338,7 +358,7 @@ def _clear_stuck(
     ticket: TrackedTicket,
     state: str,
     at: float,
-    stuck_since: float | None,
+    held: list[str],
     **also: object,
 ) -> None:
     clears: dict[str, object] = (
@@ -361,7 +381,7 @@ def _clear_stuck(
         at=at,
         also={**clears, **also},
     )
-    _release_stuck_comments(connection, ticket, stuck_since)
+    _release(connection, ticket, held)
 
 
 @runtime_checkable
@@ -540,7 +560,9 @@ class RetryCoordinator:
             state = None
             if row is not None and row["stuck"]:
                 state = row["workflow_state"]
-                _clear_stuck(connection, ticket, state, now, row["stuck_since"])
+                _clear_stuck(
+                    connection, ticket, state, now, _held_by_stuck(connection, ticket, row["stuck_since"])
+                )
                 self._supersede_stuck(connection, key, keep=job.id)
             if self.port._posted_handoff(job, ticket) is not None:
                 return record_retry(
@@ -592,8 +614,11 @@ class RetryCoordinator:
             if reason == STOPPED_BY_APPROVER
             else _newest_harness_job(connection, key)
         )
-        step = _retry_step(
-            reason, row["workflow_state"], None if target is None else target.state
+        held = _held_by_stuck(connection, ticket, row["stuck_since"])
+        step = (
+            None
+            if target is not None and target.state == "done" and target.handoff_comment_id in held
+            else _retry_step(reason, row["workflow_state"], None if target is None else target.state)
         )
         if step == "replay" and target is not None:
             cap = self.port._effective_cap(ticket, connection)
@@ -630,7 +655,7 @@ class RetryCoordinator:
             ticket,
             state,
             self.queue.now(),
-            row["stuck_since"],
+            held,
             generation=generation,
             plan_gap_count=gaps,
             plan_check_comment_id=plan_check,
