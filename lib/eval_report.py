@@ -164,10 +164,11 @@ post-ship watch are left out; a row with none settled prints -.
 
 The weekly digest's shadow_calibration counts security_scans and
 change_classifications rows updated in the window, by status.
-critical_high counts scans with a critical or high finding. Agreement
-reads the newest ready classification per ticket against ship_holds
-whose reasons include paths, as lib.change_classifier.compare does.
-With no such row in the window it is left out of the JSON and the text.
+critical_high counts scans with a critical or high finding.
+both_held, classifier_only and hold_paths_only compare each ticket's
+newest ready classification in the window (needs_human_risk) with a
+ship_holds row whose reasons include paths. With no such row in the
+window the section is left out of the JSON and the text.
 
 This module does not correct, reflect, run blinded evals, or maintain.
 """
