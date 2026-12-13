@@ -13,6 +13,7 @@ from lib.brief import render_brief
 from lib.cli import _retry_refusal
 from lib.device_pool import DevicePool
 from lib.dispatch.constants import STOPPED_POLL_SECONDS
+from lib.dispatch.helpers import _ignored_verdict
 from lib.dispatch.retry import _stopped_harness_job
 from lib.dispatch.types import CIResult, Comment
 from lib.dispatcher import ShipError
@@ -47,6 +48,29 @@ pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 EVIDENCE_REVISE_BODY = "1. [blocking] f-1. Rule: QA must prove the happy path. Missing screenshot.\n"
 RETRY_COMMENT = "<!-- orch:v1 kind=retry from=grok-bot role=orchestrator -->\nMax: try once more.\n"
 REBASE_COMMENT = "<!-- orch:v1 kind=rebase from=grok-bot role=orchestrator -->\nRebase onto the base.\n"
+
+
+@pytest.mark.parametrize(
+    ("outcome", "ignored"),
+    [
+        ("ticket-stuck", True),
+        ("ticket-abandoned", True),
+        ("stale-approve", True),
+        ("superseded-approve", True),
+        ("rejected-over-cap", True),
+        ("refused-ship-head", True),
+        ("duplicate-verdict", True),
+        ("after-handoff", True),
+        ("verdict-while-blocked", True),
+        ("woke-grok-unparsed", True),
+        ("handed-off", False),
+        ("approve-ci-red-fix", False),
+        ("approve-ci-not-green", False),
+        (None, False),
+    ],
+)
+def test_refused_approve_outcome_authorizes_no_check(outcome: str | None, ignored: bool) -> None:
+    assert _ignored_verdict(outcome) is ignored
 
 
 def _slow_poll(run: Harness, cycles: int = 3) -> None:
@@ -206,6 +230,44 @@ class TestAc1:
         assert run.rows("SELECT source_comment_id FROM jobs WHERE id = ?", job_id) == [("v1",)]
         assert data["round"] == "1/3"
         assert run.actions.handoffs == [HEAD_A]
+
+    @pytest.mark.parametrize("late", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+    def test_approve_on_stuck_ticket_queues_no_check(self, tmp_path: Path, late: str) -> None:
+        run = Harness(tmp_path, qa_config(gate="block"))
+        run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+        run.poll()
+        for _ in range(2):
+            run.finish("codex", None)
+            run.poll(3)
+        assert run.rows("SELECT stuck, stuck_reason FROM ticket_state") == [(1, "job-failed-2")]
+        run.thread.base = replace(
+            run.thread.base,
+            factory=replace(run.thread.base.factory, qa=qa_config(gate="report")),
+        )
+        run.post("late", verdict(late, "APPROVE", "2/3"))
+        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+        run.finish("qa", "q1")
+        _slow_poll(run, 5)
+
+        assert _outcome(run, "late") == "ticket-stuck"
+        assert _evidence_check_jobs(run) == []
+        assert run.actions.handoffs == []
+
+    @pytest.mark.parametrize("late", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+    def test_approve_on_stuck_ticket_leaves_check_on_accepted_approve(
+        self, tmp_path: Path, late: str
+    ) -> None:
+        run = _approved_on_red_start_before_ci(tmp_path)
+        _fail_fix_twice(run)
+        run.post("late", verdict(late, "APPROVE", "2/3"))
+        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+        run.finish("qa", "q1")
+        _slow_poll(run, 5)
+
+        assert _outcome(run, "late") == "ticket-stuck"
+        [(job_id, _state, data)] = _evidence_check_jobs(run)
+        assert run.rows("SELECT source_comment_id FROM jobs WHERE id = ?", job_id) == [("v1",)]
+        assert data["round"] == "1/3"
 
     @pytest.mark.parametrize("ship", ["handoff", "merge"])
     @pytest.mark.parametrize("check_verdict", ["queued", "REVISE", "BLOCKED"])
