@@ -206,39 +206,39 @@ def test_a_rebase_without_a_valid_onto_from_gets_todays_brief(onto_from: object)
     assert "--onto" not in today
 
 
-def test_a_conflict_names_assumptions_overlap_and_proofs_before_any_edit(method: str, base: str) -> None:
+def test_every_rebase_reconciles_both_sides_even_without_a_conflict(method: str, base: str) -> None:
     (step,) = [line for line in method.splitlines() if line.startswith("3. ")]
-    assert step.startswith("3. Resolve each conflict without changing behavior, then `git rebase --continue`.")
-    for item in (
-        f"what `origin/{base}` changed there and what the PR changed",
-        "the assumption each change relied on",
-        "where the two overlap",
-        "the tests that prove each one",
-        "Keep both intended changes.",
-    ):
-        assert item in step
+    analysis, _, resolve = step.partition(" Resolve each conflict")
+    assert analysis == (
+        f"3. Conflict or not, name each PR assumption `origin/{base}` changed, their overlap, each side's tests "
+        "and any open decision."
+    )
+    assert resolve == " without changing behavior, keeping both changes, then `git rebase --continue`."
 
 
-def test_both_a_conflicted_and_a_clean_rebase_rerun_their_proofs(method: str, base: str) -> None:
+def test_both_a_conflicted_and_a_clean_rebase_rerun_each_sides_tests(method: str) -> None:
     (step,) = [line for line in method.splitlines() if line.startswith("5. ")]
-    assert "the tests that prove each side of a conflict" in step
-    assert "When the rebase applies cleanly, run the PR's own tests too" in step
-    assert f"a change on `origin/{base}` can still break an assumption they rely on" in step
+    assert step.startswith("5. Run only the tests for the files you touched and for each side, plus a short smoke set,")
+    assert "while resolving conflicts" not in step
 
 
-def test_the_ready_reports_the_reconciliation(text: str) -> None:
+def test_the_ready_reports_the_reconciliation_conflict_or_not(text: str, base: str) -> None:
     proof = section(text, "Proof")
-    assert "For each conflicted file, it names the assumption each side changed, where they overlap" in proof
-    assert "the tests you ran at the pushed head" in proof
-    assert "With no conflict, it says the rebase applied cleanly" in proof
+    assert proof.startswith(
+        f"The ready names the pushed head: `origin/{base}` plus the PR's commits, with no merge commit, "
+        "and step 3's findings.\n"
+    )
+    assert "applied cleanly" not in proof
 
 
-def test_an_open_product_decision_takes_the_existing_stop_path(method: str) -> None:
+def test_an_open_decision_takes_the_existing_stop_path(method: str) -> None:
     (paragraph,) = [line for line in method.splitlines() if "git rebase --abort" in line]
-    assert paragraph.startswith("Never reinterpret what either change is for: that is a product decision, not yours.")
-    assert "cannot be resolved without changing behavior or making that decision" in paragraph
+    assert paragraph.startswith(
+        "If a conflict or open decision cannot be resolved without changing behavior or deciding what a "
+        "change is for, or the wall-clock budget runs short:"
+    )
     assert paragraph.endswith(
-        "post a `questions` handoff that names each file and the decision it leaves open. "
+        "post a `questions` handoff that names each file and open decision. "
         "That questions handoff is the job's handoff."
     )
 
