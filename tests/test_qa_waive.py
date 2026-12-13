@@ -10,10 +10,12 @@ from lib.approver_commands import SlashQaWaive, parse_slash_qa, parse_slash_qa_w
 from lib.dispatch import constants, questions
 from lib.dispatch.qa import Covered, Missing, Proceed, Running, decide_gate
 from lib.dispatch.schema import StateSchema
-from lib.dispatcher import Comment
+from lib.dispatcher import CIResult, Comment
 from lib.factory_md import HoldConfig
 from lib.queue import SQLiteJobQueue
+from tests.merge_queue_support import Board, PR, sha
 from tests.qa_support import HEAD_A, HEAD_B, REPO, TICKET, Harness, qa_config, qa_report, ready, scenarios, verdict
+from tests.test_qa_gate_merge_queue import _approve_evidence_check, _carried_approval, _qa_reports
 from tests.test_qa_gate_table import DRIFT_BODY, _approved_with, _outcome, _reviewing
 
 SHA_LOWER = "0123456789abcdef0123456789abcdef01234567"
@@ -138,10 +140,18 @@ def test_qa_waivers_schema_initialize_is_idempotent_and_migrates_existing_db(tmp
 
     with queue.connect() as connection:
         connection.execute("DROP TABLE qa_waivers")
+        connection.execute("ALTER TABLE ticket_state DROP COLUMN paused_qa_state")
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state, paused_action) "
+            "VALUES (?, ?, 'waiting-max', 'qa')",
+            (REPO, TICKET),
+        )
         connection.commit()
 
     schema.initialize()
     with queue.connect() as connection:
+        pause = connection.execute("SELECT workflow_state, paused_action, paused_qa_state FROM ticket_state").fetchone()
+        assert tuple(pause) == ("waiting-max", "qa", None)
         connection.execute(
             """
             INSERT INTO qa_waivers (repo, ticket_id, head, comment_id, author, waived_at, reason)
@@ -171,6 +181,7 @@ def test_pause_clears_exported_from_constants_and_shared_with_questions() -> Non
         "paused_question_text": None,
         "paused_plan_text": None,
         "paused_evidence_state": None,
+        "paused_qa_state": None,
     }
     assert questions.PAUSE_CLEARS is constants.PAUSE_CLEARS
     assert not hasattr(questions, "_PAUSE_CLEARS")
@@ -284,10 +295,7 @@ def test_new_head_ignores_an_older_waiver(tmp_path: Path) -> None:
     assert held is not None and held["reason"] == "timeout"
 
 
-def _park_qa(run: Harness) -> Harness:
-    _reviewing(run)
-    run.post("v1", verdict(HEAD_A, "APPROVE"))
-    run.poll()
+def _block_qa_twice(run: Harness) -> None:
     for report in ("q1", "q2"):
         run.post(report, qa_report(HEAD_A, "BLOCKED", body="QA lane timed out."))
         run.finish("qa", report)
@@ -297,6 +305,13 @@ def _park_qa(run: Harness) -> Harness:
     ]
     assert run.actions.handoffs == []
     assert len(run.qa_jobs()) == 2
+
+
+def _park_qa(run: Harness) -> Harness:
+    _reviewing(run)
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+    _block_qa_twice(run)
     return run
 
 
@@ -347,6 +362,109 @@ def _waiver_snapshot(run: Harness) -> dict[str, list[tuple]]:
         table: run.rows(f"SELECT * FROM {table} ORDER BY rowid")
         for table in ("ticket_state", "qa_waivers", "ticket_transitions", "jobs", "qa_runs")
     }
+
+
+@pytest.fixture
+def older_primary(parked: Harness) -> Harness:
+    with parked.queue.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO qa_runs (
+                rowid, run_id, repo, ticket_id, head, round, scope, runner, arm, state, started_at, job_id
+            ) VALUES (0, 'older', ?, ?, ?, 1, 'full', 'cursor-cloud', 'primary', 'running', 0, 'j-older')
+            """,
+            (REPO, TICKET, HEAD_A),
+        )
+    return parked
+
+
+def test_status_is_running_while_an_older_primary_run_is_open(older_primary: Harness) -> None:
+    assert older_primary.dispatcher.qa.status(older_primary.thread.snapshot(), HEAD_A) == Running()
+
+
+def test_waive_rejects_while_an_older_primary_run_is_open(older_primary: Harness) -> None:
+    before = _waiver_snapshot(older_primary)
+    for _ in range(2):
+        assert _waive(older_primary) == "rejected-qa-waive-qa-running"
+        assert _waiver_snapshot(older_primary) == before
+
+
+@pytest.fixture
+def parked_merge_queue(tmp_path: Path) -> tuple[Board, PR]:
+    board, pr = _carried_approval(tmp_path)
+    _qa_reports(board, pr, "qa-2", "BLOCKED")
+    _qa_reports(board, pr, "qa-3", "BLOCKED")
+    assert board.state("42")["workflow_state"] == "waiting-max"
+    return board, pr
+
+
+def test_waive_resumes_a_merge_queue_park_and_merges(parked_merge_queue: tuple[Board, PR]) -> None:
+    board, pr = parked_merge_queue
+    assert board.state("42")["paused_qa_state"] == "merge-queue"
+    reviews = board.jobs("review")
+    comment = Comment(id="w1", author="maxharris1", body=f"/qa waive {pr.head}", created_at=board.now[0])
+    command = SlashQaWaive(head=pr.head, reason=None)
+    assert board.dispatcher.qa.waive(board.snapshot(pr), comment, command) == "qa-waived"
+    assert board.state("42")["workflow_state"] == "merge-queue"
+    assert board.actions.states[-1] == "merge-queue"
+    with board.queue.connect() as connection:
+        transition = connection.execute(
+            "SELECT from_state, to_state FROM ticket_transitions WHERE source = 'qa-waived'"
+        ).fetchone()
+        assert tuple(transition) == ("waiting-max", "merge-queue")
+    for _ in range(5):
+        board.poll()
+    assert board.actions.merges == [(True, sha(2))]
+    assert len(board.jobs("qa")) == 3
+    assert board.jobs("review") == reviews
+
+
+def test_answers_resume_a_merge_queue_qa_park_to_the_merge_queue(parked_merge_queue: tuple[Board, PR]) -> None:
+    board, pr = parked_merge_queue
+    board.post(pr, "a1", "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nRetry QA.", "grok-login")
+    board.poll()
+    assert board.outcome("a1") == "resumed-qa"
+    assert board.state("42")["workflow_state"] == "merge-queue"
+    assert board.state("42")["paused_qa_state"] is None
+    assert [job["head"] for job in board.jobs("qa") if job["state"] == "queued"] == [sha(2)]
+    assert board.actions.merges == []
+    board.post(pr, "qa-4", qa_report(sha(2), "PASS"), "grok-login")
+    board.finish("qa")
+    board.poll()
+    board.poll()
+    assert board.outcome("qa-4") == "qa-reported"
+    _approve_evidence_check(board, pr, "e2")
+    assert board.actions.merges == [(True, sha(2))]
+
+
+def test_waive_resumes_a_fixing_park_without_a_second_review(tmp_path: Path) -> None:
+    run = _harness(tmp_path)
+    run.thread.base = replace(run.thread.base, factory=replace(run.thread.base.factory, start_before_ci=True))
+    _reviewing(run)
+    run.thread.ci[HEAD_A] = CIResult("failure")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll(2)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("fixing",)]
+    run.finish("claude", "r2")
+    run.thread.ci[HEAD_A] = CIResult("success")
+    run.post("r2", ready(HEAD_A, body=scenarios("qa-1")))
+    run.poll()
+    _block_qa_twice(run)
+    run.post("w1", f"/qa waive {HEAD_A}")
+    run.poll()
+    assert _outcome(run, "w1") == ("qa-waived",)
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("fixing",)]
+    run.poll(2)
+    assert run.rows("SELECT state FROM jobs WHERE action = 'review'") == [("done",)]
+    assert run.actions.handoffs == [HEAD_A]
+
+
+@pytest.mark.parametrize("saved", ["awaiting-ok", "waiting-external", None])
+def test_waive_restores_saved_state_or_defaults_to_review_for_old_parks(parked: Harness, saved: str | None) -> None:
+    with parked.queue.connect() as connection:
+        connection.execute("UPDATE ticket_state SET paused_qa_state = ?", (saved,))
+    assert _waive(parked) == "qa-waived"
+    assert parked.rows("SELECT workflow_state, paused_qa_state FROM ticket_state") == [(saved or "review", None)]
 
 
 def test_waive_rolls_back_if_the_transition_fails(parked: Harness) -> None:

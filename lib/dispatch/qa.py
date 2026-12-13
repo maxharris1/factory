@@ -1164,8 +1164,14 @@ class QaCoordinator:
         )
 
     def pause(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
-        generation = self.port._generation(ticket.repo, ticket.ticket_id)
         with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT workflow_state, generation FROM ticket_state WHERE repo = ? AND ticket_id = ?",
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+            if row is None:
+                return
             write_workflow_state(
                 connection,
                 ticket.repo,
@@ -1177,7 +1183,8 @@ class QaCoordinator:
                     "paused_action": "qa",
                     "paused_recipient": QA_RECIPIENT,
                     "paused_head": head,
-                    "paused_generation": generation,
+                    "paused_generation": row["generation"],
+                    "paused_qa_state": row["workflow_state"],
                     "paused_question_id": comment.id,
                 },
                 guard="workflow_state IN ('review', 'awaiting-ok', 'fixing', 'merge-queue', 'waiting-external')",
@@ -1191,7 +1198,7 @@ class QaCoordinator:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
-                SELECT workflow_state, paused_action, paused_head, paused_evidence_state
+                SELECT workflow_state, paused_action, paused_head, paused_evidence_state, paused_qa_state
                 FROM ticket_state WHERE repo = ? AND ticket_id = ?
                 """,
                 key,
@@ -1228,17 +1235,18 @@ class QaCoordinator:
                 """,
                 (*key, head, comment.id, comment.author, now, command.reason),
             )
+            resumed = row["paused_qa_state"] or "review"
             write_workflow_state(
                 connection,
                 *key,
-                "review",
+                resumed,
                 source="qa-waived",
                 at=now,
                 also=PAUSE_CLEARS,
                 guard="workflow_state = 'waiting-max' AND paused_action = 'qa' AND paused_evidence_state IS NULL",
             )
             connection.commit()
-        self.port._write_state_label(ticket, "review")
+        self.port._write_state_label(ticket, resumed)
         return "qa-waived"
 
     def cancel_open(self, ticket: TrackedTicket, reason: str) -> None:
@@ -1660,7 +1668,9 @@ def _status(connection: sqlite3.Connection, repo: str, ticket_id: str, head: str
         """,
         (repo, ticket_id, head),
     ).fetchall()
-    if not any(row["state"] in OPEN_STATES for row in rows) and _waiver(connection, repo, ticket_id, head):
+    if any(row["state"] in OPEN_STATES for row in rows):
+        return Running()
+    if _waiver(connection, repo, ticket_id, head):
         return Covered()
     if not rows:
         return Missing()
@@ -1675,8 +1685,6 @@ def _status(connection: sqlite3.Connection, repo: str, ticket_id: str, head: str
             break
         report_id, cause, carried = source["comment_id"], source["cause"], source["reason"] or ""
     match (row["state"], row["result"]):
-        case ("queued" | "running", _):
-            return Running()
         case ("reported", "PASS" | "PARTIAL"):
             return Covered(row["comment_id"])
         case ("reported", None) if row["reason"] in COVERED_NO_RUN_REASONS:
