@@ -392,6 +392,7 @@ class _Holder:
 class _GoRecovery(NamedTuple):
     accepted: dict[Ref, str]
     unreadable: set[Ref]
+    errors: int
 
 
 class _StateWrite(NamedTuple):
@@ -533,7 +534,7 @@ class Feeder:
             candidates, pending, begun, split | malformed | targets.keys()
         )
         targets.update(parent_holds)
-        unread, unlanded, map_errors = self._add_map_defects(candidates, states, targets.keys())
+        unread, unlanded, map_errors = self._add_map_defects(candidates, states, targets.keys() | begun)
 
         def refusals() -> set[Ref]:
             return {
@@ -582,7 +583,9 @@ class Feeder:
         blocked = 0
         blocked_on: list[tuple[_Candidate, Wait]] = []
         busy = {candidate.ref.repo for candidate in candidates} if paused else set()
-        errors = read_errors + stop_errors + target_errors + parent_errors + map_errors + (0 if gate_read else 1)
+        errors = read_errors + stop_errors + target_errors + parent_errors + map_errors + recovery.errors
+        if not gate_read:
+            errors += 1
         order = sorted(candidates, key=lambda item: (
             item.ref not in recovery.accepted, states[item.ref] not in IN_FLIGHT, *item.order()
         ))
@@ -1765,6 +1768,7 @@ class Feeder:
         linear_ids = {c.ref: c.issue.linear_id for c in candidates if c.issue.linear_id}
         accepted: dict[Ref, str] = {}
         unreadable: set[Ref] = set()
+        errors = 0
         for ref, row in rows.items():
             if not row.in_flight or row.released or ref in ended:
                 continue
@@ -1784,11 +1788,12 @@ class Feeder:
                 go = _existing_comment(comments, "go", self._orchestrator_authors(ref.tracker))
             except Exception as exc:
                 unreadable.add(ref)
+                errors += 1
                 self.log(f"feeder: cannot read go for {ref.repo}#{ref.key}: {safe_ship_error(exc)}")
                 continue
             if go is not None:
                 accepted[ref] = go.id
-        return _GoRecovery(accepted, unreadable)
+        return _GoRecovery(accepted, unreadable, errors)
 
     def _gates(
         self,
@@ -1937,7 +1942,6 @@ class Feeder:
             critical[(blocker.repo, blocker.key, ATTENTION_CRITICAL_PATH)] = (
                 f"gates {len(found)} candidates, best tier {'none' if best is None else best}"
             )
-        ok = ok and not recovery.unreadable
         return blocker_waits(gated, statuses), critical, holds, recovery, ok, unblocks, tiers
 
     def _feeder_rows(self) -> dict[Ref, _Holder]:

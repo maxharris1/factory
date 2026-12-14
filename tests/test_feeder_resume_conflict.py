@@ -10,6 +10,7 @@ from lib.handoff import parse_comment
 from tests.test_feeder import (
     LINEAR_FACTORY_MD,
     LINEAR_ORCH,
+    MIXED_ORCH,
     FakeGitHub,
     headers,
     issue,
@@ -17,7 +18,8 @@ from tests.test_feeder import (
     make_feeder,
     rows,
 )
-from tests.test_feeder_gates import CLOSED_PULL, HOME, MERGED, OPEN_PULL, ref
+from tests.test_feeder_gates import CLOSED_PULL, HOME, MERGED, OPEN, OPEN_PULL, flags, ref
+from tests.test_feeder_template import journey_ticket, map_feeder
 from tests.test_shared_holds import EXCLUSIVE_MD
 
 
@@ -139,7 +141,7 @@ def test_accepted_go_precedes_higher_priority_retry(tmp_path: Path, monkeypatch)
 
 @pytest.mark.parametrize("failure", ["pull", "labels", "unreadable"])
 def test_pre_go_failure_off_intake_releases_conflict(tmp_path: Path, monkeypatch, failure) -> None:
-    feeder, _, github, _ = make_feeder(tmp_path, box=3)
+    feeder, _, github, _ = make_feeder(tmp_path, box=3, orch=MIXED_ORCH)
     github.issues[HOME] = [issue(1, body="Conflicts with: #2")]
     github.fail["pull" if failure == "pull" else "labels"] = 1
     assert feeder.feed_once().errors == 1
@@ -147,6 +149,10 @@ def test_pre_go_failure_off_intake_releases_conflict(tmp_path: Path, monkeypatch
     github.statuses[ref(501)] = OPEN_PULL
     if failure == "unreadable":
         comments = github.comments
+        logs = []
+        feeder.log = logs.append
+        github.issues["other/app"] = [issue(4, repo="other/app", body="Blocked by #5")]
+        github.statuses[ref(5, "other/app")] = OPEN
 
         def unreadable(repo, number):
             if number == 501:
@@ -156,6 +162,9 @@ def test_pre_go_failure_off_intake_releases_conflict(tmp_path: Path, monkeypatch
         with monkeypatch.context() as patch:
             patch.setattr(github, "comments", unreadable)
             assert feeder.feed_once().errors == 1
+            assert any("cannot read go for owner/app#1" in line for line in logs)
+            assert ("other/app", "5", "critical-path-blocker") in flags(tmp_path)
+            assert ("other/app", "4", "idle-blocked-ready") in flags(tmp_path)
             assert handoffs(github) == {501: ["brief"], 502: ["brief", "go"]}
             assert github.pulls[HOME, 502]["head"] == "factory/issue-3"
     for _ in range(2):
@@ -178,6 +187,67 @@ def test_parked_retry_uses_the_original_brief_after_an_intake_edit(tmp_path: Pat
     github.pulls[HOME, 502]["merged"] = True
     feeder.feed_once()
     assert handoffs(github)[501] == ["brief", "go"]
+
+
+@pytest.mark.parametrize("failure", ["edited-target", "tree_paths", "dir_names"])
+def test_parked_retry_skips_feature_map_validation(tmp_path: Path, failure) -> None:
+    feeder, github = map_feeder(tmp_path)
+    body = "Touches: lib/a.py\n" + journey_ticket("search", "- [ ] qa: Search works.")
+    github.issues[HOME] = [issue(1, body=body, template=False), issue(2, body="Touches: lib/a.py")]
+    github.fail["labels"] = 1
+    assert feeder.feed_once().errors == 1
+    github.statuses = {ref(501): OPEN_PULL, ref(502): OPEN_PULL}
+    assert feeder.feed_once().blocked == 1
+    assert rows(tmp_path / "orch.db")["1"]["state"] == "waiting-blocked"
+    github.tree_reads.clear()
+    github.dir_reads.clear()
+    if failure == "edited-target":
+        github.issues[HOME][0] = issue(1, body=body + "Target branch: nonexistent\n", template=False)
+    else:
+        github.fail[failure] = 1
+    github.statuses[ref(502)] = MERGED
+    github.pulls[HOME, 502]["merged"] = True
+    for _ in range(2):
+        report = feeder.feed_once()
+        row = rows(tmp_path / "orch.db")["1"]
+        assert (report.errors, row["state"], row["base_branch"]) == (0, "fed", "main")
+        assert handoffs(github)[501] == ["brief", "go"]
+    assert github.tree_reads == github.dir_reads == []
+
+
+@pytest.mark.parametrize("lost", ["brief", "go"])
+def test_off_intake_linear_hold_preserves_gate_sync(tmp_path: Path, monkeypatch, lost) -> None:
+    feeder, _, github, linear = make_feeder(tmp_path, orch=LINEAR_ORCH, factory_text=LINEAR_FACTORY_MD)
+    a, b = (
+        replace(item, body="Touches: lib/x.py\n" + item.body)
+        for item in (linear_issue("AUT-1"), linear_issue("AUT-2"))
+    )
+    stale = linear_issue("AUT-99")
+    linear.issues = [a, replace(stale, body="Blocked by #99\n" + stale.body)]
+    post = linear.post_linear_comment
+
+    def interrupted(issue_id, body):
+        comment_id = post(issue_id, body)
+        if parse_comment(body).as_dict()["kind"] == lost:
+            raise TimeoutError("lost response")
+        return comment_id
+
+    with monkeypatch.context() as patch:
+        patch.setattr(linear, "post_linear_comment", interrupted)
+        assert feeder.feed_once().errors == 1
+    assert [h["kind"] for h in headers(linear.posted[a.linear_id])][-1] == lost
+    assert (a.repo, stale.key, "blocker-missing") in flags(tmp_path)
+    linear.issues = [b]
+    github.statuses = {ref(501, a.repo): OPEN_PULL}
+    for _ in range(2):
+        report = feeder.feed_once()
+        assert (report.errors, report.blocked, flags(tmp_path)) == (0, 1, set())
+        assert b.linear_id not in linear.posted
+    github.statuses[ref(501, a.repo)] = MERGED
+    github.pulls[a.repo, 501]["merged"] = True
+    for _ in range(2):
+        assert feeder.feed_once().errors == 0
+        assert [h["kind"] for h in headers(linear.posted[b.linear_id])] == ["brief", "go"]
 
 
 def test_linear_retry_respects_an_accepted_go_on_the_issue(tmp_path: Path, monkeypatch) -> None:
