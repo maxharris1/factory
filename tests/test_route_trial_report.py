@@ -20,7 +20,8 @@ DAY = 86400.0
 INCUMBENT = "codex/gpt-x"
 ESTABLISHED = "claude/opus"
 NEW = "gemini/pro"
-FAMILIES = ("claude", "codex", "gemini", "cursor")
+FAMILIES = ("claude", "codex", "gemini")
+BUILDER = "cursor/grok-4"
 
 
 def _iso(ts: float) -> str:
@@ -54,7 +55,7 @@ def _spec(**over):
     return base
 
 
-def _unit(route, wk, *, delivery="verified", verdict="approve", builder="cursor", judge=True, material=False,
+def _unit(route, wk, *, delivery="verified", verdict="approve", builder=BUILDER, judge=True, material=False,
           model="m1", prompt="p1"):
     scope = {"project": "acme/app", "role": "reviewer", "risk": "low", "task_class": "feature", "work_key": wk}
     intake = {**scope, "route": route, "model_version": model, "prompt_version": prompt, "builder_family": builder}
@@ -212,12 +213,12 @@ def test_faster_approval_alone_cannot_win():
 def test_configurable_challenger_split_with_deterministic_cross_family_placement():
     spec = rtr.parse_spec(_spec(mix={"incumbent": 0.8, "established": 0.1, "new": 0.1}))
     established = spec.tier("established")
-    open_sim = rtr.simulate_mix(spec, established, ["cursor"])
+    open_sim = rtr.simulate_mix(spec, established, ["xai"])
     assert open_sim["planned"]["established"] == 0.1
     assert all(abs(open_sim["drift"][t]) <= 0.02 for t in ("incumbent", "established", "new"))
 
-    constrained = rtr.simulate_mix(spec, established, ["codex", "cursor"])
-    assert constrained == rtr.simulate_mix(spec, established, ["cursor", "codex"])
+    constrained = rtr.simulate_mix(spec, established, ["openai", "xai"])
+    assert constrained == rtr.simulate_mix(spec, established, ["xai", "openai"])
     assert constrained["cross_family_violations"] == 0
     assert constrained["fallback"] > 0
     assert "incumbent" in constrained["drift_exceeds"]
@@ -302,3 +303,108 @@ def test_assignment_only_id_fallback_contributes_failed_spend_to_one_unit():
         assert routes[INCUMBENT]["fallback_units"] == 1
         assert routes[ESTABLISHED]["cost_usd"] == 0.0
         assert report["observed_mix"]["fallback"] == 1
+
+
+def _group(rows, initiative="group1"):
+    for row in rows:
+        row["initiative_id"] = initiative
+
+
+def test_each_outcome_unit_is_counted_and_charged_once():
+    evidence = _favorable()
+    _group(r for r in evidence["rows"]
+           if r["assigned_route"] == ESTABLISHED and r["work_key"] != ESTABLISHED + "-29")
+    report = rtr.build(_spec(), evidence)
+
+    established = report["assigned"]["routes"][ESTABLISHED]
+    assert established["units"] == 2
+    assert established["cost_usd"] == 30.0
+    assert report["rehearsal"]["units"] == 32
+    assert report["recommendation"] == "withhold"
+    assert f"insufficient-independent-units:{ESTABLISHED}" in report["reasons"]
+
+
+def test_post_ship_cohort_cannot_shorten_the_pinned_follow_up_window():
+    evidence = _favorable()
+    evidence["rows"][1]["shipped_at"] = B + 58 * DAY
+    assert rtr.build(_spec(), evidence)["recommendation"] == "withhold"
+    evidence["post_ship"] = {"maturity_seconds": 86400, "records": [
+        {"project": "acme/app", "work_key": evidence["intake"][0]["work_key"], "source": "clean-shipped",
+         "shipped_at": B + 58 * DAY},
+    ]}
+    report = rtr.build(_spec(), evidence)
+
+    assert report["recommendation"] == "withhold"
+    assert f"immature-follow-up:{INCUMBENT}" in report["reasons"]
+
+
+def _judged_by_executing_family(ev):
+    ev["rows"][1].update(assigned_route=ESTABLISHED, executed_route=ESTABLISHED, fallback=True)
+
+
+def _unknown_judge_family(ev):
+    ev["judgments"][0]["family"] = None
+
+
+def _unknown_builder_family(ev):
+    ev["intake"][0]["builder_family"] = "cursor"
+
+
+@pytest.mark.parametrize("mutate", [_judged_by_executing_family, _unknown_judge_family, _unknown_builder_family])
+def test_judgment_must_be_independent_of_the_executing_and_building_families(mutate):
+    evidence = _favorable()
+    mutate(evidence)
+    report = rtr.build(_spec(), evidence)
+
+    assert report["recommendation"] == "withhold"
+    assert "missing-evidence:independent_judgment" in report["reasons"]
+    assert report["rehearsal"]["stages"]["independent_judgment"] == 59
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_material_miss_from_any_judgment_calls_for_rollback_in_any_order(reverse):
+    evidence = _favorable()
+    judgment = evidence["judgments"][-2]
+    judgment["material_miss"] = True
+    evidence["judgments"].append(dict(judgment, family="gemini", material_miss=False))
+    if reverse:
+        evidence["judgments"].reverse()
+    report = rtr.build(_spec(), evidence)
+
+    assert report["recommendation"] == "rollback"
+    assert f"material-miss:{ESTABLISHED}" in report["reasons"]
+    assert report["assigned"]["routes"][ESTABLISHED]["material_misses"] == 1
+
+
+def test_cross_family_placement_uses_model_families():
+    from lib.role_router import family_for
+
+    spec = rtr.parse_spec(_spec())
+    builder = family_for("cursor", "gpt-5.4")[0]
+    sim = rtr.simulate_mix(spec, spec.tier("established"), [builder])
+
+    assert INCUMBENT not in sim["routes"]
+    assert sim["cross_family_violations"] == 0
+    assert [r.family for r in spec.routes] == ["openai", "anthropic", "google"]
+
+    evidence = _favorable()
+    for record in evidence["intake"]:
+        record["builder_family"] = "cursor/gpt-5.4"
+    observed = rtr.build(_spec(), evidence)
+    assert observed["observed_mix"]["cross_family_violations"] == 30
+    assert observed["recommendation"] == "withhold"
+
+
+def test_unit_mixing_model_or_prompt_versions_stays_out_of_the_pinned_comparison():
+    evidence = _favorable()
+    _group(evidence["rows"][-4:-2])
+    changed = _unit(ESTABLISHED, "different", prompt="p2", delivery="lost")
+    _group(changed["rows"])
+    report = rtr.build(_spec(), _evidence(evidence, changed))
+
+    pinned = report["assigned"]["routes"][ESTABLISHED]
+    assert (pinned["units"], pinned["verified_deliveries"], pinned["cost_usd"]) == (29, 28, 29.0)
+    mixed, = (v for k, v in report["separate_comparisons"].items() if k.startswith("mixed:"))
+    assert (mixed["units"], mixed["cost_usd"]) == (1, 2.0)
+    assert report["recommendation"] == "withhold"
+    assert any(r.startswith("mixed-version-unit:") for r in report["reasons"])

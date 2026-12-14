@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 
 from lib import eval_route_outcomes, experiment_score
 from lib.experiment_spec import ExperimentSpec, parse_experiment_spec
+from lib.role_router import KNOWN_HARNESSES, family_for
 
 CONFIDENCE = 0.95
 _Z = statistics.NormalDist().inv_cdf(0.5 + CONFIDENCE / 2)
@@ -36,6 +37,7 @@ TIERS = ("incumbent", "established", "new")
 STAGES = ("intake", "first_review", "independent_judgment", "mature_delivery")
 _MATURE_DELIVERY = frozenset({"verified", "escaped", "lost"})
 _IMMATURE_DELIVERY = frozenset({"immature", "pending"})
+_MODEL_FAMILIES = frozenset({"anthropic", "openai", "google", "xai"})
 INTERPRETATION = (
     "offline recommendation for an operator; generating it never writes configuration, "
     "never changes live routing and never promotes a route"
@@ -44,6 +46,17 @@ INTERPRETATION = (
 
 class TrialReportError(ValueError):
     pass
+
+
+def model_family(value: object) -> str | None:
+    """Model family of a family name, `harness[/model]` route or model name, as the role router resolves it."""
+    text = str(value or "").strip().lower()
+    if text in _MODEL_FAMILIES:
+        return text
+    harness, _, model = text.partition("/")
+    if harness in KNOWN_HARNESSES:
+        return family_for(harness, model or None)[0]
+    return family_for("cursor", text)[0] if text else None
 
 
 @dataclass(frozen=True)
@@ -55,8 +68,8 @@ class Route:
     pinned_since: date
 
     @property
-    def family(self) -> str:
-        return self.route.split("/", 1)[0].lower()
+    def family(self) -> str | None:
+        return model_family(self.route)
 
     @property
     def comparison(self) -> str:
@@ -150,6 +163,8 @@ def parse_spec(raw: Mapping[str, Any]) -> TrialSpec:
         routes.append(_route(item, tier))
     if len({r.route for r in routes}) != len(routes):
         raise TrialReportError("each route appears once")
+    if any(r.family is None for r in routes):
+        raise TrialReportError("each route needs a known model family")
     mix_raw = raw.get("mix") or {"incumbent": 0.80, "established": 0.15, "new": 0.05}
     mix = {tier: _number(mix_raw, tier, 0.0, 0.0, 1.0) for tier in TIERS}
     if not math.isclose(sum(mix.values()), 1.0, abs_tol=1e-9):
@@ -260,44 +275,57 @@ def _units(spec: TrialSpec, evidence: Mapping[str, Any]) -> tuple[list[dict[str,
     excluded = (
         len(evidence.get("intake", ())) - len(intake) + len(evidence.get("rows", ())) - len(rows)
     )
+    maturity_seconds = max(1, round(spec.maturity_days * 86400))
+    post_ship = evidence.get("post_ship")
+    if isinstance(post_ship, Mapping):
+        post_ship = {**post_ship, "maturity_seconds": maturity_seconds}
     outcomes = eval_route_outcomes.build(
-        rows,
-        post_ship_records=evidence.get("post_ship"),
-        cutoff=spec.cutoff,
-        maturity_seconds=max(1, round(spec.maturity_days * 86400)),
+        rows, post_ship_records=post_ship, cutoff=spec.cutoff, maturity_seconds=maturity_seconds
     )
     by_work = {(u.project, wk): u for u in outcomes.units for wk in u.work_keys}
-    judged = {_key(j): j for j in judgments}
+    judged: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for judgment in judgments:
+        judged[_key(judgment)].append(judgment)
     intake_keys = {_key(r) for r in intake}
     orphans = sorted(
         f"{p}#{wk}" for p, wk in (set(by_work) | set(judged)) - intake_keys
     )
+    groups: dict[tuple[str, ...], list[Mapping[str, Any]]] = defaultdict(list)
+    for record in intake:
+        outcome = by_work.get(_key(record))
+        groups[("unit", outcome.unit_id) if outcome is not None else ("work", *_key(record))].append(record)
     pinned = {r.route: r for r in spec.routes}
     units: list[dict[str, Any]] = []
-    for record in sorted(intake, key=_key):
-        key = _key(record)
-        outcome = by_work.get(key)
-        judgment = judged.get(key)
-        route = str(record.get("route", ""))
-        builder = str(record.get("builder_family", "")).lower()
-        pin = pinned.get(route)
-        comparison = f"{route}|{record.get('model_version')}|{record.get('prompt_version')}"
-        if outcome is not None and outcome.assigned_route not in (None, route):
-            orphans.append(f"{key[0]}#{key[1]}:assigned-{outcome.assigned_route}")
-        independent = (
-            judgment is not None
-            and str(judgment.get("family", "")).lower() not in ("", route.split("/", 1)[0].lower(), builder)
+    for records in groups.values():
+        keys = sorted(_key(r) for r in records)
+        outcome = by_work.get(keys[0])
+        unit_judgments = [j for key in keys for j in judged.get(key, ())]
+        assigned = sorted({str(r.get("route", "")) for r in records})
+        versions = sorted({f"{r.get('route', '')}|{r.get('model_version')}|{r.get('prompt_version')}" for r in records})
+        route = assigned[0]
+        comparison = versions[0] if len(versions) == 1 else "mixed:" + ",".join(versions)
+        pin = pinned.get(route) if len(versions) == 1 else None
+        builders = {model_family(r.get("builder_family")) for r in records}
+        executed = set(assigned) | set(outcome.executed_routes if outcome is not None else ())
+        reviewers = {model_family(r) for r in executed}
+        conflicted = builders | reviewers
+        for key, record in zip(keys, sorted(records, key=_key)):
+            if outcome is not None and outcome.assigned_route not in (None, record.get("route")):
+                orphans.append(f"{key[0]}#{key[1]}:assigned-{outcome.assigned_route}")
+        independent = None not in conflicted and any(
+            model_family(j.get("family")) not in (None, *conflicted) for j in unit_judgments
         )
         delivery = outcome.delivery_status if outcome is not None else "unadjudicated"
         units.append(
             {
-                "unit": f"{key[0]}#{key[1]}",
+                "unit": outcome.unit_id if outcome is not None else f"{keys[0][0]}#{keys[0][1]}",
+                "work_keys": [wk for _, wk in keys],
                 "route": route,
                 "comparison": comparison,
                 "pinned": pin is not None and pin.comparison == comparison,
                 "tier": pin.tier if pin is not None else "other",
-                "builder_family": builder,
-                "cross_family": route.split("/", 1)[0].lower() != builder,
+                "builder_families": sorted(f or "unknown" for f in builders),
+                "cross_family": None not in conflicted and not builders & reviewers,
                 "stages": {
                     "intake": True,
                     "first_review": outcome is not None and outcome.first_review_verdict != "unknown",
@@ -308,7 +336,7 @@ def _units(spec: TrialSpec, evidence: Mapping[str, Any]) -> tuple[list[dict[str,
                 "delivery_status": delivery,
                 "verified": bool(outcome and outcome.verified_delivery),
                 "escape": bool(outcome and outcome.mature_confirmed_escape),
-                "material_miss": bool(judgment and judgment.get("material_miss") is True),
+                "material_miss": any(j.get("material_miss") is True for j in unit_judgments),
                 "fell_back": bool(outcome and outcome.fell_back),
                 "retries": outcome.retries if outcome is not None else 0,
                 "attempts": outcome.distinct_attempts if outcome is not None else 0,
@@ -317,7 +345,8 @@ def _units(spec: TrialSpec, evidence: Mapping[str, Any]) -> tuple[list[dict[str,
                 "wall_seconds": outcome.wall_seconds if outcome is not None else None,
             }
         )
-    return units, orphans, excluded
+    units.sort(key=lambda u: u["unit"])
+    return units, sorted(orphans), excluded
 
 
 def _shares(tiers: Sequence[str], fallback: int, spec: TrialSpec, planned: Mapping[str, float]) -> dict[str, Any]:
@@ -339,7 +368,7 @@ def simulate_mix(
     spec: TrialSpec, established: Sequence[Route], builder_families: Sequence[str], *, units: int | None = None
 ) -> dict[str, Any]:
     tiers = {"incumbent": [spec.incumbent], "established": list(established), "new": spec.tier("new")}
-    families = sorted(builder_families) or [""]
+    families = sorted(model_family(f) or "" for f in builder_families) or [""]
     total = spec.simulation_units if units is None else units
     placed: list[str] = []
     routes: Counter[str] = Counter()
@@ -358,7 +387,7 @@ def simulate_mix(
         order = [tier, *(t for t in TIERS if t != tier)]
         chosen: Route | None = None
         for candidate_tier in order:
-            eligible = [r for r in tiers[candidate_tier] if r.family != builder]
+            eligible = [r for r in tiers[candidate_tier] if builder and r.family != builder]
             if eligible:
                 chosen = eligible[int(_hash(spec.salt, "route", key) * len(eligible))]
                 break
@@ -437,6 +466,9 @@ def build(spec_raw: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[str,
         reasons += [f"missing-evidence:{s}" for s in STAGES if stage_counts[s] < len(pinned_units)]
         if orphans:
             reasons.append("disjoint-evidence")
+        reasons += [f"mixed-version-unit:{u['unit']}" for u in units if u["comparison"].startswith("mixed:")]
+        if any(not u["cross_family"] for u in pinned_units):
+            reasons.append("same-family-review")
         if not established:
             reasons.append("no-established-challenger")
         for route in (spec.incumbent, *established):
@@ -466,7 +498,7 @@ def build(spec_raw: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[str,
             recommendation = "withhold"
             reasons = [f"effect-uncertain:{r}" for r in challengers]
 
-    builder_families = [u["builder_family"] for u in pinned_units]
+    builder_families = [f for u in pinned_units for f in u["builder_families"]]
     report = {
         "scope": {"project": spec.project, "role": spec.role, "risk": spec.risk, "work_type": spec.work_type},
         "decision_date": spec.decision_date.isoformat(),
