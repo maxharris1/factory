@@ -10,7 +10,9 @@ from lib.project_profiles import render_profile
 from lib.project_provision import (
     ProvisionApproval,
     ProvisionHaltError,
+    ProvisionMarker,
     ProvisionResult,
+    RemoteFile,
     RemoteRepo,
     StagedRegistration,
     apply_plan,
@@ -22,31 +24,87 @@ TRUSTED = TrustedSettings(reviewers=frozenset({"alice"}))
 REQUEST = ProvisionRequest(CREATE, "python", "private", frozenset({"acme"}))
 
 
+WRITES = {"create", "branch", "file", "label", "stage"}
+
+
 class FakeTracker:
-    def __init__(self):
+    def __init__(self, lose=None):
         self.remote = None
+        self.branches = set()
+        self.files = {}
+        self.labels = set()
+        self.staged = None
         self.calls = []
+        self.lose = lose
+
+    def _record(self, call):
+        self.calls.append(call)
+        if self.lose is not None and call[:len(self.lose)] == self.lose:
+            self.lose = None
+            raise TimeoutError("response lost")
 
     def get_repo(self, repo):
         self.calls.append(("get", repo, self.remote))
         return self.remote
 
-    def create_repo(self, repo, visibility):
-        self.calls.append(("create", repo, visibility))
-        self.remote = RemoteRepo(repo, "R1", visibility)
+    def create_repo(self, repo, visibility, marker):
+        self.remote = RemoteRepo(repo, "R1", visibility, marker)
+        self._record(("create", repo, visibility))
         return self.remote
 
-    def create_branch(self, repo, branch):
-        self.calls.append(("branch", repo, branch))
+    def branch_exists(self, repo, branch):
+        self.calls.append(("branch?", repo, branch))
+        return branch in self.branches
 
-    def put_file(self, repo, branch, path, content, executable):
-        self.calls.append(("file", repo, branch, path, content, executable))
+    def create_branch(self, repo, branch):
+        self.branches.add(branch)
+        self._record(("branch", repo, branch))
+
+    def list_files(self, repo, branch):
+        self.calls.append(("list", repo, branch))
+        return dict(self.files)
+
+    def get_file(self, repo, branch, path):
+        self.calls.append(("read", repo, branch, path))
+        return self.files.get(path)
+
+    def create_file(self, repo, branch, path, content, executable):
+        created = path not in self.files
+        if created:
+            self.files[path] = RemoteFile(content, executable)
+        self._record(("file", repo, branch, path, content, executable))
+        return created
+
+    def has_label(self, repo, label):
+        self.calls.append(("label?", repo, label))
+        return label in self.labels
 
     def create_label(self, repo, label):
-        self.calls.append(("label", repo, label))
+        self.labels.add(label)
+        self._record(("label", repo, label))
+
+    def get_staged_registration(self, repo):
+        self.calls.append(("staged?", repo))
+        return self.staged
 
     def stage_registration(self, registration):
-        self.calls.append(("stage", registration))
+        self.staged = registration
+        self._record(("stage", registration))
+
+    def state(self):
+        return self.remote, self.branches, self.files, self.labels, self.staged
+
+    def writes(self):
+        return [call for call in self.calls if call[0] in WRITES]
+
+
+@pytest.fixture(autouse=True)
+def no_process_or_network(monkeypatch):
+    def forbid(*args, **kwargs):
+        pytest.fail("unexpected subprocess or network access")
+
+    for target in ("subprocess.run", "subprocess.Popen", "socket.socket", "socket.create_connection"):
+        monkeypatch.setattr(target, forbid)
 
 
 @pytest.fixture
@@ -75,18 +133,12 @@ def test_approved_plan_creates_repo_branch_files_and_stages_registration(approve
     monkeypatch.chdir(tmp_path)
     config = Path("orch.yml")
     config.write_text("projects: []\n")
-
-    def forbid(*args, **kwargs):
-        pytest.fail("unexpected subprocess or network access")
-
-    monkeypatch.setattr("subprocess.run", forbid)
-    monkeypatch.setattr("socket.socket", forbid)
     result = apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
 
     files = render_profile(manifest, REQUEST.profile, REPO)
     staged = StagedRegistration(REPO, manifest.project_id, plan.digest, plan.registration)
-    assert tracker.remote == RemoteRepo(REPO, "R1", "private")
-    assert [call for call in tracker.calls if call[0] != "get"] == [
+    assert tracker.remote == RemoteRepo(REPO, "R1", "private", ProvisionMarker(manifest.project_id, plan.digest))
+    assert tracker.writes() == [
         ("create", REPO, "private"),
         ("branch", REPO, "release"),
         *(("file", REPO, "release", f.path, f.text.encode(), f.executable) for f in files),
@@ -104,9 +156,50 @@ def test_every_write_follows_identity_and_visibility_check(approved):
 
     assert tracker.calls[:2] == [("get", REPO, None), ("create", REPO, "private")]
     writes = ["branch", *("file" for _ in plan.files), "label", "stage"]
-    for read, write, action in zip(tracker.calls[2::2], tracker.calls[3::2], writes, strict=True):
-        assert read == ("get", REPO, RemoteRepo(REPO, "R1", "private"))
-        assert write[0] == action
+    assert [call[0] for call in tracker.writes()[1:]] == writes
+    lookups = {call[0] for call in tracker.calls} - WRITES - {"get"}
+    assert lookups == {"branch?", "list", "label?", "staged?"}
+    previous = 1
+    for index, call in enumerate(tracker.calls[2:], start=2):
+        if call[0] in WRITES:
+            reads = tracker.calls[previous + 1:index]
+            assert reads and reads[-1] == ("get", REPO, tracker.remote)
+            previous = index
+
+
+@pytest.mark.parametrize("lookup", ["branch_exists", "list_files", "has_label", "get_staged_registration"])
+def test_identity_change_during_lookup_halts_before_write(approved, lookup):
+    plan, manifest, approval = approved
+    last_file = plan.files[-1].path
+    lose = {
+        "branch_exists": ("create",),
+        "list_files": ("branch",),
+        "has_label": ("file", REPO, "release", last_file),
+        "get_staged_registration": ("label",),
+    }[lookup]
+
+    class SwapsMarker(FakeTracker):
+        armed = False
+
+    def swapping(self, *args):
+        result = getattr(FakeTracker, lookup)(self, *args)
+        if self.armed:
+            self.remote = replace(self.remote, marker=ProvisionMarker(project_id("other"), plan.digest))
+        return result
+
+    setattr(SwapsMarker, lookup, swapping)
+    tracker = SwapsMarker(lose=lose)
+    with pytest.raises(TimeoutError):
+        apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    state = tracker.state()
+    tracker.calls.clear()
+    tracker.armed = True
+
+    with pytest.raises(ProvisionHaltError) as error:
+        apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    assert error.value.code == "project-mismatch"
+    assert tracker.writes() == []
+    assert tracker.state()[1:] == state[1:]
 
 
 @pytest.mark.parametrize("drift", [{"visibility": "public"}, {"repo_id": "R2"}, {"repo": "acme/renamed"}])
@@ -120,14 +213,18 @@ def test_identity_or_visibility_drift_halts_before_next_write(approved, drift):
     tracker = ChangedAfterBranch()
     with pytest.raises(ProvisionHaltError):
         apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
-    assert [call[0] for call in tracker.calls] == ["get", "create", "get", "branch", "get"]
+    assert [call[0] for call in tracker.calls] == ["get", "create", "branch?", "get", "branch", "list", "get"]
+    assert tracker.writes() == [("create", REPO, "private"), ("branch", REPO, "release")]
 
 
-@pytest.mark.parametrize("change", [{"visibility": "public"}, {"repo": "acme/other"}, {"repo_id": ""}])
+@pytest.mark.parametrize("change", [
+    {"visibility": "public"}, {"repo": "acme/other"}, {"repo_id": ""}, {"marker": None},
+    {"marker": ProvisionMarker(project_id("billing"), "digest")},
+])
 def test_wrong_creation_response_halts_before_branch(approved, change):
     class WrongResponse(FakeTracker):
-        def create_repo(self, repo, visibility):
-            return replace(super().create_repo(repo, visibility), **change)
+        def create_repo(self, repo, visibility, marker):
+            return replace(super().create_repo(repo, visibility, marker), **change)
 
     plan, manifest, approval = approved
     tracker = WrongResponse()
@@ -136,15 +233,187 @@ def test_wrong_creation_response_halts_before_branch(approved, change):
     assert [call[0] for call in tracker.calls] == ["get", "create"]
 
 
-def test_retry_refuses_existing_repository(approved):
+def test_retry_after_completion_writes_nothing(approved):
     plan, manifest, approval = approved
     tracker = FakeTracker()
-    apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    first = apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    state = tracker.state()
+    tracker.calls.clear()
+    assert apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker) == first
+    assert tracker.writes() == []
+    assert tracker.state() == state
+
+
+@pytest.fixture
+def lost_steps(approved):
+    plan, _, _ = approved
+    return [("create",), ("branch",), *(("file", REPO, "release", f.path) for f in plan.files), ("label",), ("stage",)]
+
+
+def test_lost_response_then_retry_creates_each_resource_once(approved, lost_steps):
+    plan, manifest, approval = approved
+    clean = FakeTracker()
+    expected = apply_plan(plan, manifest, TRUSTED, REQUEST, approval, clean)
+    for lose in lost_steps:
+        tracker = FakeTracker(lose=lose)
+        with pytest.raises(TimeoutError):
+            apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+        assert apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker) == expected, lose
+        assert tracker.state() == clean.state(), lose
+        assert tracker.writes() == clean.writes(), lose
+
+
+@pytest.mark.parametrize("marker, code", [
+    (None, "repository-exists"),
+    (ProvisionMarker(project_id("billing"), "digest"), "project-mismatch"),
+    ("other-digest", "plan-mismatch"),
+])
+def test_existing_repo_without_matching_marker_halts(approved, marker, code):
+    plan, manifest, approval = approved
+    if marker == "other-digest":
+        marker = ProvisionMarker(manifest.project_id, "0" * 64)
+    tracker = FakeTracker()
+    tracker.remote = RemoteRepo(REPO, "R1", "private", marker)
+    with pytest.raises(ProvisionHaltError) as error:
+        apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    assert error.value.code == code
+    assert [call[0] for call in tracker.calls] == ["get"]
+
+
+def test_changed_plan_after_lost_response_halts(approved):
+    plan, manifest, approval = approved
+    tracker = FakeTracker(lose=("create",))
+    with pytest.raises(TimeoutError):
+        apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    tracker.calls.clear()
+
+    changed = replace(manifest, name="Changed")
+    with pytest.raises(ProvisionHaltError) as error:
+        apply_plan(plan, changed, TRUSTED, REQUEST, approval, tracker)
+    assert error.value.code == "stale-plan"
+    assert tracker.calls == []
+
+    fresh = preview(changed, TRUSTED, REQUEST, repo=REPO)
+    assert fresh.ready and fresh.digest != plan.digest
+    with pytest.raises(ProvisionHaltError) as error:
+        apply_plan(fresh, changed, TRUSTED, REQUEST, ProvisionApproval("alice", fresh.digest), tracker)
+    assert error.value.code == "plan-mismatch"
+    assert tracker.writes() == []
+
+
+@pytest.mark.parametrize("tamper", ["content", "executable"])
+def test_unowned_file_halts_without_overwrite(approved, tamper):
+    plan, manifest, approval = approved
+    files = render_profile(manifest, REQUEST.profile, REPO)
+    first, target, *_ = files
+    tracker = FakeTracker(lose=("branch",))
+    with pytest.raises(TimeoutError):
+        apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    tracker.files[first.path] = RemoteFile(first.text.encode(), first.executable)
+    content, executable = target.text.encode(), target.executable
+    if tamper == "content":
+        content += b"# someone else's\n"
+    else:
+        executable = not executable
+    tracker.files[target.path] = RemoteFile(content, executable)
+    tracker.calls.clear()
+
+    with pytest.raises(ProvisionHaltError) as error:
+        apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    assert error.value.code == "unowned-file"
+    assert tracker.writes() == []
+    assert tracker.files[target.path] == RemoteFile(content, executable)
+    assert tracker.labels == set() and tracker.staged is None
+
+
+@pytest.mark.parametrize("conflict", ["extra-path", "later-file"])
+def test_unowned_branch_content_halts_before_any_write(approved, conflict):
+    plan, manifest, approval = approved
+    files = render_profile(manifest, REQUEST.profile, REPO)
+    tracker = FakeTracker(lose=("branch",))
+    with pytest.raises(TimeoutError):
+        apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    if conflict == "extra-path":
+        tracker.files["owner-notes.md"] = RemoteFile(b"owner", False)
+    else:
+        tracker.files[files[-1].path] = RemoteFile(b"owner", files[-1].executable)
+    owned = dict(tracker.files)
+    tracker.calls.clear()
+
+    with pytest.raises(ProvisionHaltError) as error:
+        apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    assert error.value.code == "unowned-file"
+    assert tracker.writes() == []
+    assert tracker.files == owned
+    assert tracker.labels == set() and tracker.staged is None
+
+
+@pytest.mark.parametrize("arrives", [b"owner data", "ours"])
+def test_file_added_concurrently_is_never_overwritten(approved, arrives):
+    plan, manifest, approval = approved
+    files = render_profile(manifest, REQUEST.profile, REPO)
+    target = files[0]
+    planted = RemoteFile(target.text.encode(), target.executable) if arrives == "ours" else RemoteFile(arrives, False)
+
+    class Racing(FakeTracker):
+        def list_files(self, repo, branch):
+            seen = super().list_files(repo, branch)
+            self.files[target.path] = planted
+            return seen
+
+    tracker = Racing(lose=("branch",))
+    with pytest.raises(TimeoutError):
+        apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    tracker.files.clear()
+    tracker.calls.clear()
+
+    if arrives == "ours":
+        result = apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+        assert result.seeded == tuple(f.path for f in files)
+    else:
+        with pytest.raises(ProvisionHaltError) as error:
+            apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+        assert error.value.code == "unowned-file"
+        assert [call[0] for call in tracker.writes()] == ["file"]
+        assert tracker.labels == set() and tracker.staged is None
+    assert tracker.files[target.path] == planted
+
+
+def test_unequal_staged_registration_halts(approved):
+    plan, manifest, approval = approved
+    tracker = FakeTracker(lose=("label",))
+    with pytest.raises(TimeoutError):
+        apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
+    other = StagedRegistration(REPO, manifest.project_id, plan.digest, ())
+    tracker.staged = other
     tracker.calls.clear()
     with pytest.raises(ProvisionHaltError) as error:
         apply_plan(plan, manifest, TRUSTED, REQUEST, approval, tracker)
-    assert error.value.code == "repository-exists"
-    assert tracker.calls == [("get", REPO, tracker.remote)]
+    assert error.value.code == "registration-mismatch"
+    assert tracker.writes() == []
+    assert tracker.staged == other
+
+
+@pytest.mark.parametrize("withdraw", ["approval", "reviewer", "owners"])
+def test_missing_authorization_on_retry_halts_before_any_tracker_call(approved, withdraw):
+    plan, manifest, approval = approved
+    trusted, request = TRUSTED, REQUEST
+    tracker = FakeTracker(lose=("branch",))
+    with pytest.raises(TimeoutError):
+        apply_plan(plan, manifest, trusted, request, approval, tracker)
+    tracker.calls.clear()
+    if withdraw == "approval":
+        approval = None
+    elif withdraw == "reviewer":
+        trusted = replace(TRUSTED, reviewers=frozenset({"bob"}))
+    else:
+        request = replace(REQUEST, create_owners=frozenset())
+        plan = preview(manifest, trusted, request, repo=REPO)
+        approval = ProvisionApproval("alice", plan.digest)
+    with pytest.raises(ProvisionHaltError) as error:
+        apply_plan(plan, manifest, trusted, request, approval, tracker)
+    assert error.value.code == ("blocked" if withdraw == "owners" else "unapproved")
+    assert tracker.calls == []
 
 
 @pytest.mark.parametrize("logins", [frozenset({"Alice"}), None])
@@ -160,12 +429,12 @@ def test_approver_login_is_case_insensitive(approved, logins):
     assert result.registration.repo == REPO
 
 
-@pytest.mark.parametrize("change", [{"digest": "different"}, {"approver": "bob"}, {"approver": ["alice"]}])
+@pytest.mark.parametrize("change", [{"digest": "different"}, {"approver": "bob"}, {"approver": ["alice"]}, None])
 def test_unapproved_plan_writes_nothing(approved, change):
     plan, manifest, approval = approved
     tracker = FakeTracker()
     with pytest.raises(ProvisionHaltError) as error:
-        apply_plan(plan, manifest, TRUSTED, REQUEST, replace(approval, **change), tracker)
+        apply_plan(plan, manifest, TRUSTED, REQUEST, change and replace(approval, **change), tracker)
     assert error.value.code == "unapproved"
     assert tracker.calls == []
 
@@ -213,7 +482,7 @@ def test_creation_respects_manifest_repository_id(approved, expected_id):
 
     if expected_id == "R1":
         result = apply_plan(plan, manifest, TRUSTED, request, approval, tracker)
-        assert tracker.remote == RemoteRepo(REPO, expected_id, "public")
+        assert tracker.remote.repo_id == expected_id and tracker.remote.visibility == "public"
         assert result.labels == ()
         assert all(call[0] != "label" for call in tracker.calls)
     else:

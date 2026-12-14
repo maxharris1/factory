@@ -4,8 +4,11 @@ import html
 import re
 from pathlib import Path
 
-from tests.dashboard_test_support import needs_node
+from tests.dashboard_test_support import needs_chrome, needs_node
+from tests.test_dashboard_qa_lane import RUN
+from tests.test_dashboard_qa_lane_phone import _lane_page, _ready
 from tests.test_dashboard_qa_run import GRADED, QA_SESSION, RUN_ID, _qa_cell
+from tests.test_qa_cloud_checkpoints import png
 
 LANE = f"/qa/runs/{RUN_ID}/lane-1/"
 BASE_LANE = f"/qa/runs/{RUN_ID}/lane-2/"
@@ -143,6 +146,84 @@ def test_without_a_head_screenshot_the_base_lanes_is_not_featured(tmp_path: Path
     assert "<img" not in proof and "qp-shot" not in proof
     assert _row(proof, "Screenshot · lane 2 · base-check").startswith(f'<a class="qp-file" href="{BASE_LANE}')
 
+
+def _comparison_detail() -> dict:
+    before = _file("qa-2/after-screenshot.png", lane_no=2)
+    after = _file("qa-2/after-screenshot.png")
+    comparison = {
+        "id": "qa-2", "tested_head_parts": ["a" * 20, "b" * 20], "base_head_short": "c" * 12,
+        "claim": "Next is disabled.", "observations": {"head": "Next was enabled.", "base": "Next was disabled."},
+        "before": {**before, "available": True, "source": "base-lane"}, "after": {**after, "available": True},
+        "visual": {"target": "Pager/end", "comparison": "compared", "fidelity": "directional",
+                   "drift": "advisory", "advisory": True},
+    }
+    missing = {
+        "id": "qa-3", "tested_head_short": "d" * 12, "visual": None,
+        "before": {"available": False, "unavailable_reason": "new scenario has no base comparison"},
+        "after": {"available": False, "unavailable_reason": "artifact expired"},
+    }
+    return {**PROOF, "scenarios": [{**FAILED, "files": [after, before]}, GRADED["scenarios"][2]],
+            "evidence": {"scenarios": [missing, comparison], "exploratory": {"advisory": True}}}
+
+
+@needs_node
+def test_comparison_follows_the_selected_scenario_and_its_tested_revision(tmp_path: Path) -> None:
+    detail = _comparison_detail()
+    api = {"/api/session": QA_SESSION, f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": detail}}
+    first, picked = (html.unescape(s["proof"]) for s in _qa_cell(tmp_path, api, clicks=[{"attr": {
+        "aria-selected": "false"}}]))
+    assert "Mandatory scenario" in first and "Tested revision" in first and "a" * 20 + "b" * 20 in first
+    assert "Next is disabled." in first and "Next was enabled." in first
+    assert "Next was disabled." in first and "c" * 12 in first
+    assert "Advisory visual comparison" in first and "Pager/end" in first
+    assert re.findall(r'<img src="([^"]+)"', first) == [
+        f"{BASE_LANE}qa-2/after-screenshot.png", f"{LANE}qa-2/after-screenshot.png"]
+    assert "Mandatory scenario" in picked and "d" * 12 in picked
+    assert "Comparison unavailable" in picked and "new scenario has no base comparison" in picked
+    assert "artifact expired" in picked and "qp-frame" not in picked
+    assert all(text not in picked for text in ("qa-2/", "Pager/end", "Advisory", "Next was", "a" * 20))
+
+
+@needs_chrome
+def test_at_390_only_the_selected_scenario_has_comparison_images_and_advice(tmp_path: Path) -> None:
+    detail = _comparison_detail()
+    failed, missing = detail["scenarios"]
+    detail["scenarios"] = [{**missing, "result": "failed"}, failed]
+    with _lane_page(tmp_path, 390, 844, detail, [], hash=RUN) as chrome:
+        _ready(chrome, "!!document.querySelector('tr.qa-sel')")
+        for lane in (LANE, BASE_LANE):
+            folder = tmp_path / "site" / lane.lstrip("/") / "qa-2"
+            folder.mkdir(parents=True)
+            (folder / "after-screenshot.png").write_bytes(png(800, 450))
+        pick_other = "document.querySelector('tr[aria-selected=false]').click()"
+        chrome.run(pick_other)
+        _ready(chrome, "document.querySelectorAll('#qa-proof img').length === 2 && "
+               "[...document.querySelectorAll('#qa-proof img')].every(img => img.naturalWidth === 800)")
+        panel = "document.querySelector('tr.qa-sel + tr.qa-open #qa-proof')"
+        assert "Advisory visual comparison" in chrome.run(panel + ".textContent")
+        assert chrome.run("document.scrollingElement.scrollWidth") <= 390
+        chrome.run(pick_other)
+        picked = chrome.run(panel + ".textContent")
+        assert "qa-3" in picked and "Comparison unavailable" in picked and "Advisory" not in picked
+        assert chrome.run("document.querySelectorAll('#qa-proof img, #qa-proof a.qp-frame').length") == 0
+        assert chrome.run("document.scrollingElement.scrollWidth") <= 390
+
+
+@needs_node
+def test_unavailable_comparisons_do_not_link_refused_or_mismatched_screenshots(tmp_path: Path) -> None:
+    shot = _file("qa-2/after-screenshot.png", hash_ok=False)
+    evidence = {
+        "id": "qa-2", "tested_head_short": "a" * 12, "current_proof": False,
+        "proof_reason": "lane commit does not match run head",
+        "before": {"available": True, "url": "https://example.org/target.png"},
+        "after": {**shot, "available": False, "unavailable_reason": "artifact failed integrity check (sha256)"},
+        "visual": {"comparison": "unavailable", "advisory": False, "unavailable_reason": "Missing target"},
+    }
+    (proof,) = _proofs(tmp_path, {**_head_and_base(shot), "evidence": {"scenarios": [evidence]}})
+    assert "lane commit does not match run head" in proof
+    assert "Mandatory visual comparison" in proof and "Missing target" in proof
+    assert "artifact failed integrity check (sha256)" in proof
+    assert "target.png" not in proof and shot["url"] not in proof and "<img" not in proof
 
 
 def _output(sid: str) -> dict:
