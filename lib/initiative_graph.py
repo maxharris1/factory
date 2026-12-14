@@ -374,13 +374,48 @@ class InitiativeGraph:
                     return True
         return False
 
-    def _conflict_components(self, eligible: tuple[str, ...], index: Mapping[str, Ticket]) -> list[tuple[str, ...]]:
+    def _conflict_components(
+        self,
+        eligible: tuple[str, ...],
+        index: Mapping[str, Ticket],
+        in_flight: Iterable[str] = (),
+    ) -> list[tuple[str, ...]]:
         adjacency: dict[str, list[str]] = {tid: [] for tid in eligible}
         for pos, first in enumerate(eligible):
             for second in eligible[pos + 1:]:
                 if self._may_interact(index[first], index[second]):
                     adjacency[first].append(second)
                     adjacency[second].append(first)
+
+        held_paths_by_repo: dict[str, set[str]] = {}
+        for tid in in_flight:
+            holder = index[tid]
+            policy = self.policies.get(holder.repo, PathPolicy())
+            if policy.max_holders <= 1:
+                continue
+            for path in holder.touches:
+                if not path_matches(policy.shared, path):
+                    held_paths_by_repo.setdefault(holder.repo, set()).add(path)
+
+        for repo, held_paths in held_paths_by_repo.items():
+            policy = self.policies.get(repo, PathPolicy())
+            repo_eligible = [
+                (tid, tuple(path for path in index[tid].touches if not path_matches(policy.shared, path)))
+                for tid in eligible
+                if index[tid].repo == repo
+            ]
+            for held_path in held_paths:
+                contenders = [
+                    tid
+                    for tid, touches in repo_eligible
+                    if any(paths_collide(touch, held_path) for touch in touches)
+                ]
+                if len(contenders) > 1:
+                    anchor = contenders[0]
+                    for other in contenders[1:]:
+                        adjacency[anchor].append(other)
+                        adjacency[other].append(anchor)
+
         seen: set[str] = set()
         components: list[tuple[str, ...]] = []
         for tid in eligible:
@@ -490,7 +525,7 @@ class InitiativeGraph:
 
         eligible = tuple(eligible_list)
         alternatives: list[tuple[str, ...]] = [()]
-        for component in self._conflict_components(eligible, index):
+        for component in self._conflict_components(eligible, index, in_flight_set):
             comp_sets = self._widest_component_sets(component, holds, refs, lines)
             combined: list[tuple[str, ...]] = []
             for prefix in alternatives:
