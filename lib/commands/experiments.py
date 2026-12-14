@@ -1088,6 +1088,7 @@ def _evaluate_stop_conditions(
 def _missing_evidence(
     pairs_provided: bool,
     score_result: Mapping[str, Any],
+    joint: Mapping[str, Any],
     attribution: Mapping[str, Any],
     recovery: Mapping[str, Any],
 ) -> list[str]:
@@ -1098,6 +1099,7 @@ def _missing_evidence(
         missing.append("matched_outcomes:no-eligible-pairs")
     elif score_result["primary_outcome"]["sample_size"]["pairs"] == 0:
         missing.append("matched_outcomes:primary")
+    missing.extend(f"matched_outcomes:joint-safety:{metric}" for metric, count in joint["missing"].items() if count)
     if not attribution["provided"]:
         missing.append("attribution")
     else:
@@ -1532,7 +1534,10 @@ def build_report(
     stop_conditions = _evaluate_stop_conditions(
         spec, valid_pairs, attribution_section, recovery_section, attribution_bounds
     )
-    missing = _missing_evidence(pairs_provided, score_result, attribution_section, recovery_section)
+    joint = experiment_score.joint_coverage(
+        valid_pairs, spec, skip=_ATTRIBUTION_METRIC_ALIASES.keys() | _RECOVERY_METRIC_ALIASES.keys()
+    )
+    missing = _missing_evidence(pairs_provided, score_result, joint, attribution_section, recovery_section)
     verdict, reasons = _decide_verdict(spec, score_result, guardrails, stop_conditions, missing, shadow_section)
 
     uncertainty = _build_uncertainty(
@@ -1565,6 +1570,8 @@ def build_report(
             "scored_pairs": measured_primary_pairs,
             "measured_primary_pairs": measured_primary_pairs,
             "observed_guardrails": observed_guardrails,
+            "joint_pairs": joint["joint"],
+            "joint_missing": joint["missing"],
             "immature_pairs": score_result["sample_sizes"]["immature"],
             "excluded_pairs": score_result["sample_sizes"]["excluded"],
             "primary_metric": spec.primary_outcome.metric,

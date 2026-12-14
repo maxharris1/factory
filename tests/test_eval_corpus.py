@@ -480,6 +480,137 @@ def test_cohort_freezes_the_redacted_split_and_revert_fixture(cohort_snapshot, t
     assert "example.org" not in text and "ghp_" not in text
 
 
+@pytest.fixture
+def mixed_snapshot(tmp_path):
+    path = tmp_path / "mixed.db"
+    make_db(path)
+    sibling = "other/project"
+    with closing(sqlite3.connect(path)) as db, db:
+        feeder.ensure_tables(db)
+        for ticket in ("20", "21", "22"):
+            _ship(db, ticket, SHIP)
+        _ship(db, "20", SHIP, repo=sibling)
+        _item(db, "20", "Private author text", SHIP - DAY, ticket="20")
+        for i, role, at, repo in (
+            (4, "fix", SHIP, REPO),
+            (3, "review", SHIP - 10, REPO),
+            (2, "build", SHIP - 10, REPO),
+            (1, "plan", SHIP - 30, REPO),
+            (5, "review", SHIP + 1, REPO),
+            (6, "build", SHIP - 40, sibling),
+        ):
+            job = f"{i:032x}"
+            add_job(db, job, repo=repo, ticket_id="20", action=role, created_at=at - 2, state="done")
+            db.execute(
+                "INSERT INTO job_exposure (job_id, harness, model, cli_version, brief_sha256, skill_paths, host, "
+                "factory_revision, recorded_at, skills_lock_sha, brief_template_hash) "
+                "VALUES (?, 'codex', ?, '1', 'private-brief', '/home/operator', 'private-host', ?, ?, ?, ?)",
+                (job, f"model-{i}", str(i) * 40, at, f"a{i}" * 32, f"b{i}" * 32),
+            )
+        add_job(
+            db, "7" * 32, repo=REPO, ticket_id="21", action="build", created_at=SHIP - 2, state="failed",
+            detail='{"routing":{"builder":"claude","builder_model":"inferred"}}',
+        )
+        add_job(db, "8" * 32, repo=REPO, ticket_id="21", action="build", created_at=SHIP - 1, state="done")
+        db.execute("UPDATE jobs SET attempt = 2 WHERE id = ?", ("8" * 32,))
+        add_job(db, "9" * 32, repo=REPO, ticket_id="21", action="review", created_at=SHIP + 1)
+    return path
+
+
+def test_cohort_attempts_preserve_each_recorded_version_and_retry(mixed_snapshot, tmp_path):
+    rows = _records(mixed_snapshot, tmp_path / "attempts.json", "--attempts-for", REPO)
+    assert rows["20"]["attempts"] == [
+        {
+            "role": role, "job_id": f"{i:032x}", "attempt": 1,
+            "harness": "codex", "model": f"model-{i}", "factory_revision": str(i) * 40,
+            "skills_lock_sha": f"a{i}" * 32, "brief_template_hash": f"b{i}" * 32,
+        }
+        for i, role in enumerate(("plan", "build", "review", "fix"), 1)
+    ]
+    assert rows["21"]["attempts"] == [
+        {
+            "role": "build", "job_id": job, "attempt": number,
+            "harness": "unknown", "model": "unknown", "factory_revision": "unknown",
+            "skills_lock_sha": "unknown", "brief_template_hash": "unknown",
+        }
+        for number, job in enumerate(("7" * 32, "8" * 32), 1)
+    ]
+    assert rows["22"]["attempts"] == []
+
+
+def test_cohort_attempts_count_unknowns_and_repeat_for_one_repo(mixed_snapshot, tmp_path):
+    first, second = tmp_path / "a.json", tmp_path / "b.json"
+    args = ("--attempts-for", REPO.upper(), "--since", "2026-01-01T00:00:00Z", "--cutoff", CUTOFF)
+    assert _cohort(mixed_snapshot, first, *args) == _cohort(mixed_snapshot, second, *args) == 0
+    assert first.read_bytes() == second.read_bytes()
+    frozen = json.loads(first.read_text())
+    assert [row["id"] for row in frozen["records"]] == [f"{REPO}#{n}" for n in (20, 21, 22)]
+    assert [row["role"] for row in frozen["records"][0]["attempts"]] == ["plan", "build", "review", "fix"]
+    assert frozen["exposure_coverage"] == {
+        "total_tickets": 3, "unknown_tickets": 2, "total_attempts": 6, "unknown_attempts": 2,
+    }
+
+
+def test_cohort_attempts_allowlist_fields_without_writing_snapshot(mixed_snapshot, tmp_path):
+    with closing(sqlite3.connect(mixed_snapshot)) as db, db:
+        db.execute("UPDATE jobs SET recipient = 'operator-42', detail = 'Private brief text'")
+        db.execute("UPDATE feeder_items SET risk = 'Private risk text'")
+        db.execute("UPDATE job_exposure SET harness = 'operator-42', model = '/home/operator/model', "
+                   "brief_template_hash = 'Private template text' WHERE model = 'model-1'")
+        db.execute("UPDATE job_exposure SET model = 'dev@example.org' WHERE model = 'model-2'")
+        db.execute("UPDATE jobs SET id = 'operator-42' WHERE id = ?", ("7" * 32,))
+    before = mixed_snapshot.read_bytes()
+    files = set(tmp_path.iterdir())
+    out = tmp_path / "attempts.json"
+    rows = _records(mixed_snapshot, out, "--attempts-for", REPO)
+    assert mixed_snapshot.read_bytes() == before
+    assert set(tmp_path.iterdir()) == files | {out}
+    assert rows["20"]["risk"] == "unknown"
+    plan = rows["20"]["attempts"][0]
+    assert plan["harness"] == plan["model"] == plan["brief_template_hash"] == "unknown"
+    text = out.read_text()
+    assert json.loads(text)["exposure_coverage"]["unknown_attempts"] == 4
+    for forbidden in ("operator", "/home", "private", "example.org", "recipient", "skill_paths", "brief_sha256", "detail"):
+        assert forbidden not in text.lower()
+
+
+def test_cohort_attempts_require_a_single_repo_and_a_standalone_snapshot(mixed_snapshot, tmp_path, capsys):
+    out = tmp_path / "attempts.json"
+    assert _cohort(mixed_snapshot, out, "--attempts-for", "/home/operator/repo") == 1
+    assert "OWNER/REPO" in capsys.readouterr().err
+    with closing(sqlite3.connect(mixed_snapshot)) as db:
+        _ship(db, "23", SHIP)
+        db.commit()
+        assert _cohort(mixed_snapshot, out, "--attempts-for", REPO) == 1
+        assert "WAL" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_cohort_attempts_keep_only_dated_legacy_measurements(tmp_path):
+    db, out = tmp_path / "legacy.db", tmp_path / "cohort.json"
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.executescript("""
+            CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo, ticket_id, to_state, at);
+            INSERT INTO ticket_transitions VALUES (1, 'a/b', '1', 'merged', 10);
+            CREATE TABLE jobs (id, repo, ticket_id, action, created_at, recipient);
+            INSERT INTO jobs VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'a/b', '1', 'plan', 1, 'claude');
+            CREATE TABLE job_exposure (job_id, recorded_at, model, factory_revision);
+            INSERT INTO job_exposure SELECT id, 2, 'claude-opus-5-5[1m]', 'abcdef0' FROM jobs;
+        """)
+    before = db.read_bytes()
+    [attempt] = _records(db, out, "--attempts-for", "a/b")["1"]["attempts"]
+    assert db.read_bytes() == before
+    assert attempt == {
+        "role": "plan", "job_id": "a" * 32, "attempt": "unknown",
+        "harness": "unknown", "model": "claude-opus-5-5[1m]", "factory_revision": "abcdef0",
+        "skills_lock_sha": "unknown", "brief_template_hash": "unknown",
+    }
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("ALTER TABLE job_exposure DROP COLUMN recorded_at")
+    [undated] = _records(db, out, "--attempts-for", "a/b")["1"]["attempts"]
+    assert undated == {**attempt, "model": "unknown", "factory_revision": "unknown"}
+
+
 def test_outcome_work_takes_no_delivery_from_an_administrative_closure(cohort_snapshot, tmp_path):
     out = tmp_path / "cohort.json"
     assert _cohort(cohort_snapshot, out, "--cutoff", CUTOFF) == 0

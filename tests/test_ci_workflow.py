@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,6 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 FORK_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
 PR_FORK_GUARD = "github.event.pull_request.head.repo.full_name == github.repository"
-MACOS_LABELS = ["self-hosted", "macOS", "factory-mac"]
 SECRET_REF = re.compile(r"\bsecrets\s*(?:\.(?!GITHUB_TOKEN\b)|\[)")
 TOKEN_SHAPE = re.compile(r"\bA[A-Z0-9]{28}\b|--token\s+\S")
 WORKFLOWS = sorted((ROOT / ".github/workflows").glob("*.yml"))
@@ -94,6 +94,42 @@ def test_main_workflow_coalesces_pushes_and_runs_full_sharded_suite() -> None:
     assert any("scripts/shard_files.py --emit-timings" in step.get("run", "") for step in test["steps"])
 
 
+def test_main_workflow_fetches_main_ref_only_off_main() -> None:
+    steps = _workflow("main.yml")["jobs"]["test"]["steps"]
+    checkout = next(i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/checkout@"))
+    fetch = next(
+        i for i, step in enumerate(steps) if "refs/heads/main:refs/remotes/origin/main" in step.get("run", "")
+    )
+    pytest_step = next(i for i, step in enumerate(steps) if "pytest -n 4" in step.get("run", ""))
+    assert checkout < fetch < pytest_step
+    assert steps[fetch]["if"] == "github.event_name == 'workflow_dispatch'"
+    assert "fetch-depth" not in steps[checkout].get("with", {})
+
+
+@pytest.mark.parametrize(
+    ("ref", "fetches"),
+    [
+        ("refs/heads/main", False),
+        ("refs/heads/MAIN", True),
+        ("refs/heads/Main", True),
+        ("refs/heads/factory/issue-5195", True),
+        ("refs/tags/v1", True),
+    ],
+)
+def test_main_workflow_fetch_guard_compares_ref_case_sensitively(tmp_path: Path, ref: str, fetches: bool) -> None:
+    steps = _workflow("main.yml")["jobs"]["test"]["steps"]
+    script = next(step["run"] for step in steps if "refs/heads/main:refs/remotes/origin/main" in step.get("run", ""))
+    log = tmp_path / "git.log"
+    stub = tmp_path / "bin" / "git"
+    stub.parent.mkdir()
+    stub.write_text(f'#!/bin/sh\necho "$*" >> {log}\n', encoding="utf-8")
+    stub.chmod(0o755)
+    env = {"PATH": f"{stub.parent}:/usr/bin:/bin", "GITHUB_REF": ref}
+    subprocess.run(["bash", "-e", "-c", script], env=env, check=True)
+    calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    assert calls == (["fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main"] if fetches else [])
+
+
 def test_browser_workflow_is_path_gated_and_lists_every_chrome_test_file() -> None:
     workflow = _workflow("browser.yml")
     triggers = workflow[True]
@@ -151,7 +187,7 @@ def test_macos_runs_only_on_nightly_schedule_and_manual_dispatch() -> None:
     assert set(triggers) == {"schedule", "workflow_dispatch"}
     assert "macos-pickup" not in workflow["jobs"]
     macos = workflow["jobs"]["macos"]
-    assert macos["runs-on"] == MACOS_LABELS
+    assert macos["runs-on"] == "macos-latest"
     runs = [step.get("run") for step in macos["steps"]]
     assert (
         "pytest tests/test_process_discovery.py tests/test_remote_tree.py "
@@ -173,6 +209,13 @@ def test_checks_runs_every_file_containing_serial_markers_explicitly() -> None:
     assert serial_files, "expected at least one serial test file"
     for rel in serial_files:
         assert rel in serial_cmd, f"{rel} has serial tests missing from main.yml checks: {serial_cmd}"
+
+
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda path: path.name)
+def test_no_job_targets_a_self_hosted_runner(path: Path) -> None:
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for name, job in workflow.get("jobs", {}).items():
+        assert {"self-hosted", "factory-mac", "macOS"}.isdisjoint(_labels(job)), (path.name, name)
 
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda path: path.name)

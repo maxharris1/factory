@@ -30,7 +30,7 @@ from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
 from typing import IO, Literal, Protocol, get_args
 
-from lib import attention, device_pool, job_detail, lane_limit, live_settings, telemetry
+from lib import attention, device_pool, job_detail, lane_limit, live_settings, qa_exploration, telemetry
 from lib.browser_stream import FrameStore
 from lib.brief.qa import (
     AFTER_SCREENSHOT, PASS_OUTPUT, SCENARIO_MARKER_CAP, LaneFacts, Scenario, pack_ids, render_qa_brief,
@@ -796,6 +796,7 @@ class Detail:
     base_commit: str | None = None
     design_refs: tuple[str, ...] = ()
     knowledge: KnowledgeContext | None = None
+    exploration: object = None
 
     @classmethod
     def of(cls, raw: Mapping) -> Detail:
@@ -814,6 +815,7 @@ class Detail:
             base_commit=base_commit if isinstance(base_commit, str) and base_commit else None,
             design_refs=tuple(ref for ref in raw.get("design_refs") or () if isinstance(ref, str) and ref),
             knowledge=read_knowledge(raw.get("knowledge")),
+            exploration=raw.get("exploration"),
         )
 
 
@@ -1615,7 +1617,7 @@ class QaWorker:
 
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
         manifest = self.environment_manifest(plan, row, runner) if self.environment_manifest is not None else None
-        view = None
+        view = scoped = None
         if manifest is not None:
             scoped = scope_for_lane(
                 manifest, lane=row.lane_id, run_id=row.run_id, runner=runner, origin="dispatched",
@@ -1646,9 +1648,17 @@ class QaWorker:
             knowledge=plan.detail.knowledge,
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
+        brief = render_qa_brief(facts, runner)
+        offer = qa_exploration.offer(
+            qa_exploration.config(plan.detail.exploration), scenarios, scoped, plan.qa, kind=row.kind
+        )
+        if isinstance(offer, qa_exploration.Offer):
+            brief = qa_exploration.with_exploration(
+                brief, qa_exploration.brief_section(offer, plan.qa.timeout_minutes)
+            )
         return Lane(
             lane_id=row.lane_id,
-            brief=render_qa_brief(facts, runner),
+            brief=brief,
             repo=facts.repo,
             base_ref=plan.factory.base_branch,
             environment_name=config.environment,
