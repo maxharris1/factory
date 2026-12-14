@@ -307,6 +307,37 @@ def test_markdown_link_to_a_local_port_keeps_its_delimiters(
     assert "Open [preview](http://localhost:8787) to check" in out
 
 
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+@pytest.mark.parametrize(
+    "pass_test",
+    [
+        "Open `http://localhost:8787` and verify that typing in the filter narrows the board.",
+        "Open http://[::1]:8787/board and verify that typing in the filter narrows the board.",
+        "Open http://LocalHost:8787/board and verify that typing in the filter narrows the board.",
+    ],
+)
+def test_unsigned_url_in_a_lane_pass_test_matches_the_renderer(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, extra: tuple[str, ...], pass_test: str
+) -> None:
+    checkout, orch, _sha = _seed(tmp_path)
+    title, body = _feature_draft()
+    body = body.replace("Typing in the filter narrows the board to matching tickets.", pass_test)
+    assert pass_test in body
+
+    code, out = _run(
+        capsys, tmp_path, body, "--title", title, "--orch", str(orch), "--checkout", str(checkout), *extra
+    )
+
+    assert code == 0, out
+    if extra:
+        handoffs = json.loads(out)["handoffs"]
+        assert pass_test in handoffs["brief"]
+        assert [lane["pass_test"] for lane in handoffs["lane_pass_tests"]] == [pass_test]
+    else:
+        assert f"  - qa-1 (ac-2) [regression]: {pass_test}" in out
+        assert "[redacted" not in out
+
+
 def test_trusted_qa_base_survives_the_scrub(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     checkout, orch, sha = _seed(tmp_path)
     title, body = _feature_draft()

@@ -509,7 +509,7 @@ def _format_ticket_preview(preview: TicketPreview) -> str:
 
 _DRAFT_KEY = "draft"
 _PLACEHOLDER_SHA = "0" * 40
-_WEB_URL = re.compile(r"(?i)\bhttps?://[^\s'\"<>]+")
+_WEB_URL = re.compile(r"(?i)\bhttps?://[^\s'\"<>`]+")
 _URL_TAIL = ".,;:!?)]}"
 _OPENER = {")": "(", "]": "[", "}": "{"}
 
@@ -551,12 +551,12 @@ def _scrub(text: str, keep: tuple[str, ...] = ()) -> str:
 def _bare_url(url: str) -> str:
     try:
         parts = urlsplit(url)
-        port = f":{parts.port}" if parts.port else ""
     except ValueError:
         return redact(url)
+    host = parts.netloc.rpartition("@")[2]
     query = "?[redacted]" if parts.query else ""
     fragment = f"#{redact(parts.fragment)}" if parts.fragment else ""
-    return f"{parts.scheme}://{parts.hostname or ''}{port}{redact(parts.path)}{query}{fragment}"
+    return f"{parts.scheme}://{host}{redact(parts.path)}{query}{fragment}"
 
 
 def _handoff_preview(
