@@ -84,6 +84,27 @@ def _symlinked_marker(tmp_path: Path, root: Path) -> tuple[Path, str]:
     return root, "fixture.db"
 
 
+def _escaping_sub(tmp_path: Path, root: Path) -> None:
+    (tmp_path / "other" / "sub").mkdir(parents=True)
+    (tmp_path / "other" / "fixture.db").write_bytes(b"")
+    (root / "sub").symlink_to(tmp_path / "other" / "sub")
+
+
+def _dotdot_through_symlink(tmp_path: Path, root: Path) -> tuple[Path, str]:
+    _escaping_sub(tmp_path, root)
+    return root, "sub/../fixture.db"
+
+
+def _absolute_dotdot_through_symlink(tmp_path: Path, root: Path) -> tuple[Path, str]:
+    _escaping_sub(tmp_path, root)
+    return root.absolute(), str(root.absolute() / "sub" / ".." / "fixture.db")
+
+
+def _root_dotdot_through_symlink(tmp_path: Path, root: Path) -> tuple[Path, str]:
+    _escaping_sub(tmp_path, root)
+    return root / "sub" / "..", "fixture.db"
+
+
 def _hardlinked_db(tmp_path: Path, root: Path) -> tuple[Path, str]:
     os.link(_outside_file(tmp_path), root / "fixture.db")
     return root, "fixture.db"
@@ -96,6 +117,9 @@ CLAIM_REFUSALS = {
     "db is marker": lambda tmp_path, root: (root, MARKER_NAME),
     "nul byte": lambda tmp_path, root: (root, "fix\x00ture.db"),
     "db symlink escape": _symlinked_db,
+    "dotdot through symlinked dir": _dotdot_through_symlink,
+    "absolute dotdot through symlinked dir": _absolute_dotdot_through_symlink,
+    "root dotdot through symlinked dir": _root_dotdot_through_symlink,
     "intermediate symlink escape": _symlinked_dir,
     "symlinked root": _symlinked_root,
     "nonexistent root": lambda tmp_path, root: (tmp_path / "missing", "fixture.db"),
@@ -144,6 +168,22 @@ def _swap_root_for_symlink(tmp_path: Path, handle: LaneHandle) -> LaneHandle:
     return handle
 
 
+def _forge_dotdot_db(tmp_path: Path, handle: LaneHandle) -> LaneHandle:
+    _escaping_sub(tmp_path, handle.root)
+    return dataclasses.replace(handle, db=handle.root / "sub" / ".." / handle.db.name)
+
+
+def _nest_lane_below(tmp_path: Path, handle: LaneHandle) -> LaneHandle:
+    (handle.root / "inner").mkdir()
+    (handle.root / "inner" / MARKER_NAME).write_text("{}")
+    return handle
+
+
+def _nest_lane_above(tmp_path: Path, handle: LaneHandle) -> LaneHandle:
+    (handle.root.parent / MARKER_NAME).write_text("{}")
+    return handle
+
+
 def _remove_marker(tmp_path: Path, handle: LaneHandle) -> LaneHandle:
     (handle.root / MARKER_NAME).unlink()
     return handle
@@ -155,6 +195,10 @@ USE_REFUSALS = {
     "db hardlinked": _hardlink_db,
     "symlinked wal sidecar": _symlink_wal,
     "root swapped to symlink": _swap_root_for_symlink,
+    "forged dotdot through symlinked dir": _forge_dotdot_db,
+    "lane root nested above": _nest_lane_above,
+    "forged db inside a nested lane root": lambda tmp_path, h: dataclasses.replace(
+        _nest_lane_below(tmp_path, h), db=h.root / "inner" / "fixture.db"),
     "forged db outside root": lambda tmp_path, h: dataclasses.replace(h, db=_outside_file(tmp_path)),
     "forged invalid lane": lambda tmp_path, h: dataclasses.replace(h, lane=".."),
     "forged invalid run_id": lambda tmp_path, h: dataclasses.replace(h, run_id="a/b"),
@@ -267,6 +311,38 @@ def test_two_lanes_do_not_see_each_other(tmp_path: Path, env: dict[str, str]) ->
     with open_readonly(a, env=env) as conn, pytest.raises(sqlite3.DatabaseError):
         conn.execute("INSERT INTO rows VALUES ('write')")
     assert _rows(a, env) == ["from-a"]
+
+
+def _nested_roots(tmp_path: Path) -> tuple[Path, Path]:
+    outer = tmp_path / "p"
+    (outer / "b").mkdir(parents=True)
+    return outer, outer / "b"
+
+
+@pytest.mark.parametrize("outer_first", [True, False], ids=["outer-first", "inner-first"])
+def test_two_lanes_do_not_see_each_other_across_nested_roots(
+    outer_first: bool, tmp_path: Path, env: dict[str, str]
+) -> None:
+    outer, inner = _nested_roots(tmp_path)
+    claims = [
+        lambda: claim(outer, "b/fixture.db", lane="lane-a", run_id="run-a", env=env),
+        lambda: claim(inner, "fixture.db", lane="lane-b", run_id="run-b", env=env),
+    ]
+    first, second = claims if outer_first else claims[::-1]
+    handle = first()
+
+    with pytest.raises(FixtureRefused, match="no isolation: .*lane root"):
+        second()
+    _seed(handle, env, "first")
+    assert _rows(handle, env) == ["first"]
+
+
+def test_claim_refuses_root_wrapping_another_lane(tmp_path: Path, env: dict[str, str]) -> None:
+    outer, inner = _nested_roots(tmp_path)
+    claim(inner, "fixture.db", lane="lane-b", run_id="run-b", env=env)
+
+    with pytest.raises(FixtureRefused, match="no isolation: .*lane root"):
+        claim(outer, "fixture.db", lane="lane-a", run_id="run-a", env=env)
 
 
 def test_open_readonly_refuses_missing_database(tmp_path: Path, env: dict[str, str]) -> None:

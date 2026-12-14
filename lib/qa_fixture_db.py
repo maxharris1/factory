@@ -48,6 +48,7 @@ def claim(
     `db` under it. A later claim of the same root makes this handle stale."""
     env = os.environ if env is None else env
     _check_ids(lane, run_id)
+    _no_dotdot(root, db)
     root_path = Path(os.path.abspath(root))
     db_path = Path(os.path.abspath(root_path / db))
     _check_not_production((root_path, db_path), env)
@@ -59,6 +60,8 @@ def claim(
     finally:
         os.close(root_fd)
     real_root = Path(os.path.realpath(root_path))
+    _no_enclosing_lane(real_root)
+    _no_nested_lane(real_root)
     _write_marker(real_root, _marker(lane, run_id, parts))
     return LaneHandle(lane, run_id, real_root, real_root.joinpath(*parts))
 
@@ -103,6 +106,7 @@ def _no_attach(action: int, *_: object) -> int:
 def _verify(handle: LaneHandle, env: Mapping[str, str]) -> bool:
     """Whether the handle's database exists; refuses before answering."""
     _check_ids(handle.lane, handle.run_id)
+    _no_dotdot(handle.root, handle.db)
     _check_not_production((handle.root, handle.db), env)
     parts = _db_parts(handle.root, handle.db)
     root_fd = _open_root(handle.root)
@@ -111,6 +115,7 @@ def _verify(handle: LaneHandle, env: Mapping[str, str]) -> bool:
         marker = _read_marker(root_fd)
     finally:
         os.close(root_fd)
+    _no_enclosing_lane(handle.root)
     if marker != _marker(handle.lane, handle.run_id, parts):
         raise FixtureRefused(
             f"stale run handle: {handle.root} is no longer claimed for lane {handle.lane} run {handle.run_id}"
@@ -164,6 +169,39 @@ def _check_not_production(paths: tuple[Path, ...], env: Mapping[str, str]) -> No
                     raise FixtureRefused(f"production target: {path} overlaps {target}")
 
 
+def _no_dotdot(*paths: Path | str) -> None:
+    """Refuse `..` before anything collapses it: `sub/..` names the parent of
+    wherever `sub` points, which is outside the root when `sub` is a link."""
+    for path in paths:
+        if ".." in Path(path).parts:
+            raise FixtureRefused(f"no isolation: {path} holds a '..' component")
+
+
+def _no_enclosing_lane(root: Path) -> None:
+    for parent in root.parents:
+        if _entry_exists(parent / MARKER_NAME):
+            raise FixtureRefused(f"no isolation: lane root {root} is inside lane root {parent}")
+
+
+def _no_nested_lane(root: Path) -> None:
+    def refuse(_: OSError) -> None:
+        raise FixtureRefused(f"no isolation: cannot scan lane root {root} for nested lane roots")
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=refuse):
+        if dirpath != os.fspath(root) and MARKER_NAME in dirnames + filenames:
+            raise FixtureRefused(f"no isolation: lane root {root} holds another lane root {dirpath}")
+
+
+def _entry_exists(path: Path | str, dir_fd: int | None = None) -> bool:
+    try:
+        os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise FixtureRefused(f"no isolation: cannot inspect {path}") from None
+    return True
+
+
 def _db_parts(root: Path, db: Path) -> tuple[str, ...]:
     parts = Path(os.path.relpath(os.path.abspath(db), os.path.abspath(root))).parts
     if not parts or parts[0] == ".." or parts == (MARKER_NAME,):
@@ -188,6 +226,8 @@ def _db_exists(root_fd: int, parts: tuple[str, ...]) -> bool:
                 raise FixtureRefused(f"no isolation: {part} under the lane root is missing or a symlink") from None
             os.close(dir_fd)
             dir_fd = next_fd
+            if _entry_exists(MARKER_NAME, dir_fd):
+                raise FixtureRefused(f"no isolation: {part} under the lane root is another lane root")
         name = parts[-1]
         for sidecar in _SIDECARS:
             _plain_file(dir_fd, name + sidecar, "database sidecar")
