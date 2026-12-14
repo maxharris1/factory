@@ -1440,16 +1440,7 @@ class PlanCoordinator:
             self.port.record_poll_error(ticket.repo, ticket.ticket_id, "waiting-max-label")
 
     def _project_priority_labels(self, repo: str) -> tuple[str, ...]:
-        routes = getattr(self.port, "wake_routes", None)
-        if not routes:
-            return ()
-        key = repo.lower()
-        project = routes.get(key)
-        if project is None:
-            project = next(
-                (item for name, item in routes.items() if name.lower() == key),
-                None,
-            )
+        project = self.port.wake_routes.get(repo.lower())
         if project is None or project.intake is None:
             return ()
         return project.intake.priority_labels
