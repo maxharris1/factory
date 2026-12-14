@@ -896,7 +896,7 @@ def test_unrelated_project_with_zero_budget_and_tampered_index_returns_nothing(t
         registry=registry,
         now=BASE_TIME + timedelta(hours=1),
     )
-    assert after_tamper == FactPacket(facts=(), omitted=0)
+    assert after_tamper == FactPacket(facts=(), omitted=0, stale=2)
 
 
 def test_stale_hits_are_not_counted_in_omitted_and_ties_break_by_doc_id(tmp_path: Path) -> None:

@@ -59,6 +59,7 @@ from lib.qa_storage import (
     CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, LaneLinks, Storage, StorageError, lane_prefix, links_for_lane,
     pack_key, run_prefix,
 )
+from lib.role_context import KnowledgeContext, read_knowledge
 
 SliceKind = Literal["head", "regression", "base-check"]
 Result = Literal["PASS", "PARTIAL", "FAIL", "BLOCKED"]
@@ -794,6 +795,7 @@ class Detail:
     new: tuple[str, ...]
     base_commit: str | None = None
     design_refs: tuple[str, ...] = ()
+    knowledge: KnowledgeContext | None = None
 
     @classmethod
     def of(cls, raw: Mapping) -> Detail:
@@ -811,6 +813,7 @@ class Detail:
             new=tuple(raw.get("new") or ()),
             base_commit=base_commit if isinstance(base_commit, str) and base_commit else None,
             design_refs=tuple(ref for ref in raw.get("design_refs") or () if isinstance(ref, str) and ref),
+            knowledge=read_knowledge(raw.get("knowledge")),
         )
 
 
@@ -1640,6 +1643,7 @@ class QaWorker:
             links=links,
             design_refs=plan.detail.design_refs,
             environment_manifest=view,
+            knowledge=plan.detail.knowledge,
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
         return Lane(

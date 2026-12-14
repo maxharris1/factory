@@ -6,9 +6,10 @@ import hashlib
 import json
 import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
-from typing import TYPE_CHECKING, Literal
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from lib import job_detail
 from lib.attention import DEDUPE_DROPPED, DRIVER_WAKE_UNANSWERED
@@ -64,7 +65,10 @@ if TYPE_CHECKING:
     from lib.evidence.criteria import CriteriaEvidence
     from lib.evidence.receipt import EvidenceReceipt
     from lib.factory_md import FactoryConfig
+    from lib.role_context import KnowledgeContext
     from lib.ticket_memory import TicketMemory
+
+T = TypeVar("T")
 
 DriverWakeStep = Literal["wait", "rewake", "flag"]
 
@@ -1072,7 +1076,33 @@ class DetailMixin:
             )
             facts = replace(facts, review_target=target)
         packet = role_context.build_role_context(action, facts, now=int(self.queue.now()))
+        packet = self._select_knowledge(
+            ticket, criteria.text, lambda **selection: role_context.inject_knowledge(packet, **selection)
+        ) or packet
         detail["role_context"] = role_context.to_record(packet)
+
+    def qa_knowledge(self, ticket: TrackedTicket) -> KnowledgeContext | None:
+        from lib.role_context import select_knowledge
+
+        text = _ticket_criteria(ticket, full=True).text
+        return self._select_knowledge(ticket, text, lambda **selection: select_knowledge("qa", **selection))
+
+    def _select_knowledge(self, ticket: TrackedTicket, text: str, select: Callable[..., T]) -> T | None:
+        from lib.knowledge_claims import ClaimResolutionQuery
+
+        if self.knowledge is None:
+            return None
+        try:
+            sources = self.knowledge(ticket)
+            if sources is None:
+                return None
+            return select(
+                **sources.selection(), query=ClaimResolutionQuery(requester_repo=ticket.repo), text=text,
+                now=datetime.fromtimestamp(self.queue.now(), timezone.utc),
+            )
+        except Exception as exc:
+            self.record_poll_error(ticket.repo, ticket.ticket_id, f"knowledge:{type(exc).__name__}")
+            return None
 
     def _local_gate_head(
         self, ticket: TrackedTicket, connection: sqlite3.Connection | None = None
