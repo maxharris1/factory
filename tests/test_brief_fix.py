@@ -7,7 +7,7 @@ from lib.dispatcher import FailedCheck
 from lib.evidence.ci import ci_evidence
 from tests.regenerate_brief_snapshots import HEAD
 from tests.test_brief import contradictions_in
-from tests.test_brief_variants import CI_FIX, _evidence, _render, _task
+from tests.test_brief_variants import CI_FIX, FINDING, REVIEW_FIX, VERDICT_URL, _evidence, _render, _task
 
 RUN_URL = "https://github.com/owner/repo/actions/runs/9"
 VIEW = f"`{GH} run view 9 --repo owner/repo --log-failed`"
@@ -115,3 +115,88 @@ def test_a_review_reopen_asks_for_the_changes_the_review_requests():
     assert positions == sorted(positions)
     assert "approver's go" not in task
     assert contradictions_in(brief) == []
+
+
+OLD_HEAD = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _review_fix(reviewed_head: str | None = HEAD) -> str:
+    action, attempt, head, extra = REVIEW_FIX
+    findings = {"findings": [FINDING], "reviewed_head": reviewed_head, "reviewed_base": None, "verdict_url": VERDICT_URL}
+    return _task(_render(action, attempt, head, {**extra, "evidence": _evidence(findings=findings)}))
+
+
+def test_a_review_fix_asks_for_reproduction_root_cause_smallest_correction_and_proof_in_order():
+    task = _review_fix()
+
+    steps = [
+        "f-2: the poller writes the row directly.",
+        "2. For each finding: reproduce it at the current head",
+        "its root cause",
+        "Make the smallest correction that fixes them all",
+        "a test of the rule that fails on the current head",
+        "Keep what earlier rounds proved: the acceptance criteria, closed findings and passing tests.",
+        "## Proof\nThe ready names the pushed head and, for each finding, the failing reproduction",
+    ]
+    positions = [task.index(step) for step in steps]
+    assert positions == sorted(positions)
+
+
+def test_a_fix_never_invites_a_pass_it_did_not_see():
+    assert "One that does not reproduce gets no change;" in _review_fix()
+    assert "or the command and output showing it no longer reproduces" in _review_fix()
+    assert "It claims no pass you did not run." in _review_fix()
+    assert "It claims no pass you did not see." in _ci_fix(FailedCheck("pytest", cause="code"), logs={})
+
+
+def test_an_infra_failure_gets_one_rerun_and_questions_when_the_environment_is_unchanged():
+    task = _ci_fix(FailedCheck("macos", cause="infra", signal="runner lost"), logs={})
+
+    assert "2. Change nothing in the repo: the code did not cause this." in task
+    assert "saying you reran it, not that it passed" in task
+    assert (
+        "3. If it was already rerun and failed again with the same signal, the environment is unchanged: don't "
+        "rerun or patch; post `questions` naming the signal and the runs."
+    ) in task
+    assert "Reproduce the failure" not in task
+    assert "root cause" not in task
+    assert "Push, then post" not in task
+
+
+def test_a_code_failure_is_reproduced_and_fixed_at_its_root():
+    task = _ci_fix(FailedCheck("pytest", cause="code"), logs={})
+
+    assert "2. Reproduce the failure at the current head with the failing test or command from the log." in task
+    assert "3. If this PR caused it: name its root cause" in task
+    assert "make the smallest correction that fixes the class, keeping what earlier rounds proved" in task
+    assert "the environment is unchanged" not in task
+
+
+def test_a_head_moved_since_the_verdict_is_named_with_both_heads():
+    moved = _review_fix(OLD_HEAD)
+
+    assert (
+        f"The verdict reviewed {OLD_HEAD}; the head has since moved to {HEAD}. A finding fixed there needs no change."
+    ) in moved
+    assert "has since moved" not in _review_fix(HEAD)
+    assert "has since moved" not in _review_fix(HEAD[:12])
+    assert "has since moved" not in _review_fix(None)
+
+
+def test_every_fix_says_what_to_do_when_the_branch_moved_during_the_job():
+    said = "If the branch moved past it, reproduce each failure at the new tip first."
+    assert said in _review_fix()
+    assert said in _ci_fix(FailedCheck("pytest", cause="code"), logs={})
+
+
+def test_a_metadata_only_finding_is_fixed_without_a_commit_at_the_same_head():
+    task = _review_fix()
+
+    assert f"one only about PR metadata (title, body) needs `{GH} pr edit` and no commit." in task
+    assert "4. Push, then post the ready handoff below with the head you pushed, or at the same head if you changed only PR metadata." in task
+
+
+def test_a_fix_does_not_repeat_the_build_playbook():
+    for task in (_review_fix(), _ci_fix(FailedCheck("pytest", cause="code"), logs={})):
+        assert "Read the ticket's brief" not in task
+        assert "Build ticket" not in task

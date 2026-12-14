@@ -149,7 +149,7 @@ VARIANTS = {
 
 def test_review_fix_carries_the_rule_first_instruction_and_inlines_the_findings():
     task = _task(_render(*REVIEW_FIX))
-    assert "name the rule it breaks, find every path that breaks that rule, fix them all" in task
+    assert "name the rule it breaks and its root cause, and find every path that breaks that rule." in task
     assert "test of the rule" in task
     assert "f-2: the poller writes the row directly." in task
     assert "Rule: every write goes through the queue" in task
@@ -186,7 +186,7 @@ def test_review_fix_without_evidence_points_at_the_verdict():
 
 def test_ci_fix_carries_the_infrastructure_rule():
     task = _task(_render(*CI_FIX))
-    assert "First decide whether this PR caused the failure." in task
+    assert "2. Reproduce the failure at the current head" in task
     assert (
         "If it's infrastructure, don't patch the repo; rerun the failed check and post `ready` at the same head."
         in task
@@ -234,7 +234,7 @@ def test_ci_fix_states_an_infra_failure_and_its_signals():
     )
 
     said = "The factory read this failure as infrastructure (runner not acquired, runner lost), not this PR."
-    assert task.index("Fix the red CI") < task.index(said) < task.index("First decide whether this PR caused")
+    assert task.index("Fix the red CI") < task.index(said) < task.index("2. Change nothing in the repo")
 
 
 def test_ci_fix_states_a_code_failure():
@@ -436,7 +436,7 @@ def test_a_qa_fix_links_the_qa_report_and_names_its_failed_scenarios():
     task = _task(brief)
     assert f"Fix the failed QA scenarios of the QA report at {qa_url}." in task
     assert "These scenarios failed: `qa-1`, `qa-3`. Evidence: https://example.test/run/1." in task
-    assert "2. For each failed scenario: name the rule it breaks" in task
+    assert "2. For each failed scenario: reproduce it at the current head" in task
     assert "REVISE" not in task
     assert "f-2: the poller writes the row directly." not in task
     assert "(quoted in the Method section)" not in brief
