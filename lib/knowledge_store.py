@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import secrets
 import sqlite3
 import sys
@@ -511,7 +512,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--to", type=int)
     args = parser.parse_args(argv)
     try:
-        conn = sqlite3.connect(f"file:{args.db}?mode=rw", uri=True, timeout=2.0)
+        literal = os.stat(args.db)
+        path = Path(args.db).resolve(strict=True)
+        if not os.path.samestat(literal, path.stat()):
+            raise FileNotFoundError(f"resolves to a different file: {path}")
+    except (OSError, RuntimeError) as error:
+        print(f"error: {args.db}: {error}", file=sys.stderr)
+        return 1
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=2.0)
     except sqlite3.OperationalError as error:
         print(f"error: {args.db}: {error}", file=sys.stderr)
         return 1

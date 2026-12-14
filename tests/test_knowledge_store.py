@@ -1,4 +1,5 @@
 import hashlib
+import os
 import sqlite3
 import threading
 import time
@@ -46,8 +47,8 @@ KNOWLEDGE_OBJECTS = {
 LOCK_BUDGET_SECONDS = 0.5
 
 
-def populated_fixture(tmp_path: Path, *, jobs: int = 20) -> tuple[Path, StateSchema]:
-    path = tmp_path / "orch.db"
+def populated_fixture(tmp_path: Path, *, jobs: int = 20, name: str = "orch.db") -> tuple[Path, StateSchema]:
+    path = tmp_path / name
     queue = SQLiteJobQueue(path, clock=lambda: 100.0)
     schema = StateSchema(state_path=path, connect=queue.connect)
     schema.initialize()
@@ -167,6 +168,106 @@ def test_downgrade_and_reupgrade_round_trip_and_cli(tmp_path: Path, capsys: pyte
     out = capsys.readouterr()
     assert f"knowledge schema version {knowledge_store.LATEST_VERSION}" in out.out
     assert "outside 0..1" in out.err
+
+
+@pytest.mark.parametrize("name", ["case#1.db", "case?2.db", "case%201.db", "case 1.db"])
+def test_cli_migrates_exactly_the_named_file(
+    tmp_path: Path, name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path, schema = populated_fixture(tmp_path, name=name)
+    schema.initialize()
+    assert knowledge_store.main(["downgrade", "--db", str(path), "--to", "0"]) == 0
+    with closing(sqlite3.connect(path)) as conn:
+        before = unrelated_digest(conn)
+    listing = sorted(os.listdir(tmp_path))
+
+    def assert_version(version: int) -> None:
+        with closing(sqlite3.connect(path)) as conn:
+            assert knowledge_store.schema_version(conn) == version
+            assert knowledge_objects(conn) == (KNOWLEDGE_OBJECTS if version else set())
+            assert unrelated_digest(conn) == before
+            assert check_db_invariants(conn) == []
+
+    assert knowledge_store.main(["upgrade", "--db", str(path)]) == 0
+    assert_version(knowledge_store.LATEST_VERSION)
+    capsys.readouterr()
+    assert knowledge_store.main(["status", "--db", str(path)]) == 0
+    assert f"knowledge schema version {knowledge_store.LATEST_VERSION}" in capsys.readouterr().out
+    assert knowledge_store.main(["downgrade", "--db", str(path), "--to", "0"]) == 0
+    assert_version(0)
+    assert knowledge_store.main(["upgrade", "--db", str(path)]) == 0
+    assert_version(knowledge_store.LATEST_VERSION)
+    assert sorted(os.listdir(tmp_path)) == listing
+
+
+def test_cli_resolves_a_relative_encoded_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path, _schema = populated_fixture(tmp_path, name="case#1.db")
+    listing = sorted(os.listdir(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+    assert knowledge_store.main(["upgrade", "--db", "case#1.db"]) == 0
+    with closing(sqlite3.connect(path)) as conn:
+        assert knowledge_store.schema_version(conn) == knowledge_store.LATEST_VERSION
+    assert sorted(os.listdir(tmp_path)) == listing
+
+
+@pytest.mark.parametrize(
+    ("name", "neighbor"),
+    [("absent#1.db", "absent"), ("absent?1.db", "absent"), ("absent%201.db", "absent 1.db")],
+)
+@pytest.mark.parametrize("command", ["status", "upgrade", "downgrade"])
+def test_cli_absent_path_leaves_neighbors_untouched(
+    tmp_path: Path, name: str, neighbor: str, command: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    neighbor_path, _schema = populated_fixture(tmp_path, name=neighbor)
+    neighbor_bytes = neighbor_path.read_bytes()
+    listing = sorted(os.listdir(tmp_path))
+    absent = tmp_path / name
+
+    assert knowledge_store.main([command, "--db", str(absent)]) == 1
+
+    err = capsys.readouterr().err
+    assert err.startswith(f"error: {absent}: ")
+    assert "No such file or directory" in err
+    assert not absent.exists()
+    assert neighbor_path.read_bytes() == neighbor_bytes
+    assert sorted(os.listdir(tmp_path)) == listing
+
+
+@pytest.mark.parametrize(
+    "supplied", ["missing/../case%201.db", "loop/../case%201.db", "plain.db/../case%201.db"]
+)
+@pytest.mark.parametrize("command", ["status", "upgrade", "downgrade"])
+def test_cli_unresolvable_path_does_not_reach_an_existing_db(
+    tmp_path: Path, supplied: str, command: str,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    target, _schema = populated_fixture(tmp_path, name="case%201.db")
+    knowledge_store.main(["upgrade", "--db", str(target)])
+    (tmp_path / "loop").symlink_to("loop")
+    (tmp_path / "plain.db").write_bytes(b"")
+    target_bytes = target.read_bytes()
+    listing = sorted(os.listdir(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    capsys.readouterr()
+
+    assert knowledge_store.main([command, "--db", supplied]) == 1
+
+    assert capsys.readouterr().err.startswith(f"error: {supplied}: ")
+    assert target.read_bytes() == target_bytes
+    assert sorted(os.listdir(tmp_path)) == listing
+
+
+def test_cli_waits_bounded_time_on_locked_db(tmp_path: Path) -> None:
+    path, _schema = populated_fixture(tmp_path, name="case#1.db")
+    with closing(sqlite3.connect(path, isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            knowledge_store.main(["upgrade", "--db", str(path)])
+        elapsed = time.monotonic() - started
+        holder.execute("ROLLBACK")
+    assert 1.5 <= elapsed < 10
 
 
 def test_a_failing_step_rolls_back_its_ddl_and_version(
