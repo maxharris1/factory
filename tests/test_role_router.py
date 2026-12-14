@@ -200,6 +200,31 @@ def test_second_light_plan_keeps_the_unmapped_criterion_and_estimate() -> None:
     assert "Estimate: <n>" in text and "round=2/2 unsat=<id> -->" in text
 
 
+@pytest.mark.parametrize(
+    ("requirement", "shown"),
+    [
+        ("progress/mobile", "`progress/mobile`"),
+        ("Fortschritt (mobil)", "`Fortschritt (mobil)`"),
+        ("a`b", "`` a`b ``"),
+    ],
+)
+def test_second_plan_names_any_requirement_id_the_coverage_parser_accepts(requirement: str, shown: str) -> None:
+    text = _planning_brief(
+        "low", ("lib/view.py",), plan_mode="light",
+        plan_round=2, unmapped=f"requirement {requirement}", plan_text="The first plan.",
+    )
+    assert f"does not carry requirement {shown} as the ticket maps it." in text
+
+
+@pytest.mark.parametrize("requirement", ["a\nb", "a\u202eb", " pad", "x" * 129])
+def test_second_plan_drops_a_requirement_id_it_cannot_render_safely(requirement: str) -> None:
+    text = _planning_brief(
+        "low", ("lib/view.py",), plan_mode="light",
+        plan_round=2, unmapped=f"requirement {requirement}", plan_text="The first plan.",
+    )
+    assert "does not carry requirement" not in text and requirement not in text
+
+
 @pytest.mark.parametrize(("risk", "files"), [
     ("low", ("a.py", "b.py", "c.py", "d.py")),
     ("high", ("a.py", "b.py")),

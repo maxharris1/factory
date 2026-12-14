@@ -1782,6 +1782,19 @@ def test_mapped_split_missing_requirement_is_corrected_then_files_once(
     assert len([text for text in flow.actions.pr_comments if has_marker(text, split_link_marker("600"))]) == 1
 
 
+def test_a_slash_requirement_id_reaches_the_round_2_correction(tmp_path: Path) -> None:
+    flow = _mapped_flow(tmp_path, MAPPED_PARENT.replace("req: persist,", "req: progress/mobile,"))
+
+    dropped = _two_part_plan(PIN, "- ac-2: Persists pinned notes.")
+    assert flow.plan("500", "ac=met", estimated(300, dropped)) == "queued-plan-gap"
+
+    _no_tracker_writes(flow)
+    second = flow.claim("plan")
+    assert json.loads(second.request.detail)["unmapped"] == "requirement progress/mobile"
+    task = render_brief(second, bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    assert "does not carry requirement `progress/mobile` as the ticket maps it." in task
+
+
 @pytest.mark.parametrize(
     ("second", "lost"),
     [

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from lib.brief.common import (
     QUESTIONS_LINES,
+    REQUIREMENT,
     Lead,
     answers_lines,
+    code_span,
     detail_of,
     journey_lines,
     read_ticket_line,
@@ -80,10 +82,10 @@ def _first_plan_lines(facts: dict) -> list[str]:
         return []
     lines = []
     unmapped = facts["unmapped"]
-    if unmapped and unmapped.startswith("requirement "):
-        requirement = unmapped.removeprefix("requirement ")
+    if unmapped and unmapped.startswith(REQUIREMENT):
+        requirement = code_span(unmapped.removeprefix(REQUIREMENT))
         lines.append(
-            f"The first plan's split does not carry requirement `{requirement}` as the ticket maps "
+            f"The first plan's split does not carry requirement {requirement} as the ticket maps "
             "it. Copy the ticket's `(req: <id>, proof: <id>)` tags into the parts that own them, "
             "add no ID the ticket does not name, and keep what the first plan already mapped."
         )

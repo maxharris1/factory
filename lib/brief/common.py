@@ -53,7 +53,10 @@ _ROUND = re.compile(r"^([1-9][0-9]*)/([1-9][0-9]*)$")
 _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
 _SKILL = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _HARNESS = re.compile(r"^(claude|codex|cursor|gemini)$")
-_UNMAPPED = re.compile(r"^(?:ac-[1-9][0-9]*|expected size|not named|requirement [A-Za-z0-9][A-Za-z0-9._:-]{0,63})$")
+_UNMAPPED = re.compile(r"^(?:ac-[1-9][0-9]*|expected size|not named)$")
+REQUIREMENT = "requirement "
+# Longest requirement ID a correction quotes; split_coverage IDs have no length cap of their own.
+_REQUIREMENT_LIMIT = 128
 _AC = re.compile(r"ac-[1-9][0-9]*")
 _URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 # A PR number as the producers write it: a decimal string (TrackedTicket.pr_number).
@@ -201,7 +204,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "source": source,
         "plan_round": plan_round(job.request.detail),
         "plan_title": "Plan" if build else "First plan",
-        "unmapped": unmapped if isinstance(unmapped, str) and _UNMAPPED.fullmatch(unmapped) else None,
+        "unmapped": unmapped if isinstance(unmapped, str) and _unmapped_ok(unmapped) else None,
         "plan_max_lines": (
             context.config.plan_max_lines if context is not None else DEFAULT_PLAN_MAX_LINES
         ),
@@ -223,6 +226,17 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "shared_paths": context.config.shared_paths if context is not None else None,
         "stack": _stack(detail.get("stack")),
     }
+
+
+def _unmapped_ok(unmapped: str) -> bool:
+    if not unmapped.startswith(REQUIREMENT):
+        return _UNMAPPED.fullmatch(unmapped) is not None
+    requirement = unmapped.removeprefix(REQUIREMENT)
+    return (
+        0 < len(requirement) <= _REQUIREMENT_LIMIT
+        and requirement.isprintable()
+        and requirement == requirement.strip()
+    )
 
 
 def _known_verify_skill_paths(recorded: object, verify: str | None, context: FactoryContext | None) -> set[str] | None:
