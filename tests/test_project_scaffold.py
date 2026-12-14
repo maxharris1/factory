@@ -251,9 +251,15 @@ def _relinear(text: str) -> str:
         pytest.param(lambda text: text.replace("---\n", " ---\t\n", 1), id="opening-surrounding-space"),
         pytest.param(lambda text: text.replace("\n", "\r\n"), id="crlf"),
         pytest.param(lambda text: text.replace("\n---\n", "\n", 1), id="unterminated"),
+        pytest.param(lambda text: text.replace("tickets: github", 'tickets: "github"'), id="double-quoted-tracker"),
+        pytest.param(lambda text: text.replace("tickets: github", "tickets:  github"), id="extra-space-after-key"),
+        pytest.param(lambda text: text.replace("base_branch: main", "base_branch: 'main'"), id="single-quoted-branch"),
+        pytest.param(lambda text: text.replace("tickets: github", "tickets: github # tracker"), id="trailing-comment"),
+        pytest.param(lambda text: text.replace("tickets: github", "tickets: linear\ntickets: github"), id="duplicate-key"),
+        pytest.param(lambda text: text.replace("base_branch: main", "base_branch: 'mai'"), id="quoted-other-branch"),
     ],
 )
-def test_the_generated_check_agrees_with_strict_parsing_on_delimiters(tmp_path, mutate):
+def test_the_generated_check_agrees_with_strict_parsing(tmp_path, mutate):
     write_skeleton(tmp_path, render_skeleton(_manifest()))
     factory = tmp_path / FACTORY_MD
     factory.write_bytes(mutate(factory.read_text()).encode())

@@ -202,14 +202,51 @@ def _setup(manifest: ProjectManifest, entry: ManifestRepo) -> str:
     return _script_header(manifest, entry) + 'echo "setup: base $BASE_BRANCH, tracker $TRACKER; nothing to install yet"\n'
 
 
+_CHECK_FRONT_MATTER = """\
+import sys
+
+try:
+    import yaml
+except ImportError:
+    sys.exit("check: reading factory.md needs python3 with PyYAML")
+
+base, tracker, path = sys.argv[1:]
+
+
+class Loader(yaml.SafeLoader):
+    pass
+
+
+def mapping(loader, node, deep=False):
+    data = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in data:
+            raise yaml.YAMLError(f"duplicate key {key!r}")
+        data[key] = loader.construct_object(value_node, deep=deep)
+    return data
+
+
+Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+
+with open(path, encoding="utf-8", newline="") as handle:
+    lines = handle.read().splitlines(keepends=True)
+if not lines or lines[0].strip() != "---":
+    sys.exit(f"check: {path} has no YAML front matter")
+close = next((index for index in range(1, len(lines)) if lines[index].strip() == "---"), None)
+if close is None:
+    sys.exit(f"check: {path} front matter is not closed")
+try:
+    data = yaml.load("".join(lines[1:close]), Loader=Loader)
+except (yaml.YAMLError, TypeError) as exc:
+    sys.exit(f"check: {path} front matter is not valid YAML: {exc}")
+if not isinstance(data, dict) or data.get("base_branch") != base or data.get("tickets") != tracker:
+    sys.exit(f"check: {path} does not set base_branch {base} and tickets {tracker}")
+"""
+
+
 def _check(manifest: ProjectManifest, entry: ManifestRepo) -> str:
-    base_line = shlex.quote(_front_line("base_branch", entry.base))
-    tickets_line = shlex.quote(_front_line("tickets", manifest.tracker.kind))
     return _script_header(manifest, entry) + (
-        "FRONT=$(awk '{ sub(/\\r$/, \"\"); mark = $0; gsub(/^[ \\t\\r\\v\\f]+|[ \\t\\r\\v\\f]+$/, \"\", mark) } "
-        'NR == 1 { if (mark != "---") exit 1; next } mark == "---" { closed = 1; exit } { print } '
-        f"END {{ if (!closed) exit 1 }}' {FACTORY_MD})\n"
-        f'printf "%s\\n" "$FRONT" | grep -qxF {base_line}\n'
-        f'printf "%s\\n" "$FRONT" | grep -qxF {tickets_line}\n'
+        f'python3 - "$BASE_BRANCH" "$TRACKER" {FACTORY_MD} <<\'PY\'\n{_CHECK_FRONT_MATTER}PY\n'
         'echo "check: factory.md matches base $BASE_BRANCH and tracker $TRACKER"\n'
     )
