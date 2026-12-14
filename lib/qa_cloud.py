@@ -942,7 +942,10 @@ def _screenshot_backed(item: Mapping, collected: Mapping[str, tuple[object, obje
         for e in _manifest_entries(item.get("artifacts"))
         if canonical_path(e["path"]) == path
     ]
-    return path in collected and receipts == [collected[path]]
+    if path not in collected:
+        return False
+    size = collected[path][1]
+    return type(size) is int and size > 0 and receipts == [collected[path]]
 
 
 def _visual(item: Mapping, target: Mapping, collected: Mapping[str, tuple[object, object]]) -> dict:

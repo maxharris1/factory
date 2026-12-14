@@ -411,6 +411,7 @@ class LabStorage(FakeStorage):
             [s_id(item) for item in row.scenarios],
             omit=self.lab.omitted.get(key, ()),
             corrupt=self.lab.corrupt.get(key, ()),
+            empty=self.lab.empty.get(key, ()),
         )
         result["artifacts"] = artifacts
         for item in result["scenarios"]:
@@ -451,6 +452,7 @@ class Lab:
         self.omitted: dict[tuple[int, int], set[str]] = {}
         self.receipted: dict[tuple[int, int], Callable[[dict], None]] = {}
         self.corrupt: dict[tuple[int, int], set[str]] = {}
+        self.empty: dict[tuple[int, int], set[str]] = {}
         self.current_head = HEAD_A
         self.posted: dict[str, tuple[int, str]] = {}
         self.storage = LabStorage(self)
@@ -852,6 +854,26 @@ def test_ingest_credits_a_comparison_only_with_a_screenshot_matching_its_receipt
     lab.head_outcome["qa-1"] = outcome
     lab.broken[(0, 1)] = _claim_phone_comparison("QaLanePhone/idle")
     lab.receipted[(0, 1)] = _scenario_receipt_only(change)
+    lab.tick(4)
+
+    assert _stored_visual(lab) == UNCOMPARED
+    [(result,)] = lab.run.rows("SELECT result FROM qa_lanes")
+    assert json.loads(result)["scenarios"][0]["result"] == outcome
+    assert lab.header()["result"] == verdict
+
+
+@pytest.mark.parametrize("scenario_only", [True, False], ids=["scenario-receipt", "both-receipts"])
+@pytest.mark.parametrize("outcome, verdict", [("verified", "PASS"), ("needs-human", "PARTIAL")])
+def test_ingest_never_credits_a_comparison_with_an_empty_screenshot(
+    tmp_path: Path, scenario_only: bool, outcome: str, verdict: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1, targets={"qa-1": _phone_target()})
+    lab.head_outcome["qa-1"] = outcome
+    lab.broken[(0, 1)] = _claim_phone_comparison("QaLanePhone/idle")
+    lab.empty[(0, 1)] = {"s-1/after-screenshot.png"}
+    if scenario_only:
+        lab.receipted[(0, 1)] = _scenario_receipt_only(lambda ctx: None)
     lab.tick(4)
 
     assert _stored_visual(lab) == UNCOMPARED
