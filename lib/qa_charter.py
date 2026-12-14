@@ -7,6 +7,9 @@ traits, the available fixtures drop probes that cannot run, the declared
 failure consequences rank what is left, and an explicit budget caps it. The
 charter carries the scenario and environment through unchanged; probes have
 no field that could alter them.
+
+Wording that reads as both a read and a write never authorizes a write probe;
+only the caller's `action` can.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from lib.evidence.scenarios import Scenario
 
 ProbeKind = Literal["boundary", "recovery", "state-transition"]
 Consequence = Literal["data-loss", "duplicate-write", "unauthorized-access", "hidden-content", "stale-view"]
+Action = Literal["read", "write"]
 
 MAX_PROBES = 5
 
@@ -50,6 +54,7 @@ class Intent:
     consequences: frozenset[Consequence]
     fixtures: frozenset[str]
     environment: str
+    action: Action | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +64,7 @@ class Charter:
     budget: Budget
     probes: tuple[Probe, ...]
     excluded: tuple[tuple[str, str], ...]
+    action: Action | Literal["unresolved"]
 
 
 SUBJECT = r"(?:user|editor|admin|viewer|owner|member|customer|someone|anyone|who|he|she|they)"
@@ -81,16 +87,31 @@ WRITE_ACTION = _action(
 )
 ROLE_TERM = re.compile(r"\b(?:role|roles|permission|permissions|admin|viewer|editor)\b", re.IGNORECASE)
 LIST_TERM = re.compile(r"\b(?:list|lists|table|feed|results|pagination|paged)\b", re.IGNORECASE)
+READ_TERM = re.compile(
+    r"\bread-?only\b|\b(?:view|views|viewing|browse|browsing|show|showing|display|displaying)\b", re.IGNORECASE
+)
 
 
-def _traits(target: str) -> set[str]:
-    """Save and role probes need a write in the target: "retry" or "viewer" alone names none."""
+def _resolve_action(target: str, declared: Action | None) -> Action | Literal["unresolved"]:
+    if declared:
+        return declared
+    if not WRITE_ACTION.search(target):
+        return "read"
+    if LIST_TERM.search(target) or READ_TERM.search(target):
+        return "unresolved"
+    return "write"
+
+
+def _traits(target: str, action: Action | Literal["unresolved"]) -> set[str]:
+    """Save and role probes need a write: "retry" or "viewer" alone names none."""
     traits = set()
-    if SAVE_ACTION.search(target):
-        traits.add("save")
     if LIST_TERM.search(target):
         traits.add("list")
-    if ROLE_TERM.search(target) and WRITE_ACTION.search(target):
+    if action != "write":
+        return traits
+    if SAVE_ACTION.search(target):
+        traits.add("save")
+    if ROLE_TERM.search(target):
         traits.add("role")
     return traits
 
@@ -216,7 +237,8 @@ CATALOG: tuple[Probe, ...] = (
 
 def charter(intent: Intent, budget: Budget) -> Charter:
     """The probes for `intent`, best first, the top probe of each kind leading."""
-    traits = _traits(intent.target)
+    action = _resolve_action(intent.target, intent.action)
+    traits = _traits(intent.target, action)
     relevant = [probe for probe in CATALOG if probe.trait in traits]
     excluded = [
         (probe.id, f"needs fixture {probe.fixture}")
@@ -232,4 +254,6 @@ def charter(intent: Intent, budget: Budget) -> Charter:
         probe for probe in ranked if first[probe.kind] is not probe
     ]
     excluded += [(probe.id, "over budget") for probe in ordered[budget.probes :]]
-    return Charter(intent.scenario, intent.environment, budget, tuple(ordered[: budget.probes]), tuple(excluded))
+    return Charter(
+        intent.scenario, intent.environment, budget, tuple(ordered[: budget.probes]), tuple(excluded), action
+    )

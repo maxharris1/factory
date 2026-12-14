@@ -157,3 +157,94 @@ def test_a_third_person_write_gets_its_probes(target: str, consequence: str, fix
     result = charter(intent, Budget(3))
 
     assert [probe.trait for probe in result.probes] == [trait, trait, trait]
+
+
+READ_ONLY_LISTS = [
+    "list of viewer edits the admin approved",
+    "read-only list of change requests from a viewer",
+    "table of edits that change a viewer's role",
+    "read-only feed of admins who update permissions",
+    "browse the results the editor saves each day",
+]
+
+
+@pytest.mark.parametrize("target", READ_ONLY_LISTS)
+def test_a_read_only_list_never_selects_a_write_probe(target: str) -> None:
+    intent = replace(
+        LIST,
+        target=target,
+        consequences=frozenset({"unauthorized-access"}),
+        fixtures=frozenset({"viewer-account", "long-list"}),
+    )
+    result = charter(intent, Budget(3))
+
+    assert result.action == "unresolved"
+    assert [probe.trait for probe in result.probes] == ["list", "list", "list"]
+    assert {probe.kind for probe in result.probes} == {"boundary", "recovery", "state-transition"}
+    assert {probe.trait for probe in CATALOG if probe.id in dict(result.excluded)} <= {"list"}
+
+
+@pytest.mark.parametrize("target", READ_ONLY_LISTS)
+def test_the_caller_resolves_an_ambiguous_target(target: str) -> None:
+    intent = replace(LIST, target=target, fixtures=frozenset({"viewer-account", "long-list"}))
+
+    read = charter(replace(intent, action="read"), Budget(MAX_PROBES))
+    write = charter(replace(intent, action="write"), Budget(MAX_PROBES))
+
+    assert read.action == "read"
+    assert {probe.trait for probe in read.probes} == {"list"}
+    assert write.action == "write"
+    assert {probe.trait for probe in write.probes} - {"list"}
+
+
+def test_a_read_action_keeps_write_probes_out_of_an_unambiguous_write() -> None:
+    result = charter(replace(SAVE, action="read"), Budget(MAX_PROBES))
+
+    assert result.action == "read"
+    assert result.probes == ()
+    assert result.excluded == ()
+
+
+@pytest.mark.parametrize(
+    ("intent", "action", "probes", "excluded"),
+    [
+        (
+            SAVE,
+            None,
+            ("save-retry-after-failure", "save-double-submit", "save-longest-value"),
+            (("save-reload", "over budget"),),
+        ),
+        (
+            replace(SAVE, fixtures=frozenset()),
+            None,
+            ("save-double-submit", "save-longest-value", "save-reload"),
+            (("save-retry-after-failure", "needs fixture network-fault"),),
+        ),
+        (
+            ROLE,
+            None,
+            ("role-below-minimum", "role-revoked-mid-edit", "role-refusal-keeps-input"),
+            (("role-at-minimum", "over budget"),),
+        ),
+        (
+            replace(LIST, target="edit a row in the long list of cases"),
+            "write",
+            ("list-last-item", "list-filter-clear", "list-change-while-scrolled"),
+            (
+                ("list-load-failure", "needs fixture network-fault"),
+                ("list-page-edge", "over budget"),
+                ("list-empty", "over budget"),
+            ),
+        ),
+    ],
+)
+def test_authorized_writes_and_long_lists_keep_their_probes_fixtures_and_budget(
+    intent: Intent, action: str | None, probes: tuple[str, ...], excluded: tuple[tuple[str, str], ...]
+) -> None:
+    result = charter(replace(intent, action=action), Budget(3))
+
+    assert tuple(probe.id for probe in result.probes) == probes
+    assert result.excluded == excluded
+    assert result.budget == Budget(3)
+    assert all(probe.evidence for probe in result.probes)
+    assert result.scenario == intent.scenario
