@@ -7,7 +7,7 @@ from contextlib import closing
 
 import pytest
 
-from lib import eval_corpus, eval_route_outcomes, eval_route_trace, exposure, post_ship
+from lib import eval_corpus, eval_route_outcomes, eval_route_trace, eval_route_units, exposure, post_ship
 from lib.eval_route_outcomes import EvalRouteOutcomesError
 
 REPO_A = "acme/alpha"
@@ -1353,3 +1353,169 @@ def test_f11_human_decision_rate_excludes_pending_and_unadjudicated_answers(tmp_
     )
     assert dhd.per_unit == 0.0
     assert dhd.unit_share == 0.0
+
+
+def test_f1_route_row_at_excludes_post_cutoff_assignments_and_spend(tmp_path):
+    cutoff = BASE_TS + 10 * DAY
+    row1 = eval_route_units.RouteRow(
+        project=REPO_A,
+        work_key="1",
+        attempt_id="a-1",
+        role="build",
+        at=BASE_TS,
+        assigned_route="codex",
+        executed_route="codex",
+        status="complete",
+        cost_usd=1.0,
+        tokens=100,
+        active_seconds=30.0,
+    )
+    row2_post_at = eval_route_units.RouteRow(
+        project=REPO_A,
+        work_key="2",
+        attempt_id="a-2",
+        role="build",
+        at=cutoff + 10.0,
+        assigned_route="codex",
+        executed_route="codex",
+        status="failed",
+        cost_usd=7.0,
+        tokens=700,
+        active_seconds=40.0,
+    )
+    post_ship_records = [
+        {"project": REPO_A, "work_key": "1", "source": "clean-shipped", "shipped_at": BASE_TS + 60.0},
+    ]
+
+    before = eval_route_outcomes.build([row1], post_ship_records=post_ship_records, cutoff=cutoff)
+    after = eval_route_outcomes.build([row1, row2_post_at], post_ship_records=post_ship_records, cutoff=cutoff)
+    via_dict_at = eval_route_outcomes.build(
+        [row1, {**row2_post_at.__dict__}], post_ship_records=post_ship_records, cutoff=cutoff
+    )
+    via_started_at = eval_route_outcomes.build(
+        [row1, {**row2_post_at.__dict__, "at": None, "started_at": cutoff + 10.0}],
+        post_ship_records=post_ship_records,
+        cutoff=cutoff,
+    )
+
+    out_before = tmp_path / "before.json"
+    out_after = tmp_path / "after.json"
+    eval_route_outcomes.export(before, out_before)
+    eval_route_outcomes.export(after, out_after)
+    assert out_after.read_text(encoding="utf-8") == out_before.read_text(encoding="utf-8")
+
+    for report in (before, after, via_dict_at, via_started_at):
+        assert report.reconciliation.reconciled is True
+        vd = report.overall.verified_deliveries_per_assigned_unit
+        assert (vd.numerator, vd.denominator) == (1, 1)
+        assert report.overall.costs.cost_per_verified_delivery_usd == pytest.approx(1.0)
+        assert report.overall.costs.tokens_per_verified_delivery == pytest.approx(100.0)
+
+
+def test_f5_undated_followup_filing_keeps_evidence_unknown_until_issue_or_filing_date(tmp_path):
+    db_path = tmp_path / "f5_undated.db"
+    cutoff, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=False)
+
+    # 1. Pending filing queued before cutoff is not filed yet -> without-followup.
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "INSERT INTO followup_filings VALUES (?, '1', NULL, 'pending', ?)",
+            (REPO_A, BASE_TS + 90.0),
+        )
+    pending_report = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert pending_report.units[0].has_filed_followup is False
+    assert pending_report.units[0].first_approval_bucket == "without-followup"
+    assert (
+        pending_report.overall.first_approval_with_followup.numerator,
+        pending_report.overall.first_approval_with_followup.denominator,
+        pending_report.overall.first_approval_with_followup.unadjudicated,
+    ) == (0, 1, 0)
+    assert (
+        pending_report.overall.first_approval_without_followup.numerator,
+        pending_report.overall.first_approval_without_followup.denominator,
+        pending_report.overall.first_approval_without_followup.unadjudicated,
+    ) == (1, 1, 0)
+
+    # 2. Marked filed at C+10 with issue 550 (queue created_at unchanged), before feeder ingestion:
+    #    no filing or issue observation date -> filing evidence stays unknown (unadjudicated), not with-followup.
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "UPDATE followup_filings SET status = 'filed', issue_number = 550 WHERE repo = ? AND ticket_id = '1'",
+            (REPO_A,),
+        )
+    before_feeder = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert before_feeder.reconciliation.reconciled is True
+    assert before_feeder.units[0].has_filed_followup is False
+    assert before_feeder.units[0].first_approval_bucket == "unadjudicated"
+    assert (
+        before_feeder.overall.first_approval_with_followup.numerator,
+        before_feeder.overall.first_approval_with_followup.denominator,
+        before_feeder.overall.first_approval_with_followup.unadjudicated,
+        before_feeder.overall.first_approval_with_followup.status,
+    ) == (0, 0, 1, "unavailable")
+    assert (
+        before_feeder.overall.first_approval_without_followup.numerator,
+        before_feeder.overall.first_approval_without_followup.denominator,
+        before_feeder.overall.first_approval_without_followup.unadjudicated,
+        before_feeder.overall.first_approval_without_followup.status,
+    ) == (0, 0, 1, "unavailable")
+
+    # 3. Feeder ingests issue 550 created at C+10 and seen at C+20 -> definitely post-cutoff -> without-followup.
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '550', NULL, 'fix: later', 1, 'low', 'open', ?, ?, NULL, '[]')",
+            (REPO_A, cutoff + 10.0, cutoff + 20.0),
+        )
+    after_feeder_late = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert after_feeder_late.units[0].has_filed_followup is False
+    assert after_feeder_late.units[0].first_approval_bucket == "without-followup"
+    assert (
+        after_feeder_late.overall.first_approval_without_followup.numerator,
+        after_feeder_late.overall.first_approval_without_followup.denominator,
+        after_feeder_late.overall.first_approval_without_followup.unadjudicated,
+    ) == (1, 1, 0)
+
+    # 4. Pre-cutoff issue observation (seen_at <= C even without issue_created_at) proves filed by cutoff.
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "UPDATE feeder_items SET issue_created_at = NULL, seen_at = ? WHERE repo = ? AND issue = '550'",
+            (cutoff - 30.0, REPO_A),
+        )
+    observed_pre_cutoff = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert observed_pre_cutoff.units[0].has_filed_followup is True
+    assert observed_pre_cutoff.units[0].first_approval_bucket == "with-followup"
+
+    # 5. Post-cutoff observation without issue_created_at keeps filing evidence unknown.
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "UPDATE feeder_items SET issue_created_at = NULL, seen_at = ? WHERE repo = ? AND issue = '550'",
+            (cutoff + 30.0, REPO_A),
+        )
+    observed_post_cutoff = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert observed_post_cutoff.units[0].has_filed_followup is False
+    assert observed_post_cutoff.units[0].first_approval_bucket == "unadjudicated"
+
+    # 6. Explicit filed_at <= cutoff on followup_filings proves filed by cutoff even without feeder row.
+    db_filed_at = tmp_path / "f5_filed_at.db"
+    cutoff_f, cutoff_f_iso = _make_snapshot_fixture(db_filed_at, include_non_shipped=False)
+    with closing(sqlite3.connect(db_filed_at)) as db, db:
+        db.execute("ALTER TABLE followup_filings ADD COLUMN filed_at REAL")
+        db.execute(
+            "INSERT INTO followup_filings (repo, ticket_id, issue_number, status, created_at, filed_at) "
+            "VALUES (?, '1', 551, 'filed', ?, ?)",
+            (REPO_A, BASE_TS + 90.0, BASE_TS + 120.0),
+        )
+    with_filed_at = eval_route_outcomes.from_snapshot(db_filed_at, projects=[REPO_A], cutoff=cutoff_f_iso)
+    assert with_filed_at.units[0].has_filed_followup is True
+    assert with_filed_at.units[0].first_approval_bucket == "with-followup"
+
+    # 7. Direct build() path: queued_at without filing/observation date keeps evidence unknown at cutoff.
+    direct_unknown = eval_route_outcomes.build(
+        [_complete_row("1", post_ship_source="clean-shipped", filed_followup=False)],
+        followups=[{"repo": REPO_A, "ticket": "1", "status": "filed", "queued_at": BASE_TS + 90.0}],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert direct_unknown.units[0].has_filed_followup is False
+    assert direct_unknown.units[0].first_approval_bucket == "unadjudicated"
+    assert direct_unknown.overall.first_approval_with_followup.unadjudicated == 1
+    assert direct_unknown.overall.first_approval_without_followup.unadjudicated == 1

@@ -396,6 +396,7 @@ class _ParsedRow:
     task_class: str | None
     started_at: float | None
     finished_at: float | None
+    at: float | None
     wall_seconds: float | None
     active_seconds: float | None
     known_active_seconds: float | None
@@ -683,20 +684,25 @@ def _merge_trace_into_rows(
             }
             if entry.get("retry") is True and attempt == 1:
                 synth["work_kind"] = "retry"
+            for ts_key in ("at", "started_at", "created_at", "finished_at", "completed_at"):
+                if entry.get(ts_key) is not None:
+                    synth[ts_key] = entry[ts_key]
             rows.append(synth)
         elif proj is not None and wk is not None and is_missing_exec and (proj, wk) not in known_work:
-            rows.append(
-                {
-                    "project": proj,
-                    "work_key": wk,
-                    "role": role or None,
-                    "attempt": attempt,
-                    "assigned_route": req_label,
-                    "executed": False,
-                    "missing_execution": True,
-                    "status": "unknown",
-                }
-            )
+            missing_row: dict[str, Any] = {
+                "project": proj,
+                "work_key": wk,
+                "role": role or None,
+                "attempt": attempt,
+                "assigned_route": req_label,
+                "executed": False,
+                "missing_execution": True,
+                "status": "unknown",
+            }
+            for ts_key in ("at", "started_at", "created_at", "finished_at", "completed_at"):
+                if entry.get(ts_key) is not None:
+                    missing_row[ts_key] = entry[ts_key]
+            rows.append(missing_row)
     return rows, missing_exec_by_work
 
 
@@ -819,12 +825,20 @@ def _parse_row(
         events_observed = default_events_observed
 
     row_status: Any = data.get("status")
+    updated_at = _parse_timestamp(_first_present(data, "updated_at", "last_event_at"), "updated_at")
+    inferred_finish = (
+        finished_at
+        if finished_at is not None
+        else (started_at + wall_seconds if started_at is not None and wall_seconds is not None else None)
+    )
     crossed_cutoff = (
         cutoff_ts is not None
         and started_at is not None
         and started_at <= cutoff_ts
-        and finished_at is not None
-        and finished_at > cutoff_ts
+        and (
+            (inferred_finish is not None and inferred_finish > cutoff_ts)
+            or (finished_at is None and updated_at is not None and updated_at > cutoff_ts)
+        )
     )
     if crossed_cutoff:
         finished_at = None
@@ -902,6 +916,7 @@ def _parse_row(
         task_class=_norm_task_class(_first_present(data, "task_class", "work_type")),
         started_at=started_at,
         finished_at=finished_at,
+        at=at,
         wall_seconds=wall_seconds,
         active_seconds=active_seconds,
         known_active_seconds=known_active_seconds,
@@ -1088,10 +1103,11 @@ def _normalize_event(event: Mapping[str, Any]) -> tuple[tuple[str, str] | None, 
 def _extract_followups(
     followups: Iterable[Mapping[str, Any]] | None,
     cutoff_ts: float | None = None,
-) -> set[tuple[str, str]]:
-    found: set[tuple[str, str]] = set()
+) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    filed: set[tuple[str, str]] = set()
+    unknown: set[tuple[str, str]] = set()
     if followups is None:
-        return found
+        return filed, unknown
     for item in followups:
         if not isinstance(item, Mapping):
             raise EvalRouteOutcomesError("each followup must be a mapping")
@@ -1102,19 +1118,39 @@ def _extract_followups(
         status = item.get("status")
         if status is not None and not (isinstance(status, str) and status.strip().lower() in _FOLLOWUP_ACTIVE_STATUSES):
             continue
-        dates = [
-            ts
-            for field in ("created_at", "filed_at", "issue_created_at", "at")
-            if (ts := _parse_timestamp(item.get(field), field)) is not None
-        ]
-        created = max(dates) if dates else None
+        queued_at = _parse_timestamp(item.get("queued_at"), "queued_at")
+        created_at = _parse_timestamp(item.get("created_at"), "created_at")
+        filed_at = _parse_timestamp(item.get("filed_at"), "filed_at")
+        issue_created_at = _parse_timestamp(item.get("issue_created_at"), "issue_created_at")
+        seen_at = _parse_timestamp(item.get("seen_at"), "seen_at")
+        at = _parse_timestamp(item.get("at"), "at")
+        lower_bounds = [ts for ts in (queued_at, created_at, filed_at, issue_created_at, at) if ts is not None]
+        if cutoff_ts is not None and any(ts > cutoff_ts for ts in lower_bounds):
+            continue
+        require_dated = bool(item.get("require_dated")) or queued_at is not None
         if cutoff_ts is not None:
-            if created is not None and created > cutoff_ts:
+            if require_dated:
+                has_evidence = (
+                    filed_at is not None
+                    or issue_created_at is not None
+                    or at is not None
+                    or (seen_at is not None and seen_at <= cutoff_ts)
+                )
+                if not has_evidence:
+                    unknown.add((proj, wk))
+                    continue
+            elif (
+                filed_at is None
+                and issue_created_at is None
+                and created_at is None
+                and at is None
+                and seen_at is not None
+                and seen_at > cutoff_ts
+            ):
+                unknown.add((proj, wk))
                 continue
-            if created is None and item.get("require_dated"):
-                continue
-        found.add((proj, wk))
-    return found
+        filed.add((proj, wk))
+    return filed, unknown
 
 
 def _extract_verdicts(
@@ -1136,7 +1172,7 @@ def _extract_verdicts(
             continue
         round_raw = item.get("round", item.get("review_round", 1))
         round_no = round_raw if isinstance(round_raw, int) and not isinstance(round_raw, bool) and round_raw > 0 else 1
-        posted = _parse_timestamp(item.get("posted_at"), "posted_at")
+        posted = _parse_timestamp(_first_present(item, "posted_at", "at"), "posted_at")
         if cutoff_ts is not None and posted is not None and posted > cutoff_ts:
             continue
         found[(proj, wk)].append((round_no, posted if posted is not None else math.inf, verdict))
@@ -1318,6 +1354,7 @@ def _evaluate_unit(
     unit_findings: list[dict[str, Any]],
     unit_events: list[dict[str, Any]],
     followup_keys: set[tuple[str, str]],
+    unknown_followup_keys: set[tuple[str, str]],
     verdicts_map: Mapping[tuple[str, str], list[tuple[int, float, Literal["approve", "revise"]]]],
     missing_exec_by_work: Mapping[tuple[str, str], set[tuple[str, int]]],
     cutoff_ts: float | None,
@@ -1438,6 +1475,10 @@ def _evaluate_unit(
         any((unit.project, wk) in followup_keys for wk in unit.work_keys)
         or any(r.filed_followup for r in unit_rows)
     )
+    has_unknown_followup = (
+        not has_filed_followup
+        and any((unit.project, wk) in unknown_followup_keys for wk in unit.work_keys)
+    )
 
     if unit.status == "pending" and not (first_review_verdict == "approve" and has_filed_followup):
         first_approval_bucket: FirstApprovalBucket = "pending"
@@ -1447,6 +1488,8 @@ def _evaluate_unit(
         first_approval_bucket = "not-first-approved"
     elif has_filed_followup:
         first_approval_bucket = "with-followup"
+    elif has_unknown_followup:
+        first_approval_bucket = "unadjudicated"
     elif delivery_status == "verified" or escape_status in ("clean", "reversion", "verified-regression"):
         first_approval_bucket = "without-followup"
     elif delivery_status == "pending":
@@ -1957,6 +2000,8 @@ def build(
                 continue
             if parsed.started_at is None and parsed.finished_at is not None and parsed.finished_at > cutoff_ts:
                 continue
+            if parsed.started_at is None and parsed.finished_at is None and parsed.at is not None and parsed.at > cutoff_ts:
+                continue
         parsed_all.append(parsed)
     unique_parsed, duplicate_events_ignored = _deduplicate_parsed(parsed_all)
 
@@ -1997,8 +2042,12 @@ def build(
     findings_submitted = 0
     findings_unmatched = 0
     for finding in findings or ():
-        findings_submitted += 1
         key, normalized = _normalize_finding(finding)
+        if cutoff_ts is not None:
+            f_at = _parse_timestamp(_first_present(normalized, "posted_at", "created_at", "at"), "finding timestamp")
+            if f_at is not None and f_at > cutoff_ts:
+                continue
+        findings_submitted += 1
         uid = work_to_unit.get(key) if key is not None else None
         if uid is None:
             findings_unmatched += 1
@@ -2021,7 +2070,7 @@ def build(
         else:
             events_by_unit[uid].append(normalized)
 
-    followup_keys = _extract_followups(followups, cutoff_ts)
+    followup_keys, unknown_followup_keys = _extract_followups(followups, cutoff_ts)
     verdicts_map = _extract_verdicts(verdicts, cutoff_ts)
 
     unit_outcomes = tuple(
@@ -2032,6 +2081,7 @@ def build(
             findings_by_unit.get(unit.unit_id, []),
             events_by_unit.get(unit.unit_id, []),
             followup_keys,
+            unknown_followup_keys,
             verdicts_map,
             missing_exec_by_work,
             cutoff_ts,
@@ -2532,7 +2582,9 @@ def from_snapshot(
                 if repo_str in selected_projects and action in eval_route_trace.ROLES:
                     jobs_by_ticket[(repo_str, tid_str)].append(jid_str)
 
-        raw_followups: list[tuple[str, str, str | None, str | None, float | None]] = []
+        raw_followups: list[
+            tuple[str, str, str | None, str | None, float | None, float | None, float | None, float | None]
+        ] = []
         if "followup_filings" in tables:
             ff_cols = eval_report._columns(connection, "followup_filings")
             if {"repo", "ticket_id", "status"} <= ff_cols:
@@ -2546,17 +2598,19 @@ def from_snapshot(
                     repo_str = str(repo)
                     if repo_str not in selected_projects:
                         continue
+                    if status is not None and not (
+                        isinstance(status, str) and status.strip().lower() in _FOLLOWUP_ACTIVE_STATUSES
+                    ):
+                        continue
                     issue_str = None if issue_no is None else str(issue_no)
                     if has_issue_col and issue_str is None:
                         continue
                     feeder_item = feeder_by_issue.get((repo_str, issue_str)) if issue_str is not None else None
                     issue_created = feeder_item.issue_created_at if feeder_item is not None else None
-                    dates = [ts for ts in (created_at, filed_at, issue_created) if ts is not None]
-                    eff_created = max(dates) if dates else None
-                    if feeder_item is not None and issue_created is None and feeder_item.seen_at is not None:
-                        if eff_created is None or feeder_item.seen_at > eff_created:
-                            eff_created = feeder_item.seen_at
-                    raw_followups.append((repo_str, str(tid), status, issue_str, eff_created))
+                    issue_seen = feeder_item.seen_at if feeder_item is not None else None
+                    raw_followups.append(
+                        (repo_str, str(tid), status, issue_str, created_at, filed_at, issue_created, issue_seen)
+                    )
 
         raw_decisions: list[tuple[str, str, str | None, int | None, str | None, str | None, str | None, float | None, bool, int]] = []
         events_observed = False
@@ -2621,19 +2675,6 @@ def from_snapshot(
                             finding["adjudication"] = adj.lower()
                         findings.append(finding)
 
-        parent_by_ticket: dict[tuple[str, str], str] = {}
-        for _, (repo, tid, _, _, _, created, detail) in job_rows.items():
-            if repo not in selected_projects or not detail:
-                continue
-            if initial_cutoff_bound is not None and created is not None and created > initial_cutoff_bound:
-                continue
-            parsed_detail = job_detail.as_object(detail)
-            brief = parsed_detail.get("brief_text") if parsed_detail else None
-            if isinstance(brief, str):
-                parent = split_parent(brief)
-                if parent is not None and str(parent) != tid:
-                    parent_by_ticket[(repo, tid)] = str(parent)
-
         non_shipped_trace_jobs = eval_route_trace._jobs(
             connection,
             sorted({jid for key, jids in jobs_by_ticket.items() if key not in ships_at_cutoff for jid in jids}),
@@ -2669,25 +2710,46 @@ def from_snapshot(
         ships_at_cutoff = report_measures.ship_times(moves_at_cutoff)
     telemetry = _aggregate_telemetry(raw_telemetry, active_pricing, cutoff_bound)
 
+    parent_by_ticket: dict[tuple[str, str], str] = {}
+    for _, (repo, tid, _, _, _, created, detail) in job_rows.items():
+        if repo not in selected_projects or not detail:
+            continue
+        if cutoff_bound is not None and created is not None and created > cutoff_bound:
+            continue
+        parsed_detail = job_detail.as_object(detail)
+        brief = parsed_detail.get("brief_text") if parsed_detail else None
+        if isinstance(brief, str):
+            parent = split_parent(brief)
+            if parent is not None and str(parent) != tid:
+                parent_by_ticket[(repo, tid)] = str(parent)
+
     followup_records: list[dict[str, Any]] = []
     active_filing_links: list[tuple[str, str, str]] = []
-    for repo, tid, status, issue_str, eff_created in raw_followups:
+    for repo, tid, status, issue_str, created_at, filed_at, issue_created, issue_seen in raw_followups:
         if cutoff_bound is not None:
-            if eff_created is None or eff_created > cutoff_bound:
+            if any(ts is not None and ts > cutoff_bound for ts in (created_at, filed_at, issue_created)):
                 continue
+            has_filing_evidence = (
+                filed_at is not None
+                or issue_created is not None
+                or (issue_seen is not None and issue_seen <= cutoff_bound)
+            )
+        else:
+            has_filing_evidence = True
         record_fu: dict[str, Any] = {
             "repo": repo,
             "ticket": tid,
             "status": status,
-            "created_at": eff_created,
+            "queued_at": created_at,
+            "filed_at": filed_at,
+            "issue_created_at": issue_created,
+            "seen_at": issue_seen,
             "require_dated": True,
         }
         if issue_str is not None:
             record_fu["issue_number"] = issue_str
         followup_records.append(record_fu)
-        if issue_str is not None and (
-            status is None or (isinstance(status, str) and status.strip().lower() in _FOLLOWUP_ACTIVE_STATUSES)
-        ):
+        if has_filing_evidence and issue_str is not None:
             active_filing_links.append((repo, tid, issue_str))
 
     repair_of_by_ticket = _snapshot_repair_links(
