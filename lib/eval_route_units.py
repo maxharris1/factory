@@ -272,13 +272,19 @@ class _AttemptSummary:
     key: tuple[str, ...]
     work_key: str
     role: str | None
+    is_repair: bool
+    is_split_parent: bool
     is_retry: bool
+    attempt_num: int
+    fallback: bool
+    first_at: float | None
+    status_rank: int
     executed_routes: tuple[str, ...]
     cost_usd: float | None
     tokens: int | None
     active_seconds: float | None
     queue_seconds: float | None
-    order_key: tuple[Any, ...]
+    tiebreak: tuple[Any, ...]
 
 
 def _first_present(mapping: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
@@ -406,9 +412,7 @@ def _normalize_row(raw: RouteRow | Mapping[str, Any]) -> _NormalizedRow:
         raise EvalRouteUnitsError("each row must be a RouteRow or mapping")
 
     project_raw, project = _parse_project(_first_present(data, "project", "repo"))
-    work_key, work_invalid = _parse_identity_token(_first_present(data, "work_key", "ticket_id", "ticket", "work_id"))
-    if work_invalid:
-        work_key = None
+    work_key, _ = _parse_identity_token(_first_present(data, "work_key", "ticket_id", "ticket", "work_id"))
     initiative_id, initiative_invalid = _parse_identity_token(_first_present(data, "initiative_id", "initiative"))
     parent_id, parent_invalid = _parse_identity_token(_first_present(data, "parent_id", "parent"))
     repair_of, repair_invalid = _parse_identity_token(data.get("repair_of"))
@@ -482,19 +486,109 @@ def _deduplicate(rows: Iterable[RouteRow | Mapping[str, Any]]) -> tuple[list[_No
     return unique, duplicates
 
 
+def _is_retry_row(row: _NormalizedRow) -> bool:
+    return row.attempt > 1 or row.work_kind == "retry"
+
+
+def _is_repair_row(row: _NormalizedRow) -> bool:
+    return row.work_kind in _REPAIR_KINDS or row.repair_of is not None
+
+
+def _row_tiebreak_key(row: _NormalizedRow) -> tuple[Any, ...]:
+    return (
+        row.work_key or "",
+        row.role or "",
+        row.work_kind,
+        row.attempt,
+        row.fallback,
+        -1 if row.executed is None else int(row.executed),
+        row.raw_status,
+        row.attempt_id or "",
+        row.event_id or "",
+        row.assigned_route or "",
+        row.assigned_arm or "",
+        row.executed_route or "",
+        row.cost_usd is None,
+        row.cost_usd if row.cost_usd is not None else 0.0,
+        row.tokens is None,
+        row.tokens if row.tokens is not None else 0,
+        row.active_seconds is None,
+        row.active_seconds if row.active_seconds is not None else 0.0,
+        row.queue_seconds is None,
+        row.queue_seconds if row.queue_seconds is not None else 0.0,
+        row.at is None,
+        row.at if row.at is not None else 0.0,
+    )
+
+
 def _row_sort_key(row: _NormalizedRow) -> tuple[Any, ...]:
     return (
         row.at is None,
         row.at if row.at is not None else 0.0,
         row.attempt,
         _STATUS_RANK.get(row.raw_status, 0),
-        row.work_key or "",
-        row.role or "",
-        row.attempt_id or "",
-        row.event_id or "",
-        row.assigned_route or "",
-        row.executed_route or "",
+        _row_tiebreak_key(row),
     )
+
+
+def _order_same_role_rows(rows: list[_NormalizedRow]) -> list[_NormalizedRow]:
+    tiers: dict[tuple[bool, int], list[_NormalizedRow]] = defaultdict(list)
+    for row in rows:
+        tiers[(_is_retry_row(row), row.attempt)].append(row)
+    ordered: list[_NormalizedRow] = []
+    for tier_key in sorted(tiers):
+        tier = tiers[tier_key]
+        if all(row.at is not None for row in tier):
+            tier.sort(
+                key=lambda row: (
+                    row.at,
+                    row.fallback,
+                    _STATUS_RANK.get(row.raw_status, 0),
+                    _row_tiebreak_key(row),
+                )
+            )
+        else:
+            tier.sort(
+                key=lambda row: (
+                    row.fallback,
+                    _STATUS_RANK.get(row.raw_status, 0),
+                    row.at is None,
+                    row.at if row.at is not None else 0.0,
+                    _row_tiebreak_key(row),
+                )
+            )
+        ordered.extend(tier)
+    return ordered
+
+
+def _latest_work_status(rows: list[_NormalizedRow]) -> UnitStatus:
+    by_role: dict[str, list[_NormalizedRow]] = defaultdict(list)
+    for row in rows:
+        by_role[row.role or ""].append(row)
+    latest_per_role = [_order_same_role_rows(group)[-1] for group in by_role.values()]
+    if len(latest_per_role) == 1:
+        return latest_per_role[0].status
+    if all(row.at is not None for row in latest_per_role):
+        latest_per_role.sort(
+            key=lambda row: (
+                row.at,
+                _STATUS_RANK.get(row.raw_status, 0),
+                _row_tiebreak_key(row),
+            )
+        )
+    else:
+        latest_per_role.sort(
+            key=lambda row: (
+                _is_retry_row(row),
+                row.attempt,
+                row.fallback,
+                _STATUS_RANK.get(row.raw_status, 0),
+                row.at is None,
+                row.at if row.at is not None else 0.0,
+                _row_tiebreak_key(row),
+            )
+        )
+    return latest_per_role[-1].status
 
 
 def _record_unresolved(
@@ -536,102 +630,175 @@ def _resolve_identities(
             node_unresolved_reason.setdefault((row.project, row.work_key), "missing-identity")
             _record_unresolved(unresolved, "missing-identity", row)
             continue
-        if (
-            row.parent_unresolved
-            or row.parent_invalid
-            or row.repair_invalid
-            or (
-                row.work_kind in _REQUIRES_PARENT_KINDS
-                and row.parent_id is None
-                and row.repair_of is None
-                and row.initiative_id is None
-            )
-        ):
+        if row.parent_unresolved or row.parent_invalid or row.repair_invalid:
             node_unresolved_reason.setdefault((row.project, row.work_key), "unresolved-parent")
             _record_unresolved(unresolved, "unresolved-parent", row)
             continue
         candidates.append(row)
 
     direct_parents: dict[tuple[str, str], set[str]] = defaultdict(set)
-    implied_parents: dict[tuple[str, str], set[str]] = defaultdict(set)
-    node_initiatives: dict[tuple[str, str], set[str]] = defaultdict(set)
+    node_requires_parent: set[tuple[str, str]] = set()
+    own_initiatives: dict[tuple[str, str], set[str]] = defaultdict(set)
+    repair_parent_claims: list[tuple[tuple[str, str], str, str, str, str | None]] = []
 
     for row in candidates:
         assert row.project is not None and row.work_key is not None
         node = (row.project, row.work_key)
+        if row.work_kind in _REQUIRES_PARENT_KINDS:
+            node_requires_parent.add(node)
+        has_repair_parent_claim = (
+            row.repair_of is not None and row.parent_id is not None and row.parent_id != row.repair_of
+        )
         if row.repair_of is not None:
             if row.repair_of == row.work_key:
-                node_unresolved_reason[node] = "parent-cycle"
+                node_unresolved_reason.setdefault(node, "parent-cycle")
             else:
                 direct_parents[node].add(row.repair_of)
-            if row.parent_id is not None and row.parent_id != row.repair_of:
-                implied_parents[(row.project, row.repair_of)].add(row.parent_id)
+            if has_repair_parent_claim:
+                assert row.parent_id is not None
+                repair_parent_claims.append((node, row.project, row.repair_of, row.parent_id, row.initiative_id))
         elif row.parent_id is not None:
             if row.parent_id == row.work_key:
                 if row.work_kind in _REQUIRES_PARENT_KINDS:
-                    node_unresolved_reason[node] = "parent-cycle"
+                    node_unresolved_reason.setdefault(node, "parent-cycle")
             else:
                 direct_parents[node].add(row.parent_id)
-        if row.initiative_id is not None:
-            node_initiatives[node].add(row.initiative_id)
-            if row.parent_id is not None:
-                node_initiatives[(row.project, row.parent_id)].add(row.initiative_id)
-            if row.repair_of is not None:
-                node_initiatives[(row.project, row.repair_of)].add(row.initiative_id)
+        if row.initiative_id is not None and not has_repair_parent_claim:
+            own_initiatives[node].add(row.initiative_id)
 
     parents: dict[tuple[str, str], str] = {}
     for node, targets in direct_parents.items():
         if len(targets) > 1:
-            node_unresolved_reason[node] = "conflicting-parent"
+            node_unresolved_reason.setdefault(node, "conflicting-parent")
         else:
             parents[node] = next(iter(targets))
 
-    def _trace(project: str, start: str) -> tuple[str | None, str | None, set[str]]:
+    def _trace(
+        project: str,
+        start: str,
+        extra_parents: Mapping[tuple[str, str], str] | None = None,
+    ) -> tuple[str | None, str | None]:
         cur = start
         visited: set[str] = set()
-        found_initiatives: set[str] = set()
         while True:
             node = (project, cur)
             if node in node_unresolved_reason:
-                return None, node_unresolved_reason[node], found_initiatives
+                return None, node_unresolved_reason[node]
             if cur in visited:
-                return None, "parent-cycle", found_initiatives
+                return None, "parent-cycle"
             visited.add(cur)
-            found_initiatives |= node_initiatives.get(node, set())
             if node in parents:
                 cur = parents[node]
                 continue
-            implied = implied_parents.get(node)
-            if implied:
-                if len(implied) > 1:
-                    return None, "conflicting-parent", found_initiatives
-                cur = next(iter(implied))
+            if extra_parents is not None and node in extra_parents:
+                cur = extra_parents[node]
                 continue
-            return cur, None, found_initiatives
+            return cur, None
+
+    base_tree_initiatives: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for node, inits in own_initiatives.items():
+        if not inits or node in node_unresolved_reason:
+            continue
+        root, err = _trace(node[0], node[1])
+        if root is not None and err is None:
+            base_tree_initiatives[(node[0], root)] |= inits
+
+    implied_candidates: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for node, project, repair_of, parent_id, row_init in repair_parent_claims:
+        if node in node_unresolved_reason:
+            continue
+        target_node = (project, repair_of)
+        if target_node in node_unresolved_reason or target_node in parents:
+            continue
+        parent_root, parent_err = _trace(project, parent_id)
+        if parent_err is not None or parent_root is None:
+            continue
+        cur = parent_id
+        seen: set[str] = set()
+        creates_cycle = False
+        while cur not in seen:
+            if cur == node[1] or cur == repair_of:
+                creates_cycle = True
+                break
+            seen.add(cur)
+            nxt = parents.get((project, cur))
+            if nxt is None:
+                break
+            cur = nxt
+        if creates_cycle:
+            continue
+        merged_inits = set(base_tree_initiatives.get(target_node, set())) | set(
+            base_tree_initiatives.get((project, parent_root), set())
+        )
+        if row_init is not None:
+            merged_inits.add(row_init)
+        if len(merged_inits) > 1:
+            continue
+        implied_candidates[target_node].add(parent_id)
+
+    implied_parents: dict[tuple[str, str], str] = {
+        target_node: next(iter(targets))
+        for target_node, targets in implied_candidates.items()
+        if len(targets) == 1
+    }
+    if implied_parents:
+        cyclic_implied = {
+            target_node
+            for target_node in implied_parents
+            if _trace(target_node[0], target_node[1], implied_parents)[1] == "parent-cycle"
+        }
+        for target_node in cyclic_implied:
+            implied_parents.pop(target_node, None)
+
+    for node in node_requires_parent:
+        if node in node_unresolved_reason:
+            continue
+        root, err = _trace(node[0], node[1], implied_parents)
+        if err is not None:
+            continue
+        if root == node[1] and (allocation_unit == "parent" or not own_initiatives.get(node)):
+            node_unresolved_reason[node] = "unresolved-parent"
+
+    while True:
+        added_conflict = False
+        for node, project, repair_of, parent_id, _ in repair_parent_claims:
+            if node in node_unresolved_reason:
+                continue
+            repair_root, repair_err = _trace(project, repair_of, implied_parents)
+            if repair_err is not None:
+                continue
+            parent_root, parent_err = _trace(project, parent_id, implied_parents)
+            if parent_err is not None or parent_root != repair_root:
+                node_unresolved_reason[node] = "conflicting-parent"
+                added_conflict = True
+        if not added_conflict:
+            break
 
     resolved_roots: dict[tuple[str, str], tuple[str | None, str | None]] = {}
-    component_initiatives: dict[tuple[str, str], set[str]] = defaultdict(set)
     for row in candidates:
         assert row.project is not None and row.work_key is not None
         node = (row.project, row.work_key)
         if node not in resolved_roots:
-            root, reason, initiatives = _trace(row.project, row.work_key)
-            resolved_roots[node] = (root, reason)
-            if root is not None and reason is None:
-                component_initiatives[(row.project, root)] |= initiatives
+            resolved_roots[node] = _trace(row.project, row.work_key, implied_parents)
 
-    grouped: dict[tuple[str, str], list[_NormalizedRow]] = defaultdict(list)
+    link_valid_rows: list[tuple[_NormalizedRow, str]] = []
     for row in candidates:
         assert row.project is not None and row.work_key is not None
         root, reason = resolved_roots[(row.project, row.work_key)]
         if reason is not None or root is None:
             _record_unresolved(unresolved, reason or "unresolved-parent", row)
             continue
-        if row.repair_of is not None and row.parent_id is not None and row.repair_of != row.parent_id:
-            parent_root, parent_err, _ = _trace(row.project, row.parent_id)
-            if parent_err is not None or parent_root != root:
-                _record_unresolved(unresolved, "conflicting-parent", row)
-                continue
+        link_valid_rows.append((row, root))
+
+    component_initiatives: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for row, root in link_valid_rows:
+        assert row.project is not None
+        if row.initiative_id is not None:
+            component_initiatives[(row.project, root)].add(row.initiative_id)
+
+    grouped: dict[tuple[str, str], list[_NormalizedRow]] = defaultdict(list)
+    for row, root in link_valid_rows:
+        assert row.project is not None
         initiatives = component_initiatives.get((row.project, root), set())
         if len(initiatives) > 1:
             _record_unresolved(unresolved, "conflicting-initiative", row)
@@ -682,10 +849,66 @@ def _is_attempt_row(row: _NormalizedRow) -> bool:
     )
 
 
-def _attempt_key(row: _NormalizedRow) -> tuple[str, ...]:
-    if row.attempt_id is not None:
-        return ("id", row.attempt_id)
-    return ("work", row.work_key or "", row.role or "", str(row.attempt))
+def _row_has_any_usage(row: _NormalizedRow) -> bool:
+    return row.cost_usd is not None or row.tokens is not None or row.active_seconds is not None
+
+
+def _row_has_positive_usage(row: _NormalizedRow) -> bool:
+    return (
+        (row.cost_usd is not None and row.cost_usd > 0)
+        or (row.tokens is not None and row.tokens > 0)
+        or (row.active_seconds is not None and row.active_seconds > 0)
+    )
+
+
+def _event_executed(row: _NormalizedRow) -> bool:
+    if row.executed is True:
+        return True
+    if row.executed is False:
+        return _row_has_positive_usage(row)
+    return (
+        row.executed_route is not None
+        or _row_has_positive_usage(row)
+        or row.raw_status in _EXECUTED_STATUSES
+    )
+
+
+def _starts_new_anonymous_attempt(prev_events: list[_NormalizedRow], event: _NormalizedRow) -> bool:
+    prev = prev_events[-1]
+    prev_has_usage = any(_row_has_any_usage(e) for e in prev_events)
+    event_has_usage = _row_has_any_usage(event)
+    same_timestamp = prev.at is not None and event.at is not None and prev.at == event.at
+    if prev.raw_status in _LOST_STATUSES:
+        if event.raw_status not in _LOST_STATUSES:
+            return True
+        if event.fallback != prev.fallback:
+            return True
+        if (
+            event.executed_route is not None
+            and prev.executed_route is not None
+            and event.executed_route != prev.executed_route
+        ):
+            return True
+        if prev_has_usage and event_has_usage and not same_timestamp:
+            return True
+        return False
+    if prev.raw_status in _COMPLETE_STATUSES:
+        if event.raw_status not in _COMPLETE_STATUSES:
+            return True
+        if event.fallback != prev.fallback:
+            return True
+        if (
+            event.executed_route is not None
+            and prev.executed_route is not None
+            and event.executed_route != prev.executed_route
+        ):
+            return True
+        if event.work_kind == "retry" and prev_has_usage and event_has_usage and not same_timestamp:
+            return True
+        return False
+    if prev_has_usage and event_has_usage and event.fallback and not prev.fallback:
+        return True
+    return False
 
 
 def _merge_metric(events: list[_NormalizedRow], attr: str) -> Any:
@@ -702,41 +925,113 @@ def _merge_metric(events: list[_NormalizedRow], attr: str) -> Any:
     return chosen
 
 
+def _order_role_attempts(attempts: list[_AttemptSummary]) -> list[_AttemptSummary]:
+    tiers: dict[tuple[bool, int], list[_AttemptSummary]] = defaultdict(list)
+    for item in attempts:
+        tiers[(item.is_retry, item.attempt_num)].append(item)
+    ordered: list[_AttemptSummary] = []
+    for tier_key in sorted(tiers):
+        tier = tiers[tier_key]
+        if all(item.first_at is not None for item in tier):
+            tier.sort(key=lambda item: (item.first_at, item.fallback, item.status_rank, item.tiebreak, item.key))
+        else:
+            tier.sort(
+                key=lambda item: (
+                    item.fallback,
+                    item.status_rank,
+                    item.first_at is None,
+                    item.first_at if item.first_at is not None else 0.0,
+                    item.tiebreak,
+                    item.key,
+                )
+            )
+        ordered.extend(tier)
+    return ordered
+
+
 def _summarize_attempts(rows: list[_NormalizedRow]) -> list[_AttemptSummary]:
-    by_attempt: dict[tuple[str, ...], list[_NormalizedRow]] = defaultdict(list)
+    by_id: dict[str, list[_NormalizedRow]] = defaultdict(list)
+    by_anon: dict[tuple[str, str, int, bool], list[_NormalizedRow]] = defaultdict(list)
     for row in rows:
-        if _is_attempt_row(row):
-            by_attempt[_attempt_key(row)].append(row)
+        if not _is_attempt_row(row):
+            continue
+        if row.attempt_id is not None:
+            by_id[row.attempt_id].append(row)
+        else:
+            by_anon[(row.work_key or "", row.role or "", row.attempt, _is_retry_row(row))].append(row)
+
+    grouped_attempts: list[tuple[tuple[str, ...], list[_NormalizedRow]]] = []
+    for attempt_id, events in by_id.items():
+        grouped_attempts.append((("id", attempt_id), _order_same_role_rows(events)))
+    for (work_key, role, attempt_num, is_retry), events in by_anon.items():
+        ordered_bucket = _order_same_role_rows(events)
+        chunks: list[list[_NormalizedRow]] = []
+        for event in ordered_bucket:
+            if not chunks or _starts_new_anonymous_attempt(chunks[-1], event):
+                chunks.append([event])
+            else:
+                chunks[-1].append(event)
+        for idx, chunk in enumerate(chunks):
+            key = ("work", work_key, role, str(attempt_num), "1" if is_retry else "0", str(idx))
+            grouped_attempts.append((key, chunk))
 
     summaries: list[_AttemptSummary] = []
-    for key, events in by_attempt.items():
-        ordered = sorted(events, key=_row_sort_key)
-        first = ordered[0]
-        has_usage = any(
-            e.cost_usd is not None or e.tokens is not None or e.active_seconds is not None for e in ordered
-        )
-        executed_routes = tuple(dict.fromkeys(e.executed_route for e in ordered if e.executed_route is not None))
-        explicit_true = any(e.executed is True for e in ordered)
-        explicit_false = any(e.executed is False for e in ordered)
-        inferred_executed = bool(executed_routes) or has_usage or any(e.raw_status in _EXECUTED_STATUSES for e in ordered)
-        attempt_executed = True if explicit_true else (False if explicit_false and not inferred_executed else inferred_executed)
-        if not attempt_executed:
+    for key, ordered in grouped_attempts:
+        executed_events = [e for e in ordered if _event_executed(e)]
+        if not executed_events:
             continue
+        first = ordered[0]
+        executed_routes = tuple(dict.fromkeys(e.executed_route for e in executed_events if e.executed_route is not None))
+        usage_events = [e for e in ordered if e.executed is not False or _row_has_positive_usage(e)]
+        first_at = min((e.at for e in ordered if e.at is not None), default=None)
         summaries.append(
             _AttemptSummary(
                 key=key,
                 work_key=first.work_key or "",
                 role=first.role,
-                is_retry=any(e.attempt > 1 or e.work_kind == "retry" for e in ordered),
+                is_repair=any(_is_repair_row(e) for e in ordered),
+                is_split_parent=any(e.work_kind in _SPLIT_PARENT_KINDS for e in ordered),
+                is_retry=any(_is_retry_row(e) for e in ordered),
+                attempt_num=min(e.attempt for e in ordered),
+                fallback=any(e.fallback for e in ordered),
+                first_at=first_at,
+                status_rank=_STATUS_RANK.get(first.raw_status, 0),
                 executed_routes=executed_routes,
-                cost_usd=_merge_metric(ordered, "cost_usd"),
-                tokens=_merge_metric(ordered, "tokens"),
-                active_seconds=_merge_metric(ordered, "active_seconds"),
+                cost_usd=_merge_metric(usage_events, "cost_usd"),
+                tokens=_merge_metric(usage_events, "tokens"),
+                active_seconds=_merge_metric(usage_events, "active_seconds"),
                 queue_seconds=_merge_metric(ordered, "queue_seconds"),
-                order_key=_row_sort_key(first),
+                tiebreak=_row_tiebreak_key(first),
             )
         )
-    summaries.sort(key=lambda item: (item.order_key, item.key))
+    if all(item.first_at is not None for item in summaries):
+        summaries.sort(
+            key=lambda item: (
+                item.first_at,
+                item.is_repair,
+                not item.is_split_parent,
+                item.is_retry,
+                item.attempt_num,
+                item.fallback,
+                item.tiebreak,
+                item.key,
+            )
+        )
+    else:
+        summaries.sort(
+            key=lambda item: (
+                item.is_repair,
+                not item.is_split_parent,
+                item.is_retry,
+                item.attempt_num,
+                item.fallback,
+                item.first_at is None,
+                item.first_at if item.first_at is not None else 0.0,
+                item.status_rank,
+                item.tiebreak,
+                item.key,
+            )
+        )
     return summaries
 
 
@@ -760,21 +1055,39 @@ def _sum_attempt_costs(attempts: list[_AttemptSummary]) -> CostTotals:
     )
 
 
-def _select_original_assignment(ordered: list[_NormalizedRow]) -> tuple[str | None, str | None]:
-    candidates = [row for row in ordered if row.assigned_route is not None or row.assigned_arm is not None]
+def _select_original_assignment(rows: list[_NormalizedRow]) -> tuple[str | None, str | None]:
+    candidates = [row for row in rows if row.assigned_route is not None or row.assigned_arm is not None]
     if not candidates:
         return None, None
-    pool = sorted(
-        candidates,
-        key=lambda row: (
-            row.work_kind in _REPAIR_KINDS,
-            row.at is None,
-            row.at if row.at is not None else 0.0,
-            row.attempt,
-            row.fallback,
-            _row_sort_key(row),
-        ),
-    )
+    tiers: dict[tuple[bool, bool, int], list[_NormalizedRow]] = defaultdict(list)
+    for row in candidates:
+        tiers[(_is_repair_row(row), _is_retry_row(row), row.attempt)].append(row)
+    pool: list[_NormalizedRow] = []
+    for tier_key in sorted(tiers):
+        tier = tiers[tier_key]
+        if all(row.at is not None for row in tier):
+            tier.sort(
+                key=lambda row: (
+                    row.at,
+                    row.fallback,
+                    row.work_kind not in _SPLIT_PARENT_KINDS,
+                    _STATUS_RANK.get(row.raw_status, 0),
+                    _row_tiebreak_key(row),
+                )
+            )
+        else:
+            tier.sort(
+                key=lambda row: (
+                    row.work_kind not in _SPLIT_PARENT_KINDS,
+                    row.parent_id is not None,
+                    row.fallback,
+                    _STATUS_RANK.get(row.raw_status, 0),
+                    row.at is None,
+                    row.at if row.at is not None else 0.0,
+                    _row_tiebreak_key(row),
+                )
+            )
+        pool.extend(tier)
     first = pool[0]
     assigned_route = first.assigned_route
     assigned_arm = first.assigned_arm
@@ -814,7 +1127,7 @@ def _build_unit(project: str, allocation_key: str, rows: list[_NormalizedRow]) -
     required_keys = [work_key for work_key in sorted(by_work) if work_key not in split_parents]
     evaluated_keys = required_keys or sorted(by_work)
 
-    item_statuses = {work_key: by_work[work_key][-1].status for work_key in evaluated_keys}
+    item_statuses = {work_key: _latest_work_status(by_work[work_key]) for work_key in evaluated_keys}
     unsettled = any(row.unsettled_split for row in ordered)
     if not required_keys:
         if any(status == "lost" for status in item_statuses.values()):
@@ -836,7 +1149,7 @@ def _build_unit(project: str, allocation_key: str, rows: list[_NormalizedRow]) -
     for attempt in attempts:
         attempts_by_work_role[(attempt.work_key, attempt.role or "")].append(attempt)
     retries = sum(
-        sum(1 for idx, attempt in enumerate(group) if idx > 0 or attempt.is_retry)
+        sum(1 for idx, attempt in enumerate(_order_role_attempts(group)) if idx > 0 or attempt.is_retry)
         for group in attempts_by_work_role.values()
     )
     repairs = sum(

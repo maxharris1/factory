@@ -679,3 +679,242 @@ def test_dataclass_input_serialization_and_render():
     assert REPO_A in rendered
     assert REPO_B in rendered
     assert "total" in rendered
+
+
+def _route_row(work_key: int | str, **overrides: Any) -> RouteRow:
+    return RouteRow(project="acme/app", work_key=work_key, **overrides)
+
+
+def test_partial_timestamp_fallback_preserves_original_assignment_outcome_and_retry_count():
+    rows = [
+        _route_row(1, attempt=1, assigned_route="A", status="failed"),
+        _route_row(1, attempt=2, at=20, assigned_route="B", executed_route="B", fallback=True, status="complete"),
+    ]
+    for perm in itertools.permutations(rows):
+        report = eval_route_units.build(perm)
+        assert report.effective_units == 1
+        assert report.counts == UnitCounts(assigned=1, executed=1, complete=1, pending=0, lost=0, unknown=0)
+        unit = report.units[0]
+        assert unit.assigned_route == "A"
+        assert unit.status == "complete"
+        assert unit.retries == 1
+        assert unit.fell_back is True
+        assert unit.executed_routes == ("B",)
+
+    with_initial_route = [
+        _route_row(1, attempt=1, assigned_route="A", executed_route="A", status="failed"),
+        _route_row(1, attempt=2, at=20, assigned_route="B", executed_route="B", fallback=True, status="complete"),
+    ]
+    for perm in itertools.permutations(with_initial_route):
+        unit = eval_route_units.build(perm).units[0]
+        assert unit.assigned_route == "A"
+        assert unit.executed_routes == ("A", "B")
+        assert unit.status == "complete"
+        assert unit.retries == 1
+
+    same_attempt_partial = [
+        _route_row(1, attempt=1, assigned_route="A", status="assigned"),
+        _route_row(1, attempt=1, at=20, assigned_route="B", executed_route="B", fallback=True, status="complete"),
+    ]
+    for perm in itertools.permutations(same_attempt_partial):
+        unit = eval_route_units.build(perm).units[0]
+        assert unit.assigned_route == "A"
+        assert unit.status == "complete"
+
+    timed_primary_untimed_retry = [
+        _route_row(1, attempt=1, at=10, assigned_route="A", status="failed"),
+        _route_row(1, attempt=2, assigned_route="B", executed_route="B", fallback=True, status="running"),
+    ]
+    for perm in itertools.permutations(timed_primary_untimed_retry):
+        unit = eval_route_units.build(perm).units[0]
+        assert unit.assigned_route == "A"
+        assert unit.status == "pending"
+        assert unit.retries == 1
+
+    multi_role_timed = [
+        _route_row(1, role="plan", attempt=1, at=1, assigned_route="A", executed_route="A", status="failed"),
+        _route_row(1, role="plan", attempt=2, at=5, assigned_route="A", executed_route="A", status="complete"),
+        _route_row(1, role="build", attempt=1, at=10, assigned_route="A", executed_route="A", status="running"),
+    ]
+    for perm in itertools.permutations(multi_role_timed):
+        unit = eval_route_units.build(perm).units[0]
+        assert unit.status == "pending"
+        assert unit.retries == 1
+
+
+def test_explicit_and_implicit_retries_without_attempt_id_include_each_distinct_attempt_cost_once():
+    rows = [
+        _route_row(1, at=1, status="failed", cost_usd=1),
+        _route_row(1, at=2, work_kind="retry", status="complete", cost_usd=2),
+    ]
+    for perm in itertools.permutations(rows):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 2
+        assert report.costs.cost_usd == 3.0
+        assert report.units[0].retries == 1
+        assert report.units[0].status == "complete"
+
+    two_explicit_retries = [
+        _route_row(1, at=1, status="failed", cost_usd=1),
+        _route_row(1, at=2, work_kind="retry", status="failed", cost_usd=2),
+        _route_row(1, at=3, work_kind="retry", status="complete", cost_usd=3),
+    ]
+    for perm in itertools.permutations(two_explicit_retries):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 3
+        assert report.costs.cost_usd == 6.0
+        assert report.units[0].retries == 2
+        assert report.units[0].status == "complete"
+
+    fallback_without_retry_kind = [
+        _route_row(1, at=1, assigned_route="A", executed_route="A", status="failed", cost_usd=1),
+        _route_row(1, at=2, assigned_route="B", executed_route="B", fallback=True, status="complete", cost_usd=2),
+    ]
+    for perm in itertools.permutations(fallback_without_retry_kind):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 2
+        assert report.costs.cost_usd == 3.0
+        assert report.units[0].assigned_route == "A"
+        assert report.units[0].status == "complete"
+        assert report.units[0].retries == 1
+
+    single_attempt_lifecycle = [
+        _route_row(1, at=1, status="running"),
+        _route_row(1, at=2, status="complete", cost_usd=2),
+    ]
+    for perm in itertools.permutations(single_attempt_lifecycle):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 1
+        assert report.costs.cost_usd == 2.0
+        assert report.units[0].retries == 0
+
+
+def test_non_executed_rows_with_zero_usage_or_explicit_false_do_not_count_as_executed():
+    cancelled = eval_route_units.build([_route_row(1, status="cancelled", executed=False, cost_usd=0)])
+    assert cancelled.counts == UnitCounts(assigned=0, executed=0, complete=0, pending=0, lost=1, unknown=0)
+    assert cancelled.costs.distinct_attempts == 0
+
+    zero_usage_cancelled = eval_route_units.build(
+        [_route_row(1, status="cancelled", cost_usd=0, tokens=0, active_seconds=0, queue_seconds=10)]
+    )
+    assert zero_usage_cancelled.counts == UnitCounts(assigned=0, executed=0, complete=0, pending=0, lost=1, unknown=0)
+    assert zero_usage_cancelled.costs.distinct_attempts == 0
+
+    explicit_false_preflight = [
+        _route_row(1, status="failed", executed=False, cost_usd=0),
+        _route_row(2, status="timed_out", executed=False, queue_seconds=60),
+        _route_row(3, status="cancelled", executed=False, executed_route="A", cost_usd=0),
+    ]
+    preflight = eval_route_units.build(explicit_false_preflight)
+    assert preflight.counts == UnitCounts(assigned=0, executed=0, complete=0, pending=0, lost=3, unknown=0)
+    assert preflight.costs.distinct_attempts == 0
+
+    lifecycle_then_executed = [
+        _route_row(1, at=1, status="assigned", assigned_route="A", executed=False, cost_usd=0),
+        _route_row(1, at=2, status="complete", assigned_route="A", executed_route="A", cost_usd=1.5),
+    ]
+    for perm in itertools.permutations(lifecycle_then_executed):
+        report = eval_route_units.build(perm)
+        assert report.counts == UnitCounts(assigned=1, executed=1, complete=1, pending=0, lost=0, unknown=0)
+        assert report.costs.distinct_attempts == 1
+        assert report.costs.cost_usd == 1.5
+
+
+def test_parent_allocation_rejects_unresolved_parents_even_with_initiative_id():
+    siblings = [_route_row(k, work_kind="sibling", initiative_id="I", status="done") for k in range(5)]
+    for perm in itertools.permutations(siblings):
+        report = eval_route_units.build(perm, allocation_unit="parent")
+        assert report.effective_units == 0
+        assert len(report.unresolved) == 5
+        assert {item.reason for item in report.unresolved} == {"unresolved-parent"}
+
+    initiative_report = eval_route_units.build(siblings, allocation_unit="initiative")
+    assert initiative_report.effective_units == 1
+    assert initiative_report.unresolved == ()
+
+    other_child_kinds = [
+        _route_row(1, work_kind="split", initiative_id="I", status="done"),
+        _route_row(2, work_kind="repair", initiative_id="I", status="done"),
+        _route_row(3, work_kind="followup", initiative_id="I", status="done"),
+        _route_row(4, work_kind="follow-up", initiative_id="I", status="done"),
+    ]
+    other_report = eval_route_units.build(other_child_kinds, allocation_unit="parent")
+    assert other_report.effective_units == 0
+    assert len(other_report.unresolved) == 4
+    assert {item.reason for item in other_report.unresolved} == {"unresolved-parent"}
+
+    chained_repair = [
+        _route_row(10, work_kind="sibling", initiative_id="I", status="done"),
+        _route_row(20, work_kind="repair", repair_of=10, status="done"),
+    ]
+    for perm in itertools.permutations(chained_repair):
+        chained_report = eval_route_units.build(perm, allocation_unit="parent")
+        assert chained_report.effective_units == 0
+        assert len(chained_report.unresolved) == 2
+        assert {item.reason for item in chained_report.unresolved} == {"unresolved-parent"}
+
+
+def test_rejected_links_leave_independent_initiatives_separate():
+    base_rows = [
+        _route_row(10, parent_id=1, initiative_id="alpha", status="done"),
+        _route_row(2, initiative_id="beta", status="done"),
+    ]
+    assert eval_route_units.build(base_rows).effective_units == 2
+
+    conflicting_alpha = base_rows + [
+        _route_row(20, work_kind="repair", repair_of=10, parent_id=2, initiative_id="alpha", status="done")
+    ]
+    for perm in itertools.permutations(conflicting_alpha):
+        report = eval_route_units.build(perm)
+        assert report.effective_units == 2
+        assert report.counts == UnitCounts(assigned=0, executed=2, complete=2, pending=0, lost=0, unknown=1)
+        assert [(u.reason, u.work_key) for u in report.unresolved] == [("conflicting-parent", "20")]
+
+    conflicting_beta = base_rows + [
+        _route_row(20, work_kind="repair", repair_of=10, parent_id=2, initiative_id="beta", status="done")
+    ]
+    for perm in itertools.permutations(conflicting_beta):
+        report = eval_route_units.build(perm)
+        assert report.effective_units == 2
+        assert [(u.reason, u.work_key) for u in report.unresolved] == [("conflicting-parent", "20")]
+
+    root_level_conflict = [
+        _route_row(10, initiative_id="alpha", status="done"),
+        _route_row(2, initiative_id="beta", status="done"),
+        _route_row(20, work_kind="repair", repair_of=10, parent_id=2, initiative_id="alpha", status="done"),
+    ]
+    for perm in itertools.permutations(root_level_conflict):
+        report = eval_route_units.build(perm)
+        assert report.effective_units == 2
+        assert [(u.reason, u.work_key) for u in report.unresolved] == [("conflicting-parent", "20")]
+
+    self_cycle_repair = [
+        _route_row(2, initiative_id="beta", status="done"),
+        _route_row(20, work_kind="repair", repair_of=20, parent_id=2, initiative_id="alpha", status="done"),
+    ]
+    for perm in itertools.permutations(self_cycle_repair):
+        report = eval_route_units.build(perm)
+        assert report.effective_units == 1
+        assert [(u.reason, u.work_key) for u in report.unresolved] == [("parent-cycle", "20")]
+
+    conflicting_direct_parents = [
+        _route_row(1, initiative_id="alpha", status="done"),
+        _route_row(2, initiative_id="beta", status="done"),
+        _route_row(20, work_kind="sibling", parent_id=1, initiative_id="alpha", status="done"),
+        _route_row(20, work_kind="sibling", parent_id=2, initiative_id="alpha", status="done"),
+    ]
+    for perm in itertools.permutations(conflicting_direct_parents):
+        report = eval_route_units.build(perm)
+        assert report.effective_units == 2
+        assert [(u.reason, u.work_key) for u in report.unresolved] == [("conflicting-parent", "20")]
+
+    chained_on_rejected_repair = conflicting_alpha + [
+        _route_row(21, work_kind="repair", repair_of=20, initiative_id="alpha", status="done")
+    ]
+    for perm in itertools.permutations(chained_on_rejected_repair):
+        report = eval_route_units.build(perm)
+        assert report.effective_units == 2
+        assert [(u.reason, u.work_key) for u in report.unresolved] == [
+            ("conflicting-parent", "20"),
+            ("conflicting-parent", "21"),
+        ]
