@@ -49,7 +49,7 @@ from lib.dispatch.helpers import (
     retire_unclosed_restart,
     unlanded_close_heads,
 )
-from lib.dispatch.retry import _has_running_job
+from lib.dispatch.retry import _has_running_job, verified_handoff_head
 from lib.dispatch.types import (
     AlreadyDeferred,
     PollCycleFailed,
@@ -386,7 +386,16 @@ class PollMixin:
             for job in jobs:
                 problem = self._handoff_problem(ticket, job)
                 event = "handoff-unverified" if problem else "handoff-verified"
-                detail = problem or f"comment {job.handoff_comment_id} checked"
+                verified_head = (
+                    None
+                    if problem
+                    else verified_handoff_head(job, ticket, trusted=self._trusted)
+                )
+                detail = problem or (
+                    f"comment {job.handoff_comment_id} checked head={verified_head}"
+                    if verified_head is not None
+                    else f"comment {job.handoff_comment_id} checked"
+                )
                 with self._connect() as connection:
                     self._record_job_event(
                         connection, job, event, detail, self.queue.now()
