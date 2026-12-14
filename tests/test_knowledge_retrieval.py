@@ -1263,6 +1263,14 @@ def _evaluation_corpus(store: KnowledgeStore) -> tuple[list[EvalCase], list[Guid
 
 
 def test_evaluation_on_fixed_queries(tmp_path: Path) -> None:
+    subprocess.run(
+        [sys.executable, "-E", "-m", "tests.test_knowledge_retrieval", str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+    )
+
+
+def _evaluate_fixed_queries(tmp_path: Path) -> None:
     registry = _registry()
     store = _open_store(tmp_path)
     index_path = tmp_path / "retrieval.sqlite"
@@ -1644,3 +1652,7 @@ def test_candidate_fast_path_rejects_tampered_store_and_ignores_tampered_index_f
     assert packet.facts[0].links == ("https://example.com/live",)
     assert packet.omitted == 0
     assert packet.rendered_chars == len(expected_rendered)
+
+
+if __name__ == "__main__":
+    _evaluate_fixed_queries(Path(sys.argv[1]))
