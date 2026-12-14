@@ -44,14 +44,11 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     detail = detail_of(job)
     role_ctx = compact_role_context("fix", detail)
     qa = detail.get("qa_findings")
-    verdict = _revise_verdict_url(detail, facts)
-    if verdict is None and role_ctx is not None and role_ctx.fix_delta is not None:
-        verdict = stable_url(role_ctx.fix_delta.verdict_url) or next(
-            (link for item in role_ctx.fix_delta.open_findings if (link := stable_url(item.url)) is not None),
-            None,
-        )
+    origin = _current_instruction(detail, role_ctx)
+    verdict = comment_url(facts, origin)
+    has_non_verdict_instruction = isinstance(origin, str) and bool(origin.strip()) and verdict is None
     has_ctx_findings = role_ctx is not None and role_ctx.fix_delta is not None and bool(role_ctx.fix_delta.open_findings)
-    if _qa_only(detail):
+    if _qa_only(detail, origin):
         goal, lines, proof = _qa_fix(qa, facts)
         compact_tail = _compact_fix_context(role_ctx, facts) if role_ctx is not None else []
     elif detail.get("kind") == "reopen" and detail.get("source") == "review":
@@ -60,8 +57,14 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     elif detail.get("kind") == "reopen":
         goal, lines, proof = _reopen_fix(facts, _go_ask(verdict or "the approver's go"))
         compact_tail = _compact_fix_context(role_ctx, facts) if role_ctx is not None else []
-    elif verdict or has_ctx_findings:
+    elif verdict:
         goal, lines, proof = _review_fix(detail, facts, verdict, role_ctx=role_ctx)
+        compact_tail = []
+    elif has_non_verdict_instruction or _has_ci_evidence(detail, role_ctx):
+        goal, lines, proof = _ci_fix(detail, facts, role_ctx=role_ctx)
+        compact_tail = []
+    elif (fallback_verdict := _fallback_verdict_url(role_ctx)) or has_ctx_findings:
+        goal, lines, proof = _review_fix(detail, facts, fallback_verdict, role_ctx=role_ctx)
         compact_tail = []
     else:
         goal, lines, proof = _ci_fix(detail, facts, role_ctx=role_ctx)
@@ -73,19 +76,40 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     )
 
 
-def _qa_only(detail: dict[str, object]) -> bool:
+def _qa_only(detail: dict[str, object], origin: object = None) -> bool:
     qa = detail.get("qa_findings")
-    return isinstance(qa, dict) and qa.get("link") == detail.get("instruction")
+    current = detail.get("instruction") if origin is None else origin
+    return isinstance(qa, dict) and qa.get("link") == current
 
 
-def _revise_verdict_url(detail: dict[str, object], facts: dict) -> str | None:
+def _current_instruction(detail: dict[str, object], role_ctx: RoleContext | None = None) -> object:
     instructions = evidence_part(detail, "instructions")
-    origin = (
-        instructions.get("prior_instruction")
-        if instructions.get("cause") == "answers"
-        else detail.get("instruction")
+    if instructions.get("cause") == "answers":
+        return instructions.get("prior_instruction")
+    origin = detail.get("instruction")
+    if origin is None and role_ctx is not None and role_ctx.fix_delta is not None:
+        return role_ctx.fix_delta.instruction
+    return origin
+
+
+def _has_ci_evidence(detail: dict[str, object], role_ctx: RoleContext | None) -> bool:
+    ci = evidence_part(detail, "ci")
+    if ci.get("failed_checks") or ci.get("runs") or ci.get("jobs"):
+        return True
+    return (
+        role_ctx is not None
+        and role_ctx.fix_delta is not None
+        and bool(role_ctx.fix_delta.ci_failures)
     )
-    return comment_url(facts, origin)
+
+
+def _fallback_verdict_url(role_ctx: RoleContext | None) -> str | None:
+    if role_ctx is None or role_ctx.fix_delta is None:
+        return None
+    return stable_url(role_ctx.fix_delta.verdict_url) or next(
+        (link for item in role_ctx.fix_delta.open_findings if (link := stable_url(item.url)) is not None),
+        None,
+    )
 
 
 def _open_findings(detail: dict[str, object]) -> list[dict[str, object]]:
@@ -325,7 +349,7 @@ def _ci_fix(
     checks = [name for name in ci.get("failed_checks") or () if isinstance(name, str)]
     if not checks and ctx_jobs:
         checks = [str(item["check"]) for item in ctx_jobs]
-    instruction = str(detail.get("instruction") or "")
+    instruction = str(_current_instruction(detail, role_ctx) or "")
     if not checks and instruction.startswith("failed: "):
         checks = [name for name in instruction.removeprefix("failed: ").split(", ") if name]
     runs = [run for run in ci.get("runs") or () if isinstance(run, list) and len(run) == 2]

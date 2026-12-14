@@ -698,7 +698,7 @@ class VerdictFinding:
 
 
 def _one_line(text: str) -> str:
-    return " ".join(text.split())
+    return " ".join(line.strip() for line in text.splitlines() if line.strip())
 
 
 def _round_heading(round_text: str | None, verdict: str) -> str:

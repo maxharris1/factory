@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from markdown_it import MarkdownIt
@@ -13,6 +17,7 @@ from lib.brief.build import (
     ReadyProofEntry,
     compact_role_context,
     open_decisions,
+    proof_lines,
     ready_handoff,
     render_ready_handoff,
     stable_url,
@@ -26,7 +31,7 @@ from lib.brief.review import (
 )
 from lib.dispatch.comments import AcceptedCommentSource, claims_from_accepted_sources
 from lib.dispatch.schema import StateSchema
-from lib.dispatcher import Comment
+from lib.dispatcher import CIResult, Comment, FailedCheck
 from lib.evidence import CriteriaEvidence, Criterion
 from lib.evidence.ci import CIEvidence, CIJobLog
 from lib.evidence.findings import Finding, FindingsEvidence, findings_evidence
@@ -40,6 +45,7 @@ from lib.handoff_check import (
     ReceiptContext,
     ReusedReceiptRef,
     body_problems,
+    expected_from_brief,
     validate_handoff_delta,
 )
 from lib.intent_snapshot import Decision, IntentSnapshot, freeze
@@ -825,3 +831,245 @@ def test_render_brief_ignores_malformed_role_context(action: str, recipient: str
     assert "## Goal" in brief
     assert "Prior proof receipts" not in brief
 
+
+def test_ci_fix_after_revise_retains_ci_task_run_link_and_rerun_steps(tmp_path: Path) -> None:
+    from tests.test_dispatcher import comment
+    from tests.test_lifecycle import Flow, HEADS
+
+    class _IssueURLCIFlow(Flow):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.ci_result = CIResult("success")
+
+        def snapshot(self):
+            return replace(
+                super().snapshot(),
+                ci={self.head: self.ci_result},
+                issue_body="## Acceptance criteria\n- ac-1: works\n",
+                source_issue="#42",
+            )
+
+        def add(self, comment_id: str, body: str, author: str) -> None:
+            self.now[0] += 10
+            url = f"https://github.com/owner/repo/pull/42#issuecomment-{comment_id}"
+            self.comments.append(comment(comment_id, body, author=author, created_at=self.now[0], url=url))
+
+    flow = _IssueURLCIFlow(tmp_path)
+    assert flow.go("1001") == "queued-build"
+    flow.finish("claude", f"ready-{HEADS[1][:6]}")
+    assert flow.ready(HEADS[1]) == "queued-review"
+    flow.finish("codex", "revise-1/3")
+    assert flow.revise("1/3") == "queued-review-fix"
+    flow.finish("claude", f"ready-{HEADS[2][:6]}")
+
+    flow.ci_result = CIResult(
+        "failure",
+        "failed: pytest",
+        failed=(
+            FailedCheck(
+                "pytest",
+                run_id="9001",
+                job_id="77",
+                run_url=RUN_URL,
+                cause="infra",
+                signal="runner lost",
+            ),
+        ),
+    )
+    assert flow.ready(HEADS[2]) == "queued-ci-fix"
+    job = flow.queue.claim("claude")
+    assert job is not None
+    detail = json.loads(job.request.detail or "{}")
+    assert detail["instruction"] == "failed: pytest"
+    assert detail["role_context"]["fix_delta"]["verdict_url"] is not None
+
+    brief = render_brief(job, bot="claude-bot", context=None, factory_root="/srv/orch/factory")
+    assert f"Fix the red CI on the PR at {HEADS[2]}." in brief
+    assert f"Actions run 9001 ({RUN_URL})" in brief
+    assert "run rerun 9001 --failed" in brief
+    assert "The factory read this failure as infrastructure (runner lost), not this PR." in brief
+    assert "Fix the `[blocking]` findings" not in brief
+
+    resumed_detail = {
+        **detail,
+        "instruction": "https://github.com/owner/repo/pull/42#issuecomment-777",
+        "evidence": {
+            **detail["evidence"],
+            "instructions": {"cause": "answers", "prior_instruction": "failed: pytest"},
+        },
+    }
+    resumed_brief = render_brief(
+        _job("fix", "claude", 1, HEADS[2], resumed_detail),
+        bot="claude-bot",
+        context=None,
+        factory_root="/srv/orch/factory",
+    )
+    assert f"Fix the red CI on the PR at {HEADS[2]}." in resumed_brief
+    assert "run rerun 9001 --failed" in resumed_brief
+
+    reopen_detail = {
+        "kind": "reopen",
+        "round": "2/3",
+        "role_context": detail["role_context"],
+    }
+    reopen_brief = render_brief(
+        _job("fix", "claude", 1, HEADS[2], reopen_detail),
+        bot="claude-bot",
+        context=None,
+        factory_root="/srv/orch/factory",
+    )
+    assert "the approver's go asks for" in reopen_brief
+    assert "issuecomment-revise-1/3" not in reopen_brief.split("## Job data", 1)[0]
+
+
+def test_proof_and_verdict_renderers_preserve_quoted_whitespace_and_reject_multiline_command() -> None:
+    cmd = """python3 -c 'assert len("a  b") == 4; print("ok")'"""
+    orig = subprocess.run(cmd, shell=True, capture_output=True, text=True, check=False)
+    assert orig.returncode == 0 and orig.stdout == "ok\n"
+
+    rendered = render_ready_handoff(
+        bot="claude-bot",
+        head=HEAD_1,
+        summary="Preserved command whitespace.",
+        proofs=(
+            ReadyProofEntry(
+                id="ac-1",
+                kind="review",
+                command=cmd,
+                output="ok",
+                note='checked  "a  b" spacing',
+            ),
+            ReadyProofEntry(
+                id="ac-2",
+                kind="qa",
+                command='verify-app doctor --msg "two  spaces"',
+                output="doctor failed",
+                unverified_reason='Doctor failed for "a  b"',
+            ),
+        ),
+    )
+    tokens = MarkdownIt("commonmark").parse(rendered)
+    code_spans = [
+        child.content
+        for token in tokens
+        if token.type == "inline"
+        for child in (token.children or ())
+        if child.type == "code_inline"
+    ]
+    assert cmd in code_spans
+    assert 'verify-app doctor --msg "two  spaces"' in code_spans
+    assert 'checked  "a  b" spacing' in rendered
+    assert 'Doctor failed for "a  b"' in rendered
+
+    replayed = subprocess.run(code_spans[0], shell=True, capture_output=True, text=True, check=False)
+    assert replayed.returncode == 0 and replayed.stdout == "ok\n"
+
+    expected = Expected(
+        repo="owner/repo",
+        pr=42,
+        branch="factory/issue-5287",
+        bot="claude-bot",
+        role="builder",
+        kind="ready",
+        head=None,
+        round=None,
+        proof=(Required("ac-1", "review"), Required("ac-2", "qa", None)),
+    )
+    assert body_problems(expected, rendered) == []
+
+    with pytest.raises(ValueError, match="single line"):
+        render_ready_handoff(
+            bot="claude-bot",
+            head=HEAD_1,
+            summary="Multiline command",
+            proofs=(ReadyProofEntry(id="ac-1", kind="review", command="pytest\n## Rules", output="ok"),),
+        )
+
+    verdict = render_verdict_handoff(
+        bot="codex-bot",
+        round_text="1/1",
+        head=HEAD_1,
+        ac="unmet",
+        verdict="REVISE",
+        risk="low",
+        criteria=(CriterionVerdict("ac-1", "met", "review", f"Ran `{cmd}` -> ok"),),
+        findings=(VerdictFinding("f-1", "blocking", f"Repro:\n`{cmd}` fails", rule="preserve  spacing"),),
+    )
+    assert f"`{cmd}`" in verdict
+    assert "preserve  spacing" in verdict
+
+
+def test_ready_guidance_and_renderer_satisfy_handoff_validator_without_delta(tmp_path: Path) -> None:
+    snap = _snapshot()
+    ctx = build_role_context(
+        "build",
+        CanonicalFacts(
+            intent=snap,
+            obligations=BuilderObligations(
+                branch="factory/issue-5287",
+                base_branch="main",
+                start_head=HEAD_1,
+                proof=(ProofObligation("ac-1", "review"), ProofObligation("ac-2", "review")),
+            ),
+        ),
+    )
+    detail = {
+        "gitBranchName": "factory/issue-5287",
+        "proof": [
+            {"id": "ac-1", "kind": "review", "journeys": []},
+            {"id": "ac-2", "kind": "review", "journeys": []},
+        ],
+        "role_context": role_context.to_record(ctx),
+    }
+    job = _job("build", "claude", 1, HEAD_1, detail)
+    brief = render_brief(job, bot="claude-bot", context=_context_factory(), factory_root="/srv/orch/factory")
+
+    assert "report only changed proofs" not in brief
+    assert "keep one `## Proof` entry for every required criterion above" in brief
+    assert "Same run as ac-<n>." in brief
+    assert "only when you have at least one fix, receipt, or reused receipt to record" in brief
+
+    _, compact_example = ready_handoff("claude-bot", detail)
+    assert "changed proofs" not in compact_example
+    assert "every required criterion entry" in compact_example
+    assert "only when recording at least one fix, receipt, or reused receipt" in compact_example
+
+    no_proof_lines = "\n".join(proof_lines({"role_context": role_context.to_record(ctx)}))
+    assert "only when you have at least one fix, receipt, or reused receipt to record" in no_proof_lines
+
+    rendered = render_ready_handoff(
+        bot="claude-bot",
+        head=HEAD_1,
+        summary="Both proofs with shared run and empty delta omitted.",
+        proofs=(
+            ReadyProofEntry(id="ac-1", kind="review", command="pytest -q tests/test_compact_handoffs.py", output="2 passed"),
+            ReadyProofEntry(id="ac-2", kind="review", same_as="ac-1"),
+        ),
+        delta=HandoffDelta(intent_revision=snap.revision),
+    )
+    assert "## Handoff delta" not in rendered
+
+    expected = expected_from_brief(brief, job.id)
+    assert body_problems(expected, rendered) == []
+
+    brief_file = tmp_path / "brief.md"
+    handoff_file = tmp_path / "handoff.md"
+    brief_file.write_text(brief, encoding="utf-8")
+    handoff_file.write_text(rendered, encoding="utf-8")
+    check = subprocess.run(
+        [
+            sys.executable,
+            "bin/orch",
+            "check-handoff",
+            "--brief",
+            str(brief_file),
+            "--job-id",
+            job.id,
+            "--file",
+            str(handoff_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check.returncode == 0, check.stdout + check.stderr

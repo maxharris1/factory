@@ -186,7 +186,7 @@ def proof_lines(detail: dict[str, object], factory_root: str | None = None) -> l
     if not items:
         if ctx is None:
             return []
-        return [_compact_ready_guidance(ctx), check_handoff_line(factory_root)]
+        return [_compact_ready_guidance(ctx, has_required_proof=False), check_handoff_line(factory_root)]
     lines = [
         "The ready's `## Proof` section has one entry for each criterion id below.",
         "Give each entry the smallest check that decides it: a runnable command and its output, "
@@ -204,7 +204,7 @@ def proof_lines(detail: dict[str, object], factory_root: str | None = None) -> l
         fenced(PROOF_EXAMPLE),
     ]
     if ctx is not None:
-        lines.append(_compact_ready_guidance(ctx))
+        lines.append(_compact_ready_guidance(ctx, has_required_proof=True))
     lines.append(check_handoff_line(factory_root))
     return lines
 
@@ -231,8 +231,10 @@ def ready_handoff(bot: str, detail: Mapping[str, object] | None = None) -> tuple
     ctx = compact_role_context("build", detail) or compact_role_context("fix", detail)
     if ctx is not None:
         example = (
-            "What changed, changed proofs with stable links, any open decisions with stable links, "
-            "and `## Handoff delta` (without repeating the ticket packet or unchanged logs)."
+            "What changed, the Proof above (keeping every required criterion entry, allowing shared "
+            "runs and stable links), any open decisions with stable links, and `## Handoff delta` "
+            "only when recording at least one fix, receipt, or reused receipt "
+            "(without repeating the ticket packet or unchanged logs)."
         )
         return header, example
     example = "What changed, the Proof above, and anything left open."
@@ -393,25 +395,48 @@ def prior_failed_attempt_lines(attempts: Sequence[AttemptRecord]) -> list[str]:
     ]
 
 
-def _compact_ready_guidance(ctx: RoleContext) -> str:
-    return (
-        "Follow-up handoff format: report only changed proofs with stable links, list any open decisions "
-        "with stable links, and include a `## Handoff delta` JSON block for intent revision "
-        f"`{ctx.intent.revision}` instead of repeating the ticket packet or unchanged logs."
+def _compact_ready_guidance(ctx: RoleContext, *, has_required_proof: bool = True) -> str:
+    proof_rule = (
+        "keep one `## Proof` entry for every required criterion above (unchanged `review` entries "
+        "may reuse an earlier valid entry with `Same run as ac-<n>.` or reference a shared "
+        "verification run, and add stable links where available)"
+        if has_required_proof
+        else "link changed proofs with stable links"
     )
+    return (
+        f"Follow-up handoff format: {proof_rule}, list any open decisions with stable links, "
+        f"and include a `## Handoff delta` JSON block for intent revision `{ctx.intent.revision}` "
+        "only when you have at least one fix, receipt, or reused receipt to record "
+        "(without repeating the ticket packet or unchanged logs)."
+    )
+
+
+def _single_line(text: str) -> str:
+    return " ".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def _format_command(command: str | None) -> str:
+    if not command:
+        return ""
+    stripped = command.strip()
+    if not stripped:
+        return ""
+    if len(stripped.splitlines()) > 1:
+        raise ValueError("ReadyProofEntry.command must be a single line")
+    return command_code(stripped)
 
 
 def _format_proof_entry(entry: ReadyProofEntry) -> str:
     link = stable_url(entry.link)
     link_part = f" ({link})" if link is not None else ""
-    note = " ".join(entry.note.split()) if entry.note else ""
+    note = _single_line(entry.note) if entry.note else ""
     note_part = f" {note}" if note else ""
     if entry.same_as:
         return f"- {entry.id} ({entry.kind}): Same run as {entry.same_as}.{note_part}{link_part}"
     journeys_part = f" (journeys: {', '.join(entry.journeys)})" if entry.journeys else ""
-    cmd = command_code(" ".join(entry.command.split())) if entry.command else ""
+    cmd = _format_command(entry.command)
     if entry.unverified_reason is not None:
-        reason = " ".join(entry.unverified_reason.split()).rstrip(":")
+        reason = _single_line(entry.unverified_reason).rstrip(":")
         lead = f"- {entry.id} ({entry.kind}): unverified. {reason}: {cmd}{link_part}"
     else:
         lead = f"- {entry.id} ({entry.kind}): {cmd}{journeys_part}{note_part}{link_part}"
@@ -451,8 +476,8 @@ def render_ready_handoff(
     if decision_block:
         parts.append("## Open decisions\n" + "\n".join(decision_block))
     if risks:
-        parts.append("## Unresolved risks\n" + "\n".join(f"- {' '.join(r.split())}" for r in risks if r.strip()))
-    if delta is not None:
+        parts.append("## Unresolved risks\n" + "\n".join(f"- {_single_line(r)}" for r in risks if r.strip()))
+    if delta is not None and (delta.fixes or delta.receipts or delta.reused_receipts):
         from lib.handoff_check import format_handoff_delta
 
         parts.append(format_handoff_delta(delta).rstrip())
