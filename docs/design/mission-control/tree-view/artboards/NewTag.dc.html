@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tag for something the factory does not have yet</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+</style>
+</helmet>
+<span title="{{ tip }}" style="display: inline-block; padding: 0 6px; border: 1px dashed #8b93b8; color: #c0caf5; font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-size: 10px; line-height: 1.6; font-weight: 500; letter-spacing: 0.06em; text-transform: uppercase; white-space: nowrap">+ {{ label }}</span>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"kind":{"editor":"enum","options":["data","control"],"default":"data"},"$preview":{"width":96,"height":40}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var control = String(this.props.kind || 'data') === 'control';
+    return {
+      label: control ? 'new control' : 'new data',
+      tip: control ? 'An action the dashboard does not accept today' : 'Data the factory does not record or publish today'
+    };
+  }
+}
+</script>
+</body>
+</html>
