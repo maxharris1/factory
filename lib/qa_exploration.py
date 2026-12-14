@@ -87,8 +87,8 @@ def offer(
         return Unavailable("not requested")
     if kind != "head":
         return Unavailable(f"{kind} lanes do not explore")
-    if manifest is None:
-        return Unavailable("no environment manifest")
+    if manifest is None or not manifest.complete:
+        return Unavailable("no complete environment manifest")
     statuses = {cap.name: cap.status for cap in manifest.capabilities}
     if qa.fixtures_load is None or statuses.get(FIXTURES) != MEASURED:
         return Unavailable("fixture reset is not measured")
@@ -108,10 +108,8 @@ def offer(
 def _charter(found: Config, scenario: LaneScenario, lane: str, budget: Budget) -> Charter:
     steps = " ".join(scenario.steps)
     target = Scenario(scenario.id, scenario.criterion, steps, scenario.pass_test, scenario.pack, scenario.save)
-    return charter(
-        Intent(target, f"{scenario.criterion} {steps}", found.consequences, found.fixtures, lane, found.action),
-        budget,
-    )
+    text = f"{scenario.criterion} {steps} {scenario.pass_test}"
+    return charter(Intent(target, text, found.consequences, found.fixtures, lane, found.action), budget)
 
 
 def brief_section(found: Offer, timeout_minutes: int) -> str:

@@ -73,13 +73,23 @@ def _probe_ids(brief: str) -> set[str]:
     return {probe.id for probe in CATALOG if f"`{probe.id}`" in section}
 
 
-def _offer(tmp_path: Path, raw: object, *, kind: str = "head", manifest: bool = True):
+def _offer(
+    tmp_path: Path,
+    raw: object,
+    *,
+    kind: str = "head",
+    manifest: bool = True,
+    complete: bool = True,
+    scenario: LaneScenario | None = None,
+):
     qa = replace(Lab(tmp_path / "lab").run.thread.base.factory.qa, fixtures_load="make seed", timeout_minutes=10)
     found = build_manifest(
         probe_job_for("claude-cloud", qa, "lane-1", "run", browser=True),
-        Observations((caps.Capability(caps.FIXTURES, caps.MEASURED),), (), (), True, ()), (), origin="dispatched",
+        Observations((caps.Capability(caps.FIXTURES, caps.MEASURED),), (), (), complete, ()), (), origin="dispatched",
     ) if manifest else None
-    scenarios = [LaneScenario("s-1", LIST_SCENARIO["criterion"], (LIST_SCENARIO["steps"],), "shown", "demo", ())]
+    scenarios = [scenario or LaneScenario(
+        "s-1", LIST_SCENARIO["criterion"], (LIST_SCENARIO["steps"],), "shown", "demo", ()
+    )]
     return qa_exploration.offer(qa_exploration.config(raw), scenarios, found, qa, kind=kind)
 
 
@@ -106,6 +116,23 @@ def test_unmeasured_fixture_capability_offers_nothing(
 def test_missing_manifest_offers_nothing(tmp_path: Path) -> None:
     assert isinstance(_offer(tmp_path, EXPLORE, manifest=False), qa_exploration.Unavailable)
     assert _brief(tmp_path / "offered", EXPLORE, status=None) == _brief(tmp_path / "plain", status=None)
+
+
+def test_incomplete_probe_stream_offers_nothing(tmp_path: Path) -> None:
+    assert isinstance(_offer(tmp_path / "done", EXPLORE), qa_exploration.Offer)
+    assert isinstance(_offer(tmp_path / "cut", EXPLORE, complete=False), qa_exploration.Unavailable)
+
+
+def test_journey_scenario_charters_from_its_pass_test(tmp_path: Path) -> None:
+    journey = LaneScenario(
+        "s-1", "ac-1", ("Follow journey `upload-file` in the features/ folder beside the verify skill.",),
+        LIST_SCENARIO["steps"], "demo", (),
+    )
+    offered = _offer(tmp_path, EXPLORE, scenario=journey)
+    assert isinstance(offered, qa_exploration.Offer)
+    assert {probe.id for charter in offered.charters for probe in charter.probes} == {
+        "list-last-item", "list-page-edge", "list-filter-clear", "list-refresh-while-scrolled",
+    }
 
 
 def test_budget_over_half_the_lane_timeout_offers_nothing(tmp_path: Path) -> None:
