@@ -5,6 +5,8 @@ import re
 import time
 from pathlib import Path
 
+import pytest
+
 from lib import dashboard_cli
 from lib.dashboard import render_pages, render_static_assets, tickets_json
 from tests.dashboard_test_support import needs_node, run_harness
@@ -81,7 +83,8 @@ def _row_whens(panel_html: str) -> list[str]:
 
 
 def _buttons(panel_html: str) -> list[tuple[str, str]]:
-    return [(a, _text(label)) for a, label in re.findall(r"<button([^>]*)>(.*?)</button>", panel_html, re.S)]
+    rows = panel_html.split('<div class="tb-controls">', 1)[0]
+    return [(a, _text(label)) for a, label in re.findall(r"<button([^>]*)>(.*?)</button>", rows, re.S)]
 
 
 @needs_node
@@ -244,3 +247,49 @@ def test_non_waiting_ticket_keeps_span_sentence_and_renders_rows_without_buttons
     whens = _row_whens(panel)
     assert is_open and 'class="jd-next"' not in panel and whens and all(w.startswith("If ") for w in whens), whens
     assert _buttons(panel) == [] and any(to in panel for to in ("ship", "fixing"))
+
+
+def _controls(markup: str) -> list[str]:
+    return sorted(_text(label) for label in re.findall(r"<(?:button|summary)[^>]*>(.*?)</(?:button|summary)>", markup, re.S))
+
+
+def _hero_and_band_controls(markup: str) -> tuple[list[str], list[str]]:
+    hero = markup.split('<section class="jd-hero"', 1)[1].split('<div class="st-cols"', 1)[0]
+    _, panel = _next_panel(markup)
+    band = panel.split('<div class="tb-controls">', 1)
+    return _controls(hero), _controls(band[1]) if len(band) > 1 else []
+
+
+def _with_factory_hold(snap: dict) -> dict:
+    snap["projects"] = [{"repo": "maxharris1/factory", "status": "ok", "tracker": "github", "hold": {
+        "label": "factory:hold", "label_hash": "a1b2c3d4e5f60718"}}]
+    return snap
+
+
+@needs_node
+@pytest.mark.parametrize("signed_in", [True, False])
+@pytest.mark.parametrize(("ticket", "state", "stop"), [("4", "fixing", True), ("6", "stuck", False),
+                                                       ("7", "awaiting-ok", False)])
+def test_next_section_offers_the_same_controls_as_the_hero(
+    tmp_path: Path, ticket: str, state: str, stop: bool, signed_in: bool
+) -> None:
+    snap = _with_factory_hold(_held_snapshot(tmp_path))
+    assert next(t for t in snap["tickets"] if t["ticket_id"] == ticket)["state"] == state
+    session = {"signed_in": True, "login": "max", "csrf": "x"} if signed_in else {"signed_in": False}
+    out = _run_band(tmp_path / "run", snap, _query(f"maxharris1/factory#{ticket}"),
+                    [["click", {"attr": {"data-band": "next"}}], ["settle", None]],
+                    api={"/api/session": {"status": 200, "body": session},
+                         "/api/label/state": {"status": 200, "body": {"on": False, "label": "factory:hold"}}})
+    hero, band = _hero_and_band_controls(out["html"]["storyview"])
+    assert band == hero
+    assert f"Comment on PR #{ticket}…" in band and "Hold" in " ".join(band)
+    assert ("Stop this job" in band) == (stop and signed_in)
+
+
+@needs_node
+def test_stop_from_the_next_section_asks_to_confirm_there(tmp_path: Path) -> None:
+    snap = _held_snapshot(tmp_path)
+    out = _run_band(tmp_path, snap, _query("maxharris1/factory#4"),
+                    [["click", {"attr": {"data-band": "next"}}], ["click", {"button": "Stop this job"}]])
+    is_open, panel = _next_panel(out["html"]["storyview"])
+    assert is_open and "Stop this job?" in _text(panel) and [s for s in out["steps"] if "post" in s] == []

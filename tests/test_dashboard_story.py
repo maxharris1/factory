@@ -857,7 +857,8 @@ def _with_label_api(harness: str) -> str:
         "      const btn = pick({cls: 'st-hold'});\n"
         "      const note = find(body, n => n.className.split(' ').includes('st-hold-note'));\n"
         "      const out = find(body, n => n.className.split(' ').includes('st-hold-out'));\n"
-        "      const actions = find(body, n => n.className.split(' ').includes('st-actions'));\n"
+        "      const actions = find(body, n => n.className.split(' ').includes('st-actions') &&\n"
+        "        n.parentNode.className.split(' ').includes('st-aside'));\n"
         "      const tiles = actions && actions.parentNode && actions.parentNode.children[0];\n"
         "      steps.push({label: btn ? btn.textContent : null, disabled: btn ? btn.getAttribute('disabled') : null,\n"
         "        note: note ? note.textContent : null, status: out ? out.textContent : null,\n"
@@ -923,6 +924,7 @@ def _hold_button(markup: str) -> str:
 
 
 def _aside_order(markup: str) -> None:
+    markup = markup[markup.index('class="jd-hero"'):]
     aside = markup.index('class="st-aside"')
     tiles = markup.index('class="jd-tiles"')
     actions = markup.index('class="st-actions"')
