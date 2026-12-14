@@ -54,8 +54,12 @@ from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import unquote
 
+from lib import qa_capabilities
+from lib.factory_md import QaConfig
 from lib.harness_env import account_environ
 from lib.machines_yml import MachinesConfig, is_placeholder
+from lib.qa_capabilities import APP_SERVICES, DATASTORE, UNAVAILABLE, Capability
+from lib.qa_observations import ProbeJob, needs_docker
 from lib.qa_runners import (
     AgentInfo,
     AgentStatus,
@@ -97,6 +101,11 @@ from lib.remote import (
 from lib.worktrees import WorktreeError, check_remote_url
 
 RUNNER_NAME = "claude-cloud"
+_DOCKER_LIMITATION = "Claude cloud has no Docker daemon. Use Docker-free boot, doctor and seed commands."
+CLAUDE_CLOUD_LIMITS: Mapping[str, str] = MappingProxyType(
+    {APP_SERVICES: _DOCKER_LIMITATION, DATASTORE: _DOCKER_LIMITATION}
+)
+
 CONFIG_DIR_ENV = "ORCH_QA_CLAUDE_CONFIG_DIR"
 ENVIRONMENTS_ENV = "ORCH_QA_CLAUDE_ENVIRONMENTS"
 WORK_ROOT_ENV = "ORCH_QA_CLAUDE_WORK_ROOT"
@@ -234,6 +243,22 @@ _SESSION_NOT_FOUND_PATTERNS = (
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def claude_probe_job(qa: QaConfig, lane: str, run_id: str, *, browser: bool) -> ProbeJob:
+    docker_needed = needs_docker(qa)
+    probes = []
+    limitations = []
+    for name, needed in qa_capabilities.describe(qa, browser=browser).items():
+        if not needed:
+            continue
+        if docker_needed and name in CLAUDE_CLOUD_LIMITS:
+            limitations.append(Capability(name, UNAVAILABLE, CLAUDE_CLOUD_LIMITS[name]))
+        else:
+            probes.append(name)
+    return ProbeJob(
+        lane=lane, run_id=run_id, runner=RUNNER_NAME, probes=tuple(probes), limitations=tuple(limitations)
+    )
 
 
 def _thread_lock_for(lock_path: Path) -> threading.Lock:

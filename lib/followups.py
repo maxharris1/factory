@@ -41,7 +41,8 @@ _SPLIT_FROM = re.compile(r"^Split from #(\d+)\b")
 _SPLIT_LINK = re.compile(r"<!-- orch-split-link plan=\S+ -->")
 _SPLIT_INTO = re.compile(r"^\W{0,4}Split into #(\d+)\b", re.IGNORECASE)
 _MARKDOWN = MarkdownIt("commonmark")
-_LEADING_TAG = re.compile(r"\s*[0-9]+[.)]\s+\[follow-up\]", re.IGNORECASE)
+_LEADING_TAG = re.compile(r"\s*([0-9]+)[.)]\s+\[follow-up\]", re.IGNORECASE)
+_FINDING_ID = re.compile(r"[*_`]*(f-[1-9][0-9]*)\b", re.IGNORECASE)
 _CUT_NOTE = "Some findings were cut to fit GitHub's issue size limit; the verdict has them all."
 _CITED_FILE = re.compile(
     r"(?<![\w/.:@-])(?=[\w./@-]*[A-Za-z])(?:[\w.@-]+/)+[\w.@-]*[\w-](?![\w/@-]|#\d)|"
@@ -213,12 +214,10 @@ def followup_issue(
     title = f"Follow-ups from #{pr} r{round_number}"
     files = dict.fromkeys(match.group(0) for finding in findings for match in _CITED_FILE.finditer(finding))
     touches = f"Touches: {', '.join(files)}\n" if files else ""
-    criteria = "".join(f"- Finding {n} below is fixed.\n" for n in range(1, len(findings) + 1))
     head = (
         f"Follow-up findings from the round {round_number} review verdict on "
         f"{repo}#{pr}: {verdict_url}\nBlocked by: #{pr}\n\n"
         f"Plan first: no\nDepends on: #{pr}\nRisk: {risk}\nConflicts with: none\n{touches}\n"
-        f"## Acceptance criteria\n\n{criteria}\n## Findings\n\n"
     )
     return title, _with_findings(head, findings, comment_id)
 
@@ -233,20 +232,43 @@ def followup_addition(
 ) -> str:
     head = (
         f"Follow-up findings from the round {round_number} review verdict on "
-        f"{repo}#{pr}: {verdict_url}\n\n## Findings\n\n"
+        f"{repo}#{pr}: {verdict_url}\n\n"
     )
     return _with_findings(head, findings, comment_id)
 
 
+def _followup_entries(findings: tuple[str, ...]) -> str:
+    entries: dict[str, str] = {}
+    for finding in findings:
+        tag = _LEADING_TAG.match(finding)
+        text = (finding[tag.end():] if tag else finding).strip()
+        if text in entries:
+            continue
+        finding_id = _FINDING_ID.match(text)
+        number = tag.group(1) if tag else len(entries) + 1
+        ref = finding_id.group(1) if finding_id else f"item {number}"
+        entries[text] = (
+            f"- Reproduce {ref} with one focused check. If confirmed, fix it and verify the expected result "
+            f"with the same input.\n\n{_defuse_gate_lines(finding)}"
+        )
+    return "\n\n".join(entries.values())
+
+
 def _with_findings(head: str, findings: tuple[str, ...], comment_id: str) -> str:
+    head += (
+        "Record what happened and who was affected. If the evidence is insufficient, "
+        "mark the observation unverified and report what you checked.\n\n"
+        "## Acceptance criteria\n\n"
+    )
     marker = followup_marker(comment_id)
-    quoted = "\n\n".join(_defuse_gate_lines(finding) for finding in findings)
+    content = _followup_entries(findings)
     room = ISSUE_BODY_LIMIT - len(head) - len(marker) - 2
-    if len(quoted) > room:
+    if len(content) > room:
         room -= len(_CUT_NOTE) + 2
-        cut = quoted.rfind("\n", 0, room)
-        quoted = quoted[: cut if cut > 0 else room].rstrip() + "\n\n" + _CUT_NOTE
-    return f"{head}{quoted}\n\n{marker}"
+        boundary = "\n\n- "
+        cut = content.rfind(boundary, 0, room + len(boundary))
+        content = content[: cut if cut > 0 else room].rstrip() + "\n\n" + _CUT_NOTE
+    return f"{head}{content}\n\n{marker}"
 
 
 def link_comment(comment_id: str, issue_number: int, round_number: int) -> str:
@@ -269,6 +291,7 @@ _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
 _SPLIT_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*?)\s*$")
 _SPLIT_CRITERION = re.compile(r"ac-\w+:", re.IGNORECASE)
 _SPLIT_FIELD = re.compile(r"^(?:estimate|depends\s+on|risk):", re.IGNORECASE)
+_SPLIT_SCOPE = re.compile(r"^(?:scope:\s*(.*)|#+\s+scope:?)$", re.IGNORECASE)
 _SPLIT_RISK = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?risk:(?:\*\*)?\s*(\S*?)\.?$", re.IGNORECASE)
 _SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
 _SPLIT_REFS = re.compile(r"(?:parts?\s*)?\d+(?:\s*(?:,|and|&)\s*(?:parts?\s*)?\d+)*", re.IGNORECASE)
@@ -281,12 +304,13 @@ class SplitPart:
     estimate: int | None
     depends: tuple[int, ...] | None
     risk: str | None = None
+    scope: str = ""
 
 
-def _split_section(plan_text: str) -> list[str]:
+def _split_section(lines: Iterable[str]) -> list[str]:
     section: list[str] = []
     level = 0
-    for line in plan_text.splitlines():
+    for line in lines:
         heading = _HEADING.match(line.strip())
         if level and heading and len(heading.group(1)) <= level:
             break
@@ -299,9 +323,13 @@ def _split_section(plan_text: str) -> list[str]:
 
 
 def proposed_split(plan_text: str) -> str:
-    section = _split_section(plan_text)
+    section = _split_section(plan_text.splitlines())
     if not section:
         return "no split proposed"
+    return _bounded_split_text(section)
+
+
+def _bounded_split_text(section: list[str]) -> str:
     text = "\n".join(section).strip()
     if len(text) > SPLIT_LIMIT:
         return f"{text[:SPLIT_LIMIT]}\n[cut at {SPLIT_LIMIT} characters; read the rest in the plan]"
@@ -309,7 +337,7 @@ def proposed_split(plan_text: str) -> str:
 
 
 def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
-    section = _split_section(plan_text)
+    section = _split_section(unfenced_lines(plan_text))
     if not section:
         return ()
     child = len(_HEADING.match(section[0].strip()).group(1)) + 1
@@ -321,13 +349,14 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
         elif blocks:
             blocks[-1][1].append(line)
     kept = {}
-    for number, (title, lines) in enumerate(blocks, 1):
+    for number, (title, block) in enumerate(blocks, 1):
+        scope, lines = _split_scope(block)
         criteria, rest = _split_criteria(lines)
         if criteria:
-            kept[number] = (title, criteria, rest)
+            kept[number] = (title, criteria, rest, scope)
     renumber = {old: new for new, old in enumerate(kept, 1)}
     parts = []
-    for old, (title, criteria, lines) in kept.items():
+    for old, (title, criteria, lines, scope) in kept.items():
         depends = _split_depends(lines, old)
         if depends is not None and not set(depends) <= renumber.keys():
             depends = None
@@ -337,8 +366,32 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
             estimate=plan_estimate("\n".join(lines)),
             depends=None if depends is None else tuple(renumber[number] for number in depends),
             risk=_split_risk(lines),
+            scope=scope,
         ))
     return tuple(parts) if len(parts) >= 2 else ()
+
+
+def _split_scope(lines: list[str]) -> tuple[str, list[str]]:
+    for start, label in enumerate(lines):
+        match = _SPLIT_SCOPE.match(label.rstrip())
+        if not match:
+            continue
+        scope = [match.group(1)] if match.group(1) else []
+        end = start + 1
+        while end < len(lines):
+            line = lines[end]
+            item = _SPLIT_ITEM.match(line)
+            if _HEADING.match(line) or _SPLIT_FIELD.match(line):
+                break
+            if item and not line[0].isspace() and _SPLIT_CRITERION.match(item.group(1)):
+                break
+            if scope and not scope[-1].strip() and not item and line.strip():
+                break
+            if scope or line.strip():
+                scope.append(line)
+            end += 1
+        return _bounded_split_text(scope), lines[:start] + [""] + lines[end:]
+    return "", lines
 
 
 def _split_criteria(lines: list[str]) -> tuple[tuple[str, ...], list[str]]:
@@ -363,7 +416,8 @@ def _split_criteria(lines: list[str]) -> tuple[tuple[str, ...], list[str]]:
             criteria[-1] = f"{criteria[-1]} {line.strip()}"
         else:
             open_item = False
-            rest.append(line)
+            if not depth:
+                rest.append(line)
         blank = False
     return tuple(criteria), rest
 
@@ -413,11 +467,12 @@ def split_issue(
     """The child issue's title and body; `journeys` are the parent's `Features:` journeys."""
     depends = ", ".join(f"#{ref}" for ref in depends_on) or "none"
     criteria = "".join(f"- {criterion}\n" for criterion in part.criteria)
+    scope = f"## Scope\n\n{_defuse_gate_lines(part.scope)}\n\n" if part.scope else ""
     estimate = "" if part.estimate is None else f"Estimate: {part.estimate}\n\n"
     body = (
         f"Split from #{issue} (plan {plan_url}).\n\n"
         f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n"
-        f"{_split_features(part.criteria, journeys)}\n"
+        f"{_split_features(part.criteria, journeys)}\n{scope}"
         f"## Acceptance criteria\n\n{criteria}\n{estimate}{split_marker(comment_id, number)}"
     )
     return (part.title or f"Part {number} of #{issue}")[:256], body

@@ -17,7 +17,7 @@ If the ticket lists a dependency that has not merged, post `questions` before an
 This is a retry. Attempt 1 ended without a valid handoff comment: it failed, was stopped, or ran past its wall-clock budget. The factory retries a failed job once on its own, and this is that retry; if it fails too, the ticket is marked stuck and waits for a person. The working directory, or the branch you push to, may hold the last attempt's work: check `git status` and `git log @{u}..` before you start, and build on it rather than redo it.
 
 ## Proof
-The ready names the pushed head and each criterion's test or command with its output.
+The ready names the pushed head and each criterion's test or command with its output. It leads with the behavior before your change, the observed delta after it and each risk you leave unresolved.
 
 ## Job
 - action: build
@@ -36,8 +36,8 @@ The ready names the pushed head and each criterion's test or command with its ou
 - working directory: this job's git worktree (`$ORCH_JOB_WORKTREE`); this brief is also at `$ORCH_JOB_BRIEF`
 
 ## Skills
-Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with `Read`, not the Skill tool (`skills/pstack/docs/harness/claude-code.md`, Tools).
-1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it, then stop: do no work.
+Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with `Read`, not the Skill tool (Tools in your adapter, the last path).
+1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it and do no other work.
 2. Read the router in full, then the rest as it says.
 
 - `/srv/orch/factory/skills/factory/factory-builder/SKILL.md`
@@ -136,7 +136,7 @@ If the ticket lists a dependency that has not merged, post `questions` before an
 This is a retry. Attempt 1 ended without a valid handoff comment: it failed, was stopped, or ran past its wall-clock budget. The factory retries a failed job once on its own, and this is that retry; if it fails too, the ticket is marked stuck and waits for a person. The working directory, or the branch you push to, may hold the last attempt's work: check `git status` and `git log @{u}..` before you start, and build on it rather than redo it.
 
 ## Proof
-The ready names the pushed head and each criterion's test or command with its output.
+The ready names the pushed head and each criterion's test or command with its output. It leads with the behavior before your change, the observed delta after it and each risk you leave unresolved.
 
 ## Job
 - action: build
@@ -155,8 +155,8 @@ The ready names the pushed head and each criterion's test or command with its ou
 - working directory: this job's checkout on device mac (`$ORCH_JOB_WORKTREE`). `orch job run` makes a fresh one at the job's head: on the job's branch when that branch's tip is the head, else detached. One this job already has there is reused as it is, so after a requeue it may hold other commits or uncommitted work; never reset or discard it. Its `.orch-worker*` records are git-excluded. Check out the branch the task names there; never clone. This brief is also at `$ORCH_JOB_BRIEF`.
 
 ## Skills
-Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with `Read`, not the Skill tool (`skills/pstack/docs/harness/claude-code.md`, Tools).
-1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it, then stop: do no work.
+Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with `Read`, not the Skill tool (Tools in your adapter, the last path).
+1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it and do no other work.
 2. Read the router in full, then the rest as it says.
 
 - `/home/claude-bot/factory/skills/factory/factory-builder/SKILL.md`

@@ -129,18 +129,47 @@ class Initiative:
 
 
 def validate_revision(previous: Initiative, proposed: Initiative) -> None:
+    """A changed proof method needs a new ID. To change an asset's path under
+    the same ID, pin the new source revision in DesignAsset.version.
+
+    To replace an outcome (including its required links) or an exclusion, give
+    the replacement a fresh ID and cite its source. Record the retired ID in
+    ScopeDecision.outcome_id and carry that decision forward.
+    """
     if previous.id != proposed.id or proposed.version <= previous.version:
         raise ValueError("expected a newer version of the same initiative")
-    current = {item.id: item for item in proposed.outcomes}
+
+    proofs = {proof.id: proof for proof in proposed.proof_methods}
+    for proof in previous.proof_methods:
+        if proof.id in proofs and proofs[proof.id] != proof:
+            raise ValueError(f"cannot replace proof method {proof.id} in place")
+
+    assets = {(asset.id, asset.version): asset for asset in proposed.design_assets}
+    for asset in previous.design_assets:
+        pin = (asset.id, asset.version)
+        if pin in assets and assets[pin] != asset:
+            raise ValueError(f"cannot replace asset {asset.id} at version {asset.version}")
+
     decisions = {item.outcome_id: item for item in proposed.removals}
     for decision in previous.removals:
         if decisions.pop(decision.outcome_id, None) != decision:
             raise ValueError(f"cannot undo scope decision for {decision.outcome_id}")
+
+    def require_scope_decision(record_id: str) -> None:
+        if decisions.pop(record_id, None) is None:
+            raise ValueError(f"removing {record_id} requires a sourced scope decision")
+
+    exclusions = {item.id: item for item in proposed.exclusions}
+    for exclusion in previous.exclusions:
+        if exclusion.id not in exclusions:
+            require_scope_decision(exclusion.id)
+        elif exclusions[exclusion.id] != exclusion:
+            raise ValueError(f"cannot replace exclusion {exclusion.id} in place")
+
+    current = {item.id: item for item in proposed.outcomes}
     for old in previous.outcomes:
         if old.id not in current:
-            if old.id not in decisions:
-                raise ValueError(f"removing {old.id} requires a sourced scope decision")
-            del decisions[old.id]
+            require_scope_decision(old.id)
             continue
         new = current[old.id]
         if (
@@ -150,4 +179,4 @@ def validate_revision(previous: Initiative, proposed: Initiative) -> None:
         ):
             raise ValueError(f"cannot replace obligation {old.id} in place")
     if decisions:
-        raise ValueError(f"scope decisions for unknown outcomes {sorted(decisions)}")
+        raise ValueError(f"scope decisions for unknown outcomes or exclusions {sorted(decisions)}")
