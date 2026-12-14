@@ -118,10 +118,11 @@ def snapshot(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> Non
 
 
 def restore(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> None:
+    _verify(handle, os.environ if env is None else env)
+    baseline, exists = _baseline(handle)
+    if not exists:
+        raise FixtureRefused(f"no baseline: lane {handle.lane} run {handle.run_id} has no snapshot")
     with open_readwrite(handle, env=env) as dst:
-        baseline, exists = _baseline(handle)
-        if not exists:
-            raise FixtureRefused(f"no baseline: lane {handle.lane} run {handle.run_id} has no snapshot")
         src = sqlite3.connect(baseline.as_uri() + "?mode=ro", uri=True)
         try:
             src.backup(dst)

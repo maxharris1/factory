@@ -29,7 +29,7 @@ from lib.qa_fixture_db import (
     write_evidence,
 )
 
-USES = ("check", "open_readonly", "open_readwrite", "tables", "rows", "aggregate", "snapshot")
+USES = ("check", "open_readonly", "open_readwrite", "tables", "rows", "aggregate", "snapshot", "restore")
 
 
 @pytest.fixture
@@ -61,8 +61,9 @@ def _use(use: str, handle: LaneHandle, env: dict[str, str]) -> None:
     if use == "check":
         check(handle, env=env)
         return
-    if use in {"tables", "aggregate", "snapshot"}:
-        {"tables": tables, "aggregate": aggregate, "snapshot": snapshot}[use](handle, env=env)
+    operations = {"tables": tables, "aggregate": aggregate, "snapshot": snapshot, "restore": restore}
+    if use in operations:
+        operations[use](handle, env=env)
         return
     if use == "rows":
         rows(handle, "rows", env=env)
@@ -294,6 +295,8 @@ def test_stale_run_handle_refused(reclaim: dict[str, str], use: str, tmp_path: P
         env=env,
     )
     _seed(new, env, "b")
+    if use == "restore":
+        snapshot(new, env=env)
 
     with pytest.raises(FixtureRefused, match="stale run handle"):
         _use(use, old, env)
@@ -503,12 +506,41 @@ def test_write_journey_repeats_identically_after_reset(tmp_path: Path, env: dict
     assert rows(handle, "items", env=env) == first_items
 
 
+def test_refused_restore_leaves_fresh_lane_db_absent(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+
+    with pytest.raises(FixtureRefused, match="no baseline"):
+        restore(handle, env=env)
+
+    assert not handle.db.exists()
+    assert list(handle.root.iterdir()) == [handle.root / MARKER_NAME]
+    with pytest.raises(FixtureRefused, match="no database"):
+        aggregate(handle, env=env)
+
+
+def test_refused_restore_keeps_seeded_lane_unchanged(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed_tables(handle, env)
+    before = aggregate(handle, env=env)
+    items = rows(handle, "items", env=env)
+    contents = handle.db.read_bytes()
+
+    with pytest.raises(FixtureRefused, match="no baseline"):
+        restore(handle, env=env)
+
+    assert handle.db.read_bytes() == contents
+    assert aggregate(handle, env=env) == before
+    assert rows(handle, "items", env=env) == items
+
+
 def test_restore_refuses_stale_handle_and_foreign_baseline(tmp_path: Path, env: dict[str, str]) -> None:
     old = _lane(tmp_path, env)
     _seed_tables(old, env)
     snapshot(old, env=env)
     new = claim(old.root, "fixture.db", lane="lane-a", run_id="run-2", env=env)
-    record = evidence(old, aggregate(new, env=env), aggregate(new, env=env))
+    _journey(new, env)
+    before = aggregate(new, env=env)
+    record = evidence(old, before, before)
 
     with pytest.raises(FixtureRefused, match="stale run handle"):
         restore(old, env=env)
@@ -516,6 +548,7 @@ def test_restore_refuses_stale_handle_and_foreign_baseline(tmp_path: Path, env: 
         write_evidence(old, record, tmp_path / "ev.json", env=env)
     with pytest.raises(FixtureRefused, match="no baseline"):
         restore(new, env=env)
+    assert aggregate(new, env=env) == before
     assert not (tmp_path / "ev.json").exists()
 
 
