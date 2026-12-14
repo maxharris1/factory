@@ -617,3 +617,134 @@ def test_an_installed_server_from_4430_reads_qa_run_detail_from_this_checkout(tm
         assert expected is not None and source.qa_run_detail(run_id) == expected
         assert source.qa_run_detail("1" * 32) is None
     assert _InstalledDirectSource(tmp_path / "absent.db", None).qa_run_detail(run_id) == {"status": 503}
+
+
+def test_qa_run_details_cache_revalidates_expiry_retention_pruning_and_supersession(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+    from lib import qa_evidence, qa_run_detail
+    from tests import test_qa_run_detail as trd
+
+    # 1. Per-file expires_at invalidates cached proof without waiting for the 60s TTL.
+    db_exp = tmp_path / "exp.db"
+    trd._seed(db_exp, detail={"live": trd.LIVE[:1]})
+    with contextlib.closing(sqlite3.connect(db_exp)) as connection:
+        trd._add_lane(connection, lane_id=trd._lane_id(1), result=trd._reported(trd._item("s-1", "verified")))
+        connection.commit()
+    root_exp, folder_exp = trd._evidence_root(tmp_path / "ev-exp", db_exp)
+    trd._evidence(folder_exp, 1, {"s-1/after-screenshot.png": b"png"})
+    wall_start = 1_800_000_000.0
+    clock = [wall_start, 100.0]
+    monkeypatch.setattr(
+        dashboard_direct,
+        "time",
+        SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[1]),
+    )
+    manifest_path = folder_exp / "lane-1" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"][0]["expires_at"] = wall_start + 1.0
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    cache_exp = dashboard_direct.QaRunDetails(db_exp, root_exp)
+    try:
+        first = cache_exp.read(trd.RUN_ID)
+        assert first is not None
+        assert first["evidence"]["standing"] == "current"
+        assert first["evidence"]["current_proof"] is True
+        assert first["evidence"]["scenarios"][0]["current_proof"] is True
+        assert first["evidence"]["scenarios"][0]["after"]["current_proof"] is True
+
+        clock[0] += 1.2
+        clock[1] += 1.2
+        second = cache_exp.read(trd.RUN_ID)
+        assert second is not None
+        assert second["evidence"]["standing"] == "expired"
+        assert second["evidence"]["current_proof"] is False
+        assert second["evidence"]["scenarios"][0]["current_proof"] is False
+        assert second["evidence"]["scenarios"][0]["after"]["current_proof"] is False
+        assert second["evidence"]["scenarios"][0]["after"]["status"] == "expired"
+        assert second["evidence"]["scenarios"][0]["after"]["url"] is None
+    finally:
+        cache_exp.close()
+
+    # 2. Closed-ticket retention window expiring while cached invalidates cached proof.
+    db_ret = tmp_path / "ret.db"
+    trd._seed(db_ret, detail={"live": trd.LIVE[:1]})
+    with contextlib.closing(sqlite3.connect(db_ret)) as connection:
+        trd._add_lane(connection, lane_id=trd._lane_id(1), result=trd._reported(trd._item("s-1", "verified")))
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state, closed_at) "
+            "VALUES ('maxharris1/factory', '4388', 'merged', ?)",
+            (clock[0] - qa_evidence.RETENTION + 5.0,),
+        )
+        connection.commit()
+    root_ret, folder_ret = trd._evidence_root(tmp_path / "ev-ret", db_ret)
+    trd._evidence(folder_ret, 1, {"s-1/after-screenshot.png": b"png"})
+    cache_ret = dashboard_direct.QaRunDetails(db_ret, root_ret)
+    try:
+        warm = cache_ret.read(trd.RUN_ID)
+        assert warm is not None and warm["evidence"]["standing"] == "current"
+        clock[0] += 6.0
+        clock[1] += 6.0
+        after_ret = cache_ret.read(trd.RUN_ID)
+        assert after_ret is not None
+        assert after_ret["evidence"]["standing"] == "expired"
+        assert after_ret["evidence"]["current_proof"] is False
+    finally:
+        cache_ret.close()
+
+    # 3. A newer superseding run (running full or carry-forward scope='none') or bucket pruning invalidates cache.
+    db_sup = tmp_path / "sup.db"
+    trd._seed(db_sup, detail={"live": trd.LIVE[:1]})
+    with contextlib.closing(sqlite3.connect(db_sup)) as connection:
+        trd._add_lane(connection, lane_id=trd._lane_id(1), result=trd._reported(trd._item("s-1", "verified")))
+        connection.commit()
+    root_sup, folder_sup = trd._evidence_root(tmp_path / "ev-sup", db_sup)
+    trd._evidence(folder_sup, 1, {"s-1/after-screenshot.png": b"png"})
+    cache_sup = dashboard_direct.QaRunDetails(db_sup, root_sup)
+    try:
+        before = cache_sup.read(trd.RUN_ID)
+        assert before is not None and before["evidence"]["standing"] == "current"
+        with contextlib.closing(sqlite3.connect(db_sup)) as connection:
+            connection.execute(
+                "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
+                "started_at) VALUES (?, 'maxharris1/factory', '4388', ?, 3, 'full', 'claude-cloud', 'primary', "
+                "'b', 'running', ?)",
+                ("f" * 32, trd.NEW_HEAD, trd.NOW - 100),
+            )
+            connection.commit()
+        after_sup = cache_sup.read(trd.RUN_ID)
+        with contextlib.closing(dashboard.open_readonly(db_sup)) as connection:
+            fresh_sup = qa_run_detail.read_qa_run_detail(connection, trd.RUN_ID, evidence_root=root_sup, now=clock[0])
+        assert after_sup == fresh_sup
+        assert after_sup is not None
+        assert after_sup["evidence"]["standing"] == "superseded"
+        assert after_sup["evidence"]["current_proof"] is False
+        assert after_sup["evidence"]["scenarios"][0]["current_proof"] is False
+        assert after_sup["evidence"]["scenarios"][0]["after"]["current_proof"] is False
+    finally:
+        cache_sup.close()
+
+    # 4. Setting bucket_deleted_at invalidates cached proof.
+    db_prune = tmp_path / "prune.db"
+    trd._seed(db_prune, detail={"live": trd.LIVE[:1]})
+    with contextlib.closing(sqlite3.connect(db_prune)) as connection:
+        trd._add_lane(connection, lane_id=trd._lane_id(1), result=trd._reported(trd._item("s-1", "verified")))
+        connection.commit()
+    root_prune, folder_prune = trd._evidence_root(tmp_path / "ev-prune", db_prune)
+    trd._evidence(folder_prune, 1, {"s-1/after-screenshot.png": b"png"})
+    cache_prune = dashboard_direct.QaRunDetails(db_prune, root_prune)
+    try:
+        before_prune = cache_prune.read(trd.RUN_ID)
+        assert before_prune is not None and before_prune["evidence"]["standing"] == "current"
+        with contextlib.closing(sqlite3.connect(db_prune)) as connection:
+            connection.execute("UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (clock[0], trd.RUN_ID))
+            connection.commit()
+        after_prune = cache_prune.read(trd.RUN_ID)
+        assert after_prune is not None
+        assert after_prune["evidence"]["standing"] == "expired"
+        assert after_prune["evidence"]["current_proof"] is False
+        assert after_prune["evidence"]["scenarios"][0]["after"]["status"] == "pruned"
+    finally:
+        cache_prune.close()
