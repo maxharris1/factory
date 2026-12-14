@@ -161,11 +161,15 @@ def test_merge_ok_reads_head_posts_act_and_resets_when_wait_clears(tmp_path: Pat
         _query(HELD_ADDRESS),
         [
             ["click", {"cls": "tb-wait"}],
+            ["settle", None],
             ["click", {"button": "Merge OK"}],
             ["settle", None],
         ],
         api={
-            "/api/head": {"status": 200, "body": {"head": HEAD_SHA}},
+            "/api/head": [
+                {"status": 200, "body": {"head": HEAD_SHA}},
+                {"status": 200, "body": {"head": MOVED_SHA}},
+            ],
             "/api/act": {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-1"}},
         },
     )
@@ -181,6 +185,7 @@ def test_merge_ok_reads_head_posts_act_and_resets_when_wait_clears(tmp_path: Pat
         "head": HEAD_SHA,
     }
     _, panel = _next_panel(out["html"]["storyview"])
+    assert f"Your answer is tied to head {HEAD_SHA[:12]}." in panel
     assert "Posted. The factory acts on its next poll" in panel
     assert "https://github.com/maxharris1/factory/pull/7#issuecomment-1" in panel
 
@@ -190,6 +195,7 @@ def test_merge_ok_reads_head_posts_act_and_resets_when_wait_clears(tmp_path: Pat
         _query(HELD_ADDRESS),
         [
             ["click", {"cls": "tb-wait"}],
+            ["settle", None],
             ["click", {"button": "Merge OK"}],
             ["settle", None],
             ["poll", {"tickets": cleared}],
@@ -213,6 +219,7 @@ def test_request_changes_requires_words_and_posts_with_head(tmp_path: Path) -> N
         _query(HELD_ADDRESS),
         [
             ["click", {"cls": "tb-wait"}],
+            ["settle", None],
             ["click", {"button": "Request changes…"}],
             ["click", {"button": "Send"}],
             ["type", {"target": {"cls": "tb-ask-box"}, "text": "Fix the spacing on the footer."}],
@@ -236,17 +243,64 @@ def test_request_changes_requires_words_and_posts_with_head(tmp_path: Path) -> N
 
 
 @needs_node
-def test_head_changed_adopts_new_head_for_retry(tmp_path: Path) -> None:
+def test_visual_qa_band_reads_qa_run_head_and_disables_on_head_changed(tmp_path: Path) -> None:
     snap = _held_snapshot(tmp_path)
+    ticket = next(row for row in snap["tickets"] if row["ticket_id"] == "7")
+    run_id = "".join(ticket["visual_qa"]["run"])
     out = _run_band(
         tmp_path,
         snap,
         _query(HELD_ADDRESS),
         [
             ["click", {"cls": "tb-wait"}],
-            ["click", {"button": "Re-run QA"}],
             ["settle", None],
             ["click", {"button": "Re-run QA"}],
+            ["settle", None],
+            ["click", {"button": "Merge OK"}],
+            ["click", {"button": "Request changes…"}],
+            ["click", {"button": "Re-run QA"}],
+            ["settle", None],
+        ],
+        api={
+            "/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "x", "qa_detail": True}},
+            f"/api/qa/runs/{run_id}": {
+                "status": 200,
+                "body": {"run_id": run_id, "state": "reported", "head_parts": [HEAD_SHA[:20], HEAD_SHA[20:]]},
+            },
+            "/api/head": {"status": 200, "body": {"head": MOVED_SHA}},
+            "/api/act": [
+                {"status": 409, "body": {"error": "head-changed", "head": MOVED_SHA}},
+                {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-3"}},
+            ],
+        },
+    )
+    posts = [s for s in out["steps"] if "post" in s]
+    assert [p["path"] for p in posts] == ["/api/act"]
+    assert posts[0]["post"]["head"] == HEAD_SHA
+    assert "/api/head" not in out["asks"]
+    _, panel = _next_panel(out["html"]["storyview"])
+    assert "The head moved. Reload to see the new run." in panel
+    for label in ("Merge OK", "Request changes…", "Re-run QA"):
+        assert any(s.get("click") == {"button": label} and s.get("disabled") for s in out["steps"]), label
+
+
+@needs_node
+def test_non_qa_awaiting_ok_requires_review_after_head_changed(tmp_path: Path) -> None:
+    snap = _held_snapshot(tmp_path)
+    for row in snap["tickets"]:
+        if row["ticket_id"] == "7":
+            row["wait"] = {"why": "awaiting-ok"}
+            row["actions"] = ["ok", "close"]
+    out = _run_band(
+        tmp_path,
+        snap,
+        _query(HELD_ADDRESS),
+        [
+            ["click", {"cls": "tb-wait"}],
+            ["settle", None],
+            ["click", {"button": "Merge OK"}],
+            ["settle", None],
+            ["click", {"button": "Merge OK"}],
             ["settle", None],
         ],
         api={
@@ -262,6 +316,7 @@ def test_head_changed_adopts_new_head_for_retry(tmp_path: Path) -> None:
     assert posts[1]["post"]["head"] == HEAD_SHA
     assert posts[2]["post"]["head"] == MOVED_SHA
     _, panel = _next_panel(out["html"]["storyview"])
+    assert f"Your answer is tied to head {MOVED_SHA[:12]}." in panel
     assert "Posted. The factory acts on its next poll" in panel
 
 

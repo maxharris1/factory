@@ -31,8 +31,12 @@ SIGN_HARNESS = _patched(HARNESS, [
      " n.children.forEach(walk); })(box);\n"
      "          const kids = box.parentNode.children;\n"
      "          return {text: box.textContent, html: box.html(), buttons, after: kids[kids.indexOf(box) - 1].className}; })(),\n"
+     "        band: (function () { const sec = pick({attr: {'data-sec': 'next'}}); if (!sec) return null;\n"
+     "          const buttons = []; (function walk(n) { if (n.tagName === 'button') buttons.push([n.attrs['data-band-act'] || n.textContent, !!n.disabled]);"
+     " n.children.forEach(walk); })(sec);\n"
+     "          return {hidden: !!sec.hidden, text: sec.textContent, buttons}; })(),\n"
      "        ask: (function () { const box = pick({cls: 'qa-ask-box'});"
-     " return box ? {value: box.value, send: !!pick({button: 'Send'}).disabled} : null; })(),\n"
+     " return box ? {value: box.value, send: !!pick({button: 'Send', cls: 'qa-act'}).disabled} : null; })(),\n"
      "        note: (function () { const n = pick({cls: 'qa-note'}); return n ? n.textContent : null; })(),\n"
      "        noteInput: !!pick({cls: 'qa-note-in'}),\n"
      "        focused: !!document.activeElement && document.activeElement.className,\n"
@@ -73,7 +77,7 @@ def _held(tmp_path: Path, then: tuple = (), act: object = POSTED, ticket: dict =
 
 
 def _click(button: str) -> list:
-    return ["click", {"button": button}]
+    return ["click", {"button": button, "cls": "qa-drop" if button == "Remove" else "qa-act"}]
 
 
 def _note(text: str) -> list:
@@ -340,3 +344,121 @@ def test_the_published_history_opens_a_parked_run_with_waive_qa(
                      tail=f"&qa={RUN_ID}" if route == "qa" else None, same_hash=route == "job")
     assert f"/api/qa/runs/{RUN_ID}" in strip["asks"]
     assert strip["sign"]["buttons"] == [["Waive QA", "qa-act warn", False]]
+
+
+@needs_node
+@pytest.mark.parametrize("action,ticket,detail", [
+    ("ok", HELD, SHOWN),
+    ("rerun-qa", HELD, SHOWN),
+    ("waive-qa", PARKED, BLOCKED_RUN),
+], ids=["ok", "rerun-qa", "waive-qa"])
+def test_band_qa_action_stays_tied_to_shown_head_and_ignores_moved_api_head(
+        tmp_path: Path, action: str, ticket: dict, detail: dict) -> None:
+    *_, done = _held(
+        tmp_path,
+        ticket=ticket,
+        detail=detail,
+        api={"/api/head": {"status": 200, "body": {"head": "7b" * 20}}},
+        then=(["click", {"cls": "tb-wait"}], ["click", {"attr": {"data-band-act": action}}]),
+    )
+    assert "/api/head" not in done["asks"]
+    assert [p["body"]["head"] for p in done["posts"]] == [HEAD]
+    assert done["posts"][0]["body"]["action"] == action
+
+
+@needs_node
+def test_band_request_changes_stays_tied_to_shown_head(tmp_path: Path) -> None:
+    *_, done = _held(
+        tmp_path,
+        api={"/api/head": {"status": 200, "body": {"head": "7b" * 20}}},
+        then=(
+            ["click", {"cls": "tb-wait"}],
+            ["click", {"attr": {"data-band-act": "request-changes"}}],
+            ["fill", {"cls": "tb-ask-box", "text": "Fix the counter"}],
+            ["click", {"button": "Send", "cls": "tb-act"}],
+        ),
+    )
+    assert "/api/head" not in done["asks"]
+    assert [p["body"]["head"] for p in done["posts"]] == [HEAD]
+    assert done["posts"][0]["body"]["words"] == "Fix the counter"
+
+
+@needs_node
+@pytest.mark.parametrize("action,ticket,detail", [
+    ("ok", HELD, SHOWN),
+    ("waive-qa", PARKED, BLOCKED_RUN),
+], ids=["ok", "waive-qa"])
+def test_band_qa_head_changed_disables_both_controls_for_good(
+        tmp_path: Path, action: str, ticket: dict, detail: dict) -> None:
+    qa_label = "Merge OK" if action == "ok" else "Waive QA"
+    *_, moved, polled, retried = _held(
+        tmp_path,
+        ticket=ticket,
+        detail=detail,
+        act={"status": 409, "body": {"error": "head-changed", "head": "7b" * 20}},
+        api={"/api/head": {"status": 200, "body": {"head": "7b" * 20}}},
+        then=(
+            ["click", {"cls": "tb-wait"}],
+            ["click", {"attr": {"data-band-act": action}}],
+            ["poll", {}],
+            ["click", {"attr": {"data-band-act": action}}],
+        ),
+    )
+    for strip in (moved, polled, retried):
+        assert "The head moved. Reload to see the new run." in strip["band"]["text"]
+        assert "The head moved. Reload to see the new run." in strip["sign"]["text"]
+        assert dict(strip["band"]["buttons"])[action] is True
+        assert all(b[2] for b in strip["sign"]["buttons"])
+    assert [p["body"]["head"] for p in retried["posts"]] == [HEAD]
+    assert qa_label in [b[0] for b in retried["sign"]["buttons"]]
+
+
+@needs_node
+def test_band_qa_without_full_head_disables_head_bound_actions(tmp_path: Path) -> None:
+    *_, clicked = _held(
+        tmp_path,
+        detail=GRADED,
+        api={"/api/head": {"status": 200, "body": {"head": "7b" * 20}}},
+        then=(["click", {"cls": "tb-wait"}], ["click", {"attr": {"data-band-act": "ok"}}]),
+    )
+    assert "/api/head" not in clicked["asks"]
+    assert clicked["posts"] == []
+    assert dict(clicked["band"]["buttons"])["ok"] is True
+
+
+@needs_node
+@pytest.mark.parametrize("first", ["band", "qa"])
+def test_band_and_qa_signoff_share_pending_and_posted_state_for_same_wait(tmp_path: Path, first: str) -> None:
+    band_click = ["click", {"attr": {"data-band-act": "ok"}}]
+    qa_click = ["click", {"button": "Merge OK", "cls": "qa-act"}]
+    order = (["click", {"cls": "tb-wait"}], band_click, qa_click) if first == "band" else (
+        qa_click, ["click", {"cls": "tb-wait"}], band_click)
+    *_, after_second = _held(
+        tmp_path,
+        act=POSTED,
+        api={"/api/head": {"status": 200, "body": {"head": HEAD}}},
+        then=order,
+    )
+    assert len(after_second["posts"]) == 1
+    assert all(b[2] for b in after_second["sign"]["buttons"])
+    assert all(disabled for _, disabled in after_second["band"]["buttons"])
+
+
+@needs_node
+@pytest.mark.parametrize("first", ["band", "qa"])
+def test_band_and_qa_signoff_block_duplicate_while_sending_in_flight(tmp_path: Path, first: str) -> None:
+    deferred = {**POSTED, "defer": True}
+    band_click = ["click", {"attr": {"data-band-act": "ok"}}]
+    qa_click = ["click", {"button": "Merge OK", "cls": "qa-act"}]
+    order = (["click", {"cls": "tb-wait"}], band_click, qa_click, ["release", {}]) if first == "band" else (
+        qa_click, ["click", {"cls": "tb-wait"}], band_click, ["release", {}])
+    *_, after_second, released = _held(
+        tmp_path,
+        act=deferred,
+        api={"/api/head": {"status": 200, "body": {"head": HEAD}}},
+        then=order,
+    )
+    assert len(after_second["posts"]) == 1
+    assert all(b[2] for b in after_second["sign"]["buttons"])
+    assert all(disabled for _, disabled in after_second["band"]["buttons"])
+    assert len(released["posts"]) == 1
