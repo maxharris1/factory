@@ -273,3 +273,32 @@ def test_required_failure_on_row_without_primary_still_rolls_back():
 
     assert result["verdict"] == "rollback"
     assert result["reasons"] == ["guardrail-failed:missing_mandatory_proof_count"]
+
+
+def test_missing_joint_evidence_keeps_a_conclusive_primary_loss_a_rollback():
+    pairs = _fixture(rows={"feature": [(1, 0)] * 6, "bug-fix": [(1, 0)] * 4})
+    del pairs[0]["treatment"]["outcomes"]["missing_mandatory_proof_count"]
+
+    result = score(_spec(), pairs)
+
+    assert result["primary_outcome"]["ci"] == [-1.0, -1.0]
+    assert result["joint_coverage"]["missing"]["missing_mandatory_proof_count"] == 1
+    assert result["verdict"] == "rollback" and result["reasons"] == ["primary-outcome-worse"]
+
+
+def test_joint_coverage_counts_a_pair_once_per_metric_across_its_required_guards():
+    mapping = _valid_mapping(mode="replay")
+    mapping["sample_rule"]["min_units_per_arm"] = 5
+    mapping["safety_metrics"].append({"metric": "escaped_defect_rate", "comparator": "max", "threshold": 0.0,
+                                      "required": True})
+    spec = parse_experiment_spec(mapping)
+    one_missing = _fixture()
+    del one_missing[0]["treatment"]["outcomes"]["escaped_defect_rate"]
+
+    one = score(spec, one_missing)["joint_coverage"]
+    disjoint = score(spec, _disjoint())["joint_coverage"]
+
+    assert one["required_metrics"] == list(SAFETY)
+    assert (one["joint"], one["missing"]["escaped_defect_rate"]) == (9, 1)
+    assert (disjoint["credited"], disjoint["joint"]) == (10, 0)
+    assert disjoint["missing"] == {metric: 10 for metric in SAFETY}

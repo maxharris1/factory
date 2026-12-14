@@ -96,22 +96,21 @@ def joint_coverage(
     pairs: Sequence[Mapping[str, Any]], spec: ExperimentSpec, *, skip: Collection[str] = ()
 ) -> dict[str, Any]:
     """Count credited pairs (primary measured in both arms) lacking a required safety value their comparator reads."""
-    required = [guard for guard in spec.safety_metrics if guard.required and guard.metric not in skip]
+    read: dict[str, set[str]] = {}
+    for guard in spec.safety_metrics:
+        if guard.required and guard.metric not in skip:
+            read.setdefault(guard.metric, set()).update(("treatment",) if guard.comparator in ("max", "min") else ARMS)
     credited = [
         pair
         for pair in pairs
         if all(_number(pair[arm].get("outcomes", {}).get(spec.primary_outcome.metric)) is not None for arm in ARMS)
     ]
-    missing = {guard.metric: 0 for guard in required}
+    missing = dict.fromkeys(read, 0)
     joint = 0
     for pair in credited:
-        covered = True
-        for guard in required:
-            arms = ("treatment",) if guard.comparator in ("max", "min") else ARMS
-            if any(_number(pair[arm].get("outcomes", {}).get(guard.metric)) is None for arm in arms):
-                missing[guard.metric] += 1
-                covered = False
-        joint += covered
+        gaps = [m for m, arms in read.items() if any(_number(pair[a].get("outcomes", {}).get(m)) is None for a in arms)]
+        missing.update({metric: missing[metric] + 1 for metric in gaps})
+        joint += not gaps
     return {"credited": len(credited), "joint": joint, "required_metrics": list(missing), "missing": missing}
 
 
@@ -128,17 +127,18 @@ def _verdict(
     reasons = [
         f"guardrail-insufficient:{g['metric']}" for g in guardrails if g["required"] and g["status"] == "insufficient"
     ]
-    reasons.extend(f"joint-evidence-missing:{metric}" for metric, count in joint_coverage["missing"].items() if count)
-    if primary["low_volume"]:
-        reasons.append("immature" if immature else "low-volume")
+    joint = [f"joint-evidence-missing:{metric}" for metric, count in joint_coverage["missing"].items() if count]
+    volume = ["immature" if immature else "low-volume"] if primary["low_volume"] else []
     if primary["ci"] is None:
-        reasons.append("no-uncertainty-estimate")
-    if reasons:
-        return "inconclusive", reasons
+        volume.append("no-uncertainty-estimate")
+    if reasons or volume:
+        return "inconclusive", reasons + joint + volume
     sign = 1.0 if spec.primary_outcome.direction == "higher" else -1.0
     low, high = sorted(sign * bound for bound in primary["ci"])
     if high < 0:
         return "rollback", ["primary-outcome-worse"]
+    if joint:
+        return "inconclusive", joint
     if failed:
         return "refine", [f"guardrail-failed:{g['metric']}" for g in failed]
     if high < spec.primary_outcome.minimum_effect:

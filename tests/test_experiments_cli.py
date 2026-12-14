@@ -1634,3 +1634,33 @@ def test_report_without_recovery_keeps_its_missing_evidence_gate(tmp_path: Path)
     assert report["verdict"] == "inconclusive"
     assert report["reasons"] == ["missing-evidence:recovery"]
     assert report["measured"]["matched_outcomes"]["joint_pairs"] == 10
+
+
+def test_report_joint_missing_counts_a_pair_once_per_metric(tmp_path: Path):
+    spec = _spec_dict(extra_safety=[{"metric": "escaped_defect_rate", "comparator": "max", "threshold": 0.0,
+                                     "required": True}])
+    one_missing = _pairs_fixture()
+    del one_missing[0]["treatment"]["outcomes"]["escaped_defect_rate"]
+
+    one = _report_json(tmp_path / "one", spec_data=spec, pairs=one_missing, attribution=_attribution_fixture(),
+                       recovery=_recovery_fixture())
+    disjoint = _report_json(tmp_path / "disjoint", spec_data=spec, pairs=_disjoint_pairs(),
+                            attribution=_attribution_fixture(), recovery=_recovery_fixture())
+
+    assert one["measured"]["matched_outcomes"]["joint_pairs"] == 9
+    assert one["measured"]["matched_outcomes"]["joint_missing"]["escaped_defect_rate"] == 1
+    assert disjoint["measured"]["matched_outcomes"]["joint_missing"] == {metric: 10 for metric in _SAFETY}
+
+
+def test_report_missing_joint_evidence_keeps_a_conclusive_primary_loss_a_rollback(tmp_path: Path):
+    pairs = _pairs_fixture()
+    for pair in pairs:
+        pair["baseline"]["outcomes"]["first_review_approval_rate"] = 1
+        pair["treatment"]["outcomes"]["first_review_approval_rate"] = 0
+    del pairs[0]["treatment"]["outcomes"]["missing_mandatory_proof_count"]
+
+    report = _report_json(tmp_path, spec_data=_spec_dict(), pairs=pairs, attribution=_attribution_fixture(),
+                          recovery=_recovery_fixture())
+
+    assert report["measured"]["matched_outcomes"]["joint_missing"]["missing_mandatory_proof_count"] == 1
+    assert report["verdict"] == "rollback"
