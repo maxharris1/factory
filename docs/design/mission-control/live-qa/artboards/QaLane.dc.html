@@ -44,6 +44,8 @@ a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
 .scr::-webkit-scrollbar-thumb:hover{background:#5a6184}
 .scr::-webkit-scrollbar-button{display:none}
 @supports not selector(::-webkit-scrollbar){.scr{scrollbar-width:thin;scrollbar-color:#414868 transparent}}
+.nosb{scrollbar-width:none}
+.nosb::-webkit-scrollbar{display:none}
 </style>
 </helmet>
 <div style="min-height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
@@ -114,7 +116,7 @@ a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
 <p class="say" style="padding: 5px 0; font-size: 14px; color: #a9b1d6">qa-1 holds. Next moved from page 1 to page 2 and the counter read 2 of 3. Screenshot saved.</p>
 <p class="say" style="padding: 5px 0; font-size: 14px; color: #a9b1d6">Starting qa-2. I&#39;ll go to the last page, then press Next once more. It should be disabled.</p>
 <p class="say" style="padding: 5px 0; font-size: 14px">Next is still enabled on page 3. I pressed it: the page is blank and the counter reads 4 of 3. Repeating once to rule out a fluke.</p>
-<div class="m" style="display: flex; align-items: center; gap: 10px; margin-top: 6px; padding: 7px 10px; background: #1a1b26; box-shadow: inset 0 0 0 1px rgba(125,207,255,.5); font-size: 12px"><span aria-hidden="true" style="width: 8px; height: 8px; background: #7dcfff"></span><b style="color: #7dcfff">command · running</b><span style="color: #a9b1d6">1s</span></div>
+<div class="m" style="display: flex; align-items: center; gap: 10px; margin-top: 8px; min-height: 24px; font-size: 12px; color: #8b93b8"><span aria-hidden="true" style="width: 8px; height: 8px; background: #7dcfff"></span><span style="color: #c0caf5">Pressing Next on page 3 · 1s</span><span style="margin-left: auto">following live</span></div>
 </section>
 
 <section class="pan">
