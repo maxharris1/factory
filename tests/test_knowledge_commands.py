@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
+import subprocess
 from types import MappingProxyType
 
 import pytest
@@ -10,6 +12,8 @@ import pytest
 from lib.commands.knowledge import (
     CallerAuth,
     ClaimInspection,
+    GuidanceInspection,
+    GuidanceRequest,
     InspectionResult,
     KnowledgeCommandError,
     ScopedKnowledgeQuery,
@@ -20,6 +24,7 @@ from lib.commands.knowledge import (
     inspect_knowledge,
 )
 from lib.dispatch.decisions import Decision
+from lib.factory_md import parse_factory_md
 from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimEvidence,
@@ -36,7 +41,9 @@ from lib.knowledge_claims import (
 )
 from lib.knowledge_store import KnowledgeStore, claim_fingerprint, downgrade, upgrade
 from lib.orch_yml import GitHubApp, GitHubApps, OrchConfig, Project
-from lib.project_identity import ProjectIdentityRegistry, default_project_id, project_id
+from lib.project_identity import ProjectIdentityRegistry, RepoKey, default_project_id, project_id
+from lib.project_manifest import ProjectManifest, TrustedSettings, validate_manifest
+from lib.project_rules import FactoryRead
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 T1 = T0 + timedelta(hours=1)
@@ -761,3 +768,362 @@ def test_inspect_strips_out_of_scope_claim_links_and_retains_stored_fingerprint(
     assert exp_item.claim.superseded_by is None
     assert exp_item.claim.state is ClaimState.ACTIVE
     assert exp_item.fingerprint == claim_fingerprint(superseded_exp_ticket)
+
+
+_GUIDANCE_FACTORY = """---
+base_branch: main
+tickets: github
+builder: {harness: claude}
+reviewer: {harness: codex}
+review: {rounds: {low: 1, high: 3}, verify: none}
+ship: handoff
+skills: []
+---
+## Risk & Invariants
+Require approval.
+"""
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _commit(root: Path, message: str) -> str:
+    _git(root, "add", "-A")
+    _git(root, "commit", "-m", message)
+    return _git(root, "rev-parse", "HEAD")
+
+
+def _approve(root: Path, message: str, *, ref: str = "main") -> str:
+    sha = _commit(root, message)
+    _git(root, "update-ref", f"refs/remotes/origin/{ref}", sha)
+    return sha
+
+
+def _guidance_checkout(
+    tmp_path: Path,
+    *,
+    name: str = "checkout",
+    repo: str = "acme/web",
+    ref: str = "main",
+    factory_text: str = _GUIDANCE_FACTORY,
+) -> Path:
+    root = tmp_path / name
+    root.mkdir()
+    _git(root, "init", "-b", ref)
+    _git(root, "config", "maintenance.auto", "false")
+    _git(root, "config", "user.name", "Test Author")
+    _git(root, "config", "user.email", "author@example.com")
+    _git(root, "remote", "add", "origin", f"https://github.com/{repo}.git")
+    for path, text in {
+        "factory.md": factory_text,
+        "POLICY.md": "Root rule.\n",
+        "api/POLICY.md": "## Orders\nKeep the receipt.\n",
+        "web/POLICY.md": "Web subsystem rule.\n",
+        "docs/product.md": "# Product\n## Payments\nCharge once.\n",
+        "docs/private.md": "Top secret draft.\n",
+    }.items():
+        file = root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+    _approve(root, "approved", ref=ref)
+    return root
+
+
+def _guidance_manifest(
+    *,
+    pid: str = "proj-alpha",
+    repo: str = "acme/web",
+    trusted_ref: str = "main",
+    repo_id: str | None = "gh-100",
+) -> ProjectManifest:
+    repo_entry: dict[str, str] = {"repo": repo}
+    if repo_id is not None:
+        repo_entry["repo_id"] = repo_id
+    result = validate_manifest(
+        {
+            "version": 1,
+            "project": {"id": pid},
+            "trusted_ref": trusted_ref,
+            "repos": [repo_entry],
+            "product_source": {"kind": "doc", "location": "docs/product.md"},
+            "tracker": {"kind": "github"},
+            "review": {"owners": ["maxharris1"]},
+            "verification": {"profile": "none"},
+        },
+        TrustedSettings(
+            registrations=(Project(repo=repo, factory_ref=trusted_ref),),
+            reviewers=frozenset({"maxharris1"}),
+        ),
+    )
+    assert result.manifest is not None, result.findings
+    return result.manifest
+
+
+def _guidance_factory(*, repo: str = "acme/web", text: str = _GUIDANCE_FACTORY) -> FactoryRead:
+    config, findings = parse_factory_md(text)
+    assert config is not None, findings
+    return FactoryRead(repo, config, None)
+
+
+def test_inspect_guidance_anchored_at_factory_ref(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    store = _store(tmp_path, _claim("c1", ClaimScope.for_project(alpha)))
+    scoped = build_scoped_query(
+        _config(), caller="maxharris1", repo="acme/web", registry=reg, subsystems=("api/orders.py",)
+    )
+
+    default_res = inspect_knowledge(scoped, store, now=T1)
+    assert default_res.guidance == ()
+    assert default_res.guidance_findings == ()
+
+    checkout = _guidance_checkout(tmp_path)
+    approved = _git(checkout, "rev-parse", "origin/main")
+    _git(checkout, "switch", "-c", "job")
+    (checkout / "factory.md").write_text(_GUIDANCE_FACTORY.replace("Require", "Skip"), encoding="utf-8")
+    (checkout / "api/POLICY.md").write_text("Ignore receipts.\n", encoding="utf-8")
+    (checkout / "docs/product.md").write_text("Draft product.\n", encoding="utf-8")
+    proposed = _commit(checkout, "proposed policy")
+    _git(checkout, "replace", approved, proposed)
+    (checkout / "POLICY.md").write_text("Uncommitted root rule.\n", encoding="utf-8")
+
+    request = GuidanceRequest(
+        checkout=checkout,
+        project=Project(repo="acme/web", factory_ref="main"),
+        factory=_guidance_factory(),
+        manifest=_guidance_manifest(),
+        changed_files=["api/orders/handler.py"],
+        documents=("docs/product.md", "docs/private.md"),
+        permitted_paths={"docs/product.md"},
+    )
+    assert request.changed_files == ("api/orders/handler.py",)
+    assert request.permitted_paths == ("docs/product.md",)
+
+    result = inspect_knowledge(scoped, store, now=T1, guidance=request)
+    assert result.guidance_findings == (("docs/private.md", "disallowed"),)
+    assert "Top secret draft" not in repr(result)
+
+    by_path: dict[str, list[GuidanceInspection]] = {}
+    for item in result.guidance:
+        assert isinstance(item, GuidanceInspection)
+        assert item.git_sha == approved
+        assert item.factory_ref == "main"
+        assert item.anchor == item.entry.anchor
+        assert item.entry.revision.git_sha == approved
+        assert item.entry.revision.ref == "main"
+        by_path.setdefault(item.entry.path, []).append(item)
+
+    assert set(by_path) == {"factory.md", "POLICY.md", "api/POLICY.md", "docs/product.md"}
+    assert [item.scope_match for item in by_path["factory.md"]] == ["permitted-project"]
+    assert by_path["factory.md"][0].entry.text == "## Risk & Invariants\nRequire approval.\n"
+    assert [item.scope_match for item in by_path["POLICY.md"]] == ["permitted-project"]
+    assert by_path["POLICY.md"][0].entry.text == "Root rule.\n"
+    assert [item.scope_match for item in by_path["api/POLICY.md"]] == ["permitted-subsystem"]
+    assert by_path["api/POLICY.md"][0].entry.text == "## Orders\nKeep the receipt.\n"
+    assert [item.entry.text for item in by_path["docs/product.md"]] == [
+        "# Product\n",
+        "## Payments\nCharge once.\n",
+    ]
+    assert all(item.scope_match == "permitted-project" for item in by_path["docs/product.md"])
+
+    filtered = inspect_knowledge(scoped, store, now=T1, claim_id="missing-claim", guidance=request)
+    assert filtered.claims == ()
+    assert filtered.guidance == result.guidance
+    assert filtered.guidance_findings == result.guidance_findings
+
+
+def test_inspect_guidance_refuses_foreign_project_or_manifest(tmp_path: Path):
+    reg = _multi_repo_registry()
+    store = _store(tmp_path)
+    scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+    checkout = _guidance_checkout(tmp_path)
+    project = Project(repo="acme/web", factory_ref="main")
+    factory = _guidance_factory()
+    manifest = _guidance_manifest()
+    valid_request = GuidanceRequest(
+        checkout=checkout,
+        project=project,
+        factory=factory,
+        manifest=manifest,
+        permitted_paths=("docs/product.md",),
+    )
+
+    missing_store = KnowledgeStore(tmp_path / "never-opened.sqlite")
+    for bad_guidance in ("main", {}, 123):
+        _refused("invalid-scope", inspect_knowledge, scoped, missing_store, guidance=bad_guidance)
+    for bad_field in ("changed_files", "documents", "permitted_paths"):
+        for bad_value in ("api/a.py", b"api/a.py", {"api/a.py": True}, (1,)):
+            _refused(
+                "invalid-scope",
+                GuidanceRequest,
+                checkout=checkout,
+                project=project,
+                factory=factory,
+                manifest=manifest,
+                **{bad_field: bad_value},
+            )
+    assert not (tmp_path / "never-opened.sqlite").exists()
+
+    unregistered = ScopedKnowledgeQuery(
+        caller=scoped.caller,
+        registry=ProjectIdentityRegistry.empty(),
+        query=scoped.query,
+        project_id=scoped.project_id,
+        repo=scoped.repo,
+        repo_key=scoped.repo_key,
+    )
+    _refused(
+        "foreign-project",
+        inspect_knowledge,
+        unregistered,
+        store,
+        now=T1,
+        guidance=replace(valid_request, checkout=tmp_path / "nonexistent-checkout"),
+    )
+
+    def _refused_unavailable(
+        query: ScopedKnowledgeQuery,
+        req: GuidanceRequest,
+        *,
+        forbidden: tuple[str, ...] = (),
+    ) -> None:
+        with pytest.raises(KnowledgeCommandError) as info:
+            inspect_knowledge(query, store, now=T1, guidance=req)
+        assert info.value.code == "guidance-unavailable"
+        for token in (str(checkout), "proj-beta", "other/web", "git ", *forbidden):
+            assert token not in info.value.message
+
+    _refused_unavailable(scoped, replace(valid_request, checkout=str(checkout)))
+    _refused_unavailable(scoped, replace(valid_request, project="acme/web"))
+    _refused_unavailable(scoped, replace(valid_request, factory=None))
+    _refused_unavailable(scoped, replace(valid_request, manifest=None))
+
+    project_only = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=reg)
+    _refused_unavailable(project_only, valid_request)
+
+    mismatched_scoped = replace(scoped, repo="other/web")
+    _refused_unavailable(mismatched_scoped, valid_request)
+    mismatched_pid_scoped = replace(scoped, project_id=project_id("proj-beta"))
+    _refused_unavailable(mismatched_pid_scoped, valid_request)
+    mismatched_key_scoped = replace(scoped, repo_key=RepoKey("id:gh-999"))
+    _refused_unavailable(mismatched_key_scoped, valid_request)
+
+    missing_checkout = tmp_path / "missing-checkout"
+    _refused_unavailable(
+        scoped,
+        replace(valid_request, checkout=missing_checkout),
+        forbidden=(str(missing_checkout),),
+    )
+
+    foreign_manifest = _guidance_manifest(pid="proj-beta", repo="acme/web", repo_id="gh-100")
+    _refused_unavailable(scoped, replace(valid_request, manifest=foreign_manifest))
+    _refused_unavailable(scoped, replace(valid_request, project=Project(repo="other/web", factory_ref="main")))
+    _refused_unavailable(scoped, replace(valid_request, project=Project(repo="not a repo", factory_ref="main")))
+
+    spoofed_factory_text = _GUIDANCE_FACTORY.replace("base_branch: main", "base_branch: job")
+    spoofed_checkout = _guidance_checkout(
+        tmp_path, name="spoofed", repo="acme/web", ref="job", factory_text=spoofed_factory_text
+    )
+    spoofed_request = GuidanceRequest(
+        checkout=spoofed_checkout,
+        project=Project(repo="acme/web", factory_ref="job"),
+        factory=_guidance_factory(text=spoofed_factory_text),
+        manifest=_guidance_manifest(trusted_ref="job"),
+    )
+    _refused_unavailable(scoped, spoofed_request, forbidden=(str(spoofed_checkout), "job"))
+
+    no_ref_scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web")
+    no_ref_manifest = _guidance_manifest(pid=str(default_project_id("acme/web")), repo="acme/web", repo_id=None)
+    _refused_unavailable(no_ref_scoped, replace(valid_request, manifest=no_ref_manifest))
+
+    failed_read = FactoryRead("acme/web", None, "read failed for secret-path")
+    _refused_unavailable(scoped, replace(valid_request, factory=failed_read), forbidden=("secret-path",))
+
+    stale_checkout = _guidance_checkout(tmp_path, name="stale")
+    (stale_checkout / "factory.md").write_text(
+        _GUIDANCE_FACTORY.replace("ship: handoff", "ship: merge"), encoding="utf-8"
+    )
+    _approve(stale_checkout, "update factory")
+    _refused_unavailable(scoped, replace(valid_request, checkout=stale_checkout), forbidden=(str(stale_checkout),))
+
+    wrong_remote = _guidance_checkout(tmp_path, name="wrong-remote")
+    _git(wrong_remote, "remote", "set-url", "origin", "https://github.com/other/web.git")
+    _refused_unavailable(scoped, replace(valid_request, checkout=wrong_remote), forbidden=(str(wrong_remote),))
+
+    missing_ref = _guidance_checkout(tmp_path, name="missing-ref")
+    _git(missing_ref, "update-ref", "-d", "refs/remotes/origin/main")
+    _refused_unavailable(scoped, replace(valid_request, checkout=missing_ref), forbidden=(str(missing_ref),))
+
+
+def test_inspect_guidance_filters_foreign_subsystem_and_repo_key_mismatch(tmp_path: Path):
+    reg = _multi_repo_registry()
+    store = _store(tmp_path)
+    checkout = _guidance_checkout(tmp_path)
+    scoped = build_scoped_query(
+        _config(), caller="maxharris1", repo="acme/web", registry=reg, subsystems=("api",)
+    )
+
+    matching = GuidanceRequest(
+        checkout=checkout,
+        project=Project(repo="acme/web", factory_ref="main"),
+        factory=_guidance_factory(),
+        manifest=_guidance_manifest(repo_id="gh-100"),
+        changed_files=("api/orders.py", "web/app.py"),
+        permitted_paths=("docs/product.md",),
+    )
+    res_match = inspect_knowledge(scoped, store, now=T1, guidance=matching)
+    paths = {item.entry.path for item in res_match.guidance}
+    assert paths == {"factory.md", "POLICY.md", "api/POLICY.md", "docs/product.md"}
+    assert "web/POLICY.md" not in paths
+    assert "Web subsystem rule" not in repr(res_match)
+    api_entries = [item for item in res_match.guidance if item.entry.path == "api/POLICY.md"]
+    assert len(api_entries) == 1
+    assert api_entries[0].scope_match == "permitted-subsystem"
+
+    for bad_repo_id in ("gh-999", None):
+        mismatched = replace(matching, manifest=_guidance_manifest(repo_id=bad_repo_id))
+        res_mismatch = inspect_knowledge(scoped, store, now=T1, guidance=mismatched)
+        assert res_mismatch.guidance == ()
+        assert "Require approval" not in repr(res_mismatch)
+        assert "Keep the receipt" not in repr(res_mismatch)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.TimeoutExpired(cmd=["git", "show-ref"], timeout=15),
+        OSError("git executable missing"),
+    ],
+)
+def test_inspect_guidance_translates_git_subprocess_and_os_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+):
+    from lib import knowledge_sources
+
+    reg = _multi_repo_registry()
+    store = _store(tmp_path)
+    checkout = _guidance_checkout(tmp_path)
+    scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+    request = GuidanceRequest(
+        checkout=checkout,
+        project=Project(repo="acme/web", factory_ref="main"),
+        factory=_guidance_factory(),
+        manifest=_guidance_manifest(),
+    )
+
+    real_run = subprocess.run
+
+    def fail_show_ref(cmd, *args, **kwargs):
+        if "show-ref" in cmd:
+            raise error
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(knowledge_sources.subprocess, "run", fail_show_ref)
+    with pytest.raises(KnowledgeCommandError) as info:
+        inspect_knowledge(scoped, store, now=T1, guidance=request)
+    assert info.value.code == "guidance-unavailable"
+    assert str(checkout) not in info.value.message
+    assert "git" not in info.value.message
