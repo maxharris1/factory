@@ -461,8 +461,7 @@ def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWi
         if not window.contains(at):
             continue
         decisions = sorted(
-            (verdict.posted is None, verdict.posted or 0.0, index, verdict.approved)
-            for index, verdict in enumerate(verdict for key in outcome.keys for verdict in verdicts.get(key, []))
+            (verdict for key in outcome.keys for verdict in verdicts.get(key, [])), key=lambda verdict: verdict.sequence
         )
         timed = [seconds for job_id, _ in jobs if (seconds := spent.get(job_id, (None, None))[0]) is not None]
         queued = [
@@ -478,7 +477,7 @@ def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWi
                 "status": status,
                 "tickets": [ticket for _, ticket in outcome.keys],
                 "attempts": len(jobs),
-                "first_decision": ("approve" if decisions[0][-1] else "revise") if decisions else UNKNOWN,
+                "first_decision": ("approve" if decisions[0].approved else "revise") if decisions else UNKNOWN,
                 "rounds": _labelled(len(decisions), verdicts_recorded),
                 "retries": _labelled(sum((attempt.attempt or 1) > 1 for _, attempt in jobs), retries_recorded),
                 "active_seconds": _covered(timed, len(jobs)),

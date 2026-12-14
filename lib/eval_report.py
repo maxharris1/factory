@@ -3084,6 +3084,7 @@ class _ScorecardVerdict(NamedTuple):
     round: int
     approved: bool
     posted: float | None = None
+    sequence: int = 0
 
 
 def _known_text(value: object) -> str | None:
@@ -3203,9 +3204,11 @@ def _scorecard_verdicts(connection: sqlite3.Connection, tables: set[str]) -> dic
     posted_col = epoch.sql("posted_at") if "posted_at" in cols else "NULL"
     order = f"posted_at IS NULL, {posted_col}, rowid" if "posted_at" in cols else "rowid"
     verdicts: dict[tuple[str, str], list[_ScorecardVerdict]] = defaultdict(list)
-    for repo, ticket_id, comment_id, review_round, verdict, posted in connection.execute(
-        f"SELECT lower(repo), ticket_id, comment_id, {round_col}, {verdict_col}, {posted_col} "
-        f"FROM verdict_heads ORDER BY {order}"
+    for sequence, (repo, ticket_id, comment_id, review_round, verdict, posted) in enumerate(
+        connection.execute(
+            f"SELECT lower(repo), ticket_id, comment_id, {round_col}, {verdict_col}, {posted_col} "
+            f"FROM verdict_heads ORDER BY {order}"
+        )
     ):
         repo_key = str(repo).lower()
         ticket_key = str(ticket_id)
@@ -3227,7 +3230,7 @@ def _scorecard_verdicts(connection: sqlite3.Connection, tables: set[str]) -> dic
             if isinstance(review_round, int) and not isinstance(review_round, bool) and review_round > 0
             else len(rows) + 1
         )
-        rows.append(_ScorecardVerdict(round_no, approved, posted))
+        rows.append(_ScorecardVerdict(round_no, approved, posted, sequence))
     return verdicts
 
 

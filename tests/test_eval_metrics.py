@@ -1319,6 +1319,31 @@ def test_rounds_without_posting_times_are_still_counted(tmp_path: Path) -> None:
     assert feature["rounds"] == {"measured": 1, "missing": 0, "p50": 3.0, "p90": 3.0}
 
 
+@pytest.mark.parametrize("posting", ["recorded", "null", "dropped"])
+def test_a_split_first_decision_follows_verdict_order_across_its_parts(tmp_path: Path, posting: str) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM verdict_heads WHERE ticket_id = '41'")
+        connection.execute("UPDATE verdict_heads SET posted_at = ? WHERE comment_id = 'v42-1'", (_day(4),))
+        connection.execute("UPDATE handled_times SET handled_at = ? WHERE comment_id = 'v42-1'", (_day(4),))
+        for comment_id, review_round, day, verdict in (("v41-1", 1, 5, "REVISE"), ("v41-2", 2, 6, "APPROVE")):
+            connection.execute(
+                "INSERT INTO verdict_heads (repo, ticket_id, comment_id, head, review_round, posted_at, "
+                "changed_lines, verdict) VALUES ('owner/repo', '41', ?, ?, ?, ?, 10, ?)",
+                (comment_id, comment_id, review_round, _day(day), verdict),
+            )
+        if posting == "null":
+            connection.execute("UPDATE verdict_heads SET posted_at = NULL")
+        elif posting == "dropped":
+            connection.execute("ALTER TABLE verdict_heads DROP COLUMN posted_at")
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["first_decision"] == "approve"
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert feature["first_decision"] == {"approve": 1}
+
+
 def test_retries_are_unavailable_when_jobs_record_no_attempt(tmp_path: Path) -> None:
     db = _outcome_db(tmp_path)
     with sqlite3.connect(db) as connection:
