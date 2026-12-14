@@ -9,6 +9,7 @@ from lib.factory_md import FactoryConfig, HoldConfig
 from lib.feeder_gates import GateLines, Holds, PathPolicy, Ref, github_ref, parse_gate_lines
 from lib.initiative_graph import InitiativeGraph, ReadySet, Ticket
 from lib.initiative_publish import (
+    AmbiguousCreateError,
     AuthorizationError,
     DraftTicket,
     PublishAuthorization,
@@ -16,7 +17,9 @@ from lib.initiative_publish import (
     PublishManifest,
     ReadbackMismatchError,
     StoredTicket,
+    extract_program_key,
     plan_batch,
+    program_key_marker,
     stage_publish,
 )
 
@@ -223,6 +226,14 @@ class FakeGitHubTracker:
         self.calls.append(("read", repo, external_id))
         return self.tamper(self.tickets[repo, external_id])
 
+    def find_by_program_key(self, repo, program_key):
+        self.calls.append(("find", repo, program_key))
+        return [
+            stored
+            for (ticket_repo, _), stored in self.tickets.items()
+            if ticket_repo == repo and extract_program_key(stored.body) == program_key
+        ]
+
     def activate_ticket(self, repo, external_id, *, label):
         stored = self.tickets[repo, external_id]
         stored = self.tickets[repo, external_id] = replace(
@@ -285,7 +296,8 @@ def test_stage_substitutes_real_ids_verifies_and_activates_only_the_batch() -> N
         assert kept in a_body
     assert stored["a"].labels == ("factory:hold", "factory:ready")
 
-    phases = [("create", "update", "read", "activate").index(kind) for kind, _, _ in fake.calls]
+    phase = {"find": 0, "create": 0, "update": 1, "read": 2, "activate": 3}
+    phases = [phase[kind] for kind, _, _ in fake.calls]
     assert phases == sorted(phases)
     assert len(fake.kinds("read")) == 4
     assert manifest.activated == manifest.plan.batch
@@ -471,6 +483,14 @@ class FakeLinearTracker:
         self.calls.append(("read", repo, external_id))
         return self.tamper(self.tickets[external_id])
 
+    def find_by_program_key(self, repo, program_key):
+        self.calls.append(("find", repo, program_key))
+        return [
+            stored
+            for stored in self.tickets.values()
+            if stored.repo == repo and extract_program_key(stored.body) == program_key
+        ]
+
     def activate_ticket(self, repo, external_id, *, state):
         self.calls.append(("activate", repo, external_id))
         stored = replace(self.tickets[external_id], state=self.landed_state or state, active=True)
@@ -520,7 +540,8 @@ def test_linear_stage_wires_native_blockers_verifies_and_activates_only_batch() 
     assert stored["d"].linear_blocked_by == ()
     assert manifest.entries["c"].dependencies == (Ref("linear", APP, "APP-1"), Ref("linear", LIB, "LIB-1"))
 
-    phases = [("create", "update", "block", "read", "activate").index(kind) for kind, _, _ in fake.calls]
+    phase = {"find": 0, "create": 0, "update": 1, "block": 2, "read": 3, "activate": 4}
+    phases = [phase[kind] for kind, _, _ in fake.calls]
     assert phases == sorted(phases)
     assert sorted(fake.kinds("block")) == ["APP-1", "APP-2", "APP-2"]
     assert manifest.activated == manifest.plan.batch
@@ -674,3 +695,183 @@ def test_linear_activation_accepts_reordered_native_blockers() -> None:
 
     with pytest.raises(ReadbackMismatchError, match="activation changed the stored ticket"):
         _stage_linear(drafts, ChangesBlockerStatus(external={"OPS-8": "started"}))
+
+
+class _AmbiguousMixin:
+    def __init__(self, outcomes=(), *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._outcomes = iter(outcomes)
+
+    def create_ticket(self, repo, *, title, body, labels=(), program_key):
+        outcome = next(self._outcomes, "ok")
+        if outcome == "unlanded":
+            self.calls.append(("create", repo, "ambiguous"))
+            raise AmbiguousCreateError(f"create for {program_key} timed out before landing")
+        stored = super().create_ticket(repo, title=title, body=body, labels=labels, program_key=program_key)
+        if outcome == "landed":
+            raise AmbiguousCreateError(f"create for {program_key} timed out after landing")
+        if outcome == "duplicate":
+            super().create_ticket(repo, title=title, body=body, labels=labels, program_key=program_key)
+            raise AmbiguousCreateError(f"create for {program_key} landed twice")
+        return stored
+
+
+class AmbiguousTracker(_AmbiguousMixin, FakeGitHubTracker):
+    pass
+
+
+class AmbiguousLinearTracker(_AmbiguousMixin, FakeLinearTracker):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("tracker", "expected_id"),
+    [
+        ("github", "101"),
+        ("linear", "APP-1"),
+    ],
+)
+def test_ambiguous_create_that_landed_is_adopted_not_retried(tracker: str, expected_id: str) -> None:
+    drafts = (_staged("a", "lib/a.py"),)
+    if tracker == "github":
+        fake = AmbiguousTracker(("landed",))
+        manifest = _stage(drafts, fake)
+    else:
+        fake = AmbiguousLinearTracker(("landed",))
+        manifest = _stage_linear(drafts, fake)
+
+    assert len(fake.kinds("create")) == 1
+    assert len(fake.tickets) == 1
+    assert manifest.entries["a"].external_id == expected_id
+    assert manifest.activated == ("a",)
+
+
+@pytest.mark.parametrize(
+    ("tracker", "expected_id"),
+    [
+        ("github", "101"),
+        ("linear", "APP-1"),
+    ],
+)
+def test_ambiguous_create_that_did_not_land_is_retried_once(tracker: str, expected_id: str) -> None:
+    drafts = (_staged("a", "lib/a.py"),)
+    if tracker == "github":
+        fake = AmbiguousTracker(("unlanded", "ok"))
+        manifest = _stage(drafts, fake)
+    else:
+        fake = AmbiguousLinearTracker(("unlanded", "ok"))
+        manifest = _stage_linear(drafts, fake)
+
+    assert len(fake.kinds("create")) == 2
+    assert len(fake.tickets) == 1
+    assert manifest.entries["a"].external_id == expected_id
+    assert manifest.activated == ("a",)
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "should_adopt"),
+    [
+        (("unlanded", "landed"), True),
+        (("unlanded", "unlanded"), False),
+    ],
+)
+def test_repeated_ambiguity_reconciles_then_halts_if_still_absent(outcomes, should_adopt: bool) -> None:
+    fake = AmbiguousTracker(outcomes)
+    drafts = (_staged("a", "lib/a.py"),)
+    if should_adopt:
+        manifest = _stage(drafts, fake)
+        assert len(fake.kinds("create")) == 2
+        assert len(fake.tickets) == 1
+        assert manifest.entries["a"].external_id == "101"
+        assert manifest.activated == ("a",)
+    else:
+        with pytest.raises(ReadbackMismatchError, match="stayed ambiguous after one retry") as caught:
+            _stage(drafts, fake)
+        assert len(fake.kinds("create")) == 2
+        assert fake.kinds("activate") == []
+        assert caught.value.manifest.halted
+        assert caught.value.manifest.activated == ()
+
+
+@pytest.mark.parametrize("seeded", [True, False])
+def test_duplicate_program_key_halts_before_any_activation(seeded: bool) -> None:
+    drafts = (_staged("a", "lib/a.py"), _staged("b", "lib/b.py"))
+    if seeded:
+        fake = FakeGitHubTracker()
+        keyed = _body() + "\n\n" + program_key_marker("init:a") + "\n"
+        fake.tickets[APP, "101"] = StoredTicket(APP, "101", "feat: ship a", keyed)
+        fake.tickets[APP, "102"] = StoredTicket(APP, "102", "feat: ship a", keyed)
+    else:
+        fake = AmbiguousTracker(("duplicate",))
+
+    with pytest.raises(ReadbackMismatchError, match=re.escape("program key init:a matches org/app#101, #102")) as caught:
+        _stage(drafts, fake)
+    assert fake.kinds("activate") == []
+    assert caught.value.manifest.halted
+    assert caught.value.manifest.activated == ()
+
+
+def test_existing_ticket_for_program_key_is_adopted_on_rerun() -> None:
+    fake = FakeGitHubTracker()
+    keyed = _body() + "\n\n" + program_key_marker("init:a") + "\n"
+    fake.tickets[APP, "55"] = StoredTicket(APP, "55", "feat: ship a", keyed)
+    drafts = (_staged("a", "lib/a.py"), _staged("b", "lib/b.py", depends_on=("a",), body=_body("Depends on: a")))
+
+    manifest = _stage(drafts, fake)
+    assert fake.kinds("create") == [(APP, "101")]
+    assert manifest.entries["a"].external_id == "55"
+    assert manifest.entries["b"].external_id == "101"
+    assert "Depends on: #55\n" in fake.tickets[APP, "101"].body
+    assert manifest.activated == ("a",)
+
+    fake.calls.clear()
+    with pytest.raises(ReadbackMismatchError, match="active=True before activation") as caught:
+        _stage(drafts, fake)
+    assert fake.kinds("create") == []
+    assert fake.kinds("activate") == []
+    assert caught.value.manifest.halted
+    assert caught.value.manifest.activated == ()
+
+
+@pytest.mark.parametrize(
+    ("bad_ticket", "message"),
+    [
+        (StoredTicket(LIB, "201", "feat: ship a", _body() + "\n\n" + program_key_marker("init:a") + "\n"), "expected repo org/app"),
+        (StoredTicket(APP, "101", "feat: ship a", _body()), "program key None, expected init:a"),
+        (
+            StoredTicket(
+                APP,
+                "101",
+                "feat: ship a",
+                _body() + "\n\n" + program_key_marker("init:a") + "\n" + program_key_marker("init:b") + "\n",
+            ),
+            "2 program key markers",
+        ),
+    ],
+)
+def test_adopted_ticket_boundary_mismatch_halts_before_activation(bad_ticket: StoredTicket, message: str) -> None:
+    class BadLookupTracker(FakeGitHubTracker):
+        def find_by_program_key(self, repo, program_key):
+            self.calls.append(("find", repo, program_key))
+            return [bad_ticket]
+
+    fake = BadLookupTracker()
+    with pytest.raises(ReadbackMismatchError, match=re.escape(message)) as caught:
+        _stage((_staged("a", "lib/a.py"),), fake)
+    assert fake.kinds("create") == []
+    assert fake.kinds("activate") == []
+    assert caught.value.manifest.halted
+    assert caught.value.manifest.activated == ()
+
+
+def test_non_ambiguous_create_error_propagates_without_retry() -> None:
+    class HardFailTracker(FakeGitHubTracker):
+        def create_ticket(self, repo, *, title, body, labels=(), program_key):
+            self.calls.append(("create", repo, "fail"))
+            raise RuntimeError("403 forbidden")
+
+    fake = HardFailTracker()
+    with pytest.raises(RuntimeError, match="403 forbidden"):
+        _stage((_staged("a", "lib/a.py"),), fake)
+    assert len(fake.kinds("create")) == 1
+    assert fake.kinds("activate") == []

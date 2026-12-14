@@ -3,7 +3,7 @@ from __future__ import annotations
 import heapq
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal, Protocol
@@ -42,6 +42,10 @@ class PublishError(ValueError):
 
 
 class AuthorizationError(PublishError):
+    pass
+
+
+class AmbiguousCreateError(PublishError):
     pass
 
 
@@ -147,6 +151,14 @@ class PublishManifest:
 
 
 class _TicketWriter(Protocol):
+    def find_by_program_key(self, repo: str, program_key: str) -> Sequence[StoredTicket]:
+        """Return existing tickets in `repo` carrying `program_key`.
+
+        Tracker search indexes can lag a create; `stage_publish` halts fail-closed on
+        duplicates if a lagging lookup leads to a second create.
+        """
+        ...
+
     def create_ticket(
         self, repo: str, *, title: str, body: str, labels: Sequence[str] = (), program_key: str
     ) -> StoredTicket: ...
@@ -638,6 +650,63 @@ def _intake_for(
     return {d.ticket.id: states[d.ticket.repo] for d in drafts}
 
 
+def _keyed(body: str, key: str) -> str:
+    if extract_program_key(body) is not None:
+        return body
+    return body.rstrip("\r\n") + "\n\n" + program_key_marker(key) + "\n"
+
+
+def _match_labels(matches: Sequence[StoredTicket]) -> str:
+    first_repo = matches[0].repo
+    return ", ".join(
+        f"#{ticket.external_id}" if index and ticket.repo == first_repo else f"{ticket.repo}#{ticket.external_id}"
+        for index, ticket in enumerate(matches)
+    )
+
+
+def _create_or_adopt(
+    client: TrackerClient | LinearTrackerClient,
+    draft: DraftTicket,
+    key: str,
+    halt: Callable[[str, str], ReadbackMismatchError],
+) -> StoredTicket:
+    tid, repo = draft.ticket.id, draft.ticket.repo
+
+    def lookup() -> StoredTicket | None:
+        found = tuple(client.find_by_program_key(repo, key))
+        if len(found) > 1:
+            raise halt(tid, f"program key {key} matches {_match_labels(found)}")
+        if not found:
+            return None
+        adopted = found[0]
+        if adopted.repo != repo:
+            raise halt(tid, f"lookup returned {adopted.repo}#{adopted.external_id}, expected repo {repo}")
+        try:
+            stored_key = extract_program_key(adopted.body)
+        except PublishError as exc:
+            raise halt(tid, str(exc)) from exc
+        if stored_key != key:
+            raise halt(
+                tid, f"adopted {adopted.repo}#{adopted.external_id} has program key {stored_key}, expected {key}"
+            )
+        return adopted
+
+    if (adopted := lookup()) is not None:
+        return adopted
+    body = _keyed(draft.body, key)
+    try:
+        return client.create_ticket(repo, title=draft.title, body=body, labels=draft.labels, program_key=key)
+    except AmbiguousCreateError:
+        if (adopted := lookup()) is not None:
+            return adopted
+    try:
+        return client.create_ticket(repo, title=draft.title, body=body, labels=draft.labels, program_key=key)
+    except AmbiguousCreateError as exc:
+        if (adopted := lookup()) is not None:
+            return adopted
+        raise halt(tid, f"create for {key} stayed ambiguous after one retry") from exc
+
+
 def stage_publish(
     initiative_id: str,
     drafts: Sequence[DraftTicket],
@@ -698,9 +767,7 @@ def stage_publish(
     order = _topological(drafts)
     for draft in order:
         tid, repo = draft.ticket.id, draft.ticket.repo
-        stored = client.create_ticket(
-            repo, title=draft.title, body=draft.body, labels=draft.labels, program_key=keys[tid]
-        )
+        stored = _create_or_adopt(client, draft, keys[tid], halt)
         entries[tid] = ManifestEntry(
             tid,
             repo,
@@ -736,8 +803,10 @@ def stage_publish(
     if linear:
         for draft in order:
             entry = entries[draft.ticket.id]
+            existing = {key for key, _ in created[draft.ticket.id].linear_blocked_by}
             for dependency in entry.dependencies:
-                client.add_linear_blocker(entry.repo, entry.external_id, blocker_id=dependency.key)
+                if dependency.key not in existing:
+                    client.add_linear_blocker(entry.repo, entry.external_id, blocker_id=dependency.key)
 
     created_ids = frozenset(entry.external_id for entry in entries.values())
     unassigned = linear_drafts - created_ids if linear else None
