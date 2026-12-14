@@ -11,7 +11,7 @@ import json
 import re
 import sqlite3
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args, runtime_checkable
@@ -30,7 +30,8 @@ from lib.dispatch.helpers import (
     action_pull_number,
 )
 from lib.dispatch.transitions import write_workflow_state
-from lib.dispatch.types import Comment, QaDiff, RouteError, TrackedTicket
+from lib.design_contract import Gap, Resolution, bind
+from lib.dispatch.types import Comment, QaDiff, QaTargets, RouteError, TrackedTicket
 from lib.factory_md import QaConfig
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, matching_head, parse_comment
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 OPEN_STATES = ("queued", "running")
 _TAGGED = re.compile(r"^\s*(?:[-*+]\s+)?(\[(blocking|drift)\].*?)\s*$")
 _EVIDENCE = re.compile(r"^\s*(?:[-*+]\s+)?Evidence:\s*(\S+)", re.MULTILINE)
+_TARGET = re.compile(r"\btarget ([A-Za-z0-9][\w-]*)/([A-Za-z0-9][\w-]*)")
 _SCENARIO_ROW = re.compile(r"^\s*\|\s*(qa-[1-9][0-9]*)\s*\|(.*)\|\s*$")
 _RESULT_WORDS = ("Verified", "Failed", "Drift")
 _HTTPS_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
@@ -102,6 +104,8 @@ class _RerunPlan:
     attempt: int
     live: LiveScenarios | None
     base_commit: str | None = None
+    targets: Mapping[str, dict] | None = None
+    visual_gaps: tuple[dict, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.run.scenario_ids:
@@ -316,6 +320,36 @@ def _design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
     return tuple(ref for ref in parse_brief_design_refs(ticket.brief_comment.body) if design_ref_ok(ref))
 
 
+def _manifests(ticket: TrackedTicket) -> tuple[str, ...]:
+    return tuple(ref for ref in _design_refs(ticket) if "://" not in ref and ref.endswith(".json"))
+
+
+def _wanted_targets(live: LiveScenarios | None, scenario_ids: tuple[str, ...]) -> dict[str, tuple[str, str]]:
+    wanted = {}
+    for scenario in live.scenarios if live else ():
+        if scenario.id in scenario_ids and (found := _TARGET.search(scenario.steps) or _TARGET.search(scenario.passes)):
+            wanted[scenario.id] = (found[1], found[2])
+    return wanted
+
+
+def _bound_targets(
+    resolutions: Sequence[Resolution], wanted: Mapping[str, tuple[str, str]]
+) -> tuple[dict[str, dict], tuple[dict, ...]]:
+    targets = {qa_id: bind(resolutions, board, state) for qa_id, (board, state) in wanted.items()}
+    gaps: list[dict] = []
+    for gap in [g for r in resolutions for g in r.record()["gaps"]] + [
+        g for target in targets.values() for g in target.get("unavailable", ())
+    ]:
+        if gap not in gaps:
+            gaps.append(gap)
+    return targets, tuple(gaps)
+
+
+def _preserved_visuals(detail: Mapping[str, object]) -> tuple[dict[str, dict], tuple[dict, ...]]:
+    targets = {item["id"]: item["target"] for item in detail.get("live") or () if "target" in item}
+    return targets, tuple(detail.get("visual_gaps") or ())
+
+
 def _not_live_payload(live: LiveScenarios | None) -> list[dict[str, str]]:
     if live is None:
         return []
@@ -469,11 +503,13 @@ class QaCoordinator:
         queue: SQLiteJobQueue,
         connect: Callable[[], sqlite3.Connection],
         qa_diff: QaDiff | None,
+        qa_targets: QaTargets | None,
         port: QaPort,
     ) -> None:
         self.queue = queue
         self.connect = connect
         self.qa_diff = qa_diff
+        self.qa_targets = qa_targets
         self.port = port
 
     def enqueue(
@@ -538,6 +574,11 @@ class QaCoordinator:
             )
         )
         base_commit = _base_commit(diff, ticket, head)
+        targets, visual_gaps = (
+            self._visual_targets(ticket, head, live, decision.scenario_ids)
+            if isinstance(decision, Run)
+            else ({}, ())
+        )
         generation = self.port._generation(ticket.repo, ticket.ticket_id)
         now = self.queue.now()
         with self.connect() as connection:
@@ -563,6 +604,7 @@ class QaCoordinator:
                     self._queue_run(
                         connection, ticket, qa, comment, head, patch_id, review_round,
                         generation, decision, runner, arm, live, base_commit=base_commit,
+                        targets=targets, visual_gaps=visual_gaps,
                     )
             connection.commit()
 
@@ -574,6 +616,25 @@ class QaCoordinator:
         except Exception as exc:
             self.port.record_poll_error(ticket.repo, ticket.ticket_id, f"qa-diff:{type(exc).__name__}")
             return None
+
+    def _visual_targets(
+        self, ticket: TrackedTicket, head: str, live: LiveScenarios | None, scenario_ids: tuple[str, ...]
+    ) -> tuple[dict[str, dict], tuple[dict, ...]]:
+        wanted = _wanted_targets(live, scenario_ids)
+        if not wanted:
+            return {}, ()
+        manifests = _manifests(ticket)
+        if not manifests:
+            missing = Gap("missing", "*", None, None, "no design reference names a visual target manifest")
+            return _bound_targets((Resolution((), (missing,)),), wanted)
+        if self.qa_targets is None:
+            return {}, ()
+        try:
+            return _bound_targets(self.qa_targets(ticket.repo, head, manifests), wanted)
+        except Exception as exc:
+            self.port.record_poll_error(ticket.repo, ticket.ticket_id, f"qa-targets:{type(exc).__name__}")
+            failed = Gap("inaccessible", "*", None, None, f"visual target probe failed: {type(exc).__name__}")
+            return _bound_targets((Resolution((), (failed,)),), wanted)
 
     def _queue_run(
         self,
@@ -593,6 +654,8 @@ class QaCoordinator:
         attempt: int = 1,
         dedupe_key: str | None = None,
         base_commit: str | None = None,
+        targets: Mapping[str, dict] | None = None,
+        visual_gaps: Sequence[dict] = (),
     ) -> Job:
         run_id = uuid.uuid4().hex
         retry = "" if attempt == 1 else f":attempt-{attempt}"
@@ -612,6 +675,7 @@ class QaCoordinator:
                     "passes": scenario.passes,
                     "pack": scenario.pack,
                     "saves": list(scenario.saves),
+                    **({"target": targets[scenario.id]} if targets and scenario.id in targets else {}),
                 }
                 for scenario in chosen
             ],
@@ -623,6 +687,8 @@ class QaCoordinator:
         }
         if base_commit is not None:
             payload["base_commit"] = base_commit
+        if visual_gaps:
+            payload["visual_gaps"] = list(visual_gaps)
         if design_refs := _design_refs(ticket):
             payload["design_refs"] = list(design_refs)
         job = self.queue.enqueue_in_transaction(
@@ -934,6 +1000,7 @@ class QaCoordinator:
             detail = json.loads(job_detail.load_row(connection, last["job_id"], last["detail"]))
             scenarios = tuple(detail.get("scenarios") or ())
             live = _live_from_detail(detail)
+            targets, visual_gaps = _preserved_visuals(detail)
             connection.execute(
                 """
                 UPDATE qa_runs SET state = 'cancelled', reason = 'env-retry'
@@ -956,6 +1023,8 @@ class QaCoordinator:
                 live, attempt=int(last["attempt"]) + 1,
                 dedupe_key=f"qa-retry:{last['run_id']}" if resumed_before is not None else None,
                 base_commit=_preserved_base_commit(detail, ticket, head),
+                targets=targets,
+                visual_gaps=visual_gaps,
             )
             connection.commit()
 
@@ -1000,6 +1069,7 @@ class QaCoordinator:
         detail = json.loads(job_detail.load_row(connection, last["job_id"], last["detail"]))
         scenarios = tuple(detail.get("scenarios") or ())
         live = _live_from_detail(detail)
+        targets, visual_gaps = _preserved_visuals(detail)
         self._queue_run(
             connection,
             ticket,
@@ -1016,6 +1086,8 @@ class QaCoordinator:
             attempt=1,
             dedupe_key=dedupe_key,
             base_commit=_preserved_base_commit(detail, ticket, head),
+            targets=targets,
+            visual_gaps=visual_gaps,
         )
 
     def _resolve_rerun_plan(
@@ -1050,18 +1122,22 @@ class QaCoordinator:
             scenarios = tuple(detail.get("scenarios") or ())
             if scenarios:
                 live = _live_from_detail(detail)
+                same_head = last["head"] == head
+                targets, visual_gaps = _preserved_visuals(detail) if same_head else ({}, ())
                 return _RerunPlan(
                     run=Run(last["scope"], scenarios),
                     runner=str(last["runner"]),
                     patch_id=head_patch_id,
                     review_round=head_round if head_round is not None else int(last["round"]),
-                    attempt=int(last["attempt"]) + 1 if last["head"] == head else 1,
+                    attempt=int(last["attempt"]) + 1 if same_head else 1,
                     live=live,
                     base_commit=(
                         _preserved_base_commit(detail, ticket, head)
-                        if last["head"] == head
+                        if same_head
                         else _base_commit(None, ticket, head)
                     ),
+                    targets=targets,
+                    visual_gaps=visual_gaps,
                 )
         live = self._live(ticket)
         live_ids = () if live is None else tuple(scenario.id for scenario in live.scenarios)
@@ -1150,6 +1226,8 @@ class QaCoordinator:
             attempt=plan.attempt,
             dedupe_key=f"qa-rerun:{_scope(ticket.repo, ticket.ticket_id)}:{comment.id}",
             base_commit=plan.base_commit,
+            targets=plan.targets,
+            visual_gaps=plan.visual_gaps,
         )
         return "queued-rerun-qa", job, "awaiting-ok"
 
