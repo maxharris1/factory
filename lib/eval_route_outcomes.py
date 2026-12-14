@@ -253,6 +253,7 @@ class UnitOutcome:
     delivery_status: DeliveryStatus
     verified_delivery: bool
     first_review_verdict: Literal["approve", "revise", "unknown"]
+    first_review_work_key: str | None
     has_filed_followup: bool
     first_approval_bucket: FirstApprovalBucket
     escape_status: EscapeStatus
@@ -1458,6 +1459,7 @@ def _evaluate_unit(
     if verdict_candidates:
         verdict_candidates.sort()
         first_review_verdict: Literal["approve", "revise", "unknown"] = verdict_candidates[0][3]
+        first_review_work_key: str | None = verdict_candidates[0][2]
     else:
         inline_verdicts = [
             (r.attempt, r.started_at if r.started_at is not None else math.inf, r.work_key or "", r.first_review_verdict)
@@ -1468,8 +1470,10 @@ def _evaluate_unit(
         if inline_verdicts:
             inline_verdicts.sort()
             first_review_verdict = inline_verdicts[0][3]
+            first_review_work_key = inline_verdicts[0][2] or None
         else:
             first_review_verdict = "unknown"
+            first_review_work_key = None
 
     has_filed_followup = (
         any((unit.project, wk) in followup_keys for wk in unit.work_keys)
@@ -1561,6 +1565,7 @@ def _evaluate_unit(
         delivery_status=delivery_status,
         verified_delivery=delivery_status == "verified",
         first_review_verdict=first_review_verdict,
+        first_review_work_key=first_review_work_key,
         has_filed_followup=has_filed_followup,
         first_approval_bucket=first_approval_bucket,
         escape_status=escape_status,

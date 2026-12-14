@@ -408,3 +408,44 @@ def test_unit_mixing_model_or_prompt_versions_stays_out_of_the_pinned_comparison
     assert (mixed["units"], mixed["cost_usd"]) == (1, 2.0)
     assert report["recommendation"] == "withhold"
     assert any(r.startswith("mixed-version-unit:") for r in report["reasons"])
+
+
+def test_independent_judgment_must_judge_the_work_key_of_the_first_review():
+    evidence = _favorable()
+    _group(evidence["rows"][:2])
+    evidence["judgments"].pop(0)
+    unreviewed = _unit(INCUMBENT, "other", verdict=None)
+    _group(unreviewed["rows"])
+    report = rtr.build(_spec(), _evidence(evidence, unreviewed))
+
+    assert report["recommendation"] == "withhold"
+    assert "missing-evidence:independent_judgment" in report["reasons"]
+    assert report["rehearsal"]["complete"] == 59
+
+
+@pytest.mark.parametrize(("prompt", "pinned_miss"), [("p2", True), ("p1", True), ("p2", False)])
+def test_known_breach_on_pinned_work_survives_version_separation(prompt, pinned_miss):
+    evidence = _favorable()
+    _group(evidence["rows"][-4:-2])
+    changed = _unit(ESTABLISHED, "different", prompt=prompt, material=not pinned_miss)
+    evidence["judgments"][-2]["material_miss"] = pinned_miss
+    _group(changed["rows"])
+    report = rtr.build(_spec(), _evidence(evidence, changed))
+
+    if prompt == "p2" and not pinned_miss:
+        assert report["recommendation"] == "withhold"
+        assert not any(r.startswith("material-miss:") for r in report["reasons"])
+    else:
+        assert report["recommendation"] == "rollback"
+        assert report["reasons"] == [f"material-miss:{ESTABLISHED}"]
+
+
+def test_mature_escape_of_a_unit_holding_pinned_work_calls_for_rollback_after_version_separation():
+    evidence = _favorable()
+    _group(evidence["rows"][-4:-2])
+    changed = _unit(ESTABLISHED, "different", prompt="p2", delivery="escaped")
+    _group(changed["rows"])
+    report = rtr.build(_spec(), _evidence(evidence, changed))
+
+    assert report["recommendation"] == "rollback"
+    assert report["reasons"] == [f"mature-escape:{ESTABLISHED}"]

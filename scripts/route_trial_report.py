@@ -211,6 +211,10 @@ def _key(record: Mapping[str, Any]) -> tuple[str, str]:
     return str(record.get("project", "")).lower(), str(record.get("work_key", ""))
 
 
+def _version(record: Mapping[str, Any]) -> str:
+    return f"{record.get('route', '')}|{record.get('model_version')}|{record.get('prompt_version')}"
+
+
 def _hash(*parts: str) -> float:
     digest = hashlib.sha256("\x1f".join(parts).encode()).digest()
     return int.from_bytes(digest[:8], "big") / (1 << 64)
@@ -295,13 +299,15 @@ def _units(spec: TrialSpec, evidence: Mapping[str, Any]) -> tuple[list[dict[str,
         outcome = by_work.get(_key(record))
         groups[("unit", outcome.unit_id) if outcome is not None else ("work", *_key(record))].append(record)
     pinned = {r.route: r for r in spec.routes}
+    pin_of = {r.comparison: r.route for r in spec.routes}
     units: list[dict[str, Any]] = []
     for records in groups.values():
         keys = sorted(_key(r) for r in records)
         outcome = by_work.get(keys[0])
         unit_judgments = [j for key in keys for j in judged.get(key, ())]
+        reviewed = judged.get((outcome.project, outcome.first_review_work_key), ()) if outcome is not None else ()
         assigned = sorted({str(r.get("route", "")) for r in records})
-        versions = sorted({f"{r.get('route', '')}|{r.get('model_version')}|{r.get('prompt_version')}" for r in records})
+        versions = sorted({_version(r) for r in records})
         route = assigned[0]
         comparison = versions[0] if len(versions) == 1 else "mixed:" + ",".join(versions)
         pin = pinned.get(route) if len(versions) == 1 else None
@@ -313,7 +319,7 @@ def _units(spec: TrialSpec, evidence: Mapping[str, Any]) -> tuple[list[dict[str,
             if outcome is not None and outcome.assigned_route not in (None, record.get("route")):
                 orphans.append(f"{key[0]}#{key[1]}:assigned-{outcome.assigned_route}")
         independent = None not in conflicted and any(
-            model_family(j.get("family")) not in (None, *conflicted) for j in unit_judgments
+            model_family(j.get("family")) not in (None, *conflicted) for j in reviewed
         )
         delivery = outcome.delivery_status if outcome is not None else "unadjudicated"
         units.append(
@@ -337,6 +343,11 @@ def _units(spec: TrialSpec, evidence: Mapping[str, Any]) -> tuple[list[dict[str,
                 "verified": bool(outcome and outcome.verified_delivery),
                 "escape": bool(outcome and outcome.mature_confirmed_escape),
                 "material_miss": any(j.get("material_miss") is True for j in unit_judgments),
+                "pinned_routes": sorted({pin_of[_version(r)] for r in records if _version(r) in pin_of}),
+                "pinned_misses": sorted({
+                    pin_of[_version(r)] for r in records
+                    if _version(r) in pin_of and any(j.get("material_miss") is True for j in judged.get(_key(r), ()))
+                }),
                 "fell_back": bool(outcome and outcome.fell_back),
                 "retries": outcome.retries if outcome is not None else 0,
                 "attempts": outcome.distinct_attempts if outcome is not None else 0,
@@ -422,13 +433,15 @@ def _shadow(spec: TrialSpec, evidence: Mapping[str, Any]) -> dict[str, Any] | No
     }
 
 
-def _safety(spec: TrialSpec, comparisons: Mapping[str, dict[str, Any]]) -> list[str]:
+def _safety(spec: TrialSpec, units: Sequence[dict[str, Any]]) -> list[str]:
+    """Breaches on pinned work, including pinned work inside units that mix versions."""
     breaches: list[str] = []
     for route in spec.routes:
-        summary = comparisons[route.route]
-        if summary["material_misses"] > spec.max_material_misses:
+        covered = [u for u in units if route.route in u["pinned_routes"]]
+        mature = [u for u in covered if u["delivery_status"] in _MATURE_DELIVERY]
+        if sum(route.route in u["pinned_misses"] for u in covered) > spec.max_material_misses:
             breaches.append(f"material-miss:{route.route}")
-        if summary["mature_units"] and summary["mature_escapes"] / summary["mature_units"] > spec.max_escape_rate:
+        if mature and sum(u["escape"] for u in mature) / len(mature) > spec.max_escape_rate:
             breaches.append(f"mature-escape:{route.route}")
     return breaches
 
@@ -456,7 +469,7 @@ def build(spec_raw: Mapping[str, Any], evidence: Mapping[str, Any]) -> dict[str,
 
     reasons: list[str] = []
     recommendation = "rollback"
-    breaches = _safety(spec, comparisons)
+    breaches = _safety(spec, units)
     if breaches:
         reasons = breaches
     else:
