@@ -20,6 +20,7 @@ from lib import job_detail
 from lib.approver_commands import SlashQa, SlashQaWaive
 from lib.dispatch.constants import ORCHESTRATOR, PAUSE_CLEARS, REJECTED_QA_NO_SCENARIOS, TERMINAL_STATES
 from lib.dispatch.helpers import (
+    _accepted_approve,
     _comment_link,
     _comment_order,
     _evidence_job_owns_handoff,
@@ -376,6 +377,8 @@ class QaPort(Protocol):
 
     def _generation(self, repo: str, ticket_id: str) -> int: ...
 
+    def _handled_outcome(self, ticket: TrackedTicket, comment_id: str) -> str | None: ...
+
     def _is_handled(self, ticket: TrackedTicket, comment_id: str) -> bool: ...
 
     def _mark_handled(
@@ -404,6 +407,8 @@ class QaPort(Protocol):
     ) -> tuple[bool, Comment | None]: ...
 
     def _record_job_event_once(self, job: Job, event: str, detail: str) -> None: ...
+
+    def _registered_review_head(self, ticket: TrackedTicket, approved_head: str) -> str: ...
 
     def _trusted(
         self,
@@ -1426,9 +1431,10 @@ class QaCoordinator:
             if (
                 fields["kind"] == "verdict"
                 and fields.get("verdict") == "APPROVE"
-                and fields.get("head") == head
                 and not _is_evidence_check_approve(fields)
                 and self.port._trusted_reviewer(ticket, comment, fields)
+                and self._approves_head(ticket, fields.get("head"), head)
+                and _accepted_approve(self.port._handled_outcome(ticket, comment.id))
             ):
                 with self.connect() as connection:
                     if _evidence_job_owns_handoff(
@@ -1437,6 +1443,14 @@ class QaCoordinator:
                         continue
                 found.append(comment)
         return found
+
+    def _approves_head(self, ticket: TrackedTicket, approved: str | None, head: str) -> bool:
+        if not approved:
+            return False
+        try:
+            return self.port._registered_review_head(ticket, approved) == head
+        except ValueError:
+            return False
 
     def _approving_verdict(self, ticket: TrackedTicket, head: str) -> Comment | None:
         return next(iter(self._approving_verdicts(ticket, head)), None)
