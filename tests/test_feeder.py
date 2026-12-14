@@ -42,6 +42,7 @@ from lib.handoff import Handoff, format_comment, parse_comment
 from lib.machines_yml import load_machines_yml
 from lib.orch_yml import load_orch_yml
 from lib.queue import JobRequest, SQLiteJobQueue
+from tests.github_skip_rules import has_bracket_directive, skips_workflows
 from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, factory
 from tests.test_settings_apply import SignalTransport
 
@@ -2557,7 +2558,7 @@ def test_queued_jobs_on_lagging_harness_still_reserve_shared_slot_when_unrelated
     assert db_rows["11"]["state"] == "waiting-capacity"
 
 
-def test_feeder_start_commit_includes_skip_ci(tmp_path: Path) -> None:
+def test_feeder_start_commit_uses_skip_checks_trailer(tmp_path: Path) -> None:
     feeder, _, github, _ = make_feeder(tmp_path)
     github.issues["owner/app"] = [issue(42, title="Tighten CI")]
 
@@ -2566,5 +2567,6 @@ def test_feeder_start_commit_includes_skip_ci(tmp_path: Path) -> None:
     assert report.errors == 0
     assert len(github.commits) == 1
     _, _, message = github.commits[0]
-    assert message.startswith("Start #42: Tighten CI")
-    assert "[skip ci]" in message
+    assert message == "Start #42: Tighten CI\n\n\nskip-checks: true"
+    assert skips_workflows(message)
+    assert not has_bracket_directive(message)

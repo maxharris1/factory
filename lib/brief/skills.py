@@ -5,6 +5,11 @@ it names, at absolute paths under the placed device's factory_root (the
 deployed factory checkout, never the job's worktree). Each path must be listed
 in skills/skills.lock. When a path is not pinned, the root is unusable, or the
 harness has no adapter, resolve returns the reason and the brief fails closed.
+
+For an identical job, the Skills section differs across harnesses only in
+the read-with line, the adapter path and the helper-model block, and across
+placements only in the placed root's length times the number of paths. See
+SKILLS_BYTES in tests/test_brief_skills.py.
 """
 
 from __future__ import annotations
@@ -123,17 +128,34 @@ ADAPTERS = {
     "gemini-bot": _factory("harness/gemini.md"),
 }
 _READ_WITH = {
-    "claude-bot": "Read each file with `Read`, not the Skill tool (`{adapter}`, Tools).",
-    "codex-bot": "Read each file with the shell (`{adapter}`, Tools).",
-    "cursor-bot": "Read each file with the file-read tool or shell (`{adapter}`, Tools).",
-    "gemini-bot": "Read each file with `read_file` or the shell (`{adapter}`, Tools).",
+    "claude-bot": "Read each file with `Read`, not the Skill tool",
+    "codex-bot": "Read each file with the shell",
+    "cursor-bot": "Read each file with the file-read tool or shell",
+    "gemini-bot": "Read each file with `read_file` or the shell",
 }
 
 
+@dataclass(frozen=True)
+class Checkout:
+    """The placed device's deployed factory checkout (not the job worktree)."""
+
+    root: str
+
+    def path(self, rel: str) -> str:
+        return f"{self.root}/{rel}"
+
+
+def placed_checkout(factory_root: str | None) -> Checkout | str:
+    """The deployed checkout at factory_root, or why it is unusable."""
+    if factory_root is None:
+        return "the placed device has no factory_root"
+    problem = _root_problem(factory_root)
+    return problem if problem is not None else Checkout(factory_root)
+
+
 def deployed_path(rel: str, factory_root: str | None) -> str | None:
-    if factory_root is None or _root_problem(factory_root) is not None:
-        return None
-    return f"{factory_root}/{rel}"
+    checkout = placed_checkout(factory_root)
+    return None if isinstance(checkout, str) else checkout.path(rel)
 
 
 def method_only_note(factory_root: str | None) -> str:
@@ -148,8 +170,13 @@ def method_only_note(factory_root: str | None) -> str:
 class Router:
     role: str
     bot: str
-    paths: tuple[str, ...]
+    checkout: Checkout
+    files: tuple[Pinned, ...]
     models: str | None
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        return tuple(item.under(self.checkout.root) for item in self.files)
 
 
 def files_for(action: str, mode: str | None = None) -> tuple[Pinned, ...]:
@@ -176,11 +203,9 @@ def resolve(
     mode: str | None = None,
 ) -> Router | str:
     """The router for role as bot runs it under factory_root, or why there is none."""
-    if factory_root is None:
-        return "the placed device has no factory_root"
-    problem = _root_problem(factory_root)
-    if problem is not None:
-        return problem
+    checkout = placed_checkout(factory_root)
+    if isinstance(checkout, str):
+        return checkout
     adapter = ADAPTERS.get(bot)
     if adapter is None:
         return f"{bot} has no pstack harness adapter"
@@ -199,7 +224,7 @@ def resolve(
         return f"skills/skills.lock cannot be read ({exc})"
     pinned = {"files": pin.hashes(), "factory": pin.factory_hashes()}
     files = (*scope.files, adapter)
-    missing = [item.under(factory_root) for item in files if item.rel not in pinned[item.section]]
+    missing = [item.under(checkout.root) for item in files if item.rel not in pinned[item.section]]
     if missing:
         return "not in skills/skills.lock: " + ", ".join(f"`{path}`" for path in missing)
     try:
@@ -210,7 +235,7 @@ def resolve(
         )
     except _UNREADABLE as exc:
         return f"the helper model map cannot be read ({exc})"
-    return Router(role, bot, tuple(item.under(factory_root) for item in files), models)
+    return Router(role, bot, checkout, files, models)
 
 
 def _root_problem(factory_root: str) -> str | None:
@@ -232,9 +257,10 @@ def section(router: Router) -> str:
         "## Skills",
         f"{reading}, at these absolute paths "
         "in the deployed factory checkout, never the job's working directory. "
-        + _READ_WITH[router.bot].format(adapter=ADAPTERS[router.bot].path),
+        + _READ_WITH[router.bot]
+        + " (Tools in your adapter, the last path).",
         "1. Before you read any of them, check that every path below exists (`test -f`). "
-        "If one is missing, post a `questions` handoff naming it, then stop: do no work.",
+        "If one is missing, post a `questions` handoff naming it and do no other work.",
         "2. Read the router in full, then the rest as it says.",
         "",
         *(f"- `{path}`" for path in router.paths),

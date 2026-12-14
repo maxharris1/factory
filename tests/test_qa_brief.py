@@ -262,7 +262,7 @@ def test_brief_carries_every_point() -> None:
     ))
     assert all(phrase in brief["Evidence"] for phrase in (
         "/tmp/swarm-42/worker-1/<flow-id>/", "/tmp/swarm-42/worker-1/s-1/", "settle",
-        "Never delete evidence", "video of each scenario that has more than one step",
+        "video of each scenario that has more than one step",
         "trace of each scenario that fails", "`after-screenshot.png`, a screenshot of the page after its last step",
         "`pass-test-output.txt`, the text of what its pass test observed",
     ))
@@ -668,3 +668,89 @@ def test_checkpoint_links_must_match_the_lane_scenarios() -> None:
     with pytest.raises(BriefError):
         render_qa_brief(replace(facts, links=replace(facts.links, checkpoints=facts.links.checkpoints[:1])),
                         "claude-cloud")
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_rendered_lane_separates_expected_observed_and_evidence(case: str, runner: str) -> None:
+    brief = sections(render_qa_brief(QA_CASES[case], runner))
+    scenarios = brief["Scenarios are fixed"]
+    for phrase in (
+        "evidence-first procedure",
+        "Expected result:",
+        "Observed result:",
+        "Evidence:",
+        "binding claim in `pass_test`",
+        "never treat a reference as an implicit pass test",
+        "counterevidence",
+    ):
+        assert phrase in scenarios
+    assert "counterevidence" in brief["Evidence"]
+    result = fenced_json(brief["Result file"])
+    first = result["scenarios"][0]
+    assert "observed" in first and "artifacts" in first
+    assert set(first["findings"][0]) >= {"expected", "observed"}
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("with_refs", [False, True])
+def test_rendered_lane_keeps_unreachable_reference_app_failure_and_setup_failure_distinct(
+    with_refs: bool, runner: str
+) -> None:
+    refs = ("https://design.example.com/p/1", "docs/design/pricing.png") if with_refs else ()
+    brief = sections(render_qa_brief(replace(QA_FACTS, design_refs=refs), runner))
+    scenarios = brief["Scenarios are fixed"]
+    for phrase in (
+        "setup failure",
+        "app failure",
+        "unreachable reference",
+        "`BLOCKED`",
+        "`failed`",
+        "note it in `observed`",
+    ):
+        assert phrase in scenarios
+    assert "setup failure" in brief["Health check"]
+    assert "app failure" in brief["Driving"]
+    if with_refs:
+        visual = brief["Visual reference"]
+        for phrase in (
+            "advisory only",
+            "binding `pass_test`",
+            "unreachable reference",
+            "never a reason for `BLOCKED`",
+            "failed scenario",
+        ):
+            assert phrase in visual
+
+
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_visual_fixtures_preserve_ownership_repeats_artifacts_and_parity_across_runners(case: str) -> None:
+    refs = ("https://design.example.com/p/1", "docs/design/pricing.png")
+    facts = replace(QA_CASES[case], design_refs=refs)
+    claude = render_qa_brief(facts, "claude-cloud")
+    cursor = render_qa_brief(facts, "cursor-cloud")
+    assert claude.encode("utf-8") == cursor.encode("utf-8")
+
+    parts = sections(claude)
+    assert [s["id"] for s in fenced_json(parts["Scenarios are fixed"])] == [s.id for s in facts.scenarios]
+    assert [s["id"] for s in fenced_json(parts["Result file"])["scenarios"]] == [s.id for s in facts.scenarios]
+    assert "This lane owns no other scenario." in parts["Goal and slice"]
+    assert "repeated once, never more" in parts["One repeat"]
+    for scenario in fenced_json(parts["Result file"])["scenarios"]:
+        paths = {a["path"].split("/", 1)[1] for a in scenario["artifacts"]}
+        assert {"after-screenshot.png", "pass-test-output.txt"} <= paths
+    assert "Visual reference" in parts and "[follow-up]" in parts["Visual reference"]
+
+
+@pytest.mark.parametrize("case", sorted(QA_CASES))
+def test_deduplicated_rules_are_stated_once(case: str) -> None:
+    brief = render_qa_brief(QA_CASES[case], "claude-cloud")
+    parts = sections(brief)
+    assert brief.count("Never delete evidence during cleanup.") == 1
+    assert "Never delete evidence during cleanup." in parts["Caches and scratch"]
+    assert "Never delete evidence during cleanup." not in parts["Evidence"]
+    assert "Each scenario names its fixture pack in `pack`" not in parts["Scenarios are fixed"]
+    assert "Record the last health check result in `doctor`." not in parts["Health check"]
+    assert "Record the number of repeats in `repeats`." not in parts["One repeat"]
+    assert "A boot that never reports ready is a failed health check." not in parts["Boot"]
+    assert "do no optional work until it succeeds" not in parts["Hand-over"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -66,10 +67,13 @@ def item_forms(brief: str) -> dict[str, str]:
     return {form.split()[1]: form for form in re.findall(r"`(1\. \[[a-z-]+\] f-<n>\.[^`]*)`", brief)}
 
 
+def revise_header(brief: str) -> str:
+    filled = re.sub(r" (repeat|unsat)=<id>", "", header(brief))
+    return filled.replace("ac=<met|unmet>", "ac=unmet").replace("verdict=<APPROVE|REVISE|BLOCKED>", "verdict=REVISE")
+
+
 def posted_verdict(round_text: str, items: list[str], cid: str) -> Comment:
-    template = header(review_brief(round_text))
-    filled = re.sub(r" (repeat|unsat)=<id>", "", template)
-    filled = filled.replace("ac=<met|unmet>", "ac=unmet").replace("verdict=<APPROVE|REVISE|BLOCKED>", "verdict=REVISE")
+    filled = revise_header(review_brief(round_text))
     body = "\n".join([filled, f"**Review round {round_text}: REVISE**", "", *items])
     return Comment(id=cid, author="codex-app[bot]", body=body, created_at=float(cid), url=f"u{cid}")
 
@@ -229,18 +233,6 @@ def test_an_evidence_check_without_a_usable_report_posts_blocked(qa: object) -> 
     assert "github.com/owner/repo/pull/42#issuecomment-7452" not in method
 
 
-def test_an_evidence_check_verdict_header_carries_check_and_parses() -> None:
-    template = header(evidence_check_brief())
-    filled = (
-        template.replace("ac=<met|unmet>", "ac=unmet")
-        .replace("verdict=<APPROVE|REVISE|BLOCKED>", "verdict=REVISE")
-        .replace(" repeat=<id>", "")
-        .replace(" unsat=<id>", "")
-    )
-    assert parse_header_line(filled)["check"] == "qa-evidence"
-    assert "check=" not in header(review_brief("2/3"))
-
-
 def test_a_resumed_qa_evidence_review_includes_resume_guidance() -> None:
     action, recipient, attempt, head, extra = EVIDENCE_CHECK_JOB
     job = snapshots._job(
@@ -349,6 +341,50 @@ def qa_factory_md(case: str, gate: str) -> str:
     if "\nqa:\n" in md:
         return md
     return md.replace("---\n\n## Review", snapshots.QA_BLOCK.format(gate=gate) + "---\n\n## Review")
+
+
+@pytest.mark.parametrize(
+    "mode, make, filing",
+    [
+        ("full", lambda: review_brief("1/3"), False),
+        ("light", lambda: review_brief("1/3", changed_lines=20), False),
+        ("fix-check", lambda: brief_from(snapshots.FACTORY_MD.replace("review:\n", USER_IMPACT), "2/3"), True),
+        ("update-check", lambda: case_brief("review-update", snapshots.FACTORY_MD), False),
+        ("evidence-check", evidence_check_brief, False),
+    ],
+)
+def test_brief_only_errors_keep_the_verdict_form_and_name_the_orchestrator(
+    mode: str, make: Callable[[], str], filing: bool
+) -> None:
+    brief = make()
+    assert f"Mode: `{mode}`" in task(brief)
+    assert "explain why no PR edit can fix it" in brief
+    assert "The orchestrator corrects trusted briefs. Never ask the builder to edit one." in brief
+    tags = "`[blocking]`, `[follow-up]` or `[minor]`" if filing else "`[blocking]` or `[minor]`"
+    assert f"The tag is one of {tags}" in brief
+    fields = parse_header_line(revise_header(brief))
+    assert fields["head"] == snapshots.HEAD
+    assert fields.get("check") == ("qa-evidence" if mode == "evidence-check" else None)
+
+
+@pytest.mark.parametrize("gate, outcome", [("block", "a `[blocking]` finding"), ("report", "a note in the verdict")])
+def test_coverage_dispute_keeps_the_gate_and_qa_owner(gate: str, outcome: str) -> None:
+    method = task(case_brief("review-qa-block", snapshots.with_qa(gate)))
+    assert "The brief lists `ac-2`" in method and "Do not reassign it" in method
+    assert f"`qa.gate: {gate}`" in method
+    assert f"that is not under the brief's `### QA criteria` is {outcome}" in method
+    assert "Save must show a receipt" in method and "cite the id and list for the orchestrator" in method
+    assert "Distinguish missing coverage from broken code. Never waive the gate." in method
+
+
+def test_unproven_qa_requires_evidence_without_claiming_a_regression() -> None:
+    method = task(evidence_check_brief({**QA_REPORT, "result": "PASS"}))
+    assert "A `review` criterion keeps its state" in method
+    assert "clip ends at Save" in method
+    assert "`unverified` (`ac=unmet`, `REVISE`)" in method
+    assert "QA must show the receipt" in method
+    assert "do not rerun QA" in method
+    assert "clip ends at Save" not in task(review_brief("1/3"))
 
 
 @pytest.mark.parametrize("gate", ["block", "report"])
@@ -588,6 +624,15 @@ MODE_CASES = {
     "round-one-light": ("light", lambda: task(review_brief("1/3", changed_lines=120))),
 }
 FULL_GATE = "Run interrogate and blast-radius, and say which checks did not run."
+
+
+@pytest.mark.parametrize("case", ["round-one", "round-one-light", "user-impact-fix-round", "user-impact-merge-update"])
+def test_review_examples_separate_regression_from_preference(case: str) -> None:
+    _, make = MODE_CASES[case]
+    method = make()
+    assert "check `review` criteria independently before reading the builder's proof" in method
+    assert "`test_save` loses rows only on this head, flag it `[blocking]` for the builder" in method
+    assert "prefer `store` to `save`, omit it or use `[minor]`" in method
 
 
 @pytest.mark.parametrize("case", list(MODE_CASES))
