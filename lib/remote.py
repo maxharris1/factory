@@ -1445,9 +1445,9 @@ def _abs_tool_probe(tool: str, *, check: str = "", prefix: str = "") -> str:
     verify = f"{check} && " if check else ""
     return (
         'set -f; IFS=:; r=; '
-        'for p in ${PATH:-}; do case "$p" in /*) r=${r:+$r:}$p ;; esac; done; '
+        'for p in ${PATH:-}; do case "$p" in (/*) r=${r:+$r:}$p ;; esac; done; '
         f'[ -n "$r" ] || exit 1; PATH=$r; p=$(command -v {tool} 2>/dev/null) || exit 1; '
-        f'case "$p" in /*) {verify}printf "{prefix}%s\\n" "$p" ;; *) exit 1 ;; esac'
+        f'case "$p" in (/*) {verify}printf "{prefix}%s\\n" "$p" ;; (*) exit 1 ;; esac'
     )
 
 
