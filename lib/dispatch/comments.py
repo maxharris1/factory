@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 
+from lib import ticket_memory
+from lib.approve_rule import open_blocking
 from lib.approver_commands import SlashQa, SlashQaWaive, parse_slash_go, parse_slash_qa, parse_slash_qa_waive
 from lib.dispatch.constants import FINISHED_STATES, OK_UNREAD, WATCHED_STATES
+from lib.dispatch.decisions import Decision
 from lib.dispatch.errors_text import safe_ship_error
 from lib.dispatch.helpers import (
+    ACTED_VERDICT_OUTCOMES,
+    _REJECTED_OUTCOMES,
     _acted_verdict,
     _base_mismatch,
     _comment_order,
@@ -19,6 +29,7 @@ from lib.dispatch.helpers import (
     _matching_head,
     _redrive_eligible,
     _round_number,
+    trusted_bots,
 )
 from lib.dispatch.types import (
     Comment,
@@ -29,6 +40,15 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.handoff import HandoffError, parse_comment
+from lib.knowledge_claims import (
+    ClaimId,
+    ClaimRevision,
+    KnowledgeClaim,
+    claim_from_ticket_decision,
+)
+from lib.knowledge_store import KnowledgeStore
+from lib.project_identity import ProjectIdentityRegistry
+from lib.redact import redact
 from lib.role_router import deferred_error, routing_paired
 from lib.wait import is_locked
 
@@ -36,6 +56,238 @@ _RECOVERS_EDITED = {
     "ready": frozenset({"queued-review", "answered-review", "queued-ci-fix"}),
     "verdict": frozenset({"answered-fix", "approve-ci-red-fix", "held-base-update"}),
 }
+
+_ACCEPTED_MEMORY_OUTCOMES: dict[str, frozenset[str]] = {
+    "ready": frozenset({"queued-review", "answered-review", "queued-ci-fix", "stuck-ci-red-3"}),
+    "verdict": ACTED_VERDICT_OUTCOMES
+    | frozenset(
+        {
+            "stuck-ci-red-3",
+            "approve-ci-red",
+            "approve-ci-red-fix",
+            "answered-fix",
+            "waiting-max-repeat",
+            "waiting-max-unsat",
+        }
+    ),
+    "qa": frozenset({"qa-reported"}),
+    "answers": frozenset(
+        {
+            "resumed-plan",
+            "resumed-build",
+            "resumed-review",
+            "resumed-fix",
+            "resumed-update-from-main",
+            "resumed-clarify",
+            "resumed-qa",
+            "resumed-ci-handoff",
+            "abandoned",
+            "handed-off",
+        }
+    ),
+}
+
+
+@dataclass(frozen=True)
+class AcceptedCommentSource:
+    comment: Comment
+    outcome: str
+    head: str | None
+    decisions: tuple[Decision, ...] = ()
+    failed_checks: tuple[str, ...] = ()
+
+
+def is_accepted_memory_outcome(kind: str | None, outcome: str) -> bool:
+    if not kind or not outcome or outcome.startswith(_REJECTED_OUTCOMES):
+        return False
+    allowed = _ACCEPTED_MEMORY_OUTCOMES.get(kind)
+    return allowed is not None and outcome in allowed
+
+
+def _source_notes(
+    source: AcceptedCommentSource,
+    fields: Mapping[str, str],
+    body: str,
+) -> tuple[ticket_memory.Note, ...]:
+    from lib.handoff_check import validate_handoff_delta
+
+    notes: list[ticket_memory.Note] = []
+    head = source.head or None
+    validation = validate_handoff_delta(
+        source.comment.body,
+        head=head,
+        now=math.floor(source.comment.created_at),
+    )
+    if validation.ok and validation.delta is not None:
+        delta = validation.delta
+        referenced_receipts = {key for fix in delta.fixes for key in fix.receipts}
+        for fix in delta.fixes:
+            text = f"{fix.finding} ({fix.result}): {fix.change}"
+            if fix.result == "pass":
+                if head is not None:
+                    notes.append(ticket_memory.Note("proof", text))
+            else:
+                notes.append(ticket_memory.Note("failed-approach", text))
+        if head is not None:
+            for receipt in delta.receipts:
+                if receipt.object_key in referenced_receipts:
+                    continue
+                notes.append(
+                    ticket_memory.Note(
+                        "proof",
+                        f"{receipt.requirement_id}: {receipt.claim} ({receipt.observation})",
+                    )
+                )
+    if fields.get("kind") == "verdict" and fields.get("verdict") in ("REVISE", "BLOCKED"):
+        blocking_ids = tuple(dict.fromkeys(open_blocking(body)))
+        if blocking_ids:
+            notes.append(
+                ticket_memory.Note(
+                    "failed-approach",
+                    f"Open blocking findings: {', '.join(blocking_ids)}"[:4096],
+                )
+            )
+    failed_checks = tuple(
+        dict.fromkeys(
+            cleaned
+            for raw in source.failed_checks
+            if (cleaned := " ".join(redact(raw).split()))
+        )
+    )
+    if failed_checks:
+        notes.append(
+            ticket_memory.Note(
+                "failed-approach",
+                f"Failed checks: {', '.join(failed_checks)}"[:4096],
+            )
+        )
+    return tuple(notes[: ticket_memory.MAX_NOTES])
+
+
+def _normalized_question(question: str) -> str:
+    return " ".join(question.split()).casefold()
+
+
+def _decision_claim_key(
+    project: str,
+    repo_key: str,
+    ticket_id: str,
+    decision: Decision,
+) -> str:
+    identity = (project, repo_key, ticket_id, decision.answer_id)
+    digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return f"ticket-memory.{digest[:16]}.{decision.position:03d}.decision"
+
+
+def claims_from_accepted_sources(
+    registry: ProjectIdentityRegistry,
+    repo: str,
+    ticket_id: str,
+    sources: Iterable[AcceptedCommentSource],
+    *,
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+) -> tuple[KnowledgeClaim, ...]:
+    binding = registry.resolve_binding(repo)
+    ordered = sorted(sources, key=lambda source: _comment_order(source.comment))
+    seen_comments: set[str] = set()
+    seen_decisions: set[tuple[str, int]] = set()
+    prior_decisions: dict[str, list[ClaimId]] = {}
+    claims: list[KnowledgeClaim] = []
+
+    for source in ordered:
+        comment = source.comment
+        if comment.id in seen_comments:
+            continue
+        seen_comments.add(comment.id)
+        if comment.edited_at is not None:
+            continue
+        try:
+            handoff = parse_comment(comment.body)
+        except HandoffError:
+            continue
+        fields = handoff.as_dict()
+        if not is_accepted_memory_outcome(fields.get("kind"), source.outcome):
+            continue
+        sender = fields.get("from")
+        if sender is None or sender not in trusted_bots(trusted_logins, comment.author):
+            continue
+
+        head = source.head or None
+        notes = _source_notes(source, fields, handoff.body)
+        if notes:
+            url = (
+                comment.url.strip()
+                if comment.url and comment.url.strip()
+                else f"{binding.normalized_repo}#{ticket_id}:comment:{comment.id}"
+            )
+            accepted = ticket_memory.AcceptedHandoff(
+                comment_id=comment.id,
+                author=comment.author,
+                url=url,
+                accepted_at=datetime.fromtimestamp(comment.created_at, tz=timezone.utc),
+                head=head,
+            )
+            claims.extend(
+                ticket_memory.claims_from_handoff(
+                    registry,
+                    repo,
+                    ticket_id,
+                    accepted,
+                    notes,
+                )
+            )
+
+        revision = (
+            ClaimRevision(version=1, git_sha=head, ref=binding.trusted_ref)
+            if head is not None
+            else None
+        )
+        for decision in sorted(source.decisions, key=lambda item: (item.position, item.answer_id)):
+            decision_key = (decision.answer_id, decision.position)
+            if decision_key in seen_decisions:
+                continue
+            seen_decisions.add(decision_key)
+            claim = claim_from_ticket_decision(
+                decision,
+                registry=registry,
+                repo=repo,
+                ticket_id=ticket_id,
+                claim_key=_decision_claim_key(
+                    str(binding.project_id),
+                    str(binding.repo_key),
+                    ticket_id,
+                    decision,
+                ),
+                revision=revision,
+            )
+            question_key = _normalized_question(decision.question)
+            if question_key:
+                prior = prior_decisions.setdefault(question_key, [])
+                if prior:
+                    claim = replace(claim, supersedes=tuple(prior))
+                prior.append(claim.claim_id)
+            claims.append(claim)
+
+    return tuple(claims)
+
+
+def rebuild_ticket_memory(
+    store: KnowledgeStore,
+    registry: ProjectIdentityRegistry,
+    repo: str,
+    ticket_id: str,
+    sources: Iterable[AcceptedCommentSource],
+    *,
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+) -> int:
+    claims = claims_from_accepted_sources(
+        registry,
+        repo,
+        ticket_id,
+        sources,
+        trusted_logins=trusted_logins,
+    )
+    return ticket_memory.record(store, claims)
 
 
 class CommentsMixin:
