@@ -492,6 +492,11 @@ def _lane_result(visual: object = None, artifacts: tuple[str, ...] = ("after-scr
     return {"run_id": "run-1", "lane": 1, "kind": "head", "status": "PASS", "scenarios": [scenario]}
 
 
+def _manifest(result: dict, mismatched: tuple[str, ...] = ()) -> dict:
+    files = [{"path": a["path"]} for item in result["scenarios"] for a in item["artifacts"]]
+    return {"files": files, "mismatches": [{"path": path, "reason": "sha256"} for path in mismatched]}
+
+
 def _reported(result: dict) -> LaneRow:
     return LaneRow(
         lane_id="l-1", run_id="run-1", job_id="j-1", slice=0, kind="head", lane_no=1, scenarios=("qa-1",),
@@ -529,7 +534,7 @@ def test_directional_drift_is_advisory() -> None:
 
     detail = _detail(_target())
     sent = _lane_result({"target": "QaLanePhone/idle", "comparison": "compared", "drift": "beyond-tolerance"})
-    stored = visual_claims(sent, detail)
+    stored = visual_claims(sent, detail, _manifest(sent))
 
     [item] = stored["scenarios"]
     assert item["visual"] == {"target": "QaLanePhone/idle", "comparison": "compared", "drift": "advisory"}
@@ -538,7 +543,7 @@ def test_directional_drift_is_advisory() -> None:
     }
     assert decide([_reported(stored)], detail).table == (("qa-1", "ac-2", "Verified"),)
 
-    exact = visual_claims(sent, _detail(_target("exact")))
+    exact = visual_claims(sent, _detail(_target("exact")), _manifest(sent))
     assert exact["scenarios"][0]["visual"]["drift"] == "beyond-tolerance"
 
 
@@ -550,21 +555,37 @@ def test_directional_drift_is_advisory() -> None:
     (_target("exact"), None, ("after-screenshot.png",)),
     (_target("exact"), {"target": "QaLanePhone/idle", "drift": "none"}, ("after-screenshot.png",)),
     (_target("exact"), "compared", ("after-screenshot.png",)),
-], ids=["target-unavailable", "no-after-screenshot", "visual-absent", "comparison-omitted", "malformed"])
+    (_target("exact"), {"target": "Desktop/idle", "comparison": "compared", "drift": "none"},
+     ("after-screenshot.png",)),
+    (_target("exact"), {"comparison": "compared", "drift": "none"}, ("after-screenshot.png",)),
+], ids=["target-unavailable", "no-after-screenshot", "visual-absent", "comparison-omitted", "malformed",
+        "other-target", "target-omitted"])
 def test_missing_reference_is_never_a_verified_comparison(target: dict, visual: object, artifacts: tuple) -> None:
     sent = _lane_result(visual, artifacts)
 
-    stored = visual_claims(sent, _detail(target))
+    stored = visual_claims(sent, _detail(target), _manifest(sent))
 
     [item] = stored["scenarios"]
     assert item["visual"] == {"target": "QaLanePhone/idle", "comparison": "unavailable", "drift": "none"}
     assert item["result"] == sent["scenarios"][0]["result"] == "verified"
 
 
+@pytest.mark.parametrize("manifest", [
+    {"files": [{"path": "s-1/pass-output.txt"}], "mismatches": [{"path": "s-1/after-screenshot.png", "reason": "missing"}]},
+    {"files": [{"path": "s-1/after-screenshot.png"}], "mismatches": [{"path": "s-1/after-screenshot.png", "reason": "sha256"}]},
+], ids=["not-collected", "mismatched"])
+def test_a_screenshot_the_bundle_does_not_back_is_never_a_comparison(manifest: dict) -> None:
+    sent = _lane_result({"target": "QaLanePhone/idle", "comparison": "compared", "drift": "advisory"})
+
+    stored = visual_claims(sent, _detail(_target()), manifest)
+
+    assert stored["scenarios"][0]["visual"] == {"target": "QaLanePhone/idle", "comparison": "unavailable", "drift": "none"}
+
+
 def test_a_scenario_without_a_target_keeps_no_visual() -> None:
     sent = _lane_result({"target": "QaLanePhone/idle", "comparison": "compared", "drift": "none"})
 
-    stored = visual_claims(sent, _detail(None))
+    stored = visual_claims(sent, _detail(None), _manifest(sent))
 
     assert "visual" not in stored["scenarios"][0]
     assert "visual" in sent["scenarios"][0]

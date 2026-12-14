@@ -44,7 +44,7 @@ from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, rende
 from lib.machines_yml import MachinesConfig, load_machines_yml, orch_host
 from lib.orch_yml import QaStorage
 from lib.queue import QA_RECIPIENT, Job, SQLiteJobQueue, claim_order, job_from_row
-from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit
+from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit, canonical_path
 from lib.qa_env_manifest import EnvironmentManifest, scope_for_lane
 from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, PendingBundle, collect, lane_dir, record_evidence_dir, recycle,
@@ -912,36 +912,39 @@ def rejection(lane: LaneRow, result: object, verify: str | None) -> str | None:
 _DRIFT = ("none", "advisory", "beyond-tolerance")
 
 
-def visual_claims(result: dict, detail: Detail) -> dict:
+def visual_claims(result: dict, detail: Detail, manifest: Mapping) -> dict:
+    collected = set(_manifest_paths(manifest.get("files"))) - set(_manifest_paths(manifest.get("mismatches")))
     scenarios = []
     for item in result["scenarios"]:
         target = detail.live.get(qa_id(item["id"]), {}).get("target")
         stored = {k: v for k, v in item.items() if k != "visual"}
         if target is not None:
-            stored["visual"] = _visual(item, target)
+            stored["visual"] = _visual(item, target, collected)
         scenarios.append(stored)
     return {**result, "scenarios": scenarios}
 
 
-def _visual(item: Mapping, target: Mapping) -> dict:
-    claim, artifacts = item.get("visual"), item.get("artifacts")
-    screenshot = f"{item['id']}/{AFTER_SCREENSHOT}"
+def _manifest_paths(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [canonical_path(e["path"]) for e in raw if isinstance(e, dict) and isinstance(e.get("path"), str)]
+
+
+def _visual(item: Mapping, target: Mapping, collected: set[str]) -> dict:
+    claim = item.get("visual")
+    name = f"{target['board']}/{target['state']}"
     compared = (
         "unavailable" not in target
-        and isinstance(artifacts, list)
-        and any(isinstance(a, dict) and a.get("path") == screenshot for a in artifacts)
+        and f"{item['id']}/{AFTER_SCREENSHOT}" in collected
         and isinstance(claim, dict)
+        and claim.get("target") == name
         and claim.get("comparison") == "compared"
         and claim.get("drift") in _DRIFT
     )
     drift = claim["drift"] if compared else "none"
     if drift == "beyond-tolerance" and target.get("fidelity") == "directional":
         drift = "advisory"
-    return {
-        "target": f"{target['board']}/{target['state']}",
-        "comparison": "compared" if compared else "unavailable",
-        "drift": drift,
-    }
+    return {"target": name, "comparison": "compared" if compared else "unavailable", "drift": drift}
 
 
 def newest(rows: Sequence[LaneRow]) -> dict[int, LaneRow]:
@@ -1953,7 +1956,9 @@ class QaWorker:
             return False
         if release:
             self._release(row, exit_code=0)
-        self._close(row, "reported", None, result=visual_claims(result, plan.detail))
+        folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
+        manifest = json.loads((folder / MANIFEST_NAME).read_bytes())
+        self._close(row, "reported", None, result=visual_claims(result, plan.detail, manifest))
         return True
 
     def _release(self, row: LaneRow, *, exit_code: int | None = None) -> None:

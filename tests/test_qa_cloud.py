@@ -775,7 +775,7 @@ def test_ingest_stores_only_the_visual_claims_the_lane_can_back(tmp_path: Path) 
 
     def claim(result: dict) -> None:
         for item in result["scenarios"]:
-            item["visual"] = {"target": "x/y", "comparison": "compared", "drift": "beyond-tolerance"}
+            item["visual"] = {"target": "Desk/idle", "comparison": "compared", "drift": "beyond-tolerance"}
 
     lab.broken[(0, 1)] = claim
     lab.tick(4)
@@ -786,6 +786,55 @@ def test_ingest_stores_only_the_visual_claims_the_lane_can_back(tmp_path: Path) 
         "s-2": {"target": "Gone/idle", "comparison": "unavailable", "drift": "none"},
         "s-3": None,
     }
+    assert lab.header()["result"] == "PASS"
+
+
+def _phone_target() -> dict:
+    return {
+        "board": "QaLanePhone", "state": "idle", "fidelity": "directional", "viewport": [390, 844],
+        "surface": {"x": 10, "y": 10, "width": 390, "height": 844},
+        "assets": [{"role": "still", "version": "abcd", "path": "design/QaLanePhone.png"}],
+    }
+
+
+def _claim_phone_comparison(target: str | None) -> Callable[[dict], None]:
+    def claim(result: dict) -> None:
+        visual = {"comparison": "compared", "drift": "advisory"}
+        result["scenarios"][0]["visual"] = visual if target is None else {"target": target, **visual}
+    return claim
+
+
+def _stored_visual(lab: Lab) -> dict:
+    [(result,)] = lab.run.rows("SELECT result FROM qa_lanes")
+    return json.loads(result)["scenarios"][0]["visual"]
+
+
+UNCOMPARED = {"target": "QaLanePhone/idle", "comparison": "unavailable", "drift": "none"}
+
+
+@pytest.mark.parametrize("outcome, verdict", [("verified", "BLOCKED"), ("needs-human", "PARTIAL")])
+def test_ingest_never_credits_a_comparison_without_its_collected_screenshot(
+    tmp_path: Path, outcome: str, verdict: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1, targets={"qa-1": _phone_target()})
+    lab.head_outcome["qa-1"] = outcome
+    lab.broken[(0, 1)] = _claim_phone_comparison("QaLanePhone/idle")
+    lab.omitted[(0, 1)] = {"s-1/after-screenshot.png"}
+    lab.tick(4)
+
+    assert _stored_visual(lab) == UNCOMPARED
+    assert lab.header()["result"] == verdict
+
+
+@pytest.mark.parametrize("named", ["Desktop/idle", None])
+def test_ingest_never_credits_a_comparison_against_another_reference(tmp_path: Path, named: str | None) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1, targets={"qa-1": _phone_target()})
+    lab.broken[(0, 1)] = _claim_phone_comparison(named)
+    lab.tick(4)
+
+    assert _stored_visual(lab) == UNCOMPARED
     assert lab.header()["result"] == "PASS"
 
 
