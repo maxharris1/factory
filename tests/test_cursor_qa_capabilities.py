@@ -411,11 +411,117 @@ def test_invalid_collection_bounds_rejected(tmp_path: Path, kwargs: dict[str, An
         runner, agent_id = _launch(fake, tmp_path, job)
         with pytest.raises(ValueError, match=match):
             cursor_cloud.collect_cursor_observations(runner, agent_id, job, qa, browser=True, **kwargs)
-        assert fake.cancel_statuses == []
+        assert fake.cancel_statuses == [200]
+        assert runner.status(agent_id) == "ended"
+
+
+def _cancel_path(fake: CursorApiFake, agent_id: str) -> str:
+    return f"/v1/agents/{agent_id}/runs/{fake.latest_run_id(agent_id)}/cancel"
+
+
+def test_interrupt_with_failed_cancel_carries_cleanup_note(tmp_path: Path) -> None:
+    qa = _qa()
+    job = cursor_cloud.cursor_probe_job(qa, LANE, RUN_ID, browser=True)
+
+    def interrupt(_: float) -> None:
+        raise KeyboardInterrupt
+
+    with CursorApiFake(expected_key=KEY) as fake:
+        runner, agent_id = _launch(fake, tmp_path, job)
+        fake.set_conversation(agent_id, json.loads(INTERRUPTED_RECORDING.read_text()))
+        fake.fail_next(
+            "POST",
+            _cancel_path(fake, agent_id),
+            500,
+            {"error": {"code": "internal", "message": "cancel leaked Bearer sk-planted-cancel"}},
+        )
+        with pytest.raises(KeyboardInterrupt) as raised:
+            cursor_cloud.collect_cursor_observations(runner, agent_id, job, qa, browser=True, sleep=interrupt)
+        assert runner.status(agent_id) == "running"
+
+    assert raised.value.__notes__ == [
+        f"cleanup failed for agent {agent_id}: cursor-cloud POST /v1/agents/{{id}}/runs/{{runId}}/cancel failed "
+        "(HTTP 500, internal): cancel leaked <redacted>; cancel it from the Cursor agents dashboard"
+    ]
+
+
+@pytest.mark.parametrize("cause", ["cancel-404", "no-run"])
+def test_cleanup_that_leaves_agent_running_is_reported(tmp_path: Path, cause: str) -> None:
+    qa = _qa()
+    job = cursor_cloud.cursor_probe_job(qa, LANE, RUN_ID, browser=True)
+    with CursorApiFake(expected_key=KEY) as fake:
+        if cause == "no-run":
+            runner, agent_id = _runner(fake, tmp_path / "runner"), fake.create_agent(with_run=False)
+        else:
+            runner, agent_id = _launch(fake, tmp_path, job)
+            fake.fail_next("POST", _cancel_path(fake, agent_id), 404, {"error": {"code": "not_found"}})
+        fake.set_conversation(agent_id, json.loads(INTERRUPTED_RECORDING.read_text()))
+        fake_time = _FakeTime()
+        obs = cursor_cloud.collect_cursor_observations(
+            runner, agent_id, job, qa, browser=True, timeout_seconds=0, clock=fake_time.clock, sleep=fake_time.sleep
+        )
+        assert runner.status(agent_id) == "running"
+
+    _assert_partial_evidence(obs)
+    assert obs.diagnostics[-1] == (
+        f"cleanup failed for agent {agent_id}: the agent is still running after cancel; "
+        "cancel it from the Cursor agents dashboard"
+    )
+
+
+def test_done_record_after_deadline_is_a_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    qa = _qa()
+    job = cursor_cloud.cursor_probe_job(qa, LANE, RUN_ID, browser=True)
+    messages = json.loads(INTERRUPTED_RECORDING.read_text())
+    with CursorApiFake(expected_key=KEY) as fake:
+        runner, agent_id = _launch(fake, tmp_path, job)
+        fake.set_conversation(agent_id, messages)
+        fake_time = _FakeTime()
+        reads = 0
+        read_activity = runner.activity
+
+        def slow_activity(agent: str) -> list[ActivityEntry]:
+            nonlocal reads
+            reads += 1
+            fake_time.now += 2.0
+            if reads == 2:
+                done = {"id": "m-5", "type": "assistant_message", "text": 'qa-observation: {"kind":"done"}'}
+                fake.set_conversation(agent, [*messages, done])
+            return read_activity(agent)
+
+        monkeypatch.setattr(runner, "activity", slow_activity)
+        obs = cursor_cloud.collect_cursor_observations(
+            runner, agent_id, job, qa, browser=True, timeout_seconds=3.0, clock=fake_time.clock, sleep=fake_time.sleep
+        )
+
+    assert reads == 2
+    assert obs.complete is False
+    assert obs.diagnostics[-1].startswith("collection interrupted: timed out after 3s")
+    assert obs.data and obs.browser
+
+
+@pytest.mark.parametrize("timeout", ["30s", "-1", "nan", "inf"])
+def test_live_check_rejects_bad_timeout_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout: str
+) -> None:
+    with CursorApiFake(expected_key=KEY) as fake:
+        runner = _runner(fake, tmp_path)
+        monkeypatch.setitem(globals(), "CursorCloudRunner", lambda environ: runner)
+        monkeypatch.setitem(LIVE, "ORCH_LIVE_QA_CURSOR_TIMEOUT", timeout)
+        with pytest.raises(ValueError, match="ORCH_LIVE_QA_CURSOR_TIMEOUT"):
+            test_live_cursor_lane_capabilities()
+        assert not [req for req in fake.requests if req.method == "POST"]
 
 
 @pytest.mark.skipif(LIVE.get("ORCH_LIVE_QA_CURSOR") != "1", reason="opt-in real lane check: ORCH_LIVE_QA_CURSOR=1")
 def test_live_cursor_lane_capabilities() -> None:
+    raw_timeout = LIVE.get("ORCH_LIVE_QA_CURSOR_TIMEOUT", "30")
+    try:
+        timeout = float(raw_timeout)
+    except ValueError:
+        timeout = math.nan
+    cursor_cloud.check_collection_bound(timeout, "ORCH_LIVE_QA_CURSOR_TIMEOUT")
+
     runner = CursorCloudRunner(environ=LIVE)
     assert runner.ping()
 
@@ -440,7 +546,7 @@ def test_live_cursor_lane_capabilities() -> None:
         job,
         qa,
         browser=True,
-        timeout_seconds=float(LIVE.get("ORCH_LIVE_QA_CURSOR_TIMEOUT", "30")),
+        timeout_seconds=timeout,
         poll_interval=5.0,
     )
 

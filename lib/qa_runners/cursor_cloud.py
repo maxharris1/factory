@@ -131,9 +131,21 @@ def _sanitize_diagnostic(text: str) -> str:
     return " ".join(redact(text).split())[:DETAIL_CAP]
 
 
-def _check_bound(value: float, label: str) -> None:
+def check_collection_bound(value: float, label: str) -> None:
     if isinstance(value, bool) or not math.isfinite(value) or value < 0:
         raise ValueError(f"{label} must be a finite number >= 0")
+
+
+def _stop_and_confirm(runner: Runner, agent_id: str) -> str | None:
+    try:
+        runner.stop(agent_id)
+        if runner.status(agent_id) == "ended":
+            return None
+        detail = "the agent is still running after cancel"
+    except (LaunchError, OSError) as exc:
+        detail = _sanitize_diagnostic(str(exc) or type(exc).__name__)
+    safe_id = agent_id if _AGENT_ID_PATTERN.fullmatch(agent_id) else _sanitize_diagnostic(agent_id)
+    return f"cleanup failed for agent {safe_id}: {detail}; cancel it from the Cursor agents dashboard"
 
 
 def collect_cursor_observations(
@@ -148,14 +160,13 @@ def collect_cursor_observations(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Observations:
-    _check_bound(timeout_seconds, "timeout_seconds")
-    _check_bound(poll_interval, "poll_interval")
-
-    obs = read_observations(job, b"", qa, browser=browser)
     interrupted: str | None = None
-    cleanup: list[str] = []
-    deadline = clock() + timeout_seconds
     try:
+        check_collection_bound(timeout_seconds, "timeout_seconds")
+        check_collection_bound(poll_interval, "poll_interval")
+        obs = read_observations(job, b"", qa, browser=browser)
+        deadline = clock() + timeout_seconds
+        timed_out = f"timed out after {timeout_seconds:g}s waiting for the done record"
         while True:
             try:
                 state = runner.status(agent_id)
@@ -165,34 +176,33 @@ def collect_cursor_observations(
                 break
             if lines:
                 obs = read_observations(job, lines, qa, browser=browser)
+            remaining = deadline - clock()
+            if remaining < 0:
+                interrupted = timed_out
+                break
             if obs.complete:
                 break
             if state == "ended":
                 interrupted = "Cursor run ended before done record"
                 break
-            remaining = deadline - clock()
-            if remaining <= 0:
-                interrupted = f"timed out after {timeout_seconds:g}s waiting for the done record"
+            if remaining == 0:
+                interrupted = timed_out
                 break
             sleep(min(poll_interval, remaining))
-    finally:
-        try:
-            runner.stop(agent_id)
-        except (LaunchError, OSError) as exc:
-            safe_id = agent_id if _AGENT_ID_PATTERN.fullmatch(agent_id) else _sanitize_diagnostic(agent_id)
-            cleanup.append(
-                f"cleanup failed for agent {safe_id}: "
-                f"{_sanitize_diagnostic(str(exc) or type(exc).__name__)}; "
-                "cancel it from the Cursor agents dashboard"
-            )
+    except BaseException as exc:
+        cleanup = _stop_and_confirm(runner, agent_id)
+        if cleanup:
+            exc.add_note(cleanup)
+        raise
+    cleanup = _stop_and_confirm(runner, agent_id)
 
-    if interrupted is None and not cleanup:
+    if interrupted is None and cleanup is None:
         return obs
     extra = [f"collection interrupted: {interrupted}; {_COLLECTION_NEXT_STEP}"] if interrupted else []
     return replace(
         obs,
         complete=obs.complete and interrupted is None,
-        diagnostics=obs.diagnostics + tuple(extra + cleanup),
+        diagnostics=obs.diagnostics + tuple(extra + ([cleanup] if cleanup else [])),
     )
 
 
