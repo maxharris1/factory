@@ -33,6 +33,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import pty
 import pwd
@@ -49,7 +50,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import unquote
@@ -59,13 +60,15 @@ from lib.factory_md import QaConfig
 from lib.harness_env import account_environ
 from lib.machines_yml import MachinesConfig, is_placeholder
 from lib.qa_capabilities import APP_SERVICES, DATASTORE, UNAVAILABLE, Capability
-from lib.qa_observations import ProbeJob, needs_docker
+from lib.qa_observations import DETAIL_CAP, Observations, ProbeJob, needs_docker, read_observations
 from lib.qa_runners import (
     AgentInfo,
     AgentStatus,
     Lane,
     Launched,
+    LaunchError,
     LaunchFailed,
+    Runner,
     RunnerOutage,
     UsageLimit,
     register,
@@ -87,6 +90,7 @@ from lib.qa_runners.pool import (
     EnvironmentMap,
     parse_environment_map,
 )
+from lib.redact import redact
 from lib.remote import (
     LOGIN_NAME,
     LOGIN_SHELL,
@@ -120,6 +124,8 @@ DEFAULT_REPO_CACHE = Path("/tmp") / "factory-qa-repos"
 DEFAULT_BINARY = "claude"
 DEFAULT_LAUNCH_TIMEOUT_SECONDS = 180
 DEFAULT_STOP_TIMEOUT_SECONDS = 30
+DEFAULT_COLLECTION_TIMEOUT_SECONDS = 180.0
+DEFAULT_COLLECTION_POLL_INTERVAL_SECONDS = 1.0
 DEFAULT_GIT_TIMEOUT_SECONDS = 180
 DEFAULT_VERSION_TIMEOUT_SECONDS = 15
 DEFAULT_STOP_MESSAGE = "stop"
@@ -259,6 +265,115 @@ def claude_probe_job(qa: QaConfig, lane: str, run_id: str, *, browser: bool) -> 
     return ProbeJob(
         lane=lane, run_id=run_id, runner=RUNNER_NAME, probes=tuple(probes), limitations=tuple(limitations)
     )
+
+
+def _sanitize_diagnostic(text: str) -> str:
+    return " ".join(redact(text).split())[:DETAIL_CAP]
+
+
+def collect_observations(
+    runner: Runner,
+    agent_id: str,
+    job: ProbeJob,
+    qa: QaConfig,
+    read_chunk: Callable[[], bytes | None],
+    *,
+    browser: bool,
+    timeout_seconds: float = DEFAULT_COLLECTION_TIMEOUT_SECONDS,
+    poll_interval: float = DEFAULT_COLLECTION_POLL_INTERVAL_SECONDS,
+    max_bytes: int = _MAX_OUTPUT_BYTES,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Observations:
+    if isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds < 0:
+        raise ValueError("timeout_seconds must be a finite number >= 0")
+    if isinstance(poll_interval, bool) or not math.isfinite(poll_interval) or poll_interval < 0:
+        raise ValueError("poll_interval must be a finite number >= 0")
+    if isinstance(max_bytes, bool) or max_bytes <= 0:
+        raise ValueError("max_bytes must be > 0")
+
+    buf = bytearray()
+    extra_diagnostics: list[str] = []
+    obs: Observations | None = None
+    truncated = False
+    deadline = clock() + timeout_seconds
+
+    try:
+        while True:
+            try:
+                chunk = read_chunk()
+            except (OSError, TimeoutError, LaunchError) as exc:
+                detail = _sanitize_diagnostic(str(exc) or type(exc).__name__)
+                extra_diagnostics.append(
+                    f"collection interrupted: {detail}; inspect runner logs and re-run the lane"
+                )
+                break
+
+            if chunk is None:
+                extra_diagnostics.append(
+                    "collection interrupted: observation stream ended before done record; "
+                    "inspect runner logs and re-run the lane"
+                )
+                break
+
+            if chunk:
+                if len(buf) + len(chunk) > max_bytes:
+                    buf.extend(chunk[: max_bytes - len(buf)])
+                    truncated = True
+                    obs = None
+                    extra_diagnostics.append(
+                        f"collection truncated: observation stream exceeded {max_bytes} bytes; "
+                        "reduce probe output and re-run the lane"
+                    )
+                    break
+                buf.extend(chunk)
+                obs = read_observations(job, bytes(buf), qa, browser=browser)
+                if obs.complete:
+                    break
+                continue
+
+            try:
+                state = runner.status(agent_id)
+            except (OSError, TimeoutError, LaunchError) as exc:
+                detail = _sanitize_diagnostic(str(exc) or type(exc).__name__)
+                extra_diagnostics.append(
+                    f"collection interrupted: status check failed ({detail}); "
+                    "inspect runner logs and re-run the lane"
+                )
+                break
+
+            if state == "ended":
+                extra_diagnostics.append(
+                    "collection interrupted: runner session ended before done record; "
+                    "inspect runner logs and re-run the lane"
+                )
+                break
+
+            remaining = deadline - clock()
+            if remaining <= 0:
+                extra_diagnostics.append(
+                    f"collection interrupted: timed out after {timeout_seconds:g}s waiting for observations; "
+                    "inspect runner logs or raise timeout_seconds"
+                )
+                break
+            sleep(min(poll_interval, remaining))
+    finally:
+        try:
+            runner.stop(agent_id)
+        except (LaunchError, OSError) as exc:
+            detail = _sanitize_diagnostic(str(exc) or type(exc).__name__)
+            safe_id = agent_id if _SAFE_AGENT_ID.fullmatch(agent_id) else _sanitize_diagnostic(agent_id)
+            extra_diagnostics.append(
+                f"cleanup failed for session {safe_id}: {detail}; "
+                f"stop it manually with claude -p stop --cloud {safe_id}"
+            )
+
+    if obs is None:
+        obs = read_observations(job, bytes(buf), qa, browser=browser)
+    complete = False if truncated else obs.complete
+    if not extra_diagnostics and complete == obs.complete:
+        return obs
+    return replace(obs, complete=complete, diagnostics=obs.diagnostics + tuple(extra_diagnostics))
 
 
 def _thread_lock_for(lock_path: Path) -> threading.Lock:
