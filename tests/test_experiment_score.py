@@ -102,6 +102,21 @@ def test_excluded_or_ambiguous_rows_cannot_improve_a_treatment(field, value, rea
     assert after["task_mix"] == before["task_mix"]
 
 
+@pytest.mark.parametrize(("field", "value"), [("work_type", "unknown"), ("project", " "), ("work_id", "")])
+def test_unknown_or_blank_identity_cannot_satisfy_the_volume_minimum(field, value):
+    spec = _spec(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    pairs = _cheaper()[:5]
+    assert score(spec, pairs[:4])["verdict"] == "inconclusive"
+    for arm in ("baseline", "treatment"):
+        pairs[4][arm][field] = value
+
+    result = score(spec, pairs)
+
+    assert result["sample_sizes"]["scored"] == 4 and result["sample_sizes"]["excluded"] == 1
+    assert result["excluded"][0]["reason"] == f"ambiguous-{field.replace('_', '-')}"
+    assert result["verdict"] == "inconclusive" and "low-volume" in result["reasons"]
+
+
 def test_duplicate_pair_ids_are_excluded():
     pairs = _fixture()
     result = score(_spec(), [*pairs, copy.deepcopy(pairs[0])])
@@ -135,6 +150,21 @@ def test_cheaper_variant_that_breaks_a_guardrail_rolls_back_to_the_recorded_base
     assert result["verdict"] == "rollback" and result["reasons"] == [f"guardrail-failed:{metric}"]
     assert result["promoted"] is False
     assert result["rollback"]["target"] == spec.baseline.to_dict()
+
+
+def test_absolute_guardrail_counts_a_treatment_value_whose_baseline_is_missing():
+    metric = "missing_mandatory_proof_count"
+    spec = _spec(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    pairs = _cheaper()
+    pairs[0]["treatment"]["outcomes"][metric] = 1
+    del pairs[0]["baseline"]["outcomes"][metric]
+
+    result = score(spec, pairs)
+
+    guard = {g["metric"]: g for g in result["guardrails"]}[metric]
+    assert guard["status"] == "fail" and guard["pairs"] == 10 and guard["observed"] > 0
+    assert guard["missing"] == {"baseline": 1, "treatment": 0}
+    assert result["verdict"] == "rollback" and result["promoted"] is False
 
 
 def test_missing_mandatory_proof_data_blocks_retaining_the_treatment():

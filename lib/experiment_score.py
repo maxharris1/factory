@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from lib.experiment_spec import ARMS, ExperimentSpec, SafetyMetric
+from lib.post_ship import UNKNOWN
 
 CONFIDENCE = 0.95
 _Z = statistics.NormalDist().inv_cdf(0.5 + CONFIDENCE / 2)
@@ -28,7 +29,7 @@ def _exclusion(pair_id: str, pair: Mapping[str, Any]) -> str | None:
         return "missing-arm"
     for key in _IDENTITY:
         values = [arm.get(key) for arm in arms]
-        if any(not isinstance(value, str) or not value for value in values):
+        if any(not isinstance(value, str) or value.strip().lower() in ("", UNKNOWN) for value in values):
             return f"ambiguous-{key.replace('_', '-')}"
         if values[0] != values[1]:
             return f"{key.replace('_', '-')}-mismatch"
@@ -74,21 +75,21 @@ def _primary(pairs: Sequence[Mapping[str, Any]], metric: str, min_units: int) ->
 
 def _guardrail(pairs: Sequence[Mapping[str, Any]], guard: SafetyMetric, min_units: int) -> dict[str, Any]:
     matched, missing = _values(pairs, guard.metric)
-    observed: float | None = None
-    if matched:
-        if guard.comparator in ("max", "min"):
-            observed = statistics.fmean(treatment for _, treatment in matched)
-        elif guard.comparator == "max_increase":
-            observed = statistics.fmean(treatment - baseline for baseline, treatment in matched)
-        else:
-            observed = statistics.fmean(baseline - treatment for baseline, treatment in matched)
+    if guard.comparator in ("max", "min"):
+        treated = [_number(pair["treatment"].get("outcomes", {}).get(guard.metric)) for pair in pairs]
+        changes = [value for value in treated if value is not None]
+    elif guard.comparator == "max_increase":
+        changes = [treatment - baseline for baseline, treatment in matched]
+    else:
+        changes = [baseline - treatment for baseline, treatment in matched]
+    observed = statistics.fmean(changes) if changes else None
     if observed is None:
         status = "insufficient"
     elif (observed < guard.threshold) if guard.comparator == "min" else (observed > guard.threshold):
         status = "fail"
     else:
-        status = "pass" if len(matched) >= min_units else "insufficient"
-    return {**guard.to_dict(), "observed": observed, "pairs": len(matched), "missing": missing, "status": status}
+        status = "pass" if len(changes) >= min_units else "insufficient"
+    return {**guard.to_dict(), "observed": observed, "pairs": len(changes), "missing": missing, "status": status}
 
 
 def _verdict(
