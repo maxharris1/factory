@@ -1,7 +1,6 @@
 """Main-fix filing (issue #1061): one GitHub issue per red streak on a base branch.
 
-A streak runs from the first red read of a base's required checks to the
-first green read. Its row in `feeder_main_fix` holds the issue's marker and
+Each streak's row in `feeder_main_fix` holds the issue's marker and
 the title and body rendered when the streak began, so a retry after a crash
 finds the issue it already filed and posts what the first red head showed.
 This module decides and renders; lib/feeder.py reads GitHub and writes the row.
@@ -124,8 +123,8 @@ def close_marker(row: MainFixRow) -> str:
 
 def close_comment(row: MainFixRow) -> str:
     return (
-        f"{close_marker(row)}\n\n`{row.base}` is green again and no build started on this issue, "
-        "so the feeder closes it.\n"
+        f"{close_marker(row)}\n\nThe feeder found no reported failures for required checks on `{row.base}`. "
+        "No build started on this issue, so the feeder is closing it.\n"
     )
 
 

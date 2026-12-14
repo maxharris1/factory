@@ -1559,7 +1559,7 @@ class Feeder:
                 "WHERE marker = ? AND claimed_by = ?",
                 (row.marker, claim),
             )
-        self.log(f"feeder: closed never-fed main-fix {repo}#{row.issue}: {row.base} is green")
+        self.log(f"feeder: closed never-fed main-fix {repo}#{row.issue} on {row.base}")
 
     def _begin_main_fix_close(self, row: MainFixRow) -> str | None:
         claim = uuid.uuid4().hex
@@ -2640,7 +2640,7 @@ class Feeder:
 
         must_write(bookkeeping_write(self.queue.connect, work, site="_start_feed", ledger=self.ledger))
         if closing[0]:
-            raise _Held(Wait(f"{_ticket_name(candidate.issue)} was closed because its base is green"))
+            raise _Held(Wait(f"{_ticket_name(candidate.issue)} is closing or already closed"))
 
     def _record(self, candidate: _Candidate, **values: object) -> None:
         assignments = ", ".join(f"{name} = ?" for name in values)
