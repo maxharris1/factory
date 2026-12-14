@@ -1088,3 +1088,54 @@ def test_manifest_from_dict_rejects_malformed(change, message) -> None:
     data = change(copy.deepcopy(_stage().to_dict()))
     with pytest.raises(PublishError, match=re.escape(message)):
         PublishManifest.from_dict(data)
+
+
+@pytest.mark.parametrize("tracker", ["github", "linear"])
+@pytest.mark.parametrize("message", ["activate_ticket forbidden in org/app\n", "", " \t"])
+def test_permission_halt_reason_round_trips_whatever_the_error_text(tracker: str, message: str) -> None:
+    fake = _fake(tracker)
+    real = fake.activate_ticket
+
+    def denied(repo, external_id, **kwargs):
+        if fake.kinds("activate"):
+            raise TrackerPermissionError(message)
+        return real(repo, external_id, **kwargs)
+
+    fake.activate_ticket = denied
+    with pytest.raises(PublishHalted) as caught:
+        _run(tracker, fake)
+    manifest = caught.value.manifest
+    assert manifest.halt_reason.startswith("missing tracker permission: ")
+    ids = {tid: entry.external_id for tid, entry in manifest.entries.items()}
+    _assert_retained_halt(caught.value, ids, (manifest.plan.batch[0],))
+
+
+@pytest.mark.parametrize(
+    ("tracker", "outcomes", "method", "nth", "pending"),
+    [
+        ("github", ("landed",), "find_by_program_key", 2, "a"),
+        ("github", ("unlanded",), "create_ticket", 2, "a"),
+        ("linear", ("landed",), "find_by_program_key", 2, "P09-1"),
+    ],
+)
+def test_permission_halt_after_ambiguous_create_retains_the_pending_ticket(
+    tracker, outcomes, method, nth, pending
+) -> None:
+    fake = AmbiguousTracker(outcomes) if tracker == "github" else AmbiguousLinearTracker(outcomes)
+    with pytest.raises(PublishHalted, match=f"{method} forbidden") as caught:
+        _run(tracker, _deny(fake, method, nth))
+    _assert_retained_halt(caught.value, {pending: None})
+    entry = caught.value.manifest.entries[pending]
+    assert entry.program_key == f"init:{pending}" and not entry.readback_verified
+
+
+def test_lookup_denied_before_any_create_retains_no_entry() -> None:
+    with pytest.raises(PublishHalted, match="find_by_program_key forbidden") as caught:
+        _stage(client=_deny(AmbiguousTracker(("landed",)), "find_by_program_key", 1))
+    _assert_retained_halt(caught.value, {})
+
+
+def test_create_that_stays_ambiguous_retains_the_pending_ticket() -> None:
+    with pytest.raises(ReadbackMismatchError, match="stayed ambiguous") as caught:
+        _stage(client=AmbiguousTracker(("unlanded", "unlanded")))
+    _assert_retained_halt(caught.value, {"a": None})

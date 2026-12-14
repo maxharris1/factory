@@ -905,6 +905,7 @@ def _create_or_adopt(
     draft: DraftTicket,
     key: str,
     halt: Callable[[str, str], ReadbackMismatchError],
+    pending: Callable[[], None],
 ) -> StoredTicket:
     tid, repo = draft.ticket.id, draft.ticket.repo
 
@@ -933,6 +934,7 @@ def _create_or_adopt(
     try:
         return client.create_ticket(repo, title=draft.title, body=body, labels=draft.labels, program_key=key)
     except AmbiguousCreateError:
+        pending()
         if (adopted := lookup()) is not None:
             return adopted
     try:
@@ -960,7 +962,8 @@ def stage_publish(
     """Create every draft inactive, write real ids into its gate lines (and, on Linear, wire native blocks
     relations), read all of them back, then activate only the planned batch. Any readback mismatch halts
     before the first activation. A repo the client lacks permissions on halts before the first tracker call;
-    a permission error later halts with every ticket created and activated so far in `PublishHalted.manifest`."""
+    a permission error later halts with every ticket created and activated so far in `PublishHalted.manifest`,
+    plus any ticket whose create was ambiguous, kept with no external id until a lookup finds it."""
     done, in_flight = tuple(done), tuple(in_flight)
     if prior := sorted({*done, *in_flight}):
         raise PublishError(f"{', '.join(prior)}: prior work has no tracker id to keep; publish it before staging")
@@ -1000,7 +1003,7 @@ def stage_publish(
         )
 
     def halt(tid: str, problem: str) -> ReadbackMismatchError:
-        reason = f"{tid}: {problem}"
+        reason = _halt_reason(f"{tid}: {problem}")
         return ReadbackMismatchError(reason, manifest(halted=True, halt_reason=reason))
 
     try:
@@ -1008,9 +1011,13 @@ def stage_publish(
             client.check_permissions(repo)
         _publish(client, drafts, plan, configs, intake, keys, linear_drafts, entries, activated, halt)
     except TrackerPermissionError as exc:
-        reason = f"missing tracker permission: {exc}"
+        reason = f"missing tracker permission: {_halt_reason(str(exc)) or type(exc).__name__}"
         raise PublishHalted(reason, manifest(halted=True, halt_reason=reason)) from exc
     return manifest()
+
+
+def _halt_reason(reason: str) -> str:
+    return " ".join(reason.split())
 
 
 def _publish(
@@ -1031,14 +1038,9 @@ def _publish(
     order = _topological(drafts)
     for draft in order:
         tid, repo = draft.ticket.id, draft.ticket.repo
-        stored = _create_or_adopt(client, draft, keys[tid], halt)
-        entries[tid] = ManifestEntry(
-            tid,
-            repo,
-            keys[tid],
-            external_id=stored.external_id,
-            protected_reasons=plan.protected_review.get(tid, ()),
-        )
+        entry = ManifestEntry(tid, repo, keys[tid], protected_reasons=plan.protected_review.get(tid, ()))
+        stored = _create_or_adopt(client, draft, keys[tid], halt, lambda: entries.__setitem__(tid, entry))
+        entries[tid] = replace(entry, external_id=stored.external_id)
         valid = (
             _LINEAR_ID.fullmatch(stored.external_id)
             if linear
