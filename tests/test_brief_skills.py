@@ -19,12 +19,16 @@ from lib.brief.skills import (
     SKILL_SCOPES,
     builder_files,
     files_for,
+    pinned_paths,
     resolve,
 )
 from lib.factory_md import parse_factory_context
+from lib.feeder import plan_mode_for
 from lib.ticket_type import ticket_type_of
 from lib.pstack_models import brief_lines
-from lib.pstack_pin import load_pin
+from lib.pstack_pin import install_skills, load_pin
+from lib import skill_preflight
+from lib.remote import SshTransport
 from tests.regenerate_brief_snapshots import FACTORY_MD, UPDATE, evidence_bundle
 from tests.test_brief import job
 
@@ -621,3 +625,196 @@ def test_every_skill_scope_resolves_the_exact_golden_file_list() -> None:
         ("fix", {"instruction": "https://github.com/owner/repo/pull/42#issuecomment-7"}),
     ):
         assert "deslop/SKILL.md" not in _brief(action, "claude", extra)
+
+
+def _type_bullets(raw: str) -> dict[str, str]:
+    bullets: dict[str, str] = {}
+    for line in raw.splitlines():
+        match = re.match(r"^\s*-\s+\*\*(bug-fix|perf-issue|feature|refactoring):\*\*\s*(.+)$", line)
+        if match:
+            bullets[match.group(1)] = match.group(2)
+    return bullets
+
+
+def test_headless_skills_specialize_verification_skip_unrelated_discovery_and_preserve_contracts() -> None:
+    engineering_raw = (ROOT / "skills/factory/headless-engineering/SKILL.md").read_text(encoding="utf-8")
+    plan_raw = (ROOT / "skills/factory/headless-plan/SKILL.md").read_text(encoding="utf-8")
+    engineering = " ".join(engineering_raw.split())
+    plan = " ".join(plan_raw.split())
+
+    assert len(engineering_raw.encode("utf-8")) <= 4000
+    assert len(plan_raw.encode("utf-8")) <= 2000
+
+    expected_methods = {
+        "bug-fix": ("regression test", "before/after"),
+        "perf-issue": ("before/after", "workload"),
+        "feature": ("boundary/behavior", "live QA"),
+        "refactoring": ("snapshot", "unchanged behavior"),
+    }
+    for name, raw in (("headless-engineering", engineering_raw), ("headless-plan", plan_raw)):
+        bullets = _type_bullets(raw)
+        assert set(bullets) == set(expected_methods), name
+        for ticket_type, required_tokens in expected_methods.items():
+            for token in required_tokens:
+                assert token in bullets[ticket_type], (name, ticket_type, token)
+
+    for text in (engineering, plan):
+        for token in ("unrelated codebase discovery", "ac-<n>", "`questions`", "stop at"):
+            assert token in text, token
+
+    assert "challenge the premise" in engineering.lower()
+    assert "don't do it -> don't repeat it -> do it less/later/cheaper" in engineering
+    assert "Scoped fixes" in engineering
+    for duplicated in (
+        "Default to direct execution",
+        "Helpers never push, post, or open PRs.",
+        "Diff-gated comment hygiene",
+    ):
+        assert duplicated not in engineering, duplicated
+
+    for kept_plan_rule in ("Deletions: <n>", "Risk: low", "Risk: high", "hold.paths"):
+        assert kept_plan_rule in plan, kept_plan_rule
+    assert "line-count and criterion-count caps" not in plan
+
+
+@pytest.mark.parametrize(
+    ("label", "touches"),
+    [
+        (
+            "six-files-one-subsystem",
+            (
+                "lib/brief/build.py",
+                "lib/brief/plan.py",
+                "lib/brief/fix.py",
+                "lib/brief/common.py",
+                "lib/brief/skills.py",
+                "lib/brief/inline.py",
+            ),
+        ),
+        (
+            "five-files-two-subsystems",
+            (
+                "lib/brief/build.py",
+                "lib/brief/plan.py",
+                "lib/brief/fix.py",
+                "lib/feeder/gates.py",
+                "lib/feeder/runner.py",
+            ),
+        ),
+    ],
+)
+def test_scoped_fix_full_plan_has_no_conflicting_discovery_instructions(
+    label: str, touches: tuple[str, ...]
+) -> None:
+    body = "Type: bug-fix\nTouches: " + ", ".join(touches) + "\n"
+    assert plan_mode_for(body, plan_first=False, risk="low") == "full", label
+    paths = pinned_paths(_brief("plan", "claude", {"ticket_type": "bug-fix"}))
+    assert paths is not None and HEADLESS_PLAN in paths and HEADLESS_ENGINEERING in paths
+
+    plan_lines = (ROOT / "skills/factory/headless-plan/SKILL.md").read_text(encoding="utf-8").splitlines()
+    scoped_line = next(line for line in plan_lines if "Scoped fixes" in line)
+    other_line = next(line for line in plan_lines if "how explorer" in line)
+
+    assert "`<=5` files or one subsystem" in scoped_line
+    assert "skip unrelated codebase discovery and sub-agents" in scoped_line
+    assert "precedence" in scoped_line.lower()
+
+    assert "`>5` files or multiple subsystems" not in other_line
+    assert "`>5` files across multiple subsystems" in other_line
+    assert "you may fan out read-only explorers" in other_line
+
+    engineering = " ".join(
+        (ROOT / "skills/factory/headless-engineering/SKILL.md").read_text(encoding="utf-8").split()
+    )
+    assert "`<=5` touched files, or one subsystem" in engineering
+    assert "takes precedence" in engineering.lower()
+    assert "skip for scoped fixes" in engineering.lower()
+
+
+@pytest.mark.parametrize("ticket_type", ["bug-fix", "perf-issue", "feature", "refactoring"])
+def test_task_examples_select_expected_required_reads_without_routing_changes(ticket_type: str) -> None:
+    adapter = f"{FACTORY_ROOT}/skills/pstack/docs/harness/claude-code.md"
+    builder = f"{FACTORY_SKILLS}/factory-builder/SKILL.md"
+
+    plan_full = pinned_paths(_brief("plan", "claude", {"ticket_type": ticket_type}))
+    assert plan_full == (builder, HEADLESS_ENGINEERING, HEADLESS_PLAN, adapter)
+
+    plan_light = pinned_paths(_brief("plan", "claude", {"ticket_type": ticket_type, "plan_mode": "light"}))
+    assert plan_light == (builder, adapter)
+
+    build = pinned_paths(_brief("build", "claude", {"ticket_type": ticket_type}))
+    assert build == (
+        builder,
+        HEADLESS_ENGINEERING,
+        TDD,
+        PROVE_IT_WORKS,
+        f"{FACTORY_ROOT}/skills/pstack/agents/comment-sicko.md",
+        adapter,
+    )
+
+    scoped_fix = pinned_paths(
+        _brief(
+            "fix",
+            "claude",
+            {"instruction": "https://github.com/owner/repo/pull/42#issuecomment-7", "ticket_type": ticket_type},
+        )
+    )
+    assert scoped_fix == (builder, TDD, PROVE_IT_WORKS, adapter)
+
+
+@pytest.mark.parametrize(
+    ("rel", "blocked_actions", "unaffected_action"),
+    [
+        ("headless-plan/SKILL.md", ("plan",), "build"),
+        ("headless-engineering/SKILL.md", ("plan", "build"), "fix"),
+    ],
+)
+def test_missing_headless_skill_fails_closed_in_brief_and_preflight(
+    tmp_path: Path, rel: str, blocked_actions: tuple[str, ...], unaffected_action: str
+) -> None:
+    pin_root = tmp_path / "pin"
+    (pin_root / "skills").mkdir(parents=True)
+    lock = (ROOT / "skills/skills.lock").read_text(encoding="utf-8")
+    assert f"  {rel}:" in lock
+    kept = "\n".join(line for line in lock.splitlines() if not line.startswith(f"  {rel}:"))
+    (pin_root / "skills/skills.lock").write_text(kept + "\n", encoding="utf-8")
+    shutil.copytree(ROOT / "config", pin_root / "config")
+    setup = Path("skills/pstack/skills/setup-pstack/SKILL.md")
+    (pin_root / setup).parent.mkdir(parents=True)
+    shutil.copy(ROOT / setup, pin_root / setup)
+
+    expected_path = f"{FACTORY_SKILLS}/{rel}"
+    for action in blocked_actions:
+        _assert_questions_only(_brief(action, "claude", {}, pin_root=pin_root), expected_path)
+    extra = {"instruction": "https://github.com/owner/repo/pull/42#issuecomment-7"} if unaffected_action == "fix" else {}
+    assert "kind=ready" in _brief(unaffected_action, "claude", extra, pin_root=pin_root)
+
+    checkout = tmp_path / "factory"
+    shutil.copytree(ROOT / "skills", checkout / "skills")
+    home = tmp_path / "home"
+    assert install_skills(checkout, home, "local") == []
+    ok = skill_preflight.check(
+        bot="claude-bot",
+        placement=None,
+        device=None,
+        transport=SshTransport(),
+        home=home,
+        checkout=str(checkout.resolve()),
+        root=checkout,
+    )
+    assert ok.error is None
+
+    (checkout / "skills/factory" / rel).unlink()
+    missing = skill_preflight.check(
+        bot="claude-bot",
+        placement=None,
+        device=None,
+        transport=SshTransport(),
+        home=home,
+        checkout=str(checkout.resolve()),
+        root=checkout,
+    )
+    assert missing.error is not None
+    assert missing.error.startswith(f"preflight-missing: {checkout.resolve()}/skills/factory/{rel}")
+    assert f"{checkout.resolve()}/skills/factory/{rel}" in missing.missing
+    assert f"~/.claude/skills/{rel}" in missing.missing

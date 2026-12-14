@@ -584,8 +584,8 @@ factory:
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
   harness/gemini.md: ef5b8bdd7f11fd914d4b0d401cc3752223d0315902a99abc25aad0fd6d1cf917
-  headless-engineering/SKILL.md: ab341851b0f8c77373522249800048a2bc63fd321d4e0bf7f64bc166ce984338
-  headless-plan/SKILL.md: 5e1c946c46958498decec5109df3681e0809f42de655a6abeba63fed823a3496
+  headless-engineering/SKILL.md: 4319d25fcb274fab643ba87d69e4c00f3020f8fadc824cbdd739957287a94cf1
+  headless-plan/SKILL.md: 4c282bfd2c3fa235f9aec400b9e32e6171c0a90386e13f42fb38a4f9a8e36d5c
   headless-review/SKILL.md: d2b5780faea43a069b215be648b7bda2e97423aa612affcae07d4a4ef4c336c3
   orchestrator/SKILL.md: 31eca7b8eb280ed5fb3cce9808a22b829c9a6b1843887f3571a95211a08a1525
   verify-factory/SKILL.md: 2e284c85a43f125126c3c39c5050e8f25f6d320ead3beccad5912ed2bd1f2acd

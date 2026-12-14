@@ -33,8 +33,8 @@ The installer makes these skills available in each worker harness directory.
 | Key | File under the deployed checkout | Bytes | SHA-256 prefix | Purpose |
 | --- | --- | ---: | --- | --- |
 | builder | `skills/factory/factory-builder/SKILL.md` | 7127 | `d48ae837c74a` | Select the builder playbook and handoff steps. |
-| engineering | `skills/factory/headless-engineering/SKILL.md` | 3454 | `ab341851b0f8` | Apply the ticket type and delegation rules. |
-| plan | `skills/factory/headless-plan/SKILL.md` | 1939 | `5e1c946c4695` | Check the design against source and map criteria to proof. |
+| engineering | `skills/factory/headless-engineering/SKILL.md` | 3190 | `4319d25fcb27` | Apply the ticket type and delegation rules. |
+| plan | `skills/factory/headless-plan/SKILL.md` | 1962 | `4c282bfd2c3f` | Check the design against source and map criteria to proof. |
 | tdd | `skills/pstack/skills/tdd/SKILL.md` | 3143 | `eeb868e2dfeb` | Start with a failing test when a cheap reproduction exists. |
 | proof | `skills/pstack/skills/principle-prove-it-works/SKILL.md` | 1371 | `ec79a15025ba` | Verify the result on the real artifact. |
 | comments | `skills/pstack/agents/comment-sicko.md` | 2230 | `3e239e40b7b4` | Check new comments and docstrings before ready. |
@@ -54,9 +54,9 @@ Each nonempty row ends with the adapter named by its column. The totals include 
 
 | Stage | Before the adapter, in order | claude | codex | cursor | gemini |
 | --- | --- | ---: | ---: | ---: | ---: |
-| plan full | builder, engineering, plan | 18198 | 17716 | 17533 | 17739 |
+| plan full | builder, engineering, plan | 17957 | 17475 | 17292 | 17498 |
 | plan light | builder | 12805 | 12323 | 12140 | 12346 |
-| build | builder, engineering, tdd, proof, comments | 23003 | 22521 | 22338 | 22544 |
+| build | builder, engineering, tdd, proof, comments | 22739 | 22257 | 22074 | 22280 |
 | fix | builder, tdd, proof | 17319 | 16837 | 16654 | 16860 |
 | CI fix | builder, tdd, proof | 17319 | 16837 | 16654 | 16860 |
 | review full | reviewer, proof, audit | 15739 | 15257 | 15074 | 15280 |
