@@ -225,3 +225,76 @@ def test_unavailable_references_are_recorded(tmp_path: Path) -> None:
     ]
     assert job["visual_gaps"] == target["unavailable"]
     assert "secret" not in json.dumps(job)
+
+
+def _resolving(repo: Path, commit: str):
+    return lambda repo_name, head, manifests: tuple(resolve_at(repo, commit, path) for path in manifests)
+
+
+def test_a_cached_head_resolves_without_fetching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lib.commands import poll
+
+    repo, commit = _repo(tmp_path, [_board("Desk", (1024, 768), (1044, 788))])
+    root = tmp_path / "work"
+    subprocess.run(
+        ["git", "clone", "-q", "--bare", str(repo), str(root / "clones" / "acme" / "app.git")], check=True
+    )
+    monkeypatch.setenv("ORCH_WORK_ROOT", str(root))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "")
+
+    [resolution] = poll._qa_targets("acme/app", commit, (MANIFEST,))
+
+    assert [(t.board, t.viewport) for t in resolution.targets] == [("Desk", (1024, 768))]
+
+
+@pytest.mark.parametrize("spelling", ["./design/Desk.png", "design/./Desk.png", "design//Desk.png"])
+def test_dot_segments_in_a_repo_path_resolve(tmp_path: Path, spelling: str) -> None:
+    board, files = _board("Desk", (1024, 768), (1044, 788))
+    board["assets"]["still"]["path"] = spelling
+    repo, commit = _repo(tmp_path, [(board, files)])
+
+    for manifest in (MANIFEST, f"./{MANIFEST}"):
+        resolution = resolve_at(repo, commit, manifest)
+        assert resolution.gaps == ()
+        assert [(t.board, t.viewport) for t in resolution.targets] == [("Desk", (1024, 768))]
+    assert resolve_at(repo, commit, "design/../design/targets.json").targets == ()
+
+
+def test_a_malformed_link_is_scrubbed_and_qa_still_queues(tmp_path: Path) -> None:
+    board, files = _board("Desk", (1024, 768), (1044, 788))
+    board["states"][0]["sample_fields"] = ["https://[host]/example"]
+    board["assets"]["canvas"] = {"url": "https://[bad/x", "required": False}
+    repo, commit = _repo(tmp_path, [(board, files)])
+    (tmp_path / "db").mkdir()
+
+    run = _queued(tmp_path, _resolving(repo, commit), (MANIFEST,), "open the desk at target Desk/idle.")
+
+    [job] = [job for job in run.qa_jobs() if job["arm"] == "primary"]
+    [target] = _targets(job)
+    assert target["viewport"] == [1024, 768]
+    assert "[host]" not in json.dumps(job) and "[bad" not in json.dumps(job)
+
+
+def test_a_broken_manifest_keeps_other_targets(tmp_path: Path) -> None:
+    desk, desk_files = _board("Desk", (1024, 768), (1044, 788))
+    other, other_files = _board("Other", (390, 844), (410, 864), surface={"width": 390, "height": 844})
+    shapeless, shapeless_files = _board("Shapeless", (390, 844), (410, 864), states=[42], assets=["x"])
+    repo, commit = _repo(
+        tmp_path, [(desk, desk_files), (shapeless, shapeless_files)],
+        {"design/other.json": json.dumps({"boards": [other]}).encode(),
+         "design/weird.json": json.dumps({"boards": 7}).encode(), **other_files},
+    )
+    (tmp_path / "db").mkdir()
+
+    run = _queued(
+        tmp_path, _resolving(repo, commit), (MANIFEST, "design/other.json", "design/weird.json"),
+        "open the desk at target Desk/idle.", "open the other at target Other/idle.",
+        "open the shapeless at target Shapeless/idle.",
+    )
+
+    [job] = [job for job in run.qa_jobs() if job["arm"] == "primary"]
+    desk_target, other_target, shapeless_target = _targets(job)
+    assert desk_target["viewport"] == [1024, 768]
+    assert [(g["kind"], g["board"]) for g in other_target["unavailable"]] == [("invalid", "Other")]
+    assert [(g["kind"], g["board"]) for g in shapeless_target["unavailable"]] == [("invalid", "Shapeless")]
+    assert ("invalid", "design/weird.json") in [(g["kind"], g["board"]) for g in job["visual_gaps"]]

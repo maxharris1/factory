@@ -630,12 +630,11 @@ class QaCoordinator:
         if self.qa_targets is None:
             return {}, ()
         try:
-            resolutions = self.qa_targets(ticket.repo, head, manifests)
+            return _bound_targets(self.qa_targets(ticket.repo, head, manifests), wanted)
         except Exception as exc:
             self.port.record_poll_error(ticket.repo, ticket.ticket_id, f"qa-targets:{type(exc).__name__}")
             failed = Gap("inaccessible", "*", None, None, f"visual target probe failed: {type(exc).__name__}")
-            resolutions = (Resolution((), (failed,)),)
-        return _bound_targets(resolutions, wanted)
+            return _bound_targets((Resolution((), (failed,)),), wanted)
 
     def _queue_run(
         self,

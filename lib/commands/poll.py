@@ -456,7 +456,7 @@ def _qa_diff(repo: str, base: str, since: str | None, head: str) -> HeadDiff:
 
 
 def _qa_targets(repo: str, head: str, manifests: tuple[str, ...]) -> tuple[Resolution, ...]:
-    clone = worktrees.fetched_clone(
+    clone = worktrees.cached_clone(
         worktrees.work_root(None), repo, (head,), worktrees.url_template(None)
     )
     return tuple(design_contract.resolve_at(clone, head, path) for path in manifests)

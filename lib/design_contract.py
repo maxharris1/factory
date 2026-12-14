@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import stat
 import struct
@@ -118,9 +119,17 @@ class Resolution:
         }
 
 
+def _split(url: str):
+    try:
+        return urlsplit(url)
+    except ValueError:
+        return None
+
+
 def is_private_link(url: str, private: bool = False) -> bool:
-    parts = urlsplit(url)
-    if private or parts.username or parts.password:
+    """A link Python cannot parse counts as private, so it is never kept."""
+    parts = _split(url)
+    if private or parts is None or parts.username or parts.password:
         return True
     params = parse_qsl(parts.query, keep_blank_values=True) + parse_qsl(parts.fragment, keep_blank_values=True)
     return any(key.lower() in _SIGNED_KEYS for key, _ in params)
@@ -176,12 +185,17 @@ def _scrub(value: object, withheld: frozenset[str]) -> object:
 
 
 def _is_link(value: str) -> bool:
-    return bool(urlsplit(value).netloc)
+    parts = _split(value)
+    return parts is None or bool(parts.netloc)
 
 
 def _asset_specs(boards: list[Mapping]) -> list[Mapping]:
     return [
-        spec for board in boards for spec in (board.get("assets") or {}).values() if isinstance(spec, Mapping)
+        spec
+        for board in boards
+        if isinstance(assets := board.get("assets"), Mapping)
+        for spec in assets.values()
+        if isinstance(spec, Mapping)
     ]
 
 
@@ -322,7 +336,11 @@ class _Board:
             return None
         if viewport is None or image is None:
             return None
-        surface = Rect(*(int(box[k]) for k in ("x", "y", "width", "height")))
+        try:
+            surface = Rect(*(int(box[k]) for k in ("x", "y", "width", "height")))
+        except (KeyError, TypeError, ValueError):
+            self.gap("invalid", "surface needs integer x, y, width and height", role="still")
+            return None
         if (
             min(surface.x, surface.y) < 0
             or surface.width <= 0
@@ -376,7 +394,10 @@ def resolve(manifest: Mapping, root: Path) -> Resolution:
     gaps: list[Gap] = []
     for spec in boards:
         board = _Board(spec, root, conflicts, withheld)
-        targets.extend(board.targets())
+        try:
+            targets.extend(board.targets())
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            board.gap("invalid", f"board is malformed ({type(exc).__name__})")
         gaps.extend(board.gaps)
     return Resolution(tuple(targets), tuple(gaps), withheld)
 
@@ -403,14 +424,18 @@ def _git(clone: Path, *args: str) -> bytes | None:
     return done.stdout if done.returncode == 0 else None
 
 
-def _repo_path(rel: str) -> bool:
-    return (
-        bool(rel)
-        and not rel.startswith(("/", "-"))
-        and not any(c in rel for c in "\\\0")
-        and ".." not in rel.split("/")
-        and not _is_link(rel)
-    )
+def _repo_path(rel: str) -> str | None:
+    """`rel` as Git names it, with `.` and empty segments dropped; None if it may leave the repository."""
+    if (
+        not rel
+        or rel.startswith(("/", "-"))
+        or any(c in rel for c in "\\\0")
+        or ".." in rel.split("/")
+        or _is_link(rel)
+    ):
+        return None
+    name = posixpath.normpath(rel)
+    return None if name == "." else name
 
 
 def _blob_at(clone: Path, commit: str, rel: str) -> bytes | None:
@@ -430,13 +455,13 @@ def _unresolved(kind: GapKind, board: str, detail: str) -> Resolution:
 
 
 def resolve_at(clone: Path, revision: str, manifest_path: str) -> Resolution:
-    if not _repo_path(manifest_path):
+    if (name := _repo_path(manifest_path)) is None:
         return _unresolved("inaccessible", manifest_path, f"{manifest_path} is not a path inside the repository")
     found = None if revision.startswith("-") else _git(clone, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
     if not found:
         return _unresolved("inaccessible", manifest_path, f"revision {revision} is not in the clone")
     commit = found.decode().strip()
-    raw = _blob_at(clone, commit, manifest_path)
+    raw = _blob_at(clone, commit, name)
     if raw is None:
         return _unresolved("missing", manifest_path, f"{manifest_path} does not exist at {revision}")
     try:
@@ -445,12 +470,14 @@ def resolve_at(clone: Path, revision: str, manifest_path: str) -> Resolution:
         return _unresolved("invalid", manifest_path, f"{manifest_path} is not JSON")
     if not isinstance(manifest, Mapping):
         return _unresolved("invalid", manifest_path, f"{manifest_path} is not a JSON object")
+    if not isinstance(manifest.get("boards", []), list):
+        return _unresolved("invalid", manifest_path, f"{manifest_path} boards is not a list")
     boards = [b for b in manifest.get("boards") or () if isinstance(b, Mapping)]
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for spec in _asset_specs(boards):
-            rel = str(spec.get("path") or "")
-            if _repo_path(rel) and (data := _blob_at(clone, commit, rel)) is not None:
+            rel = _repo_path(str(spec.get("path") or ""))
+            if rel is not None and (data := _blob_at(clone, commit, rel)) is not None:
                 try:
                     (root / rel).parent.mkdir(parents=True, exist_ok=True)
                     (root / rel).write_bytes(data)
