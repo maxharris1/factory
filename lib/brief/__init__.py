@@ -173,6 +173,7 @@ def render_brief(
             *([skills.section(router)] if router is not None else []),
             *(review.evidence_sections(detail, facts) if kind == "review" else []),
             *([ticket] if ticket is not None else []),
+            *_knowledge_sections(detail),
             *_quoted_sections(facts),
             *([decided] if decided is not None else []),
             _handoff(job, bot, kind, facts),
@@ -193,6 +194,19 @@ def render_brief(
         context_section(facts, context, context_ref, context_note, reviewer=kind == "review"),
     ]
     return "\n\n".join(part.rstrip() for part in parts) + "\n"
+
+
+def _knowledge_sections(detail: dict) -> list[str]:
+    from lib import role_context
+
+    packet = detail.get("role_context")
+    if not isinstance(packet, dict):
+        return []
+    try:
+        knowledge = role_context.read_knowledge(packet.get("knowledge"))
+    except ValueError as exc:
+        raise BriefError(f"invalid knowledge packet: {exc}") from exc
+    return [] if knowledge is None else [role_context.render_knowledge(knowledge)]
 
 
 def _quoted_sections(facts: dict) -> list[str]:

@@ -442,6 +442,7 @@ class LivePollSource:
         self._factory_cache: dict[str, FactoryConfig] = {}
         self._last_good_factory: dict[str, FactoryConfig] = {}
         self._last_good_context: dict[str, FactoryContext] = {}
+        self._trusted_factory: dict[str, tuple[str, str]] = {}
         self._factory_warned: dict[str, str] = {}
         self._ticket_cache: dict[tuple[str, str, str], TrackedTicket] = {}
         self.cycle_clock: CycleClock | None = None
@@ -2160,6 +2161,20 @@ class LivePollSource:
                 reason = str(exc) if isinstance(exc, PollSourceError) else _safe_reason(exc)
                 reads.append(FactoryRead(project.repo, None, reason or type(exc).__name__))
         return tuple(reads)
+
+    def trusted_factory_text(self, project: Project) -> tuple[str, str] | None:
+        """The commit at the project's factory_ref and factory.md read at that commit, or None
+        when the ref has no commit. The same factory_ref check as _factory; never a PR head."""
+        self._factory(project)
+        revision = self.github.branch_sha(project.repo, project.factory_ref)
+        if revision is None:
+            return None
+        identity = project.repo.lower()
+        cached = self._trusted_factory.get(identity)
+        if cached is None or cached[0] != revision:
+            cached = revision, self._content_text(project.repo, "factory.md", revision)
+            self._trusted_factory[identity] = cached
+        return cached
 
     def factory_context(self, project: Project) -> FactoryContext:
         """factory.md (front block and prose) from the project's factory_ref.

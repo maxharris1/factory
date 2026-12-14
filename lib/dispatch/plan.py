@@ -6,7 +6,7 @@ import posixpath
 import re
 import sqlite3
 import sys
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -52,6 +52,7 @@ from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
 if TYPE_CHECKING:
     from lib.feeder.template import IntakeTemplate
     from lib.orch_yml import Project
+    from lib.split_coverage import Claim
 
 
 _SPLIT_COHORT_LABEL = "factory:v2"
@@ -167,12 +168,16 @@ def _parent_design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
 _ParentContract = tuple[tuple[str, ...], tuple[str, ...], frozenset[str]]
 
 
+def _parent_body(ticket: TrackedTicket) -> str | None:
+    if ticket.issue_body is None and ticket.brief_comment is not None:
+        return _ticket_block(ticket.brief_comment.body)
+    return ticket.issue_body
+
+
 def _parent_contract(ticket: TrackedTicket) -> _ParentContract:
     from lib.feeder import parse_intake
 
-    body = ticket.issue_body
-    if body is None and ticket.brief_comment is not None:
-        body = _ticket_block(ticket.brief_comment.body)
+    body = _parent_body(ticket)
     if body is None:
         return (), (), frozenset()
     parent = parse_intake(body, ())
@@ -871,6 +876,25 @@ def _unowned(plan: QaPlan, children: Collection[QaPlan | None]) -> tuple[QaCheck
     return None
 
 
+def _requirement_gap(parent: Iterable[Claim], children: Iterable[Claim]) -> tuple[str, str] | None:
+    required: dict[str, set[str]] = {}
+    for claim in parent:
+        required.setdefault(claim.outcome_id, set()).update(claim.proof_ids)
+    if not required:
+        return None
+    carried: dict[str, set[str]] = {}
+    for claim in children:
+        carried.setdefault(claim.outcome_id, set()).update(claim.proof_ids)
+    for outcome in sorted(required):
+        if outcome not in carried:
+            return outcome, "missing"
+    for outcome in sorted(required):
+        if dropped := sorted(required[outcome] - carried[outcome]):
+            return outcome, f"proof dropped: {dropped[0]}"
+    unknown = sorted(carried.keys() - required.keys())
+    return (unknown[0], "unknown") if unknown else None
+
+
 def _child_contract_defect(
     contract: _ParentContract, number: int, part: SplitPart, child: IntakeTemplate, body: str
 ) -> str | None:
@@ -892,18 +916,25 @@ def _child_contract_defect(
     return None
 
 
+@dataclass(frozen=True)
+class _SplitCheck:
+    parts: tuple[SplitPart, ...] = ()
+    lost: str | None = None
+
+
 def _intake_split(
     ticket: TrackedTicket,
     plan_text: str,
     *,
     comment_id: str = "",
     plan_url: str = "",
-) -> tuple[SplitPart, ...]:
+) -> _SplitCheck:
     from lib.feeder import parse_intake
+    from lib.split_coverage import claims_from_child
 
     parts = split_parts(plan_text)
     if not parts:
-        return ()
+        return _SplitCheck()
     journeys = split_journeys(parts, _parent_journeys(ticket))
     design_refs = _parent_design_refs(ticket)
     contract = _parent_contract(ticket)
@@ -917,7 +948,7 @@ def _intake_split(
                 file=sys.stderr,
                 flush=True,
             )
-            return ()
+            return _SplitCheck()
         _, body = _render_split_child(
             ticket,
             contract=contract,
@@ -946,7 +977,7 @@ def _intake_split(
             file=sys.stderr,
             flush=True,
         )
-        return ()
+        return _SplitCheck()
     parent_qa = QaPlan.parse(ticket.brief_comment.body) if ticket.brief_comment is not None else None
     if parent_qa is not None:
         child_plans = [_child_qa_plan(parent_qa, child, body) for child, body in children]
@@ -958,8 +989,20 @@ def _intake_split(
                 file=sys.stderr,
                 flush=True,
             )
-            return ()
-    return parts
+            return _SplitCheck()
+    required = claims_from_child("parent", _parent_body(ticket) or "")
+    carried = (
+        claim for number, (_, body) in enumerate(children, 1) for claim in claims_from_child(f"part-{number}", body)
+    )
+    if (gap := _requirement_gap(required, carried)) is not None:
+        outcome, reason = gap
+        print(
+            f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split rejected: requirement-lost: {outcome} ({reason})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return _SplitCheck(lost=outcome)
+    return _SplitCheck(parts)
 
 
 @dataclass(frozen=True)
@@ -1116,7 +1159,7 @@ class PlanCoordinator:
         estimate = plan_estimate(plan_text)
         mapped = ac == "met" and estimate is not None
         over_size = self._plan_over_size(ticket, estimate, plan_deletions(plan_text)) if mapped else None
-        parts = (
+        check = (
             self._auto_split_parts(
                 ticket,
                 plan_text,
@@ -1124,7 +1167,7 @@ class PlanCoordinator:
                 plan_url=_comment_link(comment),
             )
             if mapped and over_size is not None
-            else ()
+            else _SplitCheck()
         )
         self.port._write_state_label(ticket, "plan-check")
         with self.connect() as connection:
@@ -1146,7 +1189,7 @@ class PlanCoordinator:
             ):
                 connection.commit()
                 return True, "stale-plan"
-            if parts:
+            if check.parts:
                 connection.execute(
                     """
                     UPDATE ticket_state SET paused_plan_text = ?, plan_estimate = ?
@@ -1166,7 +1209,7 @@ class PlanCoordinator:
                 return True, "auto-split"
             gap_count = int(state["plan_gap_count"])
             paused: dict[str, object] = {}
-            if mapped and over_size is not None:
+            if mapped and over_size is not None and check.lost is None:
                 next_state = "waiting-max"
                 outcome = "waiting-max-size"
                 paused = {
@@ -1186,7 +1229,7 @@ class PlanCoordinator:
                     generation=generation,
                     over_size=over_size,
                 )
-            elif mapped:
+            elif mapped and check.lost is None:
                 next_state = "building"
                 outcome = "queued-plan-build"
                 request = JobRequest(
@@ -1255,7 +1298,11 @@ class PlanCoordinator:
                             plan_round=2,
                             plan_mode=prior_mode,
                             plan_text=plan_text,
-                            unmapped=_unmapped(fields, plan_text),
+                            unmapped=(
+                                _unmapped(fields, plan_text)
+                                if check.lost is None
+                                else f"requirement {check.lost}"
+                            ),
                         ),
                     ),
                     dedupe_key=(
@@ -1368,9 +1415,9 @@ class PlanCoordinator:
         *,
         comment_id: str = "",
         plan_url: str = "",
-    ) -> tuple[SplitPart, ...]:
+    ) -> _SplitCheck:
         if ticket.factory.tickets != "github" or not ticket.intake_label:
-            return ()
+            return _SplitCheck()
         return _intake_split(ticket, plan_text, comment_id=comment_id, plan_url=plan_url)
 
     def _pending_split(self, ticket: TrackedTicket) -> _PendingSplit | None:
@@ -1528,7 +1575,7 @@ class PlanCoordinator:
                 pending.plan_text,
                 comment_id=comment_id,
                 plan_url=plan_url,
-            )
+            ).parts
             if not parts:
                 self._park_rejected_split(ticket, pending, plan_url)
                 return
@@ -1626,20 +1673,9 @@ class PlanCoordinator:
         self, ticket: TrackedTicket, estimate: int, deletions: int | None
     ) -> str | None:
         """Why the plan is over the line, or None when it is not."""
-        from lib.evidence.criteria import criteria_evidence
+        from lib.dispatch.detail import _ticket_criteria
 
-        criteria = len(
-            criteria_evidence(
-                issue_key=ticket.source_issue or ticket.ticket_id,
-                issue_url=ticket.ticket_url,
-                brief=ticket.brief_comment,
-                issue_body=ticket.issue_body,
-                pr_body=ticket.pr_body,
-                ready_starts_review=ticket.ready_starts_review,
-                pr_url=ticket.ticket_url,
-                limit=sys.maxsize,
-            ).criteria
-        )
+        criteria = len(_ticket_criteria(ticket, full=True).criteria)
         max_lines = ticket.factory.plan_max_lines
         max_criteria = ticket.factory.plan_max_criteria
         factor = ticket.factory.plan_padding_factor

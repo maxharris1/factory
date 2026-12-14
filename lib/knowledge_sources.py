@@ -180,19 +180,30 @@ def index_guidance(
             if reason != "missing" or path in requested:
                 findings.append((path, reason))
             continue
-        offset = 0
         if text.partition("\n")[0].strip() == "---":
             try:
-                _, body = split_front_matter(text)
+                split_front_matter(text)
             except ValueError:
                 findings.append((path, "invalid-front-matter"))
                 continue
-            offset = text.count("\n") - body.count("\n")
-            text = body
-        for line, headings, section in _sections(text):
-            digest = "sha256:" + sha256(section.encode()).hexdigest()
-            entries.append(GuidanceEntry(
-                repo, sources[path], path, offset + line, headings, section,
-                ClaimRevision(version=1, git_sha=revision, ref=ref, content_hash=digest),
-            ))
+        entries.extend(document_entries(repo, sources[path], path, text, revision=revision, ref=ref))
     return GuidanceIndex(tuple(entries), tuple(findings))
+
+
+def document_entries(
+    repo: str, scope: ClaimScope, path: str, text: str, *, revision: str, ref: str,
+) -> list[GuidanceEntry]:
+    """One trusted markdown document at one revision, split into its heading sections."""
+    offset = 0
+    if text.partition("\n")[0].strip() == "---":
+        _, body = split_front_matter(text)
+        offset = text.count("\n") - body.count("\n")
+        text = body
+    entries = []
+    for line, headings, section in _sections(text):
+        digest = "sha256:" + sha256(section.encode()).hexdigest()
+        entries.append(GuidanceEntry(
+            repo, scope, path, offset + line, headings, section,
+            ClaimRevision(version=1, git_sha=revision, ref=ref, content_hash=digest),
+        ))
+    return entries

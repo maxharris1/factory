@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+
 from lib.brief.common import (
     QUESTIONS_LINES,
+    REQUIREMENT,
     Lead,
     answers_lines,
     detail_of,
+    exact_code_span,
     journey_lines,
     read_ticket_line,
     resume_lines,
@@ -79,14 +83,39 @@ def _first_plan_lines(facts: dict) -> list[str]:
     if facts["plan_round"] != 2:
         return []
     lines = []
-    if facts["unmapped"]:
+    unmapped = facts["unmapped"]
+    if unmapped and unmapped.startswith(REQUIREMENT):
         lines.append(
-            f"The first plan left `{facts['unmapped']}` unmapped. Map it, and keep what the "
+            f"The first plan's split does not carry {_requirement_ref(unmapped.removeprefix(REQUIREMENT))} "
+            "as the ticket maps it. Copy the ticket's `(req: <id>, proof: <id>)` tags into the parts that own them, "
+            "add no ID the ticket does not name, and keep what the first plan already mapped."
+        )
+    elif unmapped:
+        lines.append(
+            f"The first plan left `{unmapped}` unmapped. Map it, and keep what the "
             "first plan already mapped."
         )
     if facts["plan_text"]:
         lines.append("The first plan is quoted in the First plan section below.")
     return lines
+
+
+# Longest requirement ID a correction quotes; split_coverage IDs have no length cap of their own.
+_REQUIREMENT_LIMIT = 128
+_REQUIREMENT_PREFIX = 64
+
+
+def _requirement_ref(requirement: str) -> str:
+    if requirement.isprintable() and requirement == requirement.strip() and len(requirement) <= _REQUIREMENT_LIMIT:
+        return f"requirement {exact_code_span(requirement)}"
+    prefix = "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode() for ch in requirement[:_REQUIREMENT_PREFIX]
+    )
+    digest = hashlib.sha256(requirement.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return (
+        f"the requirement whose ID begins {exact_code_span(prefix)} "
+        f"({len(requirement)} characters, SHA-256 `{digest}`)"
+    )
 
 
 def handoff(bot: str, facts: dict) -> tuple[str, str]:

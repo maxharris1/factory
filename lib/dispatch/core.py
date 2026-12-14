@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from lib.dispatch.bookkeeping import LockLedger
 from lib.dispatch.cycle_clock import cycle_alarms
@@ -111,6 +112,9 @@ from lib.job_state import JobStateConfig
 from lib.orch_yml import Approvals, Project
 from lib.queue import QueueError, SQLiteJobQueue
 
+if TYPE_CHECKING:
+    from lib.role_context import KnowledgeSources
+
 
 def _routing_unavailable(ticket: TrackedTicket, error: RoutingConfigError) -> RoutingUnavailable:
     return RoutingUnavailable(
@@ -158,6 +162,7 @@ class DispatcherBase:
         security_scans: bool = False,
         change_classifications: bool = False,
         policy_roots: Mapping[str, Path] | None = None,
+        knowledge: Callable[[TrackedTicket], KnowledgeSources | None] | None = None,
     ):
         if state_path.resolve() != queue.path.resolve():
             raise QueueError("dispatcher state and queue must use one database")
@@ -200,6 +205,7 @@ class DispatcherBase:
         self.security_scans = security_scans
         self.change_classifications = change_classifications
         self.policy_roots = {repo.lower(): path for repo, path in (policy_roots or {}).items()}
+        self.knowledge = knowledge
         self.approvals = approvals if approvals is not None else Approvals()
         self.refused_harnesses = frozenset(refused_harnesses)
         self.ci_logs = ci_logs

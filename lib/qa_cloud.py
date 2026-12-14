@@ -30,7 +30,7 @@ from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
 from typing import IO, Literal, Protocol, get_args
 
-from lib import attention, device_pool, job_detail, lane_limit, live_settings, telemetry
+from lib import attention, device_pool, job_detail, lane_limit, live_settings, qa_exploration, telemetry
 from lib.browser_stream import FrameStore
 from lib.brief.qa import (
     AFTER_SCREENSHOT, PASS_OUTPUT, SCENARIO_MARKER_CAP, LaneFacts, Scenario, pack_ids, render_qa_brief,
@@ -44,7 +44,7 @@ from lib.linear_upload import UPLOAD_CAP_BYTES, LinearClient, LinearError, rende
 from lib.machines_yml import MachinesConfig, load_machines_yml, orch_host
 from lib.orch_yml import QaStorage
 from lib.queue import QA_RECIPIENT, Job, SQLiteJobQueue, claim_order, job_from_row
-from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit
+from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit, canonical_path
 from lib.qa_env_manifest import EnvironmentManifest, scope_for_lane
 from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, PendingBundle, collect, lane_dir, record_evidence_dir, recycle,
@@ -59,6 +59,7 @@ from lib.qa_storage import (
     CHECKPOINT_IMAGE_CAP, CHECKPOINT_NOTE_CAP, LIVE_DIR, LaneLinks, Storage, StorageError, lane_prefix, links_for_lane,
     pack_key, run_prefix,
 )
+from lib.role_context import KnowledgeContext, read_knowledge
 
 SliceKind = Literal["head", "regression", "base-check"]
 Result = Literal["PASS", "PARTIAL", "FAIL", "BLOCKED"]
@@ -794,6 +795,8 @@ class Detail:
     new: tuple[str, ...]
     base_commit: str | None = None
     design_refs: tuple[str, ...] = ()
+    knowledge: KnowledgeContext | None = None
+    exploration: object = None
 
     @classmethod
     def of(cls, raw: Mapping) -> Detail:
@@ -811,6 +814,8 @@ class Detail:
             new=tuple(raw.get("new") or ()),
             base_commit=base_commit if isinstance(base_commit, str) and base_commit else None,
             design_refs=tuple(ref for ref in raw.get("design_refs") or () if isinstance(ref, str) and ref),
+            knowledge=read_knowledge(raw.get("knowledge")),
+            exploration=raw.get("exploration"),
         )
 
 
@@ -907,6 +912,62 @@ def rejection(lane: LaneRow, result: object, verify: str | None) -> str | None:
     if any((item.get("cause") in causes) != (item["result"] == "failed") for item in scenarios):
         return "wrong-cause"
     return None
+
+
+_DRIFT = ("none", "advisory", "beyond-tolerance")
+
+
+def visual_claims(result: dict, detail: Detail, manifest: Mapping) -> dict:
+    mismatched = {canonical_path(e["path"]) for e in _manifest_entries(manifest.get("mismatches"))}
+    collected = {
+        canonical_path(e["path"]): (e.get("sha256"), e.get("size"))
+        for e in _manifest_entries(manifest.get("files"))
+        if canonical_path(e["path"]) not in mismatched
+    }
+    scenarios = []
+    for item in result["scenarios"]:
+        target = detail.live.get(qa_id(item["id"]), {}).get("target")
+        stored = {k: v for k, v in item.items() if k != "visual"}
+        if target is not None:
+            stored["visual"] = _visual(item, target, collected)
+        scenarios.append(stored)
+    return {**result, "scenarios": scenarios}
+
+
+def _manifest_entries(raw: object) -> list[Mapping]:
+    if not isinstance(raw, list):
+        return []
+    return [e for e in raw if isinstance(e, dict) and isinstance(e.get("path"), str)]
+
+
+def _screenshot_backed(item: Mapping, collected: Mapping[str, tuple[object, object]]) -> bool:
+    path = f"{item['id']}/{AFTER_SCREENSHOT}"
+    receipts = [
+        (e.get("sha256"), e.get("size"))
+        for e in _manifest_entries(item.get("artifacts"))
+        if canonical_path(e["path"]) == path
+    ]
+    if path not in collected:
+        return False
+    size = collected[path][1]
+    return type(size) is int and size > 0 and receipts == [collected[path]]
+
+
+def _visual(item: Mapping, target: Mapping, collected: Mapping[str, tuple[object, object]]) -> dict:
+    claim = item.get("visual")
+    name = f"{target['board']}/{target['state']}"
+    compared = (
+        "unavailable" not in target
+        and _screenshot_backed(item, collected)
+        and isinstance(claim, dict)
+        and claim.get("target") == name
+        and claim.get("comparison") == "compared"
+        and claim.get("drift") in _DRIFT
+    )
+    drift = claim["drift"] if compared else "none"
+    if drift == "beyond-tolerance" and target.get("fidelity") == "directional":
+        drift = "advisory"
+    return {"target": name, "comparison": "compared" if compared else "unavailable", "drift": drift}
 
 
 def newest(rows: Sequence[LaneRow]) -> dict[int, LaneRow]:
@@ -1556,7 +1617,7 @@ class QaWorker:
 
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
         manifest = self.environment_manifest(plan, row, runner) if self.environment_manifest is not None else None
-        view = None
+        view = scoped = None
         if manifest is not None:
             scoped = scope_for_lane(
                 manifest, lane=row.lane_id, run_id=row.run_id, runner=runner, origin="dispatched",
@@ -1584,11 +1645,20 @@ class QaWorker:
             links=links,
             design_refs=plan.detail.design_refs,
             environment_manifest=view,
+            knowledge=plan.detail.knowledge,
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
+        brief = render_qa_brief(facts, runner)
+        offer = qa_exploration.offer(
+            qa_exploration.config(plan.detail.exploration), scenarios, scoped, plan.qa, kind=row.kind
+        )
+        if isinstance(offer, qa_exploration.Offer):
+            brief = qa_exploration.with_exploration(
+                brief, qa_exploration.brief_section(offer, plan.qa.timeout_minutes)
+            )
         return Lane(
             lane_id=row.lane_id,
-            brief=render_qa_brief(facts, runner),
+            brief=brief,
             repo=facts.repo,
             base_ref=plan.factory.base_branch,
             environment_name=config.environment,
@@ -1918,7 +1988,9 @@ class QaWorker:
             return False
         if release:
             self._release(row, exit_code=0)
-        self._close(row, "reported", None, result=result)
+        folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
+        manifest = json.loads((folder / MANIFEST_NAME).read_bytes())
+        self._close(row, "reported", None, result=visual_claims(result, plan.detail, manifest))
         return True
 
     def _release(self, row: LaneRow, *, exit_code: int | None = None) -> None:

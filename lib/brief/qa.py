@@ -5,7 +5,7 @@ import re
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from lib.brief.common import _REPO, _SKILL, _URL, BriefError, code_span, fenced
 from lib.design_contract import MODES
@@ -14,6 +14,9 @@ from lib.pstack_pin import FACTORY_DIR
 from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.qa_env_manifest import MANIFEST_ORIGINS, valid_scratch_path
 from lib.qa_storage import PASS_OUTPUT, LaneLinks, UploadLink, pack_key
+
+if TYPE_CHECKING:
+    from lib.role_context import KnowledgeContext
 
 LaneKind = Literal["head", "regression", "base-check"]
 
@@ -61,6 +64,7 @@ class LaneFacts:
     links: LaneLinks
     design_refs: tuple[str, ...] = ()
     environment_manifest: Mapping[str, object] | None = None
+    knowledge: KnowledgeContext | None = None
 
 
 def design_ref_ok(ref: str) -> bool:
@@ -128,6 +132,7 @@ def render_qa_brief(facts: LaneFacts, runner: str) -> str:
         _health(facts),
         _driving(facts),
         _scenarios(facts),
+        *([_knowledge(facts.knowledge)] if facts.knowledge is not None else []),
         *([_visual(facts)] if facts.design_refs else []),
         *([_targets(facts)] if any(s.target is not None for s in facts.scenarios) else []),
         _packs(facts),
@@ -142,6 +147,12 @@ def render_qa_brief(facts: LaneFacts, runner: str) -> str:
         _never(facts),
     ]
     return "\n\n".join(section.rstrip() for section in sections) + "\n"
+
+
+def _knowledge(knowledge: KnowledgeContext) -> str:
+    from lib.role_context import render_knowledge
+
+    return render_knowledge(knowledge)
 
 
 def _check(facts: LaneFacts, runner: str) -> None:
@@ -483,10 +494,15 @@ def _targets(facts: LaneFacts) -> str:
         "(width and height in CSS pixels) and keep it for the whole scenario. A scenario with no target runs "
         "at the default viewport.\n\n"
         + read
-        + f"Compare the scenario's `{AFTER_SCREENSHOT}` with the target's still, where `surface` places the "
-        "viewport inside the still and `fidelity` and `constraints` say how close it must be. Report material "
-        "drift in that scenario's `observed` text and as a `[follow-up]` finding. A target is advisory: it never "
-        "replaces or changes the scenario's binding `pass_test` or its result.\n\n"
+        + "The scenario's `pass_test` is the only binding claim. When it makes a spatial claim, such as a "
+        "position, an order or a size at a viewport, judge it from the `pass_test` alone, whatever the target "
+        "shows. A target is advisory: it never replaces or changes the `pass_test` or the scenario's result.\n\n"
+        f"Compare the scenario's `{AFTER_SCREENSHOT}` with the target's still, where `surface` places the "
+        "viewport inside the still and `fidelity` and `constraints` say how close it must be. When `fidelity` is "
+        "`directional`, report drift in `observed` only, never as a finding. When it is `exact` or `adaptive`, "
+        "drift beyond `constraints.tolerance_px` is a `[follow-up]` finding that names the target.\n\n"
+        "Fill the scenario's `visual` entry. Set `comparison` to `compared` only when you viewed both the saved "
+        f"`{AFTER_SCREENSHOT}` and the target's still; otherwise set it to `unavailable` and `drift` to `none`.\n\n"
         "A target with `unavailable` has no viewport or assets: run the scenario at the default viewport and say "
         "in `observed` that its target was unavailable and why. An unavailable target, or an asset git cannot "
         "read, is never a reason for `BLOCKED` or a failed scenario."
@@ -631,6 +647,11 @@ def _result(facts: LaneFacts, kind: _Kind) -> str:
                     for name in scenario.save
                 ],
                 "observed": "<observed result, including counterevidence or unreachable reference>",
+                **({"visual": {
+                    "target": f"{scenario.target['board']}/{scenario.target['state']}",
+                    "comparison": "<compared|unavailable>",
+                    "drift": "<none|advisory|beyond-tolerance>",
+                }} if scenario.target is not None else {}),
                 "findings": [
                     {
                         "tag": "<[blocking]|[follow-up]>",
