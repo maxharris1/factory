@@ -3,12 +3,15 @@ from __future__ import annotations
 import json
 import math
 import re
+import sqlite3
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime
 from functools import cache
+from pathlib import Path
 from types import UnionType
-from typing import TYPE_CHECKING, Literal, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Literal, Union, get_args, get_origin, get_type_hints
 
 from lib import intent_snapshot
 from lib.dispatch.qa import QaEvidence
@@ -17,6 +20,14 @@ from lib.evidence.ci import CIJobLog
 from lib.evidence.findings import Finding
 from lib.factory_md import CheckCommand
 from lib.intent_snapshot import IntentSnapshot
+from lib.knowledge_retrieval import (
+    KnowledgeIndexFormatError,
+    KnowledgeIndexMissingError,
+    RetrievalRequest,
+    _truncate_snippet,
+    retrieve,
+)
+from lib.project_identity import normalize_repo
 from lib.ticket_memory import Kind as MemoryKind
 from lib.update_check import RebaseScope, UpdateScope
 
@@ -25,11 +36,19 @@ if TYPE_CHECKING:
     from lib.evidence.findings import FindingsEvidence
     from lib.evidence.instructions import InstructionsEvidence
     from lib.evidence.receipt import EvidenceReceipt
+    from lib.knowledge_claims import ClaimResolutionQuery
+    from lib.knowledge_sources import GuidanceEntry
+    from lib.knowledge_store import KnowledgeStore
+    from lib.project_identity import ProjectIdentityRegistry
     from lib.ticket_memory import TicketMemory
 
 VERSION = 1
 DEFAULT_MAX_BYTES = 20_000
 Role = Literal["plan", "build", "fix", "review"]
+KnowledgeRole = Literal["plan", "build", "fix", "review", "qa"]
+KnowledgeReason = Literal["required-policy", "retrieved", "trusted-fallback"]
+FallbackReason = Literal["no-index", "stale-index", "budget-overflow"]
+_RETRIEVAL_ROLE = {"plan": "builder", "build": "builder", "fix": "builder", "review": "reviewer", "qa": "qa"}
 
 
 @dataclass(frozen=True)
@@ -151,6 +170,24 @@ class CanonicalFacts:
 
 
 @dataclass(frozen=True)
+class KnowledgeFact:
+    ref_id: str
+    reason: KnowledgeReason
+    snippet: str
+    links: tuple[str, ...]
+    bytes: int
+
+
+@dataclass(frozen=True)
+class KnowledgeContext:
+    facts: tuple[KnowledgeFact, ...] = ()
+    fallback: FallbackReason | None = None
+    omitted: int = 0
+    withheld: int = 0
+    bytes: int = 0
+
+
+@dataclass(frozen=True)
 class RoleContext:
     role: Role
     intent: IntentSnapshot
@@ -164,6 +201,7 @@ class RoleContext:
     memory_notes: tuple[AttemptRecord, ...] = ()
     truncated: bool = False
     omissions: tuple[str, ...] = ()
+    knowledge: KnowledgeContext | None = None
 
 
 @dataclass(frozen=True)
@@ -287,6 +325,111 @@ def attach_evidence(
     return _fit_budget(replace(context, fix_delta=target), max_bytes)
 
 
+def _fact(ref_id: str, reason: KnowledgeReason, snippet: str, links: tuple[str, ...]) -> KnowledgeFact:
+    return KnowledgeFact(ref_id, reason, snippet, links, len(f"{snippet} ({', '.join(links)})".encode()))
+
+
+def _with_facts(knowledge: KnowledgeContext, facts: Sequence[KnowledgeFact]) -> KnowledgeContext:
+    return replace(knowledge, facts=tuple(facts), bytes=sum(fact.bytes for fact in facts))
+
+
+def _guidance_fact(
+    entry: GuidanceEntry, reason: KnowledgeReason, trusted_revisions: Mapping[str, str]
+) -> KnowledgeFact | None:
+    if trusted_revisions.get(normalize_repo(entry.repo)) != entry.revision.git_sha.lower():
+        return None
+    snippet = " ".join(entry.text.split()) if reason == "required-policy" else _truncate_snippet(entry.text)
+    return _fact(entry.anchor, reason, snippet, (entry.anchor,))
+
+
+def _index_is_stale(index_path: Path, repos: set[str], trusted_revisions: Mapping[str, str]) -> bool:
+    with closing(sqlite3.connect(f"{index_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        rows = conn.execute("SELECT DISTINCT repo, lower(revision_sha) FROM docs WHERE kind = 'guidance'").fetchall()
+    indexed: dict[str, set[str]] = {}
+    for repo, sha in rows:
+        indexed.setdefault(repo, set()).add(sha)
+    return any(indexed.get(repo) != {trusted_revisions.get(repo)} for repo in repos)
+
+
+def select_knowledge(
+    role: KnowledgeRole,
+    *,
+    query: ClaimResolutionQuery,
+    text: str,
+    index_path: Path | str,
+    store: KnowledgeStore,
+    registry: ProjectIdentityRegistry,
+    trusted_revisions: Mapping[str, str],
+    trusted: Sequence[GuidanceEntry] = (),
+    required: Sequence[GuidanceEntry] = (),
+    now: datetime | None = None,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> KnowledgeContext:
+    request = RetrievalRequest(query, _RETRIEVAL_ROLE[role], text, 0, trusted_revisions)
+    revisions = request.trusted_revisions
+    facts = []
+    for entry in required:
+        fact = _guidance_fact(entry, "required-policy", revisions)
+        if fact is None:
+            raise ValueError(f"required policy {entry.anchor} is not at a trusted revision")
+        facts.append(fact)
+    knowledge = _with_facts(KnowledgeContext(), facts)
+    seen = {fact.ref_id for fact in facts}
+
+    def fits(candidate: KnowledgeContext) -> bool:
+        return len(_encoded(candidate)) <= max_bytes
+
+    path = Path(index_path)
+    packet = None
+    fallback: FallbackReason = "no-index"
+    if path.exists():
+        try:
+            if _index_is_stale(path, {normalize_repo(e.repo) for e in (*trusted, *required)}, revisions):
+                fallback = "stale-index"
+            else:
+                room = max(0, max_bytes - len(_encoded(knowledge)))
+                request = replace(request, budget_chars=room)
+                packet = retrieve(request, index_path=path, store=store, registry=registry, now=now)
+        except KnowledgeIndexMissingError:
+            pass
+        except (KnowledgeIndexFormatError, sqlite3.DatabaseError):
+            fallback = "stale-index"
+    if packet is not None:
+        retrieved = [fact for fact in packet.facts if fact.ref_id not in seen]
+        if role in ("review", "qa") and any(fact.kind == "claim" for fact in retrieved):
+            inferred = {
+                claim.claim_id for claim in store.read(query, registry=registry, now=now).active
+                if claim.source.kind == "agent_inference"
+            }
+            kept = [fact for fact in retrieved if fact.ref_id not in inferred]
+            knowledge = replace(knowledge, withheld=len(retrieved) - len(kept))
+            retrieved = kept
+        selected = (*facts, *(_fact(f.ref_id, "retrieved", f.snippet, f.links) for f in retrieved))
+        candidate = replace(_with_facts(knowledge, selected), omitted=packet.omitted)
+        if (retrieved or not packet.omitted) and fits(candidate):
+            return candidate
+        fallback = "budget-overflow"
+
+    knowledge = replace(knowledge, fallback=fallback)
+    for entry in trusted:
+        fact = _guidance_fact(entry, "trusted-fallback", revisions)
+        if fact is None or fact.ref_id in seen:
+            continue
+        candidate = _with_facts(knowledge, (*knowledge.facts, fact))
+        if fits(candidate):
+            knowledge = candidate
+            seen.add(fact.ref_id)
+        else:
+            knowledge = replace(knowledge, omitted=knowledge.omitted + 1)
+    return knowledge
+
+
+def inject_knowledge(context: RoleContext, *, max_bytes: int = DEFAULT_MAX_BYTES, **selection) -> RoleContext:
+    room = max_bytes - len(_encoded(replace(context, knowledge=None))) + len(b"null")
+    knowledge = select_knowledge(context.role, max_bytes=room, **selection)
+    return _fit_budget(replace(context, knowledge=knowledge), max_bytes)
+
+
 def _json_value(value):
     if isinstance(value, IntentSnapshot):
         return intent_snapshot.to_record(value)
@@ -316,6 +459,12 @@ def _fit_budget(context: RoleContext, max_bytes: int) -> RoleContext:
     if fits():
         return context
 
+    knowledge = context.knowledge
+    if knowledge and any(fact.reason != "required-policy" for fact in knowledge.facts):
+        required = [fact for fact in knowledge.facts if fact.reason == "required-policy"]
+        dropped = len(knowledge.facts) - len(required)
+        knowledge = replace(_with_facts(knowledge, required), omitted=knowledge.omitted + dropped)
+        context = omit("knowledge", knowledge=knowledge)
     if context.planner and context.planner.prior_plan:
         context = omit("prior_plan", planner=replace(context.planner, prior_plan=None))
     if context.obligations and context.obligations.plan_text:
@@ -363,7 +512,7 @@ _schema = cache(get_type_hints)
 def _decode(expected, value: object):
     origin = get_origin(expected)
     args = get_args(expected)
-    if origin is UnionType and len(args) == 2 and args[1] is type(None):
+    if origin in (UnionType, Union) and len(args) == 2 and args[1] is type(None):
         return None if value is None else _decode(args[0], value)
     if origin is tuple and isinstance(value, list):
         return tuple(_decode(args[0], item) for item in value)
@@ -400,7 +549,7 @@ def read_record(record: Mapping[str, object]) -> RoleContext:
         raise ValueError("missing versioned intent")
     raw = dict(intent)
     del raw["version"]
-    context = _decode(RoleContext, {**record, "intent": raw})
+    context = _decode(RoleContext, {"knowledge": None, **record, "intent": raw})
     if context.intent != intent_snapshot.read_record(intent):
         raise ValueError("invalid intent revision")
     if any(r.status not in ("accepted", "conflict") for r in context.intent.decisions):
@@ -417,6 +566,8 @@ def read_record(record: Mapping[str, object]) -> RoleContext:
         a.kind == "failed-approach" for a in context.memory_notes
     ):
         raise ValueError("invalid memory grouping")
+    if context.knowledge and context.knowledge.bytes != sum(fact.bytes for fact in context.knowledge.facts):
+        raise ValueError("inconsistent knowledge bytes")
     if context.truncated != bool(context.omissions):
         raise ValueError("inconsistent truncation status")
     for identity in context.evidence_identities:
