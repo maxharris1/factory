@@ -375,7 +375,7 @@ def test_brief_only_errors_keep_the_verdict_form_and_name_the_orchestrator(
     assert f"Mode: `{mode}`" in task(brief)
     assert brief.count("no PR edit can fix") == 1
     assert brief.count("put `Owner: brief.` after `f-<n>.`") == 1
-    assert "explain why no PR edit can fix it" in brief
+    assert "cite the exact text and explain why no PR edit can fix it" in brief
     assert "The orchestrator corrects trusted briefs. Never ask the builder to edit one." in brief
     tags = "`[blocking]`, `[follow-up]` or `[minor]`" if filing else "`[blocking]` or `[minor]`"
     assert f"The tag is one of {tags}" in brief

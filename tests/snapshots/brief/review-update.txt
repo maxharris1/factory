@@ -15,7 +15,7 @@ Mode: `update-check`. This head merges the base branch into an already-reviewed 
 5. Pick `ac` and the verdict by the definitions in the Review rules below. Omit inapplicable `repeat=` and `unsat=`. Post on the reviewed head. Do not push to the PR.
 
 ## Proof
-The verdict names each `ac-<n>` and who can fix each finding. For a brief-only error, put `Owner: brief.` after `f-<n>.`, cite the text and explain why no PR edit can fix it. The orchestrator corrects trusted briefs. Never ask the builder to edit one.
+The verdict names each `ac-<n>` and who can fix each finding. For a brief-only error, put `Owner: brief.` after `f-<n>.`, cite the exact text and explain why no PR edit can fix it. The orchestrator corrects trusted briefs. Never ask the builder to edit one.
 
 ## Job
 - action: review
@@ -131,7 +131,7 @@ Mode: `update-check`. This head merges the base branch into an already-reviewed 
 5. Pick `ac` and the verdict by the definitions in the Review rules below. Omit inapplicable `repeat=` and `unsat=`. Post on the reviewed head. Do not push to the PR.
 
 ## Proof
-The verdict names each `ac-<n>` and who can fix each finding. For a brief-only error, put `Owner: brief.` after `f-<n>.`, cite the text and explain why no PR edit can fix it. The orchestrator corrects trusted briefs. Never ask the builder to edit one.
+The verdict names each `ac-<n>` and who can fix each finding. For a brief-only error, put `Owner: brief.` after `f-<n>.`, cite the exact text and explain why no PR edit can fix it. The orchestrator corrects trusted briefs. Never ask the builder to edit one.
 
 ## Job
 - action: review

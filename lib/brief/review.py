@@ -97,7 +97,7 @@ _QA_GATE_OUTCOMES = {
 }
 _PROOF = (
     "The verdict names each `ac-<n>` and who can fix each finding. For a brief-only error, "
-    "put `Owner: brief.` after `f-<n>.`, cite the text and explain why no PR edit can fix it. "
+    "put `Owner: brief.` after `f-<n>.`, cite the exact text and explain why no PR edit can fix it. "
     "The orchestrator corrects trusted briefs. Never ask the builder to edit one.",
 )
 
