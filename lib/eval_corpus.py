@@ -315,7 +315,6 @@ INCLUSION = (
     "a feeder row last refreshed after the cutoff has an unknown kind and touches, so an outcome it could settle "
     "as a follow-up or as a closer file overlap is unknown (undated)",
 )
-_ADMINISTRATIVE = frozenset({"split-parent", "abandoned"})
 _EXPOSURE = ("factory_revision", "skills_lock_sha", "brief_template_hash")
 _DIGEST = re.compile(r"[0-9a-f]{7,64}")
 
@@ -430,7 +429,7 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
             for key, at in all_ships.items()
             if window.contains(at)
             and at <= end
-            and (key not in tickets or tickets[key].state not in _ADMINISTRATIVE)
+            and (key not in tickets or tickets[key].state not in report_measures.ADMINISTRATIVE)
         }
         merged_at = {
             key: next(at for state, at in rows if state == "merged")
