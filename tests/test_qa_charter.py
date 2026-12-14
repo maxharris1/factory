@@ -165,7 +165,10 @@ READ_ONLY_LISTS = [
     "table of edits that change a viewer's role",
     "read-only feed of admins who update permissions",
     "browse the results the editor saves each day",
+    "read only listing of change requests from a viewer",
+    "read-only listing of change requests from a viewer",
 ]
+MUTATING = {"list-change-while-scrolled"} | {probe.id for probe in CATALOG if probe.trait in {"save", "role"}}
 
 
 @pytest.mark.parametrize("target", READ_ONLY_LISTS)
@@ -180,13 +183,19 @@ def test_a_read_only_list_never_selects_a_write_probe(target: str) -> None:
 
     assert result.action == "unresolved"
     assert [probe.trait for probe in result.probes] == ["list", "list", "list"]
+    assert not MUTATING & {probe.id for probe in result.probes}
     assert {probe.kind for probe in result.probes} == {"boundary", "recovery", "state-transition"}
     assert {probe.trait for probe in CATALOG if probe.id in dict(result.excluded)} <= {"list"}
 
 
 @pytest.mark.parametrize("target", READ_ONLY_LISTS)
 def test_the_caller_resolves_an_ambiguous_target(target: str) -> None:
-    intent = replace(LIST, target=target, fixtures=frozenset({"viewer-account", "long-list"}))
+    intent = replace(
+        LIST,
+        target=target,
+        consequences=frozenset({"unauthorized-access"}),
+        fixtures=frozenset({"viewer-account", "long-list"}),
+    )
 
     read = charter(replace(intent, action="read"), Budget(MAX_PROBES))
     write = charter(replace(intent, action="write"), Budget(MAX_PROBES))
@@ -195,6 +204,17 @@ def test_the_caller_resolves_an_ambiguous_target(target: str) -> None:
     assert {probe.trait for probe in read.probes} == {"list"}
     assert write.action == "write"
     assert {probe.trait for probe in write.probes} - {"list"}
+
+
+@pytest.mark.parametrize("action", ["read", None])
+@pytest.mark.parametrize("intent", [LIST, *(replace(LIST, target=target) for target in READ_ONLY_LISTS)])
+def test_only_a_write_action_selects_a_probe_that_mutates(intent: Intent, action: str | None) -> None:
+    result = charter(replace(intent, action=action), Budget(MAX_PROBES))
+
+    assert result.action != "write"
+    assert not MUTATING & {probe.id for probe in result.probes}
+    assert ("list-change-while-scrolled", "needs a write action") in result.excluded
+    assert {probe.kind for probe in result.probes} == KINDS
 
 
 def test_a_read_action_keeps_write_probes_out_of_an_unambiguous_write() -> None:
@@ -233,6 +253,7 @@ def test_a_read_action_keeps_write_probes_out_of_an_unambiguous_write() -> None:
             (
                 ("list-load-failure", "needs fixture network-fault"),
                 ("list-page-edge", "over budget"),
+                ("list-refresh-while-scrolled", "over budget"),
                 ("list-empty", "over budget"),
             ),
         ),
