@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, replace
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
 from lib.knowledge_claims import (
@@ -12,6 +14,7 @@ from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimId,
     ClaimResolutionQuery,
+    ClaimResolutionResult,
     ClaimRevision,
     ClaimState,
     InvalidClaimError,
@@ -25,20 +28,24 @@ from lib.knowledge_claims import (
     _validate_utc,
 )
 from lib.knowledge_claims import claim_id as validate_claim_id
+from lib.knowledge_sources import GuidanceEntry, index_guidance
 from lib.knowledge_store import (
     KnowledgeMigrationError,
     KnowledgeStore,
     KnowledgeStoreError,
     claim_fingerprint,
 )
-from lib.orch_yml import APP_BOTS, OrchConfig, approvals
+from lib.orch_yml import APP_BOTS, OrchConfig, Project, approvals
 from lib.project_identity import (
     ProjectId,
     ProjectIdentityError,
     ProjectIdentityRegistry,
     RepoKey,
+    normalize_repo,
 )
 from lib.project_identity import project_id as validate_project_id
+from lib.project_manifest import ProjectManifest
+from lib.project_rules import FactoryRead
 
 CallerRole = Literal["operator", "driver"]
 ErrorCode = Literal[
@@ -48,6 +55,7 @@ ErrorCode = Literal[
     "invalid-scope",
     "store-unavailable",
     "schema-mismatch",
+    "guidance-unavailable",
 ]
 FreshnessState = Literal["no-expiry", "valid-until-expiry", "expired"]
 _LINEAR_PREFIX = "linear:"
@@ -107,16 +115,57 @@ class ClaimInspection:
     why_current: WhyCurrent | None
 
 
+def _normalize_guidance_paths(value: object, field: str) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(value, Iterable):
+        raise KnowledgeCommandError("invalid-scope", f"{field} must be an iterable of strings")
+    items = list(value)
+    if any(not isinstance(item, str) for item in items):
+        raise KnowledgeCommandError("invalid-scope", f"{field} must be an iterable of strings")
+    if isinstance(value, AbstractSet):
+        return tuple(sorted(items))
+    return tuple(items)
+
+
+@dataclass(frozen=True)
+class GuidanceRequest:
+    checkout: Path
+    project: Project
+    factory: FactoryRead
+    manifest: ProjectManifest
+    changed_files: tuple[str, ...] = ()
+    documents: tuple[str, ...] = ()
+    permitted_paths: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for field in ("changed_files", "documents", "permitted_paths"):
+            object.__setattr__(self, field, _normalize_guidance_paths(getattr(self, field), field))
+
+
+@dataclass(frozen=True)
+class GuidanceInspection:
+    entry: GuidanceEntry
+    anchor: str
+    scope_match: str
+    factory_ref: str
+    git_sha: str
+
+
 @dataclass(frozen=True)
 class InspectionResult:
     project_id: ProjectId
     repo: str | None
     evaluated_at: datetime
     claims: tuple[ClaimInspection, ...]
+    guidance: tuple[GuidanceInspection, ...] = ()
+    guidance_findings: tuple[tuple[str, str], ...] = ()
 
 
 def _untrusted() -> KnowledgeCommandError:
     return KnowledgeCommandError("untrusted-caller", "caller is not authorized for knowledge commands")
+
+
+def _guidance_unavailable() -> KnowledgeCommandError:
+    return KnowledgeCommandError("guidance-unavailable", "trusted guidance is not available")
 
 
 def _eligibility(config: OrchConfig, caller: str) -> tuple[
@@ -301,6 +350,72 @@ def _format_why_summary(
     return "; ".join(parts) + "."
 
 
+def _inspect_guidance(
+    scoped: ScopedKnowledgeQuery,
+    result: ClaimResolutionResult,
+    guidance: GuidanceRequest,
+) -> tuple[tuple[GuidanceInspection, ...], tuple[tuple[str, str], ...]]:
+    if (
+        not isinstance(guidance.checkout, Path)
+        or not isinstance(guidance.project, Project)
+        or not isinstance(guidance.factory, FactoryRead)
+        or not isinstance(guidance.manifest, ProjectManifest)
+        or result.repo is None
+        or scoped.repo != result.repo
+        or scoped.project_id != result.project_id
+        or scoped.repo_key != result.repo_key
+    ):
+        raise _guidance_unavailable()
+    try:
+        project_repo = normalize_repo(guidance.project.repo)
+        binding = scoped.registry.resolve_binding(result.repo)
+    except ProjectIdentityError as exc:
+        raise _guidance_unavailable() from exc
+    if (
+        project_repo != result.repo
+        or guidance.manifest.project_id != result.project_id
+        or binding.project_id != result.project_id
+        or binding.trusted_ref is None
+        or guidance.project.factory_ref != binding.trusted_ref
+    ):
+        raise _guidance_unavailable()
+    try:
+        index = index_guidance(
+            guidance.checkout,
+            guidance.project,
+            guidance.factory,
+            guidance.manifest,
+            changed_files=guidance.changed_files,
+            documents=guidance.documents,
+            permitted_paths=guidance.permitted_paths,
+        )
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise _guidance_unavailable() from exc
+
+    inspections: list[GuidanceInspection] = []
+    for entry in index.entries:
+        permitted, scope_match = _evaluate_scope(
+            entry.scope,
+            resolved_project_id=result.project_id,
+            resolved_repo_key=result.repo_key,
+            query=scoped.query,
+        )
+        if not permitted:
+            continue
+        if entry.revision.ref is None or entry.revision.git_sha is None:
+            raise _guidance_unavailable()
+        inspections.append(
+            GuidanceInspection(
+                entry=entry,
+                anchor=entry.anchor,
+                scope_match=scope_match,
+                factory_ref=entry.revision.ref,
+                git_sha=entry.revision.git_sha,
+            )
+        )
+    return tuple(inspections), index.findings
+
+
 def inspect_knowledge(
     scoped: ScopedKnowledgeQuery,
     store: KnowledgeStore,
@@ -313,8 +428,9 @@ def inspect_knowledge(
     include_conflicting: bool = False,
     include_overridden: bool = False,
     include_revoked: bool = False,
+    guidance: GuidanceRequest | None = None,
 ) -> InspectionResult:
-    """Inspect active claims and optional in-scope history with currency explanations."""
+    """Inspect active claims, optional in-scope history, and optional trusted guidance."""
     if not isinstance(scoped, ScopedKnowledgeQuery):
         raise _untrusted()
 
@@ -331,6 +447,9 @@ def inspect_knowledge(
             raise KnowledgeCommandError("invalid-scope", f"{name} must be a boolean")
         if value:
             included_reasons.add(reason)
+
+    if guidance is not None and not isinstance(guidance, GuidanceRequest):
+        raise KnowledgeCommandError("invalid-scope", "guidance must be a GuidanceRequest")
 
     try:
         eval_now = None if now is None else _validate_utc(now, "now")
@@ -349,6 +468,10 @@ def inspect_knowledge(
         raise KnowledgeCommandError("foreign-project", "project is not available to this caller") from exc
     except (InvalidClaimError, InvalidScopeError) as exc:
         raise KnowledgeCommandError("invalid-scope", "inspection query is invalid") from exc
+
+    guidance_inspections, guidance_findings = (
+        _inspect_guidance(scoped, result, guidance) if guidance is not None else ((), ())
+    )
 
     non_foreign = tuple(item for item in result.withheld if item.reason is not WithheldReason.FOREIGN)
     in_scope_ids = frozenset(claim.claim_id for claim in result.active) | frozenset(
@@ -461,4 +584,6 @@ def inspect_knowledge(
         repo=result.repo,
         evaluated_at=result.evaluated_at,
         claims=tuple(inspections),
+        guidance=guidance_inspections,
+        guidance_findings=guidance_findings,
     )
