@@ -1388,13 +1388,19 @@ class QaCoordinator:
             if state is not None and state["workflow_state"] in TERMINAL_STATES:
                 return
         for row in passed:
-            approve = self._approving_verdict(ticket, row["head"])
-            if approve is None:
+            approves = self._approving_verdicts(ticket, row["head"])
+            if not approves:
                 continue
             if self.evidence(ticket, row["comment_id"]).evidence_url is None:
                 continue
+            approve = approves[0]
+            if self._evidence_checked(ticket, approve.id, row["head"], row["comment_id"]):
+                continue
             with self.connect() as connection:
-                if _approving_carried(connection, ticket, approve.id, row["comment_id"]):
+                if any(
+                    _approving_carried(connection, ticket, item.id, row["comment_id"])
+                    for item in approves[1:]
+                ):
                     continue
             review_round = _round_number(parse_comment(approve.body).as_dict().get("round")) or 1
             try:
@@ -1408,7 +1414,8 @@ class QaCoordinator:
             except RouteError:
                 continue
 
-    def _approving_verdict(self, ticket: TrackedTicket, head: str) -> Comment | None:
+    def _approving_verdicts(self, ticket: TrackedTicket, head: str) -> list[Comment]:
+        found: list[Comment] = []
         for comment in sorted(ticket.comments, key=_comment_order, reverse=True):
             if comment.edited_at is not None:
                 continue
@@ -1428,8 +1435,11 @@ class QaCoordinator:
                         connection, ticket.repo, ticket.ticket_id, comment.id
                     ):
                         continue
-                return comment
-        return None
+                found.append(comment)
+        return found
+
+    def _approving_verdict(self, ticket: TrackedTicket, head: str) -> Comment | None:
+        return next(iter(self._approving_verdicts(ticket, head)), None)
 
     def record_unhandled(self, ticket: TrackedTicket) -> None:
         for comment in ticket.comments:

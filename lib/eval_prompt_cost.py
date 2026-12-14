@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import json
 import re
+import sqlite3
 from collections import Counter
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from io import StringIO
 
+from lib import exposure, job_detail
+from lib.checkout_sha import STARTED_SHA
 from lib.journeys import qa_tag
 from lib.markdown_fences import FENCE_OPEN
 from lib.markdown_items import MARKDOWN
 from lib.pricing import tokens_known
+from lib.pstack_pin import ROOT
+from lib.queue import Job, Proof, SQLiteJobQueue, require_proof
 
 _SECTIONS = {
     "ticket": "ticket",
@@ -121,3 +127,55 @@ def measure_prompt(
         provider=_provider(usage),
         estimated_tokens=(rendered.total_bytes + 3) // 4,
     )
+
+
+def record_prompt_cost(queue: SQLiteJobQueue, job: Job, proof: Proof, brief: str, *, remote: bool) -> None:
+    cost = measure_prompt(job.request.action, brief)
+    inputs = {
+        "job_id": job.id,
+        "attempt_id": f"{job.id}:{job.request.attempt}",
+        "role": cost.role,
+        "harness": job.request.recipient,
+        "placement": "remote" if remote else "local",
+        "factory_revision": STARTED_SHA,
+        "brief_template_hash": exposure.brief_template_hash(ROOT),
+        "skills_lock_sha": exposure.skills_lock_sha(ROOT),
+        "brief_sha256": exposure.brief_sha256(brief.encode()),
+        "rendered": asdict(cost.rendered),
+        "section_bytes": {key: counts.total_bytes for key, counts in cost.sections.items()},
+        "section_redundant_bytes": {key: counts.redundant_bytes for key, counts in cost.sections.items()},
+        "estimated_tokens": cost.estimated_tokens,
+        "estimate_method": cost.estimate_method,
+    }
+    with queue.connect() as connection:
+        connection.execute("PRAGMA busy_timeout = 0")
+        connection.execute("BEGIN IMMEDIATE")
+        require_proof(connection, job.id, proof)
+        connection.execute(
+            """UPDATE jobs SET detail = json_set(coalesce(detail, '{}'), '$.prompt_cost', json(?))
+               WHERE id = ? AND state = 'running' AND json_type(coalesce(detail, '{}')) = 'object'""",
+            (json.dumps(inputs), job.id),
+        )
+
+
+def _job_usage(connection: sqlite3.Connection, job_id: str) -> ProviderUsage | None:
+    columns = {column[1] for column in connection.execute("PRAGMA table_info(job_telemetry)")}
+    counters = [name for name in ("tokens_in", "tokens_cached", "tokens_out", "tokens_unknown") if name in columns]
+    if not counters or "job_id" not in columns:
+        return None
+    usage = connection.execute(
+        f"SELECT {', '.join(counters)} FROM job_telemetry WHERE job_id = ?", (job_id,),
+    ).fetchone()
+    if usage is None:
+        return None
+    return _provider({
+        key: value for key, value in zip(counters, usage) if isinstance(value, int) and value >= 0
+    })
+
+
+def read_prompt_cost(connection: sqlite3.Connection, job_id: str) -> dict[str, object] | None:
+    inputs = job_detail.prompt_inputs(connection, job_id)
+    if inputs is None:
+        return None
+    provider = _job_usage(connection, job_id)
+    return {**inputs, "provider": asdict(provider) if provider is not None else None}
