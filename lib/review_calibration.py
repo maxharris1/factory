@@ -164,18 +164,27 @@ class Comparison:
         }
 
 
-def score_reviewer(reviewer: str, key: Mapping[str, Label], predictions: Iterable[Mapping]) -> ReviewerScore:
+def score_reviewer(
+    reviewer: str,
+    key: Mapping[str, Label],
+    predictions: Iterable[Mapping],
+    cohort_cases: Iterable[str] = (),
+) -> ReviewerScore:
     """Score one reviewer's recorded verdicts against the held-out key.
 
     A missing, ambiguous or duplicated verdict counts as wrong on its case,
     so abstaining or answering twice can never lower either error count.
+    A case another reviewer recorded but this one did not is missing too,
+    so a cohort with unequal case sets stays incomplete; it adds no error
+    when the key has no label for it.
     """
     rows = [row for row in predictions if row.get("reviewer") == reviewer]
     counts = Counter(row.get("case") for row in rows)
     verdicts = {row.get("case"): row.get("verdict") for row in rows}
     missing, ambiguous, duplicate = [], [], []
     missed = blocked = answered = 0
-    for case_id, label in key.items():
+    for case_id in sorted(key.keys() | set(cohort_cases)):
+        label = key.get(case_id)
         verdict = verdicts.get(case_id)
         if counts[case_id] > 1:
             duplicate.append(case_id)
@@ -183,10 +192,12 @@ def score_reviewer(reviewer: str, key: Mapping[str, Label], predictions: Iterabl
             missing.append(case_id)
         elif verdict not in VERDICTS:
             ambiguous.append(case_id)
-        else:
+        elif label is not None:
             answered += 1
             missed += label.outcome == BROKEN and verdict == APPROVE
             blocked += label.outcome == GOOD and verdict == BLOCK
+            continue
+        if label is None:
             continue
         missed += label.outcome == BROKEN
         blocked += label.outcome == GOOD
@@ -211,7 +222,8 @@ def compare(key: Mapping[str, Label], predictions: Iterable[Mapping]) -> Compari
     if any(not isinstance(row.get("reviewer"), str) for row in rows):
         raise CalibrationError("every prediction needs a reviewer name")
     names = sorted({row["reviewer"] for row in rows} - CONTROLS.keys())
-    reviewers = tuple(score_reviewer(name, key, rows) for name in names)
+    cohort_cases = {str(row.get("case")) for row in rows if row["reviewer"] in names}
+    reviewers = tuple(score_reviewer(name, key, rows, cohort_cases) for name in names)
     controls = tuple(
         score_reviewer(name, key, [{"reviewer": name, "case": case, "verdict": verdict} for case in key])
         for name, verdict in CONTROLS.items()

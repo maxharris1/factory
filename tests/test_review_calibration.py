@@ -152,6 +152,35 @@ def test_predictions_on_unknown_cases_are_reported_not_scored():
     assert score.answered == len(KEY)
 
 
+@pytest.mark.parametrize("extra_on", ["a", "b"])
+def test_reviewers_with_different_recorded_cases_cannot_support_a_winner(extra_on):
+    ghost = {"reviewer": extra_on, "case": "case-ghost", "verdict": rc.APPROVE}
+    rows = _perfect("a") + _one_miss("b") + [ghost]
+    report = rc.compare(KEY, rows).as_dict()
+    other = {"a": "b", "b": "a"}[extra_on]
+    scores = {score["reviewer"]: score for score in report["reviewers"]}
+    assert scores[other]["complete"] is False
+    assert scores[other]["missing"] == ["case-ghost"]
+    assert scores[extra_on]["unlabeled"] == ["case-ghost"]
+    assert scores["a"]["missed_defects"] == {"count": 0, "of": 3}
+    assert scores["b"]["missed_defects"] == {"count": 1, "of": 3}
+    assert scores[other]["label_coverage"] == {"answered": 6, "of": 6}
+    assert report["winner"] is None
+    assert report["reason"] == f"incomplete cohort: {other}"
+
+
+def test_fixture_case_outside_a_smaller_answer_key_still_needs_a_matched_cohort():
+    dropped = GOOD_IDS[0]
+    key = {case: label for case, label in KEY.items() if case != dropped}
+    b = [row for row in _one_miss("b") if row["case"] != dropped]
+    report = rc.compare(key, _perfect("a") + b)
+    assert report.winner is None
+    assert report.reason == "incomplete cohort: b"
+    both = rc.compare(key, _perfect("a") + _one_miss("b"))
+    assert both.winner == "a"
+    assert both.reviewers[0].unlabeled == (dropped,)
+
+
 def test_controls_and_unnamed_reviewers_are_not_entrants():
     rows = _perfect("control:always-block") + _one_miss("a") + _perfect("b")
     report = rc.compare(KEY, rows)
