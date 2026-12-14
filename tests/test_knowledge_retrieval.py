@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 import sys
@@ -1310,3 +1311,199 @@ def test_evaluation_empty_case(tmp_path: Path) -> None:
     assert leaked.cases[0].returned_ids == ("c-heartbeat",)
 
     assert evaluate((), index_path=index_path, store=store, registry=registry, now=BASE_TIME).recall == 1.0
+
+
+def test_candidate_scoped_resolution_preserves_unmatched_lineage_conflicts_and_mutation_checks(
+    tmp_path: Path,
+) -> None:
+    registry = _registry()
+    store = _open_store(tmp_path)
+    index_path = tmp_path / "retrieval.sqlite"
+    scope = ClaimScope.for_project(PROJECT_A, repo_key=REPO_KEY_A)
+    query_token = "xylophone"
+
+    c_superseded = _make_claim(
+        "c-superseded",
+        scope=scope,
+        claim_key="k.sup",
+        statement=f"Old {query_token} rule.",
+    )
+    c_unmatched_replacement = _make_claim(
+        "c-unmatched-replacement",
+        scope=scope,
+        claim_key="k.sup.next",
+        statement="Unrelated wording replaces old rule.",
+        recorded_at=BASE_TIME + timedelta(minutes=5),
+        supersedes=("c-superseded",),
+    )
+
+    c_saved = _make_claim(
+        "c-saved",
+        scope=scope,
+        claim_key="k.saved",
+        statement=f"Active {query_token} rule with \"quotes\" and unicode — ok.",
+        url="https://example.com/saved",
+        expires_at=BASE_TIME + timedelta(days=2),
+        evidence=(
+            ClaimEvidence(
+                kind="file_span",
+                locator="lib/saved.py#L1-L2",
+                summary="saved evidence",
+                digest="sha256:" + ("1" * 64),
+                observed_at=BASE_TIME,
+            ),
+        ),
+    )
+    c_high_anchor = _make_claim(
+        "c-high-anchor",
+        scope=scope,
+        claim_key="k.anchor",
+        statement="Approved policy anchor without query term.",
+        source_kind="approved_doc",
+        authority=ClaimAuthority.APPROVED_INTENT,
+    )
+    c_invalid_superseder = _make_claim(
+        "c-invalid-superseder",
+        scope=scope,
+        claim_key="k.invalid",
+        statement="Low authority attempt without query term.",
+        supersedes=("c-saved", "c-high-anchor"),
+    )
+
+    c_blocked_by_cycle = _make_claim(
+        "c-blocked-by-cycle",
+        scope=scope,
+        claim_key="k.cycle",
+        statement=f"Lower authority {query_token} claim blocked by cycle.",
+    )
+    c_cycle_a = _make_claim(
+        "c-cycle-a",
+        scope=scope,
+        claim_key="k.cycle",
+        statement="First unmatched cycle node.",
+        source_kind="test_proof",
+        authority=ClaimAuthority.VERIFIED_FACT,
+        supersedes=("c-cycle-b",),
+    )
+    c_cycle_b = _make_claim(
+        "c-cycle-b",
+        scope=scope,
+        claim_key="k.cycle.other",
+        statement="Second unmatched cycle node.",
+        source_kind="test_proof",
+        authority=ClaimAuthority.VERIFIED_FACT,
+        supersedes=("c-cycle-a",),
+    )
+
+    c_overridden = _make_claim(
+        "c-overridden",
+        scope=scope,
+        claim_key="k.override",
+        statement=f"Low authority {query_token} statement.",
+    )
+    c_higher_unmatched = _make_claim(
+        "c-higher-unmatched",
+        scope=scope,
+        claim_key="k.override",
+        statement="Higher authority statement without query term.",
+        source_kind="test_proof",
+        authority=ClaimAuthority.VERIFIED_FACT,
+    )
+
+    c_unblocked = _make_claim(
+        "c-unblocked",
+        scope=scope,
+        claim_key="k.unblocked",
+        statement=f"Low authority {query_token} claim unblocked when peer is superseded.",
+    )
+    c_peer_superseded = _make_claim(
+        "c-peer-superseded",
+        scope=scope,
+        claim_key="k.unblocked",
+        statement="Higher authority peer without query term.",
+        source_kind="test_proof",
+        authority=ClaimAuthority.VERIFIED_FACT,
+    )
+    c_peer_killer = _make_claim(
+        "c-peer-killer",
+        scope=scope,
+        claim_key="k.killer",
+        statement="Supersedes the higher authority peer without query term.",
+        source_kind="approved_doc",
+        authority=ClaimAuthority.APPROVED_INTENT,
+        supersedes=("c-peer-superseded",),
+    )
+
+    c_mutated = _make_claim(
+        "c-mutated",
+        scope=scope,
+        claim_key="k.mutated",
+        statement=f"Original {query_token} text before direct DB edit.",
+    )
+    c_reformatted_json = _make_claim(
+        "c-reformatted-json",
+        scope=scope,
+        claim_key="k.reformatted",
+        statement=f"Semantically identical {query_token} claim.",
+    )
+
+    all_claims = [
+        c_superseded,
+        c_unmatched_replacement,
+        c_saved,
+        c_high_anchor,
+        c_invalid_superseder,
+        c_blocked_by_cycle,
+        c_cycle_a,
+        c_cycle_b,
+        c_overridden,
+        c_higher_unmatched,
+        c_unblocked,
+        c_peer_superseded,
+        c_peer_killer,
+        c_mutated,
+        c_reformatted_json,
+    ]
+    for claim in all_claims:
+        store.record(claim)
+    rebuild_index(index_path, store=store)
+
+    with closing(sqlite3.connect(store.path)) as conn:
+        conn.execute(
+            "UPDATE knowledge_claims SET statement = ? WHERE claim_id = 'c-mutated'",
+            (f"Tampered {query_token} text without fingerprint update.",),
+        )
+        raw_source = conn.execute(
+            "SELECT source_json FROM knowledge_claims WHERE claim_id = 'c-reformatted-json'"
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE knowledge_claims SET source_json = ? WHERE claim_id = 'c-reformatted-json'",
+            (json.dumps(json.loads(raw_source), indent=2),),
+        )
+        conn.commit()
+
+    query = ClaimResolutionQuery(requester_repo=REPO_A)
+    eval_at = BASE_TIME + timedelta(hours=1)
+    packet = retrieve(
+        RetrievalRequest(query=query, role="builder", text=query_token, budget_chars=5000),
+        index_path=index_path,
+        store=store,
+        registry=registry,
+        now=eval_at,
+    )
+
+    full_active = {c.claim_id for c in store.read(query, registry=registry, now=eval_at).active}
+    matched_ids = {
+        "c-superseded",
+        "c-saved",
+        "c-blocked-by-cycle",
+        "c-overridden",
+        "c-unblocked",
+        "c-mutated",
+        "c-reformatted-json",
+    }
+    expected = (full_active & matched_ids) - {"c-mutated"}
+    assert expected == {"c-saved", "c-unblocked", "c-reformatted-json"}
+    assert {fact.ref_id for fact in packet.facts} == expected
+    assert packet.omitted == 0
+

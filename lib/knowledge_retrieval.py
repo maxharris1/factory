@@ -233,7 +233,7 @@ class RetrievalRequest:
         object.__setattr__(self, "trusted_revisions", MappingProxyType(normalized))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Fact:
     """One verified, source-linked fact included in a retrieval packet."""
 
@@ -255,7 +255,7 @@ class Fact:
         object.__setattr__(self, "links", links_tuple)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FactPacket:
     """Budget-bounded packet of verified facts and exact count of omitted authorized current hits."""
 
@@ -267,7 +267,7 @@ class FactPacket:
         return len(render_packet(self))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _RankedCandidate:
     doc_id: int
     score: float
@@ -652,17 +652,23 @@ def retrieve(
     if not rows:
         return FactPacket(facts=(), omitted=0)
 
-    active_claims: dict[str, KnowledgeClaim] = {}
-    if any(row["kind"] == "claim" for row in rows):
-        resolution = store.read(request.query, registry=registry, now=eval_at)
-        active_claims = {claim.claim_id: claim for claim in resolution.active}
+    candidate_claim_ids = {row["ref_id"] for row in rows if row["kind"] == "claim"}
+    active_claims = (
+        store._read_active_for_candidates(request.query, candidate_claim_ids, registry=registry, now=eval_at)
+        if candidate_claim_ids
+        else {}
+    )
 
     ranked: list[_RankedCandidate] = []
     for row in rows:
         kind = row["kind"]
         if kind == "claim":
-            live_claim = active_claims.get(row["ref_id"])
-            if live_claim is None or claim_fingerprint(live_claim) != row["fingerprint"]:
+            entry = active_claims.get(row["ref_id"])
+            if entry is None:
+                continue
+            live_claim, row_fp = entry
+            expected_fp = row["fingerprint"]
+            if row_fp != expected_fp and claim_fingerprint(live_claim) != expected_fp:
                 continue
             evidence_kinds = tuple(ev.kind for ev in live_claim.evidence)
             score = _score_candidate(
