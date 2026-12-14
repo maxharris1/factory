@@ -237,7 +237,8 @@ def test_ac2_fast_approval_followed_by_repair_wall_vs_active_percentiles_and_rec
                       tokens=4000, cost_usd=2.50, first_review_verdict=None, post_ship_source=None),
     ]
 
-    report = eval_route_outcomes.build(rows, cutoff=MATURE_CUTOFF)
+    followups = [{"repo": REPO_A, "ticket": "10", "status": "filed", "created_at": BASE_TS + 200.0}]
+    report = eval_route_outcomes.build(rows, followups=followups, cutoff=MATURE_CUTOFF)
     assert report.reconciliation.reconciled is True
     assert report.reconciliation.discrepancies == ()
 
@@ -290,7 +291,7 @@ def test_ac2_fast_approval_followed_by_repair_wall_vs_active_percentiles_and_rec
     rng = random.Random(42)
     shuffled = [*rows, rows[0], rows[2]]
     rng.shuffle(shuffled)
-    replayed = eval_route_outcomes.build(shuffled, cutoff=MATURE_CUTOFF)
+    replayed = eval_route_outcomes.build(shuffled, followups=followups, cutoff=MATURE_CUTOFF)
     assert replayed.reconciliation.duplicate_events_ignored == 2
     assert replayed.overall == report.overall
     assert replayed.by_assigned_route == report.by_assigned_route
@@ -1119,3 +1120,236 @@ def test_f9_preserves_assigned_vs_fallback_classification_when_model_detail_diff
     )
     assert via_trace.overall.fallback_units == 0
     assert via_trace.units[0].fell_back is False
+
+
+def test_f1_job_crossing_cutoff_keeps_pending_assignment_and_marks_amounts_incomplete(tmp_path):
+    db_path = tmp_path / "f1_cross.db"
+    cutoff, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=True)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("UPDATE jobs SET created_at = ? WHERE id = ?", (cutoff - 10.0, _job(3)))
+        db.execute("UPDATE job_exposure SET recorded_at = ? WHERE job_id = ?", (cutoff - 10.0, _job(3)))
+        db.execute(
+            "UPDATE job_telemetry SET started_at = ?, finished_at = NULL, elapsed_seconds = 10.0, "
+            "tokens_in = 1000, tokens_out = 200, cost_usd = 0.50 WHERE job_id = ?",
+            (cutoff - 10.0, _job(3)),
+        )
+    before = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert before.overall.counts.assigned == 3
+    assert before.overall.counts.pending == 1
+    assert before.overall.costs.cost_complete is True
+    assert before.overall.costs.tokens_complete is True
+    assert before.overall.costs.total_cost_usd == pytest.approx(3.50)
+    assert before.overall.costs.total_tokens == 8700
+
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("UPDATE jobs SET state = 'done' WHERE id = ?", (_job(3),))
+        db.execute(
+            "UPDATE job_telemetry SET finished_at = ?, elapsed_seconds = 20.0, "
+            "tokens_in = 2000, cost_usd = 2.50 WHERE job_id = ?",
+            (cutoff + 10.0, _job(3)),
+        )
+    after = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert after.reconciliation.reconciled is True
+    assert after.overall.counts.assigned == 3
+    assert after.overall.counts.pending == 1
+    assert after.overall.costs.cost_complete is False
+    assert after.overall.costs.tokens_complete is False
+    assert after.overall.costs.active_complete is False
+    assert after.overall.costs.total_cost_usd is None
+    assert after.overall.costs.total_tokens is None
+    assert after.overall.active_time.total_seconds is None
+    assert after.overall.costs.known_cost_usd == pytest.approx(3.00)
+    assert after.overall.costs.known_tokens == 7500
+    assert after.overall.active_time.known_seconds == pytest.approx(100.0)
+    assert after.overall.costs.cost_per_verified_delivery_usd is None
+    assert after.overall.costs.tokens_per_verified_delivery is None
+    assert after.reconciliation.known_cost_usd == pytest.approx(3.00)
+    assert after.reconciliation.known_tokens == 7500
+
+    # Also check running job whose live telemetry was updated after cutoff (updated_at > C, finished_at NULL).
+    db_live = tmp_path / "f1_live_updated.db"
+    cutoff_l, cutoff_l_iso = _make_snapshot_fixture(db_live, include_non_shipped=True)
+    with closing(sqlite3.connect(db_live)) as db, db:
+        db.execute("ALTER TABLE job_telemetry ADD COLUMN updated_at REAL")
+        db.execute("UPDATE job_telemetry SET updated_at = finished_at WHERE finished_at IS NOT NULL")
+        db.execute("UPDATE jobs SET created_at = ? WHERE id = ?", (cutoff_l - 10.0, _job(3)))
+        db.execute(
+            "UPDATE job_telemetry SET started_at = ?, finished_at = NULL, updated_at = ?, "
+            "elapsed_seconds = 15.0, tokens_in = 1500, cost_usd = 1.50 WHERE job_id = ?",
+            (cutoff_l - 10.0, cutoff_l + 5.0, _job(3)),
+        )
+    live_after = eval_route_outcomes.from_snapshot(db_live, projects=[REPO_A], cutoff=cutoff_l_iso)
+    assert live_after.reconciliation.reconciled is True
+    assert live_after.overall.counts.assigned == 3
+    assert live_after.overall.counts.pending == 1
+    assert live_after.overall.costs.cost_complete is False
+    assert live_after.overall.costs.tokens_complete is False
+    assert live_after.overall.costs.known_cost_usd == pytest.approx(3.00)
+    assert live_after.overall.costs.known_tokens == 7500
+
+    # Direct build() path: row crossing cutoff freezes to pending with incomplete amounts.
+    direct = eval_route_outcomes.build(
+        [
+            _complete_row("1", cost_usd=1.0, tokens=2500, active_seconds=40.0),
+            _complete_row(
+                "3",
+                started_at=MATURE_CUTOFF - 10.0,
+                finished_at=MATURE_CUTOFF + 10.0,
+                active_seconds=20.0,
+                tokens=2000,
+                cost_usd=2.50,
+                status="complete",
+                first_review_verdict=None,
+                post_ship_source=None,
+            ),
+        ],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert direct.reconciliation.reconciled is True
+    assert direct.overall.counts.assigned == 2
+    assert direct.overall.counts.pending == 1
+    assert direct.overall.costs.cost_complete is False
+    assert direct.overall.costs.tokens_complete is False
+    assert direct.overall.costs.known_cost_usd == pytest.approx(1.0)
+    assert direct.overall.costs.known_tokens == 2500
+
+
+def test_f5_followup_respects_issue_created_date_and_does_not_infer_filing_from_repair(tmp_path):
+    db_path = tmp_path / "f5_issue_date.db"
+    cutoff, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=False)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO followup_filings VALUES (?, '1', 550, 'filed', 1700000200)", (REPO_A,))
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '550', NULL, 'fix: follow up later', 1, 'low', 'open', ?, ?, NULL, '[]')",
+            (REPO_A, cutoff + 10.0, cutoff + 20.0),
+        )
+    report = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert report.units[0].has_filed_followup is False
+    assert report.units[0].first_approval_bucket == "without-followup"
+    assert report.overall.first_approval_with_followup.numerator == 0
+    assert report.overall.first_approval_without_followup.numerator == 1
+
+    # Direct build(): repair with filed_followup=False on both rows and followups=[] must not count as filed.
+    repaired_no_filing = eval_route_outcomes.build(
+        [
+            _complete_row("1", post_ship_source="regression-fix", filed_followup=False),
+            _complete_row(
+                "2",
+                work_kind="repair",
+                repair_of="1",
+                post_ship_source="clean-shipped",
+                filed_followup=False,
+                started_at=BASE_TS + 200.0,
+                finished_at=BASE_TS + 400.0,
+            ),
+        ],
+        followups=[],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert repaired_no_filing.units[0].repairs == 1
+    assert repaired_no_filing.units[0].has_filed_followup is False
+    assert repaired_no_filing.units[0].first_approval_bucket == "without-followup"
+    assert repaired_no_filing.overall.first_approval_with_followup.numerator == 0
+    assert repaired_no_filing.overall.first_approval_without_followup.numerator == 1
+
+    # Direct build(): followups mapping with early created_at but post-cutoff issue_created_at is excluded.
+    late_issue = eval_route_outcomes.build(
+        [_complete_row("1", post_ship_source="clean-shipped", filed_followup=False)],
+        followups=[
+            {
+                "repo": REPO_A,
+                "ticket": "1",
+                "status": "filed",
+                "created_at": BASE_TS + 200.0,
+                "issue_created_at": MATURE_CUTOFF + 10.0,
+            }
+        ],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert late_issue.units[0].has_filed_followup is False
+    assert late_issue.units[0].first_approval_bucket == "without-followup"
+
+
+def test_f10_reconciles_known_parent_spend_separately_from_incomplete_totals(tmp_path):
+    db_path = tmp_path / "f10.db"
+    _, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=False)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'sub-bot', 'unpriced', ?, ?, ?, 5.0, 100, 0, 10, 0, NULL, 0, ?)",
+            (_job(99), REPO_A, BASE_TS + 20.0, BASE_TS + 25.0, _job(1)),
+        )
+    report = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert report.reconciliation.reconciled is True
+    assert report.reconciliation.known_cost_usd == pytest.approx(1.00)
+    assert report.reconciliation.sum_assigned_route_cost_usd == pytest.approx(1.00)
+    assert report.reconciliation.sum_executed_path_cost_usd == pytest.approx(1.00)
+    assert report.reconciliation.sum_segment_cost_usd == pytest.approx(1.00)
+    assert report.overall.costs.known_cost_usd == pytest.approx(1.00)
+    assert report.overall.costs.total_cost_usd is None
+    assert report.overall.costs.cost_complete is False
+    assert report.overall.costs.cost_per_verified_delivery_usd is None
+    assert report.overall.costs.cost_per_verified_delivery_status == "unavailable"
+    assert report.units[0].known_cost_usd == pytest.approx(1.00)
+    assert report.units[0].cost_usd is None
+
+    # Child missing tokens and elapsed preserves parent known tokens and elapsed while marking totals incomplete.
+    db_partial = tmp_path / "f10_partial.db"
+    _, cutoff_iso = _make_snapshot_fixture(db_partial, include_non_shipped=False)
+    with closing(sqlite3.connect(db_partial)) as db, db:
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'sub-bot', 'codex', ?, ?, ?, NULL, NULL, NULL, NULL, 1, NULL, 0, ?)",
+            (_job(97), REPO_A, BASE_TS + 20.0, BASE_TS + 25.0, _job(1)),
+        )
+    partial = eval_route_outcomes.from_snapshot(db_partial, projects=[REPO_A], cutoff=cutoff_iso)
+    assert partial.reconciliation.reconciled is True
+    assert partial.reconciliation.known_cost_usd == pytest.approx(1.00)
+    assert partial.reconciliation.known_tokens == 2500
+    assert partial.reconciliation.known_active_seconds == pytest.approx(40.0)
+    assert partial.overall.costs.cost_complete is False
+    assert partial.overall.costs.tokens_complete is False
+    assert partial.overall.costs.active_complete is False
+    assert partial.overall.costs.total_cost_usd is None
+    assert partial.overall.costs.total_tokens is None
+    assert partial.overall.active_time.total_seconds is None
+
+
+def test_f11_human_decision_rate_excludes_pending_and_unadjudicated_answers(tmp_path):
+    db_path = tmp_path / "f11.db"
+    _, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=True)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "INSERT INTO decisions VALUES (?, '3', 'a-p', 1, 'q-p', 'Continue?', '[\"yes\"]', 'yes', 'Alice', ?, NULL)",
+            (REPO_A, BASE_TS + 440.0),
+        )
+    report = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    hd = report.overall.human_decisions
+    assert (hd.human_decisions, hd.units_with_human_decision, hd.denominator, hd.pending, hd.unadjudicated) == (
+        0, 0, 2, 1, 0
+    )
+    assert hd.per_unit == 0.0
+    assert hd.unit_share == 0.0
+    for group in (*report.by_assigned_route.values(), *report.by_executed_path.values()):
+        assert group.human_decisions.human_decisions == 0
+        assert group.human_decisions.units_with_human_decision == 0
+        if group.human_decisions.denominator > 0:
+            assert group.human_decisions.per_unit == 0.0
+
+    # Direct build(): events on pending or events_observed=False units are excluded from human_decisions rate.
+    direct = eval_route_outcomes.build(
+        [
+            _complete_row("1", events_observed=True),
+            _complete_row("2", events_observed=False),
+            _complete_row("3", status="running", first_review_verdict=None, post_ship_source=None, events_observed=True),
+        ],
+        events=[
+            {"repo": REPO_A, "ticket": "2", "actor": "human", "kind": "decision", "subject": "s-unadj"},
+            {"repo": REPO_A, "ticket": "3", "actor": "human", "kind": "decision", "subject": "s-pend"},
+        ],
+        cutoff=MATURE_CUTOFF,
+    )
+    dhd = direct.overall.human_decisions
+    assert (dhd.human_decisions, dhd.units_with_human_decision, dhd.denominator, dhd.pending, dhd.unadjudicated) == (
+        0, 0, 1, 1, 1
+    )
+    assert dhd.per_unit == 0.0
+    assert dhd.unit_share == 0.0

@@ -398,8 +398,11 @@ class _ParsedRow:
     finished_at: float | None
     wall_seconds: float | None
     active_seconds: float | None
+    known_active_seconds: float | None
     cost_usd: float | None
+    known_cost_usd: float | None
     tokens: int | None
+    known_tokens: int | None
     cost_estimated: bool
     unknown_price: bool
     missing_execution: bool
@@ -751,6 +754,7 @@ def _parse_row(
     raw: eval_route_units.RouteRow | Mapping[str, Any],
     active_pricing: Mapping[str, tuple[float, float, float, float]],
     default_events_observed: bool,
+    cutoff_ts: float | None = None,
 ) -> _ParsedRow:
     if isinstance(raw, eval_route_units.RouteRow):
         data: Mapping[str, Any] = raw.__dict__
@@ -788,6 +792,13 @@ def _parse_row(
     cost_usd, tokens, tokens_in, tokens_cached, tokens_out, cost_estimated, unknown_price = (
         _resolve_row_cost_and_tokens(data, executed_route, active_pricing)
     )
+    known_cost_usd = cost_usd if cost_usd is not None else _opt_non_negative_float(data.get("known_cost_usd"), "known_cost_usd")
+    known_tokens = tokens if tokens is not None else _opt_non_negative_int(data.get("known_tokens"), "known_tokens")
+    known_active_seconds = (
+        active_seconds
+        if active_seconds is not None
+        else _opt_non_negative_float(data.get("known_active_seconds"), "known_active_seconds")
+    )
 
     post_ship_source_raw = _first_present(data, "post_ship_source")
     post_ship_source: str | None = None
@@ -806,6 +817,30 @@ def _parse_row(
     events_observed = _opt_flag(data.get("events_observed"), "events_observed")
     if events_observed is None:
         events_observed = default_events_observed
+
+    row_status: Any = data.get("status")
+    crossed_cutoff = (
+        cutoff_ts is not None
+        and started_at is not None
+        and started_at <= cutoff_ts
+        and finished_at is not None
+        and finished_at > cutoff_ts
+    )
+    if crossed_cutoff:
+        finished_at = None
+        wall_seconds = None
+        active_seconds = None
+        known_active_seconds = None
+        cost_usd = None
+        known_cost_usd = None
+        tokens = tokens_in = tokens_cached = tokens_out = None
+        known_tokens = None
+        cost_estimated = False
+        unknown_price = False
+        row_status = "pending"
+        if shipped_at is not None and cutoff_ts is not None and shipped_at > cutoff_ts:
+            shipped_at = None
+            post_ship_source = None
 
     work_kind_raw = _first_present(data, "work_kind", "kind", "relation", default="primary")
     work_kind = (_norm_text(work_kind_raw) or "primary").lower()
@@ -839,7 +874,7 @@ def _parse_row(
         "executed_route": executed_route,
         "fallback": fallback,
         "executed": executed_bool,
-        "status": data.get("status"),
+        "status": row_status,
         "cost_usd": cost_usd,
         "tokens": tokens,
         "tokens_in": tokens_in,
@@ -869,8 +904,11 @@ def _parse_row(
         finished_at=finished_at,
         wall_seconds=wall_seconds,
         active_seconds=active_seconds,
+        known_active_seconds=known_active_seconds,
         cost_usd=cost_usd,
+        known_cost_usd=known_cost_usd,
         tokens=tokens,
+        known_tokens=known_tokens,
         cost_estimated=cost_estimated,
         unknown_price=unknown_price,
         missing_execution=missing_execution,
@@ -1064,7 +1102,12 @@ def _extract_followups(
         status = item.get("status")
         if status is not None and not (isinstance(status, str) and status.strip().lower() in _FOLLOWUP_ACTIVE_STATUSES):
             continue
-        created = _parse_timestamp(_first_present(item, "created_at", "filed_at", "at"), "created_at")
+        dates = [
+            ts
+            for field in ("created_at", "filed_at", "issue_created_at", "at")
+            if (ts := _parse_timestamp(item.get(field), field)) is not None
+        ]
+        created = max(dates) if dates else None
         if cutoff_ts is not None:
             if created is not None and created > cutoff_ts:
                 continue
@@ -1076,6 +1119,7 @@ def _extract_followups(
 
 def _extract_verdicts(
     verdicts: Iterable[Mapping[str, Any]] | None,
+    cutoff_ts: float | None = None,
 ) -> dict[tuple[str, str], list[tuple[int, float, Literal["approve", "revise"]]]]:
     found: dict[tuple[str, str], list[tuple[int, float, Literal["approve", "revise"]]]] = defaultdict(list)
     if verdicts is None:
@@ -1093,6 +1137,8 @@ def _extract_verdicts(
         round_raw = item.get("round", item.get("review_round", 1))
         round_no = round_raw if isinstance(round_raw, int) and not isinstance(round_raw, bool) and round_raw > 0 else 1
         posted = _parse_timestamp(item.get("posted_at"), "posted_at")
+        if cutoff_ts is not None and posted is not None and posted > cutoff_ts:
+            continue
         found[(proj, wk)].append((round_no, posted if posted is not None else math.inf, verdict))
     return found
 
@@ -1192,7 +1238,7 @@ def _unit_wall_time(
     return None, None
 
 
-def _attempt_metrics(unit_rows: list[_ParsedRow]) -> tuple[int, float | None, int, int]:
+def _attempt_metrics(unit_rows: list[_ParsedRow]) -> tuple[int, float | None, int, int, float, int, float]:
     repair_attempts: dict[tuple[str, ...], list[_ParsedRow]] = defaultdict(list)
     all_attempts: dict[tuple[str, ...], list[_ParsedRow]] = defaultdict(list)
     for row in unit_rows:
@@ -1212,15 +1258,42 @@ def _attempt_metrics(unit_rows: list[_ParsedRow]) -> tuple[int, float | None, in
     estimated_cost = sum(
         1 for group in all_attempts.values() if any(r.cost_estimated for r in group) and any(r.cost_usd is not None for r in group)
     )
+    partial_cost_vals: list[float] = []
+    partial_tokens = 0
+    partial_active_vals: list[float] = []
+    for group in all_attempts.values():
+        if not any(r.cost_usd is not None for r in group):
+            k_costs = [r.known_cost_usd for r in group if r.known_cost_usd is not None]
+            if k_costs:
+                partial_cost_vals.append(k_costs[-1])
+        if not any(r.tokens is not None for r in group):
+            k_toks = [r.known_tokens for r in group if r.known_tokens is not None]
+            if k_toks:
+                partial_tokens += k_toks[-1]
+        if not any(r.active_seconds is not None for r in group):
+            k_acts = [r.known_active_seconds for r in group if r.known_active_seconds is not None]
+            if k_acts:
+                partial_active_vals.append(k_acts[-1])
+    partial_cost = round(math.fsum(partial_cost_vals), 6) if partial_cost_vals else 0.0
+    partial_active = round(math.fsum(partial_active_vals), 6) if partial_active_vals else 0.0
+
     if not repair_attempts:
-        return 0, 0.0, unknown_price, estimated_cost
+        return 0, 0.0, unknown_price, estimated_cost, partial_cost, partial_tokens, partial_active
     repair_actives: list[float] = []
     for group in repair_attempts.values():
         vals = [r.active_seconds for r in group if r.active_seconds is not None]
         if not vals:
-            return len(repair_attempts), None, unknown_price, estimated_cost
+            return len(repair_attempts), None, unknown_price, estimated_cost, partial_cost, partial_tokens, partial_active
         repair_actives.append(vals[-1])
-    return len(repair_attempts), round(math.fsum(repair_actives), 6), unknown_price, estimated_cost
+    return (
+        len(repair_attempts),
+        round(math.fsum(repair_actives), 6),
+        unknown_price,
+        estimated_cost,
+        partial_cost,
+        partial_tokens,
+        partial_active,
+    )
 
 
 def _unit_fell_back(unit: eval_route_units.RouteUnit, unit_rows: list[_ParsedRow]) -> bool:
@@ -1362,8 +1435,7 @@ def _evaluate_unit(
             first_review_verdict = "unknown"
 
     has_filed_followup = (
-        unit.repairs > 0
-        or any((unit.project, wk) in followup_keys for wk in unit.work_keys)
+        any((unit.project, wk) in followup_keys for wk in unit.work_keys)
         or any(r.filed_followup for r in unit_rows)
     )
 
@@ -1397,7 +1469,15 @@ def _evaluate_unit(
             missing_exec_keys.add((r.work_key or "", (r.role or "").lower(), r.attempt))
     missing_execution_attempts = len(missing_exec_keys)
 
-    repair_attempts, repair_active_seconds, unknown_price_attempts, cost_estimated_attempts = _attempt_metrics(unit_rows)
+    (
+        repair_attempts,
+        repair_active_seconds,
+        unknown_price_attempts,
+        cost_estimated_attempts,
+        partial_known_cost,
+        partial_known_tokens,
+        partial_known_active,
+    ) = _attempt_metrics(unit_rows)
     if missing_execution_attempts > 0 and repair_attempts > 0 and any(
         r.missing_execution and _is_repair_row(r) for r in unit_rows
     ):
@@ -1450,14 +1530,14 @@ def _evaluate_unit(
         wall_seconds=wall_seconds,
         repair_wall_seconds=repair_wall_seconds,
         active_seconds=unit.costs.active_seconds if active_complete else None,
-        known_active_seconds=unit.costs.active_seconds,
+        known_active_seconds=round(unit.costs.active_seconds + partial_known_active, 6),
         repair_active_seconds=repair_active_seconds,
         active_seconds_missing=unit.costs.active_seconds_missing + missing_execution_attempts,
         tokens=unit.costs.tokens if tokens_complete else None,
-        known_tokens=unit.costs.tokens,
+        known_tokens=unit.costs.tokens + partial_known_tokens,
         tokens_missing=unit.costs.tokens_missing + missing_execution_attempts,
         cost_usd=unit.costs.cost_usd if cost_complete else None,
-        known_cost_usd=unit.costs.cost_usd,
+        known_cost_usd=round(unit.costs.cost_usd + partial_known_cost, 6),
         cost_usd_missing=unit.costs.cost_usd_missing + missing_execution_attempts,
         cost_estimated_attempts=cost_estimated_attempts,
     )
@@ -1556,8 +1636,14 @@ def _summarize_units(
         elif u.escape_status in ("immature", "unadjudicated", "immature-escape"):
             cohort_records.append({"id": u.unit_id, "source": "immature" if "immature" in u.escape_status else "missing"})
 
+    hd_pending = sum(u.status == "pending" for u in ordered)
+    hd_unadj = sum(u.status != "pending" and not u.events_observed for u in ordered)
+    eligible_hd_units = [u for u in ordered if u.status != "pending" and u.events_observed]
+    hd_denom = len(eligible_hd_units)
+    hd_units = sum(u.human_decisions > 0 for u in eligible_hd_units)
+
     group_findings = [f for u in ordered for f in findings_by_unit.get(u.unit_id, [])]
-    group_events = [e for u in ordered for e in events_by_unit.get(u.unit_id, [])]
+    group_events = [e for u in eligible_hd_units for e in events_by_unit.get(u.unit_id, [])]
     quality = eval_quality.build(
         {"records": cohort_records, "maturity_seconds": maturity_seconds, "cutoff": cutoff_iso},
         group_findings,
@@ -1567,10 +1653,6 @@ def _summarize_units(
     false_blocks = _make_rate(fp_rate.numerator, fp_rate.denominator, unadjudicated=fp_rate.unadjudicated)
     finding_repeats = sum(quality.occurrences.values()) - len(quality.occurrences)
 
-    hd_pending = sum(u.status == "pending" for u in ordered)
-    hd_unadj = sum(u.status != "pending" and not u.events_observed for u in ordered)
-    hd_denom = len(ordered) - hd_pending - hd_unadj
-    hd_units = sum(u.human_decisions > 0 for u in ordered if u.status != "pending" and u.events_observed)
     hd_status: RateStatus = (
         "unavailable" if hd_denom <= 0 else ("estimated" if (hd_pending > 0 or hd_unadj > 0) else "measured")
     )
@@ -1710,6 +1792,9 @@ def _reconcile(
     events_unmatched: int,
     post_ship_submitted: int,
     post_ship_unmatched: int,
+    source_known_cost: float,
+    source_known_tokens: int,
+    source_known_active: float,
 ) -> Reconciliation:
     discrepancies: list[str] = []
 
@@ -1742,25 +1827,34 @@ def _reconcile(
     if vd_adj.denominator + vd_adj.pending + vd_adj.unadjudicated != overall.counts.assigned:
         discrepancies.append("assigned-partition-mismatch")
 
-    known_cost = round(units_report.costs.cost_usd, 6)
+    known_cost = round(source_known_cost, 6)
+    sum_unit_cost = round(math.fsum(u.known_cost_usd for u in unit_outcomes), 6)
     sum_assigned_cost = round(math.fsum(g.costs.known_cost_usd for g in by_assigned_route.values()), 6)
     sum_executed_cost = round(math.fsum(g.costs.known_cost_usd for g in by_executed_path.values()), 6)
     sum_segment_cost = round(math.fsum(s.overall.costs.known_cost_usd for s in by_segment.values()), 6)
-    if any(abs(val - known_cost) > 1e-6 for val in (overall.costs.known_cost_usd, sum_assigned_cost, sum_executed_cost, sum_segment_cost)):
+    if any(
+        abs(val - known_cost) > 1e-6
+        for val in (sum_unit_cost, overall.costs.known_cost_usd, sum_assigned_cost, sum_executed_cost, sum_segment_cost)
+    ):
         discrepancies.append("cost-sum-mismatch")
 
-    known_tokens = units_report.costs.tokens
+    known_tokens = source_known_tokens
+    sum_unit_tokens = sum(u.known_tokens for u in unit_outcomes)
     sum_assigned_tokens = sum(g.costs.known_tokens for g in by_assigned_route.values())
     sum_executed_tokens = sum(g.costs.known_tokens for g in by_executed_path.values())
     sum_segment_tokens = sum(s.overall.costs.known_tokens for s in by_segment.values())
-    if len({known_tokens, overall.costs.known_tokens, sum_assigned_tokens, sum_executed_tokens, sum_segment_tokens}) != 1:
+    if len({known_tokens, sum_unit_tokens, overall.costs.known_tokens, sum_assigned_tokens, sum_executed_tokens, sum_segment_tokens}) != 1:
         discrepancies.append("token-sum-mismatch")
 
-    known_active = round(units_report.costs.active_seconds, 6)
+    known_active = round(source_known_active, 6)
+    sum_unit_active = round(math.fsum(u.known_active_seconds for u in unit_outcomes), 6)
     sum_assigned_active = round(math.fsum(g.active_time.known_seconds for g in by_assigned_route.values()), 6)
     sum_executed_active = round(math.fsum(g.active_time.known_seconds for g in by_executed_path.values()), 6)
     sum_segment_active = round(math.fsum(s.overall.active_time.known_seconds for s in by_segment.values()), 6)
-    if any(abs(val - known_active) > 1e-6 for val in (overall.active_time.known_seconds, sum_assigned_active, sum_executed_active, sum_segment_active)):
+    if any(
+        abs(val - known_active) > 1e-6
+        for val in (sum_unit_active, overall.active_time.known_seconds, sum_assigned_active, sum_executed_active, sum_segment_active)
+    ):
         discrepancies.append("active-seconds-sum-mismatch")
 
     for seg_key, seg in by_segment.items():
@@ -1855,7 +1949,15 @@ def build(
 
     trace_list = _flatten_trace(trace_attempts)
     merged_rows, missing_exec_by_work = _merge_trace_into_rows(raw_list, trace_list)
-    parsed_all = [_parse_row(row, active_pricing, events_observed) for row in merged_rows]
+    parsed_all: list[_ParsedRow] = []
+    for row in merged_rows:
+        parsed = _parse_row(row, active_pricing, events_observed, cutoff_ts=cutoff_ts)
+        if cutoff_ts is not None:
+            if parsed.started_at is not None and parsed.started_at > cutoff_ts:
+                continue
+            if parsed.started_at is None and parsed.finished_at is not None and parsed.finished_at > cutoff_ts:
+                continue
+        parsed_all.append(parsed)
     unique_parsed, duplicate_events_ignored = _deduplicate_parsed(parsed_all)
 
     route_dicts = [_row_to_route_dict(row) for row in unique_parsed]
@@ -1907,8 +2009,12 @@ def build(
     events_submitted = 0
     events_unmatched = 0
     for event in events or ():
-        events_submitted += 1
         key, normalized = _normalize_event(event)
+        if cutoff_ts is not None:
+            ev_at = _parse_timestamp(_first_present(normalized, "answered_at", "decided_at", "at"), "event timestamp")
+            if ev_at is not None and ev_at > cutoff_ts:
+                continue
+        events_submitted += 1
         uid = work_to_unit.get(key) if key is not None else None
         if uid is None:
             events_unmatched += 1
@@ -1916,7 +2022,7 @@ def build(
             events_by_unit[uid].append(normalized)
 
     followup_keys = _extract_followups(followups, cutoff_ts)
-    verdicts_map = _extract_verdicts(verdicts)
+    verdicts_map = _extract_verdicts(verdicts, cutoff_ts)
 
     unit_outcomes = tuple(
         _evaluate_unit(
@@ -1982,6 +2088,20 @@ def build(
             },
         )
 
+    source_partial_cost_vals: list[float] = []
+    source_partial_tokens = 0
+    source_partial_active_vals: list[float] = []
+    for uid_rows in rows_by_unit.values():
+        _, _, _, _, p_cost, p_toks, p_act = _attempt_metrics(uid_rows)
+        if p_cost:
+            source_partial_cost_vals.append(p_cost)
+        source_partial_tokens += p_toks
+        if p_act:
+            source_partial_active_vals.append(p_act)
+    source_known_cost = round(units_report.costs.cost_usd + math.fsum(source_partial_cost_vals), 6)
+    source_known_tokens = units_report.costs.tokens + source_partial_tokens
+    source_known_active = round(units_report.costs.active_seconds + math.fsum(source_partial_active_vals), 6)
+
     reconciliation = _reconcile(
         source_rows=len(parsed_all),
         duplicate_events_ignored=duplicate_events_ignored,
@@ -2001,6 +2121,9 @@ def build(
         events_unmatched=events_unmatched,
         post_ship_submitted=post_ship_submitted,
         post_ship_unmatched=post_ship_unmatched,
+        source_known_cost=source_known_cost,
+        source_known_tokens=source_known_tokens,
+        source_known_active=source_known_active,
     )
 
     return RouteOutcomesReport(
@@ -2031,20 +2154,20 @@ def _snapshot_projects(connection: sqlite3.Connection, schema: post_ship.Schema)
     return sorted(repos)
 
 
-def _snapshot_telemetry(
+def _read_snapshot_telemetry(
     connection: sqlite3.Connection,
     schema: post_ship.Schema,
-    active_pricing: Mapping[str, tuple[float, float, float, float]],
-    cutoff_bound: float | None = None,
-) -> dict[str, dict[str, Any]]:
+) -> list[tuple[str, dict[str, Any]]]:
     cols = schema.get("job_telemetry", set())
     if "job_id" not in cols:
-        return {}
+        return []
     owner = owner_job(cols, "t")
     fields = (
         ("harness", "t.harness"),
         ("started_at", "epoch(t.started_at)"),
         ("finished_at", "epoch(t.finished_at)"),
+        ("updated_at", "epoch(t.updated_at)"),
+        ("last_event_at", "epoch(t.last_event_at)"),
         ("elapsed_seconds", "t.elapsed_seconds"),
         ("tokens_in", "t.tokens_in"),
         ("tokens_cached", "t.tokens_cached"),
@@ -2055,10 +2178,20 @@ def _snapshot_telemetry(
         ("cost_estimated", "t.cost_estimated"),
     )
     selected = ", ".join(expr if name in cols else "NULL" for name, expr in fields)
+    names = tuple(name for name, _ in fields)
+    return [
+        (str(row[0]), dict(zip(names, row[1:])))
+        for row in connection.execute(f"SELECT {owner} AS job_id, {selected} FROM job_telemetry t")
+    ]
+
+
+def _aggregate_telemetry(
+    raw_telemetry: list[tuple[str, dict[str, Any]]],
+    active_pricing: Mapping[str, tuple[float, float, float, float]],
+    cutoff_bound: float | None = None,
+) -> dict[str, dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in connection.execute(f"SELECT {owner} AS job_id, {selected} FROM job_telemetry t"):
-        job_id = str(row[0])
-        values = dict(zip((name for name, _ in fields), row[1:]))
+    for job_id, values in raw_telemetry:
         started = values["started_at"]
         finished = values["finished_at"]
         if cutoff_bound is not None:
@@ -2072,10 +2205,13 @@ def _snapshot_telemetry(
     for job_id, job_rows_tel in grouped.items():
         first_harness = next((r["harness"] for r in job_rows_tel if r["harness"] is not None), None)
         starts = [r["started_at"] for r in job_rows_tel if r["started_at"] is not None]
-        finishes = [r["finished_at"] for r in job_rows_tel if r["finished_at"] is not None]
-        elapsed_vals = [r["elapsed_seconds"] for r in job_rows_tel if r["elapsed_seconds"] is not None]
+        finishes: list[float] = []
+        elapsed_vals: list[float] = []
 
+        any_post_cutoff = False
+        any_missing_elapsed = False
         any_tokens_unknown = False
+        any_known_tokens = False
         total_in = 0
         total_cached = 0
         total_cache_write = 0
@@ -2086,6 +2222,32 @@ def _snapshot_telemetry(
         any_cost_estimated = False
 
         for r in job_rows_tel:
+            finished = r["finished_at"]
+            updated_at = r["updated_at"]
+            last_event_at = r["last_event_at"]
+            post_cutoff_totals = False
+            if cutoff_bound is not None:
+                if finished is not None:
+                    post_cutoff_totals = finished > cutoff_bound
+                else:
+                    post_cutoff_totals = (
+                        (updated_at is not None and updated_at > cutoff_bound)
+                        or (last_event_at is not None and last_event_at > cutoff_bound)
+                    )
+            if post_cutoff_totals:
+                any_post_cutoff = True
+                any_missing_elapsed = True
+                any_tokens_unknown = True
+                any_missing_cost = True
+                continue
+
+            if finished is not None:
+                finishes.append(finished)
+            if r["elapsed_seconds"] is not None:
+                elapsed_vals.append(r["elapsed_seconds"])
+            else:
+                any_missing_elapsed = True
+
             raw_tu = r["tokens_unknown"]
             t_in = r["tokens_in"]
             t_cached = r["tokens_cached"]
@@ -2104,6 +2266,7 @@ def _snapshot_telemetry(
             if not row_tokens_known:
                 any_tokens_unknown = True
             else:
+                any_known_tokens = True
                 total_in += int(t_in or 0)
                 total_cached += int(t_cached or 0)
                 total_cache_write += int(t_cw or 0)
@@ -2141,16 +2304,20 @@ def _snapshot_telemetry(
         telemetry[job_id] = {
             "harness": first_harness,
             "started_at": min(starts) if starts else None,
-            "finished_at": max(finishes) if finishes else None,
-            "elapsed_seconds": round(math.fsum(elapsed_vals), 6) if elapsed_vals else None,
+            "finished_at": None if any_post_cutoff else (max(finishes) if finishes else None),
+            "elapsed_seconds": None if (any_missing_elapsed or not elapsed_vals) else round(math.fsum(elapsed_vals), 6),
+            "known_active_seconds": round(math.fsum(elapsed_vals), 6) if elapsed_vals else None,
             "tokens_in": None if any_tokens_unknown else total_in,
             "tokens_cached": None if any_tokens_unknown else total_cached,
             "tokens_cache_write": None if any_tokens_unknown else total_cache_write,
             "tokens_out": None if any_tokens_unknown else total_out,
             "tokens_unknown": 1 if any_tokens_unknown else 0,
+            "known_tokens": (total_in + total_out) if any_known_tokens else None,
             "cost_usd": None if (any_missing_cost or any_unknown_price) else round(math.fsum(row_costs), 6),
+            "known_cost_usd": round(math.fsum(row_costs), 6) if row_costs else None,
             "cost_estimated": 0 if (any_missing_cost or any_unknown_price) else (1 if any_cost_estimated else 0),
             "price_unknown": 1 if any_unknown_price else 0,
+            "crossed_cutoff": any_post_cutoff,
         }
     return telemetry
 
@@ -2339,15 +2506,13 @@ def from_snapshot(
         else:
             moves_at_cutoff = moves
         ships_at_cutoff = report_measures.ship_times(moves_at_cutoff)
-        telemetry = _snapshot_telemetry(connection, schema, active_pricing, initial_cutoff_bound)
+        raw_telemetry = _read_snapshot_telemetry(connection, schema)
         tables = {str(r[0]) for r in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         verdicts_by_ticket = eval_report._scorecard_verdicts(connection, tables)
         feeder_tickets = eval_corpus._tickets(connection, schema)
         feeder_links = _snapshot_feeder_links(connection, schema, selected_projects)
-        issue_created_lookup: dict[tuple[str, str], float] = {
-            (item.repo, item.issue): item.issue_created_at
-            for item in feeder_links
-            if item.issue_created_at is not None
+        feeder_by_issue: dict[tuple[str, str], _FeederLinkRow] = {
+            (item.repo, item.issue): item for item in feeder_links
         }
         current_states = report_measures._current_states(connection, schema)
 
@@ -2371,18 +2536,26 @@ def from_snapshot(
         if "followup_filings" in tables:
             ff_cols = eval_report._columns(connection, "followup_filings")
             if {"repo", "ticket_id", "status"} <= ff_cols:
-                issue_col = "issue_number" if "issue_number" in ff_cols else "NULL"
+                has_issue_col = "issue_number" in ff_cols
+                issue_col = "issue_number" if has_issue_col else "NULL"
                 ff_created_col = "epoch(created_at)" if "created_at" in ff_cols else "NULL"
-                for repo, tid, status, issue_no, created_at in connection.execute(
-                    f"SELECT lower(repo), ticket_id, status, {issue_col}, {ff_created_col} FROM followup_filings"
+                ff_filed_col = "epoch(filed_at)" if "filed_at" in ff_cols else "NULL"
+                for repo, tid, status, issue_no, created_at, filed_at in connection.execute(
+                    f"SELECT lower(repo), ticket_id, status, {issue_col}, {ff_created_col}, {ff_filed_col} FROM followup_filings"
                 ):
                     repo_str = str(repo)
                     if repo_str not in selected_projects:
                         continue
                     issue_str = None if issue_no is None else str(issue_no)
-                    eff_created = created_at
-                    if eff_created is None and "created_at" not in ff_cols and issue_str is not None:
-                        eff_created = issue_created_lookup.get((repo_str, issue_str))
+                    if has_issue_col and issue_str is None:
+                        continue
+                    feeder_item = feeder_by_issue.get((repo_str, issue_str)) if issue_str is not None else None
+                    issue_created = feeder_item.issue_created_at if feeder_item is not None else None
+                    dates = [ts for ts in (created_at, filed_at, issue_created) if ts is not None]
+                    eff_created = max(dates) if dates else None
+                    if feeder_item is not None and issue_created is None and feeder_item.seen_at is not None:
+                        if eff_created is None or feeder_item.seen_at > eff_created:
+                            eff_created = feeder_item.seen_at
                     raw_followups.append((repo_str, str(tid), status, issue_str, eff_created))
 
         raw_decisions: list[tuple[str, str, str | None, int | None, str | None, str | None, str | None, float | None, bool, int]] = []
@@ -2494,6 +2667,7 @@ def from_snapshot(
             if (bounded := [m for m in rows_m if m[1] <= cutoff_bound])
         }
         ships_at_cutoff = report_measures.ship_times(moves_at_cutoff)
+    telemetry = _aggregate_telemetry(raw_telemetry, active_pricing, cutoff_bound)
 
     followup_records: list[dict[str, Any]] = []
     active_filing_links: list[tuple[str, str, str]] = []
@@ -2589,10 +2763,13 @@ def from_snapshot(
                 jinfo = job_rows.get(jid)
                 jstate = jinfo[3] if jinfo else ""
                 jcreated = jinfo[5] if jinfo else None
+                if cutoff_bound is not None and jcreated is not None and jcreated > cutoff_bound:
+                    continue
                 route_state = traced_attempt.get("route", UNKNOWN)
-                status = "failed" if jstate == "failed" else "complete"
+                crossed = bool(tel.get("crossed_cutoff"))
+                status = "pending" if crossed else ("failed" if jstate == "failed" else "complete")
                 started = tel.get("started_at") if tel.get("started_at") is not None else (jcreated or ticket_start)
-                finished = tel.get("finished_at") if tel.get("finished_at") is not None else ship_ts
+                finished = None if crossed else (tel.get("finished_at") if tel.get("finished_at") is not None else ship_ts)
                 if started is not None and finished is not None and finished < started:
                     finished = started
                 rows.append(
@@ -2616,14 +2793,17 @@ def from_snapshot(
                         "status": status,
                         "harness": tel.get("harness"),
                         "started_at": ticket_start if pos == 1 and ticket_start is not None and (started is None or ticket_start < started) else started,
-                        "finished_at": ship_ts if ship_ts is not None and (finished is None or ship_ts > finished) else finished,
+                        "finished_at": None if crossed else (ship_ts if ship_ts is not None and (finished is None or ship_ts > finished) else finished),
                         "active_seconds": tel.get("elapsed_seconds"),
+                        "known_active_seconds": tel.get("known_active_seconds"),
                         "tokens_in": tel.get("tokens_in"),
                         "tokens_cached": tel.get("tokens_cached"),
                         "tokens_cache_write": tel.get("tokens_cache_write"),
                         "tokens_out": tel.get("tokens_out"),
                         "tokens_unknown": tel.get("tokens_unknown"),
+                        "known_tokens": tel.get("known_tokens"),
                         "cost_usd": tel.get("cost_usd"),
+                        "known_cost_usd": tel.get("known_cost_usd"),
                         "cost_estimated": tel.get("cost_estimated"),
                         "price_unknown": tel.get("price_unknown"),
                         "shipped_at": ship_ts,
@@ -2723,7 +2903,9 @@ def from_snapshot(
                 route_state = traced_attempt.get("route", UNKNOWN)
                 started = tel.get("started_at") if tel.get("started_at") is not None else (jcreated or ticket_start)
                 raw_finished = tel.get("finished_at")
-                finished_after_cutoff = cutoff_bound is not None and raw_finished is not None and raw_finished > cutoff_bound
+                finished_after_cutoff = bool(tel.get("crossed_cutoff")) or (
+                    cutoff_bound is not None and raw_finished is not None and raw_finished > cutoff_bound
+                )
                 finished = None if finished_after_cutoff else raw_finished
                 if started is not None and finished is not None and finished < started:
                     finished = started
@@ -2751,12 +2933,15 @@ def from_snapshot(
                         "started_at": started,
                         "finished_at": finished,
                         "active_seconds": tel.get("elapsed_seconds"),
+                        "known_active_seconds": tel.get("known_active_seconds"),
                         "tokens_in": tel.get("tokens_in"),
                         "tokens_cached": tel.get("tokens_cached"),
                         "tokens_cache_write": tel.get("tokens_cache_write"),
                         "tokens_out": tel.get("tokens_out"),
                         "tokens_unknown": tel.get("tokens_unknown"),
+                        "known_tokens": tel.get("known_tokens"),
                         "cost_usd": tel.get("cost_usd"),
+                        "known_cost_usd": tel.get("known_cost_usd"),
                         "cost_estimated": tel.get("cost_estimated"),
                         "price_unknown": tel.get("price_unknown"),
                     }
@@ -2931,10 +3116,14 @@ def controls() -> dict[str, RouteOutcomesReport]:
     complete_events = [
         {"repo": "control/complete", "ticket": "2", "actor": "human", "kind": "decision", "subject": "repair-route"},
     ]
+    complete_followups = [
+        {"repo": "control/complete", "ticket": "2", "status": "filed", "created_at": base + 200.0},
+    ]
     complete_report = build(
         complete_rows,
         findings=complete_findings,
         events=complete_events,
+        followups=complete_followups,
         cutoff=cutoff,
     )
 
