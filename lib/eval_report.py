@@ -1417,6 +1417,15 @@ def render_metrics(current: Metrics, baseline: Metrics | None = None) -> str:
     if current.release_scorecard.get("rows"):
         lines.append(f"release scorecard v{current.release_scorecard['version']}")
         lines.extend(_release_line(row) for row in current.release_scorecard["rows"])
+    if baseline is not None:
+        for row in _scorecard_comparison(current, baseline):
+            sample = row["sample"]
+            lines.append(
+                f"release scorecard delta {row['project']} {row['assessment']} "
+                f"current outcomes {sample['current']['outcomes']} settled {sample['current']['settled']} "
+                f"baseline outcomes {sample['baseline']['outcomes']} settled {sample['baseline']['settled']} "
+                + " ".join(f"{key} {_none_text(value)}" for key, value in row["delta"].items())
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -1485,6 +1494,10 @@ def render_metrics_json(current: Metrics, baseline: Metrics | None = None) -> st
     payload = _metrics_payload(current)
     if baseline is not None:
         payload["baseline"] = _metrics_payload(baseline)
+        payload["release_scorecard"] = {
+            **current.release_scorecard,
+            "comparison": _scorecard_comparison(current, baseline),
+        }
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -3089,6 +3102,59 @@ def _release_line(row: dict) -> str:
             value = f"p50 {_none_text(cell['p50'])} p90 {_none_text(cell['p90'])}"
         parts.append(f"{name} {value} {cell['label']} {cell['covered']}/{cell['total']}")
     return " ".join(parts)
+
+
+def _release_values(row: dict) -> dict[str, float | None]:
+    values = {}
+    for name, cell in row.items():
+        if isinstance(cell, dict):
+            values[name] = cell["value"]
+            if "p90" in cell:
+                values[f"{name}_p90"] = cell["p90"]
+    return values
+
+
+def _release_assessment(delta: dict[str, float | None]) -> str:
+    if (delta["escape_rate"] or 0) > 0 or (delta["verified_delivery"] or 0) < 0:
+        return "regressed"
+    if delta["escape_rate"] is None:
+        return "insufficient"
+    gains = {
+        name: value if name in ("verified_delivery", "first_review_approve") else -value
+        for name, value in delta.items() if value
+    }
+    if not gains:
+        return "unchanged"
+    if gains.keys() - {"first_review_approve"} and all(gain > 0 for gain in gains.values()):
+        return "improved"
+    return "mixed"
+
+
+def _scorecard_comparison(current: Metrics, baseline: Metrics) -> list[dict]:
+    def totals(metrics: Metrics) -> dict[str, dict]:
+        return {r["project"]: r for r in metrics.release_scorecard.get("rows", []) if r["period"] == "all"}
+
+    def sample(row: dict) -> dict[str, int]:
+        if not row:
+            return {"outcomes": 0, "settled": 0}
+        return {"outcomes": row["outcomes"], "settled": row["escape_rate"]["covered"]}
+
+    now, before = totals(current), totals(baseline)
+    comparisons = []
+    for project in sorted(now.keys() | before.keys()):
+        row, base = now.get(project, {}), before.get(project, {})
+        values, previous = _release_values(row), _release_values(base)
+        delta = {}
+        for name in values or previous:
+            value, old = values.get(name), previous.get(name)
+            delta[name] = None if value is None or old is None else round(value - old, 6)
+        comparisons.append({
+            "project": project,
+            "sample": {"current": sample(row), "baseline": sample(base)},
+            "delta": delta,
+            "assessment": "unchanged" if row == base else _release_assessment(delta),
+        })
+    return comparisons
 
 
 def _release_usage(

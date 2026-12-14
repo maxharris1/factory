@@ -14,6 +14,7 @@ import pytest
 from datetime import datetime, timezone
 
 from lib import cli, feeder, job_detail, remote, telemetry
+from lib.dashboard_evals import collect_weekly
 from lib.device_pool import DevicePool
 from lib.eval_report import (
     NO_RATIO,
@@ -1603,3 +1604,103 @@ def test_release_scorecard_groups_undated_outcomes_only_in_an_unbounded_report(t
     row = next(r for r in rows if r["period"] == "unknown")
     assert row["verified_delivery"] == {"value": None, "label": "unavailable", "covered": 0, "total": 1}
     assert build_metrics(queue.path, since=SINCE).release_scorecard == {"version": 1, "rows": []}
+
+
+def test_release_comparison_identical_baseline_has_zero_deltas(tmp_path: Path) -> None:
+    db = _release_db(tmp_path)
+    current = build_metrics(db, since=SINCE, until="2026-11-20T00:00:00Z")
+    baseline = build_metrics(db, since=SINCE, until="2026-11-20T00:00:00Z")
+    card = json.loads(render_metrics_json(current, baseline))["release_scorecard"]
+    assert [row["project"] for row in card["comparison"]] == ["all", "other/repo", "owner/repo"]
+    for row in card["comparison"]:
+        assert row["assessment"] == "unchanged"
+        assert row["sample"]["current"] == row["sample"]["baseline"]
+        assert all(value == 0 for value in row["delta"].values() if value is not None)
+    delta = card["comparison"][0]["delta"]
+    assert delta["rounds"] == delta["rounds_p90"] == delta["cycle_hours"] == delta["cycle_hours_p90"] == 0
+    assert delta["tokens_measured"] == delta["tokens_estimated"] == delta["cost_usd_measured"] == 0
+    assert delta["cost_usd_estimated"] is None
+
+
+def _release_cohort(directory: Path, decisions: str, *, escape: bool = False) -> Path:
+    _, queue = setup(directory)
+    with sqlite3.connect(queue.path) as connection:
+        feeder.ensure_tables(connection)
+        for i, decision in enumerate(decisions, start=1):
+            _head_verdict(connection, str(i), f"v{i}", decision, day=6, review_round=1, lines=5)
+            _transition(connection, str(i), 7)
+        connection.execute(
+            "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, "
+            "issue_created_at, first_seen_at, seen_at) "
+            "VALUES ('owner/repo', '99', 'github', ?, 'claude', 'fed', 'low', ?, ?, ?)",
+            ("fix: regression from #1" if escape else "unrelated", _day(9), _day(9), _day(20)),
+        )
+    return queue.path
+
+
+@pytest.mark.parametrize(("escape", "assessment"), [(True, "regressed"), (False, "mixed")])
+def test_release_comparison_higher_approvals_on_smaller_sample(tmp_path: Path, escape: bool, assessment: str) -> None:
+    until = "2026-11-20T00:00:00Z"
+    baseline = build_metrics(_release_cohort(tmp_path / "base", "AARR"), until=until)
+    current = build_metrics(_release_cohort(tmp_path / "now", "AA", escape=escape), until=until)
+    rows = json.loads(render_metrics_json(current, baseline))["release_scorecard"]["comparison"]
+    assert [row["project"] for row in rows] == ["all", "owner/repo"]
+    for row in rows:
+        assert row["sample"] == {
+            "current": {"outcomes": 2, "settled": 2}, "baseline": {"outcomes": 4, "settled": 4},
+        }
+        assert row["delta"]["first_review_approve"] == 0.5
+        assert row["delta"]["escape_rate"] == (0.5 if escape else 0)
+        assert row["assessment"] == assessment
+    text = render_metrics(current, baseline)
+    assert f"release scorecard delta owner/repo {assessment}" in text
+    assert "first_review_approve 0.5" in text
+
+
+def test_release_comparison_distinguishes_fewer_escapes_from_missing_observations(tmp_path: Path) -> None:
+    db = _release_cohort(tmp_path / "now", "AA")
+    until = "2026-11-20T00:00:00Z"
+    baseline = build_metrics(_release_cohort(tmp_path / "base", "AA", escape=True), until=until)
+    for cutoff, delta, assessment in [(until, -0.5, "improved"), (UNTIL, None, "insufficient")]:
+        report = json.loads(render_metrics_json(build_metrics(db, until=cutoff), baseline))
+        row = report["release_scorecard"]["comparison"][0]
+        assert row["delta"]["escape_rate"] == delta
+        assert row["assessment"] == assessment
+
+
+def test_release_comparison_matches_projects_and_guards_delivery(tmp_path: Path) -> None:
+    until = "2026-11-20T00:00:00Z"
+    baseline = build_metrics(_release_cohort(tmp_path / "base", "RR", escape=True), until=until)
+    current = build_metrics(_release_db(tmp_path / "now"), until=until)
+    card = json.loads(render_metrics_json(current, baseline))["release_scorecard"]
+    rows = {row["project"]: row for row in card["comparison"]}
+    assert rows["all"]["delta"]["verified_delivery"] == -0.25
+    project = rows["owner/repo"]
+    assert project["delta"]["verified_delivery"] == -0.3333
+    assert project["delta"]["escape_rate"] == 0
+    assert project["delta"]["first_review_approve"] == 0.5
+    assert project["assessment"] == "regressed"
+    added = rows["other/repo"]
+    assert added["sample"]["baseline"] == {"outcomes": 0, "settled": 0}
+    assert all(value is None for value in added["delta"].values())
+    assert added["assessment"] == "insufficient"
+
+
+def test_release_comparison_preserves_weekly_consumers(tmp_path: Path) -> None:
+    metrics = build_metrics(_release_db(tmp_path), since=SINCE, until="2026-11-20T00:00:00Z")
+    compared = render_metrics_json(metrics, metrics)
+    report = json.loads(compared)
+    plain = json.loads(render_metrics_json(metrics))
+    assert {"metrics", "weekly_digest", "model_scorecard", "outcome_work"} <= report.keys()
+    assert "comparison" not in plain["release_scorecard"]
+    assert report.pop("baseline") == plain
+    assert report["release_scorecard"].pop("comparison")
+    assert report == plain
+    path = tmp_path / "weekly-2026-11-23.json"
+    path.write_text(compared)
+    weekly = collect_weekly(tmp_path)
+    assert weekly["state"] == "ok" and weekly["weeks"][0]["metrics"]
+    assert {"weekly_digest", "model_scorecard"} <= weekly.keys()
+    del plain["release_scorecard"]
+    path.write_text(json.dumps(plain))
+    assert collect_weekly(tmp_path) == weekly
