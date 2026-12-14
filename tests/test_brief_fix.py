@@ -135,7 +135,7 @@ def test_a_review_fix_asks_for_reproduction_root_cause_smallest_correction_and_p
         "its root cause",
         "Make the smallest correction that fixes them all",
         "a test of the rule that fails on the current head",
-        "3. Keep what earlier rounds proved: the acceptance criteria, closed findings and passing tests.",
+        "Keep what earlier rounds proved: the acceptance criteria, closed findings and passing tests.",
         "## Proof\nThe ready names the pushed head and, for each finding, the failing reproduction",
     ]
     positions = [task.index(step) for step in steps]
@@ -143,7 +143,7 @@ def test_a_review_fix_asks_for_reproduction_root_cause_smallest_correction_and_p
 
 
 def test_a_fix_never_invites_a_pass_it_did_not_see():
-    assert "One that does not reproduce gets no change." in _review_fix()
+    assert "One that does not reproduce gets no change;" in _review_fix()
     assert "or the command and output showing it no longer reproduces" in _review_fix()
     assert "It claims no pass you did not run." in _review_fix()
     assert "It claims no pass you did not see." in _ci_fix(FailedCheck("pytest", cause="code"), logs={})
@@ -192,10 +192,8 @@ def test_every_fix_says_what_to_do_when_the_branch_moved_during_the_job():
 def test_a_metadata_only_finding_is_fixed_without_a_commit_at_the_same_head():
     task = _review_fix()
 
-    assert (
-        f"4. A finding only about PR metadata (title, body) needs `{GH} pr edit` and no commit; if that is all, "
-        "post `ready` at the same head."
-    ) in task
+    assert f"one only about PR metadata (title, body) needs `{GH} pr edit` and no commit." in task
+    assert "4. Push, then post the ready handoff below with the head you pushed, or at the same head if you changed only PR metadata." in task
 
 
 def test_a_fix_does_not_repeat_the_build_playbook():

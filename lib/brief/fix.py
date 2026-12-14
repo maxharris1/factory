@@ -206,13 +206,13 @@ def _class_fix_steps(facts: dict, item: str, narrow: str) -> list[str]:
         _checkout(facts),
         f"2. For each {item}: reproduce it at the current head, name the rule it breaks and its root cause, and "
         "find every path that breaks that rule. Make the smallest correction that fixes them all, with a test of "
-        f"the rule that fails on the current head. {narrow} One that does not reproduce gets no change.",
-        "3. Keep what earlier rounds proved: the acceptance criteria, closed findings and passing tests.",
-        f"4. A {item} only about PR metadata (title, body) needs `{GH} pr edit` and no commit; if that is all, "
-        "post `ready` at the same head.",
-        f"5. Run only the new tests and the tests for the files you touched, plus a short smoke set, {TEST_SCOPE} "
+        f"the rule that fails on the current head. {narrow} Keep what earlier rounds proved: the acceptance "
+        "criteria, closed findings and passing tests. One that does not reproduce gets no change; one only about "
+        f"PR metadata (title, body) needs `{GH} pr edit` and no commit.",
+        f"3. Run only the new tests and the tests for the files you touched, plus a short smoke set, {TEST_SCOPE} "
         "Then run the router's \"Before ready\" steps.",
-        "6. Push, then post the ready handoff below with the head you pushed.",
+        "4. Push, then post the ready handoff below with the head you pushed, or at the same head if you changed "
+        "only PR metadata.",
     ]
 
 
