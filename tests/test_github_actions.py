@@ -3246,6 +3246,154 @@ def json_result(document: object) -> GhResult:
     return GhResult(0, json.dumps(document), "")
 
 
+@pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".github/workflows/test.yaml"])
+def test_proof_workflow_reads_the_workflow_id_and_path_of_a_run(path: str) -> None:
+    actions, gh = adapter()
+    gh.route((f"{REPO}/actions/runs/503",), json_result({"workflow_id": 17, "path": path}))
+
+    assert actions.proof_workflow("owner/repo", "503") == (17, path)
+
+
+def test_proof_workflow_rejects_an_invalid_run_id_before_any_call() -> None:
+    actions, gh = adapter()
+    with pytest.raises(GitHubAdapterError):
+        actions.proof_workflow("owner/repo", "503/jobs")
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("workflow_id", "17"),
+        ("workflow_id", True),
+        ("path", None),
+        ("path", "ci.yml"),
+        ("path", ".github/workflows/../other.yml"),
+        ("path", ".github/workflows/ci.txt"),
+    ],
+)
+def test_proof_workflow_rejects_invalid_metadata(field: str, value: object) -> None:
+    actions, gh = adapter()
+    run = {"workflow_id": 17, "path": ".github/workflows/ci.yml", field: value}
+    gh.route((f"{REPO}/actions/runs/503",), json_result(run))
+
+    with pytest.raises(GitHubAdapterError):
+        actions.proof_workflow("owner/repo", "503")
+
+
+BRANCH = "factory/issue-42"
+BRANCH_TIP = (f"{REPO}/git/ref/heads/{BRANCH}",)
+DISPATCH = ("-X", "POST", f"{REPO}/actions/workflows/17/dispatches", "-f", f"ref={BRANCH}")
+
+
+def branch_ref(sha: str = HEAD) -> GhResult:
+    return json_result({"ref": f"refs/heads/{BRANCH}", "object": {"type": "commit", "sha": sha}})
+
+
+def test_dispatch_workflow_reads_and_posts_in_the_same_repo() -> None:
+    gh = RecordedGh()
+    actions = GitHubReviewActions(gh, cache_ttl="1h")
+    gh.route(BRANCH_TIP, branch_ref())
+    gh.route(DISPATCH, GhResult(0, "", ""))
+
+    assert actions.dispatch_workflow("owner/repo", 17, BRANCH, HEAD) == "requested"
+    assert gh.keys() == [BRANCH_TIP, DISPATCH]
+
+
+@pytest.mark.parametrize("tip", [branch_ref(BASE), GhResult(1, "", "gh: Not Found (HTTP 404)")])
+def test_dispatch_workflow_skips_a_moved_or_missing_branch(tip: GhResult) -> None:
+    actions, gh = adapter()
+    gh.route(BRANCH_TIP, tip)
+
+    assert actions.dispatch_workflow("owner/repo", 17, BRANCH, HEAD) == "moved"
+    assert gh.keys() == [BRANCH_TIP]
+
+
+@pytest.mark.parametrize("tip", [TIMEOUT, served("ref-main-head.json")])
+def test_dispatch_workflow_propagates_a_failed_or_mismatched_ref_read(tip: GhResult | BaseException) -> None:
+    actions, gh = adapter()
+    gh.route(BRANCH_TIP, tip)
+
+    with pytest.raises(GitHubAdapterError):
+        actions.dispatch_workflow("owner/repo", 17, BRANCH, HEAD)
+    assert gh.keys() == [BRANCH_TIP]
+
+
+@pytest.mark.parametrize(
+    "repo, workflow_id, branch, head",
+    [
+        ("owner/repo/other", 17, BRANCH, HEAD),
+        ("owner/repo", True, BRANCH, HEAD),
+        ("owner/repo", "17", BRANCH, HEAD),
+        ("owner/repo", 17, "main..evil", HEAD),
+        ("owner/repo", 17, "refs/pull/1/head", HEAD),
+        ("owner/repo", 17, "refs/tags/v1", HEAD),
+        ("owner/repo", 17, HEAD, HEAD),
+        ("owner/repo", 17, BRANCH, HEAD[:7]),
+        ("owner/repo", 17, BRANCH, HEAD.upper()),
+    ],
+)
+def test_dispatch_workflow_validates_before_any_call(repo: str, workflow_id: int, branch: str, head: str) -> None:
+    actions, gh = adapter()
+    with pytest.raises(GitHubAdapterError):
+        actions.dispatch_workflow(repo, workflow_id, branch, head)
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        TIMEOUT,
+        OSError(),
+        GhResult(1, "", "gh: Bad Gateway (HTTP 502)"),
+        GhResult(1, "", "gh: Too Many Requests (HTTP 429)"),
+        GhResult(1, "", "gh: API rate limit exceeded (HTTP 403)"),
+    ],
+)
+def test_dispatch_workflow_never_retries_an_ambiguous_post(response: GhResult | BaseException) -> None:
+    actions, gh = adapter()
+    gh.route(BRANCH_TIP, branch_ref())
+    gh.route(DISPATCH, response)
+
+    assert actions.dispatch_workflow("owner/repo", 17, BRANCH, HEAD) == "ambiguous"
+    assert gh.keys() == [BRANCH_TIP, DISPATCH]
+
+
+@pytest.mark.parametrize(
+    "status, response",
+    [
+        (422, transcript("dispatch-422-no-trigger.json")),
+        (403, GhResult(1, '{"message":"Forbidden"}', "gh: Forbidden (HTTP 403)")),
+        (404, GhResult(1, '{"message":"Not Found"}', "gh: Not Found (HTTP 404)")),
+    ],
+)
+def test_dispatch_workflow_reports_refusals(status: int, response: GhResult) -> None:
+    actions, gh = adapter()
+    gh.route(BRANCH_TIP, branch_ref())
+    gh.route(DISPATCH, response)
+
+    with pytest.raises(GitHubAdapterError) as error:
+        actions.dispatch_workflow("owner/repo", 17, BRANCH, HEAD)
+    assert error.value.http_status == status
+    assert error.value.api_message == json.loads(response.stdout)["message"]
+    assert gh.keys() == [BRANCH_TIP, DISPATCH]
+
+
+def test_base_checks_stays_red_after_dispatch_on_a_branch() -> None:
+    actions, gh = adapter()
+    gh.route(BRANCH_TIP, branch_ref())
+    gh.route(DISPATCH, GhResult(0, "", ""))
+    main_runs = (f"{REPO}/actions/runs?branch=main&event=push&status=completed&per_page=100&page=1",)
+    gh.route(main_runs, json_result({"workflow_runs": [base_run(503, 17)]}))
+    gh.route(base_jobs(503), shards(503, "failure"))
+
+    assert actions.dispatch_workflow("owner/repo", 17, BRANCH, HEAD) == "requested"
+    red = main_red(actions.base_checks("owner/repo", "main"), ["test (*)"])
+
+    assert red is not None and red.head == "sha503"
+    assert gh.keys() == [BRANCH_TIP, DISPATCH, main_runs, base_jobs(503)]
+
+
 def test_base_checks_reads_each_workflows_latest_completed_run_by_job_name() -> None:
     actions, gh = adapter()
     gh.route(
