@@ -16,7 +16,7 @@ import pytest
 
 from lib.dispatch.types import BaseCheck
 from lib.evidence.ci import main_red
-from lib.feeder import FEEDER_TABLE, Feeder, ensure_tables, feeder_counts, feeder_items
+from lib.feeder import FEEDER_TABLE, Feeder, ensure_tables, feeder_counts, feeder_items, plan_mode_for
 from lib.feeder_gates import (
     GateLines,
     Holds,
@@ -32,6 +32,7 @@ from lib.feeder_gates import (
     paths_collide,
     stacked_lines,
 )
+from lib.ticket_check import preview_ticket
 from tests.test_feeder import (
     FACTORY_MD,
     GITHUB_ORCH,
@@ -47,7 +48,7 @@ from tests.test_feeder import (
     make_feeder,
     rows,
 )
-from tests.test_feeder_template import body, wakes
+from tests.test_feeder_template import body, go_and_brief, wakes
 
 HOME = "owner/app"
 OPEN = RefStatus(Progress.OPEN)
@@ -362,6 +363,63 @@ def test_parse_touches_ignores_parentheticals_and_prose_words() -> None:
         "src/features/library/LibraryShell.tsx",
         "Makefile",
     }
+
+
+def test_read_only_anchors_leave_preview_and_feed_building(tmp_path: Path) -> None:
+    draft = body(extra="Touches: lib/a.py, ./lib/b.py")
+    anchored = draft + (
+        "\n## Context & Anchors\n"
+        "See docs/guide.md and README.md. Compare `lib/c.py:42`, lib/d.py and lib/e.py.\n"
+    )
+    before = preview_ticket(draft, repo=HOME)
+    after = preview_ticket(anchored, repo=HOME)
+    assert before.paths == after.paths == ("lib/a.py", "lib/b.py")
+    assert before.plan_mode == after.plan_mode == "none"
+    assert before.start_state == after.start_state == "building"
+
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(7, body=anchored, template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert go["state"] == after.start_state
+    assert "- Start: building (2 expected writes, 2 in production code)" in head
+    assert "- Plan mode:" not in head
+
+
+@pytest.mark.parametrize(
+    ("text", "mode", "reason"),
+    [
+        (body(risk="Risk: high", extra="Touches: lib/a.py"), "full", "high risk"),
+        (body(plan="Plan first: yes", extra="Touches: lib/a.py"), "full", "Plan first: yes"),
+        (body(extra="Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py, lib/e.py"), "full", "5 expected writes"),
+        (body(extra="Touches: lib/a.py, lib/b.py, tests/test_a.py, docs/a.md"), "light",
+         "4 expected writes, 2 in production code"),
+        (body(extra="Touches: lib/a.py, lib/b.py, lib/c.py\nSee lib/d.py and lib/e.py."), "light", "3 expected writes"),
+        (body(extra="Update lib/a.py, lib/b.py and lib/c.py."), "light", "3 paths in the ticket"),
+    ],
+    ids=["high-risk", "plan-first", "five-production", "four-total", "three-production-with-anchors", "legacy"],
+)
+def test_planning_routes_survive_write_scoping(tmp_path: Path, text: str, mode: str, reason: str) -> None:
+    preview = preview_ticket(text, repo=HOME)
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues[HOME] = [issue(7, body=text, template=False)]
+    feeder.feed_once()
+    go, brief = go_and_brief(github)
+    head = brief.split("###", 1)[0]
+    assert preview.start_state == go["state"] == "planning"
+    assert preview.plan_mode == mode
+    assert f"- Plan mode: {mode}" in head
+    assert reason in head
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["", "Touches: none", "Touches: N/A", "Touches: lib/", "Touches: lib/*.py", "Touches: ../other.py"],
+)
+def test_uncertain_writes_keep_prose_routing(header: str) -> None:
+    assert plan_mode_for(header + "\nUpdate lib/a.py, lib/b.py and lib/c.py.") == "light"
+    assert plan_mode_for(header + "\nUpdate lib/a.py, lib/b.py, lib/c.py, lib/d.py and lib/e.py.") == "full"
 
 
 @pytest.mark.parametrize(

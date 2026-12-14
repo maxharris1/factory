@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_block import StateBlock, html_block
@@ -15,15 +15,13 @@ from lib.brief_comment import FACTORY_MD_HEADING
 from lib.dispatch.types import StackParent
 from lib.dispatcher import Comment
 from lib.factory_md import FactoryContext
+from lib.feeder.gates import PlanMode, plan_scope
 from lib.feeder_gates import _strip_raw_html_comments, is_main_fix, path_matches
 from lib.github_actions import CI_SKIP_DIRECTIVE
 from lib.handoff import Handoff, HandoffError, format_comment, parse_comment
 from lib.journeys import Journey, JourneyCode, QaCriterion, QaPlan, parse_features, problems, qa_tag
 from lib.pr_title import prefixed
 from lib.ticket_type import TICKET_TYPES
-
-if TYPE_CHECKING:
-    from lib.feeder.gates import PlanMode
 
 ORCHESTRATOR = "grok-bot"
 
@@ -642,16 +640,17 @@ def _brief(
     fence = _fence(body)
     if is_main_fix(issue.labels):
         why = "it is a main-fix ticket, so it starts building"
-    elif state == "planning" and plan_mode == "light":
-        why = "the ticket touches 2-3 files, so it starts with a light plan"
     elif state == "planning" and template.plan_first:
         why = "the ticket says Plan first: yes"
     elif state == "planning" and risk == "high":
         why = "the ticket is high risk, so it starts with a full plan"
-    elif state == "planning":
-        why = "the ticket names more than 3 files, so it starts with a plan"
     else:
-        why = "the ticket names 3 files or fewer, so it starts building"
+        scope = plan_scope(issue.body, touches)
+        if scope.declared:
+            unit = "expected write" if scope.total == 1 else "expected writes"
+        else:
+            unit = "path in the ticket" if scope.total == 1 else "paths in the ticket"
+        why = f"{scope.total} {unit}, {scope.production} in production code"
     source = template.risk_source if template.risk == risk else None
     warnings = (
         *template.warnings,
