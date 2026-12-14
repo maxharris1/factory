@@ -46,7 +46,7 @@
 .mc-rp-col{display:flex;align-items:flex-end;width:100%;height:96px;background:var(--bg)}
 .mc-rp-dfill{display:block;width:100%;background:var(--ok)}
 .mc-rp-axis{display:flex;justify-content:space-between;gap:12px;margin-top:6px;font:11px/1.4 var(--mono);color:var(--muted)}
-.mc-rp-models,.mc-rp-digest,.mc-rp-scorecard,.mc-rp-measures{width:100%}
+.mc-rp-outcomes,.mc-rp-models,.mc-rp-digest,.mc-rp-scorecard,.mc-rp-measures{width:100%}
 .mc-rp-mgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:8px}
 .mc-rp-mcard{min-width:0;display:flex;flex-direction:column;gap:3px;padding:10px 12px 12px;background:var(--bg);box-shadow:var(--elev)}
 .mc-rp-metric{font-size:15px;color:var(--text);overflow-wrap:anywhere}
