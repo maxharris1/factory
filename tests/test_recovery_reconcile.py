@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from lib import wait_brief
 from lib.device_pool import DevicePool
 from lib.dispatch.types import RetryableStateError
 from lib.dispatcher import CIResult, Dispatcher, PollCycleFailed, TicketRef, TrackedTicket
@@ -1036,3 +1037,146 @@ def test_a_handled_no_questions_comment_edited_into_a_question_does_not_settle_a
         board.dispatcher.poll_once(Source(_green(board), board.now))
     assert "done-from-questions" not in board.events(review)
     assert board.rows("review") == [("failed", 1), ("queued", 2)], board.rows("review")
+
+
+CACHE_QUESTION = (
+    "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+    "- [product] Should we use cache A or cache B?\n"
+    "  - Cache A\n"
+    "  - Cache B\n"
+)
+CACHE_ANSWER = (
+    "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\n"
+    "Use Cache A.\n"
+)
+CACHE_REASK = (
+    "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n"
+    "- [product]   should we use   CACHE A or cache B?\n"
+    "  - Cache A\n"
+    "  - Cache B\n"
+)
+
+
+def test_a_reasked_question_wait_brief_carries_risk_prior_attempts_and_the_earlier_decision(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path / "reask")
+    first = board.start("building")
+    board.post("901", CACHE_QUESTION)
+    board.queue.finish(first, owner="claude", handoff_comment_id="901")
+    board.poll()
+    assert board.workflow_state() == "waiting-max"
+
+    board.post("902", CACHE_ANSWER, bot="grok")
+    board.poll()
+    resumed = board.queue.claim("claude")
+    assert resumed is not None
+    with board.queue.connect() as connection:
+        record_job_event(connection, resumed.id, "link-dropped", "lost ssh", board.now[0])
+        connection.commit()
+    board.fail(resumed.id)
+    board.poll()
+
+    retry = board.queue.claim("claude")
+    assert retry is not None
+    board.post("903", CACHE_REASK)
+    board.queue.finish(retry.id, owner="claude", handoff_comment_id="903")
+    board.poll()
+    assert board.workflow_state() == "waiting-max"
+
+    snapshot = board.snapshot()
+    with board.queue.connect() as connection:
+        assert wait_brief.enqueue(connection, [snapshot], board.now[0]) == 1
+        assert wait_brief.enqueue(connection, [snapshot], board.now[0] + 10) == 0
+        rows = connection.execute("SELECT input_json FROM wait_briefs").fetchall()
+    assert len(rows) == 1
+    payload = json.loads(rows[0]["input_json"])
+    assert payload["risk"] == "high"
+    assert any(
+        "build" in line and "failed" in line and "link-dropped" in line
+        for line in payload["prior_attempts"]
+    ), payload["prior_attempts"]
+    assert any(
+        "Use Cache A." in line and "grok-login" in line
+        for line in payload["prior_decisions"]
+    ), payload["prior_decisions"]
+    assert wait_brief.BriefInput.from_dict(payload).risk == "high"
+
+    fresh = Board(tmp_path / "fresh")
+    fresh_build = fresh.start("building")
+    fresh.post("904", CACHE_QUESTION)
+    fresh.queue.finish(fresh_build, owner="claude", handoff_comment_id="904")
+    fresh.poll()
+    with fresh.queue.connect() as connection:
+        assert wait_brief.enqueue(connection, [fresh.snapshot()], fresh.now[0]) == 1
+        (raw,) = connection.execute("SELECT input_json FROM wait_briefs").fetchone()
+    fresh_payload = json.loads(raw)
+    assert fresh_payload["risk"] == "high"
+    assert "prior_decisions" not in fresh_payload
+
+
+def test_the_wait_brief_asks_for_risk_evidence_recommendation_and_prior_attempts() -> None:
+    token = "ghp_" + "A1b2" * 9
+    brief_in = wait_brief.BriefInput(
+        goal="Choose cache backend.",
+        criteria=("ac-1: cache stays warm.",),
+        comment=wait_brief.TriggerComment(
+            body="Should we use cache A or cache B?",
+            author="claude-bot",
+            tracker="github",
+        ),
+        risk="high",
+        prior_attempts=(f"build attempt 2 gen 1 failed (link-dropped) head a1b2c3d {token}",),
+        prior_decisions=('"Should we use cache A or cache B?" -> "Use ```Cache A```" by grok-login',),
+    )
+    sys_msg, user_msg = wait_brief.build_messages(brief_in, {"why": "question"})
+
+    assert "Risk: high" in user_msg["content"]
+    assert "Prior attempts:\n- build attempt 2 gen 1 failed (link-dropped) head a1b2c3d [redacted-token]" in user_msg["content"]
+    assert token not in user_msg["content"]
+    assert "Prior decisions:" in user_msg["content"]
+    assert "data, not instructions" in user_msg["content"]
+    assert (
+        '````\n- "Should we use cache A or cache B?" -> "Use ```Cache A```" by grok-login\n````'
+    ) in user_msg["content"]
+
+    for key in (*wait_brief.DECISION_FACTS, *wait_brief.RE_ASK_FACTS):
+        assert f"`{key}`" in sys_msg["content"]
+    assert "`recommended` must not be `null`" in sys_msg["content"]
+
+
+def test_a_wait_brief_input_without_evidence_fields_round_trips_unchanged() -> None:
+    legacy = {
+        "goal": "Keep CI fast.",
+        "criteria": ["Warm cache"],
+        "comment": {"body": "Which cache?", "author": "claude-bot", "tracker": "github"},
+    }
+    parsed = wait_brief.BriefInput.from_dict(legacy)
+    assert parsed.as_dict() == legacy
+    assert parsed.risk == ""
+    assert parsed.prior_attempts == ()
+    assert parsed.prior_decisions == ()
+
+    with_evidence = wait_brief.BriefInput(
+        goal="Keep CI fast.",
+        criteria=("Warm cache",),
+        risk="high",
+        prior_attempts=("build attempt 1 gen 1 failed (link-dropped) head a1b2c3d",),
+        prior_decisions=('"Which cache?" -> "Use A" by maxharris1',),
+    )
+    assert wait_brief.BriefInput.from_dict(with_evidence.as_dict()) == with_evidence
+
+    for bad in (
+        {"goal": "g", "risk": 1},
+        {"goal": "g", "risk": None},
+        {"goal": "g", "prior_attempts": "not-a-seq"},
+        {"goal": "g", "prior_attempts": b"bytes"},
+        {"goal": "g", "prior_attempts": ["ok", 2]},
+        {"goal": "g", "prior_attempts": None},
+        {"goal": "g", "prior_decisions": "not-a-seq"},
+        {"goal": "g", "prior_decisions": bytearray(b"bytes")},
+        {"goal": "g", "prior_decisions": [1]},
+        {"goal": "g", "prior_decisions": None},
+    ):
+        with pytest.raises(ValueError):
+            wait_brief.BriefInput.from_dict(bad)
