@@ -1185,6 +1185,18 @@ def test_the_session_drawer_lane_parks_qa_on_two_tickets_and_waives_only_the_unm
     assert (comment["number"], comment["body"].splitlines()[0]) == (8, f"/qa waive {lane.PARKED_HEAD}")
 
 
+def test_the_sign_in_lane_fake_github_answers_the_held_pr_head(tmp_path: Path) -> None:
+    lane = _load_lane()
+    process = boot(tmp_path)
+    try:
+        browser = _signed_in_drawer(ready_url(process).rstrip("/"), lane)
+        answer = browser.json("/api/head", {"repo": lane.REPO, "pr": int(lane.HELD_TICKET)})
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+    assert answer == (200, {"head": lane.HELD_HEAD})
+
+
 def _outcome_rows(html: str) -> tuple[str, dict[str, list[str]]]:
     section = re.search(r'id="mc-rp-outcomes">(.*?)</section>', html, re.S).group(1)
     assessment = re.search(r"Assessment\s*</[^>]+>\s*<[^>]+>([^<]+)<", section).group(1)

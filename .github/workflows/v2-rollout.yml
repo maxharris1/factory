@@ -2,12 +2,17 @@ name: V2 rollout audit
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17 */2 * * *'
+    - cron: '17 * * * *'
+  push:
+    branches: [main]
 permissions:
   actions: read
   contents: read
   issues: read
   pull-requests: read
+concurrency:
+  group: v2-rollout-${{ github.event_name == 'push' && 'fallback' || github.run_id }}
+  cancel-in-progress: false
 jobs:
   inspect:
     if: github.repository == 'maxharris1/factory' && github.ref == 'refs/heads/main'
@@ -17,14 +22,30 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Decide whether to run fallback scan
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/v2_rollout.py decide
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        if: steps.decide.outputs.scan == 'true'
         with:
           python-version: "3.12"
           activate-environment: true
-      - run: uv pip install --require-hashes -r requirements.lock
+      - if: steps.decide.outputs.scan == 'true'
+        run: uv pip install --require-hashes -r requirements.lock
       - name: Report queue and main integration exceptions
+        id: report
+        if: steps.decide.outputs.scan == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          python scripts/v2_rollout.py | tee -a "$GITHUB_STEP_SUMMARY"
+          python scripts/v2_rollout.py report | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Flag report exceptions
+        if: steps.decide.outputs.scan == 'true' && steps.report.outputs.exceptions != '0'
+        env:
+          EXCEPTIONS: ${{ steps.report.outputs.exceptions }}
+        run: |
+          echo "V2 rollout audit completed with ${EXCEPTIONS} exceptions." >&2
+          exit 1
