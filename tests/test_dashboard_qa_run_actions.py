@@ -101,7 +101,7 @@ def test_sign_off_row_follows_the_verdict_with_the_three_qa_actions(tmp_path: Pa
 def test_a_note_on_a_failed_scenario_prefills_request_changes_and_can_be_removed(tmp_path: Path) -> None:
     opened, typed, added, asked, removed, verified = _held(tmp_path, then=(
         _note("Counter is wrong"), _click("Add to request changes"), _click("Request changes…"), _click("Remove"),
-        ["click", {"attr": {"aria-selected": "false"}}]))
+        ["click", {"attr": {"data-tone": "ok", "aria-selected": "false"}}]))
     assert opened["selected"] == "qa-2" and opened["noteInput"] and opened["ask"] is None
     assert typed["note"] == "Add to request changes"
     assert added["note"] == "Add to request changesqa-2: Counter is wrongRemove"
