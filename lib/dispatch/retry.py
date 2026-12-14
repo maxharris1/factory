@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Callable, Mapping
-from dataclasses import replace
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from lib import job_detail
@@ -36,7 +36,7 @@ from lib.dispatch.plan import gap_of
 from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, DeviceChecks, TrackedTicket
-from lib.handoff import HandoffError, parse_comment
+from lib.handoff import HEAD_SHA, HandoffError, parse_comment
 from lib.job_state import requeue_link_drop
 from lib.queue import (
     HARNESS_ACTIONS,
@@ -49,6 +49,7 @@ from lib.queue import (
     _job,
     plan_round,
 )
+from lib.retry_diagnosis import Attempt, diagnose_retry
 from lib.schema import routed_slot
 
 if TYPE_CHECKING:
@@ -56,6 +57,8 @@ if TYPE_CHECKING:
 
 RetryStep = Literal["replay", "ci-fix", "plan", "build", "update"]
 
+RETRY_CONTEXT_VERSION = 1
+_MAX_RETRY_ATTEMPTS = 8
 _LAST_ATTEMPT = 2
 HELD_HANDOFF = "retried-held-handoff"
 _LAST_PLAN_GAP_COUNT = 1
@@ -82,6 +85,351 @@ _REPLAY_STATE: Mapping[str, str] = {
 }
 _LEGACY_BUILDING_FIX_PREFIXES = ("t2:", "base-update:", "retry:")
 _LEGACY_AWAITING_OK_FIX_PREFIXES = ("t4-held:", "t2:", "base-update:", "retry:")
+
+
+@dataclass(frozen=True)
+class RetryAttempt:
+    job_id: str
+    action: str
+    head: str | None
+    attempt: int
+    generation: int
+    state: str
+    cause: str
+    recipient: str | None = None
+
+
+@dataclass(frozen=True)
+class RetryContext:
+    head: str | None
+    previous_attempts: tuple[RetryAttempt, ...]
+    invalidated_successes: tuple[str, ...]
+    changed_conditions: tuple[str, ...]
+    next_check: str
+    version: int = RETRY_CONTEXT_VERSION
+
+
+def _valid_head(value: object) -> bool:
+    return value is None or (isinstance(value, str) and HEAD_SHA.fullmatch(value) is not None)
+
+
+def _nonempty(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _nonempty_strs(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, (list, tuple)) or not all(_nonempty(item) for item in value):
+        return None
+    return tuple(value)
+
+
+def _valid_attempt(item: object) -> bool:
+    return (
+        isinstance(item, RetryAttempt)
+        and _nonempty(item.job_id)
+        and isinstance(item.action, str)
+        and item.action in HARNESS_ACTIONS
+        and _valid_head(item.head)
+        and type(item.attempt) is int and item.attempt >= 1
+        and type(item.generation) is int and item.generation >= 1
+        and _nonempty(item.state) and item.state != "cancelled"
+        and _nonempty(item.cause)
+        and (item.recipient is None or _nonempty(item.recipient))
+    )
+
+
+def _attempt_record(item: RetryAttempt) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "job_id": item.job_id,
+        "action": item.action,
+        "head": item.head,
+        "attempt": item.attempt,
+        "generation": item.generation,
+        "state": item.state,
+        "cause": item.cause,
+    }
+    if item.recipient is not None:
+        entry["recipient"] = item.recipient
+    return entry
+
+
+def retry_context_record(ctx: RetryContext) -> dict[str, object]:
+    return {
+        "version": ctx.version,
+        "head": ctx.head,
+        "previous_attempts": [_attempt_record(item) for item in ctx.previous_attempts],
+        "invalidated_successes": list(ctx.invalidated_successes),
+        "changed_conditions": list(ctx.changed_conditions),
+        "next_check": ctx.next_check,
+    }
+
+
+def _parse_attempt(entry: object) -> RetryAttempt | None:
+    if not isinstance(entry, Mapping):
+        return None
+    job_id, action, head = entry.get("job_id"), entry.get("action"), entry.get("head")
+    attempt_no, generation = entry.get("attempt"), entry.get("generation")
+    state, cause, recipient = entry.get("state"), entry.get("cause"), entry.get("recipient")
+    if (
+        not isinstance(job_id, str)
+        or not isinstance(action, str)
+        or not (head is None or isinstance(head, str))
+        or type(attempt_no) is not int
+        or type(generation) is not int
+        or not isinstance(state, str)
+        or not isinstance(cause, str)
+        or not (recipient is None or isinstance(recipient, str))
+    ):
+        return None
+    parsed = RetryAttempt(job_id, action, head, attempt_no, generation, state, cause, recipient)
+    return parsed if _valid_attempt(parsed) else None
+
+
+def read_retry_context(value: object) -> RetryContext | None:
+    if not isinstance(value, Mapping):
+        return None
+    if type(value.get("version")) is not int or value["version"] != RETRY_CONTEXT_VERSION:
+        return None
+    head, check = value.get("head"), value.get("next_check")
+    raw_attempts = value.get("previous_attempts")
+    invalidated = _nonempty_strs(value.get("invalidated_successes"))
+    conditions = _nonempty_strs(value.get("changed_conditions"))
+    if (
+        not _valid_head(head)
+        or not _nonempty(check)
+        or not isinstance(raw_attempts, (list, tuple))
+        or len(raw_attempts) > _MAX_RETRY_ATTEMPTS
+        or invalidated is None
+        or conditions is None
+    ):
+        return None
+    parsed = [_parse_attempt(entry) for entry in raw_attempts]
+    if any(item is None for item in parsed):
+        return None
+    return RetryContext(
+        head=head if isinstance(head, str) else None,
+        previous_attempts=tuple(item for item in parsed if item is not None),
+        invalidated_successes=invalidated,
+        changed_conditions=conditions,
+        next_check=str(check),
+        version=RETRY_CONTEXT_VERSION,
+    )
+
+
+def _harness_job_rows(connection: sqlite3.Connection, key: tuple[str, str]) -> list[Job]:
+    rows = connection.execute(
+        f"""
+        SELECT * FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
+          AND action IN ({", ".join("?" for _ in HARNESS_ACTIONS)})
+        ORDER BY created_at ASC, rowid ASC
+        """,
+        (*key, *HARNESS_ACTIONS),
+    ).fetchall()
+    return [
+        _job(row, connection)
+        for row in rows
+        if not _is_report_evidence_job(str(row["action"]), row["detail"])
+    ]
+
+
+def _latest_job_causes(connection: sqlite3.Connection, job_ids: Sequence[str]) -> dict[str, str]:
+    if not job_ids or not _has_table(connection, "job_events"):
+        return {}
+    marks = ", ".join("?" for _ in job_ids)
+    rows = connection.execute(
+        f"SELECT job_id, event FROM job_events WHERE job_id IN ({marks}) ORDER BY recorded_at DESC, id DESC",
+        tuple(job_ids),
+    ).fetchall()
+    causes: dict[str, str] = {}
+    for row in rows:
+        job_id, event = str(row["job_id"]), str(row["event"])
+        if event.strip() and job_id not in causes:
+            causes[job_id] = event
+    return causes
+
+
+def _attempt_head(job: Job, ticket: TrackedTicket | None) -> str | None:
+    if job.request.head is not None:
+        return job.request.head
+    if ticket is not None and job.handoff_comment_id is not None:
+        handoff = next((c for c in ticket.comments if c.id == job.handoff_comment_id), None)
+        if handoff is not None:
+            try:
+                head = parse_comment(handoff.body).as_dict().get("head")
+            except HandoffError:
+                head = None
+            if isinstance(head, str) and HEAD_SHA.fullmatch(head):
+                return head
+    for field in ("head", "start_head"):
+        candidate = _detail_field(job.request.detail, field)
+        if isinstance(candidate, str) and HEAD_SHA.fullmatch(candidate):
+            return candidate
+    return None
+
+
+def _collect_attempts(
+    connection: sqlite3.Connection,
+    jobs: Sequence[Job],
+    prior_attempts: Sequence[RetryAttempt] | None = None,
+    *,
+    ticket: TrackedTicket | None = None,
+) -> tuple[RetryAttempt, ...]:
+    db_ids = {job.id for job in jobs}
+    active = [job for job in jobs if job.state != "cancelled"]
+    causes = _latest_job_causes(connection, [job.id for job in active])
+    db_attempts = [
+        item
+        for job in active
+        if _valid_attempt(
+            item := RetryAttempt(
+                job.id,
+                job.request.action,
+                _attempt_head(job, ticket),
+                job.request.attempt,
+                job.request.generation,
+                job.state,
+                causes.get(job.id, job.state),
+                job.request.recipient,
+            )
+        )
+    ]
+    supplied: list[RetryAttempt] = []
+    seen: set[str] = set()
+    for item in prior_attempts or ():
+        if _valid_attempt(item) and item.job_id not in db_ids and item.job_id not in seen:
+            seen.add(item.job_id)
+            supplied.append(item)
+    return tuple([*supplied, *db_attempts])
+
+
+def load_attempts(
+    connection: sqlite3.Connection,
+    key: tuple[str, str],
+    prior_attempts: Sequence[RetryAttempt] | None = None,
+    *,
+    ticket: TrackedTicket | None = None,
+) -> tuple[RetryAttempt, ...]:
+    return _collect_attempts(
+        connection, _harness_job_rows(connection, key), prior_attempts, ticket=ticket
+    )[-_MAX_RETRY_ATTEMPTS:]
+
+
+def _invalidate_moved_head(
+    attempts: Sequence[RetryAttempt], current_head: str | None
+) -> tuple[tuple[RetryAttempt, ...], tuple[str, ...]]:
+    updated: list[RetryAttempt] = []
+    invalidated: list[str] = []
+    for item in attempts:
+        if (
+            item.state == "done"
+            and item.head is not None
+            and current_head is not None
+            and _matching_head(item.head, current_head) is None
+        ):
+            item = replace(item, state="invalidated")
+        if item.state == "invalidated" and item.job_id not in invalidated:
+            invalidated.append(item.job_id)
+        updated.append(item)
+    return tuple(updated), tuple(invalidated)
+
+
+def _routed_harness(ticket: TrackedTicket, action: str) -> str:
+    if action == "plan":
+        return _planner_harness(ticket)
+    if action == "review":
+        return ticket.factory.reviewer_harness
+    return ticket.factory.builder_harness
+
+
+def changed_conditions(
+    attempts: Sequence[RetryAttempt], ticket: TrackedTicket, reason: str | None
+) -> tuple[str, ...]:
+    conditions: list[str] = []
+    newest = attempts[-1] if attempts else None
+    if (
+        newest is not None
+        and newest.head is not None
+        and ticket.current_head is not None
+        and _matching_head(newest.head, ticket.current_head) is None
+    ):
+        conditions.append(f"head-moved:{newest.head}→{ticket.current_head}")
+    if newest is not None and newest.recipient is not None:
+        routed = _routed_harness(ticket, newest.action)
+        if newest.recipient != routed:
+            conditions.append(f"harness-changed:{newest.recipient}→{routed}")
+    if isinstance(reason, str) and reason.strip():
+        conditions.append(f"stuck-reason:{reason.strip()}")
+    return tuple(conditions)
+
+
+def next_check(
+    attempts: Sequence[RetryAttempt],
+    ticket: TrackedTicket,
+    prior_checks: Collection[str],
+    *,
+    step_action: str | None = None,
+) -> str:
+    seen = {item for item in prior_checks if _nonempty(item)}
+    failed = [item for item in attempts if item.state == "failed"]
+    candidates: list[str] = []
+    if failed:
+        diag = [Attempt(item.head, item.action, item.attempt, item.cause) for item in failed]
+        obs = diagnose_retry(diag[-1], diag[:-1]).next_observation.strip()
+        if obs:
+            candidates.append(obs)
+    anchor = failed[-1] if failed else (attempts[-1] if attempts else None)
+    action = anchor.action if anchor is not None else (step_action or "retry")
+    current_head = ticket.current_head or (anchor.head if anchor is not None else None) or "current head"
+    candidates.append(f"Re-run {action} proof on {current_head}")
+    candidates.append(
+        f"Reproduce attempt {anchor.attempt}'s {anchor.cause} on {anchor.head or current_head} before changing code"
+        if anchor is not None
+        else f"Verify {action} preconditions on {current_head} before changing code"
+    )
+    for candidate in candidates:
+        if candidate not in seen:
+            return candidate
+    suffix = len(seen) + 1
+    while f"{candidates[-1]} (check {suffix})" in seen:
+        suffix += 1
+    return f"{candidates[-1]} (check {suffix})"
+
+
+def _prior_checks(jobs: Sequence[Job]) -> set[str]:
+    checks: set[str] = set()
+    for job in jobs:
+        detail = job_detail.as_object(job.request.detail)
+        parsed = None if detail is None else read_retry_context(detail.get("retry_context"))
+        if parsed is not None:
+            checks.add(parsed.next_check)
+    return checks
+
+
+def build_retry_context(
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+    reason: str | None,
+    *,
+    prior_attempts: Sequence[RetryAttempt] | None = None,
+    step_action: str | None = None,
+) -> RetryContext:
+    jobs = _harness_job_rows(connection, (ticket.repo.lower(), ticket.ticket_id))
+    attempts, invalidated = _invalidate_moved_head(
+        _collect_attempts(connection, jobs, prior_attempts, ticket=ticket), ticket.current_head
+    )
+    head = (
+        ticket.current_head
+        if ticket.current_head is not None and HEAD_SHA.fullmatch(ticket.current_head)
+        else None
+    )
+    return RetryContext(
+        head=head,
+        previous_attempts=attempts[-_MAX_RETRY_ATTEMPTS:],
+        invalidated_successes=invalidated,
+        changed_conditions=changed_conditions(attempts, ticket, reason),
+        next_check=next_check(attempts, ticket, _prior_checks(jobs), step_action=step_action),
+    )
 
 
 def _replay_state(target: Job, current_state: str | None) -> str | None:
@@ -142,6 +490,8 @@ def _retry_step(
 ) -> RetryStep | None:
     step = _STEP_BY_REASON.get(stuck_reason or "")
     if step is None:
+        if target_job_state == "cancelled":
+            return None
         step = (
             "replay"
             if target_job_state == "failed"
@@ -509,6 +859,8 @@ class RetryCoordinator:
         ticket: TrackedTicket,
         comment: Comment,
         fields: Mapping[str, str],
+        *,
+        prior_attempts: Sequence[RetryAttempt] | None = None,
     ) -> tuple[bool, str]:
         if not (
             self.port._trusted(ticket, comment, fields, "grok-bot", role="orchestrator")
@@ -520,7 +872,9 @@ class RetryCoordinator:
         ticket = self.port._fresh_issue(ticket)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            outcome, state = self._retry_in_transaction(connection, ticket, comment)
+            outcome, state = self._retry_in_transaction(
+                connection, ticket, comment, prior_attempts=prior_attempts
+            )
             connection.commit()
         if state is not None:
             self.port._write_state_label(ticket, state)
@@ -531,6 +885,8 @@ class RetryCoordinator:
         connection: sqlite3.Connection,
         ticket: TrackedTicket,
         comment: Comment,
+        *,
+        prior_attempts: Sequence[RetryAttempt] | None = None,
     ) -> tuple[str, str | None]:
         key = (ticket.repo.lower(), ticket.ticket_id)
         row = connection.execute(
@@ -557,6 +913,10 @@ class RetryCoordinator:
             return outcome, row["workflow_state"]
         reason = None if row is None else row["stuck_reason"]
         now = self.queue.now()
+        if row is not None and row["workflow_state"] in TERMINAL_STATES:
+            return record_retry(
+                connection, ticket, comment, reason, None, "rejected-retry-not-stuck", at=now
+            ), None
         if row is not None and row["stuck"] and reason == CI_NEVER_STARTED:
             return record_retry(
                 connection, ticket, comment, reason, None, "retry-waiting-ci", at=now
@@ -600,8 +960,15 @@ class RetryCoordinator:
             ), state
         if row is None or not row["stuck"]:
             if self.unlanded_plan(connection, ticket) is not None:
+                ctx = build_retry_context(
+                    connection, ticket, reason, prior_attempts=prior_attempts, step_action="plan"
+                )
                 job = self.replan_in_transaction(
-                    connection, ticket, comment, preserve_plan_mode=True
+                    connection,
+                    ticket,
+                    comment,
+                    preserve_plan_mode=True,
+                    retry_context=ctx,
                 )
                 return record_retry(
                     connection, ticket, comment, None, job, "queued-retry-plan",
@@ -640,10 +1007,13 @@ class RetryCoordinator:
         if _answers_retry(ticket, target, held):
             return self._run_step(
                 connection, ticket, comment, row, reason, None, target, held,
-                idle=HELD_HANDOFF,
+                idle=HELD_HANDOFF, prior_attempts=prior_attempts,
             )
         step = _retry_step(reason, row["workflow_state"], None if target is None else target.state)
-        return self._run_step(connection, ticket, comment, row, reason, step, target, held)
+        return self._run_step(
+            connection, ticket, comment, row, reason, step, target, held,
+            prior_attempts=prior_attempts,
+        )
 
     def resume_after_held_handoff(self, ticket: TrackedTicket) -> None:
         """Queue the job a retry skipped when the handoff it waited on was refused."""
@@ -723,6 +1093,7 @@ class RetryCoordinator:
         held: list[str],
         *,
         idle: str = "retried-no-job",
+        prior_attempts: Sequence[RetryAttempt] | None = None,
     ) -> tuple[str, str | None]:
         key = (ticket.repo.lower(), ticket.ticket_id)
         if step == "replay" and target is not None:
@@ -775,7 +1146,17 @@ class RetryCoordinator:
             None
             if step is None
             else self._retry_request(
-                connection, ticket, comment, row, step, target, generation, gaps, state
+                connection,
+                ticket,
+                comment,
+                row,
+                step,
+                target,
+                generation,
+                gaps,
+                state,
+                reason=reason,
+                prior_attempts=prior_attempts,
             )
         )
         if request is None:
@@ -910,6 +1291,7 @@ class RetryCoordinator:
         comment: Comment,
         *,
         preserve_plan_mode: bool = False,
+        retry_context: RetryContext | Mapping[str, object] | None = None,
     ) -> Job:
         key = (ticket.repo.lower(), ticket.ticket_id)
         generation = int(
@@ -934,6 +1316,14 @@ class RetryCoordinator:
             and superseded.request.action == "plan"
             else None
         )
+        detail = self.port._job_detail(ticket, action="plan", plan_mode=plan_mode)
+        if retry_context is not None:
+            record = (
+                retry_context_record(retry_context)
+                if isinstance(retry_context, RetryContext)
+                else dict(retry_context)
+            )
+            detail = _with_fields(detail, retry_context=record)
         job, _ = self.port._enqueue_step(
             connection,
             ticket,
@@ -946,7 +1336,7 @@ class RetryCoordinator:
                 source_comment_id=comment.id,
                 timeout_seconds=ticket.job_timeout_minutes * 60,
                 generation=generation,
-                detail=self.port._job_detail(ticket, action="plan", plan_mode=plan_mode),
+                detail=detail,
             ),
             dedupe_key=f"t1:{_scope(ticket.repo, ticket.ticket_id)}:plan:g{generation}",
         )
@@ -996,7 +1386,28 @@ class RetryCoordinator:
         generation: int,
         gaps: int,
         state: str | None,
+        *,
+        reason: str | None = None,
+        prior_attempts: Sequence[RetryAttempt] | None = None,
     ) -> JobRequest | None:
+        step_action = (
+            target.request.action
+            if step == "replay" and target is not None
+            else "fix"
+            if step == "ci-fix"
+            else "update-from-main"
+            if step == "update"
+            else step
+        )
+        ctx_record = retry_context_record(
+            build_retry_context(
+                connection,
+                ticket,
+                row["stuck_reason"] if reason is None else reason,
+                prior_attempts=prior_attempts,
+                step_action=step_action,
+            )
+        )
         if step == "replay":
             assert target is not None
             attempt = (
@@ -1008,6 +1419,7 @@ class RetryCoordinator:
                 "retry_of": target.id,
                 "retry_comment": comment.id,
                 "resume": True,
+                "retry_context": ctx_record,
             }
             head = target.request.head
             if target.request.action == "fix" and state in FIX_REPLAY_STATES:
@@ -1040,7 +1452,10 @@ class RetryCoordinator:
                         attempt=attempt,
                         head=current_head,
                         detail=_with_fields(
-                            detail, retry_of=target.id, retry_comment=comment.id
+                            detail,
+                            retry_of=target.id,
+                            retry_comment=comment.id,
+                            retry_context=ctx_record,
                         ),
                     )
                 head = matched
@@ -1136,7 +1551,7 @@ class RetryCoordinator:
             generation=generation,
             attempt=_LAST_ATTEMPT,
             head=head,
-            detail=_with_fields(detail, retry_comment=comment.id),
+            detail=_with_fields(detail, retry_comment=comment.id, retry_context=ctx_record),
         )
 
     def _previous_plan_gap(
