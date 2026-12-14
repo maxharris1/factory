@@ -236,6 +236,18 @@ def self_attributes(node: ast.AST, owner: str = "self") -> set[str]:
     }
 
 
+def dynamic_port_accesses(node: ast.AST, owner: str = "self.port") -> list[str]:
+    return [
+        ast.unparse(found)
+        for found in ast.walk(node)
+        if isinstance(found, ast.Call)
+        and isinstance(found.func, ast.Name)
+        and found.func.id in {"getattr", "hasattr", "setattr", "delattr"}
+        and found.args
+        and ast.unparse(found.args[0]) == owner
+    ]
+
+
 def init_assigned_attributes(coordinator: ast.ClassDef) -> set[str]:
     init = next(
         node for node in coordinator.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"
@@ -330,6 +342,7 @@ def test_collaborator_reaches_the_dispatcher_only_through_its_port(
     declared = port_members(classes[case.port_cls.__name__])
     assert case.own_state <= init_assigned_attributes(coordinator)
     assert self_attributes(coordinator) - {field.name for field in fields} - methods - case.own_state == set()
+    assert dynamic_port_accesses(coordinator) == []
     assert self_attributes(coordinator, "self.port") == declared
     allowed = {classes[case.port_cls.__name__], coordinator, *(classes[name] for name in case.extra_classes)}
     outside = [node for node in tree.body if node not in allowed]
@@ -378,6 +391,7 @@ def test_the_hold_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only
     assert set(expected_fields) <= init_attrs
     assert self_attributes(coordinator) - init_attrs - methods == set()
     declared = port_members(classes["HoldPort"])
+    assert dynamic_port_accesses(coordinator) == []
     assert self_attributes(coordinator, "self.port") == declared
     outside = [node for node in tree.body if node not in classes.values()]
     assert [name for node in outside for name in ast.walk(node) if isinstance(name, ast.Name) and name.id == "self"] == []
@@ -561,6 +575,7 @@ def test_the_qa_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_t
     methods = {node.name for node in coordinator.body if isinstance(node, ast.FunctionDef)}
     declared = {node.name for node in port.body if isinstance(node, ast.FunctionDef)}
     assert self_attributes(coordinator) - {field.name for field in fields} - methods == set()
+    assert dynamic_port_accesses(coordinator) == []
     assert self_attributes(coordinator, "self.port") == declared
     value_classes = {classes["NoRun"], classes["_RerunPlan"]}
     for cls_node in value_classes:
