@@ -7,6 +7,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from lib.factory_md import QaConfig
+from lib.feeder_gates import path_matches
 from lib.project_identity import ProjectId, ProjectIdentityError, normalize_repo
 from lib.project_manifest import ProjectManifest, TrustedSettings
 from lib.project_readiness import QaRun, Readiness
@@ -73,20 +75,25 @@ class Merge:
 
 @dataclass(frozen=True)
 class PilotRun:
-    """`head` is the PR head GitHub reports, not one the pilot claims."""
+    """`repo`, `head` and `files` are what GitHub reports for the pilot PR, not what the pilot claims.
 
+    `files` is None when the changed paths are unknown, which keeps path-scoped QA applicable.
+    """
+
+    repo: str | None = None
     ticket: PilotTicket | None = None
     head: str | None = None
     ci: Ci | None = None
     qa: tuple[PilotQa, ...] = ()
     evidence: tuple[Evidence, ...] = ()
     merge: Merge | None = None
+    files: tuple[str, ...] | None = None
     simulated: bool = False
 
 
 @dataclass(frozen=True)
 class Repair:
-    """`key` is stable for the same project, step and head, so repeating a resume queues nothing new."""
+    """`key` is stable for the same project, repo, step and head, so repeating a resume queues nothing new."""
 
     step: str
     action: str
@@ -132,17 +139,30 @@ def assess_pilot(
     trusted: TrustedSettings,
     approval: PilotApproval | None,
     run: PilotRun,
+    *,
+    qa: QaConfig | None,
 ) -> PilotReport:
-    repo = manifest.repos[0].repo
+    """`qa` is the trusted factory.md QA config of the pilot's repo; the manifest profile does not decide QA."""
+    project_repos = {normalize_repo(entry.repo) for entry in manifest.repos}
+    observed = _repo(run.repo)
+    approved = _repo(approval.repo) if approval else None
+    if observed in project_repos:
+        repo = observed
+    elif run.repo is None and approved in project_repos:
+        repo = approved
+    elif run.repo is None and len(project_repos) == 1:
+        repo = next(iter(project_repos))
+    else:
+        repo = None
     head = run.head
-    found = {"approval": _approval(manifest, trusted, approval)}
+    found = {"approval": _approval(manifest, trusted, approval, run.repo, observed)}
     if run.simulated:
         found.update({name: (MISSING, (), "a simulated run proves no delivered change") for name in STEPS[1:]})
     else:
-        found["ticket"] = _ticket(run.ticket)
+        found["ticket"] = _ticket(run.ticket, run.repo, observed, project_repos)
         found["head"] = (VERIFIED, (), head) if head else (MISSING, (), "the pilot PR has no head")
         found["ci"] = _ci(run.ci, head)
-        found["qa"] = _qa(run.qa, head) if manifest.verification.profile != "none" else (INAPPLICABLE, (), "")
+        found["qa"] = _qa(run.qa, head) if _qa_applies(qa, run.files) else (INAPPLICABLE, (), _no_qa(qa))
         found["evidence"] = _evidence(run.evidence, head)
         found["merge"] = _merge(run.merge, head)
     steps = []
@@ -150,14 +170,27 @@ def assess_pilot(
         status, links, detail = found[name]
         repair = None
         if status in (MISSING, FAILED):
-            action = _REPAIRS[name].format(repo=repo, head=head or "the pilot PR's head")
-            repair = Repair(name, action, f"pilot:{manifest.project_id}:{name}:{head or '-'}")
+            action = _REPAIRS[name].format(
+                repo=repo or "one of the project's repositories", head=head or "the pilot PR's head"
+            )
+            repair = Repair(name, action, f"pilot:{manifest.project_id}:{repo or '-'}:{name}:{head or '-'}")
         steps.append(Step(name, status, links, detail, repair))
     return PilotReport(manifest.project_id, tuple(steps))
 
 
+def _repo(value: str | None) -> str | None:
+    try:
+        return normalize_repo(value) if value is not None else None
+    except ProjectIdentityError:
+        return None
+
+
 def _approval(
-    manifest: ProjectManifest, trusted: TrustedSettings, approval: PilotApproval | None
+    manifest: ProjectManifest,
+    trusted: TrustedSettings,
+    approval: PilotApproval | None,
+    pr_repo: str | None,
+    observed: str | None,
 ) -> tuple[str, tuple[str, ...], str]:
     if approval is None:
         return MISSING, (), "no pilot approval"
@@ -169,13 +202,31 @@ def _approval(
         return MISSING, (), f"approval names an invalid repo {approval.repo!r}"
     if approval.project_id != manifest.project_id or repo not in {normalize_repo(r.repo) for r in manifest.repos}:
         return MISSING, (), "approval is for another project"
+    if pr_repo is not None and observed != repo:
+        return MISSING, (), f"approval is for {repo}, but the pilot PR is on {pr_repo}"
     return VERIFIED, (), f"approved by {approval.approver}"
 
 
-def _ticket(ticket: PilotTicket | None) -> tuple[str, tuple[str, ...], str]:
+def _ticket(
+    ticket: PilotTicket | None, pr_repo: str | None, observed: str | None, project_repos: set[str]
+) -> tuple[str, tuple[str, ...], str]:
+    if pr_repo is None:
+        return MISSING, (), "no pilot PR repository observed"
+    if observed not in project_repos:
+        return MISSING, (), f"the pilot PR is on {pr_repo}, not a repository of this project"
     if ticket is None or not ticket.issue.strip() or not ticket.pr.strip():
         return MISSING, (), "no pilot PR linked to a ticket"
     return VERIFIED, (ticket.issue, ticket.pr), ""
+
+
+def _qa_applies(qa: QaConfig | None, files: tuple[str, ...] | None) -> bool:
+    if qa is None:
+        return False
+    return files is None or not qa.paths or any(path_matches(qa.paths, path) for path in files)
+
+
+def _no_qa(qa: QaConfig | None) -> str:
+    return "factory.md enables no QA for this repo" if qa is None else "the pilot PR touches no qa.paths"
 
 
 def _ci(ci: Ci | None, head: str | None) -> tuple[str, tuple[str, ...], str]:
