@@ -63,6 +63,10 @@ class QaRun:
     evidence_stored: bool
     env_failed: bool = False
 
+    def __post_init__(self) -> None:
+        if not self.link.strip():
+            raise ValueError("a QA run needs a link")
+
     @property
     def clean(self) -> bool:
         return (
@@ -133,6 +137,12 @@ def assess(manifest: ProjectManifest, proofs: Iterable[Proof], runs: Iterable[Qa
             raise ValueError(f"unknown readiness check {proof.check!r}")
         by_check.setdefault(proof.check, []).append(proof)
     runs = tuple(runs)
+    seen: set[str] = set()
+    for run in runs:
+        link = run.link.strip()
+        if link in seen:
+            raise ValueError(f"QA run {link} is listed more than once")
+        seen.add(link)
     services = manifest.verification.profile in _SERVICE_PROFILES
     items = []
     for check in CHECKS:

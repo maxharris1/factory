@@ -209,3 +209,22 @@ def test_operator_approval_is_always_required():
 
     assert promotion.bar_met
     assert promotion.operator_approval_required
+
+
+@pytest.mark.parametrize("link", ["", " "])
+def test_a_qa_run_needs_a_link(link):
+    with pytest.raises(ValueError, match="link"):
+        _run(1, link=link)
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [
+        [_run(1)] * 4,
+        [_run(1), _run(2), _run(3), _run(2), _run(4)],
+        [_run(1), _run(2, link=_run(1).link + " ")],
+    ],
+)
+def test_one_qa_comment_counts_as_one_run(runs):
+    with pytest.raises(ValueError, match="more than once"):
+        assess(_manifest("none"), [], runs)
