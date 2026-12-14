@@ -307,7 +307,7 @@ def report(now: datetime | None = None) -> int:
     all_alerts = ([result.gap] if result.gap else []) + alerts
     cutoff = now.replace(minute=0, second=0, microsecond=0)
     pulls = _closed_pulls(cutoff - v2_flow.WINDOW)
-    flow = v2_flow.report(rows, runs, tip, cutoff, pulls)
+    flow = v2_flow.report(rows, runs, tip, cutoff, pulls, now=now)
 
     print(f"## Factory V2 at {now:%Y-%m-%d %H:%M UTC}\n")
     if run_id:
