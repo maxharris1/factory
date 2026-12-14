@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shlex
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
@@ -263,6 +263,8 @@ def stable_url(value: object) -> str | None:
 def compact_role_context(action: str, detail: Mapping[str, object] | None) -> RoleContext | None:
     if not isinstance(detail, Mapping) or "role_context" not in detail:
         return None
+    if detail.get("legacy_handoff") is True:
+        return None
     from lib import role_context
 
     try:
@@ -459,7 +461,13 @@ def render_ready_handoff(
     decisions: Sequence[Ruling] = (),
     delta: HandoffDelta | None = None,
     risks: Sequence[str] = (),
+    legacy: bool = False,
 ) -> str:
+    if legacy:
+        if any(entry.same_as for entry in proofs):
+            raise ValueError("legacy ready handoffs write every proof entry in full")
+        proofs = tuple(replace(entry, link=None) for entry in proofs)
+        findings, decisions, delta = (), (), None
     header = format_header({"kind": "ready", "from": bot, "role": "builder", "head": head})
     parts = [header]
     clean_summary = summary.strip()
