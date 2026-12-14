@@ -135,3 +135,31 @@ def test_rate_status_is_measured_or_unavailable_by_what_was_adjudicated():
 def test_unknown_values_are_refused(bad):
     with pytest.raises(eval_quality.EvalQualityError):
         bad()
+
+
+def _http(finding_id: str, round_: int, summary: str, outcome: str, **extra: object) -> dict:
+    return {"repo": "org/p", "ticket": "24", "path": "http.py", "rule": "retry", "id": finding_id,
+            "round": round_, "summary": summary, "outcome": outcome, **extra}
+
+
+def test_each_distinct_finding_counts_once_across_rounds_whatever_its_wording():
+    first = _http("f-1", 1, "Retries HTTP 400", "fixed")
+    other = _http("f-2", 1, "Retries HTTP 429", "overruled", adjudication="false-positive")
+    reworded = _http("f-1", 2, "Still retries HTTP 400", "fixed")
+
+    for rows in ([first, other], [other, first]):
+        quality = eval_quality.build({}, rows, [])
+        rates = {rate.name: rate for rate in quality.rates}
+        assert len(quality.findings) == 2
+        assert rates["false-positive rate"] == eval_quality.Rate("false-positive rate", 1, 2, 0, "measured")
+    quality = eval_quality.build({}, [first, reworded], [])
+    assert quality.occurrences == {eval_quality.finding_id(first): 2}
+    assert "  distinct: 1, repeats: 1" in eval_quality.render(quality)
+
+
+def test_findings_without_an_id_keep_numbers_that_tell_them_apart():
+    first = {key: value for key, value in _http("", 1, "Retries HTTP 400 at http.py:12", "fixed").items() if key != "id"}
+    moved = dict(first, summary="Retries HTTP 400 at http.py:30")
+    other = dict(first, summary="Retries HTTP 429 at http.py:12")
+
+    assert eval_quality.finding_id(first) == eval_quality.finding_id(moved) != eval_quality.finding_id(other)
