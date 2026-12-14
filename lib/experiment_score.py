@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import math
+import statistics
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from lib.experiment_spec import ARMS, ExperimentSpec, SafetyMetric
+
+CONFIDENCE = 0.95
+_Z = statistics.NormalDist().inv_cdf(0.5 + CONFIDENCE / 2)
+_IDENTITY = ("project", "work_id", "work_type")
+INTERPRETATION = (
+    "observed outcome change on matched pairs; a recommendation for an operator, never applied automatically"
+)
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _exclusion(pair_id: str, pair: Mapping[str, Any]) -> str | None:
+    arms = [pair.get(arm) for arm in ARMS]
+    if not all(isinstance(arm, Mapping) for arm in arms):
+        return "missing-arm"
+    for key in _IDENTITY:
+        values = [arm.get(key) for arm in arms]
+        if any(not isinstance(value, str) or not value for value in values):
+            return f"ambiguous-{key.replace('_', '-')}"
+        if values[0] != values[1]:
+            return f"{key.replace('_', '-')}-mismatch"
+    if arms[0]["work_id"] != pair_id:
+        return "work-id-mismatch"
+    return None
+
+
+def _matured(pair: Mapping[str, Any], window_hours: float) -> bool:
+    ages = [_number(pair[arm].get("observed_hours")) for arm in ARMS]
+    return all(age is not None and age >= window_hours for age in ages)
+
+
+def _values(pairs: Sequence[Mapping[str, Any]], metric: str) -> tuple[list[tuple[float, float]], dict[str, int]]:
+    matched: list[tuple[float, float]] = []
+    missing = Counter({arm: 0 for arm in ARMS})
+    for pair in pairs:
+        values = [_number(pair[arm].get("outcomes", {}).get(metric)) for arm in ARMS]
+        missing.update(arm for arm, value in zip(ARMS, values) if value is None)
+        if values[0] is not None and values[1] is not None:
+            matched.append((values[0], values[1]))
+    return matched, dict(missing)
+
+
+def _estimate(differences: list[float]) -> dict[str, Any]:
+    n = len(differences)
+    effect = statistics.fmean(differences) if differences else None
+    if n < 2 or effect is None:
+        return {"effect": effect, "ci": None, "standard_error": None}
+    error = statistics.stdev(differences) / math.sqrt(n)
+    return {"effect": effect, "ci": [effect - _Z * error, effect + _Z * error], "standard_error": error}
+
+
+def _primary(pairs: Sequence[Mapping[str, Any]], metric: str, min_units: int) -> dict[str, Any]:
+    matched, missing = _values(pairs, metric)
+    return {
+        "sample_size": {"pairs": len(matched), "baseline": len(matched), "treatment": len(matched)},
+        "missing": missing,
+        **_estimate([treatment - baseline for baseline, treatment in matched]),
+        "low_volume": len(matched) < min_units,
+    }
+
+
+def _guardrail(pairs: Sequence[Mapping[str, Any]], guard: SafetyMetric, min_units: int) -> dict[str, Any]:
+    matched, missing = _values(pairs, guard.metric)
+    observed: float | None = None
+    if matched:
+        if guard.comparator in ("max", "min"):
+            observed = statistics.fmean(treatment for _, treatment in matched)
+        elif guard.comparator == "max_increase":
+            observed = statistics.fmean(treatment - baseline for baseline, treatment in matched)
+        else:
+            observed = statistics.fmean(baseline - treatment for baseline, treatment in matched)
+    if observed is None:
+        status = "insufficient"
+    elif (observed < guard.threshold) if guard.comparator == "min" else (observed > guard.threshold):
+        status = "fail"
+    else:
+        status = "pass" if len(matched) >= min_units else "insufficient"
+    return {**guard.to_dict(), "observed": observed, "pairs": len(matched), "missing": missing, "status": status}
+
+
+def _verdict(
+    primary: dict[str, Any], guardrails: list[dict[str, Any]], immature: int, spec: ExperimentSpec
+) -> tuple[str, list[str]]:
+    failed = [g for g in guardrails if g["status"] == "fail"]
+    if any(g["required"] for g in failed):
+        return "rollback", [f"guardrail-failed:{g['metric']}" for g in failed]
+    reasons = [
+        f"guardrail-insufficient:{g['metric']}" for g in guardrails if g["required"] and g["status"] == "insufficient"
+    ]
+    if primary["low_volume"]:
+        reasons.append("immature" if immature else "low-volume")
+    if primary["ci"] is None:
+        reasons.append("no-uncertainty-estimate")
+    if reasons:
+        return "inconclusive", reasons
+    sign = 1.0 if spec.primary_outcome.direction == "higher" else -1.0
+    low, high = sorted(sign * bound for bound in primary["ci"])
+    if high < 0:
+        return "rollback", ["primary-outcome-worse"]
+    if failed:
+        return "refine", [f"guardrail-failed:{g['metric']}" for g in failed]
+    if high < spec.primary_outcome.minimum_effect:
+        return "refine", ["effect-below-minimum"]
+    if low > 0 and sign * primary["effect"] >= spec.primary_outcome.minimum_effect:
+        return "retain", []
+    return "inconclusive", ["effect-uncertain"]
+
+
+def score(spec: ExperimentSpec, pairs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compare observed outcomes on validated same-project, same-work pairs; excluded rows never enter a statistic."""
+    min_units = spec.sample_rule.min_units_per_arm
+    window = spec.primary_outcome.maturity_window_hours
+    occurrences = Counter(str(pair.get("id")) for pair in pairs)
+    valid: list[Mapping[str, Any]] = []
+    excluded: list[dict[str, str]] = []
+    immature: list[Mapping[str, Any]] = []
+    for pair in sorted(pairs, key=lambda row: str(row.get("id"))):
+        pair_id = str(pair.get("id"))
+        reason = "duplicate-pair-id" if occurrences[pair_id] > 1 else _exclusion(pair_id, pair)
+        if reason:
+            excluded.append({"id": pair_id, "reason": reason})
+        elif not _matured(pair, window):
+            immature.append(pair)
+        else:
+            valid.append(pair)
+
+    metric = spec.primary_outcome.metric
+    primary = _primary(valid, metric, min_units)
+    guardrails = [_guardrail(valid, guard, min_units) for guard in spec.safety_metrics]
+    verdict, reasons = _verdict(primary, guardrails, len(immature), spec)
+
+    by_work_type: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for pair in valid:
+        by_work_type[pair["baseline"]["work_type"]].append(pair)
+    immature_by_type = Counter(pair["baseline"]["work_type"] for pair in immature)
+
+    return {
+        "experiment_id": spec.experiment_id,
+        "spec_sha256": spec.spec_digest(),
+        "confidence": CONFIDENCE,
+        "primary_outcome": {**spec.primary_outcome.to_dict(), **primary},
+        "task_mix": {
+            work_type: {
+                **_primary(by_work_type.get(work_type, []), metric, min_units),
+                "immature": immature_by_type[work_type],
+            }
+            for work_type in sorted(set(by_work_type) | set(immature_by_type))
+        },
+        "guardrails": guardrails,
+        "sample_sizes": {
+            "submitted": len(pairs),
+            "scored": len(valid),
+            "immature": len(immature),
+            "excluded": len(excluded),
+            "min_units_per_arm": min_units,
+        },
+        "immature": [str(pair["id"]) for pair in immature],
+        "excluded": excluded,
+        "verdict": verdict,
+        "reasons": reasons,
+        "promoted": False,
+        "rollback": spec.rollback.to_dict(),
+        "interpretation": INTERPRETATION,
+    }
