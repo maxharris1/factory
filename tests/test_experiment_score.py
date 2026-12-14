@@ -50,7 +50,7 @@ def test_matched_fixture_reports_effect_uncertainty_sample_sizes_and_missing_dat
     assert primary["missing"] == {"baseline": 0, "treatment": 1}
     assert primary["effect"] == pytest.approx(4 / 9)
     low, high = primary["ci"]
-    assert low < primary["effect"] < high and low > 0
+    assert low < 0 < primary["effect"] < high, "four discordant wins cannot pass an exact paired test"
     feature, bug_fix = result["task_mix"]["feature"], result["task_mix"]["bug-fix"]
     assert feature["sample_size"]["pairs"] == 5 and feature["missing"] == {"baseline": 0, "treatment": 1}
     assert feature["effect"] == pytest.approx(2 / 5) and len(feature["ci"]) == 2
@@ -58,7 +58,8 @@ def test_matched_fixture_reports_effect_uncertainty_sample_sizes_and_missing_dat
     assert bug_fix["effect"] == pytest.approx(2 / 4) and bug_fix["low_volume"] is True
     assert result["sample_sizes"] == {"submitted": 10, "scored": 10, "immature": 0, "excluded": 0,
                                       "min_units_per_arm": 5}
-    assert result["verdict"] == "retain" and result["promoted"] is False
+    assert result["verdict"] == "inconclusive" and result["reasons"] == ["effect-uncertain"]
+    assert result["promoted"] is False
 
 
 def test_low_volume_result_stays_inconclusive_even_with_a_large_effect():
@@ -281,7 +282,8 @@ def test_missing_joint_evidence_keeps_a_conclusive_primary_loss_a_rollback():
 
     result = score(_spec(), pairs)
 
-    assert result["primary_outcome"]["ci"] == [-1.0, -1.0]
+    low, high = result["primary_outcome"]["ci"]
+    assert -1 <= low < high < 0
     assert result["joint_coverage"]["missing"]["missing_mandatory_proof_count"] == 1
     assert result["verdict"] == "rollback" and result["reasons"] == ["primary-outcome-worse"]
 
@@ -302,3 +304,112 @@ def test_joint_coverage_counts_a_pair_once_per_metric_across_its_required_guards
     assert (one["joint"], one["missing"]["escaped_defect_rate"]) == (9, 1)
     assert (disjoint["credited"], disjoint["joint"]) == (10, 0)
     assert disjoint["missing"] == {metric: 10 for metric in SAFETY}
+
+
+def _approval(rows: dict) -> dict:
+    return score(_spec(), _fixture(rows=rows))["primary_outcome"]
+
+
+def test_five_unanimous_binary_wins_stay_inconclusive_without_claiming_an_exact_effect():
+    result = score(_spec(), _fixture(rows={"feature": [(0, 1)] * 5}))
+
+    primary = result["primary_outcome"]
+    assert primary["estimator"] == "paired-binary-exact"
+    assert primary["effect"] == 1.0 and primary["standard_error"] is None
+    low, high = primary["ci"]
+    assert low < 0 < high and high == 1.0
+    assert result["verdict"] == "inconclusive" and result["reasons"] == ["effect-uncertain"]
+
+
+def test_reversed_arms_mirror_the_paired_binary_interval():
+    wins = _approval({"feature": [(0, 1)] * 7 + [(1, 0)] * 2 + [(1, 1)] * 3})
+    losses = _approval({"feature": [(1, 0)] * 7 + [(0, 1)] * 2 + [(1, 1)] * 3})
+
+    assert losses["effect"] == pytest.approx(-wins["effect"])
+    assert losses["ci"] == pytest.approx([-wins["ci"][1], -wins["ci"][0]])
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [{"feature": [(1, 1)] * 6 + [(0, 0)] * 6}, {"feature": [(0, 0)] * 29 + [(0, 1)]},
+     {"feature": [(0, 0)] * 28 + [(0, 1), (1, 0)]}],
+    ids=["ties-only", "one-sparse-event", "balanced-sparse-events"],
+)
+def test_ties_and_sparse_events_report_coherent_bounds_around_the_observed_effect(rows):
+    primary = _approval(rows)
+
+    low, high = primary["ci"]
+    assert -1 <= low <= 0 <= high <= 1
+    assert low <= primary["effect"] <= high
+    assert high > 0, "no discordance is not proof of no effect"
+
+
+def test_a_single_binary_pair_is_explicitly_insufficient():
+    result = score(_spec(), _fixture(rows={"feature": [(0, 1)]}))
+
+    assert result["primary_outcome"]["ci"] is None
+    assert result["verdict"] == "inconclusive" and "no-uncertainty-estimate" in result["reasons"]
+
+
+def test_a_large_decisive_binary_improvement_is_retained():
+    result = score(_spec(), _fixture(rows={"feature": [(0, 1)] * 30 + [(1, 1)] * 10}))
+
+    low, high = result["primary_outcome"]["ci"]
+    assert 0.05 < low < 0.75 < high <= 1
+    assert result["verdict"] == "retain"
+
+
+def test_continuous_outcomes_keep_the_normal_paired_estimator():
+    spec = _spec(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+
+    primary = score(spec, _cheaper())["primary_outcome"]
+
+    assert primary["estimator"] == "paired-normal" and primary["standard_error"] is not None
+
+
+def test_a_continuous_outcome_that_happens_to_take_zero_or_one_stays_continuous_in_every_task_group():
+    spec = _spec(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    dollars = {"feature": [(1.0, 0.0)] * 4 + [(0.0, 0.0)] * 4}
+
+    only = score(spec, _fixture(metric="cost_usd", rows=dollars))
+    mixed = score(spec, _fixture(metric="cost_usd", rows={**dollars, "bug-fix": [(0.5, 0.25)] * 5}))
+
+    assert only["primary_outcome"]["ci"] == pytest.approx([-0.8704, -0.1296], abs=1e-4)
+    assert only["verdict"] == "retain"
+    for result in (only, mixed):
+        for primary in (result["primary_outcome"], *result["task_mix"].values()):
+            assert primary["estimator"] == "paired-normal" and primary["standard_error"] is not None
+
+
+def test_a_rate_outcome_uses_one_estimator_across_task_groups():
+    result = score(_spec(), _fixture(rows={"feature": [(0, 1)] * 6, "bug-fix": [(0, 0.5)] * 5}))
+
+    assert {g["estimator"] for g in result["task_mix"].values()} == {result["primary_outcome"]["estimator"]}
+    assert result["primary_outcome"]["estimator"] == "paired-normal"
+
+
+@pytest.mark.parametrize("unit", ["binary", "boolean", "indicator", "ratio", "rate", ""])
+def test_an_explicitly_binary_unit_keeps_the_exact_paired_binary_interval(unit):
+    spec = _spec(unit=unit)
+
+    wins = score(spec, _fixture(rows={"feature": [(0, 1)] * 5}))
+    ties = score(spec, _fixture(rows={"feature": [(0, 0)] * 6 + [(1, 1)] * 6}))
+
+    assert wins["primary_outcome"]["estimator"] == "paired-binary-exact"
+    assert wins["primary_outcome"]["ci"] == pytest.approx([-0.04365, 1], abs=1e-4)
+    assert wins["verdict"] == "inconclusive"
+    assert ties["primary_outcome"]["estimator"] == "paired-binary-exact"
+    assert ties["primary_outcome"]["ci"] == pytest.approx([-0.2646, 0.2646], abs=1e-4)
+
+
+@pytest.mark.parametrize("unit", ["usd", "ratio"])
+def test_a_continuous_ratio_that_happens_to_take_zero_or_one_keeps_the_normal_paired_estimator(unit):
+    metric = "cost_to_baseline_ratio"
+    spec = _spec(metric=metric, direction="lower", minimum_effect=0.25, unit=unit)
+
+    result = score(spec, _fixture(metric=metric, rows={"feature": [(1.0, 0.0)] * 4 + [(1.0, 1.0)] * 4}))
+
+    assert result["primary_outcome"]["estimator"] == "paired-normal"
+    assert result["primary_outcome"]["ci"] == pytest.approx([-0.8704, -0.1296], abs=1e-4)
+    assert result["primary_outcome"]["standard_error"] == pytest.approx(0.1890, abs=1e-4)
+    assert result["verdict"] == "retain"
