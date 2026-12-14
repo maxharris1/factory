@@ -9,7 +9,7 @@ import subprocess
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -271,6 +271,8 @@ class PilotCohort:
     candidates: int
     sample: ReviewSample
     pins: tuple[CasePin, ...]
+    work_by_case: dict[str, str]
+    history_sha256: str
 
     def by_reason(self) -> dict[str, int]:
         return dict(sorted(Counter(row.reason for row in self.sample.excluded).items()))
@@ -282,9 +284,52 @@ class PilotCohort:
             counts[category] += count
         return counts
 
+    def private_cases(self) -> Iterable[dict]:
+        for case, pin in zip(self.sample.cases, self.pins, strict=True):
+            yield {
+                **asdict(pin),
+                "as_of": case.as_of,
+                "input_sha256": case.input_sha256,
+                "payload": next((c.payload for c in case.challengers if c.payload is not None), None),
+                "challengers": {
+                    c.harness: {"status": c.status, "input_sha256": case.input_sha256 if c.payload else None}
+                    for c in case.challengers
+                },
+            }
+
+    def private_exclusions(self) -> Iterable[dict]:
+        for row in self.sample.excluded:
+            yield {"work": self.work_by_case[row.case_id], **asdict(row)}
+
+    def summary(self) -> dict:
+        cases = [
+            {
+                "case_id": case.case_id,
+                "input_sha256": case.input_sha256,
+                "challengers": {c.harness: c.status for c in case.challengers},
+            }
+            for case in self.sample.cases
+        ]
+        exclusions = [asdict(row) for row in self.sample.excluded]
+        return {
+            "format": "review-cohort/1",
+            "history_sha256": self.history_sha256,
+            "cohort_sha256": _json_digest({"cases": cases, "exclusions": exclusions}),
+            "candidates": self.candidates,
+            "eligible": len(cases),
+            "excluded": len(exclusions),
+            "by_category": self.by_category(),
+            "by_reason": self.by_reason(),
+            "cases": cases,
+        }
+
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _json_digest(value: object) -> str:
+    return _sha256(json.dumps(value, sort_keys=True, separators=(",", ":")))
 
 
 def _utc(at: str) -> str:
@@ -301,8 +346,7 @@ def _pin(case: FrozenCase, work: str, key: str, candidate: ReviewCandidate) -> C
     }
     return CasePin(
         case.case_id, work, key, case.as_of, requirements.id, _utc(requirements.recorded_at),
-        _sha256(json.dumps({"ticket": requirements.ticket, "criteria": list(requirements.criteria)},
-                           sort_keys=True, separators=(",", ":"))),
+        _json_digest({"ticket": requirements.ticket, "criteria": requirements.criteria}),
         diff.base, diff.head, _sha256(diff.text),
         tuple(sorted(evidence, key=lambda pin: (pin.recorded_at, pin.kind, pin.sha256))),
     )
@@ -316,19 +360,23 @@ def _work_id(subject: AssignmentSubject) -> str:
     return f"{subject.repo.strip().lower()}#{subject.ticket_id.strip()}"
 
 
-def _recorded_controls(history: Path, calibration: Sequence[AssignmentSubject]) -> list[AssignmentSubject]:
+def _history_metadata(history: Path, calibration: Sequence[AssignmentSubject]) -> tuple[list[AssignmentSubject], str]:
     controls = {_work_id(s): s for s in calibration}
     subjects = list(calibration)
+    digests = set()
     with history.open(encoding="utf-8") as lines:
         for line in lines:
             if line.strip():
                 record = json.loads(line)
+                if isinstance(record.get("events"), list):
+                    record["events"] = sorted({_json_digest(event) for event in record["events"]})
+                digests.add(_json_digest(record))
                 control = controls.get(str(record["work"]).lower())
                 if control is not None:
                     subjects.append(replace(
                         control, initiative_id=record.get("initiative_id"), parent_id=record.get("parent_id"),
                     ))
-    return subjects
+    return subjects, _json_digest(sorted(digests))
 
 
 def select_pilot_cohort(
@@ -346,7 +394,8 @@ def select_pilot_cohort(
     project = types.repo_slug(project).lower()
     resolved = _resolve(project, db, history, checkout, since, until)
     controls = {_work_id(s) for s in calibration}
-    blocked = set().union(*(_units(spec, s) for s in _recorded_controls(history, calibration)))
+    subjects, history_sha256 = _history_metadata(history, calibration)
+    blocked = set().union(*(_units(spec, s) for s in subjects))
     selectable: dict[str, tuple[str, str, set[str], ReviewCandidate]] = {}
     for work, candidate in resolved.items():
         if isinstance(candidate, ReviewCandidate):
@@ -371,4 +420,6 @@ def select_pilot_cohort(
         len(resolved),
         ReviewSample(tuple(cases), tuple(sorted(excluded, key=lambda row: row.case_id))),
         tuple(pins),
+        {_case_id(spec, work): work for work in resolved},
+        history_sha256,
     )
