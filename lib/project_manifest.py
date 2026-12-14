@@ -472,6 +472,7 @@ class _Validator:
         return text
 
     def check_trusted(self, manifest: ProjectManifest) -> None:
+        self.check_identities(manifest.repos)
         for index, entry in enumerate(manifest.repos):
             self.check_owner(manifest.project_id, entry, f"repos[{index}].repo")
             self.check_repo_id(manifest.project_id, entry, f"repos[{index}].repo_id")
@@ -480,6 +481,28 @@ class _Validator:
                 continue
             self.check_refs(manifest, entry, project, f"repos[{index}].base")
             self.check_intake(manifest, project)
+
+    def check_identities(self, repos: tuple[ManifestRepo, ...]) -> None:
+        """Two entries that resolve to one repo_id, stated or bound in the registry, name one repository."""
+        seen: dict[str, int] = {}
+        for index, entry in enumerate(repos):
+            repo_id = entry.repo_id
+            if repo_id is None:
+                try:
+                    repo_id = self.trusted.registry.resolve_binding(entry.repo).repo_id
+                except UnknownRepoError:
+                    pass
+            if repo_id is None:
+                continue
+            if repo_id in seen:
+                field_name = "repo_id" if entry.repo_id is not None else "repo"
+                self.add(
+                    f"repos[{index}].{field_name}",
+                    "duplicate-repo",
+                    f"{entry.repo} and repos[{seen[repo_id]}] both resolve to repo_id {repo_id}",
+                )
+            else:
+                seen[repo_id] = index
 
     def check_owner(self, pid: ProjectId, entry: ManifestRepo, where: str) -> None:
         try:

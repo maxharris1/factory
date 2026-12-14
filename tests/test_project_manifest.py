@@ -271,6 +271,33 @@ def test_same_project_may_restate_its_repo_id_or_rename_the_repo():
     assert validate_manifest(_manifest(), trusted).findings == ()
 
 
+def _shop_web_bound_to_r1() -> TrustedSettings:
+    registry = ProjectIdentityRegistry.from_bindings(
+        [RepoBinding(project_id=project_id("acme-shop"), repo="acme/shop-web", repo_id="R_1")]
+    )
+    return TrustedSettings.from_orch_config(CONFIG, journeys=("checkout",), registry=registry)
+
+
+@pytest.mark.parametrize(
+    ("repos", "field"),
+    [
+        ([{"repo": "acme/shop-web"}, {"repo": "acme/shop-new", "repo_id": "R_1"}], "repos[1].repo_id"),
+        ([{"repo": "acme/shop-new", "repo_id": "R_1"}, {"repo": "acme/shop-web"}], "repos[1].repo"),
+    ],
+)
+def test_repo_id_resolved_from_a_slug_counts_as_a_duplicate(repos, field):
+    findings = validate_manifest(_manifest(repos=repos), _shop_web_bound_to_r1()).findings
+
+    assert _codes(findings) == [(field, "duplicate-repo")]
+    assert "R_1" in findings[0].message
+
+
+def test_standalone_rename_of_a_bound_repo_id_is_valid():
+    data = _manifest(repos=[{"repo": "acme/shop-new", "repo_id": "R_1"}])
+
+    assert validate_manifest(data, _shop_web_bound_to_r1()).findings == ()
+
+
 def test_valid_manifest_bindings_build_a_registry():
     data = _manifest(
         repos=[{"repo": "acme/shop-web", "repo_id": "R_1"}, {"repo": "acme/shop-old", "repo_id": "R_2"}]
