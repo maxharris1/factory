@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import sys
 from collections.abc import Sequence
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Literal
@@ -15,6 +16,7 @@ from lib.dispatch.constants import (
     APPROVE_REJECTION_NOTES,
     GROK_WAKE_REASONS,
     GROK_WAKE_SKIP,
+    ORCHESTRATOR,
     ORCHESTRATOR_COMMAND_KINDS,
     REBASE_REJECTION_NOTES,
     RETRY_REJECTION_NOTES,
@@ -35,7 +37,7 @@ from lib.dispatch.helpers import (
 )
 from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.types import Comment, TrackedTicket
-from lib.feeder_gates import MAIN_FIX_LABEL
+from lib.feeder_gates import MAIN_FIX_LABEL, parse_gate_lines
 from lib.grok_delivery import GrokDeliveryError, PullDriverDelivery, wake_body
 from lib.handoff import HandoffError, parse_comment
 from lib.max_actions import wait_facts, wait_of
@@ -59,7 +61,10 @@ if TYPE_CHECKING:
     from lib.dispatch.qa import QaEvidence, QaFix
     from lib.dispatch.rebase import RebaseStep
     from lib.evidence.ci import CIEvidence
+    from lib.evidence.criteria import CriteriaEvidence
+    from lib.evidence.receipt import EvidenceReceipt
     from lib.factory_md import FactoryConfig
+    from lib.ticket_memory import TicketMemory
 
 DriverWakeStep = Literal["wait", "rewake", "flag"]
 
@@ -675,7 +680,6 @@ class DetailMixin:
         if request.action not in ("review", "fix") and not resume:
             return request
         from lib.evidence.ci import ci_evidence
-        from lib.evidence.criteria import criteria_evidence
         from lib.evidence.findings import findings_evidence
         from lib.evidence.instructions import instructions_evidence
 
@@ -736,37 +740,38 @@ class DetailMixin:
             if isinstance(prior_evidence, dict) and isinstance(prior_evidence.get("qa"), dict)
             else None
         )
+        instructions = instructions_evidence(
+            comments=ticket.comments,
+            trusted_logins=self.trusted_logins,
+            source_comment_id=comment.id,
+            action=request.action,
+            detail=detail,
+            prior_detail=prior_detail,
+            plan_gaps=int(state["plan_gap_count"]) if state is not None else 0,
+            findings=findings.findings,
+            approvers=self.approvals.logins,
+        )
         evidence: dict[str, object] = {
-            "criteria": asdict(
-                criteria_evidence(
-                    issue_key=ticket.source_issue or ticket.ticket_id,
-                    issue_url=ticket.ticket_url,
-                    brief=ticket.brief_comment,
-                    issue_body=ticket.issue_body,
-                    pr_body=ticket.pr_body,
-                    ready_starts_review=ticket.ready_starts_review,
-                    pr_url=ticket.ticket_url,
-                )
-            ),
+            "criteria": asdict(_ticket_criteria(ticket)),
             "findings": asdict(findings),
-            "instructions": asdict(
-                instructions_evidence(
-                    comments=ticket.comments,
-                    trusted_logins=self.trusted_logins,
-                    source_comment_id=comment.id,
-                    action=request.action,
-                    detail=detail,
-                    prior_detail=prior_detail,
-                    plan_gaps=int(state["plan_gap_count"]) if state is not None else 0,
-                    findings=findings.findings,
-                    approvers=self.approvals.logins,
-                )
-            ),
+            "instructions": asdict(instructions),
             "ci": asdict(ci) if ci is not None else None,
         }
         if qa_payload is not None:
             evidence["qa"] = qa_payload
         detail["evidence"] = evidence
+        if "role_context" in detail:
+            from lib import role_context
+            from lib.dispatch.qa import QaEvidence
+
+            packet = role_context.read_record(detail["role_context"])
+            if qa is None and packet.review_target and qa_payload and isinstance(qa_payload.get("report_id"), str):
+                qa = QaEvidence(
+                    qa_payload["report_id"], qa_payload.get("result"),
+                    qa_payload.get("report_url"), qa_payload.get("evidence_url"),
+                )
+            enriched = role_context.attach_evidence(packet, findings=findings, ci=ci, instructions=instructions, qa=qa)
+            detail["role_context"] = role_context.to_record(enriched)
         return replace(
             request, detail=json.dumps(detail, separators=(",", ":"), sort_keys=True)
         )
@@ -862,6 +867,8 @@ class DetailMixin:
         size_flag: dict[str, int | float] | None = None,
         resume_answer_ids: tuple[str, ...] = (),
         workflow_state: str | None = None,
+        ticket_memory: TicketMemory | None = None,
+        receipts: Sequence[EvidenceReceipt] = (),
         connection: sqlite3.Connection | None = None,
     ) -> str:
         if round_number is not None and cap is None:
@@ -979,7 +986,93 @@ class DetailMixin:
             context["resume"] = True
         if resume_answer_ids:
             context["resume_answer_ids"] = list(resume_answer_ids)
+        if action in ("plan", "build", "fix", "review") and context.get("kind") not in ("merge-only", "rebase"):
+            self._add_role_context(ticket, context, ticket_memory, receipts, update, rebase)
         return json.dumps(context, separators=(",", ":"), sort_keys=True)
+
+    def _add_role_context(
+        self,
+        ticket: TrackedTicket,
+        detail: dict,
+        memory: TicketMemory | None,
+        receipts: Sequence[EvidenceReceipt],
+        update: UpdateScope | None,
+        rebase: RebaseScope | None,
+    ) -> None:
+        from lib import role_context
+        from lib.evidence.criteria import quoted_ticket
+        from lib.feeder.template import parse_intake
+        from lib.intent_snapshot import Decision, freeze
+        from lib.proof import from_detail
+
+        criteria = _ticket_criteria(ticket, full=True)
+        decisions = tuple(
+            Decision(
+                f"{row['answer_id']}:{row['position']}", row["question"], row["choice"], row["answerer"], row["url"]
+            )
+            for row in detail.get("decisions", ())
+        )
+        if criteria.source == "none" and not (decisions or receipts or (memory and memory.entries)):
+            return
+        body = {"issue": ticket.issue_body, "pr": ticket.pr_body}.get(criteria.source) or ""
+        if criteria.source == "brief" and ticket.brief_comment is not None:
+            body = quoted_ticket(parse_comment(ticket.brief_comment.body).body)
+        intake = parse_intake(body, ())
+        trusted = {login.casefold() for login in self.approvals.logins}
+        trusted.update(
+            login.casefold()
+            for logins in self.trusted_logins.values()
+            for login, bots in logins.items()
+            if ORCHESTRATOR in bots
+        )
+        intent = freeze(
+            criteria, exclusions=intake.out_of_scope, decisions=decisions,
+            authorities={d.author for d in decisions if d.author and d.author.casefold() in trusted},
+        )
+        facts = role_context.CanonicalFacts(intent, memory, tuple(receipts))
+        action = detail["action"]
+        factory = ticket.factory
+        ticket_type = detail.get("ticket_type") or intake.ticket_type
+        if action == "plan":
+            gates = parse_gate_lines(body, ticket.repo)
+            planner = role_context.PlannerConstraints(
+                plan_mode=detail["plan_mode"], plan_round=detail.get("plan_round"), unmapped=detail.get("unmapped"),
+                risk=ticket.risk, base_branch=factory.base_branch, ticket_type=ticket_type,
+                touches=tuple(sorted(gates.touches)),
+                dependencies=tuple(sorted(ref.label(ticket.repo) for ref in gates.blocked_by)),
+                qa_journeys=tuple(j.id for j in intake.journeys), max_lines=factory.plan_max_lines,
+                padding_factor=factory.plan_padding_factor, max_criteria=factory.plan_max_criteria,
+                prior_plan=detail.get("plan_text"),
+            )
+            facts = replace(facts, planner=planner)
+        elif action == "build":
+            proof = from_detail(detail.get("proof")) or ()
+            obligations = role_context.BuilderObligations(
+                branch=ticket.git_branch_name, base_branch=factory.base_branch,
+                proof=tuple(role_context.ProofObligation(p.id, p.kind, p.journeys) for p in proof),
+                start_head=ticket.current_head, risk=ticket.risk, ticket_type=ticket_type,
+                plan_url=detail.get("instruction") if detail.get("plan_text") and not detail.get("resume") else None,
+                plan_text=detail.get("plan_text"), no_ci_base=detail.get("no_ci_base"),
+                local_checks=tuple(detail.get("local_checks", ())),
+                local_gate=factory.ci_local_gate if "local_gate" in detail else None, stack=ticket.stacked_on,
+            )
+            facts = replace(facts, obligations=obligations)
+        elif action == "fix":
+            delta = role_context.FixDelta(
+                head=detail["head"] or "", round=detail["round"] or "", workflow_state=detail["workflow_state"],
+                qa_failures=detail.get("qa_findings", {}).get("failed", ()), instruction=detail.get("instruction"),
+            )
+            facts = replace(facts, fix_delta=delta)
+        else:
+            target = role_context.ReviewTarget(
+                head=detail["head"] or "", base_branch=factory.base_branch, round=detail["round"] or "",
+                risk=ticket.risk, changed_lines=detail.get("changed_lines"), source=detail.get("source"),
+                break_glass=detail.get("break_glass", False), local_gate_head=detail.get("local_gate_head"),
+                update=update, rebase=rebase, stack=ticket.stacked_on,
+            )
+            facts = replace(facts, review_target=target)
+        packet = role_context.build_role_context(action, facts, now=int(self.queue.now()))
+        detail["role_context"] = role_context.to_record(packet)
 
     def _local_gate_head(
         self, ticket: TrackedTicket, connection: sqlite3.Connection | None = None
@@ -1113,6 +1206,22 @@ class DetailMixin:
 _VERDICT_AUTHOR_REJECTIONS = frozenset(
     {"rejected-approve-author", "rejected-revise-author", "rejected-blocked-author"}
 )
+
+
+def _ticket_criteria(ticket: TrackedTicket, *, full: bool = False) -> CriteriaEvidence:
+    from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence
+
+    return criteria_evidence(
+        issue_key=ticket.source_issue or ticket.ticket_id,
+        issue_url=ticket.ticket_url,
+        brief=ticket.brief_comment,
+        issue_body=ticket.issue_body,
+        pr_body=ticket.pr_body,
+        ready_starts_review=ticket.ready_starts_review,
+        pr_url=ticket.ticket_url,
+        limit=sys.maxsize if full else TEXT_LIMIT,
+    )
+
 
 def _skip_marker(reason: str, once_key: str) -> str:
     return f"<!-- orch-wake-skip {reason}:{once_key} -->"
