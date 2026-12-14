@@ -1191,6 +1191,16 @@ def test_every_generated_remote_script_parses_under_the_native_sh() -> None:
     target = remote.RemoteTarget("pc", "pc", "claude-bot", "/tmp/w", "job", "a" * 32)
     inners = {name: shlex.split(script)[3] for name, script in generated_scripts(target).items()}
     inners["start"] = shlex.split(remote.start_script(target, ["true"], {}))[5]
+    inners["checkout"] = shlex.split(
+        remote.checkout_script(
+            target,
+            url="https://example.com/repo.git",
+            head="a" * 40,
+            base_branch="main",
+            branch="b",
+            brief=True,
+        )
+    )[3]
     inners["keeper"] = remote.KEEPER
     for name, inner in inners.items():
         for code in [inner, *command_substitutions(inner)]:
