@@ -238,13 +238,13 @@ def test_a_harness_with_no_adapter_fails_closed(monkeypatch: pytest.MonkeyPatch,
 PLACEMENTS = {"local": (FACTORY_ROOT, None), "remote": ("/srv/factory", "pc")}
 IDENTICAL_JOB = {"proof": [{"id": "ac-1", "kind": "review", "journeys": []}]}
 # Skills-section bytes for the identical build job. Harnesses differ only by
-# the read-with phrase and adapter path. Remote differs from local by
+# the read-with phrase, the adapter path and the helper-model block. Remote differs from local by
 # n_paths * (len("/srv/factory") - len(FACTORY_ROOT)) bytes.
 SKILLS_BYTES = {
-    ("claude", "local"): 1176, ("claude", "remote"): 1104,
-    ("codex", "local"): 1187, ("codex", "remote"): 1115,
-    ("cursor", "local"): 1178, ("cursor", "remote"): 1106,
-    ("gemini", "local"): 1175, ("gemini", "remote"): 1103,
+    ("claude", "local"): 1158, ("claude", "remote"): 1086,
+    ("codex", "local"): 1169, ("codex", "remote"): 1097,
+    ("cursor", "local"): 1160, ("cursor", "remote"): 1088,
+    ("gemini", "local"): 1157, ("gemini", "remote"): 1085,
 }
 
 
@@ -273,6 +273,30 @@ def test_identical_jobs_keep_the_proof_bar_and_pinned_files_and_differ_only_in_d
         assert sizes[(recipient, "remote")] - sizes[(recipient, "local")] == paths * shift
 
 
+def _without_harness_parts(skills: str, recipient: str) -> str:
+    models = brief_lines(recipient, ROOT, roles=BUILD_HELPER_ROLES).rstrip("\n")
+    assert models in skills
+    return (
+        skills.replace(READ_TOOLS[recipient], "")
+        .replace(f"- `/srv/factory/{ADAPTER_PATHS[recipient]}`", "")
+        .replace(models, "")
+    )
+
+
+def test_the_documented_harness_differences_account_for_every_byte() -> None:
+    from lib.brief import skills as brief_skills
+
+    rest = {
+        recipient: _without_harness_parts(
+            _section(_brief("build", recipient, IDENTICAL_JOB, factory_root="/srv/factory", remote_device="pc"), "Skills"),
+            recipient,
+        )
+        for recipient in READ_TOOLS
+    }
+    assert len(set(rest.values())) == 1
+    assert "helper-model block" in " ".join(brief_skills.__doc__.split())
+
+
 @pytest.mark.parametrize("recipient", sorted(READ_TOOLS))
 def test_local_and_remote_examples_each_finish_through_their_own_database(recipient: str) -> None:
     local = _section(_brief("build", recipient, {}), "Finish the job")
@@ -292,7 +316,7 @@ def test_the_device_check_runs_before_any_read(action: str, recipient: str, extr
     section = text.split("## Skills\n", 1)[1].split("\n## ", 1)[0]
     check = section.index("`test -f`")
     assert check < section.index(f"`{FACTORY_ROOT}/")
-    assert "post a `questions` handoff naming it, then finish the job: do no other work." in section
+    assert "post a `questions` handoff naming it and do no other work." in section
 
 
 @pytest.mark.parametrize("recipient", ["claude", "codex", "cursor"])

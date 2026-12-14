@@ -7,9 +7,9 @@ in skills/skills.lock. When a path is not pinned, the root is unusable, or the
 harness has no adapter, resolve returns the reason and the brief fails closed.
 
 For an identical job, the Skills section differs across harnesses only in
-the read-with line and adapter path, and across placements only in the
-placed root's length times the number of paths. See SKILLS_BYTES in
-tests/test_brief_skills.py.
+the read-with line, the adapter path and the helper-model block, and across
+placements only in the placed root's length times the number of paths. See
+SKILLS_BYTES in tests/test_brief_skills.py.
 """
 
 from __future__ import annotations
@@ -260,7 +260,7 @@ def section(router: Router) -> str:
         + _READ_WITH[router.bot]
         + " (Tools in your adapter, the last path).",
         "1. Before you read any of them, check that every path below exists (`test -f`). "
-        "If one is missing, post a `questions` handoff naming it, then finish the job: do no other work.",
+        "If one is missing, post a `questions` handoff naming it and do no other work.",
         "2. Read the router in full, then the rest as it says.",
         "",
         *(f"- `{path}`" for path in router.paths),

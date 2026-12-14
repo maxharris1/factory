@@ -38,7 +38,7 @@ The verdict names each `ac-<n>` and who can fix each finding. For brief-only err
 
 ## Skills
 Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with the shell (Tools in your adapter, the last path).
-1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it, then finish the job: do no other work.
+1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it and do no other work.
 2. Read the router in full, then the rest as it says.
 
 - `/srv/orch/factory/skills/factory/factory-reviewer/SKILL.md`
@@ -173,7 +173,7 @@ The verdict names each `ac-<n>` and who can fix each finding. For brief-only err
 
 ## Skills
 Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with the shell (Tools in your adapter, the last path).
-1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it, then finish the job: do no other work.
+1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it and do no other work.
 2. Read the router in full, then the rest as it says.
 
 - `/home/codex-bot/factory/skills/factory/factory-reviewer/SKILL.md`

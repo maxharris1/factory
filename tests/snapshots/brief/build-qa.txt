@@ -61,7 +61,7 @@ Run `orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` before you po
 
 ## Skills
 Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with `Read`, not the Skill tool (Tools in your adapter, the last path).
-1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it, then finish the job: do no other work.
+1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it and do no other work.
 2. Read the router in full, then the rest as it says.
 
 - `/srv/orch/factory/skills/factory/factory-builder/SKILL.md`
@@ -235,7 +235,7 @@ Run `orch check-handoff --job-id "$ORCH_JOB_ID" --file handoff.md` before you po
 
 ## Skills
 Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with `Read`, not the Skill tool (Tools in your adapter, the last path).
-1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it, then finish the job: do no other work.
+1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it and do no other work.
 2. Read the router in full, then the rest as it says.
 
 - `/home/claude-bot/factory/skills/factory/factory-builder/SKILL.md`
