@@ -7,9 +7,10 @@ import re
 import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
-from lib import job_detail
+from lib import job_detail, ticket_memory
 from lib.approver_commands import parse_slash_go
 from lib.device_monitor import retry_stranded
 from lib.device_pool import HEALTH_TABLE
@@ -38,7 +39,9 @@ from lib.dispatch.qa import QaCoordinator
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, DeviceChecks, TrackedTicket
 from lib.handoff import HEAD_SHA, HandoffError, parse_comment
-from lib.job_state import requeue_link_drop
+from lib.job_state import REQUEUED_LINK_DROP, requeue_link_drop
+from lib.knowledge_store import KnowledgeStore
+from lib.project_identity import ProjectIdentityRegistry
 from lib.queue import (
     HARNESS_ACTIONS,
     SLOTS_TABLE,
@@ -52,6 +55,7 @@ from lib.queue import (
 )
 from lib.retry_diagnosis import Attempt, diagnose_retry
 from lib.schema import routed_slot
+from lib.ticket_memory import TicketMemory
 
 if TYPE_CHECKING:
     from lib.dispatch.holds import HoldCoordinator
@@ -668,13 +672,22 @@ def next_check(
     return candidate
 
 
-def _prior_checks(jobs: Sequence[Job]) -> set[str]:
+def _prior_checks(
+    jobs: Sequence[Job],
+    *,
+    memory: TicketMemory | None = None,
+    step_action: str | None = None,
+) -> set[str]:
     checks: set[str] = set()
     for job in jobs:
         detail = job_detail.as_object(job.request.detail)
         parsed = None if detail is None else read_retry_context(detail.get("retry_context"))
         if parsed is not None:
             checks.add(parsed.next_check)
+    if memory is not None and (step_action is None or _action_role(step_action) != "review"):
+        for entry in memory.entries:
+            if not entry.stale and entry.kind in ("next-check", "failed-approach") and _nonempty(entry.text):
+                checks.add(entry.text.strip())
     return checks
 
 
@@ -684,6 +697,7 @@ def build_retry_context(
     reason: str | None,
     *,
     prior_attempts: Sequence[RetryAttempt] | None = None,
+    memory: TicketMemory | None = None,
     step_action: str | None = None,
     recipient: str | None = None,
     trusted: Callable[..., bool] | None = None,
@@ -705,7 +719,12 @@ def build_retry_context(
         changed_conditions=changed_conditions(
             attempts, ticket, reason, step_action=step_action, recipient=recipient
         ),
-        next_check=next_check(attempts, ticket, _prior_checks(jobs), step_action=step_action),
+        next_check=next_check(
+            attempts,
+            ticket,
+            _prior_checks(jobs, memory=memory, step_action=step_action),
+            step_action=step_action,
+        ),
     )
 
 
@@ -1038,6 +1057,7 @@ class RetryPort(Protocol):
     holds: HoldCoordinator
     qa: QaCoordinator
     refused_harnesses: frozenset[str]
+    state_path: Path
 
     def _effective_cap(
         self,
@@ -1072,6 +1092,7 @@ class RetryPort(Protocol):
         plan_mode: str | None = None,
         unmapped: str | None = None,
         workflow_state: str | None = None,
+        ticket_memory: TicketMemory | None = None,
         connection: sqlite3.Connection | None = None,
     ) -> str: ...
 
@@ -1083,6 +1104,8 @@ class RetryPort(Protocol):
         reason: str,
         now: float,
     ) -> tuple[Job, str] | None: ...
+
+    def _memory_registry(self, ticket: TrackedTicket) -> ProjectIdentityRegistry | None: ...
 
     def _posted_handoff(self, job: Job, ticket: TrackedTicket | None) -> Comment | object | None: ...
 
@@ -1131,6 +1154,21 @@ class RetryCoordinator:
         self.devices = devices
         self.port = port
 
+    def _recall_memory(self, ticket: TrackedTicket) -> TicketMemory | None:
+        try:
+            registry = self.port._memory_registry(ticket)
+            if registry is None:
+                return None
+            return ticket_memory.recall(
+                KnowledgeStore(self.port.state_path, connect=self.connect),
+                registry,
+                ticket.repo,
+                ticket.ticket_id,
+                head=ticket.current_head,
+            )
+        except Exception:
+            return None
+
     def record(
         self,
         ticket: TrackedTicket,
@@ -1147,10 +1185,15 @@ class RetryCoordinator:
         if not parse_comment(comment.body).body.strip():
             return True, "rejected-retry-no-reason"
         ticket = self.port._fresh_issue(ticket)
+        memory = self._recall_memory(ticket)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             outcome, state = self._retry_in_transaction(
-                connection, ticket, comment, prior_attempts=prior_attempts
+                connection,
+                ticket,
+                comment,
+                prior_attempts=prior_attempts,
+                memory=memory,
             )
             connection.commit()
         if state is not None:
@@ -1164,6 +1207,7 @@ class RetryCoordinator:
         comment: Comment,
         *,
         prior_attempts: Sequence[RetryAttempt] | None = None,
+        memory: TicketMemory | None = None,
     ) -> tuple[str, str | None]:
         key = (ticket.repo.lower(), ticket.ticket_id)
         row = connection.execute(
@@ -1228,9 +1272,28 @@ class RetryCoordinator:
                     connection, ticket, comment, reason, job, "retried-stranded-posted",
                     at=self.queue.now(),
                 ), state
-            requeue_link_drop(
+            requeued = requeue_link_drop(
                 connection, job.id, now=now, reason=f"retry {comment.id}: {detail}"
             )
+            if requeued is not None and requeued[0] == REQUEUED_LINK_DROP:
+                ctx = build_retry_context(
+                    connection,
+                    ticket,
+                    reason,
+                    prior_attempts=prior_attempts,
+                    memory=None if job.request.action == "review" else memory,
+                    step_action=job.request.action,
+                    recipient=job.request.recipient,
+                    trusted=self.port._trusted,
+                )
+                detail_row = connection.execute(
+                    "SELECT detail FROM jobs WHERE id = ?", (job.id,)
+                ).fetchone()
+                if detail_row is not None:
+                    updated = _with_fields(
+                        detail_row["detail"], retry_context=retry_context_record(ctx)
+                    )
+                    connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (updated, job.id))
             return record_retry(
                 connection, ticket, comment, reason, job, "queued-retry-stranded",
                 at=self.queue.now(),
@@ -1242,6 +1305,7 @@ class RetryCoordinator:
                     ticket,
                     reason,
                     prior_attempts=prior_attempts,
+                    memory=memory,
                     step_action="plan",
                     recipient=_planner_harness(ticket),
                     trusted=self.port._trusted,
@@ -1252,6 +1316,7 @@ class RetryCoordinator:
                     comment,
                     preserve_plan_mode=True,
                     retry_context=ctx,
+                    memory=memory,
                 )
                 return record_retry(
                     connection, ticket, comment, None, job, "queued-retry-plan",
@@ -1290,12 +1355,12 @@ class RetryCoordinator:
         if _answers_retry(ticket, target, held):
             return self._run_step(
                 connection, ticket, comment, row, reason, None, target, held,
-                idle=HELD_HANDOFF, prior_attempts=prior_attempts,
+                idle=HELD_HANDOFF, prior_attempts=prior_attempts, memory=memory,
             )
         step = _retry_step(reason, row["workflow_state"], None if target is None else target.state)
         return self._run_step(
             connection, ticket, comment, row, reason, step, target, held,
-            prior_attempts=prior_attempts,
+            prior_attempts=prior_attempts, memory=memory,
         )
 
     def resume_after_held_handoff(self, ticket: TrackedTicket) -> None:
@@ -1304,14 +1369,20 @@ class RetryCoordinator:
             retry = _newest_retry(connection, ticket)
             if retry is None or retry["outcome"] != HELD_HANDOFF:
                 return
+        memory = self._recall_memory(ticket)
+        with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            state = self._resume_after_held_handoff(connection, ticket)
+            state = self._resume_after_held_handoff(connection, ticket, memory=memory)
             connection.commit()
         if state is not None:
             self.port._write_state_label(ticket, state)
 
     def _resume_after_held_handoff(
-        self, connection: sqlite3.Connection, ticket: TrackedTicket
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        *,
+        memory: TicketMemory | None = None,
     ) -> str | None:
         key = (ticket.repo.lower(), ticket.ticket_id)
         retry = _newest_retry(connection, ticket)
@@ -1373,6 +1444,7 @@ class RetryCoordinator:
             target,
             [],
             prior_attempts=deferred_attempts or None,
+            memory=memory,
         )[1]
 
     def _run_step(
@@ -1388,6 +1460,7 @@ class RetryCoordinator:
         *,
         idle: str = "retried-no-job",
         prior_attempts: Sequence[RetryAttempt] | None = None,
+        memory: TicketMemory | None = None,
     ) -> tuple[str, str | None]:
         key = (ticket.repo.lower(), ticket.ticket_id)
         if step == "replay" and target is not None:
@@ -1451,6 +1524,7 @@ class RetryCoordinator:
                 state,
                 reason=reason,
                 prior_attempts=prior_attempts,
+                memory=memory,
             )
         )
         if request is None:
@@ -1591,6 +1665,7 @@ class RetryCoordinator:
         *,
         preserve_plan_mode: bool = False,
         retry_context: RetryContext | Mapping[str, object] | None = None,
+        memory: TicketMemory | None = None,
     ) -> Job:
         key = (ticket.repo.lower(), ticket.ticket_id)
         generation = int(
@@ -1615,7 +1690,9 @@ class RetryCoordinator:
             and superseded.request.action == "plan"
             else None
         )
-        detail = self.port._job_detail(ticket, action="plan", plan_mode=plan_mode)
+        detail = self.port._job_detail(
+            ticket, action="plan", plan_mode=plan_mode, ticket_memory=memory
+        )
         if retry_context is not None:
             record = (
                 retry_context_record(retry_context)
@@ -1688,6 +1765,7 @@ class RetryCoordinator:
         *,
         reason: str | None = None,
         prior_attempts: Sequence[RetryAttempt] | None = None,
+        memory: TicketMemory | None = None,
     ) -> JobRequest | None:
         step_action = (
             target.request.action
@@ -1709,12 +1787,14 @@ class RetryCoordinator:
             actual_recipient = _planner_harness(ticket)
         else:
             actual_recipient = ticket.factory.builder_harness
+        step_memory = None if step_action == "review" else memory
         ctx_record = retry_context_record(
             build_retry_context(
                 connection,
                 ticket,
                 row["stuck_reason"] if reason is None else reason,
                 prior_attempts=prior_attempts,
+                memory=step_memory,
                 step_action=step_action,
                 recipient=actual_recipient,
                 trusted=self.port._trusted,
@@ -1808,6 +1888,7 @@ class RetryCoordinator:
                 instruction=(result.log if result else None) or f"CI failed on {head}",
                 resume=True,
                 workflow_state=state,
+                ticket_memory=step_memory,
             )
         elif step == "update":
             head = ticket.current_head
@@ -1840,6 +1921,7 @@ class RetryCoordinator:
                 plan_mode=_stored_plan_mode(prior),
                 plan_text=gap[0] if gap else None,
                 unmapped=gap[1] if gap else None,
+                ticket_memory=step_memory,
             )
         else:
             action = "build"
@@ -1852,6 +1934,7 @@ class RetryCoordinator:
                 cap=self.port._effective_cap(ticket, connection),
                 plan_text=plan_text if isinstance(plan_text, str) and plan_text else None,
                 resume=True,
+                ticket_memory=step_memory,
             )
         return JobRequest(
             repo=ticket.repo,
