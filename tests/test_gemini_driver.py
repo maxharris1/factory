@@ -37,6 +37,7 @@ from lib import (
 )
 from lib.account_requests import ADD_REFUSED
 from lib.brief import render_brief
+from lib.brief.skills import pinned_paths
 from lib.harnesses import HarnessDriver, StreamFlags
 from lib.harnesses.gemini import AUTH_OVERRIDES, GeminiDriver
 from lib.machines_yml import DEVICE_LOGIN_ONLY, load_machines_yml
@@ -1027,7 +1028,7 @@ def test_gemini_pstack_adapter_and_bot_skill_exist_and_verify() -> None:
         factory_root="/home/gemini-bot/factory",
     )
     assert "## Skills" in brief
-    assert "`/home/gemini-bot/factory/skills/factory/harness/gemini.md`" in brief
+    assert pinned_paths(brief)[-1] == "/home/gemini-bot/factory/skills/factory/harness/gemini.md"
     assert "inherit-parent" in brief
 
 
