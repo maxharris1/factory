@@ -15,3 +15,16 @@ Every project turns QA on at `gate: report`. `gate: block` is a later step, take
 When QA exhausts its environment retries, the dispatcher parks the ticket in `waiting-max` and holds the APPROVE. The dispatcher accepts `/qa waive <head>` only as a plain, unedited PR comment from an approver. Use the full 40-digit hexadecimal commit SHA on the first line and an optional reason on the following lines. The SHA must match both the paused head and the current PR head. An open primary QA run, an evidence check, or a pause for verification skill drift prevents a waiver.
 
 `QaCoordinator.waive()` records the head, comment, author, time and reason in `qa_waivers` and clears the pause. Both a waiver and a `kind=answers` reply restore the workflow state the ticket was in when QA paused it. Older pauses without a saved state resume in `review`. An answer queues a new QA run. With a waiver, the dispatcher can ship the pending APPROVE on the next poll without another QA job. A ship hold still requires its own OK. The waiver covers only that commit. Pushing a new head restores the usual QA checks.
+
+## Opt-in real Claude lane capability check
+
+Default test runs never contact Claude cloud and skip `test_live_claude_lane_capabilities` in `tests/test_claude_qa_capabilities.py`. Operators can opt in on a host that already has a signed-in `claude` CLI and an existing `ORCH_QA_CLAUDE_ENVIRONMENTS` mapping (plus `ORCH_QA_CLAUDE_CONFIG_DIR` when targeting a `ccpool_...` environment); no new account, secret, or paid service is needed:
+
+```bash
+ORCH_LIVE_QA_CLAUDE=1 \
+ORCH_QA_CLAUDE_ENVIRONMENTS='{"qa-prod":"ccpool_..."}' \
+ORCH_QA_CLAUDE_CONFIG_DIR="$HOME/.claude" \
+pytest tests/test_claude_qa_capabilities.py -k test_live_claude_lane_capabilities -q
+```
+
+Optional overrides: `ORCH_LIVE_QA_CLAUDE_OBSERVATIONS` (path to a recorded JSONL observation stream to parse against the live run), `ORCH_LIVE_QA_CLAUDE_ENV` (environment key in `ORCH_QA_CLAUDE_ENVIRONMENTS`; defaults to the first mapped key), `ORCH_LIVE_QA_REPO` (defaults to `maxharris1/factory`), and `ORCH_LIVE_QA_BASE_REF` (defaults to `main`). The check validates the configured environment, runs `runner.ping()` and `runner.launch(lane)`, passes either `ORCH_LIVE_QA_CLAUDE_OBSERVATIONS` or an immediate-EOF stream into `collect_observations`, and verifies that `collect_observations`'s `finally` cleanup stops the cloud session (`runner.status(launched.agent_id) == "ended"`) with no `cleanup failed` diagnostic.
