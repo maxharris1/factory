@@ -347,3 +347,17 @@ def test_evidence_for_another_base_is_neither_pinned_nor_screened(tmp_path, reco
     cohort = _select(tmp_path, recorded)
     pin = next(pin for pin in cohort.pins if pin.work == f"{PROJECT}#9")
     assert pin.evidence == (EvidencePin("proof", BEFORE, _sha("pytest")), EvidencePin("check", START, _sha("green")))
+
+
+@pytest.mark.parametrize("stale", ["base", "head"])
+def test_actor_named_only_on_unreviewed_evidence_still_blinds_inputs(tmp_path, recorded, stale):
+    events = recorded[2]["events"]
+    events[3]["text"] = "Tests run by Alice"
+    if stale == "base":
+        base = _git(tmp_path / "checkout", "rev-parse", "HEAD~2").strip()
+        events.append(dict(events[3], base=base, text="prior result", actor="Alice"))
+    else:
+        events[1]["actor"] = "Alice"
+    cohort = _select(tmp_path, recorded)
+    assert f"{PROJECT}#9" not in {pin.work for pin in cohort.pins}
+    assert cohort.by_reason()["contaminated-input"] == 1

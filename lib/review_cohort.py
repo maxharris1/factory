@@ -7,7 +7,7 @@ import re
 import sqlite3
 import subprocess
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -159,14 +159,16 @@ def _project_record(record: dict, review: _FirstReview) -> ReviewCandidate | str
             if head != review.head:
                 return "ambiguous-revision"
             at = review.boundary
-        elif kind != "ready" and head != review.head:
-            continue
-        text = event.get("text", "") if kind in ("proof", "check") else ""
+        text = event.get("text", "") if kind in ("proof", "check") and head == review.head else ""
         base, actor = event.get("base", ""), event.get("actor", "")
         if not all(isinstance(value, str) for value in (head, base, text, actor)):
             return "missing-history"
         events.append(ReviewEvent(kind, at.isoformat(), head, base, text, actor, bool(event.get("contaminated"))))
     return ReviewCandidate(subject, work, tuple(events), review.builder_model)
+
+
+def _evidence(events: Iterable[ReviewEvent], base: str, head: str) -> list[ReviewEvent]:
+    return [e for e in events if e.kind in ("proof", "check") and eval_review_inputs._reviewed(e, base, head)]
 
 
 def _recorded_candidate(records: set[ReviewCandidate | str], checkout: Path) -> ReviewCandidate | str:
@@ -192,11 +194,10 @@ def _recorded_candidate(records: set[ReviewCandidate | str], checkout: Path) -> 
         at, base, head = eval_review_inputs._boundary(tuple(events))
     except eval_review_inputs._Ineligible as error:
         return str(error)
-    events = {e for e in events if e.kind not in ("proof", "check") or eval_review_inputs._reviewed(e, base, head)}
     patch = _diff(checkout, base, head)
     if patch is None:
         return "missing-history"
-    evidence = (e.text for e in events if e.kind in ("proof", "check"))
+    evidence = (e.text for e in _evidence(events, base, head))
     texts = (work.ticket, *work.criteria, _INDEX_LINE.sub("", patch), *evidence)
     if any(len(_REDACTED.findall(redact(text))) > len(_REDACTED.findall(text)) for text in texts):
         return "sensitive-input"
@@ -296,7 +297,7 @@ def _pin(case: FrozenCase, work: str, key: str, candidate: ReviewCandidate) -> C
     diff = next(e for e in candidate.events if e.kind == "diff")
     evidence = {
         EvidencePin(e.kind, _utc(e.recorded_at), _sha256(e.text))
-        for e in candidate.events if e.kind in ("proof", "check")
+        for e in _evidence(candidate.events, diff.base, diff.head)
     }
     return CasePin(
         case.case_id, work, key, case.as_of, requirements.id, _utc(requirements.recorded_at),
