@@ -413,3 +413,41 @@ def test_a_duplicate_report_after_a_waiver_keeps_the_head_covered(tmp_path: Path
 
     assert run.dispatcher.qa.status(run.thread.snapshot(), HEAD_A) == covered
     assert run.rows("SELECT head FROM qa_waivers") == [(HEAD_A,)]
+
+
+def _resumed(tmp_path: Path) -> Harness:
+    run = _approved(tmp_path)
+    for attempt, comment_id in ((1, "q1"), (2, "q2")):
+        assert _report(run, comment_id, "BLOCKED", attempt=attempt) == "qa-reported"
+        run.finish("qa", comment_id)
+        run.poll(2)
+    run.post("a1", "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nRetry QA.")
+    run.poll(2)
+    assert [row[1:3] for row in _runs(run)] == [(1, "cancelled"), (2, "cancelled"), (1, "queued")]
+    return run
+
+
+def test_a_repeated_attempt_number_cannot_consume_the_resumed_run(tmp_path: Path) -> None:
+    run = _resumed(tmp_path)
+    resumed = _runs(run)[-1][0]
+
+    assert _report(run, "q1b", "BLOCKED", attempt=1) == "qa-unmatched"
+    run.poll()
+    assert _runs(run)[-1][2] == "queued"
+    assert len(run.qa_jobs()) == 3
+
+    assert _report(run, "fresh", "PASS", run_id=resumed, attempt=1) == "qa-reported"
+    assert _runs(run)[-1][2:4] == ("reported", "PASS")
+    assert len(run.qa_jobs()) == 3
+
+
+def test_the_job_handoff_settles_a_repeated_attempt_number(tmp_path: Path) -> None:
+    run = _resumed(tmp_path)
+    with run.queue.connect() as connection:
+        connection.execute(
+            "UPDATE jobs SET handoff_comment_id = 'fresh' WHERE id = (SELECT job_id FROM qa_runs ORDER BY rowid DESC)"
+        )
+        connection.commit()
+
+    assert _report(run, "fresh", "PASS", attempt=1) == "qa-reported"
+    assert _runs(run)[-1][2:4] == ("reported", "PASS")

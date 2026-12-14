@@ -810,7 +810,7 @@ class QaCoordinator:
             ).fetchone():
                 connection.commit()
                 return "qa-duplicate"
-            row = _reported_run(connection, key, fields, _qa_run_id(comment.body))
+            row = _reported_run(connection, key, fields, comment.id, _qa_run_id(comment.body))
             outcome, state = _report_outcome(connection, row, current)
             if state is not None:
                 connection.execute(
@@ -1832,7 +1832,8 @@ def _qa_run_id(body: str) -> str | None:
 
 
 def _reported_run(
-    connection: sqlite3.Connection, key: tuple[str, str], fields: Mapping[str, str], run_id: str | None
+    connection: sqlite3.Connection, key: tuple[str, str], fields: Mapping[str, str], comment_id: str,
+    run_id: str | None,
 ) -> sqlite3.Row | None:
     where = "repo = ? AND ticket_id = ? AND head = ? AND runner = ? AND arm = ? AND scope != 'none'"
     args: list[object] = [*key, fields["head"], fields["runner"], fields["arm"]]
@@ -1840,13 +1841,18 @@ def _reported_run(
         where, args = f"{where} AND run_id = ?", [*args, run_id]
     if "attempt" in fields:
         where, args = f"{where} AND attempt = ?", [*args, int(fields["attempt"])]
-    return connection.execute(
+    rows = connection.execute(
         f"""
-        SELECT rowid, run_id, repo, ticket_id, head, runner, arm, state, comment_id FROM qa_runs WHERE {where}
-        ORDER BY state IN ('queued', 'running') DESC, rowid DESC LIMIT 1
+        SELECT qa_runs.rowid, run_id, repo, ticket_id, head, runner, arm, qa_runs.state, comment_id,
+               (SELECT handoff_comment_id FROM jobs WHERE jobs.id = qa_runs.job_id) AS handoff
+        FROM qa_runs WHERE {where}
+        ORDER BY qa_runs.state IN ('queued', 'running') DESC, qa_runs.rowid DESC
         """,
         args,
-    ).fetchone()
+    ).fetchall()
+    if run_id is None and "attempt" in fields and len(rows) > 1:
+        return next((row for row in rows if row["handoff"] == comment_id), None)
+    return rows[0] if rows else None
 
 
 def _report_outcome(
