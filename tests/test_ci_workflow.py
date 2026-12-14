@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -102,8 +103,32 @@ def test_main_workflow_fetches_main_ref_only_off_main() -> None:
     )
     pytest_step = next(i for i, step in enumerate(steps) if "pytest -n 4" in step.get("run", ""))
     assert checkout < fetch < pytest_step
-    assert steps[fetch]["if"] == "github.ref != 'refs/heads/main'"
+    assert steps[fetch]["if"] == "github.event_name == 'workflow_dispatch'"
     assert "fetch-depth" not in steps[checkout].get("with", {})
+
+
+@pytest.mark.parametrize(
+    ("ref", "fetches"),
+    [
+        ("refs/heads/main", False),
+        ("refs/heads/MAIN", True),
+        ("refs/heads/Main", True),
+        ("refs/heads/factory/issue-5195", True),
+        ("refs/tags/v1", True),
+    ],
+)
+def test_main_workflow_fetch_guard_compares_ref_case_sensitively(tmp_path: Path, ref: str, fetches: bool) -> None:
+    steps = _workflow("main.yml")["jobs"]["test"]["steps"]
+    script = next(step["run"] for step in steps if "refs/heads/main:refs/remotes/origin/main" in step.get("run", ""))
+    log = tmp_path / "git.log"
+    stub = tmp_path / "bin" / "git"
+    stub.parent.mkdir()
+    stub.write_text(f'#!/bin/sh\necho "$*" >> {log}\n', encoding="utf-8")
+    stub.chmod(0o755)
+    env = {"PATH": f"{stub.parent}:/usr/bin:/bin", "GITHUB_REF": ref}
+    subprocess.run(["bash", "-e", "-c", script], env=env, check=True)
+    calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    assert calls == (["fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main"] if fetches else [])
 
 
 def test_browser_workflow_is_path_gated_and_lists_every_chrome_test_file() -> None:
