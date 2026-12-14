@@ -83,20 +83,30 @@ REVIEW_MODES: dict[str, ReviewMode] = {
     ),
 }
 _QA_GATE_COVERAGE = {
-    False: ("Live QA scenarios", "has no live QA scenario in the plan", " and the scenario it lacks"),
-    True: ("QA coverage", "is not under the brief's `### QA criteria`", ""),
+    False: ("has no live QA scenario in the plan", "Name the criterion and the scenario it lacks."),
+    True: (
+        "is not under the brief's `### QA criteria`",
+        "If the list omits “Save must show a receipt”, cite the id and list for the orchestrator. "
+        "That comparison is the repro. "
+        "Distinguish missing coverage from broken code. Never waive the gate.",
+    ),
 }
 _QA_GATE_OUTCOMES = {
     "block": "a `[blocking]` finding",
     "report": "a note in the verdict, not a `[blocking]` finding",
 }
+_PROOF = (
+    "The verdict names each `ac-<n>` and who can fix each finding. For brief-only errors, cite the text "
+    "and explain why no PR edit can fix it. "
+    "The orchestrator corrects trusted briefs. Never ask the builder to edit one.",
+)
 
 
 def _qa_gate_step(gate: str, has_qa_plan: bool) -> str:
-    lead, lacks, named = _QA_GATE_COVERAGE[has_qa_plan]
+    lacks, instruction = _QA_GATE_COVERAGE[has_qa_plan]
     return (
-        f"{lead} (factory.md `qa.gate: {gate}`). An acceptance criterion a user can observe in the UI that "
-        f"{lacks} is {_QA_GATE_OUTCOMES[gate]}. Name the criterion{named}."
+        f"QA coverage (factory.md `qa.gate: {gate}`). A criterion observable in the UI that {lacks} "
+        f"is {_QA_GATE_OUTCOMES[gate]}. {instruction}"
     )
 
 
@@ -105,8 +115,8 @@ def _qa_owner(qa_criteria: tuple[str, ...] | None) -> str:
         return ""
     ids = ", ".join(f"`{ac}`" for ac in qa_criteria)
     return (
-        f" The brief lists {ids} under `### QA criteria`. Each such criterion is `qa`-tagged and owned by QA: "
-        "tag it `qa` and do not reassign it."
+        f" The brief lists {ids} under `### QA criteria`. Each such criterion is `qa`-tagged and owned by QA. "
+        "Do not reassign it."
     )
 
 
@@ -300,9 +310,10 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
     steps = [
         "Requirements first. Before the diff, tag each `ac-<n>` in the Ticket section below with one "
         "owner, `review` or `qa`, and mark it `met`, "
-        "`unmet`, `unverified` or `unsatisfiable` with evidence (file:line, test or run). `unsatisfiable` means "
-        "no change to this PR can meet it, such as one about other PRs' state, and sets `unsat=<id>` in the "
-        "header. A criterion needing a live provider without credentials here is `unverified`, not "
+        "`unmet`, `unverified` or `unsatisfiable` with evidence (file:line, test or run). Within this mode's scope, "
+        "check `review` criteria independently before reading the builder's proof. "
+        "`unsatisfiable` means no change to this PR can meet it and sets `unsat=<id>` in the header. "
+        "A criterion needing a live provider without credentials here is `unverified`, not "
         "`verdict=BLOCKED`: name what is missing and the builder's live-run evidence or a human check. Never "
         "read, request or look for credentials. Count `unverified` and `unsatisfiable` as unmet for `ac`."
         + _qa_owner(facts["qa_criteria"]),
@@ -342,12 +353,13 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
                 *([_rebased_step(facts["rebase"], base, head)] if facts["rebased"] else []),
             ]
         ),
-        "Mark a finding `[blocking]` only when you have run it and seen it fail, and give the repro.",
+        "Mark a finding `[blocking]` only when you have run it and seen it fail, and give the repro. "
+        "If `test_save` loses rows only on this head, flag it `[blocking]` for the builder. "
+        "If you prefer `store` to `save`, omit it or use `[minor]`.",
         *([_break_glass_audit(filing)] if break_glass else []),
         *([_bar_step(variant)] if user_impact and not break_glass else []),
-        "Give each finding an id `f-<n>` and name the rule it breaks. Reuse an earlier round's id for the same "
-        "finding and number new ones after the highest earlier id. The same problem means the same broken rule, "
-        "not the same line."
+        "Give each finding an id `f-<n>` and name the rule it breaks. Reuse ids by broken rule across rounds. "
+        "Number new findings above the highest prior id."
         + (
             (
                 " When a blocker breaks the same rule as an earlier round's blocker, set `repeat=<id>` in the "
@@ -371,8 +383,8 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
             else []
         ),
         *([_size_flag_step(facts)] if facts["size_flag"] else []),
-        "Pick `ac` and the verdict by the definitions in the Review rules below. Leave `repeat=` and `unsat=` "
-        "out of the header when they do not apply. Post the verdict handoff below on the head you reviewed. "
+        "Pick `ac` and the verdict by the definitions in the Review rules below. Omit inapplicable `repeat=` "
+        "and `unsat=`. Post on the reviewed head. "
         "Do not push to the PR.",
     ]
     return Lead(
@@ -387,7 +399,7 @@ def lead(facts: dict, detail: dict[str, object] | None = None) -> Lead:
             *(f"{number}. {step}" for number, step in enumerate(steps, 1)),
             *(review_resume_lines(detail, facts) if detail is not None else ()),
         ),
-        ("The verdict names each `ac-<n>` with an owner, a state and evidence, and each finding in the Handoff form.",),
+        _PROOF,
     )
 
 
@@ -411,7 +423,8 @@ def _evidence_check_lead(
             f"QA report `{report['report_id']}` reported `{report['result']}` at {report['report_url']}. "
             f"{evidence} Read both. Mark each `qa` criterion `met` when the evidence shows the behavior and "
             "`unmet` when it shows a failure. Mark it `unverified`, with the reason, when the evidence does not "
-            "show it or a link does not open."
+            "show it or a link does not open. For example, if the clip ends at Save before the required receipt "
+            "appears, mark it `unverified` (`ac=unmet`, `REVISE`). QA must show the receipt."
         )
     steps = [
         "Tag each `ac-<n>` in the Ticket section below with one owner, `review` or `qa`."
@@ -431,7 +444,7 @@ def _evidence_check_lead(
             *(f"{number}. {step}" for number, step in enumerate(steps, 1)),
             *(review_resume_lines(detail, facts) if detail is not None else ()),
         ),
-        ("The verdict names each `ac-<n>` with an owner, a state and evidence, and each finding in the Handoff form.",),
+        _PROOF,
     )
 
 
@@ -554,15 +567,13 @@ def handoff(bot: str, facts: dict) -> tuple[str, str]:
     )
     example = (
         "**Review round N of CAP: VERDICT**, then each criterion by `ac-<n>` with its state, owner and evidence "
-        "in this form: `- ac-<n>: <state>. Owner: <review|qa>. <evidence>.`, "
-        "then the findings as a numbered list, one item each, in exactly this form: "
+        "in the form `- ac-<n>: <state>. Owner: <review|qa>. <evidence>.` Then number findings exactly as "
         f"`1. [blocking] f-<n>. Rule: <the rule it breaks>. <file:line>. <repro>.` The tag is one of {tags} "
-        "and comes first, before the id. The dispatcher reads the tag, the id and the `Rule:` sentence from "
-        f"that form to carry the finding into later rounds.{closed}"
+        f"and precedes the id and `Rule:` sentence.{closed}"
     )
     if not facts.get("qa_evidence_check"):
         example += (
-            " End with one line in exactly this form: "
+            " End with one line matching "
             "`Could delete: <code this PR could have deleted or left out, or nothing>. "
             "Size: <lines changed> vs the plan's estimate of <estimate>.` Leave out ` vs the plan's estimate of "
             "<estimate>` when the plan gives no estimate. This line never blocks."

@@ -3,23 +3,38 @@
 from __future__ import annotations
 
 from lib.brief.build import builder_notes, proof_lines
-from lib.brief.common import NO_CI_WAIT, TEST_SCOPE, Lead, code_span, detail_of, pr_ref
+from lib.brief.common import GH, NO_CI_WAIT, TEST_SCOPE, Lead, code_span, detail_of, pr_ref
 from lib.queue import Job
 
 
 def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     base = facts["base"] or "<base branch>"
     head = facts["head"] or "the PR head"
+    approved = job.request.action == "update-from-main"
+    if approved:
+        check_out = (
+            f"1. Check out the PR branch at {head}, run `git fetch origin {base}`, and confirm "
+            f"`{GH} pr view {facts['pr']} --json headRefOid --jq .headRefOid` prints exactly {head}."
+        )
+        push = (
+            "5. Push, then confirm the PR head is now your merge commit and its first parent is "
+            f"{head}. If both hold, post the ready handoff below with that head and finish the job. "
+            "If either does not or the check does not settle, push nothing more, post nothing and "
+            "finish the job as failed (Finish the job)."
+        )
+    else:
+        check_out = f"1. Check out the PR branch at {head} and run `git fetch origin {base}`."
+        push = "5. Push, post the ready handoff below with the head you pushed, and finish the job."
     return Lead(
         f"Bring `origin/{base}` into {pr_ref(facts)} by a merge commit, nothing else.",
         (
-            f"1. Check out the PR branch at {head} and run `git fetch origin {base}`.",
+            check_out,
             f"2. `git merge origin/{base}`: a merge commit only, no rebase, no force-push.",
             "3. Resolve any conflict without changing behavior. Change nothing besides the merge resolution.",
             "4. Run only the tests for the files you touched while resolving the merge, plus a short "
             f"smoke set, {TEST_SCOPE} With no conflicts to resolve, the smoke set is enough.",
-            "5. Push, post the ready handoff below with the head you pushed, and finish the job.",
-            *_approved_note(job, facts),
+            push,
+            *(_approved_notes(head, facts) if approved else ()),
             *builder_notes(job, facts, show_decided=False),
             NO_CI_WAIT,
         ),
@@ -45,13 +60,16 @@ def _shared_paths_note(shared: tuple[str, ...] | None) -> str:
     )
 
 
-def _approved_note(job: Job, facts: dict) -> list[str]:
-    if job.request.action != "update-from-main":
-        return []
+def _approved_notes(head: str, facts: dict) -> list[str]:
     return [
+        f"The approval covers {head} only. Before you push, if the PR head is not exactly that, "
+        "`git merge` reports `Already up to date`, or a check in steps 1-4 does not settle, push "
+        "nothing, post nothing and finish the job as failed (Finish the job): the poller re-checks "
+        "the approval itself.",
+        "Implement nothing, ask no one for a new approval or review, and wait for nothing.",
         "The PR is approved. Resolve each conflict hunk by taking exactly one side when you "
         "can, and change nothing else: the poller then carries the approval to your merge "
         "commit. "
         + _shared_paths_note(facts["shared_paths"])
-        + "Any other edit sends the PR back to review."
+        + "Any other edit sends the PR back to review.",
     ]

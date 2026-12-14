@@ -24,6 +24,7 @@ from lib.dispatcher import (
     _comment_order,
 )
 from lib.dispatch.types import BaseCheck, CheckRow, CIChange, PoolRunner, PullReview, RunJob, ci_fresh
+from lib.feeder.template import IntakeIssue, _start_commit_message
 from lib.followups import ISSUE_BODY_LIMIT
 from lib.github_actions import (
     GH,
@@ -41,6 +42,7 @@ from lib import main_fix
 from lib.hook_t7 import T7Hook
 from lib.hook_t8 import T8Hook
 from lib.queue import Job, SQLiteJobQueue
+from tests.github_skip_rules import default_squash, skips_workflows
 from tests.test_hooks import (
     TRUSTED_LOGINS,
     FakeBot,
@@ -753,6 +755,158 @@ def test_squash_merge_message_never_skips_the_push_workflow_on_main() -> None:
         message,
         re.IGNORECASE,
     ) is None
+
+
+_START_MATRIX_ISSUE = IntakeIssue(
+    repo="owner/repo",
+    tracker="github",
+    key="42",
+    title="Preview copy changes",
+    body="",
+    labels=(),
+    created_at=0.0,
+    applied_by="maxharris1",
+)
+_IMPL_COMMIT_MESSAGE = (
+    "#42: fix(copy): reword the preview banner\n\n"
+    "Preserve the existing copy warning.\n\n"
+    "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+)
+_LEGACY_START_MESSAGE = "Start #42: Preview copy changes\n\n[skip ci]"
+
+
+def _factory_squash_message(messages: Sequence[str]) -> str:
+    commits_payload = json.dumps(
+        [
+            {"sha": f"{index:040x}", "commit": {"message": message}}
+            for index, message in enumerate(messages, start=1)
+        ]
+    )
+    sent_calls: list[list[str]] = []
+
+    def run_gh(argv: Sequence[str], timeout: float) -> GhResult:
+        assert timeout > 0
+        call = list(argv)
+        sent_calls.append(call)
+        key = _key(call)
+        if key == PULL:
+            return served("pull-42-open.json")
+        if key == PR_COMMITS:
+            return GhResult(0, commits_payload, "")
+        if key[:3] == ("-X", "PUT", f"{REPO}/pulls/42/merge"):
+            return served("merge-squash-200.json")
+        raise AssertionError(f"unexpected gh call {key}")
+
+    GitHubReviewActions(run_gh).merge(pr("merge"), squash=True, match_head_commit=HEAD)
+    put_call = sent_calls[-1]
+    arg = next(item for item in put_call if item.startswith("commit_message="))
+    return arg.removeprefix("commit_message=")
+
+
+@pytest.mark.parametrize(
+    ("event", "route", "expected_skipped", "preserved"),
+    [
+        pytest.param(
+            "pull_request",
+            "pr-start",
+            True,
+            ("Start #42: Preview copy changes",),
+            id="pr-start-only | pull_request | start-commit-head -> skipped",
+        ),
+        pytest.param(
+            "pull_request",
+            "pr-impl",
+            False,
+            (
+                "#42: fix(copy): reword the preview banner",
+                "Preserve the existing copy warning.",
+                "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
+            ),
+            id="pr-implementation | pull_request | impl-commit-head -> runs",
+        ),
+        pytest.param(
+            "push:main",
+            "default-squash-start-only",
+            True,
+            ("Start #42: Preview copy changes",),
+            id="main-default-squash-start-only | push-main | default-squash([start]) -> skipped",
+        ),
+        pytest.param(
+            "push:main",
+            "default-squash-start+impl",
+            False,
+            (
+                "Start #42: Preview copy changes",
+                "#42: fix(copy): reword the preview banner",
+                "Preserve the existing copy warning.",
+                "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
+            ),
+            id="main-default-squash-start+impl | push-main | default-squash([start,impl]) -> runs",
+        ),
+        pytest.param(
+            "push:main",
+            "factory-squash-start+impl",
+            False,
+            (
+                "Start #42: Preview copy changes",
+                "#42: fix(copy): reword the preview banner",
+                "Preserve the existing copy warning.",
+                "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
+            ),
+            id="main-factory-squash-start+impl | push-main | factory-squash([start,impl]) -> runs",
+        ),
+        pytest.param(
+            "push:main",
+            "default-squash-legacy-start+impl",
+            True,
+            ("Start #42: Preview copy changes",),
+            id="main-default-squash-legacy-start+impl | push-main | default-squash([legacy-skip-ci,impl]) -> skipped",
+        ),
+    ],
+)
+def test_start_commit_ci_event_matrix(
+    event: str,
+    route: str,
+    expected_skipped: bool,
+    preserved: tuple[str, ...],
+) -> None:
+    start = _start_commit_message(_START_MATRIX_ISSUE)
+    if route == "pr-start":
+        evaluated = start
+    elif route == "pr-impl":
+        evaluated = _IMPL_COMMIT_MESSAGE
+    elif route == "default-squash-start-only":
+        evaluated = default_squash([start])
+    elif route == "default-squash-start+impl":
+        evaluated = default_squash([start, _IMPL_COMMIT_MESSAGE])
+    elif route == "factory-squash-start+impl":
+        evaluated = _factory_squash_message([start, _IMPL_COMMIT_MESSAGE])
+    elif route == "default-squash-legacy-start+impl":
+        evaluated = default_squash([_LEGACY_START_MESSAGE, _IMPL_COMMIT_MESSAGE])
+    else:
+        raise AssertionError(f"unknown route {route}")
+
+    assert skips_workflows(evaluated) is expected_skipped, (
+        f"{event} ({route}) evaluated:\n{evaluated}"
+    )
+    for fragment in preserved:
+        assert fragment in evaluated
+    if route == "factory-squash-start+impl":
+        assert "skip-checks:" not in evaluated.lower()
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Start #42: title\n\n\nskip-checks: true", True),
+        ("Start #42: title\n\n\nskip-checks:true\n", True),
+        ("Start #42: title\n\nskip-checks: true", False),
+        ("Start #42: title\n\n\nskip-checks: true\n\n* impl", False),
+        ("Start #42: title\n\n[SKIP CI]\n\n* impl", True),
+    ],
+)
+def test_skips_workflows_rule_boundaries(message: str, expected: bool) -> None:
+    assert skips_workflows(message) is expected
 
 
 def test_squash_merge_raises_when_the_head_does_not_match() -> None:

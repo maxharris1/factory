@@ -14,7 +14,7 @@ from lib.cli import _retry_refusal
 from lib.device_pool import DevicePool
 from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.retry import _stopped_harness_job
-from lib.dispatch.types import CIResult
+from lib.dispatch.types import CIResult, Comment
 from lib.dispatcher import ShipError
 from lib.factory_md import QaLane, parse_factory_context
 from lib.handoff import parse_comment
@@ -107,12 +107,13 @@ def _approved_report_run(
     *,
     qa=None,
     ship: str = "handoff",
+    approved: str = HEAD_A,
 ) -> Harness:
     run = Harness(tmp_path, qa_config(gate="report") if qa is None else qa, ship=ship)
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
     run.finish("codex", "v1")
-    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.post("v1", verdict(approved, "APPROVE"))
     run.poll()
     return run
 
@@ -124,6 +125,20 @@ def _pass_and_queue_check(run: Harness, report_id: str = "q1") -> None:
     )
     run.finish("qa", report_id)
     run.poll(12)
+
+
+def _queue_report_check(run: Harness, approve: Comment, report_id: str = "q1") -> None:
+    run.post(
+        report_id,
+        qa_report(HEAD_A, "PASS", body=f"Evidence: https://evidence.example/run/{report_id}\n"),
+    )
+    run.finish("qa", report_id)
+    run.poll(3)
+    assert _evidence_check_jobs(run) == []
+    queued, _answered = run.dispatcher._queue_evidence_check(
+        run.thread.snapshot(), approve, head=HEAD_A, review_round=1, report_id=report_id
+    )
+    assert queued
 
 
 class TestAc1:
@@ -145,6 +160,85 @@ class TestAc1:
 
         assert len(_evidence_check_jobs(run)) == 1
 
+    @pytest.mark.parametrize("approved", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+    def test_short_and_full_approve_each_queue_one_check(
+        self, tmp_path: Path, approved: str
+    ) -> None:
+        run = _approved_report_run(tmp_path, approved=approved)
+        assert _outcome(run, "v1") == "handed-off"
+        assert run.actions.handoffs == [HEAD_A]
+
+        _pass_and_queue_check(run, "q1")
+        _slow_poll(run)
+
+        [(job_id, state, data)] = _evidence_check_jobs(run)
+        assert state == "queued"
+        assert data["evidence"]["qa"]["report_id"] == "q1"
+        assert run.rows("SELECT head, source_comment_id FROM jobs WHERE id = ?", job_id) == [
+            (HEAD_A, "v1")
+        ]
+        assert run.actions.handoffs == [HEAD_A]
+
+    @pytest.mark.parametrize("case", ["restored-head", "late-approve", "carried-late"])
+    def test_round_change_does_not_requeue_approved_report_check(
+        self, tmp_path: Path, case: str
+    ) -> None:
+        run = _approved_report_run(tmp_path / case)
+        if case == "carried-late":
+            with run.queue.connect() as connection:
+                [(job_id, detail)] = connection.execute(
+                    "SELECT id, detail FROM jobs WHERE action = 'review' AND handoff_comment_id = 'v1'"
+                ).fetchall()
+                data = json.loads(job_detail.load_row(connection, job_id, detail) or "{}")
+                data["evidence"]["qa"] = {
+                    "report_id": "q1",
+                    "result": "PASS",
+                    "report_url": None,
+                    "evidence_url": None,
+                }
+                slim, spill = job_detail.split(json.dumps(data))
+                if spill is not None:
+                    job_detail.write(job_detail.root(connection), job_id, spill)
+                connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (slim, job_id))
+                connection.commit()
+            _pass_and_queue_check(run, "q1")
+            assert _evidence_check_jobs(run) == []
+            run.post("v2", verdict(HEAD_A, "APPROVE", round_="2/3"))
+            run.poll(12)
+            assert _outcome(run, "v2") == "after-handoff"
+            assert run.queue.claim("codex") is None
+            assert _evidence_check_jobs(run) == []
+            return
+
+        _pass_and_queue_check(run, "q1")
+        approve_evidence_check(run, "e1")
+        run.poll(12)
+        assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["done"]
+
+        if case == "restored-head":
+            run.thread.ci[HEAD_B] = CIResult("success")
+            run.post("r2", ready(HEAD_B, round_="2/3", body=scenarios("qa-1")), head=HEAD_B)
+            _slow_poll(run, 1)
+            run.finish("codex", "v2")
+            run.post(
+                "v2",
+                verdict(HEAD_B, "REVISE", round_="2/3") + "- [blocking] f-1 revert change\n",
+            )
+            run.poll(3)
+            run.finish("claude", "r3")
+            run.post("r3", ready(HEAD_A, round_="3/3", body=scenarios("qa-1")), head=HEAD_A)
+            run.poll()
+            run.finish("codex", "v3")
+            run.post("v3", verdict(HEAD_A, "APPROVE", round_="3/3"))
+            run.poll(12)
+        else:
+            run.post("v2", verdict(HEAD_A, "APPROVE", round_="2/3"))
+            run.poll(12)
+            assert _outcome(run, "v2") == "after-handoff"
+
+        assert run.queue.claim("codex") is None
+        assert len(_evidence_check_jobs(run)) == 1
+
     @pytest.mark.parametrize("ship", ["handoff", "merge"])
     @pytest.mark.parametrize("check_verdict", ["queued", "REVISE", "BLOCKED"])
     def test_report_check_never_holds_ship(
@@ -164,9 +258,7 @@ class TestAc1:
                 run.dispatcher.qa.enqueue(
                     run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
                 )
-                run.post("q1", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/q1\n"))
-                run.finish("qa", "q1")
-                run.poll()
+                _queue_report_check(run, approve)
                 checks = _evidence_check_jobs(run)
                 assert len(checks) == 1 and checks[0][1] == "queued"
                 assert run.actions.handoffs == [] and run.actions.merges == []
@@ -286,7 +378,7 @@ class TestAc1:
         q_run.dispatcher.qa.enqueue(
             q_run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
         )
-        _pass_and_queue_check(q_run, "q1")
+        _queue_report_check(q_run, approve)
         check = q_run.queue.claim("codex")
         assert check is not None
         q_run.post("eq1", question_body)
@@ -309,7 +401,7 @@ class TestAc1:
         fail_run.dispatcher.qa.enqueue(
             fail_run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
         )
-        _pass_and_queue_check(fail_run, "q1")
+        _queue_report_check(fail_run, approve)
         for _ in range(2):
             fail_run.finish("codex", None)
             fail_run.poll(3)
@@ -413,9 +505,8 @@ class TestAc1:
         )
         approve_held(run, scenarios("qa-1"))
         run.poll()
-        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
-        run.finish("qa", "q1")
-        run.poll(3)
+        approve = next(comment for comment in run.thread.comments if comment.id == "v1")
+        _queue_report_check(run, approve)
         assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["queued"]
         assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
         if check_state in ("running", "cancelled-slot"):
@@ -496,7 +587,7 @@ class TestAc1:
         run.dispatcher.qa.enqueue(
             run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
         )
-        _pass_and_queue_check(run, "q1")
+        _queue_report_check(run, approve)
         later_ready = run.post("r2", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
         check = run.queue.claim("codex")
         assert check is not None
@@ -793,9 +884,7 @@ class TestAc1:
         run.poll(2)
         assert _outcome(run, "rebase-1") == "queued-rebase"
 
-        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
-        run.finish("qa", "q1")
-        run.poll(3)
+        _queue_report_check(run, approve)
         assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["queued"]
 
         fix = run.queue.claim("claude")

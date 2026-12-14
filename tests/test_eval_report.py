@@ -1107,6 +1107,56 @@ def test_weekly_digest_ignores_builder_answers_when_counting_stops(tmp_path: Pat
     assert digest["overruled_reasons"] == []
 
 
+def test_weekly_digest_counts_a_lone_partial_run(tmp_path: Path) -> None:
+    from tests.test_eval_qa import SINCE, UNTIL, _db, _run
+
+    path = _db(tmp_path)
+    with sqlite3.connect(path) as db:
+        _run(db, "partial", result="PARTIAL")
+
+    metrics = build_metrics(path, since=SINCE, until=UNTIL)
+    assert json.loads(render_metrics_json(metrics))["weekly_digest"]["qa_by_runner"] == [
+        dict(runner="codex", passed=0, failed=0, blocked=0, cancelled=0, partial=1,
+             lanes=0, lane_hours=0.0, queue_wait_hours=0.0),
+    ]
+
+
+def test_weekly_digest_reconciles_every_outcome_by_runner(tmp_path: Path) -> None:
+    from tests.test_eval_qa import _db, _run
+
+    path = _db(tmp_path)
+    with sqlite3.connect(path) as db:
+        for n, (runner, state, result, scope, at) in enumerate((
+            ("a", "reported", "PASS", "smoke", 100),
+            ("a", "reported", "PARTIAL", "targeted", 120),
+            ("a", "reported", "PARTIAL", "full", 200),
+            ("a", "reported", "BLOCKED", "full", 130),
+            ("b", "reported", "FAIL", "full", 110),
+            ("b", "reported", "BLOCKED", "smoke", 150),
+            ("b", "cancelled", None, "full", 160),
+            ("a", "running", None, "full", 170),
+            ("a", "reported", "PARTIAL", "none", 130),
+            ("", "reported", "PARTIAL", "full", 140),
+            ("b", "reported", "PARTIAL", "full", 99),
+            ("b", "reported", "PARTIAL", "full", 201),
+        )):
+            _run(db, str(n), ticket=str(n), runner=runner, state=state, result=result, scope=scope, started_at=at)
+        db.execute("UPDATE qa_runs SET result='PARTIAL' WHERE state IN ('cancelled', 'running')")
+        eligible = dict(db.execute(
+            "SELECT runner, count(*) FROM qa_runs WHERE started_at BETWEEN 100 AND 200 "
+            "AND scope != 'none' AND runner != '' AND state IN ('reported', 'cancelled') GROUP BY runner"
+        ))
+
+    metrics = build_metrics(path, since="1970-01-01T00:01:40Z", until="1970-01-01T00:03:20Z")
+    rows = json.loads(render_metrics_json(metrics))["weekly_digest"]["qa_by_runner"]
+    outcomes = ("passed", "failed", "blocked", "partial", "cancelled")
+    assert [{key: row[key] for key in ("runner", *outcomes)} for row in rows] == [
+        dict(runner="a", passed=1, failed=0, blocked=1, partial=2, cancelled=0),
+        dict(runner="b", passed=0, failed=1, blocked=1, partial=0, cancelled=1),
+    ]
+    assert {row["runner"]: sum(row[key] for key in outcomes) for row in rows} == eligible
+
+
 def test_weekly_digest_groups_windowed_factory_records(tmp_path: Path) -> None:
     from lib import telemetry
     from tests.test_dispatcher import setup
@@ -1181,8 +1231,10 @@ def test_weekly_digest_groups_windowed_factory_records(tmp_path: Path) -> None:
         "overruled_reasons": [{"cause": "stale head: retry later", "count": 2}, {"cause": "missing fixture", "count": 1}],
         "decisions": {"another_round": 1, "overrule": 3, "split": 1},
         "qa_by_runner": [
-            dict(runner="a", passed=1, failed=0, blocked=1, cancelled=1, lanes=0, lane_hours=0.0, queue_wait_hours=0.0),
-            dict(runner="b", passed=0, failed=1, blocked=0, cancelled=0, lanes=0, lane_hours=0.0, queue_wait_hours=0.0),
+            dict(runner="a", passed=1, failed=0, blocked=1, cancelled=1, partial=0,
+                 lanes=0, lane_hours=0.0, queue_wait_hours=0.0),
+            dict(runner="b", passed=0, failed=1, blocked=0, cancelled=0, partial=0,
+                 lanes=0, lane_hours=0.0, queue_wait_hours=0.0),
         ],
         "account_totals": [
             dict(account="current", jobs=1, tokens_in=0, tokens_cached=1_000_000, tokens_out=0, shadow_usd=0.3),
@@ -1336,8 +1388,8 @@ def test_weekly_digest_separates_lane_hours_from_queue_wait(tmp_path: Path) -> N
         metrics = build_metrics(queue.path, since=SINCE, until=UNTIL)
         return json.loads(render_metrics_json(metrics))["weekly_digest"]["qa_by_runner"]
 
-    counts = dict(passed=1, failed=0, blocked=0, cancelled=0)
-    none = dict(passed=0, failed=0, blocked=0, cancelled=0)
+    counts = dict(passed=1, failed=0, blocked=0, cancelled=0, partial=0)
+    none = dict(passed=0, failed=0, blocked=0, cancelled=0, partial=0)
     assert runners() == [
         dict(runner="a", **counts, lanes=2, lane_hours=2.0, queue_wait_hours=1.0),
         dict(runner="b", **none, lanes=1, lane_hours=1.5, queue_wait_hours=0.0),

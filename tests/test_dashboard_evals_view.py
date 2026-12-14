@@ -239,6 +239,22 @@ def test_only_the_newest_readable_reports_rollups_are_published(tmp_path: Path) 
     assert written == {**bundle, "generated_at_epoch": snapshot["generated_at_epoch"]}
 
 
+def test_weekly_snapshot_keeps_a_lone_partial_run(tmp_path: Path) -> None:
+    runner = dict(runner="codex", passed=0, failed=0, blocked=0, cancelled=0, partial=1,
+                  lanes=0, lane_hours=0.0, queue_wait_hours=0.0)
+    write_week(tmp_path, GOOD, dict(report(), weekly_digest=dict(DIGEST, qa_by_runner=[runner])))
+    assert collect_weekly(tmp_path)["weekly_digest"]["qa_by_runner"] == [runner]
+
+
+@pytest.mark.parametrize("partial", [-1, 1.5, None, "1", True, 2**53])
+def test_weekly_snapshot_rejects_invalid_partial_counts(tmp_path: Path, partial: object) -> None:
+    digest = dict(DIGEST, qa_by_runner=[dict(LANE_RUNNER, partial=partial)])
+    write_week(tmp_path, GOOD, dict(report(), weekly_digest=digest, model_scorecard=[]))
+    bundle = collect_weekly(tmp_path)
+    assert "weekly_digest" not in bundle
+    assert bundle["model_scorecard"] == []
+
+
 @pytest.mark.parametrize("sections,expected", [
     ({}, {}),
     ({"model_scorecard": []}, {"model_scorecard": []}),
