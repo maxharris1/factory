@@ -89,7 +89,10 @@ def movement(rows: dict[int, Row], runs: list[Row], tip: str, cutoff: datetime) 
     start = cutoff - WINDOW
     cohort, _ = members(rows)
     linked = _sources(rows)
-    in_window = lambda stamp: stamp is not None and start <= stamp < cutoff  # noqa: E731
+
+    def in_window(stamp: datetime | None) -> bool:
+        return stamp is not None and start <= stamp < cutoff
+
     v2 = sorted(pr for pr, source in linked.items() if source in cohort)
     starts = [pr for pr in v2 if in_window(_time(rows[pr]["created_at"]))]
     v2_merges = [pr for pr in v2 if in_window(_merged_at(rows[pr]))]

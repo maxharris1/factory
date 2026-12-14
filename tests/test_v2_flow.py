@@ -75,7 +75,6 @@ def test_reopened_issue_is_not_delivered_and_its_old_merge_is_outside_the_window
 
 
 def routing_fixture() -> dict:
-    """5153, 5318-5320 merged (5318 through two split parts); 5321-5324 active; 5325-5326 wait on 5321."""
     rows = {n: issue("factory:v2", "priority:p1") for n in ROUTING}
     for n in (5153, 5318, 5319, 5320):
         rows[n]["state"] = "closed"
