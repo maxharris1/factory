@@ -273,31 +273,95 @@ _UI_DISPLAY_VERB = re.compile(
     r"wraps?|truncat(?:es?|ed)|clips?|clipped|overlaps?|overflows?|center(?:s|ed)?|pins?|pinned|unchanged)\b",
     re.IGNORECASE,
 )
+_UI_LABEL_NOUN = (
+    r"(?:error\s+(?:messages?|texts?|copy|notices?|alerts?|banners?|toasts?|cards?|summaries?|labels?|badges?|dialogs?|modals?|states?)|"
+    r"messages?|warnings?|notices?|alerts?|texts?|labels?|badges?|cards?|forms?|"
+    r"previews?|panels?|views?|viewers?|panes?|pages?|banners?|toasts?|modals?|dialogs?|"
+    r"drawers?|tooltips?|buttons?|links?|icons?|tabs?|summaries?)"
+)
+_UI_LAYOUT_WITH_METRIC = re.compile(
+    r"\b(?:fits?\s+(?:on\s+(?:one|a\s+single|\d+)\s+lines?|in(?:to)?\s+(?:one|two|three|\d+)\s+columns?|"
+    r"within\s+(?:the\s+)?\d+(?:\.\d+)?\s*(?:css\s+)?px)|"
+    r"(?:stays?|remains?)\s+(?:aligned|centered|pinned|on\s+(?:one|a\s+single)\s+line)|"
+    r"(?:wraps?|truncat(?:es?|ed)|clips?|clipped|overlaps?|stacks?|collaps(?:es?|ed)|align(?:s|ed)?|center(?:s|ed)?)"
+    r"(?:\s+(?:cleanly|properly|correctly|without\s+\w+))?\s+at\s+(?:a\s+)?(?:\d+(?:\.\d+)?\s*(?:css\s+)?px|\d{3,4}\s*(?:x|×|by)\s*\d{3,4}))\b",
+    re.IGNORECASE,
+)
 _BACKEND_ASSERTION = re.compile(
     r"\b(?:rendered\s+html\s+contains|html\s+string|"
-    r"return(?:s|ing)?\s+(?:http\b|(?:status(?:\s+code)?\s+)?[1-5]\d{2}\b)|"
-    r"(?:http|status(?:\s+code)?)\s+[1-5]\d{2}\b|"
-    r"(?:api|endpoint|backend|server|worker)\s+(?:returns?|returning|rejects?|accepts?|responds?)\b|"
-    r"json\s+(?:response|payload|output|object|array|field)|return(?:s|ing)?\s+json\b|"
-    r"exit\s+code|stdout|stderr|sqlite|database|parse_intake|split_issue|"
-    r"cli\s+invocation|raises?\s+\w*error)\b",
+    r"(?:return(?:s|ing)?|respond(?:s|ing)?\s+with)\s+(?:(?:an?|the)\s+)?(?:http\b|(?:status(?:\s+code)?\s+)?[1-5]\d{2}\b)|"
+    rf"(?:http|status(?:\s+code)?)\s+[1-5]\d{{2}}\b(?!\s+{_UI_LABEL_NOUN}\b)|"
+    r"(?:(?:api|endpoint|backend|server|worker)\s+(?:returns|returning|rejects|rejecting|accepts|accepting|responds|responding)"
+    r"|(?:apis|endpoints|backends|servers|workers)\s+(?:return|returning|reject|rejecting|accept|accepting|respond|responding)"
+    r"|(?:api|endpoint|backend|server|worker)s?\s+(?:must|should|will|can|may|cannot|does\s+not|do\s+not)\s+(?:return|reject|accept|respond))\b|"
+    rf"json\s+(?:response|payload|output|object|array|field)\b(?!\s+{_UI_LABEL_NOUN}\b)|"
+    r"return(?:s|ing)?\s+json\b|"
+    rf"(?:exit\s+code|stdout|stderr|sqlite|database)\b(?!\s+{_UI_LABEL_NOUN}\b)|"
+    r"parse_intake|split_issue|cli\s+invocation|raises?\s+\w*error)\b",
     re.IGNORECASE,
 )
 _CLAUSE_SPLIT = re.compile(
-    r"(?:\.(?=\s|$)|[!?;]+|,(?!\d)|\b(?:and|but|then|while|whereas|after|before|when|once|if)\b)",
+    r"(\.(?=\s|$)|[!?;]+|,(?!\d)|\b(?:and|but|then|while|whereas|after|before|when|once|if)\b)",
     re.IGNORECASE,
 )
+_MEDIA_UI_SUFFIX_GUARD = (
+    r"(?![\s-]+(?:previews?|cards?|thumbnails?|frames?|boxes?|containers?|tiles?|views?|modals?|dialogs?)\b)"
+)
+_METRIC_NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_METRIC_PX_OR_DIMS = (
+    rf"(?:{_METRIC_NUMBER}\s*(?:css\s+)?px"
+    r"|\d{3,4}\s*(?:x|×|by)\s*\d{3,4}(?:\s*(?:css\s+)?px)?)"
+)
 _BACKEND_METRIC_CLAUSE = re.compile(
-    r"(?:\b(?:backend|server|worker|api|endpoint|parser|validator|processor|encoder|decoder|resizer|"
-    r"pars(?:es?|ing)|validat(?:es?|ing)|decod(?:es?|ing)|encod(?:es?|ing)|resiz(?:es?|ing))\b"
+    r"(?:\b(?:(?:backend|server|worker|api|endpoint|parser|validator|processor|encoder|decoder|resizer)\s+"
+    r"(?:returns|returning|responds|responding|rejects|rejecting|accepts|accepting|"
+    r"parses|parsing|validates|validating|decodes|decoding|encodes|encoding|resizes|resizing|"
+    r"crops|cropping|scales|scaling|limits|limiting|caps|capping|enforces|enforcing|"
+    r"checks|checking|allows|allowing|denies|denying|strips|stripping|converts|converting|writes|writing)"
+    r"|(?:backends|servers|workers|apis|endpoints|parsers|validators|processors|encoders|decoders|resizers)\s+"
+    r"(?:return|returning|respond|responding|reject|rejecting|accept|accepting|"
+    r"parse|parsing|validate|validating|decode|decoding|encode|encoding|resize|resizing|"
+    r"crop|cropping|scale|scaling|limit|limiting|cap|capping|enforce|enforcing|"
+    r"check|checking|allow|allowing|deny|denying|strip|stripping|convert|converting|write|writing)"
+    r"|(?:backend|server|worker|api|endpoint|parser|validator|processor|encoder|decoder|resizer)s?\s+"
+    r"(?:must|should|will|can|may|cannot|does\s+not|do\s+not)\s+"
+    r"(?:return|respond|reject|accept|parse|validate|decode|encode|resize|crop|scale|limit|cap|enforce|check|allow|deny|strip|convert|write)"
+    r"|(?:pars(?:es|ing)|validat(?:es|ing)|decod(?:es|ing)|encod(?:es|ing)|resiz(?:es|ing))\s+"
+    rf"(?:(?:a|an|the|any|uploaded|incoming)\s+)?(?:{_METRIC_PX_OR_DIMS}\s+)?"
+    r"(?:(?:images?|photos?|pictures?|avatars?|uploads?|files?|assets?|media|payloads?|requests?|"
+    rf"pngs?|jpegs?|jpgs?|webps?|gifs?|svgs?|bitmaps?|videos?){_MEDIA_UI_SUFFIX_GUARD}|dimensions?|resolution))\b"
     r"|\b(?:(?:images?|photos?|pictures?|avatars?|uploads?|files?|assets?|media|payloads?|requests?|"
     r"pngs?|jpegs?|jpgs?|webps?|gifs?|svgs?|bitmaps?|videos?)"
     r"\s+(?:(?:is|are)\s+)?(?:wider|taller|larger|bigger|greater|smaller|shorter|narrower|"
     r"exceed(?:s|ing)?|over|above|under|below|up\s+to|max(?:imum)?|dimensions?|resolution)\b"
-    r"|\d{3,4}\s*(?:x|×|by)\s*\d{3,4}\s+(?:png|jpeg|jpg|webp|gif|svg|bitmap|image|photo|avatar|file|video)\b"
+    r"|\d{3,4}\s*(?:x|×|by)\s*\d{3,4}\s+"
+    rf"(?:pngs?|jpegs?|jpgs?|webps?|gifs?|svgs?|bitmaps?|images?|photos?|avatars?|uploads?|files?|videos?)\b{_MEDIA_UI_SUFFIX_GUARD}"
     r"|(?:width|height|size|dimensions?|resolution)\s*(?:(?:is|are)\s+)?"
     r"(?:(?:wider|taller|larger|bigger|greater|smaller|shorter|narrower|"
     r"exceed(?:s|ing)?|over|above|under|below|up\s+to|max(?:imum)?)\b|>=?|<=?)))",
+    re.IGNORECASE,
+)
+_THRESHOLD_COMPARATOR = (
+    r"(?:above|over|beyond|exceed(?:s|ing)?|under|below|up\s+to|"
+    r"at\s+or\s+(?:above|over|below|under)|at\s+(?:least|most)|"
+    r"(?:wider|taller|larger|bigger|greater|more|higher|smaller|narrower|shorter|less)\s+than|"
+    r"(?:at\s+)?(?:>=?|<=?|≥|≤))"
+)
+_TRAILING_DIM = r"(?:\s+(?:wide|tall|high|width|height|square|in\s+(?:width|height|size|either\s+dimension)))?"
+_COMPOUND_THRESHOLD = (
+    r"(?:\s+or\s+(?:above|over|more|greater|wider|taller|larger|higher|below|under|less|smaller|narrower|shorter|"
+    rf"(?:{_THRESHOLD_COMPARATOR}\s*)?{_METRIC_NUMBER}\s*(?:(?:css\s+)?px|kb|mb|gb|bytes?){_TRAILING_DIM}))?"
+)
+_LEADING_THRESHOLD_QUALIFIER = re.compile(
+    rf"^(?:"
+    rf"(?:(?:for|with)\s+)?{_THRESHOLD_COMPARATOR}\s*{_METRIC_PX_OR_DIMS}{_TRAILING_DIM}{_COMPOUND_THRESHOLD}"
+    rf"|(?:at\s+)?{_METRIC_PX_OR_DIMS}{_TRAILING_DIM}\s*(?:\+|or\s+(?:above|over|more|greater|wider|taller|larger|higher|below|under|less|smaller|narrower|shorter))"
+    rf"|(?:for|with|on)\s+(?:(?:a|an|the|any)\s+)?(?:uploaded\s+|incoming\s+)?{_METRIC_PX_OR_DIMS}\s+"
+    r"(?:images?|photos?|pictures?|avatars?|uploads?|files?|assets?|media|payloads?|requests?|"
+    rf"pngs?|jpegs?|jpgs?|webps?|gifs?|svgs?|bitmaps?|videos?){_MEDIA_UI_SUFFIX_GUARD}"
+    rf"|(?:for|with|on)\s+(?:(?:a|an|the|any)\s+)?aspect\s+ratios?\s+"
+    r"(?:above|over|beyond|exceeding|under|below|outside|(?:greater|more|less|wider|taller)\s+than)\s+\S+"
+    r")$",
     re.IGNORECASE,
 )
 
@@ -990,6 +1054,48 @@ def _has_ui_metric(text: str) -> bool:
     )
 
 
+def _split_metric_clauses(text: str) -> list[str]:
+    parts = _CLAUSE_SPLIT.split(text)
+    segments: list[tuple[str, str]] = [
+        (parts[idx], parts[idx + 1] if idx + 1 < len(parts) else "")
+        for idx in range(0, len(parts), 2)
+    ]
+    clauses: list[str] = []
+    prev_was_comma = False
+    idx = 0
+    while idx < len(segments):
+        clause, sep = segments[idx]
+        if not clause.strip():
+            prev_was_comma = False
+            idx += 1
+            continue
+        stripped = clause.strip(" \t\r\n()[]")
+        if (
+            sep == ","
+            and idx + 1 < len(segments)
+            and segments[idx + 1][0].strip()
+            and _LEADING_THRESHOLD_QUALIFIER.fullmatch(stripped)
+        ):
+            next_clause, next_sep = segments[idx + 1]
+            segments[idx + 1] = (f"{clause},{next_clause}", next_sep)
+            idx += 1
+            continue
+        if (
+            clauses
+            and prev_was_comma
+            and _LEADING_THRESHOLD_QUALIFIER.fullmatch(stripped)
+            and _BACKEND_ASSERTION.search(clauses[-1])
+        ):
+            clauses[-1] = f"{clauses[-1]},{clause}"
+            prev_was_comma = sep == ","
+            idx += 1
+            continue
+        clauses.append(clause)
+        prev_was_comma = sep == ","
+        idx += 1
+    return clauses
+
+
 def _is_ui_observable_criterion(text: str) -> bool:
     plain = _INLINE_CODE.sub(" ", text)
     if (
@@ -1002,9 +1108,9 @@ def _is_ui_observable_criterion(text: str) -> bool:
         return True
     if not _has_ui_metric(plain):
         return False
-    if not _BACKEND_ASSERTION.search(plain):
+    if _UI_LAYOUT_WITH_METRIC.search(plain) or not _BACKEND_ASSERTION.search(plain):
         return True
-    for clause in _CLAUSE_SPLIT.split(plain):
+    for clause in _split_metric_clauses(plain):
         if not _has_ui_metric(clause):
             continue
         if _BACKEND_ASSERTION.search(clause):

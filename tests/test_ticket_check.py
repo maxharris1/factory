@@ -1775,6 +1775,42 @@ def test_split_issue_children_preserve_proof_ownership_and_flag_dropped_qa() -> 
             "The API returns HTTP 413 for upload.bin above 4000 px.",
         ),
         (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Above 4000 px, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Over 4000 px, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "When above 4000 px, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Wider than 4000 px, the server rejects the upload.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Above 4000x4000 px, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "For a 4000 px upload, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "The API returns HTTP 413, above 4000 px.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Above 4000 px or 10 MB, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Up to 4000 px, the API returns HTTP 200.",
+        ),
+        (
             "lib/dispatcher.py, tests/test_dispatcher.py",
             "The dispatcher opens the lane for the next QA job when capacity frees up.",
         ),
@@ -1852,6 +1888,19 @@ Verify deterministic backend behavior.
         "After the API returns HTTP 413, the form fits on one line at 390 px.",
         "The API returns HTTP 200; at 390x844, the card fits in two columns.",
         "The API returns HTTP 413 and the error message fits on one line at 390 px.",
+        "The API returns HTTP 413 and the API error message fits on one line at 390 px.",
+        "The API returns HTTP 413 and the API error message has 16 px padding.",
+        "The API returns HTTP 413 and the API key field fits on one line at 390 px.",
+        "The server returns HTTP 500 and the server error message wraps cleanly at 390 px.",
+        "The backend returns HTTP 422 and the backend status card fits in two columns at 390x844.",
+        "The API returns HTTP 413 and the error message from the API fits on one line at 390 px.",
+        "The API returns HTTP 413 and the HTTP 413 error message fits on one line at 390 px.",
+        "The API returns JSON payload and the JSON response preview fits on one line at 390 px.",
+        "The API returns HTTP 400 and the parsing error fits on one line at 390 px.",
+        "The API returns HTTP 200 and the API return value fits on one line at 390 px.",
+        "The API returns HTTP 413 with an error message that fits on one line at 390 px.",
+        "Above 4000 px, the API returns HTTP 413 and the API error message fits on one line at 390 px.",
+        "At 390 px, the API returns HTTP 413 and the error message fits on one line.",
         "At 390 px, the form fits on one line after the API returns HTTP 413.",
         "After the API returns HTTP 413, the image preview fits on one line at 390 px.",
         "After the API returns HTTP 200, the preview keeps a 16:9 aspect ratio.",
