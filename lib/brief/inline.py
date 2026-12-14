@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import textwrap
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -31,10 +32,15 @@ _QA_CHECK_LINE = re.compile(r"^- (?P<ac>ac-[1-9][0-9]*) \[(?P<ids>[^\]]+)\]:(?: 
 @dataclass(frozen=True)
 class _ParsedSection:
     start: int
+    body_start: int
     end: int
     items: tuple[str, ...]
     first_lines: tuple[str, ...]
     is_pure: bool
+    item_ranges: tuple[tuple[int, int], ...] = ()
+    items_removable: bool = False
+    remainder_is_references_only: bool = False
+    reference_lines: tuple[int, ...] = ()
 
 
 def _source_pointer(value: str | None, fallback: str = "the PR") -> str:
@@ -156,16 +162,46 @@ def _extract_item_text(inline_content: str) -> tuple[str, str]:
     return whole, first
 
 
-def _parse_list_body(body_lines: list[str]) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+def _reference_line_indices(env: dict[str, object]) -> set[int]:
+    indices: set[int] = set()
+    entries: list[object] = []
+    refs = env.get("references")
+    if isinstance(refs, dict):
+        entries.extend(refs.values())
+    dups = env.get("duplicate_refs")
+    if isinstance(dups, list):
+        entries.extend(dups)
+    for entry in entries:
+        if isinstance(entry, dict):
+            span = entry.get("map")
+            if isinstance(span, list) and len(span) == 2 and all(isinstance(n, int) for n in span):
+                indices.update(range(span[0], span[1]))
+    return indices
+
+
+def _parse_list_body(
+    body_lines: list[str], body_offset: int
+) -> tuple[
+    tuple[str, ...],
+    tuple[str, ...],
+    bool,
+    tuple[tuple[int, int], ...],
+    bool,
+    bool,
+    tuple[int, ...],
+]:
     body_text = "\n".join(body_lines)
     if not body_text.strip():
-        return (), (), False
+        return (), (), False, (), False, False, ()
     env: dict[str, object] = {}
     tokens = _MARKDOWN.parse(body_text, env)
+    ref_lines = _reference_line_indices(env)
     items: list[str] = []
     first_lines: list[str] = []
+    item_ranges: list[tuple[int, int]] = []
     covered_lines: set[int] = set()
-    pure = not bool(env.get("references"))
+    all_items_simple = True
+    has_non_list_tokens = False
     list_count = 0
     index = 0
     while index < len(tokens):
@@ -173,10 +209,8 @@ def _parse_list_body(body_lines: list[str]) -> tuple[tuple[str, ...], tuple[str,
         if token.level == 0:
             if token.type in ("bullet_list_open", "ordered_list_open"):
                 list_count += 1
-                if list_count > 1:
-                    pure = False
             elif token.type not in ("bullet_list_close", "ordered_list_close"):
-                pure = False
+                has_non_list_tokens = True
         if token.type == "list_item_open" and token.level == 1:
             end = index + 1
             while end < len(tokens) and not (tokens[end].type == "list_item_close" and tokens[end].level == 1):
@@ -192,14 +226,21 @@ def _parse_list_body(body_lines: list[str]) -> tuple[tuple[str, ...], tuple[str,
                 if whole:
                     items.append(whole)
                     first_lines.append(first)
-                    if inner[0].map is not None:
-                        covered_lines.update(range(inner[0].map[0], inner[0].map[1]))
+                    if token.map is not None and inner[0].map is not None:
+                        r_start, r_end = token.map[0], inner[0].map[1]
+                        gap_clean = all(not body_lines[i].strip() for i in range(r_start + 1, inner[0].map[0]))
+                        no_ref_overlap = not any(i in ref_lines for i in range(r_start, r_end))
+                        if r_start < r_end and gap_clean and no_ref_overlap:
+                            item_ranges.append((r_start, r_end))
+                            covered_lines.update(range(r_start, r_end))
+                        else:
+                            all_items_simple = False
                     else:
-                        pure = False
+                        all_items_simple = False
                 else:
-                    pure = False
+                    all_items_simple = False
             else:
-                pure = False
+                all_items_simple = False
                 if len(inner) >= 2 and inner[0].type == "paragraph_open" and inner[1].type == "inline":
                     whole, first = _extract_item_text(inner[1].content)
                     if whole:
@@ -208,9 +249,34 @@ def _parse_list_body(body_lines: list[str]) -> tuple[tuple[str, ...], tuple[str,
             index = end + 1
             continue
         index += 1
-    if any(line.strip() and idx not in covered_lines for idx, line in enumerate(body_lines)):
-        pure = False
-    return tuple(items), tuple(first_lines), pure and bool(items)
+    uncovered_nonblank = [idx for idx, line in enumerate(body_lines) if line.strip() and idx not in covered_lines]
+    is_pure = (
+        bool(items)
+        and all_items_simple
+        and list_count == 1
+        and not has_non_list_tokens
+        and not ref_lines
+        and not uncovered_nonblank
+    )
+    items_removable = bool(items) and all_items_simple and len(item_ranges) == len(items)
+    remainder_is_references_only = (
+        items_removable
+        and not is_pure
+        and not has_non_list_tokens
+        and bool(uncovered_nonblank)
+        and all(idx in ref_lines for idx in uncovered_nonblank)
+    )
+    abs_item_ranges = tuple((start + body_offset, end + body_offset) for start, end in item_ranges)
+    abs_ref_lines = tuple(sorted(idx + body_offset for idx in ref_lines))
+    return (
+        tuple(items),
+        tuple(first_lines),
+        is_pure,
+        abs_item_ranges,
+        items_removable,
+        remainder_is_references_only,
+        abs_ref_lines,
+    )
 
 
 def _find_section(
@@ -227,8 +293,71 @@ def _find_section(
         if line > start and (other_level <= level or (ac_mode and 2 <= other_level <= 4 and _END_HEADING.match(title))):
             end = line
             break
-    items, first_lines, pure = _parse_list_body(lines[body_start:end])
-    return _ParsedSection(start=start, end=end, items=items, first_lines=first_lines, is_pure=pure)
+    (
+        items,
+        first_lines,
+        pure,
+        item_ranges,
+        items_removable,
+        remainder_is_references_only,
+        reference_lines,
+    ) = _parse_list_body(lines[body_start:end], body_start)
+    return _ParsedSection(
+        start=start,
+        body_start=body_start,
+        end=end,
+        items=items,
+        first_lines=first_lines,
+        is_pure=pure,
+        item_ranges=item_ranges,
+        items_removable=items_removable,
+        remainder_is_references_only=remainder_is_references_only,
+        reference_lines=reference_lines,
+    )
+
+
+def _section_remove_ranges(lines: list[str], section: _ParsedSection) -> list[tuple[int, int]]:
+    if section.is_pure:
+        return [(section.start, section.end)]
+    if not section.items_removable:
+        return []
+    raw: list[tuple[int, int]] = []
+    if section.remainder_is_references_only:
+        raw.append((section.start, section.body_start))
+    raw.extend(section.item_ranges)
+    merged: list[tuple[int, int]] = []
+    for r_start, r_end in sorted(raw):
+        if merged and all(not lines[idx].strip() for idx in range(merged[-1][1], r_start)):
+            merged[-1] = (merged[-1][0], max(merged[-1][1], r_end))
+        else:
+            merged.append((r_start, r_end))
+    if not section.remainder_is_references_only and merged:
+        first_start, first_end = merged[0]
+        if all(not lines[idx].strip() for idx in range(section.body_start, first_start)):
+            while first_end < section.end and not lines[first_end].strip():
+                first_end += 1
+            merged[0] = (section.body_start, first_end)
+    return merged
+
+
+def _dedent_reference_lines(lines: list[str], section: _ParsedSection) -> list[str]:
+    if not section.reference_lines or not section.items_removable or section.is_pure:
+        return lines
+    updated = list(lines)
+    groups: list[list[int]] = []
+    for idx in section.reference_lines:
+        if 0 <= idx < len(updated):
+            if groups and idx == groups[-1][-1] + 1:
+                groups[-1].append(idx)
+            else:
+                groups.append([idx])
+    for group in groups:
+        block = "\n".join(updated[idx] for idx in group)
+        dedented = textwrap.dedent(block).splitlines()
+        if len(dedented) == len(group):
+            for idx, text in zip(group, dedented):
+                updated[idx] = text
+    return updated
 
 
 def _trim_leading_blanks(lines: list[str]) -> list[str]:
@@ -377,6 +506,100 @@ def _disagreement_note(source_a: str, source_b: str, authoritative: str) -> str:
     )
 
 
+def _qa_section_lines(lines: list[str]) -> list[str]:
+    tokens = _MARKDOWN.parse("\n".join(lines))
+    headings = _headings(tokens)
+    match = next((item for item in headings if _QA_CRITERIA_HEADING.match(item[4])), None)
+    if match is None:
+        return []
+    _, start, _, level, _ = match
+    end = len(lines)
+    for _, line, _, other_level, _ in headings:
+        if line > start and other_level <= level:
+            end = line
+            break
+    return _trim_trailing_blanks(lines[start:end])
+
+
+def _section_reference_text(lines: list[str], section: _ParsedSection) -> str:
+    if not section.reference_lines:
+        return ""
+    kept = [lines[idx] for idx in section.reference_lines if 0 <= idx < len(lines)]
+    return textwrap.dedent("\n".join(kept)).strip()
+
+
+def divergent_brief_criteria(brief: str, canonical_claims: Sequence[TicketClaim]) -> str | None:
+    if not brief or not brief.strip():
+        return None
+    split = _split_feeder_brief(brief)
+    if split is None:
+        if not canonical_claims:
+            return None
+        lines = brief.splitlines()
+        brief_ac = _find_section(lines, _AC_HEADING, ac_mode=True)
+        ac_disagrees = brief_ac is not None and not _raw_matches_claims(brief_ac.items, canonical_claims)
+        _, qa_disagrees = _dedupe_qa_criteria(lines, canonical_claims)
+        if not ac_disagrees and not qa_disagrees:
+            return None
+        parts: list[str] = []
+        if ac_disagrees and brief_ac is not None:
+            parts.append("\n".join(_trim_trailing_blanks(lines[brief_ac.start : brief_ac.end])))
+        if qa_disagrees and (qa_lines := _qa_section_lines(lines)):
+            parts.append("\n".join(qa_lines))
+        return "\n\n".join(parts) or None
+
+    header_lines, inner_body, _ = split
+    inner_lines = inner_body.splitlines()
+    header_ac = _find_section(header_lines, _AC_HEADING)
+    inner_ac = _find_section(inner_lines, _AC_HEADING, ac_mode=True)
+    internal_disagrees = (
+        header_ac is not None
+        and inner_ac is not None
+        and not _raw_ac_match(header_ac.items, inner_ac.items)
+    )
+    feeder_ac_items: tuple[str, ...] | None = None
+    if not internal_disagrees:
+        if header_ac is not None:
+            feeder_ac_items = header_ac.items
+        elif inner_ac is not None:
+            feeder_ac_items = inner_ac.items
+    ac_disagrees = bool(
+        canonical_claims
+        and feeder_ac_items is not None
+        and not _raw_matches_claims(feeder_ac_items, canonical_claims)
+    )
+    qa_targets = (
+        tuple(canonical_claims)
+        if canonical_claims
+        else tuple(TicketClaim(f"ac-{idx}", text) for idx, text in enumerate(feeder_ac_items or (), start=1))
+    )
+    _, qa_disagrees = _dedupe_qa_criteria(header_lines, qa_targets)
+    if not internal_disagrees and not ac_disagrees and not qa_disagrees:
+        return None
+
+    parts: list[str] = []
+    if internal_disagrees and header_ac is not None and inner_ac is not None:
+        parts.append("\n".join(_trim_trailing_blanks(header_lines[header_ac.start : header_ac.end])))
+        if qa_disagrees and (qa_lines := _qa_section_lines(header_lines)):
+            parts.append("\n".join(qa_lines))
+        inner_text = "\n".join(_trim_trailing_blanks(inner_lines[inner_ac.start : inner_ac.end]))
+        parts.append("### Ticket\n" + _inner_fence(inner_text))
+        return "\n\n".join(parts)
+
+    if ac_disagrees:
+        if header_ac is not None:
+            ac_text = "\n".join(_trim_trailing_blanks(header_lines[header_ac.start : header_ac.end]))
+            if inner_ac is not None and (refs := _section_reference_text(inner_lines, inner_ac)):
+                if refs not in ac_text:
+                    ac_text = f"{ac_text}\n\n{refs}"
+            parts.append(ac_text)
+        elif inner_ac is not None:
+            parts.append("\n".join(_trim_trailing_blanks(inner_lines[inner_ac.start : inner_ac.end])))
+    if qa_disagrees and (qa_lines := _qa_section_lines(header_lines)):
+        parts.append("\n".join(qa_lines))
+    return "\n\n".join(parts) or None
+
+
 def _process_brief(
     brief: str,
     canonical_claims: Sequence[TicketClaim],
@@ -389,21 +612,29 @@ def _process_brief(
         if not canonical_claims:
             return brief
         lines = brief.splitlines()
+        remove_ranges: list[tuple[int, int]] = []
         brief_ac = _find_section(lines, _AC_HEADING, ac_mode=True)
-        if brief_ac is None:
+        if brief_ac is not None:
+            if _raw_matches_claims(brief_ac.items, canonical_claims):
+                remove_ranges.extend(_section_remove_ranges(lines, brief_ac))
+            else:
+                disagreements.append(_disagreement_note(brief_source, canonical_source, canonical_source))
+        updated_lines, qa_disagrees = _dedupe_qa_criteria(lines, canonical_claims)
+        if qa_disagrees:
+            disagreements.append(_disagreement_note(brief_source, canonical_source, canonical_source))
+        if not remove_ranges and updated_lines == lines:
             return brief
-        if _raw_matches_claims(brief_ac.items, canonical_claims):
-            if brief_ac.is_pure:
-                cleaned_lines = _remove_line_ranges(lines, [(brief_ac.start, brief_ac.end)])
-                return "\n".join(cleaned_lines) if any(line.strip() for line in cleaned_lines) else None
-            return brief
-        disagreements.append(_disagreement_note(brief_source, canonical_source, canonical_source))
-        return brief
+        if brief_ac is not None and remove_ranges:
+            updated_lines = _dedent_reference_lines(updated_lines, brief_ac)
+        cleaned_lines = _remove_line_ranges(updated_lines, remove_ranges)
+        return "\n".join(cleaned_lines) if any(line.strip() for line in cleaned_lines) else None
 
     header_lines, inner_body, after_lines = split
     inner_lines = inner_body.splitlines()
     header_remove: list[tuple[int, int]] = []
     inner_remove: list[tuple[int, int]] = []
+    dedent_header_sections: list[_ParsedSection] = []
+    dedent_inner_sections: list[_ParsedSection] = []
 
     for heading_pattern in _DUPLICATE_SECTION_HEADINGS:
         header_sec = _find_section(header_lines, heading_pattern)
@@ -411,18 +642,20 @@ def _process_brief(
         if (
             header_sec is not None
             and inner_sec is not None
-            and inner_sec.is_pure
+            and inner_sec.items_removable
             and _raw_items_match(header_sec.items, inner_sec.items)
         ):
-            inner_remove.append((inner_sec.start, inner_sec.end))
+            inner_remove.extend(_section_remove_ranges(inner_lines, inner_sec))
+            dedent_inner_sections.append(inner_sec)
 
     header_ac = _find_section(header_lines, _AC_HEADING)
     inner_ac = _find_section(inner_lines, _AC_HEADING, ac_mode=True)
     feeder_ac_items: tuple[str, ...] | None = None
     if header_ac is not None and inner_ac is not None:
         if _raw_ac_match(header_ac.items, inner_ac.items):
-            if inner_ac.is_pure:
-                inner_remove.append((inner_ac.start, inner_ac.end))
+            if inner_ac.items_removable:
+                inner_remove.extend(_section_remove_ranges(inner_lines, inner_ac))
+                dedent_inner_sections.append(inner_ac)
             feeder_ac_items = header_ac.items
         else:
             disagreements.append(_disagreement_note(brief_source, brief_source, canonical_source))
@@ -433,10 +666,12 @@ def _process_brief(
 
     if canonical_claims and feeder_ac_items is not None:
         if _raw_matches_claims(feeder_ac_items, canonical_claims):
-            if header_ac is not None and header_ac.is_pure:
-                header_remove.append((header_ac.start, header_ac.end))
-            if inner_ac is not None and inner_ac.is_pure:
-                inner_remove.append((inner_ac.start, inner_ac.end))
+            if header_ac is not None and header_ac.items_removable:
+                header_remove.extend(_section_remove_ranges(header_lines, header_ac))
+                dedent_header_sections.append(header_ac)
+            if inner_ac is not None and inner_ac.items_removable:
+                inner_remove.extend(_section_remove_ranges(inner_lines, inner_ac))
+                dedent_inner_sections.append(inner_ac)
         else:
             disagreements.append(_disagreement_note(brief_source, canonical_source, canonical_source))
 
@@ -453,8 +688,13 @@ def _process_brief(
     if not header_remove and not inner_remove and not qa_changed:
         return brief
 
+    for sec in dedent_header_sections:
+        updated_header = _dedent_reference_lines(updated_header, sec)
+    updated_inner = inner_lines
+    for sec in dedent_inner_sections:
+        updated_inner = _dedent_reference_lines(updated_inner, sec)
     header_cleaned = _trim_trailing_blanks(_remove_line_ranges(updated_header, header_remove))
-    inner_cleaned = _remove_line_ranges(inner_lines, inner_remove)
+    inner_cleaned = _remove_line_ranges(updated_inner, inner_remove)
     after_cleaned = _trim_leading_blanks(after_lines)
     parts: list[str] = []
     if any(line.strip() for line in header_cleaned):
@@ -530,11 +770,12 @@ def ticket_section(
         disagreements.append(_disagreement_note(criteria_source, canonical_source, canonical_source))
 
     criteria_text_kept = False
+    ct_ref_appendix: str | None = None
     if ticket.criteria_text:
         ct_matches = (
             covers_whole
             and ct_sec is not None
-            and ct_sec.is_pure
+            and ct_sec.items_removable
             and bool(canonical_claims)
             and _raw_matches_claims(ct_sec.items, canonical_claims)
         )
@@ -544,6 +785,15 @@ def ticket_section(
             ):
                 criteria_blocks.append((ticket.criteria_text, criteria_source))
                 criteria_text_kept = True
+            elif ct_sec is not None and not ct_sec.is_pure:
+                dedented = _dedent_reference_lines(ct_lines, ct_sec)
+                rem_lines = _remove_line_ranges(dedented, _section_remove_ranges(dedented, ct_sec))
+                remainder = "\n".join(rem_lines).strip()
+                if remainder:
+                    if ct_sec.remainder_is_references_only and criteria_source == canonical_source:
+                        ct_ref_appendix = remainder
+                    else:
+                        criteria_blocks.append((remainder, criteria_source))
         else:
             criteria_blocks.append((ticket.criteria_text, criteria_source))
             criteria_text_kept = True
@@ -569,6 +819,8 @@ def ticket_section(
         and all(_format_criterion(item_id, text) in (ticket.criteria_text or "") for item_id, text in evidence_criteria)
     ):
         formatted = "\n".join(_format_claim(claim, bullet=has_rich_metadata) for claim in canonical_claims)
+        if ct_ref_appendix:
+            formatted = f"{formatted}\n\n{ct_ref_appendix}"
         criteria_blocks.append((formatted, canonical_source))
 
     brief_rendered = (

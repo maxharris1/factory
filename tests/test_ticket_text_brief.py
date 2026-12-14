@@ -534,18 +534,7 @@ def test_4454_source_disagreement_is_surfaced_without_collapsing_divergent_claim
     edited_claim = "A frame request that answers 404 shows `frame unavailable` and keeps the scrubber usable."
     edited_issue = BODY_4454.replace(CLAIMS_4454[1][2], edited_claim)
     rendered, _ = _fixture_4454_roles(tmp_path, issue_body=edited_issue, feeder_body=BODY_4454)
-    brief, detail = rendered[role]
-    if role in ("fix", "review"):
-        detail_with_brief = dict(detail, brief_text=rendered["build"][1]["brief_text"], brief_url=BRIEF_4454_URL)
-        context, _ = parse_factory_context(FACTORY_MD)
-        recipient = "codex" if role == "review" else "claude"
-        brief = render_brief(
-            job(role, recipient, head=HEAD_4454, raw_detail=json.dumps(detail_with_brief)),
-            bot=f"{recipient}-bot",
-            context=context,
-            context_ref="main",
-            factory_root=FACTORY_ROOT,
-        )
+    brief, _ = rendered[role]
 
     ticket_sec = section(brief, "Ticket")
     assert ticket_sec is not None
@@ -557,17 +546,19 @@ def test_4454_source_disagreement_is_surfaced_without_collapsing_divergent_claim
     assert edited_claim in quoted
 
 
-def test_4454_owner_disagreement_between_qa_criteria_and_intent_is_surfaced(tmp_path) -> None:
+@pytest.mark.parametrize("role", ["plan", "build", "fix", "review"])
+def test_4454_owner_disagreement_between_qa_criteria_and_intent_is_surfaced(tmp_path, role: str) -> None:
     from tests.test_brief_review_evidence import fences, section
 
     edited_issue = BODY_4454.replace("qa(dashboard-session-drawer): ", "")
     rendered, _ = _fixture_4454_roles(tmp_path, issue_body=edited_issue, feeder_body=BODY_4454)
-    brief, _ = rendered["build"]
+    brief, _ = rendered[role]
     ticket_sec = section(brief, "Ticket")
     assert ticket_sec is not None
     assert "Source disagreement:" in ticket_sec
     quoted = "\n".join(body for _, body in fences(ticket_sec))
     assert CLAIMS_4454[0][3] in quoted
+    assert "qa(dashboard-session-drawer):" in quoted
 
 
 @pytest.mark.parametrize("role", ["plan", "build", "fix", "review"])
@@ -678,23 +669,28 @@ def test_4454_explicit_id_divergence_is_surfaced(tmp_path) -> None:
     issue_body = BODY_4454.replace(CLAIMS_4454[1][2], "ac-2: Keep draft rows.")
     rendered, _ = _fixture_4454_roles(tmp_path, issue_body=issue_body, feeder_body=feeder_body)
 
-    for role in ("plan", "build"):
+    for role in ("plan", "build", "fix", "review"):
         brief, detail = rendered[role]
         ticket_sec = section(brief, "Ticket")
         assert ticket_sec is not None
-        assert "Source disagreement:" in ticket_sec
+        assert "Source disagreement:" in ticket_sec, role
+        assert BRIEF_4454_URL in ticket_sec, role
+        assert ISSUE_4454_URL in ticket_sec, role
         quoted = "\n".join(body for _, body in fences(ticket_sec))
-        assert "ac-7: Keep draft rows." in quoted
-        assert "ac-2: Keep draft rows." in quoted
-        if role == "build":
-            assert any(item["id"] == "ac-7" for item in detail["proof"])
+        assert "ac-7: Keep draft rows." in quoted, role
+        assert "ac-2: Keep draft rows." in quoted, role
+        if role in ("build", "fix"):
+            assert any(item["id"] == "ac-7" for item in detail["proof"]), role
 
     implicit_vs_explicit = BODY_4454.replace(CLAIMS_4454[1][2], "Keep draft rows.")
     rendered_imp, _ = _fixture_4454_roles(tmp_path, issue_body=implicit_vs_explicit, feeder_body=feeder_body)
-    build_sec = section(rendered_imp["build"][0], "Ticket")
-    assert build_sec is not None
-    assert "Source disagreement:" in build_sec
-    assert "ac-7: Keep draft rows." in "\n".join(body for _, body in fences(build_sec))
+    for role in ("plan", "build", "fix", "review"):
+        sec = section(rendered_imp[role][0], "Ticket")
+        assert sec is not None
+        assert "Source disagreement:" in sec, role
+        quoted = "\n".join(body for _, body in fences(sec))
+        assert "ac-7: Keep draft rows." in quoted, role
+        assert "ac-2: Keep draft rows." in quoted, role
 
     ev_mismatch = ticket_section(
         TicketText(
@@ -722,14 +718,14 @@ def test_4454_significant_whitespace_difference_is_surfaced(tmp_path) -> None:
     issue_body = BODY_4454.replace(CLAIMS_4454[1][2], "Emit exactly `A B`.")
     rendered, _ = _fixture_4454_roles(tmp_path, issue_body=issue_body, feeder_body=feeder_body)
 
-    for role in ("plan", "build"):
+    for role in ("plan", "build", "fix", "review"):
         brief, _ = rendered[role]
         ticket_sec = section(brief, "Ticket")
         assert ticket_sec is not None
-        assert "Source disagreement:" in ticket_sec
+        assert "Source disagreement:" in ticket_sec, role
         quoted = "\n".join(body for _, body in fences(ticket_sec))
-        assert "Emit exactly `A  B`." in quoted
-        assert "Emit exactly `A B`." in quoted
+        assert "Emit exactly `A  B`." in quoted, role
+        assert "Emit exactly `A B`." in quoted, role
 
 
 @pytest.mark.parametrize("role", ["plan", "build", "fix", "review"])
@@ -755,13 +751,14 @@ def test_4454_multiline_continuation_edit_surfaces_disagreement(tmp_path) -> Non
     feeder_body = BODY_4454.replace(CLAIMS_4454[1][2], "Preserve input\n  including trailing spaces.")
     issue_body = BODY_4454.replace(CLAIMS_4454[1][2], "Preserve input\n  excluding trailing spaces.")
     rendered, _ = _fixture_4454_roles(tmp_path, issue_body=issue_body, feeder_body=feeder_body)
-    brief, _ = rendered["build"]
-    ticket_sec = section(brief, "Ticket")
-    assert ticket_sec is not None
-    assert "Source disagreement:" in ticket_sec
-    quoted = "\n".join(body for _, body in fences(ticket_sec))
-    assert "Preserve input including trailing spaces." in quoted
-    assert "Preserve input excluding trailing spaces." in quoted
+    for role in ("plan", "build", "fix", "review"):
+        brief, _ = rendered[role]
+        ticket_sec = section(brief, "Ticket")
+        assert ticket_sec is not None
+        assert "Source disagreement:" in ticket_sec, role
+        quoted = "\n".join(body for _, body in fences(ticket_sec))
+        assert "Preserve input including trailing spaces." in quoted, role
+        assert "Preserve input excluding trailing spaces." in quoted, role
 
 
 def test_same_source_first_line_claims_keep_multiline_continuation() -> None:
@@ -897,6 +894,7 @@ def test_live_poll_issue_backed_clipped_claim_points_to_source_issue(tmp_path) -
 
 @pytest.mark.parametrize("role", ["plan", "build", "fix", "review"])
 def test_4454_reference_definition_in_criteria_section_is_preserved(tmp_path, role: str) -> None:
+    from lib.eval_prompt_cost import measure_prompt
     from tests.test_brief_review_evidence import section
 
     body_with_ref = BODY_4454.replace(
@@ -910,8 +908,76 @@ def test_4454_reference_definition_in_criteria_section_is_preserved(tmp_path, ro
     ticket_sec = section(brief, "Ticket")
     assert ticket_sec is not None
     assert "Source disagreement:" not in ticket_sec
-    assert "Follow [the spec][spec]." in ticket_sec
+    assert ticket_sec.count("Follow [the spec][spec].") == 1, role
+    for index, (_, _, _, claim_text) in enumerate(CLAIMS_4454):
+        if index != 1:
+            assert ticket_sec.count(claim_text) == 1, (role, index)
     assert "[spec]: https://example.org/design/v2" in ticket_sec
+    cost = measure_prompt(role, brief)
+    assert cost.sections["ticket"].redundant_bytes == 0
+
+
+@pytest.mark.parametrize("role", ["plan", "build", "fix", "review"])
+def test_4454_multiline_reference_and_note_in_criteria_render_claims_once(tmp_path, role: str) -> None:
+    from tests.test_brief_review_evidence import section
+
+    body_with_extra = BODY_4454.replace(
+        CLAIMS_4454[1][2], "Follow [the spec][spec]\n  on every route."
+    ).replace(
+        "\n## Out of scope\n",
+        '\n[spec]:\n  https://example.org/design/v2\n  "Spec v2"\n\nNote: all timestamps are UTC.\n\n## Out of scope\n',
+    )
+    rendered, _ = _fixture_4454_roles(tmp_path, issue_body=body_with_extra, feeder_body=body_with_extra)
+    brief, _ = rendered[role]
+    ticket_sec = section(brief, "Ticket")
+    assert ticket_sec is not None
+    assert "Source disagreement:" not in ticket_sec
+    assert ticket_sec.count("Follow [the spec][spec] on every route.") == 1, role
+    for index, (_, _, _, claim_text) in enumerate(CLAIMS_4454):
+        if index != 1:
+            assert ticket_sec.count(claim_text) == 1, (role, index)
+    assert "https://example.org/design/v2" in ticket_sec
+    assert "Note: all timestamps are UTC." in ticket_sec
+
+
+def test_non_feeder_brief_with_reference_and_qa_disagreement() -> None:
+    from lib.brief.common import TicketClaim, TicketText
+    from lib.brief.inline import ticket_section
+
+    plain_ref = ticket_section(
+        TicketText(
+            brief="## Goal\nShip it.\n\n## Acceptance criteria\n- Follow [the spec][spec].\n\n[spec]: https://example.org/v2\n",
+            brief_source=BRIEF_4454_URL,
+            criteria_text=None,
+            criteria=(),
+            criteria_source=ISSUE_4454_URL,
+            claims=(TicketClaim("ac-1", "Follow [the spec][spec].", owner="review", requirement_id="req-1234567890ab"),),
+            claims_source=ISSUE_4454_URL,
+        ),
+        review=False,
+        criteria_url=ISSUE_4454_URL,
+    )
+    assert plain_ref is not None
+    assert "Source disagreement:" not in plain_ref
+    assert plain_ref.count("Follow [the spec][spec].") == 1
+    assert "[spec]: https://example.org/v2" in plain_ref
+
+    qa_only = ticket_section(
+        TicketText(
+            brief="### QA criteria\n- ac-1 [dashboard-session-drawer]: Show the lane.\n",
+            brief_source=BRIEF_4454_URL,
+            criteria_text=None,
+            criteria=(),
+            criteria_source=ISSUE_4454_URL,
+            claims=(TicketClaim("ac-1", "Show the lane.", owner="review", requirement_id="req-1234567890ab"),),
+            claims_source=ISSUE_4454_URL,
+        ),
+        review=True,
+        criteria_url=ISSUE_4454_URL,
+    )
+    assert qa_only is not None
+    assert "Source disagreement:" in qa_only
+    assert "ac-1 [dashboard-session-drawer]: Show the lane." in qa_only
 
 
 @pytest.mark.parametrize("role", ["plan", "build"])
