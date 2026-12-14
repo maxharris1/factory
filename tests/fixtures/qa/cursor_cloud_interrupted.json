@@ -1,0 +1,6 @@
+[
+  {"id": "m-1", "type": "user_message", "text": "qa-observation: {\"kind\":\"done\"}"},
+  {"id": "m-2", "type": "assistant_message", "text": "Boot finished.\nqa-observation: {\"kind\":\"probe\",\"capability\":\"app services\",\"ok\":true,\"detail\":\"health check passed\"}\nqa-observation: {\"kind\":\"probe\",\"capability\":\"fixture readiness\",\"ok\":false,\"detail\":\"seed rejected Bearer sk-planted-77 with 401\"}"},
+  {"id": "m-3", "type": "assistant_message", "text": "qa-observation: {\"kind\":\"data\",\"lane\":\"lane-cursor-1\",\"run_id\":\"run-cursor-1\",\"tables\":{\"items\":{\"before_rows\":0,\"after_rows\":1,\"changed\":true}}}\nqa-observation: {\"kind\":\"probe\",\"capability\":"},
+  {"id": "m-4", "type": "assistant_message", "text": "Opened the app in the browser and clicked Save.\nqa-observation: {\"kind\":\"browser\",\"action\":\"click\",\"expected\":[{\"kind\":\"response\",\"method\":\"POST\",\"status\":201}],\"observed\":[{\"kind\":\"response\",\"method\":\"POST\",\"resource_type\":\"fetch\",\"status\":201,\"at_ms\":42}],\"instrumentation\":{\"response\":\"measured\",\"requestfailed\":\"measured\",\"console\":\"measured\",\"weberror\":\"unavailable\"},\"truncated\":false,\"duration_ms\":120,\"viewport\":{\"width\":1280,\"height\":720},\"geometry\":{\"x\":10,\"y\":20,\"width\":80,\"height\":30}}\nStill checking the datastore."}
+]
