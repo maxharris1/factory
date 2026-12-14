@@ -206,6 +206,7 @@ def test_second_light_plan_keeps_the_unmapped_criterion_and_estimate() -> None:
         ("progress/mobile", "`progress/mobile`"),
         ("Fortschritt (mobil)", "`Fortschritt (mobil)`"),
         ("a`b", "`` a`b ``"),
+        ("progress  mobile", "`progress  mobile`"),
     ],
 )
 def test_second_plan_names_any_requirement_id_the_coverage_parser_accepts(requirement: str, shown: str) -> None:
@@ -216,13 +217,28 @@ def test_second_plan_names_any_requirement_id_the_coverage_parser_accepts(requir
     assert f"does not carry requirement {shown} as the ticket maps it." in text
 
 
-@pytest.mark.parametrize("requirement", ["a\nb", "a\u202eb", " pad", "x" * 129])
-def test_second_plan_drops_a_requirement_id_it_cannot_render_safely(requirement: str) -> None:
+@pytest.mark.parametrize(
+    ("requirement", "prefix"),
+    [
+        ("a\nb", "`a\\nb`"),
+        ("a\u202eb", "`a\\u202eb`"),
+        ("x" * 129, "`" + "x" * 64 + "`"),
+        ("\ud800", "`\\ud800`"),
+    ],
+)
+def test_second_plan_names_a_requirement_id_it_cannot_quote_by_prefix_length_and_digest(
+    requirement: str, prefix: str
+) -> None:
     text = _planning_brief(
         "low", ("lib/view.py",), plan_mode="light",
         plan_round=2, unmapped=f"requirement {requirement}", plan_text="The first plan.",
     )
-    assert "does not carry requirement" not in text and requirement not in text
+    digest = hashlib.sha256(requirement.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    assert (
+        f"does not carry the requirement whose ID begins {prefix} "
+        f"({len(requirement)} characters, SHA-256 `{digest}`) as the ticket maps it."
+    ) in text
+    assert requirement not in text
 
 
 @pytest.mark.parametrize(("risk", "files"), [

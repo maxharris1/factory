@@ -1,7 +1,9 @@
 import ast
+import hashlib
 import importlib
 import json
 import pkgutil
+import re
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -1782,17 +1784,45 @@ def test_mapped_split_missing_requirement_is_corrected_then_files_once(
     assert len([text for text in flow.actions.pr_comments if has_marker(text, split_link_marker("600"))]) == 1
 
 
-def test_a_slash_requirement_id_reaches_the_round_2_correction(tmp_path: Path) -> None:
-    flow = _mapped_flow(tmp_path, MAPPED_PARENT.replace("req: persist,", "req: progress/mobile,"))
+_CORRECTION = re.compile(r"does not carry requirement (?P<id>.+?) as the ticket maps it\.")
+_CORRECTION_REF = re.compile(
+    r"does not carry the requirement whose ID begins (?P<prefix>.+?) "
+    r"\((?P<length>\d+) characters, SHA-256 `(?P<digest>[0-9a-f]{16})`\) as the ticket maps it\."
+)
 
+
+@pytest.mark.parametrize(
+    "requirement",
+    ["progress/mobile", "`progress  mobile`", "``a`b``", "`" + "x" * 129 + "`", "`a\tb`"],
+    ids=["slash", "double-space", "backtick", "long", "tab"],
+)
+def test_the_round_2_correction_names_the_lost_id_so_a_replay_files_once(
+    tmp_path: Path, requirement: str
+) -> None:
+    flow = _mapped_flow(tmp_path, MAPPED_PARENT.replace("req: persist,", f"req: {requirement},"))
     dropped = _two_part_plan(PIN, "- ac-2: Persists pinned notes.")
     assert flow.plan("500", "ac=met", estimated(300, dropped)) == "queued-plan-gap"
 
     _no_tracker_writes(flow)
     second = flow.claim("plan")
-    assert json.loads(second.request.detail)["unmapped"] == "requirement progress/mobile"
+    lost = json.loads(second.request.detail)["unmapped"].removeprefix("requirement ")
     task = render_brief(second, bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
-    assert "does not carry requirement `progress/mobile` as the ticket maps it." in task
+    if (named := _CORRECTION.search(task)) is not None:
+        quoted = named["id"]
+    else:
+        ref = _CORRECTION_REF.search(task)
+        assert ref is not None, task
+        assert int(ref["length"]) == len(lost)
+        assert ref["digest"] == hashlib.sha256(lost.encode()).hexdigest()[:16]
+        quoted = requirement
+    assert (named is not None) == (lost.isprintable() and len(lost) <= 128)
+
+    flow.queue.finish(second.id, owner="claude", handoff_comment_id="600")
+    corrected = MAPPED_SPLIT.replace("req: persist,", f"req: {quoted},")
+    assert flow.say("600", plan_header("ac=met", 2) + estimated(300, corrected), "claude-login") == "auto-split"
+    assert flow.actions.creates == 2
+    flow.poll()
+    assert flow.actions.creates == 2
 
 
 @pytest.mark.parametrize(
