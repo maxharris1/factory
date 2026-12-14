@@ -39,7 +39,7 @@ def _arm(arms, case_id, variant):
 
 def _delivery(arm, tokens=100, **fields):
     captured = "\n\n".join([*arm.instructions.values(), arm.payload])
-    return era.Delivery(arm.arm_id, fields.get("captured_input", captured), fields.get("transcript", "read tax.py"), tokens)
+    return era.Delivery(arm.arm_id, fields.get("captured_input", captured), fields.get("tool_results", "read tax.py"), tokens)
 
 
 def test_omission_differs_from_control_only_by_the_deletion_request():
@@ -155,21 +155,21 @@ def test_delivery_audit_flags_contamination_and_missing_proof_and_keeps_unknown_
     assert era.audit_delivery(control, _delivery(control)).status == "valid"
 
     leaked = _delivery(omission, captured_input=_delivery(omission).captured_input + "\nCould delete: nothing.")
-    read_router = _delivery(omission, transcript=era.ROUTER.read_text(encoding="utf-8"))
+    read_router = _delivery(omission, tool_results=era.ROUTER.read_text(encoding="utf-8"))
     no_brief = _delivery(control, captured_input=variants.control["router"] + control.payload)
     cases = {
         "leaked": era.audit_delivery(omission, leaked),
         "read_router": era.audit_delivery(omission, read_router),
         "no_brief": era.audit_delivery(control, no_brief),
         "no_input": era.audit_delivery(control, _delivery(control, captured_input=None)),
-        "no_transcript": era.audit_delivery(control, _delivery(control, transcript=None)),
+        "no_tool_results": era.audit_delivery(control, _delivery(control, tool_results=None)),
     }
     assert {name: (audit.status, audit.reasons) for name, audit in cases.items()} == {
         "leaked": ("contaminated", ("deletion-request-delivered",)),
         "read_router": ("contaminated", ("deletion-request-read",)),
         "no_brief": ("missing-proof", ("undelivered-brief",)),
         "no_input": ("missing-proof", ("missing-captured-input",)),
-        "no_transcript": ("missing-proof", ("missing-transcript",)),
+        "no_tool_results": ("missing-proof", ("missing-tool-results",)),
     }
 
     outputs = [era.ReviewOutput(arm.arm_id, "approve", "Size: 1.") for arm in arms]

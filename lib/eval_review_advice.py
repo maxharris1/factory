@@ -1,10 +1,3 @@
-"""Compare first reviews with and without the nonblocking Could delete request.
-
-The control arm delivers the production reviewer router and verdict brief as they
-are. The omission arm removes only the deletion request from both. Everything else,
-including the frozen first-review payload, stays byte-identical between the arms.
-"""
-
 from __future__ import annotations
 
 import difflib
@@ -57,7 +50,6 @@ class Variants:
 
 
 def build_variants(sources: Mapping[str, str]) -> Variants:
-    """Fail when production drifted so a source no longer holds its span exactly once."""
     if set(sources) != set(DELETION_SPANS):
         raise AdviceError(f"sources must be exactly {sorted(DELETION_SPANS)}")
     omission: dict[str, str] = {}
@@ -91,7 +83,6 @@ class Arm:
 def build_arms(
     sample: ReviewSample, variants: Variants, *, salt: str,
 ) -> tuple[tuple[Arm, ...], tuple[Exclusion, ...]]:
-    """Pair one control and one omission arm on each frozen case's identical payload."""
     arms: list[Arm] = []
     excluded = list(sample.excluded)
     for case in sample.cases:
@@ -111,11 +102,9 @@ def build_arms(
 
 @dataclass(frozen=True)
 class Delivery:
-    """`transcript` holds what the reviewer read (tool results), not what it wrote."""
-
     arm_id: str
     captured_input: str | None
-    transcript: str | None
+    tool_results: str | None
     tokens: int | None = None
 
 
@@ -143,16 +132,15 @@ def audit_delivery(arm: Arm, delivery: Delivery) -> DeliveryAudit:
             missing.append("undelivered-case")
         if arm.variant == "omission" and leaks_deletion_request(captured):
             contaminated.append("deletion-request-delivered")
-    if delivery.transcript is None:
-        missing.append("missing-transcript")
-    elif arm.variant == "omission" and leaks_deletion_request(delivery.transcript):
+    if delivery.tool_results is None:
+        missing.append("missing-tool-results")
+    elif arm.variant == "omission" and leaks_deletion_request(delivery.tool_results):
         contaminated.append("deletion-request-read")
     status = "contaminated" if contaminated else "missing-proof" if missing else "valid"
     return DeliveryAudit(arm.arm_id, status, tuple(contaminated + missing), delivery.tokens)
 
 
 def advice_items(review: str) -> tuple[str, ...]:
-    """Findings and the Could delete text, stripped of numbering, tags and ids."""
     items = [match.group(1) for match in _FINDING.finditer(review)]
     items += [
         match.group(1).strip() for match in _COULD_DELETE.finditer(review)
@@ -177,23 +165,21 @@ class BlindItem:
 
 @dataclass(frozen=True)
 class BlindPacket:
-    """Only `items` goes to the assessor; `key` maps each item back to its arm."""
-
     items: tuple[BlindItem, ...]
-    key: Mapping[str, str]
+    arm_by_item: Mapping[str, str]
 
 
 def blind(arms: Sequence[Arm], outputs: Sequence[ReviewOutput], *, salt: str) -> BlindPacket:
     by_arm = {arm.arm_id: arm for arm in arms}
     items: list[BlindItem] = []
-    key: dict[str, str] = {}
+    arm_by_item: dict[str, str] = {}
     for output in outputs:
         arm = by_arm[output.arm_id]
         for index, text in enumerate(advice_items(output.text)):
             item_id = hashlib.sha256(f"{salt}\x1f{arm.arm_id}\x1f{index}".encode()).hexdigest()[:16]
             items.append(BlindItem(item_id, arm.case_id, text))
-            key[item_id] = arm.arm_id
-    return BlindPacket(tuple(sorted(items, key=lambda item: item.item_id)), key)
+            arm_by_item[item_id] = arm.arm_id
+    return BlindPacket(tuple(sorted(items, key=lambda item: item.item_id)), arm_by_item)
 
 
 @dataclass(frozen=True)
@@ -248,7 +234,7 @@ class AdviceComparison:
 
 
 def _labels(packet: BlindPacket, assessments: Mapping[str, str], adjudications: Mapping[str, Adjudication]) -> dict:
-    if set(assessments) != set(packet.key):
+    if set(assessments) != set(packet.arm_by_item):
         raise AdviceError("assessments must label every blind item exactly once")
     parsed: dict[str, tuple[str, str | None]] = {}
     for item in packet.items:
@@ -272,7 +258,6 @@ def compare(
     packet: BlindPacket,
     assessments: Mapping[str, str],
 ) -> AdviceComparison:
-    """Score only cases whose two arms were both delivered cleanly, so the arms stay matched."""
     known = {item.case_id: item for item in adjudications}
     missing_kinds = set(CASE_KINDS) - {item.kind for item in adjudications}
     if missing_kinds:
@@ -304,12 +289,12 @@ def compare(
 
     kept = {arm.arm_id for arm in scored}
     kept_packet = BlindPacket(
-        tuple(item for item in packet.items if packet.key[item.item_id] in kept),
-        {item_id: arm_id for item_id, arm_id in packet.key.items() if arm_id in kept},
+        tuple(item for item in packet.items if packet.arm_by_item[item.item_id] in kept),
+        {item_id: arm_id for item_id, arm_id in packet.arm_by_item.items() if arm_id in kept},
     )
-    labels = _labels(kept_packet, {k: v for k, v in assessments.items() if k in kept_packet.key}, known)
+    labels = _labels(kept_packet, {k: v for k, v in assessments.items() if k in kept_packet.arm_by_item}, known)
     by_item_arm: dict[str, list[tuple[str, str | None]]] = {}
-    for item_id, arm_id in kept_packet.key.items():
+    for item_id, arm_id in kept_packet.arm_by_item.items():
         by_item_arm.setdefault(arm_id, []).append(labels[item_id])
 
     scores = []
