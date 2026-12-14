@@ -51,7 +51,10 @@ def _manifest(repo: str, trusted: TrustedSettings, **changes: Any) -> ProjectMan
 
 def _git(root: Path, *args: str) -> str:
     return subprocess.check_output(
-        ["git", "-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.com", *args], text=True,
+        [
+            "git", "-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args,
+        ], text=True,
     ).strip()
 
 
