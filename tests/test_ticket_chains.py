@@ -375,6 +375,83 @@ class TestDependsOnAndDoneDaysAgo:
         by_key = {t["key"]: t for t in result}
         assert by_key["maxharris1/factory#11"]["depends_on"] == ["maxharris1/factory#10"]
 
+    @pytest.mark.parametrize("reverse_rows", [False, True])
+    def test_depends_on_resolves_any_non_abandoned_pr_for_same_issue(self, reverse_rows: bool) -> None:
+        items = [
+            _item("10", state="done"),
+            _item("12", state="waiting-blocked", depends_on=[["github", "maxharris1/factory", "110"]]),
+            _item("13", state="waiting-blocked", depends_on=[["github", "maxharris1/factory", "111"]]),
+            _item(
+                "14",
+                state="waiting-blocked",
+                depends_on=[
+                    ["github", "maxharris1/factory", "110"],
+                    ["github", "maxharris1/factory", "111"],
+                ],
+            ),
+            _item("15", state="waiting-blocked", depends_on=[["github", "owner/app", "88"]]),
+            _item("AUT-5", repo="owner/app", tracker="linear", state="done"),
+        ]
+        rows = [
+            _row("110", source="#10", pr="110", state="building"),
+            _row("111", source="#10", pr="111", state="building"),
+            _row("AUT-5", repo="Owner/App", source="AUT-5", pr="88", tracker="linear", state="building"),
+            _row("AUT-5-b", repo="Owner/App", source="AUT-5", pr="89", tracker="linear", state="building"),
+        ]
+        if reverse_rows:
+            rows = list(reversed(rows))
+
+        result = tree_tickets(items, rows, now=NOW)
+        by_key = {t["key"]: t for t in result}
+        assert by_key["maxharris1/factory#10"]["address"] == "maxharris1/factory#111"
+        assert by_key["maxharris1/factory#12"]["depends_on"] == ["maxharris1/factory#10"]
+        assert by_key["maxharris1/factory#13"]["depends_on"] == ["maxharris1/factory#10"]
+        assert by_key["maxharris1/factory#14"]["depends_on"] == ["maxharris1/factory#10"]
+        assert by_key["maxharris1/factory#15"]["depends_on"] == ["Owner/App#AUT-5"]
+
+    @pytest.mark.parametrize("reverse_rows", [False, True])
+    def test_depends_on_ignores_abandoned_pr_when_replacement_row_exists(self, reverse_rows: bool) -> None:
+        items = [
+            _item("10", state="done"),
+            _item("12", state="waiting-blocked", depends_on=[["github", "maxharris1/factory", "110"]]),
+            _item("13", state="waiting-blocked", depends_on=[["github", "maxharris1/factory", "111"]]),
+        ]
+        rows = [
+            _row("110", source="#10", pr="110", state="abandoned"),
+            _row("111", source="#10", pr="111", state="building"),
+        ]
+        if reverse_rows:
+            rows = list(reversed(rows))
+
+        result = tree_tickets(items, rows, now=NOW)
+        by_key = {t["key"]: t for t in result}
+        assert by_key["maxharris1/factory#10"]["address"] == "maxharris1/factory#111"
+        assert by_key["maxharris1/factory#12"]["depends_on"] == []
+        assert by_key["maxharris1/factory#13"]["depends_on"] == ["maxharris1/factory#10"]
+
+    @pytest.mark.parametrize("reverse_rows", [False, True])
+    def test_depends_on_resolves_non_preferred_github_ticket_id_when_shipped_row_wins(
+        self, reverse_rows: bool
+    ) -> None:
+        items = [
+            _item("10", state="done"),
+            _item("12", state="waiting-blocked", depends_on=[["github", "maxharris1/factory", "111"]]),
+            _item("13", state="waiting-blocked", depends_on=[["github", "maxharris1/factory", "110"]]),
+        ]
+        rows = [
+            _row("110", source="#10", pr="110", state="merged", shipped_at=NOW, shipped_how="merged"),
+            _row("111", source="#10", pr=None, state="building"),
+        ]
+        if reverse_rows:
+            rows = list(reversed(rows))
+
+        result = tree_tickets(items, rows, now=NOW)
+        by_key = {t["key"]: t for t in result}
+        assert by_key["maxharris1/factory#10"]["state"] == "done"
+        assert by_key["maxharris1/factory#10"]["address"] == "maxharris1/factory#110"
+        assert by_key["maxharris1/factory#12"]["depends_on"] == ["maxharris1/factory#10"]
+        assert by_key["maxharris1/factory#13"]["depends_on"] == ["maxharris1/factory#10"]
+
     def test_done_days_ago_counts_new_york_calendar_days(self) -> None:
         shipped_late_yesterday = datetime(2026, 12, 13, 23, 50, tzinfo=NY).timestamp()
         just_after_midnight = datetime(2026, 12, 14, 0, 10, tzinfo=NY).timestamp()

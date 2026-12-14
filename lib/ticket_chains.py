@@ -45,7 +45,7 @@ def _row_issue(row: Mapping[str, Any]) -> str:
     return str(row["ticket_id"])
 
 
-def _row_priority(row: Mapping[str, Any]) -> tuple[int, int]:
+def _row_priority(row: Mapping[str, Any]) -> tuple[int, int, str]:
     if row.get("state") == "abandoned":
         rank = 0
     elif row.get("shipped_how"):
@@ -53,7 +53,7 @@ def _row_priority(row: Mapping[str, Any]) -> tuple[int, int]:
     else:
         rank = 1
     tid = str(row.get("ticket_id") or "")
-    return (rank, int(tid) if tid.isdigit() else 0)
+    return (rank, int(tid) if tid.isdigit() else 0, tid)
 
 
 def _ny_date(value: object) -> date | None:
@@ -139,8 +139,10 @@ def tree_tickets(
         items_by_id[join_key] = item
 
     rows_by_id: dict[tuple[str, str], Mapping[str, Any]] = {}
+    rows_for_id: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     for row in rows:
         join_key = (str(row["repo"]).casefold(), _row_issue(row))
+        rows_for_id.setdefault(join_key, []).append(row)
         existing = rows_by_id.get(join_key)
         if existing is None:
             if join_key not in items_by_id:
@@ -163,9 +165,7 @@ def tree_tickets(
             continue
 
         repo_cf, issue = join_key
-        primary = row if row is not None else item
-        if primary is None:
-            continue
+        primary = row if row is not None else items_by_id[join_key]
         repo = str(primary["repo"])
         tracker = (row.get("tracker") if row is not None else None) or (
             item.get("tracker") if item is not None else None
@@ -197,12 +197,19 @@ def tree_tickets(
 
         if tracker == "linear":
             linear_by_key[issue] = None if issue in linear_by_key else key
-        if row is not None:
-            pr = row.get("pr")
-            if pr is not None and str(pr).strip():
-                by_pr.setdefault((repo_cf, str(pr).removeprefix("#")), key)
-            if tracker != "linear":
-                by_pr.setdefault((repo_cf, str(row["ticket_id"])), key)
+        for tracked_row in rows_for_id.get(join_key, ()):
+            if tracked_row.get("state") == "abandoned":
+                continue
+            pr = tracked_row.get("pr")
+            if pr is not None:
+                pr_text = str(pr).strip().removeprefix("#").strip()
+                if pr_text:
+                    by_pr.setdefault((repo_cf, pr_text), key)
+            row_tracker = tracked_row.get("tracker") or tracker
+            if row_tracker != "linear":
+                tid_text = str(tracked_row["ticket_id"]).strip().removeprefix("#").strip()
+                if tid_text:
+                    by_pr.setdefault((repo_cf, tid_text), key)
 
     for ticket, item in built:
         if item is None:
@@ -218,7 +225,7 @@ def tree_tickets(
                 continue
             ref_tracker, ref_repo, ref_key = ref
             ref_repo_cf = str(ref_repo).casefold()
-            norm_key = str(ref_key).removeprefix("#")
+            norm_key = str(ref_key).strip().removeprefix("#").strip()
             target = by_issue.get((ref_repo_cf, norm_key)) or by_pr.get((ref_repo_cf, norm_key))
             if target is None and ref_tracker == "linear":
                 target = linear_by_key.get(norm_key)
