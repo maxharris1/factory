@@ -1096,6 +1096,8 @@ def test_markdown_delimited_linear_issue_url_passes() -> None:
         ("Blocked by PR 34-36", "Blocked by", ("PR 34-36",)),
         ("Depends on PR 34/35", "Depends on", ("PR 34/35",)),
         ("Blocked by PR 34", "Blocked by", ("PR 34",)),
+        ("Blocked by open PR 34", "Blocked by", ("PR 34",)),
+        ("Blocked by PR **34**", "Blocked by", ("PR 34",)),
         ("Depends on: #12, PR 34 - 36", "Depends on", ("PR 34 - 36",)),
         ("Depends on: #12, PR 34..36", "Depends on", ("PR 34..36",)),
         ("Depends on: #12, PRs 34-36", "Depends on", ("PRs 34-36",)),
@@ -1204,6 +1206,33 @@ def test_prose_notes_with_numbers_on_gate_lines_do_not_false_positive(
     assert res.defects == ()
     assert res.dependencies == expected_deps == tuple(sorted(gates.blocked_by, key=Ref.sort_key))
     assert res.conflicts == expected_conflicts == tuple(sorted(gates.conflicts_with, key=Ref.sort_key))
+
+
+@pytest.mark.parametrize("field", ["Depends on", "Conflicts with"])
+@pytest.mark.parametrize("number", ["**34**", "`34`"])
+def test_formatted_pr_number_reports_missing_hash_without_adding_gate(field: str, number: str) -> None:
+    header = f"{field}: #12, PR {number}"
+    body = BUG_DRAFT.replace("Depends on: none", header) if field == "Depends on" else f"{header}\n{BUG_DRAFT}"
+    preview = _assert_parser_parity(body)
+
+    assert not preview.ok
+    assert [(d.code, d.field, d.value) for d in preview.defects] == [("bad-reference", field, "PR 34")]
+    assert "`#34`" in preview.defects[0].message
+    effective = (Ref("github", REPO, "12"),)
+    assert preview.dependencies == (effective if field == "Depends on" else ())
+    assert preview.conflicts == (effective if field == "Conflicts with" else ())
+
+
+def test_formatted_pr_references_preserve_valid_gates_and_ignore_prose() -> None:
+    body = BUG_DRAFT.replace("Depends on: none", "Depends on: PR **#12**, PR `owner/other#34`")
+    body += "\nExamples include Depends on: #56, PR **78** and Conflicts with: #90, PR `91`.\n"
+    body += "Depends on whether PR **78** lands.\nConflicts with the approach in PR `91`.\n"
+    preview = _assert_parser_parity(body)
+
+    assert preview.ok
+    assert preview.warnings == ()
+    assert preview.dependencies == (Ref("github", REPO, "12"), Ref("github", "owner/other", "34"))
+    assert preview.conflicts == ()
 
 
 def test_prefixed_bad_ref_alongside_prose_number_flags_only_bad_ref() -> None:

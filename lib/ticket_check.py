@@ -136,12 +136,11 @@ _SCHEMELESS_REF_URL = re.compile(
 )
 _PREFIXED_NUMBER_REF = re.compile(
     r"(?:^|(?<=[\s,;()\[\]]))[`'\"*_~<]*"
-    r"(?P<ref>"
-    r"(?:PRs?|pull\s+requests?|issues?)"
-    r"(?:\s*:\s*|\s+|-|(?=\d))"
+    r"(?:(?:open|draft)\s+)?"
+    r"(?P<prefix>(?:PRs?|pull\s+requests?|issues?)(?:\s*:\s*|\s+|-|(?=\d)))"
+    r"[`*_~]*"
     r"(?P<target>\d[^\s,;()\[\]`'\"<>]*"
-    r"(?:\s*(?:-|–|—|/|\.\.)\s*\d[^\s,;()\[\]`'\"<>]*)*)"
-    r")",
+    r"(?:\s*(?:-|–|—|/|\.\.)\s*\d[^\s,;()\[\]`'\"<>]*)*)",
     re.IGNORECASE,
 )
 _BARE_NUMBER_RANGE = re.compile(
@@ -756,13 +755,13 @@ def _looks_like_bare_gate_value(value: str) -> bool:
     if "#" in value or "github.com/" in value.lower():
         return True
     stripped_parens = _PARENS.sub(" ", value)
-    if _PREFIXED_NUMBER_REF.search(stripped_parens):
+    entries = _split_gate_entries(stripped_parens)
+    if any(_PREFIXED_NUMBER_REF.match(entry) for entry in entries):
         return True
     for raw in re.split(r"[\s,;()\[\]]+", value):
         token = raw.lstrip(_ENTRY_LEAD).rstrip(_ENTRY_TRAIL)
         if token and _SCHEMELESS_REF_URL.match(token):
             return True
-    entries = _split_gate_entries(stripped_parens)
     return bool(entries) and all(_bare_number_tokens(entry) for entry in entries)
 
 
@@ -1000,12 +999,8 @@ def _check_gate_references(
         return " "
 
     def _replace_prefixed_number(match: re.Match[str]) -> str:
-        raw_ref = match.group("ref")
-        raw_target = match.group("target")
-        target = raw_target.rstrip(_ENTRY_TRAIL)
-        trim = len(raw_target) - len(target)
-        token = raw_ref[:-trim] if trim else raw_ref
-        _record_number_entry(token, target)
+        target = match.group("target").rstrip(_ENTRY_TRAIL)
+        _record_number_entry(match.group("prefix") + target, target)
         return " "
 
     saw_none_entry = False
