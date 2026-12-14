@@ -238,13 +238,16 @@ qa upkeep-complete PASS_ID --result {clean,blocked,changed} --report TEXT [--cor
   Record the result. A changed result requires a PR number in the pass's
   repository. The pass stays open until the poller sees that PR close or merge.
 
-qa smoke --repo OWNER/NAME --runner NAME [--orch PATH]
+qa smoke --repo OWNER/NAME --runner NAME [--orch PATH] [--probe-project CHECKOUT]
   Check a host is ready for Live App QA before any real run: the project
   has a qa_storage entry, the runner answers a ping, the evidence root
   exists, and a synthetic result.json can be written and read back where
   the dashboard reads lane evidence. Removes everything it wrote, never
   creates the evidence root, posts no GitHub comment, signs no link and
   launches no lane. Prints one ok/fail line per check; exits 1 if any fail.
+  With --probe-project, run setup, boot, health and fixture loading from
+  CHECKOUT's committed HEAD in a disposable local-docker container. Enable
+  qa in factory.md and prepare the image locally. Only loopback is available.
 
 qa sweep --repo OWNER/NAME [--orch PATH] [--dry-run]
   Delete objects under qa/<name>/ in the project's qa_storage bucket whose

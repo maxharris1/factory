@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -317,6 +318,208 @@ def test_qa_smoke_argument_errors_exit_2(tmp_path: Path, capsys: pytest.CaptureF
     assert cli.main(["qa", "smoke", "--repo", "owner/repo", "--runner", "fake",
                      "--orch", str(tmp_path / "absent.yml")]) == 1
     assert "orch qa smoke: " in capsys.readouterr().err
+
+
+def probe_project(tmp_path: Path, **overrides: object) -> Path:
+    project = tmp_path / "product"
+    project.mkdir()
+    raw, _ = split_front_matter((ROOT / "examples/cleffy/factory.md").read_text())
+    front = yaml.safe_load(raw)
+    front["qa"] = {
+        "enabled": True,
+        "runners": ["local-docker"],
+        "local_docker": {"environment": "fixture:offline"},
+        "profile": "full-stack",
+        "setup": "test -f tracked && test ! -f untracked && test -z \"$PROBE_SECRET\" && touch prepared",
+        "lane": {
+            "boot": "test -f prepared && touch running",
+            "doctor": ["test -f running", "touch healthy"],
+            "base_url": "http://127.0.0.1:8080",
+        },
+        "fixtures": {"load": "test -f healthy && test ! -f seeded && touch seeded && echo PRIVATE"},
+        **overrides,
+    }
+    (project / "factory.md").write_text(f"---\n{yaml.safe_dump(front)}---\n")
+    (project / "tracked").touch()
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    subprocess.run(["git", "add", "."], cwd=project, check=True)
+    subprocess.run(["git", "-c", "user.name=qa", "-c", "user.email=qa@example.org", "commit", "-qm", "fixture"],
+                   cwd=project, check=True)
+    (project / "untracked").touch()
+    return project
+
+
+@pytest.fixture
+def probe_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
+    monkeypatch.setenv("PROBE_SECRET", "PRIVATE")
+    calls: list[str] = []
+    containers: dict[str, subprocess.Popen] = {}
+    run = subprocess.run
+
+    def docker(argv, **kwargs):
+        if argv[0] != "docker":
+            return run(argv, **kwargs)
+        calls.append(argv[1])
+        if argv[1] == "version":
+            return subprocess.CompletedProcess(argv, 0, "PRIVATE", "")
+        if argv[1] == "rm":
+            process = containers.pop(argv[-1])
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=2)
+            if getattr(request, "param", 0):
+                raise subprocess.CalledProcessError(1, argv, stderr=b"PRIVATE")
+            return subprocess.CompletedProcess(argv, 0)
+        assert argv[1] == "run"
+        assert {"--network=none", "--pull=never", "--rm", "fixture:offline"} <= set(argv)
+        assert not {"-v", "--volume", "--mount", "-e", "--env-file"} & set(argv)
+        name = argv[argv.index("--name") + 1]
+        assert 0 < kwargs["timeout"] <= lib.qa_smoke.PROBE_SECONDS
+        command = [argv[argv.index("--entrypoint") + 1], *argv[argv.index("fixture:offline") + 1:]]
+        with tempfile.TemporaryDirectory(dir=tmp_path) as workspace:
+            timeout = kwargs.pop("timeout")
+            process = subprocess.Popen(command, cwd=workspace, env={"PATH": os.defpath},
+                                       start_new_session=True, **kwargs)
+            containers[name] = process
+            stdout, _ = process.communicate(timeout=timeout)
+            containers.pop(name)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            return subprocess.CompletedProcess(argv, process.returncode, stdout)
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    yield calls
+    assert not containers
+
+
+def probe(orch: Path, project: Path) -> int:
+    return cli.main(["qa", "smoke", "--repo", "owner/repo", "--runner", "local-docker",
+                     "--orch", str(orch), "--probe-project", str(project)])
+
+
+def test_project_probe_repeats_in_a_clean_fixture(tmp_path, capsys, probe_docker):
+    root = tmp_path / "PRIVATE"
+    root.mkdir()
+    project = probe_project(tmp_path)
+    orch = smoke_orch(tmp_path, root)
+    before = _tree(project)
+    reports = []
+    for _ in range(2):
+        assert probe(orch, project) == 0
+        output = capsys.readouterr()
+        assert not output.err and "PRIVATE" not in output.out
+        reports.append(output.out)
+        assert [line.split(":")[0] for line in output.out.splitlines()] == [
+            "ok project", "ok runner", "ok evidence root", "ok evidence write",
+            "ok setup", "ok boot", "ok health", "ok seed",
+        ]
+        assert _tree(project) == before
+        assert not (root / "owner/repo/smoke").exists()
+    assert reports[0] == reports[1]
+    assert probe_docker.count("run") == 2
+
+
+@pytest.mark.parametrize("stage", ["setup", "boot", "health", "seed", "evidence root", "evidence write"])
+def test_project_probe_identifies_first_failure_and_skips_dependents(
+    tmp_path, capsys, probe_docker, monkeypatch, stage,
+):
+    root = tmp_path / "PRIVATE"
+    if stage != "evidence root":
+        root.mkdir()
+    if stage == "evidence write":
+        (root / ".staging").touch()
+    fail = "echo PRIVATE >&2; exit 7"
+    lane = {"base_url": "http://localhost:8080", "boot": "true", "doctor": ["true", "true"]}
+    overrides = {}
+    if stage == "setup":
+        overrides["setup"] = fail
+    if stage == "boot":
+        lane["boot"] = fail
+    if stage == "health":
+        lane["doctor"] = ["true", fail]
+        monkeypatch.setattr(lib.qa_smoke, "PROBE_SECONDS", 1)
+    if stage == "seed":
+        overrides["fixtures"] = {"load": fail}
+    project = probe_project(tmp_path, lane=lane, **overrides)
+    assert probe(smoke_orch(tmp_path, root), project) == 1
+    output = capsys.readouterr()
+    assert not output.err and "PRIVATE" not in output.out
+    assert f"first issue: {stage}:" in output.out
+    stages = ["evidence root", "evidence write", "setup", "boot", "health", "seed"]
+    for skipped in stages[stages.index(stage) + 1:]:
+        assert f"fail {skipped}: skipped (" in output.out
+    assert ("run" in probe_docker) == (not stage.startswith("evidence"))
+    assert not (root / "owner/repo/smoke").exists()
+
+
+@pytest.mark.parametrize("stage,probe_docker", [("setup", 0), ("health", 1)], indirect=["probe_docker"])
+def test_project_probe_timeout_removes_the_container(tmp_path, capsys, probe_docker, monkeypatch, stage):
+    hang = "echo PRIVATE; exec sleep 30"
+    lane = {"base_url": "http://localhost", "boot": "true", "doctor": [hang]}
+    project = probe_project(tmp_path, setup=hang if stage == "setup" else "true", lane=lane)
+    monkeypatch.setattr(lib.qa_smoke, "PROBE_SECONDS", 1)
+    assert probe(smoke_orch(tmp_path, tmp_path), project) == 1
+    output = capsys.readouterr()
+    assert "PRIVATE" not in output.out + output.err
+    assert f"first issue: {stage}: timed out" in output.out
+    assert f"fail seed: skipped ({stage} failed)" in output.out
+    assert probe_docker[-1] == "rm"
+    if stage == "health":
+        assert "cleanup failed" in output.out
+
+
+def test_project_probe_waits_for_a_foreground_server(tmp_path, capsys, probe_docker):
+    lane = {"boot": "sleep 0.4 && touch running && exec sleep 30",
+            "doctor": ["test -f running"], "base_url": "http://localhost"}
+    project = probe_project(tmp_path, lane=lane, fixtures={})
+    assert probe(smoke_orch(tmp_path, tmp_path), project) == 0
+    assert "ok seed: not configured" in capsys.readouterr().out
+
+
+def test_project_probe_waits_for_a_service_after_its_launcher_exits(tmp_path, capsys, probe_docker):
+    lane = {"boot": "(sleep 0.5 && touch running) >/dev/null 2>&1 &",
+            "doctor": ["test -f running", "touch healthy"], "base_url": "http://localhost"}
+    project = probe_project(tmp_path, lane=lane)
+    assert probe(smoke_orch(tmp_path, tmp_path), project) == 0
+    output = capsys.readouterr().out
+    assert "ok health: passed" in output
+    assert "ok seed: passed" in output
+    assert probe_docker == ["version", "run"]
+
+
+def test_project_probe_stops_an_unhealthy_service_at_the_deadline(tmp_path, capsys, probe_docker, monkeypatch):
+    lane = {"boot": "true", "doctor": ["echo PRIVATE; test -f never"], "base_url": "http://localhost"}
+    project = probe_project(tmp_path, lane=lane, fixtures={"load": "echo PRIVATE >&3; touch seeded"})
+    monkeypatch.setattr(lib.qa_smoke, "PROBE_SECONDS", 1)
+    assert probe(smoke_orch(tmp_path, tmp_path), project) == 1
+    output = capsys.readouterr()
+    assert "PRIVATE" not in output.out + output.err
+    assert "first issue: health: timed out, check qa.lane.doctor" in output.out
+    assert "fail seed: skipped (health failed)" in output.out
+    assert probe_docker[-1] == "rm"
+
+
+def test_project_probe_requires_enabled_qa_in_the_commit(tmp_path, capsys, probe_docker):
+    project = probe_project(tmp_path, enabled=False)
+    (project / "factory.md").write_text("PRIVATE")
+    assert probe(smoke_orch(tmp_path, tmp_path), project) == 1
+    output = capsys.readouterr()
+    assert "first issue: setup: check committed factory.md" in output.out
+    assert "fail boot: skipped (setup failed)" in output.out
+    assert "PRIVATE" not in output.out + output.err
+    assert probe_docker == ["version"]
+
+
+def test_project_probe_never_pings_a_cloud_runner(tmp_path, capsys, monkeypatch):
+    def forbidden(*args):
+        pytest.fail("offline probe contacted a cloud runner")
+
+    monkeypatch.setattr(qa_runners, "create_for_host", forbidden)
+    status = cli.main(["qa", "smoke", "--repo", "owner/repo", "--runner", "claude-cloud",
+                       "--orch", str(smoke_orch(tmp_path, tmp_path)), "--probe-project", str(tmp_path)])
+    assert status == 1
+    assert "first issue: runner: project probes require local-docker" in capsys.readouterr().out
 
 
 _PATH_LIST_KEYS = frozenset(

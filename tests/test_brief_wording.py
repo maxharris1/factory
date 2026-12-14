@@ -87,7 +87,7 @@ def test_a_blocked_brief_still_says_the_brief_wins_and_asks_for_no_title(case: s
 def test_the_plan_brief_says_the_parent_issue_closes_when_its_last_part_merges(name: str) -> None:
     text = dict(BRIEFS)[name]
     assert "closes this one" not in text
-    assert "The parent issue closes when its last part merges." in text
+    assert "the parent issue closes when its last part merges." in text
 
 
 @pytest.mark.parametrize("name", ["build-pre-ready#0", "fix-pre-ready#0"])
