@@ -1,0 +1,304 @@
+import hashlib
+import itertools
+import json
+import shutil
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from scripts import route_trial_report as rtr
+from tests.test_experiment_score import _cheaper
+from tests.test_experiment_spec import _valid_mapping
+
+ROOT = Path(__file__).resolve().parents[1]
+B = 1_800_000_000.0
+DAY = 86400.0
+INCUMBENT = "codex/gpt-x"
+ESTABLISHED = "claude/opus"
+NEW = "gemini/pro"
+FAMILIES = ("claude", "codex", "gemini", "cursor")
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+
+
+def _pin(route, *, since=B - 60 * DAY, **extra):
+    return {"route": route, "model_version": "m1", "prompt_version": "p1", "pinned_since": _iso(since), **extra}
+
+
+def _spec(**over):
+    base = {
+        "project": "acme/app",
+        "role": "reviewer",
+        "risk": "low",
+        "work_type": "feature",
+        "decision_date": _iso(B + 60 * DAY),
+        "minimum_gain": 0.1,
+        "independent_units": 30,
+        "maturity_days": 7,
+        "max_interval_width": 0.5,
+        "min_version_age_days": 14,
+        "safety": {"max_escape_rate": 0.0, "max_material_misses": 0},
+        "rollback": {"target": INCUMBENT, "procedure": "route every reviewer job to the incumbent"},
+        "incumbent": _pin(INCUMBENT),
+        "challengers": [_pin(ESTABLISHED, tier="established"), _pin(NEW, tier="new")],
+        "salt": "pilot-1",
+        "simulation_units": 10000,
+    }
+    base.update(over)
+    return base
+
+
+def _unit(route, wk, *, delivery="verified", verdict="approve", builder="cursor", judge=True, material=False,
+          model="m1", prompt="p1"):
+    scope = {"project": "acme/app", "role": "reviewer", "risk": "low", "task_class": "feature", "work_key": wk}
+    intake = {**scope, "route": route, "model_version": model, "prompt_version": prompt, "builder_family": builder}
+    run = {**scope, "attempt": 1, "at": B + 1, "assigned_route": route, "executed_route": route, "status": "complete",
+           "cost_usd": 1.0}
+    if verdict:
+        run["first_review_verdict"] = verdict
+    if delivery == "verified":
+        run.update(post_ship_source="clean-shipped", shipped_at=B + 100)
+    elif delivery == "escaped":
+        run.update(post_ship_source="regression-fix", shipped_at=B + 100)
+    elif delivery == "immature":
+        run.update(post_ship_source="clean-shipped", shipped_at=B + 59 * DAY)
+    elif delivery == "lost":
+        run["status"] = "failed"
+    assignment = {**scope, "attempt": 1, "at": B, "assigned_route": route, "status": "assigned",
+                  "attempt_id": f"a-{wk}"}
+    rows = [assignment, run]
+    family = next(f for f in FAMILIES if f not in (route.split("/")[0], builder))
+    judgments = [{"project": "acme/app", "work_key": wk, "family": family, "verdict": "approve",
+                  "material_miss": material}] if judge else []
+    return {"intake": [intake], "rows": rows, "judgments": judgments}
+
+
+def _evidence(*units):
+    out = {"intake": [], "rows": [], "judgments": []}
+    for unit in units:
+        for key in out:
+            out[key] += unit[key]
+    return out
+
+
+def _cohort(incumbent=(15, 15), established=(29, 1), **unit_kw):
+    units = []
+    for route, (verified, lost) in ((INCUMBENT, incumbent), (ESTABLISHED, established)):
+        for i in range(verified + lost):
+            units.append(_unit(route, f"{route}-{i}", delivery="verified" if i < verified else "lost", **unit_kw))
+    return units
+
+
+def _favorable():
+    return _evidence(*_cohort())
+
+
+def test_rehearsal_shows_every_stage_and_complete_favorable_evidence_simulates_80_20():
+    report = rtr.build(_spec(), _favorable())
+
+    assert report["rehearsal"]["stages"] == {
+        "intake": 60, "first_review": 60, "independent_judgment": 60, "mature_delivery": 60,
+    }
+    assert report["rehearsal"]["complete"] == 60
+    assert report["recommendation"] == "propose-mix", report["reasons"]
+    assert report["applied"] is False
+    sim = report["simulation"]
+    assert sim["planned"] == {"incumbent": 0.8, "established": 0.15, "new": 0.05}
+    assert all(abs(sim["drift"][tier]) <= 0.02 for tier in ("incumbent", "established", "new"))
+    assert sim["drift_exceeds"] == []
+    assert sim["cross_family_violations"] == 0
+    assert set(sim["routes"]) == {INCUMBENT, ESTABLISHED, NEW}
+    assert rtr.build(_spec(), _favorable())["simulation"] == sim
+
+
+def _drop_judgment(ev):
+    ev["judgments"].pop()
+
+
+def _drop_first_review(ev):
+    ev["rows"][-1].pop("first_review_verdict")
+
+
+def _orphan_judgment(ev):
+    ev["judgments"].append({"project": "acme/app", "work_key": "elsewhere", "family": "gemini", "material_miss": False})
+
+
+def _same_family_judge(ev):
+    ev["judgments"][0]["family"] = "codex"
+
+
+def _immature(ev):
+    ev.update(_evidence(*_cohort(), _unit(INCUMBENT, "late", delivery="immature")))
+
+
+@pytest.mark.parametrize(
+    ("mutate", "spec_over", "reason"),
+    [
+        (_drop_judgment, {}, "missing-evidence:independent_judgment"),
+        (_same_family_judge, {}, "missing-evidence:independent_judgment"),
+        (_drop_first_review, {}, "missing-evidence:first_review"),
+        (_orphan_judgment, {}, "disjoint-evidence"),
+        (None, {"independent_units": 40}, f"insufficient-independent-units:{ESTABLISHED}"),
+        (None, {"max_interval_width": 0.2}, f"wide-interval:{ESTABLISHED}"),
+        (None, {"incumbent": _pin(INCUMBENT, since=B + 55 * DAY)}, f"fresh-model-version:{INCUMBENT}"),
+        (_immature, {}, f"immature-follow-up:{INCUMBENT}"),
+    ],
+)
+def test_each_evidence_gap_withholds_the_recommendation(mutate, spec_over, reason):
+    evidence = _favorable()
+    if mutate:
+        mutate(evidence)
+    report = rtr.build(_spec(**spec_over), evidence)
+
+    assert report["recommendation"] == "withhold"
+    assert reason in report["reasons"]
+    assert report["simulation"] is None
+
+
+def test_no_evidence_withholds():
+    report = rtr.build(_spec(), {})
+    assert report["recommendation"] == "withhold"
+    assert "missing-evidence:intake" in report["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "reason"),
+    [
+        (_unit(ESTABLISHED, "breach", delivery="escaped"), f"mature-escape:{ESTABLISHED}"),
+        (_unit(NEW, "miss", material=True), f"material-miss:{NEW}"),
+    ],
+)
+def test_material_safety_breach_calls_for_rollback_despite_favorable_delivery(extra, reason):
+    report = rtr.build(_spec(), _evidence(*_cohort(), extra))
+
+    assert report["recommendation"] == "rollback"
+    assert reason in report["reasons"]
+    assert report["rollback"]["target"] == INCUMBENT
+    assert report["simulation"] is None
+
+
+def test_paired_shadow_advantage_warrants_a_primary_route_test_but_never_a_mix_change():
+    shadow = _valid_mapping(mode="replay")
+    shadow["sample_rule"]["min_units_per_arm"] = 5
+    shadow["primary_outcome"].update(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    report = rtr.build(_spec(shadow_experiment=shadow), {"shadow_pairs": _cheaper()})
+
+    assert report["identical_case"]["kind"] == "identical-case"
+    assert report["identical_case"]["verdict"] == "retain"
+    assert report["identical_case"]["warrants"] == "test-primary-route"
+    assert report["recommendation"] == "withhold"
+    assert report["simulation"] is None
+
+
+def test_faster_approval_alone_cannot_win():
+    units = [_unit(INCUMBENT, f"i{i}", verdict="revise") for i in range(30)]
+    units += [_unit(ESTABLISHED, f"e{i}", verdict="approve") for i in range(30)]
+    report = rtr.build(_spec(minimum_gain=0.15), _evidence(*units))
+
+    routes = report["assigned"]["routes"]
+    assert routes[ESTABLISHED]["not_decisive"]["first_approval_rate"] == 1.0
+    assert routes[INCUMBENT]["not_decisive"]["first_approval_rate"] == 0.0
+    assert report["recommendation"] == "keep-incumbent"
+    assert report["simulation"] is None
+    assert rtr.build(_spec(minimum_gain=0.05), _evidence(*units))["recommendation"] == "withhold"
+
+
+def test_configurable_challenger_split_with_deterministic_cross_family_placement():
+    spec = rtr.parse_spec(_spec(mix={"incumbent": 0.8, "established": 0.1, "new": 0.1}))
+    established = spec.tier("established")
+    open_sim = rtr.simulate_mix(spec, established, ["cursor"])
+    assert open_sim["planned"]["established"] == 0.1
+    assert all(abs(open_sim["drift"][t]) <= 0.02 for t in ("incumbent", "established", "new"))
+
+    constrained = rtr.simulate_mix(spec, established, ["codex", "cursor"])
+    assert constrained == rtr.simulate_mix(spec, established, ["cursor", "codex"])
+    assert constrained["cross_family_violations"] == 0
+    assert constrained["fallback"] > 0
+    assert "incumbent" in constrained["drift_exceeds"]
+    assert constrained["realized"]["incumbent"] == pytest.approx(0.4, abs=0.02)
+
+
+def test_observed_mix_reports_planned_and_realized_shares_fallback_and_drift():
+    report = rtr.build(_spec(), _favorable())
+    observed = report["observed_mix"]
+
+    assert observed["planned"]["incumbent"] == 0.8
+    assert observed["realized"]["incumbent"] == 0.5
+    assert observed["realized"]["established"] == 0.5
+    assert observed["drift"]["incumbent"] == pytest.approx(-0.3)
+    assert observed["fallback"] == 0
+    assert "incumbent" in observed["drift_exceeds"]
+    assert observed["cross_family_violations"] == 0
+
+
+def test_changed_model_or_prompt_starts_a_separate_comparison():
+    base = rtr.build(_spec(), _favorable())
+    changed = [_unit(ESTABLISHED, f"p2-{i}", delivery="lost", prompt="p2") for i in range(5)]
+    changed.append(_unit(ESTABLISHED, "m2", delivery="lost", model="m2"))
+    report = rtr.build(_spec(), _evidence(*_cohort(), *changed))
+
+    assert report["assigned"] == base["assigned"]
+    assert report["recommendation"] == base["recommendation"]
+    assert report["separate_comparisons"][f"{ESTABLISHED}|m1|p2"]["units"] == 5
+    assert report["separate_comparisons"][f"{ESTABLISHED}|m2|p1"]["units"] == 1
+
+
+def _tree(path):
+    return {
+        str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(path.rglob("*")) if p.is_file()
+    }
+
+
+def test_generating_and_repeating_the_report_writes_nothing(tmp_path):
+    shutil.copy(ROOT / "orch.yml", tmp_path / "orch.yml")
+    with sqlite3.connect(tmp_path / "orch.db") as db:
+        db.execute("CREATE TABLE jobs (id TEXT, route TEXT)")
+        db.execute("INSERT INTO jobs VALUES ('live-1', ?)", (INCUMBENT,))
+    (tmp_path / "spec.json").write_text(json.dumps(_spec()))
+    (tmp_path / "evidence.json").write_text(json.dumps(_favorable()))
+    before = _tree(tmp_path)
+
+    def run(*extra):
+        return subprocess.run(
+            [sys.executable, str(ROOT / "scripts/route_trial_report.py"), "--spec", "spec.json",
+             "--evidence", "evidence.json", *extra],
+            cwd=tmp_path, capture_output=True, text=True, check=True, env={"ORCH_DB": str(tmp_path / "orch.db")},
+        ).stdout
+
+    first, second = run("--json"), run("--json")
+    text = run()
+
+    assert first == second
+    assert json.loads(first)["recommendation"] == "propose-mix"
+    assert json.loads(first)["applied"] is False
+    assert "Recommendation: propose-mix" in text
+    assert _tree(tmp_path) == before
+
+
+def test_assignment_only_id_fallback_contributes_failed_spend_to_one_unit():
+    scope = {"project": "acme/app", "role": "reviewer", "risk": "low", "task_class": "feature", "work_key": "f1"}
+    assignment = {**scope, "attempt": 1, "at": B, "assigned_route": INCUMBENT, "status": "assigned", "attempt_id": "a1"}
+    failed = {**scope, "attempt": 1, "at": B + 1, "assigned_route": INCUMBENT, "executed_route": INCUMBENT,
+              "status": "failed", "cost_usd": 1.0}
+    fallback = {**scope, "attempt": 1, "at": B + 2, "assigned_route": ESTABLISHED, "executed_route": ESTABLISHED,
+                "fallback": True, "status": "complete", "cost_usd": 2.0, "first_review_verdict": "approve",
+                "post_ship_source": "clean-shipped", "shipped_at": B + 100}
+    intake = {**scope, "route": INCUMBENT, "model_version": "m1", "prompt_version": "p1", "builder_family": "cursor"}
+
+    for rows in itertools.permutations([assignment, failed, fallback]):
+        report = rtr.build(_spec(), {"intake": [intake], "rows": list(rows)})
+        unit, = report["units"]
+        assert (unit["known_cost_usd"], unit["retries"], unit["attempts"], unit["fell_back"]) == (3.0, 1, 2, True)
+        routes = report["assigned"]["routes"]
+        assert routes[INCUMBENT]["cost_usd"] == 3.0
+        assert routes[INCUMBENT]["retries"] == 1
+        assert routes[INCUMBENT]["fallback_units"] == 1
+        assert routes[ESTABLISHED]["cost_usd"] == 0.0
+        assert report["observed_mix"]["fallback"] == 1
