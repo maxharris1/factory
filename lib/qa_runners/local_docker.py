@@ -227,6 +227,17 @@ def write_lane_evidence(
 ) -> tuple[Path, Path]:
     import tarfile
 
+    qa_storage.check_id(run_id, "run_id")
+    if type(lane_no) is not int or lane_no < 1:
+        raise ValueError("lane_no must be a positive integer")
+    if "run_id" in result and result["run_id"] != run_id:
+        raise ValueError(f"result run_id {result['run_id']!r} does not match {run_id!r}")
+    if "lane" in result and (type(result["lane"]) is not int or result["lane"] != lane_no):
+        raise ValueError(f"result lane {result['lane']!r} does not match {lane_no!r}")
+    commit = result.get("commit")
+    if not isinstance(commit, str) or not _SHA.fullmatch(commit):
+        raise ValueError(f"result commit must be a 40-char lowercase hex sha: {commit!r}")
+
     evidence_dir = Path(evidence_dir)
     evidence_dir.mkdir(parents=True, exist_ok=True)
     artifacts: list[dict[str, object]] = []
