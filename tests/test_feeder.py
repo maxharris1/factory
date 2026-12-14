@@ -35,6 +35,7 @@ from lib.feeder import (
     go_state_for,
     plan_mode_for,
 )
+from lib.feeder.template import _pull_title, _start_commit_message
 from lib.feeder_gates import Progress, Ref, RefStatus
 from lib.followups import has_marker, split_parent
 from lib.github_actions import GhResult, GitHubReviewActions
@@ -2570,3 +2571,64 @@ def test_feeder_start_commit_uses_skip_checks_trailer(tmp_path: Path) -> None:
     assert message == "Start #42: Tighten CI\n\n\nskip-checks: true"
     assert skips_workflows(message)
     assert not has_bracket_directive(message)
+
+
+def test_feeder_neutralizes_ci_directive_in_ticket_title(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues["owner/app"] = [issue(42, title="Prevent [skip ci] inheritance")]
+
+    report = feeder.feed_once()
+
+    assert report.errors == 0
+    _, _, message = github.commits[0]
+    assert message == "Start #42: Prevent (skip ci) inheritance\n\n\nskip-checks: true"
+    assert skips_workflows(message)
+    assert not has_bracket_directive(message)
+    [pull] = github.pulls.values()
+    assert pull["title"] == "#42: Prevent (skip ci) inheritance"
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Prevent skip ci inheritance",
+        "[skip-ci]",
+        "[skip cis]",
+        "[ci]",
+        "(skip ci)",
+        "[skip ci",
+        "skip ci]",
+    ],
+)
+def test_start_commit_keeps_near_match_titles_unchanged(title: str) -> None:
+    ticket = issue(42, title=title)
+
+    assert _start_commit_message(ticket) == f"Start #42: {title}\n\n\nskip-checks: true"
+    assert _pull_title(ticket) == f"#42: {title}"
+
+
+@pytest.mark.parametrize(
+    ("ticket", "subject", "pull_title"),
+    [
+        (
+            issue(42, title="Don't [SKIP CI]; keep skip ci, [ci] & case!"),
+            "Start #42: Don't (SKIP CI); keep skip ci, [ci] & case!",
+            "#42: Don't (SKIP CI); keep skip ci, [ci] & case!",
+        ),
+        (
+            replace(issue(7, title="Stop [No Ci] leaks"), tracker="linear", key="ENG-7"),
+            "Start ENG-7: Stop (No Ci) leaks",
+            "ENG-7: Stop (No Ci) leaks",
+        ),
+        (
+            issue(42, title="Nested [[skip actions]]"),
+            "Start #42: Nested [(skip actions)]",
+            "#42: Nested [(skip actions)]",
+        ),
+    ],
+)
+def test_start_commit_keeps_identity_and_text_around_directive(
+    ticket: IntakeIssue, subject: str, pull_title: str
+) -> None:
+    assert _start_commit_message(ticket) == f"{subject}\n\n\nskip-checks: true"
+    assert _pull_title(ticket) == pull_title

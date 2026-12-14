@@ -148,7 +148,7 @@ _ISO_8601 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
-_CI_SKIP = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE)
+CI_SKIP_DIRECTIVE = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE)
 _SKIP_CHECKS = re.compile(r"^\s*skip-checks\s*:", re.IGNORECASE)
 _HTTP_STATUS = re.compile(r"\(HTTP ([0-9]{3})\)")
 _INCLUDED_STATUS = re.compile(r"^HTTP/\S+\s+([0-9]{3})\b")
@@ -2201,7 +2201,7 @@ def _object(value: object) -> dict[str, Any]:
 
 def _without_ci_skip(message: str) -> str:
     lines = (
-        " ".join(_CI_SKIP.sub("", line).split()) if _CI_SKIP.search(line) else line
+        " ".join(CI_SKIP_DIRECTIVE.sub("", line).split()) if CI_SKIP_DIRECTIVE.search(line) else line
         for line in message.splitlines()
         if _SKIP_CHECKS.match(line) is None
     )
