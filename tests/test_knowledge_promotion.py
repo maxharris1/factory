@@ -158,3 +158,56 @@ def test_authorized_correction_supersedes_with_lineage(registry: ProjectIdentity
     result = resolve_claims([old, new], registry=registry, query=query, now=T0 + timedelta(days=40))
     assert result.effective_for(KEY) == new
     assert [w.claim.claim_id for w in result.superseded] == [lesson.claim_id]
+
+
+def test_only_tickets_agreeing_on_the_behavior_count(registry: ProjectIdentityRegistry) -> None:
+    one = sighting(registry, "1")
+    keeps = "The parser keeps empty rows"
+    given = [one, sighting(registry, "2", text=keeps), sighting(registry, "3", text=keeps)]
+    result = propose(given, contracts=CONTRACTS)
+    [proposal] = result.proposals
+    assert (proposal.statement, proposal.ticket_ids) == (keeps, ("2", "3"))
+    assert one.observation.source.url not in [e.locator for e in proposal.evidence]
+    assert [(s.observation.claim_id, r) for s, r in result.local] == [(one.observation.claim_id, LocalReason.ISOLATED)]
+
+    pair = propose([one, sighting(registry, "2", text=keeps)], contracts=CONTRACTS)
+    assert pair.proposals == ()
+    assert [r for _, r in pair.local] == [LocalReason.ISOLATED] * 2
+
+
+def test_conflicting_recurring_behaviors_stay_local(registry: ProjectIdentityRegistry) -> None:
+    keeps = "The parser keeps empty rows"
+    given = [sighting(registry, "1"), sighting(registry, "2")]
+    given += [sighting(registry, t, text=keeps) for t in ("3", "4")]
+    result = propose(given, contracts=CONTRACTS)
+    assert result.proposals == ()
+    assert [r for _, r in result.local] == [LocalReason.CONFLICTING] * 4
+
+
+def test_proof_from_another_revision_does_not_count(registry: ProjectIdentityRegistry) -> None:
+    one, two = sighting(registry, "1"), sighting(registry, "2")
+    earlier = AcceptedHandoff("190", "builder", "https://github.com/acme/web/pull/2#issuecomment-190", T0, "b" * 40)
+    [old_proof] = claims_from_handoff(registry, "acme/web", "2", earlier, [Note("proof", "pytest passed")])
+    result = propose([one, replace(two, proof=old_proof)], contracts=CONTRACTS)
+    assert result.proposals == ()
+    assert dict((s.observation.claim_id, r) for s, r in result.local)[two.observation.claim_id] is LocalReason.UNPROVEN
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        lambda s: replace(s, proof=replace(s.proof, state=ClaimState.REVOKED)),
+        lambda s: replace(s, proof=replace(s.proof, state=ClaimState.EXPIRED)),
+        lambda s: replace(s, observation=replace(s.observation, state=ClaimState.REVOKED)),
+        lambda s: replace(s, observation=replace(s.observation, expires_at=T0 + timedelta(days=3))),
+        lambda s: replace(s, proof=replace(s.proof, expires_at=T0 + timedelta(days=3))),
+    ],
+    ids=["revoked-proof", "expired-state-proof", "revoked-observation", "expired-observation", "expired-proof"],
+)
+def test_inactive_or_expired_support_does_not_count(registry: ProjectIdentityRegistry, spoil) -> None:
+    one, two = sighting(registry, "1"), spoil(sighting(registry, "2"))
+    result = propose([one, two], contracts=CONTRACTS, now=T0 + timedelta(days=10))
+    assert result.proposals == ()
+    assert dict((s.observation.claim_id, r) for s, r in result.local)[two.observation.claim_id] is LocalReason.INACTIVE
+    before_expiry = propose([one, two], contracts=CONTRACTS, now=T0 + timedelta(days=2, hours=12))
+    assert len(before_expiry.proposals) == (1 if two.observation.state is two.proof.state is ClaimState.ACTIVE else 0)
