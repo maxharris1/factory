@@ -16,6 +16,7 @@ from lib.qa_fixture_db import (
     LaneHandle,
     aggregate,
     check,
+    check_record,
     claim,
     compare,
     evidence,
@@ -654,3 +655,27 @@ def test_evidence_cannot_overwrite_lane_state(tmp_path: Path, env: dict[str, str
     write_evidence(a, record, outside / "ev.json", env=env)
     write_evidence(a, record, outside / "ev.json", env=env)
     assert json.loads((outside / "ev.json").read_text())["lane"] == "lane-a"
+
+
+def test_check_record_validates_standalone_records() -> None:
+    valid = {
+        "lane": "lane-a",
+        "run_id": "run-1",
+        "tables": {"notes": {"before_rows": 0, "after_rows": None, "changed": True}},
+    }
+    check_record(valid)
+
+    bad = [
+        ["not", "a", "mapping"],
+        {**valid, "extra": 1},
+        {**valid, "lane": "../bad"},
+        {**valid, "run_id": 123},
+        {**valid, "tables": []},
+        {**valid, "tables": {"bad table": {"before_rows": 0, "after_rows": 0, "changed": False}}},
+        {**valid, "tables": {"notes": {"before_rows": -1, "after_rows": 0, "changed": False}}},
+        {**valid, "tables": {"notes": {"before_rows": True, "after_rows": 0, "changed": False}}},
+        {**valid, "tables": {"notes": {"before_rows": 0, "after_rows": 0, "changed": 1}}},
+    ]
+    for record in bad:
+        with pytest.raises(FixtureRefused, match="unapproved evidence"):
+            check_record(record)

@@ -265,11 +265,16 @@ def _write_outside_lanes(dest: Path, text: str) -> None:
         handle.write(text)
 
 
-def _check_evidence(handle: LaneHandle, record: Mapping[str, object]) -> None:
+def check_record(record: object) -> None:
+    if not isinstance(record, Mapping):
+        raise FixtureRefused("unapproved evidence: record is not a mapping")
     if set(record) != _EVIDENCE_KEYS:
         raise FixtureRefused(f"unapproved evidence: fields {sorted(map(str, record))}")
-    if (record["lane"], record["run_id"]) != (handle.lane, handle.run_id):
-        raise FixtureRefused("unapproved evidence: lane or run_id differs from the handle")
+    try:
+        check_id(record["lane"], "lane")
+        check_id(record["run_id"], "run_id")
+    except ValueError:
+        raise FixtureRefused("unapproved evidence: invalid lane or run_id") from None
     entries = record["tables"]
     if not isinstance(entries, Mapping):
         raise FixtureRefused("unapproved evidence: tables is not a mapping")
@@ -278,9 +283,18 @@ def _check_evidence(handle: LaneHandle, record: Mapping[str, object]) -> None:
             raise FixtureRefused("unapproved evidence: a table name is not a plain identifier")
         if not (isinstance(entry, Mapping) and set(entry) == _EVIDENCE_TABLE_KEYS):
             raise FixtureRefused(f"unapproved evidence: table entry {name!r}")
-        counts_ok = all(entry[key] is None or type(entry[key]) is int for key in ("before_rows", "after_rows"))
+        counts_ok = all(
+            entry[key] is None or (type(entry[key]) is int and entry[key] >= 0)
+            for key in ("before_rows", "after_rows")
+        )
         if not (counts_ok and type(entry["changed"]) is bool):
             raise FixtureRefused(f"unapproved evidence: table entry {name!r} holds a non-count value")
+
+
+def _check_evidence(handle: LaneHandle, record: Mapping[str, object]) -> None:
+    check_record(record)
+    if (record["lane"], record["run_id"]) != (handle.lane, handle.run_id):
+        raise FixtureRefused("unapproved evidence: lane or run_id differs from the handle")
 
 
 def _count(stat: TableStat | None) -> int | None:
