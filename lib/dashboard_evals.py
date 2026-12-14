@@ -11,7 +11,10 @@ KEEP of them into one bundle:
 
 `week` selects a single snapshot by YYYY-MM-DD. The release scorecard
 uses the newest selected report's whole-window totals for `project`
-(default "all"), with the report's baseline and comparison when present.
+(default "all"), with the report's baseline when present. The comparison
+is recomputed from those two totals, so a report saved before
+volume was compared per delivery never shows its total changes as per-delivery
+changes.
 Project-specific bundles omit global metrics, digest and model rows.
 The scorecard uses only the space left after the existing sections and weeks.
 
@@ -42,6 +45,8 @@ import re
 import stat
 from datetime import date
 from pathlib import Path
+
+from lib.eval_report import release_comparison
 
 SCHEMA = 1
 NAME = re.compile(r"^weekly-(\d{4}-\d{2}-\d{2})\.json$", re.ASCII)
@@ -274,22 +279,15 @@ def _v1_scorecard(report: object) -> dict | None:
     return None
 
 
-def _score_row(rows: object, project: str, *, total: bool) -> dict | None:
+def _score_row(rows: object, project: str) -> dict | None:
     if not isinstance(rows, list):
         raise ValueError("invalid scorecard rows")
     for row in rows:
-        if not isinstance(row, dict) or row.get("project") != project:
+        if not isinstance(row, dict) or row.get("project") != project or row.get("period") != "all":
             continue
-        if total:
-            if row.get("period") != "all":
-                continue
-            result = _project_fields(TOTAL, row)
-            if any(result[key]["label"] not in ("measured", "estimated", "unavailable") for key in SCORE_FIELDS):
-                raise ValueError("invalid scorecard label")
-        else:
-            result = _project_fields(COMPARISON, row)
-            if result["assessment"] not in ("unchanged", "insufficient", "regressed", "improved", "mixed"):
-                raise ValueError("invalid scorecard assessment")
+        result = _project_fields(TOTAL, row)
+        if any(result[key]["label"] not in ("measured", "estimated", "unavailable") for key in SCORE_FIELDS):
+            raise ValueError("invalid scorecard label")
         return result
     return None
 
@@ -301,7 +299,7 @@ def _release_scorecard(report: dict, project: str) -> dict:
         return result
     result.update(version=1, window=_window(report))
     try:
-        current = _score_row(card["rows"], project, total=True)
+        current = _score_row(card["rows"], project)
         if current is not None:
             result["current"] = current
         result["state"] = "no data" if current is None else "no baseline"
@@ -311,12 +309,11 @@ def _release_scorecard(report: dict, project: str) -> dict:
         if baseline is None:
             return {**result, "state": "unsupported baseline"}
         result["baseline_window"] = _window(report["baseline"])
-        before = _score_row(baseline["rows"], project, total=True)
+        before = _score_row(baseline["rows"], project)
         if before is not None:
             result["baseline"] = before
-        comparison = _score_row(card["comparison"], project, total=False)
-        if comparison is not None:
-            result.update(state="ok", comparison=comparison)
+        if current is not None or before is not None:
+            result.update(state="ok", comparison=release_comparison(current or {}, before or {}))
     except (KeyError, ValueError):
         result["state"] = "invalid"
     return result

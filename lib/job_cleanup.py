@@ -44,12 +44,13 @@ one: ssh, an agent, a sandboxed shell) could be in any job folder. So while one 
 folder is kept as held-open.
 
 The runner's checkout and start claim the job first under `flock` on
-`jobs/<job-id>.lock`: they touch `jobs/<job-id>.claimed` and move a
-set-aside folder back (lib/remote.py `_CLAIM`). Each move aside and each
-archive here holds the same lock. A device whose login PATH has no `flock`
-claims unlocked, so it removes nothing. A folder the host did not name is
-never touched; the host labels each one live, recent, retry-held or
-unknown.
+`jobs/<job-id>.lock` (or `python3` with `fcntl.flock` when `flock` is
+absent): they touch `jobs/<job-id>.claimed` and move a set-aside folder back
+(lib/remote.py `_CLAIM`). Each move aside and each archive here holds the
+same lock. A device whose login PATH has neither `flock` nor a working
+`python3` (`fcntl`) claims unlocked, so it removes nothing. A folder the
+host did not name is never touched; the host labels each one live, recent,
+retry-held or unknown.
 
 `orch cleanup run --bot <bot>` sweeps only the jobs that bot received, on
 that bot's targets, after a default 10 minute grace. Its plan names every id
@@ -741,8 +742,39 @@ def _changed_after(path: Path, when: float) -> bool:
         return False
 
 
+_SHUTIL_WHICH = shutil.which
+
+
+def _abs_path() -> str:
+    raw = os.environ.get("PATH")
+    if raw is None:
+        raw = os.defpath
+    return os.pathsep.join(
+        entry for entry in raw.split(os.pathsep) if os.path.isabs(entry)
+    )
+
+
+def _which_abs(name: str) -> str | None:
+    if shutil.which is _SHUTIL_WHICH:
+        path = _abs_path()
+        return shutil.which(name, path=path) if path else None
+    found = shutil.which(name)
+    return found if found and os.path.isabs(found) else None
+
+
 def runner_locks() -> bool:
-    return shutil.which("flock") is not None
+    if _which_abs("flock") is not None:
+        return True
+    python = _which_abs("python3")
+    if python is None:
+        return False
+    try:
+        return subprocess.run(
+            [python, "-c", "import fcntl"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False,
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def _still_the_lock_file(lock, path: Path) -> bool:

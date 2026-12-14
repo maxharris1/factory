@@ -140,10 +140,16 @@ def _eval_corpus(argv: list[str]) -> int:
         parser.add_argument("--since")
         parser.add_argument("--until")
         parser.add_argument("--cutoff")
+        parser.add_argument(
+            "--attempts-for", metavar="OWNER/REPO",
+            help="limit the cohort to this repository and include pre-ship prompt attempts and exposure coverage",
+        )
         parser.add_argument("--out", type=Path, required=True)
         args = parser.parse_args(argv[1:])
         try:
-            eval_corpus.export_cohort(args.db, args.out, args.since, args.until, args.cutoff)
+            eval_corpus.export_cohort(
+                args.db, args.out, args.since, args.until, args.cutoff, attempts_for=args.attempts_for
+            )
         except (EvalError, eval_corpus.EvalCorpusError, OSError, sqlite3.DatabaseError) as exc:
             print(str(exc), file=sys.stderr)
             return 1

@@ -2549,3 +2549,1049 @@ def test_a_held_approve_the_head_outruns_after_the_retry_still_gets_its_job(
     assert b.outcome(approve) == "approve-ci-red"
     assert _retry_outcome(b, "r1") == "queued-retry-review"
     assert b.queue.claim("codex") is not None
+
+
+def _retry_ctx(job: Job) -> dict[str, object]:
+    detail = json.loads(job.request.detail or "{}")
+    assert isinstance(detail.get("retry_context"), dict)
+    return detail["retry_context"]
+
+
+def test_retry_context_carries_valid_attempts_conditions_and_one_next_check(
+    tmp_path: Path,
+) -> None:
+    from lib.dispatch.retry import RetryAttempt, read_retry_context
+    from lib.handoff import parse_comment
+    from lib.job_state import record_job_event
+    from lib.queue import JobRequest
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    cancelled = b.queue.enqueue(
+        JobRequest(REPO, "42", "fix", "claude", "cancel-src", 60, head=sha(1)),
+        dedupe_key="test:cancelled-fix",
+    )
+    b.queue.cancel(cancelled.id, "superseded")
+    _stuck_fix_with_unsettled_failure(b, p)
+
+    fixes = [row for row in b.jobs("fix") if row["state"] != "cancelled"]
+    assert len(fixes) == 2
+    first_fix_id = fixes[0]["id"]
+    with b.queue.connect() as connection:
+        record_job_event(connection, first_fix_id, "dead", "worker exited", b.now[0])
+        connection.commit()
+
+    b.post(p, "retry-ctx", REASON, "grok-login")
+    comment = p.comments[-1]
+    supplied = [
+        RetryAttempt("ext-valid", "fix", sha(1), 1, 1, "failed", "runner-lost", recipient="claude"),
+        RetryAttempt(first_fix_id, "fix", sha(1), 1, 1, "failed", "supplied-should-lose"),
+        RetryAttempt("ext-bad-head", "fix", "not-a-sha", 1, 1, "failed", "dead"),
+        RetryAttempt("ext-bad-attempt", "fix", sha(1), 0, 1, "failed", "dead"),
+        RetryAttempt("ext-cancelled", "fix", sha(1), 1, 1, "cancelled", "cancelled"),
+    ]
+    handled, outcome = b.dispatcher.retry.record(
+        b.snapshot(p), comment, parse_comment(comment.body).as_dict(), prior_attempts=supplied
+    )
+
+    assert (handled, outcome) == (True, "queued-retry-fix")
+    ctx = read_retry_context(_retry_ctx(b.claim("claude")))
+    assert ctx is not None and ctx.version == 1 and ctx.head == sha(1)
+    by_id = {attempt.job_id: attempt for attempt in ctx.previous_attempts}
+    assert "ext-valid" in by_id and by_id[first_fix_id].cause == "dead"
+    assert cancelled.id not in by_id
+    assert not {"ext-bad-head", "ext-bad-attempt", "ext-cancelled"} & set(by_id)
+    assert "stuck-reason:job-failed-2" in ctx.changed_conditions
+    assert ctx.next_check.strip()
+
+
+def test_retry_context_next_check_differs_from_the_previous_retry(tmp_path: Path) -> None:
+    import re
+    from lib.dispatch.retry import read_retry_context
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    _stuck_fix_with_unsettled_failure(b, p)
+
+    checks: list[str] = []
+    for index in (1, 2, 3, 4, 5):
+        b.post(p, f"retry-{index}", REASON, "grok-login")
+        _stopped_poll(b)
+        assert b.outcome(f"retry-{index}") == "queued-retry-fix"
+        job = b.claim("claude")
+        ctx = read_retry_context(_retry_ctx(job))
+        assert ctx is not None and ctx.next_check.strip()
+        checks.append(ctx.next_check)
+        b.queue.finish(job.id, owner="claude", handoff_comment_id=None)
+        b.poll()
+        assert b.state("42")["stuck"] == 1
+
+    assert len(set(checks)) == 5
+    stripped = [re.sub(r"\s*\(check \d+\)$", "", check) for check in checks]
+    assert len(set(stripped)) == 5
+
+
+def test_moved_head_invalidates_earlier_success(tmp_path: Path) -> None:
+    from lib.dispatch.retry import read_retry_context
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    _stuck_by_grok(b, p)
+    ready = b.ready(p, sha(1))
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready)
+    _stopped_poll(b)
+
+    p.push(sha(2))
+    b.post(p, "retry-moved", REASON, "grok-login")
+    _stopped_poll(b)
+
+    assert b.outcome("retry-moved") == "queued-retry-build"
+    ctx = read_retry_context(_retry_ctx(b.claim("claude")))
+    assert ctx is not None and ctx.head == sha(2)
+    assert build.id in ctx.invalidated_successes
+    assert [a.state for a in ctx.previous_attempts if a.job_id == build.id] == ["invalidated"]
+    assert any(c == f"head-moved:{sha(1)}→{sha(2)}" for c in ctx.changed_conditions)
+    assert ctx.next_check.strip()
+
+
+def test_cancelled_work_does_not_resume_implicitly(tmp_path: Path) -> None:
+    from lib.handoff import parse_comment
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    b.finish("claude")
+    b.ready(p, p.head)
+    b.poll()
+    b.finish("codex")
+    b.revise(p, "1/3")
+    b.poll()
+    b.queue.cancel(b.jobs("fix")[-1]["id"], "superseded")
+    _stuck_by_grok(b, p)
+
+    b.post(p, "retry-cancelled", REASON, "grok-login")
+    _stopped_poll(b)
+    assert b.outcome("retry-cancelled") == "retried-no-job"
+    assert b.queue.claim("claude") is None and len(b.jobs("fix")) == 1
+
+    b_merged = Board(tmp_path / "merged")
+    p_merged = b_merged.open("43", sha(1))
+    b_merged.build_and_approve(p_merged)
+    assert p_merged.merged
+    with b_merged.queue.connect() as connection:
+        connection.execute(
+            "UPDATE ticket_state SET stuck = 1, stuck_reason = 't7-stuck' "
+            "WHERE repo = ? AND ticket_id = '43'",
+            (REPO.lower(),),
+        )
+        connection.commit()
+    b_merged.post(p_merged, "retry-merged", REASON, "grok-login")
+    comment = p_merged.comments[-1]
+    assert b_merged.dispatcher.retry.record(
+        b_merged.snapshot(p_merged), comment, parse_comment(comment.body).as_dict()
+    ) == (True, "rejected-retry-not-stuck")
+    assert b_merged.queue.claim("claude") is None and b_merged.queue.claim("codex") is None
+
+
+def test_retry_context_detects_harness_changed_and_unlanded_replan(tmp_path: Path) -> None:
+    from lib.dispatch.retry import RetryAttempt, changed_conditions, read_retry_context
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.factory = replace(b.factory, reviewer_harness="gemini")
+    conditions = changed_conditions(
+        (RetryAttempt("rev-1", "review", sha(1), 1, 1, "failed", "dead", recipient="codex"),),
+        b.snapshot(p),
+        "job-failed-2",
+    )
+    assert ("harness-changed:codex→gemini", "stuck-reason:job-failed-2") == conditions
+
+    b.go(p, "go-plan", state="planning")
+    b.poll()
+    plan = b.claim("claude")
+    b.queue.finish(plan.id, owner="claude", handoff_comment_id="missing-plan-comment")
+    b.post(p, "retry-unlanded", REASON, "grok-login")
+    b.poll()
+    assert b.outcome("retry-unlanded") == "queued-retry-plan"
+    ctx = read_retry_context(_retry_ctx(b.claim("claude")))
+    assert ctx is not None and [a.job_id for a in ctx.previous_attempts] == [plan.id]
+    assert ctx.next_check.strip()
+
+
+def test_read_retry_context_round_trip_and_strict_validation() -> None:
+    from lib.dispatch.retry import (
+        RetryAttempt,
+        RetryContext,
+        read_retry_context,
+        retry_context_record,
+    )
+
+    ctx = RetryContext(
+        head=sha(2),
+        previous_attempts=(
+            RetryAttempt("j1", "build", sha(1), 1, 1, "invalidated", "done", recipient="claude"),
+            RetryAttempt("j2", "fix", sha(2), 2, 2, "failed", "dead"),
+        ),
+        invalidated_successes=("j1",),
+        changed_conditions=(f"head-moved:{sha(1)}→{sha(2)}", "stuck-reason:job-failed-2"),
+        next_check="Re-run fix proof on " + sha(2),
+    )
+    raw = retry_context_record(ctx)
+    assert read_retry_context(raw) == ctx
+    for bad in (
+        "not-a-dict",
+        {**raw, "version": 2},
+        {**raw, "version": True},
+        {**raw, "head": "bad-head"},
+        {**raw, "next_check": "   "},
+        {**raw, "previous_attempts": [{**raw["previous_attempts"][0], "head": "not-hex"}]},
+        {**raw, "previous_attempts": [{**raw["previous_attempts"][0], "state": "cancelled"}]},
+    ):
+        assert read_retry_context(bad) is None
+
+
+@pytest.mark.parametrize("move_back", [False, True], ids=["at-result-head", "moved-back-to-start"])
+def test_completed_fix_uses_verified_result_head_for_invalidation(
+    tmp_path: Path, move_back: bool
+) -> None:
+    from lib.dispatch.retry import read_retry_context
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    ready_a = b.ready(p, sha(1), "ready-a")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_a)
+    b.poll()
+    review_a = b.claim("codex")
+    revise_a = b.revise(p, "1/3")
+    b.queue.finish(review_a.id, owner="codex", handoff_comment_id=revise_a)
+    b.poll()
+    fix = b.claim("claude")
+    assert (fix.request.action, fix.request.head) == ("fix", sha(1))
+    p.push(sha(2))
+    ready_b = b.ready(p, sha(2), "ready-b")
+    b.queue.finish(fix.id, owner="claude", handoff_comment_id=ready_b)
+    b.poll()
+    for _ in (1, 2):
+        b.fail("codex")
+        b.poll()
+        _stopped_poll(b)
+    assert b.state("42")["stuck_reason"] == "job-failed-2"
+
+    if move_back:
+        p.push(sha(1))
+    b.post(p, "retry-rev", REASON, "grok-login")
+    _stopped_poll(b)
+
+    assert b.outcome("retry-rev") == "queued-retry-review"
+    ctx = read_retry_context(_retry_ctx(b.claim("codex")))
+    assert ctx is not None
+    by_id = {attempt.job_id: attempt for attempt in ctx.previous_attempts}
+    assert by_id[fix.id].head == sha(2)
+    if move_back:
+        assert by_id[fix.id].state == "invalidated"
+        assert fix.id in ctx.invalidated_successes
+    else:
+        assert by_id[fix.id].state == "done"
+        assert fix.id not in ctx.invalidated_successes
+        assert build.id in ctx.invalidated_successes
+        assert review_a.id in ctx.invalidated_successes
+
+
+@pytest.mark.parametrize("move_back", [False, True], ids=["at-result-head", "moved-back-to-start"])
+def test_completed_update_uses_verified_result_head_for_invalidation(
+    tmp_path: Path, move_back: bool
+) -> None:
+    from lib.dispatch.retry import read_retry_context
+    from lib.update_check import UpdateClass
+
+    b = Board(tmp_path)
+    b.verdict = UpdateClass(False, "behavior changed")
+    p = b.open("42", sha(1))
+    b.build_and_approve(p, mergeable=False)
+    update = b.claim("claude")
+    assert (update.request.action, update.request.head) == ("update-from-main", sha(1))
+    p.push(sha(2))
+    ready_b = b.ready(p, sha(2), "ready-upd")
+    b.queue.finish(update.id, owner="claude", handoff_comment_id=ready_b)
+    b.poll()
+    for _ in (1, 2):
+        b.fail("codex")
+        b.poll()
+        _stopped_poll(b)
+    assert b.state("42")["stuck_reason"] == "job-failed-2"
+
+    if move_back:
+        p.push(sha(1))
+    b.post(p, "retry-upd-rev", REASON, "grok-login")
+    _stopped_poll(b)
+
+    assert b.outcome("retry-upd-rev") == "queued-retry-review"
+    ctx = read_retry_context(_retry_ctx(b.claim("codex")))
+    assert ctx is not None
+    by_id = {attempt.job_id: attempt for attempt in ctx.previous_attempts}
+    assert by_id[update.id].head == sha(2)
+    if move_back:
+        assert by_id[update.id].state == "invalidated"
+        assert update.id in ctx.invalidated_successes
+    else:
+        assert by_id[update.id].state == "done"
+        assert update.id not in ctx.invalidated_successes
+
+
+def test_changed_conditions_compares_against_actual_replay_recipient(tmp_path: Path) -> None:
+    from lib.dispatch.retry import read_retry_context
+
+    # Failed fix replay stays on claude even when live builder_harness switches to gemini.
+    b = Board(tmp_path / "fix-replay")
+    p = b.open("42", sha(1))
+    _stuck_fix_with_unsettled_failure(b, p)
+    b.factory = replace(b.factory, builder_harness="gemini")
+    b.post(p, "retry-fix", REASON, "grok-login")
+    _stopped_poll(b)
+    assert b.outcome("retry-fix") == "queued-retry-fix"
+    replayed_fix = b.claim("claude")
+    ctx_fix = read_retry_context(_retry_ctx(replayed_fix))
+    assert ctx_fix is not None
+    assert not any(c.startswith("harness-changed:") for c in ctx_fix.changed_conditions)
+
+    # Failed review replay switches to the live reviewer_harness, so harness-changed is reported.
+    b2 = Board(tmp_path / "review-replay")
+    p2 = b2.open("43", sha(1))
+    b2.go(p2, "go")
+    b2.poll()
+    b2.finish("claude")
+    b2.ready(p2, p2.head)
+    b2.poll()
+    for _ in (1, 2):
+        b2.fail("codex")
+        b2.poll()
+        _stopped_poll(b2)
+    b2.factory = replace(b2.factory, reviewer_harness="gemini")
+    b2.post(p2, "retry-rev", REASON, "grok-login")
+    _stopped_poll(b2)
+    assert b2.outcome("retry-rev") == "queued-retry-review"
+    replayed_rev = b2.claim("gemini")
+    ctx_rev = read_retry_context(_retry_ctx(replayed_rev))
+    assert ctx_rev is not None
+    assert "harness-changed:codex→gemini" in ctx_rev.changed_conditions
+
+
+def test_deferred_held_handoff_retry_preserves_supplied_prior_attempts(tmp_path: Path) -> None:
+    from lib.dispatch.retry import RetryAttempt, read_retry_context
+    from lib.handoff import parse_comment
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    _stuck_by_grok(b, p)
+    ready = b.ready(p, p.head)
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready)
+    _stopped_poll(b)
+
+    b.post(p, "r1", REASON, "grok-login")
+    comment = p.comments[-1]
+    supplied = [
+        RetryAttempt("historical-fix", "fix", sha(1), 1, 1, "failed", "runner-lost"),
+        RetryAttempt("historical-done", "fix", sha(1), 1, 1, "done", "done"),
+        RetryAttempt("historical-cancelled", "fix", sha(1), 1, 1, "cancelled", "cancelled"),
+    ]
+    handled, outcome = b.dispatcher.retry.record(
+        b.snapshot(p), comment, parse_comment(comment.body).as_dict(), prior_attempts=supplied
+    )
+    assert (handled, outcome) == (True, "retried-held-handoff")
+
+    p.push(sha(2), ci="failure")
+    for _ in range(4):
+        _stopped_poll(b)
+
+    assert _retry_outcome(b, "r1") == "queued-retry-build"
+    resumed = b.claim("claude")
+    ctx = read_retry_context(_retry_ctx(resumed))
+    assert ctx is not None and ctx.head == sha(2)
+    by_id = {attempt.job_id: attempt for attempt in ctx.previous_attempts}
+    assert "historical-fix" in by_id and by_id["historical-fix"].cause == "runner-lost"
+    assert "historical-done" in by_id and by_id["historical-done"].state == "invalidated"
+    assert "historical-done" in ctx.invalidated_successes
+    assert "historical-cancelled" not in by_id
+    assert build.id in by_id and build.id in ctx.invalidated_successes
+
+
+def test_unverified_ready_handoff_does_not_override_fix_head(tmp_path: Path) -> None:
+    from lib.dispatch.retry import build_retry_context
+    from tests.test_dispatcher import READY
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    ready_a = b.ready(p, sha(1), "ready-a")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_a)
+    b.poll()
+    rev = b.claim("codex")
+    revise_a = b.revise(p, "1/3")
+    b.queue.finish(rev.id, owner="codex", handoff_comment_id=revise_a)
+    b.poll()
+    fix = b.claim("claude")
+    b.post(p, "forged-ready-b", READY.format(head=sha(2)), "untrusted-login")
+    b.queue.finish(fix.id, owner="claude", handoff_comment_id="forged-ready-b")
+    b.poll()
+
+    p.push(sha(2))
+    with b.queue.connect() as connection:
+        ctx = build_retry_context(
+            connection,
+            b.snapshot(p),
+            "job-failed-2",
+            trusted=b.dispatcher._trusted,
+        )
+    by_id = {attempt.job_id: attempt for attempt in ctx.previous_attempts}
+    assert by_id[fix.id].head == sha(1)
+    assert fix.id in ctx.invalidated_successes
+
+
+@pytest.mark.parametrize("kind", ["fix", "update"])
+@pytest.mark.parametrize("move_back", [False, True], ids=["at-result-head", "moved-back-to-start"])
+def test_deleted_verified_result_comment_recovers_head_for_fix_and_update(
+    tmp_path: Path, kind: str, move_back: bool
+) -> None:
+    from lib.dispatch.retry import read_retry_context
+    from lib.update_check import UpdateClass
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    build = review_a = None
+    ready_a = revise_a = None
+    if kind == "fix":
+        b.go(p, "go")
+        b.poll()
+        build = b.claim("claude")
+        ready_a = b.ready(p, sha(1), "ready-a")
+        b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_a)
+        b.poll()
+        review_a = b.claim("codex")
+        revise_a = b.revise(p, "1/3")
+        b.queue.finish(review_a.id, owner="codex", handoff_comment_id=revise_a)
+        b.poll()
+        subject = b.claim("claude")
+        assert (subject.request.action, subject.request.head) == ("fix", sha(1))
+        ready_b = "ready-b"
+    else:
+        b.verdict = UpdateClass(False, "behavior changed")
+        b.build_and_approve(p, mergeable=False)
+        subject = b.claim("claude")
+        assert (subject.request.action, subject.request.head) == ("update-from-main", sha(1))
+        ready_b = "ready-upd"
+
+    p.push(sha(2))
+    b.ready(p, sha(2), ready_b)
+    b.queue.finish(subject.id, owner="claude", handoff_comment_id=ready_b)
+    b.poll()
+    for _ in (1, 2):
+        b.fail("codex")
+        b.poll()
+        _stopped_poll(b)
+    assert b.state("42")["stuck_reason"] == "job-failed-2"
+
+    removed = {cid for cid in (ready_a, revise_a, ready_b) if cid is not None}
+    p.comments[:] = [c for c in p.comments if c.id not in removed]
+    if move_back:
+        p.push(sha(1))
+    b.post(p, "retry-rev", REASON, "grok-login")
+    _stopped_poll(b)
+
+    assert b.outcome("retry-rev") == "queued-retry-review"
+    ctx = read_retry_context(_retry_ctx(b.claim("codex")))
+    assert ctx is not None
+    by_id = {attempt.job_id: attempt for attempt in ctx.previous_attempts}
+    assert by_id[subject.id].head == sha(2)
+    if move_back:
+        assert by_id[subject.id].state == "invalidated"
+        assert subject.id in ctx.invalidated_successes
+    else:
+        assert by_id[subject.id].state == "done"
+        assert subject.id not in ctx.invalidated_successes
+        if build is not None and review_a is not None:
+            assert by_id[build.id].head == sha(1)
+            assert by_id[review_a.id].head == sha(1)
+            assert build.id in ctx.invalidated_successes
+            assert review_a.id in ctx.invalidated_successes
+
+
+def test_unestablished_done_result_invalidates_success_even_at_start_head(
+    tmp_path: Path,
+) -> None:
+    from lib.dispatch.retry import RetryAttempt, build_retry_context
+    from tests.test_dispatcher import READY
+
+    # 1. Missing ready comment with no durable result SHA: must not retain done at start head A.
+    b = Board(tmp_path / "no-durable")
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    ready_a = b.ready(p, sha(1), "ready-a")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_a)
+    b.poll()
+    rev = b.claim("codex")
+    revise_a = b.revise(p, "1/3")
+    b.queue.finish(rev.id, owner="codex", handoff_comment_id=revise_a)
+    b.poll()
+    fix = b.claim("claude")
+    _stuck_by_grok(b, p)
+    p.push(sha(2))
+    ready_b = b.ready(p, sha(2), "ready-b")
+    b.queue.finish(fix.id, owner="claude", handoff_comment_id=ready_b)
+    _stopped_poll(b)
+    with b.queue.connect() as connection:
+        connection.execute(
+            "UPDATE job_events SET detail = ? WHERE job_id = ? AND event = 'handoff-verified'",
+            (f"comment {ready_b} checked", fix.id),
+        )
+        connection.commit()
+    p.comments[:] = [c for c in p.comments if c.id != ready_b]
+    for head in (sha(1), sha(2)):
+        p.push(head)
+        with b.queue.connect() as connection:
+            ctx = build_retry_context(
+                connection,
+                b.snapshot(p),
+                "t7-stuck",
+                prior_attempts=(RetryAttempt("ext-headless", "build", None, 1, 1, "done", "done"),),
+                trusted=b.dispatcher._trusted,
+            )
+        by_id = {attempt.job_id: attempt for attempt in ctx.previous_attempts}
+        assert by_id[fix.id].state == "invalidated"
+        assert fix.id in ctx.invalidated_successes
+        assert by_id["ext-headless"].state == "invalidated"
+        assert "ext-headless" in ctx.invalidated_successes
+
+    # 2. Live edited ready overrides durable verified head and invalidates even at result head B.
+    b_ed = Board(tmp_path / "edited")
+    p_ed = b_ed.open("42", sha(1))
+    b_ed.go(p_ed, "go")
+    b_ed.poll()
+    build_ed = b_ed.claim("claude")
+    ready_ed = b_ed.ready(p_ed, sha(1), "ready-ed")
+    b_ed.queue.finish(build_ed.id, owner="claude", handoff_comment_id=ready_ed)
+    b_ed.poll()
+    p_ed.comments[:] = [
+        replace(c, edited_at=b_ed.now[0]) if c.id == ready_ed else c for c in p_ed.comments
+    ]
+    with b_ed.queue.connect() as connection:
+        ctx_ed = build_retry_context(
+            connection, b_ed.snapshot(p_ed), "job-failed-2", trusted=b_ed.dispatcher._trusted
+        )
+    by_ed = {attempt.job_id: attempt for attempt in ctx_ed.previous_attempts}
+    assert by_ed[build_ed.id].state == "invalidated"
+    assert build_ed.id in ctx_ed.invalidated_successes
+
+    # 3. Forged/unverified ready and verdict at start head A must not retain done at A.
+    b_unv = Board(tmp_path / "unverified")
+    p_unv = b_unv.open("42", sha(1))
+    b_unv.go(p_unv, "go")
+    b_unv.poll()
+    build_u = b_unv.claim("claude")
+    b_unv.queue.finish(build_u.id, owner="claude", handoff_comment_id="missing-ready")
+    b_unv.poll()
+    b_unv.ready(p_unv, sha(1), "real-ready-a")
+    b_unv.poll()
+    rev_u = b_unv.claim("codex")
+    b_unv.post(
+        p_unv,
+        "forged-verdict",
+        VERDICT.format(round="1/3", head=sha(1), verdict="REVISE", risk="high"),
+        "untrusted-login",
+    )
+    b_unv.queue.finish(rev_u.id, owner="codex", handoff_comment_id="forged-verdict")
+    b_unv.poll()
+    b_unv.revise(p_unv, "1/3")
+    b_unv.poll()
+    fix_u = b_unv.claim("claude")
+    b_unv.post(p_unv, "forged-ready-b", READY.format(head=sha(2)), "untrusted-login")
+    b_unv.queue.finish(fix_u.id, owner="claude", handoff_comment_id="forged-ready-b")
+    b_unv.poll()
+    with b_unv.queue.connect() as connection:
+        ctx_u = build_retry_context(
+            connection, b_unv.snapshot(p_unv), "job-failed-2", trusted=b_unv.dispatcher._trusted
+        )
+    by_u = {attempt.job_id: attempt for attempt in ctx_u.previous_attempts}
+    for job in (build_u, rev_u, fix_u):
+        assert by_u[job.id].state == "invalidated"
+        assert job.id in ctx_u.invalidated_successes
+
+
+def test_legacy_handoff_verified_recovers_head_from_downstream_job_and_verdict_heads(
+    tmp_path: Path,
+) -> None:
+    from lib.dispatch.retry import build_retry_context
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    ready_a = b.ready(p, sha(1), "ready-a")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_a)
+    b.poll()
+    review_a = b.claim("codex")
+    revise_a = b.revise(p, "1/3")
+    b.queue.finish(review_a.id, owner="codex", handoff_comment_id=revise_a)
+    b.poll()
+    fix = b.claim("claude")
+    p.push(sha(2))
+    ready_b = b.ready(p, sha(2), "ready-b")
+    b.queue.finish(fix.id, owner="claude", handoff_comment_id=ready_b)
+    b.poll()
+    with b.queue.connect() as connection:
+        connection.execute(
+            "UPDATE job_events SET detail = 'comment legacy checked' WHERE event = 'handoff-verified'"
+        )
+        connection.commit()
+    p.comments[:] = [c for c in p.comments if c.id not in {ready_a, revise_a, ready_b}]
+
+    with b.queue.connect() as connection:
+        ctx_b = build_retry_context(
+            connection, b.snapshot(p), "job-failed-2", trusted=b.dispatcher._trusted
+        )
+    by_b = {attempt.job_id: attempt for attempt in ctx_b.previous_attempts}
+    assert by_b[fix.id].head == sha(2) and by_b[fix.id].state == "done"
+    assert fix.id not in ctx_b.invalidated_successes
+    assert by_b[review_a.id].head == sha(1) and by_b[review_a.id].state == "invalidated"
+    assert by_b[build.id].head == sha(1) and by_b[build.id].state == "invalidated"
+
+    p.push(sha(1))
+    with b.queue.connect() as connection:
+        ctx_a = build_retry_context(
+            connection, b.snapshot(p), "job-failed-2", trusted=b.dispatcher._trusted
+        )
+    by_a = {attempt.job_id: attempt for attempt in ctx_a.previous_attempts}
+    assert by_a[fix.id].head == sha(2) and by_a[fix.id].state == "invalidated"
+    assert fix.id in ctx_a.invalidated_successes
+    assert by_a[review_a.id].head == sha(1) and by_a[review_a.id].state == "done"
+    assert by_a[build.id].head == sha(1) and by_a[build.id].state == "done"
+
+
+def _seed_ticket_memory(
+    b: Board,
+    ticket_id: str,
+    notes: list[tuple[str, str]],
+    *,
+    head: str | None = None,
+    comment_id: str = "seed-handoff-1",
+) -> None:
+    from datetime import datetime, timezone
+
+    from lib import ticket_memory
+    from lib.knowledge_store import KnowledgeStore
+    from lib.orch_yml import Project
+    from lib.project_identity import ProjectIdentityRegistry
+
+    project = Project(repo=REPO, factory_ref="main")
+    b.dispatcher.wake_routes[REPO.lower()] = project
+    registry = ProjectIdentityRegistry.from_orch_projects([project])
+    handoff = ticket_memory.AcceptedHandoff(
+        comment_id=comment_id,
+        author="claude-login",
+        url=f"https://github.com/{REPO}/pull/{ticket_id}#issuecomment-{comment_id}",
+        accepted_at=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        head=head,
+    )
+    claims = ticket_memory.claims_from_handoff(
+        registry,
+        REPO,
+        ticket_id,
+        handoff,
+        [ticket_memory.Note(kind, text) for kind, text in notes],
+    )
+    ticket_memory.record(KnowledgeStore(b.dispatcher.state_path), claims)
+
+
+def test_replaying_a_retry_after_a_lost_response_creates_no_duplicate_job(tmp_path: Path) -> None:
+    from lib.dispatch.helpers import _scope
+    from lib.dispatch.retry import RetryAttempt, read_retry_context
+    from lib.handoff import parse_comment
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    _stuck_fix_with_unsettled_failure(b, p)
+    _seed_ticket_memory(
+        b,
+        "42",
+        [("next-check", "Confirm the head, check, attempt number and observed cause in the job record.")],
+        head=sha(1),
+    )
+
+    b.post(p, "retry-lost", REASON, "grok-login")
+    comment = p.comments[-1]
+    fields = parse_comment(comment.body).as_dict()
+    first_attempts = [
+        RetryAttempt("ext-first", "fix", sha(1), 1, 1, "failed", "runner-lost", recipient="claude"),
+    ]
+    second_attempts = [
+        RetryAttempt("ext-second", "fix", sha(1), 1, 1, "failed", "other-cause", recipient="claude"),
+    ]
+
+    write_label = b.dispatcher._write_state_label
+
+    def fail_after_commit(ticket, state) -> None:
+        raise RuntimeError("lost response after commit")
+
+    b.dispatcher._write_state_label = fail_after_commit
+    with pytest.raises(RuntimeError, match="lost response after commit"):
+        b.dispatcher.retry.record(b.snapshot(p), comment, fields, prior_attempts=first_attempts)
+    b.dispatcher._write_state_label = write_label
+
+    dedupe_key = f"retry:{_scope(REPO, '42')}:retry-lost"
+    gen_after_first = b.state("42")["generation"]
+    jobs_after_first = len(b.jobs())
+    with b.queue.connect() as connection:
+        events_after_first = connection.execute("SELECT COUNT(*) FROM job_events").fetchone()[0]
+        matching_first = connection.execute(
+            "SELECT id FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
+        ).fetchall()
+    assert len(matching_first) == 1
+
+    with b.queue.connect() as connection:
+        connection.execute("DELETE FROM handled_comments WHERE comment_id = 'retry-lost'")
+        connection.commit()
+    b.poll()
+    assert b.outcome("retry-lost") == "queued-retry-fix"
+
+    with b.queue.connect() as connection:
+        connection.execute("DELETE FROM handled_comments WHERE comment_id = 'retry-lost'")
+        connection.commit()
+    handled, outcome = b.dispatcher.retry.record(
+        b.snapshot(p), comment, fields, prior_attempts=second_attempts
+    )
+
+    assert (handled, outcome) == (True, "queued-retry-fix")
+    assert b.state("42")["generation"] == gen_after_first
+    assert len(b.jobs()) == jobs_after_first
+    with b.queue.connect() as connection:
+        events_after_replay = connection.execute("SELECT COUNT(*) FROM job_events").fetchone()[0]
+        matching_replay = connection.execute(
+            "SELECT id FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
+        ).fetchall()
+    assert events_after_replay == events_after_first
+    assert [row["id"] for row in matching_replay] == [matching_first[0]["id"]]
+
+    ctx = read_retry_context(_retry_ctx(b.claim("claude")))
+    assert ctx is not None
+    attempt_ids = {attempt.job_id for attempt in ctx.previous_attempts}
+    assert "ext-first" in attempt_ids
+    assert "ext-second" not in attempt_ids
+
+
+def test_replaying_a_stranded_retry_with_prior_attempts_requeues_once_with_inline_context(
+    tmp_path: Path,
+) -> None:
+    from lib.dispatch.retry import RetryAttempt, read_retry_context
+    from lib.handoff import parse_comment
+
+    b, p, _pool, job = _fix_running_on_pc(tmp_path / "requeue", answers=False)
+    with b.queue.connect() as connection:
+        raw_before = json.loads(
+            connection.execute("SELECT detail FROM jobs WHERE id = ?", (job.id,)).fetchone()[0]
+        )
+
+    b.post(p, "retry-stranded", REASON, "grok-login")
+    comment = p.comments[-1]
+    fields = parse_comment(comment.body).as_dict()
+    supplied = [
+        RetryAttempt("ext-stranded", "fix", sha(1), 1, 1, "failed", "runner-lost", recipient="claude"),
+    ]
+    handled, outcome = b.dispatcher.retry.record(
+        b.snapshot(p), comment, fields, prior_attempts=supplied
+    )
+
+    assert (handled, outcome) == (True, "queued-retry-stranded")
+    [row] = b.jobs("fix")
+    assert (row["id"], row["state"]) == (job.id, "queued")
+    with b.queue.connect() as connection:
+        raw_after = json.loads(
+            connection.execute("SELECT detail FROM jobs WHERE id = ?", (job.id,)).fetchone()[0]
+        )
+    if "spilled" in raw_before:
+        assert raw_after.get("spilled") == raw_before["spilled"]
+    ctx = read_retry_context(raw_after.get("retry_context"))
+    assert ctx is not None
+    assert "ext-stranded" in {attempt.job_id for attempt in ctx.previous_attempts}
+    assert _events(b, job.id).count("requeued-link-drop") == 1
+
+    with b.queue.connect() as connection:
+        connection.execute("DELETE FROM handled_comments WHERE comment_id = 'retry-stranded'")
+        connection.commit()
+    b.poll()
+    assert b.outcome("retry-stranded") == "queued-retry-stranded"
+    replay_handled, replay_outcome = b.dispatcher.retry.record(
+        b.snapshot(p),
+        comment,
+        fields,
+        prior_attempts=[
+            RetryAttempt("ext-ignored", "fix", sha(1), 1, 1, "failed", "other", recipient="claude"),
+        ],
+    )
+    assert (replay_handled, replay_outcome) == (True, "queued-retry-stranded")
+    assert [r["id"] for r in b.jobs("fix")] == [job.id]
+    assert _events(b, job.id).count("requeued-link-drop") == 1
+    with b.queue.connect() as connection:
+        raw_replayed = json.loads(
+            connection.execute("SELECT detail FROM jobs WHERE id = ?", (job.id,)).fetchone()[0]
+        )
+    replayed_ctx = read_retry_context(raw_replayed.get("retry_context"))
+    assert replayed_ctx == ctx
+
+    b_posted, p_posted, _pool_posted, posted_job = _fix_running_on_pc(
+        tmp_path / "posted", answers=False
+    )
+    p_posted.push(sha(2))
+    b_posted.ready(p_posted, p_posted.head, "posted-fix-ready")
+    b_posted.post(p_posted, "retry-posted", REASON, "grok-login")
+    posted_comment = p_posted.comments[-1]
+    posted_handled, posted_outcome = b_posted.dispatcher.retry.record(
+        b_posted.snapshot(p_posted),
+        posted_comment,
+        parse_comment(posted_comment.body).as_dict(),
+        prior_attempts=supplied,
+    )
+    assert (posted_handled, posted_outcome) == (True, "retried-stranded-posted")
+    assert _events(b_posted, posted_job.id).count("requeued-link-drop") == 0
+
+
+@pytest.mark.parametrize("case", ["no-registry", "registry-raises", "store-missing"])
+def test_missing_optional_history_preserves_refusal_and_resume(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib.dispatch.retry import RetryContext, read_retry_context
+    from lib.orch_yml import Project
+
+    def run_scenario(root: Path, configure) -> tuple[str | None, str | None, str | None, str | None, tuple[object, ...], RetryContext]:
+        b = Board(root)
+        configure(b)
+        p = b.open("42", sha(1))
+        b.go(p, "go")
+        b.poll()
+        build = b.claim("claude")
+
+        b.post(p, "retry-not-stuck", REASON, "grok-login")
+        b.poll()
+        not_stuck_outcome = b.outcome("retry-not-stuck")
+
+        _stuck_by_grok(b, p)
+        b.post(p, "retry-active", REASON, "grok-login")
+        _stopped_poll(b)
+        active_outcome = b.outcome("retry-active")
+
+        ready = b.ready(p, p.head)
+        b.queue.finish(build.id, owner="claude", handoff_comment_id=ready)
+        _stopped_poll(b)
+        b.post(p, "r1", REASON, "grok-login")
+        _stopped_poll(b)
+        held_outcome = b.outcome("r1")
+
+        p.push(sha(2), ci="failure")
+        for _ in range(4):
+            _stopped_poll(b)
+        resumed_outcome = _retry_outcome(b, "r1")
+        row = b.state("42")
+        state = (row["workflow_state"], row["stuck"], row["stuck_reason"], row["generation"])
+        resumed = b.claim("claude")
+        ctx = read_retry_context(_retry_ctx(resumed))
+        assert ctx is not None
+        normalized = replace(
+            ctx,
+            previous_attempts=tuple(
+                replace(item, job_id="<build-id>" if item.job_id == build.id else item.job_id)
+                for item in ctx.previous_attempts
+            ),
+            invalidated_successes=tuple(
+                "<build-id>" if item == build.id else item for item in ctx.invalidated_successes
+            ),
+        )
+        return not_stuck_outcome, active_outcome, held_outcome, resumed_outcome, state, normalized
+
+    baseline = run_scenario(tmp_path / "baseline", lambda _b: None)
+
+    def configure_case(b: Board) -> None:
+        if case == "no-registry":
+            b.dispatcher.wake_routes.clear()
+        elif case == "registry-raises":
+            def boom(_ticket):
+                raise RuntimeError("registry unavailable")
+
+            monkeypatch.setattr(b.dispatcher, "_memory_registry", boom)
+        elif case == "store-missing":
+            b.dispatcher.wake_routes[REPO.lower()] = Project(repo=REPO, factory_ref="main")
+            with b.queue.connect() as connection:
+                connection.execute("DROP TABLE IF EXISTS knowledge_claims")
+                connection.execute("DROP TABLE IF EXISTS knowledge_meta")
+                connection.commit()
+
+    actual = run_scenario(tmp_path / case, configure_case)
+
+    assert actual[:4] == (
+        "rejected-retry-not-stuck",
+        "rejected-retry-job-active",
+        "retried-held-handoff",
+        "queued-retry-build",
+    )
+    assert actual == baseline
+
+
+def test_ticket_memory_steers_next_check_and_stays_out_of_review_retries(tmp_path: Path) -> None:
+    from lib.dispatch.retry import build_retry_context, next_check, read_retry_context
+
+    b_fix = Board(tmp_path / "fix")
+    p_fix = b_fix.open("42", sha(1))
+    _stuck_fix_with_unsettled_failure(b_fix, p_fix)
+    with b_fix.queue.connect() as connection:
+        baseline_fix_ctx = build_retry_context(
+            connection,
+            b_fix.snapshot(p_fix),
+            "job-failed-2",
+            step_action="fix",
+            recipient="claude",
+            trusted=b_fix.dispatcher._trusted,
+        )
+    first_fix_check = baseline_fix_ctx.next_check
+    second_fix_check = next_check(
+        baseline_fix_ctx.previous_attempts,
+        b_fix.snapshot(p_fix),
+        {first_fix_check},
+        step_action="fix",
+    )
+    seeded_fix = {first_fix_check, second_fix_check}
+    _seed_ticket_memory(
+        b_fix,
+        "42",
+        [("failed-approach", first_fix_check), ("next-check", second_fix_check)],
+        head=sha(1),
+    )
+
+    b_fix.post(p_fix, "retry-fix-mem", REASON, "grok-login")
+    _stopped_poll(b_fix)
+    assert b_fix.outcome("retry-fix-mem") == "queued-retry-fix"
+    fix_job = b_fix.claim("claude")
+    fix_ctx = read_retry_context(_retry_ctx(fix_job))
+    assert fix_ctx is not None
+    assert fix_ctx.next_check not in seeded_fix
+
+    b_build = Board(tmp_path / "build")
+    p_build = b_build.open("42", sha(1))
+    b_build.go(p_build, "go")
+    b_build.poll()
+    build = b_build.claim("claude")
+    _stuck_by_grok(b_build, p_build)
+    ready = b_build.ready(p_build, p_build.head)
+    b_build.queue.finish(build.id, owner="claude", handoff_comment_id=ready)
+    _stopped_poll(b_build)
+    b_build.post(p_build, "retry-build-mem", REASON, "grok-login")
+    _stopped_poll(b_build)
+    assert b_build.outcome("retry-build-mem") == "retried-held-handoff"
+    p_build.push(sha(2), ci="failure")
+    with b_build.queue.connect() as connection:
+        baseline_build_ctx = build_retry_context(
+            connection,
+            b_build.snapshot(p_build),
+            "t7-stuck",
+            step_action="build",
+            recipient="claude",
+            trusted=b_build.dispatcher._trusted,
+        )
+    first_build_check = baseline_build_ctx.next_check
+    second_build_check = next_check(
+        baseline_build_ctx.previous_attempts,
+        b_build.snapshot(p_build),
+        {first_build_check},
+        step_action="build",
+    )
+    seeded_build = {first_build_check, second_build_check}
+    _seed_ticket_memory(
+        b_build,
+        "42",
+        [("failed-approach", first_build_check), ("next-check", second_build_check)],
+        head=sha(2),
+    )
+    for _ in range(4):
+        _stopped_poll(b_build)
+    assert _retry_outcome(b_build, "retry-build-mem") == "queued-retry-build"
+    build_job = b_build.claim("claude")
+    build_ctx = read_retry_context(_retry_ctx(build_job))
+    assert build_ctx is not None
+    assert build_ctx.next_check not in seeded_build
+    build_detail = json.loads(build_job.request.detail or "{}")
+    assert any(
+        note["text"] == second_build_check
+        for note in build_detail["role_context"]["memory_notes"]
+    )
+
+    b_rev = Board(tmp_path / "review")
+    p_rev = b_rev.open("42", sha(1))
+    b_rev.go(p_rev, "go")
+    b_rev.poll()
+    b_rev.finish("claude")
+    b_rev.ready(p_rev, p_rev.head)
+    b_rev.poll()
+    for _ in (1, 2):
+        b_rev.fail("codex")
+        b_rev.poll()
+        _stopped_poll(b_rev)
+    assert b_rev.state("42")["stuck_reason"] == "job-failed-2"
+    p_rev.push(sha(2))
+
+    rev_note_a = "Builder failed approach: patched parser regex directly"
+    rev_note_b = "Builder next check: inspect flaky fixture ordering"
+    _seed_ticket_memory(
+        b_rev,
+        "42",
+        [("failed-approach", rev_note_a), ("next-check", rev_note_b)],
+        head=sha(2),
+    )
+    b_rev.post(p_rev, "retry-rev-mem", REASON, "grok-login")
+    _stopped_poll(b_rev)
+    assert b_rev.outcome("retry-rev-mem") == "queued-retry-review"
+    rev_job = b_rev.claim("codex")
+    raw_rev_detail = rev_job.request.detail or ""
+    assert rev_note_a not in raw_rev_detail
+    assert rev_note_b not in raw_rev_detail
+    assert "memory_notes" not in raw_rev_detail
+
+    with b_rev.queue.connect() as connection:
+        rev_baseline = build_retry_context(
+            connection,
+            b_rev.snapshot(p_rev),
+            "job-failed-2",
+            step_action="review",
+            recipient="codex",
+            trusted=b_rev.dispatcher._trusted,
+        )
+    _seed_ticket_memory(
+        b_rev,
+        "42",
+        [("next-check", rev_baseline.next_check)],
+        head=sha(2),
+        comment_id="seed-handoff-2",
+    )
+    recalled_rev = b_rev.dispatcher.retry._recall_memory(b_rev.snapshot(p_rev))
+    assert recalled_rev is not None
+    with b_rev.queue.connect() as connection:
+        rev_with_memory = build_retry_context(
+            connection,
+            b_rev.snapshot(p_rev),
+            "job-failed-2",
+            memory=recalled_rev,
+            step_action="review",
+            recipient="codex",
+            trusted=b_rev.dispatcher._trusted,
+        )
+    assert rev_with_memory.next_check == rev_baseline.next_check

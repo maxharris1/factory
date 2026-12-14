@@ -18,7 +18,9 @@ from lib.eval_report import (
     CHART_TRANSITIONS,
     NO_RATIO,
     EvalError,
+    Metrics,
     ModelScorecardRow,
+    _scorecard_comparison,
     build_metrics,
     build_report,
     percentile,
@@ -2434,3 +2436,72 @@ def test_legacy_gemini_tokens_cached_gt_in_normalized_across_metrics(tmp_path: P
     [sc] = report.model_scorecard
     assert sc.avg_total_tokens == (350_000 + 10_000 + 400_000 + 20_000) / 2
 
+
+
+def _cell(value, covered, total, label="measured"):
+    return {"value": value, "label": label, "covered": covered, "total": total}
+
+
+def _release_row(delivered, approved, cost, tokens, *, failed=0, escapes=0, measured=None, escalations=0):
+    outcomes = delivered + failed
+    measured = outcomes if measured is None else measured
+    row = {
+        "project": "all",
+        "period": "all",
+        "outcomes": outcomes,
+        "verified_delivery": _cell(round(delivered / outcomes, 4) if outcomes else None, outcomes, outcomes),
+        "first_review_approve": _cell(round(approved / delivered, 4) if delivered else None, delivered, delivered),
+        "escape_rate": _cell(round(escapes / delivered, 4) if delivered else None, delivered, delivered),
+        "escalations": _cell(escalations, outcomes, outcomes),
+        "tokens_measured": _cell(tokens * measured, measured, outcomes),
+        "cost_usd_measured": _cell(cost * measured, measured, outcomes),
+        "tokens_estimated": _cell(None, 0, outcomes, "unavailable"),
+        "cost_usd_estimated": _cell(None, 0, outcomes, "unavailable"),
+    }
+    return Metrics(values=(), release_scorecard={"version": 1, "rows": [row]})
+
+
+def test_release_comparison_compares_volume_per_delivered_outcome() -> None:
+    baseline = _release_row(4, 2, 1.0, 1500)
+    for current in (_release_row(2, 2, 1.5, 2000), _release_row(4, 4, 1.5, 2000)):
+        [row] = _scorecard_comparison(current, baseline)
+        assert row["delta"]["cost_usd_measured"] == 0.5
+        assert row["delta"]["tokens_measured"] == 500
+        assert row["delta"]["first_review_approve"] == 0.5
+        assert row["assessment"] == "mixed"
+
+
+def test_release_comparison_charges_failed_work_to_delivered_outcomes() -> None:
+    baseline = _release_row(4, 2, 1.0, 1000, escalations=4)
+    [row] = _scorecard_comparison(_release_row(2, 1, 1.0, 1000, failed=2, escalations=2), baseline)
+    assert row["delta"]["cost_usd_measured"] == 1.0
+    assert row["delta"]["tokens_measured"] == 1000
+    assert row["delta"]["escalations"] == 0
+    assert row["assessment"] == "regressed"
+
+
+@pytest.mark.parametrize(
+    "current",
+    [
+        _release_row(0, 0, 0.5, 500, failed=0),
+        _release_row(4, 4, 0.5, 500, measured=3),
+    ],
+    ids=["zero-deliveries", "partial-coverage"],
+)
+def test_release_comparison_withholds_unit_savings_without_a_basis(current) -> None:
+    [row] = _scorecard_comparison(current, _release_row(4, 2, 1.0, 1500))
+    assert row["delta"]["cost_usd_measured"] is None
+    assert row["delta"]["tokens_measured"] is None
+    assert row["assessment"] != "improved"
+
+
+@pytest.mark.parametrize(
+    ("current", "assessment"),
+    [
+        (_release_row(4, 2, 1.0, 1500, escapes=1), "regressed"),
+        (_release_row(4, 3, 0.75, 1000), "improved"),
+    ],
+)
+def test_release_comparison_keeps_escape_regression_and_real_savings(current, assessment) -> None:
+    [row] = _scorecard_comparison(current, _release_row(4, 2, 1.0, 1500))
+    assert row["assessment"] == assessment

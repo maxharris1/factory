@@ -61,13 +61,16 @@ class GuidanceIndex:
 
 
 def _git(checkout: Path, *args: str) -> bytes:
-    result = subprocess.run(
-        [
-            "git", "-C", str(checkout), "-c", "protocol.allow=never",
-            "--no-replace-objects", "--literal-pathspecs", *args,
-        ],
-        stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
-    )
+    try:
+        result = subprocess.run(
+            [
+                "git", "-C", str(checkout), "-c", "protocol.allow=never",
+                "--no-replace-objects", "--literal-pathspecs", *args,
+            ],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"cannot read trusted guidance with git {args[0]}") from exc
     if result.returncode:
         raise ValueError(f"cannot read trusted guidance with git {args[0]}")
     return result.stdout

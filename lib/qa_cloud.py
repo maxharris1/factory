@@ -1115,6 +1115,7 @@ def render_comment(
     attempt: int,
     lanes: Sequence[tuple[LaneRow, str]],
     evidence_url: str | None = None,
+    exploration: Sequence[str] = (),
 ) -> str:
     fields = [
         "kind=qa", f"from={ORCHESTRATOR}", "role=qa", f"head={detail.head}", f"result={decision.result}",
@@ -1144,6 +1145,7 @@ def render_comment(
             "Lanes:\n"
             + "\n".join(f"- lane {row.lane_no} ({row.kind}): {row.agent_url} {info}" for row, info in lanes)
         )
+    parts.extend(exploration)
     if evidence_url:
         parts.append(f"Evidence: {evidence_url}")
     parts.append(f"<!-- qa-run {detail.run_id} -->")
@@ -1615,16 +1617,21 @@ class QaWorker:
             )
         return "launched"
 
-    def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
+    def _lane_inputs(
+        self, plan: RunPlan, row: LaneRow, runner: str, exploration: qa_exploration.Config | None
+    ) -> tuple[tuple[Scenario, ...], EnvironmentManifest | None, qa_exploration.Offer | qa_exploration.Unavailable]:
         manifest = self.environment_manifest(plan, row, runner) if self.environment_manifest is not None else None
-        view = scoped = None
         if manifest is not None:
-            scoped = scope_for_lane(
+            manifest = scope_for_lane(
                 manifest, lane=row.lane_id, run_id=row.run_id, runner=runner, origin="dispatched",
                 env=self.environ, queue_db=self.queue.path,
             )
-            view = scoped.lane_view()
         scenarios = tuple(_scenario(plan.detail.live[item]) for item in row.scenarios)
+        offer = qa_exploration.offer(exploration, scenarios, manifest, plan.qa, kind=row.kind)
+        return scenarios, manifest, offer
+
+    def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
+        scenarios, manifest, offer = self._lane_inputs(plan, row, runner, qa_exploration.config(plan.detail.exploration))
         links = links_for_lane(
             row.run_id, row.lane_no, pack_ids(scenarios), plan.qa.timeout_minutes * 60,
             storage=self.storage(plan.repo), repo=plan.repo,
@@ -1644,14 +1651,11 @@ class QaWorker:
             evidence=plan.qa.evidence,
             links=links,
             design_refs=plan.detail.design_refs,
-            environment_manifest=view,
+            environment_manifest=manifest.lane_view() if manifest is not None else None,
             knowledge=plan.detail.knowledge,
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
         brief = render_qa_brief(facts, runner)
-        offer = qa_exploration.offer(
-            qa_exploration.config(plan.detail.exploration), scenarios, scoped, plan.qa, kind=row.kind
-        )
         if isinstance(offer, qa_exploration.Offer):
             brief = qa_exploration.with_exploration(
                 brief, qa_exploration.brief_section(offer, plan.qa.timeout_minutes)
@@ -2029,6 +2033,23 @@ class QaWorker:
             _relaunch(connection, row, self.queue.now())
             connection.commit()
 
+    def _exploration_blocks(self, plan: RunPlan, rows: Sequence[LaneRow]) -> tuple[str, ...]:
+        config = qa_exploration.config(plan.detail.exploration)
+        if config is None or self.environment_manifest is None:
+            return ()
+        blocks = []
+        for row in head_lanes(rows):
+            try:
+                _, _, offer = self._lane_inputs(plan, row, row.runner, config)
+                if not isinstance(offer, qa_exploration.Offer):
+                    continue
+                folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
+                record = qa_exploration.read(folder, offer, run_id=row.run_id, lane=row.lane_no, commit=row.commit)
+                blocks.append(qa_exploration.render(record, lane=row.lane_no))
+            except Exception as exc:
+                self.log(f"qa exploration {row.run_id} lane {row.lane_no}: {type(exc).__name__}")
+        return tuple(blocks)
+
     def _finish(self, job: Job, plan: RunPlan, rows: Sequence[LaneRow]) -> None:
         detail = plan.detail
         decision = decide(rows, detail)
@@ -2051,7 +2072,8 @@ class QaWorker:
             else None
         )
         body = render_comment(
-            plan, detail, outcome, runner=runner, attempt=job.request.attempt, lanes=lanes, evidence_url=evidence_url
+            plan, detail, outcome, runner=runner, attempt=job.request.attempt, lanes=lanes, evidence_url=evidence_url,
+            exploration=self._exploration_blocks(plan, rows),
         )
         comment_id = self.post(job.request.repo, detail.pr, body, f"<!-- qa-run {detail.run_id} -->")
         if plan.factory.tickets == "linear":

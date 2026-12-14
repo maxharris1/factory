@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from lib import dashboard_cli, item_owner, steer_control, telemetry, usage_readings, wait_brief  # noqa: E402
-from lib.dashboard import wait_key, write_snapshot_pages  # noqa: E402
+from lib.dashboard import EVALS, wait_key, write_snapshot_pages  # noqa: E402
+from lib.dashboard_evals import collect_weekly  # noqa: E402
 from lib.device_pool import SLOTS_TABLE, DevicePool  # noqa: E402
 from lib.dispatch.schema import StateSchema  # noqa: E402
 from lib.feeder import ensure_tables as ensure_feeder_tables  # noqa: E402
@@ -100,6 +101,43 @@ RELEASE_COMPARISON = {
         "rounds_p90": _delta("rounds", "p90"), "cycle_hours_p90": _delta("cycle_hours", "p90"),
     },
 }
+
+
+def _cohort(delivered: int, approved: int, cost: float, tokens: int, *, failed: int = 0, escapes: int = 0,
+            measured: int | None = None, escalations: int = 0) -> dict:
+    outcomes = delivered + failed
+    measured = outcomes if measured is None else measured
+
+    def rate(part: int, whole: int) -> dict:
+        return _score(round(part / whole, 4) if whole else None, whole, whole)
+
+    def spread(value: float) -> dict:
+        value = value if delivered else None
+        return {**_score(value, delivered, delivered), "p50": value, "p90": value}
+
+    return {
+        "project": "all", "period": "all", "outcomes": outcomes,
+        "verified_delivery": rate(delivered, outcomes), "first_review_approve": rate(approved, delivered),
+        "escape_rate": rate(escapes, delivered), "escalations": _score(escalations, outcomes, outcomes),
+        "rounds": spread(1.5), "cycle_hours": spread(20.0),
+        "tokens_measured": _score(tokens * measured, measured, outcomes),
+        "cost_usd_measured": _score(round(cost * measured, 6), measured, outcomes),
+        "tokens_estimated": _score(300 * outcomes, outcomes, outcomes, "estimated"),
+        "cost_usd_estimated": _score(None, 0, outcomes),
+    }
+
+
+OUTCOME_BASELINE = _cohort(4, 2, 1.0, 1500, escalations=4)
+OUTCOME_COHORTS = {
+    "smaller": _cohort(2, 2, 1.5, 2000, escalations=2),
+    "repeated": _cohort(4, 4, 1.5, 2000, escalations=4),
+    "failed-work": _cohort(2, 1, 1.0, 1500, failed=2, escalations=4),
+    "zero-deliveries": _cohort(0, 0, 0.5, 500, failed=2),
+    "partial-coverage": _cohort(4, 4, 0.5, 500, measured=3, escalations=4),
+    "worse-escapes": _cohort(4, 2, 1.0, 1500, escapes=1, escalations=4),
+    "savings": _cohort(4, 3, 0.75, 1000, escalations=4),
+}
+REPORT_OUTCOMES_PREFIX = "/report-outcomes"
 ORDER_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_order" / "status.json"
 ORDER_POLL_SECONDS = 20
 ORDER_PREFIX = "/inbox-order"
@@ -1247,16 +1285,40 @@ class InboxActs(SignInLane):
         ).encode()
 
 
-def _release(monday: date) -> dict:
+def _release(monday: date, rows: tuple[dict, dict] = RELEASE_ROWS) -> dict:
     def window(weeks_back: int) -> dict:
         end = monday - timedelta(days=7 * weeks_back)
         return {"since": f"{end - timedelta(days=7)}T00:00:00Z", "until": f"{end}T00:00:00Z"}
 
     return {
         "window": window(0),
-        "release_scorecard": {"version": 1, "rows": [RELEASE_ROWS[0]], "comparison": [RELEASE_COMPARISON]},
-        "baseline": {"window": window(1), "release_scorecard": {"version": 1, "rows": [RELEASE_ROWS[1]]}},
+        "release_scorecard": {"version": 1, "rows": [rows[0]], "comparison": [RELEASE_COMPARISON]},
+        "baseline": {"window": window(1), "release_scorecard": {"version": 1, "rows": [rows[1]]}},
     }
+
+
+def seed_report_outcomes(db: Path, root: Path, now: float) -> dict[str, dict]:
+    """One Report page per cohort against OUTCOME_BASELINE.
+
+    Each weekly report keeps the default seed's saved comparison of totals,
+    as reports written before per-delivery volume did, so the page must
+    recompute the comparison from the two rows it shows.
+    """
+    config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
+    base = dashboard_cli.collect(
+        db, now=now, evals_dir=root / "none", refresh_seconds=config.refresh_seconds,
+        job_states=job_states, poll_seconds=poll_seconds, orch=orch,
+    )
+    today = date.today()
+    monday = today - timedelta(days=today.weekday())
+    snapshots = {}
+    for name, cohort in OUTCOME_COHORTS.items():
+        evals = root / name / "evals"
+        evals.mkdir(parents=True)
+        report = {"metrics": WEEKS[0], **_release(monday, (cohort, OUTCOME_BASELINE))}
+        (evals / f"weekly-{monday}.json").write_text(json.dumps(report), encoding="utf-8")
+        snapshots[name] = {**base, EVALS: collect_weekly(evals, now)}
+    return snapshots
 
 
 def write_weeks(evals: Path, today: date) -> None:
@@ -1605,6 +1667,11 @@ def main() -> int:
     MountedSite(
         run / "ticket-qa", ticket_qa, TICKET_QA_PREFIX, refresh_paths=("ticket.html",)
     ).mount(http, server)
+    for name, snapshot in seed_report_outcomes(db, run / "report-outcomes", now).items():
+        MountedSite(
+            run / "report-outcomes" / name / "site", snapshot, f"{REPORT_OUTCOMES_PREFIX}/{name}",
+            refresh_paths=("report.html",),
+        ).mount(http, server)
     actual_port = server.server_address[1]
     print(f"inbox order: http://127.0.0.1:{actual_port}{ORDER_PREFIX}/inbox.html", flush=True)
     print(f"inbox repos: http://127.0.0.1:{actual_port}{REPOS_PREFIX}/inbox.html", flush=True)
@@ -1616,6 +1683,8 @@ def main() -> int:
     print(f"session drawer qa run: {drawer.qa_run}", flush=True)
     print(" ".join(f"parked #{ticket}: {run}" for ticket, run in drawer.parked.items()), flush=True)
     print(f"ticket qa: http://127.0.0.1:{actual_port}{TICKET_QA_PREFIX}/ticket.html", flush=True)
+    print(f"report outcomes: http://127.0.0.1:{actual_port}{REPORT_OUTCOMES_PREFIX}/<cohort>/report.html for "
+          + ", ".join(OUTCOME_COHORTS), flush=True)
     print(f"ready: http://127.0.0.1:{actual_port}/", flush=True)
     server.serve_forever()
     return 0

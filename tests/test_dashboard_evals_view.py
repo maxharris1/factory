@@ -148,6 +148,13 @@ def test_release_scorecard_rejects_unsupported_baselines_and_free_text(tmp_path:
         comparison["assessment"] = "raw prompt"
     write_week(tmp_path, GOOD, source)
     bundle = collect_weekly(tmp_path)
+    assert bundle["release_scorecard"]["comparison"]["assessment"] == "improved"
+    assert "raw prompt" not in evals_json(bundle)
+
+    for row in baseline["rows"]:
+        row["escape_rate"]["label"] = "raw prompt"
+    write_week(tmp_path, GOOD, source)
+    bundle = collect_weekly(tmp_path)
     assert bundle["release_scorecard"]["state"] == "invalid"
     assert "raw prompt" not in evals_json(bundle)
 

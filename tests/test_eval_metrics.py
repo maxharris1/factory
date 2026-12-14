@@ -19,6 +19,7 @@ from lib.device_pool import DevicePool
 from lib.eval_report import (
     NO_RATIO,
     WINDOWED_METRICS,
+    _USAGE_FIELDS,
     EvalError,
     Metrics,
     Unrecorded,
@@ -1618,8 +1619,8 @@ def test_release_comparison_identical_baseline_has_zero_deltas(tmp_path: Path) -
         assert all(value == 0 for value in row["delta"].values() if value is not None)
     delta = card["comparison"][0]["delta"]
     assert delta["rounds"] == delta["rounds_p90"] == delta["cycle_hours"] == delta["cycle_hours_p90"] == 0
-    assert delta["tokens_measured"] == delta["tokens_estimated"] == delta["cost_usd_measured"] == 0
-    assert delta["cost_usd_estimated"] is None
+    assert delta["escalations"] == 0
+    assert all(delta[name] is None for name in _USAGE_FIELDS)
 
 
 def _release_cohort(directory: Path, decisions: str, *, escape: bool = False) -> Path:
