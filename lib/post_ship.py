@@ -65,7 +65,7 @@ def outcomes(
 ) -> list[Outcome]:
     items = _feeder_items(connection, schema)
     tickets = {(item.repo, item.ticket_id): item for item in items if item.ticket_id}
-    follow_ups = [item for item in items if _kind(item) is not None and item.at <= until]
+    follow_ups = [item for item in items if item.at <= until and (_kind(item) is not None or not _known(until, item))]
     overlap = _overlap_hits(follow_ups, tickets, ship_times, until)
     main_fixes = [fix for fix in _main_fixes(connection, schema) if fix.at <= until]
     if heads is None:
@@ -183,21 +183,30 @@ def _overlap_hits(
     hits: dict[Key, list[Hit]] = {}
     for item in follow_ups:
         sources = {path for path in item.touches if _is_source(path)}
-        candidates = [
-            (ship_at, key)
-            for key, ship_at in ship_times.items()
-            if key[0] == item.repo
-            and item.at - OBSERVED_SECONDS <= ship_at < item.at
-            and key[1] != item.ticket_id
-            and key in tickets
-            and tickets[key].issue != item.issue
-            and sources & tickets[key].touches
-        ]
-        if candidates:
-            _, key = max(candidates)
-            hits.setdefault(key, []).append(
-                Hit(item.at, _kind(item) == "revert", False, _known(until, item, tickets[key]))
-            )
+        item_known = _known(until, item)
+        if item_known and not sources:
+            continue
+        candidates = sorted(
+            (
+                (ship_at, key)
+                for key, ship_at in ship_times.items()
+                if key[0] == item.repo
+                and item.at - OBSERVED_SECONDS <= ship_at < item.at
+                and key[1] != item.ticket_id
+                and key in tickets
+                and tickets[key].issue != item.issue
+            ),
+            reverse=True,
+        )
+        attributed = True
+        for _, key in candidates:
+            known = item_known and _known(until, tickets[key])
+            if known and not sources & tickets[key].touches:
+                continue
+            hits.setdefault(key, []).append(Hit(item.at, _kind(item) == "revert", False, known and attributed))
+            if known:
+                break
+            attributed = False
     return hits
 
 

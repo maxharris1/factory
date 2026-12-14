@@ -564,6 +564,10 @@ def test_later_facts_do_not_change_inputs_at_an_earlier_cutoff(cohort_snapshot, 
     assert before["35"]["work_type"] == "feature"
     assert after["35"]["work_type"] == after["35"]["risk"] == "unknown"
     after["35"] |= {"work_type": "feature", "risk": "low"}
+    for ticket in ("31", "32"):
+        assert _label(before, ticket) == ("negative", "clean-shipped")
+        assert _label(after, ticket) == ("unknown", "undated")
+        after[ticket] |= {"label": "negative", "source": "clean-shipped"}
     assert after == before
 
 
@@ -654,3 +658,28 @@ def test_a_main_fix_settles_only_on_the_head_it_was_filed_for(cohort_snapshot, t
         db.execute("UPDATE ticket_state SET ticket_id = '31' WHERE ticket_id = '20'")
         _main_fix(db, SHIP + DAY / 2, last_head=HEAD, body=body)
     assert _label(_records(cohort_snapshot, tmp_path / "cohort.json", "--cutoff", CUTOFF), "31") == expected
+
+
+@pytest.mark.parametrize("later_touches", ['["lib/x.py"]', '["lib/y.py"]'])
+def test_an_overlap_is_attributed_only_from_rows_known_by_the_cutoff(cohort_snapshot, tmp_path, later_touches):
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        for ticket, at in (("11", SHIP), ("12", SHIP + DAY / 4)):
+            _ship(db, ticket, at)
+            _item(db, ticket, f"#{ticket}: change", SHIP - 2 * DAY, ticket=ticket)
+        _item(db, "75", "fix: stop the crash", SHIP + DAY)
+        db.execute("UPDATE feeder_items SET touches = '[\"lib/x.py\"]' WHERE issue IN ('11', '75')")
+        db.execute(
+            "UPDATE feeder_items SET touches = ?, seen_at = ? WHERE issue = '12'", (later_touches, SHIP + 10 * DAY)
+        )
+    rows = _records(cohort_snapshot, tmp_path / "cohort.json", "--cutoff", CUTOFF)
+    assert _label(rows, "11") == _label(rows, "12") == ("unknown", "undated")
+
+
+@pytest.mark.parametrize("later_bug", [0, 1])
+def test_a_follow_up_is_classified_only_from_its_version_known_by_the_cutoff(cohort_snapshot, tmp_path, later_bug):
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        _ship(db, "7", SHIP)
+        _item(db, "76", "investigate #7", SHIP + DAY, bug=later_bug)
+        db.execute("UPDATE feeder_items SET seen_at = ? WHERE issue = '76'", (SHIP + 10 * DAY,))
+    rows = _records(cohort_snapshot, tmp_path / "cohort.json", "--cutoff", CUTOFF)
+    assert _label(rows, "7") == ("unknown", "undated")
