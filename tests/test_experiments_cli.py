@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from lib import cli, job_detail
+from lib import cli, experiment_score, job_detail
 from lib.commands import experiments as experiments_cmd
 from lib.experiment_spec import parse_experiment_spec
 from tests.test_eval_metrics import _raw_job, setup as setup_metrics_db
@@ -1664,3 +1664,55 @@ def test_report_missing_joint_evidence_keeps_a_conclusive_primary_loss_a_rollbac
 
     assert report["measured"]["matched_outcomes"]["joint_missing"]["missing_mandatory_proof_count"] == 1
     assert report["verdict"] == "rollback"
+
+
+_RAW_OUTCOME = "raw-outcome-sentinel"
+
+
+@pytest.mark.parametrize("arm", ["baseline", "treatment"])
+@pytest.mark.parametrize("value", [None, [_RAW_OUTCOME], _RAW_OUTCOME])
+def test_report_names_a_malformed_outcome_record_and_arm_without_a_win(tmp_path: Path, arm: str, value: object):
+    pairs = _pairs_fixture()
+    pairs[0][arm]["outcomes"] = value
+    paths = _write_inputs(tmp_path, spec_data=_spec_dict(), pairs=pairs, attribution=_attribution_fixture(),
+                          recovery=_recovery_fixture())
+    args = ["experiments", "report", "--spec", str(paths["spec"]), "--pairs", str(paths["pairs"]),
+            "--attribution", str(paths["attribution"]), "--recovery", str(paths["recovery"])]
+
+    text = _run_orch(args)
+    report = json.loads(_run_orch([*args, "--json"]).stdout)
+
+    reason = f"malformed-outcomes:{pairs[0]['id']}:{arm}"
+    assert text.returncode == 0, text.stderr
+    assert "Traceback" not in text.stderr
+    assert reason in text.stdout
+    assert _RAW_OUTCOME not in text.stdout + text.stderr
+    assert report["verdict"] == "inconclusive"
+    assert reason in report["reasons"]
+    assert {"id": pairs[0]["id"], "reason": f"malformed-outcomes:{arm}"} in report["matched_outcomes"]["excluded"]
+
+
+def test_direct_scoring_excludes_null_outcomes_without_inventing_values():
+    spec = parse_experiment_spec(_spec_dict())
+    control = experiment_score.score(spec, _pairs_fixture())
+    broken = _pairs_fixture()
+    broken[0]["treatment"]["outcomes"] = None
+    broken[1]["baseline"]["outcomes"] = None
+    broken[1]["treatment"]["outcomes"] = None
+    untouched = experiment_score.score(spec, _pairs_fixture()[2:])
+
+    result = experiment_score.score(spec, broken)
+
+    assert control["verdict"] == "retain"
+    assert result["excluded"] == [
+        {"id": broken[0]["id"], "reason": "malformed-outcomes:treatment"},
+        {"id": broken[1]["id"], "reason": "malformed-outcomes:baseline,treatment"},
+    ]
+    assert result["primary_outcome"]["effect"] == untouched["primary_outcome"]["effect"]
+    assert result["primary_outcome"]["missing"] == {"baseline": 0, "treatment": 0}
+    assert all(guard["status"] == "pass" for guard in result["guardrails"])
+    assert result["verdict"] == "inconclusive"
+    assert result["reasons"] == [
+        f"malformed-outcomes:{broken[0]['id']}:treatment",
+        f"malformed-outcomes:{broken[1]['id']}:baseline,treatment",
+    ]
