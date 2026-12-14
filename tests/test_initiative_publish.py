@@ -441,6 +441,19 @@ def test_feeder_visible_header_the_rewriter_cannot_reach_is_refused_before_any_w
     assert fake.calls == []
 
 
+def test_a_draft_gate_inside_html_is_rewritten_on_the_line_the_feeder_reads() -> None:
+    fake = FakeGitHubTracker()
+    drafts = (
+        _staged("a", "a.py"),
+        _staged("b", "b.py", depends_on=("a",), body=_body(extra="<div>\nDepends on: a\n</div>")),
+    )
+    manifest = _stage(drafts, fake)
+    stored = fake.tickets[APP, manifest.entries["b"].external_id].body
+    assert "Depends on: a\n" not in stored
+    assert "<div>\nDepends on: #101\n</div>" in stored
+    assert parse_gate_lines(stored, APP).blocked_by == {github_ref(APP, 101)}
+
+
 def test_prose_that_starts_like_a_gate_keeps_its_text() -> None:
     fake = FakeGitHubTracker()
     prose = "- Conflicts with existing entries are reported to the user."

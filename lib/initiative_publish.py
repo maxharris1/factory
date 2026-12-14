@@ -8,8 +8,6 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal, Protocol, cast
 
-from markdown_it import MarkdownIt
-
 from lib.factory_md import FactoryConfig
 from lib.feeder.template import parse_intake
 from lib.feeder_gates import (
@@ -21,12 +19,12 @@ from lib.feeder_gates import (
     Ref,
     Tracker,
     Wait,
-    _visible_gate_lines,
     github_ref,
     github_refs,
     linear_status,
     matches_at_or_under,
     parse_gate_lines,
+    visible_gate_entries,
 )
 from lib.initiative_graph import DEFAULT_SEARCH_BUDGET, InitiativeGraph, Ticket
 from lib.orch_yml import DEFAULT_INTAKE_LABEL
@@ -568,8 +566,6 @@ def plan_batch(
     )
 
 
-_MARKDOWN = MarkdownIt("commonmark")
-_HIDDEN_BLOCKS = ("fence", "code_block", "html_block", "blockquote_open")
 _GATE_HEADERS = {
     "Depends on": "depends on",
     "Blocked by": "depends on",
@@ -583,15 +579,16 @@ def _lines(body: str) -> list[str]:
 
 
 def _top_level_gate_lines(lines: Sequence[str]) -> Iterable[tuple[int, re.Match[str]]]:
-    hidden: set[int] = set()
-    for token in _MARKDOWN.parse("\n".join(lines)):
-        if token.map and (
-            token.type in _HIDDEN_BLOCKS or (token.type == "heading_open" and token.markup.startswith("#"))
-        ):
-            hidden.update(range(*token.map))
-    for index, line in enumerate(lines):
-        if index not in hidden and (match := _GATE_LINE.match(line)) is not None and _match_header(line):
-            yield index, match
+    seen: set[int] = set()
+    for index, visible in visible_gate_entries("\n".join(lines)):
+        if index in seen or index >= len(lines):
+            continue
+        raw = lines[index]
+        match = _GATE_LINE.match(raw)
+        if match is None or _match_header(raw) is None or _GATE_LINE.match(visible) is None:
+            continue
+        seen.add(index)
+        yield index, match
 
 
 def _gate_headers(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
@@ -621,7 +618,8 @@ def _unresolved(value: str, repo: str, linear_drafts: frozenset[str] | None) -> 
 
 
 def _gate_values(body: str) -> Iterator[tuple[str, str]]:
-    return ((kind, value) for kind, value in _gate_headers(_visible_gate_lines(body)) if kind != "touches")
+    visible = (text for _index, text in visible_gate_entries(body))
+    return ((kind, value) for kind, value in _gate_headers(visible) if kind != "touches")
 
 
 def _unresolved_gates(body: str, repo: str, linear_drafts: frozenset[str] | None) -> list[str]:

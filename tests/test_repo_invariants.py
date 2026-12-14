@@ -737,6 +737,28 @@ def test_dependency_manifest_lint_allows_stdlib_first_party_and_canonical_names(
     assert inv.check_dependency_manifest(tmp_path) == []
 
 
+def test_gate_line_visibility_is_defined_once() -> None:
+    assert inv.check_gate_line_visibility(ROOT) == []
+
+
+def test_gate_line_visibility_lint_catches_the_publish_walker(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "feeder_gates.py").write_text(
+        "def visible_gate_entries(body):\n    return ()\n",
+        encoding="utf-8",
+    )
+    (lib / "initiative_publish.py").write_text(
+        "_HIDDEN_BLOCKS = (\"fence\", \"code_block\", \"html_block\", \"blockquote_open\")\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_gate_line_visibility(tmp_path)
+    assert errors == [
+        "lib/initiative_publish.py:1: gate-line visibility copied here; "
+        "use `lib.feeder_gates.visible_gate_entries`"
+    ]
+
+
 def test_private_import_ratchet_holds_for_repo() -> None:
     assert inv.check_private_import_ratchet(ROOT) == []
 

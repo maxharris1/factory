@@ -186,8 +186,16 @@ _INLINE_COMMENTS.inline.ruler.at("html_inline", _record_html_inline)
 _INLINE_COMMENTS.inline.ruler.at("image", _offset_image_alt)
 
 
-def _strip_raw_html_comments(text: str, *, in_comment: bool) -> tuple[str, bool]:
+def _strip_raw_html_comments(
+    text: str, *, in_comment: bool, origins: list[int] | None = None
+) -> tuple[str, bool]:
     out: list[str] = []
+
+    def keep(chunk: str, at: int) -> None:
+        out.append(chunk)
+        if origins is not None:
+            origins.extend(range(at, at + len(chunk)))
+
     length = len(text)
     pos = 0
     if in_comment:
@@ -210,16 +218,16 @@ def _strip_raw_html_comments(text: str, *, in_comment: bool) -> tuple[str, bool]
                 continue
             non_comment = _RAW_HTML_NON_COMMENT.match(text, pos)
             if non_comment is not None:
-                out.append(non_comment.group(0))
+                keep(non_comment.group(0), pos)
                 pos = non_comment.end()
                 continue
-        out.append(text[pos])
+        keep(text[pos], pos)
         pos += 1
     return "".join(out), in_comment
 
 
 def _strip_inline_html_comments(
-    text: str, references: object, *, in_comment: bool
+    text: str, references: object, *, in_comment: bool, origins: list[int] | None = None
 ) -> tuple[str, bool]:
     spans: list[tuple[int, int, str]] = []
     env: dict[str, object] = {"base": 0, "spans": spans}
@@ -240,16 +248,45 @@ def _strip_inline_html_comments(
         else:
             return "", True
     out: list[str] = []
+
+    def keep(start: int, end: int) -> None:
+        if start >= end:
+            return
+        out.append(text[start:end])
+        if origins is not None:
+            origins.extend(range(start, end))
+
     for start, end, content in spans[start_index:]:
         if not content.startswith("<!--") or start < cursor:
             continue
-        out.append(text[cursor:start])
+        keep(cursor, start)
         cursor = end
-    out.append(text[cursor:])
+    keep(cursor, len(text))
     return "".join(out), False
 
 
-def _visible_gate_lines(body: str) -> Iterator[str]:
+def _indexed_lines(
+    content: str, start_line: int, stripped: str, origins: list[int]
+) -> Iterator[tuple[int, str]]:
+    if len(origins) != len(stripped):
+        raise RuntimeError("gate-line strip lost track of source offsets")
+    offset = 0
+    parts = stripped.split("\n")
+    for index, line in enumerate(parts):
+        if offset < len(origins):
+            origin = origins[offset]
+        elif origins:
+            origin = origins[-1]
+        else:
+            origin = 0
+        yield start_line + content.count("\n", 0, origin), line
+        offset += len(line)
+        if index != len(parts) - 1:
+            offset += 1
+
+
+def visible_gate_entries(body: str) -> Iterator[tuple[int, str]]:
+    """Each gate-parser line as (source line index, text with HTML comments removed)."""
     text = re.sub(r"\r\n?", "\n", body or "")
     env: dict[str, object] = {}
     tokens = _MARKDOWN.parse(text, env)
@@ -271,17 +308,25 @@ def _visible_gate_lines(body: str) -> Iterator[str]:
         elif token.type in ("fence", "code_block"):
             continue
         elif token.type == "html_block":
+            origins: list[int] = []
             stripped, in_comment = _strip_raw_html_comments(
-                token.content, in_comment=in_comment
+                token.content, in_comment=in_comment, origins=origins
             )
             if blockquote_depth == 0:
-                yield from stripped.split("\n")
+                start = token.map[0] if token.map else 0
+                yield from _indexed_lines(token.content, start, stripped, origins)
         elif token.type == "inline":
+            origins = []
             stripped, in_comment = _strip_inline_html_comments(
-                token.content, references, in_comment=in_comment
+                token.content, references, in_comment=in_comment, origins=origins
             )
             if blockquote_depth == 0 and atx_heading_depth == 0 and stripped:
-                yield from stripped.split("\n")
+                start = token.map[0] if token.map else 0
+                yield from _indexed_lines(token.content, start, stripped, origins)
+
+
+def _visible_gate_lines(body: str) -> Iterator[str]:
+    return (line for _index, line in visible_gate_entries(body))
 
 
 def parse_gate_lines(body: str, repo: str) -> GateLines:
