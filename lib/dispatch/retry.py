@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -86,6 +87,15 @@ _REPLAY_STATE: Mapping[str, str] = {
 }
 _LEGACY_BUILDING_FIX_PREFIXES = ("t2:", "base-update:", "retry:")
 _LEGACY_AWAITING_OK_FIX_PREFIXES = ("t4-held:", "t2:", "base-update:", "retry:")
+_HEAD_BOUND_HANDOFF: Mapping[str, tuple[str, str]] = {
+    "build": ("ready", "builder"),
+    "fix": ("ready", "builder"),
+    "update-from-main": ("ready", "builder"),
+    "review": ("verdict", "reviewer"),
+}
+_VERIFIED_HANDOFF_DETAIL = re.compile(
+    r"^comment (?P<comment_id>.+?) checked head=(?P<head>[0-9a-f]{7,40})$"
+)
 
 
 @dataclass(frozen=True)
@@ -236,39 +246,44 @@ def _harness_job_rows(connection: sqlite3.Connection, key: tuple[str, str]) -> l
 
 def _job_event_facts(
     connection: sqlite3.Connection, job_ids: Sequence[str]
-) -> tuple[dict[str, str], set[str]]:
+) -> tuple[dict[str, str], set[str], dict[str, tuple[str, str]]]:
     if not job_ids or not _has_table(connection, "job_events"):
-        return {}, set()
+        return {}, set(), {}
     marks = ", ".join("?" for _ in job_ids)
     rows = connection.execute(
-        f"SELECT job_id, event FROM job_events WHERE job_id IN ({marks}) ORDER BY recorded_at DESC, id DESC",
+        f"SELECT job_id, event, detail FROM job_events WHERE job_id IN ({marks}) ORDER BY recorded_at DESC, id DESC",
         tuple(job_ids),
     ).fetchall()
     causes: dict[str, str] = {}
     verified_state: dict[str, str] = {}
+    verified_heads: dict[str, tuple[str, str]] = {}
     for row in rows:
         job_id, event = str(row["job_id"]), str(row["event"])
         if event.strip() and job_id not in causes:
             causes[job_id] = event
         if event in ("handoff-verified", "handoff-unverified") and job_id not in verified_state:
             verified_state[job_id] = event
+            if event == "handoff-verified":
+                match = _VERIFIED_HANDOFF_DETAIL.fullmatch(str(row["detail"] or "").strip())
+                if match is not None:
+                    verified_heads[job_id] = (match.group("comment_id"), match.group("head"))
     unverified = {
         job_id for job_id, event in verified_state.items() if event == "handoff-unverified"
     }
-    return causes, unverified
+    return causes, unverified, verified_heads
 
 
-def _verified_handoff_head(
+def verified_handoff_head(
     job: Job,
     ticket: TrackedTicket | None,
     *,
-    expected_kind: str,
-    role: str,
     unverified: Collection[str] = (),
     trusted: Callable[..., bool] | None = None,
 ) -> str | None:
+    spec = _HEAD_BOUND_HANDOFF.get(job.request.action)
     if (
-        job.state != "done"
+        spec is None
+        or job.state != "done"
         or job.handoff_comment_id is None
         or job.id in unverified
         or ticket is None
@@ -281,6 +296,7 @@ def _verified_handoff_head(
         fields = parse_comment(handoff.body).as_dict()
     except HandoffError:
         return None
+    expected_kind, role = spec
     if fields.get("kind") != expected_kind:
         return None
     expected_bot = f"{job.request.recipient}-bot"
@@ -293,42 +309,94 @@ def _verified_handoff_head(
     return head if isinstance(head, str) and HEAD_SHA.fullmatch(head) else None
 
 
-def _attempt_head(
+def _durable_result_head(
+    connection: sqlite3.Connection,
     job: Job,
-    ticket: TrackedTicket | None,
-    *,
-    unverified: Collection[str] = (),
-    trusted: Callable[..., bool] | None = None,
+    verified_heads: Mapping[str, tuple[str, str]],
 ) -> str | None:
-    if job.request.action in ("build", "fix", "update-from-main"):
-        verified = _verified_handoff_head(
-            job,
-            ticket,
-            expected_kind="ready",
-            role="builder",
-            unverified=unverified,
-            trusted=trusted,
-        )
-        if verified is not None:
-            return verified
-    if job.request.head is not None:
-        return job.request.head
+    comment_id = job.handoff_comment_id
+    if comment_id is None:
+        return None
+    recorded = verified_heads.get(job.id)
+    if recorded is not None and recorded[0] == comment_id and HEAD_SHA.fullmatch(recorded[1]):
+        return recorded[1]
+    key = (job.request.repo.lower(), job.request.ticket_id)
     if job.request.action == "review":
-        verified = _verified_handoff_head(
-            job,
-            ticket,
-            expected_kind="verdict",
-            role="reviewer",
-            unverified=unverified,
-            trusted=trusted,
-        )
-        if verified is not None:
-            return verified
+        if not _has_table(connection, "verdict_heads"):
+            return None
+        row = connection.execute(
+            """
+            SELECT head FROM verdict_heads
+            WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+            """,
+            (*key, comment_id),
+        ).fetchone()
+        head = None if row is None else row["head"]
+        return head if isinstance(head, str) and HEAD_SHA.fullmatch(head) else None
+    if job.request.action in ("build", "fix", "update-from-main"):
+        rows = connection.execute(
+            f"""
+            SELECT action, head, dedupe_key, detail FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ? AND {HARNESS_WORK}
+              AND source_comment_id = ? AND action IN ('review', 'fix')
+              AND head IS NOT NULL
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (*key, comment_id),
+        ).fetchall()
+        for row in rows:
+            action = str(row["action"])
+            if _is_report_evidence_job(action, row["detail"]):
+                continue
+            if action == "fix" and not str(row["dedupe_key"]).startswith(("t2:", "base-update:")):
+                continue
+            if (
+                _detail_field(row["detail"], "retry_of") is not None
+                or _detail_field(row["detail"], "retry_comment") is not None
+            ):
+                continue
+            head = str(row["head"])
+            if HEAD_SHA.fullmatch(head):
+                return head
+    return None
+
+
+def _fallback_attempt_head(job: Job) -> str | None:
+    if job.request.head is not None and HEAD_SHA.fullmatch(job.request.head):
+        return job.request.head
     for field in ("head", "start_head"):
         candidate = _detail_field(job.request.detail, field)
         if isinstance(candidate, str) and HEAD_SHA.fullmatch(candidate):
             return candidate
     return None
+
+
+def _attempt_head_and_state(
+    connection: sqlite3.Connection,
+    job: Job,
+    ticket: TrackedTicket | None,
+    *,
+    unverified: Collection[str],
+    verified_heads: Mapping[str, tuple[str, str]],
+    trusted: Callable[..., bool] | None = None,
+) -> tuple[str | None, str]:
+    if job.state == "done" and job.request.action in _HEAD_BOUND_HANDOFF:
+        verified = verified_handoff_head(
+            job, ticket, unverified=unverified, trusted=trusted
+        )
+        if verified is not None:
+            return verified, "done"
+        comment_present = (
+            ticket is not None
+            and job.handoff_comment_id is not None
+            and any(c.id == job.handoff_comment_id for c in ticket.comments)
+        )
+        if not comment_present and job.id not in unverified:
+            durable = _durable_result_head(connection, job, verified_heads)
+            if durable is not None:
+                return durable, "done"
+        return _fallback_attempt_head(job), "invalidated"
+    return _fallback_attempt_head(job), job.state
 
 
 def _collect_attempts(
@@ -341,23 +409,29 @@ def _collect_attempts(
 ) -> tuple[RetryAttempt, ...]:
     db_ids = {job.id for job in jobs}
     active = [job for job in jobs if job.state != "cancelled"]
-    causes, unverified = _job_event_facts(connection, [job.id for job in active])
-    db_attempts = [
-        item
-        for job in active
-        if _valid_attempt(
-            item := RetryAttempt(
-                job.id,
-                job.request.action,
-                _attempt_head(job, ticket, unverified=unverified, trusted=trusted),
-                job.request.attempt,
-                job.request.generation,
-                job.state,
-                causes.get(job.id, job.state),
-                job.request.recipient,
-            )
+    causes, unverified, verified_heads = _job_event_facts(connection, [job.id for job in active])
+    db_attempts: list[RetryAttempt] = []
+    for job in active:
+        head, state = _attempt_head_and_state(
+            connection,
+            job,
+            ticket,
+            unverified=unverified,
+            verified_heads=verified_heads,
+            trusted=trusted,
         )
-    ]
+        item = RetryAttempt(
+            job.id,
+            job.request.action,
+            head,
+            job.request.attempt,
+            job.request.generation,
+            state,
+            causes.get(job.id, job.state),
+            job.request.recipient,
+        )
+        if _valid_attempt(item):
+            db_attempts.append(item)
     supplied: list[RetryAttempt] = []
     seen: set[str] = set()
     for item in prior_attempts or ():
@@ -459,11 +533,13 @@ def _invalidate_moved_head(
     updated: list[RetryAttempt] = []
     invalidated: list[str] = []
     for item in attempts:
-        if (
-            item.state == "done"
-            and item.head is not None
-            and current_head is not None
-            and _matching_head(item.head, current_head) is None
+        if item.state == "done" and (
+            (item.action in _HEAD_BOUND_HANDOFF and item.head is None)
+            or (
+                item.head is not None
+                and current_head is not None
+                and _matching_head(item.head, current_head) is None
+            )
         ):
             item = replace(item, state="invalidated")
         if item.state == "invalidated" and item.job_id not in invalidated:

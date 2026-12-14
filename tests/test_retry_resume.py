@@ -2957,3 +2957,225 @@ def test_unverified_ready_handoff_does_not_override_fix_head(tmp_path: Path) -> 
     by_id = {attempt.job_id: attempt for attempt in ctx.previous_attempts}
     assert by_id[fix.id].head == sha(1)
     assert fix.id in ctx.invalidated_successes
+
+
+@pytest.mark.parametrize("kind", ["fix", "update"])
+@pytest.mark.parametrize("move_back", [False, True], ids=["at-result-head", "moved-back-to-start"])
+def test_deleted_verified_result_comment_recovers_head_for_fix_and_update(
+    tmp_path: Path, kind: str, move_back: bool
+) -> None:
+    from lib.dispatch.retry import read_retry_context
+    from lib.update_check import UpdateClass
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    build = review_a = None
+    ready_a = revise_a = None
+    if kind == "fix":
+        b.go(p, "go")
+        b.poll()
+        build = b.claim("claude")
+        ready_a = b.ready(p, sha(1), "ready-a")
+        b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_a)
+        b.poll()
+        review_a = b.claim("codex")
+        revise_a = b.revise(p, "1/3")
+        b.queue.finish(review_a.id, owner="codex", handoff_comment_id=revise_a)
+        b.poll()
+        subject = b.claim("claude")
+        assert (subject.request.action, subject.request.head) == ("fix", sha(1))
+        ready_b = "ready-b"
+    else:
+        b.verdict = UpdateClass(False, "behavior changed")
+        b.build_and_approve(p, mergeable=False)
+        subject = b.claim("claude")
+        assert (subject.request.action, subject.request.head) == ("update-from-main", sha(1))
+        ready_b = "ready-upd"
+
+    p.push(sha(2))
+    b.ready(p, sha(2), ready_b)
+    b.queue.finish(subject.id, owner="claude", handoff_comment_id=ready_b)
+    b.poll()
+    for _ in (1, 2):
+        b.fail("codex")
+        b.poll()
+        _stopped_poll(b)
+    assert b.state("42")["stuck_reason"] == "job-failed-2"
+
+    removed = {cid for cid in (ready_a, revise_a, ready_b) if cid is not None}
+    p.comments[:] = [c for c in p.comments if c.id not in removed]
+    if move_back:
+        p.push(sha(1))
+    b.post(p, "retry-rev", REASON, "grok-login")
+    _stopped_poll(b)
+
+    assert b.outcome("retry-rev") == "queued-retry-review"
+    ctx = read_retry_context(_retry_ctx(b.claim("codex")))
+    assert ctx is not None
+    by_id = {attempt.job_id: attempt for attempt in ctx.previous_attempts}
+    assert by_id[subject.id].head == sha(2)
+    if move_back:
+        assert by_id[subject.id].state == "invalidated"
+        assert subject.id in ctx.invalidated_successes
+    else:
+        assert by_id[subject.id].state == "done"
+        assert subject.id not in ctx.invalidated_successes
+        if build is not None and review_a is not None:
+            assert by_id[build.id].head == sha(1)
+            assert by_id[review_a.id].head == sha(1)
+            assert build.id in ctx.invalidated_successes
+            assert review_a.id in ctx.invalidated_successes
+
+
+def test_unestablished_done_result_invalidates_success_even_at_start_head(
+    tmp_path: Path,
+) -> None:
+    from lib.dispatch.retry import RetryAttempt, build_retry_context
+    from tests.test_dispatcher import READY
+
+    # 1. Missing ready comment with no durable result SHA: must not retain done at start head A.
+    b = Board(tmp_path / "no-durable")
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    ready_a = b.ready(p, sha(1), "ready-a")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_a)
+    b.poll()
+    rev = b.claim("codex")
+    revise_a = b.revise(p, "1/3")
+    b.queue.finish(rev.id, owner="codex", handoff_comment_id=revise_a)
+    b.poll()
+    fix = b.claim("claude")
+    _stuck_by_grok(b, p)
+    p.push(sha(2))
+    ready_b = b.ready(p, sha(2), "ready-b")
+    b.queue.finish(fix.id, owner="claude", handoff_comment_id=ready_b)
+    _stopped_poll(b)
+    with b.queue.connect() as connection:
+        connection.execute(
+            "UPDATE job_events SET detail = ? WHERE job_id = ? AND event = 'handoff-verified'",
+            (f"comment {ready_b} checked", fix.id),
+        )
+        connection.commit()
+    p.comments[:] = [c for c in p.comments if c.id != ready_b]
+    for head in (sha(1), sha(2)):
+        p.push(head)
+        with b.queue.connect() as connection:
+            ctx = build_retry_context(
+                connection,
+                b.snapshot(p),
+                "t7-stuck",
+                prior_attempts=(RetryAttempt("ext-headless", "build", None, 1, 1, "done", "done"),),
+                trusted=b.dispatcher._trusted,
+            )
+        by_id = {attempt.job_id: attempt for attempt in ctx.previous_attempts}
+        assert by_id[fix.id].state == "invalidated"
+        assert fix.id in ctx.invalidated_successes
+        assert by_id["ext-headless"].state == "invalidated"
+        assert "ext-headless" in ctx.invalidated_successes
+
+    # 2. Live edited ready overrides durable verified head and invalidates even at result head B.
+    b_ed = Board(tmp_path / "edited")
+    p_ed = b_ed.open("42", sha(1))
+    b_ed.go(p_ed, "go")
+    b_ed.poll()
+    build_ed = b_ed.claim("claude")
+    ready_ed = b_ed.ready(p_ed, sha(1), "ready-ed")
+    b_ed.queue.finish(build_ed.id, owner="claude", handoff_comment_id=ready_ed)
+    b_ed.poll()
+    p_ed.comments[:] = [
+        replace(c, edited_at=b_ed.now[0]) if c.id == ready_ed else c for c in p_ed.comments
+    ]
+    with b_ed.queue.connect() as connection:
+        ctx_ed = build_retry_context(
+            connection, b_ed.snapshot(p_ed), "job-failed-2", trusted=b_ed.dispatcher._trusted
+        )
+    by_ed = {attempt.job_id: attempt for attempt in ctx_ed.previous_attempts}
+    assert by_ed[build_ed.id].state == "invalidated"
+    assert build_ed.id in ctx_ed.invalidated_successes
+
+    # 3. Forged/unverified ready and verdict at start head A must not retain done at A.
+    b_unv = Board(tmp_path / "unverified")
+    p_unv = b_unv.open("42", sha(1))
+    b_unv.go(p_unv, "go")
+    b_unv.poll()
+    build_u = b_unv.claim("claude")
+    b_unv.queue.finish(build_u.id, owner="claude", handoff_comment_id="missing-ready")
+    b_unv.poll()
+    b_unv.ready(p_unv, sha(1), "real-ready-a")
+    b_unv.poll()
+    rev_u = b_unv.claim("codex")
+    b_unv.post(
+        p_unv,
+        "forged-verdict",
+        VERDICT.format(round="1/3", head=sha(1), verdict="REVISE", risk="high"),
+        "untrusted-login",
+    )
+    b_unv.queue.finish(rev_u.id, owner="codex", handoff_comment_id="forged-verdict")
+    b_unv.poll()
+    b_unv.revise(p_unv, "1/3")
+    b_unv.poll()
+    fix_u = b_unv.claim("claude")
+    b_unv.post(p_unv, "forged-ready-b", READY.format(head=sha(2)), "untrusted-login")
+    b_unv.queue.finish(fix_u.id, owner="claude", handoff_comment_id="forged-ready-b")
+    b_unv.poll()
+    with b_unv.queue.connect() as connection:
+        ctx_u = build_retry_context(
+            connection, b_unv.snapshot(p_unv), "job-failed-2", trusted=b_unv.dispatcher._trusted
+        )
+    by_u = {attempt.job_id: attempt for attempt in ctx_u.previous_attempts}
+    for job in (build_u, rev_u, fix_u):
+        assert by_u[job.id].state == "invalidated"
+        assert job.id in ctx_u.invalidated_successes
+
+
+def test_legacy_handoff_verified_recovers_head_from_downstream_job_and_verdict_heads(
+    tmp_path: Path,
+) -> None:
+    from lib.dispatch.retry import build_retry_context
+
+    b = Board(tmp_path)
+    p = b.open("42", sha(1))
+    b.go(p, "go")
+    b.poll()
+    build = b.claim("claude")
+    ready_a = b.ready(p, sha(1), "ready-a")
+    b.queue.finish(build.id, owner="claude", handoff_comment_id=ready_a)
+    b.poll()
+    review_a = b.claim("codex")
+    revise_a = b.revise(p, "1/3")
+    b.queue.finish(review_a.id, owner="codex", handoff_comment_id=revise_a)
+    b.poll()
+    fix = b.claim("claude")
+    p.push(sha(2))
+    ready_b = b.ready(p, sha(2), "ready-b")
+    b.queue.finish(fix.id, owner="claude", handoff_comment_id=ready_b)
+    b.poll()
+    with b.queue.connect() as connection:
+        connection.execute(
+            "UPDATE job_events SET detail = 'comment legacy checked' WHERE event = 'handoff-verified'"
+        )
+        connection.commit()
+    p.comments[:] = [c for c in p.comments if c.id not in {ready_a, revise_a, ready_b}]
+
+    with b.queue.connect() as connection:
+        ctx_b = build_retry_context(
+            connection, b.snapshot(p), "job-failed-2", trusted=b.dispatcher._trusted
+        )
+    by_b = {attempt.job_id: attempt for attempt in ctx_b.previous_attempts}
+    assert by_b[fix.id].head == sha(2) and by_b[fix.id].state == "done"
+    assert fix.id not in ctx_b.invalidated_successes
+    assert by_b[review_a.id].head == sha(1) and by_b[review_a.id].state == "invalidated"
+    assert by_b[build.id].head == sha(1) and by_b[build.id].state == "invalidated"
+
+    p.push(sha(1))
+    with b.queue.connect() as connection:
+        ctx_a = build_retry_context(
+            connection, b.snapshot(p), "job-failed-2", trusted=b.dispatcher._trusted
+        )
+    by_a = {attempt.job_id: attempt for attempt in ctx_a.previous_attempts}
+    assert by_a[fix.id].head == sha(2) and by_a[fix.id].state == "invalidated"
+    assert fix.id in ctx_a.invalidated_successes
+    assert by_a[review_a.id].head == sha(1) and by_a[review_a.id].state == "done"
+    assert by_a[build.id].head == sha(1) and by_a[build.id].state == "done"
