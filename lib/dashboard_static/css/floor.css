@@ -75,6 +75,19 @@
 .fl-feed .when{margin-left:auto;color:var(--muted)}
 .qa-lane-link{margin-left:auto;padding:2px 7px;border:1px solid var(--line-hi)}
 .qa-lane-link:hover,.qa-lane-link:focus-visible{border-color:var(--accent)}
+.fl-qa .tile{display:flex;flex-direction:column;min-height:var(--agent-height,124px)}
+.fl-qa .tile-body{flex:1;justify-content:space-between;gap:2px;padding:6px 10px}
+.fl-qa .tile-l3{flex-wrap:nowrap}
+.fl-qa-chip,.fl-qa .tile-l4{color:var(--text-2)}
+.fl-qa .tile-l4{white-space:nowrap}
+.fl-segments{display:flex;flex:1 1 70px;max-width:70px;min-width:0;height:5px;gap:min(2px,2%);overflow:hidden}
+.fl-segments i{flex:1;background:var(--line-hi)}
+.fl-segments i.ok{background:var(--ok)}
+.fl-segments i.bad{background:var(--bad)}
+.fl-segments i.muted,.fl-segments i.warn{background:var(--muted)}
+.fl-qa .fl-chips{grid-column:1/-1;min-width:0}
+.fl-qa .fl-chips a{white-space:normal;overflow-wrap:anywhere;text-decoration:none}
+@container (max-width:210px){.fl-qa .tile-l3,.fl-qa .tile-l4{font-size:11px;gap:4px}}
 .fl-intake-btn{min-height:32px;padding:0 12px;font:500 12px/1.4 var(--mono);color:var(--text);background:var(--dim);border:1px solid var(--line-hi);cursor:pointer}
 .fl-paused{flex-basis:100%;margin:0;font:12px/1.5 var(--mono);color:var(--warn)}
 .fl-intake{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font:12px/1.5 var(--mono);color:var(--muted)}
