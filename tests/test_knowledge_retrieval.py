@@ -1260,6 +1260,14 @@ def _evaluation_corpus(store: KnowledgeStore) -> tuple[list[EvalCase], list[Guid
 
 
 def test_evaluation_on_fixed_queries(tmp_path: Path) -> None:
+    subprocess.run(
+        [sys.executable, "-E", "-m", "tests.test_knowledge_retrieval", str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        check=True,
+    )
+
+
+def _evaluate_fixed_queries(tmp_path: Path) -> None:
     registry = _registry()
     store = _open_store(tmp_path)
     index_path = tmp_path / "retrieval.sqlite"
@@ -1310,3 +1318,7 @@ def test_evaluation_empty_case(tmp_path: Path) -> None:
     assert leaked.cases[0].returned_ids == ("c-heartbeat",)
 
     assert evaluate((), index_path=index_path, store=store, registry=registry, now=BASE_TIME).recall == 1.0
+
+
+if __name__ == "__main__":
+    _evaluate_fixed_queries(Path(sys.argv[1]))
