@@ -122,7 +122,8 @@ telemetry mode, a private, normalized stream.jsonl beside events.jsonl
 stores replay events (assistant, thinking, tool_start, tool_end, plan,
 subagent, error, browser, steer), with a sequence and timestamp. Text previews are scrubbed before
 being clipped to 4096 UTF-8 bytes; an assistant message is scrubbed whole and then clipped at 32 KiB
-instead, and a clipped one says `cut: true`. One longer than 64 Ki characters is hidden whole. A browser event's URL keeps only its
+instead, and a clipped one says `cut: true`. One longer than 64 Ki characters once its long whitespace runs are
+squeezed (`Scrubber.squeeze`, which never changes the scrubbed text) is hidden whole. A browser event's URL keeps only its
 scheme, host, port and path (`scrub_url`). Prompts, raw tool arguments and the
 worker environment report are excluded. Like the raw log it is capped at
 20 MiB per generation with one backup; only its directory is stored in the
@@ -595,6 +596,7 @@ _NOT_SECRET_NAME = re.compile(r"XDG_SESSION_\w+|DESKTOP_SESSION")
 _RUN_SECRETS = frozenset({PROOF_ENV, TAG_ENV})
 _FLAG_VALUES = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off"})
 _QUOTING = frozenset("'\"\\")
+_SPACE_RUN = re.compile(r"\s+")
 _ESCAPES = {
     "n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "a": "\a", "e": "\x1b", "E": "\x1b",
     "/": "/", "\\": "\\", "'": "'", '"': '"',
@@ -765,6 +767,7 @@ class Scrubber:
 
         self._redact = redact
         self._values: list[str] = []
+        self.space_run = 0
         self._prior_redacted: dict[tuple[str, int, bool], str] = {}
         self.learn(environ)
         self.blind = blind
@@ -786,7 +789,7 @@ class Scrubber:
         }
         lines = {line.strip() for value in values for line in value.splitlines() if line.strip()}
         bare = {"".join(char for char in value if char not in _QUOTING) for value in values | lines}
-        self._values = sorted(bare | set(self._values), key=len, reverse=True)
+        self._set_values(bare | set(self._values))
         self.blind = False
 
     def _add_redacted_values(self, values: Collection[str]) -> bool:
@@ -811,8 +814,21 @@ class Scrubber:
         existing = set(self._values)
         if bare <= existing:
             return False
-        self._values = sorted(existing | bare, key=len, reverse=True)
+        self._set_values(existing | bare)
         return True
+
+    def _set_values(self, values: Collection[str]) -> None:
+        self._values = sorted(values, key=len, reverse=True)
+        self.space_run = max((len(run) for value in self._values for run in _SPACE_RUN.findall(value)), default=0)
+
+    def squeeze(self, text: str) -> str:
+        """`text` with each whitespace run longer than any a secret holds cut to its first `space_run + 1` and
+        last `space_run` characters: no secret spans the run either way, and scrubbing reads every run as one space."""
+        keep = self.space_run
+        return _SPACE_RUN.sub(
+            lambda run: run[0] if len(run[0]) <= 2 * keep + 1 else run[0][: keep + 1] + run[0][len(run[0]) - keep :],
+            text,
+        )
 
     def _scrub_core(self, text: str, limit: int) -> str:
         if self.blind or len(text) > max(limit, SCRUB_LIMIT):
@@ -1556,6 +1572,7 @@ class Replay:
         self.thinking_pending: dict[str, tuple[float | None, str | None]] = {}
         self._thinking_closed: dict[str, None] = {}
         self._overflowed = False
+        self._space_run = scrub.space_run
         self._defer_io = defer_io
         self._outbox_lock = threading.Lock()
         self._outbox: deque[bytes] = deque()
@@ -1619,6 +1636,7 @@ class Replay:
 
     def assistant_text(self, value: str) -> dict[str, Any]:
         """The whole message is scrubbed before it is cut: a secret across the cut is still matched whole."""
+        value = self.scrub.squeeze(value)
         if len(value) > ASSISTANT_SCAN_CHARS:
             return {"text": HIDDEN, "cut": True}
         data = self.scrub(value, ASSISTANT_SCAN_CHARS).encode("utf-8", errors="replace")
@@ -1710,16 +1728,17 @@ class Replay:
                 self._io_lock.release()
 
     def assistant(self, now: float, key: str, text: str, *, done: bool, snapshot: bool = False) -> None:
+        self._check_space_run()
         if key in self.pending or text:
             before = self.pending.get(key, "")
-            if snapshot and before is not None and text.startswith(before):
+            if snapshot and before is not None and self.scrub.squeeze(text).startswith(before):
                 before = ""
             if key not in self.pending and len(self.pending) >= MAX_TRACKED:
                 self.pending.clear()
                 self._overflowed = True
             self.pending[key] = (
                 None if self._overflowed or self.scrub.blind or before is None
-                else (before + text)[: ASSISTANT_SCAN_CHARS + 1]
+                else self._squeeze_onto(before, text)
             )
         if done:
             self.flush(now, key)
@@ -1783,11 +1802,23 @@ class Replay:
         self.thinking_pending.clear()
         self._thinking_closed.clear()
 
+    def _squeeze_onto(self, before: str, text: str) -> str:
+        """`squeeze(before + text)`, rescanning only the whitespace that ends the already squeezed `before`."""
+        head = before.rstrip()
+        return (head + self.scrub.squeeze(before[len(head) :] + text))[: ASSISTANT_SCAN_CHARS + 1]
+
+    def _check_space_run(self) -> None:
+        """A pending message was squeezed for the secrets known then; a longer whitespace run in a new one hides it."""
+        if self.scrub.space_run != self._space_run:
+            self._space_run = self.scrub.space_run
+            self.pending = dict.fromkeys(self.pending)
+
     def invalidate_pending(self) -> None:
         self.pending = dict.fromkeys(self.pending)
         self.thinking_pending = {key: (started, None) for key, (started, _) in self.thinking_pending.items()}
 
     def flush(self, now: float, key: str | None = None) -> None:
+        self._check_space_run()
         if key is None:
             self.flush_thinking(now)
         for ident in tuple(self.pending) if key is None else (key,):

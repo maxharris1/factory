@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 
 import pytest
@@ -125,3 +126,64 @@ def test_a_message_too_long_to_scrub_whole_is_hidden_and_marked(tmp_path: Path) 
     [event] = _assistants(tmp_path, "codex", text)
     assert event["text"] == telemetry.HIDDEN
     assert event["cut"] is True
+
+
+@pytest.mark.parametrize("stream", ["claude", "codex", "claude-deltas"])
+@pytest.mark.parametrize("gap", [8, 9, 100])
+def test_a_padded_message_that_scrubs_under_the_limit_is_whole(tmp_path: Path, stream: str, gap: int) -> None:
+    text = ("hello" + " " * gap) * 5000
+    if stream == "claude-deltas":
+        session, _, _, _ = _session(tmp_path, environ={})
+        chunks = [text[index : index + 1000] for index in range(0, len(text), 1000)]
+        session.consume(io.BytesIO(_stream(*(_assistant(chunk, delta=True) for chunk in chunks))))
+        session.finish(0)
+        [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
+    else:
+        [event] = _assistants(tmp_path, stream, text, environ={})
+    assert event == {**event, "text": " ".join(["hello"] * 5000)}
+    assert "cut" not in event
+
+
+@pytest.mark.parametrize("stream", ["claude", "codex", "claude-deltas"])
+def test_a_secret_holding_spaces_in_a_padded_message_is_still_scrubbed(tmp_path: Path, stream: str) -> None:
+    secret = "violet \t  pineapple"
+    text = "a" + " " * 70_000 + secret + "\n" * 70_000 + "b"
+    if stream == "claude-deltas":
+        session, _, _, _ = _session(tmp_path, environ={"DEPLOY_SECRET": secret})
+        chunks = [text[index : index + 999] for index in range(0, len(text), 999)]
+        session.consume(io.BytesIO(_stream(*(_assistant(chunk, delta=True) for chunk in chunks))))
+        session.finish(0)
+        [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
+    else:
+        [event] = _assistants(tmp_path, stream, text, environ={"DEPLOY_SECRET": secret})
+    assert event == {"seq": event["seq"], "ts": event["ts"], "kind": "assistant", "text": "a [redacted-env] b"}
+
+
+@pytest.mark.parametrize(
+    "secret, text",
+    [
+        ("violet \t  pineapple", "x violet \t  pineapple" + " " * 20 + "y"),
+        ("violet \t  pineapple", "x violet" + " \t" * 6 + "pineapple y"),
+        ('"  tok"', "a" + " " * 20 + "tok" + "\n" * 20 + "b"),
+        ("a  b", "a" + " " * 9 + "b a  b"),
+        ("tok", "'" + " " * 40 + "'tok" + "\t" * 40),
+        ("x", "\\" + " " * 30 + "x"),
+    ],
+)
+def test_squeezing_whitespace_never_changes_what_the_scrubber_shows(secret: str, text: str) -> None:
+    scrub = telemetry.Scrubber({"DEPLOY_SECRET": secret})
+    squeezed = scrub.squeeze(text)
+    assert len(squeezed) < len(text)
+    assert scrub(squeezed, telemetry.SCRUB_LIMIT) == scrub(text, telemetry.SCRUB_LIMIT)
+    assert (secret.strip('"') in text) == ("[redacted-env]" in scrub(text, telemetry.SCRUB_LIMIT))
+
+
+def test_a_message_squeezed_before_a_spaced_secret_is_learned_is_hidden(tmp_path: Path) -> None:
+    path = tmp_path / "stream.jsonl"
+    scrub = telemetry.Scrubber({})
+    replay = telemetry.Replay(telemetry.EventLog(path, log=lambda _: None), scrub)
+    replay.assistant(0.0, "assistant", "violet" + " " * 12, done=False)
+    scrub.learn({"DEPLOY_SECRET": "violet" + " " * 12 + "pineapple"})
+    replay.assistant(0.0, "assistant", "pineapple", done=True)
+    [event] = [json.loads(line) for line in path.read_text().splitlines()]
+    assert event["text"] == telemetry.HIDDEN
