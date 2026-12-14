@@ -400,3 +400,16 @@ def test_an_explicitly_binary_unit_keeps_the_exact_paired_binary_interval(unit):
     assert wins["verdict"] == "inconclusive"
     assert ties["primary_outcome"]["estimator"] == "paired-binary-exact"
     assert ties["primary_outcome"]["ci"] == pytest.approx([-0.2646, 0.2646], abs=1e-4)
+
+
+@pytest.mark.parametrize("unit", ["usd", "ratio"])
+def test_a_continuous_ratio_that_happens_to_take_zero_or_one_keeps_the_normal_paired_estimator(unit):
+    metric = "cost_to_baseline_ratio"
+    spec = _spec(metric=metric, direction="lower", minimum_effect=0.25, unit=unit)
+
+    result = score(spec, _fixture(metric=metric, rows={"feature": [(1.0, 0.0)] * 4 + [(1.0, 1.0)] * 4}))
+
+    assert result["primary_outcome"]["estimator"] == "paired-normal"
+    assert result["primary_outcome"]["ci"] == pytest.approx([-0.8704, -0.1296], abs=1e-4)
+    assert result["primary_outcome"]["standard_error"] == pytest.approx(0.1890, abs=1e-4)
+    assert result["verdict"] == "retain"

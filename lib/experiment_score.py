@@ -13,7 +13,7 @@ CONFIDENCE = 0.95
 _Z = statistics.NormalDist().inv_cdf(0.5 + CONFIDENCE / 2)
 _IDENTITY = ("project", "work_id", "work_type")
 _BINARY_UNITS = frozenset({
-    "binary", "boolean", "bool", "indicator", "rate", "ratio", "proportion", "share", "fraction", "probability",
+    "binary", "boolean", "bool", "indicator", "rate", "proportion", "share", "fraction", "probability",
 })
 INTERPRETATION = (
     "observed outcome change on matched pairs; a recommendation for an operator, never applied automatically"
@@ -116,10 +116,14 @@ def _paired_binary(matched: list[tuple[float, float]]) -> dict[str, Any]:
 
 
 def _binary(spec: ExperimentSpec, pairs: Sequence[Mapping[str, Any]]) -> bool:
-    """A binary or rate outcome (by unit, or a unitless `*_rate` metric) whose every scored value is 0 or 1."""
+    """A binary or rate outcome whose every scored value is 0 or 1.
+
+    A blank or `ratio` unit counts only for a `*_rate` metric: a ratio such as cost over baseline cost is
+    continuous and can exceed one.
+    """
     outcome = spec.primary_outcome
     unit = outcome.unit.strip().lower()
-    if unit not in _BINARY_UNITS and (unit or not outcome.metric.endswith("_rate")):
+    if unit not in _BINARY_UNITS and (unit not in ("", "ratio") or not outcome.metric.endswith("_rate")):
         return False
     return all(value in (0.0, 1.0) for pair in _values(pairs, outcome.metric)[0] for value in pair)
 
