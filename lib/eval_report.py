@@ -423,6 +423,7 @@ class QaRunnerDigest:
     lanes: int = 0
     lane_hours: float = 0.0
     queue_wait_hours: float = 0.0
+    partial: int = 0
 
 
 @dataclass(frozen=True)
@@ -1921,6 +1922,7 @@ def _weekly_digest(db: sqlite3.Connection, window: MetricWindow) -> WeeklyDigest
             QaRunnerDigest(
                 name, counts["PASS"], counts["FAIL"], counts["BLOCKED"], counts["cancelled"],
                 int(counts["lanes"]), round(counts["lane_hours"], 3), round(counts["queue_wait_hours"], 3),
+                partial=counts["PARTIAL"],
             )
             for name, counts in sorted(qa.items())
         ),

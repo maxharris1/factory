@@ -16,6 +16,7 @@ from lib.factory_md import load_factory_md, parse_factory_context, parse_factory
 from lib.feeder import parse_intake
 from lib.feeder_gates import GateLines, Holds, github_ref, parse_gate_lines
 from lib.followups import (
+    SPLIT_LIMIT,
     SplitPart,
     followup_findings,
     followup_issue,
@@ -163,6 +164,7 @@ def test_follow_up_ticket_passes_feeder_intake(risk: str) -> None:
     assert intake.plan_first is False
     assert intake.depends_on == "#42"
     assert len(intake.criteria) == 2
+    assert "item 1" in intake.criteria[0] and "item 3" in intake.criteria[1]
 
 
 @pytest.mark.parametrize(
@@ -213,6 +215,19 @@ def test_follow_up_ticket_body_fits_github_limit() -> None:
     assert len(body) <= 65536
     assert "Blocked by: #42" in body.splitlines()
     assert body.splitlines()[-1] == "<!-- orch-followup verdict=99 -->"
+
+
+def test_many_follow_ups_keep_their_checks_with_their_evidence_at_the_size_limit() -> None:
+    findings = tuple(f"{n}. [follow-up] f-{n}. Case {n} fails." for n in range(1, 801))
+    _title, body = followup_issue("owner/repo", 42, 4, "https://x", "99", findings, "low")
+    assert len(body) <= 65536
+    assert "cut to fit" in body
+    assert body.splitlines()[-1] == "<!-- orch-followup verdict=99 -->"
+    intake = parse_intake(body, ())
+    assert intake.defects == ()
+    assert 0 < len(intake.criteria) < len(findings)
+    quoted = tuple(line[2:] for line in body.splitlines() if line.startswith("> "))
+    assert quoted == findings[:len(intake.criteria)]
 
 
 def review_brief(round_text: str, followup: int | None, *, block_on: str | None = None) -> str:
@@ -443,6 +458,55 @@ def test_approve_with_follow_ups_ships_as_before_and_files_one_ticket(tmp_path: 
 
     assert (actions.creates, actions.posts) == (1, 1)
     assert filings(queue) == [(VERDICT_ID, 4, "commented", 300)]
+
+
+def test_runtime_follow_up_keeps_one_source_and_a_focused_check(tmp_path: Path) -> None:
+    actions = FollowupActions()
+    dispatcher, _queue = at_round(tmp_path, actions, 4)
+    finding = (
+        "2. [follow-up] f-7. Rule: a retry must reuse the pending export.\n"
+        "   Verified at `lib/export.py:81` by retrying after a timeout.\n"
+        "   Observed: two exports ran. Impact: the customer was billed twice.\n"
+        "   Expected: one export and one charge."
+    )
+    duplicate = finding.replace("2. [follow-up]", "3) [Follow-up]")
+    items = ("1. [minor] rename the export.", finding, duplicate, "\n## Checks\nCI green.")
+    approve = verdict_ticket("APPROVE", 4, items, risk="low")
+    original = "Risk: high\nDepends on: #80\nTouches: old.py\nTarget branch: release\nTeam: accounting"
+    dispatcher.process(replace(approve, issue_body=original))
+
+    [(_title, body, labels)] = actions.issues.values()
+    assert labels == ()
+    assert approve.comments[0].url in body
+    assert "> " + finding.replace("\n", "\n> ") in body
+    assert body.count("the customer was billed twice") == 1
+    assert "CI green" not in body and "[minor]" not in body
+    assert all(line not in body for line in original.splitlines())
+    assert parse_gate_lines(body, "owner/repo") == GateLines(
+        blocked_by=frozenset({github_ref("owner/repo", 42)}), touches=frozenset({"lib/export.py"})
+    )
+    intake = parse_intake(body, ("factory:ready",))
+    assert intake.defects == ()
+    assert (intake.risk, intake.depends_on) == ("low", "#42")
+    [check] = intake.criteria
+    assert "f-7" in check and "verify the expected result with the same input" in check
+    assert body.splitlines()[-1] == f"<!-- orch-followup verdict={VERDICT_ID} -->"
+
+
+def test_unsupported_observation_stays_unverified_until_reproduced(tmp_path: Path) -> None:
+    actions = FollowupActions()
+    dispatcher, _queue = at_round(tmp_path, actions, 4)
+    finding = "1. [follow-up] f-9. Unsupported observation: a retry might lose the export."
+    dispatcher.process(verdict_ticket("APPROVE", 4, (finding,)))
+
+    [(_title, body, _labels)] = actions.issues.values()
+    assert f"> {finding}" in body
+    assert "unverified" in body.lower()
+    assert "Touches:" not in body
+    intake = parse_intake(body, ())
+    assert intake.defects == ()
+    [check] = intake.criteria
+    assert "f-9" in check and "If confirmed" in check
 
 
 def test_a_crash_after_each_tracker_write_never_writes_twice(tmp_path: Path) -> None:
@@ -933,6 +997,100 @@ def test_a_split_issue_passes_the_intake_parse() -> None:
     assert parse_gate_lines(body, "o/r") == GateLines(blocked_by=frozenset({github_ref("o/r", "1201")}))
     _, body = split_issue("1052", plan_url, "77", 1, first, "low", ())
     assert parse_intake(body, ()).depends_on == "none"
+    assert "## Scope" not in body
+
+
+def test_only_the_replay_child_owns_the_progress_bar_in_its_scope() -> None:
+    plan = """## Plan
+Whole plan details.
+
+## Proposed split
+### Browser stage
+- ac-2: Show frame expired on 404.
+Scope:
+- Draw the key-moment thumbnail strip.
+
+### Sign-in lane replay
+- ac-1: Click replay on lane 1.
+Estimate: 160
+Depends on: part 1
+
+Scope:
+- A click on a Plan scenario seeks the scrubber to that scenario's first frame.
+- The header's per-scenario progress bar.
+
+Generated footer.
+
+## Throughput checkpoint
+Plan-wide notes.
+"""
+    stage, replay = split_parts(plan)
+    _, stage_body = split_issue("4454", "url", "77", 1, stage, "low", ())
+    _, body = split_issue("4454", "url", "77", 2, replay, "low", (4589,))
+    assert "thumbnail strip" in stage_body and "progress bar" not in stage_body
+    assert "## Scope" in body
+    assert "seeks the scrubber" in body
+    assert "The header's per-scenario progress bar." in body
+    for unrelated in ("Whole plan", "thumbnail strip", "frame expired", "Generated footer", "Plan-wide notes"):
+        assert unrelated not in body
+    intake = parse_intake(body, ())
+    assert intake.defects == ()
+    assert intake.criteria == ("ac-1: Click replay on lane 1.",)
+
+
+def test_a_long_scope_is_bounded_without_cutting_the_criteria_or_next_part() -> None:
+    plan = (
+        "## Proposed split\n### Replay\n#### Scope\n\n- Show the progress bar.\n\n"
+        f"- {'x' * SPLIT_LIMIT} straggler\n"
+        "- ac-1: Play the lane.\n### Stage\n- ac-2: Render the stage.\n"
+    )
+    replay, stage = split_parts(plan)
+    _, body = split_issue("4454", "url", "77", 1, replay, "low", ())
+    assert "Show the progress bar." in body
+    assert "read the rest in the plan" in body and "straggler" not in body
+    assert parse_intake(body, ()).criteria == ("ac-1: Play the lane.",)
+    assert stage.criteria == ("ac-2: Render the stage.",)
+
+
+def test_fenced_examples_and_nested_scope_items_cannot_schedule_a_split() -> None:
+    plan = """## Proposed split
+### Stage
+- ac-2: Render the stage.
+- Example metadata
+  - Risk: high
+  - Depends on: none
+  Estimate: 999
+### Replay
+- ac-1: Play the lane.
+Scope:
+- Show the progress bar.
+  - Risk: high
+  - Depends on: none
+  - Blocked by: #900
+  - Conflicts with: #901
+  - Touches: example.py
+  - Features: new:example
+~~~markdown
+### Example
+- ac-3: Do not file this.
+Estimate: 999
+Risk: high
+Depends on: none
+~~~
+Estimate: 160
+Risk: low
+Depends on: part 1
+"""
+    stage, replay = split_parts(plan)
+    assert (stage.estimate, stage.risk, stage.depends) == (None, None, None)
+    assert (replay.estimate, replay.risk, replay.depends) == (160, "low", (1,))
+    _, body = split_issue("4454", "url", "77", 2, replay, "low", (4589,))
+    assert "Show the progress bar." in body
+    assert "Do not file this" not in body
+    assert parse_gate_lines(body, "o/r") == GateLines(blocked_by=frozenset({github_ref("o/r", "4589")}))
+    intake = parse_intake(body, ())
+    assert (intake.risk, intake.depends_on, intake.journeys) == ("low", "#4589", ())
+    assert intake.criteria == ("ac-1: Play the lane.",)
 
 
 def test_the_split_comment_links_every_part_once_by_marker() -> None:
