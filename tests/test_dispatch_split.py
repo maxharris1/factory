@@ -1564,8 +1564,20 @@ def _two_part_plan(first: str, second: str) -> str:
         ),
         ("bin/orch, lib/b.py", "- ac-1: Update bin/orch.", {"bin/orch"}),
         ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py using lib/b.py.sample for reference.", {"lib/a.py"}),
+        (
+            "lib/a.py, lib/b.py",
+            "Scope: Write lib/a.py. Read-only anchors: lib/c.py, lib/b.py.\n- ac-1: Write the first half.",
+            {"lib/a.py"},
+        ),
+        ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py using lib/b.py as a read-only anchor.", {"lib/a.py"}),
+        ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py, read from lib/c.py and lib/b.py.", {"lib/a.py"}),
+        ("docs/reference.md, lib/b.py", "- ac-1: Update docs/reference.md.", {"docs/reference.md"}),
+        ("lib/anchors.py, lib/b.py", "- ac-1: Rename lib/anchors.py.", {"lib/anchors.py"}),
     ],
-    ids=["scope-anchor", "extensionless", "filename-prefix"],
+    ids=[
+        "scope-anchor", "extensionless", "filename-prefix", "anchor-list", "trailing-anchor",
+        "read-from-list", "marker-word-in-path", "marker-word-in-filename",
+    ],
 )
 def test_prose_write_set_is_exact_and_skips_read_only_anchors(
     tmp_path: Path, parent_touches: str, first: str, expected_first: set[str]

@@ -29,7 +29,7 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.factory_md import effective_estimate, padded_estimate, padding_text
-from lib.feeder_gates import FILE_PATH, matches_at_or_under, parse_gate_lines
+from lib.feeder_gates import FILE_PATH, matches_at_or_under, parse_gate_lines, path_tokens
 from lib.followups import (
     SplitPart,
     approved_design_refs,
@@ -91,7 +91,8 @@ def _split_child_risk(parent_risk: str, part: SplitPart, hold_paths: Collection[
         return "high"
     if parent_risk == "low":
         return "low"
-    paths = [*_named_paths(" ".join((part.title, part.scope, *part.criteria))), *(part.touches or ())]
+    prose = _URL.sub(" ", " ".join((part.title, part.scope, *part.criteria)))
+    paths = [*_named_paths(prose), *path_tokens(prose), *(part.touches or ())]
     if parent_risk == "high" and paths and all(_low_risk_path(path, hold_paths) for path in paths):
         return "low"
     return "high"

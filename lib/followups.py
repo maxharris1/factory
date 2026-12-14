@@ -303,8 +303,9 @@ _SPLIT_DESIGN_REF = re.compile(
 )
 _SPLIT_GOAL = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?goal:(?:\*\*)?\s*(.*?)\s*$", re.IGNORECASE)
 _SPLIT_TOUCHES = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?touches:", re.IGNORECASE)
-_READ_ONLY = re.compile(r"\b(?:read[- ]only|anchors?|reference|read(?:s|ing)?\s+from)\b", re.IGNORECASE)
-_CLAUSE_END = re.compile(r"[.;,](?=\s)|\n")
+_SENTENCE_END = re.compile(r"[.;](?=\s|$)|\n")
+_LIST_JOINERS = frozenset({"and", "or", "&"})
+_ANCHOR_REACH = 3
 _SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
 _SPLIT_REFS = re.compile(r"(?:parts?\s*)?\d+(?:\s*(?:,|and|&)\s*(?:parts?\s*)?\d+)*", re.IGNORECASE)
 _DESIGN_REF_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+;=%-]+$")
@@ -573,14 +574,76 @@ def _ungated(paragraphs: Iterable[str]) -> tuple[str, ...]:
 
 def _split_write_paths(part: SplitPart) -> tuple[str, ...]:
     """The paths the part writes: its `Touches:` field, else every path its prose names
-    outside a clause's read-only marker (`read-only`, `anchor`, `reference`, `read from`)."""
+    except the read-only ones (see `_read_only_words`)."""
     if part.touches is not None:
         return part.touches
     named: list[str] = []
-    for clause in _CLAUSE_END.split("\n".join((part.title, part.scope, *part.criteria))):
-        marker = _READ_ONLY.search(clause)
-        named += path_tokens(clause[: marker.start()] if marker else clause)
+    for sentence in _SENTENCE_END.split("\n".join((part.title, part.scope, *part.criteria))):
+        words = sentence.split()
+        read_only = _read_only_words(words)
+        named += [path for i, word in enumerate(words) if i not in read_only for path in path_tokens(word)]
     return tuple(dict.fromkeys(named))
+
+
+def _bare(word: str) -> str:
+    return word.strip("`'\"()[]<>*_").rstrip(",:!?").lower()
+
+
+def _marker_end(words: list[str], i: int) -> int | None:
+    """The index after the read-only marker at word `i`, or None. The markers are `read-only`,
+    `read only`, `read from`, `anchor` and `for`/`as`/`a reference`; a path is never a marker."""
+    if path_tokens(words[i]):
+        return None
+    word = _bare(words[i])
+    if re.fullmatch(r"read-?only|anchors?", word):
+        return i + 1
+    if word == "reference" and i and _bare(words[i - 1]) in ("for", "as", "a"):
+        return i + 1
+    if re.fullmatch(r"read(?:s|ing)?", word) and i + 1 < len(words) and _bare(words[i + 1]) in ("only", "from"):
+        return i + 2
+    return None
+
+
+def _reachable(words: list[str], first: int, last: int) -> bool:
+    """Whether at most `_ANCHOR_REACH` words and no comma lie between words `first` and `last`."""
+    return last - first - 1 <= _ANCHOR_REACH and not any(word.endswith(",") for word in words[first:last])
+
+
+def _read_only_words(words: list[str]) -> set[int]:
+    """The indexes of the path words a read-only marker covers. A marker ending in `:`, or
+    `read from`, covers the list of paths after it; any other covers the nearer of the path
+    before it and the list after it, within `_ANCHOR_REACH` words and not across a comma."""
+    paths = [i for i, word in enumerate(words) if path_tokens(word)]
+    covered: set[int] = set()
+    i = 0
+    while i < len(words):
+        end = _marker_end(words, i)
+        if end is None:
+            i += 1
+            continue
+        while end < len(words) and (later := _marker_end(words, end)) is not None:
+            end = later
+        after = next((j for j in paths if j >= end and _reachable(words, end - 1, j)), None)
+        before = next((j for j in reversed(paths) if j < i and _reachable(words, j, i)), None)
+        lists = words[end - 1].endswith(":") or _bare(words[end - 1]) == "from"
+        if after is not None and (lists or before is None or after - end < i - before - 1):
+            covered |= _path_list(words, after, paths)
+        elif before is not None and not lists:
+            covered.add(before)
+        i = end
+    return covered
+
+
+def _path_list(words: list[str], start: int, paths: list[int]) -> set[int]:
+    """The path at `start` and the paths listed after it with commas, `and` or `or`."""
+    listed = {start}
+    j = start
+    while True:
+        k = j + 1 + (j + 1 < len(words) and _bare(words[j + 1]) in _LIST_JOINERS)
+        if k not in paths or words[j].rstrip(",").endswith(")") or not (words[j].endswith(",") or k == j + 2):
+            return listed
+        listed.add(k)
+        j = k
 
 
 def _split_write_set(part: SplitPart, parent: Collection[str]) -> tuple[str, ...]:

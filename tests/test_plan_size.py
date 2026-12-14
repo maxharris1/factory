@@ -713,8 +713,10 @@ def test_a_high_parent_part_naming_any_other_path_or_none_stays_high(criterion: 
     [
         "- ac-1: Verify the fix with tests/test_a.py.\nTouches: lib/a.py, tests/test_a.py",
         "Scope: Write lib/a.py.\n- ac-1: Verify the fix with tests/test_a.py.",
+        "Scope: Update Dockerfile and tests/test_a.py.\n- ac-1: Use the new base image.",
+        "- ac-1: Use the new base image.\nTouches: Makefile, tests/test_a.py",
     ],
-    ids=["touches-field", "scope"],
+    ids=["touches-field", "scope", "extensionless-scope", "extensionless-touches"],
 )
 def test_a_production_write_outside_the_criteria_keeps_a_test_part_high(block: str) -> None:
     plan = f"## Proposed split\n### Fix\n{block}\n### Docs\n- ac-2: Edit docs/a.md.\n"
