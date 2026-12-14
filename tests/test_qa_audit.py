@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from lib.qa_audit import AskedScenario, Gap, LaneEvidence, audit
+from lib.evidence import CriteriaEvidence, Criterion
+from lib.evidence.receipt import EvidenceReceipt
+from lib.intent_snapshot import freeze
+from lib.qa_attribution import Check, LaneProof, attribute_run_failure
+from lib.qa_audit import AskedScenario, Gap, LaneEvidence, RunIdentity, audit
+from lib.qa_storage import lane_prefix
 
 START = "a" * 40
 METHOD = "verify-shop"
@@ -334,3 +341,171 @@ def test_the_module_imports_nothing_that_does_io() -> None:
     }
 
     assert imported <= {"__future__", "collections", "dataclasses", "typing"}
+
+
+BASE = "b" * 40
+INTENT = freeze(CriteriaEvidence("4915", None, "issue", None, "", (Criterion("ac-1", "Show three lines"),), None, ("ac-1",)))
+PASS = "the table shows three lines"
+FAIL = "the table is empty"
+
+
+def _proof(side, outcome, *, length=40, observed=None, base=BASE):
+    number, commit = (1, START) if side == "head" else (2, base)
+    entry = _entry(S1, outcome)
+    entry["observed"] = observed or (FAIL if outcome == "failed" else PASS)
+    if outcome == "failed":
+        entry["cause"] = "product"
+    content = entry["observed"].encode()
+    digest = hashlib.sha256(content).hexdigest()
+    for artifact in entry["artifacts"]:
+        data = content if artifact["path"] == S1.pass_output else b"x"
+        artifact.update(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+    lane = _lane(
+        [entry], lane=number, commit=commit[:length], base_commit=base[:length],
+        kind="head" if side == "head" else "base-check", status="ISSUES" if outcome == "failed" else "PASS",
+    )
+    lane.manifest["files"] = [dict(item) for item in entry["artifacts"]]
+    receipt = EvidenceReceipt(
+        issue_key=INTENT.issue_key, intent_revision=INTENT.revision, requirement_id=INTENT.requirements[0].id,
+        tested_head=commit, claim="Show three lines", observation=entry["observed"], environment="Chromium",
+        kind="test-result", object_key=lane_prefix("o/shop", "run-1", number) + S1.pass_output,
+        sha256=digest, expires_at=100,
+    )
+    return LaneProof(
+        replace(lane, commit=commit), Check(True, "healthy"), Check(True, "loaded"), "books-v1", receipt,
+    )
+
+
+def _compare(head, base=None, *, new=False, current=START, now=99, fetch=None, base_commit=BASE):
+    objects = {}
+    for proof in (head, base):
+        if proof and proof.receipt:
+            prefix = lane_prefix("o/shop", "run-1", proof.evidence.lane)
+            objects[prefix + S1.pass_output] = proof.receipt.observation.encode()
+            objects[prefix + S1.after] = objects[prefix + S1.video] = b"x"
+    return attribute_run_failure(
+        S1, head, base, run=RunIdentity("o/shop", "run-1", START, base_commit, current),
+        snapshot=INTENT, now=now, fetch=fetch or objects.get, new_journey=new,
+    )
+
+
+class TestComparableEvidence:
+    @pytest.mark.parametrize("length", [40, 12, 7])
+    def test_passing_base_attributes_failure_to_change(self, length):
+        result = _compare(
+            _proof("head", "failed", length=length), _proof("base", "verified", length=length), current=START[:length],
+        )
+        assert (result.cause, result.role, result.inconclusive) == ("product-defect", "builder", False)
+        assert FAIL in result.observation and PASS in result.observation
+
+    def test_shared_failure_is_pre_existing(self):
+        result = _compare(_proof("head", "failed"), _proof("base", "failed"))
+        assert (result.cause, result.role, result.inconclusive) == ("pre-existing", "product-owner", False)
+        assert FAIL in result.observation and "base" in result.observation
+
+    def test_new_journey_is_distinct_from_missing_base_evidence(self):
+        head = _proof("head", "failed")
+        new = _compare(head, new=True)
+        missing = _compare(head)
+        assert new.inconclusive and "new journey" in new.observation and FAIL in new.observation
+        assert missing.inconclusive and "no base observation" in missing.observation
+        assert "new journey" not in missing.observation
+
+
+class TestUnverifiedEvidence:
+    @pytest.mark.parametrize("current", ["c" * 40, START[:6], ""])
+    def test_moved_or_insufficient_head(self, current):
+        result = _compare(_proof("head", "failed"), _proof("base", "verified"), current=current)
+        assert result.inconclusive and "head" in result.observation
+
+    def test_wrong_build_even_when_lane_and_manifest_agree(self):
+        head = _proof("head", "failed")
+        wrong = "c" * 40
+        head.evidence.result["commit"] = head.evidence.manifest["commit"] = wrong
+        head = replace(head, evidence=replace(head.evidence, commit=wrong), receipt=replace(head.receipt, tested_head=wrong))
+        assert _compare(head, _proof("base", "verified")).inconclusive
+
+    @pytest.mark.parametrize("fixture_id", ["books-v2", None])
+    def test_different_or_missing_fixtures(self, fixture_id):
+        base = replace(_proof("base", "verified"), fixture_id=fixture_id)
+        result = _compare(_proof("head", "failed"), base)
+        assert result.inconclusive and "fixture" in result.observation
+
+    def test_expired_proof(self):
+        result = _compare(_proof("head", "failed"), _proof("base", "verified"), now=100)
+        assert result.inconclusive and "expired" in result.observation
+
+    @pytest.mark.parametrize("side", ["head", "base"])
+    @pytest.mark.parametrize("problem", ["missing", "mismatch", "stale-run", "wrong-lane", "wrong-base", "missing-receipt"])
+    def test_invalid_proof_on_either_build(self, side, problem):
+        proofs = {"head": _proof("head", "failed"), "base": _proof("base", "verified")}
+        lane = proofs[side].evidence
+        if problem == "missing":
+            lane.manifest["files"].pop(0)
+        elif problem == "mismatch":
+            lane.manifest["mismatches"].append({"path": S1.after, "reason": "sha256"})
+        elif problem == "stale-run":
+            lane.result["run_id"] = lane.manifest["run_id"] = "old-run"
+        elif problem == "wrong-lane":
+            lane.manifest["lane"] = 3
+        elif problem == "wrong-base":
+            lane.result["base_commit"] = "c" * 40
+        else:
+            proofs[side] = replace(proofs[side], receipt=None)
+        result = _compare(proofs["head"], proofs["base"])
+        assert result.inconclusive and side in result.observation
+
+    @pytest.mark.parametrize("content", [None, b"different bytes"])
+    def test_receipt_must_resolve_to_the_artifact(self, content):
+        result = _compare(_proof("head", "failed"), _proof("base", "verified"), fetch=lambda key: content)
+        assert result.inconclusive
+
+    @pytest.mark.parametrize("outcome", ["inconclusive", "needs-human", "failed"])
+    def test_non_pass_or_unrelated_failure_cannot_establish_a_regression(self, outcome):
+        base = _proof("base", outcome, observed="different observation")
+        assert _compare(_proof("head", "failed"), base).inconclusive
+
+    def test_prefix_shared_by_both_builds_is_ambiguous(self):
+        base = START[:7] + "b" * 33
+        head = _proof("head", "failed", base=base)
+        head.evidence.result["commit"] = START[:7]
+        previous = _proof("base", "verified", base=base)
+        assert _compare(head, previous, base_commit=base).inconclusive
+        head.evidence.result["commit"] = START[:8]
+        assert _compare(head, previous, base_commit=base).cause == "product-defect"
+
+    @pytest.mark.parametrize("changes", [
+        {"tested_head": BASE}, {"intent_revision": "0" * 16}, {"environment": "Firefox"},
+        {"object_key": "qa/shop/old-run/lane-1/s-1/pass.txt"}, {"observation": PASS},
+    ])
+    def test_unrelated_receipt(self, changes):
+        head = _proof("head", "failed")
+        head = replace(head, receipt=replace(head.receipt, **changes))
+        assert _compare(head, _proof("base", "verified")).inconclusive
+
+    @pytest.mark.parametrize("screenshot", [None, b"wrong image"])
+    def test_manifest_alone_cannot_prove_a_missing_or_changed_screenshot(self, screenshot):
+        def fetch(key):
+            if key.endswith(S1.after):
+                return screenshot
+            if key.endswith(S1.video):
+                return b"x"
+            return FAIL.encode() if "lane-1" in key else PASS.encode()
+
+        result = _compare(_proof("head", "failed"), _proof("base", "verified"), fetch=fetch)
+        assert result.inconclusive and S1.after in result.observation
+
+    def test_different_methods_even_when_each_lane_matches_its_brief(self):
+        base = _proof("base", "verified")
+        base.evidence.result["method"] = "other"
+        base = replace(base, evidence=replace(base.evidence, method="other"))
+        assert _compare(_proof("head", "failed"), base).inconclusive
+
+    def test_failed_lane_still_needs_a_usable_fixture(self):
+        head = replace(_proof("head", "failed"), fixture=Check(False, "load failed"))
+        assert _compare(head, _proof("base", "verified")).inconclusive
+
+    def test_duplicate_scenario_cannot_supply_a_convenient_outcome(self):
+        base = _proof("base", "verified")
+        base.evidence.result["scenarios"].append(_entry(S1, "failed"))
+        assert _compare(_proof("head", "failed"), base).inconclusive

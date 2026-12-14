@@ -27,6 +27,21 @@ class LaneEvidence:
 
 
 @dataclass(frozen=True)
+class RunIdentity:
+    repo: str
+    run_id: str
+    head: str
+    base_commit: str
+    current_head: str
+
+
+@dataclass(frozen=True)
+class AuditedObservation:
+    entry: Mapping[str, Any]
+    media: Mapping[str, str]
+
+
+@dataclass(frozen=True)
 class Gap:
     kind: GapKind
     scenario: str | None
@@ -68,6 +83,79 @@ def audit(
         + _head_moved(start_commit, current_head)
     )
     return tuple(gaps) or "clean"
+
+
+def _names_revision(revision: object, commit: str, other: str) -> bool:
+    return isinstance(revision, str) and len(revision) >= 7 and commit.startswith(revision) and not other.startswith(revision)
+
+
+def _artifact_hashes(raw: object) -> dict[str, str] | None:
+    if not _well_formed(raw):
+        return None
+    hashes = {}
+    for item in _items(raw):
+        path = canonical_path(item["path"])
+        digest = item.get("sha256")
+        if not path or path.startswith("/") or ".." in path.split("/") or path in hashes or not isinstance(digest, str):
+            return None
+        hashes[path] = digest
+    return hashes
+
+
+def audit_observation(
+    run: RunIdentity, side: Literal["head", "base"], lane: LaneEvidence, scenario: AskedScenario, digest: str,
+) -> AuditedObservation | str:
+    if not _names_revision(run.current_head, run.head, run.base_commit):
+        return "head moved or indistinguishable from base"
+    if not run.run_id.strip() or type(lane.lane) is not int or lane.lane < 1:
+        return "missing run or lane identity"
+    commit, other = (run.head, run.base_commit) if side == "head" else (run.base_commit, run.head)
+    for record in (lane.result, lane.manifest):
+        if not isinstance(record, Mapping) or record.get("run_id") != run.run_id:
+            return "wrong run"
+        if type(record.get("lane")) is not int or record["lane"] != lane.lane:
+            return "wrong lane"
+    if not _names_revision(lane.manifest.get("commit"), commit, other):
+        return "wrong manifest commit"
+    result = lane.result
+    kinds = ("head",) if side == "head" else ("regression", "base-check")
+    if result.get("kind") not in kinds or not _names_revision(result.get("base_commit"), run.base_commit, run.head):
+        return "wrong build for lane"
+    if result.get("status") not in ("PASS", "ISSUES") or not lane.method.strip():
+        return "unusable lane"
+
+    view = _view(lane)
+    gaps = _lane_claims(view, revisions=(commit, other)) + _malformed(view) + _receipts(view, {scenario.id: scenario})
+    if gaps:
+        return gaps[0].detail
+    entries = [item for item in result["scenarios"] if item["id"] == scenario.id]
+    if len(entries) != 1:
+        return "missing or ambiguous scenario result"
+    entry = entries[0]
+    if entry["result"] == "failed" and result["status"] != "ISSUES":
+        return "failure contradicts lane status"
+    return _audit_artifacts(view, entry, scenario, digest)
+
+
+def _audit_artifacts(
+    view: _View, entry: Mapping[str, Any], scenario: AskedScenario, digest: str,
+) -> AuditedObservation | str:
+    listed = _artifact_hashes(entry.get("artifacts"))
+    files = _artifact_hashes(view.evidence.manifest.get("files"))
+    if listed is None or files is None:
+        return "malformed artifacts"
+    required = [path for _, path in _required(scenario)]
+    if not listed.keys() <= files.keys() or any(path not in listed for path in required):
+        return "missing artifact"
+    if listed.keys() & view.mismatched:
+        return "artifact mismatch"
+    output = canonical_path(scenario.pass_output)
+    if files[output] != digest:
+        return "pass output does not match receipt"
+    media = {path: files[path] for path in required if path != output}
+    if any(listed[path] != sha for path, sha in media.items()):
+        return "artifact digest mismatch"
+    return AuditedObservation(entry, media)
 
 
 def _view(lane: LaneEvidence) -> _View:
@@ -114,10 +202,13 @@ def _well_formed(raw: object) -> bool:
     return isinstance(raw, list) and all(isinstance(item, Mapping) and isinstance(item.get("path"), str) for item in raw)
 
 
-def _lane_claims(view: _View) -> list[Gap]:
+def _lane_claims(view: _View, *, revisions: tuple[str, str] | None = None) -> list[Gap]:
     lane = view.evidence
     gaps = []
-    if view.commit != lane.commit:
+    commit_ok = view.commit == lane.commit
+    if revisions is not None:
+        commit_ok = all(_names_revision(value, *revisions) for value in (view.commit, lane.commit))
+    if not commit_ok:
         gaps.append(Gap("lane-commit", None, lane.lane, f"Lane {lane.lane}'s result does not name the commit its brief named."))
     if view.method != lane.method:
         gaps.append(Gap("lane-method", None, lane.lane, f"Lane {lane.lane}'s result does not name the method its brief named."))
