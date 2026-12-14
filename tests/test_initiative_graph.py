@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from io import StringIO
+from itertools import combinations
+import random
 
 import pytest
 
@@ -14,6 +16,7 @@ from lib.feeder_gates import (
     Progress,
     Ref,
     RefStatus,
+    Wait,
     blocker_waits,
 )
 from lib.initiative_graph import (
@@ -389,3 +392,206 @@ def test_empty_graph_duplicate_dependency_and_error_plan_formatting() -> None:
     assert "Longest dependency chain: unavailable" in rendered
     assert "Eligible: c" in rendered
 
+
+def _replay_batch(
+    graph: InitiativeGraph,
+    batch: tuple[str, ...],
+    *,
+    in_flight: tuple[str, ...] = (),
+) -> Wait | None:
+    refs = {ticket.id: Ref("linear", ticket.repo, ticket.id) for ticket in graph.tickets}
+    lines = {
+        ticket.id: GateLines(
+            touches=frozenset(ticket.touches),
+            conflicts_with=frozenset(refs[other] for other in ticket.conflicts_with if other in refs and other != ticket.id),
+        )
+        for ticket in graph.tickets
+    }
+    holds = Holds(policies=graph.policies)
+    for tid in sorted(in_flight):
+        holds.take(refs[tid], (), lines[tid])
+    for tid in batch:
+        wait = holds.collision(refs[tid], lines[tid])
+        if wait is not None:
+            return wait
+        holds.take(refs[tid], (), lines[tid])
+    return None
+
+
+def _exhaustive_widest(
+    graph: InitiativeGraph,
+    eligible: tuple[str, ...],
+    *,
+    in_flight: tuple[str, ...] = (),
+) -> tuple[tuple[str, ...], ...]:
+    admissible: list[tuple[str, ...]] = []
+    for size in range(len(eligible) + 1):
+        for batch in combinations(eligible, size):
+            forward = _replay_batch(graph, batch, in_flight=in_flight) is None
+            reverse = _replay_batch(graph, tuple(reversed(batch)), in_flight=in_flight) is None
+            assert forward == reverse
+            if forward:
+                admissible.append(batch)
+    max_size = max(len(batch) for batch in admissible)
+    return tuple(sorted(batch for batch in admissible if len(batch) == max_size))
+
+
+def test_in_flight_directory_capacity_admits_one_sibling_and_releases_when_parent_completes() -> None:
+    graph = InitiativeGraph(
+        (
+            Ticket("a", repo="org/app", touches=("lib/x/",)),
+            Ticket("b", repo="org/app", touches=("lib/y/",)),
+            Ticket("c", repo="org/app", touches=("lib/",)),
+        ),
+        policies={"org/app": PathPolicy(max_holders=2)},
+    )
+
+    with_parent = graph.ready_set(in_flight=("c",))
+    assert with_parent.eligible == ("a", "b")
+    assert with_parent.held == {}
+    assert with_parent.widest == ("a",)
+    assert with_parent.widest_alternatives == (("a",), ("b",))
+    assert _replay_batch(graph, ("a", "b"), in_flight=("c",)) is not None
+    for batch in with_parent.widest_alternatives:
+        assert _replay_batch(graph, batch, in_flight=("c",)) is None
+
+    released = graph.ready_set(done=("c",))
+    assert released.eligible == ("a", "b")
+    assert released.widest == ("a", "b")
+    assert released.widest_alternatives == (("a", "b"),)
+    assert _replay_batch(graph, released.widest) is None
+
+    parent_blocked = graph.ready_set(blocked=("c",))
+    assert parent_blocked.eligible == ("a", "b")
+    assert parent_blocked.widest == ("a", "b")
+    assert _replay_batch(graph, parent_blocked.widest) is None
+
+    coupled = InitiativeGraph(
+        (
+            Ticket("a", repo="org/app", touches=("lib/x/",), conflicts_with=("d",)),
+            Ticket("b", repo="org/app", touches=("lib/y/",)),
+            Ticket("c", repo="org/app", touches=("lib/",)),
+            Ticket("d", repo="org/web", touches=("web/app.ts",)),
+        ),
+        policies={"org/app": PathPolicy(max_holders=2)},
+    )
+    coupled_ready = coupled.ready_set(in_flight=("c",))
+    assert coupled_ready.eligible == ("a", "b", "d")
+    assert coupled_ready.widest == ("b", "d")
+    assert coupled_ready.widest_alternatives == (("b", "d"),)
+    assert _replay_batch(coupled, coupled_ready.widest, in_flight=("c",)) is None
+
+
+def test_widest_ready_set_matches_exhaustive_holds_oracle_on_generated_cases() -> None:
+    rng = random.Random(5026)
+    repos = ("org/app", "org/web")
+    path_pool = (
+        "lib/",
+        "lib/x/",
+        "lib/y/",
+        "lib/x/a.py",
+        "lib/y/b.py",
+        "lib/sub/",
+        "lib/sub/secret.py",
+        "lib/shared.py",
+        "lib/common/",
+        "lib/common/util.py",
+        "lib/lock.sql",
+        "app/main.py",
+    )
+    shared_choices = ((), ("lib/shared.py",), ("lib/common/",), ("lib/x/",))
+    exclusive_choices = ((), ("lib/lock.sql",), ("lib/sub/secret.py",), ("lib/x/",))
+
+    curated_cases = (
+        (
+            InitiativeGraph(
+                (
+                    Ticket("c1", repo="org/app", touches=("lib/",)),
+                    Ticket("c2", repo="org/app", touches=("lib/sub/",)),
+                    Ticket("a", repo="org/app", touches=("lib/a.py",)),
+                    Ticket("b", repo="org/app", touches=("lib/sub/b.py",)),
+                    Ticket("d", repo="org/app", touches=("lib/sub/d.py",)),
+                ),
+                policies={"org/app": PathPolicy(max_holders=3)},
+            ),
+            (),
+            ("c1", "c2"),
+            (),
+        ),
+        (
+            InitiativeGraph(
+                (
+                    Ticket("c", repo="org/app", touches=("lib/",)),
+                    Ticket("a", repo="org/app", touches=("lib/x/",)),
+                    Ticket("b", repo="org/app", touches=("lib/y/",)),
+                    Ticket("s", repo="org/app", touches=("lib/shared.py",)),
+                ),
+                policies={
+                    "org/app": PathPolicy(
+                        shared=("lib/shared.py",),
+                        exclusive=("lib/x/",),
+                        max_holders=2,
+                    )
+                },
+            ),
+            (),
+            ("c",),
+            (),
+        ),
+        (
+            InitiativeGraph(
+                (
+                    Ticket("c", repo="org/app", touches=("lib/",)),
+                    Ticket("a", repo="org/app", touches=("lib/x/",)),
+                    Ticket("b", repo="org/app", touches=("lib/y/",)),
+                ),
+                policies={"org/app": PathPolicy(shared=("lib/x/",), max_holders=2)},
+            ),
+            (),
+            ("c",),
+            (),
+        ),
+    )
+
+    generated_cases: list[tuple[InitiativeGraph, tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = list(
+        curated_cases
+    )
+    for _ in range(120):
+        ticket_count = rng.randint(4, 6)
+        ids = tuple(f"t{idx}" for idx in range(ticket_count))
+        policies = {
+            repo: PathPolicy(
+                shared=rng.choice(shared_choices),
+                exclusive=rng.choice(exclusive_choices),
+                max_holders=rng.choice((1, 2, 3)),
+            )
+            for repo in repos
+        }
+        tickets: list[Ticket] = []
+        for idx, tid in enumerate(ids):
+            repo = repos[0] if rng.random() < 0.75 else repos[1]
+            touches = tuple(rng.sample(path_pool, k=rng.randint(0, 2)))
+            others = [other for other in ids if other != tid]
+            conflicts = tuple(other for other in others if rng.random() < 0.12)
+            deps = tuple(other for other in ids[:idx] if rng.random() < 0.08)
+            tickets.append(
+                Ticket(tid, repo=repo, depends_on=deps, touches=touches, conflicts_with=conflicts)
+            )
+        pool = list(ids)
+        rng.shuffle(pool)
+        in_flight_count = rng.randint(0, min(2, ticket_count - 1))
+        in_flight = tuple(sorted(pool[:in_flight_count]))
+        rest = pool[in_flight_count:]
+        done_count = rng.randint(0, min(1, len(rest)))
+        done = tuple(sorted(rest[:done_count]))
+        blocked_pool = rest[done_count:]
+        blocked = (blocked_pool[0],) if blocked_pool and rng.random() < 0.25 else ()
+        generated_cases.append((InitiativeGraph(tickets, policies=policies), done, in_flight, blocked))
+
+    for graph, done, in_flight, blocked in generated_cases:
+        ready = graph.ready_set(done=done, in_flight=in_flight, blocked=blocked)
+        for batch in ready.widest_alternatives:
+            assert _replay_batch(graph, batch, in_flight=in_flight) is None
+        expected_alternatives = _exhaustive_widest(graph, ready.eligible, in_flight=in_flight)
+        assert ready.widest_alternatives == expected_alternatives
+        assert ready.widest == expected_alternatives[0]
