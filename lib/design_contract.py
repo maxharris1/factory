@@ -49,9 +49,8 @@ _LINK = re.compile(r"(?:\b[A-Za-z][A-Za-z0-9+.-]*:|(?<![\w/.~-]))//\S+")
 _SIGNED_WORD = re.compile(
     r"\S*[?&#;](?:%s)=\S*" % "|".join(re.escape(k) for k in sorted(_SIGNED_KEYS)), re.IGNORECASE
 )
-# A whole link ends at whitespace or the end, after any closing punctuation.
-_LINK_END = r"(?=[.,;:!?)\]}'\"]*(?:\s|$))"
-_LINK_START = r"(?<![^\s(\[{'\"<])"
+# A link in prose ends where the next character, after any closing punctuation, cannot continue a URL.
+_LINK_END = r"(?=[.,;:!?)\]}'\"*]*(?:[^A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]|$))"
 
 
 @dataclass(frozen=True)
@@ -103,12 +102,16 @@ class Resolution:
 
     def record(self) -> dict:
         """The persisted form, with every private or signed link scrubbed out."""
-        return _scrub({
+        return {
             "targets": [
-                {**asdict(t), "assets": [_asset_record(a) for a in t.assets]} for t in self.targets
+                {
+                    **_scrub({k: v for k, v in asdict(t).items() if k != "assets"}, self.withheld),
+                    "assets": [_asset_record(a, self.withheld) for a in t.assets],
+                }
+                for t in self.targets
             ],
-            "gaps": [asdict(g) for g in self.gaps],
-        }, self.withheld)
+            "gaps": _scrub([asdict(g) for g in self.gaps], self.withheld),
+        }
 
 
 def is_private_link(url: str, private: bool = False) -> bool:
@@ -135,13 +138,23 @@ def preview_size(source: str) -> tuple[int, int] | None:
     return (int(found[1]), int(found[2])) if found else None
 
 
-def _asset_record(asset: Asset) -> dict:
-    return {k: v for k, v in asdict(asset).items() if v is not None}
+def _asset_record(asset: Asset, withheld: frozenset[str]) -> dict:
+    """An asset's url and path are matched whole, so a private link never rewrites part of another."""
+    record = {}
+    for key, value in asdict(asset).items():
+        if value is None:
+            continue
+        if key in ("url", "path"):
+            private = value in withheld or _scrub_text(value, frozenset()) != value
+            record[key] = "<private link>" if private else value
+        else:
+            record[key] = _scrub_text(value, withheld)
+    return record
 
 
 def _scrub_text(text: str, withheld: frozenset[str], *, every_link: bool = False) -> str:
     for link in sorted(withheld, key=len, reverse=True):
-        text = re.sub(_LINK_START + re.escape(link) + _LINK_END, "<private link>", text)
+        text = re.sub(re.escape(link) + _LINK_END, "<private link>", text)
     text = _LINK.sub(
         lambda m: "<link>" if every_link else "<private link>" if is_private_link(m[0]) else m[0], text
     )

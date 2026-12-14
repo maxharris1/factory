@@ -402,3 +402,43 @@ def test_private_link_never_corrupts_a_longer_approved_link(private_first):
     assert canvases == ["https://example.org/board/123"] * 3
     fields = [t["sample_fields"] for t in record["targets"] if t["board"] == "B" and t["state"] == "lane-error"]
     assert fields == [["https://example.org/board/123", "<private link>."]]
+
+
+BOARD_12 = "https://example.org/board/12"
+
+
+@pytest.mark.parametrize("wrapped", [
+    f"See <{BOARD_12}> for layout", f"canvas={BOARD_12}", f"[board]({BOARD_12})",
+    f'"{BOARD_12}"', f"`{BOARD_12}`", f"{BOARD_12}|{BOARD_12}", f"x{BOARD_12}, then", f"at:{BOARD_12}",
+])
+def test_private_link_is_withheld_from_prose_whatever_wraps_it(wrapped):
+    flagged = phone_board()
+    flagged["assets"]["canvas"] = {"url": BOARD_12, "private": True, "required": False}
+    flagged["states"][0]["invariants"] = [wrapped]
+    flagged["states"][0]["sample_fields"] = [wrapped]
+
+    result = resolve({"boards": [flagged]}, ROOT)
+
+    assert [(g.kind, g.role) for g in result.gaps] == [("private-link", "canvas")]
+    assert BOARD_12 not in json.dumps(result.record())
+
+
+@pytest.mark.parametrize("private_first", [True, False])
+@pytest.mark.parametrize("private_url, public_url", [
+    ("https://example.org/board?title=Go", "https://example.org/board?title=Go!"),
+    ("https://example.org/board/12", "https://example.org/board/12)"),
+    ("https://example.org/board/12", "https://example.org/board/12."),
+])
+def test_private_link_never_corrupts_another_assets_url(private_first, private_url, public_url):
+    flagged = phone_board(board="A")
+    flagged["assets"]["canvas"] = {"url": private_url, "private": True, "required": False}
+    plain = phone_board(board="B")
+    plain["assets"]["canvas"] = {"url": public_url, "required": False}
+    boards = [flagged, plain] if private_first else [plain, flagged]
+
+    result = resolve({"boards": boards}, ROOT)
+    record = result.record()
+
+    assert {(g.board, g.kind, g.role) for g in result.gaps} == {("A", "private-link", "canvas")}
+    canvases = {t["board"]: a["url"] for t in record["targets"] for a in t["assets"] if a["role"] == "canvas"}
+    assert canvases == {"B": public_url}
