@@ -41,7 +41,8 @@ _SPLIT_FROM = re.compile(r"^Split from #(\d+)\b")
 _SPLIT_LINK = re.compile(r"<!-- orch-split-link plan=\S+ -->")
 _SPLIT_INTO = re.compile(r"^\W{0,4}Split into #(\d+)\b", re.IGNORECASE)
 _MARKDOWN = MarkdownIt("commonmark")
-_LEADING_TAG = re.compile(r"\s*[0-9]+[.)]\s+\[follow-up\]", re.IGNORECASE)
+_LEADING_TAG = re.compile(r"\s*([0-9]+)[.)]\s+\[follow-up\]", re.IGNORECASE)
+_FINDING_ID = re.compile(r"[*_`]*(f-[1-9][0-9]*)\b", re.IGNORECASE)
 _CUT_NOTE = "Some findings were cut to fit GitHub's issue size limit; the verdict has them all."
 _CITED_FILE = re.compile(
     r"(?<![\w/.:@-])(?=[\w./@-]*[A-Za-z])(?:[\w.@-]+/)+[\w.@-]*[\w-](?![\w/@-]|#\d)|"
@@ -213,12 +214,10 @@ def followup_issue(
     title = f"Follow-ups from #{pr} r{round_number}"
     files = dict.fromkeys(match.group(0) for finding in findings for match in _CITED_FILE.finditer(finding))
     touches = f"Touches: {', '.join(files)}\n" if files else ""
-    criteria = "".join(f"- Finding {n} below is fixed.\n" for n in range(1, len(findings) + 1))
     head = (
         f"Follow-up findings from the round {round_number} review verdict on "
         f"{repo}#{pr}: {verdict_url}\nBlocked by: #{pr}\n\n"
         f"Plan first: no\nDepends on: #{pr}\nRisk: {risk}\nConflicts with: none\n{touches}\n"
-        f"## Acceptance criteria\n\n{criteria}\n## Findings\n\n"
     )
     return title, _with_findings(head, findings, comment_id)
 
@@ -233,20 +232,43 @@ def followup_addition(
 ) -> str:
     head = (
         f"Follow-up findings from the round {round_number} review verdict on "
-        f"{repo}#{pr}: {verdict_url}\n\n## Findings\n\n"
+        f"{repo}#{pr}: {verdict_url}\n\n"
     )
     return _with_findings(head, findings, comment_id)
 
 
+def _followup_entries(findings: tuple[str, ...]) -> str:
+    entries: dict[str, str] = {}
+    for finding in findings:
+        tag = _LEADING_TAG.match(finding)
+        text = (finding[tag.end():] if tag else finding).strip()
+        if text in entries:
+            continue
+        finding_id = _FINDING_ID.match(text)
+        number = tag.group(1) if tag else len(entries) + 1
+        ref = finding_id.group(1) if finding_id else f"item {number}"
+        entries[text] = (
+            f"- Reproduce {ref} with one focused check. If confirmed, fix it and verify the expected result "
+            f"with the same input.\n\n{_defuse_gate_lines(finding)}"
+        )
+    return "\n\n".join(entries.values())
+
+
 def _with_findings(head: str, findings: tuple[str, ...], comment_id: str) -> str:
+    head += (
+        "Record what happened and who was affected. If the evidence is insufficient, "
+        "mark the observation unverified and report what you checked.\n\n"
+        "## Acceptance criteria\n\n"
+    )
     marker = followup_marker(comment_id)
-    quoted = "\n\n".join(_defuse_gate_lines(finding) for finding in findings)
+    content = _followup_entries(findings)
     room = ISSUE_BODY_LIMIT - len(head) - len(marker) - 2
-    if len(quoted) > room:
+    if len(content) > room:
         room -= len(_CUT_NOTE) + 2
-        cut = quoted.rfind("\n", 0, room)
-        quoted = quoted[: cut if cut > 0 else room].rstrip() + "\n\n" + _CUT_NOTE
-    return f"{head}{quoted}\n\n{marker}"
+        boundary = "\n\n- "
+        cut = content.rfind(boundary, 0, room + len(boundary))
+        content = content[: cut if cut > 0 else room].rstrip() + "\n\n" + _CUT_NOTE
+    return f"{head}{content}\n\n{marker}"
 
 
 def link_comment(comment_id: str, issue_number: int, round_number: int) -> str:
