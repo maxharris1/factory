@@ -333,7 +333,7 @@ def test_activity_counts_both_sub_agents_when_two_share_a_label(tmp_path: Path) 
         records.append(_agents(live, seq, now))
     (run,) = _view(tmp_path, [*_frames(*records), RUN])
     assert run["agents"] == "1 running · 1 finished"
-    assert run["activity"][-2:] == ["sub-agents", "1 running · 1 finished"]
+    assert run["activity"][-3:-1] == ["sub-agents", "1 running · 1 finished"]
     assert run["rows"] == []
 
 
@@ -352,7 +352,7 @@ def test_activity_keeps_counting_a_twin_after_it_leaves_the_snapshot(tmp_path: P
         records.append(_agents(live, seq, now))
     (run,) = _view(tmp_path, [*_frames(*records), ["end", None], RUN])
     assert run["badge"] == "REPLAY"
-    assert run["activity"][-2:] == ["sub-agents", "9 finished"]
+    assert run["activity"][-3:-1] == ["sub-agents", "9 finished"]
     assert run["rows"] == []
 
 
@@ -396,7 +396,7 @@ def test_activity_counts_every_finished_sub_agent_even_after_it_leaves_the_rail_
 ) -> None:
     (run,) = _view(tmp_path, [*_frames(*_replayed(tmp_path, events)), ["end", None], RUN])
     assert run["badge"] == "REPLAY" and "running" not in run["agents"]
-    assert run["activity"][-2:] == ["sub-agents", "9 finished"]
+    assert run["activity"][-3:-1] == ["sub-agents", "9 finished"]
     assert run["rows"] == []
 
 
