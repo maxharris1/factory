@@ -1,0 +1,237 @@
+import hashlib
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from lib import knowledge_store
+from lib.commands.db import check_db_invariants
+from lib.dispatch.schema import StateSchema
+from lib.queue import JobRequest, SQLiteJobQueue
+
+KNOWLEDGE_OBJECTS = {
+    ("table", "knowledge_schema"),
+    ("table", "knowledge_claims"),
+    ("index", "idx_knowledge_claims_scope"),
+}
+LOCK_BUDGET_SECONDS = 0.5
+
+
+def populated_fixture(tmp_path: Path, *, jobs: int = 20) -> tuple[Path, StateSchema]:
+    path = tmp_path / "orch.db"
+    queue = SQLiteJobQueue(path, clock=lambda: 100.0)
+    schema = StateSchema(state_path=path, connect=queue.connect)
+    schema.initialize()
+    queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="42",
+            action="build",
+            recipient="claude",
+            source_comment_id="go-seed",
+            timeout_seconds=5400,
+        ),
+        dedupe_key="seed:0",
+    )
+    with closing(sqlite3.connect(path)) as conn:
+        knowledge_store.downgrade(conn)
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(jobs)")]
+        copied = ", ".join(
+            {"id": "'job-' || n.value", "dedupe_key": "'seed:' || n.value"}.get(c, c) for c in columns
+        )
+        with conn:
+            conn.execute(
+                f"""
+                INSERT INTO jobs ({", ".join(columns)})
+                SELECT {copied} FROM jobs,
+                    (WITH RECURSIVE s(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM s WHERE value < ?)
+                     SELECT value FROM s) AS n
+                """,
+                (jobs - 1,),
+            )
+            conn.execute(
+                "INSERT INTO handled_comments (repo, ticket_id, comment_id, outcome) "
+                "VALUES ('owner/repo', '42', 'c1', 'handled')"
+            )
+            conn.execute(
+                "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES ('owner/repo', '42', NULL)"
+            )
+    return path, schema
+
+
+def unrelated_digest(conn: sqlite3.Connection) -> str:
+    digest = hashlib.sha256()
+    objects = conn.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master "
+        "WHERE tbl_name NOT LIKE 'knowledge\\_%' ESCAPE '\\' "
+        "ORDER BY type, name"
+    ).fetchall()
+    for kind, name, _table, sql in objects:
+        digest.update(repr((kind, name, sql)).encode())
+        if kind == "table" and not name.startswith("sqlite_"):
+            rows = sorted(repr(tuple(row)) for row in conn.execute(f'SELECT * FROM "{name}"'))
+            digest.update(repr((name, rows)).encode())
+    return digest.hexdigest()
+
+
+def knowledge_objects(conn: sqlite3.Connection) -> set[tuple[str, str]]:
+    return {
+        (kind, name)
+        for kind, name in conn.execute(
+            "SELECT type, name FROM sqlite_master WHERE tbl_name LIKE 'knowledge\\_%' ESCAPE '\\' "
+            "AND name NOT LIKE 'sqlite\\_autoindex\\_%' ESCAPE '\\'"
+        )
+    }
+
+
+def test_upgrade_populated_fixture_twice_preserves_unrelated_state(tmp_path: Path) -> None:
+    path, schema = populated_fixture(tmp_path)
+    with closing(sqlite3.connect(path)) as conn:
+        assert knowledge_store.schema_version(conn) == 0
+        assert knowledge_objects(conn) == set()
+        assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 20
+        before = unrelated_digest(conn)
+
+        assert knowledge_store.upgrade(conn) == knowledge_store.LATEST_VERSION
+        assert knowledge_objects(conn) == KNOWLEDGE_OBJECTS
+        assert unrelated_digest(conn) == before
+
+        assert knowledge_store.upgrade(conn) == knowledge_store.LATEST_VERSION
+        assert knowledge_objects(conn) == KNOWLEDGE_OBJECTS
+        assert unrelated_digest(conn) == before
+
+    schema.initialize()
+    with closing(sqlite3.connect(path)) as conn:
+        assert knowledge_store.schema_version(conn) == knowledge_store.LATEST_VERSION
+        assert unrelated_digest(conn) == before
+
+
+def test_downgrade_and_reupgrade_round_trip_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path, schema = populated_fixture(tmp_path)
+    schema.initialize()
+    with closing(sqlite3.connect(path)) as conn:
+        before = unrelated_digest(conn)
+        assert knowledge_objects(conn) == KNOWLEDGE_OBJECTS
+
+    assert knowledge_store.main(["downgrade", "--db", str(path), "--to", "0"]) == 0
+    with closing(sqlite3.connect(path)) as conn:
+        assert knowledge_store.schema_version(conn) == 0
+        assert knowledge_objects(conn) == set()
+        assert unrelated_digest(conn) == before
+        assert check_db_invariants(conn) == []
+
+    assert knowledge_store.main(["downgrade", "--db", str(path), "--to", "0"]) == 0
+    assert knowledge_store.main(["upgrade", "--db", str(path), "--to", "7"]) == 1
+    assert knowledge_store.main(["status", "--db", str(tmp_path / "missing.db")]) == 1
+    assert not (tmp_path / "missing.db").exists()
+    with closing(sqlite3.connect(path)) as conn:
+        assert knowledge_store.schema_version(conn) == 0
+        assert knowledge_objects(conn) == set()
+
+    assert knowledge_store.main(["upgrade", "--db", str(path)]) == 0
+    assert knowledge_store.main(["status", "--db", str(path)]) == 0
+    assert knowledge_store.main(["downgrade", "--db", str(path), "--to", "2"]) == 1
+    with closing(sqlite3.connect(path)) as conn:
+        assert knowledge_store.schema_version(conn) == knowledge_store.LATEST_VERSION
+        assert knowledge_objects(conn) == KNOWLEDGE_OBJECTS
+        assert unrelated_digest(conn) == before
+    out = capsys.readouterr()
+    assert f"knowledge schema version {knowledge_store.LATEST_VERSION}" in out.out
+    assert "outside 0..1" in out.err
+
+
+def test_a_failing_step_rolls_back_its_ddl_and_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, _schema = populated_fixture(tmp_path)
+    broken = knowledge_store.Migration(
+        version=1,
+        up_sql=(*knowledge_store.MIGRATIONS[0].up_sql, "CREATE TABLE knowledge_claims (x)"),
+        down_sql=knowledge_store.MIGRATIONS[0].down_sql,
+    )
+    monkeypatch.setattr(knowledge_store, "_BY_VERSION", {1: broken})
+    with closing(sqlite3.connect(path)) as conn:
+        with pytest.raises(sqlite3.OperationalError, match="already exists"):
+            knowledge_store.upgrade(conn)
+        assert not conn.in_transaction
+        assert knowledge_store.schema_version(conn) == 0
+        assert knowledge_objects(conn) == set()
+
+
+def test_migrating_inside_an_open_transaction_is_refused(tmp_path: Path) -> None:
+    path, _schema = populated_fixture(tmp_path)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE jobs SET recipient = recipient")
+        assert conn.in_transaction
+        with pytest.raises(knowledge_store.KnowledgeMigrationError, match="open transaction"):
+            knowledge_store.upgrade(conn)
+        conn.rollback()
+        assert knowledge_store.schema_version(conn) == 0
+
+
+def test_migration_lock_time_bounded_with_busy_reader(tmp_path: Path) -> None:
+    path, _schema = populated_fixture(tmp_path, jobs=5000)
+    stop = threading.Event()
+    reading = threading.Event()
+    reads: list[float] = []
+    errors: list[BaseException] = []
+
+    def reader() -> None:
+        conn = sqlite3.connect(path, timeout=30, isolation_level=None)
+        try:
+            while not stop.is_set():
+                conn.execute("BEGIN DEFERRED")
+                assert conn.execute("SELECT count(*) FROM jobs").fetchone()[0] == 5000
+                conn.execute("COMMIT")
+                reads.append(time.perf_counter())
+                reading.set()
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    timings: dict[str, float] = {}
+    try:
+        assert reading.wait(5)
+        with closing(sqlite3.connect(path, timeout=2.0)) as conn:
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            for label, run in (
+                ("upgrade 0->1", knowledge_store.upgrade),
+                ("upgrade 1->1", knowledge_store.upgrade),
+                ("downgrade 1->0", knowledge_store.downgrade),
+                ("re-upgrade 0->1", knowledge_store.upgrade),
+            ):
+                started = time.perf_counter()
+                run(conn)
+                timings[label] = time.perf_counter() - started
+        time.sleep(0.05)
+    finally:
+        stop.set()
+        thread.join(10)
+
+    gaps = [later - earlier for earlier, later in zip(reads, reads[1:])]
+    print()
+    for label, seconds in timings.items():
+        print(f"{label}: {seconds * 1000:.2f} ms")
+    print(f"reader: {len(reads)} reads, max gap {max(gaps) * 1000:.2f} ms")
+    assert errors == []
+    assert max(timings.values()) < LOCK_BUDGET_SECONDS
+    assert max(gaps) < LOCK_BUDGET_SECONDS
+
+
+def test_upgrade_at_latest_takes_no_write_lock(tmp_path: Path) -> None:
+    path, schema = populated_fixture(tmp_path)
+    schema.initialize()
+    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        with closing(sqlite3.connect(path, timeout=0.05)) as conn:
+            assert knowledge_store.upgrade(conn) == knowledge_store.LATEST_VERSION
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                knowledge_store.downgrade(conn)
+            assert knowledge_store.schema_version(conn) == knowledge_store.LATEST_VERSION
+        writer.execute("ROLLBACK")
