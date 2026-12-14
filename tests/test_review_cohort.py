@@ -210,11 +210,11 @@ def _sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _select(root, records, **kwargs):
+def _select(root, records, *, spec=SPEC, **kwargs):
     history = root / "history.jsonl"
     history.write_text("".join(json.dumps(row) + "\n" for row in records))
     return select_pilot_cohort(
-        SPEC, project=PROJECT, db=root / "snapshot.db", history=history, checkout=root / "checkout",
+        spec, project=PROJECT, db=root / "snapshot.db", history=history, checkout=root / "checkout",
         challengers=CHALLENGERS, **kwargs,
     )
 
@@ -321,3 +321,29 @@ def test_calibration_controls_block_their_work_and_unit(tmp_path, recorded):
     assert not cohort.sample.cases
     assert cohort.candidates == 3
     assert cohort.by_category()["calibration-overlap"] == 3
+
+
+def test_calibration_control_blocks_the_unit_its_history_names(tmp_path, recorded):
+    cohort = _select(tmp_path, recorded, calibration=[AssignmentSubject(PROJECT, "7")])
+    assert {pin.work for pin in cohort.pins} == {f"{PROJECT}#9"}
+    assert cohort.by_reason() == {"calibration": 2}
+
+
+def test_finer_allocation_unit_still_keeps_one_case_per_initiative(tmp_path, recorded):
+    spec = parse_experiment_spec(_valid_mapping(mode="replay", allocation_unit="parent"))
+    cohort = _select(tmp_path, recorded, spec=spec)
+    works = {pin.work for pin in cohort.pins}
+    assert len(works) == 2 and f"{PROJECT}#9" in works
+    assert cohort.by_reason() == {"sibling-allocation": 1}
+
+    cohort = _select(tmp_path, recorded, spec=spec, calibration=[AssignmentSubject(PROJECT, "7")])
+    assert {pin.work for pin in cohort.pins} == {f"{PROJECT}#9"}
+
+
+@pytest.mark.parametrize("text", ["stale base proof", "see https://example.org/old"])
+def test_evidence_for_another_base_is_neither_pinned_nor_screened(tmp_path, recorded, text):
+    stale = _git(tmp_path / "checkout", "rev-parse", "HEAD~2").strip()
+    recorded[2]["events"].append(dict(recorded[2]["events"][3], base=stale, text=text))
+    cohort = _select(tmp_path, recorded)
+    pin = next(pin for pin in cohort.pins if pin.work == f"{PROJECT}#9")
+    assert pin.evidence == (EvidencePin("proof", BEFORE, _sha("pytest")), EvidencePin("check", START, _sha("green")))

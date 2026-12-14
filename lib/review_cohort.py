@@ -192,6 +192,7 @@ def _recorded_candidate(records: set[ReviewCandidate | str], checkout: Path) -> 
         at, base, head = eval_review_inputs._boundary(tuple(events))
     except eval_review_inputs._Ineligible as error:
         return str(error)
+    events = {e for e in events if e.kind not in ("proof", "check") or eval_review_inputs._reviewed(e, base, head)}
     patch = _diff(checkout, base, head)
     if patch is None:
         return "missing-history"
@@ -306,38 +307,63 @@ def _pin(case: FrozenCase, work: str, key: str, candidate: ReviewCandidate) -> C
     )
 
 
+def _units(spec: ExperimentSpec, subject: AssignmentSubject) -> set[str]:
+    return {allocation_key_for(spec.allocation_unit, subject), allocation_key_for("initiative", subject)}
+
+
+def _work_id(subject: AssignmentSubject) -> str:
+    return f"{subject.repo.strip().lower()}#{subject.ticket_id.strip()}"
+
+
+def _recorded_controls(history: Path, calibration: Sequence[AssignmentSubject]) -> list[AssignmentSubject]:
+    controls = {_work_id(s): s for s in calibration}
+    subjects = list(calibration)
+    with history.open(encoding="utf-8") as lines:
+        for line in lines:
+            if line.strip():
+                record = json.loads(line)
+                control = controls.get(str(record["work"]).lower())
+                if control is not None:
+                    subjects.append(replace(
+                        control, initiative_id=record.get("initiative_id"), parent_id=record.get("parent_id"),
+                    ))
+    return subjects
+
+
 def select_pilot_cohort(
     spec: ExperimentSpec, *, project: str, db: Path, history: Path, checkout: Path,
     challengers: Mapping[str, Challenger], calibration: Sequence[AssignmentSubject] = (),
     since: str | None = None, until: str | None = None,
 ) -> PilotCohort:
-    """Select the paired pilot cases: one per allocation unit, the lowest case id.
+    """Select the paired pilot cases: one per allocation unit and initiative, the lowest case id.
 
     Calibration subjects block their own work and every work sharing their
-    allocation unit. Every ticket with a first review in the window is a
-    candidate, so cases and exclusions together account for all of them.
+    allocation unit or initiative, as given or as their history records them.
+    Every ticket with a first review in the window is a candidate, so cases and
+    exclusions together account for all of them.
     """
     project = types.repo_slug(project).lower()
     resolved = _resolve(project, db, history, checkout, since, until)
-    controls = {f"{s.repo.strip().lower()}#{s.ticket_id.strip()}" for s in calibration}
-    blocked = {allocation_key_for(spec.allocation_unit, s) for s in calibration}
-    selectable: dict[str, tuple[str, str, ReviewCandidate]] = {}
+    controls = {_work_id(s) for s in calibration}
+    blocked = set().union(*(_units(spec, s) for s in _recorded_controls(history, calibration)))
+    selectable: dict[str, tuple[str, str, set[str], ReviewCandidate]] = {}
     for work, candidate in resolved.items():
         if isinstance(candidate, ReviewCandidate):
-            key = allocation_key_for(spec.allocation_unit, candidate.subject)
-            if work in controls or key in blocked:
+            units = _units(spec, candidate.subject)
+            if work in controls or units & blocked:
                 resolved[work] = "calibration"
             else:
-                selectable[_case_id(spec, work)] = (work, key, candidate)
+                key = allocation_key_for(spec.allocation_unit, candidate.subject)
+                selectable[_case_id(spec, work)] = (work, key, units, candidate)
     sample = _freeze(spec, resolved, challengers)
 
     cases, pins, excluded, taken = [], [], list(sample.excluded), set()
     for case in sample.cases:
-        work, key, candidate = selectable[case.case_id]
-        if key in taken:
+        work, key, units, candidate = selectable[case.case_id]
+        if units & taken:
             excluded.append(Exclusion(case.case_id, "sibling-allocation"))
             continue
-        taken.add(key)
+        taken |= units
         cases.append(case)
         pins.append(_pin(case, work, key, candidate))
     return PilotCohort(

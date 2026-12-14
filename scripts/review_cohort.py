@@ -15,9 +15,10 @@ Inputs are read-only and nothing is fetched:
 - `--checkout`: a local clone of `--project`; it supplies the diff between base and reviewed head.
 - `--spec`: the experiment spec (YAML or JSON).
 - `--calibration`: a JSON list of `{"repo", "ticket_id", "initiative_id"?, "parent_id"?}`
-  controls; their work and allocation units are kept out of the cohort.
+  controls; their work, allocation units and initiatives, as given or as `--history`
+  records them, are kept out of the cohort.
 
-Selected: opted-in, low-risk features built by Gemini, one case per allocation unit.
+Selected: opted-in, low-risk features built by Gemini, one case per allocation unit and initiative.
 Stdout gets a JSON report: candidate and eligible counts, exclusion counts by reason
 and category, and each case's opaque id and input digest. `--pins` writes one line per
 case with its work, allocation unit, first-review boundary, requirements, base,
