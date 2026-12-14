@@ -5,15 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from lib import ticket_memory
 from lib.approve_rule import open_blocking
 from lib.approver_commands import SlashQa, SlashQaWaive, parse_slash_go, parse_slash_qa, parse_slash_qa_waive
-from lib.dispatch.constants import FINISHED_STATES, OK_UNREAD, WATCHED_STATES
+from lib.dispatch.constants import FINISHED_STATES, OK_UNREAD, ORCHESTRATOR, WATCHED_STATES, WORKER_KINDS
 from lib.dispatch.decisions import Decision
 from lib.dispatch.errors_text import safe_ship_error
 from lib.dispatch.helpers import (
@@ -47,15 +49,34 @@ from lib.knowledge_claims import (
     claim_from_ticket_decision,
 )
 from lib.knowledge_store import KnowledgeStore
+from lib.markdown_items import MARKDOWN
+from lib.orch_yml import Approvals
 from lib.project_identity import ProjectIdentityRegistry
 from lib.redact import redact
 from lib.role_router import deferred_error, routing_paired
 from lib.wait import is_locked
 
+if TYPE_CHECKING:
+    from lib.evidence.receipt import EvidenceReceipt
+    from lib.handoff_check import ReceiptLookup
+
 _RECOVERS_EDITED = {
     "ready": frozenset({"queued-review", "answered-review", "queued-ci-fix"}),
     "verdict": frozenset({"answered-fix", "approve-ci-red-fix", "held-base-update"}),
 }
+
+_RESUMED_OUTCOMES = frozenset(
+    {
+        "resumed-plan",
+        "resumed-build",
+        "resumed-review",
+        "resumed-fix",
+        "resumed-update-from-main",
+        "resumed-clarify",
+        "resumed-qa",
+        "resumed-ci-handoff",
+    }
+)
 
 _ACCEPTED_MEMORY_OUTCOMES: dict[str, frozenset[str]] = {
     "ready": frozenset({"queued-review", "answered-review", "queued-ci-fix", "stuck-ci-red-3"}),
@@ -68,24 +89,30 @@ _ACCEPTED_MEMORY_OUTCOMES: dict[str, frozenset[str]] = {
             "answered-fix",
             "waiting-max-repeat",
             "waiting-max-unsat",
+            "evidence-check-revise-reported",
+            "evidence-check-blocked",
+            "evidence-check-approved",
         }
     ),
     "qa": frozenset({"qa-reported"}),
-    "answers": frozenset(
+    "answers": _RESUMED_OUTCOMES | frozenset({"abandoned", "handed-off"}),
+    "go": _RESUMED_OUTCOMES
+    | frozenset(
         {
-            "resumed-plan",
-            "resumed-build",
-            "resumed-review",
-            "resumed-fix",
-            "resumed-update-from-main",
-            "resumed-clarify",
-            "resumed-qa",
-            "resumed-ci-handoff",
-            "abandoned",
-            "handed-off",
+            "overruled-finding",
+            "queued-fix",
+            "queued-blocked-review",
+            "queued-hold-changes",
         }
     ),
+    "rebase": frozenset({"queued-rebase"}),
 }
+
+_APPROVER_DECISION_KINDS = frozenset({"answers", "go", "rebase"})
+_QA_SCENARIO_ID = re.compile(r"^qa-[1-9][0-9]*$")
+_QA_UNSUCCESSFUL_WORDS = frozenset({"Failed", "Drift", "Not run", "Unverified"})
+_CLAIM_TEXT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_MAX_CLAIM_STATEMENT_LEN = 4096
 
 
 @dataclass(frozen=True)
@@ -104,47 +131,237 @@ def is_accepted_memory_outcome(kind: str | None, outcome: str) -> bool:
     return allowed is not None and outcome in allowed
 
 
+def _sanitize_claim_text(text: str, *, max_len: int | None = None) -> str:
+    cleaned = _CLAIM_TEXT_CONTROL.sub(" ", text).strip()
+    if max_len is None or len(cleaned) <= max_len:
+        return cleaned
+    if max_len <= 3:
+        return cleaned[:max_len]
+    return cleaned[: max_len - 3].rstrip() + "..."
+
+
+def _trusted_bots_ci(
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    author: str,
+) -> frozenset[str]:
+    if author.startswith("linear:"):
+        return frozenset(trusted_logins.get("linear", {}).get(author, frozenset()))
+    wanted = author.casefold()
+    for login, bots in trusted_logins.get("github", {}).items():
+        if login.casefold() == wanted:
+            return frozenset(bots)
+    return frozenset()
+
+
+def _may_approve_memory_source(
+    author: str,
+    *,
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals | None,
+    slash_go: bool,
+    outcome: str,
+) -> bool:
+    if approvals is not None:
+        if approvals.app_bot(author) is not None:
+            return False
+        if approvals.app_trust:
+            if author.startswith("linear:"):
+                return approvals.may_approve_linear(author)
+            return approvals.may_approve(author)
+        if author.startswith("linear:"):
+            if approvals.linear_users is not None:
+                return approvals.may_approve_linear(author)
+            return ORCHESTRATOR in _trusted_bots_ci(trusted_logins, author)
+        if slash_go or outcome == "handed-off":
+            return approvals.may_approve(author)
+        if approvals.logins:
+            return approvals.may_approve(author)
+    return ORCHESTRATOR in _trusted_bots_ci(trusted_logins, author)
+
+
+def _is_trusted_memory_source(
+    comment: Comment,
+    kind: str,
+    fields: Mapping[str, str] | None,
+    *,
+    outcome: str,
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals | None,
+) -> bool:
+    if fields is None:
+        return kind == "go" and _may_approve_memory_source(
+            comment.author,
+            trusted_logins=trusted_logins,
+            approvals=approvals,
+            slash_go=True,
+            outcome=outcome,
+        )
+    sender = fields.get("from")
+    if sender is None:
+        return False
+    if sender == "approver":
+        return (
+            fields.get("role") == "approver"
+            and kind in _APPROVER_DECISION_KINDS
+            and _may_approve_memory_source(
+                comment.author,
+                trusted_logins=trusted_logins,
+                approvals=approvals,
+                slash_go=False,
+                outcome=outcome,
+            )
+        )
+    if approvals is not None and approvals.app_trust:
+        if (
+            kind in ("go", "rebase")
+            and sender == ORCHESTRATOR
+            and fields.get("role") == "orchestrator"
+            and approvals.app_bot(comment.author) is None
+            and approvals.may_approve(comment.author)
+        ):
+            return True
+        app_bot = approvals.app_bot(comment.author)
+        if app_bot is not None:
+            if sender != app_bot:
+                return False
+            if app_bot != ORCHESTRATOR and kind not in WORKER_KINDS:
+                return False
+    return sender in trusted_bots(trusted_logins, comment.author)
+
+
+def _qa_unsuccessful_scenarios(body: str) -> tuple[str, ...]:
+    tokens = MARKDOWN.parse(body)
+    found: list[str] = []
+    quoted = 0
+    row: list[str] = []
+    for index, token in enumerate(tokens):
+        if token.type == "blockquote_open":
+            quoted += 1
+        elif token.type == "blockquote_close":
+            quoted -= 1
+        elif quoted:
+            continue
+        elif token.type == "tr_open":
+            row = []
+        elif token.type == "inline" and index > 0 and tokens[index - 1].type == "td_open":
+            row.append(token.content.strip())
+        elif token.type == "tr_close" and len(row) >= 2:
+            scenario_id = row[0]
+            if _QA_SCENARIO_ID.fullmatch(scenario_id) and any(
+                cell in _QA_UNSUCCESSFUL_WORDS for cell in row[1:]
+            ):
+                found.append(scenario_id)
+    return tuple(dict.fromkeys(found))
+
+
+def _combined_known_receipts(
+    accepted: Sequence[EvidenceReceipt],
+    external: ReceiptLookup | None,
+) -> ReceiptLookup | None:
+    if not accepted:
+        return external
+    recent = tuple(reversed(accepted))
+    if external is None:
+        return recent
+    if not isinstance(external, Mapping) and not callable(external):
+        return recent + tuple(external)
+
+    def lookup(object_key: str) -> EvidenceReceipt | None:
+        for item in recent:
+            if item.object_key == object_key:
+                return item
+        if isinstance(external, Mapping):
+            return external.get(object_key)
+        return external(object_key)
+
+    return lookup
+
+
 def _source_notes(
     source: AcceptedCommentSource,
-    fields: Mapping[str, str],
+    fields: Mapping[str, str] | None,
     body: str,
-) -> tuple[ticket_memory.Note, ...]:
+    *,
+    known_receipts: ReceiptLookup | None = None,
+) -> tuple[tuple[ticket_memory.Note, ...], tuple[EvidenceReceipt, ...]]:
     from lib.handoff_check import validate_handoff_delta
 
     notes: list[ticket_memory.Note] = []
+    accepted_receipts: tuple[EvidenceReceipt, ...] = ()
     head = source.head or None
-    validation = validate_handoff_delta(
-        source.comment.body,
-        head=head,
-        now=math.floor(source.comment.created_at),
-    )
-    if validation.ok and validation.delta is not None:
-        delta = validation.delta
-        referenced_receipts = {key for fix in delta.fixes for key in fix.receipts}
-        for fix in delta.fixes:
-            text = f"{fix.finding} ({fix.result}): {fix.change}"
-            if fix.result == "pass":
-                if head is not None:
-                    notes.append(ticket_memory.Note("proof", text))
-            else:
-                notes.append(ticket_memory.Note("failed-approach", text))
-        if head is not None:
-            for receipt in delta.receipts:
-                if receipt.object_key in referenced_receipts:
+    if fields is not None:
+        validation = validate_handoff_delta(
+            source.comment.body,
+            head=head,
+            now=math.floor(source.comment.created_at),
+            known_receipts=known_receipts,
+        )
+        if validation.ok and validation.delta is not None:
+            delta = validation.delta
+            if head is not None:
+                accepted_receipts = delta.receipts
+            referenced_receipts = {key for fix in delta.fixes for key in fix.receipts}
+            for fix in delta.fixes:
+                text = _sanitize_claim_text(
+                    f"{fix.finding} ({fix.result}): {fix.change}",
+                    max_len=_MAX_CLAIM_STATEMENT_LEN,
+                )
+                if not text:
                     continue
+                if fix.result == "pass":
+                    if head is not None:
+                        notes.append(ticket_memory.Note("proof", text))
+                else:
+                    notes.append(ticket_memory.Note("failed-approach", text))
+            if head is not None:
+                for receipt in delta.receipts:
+                    if receipt.object_key in referenced_receipts:
+                        continue
+                    text = _sanitize_claim_text(
+                        f"{receipt.requirement_id}: {receipt.claim} ({receipt.observation})",
+                        max_len=_MAX_CLAIM_STATEMENT_LEN,
+                    )
+                    if text:
+                        notes.append(ticket_memory.Note("proof", text))
+        if fields.get("kind") == "verdict" and fields.get("verdict") in ("REVISE", "BLOCKED"):
+            blocking_ids = tuple(dict.fromkeys(open_blocking(body)))
+            if blocking_ids:
                 notes.append(
                     ticket_memory.Note(
-                        "proof",
-                        f"{receipt.requirement_id}: {receipt.claim} ({receipt.observation})",
+                        "failed-approach",
+                        _sanitize_claim_text(
+                            f"Open blocking findings: {', '.join(blocking_ids)}",
+                            max_len=_MAX_CLAIM_STATEMENT_LEN,
+                        ),
                     )
                 )
-    if fields.get("kind") == "verdict" and fields.get("verdict") in ("REVISE", "BLOCKED"):
-        blocking_ids = tuple(dict.fromkeys(open_blocking(body)))
-        if blocking_ids:
+            elif fields.get("verdict") == "BLOCKED":
+                check = fields.get("check")
+                notes.append(
+                    ticket_memory.Note(
+                        "failed-approach",
+                        f"Verdict BLOCKED ({check})" if check else "Verdict BLOCKED",
+                    )
+                )
+        elif fields.get("kind") == "qa" and fields.get("result") in ("FAIL", "BLOCKED"):
+            result = fields["result"]
+            cause = fields.get("cause")
+            runner = fields.get("runner")
+            scope = fields.get("scope")
+            scenarios = _qa_unsuccessful_scenarios(body)
+            label = f"QA {result} ({cause})" if cause else f"QA {result}"
+            details: list[str] = []
+            if runner:
+                details.append(f"runner={runner}")
+            if scope:
+                details.append(f"scope={scope}")
+            if scenarios:
+                details.append(f"scenarios={', '.join(scenarios)}")
+            summary = f"{label}: {'; '.join(details)}" if details else label
             notes.append(
                 ticket_memory.Note(
                     "failed-approach",
-                    f"Open blocking findings: {', '.join(blocking_ids)}"[:4096],
+                    _sanitize_claim_text(summary, max_len=_MAX_CLAIM_STATEMENT_LEN),
                 )
             )
     failed_checks = tuple(
@@ -158,10 +375,13 @@ def _source_notes(
         notes.append(
             ticket_memory.Note(
                 "failed-approach",
-                f"Failed checks: {', '.join(failed_checks)}"[:4096],
+                _sanitize_claim_text(
+                    f"Failed checks: {', '.join(failed_checks)}",
+                    max_len=_MAX_CLAIM_STATEMENT_LEN,
+                ),
             )
         )
-    return tuple(notes[: ticket_memory.MAX_NOTES])
+    return tuple(notes[: ticket_memory.MAX_NOTES]), accepted_receipts
 
 
 def _normalized_question(question: str) -> str:
@@ -186,12 +406,20 @@ def claims_from_accepted_sources(
     sources: Iterable[AcceptedCommentSource],
     *,
     trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals | None = None,
+    known_receipts: ReceiptLookup | None = None,
 ) -> tuple[KnowledgeClaim, ...]:
     binding = registry.resolve_binding(repo)
     ordered = sorted(sources, key=lambda source: _comment_order(source.comment))
+    external_receipts: ReceiptLookup | None = (
+        tuple(known_receipts)
+        if known_receipts is not None and not isinstance(known_receipts, Mapping) and not callable(known_receipts)
+        else known_receipts
+    )
     seen_comments: set[str] = set()
     seen_decisions: set[tuple[str, int]] = set()
     prior_decisions: dict[str, list[ClaimId]] = {}
+    accepted_receipts: list[EvidenceReceipt] = []
     claims: list[KnowledgeClaim] = []
 
     for source in ordered:
@@ -201,19 +429,40 @@ def claims_from_accepted_sources(
         seen_comments.add(comment.id)
         if comment.edited_at is not None:
             continue
+        fields: dict[str, str] | None
         try:
             handoff = parse_comment(comment.body)
+            fields = handoff.as_dict()
+            kind = fields.get("kind")
+            body = handoff.body
         except HandoffError:
+            if parse_slash_go(comment.body) is None:
+                continue
+            fields = None
+            kind = "go"
+            body = comment.body
+        if not is_accepted_memory_outcome(kind, source.outcome):
             continue
-        fields = handoff.as_dict()
-        if not is_accepted_memory_outcome(fields.get("kind"), source.outcome):
-            continue
-        sender = fields.get("from")
-        if sender is None or sender not in trusted_bots(trusted_logins, comment.author):
+        assert kind is not None
+        if not _is_trusted_memory_source(
+            comment,
+            kind,
+            fields,
+            outcome=source.outcome,
+            trusted_logins=trusted_logins,
+            approvals=approvals,
+        ):
             continue
 
         head = source.head or None
-        notes = _source_notes(source, fields, handoff.body)
+        notes, new_receipts = _source_notes(
+            source,
+            fields,
+            body,
+            known_receipts=_combined_known_receipts(accepted_receipts, external_receipts),
+        )
+        if new_receipts:
+            accepted_receipts.extend(new_receipts)
         if notes:
             url = (
                 comment.url.strip()
@@ -247,8 +496,18 @@ def claims_from_accepted_sources(
             if decision_key in seen_decisions:
                 continue
             seen_decisions.add(decision_key)
+            question_key = _normalized_question(decision.question)
+            clean_choice = _sanitize_claim_text(decision.choice, max_len=_MAX_CLAIM_STATEMENT_LEN)
+            if not clean_choice:
+                continue
+            clean_question = _sanitize_claim_text(decision.question)
+            bounded_decision = (
+                decision
+                if clean_choice == decision.choice and clean_question == decision.question
+                else replace(decision, question=clean_question, choice=clean_choice)
+            )
             claim = claim_from_ticket_decision(
-                decision,
+                bounded_decision,
                 registry=registry,
                 repo=repo,
                 ticket_id=ticket_id,
@@ -260,7 +519,6 @@ def claims_from_accepted_sources(
                 ),
                 revision=revision,
             )
-            question_key = _normalized_question(decision.question)
             if question_key:
                 prior = prior_decisions.setdefault(question_key, [])
                 if prior:
@@ -279,6 +537,8 @@ def rebuild_ticket_memory(
     sources: Iterable[AcceptedCommentSource],
     *,
     trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals | None = None,
+    known_receipts: ReceiptLookup | None = None,
 ) -> int:
     claims = claims_from_accepted_sources(
         registry,
@@ -286,6 +546,8 @@ def rebuild_ticket_memory(
         ticket_id,
         sources,
         trusted_logins=trusted_logins,
+        approvals=approvals,
+        known_receipts=known_receipts,
     )
     return ticket_memory.record(store, claims)
 

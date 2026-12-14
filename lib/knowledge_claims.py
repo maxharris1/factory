@@ -792,6 +792,36 @@ def supersede_claim(
     return updated_existing, updated_replacement
 
 
+def _truncate_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    return text[: limit - 3].rstrip() + "..."
+
+
+def _decision_evidence_summary(question: str, choice: str, *, max_len: int = 1024) -> str:
+    clean_q = _TEXT_CONTROL.sub(" ", question).strip()
+    clean_a = _TEXT_CONTROL.sub(" ", choice).strip()
+    prefix = "Q: "
+    sep = " -> A: "
+    full = f"{prefix}{clean_q}{sep}{clean_a}"
+    if len(full) <= max_len:
+        return full
+    budget = max_len - len(prefix) - len(sep)
+    half = budget // 2
+    if len(clean_q) <= half:
+        q_part = clean_q
+        a_part = _truncate_text(clean_a, budget - len(q_part))
+    elif len(clean_a) <= half:
+        a_part = clean_a
+        q_part = _truncate_text(clean_q, budget - len(a_part))
+    else:
+        q_part = _truncate_text(clean_q, half)
+        a_part = _truncate_text(clean_a, budget - len(q_part))
+    return f"{prefix}{q_part}{sep}{a_part}"
+
+
 def claim_from_ticket_decision(
     decision: Decision,
     *,
@@ -809,6 +839,7 @@ def claim_from_ticket_decision(
     locator = f"{binding.normalized_repo}#{ticket_id}:answer:{decision.answer_id}:{decision.position}"
     default_cid = f"decision:{binding.project_id}:{ticket_id}:{decision.answer_id}:{decision.position}"
     cid = claim_id(claim_id_value or default_cid)
+    url = decision.url.strip() or None if decision.url is not None else None
     return KnowledgeClaim(
         claim_id=cid,
         scope=ClaimScope.for_ticket(binding.project_id, ticket_id, repo_key=binding.repo_key),
@@ -819,7 +850,7 @@ def claim_from_ticket_decision(
             actor=decision.answerer,
             ref=locator,
             recorded_at=recorded_at,
-            url=decision.url,
+            url=url,
         ),
         authority=ClaimAuthority.TICKET_DECISION,
         revision=revision or ClaimRevision(version=1, ref=binding.trusted_ref),
@@ -827,7 +858,7 @@ def claim_from_ticket_decision(
             ClaimEvidence(
                 kind="decision_record",
                 locator=locator,
-                summary=f"Q: {decision.question} -> A: {decision.choice}",
+                summary=_decision_evidence_summary(decision.question, decision.choice),
                 observed_at=recorded_at,
             ),
         ),

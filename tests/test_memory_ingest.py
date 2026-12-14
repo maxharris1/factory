@@ -12,17 +12,21 @@ from lib.dispatch.comments import (
     rebuild_ticket_memory,
 )
 from lib.dispatch.decisions import Decision
+from lib.dispatch.questions import decisions_of
 from lib.dispatch.schema import StateSchema
 from lib.dispatch.types import Comment
 from lib.evidence.receipt import EvidenceReceipt
-from lib.handoff_check import FixDelta, HandoffDelta, format_handoff_delta
+from lib.handoff_check import FixDelta, HandoffDelta, format_handoff_delta, validate_handoff_delta
 from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimResolutionQuery,
     WithheldReason,
+    claim_from_ticket_decision,
 )
 from lib.knowledge_store import KnowledgeStore
+from lib.orch_yml import Approvals
 from lib.project_identity import ProjectIdentityRegistry, UnknownRepoError
+from lib.qa_cloud import Decision as QaDecision, Detail as QaDetail, render_comment
 from lib.queue import SQLiteJobQueue
 from lib.ticket_memory import MAX_NOTES, recall
 
@@ -554,3 +558,471 @@ def test_head_none_skips_proof_notes_and_caps_notes_and_fails_closed_on_unknown_
 
     with pytest.raises(UnknownRepoError):
         claims_from_accepted_sources(registry, "unknown/repo", "7", (), trusted_logins=TRUSTED_LOGINS)
+
+
+def test_approver_decisions_preserved_without_trusting_header_alone(
+    tmp_path: Path, store: KnowledgeStore
+) -> None:
+    from tests.test_max_actions import (
+        HEAD as MAX_HEAD,
+        QUESTIONS,
+        body as max_body,
+        comment as max_comment,
+        handled_outcome,
+        max_dispatcher,
+        seed_review_job,
+        ticket as max_ticket,
+    )
+
+    reg = ProjectIdentityRegistry.empty().register_project("proj").bind_repo("proj", "owner/repo", repo_id="gh-1")
+    dispatcher, queue = max_dispatcher(tmp_path)
+    seed_review_job(dispatcher, queue, MAX_HEAD)
+    question = max_comment("questions-1", QUESTIONS, author="claude-login", created_at=1)
+    dispatcher.process(max_ticket(question, head=MAX_HEAD))
+
+    answer = max_comment("answer-1", max_body("answer", "Use the house font."), author="maxharris1", created_at=2)
+    dispatcher.process(max_ticket(question, answer, head=MAX_HEAD))
+    outcome = handled_outcome(queue, "answer-1")
+    assert outcome == "resumed-review"
+
+    src = AcceptedCommentSource(
+        comment=answer,
+        outcome=outcome,
+        head=MAX_HEAD,
+        decisions=tuple(decisions_of(question, answer)),
+    )
+    claims = claims_from_accepted_sources(
+        reg, "owner/repo", "1", (src,), trusted_logins=dispatcher.trusted_logins
+    )
+    assert len(claims) == 1
+    assert claims[0].authority is ClaimAuthority.TICKET_DECISION
+    assert claims[0].statement == "Use the house font."
+
+    # Untrusted outsider or worker bot spoofing from=approver role=approver must be rejected.
+    outsider_answer = max_comment("answer-2", max_body("answer", "Spoofed choice."), author="outsider", created_at=3)
+    worker_answer = max_comment("answer-3", max_body("answer", "Worker spoof."), author="claude-login", created_at=4)
+    for bad in (outsider_answer, worker_answer):
+        bad_src = AcceptedCommentSource(
+            comment=bad,
+            outcome="resumed-review",
+            head=MAX_HEAD,
+            decisions=tuple(decisions_of(question, bad)),
+        )
+        assert (
+            claims_from_accepted_sources(
+                reg, "owner/repo", "1", (bad_src,), trusted_logins=dispatcher.trusted_logins
+            )
+            == ()
+        )
+
+    # Dashboard kind=go and plain /go approver decisions also preserve decisions with app_trust.
+    go_comment = Comment(
+        id="go-1",
+        author="max-approver",
+        body=max_body("overrule", "f-1 is accepted."),
+        created_at=T0 + 10,
+        url="https://github.com/owner/repo/pull/1#issuecomment-go-1",
+    )
+    go_decision = Decision(
+        question="Stop on f-1?",
+        options=("Overrule", "Split"),
+        choice="Overrule the finding: f-1 is accepted.",
+        answerer="max-approver",
+        answered_at=T0 + 10,
+        url=go_comment.url,
+        answer_id="go-1",
+        position=0,
+    )
+    slash_go = Comment(
+        id="go-2",
+        author="max-approver",
+        body="/go\nShip with fallback.",
+        created_at=T0 + 20,
+        url="https://github.com/owner/repo/pull/1#issuecomment-go-2",
+    )
+    slash_decision = Decision(
+        question="Fallback behavior?",
+        options=(),
+        choice="Ship with fallback.",
+        answerer="max-approver",
+        answered_at=T0 + 20,
+        url=slash_go.url,
+        answer_id="go-2",
+        position=0,
+    )
+    app_approvals = Approvals(
+        app_trust=True,
+        logins=frozenset({"max-approver"}),
+        app_logins={"factory-bot[bot]": "grok-bot"},
+    )
+    added = rebuild_ticket_memory(
+        store,
+        reg,
+        "owner/repo",
+        "1",
+        (
+            AcceptedCommentSource(go_comment, "overruled-finding", MAX_HEAD, decisions=(go_decision,)),
+            AcceptedCommentSource(slash_go, "resumed-build", MAX_HEAD, decisions=(slash_decision,)),
+        ),
+        trusted_logins=TRUSTED_LOGINS,
+        approvals=app_approvals,
+    )
+    assert added == 2
+    mem = recall(store, reg, "owner/repo", "1", head=MAX_HEAD)
+    assert [e.text for e in mem.entries] == [
+        "Overrule the finding: f-1 is accepted.",
+        "Ship with fallback.",
+    ]
+
+    # App bot login must not impersonate approver under app_trust.
+    app_spoof = Comment(
+        id="go-spoof",
+        author="factory-bot[bot]",
+        body=max_body("answer", "App spoof."),
+        created_at=T0 + 30,
+        url="https://github.com/owner/repo/pull/1#issuecomment-go-spoof",
+    )
+    assert (
+        claims_from_accepted_sources(
+            reg,
+            "owner/repo",
+            "1",
+            (AcceptedCommentSource(app_spoof, "resumed-review", MAX_HEAD, decisions=(go_decision,)),),
+            trusted_logins=TRUSTED_LOGINS,
+            approvals=app_approvals,
+        )
+        == ()
+    )
+
+
+def test_long_valid_answer_bounds_evidence_summary_and_preserves_choice_and_supersession(
+    tmp_path: Path, store: KnowledgeStore
+) -> None:
+    from tests.test_max_actions import (
+        HEAD as MAX_HEAD,
+        QUESTIONS,
+        comment as max_comment,
+        handled_outcome,
+        max_dispatcher,
+        seed_review_job,
+        ticket as max_ticket,
+    )
+
+    reg = ProjectIdentityRegistry.empty().register_project("proj").bind_repo("proj", "owner/repo", repo_id="gh-1")
+    dispatcher, queue = max_dispatcher(tmp_path)
+    seed_review_job(dispatcher, queue, MAX_HEAD)
+    question = max_comment("questions-1", QUESTIONS, author="claude-login", created_at=1)
+    dispatcher.process(max_ticket(question, head=MAX_HEAD))
+
+    long_body = "Keep the documented behavior. " * 34
+    long_answer = max_comment(
+        "answer-long",
+        f"<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\n{long_body}",
+        author="grok-login",
+        created_at=2,
+    )
+    dispatcher.process(max_ticket(question, long_answer, head=MAX_HEAD))
+    outcome = handled_outcome(queue, "answer-long")
+    assert outcome == "resumed-review"
+
+    long_decisions = tuple(decisions_of(question, long_answer))
+    assert len(long_decisions) == 1
+    assert len(long_decisions[0].choice) == 1019
+
+    # Direct claim_from_ticket_decision also bounds evidence.summary to 1024 chars.
+    direct = claim_from_ticket_decision(
+        long_decisions[0],
+        registry=reg,
+        repo="owner/repo",
+        ticket_id="1",
+        claim_key="ticket-memory.0123456789abcdef.000.decision",
+    )
+    assert direct.statement == long_decisions[0].choice
+    assert len(direct.evidence[0].summary) <= 1024
+
+    # Normal decision + superseding decision on the same long question/answer pair must both persist cleanly.
+    other_decision = Decision(
+        question="Other setting?",
+        options=("A", "B"),
+        choice="Use option A.",
+        answerer="grok-login",
+        answered_at=T0 + 5,
+        url="https://github.com/owner/repo/pull/1#issuecomment-answer-other",
+        answer_id="answer-other",
+        position=0,
+    )
+    superseding_answer = max_comment(
+        "answer-newer",
+        "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\nSwitch to the updated behavior.",
+        author="grok-login",
+        created_at=3,
+    )
+    superseding_decisions = tuple(decisions_of(question, superseding_answer))
+    assert superseding_decisions[0].question == long_decisions[0].question
+
+    added = rebuild_ticket_memory(
+        store,
+        reg,
+        "owner/repo",
+        "1",
+        (
+            AcceptedCommentSource(long_answer, outcome, MAX_HEAD, decisions=long_decisions),
+            AcceptedCommentSource(
+                _answers_comment("answer-other", created_at=T0 + 5),
+                "resumed-review",
+                MAX_HEAD,
+                decisions=(other_decision,),
+            ),
+            AcceptedCommentSource(superseding_answer, "resumed-review", MAX_HEAD, decisions=superseding_decisions),
+        ),
+        trusted_logins=dispatcher.trusted_logins,
+    )
+    assert added == 3
+    mem = recall(store, reg, "owner/repo", "1", head=MAX_HEAD)
+    assert [e.text for e in mem.entries] == [
+        "Switch to the updated behavior.",
+        "Use option A.",
+    ]
+
+
+    # Very long (>4096) and empty-choice answers must not abort replay either.
+    very_long_choice = "Explain carefully. " * 250
+    empty_dec = Decision("Empty?", (), "   ", "grok-login", T0 + 10, None, "answer-empty", 0)
+    very_long_dec = Decision(
+        "Long Q?",
+        (),
+        very_long_choice,
+        "grok-login",
+        T0 + 11,
+        "",
+        "answer-very-long",
+        0,
+    )
+    extra_claims = claims_from_accepted_sources(
+        reg,
+        "owner/repo",
+        "1",
+        (
+            AcceptedCommentSource(
+                _answers_comment("answer-empty", created_at=T0 + 10),
+                "resumed-review",
+                MAX_HEAD,
+                decisions=(empty_dec,),
+            ),
+            AcceptedCommentSource(
+                _answers_comment("answer-very-long", created_at=T0 + 11),
+                "resumed-review",
+                MAX_HEAD,
+                decisions=(very_long_dec,),
+            ),
+        ),
+        trusted_logins=dispatcher.trusted_logins,
+    )
+    assert len(extra_claims) == 1
+    assert len(extra_claims[0].statement) <= 4096
+    assert len(extra_claims[0].evidence[0].summary) <= 1024
+
+
+def test_reused_receipt_across_same_head_handoffs_resolves_and_dedupes(
+    store: KnowledgeStore,
+) -> None:
+    from tests.test_handoff_check import ARTIFACT, DELTA_INTENT, HEAD as HC_HEAD, _delta_comment, _fix_payload, _receipt
+
+    reg = ProjectIdentityRegistry.empty().register_project("proj").bind_repo("proj", "owner/repo", repo_id="gh-1")
+    r = _receipt()
+    c1 = Comment(
+        id="c1",
+        author="claude-login",
+        body=_delta_comment(_fix_payload(r, finding="f-1")),
+        created_at=10.0,
+        url="https://github.com/owner/repo/pull/1#issuecomment-c1",
+    )
+    c2 = Comment(
+        id="c2",
+        author="claude-login",
+        body=_delta_comment(_fix_payload(r, reuse=True, finding="f-2")),
+        created_at=20.0,
+        url="https://github.com/owner/repo/pull/1#issuecomment-c2",
+    )
+    fetch = lambda key: ARTIFACT if key == r.object_key else None
+    v1 = validate_handoff_delta(c1.body, snapshot=DELTA_INTENT, head=HC_HEAD, fetch=fetch, now=10)
+    v2 = validate_handoff_delta(c2.body, snapshot=DELTA_INTENT, head=HC_HEAD, fetch=fetch, now=20, known_receipts=[r])
+    assert v1.ok and len(v1.verified_receipts) == 1
+    assert v2.ok and len(v2.verified_receipts) == 1
+
+    s1 = AcceptedCommentSource(c1, "queued-review", HC_HEAD)
+    s2 = AcceptedCommentSource(c2, "queued-review", HC_HEAD)
+    added = rebuild_ticket_memory(store, reg, "owner/repo", "1", (s1, s2, s2), trusted_logins=TRUSTED_LOGINS)
+    assert added == 2
+    assert rebuild_ticket_memory(store, reg, "owner/repo", "1", (s2, s1), trusted_logins=TRUSTED_LOGINS) == 0
+
+    mem = recall(store, reg, "owner/repo", "1", head=HC_HEAD)
+    assert [(e.comment_id, e.kind, e.stale) for e in mem.entries] == [
+        ("c1", "proof", False),
+        ("c2", "proof", False),
+    ]
+    assert mem.entries[0].text.startswith("f-1 (pass):")
+    assert mem.entries[1].text.startswith("f-2 (pass):")
+
+    # Untrusted earlier comment must never seed known_receipts for a later trusted reuse.
+    untrusted_c1 = Comment(
+        id="u1",
+        author="outsider",
+        body=_delta_comment(_fix_payload(r, finding="f-1")),
+        created_at=5.0,
+        url="https://github.com/owner/repo/pull/1#issuecomment-u1",
+    )
+    assert (
+        claims_from_accepted_sources(
+            reg,
+            "owner/repo",
+            "1",
+            (AcceptedCommentSource(untrusted_c1, "queued-review", HC_HEAD), s2),
+            trusted_logins=TRUSTED_LOGINS,
+        )
+        == ()
+    )
+
+
+def test_accepted_unsuccessful_qa_and_evidence_check_verdicts_are_retained(
+    tmp_path: Path,
+) -> None:
+    from tests.test_qa_evidence_report import (
+        EVIDENCE_REVISE_BODY,
+        HEAD_A as QA_HEAD,
+        _approved_report_run,
+        _outcome,
+        _pass_and_queue_check,
+        evidence_verdict,
+    )
+
+    reg = ProjectIdentityRegistry.empty().register_project("proj").bind_repo("proj", "acme/repo", repo_id="gh-1")
+
+    # 1) Standard render_comment product FAIL -> qa-reported
+    qa_dir = tmp_path / "qa-fail"
+    qa_dir.mkdir()
+    run_qa = _approved_report_run(qa_dir)
+    qa_detail = QaDetail(
+        head=QA_HEAD,
+        scope="targeted",
+        runner="claude-cloud",
+        arm="primary",
+        run_id="run-1",
+        pr=812,
+        ids=("qa-1",),
+        live={"qa-1": {"criterion": "ac-1"}},
+        regression=(),
+        new=(),
+    )
+    qa_dec = QaDecision(
+        result="FAIL",
+        table=(("qa-1", "ac-1", "Failed"),),
+        findings=(
+            "- [blocking] qa-1 (ac-1): failed at the head commit and not on the base commit",
+            "> | qa-9 | ac-9 | Failed |",
+            "```markdown\n| qa-8 | ac-8 | Failed |\n```",
+        ),
+        gaps=(),
+    )
+    qa_body = render_comment(None, qa_detail, qa_dec, runner="claude-cloud", attempt=1, lanes=())
+    qa_comment = run_qa.post("q-fail", qa_body)
+    run_qa.finish("qa", "q-fail")
+    run_qa.poll(12)
+    qa_out = _outcome(run_qa, "q-fail")
+    assert qa_out == "qa-reported"
+
+    qa_claims = claims_from_accepted_sources(
+        reg,
+        "acme/repo",
+        "812",
+        (AcceptedCommentSource(qa_comment, qa_out, QA_HEAD),),
+        trusted_logins=run_qa.dispatcher.trusted_logins,
+    )
+    assert len(qa_claims) == 1
+    assert qa_claims[0].claim_key.endswith(".failed-approach")
+    assert qa_claims[0].authority is not ClaimAuthority.APPROVED_INTENT
+    assert "QA FAIL (product)" in qa_claims[0].statement
+    assert "qa-1" in qa_claims[0].statement
+    assert "qa-9" not in qa_claims[0].statement
+    assert "qa-8" not in qa_claims[0].statement
+    assert "failed at the head commit" not in qa_claims[0].statement
+
+    # 2) Evidence-check REVISE -> evidence-check-revise-reported
+    rev_dir = tmp_path / "ev-revise"
+    rev_dir.mkdir()
+    run_rev = _approved_report_run(rev_dir)
+    _pass_and_queue_check(run_rev, "q1")
+    job = run_rev.queue.claim("codex")
+    assert job is not None
+    revise_body = (
+        EVIDENCE_REVISE_BODY
+        + "> - [blocking] f-9 Quoted finding must be ignored.\n"
+        + "```markdown\n- [blocking] f-8 Fenced finding must be ignored.\n```\n"
+    )
+    revise_comment = run_rev.post("e1", evidence_verdict(QA_HEAD, "1/3", verdict_="REVISE", body=revise_body))
+    run_rev.queue.finish(job.id, owner="codex", handoff_comment_id="e1")
+    run_rev.poll(12)
+    rev_out = _outcome(run_rev, "e1")
+    assert rev_out == "evidence-check-revise-reported"
+
+    rev_claims = claims_from_accepted_sources(
+        reg,
+        "acme/repo",
+        "812",
+        (AcceptedCommentSource(revise_comment, rev_out, QA_HEAD),),
+        trusted_logins=run_rev.dispatcher.trusted_logins,
+    )
+    assert len(rev_claims) == 1
+    assert rev_claims[0].claim_key.endswith(".failed-approach")
+    assert rev_claims[0].authority is not ClaimAuthority.APPROVED_INTENT
+    assert "f-1" in rev_claims[0].statement
+    assert "f-9" not in rev_claims[0].statement
+    assert "f-8" not in rev_claims[0].statement
+    assert "Missing screenshot" not in rev_claims[0].statement
+
+    # 3) Evidence-check BLOCKED without [blocking] items and QA BLOCKED/PASS behavior
+    assert is_accepted_memory_outcome("verdict", "evidence-check-revise-reported") is True
+    assert is_accepted_memory_outcome("verdict", "evidence-check-blocked") is True
+    blocked_ev = Comment(
+        id="e-blocked",
+        author="maxharris1",
+        body=evidence_verdict(QA_HEAD, "1/3", verdict_="BLOCKED", body="Secret prose must not be copied.\n"),
+        created_at=T0 + 50,
+        url="https://github.com/acme/repo/pull/812#issuecomment-e-blocked",
+    )
+    blocked_claims = claims_from_accepted_sources(
+        reg,
+        "acme/repo",
+        "812",
+        (AcceptedCommentSource(blocked_ev, "evidence-check-blocked", QA_HEAD),),
+        trusted_logins=run_rev.dispatcher.trusted_logins,
+    )
+    assert len(blocked_claims) == 1
+    assert "BLOCKED" in blocked_claims[0].statement
+    assert "Secret prose" not in blocked_claims[0].statement
+
+    qa_pass_body = render_comment(
+        None,
+        qa_detail,
+        QaDecision(result="PASS", table=(("qa-1", "ac-1", "Verified"),), findings=(), gaps=()),
+        runner="claude-cloud",
+        attempt=1,
+        lanes=(),
+    )
+    qa_pass = Comment(
+        id="q-pass",
+        author="maxharris1",
+        body=qa_pass_body,
+        created_at=T0 + 60,
+        url="https://github.com/acme/repo/pull/812#issuecomment-q-pass",
+    )
+    assert (
+        claims_from_accepted_sources(
+            reg,
+            "acme/repo",
+            "812",
+            (AcceptedCommentSource(qa_pass, "qa-reported", QA_HEAD),),
+            trusted_logins=run_qa.dispatcher.trusted_logins,
+        )
+        == ()
+    )
