@@ -36,6 +36,7 @@ from lib.followups import (
     _ungated,
     approved_design_refs,
     proposed_split,
+    slice_sections,
     split_comment,
     split_dependencies,
     split_issue,
@@ -165,7 +166,7 @@ def _parent_design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
     return approved_design_refs(ref for ref in raw if design_ref_ok(ref))
 
 
-_ParentContract = tuple[tuple[str, ...], tuple[str, ...], frozenset[str]]
+_ParentContract = tuple[tuple[str, ...], tuple[str, ...], frozenset[str], tuple[tuple[str, str], ...]]
 
 
 def _parent_body(ticket: TrackedTicket) -> str | None:
@@ -179,9 +180,9 @@ def _parent_contract(ticket: TrackedTicket) -> _ParentContract:
 
     body = _parent_body(ticket)
     if body is None:
-        return (), (), frozenset()
+        return (), (), frozenset(), ()
     parent = parse_intake(body, ())
-    return parent.goal, parent.out_of_scope, parse_gate_lines(body, ticket.repo).touches
+    return parent.goal, parent.out_of_scope, parse_gate_lines(body, ticket.repo).touches, slice_sections(body)
 
 
 def _render_split_child(
@@ -196,7 +197,7 @@ def _render_split_child(
     journeys: tuple[Journey, ...],
     design_refs: tuple[str, ...],
 ) -> tuple[str, str]:
-    goal, out_of_scope, touches = contract
+    goal, out_of_scope, touches, sections = contract
     return split_issue(
         _split_issue_number(ticket),
         plan_url,
@@ -210,6 +211,7 @@ def _render_split_child(
         goal=goal,
         out_of_scope=out_of_scope,
         touches=touches,
+        sections=sections,
     )
 
 
@@ -898,7 +900,7 @@ def _requirement_gap(parent: Iterable[Claim], children: Iterable[Claim]) -> tupl
 def _child_contract_defect(
     contract: _ParentContract, number: int, part: SplitPart, child: IntakeTemplate, body: str
 ) -> str | None:
-    goal, out_of_scope, touches = contract
+    goal, out_of_scope, touches, _ = contract
     if touches:
         for path in part.touches or ():
             if not path_matches(touches, path):

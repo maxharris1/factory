@@ -21,7 +21,16 @@ from typing import Literal, Protocol
 
 from markdown_it import MarkdownIt
 
-from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines, path_matches, path_tokens, unfenced_lines
+from lib.feeder_gates import (
+    FILE_PATH,
+    Ref,
+    _code_lines,
+    github_ref,
+    parse_gate_lines,
+    path_matches,
+    path_tokens,
+    unfenced_lines,
+)
 from lib.handoff import plan_estimate
 from lib.journeys import Journey, qa_tag
 
@@ -287,6 +296,8 @@ def _defuse_gate_lines(text: str) -> str:
 
 
 SPLIT_LIMIT = 4_000
+SLICE_SECTIONS = ("Design & UX Specification", "Behavioral Contracts & Invariants", "Context & Anchors")
+INHERITED_LIMIT = 9_000
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
 _SPLIT_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*?)\s*$")
 _SPLIT_CRITERION = re.compile(r"ac-\w+:", re.IGNORECASE)
@@ -327,6 +338,41 @@ class SplitPart:
     design_refs: tuple[str, ...] | None = None
     goal: str | None = None
     touches: tuple[str, ...] | None = None
+    sections: tuple[tuple[str, str], ...] = ()
+
+
+def _heading_key(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+_SLICE_KEYS = {_heading_key(heading): heading for heading in SLICE_SECTIONS}
+
+
+def slice_sections(text: str) -> tuple[tuple[str, str], ...]:
+    """Each of `SLICE_SECTIONS` the text has, with its body as written; a section ends at
+    the next heading of its depth or shallower, and headings inside code never count."""
+    lines = re.sub(r"\r\n?", "\n", text or "").split("\n")
+    code = _code_lines("\n".join(lines))
+    found: dict[str, str] = {}
+    current: tuple[str, int, int] | None = None
+
+    def close(end: int) -> None:
+        heading, _, start = current
+        found.setdefault(heading, "\n".join(lines[start:end]).strip("\n").rstrip())
+
+    for index, line in enumerate(lines):
+        match = None if index in code else _HEADING.match(line.strip())
+        if match is None:
+            continue
+        level = len(match.group(1))
+        if current is not None and level <= current[1]:
+            close(index)
+            current = None
+        if current is None and (heading := _SLICE_KEYS.get(_heading_key(match.group(2)))):
+            current = (heading, level, index + 1)
+    if current is not None:
+        close(len(lines))
+    return tuple((heading, found[heading]) for heading in SLICE_SECTIONS if found.get(heading))
 
 
 def _split_section(lines: Iterable[str]) -> list[str]:
@@ -392,6 +438,7 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
             design_refs=_split_design_ref_field(lines),
             goal=_split_goal(lines),
             touches=_split_touches(lines),
+            sections=slice_sections("\n".join(blocks[old - 1][1])),
         ))
     return tuple(parts) if len(parts) >= 2 else ()
 
@@ -549,8 +596,11 @@ def split_issue(
     goal: tuple[str, ...] = (),
     out_of_scope: tuple[str, ...] = (),
     touches: Collection[str] = (),
+    sections: tuple[tuple[str, str], ...] = (),
 ) -> tuple[str, str]:
     """The child issue's title and body; `journeys`, `design_refs` and the keyword arguments come from the parent."""
+    from lib.feeder.template import BODY_LIMIT
+
     depends = ", ".join(f"#{ref}" for ref in depends_on) or "none"
     criteria = "".join(f"- {criterion}\n" for criterion in part.criteria)
     goal_text = "\n\n".join(_ungated((part.goal,) if part.goal else goal))
@@ -561,14 +611,36 @@ def split_issue(
     write_set = _split_write_set(part, touches)
     touches_line = f"Touches: {', '.join(write_set)}\n" if write_set else ""
     estimate = "" if part.estimate is None else f"Estimate: {part.estimate}\n\n"
-    body = (
+    head = (
         f"Split from #{issue} (plan {plan_url}).\n\n"
         f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n{touches_line}"
         f"{_split_features(part.criteria, journeys)}"
-        f"{_split_design_refs(part, design_refs)}\n{goal_section}{scope}{excluded_section}"
+        f"{_split_design_refs(part, design_refs)}\n{goal_section}{scope}"
+    )
+    tail = (
+        f"{excluded_section}"
         f"## Acceptance criteria\n\n{criteria}\n{estimate}{split_marker(comment_id, number)}"
     )
+    inherited = _inherited_sections(issue, part.sections, sections, BODY_LIMIT - len(head) - len(tail))
+    body = head + inherited + tail
     return (part.title or f"Part {number} of #{issue}")[:256], body
+
+
+def _inherited_sections(
+    issue: str, own: tuple[tuple[str, str], ...], parent: tuple[tuple[str, str], ...], room: int
+) -> str:
+    mine, theirs = dict(own), dict(parent)
+    blocks = {
+        heading: f"## {heading}\n\n{_defuse_gate_lines(text)}\n\n"
+        for heading in SLICE_SECTIONS
+        if (text := mine.get(heading) or theirs.get(heading))
+    }
+    inherited = [heading for heading in blocks if heading not in mine]
+    for heading in reversed(inherited):
+        if sum(len(blocks[h]) for h in inherited) <= INHERITED_LIMIT and len("".join(blocks.values())) < room:
+            break
+        blocks[heading] = f"({heading} is in the parent ticket #{issue})\n\n"
+    return "".join(blocks.values())
 
 
 def _ungated(paragraphs: Iterable[str]) -> tuple[str, ...]:
