@@ -226,7 +226,11 @@ def test_two_successive_receipts_clear_gap():
     ]
     one_receipt = v2_rollout.delivery(after_one, first_recovery + timedelta(minutes=10), 30)
     assert one_receipt.gap is not None
-    assert one_receipt.scan is True
+    assert one_receipt.scan is False
+
+    first_schedule = v2_rollout.delivery(after_one[1:], first_recovery, 20, event="schedule")
+    assert first_schedule.gap is not None
+    assert first_schedule.scan is True
 
     after_two = [
         audit_run(50, "push", second_recovery + timedelta(minutes=10), conclusion=None, status="in_progress"),
@@ -237,6 +241,86 @@ def test_two_successive_receipts_clear_gap():
     two_receipts = v2_rollout.delivery(after_two, second_recovery + timedelta(minutes=10), 50)
     assert two_receipts.gap is None
     assert two_receipts.scan is False
+
+
+def test_recovering_schedule_suppresses_push_and_burst_across_receipts():
+    t0 = NOW - timedelta(hours=10)
+    old = audit_run(1, "schedule", t0 - timedelta(hours=13), conclusion="success")
+    first_push_at = t0 - timedelta(minutes=10)
+    first_push = audit_run(10, "push", first_push_at, conclusion=None, status="in_progress")
+    assert v2_rollout.delivery([first_push, old], first_push_at, 10).scan is True
+
+    after_recovery_push_at = t0 + timedelta(minutes=5)
+    after_recovery = [
+        audit_run(30, "push", after_recovery_push_at, conclusion=None, status="in_progress"),
+        audit_run(20, "schedule", t0, conclusion="failure"),
+        audit_run(10, "push", first_push_at, conclusion="failure"),
+        old,
+    ]
+    decision = v2_rollout.delivery(after_recovery, after_recovery_push_at, 30)
+    assert decision.gap is not None
+    assert decision.scan is False
+
+    first_ever_schedule = audit_run(40, "schedule", t0, conclusion="success")
+    early_push_at = t0 + timedelta(hours=1)
+    assert (
+        v2_rollout.delivery(
+            [audit_run(41, "push", early_push_at, conclusion=None, status="in_progress"), first_ever_schedule],
+            early_push_at,
+            41,
+        ).scan
+        is False
+    )
+    overdue_push_at = t0 + v2_rollout.INTERVAL + v2_rollout.GRACE + timedelta(minutes=5)
+    overdue_decision = v2_rollout.delivery(
+        [
+            audit_run(42, "push", overdue_push_at, conclusion=None, status="in_progress"),
+            audit_run(41, "push", early_push_at, conclusion="success"),
+            first_ever_schedule,
+        ],
+        overdue_push_at,
+        42,
+    )
+    assert overdue_decision.gap is not None
+    assert overdue_decision.scan is True
+
+    boundary = t0 + v2_rollout.INTERVAL + v2_rollout.GRACE
+    straddle_created = boundary - timedelta(seconds=10)
+    straddle_now = boundary + timedelta(seconds=10)
+    straddle_push = audit_run(43, "push", straddle_created, conclusion=None, status="in_progress")
+    assert v2_rollout.delivery([straddle_push, first_ever_schedule], straddle_now, 43).scan is False
+    post_boundary_at = boundary + timedelta(seconds=20)
+    post_boundary = [
+        audit_run(44, "push", post_boundary_at, conclusion=None, status="in_progress"),
+        audit_run(43, "push", straddle_created, conclusion="success"),
+        first_ever_schedule,
+    ]
+    assert v2_rollout.delivery(post_boundary, post_boundary_at, 44).scan is True
+
+    history = [old]
+    schedule_times = [t0, t0 + timedelta(hours=4), t0 + timedelta(hours=8)]
+    next_schedule = 0
+    push_scans: list[datetime] = []
+    run_id = 100
+    for step in range(41):
+        at = t0 - timedelta(minutes=15) + timedelta(minutes=15 * step)
+        while next_schedule < len(schedule_times) and schedule_times[next_schedule] <= at:
+            run_id += 1
+            history.insert(0, audit_run(run_id, "schedule", schedule_times[next_schedule], conclusion="failure"))
+            next_schedule += 1
+        run_id += 1
+        current = audit_run(run_id, "push", at, conclusion=None, status="in_progress")
+        res = v2_rollout.delivery([current, *history], at, run_id)
+        if res.scan:
+            push_scans.append(at)
+            prior_schedules = [s for s in schedule_times if s <= at]
+            if prior_schedules:
+                assert at - prior_schedules[-1] > v2_rollout.INTERVAL + v2_rollout.GRACE
+        history.insert(0, audit_run(run_id, "push", at, conclusion="failure" if res.scan else "success"))
+
+    assert len(push_scans) == 3
+    for earlier, later in zip(push_scans, push_scans[1:]):
+        assert later - earlier >= v2_rollout.INTERVAL
 
 
 def test_decide_writes_output_and_stays_stdlib_only(monkeypatch, tmp_path):

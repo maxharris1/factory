@@ -96,40 +96,30 @@ def delivery(
     )
     if not receipts:
         gap: str | None = "Scheduled audit missing: no scheduled receipt in the latest 100 runs."
-        healthy_at_last_receipt = False
     elif now - receipts[0] > window:
         missed = max(1, int((now - receipts[0]) // INTERVAL))
         unit = "slot" if missed == 1 else "slots"
         gap = f"Scheduled audit missing: last receipt {receipts[0]:%Y-%m-%d %H:%M UTC}, ~{missed} {unit} missed."
-        healthy_at_last_receipt = len(receipts) >= 2 and receipts[0] - receipts[1] <= window
     elif len(receipts) < 2:
         gap = (
             f"Scheduled audit recovering: last receipt {receipts[0]:%Y-%m-%d %H:%M UTC}; "
             "awaiting a second consecutive scheduled receipt."
         )
-        healthy_at_last_receipt = False
     elif receipts[0] - receipts[1] > window:
         gap = (
             f"Scheduled audit recovering: last receipt {receipts[0]:%Y-%m-%d %H:%M UTC} "
             f"followed a gap since {receipts[1]:%Y-%m-%d %H:%M UTC}; "
             "awaiting a second consecutive scheduled receipt."
         )
-        healthy_at_last_receipt = False
     else:
         gap = None
-        healthy_at_last_receipt = True
 
     if self_event != "push":
         return Delivery(gap=gap, scan=True)
-    if gap is None:
-        return Delivery(gap=None, scan=False)
+    if gap is None or (receipts and self_created - receipts[0] <= window):
+        return Delivery(gap=gap, scan=False)
 
-    if not receipts:
-        floor: datetime | None = None
-    elif healthy_at_last_receipt:
-        floor = receipts[0] + window
-    else:
-        floor = receipts[0]
+    floor = receipts[0] + window if receipts else None
 
     prior_pushes = sorted(
         t
