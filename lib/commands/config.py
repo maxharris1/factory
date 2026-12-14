@@ -213,15 +213,17 @@ def _check_ticket(argv: list[str]) -> int:
         if args.handoffs
         else None
     )
+    keep = (settings.base_sha,) if settings.base_sha else ()
     if args.as_json:
         payload = preview.to_dict()
         if args.handoffs:
             payload["handoffs"] = handoffs
+            payload = _scrub_values(payload, keep)
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
         text = _format_ticket_preview(preview)
         if args.handoffs:
-            text += "\n" + _format_handoffs(handoffs)
+            text = _scrub(text + "\n" + _format_handoffs(handoffs), keep)
         print(text)
     return 0 if preview.ok else 1
 
@@ -508,22 +510,50 @@ def _format_ticket_preview(preview: TicketPreview) -> str:
 _DRAFT_KEY = "draft"
 _PLACEHOLDER_SHA = "0" * 40
 _WEB_URL = re.compile(r"(?i)\bhttps?://[^\s'\"<>]+")
+_URL_TAIL = ".,;:!?)]}"
+_OPENER = {")": "(", "]": "[", "}": "{"}
 
 
-def _scrub(text: str) -> str:
-    """Redact credentials, and strip userinfo and query from web URLs, where signatures ride."""
+def _scrub_values(value: object, keep: tuple[str, ...]) -> object:
+    if isinstance(value, str):
+        return _scrub(value, keep)
+    if isinstance(value, dict):
+        return {key: _scrub_values(item, keep) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub_values(item, keep) for item in value]
+    return value
+
+
+def _scrub(text: str, keep: tuple[str, ...] = ()) -> str:
+    """Redact credentials, and strip userinfo and query from web URLs, where signatures ride.
+
+    Each `keep` value is trusted (the QA base commit) and passes through as is.
+    """
+    for index, value in enumerate(keep):
+        text = text.replace(value, f"\u27e6keep{index}\u27e7")
     out: list[str] = []
     at = 0
     for match in _WEB_URL.finditer(text):
-        out += [redact(text[at:match.start()]), _bare_url(match.group())]
-        at = match.end()
+        url = match.group()
+        while url and url[-1] in _URL_TAIL and (
+            url[-1] not in _OPENER or url.count(url[-1]) > url.count(_OPENER[url[-1]])
+        ):
+            url = url[:-1]
+        out += [redact(text[at:match.start()]), _bare_url(url)]
+        at = match.start() + len(url)
     out.append(redact(text[at:]))
-    return "".join(out)
+    scrubbed = "".join(out)
+    for index, value in enumerate(keep):
+        scrubbed = scrubbed.replace(f"\u27e6keep{index}\u27e7", value)
+    return scrubbed
 
 
 def _bare_url(url: str) -> str:
-    parts = urlsplit(url)
-    port = f":{parts.port}" if parts.port else ""
+    try:
+        parts = urlsplit(url)
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        return redact(url)
     query = "?[redacted]" if parts.query else ""
     fragment = f"#{redact(parts.fragment)}" if parts.fragment else ""
     return f"{parts.scheme}://{parts.hostname or ''}{port}{redact(parts.path)}{query}{fragment}"
@@ -585,13 +615,13 @@ def _handoff_preview(
             "id": scenario.id,
             "criterion": scenario.criterion,
             "lane": "regression" if scenario.id in regression else "new",
-            "pass_test": _scrub(scenario.passes),
+            "pass_test": scenario.passes,
         }
         for scenario in (live.scenarios if live is not None else ())
     ]
 
     refs = parse_brief_design_refs(brief)
-    design_refs = [{"ref": _scrub(ref), "status": _design_ref_status(ref, settings.has_path)} for ref in refs]
+    design_refs = [{"ref": ref, "status": _design_ref_status(ref, settings.has_path)} for ref in refs]
 
     clipped = []
     if len(body.strip()) > BODY_LIMIT:
@@ -610,8 +640,8 @@ def _handoff_preview(
         "design_refs": design_refs,
         "design_section_without_ref": not refs and _has_design_heading(body),
         "clipped": clipped,
-        "brief": _scrub(brief),
-        "go": _scrub(go),
+        "brief": brief,
+        "go": go,
     }
 
 

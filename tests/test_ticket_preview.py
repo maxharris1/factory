@@ -14,7 +14,7 @@ from lib.commands.config import _check_ticket
 from lib.factory_md import CONTEXT_LIMIT, parse_factory_context
 from lib.feeder.template import BODY_LIMIT, IntakeIssue, _brief, _go, parse_intake
 from lib.followups import SplitPart, split_issue
-from lib.journeys import Journey
+from lib.journeys import Journey, QaPlan
 
 FACTORY = {
     "base_branch": "main",
@@ -275,6 +275,52 @@ def test_output_excludes_signed_links_and_private_payloads(
         assert "AKIAABCDEFGHIJKLMNOP" not in out
         assert token not in out
         assert "https://bucket.s3.amazonaws.com/shot.png" in out
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+def test_signed_links_are_scrubbed_from_preflight_fields_too(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, extra: tuple[str, ...]
+) -> None:
+    checkout, orch, _sha = _seed(tmp_path)
+    draft = DESIGN_DRAFT.replace(
+        "https://www.figma.com/file/abc/Board", "https://example.org/art.png?X-Amz-Signature=CANARY_VALUE"
+    )
+
+    code, out = _run(capsys, tmp_path, draft, "--orch", str(orch), "--checkout", str(checkout), *extra)
+
+    assert code == 0, out
+    assert "CANARY_VALUE" not in out
+    assert "https://example.org/art.png?[redacted]" in out
+
+
+@pytest.mark.parametrize("extra", [(), ("--json",)])
+def test_markdown_link_to_a_local_port_keeps_its_delimiters(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, extra: tuple[str, ...]
+) -> None:
+    factory_path = tmp_path / "factory.md"
+    factory_path.write_text(_factory_text(), encoding="utf-8")
+    draft = OPS_DRAFT + "\n## Notes\nOpen [preview](http://localhost:8787) to check, or http://localhost:99999.\n"
+
+    code, out = _run(capsys, tmp_path, draft, "--factory", str(factory_path), *extra)
+
+    assert code == 0, out
+    assert "Open [preview](http://localhost:8787) to check" in out
+
+
+def test_trusted_qa_base_survives_the_scrub(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    checkout, orch, sha = _seed(tmp_path)
+    title, body = _feature_draft()
+
+    code, out = _run(
+        capsys, tmp_path, body, "--title", title, "--orch", str(orch), "--checkout", str(checkout), "--json"
+    )
+
+    assert code == 0, out
+    handoffs = json.loads(out)["handoffs"]
+    assert handoffs["qa_base"] == sha
+    plan = QaPlan.parse(handoffs["brief"])
+    assert plan is not None
+    assert plan.base_sha == sha
 
 
 def test_refused_intake_renders_no_handoffs(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
