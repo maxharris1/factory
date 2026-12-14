@@ -2133,3 +2133,16 @@ def test_a_ticket_refused_for_a_journey_its_landed_blockers_never_added_waits_on
     assert [github.pulls[(HOME, int(fed.ticket_id))]["head"] for fed in report.fed] == [
         "factory/issue-1"
     ]
+
+
+def test_parse_intake_reads_goal_section() -> None:
+    text = bounded(sections=(
+        "\n## Goal\nA tester can repeat a journey\nusing only disposable data.\n"
+        "\n## Out of scope\n\n- Production snapshots.\n"
+    ))
+    parsed = parse_intake(text, ())
+    assert parsed.defects == ()
+    assert parsed.goal == ("A tester can repeat a journey using only disposable data.",)
+    assert parsed.criteria == ("It works.",)
+    assert parsed.out_of_scope == ("Production snapshots.",)
+    assert parse_intake(body(), ()).goal == ()

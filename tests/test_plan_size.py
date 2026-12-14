@@ -13,7 +13,7 @@ from lib.dispatch.plan import _split_child_risk
 from lib.factory_md import HoldConfig, effective_estimate, padded_estimate, parse_factory_context
 from lib.feeder import parse_intake
 from lib.dispatch.types import AlreadyMergedShip, TrackedTicket
-from lib.followups import SplitPart, has_marker, proposed_split, split_link_marker
+from lib.followups import SplitPart, has_marker, proposed_split, split_link_marker, split_parts
 from lib.queue import Job
 from tests.test_approver_credential import APP_BOT, MAX, grok_wakes
 from tests.test_brief import FACTORY_MD, FACTORY_ROOT
@@ -706,6 +706,22 @@ def test_a_high_parent_files_a_pure_test_or_doc_part_low(criterion: str) -> None
 )
 def test_a_high_parent_part_naming_any_other_path_or_none_stays_high(criterion: str) -> None:
     assert _split_child_risk("high", _part(criterion), ()) == "high"
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "- ac-1: Verify the fix with tests/test_a.py.\nTouches: lib/a.py, tests/test_a.py",
+        "Scope: Write lib/a.py.\n- ac-1: Verify the fix with tests/test_a.py.",
+        "Scope: Update Dockerfile and tests/test_a.py.\n- ac-1: Use the new base image.",
+        "- ac-1: Use the new base image.\nTouches: Makefile, tests/test_a.py",
+    ],
+    ids=["touches-field", "scope", "extensionless-scope", "extensionless-touches"],
+)
+def test_a_production_write_outside_the_criteria_keeps_a_test_part_high(block: str) -> None:
+    plan = f"## Proposed split\n### Fix\n{block}\n### Docs\n- ac-2: Edit docs/a.md.\n"
+    part, _ = split_parts(plan)
+    assert _split_child_risk("high", part, ()) == "high"
 
 
 def test_a_path_in_the_part_title_counts() -> None:

@@ -162,6 +162,29 @@ TEXT = {
     "lanes": " lanes, ",
     "wait": " wait",
     "account_totals": "Account tokens & shadow spend",
+    "outcomes": "Measured outcomes",
+    "all_projects": "all projects",
+    "unavailable": "unavailable",
+    "no_window": "window not recorded",
+    "from": "from ",
+    "until": "until ",
+    "against": " against ",
+    "compared": "Compared windows",
+    "sample": "Sample size",
+    "assessment": "Assessment",
+    "outcomes_n": " outcomes, ",
+    "settled_n": " settled",
+    "baseline_n": " · baseline ",
+    "no_baseline_n": " outcomes · no baseline",
+    "throughput_note": "Throughput above shows ",
+    "comparison_note": ". This comparison always covers the latest weekly report's window.",
+    "no_release": "No release scorecard yet.",
+    "unsupported": "The latest weekly report has no release scorecard.",
+    "invalid": "The latest weekly report's scorecard could not be read.",
+    "no data": "No outcomes for this cohort in the latest weekly report.",
+    "no baseline": "No baseline report to compare against.",
+    "unsupported baseline": "The baseline report's scorecard is in an unsupported format.",
+    "insufficient": "insufficient sample",
 }
 HARNESS_TINTS = frozenset({"claude", "codex", "cursor", "gemini", "grok"})
 TOKEN_COLS = ("harness", "jobs", "tokens in", "cached", "tokens out", "cost")
@@ -171,6 +194,23 @@ SCORECARD_COLS = (
     "role", "harness", "model", "effort", "jobs", "tickets",
     "r1 approve", "avg rounds", "fail rate", "exit-0 fail", "avg tokens",
     "median time", "shadow $/ticket",
+)
+READABLE = ("ok", "no baseline", "unsupported baseline")
+OUTCOME_COLS = ("measure", "current", "baseline", "change", "basis", "covered")
+OUTCOME_KINDS = {**KINDS, "rounds": Kind(1, 1)}
+OUTCOME_ROWS = (
+    ("Verified delivery", "verified_delivery", "value", "verified_delivery", "rate"),
+    ("Approved on first review", "first_review_approve", "value", "first_review_approve", "rate"),
+    ("Escaped defects", "escape_rate", "value", "escape_rate", "rate"),
+    ("Escalations", "escalations", "value", "escalations", "count"),
+    ("Review rounds", "rounds", "value", "rounds", "rounds"),
+    ("Review rounds, 90th", "rounds", "p90", "rounds_p90", "rounds"),
+    ("Cycle time", "cycle_hours", "value", "cycle_hours", "hours"),
+    ("Cycle time, 90th", "cycle_hours", "p90", "cycle_hours_p90", "hours"),
+    ("Tokens, measured", "tokens_measured", "value", "tokens_measured", "count"),
+    ("Tokens, estimated", "tokens_estimated", "value", "tokens_estimated", "count"),
+    ("Cost, measured", "cost_usd_measured", "value", "cost_usd_measured", "usd"),
+    ("Cost, estimated", "cost_usd_estimated", "value", "cost_usd_estimated", "usd"),
 )
 _ROWS = {row.metric: row for row in EVAL_ROWS}
 
@@ -548,6 +588,80 @@ def scorecard_view(snapshot: dict) -> Scorecard:
             None if shadow is None else _usd(shadow),
         ))
     return Scorecard(sub, True, rows)
+
+
+class OutcomeRow(NamedTuple):
+    label: str
+    current: str | None
+    baseline: str | None
+    change: str | None
+    basis: str
+    covered: str
+
+
+class Outcomes(NamedTuple):
+    sub: str
+    empty: str | None
+    facts: list[Fact]
+    rows: list[OutcomeRow]
+    note: str | None
+
+
+def _day_span(window: object) -> str:
+    window = window if isinstance(window, dict) else {}
+    since, until = (window[key][:10] if key in window else None for key in ("since", "until"))
+    if since and until:
+        return since + TEXT["to"] + until
+    if since or until:
+        return TEXT["from"] + since if since else TEXT["until"] + until
+    return TEXT["no_window"]
+
+
+def _outcome_value(kind_name: str, value: object, signed: bool = False) -> str | None:
+    kind, number = OUTCOME_KINDS[kind_name], _known(value)
+    shown = None if number is None else _half_up(number * kind.scale, kind.digits)
+    if shown is None:
+        return None
+    return _format(kind, shown, kind.delta_suffix if signed else kind.suffix, signed)
+
+
+def _sample(sample: dict) -> str:
+    return _num(sample["outcomes"]) + TEXT["outcomes_n"] + _num(sample["settled"]) + TEXT["settled_n"]
+
+
+def outcomes_view(snapshot: dict, window: Window = WINDOWS[0]) -> Outcomes:
+    card = (snapshot.get("evals") or {}).get("release_scorecard")
+    if not isinstance(card, dict):
+        return Outcomes(TEXT["latest_report"], TEXT["no_release"], [], [], None)
+    project = TEXT["all_projects"] if card["project"] == "all" else card["project"]
+    span = _day_span(card.get("window"))
+    sub = project + " · " + span
+    current, baseline = card.get("current"), card.get("baseline")
+    if current is None or card["state"] not in READABLE:
+        return Outcomes(sub, TEXT.get(card["state"], TEXT["invalid"]), [], [], None)
+    comparison = card.get("comparison")
+    compared = span + TEXT["against"] + _day_span(card["baseline_window"]) if "baseline_window" in card else span
+    if comparison is None:
+        sample = _num(current["outcomes"]) + TEXT["no_baseline_n"]
+        assessment = TEXT.get(card["state"], TEXT["invalid"])
+    else:
+        sample = _sample(comparison["sample"]["current"]) + TEXT["baseline_n"] + _sample(comparison["sample"]["baseline"])
+        assessment = TEXT.get(comparison["assessment"], comparison["assessment"])
+    facts = [Fact(TEXT["compared"], compared), Fact(TEXT["sample"], sample), Fact(TEXT["assessment"], assessment)]
+    rows = []
+    for label, field, part, delta, kind in OUTCOME_ROWS:
+        now, before = current[field], (baseline or {}).get(field)
+        rows.append(OutcomeRow(
+            label,
+            _outcome_value(kind, now[part]),
+            None if before is None else _outcome_value(kind, before[part]),
+            None if comparison is None else _outcome_value(kind, comparison["delta"][delta], True),
+            now["label"],
+            f'{_num(now["covered"])} of {_num(now["total"])}',
+        ))
+    throughput = _span(_weeks(snapshot, window))
+    note = None if throughput is None else TEXT["throughput_note"] + throughput + TEXT["comparison_note"]
+    return Outcomes(sub, None, facts, rows, note)
 
 
 def shipped_view(snapshot: dict) -> Shipped:
@@ -958,6 +1072,35 @@ def _scorecard_inner_html(view: Scorecard) -> str:
     return f'{_h2(TEXT["scorecard"], view.sub)}{body}'
 
 
+def _outcome_row_html(row: OutcomeRow) -> str:
+    cols = OUTCOME_COLS
+    return (
+        '<div class="mc-rp-g6 mc-rp-tr">'
+        + _cell(cols[0], row.label, left=True, bold=True)
+        + "".join(_outcome_cell(col, value) for col, value in zip(cols[1:4], (row.current, row.baseline, row.change)))
+        + _cell(cols[4], row.basis, cls="mc-rp-muted" if row.basis == "unavailable" else "")
+        + _cell(cols[5], row.covered)
+        + "</div>"
+    )
+
+
+def _outcome_cell(label: str, value: str | None) -> str:
+    return _cell(label, TEXT["unavailable"], cls="mc-rp-muted") if value is None else _cell(label, value)
+
+
+def _outcomes_inner_html(view: Outcomes) -> str:
+    if view.empty is not None:
+        return f'{_h2(TEXT["outcomes"], view.sub)}<p class="mc-rp-empty">{_e(view.empty)}</p>'
+    head = '<div class="mc-rp-g6 mc-rp-th">' + "".join(
+        f'<span class="mc-rp-td{" mc-rp-l" if i == 0 else ""}">{_e(col)}</span>' for i, col in enumerate(OUTCOME_COLS)
+    ) + "</div>"
+    note = f'<p class="mc-rp-note">{_e(view.note)}</p>' if view.note is not None else ""
+    return (
+        f'{_h2(TEXT["outcomes"], view.sub)}<div class="mc-rp-kvs">{"".join(_fact(fact) for fact in view.facts)}</div>'
+        f'{head}{"".join(_outcome_row_html(row) for row in view.rows)}{note}'
+    )
+
+
 def _shipped_html(view: Shipped) -> str:
     days = "".join(
         f'<li class="mc-rp-day" aria-label="{_e(day.label)}"><span class="mc-rp-dn">{_num(day.n)}</span>'
@@ -1006,6 +1149,8 @@ def render_main(snapshot: dict, window: Window = WINDOWS[0]) -> str:
         f'<span class="mc-rp-week" id="mc-rp-week">{_e(line)}</span>'
         f'<div class="mc-rp-windows" id="mc-rp-windows" role="group" aria-label="Window">{buttons}</div></div>'
         f'<div class="mc-rp-tiles" id="mc-rp-tiles">{cells}</div>'
+        f'<section class="mc-rp-pan mc-rp-outcomes" id="mc-rp-outcomes">'
+        f'{_outcomes_inner_html(outcomes_view(snapshot, window))}</section>'
         f'<div class="mc-rp-row" id="mc-rp-ship">{_rounds_html(rounds_view(snapshot, window))}'
         f'{_handoffs_html(handoffs_view(snapshot, window))}</div>'
         f'<div class="mc-rp-row" id="mc-rp-usage">{_tokens_html(tokens_view(snapshot))}'
@@ -1037,6 +1182,10 @@ _REPORT_CONFIG = {
     "model_cols": list(MODEL_COLS),
     "account_cols": list(ACCOUNT_COLS),
     "scorecard_cols": list(SCORECARD_COLS),
+    "outcome_cols": list(OUTCOME_COLS),
+    "outcome_kinds": {name: asdict(kind) for name, kind in OUTCOME_KINDS.items()},
+    "outcome_rows": OUTCOME_ROWS,
+    "readable": READABLE,
     "harnesses": sorted(HARNESS_TINTS),
     "measures": MEASURES,
     "days": DAYS,

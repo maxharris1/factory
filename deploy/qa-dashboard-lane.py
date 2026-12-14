@@ -61,6 +61,45 @@ DIGEST = {
     ],
     "account_totals": [],
 }
+
+
+def _score(value, covered: int, total: int, label: str = "measured") -> dict:
+    return {"value": value, "label": "unavailable" if value is None else label, "covered": covered, "total": total}
+
+
+def _score_row(outcomes: int, rates: tuple, counts: tuple, cost: float, rounds: float, hours: float) -> dict:
+    jobs = outcomes + 2
+    return {
+        "project": "all", "period": "all", "outcomes": outcomes,
+        "verified_delivery": _score(rates[0], outcomes - 1, outcomes),
+        "first_review_approve": _score(rates[1], 4, outcomes), "escape_rate": _score(rates[2], 4, outcomes),
+        "escalations": _score(counts[0], outcomes, outcomes), "tokens_measured": _score(counts[1], 6, jobs),
+        "tokens_estimated": _score(counts[2], 2, jobs, "estimated"), "cost_usd_measured": _score(cost, 6, jobs),
+        "cost_usd_estimated": _score(None, 0, jobs),
+        "rounds": {**_score(rounds, outcomes, outcomes), "p50": rounds, "p90": rounds + 1},
+        "cycle_hours": {**_score(hours, outcomes, outcomes), "p50": hours, "p90": hours * 3},
+    }
+
+
+RELEASE_ROWS = (
+    _score_row(8, (0.875, 0.5, 0.125), (2, 48200, 9100), 3.42, 1.5, 18.5),
+    _score_row(7, (0.75, 0.5, 0.25), (3, 49500, 8700), 3.63, 2.0, 22.0),
+)
+
+
+def _delta(field: str, part: str = "value") -> float | None:
+    now, before = (row[field][part] for row in RELEASE_ROWS)
+    return None if now is None or before is None else round(now - before, 4)
+
+
+RELEASE_COMPARISON = {
+    "project": "all", "assessment": "improved",
+    "sample": {"current": {"outcomes": 8, "settled": 6}, "baseline": {"outcomes": 7, "settled": 5}},
+    "delta": {
+        **{field: _delta(field) for field in RELEASE_ROWS[0] if isinstance(RELEASE_ROWS[0][field], dict)},
+        "rounds_p90": _delta("rounds", "p90"), "cycle_hours_p90": _delta("cycle_hours", "p90"),
+    },
+}
 ORDER_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_order" / "status.json"
 ORDER_POLL_SECONDS = 20
 ORDER_PREFIX = "/inbox-order"
@@ -1208,11 +1247,23 @@ class InboxActs(SignInLane):
         ).encode()
 
 
+def _release(monday: date) -> dict:
+    def window(weeks_back: int) -> dict:
+        end = monday - timedelta(days=7 * weeks_back)
+        return {"since": f"{end - timedelta(days=7)}T00:00:00Z", "until": f"{end}T00:00:00Z"}
+
+    return {
+        "window": window(0),
+        "release_scorecard": {"version": 1, "rows": [RELEASE_ROWS[0]], "comparison": [RELEASE_COMPARISON]},
+        "baseline": {"window": window(1), "release_scorecard": {"version": 1, "rows": [RELEASE_ROWS[1]]}},
+    }
+
+
 def write_weeks(evals: Path, today: date) -> None:
     monday = today - timedelta(days=today.weekday())
     for i, metrics in enumerate(WEEKS):
         week = (monday - timedelta(days=7 * i)).isoformat()
-        report = {"metrics": metrics, "weekly_digest": DIGEST} if i == 0 else {"metrics": metrics}
+        report = {"metrics": metrics, "weekly_digest": DIGEST, **_release(monday)} if i == 0 else {"metrics": metrics}
         (evals / f"weekly-{week}.json").write_text(json.dumps(report), encoding="utf-8")
 
 

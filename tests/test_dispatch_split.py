@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import lib.dispatch
+import lib.dispatch.plan as dispatch_plan
 import lib.dispatcher
 from lib.dispatcher import Dispatcher
 from lib.dispatch.qa import _design_refs as qa_design_refs
@@ -16,6 +17,7 @@ from lib.dispatch.types import Comment, RetryableStateError, TrackedTicket
 from lib.evidence.criteria import numbered
 from lib.factory_md import FactoryConfig, FactoryContext
 from lib.feeder.template import IntakeIssue, _brief as render_feeder_brief, parse_brief_design_refs, parse_intake
+from lib.feeder_gates import parse_gate_lines
 from lib.followups import split_issue, split_marker, split_parts
 from lib.github_actions import GhResult, GitHubReviewActions
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
@@ -1077,10 +1079,12 @@ class DesignSplitFlow(SplitFlow):
         *,
         issue_body: str | None,
         brief_refs: tuple[str, ...] = (),
+        brief_body: str | None = None,
         fail_at: int = 0,
     ) -> None:
         self.parent_body = issue_body
         self.brief_refs = brief_refs
+        self.brief_body = brief_body
         super().__init__(tmp_path, fail_at=fail_at)
 
     def snapshot(self) -> TrackedTicket:
@@ -1089,6 +1093,8 @@ class DesignSplitFlow(SplitFlow):
         if self.brief_refs and brief_comment is not None:
             section = "\n\n### Design reference\n" + "".join(f"- {ref}\n" for ref in self.brief_refs)
             brief_comment = replace(brief_comment, body=brief_comment.body + section)
+        if self.brief_body is not None and brief_comment is not None:
+            brief_comment = replace(brief_comment, body=self.brief_body)
         return replace(ticket, issue_body=self.parent_body, brief_comment=brief_comment)
 
 
@@ -1437,6 +1443,287 @@ def test_refiling_same_design_plan_preserves_markers_dependencies_and_single_hea
     )[1]
     assert first_again == first_body
     assert sum(line.startswith("Design ref:") for line in first_again.splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    ("parent_touches", "first_names", "expected"),
+    [
+        ("lib/a.py, lib/b.py", "lib/a.py", ({"lib/a.py"}, {"lib/b.py"})),
+        ("lib/qa/, lib/b.py", "lib/qa/fixture.py", ({"lib/qa/fixture.py"}, {"lib/b.py"})),
+        ("lib/qa/, lib/b.py", "lib/other.py", None),
+    ],
+    ids=["file", "directory", "outside-directory"],
+)
+def test_read_only_anchor_and_sibling_only_file_are_not_path_locks(
+    tmp_path: Path, parent_touches: str, first_names: str, expected: tuple[set[str], set[str]] | None
+) -> None:
+    parent_body = (
+        f"Risk: low\nPlan first: yes\nDepends on: none\nTouches: {parent_touches}\n\n"
+        "## Acceptance criteria\n- Write the first half.\n- Write the second half.\n"
+    )
+    split_plan = (
+        "## Proposed split\n\n"
+        "### First half\n"
+        f"- ac-1: `{first_names}` writes the first half, read from `lib/x.py`.\n"
+        "Depends on: none\nEstimate: 150\n\n"
+        "### Second half\n"
+        "- ac-1: `lib/b.py` writes the second half.\n"
+        "Depends on: part 1\nEstimate: 150\n"
+    )
+    flow = DesignSplitFlow(tmp_path / "split", issue_body=parent_body)
+
+    outcome = flow.plan("500", "ac=met", estimated(300, split_plan))
+    if expected is None:
+        assert outcome == "waiting-max-size"
+        assert flow.actions.issues == {}
+        return
+    assert outcome == "auto-split"
+    locks = tuple(
+        set(parse_gate_lines(body, "owner/repo").touches) for _, body, _ in flow.actions.issues.values()
+    )
+    assert locks == expected
+
+
+PARENT_4874 = """Risk: high
+Plan first: yes
+Depends on: none
+Touches: lib/qa_fixture_db.py, tests/test_qa_fixture_db.py
+
+<!-- factory-intelligence-v1:P05-03 -->
+
+## Goal
+A tester should be able to inspect persisted outcomes and repeat a journey using only disposable project data.
+
+## Context & Anchors
+Factory Intelligence / P05-03 / Developer environment parity. Keep scratch database proof scoped to the test lane. Preserve the scratch journey's prohibition on opening live dispatcher state.
+
+## Acceptance criteria
+- An isolated fixture supports baseline snapshot, scoped read queries, aggregate before/after comparison and restore. Repeating a write journey after reset gives identical results.
+- Two lanes cannot see each other's changes. Missing isolation, a production target or a stale run handle refuses access. Stored evidence contains only approved fields.
+
+## Out of scope
+- Production snapshots, unrestricted SQL consoles or shared credentials.
+"""
+
+SPLIT_4874 = """## Proposed split
+
+### Lane-local fixture handle that refuses unisolated, production and stale access
+- ac-1: `lib/qa_fixture_db.py` `claim` returns a lane handle whose every use refuses (`FixtureRefused`) when isolation is missing (db outside the lane root, a symlink escape, a symlinked root or a missing lane marker), when the target is production (`$ORCH_DB`, `$ORCH_STATE_DIR`, `default_orch_db`, `~/.local/state/factory`, `/srv/orch`), or when the run handle is stale (the lane was re-claimed for another run). Proof: `env -u ORCH_DB -u ORCH_STATE_DIR python -m pytest -q tests/test_qa_fixture_db.py -k "refuses or stale"`.
+- ac-2: Two lanes claimed on separate roots cannot open or see each other's database through their handles. Proof: `test_two_lanes_do_not_see_each_other` (handle and open level).
+Estimate: 190
+Depends on: none
+
+### Snapshot, scoped reads, aggregate comparison, restore and approved-field evidence
+- ac-1: Through a lane handle, a tester can snapshot a baseline, run scoped read-only queries (no raw SQL), compare aggregate before/after per table and restore the baseline. A write journey repeated after a restore gives identical aggregates. Proof: `test_snapshot_restore_round_trip`, `test_scoped_reads_filter_and_reject_unknown_identifiers`, `test_reads_cannot_write`, `test_compare_reports_only_changed_tables`, `test_write_journey_repeats_identically_after_reset`.
+- ac-2: A write and a restore in one lane leave the other lane's aggregates unchanged. Proof: `test_two_lanes_do_not_see_each_other` (data level).
+- ac-3: Stored evidence contains only the approved fields (`lane`, `run_id`, per-table `before_rows`/`after_rows`/`changed`), never row values or paths, and writing extra fields is refused. Proof: `test_evidence_has_only_approved_fields`.
+Estimate: 250
+Depends on: part 1
+"""
+
+
+SPLIT_4874_WITH_PATHS = SPLIT_4874 + "Touches: lib/qa_fixture_db.py, tests/test_qa_fixture_db.py\n"
+
+
+def test_4874_replay_part_without_write_paths_parks_before_filing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    flow = DesignSplitFlow(tmp_path / "missing", issue_body=PARENT_4874)
+    assert flow.plan("500", "ac=met", estimated(440, SPLIT_4874)) == "waiting-max-size"
+    assert flow.actions.issues == {}
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert "missing-write-paths: part 2" in capsys.readouterr().err
+
+    corrected = DesignSplitFlow(tmp_path / "corrected", issue_body=PARENT_4874)
+    assert corrected.plan("500", "ac=met", estimated(440, SPLIT_4874_WITH_PATHS)) == "auto-split"
+    assert list(corrected.actions.issues) == [300, 301]
+
+
+@pytest.mark.parametrize("source", ["issue", "brief"])
+def test_4874_replay_child_carries_goal_exclusions_and_write_set(tmp_path: Path, source: str) -> None:
+    parent = parse_intake(PARENT_4874, ())
+    parent_touches = {"lib/qa_fixture_db.py", "tests/test_qa_fixture_db.py"}
+    if source == "issue":
+        flow = DesignSplitFlow(tmp_path / "split", issue_body=PARENT_4874)
+    else:
+        flow = DesignSplitFlow(tmp_path / "split", issue_body=None)
+        flow.brief_body = _child_feeder_brief(flow.factory, 1117, "Fixture", PARENT_4874)
+
+    assert flow.plan("500", "ac=met", estimated(440, SPLIT_4874_WITH_PATHS)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+    locks = []
+    for (_, body, _), part in zip(flow.actions.issues.values(), split_parts(SPLIT_4874_WITH_PATHS)):
+        child = parse_intake(body, ("factory:ready",))
+        assert child.defects == (), body
+        assert child.criteria == part.criteria
+        assert child.goal == parent.goal
+        assert child.out_of_scope == parent.out_of_scope
+        touches = set(parse_gate_lines(body, "owner/repo").touches)
+        assert touches <= parent_touches
+        locks.append(touches)
+    assert locks == [parent_touches, parent_touches]
+
+
+def _split_locks(tmp_path: Path, parent_body: str, split_plan: str) -> tuple[set[str], ...]:
+    flow = DesignSplitFlow(tmp_path / "split", issue_body=parent_body)
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    return tuple(
+        set(parse_gate_lines(body, "owner/repo").touches) for _, body, _ in flow.actions.issues.values()
+    )
+
+
+def _two_part_plan(first: str, second: str) -> str:
+    return (
+        "## Proposed split\n\n"
+        f"### First half\n{first}\nDepends on: none\nEstimate: 150\n\n"
+        f"### Second half\n{second}\nDepends on: part 1\nEstimate: 150\n"
+    )
+
+
+def test_validation_and_filing_render_the_same_child_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow = DesignSplitFlow(tmp_path, issue_body=PARENT_4874)
+    flow.actions = RecordingActions()
+    flow.dispatcher.review_actions = flow.actions
+    render = dispatch_plan._render_split_child
+    rendered = set()
+
+    def record(*args, **kwargs):
+        title, body = render(*args, **kwargs)
+        if not kwargs["depends_on"]:
+            rendered.add(body)
+        return title, body
+
+    monkeypatch.setattr(dispatch_plan, "_render_split_child", record)
+    plan = SPLIT_4874_WITH_PATHS + "Goal: Restore the fixture.\n"
+    assert flow.plan("500", "ac=met", estimated(440, plan)) == "auto-split"
+    first, second = (body for _, body, _ in flow.actions.issues.values())
+    assert parse_intake(second, ()).goal == ("Restore the fixture.",)
+    assert "Depends on: #300\n" in second
+    assert rendered == {first, second.replace("Depends on: #300\n", "Depends on: none\n")}
+
+
+@pytest.mark.parametrize("field", ["Ship both halves.", "Other changes.", "lib/a.py"])
+def test_changed_child_contract_parks_before_filing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], field: str
+) -> None:
+    parent = "Touches: lib/\n\n## Goal\nShip both halves.\n\n## Out of scope\n- Other changes.\n"
+    flow = DesignSplitFlow(tmp_path, issue_body=parent)
+    plan = _two_part_plan("- ac-1: Write A.\nTouches: lib/a.py", "- ac-2: Write B.\nTouches: lib/b.py")
+    render = dispatch_plan._render_split_child
+
+    def changed(*args, **kwargs):
+        title, body = render(*args, **kwargs)
+        return title, body.replace(field, "lib/b.py")
+
+    monkeypatch.setattr(dispatch_plan, "_render_split_child", changed)
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "waiting-max-size"
+    assert flow.actions.issues == {}
+    assert "contract-mismatch" in capsys.readouterr().err
+
+
+def test_legacy_parent_without_touches_goal_or_exclusions_renders_unchanged_child(tmp_path: Path) -> None:
+    flow = DesignSplitFlow(tmp_path, issue_body="Risk: high\nPlan first: yes\nDepends on: none\n")
+    plan = _two_part_plan("- ac-1: Write A.", "- ac-2: Write B.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert [body for _, body, _ in flow.actions.issues.values()] == [
+        "Split from #1117 (plan https://github.com/owner/repo/pull/42#issuecomment-500).\n\n"
+        "Risk: high\nPlan first: no\nDepends on: none\nConflicts with: none\n\n"
+        "## Acceptance criteria\n\n- ac-1: Write A.\n\nEstimate: 150\n\n<!-- orch-split plan=500 part=1 -->",
+        "Split from #1117 (plan https://github.com/owner/repo/pull/42#issuecomment-500).\n\n"
+        "Risk: high\nPlan first: no\nDepends on: #300\nConflicts with: none\n\n"
+        "## Acceptance criteria\n\n- ac-2: Write B.\n\nEstimate: 150\n\n<!-- orch-split plan=500 part=2 -->",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("parent", "paths", "outside"),
+    [
+        ("lib/a.py, lib/b.py", "lib/a.py, lib/c.py", "lib/c.py"),
+        ("lib/", "docs/x.md", "docs/x.md"),
+        ("lib/", "lib/a.py", None),
+    ],
+)
+def test_part_touches_outside_parent_touches_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], parent: str, paths: str, outside: str | None
+) -> None:
+    flow = DesignSplitFlow(tmp_path, issue_body=f"Touches: {parent}\n")
+    plan = _two_part_plan(f"- ac-1: Write A.\nTouches: {paths}", "- ac-2: Write B.\nTouches: lib/b.py")
+    outcome = flow.plan("500", "ac=met", estimated(300, plan))
+    if outside is None:
+        assert outcome == "auto-split"
+        assert list(flow.actions.issues) == [300, 301]
+        assert parse_gate_lines(flow.actions.issues[300][1], "owner/repo").touches == {"lib/a.py"}
+    else:
+        assert outcome == "waiting-max-size"
+        assert flow.actions.issues == {}
+        assert flow.state()["workflow_state"] == "waiting-max"
+        assert f"unverified-write-path: {outside}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("parent_touches", "first", "expected_first"),
+    [
+        (
+            "lib/a.py, lib/b.py",
+            "Scope: Write lib/a.py. Read-only anchor: lib/b.py.\n- ac-1: Write the first half.",
+            {"lib/a.py"},
+        ),
+        ("bin/orch, lib/b.py", "- ac-1: Update bin/orch.", {"bin/orch"}),
+        ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py using lib/b.py.sample for reference.", {"lib/a.py"}),
+        (
+            "lib/a.py, lib/b.py",
+            "Scope: Write lib/a.py. Read-only anchors: lib/c.py, lib/b.py.\n- ac-1: Write the first half.",
+            {"lib/a.py"},
+        ),
+        ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py using lib/b.py as a read-only anchor.", {"lib/a.py"}),
+        ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py, read from lib/c.py and lib/b.py.", {"lib/a.py"}),
+        ("docs/reference.md, lib/b.py", "- ac-1: Update docs/reference.md.", {"docs/reference.md"}),
+        ("lib/anchors.py, lib/b.py", "- ac-1: Rename lib/anchors.py.", {"lib/anchors.py"}),
+        (
+            "lib/a.py, lib/b.py",
+            "Scope: Write lib/a.py. The read-only anchor for this part is lib/b.py.\n- ac-1: Write the first half.",
+            {"lib/a.py"},
+        ),
+        (
+            "lib/a.py, lib/b.py",
+            "Scope: Write lib/a.py and the read-only anchor for this part is lib/b.py.\n- ac-1: Write the first half.",
+            {"lib/a.py"},
+        ),
+        ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py to support read-only queries.", {"lib/a.py"}),
+        ("lib/a.py, lib/b.py", "- ac-1: Add read-only queries to lib/a.py.", {"lib/a.py"}),
+        ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py from the read-only file lib/b.py.", {"lib/a.py"}),
+    ],
+    ids=[
+        "scope-anchor", "extensionless", "filename-prefix", "anchor-list", "trailing-anchor",
+        "read-from-list", "marker-word-in-path", "marker-word-in-filename", "anchor-is-path",
+        "write-then-anchor-is-path", "read-only-noun-after-write", "read-only-noun-before-write",
+        "read-only-file",
+    ],
+)
+def test_prose_write_set_is_exact_and_skips_read_only_anchors(
+    tmp_path: Path, parent_touches: str, first: str, expected_first: set[str]
+) -> None:
+    parent_body = (
+        f"Risk: low\nPlan first: yes\nDepends on: none\nTouches: {parent_touches}\n\n"
+        "## Acceptance criteria\n- Write the first half.\n- Write the second half.\n"
+    )
+    locks = _split_locks(tmp_path, parent_body, _two_part_plan(first, "- ac-1: `lib/b.py` writes the second half."))
+    assert locks == (expected_first, {"lib/b.py"})
+
+
+def test_inherited_goal_does_not_repeat_parent_gate_lines(tmp_path: Path) -> None:
+    parent_body = (
+        "Risk: low\nPlan first: yes\nDepends on: none\n\n"
+        "## Goal\nShip both halves.\n\nTouches: lib/a.py, lib/b.py\n\n"
+        "## Acceptance criteria\n- Write the first half.\n- Write the second half.\n\n"
+        "## Out of scope\n- Touches: lib/c.py\n- Anything else.\n"
+    )
+    plan = _two_part_plan(
+        "- ac-1: Write the first half.\nTouches: lib/a.py", "- ac-1: Write the second half.\nTouches: lib/b.py"
+    )
+    assert _split_locks(tmp_path, parent_body, plan) == ({"lib/a.py"}, {"lib/b.py"})
 
 
 PRIORITY_TIERS = ("priority:p0", "priority:p1", "priority:p2", "priority:p3")

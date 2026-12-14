@@ -372,6 +372,14 @@ class KnowledgeStore:
         """Read and resolve claims for an authorized project scope without acquiring a write lock."""
         resolved_project_id, _repo, _repo_key = _authorize_query(registry, query)
         sql, params = _build_read_query(resolved_project_id, query)
+        claims = self._read_claims(sql, params)
+        return resolve_claims(claims, registry=registry, query=query, now=now)
+
+    def all_claims(self) -> list[KnowledgeClaim]:
+        """Export every stored claim, in claim_id order, for rebuilding derived indexes."""
+        return self._read_claims(f"SELECT {_SELECT_CLAIM_COLUMNS} FROM knowledge_claims ORDER BY claim_id", ())
+
+    def _read_claims(self, sql: str, params: tuple[str, ...]) -> list[KnowledgeClaim]:
         conn = self._connect_readonly()
         if conn.in_transaction:
             raise KnowledgeStoreError("commit the open transaction before reading claims")
@@ -391,8 +399,7 @@ class KnowledgeStore:
                     conn.execute("ROLLBACK")
         finally:
             conn.close()
-        claims = [_row_to_claim(row) for row in rows]
-        return resolve_claims(claims, registry=registry, query=query, now=now)
+        return [_row_to_claim(row) for row in rows]
 
     def record(self, claim: KnowledgeClaim) -> bool:
         """Persist claim once; return False on duplicate observation, raise on conflicting claim_id."""
