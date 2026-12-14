@@ -38,12 +38,20 @@ MODES: Mapping[str, Constraints] = {
 
 _PREVIEW = re.compile(r'"\$preview"\s*:\s*\{\s*"width"\s*:\s*(\d+)\s*,\s*"height"\s*:\s*(\d+)')
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
 _PIN = re.compile(r"[0-9a-f]{4,40}")
 _SIGNED_KEYS = frozenset({
     "x-amz-signature", "x-amz-credential", "x-amz-security-token", "x-goog-signature",
     "x-goog-credential", "signature", "sig", "token", "access_token", "googleaccessid", "se", "sv",
 })
+# A link runs from its scheme, or from a scheme-relative `//`, to the next whitespace.
+_LINK = re.compile(r"(?:\b[A-Za-z][A-Za-z0-9+.-]*:|(?<![\w/.~-]))//\S+")
+# Any word carrying a signing parameter, so a link split by a space still loses its signature.
+_SIGNED_WORD = re.compile(
+    r"\S*[?&#;](?:%s)=\S*" % "|".join(re.escape(k) for k in sorted(_SIGNED_KEYS)), re.IGNORECASE
+)
+# A whole link ends at whitespace or the end, after any closing punctuation.
+_LINK_END = r"(?=[.,;:!?)\]}'\"]*(?:\s|$))"
+_LINK_START = r"(?<![^\s(\[{'\"<])"
 
 
 @dataclass(frozen=True)
@@ -107,7 +115,8 @@ def is_private_link(url: str, private: bool = False) -> bool:
     parts = urlsplit(url)
     if private or parts.username or parts.password:
         return True
-    return any(key.lower() in _SIGNED_KEYS for key, _ in parse_qsl(parts.query, keep_blank_values=True))
+    params = parse_qsl(parts.query, keep_blank_values=True) + parse_qsl(parts.fragment, keep_blank_values=True)
+    return any(key.lower() in _SIGNED_KEYS for key, _ in params)
 
 
 def blob_version(data: bytes) -> str:
@@ -130,11 +139,18 @@ def _asset_record(asset: Asset) -> dict:
     return {k: v for k, v in asdict(asset).items() if v is not None}
 
 
+def _scrub_text(text: str, withheld: frozenset[str], *, every_link: bool = False) -> str:
+    for link in sorted(withheld, key=len, reverse=True):
+        text = re.sub(_LINK_START + re.escape(link) + _LINK_END, "<private link>", text)
+    text = _LINK.sub(
+        lambda m: "<link>" if every_link else "<private link>" if is_private_link(m[0]) else m[0], text
+    )
+    return _SIGNED_WORD.sub("<private link>", text)
+
+
 def _scrub(value: object, withheld: frozenset[str]) -> object:
     if isinstance(value, str):
-        for link in withheld:
-            value = value.replace(link, "<private link>")
-        return _URL.sub(lambda m: "<private link>" if is_private_link(m[0]) else m[0], value)
+        return _scrub_text(value, withheld)
     if isinstance(value, Mapping):
         return {k: _scrub(v, withheld) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -143,8 +159,7 @@ def _scrub(value: object, withheld: frozenset[str]) -> object:
 
 
 def _is_link(value: str) -> bool:
-    parts = urlsplit(value)
-    return bool(parts.scheme and parts.netloc)
+    return bool(urlsplit(value).netloc)
 
 
 def _asset_specs(boards: list[Mapping]) -> list[Mapping]:
@@ -168,11 +183,13 @@ def _reference(spec: Mapping, root: Path) -> str | Path | None:
 
 def _withheld(specs: list[Mapping], root: Path) -> frozenset[str]:
     """Links flagged private anywhere in the manifest, or signed, are private everywhere."""
-    return frozenset(
+    found = {
         ref for spec in specs
         if isinstance(ref := _reference(spec, root), str)
         and is_private_link(ref, spec.get("private") is True)
-    )
+    }
+    found.update(str(spec["path"]) for spec in specs if spec.get("path") and is_private_link(str(spec["path"])))
+    return frozenset(found)
 
 
 def _pins_agree(ref: str | Path, pins: set[str]) -> bool:
@@ -206,7 +223,7 @@ class _Board:
         self.data: dict[str, bytes] = {}
 
     def gap(self, kind: GapKind, detail: str, *, state: str | None = None, role: str | None = None) -> None:
-        self.gaps.append(Gap(kind, self.name, state, role, _URL.sub("<link>", detail)))
+        self.gaps.append(Gap(kind, self.name, state, role, _scrub_text(detail, self.withheld, every_link=True)))
 
     def load_assets(self) -> None:
         approved_board = self.spec.get("approved") is True

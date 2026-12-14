@@ -348,3 +348,57 @@ def test_pin_too_short_to_name_one_blob_is_invalid():
 
     assert result.targets == ()
     assert [(g.kind, g.role) for g in result.gaps] == [("invalid", "still")]
+
+
+SCHEMELESS = SIGNED.removeprefix("https:")
+APOSTROPHE = SIGNED.replace("QaLanePhone", "Team'sPhone")
+SPACED = SIGNED.replace("QaLanePhone", "Team Phone")
+HOST_ONLY = SIGNED.removeprefix("https://")
+
+
+@pytest.mark.parametrize("link", [SIGNED, SCHEMELESS, APOSTROPHE, SPACED, HOST_ONLY])
+@pytest.mark.parametrize("where", ["still path", "sample field", "invariant", "board name"])
+def test_signed_link_is_never_persisted_however_it_is_spelled(link, where):
+    board = phone_board()
+    if where == "still path":
+        board["assets"]["still"] = {"path": link}
+    elif where == "sample field":
+        board["states"][0]["sample_fields"] = ["ticket", link]
+    elif where == "invariant":
+        board["states"][0]["invariants"] = [f"see {link} for the layout"]
+    else:
+        board["board"] = link
+
+    persisted = json.dumps(resolve({"boards": [board]}, ROOT).record())
+
+    assert "abc123" not in persisted and "X-Amz-Signature" not in persisted
+
+
+@pytest.mark.parametrize("link", [SIGNED, SCHEMELESS, APOSTROPHE, HOST_ONLY])
+def test_signed_still_path_is_a_private_link_gap(link):
+    board = phone_board()
+    board["assets"]["still"] = {"path": link}
+
+    result = resolve({"boards": [board]}, ROOT)
+
+    assert result.targets == ()
+    assert [(g.kind, g.role) for g in result.gaps] == [("private-link", "still")]
+
+
+@pytest.mark.parametrize("private_first", [True, False])
+def test_private_link_never_corrupts_a_longer_approved_link(private_first):
+    flagged = phone_board(board="A")
+    flagged["assets"]["canvas"] = {"url": "https://example.org/board/12", "private": True, "required": False}
+    plain = phone_board(board="B")
+    plain["assets"]["canvas"] = {"url": "https://example.org/board/123", "required": False}
+    plain["states"][0]["sample_fields"] = ["https://example.org/board/123", "https://example.org/board/12."]
+    boards = [flagged, plain] if private_first else [plain, flagged]
+
+    result = resolve({"boards": boards}, ROOT)
+    record = result.record()
+
+    assert {(g.board, g.kind, g.role) for g in result.gaps} == {("A", "private-link", "canvas")}
+    canvases = [a["url"] for t in record["targets"] for a in t["assets"] if a["role"] == "canvas"]
+    assert canvases == ["https://example.org/board/123"] * 3
+    fields = [t["sample_fields"] for t in record["targets"] if t["board"] == "B" and t["state"] == "lane-error"]
+    assert fields == [["https://example.org/board/123", "<private link>."]]
