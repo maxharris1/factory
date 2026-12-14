@@ -106,8 +106,6 @@ class TableStat:
 
 
 def snapshot(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> None:
-    """Save the database as this claim's baseline, inside the lane root so a
-    later process holding the same claim can restore it."""
     with open_readonly(handle, env=env) as src:
         baseline, _ = _baseline(handle)
         dst = sqlite3.connect(baseline.as_uri() + "?mode=rwc", uri=True)
@@ -143,8 +141,8 @@ def rows(
     limit: int = ROWS_CAP,
     env: Mapping[str, str] | None = None,
 ) -> list[dict[str, object]]:
-    """Up to `limit` rows of `table`, filtered by column equality. Every
-    identifier must name an existing table or column; values are bound."""
+    """Rows of `table` filtered by column equality; an identifier that names
+    no existing table or column is refused."""
     where = where or {}
     with open_readonly(handle, env=env) as conn:
         if table not in _tables(conn):
@@ -164,8 +162,7 @@ def rows(
 
 
 def aggregate(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> dict[str, TableStat]:
-    """Each table's row count and a digest of its sorted rows, so an UPDATE
-    that keeps the count still shows as a change."""
+    """The digest makes an UPDATE that keeps the row count show as a change."""
     stats = {}
     with open_readonly(handle, env=env) as conn:
         for table in _tables(conn):
@@ -213,8 +210,7 @@ def write_evidence(
     *,
     env: Mapping[str, str] | None = None,
 ) -> None:
-    """Store `record` only if it holds nothing beyond the approved counts, so
-    no row value, digest or path can reach evidence."""
+    """Refuses any record beyond the approved counts."""
     env = os.environ if env is None else env
     _verify(handle, env)
     _check_evidence(handle, record)
@@ -244,8 +240,8 @@ def _count(stat: TableStat | None) -> int | None:
 
 
 def _baseline(handle: LaneHandle) -> tuple[Path, bool]:
-    """The claim's baseline file, keyed on the claim so a re-claim of the root
-    cannot restore another claim's snapshot."""
+    """Keyed on the claim, so a re-claim of the root cannot restore another
+    claim's snapshot."""
     marker = _marker(handle.lane, handle.run_id, _db_parts(handle.root, handle.db))
     key = hashlib.sha256(json.dumps(marker, sort_keys=True).encode()).hexdigest()[:16]
     name = f".fixture-baseline-{key}.db"
