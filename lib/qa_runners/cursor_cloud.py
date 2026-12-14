@@ -244,6 +244,34 @@ def _redact(text: str, secret: str) -> str:
     return cleaned
 
 
+def _redact_value(value: object, secret: str) -> object:
+    if isinstance(value, str):
+        return _redact(value, secret)
+    if isinstance(value, list):
+        return [_redact_value(item, secret) for item in value]
+    if isinstance(value, dict):
+        return {_redact(key, secret): _redact_value(item, secret) for key, item in value.items()}
+    return value
+
+
+def _redact_line(line: str, secret: str) -> str:
+    body = line.rstrip("\r\n")
+    stripped = body.strip()
+    if stripped.startswith(OBSERVATION_PREFIX):
+        try:
+            record = json.loads(stripped.removeprefix(OBSERVATION_PREFIX))
+        except (ValueError, RecursionError):
+            pass
+        else:
+            redacted = json.dumps(_redact_value(record, secret), separators=(",", ":"))
+            return f"{OBSERVATION_PREFIX} {redacted}{line[len(body):]}"
+    return _redact(line, secret)
+
+
+def _redact_message(text: str, secret: str) -> str:
+    return "".join(_redact_line(line, secret) for line in text.splitlines(keepends=True))
+
+
 def _activity_entries(reply: dict[str, object], secret: str) -> list[ActivityEntry]:
     messages = reply.get("messages")
     if not isinstance(messages, list):
@@ -262,7 +290,7 @@ def _activity_entries(reply: dict[str, object], secret: str) -> list[ActivityEnt
             and message_type in _MESSAGE_KINDS
             and isinstance(text, str)
         ):
-            entries.append(ActivityEntry(entry_id, _MESSAGE_KINDS[message_type], _redact(text, secret)))
+            entries.append(ActivityEntry(entry_id, _MESSAGE_KINDS[message_type], _redact_message(text, secret)))
     return entries
 
 

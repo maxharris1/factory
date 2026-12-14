@@ -192,3 +192,31 @@ def test_observation_lines_ignore_chatter_keep_malformed_and_cap() -> None:
     assert cursor_cloud.cursor_observation_lines([_assistant("no observations")]) == b""
     with pytest.raises(ValueError):
         cursor_cloud.cursor_observation_lines(entries, max_lines=0)
+
+
+FAILED_BROWSER = (
+    'qa-observation: {"kind":"probe","capability":"browser diagnostics","ok":false,'
+    '"detail":"browser unavailable: sent Bearer sk-planted-9 and test-cursor-key, missing basic dependencies"}'
+)
+
+
+@pytest.mark.parametrize("keep_success", [True, False], ids=["after-success", "failure-only"])
+def test_failed_probe_survives_transport_redaction(tmp_path: Path, keep_success: bool) -> None:
+    qa = _qa()
+    job = cursor_cloud.cursor_probe_job(qa, LANE, RUN_ID, browser=True)
+    messages = json.loads(RECORDING.read_text())
+    if not keep_success:
+        messages = [m for m in messages if '"browser diagnostics"' not in m["text"]]
+    messages[-1]["text"] = messages[-1]["text"].replace("All probes ran.", FAILED_BROWSER)
+    with CursorApiFake(expected_key=KEY) as fake:
+        entries = _run(fake, tmp_path, job, messages)
+    obs = read_observations(job, cursor_cloud.cursor_observation_lines(entries), qa, browser=True)
+
+    assert obs.diagnostics == ()
+    assert obs.complete is True
+    browser = {cap.name: cap for cap in obs.capabilities}[caps.BROWSER]
+    assert browser.status == caps.UNAVAILABLE
+    assert browser.detail.startswith("browser unavailable: sent <redacted> and <redacted>, missing ")
+    for raw in ("sk-planted-9", KEY, "basic dependencies"):
+        assert raw not in browser.detail
+        assert all(raw not in entry.text for entry in entries)
