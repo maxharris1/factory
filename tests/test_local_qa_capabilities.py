@@ -76,23 +76,63 @@ def _head_sha() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
 
 
+def _collect_failure_output(proc: subprocess.Popen[str], deadline: float) -> tuple[int | None, str]:
+    chunks: list[bytes] = []
+    if proc.stderr is not None:
+        fd = proc.stderr.fileno()
+        drained_after_deadline = 0
+        while True:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([fd], [], [], min(remaining, 0.05))
+            if ready:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if remaining <= 0.0:
+                    drained_after_deadline += len(chunk)
+                    if drained_after_deadline >= 65536:
+                        break
+                continue
+            if proc.poll() is not None or remaining <= 0.0:
+                break
+    if proc.poll() is None:
+        remaining = max(0.0, deadline - time.monotonic())
+        if remaining > 0.0:
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                pass
+    return proc.poll(), b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def _wait_ready(proc: subprocess.Popen[str], timeout: float = 15.0) -> str:
     assert proc.stdout is not None
     deadline = time.monotonic() + timeout
+    stdout_fd = proc.stdout.fileno()
+    buf = b""
     while time.monotonic() < deadline:
         remaining = max(0.0, deadline - time.monotonic())
-        ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 0.25))
+        ready, _, _ = select.select([stdout_fd], [], [], min(remaining, 0.25))
         if not ready:
             if proc.poll() is not None:
                 break
             continue
-        line = proc.stdout.readline()
-        if not line:
+        chunk = os.read(stdout_fd, 4096)
+        if not chunk:
             break
+        buf += chunk
+        while b"\n" in buf:
+            raw_line, buf = buf.split(b"\n", 1)
+            line = raw_line.decode("utf-8", errors="replace")
+            if line.startswith("ready: "):
+                return line.removeprefix("ready: ").strip()
+    if buf:
+        line = buf.decode("utf-8", errors="replace")
         if line.startswith("ready: "):
             return line.removeprefix("ready: ").strip()
-    stderr = proc.stderr.read() if proc.stderr is not None and proc.poll() is not None else ""
-    raise RuntimeError(f"parity app never became ready (exit={proc.poll()}): {stderr}")
+    exit_code, stderr = _collect_failure_output(proc, deadline)
+    raise RuntimeError(f"parity app never became ready (exit={exit_code}): {stderr}")
 
 
 def _close_pipes(proc: subprocess.Popen[str]) -> None:
@@ -746,6 +786,91 @@ def test_a_failed_fixture_boot_releases_its_port_process_and_root(tmp_path: Path
         os.kill(info["pid"], 0)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", info["port"]))
+
+
+def test_failed_fixture_boot_collects_stderr_when_stdout_closes_before_exit(tmp_path: Path) -> None:
+    eof_before_exit = tmp_path / "eof_before_exit.py"
+    eof_before_exit.write_text(
+        "\n".join(
+            [
+                "import os, sys, time",
+                "sys.stderr.write('boot crashed\\n')",
+                "sys.stderr.flush()",
+                "os.close(1)",
+                "time.sleep(0.15)",
+                "sys.exit(3)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"exit=3.*boot crashed"):
+        with _boot_lane(tmp_path, lane_no=1, run_id="run-eof-before-exit", app_script=eof_before_exit):
+            pass
+    assert not (tmp_path / "lane-run-eof-before-exit-1").exists()
+
+    late_stderr = tmp_path / "late_stderr.py"
+    late_stderr.write_text(
+        "\n".join(
+            [
+                "import os, sys, time",
+                "os.close(1)",
+                "time.sleep(0.1)",
+                "sys.stderr.write('late boot error\\n')",
+                "sys.stderr.flush()",
+                "sys.exit(4)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"exit=4.*late boot error"):
+        with _boot_lane(tmp_path, lane_no=2, run_id="run-late-stderr", app_script=late_stderr):
+            pass
+    assert not (tmp_path / "lane-run-late-stderr-2").exists()
+
+    stall_info_path = tmp_path / "eof-stall-info.json"
+    eof_then_stall = tmp_path / "eof_then_stall.py"
+    eof_then_stall.write_text(
+        "\n".join(
+            [
+                "import json, os, socket, sys, time",
+                "sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+                "sock.bind(('127.0.0.1', 0))",
+                "sock.listen(1)",
+                "port = sock.getsockname()[1]",
+                f"info = {str(stall_info_path)!r}",
+                "tmp = info + '.tmp'",
+                "with open(tmp, 'w', encoding='utf-8') as fh:",
+                "    json.dump({'pid': os.getpid(), 'port': port}, fh)",
+                "os.replace(tmp, info)",
+                "sys.stderr.write('stalled after eof\\n')",
+                "sys.stderr.flush()",
+                "os.close(1)",
+                "time.sleep(60)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match=r"exit=None.*stalled after eof"):
+        with _boot_lane(
+            tmp_path,
+            lane_no=3,
+            run_id="run-eof-stall",
+            app_script=eof_then_stall,
+            ready_timeout=1.5,
+        ):
+            pass
+    assert time.monotonic() - started < 10.0
+    assert not (tmp_path / "lane-run-eof-stall-3").exists()
+    assert stall_info_path.is_file()
+    stall_info = json.loads(stall_info_path.read_text(encoding="utf-8"))
+    with pytest.raises(ProcessLookupError):
+        os.kill(stall_info["pid"], 0)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", stall_info["port"]))
 
 
 def test_a_failed_runner_boot_leaves_no_partial_cache_or_lane_and_the_owner_env_untouched(tmp_path: Path) -> None:
