@@ -2,13 +2,19 @@ import ast
 import importlib
 import pkgutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 import lib.dispatch
 import lib.dispatcher
 from lib.dispatcher import Dispatcher
-from lib.dispatch.types import RetryableStateError
-from tests.test_plan_size import SPLIT_BODY, FlakyCreates, SplitFlow, estimated
+from lib.dispatch.types import RetryableStateError, TrackedTicket
+from lib.evidence.criteria import numbered
+from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
+from tests.test_approver_credential import MAX
+from tests.test_plan_size import SPLIT_BODY, FlakyCreates, SplitFlow, estimated, size_wakes
 from tests.test_wait import _exec_calls
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -291,3 +297,757 @@ def test_an_auto_split_close_that_landed_before_a_timeout_finishes_the_split_nex
     assert flow.transitions("abandoned") == [("plan-check", "plan-auto-split")]
     assert flow.actions.creates == 2
     assert len(flow.links()) == 1
+
+
+QA_BASE = "a" * 40
+REPLAY_JOURNEY = "dashboard-session-drawer"
+REPLAY_TEXT = "In the sign-in lane, click `replay` on lane 1: the page shows a frame image and a scrubber."
+
+
+class QaSplitFlow(SplitFlow):
+    def __init__(self, tmp_path: Path, qa_plan: QaPlan, *, features: str) -> None:
+        self.qa_plan = qa_plan
+        self.parent_body = (
+            f"Risk: high\nPlan first: yes\nDepends on: none\nFeatures: {features}\n\n"
+            "## Acceptance criteria\n- Placeholder.\n"
+        )
+        super().__init__(tmp_path)
+
+    def snapshot(self) -> TrackedTicket:
+        ticket = super().snapshot()
+        assert ticket.brief_comment is not None
+        qa_block = "\n".join(self.qa_plan.render())
+        brief_comment = replace(ticket.brief_comment, body=f"{ticket.brief_comment.body}\n\n{qa_block}\n")
+        return replace(ticket, brief_comment=brief_comment, issue_body=self.parent_body)
+
+
+def _qa_plan(journeys: tuple[Journey, ...], checks: tuple[QaCheck, ...]) -> QaPlan:
+    return QaPlan("verify-app", QA_BASE, journeys, checks)
+
+
+def test_qa_unowned_split_repeating_check_without_tag_files_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan_obj = _qa_plan(
+        (Journey(REPLAY_JOURNEY),),
+        (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features=REPLAY_JOURNEY)
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### Replay lane\n- ac-1: {REPLAY_TEXT}\n\nEstimate: 150\n\n"
+        "### Header\n- ac-2: The header shows a bar with one segment per scenario.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert f"qa-unowned: ac-1 [{REPLAY_JOURNEY}]: {REPLAY_TEXT}" in capsys.readouterr().err
+
+
+def test_qa_unowned_split_dropping_one_journey_names_that_journey(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_text = "Save updates both views."
+    plan_obj = _qa_plan(
+        (Journey("alpha"), Journey("beta")),
+        (QaCheck("ac-1", ("alpha", "beta"), check_text),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="alpha, beta")
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### Alpha view\n- ac-1: qa(alpha): {check_text}\n\nEstimate: 150\n\n"
+        "### Cleanup\n- ac-2: Backend persists the state.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert f"qa-unowned: ac-1 [beta]: {check_text}" in capsys.readouterr().err
+
+
+def test_qa_unowned_finish_auto_split_files_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan_obj = _qa_plan(
+        (Journey(REPLAY_JOURNEY),),
+        (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features=REPLAY_JOURNEY)
+    bad_plan = estimated(
+        300,
+        "## Proposed split\n\n"
+        f"### Replay lane\n- ac-1: {REPLAY_TEXT}\n\nEstimate: 150\n\n"
+        "### Header\n- ac-2: The header shows a bar.\n\nEstimate: 150\n",
+    )
+    with flow.queue.connect() as connection:
+        connection.execute(
+            """
+            UPDATE ticket_state
+            SET workflow_state = 'plan-check', plan_check_comment_id = '500', paused_plan_text = ?
+            WHERE repo = 'owner/repo' AND ticket_id = '42'
+            """,
+            (bad_plan,),
+        )
+        connection.execute(
+            "INSERT INTO plan_events (repo, ticket_id, comment_id, outcome) VALUES ('owner/repo', '42', '500', 'auto-split')"
+        )
+        connection.commit()
+
+    flow.poll()
+
+    assert flow.actions.issues == {}
+    assert flow.links() == []
+    assert flow.actions.pulls_closed == []
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert len(size_wakes(flow)) == 1
+    assert f"qa-unowned: ac-1 [{REPLAY_JOURNEY}]: {REPLAY_TEXT}" in capsys.readouterr().err
+
+    flow.poll()
+    assert capsys.readouterr().err == ""
+    assert flow.actions.issues == {}
+    assert len(size_wakes(flow)) == 1
+    assert flow.say("501", "/go\nBuild it.", MAX) == "resumed-build"
+    assert flow.state()["workflow_state"] == "building"
+
+
+def test_qa_reordered_split_with_renumbered_ac_ids_files_its_parts(tmp_path: Path) -> None:
+    plan_obj = _qa_plan(
+        (Journey("alpha"), Journey("beta")),
+        (
+            QaCheck("ac-1", ("alpha",), "Export writes a zip."),
+            QaCheck("ac-2", ("beta",), "Export lists the notes."),
+        ),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="alpha, beta")
+    split_plan = (
+        "## Proposed split\n\n"
+        "### List first\n- ac-1: qa(beta): Export lists the notes.\n\nEstimate: 150\n\n"
+        "### Zip second\n- ac-2: qa(alpha): Export writes a zip.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+    assert flow.state()["workflow_state"] == "abandoned"
+
+
+def test_qa_new_journey_from_dependency_still_owns_its_check(tmp_path: Path) -> None:
+    plan_obj = _qa_plan(
+        (Journey("bulk-export", new=True),),
+        (
+            QaCheck("ac-1", ("bulk-export",), "Export writes a zip."),
+            QaCheck("ac-2", ("bulk-export",), "Export lists the notes."),
+        ),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="new:bulk-export")
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Export zip\n- ac-1: qa(bulk-export): Export writes a zip.\nDepends on: none\n\nEstimate: 140\n\n"
+        "### Export list\n- ac-2: qa(bulk-export): Export lists the notes.\nDepends on: part 1\n\nEstimate: 160\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+    (_, first, _), (_, second, _) = flow.actions.issues.values()
+    assert "Features: new:bulk-export\n" in first
+    assert "Depends on: #300" in second
+    assert "Features: bulk-export\n" in second
+    assert "Features: new:bulk-export\n" not in second
+
+
+def test_qa_unowned_duplicating_unrelated_check_does_not_cover_dropped_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan_obj = _qa_plan(
+        (Journey("bulk-export"),),
+        (
+            QaCheck("ac-1", ("bulk-export",), "Export writes a zip."),
+            QaCheck("ac-2", ("bulk-export",), "Export lists the notes."),
+        ),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="bulk-export")
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Export zip\n- ac-1: Export writes a zip.\n"
+        "- ac-2: qa(bulk-export): Export lists the notes.\n\nEstimate: 150\n\n"
+        "### Export list\n- ac-1: qa(bulk-export): Export lists the notes.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert "qa-unowned: ac-1 [bulk-export]: Export writes a zip." in capsys.readouterr().err
+
+
+def test_qa_bare_tag_on_child_covers_all_parent_journeys(tmp_path: Path) -> None:
+    plan_obj = _qa_plan(
+        (Journey("alpha"), Journey("beta")),
+        (QaCheck("ac-1", ("alpha", "beta"), "Save updates both views."),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="alpha, beta")
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Save views\n- ac-1: qa: Save updates both views.\n\nEstimate: 150\n\n"
+        "### Cleanup\n- ac-2: Backend persists the state.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+
+
+@pytest.mark.parametrize(
+    ("journey", "unowned", "tagged"),
+    [
+        ("notes", "Pin a note.", "Unpin a note."),
+        ("export", "Export succeeds.", "Cancel export succeeds."),
+        ("export", "Export succeeds", "Export succeeds when offline"),
+        ("notes", "Pin a note.", 'Check the onboarding tip reads "Create a note. Pin a note. Share a note."'),
+        ("notes", "Pin a note.", "Check the onboarding tip reads `Create a note. Pin a note. Share a note.`"),
+        ("notes", "Pin a note.", "Check the onboarding tip reads ``Press `p`. Pin a note. Share a note.``"),
+        ("notes", "Pin a note.", "Check the onboarding tip reads 'Don't skip. Pin a note. Share a note.'"),
+        ("notes", "Pin a note.", "Check the onboarding tip reads \u201cCreate a note. Pin a note. Share a note.\u201d"),
+        ("notes", "Pin a note.", "Check the onboarding tip (Create a note. Pin a note. Share a note.) renders."),
+        ("notes", "Pin a note.", "Check [Create a note. Pin a note. Share a note.](https://example.com) renders."),
+        ("notes", "Pin a note.", "Check the onboarding tip reads *Create a note. Pin a note. Share a note.*"),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads <code>Create a note. Pin a note. Share a note.</code>",
+        ),
+        ("editor", "In the editor, press `p` in normal mode.", "In the editor, press `P` in normal mode."),
+        ("editor", "In the editor, press ``p`` in normal mode.", "In the editor, press ``P`` in normal mode."),
+        ("editor", 'In the editor, press "p" in normal mode.', 'In the editor, press "P" in normal mode.'),
+        (
+            "editor",
+            "In the editor, press <kbd>p</kbd> in normal mode.",
+            "In the editor, press <kbd>P</kbd> in normal mode.",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Open the editors\u2019 board. Pin a note. Share a note.\u2019",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads 'Open the editors' board. Pin a note. Share a note.'",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Open the editors\u2019 and reviewers\u2019 board. Pin a note. Share a note.\u2019",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Back in the \u201990s. Pin a note. Share a note.\u2019",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads 'Back in the '90s. Pin a note. Share a note.'",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Type `"` to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Type ``"`` to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Type `\u2019` to search. Pin a note. Share a note.\u2019",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Type <kbd>"</kbd> to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u201cSay \u201chi\u201d. Pin a note. Share a note.\u201d",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Say "hi". Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Type \'"\' to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Use a 12" screen. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads <em>Create a note. Pin a note. Share a note.</em>",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads ~~Create a note. Pin a note. Share a note.~~",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Create a note. Pin a note. Share a note.',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Create a note. Pin a note. Share a note.",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads `Create a note. Pin a note. Share a note.",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip (Create a note. Pin a note. Share a note.",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads <code>Create a note. Pin a note. Share a note.",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Type `" to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Open the editors\u2019 board. Pin a note. Click \u2018OK\u2019.\u2019",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Open the editors\u2019 board. Pin a note. Click \u2018Notes\u2019.\u2019",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads 'Open the editors' board. Pin a note. Back in the '90s'",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check ('Open the editors' board. Pin a note.') today.",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads 'Press '9' to save. Pin a note. Share a note.'",
+        ),
+    ],
+    ids=[
+        "pin-unpin",
+        "export-cancel-export",
+        "trailing-clause",
+        "double-quoted-copy",
+        "backtick-copy",
+        "multi-backtick-copy",
+        "single-quoted-copy",
+        "curly-quoted-copy",
+        "parenthetical-copy",
+        "markdown-link-copy",
+        "emphasis-copy",
+        "inline-html-copy",
+        "code-span-case",
+        "multi-backtick-case",
+        "quoted-case",
+        "kbd-html-case",
+        "curly-single-possessive-copy",
+        "straight-single-possessive-copy",
+        "multiple-possessives-copy",
+        "curly-leading-apostrophe-copy",
+        "straight-leading-apostrophe-copy",
+        "quote-in-code-inside-quote",
+        "quote-in-multi-backtick-inside-quote",
+        "curly-quote-in-code-inside-quote",
+        "quote-in-html-inside-quote",
+        "nested-curly-double-quotes",
+        "nested-straight-double-quotes",
+        "nested-single-in-double-quote",
+        "inch-mark-inside-quote",
+        "em-html-copy",
+        "strikethrough-copy",
+        "unclosed-double-quote",
+        "unclosed-curly-single-quote",
+        "unclosed-code-span",
+        "unclosed-parenthesis",
+        "unclosed-html-code",
+        "unclosed-code-before-quote",
+        "possessive-with-nested-curly-quote",
+        "possessive-with-nested-s-ending-curly-quote",
+        "possessive-with-trailing-decade-quote",
+        "possessive-inside-parenthesized-quote",
+        "nested-digit-quote-inside-single-quote",
+    ],
+)
+def test_qa_unowned_substring_action_does_not_cover_dropped_check(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    journey: str,
+    unowned: str,
+    tagged: str,
+) -> None:
+    plan_obj = _qa_plan(
+        (Journey(journey),),
+        (
+            QaCheck("ac-1", (journey,), unowned),
+            QaCheck("ac-2", (journey,), tagged),
+        ),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features=journey)
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### First\n- ac-1: {unowned}\n"
+        f"- ac-2: qa({journey}): {tagged}\n\nEstimate: 150\n\n"
+        f"### Second\n- ac-1: qa({journey}): {tagged}\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert f"qa-unowned: ac-1 [{journey}]: {unowned}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("journey", "checks", "merged"),
+    [
+        (
+            "notes",
+            (
+                QaCheck("ac-1", ("notes",), "Pin a note."),
+                QaCheck("ac-2", ("notes",), "Unpin a note."),
+            ),
+            "qa(notes): Pin a note. Unpin a note.",
+        ),
+        (
+            "export",
+            (QaCheck("ac-1", ("export",), "Export succeeds."),),
+            "qa(export): The stage matches board `foo.html`. Export succeeds.",
+        ),
+        (
+            "notes",
+            (QaCheck("ac-1", ("notes",), "Pin a note."),),
+            "qa(notes): User's note doesn't disappear. Pin a note.",
+        ),
+        (
+            "notes",
+            (QaCheck("ac-1", ("notes",), "Pin a note."),),
+            'qa(notes): Match `"` in the parser. Pin a note.',
+        ),
+        (
+            "notes",
+            (QaCheck("ac-1", ("notes",), "Pin a note."),),
+            "qa(notes): Open the board (after login). Pin a note.",
+        ),
+        (
+            "notes",
+            (
+                QaCheck("ac-1", ("notes",), 'Check the tip reads "Done."'),
+                QaCheck("ac-2", ("notes",), "Pin a note."),
+            ),
+            'qa(notes): Check the tip reads "Done." Pin a note.',
+        ),
+        (
+            "editor",
+            (QaCheck("ac-1", ("editor",), "In the editor, press `p` in normal mode."),),
+            "qa(editor): Open a file. In the editor, press `p` in normal mode.",
+        ),
+        (
+            "notes",
+            (
+                QaCheck("ac-1", ("notes",), "Check the tip reads \u2018Open the editors\u2019 board.\u2019"),
+                QaCheck("ac-2", ("notes",), "Pin a note."),
+            ),
+            "qa(notes): Check the tip reads \u2018Open the editors\u2019 board.\u2019 Pin a note.",
+        ),
+        (
+            "notes",
+            (
+                QaCheck("ac-1", ("notes",), "Check the tip reads 'Open the editors' board.'"),
+                QaCheck("ac-2", ("notes",), "Pin a note."),
+            ),
+            "qa(notes): Check the tip reads 'Open the editors' board.' Pin a note.",
+        ),
+        (
+            "notes",
+            (
+                QaCheck("ac-1", ("notes",), 'Check the tip reads "Type `"` to search."'),
+                QaCheck("ac-2", ("notes",), "Pin a note."),
+            ),
+            'qa(notes): Check the tip reads "Type `"` to search." Pin a note.',
+        ),
+        (
+            "notes",
+            (QaCheck("ac-1", ("notes",), "Pin a note."),),
+            "qa(notes): Open the editors' board. Pin a note.",
+        ),
+        (
+            "notes",
+            (QaCheck("ac-1", ("notes",), "Pin a note."),),
+            "qa(notes): Open the editors\u2019 board. Pin a note.",
+        ),
+        (
+            "notes",
+            (QaCheck("ac-1", ("notes",), "Pin a note."),),
+            "qa(notes): Click \u2018editors\u2019 to open. Pin a note. Click \u2018reviewers\u2019 to close.",
+        ),
+        (
+            "notes",
+            (QaCheck("ac-1", ("notes",), "Pin a note."),),
+            "qa(notes): Click 'editors' to open. Pin a note. Click 'reviewers' to close.",
+        ),
+        (
+            "notes",
+            (
+                QaCheck(
+                    "ac-1",
+                    ("notes",),
+                    "Check the onboarding tip reads \u2018Open the editors\u2019 board. Pin a note. Share a note.\u2019",
+                ),
+            ),
+            "qa(notes): Check the onboarding tip reads \u2018Open the editors\u2019 board. Pin a note. Share a note.\u2019",
+        ),
+        (
+            "notes",
+            (
+                QaCheck(
+                    "ac-1",
+                    ("notes",),
+                    'Check the onboarding tip reads "Type `"` to search. Pin a note. Share a note."',
+                ),
+            ),
+            'qa(notes): Check the onboarding tip reads "Type `"` to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            (
+                QaCheck(
+                    "ac-1",
+                    ("notes",),
+                    'Check the onboarding tip reads "Create a note. Pin a note.',
+                ),
+            ),
+            'qa(notes): Check the onboarding tip reads "Create a note. Pin a note.',
+        ),
+    ],
+    ids=[
+        "two-checks-merged",
+        "prefix-sentence-merged",
+        "apostrophes-before-merged",
+        "quote-in-code-before-merged",
+        "parenthetical-before-merged",
+        "quoted-sentence-before-merged",
+        "same-case-code-span-merged",
+        "curly-possessive-quote-before-merged",
+        "straight-possessive-quote-before-merged",
+        "quote-in-code-quote-before-merged",
+        "top-level-straight-possessive-merged",
+        "top-level-curly-possessive-merged",
+        "two-curly-single-quotes-merged",
+        "two-straight-single-quotes-merged",
+        "self-owns-curly-possessive-tip",
+        "self-owns-quote-in-code-tip",
+        "self-owns-unclosed-quote-tip",
+    ],
+)
+def test_qa_merged_criterion_with_distinct_sentences_owns_each_check(
+    tmp_path: Path,
+    journey: str,
+    checks: tuple[QaCheck, ...],
+    merged: str,
+) -> None:
+    plan_obj = _qa_plan((Journey(journey),), checks)
+    flow = QaSplitFlow(tmp_path, plan_obj, features=journey)
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### Merged\n- ac-1: {merged}\n\nEstimate: 150\n\n"
+        "### Backend\n- ac-2: Backend persists the state.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("Open the editors\u2019 board.", "Click \u2018Notes\u2019."),
+        ("Open the editors' board.", "Click 'Notes'."),
+        ("Open the editors\u2019 board.", "Click \u2018Notes\u2019 to open."),
+        ("Open the editors' board.", "Click 'Notes' to open."),
+        ('Use a 12" screen.', 'Set width to "10".'),
+        ('Use a 12" screen.', 'Set width to "10" now.'),
+        ("Open the editors\u2019 board.", "Click (\u2018Notes\u2019)."),
+        ('Type "\'".', "Click 'Notes'."),
+        ("Type '\"'.", 'Set width to "10" now.'),
+        ("Click '+'.", "Click 'Notes' to open."),
+        ('Click ".".', 'Set width to "10" now.'),
+        ("Check the tip reads \u2018Open the editors\u2019 board.\u2019", "Click \u2018Notes\u2019."),
+        ("Check the tip reads 'Open the editors' board.'", "Click 'Notes'."),
+        ('Check the tip reads "Use a 12" screen."', 'Set width to "10".'),
+        ("Open the editors' board.", "Check the tip reads \"Use '90s.\""),
+        ("Open the editors' board.", "Open the '90s archive."),
+        ("Click '+'.", "Open the '90s archive."),
+        ("Click '.'.", "Open the '90s archive."),
+        ("Press '9' to save.", "Click 'Notes' to open."),
+        ("\u2018Notes\u2019 opens.", 'Check the tip reads "Done."'),
+    ],
+    ids=[
+        "curly-possessive-and-curly-quote",
+        "straight-possessive-and-straight-quote",
+        "curly-possessive-and-mid-sentence-curly-quote",
+        "straight-possessive-and-mid-sentence-straight-quote",
+        "inch-mark-and-digit-double-quote",
+        "inch-mark-and-mid-sentence-digit-double-quote",
+        "curly-possessive-and-bracketed-curly-quote",
+        "single-quote-in-double-and-single-quote",
+        "double-quote-in-single-and-mid-sentence-double-quote",
+        "punct-single-quote-and-mid-sentence-single-quote",
+        "punct-double-quote-and-mid-sentence-double-quote",
+        "nested-curly-possessive-and-curly-quote",
+        "nested-straight-possessive-and-straight-quote",
+        "nested-inch-mark-and-digit-double-quote",
+        "possessive-and-decade-inside-double-quote",
+        "possessive-and-top-level-decade",
+        "punct-single-quote-and-top-level-decade",
+        "period-single-quote-and-top-level-decade",
+        "digit-single-quote-and-mid-sentence-single-quote",
+        "quote-started-sentence-and-quoted-sentence",
+    ],
+)
+def test_qa_reordering_owned_checks_preserves_valid_split(
+    tmp_path: Path,
+    first: str,
+    second: str,
+) -> None:
+    checks = (
+        QaCheck("ac-1", ("notes",), first),
+        QaCheck("ac-2", ("notes",), second),
+    )
+    for label, merged in (("forward", f"{first} {second}"), ("reversed", f"{second} {first}")):
+        plan_obj = _qa_plan((Journey("notes"),), checks)
+        flow = QaSplitFlow(tmp_path / label, plan_obj, features="notes")
+        split_plan = (
+            "## Proposed split\n\n"
+            f"### Merged\n- ac-1: qa(notes): {merged}\n\nEstimate: 150\n\n"
+            "### Backend\n- ac-2: Backend persists the state.\n\nEstimate: 150\n"
+        )
+
+        assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split", label
+        assert list(flow.actions.issues) == [300, 301], label
+
+
+def test_qa_unowned_child_truncated_past_live_qa_cutoff_files_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan_obj = _qa_plan(
+        (Journey("export"),),
+        (QaCheck("ac-1", ("export",), "Export succeeds."),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="export")
+    long_criterion = "System captures the operation. " * 700
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### Export\n- ac-1: {long_criterion}\n"
+        "- ac-2: qa(export): Export succeeds.\n\nEstimate: 150\n\n"
+        "### Backend\n- ac-3: Backend persists the state.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert "qa-unowned: ac-1 [export]: Export succeeds." in capsys.readouterr().err
+
+
+def test_qa_child_within_live_qa_cutoff_emits_live_check_and_files(tmp_path: Path) -> None:
+    plan_obj = _qa_plan(
+        (Journey("export"),),
+        (QaCheck("ac-1", ("export",), "Export succeeds."),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="export")
+    short_criterion = "System captures the operation. " * 100
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### Export\n- ac-1: {short_criterion}\n"
+        "- ac-2: qa(export): Export succeeds.\n\nEstimate: 150\n\n"
+        "### Backend\n- ac-3: Backend persists the state.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+    _, first_body, _ = flow.actions.issues[300]
+    emitted = qa_plan(
+        "verify-app",
+        QA_BASE,
+        (Journey("export"),),
+        ((c.id, c.text) for c in numbered(first_body)),
+    )
+    assert emitted.checks == (QaCheck("ac-2", ("export",), "Export succeeds."),)
+
+
+@pytest.mark.parametrize("fail_at", [1, 2], ids=["none-filed", "one-filed"])
+def test_qa_rejected_pending_split_parks_once_and_recovers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fail_at: int
+) -> None:
+    plan_obj = _qa_plan((Journey("notes"),), ())
+    flow = QaSplitFlow(tmp_path, plan_obj, features="notes")
+    flow.actions.fail_at = fail_at
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Pin\n- ac-1: Pin a note.\n\nEstimate: 150\n\n"
+        "### Backend\n- ac-2: Backend persists the note.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    assert flow.state()["workflow_state"] == "plan-check"
+    expected_issues = [] if fail_at == 1 else [300]
+    assert list(flow.actions.issues) == expected_issues
+
+    flow.qa_plan = _qa_plan(
+        (Journey("notes"),),
+        (QaCheck("ac-1", ("notes",), "Pin a note."),),
+    )
+    capsys.readouterr()
+
+    flow.poll()
+
+    assert list(flow.actions.issues) == expected_issues
+    assert flow.links() == []
+    assert flow.actions.pulls_closed == []
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert len(size_wakes(flow)) == 1
+    assert "qa-unowned: ac-1 [notes]: Pin a note." in capsys.readouterr().err
+
+    flow.poll()
+    flow.poll()
+
+    assert capsys.readouterr().err == ""
+    assert list(flow.actions.issues) == expected_issues
+    assert flow.actions.pulls_closed == []
+    assert len(size_wakes(flow)) == 1
+    assert flow.say("501", "/go\nBuild it as one PR.", MAX) == "resumed-build"
+    assert flow.state()["workflow_state"] == "building"

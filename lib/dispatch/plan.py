@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from lib.dispatch.helpers import (
     _comment_link,
@@ -41,8 +41,11 @@ from lib.followups import (
     split_parts,
 )
 from lib.handoff import HandoffError, parse_comment, plan_deletions, plan_estimate
-from lib.journeys import Journey
+from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
 from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
+
+if TYPE_CHECKING:
+    from lib.feeder.template import IntakeTemplate
 
 
 def _split_issue_number(ticket: TrackedTicket) -> str:
@@ -102,14 +105,693 @@ def _parent_journeys(ticket: TrackedTicket) -> tuple[Journey, ...]:
     return parse_intake(ticket.issue_body or "", ()).journeys
 
 
-def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...]:
+_ABBREV = re.compile(r"\b(?:e\.g|i\.e)\.$", re.IGNORECASE)
+_END_PUNCT = re.compile(r"[\w`\"'\u201d\u2019\u00bb)\]}][.!?]$")
+_HTML_OPEN_TAG = re.compile(
+    r"<(?P<tag>[A-Za-z][A-Za-z0-9-]*)(?:\s+(?:[^<>\"']|\"[^\"]*\"|'[^']*')*)?(?P<self>/)?>"
+)
+_HTML_CLOSE_TAG = re.compile(r"</(?P<tag>[A-Za-z][A-Za-z0-9-]*)\s*>")
+_LITERAL_HTML_TAGS = frozenset({"code", "kbd", "samp", "q", "pre", "var"})
+_FORMATTING_HTML_TAGS = frozenset(
+    {
+        "a",
+        "abbr",
+        "b",
+        "blockquote",
+        "cite",
+        "del",
+        "em",
+        "i",
+        "ins",
+        "mark",
+        "s",
+        "small",
+        "span",
+        "strong",
+        "sub",
+        "sup",
+        "u",
+    }
+)
+_VOID_HTML_TAGS = frozenset({"br", "hr", "img", "input", "link", "meta"})
+_KNOWN_HTML_TAGS = _LITERAL_HTML_TAGS | _FORMATTING_HTML_TAGS
+_INNER_SENTENCE_BREAK = re.compile(r"[.!?][\"'\u201d\u2019\u00bb)\]}]*\s")
+_YEAR_OR_DECADE = re.compile(r"\d{2}[sS]?")
+_NEWLINE = re.compile(r"\r\n?|\n")
+_QUOTE_CLOSE = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019", "\u00ab": "\u00bb"}
+_ASYMMETRIC_QUOTE_CLOSERS = frozenset({"\u201d", "\u2019", "\u00bb"})
+_BRACKET_CLOSE = {"(": ")", "[": "]", "{": "}"}
+_BRACKET_CLOSERS = frozenset(_BRACKET_CLOSE.values())
+_OPEN_BEFORE = frozenset("([{\u201c\u2018\u00ab\"'")
+_SENTENCE_START_OPEN = _OPEN_BEFORE | frozenset("*_~")
+_POSSESSIVE_PREV = frozenset("sSxXzZ")
+
+
+class _AmbiguousSpanError(Exception):
+    pass
+
+
+def _run_end(text: str, pos: int, ch: str) -> int:
+    n = len(text)
+    while pos < n and text[pos] == ch:
+        pos += 1
+    return pos
+
+
+def _find_code_end(text: str, start: int) -> int | None:
+    tick_end = _run_end(text, start, "`")
+    width = tick_end - start
+    j = tick_end
+    n = len(text)
+    while j < n:
+        if text[j] == "`":
+            end = _run_end(text, j, "`")
+            if end - j == width:
+                return end
+            j = end
+        else:
+            j += 1
+    return None
+
+
+def _find_html_span(text: str, start: int, *, strict: bool) -> tuple[int, bool, int, int] | None:
+    match = _HTML_OPEN_TAG.match(text, start)
+    if match is None:
+        return None
+    tag = match.group("tag").casefold()
+    is_literal = tag in _LITERAL_HTML_TAGS
+    if match.group("self") is not None or tag in _VOID_HTML_TAGS:
+        return match.end(), is_literal, match.end(), match.end()
+    j = match.end()
+    n = len(text)
+    depth = 1
+    while j < n:
+        lt = text.find("<", j)
+        if lt == -1:
+            break
+        close_match = _HTML_CLOSE_TAG.match(text, lt)
+        if close_match is not None and close_match.group("tag").casefold() == tag:
+            depth -= 1
+            if depth == 0:
+                return close_match.end(), is_literal, match.end(), lt
+            j = close_match.end()
+            continue
+        if not is_literal:
+            open_match = _HTML_OPEN_TAG.match(text, lt)
+            if (
+                open_match is not None
+                and open_match.group("self") is None
+                and open_match.group("tag").casefold() == tag
+            ):
+                depth += 1
+                j = open_match.end()
+                continue
+        j = lt + 1
+    if strict and tag in _KNOWN_HTML_TAGS:
+        raise _AmbiguousSpanError("unclosed html tag")
+    return None
+
+
+def _is_intra_word_apostrophe(text: str, pos: int) -> bool:
+    return (
+        text[pos] in ("'", "\u2019")
+        and pos > 0
+        and text[pos - 1].isalnum()
+        and pos + 1 < len(text)
+        and text[pos + 1].isalnum()
+    )
+
+
+def _is_leading_apostrophe(text: str, pos: int) -> bool:
+    return (
+        text[pos] in ("'", "\u2019")
+        and (pos == 0 or text[pos - 1].isspace() or text[pos - 1] in _OPEN_BEFORE)
+        and pos + 1 < len(text)
+        and text[pos + 1].isalnum()
+    )
+
+
+def _is_top_level_possessive(text: str, pos: int) -> bool:
+    if text[pos] not in ("'", "\u2019") or pos == 0:
+        return False
+    if text[pos - 1] not in _POSSESSIVE_PREV:
+        return False
+    n = len(text)
+    if pos + 1 >= n or not text[pos + 1].isspace():
+        return False
+    k = pos + 1
+    while k < n and text[k].isspace():
+        k += 1
+    return k < n and text[k].isalpha()
+
+
+def _is_inch_mark(text: str, pos: int) -> bool:
+    return (
+        text[pos] == '"'
+        and pos > 0
+        and text[pos - 1].isdigit()
+        and (pos + 1 >= len(text) or not text[pos + 1].isalnum())
+    )
+
+
+def _is_nested_straight_opener(text: str, pos: int, ch: str) -> bool:
+    n = len(text)
+    if (
+        text[pos] != ch
+        or pos == 0
+        or not (text[pos - 1].isspace() or text[pos - 1] in "([{")
+        or pos + 1 >= n
+        or text[pos + 1].isspace()
+    ):
+        return False
+    if ch == "'" and text[pos + 1].isdigit():
+        return False
+    if text[pos + 1] not in ".,;:!?)]}\"'":
+        return True
+    return pos + 2 < n and text[pos + 2] == ch
+
+
+def _digit_single_quote_end(text: str, pos: int) -> int | None:
+    n = len(text)
+    if text[pos] != "'" or pos + 1 >= n or not text[pos + 1].isdigit():
+        return None
+    k = pos + 1
+    while k < n and text[k].isalnum():
+        k += 1
+    if k < n and text[k] == "'" and (k + 1 >= n or not text[k + 1].isalnum()):
+        token = text[pos + 1 : k]
+        if k + 1 == n and _YEAR_OR_DECADE.fullmatch(token) is not None:
+            return None
+        return k + 1
+    return None
+
+
+def _can_open_quote(text: str, pos: int) -> bool:
+    ch = text[pos]
+    if ch in ("\u201c", "\u2018", "\u00ab"):
+        return True
+    n = len(text)
+    prev = text[pos - 1] if pos > 0 else ""
+    nxt = text[pos + 1] if pos + 1 < n else ""
+    if nxt == "":
+        return False
+    before_opener = prev == "" or prev.isspace() or prev in "([{"
+    if nxt.isspace():
+        return before_opener and pos + 2 < n and text[pos + 2] == ch
+    if nxt in ".,;:!?)]}\"'" and not before_opener:
+        return False
+    if ch == "'":
+        return not (prev.isalnum() or prev == "_")
+    if ch == '"':
+        if _is_inch_mark(text, pos):
+            return False
+        return not (prev.isalnum() and not nxt.isalnum())
+    return False
+
+
+def _has_unmatched_later_closer(
+    text: str,
+    pos: int,
+    opener: str,
+    closer: str,
+    *,
+    nest_depth: int = 0,
+) -> bool:
+    n = len(text)
+    depth = 0
+    j = pos
+    while j < n:
+        ch = text[j]
+        if ch == "\\" and closer in ('"', "'"):
+            j += 2
+            continue
+        if ch == "`":
+            end = _find_code_end(text, j)
+            j = end if end is not None else _run_end(text, j, "`")
+            continue
+        if ch == "<":
+            html = _find_html_span(text, j, strict=False)
+            if html is not None:
+                j = html[0]
+                continue
+        if ch in _QUOTE_CLOSE and ch != opener and ch != closer and nest_depth < 4:
+            nested = _find_nested_other_quote(text, j, outer_closer=closer, nest_depth=nest_depth + 1)
+            if nested is not None:
+                j = nested
+                continue
+        if opener != closer and ch == opener:
+            depth += 1
+            j += 1
+            continue
+        if ch == closer:
+            if _is_intra_word_apostrophe(text, j):
+                j += 1
+                continue
+            if closer in ("'", "\u2019") and _is_leading_apostrophe(text, j):
+                if opener == closer:
+                    if j + 1 < n and text[j + 1].isdigit():
+                        digit_end = _digit_single_quote_end(text, j)
+                        j = digit_end if digit_end is not None else j + 1
+                        continue
+                    depth += 1
+                j += 1
+                continue
+            if depth == 0 and closer in ("'", "\u2019") and _is_top_level_possessive(text, j):
+                j += 1
+                continue
+            if depth == 0 and closer == '"' and _is_inch_mark(text, j):
+                j += 1
+                continue
+            if opener == closer and (
+                _is_nested_straight_opener(text, j, closer)
+                or (depth == 0 and _can_open_quote(text, j))
+            ):
+                depth += 1
+                j += 1
+                continue
+            if depth == 0:
+                return True
+            depth -= 1
+            j += 1
+            continue
+        j += 1
+    return False
+
+
+def _find_nested_other_quote(
+    text: str,
+    start: int,
+    *,
+    outer_closer: str,
+    nest_depth: int,
+) -> int | None:
+    end = _find_quote_end(text, start, strict=False, nest_depth=nest_depth)
+    if end is None:
+        return None
+    inner = text[start + 1 : end - 1]
+    if outer_closer not in inner or _INNER_SENTENCE_BREAK.search(inner) is None:
+        return end
+    return None
+
+
+def _find_quote_end(
+    text: str,
+    start: int,
+    *,
+    strict: bool,
+    nest_depth: int = 0,
+) -> int | None:
+    if not _can_open_quote(text, start):
+        return None
+    opener = text[start]
+    closer = _QUOTE_CLOSE[opener]
+    n = len(text)
+    depth = 1
+    j = start + 1
+    while j < n:
+        ch = text[j]
+        if ch == "\\" and closer in ('"', "'"):
+            j += 2
+            continue
+        if ch == "`":
+            code_end = _find_code_end(text, j)
+            if code_end is not None:
+                j = code_end
+                continue
+            tick_end = _run_end(text, j, "`")
+            if strict and tick_end < n and text[tick_end] == closer:
+                raise _AmbiguousSpanError("unclosed code span before quote closer")
+            j = tick_end
+            continue
+        if ch == "<":
+            html = _find_html_span(text, j, strict=strict)
+            if html is not None:
+                j = html[0]
+                continue
+        if ch in _QUOTE_CLOSE and ch != opener and ch != closer and nest_depth < 4:
+            nested = _find_nested_other_quote(text, j, outer_closer=closer, nest_depth=nest_depth + 1)
+            if nested is not None:
+                j = nested
+                continue
+        if opener != closer and ch == opener:
+            depth += 1
+            j += 1
+            continue
+        if opener == closer and ch == closer and _is_nested_straight_opener(text, j, closer):
+            depth += 1
+            j += 1
+            continue
+        if ch == closer:
+            if _is_intra_word_apostrophe(text, j):
+                j += 1
+                continue
+            if closer in ("'", "\u2019") and _is_leading_apostrophe(text, j):
+                if opener == closer:
+                    if j + 1 < n and text[j + 1].isdigit():
+                        digit_end = _digit_single_quote_end(text, j)
+                        j = digit_end if digit_end is not None else j + 1
+                        continue
+                    depth += 1
+                j += 1
+                continue
+            if depth > 1:
+                depth -= 1
+                j += 1
+                continue
+            if (
+                opener == closer == "'"
+                and start + 1 < n
+                and text[start + 1].isdigit()
+                and _is_top_level_possessive(text, j)
+                and any(c.isspace() for c in text[start + 1 : j])
+            ):
+                j += 1
+                continue
+            maybe_inner = (
+                (closer in ("'", "\u2019") and _is_top_level_possessive(text, j))
+                or (closer == '"' and j > start + 1 and text[j - 1].isdigit() and j + 1 < n and text[j + 1].isspace())
+            )
+            if maybe_inner and _has_unmatched_later_closer(
+                text, j + 1, opener, closer, nest_depth=nest_depth
+            ):
+                j += 1
+                continue
+            return j + 1
+        j += 1
+    if strict:
+        if opener == "'" and start + 1 < n and text[start + 1].isdigit():
+            return None
+        raise _AmbiguousSpanError("unclosed quote")
+    return None
+
+
+def _next_span(text: str, pos: int, *, strict: bool) -> tuple[int, str, int, int] | None:
+    ch = text[pos]
+    if ch == "`":
+        end = _find_code_end(text, pos)
+        if end is None:
+            if strict:
+                raise _AmbiguousSpanError("unclosed code span")
+            return None
+        return end, "code", pos, end
+    if ch == "<":
+        html = _find_html_span(text, pos, strict=strict)
+        if html is not None:
+            end, is_literal, inner_start, inner_end = html
+            return end, "html_literal" if is_literal else "html_format", inner_start, inner_end
+    if ch in _QUOTE_CLOSE:
+        end = _find_quote_end(text, pos, strict=strict)
+        if end is not None:
+            return end, "quote", pos + 1, end - 1
+    return None
+
+
+def _find_bracket_end(text: str, start: int) -> int:
+    opener = text[start]
+    closer = _BRACKET_CLOSE[opener]
+    n = len(text)
+    depth = 1
+    j = start + 1
+    while j < n:
+        span = _next_span(text, j, strict=True)
+        if span is not None:
+            j = span[0]
+            continue
+        if text[j] == opener:
+            depth += 1
+        elif text[j] == closer:
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    raise _AmbiguousSpanError("unclosed bracket")
+
+
+def _find_emphasis_end(text: str, start: int) -> tuple[int, int] | None:
+    ch = text[start]
+    n = len(text)
+    open_end = _run_end(text, start, ch)
+    width = open_end - start
+    if ch == "~" and width < 2:
+        return None
+    if open_end >= n or text[open_end].isspace():
+        return None
+    if start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
+        return None
+    j = open_end
+    while j < n:
+        span = _next_span(text, j, strict=True)
+        if span is not None:
+            j = span[0]
+            continue
+        if text[j] == ch:
+            close_end = _run_end(text, j, ch)
+            if (
+                close_end - j == width
+                and not text[j - 1].isspace()
+                and not (close_end < n and (text[close_end].isalnum() or text[close_end] == "_"))
+            ):
+                return close_end, width
+            j = close_end
+            continue
+        j += 1
+    return None
+
+
+def _is_unclosed_literal_start(text: str, pos: int) -> bool:
+    ch = text[pos]
+    if ch == "`":
+        return True
+    if ch in _QUOTE_CLOSE and _can_open_quote(text, pos):
+        return not (ch == "'" and pos + 1 < len(text) and text[pos + 1].isdigit())
+    if ch == "<":
+        match = _HTML_OPEN_TAG.match(text, pos)
+        return match is not None and match.group("self") is None and match.group("tag").casefold() in _LITERAL_HTML_TAGS
+    return False
+
+
+def _normalize_html_format(text: str, start: int, inner_start: int, inner_end: int, end: int) -> str:
+    open_tag = _NEWLINE.sub(" ", text[start:inner_start])
+    close_tag = _NEWLINE.sub(" ", text[inner_end:end])
+    inner = _normalize_inline(text[inner_start:inner_end]) if inner_start < inner_end else ""
+    return f"{open_tag}{inner}{close_tag}"
+
+
+def _normalize_inline(text: str) -> str:
+    n = len(text)
+    parts: list[str] = []
+    pending_space = False
+    preserve_case = False
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            pending_space = True
+            i += 1
+            continue
+        if pending_space and parts:
+            parts.append(" ")
+        pending_space = False
+        if not preserve_case:
+            span = _next_span(text, i, strict=False)
+            if span is not None:
+                end, kind, inner_start, inner_end = span
+                if kind == "html_format":
+                    parts.append(_normalize_html_format(text, i, inner_start, inner_end, end))
+                else:
+                    parts.append(_NEWLINE.sub(" ", text[i:end]))
+                i = end
+                continue
+            if _is_unclosed_literal_start(text, i):
+                preserve_case = True
+        parts.append(ch if preserve_case else ch.casefold())
+        i += 1
+    return "".join(parts)
+
+
+def _normalize_full(text: str) -> str:
+    return _normalize_inline(text).removesuffix(".")
+
+
+def _is_orphan_closer(text: str, pos: int) -> bool:
+    ch = text[pos]
+    if ch == '"':
+        return not _is_inch_mark(text, pos)
+    if ch in _ASYMMETRIC_QUOTE_CLOSERS:
+        if ch == "\u2019":
+            return not (
+                _is_intra_word_apostrophe(text, pos)
+                or _is_top_level_possessive(text, pos)
+                or _is_leading_apostrophe(text, pos)
+            )
+        return True
+    if ch == "'":
+        if _is_intra_word_apostrophe(text, pos) or _is_top_level_possessive(text, pos):
+            return False
+        if _is_leading_apostrophe(text, pos) and pos + 1 < len(text) and text[pos + 1].isdigit():
+            return False
+        return True
+    if ch in _BRACKET_CLOSERS:
+        return True
+    if ch == "<":
+        close_tag = _HTML_CLOSE_TAG.match(text, pos)
+        return close_tag is not None and close_tag.group("tag").casefold() in _KNOWN_HTML_TAGS
+    return False
+
+
+def _ends_enclosed_sentence(inner: str, text: str, pos: int) -> bool:
+    if _END_PUNCT.search(inner) is None or _ABBREV.search(inner) is not None:
+        return False
+    n = len(text)
+    if pos >= n or not text[pos].isspace():
+        return False
+    while pos < n and text[pos].isspace():
+        pos += 1
+    while pos < n and text[pos] in _SENTENCE_START_OPEN:
+        pos += 1
+    return pos < n and text[pos].isupper()
+
+
+def _split_sentences(text: str) -> tuple[str, ...] | None:
+    try:
+        return _sentences(text)
+    except _AmbiguousSpanError:
+        return None
+
+
+def _sentences(text: str) -> tuple[str, ...]:
+    n = len(text)
+    sentences: list[str] = []
+    parts: list[str] = []
+    pending_space = False
+
+    def flush() -> None:
+        nonlocal pending_space
+        if parts:
+            sentences.append("".join(parts).removesuffix("."))
+            parts.clear()
+        pending_space = False
+
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            pending_space = True
+            i += 1
+            continue
+        if pending_space and parts:
+            parts.append(" ")
+        pending_space = False
+        span = _next_span(text, i, strict=True)
+        if span is not None:
+            end, kind, inner_start, inner_end = span
+            if kind == "html_format":
+                parts.append(_normalize_html_format(text, i, inner_start, inner_end, end))
+            else:
+                parts.append(_NEWLINE.sub(" ", text[i:end]))
+            i = end
+            if kind in ("quote", "html_format") and _ends_enclosed_sentence(text[inner_start:inner_end], text, i):
+                flush()
+            continue
+        if ch in _BRACKET_CLOSE:
+            end = _find_bracket_end(text, i)
+            parts.append(_normalize_inline(text[i:end]))
+            inner = text[i + 1 : end - 1]
+            i = end
+            if _ends_enclosed_sentence(inner, text, i):
+                flush()
+            continue
+        if ch in ("*", "_", "~"):
+            found = _find_emphasis_end(text, i)
+            if found is not None:
+                end, width = found
+                parts.append(_normalize_inline(text[i:end]))
+                inner = text[i + width : end - width]
+                i = end
+                if _ends_enclosed_sentence(inner, text, i):
+                    flush()
+                continue
+            end = _run_end(text, i, ch)
+            parts.append(text[i:end])
+            i = end
+            continue
+        if _is_orphan_closer(text, i):
+            raise _AmbiguousSpanError("orphan closer")
+        parts.append(ch.casefold())
+        i += 1
+        if ch in ".!?" and i < n and text[i].isspace() and _ABBREV.search("".join(parts)) is None:
+            flush()
+    flush()
+    return tuple(sentences)
+
+
+def _matches_check(check_text: str, criterion_text: str) -> bool:
+    if _normalize_full(check_text) == _normalize_full(criterion_text):
+        return True
+    needle = _split_sentences(check_text)
+    haystack = _split_sentences(criterion_text)
+    if needle is None or haystack is None:
+        return False
+    if not needle:
+        return not haystack
+    width = len(needle)
+    return any(haystack[i : i + width] == needle for i in range(len(haystack) - width + 1))
+
+
+def _child_qa_plan(parent: QaPlan, child: IntakeTemplate, body: str) -> QaPlan | None:
+    from lib.evidence.criteria import numbered
+
+    if not child.journeys:
+        return None
+    criteria = ((criterion.id, criterion.text) for criterion in numbered(body))
+    emitted = qa_plan(parent.verify, parent.base_sha, child.journeys, criteria)
+    return QaPlan.parse("\n".join(emitted.render()))
+
+
+def _child_owns(child: QaPlan | None, check_text: str, journey: str) -> bool:
+    if child is None:
+        return False
+    features = {item.id for item in child.journeys}
+    if journey not in features:
+        return False
+    return any(
+        journey in emitted.journeys and _matches_check(check_text, emitted.text)
+        for emitted in child.checks
+    )
+
+
+def _unowned(plan: QaPlan, children: Collection[QaPlan | None]) -> tuple[QaCheck, str] | None:
+    for check in plan.checks:
+        for journey in check.journeys:
+            if not any(_child_owns(child, check.text, journey) for child in children):
+                return check, journey
+    return None
+
+
+def _intake_split(
+    ticket: TrackedTicket,
+    plan_text: str,
+    *,
+    comment_id: str = "",
+    plan_url: str = "",
+) -> tuple[SplitPart, ...]:
     from lib.feeder import parse_intake
 
     parts = split_parts(plan_text)
+    if not parts:
+        return ()
     journeys = split_journeys(parts, _parent_journeys(ticket))
+    children: list[tuple[IntakeTemplate, str]] = []
     for number, part in enumerate(parts, 1):
         _, body = split_issue(
-            _split_issue_number(ticket), "", "", number, part, _child_risk(ticket, part), (), journeys[number - 1]
+            _split_issue_number(ticket),
+            plan_url,
+            comment_id,
+            number,
+            part,
+            _child_risk(ticket, part),
+            (),
+            journeys[number - 1],
         )
         child = parse_intake(body, (ticket.intake_label,))
         if child.defects:
@@ -119,6 +801,7 @@ def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...
             codes = "criteria-mismatch"
             reasons = f"expected {len(part.criteria)} criteria, intake read {len(child.criteria)}"
         else:
+            children.append((child, body))
             continue
         print(
             f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split part {number} rejected: {codes}: {reasons}",
@@ -126,6 +809,18 @@ def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...
             flush=True,
         )
         return ()
+    parent_qa = QaPlan.parse(ticket.brief_comment.body) if ticket.brief_comment is not None else None
+    if parent_qa is not None:
+        child_plans = [_child_qa_plan(parent_qa, child, body) for child, body in children]
+        if (missing := _unowned(parent_qa, child_plans)) is not None:
+            check, journey = missing
+            print(
+                f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split rejected: "
+                f"qa-unowned: {check.ac} [{journey}]: {check.text}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return ()
     return parts
 
 
@@ -134,6 +829,7 @@ class _PendingSplit:
     comment_id: str
     plan_text: str
     since: float
+    closing: bool = False
 
 
 @runtime_checkable
@@ -280,7 +976,12 @@ class PlanCoordinator:
         mapped = ac == "met" and estimate is not None
         over_size = self._plan_over_size(ticket, estimate, plan_deletions(plan_text)) if mapped else None
         parts = (
-            self._auto_split_parts(ticket, plan_text)
+            self._auto_split_parts(
+                ticket,
+                plan_text,
+                comment_id=comment.id,
+                plan_url=_comment_link(comment),
+            )
             if mapped and over_size is not None
             else ()
         )
@@ -335,28 +1036,14 @@ class PlanCoordinator:
                     "paused_question_id": comment.id,
                     "paused_plan_text": plan_text,
                 }
-                self.queue.enqueue_in_transaction(
+                self._enqueue_plan_size_wake(
                     connection,
-                    self.port._grok_request(
-                        JobRequest(
-                            repo=ticket.repo,
-                            ticket_id=ticket.ticket_id,
-                            action="clarify",
-                            recipient="grok",
-                            source_comment_id=comment.id,
-                            timeout_seconds=ticket.job_timeout_minutes * 60,
-                            generation=generation,
-                            detail=self.port._project_wake_detail(
-                                ticket,
-                                f"plan-over-size: {over_size}, {_comment_link(comment)}\n"
-                                f"{proposed_split(plan_text)}",
-                            ),
-                        )
-                    ),
-                    dedupe_key=(
-                        f"plan-size:{_scope(ticket.repo, ticket.ticket_id)}:"
-                        f"{comment.id}"
-                    ),
+                    ticket,
+                    comment_id=comment.id,
+                    plan_url=_comment_link(comment),
+                    plan_text=plan_text,
+                    generation=generation,
+                    over_size=over_size,
                 )
             elif mapped:
                 next_state = "building"
@@ -498,19 +1185,60 @@ class PlanCoordinator:
         self.port._write_state_label(ticket, next_state)
         return True, outcome
 
+    def _enqueue_plan_size_wake(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        *,
+        comment_id: str,
+        plan_url: str,
+        plan_text: str,
+        generation: int,
+        over_size: str,
+    ) -> None:
+        self.queue.enqueue_in_transaction(
+            connection,
+            self.port._grok_request(
+                JobRequest(
+                    repo=ticket.repo,
+                    ticket_id=ticket.ticket_id,
+                    action="clarify",
+                    recipient="grok",
+                    source_comment_id=comment_id,
+                    timeout_seconds=ticket.job_timeout_minutes * 60,
+                    generation=generation,
+                    detail=self.port._project_wake_detail(
+                        ticket,
+                        f"plan-over-size: {over_size}, {plan_url}\n"
+                        f"{proposed_split(plan_text)}",
+                    ),
+                )
+            ),
+            dedupe_key=(
+                f"plan-size:{_scope(ticket.repo, ticket.ticket_id)}:"
+                f"{comment_id}"
+            ),
+        )
+
     def _auto_split_parts(
-        self, ticket: TrackedTicket, plan_text: str
+        self,
+        ticket: TrackedTicket,
+        plan_text: str,
+        *,
+        comment_id: str = "",
+        plan_url: str = "",
     ) -> tuple[SplitPart, ...]:
         if ticket.factory.tickets != "github" or not ticket.intake_label:
             return ()
-        return _intake_split(ticket, plan_text)
+        return _intake_split(ticket, plan_text, comment_id=comment_id, plan_url=plan_url)
 
     def _pending_split(self, ticket: TrackedTicket) -> _PendingSplit | None:
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
             row = connection.execute(
                 """
-                SELECT state.plan_check_comment_id, state.paused_plan_text
+                SELECT state.plan_check_comment_id, state.paused_plan_text,
+                       state.split_close_comment_id
                 FROM ticket_state AS state
                 JOIN plan_events AS event
                   ON event.repo = state.repo AND event.ticket_id = state.ticket_id
@@ -531,57 +1259,148 @@ class PlanCoordinator:
                 """,
                 key,
             ).fetchone()[0]
+        comment_id = str(row["plan_check_comment_id"])
         return _PendingSplit(
-            str(row["plan_check_comment_id"]),
+            comment_id,
             str(row["paused_plan_text"]),
             float(since or 0.0),
+            closing=row["split_close_comment_id"] == comment_id,
         )
+
+    def _park_rejected_split(
+        self,
+        ticket: TrackedTicket,
+        pending: _PendingSplit,
+        plan_url: str,
+    ) -> None:
+        estimate = plan_estimate(pending.plan_text)
+        over_size = (
+            self._plan_over_size(ticket, estimate, plan_deletions(pending.plan_text))
+            if estimate is not None
+            else None
+        )
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            state = connection.execute(
+                """
+                SELECT generation FROM ticket_state
+                WHERE repo = ? AND ticket_id = ?
+                  AND workflow_state = 'plan-check' AND plan_check_comment_id = ?
+                """,
+                (*key, pending.comment_id),
+            ).fetchone()
+            if state is None:
+                connection.rollback()
+                return
+            generation = int(state["generation"])
+            written = write_workflow_state(
+                connection,
+                ticket.repo,
+                ticket.ticket_id,
+                "waiting-max",
+                source="plan-split-rejected",
+                at=self.queue.now(),
+                guard="workflow_state = 'plan-check' AND plan_check_comment_id = ?",
+                guard_args=(pending.comment_id,),
+                also={
+                    "plan_check_comment_id": None,
+                    "split_close_comment_id": None,
+                    "paused_action": "build",
+                    "paused_recipient": ticket.factory.builder_harness,
+                    "paused_head": None,
+                    "paused_generation": generation,
+                    "paused_question_id": pending.comment_id,
+                    "paused_plan_text": pending.plan_text,
+                },
+            )
+            if not written:
+                connection.rollback()
+                return
+            self._enqueue_plan_size_wake(
+                connection,
+                ticket,
+                comment_id=pending.comment_id,
+                plan_url=plan_url,
+                plan_text=pending.plan_text,
+                generation=generation,
+                over_size=over_size or "auto-split rejected",
+            )
+            connection.execute(
+                """
+                UPDATE plan_events SET outcome = 'waiting-max-size'
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                """,
+                (*key, pending.comment_id),
+            )
+            connection.execute(
+                """
+                UPDATE handled_comments SET outcome = 'waiting-max-size'
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                  AND outcome = 'auto-split'
+                """,
+                (*key, pending.comment_id),
+            )
+            connection.commit()
+        try:
+            self.port._write_state_label(ticket, "waiting-max")
+        except RetryableStateError:
+            self.port.record_poll_error(ticket.repo, ticket.ticket_id, "waiting-max-label")
 
     def finish_auto_split(self, ticket: TrackedTicket) -> None:
         pending = self._pending_split(ticket)
         if pending is None:
             return
         comment_id = pending.comment_id
-        parts = _intake_split(ticket, pending.plan_text)
-        issue = _split_issue_number(ticket)
-        plan_url = next(
-            (
-                _comment_link(comment)
-                for comment in ticket.comments
-                if comment.id == comment_id
-            ),
-            f"comment:{comment_id}",
-        )
         actions = self.port._review_actions(ticket)
-        numbers: list[int] = []
-        journeys = split_journeys(parts, _parent_journeys(ticket))
-        for number, (part, depends) in enumerate(zip(parts, split_dependencies(parts)), 1):
-            title, body = split_issue(
-                issue,
-                plan_url,
-                comment_id,
-                number,
-                part,
-                _child_risk(ticket, part),
-                tuple(numbers[ref - 1] for ref in depends),
-                journeys[number - 1],
+        if not pending.closing:
+            plan_url = next(
+                (
+                    _comment_link(comment)
+                    for comment in ticket.comments
+                    if comment.id == comment_id
+                ),
+                f"comment:{comment_id}",
             )
-            numbers.append(
-                actions.file_issue(
-                    ticket,
-                    title,
-                    body,
-                    (ticket.intake_label,),
-                    split_marker(comment_id, number),
-                    pending.since,
+            parts = self._auto_split_parts(
+                ticket,
+                pending.plan_text,
+                comment_id=comment_id,
+                plan_url=plan_url,
+            )
+            if not parts:
+                self._park_rejected_split(ticket, pending, plan_url)
+                return
+            issue = _split_issue_number(ticket)
+            numbers: list[int] = []
+            journeys = split_journeys(parts, _parent_journeys(ticket))
+            for number, (part, depends) in enumerate(zip(parts, split_dependencies(parts)), 1):
+                title, body = split_issue(
+                    issue,
+                    plan_url,
+                    comment_id,
+                    number,
+                    part,
+                    _child_risk(ticket, part),
+                    tuple(numbers[ref - 1] for ref in depends),
+                    journeys[number - 1],
                 )
+                numbers.append(
+                    actions.file_issue(
+                        ticket,
+                        title,
+                        body,
+                        (ticket.intake_label,),
+                        split_marker(comment_id, number),
+                        pending.since,
+                    )
+                )
+            actions.comment_once(
+                ticket,
+                split_comment(comment_id, tuple(numbers)),
+                split_link_marker(comment_id),
             )
-        actions.comment_once(
-            ticket,
-            split_comment(comment_id, tuple(numbers)),
-            split_link_marker(comment_id),
-        )
-        self._mark_split_closing(ticket, comment_id)
+            self._mark_split_closing(ticket, comment_id)
         try:
             actions.close_pull(ticket)
         except AlreadyMergedShip:
@@ -606,14 +1425,7 @@ class PlanCoordinator:
         """True when this split filed every child, posted its link, and sent
         the parent PR's close, so a closed PR is the split's own close."""
         pending = self._pending_split(ticket)
-        if pending is None:
-            return False
-        with self.connect() as connection:
-            row = connection.execute(
-                "SELECT split_close_comment_id FROM ticket_state WHERE repo = ? AND ticket_id = ?",
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()
-        return row is not None and row["split_close_comment_id"] == pending.comment_id
+        return pending is not None and pending.closing
 
     def _abandon_split(self, ticket: TrackedTicket, comment_id: str) -> None:
         with self.connect() as connection:
