@@ -105,18 +105,232 @@ def _parent_journeys(ticket: TrackedTicket) -> tuple[Journey, ...]:
     return parse_intake(ticket.issue_body or "", ()).journeys
 
 
-_SENTENCE_BREAK = re.compile(r'(?<!\be\.g)(?<!\bi\.e)([.!?][)"\'\]`]*)\s+')
+_ABBREV = re.compile(r"\b(?:e\.g|i\.e)\.$", re.IGNORECASE)
+_END_PUNCT = re.compile(r"[\w`\"'\u201d\u2019)\]][.!?]$")
+_INLINE_HTML_SPAN = re.compile(r"<(code|kbd|samp|q)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_NEWLINE = re.compile(r"\r\n?|\n")
+_QUOTE_CLOSE = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019"}
+_BRACKET_CLOSE = {"(": ")", "[": "]"}
 
 
-def _norm(text: str) -> str:
-    return " ".join(text.split()).casefold()
+def _run_end(text: str, pos: int, ch: str) -> int:
+    n = len(text)
+    while pos < n and text[pos] == ch:
+        pos += 1
+    return pos
+
+
+def _find_code_end(text: str, start: int) -> int | None:
+    tick_end = _run_end(text, start, "`")
+    width = tick_end - start
+    j = tick_end
+    n = len(text)
+    while j < n:
+        if text[j] == "`":
+            end = _run_end(text, j, "`")
+            if end - j == width:
+                return end
+            j = end
+        else:
+            j += 1
+    return None
+
+
+def _can_open_quote(text: str, pos: int) -> bool:
+    ch = text[pos]
+    if ch in ("\u201c", "\u2018"):
+        return True
+    prev = text[pos - 1] if pos > 0 else ""
+    if ch == "'":
+        return not (prev.isalnum() or prev == "_")
+    return not prev.isalnum() or (pos + 1 < len(text) and text[pos + 1].isalnum())
+
+
+def _find_quote_end(text: str, start: int) -> int | None:
+    if not _can_open_quote(text, start):
+        return None
+    closer = _QUOTE_CLOSE[text[start]]
+    n = len(text)
+    j = start + 1
+    while j < n:
+        if text[j] == "\\" and closer in ('"', "'"):
+            j += 2
+            continue
+        if text[j] == closer:
+            if (
+                closer in ("'", "\u2019")
+                and j > start + 1
+                and text[j - 1].isalnum()
+                and j + 1 < n
+                and text[j + 1].isalnum()
+            ):
+                j += 1
+                continue
+            return j + 1
+        j += 1
+    return None
+
+
+def _next_literal_span(text: str, pos: int) -> tuple[int, bool] | None:
+    ch = text[pos]
+    if ch == "`":
+        end = _find_code_end(text, pos)
+        return (end if end is not None else _run_end(text, pos, "`")), False
+    if ch == "<":
+        match = _INLINE_HTML_SPAN.match(text, pos)
+        if match is not None:
+            return match.end(), False
+    if ch in _QUOTE_CLOSE:
+        end = _find_quote_end(text, pos)
+        if end is not None:
+            return end, True
+    return None
+
+
+def _find_bracket_end(text: str, start: int) -> int | None:
+    opener = text[start]
+    closer = _BRACKET_CLOSE[opener]
+    n = len(text)
+    depth = 1
+    j = start + 1
+    while j < n:
+        span = _next_literal_span(text, j)
+        if span is not None:
+            j = span[0]
+            continue
+        if text[j] == opener:
+            depth += 1
+        elif text[j] == closer:
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return None
+
+
+def _find_emphasis_end(text: str, start: int) -> tuple[int, int] | None:
+    ch = text[start]
+    n = len(text)
+    open_end = _run_end(text, start, ch)
+    width = open_end - start
+    if open_end >= n or text[open_end].isspace():
+        return None
+    if start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
+        return None
+    j = open_end
+    while j < n:
+        span = _next_literal_span(text, j)
+        if span is not None:
+            j = span[0]
+            continue
+        if text[j] == ch:
+            close_end = _run_end(text, j, ch)
+            if (
+                close_end - j == width
+                and not text[j - 1].isspace()
+                and not (close_end < n and (text[close_end].isalnum() or text[close_end] == "_"))
+            ):
+                return close_end, width
+            j = close_end
+            continue
+        j += 1
+    return None
+
+
+def _normalize_inline(text: str) -> str:
+    n = len(text)
+    parts: list[str] = []
+    pending_space = False
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            pending_space = True
+            i += 1
+            continue
+        if pending_space and parts:
+            parts.append(" ")
+        pending_space = False
+        span = _next_literal_span(text, i)
+        if span is not None:
+            parts.append(_NEWLINE.sub(" ", text[i : span[0]]))
+            i = span[0]
+            continue
+        parts.append(ch.casefold())
+        i += 1
+    return "".join(parts)
+
+
+def _ends_enclosed_sentence(inner: str, text: str, pos: int) -> bool:
+    if _END_PUNCT.search(inner) is None or _ABBREV.search(inner) is not None:
+        return False
+    n = len(text)
+    if pos >= n or not text[pos].isspace():
+        return False
+    while pos < n and text[pos].isspace():
+        pos += 1
+    return pos < n and text[pos].isupper()
 
 
 def _sentences(text: str) -> tuple[str, ...]:
-    norm = _norm(text)
-    if not norm:
-        return ()
-    return tuple(part.removesuffix(".") for part in _SENTENCE_BREAK.sub(r"\1\n", norm).split("\n"))
+    n = len(text)
+    sentences: list[str] = []
+    parts: list[str] = []
+    pending_space = False
+
+    def flush() -> None:
+        nonlocal pending_space
+        if parts:
+            sentences.append("".join(parts).removesuffix("."))
+            parts.clear()
+        pending_space = False
+
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            pending_space = True
+            i += 1
+            continue
+        if pending_space and parts:
+            parts.append(" ")
+        pending_space = False
+        span = _next_literal_span(text, i)
+        if span is not None:
+            end, is_quote = span
+            chunk = _NEWLINE.sub(" ", text[i:end])
+            parts.append(chunk)
+            i = end
+            if is_quote and _ends_enclosed_sentence(chunk[1:-1], text, i):
+                flush()
+            continue
+        if ch in _BRACKET_CLOSE and (end := _find_bracket_end(text, i)) is not None:
+            parts.append(_normalize_inline(text[i:end]))
+            inner = text[i + 1 : end - 1]
+            i = end
+            if _ends_enclosed_sentence(inner, text, i):
+                flush()
+            continue
+        if ch in ("*", "_"):
+            found = _find_emphasis_end(text, i)
+            if found is not None:
+                end, width = found
+                parts.append(_normalize_inline(text[i:end]))
+                inner = text[i + width : end - width]
+                i = end
+                if _ends_enclosed_sentence(inner, text, i):
+                    flush()
+                continue
+            end = _run_end(text, i, ch)
+            parts.append(text[i:end])
+            i = end
+            continue
+        parts.append(ch.casefold())
+        i += 1
+        if ch in ".!?" and i < n and text[i].isspace() and _ABBREV.search("".join(parts)) is None:
+            flush()
+    flush()
+    return tuple(sentences)
 
 
 def _matches_check(check_text: str, criterion_text: str) -> bool:
