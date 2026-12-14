@@ -184,7 +184,7 @@ PLAN_GO = "<!-- orch:v1 kind=go from=grok-bot role=orchestrator state=planning -
 
 
 def plan_body(brief: str, text: str) -> str:
-    assert "as `Estimate: <n>`" in brief, "the plan brief asks for no Estimate line"
+    assert "Put `Estimate: <n>` on its own line" in brief, "the plan brief asks for no Estimate line"
     return f"Estimate: 40\n{text}"
 
 

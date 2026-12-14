@@ -16,7 +16,7 @@ CI runs the full suite and is the gate: a red CI comes back to you as a fix job.
 If the ticket lists a dependency that has not merged, post `questions` before any work.
 
 ## Proof
-The ready names the pushed head and each criterion's test or command with its output.
+The ready names the pushed head and each criterion's test or command with its output. It leads with the behavior before your change, the observed delta after it and each risk you leave unresolved.
 
 ## Job
 - action: build
@@ -170,7 +170,7 @@ CI runs the full suite and is the gate: a red CI comes back to you as a fix job.
 If the ticket lists a dependency that has not merged, post `questions` before any work.
 
 ## Proof
-The ready names the pushed head and each criterion's test or command with its output.
+The ready names the pushed head and each criterion's test or command with its output. It leads with the behavior before your change, the observed delta after it and each risk you leave unresolved.
 
 ## Job
 - action: build
