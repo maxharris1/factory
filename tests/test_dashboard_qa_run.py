@@ -127,15 +127,15 @@ GRADED = {
 def test_a_reported_run_is_graded_with_scenarios_not_live_rows_and_lanes(tmp_path: Path) -> None:
     first, picked = _qa_cell(tmp_path, {"/api/session": QA_SESSION,
                                         f"/api/qa/runs/{RUN_ID}": {"status": 200, "body": GRADED}},
-                             clicks=[{"attr": {"aria-selected": "false"}}])
+                             clicks=[{"attr": {"data-tone": "ok", "aria-selected": "false"}}])
     view = first["view"]
     assert "FAIL" in view and "2 of 4 verified" in view
     assert "1 scenario failed, and it passes without this change. 1 needs your eyes." in view
     assert first["rows"] == [
-        ["qa-1", "Next shows the following pageac-1", "verified"],
         ["qa-2", "On the last page, Next is disabledac-2", "failed"],
-        ["qa-3", "The arrow key turns the pageac-3", "verified"],
         ["qa-4", "Both buttons stay in viewac-4", "needs you"],
+        ["qa-1", "Next shows the following pageac-1", "verified"],
+        ["qa-3", "The arrow key turns the pageac-3", "verified"],
         ["ac-5", "Not tagged for live QA. Verified outside it.", "not run live"],
     ]
     assert first["selected"] == "qa-2"

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Mapping, Protocol
 
 from lib.project_identity import ProjectId, ProjectIdentityError, UnknownRepoError, normalize_repo
 from lib.project_manifest import ProjectManifest, TrustedSettings
@@ -25,10 +25,23 @@ class ProvisionApproval:
 
 
 @dataclass(frozen=True)
+class ProvisionMarker:
+    project_id: ProjectId
+    plan_digest: str
+
+
+@dataclass(frozen=True)
 class RemoteRepo:
     repo: str
     repo_id: str
     visibility: str
+    marker: ProvisionMarker | None = None
+
+
+@dataclass(frozen=True)
+class RemoteFile:
+    content: bytes
+    executable: bool
 
 
 @dataclass(frozen=True)
@@ -55,11 +68,22 @@ class ProvisionHaltError(ValueError):
 
 
 class ProvisionTracker(Protocol):
+    """`create_repo` records `marker` on the remote within the same call, and `get_repo` returns it.
+
+    After a lost create response, the marker is the only proof the repo is ours.
+    `create_file` writes only when `path` is absent on the branch and returns False, writing nothing, when it exists.
+    """
+
     def get_repo(self, repo: str) -> RemoteRepo | None: ...
-    def create_repo(self, repo: str, visibility: str) -> RemoteRepo: ...
+    def create_repo(self, repo: str, visibility: str, marker: ProvisionMarker) -> RemoteRepo: ...
+    def branch_exists(self, repo: str, branch: str) -> bool: ...
     def create_branch(self, repo: str, branch: str) -> None: ...
-    def put_file(self, repo: str, branch: str, path: str, content: bytes, executable: bool) -> None: ...
+    def list_files(self, repo: str, branch: str) -> Mapping[str, RemoteFile]: ...
+    def get_file(self, repo: str, branch: str, path: str) -> RemoteFile | None: ...
+    def create_file(self, repo: str, branch: str, path: str, content: bytes, executable: bool) -> bool: ...
+    def has_label(self, repo: str, label: str) -> bool: ...
     def create_label(self, repo: str, label: str) -> None: ...
+    def get_staged_registration(self, repo: str) -> StagedRegistration | None: ...
     def stage_registration(self, registration: StagedRegistration) -> None: ...
 
 
@@ -84,6 +108,12 @@ def _verified_id(
 ) -> str:
     if remote is None:
         raise ProvisionHaltError("repository-missing")
+    if remote.marker is None:
+        raise ProvisionHaltError("repository-exists")
+    if remote.marker.project_id != manifest.project_id:
+        raise ProvisionHaltError("project-mismatch")
+    if remote.marker.plan_digest != plan.digest:
+        raise ProvisionHaltError("plan-mismatch")
     try:
         name = normalize_repo(remote.repo)
     except ProjectIdentityError as exc:
@@ -101,11 +131,12 @@ def apply_plan(
     manifest: ProjectManifest,
     trusted: TrustedSettings,
     request: ProvisionRequest,
-    approval: ProvisionApproval,
+    approval: ProvisionApproval | None,
     tracker: ProvisionTracker,
 ) -> ProvisionResult:
     if (
-        approval.digest != plan.digest
+        approval is None
+        or approval.digest != plan.digest
         or not isinstance(approval.approver, str)
         or approval.approver.casefold() not in {login.casefold() for login in trusted.reviewers}
     ):
@@ -132,23 +163,40 @@ def apply_plan(
     expected_id = _entry(manifest, plan.repo).repo_id
     if expected_id is not None:
         _require_unused_id(expected_id, plan.repo, manifest, trusted)
-    if tracker.get_repo(plan.repo) is not None:
-        raise ProvisionHaltError("repository-exists")
-    created = tracker.create_repo(plan.repo, plan.visibility)
-    pinned_id = _verified_id(created, plan, expected_id, manifest, trusted)
+    remote = tracker.get_repo(plan.repo)
+    if remote is None:
+        remote = tracker.create_repo(plan.repo, plan.visibility, ProvisionMarker(manifest.project_id, plan.digest))
+    pinned_id = _verified_id(remote, plan, expected_id, manifest, trusted)
 
     def verify() -> None:
         _verified_id(tracker.get_repo(plan.repo), plan, pinned_id, manifest, trusted)
 
+    branch_exists = tracker.branch_exists(plan.repo, plan.branch)
     verify()
-    tracker.create_branch(plan.repo, plan.branch)
-    for item in files:
+    if not branch_exists:
+        tracker.create_branch(plan.repo, plan.branch)
+    wanted = {item.path: RemoteFile(item.text.encode(), item.executable) for item in files}
+    existing = tracker.list_files(plan.repo, plan.branch)
+    verify()
+    if any(wanted.get(path) != remote_file for path, remote_file in existing.items()):
+        raise ProvisionHaltError("unowned-file")
+    for path, remote_file in wanted.items():
+        if path in existing:
+            continue
         verify()
-        tracker.put_file(plan.repo, plan.branch, item.path, item.text.encode(), item.executable)
+        if not tracker.create_file(plan.repo, plan.branch, path, remote_file.content, remote_file.executable):
+            if tracker.get_file(plan.repo, plan.branch, path) != remote_file:
+                raise ProvisionHaltError("unowned-file")
     for label in plan.labels:
+        has_label = tracker.has_label(plan.repo, label)
         verify()
-        tracker.create_label(plan.repo, label)
+        if not has_label:
+            tracker.create_label(plan.repo, label)
     registration = StagedRegistration(plan.repo, manifest.project_id, plan.digest, plan.registration)
+    staged = tracker.get_staged_registration(plan.repo)
     verify()
-    tracker.stage_registration(registration)
-    return ProvisionResult(pinned_id, plan.branch, tuple(item.path for item in files), plan.labels, registration)
+    if staged is None:
+        tracker.stage_registration(registration)
+    elif staged != registration:
+        raise ProvisionHaltError("registration-mismatch")
+    return ProvisionResult(pinned_id, plan.branch, tuple(wanted), plan.labels, registration)

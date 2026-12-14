@@ -590,7 +590,7 @@ def test_what_can_happen_next_lists_the_successors_of_the_current_state(tmp_path
     snapshot = _fixture(tmp_path)
     panel = _panel(_story(tmp_path, snapshot, _query(TRACKED[kind])), "next")
     assert panel and "What can happen next" in panel
-    listed = re.findall(r'<span class="to">([^<]*)</span>', panel)
+    listed = re.findall(r'<span class="tb-next-to[^"]*">([^<]*)</span>', panel)
     assert listed and set(listed) == _successors(snapshot, state) and len(listed) == len(set(listed))
 
 
@@ -602,7 +602,7 @@ def test_what_can_happen_next_lists_the_successors_of_a_shipped_ticket_s_state(t
     assert successors, state
     panel = _panel(_story(tmp_path, snapshot, _query(SHIPPED)), "next")
     assert panel and "no way out" not in panel, panel
-    assert set(re.findall(r'<span class="to">([^<]*)</span>', panel)) == successors
+    assert set(re.findall(r'<span class="tb-next-to[^"]*">([^<]*)</span>', panel)) == successors
 
 
 @needs_node

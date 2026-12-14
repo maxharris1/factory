@@ -124,7 +124,7 @@ def test_queued_nudge_from_signed_in_login_renders_you_while_others_keep_actor(t
     assert [r["text"] for r in settled_run] == [
         ["qa-approver", "delivered", "Check the cap."],
         ["other-user", "queued", "Hold on."],
-        ["qa-approver", "pause", "queued"],
+        ["qa-approver asked to pause · queued"],
     ]
 
 
@@ -200,5 +200,5 @@ def test_finished_job_renders_no_controls_and_rejected_stop_keeps_rejected_chip(
         ["frame", {"kind": "steer", "seq": 1, "actor": "qa-approver", "op": "stop", "status": "rejected"}], RUN,
     ])
     (row,) = live["steps"][-1]["run"]["rows"]
-    assert row["text"] == ["qa-approver", "stop", "rejected"]
-    assert row["chip"] == {"text": "rejected", "cls": "chip bad"}
+    assert row["text"] == ["qa-approver asked to stop · rejected"]
+    assert row["chip"] is None
