@@ -2861,6 +2861,18 @@ class Feeder:
             ).fetchone()
         return row is not None
 
+    def main_fix_branch(self, repo: str, ticket_id: str) -> str | None:
+        with self.queue.connect() as connection:
+            row = connection.execute(
+                f"SELECT item.branch FROM {FEEDER_TABLE} AS item JOIN {MAIN_FIX_TABLE} AS fix "
+                "ON fix.repo = item.repo AND CAST(fix.issue AS TEXT) = item.issue "
+                "WHERE item.repo = ? AND item.ticket_id = ?",
+                (repo.lower(), ticket_id),
+            ).fetchone()
+        if row is None or not row[0]:
+            return None
+        return str(row[0])
+
     def review_base_unless_stacked(self, ticket: TrackedTicket, head: str) -> str | None:
         number = int(ticket.pr_number) if ticket.pr_number else None
         base = ticket.factory.base_branch

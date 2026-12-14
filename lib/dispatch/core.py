@@ -83,6 +83,7 @@ from lib.dispatch.types import (
     BaseMismatch,
     Comment,
     DeviceChecks,
+    DispatchOutcome,
     Feeder,
     GrokDelivery,
     Hook,
@@ -146,6 +147,8 @@ class DispatcherBase:
         ci_rerun: Callable[[str, Sequence[str]], RerunOutcome] | None = None,
         ci_full_rerun: Callable[[str, Sequence[str]], RerunOutcome] | None = None,
         ci_base_checks: Callable[[str, str], Mapping[str, BaseCheck]] | None = None,
+        ci_proof_workflow: Callable[[str, str], tuple[int, str]] | None = None,
+        ci_dispatch: Callable[[str, int, str, str], DispatchOutcome] | None = None,
         ci_runs: Callable[[str, str], Sequence[RunJob]] | None = None,
         ci_job_log: Callable[[str, str], str] | None = None,
         ci_pool: Callable[[str], Sequence[PoolRunner]] | None = None,
@@ -218,6 +221,8 @@ class DispatcherBase:
         self.ci_rerun = ci_rerun
         self.ci_full_rerun = ci_full_rerun
         self.ci_base_checks = ci_base_checks
+        self.ci_proof_workflow = ci_proof_workflow
+        self.ci_dispatch = ci_dispatch
         self._base_checks: dict[tuple[str, str], Mapping[str, BaseCheck] | None] = {}
         self.ci_runs = ci_runs
         self.ci_job_log = ci_job_log

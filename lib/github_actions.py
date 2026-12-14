@@ -76,7 +76,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from itertools import compress
-from typing import Any, Literal
+from typing import Any
 from urllib.parse import quote
 
 from lib.dispatch.helpers import _base_mismatch
@@ -86,6 +86,7 @@ from lib.dispatch.types import (
     Cause,
     CheckRow,
     CIJobStatus,
+    DispatchOutcome,
     HttpAdapterError,
     PoolRunner,
     PullReview,
@@ -302,9 +303,6 @@ def git_patch_id(diff: str, timeout: float) -> str:
     if completed.returncode != 0 or not fields or _SHA.fullmatch(fields[0]) is None:
         raise GitHubAdapterError(f"git patch-id exited {completed.returncode} with no id")
     return fields[0]
-
-
-DispatchOutcome = Literal["requested", "ambiguous", "moved"]
 
 
 class GitHubReviewActions:
