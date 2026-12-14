@@ -22,6 +22,7 @@ from lib.feeder_gates import (
 
 EdgeKind = Literal["depends_on", "conflicts_with"]
 _MAX_ALTERNATIVES = 32
+DEFAULT_SEARCH_BUDGET = 4096
 
 
 def _require_id(name: str, value: str) -> str:
@@ -107,11 +108,33 @@ class GraphValidation:
 
 @dataclass(frozen=True)
 class ReadySet:
+    """When optimal is false, widest and its alternatives are the best safe batches found.
+
+    explored counts branching decisions across components. A component with no
+    completed batch at the limit gets one greedy pass outside the search budget.
+    """
+
     eligible: tuple[str, ...]
     widest: tuple[str, ...]
     widest_alternatives: tuple[tuple[str, ...], ...]
     blocked: dict[str, Wait]
     held: dict[str, Wait]
+    optimal: bool
+    explored: int
+
+
+@dataclass
+class _SearchBudget:
+    limit: int
+    explored: int = 0
+    exhausted: bool = False
+
+    def visit(self) -> bool:
+        if self.explored >= self.limit:
+            self.exhausted = True
+            return False
+        self.explored += 1
+        return True
 
 
 def _sccs(edges: Mapping[str, tuple[str, ...]]) -> list[tuple[str, ...]]:
@@ -440,37 +463,42 @@ class InitiativeGraph:
         base_holds: Holds,
         refs: Mapping[str, Ref],
         lines: Mapping[str, GateLines],
+        budget: _SearchBudget,
     ) -> list[tuple[str, ...]]:
         if len(component) == 1:
             return [component]
-        trial_holds = Holds(held=list(base_holds.held), policies=self.policies)
         best_size = 0
         best_sets: list[tuple[str, ...]] = []
-
-        def search(remaining: list[str], chosen: list[str]) -> None:
-            nonlocal best_size, best_sets
+        pending: list[tuple[int, tuple[str, ...], Holds]] = [(0, (), base_holds)]
+        while pending:
+            pos, chosen, holds = pending.pop()
             needed = best_size + 1 if len(best_sets) >= _MAX_ALTERNATIVES else best_size
-            if len(chosen) + len(remaining) < needed:
-                return
-            if not remaining:
+            if len(chosen) + len(component) - pos < needed:
+                continue
+            if pos == len(component):
                 if len(chosen) > best_size:
                     best_size = len(chosen)
-                    best_sets = [tuple(chosen)]
-                elif len(chosen) == best_size and len(best_sets) < _MAX_ALTERNATIVES:
-                    best_sets.append(tuple(chosen))
-                return
+                    best_sets.clear()
+                best_sets.append(chosen)
+                continue
+            if not budget.visit():
+                break
+            tid = component[pos]
+            pending.append((pos + 1, chosen, holds))
+            if holds.collision(refs[tid], lines[tid]) is None:
+                trial = Holds(held=holds.held.copy(), policies=self.policies)
+                trial.take(refs[tid], (), lines[tid])
+                pending.append((pos + 1, (*chosen, tid), trial))
 
-            first, *rest = remaining
-            trial_holds.take(refs[first], (), lines[first])
-            compatible = [item for item in rest if trial_holds.collision(refs[item], lines[item]) is None]
-            chosen.append(first)
-            search(compatible, chosen)
-            chosen.pop()
-            trial_holds.drop(refs[first])
-            search(rest, chosen)
-
-        search(list(component), [])
-        return best_sets
+        if best_sets:
+            return best_sets
+        greedy = Holds(held=base_holds.held.copy(), policies=self.policies)
+        batch = []
+        for tid in component:
+            if greedy.collision(refs[tid], lines[tid]) is None:
+                greedy.take(refs[tid], (), lines[tid])
+                batch.append(tid)
+        return [tuple(batch)]
 
     def ready_set(
         self,
@@ -478,7 +506,11 @@ class InitiativeGraph:
         done: Iterable[str] = (),
         in_flight: Iterable[str] = (),
         blocked: Iterable[str] = (),
+        search_budget: int = DEFAULT_SEARCH_BUDGET,
     ) -> ReadySet:
+        if not isinstance(search_budget, int) or search_budget < 0:
+            raise ValueError("search_budget must be a nonnegative integer")
+        budget = _SearchBudget(search_budget)
         index = self._index()
         done_set = set(done)
         in_flight_set = set(in_flight)
@@ -526,24 +558,19 @@ class InitiativeGraph:
         eligible = tuple(eligible_list)
         alternatives: list[tuple[str, ...]] = [()]
         for component in self._conflict_components(eligible, index, in_flight_set):
-            comp_sets = self._widest_component_sets(component, holds, refs, lines)
-            combined: list[tuple[str, ...]] = []
-            for prefix in alternatives:
-                for choice in comp_sets:
-                    combined.append(tuple(sorted((*prefix, *choice))))
-                    if len(combined) >= _MAX_ALTERNATIVES:
-                        break
-                if len(combined) >= _MAX_ALTERNATIVES:
-                    break
-            alternatives = combined
+            comp_sets = self._widest_component_sets(component, holds, refs, lines, budget)
+            alternatives = sorted(
+                tuple(sorted((*prefix, *choice))) for prefix in alternatives for choice in comp_sets
+            )[:_MAX_ALTERNATIVES]
 
-        widest_alternatives = tuple(sorted(set(alternatives)))
         return ReadySet(
             eligible=eligible,
-            widest=widest_alternatives[0] if widest_alternatives else (),
-            widest_alternatives=widest_alternatives,
+            widest=alternatives[0],
+            widest_alternatives=tuple(alternatives),
             blocked=blocked_waits,
             held=held_waits,
+            optimal=not budget.exhausted,
+            explored=budget.explored,
         )
 
     def format_plan(
@@ -552,9 +579,10 @@ class InitiativeGraph:
         done: Iterable[str] = (),
         in_flight: Iterable[str] = (),
         blocked: Iterable[str] = (),
+        search_budget: int = DEFAULT_SEARCH_BUDGET,
     ) -> str:
         report = self.validate()
-        ready = self.ready_set(done=done, in_flight=in_flight, blocked=blocked)
+        ready = self.ready_set(done=done, in_flight=in_flight, blocked=blocked, search_budget=search_budget)
         lines: list[str] = []
 
         deps = [
@@ -604,7 +632,8 @@ class InitiativeGraph:
                 lines.append("  (none)")
 
         lines.append(f"Eligible: {', '.join(ready.eligible) if ready.eligible else '(none)'}")
-        lines.append(f"Widest safe ready set: {', '.join(ready.widest) if ready.widest else '(none)'}")
+        label = "Widest safe ready set" if ready.optimal else "Safe ready set (optimality not proved)"
+        lines.append(f"{label}: {', '.join(ready.widest) if ready.widest else '(none)'}")
         if ready.held:
             lines.append("Held by in-flight conflicts:")
             lines.extend(f"  {tid}: {wait.reason}" for tid, wait in sorted(ready.held.items()))
@@ -621,7 +650,8 @@ def print_plan(
     done: Iterable[str] = (),
     in_flight: Iterable[str] = (),
     blocked: Iterable[str] = (),
+    search_budget: int = DEFAULT_SEARCH_BUDGET,
 ) -> str:
-    rendered = graph.format_plan(done=done, in_flight=in_flight, blocked=blocked)
+    rendered = graph.format_plan(done=done, in_flight=in_flight, blocked=blocked, search_budget=search_budget)
     print(rendered, file=sys.stdout if file is None else file)
     return rendered
