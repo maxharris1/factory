@@ -503,6 +503,9 @@ def test_outcome_allowlist_fails_closed() -> None:
         ("ready", "unknown-outcome"),
         ("verdict", "unknown-outcome"),
         ("qa", "qa-unmatched"),
+        ("qa", "qa-duplicate"),
+        ("qa", "qa-stale"),
+        ("qa", "qa-untrusted"),
         ("answers", "unknown-outcome"),
         ("answers", "answers-while-repeat-block"),
         ("answers", "no-questions"),
@@ -902,12 +905,15 @@ def test_accepted_unsuccessful_qa_and_evidence_check_verdicts_are_retained(
     qa_dir = tmp_path / "qa-fail"
     qa_dir.mkdir()
     run_qa = _approved_report_run(qa_dir)
+    [(qa_run_id, qa_attempt, qa_scope, qa_runner, qa_arm)] = run_qa.rows(
+        "SELECT run_id, attempt, scope, runner, arm FROM qa_runs ORDER BY rowid"
+    )
     qa_detail = QaDetail(
         head=QA_HEAD,
-        scope="targeted",
-        runner="claude-cloud",
-        arm="primary",
-        run_id="run-1",
+        scope=qa_scope,
+        runner=qa_runner,
+        arm=qa_arm,
+        run_id=qa_run_id,
         pr=812,
         ids=("qa-1",),
         live={"qa-1": {"criterion": "ac-1"}},
@@ -924,7 +930,7 @@ def test_accepted_unsuccessful_qa_and_evidence_check_verdicts_are_retained(
         ),
         gaps=(),
     )
-    qa_body = render_comment(None, qa_detail, qa_dec, runner="claude-cloud", attempt=1, lanes=())
+    qa_body = render_comment(None, qa_detail, qa_dec, runner=qa_runner, attempt=qa_attempt, lanes=())
     qa_comment = run_qa.post("q-fail", qa_body)
     run_qa.finish("qa", "q-fail")
     run_qa.poll(12)
@@ -1005,8 +1011,8 @@ def test_accepted_unsuccessful_qa_and_evidence_check_verdicts_are_retained(
         None,
         qa_detail,
         QaDecision(result="PASS", table=(("qa-1", "ac-1", "Verified"),), findings=(), gaps=()),
-        runner="claude-cloud",
-        attempt=1,
+        runner=qa_runner,
+        attempt=qa_attempt,
         lanes=(),
     )
     qa_pass = Comment(
