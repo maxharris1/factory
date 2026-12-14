@@ -188,7 +188,7 @@ def compare(
         for case in key
     ]
     controls = tuple(_score(score, key, rulings, control_rows) for score in binary.controls)
-    unlabeled = sorted({c for score in reviewers for c in score.binary.unlabeled} | (rulings.keys() - key.keys()))
+    unlabeled = sorted({c for score in reviewers for c in score.binary.unlabeled} | (recorded.keys() - key.keys()))
     winner, reason = _winner(reviewers, controls, unlabeled)
     return Comparison(reviewers, controls, winner, reason)
 

@@ -167,6 +167,12 @@ def test_no_reviewer_wins_when_each_lets_a_material_blocker_through():
             id="ruling-on-unknown-case",
         ),
         pytest.param(
+            {**RULINGS, "case-ghost": None},
+            _rows("a") + _rows("b", {DATA: (rc.APPROVE, [])}),
+            "unlabeled cases: case-ghost",
+            id="null-ruling-on-unknown-case",
+        ),
+        pytest.param(
             RULINGS,
             _rows("a")
             + _rows("b", {DATA: (rc.APPROVE, [])})
