@@ -10,9 +10,10 @@ import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from lib import ticket_memory
+from lib import job_detail, ticket_memory
 from lib.approve_rule import open_blocking
 from lib.approver_commands import SlashQa, SlashQaWaive, parse_slash_go, parse_slash_qa, parse_slash_qa_waive
 from lib.dispatch.constants import FINISHED_STATES, OK_UNREAD, ORCHESTRATOR, WATCHED_STATES, WORKER_KINDS
@@ -598,6 +599,165 @@ def rebuild_ticket_memory(
     return ticket_memory.record(store, claims)
 
 
+def _comment_kind_and_head(comment: Comment) -> tuple[str | None, str | None]:
+    try:
+        fields = parse_comment(comment.body).as_dict()
+    except HandoffError:
+        if parse_slash_go(comment.body) is not None:
+            return "go", None
+        return None, None
+    return fields.get("kind"), fields.get("head") or None
+
+
+def _load_ticket_decisions(
+    connection: sqlite3.Connection,
+    repo: str,
+    ticket_id: str,
+) -> dict[str, tuple[Decision, ...]]:
+    rows = connection.execute(
+        """
+        SELECT answer_id, position, question, options, choice, answerer, answered_at, url
+        FROM decisions
+        WHERE repo = ? AND ticket_id = ?
+        ORDER BY answer_id, position
+        """,
+        (repo.lower(), ticket_id),
+    ).fetchall()
+    grouped: dict[str, list[Decision]] = {}
+    for row in rows:
+        try:
+            parsed_options = json.loads(row["options"])
+        except (TypeError, ValueError):
+            parsed_options = ()
+        options = (
+            tuple(str(item) for item in parsed_options)
+            if isinstance(parsed_options, list)
+            else ()
+        )
+        answer_id = str(row["answer_id"])
+        grouped.setdefault(answer_id, []).append(
+            Decision(
+                question=str(row["question"]),
+                options=options,
+                choice=str(row["choice"]),
+                answerer=str(row["answerer"]),
+                answered_at=float(row["answered_at"]),
+                url=None if row["url"] is None else str(row["url"]),
+                answer_id=answer_id,
+                position=int(row["position"]),
+            )
+        )
+    return {answer_id: tuple(items) for answer_id, items in grouped.items()}
+
+
+def _ci_failed_checks_for(
+    connection: sqlite3.Connection,
+    repo: str,
+    ticket_id: str,
+) -> dict[str, tuple[str, ...]]:
+    rows = connection.execute(
+        """
+        SELECT id, source_comment_id, detail
+        FROM jobs
+        WHERE lower(repo) = ? AND ticket_id = ? AND action = 'fix' AND detail IS NOT NULL
+        ORDER BY created_at, rowid
+        """,
+        (repo.lower(), ticket_id),
+    ).fetchall()
+    grouped: dict[str, list[str]] = {}
+    for row in rows:
+        try:
+            loaded = job_detail.load_row(connection, str(row["id"]), row["detail"])
+        except (job_detail.JobDetailError, OSError, ValueError):
+            continue
+        detail = job_detail.as_object(loaded)
+        if detail is None:
+            continue
+        evidence = detail.get("evidence")
+        ci = evidence.get("ci") if isinstance(evidence, dict) else None
+        checks = ci.get("failed_checks") if isinstance(ci, dict) else None
+        if not isinstance(checks, list):
+            continue
+        names = [name for name in checks if isinstance(name, str) and name]
+        if names:
+            grouped.setdefault(str(row["source_comment_id"]), []).extend(names)
+    return {
+        comment_id: tuple(dict.fromkeys(names))
+        for comment_id, names in grouped.items()
+    }
+
+
+def _accepted_sources(
+    connection: sqlite3.Connection,
+    ticket: TrackedTicket,
+) -> tuple[AcceptedCommentSource, ...]:
+    rows = connection.execute(
+        """
+        SELECT comment_id, outcome FROM handled_comments
+        WHERE repo = ? AND ticket_id = ?
+        """,
+        (ticket.repo.lower(), ticket.ticket_id),
+    ).fetchall()
+    if not rows:
+        return ()
+    by_id = {comment.id: comment for comment in ticket.comments}
+    accepted_rows: list[tuple[Comment, str, str | None]] = []
+    for row in rows:
+        comment = by_id.get(str(row["comment_id"]))
+        if comment is None:
+            continue
+        kind, head = _comment_kind_and_head(comment)
+        outcome = str(row["outcome"])
+        if not is_accepted_memory_outcome(kind, outcome):
+            continue
+        accepted_rows.append((comment, outcome, head))
+    if not accepted_rows:
+        return ()
+    decisions_by_answer = _load_ticket_decisions(connection, ticket.repo, ticket.ticket_id)
+    failed_checks_by_comment = _ci_failed_checks_for(connection, ticket.repo, ticket.ticket_id)
+    accepted_rows.sort(key=lambda item: _comment_order(item[0]))
+    return tuple(
+        AcceptedCommentSource(
+            comment=comment,
+            outcome=outcome,
+            head=head,
+            decisions=decisions_by_answer.get(comment.id, ()),
+            failed_checks=failed_checks_by_comment.get(comment.id, ()),
+        )
+        for comment, outcome, head in accepted_rows
+    )
+
+
+def rebuild_from_state_db(
+    state_path: Path | str,
+    ticket: TrackedTicket,
+    *,
+    registry: ProjectIdentityRegistry,
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals | None = None,
+    store: KnowledgeStore | None = None,
+    known_receipts: ReceiptLookup | None = None,
+) -> int:
+    path = Path(state_path)
+    connection = sqlite3.connect(path)
+    connection.row_factory = sqlite3.Row
+    try:
+        sources = _accepted_sources(connection, ticket)
+    finally:
+        connection.close()
+    target = KnowledgeStore(path) if store is None else store
+    return rebuild_ticket_memory(
+        target,
+        registry,
+        ticket.repo,
+        ticket.ticket_id,
+        sources,
+        trusted_logins=trusted_logins,
+        approvals=approvals,
+        known_receipts=known_receipts,
+    )
+
+
 class CommentsMixin:
     def process(self, ticket: TrackedTicket) -> None:
         if not routing_paired():
@@ -1153,13 +1313,16 @@ class CommentsMixin:
         outcome: str,
     ) -> None:
         with self._connect() as connection:
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO handled_comments (
-                    repo, ticket_id, comment_id, outcome
-                ) VALUES (?, ?, ?, ?)
-                """,
-                (ticket.repo.lower(), ticket.ticket_id, comment_id, outcome),
+            inserted = (
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO handled_comments (
+                        repo, ticket_id, comment_id, outcome
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (ticket.repo.lower(), ticket.ticket_id, comment_id, outcome),
+                ).rowcount
+                == 1
             )
             connection.execute(
                 "DELETE FROM ci_waits WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
@@ -1168,6 +1331,56 @@ class CommentsMixin:
             self._record_handled_time(connection, ticket, comment_id, self.queue.now())
             sent = self._write_attention_outbox(connection)
         self._settle_attention(sent)
+        if inserted:
+            self._ingest_accepted_comment(ticket, comment_id, outcome)
+
+    def _memory_registry(self, ticket: TrackedTicket) -> ProjectIdentityRegistry | None:
+        project = self.wake_routes.get(ticket.repo.lower())
+        if project is None:
+            return None
+        return ProjectIdentityRegistry.from_orch_projects([project])
+
+    def _ingest_accepted_comment(
+        self,
+        ticket: TrackedTicket,
+        comment_id: str,
+        outcome: str,
+    ) -> None:
+        comment = next((item for item in ticket.comments if item.id == comment_id), None)
+        if comment is None:
+            return
+        kind, _ = _comment_kind_and_head(comment)
+        if not is_accepted_memory_outcome(kind, outcome):
+            return
+        try:
+            registry = self._memory_registry(ticket)
+            if registry is None:
+                return
+            if self.lock_ledger.spent():
+                self.lock_ledger.missed("memory_ingest")
+                return
+            with self._connect() as connection:
+                sources = _accepted_sources(connection, ticket)
+            if not sources:
+                return
+            store = KnowledgeStore(self.state_path, connect=self._connect)
+            rebuild_ticket_memory(
+                store,
+                registry,
+                ticket.repo,
+                ticket.ticket_id,
+                sources,
+                trusted_logins=self.trusted_logins,
+                approvals=self.approvals,
+            )
+        except Exception as exc:
+            if is_locked(exc):
+                self.lock_ledger.missed("memory_ingest")
+            if self.log is not None:
+                self.log(
+                    f"memory ingest: {ticket.repo}#{ticket.ticket_id} "
+                    f"comment {comment_id} failed: {type(exc).__name__}: {redact(str(exc))}"
+                )
 
     def _record_handled_time(
         self,
