@@ -1130,3 +1130,219 @@ def test_numbered_and_unnumbered_retry_lifecycle_updates_count_cost_once():
         assert report.costs.cost_usd == 3.0
         assert report.units[0].retries == 1
         assert report.units[0].status == "complete"
+
+
+def test_repair_or_hierarchy_reference_on_fallback_sibling_preserves_original_assignment():
+    def sibling(k: int, **kw: Any) -> RouteRow:
+        return _route_row(k, work_kind="sibling", parent_id=9, initiative_id="I", status="complete", **kw)
+
+    repair_on_fallback_sibling = [
+        sibling(1, at=1, assigned_route="A", executed_route="A"),
+        sibling(2, assigned_route="B", executed_route="B", fallback=True),
+        _route_row(3, work_kind="repair", repair_of=2, at=3, status="done"),
+    ]
+    for perm in itertools.permutations(repair_on_fallback_sibling):
+        unit = eval_route_units.build(perm).units[0]
+        assert unit.assigned_route == "A"
+        assert unit.executed_routes == ("A", "B")
+        assert unit.fell_back is True
+        assert unit.status == "complete"
+        assert unit.repairs == 1
+
+    repair_on_untimed_sibling = [
+        sibling(1, at=1, assigned_route="A", executed_route="A"),
+        sibling(2, assigned_route="B", executed_route="B"),
+        _route_row(3, work_kind="repair", repair_of=2, at=3, status="done"),
+    ]
+    for perm in itertools.permutations(repair_on_untimed_sibling):
+        unit = eval_route_units.build(perm).units[0]
+        assert unit.assigned_route == "A"
+
+    split_child_on_fallback_sibling = [
+        sibling(1, at=1, assigned_route="A", executed_route="A"),
+        sibling(2, assigned_route="B", executed_route="B", fallback=True),
+        _route_row(3, work_kind="split", parent_id=2, at=3, status="done"),
+    ]
+    for perm in itertools.permutations(split_child_on_fallback_sibling):
+        unit = eval_route_units.build(perm).units[0]
+        assert unit.assigned_route == "A"
+        assert unit.fell_back is True
+
+    fallback_split_parent_vs_non_fallback = [
+        _route_row(1, work_kind="primary", initiative_id="I", at=1, assigned_route="A", status="assigned"),
+        _route_row(
+            2,
+            work_kind="split-parent",
+            initiative_id="I",
+            assigned_route="B",
+            executed_route="B",
+            fallback=True,
+            status="complete",
+        ),
+    ]
+    for perm in itertools.permutations(fallback_split_parent_vs_non_fallback):
+        unit = eval_route_units.build(perm).units[0]
+        assert unit.assigned_route == "A"
+
+    unassigned_parent_with_non_fallback_child_and_fallback_root = [
+        _route_row(9, initiative_id="I", status="complete"),
+        _route_row(1, work_kind="sibling", parent_id=9, initiative_id="I", at=1, assigned_route="A", status="complete"),
+        _route_row(2, initiative_id="I", assigned_route="B", executed_route="B", fallback=True, status="complete"),
+    ]
+    for perm in itertools.permutations(unassigned_parent_with_non_fallback_child_and_fallback_root):
+        unit = eval_route_units.build(perm).units[0]
+        assert unit.assigned_route == "A"
+
+    repair_and_untimed_merge_on_fallback_sibling = [
+        sibling(1, at=1, assigned_route="A", executed_route="A", cost_usd=1),
+        sibling(2, assigned_route="B", executed_route="B", fallback=True, cost_usd=2),
+        _route_row(2, work_kind="sibling", parent_id=9, initiative_id="I", assigned_route="B", executed_route="B", status="merged", cost_usd=2),
+        _route_row(3, work_kind="repair", repair_of=2, at=3, status="done", cost_usd=0.5),
+    ]
+    for perm in itertools.permutations(repair_and_untimed_merge_on_fallback_sibling):
+        report = eval_route_units.build(perm)
+        unit = report.units[0]
+        assert unit.assigned_route == "A"
+        assert report.costs.distinct_attempts == 3
+        assert report.costs.cost_usd == 3.5
+        assert unit.retries == 0
+        assert unit.repairs == 1
+
+
+def test_untimed_lifecycle_update_omitting_fallback_counts_attempt_cost_once():
+    untimed_merge = [
+        _route_row(1, at=1, assigned_route="A", executed_route="A", status="failed", cost_usd=1),
+        _route_row(1, work_kind="retry", at=2, assigned_route="B", executed_route="B", fallback=True, status="complete", cost_usd=2),
+        _route_row(1, work_kind="retry", assigned_route="B", executed_route="B", status="merged", cost_usd=2),
+    ]
+    for perm in itertools.permutations(untimed_merge):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 2
+        assert report.costs.cost_usd == 3.0
+        assert report.units[0].assigned_route == "A"
+        assert report.units[0].executed_routes == ("A", "B")
+        assert report.units[0].retries == 1
+        assert report.units[0].status == "complete"
+
+    untimed_merge_omitting_route = [
+        _route_row(1, at=1, assigned_route="A", executed_route="A", status="failed", cost_usd=1),
+        _route_row(1, work_kind="retry", at=2, assigned_route="B", executed_route="B", fallback=True, status="complete", cost_usd=2),
+        _route_row(1, work_kind="retry", status="merged", cost_usd=2),
+    ]
+    for perm in itertools.permutations(untimed_merge_omitting_route):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 2
+        assert report.costs.cost_usd == 3.0
+        assert report.units[0].assigned_route == "A"
+        assert report.units[0].executed_routes == ("A", "B")
+        assert report.units[0].retries == 1
+        assert report.units[0].status == "complete"
+
+    both_untimed = [
+        _route_row(1, at=1, assigned_route="A", executed_route="A", status="failed", cost_usd=1),
+        _route_row(1, work_kind="retry", assigned_route="B", executed_route="B", fallback=True, status="complete", cost_usd=2),
+        _route_row(1, work_kind="retry", assigned_route="B", executed_route="B", status="merged", cost_usd=2),
+    ]
+    for perm in itertools.permutations(both_untimed):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 2
+        assert report.costs.cost_usd == 3.0
+        assert report.units[0].retries == 1
+        assert report.units[0].status == "complete"
+
+    same_timestamp_merge = [
+        _route_row(1, at=1, assigned_route="A", executed_route="A", status="failed", cost_usd=1),
+        _route_row(1, work_kind="retry", at=2, assigned_route="B", executed_route="B", fallback=True, status="complete", cost_usd=2),
+        _route_row(1, work_kind="retry", at=2, assigned_route="B", executed_route="B", status="merged", cost_usd=2),
+    ]
+    for perm in itertools.permutations(same_timestamp_merge):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 2
+        assert report.costs.cost_usd == 3.0
+        assert report.units[0].retries == 1
+        assert report.units[0].status == "complete"
+
+    implicit_fallback_untimed_merge = [
+        _route_row(1, at=1, assigned_route="A", executed_route="A", status="failed", cost_usd=1),
+        _route_row(1, at=2, assigned_route="B", executed_route="B", fallback=True, status="complete", cost_usd=2),
+        _route_row(1, assigned_route="B", executed_route="B", status="merged", cost_usd=2),
+    ]
+    for perm in itertools.permutations(implicit_fallback_untimed_merge):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 2
+        assert report.costs.cost_usd == 3.0
+        assert report.units[0].assigned_route == "A"
+        assert report.units[0].executed_routes == ("A", "B")
+        assert report.units[0].retries == 1
+        assert report.units[0].status == "complete"
+
+    untimed_abandoned_omitting_fallback = [
+        _route_row(1, at=1, assigned_route="A", executed_route="A", status="failed", cost_usd=1),
+        _route_row(1, work_kind="retry", at=2, assigned_route="B", executed_route="B", fallback=True, status="failed", cost_usd=2),
+        _route_row(1, work_kind="retry", assigned_route="B", executed_route="B", status="abandoned", cost_usd=2),
+    ]
+    for perm in itertools.permutations(untimed_abandoned_omitting_fallback):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 2
+        assert report.costs.cost_usd == 3.0
+        assert report.units[0].retries == 1
+        assert report.units[0].status == "lost"
+
+    fallback_running_then_untimed_complete_omitting_fallback = [
+        _route_row(1, at=1, assigned_route="A", executed_route="A", status="failed", cost_usd=1),
+        _route_row(1, work_kind="retry", at=2, assigned_route="B", executed_route="B", fallback=True, status="running"),
+        _route_row(1, work_kind="retry", assigned_route="B", executed_route="B", status="complete", cost_usd=2),
+    ]
+    for perm in itertools.permutations(fallback_running_then_untimed_complete_omitting_fallback):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 2
+        assert report.costs.cost_usd == 3.0
+        assert report.units[0].retries == 1
+        assert report.units[0].status == "complete"
+
+    failed_primary_then_untimed_running_fallback = [
+        _route_row(1, at=1, assigned_route="A", executed_route="A", status="failed", cost_usd=1),
+        _route_row(1, assigned_route="B", executed_route="B", fallback=True, status="running"),
+    ]
+    for perm in itertools.permutations(failed_primary_then_untimed_running_fallback):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 2
+        assert report.units[0].assigned_route == "A"
+        assert report.units[0].status == "pending"
+
+    attempt_id_then_untimed_merge_omitting_id_and_fallback = [
+        _route_row(1, attempt_id="a1", at=2, assigned_route="A", executed_route="B", fallback=True, status="complete", cost_usd=2),
+        _route_row(1, assigned_route="A", executed_route="B", status="merged", cost_usd=2),
+    ]
+    for perm in itertools.permutations(attempt_id_then_untimed_merge_omitting_id_and_fallback):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 1
+        assert report.costs.cost_usd == 2.0
+        assert report.units[0].assigned_route == "A"
+        assert report.units[0].status == "complete"
+
+    two_attempt_ids_then_untimed_merge_omitting_id = [
+        _route_row(1, attempt_id="a1", at=1, assigned_route="A", executed_route="A", status="failed", cost_usd=1),
+        _route_row(1, attempt_id="a2", at=2, assigned_route="B", executed_route="B", fallback=True, status="complete", cost_usd=2),
+        _route_row(1, assigned_route="B", executed_route="B", status="merged", cost_usd=2),
+    ]
+    for perm in itertools.permutations(two_attempt_ids_then_untimed_merge_omitting_id):
+        report = eval_route_units.build(perm)
+        assert report.costs.distinct_attempts == 2
+        assert report.costs.cost_usd == 3.0
+        assert report.units[0].assigned_route == "A"
+        assert report.units[0].executed_routes == ("A", "B")
+        assert report.units[0].retries == 1
+        assert report.units[0].status == "complete"
+
+    fallback_sibling_attempt_id_merge_omitting_id_and_fallback = [
+        _route_row(1, work_kind="sibling", parent_id=9, initiative_id="I", at=1, assigned_route="A", executed_route="A", status="merged", cost_usd=1),
+        _route_row(2, work_kind="sibling", parent_id=9, initiative_id="I", attempt_id="a2", assigned_route="B", executed_route="B", fallback=True, status="complete", cost_usd=2),
+        _route_row(2, work_kind="sibling", parent_id=9, initiative_id="I", assigned_route="B", executed_route="B", status="done", cost_usd=2),
+        _route_row(3, work_kind="split", parent_id=2, at=3, status="done", cost_usd=0.5),
+    ]
+    for perm in itertools.permutations(fallback_sibling_attempt_id_merge_omitting_id_and_fallback):
+        report = eval_route_units.build(perm)
+        assert report.units[0].assigned_route == "A"
+        assert report.costs.distinct_attempts == 3
+        assert report.costs.cost_usd == 3.5

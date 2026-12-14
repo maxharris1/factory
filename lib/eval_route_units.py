@@ -62,19 +62,19 @@ _STATUS_RANK = {
     "failed": 5,
     "timed_out": 5,
     "error": 5,
-    "cancelled": 5,
-    "canceled": 5,
-    "refused": 5,
-    "dropped": 5,
-    "abandoned": 5,
-    "lost": 5,
-    "passed": 6,
-    "done": 6,
-    "merged": 6,
-    "delivered": 6,
-    "succeeded": 6,
-    "completed": 6,
-    "complete": 6,
+    "cancelled": 6,
+    "canceled": 6,
+    "refused": 6,
+    "dropped": 6,
+    "abandoned": 6,
+    "lost": 6,
+    "passed": 7,
+    "done": 7,
+    "succeeded": 7,
+    "completed": 7,
+    "complete": 7,
+    "delivered": 8,
+    "merged": 8,
 }
 
 _UNRESOLVED_TOKENS = frozenset({"unknown", "unresolved", "missing", "none", "null", "tbd", "?"})
@@ -547,34 +547,114 @@ def _row_sort_key(row: _NormalizedRow) -> tuple[Any, ...]:
     )
 
 
-def _order_same_role_rows(rows: list[_NormalizedRow]) -> list[_NormalizedRow]:
+def _is_effective_fallback_row(
+    row: _NormalizedRow,
+    *,
+    fallback_routes: set[str],
+    fallback_min_at: float | None,
+    has_fallback_active_or_complete: bool,
+    has_fallback_lost: bool,
+    has_non_fallback_executed_lost: bool,
+) -> bool:
+    if row.fallback:
+        return True
+    if row.raw_status == "assigned":
+        return False
+    is_executed_lost = row.raw_status in _LOST_STATUSES and row.raw_status in _EXECUTED_STATUSES
+    if row.executed_route is not None:
+        if row.executed_route not in fallback_routes:
+            return False
+        if row.at is not None and fallback_min_at is not None and row.at < fallback_min_at:
+            return False
+        if is_executed_lost and not has_fallback_lost:
+            return False
+        return True
+    if row.at is not None and fallback_min_at is not None:
+        if row.at < fallback_min_at:
+            return False
+        if is_executed_lost and not has_fallback_lost:
+            return False
+        return True
+    if row.raw_status in _COMPLETE_STATUSES and has_fallback_active_or_complete:
+        return True
+    if (
+        row.raw_status in _LOST_STATUSES
+        and not is_executed_lost
+        and has_fallback_lost
+        and not has_non_fallback_executed_lost
+    ):
+        return True
+    return False
+
+
+def _annotate_tier_fallback(tier: list[_NormalizedRow]) -> list[tuple[_NormalizedRow, bool]]:
+    fallback_rows = [r for r in tier if r.fallback]
+    if not fallback_rows:
+        return [(r, False) for r in tier]
+    fallback_routes = {r.executed_route for r in fallback_rows if r.executed_route is not None}
+    fallback_min_at = min((r.at for r in fallback_rows if r.at is not None), default=None)
+    has_fallback_active_or_complete = any(
+        r.raw_status in _PENDING_STATUSES or r.raw_status in _COMPLETE_STATUSES or r.raw_status == "executed"
+        for r in fallback_rows
+    )
+    has_fallback_lost = any(r.raw_status in _LOST_STATUSES for r in fallback_rows)
+    has_non_fallback_executed_lost = any(
+        not r.fallback
+        and r.raw_status in _LOST_STATUSES
+        and r.raw_status in _EXECUTED_STATUSES
+        and (r.executed_route is None or r.executed_route not in fallback_routes)
+        for r in tier
+    )
+    return [
+        (
+            r,
+            _is_effective_fallback_row(
+                r,
+                fallback_routes=fallback_routes,
+                fallback_min_at=fallback_min_at,
+                has_fallback_active_or_complete=has_fallback_active_or_complete,
+                has_fallback_lost=has_fallback_lost,
+                has_non_fallback_executed_lost=has_non_fallback_executed_lost,
+            ),
+        )
+        for r in tier
+    ]
+
+
+def _order_same_role_rows_annotated(rows: list[_NormalizedRow]) -> list[tuple[_NormalizedRow, bool]]:
     tiers: dict[tuple[bool, int], list[_NormalizedRow]] = defaultdict(list)
     for row in rows:
         tiers[(_is_retry_row(row), row.attempt)].append(row)
-    ordered: list[_NormalizedRow] = []
+    ordered: list[tuple[_NormalizedRow, bool]] = []
     for tier_key in sorted(tiers):
-        tier = tiers[tier_key]
-        if all(row.at is not None for row in tier):
-            tier.sort(
-                key=lambda row: (
-                    row.at,
-                    row.fallback,
-                    _STATUS_RANK.get(row.raw_status, 0),
-                    _row_tiebreak_key(row),
+        annotated = _annotate_tier_fallback(tiers[tier_key])
+        if all(row.at is not None for row, _ in annotated):
+            annotated.sort(
+                key=lambda item: (
+                    item[0].at,
+                    item[1],
+                    _STATUS_RANK.get(item[0].raw_status, 0),
+                    item[0].fallback,
+                    _row_tiebreak_key(item[0]),
                 )
             )
         else:
-            tier.sort(
-                key=lambda row: (
-                    row.fallback,
-                    _STATUS_RANK.get(row.raw_status, 0),
-                    row.at is None,
-                    row.at if row.at is not None else 0.0,
-                    _row_tiebreak_key(row),
+            annotated.sort(
+                key=lambda item: (
+                    item[1],
+                    _STATUS_RANK.get(item[0].raw_status, 0),
+                    item[0].at is None,
+                    item[0].at if item[0].at is not None else 0.0,
+                    item[0].fallback,
+                    _row_tiebreak_key(item[0]),
                 )
             )
-        ordered.extend(tier)
+        ordered.extend(annotated)
     return ordered
+
+
+def _order_same_role_rows(rows: list[_NormalizedRow]) -> list[_NormalizedRow]:
+    return [row for row, _ in _order_same_role_rows_annotated(rows)]
 
 
 def _latest_work_status(rows: list[_NormalizedRow]) -> UnitStatus:
@@ -893,24 +973,24 @@ def _starts_new_anonymous_attempt(prev_events: list[_NormalizedRow], event: _Nor
     prev = prev_events[-1]
     if _is_retry_row(event) != _is_retry_row(prev):
         return True
+    prev_routes = {e.executed_route for e in prev_events if e.executed_route is not None}
+    route_conflict = (
+        event.executed_route is not None and bool(prev_routes) and event.executed_route not in prev_routes
+    )
     prev_has_usage = any(_row_has_any_usage(e) for e in prev_events)
     event_has_usage = _row_has_any_usage(event)
     prev_has_positive_usage = any(_row_has_positive_usage(e) for e in prev_events)
     event_has_positive_usage = _row_has_positive_usage(event)
+    prev_any_fallback = any(e.fallback for e in prev_events)
     same_timestamp = prev.at is not None and event.at is not None and prev.at == event.at
     if prev.raw_status in _LOST_STATUSES:
         if event.raw_status not in _LOST_STATUSES:
             return True
-        if event.fallback and not prev.fallback:
+        if route_conflict:
             return True
         if (
-            event.executed_route is not None
-            and prev.executed_route is not None
-            and event.executed_route != prev.executed_route
-        ):
-            return True
-        if (
-            event.raw_status in _EXECUTED_STATUSES
+            any(e.raw_status in _EXECUTED_STATUSES for e in prev_events)
+            and event.raw_status in _EXECUTED_STATUSES
             and prev_has_usage
             and event_has_usage
             and not same_timestamp
@@ -920,18 +1000,30 @@ def _starts_new_anonymous_attempt(prev_events: list[_NormalizedRow], event: _Nor
     if prev.raw_status in _COMPLETE_STATUSES:
         if event.raw_status not in _COMPLETE_STATUSES:
             return True
-        if event.fallback and not prev.fallback:
-            return True
-        if (
-            event.executed_route is not None
-            and prev.executed_route is not None
-            and event.executed_route != prev.executed_route
-        ):
+        if route_conflict:
             return True
         return False
-    if prev_has_positive_usage and event_has_positive_usage and event.fallback and not prev.fallback:
-        return True
+    if prev_has_positive_usage and event_has_positive_usage:
+        if route_conflict:
+            return True
+        if event.fallback and not prev_any_fallback and not (
+            event.executed_route is not None and event.executed_route in prev_routes
+        ):
+            return True
     return False
+
+
+def _can_join_attempt_id(base_events: list[_NormalizedRow], row: _NormalizedRow) -> bool:
+    combined = _order_same_role_rows([*base_events, row])
+    for idx in range(1, len(combined)):
+        if _starts_new_anonymous_attempt(combined[:idx], combined[idx]):
+            return False
+    for attr in ("cost_usd", "tokens", "active_seconds", "queue_seconds"):
+        try:
+            _merge_metric(combined, attr)
+        except EvalRouteUnitsError:
+            return False
+    return True
 
 
 def _merge_metric(events: list[_NormalizedRow], attr: str) -> Any:
@@ -960,14 +1052,17 @@ def _summarize_attempts(rows: list[_NormalizedRow]) -> list[_AttemptSummary]:
             anon_rows.append(row)
 
     numbered_ids: dict[tuple[str, str, int], set[str]] = defaultdict(set)
+    role_attempt_ids: dict[tuple[str, str, bool, int], set[str]] = defaultdict(set)
     explicitly_numbered_roles: set[tuple[str, str]] = set()
     for attempt_id, events in by_id.items():
         for event in events:
+            role_key = (event.work_key or "", event.role or "")
+            role_attempt_ids[(role_key[0], role_key[1], _is_retry_row(event), event.attempt)].add(attempt_id)
             if event.attempt > 1:
-                role_key = (event.work_key or "", event.role or "")
                 explicitly_numbered_roles.add(role_key)
                 numbered_ids[(role_key[0], role_key[1], event.attempt)].add(attempt_id)
 
+    base_events_by_id = {attempt_id: list(events) for attempt_id, events in by_id.items()}
     by_anon: dict[tuple[str, str, int], list[_NormalizedRow]] = defaultdict(list)
     for row in anon_rows:
         role_key = (row.work_key or "", row.role or "")
@@ -977,6 +1072,13 @@ def _summarize_attempts(rows: list[_NormalizedRow]) -> list[_AttemptSummary]:
             if matching_ids is not None and len(matching_ids) == 1:
                 by_id[next(iter(matching_ids))].append(row)
                 continue
+        else:
+            matching_ids = role_attempt_ids.get((role_key[0], role_key[1], _is_retry_row(row), row.attempt))
+            if matching_ids:
+                compatible = [aid for aid in matching_ids if _can_join_attempt_id(base_events_by_id[aid], row)]
+                if len(compatible) == 1:
+                    by_id[compatible[0]].append(row)
+                    continue
         by_anon[(role_key[0], role_key[1], row.attempt)].append(row)
 
     grouped_attempts: list[tuple[tuple[str, ...], list[_NormalizedRow]]] = []
@@ -997,11 +1099,11 @@ def _summarize_attempts(rows: list[_NormalizedRow]) -> list[_AttemptSummary]:
                 has_numbered_retries
                 and not _is_retry_row(event)
                 and not _is_retry_row(chunks[-1][-1])
-                and not (event.fallback and not chunks[-1][-1].fallback)
+                and not (chunks[-1][-1].raw_status in _LOST_STATUSES and event.raw_status not in _LOST_STATUSES)
                 and not (
                     event.executed_route is not None
-                    and chunks[-1][-1].executed_route is not None
-                    and event.executed_route != chunks[-1][-1].executed_route
+                    and any(e.executed_route is not None for e in chunks[-1])
+                    and event.executed_route not in {e.executed_route for e in chunks[-1] if e.executed_route is not None}
                 )
             ):
                 chunks[-1].append(event)
@@ -1094,15 +1196,13 @@ def _sum_attempt_costs(attempts: list[_AttemptSummary]) -> CostTotals:
     )
 
 
-def _select_original_assignment(rows: list[_NormalizedRow]) -> tuple[str | None, str | None]:
+def _select_original_assignment(
+    rows: list[_NormalizedRow],
+    by_work: Mapping[str, list[_NormalizedRow]],
+) -> tuple[str | None, str | None]:
     candidates = [row for row in rows if row.assigned_route is not None or row.assigned_arm is not None]
     if not candidates:
         return None, None
-
-    by_work: dict[str, list[_NormalizedRow]] = defaultdict(list)
-    for row in rows:
-        if row.work_key is not None:
-            by_work[row.work_key].append(row)
 
     present_keys = set(by_work)
     work_is_repair: dict[str, bool] = {}
@@ -1113,30 +1213,33 @@ def _select_original_assignment(rows: list[_NormalizedRow]) -> tuple[str | None,
     for wk, members in by_work.items():
         work_is_repair[wk] = any(_is_repair_row(r) for r in members)
         work_is_split_parent[wk] = any(r.work_kind in _SPLIT_PARENT_KINDS for r in members)
+
+    for wk, members in by_work.items():
         has_present = False
-        for r in members:
-            if r.parent_id is not None and r.parent_id != wk:
-                referenced_parents.add(r.parent_id)
-                if r.parent_id in present_keys:
-                    has_present = True
-            if r.repair_of is not None and r.repair_of != wk:
-                referenced_parents.add(r.repair_of)
-                if r.repair_of in present_keys:
-                    has_present = True
+        if not work_is_repair[wk]:
+            for r in members:
+                if r.parent_id is not None and r.parent_id != wk:
+                    referenced_parents.add(r.parent_id)
+                    if r.parent_id in present_keys:
+                        has_present = True
+        else:
+            for r in members:
+                if r.repair_of is not None and r.repair_of != wk and work_is_repair.get(r.repair_of, False):
+                    referenced_parents.add(r.repair_of)
+                    if r.repair_of in present_keys:
+                        has_present = True
         work_has_present_parent[wk] = has_present
 
     by_attempt_group: dict[tuple[Any, ...], list[_NormalizedRow]] = defaultdict(list)
     for row in candidates:
-        if row.attempt_id is not None:
-            group_key: tuple[Any, ...] = ("id", row.attempt_id)
-        else:
-            group_key = ("work", row.work_key or "", row.role or "", _is_retry_row(row), row.attempt)
+        group_key: tuple[Any, ...] = (row.work_key or "", row.role or "", _is_retry_row(row), row.attempt)
         by_attempt_group[group_key].append(row)
 
     grouped_candidates: list[_AssignmentCandidate] = []
     for group_rows in by_attempt_group.values():
-        ordered = _order_same_role_rows(group_rows)
-        first = ordered[0]
+        ordered_annotated = _order_same_role_rows_annotated(group_rows)
+        ordered = [row for row, _ in ordered_annotated]
+        first, first_fallback = ordered_annotated[0]
         wk = first.work_key or ""
         grouped_candidates.append(
             _AssignmentCandidate(
@@ -1146,7 +1249,7 @@ def _select_original_assignment(rows: list[_NormalizedRow]) -> tuple[str | None,
                 has_present_parent=work_has_present_parent.get(wk, False),
                 is_retry=_is_retry_row(first),
                 attempt=first.attempt,
-                fallback=first.fallback,
+                fallback=first_fallback,
                 status_rank=_STATUS_RANK.get(first.raw_status, 0),
                 at=first.at,
                 assigned_route=next((r.assigned_route for r in ordered if r.assigned_route is not None), None),
@@ -1167,6 +1270,8 @@ def _select_original_assignment(rows: list[_NormalizedRow]) -> tuple[str | None,
                     cand.at,
                     cand.fallback,
                     not cand.work_is_split_parent,
+                    not cand.is_referenced_parent,
+                    cand.has_present_parent,
                     cand.status_rank,
                     cand.tiebreak,
                 )
@@ -1174,10 +1279,10 @@ def _select_original_assignment(rows: list[_NormalizedRow]) -> tuple[str | None,
         else:
             tier.sort(
                 key=lambda cand: (
+                    cand.fallback,
                     not cand.work_is_split_parent,
                     not cand.is_referenced_parent,
                     cand.has_present_parent,
-                    cand.fallback,
                     cand.status_rank,
                     cand.at is None,
                     cand.at if cand.at is not None else 0.0,
@@ -1197,7 +1302,12 @@ def _select_original_assignment(rows: list[_NormalizedRow]) -> tuple[str | None,
 
 def _build_unit(project: str, allocation_key: str, rows: list[_NormalizedRow]) -> RouteUnit:
     ordered = sorted(rows, key=_row_sort_key)
-    assigned_route, assigned_arm = _select_original_assignment(ordered)
+    by_work: dict[str, list[_NormalizedRow]] = defaultdict(list)
+    for row in ordered:
+        assert row.work_key is not None
+        by_work[row.work_key].append(row)
+
+    assigned_route, assigned_arm = _select_original_assignment(ordered, by_work)
     assigned = (
         assigned_route is not None
         or assigned_arm is not None
@@ -1210,11 +1320,6 @@ def _build_unit(project: str, allocation_key: str, rows: list[_NormalizedRow]) -
     fell_back = any(row.fallback for row in ordered) or (
         assigned_route is not None and any(route != assigned_route for route in executed_routes)
     )
-
-    by_work: dict[str, list[_NormalizedRow]] = defaultdict(list)
-    for row in ordered:
-        assert row.work_key is not None
-        by_work[row.work_key].append(row)
 
     split_parents = {
         work_key
