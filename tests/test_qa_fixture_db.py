@@ -561,3 +561,96 @@ def test_evidence_has_only_approved_fields(tmp_path: Path, env: dict[str, str]) 
     with pytest.raises(FixtureRefused, match="production target"):
         prod = {**env, "ORCH_STATE_DIR": str(tmp_path / "prod")}
         write_evidence(handle, good, tmp_path / "prod" / "ev.json", env=prod)
+
+
+def test_compare_ignores_order_ties_between_distinct_values(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    with open_readwrite(handle, env=env) as conn:
+        conn.execute("CREATE TABLE names (v TEXT COLLATE NOCASE, n)")
+        conn.executemany("INSERT INTO names VALUES (?, ?)", [("A", 1), ("a", 1.0), ("b", 2), ("B", 2.0)])
+        conn.commit()
+    before = aggregate(handle, env=env)
+    listed = rows(handle, "names", env=env)
+
+    with open_readwrite(handle, env=env) as conn:
+        conn.execute("CREATE INDEX by_value ON names(v DESC, n DESC)")
+        conn.commit()
+
+    assert compare(before, aggregate(handle, env=env)) == {}
+    assert rows(handle, "names", env=env) == listed
+    assert evidence(handle, before, aggregate(handle, env=env))["tables"]["names"]["changed"] is False
+
+
+def test_evidence_refuses_table_names_that_are_not_lane_tables(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed(handle, env, "private row")
+    snapshot(handle, env=env)
+    stats = aggregate(handle, env=env)
+    dest = tmp_path / "ev.json"
+
+    for key in (str(handle.db), str(handle.root), "private row", "private_row", "fixture.db"):
+        record = evidence(handle, stats, stats)
+        record["tables"][key] = record["tables"].pop("rows")
+        with pytest.raises(FixtureRefused, match="unapproved evidence"):
+            write_evidence(handle, record, dest, env=env)
+        assert not dest.exists()
+
+    with open_readwrite(handle, env=env) as conn:
+        conn.execute('CREATE TABLE "/mnt/fixture/lane.db" (x)')
+        conn.commit()
+    pathlike = aggregate(handle, env=env)
+    with pytest.raises(FixtureRefused, match="unapproved evidence"):
+        write_evidence(handle, evidence(handle, stats, pathlike), dest, env=env)
+    assert not dest.exists()
+
+    with open_readwrite(handle, env=env) as conn:
+        conn.execute('DROP TABLE "/mnt/fixture/lane.db"')
+        conn.execute("DROP TABLE rows")
+        conn.execute("CREATE TABLE added (x)")
+        conn.commit()
+    write_evidence(handle, evidence(handle, stats, aggregate(handle, env=env)), dest, env=env)
+    assert json.loads(dest.read_text())["tables"] == {
+        "added": {"before_rows": None, "after_rows": 0, "changed": True},
+        "rows": {"before_rows": 1, "after_rows": None, "changed": True},
+    }
+
+
+def test_evidence_cannot_overwrite_lane_state(tmp_path: Path, env: dict[str, str]) -> None:
+    a = _lane(tmp_path, env, "lane-a")
+    b = _lane(tmp_path, env, "lane-b")
+    _seed(a, env, "from-a")
+    _seed(b, env, "from-b")
+    snapshot(a, env=env)
+    snapshot(b, env=env)
+    a0, b0 = aggregate(a, env=env), aggregate(b, env=env)
+    files = {p: p.read_bytes() for h in (a, b) for p in h.root.iterdir()}
+    record = evidence(a, a0, a0)
+
+    outside = tmp_path / "out"
+    outside.mkdir()
+    (outside / "into-b").symlink_to(b.root)
+    (outside / "b.db").symlink_to(b.db)
+    targets = [
+        a.db,
+        b.db,
+        *[p for p in files if p.name != MARKER_NAME],
+        a.root / "ev.json",
+        b.root / "ev.json",
+        b.root / MARKER_NAME,
+        outside / "into-b" / "ev.json",
+        outside / "b.db",
+        outside / MARKER_NAME,
+        outside,
+    ]
+    for dest in targets:
+        with pytest.raises(FixtureRefused):
+            write_evidence(a, record, dest, env=env)
+
+    assert {p: p.read_bytes() for h in (a, b) for p in h.root.iterdir()} == files
+    assert not (outside / MARKER_NAME).exists()
+    restore(a, env=env)
+    assert (aggregate(a, env=env), aggregate(b, env=env)) == (a0, b0)
+
+    write_evidence(a, record, outside / "ev.json", env=env)
+    write_evidence(a, record, outside / "ev.json", env=env)
+    assert json.loads((outside / "ev.json").read_text())["lane"] == "lane-a"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 import tempfile
@@ -20,6 +21,7 @@ MARKER_NAME = ".fixture-lane.json"
 ROWS_CAP = 100
 _EVIDENCE_KEYS = frozenset({"lane", "run_id", "tables"})
 _EVIDENCE_TABLE_KEYS = frozenset({"before_rows", "after_rows", "changed"})
+_EVIDENCE_TABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _MARKER_CAP = 4096
 _SIDECARS = ("-wal", "-shm", "-journal")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -156,23 +158,22 @@ def rows(
         sql = f"SELECT {cols} FROM {_quote(table)}"
         if where:
             sql += " WHERE " + " AND ".join(f"{_quote(name)} IS ?" for name in where)
-        sql += f" ORDER BY {cols} LIMIT ?"
+        sql += f" ORDER BY {_order_by(selected)} LIMIT ?"
         cursor = conn.execute(sql, [*where.values(), min(max(limit, 1), ROWS_CAP)])
         return [dict(zip(selected, row)) for row in cursor]
 
 
 def aggregate(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> dict[str, TableStat]:
-    """The digest makes an UPDATE that keeps the row count show as a change."""
+    """The digest makes an UPDATE that keeps the row count show as a change.
+    Rows are digested in sorted order of their Python values, so collation and
+    index order cannot change it."""
     stats = {}
     with open_readonly(handle, env=env) as conn:
         for table in _tables(conn):
             cols = ", ".join(map(_quote, _columns(conn, table)))
-            digest = hashlib.sha256()
-            count = 0
-            for row in conn.execute(f"SELECT {cols} FROM {_quote(table)} ORDER BY {cols}"):
-                digest.update(repr(row).encode() + b"\n")
-                count += 1
-            stats[table] = TableStat(count, digest.hexdigest())
+            lines = sorted(repr(row).encode() for row in conn.execute(f"SELECT {cols} FROM {_quote(table)}"))
+            digest = hashlib.sha256(b"".join(line + b"\n" for line in lines))
+            stats[table] = TableStat(len(lines), digest.hexdigest())
     return stats
 
 
@@ -210,13 +211,58 @@ def write_evidence(
     *,
     env: Mapping[str, str] | None = None,
 ) -> None:
-    """Refuses any record beyond the approved counts."""
+    """Refuses any record beyond the approved counts for tables of the lane
+    database or its baseline, and any `dest` inside a lane root."""
     env = os.environ if env is None else env
     _verify(handle, env)
     _check_evidence(handle, record)
+    known = set(tables(handle, env=env)) | _baseline_tables(handle)
+    unknown = sorted(set(record["tables"]) - known)
+    if unknown:
+        raise FixtureRefused(f"unapproved evidence: {len(unknown)} table entries name no lane table")
     dest = Path(os.path.abspath(dest))
     _check_not_production((dest,), env)
-    dest.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    _write_outside_lanes(dest, json.dumps(record, sort_keys=True))
+
+
+def _baseline_tables(handle: LaneHandle) -> set[str]:
+    baseline, exists = _baseline(handle)
+    if not exists:
+        return set()
+    conn = sqlite3.connect(baseline.as_uri() + "?mode=ro", uri=True)
+    try:
+        conn.set_authorizer(_read_only)
+        return set(_tables(conn))
+    finally:
+        conn.close()
+
+
+def _write_outside_lanes(dest: Path, text: str) -> None:
+    """Writes through a no-follow descriptor to a singly linked file whose real
+    directory is in no lane root, so no lane's database, baseline or marker
+    can be overwritten."""
+    if dest.name in ("", MARKER_NAME):
+        raise FixtureRefused(f"no isolation: evidence {dest} would be a lane marker")
+    parent = Path(os.path.realpath(dest.parent))
+    for directory in (parent, *parent.parents):
+        if _entry_exists(directory / MARKER_NAME):
+            raise FixtureRefused(f"no isolation: evidence {dest} is inside lane root {directory}")
+    try:
+        dir_fd = os.open(parent, _DIR_FLAGS)
+    except OSError:
+        raise FixtureRefused(f"no isolation: evidence directory {parent} is missing or not a directory") from None
+    try:
+        fd = os.open(dest.name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
+    except OSError:
+        raise FixtureRefused(f"no isolation: evidence {dest} is a symlink or cannot be opened") from None
+    finally:
+        os.close(dir_fd)
+    with open(fd, "w", encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+            raise FixtureRefused(f"no isolation: evidence {dest} is not a singly linked regular file")
+        handle.truncate()
+        handle.write(text)
 
 
 def _check_evidence(handle: LaneHandle, record: Mapping[str, object]) -> None:
@@ -228,7 +274,9 @@ def _check_evidence(handle: LaneHandle, record: Mapping[str, object]) -> None:
     if not isinstance(entries, Mapping):
         raise FixtureRefused("unapproved evidence: tables is not a mapping")
     for name, entry in entries.items():
-        if not (isinstance(name, str) and isinstance(entry, Mapping) and set(entry) == _EVIDENCE_TABLE_KEYS):
+        if not (isinstance(name, str) and _EVIDENCE_TABLE_NAME.fullmatch(name)):
+            raise FixtureRefused("unapproved evidence: a table name is not a plain identifier")
+        if not (isinstance(entry, Mapping) and set(entry) == _EVIDENCE_TABLE_KEYS):
             raise FixtureRefused(f"unapproved evidence: table entry {name!r}")
         counts_ok = all(entry[key] is None or type(entry[key]) is int for key in ("before_rows", "after_rows"))
         if not (counts_ok and type(entry["changed"]) is bool):
@@ -264,6 +312,12 @@ def _tables(conn: sqlite3.Connection) -> list[str]:
 def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
     # pragma_table_info is denied by the read-only authorizer.
     return [col[0] for col in conn.execute(f"SELECT * FROM {_quote(table)} LIMIT 0").description]
+
+
+def _order_by(columns: list[str]) -> str:
+    """Binary collation and storage class break ties that a column's own
+    collation or numeric equality would leave to index order."""
+    return ", ".join(f"{_quote(c)} COLLATE BINARY, typeof({_quote(c)})" for c in columns)
 
 
 def _quote(identifier: str) -> str:
