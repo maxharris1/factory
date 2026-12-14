@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast, get_args
@@ -180,7 +180,14 @@ def _parse_gap(raw: object, context: str) -> Gap:
     return Gap(kind=cast(GapKind, kind), scenario=scenario, lane=lane, detail=detail)
 
 
-def _parse_classified_run(raw: object, context: str) -> tuple[eval_qa_attribution.ClassifiedRun, bool]:
+@dataclass(frozen=True)
+class _ParsedRun:
+    run: eval_qa_attribution.ClassifiedRun
+    audit_unknown: bool
+    raw_result: Literal["PASS", "FAIL", "PARTIAL", "BLOCKED"] | None
+
+
+def _parse_classified_run(raw: object, context: str) -> _ParsedRun:
     if not isinstance(raw, Mapping):
         raise ExperimentReportError(f"{context} must be an object")
     identity = _parse_identity(raw.get("identity"), context)
@@ -190,6 +197,7 @@ def _parse_classified_run(raw: object, context: str) -> tuple[eval_qa_attributio
     result = raw.get("result")
     if result not in _ALLOWED_RUN_RESULTS:
         raise ExperimentReportError(f"{context}.result {result!r} is invalid")
+    raw_result = cast(Literal["PASS", "FAIL", "PARTIAL", "BLOCKED"] | None, result)
     raw_scenarios = raw.get("scenarios")
     if not isinstance(raw_scenarios, Mapping):
         raise ExperimentReportError(f"{context}.scenarios must be a mapping")
@@ -228,15 +236,16 @@ def _parse_classified_run(raw: object, context: str) -> tuple[eval_qa_attributio
         audit_val = gaps if gaps else "clean"
     else:
         raise ExperimentReportError(f"{context}.audit must be 'clean', 'unknown', null, or a list of gaps")
-    return (
-        eval_qa_attribution.ClassifiedRun(
+    return _ParsedRun(
+        run=eval_qa_attribution.ClassifiedRun(
             identity=identity,
             runner=runner,
             result=cast(Literal["PASS", "FAIL", "PARTIAL", "BLOCKED"] | None, result),
             scenarios=scenarios,
             audit=audit_val,
         ),
-        audit_unknown,
+        audit_unknown=audit_unknown,
+        raw_result=raw_result,
     )
 
 
@@ -273,31 +282,101 @@ def _count_dict(count: eval_qa_attribution.Count, *, include_rate: bool) -> dict
     return out
 
 
-def _count_unknown_audit_runs(
-    parsed_runs: Sequence[tuple[eval_qa_attribution.ClassifiedRun, bool]],
+def _matching_ruling_result(
+    run: eval_qa_attribution.ClassifiedRun,
+    rulings: Sequence[eval_qa_attribution.OperatorRuling],
+) -> Literal["PASS", "FAIL"] | None:
+    for ruling in rulings:
+        identity = ruling.identity
+        if (
+            identity.head != run.identity.head
+            or identity.base_commit != run.identity.base_commit
+            or not identity.head.startswith(identity.current_head)
+            or identity.base_commit.startswith(identity.current_head)
+        ):
+            continue
+        operator = ruling.ruled_by.strip().lower()
+        if not operator or operator == run.runner.lower():
+            continue
+        return ruling.result
+    return None
+
+
+def _analyze_attribution_uncertainty(
+    parsed_runs: Sequence[_ParsedRun],
+    rulings: Sequence[eval_qa_attribution.OperatorRuling],
     filters: Mapping[str, str | None],
-) -> int:
-    by_key: dict[tuple[str, str], list[tuple[eval_qa_attribution.ClassifiedRun, bool]]] = {}
-    for run, audit_unknown in parsed_runs:
-        key = (run.identity.repo.lower(), run.identity.run_id)
-        by_key.setdefault(key, []).append((run, audit_unknown))
-    count = 0
-    for (repo, _run_id), group in by_key.items():
-        first = group[0][0]
+    report: eval_qa_attribution.Report,
+) -> tuple[int, dict[str, tuple[float, float]]]:
+    by_ruling_key: dict[tuple[str, str], list[eval_qa_attribution.OperatorRuling]] = {}
+    for ruling in rulings:
+        key = (ruling.identity.repo.lower(), ruling.identity.run_id)
+        by_ruling_key.setdefault(key, []).append(ruling)
+
+    by_key: dict[tuple[str, str], list[_ParsedRun]] = {}
+    for item in parsed_runs:
+        key = (item.run.identity.repo.lower(), item.run.identity.run_id)
+        by_key.setdefault(key, []).append(item)
+
+    unknown_audit_runs = 0
+    fp_add_true = fp_add_false = fp_either = 0
+    ff_add_true = ff_add_false = ff_either = 0
+
+    for (repo, run_id), group in sorted(by_key.items()):
+        first = group[0].run
         if filters["runner"] is not None and filters["runner"] != first.runner:
             continue
         if filters["project"] is not None and filters["project"].lower() != repo:
             continue
-        if any(run.moved for run, _ in group):
+        if any(item.run.moved for item in group):
             continue
         if filters["scenario"] is not None and not any(
-            filters["scenario"] in run.scenarios or any(gap.scenario == filters["scenario"] for gap in run.gaps)
-            for run, _ in group
+            filters["scenario"] in item.run.scenarios
+            or any(gap.scenario == filters["scenario"] for gap in item.run.gaps)
+            for item in group
         ):
             continue
-        if any(audit_unknown for _, audit_unknown in group):
-            count += 1
-    return count
+
+        expected = _matching_ruling_result(first, by_ruling_key.get((repo, run_id), ()))
+        if any(item.audit_unknown for item in group):
+            unknown_audit_runs += 1
+            raw_results = {item.raw_result for item in group if item.audit_unknown}
+            if "PASS" in raw_results or None in raw_results:
+                if expected == "FAIL":
+                    fp_add_true += 1
+                elif expected == "PASS":
+                    fp_add_false += 1
+                else:
+                    fp_either += 1
+            if "FAIL" in raw_results or None in raw_results:
+                if expected == "PASS":
+                    ff_add_true += 1
+                elif expected == "FAIL":
+                    ff_add_false += 1
+                else:
+                    ff_either += 1
+        elif expected is None and not any(item.run.gaps for item in group):
+            if first.result == "PASS":
+                fp_either += 1
+            elif first.result == "FAIL":
+                ff_either += 1
+
+    bounds: dict[str, tuple[float, float]] = {}
+    fp = report.false_passes
+    if fp.denominator > 0:
+        bounds["false_pass_rate"] = (
+            fp.numerator / (fp.denominator + fp_add_false + fp_either),
+            (fp.numerator + fp_add_true + fp_either) / (fp.denominator + fp_add_true + fp_either),
+        )
+        bounds["false_passes"] = (float(fp.numerator), float(fp.numerator + fp_add_true + fp_either))
+    ff = report.false_failures
+    if ff.denominator > 0:
+        bounds["false_failure_rate"] = (
+            ff.numerator / (ff.denominator + ff_add_false + ff_either),
+            (ff.numerator + ff_add_true + ff_either) / (ff.denominator + ff_add_true + ff_either),
+        )
+        bounds["false_failures"] = (float(ff.numerator), float(ff.numerator + ff_add_true + ff_either))
+    return unknown_audit_runs, bounds
 
 
 def _serialize_attribution_report(
@@ -333,7 +412,9 @@ def _serialize_attribution_report(
     }
 
 
-def _evaluate_attribution(data: Mapping[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any], str | None]:
+def _evaluate_attribution(
+    data: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any], str | None, dict[str, dict[str, tuple[float, float]]]]:
     if data is None:
         empty = {
             "provided": False,
@@ -356,7 +437,7 @@ def _evaluate_attribution(data: Mapping[str, Any] | None) -> tuple[dict[str, Any
             "filters": {"runner": None, "project": None, "scenario": None},
             "sha256": None,
         }
-        return empty, measured, None
+        return empty, measured, None, {}
 
     extra = sorted(set(data.keys()) - _ATTRIBUTION_TOP_KEYS)
     if extra:
@@ -384,6 +465,7 @@ def _evaluate_attribution(data: Mapping[str, Any] | None) -> tuple[dict[str, Any
     ]
 
     arms_out: dict[str, dict[str, Any] | None] = {}
+    arm_bounds: dict[str, dict[str, tuple[float, float]]] = {}
     canonical_payload: dict[str, Any] = {"filters": filters, "arms": {}}
     for arm in ARMS:
         raw_arm = data.get(arm)
@@ -398,7 +480,7 @@ def _evaluate_attribution(data: Mapping[str, Any] | None) -> tuple[dict[str, Any
         if not isinstance(raw_runs, list) or not isinstance(raw_rulings, list):
             raise ExperimentReportError(f"attribution.{arm}.runs and rulings must be lists")
         parsed_runs = [_parse_classified_run(r, f"attribution.{arm}.runs[{i}]") for i, r in enumerate(raw_runs)]
-        runs = [run for run, _ in parsed_runs]
+        runs = [item.run for item in parsed_runs]
         rulings = [
             *shared_rulings,
             *(_parse_operator_ruling(r, f"attribution.{arm}.rulings[{i}]") for i, r in enumerate(raw_rulings)),
@@ -413,10 +495,11 @@ def _evaluate_attribution(data: Mapping[str, Any] | None) -> tuple[dict[str, Any
             )
         except ValueError as exc:
             raise ExperimentReportError(f"attribution.{arm}: {exc}") from None
-        unknown_audit_runs = _count_unknown_audit_runs(parsed_runs, filters)
+        unknown_audit_runs, bounds = _analyze_attribution_uncertainty(parsed_runs, rulings, filters, built)
         serialized = _serialize_attribution_report(built, unknown_audit_runs=unknown_audit_runs)
         arms_out[arm] = serialized
-        canonical_payload["arms"][arm] = serialized
+        arm_bounds[arm] = bounds
+        canonical_payload["arms"][arm] = {"report": serialized, "bounds": bounds}
 
     digest = _canonical_sha256(canonical_payload)
     base, treat = arms_out["baseline"], arms_out["treatment"]
@@ -466,7 +549,7 @@ def _evaluate_attribution(data: Mapping[str, Any] | None) -> tuple[dict[str, Any
         "filters": filters,
         "sha256": digest,
     }
-    return section, measured, digest
+    return section, measured, digest, arm_bounds
 
 
 def _tally_dict(tally: eval_recovery.Tally) -> dict[str, int | float]:
@@ -708,6 +791,15 @@ def _attribution_metric_value(arm_section: Mapping[str, Any] | None, metric: str
     return None
 
 
+def _attribution_metric_bounds(
+    arm_bounds: Mapping[str, tuple[float, float]] | None, metric: str
+) -> tuple[float, float] | None:
+    if arm_bounds is None:
+        return None
+    canonical = _ATTRIBUTION_METRIC_ALIASES.get(metric)
+    return None if canonical is None else arm_bounds.get(canonical)
+
+
 def _recovery_metric_value(arm_section: Mapping[str, Any] | None, metric: str) -> float | None:
     if arm_section is None or not arm_section.get("measured"):
         return None
@@ -717,28 +809,44 @@ def _recovery_metric_value(arm_section: Mapping[str, Any] | None, metric: str) -
     return _finite_number(arm_section["total"].get(canonical))
 
 
+def _guardrail_breaches(comparator: str, value: float, threshold: float) -> bool:
+    return (value < threshold) if comparator == "min" else (value > threshold)
+
+
 def _evaluate_arm_guardrail(
     guard: SafetyMetric,
     base_val: float | None,
     treat_val: float | None,
     source: str,
+    *,
+    base_bounds: tuple[float, float] | None = None,
+    treat_bounds: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     missing = {
         "baseline": 0 if base_val is not None else 1,
         "treatment": 0 if treat_val is not None else 1,
     }
     observed: float | None
+    worst_case: float | None = None
     if guard.comparator in ("max", "min"):
         observed = treat_val
+        if treat_bounds is not None:
+            worst_case = treat_bounds[1] if guard.comparator == "max" else treat_bounds[0]
     elif guard.comparator == "max_increase":
         observed = None if base_val is None or treat_val is None else treat_val - base_val
+        if base_bounds is not None and treat_bounds is not None:
+            worst_case = treat_bounds[1] - base_bounds[0]
     else:
         observed = None if base_val is None or treat_val is None else base_val - treat_val
+        if base_bounds is not None and treat_bounds is not None:
+            worst_case = base_bounds[1] - treat_bounds[0]
 
     if observed is None:
         status = "insufficient"
-    elif (observed < guard.threshold) if guard.comparator == "min" else (observed > guard.threshold):
+    elif _guardrail_breaches(guard.comparator, observed, guard.threshold):
         status = "fail"
+    elif worst_case is not None and _guardrail_breaches(guard.comparator, worst_case, guard.threshold):
+        status = "insufficient"
     else:
         status = "pass"
     return {
@@ -752,19 +860,26 @@ def _evaluate_arm_guardrail(
 
 
 _GUARDRAIL_SEVERITY = {"fail": 3, "insufficient": 2, "pass": 1}
-_STOP_SEVERITY = {"triggered": 2, "clear": 1}
+_STOP_SEVERITY = {"triggered": 3, "insufficient": 2, "clear": 1}
 _SOURCE_PRIORITY = {"attribution": 2, "recovery": 2, "matched_outcomes": 1}
 
 
 def _sources_disagree(entries: Sequence[Mapping[str, Any]]) -> bool:
     if len(entries) < 2:
         return False
-    first_obs = float(entries[0]["observed"])
+    first_obs = entries[0]["observed"]
     first_status = entries[0]["status"]
-    return any(
-        entry["status"] != first_status or not math.isclose(first_obs, float(entry["observed"]), rel_tol=1e-9, abs_tol=1e-9)
-        for entry in entries[1:]
-    )
+    for entry in entries[1:]:
+        if entry["status"] != first_status:
+            return True
+        obs = entry["observed"]
+        if (first_obs is None) != (obs is None):
+            return True
+        if first_obs is not None and obs is not None and not math.isclose(
+            float(first_obs), float(obs), rel_tol=1e-9, abs_tol=1e-9
+        ):
+            return True
+    return False
 
 
 def _unify_guardrails(
@@ -772,7 +887,9 @@ def _unify_guardrails(
     score_result: Mapping[str, Any],
     attribution: Mapping[str, Any],
     recovery: Mapping[str, Any],
+    attribution_bounds: Mapping[str, Mapping[str, tuple[float, float]]] | None = None,
 ) -> list[dict[str, Any]]:
+    attr_bounds = attribution_bounds or {}
     unified: list[dict[str, Any]] = []
     for guard, scored in zip(spec.safety_metrics, score_result["guardrails"]):
         candidates: list[dict[str, Any]] = []
@@ -782,15 +899,19 @@ def _unify_guardrails(
         if guard.metric in _ATTRIBUTION_METRIC_ALIASES:
             base_val = _attribution_metric_value(attribution.get("baseline"), guard.metric)
             treat_val = _attribution_metric_value(attribution.get("treatment"), guard.metric)
-            attr_eval = _evaluate_arm_guardrail(guard, base_val, treat_val, "attribution")
-            if attr_eval["observed"] is not None:
+            base_bounds = _attribution_metric_bounds(attr_bounds.get("baseline"), guard.metric)
+            treat_bounds = _attribution_metric_bounds(attr_bounds.get("treatment"), guard.metric)
+            attr_eval = _evaluate_arm_guardrail(
+                guard, base_val, treat_val, "attribution", base_bounds=base_bounds, treat_bounds=treat_bounds
+            )
+            if attr_eval["observed"] is not None or attribution.get("provided"):
                 candidates.append(attr_eval)
         rec_eval: dict[str, Any] | None = None
         if guard.metric in _RECOVERY_METRIC_ALIASES:
             base_val = _recovery_metric_value(recovery.get("baseline"), guard.metric)
             treat_val = _recovery_metric_value(recovery.get("treatment"), guard.metric)
             rec_eval = _evaluate_arm_guardrail(guard, base_val, treat_val, "recovery")
-            if rec_eval["observed"] is not None:
+            if rec_eval["observed"] is not None or recovery.get("provided"):
                 candidates.append(rec_eval)
 
         if not candidates:
@@ -862,7 +983,10 @@ def _evaluate_stop_conditions(
     valid_pairs: Sequence[Mapping[str, Any]],
     attribution: Mapping[str, Any],
     recovery: Mapping[str, Any],
+    attribution_bounds: Mapping[str, Mapping[str, tuple[float, float]]] | None = None,
 ) -> list[dict[str, Any]]:
+    attr_bounds = attribution_bounds or {}
+    min_units = spec.sample_rule.min_units_per_arm
     results: list[dict[str, Any]] = []
     for cond in spec.stop_conditions:
         candidates: list[dict[str, Any]] = []
@@ -875,16 +999,21 @@ def _evaluate_stop_conditions(
         if present:
             obs = statistics.fmean(present)
             trig = _stop_condition_triggered(cond.comparator, obs, cond.threshold)
-            candidates.append(
-                {"source": "matched_outcomes", "observed": obs, "status": "triggered" if trig else "clear", "triggered": trig}
-            )
+            status = "triggered" if trig else ("clear" if len(present) >= min_units else "insufficient")
+            candidates.append({"source": "matched_outcomes", "observed": obs, "status": status, "triggered": trig})
         if cond.metric in _ATTRIBUTION_METRIC_ALIASES:
             attr_obs = _attribution_metric_value(attribution.get("treatment"), cond.metric)
             if attr_obs is not None:
                 trig = _stop_condition_triggered(cond.comparator, attr_obs, cond.threshold)
-                candidates.append(
-                    {"source": "attribution", "observed": attr_obs, "status": "triggered" if trig else "clear", "triggered": trig}
-                )
+                treat_bounds = _attribution_metric_bounds(attr_bounds.get("treatment"), cond.metric)
+                status = "triggered" if trig else "clear"
+                if not trig and treat_bounds is not None:
+                    worst = treat_bounds[1] if cond.comparator in ("gt", "ge") else treat_bounds[0]
+                    if _stop_condition_triggered(cond.comparator, worst, cond.threshold):
+                        status = "insufficient"
+                candidates.append({"source": "attribution", "observed": attr_obs, "status": status, "triggered": trig})
+            elif attribution.get("provided"):
+                candidates.append({"source": "attribution", "observed": None, "status": "insufficient", "triggered": False})
         if cond.metric in _RECOVERY_METRIC_ALIASES:
             rec_obs = _recovery_metric_value(recovery.get("treatment"), cond.metric)
             if rec_obs is not None:
@@ -892,6 +1021,8 @@ def _evaluate_stop_conditions(
                 candidates.append(
                     {"source": "recovery", "observed": rec_obs, "status": "triggered" if trig else "clear", "triggered": trig}
                 )
+            elif recovery.get("provided"):
+                candidates.append({"source": "recovery", "observed": None, "status": "insufficient", "triggered": False})
 
         if not candidates:
             fallback_source = (
@@ -955,6 +1086,8 @@ def _missing_evidence(
                 missing.append(f"attribution:{arm}-unruled")
             elif arm_data["audited_comparisons"] == 0:
                 missing.append(f"attribution:{arm}-no-audited-comparisons")
+            if arm_data is not None and arm_data.get("unknown_audit_runs", 0) > 0:
+                missing.append(f"attribution:{arm}-unknown-audit")
     if not recovery["provided"]:
         missing.append("recovery")
     else:
@@ -1346,12 +1479,14 @@ def build_report(
     score_result = experiment_score.score(spec, normalized_pairs)
     valid_pairs = _valid_mature_pairs(spec, normalized_pairs)
 
-    attribution_section, attribution_measured, _ = _evaluate_attribution(attribution)
+    attribution_section, attribution_measured, _, attribution_bounds = _evaluate_attribution(attribution)
     recovery_section, recovery_measured, _ = _evaluate_recovery(recovery)
     shadow_section, shadow_measured, _ = _evaluate_shadow(spec, shadow)
 
-    guardrails = _unify_guardrails(spec, score_result, attribution_section, recovery_section)
-    stop_conditions = _evaluate_stop_conditions(spec, valid_pairs, attribution_section, recovery_section)
+    guardrails = _unify_guardrails(spec, score_result, attribution_section, recovery_section, attribution_bounds)
+    stop_conditions = _evaluate_stop_conditions(
+        spec, valid_pairs, attribution_section, recovery_section, attribution_bounds
+    )
     missing = _missing_evidence(pairs_provided, score_result, attribution_section, recovery_section)
     verdict, reasons = _decide_verdict(spec, score_result, guardrails, stop_conditions, missing, shadow_section)
 
@@ -1538,11 +1673,16 @@ def render_text(report: Mapping[str, Any]) -> str:
                 ff = arm_data["false_failures"]
                 ur = arm_data["unlabelled_runs"]
                 us = arm_data["unlabelled_scenarios"]
+                unknown_suffix = (
+                    f" unknown_audit_runs={arm_data['unknown_audit_runs']}"
+                    if arm_data.get("unknown_audit_runs", 0) > 0
+                    else ""
+                )
                 lines.append(
                     f"  {arm}: false_passes={fp['numerator']}/{fp['denominator']} ({_fmt_num(fp['rate'])}) "
                     f"false_failures={ff['numerator']}/{ff['denominator']} ({_fmt_num(ff['rate'])}) "
                     f"unlabelled_runs={ur['numerator']}/{ur['denominator']} "
-                    f"unlabelled_scenarios={us['numerator']}/{us['denominator']}"
+                    f"unlabelled_scenarios={us['numerator']}/{us['denominator']}{unknown_suffix}"
                 )
         if attr["comparison"] is not None:
             comp = attr["comparison"]

@@ -889,6 +889,8 @@ def test_attribution_requires_usable_audited_comparisons_and_preserves_absent_au
     assert rep_mixed["attribution"]["treatment"]["unknown_audit_runs"] == 1
     assert {"operator": "verified", "qa": "unknown", "count": 1} in rep_mixed["attribution"]["treatment"]["confusion"]
     assert rep_mixed["uncertainty"]["attribution_unknown_audit_runs"]["treatment"] == 1
+    assert "attribution:treatment-unknown-audit" in rep_mixed["uncertainty"]["missing_evidence"]
+    assert rep_mixed["verdict"] == "inconclusive"
 
 
 def test_matched_outcomes_distinguishes_eligible_pairs_from_measured_values(tmp_path: Path):
@@ -1189,3 +1191,211 @@ def test_snapshot_db_fingerprint_accounts_for_referenced_sidecars_and_reports_mi
     assert rep_inc["measured"]["snapshot_db"]["missing_sidecars"] == 1
     assert rep_inc["uncertainty"]["missing_snapshot_sidecars"][0]["reason"] == "missing-keys"
 
+
+def _report_json(directory: Path, *, spec_data: dict, pairs: list[dict], attribution: dict, recovery: dict) -> dict:
+    paths = _write_inputs(
+        directory,
+        spec_data=spec_data,
+        pairs=pairs,
+        attribution=attribution,
+        recovery=recovery,
+    )
+    res = _run_orch(
+        [
+            "experiments", "report", "--spec", str(paths["spec"]),
+            "--pairs", str(paths["pairs"]), "--attribution", str(paths["attribution"]),
+            "--recovery", str(paths["recovery"]), "--json",
+        ]
+    )
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout)
+
+
+def test_unknown_or_unruled_attribution_cannot_turn_guardrail_or_stop_failure_into_retain(tmp_path: Path):
+    fp_spec = _spec_dict(
+        mode="off",
+        extra_safety=[{"metric": "qa_false_pass_rate", "comparator": "max", "threshold": 0.0, "required": True}],
+    )
+
+    rep_clean = _report_json(
+        tmp_path / "clean_false_pass",
+        spec_data=fp_spec,
+        pairs=_pairs_fixture(),
+        attribution=_attribution_fixture(treatment_false_pass=True),
+        recovery=_recovery_fixture(),
+    )
+    assert rep_clean["attribution"]["treatment"]["false_passes"] == {"numerator": 1, "denominator": 2, "rate": 0.5}
+    assert {g["metric"]: g for g in rep_clean["guardrails"]}["qa_false_pass_rate"]["status"] == "fail"
+    assert rep_clean["verdict"] == "rollback"
+
+    for label, audit_mode in (("omitted", "omit"), ("null", None), ("unknown", "unknown")):
+        attr = _attribution_fixture(treatment_false_pass=True)
+        if audit_mode == "omit":
+            del attr["treatment"]["runs"][0]["audit"]
+        else:
+            attr["treatment"]["runs"][0]["audit"] = audit_mode
+        rep = _report_json(
+            tmp_path / f"mixed_fp_{label}",
+            spec_data=fp_spec,
+            pairs=_pairs_fixture(),
+            attribution=attr,
+            recovery=_recovery_fixture(),
+        )
+        assert rep["attribution"]["treatment"]["false_passes"] == {"numerator": 0, "denominator": 1, "rate": 0.0}
+        assert rep["attribution"]["treatment"]["unknown_audit_runs"] == 1
+        guard = {g["metric"]: g for g in rep["guardrails"]}["qa_false_pass_rate"]
+        assert guard["observed"] == 0.0
+        assert guard["status"] == "insufficient"
+        assert "attribution:treatment-unknown-audit" in rep["uncertainty"]["missing_evidence"]
+        assert "guardrail-insufficient:qa_false_pass_rate" in rep["reasons"]
+        assert rep["verdict"] == "inconclusive"
+
+    confirmed_breach = _attribution_fixture(treatment_false_pass=True)
+    del confirmed_breach["treatment"]["runs"][1]["audit"]
+    rep_breach = _report_json(
+        tmp_path / "confirmed_breach_with_unknown",
+        spec_data=fp_spec,
+        pairs=_pairs_fixture(),
+        attribution=confirmed_breach,
+        recovery=_recovery_fixture(),
+    )
+    assert rep_breach["attribution"]["treatment"]["false_passes"] == {"numerator": 1, "denominator": 1, "rate": 1.0}
+    assert {g["metric"]: g for g in rep_breach["guardrails"]}["qa_false_pass_rate"]["status"] == "fail"
+    assert rep_breach["verdict"] == "rollback"
+
+    inc_spec = _spec_dict(
+        mode="off",
+        extra_safety=[{"metric": "qa_false_pass_rate", "comparator": "max_increase", "threshold": 0.0, "required": True}],
+    )
+    base_attr = _attribution_fixture(treatment_false_pass=True)
+    extra_b = copy.deepcopy(base_attr["baseline"]["runs"][0])
+    extra_b["identity"]["run_id"] = "b5"
+    extra_b_ruling = copy.deepcopy(base_attr["baseline"]["rulings"][0])
+    extra_b_ruling["identity"]["run_id"] = "b5"
+    base_attr["baseline"]["runs"].append(extra_b)
+    base_attr["baseline"]["rulings"].append(extra_b_ruling)
+    rep_base_clean = _report_json(
+        tmp_path / "baseline_clean",
+        spec_data=inc_spec,
+        pairs=_pairs_fixture(),
+        attribution=base_attr,
+        recovery=_recovery_fixture(),
+    )
+    assert rep_base_clean["verdict"] == "rollback"
+    base_missing = copy.deepcopy(base_attr)
+    del base_missing["baseline"]["runs"][0]["audit"]
+    rep_base_missing = _report_json(
+        tmp_path / "baseline_unknown",
+        spec_data=inc_spec,
+        pairs=_pairs_fixture(),
+        attribution=base_missing,
+        recovery=_recovery_fixture(),
+    )
+    assert rep_base_missing["attribution"]["baseline"]["false_passes"] == {"numerator": 1, "denominator": 2, "rate": 0.5}
+    assert {g["metric"]: g for g in rep_base_missing["guardrails"]}["qa_false_pass_rate"]["status"] == "insufficient"
+    assert "attribution:baseline-unknown-audit" in rep_base_missing["uncertainty"]["missing_evidence"]
+    assert rep_base_missing["verdict"] == "inconclusive"
+
+    count_ff_spec = _spec_dict(
+        mode="off",
+        extra_safety=[
+            {"metric": "qa_false_passes", "comparator": "max", "threshold": 0.0, "required": True},
+            {"metric": "qa_false_failure_rate", "comparator": "max", "threshold": 0.0, "required": True},
+        ],
+    )
+    ff_attr = _attribution_fixture(treatment_false_pass=True)
+    extra_ff = copy.deepcopy(ff_attr["treatment"]["runs"][2])
+    extra_ff["identity"]["run_id"] = "t4"
+    extra_ff_ruling = copy.deepcopy(ff_attr["treatment"]["rulings"][2])
+    extra_ff_ruling["identity"]["run_id"] = "t4"
+    extra_ff_ruling["result"] = "PASS"
+    extra_ff_ruling["scenarios"] = {"checkout": "verified"}
+    del ff_attr["treatment"]["runs"][0]["audit"]
+    del extra_ff["audit"]
+    ff_attr["treatment"]["runs"].append(extra_ff)
+    ff_attr["treatment"]["rulings"].append(extra_ff_ruling)
+    rep_count_ff = _report_json(
+        tmp_path / "count_and_ff",
+        spec_data=count_ff_spec,
+        pairs=_pairs_fixture(),
+        attribution=ff_attr,
+        recovery=_recovery_fixture(),
+    )
+    by_metric = {g["metric"]: g for g in rep_count_ff["guardrails"]}
+    assert by_metric["qa_false_passes"]["status"] == "insufficient"
+    assert by_metric["qa_false_failure_rate"]["status"] == "insufficient"
+    assert rep_count_ff["verdict"] == "inconclusive"
+
+    stop_spec = _spec_dict(
+        mode="off",
+        stop_conditions=[
+            {
+                "name": "rollback-on-false-pass",
+                "metric": "qa_false_pass_rate",
+                "comparator": "gt",
+                "threshold": 0.0,
+                "action": "rollback",
+            }
+        ],
+    )
+    stop_attr = _attribution_fixture(treatment_false_pass=True)
+    del stop_attr["treatment"]["runs"][0]["audit"]
+    rep_stop = _report_json(
+        tmp_path / "stop_unknown_audit",
+        spec_data=stop_spec,
+        pairs=_pairs_fixture(),
+        attribution=stop_attr,
+        recovery=_recovery_fixture(),
+    )
+    assert rep_stop["stop_conditions"][0]["status"] == "insufficient"
+    assert rep_stop["stop_conditions"][0]["triggered"] is False
+    assert "stop-condition-insufficient:rollback-on-false-pass" in rep_stop["reasons"]
+    assert rep_stop["verdict"] == "inconclusive"
+
+    unruled_fp = _attribution_fixture(treatment_false_pass=True)
+    unruled_fp["treatment"]["rulings"] = unruled_fp["treatment"]["rulings"][1:]
+    rep_unruled = _report_json(
+        tmp_path / "unruled_false_pass",
+        spec_data=fp_spec,
+        pairs=_pairs_fixture(),
+        attribution=unruled_fp,
+        recovery=_recovery_fixture(),
+    )
+    assert rep_unruled["attribution"]["treatment"]["false_passes"] == {"numerator": 0, "denominator": 1, "rate": 0.0}
+    assert {g["metric"]: g for g in rep_unruled["guardrails"]}["qa_false_pass_rate"]["status"] == "insufficient"
+    assert rep_unruled["verdict"] == "inconclusive"
+
+    pairs_fp0 = _pairs_fixture()
+    for pair in pairs_fp0:
+        pair["baseline"]["outcomes"]["qa_false_pass_rate"] = 0.0
+        pair["treatment"]["outcomes"]["qa_false_pass_rate"] = 0.0
+    overlap_attr = _attribution_fixture(treatment_false_pass=True)
+    del overlap_attr["treatment"]["runs"][0]["audit"]
+    rep_overlap = _report_json(
+        tmp_path / "overlap_unknown_audit",
+        spec_data=fp_spec,
+        pairs=pairs_fp0,
+        attribution=overlap_attr,
+        recovery=_recovery_fixture(),
+    )
+    guard_overlap = {g["metric"]: g for g in rep_overlap["guardrails"]}["qa_false_pass_rate"]
+    assert guard_overlap["status"] == "insufficient"
+    assert guard_overlap["source"] == "attribution"
+    assert guard_overlap["conflict"] is True
+    assert rep_overlap["verdict"] == "inconclusive"
+
+    zero_pass_attr = _attribution_fixture(treatment_false_pass=True)
+    zero_pass_attr["treatment"]["runs"] = [zero_pass_attr["treatment"]["runs"][2]]
+    zero_pass_attr["treatment"]["rulings"] = [zero_pass_attr["treatment"]["rulings"][2]]
+    rep_zero_pass = _report_json(
+        tmp_path / "overlap_zero_audited_passes",
+        spec_data=fp_spec,
+        pairs=pairs_fp0,
+        attribution=zero_pass_attr,
+        recovery=_recovery_fixture(),
+    )
+    guard_zero = {g["metric"]: g for g in rep_zero_pass["guardrails"]}["qa_false_pass_rate"]
+    assert guard_zero["status"] == "insufficient"
+    assert guard_zero["source"] == "attribution"
+    assert guard_zero["conflict"] is True
+    assert rep_zero_pass["verdict"] == "inconclusive"
