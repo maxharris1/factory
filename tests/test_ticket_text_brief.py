@@ -667,3 +667,262 @@ def test_budget_clipping_preserves_required_instructions_fences_and_source_point
     assert expected_marker in clipped
     assert "Injected" not in clipped
     assert len(fences(clipped)) == 2
+
+
+def test_4454_explicit_id_divergence_is_surfaced(tmp_path) -> None:
+    from lib.brief.common import TicketClaim, TicketText
+    from lib.brief.inline import ticket_section
+    from tests.test_brief_review_evidence import fences, section
+
+    feeder_body = BODY_4454.replace(CLAIMS_4454[1][2], "ac-7: Keep draft rows.")
+    issue_body = BODY_4454.replace(CLAIMS_4454[1][2], "ac-2: Keep draft rows.")
+    rendered, _ = _fixture_4454_roles(tmp_path, issue_body=issue_body, feeder_body=feeder_body)
+
+    for role in ("plan", "build"):
+        brief, detail = rendered[role]
+        ticket_sec = section(brief, "Ticket")
+        assert ticket_sec is not None
+        assert "Source disagreement:" in ticket_sec
+        quoted = "\n".join(body for _, body in fences(ticket_sec))
+        assert "ac-7: Keep draft rows." in quoted
+        assert "ac-2: Keep draft rows." in quoted
+        if role == "build":
+            assert any(item["id"] == "ac-7" for item in detail["proof"])
+
+    implicit_vs_explicit = BODY_4454.replace(CLAIMS_4454[1][2], "Keep draft rows.")
+    rendered_imp, _ = _fixture_4454_roles(tmp_path, issue_body=implicit_vs_explicit, feeder_body=feeder_body)
+    build_sec = section(rendered_imp["build"][0], "Ticket")
+    assert build_sec is not None
+    assert "Source disagreement:" in build_sec
+    assert "ac-7: Keep draft rows." in "\n".join(body for _, body in fences(build_sec))
+
+    ev_mismatch = ticket_section(
+        TicketText(
+            brief=None,
+            brief_source=BRIEF_4454_URL,
+            criteria_text="## Acceptance criteria\n- ac-7: Keep draft rows.",
+            criteria=(("ac-7", "Keep draft rows."),),
+            criteria_source=BRIEF_4454_URL,
+            claims=(TicketClaim("ac-2", "Keep draft rows.", owner="review", requirement_id="req-1234567890ab"),),
+            claims_source=ISSUE_4454_URL,
+        ),
+        review=False,
+        criteria_url=ISSUE_4454_URL,
+    )
+    assert ev_mismatch is not None
+    assert "Source disagreement:" in ev_mismatch
+    assert "ac-7: Keep draft rows." in ev_mismatch
+    assert "ac-2: Keep draft rows." in ev_mismatch
+
+
+def test_4454_significant_whitespace_difference_is_surfaced(tmp_path) -> None:
+    from tests.test_brief_review_evidence import fences, section
+
+    feeder_body = BODY_4454.replace(CLAIMS_4454[1][2], "Emit exactly `A  B`.")
+    issue_body = BODY_4454.replace(CLAIMS_4454[1][2], "Emit exactly `A B`.")
+    rendered, _ = _fixture_4454_roles(tmp_path, issue_body=issue_body, feeder_body=feeder_body)
+
+    for role in ("plan", "build"):
+        brief, _ = rendered[role]
+        ticket_sec = section(brief, "Ticket")
+        assert ticket_sec is not None
+        assert "Source disagreement:" in ticket_sec
+        quoted = "\n".join(body for _, body in fences(ticket_sec))
+        assert "Emit exactly `A  B`." in quoted
+        assert "Emit exactly `A B`." in quoted
+
+
+@pytest.mark.parametrize("role", ["plan", "build", "fix", "review"])
+def test_4454_multiline_matching_criterion_renders_one_complete_claim(tmp_path, role: str) -> None:
+    from lib.eval_prompt_cost import measure_prompt
+    from tests.test_brief_review_evidence import section
+
+    wrapped = BODY_4454.replace(CLAIMS_4454[1][2], "Preserve input\n  including trailing spaces.")
+    rendered, _ = _fixture_4454_roles(tmp_path, issue_body=wrapped, feeder_body=wrapped)
+    brief, _ = rendered[role]
+    ticket_sec = section(brief, "Ticket")
+    assert ticket_sec is not None
+    assert "Source disagreement:" not in ticket_sec
+    assert brief.count("Preserve input including trailing spaces.") == 1
+    assert brief.count("Preserve input") == 1
+    cost = measure_prompt(role, brief)
+    assert cost.sections["ticket"].redundant_bytes == 0
+
+
+def test_4454_multiline_continuation_edit_surfaces_disagreement(tmp_path) -> None:
+    from tests.test_brief_review_evidence import fences, section
+
+    feeder_body = BODY_4454.replace(CLAIMS_4454[1][2], "Preserve input\n  including trailing spaces.")
+    issue_body = BODY_4454.replace(CLAIMS_4454[1][2], "Preserve input\n  excluding trailing spaces.")
+    rendered, _ = _fixture_4454_roles(tmp_path, issue_body=issue_body, feeder_body=feeder_body)
+    brief, _ = rendered["build"]
+    ticket_sec = section(brief, "Ticket")
+    assert ticket_sec is not None
+    assert "Source disagreement:" in ticket_sec
+    quoted = "\n".join(body for _, body in fences(ticket_sec))
+    assert "Preserve input including trailing spaces." in quoted
+    assert "Preserve input excluding trailing spaces." in quoted
+
+
+def test_same_source_first_line_claims_keep_multiline_continuation() -> None:
+    from lib.brief.common import TicketClaim, TicketText
+    from lib.brief.inline import ticket_section
+
+    rendered = ticket_section(
+        TicketText(
+            brief=None,
+            brief_source=ISSUE_4454_URL,
+            criteria_text="## Acceptance criteria\n- Preserve input\n  including trailing spaces.",
+            criteria=(("ac-1", "Preserve input"),),
+            criteria_source=ISSUE_4454_URL,
+            claims=(TicketClaim("ac-1", "Preserve input", owner="review", requirement_id="req-1234567890ab"),),
+            claims_source=ISSUE_4454_URL,
+        ),
+        review=False,
+        criteria_url=ISSUE_4454_URL,
+    )
+    assert rendered is not None
+    assert "Source disagreement:" not in rendered
+    assert rendered.count("Preserve input including trailing spaces.") == 1
+    assert rendered.count("Preserve input") == 1
+
+
+def test_live_poll_issue_backed_clipped_claim_points_to_source_issue(tmp_path) -> None:
+    from lib.brief.common import ticket_texts
+    from lib.dispatcher import TicketRef
+    from lib.github_actions import GhResult
+    from lib.queue import JobRequest
+
+    issue_url = "https://github.com/acme/widgets/issues/11"
+    pr_url = "https://github.com/acme/widgets/pull/12"
+    long_tail = "UNIQUE_ISSUE_TAIL_99"
+    long_issue_body = (
+        "Risk: low\nPlan first: no\nDepends on: none\n\n"
+        "## Acceptance criteria\n- " + ("Show export details. " * 1000) + long_tail + "\n"
+    )
+    old_feeder_issue = IntakeIssue(
+        repo="acme/widgets",
+        tracker="github",
+        key="11",
+        title="Show export details",
+        body="Risk: low\nPlan first: no\nDepends on: none\n\n## Acceptance criteria\n- Show export summary.\n",
+        labels=(),
+        created_at=0.0,
+        applied_by="max",
+        url=issue_url,
+    )
+    context, findings = parse_factory_context(FACTORY_MD)
+    assert context is not None, findings
+    old_brief = feeder_brief(
+        old_feeder_issue,
+        context,
+        number=12,
+        branch="factory/issue-11",
+        base="main",
+        risk="low",
+        state="building",
+        visible=False,
+        template=parse_intake(old_feeder_issue.body, ()),
+    )
+
+    class IssueAwareGh(FakeGh):
+        def __call__(self, argv, timeout):
+            endpoint = next((part for part in argv if part.startswith(("repos/", "search/"))), "")
+            if endpoint == "repos/acme/widgets/issues/11":
+                return GhResult(0, json.dumps({"number": 11, "body": long_issue_body, "html_url": issue_url}), "")
+            return super().__call__(argv, timeout)
+
+    gh = IssueAwareGh(FACTORY_MD)
+    gh.pull = {
+        "number": 12,
+        "title": "#11: feat(export): show export details",
+        "body": "Fixes #11\n",
+        "html_url": pr_url,
+        "head": {"ref": "factory/issue-11", "sha": HEAD_4454},
+        "base": {"ref": "main", "sha": "b" * 40},
+    }
+    gh.comments = [
+        {
+            "id": 1,
+            "user": {"login": "grok-login"},
+            "body": old_brief,
+            "created_at": "2026-11-11T12:00:01Z",
+            "html_url": f"{pr_url}#issuecomment-1",
+        }
+    ]
+    gh.issues = [{"number": 12, "pull_request": {}, "labels": [{"name": "orch:state/building"}]}]
+
+    source = LivePollSource(config(), gh_runner=gh)
+    (polled,) = source.tracked_tickets([TicketRef("acme/widgets", "12", "github")])
+    assert polled.ticket_url == pr_url
+    assert polled.source_issue == "#11"
+
+    dispatcher, _ = setup(tmp_path)
+    with dispatcher._connect() as conn:
+        for role in ("plan", "build", "fix", "review"):
+            recipient = "codex" if role == "review" else "claude"
+            head = None if role in ("plan", "build") else HEAD_4454
+            round_number = 1 if role in ("fix", "review") else None
+            cap = 1 if role in ("fix", "review") else None
+            raw = dispatcher._job_detail(
+                polled, action=role, head=head, round_number=round_number, cap=cap, connection=conn
+            )
+            req = JobRequest(
+                polled.repo, polled.ticket_id, role, recipient, "1", 60, head=head, detail=raw
+            )
+            if role in ("fix", "review"):
+                req = dispatcher._with_evidence(conn, polled, polled.comments[0], req)
+            detail = json.loads(req.detail or "{}")
+            assert detail["role_context"]["intent"]["source_url"] == issue_url
+            if role in ("fix", "review"):
+                assert detail["evidence"]["criteria"]["source_url"] == issue_url
+                assert detail["evidence"]["criteria"]["issue_url"] == issue_url
+            rendered = render_brief(
+                job(role, recipient, head=head, raw_detail=req.detail),
+                bot=f"{recipient}-bot",
+                context=context,
+                context_ref="main",
+                factory_root=FACTORY_ROOT,
+            )
+            assert f"read the rest at {issue_url}]" in rendered
+            assert f"read the rest at {pr_url}]" not in rendered
+
+    # Legacy job detail where an issue-backed record still stored the PR URL resolves to the issue URL.
+    stale_detail = json.loads(dispatcher._job_detail(polled, action="build"))
+    stale_detail["role_context"]["intent"]["source_url"] = pr_url
+    stale_detail["role_context"]["intent"]["issue_url"] = pr_url
+    parsed = ticket_texts(stale_detail, "acme/widgets", 12)
+    assert parsed.claims_source == issue_url
+
+
+@pytest.mark.parametrize("role", ["plan", "build", "fix", "review"])
+def test_4454_reference_definition_in_criteria_section_is_preserved(tmp_path, role: str) -> None:
+    from tests.test_brief_review_evidence import section
+
+    body_with_ref = BODY_4454.replace(
+        CLAIMS_4454[1][2], "Follow [the spec][spec]."
+    ).replace(
+        "\n## Out of scope\n",
+        "\n[spec]: https://example.org/design/v2\n\n## Out of scope\n",
+    )
+    rendered, _ = _fixture_4454_roles(tmp_path, issue_body=body_with_ref, feeder_body=body_with_ref)
+    brief, _ = rendered[role]
+    ticket_sec = section(brief, "Ticket")
+    assert ticket_sec is not None
+    assert "Source disagreement:" not in ticket_sec
+    assert "Follow [the spec][spec]." in ticket_sec
+    assert "[spec]: https://example.org/design/v2" in ticket_sec
+
+
+@pytest.mark.parametrize("role", ["plan", "build"])
+def test_4454_fenced_blank_lines_before_criteria_are_preserved(tmp_path, role: str) -> None:
+    from tests.test_brief_review_evidence import section
+
+    fenced_example = "```text\nfoo\n\n\nbar\n```\n\n"
+    body_with_fence = BODY_4454.replace("## Acceptance criteria\n", fenced_example + "## Acceptance criteria\n")
+    rendered, _ = _fixture_4454_roles(tmp_path, issue_body=body_with_fence, feeder_body=body_with_fence)
+    brief, _ = rendered[role]
+    ticket_sec = section(brief, "Ticket")
+    assert ticket_sec is not None
+    assert "foo\n\n\nbar" in ticket_sec
+    assert "Source disagreement:" not in ticket_sec

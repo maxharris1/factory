@@ -57,6 +57,8 @@ _UNMAPPED = re.compile(r"^(?:ac-[1-9][0-9]*|expected size|not named)$")
 REQUIREMENT = "requirement "
 _AC = re.compile(r"ac-[1-9][0-9]*")
 _URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
+_GH_PULL_URL = re.compile(r"^(https://[^/]+)/([^/]+/[^/]+)/pull/[1-9][0-9]*(?:[/?#].*)?$")
+_GH_ISSUE_REF = re.compile(r"^#([1-9][0-9]{0,9})$")
 # A PR number as the producers write it: a decimal string (TrackedTicket.pr_number).
 _NUMBER = re.compile(r"^[1-9][0-9]{0,9}$")
 _COMMENT_ID = re.compile(r"^[1-9][0-9]{0,19}$")
@@ -96,8 +98,40 @@ class TicketText:
     qa_criteria: tuple[str, ...] | None = None
 
 
+def _resolve_source_url(
+    url: object,
+    *,
+    source: object,
+    issue_key: object,
+    source_issue: object,
+    repo: str | None,
+    fallback: str,
+) -> str:
+    candidate = _url_or(url, "")
+    if source == "issue" and repo:
+        issue_number = next(
+            (
+                match.group(1)
+                for ref in (issue_key, source_issue)
+                if isinstance(ref, str) and (match := _GH_ISSUE_REF.fullmatch(ref)) is not None
+            ),
+            None,
+        )
+        if issue_number is not None:
+            if not candidate:
+                return f"https://github.com/{repo}/issues/{issue_number}"
+            pull_match = _GH_PULL_URL.fullmatch(candidate)
+            if pull_match is not None and pull_match.group(2).casefold() == repo.casefold():
+                return f"{pull_match.group(1)}/{pull_match.group(2)}/issues/{issue_number}"
+    return candidate or fallback
+
+
 def _role_context_claims(
-    raw: object, fallback_source: str
+    raw: object,
+    fallback_source: str,
+    *,
+    repo: str | None = None,
+    source_issue: object = None,
 ) -> tuple[tuple[TicketClaim, ...], str | None]:
     if not isinstance(raw, dict):
         return (), None
@@ -113,7 +147,14 @@ def _role_context_claims(
         TicketClaim(id=req.ac, text=req.outcome, owner=req.owner, requirement_id=req.id)
         for req in ctx.intent.requirements
     )
-    source = _url_or(ctx.intent.source_url, _url_or(ctx.intent.issue_url, fallback_source))
+    source = _resolve_source_url(
+        _url_or(ctx.intent.source_url, _url_or(ctx.intent.issue_url, "")),
+        source=ctx.intent.source,
+        issue_key=ctx.intent.issue_key,
+        source_issue=source_issue,
+        repo=repo,
+        fallback=fallback_source,
+    )
     return claims, source
 
 
@@ -136,8 +177,21 @@ def ticket_texts(detail: dict[str, object], repo: str | None, pr: int | None) ->
     )
     pr_url = f"https://github.com/{repo}/pull/{pr}" if repo and pr else "the PR"
     brief_source = _url_or(detail.get("brief_url"), pr_url)
-    criteria_source = _url_or(criteria.get("source_url"), brief_source)
-    rc_claims, rc_source = _role_context_claims(detail.get("role_context"), brief_source)
+    source_issue = detail.get("source_issue")
+    criteria_source = _resolve_source_url(
+        _url_or(criteria.get("source_url"), _url_or(criteria.get("issue_url"), "")),
+        source=criteria.get("source"),
+        issue_key=criteria.get("issue_key"),
+        source_issue=source_issue,
+        repo=repo,
+        fallback=brief_source,
+    )
+    rc_claims, rc_source = _role_context_claims(
+        detail.get("role_context"),
+        brief_source,
+        repo=repo,
+        source_issue=source_issue,
+    )
     proof_items = from_detail(detail.get("proof")) or ()
     if rc_claims:
         claims, claims_source = rc_claims, rc_source

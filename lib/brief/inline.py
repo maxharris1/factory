@@ -24,7 +24,7 @@ _DUPLICATE_SECTION_HEADINGS = (
     re.compile(r"^assumed environment$", re.IGNORECASE),
 )
 _CHECKBOX = re.compile(r"^\[[ xX]\]\s+(.+)$")
-_AC_PREFIX = re.compile(r"^ac-[1-9][0-9]*(?:\s*\[[^]]+\])?:\s*", re.IGNORECASE)
+_AC_PREFIX = re.compile(r"^(?P<id>ac-\d+)\s*:\s*", re.IGNORECASE)
 _QA_CHECK_LINE = re.compile(r"^- (?P<ac>ac-[1-9][0-9]*) \[(?P<ids>[^\]]+)\]:(?: (?P<text>.*))?$")
 
 
@@ -33,6 +33,7 @@ class _ParsedSection:
     start: int
     end: int
     items: tuple[str, ...]
+    first_lines: tuple[str, ...]
     is_pure: bool
 
 
@@ -75,20 +76,65 @@ def _format_claim(claim: TicketClaim, *, bullet: bool = False) -> str:
     return f"- {line}" if bullet else line
 
 
-def _normalize_claim(text: str) -> str:
-    cleaned = _AC_PREFIX.sub("", text.strip(), count=1)
-    return " ".join(cleaned.split())
+def _split_ac_prefix(text: str) -> tuple[str | None, str]:
+    stripped = text.strip()
+    match = _AC_PREFIX.match(stripped)
+    if match is None:
+        return None, stripped
+    return match.group("id").lower(), stripped[match.end() :]
 
 
 def _qa_claim_text(text: str) -> str:
-    norm = _normalize_claim(text)
-    tag = qa_tag(norm)
-    return " ".join(tag.text.split()) if tag is not None else norm
+    _, body = _split_ac_prefix(text)
+    tag = qa_tag(body)
+    return tag.text.strip() if tag is not None else body
 
 
-def _claims_match(left: Sequence[str], right: Sequence[str]) -> bool:
-    return len(left) == len(right) and all(
-        _normalize_claim(a) == _normalize_claim(b) for a, b in zip(left, right)
+def _raw_items_match(left: Sequence[str], right: Sequence[str]) -> bool:
+    return len(left) == len(right) and all(a.strip() == b.strip() for a, b in zip(left, right))
+
+
+def _raw_ac_match(left: Sequence[str], right: Sequence[str]) -> bool:
+    if len(left) != len(right):
+        return False
+    for index, (a, b) in enumerate(zip(left, right), start=1):
+        left_id, left_body = _split_ac_prefix(a)
+        right_id, right_body = _split_ac_prefix(b)
+        if (left_id or f"ac-{index}") != (right_id or f"ac-{index}") or left_body != right_body:
+            return False
+    return True
+
+
+def _raw_matches_claims(items: Sequence[str], claims: Sequence[TicketClaim]) -> bool:
+    if len(items) != len(claims):
+        return False
+    for index, (raw, claim) in enumerate(zip(items, claims), start=1):
+        raw_id, raw_body = _split_ac_prefix(raw)
+        claim_id, claim_body = _split_ac_prefix(claim.text)
+        if (raw_id or f"ac-{index}") != (claim_id or claim.id.lower()) or raw_body != claim_body:
+            return False
+    return True
+
+
+def _upgrade_first_line_claims(
+    claims: Sequence[TicketClaim], section: _ParsedSection
+) -> tuple[TicketClaim, ...] | None:
+    if (
+        not claims
+        or not section.items
+        or section.items == section.first_lines
+        or _raw_matches_claims(section.items, claims)
+        or not _raw_matches_claims(section.first_lines, claims)
+    ):
+        return None
+    return tuple(
+        TicketClaim(
+            id=claim.id,
+            text=full_text,
+            owner=claim.owner,
+            requirement_id=claim.requirement_id,
+        )
+        for claim, full_text in zip(claims, section.items)
     )
 
 
@@ -100,13 +146,26 @@ def _headings(tokens: list[Token]) -> list[tuple[int, int, int, int, str]]:
     ]
 
 
-def _parse_list_body(body_lines: list[str]) -> tuple[tuple[str, ...], bool]:
+def _extract_item_text(inline_content: str) -> tuple[str, str]:
+    whole_raw = " ".join(line.strip() for line in inline_content.splitlines())
+    first_raw = inline_content.split("\n", 1)[0].strip()
+    box_whole = _CHECKBOX.match(whole_raw)
+    box_first = _CHECKBOX.match(first_raw)
+    whole = box_whole.group(1).strip() if box_whole is not None else whole_raw
+    first = box_first.group(1).strip() if box_first is not None else first_raw
+    return whole, first
+
+
+def _parse_list_body(body_lines: list[str]) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
     body_text = "\n".join(body_lines)
     if not body_text.strip():
-        return (), False
-    tokens = _MARKDOWN.parse(body_text)
+        return (), (), False
+    env: dict[str, object] = {}
+    tokens = _MARKDOWN.parse(body_text, env)
     items: list[str] = []
-    pure = True
+    first_lines: list[str] = []
+    covered_lines: set[int] = set()
+    pure = not bool(env.get("references"))
     list_count = 0
     index = 0
     while index < len(tokens):
@@ -129,25 +188,29 @@ def _parse_list_body(body_lines: list[str]) -> tuple[tuple[str, ...], bool]:
                 and inner[1].type == "inline"
                 and inner[2].type == "paragraph_close"
             ):
-                raw = " ".join(line.strip() for line in inner[1].content.splitlines())
-                box = _CHECKBOX.match(raw)
-                item = box.group(1).strip() if box is not None else raw
-                if item:
-                    items.append(item)
+                whole, first = _extract_item_text(inner[1].content)
+                if whole:
+                    items.append(whole)
+                    first_lines.append(first)
+                    if inner[0].map is not None:
+                        covered_lines.update(range(inner[0].map[0], inner[0].map[1]))
+                    else:
+                        pure = False
                 else:
                     pure = False
             else:
                 pure = False
                 if len(inner) >= 2 and inner[0].type == "paragraph_open" and inner[1].type == "inline":
-                    raw = " ".join(line.strip() for line in inner[1].content.splitlines())
-                    box = _CHECKBOX.match(raw)
-                    item = box.group(1).strip() if box is not None else raw
-                    if item:
-                        items.append(item)
+                    whole, first = _extract_item_text(inner[1].content)
+                    if whole:
+                        items.append(whole)
+                        first_lines.append(first)
             index = end + 1
             continue
         index += 1
-    return tuple(items), pure and bool(items)
+    if any(line.strip() and idx not in covered_lines for idx, line in enumerate(body_lines)):
+        pure = False
+    return tuple(items), tuple(first_lines), pure and bool(items)
 
 
 def _find_section(
@@ -164,33 +227,56 @@ def _find_section(
         if line > start and (other_level <= level or (ac_mode and 2 <= other_level <= 4 and _END_HEADING.match(title))):
             end = line
             break
-    items, pure = _parse_list_body(lines[body_start:end])
-    return _ParsedSection(start=start, end=end, items=items, is_pure=pure)
+    items, first_lines, pure = _parse_list_body(lines[body_start:end])
+    return _ParsedSection(start=start, end=end, items=items, first_lines=first_lines, is_pure=pure)
 
 
-def _collapse_blanks(lines: list[str]) -> list[str]:
-    collapsed: list[str] = []
-    for line in lines:
-        if not line.strip() and (not collapsed or not collapsed[-1].strip()):
-            continue
-        collapsed.append(line)
-    while collapsed and not collapsed[-1].strip():
-        collapsed.pop()
-    return collapsed
+def _trim_leading_blanks(lines: list[str]) -> list[str]:
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    return lines[start:]
+
+
+def _trim_trailing_blanks(lines: list[str]) -> list[str]:
+    end = len(lines)
+    while end > 0 and not lines[end - 1].strip():
+        end -= 1
+    return lines[:end]
 
 
 def _remove_line_ranges(lines: list[str], ranges: list[tuple[int, int]]) -> list[str]:
     if not ranges:
-        return _collapse_blanks(lines)
-    removed = sorted(ranges)
+        return list(lines)
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    if not merged:
+        return list(lines)
     kept: list[str] = []
     cursor = 0
-    for start, end in removed:
-        if start > cursor:
-            kept.extend(lines[cursor:start])
-        cursor = max(cursor, end)
-    kept.extend(lines[cursor:])
-    return _collapse_blanks(kept)
+    for start, end in merged:
+        segment = lines[cursor:start]
+        if kept and segment:
+            while kept and not kept[-1].strip() and segment and not segment[0].strip():
+                segment = segment[1:]
+        kept.extend(segment)
+        cursor = end
+    tail = lines[cursor:]
+    if kept and tail:
+        while kept and not kept[-1].strip() and tail and not tail[0].strip():
+            tail = tail[1:]
+    kept.extend(tail)
+    if merged[0][0] == 0:
+        kept = _trim_leading_blanks(kept)
+    if merged[-1][1] >= len(lines):
+        kept = _trim_trailing_blanks(kept)
+    return kept
 
 
 def _inner_fence(text: str) -> str:
@@ -248,7 +334,7 @@ def _dedupe_qa_criteria(
         if target.owner is not None and target.owner != "qa":
             return header_lines, True
         qa_text = (parsed["text"] or "").strip()
-        if qa_text and _normalize_claim(qa_text) != _qa_claim_text(target.text):
+        if qa_text and qa_text != _qa_claim_text(target.text):
             return header_lines, True
         seen_qa.add(ac_id.lower())
         updated[idx] = f"- {ac_id} [{parsed['ids']}]"
@@ -259,14 +345,20 @@ def _dedupe_qa_criteria(
 
 def _evidence_matches_claims(
     claims: Sequence[TicketClaim],
-    criteria: tuple[tuple[str, str], ...],
+    criteria: Sequence[tuple[str, str]],
     qa_criteria: tuple[str, ...] | None,
 ) -> bool:
-    if not _claims_match([c.text for c in claims], [text for _, text in criteria]):
+    if len(claims) != len(criteria):
         return False
-    if qa_criteria is not None:
-        qa_set = {item.lower() for item in qa_criteria}
-        for claim, (cid, _) in zip(claims, criteria):
+    qa_set = {item.lower() for item in qa_criteria} if qa_criteria is not None else None
+    for claim, (cid, text) in zip(claims, criteria):
+        if claim.id.lower() != cid.lower():
+            return False
+        claim_exp, claim_body = _split_ac_prefix(claim.text)
+        ev_exp, ev_body = _split_ac_prefix(text)
+        if (claim_exp or claim.id.lower()) != (ev_exp or cid.lower()) or claim_body != ev_body:
+            return False
+        if qa_set is not None:
             expected_owner = "qa" if cid.lower() in qa_set else "review"
             if claim.owner is not None and claim.owner != expected_owner:
                 return False
@@ -300,10 +392,10 @@ def _process_brief(
         brief_ac = _find_section(lines, _AC_HEADING, ac_mode=True)
         if brief_ac is None:
             return brief
-        if _claims_match(brief_ac.items, [c.text for c in canonical_claims]):
+        if _raw_matches_claims(brief_ac.items, canonical_claims):
             if brief_ac.is_pure:
-                cleaned = "\n".join(_remove_line_ranges(lines, [(brief_ac.start, brief_ac.end)]))
-                return cleaned or None
+                cleaned_lines = _remove_line_ranges(lines, [(brief_ac.start, brief_ac.end)])
+                return "\n".join(cleaned_lines) if any(line.strip() for line in cleaned_lines) else None
             return brief
         disagreements.append(_disagreement_note(brief_source, canonical_source, canonical_source))
         return brief
@@ -320,7 +412,7 @@ def _process_brief(
             header_sec is not None
             and inner_sec is not None
             and inner_sec.is_pure
-            and _claims_match(header_sec.items, inner_sec.items)
+            and _raw_items_match(header_sec.items, inner_sec.items)
         ):
             inner_remove.append((inner_sec.start, inner_sec.end))
 
@@ -328,7 +420,7 @@ def _process_brief(
     inner_ac = _find_section(inner_lines, _AC_HEADING, ac_mode=True)
     feeder_ac_items: tuple[str, ...] | None = None
     if header_ac is not None and inner_ac is not None:
-        if _claims_match(header_ac.items, inner_ac.items):
+        if _raw_ac_match(header_ac.items, inner_ac.items):
             if inner_ac.is_pure:
                 inner_remove.append((inner_ac.start, inner_ac.end))
             feeder_ac_items = header_ac.items
@@ -340,7 +432,7 @@ def _process_brief(
         feeder_ac_items = inner_ac.items
 
     if canonical_claims and feeder_ac_items is not None:
-        if _claims_match(feeder_ac_items, [c.text for c in canonical_claims]):
+        if _raw_matches_claims(feeder_ac_items, canonical_claims):
             if header_ac is not None and header_ac.is_pure:
                 header_remove.append((header_ac.start, header_ac.end))
             if inner_ac is not None and inner_ac.is_pure:
@@ -361,15 +453,15 @@ def _process_brief(
     if not header_remove and not inner_remove and not qa_changed:
         return brief
 
-    header_cleaned = _remove_line_ranges(updated_header, header_remove)
+    header_cleaned = _trim_trailing_blanks(_remove_line_ranges(updated_header, header_remove))
     inner_cleaned = _remove_line_ranges(inner_lines, inner_remove)
+    after_cleaned = _trim_leading_blanks(after_lines)
     parts: list[str] = []
-    if header_cleaned:
+    if any(line.strip() for line in header_cleaned):
         parts.append("\n".join(header_cleaned))
-    if inner_cleaned:
+    if any(line.strip() for line in inner_cleaned):
         parts.append("### Ticket\n" + _inner_fence("\n".join(inner_cleaned)))
-    after_cleaned = _collapse_blanks(after_lines)
-    if after_cleaned:
+    if any(line.strip() for line in after_cleaned):
         parts.append("\n".join(after_cleaned))
     rendered = "\n\n".join(parts)
     return rendered or None
@@ -392,46 +484,80 @@ def ticket_section(
         )
         for item_id, item_text in ticket.criteria
     )
+    evidence_criteria: tuple[tuple[str, str], ...] = ticket.criteria
     canonical_claims = ticket.claims or evidence_claims
     has_rich_metadata = bool(ticket.claims) or ticket.qa_criteria is not None
+
+    ct_sec: _ParsedSection | None = None
+    covers_whole = False
+    if ticket.criteria_text:
+        ct_lines = ticket.criteria_text.strip().splitlines()
+        ct_sec = _find_section(ct_lines, _AC_HEADING, ac_mode=True)
+        covers_whole = ct_sec is not None and ct_sec.start == 0 and ct_sec.end == len(ct_lines)
+        if ct_sec is not None and covers_whole:
+            if upgraded_ev := _upgrade_first_line_claims(evidence_claims, ct_sec):
+                evidence_claims = upgraded_ev
+                evidence_criteria = tuple((claim.id, claim.text) for claim in upgraded_ev)
+            if criteria_source == canonical_source:
+                if upgraded_canon := _upgrade_first_line_claims(canonical_claims, ct_sec):
+                    canonical_claims = upgraded_canon
+
+    if ticket.brief and canonical_claims and brief_source == canonical_source:
+        split = _split_feeder_brief(ticket.brief)
+        if split is not None:
+            header_ac = _find_section(split[0], _AC_HEADING)
+            inner_ac = _find_section(split[1].splitlines(), _AC_HEADING, ac_mode=True)
+            brief_sec = (
+                inner_ac
+                if inner_ac is not None and (header_ac is None or _raw_ac_match(header_ac.items, inner_ac.items))
+                else None
+            )
+        else:
+            brief_sec = _find_section(ticket.brief.splitlines(), _AC_HEADING, ac_mode=True)
+        if brief_sec is not None:
+            if upgraded_canon := _upgrade_first_line_claims(canonical_claims, brief_sec):
+                canonical_claims = upgraded_canon
 
     disagreements: list[str] = []
     criteria_blocks: list[tuple[str, str]] = []
 
     evidence_disagrees = bool(
-        ticket.claims and evidence_claims and not _evidence_matches_claims(ticket.claims, ticket.criteria, ticket.qa_criteria)
+        ticket.claims
+        and evidence_claims
+        and not _evidence_matches_claims(canonical_claims, evidence_criteria, ticket.qa_criteria)
     )
     if evidence_disagrees:
         disagreements.append(_disagreement_note(criteria_source, canonical_source, canonical_source))
 
     criteria_text_kept = False
     if ticket.criteria_text:
-        ct_lines = ticket.criteria_text.strip().splitlines()
-        ct_sec = _find_section(ct_lines, _AC_HEADING, ac_mode=True)
-        covers_whole = ct_sec is not None and ct_sec.start == 0 and ct_sec.end == len(ct_lines)
         ct_matches = (
             covers_whole
+            and ct_sec is not None
             and ct_sec.is_pure
             and bool(canonical_claims)
-            and _claims_match(ct_sec.items, [c.text for c in canonical_claims])
+            and _raw_matches_claims(ct_sec.items, canonical_claims)
         )
         if ct_matches and not evidence_disagrees:
             if not has_rich_metadata and all(
-                _format_criterion(item_id, text) in ticket.criteria_text for item_id, text in ticket.criteria
+                _format_criterion(item_id, text) in ticket.criteria_text for item_id, text in evidence_criteria
             ):
                 criteria_blocks.append((ticket.criteria_text, criteria_source))
                 criteria_text_kept = True
         else:
             criteria_blocks.append((ticket.criteria_text, criteria_source))
             criteria_text_kept = True
-            if ct_sec is not None and ct_sec.items and canonical_claims and not _claims_match(
-                ct_sec.items, [c.text for c in canonical_claims]
+            if (
+                ct_sec is not None
+                and ct_sec.items
+                and canonical_claims
+                and not _raw_matches_claims(ct_sec.items, canonical_claims)
             ):
                 disagreements.append(_disagreement_note(criteria_source, canonical_source, canonical_source))
 
     if evidence_disagrees and not (
         criteria_text_kept
-        and all(_format_criterion(item_id, text) in (ticket.criteria_text or "") for item_id, text in ticket.criteria)
+        and all(_format_criterion(item_id, text) in (ticket.criteria_text or "") for item_id, text in evidence_criteria)
     ):
         listed_ev = "\n".join(_format_claim(claim, bullet=ticket.qa_criteria is not None) for claim in evidence_claims)
         if listed_ev:
@@ -440,7 +566,7 @@ def ticket_section(
     if canonical_claims and not (
         criteria_text_kept
         and not has_rich_metadata
-        and all(_format_criterion(item_id, text) in (ticket.criteria_text or "") for item_id, text in ticket.criteria)
+        and all(_format_criterion(item_id, text) in (ticket.criteria_text or "") for item_id, text in evidence_criteria)
     ):
         formatted = "\n".join(_format_claim(claim, bullet=has_rich_metadata) for claim in canonical_claims)
         criteria_blocks.append((formatted, canonical_source))
