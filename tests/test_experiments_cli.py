@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -11,8 +12,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from lib import cli
+from lib import cli, job_detail
 from lib.experiment_spec import parse_experiment_spec
+from tests.test_eval_metrics import _raw_job, setup as setup_metrics_db
 
 ROOT = Path(__file__).resolve().parents[1]
 HEAD_A = "a" * 40
@@ -773,4 +775,417 @@ def test_single_line_jsonl_pairs_and_shadow_files_load_cleanly(tmp_path: Path):
     assert rep["verdict"] == "inconclusive"
     assert "no-uncertainty-estimate" in rep["reasons"]
 
+
+def test_attribution_requires_usable_audited_comparisons_and_preserves_absent_audits(tmp_path: Path):
+    spec_data = _spec_dict(mode="off")
+
+    empty_treat = _attribution_fixture()
+    for run in empty_treat["treatment"]["runs"]:
+        run["result"] = None
+        run["scenarios"] = {}
+    paths_empty = _write_inputs(
+        tmp_path / "empty_treat",
+        spec_data=spec_data,
+        pairs=_pairs_fixture(),
+        attribution=empty_treat,
+        recovery=_recovery_fixture(),
+    )
+    res_empty = _run_orch(
+        [
+            "experiments", "report", "--spec", str(paths_empty["spec"]),
+            "--pairs", str(paths_empty["pairs"]), "--attribution", str(paths_empty["attribution"]),
+            "--recovery", str(paths_empty["recovery"]), "--json",
+        ]
+    )
+    assert res_empty.returncode == 0, res_empty.stderr
+    rep_empty = json.loads(res_empty.stdout)
+    assert rep_empty["verdict"] == "inconclusive"
+    assert rep_empty["measured"]["attribution"]["measured"] is False
+    assert rep_empty["attribution"]["treatment"]["measured"] is False
+    assert rep_empty["attribution"]["treatment"]["audited_comparisons"] == 0
+    assert "attribution:treatment-no-audited-comparisons" in rep_empty["uncertainty"]["missing_evidence"]
+
+    partial_treat = _attribution_fixture()
+    for run in partial_treat["treatment"]["runs"]:
+        run["result"] = "PARTIAL"
+        run["scenarios"] = {"checkout": {"cause": "unknown", "role": "qa", "observation": "partial"}}
+    paths_partial = _write_inputs(
+        tmp_path / "partial_treat",
+        spec_data=spec_data,
+        pairs=_pairs_fixture(),
+        attribution=partial_treat,
+        recovery=_recovery_fixture(),
+    )
+    res_partial = _run_orch(
+        [
+            "experiments", "report", "--spec", str(paths_partial["spec"]),
+            "--pairs", str(paths_partial["pairs"]), "--attribution", str(paths_partial["attribution"]),
+            "--recovery", str(paths_partial["recovery"]), "--json",
+        ]
+    )
+    assert res_partial.returncode == 0, res_partial.stderr
+    rep_partial = json.loads(res_partial.stdout)
+    assert rep_partial["verdict"] == "inconclusive"
+    assert rep_partial["measured"]["attribution"]["measured"] is False
+    assert "attribution:treatment-no-audited-comparisons" in rep_partial["uncertainty"]["missing_evidence"]
+
+    fp_spec = _spec_dict(
+        mode="off",
+        extra_safety=[{"metric": "qa_false_pass_rate", "comparator": "max", "threshold": 0.0, "required": True}],
+    )
+    for label, audit_mode in (("omitted", "omit"), ("null", None), ("unknown", "unknown")):
+        attr_absent = _attribution_fixture()
+        for run in attr_absent["treatment"]["runs"]:
+            if audit_mode == "omit":
+                del run["audit"]
+            else:
+                run["audit"] = audit_mode
+        paths_absent = _write_inputs(
+            tmp_path / f"audit_{label}",
+            spec_data=fp_spec,
+            pairs=_pairs_fixture(),
+            attribution=attr_absent,
+            recovery=_recovery_fixture(),
+        )
+        res_absent = _run_orch(
+            [
+                "experiments", "report", "--spec", str(paths_absent["spec"]),
+                "--pairs", str(paths_absent["pairs"]), "--attribution", str(paths_absent["attribution"]),
+                "--recovery", str(paths_absent["recovery"]), "--json",
+            ]
+        )
+        assert res_absent.returncode == 0, res_absent.stderr
+        rep_absent = json.loads(res_absent.stdout)
+        assert rep_absent["verdict"] == "inconclusive"
+        assert rep_absent["measured"]["attribution"]["measured"] is False
+        assert rep_absent["attribution"]["treatment"]["false_passes"] == {"numerator": 0, "denominator": 0, "rate": None}
+        assert rep_absent["attribution"]["treatment"]["false_failures"] == {"numerator": 0, "denominator": 0, "rate": None}
+        assert rep_absent["attribution"]["treatment"]["unknown_audit_runs"] == 3
+        assert all(row["qa"] == "unknown" for row in rep_absent["attribution"]["treatment"]["confusion"])
+        by_metric = {g["metric"]: g for g in rep_absent["guardrails"]}
+        assert by_metric["qa_false_pass_rate"]["status"] == "insufficient"
+        assert rep_absent["uncertainty"]["attribution_unknown_audit_runs"]["treatment"] == 3
+        assert any("unknown audit" in item for item in rep_absent["uncertainty"]["items"])
+
+    mixed_attr = _attribution_fixture()
+    del mixed_attr["treatment"]["runs"][0]["audit"]
+    paths_mixed = _write_inputs(
+        tmp_path / "audit_mixed",
+        spec_data=fp_spec,
+        pairs=_pairs_fixture(),
+        attribution=mixed_attr,
+        recovery=_recovery_fixture(),
+    )
+    res_mixed = _run_orch(
+        [
+            "experiments", "report", "--spec", str(paths_mixed["spec"]),
+            "--pairs", str(paths_mixed["pairs"]), "--attribution", str(paths_mixed["attribution"]),
+            "--recovery", str(paths_mixed["recovery"]), "--json",
+        ]
+    )
+    assert res_mixed.returncode == 0, res_mixed.stderr
+    rep_mixed = json.loads(res_mixed.stdout)
+    assert rep_mixed["attribution"]["treatment"]["false_passes"] == {"numerator": 0, "denominator": 1, "rate": 0.0}
+    assert rep_mixed["attribution"]["treatment"]["unknown_audit_runs"] == 1
+    assert {"operator": "verified", "qa": "unknown", "count": 1} in rep_mixed["attribution"]["treatment"]["confusion"]
+    assert rep_mixed["uncertainty"]["attribution_unknown_audit_runs"]["treatment"] == 1
+
+
+def test_matched_outcomes_distinguishes_eligible_pairs_from_measured_values(tmp_path: Path):
+    spec_data = _spec_dict(mode="off")
+
+    empty_outcomes = _pairs_fixture()
+    for pair in empty_outcomes:
+        pair["baseline"]["outcomes"] = {}
+        pair["treatment"]["outcomes"] = {}
+    paths_empty = _write_inputs(
+        tmp_path / "empty_outcomes",
+        spec_data=spec_data,
+        pairs=empty_outcomes,
+        attribution=_attribution_fixture(),
+        recovery=_recovery_fixture(),
+    )
+    res_empty = _run_orch(
+        [
+            "experiments", "report", "--spec", str(paths_empty["spec"]),
+            "--pairs", str(paths_empty["pairs"]), "--attribution", str(paths_empty["attribution"]),
+            "--recovery", str(paths_empty["recovery"]), "--json",
+        ]
+    )
+    assert res_empty.returncode == 0, res_empty.stderr
+    rep_empty = json.loads(res_empty.stdout)
+    mo = rep_empty["measured"]["matched_outcomes"]
+    assert mo["provided"] is True
+    assert mo["measured"] is False
+    assert mo["eligible_pairs"] == 10
+    assert mo["scored_pairs"] == 0
+    assert mo["measured_primary_pairs"] == 0
+    assert mo["observed_guardrails"] == {}
+    assert "matched_outcomes:primary" in rep_empty["uncertainty"]["missing_evidence"]
+    assert rep_empty["verdict"] == "inconclusive"
+
+    guard_only = _pairs_fixture()
+    for pair in guard_only:
+        del pair["baseline"]["outcomes"]["first_review_approval_rate"]
+        del pair["treatment"]["outcomes"]["first_review_approval_rate"]
+    paths_guard = _write_inputs(
+        tmp_path / "guard_only",
+        spec_data=spec_data,
+        pairs=guard_only,
+        attribution=_attribution_fixture(),
+        recovery=_recovery_fixture(),
+    )
+    res_guard = _run_orch(
+        [
+            "experiments", "report", "--spec", str(paths_guard["spec"]),
+            "--pairs", str(paths_guard["pairs"]), "--attribution", str(paths_guard["attribution"]),
+            "--recovery", str(paths_guard["recovery"]), "--json",
+        ]
+    )
+    assert res_guard.returncode == 0, res_guard.stderr
+    rep_guard = json.loads(res_guard.stdout)
+    mo_guard = rep_guard["measured"]["matched_outcomes"]
+    assert mo_guard["measured"] is False
+    assert mo_guard["eligible_pairs"] == 10
+    assert mo_guard["measured_primary_pairs"] == 0
+    assert mo_guard["observed_guardrails"] == {"escaped_defect_rate": 10, "missing_mandatory_proof_count": 10}
+    assert "matched_outcomes:primary" in rep_guard["uncertainty"]["missing_evidence"]
+
+    excluded_pairs = _pairs_fixture()
+    for pair in excluded_pairs:
+        pair["treatment"]["project"] = "other/repo"
+    paths_excl = _write_inputs(
+        tmp_path / "excluded",
+        spec_data=spec_data,
+        pairs=excluded_pairs,
+        attribution=_attribution_fixture(),
+        recovery=_recovery_fixture(),
+    )
+    res_excl = _run_orch(
+        [
+            "experiments", "report", "--spec", str(paths_excl["spec"]),
+            "--pairs", str(paths_excl["pairs"]), "--attribution", str(paths_excl["attribution"]),
+            "--recovery", str(paths_excl["recovery"]), "--json",
+        ]
+    )
+    assert res_excl.returncode == 0, res_excl.stderr
+    rep_excl = json.loads(res_excl.stdout)
+    assert rep_excl["measured"]["matched_outcomes"]["measured"] is False
+    assert rep_excl["measured"]["matched_outcomes"]["eligible_pairs"] == 0
+    assert rep_excl["measured"]["matched_outcomes"]["scored_pairs"] == 0
+    assert "matched_outcomes:no-eligible-pairs" in rep_excl["uncertainty"]["missing_evidence"]
+
+
+def test_overlapping_guardrail_and_stop_condition_sources_do_not_mask_breaches_or_conflicts(tmp_path: Path):
+    rec_spec = _spec_dict(
+        mode="off",
+        extra_safety=[{"metric": "human_decisions", "comparator": "max_increase", "threshold": 0.0, "required": True}],
+    )
+    pairs_hd0 = _pairs_fixture()
+    for pair in pairs_hd0:
+        pair["baseline"]["outcomes"]["human_decisions"] = 0
+        pair["treatment"]["outcomes"]["human_decisions"] = 0
+
+    paths_breach = _write_inputs(
+        tmp_path / "rec_breach_overlap",
+        spec_data=rec_spec,
+        pairs=pairs_hd0,
+        attribution=_attribution_fixture(),
+        recovery=_recovery_fixture(treatment_human_decisions=3),
+    )
+    res_breach = _run_orch(
+        [
+            "experiments", "report", "--spec", str(paths_breach["spec"]),
+            "--pairs", str(paths_breach["pairs"]), "--attribution", str(paths_breach["attribution"]),
+            "--recovery", str(paths_breach["recovery"]), "--json",
+        ]
+    )
+    assert res_breach.returncode == 0, res_breach.stderr
+    rep_breach = json.loads(res_breach.stdout)
+    assert rep_breach["verdict"] == "rollback"
+    by_metric = {g["metric"]: g for g in rep_breach["guardrails"]}
+    assert by_metric["human_decisions"]["status"] == "fail"
+    assert by_metric["human_decisions"]["source"] == "recovery"
+    assert by_metric["human_decisions"]["observed"] == pytest.approx(2.0)
+    assert by_metric["human_decisions"]["conflict"] is True
+    assert "human_decisions" in rep_breach["uncertainty"]["guardrail_source_conflicts"]
+
+    paths_pass_conflict = _write_inputs(
+        tmp_path / "rec_pass_conflict",
+        spec_data=rec_spec,
+        pairs=pairs_hd0,
+        attribution=_attribution_fixture(),
+        recovery=_recovery_fixture(treatment_human_decisions=0),
+    )
+    res_pass_conflict = _run_orch(
+        [
+            "experiments", "report", "--spec", str(paths_pass_conflict["spec"]),
+            "--pairs", str(paths_pass_conflict["pairs"]), "--attribution", str(paths_pass_conflict["attribution"]),
+            "--recovery", str(paths_pass_conflict["recovery"]), "--json",
+        ]
+    )
+    assert res_pass_conflict.returncode == 0, res_pass_conflict.stderr
+    rep_pass_conflict = json.loads(res_pass_conflict.stdout)
+    assert rep_pass_conflict["verdict"] == "inconclusive"
+    assert "guardrail-source-conflict:human_decisions" in rep_pass_conflict["reasons"]
+    assert "human_decisions" in rep_pass_conflict["uncertainty"]["guardrail_source_conflicts"]
+
+    attr_spec = _spec_dict(
+        mode="off",
+        extra_safety=[{"metric": "qa_false_pass_rate", "comparator": "max", "threshold": 0.1, "required": True}],
+    )
+    pairs_fp0 = _pairs_fixture()
+    for pair in pairs_fp0:
+        pair["baseline"]["outcomes"]["qa_false_pass_rate"] = 0.0
+        pair["treatment"]["outcomes"]["qa_false_pass_rate"] = 0.0
+    paths_attr = _write_inputs(
+        tmp_path / "attr_breach_overlap",
+        spec_data=attr_spec,
+        pairs=pairs_fp0,
+        attribution=_attribution_fixture(treatment_false_pass=True),
+        recovery=_recovery_fixture(),
+    )
+    res_attr = _run_orch(
+        [
+            "experiments", "report", "--spec", str(paths_attr["spec"]),
+            "--pairs", str(paths_attr["pairs"]), "--attribution", str(paths_attr["attribution"]),
+            "--recovery", str(paths_attr["recovery"]), "--json",
+        ]
+    )
+    assert res_attr.returncode == 0, res_attr.stderr
+    rep_attr = json.loads(res_attr.stdout)
+    assert rep_attr["verdict"] == "rollback"
+    by_metric = {g["metric"]: g for g in rep_attr["guardrails"]}
+    assert by_metric["qa_false_pass_rate"]["status"] == "fail"
+    assert by_metric["qa_false_pass_rate"]["source"] == "attribution"
+    assert by_metric["qa_false_pass_rate"]["conflict"] is True
+
+    stop_spec = _spec_dict(
+        mode="off",
+        stop_conditions=[
+            {
+                "name": "rollback-on-recovery-seconds",
+                "metric": "recovery_seconds",
+                "comparator": "ge",
+                "threshold": 100.0,
+                "action": "rollback",
+            }
+        ],
+    )
+    pairs_rs0 = _pairs_fixture()
+    for pair in pairs_rs0:
+        pair["baseline"]["outcomes"]["recovery_seconds"] = 0.0
+        pair["treatment"]["outcomes"]["recovery_seconds"] = 0.0
+    paths_stop = _write_inputs(
+        tmp_path / "stop_overlap",
+        spec_data=stop_spec,
+        pairs=pairs_rs0,
+        attribution=_attribution_fixture(),
+        recovery=_recovery_fixture(),
+    )
+    res_stop = _run_orch(
+        [
+            "experiments", "report", "--spec", str(paths_stop["spec"]),
+            "--pairs", str(paths_stop["pairs"]), "--attribution", str(paths_stop["attribution"]),
+            "--recovery", str(paths_stop["recovery"]), "--json",
+        ]
+    )
+    assert res_stop.returncode == 0, res_stop.stderr
+    rep_stop = json.loads(res_stop.stdout)
+    assert rep_stop["verdict"] == "rollback"
+    assert "stop-condition:rollback-on-recovery-seconds" in rep_stop["reasons"]
+    assert rep_stop["stop_conditions"][0]["source"] == "recovery"
+    assert rep_stop["stop_conditions"][0]["conflict"] is True
+
+
+def test_snapshot_db_fingerprint_accounts_for_referenced_sidecars_and_reports_missing_ones(tmp_path: Path):
+    spec_data = _spec_dict(mode="off")
+    paths = _write_inputs(
+        tmp_path / "inputs",
+        spec_data=spec_data,
+        pairs=_pairs_fixture(),
+        attribution=_attribution_fixture(),
+        recovery=_recovery_fixture(),
+    )
+
+    orig_dir = tmp_path / "orig"
+    _dispatcher, queue = setup_metrics_db(orig_dir)
+    with sqlite3.connect(queue.path) as conn:
+        _raw_job(conn, "20", "fix", {"instruction": "CI failed on h1"}, head="h1")
+        conn.commit()
+    with queue.connect() as conn:
+        assert job_detail.spill_existing(conn) == 1
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    full_copy_dir = tmp_path / "full_copy"
+    full_copy_dir.mkdir()
+    full_copy_db = full_copy_dir / "orch.db"
+    shutil.copy2(queue.path, full_copy_db)
+    shutil.copytree(orig_dir / job_detail.DIRECTORY, full_copy_dir / job_detail.DIRECTORY)
+
+    no_sidecar_dir = tmp_path / "no_sidecar"
+    no_sidecar_dir.mkdir()
+    no_sidecar_db = no_sidecar_dir / "orch.db"
+    shutil.copy2(queue.path, no_sidecar_db)
+    assert queue.path.read_bytes() == no_sidecar_db.read_bytes()
+
+    modified_sidecar_dir = tmp_path / "modified_sidecar"
+    modified_sidecar_dir.mkdir()
+    modified_sidecar_db = modified_sidecar_dir / "orch.db"
+    shutil.copy2(queue.path, modified_sidecar_db)
+    shutil.copytree(orig_dir / job_detail.DIRECTORY, modified_sidecar_dir / job_detail.DIRECTORY)
+    sidecar_files = list((modified_sidecar_dir / job_detail.DIRECTORY).glob("*.json"))
+    assert len(sidecar_files) == 1
+    sidecar_files[0].write_text(json.dumps({"instruction": "address the review"}), encoding="utf-8")
+
+    incomplete_sidecar_dir = tmp_path / "incomplete_sidecar"
+    incomplete_sidecar_dir.mkdir()
+    incomplete_sidecar_db = incomplete_sidecar_dir / "orch.db"
+    shutil.copy2(queue.path, incomplete_sidecar_db)
+    shutil.copytree(orig_dir / job_detail.DIRECTORY, incomplete_sidecar_dir / job_detail.DIRECTORY)
+    inc_files = list((incomplete_sidecar_dir / job_detail.DIRECTORY).glob("*.json"))
+    inc_files[0].write_text(json.dumps({}), encoding="utf-8")
+
+    def _run_with_db(db: Path) -> tuple[str, dict]:
+        res = _run_orch(
+            [
+                "experiments", "report", "--spec", str(paths["spec"]),
+                "--pairs", str(paths["pairs"]), "--attribution", str(paths["attribution"]),
+                "--recovery", str(paths["recovery"]), "--db", str(db), "--json",
+            ]
+        )
+        assert res.returncode == 0, res.stderr
+        return res.stdout, json.loads(res.stdout)
+
+    out_orig, rep_orig = _run_with_db(queue.path)
+    out_full, rep_full = _run_with_db(full_copy_db)
+    _out_no, rep_no = _run_with_db(no_sidecar_db)
+    _out_mod, rep_mod = _run_with_db(modified_sidecar_db)
+    _out_inc, rep_inc = _run_with_db(incomplete_sidecar_db)
+
+    assert out_orig == out_full
+    assert rep_orig["snapshot"]["metrics"]["ci-fix-without-log"] == 1
+    assert rep_orig["measured"]["snapshot_db"]["measured"] is True
+    assert rep_orig["measured"]["snapshot_db"]["referenced_sidecars"] == 1
+    assert rep_orig["measured"]["snapshot_db"]["present_sidecars"] == 1
+    assert rep_orig["measured"]["snapshot_db"]["missing_sidecars"] == 0
+    assert rep_orig["uncertainty"]["missing_snapshot_sidecars"] == []
+
+    assert rep_no["snapshot"]["metrics"]["ci-fix-without-log"] == 0
+    assert rep_no["measured"]["snapshot_db"]["sha256"] != rep_orig["measured"]["snapshot_db"]["sha256"]
+    assert rep_no["measured"]["snapshot_db"]["measured"] is False
+    assert rep_no["measured"]["snapshot_db"]["missing_sidecars"] == 1
+    assert len(rep_no["uncertainty"]["missing_snapshot_sidecars"]) == 1
+    assert rep_no["uncertainty"]["missing_snapshot_sidecars"][0]["reason"] == "missing-file"
+    assert any("job-detail" in item for item in rep_no["uncertainty"]["items"])
+
+    assert rep_mod["snapshot"]["metrics"]["ci-fix-without-log"] == 0
+    assert rep_mod["measured"]["snapshot_db"]["sha256"] != rep_orig["measured"]["snapshot_db"]["sha256"]
+    assert rep_mod["measured"]["snapshot_db"]["sha256"] != rep_no["measured"]["snapshot_db"]["sha256"]
+    assert rep_mod["measured"]["snapshot_db"]["measured"] is True
+
+    assert rep_inc["measured"]["snapshot_db"]["sha256"] != rep_orig["measured"]["snapshot_db"]["sha256"]
+    assert rep_inc["measured"]["snapshot_db"]["measured"] is False
+    assert rep_inc["measured"]["snapshot_db"]["missing_sidecars"] == 1
+    assert rep_inc["uncertainty"]["missing_snapshot_sidecars"][0]["reason"] == "missing-keys"
 

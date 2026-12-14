@@ -13,11 +13,11 @@ from contextlib import closing
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 
 import yaml
 
-from lib import epoch, eval_qa_attribution, eval_recovery, eval_report, experiment_score, experiment_shadow
+from lib import epoch, eval_qa_attribution, eval_recovery, eval_report, experiment_score, experiment_shadow, job_detail
 from lib.commands.common import _Parser
 from lib.experiment_spec import ARMS, ExperimentSpec, ExperimentSpecError, SafetyMetric, load_experiment_spec
 from lib.load import load_yaml
@@ -33,6 +33,7 @@ INTERPRETATION = (
 
 _ALLOWED_RUN_RESULTS = frozenset({"PASS", "FAIL", "PARTIAL", "BLOCKED", None})
 _ALLOWED_RULING_RESULTS = frozenset({"PASS", "FAIL", None})
+_ALLOWED_SCENARIO_LABELS = frozenset({*get_args(Cause), "verified"})
 _ALLOWED_GAP_KINDS = frozenset(
     {
         "lane-commit",
@@ -179,7 +180,7 @@ def _parse_gap(raw: object, context: str) -> Gap:
     return Gap(kind=cast(GapKind, kind), scenario=scenario, lane=lane, detail=detail)
 
 
-def _parse_classified_run(raw: object, context: str) -> eval_qa_attribution.ClassifiedRun:
+def _parse_classified_run(raw: object, context: str) -> tuple[eval_qa_attribution.ClassifiedRun, bool]:
     if not isinstance(raw, Mapping):
         raise ExperimentReportError(f"{context} must be an object")
     identity = _parse_identity(raw.get("identity"), context)
@@ -196,7 +197,11 @@ def _parse_classified_run(raw: object, context: str) -> eval_qa_attribution.Clas
     for name, pred in raw_scenarios.items():
         if not isinstance(name, str) or not name.strip():
             raise ExperimentReportError(f"{context}.scenarios keys must be non-empty strings")
-        if pred is None or isinstance(pred, str):
+        if pred is None:
+            scenarios[name] = None
+        elif isinstance(pred, str):
+            if pred not in _ALLOWED_SCENARIO_LABELS:
+                raise ExperimentReportError(f"{context}.scenarios[{name!r}] has invalid QA cause")
             scenarios[name] = cast(Literal["verified"] | None, pred)
         elif isinstance(pred, Mapping):
             cause = pred.get("cause")
@@ -204,23 +209,34 @@ def _parse_classified_run(raw: object, context: str) -> eval_qa_attribution.Clas
             obs = pred.get("observation", "")
             if not isinstance(cause, str) or not isinstance(role, str) or not isinstance(obs, str):
                 raise ExperimentReportError(f"{context}.scenarios[{name!r}] attribution fields must be strings")
+            if cause not in _ALLOWED_SCENARIO_LABELS:
+                raise ExperimentReportError(f"{context}.scenarios[{name!r}] has invalid QA cause")
             scenarios[name] = Attribution(cause=cast(Cause, cause), role=cast(Role, role), observation=obs)
         else:
             raise ExperimentReportError(f"{context}.scenarios[{name!r}] has unsupported type")
-    raw_audit = raw.get("audit", "clean")
-    if raw_audit == "clean":
+
+    audit_unknown = False
+    if "audit" not in raw or raw["audit"] is None or raw["audit"] == "unknown":
+        audit_unknown = True
         audit_val: Literal["clean"] | tuple[Gap, ...] = "clean"
-    elif isinstance(raw_audit, list):
-        gaps = tuple(_parse_gap(g, f"{context}.audit[{i}]") for i, g in enumerate(raw_audit))
+        result = None
+        scenarios = {name: Attribution(cause="unknown", role="qa", observation="") for name in scenarios}
+    elif raw["audit"] == "clean":
+        audit_val = "clean"
+    elif isinstance(raw["audit"], list):
+        gaps = tuple(_parse_gap(g, f"{context}.audit[{i}]") for i, g in enumerate(raw["audit"]))
         audit_val = gaps if gaps else "clean"
     else:
-        raise ExperimentReportError(f"{context}.audit must be 'clean' or a list of gaps")
-    return eval_qa_attribution.ClassifiedRun(
-        identity=identity,
-        runner=runner,
-        result=cast(Literal["PASS", "FAIL", "PARTIAL", "BLOCKED"] | None, result),
-        scenarios=scenarios,
-        audit=audit_val,
+        raise ExperimentReportError(f"{context}.audit must be 'clean', 'unknown', null, or a list of gaps")
+    return (
+        eval_qa_attribution.ClassifiedRun(
+            identity=identity,
+            runner=runner,
+            result=cast(Literal["PASS", "FAIL", "PARTIAL", "BLOCKED"] | None, result),
+            scenarios=scenarios,
+            audit=audit_val,
+        ),
+        audit_unknown,
     )
 
 
@@ -257,13 +273,45 @@ def _count_dict(count: eval_qa_attribution.Count, *, include_rate: bool) -> dict
     return out
 
 
-def _serialize_attribution_report(report: eval_qa_attribution.Report) -> dict[str, Any]:
+def _count_unknown_audit_runs(
+    parsed_runs: Sequence[tuple[eval_qa_attribution.ClassifiedRun, bool]],
+    filters: Mapping[str, str | None],
+) -> int:
+    by_key: dict[tuple[str, str], list[tuple[eval_qa_attribution.ClassifiedRun, bool]]] = {}
+    for run, audit_unknown in parsed_runs:
+        key = (run.identity.repo.lower(), run.identity.run_id)
+        by_key.setdefault(key, []).append((run, audit_unknown))
+    count = 0
+    for (repo, _run_id), group in by_key.items():
+        first = group[0][0]
+        if filters["runner"] is not None and filters["runner"] != first.runner:
+            continue
+        if filters["project"] is not None and filters["project"].lower() != repo:
+            continue
+        if any(run.moved for run, _ in group):
+            continue
+        if filters["scenario"] is not None and not any(
+            filters["scenario"] in run.scenarios or any(gap.scenario == filters["scenario"] for gap in run.gaps)
+            for run, _ in group
+        ):
+            continue
+        if any(audit_unknown for _, audit_unknown in group):
+            count += 1
+    return count
+
+
+def _serialize_attribution_report(
+    report: eval_qa_attribution.Report, *, unknown_audit_runs: int = 0
+) -> dict[str, Any]:
     total_runs = report.unlabelled_runs.denominator
     ruled_runs = total_runs - report.unlabelled_runs.numerator
+    audited_comparisons = report.false_passes.denominator + report.false_failures.denominator
     return {
-        "measured": total_runs > 0,
+        "measured": audited_comparisons > 0,
         "total_runs": total_runs,
         "ruled_runs": ruled_runs,
+        "audited_comparisons": audited_comparisons,
+        "unknown_audit_runs": unknown_audit_runs,
         "false_passes": _count_dict(report.false_passes, include_rate=True),
         "false_failures": _count_dict(report.false_failures, include_rate=True),
         "unlabelled_runs": _count_dict(report.unlabelled_runs, include_rate=False),
@@ -299,8 +347,12 @@ def _evaluate_attribution(data: Mapping[str, Any] | None) -> tuple[dict[str, Any
             "measured": False,
             "baseline_runs": 0,
             "baseline_ruled_runs": 0,
+            "baseline_audited_comparisons": 0,
+            "baseline_unknown_audit_runs": 0,
             "treatment_runs": 0,
             "treatment_ruled_runs": 0,
+            "treatment_audited_comparisons": 0,
+            "treatment_unknown_audit_runs": 0,
             "filters": {"runner": None, "project": None, "scenario": None},
             "sha256": None,
         }
@@ -345,7 +397,8 @@ def _evaluate_attribution(data: Mapping[str, Any] | None) -> tuple[dict[str, Any
         raw_rulings = raw_arm.get("rulings", [])
         if not isinstance(raw_runs, list) or not isinstance(raw_rulings, list):
             raise ExperimentReportError(f"attribution.{arm}.runs and rulings must be lists")
-        runs = [_parse_classified_run(r, f"attribution.{arm}.runs[{i}]") for i, r in enumerate(raw_runs)]
+        parsed_runs = [_parse_classified_run(r, f"attribution.{arm}.runs[{i}]") for i, r in enumerate(raw_runs)]
+        runs = [run for run, _ in parsed_runs]
         rulings = [
             *shared_rulings,
             *(_parse_operator_ruling(r, f"attribution.{arm}.rulings[{i}]") for i, r in enumerate(raw_rulings)),
@@ -360,7 +413,8 @@ def _evaluate_attribution(data: Mapping[str, Any] | None) -> tuple[dict[str, Any
             )
         except ValueError as exc:
             raise ExperimentReportError(f"attribution.{arm}: {exc}") from None
-        serialized = _serialize_attribution_report(built)
+        unknown_audit_runs = _count_unknown_audit_runs(parsed_runs, filters)
+        serialized = _serialize_attribution_report(built, unknown_audit_runs=unknown_audit_runs)
         arms_out[arm] = serialized
         canonical_payload["arms"][arm] = serialized
 
@@ -373,8 +427,16 @@ def _evaluate_attribution(data: Mapping[str, Any] | None) -> tuple[dict[str, Any
         base_ff_rate = base["false_failures"]["rate"]
         treat_ff_rate = treat["false_failures"]["rate"]
         comparison = {
-            "false_passes_delta": treat["false_passes"]["numerator"] - base["false_passes"]["numerator"],
-            "false_failures_delta": treat["false_failures"]["numerator"] - base["false_failures"]["numerator"],
+            "false_passes_delta": (
+                None
+                if base["false_passes"]["denominator"] == 0 or treat["false_passes"]["denominator"] == 0
+                else treat["false_passes"]["numerator"] - base["false_passes"]["numerator"]
+            ),
+            "false_failures_delta": (
+                None
+                if base["false_failures"]["denominator"] == 0 or treat["false_failures"]["denominator"] == 0
+                else treat["false_failures"]["numerator"] - base["false_failures"]["numerator"]
+            ),
             "false_pass_rate_delta": (
                 None if base_fp_rate is None or treat_fp_rate is None else treat_fp_rate - base_fp_rate
             ),
@@ -392,11 +454,15 @@ def _evaluate_attribution(data: Mapping[str, Any] | None) -> tuple[dict[str, Any
     }
     measured = {
         "provided": True,
-        "measured": bool(base and base["ruled_runs"] > 0 and treat and treat["ruled_runs"] > 0),
+        "measured": bool(base and base["measured"] and treat and treat["measured"]),
         "baseline_runs": 0 if base is None else base["total_runs"],
         "baseline_ruled_runs": 0 if base is None else base["ruled_runs"],
+        "baseline_audited_comparisons": 0 if base is None else base["audited_comparisons"],
+        "baseline_unknown_audit_runs": 0 if base is None else base["unknown_audit_runs"],
         "treatment_runs": 0 if treat is None else treat["total_runs"],
         "treatment_ruled_runs": 0 if treat is None else treat["ruled_runs"],
+        "treatment_audited_comparisons": 0 if treat is None else treat["audited_comparisons"],
+        "treatment_unknown_audit_runs": 0 if treat is None else treat["unknown_audit_runs"],
         "filters": filters,
         "sha256": digest,
     }
@@ -685,6 +751,22 @@ def _evaluate_arm_guardrail(
     }
 
 
+_GUARDRAIL_SEVERITY = {"fail": 3, "insufficient": 2, "pass": 1}
+_STOP_SEVERITY = {"triggered": 2, "clear": 1}
+_SOURCE_PRIORITY = {"attribution": 2, "recovery": 2, "matched_outcomes": 1}
+
+
+def _sources_disagree(entries: Sequence[Mapping[str, Any]]) -> bool:
+    if len(entries) < 2:
+        return False
+    first_obs = float(entries[0]["observed"])
+    first_status = entries[0]["status"]
+    return any(
+        entry["status"] != first_status or not math.isclose(first_obs, float(entry["observed"]), rel_tol=1e-9, abs_tol=1e-9)
+        for entry in entries[1:]
+    )
+
+
 def _unify_guardrails(
     spec: ExperimentSpec,
     score_result: Mapping[str, Any],
@@ -693,20 +775,50 @@ def _unify_guardrails(
 ) -> list[dict[str, Any]]:
     unified: list[dict[str, Any]] = []
     for guard, scored in zip(spec.safety_metrics, score_result["guardrails"]):
+        candidates: list[dict[str, Any]] = []
         if scored["observed"] is not None:
-            unified.append({**scored, "source": "matched_outcomes"})
-            continue
+            candidates.append({**scored, "source": "matched_outcomes"})
+        attr_eval: dict[str, Any] | None = None
         if guard.metric in _ATTRIBUTION_METRIC_ALIASES:
             base_val = _attribution_metric_value(attribution.get("baseline"), guard.metric)
             treat_val = _attribution_metric_value(attribution.get("treatment"), guard.metric)
-            unified.append(_evaluate_arm_guardrail(guard, base_val, treat_val, "attribution"))
-            continue
+            attr_eval = _evaluate_arm_guardrail(guard, base_val, treat_val, "attribution")
+            if attr_eval["observed"] is not None:
+                candidates.append(attr_eval)
+        rec_eval: dict[str, Any] | None = None
         if guard.metric in _RECOVERY_METRIC_ALIASES:
             base_val = _recovery_metric_value(recovery.get("baseline"), guard.metric)
             treat_val = _recovery_metric_value(recovery.get("treatment"), guard.metric)
-            unified.append(_evaluate_arm_guardrail(guard, base_val, treat_val, "recovery"))
-            continue
-        unified.append({**scored, "source": "missing"})
+            rec_eval = _evaluate_arm_guardrail(guard, base_val, treat_val, "recovery")
+            if rec_eval["observed"] is not None:
+                candidates.append(rec_eval)
+
+        if not candidates:
+            fallback = attr_eval or rec_eval or {**scored, "source": "missing"}
+            unified.append({**fallback, "conflict": False})
+        elif len(candidates) == 1:
+            unified.append({**candidates[0], "conflict": False})
+        else:
+            conflict = _sources_disagree(candidates)
+            chosen = max(
+                candidates,
+                key=lambda item: (_GUARDRAIL_SEVERITY[item["status"]], _SOURCE_PRIORITY[item["source"]]),
+            )
+            unified.append(
+                {
+                    **chosen,
+                    "conflict": conflict,
+                    "sources": [
+                        {
+                            "source": item["source"],
+                            "observed": item["observed"],
+                            "status": item["status"],
+                            "pairs": item["pairs"],
+                        }
+                        for item in candidates
+                    ],
+                }
+            )
     return unified
 
 
@@ -753,8 +865,7 @@ def _evaluate_stop_conditions(
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for cond in spec.stop_conditions:
-        source = "missing"
-        observed: float | None = None
+        candidates: list[dict[str, Any]] = []
         treated = [
             _finite_number(outcomes.get(cond.metric))
             for pair in valid_pairs
@@ -762,33 +873,61 @@ def _evaluate_stop_conditions(
         ]
         present = [v for v in treated if v is not None]
         if present:
-            observed = statistics.fmean(present)
-            source = "matched_outcomes"
-        elif cond.metric in _ATTRIBUTION_METRIC_ALIASES:
-            observed = _attribution_metric_value(attribution.get("treatment"), cond.metric)
-            source = "attribution"
-        elif cond.metric in _RECOVERY_METRIC_ALIASES:
-            observed = _recovery_metric_value(recovery.get("treatment"), cond.metric)
-            source = "recovery"
+            obs = statistics.fmean(present)
+            trig = _stop_condition_triggered(cond.comparator, obs, cond.threshold)
+            candidates.append(
+                {"source": "matched_outcomes", "observed": obs, "status": "triggered" if trig else "clear", "triggered": trig}
+            )
+        if cond.metric in _ATTRIBUTION_METRIC_ALIASES:
+            attr_obs = _attribution_metric_value(attribution.get("treatment"), cond.metric)
+            if attr_obs is not None:
+                trig = _stop_condition_triggered(cond.comparator, attr_obs, cond.threshold)
+                candidates.append(
+                    {"source": "attribution", "observed": attr_obs, "status": "triggered" if trig else "clear", "triggered": trig}
+                )
+        if cond.metric in _RECOVERY_METRIC_ALIASES:
+            rec_obs = _recovery_metric_value(recovery.get("treatment"), cond.metric)
+            if rec_obs is not None:
+                trig = _stop_condition_triggered(cond.comparator, rec_obs, cond.threshold)
+                candidates.append(
+                    {"source": "recovery", "observed": rec_obs, "status": "triggered" if trig else "clear", "triggered": trig}
+                )
 
-        if observed is None:
-            status = "insufficient"
-            triggered = False
-        elif _stop_condition_triggered(cond.comparator, observed, cond.threshold):
-            status = "triggered"
-            triggered = True
+        if not candidates:
+            fallback_source = (
+                "attribution"
+                if cond.metric in _ATTRIBUTION_METRIC_ALIASES
+                else ("recovery" if cond.metric in _RECOVERY_METRIC_ALIASES else "missing")
+            )
+            results.append(
+                {
+                    **cond.to_dict(),
+                    "source": fallback_source,
+                    "observed": None,
+                    "status": "insufficient",
+                    "triggered": False,
+                    "conflict": False,
+                }
+            )
+        elif len(candidates) == 1:
+            results.append({**cond.to_dict(), **candidates[0], "conflict": False})
         else:
-            status = "clear"
-            triggered = False
-        results.append(
-            {
-                **cond.to_dict(),
-                "source": source,
-                "observed": observed,
-                "status": status,
-                "triggered": triggered,
-            }
-        )
+            conflict = _sources_disagree(candidates)
+            chosen = max(
+                candidates,
+                key=lambda item: (_STOP_SEVERITY[item["status"]], _SOURCE_PRIORITY[item["source"]]),
+            )
+            results.append(
+                {
+                    **cond.to_dict(),
+                    **chosen,
+                    "conflict": conflict,
+                    "sources": [
+                        {"source": item["source"], "observed": item["observed"], "status": item["status"]}
+                        for item in candidates
+                    ],
+                }
+            )
     return results
 
 
@@ -801,15 +940,21 @@ def _missing_evidence(
     missing: list[str] = []
     if not pairs_provided or score_result["sample_sizes"]["submitted"] == 0:
         missing.append("matched_outcomes")
+    elif score_result["sample_sizes"]["scored"] == 0:
+        missing.append("matched_outcomes:no-eligible-pairs")
+    elif score_result["primary_outcome"]["sample_size"]["pairs"] == 0:
+        missing.append("matched_outcomes:primary")
     if not attribution["provided"]:
         missing.append("attribution")
     else:
         for arm in ARMS:
             arm_data = attribution.get(arm)
-            if arm_data is None or not arm_data.get("measured"):
+            if arm_data is None or arm_data["total_runs"] == 0:
                 missing.append(f"attribution:{arm}")
             elif arm_data["ruled_runs"] == 0:
                 missing.append(f"attribution:{arm}-unruled")
+            elif arm_data["audited_comparisons"] == 0:
+                missing.append(f"attribution:{arm}-no-audited-comparisons")
     if not recovery["provided"]:
         missing.append("recovery")
     else:
@@ -856,7 +1001,13 @@ def _decide_verdict(
         f"guardrail-insufficient:{g['metric']}" for g in guardrails if g["required"] and g["status"] == "insufficient"
     )
     inconclusive_reasons.extend(
+        f"guardrail-source-conflict:{g['metric']}" for g in guardrails if g.get("conflict")
+    )
+    inconclusive_reasons.extend(
         f"stop-condition-insufficient:{s['name']}" for s in stop_conditions if s["status"] == "insufficient"
+    )
+    inconclusive_reasons.extend(
+        f"stop-condition-source-conflict:{s['name']}" for s in stop_conditions if s.get("conflict")
     )
     inconclusive_reasons.extend(f"stop-condition:{s['name']}:{s['action']}" for s in hold_stops)
     if primary["low_volume"]:
@@ -877,6 +1028,19 @@ def _decide_verdict(
     return "inconclusive", ["effect-uncertain"]
 
 
+def _snapshot_sidecar_summary(snapshot: Mapping[str, Any] | None) -> tuple[int, int, list[dict[str, Any]]]:
+    job_detail_info = (
+        snapshot.get("sidecars", {}).get("job_detail", {})
+        if isinstance(snapshot, Mapping) and isinstance(snapshot.get("sidecars"), Mapping)
+        else {}
+    )
+    return (
+        int(job_detail_info.get("referenced") or 0),
+        int(job_detail_info.get("present") or 0),
+        list(job_detail_info.get("missing") or []),
+    )
+
+
 def _build_uncertainty(
     score_result: Mapping[str, Any],
     attribution: Mapping[str, Any],
@@ -885,19 +1049,24 @@ def _build_uncertainty(
     guardrails: Sequence[Mapping[str, Any]],
     stop_conditions: Sequence[Mapping[str, Any]],
     missing_evidence: Sequence[str],
+    snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     primary = score_result["primary_outcome"]
     sample_sizes = score_result["sample_sizes"]
     insufficient_guardrails = [g["metric"] for g in guardrails if g["status"] == "insufficient"]
     insufficient_stops = [s["name"] for s in stop_conditions if s["status"] == "insufficient"]
+    guardrail_conflicts = [g["metric"] for g in guardrails if g.get("conflict")]
+    stop_conflicts = [s["name"] for s in stop_conditions if s.get("conflict")]
 
     attr_unlabelled: dict[str, dict[str, str] | None] = {}
     attr_links: dict[str, int] = {}
+    attr_unknown_audits: dict[str, int | None] = {}
     for arm in ARMS:
         arm_data = attribution.get(arm)
         if arm_data is None:
             attr_unlabelled[arm] = None
             attr_links[arm] = 0
+            attr_unknown_audits[arm] = None
         else:
             ur = arm_data["unlabelled_runs"]
             us = arm_data["unlabelled_scenarios"]
@@ -906,6 +1075,7 @@ def _build_uncertainty(
                 "scenarios": f"{us['numerator']}/{us['denominator']}",
             }
             attr_links[arm] = len(arm_data["links"])
+            attr_unknown_audits[arm] = int(arm_data.get("unknown_audit_runs", 0))
 
     rec_in_flight: dict[str, dict[str, int] | None] = {}
     for arm in ARMS:
@@ -917,6 +1087,10 @@ def _build_uncertainty(
                 "active": int(arm_data["total"]["active"]),
                 "unrecovered": int(arm_data["total"]["unrecovered"]),
             }
+
+    referenced_snapshot_sidecars, _present_snapshot_sidecars, missing_snapshot_sidecars = _snapshot_sidecar_summary(
+        snapshot
+    )
 
     items: list[str] = []
     for missing in missing_evidence:
@@ -947,6 +1121,11 @@ def _build_uncertainty(
                 f"attribution: {arm} has {ur['numerator']}/{ur['denominator']} unlabelled runs "
                 f"and {us['numerator']}/{us['denominator']} unlabelled scenarios"
             )
+        unknown_audits = int(arm_data.get("unknown_audit_runs", 0))
+        if unknown_audits > 0:
+            items.append(
+                f"attribution: {arm} has {unknown_audits}/{arm_data['total_runs']} run(s) with unknown audit status"
+            )
         if arm_data["links"]:
             items.append(f"attribution: {arm} has {len(arm_data['links'])} moved-head or replayed run link(s)")
     for arm in ARMS:
@@ -966,8 +1145,26 @@ def _build_uncertainty(
             items.append(f"shadow: {shadow['excluded_count']} record(s) excluded (mismatch or anomaly)")
     for metric in insufficient_guardrails:
         items.append(f"guardrail insufficient: {metric}")
+    for guard in guardrails:
+        if guard.get("conflict"):
+            detail = ", ".join(
+                f"{src['source']}={_fmt_num(src['observed'])} ({src['status']})" for src in guard.get("sources", [])
+            )
+            items.append(f"guardrail source conflict: {guard['metric']} ({detail})")
     for name in insufficient_stops:
         items.append(f"stop condition insufficient: {name}")
+    for cond in stop_conditions:
+        if cond.get("conflict"):
+            detail = ", ".join(
+                f"{src['source']}={_fmt_num(src['observed'])} ({src['status']})" for src in cond.get("sources", [])
+            )
+            items.append(f"stop condition source conflict: {cond['name']} ({detail})")
+    if missing_snapshot_sidecars:
+        sample = ", ".join(item["path"] for item in missing_snapshot_sidecars[:5])
+        items.append(
+            f"snapshot_db: {len(missing_snapshot_sidecars)}/{referenced_snapshot_sidecars} "
+            f"referenced job-detail sidecar(s) missing or incomplete ({sample})"
+        )
 
     return {
         "confidence": score_result["confidence"],
@@ -979,10 +1176,14 @@ def _build_uncertainty(
         "missing_primary_outcomes": primary["missing"],
         "missing_evidence": list(missing_evidence),
         "attribution_unlabelled": attr_unlabelled,
+        "attribution_unknown_audit_runs": attr_unknown_audits,
         "attribution_moved_or_replayed_links": attr_links,
         "recovery_in_flight": rec_in_flight,
         "insufficient_guardrails": insufficient_guardrails,
+        "guardrail_source_conflicts": guardrail_conflicts,
         "insufficient_stop_conditions": insufficient_stops,
+        "stop_condition_source_conflicts": stop_conflicts,
+        "missing_snapshot_sidecars": missing_snapshot_sidecars,
         "items": items,
     }
 
@@ -1017,6 +1218,90 @@ def _snapshot_latest_epoch(connection: sqlite3.Connection) -> float | None:
     return latest
 
 
+def _inspect_snapshot_sidecars(
+    connection: sqlite3.Connection, db: Path, db_sha256: str
+) -> tuple[dict[str, Any], str]:
+    resolved_db = db.resolve()
+    db_dir = resolved_db.parent
+    sqlite_sidecars: dict[str, str] = {}
+    for suffix, label in (("-wal", "wal"), ("-journal", "journal")):
+        sidecar = Path(f"{resolved_db}{suffix}")
+        if sidecar.is_file() and sidecar.stat().st_size > 0:
+            sqlite_sidecars[label] = _file_sha256(sidecar)
+
+    tables = {
+        str(row[0]).lower()
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    job_detail_manifest: dict[str, dict[str, Any]] = {}
+    missing_sidecars: list[dict[str, Any]] = []
+    present_count = 0
+    if "jobs" in tables:
+        cols = {str(row[1]).lower() for row in connection.execute("PRAGMA table_info(jobs)")}
+        if "id" in cols and "detail" in cols:
+            rows = connection.execute(
+                "SELECT id, detail FROM jobs WHERE detail IS NOT NULL ORDER BY rowid"
+            ).fetchall()
+            referenced: dict[str, set[str]] = {}
+            for job_id, detail in rows:
+                data = job_detail.as_object(detail)
+                if data is None or job_detail.MARKER not in data:
+                    continue
+                marker = data[job_detail.MARKER]
+                if not isinstance(marker, list) or not all(isinstance(name, str) for name in marker):
+                    raise ValueError(f"job {job_id}: spilled marker is not a list of key names")
+                referenced.setdefault(str(job_id), set()).update(marker)
+            for job_id in sorted(referenced):
+                expected_keys = sorted(referenced[job_id])
+                rel_name = f"{job_detail.DIRECTORY}/{job_id}.json"
+                sidecar_path = db_dir / job_detail.DIRECTORY / f"{job_id}.json"
+                if not sidecar_path.is_file():
+                    job_detail_manifest[rel_name] = {"status": "missing", "expected_keys": expected_keys}
+                    missing_sidecars.append(
+                        {"path": rel_name, "job_id": job_id, "reason": "missing-file", "missing_keys": expected_keys}
+                    )
+                    continue
+                file_sha = _file_sha256(sidecar_path)
+                try:
+                    parsed = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                except ValueError as exc:
+                    raise ValueError(f"job {job_id}: invalid spilled detail JSON: {exc}") from None
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"job {job_id}: spilled detail is not a JSON object")
+                absent_keys = [key for key in expected_keys if key not in parsed]
+                if absent_keys:
+                    job_detail_manifest[rel_name] = {
+                        "status": "incomplete",
+                        "sha256": file_sha,
+                        "missing_keys": absent_keys,
+                    }
+                    missing_sidecars.append(
+                        {"path": rel_name, "job_id": job_id, "reason": "missing-keys", "missing_keys": absent_keys}
+                    )
+                else:
+                    present_count += 1
+                    job_detail_manifest[rel_name] = {"status": "present", "sha256": file_sha}
+
+    snapshot_sha256 = _canonical_sha256(
+        {
+            "db_sha256": db_sha256,
+            "sqlite_sidecars": sqlite_sidecars,
+            "job_detail": job_detail_manifest,
+        }
+    )
+    sidecars_info = {
+        "sqlite": sqlite_sidecars,
+        "job_detail": {
+            "referenced": len(job_detail_manifest),
+            "present": present_count,
+            "missing_count": len(missing_sidecars),
+            "missing": missing_sidecars,
+            "files": job_detail_manifest,
+        },
+    }
+    return sidecars_info, snapshot_sha256
+
+
 def _load_snapshot_context(db: Path, *, since: str | None, until: str | None) -> dict[str, Any]:
     effective_until = until
     try:
@@ -1025,13 +1310,16 @@ def _load_snapshot_context(db: Path, *, since: str | None, until: str | None) ->
                 latest = _snapshot_latest_epoch(connection)
                 cutoff = 0 if latest is None else math.ceil(latest)
                 effective_until = datetime.fromtimestamp(cutoff, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        db_sha256 = _file_sha256(db)
+            db_sha256 = _file_sha256(db)
+            sidecars_info, snapshot_sha256 = _inspect_snapshot_sidecars(connection, db, db_sha256)
         metrics = eval_report.build_metrics(db, since=since, until=effective_until)
         payload = json.loads(eval_report.render_metrics_json(metrics))
     except (eval_report.EvalError, OSError, sqlite3.Error, ValueError) as exc:
         raise ExperimentReportError(f"snapshot db: {exc}") from None
     return {
         "db_sha256": db_sha256,
+        "sha256": snapshot_sha256,
+        "sidecars": sidecars_info,
         "window": payload["window"],
         "metrics": payload["metrics"],
         "release_scorecard": payload["release_scorecard"],
@@ -1068,16 +1356,35 @@ def build_report(
     verdict, reasons = _decide_verdict(spec, score_result, guardrails, stop_conditions, missing, shadow_section)
 
     uncertainty = _build_uncertainty(
-        score_result, attribution_section, recovery_section, shadow_section, guardrails, stop_conditions, missing
+        score_result,
+        attribution_section,
+        recovery_section,
+        shadow_section,
+        guardrails,
+        stop_conditions,
+        missing,
+        snapshot,
     )
+
+    eligible_pairs = score_result["sample_sizes"]["scored"]
+    measured_primary_pairs = score_result["primary_outcome"]["sample_size"]["pairs"]
+    observed_guardrails = {g["metric"]: g["pairs"] for g in score_result["guardrails"] if g["observed"] is not None}
+
+    referenced_snapshot_sidecars, present_snapshot_sidecars, missing_snapshot_sidecars = _snapshot_sidecar_summary(
+        snapshot
+    )
+    snapshot_fingerprint = None if snapshot is None else (snapshot.get("sha256") or snapshot.get("db_sha256"))
 
     measured = {
         "spec": {"provided": True, "sha256": spec.spec_digest()},
         "matched_outcomes": {
             "provided": pairs_provided,
-            "measured": pairs_provided and score_result["sample_sizes"]["scored"] > 0,
+            "measured": pairs_provided and measured_primary_pairs > 0,
             "submitted_pairs": score_result["sample_sizes"]["submitted"],
-            "scored_pairs": score_result["sample_sizes"]["scored"],
+            "eligible_pairs": eligible_pairs,
+            "scored_pairs": measured_primary_pairs,
+            "measured_primary_pairs": measured_primary_pairs,
+            "observed_guardrails": observed_guardrails,
             "immature_pairs": score_result["sample_sizes"]["immature"],
             "excluded_pairs": score_result["sample_sizes"]["excluded"],
             "primary_metric": spec.primary_outcome.metric,
@@ -1089,9 +1396,13 @@ def build_report(
         "shadow": shadow_measured,
         "snapshot_db": {
             "provided": snapshot is not None,
-            "measured": snapshot is not None,
+            "measured": snapshot is not None and not missing_snapshot_sidecars,
             "window": None if snapshot is None else snapshot.get("window"),
-            "sha256": None if snapshot is None else snapshot.get("db_sha256"),
+            "db_sha256": None if snapshot is None else snapshot.get("db_sha256"),
+            "sha256": snapshot_fingerprint,
+            "referenced_sidecars": referenced_snapshot_sidecars,
+            "present_sidecars": present_snapshot_sidecars,
+            "missing_sidecars": len(missing_snapshot_sidecars),
         },
     }
 
@@ -1115,7 +1426,12 @@ def build_report(
             "confidence": score_result["confidence"],
             "primary_outcome": score_result["primary_outcome"],
             "task_mix": score_result["task_mix"],
-            "sample_sizes": score_result["sample_sizes"],
+            "sample_sizes": {
+                **score_result["sample_sizes"],
+                "eligible": eligible_pairs,
+                "measured_primary": measured_primary_pairs,
+                "scored": measured_primary_pairs,
+            },
             "immature": score_result["immature"],
             "excluded": score_result["excluded"],
         },
@@ -1183,7 +1499,7 @@ def render_text(report: Mapping[str, Any]) -> str:
             "",
             "matched outcomes:",
             f"  metric: {primary['metric']} (direction={primary['direction']}, min_effect={_fmt_num(primary['minimum_effect'])})",
-            f"  pairs: scored={sizes['scored']} submitted={sizes['submitted']} immature={sizes['immature']} excluded={sizes['excluded']} min_per_arm={sizes['min_units_per_arm']}",
+            f"  pairs: measured_primary={primary['sample_size']['pairs']} eligible={sizes.get('eligible', sizes['scored'])} submitted={sizes['submitted']} immature={sizes['immature']} excluded={sizes['excluded']} min_per_arm={sizes['min_units_per_arm']}",
             f"  effect: {_fmt_num(primary['effect'])} (95% CI {ci_text}, se={_fmt_num(primary['standard_error'])})",
         ]
     )
@@ -1191,17 +1507,19 @@ def render_text(report: Mapping[str, Any]) -> str:
     lines.extend(["", "guardrails:"])
     for guard in report["guardrails"]:
         req = "required" if guard["required"] else "optional"
+        conflict_tag = " [source-conflict]" if guard.get("conflict") else ""
         lines.append(
             f"  - {guard['metric']} [{guard['source']}] {guard['comparator']} {_fmt_num(guard['threshold'])}: "
-            f"observed={_fmt_num(guard['observed'])} status={guard['status']} ({req})"
+            f"observed={_fmt_num(guard['observed'])} status={guard['status']} ({req}){conflict_tag}"
         )
 
     lines.extend(["", "stop conditions:"])
     if report["stop_conditions"]:
         for cond in report["stop_conditions"]:
+            conflict_tag = " [source-conflict]" if cond.get("conflict") else ""
             lines.append(
                 f"  - {cond['name']} ({cond['metric']} [{cond['source']}] {cond['comparator']} {_fmt_num(cond['threshold'])} -> {cond['action']}): "
-                f"observed={_fmt_num(cond['observed'])} status={cond['status']}"
+                f"observed={_fmt_num(cond['observed'])} status={cond['status']}{conflict_tag}"
             )
     else:
         lines.append("  none")
@@ -1273,11 +1591,21 @@ def render_text(report: Mapping[str, Any]) -> str:
 
     if report["snapshot"] is not None:
         win = report["snapshot"]["window"]
+        snap_measured = report["measured"]["snapshot_db"]
+        snap_sha = report["snapshot"].get("sha256") or report["snapshot"]["db_sha256"]
+        sidecar_text = ""
+        if snap_measured.get("referenced_sidecars", 0) > 0:
+            sidecar_text = (
+                f" sidecars=present:{snap_measured['present_sidecars']}/"
+                f"referenced:{snap_measured['referenced_sidecars']}"
+                f" missing:{snap_measured['missing_sidecars']}"
+            )
         lines.extend(
             [
                 "",
                 "snapshot context:",
-                f"  db_sha256={report['snapshot']['db_sha256']} window={win.get('since') or '*'}..{win.get('until') or '*'}",
+                f"  sha256={snap_sha} db_sha256={report['snapshot']['db_sha256']} "
+                f"window={win.get('since') or '*'}..{win.get('until') or '*'}{sidecar_text}",
             ]
         )
 
