@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from lib.project_identity import ProjectId, ProjectIdentityError, _validate_opaque_id, normalize_repo
+from lib.project_identity import ProjectId, ProjectIdentityError, UnknownRepoError, normalize_repo
 from lib.project_manifest import ProjectManifest, TrustedSettings
 from lib.project_profiles import render_profile
 from lib.project_provision_plan import (
@@ -63,19 +63,37 @@ class ProvisionTracker(Protocol):
     def stage_registration(self, registration: StagedRegistration) -> None: ...
 
 
-def _verified_id(remote: RemoteRepo | None, plan: ProvisionPlan, expected_id: str | None) -> str:
+def _require_unused_id(repo_id: str, repo: str, manifest: ProjectManifest, trusted: TrustedSettings) -> None:
+    if any(other.repo_id == repo_id and normalize_repo(other.repo) != repo for other in manifest.repos):
+        raise ProvisionHaltError("identity-mismatch")
+    try:
+        trusted.registry.resolve_binding_by_id(repo_id)
+    except UnknownRepoError:
+        return
+    except ProjectIdentityError as exc:
+        raise ProvisionHaltError("identity-mismatch") from exc
+    raise ProvisionHaltError("identity-mismatch")
+
+
+def _verified_id(
+    remote: RemoteRepo | None,
+    plan: ProvisionPlan,
+    expected_id: str | None,
+    manifest: ProjectManifest,
+    trusted: TrustedSettings,
+) -> str:
     if remote is None:
         raise ProvisionHaltError("repository-missing")
     try:
         name = normalize_repo(remote.repo)
-        repo_id = _validate_opaque_id(remote.repo_id, "repo_id")
     except ProjectIdentityError as exc:
         raise ProvisionHaltError("identity-mismatch") from exc
-    if name != plan.repo or (expected_id is not None and repo_id != expected_id):
+    if name != plan.repo or (expected_id is not None and remote.repo_id != expected_id):
         raise ProvisionHaltError("identity-mismatch")
+    _require_unused_id(remote.repo_id, plan.repo, manifest, trusted)
     if remote.visibility != plan.visibility:
         raise ProvisionHaltError("visibility-mismatch")
-    return repo_id
+    return remote.repo_id
 
 
 def apply_plan(
@@ -86,7 +104,11 @@ def apply_plan(
     approval: ProvisionApproval,
     tracker: ProvisionTracker,
 ) -> ProvisionResult:
-    if approval.digest != plan.digest or approval.approver not in trusted.reviewers:
+    if (
+        approval.digest != plan.digest
+        or not isinstance(approval.approver, str)
+        or approval.approver.casefold() not in {login.casefold() for login in trusted.reviewers}
+    ):
         raise ProvisionHaltError("unapproved")
     if not plan.ready:
         raise ProvisionHaltError("blocked")
@@ -108,13 +130,15 @@ def apply_plan(
         raise ProvisionHaltError("plan-mismatch")
 
     expected_id = _entry(manifest, plan.repo).repo_id
+    if expected_id is not None:
+        _require_unused_id(expected_id, plan.repo, manifest, trusted)
     if tracker.get_repo(plan.repo) is not None:
         raise ProvisionHaltError("repository-exists")
     created = tracker.create_repo(plan.repo, plan.visibility)
-    pinned_id = _verified_id(created, plan, expected_id)
+    pinned_id = _verified_id(created, plan, expected_id, manifest, trusted)
 
     def verify() -> None:
-        _verified_id(tracker.get_repo(plan.repo), plan, pinned_id)
+        _verified_id(tracker.get_repo(plan.repo), plan, pinned_id, manifest, trusted)
 
     verify()
     tracker.create_branch(plan.repo, plan.branch)

@@ -3,6 +3,8 @@ from pathlib import Path
 
 import pytest
 
+from lib.orch_yml import OrchConfig
+from lib.project_identity import ProjectIdentityRegistry, RepoBinding, project_id
 from lib.project_manifest import TrustedSettings, validate_manifest
 from lib.project_profiles import render_profile
 from lib.project_provision import (
@@ -145,7 +147,20 @@ def test_retry_refuses_existing_repository(approved):
     assert tracker.calls == [("get", REPO, tracker.remote)]
 
 
-@pytest.mark.parametrize("change", [{"digest": "different"}, {"approver": "bob"}])
+@pytest.mark.parametrize("logins", [frozenset({"Alice"}), None])
+def test_approver_login_is_case_insensitive(approved, logins):
+    _, manifest, _ = approved
+    config = OrchConfig(
+        poll_seconds=60, projects=(), approver_logins=logins, trusted_logins={"Alice": frozenset({"claude-bot"})},
+    )
+    trusted = TrustedSettings.from_orch_config(config)
+    plan = preview(manifest, trusted, REQUEST, repo=REPO)
+    assert plan.ready
+    result = apply_plan(plan, manifest, trusted, REQUEST, ProvisionApproval("ALICE", plan.digest), FakeTracker())
+    assert result.registration.repo == REPO
+
+
+@pytest.mark.parametrize("change", [{"digest": "different"}, {"approver": "bob"}, {"approver": ["alice"]}])
 def test_unapproved_plan_writes_nothing(approved, change):
     plan, manifest, approval = approved
     tracker = FakeTracker()
@@ -206,3 +221,31 @@ def test_creation_respects_manifest_repository_id(approved, expected_id):
             apply_plan(plan, manifest, TRUSTED, request, approval, tracker)
         assert error.value.code == "identity-mismatch"
         assert [call[0] for call in tracker.calls] == ["get", "create"]
+
+
+@pytest.mark.parametrize("owner, expected_id", [("billing", None), ("new-app", None), ("new-app", "R1")])
+def test_creation_rejects_registered_id(approved, owner, expected_id):
+    _, manifest, _ = approved
+    binding = RepoBinding(project_id(owner), "acme/existing", repo_id="R1")
+    trusted = replace(TRUSTED, registry=ProjectIdentityRegistry.from_bindings([binding]))
+    entry = replace(manifest.repos[1], repo_id=expected_id)
+    manifest = replace(manifest, repos=(entry,))
+    plan = preview(manifest, trusted, REQUEST)
+    assert plan.ready
+    tracker = FakeTracker()
+    with pytest.raises(ProvisionHaltError, match="identity-mismatch"):
+        apply_plan(plan, manifest, trusted, REQUEST, ProvisionApproval("alice", plan.digest), tracker)
+    writes = [call[0] for call in tracker.calls if call[0] != "get"]
+    assert writes == ([] if expected_id else ["create"])
+
+
+def test_creation_rejects_sibling_id(approved):
+    _, manifest, _ = approved
+    sibling, target = manifest.repos
+    manifest = replace(manifest, repos=(replace(sibling, repo_id="R1"), target))
+    plan = preview(manifest, TRUSTED, REQUEST, repo=REPO)
+    assert plan.ready
+    tracker = FakeTracker()
+    with pytest.raises(ProvisionHaltError, match="identity-mismatch"):
+        apply_plan(plan, manifest, TRUSTED, REQUEST, ProvisionApproval("alice", plan.digest), tracker)
+    assert [call[0] for call in tracker.calls] == ["get", "create"]
