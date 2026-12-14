@@ -162,29 +162,29 @@ def _validate_opaque(value: object, field_name: str, *, error_cls: type[Knowledg
 
 
 def _validate_line(value: object, field_name: str, *, max_len: int = 512) -> str:
-    if (
-        not isinstance(value, str)
-        or not value.strip()
-        or len(value) > max_len
-        or _CONTROL.search(value) is not None
-    ):
+    if not isinstance(value, str) or len(value) > max_len:
         raise InvalidClaimError(f"invalid {field_name} {value!r}")
-    return value.strip()
+    stripped = value.strip()
+    if not stripped or _CONTROL.search(value) is not None:
+        raise InvalidClaimError(f"invalid {field_name} {value!r}")
+    return stripped
 
 
 def _validate_text(value: object, field_name: str, *, max_len: int = 4096) -> str:
-    if (
-        not isinstance(value, str)
-        or not value.strip()
-        or len(value) > max_len
-        or _TEXT_CONTROL.search(value) is not None
-    ):
+    if not isinstance(value, str) or len(value) > max_len:
         raise InvalidClaimError(f"invalid {field_name} {value!r}")
-    return value.strip()
+    stripped = value.strip()
+    if not stripped or _TEXT_CONTROL.search(value) is not None:
+        raise InvalidClaimError(f"invalid {field_name} {value!r}")
+    return stripped
 
 
 def _validate_utc(value: object, field_name: str) -> datetime:
-    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+    if not isinstance(value, datetime):
+        raise InvalidClaimError(f"{field_name} must be a timezone-aware datetime")
+    if value.tzinfo is timezone.utc:
+        return value
+    if value.tzinfo is None or value.utcoffset() is None:
         raise InvalidClaimError(f"{field_name} must be a timezone-aware datetime")
     return value.astimezone(timezone.utc)
 
@@ -235,7 +235,7 @@ def _subsystem_matches(claim_subsystem: str, query_subsystem: str) -> bool:
     return query_subsystem == claim_subsystem or query_subsystem.startswith(f"{claim_subsystem}/")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClaimScope:
     """Explicit scope binding a claim to global, personal, project, subsystem, initiative, or ticket context."""
 
@@ -248,34 +248,92 @@ class ClaimScope:
     repo_key: RepoKey | None = None
 
     def __post_init__(self) -> None:
-        if self.kind not in _VALID_SCOPE_KINDS:
-            raise InvalidScopeError(f"invalid scope kind {self.kind!r}")
+        kind = self.kind
+        if kind not in _VALID_SCOPE_KINDS:
+            raise InvalidScopeError(f"invalid scope kind {kind!r}")
         if self.project_id is not None:
-            object.__setattr__(self, "project_id", _validate_project_id_for_scope(self.project_id))
+            validated_pid = _validate_project_id_for_scope(self.project_id)
+            if validated_pid is not self.project_id:
+                object.__setattr__(self, "project_id", validated_pid)
         if self.owner_id is not None:
-            object.__setattr__(
-                self,
-                "owner_id",
-                _validate_opaque(self.owner_id, "owner_id", error_cls=InvalidScopeError),
-            )
+            validated_owner = _validate_opaque(self.owner_id, "owner_id", error_cls=InvalidScopeError)
+            if validated_owner is not self.owner_id:
+                object.__setattr__(self, "owner_id", validated_owner)
         if self.subsystem is not None:
-            object.__setattr__(self, "subsystem", _validate_subsystem(self.subsystem))
+            validated_sub = _validate_subsystem(self.subsystem)
+            if validated_sub is not self.subsystem:
+                object.__setattr__(self, "subsystem", validated_sub)
         if self.initiative_id is not None:
-            object.__setattr__(
-                self,
-                "initiative_id",
-                _validate_opaque(self.initiative_id, "initiative_id", error_cls=InvalidScopeError),
-            )
+            validated_init = _validate_opaque(self.initiative_id, "initiative_id", error_cls=InvalidScopeError)
+            if validated_init is not self.initiative_id:
+                object.__setattr__(self, "initiative_id", validated_init)
         if self.ticket_id is not None:
-            object.__setattr__(
-                self, "ticket_id", _validate_opaque(self.ticket_id, "ticket_id", error_cls=InvalidScopeError)
-            )
+            validated_ticket = _validate_opaque(self.ticket_id, "ticket_id", error_cls=InvalidScopeError)
+            if validated_ticket is not self.ticket_id:
+                object.__setattr__(self, "ticket_id", validated_ticket)
         if self.repo_key is not None:
             if self.project_id is None:
                 raise InvalidScopeError("repo_key requires project_id")
-            object.__setattr__(self, "repo_key", _validate_repo_key_for_scope(self.repo_key))
+            validated_rk = _validate_repo_key_for_scope(self.repo_key)
+            if validated_rk is not self.repo_key:
+                object.__setattr__(self, "repo_key", validated_rk)
 
-        required, allowed = _SCOPE_FIELD_RULES[self.kind]
+        if kind == "project":
+            if (
+                self.project_id is not None
+                and self.owner_id is None
+                and self.subsystem is None
+                and self.initiative_id is None
+                and self.ticket_id is None
+            ):
+                return
+        elif kind == "subsystem":
+            if (
+                self.project_id is not None
+                and self.subsystem is not None
+                and self.owner_id is None
+                and self.initiative_id is None
+                and self.ticket_id is None
+            ):
+                return
+        elif kind == "ticket":
+            if (
+                self.project_id is not None
+                and self.ticket_id is not None
+                and self.owner_id is None
+                and self.subsystem is None
+                and self.initiative_id is None
+            ):
+                return
+        elif kind == "initiative":
+            if (
+                self.project_id is not None
+                and self.initiative_id is not None
+                and self.owner_id is None
+                and self.subsystem is None
+                and self.ticket_id is None
+            ):
+                return
+        elif kind == "personal":
+            if (
+                self.owner_id is not None
+                and self.subsystem is None
+                and self.initiative_id is None
+                and self.ticket_id is None
+            ):
+                return
+        elif kind == "global":
+            if (
+                self.project_id is None
+                and self.owner_id is None
+                and self.subsystem is None
+                and self.initiative_id is None
+                and self.ticket_id is None
+                and self.repo_key is None
+            ):
+                return
+
+        required, allowed = _SCOPE_FIELD_RULES[kind]
         present = {
             name
             for name in ("project_id", "owner_id", "subsystem", "initiative_id", "ticket_id", "repo_key")
@@ -283,10 +341,10 @@ class ClaimScope:
         }
         missing = required - present
         if missing:
-            raise InvalidScopeError(f"scope {self.kind!r} missing required fields: {', '.join(sorted(missing))}")
+            raise InvalidScopeError(f"scope {kind!r} missing required fields: {', '.join(sorted(missing))}")
         disallowed = present - allowed
         if disallowed:
-            raise InvalidScopeError(f"scope {self.kind!r} forbids fields: {', '.join(sorted(disallowed))}")
+            raise InvalidScopeError(f"scope {kind!r} forbids fields: {', '.join(sorted(disallowed))}")
 
     @classmethod
     def for_global(cls) -> ClaimScope:
@@ -334,7 +392,7 @@ _SCOPE_FIELD_RULES: dict[ScopeKind, tuple[frozenset[str], frozenset[str]]] = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClaimSource:
     """Origin and attribution metadata for a claim."""
 
@@ -347,14 +405,22 @@ class ClaimSource:
     def __post_init__(self) -> None:
         if self.kind not in _VALID_SOURCE_KINDS:
             raise InvalidClaimError(f"invalid source kind {self.kind!r}")
-        object.__setattr__(self, "actor", _validate_opaque(self.actor, "actor", error_cls=InvalidClaimError))
-        object.__setattr__(self, "ref", _validate_line(self.ref, "source.ref"))
-        object.__setattr__(self, "recorded_at", _validate_utc(self.recorded_at, "source.recorded_at"))
+        actor = _validate_opaque(self.actor, "actor", error_cls=InvalidClaimError)
+        if actor is not self.actor:
+            object.__setattr__(self, "actor", actor)
+        ref = _validate_line(self.ref, "source.ref")
+        if ref is not self.ref:
+            object.__setattr__(self, "ref", ref)
+        recorded_at = _validate_utc(self.recorded_at, "source.recorded_at")
+        if recorded_at is not self.recorded_at:
+            object.__setattr__(self, "recorded_at", recorded_at)
         if self.url is not None:
-            object.__setattr__(self, "url", _validate_line(self.url, "source.url", max_len=2048))
+            url = _validate_line(self.url, "source.url", max_len=2048)
+            if url is not self.url:
+                object.__setattr__(self, "url", url)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClaimRevision:
     """Version and repository revision anchor for a claim."""
 
@@ -369,16 +435,22 @@ class ClaimRevision:
         if self.git_sha is not None:
             if not isinstance(self.git_sha, str) or _GIT_SHA.fullmatch(self.git_sha) is None:
                 raise InvalidClaimError(f"invalid revision.git_sha {self.git_sha!r}")
-            object.__setattr__(self, "git_sha", self.git_sha.lower())
+            lowered_sha = self.git_sha.lower()
+            if lowered_sha != self.git_sha:
+                object.__setattr__(self, "git_sha", lowered_sha)
         if self.ref is not None:
-            object.__setattr__(self, "ref", _validate_line(self.ref, "revision.ref", max_len=255))
+            ref = _validate_line(self.ref, "revision.ref", max_len=255)
+            if ref is not self.ref:
+                object.__setattr__(self, "ref", ref)
         if self.content_hash is not None:
             if not isinstance(self.content_hash, str) or _CONTENT_HASH.fullmatch(self.content_hash) is None:
                 raise InvalidClaimError(f"invalid revision.content_hash {self.content_hash!r}")
-            object.__setattr__(self, "content_hash", self.content_hash.lower())
+            lowered_hash = self.content_hash.lower()
+            if lowered_hash != self.content_hash:
+                object.__setattr__(self, "content_hash", lowered_hash)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClaimEvidence:
     """Supporting evidence anchor backing a claim."""
 
@@ -391,17 +463,25 @@ class ClaimEvidence:
     def __post_init__(self) -> None:
         if self.kind not in _VALID_EVIDENCE_KINDS:
             raise InvalidClaimError(f"invalid evidence kind {self.kind!r}")
-        object.__setattr__(self, "locator", _validate_line(self.locator, "evidence.locator", max_len=1024))
-        object.__setattr__(self, "summary", _validate_text(self.summary, "evidence.summary", max_len=1024))
+        locator = _validate_line(self.locator, "evidence.locator", max_len=1024)
+        if locator is not self.locator:
+            object.__setattr__(self, "locator", locator)
+        summary = _validate_text(self.summary, "evidence.summary", max_len=1024)
+        if summary is not self.summary:
+            object.__setattr__(self, "summary", summary)
         if self.digest is not None:
             if not isinstance(self.digest, str) or _CONTENT_HASH.fullmatch(self.digest) is None:
                 raise InvalidClaimError(f"invalid evidence.digest {self.digest!r}")
-            object.__setattr__(self, "digest", self.digest.lower())
+            lowered_digest = self.digest.lower()
+            if lowered_digest != self.digest:
+                object.__setattr__(self, "digest", lowered_digest)
         if self.observed_at is not None:
-            object.__setattr__(self, "observed_at", _validate_utc(self.observed_at, "evidence.observed_at"))
+            observed_at = _validate_utc(self.observed_at, "evidence.observed_at")
+            if observed_at is not self.observed_at:
+                object.__setattr__(self, "observed_at", observed_at)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class KnowledgeClaim:
     """A scoped, attributable claim with authority, revision, evidence, state, expiry, and lineage."""
 
@@ -420,11 +500,16 @@ class KnowledgeClaim:
 
     def __post_init__(self) -> None:
         cid = claim_id(self.claim_id)
-        object.__setattr__(self, "claim_id", cid)
+        if cid is not self.claim_id:
+            object.__setattr__(self, "claim_id", cid)
         if not isinstance(self.scope, ClaimScope):
             raise InvalidScopeError(f"expected ClaimScope, got {type(self.scope).__name__}")
-        object.__setattr__(self, "claim_key", _validate_claim_key(self.claim_key))
-        object.__setattr__(self, "statement", _validate_text(self.statement, "statement"))
+        validated_key = _validate_claim_key(self.claim_key)
+        if validated_key is not self.claim_key:
+            object.__setattr__(self, "claim_key", validated_key)
+        validated_stmt = _validate_text(self.statement, "statement")
+        if validated_stmt is not self.statement:
+            object.__setattr__(self, "statement", validated_stmt)
         if not isinstance(self.source, ClaimSource):
             raise InvalidClaimError(f"expected ClaimSource, got {type(self.source).__name__}")
         if not isinstance(self.authority, ClaimAuthority):
@@ -444,33 +529,38 @@ class KnowledgeClaim:
 
         if isinstance(self.evidence, (str, bytes)):
             raise InvalidClaimError("evidence must be a sequence of ClaimEvidence")
-        ev_tuple = tuple(self.evidence)
+        ev_tuple = self.evidence if type(self.evidence) is tuple else tuple(self.evidence)
         if not ev_tuple:
             raise InvalidClaimError("claim requires at least one ClaimEvidence entry")
         for item in ev_tuple:
             if not isinstance(item, ClaimEvidence):
                 raise InvalidClaimError(f"expected ClaimEvidence, got {type(item).__name__}")
-        object.__setattr__(self, "evidence", ev_tuple)
+        if ev_tuple is not self.evidence:
+            object.__setattr__(self, "evidence", ev_tuple)
 
         if self.expires_at is not None:
             exp = _validate_utc(self.expires_at, "expires_at")
             if exp <= self.source.recorded_at:
                 raise InvalidClaimError("expires_at must be strictly after source.recorded_at")
-            object.__setattr__(self, "expires_at", exp)
+            if exp is not self.expires_at:
+                object.__setattr__(self, "expires_at", exp)
 
         if isinstance(self.supersedes, (str, bytes)):
             raise InvalidClaimError("supersedes must be a sequence of ClaimId values")
         seen_sup: set[ClaimId] = set()
-        validated_sup: list[ClaimId] = []
-        for target in self.supersedes:
-            target_id = claim_id(target)
-            if target_id == cid:
-                raise InvalidClaimError(f"claim {cid!r} cannot supersede itself")
-            if target_id in seen_sup:
-                raise InvalidClaimError(f"duplicate supersedes target {target_id!r} on claim {cid!r}")
-            seen_sup.add(target_id)
-            validated_sup.append(target_id)
-        object.__setattr__(self, "supersedes", tuple(validated_sup))
+        if self.supersedes:
+            validated_sup: list[ClaimId] = []
+            for target in self.supersedes:
+                target_id = claim_id(target)
+                if target_id == cid:
+                    raise InvalidClaimError(f"claim {cid!r} cannot supersede itself")
+                if target_id in seen_sup:
+                    raise InvalidClaimError(f"duplicate supersedes target {target_id!r} on claim {cid!r}")
+                seen_sup.add(target_id)
+                validated_sup.append(target_id)
+            object.__setattr__(self, "supersedes", tuple(validated_sup))
+        elif type(self.supersedes) is not tuple:
+            object.__setattr__(self, "supersedes", ())
 
         if self.superseded_by is not None:
             sup_by = claim_id(self.superseded_by)
@@ -478,7 +568,8 @@ class KnowledgeClaim:
                 raise InvalidClaimError(f"claim {cid!r} cannot be superseded_by itself")
             if sup_by in seen_sup:
                 raise InvalidClaimError(f"claim {cid!r} cannot both supersede and be superseded_by {sup_by!r}")
-            object.__setattr__(self, "superseded_by", sup_by)
+            if sup_by is not self.superseded_by:
+                object.__setattr__(self, "superseded_by", sup_by)
 
         if self.state is ClaimState.SUPERSEDED and self.superseded_by is None:
             raise InvalidClaimError("claim with state='superseded' must set superseded_by")
@@ -537,7 +628,7 @@ class ScopeResolution:
     repo_key: RepoKey | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class WithheldClaim:
     """A claim withheld from default active resolution with a distinguishable reason."""
 
@@ -963,9 +1054,9 @@ def resolve_claims(
             valid_edges[superseder.claim_id].append(cid)
 
     active_graph = {
-        cid: tuple(targets) for cid, targets in valid_edges.items() if cid not in invalid_superseders
+        cid: tuple(targets) for cid, targets in valid_edges.items() if targets and cid not in invalid_superseders
     }
-    cycle_nodes = _find_cycle_nodes(active_graph)
+    cycle_nodes = _find_cycle_nodes(active_graph) if active_graph else set()
     conflicting_by_key: dict[str, list[KnowledgeClaim]] = {}
     if cycle_nodes:
         sorted_cycle = tuple(sorted(cycle_nodes))
@@ -1034,6 +1125,9 @@ def resolve_claims(
     active: list[KnowledgeClaim] = []
     for key, group in by_key.items():
         prior_conflicts = conflicting_by_key.get(key, ())
+        if not prior_conflicts and len(group) == 1:
+            active.append(group[0])
+            continue
         if prior_conflicts:
             max_conflict_rank = max(item.authority.rank for item in prior_conflicts)
             blocker_ids = tuple(
