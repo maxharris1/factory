@@ -3,6 +3,8 @@ import sqlite3
 import typing
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
+from uuid import UUID
 
 import pytest
 
@@ -137,53 +139,59 @@ def test_a_wake_is_posted_on_the_inbox_with_kind_repo_ticket_pr_cause_and_detail
     ]
 
 
-def test_a_wake_from_another_repo_carries_ids_and_links_only(tmp_path: Path) -> None:
-    dispatcher, issue, _ = make(tmp_path)
-    aut0 = replace(ticket(), repo=AUT0, ticket_id="AUT-2233", pr_number="123")
-    dispatcher.process(aut0)
+def wake_aut0(tmp_path: Path, dispatcher: Dispatcher, grok: FakeGrokDelivery) -> Job:
     with sqlite3.connect(tmp_path / "d.db") as connection:
         connection.execute(
             "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
             (AUT0, "AUT-2233", "901", f"{LINEAR}/jane-roe-intake#comment-ab12"),
         )
 
-    wake(dispatcher, detail=SECRET, repo=AUT0, ticket_id="AUT-2233", pr_number="123")
+    job_uuid = UUID("1970abcd-1234-4567-89ab-cdef01234567")
+    with patch("lib.queue.uuid") as queue_uuid:
+        queue_uuid.uuid4.return_value = job_uuid
+        wake(dispatcher, detail=SECRET, repo=AUT0, ticket_id="AUT-2233", pr_number="123")
     dispatcher.reconcile_jobs()
+    [job] = grok.jobs
+    assert job.id == job_uuid.hex
+    return job
 
-    [(_, _, body)] = issue.posts
-    assert "jane" not in body.lower() and "1970" not in body
-    assert body.splitlines()[:4] == [
-        f"**Wake: go-not-from-approver** on {AUT0} AUT-2233",
-        f"PR: https://github.com/{AUT0}/pull/123",
-        f"Cause: {LINEAR}#comment-ab12",
-        "Detail: (left out: Aut0 wakes carry IDs and links only)",
-    ]
+
+def expected_aut0_body(job: Job, *, pr: str) -> str:
+    return (
+        f"**Wake: go-not-from-approver** on {AUT0} AUT-2233\n"
+        f"PR: {pr}\n"
+        f"Cause: {LINEAR}#comment-ab12\n"
+        "Detail: (left out: Aut0 wakes carry IDs and links only)\n"
+        f"<!-- orch:inbox job={job.id} -->"
+    )
+
+
+def test_a_wake_from_another_repo_carries_ids_and_links_only(tmp_path: Path) -> None:
+    dispatcher, issue, grok = make(tmp_path)
+    aut0 = replace(ticket(), repo=AUT0, ticket_id="AUT-2233", pr_number="123")
+    dispatcher.process(aut0)
+
+    job = wake_aut0(tmp_path, dispatcher, grok)
+
+    [(repo, number, body)] = issue.posts
+    assert (repo, number) == ("owner/repo", 7)
+    assert body == expected_aut0_body(job, pr=f"https://github.com/{AUT0}/pull/123")
 
 
 def test_an_aut0_wake_on_an_aut0_inbox_still_carries_ids_and_links_only(
     tmp_path: Path,
 ) -> None:
     issue = InboxIssue()
-    dispatcher, _, _ = make(
+    dispatcher, _, grok = make(
         tmp_path, issue=issue, projects=(Project(AUT0, driver_inbox=DriverInbox(AUT0, 7)),)
     )
     dispatcher.review_actions = {AUT0: issue}
-    with sqlite3.connect(tmp_path / "d.db") as connection:
-        connection.execute(
-            "INSERT INTO comment_links (repo, ticket_id, comment_id, link) VALUES (?, ?, ?, ?)",
-            (AUT0, "AUT-2233", "901", f"{LINEAR}/jane-roe-intake#comment-ab12"),
-        )
 
-    wake(dispatcher, detail=SECRET, repo=AUT0, ticket_id="AUT-2233", pr_number="123")
-    dispatcher.reconcile_jobs()
+    job = wake_aut0(tmp_path, dispatcher, grok)
 
     [(repo, number, body)] = issue.posts
     assert (repo, number) == (AUT0, 7)
-    assert "jane" not in body.lower() and "1970" not in body
-    assert body.splitlines()[2:4] == [
-        f"Cause: {LINEAR}#comment-ab12",
-        "Detail: (left out: Aut0 wakes carry IDs and links only)",
-    ]
+    assert body == expected_aut0_body(job, pr="unknown")
 
 
 def test_live_adapters_post_the_inbox_and_keep_ticket_comment_writes_working(
