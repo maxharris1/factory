@@ -1,0 +1,100 @@
+"""The replay stream carries an agent's whole message up to 32 KiB, and marks a cut one (#5365)."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import pytest
+
+from lib import telemetry
+from tests.test_telemetry import (
+    ENV_SECRET,
+    GH_TOKEN,
+    _assistant,
+    _claude_thinking,
+    _replay,
+    _session,
+    _stream,
+    _thinking,
+    _thought,
+    no_secret,
+)
+
+
+def _multibyte_message(size: int) -> str:
+    words = []
+    while sum(len(word.encode()) + 1 for word in words) < size:
+        words.append("aéééééé")
+    text = " ".join(words)
+    while len(text.encode()) > size:
+        text = text[:-1]
+    text = text.rstrip()
+    return text + "a" * (size - len(text.encode()))
+
+
+def _agent_message(text: str) -> dict:
+    return {"type": "item.completed", "item": {"id": "msg-1", "type": "agent_message", "text": text}}
+
+
+def _assistants(tmp_path: Path, harness: str, text: str, environ=None) -> list[dict]:
+    session, _, _, _ = _session(tmp_path, harness=harness, environ=environ)
+    event = _assistant(text) if harness == "claude" else _agent_message(text)
+    session.consume(io.BytesIO(_stream(event)))
+    session.finish(0)
+    return [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_20000_byte_message_is_emitted_whole(tmp_path: Path, harness: str) -> None:
+    text = _multibyte_message(20_000)
+    assert len(text.encode()) == 20_000
+    [event] = _assistants(tmp_path, harness, text)
+    assert event["text"] == text
+    assert "cut" not in event
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_50000_byte_message_is_cut_on_a_character_and_marked(tmp_path: Path, harness: str) -> None:
+    text = _multibyte_message(50_000)
+    assert len(text.encode()) == 50_000
+    [event] = _assistants(tmp_path, harness, text)
+    emitted = event["text"].encode("utf-8")
+    assert len(emitted) <= telemetry.ASSISTANT_TEXT_BYTES == 32 * 1024
+    assert len(emitted) > 32 * 1024 - 4
+    assert text.startswith(emitted.decode("utf-8"))
+    assert event["cut"] is True
+
+
+def test_a_message_streamed_in_deltas_past_the_limit_is_cut_and_marked(tmp_path: Path) -> None:
+    text = _multibyte_message(50_000)
+    session, _, _, _ = _session(tmp_path)
+    chunks = [text[index : index + 1000] for index in range(0, len(text), 1000)]
+    session.consume(io.BytesIO(_stream(*(_assistant(chunk, delta=True) for chunk in chunks))))
+    session.finish(0)
+    [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
+    assert text.startswith(event["text"]) and len(event["text"].encode()) > 32 * 1024 - 4
+    assert event["cut"] is True
+
+
+def test_a_20000_byte_thinking_record_keeps_todays_limit(tmp_path: Path) -> None:
+    text = "é" * 10_000
+    session, _, _, _ = _session(tmp_path)
+    session.consume(io.BytesIO(_stream(_claude_thinking(_thought(text)))))
+    session.finish(0)
+    [event] = _thinking(_replay(tmp_path))
+    assert event["text"] == "é" * (telemetry.PREVIEW_BYTES // 2)
+    assert telemetry.PREVIEW_BYTES == 4096
+    assert "cut" not in event
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+@pytest.mark.parametrize("size", [100, 20_000, 50_000])
+def test_a_secret_in_a_message_is_scrubbed_at_any_length(tmp_path: Path, harness: str, size: int) -> None:
+    filler = _multibyte_message(size)
+    text = f"{GH_TOKEN} and {ENV_SECRET} {filler}"
+    [event] = _assistants(tmp_path, harness, text, environ={"DEPLOY_SECRET": ENV_SECRET})
+    assert event["text"].startswith(f"[redacted-token] and [redacted-env] {filler[:1000]}")
+    no_secret(event)
+    stream = (tmp_path / "state" / "stream.jsonl").read_text()
+    assert GH_TOKEN[:12] not in stream and ENV_SECRET[:8] not in stream
