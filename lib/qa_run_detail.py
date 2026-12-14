@@ -10,18 +10,23 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sqlite3
+import stat
+import time
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import get_args
 from urllib.parse import quote
 
-from lib import qa_evidence
-
+from lib import qa_evidence, qa_exploration
 from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, design_ref_ok
 from lib.dashboard import _id_parts, _qa_agent_url
 from lib.dashboard_telemetry import _text
+from lib.design_contract import is_private_link
 from lib.dispatch.schema import QA_LANE_STATES
 from lib.factory_md import _SKILL
 from lib.job_detail import as_object, load_row
@@ -55,8 +60,18 @@ FINDINGS_MAX = 12
 REPEATS_MAX = 10
 PATH_LIMIT = 200
 LANE_FILES_MAX = 200
+REPLAY_STEPS_MAX = 20
+UNAVAILABLE_ARTIFACTS_MAX = 20
+EXPLORATION_FINDINGS_MAX = qa_exploration.MAX_ACTIONS
+EXPLORATION_STEPS_MAX = 20
+EXPLORATION_ARTIFACTS_MAX = 12
+PROBE_LIMIT = 64
+VISUAL_TARGET_LIMIT = 128
+ENV_CAPS_MAX = 16
+ENV_LANES_MAX = 16
 MISMATCH_RANK = {"sha256": 4, "size": 3, "missing": 2, "invalid network.json": 1, "bad path": 0}
 
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _SHA = re.compile(r"[0-9a-f]{7,40}")
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _CRITERION = re.compile(r"ac-[1-9][0-9]*")
@@ -70,27 +85,91 @@ _SLICE_SCENARIO = re.compile(r"s-[1-9][0-9]{0,8}")
 _SCENARIO_RESULTS = frozenset(SCENARIO_RESULTS)
 _CAUSES = frozenset(get_args(Cause))
 _FINDING_TAGS = frozenset(("[blocking]", "[follow-up]"))
+_RUN_SCOPES = frozenset(("full", "targeted", "smoke", "none"))
+_FIDELITIES = frozenset(("exact", "adaptive", "directional"))
+_VISUAL_COMPARISONS = frozenset(("compared", "unavailable"))
+_VISUAL_DRIFTS = frozenset(("none", "advisory", "beyond-tolerance"))
+_EXPLORATION_STOPPED = frozenset(("time-budget", "action-budget", "charter-done"))
+_MANIFEST_ORIGINS = frozenset(("dispatched", "rehearsal"))
+_CAPABILITY_STATUSES = frozenset(("measured", "unavailable", "unverified", "inapplicable"))
+_EXPLORATION_DIR = "exploration"
+_EXPLORATION_FILE = "exploration.json"
+
+
+@dataclass(frozen=True)
+class _RunStanding:
+    standing: str
+    current_proof: bool
+    reason: str | None
+    superseded_by_head_short: str | None
+    pruned: bool
+    retention_expired: bool
+
+
+@dataclass(frozen=True)
+class _FileRecord:
+    entry: dict[str, object]
+    on_disk: bool
+    expired: bool
+    pruned: bool
+    mismatch_reason: str | None
+
+
+@dataclass(frozen=True)
+class _ExplorationRead:
+    lane_summary: dict[str, object]
+    findings: list[dict[str, object]]
+
+
+@dataclass(frozen=True)
+class _LaneInventory:
+    manifest_present: bool
+    manifest_expired: bool
+    files: list[_FileRecord]
+    exploration: _ExplorationRead | None
+
+
+@dataclass(frozen=True)
+class _EvidenceStore:
+    root_attached: bool
+    run_folder_available: bool
+    lanes: dict[int, _LaneInventory]
 
 
 Inventory = dict[int, list[dict[str, object]] | None]
 
 
 def read_qa_run_detail(
-    connection: sqlite3.Connection, run_id: str, *, evidence_root: Path | None = None
+    connection: sqlite3.Connection,
+    run_id: str,
+    *,
+    evidence_root: Path | None = None,
+    current_head: str | None = None,
+    now: float | None = None,
 ) -> dict | None:
     if not isinstance(run_id, str) or _id_parts(run_id) is None:
         return None
     tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if "qa_runs" not in tables:
         return None
-    cursor = connection.execute("SELECT * FROM qa_runs WHERE run_id = ?", (run_id,))
+    cursor = connection.execute("SELECT rowid AS _rowid, * FROM qa_runs WHERE run_id = ?", (run_id,))
     found = cursor.fetchone()
     if found is None:
         return None
     row = dict(zip([column[0] for column in cursor.description], found))
+    row_rowid = row.pop("_rowid")
+    now_ts = time.time() if now is None else float(now)
     detail = _job_detail(connection, row["job_id"]) if "jobs" in tables else {}
     lanes = _lane_rows(connection, run_id, tables)
-    inventory = _inventory(evidence_root, run_id, row.get("evidence_dir"), lanes)
+    standing = _run_standing(connection, row, row_rowid, tables, current_head, now_ts)
+    store = _read_store(evidence_root, run_id, row, detail, lanes, standing, now_ts)
+    inventory: Inventory = {
+        lane_no: [record.entry for record in lane_inv.files] if lane_inv.manifest_present else None
+        for lane_no, lane_inv in store.lanes.items()
+    }
+    scenarios = _scenarios(detail, lanes, inventory)
+    lane_views = [_lane(lane, inventory.get(lane["lane_no"])) for lane in lanes]
+    evidence = _evidence_summary(row, detail, lanes, store, standing)
     return {
         "run": _id_parts(run_id),
         "repo": row["repo"],
@@ -115,33 +194,195 @@ def read_qa_run_detail(
         "finished_at": row["finished_at"],
         "design_refs": _design_refs(detail.get("design_refs")),
         "not_live": _not_live(detail.get("not_live")),
-        "scenarios": _scenarios(detail, lanes, inventory),
-        "lanes": [_lane(lane, inventory.get(lane["lane_no"])) for lane in lanes],
+        "scenarios": scenarios,
+        "lanes": lane_views,
+        "evidence": evidence,
     }
 
 
-def _inventory(
-    evidence_root: Path | None, run_id: str, evidence_dir: object, lanes: list[dict[str, object]]
-) -> Inventory:
+def _run_standing(
+    connection: sqlite3.Connection,
+    row: dict[str, object],
+    row_rowid: object,
+    tables: set[str],
+    current_head: str | None,
+    now: float,
+) -> _RunStanding:
+    pruned = row.get("bucket_deleted_at") is not None
+    retention_expired = _is_retention_expired(connection, row, tables, now)
+    state = row.get("state")
+    if state == "cancelled":
+        return _RunStanding("cancelled", False, "run was cancelled", None, pruned, retention_expired)
+    if state in ("queued", "running"):
+        return _RunStanding("pending", False, "run has not reported yet", None, pruned, retention_expired)
+    if state == "stale":
+        return _RunStanding("superseded", False, "run marked stale", None, pruned, retention_expired)
+    if isinstance(current_head, str) and current_head and row.get("head") != current_head:
+        return _RunStanding(
+            "superseded",
+            False,
+            "head superseded by newer commit",
+            _short_sha(current_head),
+            pruned,
+            retention_expired,
+        )
+    newer = _superseding_run(connection, row, row_rowid)
+    if newer is not None:
+        head_changed = isinstance(newer, str) and newer != row.get("head")
+        return _RunStanding(
+            "superseded",
+            False,
+            "superseded by a newer head" if head_changed else "superseded by a newer QA run",
+            _short_sha(newer) if head_changed else None,
+            pruned,
+            retention_expired,
+        )
+    if pruned:
+        return _RunStanding("expired", False, "evidence pruned from storage", None, True, retention_expired)
+    if retention_expired:
+        return _RunStanding("expired", False, "evidence expired after retention window", None, False, True)
+    if _sha_parts(row.get("head")) is None:
+        return _RunStanding("unverified", False, "tested head is missing or invalid", None, False, False)
+    return _RunStanding("current", True, None, None, False, False)
+
+
+def _superseding_run(
+    connection: sqlite3.Connection, row: dict[str, object], row_rowid: object
+) -> str | None:
+    started_at = row.get("started_at")
+    if type(started_at) not in (int, float) or not math.isfinite(started_at) or type(row_rowid) is not int:
+        return None
+    found = connection.execute(
+        "SELECT head FROM qa_runs "
+        "WHERE repo = ? AND ticket_id = ? AND arm = ? AND run_id != ? "
+        "AND scope != 'none' AND state != 'cancelled' "
+        "AND (started_at > ? OR (started_at = ? AND rowid > ?)) "
+        "AND (state = 'reported' OR head != ?) "
+        "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+        (
+            row.get("repo"),
+            row.get("ticket_id"),
+            row.get("arm"),
+            row.get("run_id"),
+            started_at,
+            started_at,
+            row_rowid,
+            row.get("head"),
+        ),
+    ).fetchone()
+    if found is None:
+        return None
+    return found[0] if isinstance(found[0], str) else ""
+
+
+def _is_retention_expired(
+    connection: sqlite3.Connection, row: dict[str, object], tables: set[str], now: float
+) -> bool:
+    if "ticket_state" not in tables:
+        return False
+    cols = {str(col[1]) for col in connection.execute("PRAGMA table_info(ticket_state)")}
+    if not {"repo", "ticket_id", "workflow_state"} <= cols:
+        return False
+    closed_col = "closed_at" if "closed_at" in cols else "NULL AS closed_at"
+    state_row = connection.execute(
+        f"SELECT workflow_state, {closed_col} FROM ticket_state "
+        "WHERE lower(repo) = lower(?) AND ticket_id = ? LIMIT 1",
+        (row.get("repo"), row.get("ticket_id")),
+    ).fetchone()
+    if state_row is None or state_row[0] not in qa_evidence.CLOSED_STATES:
+        return False
+    closed_at: float | None = None
+    if "ticket_transitions" in tables:
+        trans_cols = {str(col[1]) for col in connection.execute("PRAGMA table_info(ticket_transitions)")}
+        if {"repo", "ticket_id", "to_state", "at"} <= trans_cols:
+            placeholders = ", ".join("?" for _ in qa_evidence.CLOSED_STATES)
+            found = connection.execute(
+                f"SELECT max(at) FROM ticket_transitions "
+                f"WHERE lower(repo) = lower(?) AND ticket_id = ? AND to_state IN ({placeholders})",
+                (row.get("repo"), row.get("ticket_id"), *qa_evidence.CLOSED_STATES),
+            ).fetchone()
+            if found is not None and type(found[0]) in (int, float) and math.isfinite(found[0]):
+                closed_at = float(found[0])
+    if closed_at is None and type(state_row[1]) in (int, float) and math.isfinite(state_row[1]):
+        closed_at = float(state_row[1])
+    return closed_at is not None and closed_at <= now - qa_evidence.RETENTION
+
+
+def _is_expired(expires_at: object, now: float) -> bool:
+    return type(expires_at) in (int, float) and math.isfinite(expires_at) and now >= float(expires_at)
+
+
+def _latest_lanes(lanes: list[dict[str, object]]) -> dict[object, dict[str, object]]:
+    return {lane["slice"]: lane for lane in sorted(lanes, key=lambda row: (row["slice"], row["attempt"]))}
+
+
+def _read_store(
+    evidence_root: Path | None,
+    run_id: str,
+    row: dict[str, object],
+    detail: dict[str, object],
+    lanes: list[dict[str, object]],
+    standing: _RunStanding,
+    now: float,
+) -> _EvidenceStore:
     if evidence_root is None:
-        return {}
-    with qa_evidence.open_run_evidence(evidence_root, run_id, evidence_dir) as run_fd:
+        return _EvidenceStore(root_attached=False, run_folder_available=False, lanes={})
+    latest_head_by_lane_no = {
+        lane["lane_no"]: lane
+        for lane in _latest_lanes(lanes).values()
+        if lane.get("kind") == "head"
+    }
+    exp_config = qa_exploration.config(detail.get("exploration"))
+    with qa_evidence.open_run_evidence(evidence_root, run_id, row.get("evidence_dir")) as run_fd:
         if run_fd is None:
-            return {}
-        return {lane_no: _lane_files(run_fd, run_id, lane_no) for lane_no in {lane["lane_no"] for lane in lanes}}
+            return _EvidenceStore(root_attached=True, run_folder_available=False, lanes={})
+        lane_map: dict[int, _LaneInventory] = {}
+        for lane_no in sorted({lane["lane_no"] for lane in lanes if type(lane.get("lane_no")) is int}):
+            head_lane = latest_head_by_lane_no.get(lane_no)
+            lane_map[lane_no] = _read_lane_inventory(
+                run_fd,
+                run_id,
+                lane_no,
+                head_lane=head_lane,
+                exp_config=exp_config,
+                standing=standing,
+                now=now,
+            )
+        return _EvidenceStore(root_attached=True, run_folder_available=True, lanes=lane_map)
 
 
-def _lane_files(run_fd: int, run_id: str, lane_no: object) -> list[dict[str, object]] | None:
+def _read_lane_inventory(
+    run_fd: int,
+    run_id: str,
+    lane_no: int,
+    *,
+    head_lane: dict[str, object] | None,
+    exp_config: qa_exploration.Config | None,
+    standing: _RunStanding,
+    now: float,
+) -> _LaneInventory:
     with qa_evidence.open_lane_dir(run_fd, lane_no) as lane_fd:
         manifest = None if lane_fd is None else qa_evidence.read_confined_json(lane_fd, qa_evidence.MANIFEST_NAME)
         if manifest is None:
-            return None
+            exploration = (
+                _read_lane_exploration(lane_fd, run_id, lane_no, head_lane, exp_config, {}, standing, False)
+                if head_lane is not None
+                else None
+            )
+            return _LaneInventory(
+                manifest_present=False,
+                manifest_expired=False,
+                files=[],
+                exploration=exploration,
+            )
         listed = manifest.get("files")
         mismatches = _mismatches(manifest)
-        entries: list[dict[str, object]] = []
+        manifest_expired = _is_expired(manifest.get("expires_at"), now)
+        records: list[_FileRecord] = []
+        by_path: dict[str, _FileRecord] = {}
         seen: set[tuple[str, ...]] = set()
         for item in listed if isinstance(listed, list) else ():
-            if len(entries) >= LANE_FILES_MAX:
+            if len(records) >= LANE_FILES_MAX:
                 break
             parts = _safe_parts(item.get("path") if isinstance(item, dict) else None)
             if parts is None or parts == (RESULT_NAME,) or parts in seen:
@@ -150,17 +391,288 @@ def _lane_files(run_fd: int, run_id: str, lane_no: object) -> list[dict[str, obj
             on_disk = qa_evidence.confined_file_size(lane_fd, parts)
             size = item.get("size")
             reason = mismatches.get(parts)
-            entries.append({
-                "path": "/".join(parts),
-                "url": f"/qa/runs/{run_id}/lane-{lane_no}/" + "/".join(quote(part, safe="") for part in parts),
+            file_expired = (
+                standing.retention_expired or manifest_expired or _is_expired(item.get("expires_at"), now)
+            )
+            exists = on_disk is not None and not standing.pruned and not file_expired
+            path_str = "/".join(parts)
+            entry: dict[str, object] = {
+                "path": path_str,
+                "url": _artifact_url(run_id, lane_no, parts),
                 "lane_no": lane_no,
                 "kind": qa_evidence.kind(PurePosixPath(*parts)),
                 "size": size if type(size) is int and size >= 0 else on_disk or 0,
-                "exists": on_disk is not None,
+                "exists": exists,
                 "hash_ok": reason is None,
                 "mismatch_reason": reason,
-            })
-        return entries
+            }
+            record = _FileRecord(
+                entry=entry,
+                on_disk=on_disk is not None,
+                expired=file_expired,
+                pruned=standing.pruned,
+                mismatch_reason=reason,
+            )
+            records.append(record)
+            by_path[path_str] = record
+        exploration = (
+            _read_lane_exploration(
+                lane_fd, run_id, lane_no, head_lane, exp_config, by_path, standing, manifest_expired
+            )
+            if head_lane is not None
+            else None
+        )
+        return _LaneInventory(
+            manifest_present=True,
+            manifest_expired=manifest_expired,
+            files=records,
+            exploration=exploration,
+        )
+
+
+def _artifact_url(run_id: str, lane_no: int, parts: tuple[str, ...]) -> str:
+    return f"/qa/runs/{run_id}/lane-{lane_no}/" + "/".join(quote(part, safe="") for part in parts)
+
+
+def _read_lane_exploration(
+    lane_fd: int | None,
+    run_id: str,
+    lane_no: int,
+    head_lane: dict[str, object],
+    exp_config: qa_exploration.Config | None,
+    by_path: dict[str, _FileRecord],
+    standing: _RunStanding,
+    manifest_expired: bool,
+) -> _ExplorationRead | None:
+    requested = exp_config is not None
+    head_short = _short_sha(head_lane.get("commit_sha"))
+
+    def _summary(
+        status: str,
+        *,
+        stopped: str | None = None,
+        reset_confirmed: bool | None = None,
+        finding_count: int = 0,
+        reason: str | None = None,
+    ) -> _ExplorationRead:
+        return _ExplorationRead(
+            lane_summary={
+                "lane_no": lane_no,
+                "tested_head_short": head_short,
+                "status": status,
+                "stopped": stopped,
+                "reset_confirmed": reset_confirmed,
+                "finding_count": finding_count,
+                "unavailable_reason": reason,
+            },
+            findings=[],
+        )
+
+    if lane_fd is None:
+        return _summary("unavailable", reason="lane evidence directory missing") if requested else None
+    try:
+        dir_info = os.lstat(_EXPLORATION_DIR, dir_fd=lane_fd)
+    except FileNotFoundError:
+        return _summary("unavailable", reason="no exploration record") if requested else None
+    except OSError:
+        return _summary("refused", reason="malformed exploration record")
+    if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
+        return _summary("refused", reason="malformed exploration record")
+
+    try:
+        exp_fd = os.open(_EXPLORATION_DIR, _DIR_FLAGS, dir_fd=lane_fd)
+    except OSError:
+        return _summary("refused", reason="malformed exploration record")
+    try:
+        try:
+            os.lstat(_EXPLORATION_FILE, dir_fd=exp_fd)
+        except FileNotFoundError:
+            return _summary("unavailable", reason="no exploration record") if requested else None
+        except OSError:
+            return _summary("refused", reason="malformed exploration record")
+        if standing.pruned:
+            return _summary("pruned", reason="evidence pruned from storage")
+        record_meta = by_path.get(qa_exploration.RECORD)
+        if standing.retention_expired or manifest_expired or (record_meta is not None and record_meta.expired):
+            reason = (
+                "evidence expired after retention window"
+                if standing.retention_expired
+                else "exploration record expired"
+            )
+            return _summary("expired", reason=reason)
+        if record_meta is not None and record_meta.mismatch_reason is not None:
+            return _summary("refused", reason=f"exploration record failed integrity check ({record_meta.mismatch_reason})")
+        data = qa_evidence.read_confined_json(exp_fd, _EXPLORATION_FILE, cap=qa_exploration.RECORD_CAP)
+    finally:
+        os.close(exp_fd)
+
+    if data is None:
+        return _summary("refused", reason="malformed exploration record")
+    if (
+        data.get("run_id") != run_id
+        or type(data.get("lane")) is not int
+        or data.get("lane") != lane_no
+        or data.get("commit") != head_lane.get("commit_sha")
+    ):
+        return _summary("refused", reason="record is for another run, lane or commit")
+    stopped = _enum_or_none(data.get("stopped"), _EXPLORATION_STOPPED)
+    raw_observations = data.get("observations")
+    if stopped is None or not isinstance(raw_observations, list) or not _valid_iso_window(data):
+        return _summary("refused", reason="malformed exploration record")
+
+    action_cap = min(exp_config.actions, EXPLORATION_FINDINGS_MAX) if exp_config is not None else EXPLORATION_FINDINGS_MAX
+    findings: list[dict[str, object]] = []
+    for raw_obs in raw_observations:
+        if len(findings) >= action_cap:
+            break
+        parsed = _parse_exploration_finding(raw_obs, lane_fd, run_id, lane_no, head_short, by_path, standing)
+        if parsed is not None:
+            findings.append(parsed)
+    reset = data.get("reset")
+    reset_confirmed = (
+        isinstance(reset, dict)
+        and isinstance(reset.get("command"), str)
+        and bool(reset["command"].strip())
+        and type(reset.get("exit_code")) is int
+        and reset["exit_code"] == 0
+    )
+    return _ExplorationRead(
+        lane_summary={
+            "lane_no": lane_no,
+            "tested_head_short": head_short,
+            "status": "recorded",
+            "stopped": stopped,
+            "reset_confirmed": reset_confirmed,
+            "finding_count": len(findings),
+            "unavailable_reason": None,
+        },
+        findings=findings,
+    )
+
+
+def _valid_iso_window(data: dict[str, object]) -> bool:
+    started_raw, ended_raw = data.get("started_at"), data.get("ended_at")
+    if not isinstance(started_raw, str) or not isinstance(ended_raw, str):
+        return False
+    try:
+        elapsed = datetime.fromisoformat(ended_raw) - datetime.fromisoformat(started_raw)
+    except (ValueError, TypeError):
+        return False
+    return elapsed >= timedelta(0)
+
+
+def _parse_exploration_finding(
+    raw: object,
+    lane_fd: int,
+    run_id: str,
+    lane_no: int,
+    head_short: str | None,
+    by_path: dict[str, _FileRecord],
+    standing: _RunStanding,
+) -> dict[str, object] | None:
+    if not isinstance(raw, dict):
+        return None
+    probe = _scrub(raw.get("probe"), PROBE_LIMIT)
+    steps_raw = raw.get("steps")
+    observed = _scrub(raw.get("observed"), OBSERVED_LIMIT)
+    counter_raw = raw.get("counterevidence")
+    artifacts_raw = raw.get("artifacts", [])
+    if (
+        probe is None
+        or not isinstance(steps_raw, list)
+        or not all(isinstance(step, str) for step in steps_raw)
+        or observed is None
+        or (counter_raw is not None and not isinstance(counter_raw, str))
+        or not isinstance(artifacts_raw, list)
+    ):
+        return None
+    steps = [
+        cleaned
+        for item in steps_raw[:EXPLORATION_STEPS_MAX]
+        if (cleaned := _scrub(item, FINDING_LIMIT)) is not None
+    ]
+    counterevidence = None if counter_raw is None else _scrub(counter_raw, OBSERVED_LIMIT)
+    artifacts: list[dict[str, object]] = []
+    seen_paths: set[str] = set()
+    for item in artifacts_raw:
+        if len(artifacts) >= EXPLORATION_ARTIFACTS_MAX:
+            break
+        parts = _safe_parts(item)
+        if parts is None or len(parts) < 2 or parts[0] != _EXPLORATION_DIR:
+            continue
+        path_str = "/".join(parts)
+        if path_str in seen_paths:
+            continue
+        seen_paths.add(path_str)
+        artifacts.append(_exploration_artifact_link(lane_fd, run_id, lane_no, parts, by_path.get(path_str), standing))
+    return {
+        "lane_no": lane_no,
+        "tested_head_short": head_short,
+        "advisory": True,
+        "probe": probe,
+        "steps": steps,
+        "observed": observed,
+        "counterevidence": counterevidence,
+        "artifacts": artifacts,
+    }
+
+
+def _exploration_artifact_link(
+    lane_fd: int,
+    run_id: str,
+    lane_no: int,
+    parts: tuple[str, ...],
+    record: _FileRecord | None,
+    standing: _RunStanding,
+) -> dict[str, object]:
+    path_str = "/".join(parts)
+    file_kind = qa_evidence.kind(PurePosixPath(*parts))
+    if standing.pruned:
+        return _exp_artifact(path_str, lane_no, file_kind, False, "pruned", None, "evidence pruned from storage")
+    if standing.retention_expired or (record is not None and record.expired):
+        reason = (
+            "evidence expired after retention window" if standing.retention_expired else "artifact expired"
+        )
+        return _exp_artifact(path_str, lane_no, file_kind, False, "expired", None, reason)
+    if record is not None and record.mismatch_reason is not None:
+        return _exp_artifact(
+            path_str,
+            lane_no,
+            file_kind,
+            False,
+            "mismatched",
+            None,
+            f"artifact failed integrity check ({record.mismatch_reason})",
+        )
+    on_disk = record.on_disk if record is not None else qa_evidence.confined_file_size(lane_fd, parts) is not None
+    if not on_disk:
+        return _exp_artifact(
+            path_str, lane_no, file_kind, False, "missing", None, "artifact recycled or missing on disk"
+        )
+    url = _artifact_url(run_id, lane_no, parts)
+    status = "superseded" if standing.standing == "superseded" else "available"
+    return _exp_artifact(path_str, lane_no, file_kind, True, status, url, None)
+
+
+def _exp_artifact(
+    path: str,
+    lane_no: int,
+    kind: str,
+    available: bool,
+    status: str,
+    url: str | None,
+    reason: str | None,
+) -> dict[str, object]:
+    return {
+        "available": available,
+        "current_proof": False,
+        "status": status,
+        "path": path,
+        "url": url,
+        "lane_no": lane_no,
+        "kind": kind,
+        "unavailable_reason": reason,
+    }
 
 
 def _mismatches(manifest: dict[str, object]) -> dict[tuple[str, ...], str]:
@@ -229,7 +741,14 @@ def _positive_int(value: object) -> int | None:
 def _design_refs(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
-    return [ref for ref in value[:DESIGN_REFS_MAX] if isinstance(ref, str) and design_ref_ok(ref)]
+    kept: list[str] = []
+    for ref in value[:DESIGN_REFS_MAX]:
+        if not isinstance(ref, str) or not design_ref_ok(ref):
+            continue
+        if ref.startswith(("http://", "https://")) and is_private_link(ref):
+            continue
+        kept.append(ref)
+    return kept
 
 
 def _not_live(value: object) -> list[dict[str, str | None]]:
@@ -277,7 +796,7 @@ def _scenarios(
         return []
     new = detail.get("new")
     new_ids = {item for item in new if isinstance(item, str)} if isinstance(new, list) else set()
-    latest = {lane["slice"]: lane for lane in sorted(lanes, key=lambda row: (row["slice"], row["attempt"]))}
+    latest = _latest_lanes(lanes)
     asked: dict[str, object] = {}
     head: dict[str, dict] = {}
     base: dict[str, tuple[str, dict]] = {}
@@ -331,6 +850,613 @@ def _scenarios(
             "files": files.get(scenario_id, []),
         })
     return entries
+
+
+def _evidence_summary(
+    row: dict[str, object],
+    detail: dict[str, object],
+    lanes: list[dict[str, object]],
+    store: _EvidenceStore,
+    standing: _RunStanding,
+) -> dict[str, object]:
+    latest = _latest_lanes(lanes)
+    latest_sorted = sorted(latest.values(), key=lambda item: (item["lane_no"], item["attempt"]))
+    head_lanes_by_scenario: dict[str, dict[str, object]] = {}
+    base_lanes_by_scenario: dict[str, dict[str, object]] = {}
+    head_reported: dict[str, dict] = {}
+    base_reported: dict[str, tuple[str, dict]] = {}
+    head_files: dict[str, list[_FileRecord]] = {}
+    base_files: dict[str, list[_FileRecord]] = {}
+
+    for lane in latest_sorted:
+        kind = lane.get("kind")
+        lane_no = lane.get("lane_no")
+        for sid in _lane_scenarios(lane.get("scenarios")):
+            if kind == "head":
+                head_lanes_by_scenario.setdefault(sid, lane)
+            elif kind in ("base-check", "regression"):
+                base_lanes_by_scenario.setdefault(sid, lane)
+        if lane.get("state") == "reported":
+            reported = _json_object(lane.get("result")).get("scenarios")
+            for item in reported if isinstance(reported, list) else ():
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    qid = qa_id(item["id"])
+                    if kind == "head":
+                        head_reported[qid] = item
+                        head_lanes_by_scenario.setdefault(qid, lane)
+                    elif kind in ("base-check", "regression"):
+                        base_reported[qid] = (str(kind), item)
+                        base_lanes_by_scenario.setdefault(qid, lane)
+        lane_inv = store.lanes.get(lane_no) if type(lane_no) is int else None
+        if lane_inv is not None:
+            for record in lane_inv.files:
+                sid = _file_scenario(record.entry)
+                if sid is None:
+                    continue
+                if kind == "head":
+                    head_files.setdefault(sid, []).append(record)
+                elif kind in ("base-check", "regression"):
+                    base_files.setdefault(sid, []).append(record)
+
+    live = detail.get("live")
+    new = detail.get("new")
+    new_ids = {item for item in new if isinstance(item, str)} if isinstance(new, list) else set()
+    any_expired_proof = any(
+        store.lanes[lane["lane_no"]].manifest_expired
+        for lane in latest_sorted
+        if type(lane.get("lane_no")) is int and lane["lane_no"] in store.lanes
+    ) or any(
+        record.expired
+        for records in (*head_files.values(), *base_files.values())
+        for record in records
+    )
+    if standing.current_proof and any_expired_proof:
+        standing = replace(standing, standing="expired", current_proof=False, reason="evidence artifacts expired")
+
+    scenario_items: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for item in live if isinstance(live, list) else ():
+        if not isinstance(item, dict):
+            continue
+        scenario_id = item.get("id")
+        if not isinstance(scenario_id, str) or not _QA_ID.fullmatch(scenario_id) or scenario_id in seen:
+            continue
+        seen.add(scenario_id)
+        h_lane = head_lanes_by_scenario.get(scenario_id)
+        b_lane = base_lanes_by_scenario.get(scenario_id)
+        h_rep = head_reported.get(scenario_id, {})
+        b_kind, b_rep = base_reported.get(scenario_id, (None, {}))
+        h_recs = head_files.get(scenario_id, [])
+        b_recs = base_files.get(scenario_id, [])
+        lane_commit = h_lane.get("commit_sha") if h_lane is not None else row.get("head")
+        lane_head_mismatch = (
+            h_lane is not None
+            and isinstance(row.get("head"), str)
+            and isinstance(lane_commit, str)
+            and lane_commit != row.get("head")
+        )
+        after = _after_link(h_lane, h_recs, store, standing, lane_head_mismatch)
+        before = _before_link(
+            b_lane,
+            b_recs,
+            h_lane,
+            h_recs,
+            item.get("target"),
+            scenario_id in new_ids,
+            store,
+            standing,
+            lane_head_mismatch,
+        )
+        visual = _visual_summary(item.get("target"), h_rep.get("visual"), after)
+        unavailable = _unavailable_artifacts([*h_recs, *b_recs])
+        sc_current, sc_reason = _scenario_proof(standing, lane_head_mismatch, after)
+        scenario_items.append({
+            "id": scenario_id,
+            "criterion": _criterion(item.get("criterion")),
+            "tested_head_short": _short_sha(lane_commit),
+            "tested_head_parts": _sha_parts(lane_commit),
+            "base_head_short": _short_sha(
+                (b_lane or h_lane or {}).get("base_commit") or detail.get("base_commit")
+            ),
+            "claim": _scrub(item.get("passes"), STEPS_LIMIT),
+            "result": _enum_or_none(h_rep.get("result"), _SCENARIO_RESULTS),
+            "cause": _enum_or_none(h_rep.get("cause"), _CAUSES),
+            "current_proof": sc_current,
+            "proof_reason": sc_reason,
+            "replay_steps": _replay_steps(item),
+            "observations": {
+                "head": _scrub(h_rep.get("observed"), OBSERVED_LIMIT),
+                "base": _scrub(b_rep.get("observed"), OBSERVED_LIMIT),
+                "base_result": _enum_or_none(b_rep.get("result"), _SCENARIO_RESULTS),
+                "base_kind": b_kind,
+            },
+            "counterexamples": _findings(h_rep.get("findings")),
+            "before": before,
+            "after": after,
+            "visual": visual,
+            "unavailable_artifacts": unavailable,
+        })
+
+    exp_lanes: list[dict[str, object]] = []
+    exp_findings: list[dict[str, object]] = []
+    for lane in latest_sorted:
+        if lane.get("kind") != "head":
+            continue
+        lane_no = lane.get("lane_no")
+        lane_inv = store.lanes.get(lane_no) if type(lane_no) is int else None
+        if lane_inv is None or lane_inv.exploration is None:
+            continue
+        exp_lanes.append(lane_inv.exploration.lane_summary)
+        for finding in lane_inv.exploration.findings:
+            if len(exp_findings) >= EXPLORATION_FINDINGS_MAX:
+                break
+            exp_findings.append(finding)
+
+    return {
+        "standing": standing.standing,
+        "current_proof": standing.current_proof,
+        "reason": standing.reason,
+        "tested_head_short": _short_sha(row.get("head")),
+        "tested_head_parts": _sha_parts(row.get("head")),
+        "base_head_short": _short_sha(detail.get("base_commit")),
+        "superseded_by_head_short": standing.superseded_by_head_short,
+        "environment": _environment_summary(row, detail, latest_sorted, store),
+        "scenarios": scenario_items,
+        "exploratory": {
+            "advisory": True,
+            "affects_verdict": False,
+            "findings": exp_findings,
+            "lanes": exp_lanes,
+        },
+    }
+
+
+def _scenario_proof(
+    standing: _RunStanding, lane_head_mismatch: bool, after: dict[str, object]
+) -> tuple[bool, str | None]:
+    if not standing.current_proof:
+        return False, standing.reason
+    if lane_head_mismatch:
+        return False, "lane commit does not match run head"
+    if after["status"] in ("expired", "pruned"):
+        return False, str(after["unavailable_reason"])
+    return True, None
+
+
+def _replay_steps(item: dict[str, object]) -> list[str]:
+    explicit = item.get("replay_steps")
+    if isinstance(explicit, list):
+        return [
+            cleaned
+            for step in explicit[:REPLAY_STEPS_MAX]
+            if (cleaned := _scrub(step, STEPS_LIMIT)) is not None
+        ]
+    raw = item.get("steps")
+    if not isinstance(raw, str):
+        return []
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    return [
+        cleaned
+        for line in lines[:REPLAY_STEPS_MAX]
+        if (cleaned := _scrub(line, STEPS_LIMIT)) is not None
+    ]
+
+
+def _pick_after_record(records: list[_FileRecord]) -> _FileRecord | None:
+    for record in records:
+        if PurePosixPath(str(record.entry["path"])).name == AFTER_SCREENSHOT:
+            return record
+    for record in records:
+        name = PurePosixPath(str(record.entry["path"])).name.lower()
+        if record.entry["kind"] == "screenshot" and not name.startswith("before"):
+            return record
+    return None
+
+
+def _pick_before_record(records: list[_FileRecord], *, base_lane: bool) -> _FileRecord | None:
+    if base_lane:
+        for record in records:
+            if PurePosixPath(str(record.entry["path"])).name == AFTER_SCREENSHOT:
+                return record
+        for record in records:
+            if PurePosixPath(str(record.entry["path"])).name.lower().startswith("before"):
+                return record
+        for record in records:
+            if record.entry["kind"] == "screenshot":
+                return record
+        return None
+    for record in records:
+        name = PurePosixPath(str(record.entry["path"])).name.lower()
+        if record.entry["kind"] == "screenshot" and name.startswith("before"):
+            return record
+    return None
+
+
+def _record_link(
+    record: _FileRecord,
+    *,
+    source: str,
+    standing: _RunStanding,
+    superseded_override: str | None = None,
+) -> dict[str, object]:
+    entry = record.entry
+    path = str(entry["path"])
+    lane_no = entry["lane_no"] if type(entry.get("lane_no")) is int else None
+    file_kind = str(entry["kind"])
+    if record.pruned or standing.pruned:
+        return _artifact_link(False, False, "pruned", source, path, None, lane_no, file_kind, "evidence pruned from storage")
+    if record.expired or standing.retention_expired:
+        reason = "evidence expired after retention window" if standing.retention_expired else "artifact expired"
+        return _artifact_link(False, False, "expired", source, path, None, lane_no, file_kind, reason)
+    if record.mismatch_reason is not None:
+        return _artifact_link(
+            False,
+            False,
+            "mismatched",
+            source,
+            path,
+            None,
+            lane_no,
+            file_kind,
+            f"artifact failed integrity check ({record.mismatch_reason})",
+        )
+    if not record.on_disk:
+        return _artifact_link(
+            False, False, "missing", source, path, None, lane_no, file_kind, "artifact recycled or missing on disk"
+        )
+    url = str(entry["url"])
+    if superseded_override is not None or standing.standing == "superseded":
+        return _artifact_link(True, False, "superseded", source, path, url, lane_no, file_kind, None)
+    if not standing.current_proof:
+        return _artifact_link(True, False, standing.standing, source, path, url, lane_no, file_kind, None)
+    return _artifact_link(True, True, "available", source, path, url, lane_no, file_kind, None)
+
+
+def _artifact_link(
+    available: bool,
+    current_proof: bool,
+    status: str,
+    source: str | None,
+    path: str | None,
+    url: str | None,
+    lane_no: int | None,
+    kind: str | None,
+    unavailable_reason: str | None,
+) -> dict[str, object]:
+    return {
+        "available": available,
+        "current_proof": current_proof,
+        "status": status,
+        "source": source,
+        "path": path,
+        "url": url,
+        "lane_no": lane_no,
+        "kind": kind,
+        "unavailable_reason": unavailable_reason,
+    }
+
+
+def _after_link(
+    head_lane: dict[str, object] | None,
+    records: list[_FileRecord],
+    store: _EvidenceStore,
+    standing: _RunStanding,
+    lane_head_mismatch: bool,
+) -> dict[str, object]:
+    picked = _pick_after_record(records)
+    if picked is not None:
+        override = "lane commit does not match run head" if lane_head_mismatch else None
+        return _record_link(picked, source="head-lane", standing=standing, superseded_override=override)
+    lane_no = head_lane["lane_no"] if head_lane is not None and type(head_lane.get("lane_no")) is int else None
+    source = "head-lane" if head_lane is not None else None
+    if standing.pruned:
+        return _artifact_link(False, False, "pruned", source, None, None, lane_no, "screenshot", "evidence pruned from storage")
+    if standing.retention_expired:
+        return _artifact_link(
+            False, False, "expired", source, None, None, lane_no, "screenshot", "evidence expired after retention window"
+        )
+    if not store.root_attached:
+        return _artifact_link(False, False, "unavailable", source, None, None, lane_no, "screenshot", "evidence storage not attached")
+    if not store.run_folder_available:
+        return _artifact_link(False, False, "unavailable", source, None, None, lane_no, "screenshot", "run evidence folder unavailable")
+    if head_lane is None:
+        return _artifact_link(False, False, "unavailable", None, None, None, None, "screenshot", "no head lane assigned to this scenario")
+    if head_lane.get("state") != "reported":
+        return _artifact_link(False, False, "unavailable", source, None, None, lane_no, "screenshot", "head lane has not reported yet")
+    lane_inv = store.lanes.get(lane_no) if lane_no is not None else None
+    if lane_inv is None or not lane_inv.manifest_present:
+        return _artifact_link(False, False, "unavailable", source, None, None, lane_no, "screenshot", "lane evidence manifest missing")
+    return _artifact_link(False, False, "missing", source, None, None, lane_no, "screenshot", "no after screenshot recorded in lane manifest")
+
+
+def _before_link(
+    base_lane: dict[str, object] | None,
+    base_records: list[_FileRecord],
+    head_lane: dict[str, object] | None,
+    head_records: list[_FileRecord],
+    target: object,
+    is_new: bool,
+    store: _EvidenceStore,
+    standing: _RunStanding,
+    lane_head_mismatch: bool,
+) -> dict[str, object]:
+    base_picked = _pick_before_record(base_records, base_lane=True)
+    if base_picked is not None:
+        return _record_link(base_picked, source="base-lane", standing=standing)
+    head_picked = _pick_before_record(head_records, base_lane=False)
+    if head_picked is not None:
+        override = "lane commit does not match run head" if lane_head_mismatch else None
+        return _record_link(head_picked, source="head-lane", standing=standing, superseded_override=override)
+    if isinstance(target, dict):
+        return _target_before_link(target, standing)
+    lane_no = base_lane["lane_no"] if base_lane is not None and type(base_lane.get("lane_no")) is int else None
+    if standing.pruned:
+        return _artifact_link(False, False, "pruned", None, None, None, lane_no, "screenshot", "evidence pruned from storage")
+    if standing.retention_expired:
+        return _artifact_link(
+            False, False, "expired", None, None, None, lane_no, "screenshot", "evidence expired after retention window"
+        )
+    if base_lane is not None:
+        if base_lane.get("state") != "reported":
+            return _artifact_link(
+                False, False, "unavailable", "base-lane", None, None, lane_no, "screenshot", "base comparison lane has not reported yet"
+            )
+        if not store.root_attached:
+            return _artifact_link(
+                False, False, "unavailable", "base-lane", None, None, lane_no, "screenshot", "evidence storage not attached"
+            )
+        lane_inv = store.lanes.get(lane_no) if lane_no is not None else None
+        if lane_inv is None or not lane_inv.manifest_present:
+            return _artifact_link(
+                False, False, "unavailable", "base-lane", None, None, lane_no, "screenshot", "base lane evidence manifest missing"
+            )
+        return _artifact_link(
+            False, False, "missing", "base-lane", None, None, lane_no, "screenshot", "no before screenshot recorded in base lane manifest"
+        )
+    if is_new:
+        return _artifact_link(
+            False, False, "unavailable", None, None, None, None, "screenshot", "new scenario has no base comparison"
+        )
+    return _artifact_link(
+        False,
+        False,
+        "unavailable",
+        None,
+        None,
+        None,
+        None,
+        "screenshot",
+        "no base comparison lane or before screenshot was recorded",
+    )
+
+
+def _target_before_link(target: dict[str, object], standing: _RunStanding) -> dict[str, object]:
+    gap_reason = _target_unavailable_reason(target)
+    if gap_reason is not None:
+        return _artifact_link(
+            False, False, "unavailable", "visual-target", None, None, None, "screenshot", f"visual target unavailable: {gap_reason}"
+        )
+    assets = target.get("assets")
+    still = next(
+        (asset for asset in assets if isinstance(asset, dict) and asset.get("role") == "still"),
+        None,
+    ) if isinstance(assets, list) else None
+    if still is None:
+        return _artifact_link(
+            False, False, "unavailable", "visual-target", None, None, None, "screenshot", "visual target has no still reference"
+        )
+    raw_url = still.get("url")
+    if raw_url is not None:
+        return _artifact_link(
+            False, False, "unavailable", "visual-target", None, None, None, "screenshot", "visual target external or signed link refused"
+        )
+    parts = _safe_parts(still.get("path"))
+    if parts is None:
+        return _artifact_link(
+            False, False, "unavailable", "visual-target", None, None, None, "screenshot", "visual target path is invalid"
+        )
+    path_str = "/".join(parts)
+    if standing.pruned:
+        return _artifact_link(False, False, "pruned", "visual-target", path_str, None, None, "screenshot", "evidence pruned from storage")
+    if standing.retention_expired:
+        return _artifact_link(
+            False, False, "expired", "visual-target", path_str, None, None, "screenshot", "evidence expired after retention window"
+        )
+    status = "available" if standing.current_proof else standing.standing
+    return _artifact_link(True, standing.current_proof, status, "visual-target", path_str, None, None, "screenshot", None)
+
+
+def _target_unavailable_reason(target: dict[str, object]) -> str | None:
+    gaps = target.get("unavailable")
+    if not isinstance(gaps, list) or not gaps:
+        return None
+    for gap in gaps:
+        if isinstance(gap, dict):
+            detail = _scrub(gap.get("detail"), REASON_LIMIT)
+            kind = _scrub(gap.get("kind"), METHOD_LIMIT)
+            if detail:
+                return detail
+            if kind:
+                return kind
+    return "reference missing"
+
+
+def _visual_summary(
+    target: object, reported_visual: object, after: dict[str, object]
+) -> dict[str, object] | None:
+    has_target = isinstance(target, dict)
+    has_reported = isinstance(reported_visual, dict)
+    if not has_target and not has_reported:
+        return None
+    target_name: str | None = None
+    fidelity: str | None = None
+    gap_reason: str | None = None
+    if has_target:
+        board = target.get("board")
+        state = target.get("state")
+        if isinstance(board, str) and isinstance(state, str) and board.strip() and state.strip():
+            target_name = _scrub(f"{board}/{state}", VISUAL_TARGET_LIMIT)
+        fidelity = _enum_or_none(target.get("fidelity"), _FIDELITIES)
+        gap_reason = _target_unavailable_reason(target)
+    if target_name is None and has_reported:
+        target_name = _scrub(reported_visual.get("target"), VISUAL_TARGET_LIMIT)
+    comparison = _enum_or_none(reported_visual.get("comparison"), _VISUAL_COMPARISONS) if has_reported else None
+    drift = _enum_or_none(reported_visual.get("drift"), _VISUAL_DRIFTS) if has_reported else None
+    unavailable_reason: str | None = None
+    if gap_reason is not None:
+        comparison = "unavailable"
+        unavailable_reason = f"visual target unavailable: {gap_reason}"
+    elif comparison == "compared" and not after["available"]:
+        comparison = "unavailable"
+        unavailable_reason = str(after["unavailable_reason"] or "after screenshot unavailable")
+    elif comparison != "compared":
+        comparison = "unavailable"
+        unavailable_reason = (
+            _scrub(reported_visual.get("reason"), REASON_LIMIT) if has_reported else None
+        ) or "visual comparison not recorded"
+    final_drift = drift if comparison == "compared" and drift is not None else "none"
+    advisory = fidelity == "directional" or final_drift == "advisory"
+    return {
+        "target": target_name,
+        "fidelity": fidelity,
+        "advisory": advisory,
+        "comparison": comparison,
+        "drift": final_drift,
+        "unavailable_reason": unavailable_reason,
+    }
+
+
+def _unavailable_artifacts(records: list[_FileRecord]) -> list[dict[str, object]]:
+    items: list[dict[str, object]] = []
+    for record in records:
+        if len(items) >= UNAVAILABLE_ARTIFACTS_MAX:
+            break
+        path = str(record.entry["path"])
+        lane_no = record.entry["lane_no"] if type(record.entry.get("lane_no")) is int else None
+        if record.pruned:
+            items.append({"path": path, "lane_no": lane_no, "status": "pruned", "reason": "evidence pruned from storage"})
+        elif record.expired:
+            items.append({"path": path, "lane_no": lane_no, "status": "expired", "reason": "artifact expired"})
+        elif record.mismatch_reason is not None:
+            items.append({
+                "path": path,
+                "lane_no": lane_no,
+                "status": "mismatched",
+                "reason": f"artifact failed integrity check ({record.mismatch_reason})",
+            })
+        elif not record.on_disk:
+            items.append({
+                "path": path,
+                "lane_no": lane_no,
+                "status": "missing",
+                "reason": "artifact recycled or missing on disk",
+            })
+    return items
+
+
+def _environment_summary(
+    row: dict[str, object],
+    detail: dict[str, object],
+    latest_lanes: list[dict[str, object]],
+    store: _EvidenceStore,
+) -> dict[str, object]:
+    methods: list[str] = []
+    lane_entries: list[dict[str, object]] = []
+    has_browser = False
+    has_replay = False
+    for lane in latest_lanes[:ENV_LANES_MAX]:
+        result = _json_object(lane.get("result"))
+        method = _method(result.get("method"))
+        if method is not None and method not in methods:
+            methods.append(method)
+        browser = lane.get("t_has_browser") == 1
+        stream = isinstance(lane.get("t_replay_dir"), str) and bool(lane.get("t_replay_dir"))
+        has_browser = has_browser or browser
+        has_replay = has_replay or stream
+        lane_no = lane.get("lane_no")
+        lane_inv = store.lanes.get(lane_no) if type(lane_no) is int else None
+        lane_entries.append({
+            "lane_no": lane_no,
+            "kind": _enum_or_none(lane.get("kind"), _LANE_KINDS),
+            "runner": _scrub(lane.get("runner"), METHOD_LIMIT),
+            "method": method,
+            "state": _enum_or_none(lane.get("state"), _LANE_STATES),
+            "boot_seconds": _non_negative_float(result.get("boot_seconds")),
+            "doctor": _scrub(result.get("doctor"), DOCTOR_LIMIT),
+            "cpus": _positive_int(result.get("cpus")),
+            "memory_mb": _positive_number(result.get("memory")),
+            "has_browser": browser,
+            "feed": _feed(lane),
+            "manifest_present": lane_inv.manifest_present if lane_inv is not None else False,
+        })
+    return {
+        "runner": _scrub(row.get("runner"), METHOD_LIMIT),
+        "scope": _enum_or_none(row.get("scope"), _RUN_SCOPES),
+        "arm": row["arm"] if isinstance(row.get("arm"), str) else None,
+        "methods": methods,
+        "has_browser": has_browser,
+        "has_replay": has_replay,
+        "manifest": _environment_manifest(detail.get("environment_manifest")),
+        "lanes": lane_entries,
+    }
+
+
+def _environment_manifest(raw: object) -> dict[str, object] | None:
+    if not isinstance(raw, dict):
+        return None
+    origin = _enum_or_none(raw.get("origin"), _MANIFEST_ORIGINS)
+    complete = raw.get("complete") if type(raw.get("complete")) is bool else None
+    parity = raw.get("parity") if type(raw.get("parity")) is bool else None
+    capabilities = _capability_map(raw.get("capabilities"))
+    missing_optional = _capability_map(raw.get("missing_optional"))
+    untestable = _untestable_map(raw.get("untestable"))
+    if origin is None and complete is None and parity is None and not capabilities:
+        return None
+    return {
+        "origin": origin,
+        "complete": complete,
+        "parity": parity,
+        "capabilities": capabilities,
+        "missing_optional": missing_optional,
+        "untestable": untestable,
+    }
+
+
+def _capability_map(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in islice(raw.items(), ENV_CAPS_MAX):
+        name = _scrub(key, METHOD_LIMIT)
+        status = _enum_or_none(value, _CAPABILITY_STATUSES)
+        if name is not None and status is not None:
+            out[name] = status
+    return out
+
+
+def _untestable_map(raw: object) -> dict[str, list[str]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for key, value in islice(raw.items(), ENV_CAPS_MAX):
+        claim = _scrub(key, VISUAL_TARGET_LIMIT)
+        if claim is None or not isinstance(value, list):
+            continue
+        caps = [
+            name
+            for item in value[:ENV_CAPS_MAX]
+            if (name := _scrub(item, METHOD_LIMIT)) is not None
+        ]
+        out[claim] = caps
+    return out
+
+
+def _positive_number(value: object) -> int | float | None:
+    if type(value) is int and value > 0:
+        return value
+    if type(value) is float and math.isfinite(value) and value > 0:
+        return value
+    return None
 
 
 def _criterion(value: object) -> str | None:

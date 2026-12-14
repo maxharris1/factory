@@ -68,9 +68,21 @@ def _seed(
         )
 
 
-def _detail(db: Path, run_id: str = RUN_ID, evidence_root: Path | None = None) -> dict | None:
+def _detail(
+    db: Path,
+    run_id: str = RUN_ID,
+    evidence_root: Path | None = None,
+    *,
+    current_head: str | None = None,
+    now: float | None = None,
+) -> dict | None:
     with _connect(db) as connection:
-        return read_qa_run_detail(connection, run_id, evidence_root=evidence_root)
+        kwargs: dict[str, object] = {"evidence_root": evidence_root}
+        if current_head is not None:
+            kwargs["current_head"] = current_head
+        if now is not None:
+            kwargs["now"] = now
+        return read_qa_run_detail(connection, run_id, **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -133,6 +145,32 @@ def test_a_reported_run_carries_its_full_metadata(tmp_path: Path) -> None:
         "not_live": [{"criterion": "ac-2", "reason": "needs a real phone"}],
         "scenarios": [],
         "lanes": [],
+        "evidence": {
+            "standing": "current",
+            "current_proof": True,
+            "reason": None,
+            "tested_head_short": HEAD[:12],
+            "tested_head_parts": [HEAD[:20], HEAD[20:]],
+            "base_head_short": BASE[:12],
+            "superseded_by_head_short": None,
+            "environment": {
+                "runner": "claude-cloud",
+                "scope": "full",
+                "arm": "primary",
+                "methods": [],
+                "has_browser": False,
+                "has_replay": False,
+                "manifest": None,
+                "lanes": [],
+            },
+            "scenarios": [],
+            "exploratory": {
+                "advisory": True,
+                "affects_verdict": False,
+                "findings": [],
+                "lanes": [],
+            },
+        },
     }
     assert HEAD not in json.dumps(detail) and BASE not in json.dumps(detail)
 
@@ -171,8 +209,11 @@ def test_a_missing_or_malformed_head_has_null_parts_and_an_otherwise_unchanged_d
 
     assert expected is not None and detail is not None
     assert detail["head_parts"] is None
-    assert {**detail, "head_sha_short": None, "head_parts": None} == {
-        **expected, "head_sha_short": None, "head_parts": None
+    assert detail["evidence"]["tested_head_parts"] is None
+    assert detail["evidence"]["current_proof"] is False
+    assert detail["evidence"]["standing"] == "unverified"
+    assert {**detail, "head_sha_short": None, "head_parts": None, "evidence": None} == {
+        **expected, "head_sha_short": None, "head_parts": None, "evidence": None
     }
 
 
@@ -1544,3 +1585,668 @@ def test_more_than_200_real_files_cap_at_200(tmp_path: Path) -> None:
     assert _paths(files) == [f"f-{n:03}.log" for n in range(200)]
     assert all(entry["exists"] for entry in files)
     _assert_confined(detail, root)
+
+
+SIGNED_S3 = (
+    "https://bucket.s3.amazonaws.com/qa/shot.png?"
+    "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE"
+    "&X-Amz-Signature=0123456789abcdef0123456789abcdef"
+)
+SIGNED_GCS = "https://storage.googleapis.com/bucket/shot.png?GoogleAccessId=svc&Signature=secret123"
+NEW_HEAD = "9999999999abcdef9999999999abcdef99999999"
+
+
+def _write_exploration(
+    folder: Path,
+    lane_no: int,
+    payload: object,
+    *,
+    extra_files: dict[str, bytes] | None = None,
+) -> Path:
+    exp_dir = folder / f"lane-{lane_no}" / "exploration"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    record = exp_dir / "exploration.json"
+    if isinstance(payload, bytes):
+        record.write_bytes(payload)
+    else:
+        record.write_text(json.dumps(payload), encoding="utf-8")
+    for rel, data in (extra_files or {}).items():
+        path = exp_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return record
+
+
+def test_evidence_summary_exposes_claim_observations_replay_before_after_environment_and_separate_exploration(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "orch.db"
+    live = [
+        {
+            "id": "qa-1",
+            "criterion": "ac-1",
+            "steps": "1. Open the run page.\n2. Inspect the header.",
+            "passes": "The run header shows the verdict.",
+            "pack": "dashboard",
+            "saves": ["after-screenshot.png"],
+            "target": {
+                "board": "RunPage",
+                "state": "default",
+                "fidelity": "exact",
+                "assets": [{"role": "still", "version": "abc1234", "path": "docs/design/run-page.png"}],
+            },
+        },
+        {
+            "id": "qa-2",
+            "criterion": "ac-2",
+            "steps": "Open the new drawer.",
+            "passes": "Drawer renders cleanly.",
+            "pack": None,
+            "saves": ["before-screenshot.png", "after-screenshot.png"],
+        },
+    ]
+    finding = {
+        "tag": "[blocking]",
+        "steps": "Open the run page on mobile.",
+        "expected": "Verdict badge stays inside viewport.",
+        "observed": "Badge clipped on right edge, failed 2 of 2.",
+    }
+    _seed(
+        db,
+        detail={
+            "pr_number": 4943,
+            "base_commit": BASE,
+            "live": live,
+            "new": ["qa-2"],
+            "exploration": {"minutes": 5, "actions": 4, "action": "read", "consequences": [], "fixtures": []},
+            "environment_manifest": {
+                "origin": "dispatched",
+                "lane": "lane-1",
+                "run_id": RUN_ID,
+                "complete": True,
+                "parity": True,
+                "capabilities": {"app-services": "measured", "browser": "measured", "fixtures": "measured"},
+                "missing_optional": {"browser:console": "unavailable"},
+                "untestable": {},
+                "scratch": ["/tmp/lane-1/secret-host-path"],
+            },
+        },
+    )
+    with sqlite3.connect(db) as connection:
+        _add_lane(
+            connection,
+            lane_id=_lane_id(1),
+            slice_no=0,
+            lane_no=1,
+            kind="head",
+            scenarios=["qa-1", "qa-2"],
+            result={
+                "status": "ISSUES",
+                "method": "verify-factory",
+                "boot_seconds": 9.5,
+                "doctor": "healthy",
+                "cpus": 4,
+                "memory": 8192,
+                "scenarios": [
+                    _item(
+                        "s-1",
+                        "failed",
+                        observed="Verdict badge clipped by 10px.",
+                        findings=[finding],
+                        visual={"target": "RunPage/default", "comparison": "compared", "drift": "beyond-tolerance"},
+                    ),
+                    _item("s-2", "verified", observed="Drawer opened with expected rows."),
+                ],
+            },
+        )
+        _add_telemetry(connection, job_id=_lane_id(1), elapsed_seconds=30.0, replay_dir="/srv/replay/l1", has_browser=1)
+        _add_lane(
+            connection,
+            lane_id=_lane_id(2),
+            slice_no=1,
+            lane_no=2,
+            kind="base-check",
+            scenarios=["qa-1"],
+            result={
+                "status": "PASS",
+                "method": "verify-factory",
+                "boot_seconds": 8.0,
+                "doctor": "healthy",
+                "scenarios": [_item("s-1", "verified", observed="Verdict badge fit cleanly on base.")],
+            },
+        )
+    root, folder = _evidence_root(tmp_path, db)
+    _evidence(
+        folder,
+        1,
+        {
+            "s-1/after-screenshot.png": b"head-shot-1",
+            "s-2/before-screenshot.png": b"head-before-2",
+            "s-2/after-screenshot.png": b"head-after-2",
+            "exploration/probe-1.png": b"probe-png",
+        },
+    )
+    _evidence(folder, 2, {"s-1/after-screenshot.png": b"base-shot-1"})
+    _write_exploration(
+        folder,
+        1,
+        {
+            "run_id": RUN_ID,
+            "lane": 1,
+            "commit": HEAD,
+            "started_at": "2026-12-14T10:00:00+00:00",
+            "ended_at": "2026-12-14T10:02:00+00:00",
+            "stopped": "charter-done",
+            "observations": [
+                {
+                    "probe": "empty-state-refresh",
+                    "steps": ["Reload with empty filter", "Press Enter twice"],
+                    "observed": "Flash of empty table before rows appear.",
+                    "counterevidence": "Loading placeholder briefly disappears.",
+                    "artifacts": ["exploration/probe-1.png", "../outside.png", SIGNED_S3],
+                }
+            ],
+            "reset": {"command": "scripts/reset.sh", "exit_code": 0},
+        },
+    )
+
+    detail = _detail(db, evidence_root=root, now=NOW)
+
+    assert detail is not None
+    dumped = json.dumps(detail)
+    assert HEAD not in dumped and BASE not in dumped
+    assert "/tmp/lane-1/secret-host-path" not in dumped
+    assert "X-Amz-Signature" not in dumped and "outside.png" not in dumped
+    assert not [text for text in _strings(detail) if re.search(r"[0-9a-f]{40}", text)]
+
+    ev = detail["evidence"]
+    assert (ev["standing"], ev["current_proof"], ev["reason"]) == ("current", True, None)
+    assert ev["tested_head_short"] == HEAD[:12]
+    assert ev["tested_head_parts"] == [HEAD[:20], HEAD[20:]]
+    assert ev["base_head_short"] == BASE[:12]
+    assert ev["superseded_by_head_short"] is None
+
+    env = ev["environment"]
+    assert (env["runner"], env["scope"], env["arm"]) == ("claude-cloud", "full", "primary")
+    assert env["methods"] == ["verify-factory"]
+    assert (env["has_browser"], env["has_replay"]) == (True, True)
+    assert env["manifest"] == {
+        "origin": "dispatched",
+        "complete": True,
+        "parity": True,
+        "capabilities": {"app-services": "measured", "browser": "measured", "fixtures": "measured"},
+        "missing_optional": {"browser:console": "unavailable"},
+        "untestable": {},
+    }
+    assert [(l["lane_no"], l["cpus"], l["memory_mb"]) for l in env["lanes"]] == [(1, 4, 8192), (2, None, None)]
+
+    s1, s2 = ev["scenarios"]
+    assert (s1["id"], s1["criterion"], s1["tested_head_short"], s1["current_proof"]) == ("qa-1", "ac-1", HEAD[:12], True)
+    assert s1["claim"] == "The run header shows the verdict."
+    assert s1["replay_steps"] == ["1. Open the run page.", "2. Inspect the header."]
+    assert s1["observations"] == {
+        "head": "Verdict badge clipped by 10px.",
+        "base": "Verdict badge fit cleanly on base.",
+        "base_result": "verified",
+        "base_kind": "base-check",
+    }
+    assert s1["counterexamples"] == [finding]
+    assert s1["before"] == {
+        "available": True,
+        "current_proof": True,
+        "status": "available",
+        "source": "base-lane",
+        "path": "s-1/after-screenshot.png",
+        "url": f"/qa/runs/{RUN_ID}/lane-2/s-1/after-screenshot.png",
+        "lane_no": 2,
+        "kind": "screenshot",
+        "unavailable_reason": None,
+    }
+    assert s1["after"] == {
+        "available": True,
+        "current_proof": True,
+        "status": "available",
+        "source": "head-lane",
+        "path": "s-1/after-screenshot.png",
+        "url": f"/qa/runs/{RUN_ID}/lane-1/s-1/after-screenshot.png",
+        "lane_no": 1,
+        "kind": "screenshot",
+        "unavailable_reason": None,
+    }
+    assert s1["visual"] == {
+        "target": "RunPage/default",
+        "fidelity": "exact",
+        "advisory": False,
+        "comparison": "compared",
+        "drift": "beyond-tolerance",
+        "unavailable_reason": None,
+    }
+    assert s1["unavailable_artifacts"] == []
+
+    assert s2["before"]["source"] == "head-lane"
+    assert s2["before"]["url"] == f"/qa/runs/{RUN_ID}/lane-1/s-2/before-screenshot.png"
+    assert s2["after"]["url"] == f"/qa/runs/{RUN_ID}/lane-1/s-2/after-screenshot.png"
+
+    exp = ev["exploratory"]
+    assert (exp["advisory"], exp["affects_verdict"]) == (True, False)
+    assert exp["lanes"] == [
+        {
+            "lane_no": 1,
+            "tested_head_short": HEAD[:12],
+            "status": "recorded",
+            "stopped": "charter-done",
+            "reset_confirmed": True,
+            "finding_count": 1,
+            "unavailable_reason": None,
+        }
+    ]
+    assert exp["findings"] == [
+        {
+            "lane_no": 1,
+            "tested_head_short": HEAD[:12],
+            "advisory": True,
+            "probe": "empty-state-refresh",
+            "steps": ["Reload with empty filter", "Press Enter twice"],
+            "observed": "Flash of empty table before rows appear.",
+            "counterevidence": "Loading placeholder briefly disappears.",
+            "artifacts": [
+                {
+                    "available": True,
+                    "current_proof": False,
+                    "status": "available",
+                    "path": "exploration/probe-1.png",
+                    "url": f"/qa/runs/{RUN_ID}/lane-1/exploration/probe-1.png",
+                    "lane_no": 1,
+                    "kind": "screenshot",
+                    "unavailable_reason": None,
+                }
+            ],
+        }
+    ]
+    assert [f["tag"] for f in detail["scenarios"][0]["findings"]] == ["[blocking]"]
+    assert detail["scenarios"][1]["findings"] == []
+
+
+def test_unavailable_artifacts_explain_why_for_recycled_mismatched_missing_and_visual_gaps(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    live = [
+        {
+            "id": "qa-1",
+            "criterion": "ac-1",
+            "steps": "Check recycled file and visual target gap.",
+            "passes": "All files intact.",
+            "target": {
+                "board": "Card",
+                "state": "open",
+                "unavailable": [{"kind": "missing", "detail": "still not exported"}],
+            },
+        },
+        {
+            "id": "qa-2",
+            "criterion": "ac-2",
+            "steps": "Check mismatched screenshot against valid visual target.",
+            "passes": "Matches visual target.",
+            "target": {
+                "board": "Panel",
+                "state": "directional",
+                "fidelity": "directional",
+                "assets": [{"role": "still", "version": "abc1234", "path": "docs/design/panel.png"}],
+            },
+        },
+        {
+            "id": "qa-3",
+            "criterion": "ac-3",
+            "steps": "Check new scenario.",
+            "passes": "New scenario passes.",
+        },
+    ]
+    _seed(db, detail={"live": live, "new": ["qa-3"]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(
+            connection,
+            lane_id=_lane_id(1),
+            scenarios=["qa-1", "qa-2", "qa-3"],
+            result=_reported(
+                _item(
+                    "s-1",
+                    "verified",
+                    observed="ok",
+                    visual={"target": "Card/open", "comparison": "compared", "drift": "none"},
+                ),
+                _item(
+                    "s-2",
+                    "verified",
+                    observed="ok",
+                    visual={"target": "Panel/directional", "comparison": "compared", "drift": "advisory"},
+                ),
+                _item("s-3", "verified", observed="ok"),
+            ),
+        )
+    root, folder = _evidence_root(tmp_path, db)
+    _evidence(
+        folder,
+        1,
+        {"s-1/trace.zip": b"zip", "s-2/after-screenshot.png": b"bad-hash"},
+        mismatches=[{"path": "s-2/after-screenshot.png", "reason": "sha256"}],
+    )
+    (folder / "lane-1" / "s-1" / "trace.zip").unlink()
+
+    detail = _detail(db, evidence_root=root, now=NOW)
+
+    assert detail is not None
+    s1, s2, s3 = detail["evidence"]["scenarios"]
+    assert s1["before"]["available"] is False
+    assert s1["before"]["source"] == "visual-target"
+    assert "still not exported" in s1["before"]["unavailable_reason"]
+    assert s1["visual"]["comparison"] == "unavailable"
+    assert "still not exported" in s1["visual"]["unavailable_reason"]
+    assert s1["unavailable_artifacts"] == [
+        {"path": "s-1/trace.zip", "lane_no": 1, "status": "missing", "reason": "artifact recycled or missing on disk"}
+    ]
+
+    assert s2["before"]["available"] is True
+    assert s2["before"]["source"] == "visual-target"
+    assert s2["before"]["path"] == "docs/design/panel.png"
+    assert s2["before"]["url"] is None
+    assert s2["after"]["available"] is False
+    assert s2["after"]["current_proof"] is False
+    assert s2["after"]["status"] == "mismatched"
+    assert s2["after"]["url"] is None
+    assert "sha256" in s2["after"]["unavailable_reason"]
+    assert s2["visual"]["comparison"] == "unavailable"
+    assert s2["visual"]["advisory"] is True
+    assert "sha256" in s2["visual"]["unavailable_reason"]
+    assert [(u["path"], u["status"]) for u in s2["unavailable_artifacts"]] == [
+        ("s-2/after-screenshot.png", "mismatched"),
+    ]
+
+    assert s3["before"]["available"] is False
+    assert "new scenario" in s3["before"]["unavailable_reason"]
+    assert s3["after"]["available"] is False
+    assert "no after screenshot" in s3["after"]["unavailable_reason"]
+
+
+def test_superseded_head_cannot_be_presented_as_current_proof(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified", observed="ok")))
+    root, folder = _evidence_root(tmp_path, db)
+    _evidence(folder, 1, {"s-1/after-screenshot.png": b"png"})
+
+    moved = _detail(db, evidence_root=root, current_head=NEW_HEAD, now=NOW)
+    assert moved is not None
+    assert moved["evidence"]["standing"] == "superseded"
+    assert moved["evidence"]["current_proof"] is False
+    assert moved["evidence"]["superseded_by_head_short"] == NEW_HEAD[:12]
+    assert moved["evidence"]["reason"]
+    (s1,) = moved["evidence"]["scenarios"]
+    assert s1["current_proof"] is False
+    assert s1["after"]["current_proof"] is False
+    assert s1["after"]["status"] == "superseded"
+    assert NEW_HEAD not in json.dumps(moved)
+
+    newer_run = "f" * 32
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
+            "started_at) VALUES (?, 'maxharris1/factory', '4388', ?, 3, 'full', 'claude-cloud', 'primary', "
+            "'b', 'running', ?)",
+            (newer_run, NEW_HEAD, NOW - 100),
+        )
+    superseded_by_row = _detail(db, evidence_root=root, now=NOW)
+    assert superseded_by_row is not None
+    assert superseded_by_row["evidence"]["standing"] == "superseded"
+    assert superseded_by_row["evidence"]["current_proof"] is False
+    assert superseded_by_row["evidence"]["superseded_by_head_short"] == NEW_HEAD[:12]
+
+    stale_db = tmp_path / "stale.db"
+    _seed(stale_db, detail={"live": LIVE[:1]}, state="stale")
+    stale = _detail(stale_db, now=NOW)
+    assert stale is not None
+    assert stale["evidence"]["standing"] == "superseded"
+    assert stale["evidence"]["current_proof"] is False
+    assert "stale" in stale["evidence"]["reason"]
+
+
+def test_expired_object_pruned_bucket_and_retention_expiry_cannot_be_current_proof(tmp_path: Path) -> None:
+    db = tmp_path / "expired-obj.db"
+    _seed(db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified", observed="ok")))
+    root, folder = _evidence_root(tmp_path, db)
+    _evidence(
+        folder,
+        1,
+        {"s-1/after-screenshot.png": b"png"},
+    )
+    manifest_path = folder / "lane-1" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"][0]["expires_at"] = int(NOW - 10)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    detail = _detail(db, evidence_root=root, now=NOW)
+    assert detail is not None
+    assert detail["evidence"]["standing"] == "expired"
+    assert detail["evidence"]["current_proof"] is False
+    (s1,) = detail["evidence"]["scenarios"]
+    assert s1["current_proof"] is False
+    assert s1["after"]["available"] is False
+    assert s1["after"]["current_proof"] is False
+    assert s1["after"]["status"] == "expired"
+    assert s1["after"]["url"] is None
+    assert "expired" in s1["after"]["unavailable_reason"]
+    assert detail["scenarios"][0]["files"][0]["exists"] is False
+
+    pruned_db = tmp_path / "pruned.db"
+    _seed(pruned_db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(pruned_db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified", observed="ok")))
+        connection.execute("UPDATE qa_runs SET bucket_deleted_at = ? WHERE run_id = ?", (NOW - 5, RUN_ID))
+    pruned_root, pruned_folder = _evidence_root(tmp_path / "pruned", pruned_db)
+    _evidence(pruned_folder, 1, {"s-1/after-screenshot.png": b"png"})
+    pruned = _detail(pruned_db, evidence_root=pruned_root, now=NOW)
+    assert pruned is not None
+    assert pruned["evidence"]["standing"] == "expired"
+    assert pruned["evidence"]["current_proof"] is False
+    assert pruned["evidence"]["scenarios"][0]["after"]["status"] == "pruned"
+    assert pruned["evidence"]["scenarios"][0]["after"]["url"] is None
+    assert pruned["scenarios"][0]["files"][0]["exists"] is False
+
+    ret_db = tmp_path / "retention.db"
+    _seed(ret_db, detail={"live": LIVE[:1]})
+    with sqlite3.connect(ret_db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified", observed="ok")))
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state, closed_at) "
+            "VALUES ('maxharris1/factory', '4388', 'merged', ?)",
+            (NOW - 8 * 86400,),
+        )
+    ret_root, ret_folder = _evidence_root(tmp_path / "ret", ret_db)
+    _evidence(ret_folder, 1, {"s-1/after-screenshot.png": b"png"})
+    expired = _detail(ret_db, evidence_root=ret_root, now=NOW)
+    assert expired is not None
+    assert expired["evidence"]["standing"] == "expired"
+    assert expired["evidence"]["current_proof"] is False
+    assert expired["evidence"]["scenarios"][0]["after"]["status"] == "expired"
+    assert expired["evidence"]["scenarios"][0]["after"]["url"] is None
+    assert expired["scenarios"][0]["files"][0]["exists"] is False
+
+
+def test_signed_urls_are_never_exposed_or_persisted_and_confinement_holds_for_exploration(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(
+        db,
+        detail={
+            "live": [
+                {
+                    "id": "qa-1",
+                    "criterion": "ac-1",
+                    "steps": f"Open {SIGNED_S3}",
+                    "passes": f"Matches {SIGNED_GCS}",
+                    "target": {
+                        "board": "B",
+                        "state": "s",
+                        "assets": [{"role": "still", "version": "1234", "url": SIGNED_S3}],
+                    },
+                }
+            ],
+            "design_refs": ["https://example.com/design", SIGNED_S3, SIGNED_GCS],
+            "exploration": {"minutes": 5, "actions": 2, "action": "read", "consequences": [], "fixtures": []},
+        },
+    )
+    with sqlite3.connect(db) as connection:
+        _add_lane(
+            connection,
+            lane_id=_lane_id(1),
+            result=_reported(_item("s-1", "verified", observed=f"fetched {SIGNED_S3}")),
+        )
+        _add_lane(
+            connection,
+            lane_id=_lane_id(2),
+            slice_no=1,
+            lane_no=2,
+            kind="base-check",
+            result=_reported(_item("s-1", "verified")),
+        )
+    root, folder = _evidence_root(tmp_path, db)
+    _evidence(folder, 1, {"s-1/after-screenshot.png": b"png"}, listed=[])
+    manifest_path = folder / "lane-1" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"][0]["url"] = SIGNED_S3
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    outside = tmp_path / "outside-exp.json"
+    outside.write_text(
+        json.dumps({
+            "run_id": RUN_ID,
+            "lane": 1,
+            "commit": HEAD,
+            "started_at": "2026-12-14T10:00:00+00:00",
+            "ended_at": "2026-12-14T10:01:00+00:00",
+            "stopped": "charter-done",
+            "observations": [{"probe": "secret", "steps": ["s"], "observed": "leaked", "counterevidence": None}],
+        }),
+        encoding="utf-8",
+    )
+    (folder / "lane-1" / "exploration").mkdir()
+    (folder / "lane-1" / "exploration" / "exploration.json").symlink_to(outside)
+    _write_exploration(
+        folder,
+        2,
+        {
+            "run_id": RUN_ID,
+            "lane": 2,
+            "commit": BASE,
+            "started_at": "2026-12-14T10:00:00+00:00",
+            "ended_at": "2026-12-14T10:01:00+00:00",
+            "stopped": "charter-done",
+            "observations": [{"probe": "base-probe", "steps": ["s"], "observed": "ignored", "counterevidence": None}],
+        },
+    )
+
+    before_db_bytes = db.read_bytes()
+    detail = _detail(db, evidence_root=root, now=NOW)
+    assert db.read_bytes() == before_db_bytes
+    assert detail is not None
+    text = json.dumps(detail)
+    for forbidden in ("X-Amz-Signature", "X-Amz-Credential", "GoogleAccessId", "secret123", "leaked", "base-probe"):
+        assert forbidden not in text
+    assert detail["design_refs"] == ["https://example.com/design"]
+    assert detail["evidence"]["scenarios"][0]["after"]["url"] == f"/qa/runs/{RUN_ID}/lane-1/s-1/after-screenshot.png"
+    assert detail["evidence"]["scenarios"][0]["before"]["available"] is False
+    assert detail["evidence"]["exploratory"]["findings"] == []
+    assert detail["evidence"]["exploratory"]["lanes"][0]["status"] == "refused"
+    assert detail["evidence"]["exploratory"]["lanes"][0]["unavailable_reason"] == "malformed exploration record"
+    assert set(detail["scenarios"][0]["files"][0]) == FILE_KEYS
+
+
+def test_exploration_caps_scrubbing_identity_mismatch_and_lane_commit_mismatch(tmp_path: Path) -> None:
+    db = tmp_path / "orch.db"
+    _seed(
+        db,
+        detail={
+            "live": LIVE[:2],
+            "exploration": {"minutes": 5, "actions": 2, "action": "read", "consequences": [], "fixtures": []},
+        },
+    )
+    with sqlite3.connect(db) as connection:
+        _add_lane(
+            connection,
+            lane_id=_lane_id(1),
+            slice_no=0,
+            lane_no=1,
+            scenarios=["qa-1"],
+            commit_sha=HEAD,
+            result=_reported(_item("s-1", "verified", observed="ok")),
+        )
+        _add_lane(
+            connection,
+            lane_id=_lane_id(2),
+            slice_no=1,
+            lane_no=2,
+            scenarios=["qa-2"],
+            commit_sha=NEW_HEAD,
+            result=_reported(_item("s-2", "verified", observed="ok")),
+        )
+    root, folder = _evidence_root(tmp_path, db)
+    _evidence(folder, 1, {"s-1/after-screenshot.png": b"png", "exploration/kept.png": b"p"})
+    _evidence(folder, 2, {"s-2/after-screenshot.png": b"png"})
+    _write_exploration(
+        folder,
+        1,
+        {
+            "run_id": RUN_ID,
+            "lane": 1,
+            "commit": HEAD,
+            "started_at": "2026-12-14T10:00:00+00:00",
+            "ended_at": "2026-12-14T10:01:00+00:00",
+            "stopped": "action-budget",
+            "observations": [
+                {
+                    "probe": f"probe-{n}",
+                    "steps": [f"use {TOKEN} at /Users/x/file\x00 {SIGNED_S3}"],
+                    "observed": f"saw {AWS_KEY} in /home/runner/work/secret",
+                    "counterevidence": f"contradicts {TOKEN}",
+                    "artifacts": ["exploration/kept.png", "exploration/missing.png"],
+                }
+                for n in range(5)
+            ],
+            "reset": {"command": "reset.sh", "exit_code": 1},
+        },
+    )
+    _write_exploration(
+        folder,
+        2,
+        {
+            "run_id": RUN_ID,
+            "lane": 2,
+            "commit": HEAD,
+            "started_at": "2026-12-14T10:00:00+00:00",
+            "ended_at": "2026-12-14T10:01:00+00:00",
+            "stopped": "charter-done",
+            "observations": [{"probe": "wrong-commit", "steps": ["s"], "observed": "o", "counterevidence": None}],
+        },
+    )
+
+    detail = _detail(db, evidence_root=root, now=NOW)
+
+    assert detail is not None
+    dumped = json.dumps(detail)
+    for leaked in (TOKEN, AWS_KEY, "/Users/", "/home/runner", "X-Amz-Signature", "wrong-commit"):
+        assert leaked not in dumped
+    s1, s2 = detail["evidence"]["scenarios"]
+    assert s1["current_proof"] is True
+    assert s2["current_proof"] is False
+    assert s2["proof_reason"] == "lane commit does not match run head"
+    assert s2["after"]["status"] == "superseded"
+    assert s2["after"]["current_proof"] is False
+
+    exp = detail["evidence"]["exploratory"]
+    assert len(exp["findings"]) == 2
+    assert [a["status"] for a in exp["findings"][0]["artifacts"]] == ["available", "missing"]
+    assert exp["findings"][0]["artifacts"][1]["url"] is None
+    assert exp["findings"][0]["artifacts"][1]["unavailable_reason"]
+    assert exp["lanes"][0]["reset_confirmed"] is False
+    assert exp["lanes"][1]["status"] == "refused"
+    assert "another run, lane or commit" in exp["lanes"][1]["unavailable_reason"]
