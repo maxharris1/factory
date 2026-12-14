@@ -63,12 +63,12 @@ _BY_VERSION = {migration.version: migration for migration in MIGRATIONS}
 
 
 def schema_version(conn: sqlite3.Connection) -> int:
-    exists = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'knowledge_schema'"
-    ).fetchone()
-    if exists is None:
+    try:
+        row = conn.execute("SELECT version FROM knowledge_schema WHERE id = 1").fetchone()
+    except sqlite3.OperationalError as error:
+        if "no such table: knowledge_schema" not in str(error):
+            raise
         return 0
-    row = conn.execute("SELECT version FROM knowledge_schema WHERE id = 1").fetchone()
     return 0 if row is None else int(row[0])
 
 
@@ -85,21 +85,28 @@ def _migrate(conn: sqlite3.Connection, target: int, *, upward: bool) -> int:
         raise KnowledgeMigrationError("commit the open transaction before migrating")
     if not 0 <= target <= LATEST_VERSION:
         raise KnowledgeMigrationError(f"version {target} is outside 0..{LATEST_VERSION}")
-    current = schema_version(conn)
-    if upward and current > target or not upward and current < target:
-        direction = "upgrade" if upward else "downgrade"
-        raise KnowledgeMigrationError(f"cannot {direction} from version {current} to {target}")
+    current = _checked_version(conn, target, upward=upward)
     while current != target:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            current = schema_version(conn)
+            current = _checked_version(conn, target, upward=upward)
             if current != target:
                 _step(conn, current, upward=upward)
+                current += 1 if upward else -1
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
-        current = schema_version(conn)
+    return current
+
+
+def _checked_version(conn: sqlite3.Connection, target: int, *, upward: bool) -> int:
+    current = schema_version(conn)
+    if not 0 <= current <= LATEST_VERSION:
+        raise KnowledgeMigrationError(f"knowledge schema version {current} is outside 0..{LATEST_VERSION}")
+    if upward and current > target or not upward and current < target:
+        direction = "upgrade" if upward else "downgrade"
+        raise KnowledgeMigrationError(f"cannot {direction} from version {current} to {target}")
     return current
 
 

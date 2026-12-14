@@ -235,3 +235,104 @@ def test_upgrade_at_latest_takes_no_write_lock(tmp_path: Path) -> None:
                 knowledge_store.downgrade(conn)
             assert knowledge_store.schema_version(conn) == knowledge_store.LATEST_VERSION
         writer.execute("ROLLBACK")
+
+
+def set_version(path: Path, version: int) -> None:
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("UPDATE knowledge_schema SET version = ?", (version,))
+
+
+def commit_after_first_read(monkeypatch: pytest.MonkeyPatch, concurrent) -> None:
+    read = knowledge_store.schema_version
+    calls = []
+
+    def stale_then_concurrent(conn: sqlite3.Connection) -> int:
+        version = read(conn)
+        if not calls:
+            calls.append(version)
+            concurrent()
+        return version
+
+    monkeypatch.setattr(knowledge_store, "schema_version", stale_then_concurrent)
+
+
+def test_a_version_outside_the_known_range_is_refused(tmp_path: Path) -> None:
+    path, schema = populated_fixture(tmp_path)
+    schema.initialize()
+    set_version(path, knowledge_store.LATEST_VERSION + 1)
+    with closing(sqlite3.connect(path)) as conn:
+        for run in (knowledge_store.downgrade, knowledge_store.upgrade):
+            with pytest.raises(knowledge_store.KnowledgeMigrationError, match="outside 0..1"):
+                run(conn, to_version=0 if run is knowledge_store.downgrade else 1)
+            assert not conn.in_transaction
+        assert knowledge_objects(conn) == KNOWLEDGE_OBJECTS
+
+
+def test_a_concurrent_advance_past_the_target_is_refused_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, _schema = populated_fixture(tmp_path)
+
+    def newer_process() -> None:
+        with closing(sqlite3.connect(path)) as other:
+            knowledge_store.upgrade(other)
+        set_version(path, knowledge_store.LATEST_VERSION + 1)
+
+    commit_after_first_read(monkeypatch, newer_process)
+    with closing(sqlite3.connect(path)) as conn:
+        with pytest.raises(knowledge_store.KnowledgeMigrationError, match="outside 0..1"):
+            knowledge_store.upgrade(conn, to_version=1)
+        assert not conn.in_transaction
+        assert knowledge_objects(conn) == KNOWLEDGE_OBJECTS
+
+
+def test_a_concurrent_downgrade_below_the_target_is_not_overshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = knowledge_store.MIGRATIONS[0]
+    migrations = (
+        base,
+        knowledge_store.Migration(2, ("CREATE TABLE knowledge_two (x)",), ("DROP TABLE knowledge_two",)),
+        knowledge_store.Migration(3, ("CREATE TABLE knowledge_three (x)",), ("DROP TABLE knowledge_three",)),
+    )
+    monkeypatch.setattr(knowledge_store, "MIGRATIONS", migrations)
+    monkeypatch.setattr(knowledge_store, "LATEST_VERSION", 3)
+    monkeypatch.setattr(knowledge_store, "_BY_VERSION", {m.version: m for m in migrations})
+    path, _schema = populated_fixture(tmp_path)
+    with closing(sqlite3.connect(path)) as conn:
+        assert knowledge_store.upgrade(conn, to_version=3) == 3
+
+    def other_downgrade() -> None:
+        with closing(sqlite3.connect(path)) as other:
+            knowledge_store.downgrade(other, to_version=1)
+
+    commit_after_first_read(monkeypatch, other_downgrade)
+    with closing(sqlite3.connect(path)) as conn:
+        with pytest.raises(knowledge_store.KnowledgeMigrationError, match="cannot downgrade from version 1 to 2"):
+            knowledge_store.downgrade(conn, to_version=2)
+        assert not conn.in_transaction
+        assert knowledge_store.schema_version(conn) == 1
+        assert knowledge_objects(conn) == KNOWLEDGE_OBJECTS
+
+
+def test_reading_the_version_while_a_downgrade_drops_the_schema(tmp_path: Path) -> None:
+    path, schema = populated_fixture(tmp_path)
+    schema.initialize()
+    dropped = []
+
+    def drop_before_the_version_read(statement: str) -> None:
+        if not dropped and "FROM knowledge_schema" in statement:
+            dropped.append(statement)
+            with closing(sqlite3.connect(path)) as other:
+                knowledge_store.downgrade(other)
+
+    with closing(sqlite3.connect(path)) as conn:
+        conn.set_trace_callback(drop_before_the_version_read)
+        assert knowledge_store.schema_version(conn) == 0
+    assert dropped
+
+
+def test_rollback_restore_moves_the_wal_and_shm_aside() -> None:
+    doc = (Path(__file__).resolve().parents[1] / "docs/architecture/knowledge-store.md").read_text()
+    restore = next(line for line in doc.splitlines() if "orch restore-db" in line)
+    assert "<path>-wal" in restore and "<path>-shm" in restore

@@ -17,6 +17,6 @@ The runner refuses to start inside an open transaction. Commit or roll back firs
 3. Remove the knowledge schema: `python -m lib.knowledge_store downgrade --db <path> --to 0`. It prints `knowledge schema version 0`. `python -m lib.knowledge_store status --db <path>` prints the current version at any time.
 4. Check the rest of the DB: `orch db check-invariants --db <path>`.
 5. Deploy the previous revision and start the poller. A revision that still calls `upgrade()` from `StateSchema.initialize()` will create the schema again on startup, so deploy one that predates the knowledge store.
-6. If any step fails, restore the backup. `orch restore-db` refuses to overwrite a DB, so move the live DB aside first, then run `orch restore-db --db <path> --backup <backup>`.
+6. If any step fails, restore the backup. `orch restore-db` refuses to overwrite a DB, so first move `<path>`, `<path>-wal` and `<path>-shm` aside (SQLite replays a leftover `-wal` onto the restored file), then run `orch restore-db --db <path> --backup <backup>`.
 
 Downgrading to version 0 drops every claim. Restore the step-2 backup to get claims back.
