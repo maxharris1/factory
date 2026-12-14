@@ -14,7 +14,7 @@ from markdown_it.token import Token
 from lib.brief_comment import FACTORY_MD_HEADING
 from lib.dispatch.types import StackParent
 from lib.dispatcher import Comment
-from lib.factory_md import FactoryContext
+from lib.factory_md import FactoryConfig, FactoryContext
 from lib.feeder.gates import PlanMode, plan_scope
 from lib.feeder_gates import _strip_raw_html_comments, is_main_fix, path_matches
 from lib.github_actions import CI_SKIP_DIRECTIVE
@@ -619,6 +619,18 @@ def _fence(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
+def _workers_line(config: FactoryConfig) -> str:
+    if config.routing is None:
+        return f"- Builder: {config.builder_harness}; reviewer: {config.reviewer_harness}"
+    budget = f"`{config.routing.budget}` routing budget" if config.routing.budget else "routing slots"
+    return (
+        f"- Workers: the {budget} picks the builder and reviewer at dispatch, "
+        "so each job's own brief names its worker. "
+        f"Fallback defaults, not an assignment: builder {config.builder_harness}, "
+        f"reviewer {config.reviewer_harness}."
+    )
+
+
 def _brief(
     issue: IntakeIssue,
     context: FactoryContext,
@@ -689,7 +701,7 @@ def _brief(
             *([f"- Type: {template.ticket_type}"] if template.ticket_type else []),
             f"- Start: {state} ({why})",
             *([f"- Plan mode: {plan_mode}"] if plan_mode in ("light", "full") else []),
-            f"- Builder: {config.builder_harness}; reviewer: {config.reviewer_harness}",
+            _workers_line(config),
             "- Questions: the chat that filed this ticket was its questions step. "
             "Post a questions handoff if a product call is still open.",
             *sections,
