@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import copy
+import json
 import re
 from dataclasses import replace
+from types import MappingProxyType
 
 import pytest
 
@@ -14,9 +17,11 @@ from lib.initiative_publish import (
     DraftTicket,
     PublishAuthorization,
     PublishError,
+    PublishHalted,
     PublishManifest,
     ReadbackMismatchError,
     StoredTicket,
+    TrackerPermissionError,
     extract_program_key,
     plan_batch,
     program_key_marker,
@@ -202,12 +207,18 @@ LIB = "org/lib"
 
 
 class FakeGitHubTracker:
-    def __init__(self, tamper=None) -> None:
+    def __init__(self, tamper=None, denied=()) -> None:
         self.tickets: dict[tuple[str, str], StoredTicket] = {}
         self.calls: list[tuple[str, str, str]] = []
         self.next_id = {APP: 101, LIB: 201}
         self.tamper = tamper or (lambda stored: stored)
         self.ready_label: str | None = None
+        self.denied = frozenset(denied)
+
+    def check_permissions(self, repo):
+        self.calls.append(("permissions", repo, ""))
+        if repo in self.denied:
+            raise TrackerPermissionError(f"cannot write issues in {repo}")
 
     def create_ticket(self, repo, *, title, body, labels=(), program_key):
         external_id = str(self.next_id[repo])
@@ -280,6 +291,20 @@ def _stage(drafts=STAGED, client=None, configs=None, **kwargs):
     return stage_publish("init", drafts, configs or STAGED_CONFIGS, client or FakeGitHubTracker(), **kwargs)
 
 
+def _round_trip(manifest: PublishManifest) -> PublishManifest:
+    return PublishManifest.from_dict(json.loads(json.dumps(manifest.to_dict())))
+
+
+def _assert_retained_halt(halted: PublishHalted, ids: dict[str, str], activated: tuple[str, ...] = ()) -> None:
+    manifest = halted.manifest
+    assert isinstance(halted, PublishHalted)
+    assert manifest.halted
+    assert manifest.halt_reason == str(halted)
+    assert {tid: entry.external_id for tid, entry in manifest.entries.items()} == ids
+    assert manifest.activated == activated
+    assert _round_trip(manifest) == manifest
+
+
 def test_stage_substitutes_real_ids_verifies_and_activates_only_the_batch() -> None:
     fake = FakeGitHubTracker()
     manifest = _stage(client=fake)
@@ -296,9 +321,10 @@ def test_stage_substitutes_real_ids_verifies_and_activates_only_the_batch() -> N
         assert kept in a_body
     assert stored["a"].labels == ("factory:hold", "factory:ready")
 
-    phase = {"find": 0, "create": 0, "update": 1, "read": 2, "activate": 3}
+    phase = {"permissions": -1, "find": 0, "create": 0, "update": 1, "read": 2, "activate": 3}
     phases = [phase[kind] for kind, _, _ in fake.calls]
     assert phases == sorted(phases)
+    assert fake.calls[:2] == [("permissions", APP, ""), ("permissions", LIB, "")]
     assert len(fake.kinds("read")) == 4
     assert manifest.activated == manifest.plan.batch
     assert set(manifest.activated) in ({"a", "b"}, {"b", "d"})
@@ -344,8 +370,7 @@ def test_readback_mismatch_halts_before_any_activation(tamper, message) -> None:
     with pytest.raises(ReadbackMismatchError, match=re.escape(message)) as caught:
         _stage(client=fake)
     assert fake.kinds("activate") == []
-    assert caught.value.manifest.halted
-    assert caught.value.manifest.activated == ()
+    _assert_retained_halt(caught.value, {"a": "101", "b": "201", "c": "102", "d": "103"})
 
 
 @pytest.mark.parametrize(
@@ -449,13 +474,19 @@ def test_activation_uses_and_verifies_the_configured_intake_label() -> None:
 class FakeLinearTracker:
     STATE_TYPES = {"Backlog": "backlog", "Todo": "unstarted", "Done": "completed"}
 
-    def __init__(self, tamper=None, external=None) -> None:
+    def __init__(self, tamper=None, external=None, denied=()) -> None:
         self.tickets: dict[str, StoredTicket] = {}
         self.calls: list[tuple[str, str, str]] = []
         self.next_id = {APP: 1, LIB: 1}
         self.external = {"ENG-77": "started", **(external or {})}
         self.tamper = tamper or (lambda stored: stored)
         self.landed_state: str | None = None
+        self.denied = frozenset(denied)
+
+    def check_permissions(self, repo):
+        self.calls.append(("permissions", repo, ""))
+        if repo in self.denied:
+            raise TrackerPermissionError(f"cannot write issues in {repo}")
 
     def create_ticket(self, repo, *, title, body, labels=(), program_key):
         external_id = f"{repo.split('/')[1].upper()}-{self.next_id[repo]}"
@@ -540,9 +571,10 @@ def test_linear_stage_wires_native_blockers_verifies_and_activates_only_batch() 
     assert stored["d"].linear_blocked_by == ()
     assert manifest.entries["c"].dependencies == (Ref("linear", APP, "APP-1"), Ref("linear", LIB, "LIB-1"))
 
-    phase = {"find": 0, "create": 0, "update": 1, "block": 2, "read": 3, "activate": 4}
+    phase = {"permissions": -1, "find": 0, "create": 0, "update": 1, "block": 2, "read": 3, "activate": 4}
     phases = [phase[kind] for kind, _, _ in fake.calls]
     assert phases == sorted(phases)
+    assert [call[:2] for call in fake.calls[:2]] == [("permissions", APP), ("permissions", LIB)]
     assert sorted(fake.kinds("block")) == ["APP-1", "APP-2", "APP-2"]
     assert manifest.activated == manifest.plan.batch
     assert set(manifest.activated) in ({"P09-1", "b"}, {"b", "d"})
@@ -598,8 +630,7 @@ def test_linear_readback_mismatch_halts_before_any_activation(tamper, message) -
     with pytest.raises(ReadbackMismatchError, match=re.escape(message)) as caught:
         _stage_linear(client=fake)
     assert fake.kinds("activate") == []
-    assert caught.value.manifest.halted
-    assert caught.value.manifest.activated == ()
+    _assert_retained_halt(caught.value, {"P09-1": "APP-1", "b": "LIB-1", "c": "APP-2", "d": "APP-3"})
 
 
 class _NoBlocks:
@@ -875,3 +906,185 @@ def test_non_ambiguous_create_error_propagates_without_retry() -> None:
         _stage((_staged("a", "lib/a.py"),), fake)
     assert len(fake.kinds("create")) == 1
     assert fake.kinds("activate") == []
+
+
+def _run(tracker: str, fake=None, drafts=None):
+    if tracker == "github":
+        return _stage(drafts or STAGED, fake)
+    return _stage_linear(drafts or LINEAR, fake)
+
+
+def _fake(tracker: str, **kwargs):
+    return FakeGitHubTracker(**kwargs) if tracker == "github" else FakeLinearTracker(**kwargs)
+
+
+def _deny(fake, method: str, nth: int):
+    real = getattr(fake, method)
+    seen = 0
+
+    def denied(repo, *args, **kwargs):
+        nonlocal seen
+        seen += 1
+        if seen == nth:
+            raise TrackerPermissionError(f"{method} forbidden in {repo}")
+        return real(repo, *args, **kwargs)
+
+    setattr(fake, method, denied)
+    return fake
+
+
+@pytest.mark.parametrize("tracker", ["github", "linear"])
+def test_missing_permissions_halts_before_any_tracker_write(tracker: str) -> None:
+    fake = _fake(tracker, denied=(LIB,))
+    with pytest.raises(PublishHalted, match="missing tracker permission: cannot write issues in org/lib") as caught:
+        _run(tracker, fake)
+    assert not isinstance(caught.value, ReadbackMismatchError)
+    assert [kind for kind, _, _ in fake.calls] == ["permissions", "permissions"]
+    assert fake.tickets == {}
+    _assert_retained_halt(caught.value, {})
+
+
+@pytest.mark.parametrize(
+    ("tracker", "method", "nth", "ids"),
+    [
+        ("github", "create_ticket", 3, {"a": "101", "b": "201"}),
+        ("github", "update_ticket", 1, {"a": "101", "b": "201", "c": "102", "d": "103"}),
+        ("github", "read_ticket", 2, {"a": "101", "b": "201", "c": "102", "d": "103"}),
+        ("linear", "create_ticket", 2, {"P09-1": "APP-1"}),
+        ("linear", "add_linear_blocker", 2, {"P09-1": "APP-1", "b": "LIB-1", "c": "APP-2", "d": "APP-3"}),
+    ],
+)
+def test_permission_error_mid_publish_retains_created_entries(tracker, method, nth, ids) -> None:
+    fake = _deny(_fake(tracker), method, nth)
+    with pytest.raises(PublishHalted, match=f"{method} forbidden") as caught:
+        _run(tracker, fake)
+    assert fake.kinds("activate") == []
+    _assert_retained_halt(caught.value, ids)
+    assert len(fake.tickets) == len(ids)
+
+
+@pytest.mark.parametrize("tracker", ["github", "linear"])
+def test_permission_error_on_second_activation_keeps_the_first(tracker: str) -> None:
+    fake = _deny(_fake(tracker), "activate_ticket", 2)
+    with pytest.raises(PublishHalted, match="activate_ticket forbidden") as caught:
+        _run(tracker, fake)
+    manifest = caught.value.manifest
+    first = manifest.plan.batch[0]
+    assert len(fake.kinds("activate")) == 1
+    assert all(entry.readback_verified for entry in manifest.entries.values())
+    assert [tid for tid, entry in manifest.entries.items() if entry.activated] == [first]
+    _assert_retained_halt(caught.value, {tid: e.external_id for tid, e in manifest.entries.items()}, (first,))
+
+
+def test_activation_mismatch_on_second_ticket_keeps_the_first_activation() -> None:
+    class ChangesSecondBody(FakeGitHubTracker):
+        def activate_ticket(self, repo, external_id, *, label):
+            stored = super().activate_ticket(repo, external_id, label=label)
+            return replace(stored, body="edited") if len(self.kinds("activate")) == 2 else stored
+
+    fake = ChangesSecondBody()
+    with pytest.raises(ReadbackMismatchError, match="activation changed the stored ticket") as caught:
+        _stage(client=fake)
+    first = caught.value.manifest.plan.batch[0]
+    _assert_retained_halt(caught.value, {"a": "101", "b": "201", "c": "102", "d": "103"}, (first,))
+
+
+def test_unexpected_error_during_permission_check_propagates() -> None:
+    class Broken(FakeGitHubTracker):
+        def check_permissions(self, repo):
+            raise RuntimeError("tracker down")
+
+    with pytest.raises(RuntimeError, match="tracker down"):
+        _stage(client=Broken())
+
+
+def _halted_github():
+    with pytest.raises(ReadbackMismatchError) as caught:
+        _stage(client=FakeGitHubTracker(_body_edit("c", "#101", "#999")))
+    return caught.value.manifest
+
+
+def _halted_linear():
+    with pytest.raises(ReadbackMismatchError) as caught:
+        _stage_linear(client=FakeLinearTracker(_linear_body("APP-1", "Risk: high", "Risk: low")))
+    return caught.value.manifest
+
+
+@pytest.mark.parametrize(
+    "build",
+    [lambda: _stage(), lambda: _stage_linear(), _halted_github, _halted_linear],
+    ids=["github-complete", "linear-complete", "github-halted", "linear-halted"],
+)
+def test_manifest_json_round_trip(build) -> None:
+    manifest = build()
+    restored = _round_trip(manifest)
+    assert restored == manifest
+    assert restored.to_dict() == manifest.to_dict()
+    assert restored.plan.blocked["c"].open_blockers
+    assert restored.plan.protected_review
+    for mapping in (restored.entries, restored.plan.blocked, restored.plan.held, restored.plan.protected_review):
+        assert isinstance(mapping, MappingProxyType)
+    with pytest.raises(TypeError):
+        restored.entries["x"] = restored.entries["c"]
+
+
+def _mutate(path: tuple, value=None, delete: bool = False):
+    def change(data):
+        *parents, last = path
+        target = data
+        for key in parents:
+            target = target[key]
+        if delete:
+            del target[last]
+        else:
+            target[last] = value
+        return data
+
+    return change
+
+
+def _set_activated(data):
+    data["entries"]["c"]["activated"] = True
+    return data
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (lambda data: [data], "manifest must be an object"),
+        (_mutate(("version",), 2), "version must be 1"),
+        (_mutate(("version",), True), "version must be 1"),
+        (_mutate(("version",), delete=True), "manifest is missing version"),
+        (_mutate(("surprise",), 1), "unknown keys surprise"),
+        (_mutate(("plan", "explored"), True), "explored must be a non-negative integer"),
+        (_mutate(("plan", "explored"), -1), "explored must be a non-negative integer"),
+        (_mutate(("plan", "batch"), "a"), "plan.batch must be a list"),
+        (_mutate(("plan", "batch", 0), " a"), "plan.batch[0] must be a nonempty stripped string"),
+        (_mutate(("plan", "optimality"), "best"), "optimality must be"),
+        (_mutate(("plan", "initiative_id"), "other"), "plan.initiative_id 'other'"),
+        (_mutate(("plan", "tracker"), "linear"), "plan.tracker 'linear'"),
+        (_mutate(("tracker",), "jira"), "tracker must be one of"),
+        (_mutate(("plan", "blocked", "c", "attention"), ""), "attention must be a nonempty stripped string"),
+        (_mutate(("plan", "blocked", "c", "open_blockers", 0), ["linear", "org/app"]), "must be [tracker, repo, key]"),
+        (_mutate(("plan", "held", "x"), {"reason": "r"}), "plan.held[x] is missing attention, open_blockers"),
+        (_mutate(("halted",), 1), "halted must be true or false"),
+        (_mutate(("halted",), True), "halted=True needs a halt_reason"),
+        (_mutate(("halt_reason",), "stopped"), "halted=False needs no halt_reason"),
+        (_mutate(("entries", "c", "ticket_id"), "d"), "entries[c].ticket_id is 'd'"),
+        (_mutate(("entries", "c", "program_key"), "init:d"), "program_key init:d is not init:c"),
+        (_mutate(("entries", "c", "external_id"), 102), "external_id must be a nonempty stripped string"),
+        (_mutate(("entries", "c", "readback_verified"), "yes"), "readback_verified must be true or false"),
+        (_mutate(("entries", "c", "dependencies", 0, 0), "linear"), "is a linear ref in a github manifest"),
+        (_mutate(("entries", "c", "conflicts"), [["github", "org/app"]]), "must be [tracker, repo, key]"),
+        (_mutate(("entries", "c", "repo"), None), "entries[c].repo must be a nonempty stripped string"),
+        (_mutate(("entries", "c", "protected_reasons"), "Risk: high"), "protected_reasons must be a list"),
+        (_mutate(("entries",), []), "entries must be an object"),
+        (_mutate(("activated",), ["a", "a"]), "activated repeats a ticket"),
+        (_mutate(("activated",), ["a"]), "disagrees with the entries marked activated"),
+        (_set_activated, "disagrees with the entries marked activated"),
+    ],
+)
+def test_manifest_from_dict_rejects_malformed(change, message) -> None:
+    data = change(copy.deepcopy(_stage().to_dict()))
+    with pytest.raises(PublishError, match=re.escape(message)):
+        PublishManifest.from_dict(data)

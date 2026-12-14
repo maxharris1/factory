@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 from markdown_it import MarkdownIt
 
@@ -35,6 +35,7 @@ from lib.ticket_check import _match_header, _split_gate_entries, preview_ticket
 
 Optimality = Literal["proven-widest", "feasible"]
 Risk = Literal["low", "high"]
+MANIFEST_VERSION = 1
 
 
 class PublishError(ValueError):
@@ -49,10 +50,18 @@ class AmbiguousCreateError(PublishError):
     pass
 
 
-class ReadbackMismatchError(PublishError):
+class TrackerPermissionError(PublishError):
+    pass
+
+
+class PublishHalted(PublishError):
     def __init__(self, message: str, manifest: PublishManifest) -> None:
         super().__init__(message)
         self.manifest = manifest
+
+
+class ReadbackMismatchError(PublishHalted):
+    pass
 
 
 def _require_text(name: str, value: str) -> str:
@@ -149,8 +158,75 @@ class PublishManifest:
     halted: bool = False
     halt_reason: str | None = None
 
+    def to_dict(self) -> dict[str, object]:
+        plan = self.plan
+        return {
+            "version": MANIFEST_VERSION,
+            "initiative_id": self.initiative_id,
+            "tracker": self.tracker,
+            "plan": {
+                "initiative_id": plan.initiative_id,
+                "tracker": plan.tracker,
+                "batch": list(plan.batch),
+                "alternatives": [list(batch) for batch in plan.alternatives],
+                "optimality": plan.optimality,
+                "eligible": list(plan.eligible),
+                "blocked": {tid: _wait_dict(wait) for tid, wait in plan.blocked.items()},
+                "held": {tid: _wait_dict(wait) for tid, wait in plan.held.items()},
+                "protected_review": {tid: list(reasons) for tid, reasons in plan.protected_review.items()},
+                "explored": plan.explored,
+            },
+            "entries": {
+                tid: {
+                    "ticket_id": entry.ticket_id,
+                    "repo": entry.repo,
+                    "program_key": entry.program_key,
+                    "external_id": entry.external_id,
+                    "dependencies": [_ref_list_dict(ref) for ref in entry.dependencies],
+                    "conflicts": [_ref_list_dict(ref) for ref in entry.conflicts],
+                    "readback_verified": entry.readback_verified,
+                    "activated": entry.activated,
+                    "protected_reasons": list(entry.protected_reasons),
+                }
+                for tid, entry in self.entries.items()
+            },
+            "activated": list(self.activated),
+            "halted": self.halted,
+            "halt_reason": self.halt_reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> PublishManifest:
+        """Rebuild a manifest `to_dict` wrote, refusing any shape it would not have written."""
+        top = _fields(data, _MANIFEST_KEYS, "manifest")
+        version = top["version"]
+        if type(version) is not int or version != MANIFEST_VERSION:
+            raise PublishError(f"manifest version must be {MANIFEST_VERSION}: {version!r}")
+        initiative_id = _text(top["initiative_id"], "initiative_id")
+        tracker = _tracker(top["tracker"], "tracker")
+        plan = _plan_from(top["plan"], initiative_id, tracker)
+        raw_entries = top["entries"]
+        if not isinstance(raw_entries, Mapping):
+            raise PublishError("entries must be an object")
+        entries = {tid: _entry_from(raw, tid, initiative_id, tracker) for tid, raw in raw_entries.items()}
+        activated = _texts(top["activated"], "activated")
+        if len(set(activated)) != len(activated):
+            raise PublishError(f"activated repeats a ticket: {list(activated)}")
+        if set(activated) != {tid for tid, entry in entries.items() if entry.activated}:
+            raise PublishError(f"activated {list(activated)} disagrees with the entries marked activated")
+        halted = _flag(top["halted"], "halted")
+        halt_reason = _optional_text(top["halt_reason"], "halt_reason")
+        if halted != (halt_reason is not None):
+            raise PublishError(f"halted={halted} needs {'a' if halted else 'no'} halt_reason")
+        return cls(initiative_id, tracker, plan, MappingProxyType(entries), activated, halted, halt_reason)
+
 
 class _TicketWriter(Protocol):
+    def check_permissions(self, repo: str) -> None:
+        """Raise `TrackerPermissionError` unless this client can create, edit and activate tickets in `repo`
+        (and, on Linear, add blocks relations to them)."""
+        ...
+
     def find_by_program_key(self, repo: str, program_key: str) -> Sequence[StoredTicket]:
         """Return existing tickets in `repo` carrying `program_key`.
 
@@ -192,6 +268,166 @@ class BatchPlan:
     held: Mapping[str, Wait]
     protected_review: Mapping[str, tuple[str, ...]]
     explored: int
+
+
+_MANIFEST_KEYS = ("version", "initiative_id", "tracker", "plan", "entries", "activated", "halted", "halt_reason")
+_PLAN_KEYS = (
+    "initiative_id",
+    "tracker",
+    "batch",
+    "alternatives",
+    "optimality",
+    "eligible",
+    "blocked",
+    "held",
+    "protected_review",
+    "explored",
+)
+_ENTRY_KEYS = (
+    "ticket_id",
+    "repo",
+    "program_key",
+    "external_id",
+    "dependencies",
+    "conflicts",
+    "readback_verified",
+    "activated",
+    "protected_reasons",
+)
+_WAIT_KEYS = ("reason", "attention", "open_blockers")
+
+
+def _ref_list_dict(ref: Ref) -> list[str]:
+    return [ref.tracker, ref.repo, ref.key]
+
+
+def _wait_dict(wait: Wait) -> dict[str, object]:
+    return {
+        "reason": wait.reason,
+        "attention": wait.attention,
+        "open_blockers": [_ref_list_dict(ref) for ref in wait.open_blockers],
+    }
+
+
+def _fields(data: object, keys: tuple[str, ...], where: str) -> Mapping[str, object]:
+    if not isinstance(data, Mapping):
+        raise PublishError(f"{where} must be an object: {data!r}")
+    if missing := [key for key in keys if key not in data]:
+        raise PublishError(f"{where} is missing {', '.join(missing)}")
+    if unknown := sorted(map(str, set(data) - set(keys))):
+        raise PublishError(f"{where} has unknown keys {', '.join(unknown)}")
+    return data
+
+
+def _optional_text(value: object, where: str) -> str | None:
+    return None if value is None else _text(value, where)
+
+
+def _text(value: object, where: str) -> str:
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise PublishError(f"{where} must be a nonempty stripped string: {value!r}")
+    return value
+
+
+def _flag(value: object, where: str) -> bool:
+    if not isinstance(value, bool):
+        raise PublishError(f"{where} must be true or false: {value!r}")
+    return value
+
+
+def _items(value: object, where: str) -> list[object]:
+    if not isinstance(value, list):
+        raise PublishError(f"{where} must be a list: {value!r}")
+    return value
+
+
+def _texts(value: object, where: str) -> tuple[str, ...]:
+    return tuple(_text(item, f"{where}[{n}]") for n, item in enumerate(_items(value, where)))
+
+
+def _tracker(value: object, where: str) -> Tracker:
+    if value not in TICKETS:
+        raise PublishError(f"{where} must be one of {TICKETS}: {value!r}")
+    return cast(Tracker, value)
+
+
+def _refs_from(value: object, where: str, trackers: tuple[str, ...]) -> tuple[Ref, ...]:
+    refs = []
+    for n, item in enumerate(_items(value, where)):
+        if not isinstance(item, list) or len(item) != 3:
+            raise PublishError(f"{where}[{n}] must be [tracker, repo, key]: {item!r}")
+        tracker = _tracker(item[0], f"{where}[{n}] tracker")
+        if tracker not in trackers:
+            raise PublishError(f"{where}[{n}] is a {tracker} ref in a {trackers[0]} manifest")
+        refs.append(Ref(tracker, _text(item[1], f"{where}[{n}] repo"), _text(item[2], f"{where}[{n}] key")))
+    return tuple(refs)
+
+
+def _keyed_by_ticket(value: object, where: str, parse: Callable[[object, str], object]) -> MappingProxyType:
+    if not isinstance(value, Mapping):
+        raise PublishError(f"{where} must be an object: {value!r}")
+    return MappingProxyType({_text(tid, f"{where} key"): parse(raw, f"{where}[{tid}]") for tid, raw in value.items()})
+
+
+def _wait_from(value: object, where: str) -> Wait:
+    raw = _fields(value, _WAIT_KEYS, where)
+    return Wait(
+        _text(raw["reason"], f"{where}.reason"),
+        _optional_text(raw["attention"], f"{where}.attention"),
+        _refs_from(raw["open_blockers"], f"{where}.open_blockers", TICKETS),
+    )
+
+
+def _plan_from(value: object, initiative_id: str, tracker: Tracker) -> BatchPlan:
+    raw = _fields(value, _PLAN_KEYS, "plan")
+    if raw["initiative_id"] != initiative_id:
+        raise PublishError(f"plan.initiative_id {raw['initiative_id']!r} is not {initiative_id!r}")
+    if raw["tracker"] != tracker:
+        raise PublishError(f"plan.tracker {raw['tracker']!r} is not {tracker!r}")
+    if raw["optimality"] not in ("proven-widest", "feasible"):
+        raise PublishError(f"plan.optimality must be proven-widest or feasible: {raw['optimality']!r}")
+    explored = raw["explored"]
+    if type(explored) is not int or explored < 0:
+        raise PublishError(f"plan.explored must be a non-negative integer: {explored!r}")
+    alternatives = _items(raw["alternatives"], "plan.alternatives")
+    return BatchPlan(
+        initiative_id=initiative_id,
+        tracker=tracker,
+        batch=_texts(raw["batch"], "plan.batch"),
+        alternatives=tuple(_texts(batch, f"plan.alternatives[{n}]") for n, batch in enumerate(alternatives)),
+        optimality=cast(Optimality, raw["optimality"]),
+        eligible=_texts(raw["eligible"], "plan.eligible"),
+        blocked=_keyed_by_ticket(raw["blocked"], "plan.blocked", _wait_from),
+        held=_keyed_by_ticket(raw["held"], "plan.held", _wait_from),
+        protected_review=_keyed_by_ticket(raw["protected_review"], "plan.protected_review", _texts),
+        explored=explored,
+    )
+
+
+def _entry_from(value: object, tid: object, initiative_id: str, tracker: Tracker) -> ManifestEntry:
+    where = f"entries[{tid}]"
+    raw = _fields(value, _ENTRY_KEYS, where)
+    if raw["ticket_id"] != tid:
+        raise PublishError(f"{where}.ticket_id is {raw['ticket_id']!r}")
+    ticket_id = _text(tid, f"{where}.ticket_id")
+    key = _text(raw["program_key"], f"{where}.program_key")
+    try:
+        expected = program_key(initiative_id, ticket_id)
+    except ValueError as exc:
+        raise PublishError(f"{where}: {exc}") from exc
+    if key != expected:
+        raise PublishError(f"{where}.program_key {key} is not {expected}")
+    return ManifestEntry(
+        ticket_id,
+        _text(raw["repo"], f"{where}.repo"),
+        key,
+        external_id=_optional_text(raw["external_id"], f"{where}.external_id"),
+        dependencies=_refs_from(raw["dependencies"], f"{where}.dependencies", (tracker,)),
+        conflicts=_refs_from(raw["conflicts"], f"{where}.conflicts", (tracker,)),
+        readback_verified=_flag(raw["readback_verified"], f"{where}.readback_verified"),
+        activated=_flag(raw["activated"], f"{where}.activated"),
+        protected_reasons=_texts(raw["protected_reasons"], f"{where}.protected_reasons"),
+    )
 
 
 def _authorized_tracker(
@@ -723,7 +959,8 @@ def stage_publish(
 ) -> PublishManifest:
     """Create every draft inactive, write real ids into its gate lines (and, on Linear, wire native blocks
     relations), read all of them back, then activate only the planned batch. Any readback mismatch halts
-    before the first activation."""
+    before the first activation. A repo the client lacks permissions on halts before the first tracker call;
+    a permission error later halts with every ticket created and activated so far in `PublishHalted.manifest`."""
     done, in_flight = tuple(done), tuple(in_flight)
     if prior := sorted({*done, *in_flight}):
         raise PublishError(f"{', '.join(prior)}: prior work has no tracker id to keep; publish it before staging")
@@ -752,16 +989,43 @@ def stage_publish(
         _preflight(draft, keys[tid], None if linear else intake[tid], provisional, linear_drafts)
 
     entries: dict[str, ManifestEntry] = {}
+    activated: list[str] = []
 
     def manifest(**changes: object) -> PublishManifest:
         return replace(
-            PublishManifest(initiative_id, plan.tracker, plan, MappingProxyType(dict(entries))), **changes
+            PublishManifest(
+                initiative_id, plan.tracker, plan, MappingProxyType(dict(entries)), tuple(activated)
+            ),
+            **changes,
         )
 
     def halt(tid: str, problem: str) -> ReadbackMismatchError:
         reason = f"{tid}: {problem}"
         return ReadbackMismatchError(reason, manifest(halted=True, halt_reason=reason))
 
+    try:
+        for repo in sorted({draft.ticket.repo for draft in drafts}):
+            client.check_permissions(repo)
+        _publish(client, drafts, plan, configs, intake, keys, linear_drafts, entries, activated, halt)
+    except TrackerPermissionError as exc:
+        reason = f"missing tracker permission: {exc}"
+        raise PublishHalted(reason, manifest(halted=True, halt_reason=reason)) from exc
+    return manifest()
+
+
+def _publish(
+    client: TrackerClient | LinearTrackerClient,
+    drafts: Sequence[DraftTicket],
+    plan: BatchPlan,
+    configs: Mapping[str, FactoryConfig],
+    intake: Mapping[str, str],
+    keys: Mapping[str, str],
+    linear_drafts: frozenset[str] | None,
+    entries: dict[str, ManifestEntry],
+    activated: list[str],
+    halt: Callable[[str, str], ReadbackMismatchError],
+) -> None:
+    linear = linear_drafts is not None
     taken: set[tuple[str, str]] = set()
     created: dict[str, StoredTicket] = {}
     order = _topological(drafts)
@@ -821,7 +1085,6 @@ def stage_publish(
         verified[tid] = stored
 
     by_id = {draft.ticket.id: draft for draft in drafts}
-    activated: list[str] = []
     for tid in plan.batch:
         entry = entries[tid]
         if linear:
@@ -843,4 +1106,3 @@ def stage_publish(
             raise halt(tid, "activation changed the stored ticket")
         entries[tid] = replace(entry, activated=True)
         activated.append(tid)
-    return manifest(activated=tuple(activated))
