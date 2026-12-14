@@ -47,7 +47,10 @@ HARNESS = _patched(STORY_HARNESS, [
      "        drop: drop && !drop.hidden ? drop.textContent : null,\n"
      "        sources: sources.map(s => [s.url, s.readyState])},\n"
      "        follow: {top: thread.scrollTop, pill: pill.hidden ? null : pill.textContent, all: all ? all.textContent : null,\n"
-     "        running: running && !running.hidden ? leaves(running) : null}});\n"
+     "        running: running && !running.hidden ? leaves(running) : null,\n"
+     "        running_after_rows: running ? thread.children.indexOf(running) > thread.children.indexOf(find(thread, n => n.tagName === 'ol')) : false,\n"
+     "        square: running ? walk(running, n => n.className === 'rv-square').map(sq => ({hidden: sq.attrs['aria-hidden'], cells: sq.children.length})) : [],\n"
+     "        steer_kids: walk(thread, n => n.className === 'rv-steer').map(n => n.children.map(c => c.className))}});\n"
      "    } else if (kind === 'frame') {\n"
      "      const src = source(-1); src.readyState = 1;\n"
      "      src.emit('message', {data: JSON.stringify(arg), lastEventId: String(arg.seq)});\n"
@@ -138,14 +141,13 @@ def test_a_finished_job_shows_the_no_stream_line_unless_it_recorded_one(
 
 
 @needs_node
-@pytest.mark.parametrize(("api", "text"), [
-    (SIGNED_IN, SHOW_ALL),
-    (_session(signed_in=True, login="max", csrf="x", replay=False), NO_STREAM),
+@pytest.mark.parametrize(("api", "text", "streams"), [
+    (SIGNED_IN, SHOW_ALL + "Workingfollowing live", True),
+    (_session(signed_in=True, login="max", csrf="x", replay=False), NO_STREAM, False),
 ])
-def test_a_server_without_replay_shows_the_no_stream_line(tmp_path: Path, api: dict, text: str) -> None:
+def test_a_server_without_replay_shows_the_no_stream_line(tmp_path: Path, api: dict, text: str, streams: bool) -> None:
     snapshot = _streamed(_live_snapshot(tmp_path, LIVE_ROW), True)
     (thread,), out = _threads(tmp_path, snapshot, api)
-    streams = text == SHOW_ALL
     assert thread == {"text": text, "button": SHOW_ALL if streams else None, "sources": int(streams)}
     if not streams:
         _no_stream_request(out)
@@ -309,7 +311,7 @@ def test_thread_rows_render_thinking_bursts_failures_sub_agents_steers_chapters_
         {"seq": "10", "cls": "rv-chapter", "text": ["Write the tests"]},
         {"seq": "11", "cls": "rv-burst", "text": ["1 action", "Edit 1", "show"]},
     ]
-    assert folded["running"] == ["Edit · running", "run_view.js · 6.0s", "following live"]
+    assert folded["running"] == ["Editing run_view.js · 6.0s", "following live"]
     assert folded["all"] == "show all actions"
     assert thought["rows"][2]["text"] == ["thought for 9s", "hide", "Check the callers first."]
     assert shown["all"] == "fold all actions"
@@ -442,3 +444,55 @@ def test_the_jump_to_live_pill_counts_only_records_that_change_the_thread(tmp_pa
         ["frame", {"seq": 42, "ts": T, "kind": "assistant", "text": "frame 42"}], RUN])
     assert held["pill"] is None and len(held["rows"]) == 40, "a side event adds nothing to the thread"
     assert more["pill"] == "1 new · jump to live"
+
+
+@needs_node
+def test_status_line_says_working_without_a_running_tool_and_stays_last(tmp_path: Path) -> None:
+    initial, after_frame, reading, running_cmd, running_tests, custom, after_tool, ended = _view(tmp_path, [
+        RUN,
+        ["frame", {"seq": 1, "ts": T, "kind": "assistant", "text": "frame 1"}], RUN,
+        ["frame", {"seq": 2, "ts": T - 3, "kind": "tool_start", "call_id": "a", "title": "Read", "detail": "run_view.js", "status": "running"}], RUN,
+        ["frame", {"seq": 3, "ts": T - 3, "kind": "tool_start", "call_id": "b", "title": "command", "detail": "pytest", "status": "running"}], RUN,
+        ["frame", {"seq": 4, "ts": T - 3, "kind": "tool_start", "call_id": "c", "title": "command", "detail": "Running tests", "status": "running"}], RUN,
+        ["frame", {"seq": 5, "ts": T - 3, "kind": "tool_start", "call_id": "d", "title": "Grep", "detail": "rv-running", "status": "running"}], RUN,
+        ["frame", {"seq": 6, "ts": T, "kind": "tool_end", "call_id": "a", "title": "Read", "status": "ok"}],
+        ["frame", {"seq": 7, "ts": T, "kind": "tool_end", "call_id": "b", "title": "command", "status": "ok"}],
+        ["frame", {"seq": 8, "ts": T, "kind": "tool_end", "call_id": "c", "title": "command", "status": "ok"}],
+        ["frame", {"seq": 9, "ts": T, "kind": "tool_end", "call_id": "d", "title": "Grep", "status": "ok"}], RUN,
+        ["end", None], RUN,
+    ])
+    for live in (initial, after_frame, after_tool):
+        assert live["running"] == ["Working", "following live"]
+        assert live["running_after_rows"] is True
+        assert live["square"] == [{"hidden": "true", "cells": 4}]
+    assert reading["running"] == ["Reading run_view.js · 6.0s", "following live"]
+    assert running_cmd["running"] == ["Running pytest · 6.0s", "following live"]
+    assert running_tests["running"] == ["Running tests · 6.0s", "following live"]
+    assert custom["running"] == ["Grep rv-running · 6.0s", "following live"]
+    assert ended["badge"] == "REPLAY" and ended["running"] is None
+
+
+@needs_node
+def test_pause_resume_and_stop_render_as_one_line_markers_and_a_nudge_keeps_its_block(tmp_path: Path) -> None:
+    records = [
+        {"seq": 1, "ts": T, "kind": "steer", "actor": "qa-approver", "op": "pause", "status": "applied"},
+        {"seq": 2, "ts": T + 1, "kind": "steer", "actor": "qa-approver", "op": "resume", "status": "delivered"},
+        {"seq": 3, "ts": T + 2, "kind": "steer", "actor": "qa-approver", "op": "stop", "status": "rejected"},
+        {"seq": 4, "ts": T + 3, "kind": "steer", "actor": "qa-approver", "op": "pause", "status": "queued"},
+        {"seq": 5, "ts": T + 4, "kind": "steer", "actor": "qa-approver", "op": "nudge", "status": "queued", "text": "Check the cap."},
+    ]
+    (run,) = _view(tmp_path, [*_frames(*records), RUN])
+    assert run["rows"] == [
+        {"seq": "1", "cls": "rv-steer", "text": ["qa-approver paused the run"]},
+        {"seq": "2", "cls": "rv-steer", "text": ["qa-approver resumed the run"]},
+        {"seq": "3", "cls": "rv-steer", "text": ["qa-approver asked to stop · rejected"]},
+        {"seq": "4", "cls": "rv-steer", "text": ["qa-approver asked to pause · queued"]},
+        {"seq": "5", "cls": "rv-steer", "text": ["qa-approver", "queued", "Check the cap."]},
+    ]
+    assert run["steer_kids"] == [
+        ["rv-marker rv-marker-pause"],
+        ["rv-marker rv-marker-resume"],
+        ["rv-marker rv-marker-stop rv-bad"],
+        ["rv-marker rv-marker-pause"],
+        ["rv-steer-box rv-steer-muted"],
+    ]
