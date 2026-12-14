@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from lib.feeder.template import parse_intake
 from lib.initiative_requirements import Initiative
 
-_TAG_START = re.compile(r"(?:^|(?<=[\s(;,]))(?P<kind>req|proof)\s*:", re.IGNORECASE)
-_TAG_KEYWORD = re.compile(r"(?:\(\s*)?(?:req|proof)\s*:", re.IGNORECASE)
+_TAG_AT = re.compile(r"(?P<kind>req|proof)\s*:(?=[\s,;)]|$)", re.IGNORECASE)
+_TAG_KEYWORD = re.compile(r"(?:\(\s*)?(?:req|proof)\s*:(?=[\s,;)]|$)", re.IGNORECASE)
 _LABEL_PREFIX = re.compile(r"[^\s,;():]+\s*:(?=[\s,;)]|$)")
 _AC_PREFIX = re.compile(r"^(?:\*\*|__|`)?(ac-\d+)(?:\*\*|__|`)?\s*:\s*", re.IGNORECASE)
 
@@ -78,24 +78,63 @@ def _scan_unquoted_end(text: str, pos: int) -> int:
     return i
 
 
+def _code_span_end(text: str, pos: int) -> tuple[int, int, int] | None:
+    ticks = 0
+    while pos + ticks < len(text) and text[pos + ticks] == "`":
+        ticks += 1
+    content_start = pos + ticks
+    i = content_start
+    while i < len(text):
+        if text[i] in "\n\r":
+            return None
+        if text[i] == "`":
+            run_start = i
+            while i < len(text) and text[i] == "`":
+                i += 1
+            if i - run_start == ticks:
+                return content_start, run_start, i
+        else:
+            i += 1
+    return None
+
+
+def _find_next_tag(text: str, pos: int) -> re.Match[str] | None:
+    i = pos
+    while i < len(text):
+        if text[i] == "`":
+            span = _code_span_end(text, i)
+            if span is not None:
+                i = span[2]
+                continue
+            while i < len(text) and text[i] == "`":
+                i += 1
+            continue
+        if (i == 0 or text[i - 1].isspace() or text[i - 1] in "(;,") and text[i] in "rRpP":
+            match = _TAG_AT.match(text, i)
+            if match is not None:
+                return match
+        i += 1
+    return None
+
+
 def _read_id_token(text: str, pos: int) -> tuple[str | None, int, bool]:
     if pos >= len(text) or text[pos] in ",;)":
         return None, pos, False
-    if _TAG_KEYWORD.match(text, pos) or _LABEL_PREFIX.match(text, pos):
-        return None, pos, False
     if text[pos] == "`":
-        end = text.find("`", pos + 1)
-        if end != -1 and "\n" not in text[pos + 1 : end] and "\r" not in text[pos + 1 : end]:
-            after = end + 1
+        span = _code_span_end(text, pos)
+        if span is not None:
+            content_start, content_end, after = span
             if after == len(text) or text[after].isspace() or text[after] in ",;)":
-                token = text[pos + 1 : end].strip()
+                token = text[content_start:content_end].strip()
                 return (token or None), after, True
             if text[after] == "." and (
                 after + 1 == len(text) or text[after + 1].isspace() or text[after + 1] in ";)"
             ):
-                token = text[pos + 1 : end].strip()
+                token = text[content_start:content_end].strip()
                 return (token or None), after + 1, True
             return None, _scan_unquoted_end(text, after), True
+    if _TAG_KEYWORD.match(text, pos) or _LABEL_PREFIX.match(text, pos):
+        return None, pos, False
     end = _scan_unquoted_end(text, pos)
     raw = text[pos:end]
     if not raw:
@@ -115,7 +154,7 @@ def _parse_tags(text: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
     has_req = False
     cursor = 0
     while True:
-        match = _TAG_START.search(text, cursor)
+        match = _find_next_tag(text, cursor)
         if match is None:
             break
         kind = match.group("kind").lower()
@@ -144,34 +183,66 @@ def _parse_tags(text: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
 
 def _extract_req_tags(criterion: str) -> tuple[list[tuple[tuple[str, ...], tuple[str, ...]]], str]:
     stack: list[int] = []
-    spans: list[tuple[int, int, tuple[str, ...], tuple[str, ...]]] = []
+    spans: list[tuple[int, int, list[tuple[tuple[str, ...], tuple[str, ...]]]]] = []
     i = 0
     while i < len(criterion):
         ch = criterion[i]
         if ch == "`":
-            end = criterion.find("`", i + 1)
-            if end != -1 and "\n" not in criterion[i + 1 : end] and "\r" not in criterion[i + 1 : end]:
-                i = end + 1
+            span = _code_span_end(criterion, i)
+            if span is not None:
+                i = span[2]
                 continue
-        elif ch == "(":
+            while i < len(criterion) and criterion[i] == "`":
+                i += 1
+            continue
+        if ch == "(":
             stack.append(i)
         elif ch == ")" and stack:
             start = stack.pop()
-            if not any(start < s_start and s_end < i + 1 for s_start, s_end, _, _ in spans):
+            inner = [item for item in spans if start < item[0] and item[1] < i + 1]
+            if inner:
+                inner.sort(key=lambda item: item[0])
+                remainder_parts: list[str] = []
+                last = start + 1
+                inner_tags: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+                for s_start, s_end, s_tags in inner:
+                    remainder_parts.append(criterion[last:s_start])
+                    remainder_parts.append(" ")
+                    last = s_end
+                    inner_tags.extend(s_tags)
+                remainder_parts.append(criterion[last:i])
+                outer_reqs, outer_proofs, outer_has_req = _parse_tags("".join(remainder_parts))
+                if outer_proofs or outer_has_req:
+                    spans = [item for item in spans if not (start < item[0] and item[1] < i + 1)]
+                    scoped_tags: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+                        (req_ids, (*local_proofs, *outer_proofs))
+                        for req_ids, local_proofs in inner_tags
+                    ]
+                    if outer_reqs:
+                        scoped_tags.append((outer_reqs, outer_proofs))
+                    spans.append((start, i + 1, scoped_tags))
+            else:
                 req_ids, local_proofs, has_req = _parse_tags(criterion[start + 1 : i])
                 if has_req:
-                    spans.append((start, i + 1, req_ids, local_proofs))
+                    spans.append((start, i + 1, [(req_ids, local_proofs)] if req_ids else []))
         i += 1
+    if stack:
+        for unclosed_start in stack:
+            if any(unclosed_start < s_start for s_start, _, _ in spans):
+                continue
+            _, _, has_req = _parse_tags(criterion[unclosed_start + 1 :])
+            if has_req:
+                spans.append((unclosed_start, len(criterion), []))
+                break
     spans.sort(key=lambda item: item[0])
     parts: list[str] = []
     last = 0
     tags: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
-    for start, end, req_ids, local_proofs in spans:
+    for start, end, span_tags in spans:
         parts.append(criterion[last:start])
         parts.append(" ")
         last = end
-        if req_ids:
-            tags.append((req_ids, local_proofs))
+        tags.extend(span_tags)
     parts.append(criterion[last:])
     return tags, "".join(parts)
 

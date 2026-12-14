@@ -402,7 +402,7 @@ def test_comma_separated_tags_stop_before_next_tag_and_are_order_independent(rep
     assert check_coverage(replay, second_claims) == first_report
 
     variants = _child_body(
-        "ac-1: Compact tags (req: progress) proof: scrub,proof:header",
+        "ac-1: Compact comma before tag (req: progress) proof: scrub,proof: header",
         "ac-2: Spaced colon (req: progress) proof: scrub, proof : header",
         "ac-3: Scoped comma proofs (req: progress; proof: scrub, proof: header)",
         "ac-4: Scoped comma proofs reversed (req: progress; proof: header, proof: scrub)",
@@ -426,3 +426,112 @@ def test_comma_separated_tags_stop_before_next_tag_and_are_order_independent(rep
         Claim("replay", "progress", ("header", "scrub"), label="ac-9"),
         Claim("replay", "progress", ("header", "scrub"), label="ac-10"),
     )
+
+
+def test_quoted_and_nested_tags_keep_proofs_scoped_and_ignore_code_spans(replay):
+    seek = "Move scrubber (req: seek) proof: scrub"
+    for criterion in (
+        "Show bar (req: progress; proof: scrub) and seek `(req: seek; proof: header)`",
+        "Show bar (req: progress; proof: scrub) and seek ``(req: seek; proof: header)``",
+        "Show bar (req: progress; proof: scrub) and mention `proof: header`",
+        "Show bar (req: progress; proof: scrub) and mention ``proof: header``",
+        "Seek `(req: seek; proof: header)` and show bar (req: progress; proof: scrub)",
+        "Show bar (req: progress; proof: scrub) (`proof: header`)",
+        "Show bar (req: progress; proof: scrub) and (req: seek; proof: header",
+    ):
+        body = _child_body(criterion, seek)
+        claims = claims_from_child("replay", body)
+        assert claims[0] == Claim("replay", "progress", ("scrub",), label="ac-1")
+        report = check_coverage(replay, claims)
+        assert not report.ok
+        assert report.downgraded == (("progress", ("header",)),)
+
+    quoted_only = _child_body("Show bar `(req: progress; proof: header)`", seek)
+    assert check_coverage(replay, claims_from_child("replay", quoted_only)).missing == ("progress",)
+
+    quoted_inner_proof = _child_body("Show bar (req: progress; `proof: header`)", seek)
+    assert claims_from_child("replay", quoted_inner_proof)[0] == Claim("replay", "progress", (), label="ac-1")
+    assert check_coverage(replay, claims_from_child("replay", quoted_inner_proof)).downgraded == (
+        ("progress", ("header",)),
+    )
+
+    quoted_value = _child_body("Show bar (req: progress) proof: `header`", seek)
+    assert check_coverage(replay, claims_from_child("replay", quoted_value)).ok
+
+    nested_body = _child_body(
+        "Show bar (req: progress; proof: scrub) and ((req: seek); proof: header)"
+    )
+    nested_claims = claims_from_child("replay", nested_body)
+    assert nested_claims == (
+        Claim("replay", "progress", ("scrub",), label="ac-1"),
+        Claim("replay", "seek", ("header",), label="ac-1"),
+    )
+    assert check_coverage(replay, nested_claims).downgraded == (
+        ("progress", ("header",)),
+        ("seek", ("scrub",)),
+    )
+
+
+def test_namespaced_ids_starting_with_tag_keywords_are_preserved(replay):
+    initiative = replace(
+        replay,
+        proof_methods=(
+            *replay.proof_methods,
+            ProofMethod("proof:header", "Check mobile."),
+            ProofMethod("req:header", "Check req-prefixed proof."),
+            ProofMethod("proof: header", "Check spaced proof-prefixed ID."),
+        ),
+    )
+    seek = "Move scrubber (req: seek) proof: scrub"
+
+    for token in ("proof:header", "req:header"):
+        body = _child_body(f"Show bar (req: progress) proof: {token}", seek)
+        claims = claims_from_child("replay", body)
+        assert claims[0] == Claim("replay", "progress", (token,), label="ac-1")
+        report = check_coverage(initiative, claims)
+        assert not report.ok
+        assert report.downgraded == (("progress", ("header",)),)
+
+    for criterion in (
+        "Show bar (req: progress) proof: proof:header, scrub",
+        "Show bar (req: progress) proof: scrub, proof:header",
+        "Show bar (req: progress) proof: scrub,proof:header",
+        "Show bar (req: progress) proof: scrub, proof: proof:header",
+        "Show bar (req: progress) proof: proof:header, proof: scrub",
+    ):
+        body = _child_body(criterion, seek)
+        claims = claims_from_child("replay", body)
+        assert claims[0] == Claim("replay", "progress", ("proof:header", "scrub"), label="ac-1")
+        assert check_coverage(initiative, claims).downgraded == (("progress", ("header",)),)
+
+    spaced_quoted = _child_body("Show bar (req: progress) proof: `proof: header`", seek)
+    assert claims_from_child("replay", spaced_quoted)[0] == Claim(
+        "replay", "progress", ("proof: header",), label="ac-1"
+    )
+    assert check_coverage(initiative, claims_from_child("replay", spaced_quoted)).downgraded == (
+        ("progress", ("header",)),
+    )
+
+    prose_mention = _child_body("Show bar (req: progress) mentions proof:header", seek)
+    assert claims_from_child("replay", prose_mention)[0] == Claim("replay", "progress", (), label="ac-1")
+    assert check_coverage(initiative, claims_from_child("replay", prose_mention)).downgraded == (
+        ("progress", ("header",)),
+    )
+
+    for req_id in ("req:progress", "proof:progress"):
+        body = _child_body(f"Show bar (req: {req_id}) proof: header", seek)
+        claims = claims_from_child("replay", body)
+        assert claims[0] == Claim("replay", req_id, ("header",), label="ac-1")
+        report = check_coverage(initiative, claims)
+        assert report.missing == ("progress",)
+        assert report.unknown == (req_id,)
+
+    exact_namespaced = replace(
+        initiative,
+        outcomes=(
+            initiative.outcomes[0],
+            replace(initiative.outcomes[1], id="req:progress", proof_ids=("proof:header",)),
+        ),
+    )
+    exact_body = _child_body("Show bar (req: req:progress) proof: proof:header", seek)
+    assert check_coverage(exact_namespaced, claims_from_child("replay", exact_body)).ok
