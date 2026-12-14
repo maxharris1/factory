@@ -223,10 +223,18 @@ def replay(
     counts: Counter[str] = Counter(
         treatment_shorter=0, treatment_omits_obligation=0, treatment_shorter_and_omits_obligation=0
     )
+    occurrences = Counter(str(record["id"]) for record in records)
     for record in records:
-        item = work.get(str(record["id"]))
+        record_id = str(record["id"])
+        if occurrences[record_id] > 1:
+            excluded.append({"id": record_id, "reason": "duplicate-record-id"})
+            continue
+        item = work.get(record_id)
         if item is None:
-            excluded.append({"id": str(record["id"]), "reason": "no-as-of-input"})
+            excluded.append({"id": record_id, "reason": "no-as-of-input"})
+            continue
+        if item.id != record_id:
+            excluded.append({"id": record_id, "reason": "work-id-mismatch", "work_id": item.id})
             continue
         as_of = min(cutoff, _at(record["shipped_at"], f"{record['id']} shipped_at"))
         if _at(item.recorded_at, f"{item.id} recorded_at") > as_of:
