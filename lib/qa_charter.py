@@ -61,21 +61,30 @@ class Charter:
     excluded: tuple[tuple[str, str], ...]
 
 
-SAVE_ACTION = re.compile(r"\b(?:save|saving|submit|submitting)\b", re.IGNORECASE)
-WRITE_ACTION = re.compile(
-    r"\b(?:save|saving|submit|submitting|edit|editing|rename|renaming"
-    r"|update|updating|change|changing|delete|deleting|write|writing)\b",
-    re.IGNORECASE,
+SUBJECT = r"(?:user|editor|admin|viewer|owner|member|customer|someone|anyone|who|he|she|they)"
+OBJECT = r"(?:the|a|an|this|that|these|those|its|their|his|her|my|your|our|each|every|all|some|it|them)"
+
+
+def _action(plain: str, third: str) -> re.Pattern[str]:
+    """The base and -ing forms count anywhere; the -s form counts only between a subject and an object.
+
+    "User saves the title" is a write; "game saves" and "past edits" name things to read.
+    """
+    return re.compile(rf"\b(?:{plain})\b|\b{SUBJECT}\s+(?:{third})\s+{OBJECT}\b", re.IGNORECASE)
+
+
+SAVE_ACTION = _action("save|saving|submit|submitting", "saves|submits")
+WRITE_ACTION = _action(
+    "save|saving|submit|submitting|edit|editing|rename|renaming|update|updating|change|changing"
+    "|delete|deleting|write|writing",
+    "saves|submits|edits|renames|updates|changes|deletes|writes",
 )
 ROLE_TERM = re.compile(r"\b(?:role|roles|permission|permissions|admin|viewer|editor)\b", re.IGNORECASE)
 LIST_TERM = re.compile(r"\b(?:list|lists|table|feed|results|pagination|paged)\b", re.IGNORECASE)
 
 
 def _traits(target: str) -> set[str]:
-    """Save and role probes need a write in the target: "retry" or "viewer" alone names none.
-
-    Only the base and -ing forms count. "Saved searches" and "recent changes" name things to read.
-    """
+    """Save and role probes need a write in the target: "retry" or "viewer" alone names none."""
     traits = set()
     if SAVE_ACTION.search(target):
         traits.add("save")

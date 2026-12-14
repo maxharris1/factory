@@ -112,6 +112,13 @@ def test_no_budget_changes_the_scenario_or_the_environment(intent: Intent) -> No
         ("list of recent changes as an admin", frozenset({"long-list", "viewer-account"}), {"list"}),
         ("table of past edits and updates for a viewer", frozenset({"long-list", "viewer-account"}), {"list"}),
         ("feed of game saves", frozenset({"long-list", "network-fault"}), {"list"}),
+        ("user saves the case title and retries on failure", frozenset({"network-fault"}), {"save"}),
+        ("the editor edits the project name", frozenset({"viewer-account"}), {"role"}),
+        ("an admin renames a project", frozenset({"viewer-account"}), {"role"}),
+        ("the viewer submits the form", frozenset({"network-fault", "viewer-account"}), {"save", "role"}),
+        ("table of viewer edits", frozenset({"long-list", "viewer-account"}), {"list"}),
+        ("list of recent changes the admin made", frozenset({"long-list", "viewer-account"}), {"list"}),
+        ("game saves the editor kept", frozenset({"viewer-account", "network-fault"}), set()),
     ],
 )
 def test_write_and_role_probes_need_a_write_action_in_the_target(
@@ -135,3 +142,18 @@ def test_a_read_only_list_of_saved_items_gets_only_list_probes() -> None:
     result = charter(intent, Budget(3))
 
     assert [probe.trait for probe in result.probes] == ["list", "list", "list"]
+
+
+@pytest.mark.parametrize(
+    ("target", "consequence", "fixture", "trait"),
+    [
+        ("user saves the case title and retries on failure", "duplicate-write", "network-fault", "save"),
+        ("the editor edits the project name", "unauthorized-access", "viewer-account", "role"),
+    ],
+)
+def test_a_third_person_write_gets_its_probes(target: str, consequence: str, fixture: str, trait: str) -> None:
+    scenario = Scenario("qa-1", "ac-1", target, "One change persists.", None, ())
+    intent = Intent(scenario, target, frozenset({consequence}), frozenset({fixture}), "preview")
+    result = charter(intent, Budget(3))
+
+    assert [probe.trait for probe in result.probes] == [trait, trait, trait]
