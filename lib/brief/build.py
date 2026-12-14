@@ -97,7 +97,7 @@ def _has_design_ref(brief: str | None) -> bool:
     return bool(brief and parse_brief_design_refs(brief))
 
 
-def builder_notes(job: Job, facts: dict, *, show_decided: bool = True) -> list[str]:
+def builder_notes(job: Job, facts: dict, *, show_decided: bool = True, run_pre_ready: bool = True) -> list[str]:
     if facts["no_ci_base"] and facts["local_gate"]:
         spec = facts["local_gate"]
         gate = (
@@ -120,11 +120,12 @@ def builder_notes(job: Job, facts: dict, *, show_decided: bool = True) -> list[s
     ]
     if facts["pre_ready"] is not None:
         spec = facts["pre_ready"]
+        instruction = "Run it yourself before you post." if run_pre_ready else "Do not run the whole suite yourself."
         notes.append(
             f"Before `ready` counts, the factory runs {command_code(spec.command)} (timeout {spec.timeout_seconds}s) "
             "in a fresh checkout of the head you name, without anything uncommitted or untracked "
             "and without your installed dependencies or generated files. `ready` is not accepted "
-            "until it passes at the pushed head. Run it yourself before you post."
+            f"until it passes at the pushed head. {instruction}"
         )
     detail = detail_of(job)
     notes.extend(
