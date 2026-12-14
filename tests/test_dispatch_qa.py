@@ -13,10 +13,14 @@ from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.qa import NOT_QA_REASON, EnvFailed, _live_from_detail, _not_live_payload
 from lib.dispatcher import Comment
 from lib.evidence.scenarios import LiveScenarios, NotLive
+from lib.factory_md import HoldConfig
 from lib.queue import SQLiteJobQueue, job_from_row
+from lib.update_check import HeadDiff
 from tests.qa_support import HEAD_A, HEAD_B, Harness, approve_evidence_check, qa_config, qa_report, ready, scenarios, verdict
-from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab
+from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab, doctor_failed, drifted, with_verify
+from tests.test_qa_hold_wake import approve, wakes
 from tests.test_qa_ruling import OLD_QA_RUNS
+from tests.test_qa_scope_table import FakeDiff
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
@@ -451,3 +455,224 @@ def test_the_job_handoff_settles_a_repeated_attempt_number(tmp_path: Path) -> No
 
     assert _report(run, "fresh", "PASS", attempt=1) == "qa-reported"
     assert _runs(run)[-1][2:4] == ("reported", "PASS")
+
+
+def _diagnosis_lab(tmp_path: Path, gate: str = "block", ids: tuple[str, ...] = ("qa-1",)) -> Lab:
+    lab = Lab(tmp_path, lanes=1, gate=gate)
+    with_verify(lab)
+    for repo, entry in lab.evidence.items():
+        lab.evidence[repo] = replace(entry, evidence_url="https://dash.test")
+    run = lab.run
+    run.post("r1", ready(HEAD_A, body=scenarios(*ids, pack="demo")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+    return lab
+
+
+def _publish(lab: Lab) -> None:
+    count = len(lab.posted)
+    lab.tick(7)
+    assert len(lab.posted) == count + 1
+    comment_id, (_, body) = list(lab.posted.items())[-1]
+    lab.run.post(comment_id, body)
+    lab.run.poll(3)
+
+
+def _diagnosis(run: Harness, action: str) -> dict:
+    [(detail,)] = run.rows("SELECT detail FROM jobs WHERE action = ?", action)
+    payload = json.loads(detail)
+    return payload.get("qa_findings", payload)["diagnosis"]
+
+
+def _lost_draft(result: dict) -> None:
+    result.update(status="ISSUES", method="verify-live")
+    result["scenarios"][0].update(result="failed", cause="product", findings=[{"observed": "draft lost"}])
+
+
+def _retained_draft(result: dict) -> None:
+    result.update(method="verify-live")
+    result["scenarios"][0].update(observed="draft retained")
+
+
+@pytest.mark.parametrize("gate,action", [("block", "fix"), ("report", "qa-failed")])
+def test_product_diagnosis_compares_observations_and_separates_drift(tmp_path: Path, gate: str, action: str) -> None:
+    lab = _diagnosis_lab(tmp_path, gate, ("qa-1", "qa-2"))
+    if gate == "block":
+        lab.broken[0, 1] = doctor_failed
+        _publish(lab)
+
+    def mixed(result: dict) -> None:
+        _lost_draft(result)
+        drifted(1)(result)
+        result["scenarios"][1].update(observed="button renamed")
+
+    lab.broken[0, 1] = mixed
+    lab.broken[1, 1] = _retained_draft
+    _publish(lab)
+    run = lab.run
+    run_id, attempt, _, _, _, comment_id = _runs(run)[-1]
+    assert attempt == (2 if gate == "block" else 1)
+    diagnosis = _diagnosis(run, action)
+    assert diagnosis["head"] == HEAD_A
+    assert (diagnosis["scenario"], diagnosis["criterion"]) == ("qa-1", "ac-1")
+    assert "draft lost" in diagnosis["observed_result"] and "draft retained" in diagnosis["observed_result"]
+    assert diagnosis["attribution"] == {"cause": "product-defect", "role": "builder", "inconclusive": False}
+    assert diagnosis["source"] == {
+        "run_id": run_id, "attempt": attempt, "runner": "claude-cloud", "arm": "primary", "lane": 1,
+        "comment_id": comment_id, "link": f"comment:{comment_id}",
+        "evidence_link": f"https://dash.test/qa/runs/{run_id}",
+    }
+    assert "qa-1" in diagnosis["next_check"] and HEAD_A[:7] in diagnosis["next_check"]
+    assert run.dispatcher.qa.held(run.thread.snapshot(), HEAD_A, False)["diagnosis"] == diagnosis
+    drift = _diagnosis(run, "qa-skill-drift")
+    assert drift["scenario"] == "qa-2" and "button renamed" in drift["observed_result"]
+    assert drift["attribution"] == {"cause": "drift", "role": "qa", "inconclusive": False}
+    assert "maintain-verification-skill" in drift["next_check"] and "verify-live" in drift["next_check"]
+
+
+def test_carried_fail_preserves_the_source_diagnosis_in_the_hold_wake(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="report")
+    with_verify(lab)
+    run = lab.run
+    factory = run.thread.base.factory
+    paths = ("src/**",)
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(factory, ship="merge", hold=HoldConfig(paths=paths), qa=replace(factory.qa, paths=paths)),
+        changed_files=("src/app.tsx",),
+        labels=(),
+        label_events=(),
+    )
+    run.dispatcher.qa.qa_diff = FakeDiff({
+        (None, HEAD_A): HeadDiff("p1", (("src/app.tsx", 12),)),
+        (HEAD_A, HEAD_B): HeadDiff("p2", (("docs/readme.md", 4),)),
+    })
+    body = scenarios("qa-1", pack="demo")
+    approve(run, body)
+    run.poll()
+    lab.broken[0, 1] = _lost_draft
+    lab.broken[1, 1] = _retained_draft
+    _publish(lab)
+
+    lab.current_head = HEAD_B
+    run.post("r2", ready(HEAD_B, body=body), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE"))
+    run.poll(3)
+
+    first, carried = wakes(run)
+    assert (first["head"], carried["head"]) == (HEAD_A, HEAD_B)
+    original = first["qa"]["diagnosis"]
+    assert original["attribution"]["cause"] == "product-defect"
+    assert run.rows("SELECT scope, result, reason FROM qa_runs WHERE head = ?", HEAD_B) == [
+        ("none", "FAIL", f"carried:{original['source']['run_id']}")
+    ]
+    assert carried["qa"]["diagnosis"] == original
+    assert _diagnosis(run, "qa-failed") == original
+
+
+def test_fix_preserves_the_report_diagnosis_after_the_head_moves(tmp_path: Path) -> None:
+    lab = _diagnosis_lab(tmp_path)
+    lab.broken[0, 1] = _lost_draft
+    lab.broken[1, 1] = _retained_draft
+    _publish(lab)
+    run = lab.run
+    report_id = _runs(run)[0][-1]
+    original = run.dispatcher.qa.fix(run.thread.snapshot(), report_id).diagnosis
+    assert original.attribution.cause == "product-defect"
+    run.thread.head = HEAD_B
+    assert run.dispatcher.qa.fix(run.thread.snapshot(), report_id).diagnosis == original
+
+
+@pytest.mark.parametrize("base,cause,role", [
+    (_lost_draft, "pre-existing", "product-owner"),
+    (None, "unknown", "qa"),
+])
+def test_diagnosis_needs_comparable_base_evidence(tmp_path: Path, base, cause: str, role: str) -> None:
+    lab = _diagnosis_lab(tmp_path)
+    lab.broken[0, 1] = _lost_draft
+    if base:
+        lab.broken[1, 1] = base
+    _publish(lab)
+    diagnosis = _diagnosis(lab.run, "fix")
+    assert diagnosis["attribution"] == {"cause": cause, "role": role, "inconclusive": base is None}
+    assert diagnosis["observed_result"].startswith("absent evidence:") == (base is None)
+
+
+@pytest.mark.parametrize("outcome,cause,role,observation,check", [
+    ("doctor", "setup-failure", "lane-operator", "502 on /health", "doctor"),
+    ("inconclusive", "unknown", "qa", "absent evidence:", "observation"),
+    ("corrupt", "invalid-evidence", "qa", "artifact-mismatch", "manifest"),
+    ("dropped", "invalid-evidence", "qa", "dropped-twice", "manifest"),
+])
+def test_parked_diagnosis_uses_the_retried_run(
+    tmp_path: Path, outcome: str, cause: str, role: str, observation: str, check: str,
+) -> None:
+    lab = _diagnosis_lab(tmp_path)
+    if outcome == "corrupt":
+        lab.corrupt[0, 1] = {"s-1/after-screenshot.png"}
+    else:
+        lab.broken[0, 1] = doctor_failed
+    _publish(lab)
+    if outcome == "inconclusive":
+        lab.broken.clear()
+        lab.head_outcome["qa-1"] = "inconclusive"
+    if outcome == "dropped":
+        lab.broken[0, 1] = lab.broken[0, 2] = lambda result: result.pop("commit")
+    _publish(lab)
+    run = lab.run
+    diagnosis = _diagnosis(run, "qa-env-failed")
+    assert run.dispatcher.qa.held(run.thread.snapshot(), HEAD_A, False)["diagnosis"] == diagnosis
+    assert (diagnosis["head"], diagnosis["criterion"], diagnosis["scenario"]) == (HEAD_A, "ac-1", "qa-1")
+    assert diagnosis["source"]["run_id"] == _runs(run)[1][0]
+    assert diagnosis["source"]["attempt"] == 2
+    assert diagnosis["source"]["lane"] == (2 if outcome == "dropped" else 1)
+    assert diagnosis["attribution"] == {"cause": cause, "role": role, "inconclusive": True}
+    assert observation in diagnosis["observed_result"]
+    assert check in diagnosis["next_check"]
+    first = run.dispatcher.qa.diagnose(run.thread.snapshot(), head=HEAD_A, report_id=_runs(run)[0][-1])
+    assert first.source.attempt == 1 and first.source.run_id == _runs(run)[0][0]
+    assert first.attribution.cause == ("invalid-evidence" if outcome == "corrupt" else "setup-failure")
+
+
+def test_parked_job_failure_diagnosis_has_no_lane_or_observation(tmp_path: Path) -> None:
+    run = _approved(tmp_path)
+    for _ in range(2):
+        run.finish("qa", None)
+        run.poll(3)
+    diagnosis = _diagnosis(run, "qa-env-failed")
+    assert diagnosis["source"]["attempt"] == 2 and diagnosis["source"]["lane"] is None
+    assert diagnosis["criterion"] == "ac-1"
+    assert diagnosis["attribution"] == {"cause": "setup-failure", "role": "lane-operator", "inconclusive": True}
+    assert diagnosis["observed_result"].startswith("absent evidence: job-failed")
+
+
+@pytest.mark.parametrize("gap,cause,role", [
+    ("doctor failed at startup", "setup-failure", "lane-operator"),
+    ("artifact-missing after screenshot", "invalid-evidence", "qa"),
+    ("fixture pack unavailable", "fixture-unavailable", "fixture-owner"),
+    ("no result uploaded", "unknown", "qa"),
+])
+def test_report_only_diagnosis_identifies_the_blocked_scenario(tmp_path: Path, gap: str, cause: str, role: str) -> None:
+    run = Harness(tmp_path, qa_config())
+    body = f"| qa-1 | ac-1 | Verified |\n| qa-2 | ac-3 | Not run |\n\nGaps:\n- qa-2: {gap}\n"
+    run.post("q1", qa_report(HEAD_A, "BLOCKED", body=body), head=HEAD_B)
+    diagnosis = run.dispatcher.qa.diagnose(run.thread.snapshot(), head=HEAD_B, report_id="q1")
+    assert (diagnosis.head, diagnosis.criterion, diagnosis.scenario) == (HEAD_A, "ac-3", "qa-2")
+    assert (diagnosis.attribution.cause, diagnosis.attribution.role) == (cause, role)
+    assert diagnosis.attribution.inconclusive and gap in diagnosis.observed_result
+    assert diagnosis.source.comment_id == "q1" and diagnosis.source.run_id is None
+
+
+def test_diagnosis_rejects_corrupt_artifacts_on_a_failed_scenario(tmp_path: Path) -> None:
+    lab = _diagnosis_lab(tmp_path)
+    lab.broken[0, 1] = _lost_draft
+    lab.broken[1, 1] = _retained_draft
+    lab.corrupt[0, 1] = {"s-1/after-screenshot.png"}
+    _publish(lab)
+    diagnosis = _diagnosis(lab.run, "fix")
+    assert diagnosis["attribution"] == {"cause": "invalid-evidence", "role": "qa", "inconclusive": True}
+    assert "after-screenshot.png" in diagnosis["observed_result"]
