@@ -233,3 +233,15 @@ def test_a_lane_can_gain_and_lose_its_stream_between_detail_reads(tmp_path: Path
     assert before["sources"] == [] and opened["sources"] == [[STREAM, 0]]
     assert gone["sources"] == [[STREAM, 2]]
     assert back["sources"] == [[STREAM, 2], [STREAM, 0]] and "Plan" in back["view"]
+
+
+@needs_node
+def test_full_transcript_opens_the_lane_stream_in_the_run_view(tmp_path: Path) -> None:
+    href = RUN + "&lane=1&job=" + JOB.rsplit("/", 1)[1]
+    lane, run, back = _lane(tmp_path, [LOOK, ["hashchange", href], ["settle", None], LOOK,
+                                       ["hashchange", RUN + "&lane=1"], ["settle", None], LOOK])
+    assert href in lane["pages"], lane["pages"]
+    assert run["sources"] == [[STREAM, 2], [STREAM, 0]], run["sources"]
+    assert run["view"].startswith("qa") and "round 2 of 3" not in run["view"], run["view"]
+    assert "How this run ended" not in run["view"], run["view"]
+    assert back["sources"][-1] == [STREAM, 0] and back["sources"][1] == [STREAM, 2], back["sources"]
