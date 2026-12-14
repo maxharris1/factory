@@ -67,6 +67,10 @@ def _sanitize_detail(text: str) -> str:
     return " ".join(redact(text).split())[:DETAIL_CAP]
 
 
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"{name} is not valid JSON")
+
+
 def read_observations(
     job: ProbeJob,
     raw: bytes,
@@ -82,18 +86,17 @@ def read_observations(
     diagnostics: list[str] = []
     complete = False
 
-    for lineno, raw_line in enumerate(raw.splitlines(), start=1):
-        if not raw_line.strip():
+    for lineno, raw_line in enumerate(raw.split(b"\n"), start=1):
+        raw_line = raw_line.removesuffix(b"\r")
+        if not raw_line.strip(b" \t"):
             continue
         try:
             line = raw_line.decode("utf-8")
         except UnicodeDecodeError:
             diagnostics.append(f"line {lineno}: invalid utf-8")
             continue
-        if not line.strip():
-            continue
         try:
-            record = json.loads(line)
+            record = json.loads(line, parse_constant=_reject_constant)
         except (ValueError, RecursionError):
             diagnostics.append(f"line {lineno}: malformed JSON")
             continue

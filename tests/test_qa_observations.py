@@ -185,6 +185,12 @@ def test_refused_records_become_diagnostics() -> None:
         {"kind": "data", "lane": "lane-b", "run_id": "run-9", "tables": {}},
         {"kind": "browser", "expected": "SECRET_LEAK_BROWSER", "observed": []},
         {"kind": "probe", "capability": caps.APP_SERVICES, "ok": "yes", "detail": "SECRET_LEAK_PROBE"},
+        b'{"kind":"browser","expected":[],"observed":[],"duration_ms":NaN,"secret":"SECRET_LEAK_NAN"}',
+        b'{"kind":"done","elapsed_ms":Infinity,"secret":"SECRET_LEAK_INF"}',
+        b'{"kind":"done","elapsed_ms":-Infinity}',
+        b'{"kind":"browser","expected":[],"observed":[]}\r{"kind":"done"}',
+        b"\x0b",
+        b"\xc2\xa0",
     )
 
     obs = read_observations(job, raw, qa, browser=True)
@@ -192,12 +198,16 @@ def test_refused_records_become_diagnostics() -> None:
     assert obs.complete is False
     assert obs.data == ()
     assert obs.browser == ()
-    assert len(obs.diagnostics) == 9
+    assert len(obs.diagnostics) == 15
     for idx, diag in enumerate(obs.diagnostics, start=1):
         assert diag.startswith(f"line {idx}:"), diag
     joined = "\n".join(obs.diagnostics)
     for forbidden in ("SECRET_LEAK", "lane-b", "run-9"):
         assert forbidden not in joined
+
+    crlf = read_observations(job, b' \t \r\n{"kind":"done"}\r\n', qa, browser=True)
+    assert crlf.complete is True
+    assert crlf.diagnostics == ()
 
 
 def test_detail_is_redacted_and_capped() -> None:
