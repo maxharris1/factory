@@ -1,0 +1,4 @@
+{"kind":"probe","capability":"app services","ok":true,"detail":"health check passed"}
+{"kind":"probe","capability":"isolated datastore","ok":true,"detail":"lane SQLite database ready"}
+{"kind":"data","lane":"lane-claude-1","run_id":"run-claude-1","tables":{"items":{"before_rows":0,"after_rows":1,"changed":true}}}
+{"kind":"probe","capability":"browser diagnostics","ok":tr

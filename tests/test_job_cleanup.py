@@ -1750,8 +1750,9 @@ def test_a_nested_repository_with_its_own_work_keeps_the_folder(tmp_path: Path) 
     git_out(nested, "init", "-q")
     (nested / "work.txt").write_text("unique nested work\n")
     git_out(nested, "add", ".")
-    git_out(nested, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
-            "commit", "-qm", "nested")
+    # A detached auto-maintenance would rewrite nested/.git while age() walks it.
+    git_out(nested, "-c", "maintenance.auto=false", "-c", "user.name=t",
+            "-c", "user.email=t@example.invalid", "commit", "-qm", "nested")
 
     report = collect_stale(tmp_path, root)
 

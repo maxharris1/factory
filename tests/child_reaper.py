@@ -88,7 +88,12 @@ def _table() -> dict[int, tuple[int, int]]:
             fields = stat.rpartition(")")[2].split()
             table[int(entry.name)] = (int(fields[1]), int(fields[2]))
         return table
-    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True).stdout
+    # An empty table means the platform denied `ps` (the Codex macOS sandbox), so leak checks
+    # are a no-op there; they still run in CI and in the factory's own checks.
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True).stdout
+    except PermissionError:
+        return {}
     return {int(pid): (int(ppid), int(pgid)) for pid, ppid, pgid in (line.split() for line in out.splitlines())}
 
 

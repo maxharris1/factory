@@ -112,6 +112,67 @@ def test_same_id_cannot_hide_a_replaced_obligation(replay):
         validate_revision(replay, replace(replay, version=2, outcomes=(seek, changed)))
 
 
+def test_revision_cannot_weaken_a_linked_proof_in_place(replay):
+    scrub, header = replay.proof_methods
+    revised = replace(replay, version=2, proof_methods=(scrub, replace(header, method="Open the app.")))
+    with pytest.raises(ValueError, match="header"):
+        validate_revision(replay, revised)
+
+
+def test_revision_cannot_swap_a_pinned_asset_in_place(replay):
+    board = replace(replay.design_assets[0], path="other.html")
+    with pytest.raises(ValueError, match="lane-board"):
+        validate_revision(replay, replace(replay, version=2, design_assets=(board,)))
+
+
+@pytest.mark.parametrize("edit", ["delete", "text", "source"])
+def test_revision_cannot_silently_change_an_exclusion(replay, edit):
+    phone = replay.exclusions[0]
+    exclusions = () if edit == "delete" else (replace(phone, **{edit: "Changed"}),)
+    with pytest.raises(ValueError, match="phone"):
+        validate_revision(replay, replace(replay, version=2, exclusions=exclusions))
+
+
+def test_new_asset_version_can_pin_a_new_path(replay):
+    board = replace(
+        replay.design_assets[0],
+        version="4122e126d946663b39498fb675713c6732437508",
+        path="docs/design/mission-control/live-qa/artboards/QaRun.dc.html",
+    )
+    revised = replace(replay, version=2, design_assets=(board,))
+    validate_revision(replay, revised)
+    assert revised.intent_digest != replay.intent_digest
+
+
+def test_replacing_a_required_proof_needs_a_sourced_outcome_change(replay):
+    seek, progress = replay.outcomes
+    proof = ProofMethod("header-v2", "Measure one segment per scenario in the running replay.")
+    source = "planning-notes#decision-8"
+    changed = replace(progress, id="progress-v2", source=source, proof_ids=(proof.id,))
+    proposed = replace(replay, version=2, outcomes=(seek, changed), proof_methods=(replay.proof_methods[0], proof))
+    with pytest.raises(ValueError, match="progress"):
+        validate_revision(replay, proposed)
+    decision = ScopeDecision(progress.id, "Measure the live replay instead of the mockup.", source)
+    validate_revision(replay, replace(proposed, removals=(decision,)))
+
+
+def test_replacing_an_exclusion_needs_a_sourced_decision(replay):
+    source = "planning-notes#decision-9"
+    narrower = Exclusion("phone-v2", "The landscape phone layout.", source)
+    proposed = replace(replay, version=2, exclusions=(narrower,))
+    with pytest.raises(ValueError, match="phone"):
+        validate_revision(replay, proposed)
+    decision = ScopeDecision("phone", "Include portrait phone layouts.", source)
+    revised = replace(proposed, removals=(decision,))
+    validate_revision(replay, revised)
+    assert revised.intent_digest != replay.intent_digest
+    follow_up = replace(revised, version=3, suggestions=())
+    validate_revision(revised, follow_up)
+    assert follow_up.intent_digest == revised.intent_digest
+    with pytest.raises(ValueError, match="phone"):
+        validate_revision(revised, replace(follow_up, removals=()))
+
+
 @pytest.mark.parametrize("field", ["slices", "outcomes", "exclusions", "design_assets", "proof_methods"])
 def test_reject_duplicate_ids(replay, field):
     items = getattr(replay, field)

@@ -35,6 +35,7 @@ from lib.feeder import (
     go_state_for,
     plan_mode_for,
 )
+from lib.feeder.template import _pull_title, _start_commit_message
 from lib.feeder_gates import Progress, Ref, RefStatus
 from lib.followups import has_marker, split_parent
 from lib.github_actions import GhResult, GitHubReviewActions
@@ -685,7 +686,8 @@ def test_go_state_counts_distinct_files_the_issue_names(body: str, state: str) -
         ("Update lib/a.py, lib/b.py and lib/c.py.", False, "low", "light"),
         ("Update lib/a.py, lib/b.py, lib/c.py, lib/d.py and lib/e.py.", False, "low", "full"),
         ("Touches: lib/a.py, tests/test_a.py\nAlso adjust lib/b.py.", False, "low", "none"),
-        ("Touches: lib/a.py, tests/test_a.py\nAlso adjust lib/b.py and docs/a.md.", False, "low", "light"),
+        ("Touches: lib/a.py, tests/test_a.py\nAlso adjust lib/b.py and docs/a.md.", False, "low", "none"),
+        ("Touches: lib/, tests/test_a.py\nAlso adjust lib/b.py and docs/a.md.", False, "low", "light"),
         ("Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py, lib/e.py", False, "low", "full"),
         (
             "Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py, "
@@ -708,7 +710,7 @@ def test_go_state_counts_distinct_files_the_issue_names(body: str, state: str) -
         "two-prod-one-test-segment-none",
         "prod-names-containing-test-substring-light",
         "real-verdict-latest-path-light",
-        "touches-and-body-union-deduplicates",
+        "repeated-mentions-of-declared-writes",
         "two-prod-two-nonprod-four-total-light",
         "three-prod-light",
         "four-prod-two-tests-light",
@@ -717,8 +719,9 @@ def test_go_state_counts_distinct_files_the_issue_names(body: str, state: str) -
         "body-only-two-prod-two-nonprod-light",
         "body-only-three-prod-light",
         "body-only-five-prod-full",
-        "mixed-touches-and-body-two-prod-one-test-none",
-        "mixed-touches-and-body-four-total-light",
+        "two-declared-writes-one-prose-path-none",
+        "two-declared-writes-two-prose-paths-none",
+        "directory-and-body-four-total-light",
         "five-prod-full",
         "four-prod-ten-tests-stays-light",
         "one-prod-high-risk-full",
@@ -2570,3 +2573,64 @@ def test_feeder_start_commit_uses_skip_checks_trailer(tmp_path: Path) -> None:
     assert message == "Start #42: Tighten CI\n\n\nskip-checks: true"
     assert skips_workflows(message)
     assert not has_bracket_directive(message)
+
+
+def test_feeder_neutralizes_ci_directive_in_ticket_title(tmp_path: Path) -> None:
+    feeder, _, github, _ = make_feeder(tmp_path)
+    github.issues["owner/app"] = [issue(42, title="Prevent [skip ci] inheritance")]
+
+    report = feeder.feed_once()
+
+    assert report.errors == 0
+    _, _, message = github.commits[0]
+    assert message == "Start #42: Prevent (skip ci) inheritance\n\n\nskip-checks: true"
+    assert skips_workflows(message)
+    assert not has_bracket_directive(message)
+    [pull] = github.pulls.values()
+    assert pull["title"] == "#42: Prevent (skip ci) inheritance"
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Prevent skip ci inheritance",
+        "[skip-ci]",
+        "[skip cis]",
+        "[ci]",
+        "(skip ci)",
+        "[skip ci",
+        "skip ci]",
+    ],
+)
+def test_start_commit_keeps_near_match_titles_unchanged(title: str) -> None:
+    ticket = issue(42, title=title)
+
+    assert _start_commit_message(ticket) == f"Start #42: {title}\n\n\nskip-checks: true"
+    assert _pull_title(ticket) == f"#42: {title}"
+
+
+@pytest.mark.parametrize(
+    ("ticket", "subject", "pull_title"),
+    [
+        (
+            issue(42, title="Don't [SKIP CI]; keep skip ci, [ci] & case!"),
+            "Start #42: Don't (SKIP CI); keep skip ci, [ci] & case!",
+            "#42: Don't (SKIP CI); keep skip ci, [ci] & case!",
+        ),
+        (
+            replace(issue(7, title="Stop [No Ci] leaks"), tracker="linear", key="ENG-7"),
+            "Start ENG-7: Stop (No Ci) leaks",
+            "ENG-7: Stop (No Ci) leaks",
+        ),
+        (
+            issue(42, title="Nested [[skip actions]]"),
+            "Start #42: Nested [(skip actions)]",
+            "#42: Nested [(skip actions)]",
+        ),
+    ],
+)
+def test_start_commit_keeps_identity_and_text_around_directive(
+    ticket: IntakeIssue, subject: str, pull_title: str
+) -> None:
+    assert _start_commit_message(ticket) == f"{subject}\n\n\nskip-checks: true"
+    assert _pull_title(ticket) == pull_title

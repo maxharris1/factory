@@ -579,15 +579,16 @@ files:
 factory:
   factory-builder/SKILL.md: d48ae837c74af69ff343c1da17d2aeb482662d993c1198d7adf6ac93cab125f1
   factory-qa/SKILL.md: bc70be0c88525f7bc55585c13479b7322f07aca1a860341d3f41d3a9fcb3572c
-  factory-reviewer/SKILL.md: f0d64d3c8a46a0e41d6d4ba563c58d2dda904188e3ae31ca22b2bcd90de05e4b
-  feed-ticket/SKILL.md: adb4b71877c3d17fbb4ca0fbce6f22ff18d83c69cf9a6fa74c67d975a302b6ac
+  factory-reviewer/SKILL.md: 3a72d3ce61dcf13ee01c75a24609541205f161ef3984af6808d35a187b6340d4
+  feed-ticket/SKILL.md: ea4036615955fc8dd6b03bee90622d7cfd69ffe95b8f7f072826ef6de6bfbc31
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
   harness/gemini.md: ef5b8bdd7f11fd914d4b0d401cc3752223d0315902a99abc25aad0fd6d1cf917
-  headless-engineering/SKILL.md: ab341851b0f8c77373522249800048a2bc63fd321d4e0bf7f64bc166ce984338
-  headless-plan/SKILL.md: 5e1c946c46958498decec5109df3681e0809f42de655a6abeba63fed823a3496
-  headless-review/SKILL.md: d2b5780faea43a069b215be648b7bda2e97423aa612affcae07d4a4ef4c336c3
-  orchestrator/SKILL.md: 31eca7b8eb280ed5fb3cce9808a22b829c9a6b1843887f3571a95211a08a1525
+  headless-engineering/SKILL.md: 4319d25fcb274fab643ba87d69e4c00f3020f8fadc824cbdd739957287a94cf1
+  headless-plan/SKILL.md: 4c282bfd2c3fa235f9aec400b9e32e6171c0a90386e13f42fb38a4f9a8e36d5c
+  headless-review/SKILL.md: d2dc95bedf1831153dc1262a224413f40bee51bc965604fe190e3eeedf43dd8d
+  init-project/SKILL.md: 6cd7ca21cc97922a208232f0cdd9fd994c764cfbcbc5ca74fbb6b5d9618cba39
+  orchestrator/SKILL.md: 8272ef7733ef63be373d9ed034a018be200276249d7dccfcfa2152985a0c782b
   verify-factory/SKILL.md: 2e284c85a43f125126c3c39c5050e8f25f6d320ead3beccad5912ed2bd1f2acd
   verify-factory/browser_errors.py: 0d9daee3ebd281780056359f8d5323f09aef608121f5e1e804b4ac416c61f4dc
   verify-factory/features/README.md: 07bd4d060c7018e26578aaa5f757b061d75f7e9eaf44264b4075948167342680

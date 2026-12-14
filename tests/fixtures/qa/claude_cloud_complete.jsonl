@@ -1,0 +1,8 @@
+{"kind":"probe","capability":"app services","ok":true,"detail":"health check passed"}
+{"kind":"probe","capability":"fixture readiness","ok":true,"detail":"seed records readable"}
+{"kind":"probe","capability":"isolated datastore","ok":true,"detail":"lane SQLite database ready"}
+{"kind":"probe","capability":"browser diagnostics","ok":true,"detail":"browser events captured"}
+{"kind":"probe","capability":"artifacts","ok":true,"detail":"evidence written"}
+{"kind":"data","lane":"lane-claude-1","run_id":"run-claude-1","tables":{"items":{"before_rows":0,"after_rows":1,"changed":true}}}
+{"kind":"browser","action":"click","expected":[{"kind":"response","method":"POST","status":201}],"observed":[{"kind":"response","method":"POST","resource_type":"fetch","status":201,"at_ms":42}],"instrumentation":{"response":"measured","requestfailed":"measured","console":"measured","weberror":"unavailable"},"truncated":false,"duration_ms":120,"viewport":{"width":1280,"height":720},"geometry":{"x":10,"y":20,"width":80,"height":30},"smuggled":"drop-me"}
+{"kind":"done"}

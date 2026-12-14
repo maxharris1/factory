@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -227,6 +229,17 @@ def write_lane_evidence(
 ) -> tuple[Path, Path]:
     import tarfile
 
+    qa_storage.check_id(run_id, "run_id")
+    if type(lane_no) is not int or lane_no < 1:
+        raise ValueError("lane_no must be a positive integer")
+    if "run_id" in result and result["run_id"] != run_id:
+        raise ValueError(f"result run_id {result['run_id']!r} does not match {run_id!r}")
+    if "lane" in result and (type(result["lane"]) is not int or result["lane"] != lane_no):
+        raise ValueError(f"result lane {result['lane']!r} does not match {lane_no!r}")
+    commit = result.get("commit")
+    if not isinstance(commit, str) or not _SHA.fullmatch(commit):
+        raise ValueError(f"result commit must be a 40-char lowercase hex sha: {commit!r}")
+
     evidence_dir = Path(evidence_dir)
     evidence_dir.mkdir(parents=True, exist_ok=True)
     artifacts: list[dict[str, object]] = []
@@ -386,7 +399,20 @@ class LocalDockerRunner:
         if not repo_cache.exists():
             repo_cache.parent.mkdir(parents=True, exist_ok=True)
             url = _assert_safe_source(self.config.repo_url_template.format(repo=lane.repo), home=self._home)
-            self._git_ok("clone", "--bare", "--", url, str(repo_cache), timeout=180)
+            staging = Path(tempfile.mkdtemp(dir=repo_cache.parent, prefix=f".{repo_cache.name}."))
+            try:
+                self._git_ok("clone", "--bare", "--", url, str(staging), timeout=180)
+                try:
+                    os.rename(staging, repo_cache)
+                except OSError as exc:
+                    if not (
+                        exc.errno in (errno.EEXIST, errno.ENOTEMPTY)
+                        and not repo_cache.is_symlink()
+                        and repo_cache.is_dir()
+                    ):
+                        raise LaunchFailed(f"failed to publish repo cache {repo_cache}: {exc}") from None
+            finally:
+                _remove(staging)
         lane_refs = f"refs/factory-qa/{container_name_for(lane.lane_id)}"
         refs = [f"{lane_refs}/base", *(f"{lane_refs}/c{index}" for index in range(len(lane.commits)))]
         try:

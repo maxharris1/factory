@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills" / "factory" / "orchestrator" / "SKILL.md"
 PLAYBOOK = "skills/poteto-mode/playbooks/orchestrate.md"
 MAX_LINES = 153
-MAX_BYTES = 18100
+MAX_BYTES = 18500
 
 STALE = (
     r"second[^.|]*(unmet|acceptance-criterion)",
@@ -425,3 +425,30 @@ def test_linear_stop_retries_match_dispatcher_auth_and_cli_scope(
 
     max_decides = collapse(section("When Max decides"))
     assert "Never use Max's login (or Linear user)" in max_decides
+
+
+def test_rough_intake_gives_a_material_gap_one_decision() -> None:
+    outcome = collapse(section("Approved outcome"))
+    for phrase in (
+        "material product gap gets one decision",
+        "Reuse an existing ruling",
+        "never re-ask it",
+        "link the duplicate",
+        "post no brief or `orch:go`",
+    ):
+        assert phrase in outcome, phrase
+
+
+def test_new_slices_reuse_feed_ticket_and_keep_obligations() -> None:
+    outcome = collapse(section("Approved outcome"))
+    assert "`skills/factory/feed-ticket/SKILL.md` autonomous mode" in outcome
+    for obligation in ("criteria", "exclusions", "risk", "dependencies", "rulings"):
+        assert obligation in outcome, obligation
+    for name in ("Stalled ticket", "Follow-up triage"):
+        assert "Approved outcome" in section(name), name
+
+
+def test_live_operations_question_stays_with_the_driver() -> None:
+    outcome = collapse(section("Approved outcome"))
+    assert "live-operations question stays with the driver" in outcome
+    assert "never file it as a ticket, route it to a worker or ask Max a product question" in outcome

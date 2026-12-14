@@ -36,7 +36,7 @@ from tests.dashboard_test_support import (
     run_harness,
 )
 from tests.test_dashboard_mc_browser import _open_story, _story_chrome, _story_rerendered
-from tests.test_qa_dashboard_lane import boot, free_port, ready_url
+from tests.test_qa_dashboard_lane import boot, ready_url
 
 WHO = {"script", "claude", "codex", "cursor", "gemini", "grok", "human"}
 
@@ -240,7 +240,7 @@ def _story_view(tmp_path: Path, snapshot: dict, address: str) -> str:
 @pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
 def test_ended_run_ask_in_signed_in_qa_lane(tmp_path: Path) -> None:
     chrome = _Chrome(tmp_path / "profile")
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         url = ready_url(process)
         _open(chrome, url + "inbox-acts/", "document.querySelector('#inbox-acts-comments')")

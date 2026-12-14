@@ -64,14 +64,17 @@ def root(connection: sqlite3.Connection) -> Path | None:
     return None
 
 
-def split(detail: str | None) -> tuple[str | None, dict[str, object] | None]:
+def split(detail: str | None, *, preserve_prompt_cost: bool = False) -> tuple[str | None, dict[str, object] | None]:
     data = as_object(detail)
     if data is None:
         return detail, None
-    marked = data.pop(MARKER, None) is not None
+    changed = data.pop(MARKER, None) is not None
+    if not preserve_prompt_cost and "prompt_cost" in data:
+        del data["prompt_cost"]
+        changed = True
     spill = {key: data.pop(key) for key in SPILLED if key in data}
     if not spill:
-        return (_dump(data) if marked else detail), None
+        return (_dump(data) if changed else detail), None
     data[MARKER] = sorted(spill)
     return _dump(data), spill
 
@@ -109,6 +112,18 @@ def load_row(connection: sqlite3.Connection, job_id: str, detail: str | None) ->
     return load(root(connection), job_id, detail)
 
 
+def prompt_inputs(connection: sqlite3.Connection, job_id: str) -> dict[str, object] | None:
+    row = connection.execute("SELECT detail FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is None:
+        return None
+    data = as_object(row[0]) or {}
+    spilled = data.get(MARKER)
+    if isinstance(spilled, list) and "prompt_cost" in spilled:
+        data = _spilled(root(connection), job_id)
+    inputs = data.get("prompt_cost")
+    return inputs if isinstance(inputs, dict) and inputs.get("job_id") == job_id else None
+
+
 def spill_existing(connection: sqlite3.Connection) -> int:
     directory = root(connection)
     moved = 0
@@ -124,7 +139,7 @@ def spill_existing(connection: sqlite3.Connection) -> int:
             data = as_object(detail)
             if data is None or MARKER in data:
                 continue
-            slim, spill = split(detail)
+            slim, spill = split(detail, preserve_prompt_cost=True)
             if spill is None:
                 continue
             write(directory, str(job_id), spill)

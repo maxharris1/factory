@@ -34,6 +34,7 @@ from lib.commands.common import (
 )
 from lib.commands.config import (
     _check_config,
+    _check_ticket,
     _doctor,
     _install_skills,
 )
@@ -101,11 +102,12 @@ usage: orch <command> [options]
 commands:
   check-config     validate orch.yml, machines.yml and factory.md
   check-handoff    validate a local handoff body against a job
+  check-ticket     read-only preflight preview of a ticket draft against trusted settings
   install-skills   install the pinned pstack and router skills
   doctor           canary the pinned poteto-mode skill
   doctor-runtime   check PyYAML, markdown-it-py and the shared dispatcher database
   eval-report      weekly eval report from a local log directory
-  eval-corpus      export a labeled corpus or score offline classifier predictions
+  eval-corpus      export a labeled corpus or cohort, or score offline classifier predictions
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
@@ -162,6 +164,18 @@ check-handoff [--job-id ID] --file PATH|- [--db PATH] [--brief PATH]
   when valid, prints each defect to stderr and exits 1 when invalid, or exits
   2 on usage, metadata or read errors.
 
+check-ticket --repo OWNER/NAME --draft PATH|- [--title TEXT] [--label LABEL ...]
+             [--orch PATH] [--factory PATH] [--checkout PATH]
+             [--features-dir PATH] [--json]
+  Preview what the backlog feeder will parse and decide for a local ticket
+  draft (file or stdin with -) against trusted project settings, without
+  touching live issues, credentials or orch.db. Resolves factory.md and the
+  qa.verify feature map from orch.yml's factory_ref in --checkout (or the
+  matching local checkout), or from explicit --factory and --features-dir.
+  --json prints the same preview fields as a sorted JSON object. Exits 0
+  when there are no defects, 1 when defects are reported (still printing
+  the preview), and 2 on usage, config or read errors.
+
 install-skills [--home PATH] [--project PATH] [--cloud] [--allow-unstable-checkout]
                [--remove-claude-extras]
   Symlink each pinned skill into ~/.claude/skills, ~/.agents/skills,
@@ -205,6 +219,17 @@ eval-corpus export --db PATH [--since TIME] [--until TIME] [--repo PATH]
   --repo fills files and a missing summary from read-only git show, and
   also mines git log for Revert commits and 7-day same-file fix commits.
 
+eval-corpus cohort --db PATH [--since TIME] [--until TIME] [--cutoff TIME]
+                   --out PATH
+  Freeze a benchmark cohort from an orch.db snapshot opened read-only:
+  one JSON object recording the pinned baseline revision, window,
+  maturity cutoff (default --until or the latest transition), inclusion
+  rules and adjudication source, then one record per shipped ticket in
+  id order with project, work type, risk, merged revision, the first
+  job's factory, skills and brief revisions, and QA results reported by
+  the ship. Evidence after the cutoff is ignored, and an outcome the
+  cutoff has not settled is labeled unknown.
+
 eval-corpus score --corpus PATH --predictions PATH [--min-recall FLOAT]
                   [--max-fp-rate FLOAT] [--json]
   Score JSONL predictions ({"id", "flagged"}) against a JSONL corpus
@@ -238,13 +263,16 @@ qa upkeep-complete PASS_ID --result {clean,blocked,changed} --report TEXT [--cor
   Record the result. A changed result requires a PR number in the pass's
   repository. The pass stays open until the poller sees that PR close or merge.
 
-qa smoke --repo OWNER/NAME --runner NAME [--orch PATH]
+qa smoke --repo OWNER/NAME --runner NAME [--orch PATH] [--probe-project CHECKOUT]
   Check a host is ready for Live App QA before any real run: the project
   has a qa_storage entry, the runner answers a ping, the evidence root
   exists, and a synthetic result.json can be written and read back where
   the dashboard reads lane evidence. Removes everything it wrote, never
   creates the evidence root, posts no GitHub comment, signs no link and
   launches no lane. Prints one ok/fail line per check; exits 1 if any fail.
+  With --probe-project, run setup, boot, health and fixture loading from
+  CHECKOUT's committed HEAD in a disposable local-docker container. Enable
+  qa in factory.md and prepare the image locally. Only loopback is available.
 
 qa sweep --repo OWNER/NAME [--orch PATH] [--dry-run]
   Delete objects under qa/<name>/ in the project's qa_storage bucket whose
@@ -775,6 +803,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_check_config, argv[1:])
     if argv[0] == "check-handoff":
         return _call(check_handoff_command, argv[1:])
+    if argv[0] == "check-ticket":
+        return _call(_check_ticket, argv[1:])
     if argv[0] == "install-skills":
         return _call(_install_skills, argv[1:])
     if argv[0] == "doctor":

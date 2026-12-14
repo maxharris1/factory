@@ -41,6 +41,12 @@ PROOF_EXAMPLE = """## Proof
   ```
   <doctor output>
   ```"""
+_BASELINE = {
+    "bug-fix": "the reproduction that fails before your change",
+    "feature": "the behavior before your change",
+    "perf-issue": "the baseline measurement before your change",
+    "refactoring": "the behavior you pinned before your change",
+}
 _PRINT_MODE = {"claude-bot": " Print mode stops background tasks after your last turn, and unpushed work is lost."}
 
 
@@ -71,13 +77,27 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
             *builder_notes(job, facts),
         ),
         (
-            "The ready names the pushed head and each criterion's test or command with its output.",
+            "The ready names the pushed head and each criterion's test or command with its output. "
+            f"It leads with {_BASELINE[facts['ticket_type'] or 'feature']}, the observed delta after it "
+            "and each risk you leave unresolved.",
+            *(
+                ["Open the binding design reference under `### Design reference`, compare your result with it, "
+                 "and name each gap in the ready."]
+                if _has_design_ref(facts["ticket_text"].brief)
+                else []
+            ),
             *proof_lines(detail_of(job), factory_root),
         ),
     )
 
 
-def builder_notes(job: Job, facts: dict, *, show_decided: bool = True) -> list[str]:
+def _has_design_ref(brief: str | None) -> bool:
+    from lib.feeder.template import parse_brief_design_refs
+
+    return bool(brief and parse_brief_design_refs(brief))
+
+
+def builder_notes(job: Job, facts: dict, *, show_decided: bool = True, run_pre_ready: bool = True) -> list[str]:
     if facts["no_ci_base"] and facts["local_gate"]:
         spec = facts["local_gate"]
         gate = (
@@ -100,11 +120,12 @@ def builder_notes(job: Job, facts: dict, *, show_decided: bool = True) -> list[s
     ]
     if facts["pre_ready"] is not None:
         spec = facts["pre_ready"]
+        instruction = "Run it yourself before you post." if run_pre_ready else "Do not run the whole suite yourself."
         notes.append(
             f"Before `ready` counts, the factory runs {command_code(spec.command)} (timeout {spec.timeout_seconds}s) "
             "in a fresh checkout of the head you name, without anything uncommitted or untracked "
             "and without your installed dependencies or generated files. `ready` is not accepted "
-            "until it passes at the pushed head. Run it yourself before you post."
+            f"until it passes at the pushed head. {instruction}"
         )
     detail = detail_of(job)
     notes.extend(
@@ -135,6 +156,8 @@ def proof_lines(detail: dict[str, object], factory_root: str | None = None) -> l
         return []
     return [
         "The ready's `## Proof` section has one entry for each criterion id below.",
+        "Give each entry the smallest check that decides it: a runnable command and its output, "
+        "or `unverified` where the shape below allows. Do not restate the ticket or wait on CI.",
         *(
             f"- {item.id} ({item.kind})"
             + (

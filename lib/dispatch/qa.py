@@ -20,6 +20,7 @@ from lib import job_detail
 from lib.approver_commands import SlashQa, SlashQaWaive
 from lib.dispatch.constants import ORCHESTRATOR, PAUSE_CLEARS, REJECTED_QA_NO_SCENARIOS, TERMINAL_STATES
 from lib.dispatch.helpers import (
+    _accepted_approve,
     _comment_link,
     _comment_order,
     _evidence_job_owns_handoff,
@@ -376,6 +377,8 @@ class QaPort(Protocol):
 
     def _generation(self, repo: str, ticket_id: str) -> int: ...
 
+    def _handled_outcome(self, ticket: TrackedTicket, comment_id: str) -> str | None: ...
+
     def _is_handled(self, ticket: TrackedTicket, comment_id: str) -> bool: ...
 
     def _mark_handled(
@@ -404,6 +407,8 @@ class QaPort(Protocol):
     ) -> tuple[bool, Comment | None]: ...
 
     def _record_job_event_once(self, job: Job, event: str, detail: str) -> None: ...
+
+    def _registered_review_head(self, ticket: TrackedTicket, approved_head: str) -> str: ...
 
     def _trusted(
         self,
@@ -1388,13 +1393,19 @@ class QaCoordinator:
             if state is not None and state["workflow_state"] in TERMINAL_STATES:
                 return
         for row in passed:
-            approve = self._approving_verdict(ticket, row["head"])
-            if approve is None:
+            approves = self._approving_verdicts(ticket, row["head"])
+            if not approves:
                 continue
             if self.evidence(ticket, row["comment_id"]).evidence_url is None:
                 continue
+            approve = approves[0]
+            if self._evidence_checked(ticket, approve.id, row["head"], row["comment_id"]):
+                continue
             with self.connect() as connection:
-                if _approving_carried(connection, ticket, approve.id, row["comment_id"]):
+                if any(
+                    _approving_carried(connection, ticket, item.id, row["comment_id"])
+                    for item in approves[1:]
+                ):
                     continue
             review_round = _round_number(parse_comment(approve.body).as_dict().get("round")) or 1
             try:
@@ -1408,7 +1419,8 @@ class QaCoordinator:
             except RouteError:
                 continue
 
-    def _approving_verdict(self, ticket: TrackedTicket, head: str) -> Comment | None:
+    def _approving_verdicts(self, ticket: TrackedTicket, head: str) -> list[Comment]:
+        found: list[Comment] = []
         for comment in sorted(ticket.comments, key=_comment_order, reverse=True):
             if comment.edited_at is not None:
                 continue
@@ -1419,17 +1431,29 @@ class QaCoordinator:
             if (
                 fields["kind"] == "verdict"
                 and fields.get("verdict") == "APPROVE"
-                and fields.get("head") == head
                 and not _is_evidence_check_approve(fields)
                 and self.port._trusted_reviewer(ticket, comment, fields)
+                and self._approves_head(ticket, fields.get("head"), head)
+                and _accepted_approve(self.port._handled_outcome(ticket, comment.id))
             ):
                 with self.connect() as connection:
                     if _evidence_job_owns_handoff(
                         connection, ticket.repo, ticket.ticket_id, comment.id
                     ):
                         continue
-                return comment
-        return None
+                found.append(comment)
+        return found
+
+    def _approves_head(self, ticket: TrackedTicket, approved: str | None, head: str) -> bool:
+        if not approved:
+            return False
+        try:
+            return self.port._registered_review_head(ticket, approved) == head
+        except ValueError:
+            return False
+
+    def _approving_verdict(self, ticket: TrackedTicket, head: str) -> Comment | None:
+        return next(iter(self._approving_verdicts(ticket, head)), None)
 
     def record_unhandled(self, ticket: TrackedTicket) -> None:
         for comment in ticket.comments:

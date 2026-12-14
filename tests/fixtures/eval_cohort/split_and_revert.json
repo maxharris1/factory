@@ -1,0 +1,95 @@
+{
+  "adjudication": "post-ship follow-ups, main fixes, shipped_outcomes and overruled review findings",
+  "baseline_revision": "1f05a0da589bd2fe1de0247a6b6f2e7caa01f91f",
+  "cutoff": "2026-01-09T00:00:00Z",
+  "inclusion": [
+    "first merged or done transition (handed-off on aut0-code/aut0) inside the window and at or before the cutoff",
+    "split parents and abandoned feeder items are administrative closures, not delivery",
+    "outcome evidence and QA results after the cutoff are ignored; inputs are taken at or before the ship",
+    "revision is the merged head only when the ship is the merge; work type and risk only when the feeder row was last refreshed by the ship; otherwise unknown",
+    "an outcome not settled by the cutoff is unknown (immature); with no feeder observation of its project after it settled and at or before the cutoff, unknown (missing); a regression known only from a recorded outcome, follow-up or main-fix head not dated at or before the cutoff makes it unknown (undated)",
+    "a feeder row last refreshed after the cutoff has an unknown title, kind and touches, so an outcome it could settle as a follow-up or as a closer file overlap is unknown (undated)"
+  ],
+  "maturity_seconds": 604800,
+  "records": [
+    {
+      "brief_template_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "factory_revision": "1f05a0da589bd2fe1de0247a6b6f2e7caa01f91f",
+      "id": "maxharris1/factory#20",
+      "label": "positive",
+      "project": "maxharris1/factory",
+      "qa": [
+        "PARTIAL"
+      ],
+      "revision": "4f2a9c1e7b3d5a60c8e1f2a3b4c5d6e7f8091a2b",
+      "risk": "low",
+      "shipped_at": "2026-01-01T00:00:00Z",
+      "skills_lock_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "source": "revert",
+      "ticket_id": "20",
+      "work_type": "feature"
+    },
+    {
+      "brief_template_hash": "unknown",
+      "factory_revision": "unknown",
+      "id": "maxharris1/factory#31",
+      "label": "negative",
+      "project": "maxharris1/factory",
+      "qa": [],
+      "revision": null,
+      "risk": "low",
+      "shipped_at": "2026-01-01T00:00:00Z",
+      "skills_lock_sha": "unknown",
+      "source": "clean-shipped",
+      "ticket_id": "31",
+      "work_type": "feature"
+    },
+    {
+      "brief_template_hash": "unknown",
+      "factory_revision": "unknown",
+      "id": "maxharris1/factory#32",
+      "label": "negative",
+      "project": "maxharris1/factory",
+      "qa": [],
+      "revision": null,
+      "risk": "medium",
+      "shipped_at": "2026-01-01T00:00:01Z",
+      "skills_lock_sha": "unknown",
+      "source": "clean-shipped",
+      "ticket_id": "32",
+      "work_type": "bug-fix"
+    },
+    {
+      "brief_template_hash": "unknown",
+      "factory_revision": "unknown",
+      "id": "maxharris1/factory#33",
+      "label": "unknown",
+      "project": "maxharris1/factory",
+      "qa": [],
+      "revision": null,
+      "risk": "low",
+      "shipped_at": "2026-01-06T00:00:00Z",
+      "skills_lock_sha": "unknown",
+      "source": "immature",
+      "ticket_id": "33",
+      "work_type": "feature"
+    },
+    {
+      "brief_template_hash": "unknown",
+      "factory_revision": "unknown",
+      "id": "maxharris1/factory#34",
+      "label": "unknown",
+      "project": "maxharris1/factory",
+      "qa": [],
+      "revision": null,
+      "risk": "low",
+      "shipped_at": "2026-01-04T00:00:00Z",
+      "skills_lock_sha": "unknown",
+      "source": "immature",
+      "ticket_id": "34",
+      "work_type": "feature"
+    }
+  ],
+  "since": "2026-01-01T00:00:00Z",
+  "until": "2026-01-08T00:00:00Z"
+}
