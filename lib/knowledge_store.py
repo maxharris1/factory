@@ -511,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--to", type=int)
     args = parser.parse_args(argv)
     try:
-        conn = sqlite3.connect(f"file:{args.db}?mode=rw", uri=True, timeout=2.0)
+        conn = sqlite3.connect(f"{Path(args.db).resolve().as_uri()}?mode=rw", uri=True, timeout=2.0)
     except sqlite3.OperationalError as error:
         print(f"error: {args.db}: {error}", file=sys.stderr)
         return 1
