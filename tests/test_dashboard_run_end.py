@@ -178,7 +178,7 @@ def test_ask_head_action_reads_the_head_and_keeps_the_button_on_refusal(tmp_path
     snapshot["tickets"][0].update(state="awaiting-ok", wait={"why": "awaiting-ok", "comment_id": "123"}, actions=["ok"])
     api = {**SIGNED_IN, "/api/head": {"status": 200, "body": {"head": "c" * 40}},
            "/api/act": {"status": 403, "body": {"error": "not-approver"}}}
-    out = _ended(tmp_path, snapshot, ASK_URL, [["click", {"button": "Merge OK"}], ["settle", None], END], api)
+    out = _ended(tmp_path, snapshot, ASK_URL, [["click", {"button": "Merge OK", "cls": "re-open"}], ["settle", None], END], api)
     assert [s["post"] for s in out["steps"] if "post" in s] == [
         {"repo": "maxharris1/cleffy", "pr": 40},
         {"repo": "maxharris1/cleffy", "ticket_id": "40", "action": "ok", "head": "c" * 40,
@@ -350,3 +350,27 @@ def test_the_sign_in_lane_seeds_an_ended_run_on_a_ticket_without_a_pr(tmp_path: 
     assert len(ended) == 2 and all(e["heading"] == "How this run ended" for e in ended)
     assert [e["buttons"] for e in ended] == [["Requeue", "Close", "Hand off"]] * 2
     assert not [u for u in out["asks"] if u.startswith("/api/ask")]
+
+
+def test_band_and_run_end_share_pending_and_posted_state_for_same_wait(tmp_path: Path) -> None:
+    snapshot = _ask_snapshot(tmp_path)
+    api = {**SIGNED_IN, "/api/act": {"status": 200, "body": {}}}
+    band_first = _ended(tmp_path / "band", snapshot, ASK_URL, [
+        ["click", {"cls": "tb-wait"}],
+        ["click", {"attr": {"data-band-act": "close"}}],
+        ["settle", None],
+        ["click", {"button": "Close", "cls": "re-open"}],
+        ["settle", None],
+        END,
+    ], api)
+    assert band_first["asks"].count("/api/act") == 1
+
+    end_first = _ended(tmp_path / "end", snapshot, ASK_URL, [
+        ["click", {"button": "Close", "cls": "re-open"}],
+        ["settle", None],
+        ["click", {"cls": "tb-wait"}],
+        ["click", {"attr": {"data-band-act": "close"}}],
+        ["settle", None],
+        END,
+    ], api)
+    assert end_first["asks"].count("/api/act") == 1
