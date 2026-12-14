@@ -298,6 +298,8 @@ def _defuse_gate_lines(text: str) -> str:
 SPLIT_LIMIT = 4_000
 SLICE_SECTIONS = ("Design & UX Specification", "Behavioral Contracts & Invariants", "Context & Anchors")
 INHERITED_LIMIT = 9_000
+SPLIT_DEPENDS_WORST = 9_999_999
+"""The largest `Depends on:` issue a slice is sized for, so its sections do not depend on the numbers filed."""
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
 _SPLIT_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*?)\s*$")
 _SPLIT_CRITERION = re.compile(r"ac-\w+:", re.IGNORECASE)
@@ -630,7 +632,9 @@ def split_issue(
         f"{excluded_section}"
         f"## Acceptance criteria\n\n{criteria}\n{estimate}{split_marker(comment_id, number)}"
     )
-    inherited = _inherited_sections(issue, part.sections, sections, BODY_LIMIT - len(head) - len(tail))
+    worst = ", ".join(f"#{SPLIT_DEPENDS_WORST}" for _ in depends_on) or "none"
+    room = BODY_LIMIT - len(head) - len(tail) - (len(worst) - len(depends))
+    inherited = _inherited_sections(issue, part.sections, sections, room)
     body = head + inherited + tail
     return (part.title or f"Part {number} of #{issue}")[:256], body
 

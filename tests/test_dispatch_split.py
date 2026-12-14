@@ -1595,7 +1595,7 @@ def test_validation_and_filing_render_the_same_child_contract(
 
     def record(*args, **kwargs):
         title, body = render(*args, **kwargs)
-        if not kwargs["depends_on"]:
+        if 300 not in kwargs["depends_on"]:
             rendered.add(body)
         return title, body
 
@@ -1605,7 +1605,7 @@ def test_validation_and_filing_render_the_same_child_contract(
     first, second = (body for _, body, _ in flow.actions.issues.values())
     assert parse_intake(second, ()).goal == ("Restore the fixture.",)
     assert "Depends on: #300\n" in second
-    assert rendered == {first, second.replace("Depends on: #300\n", "Depends on: none\n")}
+    assert rendered == {first, second.replace("Depends on: #300\n", "Depends on: #9999999\n")}
 
 
 @pytest.mark.parametrize("field", ["Ship both halves.", "Other changes.", "lib/a.py"])

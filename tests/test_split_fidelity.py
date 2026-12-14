@@ -7,7 +7,7 @@ from collections.abc import Callable
 import pytest
 
 from lib.evidence.criteria import numbered
-from lib.feeder.template import IntakeTemplate, parse_intake
+from lib.feeder.template import BODY_LIMIT, IntakeTemplate, parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.followups import SplitPart, _defuse_gate_lines, slice_sections, split_dependencies, split_issue, split_parts
 from tests.test_dispatch_split import DesignSplitFlow, _two_part_plan
@@ -293,6 +293,17 @@ def test_noted_section_without_scope_files_both_slices(tmp_path):
     plan = _two_part_plan("- ac-1: Write A in `lib/a.py`.", "- ac-2: Write B in `lib/b.py`.")
     assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
     assert len(flow.actions.issues) == 2
+
+
+@pytest.mark.parametrize("goal_length", [11_586, 11_587, 11_588, 11_589])
+def test_dependent_slice_near_the_cap_notes_a_section_instead_of_rejecting_the_split(tmp_path, goal_length):
+    flow = DesignSplitFlow(tmp_path, issue_body=_spec_parent("x" * 8_000, "", "", goal="g" * goal_length))
+    plan = _two_part_plan("- ac-1: Write A in `lib/a.py`.", "Scope: Second change.\n- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert len(flow.actions.issues) == 2
+    second = flow.actions.issues[301][1]
+    assert "Depends on: #300\n" in second and len(second) < BODY_LIMIT
+    assert "(Design & UX Specification is in the parent ticket #1117)" in second
 
 
 def test_split_whose_slice_cannot_fit_the_feeder_cap_is_rejected(tmp_path):

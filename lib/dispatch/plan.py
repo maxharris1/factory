@@ -31,6 +31,7 @@ from lib.dispatch.types import (
 from lib.factory_md import effective_estimate, padded_estimate, padding_text
 from lib.feeder_gates import FILE_PATH, matches_at_or_under, parse_gate_lines, path_matches, path_tokens
 from lib.followups import (
+    SPLIT_DEPENDS_WORST,
     SplitPart,
     _split_write_set,
     _ungated,
@@ -918,11 +919,6 @@ def _child_contract_defect(
     return None
 
 
-def _depends_reserve(depends: tuple[int, ...]) -> int:
-    """How much longer the filed `Depends on:` line can be than the validated `none`, for issues under 10**7."""
-    return len(", ".join("#9999999" for _ in depends)) - len("none") if depends else 0
-
-
 @dataclass(frozen=True)
 class _SplitCheck:
     parts: tuple[SplitPart, ...] = ()
@@ -965,13 +961,13 @@ def _intake_split(
             comment_id=comment_id,
             number=number,
             part=part,
-            depends_on=(),
+            depends_on=(SPLIT_DEPENDS_WORST,) * len(depends[number - 1]),
             journeys=journeys[number - 1],
             design_refs=design_refs,
         )
         child = parse_intake(body, (ticket.intake_label,))
-        if (length := len(body) + _depends_reserve(depends[number - 1])) >= BODY_LIMIT:
-            defect = f"too-long: {length} characters, the feeder cuts at {BODY_LIMIT}"
+        if len(body) >= BODY_LIMIT:
+            defect = f"too-long: {len(body)} characters, the feeder cuts at {BODY_LIMIT}"
         elif child.defects:
             codes = ", ".join(defect.code for defect in child.defects)
             reasons = "; ".join(defect.reason for defect in child.defects)
