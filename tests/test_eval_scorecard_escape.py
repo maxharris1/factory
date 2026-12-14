@@ -89,14 +89,14 @@ def test_escape_pct_is_none_without_ticket_transitions(tmp_path: Path) -> None:
 def test_escape_pct_renders_in_text_and_json(tmp_path: Path) -> None:
     metrics = build_metrics(_snapshot(tmp_path), since=SINCE, until=UNTIL)
 
-    assert render_metrics(metrics).endswith(
+    assert (
         "merged PRs with follow-ups\nnone\n"
         "model scorecard escape_pct\n"
         "build claude unknown unknown 100.0\n"
         "build cursor unknown unknown -\n"
         "build gemini unknown unknown 50.0\n"
-        "review codex unknown unknown 50.0\n"
-    )
+        "review codex unknown unknown 50.0\nwork per delivered outcome\n"
+    ) in render_metrics(metrics)
     rows = json.loads(render_metrics_json(metrics))["model_scorecard"]
     assert [list(row) for row in rows] == [OLD_KEYS + ["escape_pct"]] * 4
     assert [(row["harness"], row["jobs"], row["tickets"], row["escape_pct"]) for row in rows] == [

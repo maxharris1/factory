@@ -1,0 +1,2093 @@
+from __future__ import annotations
+
+import builtins
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from lib.factory_md import FactoryConfig, QaConfig, QaLane, QaRunner
+from lib.feeder import BODY_LIMIT, parse_intake, plan_mode_for
+from lib.feeder.template import ui_surface_warnings
+from lib.feeder_gates import Ref, parse_gate_lines
+from lib.journeys import FeatureJourney, FeatureMap, Journey
+from lib.proof import required as proof_required
+from lib.ticket_check import (
+    TITLE_LIMIT,
+    TicketPreview,
+    preview_ticket,
+)
+
+REPO = "maxharris1/factory"
+
+UI_SLICE_DRAFT = """\
+Risk: low
+Plan first: no
+Depends on: #12, maxharris1/other#34
+Conflicts with: #19
+Touches: lib/dashboard_pages/inbox.py, lib/dashboard_pages/layout.py, lib/dashboard_static/mc.css, tests/test_inbox.py
+Features: dashboard-inbox-order, new:inbox-empty
+Design ref: https://claude.ai/public/artifacts/example-inbox-empty, assets/inbox-empty.svg
+
+## Goal
+Show an actionable empty state on the Mission Control Inbox when no items await human action.
+
+## Design & UX Specification
+- Empty state card renders at desktop and mobile (<768px) viewports without horizontal overflow.
+
+## Context & Anchors
+- `lib/dashboard_pages/inbox.py:42` renders the inbox container.
+
+## Acceptance criteria
+- When zero inbox items exist, the rendered HTML contains heading "Inbox clear".
+- qa(dashboard-inbox-order): With an empty inbox, the Inbox page displays "Inbox clear" and links to `/floor`.
+- qa: The new empty state remains visible after reloading the page.
+- ops: Restart the dashboard preview process after deploying the static CSS bundle.
+
+## Out of scope
+- Filtering or snoozing inbox items.
+"""
+
+BUG_DRAFT = """\
+Type: bug-fix
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/feeder/template.py, tests/test_feeder_template.py
+
+## Goal
+Stop dropping wrapped list lines when an acceptance criterion spans two lines.
+
+## Acceptance criteria
+- Wrapped continuation lines stay attached to their acceptance criterion.
+- Existing single-line criteria parse identically.
+
+## Out of scope
+- Changing heading levels or section names.
+"""
+
+OPERATOR_ONLY_DRAFT = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: ops/deploy.sh
+
+## Goal
+Rotate the webhook signing secret on the production host.
+
+## Acceptance criteria
+- ops: Rotate the webhook signing secret on the box.
+- Restart the worker daemon after updating the secret.
+"""
+
+ISSUE_2704_DRAFT = """\
+Risk: high
+Plan first: no
+Depends on: #2702, #2703
+Touches: lib/feeder.py, lib/brief/common.py, docs/decisions/204-intake-template.md, tests/test_feeder_template.py
+
+## Goal
+Ensure planning-session research (`file:line` anchors, invariants, design links) survives intake cleanly into builder/reviewer briefs via `## Context & Anchors`, and flag missing `## Out of scope` on `Risk: high` tickets so reviewers don't creep scope.
+
+## Context & Anchors
+- `lib/feeder.py:571` (`parse_intake()`) currently parses `Acceptance criteria`, `Assumed environment`, and `Out of scope` (`docs/decisions/204-intake-template.md:60-66`), warning only when an unbounded quantifier appears without `Out of scope`.
+- 7-day telemetry: `57` human `"Overrule the finding"` clicks were largely scope-creep findings where ticket boundaries or prior research anchors were absent from the brief.
+
+## Acceptance criteria
+- ac-1: `lib/feeder.py` (`parse_intake()`) parses an optional `## Context & Anchors` section (levels 2-4, list items or paragraphs, identical heading rules to `## Out of scope`) and passes it cleanly into the rendered brief right before `## Acceptance criteria` (never refusing tickets that omit it).
+- ac-2: On `Risk: high` tickets with no `## Out of scope` section, `parse_intake()` emits a clear entry under `### Intake warnings` prompting for explicit scope boundaries (non-refusing warning, preserving existing unbounded-quantifier warnings).
+- ac-3: `docs/decisions/204-intake-template.md` records both additions cleanly, and unit tests in `tests/test_feeder_template.py` verify `## Context & Anchors` preservation and `Risk: high` missing-`Out of scope` warning behavior.
+
+## Out of scope
+- Hard-refusing tickets for missing `## Context & Anchors` or `## Out of scope` (keep backwards-compatible warnings).
+- Changing Linear or GitHub GraphQL/REST transport code in `lib/intake_live.py`.
+"""
+
+
+def _factory(
+    *,
+    tickets: str = "github",
+    verify: str | None = "verify-factory",
+    qa_paths: tuple[str, ...] = (),
+    gate: str = "report",
+    fixtures_load: str | None = None,
+    qa_enabled: bool = True,
+) -> FactoryConfig:
+    qa = (
+        QaConfig(
+            runners=(QaRunner("local-docker", "default"),),
+            lane=QaLane(boot="python3 -m http.server", base_url="http://127.0.0.1:8000"),
+            profile="none",
+            gate=gate,
+            paths=qa_paths,
+            fixtures_load=fixtures_load,
+            verify=verify,
+        )
+        if qa_enabled and (verify is not None or qa_paths or fixtures_load is not None or gate != "report")
+        else None
+    )
+    return FactoryConfig(
+        base_branch="main",
+        tickets=tickets,
+        builder_harness="claude",
+        reviewer_harness="codex",
+        rounds_low=1,
+        rounds_high=3,
+        verify="verify-factory",
+        ship="handoff",
+        skills=(),
+        qa=qa,
+    )
+
+
+def _assert_parser_parity(
+    body: str,
+    *,
+    repo: str = REPO,
+    labels: tuple[str, ...] = (),
+    head: str | None = None,
+    factory: FactoryConfig | None = None,
+    feature_ids: tuple[str, ...] | None = None,
+) -> TicketPreview:
+    preview = preview_ticket(
+        body,
+        repo=repo,
+        labels=labels,
+        head=head,
+        factory=factory,
+        feature_ids=feature_ids,
+    )
+    template = parse_intake(body, labels, head=head)
+    gates = parse_gate_lines(body, repo)
+    expected_plan_mode = (
+        "none"
+        if "factory:main-fix" in {label.lower() for label in labels}
+        else plan_mode_for(body, template.plan_first, risk=template.risk or "low")
+    )
+    expected_proof = proof_required(body)
+
+    assert preview.risk == template.risk
+    assert preview.risk_source == template.risk_source
+    assert preview.plan_first == template.plan_first
+    assert preview.plan_mode == expected_plan_mode
+    assert preview.start_state == ("building" if expected_plan_mode == "none" else "planning")
+    assert preview.ticket_type == template.ticket_type
+    assert preview.paths == tuple(sorted(gates.touches))
+    assert preview.dependencies == tuple(sorted(gates.blocked_by, key=Ref.sort_key))
+    assert preview.conflicts == tuple(sorted(gates.conflicts_with, key=Ref.sort_key))
+    assert preview.journeys == template.journeys
+    assert preview.design_refs == template.design_refs
+    assert tuple((c.id, c.owner, c.journeys) for c in preview.builder_criteria) == tuple(
+        (item.id, item.kind, item.journeys) for item in expected_proof
+    )
+    assert tuple(c.text for c in preview.operator_criteria) == template.ops_criteria
+    assert all(c.id is None and c.owner == "operator" and c.journeys == () for c in preview.operator_criteria)
+    return preview
+
+
+def test_ui_slice_draft_matches_existing_parsers() -> None:
+    preview = _assert_parser_parity(
+        UI_SLICE_DRAFT,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+        feature_ids=("dashboard-inbox-order",),
+    )
+
+    assert preview.ok is True
+    assert preview.intake_accepted is True
+    assert preview.risk == "low"
+    assert preview.plan_mode == "light"
+    assert preview.start_state == "planning"
+    assert preview.paths == (
+        "lib/dashboard_pages/inbox.py",
+        "lib/dashboard_pages/layout.py",
+        "lib/dashboard_static/mc.css",
+        "tests/test_inbox.py",
+    )
+    assert preview.dependencies == (
+        Ref("github", "maxharris1/factory", "12"),
+        Ref("github", "maxharris1/other", "34"),
+    )
+    assert preview.conflicts == (Ref("github", "maxharris1/factory", "19"),)
+    assert preview.journeys == (
+        Journey("dashboard-inbox-order", new=False),
+        Journey("inbox-empty", new=True),
+    )
+    assert [(c.id, c.owner, c.journeys) for c in preview.criteria] == [
+        ("ac-1", "review", ()),
+        ("ac-2", "qa", ("dashboard-inbox-order",)),
+        ("ac-3", "qa", ("dashboard-inbox-order", "inbox-empty")),
+        (None, "operator", ()),
+    ]
+    assert preview.defects == ()
+    assert preview.warnings == ()
+
+
+def test_bug_draft_matches_existing_parsers_and_label_overrides() -> None:
+    preview = _assert_parser_parity(BUG_DRAFT, labels=("bug",))
+    assert preview.ok is True
+    assert preview.risk == "low"
+    assert preview.ticket_type == "bug-fix"
+    assert preview.effective_type == "bug-fix"
+    assert preview.plan_mode == "none"
+    assert preview.start_state == "building"
+    assert preview.paths == ("lib/feeder/template.py", "tests/test_feeder_template.py")
+    assert preview.dependencies == ()
+    assert preview.conflicts == ()
+    assert [(c.id, c.owner) for c in preview.criteria] == [("ac-1", "review"), ("ac-2", "review")]
+
+    high_risk = _assert_parser_parity(BUG_DRAFT, labels=("bug", "risk:high"))
+    assert high_risk.risk == "high"
+    assert high_risk.risk_source == "risk:high label"
+    assert high_risk.plan_mode == "full"
+    assert high_risk.start_state == "planning"
+
+    main_fix = _assert_parser_parity(UI_SLICE_DRAFT, labels=("factory:main-fix",))
+    assert main_fix.main_fix is True
+    assert main_fix.plan_mode == "none"
+    assert main_fix.start_state == "building"
+
+
+def test_operator_only_draft_matches_existing_parsers() -> None:
+    preview = _assert_parser_parity(OPERATOR_ONLY_DRAFT)
+
+    assert preview.ok is False
+    assert preview.intake_accepted is False
+    assert preview.risk == "low"
+    assert preview.plan_mode == "none"
+    assert preview.paths == ("ops/deploy.sh",)
+    assert preview.builder_criteria == ()
+    assert len(preview.operator_criteria) == 2
+    assert all(c.owner == "operator" and c.id is None for c in preview.operator_criteria)
+    assert [(d.code, d.field) for d in preview.defects] == [("no-criteria", "Acceptance criteria")]
+
+
+def test_issue_2704_high_risk_scope_and_anchors_parity() -> None:
+    preview = _assert_parser_parity(ISSUE_2704_DRAFT)
+    template = parse_intake(ISSUE_2704_DRAFT, ())
+
+    assert preview.ok is True
+    assert preview.risk == "high"
+    assert preview.plan_mode == "full"
+    assert preview.start_state == "planning"
+    assert preview.dependencies == (
+        Ref("github", REPO, "2702"),
+        Ref("github", REPO, "2703"),
+    )
+    assert preview.paths == (
+        "docs/decisions/204-intake-template.md",
+        "lib/brief/common.py",
+        "lib/feeder.py",
+        "tests/test_feeder_template.py",
+    )
+    assert [(c.id, c.owner) for c in preview.criteria] == [
+        ("ac-1", "review"),
+        ("ac-2", "review"),
+        ("ac-3", "review"),
+    ]
+    assert tuple(w.message for w in preview.warnings) == template.warnings
+
+    without_out_of_scope = ISSUE_2704_DRAFT.split("## Out of scope", 1)[0]
+    stripped_preview = _assert_parser_parity(without_out_of_scope)
+    stripped_template = parse_intake(without_out_of_scope, ())
+    assert tuple(d.code for d in stripped_preview.defects) == tuple(d.code for d in stripped_template.defects)
+    assert tuple(w.message for w in stripped_preview.warnings) == stripped_template.warnings
+
+
+def test_reports_offending_field_for_invalid_journeys() -> None:
+    bad_syntax = BUG_DRAFT.replace("Touches:", "Features: Bad_Journey!\nTouches:")
+    res = preview_ticket(bad_syntax, repo=REPO)
+    assert res.ok is False
+    assert ("features-unknown", "Features") in [(d.code, d.field) for d in res.defects]
+
+    missing_features = BUG_DRAFT.replace(
+        "- Wrapped continuation lines",
+        "- qa: Wrapped continuation lines",
+    )
+    res = preview_ticket(missing_features, repo=REPO)
+    assert ("qa-no-features", "Features") in [(d.code, d.field) for d in res.defects]
+
+    unbound = BUG_DRAFT.replace("Touches:", "Features: login\nTouches:").replace(
+        "- Wrapped continuation lines",
+        "- qa(checkout): Wrapped continuation lines",
+    )
+    res = preview_ticket(unbound, repo=REPO)
+    assert ("features-unbound", "Acceptance criteria") in [(d.code, d.field) for d in res.defects]
+
+    no_verify = preview_ticket(UI_SLICE_DRAFT, repo=REPO, factory=_factory(verify=None))
+    assert ("features-no-verify", "Features") in [(d.code, d.field) for d in no_verify.defects]
+
+    fmap = FeatureMap(
+        verify="verify-factory",
+        skill_dir="skills/factory/verify-factory",
+        journeys=(FeatureJourney("inbox-empty", "skills/factory/verify-factory/features/inbox-empty.md"),),
+    )
+    unblocked_ui = UI_SLICE_DRAFT.replace("Depends on: #12, maxharris1/other#34", "Depends on: none")
+    contradicted = preview_ticket(
+        unblocked_ui,
+        repo=REPO,
+        factory=_factory(verify="verify-factory"),
+        feature_map=fmap,
+    )
+    codes_and_fields = [(d.code, d.field) for d in contradicted.defects]
+    assert ("features-unknown", "Features") in codes_and_fields
+    assert ("features-exists", "Features") in codes_and_fields
+
+    blocked_contradicted = preview_ticket(
+        UI_SLICE_DRAFT,
+        repo=REPO,
+        factory=_factory(verify="verify-factory"),
+        feature_map=fmap,
+    )
+    assert ("features-exists", "Features") in [(d.code, d.field) for d in blocked_contradicted.defects]
+    assert ("features-unknown", "Features") not in [(d.code, d.field) for d in blocked_contradicted.defects]
+    assert ("features-unknown-pending", "Features") in [(w.code, w.field) for w in blocked_contradicted.warnings]
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_code", "expected_field"),
+    [
+        ("Design ref: http://insecure.example/mock", "bad-design-ref", "Design ref"),
+        ("Design ref: ../outside.png", "bad-design-ref", "Design ref"),
+        ("Target branch: bad..branch", "bad-target-branch", "Target branch"),
+        ("Depends on: 123", "bad-reference", "Depends on"),
+        ("Depends on: #abc", "bad-reference", "Depends on"),
+        ("Depends on: #12, #", "bad-reference", "Depends on"),
+        ("Depends on: owner/repo#", "bad-reference", "Depends on"),
+        ("Depends on: #12345678901234567890", "bad-reference", "Depends on"),
+        ("Depends on: https://example.com/issues/12", "bad-reference", "Depends on"),
+        ("Blocked by: PR 42", "bad-reference", "Blocked by"),
+        ("Conflicts with: #12, #bad", "bad-reference", "Conflicts with"),
+        ("Touches: ../escape.py", "bad-reference", "Touches"),
+        ("Touches: /etc/passwd", "bad-reference", "Touches"),
+    ],
+)
+def test_reports_offending_field_for_bad_references(
+    header: str, expected_code: str, expected_field: str
+) -> None:
+    if header.startswith("Depends on:"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    elif header.startswith("Touches:"):
+        body = BUG_DRAFT.replace("Touches: lib/feeder/template.py, tests/test_feeder_template.py", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo=REPO)
+    assert res.ok is False
+    assert (expected_code, expected_field) in [(d.code, d.field) for d in res.defects]
+
+
+def test_reports_bad_references_for_other_prs_and_self_target_branch() -> None:
+    other_pr = BUG_DRAFT.replace(
+        "- Existing single-line criteria parse identically.",
+        "- PR #99 is merged first.",
+    )
+    res = preview_ticket(other_pr, repo=REPO)
+    assert ("other-prs-criterion", "Acceptance criteria") in [(d.code, d.field) for d in res.defects]
+
+    self_target = f"Target branch: factory/issue-4867\n{BUG_DRAFT}"
+    res = preview_ticket(self_target, repo=REPO, head="factory/issue-4867")
+    assert ("bad-target-branch", "Target branch") in [(d.code, d.field) for d in res.defects]
+
+
+def test_valid_reference_notes_and_linear_keys_do_not_false_positive() -> None:
+    body = BUG_DRAFT.replace(
+        "Depends on: none",
+        "Depends on: #116 landed\nBlocked by: #140 and #152 (phase 2 rollout).\nConflicts with: none",
+    )
+    res = preview_ticket(body, repo=REPO)
+    assert res.ok is True
+    assert res.defects == ()
+
+    linear_body = BUG_DRAFT.replace("Depends on: none", "Depends on: ENG-42")
+    linear_res = preview_ticket(
+        linear_body,
+        repo=REPO,
+        factory=_factory(tickets="linear"),
+        linear_blocked_by=(("ENG-42", "started"),),
+    )
+    assert linear_res.ok is True
+    assert linear_res.dependencies == (Ref("linear", REPO, "ENG-42"),)
+
+
+def test_reports_offending_field_for_clipping() -> None:
+    long_title = "feat(factory): " + "x" * TITLE_LIMIT
+    titled = preview_ticket(BUG_DRAFT, repo=REPO, title=long_title)
+    assert titled.ok is False
+    assert titled.clipped is True
+    assert ("title-clipped", "title") in [(d.code, d.field) for d in titled.defects]
+
+    long_body = BUG_DRAFT + "\n## Notes\n" + ("a" * (BODY_LIMIT + 50)) + "\n"
+    oversized = preview_ticket(long_body, repo=REPO)
+    assert oversized.ok is False
+    assert oversized.clipped is True
+    assert ("body-clipped", "body") in [(d.code, d.field) for d in oversized.defects]
+
+    long_criteria = BUG_DRAFT.replace(
+        "- Existing single-line criteria parse identically.",
+        "- " + ("criterion detail " * 1300),
+    )
+    cut_ac = preview_ticket(long_criteria, repo=REPO)
+    assert cut_ac.ok is False
+    assert cut_ac.clipped is True
+    assert ("criteria-clipped", "Acceptance criteria") in [(d.code, d.field) for d in cut_ac.defects]
+
+    already_cut = BUG_DRAFT.rstrip() + "\n[cut at 20000 characters]\n"
+    marked = preview_ticket(already_cut, repo=REPO)
+    assert marked.ok is False
+    assert marked.clipped is True
+    assert ("body-clipped", "body") in [(d.code, d.field) for d in marked.defects]
+
+
+@pytest.mark.parametrize(
+    ("mutated_body", "title", "expected_field"),
+    [
+        (BUG_DRAFT.replace("Risk: low", "Risk: <low|high>"), None, "Risk"),
+        (BUG_DRAFT.replace("Depends on: none", "Depends on: #<N>"), None, "Depends on"),
+        (BUG_DRAFT.replace("Depends on: none", "Depends on: {{parent_issue}}"), None, "Depends on"),
+        (BUG_DRAFT.replace("Touches: lib/feeder/template.py, tests/test_feeder_template.py", "Touches: [Ground in repo before filing]"), None, "Touches"),
+        (BUG_DRAFT.replace("Touches: lib/feeder/template.py, tests/test_feeder_template.py", "Touches: REPLACE_WITH_PATH"), None, "Touches"),
+        (f"Features: <journey-id>\n{BUG_DRAFT}", None, "Features"),
+        (f"Design ref: <url-or-path>\n{BUG_DRAFT}", None, "Design ref"),
+        (BUG_DRAFT.replace("Stop dropping wrapped list lines when an acceptance criterion spans two lines.", "TBD"), None, "Goal"),
+        (BUG_DRAFT.replace("## Acceptance criteria", "## Context & Anchors\n- [Ground in repo before filing]\n\n## Acceptance criteria"), None, "Context & Anchors"),
+        (BUG_DRAFT.replace("- Existing single-line criteria parse identically.", "- TODO: specify retry limit"), None, "Acceptance criteria"),
+        (BUG_DRAFT, "feat(ui): TODO finish title", "title"),
+    ],
+)
+def test_reports_offending_field_for_unresolved_placeholders(
+    mutated_body: str, title: str | None, expected_field: str
+) -> None:
+    res = preview_ticket(mutated_body, repo=REPO, title=title)
+    assert res.ok is False
+    matches = [d for d in res.defects if d.code == "unresolved-placeholder" and d.field == expected_field]
+    assert matches, f"expected unresolved-placeholder on {expected_field!r}, got {res.defects}"
+
+
+def test_ignores_placeholders_inside_fenced_code_html_comments_and_inline_code() -> None:
+    body = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/ticket_check.py
+
+<!-- factory-intelligence-v1:P00-07B TODO <placeholder> -->
+
+## Goal
+Reject `TODO` and `<id>` tokens in drafts without touching code examples.
+
+## Context & Anchors
+- See [spec](https://example.com/spec) and <https://example.com/guide>.
+- Supports mobile (<768px) layout and `dict[str, Any]` values.
+
+```python
+# TODO: example code comment
+x = "{{template}}"
+y = "<placeholder>"
+```
+
+## Acceptance criteria
+- [ ] Reports `TBD` tokens when written outside code spans.
+- [x] Ignores HTML comments and fenced examples.
+
+## Out of scope
+- Rewriting drafts automatically.
+"""
+    res = preview_ticket(body, repo=REPO)
+    assert res.ok is True
+    assert res.defects == ()
+
+
+def test_analysis_performs_no_network_dispatch_disk_io_or_fixture_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden(*args: object, **kwargs: object) -> object:
+        raise AssertionError(f"forbidden side effect during analysis: {args!r} {kwargs!r}")
+
+    monkeypatch.setattr(socket, "socket", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(sqlite3, "connect", forbidden)
+    monkeypatch.setattr(builtins, "open", forbidden)
+    monkeypatch.setattr(os, "open", forbidden)
+    monkeypatch.setattr(Path, "open", forbidden)
+    monkeypatch.setattr(Path, "exists", forbidden)
+    monkeypatch.setattr(Path, "is_file", forbidden)
+    monkeypatch.setattr(Path, "read_text", forbidden)
+    monkeypatch.setattr(Path, "write_text", forbidden)
+    monkeypatch.setattr(Path, "write_bytes", forbidden)
+    monkeypatch.setattr(Path, "mkdir", forbidden)
+
+    nonexistent_fixture_draft = UI_SLICE_DRAFT.replace(
+        "assets/inbox-empty.svg", "nonexistent/fixtures/never-created.svg"
+    ).replace(
+        "lib/dashboard_pages/inbox.py", "nonexistent/does_not_exist.py"
+    )
+    res = preview_ticket(
+        nonexistent_fixture_draft,
+        repo=REPO,
+        title="feat(ui): preview nonexistent fixture paths",
+        factory=_factory(verify="verify-factory", qa_paths=("nonexistent/**",)),
+        feature_ids=("dashboard-inbox-order",),
+    )
+    assert res.ok is True
+    assert "nonexistent/does_not_exist.py" in res.paths
+    assert "nonexistent/fixtures/never-created.svg" in res.design_refs
+
+
+def test_preserves_intake_and_ui_surface_warnings_and_json_serialization() -> None:
+    body = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_pages/inbox.py
+
+## Goal
+Update inbox spacing.
+
+## Acceptance criteria
+- Every inbox row aligns cleanly.
+"""
+    qa_paths = ("lib/dashboard_pages/**",)
+    factory = _factory(verify="verify-factory", qa_paths=qa_paths)
+    res = preview_ticket(body, repo=REPO, factory=factory)
+
+    template = parse_intake(body, ())
+    gates = parse_gate_lines(body, REPO)
+    expected_warnings = (
+        *template.warnings,
+        *ui_surface_warnings(body, gates.touches, qa_paths, template.qa_criteria),
+    )
+    assert res.ok is True
+    assert tuple(w.message for w in res.warnings) == expected_warnings
+
+    payload = json.loads(json.dumps(res.to_dict()))
+    assert payload["ok"] is True
+    assert payload["risk"] == "low"
+    assert payload["plan_mode"] == "none"
+    assert payload["paths"] == ["lib/dashboard_pages/inbox.py"]
+    assert payload["criteria"][0]["id"] == "ac-1"
+    assert payload["criteria"][0]["owner"] == "review"
+    assert len(payload["warnings"]) == 2
+
+
+def test_edge_cases_for_inline_comment_syntax_prose_leads_line_suffix_and_empty_ac_clipping() -> None:
+    prose_body = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: setup.py:42, lib/ticket_check.py:10-20
+
+## Goal
+Use `<!--` to explain HTML comment syntax.
+Risk of `TODO` tokens in inline code is ignored.
+Depends on the caller passing the draft string.
+
+## Acceptance criteria
+- Handles root files with line suffixes and prose starting with header words.
+
+## Out of scope
+- Changing parser grammar.
+"""
+    res = preview_ticket(prose_body, repo=REPO)
+    assert res.ok is True
+    assert res.paths == ("lib/ticket_check.py", "setup.py")
+
+    prose_after_backtick_comment = prose_body.replace(
+        "Depends on the caller passing the draft string.",
+        "Depends on the caller passing TBD text.",
+    )
+    bad = preview_ticket(prose_after_backtick_comment, repo=REPO)
+    assert ("unresolved-placeholder", "Goal") in [(d.code, d.field) for d in bad.defects]
+
+    huge_no_ac = "Risk: low\nPlan first: no\nDepends on: none\n\n## Goal\n" + ("x" * (BODY_LIMIT + 10))
+    clipped = preview_ticket(huge_no_ac, repo=REPO)
+    codes_and_fields = [(d.code, d.field) for d in clipped.defects]
+    assert ("body-clipped", "body") in codes_and_fields
+    assert ("no-criteria", "Acceptance criteria") in codes_and_fields
+    assert not any(code == "criteria-clipped" for code, _ in codes_and_fields)
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_field", "expected_value"),
+    [
+        ("Depends on: #12, other#34", "Depends on", "other#34"),
+        ("Blocked by: #12, other#34", "Blocked by", "other#34"),
+        ("Conflicts with: #12, other#34", "Conflicts with", "other#34"),
+        ("Depends on #12, other#34", "Depends on", "other#34"),
+        ("Depends on: none, #oops", "Depends on", "#oops"),
+        ("Blocked by: none, #oops", "Blocked by", "#oops"),
+        ("Conflicts with: none, #oops", "Conflicts with", "#oops"),
+        ("Depends on: none, #12", "Depends on", "none"),
+        ("Depends on: none, 123", "Depends on", "123"),
+        ("Depends on: #12, a/b/c#34", "Depends on", "a/b/c#34"),
+        ("Depends on: #12, /repo#34", "Depends on", "/repo#34"),
+        ("Depends on: #12, owner/#34", "Depends on", "owner/#34"),
+        ("Depends on: #12, PR#34", "Depends on", "PR#34"),
+        ("Depends on: #12, #34#56", "Depends on", "#34#56"),
+        ("Depends on: #12, #34/#56", "Depends on", "#34/#56"),
+        ("Depends on: #12, github.com/owner/other/issues/34", "Depends on", "github.com/owner/other/issues/34"),
+        ("Depends on: #12, owner/other/issues/34", "Depends on", "owner/other/issues/34"),
+    ],
+)
+def test_bad_references_with_valid_refs_and_non_standalone_none(
+    header: str, expected_field: str, expected_value: str
+) -> None:
+    if header.startswith("Depends on"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    assert res.ok is False
+    matches = [
+        d for d in res.defects
+        if d.code == "bad-reference" and d.field == expected_field and d.value == expected_value
+    ]
+    assert matches, f"expected bad-reference({expected_field!r}, {expected_value!r}), got {res.defects}"
+
+
+def test_standalone_none_variants_still_pass() -> None:
+    for line in ("Depends on: none", "Depends on: none.", "Depends on: `none`"):
+        res = preview_ticket(BUG_DRAFT.replace("Depends on: none", line), repo="home/repo")
+        assert res.ok is True, f"{line!r} produced {res.defects}"
+
+
+@pytest.mark.parametrize(
+    ("mutated_body", "expected_field"),
+    [
+        (f"__Design ref__: <url-or-path>\n{BUG_DRAFT}", "Design ref"),
+        (f"__Design ref:__ <url-or-path>\n{BUG_DRAFT}", "Design ref"),
+        (f"**Design ref:** <url-or-path>\n{BUG_DRAFT}", "Design ref"),
+        (f"**Design ref: <url-or-path>**\n{BUG_DRAFT}", "Design ref"),
+        (BUG_DRAFT.replace("Plan first: no", "Plan first (yes/no): <yes|no>"), "Plan first"),
+        (BUG_DRAFT.replace("Plan first: no", "__Plan first (yes/no)__: <yes|no>"), "Plan first"),
+        (BUG_DRAFT.replace("Plan first: no", "**Plan first (yes/no):** <yes|no>"), "Plan first"),
+        (BUG_DRAFT.replace("Risk: low", "__Risk__: <low|high>"), "Risk"),
+        (BUG_DRAFT.replace("Depends on: none", "- __Depends on__: #<N>"), "Depends on"),
+        (
+            BUG_DRAFT.replace(
+                "Touches: lib/feeder/template.py, tests/test_feeder_template.py",
+                "__Touches__: <path>",
+            ),
+            "Touches",
+        ),
+        (f"__Features__: <journey-id>\n{BUG_DRAFT}", "Features"),
+        (f"__Target branch__: <branch>\n{BUG_DRAFT}", "Target branch"),
+    ],
+)
+def test_placeholders_name_their_field_across_feeder_header_variants(
+    mutated_body: str, expected_field: str
+) -> None:
+    res = preview_ticket(mutated_body, repo="home/repo")
+    assert res.ok is False
+    placeholder_fields = [d.field for d in res.defects if d.code == "unresolved-placeholder"]
+    assert placeholder_fields == [expected_field], f"got {res.defects}"
+
+
+def test_prose_prefix_words_and_dunder_paths_stay_accurate() -> None:
+    prose = BUG_DRAFT.replace(
+        "Stop dropping wrapped list lines when an acceptance criterion spans two lines.",
+        "Risky: <value> and Types: <value>.",
+    )
+    res = preview_ticket(prose, repo="home/repo")
+    assert [(d.field, d.value) for d in res.defects if d.code == "unresolved-placeholder"] == [("Goal", "<value>")]
+
+    dunder = f"Design ref: __init__.svg\n{BUG_DRAFT}"
+    res_dunder = preview_ticket(dunder, repo="home/repo")
+    assert res_dunder.ok is True
+    assert res_dunder.design_refs == ("__init__.svg",)
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_deps", "expected_conflicts"),
+    [
+        (
+            "Depends on: https://github.com/owner/other/issues/34#issuecomment-123",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Depends on: https://github.com/owner/other/pull/34#discussion_r123",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Depends on: https://github.com/owner/other/pull/34/files#diff-abc123",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Depends on: https://github.com/owner/other/issues/34?foo=bar#issuecomment-123",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Depends on: [issue 34](https://github.com/owner/other/issues/34#issuecomment-123)",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Depends on: [owner/other#34](https://github.com/owner/other/issues/34#issuecomment-123)",
+            (Ref("github", "owner/other", "34"),),
+            (),
+        ),
+        (
+            "Conflicts with: https://github.com/owner/other/pull/34/files#diff-abc123",
+            (),
+            (Ref("github", "owner/other", "34"),),
+        ),
+    ],
+)
+def test_valid_github_issue_links_preserve_feeder_reference_grammar(
+    header: str, expected_deps: tuple[Ref, ...], expected_conflicts: tuple[Ref, ...]
+) -> None:
+    if header.startswith("Depends on:"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    gates = parse_gate_lines(body, "home/repo")
+    assert res.ok is True, f"unexpected defects: {res.defects}"
+    assert res.dependencies == expected_deps == tuple(sorted(gates.blocked_by, key=Ref.sort_key))
+    assert res.conflicts == expected_conflicts == tuple(sorted(gates.conflicts_with, key=Ref.sort_key))
+
+
+def test_url_fragments_do_not_create_spurious_hash_errors_on_linear_or_bad_urls() -> None:
+    linear_frag = BUG_DRAFT.replace(
+        "Depends on: none",
+        "Depends on: https://linear.app/acme/issue/ENG-42#comment-123",
+    )
+    linear_res = preview_ticket(linear_frag, repo="home/repo", factory=_factory(tickets="linear"))
+    assert linear_res.ok is True, f"unexpected defects: {linear_res.defects}"
+
+    oversized_frag = BUG_DRAFT.replace(
+        "Depends on: none",
+        "Depends on: https://github.com/owner/other/issues/12345678901234567890#issuecomment-1",
+    )
+    over_res = preview_ticket(oversized_frag, repo="home/repo")
+    assert len(over_res.defects) == 1
+    assert over_res.defects[0].code == "bad-reference"
+    assert over_res.defects[0].field == "Depends on"
+    assert "issuecomment-1" not in [d.value for d in over_res.defects if d.value and d.value.startswith("#")]
+
+    mixed = BUG_DRAFT.replace(
+        "Depends on: none",
+        "Depends on: https://github.com/owner/other/issues/34#issuecomment-123, #oops",
+    )
+    mixed_res = preview_ticket(mixed, repo="home/repo")
+    assert [(d.code, d.field, d.value) for d in mixed_res.defects] == [("bad-reference", "Depends on", "#oops")]
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "See [Add account](docs/account.md).",
+        "See ![Add account](assets/add-account.png).",
+        "See [Add account](docs/account.md \"Add account\").",
+        "See [Insert row][insert-doc].\n\n[insert-doc]: docs/insert.md",
+        "See [Fill in form][].\n\n[Fill in form]: docs/form.md",
+        "See [Replace token].\n\n[Replace token]: docs/token.md",
+    ],
+)
+def test_resolved_markdown_links_do_not_count_as_placeholders(addition: str) -> None:
+    body = BUG_DRAFT.replace(
+        "Stop dropping wrapped list lines when an acceptance criterion spans two lines.",
+        f"Stop dropping wrapped list lines.\n{addition}",
+    )
+    res = preview_ticket(body, repo="home/repo")
+    assert res.ok is True, f"unexpected defects for {addition!r}: {res.defects}"
+
+
+@pytest.mark.parametrize(
+    ("addition", "expected_value"),
+    [
+        ("See [Add account].", "[Add account]"),
+        ("See [Add account]().", "[Add account]"),
+        ("See [Add account][missing-ref].", "[Add account]"),
+        ("See [Add account](<url>).", "<url>"),
+        ("See [TODO](docs/account.md).", "TODO"),
+        ("See [Add account](docs/account.md) and [Insert metric].", "[Insert metric]"),
+    ],
+)
+def test_unresolved_brackets_and_placeholder_link_targets_still_fail(
+    addition: str, expected_value: str
+) -> None:
+    body = BUG_DRAFT.replace(
+        "Stop dropping wrapped list lines when an acceptance criterion spans two lines.",
+        f"Stop dropping wrapped list lines.\n{addition}",
+    )
+    res = preview_ticket(body, repo="home/repo")
+    assert res.ok is False
+    matches = [(d.code, d.field, d.value) for d in res.defects if d.code == "unresolved-placeholder"]
+    assert matches == [("unresolved-placeholder", "Goal", expected_value)]
+
+
+def test_predecessor_supplied_journeys_match_feeder_conditional_handling() -> None:
+    from tests.test_feeder_template import bulk_export_children
+
+    second = bulk_export_children(None, None)[1]
+    blocked_res = preview_ticket(second, repo="home/repo", feature_ids=("create-note", "search"))
+    assert blocked_res.ok is True
+    assert blocked_res.intake_accepted is True
+    assert blocked_res.defects == ()
+    assert [(w.code, w.field) for w in blocked_res.warnings] == [("features-unknown-pending", "Features")]
+    assert "#8" in blocked_res.warnings[0].message
+    assert "bulk-export" in blocked_res.warnings[0].message
+
+    unblocked_res = preview_ticket(
+        second.replace("Depends on: #8", "Depends on: none"),
+        repo="home/repo",
+        feature_ids=("create-note", "search"),
+    )
+    assert unblocked_res.ok is False
+    assert unblocked_res.intake_accepted is False
+    assert [(d.code, d.field) for d in unblocked_res.defects] == [("features-unknown", "Features")]
+    assert unblocked_res.warnings == ()
+
+    linear_draft = second.replace("Depends on: #8", "Depends on: ENG-8")
+    linear_open = preview_ticket(
+        linear_draft,
+        repo="home/repo",
+        factory=_factory(tickets="linear"),
+        feature_ids=("create-note", "search"),
+        linear_blocked_by=(("ENG-8", "started"),),
+    )
+    assert linear_open.ok is True
+    assert linear_open.intake_accepted is True
+    assert [(w.code, w.field) for w in linear_open.warnings] == [("features-unknown-pending", "Features")]
+
+    linear_done = preview_ticket(
+        linear_draft,
+        repo="home/repo",
+        factory=_factory(tickets="linear"),
+        feature_ids=("create-note", "search"),
+        linear_blocked_by=(("ENG-8", "completed"),),
+    )
+    assert linear_done.ok is False
+    assert linear_done.intake_accepted is False
+    assert [(d.code, d.field) for d in linear_done.defects] == [("features-unknown", "Features")]
+
+    existing_new = preview_ticket(
+        second.replace("Features: bulk-export", "Features: new:search").replace("qa(bulk-export)", "qa(search)"),
+        repo="home/repo",
+        feature_ids=("create-note", "search"),
+    )
+    assert existing_new.ok is False
+    assert existing_new.intake_accepted is False
+    assert ("features-exists", "Features") in [(d.code, d.field) for d in existing_new.defects]
+
+    no_verify = preview_ticket(
+        second,
+        repo="home/repo",
+        factory=_factory(verify=None),
+        feature_ids=("create-note", "search"),
+    )
+    assert no_verify.ok is False
+    assert no_verify.intake_accepted is False
+    assert ("features-no-verify", "Features") in [(d.code, d.field) for d in no_verify.defects]
+
+    bad_syntax = preview_ticket(
+        second.replace("Features: bulk-export", "Features: Bad_Journey!"),
+        repo="home/repo",
+        feature_ids=("create-note", "search"),
+    )
+    assert bad_syntax.ok is False
+    assert bad_syntax.intake_accepted is False
+    assert ("features-unknown", "Features") in [(d.code, d.field) for d in bad_syntax.defects]
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_field", "expected_values"),
+    [
+        ("Depends on: #12,34", "Depends on", ("34",)),
+        ("Depends on: 34,#12", "Depends on", ("34",)),
+        ("Depends on: #12;34", "Depends on", ("34",)),
+        ("Depends on: #12,34,56", "Depends on", ("34", "56")),
+        ("Depends on: owner/other#12,34", "Depends on", ("34",)),
+        ("Depends on: #12, `34`", "Depends on", ("34",)),
+        ("Depends on: #12, **34**", "Depends on", ("34",)),
+        ("Depends on: #12, __34__", "Depends on", ("34",)),
+        ("Depends on: #12,PR 34", "Depends on", ("PR 34",)),
+        ("Blocked by: #12,34", "Blocked by", ("34",)),
+        ("Conflicts with: #12,34", "Conflicts with", ("34",)),
+        ("Depends on #12,34", "Depends on", ("34",)),
+        ("Depends on: #12, none", "Depends on", ("none",)),
+        ("Depends on: https://github.com/owner/other/issues/12,34", "Depends on", ("34",)),
+        (
+            "Depends on: https://github.com/owner/other/issues/34.5",
+            "Depends on",
+            ("https://github.com/owner/other/issues/34.5",),
+        ),
+        (
+            "Depends on: `https://github.com/owner/other/issues/abc`",
+            "Depends on",
+            ("https://github.com/owner/other/issues/abc",),
+        ),
+        (
+            "Depends on: https://github.com/owner/other/issues/34_extra",
+            "Depends on",
+            ("https://github.com/owner/other/issues/34_extra",),
+        ),
+        (
+            "Depends on github.com/owner/other/issues/34",
+            "Depends on",
+            ("github.com/owner/other/issues/34",),
+        ),
+    ],
+)
+def test_adjacent_and_wrapped_bad_references_report_offending_field(
+    header: str, expected_field: str, expected_values: tuple[str, ...]
+) -> None:
+    if header.startswith("Depends on"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    assert res.ok is False
+    bad_values = [
+        d.value for d in res.defects if d.code == "bad-reference" and d.field == expected_field
+    ]
+    for expected in expected_values:
+        assert expected in bad_values, f"expected {expected!r} on {expected_field!r}, got {res.defects}"
+
+
+def test_adjacent_valid_hash_refs_and_paren_notes_with_refs_pass() -> None:
+    for header in (
+        "Depends on: #12,#34",
+        "Depends on: #12 (phase 2, see #34)",
+        "Depends on: ~~#12~~",
+        "Blocked by #4, PR #9, open PR #10",
+    ):
+        body = BUG_DRAFT.replace("Depends on: none", header) if header.startswith("Depends on") else f"{header}\n{BUG_DRAFT}"
+        res = preview_ticket(body, repo="home/repo")
+        assert res.ok is True, f"{header!r} produced {res.defects}"
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_deps", "expected_conflicts"),
+    [
+        (
+            "Depends on: `https://github.com/owner/repo/issues/34`",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Blocked by: `https://github.com/owner/repo/issues/34`",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Conflicts with: `https://github.com/owner/repo/pull/34`",
+            (),
+            (Ref("github", "owner/repo", "34"),),
+        ),
+        (
+            "Blocked by `https://github.com/owner/repo/issues/34`",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: `https://github.com/owner/repo/issues/34#issuecomment-123`",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            'Depends on: "https://github.com/owner/repo/issues/34"',
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: 'https://github.com/owner/repo/issues/34'",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: *https://github.com/owner/repo/issues/34*",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: **https://github.com/owner/repo/issues/34**, #12",
+            (Ref("github", "home/repo", "12"), Ref("github", "owner/repo", "34")),
+            (),
+        ),
+        (
+            "Depends on: _https://github.com/owner/repo/issues/34_",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: __https://github.com/owner/repo/issues/34__, #12",
+            (Ref("github", "home/repo", "12"), Ref("github", "owner/repo", "34")),
+            (),
+        ),
+        (
+            "Depends on: ~~https://github.com/owner/repo/issues/34~~",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: <https://github.com/owner/repo/issues/34>",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: (https://github.com/owner/repo/issues/34)",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: [issue 34](<https://github.com/owner/repo/issues/34>)",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            'Depends on: [issue 34](https://github.com/owner/repo/issues/34 "Issue 34")',
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: https://github.com/owner/repo/issues/34,https://github.com/owner/repo/issues/56",
+            (Ref("github", "owner/repo", "34"), Ref("github", "owner/repo", "56")),
+            (),
+        ),
+    ],
+)
+def test_markdown_delimited_github_issue_urls_preserve_feeder_grammar(
+    header: str, expected_deps: tuple[Ref, ...], expected_conflicts: tuple[Ref, ...]
+) -> None:
+    if header.startswith("Depends on"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    gates = parse_gate_lines(body, "home/repo")
+    assert res.ok is True, f"unexpected defects for {header!r}: {res.defects}"
+    assert res.dependencies == expected_deps == tuple(sorted(gates.blocked_by, key=Ref.sort_key))
+    assert res.conflicts == expected_conflicts == tuple(sorted(gates.conflicts_with, key=Ref.sort_key))
+
+
+def test_markdown_delimited_linear_issue_url_passes() -> None:
+    body = BUG_DRAFT.replace("Depends on: none", "Depends on: `https://linear.app/acme/issue/ENG-42`")
+    res = preview_ticket(body, repo="home/repo", factory=_factory(tickets="linear"))
+    assert res.ok is True, f"unexpected defects: {res.defects}"
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_field", "expected_values"),
+    [
+        ("Depends on: #12, PR 34-36", "Depends on", ("PR 34-36",)),
+        ("Depends on: #12, PR 34/35", "Depends on", ("PR 34/35",)),
+        ("Blocked by: #12, PR 34-36", "Blocked by", ("PR 34-36",)),
+        ("Conflicts with: #12, PR 34/35", "Conflicts with", ("PR 34/35",)),
+        ("Blocked by #12, PR 34-36", "Blocked by", ("PR 34-36",)),
+        ("Conflicts with #12, PR 34/35", "Conflicts with", ("PR 34/35",)),
+        ("Depends on: PR 34-36", "Depends on", ("PR 34-36",)),
+        ("Blocked by PR 34-36", "Blocked by", ("PR 34-36",)),
+        ("Depends on PR 34/35", "Depends on", ("PR 34/35",)),
+        ("Blocked by PR 34", "Blocked by", ("PR 34",)),
+        ("Blocked by open PR 34", "Blocked by", ("PR 34",)),
+        ("Blocked by PR **34**", "Blocked by", ("PR 34",)),
+        ("Depends on: #12, PR 34 - 36", "Depends on", ("PR 34 - 36",)),
+        ("Depends on: #12, PR 34..36", "Depends on", ("PR 34..36",)),
+        ("Depends on: #12, PRs 34-36", "Depends on", ("PRs 34-36",)),
+        ("Depends on: #12, pull request 34/35", "Depends on", ("pull request 34/35",)),
+        ("Depends on: #12, issue 34-36", "Depends on", ("issue 34-36",)),
+        ("Depends on: #12, issues 34/35", "Depends on", ("issues 34/35",)),
+        ("Depends on: #12, PR 34a", "Depends on", ("PR 34a",)),
+        ("Depends on: #12, `PR 34-36`", "Depends on", ("PR 34-36",)),
+        ("Depends on: #12, **PR 34/35**", "Depends on", ("PR 34/35",)),
+        ("Depends on: #12, __PR 34-36__", "Depends on", ("PR 34-36",)),
+        ("Depends on: #12, PR 34-36.", "Depends on", ("PR 34-36",)),
+        ("Depends on: #12, 34-36", "Depends on", ("34-36",)),
+        ("Depends on: #12, 34/35", "Depends on", ("34/35",)),
+        ("Depends on: #12 and 34", "Depends on", ("34",)),
+        ("Depends on: #12 & 34", "Depends on", ("34",)),
+        ("Depends on: #12, #34 - 36", "Depends on", ("#34 - 36",)),
+        ("Depends on: #12, PR #34 - 36", "Depends on", ("PR #34 - 36",)),
+        ("Depends on: #12, PR 34, 35", "Depends on", ("PR 34", "35")),
+        ("Depends on: #12, PR-34", "Depends on", ("PR-34",)),
+        ("Depends on owner/other/issues/34", "Depends on", ("owner/other/issues/34",)),
+    ],
+)
+def test_malformed_pr_and_range_references_flag_whole_entry_on_field(
+    header: str, expected_field: str, expected_values: tuple[str, ...]
+) -> None:
+    if header.startswith("Depends on"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    gates = parse_gate_lines(body, "home/repo")
+    assert res.ok is False, f"expected bad-reference for {header!r}, got ok=True"
+    assert res.dependencies == tuple(sorted(gates.blocked_by, key=Ref.sort_key))
+    assert res.conflicts == tuple(sorted(gates.conflicts_with, key=Ref.sort_key))
+    bad_values = [
+        d.value for d in res.defects if d.code == "bad-reference" and d.field == expected_field
+    ]
+    for expected in expected_values:
+        assert expected in bad_values, f"expected {expected!r} on {expected_field!r}, got {res.defects}"
+
+
+@pytest.mark.parametrize(
+    ("line", "location", "expected_deps", "expected_conflicts"),
+    [
+        ("Blocked by #12 for 2 days.", "goal", (Ref("github", "home/repo", "12"),), ()),
+        ("Blocked by: #12 for 2 days.", "top", (Ref("github", "home/repo", "12"),), ()),
+        ("Depends on: #12 for 2 days.", "depends", (Ref("github", "home/repo", "12"),), ()),
+        ("Depends on #12 for 2 days.", "goal", (Ref("github", "home/repo", "12"),), ()),
+        ("Conflicts with #12 for 2 days.", "goal", (), (Ref("github", "home/repo", "12"),)),
+        ("Conflicts with: #12 for 2 days.", "top", (), (Ref("github", "home/repo", "12"),)),
+        ("Blocked by #12 for 2-3 days.", "goal", (Ref("github", "home/repo", "12"),), ()),
+        ("Blocked by #12 for 1 or 2 days.", "goal", (Ref("github", "home/repo", "12"),), ()),
+        ("Blocked by #12 in phase 2.", "goal", (Ref("github", "home/repo", "12"),), ()),
+        ("Depends on: #12, phase 2 rollout.", "depends", (Ref("github", "home/repo", "12"),), ()),
+        ("Depends on: #12, waiting 2 days for deploy.", "depends", (Ref("github", "home/repo", "12"),), ()),
+        ("Depends on: #12, 2 days left.", "depends", (Ref("github", "home/repo", "12"),), ()),
+        (
+            "Blocked by: #137. Does not touch `lib/dashboard_page.py`; wait 2 hours.",
+            "top",
+            (Ref("github", "home/repo", "137"),),
+            (),
+        ),
+        (
+            "Blocked by: #12. None of the UI paths change.",
+            "top",
+            (Ref("github", "home/repo", "12"),),
+            (),
+        ),
+        (
+            "Blocked by #12 and #15 for 2 days.",
+            "goal",
+            (Ref("github", "home/repo", "12"), Ref("github", "home/repo", "15")),
+            (),
+        ),
+        ("Depends on: #12 — retry 3 times.", "depends", (Ref("github", "home/repo", "12"),), ()),
+        (
+            "Depends on: #12 (see #34, #56)",
+            "depends",
+            (
+                Ref("github", "home/repo", "12"),
+                Ref("github", "home/repo", "34"),
+                Ref("github", "home/repo", "56"),
+            ),
+            (),
+        ),
+        ("Blocked by 2 days of CI outage.", "goal", (), ()),
+    ],
+)
+def test_prose_notes_with_numbers_on_gate_lines_do_not_false_positive(
+    line: str,
+    location: str,
+    expected_deps: tuple[Ref, ...],
+    expected_conflicts: tuple[Ref, ...],
+) -> None:
+    if location == "depends":
+        body = BUG_DRAFT.replace("Depends on: none", line)
+    elif location == "goal":
+        body = BUG_DRAFT.replace("## Goal\n", f"## Goal\n{line}\n", 1)
+    else:
+        body = f"{line}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    gates = parse_gate_lines(body, "home/repo")
+    assert res.ok is True, f"unexpected defects for {line!r}: {res.defects}"
+    assert res.defects == ()
+    assert res.dependencies == expected_deps == tuple(sorted(gates.blocked_by, key=Ref.sort_key))
+    assert res.conflicts == expected_conflicts == tuple(sorted(gates.conflicts_with, key=Ref.sort_key))
+
+
+@pytest.mark.parametrize("field", ["Depends on", "Conflicts with"])
+@pytest.mark.parametrize("number", ["**34**", "`34`"])
+def test_formatted_pr_number_reports_missing_hash_without_adding_gate(field: str, number: str) -> None:
+    header = f"{field}: #12, PR {number}"
+    body = BUG_DRAFT.replace("Depends on: none", header) if field == "Depends on" else f"{header}\n{BUG_DRAFT}"
+    preview = _assert_parser_parity(body)
+
+    assert not preview.ok
+    assert [(d.code, d.field, d.value) for d in preview.defects] == [("bad-reference", field, "PR 34")]
+    assert "`#34`" in preview.defects[0].message
+    effective = (Ref("github", REPO, "12"),)
+    assert preview.dependencies == (effective if field == "Depends on" else ())
+    assert preview.conflicts == (effective if field == "Conflicts with" else ())
+
+
+def test_formatted_pr_references_preserve_valid_gates_and_ignore_prose() -> None:
+    body = BUG_DRAFT.replace("Depends on: none", "Depends on: PR **#12**, PR `owner/other#34`")
+    body += "\nExamples include Depends on: #56, PR **78** and Conflicts with: #90, PR `91`.\n"
+    body += "Depends on whether PR **78** lands.\nConflicts with the approach in PR `91`.\n"
+    preview = _assert_parser_parity(body)
+
+    assert preview.ok
+    assert preview.warnings == ()
+    assert preview.dependencies == (Ref("github", REPO, "12"), Ref("github", "owner/other", "34"))
+    assert preview.conflicts == ()
+
+
+def test_prefixed_bad_ref_alongside_prose_number_flags_only_bad_ref() -> None:
+    body = BUG_DRAFT.replace("## Goal\n", "## Goal\nBlocked by #12, PR 34 for 2 days.\n", 1)
+    res = preview_ticket(body, repo="home/repo")
+    assert res.ok is False
+    assert [(d.code, d.field, d.value) for d in res.defects] == [("bad-reference", "Blocked by", "PR 34")]
+
+
+ISSUE_4461_DRAFT = """\
+Risk: low
+Plan first: no
+Depends on: #4458
+Touches: lib/dashboard_static/css/qa_lane.css, lib/dashboard_static/css/qa_lane_checkpoints.css, lib/dashboard_static/js/qa_lane.js, tests/test_dashboard_qa_lane_phone.py
+Features: dashboard-session-drawer
+Design ref: docs/design/mission-control/live-qa/README.md, docs/design/mission-control/live-qa/artboards/QaLanePhone.dc.html
+
+## Goal
+Make both lane views work on a phone.
+
+## Design & UX Specification
+- Applies at 480px wide and below.
+- Visual non-negotiables: no sideways page scroll at 390px; controls at least 44px tall.
+
+## Acceptance criteria
+- qa(dashboard-session-drawer): In the sign-in lane of the default QA boot at a 390 by 844 viewport, open `/ticket.html#t=maxharris1%2Ffactory%237` and lane 1's `replay`. Scrolling the text under the frame leaves the frame image and scrubber visible.
+- qa(dashboard-session-drawer): At the same viewport, open the lane address built from `#drawer-qa-live`: the scenarios are a list and `Open cloud session` spans the width.
+- At 390px wide, `◀ key`, `key ▶` and each scenario item measure at least 44px tall.
+- At 1280px wide both lane views are unchanged from before this ticket.
+
+## Out of scope
+- Any desktop change.
+"""
+
+
+def test_replay_issue_4461_explains_uncovered_qa_gate_criteria_without_mutating_intake() -> None:
+    blocking_factory = _factory(
+        verify="verify-factory",
+        qa_paths=("lib/dashboard_static/**",),
+        gate="block",
+    )
+    res = _assert_parser_parity(
+        ISSUE_4461_DRAFT,
+        factory=blocking_factory,
+        feature_ids=("dashboard-session-drawer",),
+    )
+
+    assert res.ok is True
+    assert res.intake_accepted is True
+    assert res.defects == ()
+    assert res.qa_gate == "block"
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in res.criteria] == [
+        ("ac-1", "qa", "qa-tag", "covered"),
+        ("ac-2", "qa", "qa-tag", "covered"),
+        ("ac-3", "review", "review-default", "uncovered"),
+        ("ac-4", "review", "review-default", "uncovered"),
+    ]
+    assert [c.id for c in res.uncovered_criteria] == ["ac-3", "ac-4"]
+    assert res.unreachable_criteria == ()
+    for item in res.uncovered_criteria:
+        assert item.qa_gate_reason is not None
+        assert "qa.gate: block" in item.qa_gate_reason
+        assert "QA criteria" in item.qa_gate_reason
+
+    warning_triples = [(w.code, w.field, w.value) for w in res.warnings]
+    assert ("qa-gate-uncovered", "Acceptance criteria", "ac-3") in warning_triples
+    assert ("qa-gate-uncovered", "Acceptance criteria", "ac-4") in warning_triples
+    assert ("missing-fixture-info", "Acceptance criteria", "ac-2") in warning_triples
+
+    payload = json.loads(json.dumps(res.to_dict()))
+    assert payload["qa_gate"] == "block"
+    assert payload["proof_assignments"] == {
+        "qa_gate": "block",
+        "qa": ["ac-1", "ac-2"],
+        "review": ["ac-3", "ac-4"],
+        "operator": [],
+        "covered": ["ac-1", "ac-2"],
+        "uncovered": ["ac-3", "ac-4"],
+        "unreachable": [],
+    }
+    assert payload["criteria"][2]["assignment"] == "review-default"
+    assert payload["criteria"][2]["qa_gate_status"] == "uncovered"
+
+    report_res = preview_ticket(
+        ISSUE_4461_DRAFT,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="report"),
+        feature_ids=("dashboard-session-drawer",),
+    )
+    assert report_res.qa_gate == "report"
+    assert [c.id for c in report_res.uncovered_criteria] == ["ac-3", "ac-4"]
+    assert all("qa.gate: report" in (c.qa_gate_reason or "") for c in report_res.uncovered_criteria)
+
+
+def test_preview_shows_explicit_qa_review_and_operator_assignments() -> None:
+    body = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_pages/inbox.py, tests/test_inbox.py
+Features: dashboard-inbox-order
+
+## Goal
+Show inbox empty state and document deployment steps.
+
+## Proof mapping
+- ac-2 (review): verified by `tests/test_inbox.py::test_empty_state_height`
+
+## Acceptance criteria
+- qa(dashboard-inbox-order): On `/inbox-order/`, an empty inbox shows "Inbox clear".
+- At 390px wide, the empty state card measures at least 44px tall.
+- review: The empty-state helper returns `"Inbox clear"` when zero rows exist.
+- Deterministic JSON snapshot omits null items.
+- ops: Clear the CDN cache after shipping.
+- Restart the dashboard service after deploying.
+
+## Out of scope
+- Filtering inbox items.
+"""
+    res = _assert_parser_parity(
+        body,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",), gate="block"),
+        feature_ids=("dashboard-inbox-order",),
+    )
+    assert res.ok is True
+    assert res.intake_accepted is True
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in res.criteria] == [
+        ("ac-1", "qa", "qa-tag", "covered"),
+        ("ac-2", "review", "review-mapped", "not-applicable"),
+        ("ac-3", "review", "review-mapped", "not-applicable"),
+        ("ac-4", "review", "review-default", "not-applicable"),
+        (None, "operator", "ops-tag", "not-applicable"),
+        (None, "operator", "ops-inferred", "not-applicable"),
+    ]
+    assert res.uncovered_criteria == ()
+    assert [(w.code, w.field) for w in res.warnings] == [
+        ("inferred-operator-criterion", "Acceptance criteria"),
+    ]
+    payload = json.loads(json.dumps(res.to_dict()))
+    assert payload["proof_assignments"]["qa"] == ["ac-1"]
+    assert payload["proof_assignments"]["review"] == ["ac-2", "ac-3", "ac-4"]
+    assert payload["proof_assignments"]["operator"] == [
+        "Clear the CDN cache after shipping.",
+        "Restart the dashboard service after deploying.",
+    ]
+
+
+def test_flags_ui_contract_with_no_executable_journey() -> None:
+    ui_no_journey = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/css/qa_lane.css
+
+## Goal
+Adjust replay layout on mobile.
+
+## Design & UX Specification
+- At 390px wide the frame stays pinned while narration scrolls.
+
+## Acceptance criteria
+- At 390px wide, scrolling the narration leaves the frame visible without horizontal scroll.
+
+## Out of scope
+- Desktop changes.
+"""
+    fmap = FeatureMap(
+        verify="verify-factory",
+        skill_dir="skills/factory/verify-factory",
+        journeys=(
+            FeatureJourney(
+                "dashboard-qa-lane",
+                "skills/factory/verify-factory/features/dashboard-qa-lane.md",
+                source_paths=("lib/dashboard_static/css/qa_lane.css",),
+            ),
+        ),
+    )
+    res = preview_ticket(
+        ui_no_journey,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_map=fmap,
+    )
+    assert res.ok is True
+    assert res.intake_accepted is True
+    assert [c.id for c in res.uncovered_criteria] == ["ac-1"]
+    codes = [(w.code, w.field) for w in res.warnings]
+    assert ("ui-no-executable-journey", "Features") in codes
+    assert ("qa-gate-uncovered", "Acceptance criteria") in codes
+    journey_warning = next(w for w in res.warnings if w.code == "ui-no-executable-journey")
+    assert "dashboard-qa-lane" in journey_warning.message
+
+    features_without_qa = ui_no_journey.replace("Touches:", "Features: dashboard-qa-lane\nTouches:")
+    res_no_qa = preview_ticket(
+        features_without_qa,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_map=fmap,
+    )
+    assert res_no_qa.ok is True
+    assert ("ui-no-executable-journey", "Acceptance criteria") in [(w.code, w.field) for w in res_no_qa.warnings]
+
+    qa_off = preview_ticket(
+        ui_no_journey,
+        repo=REPO,
+        factory=_factory(qa_enabled=False),
+        feature_map=fmap,
+    )
+    assert qa_off.qa_gate == "off"
+    assert ("ui-no-executable-journey", "Features") in [(w.code, w.field) for w in qa_off.warnings]
+
+    no_verify = preview_ticket(
+        ui_no_journey,
+        repo=REPO,
+        factory=_factory(verify=None, qa_paths=("lib/dashboard_static/**",), gate="block"),
+    )
+    assert ("ui-no-executable-journey", "Features") in [(w.code, w.field) for w in no_verify.warnings]
+
+    missing_journey_draft = ui_no_journey.replace("Touches:", "Features: missing-journey\nTouches:").replace(
+        "- At 390px wide,", "- qa(missing-journey): At 390px wide,"
+    )
+    unreachable = preview_ticket(
+        missing_journey_draft,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_map=fmap,
+    )
+    assert unreachable.ok is False
+    assert [(c.id, c.qa_gate_status) for c in unreachable.criteria] == [("ac-1", "unreachable")]
+    assert [c.id for c in unreachable.unreachable_criteria] == ["ac-1"]
+
+
+def test_identifies_missing_fixture_and_feature_information() -> None:
+    no_feature_map = preview_ticket(
+        UI_SLICE_DRAFT,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+    )
+    assert no_feature_map.ok is True
+    assert ("missing-feature-info", "Features") in [(w.code, w.field) for w in no_feature_map.warnings]
+
+    unused_feature_draft = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_pages/inbox.py
+Features: dashboard-inbox-order, dashboard-qa-run
+
+## Goal
+Check inbox order.
+
+## Acceptance criteria
+- qa(dashboard-inbox-order): On `/inbox-order/`, urgent items appear first.
+
+## Out of scope
+- QA run view changes.
+"""
+    unused_res = preview_ticket(
+        unused_feature_draft,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+        feature_ids=("dashboard-inbox-order", "dashboard-qa-run"),
+    )
+    assert unused_res.ok is True
+    assert ("unused-feature", "Features", "dashboard-qa-run") in [
+        (w.code, w.field, w.value) for w in unused_res.warnings
+    ]
+
+    missing_fixture_draft = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_pages/backlog.py
+Features: dashboard-backlog-gates
+
+## Goal
+Render backlog gate counters for empty projects.
+
+## Context & Anchors
+- Currently missing fixture data for empty-project backlog packs.
+
+## Acceptance criteria
+- qa(dashboard-backlog-gates): Run pack backlog-empty and verify `#bl-counters` shows 0 ready items.
+- qa(dashboard-backlog-gates): Same as above, click `Show all gates`.
+
+## Out of scope
+- No fixture changes for archived repos.
+"""
+    missing_pack = preview_ticket(
+        missing_fixture_draft,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+        feature_ids=("dashboard-backlog-gates",),
+        fixture_packs=("default",),
+    )
+    assert missing_pack.ok is True
+    fixture_warnings = [w for w in missing_pack.warnings if w.code == "missing-fixture-info"]
+    assert any(w.value == "backlog-empty" for w in fixture_warnings)
+    assert any(w.value == "ac-2" for w in fixture_warnings)
+    assert any(w.field == "Context & Anchors" for w in fixture_warnings)
+
+    unnamed_fixture_draft = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_pages/backlog.py
+Features: dashboard-backlog-gates
+
+## Goal
+Verify backlog filters.
+
+## Acceptance criteria
+- qa(dashboard-backlog-gates): Using a seeded fixture, verify `#bl-counters` renders counts.
+
+## Out of scope
+- Layout redesign.
+"""
+    unnamed_res = preview_ticket(
+        unnamed_fixture_draft,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+        feature_ids=("dashboard-backlog-gates",),
+    )
+    assert ("missing-fixture-info", "Assumed environment", "ac-1") in [
+        (w.code, w.field, w.value) for w in unnamed_res.warnings
+    ]
+
+    provided_env_res = preview_ticket(
+        unnamed_fixture_draft.replace(
+            "## Acceptance criteria",
+            "## Assumed environment\n- Load `QA_LANE_PACK=tests/fixtures/dashboard_backlog/status.json`.\n\n## Acceptance criteria",
+        ),
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+        feature_ids=("dashboard-backlog-gates",),
+    )
+    assert not any(w.code == "missing-fixture-info" for w in provided_env_res.warnings)
+
+    provided_loader_res = preview_ticket(
+        unnamed_fixture_draft,
+        repo=REPO,
+        factory=_factory(
+            verify="verify-factory",
+            qa_paths=("lib/dashboard_pages/**",),
+            fixtures_load="python3 scripts/load_fixtures.py",
+        ),
+        feature_ids=("dashboard-backlog-gates",),
+    )
+    assert not any(w.code == "missing-fixture-info" for w in provided_loader_res.warnings)
+
+    out_of_scope_only = BUG_DRAFT.replace(
+        "- Changing heading levels or section names.",
+        "- No fixture changes or missing fixture setup.",
+    )
+    assert preview_ticket(out_of_scope_only, repo=REPO).warnings == ()
+
+
+def test_explicit_proof_mapping_and_backend_criteria_avoid_false_warnings() -> None:
+    fixed_4461 = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/css/qa_lane.css, tests/test_dashboard_qa_lane_phone.py
+Features: dashboard-qa-lane
+Design ref: docs/design/mission-control/live-qa/stills/QaLanePhone.png
+
+## Goal
+An operator can read replay narration on a phone without losing the frame or the controls.
+
+## Design & UX Specification
+- Match the board hierarchy with existing tokens.
+
+## Acceptance criteria
+- qa(dashboard-qa-lane): At 390x844, sign in and open ticket #7 lane 1 replay. Scroll the narration; text moves while the frame and scrubber stay visible.
+- qa(dashboard-qa-lane): At 390x844 on ticket #7's signed-in lane 1 replay, both key-step controls measure at least 44 CSS px tall.
+
+## Out of scope
+- Desktop redesign.
+"""
+    clean_qa = preview_ticket(
+        fixed_4461,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_ids=("dashboard-qa-lane",),
+    )
+    assert clean_qa.ok is True
+    assert clean_qa.warnings == ()
+    assert [c.qa_gate_status for c in clean_qa.criteria] == ["covered", "covered"]
+
+    explicit_review_mapped = ISSUE_4461_DRAFT.replace(
+        "At the same viewport, open",
+        "At a 390 by 844 viewport in the sign-in lane, open",
+    ).replace(
+        "## Out of scope",
+        "## Proof mapping\n- Not live: ac-3 (verified by headless Chrome test `test_phone_controls_are_44px_tall`), "
+        "ac-4 (verified by 1280px DOM parity test)\n\n## Out of scope",
+    )
+    mapped_res = preview_ticket(
+        explicit_review_mapped,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_ids=("dashboard-session-drawer",),
+    )
+    assert mapped_res.ok is True
+    assert mapped_res.warnings == ()
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in mapped_res.criteria] == [
+        ("ac-1", "qa", "qa-tag", "covered"),
+        ("ac-2", "qa", "qa-tag", "covered"),
+        ("ac-3", "review", "review-mapped", "not-applicable"),
+        ("ac-4", "review", "review-mapped", "not-applicable"),
+    ]
+
+    mismatched_proof_section = BUG_DRAFT.replace(
+        "## Out of scope",
+        "## Proof mapping\n- ac-1 (qa): dashboard-qa-lane\n\n## Out of scope",
+    )
+    mismatch_res = preview_ticket(
+        mismatched_proof_section,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", gate="block"),
+    )
+    assert [c.id for c in mismatch_res.uncovered_criteria] == ["ac-1"]
+    assert ("qa-gate-uncovered", "Acceptance criteria", "ac-1") in [
+        (w.code, w.field, w.value) for w in mismatch_res.warnings
+    ]
+
+    not_live_parenthetical = ISSUE_4461_DRAFT.replace(
+        "At the same viewport, open",
+        "At a 390 by 844 viewport in the sign-in lane, open",
+    ).replace(
+        "## Out of scope",
+        "## Proof mapping\n- Not live: ac-3 (uses same helper as ac-4)\n\n## Out of scope",
+    )
+    parenthetical_res = preview_ticket(
+        not_live_parenthetical,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_ids=("dashboard-session-drawer",),
+    )
+    assert [c.id for c in parenthetical_res.uncovered_criteria] == ["ac-4"]
+
+    self_contained_same_page = fixed_4461.replace(
+        "both key-step controls measure at least 44 CSS px tall.",
+        "clicking Undo stays on the same page and keeps the same state.",
+    )
+    same_page_res = preview_ticket(
+        self_contained_same_page,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_ids=("dashboard-qa-lane",),
+    )
+    assert same_page_res.warnings == ()
+
+    backend_dimensions = BUG_DRAFT.replace(
+        "- Existing single-line criteria parse identically.",
+        "- Backend worker parses 1024x1024 PNG dimensions and returns JSON with width and height.",
+    )
+    backend_dim_res = preview_ticket(
+        backend_dimensions,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", gate="block"),
+    )
+    assert backend_dim_res.warnings == ()
+    assert backend_dim_res.uncovered_criteria == ()
+
+
+def test_does_not_infer_ownership_from_file_extension_or_mutate_intake() -> None:
+    frontend_ext_backend_logic = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/js/format.js, lib/dashboard_static/css/tokens.css, apps/web/view.tsx, web/index.html
+
+## Goal
+Extract duration formatting helper and rename an internal CSS variable.
+
+## Acceptance criteria
+- `formatDuration(90)` returns `"1m 30s"` and handles `0` and negative values.
+- `GET /api/tickets` returns HTTP 200 with JSON field `status`.
+- Rendered HTML contains heading `"Inbox clear"` when zero rows exist.
+
+## Out of scope
+- Visual or layout changes.
+"""
+    no_qa_paths = _assert_parser_parity(
+        frontend_ext_backend_logic,
+        factory=_factory(verify="verify-factory", qa_paths=(), gate="block"),
+    )
+    assert no_qa_paths.ok is True
+    assert no_qa_paths.intake_accepted is True
+    assert no_qa_paths.warnings == ()
+    assert [(c.owner, c.assignment, c.qa_gate_status) for c in no_qa_paths.criteria] == [
+        ("review", "review-default", "not-applicable"),
+        ("review", "review-default", "not-applicable"),
+        ("review", "review-default", "not-applicable"),
+    ]
+
+    with_qa_paths = _assert_parser_parity(
+        frontend_ext_backend_logic,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+    )
+    assert with_qa_paths.ok is True
+    assert with_qa_paths.intake_accepted is True
+    assert all(c.owner == "review" and c.qa_gate_status == "not-applicable" for c in with_qa_paths.criteria)
+    assert [w.code for w in with_qa_paths.warnings] == ["ui-no-design-or-qa"]
+
+
+def test_split_issue_children_preserve_proof_ownership_and_flag_dropped_qa() -> None:
+    from lib.followups import SplitPart, split_dependencies, split_issue, split_journeys
+
+    parent = parse_intake(ISSUE_4461_DRAFT, ())
+    parts = (
+        SplitPart("Part 1: phone replay", (parent.criteria[0],), 80, None),
+        SplitPart("Part 2: phone target heights and desktop parity", (parent.criteria[2], parent.criteria[3]), 60, (1,)),
+        SplitPart("Part 3: pure helper cleanup", ("`parseLaneQuery('?lane=1')` returns `1`.",), 20, ()),
+    )
+    bodies = [
+        split_issue("4461", "https://example.test/plan", "77", number, part, "low", tuple(5000 + dep for dep in deps), journeys)[1]
+        for number, (part, deps, journeys) in enumerate(
+            zip(parts, split_dependencies(parts), split_journeys(parts, parent.journeys)), 1
+        )
+    ]
+
+    factory = _factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block")
+    child1 = _assert_parser_parity(bodies[0], factory=factory, feature_ids=("dashboard-session-drawer",))
+    assert child1.ok is True
+    assert child1.warnings == ()
+    assert [(c.id, c.owner, c.qa_gate_status) for c in child1.criteria] == [("ac-1", "qa", "covered")]
+
+    child2 = _assert_parser_parity(bodies[1], factory=factory, feature_ids=("dashboard-session-drawer",))
+    assert child2.ok is True
+    assert child2.intake_accepted is True
+    assert [(c.id, c.owner, c.qa_gate_status) for c in child2.criteria] == [
+        ("ac-1", "review", "uncovered"),
+        ("ac-2", "review", "uncovered"),
+    ]
+    child2_codes = [(w.code, w.value) for w in child2.warnings]
+    assert ("ui-no-executable-journey", None) in child2_codes
+    assert ("qa-gate-uncovered", "ac-1") in child2_codes
+    assert ("qa-gate-uncovered", "ac-2") in child2_codes
+
+    child3 = _assert_parser_parity(bodies[2], factory=factory, feature_ids=("dashboard-session-drawer",))
+    assert child3.ok is True
+    assert child3.warnings == ()
+    assert [(c.id, c.owner, c.qa_gate_status) for c in child3.criteria] == [("ac-1", "review", "not-applicable")]
+
+
+@pytest.mark.parametrize(
+    ("touches", "criterion"),
+    [
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "The API returns HTTP 413 when an uploaded image is wider than 4000 px.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "An API returning HTTP 413 above 4000 px.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "The server rejects uploaded images wider than 4000 px.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "When an uploaded image is wider than 4000 px, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "The API returns HTTP 413 for upload.bin above 4000 px.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Above 4000 px, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Over 4000 px, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "When above 4000 px, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Wider than 4000 px, the server rejects the upload.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Above 4000x4000 px, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "For a 4000 px upload, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "The API returns HTTP 413, above 4000 px.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Above 4000 px or 10 MB, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Up to 4000 px, the API returns HTTP 200.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Above 4000 px, the API returns HTTP 413 and logs a warning.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Above 4000 px, the API returns HTTP 413 and returns a JSON error message.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Above 4000 px, the API returns HTTP 413 and the server wraps the error message in JSON.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "Above 4000 px, the API returns HTTP 413 and the database table remains unchanged.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "The server rejects video clips wider than 4000 px.",
+        ),
+        (
+            "lib/dispatcher.py, tests/test_dispatcher.py",
+            "The dispatcher opens the lane for the next QA job when capacity frees up.",
+        ),
+        (
+            "lib/dispatcher.py, tests/test_dispatcher.py",
+            "A dispatcher opens a lane for queued jobs.",
+        ),
+        (
+            "lib/poller.py, tests/test_poller.py",
+            "The poller stays idle on mobile network failures.",
+        ),
+        (
+            "lib/poller.py, tests/test_poller.py",
+            "On mobile network failures, the poller backs off without dispatching.",
+        ),
+        (
+            "lib/poller.py, tests/test_poller.py",
+            "The worker pauses retries on mobile carrier outages.",
+        ),
+        (
+            "lib/evidence/receipt.py, tests/test_evidence_receipt.py",
+            "A review-only test result and a live screenshot round-trip. Persist stable object keys without signed URLs or raw secrets.",
+        ),
+        (
+            "lib/evidence/receipt.py, tests/test_evidence_receipt.py",
+            "Persist screenshot keys and screenshot storage metadata without raw secrets.",
+        ),
+    ],
+)
+def test_backend_only_criteria_do_not_trigger_ui_journey_warnings(
+    touches: str, criterion: str
+) -> None:
+    body = f"""\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: {touches}
+
+## Goal
+Verify deterministic backend behavior.
+
+## Acceptance criteria
+- {criterion}
+
+## Out of scope
+- Dashboard changes.
+"""
+    res = _assert_parser_parity(
+        body,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+    )
+    assert res.ok is True
+    assert res.uncovered_criteria == ()
+    assert [(c.owner, c.assignment, c.qa_gate_status) for c in res.criteria] == [
+        ("review", "review-default", "not-applicable"),
+    ]
+    assert res.warnings == ()
+
+
+@pytest.mark.parametrize(
+    "criterion",
+    [
+        "A visible submit button at 390 px.",
+        "At 390 px, the submit button is visible.",
+        "When POST /api/upload returns HTTP 413, the submit button stays visible at 390 px.",
+        "The API returns HTTP 200 and the submit button is visible.",
+        "The API returns HTTP 200 and renders a submit button at 390 px.",
+        "The API returns HTTP 200 and renders a visible submit button at 390 px.",
+        "When the API returns HTTP 413, an error banner appears on the page.",
+        "When the API returns HTTP 413 above 4000 px, an error banner appears on the page.",
+        "When GET /api/items returns JSON payload, clicking the Retry button opens the error dialog.",
+        "After the API returns HTTP 500, a visible validation error appears at 390 px.",
+        "After the API returns HTTP 413, the submit button fits on one line at 390 px.",
+        "After the API returns HTTP 413 above 4000 px, the submit button fits on one line at 390 px.",
+        "After the API returns HTTP 413, the form fits on one line at 390 px.",
+        "The API returns HTTP 200; at 390x844, the card fits in two columns.",
+        "The API returns HTTP 413 and the error message fits on one line at 390 px.",
+        "The API returns HTTP 413 and the API error message fits on one line at 390 px.",
+        "The API returns HTTP 413 and the API error message has 16 px padding.",
+        "The API returns HTTP 413 and the API key field fits on one line at 390 px.",
+        "The server returns HTTP 500 and the server error message wraps cleanly at 390 px.",
+        "The backend returns HTTP 422 and the backend status card fits in two columns at 390x844.",
+        "The API returns HTTP 413 and the error message from the API fits on one line at 390 px.",
+        "The API returns HTTP 413 and the HTTP 413 error message fits on one line at 390 px.",
+        "The API returns JSON payload and the JSON response preview fits on one line at 390 px.",
+        "The API returns HTTP 400 and the parsing error fits on one line at 390 px.",
+        "The API returns HTTP 200 and the API return value fits on one line at 390 px.",
+        "The API returns HTTP 413 with an error message that fits on one line at 390 px.",
+        "Above 4000 px, the API returns HTTP 413 and the API error message fits on one line at 390 px.",
+        "At 390 px, the API returns HTTP 413 and the error message fits on one line.",
+        "Below 390 px, the API returns HTTP 413 and the error message wraps onto two lines.",
+        "Under 390 px, the API returns HTTP 413 and the error message wraps cleanly.",
+        "Below 390 px, the API returns HTTP 413 and the error message wraps.",
+        "Below 390 px, the API returns HTTP 413 and the error message from the API wraps.",
+        "Below 390 px, the API returns HTTP 413; the error message wraps onto two lines.",
+        "Below 390 px, the API returns HTTP 413, wrapping the error message onto two lines.",
+        "The API returns HTTP 413 below 390 px and the error message wraps onto two lines.",
+        "The API returns HTTP 413, above 4000 px, and the error message wraps onto two lines.",
+        "The API returns HTTP 413 with an error message that wraps onto two lines at 390 px.",
+        "When width is below 390 px, the API returns HTTP 413 and the error message wraps onto two lines.",
+        "Below 390 px, the API returns HTTP 413 and the error message truncates with an ellipsis.",
+        "Below 390 px, the API returns HTTP 413 and the header collapses.",
+        "Below 390 px, the API returns HTTP 413 and the cards stack vertically.",
+        "Below 390 px, the API returns HTTP 413 and the label clips.",
+        "Below 390 px, the API returns HTTP 413 and the error message does not overflow.",
+        "Below 390 px, the API returns HTTP 413 and the error message is displayed.",
+        "The API returns HTTP 413 so that the error message has 16 px padding.",
+        "Below 390 px, the API returns HTTP 413 and the layout switches to a single column.",
+        "Below 390 px, the API returns HTTP 413 and the form uses a single column.",
+        "At 390 px, the form fits on one line after the API returns HTTP 413.",
+        "After the API returns HTTP 413, the image preview fits on one line at 390 px.",
+        "After the API returns HTTP 200, the preview keeps a 16:9 aspect ratio.",
+        "The API returns HTTP 200; at 390 px wide, the header stays aligned.",
+        "Clicking a job opens the lane view.",
+        "The header collapses on mobile.",
+        "On mobile only, the header collapses.",
+        "The header collapses on mobile portrait screens.",
+        "On mobile landscape viewports, the tabs stack.",
+        "On tablet portrait screens, the sidebar collapses.",
+        "On mobile devices, the submit button is visible.",
+        "The checkout page matches the reference screenshot.",
+        "The checkout page matches the baseline screenshot.",
+        "Compare the rendered checkout page against the golden screenshot.",
+    ],
+)
+def test_visible_ui_and_mixed_criteria_require_live_proof(criterion: str) -> None:
+    body = f"""\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/app.py, tests/test_app.py
+
+## Goal
+Keep visible UI behavior covered by live QA even when paired with API terms.
+
+## Acceptance criteria
+- {criterion}
+
+## Out of scope
+- Unrelated views.
+"""
+    res = _assert_parser_parity(
+        body,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+    )
+    assert res.ok is True
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in res.criteria] == [
+        ("ac-1", "review", "review-default", "uncovered"),
+    ]
+    codes = {w.code for w in res.warnings}
+    assert "ui-no-executable-journey" in codes
+    assert "qa-gate-uncovered" in codes
+
+
+def test_explicit_qa_and_proof_mappings_remain_authoritative() -> None:
+    factory = _factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block")
+
+    qa_tagged_backend = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/upload_api.py
+Features: upload-flow
+
+## Goal
+Exercise upload limit end to end.
+
+## Acceptance criteria
+- qa(upload-flow): The API returns HTTP 413 above 4000 px.
+
+## Out of scope
+- Other endpoints.
+"""
+    qa_res = _assert_parser_parity(qa_tagged_backend, factory=factory, feature_ids=("upload-flow",))
+    assert qa_res.ok is True
+    assert qa_res.warnings == ()
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in qa_res.criteria] == [
+        ("ac-1", "qa", "qa-tag", "covered"),
+    ]
+
+    proof_mapped_qa_backend = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/upload_api.py
+
+## Goal
+Verify upload limit with explicit QA mapping.
+
+## Proof mapping
+- ac-1 (qa): upload-flow
+
+## Acceptance criteria
+- The API returns HTTP 413 above 4000 px.
+
+## Out of scope
+- Other endpoints.
+"""
+    mapped_qa_res = _assert_parser_parity(proof_mapped_qa_backend, factory=factory, feature_ids=("upload-flow",))
+    assert mapped_qa_res.ok is True
+    assert [(c.id, c.owner, c.qa_gate_status) for c in mapped_qa_res.criteria] == [
+        ("ac-1", "review", "uncovered"),
+    ]
+    assert ("qa-gate-uncovered", "ac-1") in [(w.code, w.value) for w in mapped_qa_res.warnings]
+
+    proof_mapped_review_ui = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/app.py
+
+## Goal
+Verify button visibility via review proof mapping.
+
+## Proof mapping
+- ac-1 (review): verified by `tests/test_app.py::test_submit_button`
+
+## Acceptance criteria
+- A visible submit button at 390 px.
+- review: When the API returns HTTP 200, the submit button stays visible at 390 px.
+
+## Out of scope
+- Other views.
+"""
+    mapped_review_res = _assert_parser_parity(proof_mapped_review_ui, factory=factory, feature_ids=("upload-flow",))
+    assert mapped_review_res.ok is True
+    assert mapped_review_res.warnings == ()
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in mapped_review_res.criteria] == [
+        ("ac-1", "review", "review-mapped", "not-applicable"),
+        ("ac-2", "review", "review-mapped", "not-applicable"),
+    ]

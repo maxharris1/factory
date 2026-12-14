@@ -9,7 +9,15 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
-from lib import attention, change_classifier, item_owner, project_rules, security_scan, wait_brief
+from lib import (
+    attention,
+    change_classifier,
+    item_owner,
+    knowledge_store,
+    project_rules,
+    security_scan,
+    wait_brief,
+)
 from lib.dispatch.helpers import _matching_head, preserve_finished_own_closes
 from lib.intake_risk import INTAKE_RISK_SCHEMA
 from lib.pr_title import SOURCES_TABLE
@@ -847,6 +855,8 @@ class StateSchema:
                     SELECT '{source}', COALESCE(MAX(rowid), 0) FROM {source}
                     """
                 )
+        with self.connect() as connection:
+            knowledge_store.upgrade(connection)
 
 
 def _add_missing_columns(

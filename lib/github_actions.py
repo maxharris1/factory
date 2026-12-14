@@ -148,7 +148,7 @@ _ISO_8601 = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?"
     r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
-_CI_SKIP = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE)
+CI_SKIP_DIRECTIVE = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]", re.IGNORECASE)
 _SKIP_CHECKS = re.compile(r"^\s*skip-checks\s*:", re.IGNORECASE)
 _HTTP_STATUS = re.compile(r"\(HTTP ([0-9]{3})\)")
 _INCLUDED_STATUS = re.compile(r"^HTTP/\S+\s+([0-9]{3})\b")
@@ -638,8 +638,12 @@ class GitHubReviewActions:
         if before_post is not None:
             before_post()
         args = ["-X", "POST", _repo_path(repo) + "/issues", "-f", f"title={title}", "-f", f"body={body}"]
+        seen: set[str] = set()
         for label in labels:
-            args.extend(("-f", f"labels[]={label}"))
+            key = label.casefold()
+            if label and key not in seen:
+                seen.add(key)
+                args.extend(("-f", f"labels[]={label}"))
         return _issue_number(_object(self._json(*args)).get("number"))
 
     def marked_issues(self, repo: str, marker: str, since: float) -> tuple[int, ...]:
@@ -704,6 +708,10 @@ class GitHubReviewActions:
         self, ticket: TrackedTicket, number: int, body: str, marker: str
     ) -> None:
         self._comment_once(ticket.repo, str(_issue_number(number)), body, marker)
+
+    def issue_labels(self, ticket: TrackedTicket, number: int) -> tuple[str, ...]:
+        endpoint = f"{_repo_path(ticket.repo)}/issues/{_issue_number(number)}/labels?per_page=100"
+        return tuple(sorted(dict.fromkeys(_labels(self._pages(endpoint, use_cache=False)))))
 
     def open_issue_labels(self, ticket: TrackedTicket, number: int) -> tuple[str, ...] | None:
         issue_number = _issue_number(number)
@@ -2201,7 +2209,7 @@ def _object(value: object) -> dict[str, Any]:
 
 def _without_ci_skip(message: str) -> str:
     lines = (
-        " ".join(_CI_SKIP.sub("", line).split()) if _CI_SKIP.search(line) else line
+        " ".join(CI_SKIP_DIRECTIVE.sub("", line).split()) if CI_SKIP_DIRECTIVE.search(line) else line
         for line in message.splitlines()
         if _SKIP_CHECKS.match(line) is None
     )

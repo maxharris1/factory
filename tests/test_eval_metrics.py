@@ -14,6 +14,7 @@ import pytest
 from datetime import datetime, timezone
 
 from lib import cli, feeder, job_detail, remote, telemetry
+from lib.dashboard_evals import collect_weekly
 from lib.device_pool import DevicePool
 from lib.eval_report import (
     NO_RATIO,
@@ -29,7 +30,7 @@ from lib.factory_md import HoldConfig
 from lib.queue import JobRequest
 from lib.state_backup import backup
 from lib.update_check import UpdateClass
-from tests.test_dispatcher import setup
+from tests.test_dispatcher import GO, comment, setup, ticket
 from tests.merge_queue_support import Board, sha
 from tests.test_lifecycle import HEADS, Flow
 from tests.test_remote_start import config_of, machines_file
@@ -690,6 +691,7 @@ def _raw_job(
     created: int = 3,
     handoff: str | None = None,
     state: str = "done",
+    attempt: int = 1,
 ) -> None:
     job_id = f"{action}-{ticket_id}-{connection.execute('SELECT COUNT(*) FROM jobs').fetchone()[0]}"
     connection.execute(
@@ -698,9 +700,9 @@ def _raw_job(
             id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,
             timeout_seconds, generation, attempt, head, detail, state, created_at,
             last_activity_at, handoff_comment_id
-        ) VALUES (?, ?, 'owner/repo', ?, ?, 'claude', 's', 60, 1, 1, ?, ?, ?, ?, 0, ?)
+        ) VALUES (?, ?, 'owner/repo', ?, ?, 'claude', 's', 60, 1, ?, ?, ?, ?, ?, 0, ?)
         """,
-        (job_id, job_id, ticket_id, action, head, json.dumps(detail), state, _day(created), handoff),
+        (job_id, job_id, ticket_id, action, attempt, head, json.dumps(detail), state, _day(created), handoff),
     )
 
 
@@ -1192,3 +1194,514 @@ def test_scorecard_averages_known_tokens_and_splits_exit0_failures(tmp_path: Pat
     assert payload["build"]["exit0_fail_pct"] == 40.0
     assert payload["review"]["avg_total_tokens"] is None
     assert payload["review"]["exit0_fail_pct"] == 0.0
+
+
+def _split_brief(parent: int) -> dict[str, object]:
+    return {"brief_text": f"**Brief**\n\n### Ticket\n```\nSplit from #{parent} (plan p).\n\nRisk: low\n```\n"}
+
+
+def _outcome_db(directory: Path) -> Path:
+    _dispatcher, queue = setup(directory)
+    with sqlite3.connect(queue.path) as connection:
+        telemetry.ensure_table(connection)
+        feeder.ensure_tables(connection)
+        for issue, state, bug in (("40", "split-parent", 0), ("41", "done", 0), ("42", "done", 0), ("50", "fed", 1), ("60", "abandoned", 0)):
+            connection.execute(
+                f"INSERT INTO {feeder.FEEDER_TABLE} (repo, issue, tracker, title, harness, state, bug, risk, "
+                "issue_created_at, ticket_id, first_seen_at, seen_at) "
+                "VALUES ('owner/repo', ?, 'github', 't', 'claude', ?, ?, 'low', 0, ?, 0, 0)",
+                (issue, state, bug, issue),
+            )
+        for ticket_id, state in (("40", "abandoned"), ("41", "merged"), ("42", "merged"), ("50", "building"), ("60", "abandoned")):
+            _ticket(connection, ticket_id, state=state)
+        _raw_job(connection, "40", "plan", {}, created=2)
+        _raw_job(connection, "41", "build", _split_brief(40), created=3, state="failed")
+        _raw_job(connection, "41", "build", _split_brief(40), created=4, attempt=2)
+        _raw_job(connection, "42", "build", _split_brief(40), created=4)
+        _raw_job(connection, "50", "build", {}, created=5)
+        _raw_job(connection, "60", "build", {}, created=5, state="failed")
+        for job_id, created in connection.execute("SELECT id, created_at FROM jobs").fetchall():
+            if not job_id.startswith("plan"):
+                _telemetry(connection, job_id, {}, elapsed=600)
+                connection.execute(
+                    f"UPDATE {telemetry.TABLE} SET started_at = ? WHERE job_id = ?", (created + 60, job_id)
+                )
+        _head_verdict(connection, "41", "v41-1", "R", day=5, review_round=1, lines=10)
+        _head_verdict(connection, "41", "v41-2", "A", day=6, review_round=2, lines=10)
+        _head_verdict(connection, "42", "v42-1", "A", day=6, review_round=1, lines=10)
+        connection.execute(
+            "UPDATE verdict_heads SET verdict = CASE comment_id WHEN 'v41-1' THEN 'REVISE' ELSE 'APPROVE' END"
+        )
+        _transition(connection, "41", 7)
+        _transition(connection, "42", 8)
+    return queue.path
+
+
+def test_a_split_parent_and_its_merged_parts_are_one_outcome_with_every_attempt(tmp_path: Path) -> None:
+    work = build_metrics(_outcome_db(tmp_path), since=SINCE, until=UNTIL).outcome_work
+
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["status"] == "delivered"
+    assert split["tickets"] == ["40", "41", "42"]
+    assert split["attempts"] == 4
+    assert split["first_decision"] == "revise"
+    assert split["rounds"] == {"value": 3, "label": "measured"}
+    assert split["retries"] == {"value": 1, "label": "measured"}
+    assert split["active_seconds"] == {"value": 1800, "label": "estimated"}
+    assert split["queue_seconds"] == {"value": 180, "label": "estimated"}
+    assert [row["id"] for row in work["outcomes"]] == ["owner/repo#40", "owner/repo#50", "owner/repo#60"]
+
+
+def test_work_per_outcome_groups_by_project_and_work_type_and_keeps_incomplete_work(
+    tmp_path: Path,
+) -> None:
+    db = _outcome_db(tmp_path)
+    groups = {group["work_type"]: group for group in build_metrics(db, since=SINCE, until=UNTIL).outcome_work["groups"]}
+
+    assert groups["bug-fix"]["delivered"] == 0
+    assert groups["bug-fix"]["incomplete"] == 1
+    assert groups["bug-fix"]["attempts_per_outcome"] is None
+    assert groups["bug-fix"]["rounds"] == {"measured": 0, "missing": 0, "p50": None, "p90": None}
+    feature = groups["feature"]
+    assert (feature["project"], feature["delivered"], feature["incomplete"], feature["abandoned"]) == (
+        "owner/repo", 1, 0, 1
+    )
+    assert feature["attempts_per_outcome"] == 4.0
+    assert feature["first_decision"] == {"revise": 1}
+    assert feature["rounds"] == {"measured": 1, "missing": 0, "p50": 3.0, "p90": 3.0}
+    assert feature["active_seconds"] == {"measured": 0, "missing": 1, "p50": None, "p90": None}
+
+    text = render_metrics(build_metrics(db, since=SINCE, until=UNTIL))
+    assert "owner/repo bug-fix delivered 0 incomplete 1 abandoned 0 attempts-per-outcome - first-decision" in text
+    assert "  rounds measured 1 missing 0 p50 3.0 p90 3.0" in text
+    payload = json.loads(render_metrics_json(build_metrics(db, since=SINCE, until=UNTIL)))
+    assert payload["outcome_work"]["groups"][0]["attempts_per_outcome"] is None
+
+
+def test_retries_count_retry_jobs_not_failed_attempts(tmp_path: Path) -> None:
+    now = [100.0]
+    dispatcher, queue = setup(tmp_path, now)
+    dispatcher.process(ticket(comment("go-1", GO.format(state="building"), author="grok-login")))
+    for claim_at in (110, 130):
+        now[0] = claim_at
+        job = queue.claim("claude")
+        assert job is not None
+        now[0] = claim_at + 10
+        queue.finish(job.id, owner="claude", handoff_comment_id=None)
+        now[0] = claim_at + 11
+        dispatcher.reconcile_jobs()
+
+    [row] = build_metrics(queue.path).outcome_work["outcomes"]
+    assert row["retries"] == {"value": 1, "label": "measured"}
+
+
+def test_an_unsettled_split_stays_incomplete_and_withholds_its_ratio(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "INSERT INTO feeder_split_unsettled (repo, parent, checked_at) VALUES ('owner/repo', 40, ?)", (_day(8),)
+        )
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+
+    assert next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")["status"] == "incomplete"
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert (feature["delivered"], feature["incomplete"], feature["attempts_per_outcome"]) == (0, 1, None)
+
+
+def test_rounds_without_posting_times_are_still_counted(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("ALTER TABLE verdict_heads DROP COLUMN posted_at")
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["rounds"] == {"value": 3, "label": "measured"}
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert feature["rounds"] == {"measured": 1, "missing": 0, "p50": 3.0, "p90": 3.0}
+
+
+@pytest.mark.parametrize("posting", ["recorded", "null", "dropped"])
+def test_a_split_first_decision_follows_verdict_order_across_its_parts(tmp_path: Path, posting: str) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM verdict_heads WHERE ticket_id = '41'")
+        connection.execute("UPDATE verdict_heads SET posted_at = ? WHERE comment_id = 'v42-1'", (_day(4),))
+        connection.execute("UPDATE handled_times SET handled_at = ? WHERE comment_id = 'v42-1'", (_day(4),))
+        for comment_id, review_round, day, verdict in (("v41-1", 1, 5, "REVISE"), ("v41-2", 2, 6, "APPROVE")):
+            connection.execute(
+                "INSERT INTO verdict_heads (repo, ticket_id, comment_id, head, review_round, posted_at, "
+                "changed_lines, verdict) VALUES ('owner/repo', '41', ?, ?, ?, ?, 10, ?)",
+                (comment_id, comment_id, review_round, _day(day), verdict),
+            )
+        if posting == "null":
+            connection.execute("UPDATE verdict_heads SET posted_at = NULL")
+        elif posting == "dropped":
+            connection.execute("ALTER TABLE verdict_heads DROP COLUMN posted_at")
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["first_decision"] == "approve"
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert feature["first_decision"] == {"approve": 1}
+
+
+def test_retries_are_unavailable_when_jobs_record_no_attempt(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("ALTER TABLE jobs DROP COLUMN attempt")
+    feature = next(
+        group
+        for group in build_metrics(db, since=SINCE, until=UNTIL).outcome_work["groups"]
+        if group["work_type"] == "feature"
+    )
+
+    assert feature["retries"] == {"measured": 0, "missing": 1, "p50": None, "p90": None}
+
+
+def test_split_with_abandoned_required_part_stays_incomplete_with_no_delivery_ratio(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ticket_transitions WHERE ticket_id = '42'")
+        connection.execute(f"UPDATE {feeder.FEEDER_TABLE} SET state = 'abandoned' WHERE issue = '42'")
+        connection.execute("UPDATE ticket_state SET workflow_state = 'abandoned' WHERE ticket_id = '42'")
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+
+    outcomes = {row["id"]: row for row in work["outcomes"]}
+    split = outcomes["owner/repo#40"]
+    assert split["status"] == "incomplete"
+    assert split["tickets"] == ["40", "41", "42"]
+    assert split["attempts"] == 4
+    assert split["retries"] == {"value": 1, "label": "measured"}
+    assert outcomes["owner/repo#50"]["status"] == "incomplete"
+    assert outcomes["owner/repo#60"]["status"] == "abandoned"
+
+    groups = {group["work_type"]: group for group in work["groups"]}
+    feature = groups["feature"]
+    assert (feature["delivered"], feature["incomplete"], feature["abandoned"], feature["attempts_per_outcome"]) == (
+        0, 1, 1, None
+    )
+    assert feature["first_decision"] == {}
+    assert feature["rounds"] == {"measured": 0, "missing": 0, "p50": None, "p90": None}
+    assert (groups["bug-fix"]["delivered"], groups["bug-fix"]["incomplete"], groups["bug-fix"]["attempts_per_outcome"]) == (
+        0, 1, None
+    )
+
+
+def test_abandoned_split_attempt_with_successful_replacement_delivers_once(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ticket_transitions WHERE ticket_id = '42'")
+        connection.execute("DELETE FROM ticket_state WHERE ticket_id = '42'")
+        connection.execute("DELETE FROM jobs WHERE ticket_id = '42'")
+        connection.execute("DELETE FROM verdict_heads WHERE ticket_id = '42'")
+        connection.execute(
+            f"UPDATE {feeder.FEEDER_TABLE} SET ticket_id = '242', state = 'done' WHERE issue = '42'"
+        )
+        connection.executemany(
+            "INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES ('owner/repo', ?, '#42', ?)",
+            [("142", "142"), ("242", "242")],
+        )
+        _ticket(connection, "142", state="abandoned")
+        _raw_job(connection, "142", "build", _split_brief(40), created=4)
+        connection.execute(
+            "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+            "VALUES ('owner/repo', '142', 'building', 'abandoned', ?, 'poll')",
+            (_day(5),),
+        )
+        _ticket(connection, "242", state="merged")
+        _raw_job(connection, "242", "build", _split_brief(40), created=6)
+        _transition(connection, "242", 9)
+
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+    assert [row["id"] for row in work["outcomes"]] == ["owner/repo#40", "owner/repo#50", "owner/repo#60"]
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["status"] == "delivered"
+    assert split["tickets"] == ["142", "242", "40", "41"]
+    assert split["attempts"] == 5
+
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert (feature["delivered"], feature["incomplete"], feature["abandoned"], feature["attempts_per_outcome"]) == (
+        1, 0, 1, 5.0
+    )
+
+
+def test_distinct_merged_sibling_does_not_replace_abandoned_split_part(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ticket_transitions WHERE ticket_id = '42'")
+        connection.execute(f"UPDATE {feeder.FEEDER_TABLE} SET state = 'abandoned' WHERE issue = '42'")
+        connection.execute("UPDATE ticket_state SET workflow_state = 'abandoned' WHERE ticket_id = '42'")
+        connection.execute(
+            f"INSERT INTO {feeder.FEEDER_TABLE} (repo, issue, tracker, title, harness, state, bug, risk, "
+            "issue_created_at, ticket_id, first_seen_at, seen_at) "
+            "VALUES ('owner/repo', '43', 'github', 't', 'claude', 'done', 0, 'low', 0, '43', 0, 0)"
+        )
+        _ticket(connection, "43", state="merged")
+        _raw_job(connection, "43", "build", _split_brief(40), created=6)
+        _transition(connection, "43", 9)
+
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["status"] == "incomplete"
+    assert split["attempts"] == 5
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert (feature["delivered"], feature["incomplete"], feature["attempts_per_outcome"]) == (0, 1, None)
+
+
+def test_bookkeeping_parent_without_ticket_state_or_feeder_row_is_not_a_missing_child(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ticket_state WHERE ticket_id = '40'")
+        connection.execute(f"DELETE FROM {feeder.FEEDER_TABLE} WHERE issue = '40'")
+
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["status"] == "delivered"
+    assert split["tickets"] == ["40", "41", "42"]
+    assert split["attempts"] == 4
+
+
+def test_split_with_all_children_abandoned_stays_abandoned(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ticket_transitions WHERE ticket_id IN ('41', '42')")
+        connection.execute(f"UPDATE {feeder.FEEDER_TABLE} SET state = 'abandoned' WHERE issue IN ('41', '42')")
+        connection.execute("UPDATE ticket_state SET workflow_state = 'abandoned' WHERE ticket_id IN ('41', '42')")
+
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["status"] == "abandoned"
+    assert split["attempts"] == 4
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert (feature["delivered"], feature["incomplete"], feature["abandoned"], feature["attempts_per_outcome"]) == (
+        0, 0, 2, None
+    )
+
+
+def _release_db(directory: Path) -> Path:
+    db = _outcome_db(directory)
+    with sqlite3.connect(db) as connection:
+        connection.executemany(
+            "INSERT INTO ticket_transitions (repo, ticket_id, to_state, at, source) VALUES (?, ?, ?, ?, 'poll')",
+            [
+                ("owner/repo", "41", "building", _day(4)),
+                ("owner/repo", "70", "building", _day(10)),
+                ("owner/repo", "70", "merged", _day(11)),
+                ("other/repo", "41", "merged", _day(19)),
+            ],
+        )
+        _head_verdict(connection, "70", "v70", "A", day=11, review_round=1, lines=5)
+        connection.execute("UPDATE verdict_heads SET verdict = 'APPROVE' WHERE ticket_id = '70'")
+        connection.execute(
+            "UPDATE feeder_items SET title = 'fix: regression from #41', issue_created_at = ?, seen_at = ? "
+            "WHERE issue = '50'", (_day(9), _day(9)),
+        )
+        connection.execute("UPDATE feeder_items SET seen_at = ? WHERE issue = '60'", (_day(20),))
+        _engine_decision(connection, "41", "cap", "r3", "first-cap-grant", "escalated", day=5)
+        _engine_decision(connection, "42", "cap", "r3", "first-cap-grant", "granted", day=6)
+        connection.execute(
+            "UPDATE jobs SET detail = json_set(detail, '$.prompt_cost', "
+            "json_object('job_id', id, 'estimated_tokens', 300)) WHERE ticket_id = '42'"
+        )
+        connection.execute(
+            "UPDATE job_telemetry SET tokens_unknown = 0, tokens_in = 100, tokens_cached = 10, "
+            "tokens_out = 20, cost_usd = 0.05 WHERE job_id LIKE 'build-41-%'"
+        )
+        connection.execute("UPDATE job_telemetry SET tokens_unknown = 1, tokens_in = 999 WHERE job_id LIKE 'build-42-%'")
+    return db
+
+
+def test_release_scorecard_reports_each_field_by_project_and_week(tmp_path: Path) -> None:
+    metrics = build_metrics(_release_db(tmp_path), since=SINCE, until="2026-11-20T00:00:00Z")
+    card = json.loads(render_metrics_json(metrics))["release_scorecard"]
+    assert card["version"] == 1
+    rows = {(row["project"], row["period"]): row for row in card["rows"]}
+    assert {key: row["outcomes"] for key, row in rows.items()} == {
+        ("owner/repo", "2026-W45"): 3, ("owner/repo", "2026-W46"): 1, ("owner/repo", "all"): 4,
+        ("other/repo", "2026-W47"): 1, ("other/repo", "all"): 1, ("all", "all"): 5,
+    }
+    week = rows["owner/repo", "2026-W45"]
+    assert week["verified_delivery"] == {"value": 0.5, "label": "measured", "covered": 2, "total": 3}
+    assert week["first_review_approve"]["value"] == 0
+    assert week["escalations"] == {"value": 1, "label": "measured", "covered": 3, "total": 3}
+    assert week["escape_rate"] == {"value": 1, "label": "measured", "covered": 1, "total": 1}
+    assert week["tokens_measured"] == {"value": 240, "label": "measured", "covered": 2, "total": 6}
+    assert week["cost_usd_measured"] == {"value": 0.1, "label": "measured", "covered": 2, "total": 6}
+    assert week["tokens_estimated"] == {"value": 300, "label": "estimated", "covered": 1, "total": 6}
+    project = rows["owner/repo", "all"]
+    assert project["first_review_approve"]["value"] == project["escape_rate"]["value"] == 0.5
+    assert (project["rounds"]["p50"], project["rounds"]["p90"]) == (2, 2.8)
+    assert (project["cycle_hours"]["p50"], project["cycle_hours"]["p90"]) == (60, 88.8)
+    assert rows["other/repo", "all"]["escalations"]["value"] == 0
+    for name in ("escape_rate", "first_review_approve"):
+        assert rows["all", "all"][name] == {"value": 0.5, "label": "measured", "covered": 2, "total": 3}
+    text = render_metrics(metrics)
+    assert "release scorecard v1\n" in text
+    assert "owner/repo 2026-W45 outcomes 3 verified_delivery 0.5 measured 2/3" in text
+    assert "cycle_hours p50 60.0 p90 88.8 measured 2/2" in text
+    assert "tokens_estimated 300 estimated 1/6" in text
+
+
+def test_release_scorecard_labels_missing_fields_with_coverage(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        for table in ("engine_decisions", "job_telemetry", "verdict_heads"):
+            connection.execute(f"DROP TABLE {table}")
+    metrics = build_metrics(db, since=SINCE, until=UNTIL)
+    row = next(r for r in metrics.release_scorecard["rows"] if r["project"] == "all")
+    for name, total in (("escalations", 3), ("tokens_measured", 6), ("cost_usd_measured", 6),
+                        ("tokens_estimated", 6), ("first_review_approve", 1), ("escape_rate", 1)):
+        assert row[name] == {"value": None, "label": "unavailable", "covered": 0, "total": total}
+    assert row["rounds"]["p50"] is row["rounds"]["p90"] is None
+    assert "tokens_measured - unavailable 0/6" in render_metrics(metrics)
+
+
+def test_release_scorecard_excludes_an_abandoned_required_child_from_delivery(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE feeder_items SET state = 'abandoned' WHERE issue = '42'")
+        connection.execute("UPDATE ticket_state SET workflow_state = 'abandoned' WHERE ticket_id = '42'")
+    card = build_metrics(db, since=SINCE, until=UNTIL).release_scorecard
+    row = next(r for r in card["rows"] if r["project"] == "all")
+    assert row["verified_delivery"] == {"value": 0, "label": "measured", "covered": 1, "total": 3}
+    assert row["cycle_hours"]["total"] == row["first_review_approve"]["total"] == 0
+
+
+def test_release_scorecard_withholds_escape_if_regression_was_edited_after_cutoff(tmp_path: Path) -> None:
+    db = _release_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE feeder_items SET seen_at = ? WHERE issue = '50'", (_day(21),))
+    card = build_metrics(db, since=SINCE, until="2026-11-20T00:00:00Z").release_scorecard
+    row = next(r for r in card["rows"] if r["project"] == "all")
+    assert row["escape_rate"] == {"value": 0, "label": "measured", "covered": 1, "total": 3}
+
+
+def test_release_scorecard_counts_child_usage_once_per_job_and_separates_pricing(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        _telemetry(connection, "child", {}, tokens=(1_000_000, 0, 0))
+        connection.execute(
+            "UPDATE job_telemetry SET parent_job_id = (SELECT id FROM jobs WHERE ticket_id = '42') "
+            "WHERE job_id = 'child'"
+        )
+        connection.execute(
+            "UPDATE job_telemetry SET tokens_unknown = 0, tokens_in = 30, cost_usd = 1, cost_estimated = 1 "
+            "WHERE job_id LIKE 'build-42-%'"
+        )
+    card = build_metrics(db, since="2026-11-08T00:00:00Z", until=UNTIL).release_scorecard
+    row = next(r for r in card["rows"] if r["project"] == "all")
+    assert row["tokens_measured"] == {"value": 1_000_030, "label": "measured", "covered": 1, "total": 4}
+    assert row["cost_usd_estimated"] == {"value": 4, "label": "estimated", "covered": 1, "total": 4}
+    assert row["cost_usd_measured"]["label"] == "unavailable"
+    assert row["escape_rate"]["label"] == "unavailable"
+
+
+def test_release_scorecard_groups_undated_outcomes_only_in_an_unbounded_report(tmp_path: Path) -> None:
+    _, queue = setup(tmp_path)
+    with sqlite3.connect(queue.path) as connection:
+        _ticket(connection, "1", state="building")
+    rows = build_metrics(queue.path).release_scorecard["rows"]
+    row = next(r for r in rows if r["period"] == "unknown")
+    assert row["verified_delivery"] == {"value": None, "label": "unavailable", "covered": 0, "total": 1}
+    assert build_metrics(queue.path, since=SINCE).release_scorecard == {"version": 1, "rows": []}
+
+
+def test_release_comparison_identical_baseline_has_zero_deltas(tmp_path: Path) -> None:
+    db = _release_db(tmp_path)
+    current = build_metrics(db, since=SINCE, until="2026-11-20T00:00:00Z")
+    baseline = build_metrics(db, since=SINCE, until="2026-11-20T00:00:00Z")
+    card = json.loads(render_metrics_json(current, baseline))["release_scorecard"]
+    assert [row["project"] for row in card["comparison"]] == ["all", "other/repo", "owner/repo"]
+    for row in card["comparison"]:
+        assert row["assessment"] == "unchanged"
+        assert row["sample"]["current"] == row["sample"]["baseline"]
+        assert all(value == 0 for value in row["delta"].values() if value is not None)
+    delta = card["comparison"][0]["delta"]
+    assert delta["rounds"] == delta["rounds_p90"] == delta["cycle_hours"] == delta["cycle_hours_p90"] == 0
+    assert delta["tokens_measured"] == delta["tokens_estimated"] == delta["cost_usd_measured"] == 0
+    assert delta["cost_usd_estimated"] is None
+
+
+def _release_cohort(directory: Path, decisions: str, *, escape: bool = False) -> Path:
+    _, queue = setup(directory)
+    with sqlite3.connect(queue.path) as connection:
+        feeder.ensure_tables(connection)
+        for i, decision in enumerate(decisions, start=1):
+            _head_verdict(connection, str(i), f"v{i}", decision, day=6, review_round=1, lines=5)
+            _transition(connection, str(i), 7)
+        connection.execute(
+            "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, "
+            "issue_created_at, first_seen_at, seen_at) "
+            "VALUES ('owner/repo', '99', 'github', ?, 'claude', 'fed', 'low', ?, ?, ?)",
+            ("fix: regression from #1" if escape else "unrelated", _day(9), _day(9), _day(20)),
+        )
+    return queue.path
+
+
+@pytest.mark.parametrize(("escape", "assessment"), [(True, "regressed"), (False, "mixed")])
+def test_release_comparison_higher_approvals_on_smaller_sample(tmp_path: Path, escape: bool, assessment: str) -> None:
+    until = "2026-11-20T00:00:00Z"
+    baseline = build_metrics(_release_cohort(tmp_path / "base", "AARR"), until=until)
+    current = build_metrics(_release_cohort(tmp_path / "now", "AA", escape=escape), until=until)
+    rows = json.loads(render_metrics_json(current, baseline))["release_scorecard"]["comparison"]
+    assert [row["project"] for row in rows] == ["all", "owner/repo"]
+    for row in rows:
+        assert row["sample"] == {
+            "current": {"outcomes": 2, "settled": 2}, "baseline": {"outcomes": 4, "settled": 4},
+        }
+        assert row["delta"]["first_review_approve"] == 0.5
+        assert row["delta"]["escape_rate"] == (0.5 if escape else 0)
+        assert row["assessment"] == assessment
+    text = render_metrics(current, baseline)
+    assert f"release scorecard delta owner/repo {assessment}" in text
+    assert "first_review_approve 0.5" in text
+
+
+def test_release_comparison_distinguishes_fewer_escapes_from_missing_observations(tmp_path: Path) -> None:
+    db = _release_cohort(tmp_path / "now", "AA")
+    until = "2026-11-20T00:00:00Z"
+    baseline = build_metrics(_release_cohort(tmp_path / "base", "AA", escape=True), until=until)
+    for cutoff, delta, assessment in [(until, -0.5, "improved"), (UNTIL, None, "insufficient")]:
+        report = json.loads(render_metrics_json(build_metrics(db, until=cutoff), baseline))
+        row = report["release_scorecard"]["comparison"][0]
+        assert row["delta"]["escape_rate"] == delta
+        assert row["assessment"] == assessment
+
+
+def test_release_comparison_matches_projects_and_guards_delivery(tmp_path: Path) -> None:
+    until = "2026-11-20T00:00:00Z"
+    baseline = build_metrics(_release_cohort(tmp_path / "base", "RR", escape=True), until=until)
+    current = build_metrics(_release_db(tmp_path / "now"), until=until)
+    card = json.loads(render_metrics_json(current, baseline))["release_scorecard"]
+    rows = {row["project"]: row for row in card["comparison"]}
+    assert rows["all"]["delta"]["verified_delivery"] == -0.25
+    project = rows["owner/repo"]
+    assert project["delta"]["verified_delivery"] == -0.3333
+    assert project["delta"]["escape_rate"] == 0
+    assert project["delta"]["first_review_approve"] == 0.5
+    assert project["assessment"] == "regressed"
+    added = rows["other/repo"]
+    assert added["sample"]["baseline"] == {"outcomes": 0, "settled": 0}
+    assert all(value is None for value in added["delta"].values())
+    assert added["assessment"] == "insufficient"
+
+
+def test_release_comparison_preserves_weekly_consumers(tmp_path: Path) -> None:
+    metrics = build_metrics(_release_db(tmp_path), since=SINCE, until="2026-11-20T00:00:00Z")
+    compared = render_metrics_json(metrics, metrics)
+    report = json.loads(compared)
+    plain = json.loads(render_metrics_json(metrics))
+    assert {"metrics", "weekly_digest", "model_scorecard", "outcome_work"} <= report.keys()
+    assert "comparison" not in plain["release_scorecard"]
+    assert report.pop("baseline") == plain
+    assert report["release_scorecard"].pop("comparison")
+    assert report == plain
+    path = tmp_path / "weekly-2026-11-23.json"
+    path.write_text(compared)
+    weekly = collect_weekly(tmp_path)
+    assert weekly["state"] == "ok" and weekly["weeks"][0]["metrics"]
+    assert {"weekly_digest", "model_scorecard"} <= weekly.keys()
+    assert weekly.pop("release_scorecard")["comparison"]["assessment"] == "unchanged"
+    del plain["release_scorecard"]
+    path.write_text(json.dumps(plain))
+    assert collect_weekly(tmp_path) == {**weekly, "release_scorecard": {"project": "all", "state": "unsupported"}}

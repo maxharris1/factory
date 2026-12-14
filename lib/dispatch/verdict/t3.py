@@ -22,6 +22,7 @@ from lib.dispatch.shared_rules import answers_rebase_review
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, Registration, TrackedTicket
 from lib.dispatch.verdict.convergence import Continue, Repeated, Stalled
+from lib.handoff import parse_comment
 from lib.queue import JobRequest
 
 
@@ -29,6 +30,20 @@ from lib.queue import JobRequest
 class ReviseCIGate:
     outcome: tuple[bool, str] | None = None
     ci_failure: tuple[str, ...] = ()
+
+
+def _brief_only_dispute(
+    ticket: TrackedTicket, comment: Comment, fields: Mapping[str, str], qa: QaFix | None
+) -> dict[str, str]:
+    from lib.evidence.findings import brief_owned_findings
+
+    if fields.get("check") == "qa-evidence" or fields.get("ac") != "met" or qa is not None:
+        return {}
+    ci = ticket.ci.get(ticket.current_head)
+    if ci is not None and ci.status == "failure":
+        return {}
+    findings = brief_owned_findings(parse_comment(comment.body).body, require_all_blockers=True)
+    return findings if findings and verdict_blocking(comment) == findings.keys() else {}
 
 
 class T3Mixin:
@@ -120,6 +135,10 @@ class T3Mixin:
         verdict_head = fields.get("head")
         if _matching_head(verdict_head or "", ticket.current_head) is None:
             return True, "stale-revise"
+        with self._connect() as connection:
+            prior = self._prior_revise(connection, ticket, comment)
+        if prior is not None:
+            return self._finish_revise(ticket, comment, *prior)
         if "unsat" in fields:
             return self._t3_unsat(
                 ticket, comment, fields["unsat"], reported_round, evidence_check=evidence_check
@@ -133,6 +152,8 @@ class T3Mixin:
                     self.qa.wake_skill_drift(ticket, drift_report_id, ticket.current_head)
                 if report_id is not None:
                     qa = self.qa.fix(ticket, report_id)
+        if dispute := _brief_only_dispute(ticket, comment, fields, qa):
+            return self._t3_unsat(ticket, comment, dispute, reported_round)
         qa_ids = frozenset(qa.failed) if qa is not None else frozenset()
         match self._convergence(ticket, comment, reported_round, qa_ids):
             case Repeated() as repeated:
@@ -161,6 +182,20 @@ class T3Mixin:
                     evidence_check=evidence_check,
                 )
 
+    @staticmethod
+    def _prior_revise(
+        connection: sqlite3.Connection, ticket: TrackedTicket, comment: Comment
+    ) -> tuple[str, str] | None:
+        row = connection.execute(
+            """
+            SELECT outcome, workflow_state FROM review_events
+            JOIN ticket_state USING (repo, ticket_id)
+            WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+            """,
+            (ticket.repo.lower(), ticket.ticket_id, comment.id),
+        ).fetchone()
+        return (row["outcome"], row["workflow_state"]) if row is not None else None
+
     def _spend_review_round(
         self,
         ticket: TrackedTicket,
@@ -185,10 +220,15 @@ class T3Mixin:
             accepted_ready=accepted_ready,
             evidence_check=evidence_check,
         )
+        return self._finish_revise(ticket, comment, outcome, state)
+
+    def _finish_revise(
+        self, ticket: TrackedTicket, comment: Comment, outcome: str, state: str | None
+    ) -> tuple[bool, str]:
         if state is None:
             self._wake_comment_problem(ticket, comment, "stale", outcome)
             return True, outcome
-        if state == "capped" and self.review.wake_capped(ticket, comment):
+        if outcome == "capped-review" and state == "capped" and self.review.wake_capped(ticket, comment):
             return True, outcome
         self._write_state_label(ticket, state)
         return True, outcome
@@ -209,21 +249,12 @@ class T3Mixin:
         ticket = self._fresh_issue(ticket)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            prior = connection.execute(
-                """
-                SELECT outcome FROM review_events
-                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
-                """,
-                (ticket.repo.lower(), ticket.ticket_id, comment.id),
-            ).fetchone()
+            prior = self._prior_revise(connection, ticket, comment)
             if prior is not None:
                 if accepted_ready:
                     self._capture_upkeep(connection, ticket, ticket.current_head, merged=False)
                 connection.commit()
-                outcome = str(prior["outcome"])
-                return outcome, (
-                    "capped" if outcome == "capped-review" else "fixing"
-                )
+                return prior
             connection.execute(
                 """
                 INSERT OR IGNORE INTO ticket_state (
@@ -353,26 +384,20 @@ class T3Mixin:
         self,
         ticket: TrackedTicket,
         comment: Comment,
-        criterion_id: str,
+        dispute: str | Mapping[str, str],
         reported_round: int | None,
         *,
         evidence_check: bool = False,
     ) -> tuple[bool, str]:
         key = (ticket.repo.lower(), ticket.ticket_id)
-        question = self._stop_question(ticket, comment, "unsat", frozenset({criterion_id}))
+        disputed = frozenset({dispute}) if isinstance(dispute, str) else frozenset(dispute)
+        question = self._stop_question(ticket, comment, "unsat", disputed)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            prior = connection.execute(
-                """
-                SELECT outcome FROM review_events
-                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
-                """,
-                (*key, comment.id),
-            ).fetchone()
+            prior = self._prior_revise(connection, ticket, comment)
             if prior is not None:
                 connection.commit()
-                self._write_state_label(ticket, "waiting-max")
-                return True, str(prior["outcome"])
+                return self._finish_revise(ticket, comment, *prior)
             state = connection.execute(
                 """
                 SELECT workflow_state, review_round, generation FROM ticket_state
@@ -389,6 +414,16 @@ class T3Mixin:
                 connection.commit()
                 self._wake_comment_problem(ticket, comment, "stale", "stale-revise")
                 return True, "stale-revise"
+            if isinstance(dispute, str):
+                summary = self._criterion_text(connection, ticket, comment, dispute)
+            else:
+                ci = ticket.ci.get(ticket.current_head)
+                if ticket.factory.start_before_ci and (ci is None or ci.status == "pending"):
+                    return False, "revise-ci-pending"
+                summary = ", ".join(
+                    f"{finding_id} (brief-only): {dispute[finding_id]}"
+                    for finding_id in sorted(dispute, key=lambda name: int(name[2:]))
+                )
             generation = int(state["generation"])
             now = self.queue.now()
             write_workflow_state(
@@ -433,9 +468,7 @@ class T3Mixin:
                         head=ticket.current_head,
                         detail=self._project_wake_detail(
                             ticket,
-                            "criterion-unsatisfiable: "
-                            f"{self._criterion_text(connection, ticket, comment, criterion_id)}, "
-                            f"{_comment_link(comment)}",
+                            f"criterion-unsatisfiable: {summary}, {_comment_link(comment)}",
                             question=question,
                         ),
                     )

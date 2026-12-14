@@ -7,7 +7,13 @@ KEEP of them into one bundle:
     {schema: 1, state: "ok" | "no snapshots" | "no dir", skipped,
      weeks: [{week: "YYYY-MM-DD", since, until,
               metrics: {key: number | null | "unrecorded"}}],
-     weekly_digest?: object, model_scorecard?: array}
+     weekly_digest?: object, model_scorecard?: array, release_scorecard?: object}
+
+`week` selects a single snapshot by YYYY-MM-DD. The release scorecard
+uses the newest selected report's whole-window totals for `project`
+(default "all"), with the report's baseline and comparison when present.
+Project-specific bundles omit global metrics, digest and model rows.
+The scorecard uses only the space left after the existing sections and weeks.
 
 Weeks are newest first. A candidate is a name starting `weekly-` with
 `.json` in it. A candidate is skipped and counted in `skipped` when its name
@@ -67,7 +73,7 @@ SHADOW_CALIBRATION = {
         "both_held", "classifier_only", "hold_paths_only",
     ), "count"),
 }
-ROLLUP_SCHEMA = {
+GLOBAL_ROLLUPS = {
     "weekly_digest": {
         "failure_causes": [CAUSE_COUNT],
         "conflict_files": [{"path": "text", "count": "count"}],
@@ -93,19 +99,49 @@ ROLLUP_SCHEMA = {
     }],
 }
 
+SCORE_CELL = {"value": "nullable_number", "label": "text", "covered": "count", "total": "count"}
+DISTRIBUTION = {**SCORE_CELL, "p50": "nullable_number", "p90": "nullable_number"}
+SCORE_FIELDS = {
+    **dict.fromkeys((
+        "verified_delivery", "first_review_approve", "escape_rate", "escalations",
+        "tokens_measured", "tokens_estimated", "cost_usd_measured", "cost_usd_estimated",
+    ), SCORE_CELL),
+    "rounds": DISTRIBUTION,
+    "cycle_hours": DISTRIBUTION,
+}
+TOTAL = {"outcomes": "count", **SCORE_FIELDS}
+SAMPLE = {"outcomes": "count", "settled": "count"}
+COMPARISON = {
+    "sample": {"current": SAMPLE, "baseline": SAMPLE},
+    "delta": dict.fromkeys((*SCORE_FIELDS, "rounds_p90", "cycle_hours_p90"), "nullable_number"),
+    "assessment": "text",
+}
+WINDOW = {"since": {"$optional": "text"}, "until": {"$optional": "text"}}
+ROLLUP_SCHEMA = {
+    **GLOBAL_ROLLUPS,
+    "release_scorecard": {
+        "project": "text", "state": "text", "version": {"$optional": "count"},
+        "window": {"$optional": WINDOW}, "baseline_window": {"$optional": WINDOW},
+        "current": {"$optional": TOTAL}, "baseline": {"$optional": TOTAL},
+        "comparison": {"$optional": COMPARISON},
+    },
+}
 
-def collect_weekly(evals_dir: Path, epoch: float | None = None) -> dict:
+
+def collect_weekly(
+    evals_dir: Path, epoch: float | None = None, *, project: str = "all", week: str | None = None,
+) -> dict:
     try:
         dir_fd = os.open(evals_dir, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
         return _bundle("no dir", [], 0)
     try:
-        return _collect(dir_fd, epoch)
+        return _collect(dir_fd, epoch, project, week)
     finally:
         os.close(dir_fd)
 
 
-def _collect(dir_fd: int, epoch: float | None) -> dict:
+def _collect(dir_fd: int, epoch: float | None, project: str, week: str | None) -> dict:
     with os.scandir(dir_fd) as entries:
         names = [entry.name for entry in entries]
     skipped = 0
@@ -113,9 +149,10 @@ def _collect(dir_fd: int, epoch: float | None) -> dict:
     for name in names:
         if not name.startswith("weekly-") or ".json" not in name:
             continue
-        if _week(name) is None:
+        day = _week(name)
+        if day is None:
             skipped += 1
-        else:
+        elif week is None or day == week:
             dated.append(name)
     weeks: list[dict] = []
     sections = {}
@@ -127,8 +164,9 @@ def _collect(dir_fd: int, epoch: float | None) -> dict:
             skipped += 1
             continue
         if not weeks:
-            sections = _rollups(report)
-        weeks.append(_week_record(name, report))
+            sections = _rollups(report) if project == "all" else {}
+            scorecard = _release_scorecard(report, project)
+        weeks.append(_week_record(name, report, project))
 
     if not weeks:
         return _bundle("no snapshots", [], skipped)
@@ -136,13 +174,20 @@ def _collect(dir_fd: int, epoch: float | None) -> dict:
     bundle = _bundle("ok", weeks, skipped)
     for key, value in sections.items():
         candidate = {**newest, key: value}
-        if len(evals_json(candidate, epoch).encode("utf-8")) <= MAX_BUNDLE_BYTES:
+        if _fits(candidate, epoch):
             newest = candidate
             bundle[key] = value
-    while bundle["weeks"] and len(evals_json(bundle, epoch).encode("utf-8")) > MAX_BUNDLE_BYTES:
+    while bundle["weeks"] and not _fits(bundle, epoch):
         bundle["weeks"].pop()
         bundle["skipped"] += 1
-    return bundle if bundle["weeks"] else _bundle("no snapshots", [], bundle["skipped"])
+    if not bundle["weeks"]:
+        return _bundle("no snapshots", [], bundle["skipped"])
+    candidate = {**bundle, "release_scorecard": scorecard}
+    return candidate if _fits(candidate, epoch) else bundle
+
+
+def _fits(bundle: dict, epoch: float | None) -> bool:
+    return len(evals_json(bundle, epoch).encode("utf-8")) <= MAX_BUNDLE_BYTES
 
 
 def evals_json(bundle: dict | None, epoch: float | None = None) -> str:
@@ -194,21 +239,27 @@ def _read(dir_fd: int, name: str) -> dict | None:
     return report
 
 
-def _week_record(name: str, report: dict) -> dict:
+def _window(report: dict) -> dict:
     window = report.get("window")
-    window = window if isinstance(window, dict) else {}
-    metrics = report["metrics"]
+    if not isinstance(window, dict):
+        return {}
+    return {key: stamp for key in WINDOW if (stamp := _time(window.get(key))) is not None}
+
+
+def _week_record(name: str, report: dict, project: str) -> dict:
+    window = _window(report)
+    metrics = report["metrics"] if project == "all" else {}
     return {
         "week": _week(name),
-        "since": _time(window.get("since")),
-        "until": _time(window.get("until")),
+        "since": window.get("since"),
+        "until": window.get("until"),
         "metrics": {key: _value(metrics[key]) for key in METRIC_KEYS if key in metrics},
     }
 
 
 def _rollups(report: dict) -> dict:
     sections = {}
-    for key, shape in ROLLUP_SCHEMA.items():
+    for key, shape in GLOBAL_ROLLUPS.items():
         try:
             sections[key] = _project(shape, report[key])
         except (KeyError, ValueError):
@@ -216,22 +267,74 @@ def _rollups(report: dict) -> dict:
     return sections
 
 
+def _v1_scorecard(report: object) -> dict | None:
+    card = report.get("release_scorecard") if isinstance(report, dict) else None
+    if isinstance(card, dict) and type(card.get("version")) is int and card["version"] == 1:
+        return card
+    return None
+
+
+def _score_row(rows: object, project: str, *, total: bool) -> dict | None:
+    if not isinstance(rows, list):
+        raise ValueError("invalid scorecard rows")
+    for row in rows:
+        if not isinstance(row, dict) or row.get("project") != project:
+            continue
+        if total:
+            if row.get("period") != "all":
+                continue
+            result = _project_fields(TOTAL, row)
+            if any(result[key]["label"] not in ("measured", "estimated", "unavailable") for key in SCORE_FIELDS):
+                raise ValueError("invalid scorecard label")
+        else:
+            result = _project_fields(COMPARISON, row)
+            if result["assessment"] not in ("unchanged", "insufficient", "regressed", "improved", "mixed"):
+                raise ValueError("invalid scorecard assessment")
+        return result
+    return None
+
+
+def _release_scorecard(report: dict, project: str) -> dict:
+    card = _v1_scorecard(report)
+    result = {"project": _project("text", project), "state": "unsupported"}
+    if card is None:
+        return result
+    result.update(version=1, window=_window(report))
+    try:
+        current = _score_row(card["rows"], project, total=True)
+        if current is not None:
+            result["current"] = current
+        result["state"] = "no data" if current is None else "no baseline"
+        if "baseline" not in report:
+            return result
+        baseline = _v1_scorecard(report["baseline"])
+        if baseline is None:
+            return {**result, "state": "unsupported baseline"}
+        result["baseline_window"] = _window(report["baseline"])
+        before = _score_row(baseline["rows"], project, total=True)
+        if before is not None:
+            result["baseline"] = before
+        comparison = _score_row(card["comparison"], project, total=False)
+        if comparison is not None:
+            result.update(state="ok", comparison=comparison)
+    except (KeyError, ValueError):
+        result["state"] = "invalid"
+    return result
+
+
 def _optional(field: object) -> bool:
     return field == "optional_number" or isinstance(field, dict) and list(field) == ["$optional"]
+
+
+def _project_fields(shape: dict, value: dict) -> dict:
+    return {key: _project(field, value[key]) for key, field in shape.items() if key in value or not _optional(field)}
 
 
 def _project(shape: object, value: object) -> object:
     if isinstance(shape, dict) and list(shape) == ["$optional"]:
         return _project(shape["$optional"], value)
     if isinstance(shape, dict) and isinstance(value, dict):
-        projected = {}
-        for key, field in shape.items():
-            if key not in value:
-                if _optional(field):
-                    continue
-                raise KeyError(key)
-            projected[key] = _project(field, value[key])
-        return projected
+        return _project_fields(shape, value)
     if isinstance(shape, list) and isinstance(value, list):
         return [_project(shape[0], row) for row in value]
     if shape == "text" and isinstance(value, str):

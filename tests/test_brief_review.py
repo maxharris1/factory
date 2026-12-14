@@ -13,7 +13,7 @@ from lib.brief import render_brief
 from lib.brief.common import detail_of, facts_of
 from lib.brief.review import lead as review_lead, review_mode
 from lib.dispatcher import Comment
-from lib.evidence.findings import blocking_ids, findings_evidence
+from lib.evidence.findings import blocking_ids, brief_owned_ids, findings_evidence
 from lib.factory_md import parse_factory_context, parse_factory_md
 from lib.followups import followup_findings
 from lib.handoff import parse_header_line
@@ -110,6 +110,21 @@ def test_findings_written_in_the_briefs_form_reach_the_next_rounds_evidence() ->
         bases={},
     )
     assert round_three.findings == ()
+
+
+def test_brief_only_findings_keep_their_id_and_rule() -> None:
+    brief = review_brief("1/3")
+    assert "put `Owner: brief.` after `f-<n>.`" in brief
+    item = item_forms(brief)["[blocking]"].replace("f-<n>.", "f-1. Owner: brief.")
+    assert brief_owned_ids(item) == {"f-1"}
+    evidence = findings_evidence(
+        comments=[posted_verdict("1/3", [item], "1")],
+        trusted_logins={"github": {"codex-app[bot]": frozenset({"codex-bot"})}},
+        reviewers={"codex-bot"},
+        current_round=2,
+        bases={},
+    )
+    assert [(f.id, f.rule) for f in evidence.findings] == [("f-1", "<the rule it breaks>")]
 
 
 def test_follow_up_findings_in_the_briefs_form_are_filed() -> None:
@@ -358,7 +373,9 @@ def test_brief_only_errors_keep_the_verdict_form_and_name_the_orchestrator(
 ) -> None:
     brief = make()
     assert f"Mode: `{mode}`" in task(brief)
-    assert "explain why no PR edit can fix it" in brief
+    assert brief.count("no PR edit can fix") == 1
+    assert brief.count("put `Owner: brief.` after `f-<n>.`") == 1
+    assert "cite the exact text and explain why no PR edit can fix it" in brief
     assert "The orchestrator corrects trusted briefs. Never ask the builder to edit one." in brief
     tags = "`[blocking]`, `[follow-up]` or `[minor]`" if filing else "`[blocking]` or `[minor]`"
     assert f"The tag is one of {tags}" in brief

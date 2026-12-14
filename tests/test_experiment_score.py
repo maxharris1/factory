@@ -1,0 +1,188 @@
+from __future__ import annotations
+
+import copy
+
+import pytest
+
+from lib.experiment_score import score
+from lib.experiment_spec import ExperimentSpec, parse_experiment_spec
+from tests.test_experiment_spec import _valid_mapping
+
+APPROVAL = {"feature": [(0, 1), (1, 1), (0, 1), (1, 1), (0, 1), (1, 1)], "bug-fix": [(1, 1), (0, 1), (0, 1), (1, 1)]}
+
+
+def _spec(**primary: object) -> ExperimentSpec:
+    mapping = _valid_mapping(mode="replay")
+    mapping["sample_rule"]["min_units_per_arm"] = 5
+    mapping["primary_outcome"].update(primary)
+    return parse_experiment_spec(mapping)
+
+
+def _arm(work_id: str, work_type: str, outcomes: dict, project: str = "acme/app", hours: float = 96) -> dict:
+    return {"project": project, "work_id": work_id, "work_type": work_type, "observed_hours": hours,
+            "outcomes": outcomes}
+
+
+def _pair(work_id: str, work_type: str, baseline: dict, treatment: dict, **arm: object) -> dict:
+    return {"id": work_id, "baseline": _arm(work_id, work_type, baseline, **arm),
+            "treatment": _arm(work_id, work_type, treatment, **arm)}
+
+
+def _safe(metric: str, value: float) -> dict:
+    return {metric: value, "escaped_defect_rate": 0, "missing_mandatory_proof_count": 0}
+
+
+def _fixture(metric: str = "first_review_approval_rate", rows=APPROVAL) -> list[dict]:
+    return [
+        _pair(f"acme/app#{work_type}-{i}", work_type, _safe(metric, before), _safe(metric, after))
+        for work_type, values in rows.items()
+        for i, (before, after) in enumerate(values)
+    ]
+
+
+def test_matched_fixture_reports_effect_uncertainty_sample_sizes_and_missing_data_by_task_mix():
+    pairs = _fixture()
+    del pairs[0]["treatment"]["outcomes"]["first_review_approval_rate"]
+    result = score(_spec(), pairs)
+
+    primary = result["primary_outcome"]
+    assert primary["sample_size"] == {"pairs": 9, "baseline": 9, "treatment": 9}
+    assert primary["missing"] == {"baseline": 0, "treatment": 1}
+    assert primary["effect"] == pytest.approx(4 / 9)
+    low, high = primary["ci"]
+    assert low < primary["effect"] < high and low > 0
+    feature, bug_fix = result["task_mix"]["feature"], result["task_mix"]["bug-fix"]
+    assert feature["sample_size"]["pairs"] == 5 and feature["missing"] == {"baseline": 0, "treatment": 1}
+    assert feature["effect"] == pytest.approx(2 / 5) and len(feature["ci"]) == 2
+    assert bug_fix["sample_size"]["pairs"] == 4 and bug_fix["missing"] == {"baseline": 0, "treatment": 0}
+    assert bug_fix["effect"] == pytest.approx(2 / 4) and bug_fix["low_volume"] is True
+    assert result["sample_sizes"] == {"submitted": 10, "scored": 10, "immature": 0, "excluded": 0,
+                                      "min_units_per_arm": 5}
+    assert result["verdict"] == "retain" and result["promoted"] is False
+
+
+def test_low_volume_result_stays_inconclusive_even_with_a_large_effect():
+    result = score(_spec(), _fixture(rows={"feature": [(0, 1), (0, 1), (0, 1), (1, 1)]}))
+
+    assert result["primary_outcome"]["effect"] == pytest.approx(0.75)
+    assert result["verdict"] == "inconclusive"
+    assert "low-volume" in result["reasons"]
+
+
+def test_immature_pairs_are_counted_but_never_scored():
+    pairs = _fixture()
+    for pair in pairs[:6]:
+        pair["treatment"]["observed_hours"] = 24
+    result = score(_spec(), pairs)
+
+    assert result["sample_sizes"]["immature"] == 6 and result["primary_outcome"]["sample_size"]["pairs"] == 4
+    assert result["task_mix"]["feature"]["immature"] == 6
+    assert result["verdict"] == "inconclusive" and "immature" in result["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [("project", "acme/other", "project-mismatch"), ("work_id", "acme/app#other", "work-id-mismatch"),
+     ("work_type", None, "ambiguous-work-type")],
+)
+def test_excluded_or_ambiguous_rows_cannot_improve_a_treatment(field, value, reason):
+    pairs = _fixture()
+    bad = copy.deepcopy(pairs[0])
+    bad["id"] = "acme/app#bad"
+    for arm in ("baseline", "treatment"):
+        bad[arm]["work_id"] = "acme/app#bad"
+    bad["treatment"][field] = value
+    bad["baseline"]["outcomes"]["first_review_approval_rate"] = 0
+    bad["treatment"]["outcomes"]["first_review_approval_rate"] = 100
+
+    before, after = score(_spec(), pairs), score(_spec(), [*pairs, bad])
+
+    assert after["excluded"] == [{"id": "acme/app#bad", "reason": reason}]
+    assert after["primary_outcome"]["effect"] == before["primary_outcome"]["effect"]
+    assert after["task_mix"] == before["task_mix"]
+
+
+@pytest.mark.parametrize(("field", "value"), [("work_type", "unknown"), ("project", " "), ("work_id", "")])
+def test_unknown_or_blank_identity_cannot_satisfy_the_volume_minimum(field, value):
+    spec = _spec(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    pairs = _cheaper()[:5]
+    assert score(spec, pairs[:4])["verdict"] == "inconclusive"
+    for arm in ("baseline", "treatment"):
+        pairs[4][arm][field] = value
+
+    result = score(spec, pairs)
+
+    assert result["sample_sizes"]["scored"] == 4 and result["sample_sizes"]["excluded"] == 1
+    assert result["excluded"][0]["reason"] == f"ambiguous-{field.replace('_', '-')}"
+    assert result["verdict"] == "inconclusive" and "low-volume" in result["reasons"]
+
+
+def test_duplicate_pair_ids_are_excluded():
+    pairs = _fixture()
+    result = score(_spec(), [*pairs, copy.deepcopy(pairs[0])])
+
+    assert [row["reason"] for row in result["excluded"]] == ["duplicate-pair-id", "duplicate-pair-id"]
+    assert result["primary_outcome"]["sample_size"]["pairs"] == 9
+
+
+def _cheaper(**treatment_override: float) -> list[dict]:
+    pairs = _fixture(metric="cost_usd", rows={"feature": [(2.0, 1.0)] * 10})
+    for pair in pairs:
+        pair["baseline"]["outcomes"]["cost_usd"] += 0.1 * len(pair["id"]) % 3
+    for pair in pairs[:3]:
+        pair["treatment"]["outcomes"].update(treatment_override)
+    return pairs
+
+
+@pytest.mark.parametrize(
+    ("override", "metric"),
+    [({"escaped_defect_rate": 1}, "escaped_defect_rate"),
+     ({"missing_mandatory_proof_count": 1}, "missing_mandatory_proof_count")],
+)
+def test_cheaper_variant_that_breaks_a_guardrail_rolls_back_to_the_recorded_baseline(override, metric):
+    spec = _spec(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    cheaper = score(spec, _cheaper())
+    assert cheaper["verdict"] == "retain" and cheaper["primary_outcome"]["effect"] < 0
+
+    result = score(spec, _cheaper(**override))
+
+    assert {g["metric"]: g["status"] for g in result["guardrails"]}[metric] == "fail"
+    assert result["verdict"] == "rollback" and result["reasons"] == [f"guardrail-failed:{metric}"]
+    assert result["promoted"] is False
+    assert result["rollback"]["target"] == spec.baseline.to_dict()
+
+
+def test_absolute_guardrail_counts_a_treatment_value_whose_baseline_is_missing():
+    metric = "missing_mandatory_proof_count"
+    spec = _spec(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    pairs = _cheaper()
+    pairs[0]["treatment"]["outcomes"][metric] = 1
+    del pairs[0]["baseline"]["outcomes"][metric]
+
+    result = score(spec, pairs)
+
+    guard = {g["metric"]: g for g in result["guardrails"]}[metric]
+    assert guard["status"] == "fail" and guard["pairs"] == 10 and guard["observed"] > 0
+    assert guard["missing"] == {"baseline": 1, "treatment": 0}
+    assert result["verdict"] == "rollback" and result["promoted"] is False
+
+
+def test_missing_mandatory_proof_data_blocks_retaining_the_treatment():
+    spec = _spec(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    pairs = _cheaper()
+    for pair in pairs:
+        del pair["treatment"]["outcomes"]["missing_mandatory_proof_count"]
+
+    result = score(spec, pairs)
+
+    guard = {g["metric"]: g for g in result["guardrails"]}["missing_mandatory_proof_count"]
+    assert guard["status"] == "insufficient" and guard["missing"] == {"baseline": 0, "treatment": 10}
+    assert result["verdict"] == "inconclusive" and result["promoted"] is False
+
+
+def test_scoring_never_changes_the_spec_or_its_mode():
+    spec = _spec()
+    digest = spec.spec_digest()
+    result = score(spec, _fixture())
+
+    assert spec.mode == "replay" and spec.spec_digest() == digest == result["spec_sha256"]

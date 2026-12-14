@@ -15,3 +15,28 @@ Every project turns QA on at `gate: report`. `gate: block` is a later step, take
 When QA exhausts its environment retries, the dispatcher parks the ticket in `waiting-max` and holds the APPROVE. The dispatcher accepts `/qa waive <head>` only as a plain, unedited PR comment from an approver. Use the full 40-digit hexadecimal commit SHA on the first line and an optional reason on the following lines. The SHA must match both the paused head and the current PR head. An open primary QA run, an evidence check, or a pause for verification skill drift prevents a waiver.
 
 `QaCoordinator.waive()` records the head, comment, author, time and reason in `qa_waivers` and clears the pause. Both a waiver and a `kind=answers` reply restore the workflow state the ticket was in when QA paused it. Older pauses without a saved state resume in `review`. An answer queues a new QA run. With a waiver, the dispatcher can ship the pending APPROVE on the next poll without another QA job. A ship hold still requires its own OK. The waiver covers only that commit. Pushing a new head restores the usual QA checks.
+
+## Opt-in real Claude lane capability check
+
+Default test runs never contact Claude cloud and skip `test_live_claude_lane_capabilities` in `tests/test_claude_qa_capabilities.py`. Operators can opt in on a host that already has a signed-in `claude` CLI and an existing `ORCH_QA_CLAUDE_ENVIRONMENTS` mapping (plus `ORCH_QA_CLAUDE_CONFIG_DIR` when targeting a `ccpool_...` environment); no new account, secret, or paid service is needed:
+
+```bash
+ORCH_LIVE_QA_CLAUDE=1 \
+ORCH_QA_CLAUDE_ENVIRONMENTS='{"qa-prod":"ccpool_..."}' \
+ORCH_QA_CLAUDE_CONFIG_DIR="$HOME/.claude" \
+pytest tests/test_claude_qa_capabilities.py -k test_live_claude_lane_capabilities -q
+```
+
+Optional overrides: `ORCH_LIVE_QA_CLAUDE_OBSERVATIONS` (path to a recorded JSONL observation stream to parse against the live run), `ORCH_LIVE_QA_CLAUDE_ENV` (environment key in `ORCH_QA_CLAUDE_ENVIRONMENTS`; defaults to the first mapped key), `ORCH_LIVE_QA_REPO` (defaults to `maxharris1/factory`), and `ORCH_LIVE_QA_BASE_REF` (defaults to `main`). The check validates the configured environment, runs `runner.ping()` and `runner.launch(lane)`, passes either `ORCH_LIVE_QA_CLAUDE_OBSERVATIONS` or an immediate-EOF stream into `collect_observations`, and verifies that `collect_observations`'s `finally` cleanup stops the cloud session (`runner.status(launched.agent_id) == "ended"`) with no `cleanup failed` diagnostic.
+
+## Interrupted Cursor collection and the opt-in real lane check
+
+`collect_cursor_observations` in `lib/qa_runners/cursor_cloud.py` polls a Cursor agent. Each poll reads the run status first, then the whole conversation. Cursor has no stream, so every read returns the full redacted conversation, and only a non-empty read replaces the records collected so far. A deleted agent, a missing conversation or an oversized reply cannot erase evidence an earlier poll returned. Collection stops when the `done` record arrives. It is interrupted when the run ends without one, when the deadline passes (default 600 s, polled every 5 s), or when a status or conversation read fails. A `done` record read after the deadline counts as a timeout. An interrupted result keeps every probe, data record, browser report and parse diagnostic that already arrived, sets `complete` to false and adds one `collection interrupted: <cause>; inspect the agent conversation and re-run the lane` diagnostic. Requested probes that never reported stay `unverified` with their remedy. `runner.stop` always runs, even on `KeyboardInterrupt` or invalid bounds, and is followed by `runner.status`. A deleted agent or an ended run counts as stopped. When the cancel fails or the agent is still running, the result gets a `cleanup failed for agent <id>: <detail>; cancel it from the Cursor agents dashboard` diagnostic. If an exception is already propagating, the same text is added to it as a note and the exception is re-raised. Error text passes through the runner's key redaction and `lib.redact` before it reaches a diagnostic.
+
+Default test runs never contact Cursor and skip `test_live_cursor_lane_capabilities` in `tests/test_cursor_qa_capabilities.py`. Operators can opt in on a host that already has `CURSOR_API_KEY` set (or the variable that `ORCH_QA_CURSOR_API_KEY_ENV` names) and a target repo with its own `.cursor/environment.json`. No new account, secret or paid service is needed, but each run uses one real Cursor agent run:
+
+```bash
+ORCH_LIVE_QA_CURSOR=1 pytest tests/test_cursor_qa_capabilities.py -k test_live_cursor_lane_capabilities -q
+```
+
+Optional overrides: `ORCH_LIVE_QA_CURSOR_TIMEOUT` (collection deadline in seconds, default 30), `ORCH_LIVE_QA_REPO` (default `maxharris1/factory`) and `ORCH_LIVE_QA_BASE_REF` (default `main`). The check rejects a timeout that is not a finite number >= 0 before it contacts Cursor. It then runs `runner.ping()`, launches `cursor_probe_prompt` as the lane brief and collects with the live deadline. It then asserts that the agent run has ended (`runner.status(agent_id) == "ended"`) and that there is no `cleanup failed` diagnostic. A run that finished within the deadline must report all five capabilities in the common shape. A run that did not must come back with `complete` false and a `collection interrupted` diagnostic, which is the result to expect at the 30 s default. Raise `ORCH_LIVE_QA_CURSOR_TIMEOUT` to see a complete run.

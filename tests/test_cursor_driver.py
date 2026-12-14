@@ -18,6 +18,7 @@ from lib import (
     usage_readings,
 )
 from lib.brief import render_brief
+from lib.brief.skills import pinned_paths
 from lib.handoff_marker import handoff_marker, marker_line
 from lib.harnesses import AccountIsolation, HarnessDriver, StreamFlags
 from lib.harnesses.cursor import CursorDriver
@@ -445,7 +446,7 @@ def test_cursor_pstack_adapter_is_pinned_and_rendered_in_brief() -> None:
     )
     assert "## Skills" in brief
     assert "`/home/cursor-bot/factory/skills/factory/harness/cursor.md`" in brief
-    assert "`skills/factory/harness/cursor.md`" in brief
+    assert pinned_paths(brief)[-1] == "/home/cursor-bot/factory/skills/factory/harness/cursor.md"
     assert "inherit-parent" in brief
 
 

@@ -34,7 +34,7 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
         )
         stance = f"{_STANCE} For a consequential tradeoff, name the options and why you chose one."
     return Lead(
-        f"Plan {ticket_ref(facts)}: map every acceptance criterion to work and a proof.",
+        f"Plan {ticket_ref(facts)}.",
         (
             "Follow the router in Skills below.",
             f"1. {read_ticket_line(facts)}",
@@ -51,7 +51,9 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             "criteria as `- ac-<n>: ...` lines copied word for word, keeping each `ac-<n>` id, "
             "`qa(<journey>):` tag, targeted journey, file or command, and named test or obligation; "
             "`Estimate: <n>`; and one `Depends on: part <i>, <k>` line naming every part it needs, "
-            "or `Depends on: none`. With GitHub tickets and an intake label, the dispatcher files each "
+            "or `Depends on: none`. If the parent has `Touches:`, filing requires a matching write path "
+            "per part. Optional `Touches: <paths>` lines may list only matching paths. "
+            "With GitHub tickets and an intake label, the dispatcher files each "
             "parsed part as a ticket and the parent issue closes when its last part merges. Otherwise "
             "the plan waits for Max. Neither starts the build.",
             f"5. Post the plan handoff below with `round={facts['plan_round']}/2`: "
@@ -92,9 +94,5 @@ def handoff(bot: str, facts: dict) -> tuple[str, str]:
         f"<!-- orch:v1 kind=plan from={bot} role=builder ac=<met|unmet> "
         f"round={facts['plan_round']}/2 unsat=<id> -->"
     )
-    example = (
-        "The plan itself: the `Estimate: <n>` line, the criterion-to-work map with each "
-        "criterion's proof, and any proposed split, in at most "
-        f"{PLAN_HANDOFF_LIMIT:,} characters."
-    )
+    example = f"The plan and any proposed split in at most {PLAN_HANDOFF_LIMIT:,} characters."
     return header, example

@@ -21,7 +21,7 @@ from typing import Literal, Protocol
 
 from markdown_it import MarkdownIt
 
-from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines, unfenced_lines
+from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines, path_matches, path_tokens, unfenced_lines
 from lib.handoff import plan_estimate
 from lib.journeys import Journey, qa_tag
 
@@ -290,11 +290,30 @@ SPLIT_LIMIT = 4_000
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
 _SPLIT_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*?)\s*$")
 _SPLIT_CRITERION = re.compile(r"ac-\w+:", re.IGNORECASE)
-_SPLIT_FIELD = re.compile(r"^(?:estimate|depends\s+on|risk):", re.IGNORECASE)
+_SPLIT_FIELD = re.compile(
+    r"^(?:estimate|depends\s+on|risk|goal|touches|(?:(?:\*\*|__)\s*)?design\s+ref(?:\s*(?:\*\*|__))?):",
+    re.IGNORECASE,
+)
 _SPLIT_SCOPE = re.compile(r"^(?:scope:\s*(.*)|#+\s+scope:?)$", re.IGNORECASE)
 _SPLIT_RISK = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?risk:(?:\*\*)?\s*(\S*?)\.?$", re.IGNORECASE)
+_SPLIT_DESIGN_REF = re.compile(
+    r"^(?:[-*+]\s+)?(?:(?P<open>\*\*|__)\s*)?design\s+ref\s*(?P<close>\*\*|__)?\s*:"
+    r"(?(open)(?(close)|(?P<late>(?P=open))?))\s*(?P<inner>\*\*|__)?(?P<value>.*?)\s*$",
+    re.IGNORECASE,
+)
+_SPLIT_GOAL = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?goal:(?:\*\*)?\s*(.*?)\s*$", re.IGNORECASE)
+_SPLIT_TOUCHES = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?touches:", re.IGNORECASE)
+_SENTENCE_END = re.compile(r"[.;](?=\s|$)|\n")
+_LIST_JOINERS = frozenset({"and", "or", "&"})
+_ANCHOR_REACH = 3
+_MARKER_LINKS = frozenset(
+    {"a", "an", "the", "this", "that", "for", "of", "in", "on", "to", "by", "with", "from", "at", "as", "is", "are",
+     "and", "or", "&", "file", "files", "input", "inputs", "source", "sources"}
+)
 _SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
 _SPLIT_REFS = re.compile(r"(?:parts?\s*)?\d+(?:\s*(?:,|and|&)\s*(?:parts?\s*)?\d+)*", re.IGNORECASE)
+_DESIGN_REF_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+;=%-]+$")
+_DESIGN_REF_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")
 
 
 @dataclass(frozen=True)
@@ -305,6 +324,9 @@ class SplitPart:
     depends: tuple[int, ...] | None
     risk: str | None = None
     scope: str = ""
+    design_refs: tuple[str, ...] | None = None
+    goal: str | None = None
+    touches: tuple[str, ...] | None = None
 
 
 def _split_section(lines: Iterable[str]) -> list[str]:
@@ -367,6 +389,9 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
             depends=None if depends is None else tuple(renumber[number] for number in depends),
             risk=_split_risk(lines),
             scope=scope,
+            design_refs=_split_design_ref_field(lines),
+            goal=_split_goal(lines),
+            touches=_split_touches(lines),
         ))
     return tuple(parts) if len(parts) >= 2 else ()
 
@@ -431,6 +456,62 @@ def _split_risk(lines: list[str]) -> str | None:
     return None
 
 
+def _split_goal(lines: list[str]) -> str | None:
+    for line in lines:
+        match = _SPLIT_GOAL.match(line.strip())
+        if match and match.group(1):
+            return match.group(1)
+    return None
+
+
+def _split_touches(lines: list[str]) -> tuple[str, ...] | None:
+    found = [line for line in lines if _SPLIT_TOUCHES.match(line.strip())]
+    if not found:
+        return None
+    return tuple(sorted(parse_gate_lines("\n".join(found), "").touches))
+
+
+def _split_design_ref_field(lines: list[str]) -> tuple[str, ...] | None:
+    found = False
+    refs: list[str] = []
+    for line in lines:
+        match = _SPLIT_DESIGN_REF.match(line)
+        if match is None:
+            continue
+        found = True
+        value, inner, mark = match["value"], match["inner"], match["open"]
+        if inner:
+            value = value[: -len(inner)] if value.endswith(inner) else inner + value
+        if mark and not (match["close"] or match["late"]) and value.endswith(mark):
+            value = value[: -len(mark)]
+        tokens = [token for raw in re.split(r"[\s,]+", value.strip()) if (token := raw.strip("`"))]
+        if not tokens or (len(tokens) == 1 and tokens[0].lower() == "none"):
+            continue
+        refs.extend(tokens)
+    if not found:
+        return None
+    return tuple(dict.fromkeys(refs))
+
+
+def _is_approved_design_ref(ref: str) -> bool:
+    if not ref or ref.lower() == "none":
+        return False
+    if _DESIGN_REF_URL.fullmatch(ref):
+        return True
+    return bool(_DESIGN_REF_PATH.fullmatch(ref)) and ".." not in ref.split("/")
+
+
+def approved_design_refs(refs: Iterable[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(ref for ref in refs if _is_approved_design_ref(ref)))
+
+
+def unapproved_design_refs(part: SplitPart, parent: tuple[str, ...]) -> tuple[str, ...]:
+    if not part.design_refs:
+        return ()
+    allowed = set(approved_design_refs(parent))
+    return tuple(dict.fromkeys(ref for ref in part.design_refs if ref not in allowed))
+
+
 def _split_depends(lines: list[str], number: int) -> tuple[int, ...] | None:
     for line in lines:
         match = _SPLIT_DEPENDS.search(line)
@@ -463,19 +544,144 @@ def split_issue(
     risk: str,
     depends_on: tuple[int, ...],
     journeys: tuple[Journey, ...] = (),
+    design_refs: tuple[str, ...] = (),
+    *,
+    goal: tuple[str, ...] = (),
+    out_of_scope: tuple[str, ...] = (),
+    touches: Collection[str] = (),
 ) -> tuple[str, str]:
-    """The child issue's title and body; `journeys` are the parent's `Features:` journeys."""
+    """The child issue's title and body; `journeys`, `design_refs` and the keyword arguments come from the parent."""
     depends = ", ".join(f"#{ref}" for ref in depends_on) or "none"
     criteria = "".join(f"- {criterion}\n" for criterion in part.criteria)
+    goal_text = "\n\n".join(_ungated((part.goal,) if part.goal else goal))
+    goal_section = f"## Goal\n\n{goal_text}\n\n" if goal_text else ""
     scope = f"## Scope\n\n{_defuse_gate_lines(part.scope)}\n\n" if part.scope else ""
+    excluded = "".join(f"- {item}\n" for item in _ungated(out_of_scope))
+    excluded_section = f"## Out of scope\n\n{excluded}\n" if excluded else ""
+    write_set = _split_write_set(part, touches)
+    touches_line = f"Touches: {', '.join(write_set)}\n" if write_set else ""
     estimate = "" if part.estimate is None else f"Estimate: {part.estimate}\n\n"
     body = (
         f"Split from #{issue} (plan {plan_url}).\n\n"
-        f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n"
-        f"{_split_features(part.criteria, journeys)}\n{scope}"
+        f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n{touches_line}"
+        f"{_split_features(part.criteria, journeys)}"
+        f"{_split_design_refs(part, design_refs)}\n{goal_section}{scope}{excluded_section}"
         f"## Acceptance criteria\n\n{criteria}\n{estimate}{split_marker(comment_id, number)}"
     )
     return (part.title or f"Part {number} of #{issue}")[:256], body
+
+
+def _ungated(paragraphs: Iterable[str]) -> tuple[str, ...]:
+    """The inherited paragraphs that would not act as the child's own gate lines."""
+    return tuple(text for text in paragraphs if not parse_gate_lines(text, ""))
+
+
+def _split_write_paths(part: SplitPart) -> tuple[str, ...]:
+    """The paths the part writes: its `Touches:` field, else every path its prose names
+    except the read-only ones (see `_read_only_words`)."""
+    if part.touches is not None:
+        return part.touches
+    named: list[str] = []
+    for sentence in _SENTENCE_END.split("\n".join((part.title, part.scope, *part.criteria))):
+        words = sentence.split()
+        read_only = _read_only_words(words)
+        named += [path for i, word in enumerate(words) if i not in read_only for path in path_tokens(word)]
+    return tuple(dict.fromkeys(named))
+
+
+def _bare(word: str) -> str:
+    return word.strip("`'\"()[]<>*_").rstrip(",:!?").lower()
+
+
+def _marker_end(words: list[str], i: int) -> int | None:
+    """The index after the read-only marker at word `i`, or None. The markers are `read-only`,
+    `read only`, `read from`, `anchor` and `for`/`as`/`a reference`; a path is never a marker."""
+    if path_tokens(words[i]):
+        return None
+    word = _bare(words[i])
+    if re.fullmatch(r"read-?only|anchors?", word):
+        return i + 1
+    if word == "reference" and i and _bare(words[i - 1]) in ("for", "as", "a"):
+        return i + 1
+    if re.fullmatch(r"read(?:s|ing)?", word) and i + 1 < len(words) and _bare(words[i + 1]) in ("only", "from"):
+        return i + 2
+    return None
+
+
+def _reachable(words: list[str], first: int, last: int) -> bool:
+    """Whether at most `_ANCHOR_REACH` words and no comma lie between words `first` and `last`."""
+    return last - first - 1 <= _ANCHOR_REACH and not any(word.endswith(",") for word in words[first:last])
+
+
+def _modifies_other_noun(words: list[str], end: int) -> bool:
+    """Whether the marker ending before word `end` describes the plain word after it, as in `read-only queries`."""
+    if end >= len(words) or words[end - 1][-1] in ",:)" or path_tokens(words[end]):
+        return False
+    word = _bare(words[end])
+    return word.isalpha() and word not in _MARKER_LINKS
+
+
+def _read_only_words(words: list[str]) -> set[int]:
+    """The indexes of the path words a read-only marker covers. A marker that describes another
+    word (`read-only queries`) covers none. A marker ending in `:`, or `read from`, covers the
+    list of paths after it, and one whose phrase ends `is <path>` covers that path. Any other
+    covers the nearer of the path before it and the list after it, within `_ANCHOR_REACH`
+    words and not across a comma."""
+    paths = [i for i, word in enumerate(words) if path_tokens(word)]
+    covered: set[int] = set()
+    i = 0
+    while i < len(words):
+        end = _marker_end(words, i)
+        if end is None:
+            i += 1
+            continue
+        while end < len(words) and (later := _marker_end(words, end)) is not None:
+            end = later
+        if _modifies_other_noun(words, end):
+            i = end
+            continue
+        after = next((j for j in paths if j >= end), None)
+        named = (
+            after is not None
+            and _bare(words[after - 1]) in ("is", "are")
+            and not any(word.endswith(",") for word in words[end - 1 : after])
+        )
+        if after is not None and not (named or _reachable(words, end - 1, after)):
+            after = None
+        before = next((j for j in reversed(paths) if j < i and _reachable(words, j, i)), None)
+        lists = named or words[end - 1].endswith(":") or _bare(words[end - 1]) == "from"
+        if after is not None and (lists or before is None or after - end < i - before - 1):
+            covered |= _path_list(words, after, paths)
+        elif before is not None and not lists:
+            covered.add(before)
+        i = end
+    return covered
+
+
+def _path_list(words: list[str], start: int, paths: list[int]) -> set[int]:
+    """The path at `start` and the paths listed after it with commas, `and` or `or`."""
+    listed = {start}
+    j = start
+    while True:
+        k = j + 1 + (j + 1 < len(words) and _bare(words[j + 1]) in _LIST_JOINERS)
+        if k not in paths or words[j].rstrip(",").endswith(")") or not (words[j].endswith(",") or k == j + 2):
+            return listed
+        listed.add(k)
+        j = k
+
+
+def _split_write_set(part: SplitPart, parent: Collection[str]) -> tuple[str, ...]:
+    return tuple(path for path in _split_write_paths(part) if path_matches(parent, path))
+
+
+def _split_design_refs(part: SplitPart, parent: tuple[str, ...]) -> str:
+    approved = approved_design_refs(parent)
+    if part.design_refs is None:
+        selected = approved
+    else:
+        allowed = set(approved)
+        selected = tuple(dict.fromkeys(ref for ref in part.design_refs if ref in allowed))
+    return f"Design ref: {', '.join(selected)}\n" if selected else ""
 
 
 def _split_named(criteria: tuple[str, ...], parent: tuple[Journey, ...]) -> tuple[str, ...]:
