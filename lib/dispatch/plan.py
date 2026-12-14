@@ -16,6 +16,7 @@ from lib.dispatch.helpers import (
     _round_number,
     _scope,
     _stored_plan_mode,
+    _ticket_block,
     plan_mode_of as plan_mode_of,
     plan_slot_for as plan_slot_for,
 )
@@ -90,7 +91,7 @@ def _split_child_risk(parent_risk: str, part: SplitPart, hold_paths: Collection[
         return "high"
     if parent_risk == "low":
         return "low"
-    paths = _named_paths(" ".join((part.title, *part.criteria)))
+    paths = [*_named_paths(" ".join((part.title, part.scope, *part.criteria))), *(part.touches or ())]
     if parent_risk == "high" and paths and all(_low_risk_path(path, hold_paths) for path in paths):
         return "low"
     return "high"
@@ -124,10 +125,13 @@ def _parent_design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
 def _parent_contract(ticket: TrackedTicket) -> tuple[tuple[str, ...], tuple[str, ...], frozenset[str]]:
     from lib.feeder import parse_intake
 
-    if ticket.issue_body is None:
+    body = ticket.issue_body
+    if body is None and ticket.brief_comment is not None:
+        body = _ticket_block(ticket.brief_comment.body)
+    if body is None:
         return (), (), frozenset()
-    parent = parse_intake(ticket.issue_body, ())
-    return parent.goal, parent.out_of_scope, parse_gate_lines(ticket.issue_body, ticket.repo).touches
+    parent = parse_intake(body, ())
+    return parent.goal, parent.out_of_scope, parse_gate_lines(body, ticket.repo).touches
 
 
 def _render_split_child(

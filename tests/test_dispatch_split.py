@@ -1075,10 +1075,12 @@ class DesignSplitFlow(SplitFlow):
         *,
         issue_body: str | None,
         brief_refs: tuple[str, ...] = (),
+        brief_body: str | None = None,
         fail_at: int = 0,
     ) -> None:
         self.parent_body = issue_body
         self.brief_refs = brief_refs
+        self.brief_body = brief_body
         super().__init__(tmp_path, fail_at=fail_at)
 
     def snapshot(self) -> TrackedTicket:
@@ -1087,6 +1089,8 @@ class DesignSplitFlow(SplitFlow):
         if self.brief_refs and brief_comment is not None:
             section = "\n\n### Design reference\n" + "".join(f"- {ref}\n" for ref in self.brief_refs)
             brief_comment = replace(brief_comment, body=brief_comment.body + section)
+        if self.brief_body is not None and brief_comment is not None:
+            brief_comment = replace(brief_comment, body=self.brief_body)
         return replace(ticket, issue_body=self.parent_body, brief_comment=brief_comment)
 
 
@@ -1509,10 +1513,15 @@ Depends on: part 1
 """
 
 
-def test_4874_replay_child_carries_goal_exclusions_and_write_set(tmp_path: Path) -> None:
+@pytest.mark.parametrize("source", ["issue", "brief"])
+def test_4874_replay_child_carries_goal_exclusions_and_write_set(tmp_path: Path, source: str) -> None:
     parent = parse_intake(PARENT_4874, ())
     parent_touches = {"lib/qa_fixture_db.py", "tests/test_qa_fixture_db.py"}
-    flow = DesignSplitFlow(tmp_path / "split", issue_body=PARENT_4874)
+    if source == "issue":
+        flow = DesignSplitFlow(tmp_path / "split", issue_body=PARENT_4874)
+    else:
+        flow = DesignSplitFlow(tmp_path / "split", issue_body=None)
+        flow.brief_body = _child_feeder_brief(flow.factory, 1117, "Fixture", PARENT_4874)
 
     assert flow.plan("500", "ac=met", estimated(440, SPLIT_4874)) == "auto-split"
     assert list(flow.actions.issues) == [300, 301]
@@ -1527,3 +1536,56 @@ def test_4874_replay_child_carries_goal_exclusions_and_write_set(tmp_path: Path)
         assert touches <= parent_touches
         locks.append(touches)
     assert locks == [parent_touches, set()]
+
+
+def _split_locks(tmp_path: Path, parent_body: str, split_plan: str) -> tuple[set[str], ...]:
+    flow = DesignSplitFlow(tmp_path / "split", issue_body=parent_body)
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    return tuple(
+        set(parse_gate_lines(body, "owner/repo").touches) for _, body, _ in flow.actions.issues.values()
+    )
+
+
+def _two_part_plan(first: str, second: str) -> str:
+    return (
+        "## Proposed split\n\n"
+        f"### First half\n{first}\nDepends on: none\nEstimate: 150\n\n"
+        f"### Second half\n{second}\nDepends on: part 1\nEstimate: 150\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("parent_touches", "first", "expected_first"),
+    [
+        (
+            "lib/a.py, lib/b.py",
+            "Scope: Write lib/a.py. Read-only anchor: lib/b.py.\n- ac-1: Write the first half.",
+            {"lib/a.py"},
+        ),
+        ("bin/orch, lib/b.py", "- ac-1: Update bin/orch.", {"bin/orch"}),
+        ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py using lib/b.py.sample for reference.", {"lib/a.py"}),
+    ],
+    ids=["scope-anchor", "extensionless", "filename-prefix"],
+)
+def test_prose_write_set_is_exact_and_skips_read_only_anchors(
+    tmp_path: Path, parent_touches: str, first: str, expected_first: set[str]
+) -> None:
+    parent_body = (
+        f"Risk: low\nPlan first: yes\nDepends on: none\nTouches: {parent_touches}\n\n"
+        "## Acceptance criteria\n- Write the first half.\n- Write the second half.\n"
+    )
+    locks = _split_locks(tmp_path, parent_body, _two_part_plan(first, "- ac-1: `lib/b.py` writes the second half."))
+    assert locks == (expected_first, {"lib/b.py"})
+
+
+def test_inherited_goal_does_not_repeat_parent_gate_lines(tmp_path: Path) -> None:
+    parent_body = (
+        "Risk: low\nPlan first: yes\nDepends on: none\n\n"
+        "## Goal\nShip both halves.\n\nTouches: lib/a.py, lib/b.py\n\n"
+        "## Acceptance criteria\n- Write the first half.\n- Write the second half.\n\n"
+        "## Out of scope\n- Touches: lib/c.py\n- Anything else.\n"
+    )
+    plan = _two_part_plan(
+        "- ac-1: Write the first half.\nTouches: lib/a.py", "- ac-1: Write the second half.\nTouches: lib/b.py"
+    )
+    assert _split_locks(tmp_path, parent_body, plan) == ({"lib/a.py"}, {"lib/b.py"})

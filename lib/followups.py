@@ -21,7 +21,7 @@ from typing import Literal, Protocol
 
 from markdown_it import MarkdownIt
 
-from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines, path_matches, unfenced_lines
+from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines, path_matches, path_tokens, unfenced_lines
 from lib.handoff import plan_estimate
 from lib.journeys import Journey, qa_tag
 
@@ -303,6 +303,8 @@ _SPLIT_DESIGN_REF = re.compile(
 )
 _SPLIT_GOAL = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?goal:(?:\*\*)?\s*(.*?)\s*$", re.IGNORECASE)
 _SPLIT_TOUCHES = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?touches:", re.IGNORECASE)
+_READ_ONLY = re.compile(r"\b(?:read[- ]only|anchors?|reference|read(?:s|ing)?\s+from)\b", re.IGNORECASE)
+_CLAUSE_END = re.compile(r"[.;,](?=\s)|\n")
 _SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
 _SPLIT_REFS = re.compile(r"(?:parts?\s*)?\d+(?:\s*(?:,|and|&)\s*(?:parts?\s*)?\d+)*", re.IGNORECASE)
 _DESIGN_REF_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+;=%-]+$")
@@ -546,10 +548,10 @@ def split_issue(
     """The child issue's title and body; `journeys`, `design_refs` and the keyword arguments come from the parent."""
     depends = ", ".join(f"#{ref}" for ref in depends_on) or "none"
     criteria = "".join(f"- {criterion}\n" for criterion in part.criteria)
-    goal_text = part.goal or "\n\n".join(goal)
+    goal_text = "\n\n".join(_ungated((part.goal,) if part.goal else goal))
     goal_section = f"## Goal\n\n{goal_text}\n\n" if goal_text else ""
     scope = f"## Scope\n\n{_defuse_gate_lines(part.scope)}\n\n" if part.scope else ""
-    excluded = "".join(f"- {item}\n" for item in out_of_scope)
+    excluded = "".join(f"- {item}\n" for item in _ungated(out_of_scope))
     excluded_section = f"## Out of scope\n\n{excluded}\n" if excluded else ""
     write_set = _split_write_set(part, touches)
     touches_line = f"Touches: {', '.join(write_set)}\n" if write_set else ""
@@ -564,12 +566,25 @@ def split_issue(
     return (part.title or f"Part {number} of #{issue}")[:256], body
 
 
-def _split_write_set(part: SplitPart, parent: Collection[str]) -> tuple[str, ...]:
+def _ungated(paragraphs: Iterable[str]) -> tuple[str, ...]:
+    """The inherited paragraphs that would not act as the child's own gate lines."""
+    return tuple(text for text in paragraphs if not parse_gate_lines(text, ""))
+
+
+def _split_write_paths(part: SplitPart) -> tuple[str, ...]:
+    """The paths the part writes: its `Touches:` field, else every path its prose names
+    outside a clause's read-only marker (`read-only`, `anchor`, `reference`, `read from`)."""
     if part.touches is not None:
-        named = part.touches
-    else:
-        named = FILE_PATH.findall(" ".join((part.title, part.scope, *part.criteria)))
-    return tuple(dict.fromkeys(path for path in named if path_matches(parent, path)))
+        return part.touches
+    named: list[str] = []
+    for clause in _CLAUSE_END.split("\n".join((part.title, part.scope, *part.criteria))):
+        marker = _READ_ONLY.search(clause)
+        named += path_tokens(clause[: marker.start()] if marker else clause)
+    return tuple(dict.fromkeys(named))
+
+
+def _split_write_set(part: SplitPart, parent: Collection[str]) -> tuple[str, ...]:
+    return tuple(path for path in _split_write_paths(part) if path_matches(parent, path))
 
 
 def _split_design_refs(part: SplitPart, parent: tuple[str, ...]) -> str:

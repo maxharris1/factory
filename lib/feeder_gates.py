@@ -299,7 +299,7 @@ def parse_gate_lines(body: str, repo: str) -> GateLines:
         rest = rest[len(separator):]
         if kind == "touches":
             if ":" in separator:
-                touches.update(_paths(rest))
+                touches.update(path_tokens(_PARENS.sub(" ", rest)))
         else:
             (conflicts if kind == "conflicts with" else blocked).update(github_refs(rest, repo))
     return GateLines(frozenset(blocked), frozenset(touches), frozenset(conflicts))
@@ -331,16 +331,16 @@ def _is_path_token(token: str) -> bool:
     return token.lower() in _EXTENSIONLESS_FILES
 
 
-def _paths(text: str) -> set[str]:
-    found: set[str] = set()
-    cleaned = _PARENS.sub(" ", text)
-    for token in re.split(r"[,\s]+", cleaned):
+def path_tokens(text: str) -> list[str]:
+    """The paths `text` names, read token by token the way a `Touches:` line is."""
+    found: list[str] = []
+    for token in re.split(r"[,\s]+", text):
         path = token.lstrip(_PATH_LEAD).rstrip(_PATH_TRAIL)
         path = _LINE_SUFFIX.sub("", path)
         while path.startswith("./"):
             path = path[2:]
         if _is_path_token(path):
-            found.add(path)
+            found.append(path)
     return found
 
 
