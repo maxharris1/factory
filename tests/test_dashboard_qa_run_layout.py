@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tests.dashboard_test_support import needs_chrome, needs_node
 from tests.test_dashboard_qa_run import GRADED, HARNESS, QA_SESSION, RUN_ID, _qa_cell
 from tests.test_dashboard_qa_run_phone import LOADED, _phone, _ready
@@ -33,6 +35,14 @@ def test_the_verdict_strip_is_first_in_the_header(tmp_path: Path) -> None:
     strip = run["header"]
     assert strip.startswith('<canvas class="px"') and 'data-px="static"' in strip
     assert 'data-tint="#f7768e"' in strip and 'height:14px' in strip
+
+
+@needs_chrome
+@pytest.mark.parametrize("width,height", [(1440, 900), (390, 844)])
+def test_proof_label_keeps_its_size_inside_the_heading(tmp_path: Path, width: int, height: int) -> None:
+    with _phone(tmp_path, width, height) as chrome:
+        _ready(chrome, LOADED)
+        assert chrome.run("getComputedStyle(document.querySelector('.qp-head .qa-facts')).fontSize") == "12px"
 
 
 @needs_chrome

@@ -11,7 +11,7 @@
 .qa-top{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums}
 .qa-verdict{text-transform:none}
 .qa-count{color:var(--text)}
-.qa-facts{margin-left:auto;color:var(--muted)}
+.qa-facts{margin-left:auto;color:var(--muted);font-size:12px}
 .qa-says{margin:8px 0 0;font:500 24px/1.3 var(--sans);color:var(--text)}
 .qa-cols{display:grid;grid-template-columns:380px minmax(0,1fr);gap:16px}
 .qa-left{display:flex;flex-direction:column;gap:16px;min-width:0}
