@@ -9,11 +9,12 @@ Three ledgers stay apart:
   reviewer's finding id (`f-<n>`, as `lib/evidence/findings.py` carries it),
   so the same finding raised again in a later round, however reworded, is one
   finding. A record without an id falls back to its path, rule and summary
-  with shas, line references, case and spacing normalised; other numbers,
-  such as status codes, still tell findings apart. A fixed finding is a
-  genuine defect. An overrule is a false positive only when someone confirmed
-  it as one, and a coverage dispute when it was adjudicated as one; any other
-  overrule, and an open finding, is unadjudicated.
+  with shas, line references (`line 12`, `a.py:12`, `#L12`), case and
+  spacing normalised; other numbers, such as status codes and ports, still
+  tell findings apart. A fixed finding is a genuine defect. An overrule is a
+  false positive only when someone confirmed it as one, and a coverage
+  dispute when it was adjudicated as one; any other overrule, and an open
+  finding, is unadjudicated.
 - operator overhead: distinct human decisions, bot answers and wakes, with
   repeated wakes counted apart from first ones.
 
@@ -56,7 +57,11 @@ EVENT_KINDS = frozenset({"decision", "answer", "wake"})
 _UNKNOWN_SOURCES = frozenset({"immature", "missing", "undated"})
 _CLEAN_SOURCES = frozenset({"clean-shipped", "overruled-false-positive"})
 _SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
-_LINE_REF = re.compile(r"\b(lines?\s+|:)\d+(?:\s*-\s*\d+)?", re.IGNORECASE)
+_LINE_REF = re.compile(
+    r"\b(lines?\s+)\d+(?:\s*-\s*\d+)?"
+    r"|(?<!//)\b((?:[\w.-]+/)*[\w-]+\.[a-z]\w*:)\d+(?:-\d+)?"
+    r"|(#l)\d+(?:-l\d+)?"
+)
 _SPACE = re.compile(r"\s+")
 
 
@@ -102,7 +107,8 @@ def finding_id(finding: dict) -> str:
         parts = (*scope, str(finding["id"]).lower())
     else:
         summary = _SHA.sub("<sha>", str(finding["summary"]).lower())
-        summary = _SPACE.sub(" ", _LINE_REF.sub(r"\1#", summary)).strip()
+        summary = _LINE_REF.sub(lambda match: f"{''.join(filter(None, match.groups()))}#", summary)
+        summary = _SPACE.sub(" ", summary).strip()
         parts = (*scope, str(finding["path"]), str(finding["rule"]), summary)
     key = "\0".join(parts)
     return hashlib.sha256(key.encode()).hexdigest()[:16]

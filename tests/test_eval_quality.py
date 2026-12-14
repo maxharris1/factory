@@ -163,3 +163,41 @@ def test_findings_without_an_id_keep_numbers_that_tell_them_apart():
     other = dict(first, summary="Retries HTTP 429 at http.py:12")
 
     assert eval_quality.finding_id(first) == eval_quality.finding_id(moved) != eval_quality.finding_id(other)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("at line 12", "at line 30"),
+        ("at lines 12-14", "at lines 30-33"),
+        ("at http.py:12", "at http.py:30"),
+        ("at lib/http.py:12-14", "at lib/http.py:30-31"),
+        ("at https://github.com/org/p/blob/main/http.py#L12", "at https://github.com/org/p/blob/main/http.py#L30"),
+        ("at https://github.com/org/p/blob/main/http.py#L12-L14", "at https://github.com/org/p/blob/main/http.py#L30-L31"),
+    ],
+)
+def test_a_finding_without_an_id_keeps_identity_when_its_line_reference_moves(before, after):
+    first = {key: value for key, value in _http("", 1, f"Retries HTTP 400 {before}", "open").items() if key != "id"}
+    moved = dict(first, round=2, summary=f"Retries HTTP 400 {after}", outcome="fixed")
+
+    quality = eval_quality.build({}, [first, moved], [])
+
+    assert quality.occurrences == {eval_quality.finding_id(first): 2}
+    assert quality.findings == {eval_quality.finding_id(first): "genuine-defect"}
+
+
+@pytest.mark.parametrize(
+    ("one", "two"),
+    [
+        ("Cannot bind localhost:8080", "Cannot bind localhost:8443"),
+        ("Cannot reach http://example.com:8080", "Cannot reach http://example.com:8443"),
+        ("Cannot reach 127.0.0.1:8080", "Cannot reach 127.0.0.1:8443"),
+    ],
+)
+def test_findings_without_an_id_that_differ_only_by_a_port_stay_distinct(one, two):
+    fixed = {key: value for key, value in _http("", 1, one, "fixed").items() if key != "id"}
+    wrong = dict(fixed, summary=two, outcome="overruled", adjudication="false-positive")
+
+    for rows in ([fixed, wrong], [wrong, fixed]):
+        rates = {rate.name: rate for rate in eval_quality.build({}, rows, []).rates}
+        assert rates["false-positive rate"] == eval_quality.Rate("false-positive rate", 1, 2, 0, "measured")
