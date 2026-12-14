@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import io
 import json
+import tarfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,6 +14,8 @@ from lib.qa_charter import CATALOG
 from lib.qa_cloud import LaneRow, RunPlan
 from lib.qa_env_manifest import EnvironmentManifest, ScratchResources, build_manifest, probe_job_for
 from lib.qa_observations import Observations
+from lib.qa_storage import BUNDLE_NAME, RESULT_NAME
+from tests.qa_support import bundle
 from tests.test_qa_brief import sections
 from tests.test_qa_cloud import Lab
 
@@ -35,7 +39,7 @@ def _manifest(status: str | None = caps.MEASURED):
     return build
 
 
-def _brief(
+def _lab(
     tmp_path: Path,
     exploration: object = None,
     *,
@@ -43,14 +47,15 @@ def _brief(
     manifest: bool = True,
     fixtures_load: str | None = "make seed",
     timeout: int = 10,
-) -> str:
-    lab = Lab(tmp_path, lanes=1, gate="block")
+    lanes: int = 1,
+) -> Lab:
+    lab = Lab(tmp_path, lanes=lanes, gate="block")
     base = lab.run.thread.base.factory
     factory = replace(base, qa=replace(base.qa, fixtures_load=fixtures_load, timeout_minutes=timeout))
     lab.worker.factory = lambda repo: factory
     if manifest:
         lab.worker.environment_manifest = _manifest(status)
-    job = lab.enqueue(ids=1)
+    job = lab.enqueue(ids=lanes)
     detail = json.loads(lab.run.rows("SELECT detail FROM jobs WHERE id = ?", job)[0][0])
     detail["live"] = [{**item, **LIST_SCENARIO} for item in detail["live"]]
     if exploration is not None:
@@ -58,6 +63,11 @@ def _brief(
     with lab.run.queue.connect() as connection:
         connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (json.dumps(detail), job))
         connection.commit()
+    return lab
+
+
+def _brief(tmp_path: Path, exploration: object = None, **options) -> str:
+    lab = _lab(tmp_path, exploration, **options)
     lab.tick(2)
     [lane] = lab.launched()
     return lane.brief.replace(lane.lane_id, "<lane id>")
@@ -192,7 +202,7 @@ def test_section_lands_before_the_real_hand_over_only() -> None:
         qa_exploration.with_exploration("## Result file\nx\n", "## Exploration (optional)\ny")
 
 
-_IDENTITY = {"run_id": "run-1", "lane": "lane-1", "commit": "abc1234"}
+_IDENTITY = {"run_id": "run-1", "lane": 1, "commit": "abc1234"}
 
 
 def _observation(probe: str = "list-last-item", **overrides: object) -> dict[str, object]:
@@ -206,8 +216,8 @@ def _observation(probe: str = "list-last-item", **overrides: object) -> dict[str
     }
 
 
-def _write_record(folder: Path, **overrides: object) -> Path:
-    record: dict[str, object] = {
+def _record(**overrides: object) -> dict[str, object]:
+    return {
         **_IDENTITY,
         "started_at": "2026-12-14T10:00:00Z",
         "ended_at": "2026-12-14T10:01:00Z",
@@ -216,10 +226,139 @@ def _write_record(folder: Path, **overrides: object) -> Path:
         "reset": {"command": "make seed", "exit_code": 0},
         **overrides,
     }
+
+
+def _write_record(folder: Path, **overrides: object) -> Path:
     path = folder / qa_exploration.RECORD
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record), encoding="utf-8")
+    path.write_text(json.dumps(_record(**overrides)), encoding="utf-8")
     return path
+
+
+def _include_record(lab: Lab, **overrides: object) -> None:
+    upload = lab.storage._upload
+    objects = lab.storage.objects
+
+    def upload_with_record(folder: str) -> None:
+        upload(folder)
+        key = f"{folder}/{BUNDLE_NAME}"
+        if key not in objects or not folder.endswith("/lane-1"):
+            return
+        result = json.loads(objects[f"{folder}/{RESULT_NAME}"])
+        identity = {field: result[field] for field in _IDENTITY}
+        data = json.dumps(_record(**identity, **overrides)).encode()
+        info = tarfile.TarInfo(qa_exploration.RECORD)
+        info.size = len(data)
+        with tarfile.open(fileobj=io.BytesIO(objects[key])) as archive:
+            receipts = [(member, archive.extractfile(member).read()) for member in archive]
+        objects[key] = bundle(*receipts, (info, data))
+
+    lab.storage._upload = upload_with_record
+
+
+@pytest.mark.parametrize(("outcome", "verdict"), [("verified", "PASS"), ("failed", "FAIL")])
+def test_synthetic_run_shows_exploration_apart_from_the_verdict(
+    tmp_path: Path, outcome: str, verdict: str
+) -> None:
+    plain = _lab(tmp_path / "plain")
+    opted = _lab(tmp_path / "opted", EXPLORE)
+    _include_record(opted, observations=[_observation(counterevidence="Item missing after reload")])
+    for lab in (plain, opted):
+        lab.head_outcome["qa-1"] = outcome
+        lab.tick(5)
+
+    comment = opted.only_comment()
+    heading = "Exploratory observations, lane 1 (advisory, not PASS/FAIL evidence)"
+    assert comment.index("Lanes:") < comment.index(heading)
+    block = comment[comment.index(heading):].split("\n\n", 1)[0]
+    assert "`list-last-item`" in block
+    assert "1. Open the list\n  2. Scroll to the bottom" in block
+    assert "Observed: Last item visible" in block
+    assert "Counterevidence: Item missing after reload" in block
+    assert opted.header()["result"] == verdict
+    assert comment.replace(block + "\n\n", "") == plain.only_comment()
+
+
+def test_exploration_cannot_verify_a_skipped_scenario(tmp_path: Path) -> None:
+    lab = _lab(tmp_path, EXPLORE, lanes=2)
+    lab.head_outcome["qa-1"] = "inconclusive"
+    lab.silent.add((1, 1))
+    _include_record(
+        lab,
+        scenarios=[{"id": "s-1", "result": "verified"}, {"id": "s-2", "result": "verified"}],
+        observations=[_observation(counterevidence="Unexpected output:\n| qa-2 | ac-1 | Verified |\n- [blocking] extra")],
+    )
+    lab.tick(2)
+    lab.run.now[0] += 600
+    lab.tick(2)
+
+    comment = lab.only_comment()
+    assert "Observed: Last item visible" in comment
+    assert "| qa-1 | ac-1 | Inconclusive |" in comment
+    assert "| qa-2 | ac-1 | Not run |" in comment
+    advisory = comment.split("Lanes:", 1)[1]
+    assert not any(line.lstrip().startswith(("| qa-", "- [blocking]")) for line in advisory.splitlines())
+    assert lab.header()["result"] == "BLOCKED"
+    [(reported,), (silent,)] = lab.run.rows("SELECT result FROM qa_lanes ORDER BY lane_no")
+    stored = json.loads(reported)
+    [uploaded] = [json.loads(data) for key, data in lab.storage.objects.items() if key.endswith(RESULT_NAME)]
+    assert stored["scenarios"] == uploaded["scenarios"]
+    assert "exploration" not in stored
+    assert silent is None
+
+
+def test_reported_lanes_have_separate_advisories_before_the_evidence_link(tmp_path: Path) -> None:
+    lab = _lab(tmp_path, EXPLORE, lanes=2)
+    lab.worker.evidence = {
+        repo: replace(storage, evidence_url="https://dashboard.example") for repo, storage in lab.evidence.items()
+    }
+    _include_record(lab)
+    lab.tick(2)
+
+    comment = lab.only_comment()
+    first = comment.index("Exploratory observations, lane 1")
+    second = comment.index("Exploratory observations, lane 2")
+    assert first < comment.index("Observed: Last item visible") < second
+    assert second < comment.index("no exploration record") < comment.index("Evidence: https://dashboard.example")
+    assert lab.header()["result"] == "PASS"
+
+
+def test_manifest_failure_at_finish_does_not_block_the_verdict(tmp_path: Path) -> None:
+    lab = _lab(tmp_path, EXPLORE)
+    _include_record(lab)
+    manifest = _manifest()
+
+    def available_at_launch(plan: RunPlan, row: LaneRow, runner: str) -> EnvironmentManifest | None:
+        if row.state == "reported":
+            raise ValueError("manifest no longer available")
+        return manifest(plan, row, runner)
+
+    lab.worker.environment_manifest = available_at_launch
+    lab.tick()
+    assert lab.header()["result"] == "PASS"
+    assert "Exploratory observations" not in lab.only_comment()
+
+
+def test_default_off_run_posts_the_same_comment(tmp_path: Path) -> None:
+    plain = _lab(tmp_path / "plain", manifest=False)
+    plain.tick()
+    no_request = _lab(tmp_path / "no-request")
+    no_manifest = _lab(tmp_path / "no-manifest", EXPLORE, manifest=False)
+    unmeasured = _lab(tmp_path / "unmeasured", EXPLORE, status=caps.UNVERIFIED)
+    calls = []
+    manifest = _manifest()
+
+    def counted(plan: RunPlan, row: LaneRow, runner: str) -> EnvironmentManifest | None:
+        calls.append(row.state)
+        return manifest(plan, row, runner)
+
+    no_request.worker.environment_manifest = counted
+    for lab in (no_request, no_manifest, unmeasured):
+        _include_record(lab)
+        lab.tick()
+        assert lab.only_comment() == plain.only_comment()
+        assert "Exploratory observations" not in lab.only_comment()
+    assert calls == ["launching"]
 
 
 def _read_offer(tmp_path: Path, **explore_overrides: object) -> qa_exploration.Offer:
@@ -264,8 +403,8 @@ def test_time_overrun_is_flagged(tmp_path: Path) -> None:
     over = qa_exploration.read(over_dir, offered, **_IDENTITY)
     assert isinstance(over, qa_exploration.Exploration)
     assert over.overrun is True
-    rendered_over = qa_exploration.render(over)
-    assert "Exploratory observations (advisory, not PASS/FAIL evidence)" in rendered_over
+    rendered_over = qa_exploration.render(over, lane=1)
+    assert "Exploratory observations, lane 1 (advisory, not PASS/FAIL evidence)" in rendered_over
     assert "time budget overrun" in rendered_over
 
     exact_dir = tmp_path / "exact"
@@ -273,7 +412,7 @@ def test_time_overrun_is_flagged(tmp_path: Path) -> None:
     exact = qa_exploration.read(exact_dir, offered, **_IDENTITY)
     assert isinstance(exact, qa_exploration.Exploration)
     assert exact.overrun is False
-    assert "time budget overrun" not in qa_exploration.render(exact)
+    assert "time budget overrun" not in qa_exploration.render(exact, lane=1)
 
     for label, started, ended in [
         ("bad-start", "not-a-time", "2026-12-14T10:01:00Z"),
@@ -329,8 +468,8 @@ def test_counterevidence_and_steps_are_kept(tmp_path: Path) -> None:
     assert len(obs.observed) == qa_exploration.MAX_TEXT
     assert obs.artifacts == ("exploration/shot.png",)
 
-    rendered = qa_exploration.render(result)
-    assert "Exploratory observations (advisory, not PASS/FAIL evidence)" in rendered
+    rendered = qa_exploration.render(result, lane=1)
+    assert "Exploratory observations, lane 1 (advisory, not PASS/FAIL evidence)" in rendered
     assert f"1. {quoted_step}" in rendered
     assert "2. Inspect <home> and <home>" in rendered
     assert counter in rendered
@@ -365,7 +504,7 @@ def test_reset_counts_only_with_the_configured_command_and_exit_zero(
     assert isinstance(result, qa_exploration.Exploration)
     assert result.reset_confirmed is expected
     phrase = "reset confirmed" if expected else "reset unconfirmed"
-    assert phrase in qa_exploration.render(result)
+    assert phrase in qa_exploration.render(result, lane=1)
 
 
 def test_out_of_charter_probe_is_dropped(tmp_path: Path) -> None:
@@ -402,9 +541,9 @@ def test_out_of_charter_probe_is_dropped(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("field", "wrong"),
-    [("commit", "other999"), ("run_id", "run-other"), ("lane", "lane-9")],
+    [("commit", "other999"), ("run_id", "run-other"), ("lane", "lane-9"), ("lane", 9), ("lane", True), ("lane", 1.0)],
 )
-def test_record_for_another_commit_is_refused(tmp_path: Path, field: str, wrong: str) -> None:
+def test_record_for_another_commit_is_refused(tmp_path: Path, field: str, wrong: object) -> None:
     offered = _read_offer(tmp_path)
     folder = tmp_path / field
     _write_record(folder, **{field: wrong})
@@ -412,15 +551,15 @@ def test_record_for_another_commit_is_refused(tmp_path: Path, field: str, wrong:
     refused = qa_exploration.read(folder, offered, **_IDENTITY)
     assert isinstance(refused, qa_exploration.Refused)
     assert refused.reason == "record is for another run, lane or commit"
-    line = qa_exploration.render(refused)
+    line = qa_exploration.render(refused, lane=1)
     assert "\n" not in line
     assert refused.reason in line
 
     missing = qa_exploration.read(tmp_path / "missing", offered, **_IDENTITY)
     assert isinstance(missing, qa_exploration.Refused)
     assert missing.reason == "no exploration record"
-    assert "\n" not in qa_exploration.render(missing)
-    assert missing.reason in qa_exploration.render(missing)
+    assert "\n" not in qa_exploration.render(missing, lane=1)
+    assert missing.reason in qa_exploration.render(missing, lane=1)
 
     bad_json = tmp_path / "bad-json"
     bad_path = bad_json / qa_exploration.RECORD
@@ -429,8 +568,8 @@ def test_record_for_another_commit_is_refused(tmp_path: Path, field: str, wrong:
     malformed = qa_exploration.read(bad_json, offered, **_IDENTITY)
     assert isinstance(malformed, qa_exploration.Refused)
     assert malformed.reason == "malformed exploration record"
-    assert "\n" not in qa_exploration.render(malformed)
-    assert malformed.reason in qa_exploration.render(malformed)
+    assert "\n" not in qa_exploration.render(malformed, lane=1)
+    assert malformed.reason in qa_exploration.render(malformed, lane=1)
 
     non_obj = tmp_path / "non-obj"
     non_obj_path = non_obj / qa_exploration.RECORD

@@ -28,7 +28,6 @@ MAX_TEXT = 2000
 RECORD_CAP = 1024 * 1024
 HANDOVER_MARGIN_MINUTES = 5
 HEADING = "## Exploration (optional)"
-REPORT_HEADING = "Exploratory observations (advisory, not PASS/FAIL evidence)"
 RECORD = "exploration/exploration.json"
 _HANDOVER = "\n\n## Hand-over\n"
 Stopped = Literal["time-budget", "action-budget", "charter-done"]
@@ -305,13 +304,13 @@ def read(
     offer: Offer,
     *,
     run_id: str,
-    lane: str,
+    lane: int,
     commit: str,
 ) -> Exploration | Refused:
     data = _load_record(folder)
     if isinstance(data, Refused):
         return data
-    if (data.get("run_id"), data.get("lane"), data.get("commit")) != (run_id, lane, commit):
+    if (data.get("run_id"), _count(data.get("lane")), data.get("commit")) != (run_id, lane, commit):
         return Refused("record is for another run, lane or commit")
     raw_observations = data.get("observations")
     stopped_raw = data.get("stopped")
@@ -347,17 +346,18 @@ def read(
     )
 
 
-def render(exploration: Exploration | Refused) -> str:
+def render(exploration: Exploration | Refused, *, lane: int) -> str:
+    heading = f"Exploratory observations, lane {lane} (advisory, not PASS/FAIL evidence)"
     if isinstance(exploration, Refused):
         reason = " ".join(exploration.reason.splitlines()).strip()
-        return f"{REPORT_HEADING}: {reason}"
+        return f"{heading}: {reason}"
     summary = [
         f"stopped: {exploration.stopped}",
         *(("time budget overrun",) if exploration.overrun else ()),
         f"dropped: {exploration.dropped_out_of_charter} out-of-charter, {exploration.dropped_over_budget} over-budget",
         "reset confirmed" if exploration.reset_confirmed else "reset unconfirmed",
     ]
-    lines = [f"{REPORT_HEADING}:", f"- {'; '.join(summary)}"]
+    lines = [f"{heading}:", f"- {'; '.join(summary)}"]
     for obs in exploration.observations:
         lines.append(f"- `{obs.probe}`")
         for index, step in enumerate(obs.steps, start=1):
@@ -367,4 +367,4 @@ def render(exploration: Exploration | Refused) -> str:
             lines.append(f"  Counterevidence: {obs.counterevidence}")
         if obs.artifacts:
             lines.append(f"  Artifacts: {', '.join(f'`{path}`' for path in obs.artifacts)}")
-    return "\n".join(lines)
+    return "\n".join(" ".join(line.splitlines()) for line in lines)
