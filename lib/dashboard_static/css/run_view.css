@@ -11,28 +11,14 @@
 .rv-say{color:var(--text);font-family:var(--sans);white-space:pre-wrap;overflow-wrap:anywhere}
 .rv-gap{color:var(--muted);font-style:italic}
 .rv-drop{margin:6px 0 0;padding:7px 10px;color:var(--warn);font:12px var(--mono);box-shadow:inset 0 0 0 1px var(--warn)}
-.rv-all{display:block;min-height:28px;margin:0 0 4px auto;padding:0;border:0;background:transparent;color:var(--muted);font:12px var(--mono);cursor:pointer}
 .rv-fold{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;width:100%;min-height:32px;padding:6px 10px;border:0;background:var(--field);box-shadow:0 0 0 1px var(--line);color:var(--text-2);font:12px/1.5 var(--mono);text-align:left;cursor:pointer}
 .rv-fold:hover{box-shadow:0 0 0 1px var(--line-hi)}
-.rv-fold:focus-visible,.rv-all:focus-visible,.rv-pill:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
-.rv-fold b{color:var(--text)}
-.rv-fold-word{color:var(--muted)}
+.rv-fold:focus-visible,.rv-pill:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.rv-fold-word{margin-left:auto;color:var(--muted)}
 .rv-thinking .rv-fold{min-height:24px;padding:2px 0;background:transparent;box-shadow:none;color:var(--muted)}
-.rv-fold-word,.rv-burst-dur{margin-left:auto}
-.rv-burst-dur+.rv-fold-word{margin-left:0}
 .rv-thought{margin:0;padding:8px 10px;background:var(--field);color:var(--muted);font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}
-.rv-tools{background:var(--field)}
-.rv-tool{display:flex;align-items:baseline;gap:10px;padding:4px 10px;border-top:1px solid var(--line);color:var(--text-2);font-size:12px}
-.rv-tool-time{flex:0 0 64px;color:var(--muted)}
-.rv-tool-title{flex:0 0 74px;color:var(--text)}
-.rv-tool-detail{flex:1;min-width:0;overflow-wrap:anywhere}
-.rv-tool-dur{flex:0 0 48px;text-align:right}
-.rv-bad,.rv-error{color:var(--bad)}
+.rv-bad{color:var(--bad)}
 .rv-fail{margin-top:2px;padding:8px 10px;background:var(--field);box-shadow:inset 0 0 0 1px var(--bad);font-size:12px}
-.rv-fail pre{margin:4px 0 0;padding:0;border:0;background:none;box-shadow:none;color:var(--text-2);font:12px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
-.rv-agent{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;padding:0 10px;color:var(--text-2);font-size:12px}
-.rv-agent-tag{color:var(--cursor)}
-.rv-agent-status{margin-left:auto;color:var(--muted)}
 .rv-steer-box{max-width:60ch;margin-left:auto;padding:10px 14px;background:var(--panel-hi);box-shadow:0 0 0 1px var(--line-hi)}
 .rv-steer-bad{box-shadow:0 0 0 1px var(--bad)}
 .rv-steer-head{display:flex;flex-wrap:wrap;gap:4px 10px;margin:0;color:var(--muted);font-size:12px}
@@ -41,12 +27,10 @@
 .rv-marker{display:flex;align-items:center;gap:10px;padding:4px 0;font:12px/1.5 var(--mono);color:var(--warn);text-align:center}
 .rv-marker::before,.rv-marker::after{content:"";flex:1;height:1px;background:var(--line-hi)}
 .rv-marker-stop,.rv-marker.rv-bad{color:var(--bad)}
-.rv-chapter{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-top:10px;padding:12px 0 4px;border-top:1px solid var(--line);color:var(--text);font-weight:600;font-size:12px}
 .rv-mark{width:8px;height:8px;background:var(--muted)}
 .rv-mark-done{background:var(--ok)}
 .rv-mark-in_progress{background:var(--accent)}
 .rv-mark-cancelled+span{text-decoration:line-through;color:var(--muted)}
-.rv-chapter-dur{margin-left:auto;font-weight:400;color:var(--muted)}
 .rv-running{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin-top:6px;padding:7px 10px;background:var(--field);box-shadow:inset 0 0 0 1px var(--accent);font:12px var(--mono);color:var(--text-2)}
 .rv-running[hidden]{display:none}
 .rv-running b{color:var(--accent)}
@@ -69,7 +53,7 @@ body:has(.rv) #hud{flex:1;min-height:0;display:flex;flex-direction:column;paddin
 .st-page:has(.rv) .st-stop button{min-height:44px}
 #storyview:has(.rv),.st-page:has(.rv),.tk-view:has(.rv),.rv,.rv-main{flex:1;min-height:0;display:flex;flex-direction:column}
 .rv-thread{max-height:none}
-.rv-all,.rv-fold,.rv-thinking .rv-fold,.rv-pill{min-height:44px}
+.rv-fold,.rv-thinking .rv-fold,.rv-pill{min-height:44px}
 .rv-steer-box{max-width:none;margin-left:36px}
 }
 .sd-badge{padding:1px 6px;font:600 11px/1.4 var(--mono);letter-spacing:.06em;border:1px solid var(--line-hi);color:var(--muted)}
