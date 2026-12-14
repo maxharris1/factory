@@ -741,6 +741,60 @@ def test_private_import_ratchet_holds_for_repo() -> None:
     assert inv.check_private_import_ratchet(ROOT) == []
 
 
+def test_knowledge_scope_sql_is_written_once() -> None:
+    assert inv.check_knowledge_scope_sql(ROOT) == []
+
+
+def test_knowledge_scope_sql_lint_catches_the_retrieval_copy(tmp_path: Path) -> None:
+    copied = tmp_path / "lib"
+    copied.mkdir()
+    (copied / "knowledge_store.py").write_text(
+        "def scope_filter_clauses(project, query):\n"
+        "    return f\"{project} AND scope_kind = 'project'\"\n",
+        encoding="utf-8",
+    )
+    (copied / "knowledge_retrieval.py").write_text(
+        "def _build_candidate_query(project, query):\n"
+        "    branches = [\"(d.project_id = ? AND d.scope_kind = 'project')\"]\n"
+        "    if query.ticket_id is not None:\n"
+        "        branches.append(\"(d.project_id = ? AND d.scope_kind = 'ticket' AND d.ticket_id = ?)\")\n"
+        "    return branches\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_knowledge_scope_sql(tmp_path)
+    assert any(
+        err.startswith("lib/knowledge_retrieval.py:2:") and "lib.knowledge_store.scope_filter_clauses" in err
+        for err in errors
+    )
+    assert not any("knowledge_store.py" in err for err in errors)
+
+
+def test_read_and_retrieval_queries_share_scope_clauses() -> None:
+    from lib.knowledge_claims import ClaimResolutionQuery
+    from lib.knowledge_retrieval import _build_candidate_query
+    from lib.knowledge_store import _build_read_query, scope_filter_clauses
+
+    query = ClaimResolutionQuery(
+        requester_repo="acme/web",
+        ticket_id="12",
+        subsystems=("lib/a",),
+        initiative_id="init",
+        owner_id="maxharris1",
+        include_global=True,
+    )
+    bare = scope_filter_clauses("proj-alpha", query)
+    qualified = scope_filter_clauses("proj-alpha", query, qualifier="d")
+    assert [params for _expr, params in qualified] == [params for _expr, params in bare]
+    read_sql, read_params = _build_read_query("proj-alpha", query)
+    assert read_params == tuple(param for _expr, params in bare for param in params)
+    for expr, _params in bare:
+        assert expr in read_sql
+    candidate_sql, candidate_params = _build_candidate_query('"fact"', "proj-alpha", "acme/web", query)
+    assert candidate_params == ('"fact"', "acme/web", *read_params)
+    for expr, _params in qualified:
+        assert f"({expr})" in candidate_sql
+
+
 def test_private_import_ratchet_counts_cross_module_private_names(tmp_path: Path) -> None:
     pkg = tmp_path / "lib" / "pkg"
     pkg.mkdir(parents=True)
