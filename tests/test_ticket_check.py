@@ -2091,3 +2091,241 @@ Verify button visibility via review proof mapping.
         ("ac-1", "review", "review-mapped", "not-applicable"),
         ("ac-2", "review", "review-mapped", "not-applicable"),
     ]
+
+
+ISSUE_5370_DRAFT = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/js/qa_run.js, tests/test_dashboard_qa_run_layout.py
+Features: dashboard-qa-run
+
+## Goal
+Bring the QA run view's top half to the board.
+
+## Acceptance criteria
+- qa: Signed in on the sign-in lane, open `/ticket.html#t=maxharris1%2Ffactory%237` and select its `qa` cell. The table's first row is `qa-2`.
+- The selected row's left line is cyan for a failed, a needs-you and a verified row.
+- The scenarios column is between 340 and 420px wide at 1440.
+
+## Out of scope
+- The proof panel's inner layout.
+"""
+
+ISSUE_5405_DRAFT = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/js/ticket_band.js, tests/test_dashboard_ticket_band_actions.py
+Features: dashboard-ticket-run
+
+## Goal
+Give the hero's ticket-level buttons a home in the band.
+
+## Acceptance criteria
+- ac-1: qa: Signed in on the sign-in lane, open `/ticket.html#t=maxharris1%2Ffactory%237`. Clicking the state sentence opens the `what can happen next` section, which shows rows beginning `If` and the buttons `Merge OK` and `Re-run QA`.
+- ac-3: Signed out, the section shows rows and no buttons.
+
+## Out of scope
+- New actions.
+"""
+
+ISSUE_5368_DRAFT = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/js/run_rail.js, tests/test_dashboard_run_head.py
+Features: dashboard-ticket-run
+
+## Goal
+Make the run header's main line the heading of the view.
+
+## Acceptance criteria
+- qa: Signed in on the sign-in lane, open the ticket page of the `live` job. The header's line `Render tool cards` is a heading visibly larger than the thread's text.
+- qa: On `/ticket.html#t=maxharris1%2Ffactory%234` click the finished `build` cell: the header has a heading stating how the run ended.
+- The heading's computed font size is 22px at 1440 wide.
+
+## Out of scope
+- The phone layout.
+"""
+
+_MIXED_UI_FEATURES = ("dashboard-qa-run", "dashboard-ticket-run")
+
+
+def _blocking_factory(gate: str = "block") -> FactoryConfig:
+    return _factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate=gate)
+
+
+@pytest.mark.parametrize(
+    ("draft", "expected", "uncovered", "journey"),
+    [
+        (
+            ISSUE_5370_DRAFT,
+            [("ac-1", "qa", "covered"), ("ac-2", "review", "uncovered"), ("ac-3", "review", "uncovered")],
+            {"ac-2": "line is cyan", "ac-3": "420px"},
+            "dashboard-qa-run",
+        ),
+        (
+            ISSUE_5405_DRAFT,
+            [("ac-1", "qa", "covered"), ("ac-3", "review", "uncovered")],
+            {"ac-3": "shows rows and no buttons"},
+            "dashboard-ticket-run",
+        ),
+        (
+            ISSUE_5368_DRAFT,
+            [("ac-1", "qa", "covered"), ("ac-2", "qa", "covered"), ("ac-3", "review", "uncovered")],
+            {"ac-3": "22px"},
+            "dashboard-ticket-run",
+        ),
+    ],
+)
+def test_mixed_ui_tickets_name_each_omitted_visible_check_with_a_correction(
+    draft: str, expected: list[tuple[str, str, str]], uncovered: dict[str, str], journey: str
+) -> None:
+    res = _assert_parser_parity(draft, factory=_blocking_factory(), feature_ids=_MIXED_UI_FEATURES)
+
+    assert [(c.id, c.owner, c.qa_gate_status) for c in res.criteria] == expected
+    messages = {w.value: w.message for w in res.warnings if w.code == "qa-gate-uncovered"}
+    assert set(messages) == set(uncovered)
+    for criterion_id, evidence in uncovered.items():
+        message = messages[criterion_id]
+        assert message.startswith(f"`{criterion_id}`")
+        assert evidence in message
+        assert "qa.gate: block" in message
+        assert f"`qa({journey}):`" in message
+        assert "`review:`" in message
+
+
+@pytest.mark.parametrize(
+    "criterion",
+    [
+        "The width calculation sums the rows and fields of each record.",
+        "The log record lists each selected row and its fields.",
+        "The worker writes one log line per row with its colour field.",
+        "The report counts rows per verdict and stores the fields in sqlite.",
+    ],
+)
+def test_internal_rows_and_fields_stay_review_only(criterion: str) -> None:
+    body = f"""\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/qa_report.py, tests/test_qa_report.py
+
+## Goal
+Record QA run rows.
+
+## Acceptance criteria
+- {criterion}
+
+## Out of scope
+- Dashboard changes.
+"""
+    res = _assert_parser_parity(body, factory=_blocking_factory())
+    assert [(c.owner, c.qa_gate_status) for c in res.criteria] == [("review", "not-applicable")]
+    assert res.warnings == ()
+
+
+@pytest.mark.parametrize(
+    "criterion",
+    [
+        "The selected row's left line is cyan.",
+        "The band's state sentence reads `Waiting on you` in orange.",
+        "Signed out, the section shows rows and no buttons.",
+    ],
+)
+def test_visible_colour_and_absent_buttons_need_live_proof(criterion: str) -> None:
+    body = f"""\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/js/qa_run.js
+
+## Goal
+Match the board.
+
+## Acceptance criteria
+- {criterion}
+
+## Out of scope
+- Other views.
+"""
+    res = _assert_parser_parity(body, factory=_blocking_factory())
+    assert [(c.owner, c.qa_gate_status) for c in res.criteria] == [("review", "uncovered")]
+    message = next(w.message for w in res.warnings if w.code == "qa-gate-uncovered")
+    assert "add a `Features:` journey and tag it `qa(<journey>):`" in message
+
+
+def test_tagging_one_scenario_clears_only_its_own_warning() -> None:
+    tagged = ISSUE_5370_DRAFT.replace(
+        "- The selected row's left line is cyan",
+        "- qa(dashboard-qa-run): The selected row's left line is cyan",
+    )
+    res = _assert_parser_parity(tagged, factory=_blocking_factory(), feature_ids=_MIXED_UI_FEATURES)
+
+    assert [(c.id, c.owner, c.qa_gate_status) for c in res.criteria] == [
+        ("ac-1", "qa", "covered"),
+        ("ac-2", "qa", "covered"),
+        ("ac-3", "review", "uncovered"),
+    ]
+    assert [w.value for w in res.warnings if w.code == "qa-gate-uncovered"] == ["ac-3"]
+
+
+def test_report_and_off_modes_stay_distinct_for_omitted_visible_checks() -> None:
+    report = _assert_parser_parity(
+        ISSUE_5370_DRAFT, factory=_blocking_factory("report"), feature_ids=_MIXED_UI_FEATURES
+    )
+    report_messages = [w.message for w in report.warnings if w.code == "qa-gate-uncovered"]
+    assert len(report_messages) == 2
+    assert all("qa.gate: report" in m and "[blocking]" not in m for m in report_messages)
+    assert all("`qa(dashboard-qa-run):`" in m for m in report_messages)
+
+    off = _assert_parser_parity(ISSUE_5370_DRAFT, factory=_factory(qa_enabled=False, gate="block"))
+    assert off.qa_gate == "off"
+    assert [w.code for w in off.warnings if w.code == "qa-gate-uncovered"] == []
+    assert ("ui-no-executable-journey", "Features") in [(w.code, w.field) for w in off.warnings]
+    for item in off.criteria[1:]:
+        assert item.qa_gate_status == "uncovered"
+        assert item.qa_gate_reason is not None
+        assert "QA disabled" in item.qa_gate_reason
+        assert "qa(" not in item.qa_gate_reason
+
+
+def test_omitted_visible_checks_stay_advisory_in_json_and_text_output() -> None:
+    from lib.commands.config import _format_ticket_preview
+
+    unchecked = preview_ticket(ISSUE_5370_DRAFT, repo=REPO, feature_ids=_MIXED_UI_FEATURES)
+    res = preview_ticket(
+        ISSUE_5370_DRAFT, repo=REPO, factory=_blocking_factory(), feature_ids=_MIXED_UI_FEATURES
+    )
+
+    assert res.ok is True
+    assert res.intake_accepted is True
+    assert (res.plan_mode, res.start_state) == (unchecked.plan_mode, unchecked.start_state) == ("none", "building")
+    assert [(c.id, c.owner, c.assignment, c.text) for c in res.criteria] == [
+        (c.id, c.owner, c.assignment, c.text) for c in unchecked.criteria
+    ]
+    assert [(c.id, c.owner, c.assignment) for c in res.criteria] == [
+        ("ac-1", "qa", "qa-tag"),
+        ("ac-2", "review", "review-default"),
+        ("ac-3", "review", "review-default"),
+    ]
+    assert [c.id for c in res.covered_criteria] == ["ac-1"]
+
+    payload = json.loads(json.dumps(res.to_dict()))
+    assert payload["proof_assignments"]["qa"] == ["ac-1"]
+    assert payload["proof_assignments"]["review"] == ["ac-2", "ac-3"]
+    assert payload["proof_assignments"]["covered"] == ["ac-1"]
+    assert payload["proof_assignments"]["uncovered"] == ["ac-2", "ac-3"]
+    assert payload["defects"] == []
+    json_warnings = [w for w in payload["warnings"] if w["code"] == "qa-gate-uncovered"]
+    assert [(w["severity"], w["value"]) for w in json_warnings] == [("warning", "ac-2"), ("warning", "ac-3")]
+    assert '("line is cyan")' in json_warnings[0]["message"]
+    assert '("420px")' in json_warnings[1]["message"]
+
+    text = _format_ticket_preview(res)
+    assert "status: ok" in text
+    assert "  - ac-2 [review]: The selected row's left line is cyan" in text
+    assert '[qa-gate-uncovered] (Acceptance criteria) `ac-2`: UI-observable criterion ("line is cyan")' in text
+    assert '[qa-gate-uncovered] (Acceptance criteria) `ac-3`: UI-observable criterion ("420px")' in text
+    assert "defects (0): none" in text
