@@ -111,7 +111,7 @@ def finding_id(finding: dict) -> str:
         summary = _LINE_REF.sub(_line_ref, summary)
         name = re.escape(str(finding["path"]).lower().rsplit("/", 1)[-1])
         if name:
-            summary = re.sub(rf"(?<![\w.:/-])((?:[\w.-]+/)*{name}:)\d+(?:-\d+)?", _line_ref, summary)
+            summary = re.sub(rf"(?<![\w.:/-])(/?(?:[\w.-]+/)*{name}:)\d+(?:-\d+)?", _line_ref, summary)
         summary = _SPACE.sub(" ", summary).strip()
         parts = (*scope, str(finding["path"]), str(finding["rule"]), summary)
     key = "\0".join(parts)
