@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import statistics
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from lib.experiment_spec import ARMS, ExperimentSpec, SafetyMetric
@@ -92,8 +92,35 @@ def _guardrail(pairs: Sequence[Mapping[str, Any]], guard: SafetyMetric, min_unit
     return {**guard.to_dict(), "observed": observed, "pairs": len(changes), "missing": missing, "status": status}
 
 
+def joint_coverage(
+    pairs: Sequence[Mapping[str, Any]], spec: ExperimentSpec, *, skip: Collection[str] = ()
+) -> dict[str, Any]:
+    """Count credited pairs (primary measured in both arms) lacking a required safety value their comparator reads."""
+    required = [guard for guard in spec.safety_metrics if guard.required and guard.metric not in skip]
+    credited = [
+        pair
+        for pair in pairs
+        if all(_number(pair[arm].get("outcomes", {}).get(spec.primary_outcome.metric)) is not None for arm in ARMS)
+    ]
+    missing = {guard.metric: 0 for guard in required}
+    joint = 0
+    for pair in credited:
+        covered = True
+        for guard in required:
+            arms = ("treatment",) if guard.comparator in ("max", "min") else ARMS
+            if any(_number(pair[arm].get("outcomes", {}).get(guard.metric)) is None for arm in arms):
+                missing[guard.metric] += 1
+                covered = False
+        joint += covered
+    return {"credited": len(credited), "joint": joint, "required_metrics": list(missing), "missing": missing}
+
+
 def _verdict(
-    primary: dict[str, Any], guardrails: list[dict[str, Any]], immature: int, spec: ExperimentSpec
+    primary: dict[str, Any],
+    guardrails: list[dict[str, Any]],
+    joint_coverage: dict[str, Any],
+    immature: int,
+    spec: ExperimentSpec,
 ) -> tuple[str, list[str]]:
     failed = [g for g in guardrails if g["status"] == "fail"]
     if any(g["required"] for g in failed):
@@ -101,6 +128,7 @@ def _verdict(
     reasons = [
         f"guardrail-insufficient:{g['metric']}" for g in guardrails if g["required"] and g["status"] == "insufficient"
     ]
+    reasons.extend(f"joint-evidence-missing:{metric}" for metric, count in joint_coverage["missing"].items() if count)
     if primary["low_volume"]:
         reasons.append("immature" if immature else "low-volume")
     if primary["ci"] is None:
@@ -141,7 +169,8 @@ def score(spec: ExperimentSpec, pairs: Sequence[Mapping[str, Any]]) -> dict[str,
     metric = spec.primary_outcome.metric
     primary = _primary(valid, metric, min_units)
     guardrails = [_guardrail(valid, guard, min_units) for guard in spec.safety_metrics]
-    verdict, reasons = _verdict(primary, guardrails, len(immature), spec)
+    joint = joint_coverage(valid, spec)
+    verdict, reasons = _verdict(primary, guardrails, joint, len(immature), spec)
 
     by_work_type: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for pair in valid:
@@ -161,6 +190,7 @@ def score(spec: ExperimentSpec, pairs: Sequence[Mapping[str, Any]]) -> dict[str,
             for work_type in sorted(set(by_work_type) | set(immature_by_type))
         },
         "guardrails": guardrails,
+        "joint_coverage": joint,
         "sample_sizes": {
             "submitted": len(pairs),
             "scored": len(valid),

@@ -186,3 +186,90 @@ def test_scoring_never_changes_the_spec_or_its_mode():
     result = score(spec, _fixture())
 
     assert spec.mode == "replay" and spec.spec_digest() == digest == result["spec_sha256"]
+
+
+SAFETY = ("escaped_defect_rate", "missing_mandatory_proof_count")
+
+
+def _disjoint() -> list[dict]:
+    originals = _fixture()
+    copies = copy.deepcopy(originals)
+    for pair in originals:
+        for arm in ("baseline", "treatment"):
+            for metric in SAFETY:
+                del pair[arm]["outcomes"][metric]
+    for pair in copies:
+        pair["id"] = pair["id"].replace("#", "#safety-")
+        for arm in ("baseline", "treatment"):
+            pair[arm]["work_id"] = pair["id"]
+            del pair[arm]["outcomes"]["first_review_approval_rate"]
+    return [*originals, *copies]
+
+
+def test_disjoint_primary_and_safety_rows_have_zero_joint_coverage():
+    pairs = _disjoint()
+
+    result = score(_spec(), pairs)
+
+    assert result["verdict"] == "inconclusive"
+    assert result["reasons"] == [f"joint-evidence-missing:{metric}" for metric in SAFETY]
+    assert result["joint_coverage"] == {
+        "credited": 10, "joint": 0, "required_metrics": list(SAFETY), "missing": {metric: 10 for metric in SAFETY},
+    }
+    reversed_result = score(_spec(), pairs[::-1])
+    assert (reversed_result["verdict"], reversed_result["reasons"], reversed_result["joint_coverage"]) == (
+        result["verdict"], result["reasons"], result["joint_coverage"]
+    )
+
+
+@pytest.mark.parametrize("remove", [lambda outcomes: outcomes.pop("missing_mandatory_proof_count"),
+                                    lambda outcomes: outcomes.update(missing_mandatory_proof_count=None)])
+def test_one_credited_treatment_missing_mandatory_proof_blocks_retain(remove):
+    spec = _spec(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    assert score(spec, _cheaper())["verdict"] == "retain"
+    pairs = _cheaper()
+    remove(pairs[4]["treatment"]["outcomes"])
+
+    result = score(spec, pairs)
+
+    assert result["verdict"] == "inconclusive"
+    assert result["reasons"] == ["joint-evidence-missing:missing_mandatory_proof_count"]
+    assert result["joint_coverage"]["missing"] == {"escaped_defect_rate": 0, "missing_mandatory_proof_count": 1}
+    assert result["joint_coverage"]["joint"] == 9
+
+
+def test_comparator_arms_and_optional_metrics_shape_joint_coverage():
+    mapping = _valid_mapping(mode="replay")
+    mapping["sample_rule"]["min_units_per_arm"] = 5
+    mapping["primary_outcome"].update(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    mapping["safety_metrics"].append({"metric": "rework_rate", "comparator": "max", "threshold": 0.0,
+                                      "required": False})
+    spec = parse_experiment_spec(mapping)
+
+    baseline_proof_absent = _cheaper()
+    del baseline_proof_absent[4]["baseline"]["outcomes"]["missing_mandatory_proof_count"]
+    baseline_defect_absent = _cheaper()
+    del baseline_defect_absent[4]["baseline"]["outcomes"]["escaped_defect_rate"]
+
+    assert score(spec, _cheaper())["verdict"] == "retain"
+    assert score(spec, _cheaper())["joint_coverage"]["required_metrics"] == list(SAFETY)
+    assert score(spec, baseline_proof_absent)["verdict"] == "retain"
+    absent_defect = score(spec, baseline_defect_absent)
+    assert absent_defect["verdict"] == "inconclusive"
+    assert absent_defect["reasons"] == ["joint-evidence-missing:escaped_defect_rate"]
+
+
+def test_required_failure_on_row_without_primary_still_rolls_back():
+    spec = _spec(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    pairs = _cheaper()
+    extra = copy.deepcopy(pairs[0])
+    extra["id"] = "acme/app#no-primary"
+    for arm in ("baseline", "treatment"):
+        extra[arm]["work_id"] = extra["id"]
+        del extra[arm]["outcomes"]["cost_usd"]
+    extra["treatment"]["outcomes"]["missing_mandatory_proof_count"] = 1
+
+    result = score(spec, [*pairs, extra])
+
+    assert result["verdict"] == "rollback"
+    assert result["reasons"] == ["guardrail-failed:missing_mandatory_proof_count"]

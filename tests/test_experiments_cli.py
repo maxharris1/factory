@@ -413,6 +413,10 @@ def test_offline_report_compares_outcomes_attribution_recovery_and_guardrails(tm
     assert report["measured"]["recovery"]["measured"] is True
     assert report["measured"]["shadow"]["measured"] is True
     assert report["uncertainty"]["missing_evidence"] == []
+    assert report["measured"]["matched_outcomes"]["joint_pairs"] == 10
+    assert report["measured"]["matched_outcomes"]["joint_missing"] == {
+        "escaped_defect_rate": 0, "missing_mandatory_proof_count": 0,
+    }
     assert report["uncertainty"]["attribution_unlabelled"]["baseline"]["runs"] == "1/4"
     assert report["uncertainty"]["recovery_in_flight"]["baseline"]["unrecovered"] == 1
     assert any("unlabelled" in item for item in report["uncertainty"]["items"])
@@ -1553,3 +1557,80 @@ def test_ruled_runs_with_missing_result_or_audit_gap_cannot_produce_a_win(tmp_pa
         assert {g["metric"]: g for g in rep_base["guardrails"]}["qa_false_pass_rate"]["status"] == "insufficient"
         assert expected_tag in rep_base["uncertainty"]["missing_evidence"]
         assert rep_base["verdict"] == "inconclusive"
+
+
+_SAFETY = ("escaped_defect_rate", "missing_mandatory_proof_count")
+
+
+def _disjoint_pairs() -> list[dict]:
+    originals = _pairs_fixture()
+    copies = copy.deepcopy(originals)
+    for pair in originals:
+        for arm in ("baseline", "treatment"):
+            for metric in _SAFETY:
+                del pair[arm]["outcomes"][metric]
+    for pair in copies:
+        pair["id"] = pair["id"].replace("#", "#safety-")
+        for arm in ("baseline", "treatment"):
+            pair[arm]["work_id"] = pair["id"]
+            del pair[arm]["outcomes"]["first_review_approval_rate"]
+    return [*originals, *copies]
+
+
+def test_report_disjoint_primary_and_safety_pairs_are_inconclusive(tmp_path: Path):
+    pairs = _disjoint_pairs()
+    reports = [
+        _report_json(tmp_path / name, spec_data=_spec_dict(), pairs=rows, attribution=_attribution_fixture(),
+                     recovery=_recovery_fixture())
+        for name, rows in (("forward", pairs), ("reversed", pairs[::-1]))
+    ]
+
+    for report in reports:
+        assert report["verdict"] == "inconclusive"
+        assert report["measured"]["matched_outcomes"]["joint_pairs"] == 0
+        assert report["measured"]["matched_outcomes"]["joint_missing"] == {metric: 10 for metric in _SAFETY}
+        assert report["uncertainty"]["missing_evidence"] == [f"matched_outcomes:joint-safety:{m}" for m in _SAFETY]
+        assert report["reasons"] == [f"missing-evidence:matched_outcomes:joint-safety:{m}" for m in _SAFETY]
+    assert reports[0]["reasons"] == reports[1]["reasons"]
+
+
+def test_report_one_treatment_missing_mandatory_proof_is_not_retained(tmp_path: Path):
+    pairs = _pairs_fixture()
+    del pairs[3]["treatment"]["outcomes"]["missing_mandatory_proof_count"]
+
+    report = _report_json(tmp_path, spec_data=_spec_dict(), pairs=pairs, attribution=_attribution_fixture(),
+                          recovery=_recovery_fixture())
+
+    assert report["verdict"] == "inconclusive"
+    assert report["measured"]["matched_outcomes"]["joint_pairs"] == 9
+    assert report["uncertainty"]["missing_evidence"] == ["matched_outcomes:joint-safety:missing_mandatory_proof_count"]
+
+
+def test_report_required_failure_on_row_without_primary_still_rolls_back(tmp_path: Path):
+    pairs = _pairs_fixture()
+    extra = copy.deepcopy(pairs[0])
+    extra["id"] = "acme/app#no-primary"
+    for arm in ("baseline", "treatment"):
+        extra[arm]["work_id"] = extra["id"]
+        del extra[arm]["outcomes"]["first_review_approval_rate"]
+    extra["treatment"]["outcomes"]["missing_mandatory_proof_count"] = 1.0
+
+    report = _report_json(tmp_path, spec_data=_spec_dict(), pairs=[*pairs, extra],
+                          attribution=_attribution_fixture(), recovery=_recovery_fixture())
+
+    assert report["verdict"] == "rollback"
+    assert "guardrail-failed:missing_mandatory_proof_count" in report["reasons"]
+
+
+def test_report_without_recovery_keeps_its_missing_evidence_gate(tmp_path: Path):
+    paths = _write_inputs(tmp_path, pairs=_pairs_fixture(), attribution=_attribution_fixture())
+    res = _run_orch(
+        ["experiments", "report", "--spec", str(paths["spec"]), "--pairs", str(paths["pairs"]),
+         "--attribution", str(paths["attribution"]), "--json"]
+    )
+
+    assert res.returncode == 0, res.stderr
+    report = json.loads(res.stdout)
+    assert report["verdict"] == "inconclusive"
+    assert report["reasons"] == ["missing-evidence:recovery"]
+    assert report["measured"]["matched_outcomes"]["joint_pairs"] == 10
