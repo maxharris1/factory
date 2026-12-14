@@ -45,6 +45,7 @@ from lib.machines_yml import MachinesConfig, load_machines_yml, orch_host
 from lib.orch_yml import QaStorage
 from lib.queue import QA_RECIPIENT, Job, SQLiteJobQueue, claim_order, job_from_row
 from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit
+from lib.qa_env_manifest import EnvironmentManifest, scope_for_lane
 from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, PendingBundle, collect, lane_dir, record_evidence_dir, recycle,
     run_dir, stored, verdict_checkpoint,
@@ -1253,6 +1254,7 @@ class QaWorker:
     _owed_polls: SimpleQueue[str] = field(default_factory=SimpleQueue, repr=False)
     _replay_notes: dict[str, str] = field(default_factory=dict)
     _telemetry_ready: bool = False
+    environment_manifest: Callable[[RunPlan, LaneRow, str], EnvironmentManifest | None] | None = None
 
     def __post_init__(self) -> None:
         with self.queue.connect() as connection:
@@ -1553,6 +1555,14 @@ class QaWorker:
         return "launched"
 
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
+        manifest = self.environment_manifest(plan, row, runner) if self.environment_manifest is not None else None
+        view = None
+        if manifest is not None:
+            scoped = scope_for_lane(
+                manifest, lane=row.lane_id, run_id=row.run_id, runner=runner, origin="dispatched",
+                env=self.environ, queue_db=self.queue.path,
+            )
+            view = scoped.lane_view()
         scenarios = tuple(_scenario(plan.detail.live[item]) for item in row.scenarios)
         links = links_for_lane(
             row.run_id, row.lane_no, pack_ids(scenarios), plan.qa.timeout_minutes * 60,
@@ -1573,6 +1583,7 @@ class QaWorker:
             evidence=plan.qa.evidence,
             links=links,
             design_refs=plan.detail.design_refs,
+            environment_manifest=view,
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
         return Lane(
@@ -2587,6 +2598,7 @@ def _scenario(item: Mapping) -> Scenario:
         pass_test=item["passes"],
         pack=item.get("pack") or "none",
         save=named + tuple(name for name in (AFTER_SCREENSHOT, PASS_OUTPUT) if name not in named),
+        target=item.get("target"),
     )
 
 

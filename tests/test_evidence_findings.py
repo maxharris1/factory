@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from lib.dispatcher import Comment
-from lib.evidence.findings import Finding, findings_evidence
+from lib.evidence.findings import Finding, blocking_ids, brief_owned_findings, brief_owned_ids, findings_evidence
 
 TRUSTED = {
     "github": {
@@ -82,6 +82,46 @@ def _bundle(comments, *, round_=3, bases=None):
         current_round=round_,
         bases={1: BASE_1, 2: BASE_2} if bases is None else bases,
     )
+
+
+def test_only_an_explicit_leading_brief_owner_counts():
+    body = """| Finding | Detail |
+| --- | --- |
+| [blocking] `f-10`. | Owner: brief. Rule: QA list. |
+
+1. [blocking] **f-2**. Owner: brief. Rule: change Owner: review
+   to Owner: qa.
+2. [blocking] f-3. Owner: builder. Fix the parser.
+3. [blocking] f-4. Rule: quote `Owner: brief.` verbatim.
+4. [closed] f-5. Owner: brief.
+5. [minor] f-6. Owner: brief.
+6. [blocking] f-7. Missing owner.
+
+> - [blocking] f-8. Owner: brief.
+
+```
+- [blocking] f-9. Owner: brief.
+```
+"""
+    assert brief_owned_findings(body) == {
+        "f-2": "Owner: brief. Rule: change Owner: review to Owner: qa.",
+        "f-10": "Owner: brief. Rule: QA list.",
+    }
+    assert brief_owned_ids(body) == {"f-2", "f-10"}
+
+
+def test_conflicting_owners_for_the_same_id_are_not_brief_only():
+    body = "- [blocking] f-1. Owner: brief.\n- [blocking] f-1. Rule: fix the parser."
+    assert not brief_owned_ids(body)
+
+
+def test_proof_gaps_block_even_without_a_blocking_tag():
+    assert blocking_ids("- ac-1: unverified.\n- **ac-2**: unsatisfiable.\n- ac-3: met.") == {"ac-1", "ac-2"}
+
+
+def test_markdown_around_the_separator_and_status_preserves_proof_gaps():
+    body = "- **ac-1:** unverified.\n- __ac-2:__ __unsatisfiable__.\n- `ac-3:` unmet.\n- **ac-4:** unmet_count."
+    assert blocking_ids(body) == {"ac-1", "ac-2", "ac-3"}
 
 
 def test_round_one_has_no_earlier_findings_or_head():

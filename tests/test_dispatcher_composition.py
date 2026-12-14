@@ -236,6 +236,18 @@ def self_attributes(node: ast.AST, owner: str = "self") -> set[str]:
     }
 
 
+def dynamic_port_accesses(node: ast.AST, owner: str = "self.port") -> list[str]:
+    return [
+        ast.unparse(found)
+        for found in ast.walk(node)
+        if isinstance(found, ast.Call)
+        and isinstance(found.func, ast.Name)
+        and found.func.id in {"getattr", "hasattr", "setattr", "delattr"}
+        and found.args
+        and ast.unparse(found.args[0]) == owner
+    ]
+
+
 def init_assigned_attributes(coordinator: ast.ClassDef) -> set[str]:
     init = next(
         node for node in coordinator.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"
@@ -330,6 +342,7 @@ def test_collaborator_reaches_the_dispatcher_only_through_its_port(
     declared = port_members(classes[case.port_cls.__name__])
     assert case.own_state <= init_assigned_attributes(coordinator)
     assert self_attributes(coordinator) - {field.name for field in fields} - methods - case.own_state == set()
+    assert dynamic_port_accesses(coordinator) == []
     assert self_attributes(coordinator, "self.port") == declared
     allowed = {classes[case.port_cls.__name__], coordinator, *(classes[name] for name in case.extra_classes)}
     outside = [node for node in tree.body if node not in allowed]
@@ -378,6 +391,7 @@ def test_the_hold_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only
     assert set(expected_fields) <= init_attrs
     assert self_attributes(coordinator) - init_attrs - methods == set()
     declared = port_members(classes["HoldPort"])
+    assert dynamic_port_accesses(coordinator) == []
     assert self_attributes(coordinator, "self.port") == declared
     outside = [node for node in tree.body if node not in classes.values()]
     assert [name for node in outside for name in ast.walk(node) if isinstance(name, ast.Name) and name.id == "self"] == []
@@ -536,21 +550,26 @@ def no_diff(repo: str, base: str, since: str | None, head: str) -> HeadDiff:
     raise AssertionError("the wiring test reads no diff")
 
 
+def no_targets(repo: str, head: str, manifests: tuple[str, ...]) -> tuple:
+    raise AssertionError("the wiring test resolves no targets")
+
+
 def test_the_qa_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_through_its_port(
     tmp_path: Path,
 ) -> None:
-    dispatcher = Harness(tmp_path, None, qa_diff=no_diff).dispatcher
+    dispatcher = Harness(tmp_path, None, qa_diff=no_diff, qa_targets=no_targets).dispatcher
     assert type(dispatcher.qa) is QaCoordinator
     assert dispatcher.qa.port is dispatcher
     assert dispatcher.qa.qa_diff is no_diff
+    assert dispatcher.qa.qa_targets is no_targets
     assert QaCoordinator not in Dispatcher.__mro__
     assert [base for base in Dispatcher.__mro__ if base.__module__ == qa.__name__] == []
     assert isinstance(dispatcher, QaPort)
 
     signature = inspect.signature(QaCoordinator.__init__, eval_str=True)
     fields = list(signature.parameters.values())[1:]
-    assert [field.name for field in fields] == ["queue", "connect", "qa_diff", "port"]
-    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * 4
+    assert [field.name for field in fields] == ["queue", "connect", "qa_diff", "qa_targets", "port"]
+    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * 5
     assert all(field.annotation is not inspect.Parameter.empty for field in fields)
     assert signature.parameters["port"].annotation is QaPort
 
@@ -561,6 +580,7 @@ def test_the_qa_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_t
     methods = {node.name for node in coordinator.body if isinstance(node, ast.FunctionDef)}
     declared = {node.name for node in port.body if isinstance(node, ast.FunctionDef)}
     assert self_attributes(coordinator) - {field.name for field in fields} - methods == set()
+    assert dynamic_port_accesses(coordinator) == []
     assert self_attributes(coordinator, "self.port") == declared
     value_classes = {classes["NoRun"], classes["_RerunPlan"]}
     for cls_node in value_classes:

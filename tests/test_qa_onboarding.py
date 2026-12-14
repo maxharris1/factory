@@ -343,8 +343,18 @@ def probe_project(tmp_path: Path, **overrides: object) -> Path:
     (project / "tracked").touch()
     subprocess.run(["git", "init", "-q"], cwd=project, check=True)
     subprocess.run(["git", "add", "."], cwd=project, check=True)
-    subprocess.run(["git", "-c", "user.name=qa", "-c", "user.email=qa@example.org", "commit", "-qm", "fixture"],
-                   cwd=project, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c", "maintenance.auto=false",
+            "-c", "gc.auto=0",
+            "-c", "user.name=qa",
+            "-c", "user.email=qa@example.org",
+            "commit", "-qm", "fixture",
+        ],
+        cwd=project,
+        check=True,
+    )
     (project / "untracked").touch()
     return project
 

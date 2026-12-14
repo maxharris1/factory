@@ -290,13 +290,13 @@ class RepeatBlockMixin:
         return accepted[-1] if accepted else None
 
     def _stop_disputed(self, ticket: TrackedTicket, verdict: Comment, stop: Stop) -> frozenset[str]:
-        from lib.evidence.findings import blocking_ids
+        from lib.evidence.findings import blocking_ids, brief_owned_ids
 
         fields, body = _handoff(verdict.body)
         if stop in ("capped", "stalled"):
             return blocking_ids(body)
         if stop == "unsat":
-            return frozenset({fields["unsat"]} if fields.get("unsat") else ())
+            return frozenset({fields["unsat"]}) if fields.get("unsat") else brief_owned_ids(body)
         with self._connect() as connection:
             return _repeat_finding(connection, ticket, verdict.id)
 
@@ -457,13 +457,7 @@ class RepeatBlockMixin:
             )
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            prior = connection.execute(
-                """
-                SELECT outcome FROM review_events
-                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
-                """,
-                (*key, comment.id),
-            ).fetchone()
+            prior = self._prior_revise(connection, ticket, comment)
             if prior is not None:
                 if accepted_ready:
                     self._capture_upkeep(connection, ticket, ticket.current_head, merged=False)
@@ -471,9 +465,8 @@ class RepeatBlockMixin:
                 connection.commit()
                 if granted:
                     self.review.apply_engine_grants(ticket)
-                else:
-                    self._write_state_label(ticket, "waiting-max")
-                return True, str(prior["outcome"])
+                    return True, prior[0]
+                return self._finish_revise(ticket, comment, *prior)
             state = connection.execute(
                 """
                 SELECT workflow_state, review_round, generation FROM ticket_state

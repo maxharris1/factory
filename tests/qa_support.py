@@ -253,6 +253,7 @@ class Harness:
         qa: QaConfig | None,
         *,
         qa_diff: Callable | None = None,
+        qa_targets: Callable | None = None,
         ship: str = "handoff",
         approvals: Approvals = APPROVALS,
         brief: Comment | None = None,
@@ -263,6 +264,8 @@ class Harness:
         self.queue = SQLiteJobQueue(path, clock=lambda: self.now[0])
         self.actions = FakeReviewActions()
         kwargs = {} if qa_diff is None else {"qa_diff": qa_diff}
+        if qa_targets is not None:
+            kwargs["qa_targets"] = qa_targets
         self.dispatcher = Dispatcher(
             path,
             self.queue,

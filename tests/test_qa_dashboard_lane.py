@@ -26,12 +26,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "qa-dashboard-lane.py"
 
 
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def ready_url(process: subprocess.Popen[str], timeout: float = 30, before: list[str] | None = None) -> str:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -45,7 +39,7 @@ def ready_url(process: subprocess.Popen[str], timeout: float = 30, before: list[
     raise AssertionError("lane never printed ready:")
 
 
-def boot(tmp_path: Path, port: int, pack: Path | None = None, **extra: str) -> subprocess.Popen[str]:
+def boot(tmp_path: Path, port: int = 0, pack: Path | None = None, **extra: str) -> subprocess.Popen[str]:
     env = {**os.environ, "QA_LANE_DIR": str(tmp_path / "lane"), "QA_LANE_PORT": str(port), **extra}
     env.pop("ORCH_DB", None)
     env.pop("QA_LANE_PACK", None)
@@ -62,12 +56,12 @@ def boot(tmp_path: Path, port: int, pack: Path | None = None, **extra: str) -> s
 
 
 def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
-    port = free_port()
     for _boot in range(2):
-        process = boot(tmp_path, port)
+        process = boot(tmp_path)
         try:
             url = ready_url(process)
-            assert url == f"http://127.0.0.1:{port}/"
+            port = urlsplit(url).port
+            assert port and url == f"http://127.0.0.1:{port}/"
             with urllib.request.urlopen(url, timeout=5) as response:
                 assert response.status == 200
             with urllib.request.urlopen(url + "status.json", timeout=5) as response:
@@ -136,7 +130,7 @@ def test_the_lane_serves_a_seeded_dashboard_on_loopback(tmp_path: Path) -> None:
 
 def test_the_lane_serves_a_pack_when_asked(tmp_path: Path) -> None:
     pack = ROOT / "tests" / "fixtures" / "dashboard_backlog" / "status.json"
-    process = boot(tmp_path, free_port(), pack)
+    process = boot(tmp_path, pack=pack)
     try:
         url = ready_url(process)
         with urllib.request.urlopen(url + "backlog.html", timeout=5) as response:
@@ -161,7 +155,7 @@ def _question_order(url: str) -> tuple[float, list[str]]:
 def test_the_default_boot_serves_the_inbox_order_site_on_the_dashboard_origin(tmp_path: Path) -> None:
     initial = ["acme/app#4", "acme/app#78", "acme/app#2", "acme/app#1", "acme/app#8", "acme/app#9"]
     polled = ["acme/app#78", "acme/app#1", "acme/app#2", "acme/app#8", "acme/app#4", "acme/app#9"]
-    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="1")
+    process = boot(tmp_path, QA_LANE_POLL_SECONDS="1")
     try:
         before: list[str] = []
         url = ready_url(process, before=before)
@@ -200,7 +194,7 @@ def _chips(html: str) -> list[tuple[str, str]]:
 
 
 def test_the_default_boot_serves_the_inbox_repos_sites_on_the_dashboard_origin(tmp_path: Path) -> None:
-    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="1")
+    process = boot(tmp_path, QA_LANE_POLL_SECONDS="1")
     try:
         before: list[str] = []
         url = ready_url(process, before=before)
@@ -248,7 +242,7 @@ def _load_lane():
 
 
 def test_every_mounted_site_refreshes_snapshot_timestamp_on_inbox_load(tmp_path: Path) -> None:
-    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="60")
+    process = boot(tmp_path, QA_LANE_POLL_SECONDS="60")
     try:
         url = ready_url(process)
         for prefix in ("/inbox-order", "/inbox-repos", "/inbox-repos-empty", "/inbox-briefs"):
@@ -327,7 +321,7 @@ def test_mounted_site_load_refreshes_past_stale_window_and_ignores_superseded_po
 def test_the_lane_seeds_stale_cursor_weekly_usage_for_the_accounts_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         url = ready_url(process)
         with urllib.request.urlopen(url + "status.json", timeout=5) as response:
@@ -385,7 +379,7 @@ def _kind_and_qa(status: dict, records: dict, addr: str) -> tuple[str, list[dict
 
 
 def test_the_default_boot_serves_the_ticket_qa_site_for_all_five_kinds_and_hidden_cases(tmp_path: Path) -> None:
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         before: list[str] = []
         url = ready_url(process, before=before)
@@ -453,7 +447,7 @@ def test_the_ticket_qa_site_walks_factory_108_through_an_update_and_back_on_char
 
 
 def test_the_default_boot_serves_the_inbox_briefs_site_with_ready_neutral_and_polled_briefs(tmp_path: Path) -> None:
-    process = boot(tmp_path, free_port(), QA_LANE_POLL_SECONDS="2")
+    process = boot(tmp_path, QA_LANE_POLL_SECONDS="2")
     try:
         before: list[str] = []
         url = ready_url(process, before=before)
@@ -534,7 +528,7 @@ def _get(url: str) -> object:
 @needs_node
 def test_the_default_boot_seeds_factory_6_with_a_brief_history_drill_down_and_session_drawer_trigger(
         tmp_path: Path) -> None:
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         url = ready_url(process)
         site = {name: _get(url + name) for name in ("status.json", "inbox.json", "tickets.json")}
@@ -624,7 +618,7 @@ class _Browser:
 
 def test_the_inbox_acts_lane_signs_in_as_qa_approver_and_sinks_a_queued_act_locally(tmp_path: Path) -> None:
     lane = _load_lane()
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         before: list[str] = []
         url = ready_url(process, before=before)
@@ -687,7 +681,7 @@ def test_the_inbox_acts_lane_signs_in_as_qa_approver_and_sinks_a_queued_act_loca
 @needs_node
 def test_the_inbox_acts_lane_holds_a_clicked_option_behind_undo_and_advances_the_pick(tmp_path: Path) -> None:
     lane = _load_lane()
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         browser = _Browser(ready_url(process).rstrip("/"))
         browser.call(f"{lane.INBOX_ACTS_PREFIX}/")
@@ -752,7 +746,7 @@ def test_the_inbox_acts_fake_github_refuses_unknown_reads_without_ending_the_ses
 @needs_node
 def test_the_inbox_acts_lane_offers_sign_in_on_every_row_card_while_signed_out(tmp_path: Path) -> None:
     lane = _load_lane()
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         browser = _Browser(ready_url(process).rstrip("/"))
         browser.call(f"{lane.INBOX_ACTS_PREFIX}/")
@@ -809,7 +803,7 @@ def _drawer_button(origin: str, lane, action: str) -> str:
 
 def test_the_session_drawer_fixture_delivers_a_queued_nudge_into_the_live_stream(tmp_path: Path) -> None:
     lane = _load_lane()
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         origin = ready_url(process).rstrip("/")
         browser = _signed_in_drawer(origin, lane)
@@ -958,7 +952,7 @@ def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -
     from lib.qa_run_detail import read_qa_run_detail
 
     lane = _load_lane()
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         printed: list[str] = []
         origin = ready_url(process, before=printed).rstrip("/")
@@ -1012,7 +1006,7 @@ def test_the_session_drawer_lane_serves_the_held_qa_run_detail(tmp_path: Path) -
 
 def test_the_sign_in_lane_spools_a_qa_ruling_on_the_held_run_and_inbox_acts_does_not(tmp_path: Path) -> None:
     lane = _load_lane()
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         origin = ready_url(process).rstrip("/")
         browser = _signed_in_drawer(origin, lane)
@@ -1042,7 +1036,7 @@ def test_the_sign_in_lane_spools_a_qa_ruling_on_the_held_run_and_inbox_acts_does
 
 def test_the_session_drawer_emits_cloud_qa_checkpoints(tmp_path: Path) -> None:
     lane = _load_lane()
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         origin = ready_url(process).rstrip("/")
         browser = _signed_in_drawer(origin, lane)
@@ -1079,7 +1073,7 @@ def test_the_session_drawer_emits_cloud_qa_checkpoints(tmp_path: Path) -> None:
 
 def test_the_session_drawer_lane_reports_its_running_qa_run_on_a_button(tmp_path: Path) -> None:
     lane = _load_lane()
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         origin = ready_url(process).rstrip("/")
         browser = _signed_in_drawer(origin, lane)
@@ -1105,7 +1099,7 @@ def test_the_session_drawer_lane_reports_its_running_qa_run_on_a_button(tmp_path
 
 def test_the_sign_in_lane_lists_the_live_drawer_job_as_steerable_on_its_floor_tile(tmp_path: Path) -> None:
     lane = _load_lane()
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         origin = ready_url(process).rstrip("/")
         browser = _signed_in_drawer(origin, lane)
@@ -1131,7 +1125,7 @@ def test_the_sign_in_lane_lists_the_live_drawer_job_as_steerable_on_its_floor_ti
 
 def test_the_sign_in_lane_seeds_rail_telemetry_for_the_live_none_and_replay_jobs(tmp_path: Path) -> None:
     lane = _load_lane()
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         origin = ready_url(process).rstrip("/")
         status, body = _signed_in_drawer(origin, lane).call("/status.json", address_bar=True)
@@ -1155,7 +1149,7 @@ def test_the_sign_in_lane_seeds_rail_telemetry_for_the_live_none_and_replay_jobs
 
 def test_the_session_drawer_lane_parks_qa_on_two_tickets_and_waives_only_the_unmoved_head(tmp_path: Path) -> None:
     lane = _load_lane()
-    process = boot(tmp_path, free_port())
+    process = boot(tmp_path)
     try:
         printed: list[str] = []
         origin = ready_url(process, before=printed).rstrip("/")

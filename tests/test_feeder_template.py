@@ -1228,7 +1228,7 @@ def test_a_target_branch_after_a_closed_long_fence_still_counts() -> None:
         ("Touches: lib/a.py, lib/b.py, lib/c.py", False, "low", "light"),
         ("Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py", False, "low", "light"),
         ("Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py, lib/e.py", False, "low", "full"),
-        ("Touches: lib/a.py\nAlso see docs/a.md, docs/b.md, docs/c.md.", False, "low", "light"),
+        ("Touches: lib/a.py\nAlso see docs/a.md, docs/b.md, docs/c.md.", False, "low", "none"),
         ("Touches: lib/a.py", False, "high", "full"),
         ("Touches: lib/a.py, lib/b.py", False, "high", "full"),
         ("Touches: lib/a.py", True, "low", "full"),
@@ -1279,19 +1279,19 @@ def test_feeder_starts_one_touch_low_risk_ticket_building_without_plan_mode(
     assert go["state"] == "building"
     assert github.labels[(HOME, 501)] == ["factory", "orch:state/building"]
     assert "- Plan mode:" not in head
-    assert "- Start: building (the ticket names 3 files or fewer, so it starts building)" in head
+    assert "- Start: building (1 expected write, 1 in production code)" in head
 
 
 @pytest.mark.parametrize(
-    "touches",
+    ("touches", "count"),
     [
-        "Touches: lib/a.py, lib/b.py, lib/c.py",
-        "Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py",
+        ("Touches: lib/a.py, lib/b.py, lib/c.py", 3),
+        ("Touches: lib/a.py, lib/b.py, lib/c.py, lib/d.py", 4),
     ],
     ids=["three-touches", "four-touches"],
 )
 def test_feeder_routes_three_or_four_touches_low_risk_ticket_to_light_plan(
-    tmp_path: Path, touches: str
+    tmp_path: Path, touches: str, count: int
 ) -> None:
     feeder, _, github, _ = make_feeder(tmp_path)
     github.issues[HOME] = [issue(7, body=body(extra=touches), template=False)]
@@ -1301,7 +1301,7 @@ def test_feeder_routes_three_or_four_touches_low_risk_ticket_to_light_plan(
     assert go["state"] == "planning"
     assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
     assert "\n- Plan mode: light\n" in head
-    assert "- Start: planning (the ticket touches 2-3 files, so it starts with a light plan)" in head
+    assert f"- Start: planning ({count} expected writes, {count} in production code)" in head
 
 
 def test_feeder_routes_five_touches_low_risk_ticket_to_full_plan(tmp_path: Path) -> None:
@@ -1314,7 +1314,7 @@ def test_feeder_routes_five_touches_low_risk_ticket_to_full_plan(tmp_path: Path)
     assert go["state"] == "planning"
     assert github.labels[(HOME, 501)] == ["factory", "orch:state/planning"]
     assert "\n- Plan mode: full\n" in head
-    assert "- Start: planning (the ticket names more than 3 files, so it starts with a plan)" in head
+    assert "- Start: planning (5 expected writes, 5 in production code)" in head
 
 
 @pytest.mark.parametrize(
@@ -2133,3 +2133,16 @@ def test_a_ticket_refused_for_a_journey_its_landed_blockers_never_added_waits_on
     assert [github.pulls[(HOME, int(fed.ticket_id))]["head"] for fed in report.fed] == [
         "factory/issue-1"
     ]
+
+
+def test_parse_intake_reads_goal_section() -> None:
+    text = bounded(sections=(
+        "\n## Goal\nA tester can repeat a journey\nusing only disposable data.\n"
+        "\n## Out of scope\n\n- Production snapshots.\n"
+    ))
+    parsed = parse_intake(text, ())
+    assert parsed.defects == ()
+    assert parsed.goal == ("A tester can repeat a journey using only disposable data.",)
+    assert parsed.criteria == ("It works.",)
+    assert parsed.out_of_scope == ("Production snapshots.",)
+    assert parse_intake(body(), ()).goal == ()
