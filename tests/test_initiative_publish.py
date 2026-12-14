@@ -9,13 +9,17 @@ from lib.factory_md import FactoryConfig, HoldConfig
 from lib.feeder_gates import GateLines, Holds, PathPolicy, Ref, github_ref, parse_gate_lines
 from lib.initiative_graph import InitiativeGraph, ReadySet, Ticket
 from lib.initiative_publish import (
+    AmbiguousCreateError,
     AuthorizationError,
     DraftTicket,
     PublishAuthorization,
     PublishError,
+    PublishManifest,
     ReadbackMismatchError,
     StoredTicket,
+    extract_program_key,
     plan_batch,
+    program_key_marker,
     stage_publish,
 )
 
@@ -222,6 +226,14 @@ class FakeGitHubTracker:
         self.calls.append(("read", repo, external_id))
         return self.tamper(self.tickets[repo, external_id])
 
+    def find_by_program_key(self, repo, program_key):
+        self.calls.append(("find", repo, program_key))
+        return [
+            stored
+            for (ticket_repo, _), stored in self.tickets.items()
+            if ticket_repo == repo and extract_program_key(stored.body) == program_key
+        ]
+
     def activate_ticket(self, repo, external_id, *, label):
         stored = self.tickets[repo, external_id]
         stored = self.tickets[repo, external_id] = replace(
@@ -284,7 +296,8 @@ def test_stage_substitutes_real_ids_verifies_and_activates_only_the_batch() -> N
         assert kept in a_body
     assert stored["a"].labels == ("factory:hold", "factory:ready")
 
-    phases = [("create", "update", "read", "activate").index(kind) for kind, _, _ in fake.calls]
+    phase = {"find": 0, "create": 0, "update": 1, "read": 2, "activate": 3}
+    phases = [phase[kind] for kind, _, _ in fake.calls]
     assert phases == sorted(phases)
     assert len(fake.kinds("read")) == 4
     assert manifest.activated == manifest.plan.batch
@@ -338,7 +351,6 @@ def test_readback_mismatch_halts_before_any_activation(tamper, message) -> None:
 @pytest.mark.parametrize(
     ("drafts", "configs", "authorization", "message"),
     [
-        (STAGED, {APP: _config("linear"), LIB: _config("linear")}, _auth(tracker="linear"), "not linear"),
         ((_staged("a", "a.py", labels=("factory:ready",)),), None, _auth(), "intake label factory:ready"),
         ((_staged("a", "a.py", title=""),), None, _auth(), "needs a title and a body"),
         ((_staged("a", "a.py", body=" "),), None, _auth(), "needs a title and a body"),
@@ -432,3 +444,434 @@ def test_activation_uses_and_verifies_the_configured_intake_label() -> None:
     fake.ready_label = "factory:ready"
     with pytest.raises(ReadbackMismatchError, match="queue:ready"):
         _stage((_staged("a", "a.py"),), fake, intake_labels={APP: "queue:ready"})
+
+
+class FakeLinearTracker:
+    STATE_TYPES = {"Backlog": "backlog", "Todo": "unstarted", "Done": "completed"}
+
+    def __init__(self, tamper=None, external=None) -> None:
+        self.tickets: dict[str, StoredTicket] = {}
+        self.calls: list[tuple[str, str, str]] = []
+        self.next_id = {APP: 1, LIB: 1}
+        self.external = {"ENG-77": "started", **(external or {})}
+        self.tamper = tamper or (lambda stored: stored)
+        self.landed_state: str | None = None
+
+    def create_ticket(self, repo, *, title, body, labels=(), program_key):
+        external_id = f"{repo.split('/')[1].upper()}-{self.next_id[repo]}"
+        self.next_id[repo] += 1
+        stored = self.tickets[external_id] = StoredTicket(repo, external_id, title, body, tuple(labels), "Backlog")
+        self.calls.append(("create", repo, external_id))
+        return stored
+
+    def update_ticket(self, repo, external_id, *, body):
+        self.calls.append(("update", repo, external_id))
+        stored = self.tickets[external_id] = replace(self.tickets[external_id], body=body)
+        return stored
+
+    def _state_type(self, key):
+        return self.STATE_TYPES[self.tickets[key].state] if key in self.tickets else self.external[key]
+
+    def add_linear_blocker(self, repo, external_id, *, blocker_id):
+        self.calls.append(("block", repo, external_id))
+        stored = self.tickets[external_id]
+        blockers = (*stored.linear_blocked_by, (blocker_id, self._state_type(blocker_id)))
+        stored = self.tickets[external_id] = replace(stored, linear_blocked_by=blockers)
+        return stored
+
+    def read_ticket(self, repo, external_id):
+        self.calls.append(("read", repo, external_id))
+        return self.tamper(self.tickets[external_id])
+
+    def find_by_program_key(self, repo, program_key):
+        self.calls.append(("find", repo, program_key))
+        return [
+            stored
+            for stored in self.tickets.values()
+            if stored.repo == repo and extract_program_key(stored.body) == program_key
+        ]
+
+    def activate_ticket(self, repo, external_id, *, state):
+        self.calls.append(("activate", repo, external_id))
+        stored = replace(self.tickets[external_id], state=self.landed_state or state, active=True)
+        self.tickets[external_id] = stored
+        return stored
+
+    def kinds(self, kind: str) -> list[str]:
+        return [key for seen, _, key in self.calls if seen == kind]
+
+
+LINEAR_CONFIGS = {APP: _config("linear"), LIB: _config("linear")}
+LINEAR_STATES = {APP: "Todo", "Org/Lib": "Todo"}
+LINEAR = (
+    _staged(
+        "P09-1",
+        "lib/a.py",
+        risk="high",
+        labels=("factory:hold",),
+        body=_body("Depends on: ENG-77", "Touches: lib/a.py", risk="high", plan_first="yes"),
+    ),
+    _staged("b", "lib/b.py", repo=LIB),
+    _staged("c", "lib/c.py", depends_on=("P09-1", "b"), body=_body("Depends on: P09-1, b", "Touches: lib/c.py")),
+    _staged("d", "lib/d.py", conflicts_with=("P09-1",), body=_body("- **Blocked by:** none", "Conflicts with: P09-1")),
+)
+
+
+def _stage_linear(drafts=LINEAR, client=None, **kwargs) -> PublishManifest:
+    kwargs.setdefault("authorization", _auth(tracker="linear"))
+    kwargs.setdefault("intake_states", LINEAR_STATES)
+    return stage_publish("init", drafts, LINEAR_CONFIGS, client or FakeLinearTracker(), **kwargs)
+
+
+def test_linear_stage_wires_native_blockers_verifies_and_activates_only_batch() -> None:
+    fake = FakeLinearTracker()
+    manifest = _stage_linear(client=fake)
+
+    ids = {tid: entry.external_id for tid, entry in manifest.entries.items()}
+    assert ids == {"P09-1": "APP-1", "b": "LIB-1", "c": "APP-2", "d": "APP-3"}
+    stored = {tid: fake.tickets[key] for tid, key in ids.items()}
+    assert "Depends on: APP-1, LIB-1\n" in stored["c"].body
+    assert "- **Depends on:** none\nConflicts with: APP-1\n" in stored["d"].body
+    assert "Depends on: ENG-77\n" in stored["P09-1"].body
+    for ticket in stored.values():
+        assert parse_gate_lines(ticket.body, ticket.repo).blocked_by == frozenset()
+    assert stored["P09-1"].linear_blocked_by == (("ENG-77", "started"),)
+    assert stored["c"].linear_blocked_by == (("APP-1", "backlog"), ("LIB-1", "backlog"))
+    assert stored["d"].linear_blocked_by == ()
+    assert manifest.entries["c"].dependencies == (Ref("linear", APP, "APP-1"), Ref("linear", LIB, "LIB-1"))
+
+    phase = {"find": 0, "create": 0, "update": 1, "block": 2, "read": 3, "activate": 4}
+    phases = [phase[kind] for kind, _, _ in fake.calls]
+    assert phases == sorted(phases)
+    assert sorted(fake.kinds("block")) == ["APP-1", "APP-2", "APP-2"]
+    assert manifest.activated == manifest.plan.batch
+    assert set(manifest.activated) in ({"P09-1", "b"}, {"b", "d"})
+    for tid, entry in manifest.entries.items():
+        assert entry.readback_verified
+        assert entry.activated is stored[tid].active is (tid in manifest.activated)
+        assert stored[tid].state == ("Todo" if tid in manifest.activated else "Backlog")
+    assert stored["c"].linear_blocked_by == (("APP-1", "backlog"), ("LIB-1", "backlog"))
+    assert stored["P09-1"].labels == ("factory:hold",)
+
+
+def _linear_edit(key, change):
+    return lambda stored: change(stored) if stored.external_id == key else stored
+
+
+def _linear_body(key, old, new):
+    def change(stored):
+        assert old in stored.body
+        return replace(stored, body=stored.body.replace(old, new))
+
+    return _linear_edit(key, change)
+
+
+def _blockers(key, blockers):
+    return _linear_edit(key, lambda stored: replace(stored, linear_blocked_by=blockers))
+
+
+@pytest.mark.parametrize(
+    ("tamper", "message"),
+    [
+        (_blockers("APP-2", (("APP-1", "backlog"),)), "native blockers are APP-1, expected APP-1, LIB-1"),
+        (
+            _blockers("APP-2", (("APP-1", "backlog"), ("LIB-1", "backlog"), ("ENG-9", "started"))),
+            "native blockers are APP-1, LIB-1, ENG-9",
+        ),
+        (_blockers("APP-1", (("ENG-77", "canceled"),)), "native blocker ENG-77 is canceled"),
+        (_blockers("APP-2", (("APP-1", "completed"), ("LIB-1", "backlog"))), "native blocker APP-1 is completed"),
+        (_blockers("APP-2", (("APP-1", "backlog"), ("LIB-1", "backlog"), ("APP-1", "backlog"))), "native blockers"),
+        (_linear_body("APP-2", "APP-1, LIB-1", "#101, LIB-1"), "Linear gate lines name GitHub refs #101"),
+        (_linear_body("APP-3", "Conflicts with: APP-1", "Conflicts with: org/app#101"), "GitHub refs #101"),
+        (_linear_body("APP-2", "APP-1, LIB-1", "P09-1, LIB-1"), "gate line names unresolved P09-1"),
+        (_linear_body("APP-2", "APP-1, LIB-1", "LIB-1"), "stored Linear Depends on line names LIB-1, manifest has APP-1, LIB-1"),
+        (_linear_body("APP-1", "Risk: high", "Risk: low"), "stored Risk is low"),
+        (_linear_body("APP-2", "init:c", "init:x"), "program key is init:x"),
+        (_linear_edit("APP-1", lambda stored: replace(stored, labels=())), "dropped factory:hold"),
+        (_linear_edit("APP-2", lambda stored: replace(stored, state="Todo")), "'Todo', active=False"),
+        (_linear_edit("APP-2", lambda stored: replace(stored, active=True)), "active=True"),
+        (_linear_edit("APP-2", lambda stored: replace(stored, state="Done")), "'Done'"),
+    ],
+)
+def test_linear_readback_mismatch_halts_before_any_activation(tamper, message) -> None:
+    fake = FakeLinearTracker(tamper)
+    with pytest.raises(ReadbackMismatchError, match=re.escape(message)) as caught:
+        _stage_linear(client=fake)
+    assert fake.kinds("activate") == []
+    assert caught.value.manifest.halted
+    assert caught.value.manifest.activated == ()
+
+
+class _NoBlocks:
+    def create_ticket(self, *args, **kwargs):
+        raise AssertionError("wrote a ticket")
+
+
+@pytest.mark.parametrize(
+    ("drafts", "kwargs", "message"),
+    [
+        (LINEAR, {"intake_states": None}, "repo org/app has no Linear intake state"),
+        (LINEAR, {"intake_states": {APP: "Todo", LIB: " "}}, "repo org/lib has no Linear intake state"),
+        (LINEAR, {"intake_labels": {APP: "factory:ready"}}, "intake_labels are GitHub labels"),
+        (LINEAR, {"client": _NoBlocks()}, "no add_linear_blocker"),
+        ((_staged("a", "a.py", body=_body("Depends on: #77")),), {}, "Linear draft names GitHub refs #77"),
+        (
+            (_staged("a", "a.py", body=_body("Depends on: https://github.com/org/app/issues/7")),),
+            {},
+            "GitHub refs #7",
+        ),
+        (
+            (_staged("P09-1", "a.py"), _staged("b", "b.py", depends_on=("P09-1",), body=_body("<!-- n --> Depends on: P09-1"))),
+            {},
+            "b: gate line the publisher cannot rewrite names P09-1",
+        ),
+        (
+            (_staged("P09-1", "a.py"), _staged("b", "b.py", body=_body("Depends on: P09-1"))),
+            {},
+            "b: Depends on line names P09-1, graph has none",
+        ),
+        ((_staged("a", "a.py", body=_body("Conflicts with: ENG-77")),), {}, "a: Conflicts with line names ENG-77"),
+        (
+            (
+                _staged("P09-1", "a.py"),
+                _staged("b", "b.py", conflicts_with=("P09-1",), body=_body("Conflicts with: P09-1, OPS-8")),
+            ),
+            {},
+            "b: Conflicts with line names OPS-8",
+        ),
+    ],
+)
+def test_linear_preflight_refuses_before_any_tracker_write(drafts, kwargs, message) -> None:
+    fake = kwargs.pop("client", None) or FakeLinearTracker()
+    with pytest.raises(PublishError, match=re.escape(message)):
+        _stage_linear(drafts, fake, **kwargs)
+    assert getattr(fake, "calls", []) == []
+
+
+def test_github_initiative_refuses_linear_intake_states() -> None:
+    fake = FakeGitHubTracker()
+    with pytest.raises(PublishError, match="intake_states are Linear workflow states"):
+        _stage((_staged("a", "a.py"),), fake, intake_states={APP: "Todo"})
+    assert fake.calls == []
+
+
+def test_linear_activation_must_land_in_intake_state_with_blockers_intact() -> None:
+    drafts = (_staged("a", "a.py", body=_body("Depends on: ENG-77")),)
+    manifest = _stage_linear(drafts, intake_states={APP: "Triage queue"})
+    assert manifest.activated == ("a",)
+
+    fake = FakeLinearTracker()
+    fake.landed_state = "In Progress"
+    with pytest.raises(ReadbackMismatchError, match="not intake state 'Todo'"):
+        _stage_linear(drafts, fake)
+
+    class DropsBlockers(FakeLinearTracker):
+        def activate_ticket(self, repo, external_id, *, state):
+            return replace(super().activate_ticket(repo, external_id, state=state), linear_blocked_by=())
+
+    with pytest.raises(ReadbackMismatchError, match="activation changed the stored ticket"):
+        _stage_linear(drafts, DropsBlockers())
+
+
+def test_linear_draft_id_equal_to_its_assigned_key_verifies() -> None:
+    fake = FakeLinearTracker()
+    manifest = _stage_linear((_staged("APP-1", "a.py"), _staged("b", "b.py", depends_on=("APP-1",))), fake)
+    assert {tid: entry.external_id for tid, entry in manifest.entries.items()} == {"APP-1": "APP-1", "b": "APP-2"}
+    assert "Depends on: APP-1\n" in fake.tickets["APP-2"].body
+    assert fake.tickets["APP-2"].linear_blocked_by == (("APP-1", "backlog"),)
+    assert manifest.activated == ("APP-1",)
+
+
+def test_linear_activation_accepts_reordered_native_blockers() -> None:
+    reverse = lambda stored: replace(stored, linear_blocked_by=stored.linear_blocked_by[::-1])
+    fake = FakeLinearTracker(reverse, external={"OPS-8": "started"})
+    drafts = (_staged("a", "a.py", body=_body("Depends on: ENG-77, OPS-8")), _staged("b", "b.py"))
+    assert _stage_linear(drafts, fake).activated == ("a", "b")
+
+    class ChangesBlockerStatus(FakeLinearTracker):
+        def activate_ticket(self, repo, external_id, *, state):
+            stored = super().activate_ticket(repo, external_id, state=state)
+            return replace(stored, linear_blocked_by=tuple((key, "canceled") for key, _ in stored.linear_blocked_by))
+
+    with pytest.raises(ReadbackMismatchError, match="activation changed the stored ticket"):
+        _stage_linear(drafts, ChangesBlockerStatus(external={"OPS-8": "started"}))
+
+
+class _AmbiguousMixin:
+    def __init__(self, outcomes=(), *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._outcomes = iter(outcomes)
+
+    def create_ticket(self, repo, *, title, body, labels=(), program_key):
+        outcome = next(self._outcomes, "ok")
+        if outcome == "unlanded":
+            self.calls.append(("create", repo, "ambiguous"))
+            raise AmbiguousCreateError(f"create for {program_key} timed out before landing")
+        stored = super().create_ticket(repo, title=title, body=body, labels=labels, program_key=program_key)
+        if outcome == "landed":
+            raise AmbiguousCreateError(f"create for {program_key} timed out after landing")
+        if outcome == "duplicate":
+            super().create_ticket(repo, title=title, body=body, labels=labels, program_key=program_key)
+            raise AmbiguousCreateError(f"create for {program_key} landed twice")
+        return stored
+
+
+class AmbiguousTracker(_AmbiguousMixin, FakeGitHubTracker):
+    pass
+
+
+class AmbiguousLinearTracker(_AmbiguousMixin, FakeLinearTracker):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("tracker", "expected_id"),
+    [
+        ("github", "101"),
+        ("linear", "APP-1"),
+    ],
+)
+def test_ambiguous_create_that_landed_is_adopted_not_retried(tracker: str, expected_id: str) -> None:
+    drafts = (_staged("a", "lib/a.py"),)
+    if tracker == "github":
+        fake = AmbiguousTracker(("landed",))
+        manifest = _stage(drafts, fake)
+    else:
+        fake = AmbiguousLinearTracker(("landed",))
+        manifest = _stage_linear(drafts, fake)
+
+    assert len(fake.kinds("create")) == 1
+    assert len(fake.tickets) == 1
+    assert manifest.entries["a"].external_id == expected_id
+    assert manifest.activated == ("a",)
+
+
+@pytest.mark.parametrize(
+    ("tracker", "expected_id"),
+    [
+        ("github", "101"),
+        ("linear", "APP-1"),
+    ],
+)
+def test_ambiguous_create_that_did_not_land_is_retried_once(tracker: str, expected_id: str) -> None:
+    drafts = (_staged("a", "lib/a.py"),)
+    if tracker == "github":
+        fake = AmbiguousTracker(("unlanded", "ok"))
+        manifest = _stage(drafts, fake)
+    else:
+        fake = AmbiguousLinearTracker(("unlanded", "ok"))
+        manifest = _stage_linear(drafts, fake)
+
+    assert len(fake.kinds("create")) == 2
+    assert len(fake.tickets) == 1
+    assert manifest.entries["a"].external_id == expected_id
+    assert manifest.activated == ("a",)
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "should_adopt"),
+    [
+        (("unlanded", "landed"), True),
+        (("unlanded", "unlanded"), False),
+    ],
+)
+def test_repeated_ambiguity_reconciles_then_halts_if_still_absent(outcomes, should_adopt: bool) -> None:
+    fake = AmbiguousTracker(outcomes)
+    drafts = (_staged("a", "lib/a.py"),)
+    if should_adopt:
+        manifest = _stage(drafts, fake)
+        assert len(fake.kinds("create")) == 2
+        assert len(fake.tickets) == 1
+        assert manifest.entries["a"].external_id == "101"
+        assert manifest.activated == ("a",)
+    else:
+        with pytest.raises(ReadbackMismatchError, match="stayed ambiguous after one retry") as caught:
+            _stage(drafts, fake)
+        assert len(fake.kinds("create")) == 2
+        assert fake.kinds("activate") == []
+        assert caught.value.manifest.halted
+        assert caught.value.manifest.activated == ()
+
+
+@pytest.mark.parametrize("seeded", [True, False])
+def test_duplicate_program_key_halts_before_any_activation(seeded: bool) -> None:
+    drafts = (_staged("a", "lib/a.py"), _staged("b", "lib/b.py"))
+    if seeded:
+        fake = FakeGitHubTracker()
+        keyed = _body() + "\n\n" + program_key_marker("init:a") + "\n"
+        fake.tickets[APP, "101"] = StoredTicket(APP, "101", "feat: ship a", keyed)
+        fake.tickets[APP, "102"] = StoredTicket(APP, "102", "feat: ship a", keyed)
+    else:
+        fake = AmbiguousTracker(("duplicate",))
+
+    with pytest.raises(ReadbackMismatchError, match=re.escape("program key init:a matches org/app#101, #102")) as caught:
+        _stage(drafts, fake)
+    assert fake.kinds("activate") == []
+    assert caught.value.manifest.halted
+    assert caught.value.manifest.activated == ()
+
+
+def test_existing_ticket_for_program_key_is_adopted_on_rerun() -> None:
+    fake = FakeGitHubTracker()
+    keyed = _body() + "\n\n" + program_key_marker("init:a") + "\n"
+    fake.tickets[APP, "55"] = StoredTicket(APP, "55", "feat: ship a", keyed)
+    drafts = (_staged("a", "lib/a.py"), _staged("b", "lib/b.py", depends_on=("a",), body=_body("Depends on: a")))
+
+    manifest = _stage(drafts, fake)
+    assert fake.kinds("create") == [(APP, "101")]
+    assert manifest.entries["a"].external_id == "55"
+    assert manifest.entries["b"].external_id == "101"
+    assert "Depends on: #55\n" in fake.tickets[APP, "101"].body
+    assert manifest.activated == ("a",)
+
+    fake.calls.clear()
+    with pytest.raises(ReadbackMismatchError, match="active=True before activation") as caught:
+        _stage(drafts, fake)
+    assert fake.kinds("create") == []
+    assert fake.kinds("activate") == []
+    assert caught.value.manifest.halted
+    assert caught.value.manifest.activated == ()
+
+
+@pytest.mark.parametrize(
+    ("bad_ticket", "message"),
+    [
+        (StoredTicket(LIB, "201", "feat: ship a", _body() + "\n\n" + program_key_marker("init:a") + "\n"), "expected repo org/app"),
+        (StoredTicket(APP, "101", "feat: ship a", _body()), "program key None, expected init:a"),
+        (
+            StoredTicket(
+                APP,
+                "101",
+                "feat: ship a",
+                _body() + "\n\n" + program_key_marker("init:a") + "\n" + program_key_marker("init:b") + "\n",
+            ),
+            "2 program key markers",
+        ),
+    ],
+)
+def test_adopted_ticket_boundary_mismatch_halts_before_activation(bad_ticket: StoredTicket, message: str) -> None:
+    class BadLookupTracker(FakeGitHubTracker):
+        def find_by_program_key(self, repo, program_key):
+            self.calls.append(("find", repo, program_key))
+            return [bad_ticket]
+
+    fake = BadLookupTracker()
+    with pytest.raises(ReadbackMismatchError, match=re.escape(message)) as caught:
+        _stage((_staged("a", "lib/a.py"),), fake)
+    assert fake.kinds("create") == []
+    assert fake.kinds("activate") == []
+    assert caught.value.manifest.halted
+    assert caught.value.manifest.activated == ()
+
+
+def test_non_ambiguous_create_error_propagates_without_retry() -> None:
+    class HardFailTracker(FakeGitHubTracker):
+        def create_ticket(self, repo, *, title, body, labels=(), program_key):
+            self.calls.append(("create", repo, "fail"))
+            raise RuntimeError("403 forbidden")
+
+    fake = HardFailTracker()
+    with pytest.raises(RuntimeError, match="403 forbidden"):
+        _stage((_staged("a", "lib/a.py"),), fake)
+    assert len(fake.kinds("create")) == 1
+    assert fake.kinds("activate") == []

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import getpass
 import os
 import re
 import shlex
@@ -221,6 +222,7 @@ def test_the_gate_embedding_the_anchor_is_not_itself_an_anchor() -> None:
 
 
 TIMEOUT_WAITER = """
+import getpass
 import os
 import subprocess
 import sys
@@ -451,3 +453,52 @@ def test_every_test_has_its_loops_groups_killed_at_teardown(tmp_path: Path) -> N
         assert [proc for proc in procs.processes() if proc.pgid in pids] == []
     finally:
         procs.kill(pids)
+
+
+def test_the_session_start_sweep_kills_only_stale_orphans_of_old_basetemps(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "run=42"
+    base = root / f"pytest-of-{getpass.getuser()}"
+    (current := base / "pytest-7" / "popen-gw0").mkdir(parents=True)
+    (alias := tmp_path / "alias").symlink_to(root)
+    stale = base / "pytest-3"
+    cases = {
+        "stale": (1, "01:00:01", stale / "test_x0"),
+        "stale_by_days": (1, "2-00:00:00", stale),
+        "young": (1, "59:59", stale),
+        "parented": (os.getpid(), "1-00:00:00", stale),
+        "current": (1, "1-00:00:00", current.parent / "test_y0"),
+        "current_bare": (1, "1-00:00:00", current),
+        "current_via_symlink": (1, "1-00:00:00", alias / base.name / "pytest-7" / "popen-gw1"),
+        "stale_by_option": (1, "1-00:00:00", f"--basetemp={stale}"),
+        "current_by_option": (1, "1-00:00:00", f"--basetemp={current}"),
+        "another_users": (1, "1-00:00:00", stale),
+    }
+    children = {name: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(path)],
+                                       start_new_session=True)
+                for name, (_, _, path) in cases.items()}
+    try:
+        rows = [procs.Orphan(child.pid, cases[name][0], os.getuid() + (name == "another_users"), cases[name][1],
+                             " ".join(child.args))
+                for name, child in children.items()]
+        monkeypatch.setattr(procs, "orphans", lambda: rows)
+        killed = procs.sweep_stale_orphans(current)
+        swept = {"stale", "stale_by_days", "stale_by_option"}
+        assert {proc.pid for proc in killed} == {children[name].pid for name in swept}
+        assert {name for name, child in children.items() if child.poll() is None} == set(cases) - swept
+    finally:
+        procs.kill((), (child.pid for child in children.values()))
+        for child in children.values():
+            child.wait(timeout=5)
+
+
+def test_orphans_reads_this_process_with_its_parent_owner_and_age() -> None:
+    me = next(proc for proc in procs.orphans() if proc.pid == os.getpid())
+    assert (me.ppid, me.uid) == (os.getppid(), os.getuid())
+    assert 0 <= procs.seconds(me.etime) < 86400
+    assert sys.executable.rpartition("/")[2] in me.command
+
+
+@pytest.mark.parametrize(("etime", "expected"), [("00:05", 5), ("59:59", 3599), ("01:00:01", 3601),
+                                                 ("2-03:04:05", 2 * 86400 + 3 * 3600 + 4 * 60 + 5)])
+def test_seconds_reads_every_ps_etime_form(etime: str, expected: int) -> None:
+    assert procs.seconds(etime) == expected
