@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from lib.brief.build import (
@@ -746,7 +746,12 @@ def render_verdict_handoff(
     could_delete: str = "nothing",
     changed_lines: int | None = None,
     plan_estimate: int | None = None,
+    legacy: bool = False,
 ) -> str:
+    if legacy:
+        criteria = tuple(replace(item, proof_url=None) for item in criteria)
+        findings = tuple(replace(item, url=None) for item in findings)
+        decisions = ()
     fields: dict[str, str] = {
         "kind": "verdict",
         "from": bot,
