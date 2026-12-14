@@ -200,14 +200,16 @@ doctor --live [--home PATH] [--machines PATH] [--orch PATH]
   stopped. Run it as each bot: it reads only this user's waiter config.
 
 eval-report --input PATH [--since TIME] [--until TIME] [--json]
-eval-report --db PATH --baseline PATH
+eval-report --db PATH [--baseline PATH] [--since TIME] [--until TIME] [--json]
   Print the weekly eval report for one directory of fixtures or
   collected logs. It does not contact GitHub or Linear. --json prints
-  the --input report as JSON.
-  --db prints the #209 metrics of a backed-up orch.db, opened read-only,
-  beside those of the --baseline snapshot (O4's), then the --db
-  snapshot's QA section, split by runner. Both must be plain SQLite
-  files; gunzip -k a .db.gz snapshot first.
+  either report as JSON.
+  --db reads a backed-up orch.db and shows metrics, QA by runner and
+  a release scorecard by project and ISO week. Coverage counts outcomes
+  for delivery and escalations, delivered outcomes for reviews, escapes
+  and cycle time, and jobs for tokens and cost. --baseline adds a second
+  snapshot for comparison. Both snapshots must be plain SQLite files.
+  Run gunzip -k on a .db.gz snapshot first.
 
 eval-corpus export --db PATH [--since TIME] [--until TIME] [--repo PATH]
                    --out PATH
