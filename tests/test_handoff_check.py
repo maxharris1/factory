@@ -15,11 +15,13 @@ import pytest
 from lib.evidence import CriteriaEvidence, Criterion
 from lib.evidence.receipt import EvidenceReceipt, to_record as receipt_to_record
 from lib.handoff_check import (
+    _FINDING_ID,
     DeltaDiagnostic,
     FixDelta,
     HandoffDelta,
     ReceiptContext,
     ReusedReceiptRef,
+    _ids,
     body_problems,
     delta_to_record,
     expected_for,
@@ -229,6 +231,25 @@ def test_expected_carries_the_prior_findings_of_a_review_job() -> None:
 def test_expected_carries_no_prior_findings_off_a_fix_check(job: Job) -> None:
     bot = "codex-bot" if job.request.recipient == "codex" else "claude-bot"
     assert expected_for(job, bot).prior_findings == ()
+
+
+def test_ids_ignores_non_string_objects_and_expected_extracts_fix_findings() -> None:
+    assert _ids(["f-1", None, 42, {"id": "f-2"}, "bad", "f-3", "f-1"], _FINDING_ID) == ("f-1", "f-3")
+    mixed_findings = {
+        "findings": {
+            "findings": [
+                {"id": "f-1", "text": "Fix auth"},
+                {"id": 99, "text": "Non-string id"},
+                {"id": None, "text": "Missing id"},
+                {"id": "not-an-id", "text": "Malformed id"},
+                {"id": "f-3", "text": "Fix retry"},
+                {"id": "f-1", "text": "Duplicate"},
+                "not-a-dict",
+            ]
+        }
+    }
+    expected = expected_for(_job("fix", evidence=mixed_findings), "claude-bot")
+    assert expected.fix_findings == ("f-1", "f-3")
 
 
 @pytest.mark.parametrize("verdict", sorted(VALID))

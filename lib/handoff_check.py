@@ -274,8 +274,8 @@ def expected_for(job: Job, bot: str) -> Expected:
     )
 
 
-def _ids(found: Iterable[str], shape: re.Pattern[str]) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(item for item in found if shape.fullmatch(item)))
+def _ids(found: Iterable[object], shape: re.Pattern[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(item for item in found if isinstance(item, str) and shape.fullmatch(item)))
 
 
 def bot_for_job(job: Job) -> str:
