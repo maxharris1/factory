@@ -82,3 +82,10 @@ def test_merge_only_fix_with_shared_paths_has_no_approval_line() -> None:
     assert "taking exactly one side" not in text
     assert "keeping both sides of a hunk" not in text
     assert "`CHANGELOG.md`" not in text
+
+
+def test_update_brief_keeps_the_one_side_contract_without_rebase_reconciliation() -> None:
+    text = render_brief(update_job(), bot="claude-bot", context=None)
+    assert "3. Resolve any conflict without changing behavior. Change nothing besides the merge resolution." in text
+    for rebase_only in ("Keep both intended changes", "Never reinterpret what either change is for", "applies cleanly"):
+        assert rebase_only not in text
