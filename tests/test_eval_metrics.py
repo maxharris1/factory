@@ -1355,3 +1355,123 @@ def test_retries_are_unavailable_when_jobs_record_no_attempt(tmp_path: Path) -> 
     )
 
     assert feature["retries"] == {"measured": 0, "missing": 1, "p50": None, "p90": None}
+
+
+def test_split_with_abandoned_required_part_stays_incomplete_with_no_delivery_ratio(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ticket_transitions WHERE ticket_id = '42'")
+        connection.execute(f"UPDATE {feeder.FEEDER_TABLE} SET state = 'abandoned' WHERE issue = '42'")
+        connection.execute("UPDATE ticket_state SET workflow_state = 'abandoned' WHERE ticket_id = '42'")
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+
+    outcomes = {row["id"]: row for row in work["outcomes"]}
+    split = outcomes["owner/repo#40"]
+    assert split["status"] == "incomplete"
+    assert split["tickets"] == ["40", "41", "42"]
+    assert split["attempts"] == 4
+    assert split["retries"] == {"value": 1, "label": "measured"}
+    assert outcomes["owner/repo#50"]["status"] == "incomplete"
+    assert outcomes["owner/repo#60"]["status"] == "abandoned"
+
+    groups = {group["work_type"]: group for group in work["groups"]}
+    feature = groups["feature"]
+    assert (feature["delivered"], feature["incomplete"], feature["abandoned"], feature["attempts_per_outcome"]) == (
+        0, 1, 1, None
+    )
+    assert feature["first_decision"] == {}
+    assert feature["rounds"] == {"measured": 0, "missing": 0, "p50": None, "p90": None}
+    assert (groups["bug-fix"]["delivered"], groups["bug-fix"]["incomplete"], groups["bug-fix"]["attempts_per_outcome"]) == (
+        0, 1, None
+    )
+
+
+def test_abandoned_split_attempt_with_successful_replacement_delivers_once(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ticket_transitions WHERE ticket_id = '42'")
+        connection.execute("DELETE FROM ticket_state WHERE ticket_id = '42'")
+        connection.execute("DELETE FROM jobs WHERE ticket_id = '42'")
+        connection.execute("DELETE FROM verdict_heads WHERE ticket_id = '42'")
+        connection.execute(
+            f"UPDATE {feeder.FEEDER_TABLE} SET ticket_id = '242', state = 'done' WHERE issue = '42'"
+        )
+        connection.executemany(
+            "INSERT INTO ticket_sources (repo, ticket_id, source, pr_number) VALUES ('owner/repo', ?, '#42', ?)",
+            [("142", "142"), ("242", "242")],
+        )
+        _ticket(connection, "142", state="abandoned")
+        _raw_job(connection, "142", "build", _split_brief(40), created=4)
+        connection.execute(
+            "INSERT INTO ticket_transitions (repo, ticket_id, from_state, to_state, at, source) "
+            "VALUES ('owner/repo', '142', 'building', 'abandoned', ?, 'poll')",
+            (_day(5),),
+        )
+        _ticket(connection, "242", state="merged")
+        _raw_job(connection, "242", "build", _split_brief(40), created=6)
+        _transition(connection, "242", 9)
+
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+    assert [row["id"] for row in work["outcomes"]] == ["owner/repo#40", "owner/repo#50", "owner/repo#60"]
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["status"] == "delivered"
+    assert split["tickets"] == ["142", "242", "40", "41"]
+    assert split["attempts"] == 5
+
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert (feature["delivered"], feature["incomplete"], feature["abandoned"], feature["attempts_per_outcome"]) == (
+        1, 0, 1, 5.0
+    )
+
+
+def test_distinct_merged_sibling_does_not_replace_abandoned_split_part(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ticket_transitions WHERE ticket_id = '42'")
+        connection.execute(f"UPDATE {feeder.FEEDER_TABLE} SET state = 'abandoned' WHERE issue = '42'")
+        connection.execute("UPDATE ticket_state SET workflow_state = 'abandoned' WHERE ticket_id = '42'")
+        connection.execute(
+            f"INSERT INTO {feeder.FEEDER_TABLE} (repo, issue, tracker, title, harness, state, bug, risk, "
+            "issue_created_at, ticket_id, first_seen_at, seen_at) "
+            "VALUES ('owner/repo', '43', 'github', 't', 'claude', 'done', 0, 'low', 0, '43', 0, 0)"
+        )
+        _ticket(connection, "43", state="merged")
+        _raw_job(connection, "43", "build", _split_brief(40), created=6)
+        _transition(connection, "43", 9)
+
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["status"] == "incomplete"
+    assert split["attempts"] == 5
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert (feature["delivered"], feature["incomplete"], feature["attempts_per_outcome"]) == (0, 1, None)
+
+
+def test_bookkeeping_parent_without_ticket_state_or_feeder_row_is_not_a_missing_child(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ticket_state WHERE ticket_id = '40'")
+        connection.execute(f"DELETE FROM {feeder.FEEDER_TABLE} WHERE issue = '40'")
+
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["status"] == "delivered"
+    assert split["tickets"] == ["40", "41", "42"]
+    assert split["attempts"] == 4
+
+
+def test_split_with_all_children_abandoned_stays_abandoned(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("DELETE FROM ticket_transitions WHERE ticket_id IN ('41', '42')")
+        connection.execute(f"UPDATE {feeder.FEEDER_TABLE} SET state = 'abandoned' WHERE issue IN ('41', '42')")
+        connection.execute("UPDATE ticket_state SET workflow_state = 'abandoned' WHERE ticket_id IN ('41', '42')")
+
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["status"] == "abandoned"
+    assert split["attempts"] == 4
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert (feature["delivered"], feature["incomplete"], feature["abandoned"], feature["attempts_per_outcome"]) == (
+        0, 0, 2, None
+    )
