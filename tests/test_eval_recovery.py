@@ -98,3 +98,32 @@ def test_render_lists_each_cause_and_the_total():
         "missing-proof | 0 | 0 | 1 | 0s | 1 | 1 | 0 | 0 | 0 | 1",
         "total | 2 | 2 | 1 | 1200s | 1 | 1 | 1 | 1 | 1 | 1",
     ]
+
+
+def test_independent_failures_on_one_ticket_each_recover_under_their_own_cause():
+    events = [
+        _attempt("f1", "5", "j1", A, "failed", "assertion-failed", 0),
+        _attempt("f2", "5", "j2", A, "failed", "runner-lost", 10),
+        _attempt("f3", "5", "j3", A, "passed", "runner-lost", 30),
+        _attempt("f4", "5", "j4", A, "passed", "assertion-failed", 90),
+    ]
+
+    causes = eval_recovery.build(events).causes
+
+    assert causes["assertion-failed"].recovered == 1
+    assert causes["assertion-failed"].recovery_seconds == 90
+    assert causes["runner-lost"].recovered == 1
+    assert causes["runner-lost"].recovery_seconds == 20
+
+
+@pytest.mark.parametrize("ids", [(9, 10), ("9", "10"), ("e9", "e10")])
+def test_same_second_events_keep_their_numeric_id_order(ids):
+    active, cancelled = ids
+    events = [
+        _attempt(active, "6", "j", A, "active", "runner-lost", 5),
+        _attempt(cancelled, "6", "j", A, "cancelled", "runner-lost", 5),
+    ]
+    expected = {"runner-lost": Tally(cancelled=1)}
+
+    assert eval_recovery.build(events).causes == expected
+    assert eval_recovery.build(events[::-1] + events).causes == expected

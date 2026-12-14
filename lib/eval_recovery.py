@@ -1,17 +1,18 @@
 """Whether recovery saves work or shifts failure into another queue (#4922, P08-05).
 
 Each event carries a unique `id`, `kind`, `repo`, `ticket`, `cause` and `at`
-(seconds). An event replayed under the same id counts once; a replay that
+(seconds). Events at the same second keep the numeric order of their ids.
+An event replayed under the same id counts once; a replay that
 differs from the first copy is an error.
 
 - attempt: also `job`, `head` and `status`. A job's latest event is its state,
   so an attempt that went from active to failed counts once, as failed.
   Cancelled and active attempts are counted apart and never recover anything.
   A finished attempt at a head an earlier finished attempt of the ticket
-  already ran is an unchanged attempt. The first failure opens an incident on
-  the ticket; the next pass closes it as recovered, and the time between them
-  is recovery time, both under the opening failure's cause. An incident still
-  open is unrecovered.
+  already ran is an unchanged attempt. The first failure of a cause opens an
+  incident on the ticket for that cause; the next pass under the same cause
+  closes it as recovered, and the time between them is that cause's recovery
+  time. An incident still open is unrecovered.
 - question: a repeat of the same ticket and subject is a repeated question.
 - bot-reply, human-decision and sign-off (a protected human sign-off) are
   each counted on their own.
@@ -19,6 +20,7 @@ differs from the first copy is an error.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, fields
@@ -66,7 +68,11 @@ def _unique(events: Iterable[dict]) -> list[dict]:
         first = seen.setdefault(str(event["id"]), event)
         if first != event:
             raise EvalRecoveryError(f"replayed event {event['id']} differs from its first copy")
-    return sorted(seen.values(), key=lambda event: (event["at"], str(event["id"])))
+    return sorted(seen.values(), key=lambda event: (event["at"], _id_order(event["id"])))
+
+
+def _id_order(id: object) -> tuple:
+    return tuple((0, int(part)) if part.isdigit() else (1, part) for part in re.split(r"(\d+)", str(id)))
 
 
 def build(events: Iterable[dict]) -> Recovery:
@@ -75,7 +81,7 @@ def build(events: Iterable[dict]) -> Recovery:
     latest = set(jobs.values())
     causes: dict[str, Counter[str]] = {}
     heads: set[tuple[str, str, str]] = set()
-    incidents: dict[tuple[str, str], dict] = {}
+    incidents: dict[tuple[str, str, str], dict] = {}
     questions: set[tuple[str, str, str]] = set()
 
     for event in ordered:
@@ -83,7 +89,8 @@ def build(events: Iterable[dict]) -> Recovery:
         if kind == "attempt" and str(event["id"]) not in latest:
             continue
         ticket = (str(event["repo"]).lower(), str(event["ticket"]))
-        tally = causes.setdefault(str(event["cause"]), Counter())
+        cause = str(event["cause"])
+        tally = causes.setdefault(cause, Counter())
         if kind == "attempt":
             status = event["status"]
             if status in ("cancelled", "active"):
@@ -93,13 +100,12 @@ def build(events: Iterable[dict]) -> Recovery:
             if head in heads:
                 tally["unchanged_attempts"] += 1
             heads.add(head)
+            chain = (*ticket, cause)
             if status == "failed":
-                incidents.setdefault(ticket, event)
-            elif ticket in incidents:
-                opened = incidents.pop(ticket)
-                recovered = causes[str(opened["cause"])]
-                recovered["recovered"] += 1
-                recovered["recovery_seconds"] += event["at"] - opened["at"]
+                incidents.setdefault(chain, event)
+            elif chain in incidents:
+                tally["recovered"] += 1
+                tally["recovery_seconds"] += event["at"] - incidents.pop(chain)["at"]
         elif kind == "question":
             subject = (*ticket, str(event["subject"]))
             if subject in questions:
@@ -108,8 +114,8 @@ def build(events: Iterable[dict]) -> Recovery:
         else:
             tally[_INTERVENTIONS[kind]] += 1
 
-    for opened in incidents.values():
-        causes[str(opened["cause"])]["unrecovered"] += 1
+    for _, _, cause in incidents:
+        causes[cause]["unrecovered"] += 1
     return Recovery({cause: Tally(**counts) for cause, counts in causes.items()})
 
 
