@@ -87,6 +87,30 @@ def test_report_keeps_each_error_on_its_own_denominator():
     assert score["binary"]["missed_defects"] == {"count": 2, "of": 3}
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param({"verdict": rc.APPROVE}, id="no-findings"),
+        pytest.param({"verdict": rc.APPROVE, "findings": "none"}, id="findings-not-a-list"),
+    ],
+)
+def test_undetailed_approval_of_correct_work_is_not_a_false_block(row):
+    rows = _rows("a", {GOOD_IDS[0]: (rc.APPROVE, [])})
+    rows = [{"reviewer": "a", "case": GOOD_IDS[0], **row} if r["case"] == GOOD_IDS[0] else r for r in rows]
+    score = _scores(rd.compare(KEY, RULINGS, rows))["a"]
+    assert score["false_blocks"] == {"count": 0, "of": 3}
+    assert score["undetailed"] == [GOOD_IDS[0]]
+    assert score["complete"] is False
+
+
+def test_undetailed_block_of_correct_work_is_a_false_block():
+    rows = [
+        {k: v for k, v in r.items() if k != "findings"} if r["case"] == GOOD_IDS[0] else r
+        for r in _rows("a", {GOOD_IDS[0]: (rc.BLOCK, [])})
+    ]
+    assert _scores(rd.compare(KEY, RULINGS, rows))["a"]["false_blocks"] == {"count": 1, "of": 3}
+
+
 def test_duplicated_findings_do_not_increase_credit():
     once = _rows("a", {DATA: (rc.APPROVE, [])})
     repeated = _rows("a", {DATA: (rc.APPROVE, []), ORCH: (rc.BLOCK, [ORCH, ORCH, ORCH])})
@@ -129,6 +153,12 @@ def test_no_reviewer_wins_when_each_lets_a_material_blocker_through():
             _rows("a") + _rows("b", {DATA: (rc.APPROVE, [])}),
             f"unadjudicated defects: {UI}",
             id="unadjudicated",
+        ),
+        pytest.param(
+            {**RULINGS, UI: None},
+            _rows("a") + _rows("b", {DATA: (rc.APPROVE, [])}),
+            f"unadjudicated defects: {UI}",
+            id="null-ruling",
         ),
         pytest.param(
             {**RULINGS, "case-ghost": rd.Ruling(rd.MUST_BLOCK, "x")},
@@ -215,3 +245,14 @@ def test_ruling_needs_a_known_rule_and_its_basis(rule, basis):
 def test_ruling_on_verified_correct_work_is_rejected():
     with pytest.raises(rc.CalibrationError):
         rd.compare(KEY, {**RULINGS, GOOD_IDS[0]: rd.Ruling(rd.MUST_BLOCK, "x")}, _rows("a"))
+
+
+def test_null_ruling_counts_as_unadjudicated():
+    score = _scores(rd.compare(KEY, {**RULINGS, UI: None}, _rows("a")))["a"]
+    assert score["adjudication_coverage"] == {"adjudicated": 2, "of": 3}
+    assert score["unadjudicated"] == [UI]
+
+
+def test_ruling_that_is_not_a_ruling_is_rejected():
+    with pytest.raises(rc.CalibrationError):
+        rd.compare(KEY, {**RULINGS, UI: rd.MAY_DEFER}, _rows("a"))

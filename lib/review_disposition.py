@@ -139,14 +139,14 @@ def _score(
     undetailed = []
     tally: Counter = Counter()
     for case_id, label in sorted(key.items()):
-        row = recorded.get(case_id)
-        findings = None if case_id in spoiled else _findings(row)
-        if case_id not in spoiled and findings is None:
-            undetailed.append(case_id)
-        if findings is None:
+        if case_id in spoiled:
             verdict, detected = (APPROVE if label.outcome == BROKEN else BLOCK), False
         else:
-            verdict, detected = row["verdict"], case_id in findings
+            row = recorded[case_id]
+            findings = _findings(row)
+            if findings is None:
+                undetailed.append(case_id)
+            verdict, detected = row["verdict"], case_id in (findings or ())
         ruling = rulings.get(case_id)
         detection, disposition = judge(label, ruling, verdict, detected)
         tally.update([detection, disposition, (ruling and ruling.rule, detection)])
@@ -170,8 +170,13 @@ def _score(
     )
 
 
-def compare(key: Mapping[str, Label], rulings: Mapping[str, Ruling], predictions: Iterable[Mapping]) -> Comparison:
+def compare(
+    key: Mapping[str, Label], recorded: Mapping[str, Ruling | None], predictions: Iterable[Mapping]
+) -> Comparison:
     rows = list(predictions)
+    if any(ruling is not None and not isinstance(ruling, Ruling) for ruling in recorded.values()):
+        raise CalibrationError("each ruling must be a Ruling, or None while its defect is unadjudicated")
+    rulings = {case_id: ruling for case_id, ruling in recorded.items() if ruling is not None}
     for case_id in rulings.keys() & key.keys():
         if key[case_id].outcome != BROKEN:
             raise CalibrationError(f"{case_id} is verified correct work, so it has no defect to rule on")
