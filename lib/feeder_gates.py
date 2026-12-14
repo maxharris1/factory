@@ -266,16 +266,20 @@ def _strip_inline_html_comments(
 
 
 def _locate(lines: Sequence[str], start: int, end: int, content: str) -> list[tuple[int, int] | None]:
-    """Each content line's (source line, column offset); None once a line cannot be found verbatim."""
+    """Each content line's (source line, source column of its first character); None when not found.
+
+    Markdown may expand a tab in a line's indent into spaces, so the indent need not match.
+    """
     located: list[tuple[int, int] | None] = []
     row = start
     for part in content.split("\n"):
         found = None
+        tails = (part, part.lstrip(" \t"))
         while found is None and row < end:
-            raw = lines[row]
+            raw = lines[row].replace("\0", "\ufffd")
             row += 1
             for candidate in (raw, raw.rstrip()):
-                if candidate.endswith(part):
+                if any(candidate.endswith(tail) for tail in tails):
                     found = (row - 1, len(candidate) - len(part))
                     break
         if found is None:

@@ -489,6 +489,17 @@ def test_a_gate_after_a_nonbreaking_space_line_is_rewritten_in_place() -> None:
     assert parse_gate_lines(stored, APP).blocked_by == {github_ref(APP, 101)}
 
 
+@pytest.mark.parametrize("indent", [" ", "  "])
+def test_a_gate_after_a_tab_indented_line_is_rewritten_in_place(indent: str) -> None:
+    fake = FakeGitHubTracker()
+    extra = f"\n- Notes\n\tmore\n{indent}Depends on: a"
+    drafts = (_staged("a", "a.py"), _staged("b", "b.py", depends_on=("a",), body=_body(extra=extra)))
+    manifest = _stage(drafts, fake)
+    stored = fake.tickets[APP, manifest.entries["b"].external_id].body
+    assert f"\tmore\n{indent}Depends on: #101\n" in stored
+    assert parse_gate_lines(stored, APP).blocked_by == {github_ref(APP, 101)}
+
+
 LEGACY_HTML_GATE = _body(extra="<div>\nDepends on: none\n</div>")
 
 
@@ -517,6 +528,44 @@ def test_resume_accepts_a_ticket_activated_with_the_old_appended_gate_line() -> 
     assert manifest.activated == ("a", "b")
     assert fake.kinds("activate") == [(APP, "102")]
     assert fake.kinds("update") == []
+
+
+# Each draft extra with the body the publisher stored for it before gate lines inside HTML were rewritten.
+LEGACY_STORED = (
+    (
+        "<div>\nDepends on: https://github.com/org/app/issues/42\n</div>",
+        "<div>\nDepends on: https://github.com/org/app/issues/42\n</div>\n\nDepends on: #42\nTouches: a.py",
+    ),
+    ("\nDepends on: none <!-- note -->", "\nDepends on: none\n\nTouches: a.py"),
+)
+
+
+@pytest.mark.parametrize(("extra", "legacy"), LEGACY_STORED)
+def test_resume_accepts_each_body_the_old_publisher_stored(extra: str, legacy: str) -> None:
+    fake = FakeGitHubTracker()
+    drafts = (_staged("a", "a.py", body=_body(extra=extra)), _staged("b", "b.py"))
+    halted = _halt_after_first_activation(fake, drafts)
+    assert halted.activated == ("a",)
+    stored = _body(extra=legacy) + "\n\n<!-- factory-program-key: init:a -->\n"
+    fake.tickets[APP, "101"] = replace(fake.tickets[APP, "101"], body=stored)
+
+    manifest = _stage(drafts, fake, resume_manifest=halted)
+    assert manifest.activated == ("a", "b")
+    assert fake.kinds("activate") == [(APP, "102")]
+    assert fake.kinds("update") == []
+
+
+def test_resume_halts_when_an_activated_ticket_touches_another_path() -> None:
+    fake = FakeGitHubTracker()
+    drafts = (_staged("a", "a.py", "b.py"), _staged("b", "c.py"))
+    halted = _halt_after_first_activation(fake, drafts)
+    stored = fake.tickets[APP, "101"].body
+    assert "Touches: a.py, b.py" in stored
+    edited = stored.replace("Touches: a.py, b.py", "Touches: a.py, _b.py")
+    fake.tickets[APP, "101"] = replace(fake.tickets[APP, "101"], body=edited)
+    with pytest.raises(ReadbackMismatchError, match="activated ticket body differs"):
+        _stage(drafts, fake, resume_manifest=halted)
+    assert fake.kinds("activate") == []
 
 
 @pytest.mark.parametrize(

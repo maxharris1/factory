@@ -685,24 +685,29 @@ def substitute_github_refs(
     return text + ("\n\n" + "\n".join(missing) if missing else "") + "\n"
 
 
-def _gate_form(body: str) -> tuple[str, dict[str, frozenset[str]]]:
-    """A body's text without the gate values, and the tokens each gate kind names.
+def _gate_form(body: str, repo: str, *, comments: bool = True) -> tuple[str, GateLines, dict[str, frozenset[str]]]:
+    """A body's text without its gate lines, the gates the feeder reads, and the gate ids that are not refs.
 
-    Earlier publishes appended a gate line instead of rewriting one inside HTML. Both forms
-    carry the same text and gates, so an activated ticket written either way still matches.
+    Earlier publishes appended a gate line instead of rewriting one inside HTML, and dropped
+    the comment after a gate line they rewrote. `comments=False` drops those comments too.
     """
     lines = _lines(body)
     dropped: set[int] = set()
     for index, _match, comment in _top_level_gate_lines(lines):
-        if comment:
+        if comment and comments:
             lines[index] = comment
         else:
             dropped.add(index)
     text = "\n".join(line for index, line in enumerate(lines) if index not in dropped)
-    named: dict[str, set[str]] = {}
-    for kind, value in _gate_headers(line for _index, line, _hidden in visible_gate_entries(body)):
-        named.setdefault(kind, set()).update(_tokens(value))
-    return text, {kind: frozenset(tokens) for kind, tokens in named.items()}
+    others: dict[str, set[str]] = {}
+    for kind, value in _gate_values(body):
+        others.setdefault(kind, set()).update(token for token in _tokens(value) if not github_refs(token, repo))
+    return text, parse_gate_lines(body, repo), {kind: frozenset(ids) for kind, ids in others.items() if ids}
+
+
+def _matches_activated(body: str, stored: str, repo: str) -> bool:
+    form = _gate_form(stored, repo)
+    return form in (_gate_form(body, repo), _gate_form(body, repo, comments=False))
 
 
 def _topological(drafts: Sequence[DraftTicket]) -> list[DraftTicket]:
@@ -1185,7 +1190,7 @@ def _publish(
         body = _resolved_body(draft, dependencies, conflicts, keys[tid])
         entry = entries[tid]
         if entry.activated:
-            if _gate_form(body) != _gate_form(created[tid].body):
+            if not _matches_activated(body, created[tid].body, repo):
                 raise halt(tid, "activated ticket body differs from resolved draft")
             entries[tid] = replace(entry, dependencies=dependencies, conflicts=conflicts)
             continue

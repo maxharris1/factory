@@ -182,6 +182,11 @@ def test_parse_gate_lines_respects_commonmark_fence_rules(body: str) -> None:
         "- \u00a0\n  Depends on: a",
         "<div>\n\u00a0\nDepends on: a <!-- x -->\n</div>",
         "Setext\n\n\u00a0\nDepends on: a\n---",
+        "- Notes\n\tmore\n Depends on: a",
+        "- Notes\n\tmore\n  Depends on: a",
+        "-\tDepends on: a",
+        ">\tquote\n\nDepends on: a",
+        "x\0y\nDepends on: a",
     ],
 )
 def test_visible_gate_entries_index_the_raw_source_line(body: str) -> None:
