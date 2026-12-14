@@ -21,7 +21,7 @@ Use the v2 table.
 Do what it says within this brief's rules.
 
 ## Proof
-The ready names the pushed head and each criterion's test or command with its output.
+The ready names the pushed head and each criterion's test or command with its output. It leads with the behavior before your change, the observed delta after it and each risk you leave unresolved.
 
 ## Job
 - action: build
@@ -153,7 +153,7 @@ Use the v2 table.
 Do what it says within this brief's rules.
 
 ## Proof
-The ready names the pushed head and each criterion's test or command with its output.
+The ready names the pushed head and each criterion's test or command with its output. It leads with the behavior before your change, the observed delta after it and each risk you leave unresolved.
 
 ## Job
 - action: build
