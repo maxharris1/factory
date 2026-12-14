@@ -16,7 +16,12 @@ from typing import NamedTuple
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 TAG = "FACTORY_TEST_PROC_TAG"
 KEEPER = re.compile(r"(?:\S*/)?sh -c .* orch-keeper(?P<darwin> \d+(?: \S+\.keeper\.pid)?)?", re.DOTALL)
-SUPERVISOR = re.compile(r"(?:\S*/)?bash (?:\S*/)?qa-worker-service\.sh _supervise (?P<state>\S+)")
+SUPERVISOR = re.compile(
+    r"(?:\S*/)?bash (?:\S*/)?(?:qa-worker-service\.sh|waiter-service\.sh \S+) _supervise (?P<state>\S+)"
+)
+ANCHOR = re.compile(
+    r"""(?:\S*/)?[Pp]ython\S* -I -S -c [^"']*os\.environ\.pop\(["']ORCH_RUN_ORDER_FD["'].*""", re.DOTALL,
+)
 
 
 class Proc(NamedTuple):
@@ -102,15 +107,14 @@ def cwd(pid: int) -> Path | None:
 
 
 def loops(tags: Iterable[str], root: Path | None = None) -> list[Proc]:
-    """The orch-keeper and qa-worker `_supervise` loops whose environment carries one of tags,
-    or, where it cannot be read, `_supervise` loops whose state lies under root and
-    lib/remote.py's Darwin keepers whose job directory, their cwd, lies under root."""
+    """Keepers, supervisors and run anchors owned by tag, or by root when the environment is unreadable."""
     marks = {f"{TAG}={tag}".encode() for tag in tags if tag}
     found = []
     for pid, command in _commands():
         supervisor = SUPERVISOR.fullmatch(command)
         keeper = KEEPER.fullmatch(command)
-        if not (supervisor or keeper):
+        anchor = ANCHOR.fullmatch(command)
+        if not (supervisor or keeper or anchor):
             continue
         env = environ(pid)
         if env is not None:
@@ -119,6 +123,8 @@ def loops(tags: Iterable[str], root: Path | None = None) -> list[Proc]:
             owned = False
         elif supervisor:
             owned = _under(Path(supervisor["state"]), root)
+        elif anchor:
+            owned = names(command, root)
         else:
             owned = bool(keeper["darwin"] and (where := cwd(pid)) and _under(where, root))
         if owned:
