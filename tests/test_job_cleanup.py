@@ -1265,6 +1265,101 @@ def test_claim_without_flock_waits_for_the_cleanup_lock(tmp_path: Path) -> None:
     assert (jobs / "j.claimed").exists() and lock_path.exists()
 
 
+def test_cleanup_and_claim_ignore_relative_path_entries_for_locking(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = work_root(tmp_path)
+    jobs = root / "jobs"
+    runner = checkout_folder(tmp_path, root, "j")
+    factory = tmp_path / "factory"
+    (factory / ".venv" / "bin").mkdir(parents=True)
+    (factory / ".venv" / "bin" / "python3").symlink_to(sys.executable)
+    no_lock = path_without_flock(tmp_path, include_python=False)
+    rel_only_path = f".venv/bin:{no_lock}"
+    (tmp_path / ".bash_profile").write_text(f"export PATH={shlex.quote(rel_only_path)}\n")
+
+    def scan_during_cleanup(scan_jobs: Path) -> set[str] | None:
+        subprocess.run(
+            ["sh", "-c", runner.checkout_script()],
+            cwd=tmp_path,
+            timeout=15,
+            check=True,
+            env={"HOME": str(tmp_path), "PATH": rel_only_path, **GIT_ENV},
+        )
+        return job_cleanup.jobs_held_open(scan_jobs)
+
+    monkeypatch.chdir(factory)
+    monkeypatch.setenv("PATH", rel_only_path)
+    report = job_cleanup.device_step(
+        root, Plan(frozenset({"j"}), time.time() - DAY, False), scan=scan_during_cleanup
+    )
+    assert report.removed == {} and report.held == () and report.kept == {"j": "cannot-lock"}
+    assert (jobs / "j" / "README").exists()
+
+    (factory / ".venv" / "bin" / "python3").unlink()
+    rel_flock = factory / ".venv" / "bin" / "flock"
+    rel_flock.write_text(FLOCK.format(python=sys.executable))
+    rel_flock.chmod(0o755)
+    (factory / "python3").symlink_to(sys.executable)
+    for relative_path in (rel_only_path, f".:{no_lock}", f":{no_lock}"):
+        monkeypatch.setenv("PATH", relative_path)
+        assert not job_cleanup.runner_locks()
+
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    for broken_py in (tmp_path / ".venv" / "bin" / "python3", factory / ".venv" / "bin" / "python3"):
+        broken_py.write_text("#!/bin/sh\nexit 1\n")
+        broken_py.chmod(0o755)
+    rel_flock.unlink()
+    no_flock = path_without_flock(tmp_path)
+    shadowed_path = f".venv/bin:{no_flock}"
+    (tmp_path / ".bash_profile").write_text(f"export PATH={shlex.quote(shadowed_path)}\n")
+
+    monkeypatch.setenv("PATH", shadowed_path)
+    assert job_cleanup.runner_locks()
+
+    (jobs / "j").rename(jobs / "j.cleanup")
+    age(jobs / "j.claimed", wall_clock_days_ago())
+    with job_cleanup._claim_lock(jobs, "j") as locked:
+        assert locked
+        checkout = subprocess.Popen(
+            ["sh", "-c", runner.checkout_script()],
+            cwd=tmp_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={"HOME": str(tmp_path), "PATH": shadowed_path, **GIT_ENV},
+        )
+        time.sleep(0.5)
+        assert checkout.poll() is None
+        assert not (jobs / "j").exists() and (jobs / "j.cleanup").exists()
+    out, err = checkout.communicate(timeout=60)
+    assert checkout.returncode == 0 and "reused" in out, err
+    assert (jobs / "j" / "README").exists() and not (jobs / "j.cleanup").exists()
+
+    (jobs / "j").rename(jobs / "j.cleanup")
+    age(jobs / "j.claimed", wall_clock_days_ago())
+    start_cmd = remote.start_script(
+        runner.target, ["/bin/sh", "-c", WORKER, "worker", str(runner.report)], {}
+    )
+    with job_cleanup._claim_lock(jobs, "j") as locked:
+        assert locked
+        start = subprocess.Popen(
+            ["sh", "-c", start_cmd],
+            cwd=tmp_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            env={"HOME": str(tmp_path), "PATH": shadowed_path, **GIT_ENV},
+        )
+        time.sleep(0.5)
+        assert start.poll() is None
+        assert not (jobs / "j").exists() and (jobs / "j.cleanup").exists()
+    _, err = start.communicate(timeout=60)
+    assert start.returncode == 0, err
+    assert (jobs / "j" / "README").exists() and not (jobs / "j.cleanup").exists()
+
+
 def test_a_claim_moves_a_set_aside_checkout_back_and_leaves_one_beside_a_present_folder(
     tmp_path: Path,
 ) -> None:

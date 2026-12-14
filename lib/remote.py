@@ -1438,6 +1438,19 @@ _PY_FLOCK = (
     "signal.alarm(int(sys.argv[1])); "
     "fcntl.flock(int(sys.argv[2]), fcntl.LOCK_EX)"
 )
+_PY_FCNTL_CHECK = '"$p" -c "import fcntl" >/dev/null 2>&1'
+
+
+def _abs_tool_probe(tool: str, *, check: str = "", prefix: str = "") -> str:
+    verify = f"{check} && " if check else ""
+    return (
+        'set -f; IFS=:; r=; '
+        'for p in ${PATH:-}; do case "$p" in /*) r=${r:+$r:}$p ;; esac; done; '
+        f'[ -n "$r" ] || exit 1; PATH=$r; p=$(command -v {tool} 2>/dev/null) || exit 1; '
+        f'case "$p" in /*) {verify}printf "{prefix}%s\\n" "$p" ;; *) exit 1 ;; esac'
+    )
+
+
 _CLAIM = (
     '{ claim() { touch -- "$d.claimed" && { [ -e "$d" ] || [ -L "$d" ] '
     '|| [ ! -d "$d.cleanup" ] || [ -L "$d.cleanup" ] || mv -- "$d.cleanup" "$d"; }; }; '
@@ -1448,21 +1461,18 @@ _CLAIM = (
     f'[ -z "$held_ino" ] || [ "$(ino "$d.lock")" = "$held_ino" ] || return {_RELOCK}; claim; }}; '
     f'locked() {{ while {{ held; }} 9>>"$d.lock"; lr=$?; [ "$lr" -eq {_RELOCK} ]; do :; done; '
     'return "$lr"; }; '
-    'if [ -z "$lk" ] && [ -z "${lk_py:-}" ]; then '
-    'lk_py=$(command -v python3 2>/dev/null); '
-    '[ -z "$lk_py" ] || "$lk_py" -c "import fcntl" >/dev/null 2>&1 || lk_py=; fi; '
+    f'if [ -z "$lk" ] && [ -z "${{lk_py:-}}" ]; then '
+    f'lk_py=$({_abs_tool_probe("python3", check=_PY_FCNTL_CHECK)}) || lk_py=; fi; '
     'mkdir -p -- "${d%/*}" && if [ -n "$lk" ] || [ -n "${lk_py:-}" ]; then locked; else claim; fi; }'
 )
 _FLOCK_ON_START_OR_LOGIN_PATH = (
-    f"command -v flock 2>/dev/null || {LOGIN_SHELL} -lc 'command -v flock | sed s/^/orch-flock:/' "
+    f" ( {_abs_tool_probe('flock')} ) || {LOGIN_SHELL} -lc "
+    f"{shlex.quote(_abs_tool_probe('flock', prefix='orch-flock:'))} "
     "< /dev/null 2> /dev/null | sed -n 's/^orch-flock://p' | tail -n 1"
 )
 _PYTHON_ON_START_OR_LOGIN_PATH = (
-    'p=$(command -v python3 2>/dev/null) && "$p" -c "import fcntl" >/dev/null 2>&1 '
-    '&& printf "%s\\n" "$p" '
-    f"|| {LOGIN_SHELL} -lc "
-    "'p=$(command -v python3 2>/dev/null) && \"$p\" -c \"import fcntl\" >/dev/null 2>&1 "
-    "&& printf \"orch-python:%s\\n\" \"$p\"' "
+    f" ( {_abs_tool_probe('python3', check=_PY_FCNTL_CHECK)} ) || {LOGIN_SHELL} -lc "
+    f"{shlex.quote(_abs_tool_probe('python3', check=_PY_FCNTL_CHECK, prefix='orch-python:'))} "
     "< /dev/null 2> /dev/null | sed -n 's/^orch-python://p' | tail -n 1"
 )
 # Clones (git init + fetch, so a job directory that already holds orch's
@@ -1503,7 +1513,7 @@ _CHECKOUT = (
     'd=$1; u=$2; h=$3; m=$4; n=$5; b=$6; c=$7; w=$8; '
     f"fail() {{ printf '{_CHECKOUT_MARK} %s\\n' \"$*\" >&2; exit 3; }}; "
     "export GIT_TERMINAL_PROMPT=0; "
-    'lk=$(command -v flock 2>/dev/null); lk_py=; '
+    f'lk=$({_abs_tool_probe("flock")}) || lk=; lk_py=; '
     f'{_CLAIM} || fail "cannot claim $d"; '
     'mkdir -p -- "$d" || fail "cannot make $d"; '
     'cd -- "$d" || fail "cannot enter $d"; '

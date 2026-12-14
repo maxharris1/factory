@@ -742,10 +742,30 @@ def _changed_after(path: Path, when: float) -> bool:
         return False
 
 
+_SHUTIL_WHICH = shutil.which
+
+
+def _abs_path() -> str:
+    raw = os.environ.get("PATH")
+    if raw is None:
+        raw = os.defpath
+    return os.pathsep.join(
+        entry for entry in raw.split(os.pathsep) if os.path.isabs(entry)
+    )
+
+
+def _which_abs(name: str) -> str | None:
+    if shutil.which is _SHUTIL_WHICH:
+        path = _abs_path()
+        return shutil.which(name, path=path) if path else None
+    found = shutil.which(name)
+    return found if found and os.path.isabs(found) else None
+
+
 def runner_locks() -> bool:
-    if shutil.which("flock") is not None:
+    if _which_abs("flock") is not None:
         return True
-    python = shutil.which("python3")
+    python = _which_abs("python3")
     if python is None:
         return False
     try:
