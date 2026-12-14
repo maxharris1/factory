@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -124,10 +125,18 @@ def _replay_wait(
     return None
 
 
+def _touch_can_reach(hold_paths: tuple[str, ...], touch: str) -> bool:
+    wildcard = re.search(r"[*?]", touch)
+    if wildcard is None:
+        return matches_at_or_under(hold_paths, touch)
+    directory = touch[: touch.rfind("/", 0, wildcard.start()) + 1]
+    return bool(hold_paths) if not directory else matches_at_or_under(hold_paths, directory)
+
+
 def _protected_reasons(draft: DraftTicket, config: FactoryConfig) -> tuple[str, ...]:
     reasons = ["Risk: high"] if draft.risk == "high" else []
     hold_paths = config.hold.paths if config.hold else ()
-    reasons.extend(f"hold path {touch}" for touch in draft.ticket.touches if matches_at_or_under(hold_paths, touch))
+    reasons.extend(f"hold path {touch}" for touch in draft.ticket.touches if _touch_can_reach(hold_paths, touch))
     return tuple(reasons)
 
 

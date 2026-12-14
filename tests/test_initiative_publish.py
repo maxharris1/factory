@@ -131,6 +131,29 @@ def test_protected_changes_flagged_for_review() -> None:
     assert set(plan.batch) == {"risky", "held", "workflows", "plain"}
 
 
+@pytest.mark.parametrize(
+    ("hold", "touch"),
+    [
+        ("lib/hold.py", "lib/*.py"),
+        ("lib/hold.py", "lib/hold*.py"),
+        ("lib/hold.py", "lib/?old.py"),
+        ("lib/hold.py", "**/*.py"),
+        ("lib/hold.py", "*"),
+        (".github/workflows/**", ".github/**"),
+        (".github/workflows/ci.yml", ".github/*/ci.yml"),
+    ],
+)
+def test_wildcard_touch_that_can_reach_a_hold_path_is_flagged(hold: str, touch: str) -> None:
+    plan = _plan((_draft("wild", touch),), {APP: _config(hold=HoldConfig(paths=(hold,)))})
+    assert dict(plan.protected_review) == {"wild": (f"hold path {touch}",)}
+
+
+@pytest.mark.parametrize("touch", ["src/*.py", "docs/**", "lib/sub/*.py"])
+def test_wildcard_touch_outside_hold_paths_is_not_flagged(touch: str) -> None:
+    plan = _plan((_draft("wild", touch),), {APP: _config(hold=HoldConfig(paths=("lib/hold.py",)))})
+    assert dict(plan.protected_review) == {}
+
+
 def _cycle_drafts():
     return (_draft("a", "a.py", depends_on=("b",)), _draft("b", "b.py", depends_on=("a",)))
 
