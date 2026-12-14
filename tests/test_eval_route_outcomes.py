@@ -1519,3 +1519,167 @@ def test_f5_undated_followup_filing_keeps_evidence_unknown_until_issue_or_filing
     assert direct_unknown.units[0].first_approval_bucket == "unadjudicated"
     assert direct_unknown.overall.first_approval_with_followup.unadjudicated == 1
     assert direct_unknown.overall.first_approval_without_followup.unadjudicated == 1
+
+
+def test_f12_post_cutoff_trace_gaps_do_not_corrupt_frozen_route_costs():
+    cutoff = BASE_TS + 10 * DAY
+    row = _complete_row("1", cost_usd=1.0, tokens=100)
+    later_unmatched = {
+        "project": REPO_A,
+        "ticket_id": "1",
+        "role": "review",
+        "attempt": 1,
+        "route": "missing-execution",
+        "at": cutoff + 10.0,
+    }
+    later_matched = {
+        "project": REPO_A,
+        "ticket_id": "1",
+        "role": "build",
+        "attempt": 1,
+        "route": "missing-execution",
+        "at": cutoff + 10.0,
+    }
+    later_matched_fallback = {
+        "project": REPO_A,
+        "ticket_id": "1",
+        "role": "build",
+        "attempt": 1,
+        "route": "fallback",
+        "at": cutoff + 10.0,
+    }
+
+    baseline = eval_route_outcomes.build([row], cutoff=cutoff)
+    with_unmatched = eval_route_outcomes.build([row], trace_attempts=[later_unmatched], cutoff=cutoff)
+    with_matched = eval_route_outcomes.build([row], trace_attempts=[later_matched], cutoff=cutoff)
+    with_fallback = eval_route_outcomes.build([row], trace_attempts=[later_matched_fallback], cutoff=cutoff)
+
+    assert with_unmatched == baseline
+    assert with_matched == baseline
+    assert with_fallback == baseline
+    for report in (baseline, with_unmatched, with_matched, with_fallback):
+        assert report.reconciliation.reconciled is True
+        assert report.overall.verified_deliveries == 1
+        assert report.overall.costs.distinct_attempts == 1
+        assert report.overall.costs.missing_execution_attempts == 0
+        assert report.overall.costs.cost_per_verified_delivery_usd == pytest.approx(1.0)
+        assert report.overall.costs.cost_per_verified_delivery_status == "measured"
+        assert report.overall.costs.tokens_per_verified_delivery == pytest.approx(100.0)
+        assert report.overall.costs.tokens_per_verified_delivery_status == "measured"
+
+
+def test_f12_in_window_trace_gaps_order_dedup_boundaries_and_undated_format():
+    cutoff = BASE_TS + 10 * DAY
+    row = _complete_row("1", cost_usd=1.0, tokens=100)
+    baseline = eval_route_outcomes.build([row], cutoff=cutoff)
+
+    in_window_unmatched = {
+        "project": REPO_A,
+        "ticket_id": "1",
+        "role": "review",
+        "attempt": 1,
+        "route": "missing-execution",
+        "at": cutoff - 10.0,
+    }
+    in_window_matched = {
+        "project": REPO_A,
+        "ticket_id": "1",
+        "role": "build",
+        "attempt": 1,
+        "route": "missing-execution",
+        "at": cutoff - 10.0,
+    }
+    later_review_2 = {
+        "project": REPO_A,
+        "ticket_id": "1",
+        "role": "review",
+        "attempt": 2,
+        "route": "missing-execution",
+        "at": cutoff + 10.0,
+    }
+    later_matched = {
+        "project": REPO_A,
+        "ticket_id": "1",
+        "role": "build",
+        "attempt": 1,
+        "route": "missing-execution",
+        "at": cutoff + 10.0,
+    }
+
+    for traces in (
+        [in_window_unmatched],
+        [in_window_matched],
+        [in_window_unmatched, later_review_2],
+        [later_review_2, in_window_unmatched],
+        [in_window_unmatched, later_matched],
+        [later_matched, in_window_unmatched],
+        [in_window_matched, later_review_2],
+        [later_review_2, in_window_matched],
+        [in_window_unmatched, dict(in_window_unmatched)],
+        [in_window_matched, dict(in_window_matched)],
+    ):
+        report = eval_route_outcomes.build([row], trace_attempts=traces, cutoff=cutoff)
+        assert report.reconciliation.reconciled is True
+        assert report.overall.verified_deliveries == 1
+        assert report.overall.costs.missing_execution_attempts == 1
+        assert report.overall.costs.cost_complete is False
+        assert report.overall.costs.tokens_complete is False
+        assert report.overall.costs.cost_per_verified_delivery_usd is None
+        assert report.overall.costs.cost_per_verified_delivery_status == "unavailable"
+        assert report.overall.costs.tokens_per_verified_delivery is None
+        assert report.overall.costs.tokens_per_verified_delivery_status == "unavailable"
+
+    assert eval_route_outcomes.build(
+        [row], trace_attempts=[in_window_unmatched, later_matched], cutoff=cutoff
+    ) == eval_route_outcomes.build(
+        [row], trace_attempts=[later_matched, in_window_unmatched], cutoff=cutoff
+    )
+
+    for ts_fields in (
+        {"at": cutoff},
+        {"started_at": cutoff},
+        {"finished_at": cutoff},
+        {"started_at": cutoff - 10.0, "finished_at": cutoff + 10.0},
+        {},
+    ):
+        trace_entry = {
+            "project": REPO_A,
+            "ticket_id": "1",
+            "role": "review",
+            "attempt": 1,
+            "route": "missing-execution",
+            **ts_fields,
+        }
+        report = eval_route_outcomes.build([row], trace_attempts=[trace_entry], cutoff=cutoff)
+        assert report.overall.costs.missing_execution_attempts == 1
+        assert report.overall.costs.cost_per_verified_delivery_usd is None
+        assert report.overall.costs.tokens_per_verified_delivery is None
+
+    wrapped_undated = eval_route_outcomes.build(
+        [row],
+        trace_attempts={
+            "project": REPO_A,
+            "attempts": [{"ticket_id": "1", "role": "review", "attempt": 1, "route": "missing-execution"}],
+        },
+        cutoff=cutoff,
+    )
+    assert wrapped_undated.overall.costs.missing_execution_attempts == 1
+    assert wrapped_undated.overall.costs.cost_per_verified_delivery_usd is None
+    assert wrapped_undated.overall.costs.tokens_per_verified_delivery is None
+
+    for post_ts_fields in (
+        {"at": eval_corpus._iso(cutoff + 10.0)},
+        {"started_at": cutoff + 10.0},
+        {"created_at": cutoff + 10.0},
+        {"finished_at": cutoff + 10.0},
+        {"completed_at": cutoff + 10.0},
+    ):
+        trace_entry = {
+            "project": REPO_A,
+            "ticket_id": "1",
+            "role": "review",
+            "attempt": 1,
+            "route": "missing-execution",
+            **post_ts_fields,
+        }
+        assert eval_route_outcomes.build([row], trace_attempts=[trace_entry], cutoff=cutoff) == baseline
