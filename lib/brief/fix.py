@@ -519,9 +519,10 @@ def render_fix_handoff(
     findings_url: str | None = None,
     decisions: Sequence[Ruling] = (),
     risks: Sequence[str] = (),
+    legacy: bool = False,
 ) -> str:
     delta = None
-    if fixes or receipts or reused_receipts:
+    if not legacy and (fixes or receipts or reused_receipts):
         from lib.handoff_check import HandoffDelta
 
         delta = HandoffDelta(
@@ -540,4 +541,5 @@ def render_fix_handoff(
         decisions=decisions,
         delta=delta,
         risks=risks,
+        legacy=legacy,
     )
