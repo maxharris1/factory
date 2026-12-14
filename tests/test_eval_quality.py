@@ -1,0 +1,137 @@
+import pytest
+
+from lib import eval_quality
+
+REPO = "acme/app"
+
+COHORT = {
+    "cutoff": "2026-12-01T00:00:00Z",
+    "maturity_seconds": 7 * 86400,
+    "records": [
+        {"id": f"{REPO}#1", "source": "revert", "expected": "reversion"},
+        {"id": f"{REPO}#2", "source": "main-fix", "expected": "verified-regression"},
+        {"id": f"{REPO}#3", "source": "regression-fix", "expected": "verified-regression"},
+        {"id": f"{REPO}#4", "source": "immature", "expected": "unadjudicated"},
+        {"id": f"{REPO}#5", "source": "undated", "expected": "unadjudicated"},
+        {"id": f"{REPO}#6", "source": "clean-shipped", "expected": None},
+        {"id": f"{REPO}#7", "source": "overruled-false-positive", "expected": None},
+    ],
+}
+
+
+def _finding(ticket: str, path: str, summary: str, outcome: str, **extra: object) -> dict:
+    return {"repo": REPO, "ticket": ticket, "path": path, "rule": "correctness", "summary": summary,
+            "outcome": outcome, **extra}
+
+
+FINDINGS = [
+    (_finding("10", "lib/a.py", "Off-by-one in loop at line 42", "fixed"), "genuine-defect"),
+    (_finding("11", "lib/b.py", "Missing test for the retry path", "overruled", adjudication="coverage"),
+     "coverage-dispute"),
+    (_finding("12", "lib/c.py", "Lock is never released", "overruled", adjudication="false-positive"),
+     "confirmed-false-positive"),
+    (_finding("13", "lib/d.py", "Token may leak into logs", "overruled"), "unadjudicated"),
+    (_finding("14", "lib/e.py", "Cache key ignores head", "open"), "unadjudicated"),
+]
+
+EVENTS = [
+    {"actor": "human", "kind": "decision", "repo": REPO, "ticket": "11", "subject": "overrule finding"},
+    {"actor": "human", "kind": "decision", "repo": REPO, "ticket": "11", "subject": "overrule finding"},
+    {"actor": "human", "kind": "answer", "repo": REPO, "ticket": "12", "subject": "scope question"},
+    {"actor": "bot", "kind": "answer", "repo": REPO, "ticket": "12", "subject": "scope question"},
+    {"actor": "bot", "kind": "decision", "repo": REPO, "ticket": "13", "subject": "another round"},
+    {"actor": "bot", "kind": "wake", "repo": REPO, "ticket": "13", "subject": "qa-failed"},
+    {"actor": "bot", "kind": "wake", "repo": REPO, "ticket": "13", "subject": "qa-failed"},
+    {"actor": "bot", "kind": "wake", "repo": REPO, "ticket": "13", "subject": "qa-failed"},
+    {"actor": "bot", "kind": "wake", "repo": REPO, "ticket": "14", "subject": "ci-failed"},
+]
+
+
+def test_labelled_fixture_separates_each_kind_of_evidence():
+    escapes = {record["id"]: eval_quality.escape_label(record) for record in COHORT["records"]}
+    findings = {finding["ticket"]: eval_quality.finding_label(finding) for finding, _ in FINDINGS}
+
+    assert escapes == {record["id"]: record["expected"] for record in COHORT["records"]}
+    assert findings == {finding["ticket"]: expected for finding, expected in FINDINGS}
+    assert set(escapes.values()) | set(findings.values()) == {*eval_quality.LABELS, None}
+
+
+def test_overrule_without_adjudication_is_not_a_false_positive():
+    assert eval_quality.finding_label(_finding("1", "x.py", "s", "overruled")) == "unadjudicated"
+
+
+def test_repeat_finding_keeps_identity_across_rounds_and_takes_latest_outcome():
+    first = _finding("10", "lib/a.py", "Off-by-one in loop at line 42 on abc1234", "open", round=1)
+    again = _finding("10", "lib/a.py", "off-by-one in  loop at line 57 on def5678", "fixed", round=2)
+    other = _finding("10", "lib/a.py", "Lock is never released", "open", round=1)
+
+    quality = eval_quality.build({}, [again, first, other], [])
+
+    assert eval_quality.finding_id(first) == eval_quality.finding_id(again) != eval_quality.finding_id(other)
+    assert quality.findings[eval_quality.finding_id(first)] == "genuine-defect"
+    assert quality.occurrences == {eval_quality.finding_id(first): 2, eval_quality.finding_id(other): 1}
+
+
+def test_overhead_counts_distinct_human_decisions_apart_from_bot_answers_and_repeat_wakes():
+    assert eval_quality.overhead(EVENTS) == eval_quality.Overhead(
+        human_decisions=2, bot_answers=2, wakes=4, repeated_wakes=2
+    )
+
+
+def test_rates_carry_adjudicated_denominator_and_maturity_window():
+    quality = eval_quality.build(COHORT, [finding for finding, _ in FINDINGS], EVENTS)
+    rates = {rate.name: rate for rate in quality.rates}
+
+    assert rates["escape rate"] == eval_quality.Rate("escape rate", 3, 5, 2, "estimated")
+    assert rates["false-positive rate"] == eval_quality.Rate("false-positive rate", 1, 3, 2, "estimated")
+    assert eval_quality.render(quality).splitlines() == [
+        "Escaped defects",
+        "  verified-regression: 2",
+        "  reversion: 1",
+        "  unadjudicated: 2",
+        "Review findings",
+        "  genuine-defect: 1",
+        "  coverage-dispute: 1",
+        "  confirmed-false-positive: 1",
+        "  unadjudicated: 2",
+        "  distinct: 5, repeats: 0",
+        "Rates",
+        "  escape rate: 60.0% (3/5 adjudicated, 2 unadjudicated; maturity 7d, cutoff 2026-12-01T00:00:00Z)"
+        " [estimated]",
+        "  genuine-defect rate: 33.3% (1/3 adjudicated, 2 unadjudicated; maturity 7d, cutoff 2026-12-01T00:00:00Z)"
+        " [estimated]",
+        "  false-positive rate: 33.3% (1/3 adjudicated, 2 unadjudicated; maturity 7d, cutoff 2026-12-01T00:00:00Z)"
+        " [estimated]",
+        "  coverage-dispute rate: 33.3% (1/3 adjudicated, 2 unadjudicated; maturity 7d, cutoff 2026-12-01T00:00:00Z)"
+        " [estimated]",
+        "Operator overhead",
+        "  human decisions: 2",
+        "  bot answers: 2",
+        "  wakes: 4 (2 repeated)",
+    ]
+
+
+def test_rate_status_is_measured_or_unavailable_by_what_was_adjudicated():
+    clean = {"records": [{"id": "a#1", "source": "clean-shipped"}]}
+    quality = eval_quality.build(clean, [_finding("1", "x.py", "s", "open")], [])
+    rates = {rate.name: rate for rate in quality.rates}
+
+    assert rates["escape rate"].status == "measured"
+    assert rates["escape rate"].value == 0
+    assert rates["false-positive rate"].status == "unavailable"
+    assert rates["false-positive rate"].value is None
+    assert "  false-positive rate: - (0/0 adjudicated, 1 unadjudicated;" in eval_quality.render(quality)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        lambda: eval_quality.escape_label({"source": "nope"}),
+        lambda: eval_quality.finding_label(_finding("1", "x.py", "s", "dismissed")),
+        lambda: eval_quality.finding_label(_finding("1", "x.py", "s", "overruled", adjudication="maybe")),
+        lambda: eval_quality.overhead([{"actor": "alien", "kind": "wake", "repo": REPO, "ticket": "1", "subject": ""}]),
+    ],
+)
+def test_unknown_values_are_refused(bad):
+    with pytest.raises(eval_quality.EvalQualityError):
+        bad()
