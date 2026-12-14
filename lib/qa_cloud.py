@@ -1559,7 +1559,8 @@ class QaWorker:
         view = None
         if manifest is not None:
             scoped = scope_for_lane(
-                manifest, lane=row.lane_id, run_id=row.run_id, runner=runner, origin="dispatched", env=self.environ,
+                manifest, lane=row.lane_id, run_id=row.run_id, runner=runner, origin="dispatched",
+                env=self.environ, queue_db=self.queue.path,
             )
             view = scoped.lane_view()
         scenarios = tuple(_scenario(plan.detail.live[item]) for item in row.scenarios)

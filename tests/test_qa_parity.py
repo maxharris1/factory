@@ -719,6 +719,53 @@ def test_scope_for_lane_refuses_scratch_aliasing_default_state(tmp_path: Path) -
         )
 
 
+@pytest.mark.parametrize(("variable", "value", "scratch"), [
+    ("ORCH_DB", "{home}/link/orch.db", "prod/lane"),
+    ("ORCH_DB", "{home}/link/orch.db", "link/lane"),
+    ("ORCH_STATE_DIR", "{home}/lane/state", "lane"),
+    ("ORCH_STATE_DIR", "~/prod", "prod/lane"),
+    ("ORCH_DB", "~/prod/orch.db", "prod/lane"),
+    ("ORCH_STATE_DIR", "{home}/other", ".local/state/factory/lane"),
+    ("ORCH_STATE_DIR", "{home}/other", "process/.local/state/factory/lane"),
+    ("ORCH_STATE_DIR", "{home}/other", "/srv/orch/lane"),
+])
+def test_scope_for_lane_refuses_production_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str, value: str, scratch: str,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "process"))
+    (tmp_path / "link").mkdir()
+    (tmp_path / "prod").mkdir()
+    (tmp_path / "prod/orch.db").touch()
+    (tmp_path / "link/orch.db").symlink_to(tmp_path / "prod/orch.db")
+    env = {"HOME": str(tmp_path), variable: value.format(home=tmp_path)}
+    job = ProbeJob("lane", "run", "local-docker", ())
+    resources = replace(_SCRATCH, paths=(str(tmp_path / scratch),))
+    manifest = build_manifest(job, Observations((), (), (), True, ()), (), scratch=resources)
+    with pytest.raises(ValueError, match="overlaps production state"):
+        scope_for_lane(manifest, lane="lane", run_id="run", runner=job.runner, origin="rehearsal", env=env)
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_worker_refuses_production_overlap_without_orch_db(tmp_path: Path, symlink: bool) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    if symlink:
+        (tmp_path / "orch.db").symlink_to(state / "orch.db")
+    lab = Lab(tmp_path if symlink else state, lanes=1)
+    lab.worker.environ = {"HOME": str(tmp_path / "home")}
+
+    def manifest(plan: RunPlan, row: LaneRow, runner: str) -> EnvironmentManifest:
+        scratch = ScratchResources(row.lane_id, row.run_id, (str(state / row.lane_id / "fixture.db"),))
+        return replace(_dispatched_manifest(plan, row, runner), scratch=scratch)
+
+    lab.worker.environment_manifest = manifest
+    lab.enqueue(ids=1)
+    lab.tick(3)
+    assert lab.launched() == []
+    assert lab.lanes()[0][3:5] == ("gap", "launch-failed:ValueError")
+    assert lab.header()["result"] == "BLOCKED"
+
+
 def test_rehearsal_manifest_is_refused_on_a_dispatched_lane(tmp_path: Path) -> None:
     lab = Lab(tmp_path, lanes=1)
     lab.worker.environment_manifest = lambda *args: replace(_dispatched_manifest(*args), origin="rehearsal")

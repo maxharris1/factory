@@ -9,7 +9,7 @@ from typing import Literal, get_args
 from lib import qa_capabilities as caps
 from lib.factory_md import QA_RUNNERS, QaConfig
 from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, Capability
-from lib.qa_env import default_orch_db
+from lib.qa_env import DEFAULT_STATE_REL, _expand_path, _home_dir, default_orch_db
 from lib.qa_observations import DETAIL_CAP, Observations, ProbeJob
 from lib.qa_runners import claude_cloud, cursor_cloud, local_docker
 from lib.redact import redact
@@ -141,9 +141,26 @@ class EnvironmentManifest:
         }
 
 
+def _production_state_dirs(env: Mapping[str, str], queue_db: Path | None) -> set[Path]:
+    databases = {
+        _expand_path(default_orch_db(env), env),
+        _home_dir(env) / DEFAULT_STATE_REL / "orch.db",
+        Path.home() / DEFAULT_STATE_REL / "orch.db",
+    }
+    if env.get("ORCH_DB"):
+        databases.add(_expand_path(env["ORCH_DB"], env))
+    if queue_db is not None:
+        databases.add(queue_db)
+
+    roots = {Path("/srv/orch")}
+    for db in databases:
+        roots.update((db.parent, db.resolve().parent))
+    return {path for root in roots for path in (Path(os.path.abspath(root)), root.resolve())}
+
+
 def scope_for_lane(
     manifest: EnvironmentManifest, *, lane: str, run_id: str, runner: str, origin: ManifestOrigin,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None, queue_db: Path | None = None,
 ) -> EnvironmentManifest:
     if (manifest.lane, manifest.run_id, manifest.runner) != (lane, run_id, runner):
         raise ValueError("manifest belongs to another lane, run or runner")
@@ -152,15 +169,13 @@ def scope_for_lane(
     if manifest.scratch is None:
         raise ValueError("manifest has no scratch resources")
     _check_scratch(manifest.scratch, lane, run_id)
-    env = os.environ if env is None else env
-    state_dirs = {Path(default_orch_db(env)).parent}
-    if env.get("ORCH_DB"):
-        state_dirs.add(Path(env["ORCH_DB"]).parent)
+    state_dirs = _production_state_dirs(os.environ if env is None else env, queue_db)
     for raw in manifest.scratch.paths:
         path = Path(raw)
         resolved = path.resolve()
         if lane not in resolved.parts or any(
-            path.is_relative_to(root.absolute()) or resolved.is_relative_to(root.resolve()) for root in state_dirs
+            candidate.is_relative_to(root) or root.is_relative_to(candidate)
+            for candidate in (path, resolved) for root in state_dirs
         ):
             raise ValueError("scratch path leaves the lane or overlaps production state")
     return manifest
