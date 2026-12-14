@@ -29,9 +29,11 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.factory_md import effective_estimate, padded_estimate, padding_text
-from lib.feeder_gates import FILE_PATH, matches_at_or_under, parse_gate_lines, path_tokens
+from lib.feeder_gates import FILE_PATH, matches_at_or_under, parse_gate_lines, path_matches, path_tokens
 from lib.followups import (
     SplitPart,
+    _split_write_set,
+    _ungated,
     approved_design_refs,
     proposed_split,
     split_comment,
@@ -162,7 +164,10 @@ def _parent_design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
     return approved_design_refs(ref for ref in raw if design_ref_ok(ref))
 
 
-def _parent_contract(ticket: TrackedTicket) -> tuple[tuple[str, ...], tuple[str, ...], frozenset[str]]:
+_ParentContract = tuple[tuple[str, ...], tuple[str, ...], frozenset[str]]
+
+
+def _parent_contract(ticket: TrackedTicket) -> _ParentContract:
     from lib.feeder import parse_intake
 
     body = ticket.issue_body
@@ -177,6 +182,7 @@ def _parent_contract(ticket: TrackedTicket) -> tuple[tuple[str, ...], tuple[str,
 def _render_split_child(
     ticket: TrackedTicket,
     *,
+    contract: _ParentContract,
     plan_url: str,
     comment_id: str,
     number: int,
@@ -185,7 +191,7 @@ def _render_split_child(
     journeys: tuple[Journey, ...],
     design_refs: tuple[str, ...],
 ) -> tuple[str, str]:
-    goal, out_of_scope, touches = _parent_contract(ticket)
+    goal, out_of_scope, touches = contract
     return split_issue(
         _split_issue_number(ticket),
         plan_url,
@@ -865,6 +871,27 @@ def _unowned(plan: QaPlan, children: Collection[QaPlan | None]) -> tuple[QaCheck
     return None
 
 
+def _child_contract_defect(
+    contract: _ParentContract, number: int, part: SplitPart, child: IntakeTemplate, body: str
+) -> str | None:
+    goal, out_of_scope, touches = contract
+    if touches:
+        for path in part.touches or ():
+            if not path_matches(touches, path):
+                return f"unverified-write-path: {path}"
+        actual = parse_gate_lines(body, "").touches
+        if not actual:
+            return f"missing-write-paths: part {number}"
+        if actual != set(_split_write_set(part, touches)):
+            return "contract-mismatch: write paths"
+    expected_goal = (part.goal,) if part.goal else _ungated(goal)
+    if child.goal != expected_goal:
+        return "contract-mismatch: goal"
+    if child.out_of_scope != _ungated(out_of_scope):
+        return "contract-mismatch: out of scope"
+    return None
+
+
 def _intake_split(
     ticket: TrackedTicket,
     plan_text: str,
@@ -879,6 +906,7 @@ def _intake_split(
         return ()
     journeys = split_journeys(parts, _parent_journeys(ticket))
     design_refs = _parent_design_refs(ticket)
+    contract = _parent_contract(ticket)
     children: list[tuple[IntakeTemplate, str]] = []
     for number, part in enumerate(parts, 1):
         if unapproved := unapproved_design_refs(part, design_refs):
@@ -892,6 +920,7 @@ def _intake_split(
             return ()
         _, body = _render_split_child(
             ticket,
+            contract=contract,
             plan_url=plan_url,
             comment_id=comment_id,
             number=number,
@@ -904,14 +933,16 @@ def _intake_split(
         if child.defects:
             codes = ", ".join(defect.code for defect in child.defects)
             reasons = "; ".join(defect.reason for defect in child.defects)
+            defect = f"{codes}: {reasons}"
         elif child.criteria != part.criteria:
-            codes = "criteria-mismatch"
-            reasons = f"expected {len(part.criteria)} criteria, intake read {len(child.criteria)}"
+            defect = f"criteria-mismatch: expected {len(part.criteria)} criteria, intake read {len(child.criteria)}"
         else:
+            defect = _child_contract_defect(contract, number, part, child, body)
+        if defect is None:
             children.append((child, body))
             continue
         print(
-            f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split part {number} rejected: {codes}: {reasons}",
+            f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split part {number} rejected: {defect}",
             file=sys.stderr,
             flush=True,
         )
@@ -1505,9 +1536,11 @@ class PlanCoordinator:
             numbers: list[int] = []
             journeys = split_journeys(parts, _parent_journeys(ticket))
             design_refs = _parent_design_refs(ticket)
+            contract = _parent_contract(ticket)
             for number, (part, depends) in enumerate(zip(parts, split_dependencies(parts)), 1):
                 title, body = _render_split_child(
                     ticket,
+                    contract=contract,
                     plan_url=plan_url,
                     comment_id=comment_id,
                     number=number,

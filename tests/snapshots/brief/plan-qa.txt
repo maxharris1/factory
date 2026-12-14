@@ -3,7 +3,7 @@
 
 ## Goal
 You are Claude Bot (claude-bot). `orch wait claude-bot --autostart` claimed this job and started you under `orch job run`. Nobody will message you while this job runs: this brief is the whole hand-off. Where this brief and the router skill or pstack differ, this brief wins.
-Plan ticket 42 on PR #42: map every acceptance criterion to work and a proof.
+Plan ticket 42 on PR #42.
 
 ## Method
 Follow the router in Skills below.
@@ -13,7 +13,7 @@ QA runs the brief's `### QA journeys` with `verify-cleffy` against its `### QA c
 This PR adds each `new:` journey to the feature map. Map each as work:
 - `new:start-free`: add `features/start-free.md` in the `verify-cleffy` skill's folder, shaped like the map's other files, and its row in `features/README.md` in the `verify-cleffy` skill's folder.
 3. Estimate all added and deleted lines in all files: production code, tests, test fixtures, snapshots, and docs. Put `Estimate: <n>` on its own line in the plan body before any `## Proposed split`. `orch job done` requires it.
-4. The size check multiplies the estimate by 1.6 and rounds up. Above 400 lines or 5 criteria, add a `## Proposed split` with a `### <title>` block per part. Under each: its criteria as `- ac-<n>: ...` lines copied word for word, keeping each `ac-<n>` id, `qa(<journey>):` tag, targeted journey, file or command, and named test or obligation; `Estimate: <n>`; and one `Depends on: part <i>, <k>` line naming every part it needs, or `Depends on: none`. With GitHub tickets and an intake label, the dispatcher files each parsed part as a ticket and the parent issue closes when its last part merges. Otherwise the plan waits for Max. Neither starts the build.
+4. The size check multiplies the estimate by 1.6 and rounds up. Above 400 lines or 5 criteria, add a `## Proposed split` with a `### <title>` block per part. Under each: its criteria as `- ac-<n>: ...` lines copied word for word, keeping each `ac-<n>` id, `qa(<journey>):` tag, targeted journey, file or command, and named test or obligation; `Estimate: <n>`; and one `Depends on: part <i>, <k>` line naming every part it needs, or `Depends on: none`. If the parent has `Touches:`, filing requires a matching write path per part. Optional `Touches: <paths>` lines may list only matching paths. With GitHub tickets and an intake label, the dispatcher files each parsed part as a ticket and the parent issue closes when its last part merges. Otherwise the plan waits for Max. Neither starts the build.
 5. Post the plan handoff below with `round=1/2`: `ac=met` when every criterion is mapped, else `ac=unmet unsat=<ac-n>` naming the unmapped one; omit `unsat=` otherwise.
 Title the PR with the source issue, then a Conventional Commits title: `#<issue>: type(scope): subject` (the issue's number, not the PR's), or `<KEY>: type(scope): subject` for a Linear ticket. Fix any other title with `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh pr edit --title`.
 If the ticket lists a dependency that has not merged, post `questions` before any work.
@@ -84,7 +84,7 @@ Post exactly one handoff comment on PR #42 as a PR issue comment (not a review, 
 
 <!-- orch:v1 kind=plan from=claude-bot role=builder ac=<met|unmet> round=1/2 unsat=<id> -->
 
-Then plain prose for people and agents: The plan itself: the `Estimate: <n>` line, the criterion-to-work map with each criterion's proof, and any proposed split, in at most 60,000 characters. If a product question blocks the work, post a questions handoff instead (`<!-- orch:v1 kind=questions from=claude-bot role=builder -->`, then the question); it is this job's handoff.
+Then plain prose for people and agents: The plan and any proposed split in at most 60,000 characters. If a product question blocks the work, post a questions handoff instead (`<!-- orch:v1 kind=questions from=claude-bot role=builder -->`, then the question); it is this job's handoff.
 
 Write the comment to `handoff.md` (never commit that file) and post it with this command, which prints the new comment's id:
 
@@ -135,7 +135,7 @@ Ship: `ship: merge`, `finish_line: merge`. After an APPROVE of the covered head 
 
 ## Goal
 You are Claude Bot (claude-bot). `orch wait claude-bot --autostart` claimed this job and started you under `orch job run`. Nobody will message you while this job runs: this brief is the whole hand-off. Where this brief and the router skill or pstack differ, this brief wins.
-Plan ticket 42 on PR #42: map every acceptance criterion to work and a proof.
+Plan ticket 42 on PR #42.
 
 ## Method
 Follow the router in Skills below.
@@ -145,7 +145,7 @@ QA runs the brief's `### QA journeys` with `verify-cleffy` against its `### QA c
 This PR adds each `new:` journey to the feature map. Map each as work:
 - `new:start-free`: add `features/start-free.md` in the `verify-cleffy` skill's folder, shaped like the map's other files, and its row in `features/README.md` in the `verify-cleffy` skill's folder.
 3. Estimate all added and deleted lines in all files: production code, tests, test fixtures, snapshots, and docs. Put `Estimate: <n>` on its own line in the plan body before any `## Proposed split`. `orch job done` requires it.
-4. The size check multiplies the estimate by 1.6 and rounds up. Above 400 lines or 5 criteria, add a `## Proposed split` with a `### <title>` block per part. Under each: its criteria as `- ac-<n>: ...` lines copied word for word, keeping each `ac-<n>` id, `qa(<journey>):` tag, targeted journey, file or command, and named test or obligation; `Estimate: <n>`; and one `Depends on: part <i>, <k>` line naming every part it needs, or `Depends on: none`. With GitHub tickets and an intake label, the dispatcher files each parsed part as a ticket and the parent issue closes when its last part merges. Otherwise the plan waits for Max. Neither starts the build.
+4. The size check multiplies the estimate by 1.6 and rounds up. Above 400 lines or 5 criteria, add a `## Proposed split` with a `### <title>` block per part. Under each: its criteria as `- ac-<n>: ...` lines copied word for word, keeping each `ac-<n>` id, `qa(<journey>):` tag, targeted journey, file or command, and named test or obligation; `Estimate: <n>`; and one `Depends on: part <i>, <k>` line naming every part it needs, or `Depends on: none`. If the parent has `Touches:`, filing requires a matching write path per part. Optional `Touches: <paths>` lines may list only matching paths. With GitHub tickets and an intake label, the dispatcher files each parsed part as a ticket and the parent issue closes when its last part merges. Otherwise the plan waits for Max. Neither starts the build.
 5. Post the plan handoff below with `round=1/2`: `ac=met` when every criterion is mapped, else `ac=unmet unsat=<ac-n>` naming the unmapped one; omit `unsat=` otherwise.
 Title the PR with the source issue, then a Conventional Commits title: `#<issue>: type(scope): subject` (the issue's number, not the PR's), or `<KEY>: type(scope): subject` for a Linear ticket. Fix any other title with `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh pr edit --title`.
 If the ticket lists a dependency that has not merged, post `questions` before any work.
@@ -216,7 +216,7 @@ Post exactly one handoff comment on PR #42 as a PR issue comment (not a review, 
 
 <!-- orch:v1 kind=plan from=claude-bot role=builder ac=<met|unmet> round=1/2 unsat=<id> -->
 
-Then plain prose for people and agents: The plan itself: the `Estimate: <n>` line, the criterion-to-work map with each criterion's proof, and any proposed split, in at most 60,000 characters. If a product question blocks the work, post a questions handoff instead (`<!-- orch:v1 kind=questions from=claude-bot role=builder -->`, then the question); it is this job's handoff.
+Then plain prose for people and agents: The plan and any proposed split in at most 60,000 characters. If a product question blocks the work, post a questions handoff instead (`<!-- orch:v1 kind=questions from=claude-bot role=builder -->`, then the question); it is this job's handoff.
 
 Write the comment to `handoff.md` (never commit that file) and post it with this command, which prints the new comment's id:
 

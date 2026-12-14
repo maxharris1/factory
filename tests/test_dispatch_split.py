@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import lib.dispatch
+import lib.dispatch.plan as dispatch_plan
 import lib.dispatcher
 from lib.dispatcher import Dispatcher
 from lib.dispatch.qa import _design_refs as qa_design_refs
@@ -1449,12 +1450,12 @@ def test_refiling_same_design_plan_preserves_markers_dependencies_and_single_hea
     [
         ("lib/a.py, lib/b.py", "lib/a.py", ({"lib/a.py"}, {"lib/b.py"})),
         ("lib/qa/, lib/b.py", "lib/qa/fixture.py", ({"lib/qa/fixture.py"}, {"lib/b.py"})),
-        ("lib/qa/, lib/b.py", "lib/other.py", (set(), {"lib/b.py"})),
+        ("lib/qa/, lib/b.py", "lib/other.py", None),
     ],
     ids=["file", "directory", "outside-directory"],
 )
 def test_read_only_anchor_and_sibling_only_file_are_not_path_locks(
-    tmp_path: Path, parent_touches: str, first_names: str, expected: tuple[set[str], set[str]]
+    tmp_path: Path, parent_touches: str, first_names: str, expected: tuple[set[str], set[str]] | None
 ) -> None:
     parent_body = (
         f"Risk: low\nPlan first: yes\nDepends on: none\nTouches: {parent_touches}\n\n"
@@ -1471,7 +1472,12 @@ def test_read_only_anchor_and_sibling_only_file_are_not_path_locks(
     )
     flow = DesignSplitFlow(tmp_path / "split", issue_body=parent_body)
 
-    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    outcome = flow.plan("500", "ac=met", estimated(300, split_plan))
+    if expected is None:
+        assert outcome == "waiting-max-size"
+        assert flow.actions.issues == {}
+        return
+    assert outcome == "auto-split"
     locks = tuple(
         set(parse_gate_lines(body, "owner/repo").touches) for _, body, _ in flow.actions.issues.values()
     )
@@ -1516,6 +1522,23 @@ Depends on: part 1
 """
 
 
+SPLIT_4874_WITH_PATHS = SPLIT_4874 + "Touches: lib/qa_fixture_db.py, tests/test_qa_fixture_db.py\n"
+
+
+def test_4874_replay_part_without_write_paths_parks_before_filing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    flow = DesignSplitFlow(tmp_path / "missing", issue_body=PARENT_4874)
+    assert flow.plan("500", "ac=met", estimated(440, SPLIT_4874)) == "waiting-max-size"
+    assert flow.actions.issues == {}
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert "missing-write-paths: part 2" in capsys.readouterr().err
+
+    corrected = DesignSplitFlow(tmp_path / "corrected", issue_body=PARENT_4874)
+    assert corrected.plan("500", "ac=met", estimated(440, SPLIT_4874_WITH_PATHS)) == "auto-split"
+    assert list(corrected.actions.issues) == [300, 301]
+
+
 @pytest.mark.parametrize("source", ["issue", "brief"])
 def test_4874_replay_child_carries_goal_exclusions_and_write_set(tmp_path: Path, source: str) -> None:
     parent = parse_intake(PARENT_4874, ())
@@ -1526,10 +1549,10 @@ def test_4874_replay_child_carries_goal_exclusions_and_write_set(tmp_path: Path,
         flow = DesignSplitFlow(tmp_path / "split", issue_body=None)
         flow.brief_body = _child_feeder_brief(flow.factory, 1117, "Fixture", PARENT_4874)
 
-    assert flow.plan("500", "ac=met", estimated(440, SPLIT_4874)) == "auto-split"
+    assert flow.plan("500", "ac=met", estimated(440, SPLIT_4874_WITH_PATHS)) == "auto-split"
     assert list(flow.actions.issues) == [300, 301]
     locks = []
-    for (_, body, _), part in zip(flow.actions.issues.values(), split_parts(SPLIT_4874)):
+    for (_, body, _), part in zip(flow.actions.issues.values(), split_parts(SPLIT_4874_WITH_PATHS)):
         child = parse_intake(body, ("factory:ready",))
         assert child.defects == (), body
         assert child.criteria == part.criteria
@@ -1538,7 +1561,7 @@ def test_4874_replay_child_carries_goal_exclusions_and_write_set(tmp_path: Path,
         touches = set(parse_gate_lines(body, "owner/repo").touches)
         assert touches <= parent_touches
         locks.append(touches)
-    assert locks == [parent_touches, set()]
+    assert locks == [parent_touches, parent_touches]
 
 
 def _split_locks(tmp_path: Path, parent_body: str, split_plan: str) -> tuple[set[str], ...]:
@@ -1555,6 +1578,88 @@ def _two_part_plan(first: str, second: str) -> str:
         f"### First half\n{first}\nDepends on: none\nEstimate: 150\n\n"
         f"### Second half\n{second}\nDepends on: part 1\nEstimate: 150\n"
     )
+
+
+def test_validation_and_filing_render_the_same_child_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flow = DesignSplitFlow(tmp_path, issue_body=PARENT_4874)
+    flow.actions = RecordingActions()
+    flow.dispatcher.review_actions = flow.actions
+    render = dispatch_plan._render_split_child
+    rendered = set()
+
+    def record(*args, **kwargs):
+        title, body = render(*args, **kwargs)
+        if not kwargs["depends_on"]:
+            rendered.add(body)
+        return title, body
+
+    monkeypatch.setattr(dispatch_plan, "_render_split_child", record)
+    plan = SPLIT_4874_WITH_PATHS + "Goal: Restore the fixture.\n"
+    assert flow.plan("500", "ac=met", estimated(440, plan)) == "auto-split"
+    first, second = (body for _, body, _ in flow.actions.issues.values())
+    assert parse_intake(second, ()).goal == ("Restore the fixture.",)
+    assert "Depends on: #300\n" in second
+    assert rendered == {first, second.replace("Depends on: #300\n", "Depends on: none\n")}
+
+
+@pytest.mark.parametrize("field", ["Ship both halves.", "Other changes.", "lib/a.py"])
+def test_changed_child_contract_parks_before_filing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], field: str
+) -> None:
+    parent = "Touches: lib/\n\n## Goal\nShip both halves.\n\n## Out of scope\n- Other changes.\n"
+    flow = DesignSplitFlow(tmp_path, issue_body=parent)
+    plan = _two_part_plan("- ac-1: Write A.\nTouches: lib/a.py", "- ac-2: Write B.\nTouches: lib/b.py")
+    render = dispatch_plan._render_split_child
+
+    def changed(*args, **kwargs):
+        title, body = render(*args, **kwargs)
+        return title, body.replace(field, "lib/b.py")
+
+    monkeypatch.setattr(dispatch_plan, "_render_split_child", changed)
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "waiting-max-size"
+    assert flow.actions.issues == {}
+    assert "contract-mismatch" in capsys.readouterr().err
+
+
+def test_legacy_parent_without_touches_goal_or_exclusions_renders_unchanged_child(tmp_path: Path) -> None:
+    flow = DesignSplitFlow(tmp_path, issue_body="Risk: high\nPlan first: yes\nDepends on: none\n")
+    plan = _two_part_plan("- ac-1: Write A.", "- ac-2: Write B.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert [body for _, body, _ in flow.actions.issues.values()] == [
+        "Split from #1117 (plan https://github.com/owner/repo/pull/42#issuecomment-500).\n\n"
+        "Risk: high\nPlan first: no\nDepends on: none\nConflicts with: none\n\n"
+        "## Acceptance criteria\n\n- ac-1: Write A.\n\nEstimate: 150\n\n<!-- orch-split plan=500 part=1 -->",
+        "Split from #1117 (plan https://github.com/owner/repo/pull/42#issuecomment-500).\n\n"
+        "Risk: high\nPlan first: no\nDepends on: #300\nConflicts with: none\n\n"
+        "## Acceptance criteria\n\n- ac-2: Write B.\n\nEstimate: 150\n\n<!-- orch-split plan=500 part=2 -->",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("parent", "paths", "outside"),
+    [
+        ("lib/a.py, lib/b.py", "lib/a.py, lib/c.py", "lib/c.py"),
+        ("lib/", "docs/x.md", "docs/x.md"),
+        ("lib/", "lib/a.py", None),
+    ],
+)
+def test_part_touches_outside_parent_touches_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], parent: str, paths: str, outside: str | None
+) -> None:
+    flow = DesignSplitFlow(tmp_path, issue_body=f"Touches: {parent}\n")
+    plan = _two_part_plan(f"- ac-1: Write A.\nTouches: {paths}", "- ac-2: Write B.\nTouches: lib/b.py")
+    outcome = flow.plan("500", "ac=met", estimated(300, plan))
+    if outside is None:
+        assert outcome == "auto-split"
+        assert list(flow.actions.issues) == [300, 301]
+        assert parse_gate_lines(flow.actions.issues[300][1], "owner/repo").touches == {"lib/a.py"}
+    else:
+        assert outcome == "waiting-max-size"
+        assert flow.actions.issues == {}
+        assert flow.state()["workflow_state"] == "waiting-max"
+        assert f"unverified-write-path: {outside}" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
