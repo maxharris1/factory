@@ -265,8 +265,8 @@ def qa_rows(predecessor):
             assert "Never edit, commit or push" in brief and "Never post an `orch:v1` comment" in brief
             assert "read-only diagnostics only, never as input" in parts["Driving"]
             assert "judge it only by its pass test" in parts["Scenarios are fixed"]
-            scenarios = json.loads(json.dumps(facts.scenarios, default=asdict))
-            assert fenced_json(parts["Scenarios are fixed"]) == scenarios
+            scenarios = [{k: v for k, v in asdict(s).items() if k != "target"} for s in facts.scenarios]
+            assert fenced_json(parts["Scenarios are fixed"]) == json.loads(json.dumps(scenarios))
             assert "needs-human" in parts["What cannot be driven"]
             assert "saved artifact" in parts["Blocking bar"]
             if not predecessor:
