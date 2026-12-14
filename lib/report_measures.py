@@ -36,6 +36,7 @@ _TABLES = (
     "handled_times",
     "tracked_tickets",
     "ticket_state",
+    "ticket_sources",
     "jobs",
     "job_telemetry",
     "ci_job_history",
@@ -393,6 +394,7 @@ def _flow_window(
 
 WORK_MEASURES = ("rounds", "retries", "active_seconds", "queue_seconds")
 ADMINISTRATIVE = frozenset({"split-parent", "abandoned"})
+_NON_DELIVERY_STATES = frozenset({"abandoned", "refused"})
 
 
 class _Attempt(NamedTuple):
@@ -400,6 +402,7 @@ class _Attempt(NamedTuple):
     attempt: int | None
     created: float
     brief: str | None
+    source: str | None
 
 
 class _Outcome(NamedTuple):
@@ -415,15 +418,18 @@ def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWi
     ships = ship_times(moves)
     states = {key: rows[-1][0] for key, rows in moves.items()} | _current_states(connection, schema)
     attempts = _attempts(connection, schema)
-    issues, work_types, administrative = _feeder_issues(connection, schema)
+    feeder_issues, work_types, administrative, feeder_split_parents = _feeder_issues(connection, schema)
+    job_sources = {attempt.key: attempt.source for attempt in attempts.values() if attempt.source is not None}
+    issues = job_sources | _ticket_sources(connection, schema) | feeder_issues
     unsettled = _unsettled_splits(connection, schema)
     parents = {
-        (attempt.key[0], issues[attempt.key]): str(parent)
+        (attempt.key[0], issue): str(parent)
         for attempt in attempts.values()
-        if attempt.key in issues
-        and attempt.brief is not None
+        if attempt.brief is not None
         and (parent := split_parent(_ticket_block(attempt.brief) or "")) is not None
+        and (issue := issues.get(attempt.key, attempt.key[1])) != str(parent)
     }
+    split_parents = feeder_split_parents | {(repo, parent) for (repo, _), parent in parents.items()}
     outcomes: dict[str, _Outcome] = {}
     for key in sorted({*moves, *states, *(attempt.key for attempt in attempts.values())}):
         repo, root = key[0], issues.get(key, key[1])
@@ -443,15 +449,29 @@ def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWi
     rows = []
     for name, outcome in sorted(outcomes.items()):
         jobs = [job for key in outcome.keys for job in by_ticket.get(key, [])]
+        by_issue: dict[Key, list[Key]] = {}
+        for key in outcome.keys:
+            by_issue.setdefault((outcome.repo, issues.get(key, key[1])), []).append(key)
         open_keys = [
             key
             for key in outcome.keys
             if key not in ships
             and not shipped(key[0], states.get(key, ""))
             and states.get(key) not in TERMINAL_STATES
+            and not (states.get(key) is None and (outcome.repo, issues.get(key, key[1])) in split_parents)
         ]
-        delivered = [ships[key] for key in outcome.keys if key in ships and key not in administrative]
-        if open_keys or (outcome.repo, outcome.root) in unsettled:
+        delivered_keys = {
+            key
+            for key in outcome.keys
+            if key in ships and key not in administrative and states.get(key) not in _NON_DELIVERY_STATES
+        }
+        delivered = [ships[key] for key in delivered_keys]
+        required_issues = [issue for issue in by_issue if issue not in split_parents]
+        all_required_delivered = bool(required_issues) and all(
+            any(key in delivered_keys for key in by_issue[issue]) for issue in required_issues
+        )
+        outcome_unsettled = any(issue in unsettled for issue in {(outcome.repo, outcome.root), *by_issue})
+        if open_keys or outcome_unsettled or (delivered and not all_required_delivered):
             status = "incomplete"
         else:
             status = "delivered" if delivered else "abandoned"
@@ -545,6 +565,25 @@ def _current_states(connection: sqlite3.Connection, schema: Schema) -> dict[Key,
     }
 
 
+def _source_issue(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    issue = value.strip().removeprefix("#")
+    return issue or None
+
+
+def _ticket_sources(connection: sqlite3.Connection, schema: Schema) -> dict[Key, str]:
+    if not _has(schema, ticket_sources={"repo", "ticket_id", "source"}):
+        return {}
+    found: dict[Key, str] = {}
+    for repo, ticket_id, source in connection.execute(
+        "SELECT lower(repo), ticket_id, source FROM ticket_sources WHERE source IS NOT NULL"
+    ):
+        if (issue := _source_issue(source)) is not None:
+            found[(repo, str(ticket_id))] = issue
+    return found
+
+
 def _attempts(connection: sqlite3.Connection, schema: Schema) -> dict[str, _Attempt]:
     if not _has(schema, jobs={"id", "repo", "ticket_id", "action", "state", "created_at", "detail"}):
         return {}
@@ -554,32 +593,38 @@ def _attempts(connection: sqlite3.Connection, schema: Schema) -> dict[str, _Atte
         f"SELECT id, lower(repo), ticket_id, action, {attempt}, epoch(created_at), detail FROM jobs "
         "ORDER BY created_at, id"
     ):
-        brief = None
-        if action in ("plan", "build"):
-            data = job_detail.as_object(job_detail.load_row(connection, job_id, detail))
-            brief = data.get("brief_text") if data else None
-        found[str(job_id)] = _Attempt((repo, str(ticket_id)), number, created, brief if isinstance(brief, str) else None)
+        raw = job_detail.load_row(connection, job_id, detail) if action in ("plan", "build") else detail
+        data = job_detail.as_object(raw)
+        brief = data.get("brief_text") if data and action in ("plan", "build") else None
+        source = _source_issue(data.get("source_issue")) if data else None
+        found[str(job_id)] = _Attempt(
+            (repo, str(ticket_id)), number, created, brief if isinstance(brief, str) else None, source
+        )
     return found
 
 
 def _feeder_issues(
     connection: sqlite3.Connection, schema: Schema
-) -> tuple[dict[Key, str], dict[Key, str], set[Key]]:
+) -> tuple[dict[Key, str], dict[Key, str], set[Key], set[Key]]:
     if not _has(schema, feeder_items={"repo", "issue", "ticket_id", "bug"}):
-        return {}, {}, set()
+        return {}, {}, set(), set()
     state = "state" if "state" in schema["feeder_items"] else "NULL"
     issues: dict[Key, str] = {}
     work_types: dict[Key, str] = {}
     administrative: set[Key] = set()
+    split_parents: set[Key] = set()
     for repo, issue, ticket_id, bug, item_state in connection.execute(
         f"SELECT lower(repo), issue, ticket_id, bug, {state} FROM feeder_items"
     ):
-        work_types[(repo, str(issue))] = "bug-fix" if bug else "feature"
+        issue_key = (repo, str(issue))
+        work_types[issue_key] = "bug-fix" if bug else "feature"
+        if item_state == "split-parent":
+            split_parents.add(issue_key)
         if ticket_id is not None:
             issues[(repo, str(ticket_id))] = str(issue)
             if item_state in ADMINISTRATIVE:
                 administrative.add((repo, str(ticket_id)))
-    return issues, work_types, administrative
+    return issues, work_types, administrative, split_parents
 
 
 def _unsettled_splits(connection: sqlite3.Connection, schema: Schema) -> set[Key]:
