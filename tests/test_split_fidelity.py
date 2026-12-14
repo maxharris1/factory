@@ -272,3 +272,40 @@ def test_part_section_replaces_parents():
     assert "## Context & Anchors\n\n> mine\n\n" in body
     assert _defuse_gate_lines(ANCHORS) not in body
     assert _defuse_gate_lines(DESIGN) in body and _defuse_gate_lines(CONTRACTS) in body
+
+
+def test_design_within_section_budget_is_kept_when_the_others_are_noted():
+    _, body = _slice(_spec_parent("d" * 8_900, "b" * 2_600, "c" * 2_500))
+    assert f"## Design & UX Specification\n\n> {'d' * 8_900}\n\n" in body
+    assert "(Behavioral Contracts & Invariants is in the parent ticket #5445)" in body
+    assert "(Context & Anchors is in the parent ticket #5445)" in body
+
+
+def test_a_noted_section_keeps_its_heading_so_it_never_joins_the_goal():
+    plan = SPEC_PLAN.replace("Scope: the widget's header in `lib/a.py`.\n", "")
+    _, body = _slice(_spec_parent("d" * 9_100, "", ""), plan)
+    assert "## Design & UX Specification\n\n(Design & UX Specification is in the parent ticket #5445)\n\n" in body
+    assert parse_intake(body, ()).goal == ("Ship the widget.",)
+
+
+def test_noted_section_without_scope_files_both_slices(tmp_path):
+    flow = DesignSplitFlow(tmp_path, issue_body=_spec_parent("d" * 9_100, "", ""))
+    plan = _two_part_plan("- ac-1: Write A in `lib/a.py`.", "- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert len(flow.actions.issues) == 2
+
+
+def test_split_whose_slice_cannot_fit_the_feeder_cap_is_rejected(tmp_path):
+    flow = DesignSplitFlow(tmp_path, issue_body=_spec_parent("abc", "def", "ghi", goal="g" * 19_540))
+    plan = _two_part_plan("Scope: A.\n- ac-1: Write A in `lib/a.py`.", "Scope: B.\n- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) != "auto-split"
+    assert flow.actions.issues == {}
+
+
+def test_part_section_inside_a_fence_still_replaces_the_parents():
+    plan = SPEC_PLAN.replace(
+        "### Second half", "#### Design & UX Specification\n\n~~~text\nClick Cancel.\n~~~\n\n### Second half"
+    )
+    part, body = _slice(_spec_parent("Click Save."), plan)
+    assert part.sections == (("Design & UX Specification", "~~~text\nClick Cancel.\n~~~"),)
+    assert "Click Cancel." in body and "Click Save." not in body

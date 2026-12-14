@@ -918,6 +918,11 @@ def _child_contract_defect(
     return None
 
 
+def _depends_reserve(depends: tuple[int, ...]) -> int:
+    """How much longer the filed `Depends on:` line can be than the validated `none`, for issues under 10**7."""
+    return len(", ".join("#9999999" for _ in depends)) - len("none") if depends else 0
+
+
 @dataclass(frozen=True)
 class _SplitCheck:
     parts: tuple[SplitPart, ...] = ()
@@ -932,11 +937,13 @@ def _intake_split(
     plan_url: str = "",
 ) -> _SplitCheck:
     from lib.feeder import parse_intake
+    from lib.feeder.template import BODY_LIMIT
     from lib.split_coverage import claims_from_child
 
     parts = split_parts(plan_text)
     if not parts:
         return _SplitCheck()
+    depends = split_dependencies(parts)
     journeys = split_journeys(parts, _parent_journeys(ticket))
     design_refs = _parent_design_refs(ticket)
     contract = _parent_contract(ticket)
@@ -963,7 +970,9 @@ def _intake_split(
             design_refs=design_refs,
         )
         child = parse_intake(body, (ticket.intake_label,))
-        if child.defects:
+        if (length := len(body) + _depends_reserve(depends[number - 1])) >= BODY_LIMIT:
+            defect = f"too-long: {length} characters, the feeder cuts at {BODY_LIMIT}"
+        elif child.defects:
             codes = ", ".join(defect.code for defect in child.defects)
             reasons = "; ".join(defect.reason for defect in child.defects)
             defect = f"{codes}: {reasons}"

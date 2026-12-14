@@ -975,7 +975,7 @@ def test_qa_reordering_owned_checks_preserves_valid_split(
         assert list(flow.actions.issues) == [300, 301], label
 
 
-def test_qa_unowned_child_truncated_past_live_qa_cutoff_files_nothing(
+def test_child_past_feeder_cap_files_nothing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     plan_obj = _qa_plan(
@@ -994,7 +994,7 @@ def test_qa_unowned_child_truncated_past_live_qa_cutoff_files_nothing(
     assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
 
     assert flow.actions.issues == {}
-    assert "qa-unowned: ac-1 [export]: Export succeeds." in capsys.readouterr().err
+    assert "auto-split part 1 rejected: too-long: " in capsys.readouterr().err
 
 
 def test_qa_child_within_live_qa_cutoff_emits_live_check_and_files(tmp_path: Path) -> None:
