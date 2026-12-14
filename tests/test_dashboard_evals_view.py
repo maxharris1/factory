@@ -19,6 +19,7 @@ from lib.dashboard import EVALS, write_snapshot_pages
 from lib.dashboard_evals import KEEP, METRIC_KEYS, collect_weekly, evals_json
 from lib.dashboard_page import render_pages, render_static_assets
 from lib.dashboard_pages import report as report_page
+from lib.eval_report import build_metrics, render_metrics_json
 from tests import dashboard_test_support as layout
 from tests.dashboard_test_support import (
     GOOD,
@@ -40,6 +41,7 @@ from tests.test_dashboard_report import (
     _tiles_html,
     _week_line,
 )
+from tests.test_eval_metrics import _release_db
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -69,6 +71,121 @@ SCORE_ROW = {
     "r1_approve_pct": None, "avg_review_rounds": 1.5, "fail_pct": 0, "median_elapsed_seconds": 23.5,
     "shadow_usd_per_ticket": None,
 }
+LEGACY_CARD = {"project": "all", "state": "unsupported"}
+
+
+@pytest.fixture(scope="module")
+def release_report(tmp_path_factory: pytest.TempPathFactory) -> str:
+    db = _release_db(tmp_path_factory.mktemp("release"))
+    since = "2026-11-02T00:00:00Z"
+    current = build_metrics(db, since=since, until="2026-11-20T00:00:00Z")
+    baseline = build_metrics(db, since=since, until="2026-11-10T00:00:00Z")
+    return render_metrics_json(current, baseline)
+
+
+def test_release_scorecard_selects_the_report_window_and_project(tmp_path: Path, release_report: str) -> None:
+    path = write_week(tmp_path, GOOD, release_report)
+    path.chmod(0o444)
+    write_week(tmp_path, "weekly-2026-11-30.json")
+    assert collect_weekly(tmp_path)["release_scorecard"] == LEGACY_CARD
+
+    bundle = collect_weekly(tmp_path, project="owner/repo", week="2026-11-23")
+    assert weeks(bundle) == ["2026-11-23"]
+    card = json.loads(evals_json(bundle))["release_scorecard"]
+    assert (card["version"], card["state"], card["project"]) == (1, "ok", "owner/repo")
+    source = json.loads(release_report)
+    assert card["window"] == source["window"]
+    assert card["baseline_window"] == source["baseline"]["window"]
+    assert card["current"]["outcomes"] == 4
+    assert card["baseline"]["outcomes"] == 3
+    assert card["current"]["rounds"]["p90"] == 2.8
+    assert card["current"]["tokens_estimated"] == {"value": 300, "label": "estimated", "covered": 1, "total": 6}
+    assert card["current"]["cost_usd_estimated"] == {"value": None, "label": "unavailable", "covered": 0, "total": 6}
+    comparison = card["comparison"]
+    assert comparison["assessment"] == "improved"
+    assert comparison["sample"] == {"current": {"outcomes": 4, "settled": 2}, "baseline": {"outcomes": 3, "settled": 1}}
+    assert comparison["delta"]["escape_rate"] == -0.5
+    assert comparison["delta"]["cycle_hours_p90"] == -7.2
+    assert comparison["delta"]["cost_usd_estimated"] is None
+    assert path.read_text() == release_report
+
+
+def test_release_scorecard_missing_samples_and_baseline(tmp_path: Path, release_report: str) -> None:
+    source = json.loads(release_report)
+    write_week(tmp_path, GOOD, source)
+    added = collect_weekly(tmp_path, project="other/repo")["release_scorecard"]
+    assert "baseline" not in added
+    assert added["comparison"]["assessment"] == "insufficient"
+    assert added["comparison"]["sample"]["baseline"] == {"outcomes": 0, "settled": 0}
+    assert all(value is None for value in added["comparison"]["delta"].values())
+    missing = collect_weekly(tmp_path, project="missing/repo")["release_scorecard"]
+    assert missing["state"] == "no data"
+    assert "current" not in missing and "comparison" not in missing
+    del source["baseline"], source["release_scorecard"]["comparison"]
+    write_week(tmp_path, GOOD, source)
+    card = collect_weekly(tmp_path)["release_scorecard"]
+    assert card["state"] == "no baseline" and "comparison" not in card
+    assert card["project"] == "all" and card["current"]["outcomes"] == 5
+
+
+@pytest.mark.parametrize("version", [0, 2, True, "1"])
+def test_release_scorecard_unsupported_version(tmp_path: Path, version: object) -> None:
+    write_week(tmp_path, GOOD, dict(report(), release_scorecard={"version": version, "rows": []}))
+    assert collect_weekly(tmp_path)["release_scorecard"] == LEGACY_CARD
+
+
+def test_release_scorecard_rejects_unsupported_baselines_and_free_text(tmp_path: Path, release_report: str) -> None:
+    source = json.loads(release_report)
+    baseline = source["baseline"]["release_scorecard"]
+    baseline["version"] = 0
+    write_week(tmp_path, GOOD, source)
+    card = collect_weekly(tmp_path)["release_scorecard"]
+    assert card["state"] == "unsupported baseline" and card["current"]["outcomes"] == 5
+    assert "baseline" not in card and "comparison" not in card
+
+    baseline["version"] = 1
+    for comparison in source["release_scorecard"]["comparison"]:
+        comparison["assessment"] = "raw prompt"
+    write_week(tmp_path, GOOD, source)
+    bundle = collect_weekly(tmp_path)
+    assert bundle["release_scorecard"]["state"] == "invalid"
+    assert "raw prompt" not in evals_json(bundle)
+
+
+def test_release_scorecard_publishes_only_bounded_project_totals(tmp_path: Path, release_report: str) -> None:
+    source = json.loads(release_report)
+    source["weekly_digest"] = dict(DIGEST, conflict_files=[{"path": "other/repo/private", "count": 1}])
+    source["model_scorecard"] = [dict(SCORE_ROW, model="other/repo")]
+    for snapshot in (source, source["baseline"]):
+        for row in snapshot["release_scorecard"]["rows"]:
+            row["escape_rate"]["evidence"] = "private evidence"
+    for row in source["release_scorecard"]["comparison"]:
+        row["delta"]["detail"] = "private evidence"
+    write_week(tmp_path, GOOD, source)
+    bundle = collect_weekly(tmp_path, project="owner/repo")
+    assert bundle["release_scorecard"]["current"]["outcomes"] == 4
+    assert not bundle["weeks"][0]["metrics"]
+    out = tmp_path / "out"
+    snapshot = snapshot_for(tmp_path)
+    write_snapshot_pages(out, {**snapshot, EVALS: bundle})
+    data = (out / "evals.json").read_bytes()
+    assert b"other/repo" not in data and b"private evidence" not in data
+    assert len(data) <= dashboard_evals.MAX_BUNDLE_BYTES
+    assert "release_scorecard" not in (out / "status.json").read_text()
+    source["outcome_work"]["jobs"] = [{"prompt": "raw prompt", "evidence": "private evidence"}] * 3000
+    write_week(tmp_path, GOOD, source)
+    grown = collect_weekly(tmp_path, project="owner/repo")
+    assert evals_json(grown, snapshot["generated_at_epoch"]).encode() == data
+
+
+def test_release_scorecard_does_not_displace_visible_weeks(
+    tmp_path: Path, release_report: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_week(tmp_path, BAD)
+    write_week(tmp_path, GOOD, release_report)
+    full = collect_weekly(tmp_path)
+    monkeypatch.setattr(dashboard_evals, "MAX_BUNDLE_BYTES", len(evals_json(full).encode()) - 1)
+    assert collect_weekly(tmp_path) == without(full, "release_scorecard")
 
 
 def weeks(bundle: dict) -> list[str]:
@@ -120,6 +237,7 @@ def test_the_newest_twelve_weeks_are_kept_newest_first(tmp_path: Path) -> None:
         "schema": 1,
         "state": "ok",
         "skipped": 0,
+        "release_scorecard": LEGACY_CARD,
         "weeks": [
             {"week": day, "since": SINCE, "until": UNTIL, "metrics": {"tickets-succeeded": 3}}
             for day in dated[:KEEP]
@@ -158,7 +276,10 @@ def test_published_rollups_fit_the_cap_at_the_snapshot_epoch(
     write_snapshot_pages(out, snapshot)
     data = (out / "evals.json").read_bytes()
     assert len(data) <= cap
-    assert json.loads(data) == dict(two, weeks=expected_weeks[:keep], skipped=4 - keep, generated_at_epoch=PRECISE)
+    expected = dict(two, weeks=expected_weeks[:keep], skipped=4 - keep, generated_at_epoch=PRECISE)
+    if keep == 1:
+        expected["release_scorecard"] = LEGACY_CARD
+    assert json.loads(data) == expected
     assert data.endswith(b"\n") and b"<src>" not in data
 
 
@@ -234,6 +355,7 @@ def test_only_the_newest_readable_reports_rollups_are_published(tmp_path: Path) 
         "weeks": [week(day, {"tickets-succeeded": 3}, SINCE, UNTIL) for day in ("2026-11-23", "2026-11-16")],
         "weekly_digest": dict(DIGEST, conflict_files=[], failure_causes=[{"cause": "contact [redacted-email]", "count": 0}]),
         "model_scorecard": [dict(SCORE_ROW, role="[redacted-email]", model="new")],
+        "release_scorecard": LEGACY_CARD,
     }
     written = json.loads((out / "evals.json").read_text(encoding="utf-8"))
     assert written == {**bundle, "generated_at_epoch": snapshot["generated_at_epoch"]}
@@ -304,6 +426,7 @@ def test_newest_sections_are_independent(tmp_path: Path, sections: dict, expecte
     assert bundle == {
         "schema": 1, "state": "ok", "skipped": 0,
         "weeks": [week(day, {"tickets-succeeded": 3}, SINCE, UNTIL) for day in ("2026-11-23", "2026-11-16")],
+        "release_scorecard": LEGACY_CARD,
         **expected,
     }
 
@@ -726,6 +849,17 @@ def test_the_script_draws_a_newer_week_with_optional_sections(tmp_path: Path, se
         ["serve", served(newer, epoch + 30)], ["poll", {"generated_at_epoch": epoch + 30}],
     ], lambda epoch: served(NOV_16, epoch))
     _assert_report_matches(out, snapshot, newer)
+
+
+@needs_node
+def test_release_scorecard_poll_preserves_the_existing_report(tmp_path: Path, release_report: str) -> None:
+    write_week(tmp_path, GOOD, release_report)
+    bundle = collect_weekly(tmp_path)
+    assert bundle["release_scorecard"]["current"]["outcomes"] == 5
+    out, snapshot = polled(tmp_path, lambda epoch: [
+        ["serve", served(bundle, epoch + 30)], ["poll", {"generated_at_epoch": epoch + 30}],
+    ], lambda epoch: served(NOV_16, epoch))
+    _assert_report_matches(out, snapshot, without(bundle, "release_scorecard"))
 
 
 @needs_node
