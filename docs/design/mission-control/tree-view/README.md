@@ -36,7 +36,7 @@ Where a board and this file differ, this file wins: it was written after reading
 3. A tile is a link to that ticket's page. No selection state, no side panel, no actions in the tree.
 4. Slices are never drawn. A ticket the planner cut into slices is one tile.
 5. The view is mostly now and what is ahead. Done work is one pile per chain until the viewer goes back, a day at a time or all the way.
-6. No type filter and no search in the tree. The page's project filter applies; its search box and open / shipped / stopped filter do not change the tree.
+6. No type filter and no search in the tree. The page's project filter applies: it keeps the chains whose `id` is in that project. Its search box and open / shipped / stopped filter do not change the tree.
 
 ## Words
 
@@ -105,7 +105,25 @@ A ticket that was abandoned or closed without shipping gets no tile. A ticket cu
 
 ## Layout
 
-One pure function turns `tree` and the view state into positions: `treeLayout(tree, {back, compact})`, `back` being 0 (folded), 1 to `days`, or `"all"`.
+One pure function turns `tree` and the view state into positions: `treeLayout(tree, {back, compact})`, `back` being 0 (folded), 1 to `days`, or `"all"`. It returns plain data, every length in px from the top left of the timeline:
+
+```
+{
+  back, width, height, scrollTo,
+  columns:  [{key, kind, x, w, label, sub}],   # kind: earlier | last-done | day | now | ahead; a day's w spans its sub-columns
+  now:      {x, w},                             # the tint
+  dividers: [x, ...],
+  bands:    [{chain, y, h, finished, name, more, type, summary,
+              bar: {done, progress, needsYou, waiting, notStarted}, label: {w, h}}],
+  tiles:    [{key, chain, x, y, w, h, state, type, leftover, label, title, address}],
+  piles:    [{chain, x, y, w, h, count, words, hint}],
+  lines:    [{kind, x, y, w, h, up}],           # kind: done | flow | wait | leftover; one rectangle per straight run
+  arrows:   [{kind, x, y}],                     # kind: flow | wait
+  caps:     [{x, y}]
+}
+```
+
+`columns[].key` is `earlier`, `last-done`, `day-<done_days_ago>`, `now` or `ahead-<depth>`.
 
 ### Columns, shared by every chain, left to right
 
@@ -208,16 +226,37 @@ New files, so parallel tickets do not collide:
 
 The tree is drawn in the browser from the polled snapshot, because the layout depends on how far back the viewer has gone. The server sends the empty pane.
 
+## Hooks
+
+Markup the tests and QA lanes rely on:
+
+| What | Hook |
+|---|---|
+| view button | `button[data-tk-view="tree"]`, label `tree`, in `#mc-tk-views` |
+| pane | `div#mc-tt[data-pane="tree"]` inside `#mc-tk-body`; shown when `#mc-tk-body[data-view="tree"]` |
+| sentence | `.mc-tt-say` |
+| controls | `button[data-tt-back="more"]`, `button[data-tt-back="all"]`, `button[data-tt-back="fold"]` |
+| timeline box | `.mc-tt-scroll` |
+| column heading | `.mc-tt-head[data-col="<column key>"]` |
+| Now tint | `.mc-tt-now` |
+| chain band | `.mc-tt-band[data-chain="<chain id>"]`; its label `.mc-tt-label`, name `.mc-tt-name`, count line `.mc-tt-count` |
+| tile | `a.mc-tt-tile[data-ticket="<ticket key>"][data-state="<state>"]`; chip `.mc-tt-chip`, label `.mc-tt-id`, name `.mc-tt-title` |
+| pile | `button.mc-tt-pile[data-chain="<chain id>"]` |
+| line | `i.mc-tt-line[data-kind="done|flow|wait|leftover"]`; arrowhead `i.mc-tt-arrow`; end square `i.mc-tt-cap` |
+| empty state | `.mc-tt-empty` |
+
 ## QA sites
 
-`deploy/qa-dashboard-lane.py` mounts two seeded sites from fixture packs: `/tickets-tree/` (chains in every state) and `/tickets-tree-empty/` (`tree.chains` empty). The `/tickets-tree/` pack holds, in `maxharris1/factory`:
+`deploy/qa-dashboard-lane.py` mounts two seeded sites from fixture packs: `/tickets-tree/` (chains in every state) and `/tickets-tree-empty/` (`tree.chains` empty). The `/tickets-tree/` pack holds, in `maxharris1/factory`, every ticket's `address` being its own key:
 
-| Chain | Tickets |
+| Chain (named by its root) | Tickets |
 |---|---|
-| "Show the tree on the Tickets page" (feature), `days` 3 | #201 done 2 days ago; #202 done 1 day ago, depends on #201; #203 done today, depends on #202; #204 in progress, depends on #203; #205 waiting, depends on #204; #206 waiting, depends on #205; #207 leftover of #204, not started |
-| "Fix the feeder clock" (bug fix) | #211 needs you; #212 waiting, depends on #211 |
-| "Tidy the report" (refactor) | #221 done today; #222 done today, depends on #221 (a finished chain) |
-| "Record the poll time" (no type) | #231 in progress (a chain of one) |
+| "Publish the tree block" (feature) | #201 "Publish the tree block", done 2 days ago · #202 "Lay out the columns", done 1 day ago, depends on #201 · #203 "Lay out the rows", done today, depends on #202 · #204 "Draw the tiles", in progress, depends on #203 · #205 "Draw the lines", waiting, depends on #204 · #206 "Add the controls", waiting, depends on #205 · #207, the leftover of #204, not started |
+| "Read the clock once per poll" (bug fix) | #211 "Read the clock once per poll", needs you · #212 "Show the poll time on Machine", waiting, depends on #211 |
+| "Record the poll time" (no type) | #231 "Record the poll time", in progress |
+| "Rename the report columns" (refactor) | #221 "Rename the report columns", done today · #222 "Drop the unused report totals", done today, depends on #221 |
+
+`days` is 3. Folded, the columns are Earlier, Last done, Now, Next in line, 2nd in line. The bands come in the order above. The count lines read "3 of 6 done · 1 in progress · 2 waiting · 1 leftover not started", "2 tickets · 1 needs you · 1 waiting", "1 ticket in progress" and "All 2 done · finished <today>".
 
 ## Not in this build
 
