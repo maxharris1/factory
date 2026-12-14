@@ -237,11 +237,28 @@ def _row_to_claim(row: sqlite3.Row | Mapping[str, Any]) -> KnowledgeClaim:
     )
 
 
+def _execute_cleanup_sql(conn: sqlite3.Connection, sql: str) -> None:
+    needed = len(sql.encode("utf-8"))
+    getlimit = getattr(conn, "getlimit", None)
+    setlimit = getattr(conn, "setlimit", None)
+    limit_const = getattr(sqlite3, "SQLITE_LIMIT_SQL_LENGTH", None)
+    previous_limit: int | None = None
+    if callable(getlimit) and callable(setlimit) and limit_const is not None:
+        current = getlimit(limit_const)
+        if 0 <= current < needed:
+            previous_limit = setlimit(limit_const, needed)
+    try:
+        conn.execute(sql)
+    finally:
+        if previous_limit is not None:
+            setlimit(limit_const, previous_limit)
+
+
 def _owns_transaction(conn: sqlite3.Connection, savepoint: str) -> bool:
     if not conn.in_transaction:
         return False
     try:
-        conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+        _execute_cleanup_sql(conn, f"ROLLBACK TO {savepoint}")
     except sqlite3.OperationalError as error:
         if f"no such savepoint: {savepoint}" in str(error):
             return False
@@ -264,11 +281,11 @@ def _immediate_transaction(
         yield
         conn.execute("COMMIT")
         if _owns_transaction(conn, savepoint):
-            conn.execute("ROLLBACK")
+            _execute_cleanup_sql(conn, "ROLLBACK")
             raise error_cls("transaction remained open after COMMIT")
     except BaseException:
         if conn.in_transaction and (not savepoint_set or _owns_transaction(conn, savepoint)):
-            conn.execute("ROLLBACK")
+            _execute_cleanup_sql(conn, "ROLLBACK")
         raise
 
 

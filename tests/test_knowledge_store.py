@@ -1050,3 +1050,56 @@ def test_multistep_migrate_preserves_caller_transaction_opened_between_steps(
     with closing(sqlite3.connect(path)) as reopened:
         assert knowledge_store.schema_version(reopened) == 1
         assert reopened.execute("SELECT x FROM caller").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("connect_kwargs", _SUPPORTED_MODES)
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+@pytest.mark.parametrize("sql_limit", [50, 20, 5], ids=["limit_50", "limit_20", "limit_5"])
+def test_migrate_midway_sql_length_limit_restores_state_and_releases_lock(
+    tmp_path: Path,
+    connect_kwargs: dict[str, object],
+    direction: str,
+    sql_limit: int,
+) -> None:
+    path, schema = populated_fixture(tmp_path)
+    claim = _claim("claim-keep")
+    if direction == "downgrade":
+        schema.initialize()
+        assert knowledge_store.KnowledgeStore(path).record(claim) is True
+    with closing(sqlite3.connect(path)) as baseline:
+        expected_version = knowledge_store.schema_version(baseline)
+        expected_objects = knowledge_objects(baseline)
+        before = unrelated_digest(baseline)
+
+    trigger = "CREATE TABLE knowledge_claims" if direction == "upgrade" else "DROP INDEX"
+
+    class _SqlLimitConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters=()):  # type: ignore[override]
+            cursor = super().execute(sql, parameters)
+            if trigger in sql:
+                self.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, sql_limit)
+            return cursor
+
+    with closing(sqlite3.connect(path, factory=_SqlLimitConnection, **connect_kwargs)) as conn:
+        original_limit = conn.getlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH)
+        run = knowledge_store.upgrade if direction == "upgrade" else knowledge_store.downgrade
+        with pytest.raises(sqlite3.DataError):
+            run(conn)
+        assert conn.getlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH) == sql_limit
+        conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, original_limit)
+        assert not conn.in_transaction
+        _assert_write_lock_available(
+            path,
+            expected_version=expected_version,
+            expected_objects=expected_objects,
+        )
+
+    with closing(sqlite3.connect(path)) as reopened:
+        reopened.row_factory = sqlite3.Row
+        assert knowledge_store.schema_version(reopened) == expected_version
+        assert knowledge_objects(reopened) == expected_objects
+        assert unrelated_digest(reopened) == before
+        if direction == "downgrade":
+            row = reopened.execute("SELECT * FROM knowledge_claims").fetchone()
+            assert row is not None
+            assert knowledge_store._row_to_claim(row) == claim
