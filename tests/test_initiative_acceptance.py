@@ -317,6 +317,56 @@ def test_same_head_rerun_rechecks_only_unsatisfied_verdicts_and_respects_intent_
     assert gaps(history4[2]) == {("seek", "scrub"): "missing", ("progress", "header"): "missing", ("upload-replay", "journey"): "missing"}
 
 
+def test_rollback_to_earlier_head_or_intent_does_not_carry_forward_older_runs(initiative):
+    slices = passing_slice_evidence()
+    head_a_passing = (
+        check(initiative, "seek", SCRUB, head=HEAD_A),
+        check(initiative, "progress", HEADER, assets=(BOARD,), head=HEAD_A),
+        check(initiative, "upload-replay", JOURNEY, head=HEAD_A),
+    )
+    history1 = accept(initiative, slices, head_a_passing, head=HEAD_A, merged={"replay", "upload"})
+    assert history1[0].passed is True
+
+    history2 = accept(
+        initiative,
+        slices,
+        (
+            check(initiative, "seek", SCRUB, head=HEAD_B),
+            check(initiative, "progress", HEADER, assets=(BOARD,), head=HEAD_B),
+            check(initiative, "upload-replay", JOURNEY, head=HEAD_B, passed=False),
+        ),
+        head=HEAD_B,
+        merged={"replay", "upload"},
+        history=history1,
+    )
+    assert history2[1].passed is False
+
+    rollback_head = accept(initiative, slices, (), head=HEAD_A, merged={"replay", "upload"}, history=history2)
+    assert len(rollback_head) == 3
+    assert rollback_head[0] is history1[0] and rollback_head[1] is history2[1]
+    assert rollback_head[0].passed is True and rollback_head[1].passed is False
+    assert rollback_head[2].passed is False
+    assert gaps(rollback_head[2]) == {
+        ("seek", "scrub"): "missing",
+        ("progress", "header"): "missing",
+        ("upload-replay", "journey"): "missing",
+    }
+    assert all(v.checked_head is None for v in rollback_head[2].verdicts)
+
+    revised = replace(initiative, version=2, design_assets=(replace(BOARD, version="0c1d2e3f4a5b"),))
+    intent_changed = accept(revised, slices, (), head=HEAD_A, merged={"replay", "upload"}, history=history1)
+    rollback_intent = accept(initiative, slices, (), head=HEAD_A, merged={"replay", "upload"}, history=intent_changed)
+    assert len(rollback_intent) == 3
+    assert rollback_intent[0] is history1[0] and rollback_intent[1] is intent_changed[1]
+    assert rollback_intent[2].passed is False
+    assert gaps(rollback_intent[2]) == {
+        ("seek", "scrub"): "missing",
+        ("progress", "header"): "missing",
+        ("upload-replay", "journey"): "missing",
+    }
+    assert all(v.checked_head is None for v in rollback_intent[2].verdicts)
+
+
 def test_successful_combined_run_is_distinct_from_merges(initiative):
     slices = passing_slice_evidence()
     merged = {"replay", "upload"}

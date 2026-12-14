@@ -151,9 +151,11 @@ def _grade(
 
 
 def _prior_satisfied(history: Sequence[AcceptanceRun], *, head: str, intent_digest: str) -> frozenset[Obligation]:
-    for previous in reversed(history):
-        if previous.head == head and previous.intent_digest == intent_digest:
-            return frozenset(v.obligation for v in previous.verdicts if v.status == "satisfied")
+    if not history:
+        return frozenset()
+    previous = history[-1]
+    if previous.head == head and previous.intent_digest == intent_digest:
+        return frozenset(v.obligation for v in previous.verdicts if v.status == "satisfied")
     return frozenset()
 
 
