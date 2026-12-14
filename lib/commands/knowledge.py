@@ -1,38 +1,60 @@
 from __future__ import annotations
 
+import hashlib
+import re
 import sqlite3
 from collections import deque
-from collections.abc import Iterable, Mapping, Sequence, Set as AbstractSet
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
 from lib.knowledge_claims import (
+    _ALLOWED_AUTHORITY_BY_SOURCE,
     _OPAQUE_ID,
+    AuthorityViolationError,
     ClaimAuthority,
+    ClaimEvidence,
     ClaimId,
     ClaimResolutionQuery,
     ClaimResolutionResult,
     ClaimRevision,
+    ClaimSource,
     ClaimState,
     InvalidClaimError,
     InvalidScopeError,
+    InvalidSupersessionError,
     KnowledgeClaim,
+    SourceKind,
     UnauthorizedScopeError,
     WithheldReason,
     _authorize_query,
     _evaluate_scope,
+    _truncate_text,
     _validate_claim_key,
+    _validate_line,
+    _validate_text,
     _validate_utc,
+    resolve_claims,
+    supersede_claim,
 )
 from lib.knowledge_claims import claim_id as validate_claim_id
 from lib.knowledge_sources import GuidanceEntry, index_guidance
 from lib.knowledge_store import (
+    DEFAULT_BUSY_TIMEOUT_SECONDS,
+    LATEST_VERSION,
+    _INSERT_CLAIM_SQL,
     KnowledgeMigrationError,
     KnowledgeStore,
     KnowledgeStoreError,
+    _build_read_query,
+    _claim_columns,
+    _immediate_transaction,
+    _tuple_to_claim,
     claim_fingerprint,
+    schema_version,
 )
 from lib.orch_yml import APP_BOTS, OrchConfig, Project, approvals
 from lib.project_identity import (
@@ -55,6 +77,9 @@ ErrorCode = Literal[
     "store-unavailable",
     "schema-mismatch",
     "guidance-unavailable",
+    "stale-edit",
+    "claim-unavailable",
+    "invalid-edit",
 ]
 FreshnessState = Literal["no-expiry", "valid-until-expiry", "expired"]
 _LINEAR_PREFIX = "linear:"
@@ -86,6 +111,17 @@ class ScopedKnowledgeQuery:
     project_id: ProjectId
     repo: str | None
     repo_key: RepoKey | None
+
+
+@dataclass(frozen=True)
+class KnowledgeEdit:
+    project_id: ProjectId
+    prior: KnowledgeClaim
+    prior_fingerprint: str
+    record: KnowledgeClaim
+    record_fingerprint: str
+    target_state: ClaimState
+    human_review_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -313,6 +349,12 @@ def _collect_supersedes_lineage(
     return tuple(lineage)
 
 
+def _in_scope_ids(result: ClaimResolutionResult) -> frozenset[ClaimId]:
+    return frozenset(claim.claim_id for claim in result.active) | frozenset(
+        item.claim.claim_id for item in result.withheld if item.reason is not WithheldReason.FOREIGN
+    )
+
+
 def _sanitize_claim_links(
     claim: KnowledgeClaim,
     in_scope_ids: frozenset[ClaimId],
@@ -473,9 +515,7 @@ def inspect_knowledge(
     )
 
     non_foreign = tuple(item for item in result.withheld if item.reason is not WithheldReason.FOREIGN)
-    in_scope_ids = frozenset(claim.claim_id for claim in result.active) | frozenset(
-        item.claim.claim_id for item in non_foreign
-    )
+    in_scope_ids = _in_scope_ids(result)
 
     supersedes_direct: dict[ClaimId, list[ClaimId]] = {}
     overridden_by: dict[ClaimId, list[ClaimId]] = {}
@@ -585,4 +625,232 @@ def inspect_knowledge(
         claims=tuple(inspections),
         guidance=guidance_inspections,
         guidance_findings=guidance_findings,
+    )
+
+
+def _edit_record_id(kind: str, prior_claim_id: ClaimId, prior_fingerprint: str) -> ClaimId:
+    key = f"{prior_claim_id}\0{prior_fingerprint}".encode("utf-8")
+    return validate_claim_id(f"{kind}:{hashlib.sha256(key).hexdigest()[:32]}")
+
+
+def _provenance(
+    scoped: ScopedKnowledgeQuery, prior: KnowledgeClaim, prior_fingerprint: str, edit_now: datetime,
+    *, reason: str, ref: str, url: str | None,
+) -> tuple[ClaimSource, tuple[ClaimEvidence, ...]]:
+    source = ClaimSource(scoped.caller.source_kind, scoped.caller.caller, ref, edit_now, url)
+    budget = 1024 - len("Prior:  | Reason: ")
+    statement = _truncate_text(prior.statement, max(budget // 2, budget - len(reason)))
+    reason = _truncate_text(reason, budget - len(statement))
+    evidence = ClaimEvidence(
+        kind="decision_record",
+        locator=f"knowledge:{prior.claim_id}@v{prior.revision.version}",
+        summary=f"Prior: {statement} | Reason: {reason}",
+        digest=f"sha256:{prior_fingerprint}",
+        observed_at=edit_now,
+    )
+    return source, (evidence,)
+
+
+def _open_rw(store: KnowledgeStore) -> sqlite3.Connection:
+    if not isinstance(store, KnowledgeStore):
+        raise KnowledgeCommandError("store-unavailable", "knowledge store is not available")
+    if store._connect_fn is not None:
+        conn = store._connect_fn()
+        if conn.in_transaction:
+            raise KnowledgeStoreError("knowledge store transaction already open")
+        return conn
+    return sqlite3.connect(
+        f"{store.path.resolve().as_uri()}?mode=rw", uri=True, timeout=DEFAULT_BUSY_TIMEOUT_SECONDS
+    )
+
+
+def _stale_edit() -> KnowledgeCommandError:
+    return KnowledgeCommandError("stale-edit", "claim is no longer current")
+
+
+def _edit_target(result: ClaimResolutionResult, target_id: ClaimId) -> KnowledgeClaim:
+    for claim in result.active:
+        if claim.claim_id == target_id:
+            if claim.state is not ClaimState.ACTIVE:
+                raise _stale_edit()
+            return claim
+    if any(item.claim.claim_id == target_id and item.reason is not WithheldReason.FOREIGN for item in result.withheld):
+        raise _stale_edit()
+    raise KnowledgeCommandError("claim-unavailable", "claim is not available in this scope")
+
+
+def _cas_edit(
+    scoped: ScopedKnowledgeQuery,
+    store: KnowledgeStore,
+    *,
+    claim_id: str,
+    expected_fingerprint: str,
+    expected_version: int | None,
+    now: datetime | None,
+    build: Callable[[KnowledgeClaim, str, datetime], tuple[KnowledgeClaim | None, KnowledgeClaim, bool]],
+) -> KnowledgeEdit:
+    if not isinstance(scoped, ScopedKnowledgeQuery):
+        raise _untrusted()
+    try:
+        target_id = validate_claim_id(claim_id)
+        if not isinstance(expected_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_fingerprint):
+            raise InvalidClaimError("invalid fingerprint")
+        if expected_version is not None and (type(expected_version) is not int or expected_version < 1):
+            raise InvalidClaimError("invalid version")
+        if now is not None:
+            now = _validate_utc(now, "now")
+        resolved = _authorize_query(scoped.registry, scoped.query)
+        if resolved != (scoped.project_id, scoped.repo, scoped.repo_key):
+            raise UnauthorizedScopeError("project binding mismatch")
+    except (ProjectIdentityError, UnauthorizedScopeError) as exc:
+        raise KnowledgeCommandError("foreign-project", "project is not available to this caller") from exc
+    except InvalidScopeError as exc:
+        raise KnowledgeCommandError("invalid-scope", "query scope is invalid") from exc
+    except InvalidClaimError as exc:
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid") from exc
+
+    try:
+        with closing(_open_rw(store)) as conn, _immediate_transaction(conn):
+            if schema_version(conn) != LATEST_VERSION:
+                raise KnowledgeMigrationError("knowledge store schema does not match")
+            sql, params = _build_read_query(scoped.project_id, scoped.query)
+            result = resolve_claims(
+                (_tuple_to_claim(row) for row in conn.execute(sql, params)),
+                registry=scoped.registry, query=scoped.query, now=now,
+            )
+            target = _edit_target(result, target_id)
+            prior_fp = claim_fingerprint(target)
+            if prior_fp != expected_fingerprint or (
+                expected_version is not None and target.revision.version != expected_version
+            ):
+                raise _stale_edit()
+
+            updated, record, review = build(target, prior_fp, result.evaluated_at)
+            if conn.execute("SELECT 1 FROM knowledge_claims WHERE claim_id = ?", (record.claim_id,)).fetchone():
+                raise _stale_edit()
+            if updated is not None:
+                cursor = conn.execute(
+                    "UPDATE knowledge_claims SET state = ?, superseded_by = ?, fingerprint = ? "
+                    "WHERE claim_id = ? AND fingerprint = ?",
+                    (updated.state.value, updated.superseded_by, claim_fingerprint(updated), target_id, prior_fp),
+                )
+                if cursor.rowcount != 1:
+                    raise _stale_edit()
+            if conn.execute(_INSERT_CLAIM_SQL, _claim_columns(record)).rowcount != 1:
+                raise _stale_edit()
+            return KnowledgeEdit(
+                project_id=scoped.project_id,
+                prior=_sanitize_claim_links(target, _in_scope_ids(result)),
+                prior_fingerprint=prior_fp,
+                record=record,
+                record_fingerprint=claim_fingerprint(record),
+                target_state=updated.state if updated is not None else target.state,
+                human_review_required=review,
+            )
+    except KnowledgeMigrationError as exc:
+        raise KnowledgeCommandError("schema-mismatch", "knowledge store schema does not match") from exc
+    except sqlite3.IntegrityError as exc:
+        raise _stale_edit() from exc
+    except (KnowledgeStoreError, sqlite3.Error, OSError) as exc:
+        raise KnowledgeCommandError("store-unavailable", "knowledge store is not available") from exc
+    except (InvalidClaimError, InvalidScopeError, AuthorityViolationError, InvalidSupersessionError) as exc:
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid") from exc
+
+
+def _record_authority(target: KnowledgeClaim, source_kind: SourceKind) -> ClaimAuthority:
+    allowed = _ALLOWED_AUTHORITY_BY_SOURCE[source_kind]
+    if target.authority in allowed:
+        return target.authority
+    return min(allowed, key=lambda authority: authority.rank)
+
+
+def _edit_text(statement: str, reason: str, ref: str, url: str | None) -> tuple[str, str, str, str | None]:
+    try:
+        return (
+            _validate_text(statement, "statement"),
+            _validate_text(reason, "reason"),
+            _validate_line(ref, "ref"),
+            None if url is None else _validate_line(url, "url", max_len=2048),
+        )
+    except InvalidClaimError as exc:
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid") from exc
+
+
+def supersede_knowledge(
+    scoped: ScopedKnowledgeQuery,
+    store: KnowledgeStore,
+    *,
+    claim_id: str,
+    expected_fingerprint: str,
+    expected_version: int | None = None,
+    statement: str,
+    reason: str,
+    ref: str,
+    url: str | None = None,
+    now: datetime | None = None,
+) -> KnowledgeEdit:
+    if not isinstance(scoped, ScopedKnowledgeQuery) or scoped.caller.role != "operator":
+        raise _untrusted()
+    statement, reason, ref, url = _edit_text(statement, reason, ref, url)
+
+    def build(target: KnowledgeClaim, prior_fp: str, edit_now: datetime) -> tuple[KnowledgeClaim, KnowledgeClaim, bool]:
+        source, evidence = _provenance(scoped, target, prior_fp, edit_now, reason=reason, ref=ref, url=url)
+        replacement = KnowledgeClaim(
+            claim_id=_edit_record_id("supersede", target.claim_id, prior_fp),
+            scope=target.scope,
+            claim_key=target.claim_key,
+            statement=statement,
+            source=source,
+            authority=_record_authority(target, source.kind),
+            revision=ClaimRevision(target.revision.version + 1, target.revision.git_sha, target.revision.ref),
+            evidence=evidence,
+        )
+        updated, linked = supersede_claim(target, replacement)
+        return updated, linked, False
+
+    return _cas_edit(
+        scoped, store, claim_id=claim_id, expected_fingerprint=expected_fingerprint,
+        expected_version=expected_version, now=now, build=build,
+    )
+
+
+def challenge_knowledge(
+    scoped: ScopedKnowledgeQuery,
+    store: KnowledgeStore,
+    *,
+    claim_id: str,
+    expected_fingerprint: str,
+    expected_version: int | None = None,
+    statement: str,
+    reason: str,
+    ref: str,
+    url: str | None = None,
+    now: datetime | None = None,
+) -> KnowledgeEdit:
+    if not isinstance(scoped, ScopedKnowledgeQuery) or scoped.caller.role not in ("operator", "driver"):
+        raise _untrusted()
+    statement, reason, ref, url = _edit_text(statement, reason, ref, url)
+
+    def build(
+        target: KnowledgeClaim, prior_fp: str, edit_now: datetime,
+    ) -> tuple[KnowledgeClaim | None, KnowledgeClaim, bool]:
+        source, evidence = _provenance(scoped, target, prior_fp, edit_now, reason=reason, ref=ref, url=url)
+        record = KnowledgeClaim(
+            claim_id=_edit_record_id("challenge", target.claim_id, prior_fp),
+            scope=target.scope,
+            claim_key=target.claim_key,
+            statement=statement,
+            source=source,
+            authority=_record_authority(target, source.kind),
+            revision=ClaimRevision(target.revision.version + 1, target.revision.git_sha, target.revision.ref),
+            evidence=evidence,
+            state=ClaimState.CONFLICTING,
+        )
+        if record.authority.rank >= target.authority.rank:
+            return replace(target, state=ClaimState.CONFLICTING), record, False
+        return None, record, True
+
+    return _cas_edit(
+        scoped, store, claim_id=claim_id, expected_fingerprint=expected_fingerprint,
+        expected_version=expected_version, now=now, build=build,
     )

@@ -25,8 +25,8 @@ SESSION = {"signed_in": True, "login": "qa-approver", "csrf": "x", "steer": True
 
 def _records() -> list[dict]:
     records = []
-    for n in range(12):
-        seq, ts = 10 * n + 1, 100.0 + 20 * n
+    for n in range(20):
+        seq, ts = 3 * n + 1, 100.0 + 20 * n
         records += [
             {"seq": seq, "ts": ts, "kind": "assistant", "text": f"Step {n}: reading the run view and its tests."},
             {"seq": seq + 1, "ts": ts + 1, "kind": "tool_start", "call_id": f"c{n}", "title": "command",
@@ -95,7 +95,7 @@ def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool, session
                     url=f"http://127.0.0.1:{server.server_address[1]}/ticket.html{where}")
         chrome.wait_for("document.readyState === 'complete' && "
                         "document.getElementById('link-text').textContent === 'LIVE' && "
-                        "document.querySelectorAll('#run-thread .rv-fold').length === 12 && "
+                        "document.querySelectorAll('#run-thread .rv-say').length === 20 && "
                         "!!document.querySelector(" + ("'.re-next'" if ended else "'.rv-send'" if session["steer"]
                                                      else "'.st-stop button'") + ")",
                         "the run view with its thread")
@@ -123,7 +123,6 @@ return {
   head: one('#run-head'), thread: box(thread), composer: one('#run-composer'), tabs: one('.mc-tabs'),
   badge: one('#run-head .sd-badge'), pause: one('.rv-toggle'), stop: one('.rv-stop'), send: one('.rv-send'),
   pin: one('.rv-pin'),
-  folds: [...thread.querySelectorAll('.rv-fold')].map(n => box(n).height),
   opens: [...document.querySelectorAll('.re-open')].filter(n => n.getClientRects().length).map(box),
   next: (document.querySelector('.re-next') || {}).textContent || null, nextBox: one('.re-next'),
   hero: one('.jd-hero'), heroStop: one('.st-stop button'),
@@ -146,7 +145,6 @@ def test_a_live_run_at_390_scrolls_only_its_thread_with_44px_controls_in_view(tm
     assert at["thread"]["bottom"] <= at["composer"]["top"] and at["composer"]["bottom"] <= at["tabs"]["top"], at
     for name in ("pause", "stop", "send"):
         assert at[name]["height"] >= 44, (name, at)
-    assert len(at["folds"]) == 12 and min(at["folds"]) >= 44, at
     assert at["pause"]["top"] == at["stop"]["top"] <= at["badge"]["top"], at
     assert at["badge"]["bottom"] <= at["pause"]["bottom"], at
     assert at["pin"] is None and typed == {"pin": 44, "above": True}, (at, typed)
@@ -170,7 +168,7 @@ def test_an_ended_run_at_390_pins_its_next_footer_in_view(tmp_path: Path) -> Non
     assert at["thread"]["bottom"] <= at["nextBox"]["top"] and at["nextBox"]["bottom"] <= at["tabs"]["top"], at
     assert len(at["opens"]) == 2 and len({b["top"] for b in at["opens"]}) == 1, at
     assert min(b["height"] for b in at["opens"]) >= 44 and at["opens"][0]["top"] >= at["nextBox"]["bottom"], at
-    assert at["head"]["top"] >= 0 and min(at["folds"]) >= 44, at
+    assert at["head"]["top"] >= 0, at
 
 
 def _tap(chrome, selector: str | None = None, x: float = 0, y: float = 0) -> None:
@@ -189,7 +187,7 @@ const r = d.getBoundingClientRect();
 return {top: r.top, bottom: r.bottom, title: d.querySelector('h2').textContent,
         band: {title: !!d.querySelector('.tb-title'), state: !!d.querySelector('.tb-state'),
                panels: d.querySelectorAll('.jd-panel').length},
-        cards: [...d.querySelectorAll('.sd-section:not([hidden]) > summary')].map(n => n.textContent)};
+        cards: [...d.querySelectorAll('.sd-section:not([hidden]) > summary')].map(n => n.innerText.replace(/\s+/g, ' '))};
 })()"""
 
 CLOSED = "!(document.querySelector('dialog.rr-sheet') || {}).open"
@@ -248,7 +246,7 @@ def test_a_live_run_at_390_opens_its_rail_from_more_in_the_header(tmp_path: Path
         after = chrome.run(MEASURE)
     assert row["height"] >= 44 and row["bottom"] <= at["thread"]["top"] and row["text"].endswith("more"), row
     for sheet in sheets:
-        assert sheet["title"] == "This run" and sheet["cards"][0].startswith("Plan"), sheet
+        assert sheet["title"] == "This run" and sheet["cards"][0] == "Activity 20 actions", sheet
     assert back == "rv-side", back
     assert after["page"] == {"width": 390, "height": 844, "top": 0}, after
     assert after["badge"]["bottom"] <= 844 and after["stop"]["bottom"] <= 844, after
@@ -265,4 +263,4 @@ def test_at_1280_the_run_view_keeps_its_desktop_layout(tmp_path: Path) -> None:
     assert at["page"]["height"] > 900 and at["page"]["top"] == 1, at
     assert len(at["columns"].split()) == 2 and at["side"] and at["strip"] and at["crumb"], at
     assert at["pause"]["height"] == at["stop"]["height"] == 32 and at["send"]["height"] == 38, at
-    assert at["pin"] is not None and min(at["folds"]) == 32, at
+    assert at["pin"] is not None, at

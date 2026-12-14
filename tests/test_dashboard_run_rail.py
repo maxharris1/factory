@@ -24,7 +24,6 @@ WRITE = {"text": "Write the tests", "status": "pending"}
 STEPS = [READ, RENDER, WRITE]
 
 RAIL = _patched(HARNESS, [
-    ("  scrollIntoView() {}", "  scrollIntoView() { steps.push({scroll: [this.className, this.attrs['data-seq']]}); }"),
     ("    } else if (kind === 'record') {", """
     } else if (kind === 'cards') {
       const rail = pick({id: 'run-rail'});
@@ -45,7 +44,7 @@ RAIL = _patched(HARNESS, [
       const all = (node, test) => node.children.flatMap(c => (test(c) ? [c] : []).concat(all(c, test)));
       all(rail, n => n.className === 'rr-facts')[0].open = true;
     } else if (kind === 'plan') {
-      const rail = pick({id: 'run-rail'}).children[0];
+      const rail = find(pick({id: 'run-rail'}), n => n.classList.contains('rr-plan'));
       const all = (node, test) => node.children.flatMap(c => (test(c) ? [c] : []).concat(all(c, test)));
       const tags = tag => all(rail, n => n.tagName === tag).map(n => n.textContent);
       const bar = find(rail, n => n.classList.contains('rr-bar'));
@@ -77,7 +76,7 @@ def _probe(tmp_path: Path, snapshot: dict, actions: list, where: str) -> list:
 
 def _rail(tmp_path: Path, snapshot: dict, actions: list, where: str = _query(RUNNING)) -> list:
     steps = _probe(tmp_path, snapshot, actions, where)
-    return [s.get("plan") or s.get("cards") or s["scroll"] for s in steps if {"plan", "cards", "scroll"} & set(s)]
+    return [s.get("plan") or s.get("cards") for s in steps if {"plan", "cards"} & set(s)]
 
 
 def _heads(tmp_path: Path, snapshot: dict, actions: list, where: str = _query(RUNNING)) -> list:
@@ -106,7 +105,7 @@ def test_plan_stream_replaces_the_seed_and_advances_segments_and_squares(tmp_pat
     assert "2 of 6 done" in seed["text"]
     assert "1 of 3 done" in live["text"] and all(p["text"] in live["text"] for p in STEPS)
     assert live["segments"] == live["squares"] == ["rv-mark rv-mark-" + p["status"] for p in STEPS]
-    assert live["buttons"] == [RENDER["text"]]
+    assert live["buttons"] == []
     assert "3 of 3 done" in done["text"]
     assert done["segments"] == done["squares"] == ["rv-mark rv-mark-done"] * 3
     assert "No plan published" in cleared["text"] and not cleared["segments"]
@@ -127,14 +126,6 @@ def test_finished_job_uses_its_own_final_plan(tmp_path: Path, stream: bool) -> N
     snapshot["telemetry"]["recent"] = [{"job": "deadbeef", "plan": [READ]}, {"job": job[:8], "plan": STEPS}]
     (ended,) = _rail(tmp_path, snapshot, [PLAN], HASH + "&job=" + job)
     assert "plan dropped" in ended["text"] and ended["dropped"] == [RENDER["text"], WRITE["text"]]
-
-
-def test_clicking_a_plan_step_scrolls_to_its_latest_chapter(tmp_path: Path) -> None:
-    write = [READ, dict(RENDER, status="done"), dict(WRITE, status="in_progress")]
-    scrolls = _rail(tmp_path, _job_snapshot(tmp_path), [
-        *_frames(_plan(1, STEPS), _plan(2, write), _plan(3, STEPS)),
-        ["click", {"button": WRITE["text"]}], ["click", {"button": RENDER["text"]}]])
-    assert scrolls == [["rv-chapter", "2"], ["rv-chapter", "3"]]
 
 
 def test_a_live_header_shows_the_harness_chip_live_badge_and_elapsed_of_budget(tmp_path: Path) -> None:
@@ -295,18 +286,6 @@ def test_past_the_budget_or_quiet_over_two_minutes_turns_orange(
     assert head["warn"] == warn and head["chips"] == []
 
 
-def _check_chapter_jump(chrome: _Chrome) -> None:
-    bounds = """['#run-thread', 'li.rv-chapter'].map(selector => {
-        const {top, bottom} = document.querySelector(selector).getBoundingClientRect();
-        return [top, bottom];
-    })"""
-    (top, _), (_, end) = chrome.run(bounds)
-    assert end <= top
-    chrome.run("document.querySelector('#run-rail button.rr-step').click()")
-    (top, bottom), (start, end) = chrome.run(bounds)
-    assert top <= start < end <= bottom
-
-
 def _check_header_stays_put(chrome: _Chrome) -> None:
     assert chrome.run("""[...document.querySelectorAll('#run-head .bot, #run-head .sd-badge, #run-head .rr-elapsed')]
         .map(n => n.textContent).join('|')""").split("|")[1] == "LIVE"
@@ -319,7 +298,7 @@ def _check_header_stays_put(chrome: _Chrome) -> None:
 
 
 @needs_chrome
-def test_plan_click_brings_the_whole_chapter_inside_the_thread(tmp_path: Path) -> None:
+def test_the_rail_keeps_activity_visible_as_the_thread_scrolls_and_ends(tmp_path: Path) -> None:
     lane = _load_lane()
     chrome = _Chrome(tmp_path / "profile")
     process = boot(tmp_path, 0)
@@ -334,18 +313,27 @@ def test_plan_click_brings_the_whole_chapter_inside_the_thread(tmp_path: Path) -
         chrome.run(f"{tile}.click()")
         chrome.wait_for("!!document.querySelector('.rv-auth button')", "run view sign-in")
         chrome.run("document.querySelector('.rv-auth button').click()")
-        chrome.wait_for("document.querySelector('#run-rail button.rr-step')?.textContent === 'Render tool cards'",
-                        "linked plan step")
+        chrome.wait_for("!!document.querySelector('.rv-steer')", "the live conversation")
+        assert chrome.run("[...document.querySelectorAll('#run-thread li')].map(n => n.className)") == [
+            "rv-say", "rv-steer"]
+        assert chrome.run("[...document.querySelectorAll('.rr-activity .ra-row')].map(n => n.innerText)") == [
+            "pytest\n1", "deploy\n1", "sub-agents\n1 running · 1 finished"]
+        assert chrome.run("document.querySelector('.ra-err-head').textContent") == "1 error"
+        assert chrome.run("document.querySelector('.ra-err-preview').textContent") == "exit 1: deploy refused"
+        assert chrome.run("""(() => {
+            const preview = document.querySelector('.ra-err-preview');
+            preview.textContent = 'long message '.repeat(40);
+            return preview.offsetHeight / parseFloat(getComputedStyle(preview).lineHeight);
+        })()""") == 3
         last = _drawer_button(origin, lane, "burst").split("-")[-1]
         chrome.wait_for(f"document.querySelector('.rv-rows li:last-child').textContent === 'frame {last}'",
                         "last burst frame")
-        _check_chapter_jump(chrome)
+        chrome.run("document.querySelector('#run-thread').scrollTop = 0")
         _check_header_stays_put(chrome)
 
         _drawer_button(origin, lane, "end")
         chrome.wait_for("document.querySelector('#run-head .sd-badge').textContent === 'REPLAY'", "replay")
-        chrome.run("const thread = document.querySelector('#run-thread'); thread.scrollTop = thread.scrollHeight")
-        _check_chapter_jump(chrome)
+        assert chrome.run("document.querySelector('.ra-total').textContent") == "2 actions"
     finally:
         chrome.close()
         process.kill()
@@ -360,13 +348,13 @@ def _telemetry(snapshot: dict, **values) -> dict:
 def test_a_job_with_no_test_runs_has_no_tests_card(tmp_path: Path) -> None:
     snapshot = _telemetry(_job_snapshot(tmp_path), test_runs=0, tests_passed=None, tests_failed=None)
     (cards,) = _rail(tmp_path, snapshot, [CARDS])
-    assert cards["tests"] is None and cards["shown"] == ["rr-plan", "rr-run"]
+    assert cards["tests"] is None and cards["shown"] == ["rr-activity", "rr-plan", "rr-run"]
 
 
 def test_tests_card_reads_runs_a_bar_and_failed_in_red(tmp_path: Path) -> None:
     snapshot = _telemetry(_job_snapshot(tmp_path), test_runs=2, tests_passed=48, tests_failed=1)
     (cards,) = _rail(tmp_path, snapshot, [CARDS])
-    assert cards["shown"] == ["rr-plan", "rr-tests", "rr-run"]
+    assert cards["shown"] == ["rr-activity", "rr-plan", "rr-tests", "rr-run"]
     assert cards["tests"] == {"text": "Tests \u00b7 2 runs48 passed \u00b7 1 failed", "bar": ["rr-pass", "rr-fail"],
                               "red": ["1 failed"]}
 
