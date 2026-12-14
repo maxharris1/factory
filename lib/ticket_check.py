@@ -279,12 +279,72 @@ _UI_LABEL_NOUN = (
     r"previews?|panels?|views?|viewers?|panes?|pages?|banners?|toasts?|modals?|dialogs?|"
     r"drawers?|tooltips?|buttons?|links?|icons?|tabs?|summaries?)"
 )
+_UI_LAYOUT_SUBJECT = (
+    rf"(?:{_UI_LABEL_NOUN}|"
+    r"headers?|footers?|nav(?:igation)?|menus?|toolbars?|sidebars?|navbars?|"
+    r"layouts?|grids?|columns?|rows?|containers?|sections?|"
+    r"titles?|headings?|subheadings?|captions?|copy|paragraphs?|"
+    r"(?:input|form|text|search|key)\s+fields?|inputs?|controls?|actions?|chips?|cells?|"
+    r"checkboxes?|toggles?|avatars?|thumbnails?|carousels?|scrubber|spinners?|skeletons?)"
+)
+_UI_WRAPPED_GUARD = (
+    r"(?!\s+in\s+(?:a\s+|an\s+|the\s+)?(?:json|xml|yaml|http|envelope|response|payload|object)\b)"
+)
+_LINE_COUNT = r"(?:a\s+(?:single|second|new|next)|the\s+next|one|two|three|four|multiple|several|\d+)"
+_COL_COUNT = r"(?:a\s+single|one|two|three|four|\d+)"
 _UI_LAYOUT_WITH_METRIC = re.compile(
-    r"\b(?:fits?\s+(?:on\s+(?:one|a\s+single|\d+)\s+lines?|in(?:to)?\s+(?:one|two|three|\d+)\s+columns?|"
-    r"within\s+(?:the\s+)?\d+(?:\.\d+)?\s*(?:css\s+)?px)|"
-    r"(?:stays?|remains?)\s+(?:aligned|centered|pinned|on\s+(?:one|a\s+single)\s+line)|"
-    r"(?:wraps?|truncat(?:es?|ed)|clips?|clipped|overlaps?|stacks?|collaps(?:es?|ed)|align(?:s|ed)?|center(?:s|ed)?)"
-    r"(?:\s+(?:cleanly|properly|correctly|without\s+\w+))?\s+at\s+(?:a\s+)?(?:\d+(?:\.\d+)?\s*(?:css\s+)?px|\d{3,4}\s*(?:x|×|by)\s*\d{3,4}))\b",
+    rf"\b(?:fits?\s+(?:on(?:to)?\s+{_LINE_COUNT}\s+lines?|in(?:to)?\s+{_COL_COUNT}\s+columns?|"
+    r"within\s+(?:the\s+)?(?:\d+(?:\.\d+)?\s*(?:css\s+)?px|viewport|container|card|frame|screen|bounds?)|"
+    r"inside\s+(?:the\s+)?(?:viewport|container|card|frame|box|screen|bounds?)|"
+    r"without\s+(?:wrapping|truncating|clipping|overlapping|overflowing|scrolling))|"
+    rf"(?:(?:word|line)[- ])?(?:wraps?|wrapped|wrapping)\s+(?:(?:\S+\s+){{0,4}}(?:on(?:to)?|to|into|across|over)\s+{_LINE_COUNT}\s+lines?|"
+    r"(?:cleanly|properly|correctly|gracefully|naturally|nicely|without\s+\w+))|"
+    rf"(?:breaks?|splits?|spans?)\s+(?:(?:on(?:to)?|to|into|across|over)\s+)?{_LINE_COUNT}\s+lines?|"
+    r"(?:does\s+not|doesn['’]t|do\s+not|don['’]t|never|without)\s+"
+    r"(?:wrap|wrapping|truncate|truncating|clip|clipping|overlap|overlapping|overflow|overflowing)|"
+    r"truncat(?:es?|ed|ing)\s+(?:with\s+(?:an?\s+)?ellipsis|cleanly|properly|correctly)|"
+    r"with\s+(?:an?\s+)?ellipsis|"
+    r"(?:stacks?|stacked|stacking)\s+(?:vertically|horizontally|cleanly|properly|"
+    rf"in(?:to)?\s+{_COL_COUNT}\s+(?:columns?|rows?))|"
+    rf"(?:collaps(?:es?|ed|ing)|reflows?|switches?|shifts?)\s+(?:in)?to\s+(?:{_COL_COUNT}[- ]columns?|"
+    r"(?:a\s+)?(?:stacked|compact|vertical|accordion|hamburger|menu|icon|drawer|dropdown)\b)|"
+    rf"(?:uses?|using)\s+{_COL_COUNT}[- ]columns?|"
+    rf"(?:is|are|stays?|remains?)\s+on\s+{_LINE_COUNT}\s+lines?|"
+    rf"(?:stays?|remains?)\s+(?:aligned|centered|pinned|sticky|readable|legible|wrapped|stacked|collapsed|"
+    rf"single[- ]line|in(?:to)?\s+{_COL_COUNT}\s+columns?|"
+    r"(?:within|inside)\s+(?:the\s+)?(?:viewport|container|card|frame|box|screen|bounds?))|"
+    r"(?:left|right|center|top|bottom|horizontally|vertically)[- ]aligned|"
+    r"(?:horizontally|vertically)\s+centered|"
+    r"aligns?\s+(?:left|right|center|cleanly|properly|vertically|horizontally)|"
+    rf"{_COL_COUNT}[- ]column\s+(?:layout|grid|view|mode)|"
+    r"(?:wraps?|truncat(?:es?|ed)|clips?|clipped|overlaps?|overflows?|stacks?|collaps(?:es?|ed)|align(?:s|ed)?|center(?:s|ed)?)"
+    r"(?:\s+(?:cleanly|properly|correctly|without\s+\w+))?\s+at\s+(?:a\s+)?(?:\d+(?:\.\d+)?\s*(?:css\s+)?px|\d{3,4}\s*(?:x|×|by)\s*\d{3,4})|"
+    r"\d+(?:\.\d+)?\s*(?:css\s+)?px\s+(?:padding|margins?|gaps?|gutters?|font(?:\s+size)?|line[- ]height|border[- ]radius)|"
+    r"(?:padding|margins?|gaps?|gutters?|font[- ]size|line[- ]height|border[- ]radius)\s+"
+    r"(?:of\s+|is\s+|at\s+least\s+|<=?\s*|>=?\s*)?\d+(?:\.\d+)?\s*(?:css\s+)?px|"
+    rf"{_UI_LAYOUT_SUBJECT}\s+(?:(?:that|which)\s+)?(?:(?:(?:does|do|will|must|should|can|may)\s+(?:not\s+)?|"
+    r"(?:doesn['’]t|don['’]t|won['’]t|can['’]t|cannot)\s+)?"
+    r"(?:(?:word|line)[- ])?(?:wraps?|truncates?|clips?|overlaps?|overflows?|stacks?|collapses?|expands?|shrinks?|reflows?|aligns?|centers?|pins?|fits?)"
+    rf"|(?:is|are|stays?|remains?)\s+(?:not\s+)?(?:wrapped{_UI_WRAPPED_GUARD}|"
+    r"truncated|clipped|stacked|collapsed|expanded|aligned|centered|pinned|readable|legible)))\b",
+    re.IGNORECASE,
+)
+_UI_SHARED_METRIC_SURFACE = re.compile(rf"\b{_UI_LAYOUT_SUBJECT}\b", re.IGNORECASE)
+_UI_SHARED_METRIC_LAYOUT_VERB = re.compile(
+    rf"\b(?:(?:word|line)[- ])?(?:wraps?|wrapped{_UI_WRAPPED_GUARD}|truncat(?:es?|ed)|clips?|clipped|"
+    r"overlaps?|overflows?|stacks?|stacked|collaps(?:es?|ed)|expands?|expanded|shrinks?|reflows?|"
+    r"align(?:s|ed)?|center(?:s|ed)?|pins?|pinned|fits?)\b",
+    re.IGNORECASE,
+)
+_UI_SHARED_METRIC_DISPLAY_SURFACE = re.compile(
+    rf"\b(?:{_UI_LABEL_NOUN}|"
+    r"titles?|headings?|subheadings?|captions?|copy|nav(?:igation)?|menus?|toolbars?|sidebars?|navbars?|"
+    r"footers?|layouts?|grids?|containers?|(?:input|form|text|search|key)\s+fields?|inputs?|controls?|"
+    r"avatars?|thumbnails?|carousels?|scrubber|spinners?|skeletons?)\b",
+    re.IGNORECASE,
+)
+_UI_SHARED_METRIC_DISPLAY_VERB = re.compile(
+    r"\b(?:show(?:s|n)?|display(?:s|ed)?|renders?|rendered|appears?|disappears?|hides?|hidden)\b",
     re.IGNORECASE,
 )
 _BACKEND_ASSERTION = re.compile(
@@ -1096,6 +1156,19 @@ def _split_metric_clauses(text: str) -> list[str]:
     return clauses
 
 
+def _is_ui_clause_with_shared_metric(clause: str) -> bool:
+    surface = _UI_SHARED_METRIC_SURFACE.search(clause)
+    if surface is not None and any(
+        match.start() > surface.start()
+        for match in _UI_SHARED_METRIC_LAYOUT_VERB.finditer(clause)
+    ):
+        return True
+    return bool(
+        _UI_SHARED_METRIC_DISPLAY_SURFACE.search(clause)
+        and _UI_SHARED_METRIC_DISPLAY_VERB.search(clause)
+    )
+
+
 def _is_ui_observable_criterion(text: str) -> bool:
     plain = _INLINE_CODE.sub(" ", text)
     if (
@@ -1111,13 +1184,12 @@ def _is_ui_observable_criterion(text: str) -> bool:
     if _UI_LAYOUT_WITH_METRIC.search(plain) or not _BACKEND_ASSERTION.search(plain):
         return True
     for clause in _split_metric_clauses(plain):
-        if not _has_ui_metric(clause):
-            continue
         if _BACKEND_ASSERTION.search(clause):
             continue
         if _BACKEND_METRIC_CLAUSE.search(clause) and not _UI_WIDGET.search(clause):
             continue
-        return True
+        if _has_ui_metric(clause) or _is_ui_clause_with_shared_metric(clause):
+            return True
     return False
 
 
