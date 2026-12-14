@@ -203,6 +203,40 @@ def test_sparse_pushes_without_receipts_respect_fallback_cooldown():
     assert len(history) == 100
 
 
+def _replay_decide(monkeypatch, capsys, history: list[dict], stamps: list[datetime]) -> list[datetime]:
+    def read(path):
+        page = int(path.partition("&page=")[2] or "1")
+        return {"workflow_runs": history[(page - 1) * 100 : page * 100]}
+
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    scans = []
+    for run_id, at in enumerate(stamps, start=1000):
+        history.insert(0, audit_run(run_id, "push", at, conclusion=None, status="in_progress"))
+        monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
+        assert v2_rollout.decide(at) == 0
+        if capsys.readouterr().out == "scan=true\n":
+            scans.append(at)
+        history[0] = audit_run(run_id, "push", at)
+    return scans
+
+
+def test_full_first_page_with_end_of_history_keeps_oldest_fallback(monkeypatch, capsys):
+    at = NOW.replace(hour=1, minute=46)
+    dense = [NOW.replace(hour=2, minute=47) + timedelta(seconds=10 * i) for i in range(18 * 6 + 1)]
+    stamps = [at, NOW.replace(hour=2, minute=20), *dense]
+    assert dense[-1] == NOW.replace(hour=3, minute=5)
+    assert _replay_decide(monkeypatch, capsys, [], stamps) == [at, dense[0]]
+
+    cancelled = [NOW.replace(minute=58) + timedelta(seconds=30 * i) for i in range(96)]
+    assert cancelled[-1] == NOW.replace(hour=1, minute=45, second=30)
+    history = [audit_run(i, "push", t, conclusion="cancelled") for i, t in enumerate(reversed(cancelled), start=1)]
+    pushes = [NOW.replace(hour=h, minute=m) for h, m in [(1, 46), (2, 3), (2, 47), (2, 48)]]
+    assert _replay_decide(monkeypatch, capsys, history, pushes) == [pushes[0], pushes[2]]
+    assert len(history) == 100
+
+
 @pytest.mark.parametrize("seconds", [30, 60])
 def test_dense_pushes_do_not_hide_fresh_receipt_or_repeat_fallback(monkeypatch, capsys, seconds):
     receipt = NOW.replace(minute=7)

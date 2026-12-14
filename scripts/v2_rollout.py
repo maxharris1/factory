@@ -66,17 +66,20 @@ def _time(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
-def _audit_history() -> list[Row]:
+def _audit_history() -> tuple[list[Row], bool]:
+    """Newest-first audit runs, and whether the API reached the end of history."""
     history = []
     for page in range(1, 6):
         path = AUDIT_RUNS_PATH if page == 1 else f"{AUDIT_RUNS_PATH}&page={page}"
         batch = _read(path)["workflow_runs"]
         history.extend(batch)
-        if len(batch) < AUDIT_PAGE or sum(r["event"] == "schedule" for r in history) >= 2:
+        if len(batch) < AUDIT_PAGE:
+            return history, True
+        if sum(r["event"] == "schedule" for r in history) >= 2:
             break
         if _time(history[0]["created_at"]) - _time(history[-1]["created_at"]) >= timedelta(hours=4):
             break
-    return history
+    return history, False
 
 
 def _closed_pulls(start: datetime) -> list[Row]:
@@ -109,8 +112,8 @@ def _slot(created: datetime) -> int:
     return (created - FALLBACK_EPOCH) // INTERVAL
 
 
-def _covers(history: list[Row], start: datetime) -> bool:
-    return len(history) < AUDIT_PAGE or any(r.get("created_at") and _time(r["created_at"]) <= start for r in history)
+def _covers(history: list[Row], start: datetime, complete: bool) -> bool:
+    return complete or len(history) < AUDIT_PAGE or any(r.get("created_at") and _time(r["created_at"]) <= start for r in history)
 
 
 def _fallback_due(created: datetime, last_scan: datetime | None) -> bool:
@@ -123,6 +126,7 @@ def delivery(
     self_id: int | str | None = None,
     *,
     event: str | None = None,
+    complete: bool = False,
 ) -> Delivery:
     self_row = next((r for r in history if _same_id(r.get("id"), self_id)), None)
     self_event = event if event is not None else (self_row.get("event", "push") if self_row else "push")
@@ -171,7 +175,7 @@ def delivery(
         and _is_earlier(r, (t := _time(r["created_at"])), self_created, self_id)
         and (floor is None or t > floor)
     )
-    if floor is None and prior_pushes and not _covers(history, prior_pushes[0] - INTERVAL):
+    if floor is None and prior_pushes and not _covers(history, prior_pushes[0] - INTERVAL, complete):
         oldest_slot = _slot(prior_pushes[0])
         if _slot(self_created) - oldest_slot >= 2:
             prior_pushes = [t for t in prior_pushes if _slot(t) > oldest_slot]
@@ -289,8 +293,8 @@ def decide(now: datetime | None = None) -> int:
         print("scan=true")
         return 0
     now = now or datetime.now(timezone.utc)
-    history = _audit_history()
-    result = delivery(history, now, os.environ.get("GITHUB_RUN_ID") or None, event=event)
+    history, complete = _audit_history()
+    result = delivery(history, now, os.environ.get("GITHUB_RUN_ID") or None, event=event, complete=complete)
     value = "true" if result.scan else "false"
     _write_output("scan", value)
     print(f"scan={value}")
@@ -301,10 +305,10 @@ def report(now: datetime | None = None) -> int:
     from scripts import v2_flow
 
     now = now or datetime.now(timezone.utc)
-    history = _audit_history()
+    history, complete = _audit_history()
     event = os.environ.get("GITHUB_EVENT_NAME") or None
     run_id = os.environ.get("GITHUB_RUN_ID") or None
-    result = delivery(history, now, run_id, event=event)
+    result = delivery(history, now, run_id, event=event, complete=complete)
     rows = _recent()
     tip = _read("commits/main")["sha"]
     runs = _read("actions/workflows/main.yml/runs?branch=main&per_page=100")["workflow_runs"]
