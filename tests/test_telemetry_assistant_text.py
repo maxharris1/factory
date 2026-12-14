@@ -98,3 +98,30 @@ def test_a_secret_in_a_message_is_scrubbed_at_any_length(tmp_path: Path, harness
     no_secret(event)
     stream = (tmp_path / "state" / "stream.jsonl").read_text()
     assert GH_TOKEN[:12] not in stream and ENV_SECRET[:8] not in stream
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_a_secret_across_the_cut_point_is_redacted_whole(tmp_path: Path, harness: str) -> None:
+    secret = "violet pineapple meadow"
+    text = "a " * 16376 + secret + " end"
+    [event] = _assistants(tmp_path, harness, text, environ={"DEPLOY_SECRET": secret})
+    assert event["text"] == ("a " * 16376 + "[redacted-env] end")[: telemetry.ASSISTANT_TEXT_BYTES]
+    assert event["cut"] is True
+    assert "violet" not in (tmp_path / "state" / "stream.jsonl").read_text()
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_the_byte_limit_and_cut_apply_to_the_scrubbed_text(tmp_path: Path, harness: str) -> None:
+    [spaced] = _assistants(tmp_path / "spaced", harness, "hello     " * 5000)
+    assert spaced == {**spaced, "text": " ".join(["hello"] * 5000)}
+    assert "cut" not in spaced
+    [solid] = _assistants(tmp_path / "solid", harness, "y" * 50_000)
+    assert solid["text"] == "y" * telemetry.ASSISTANT_TEXT_BYTES
+    assert solid["cut"] is True
+
+
+def test_a_message_too_long_to_scrub_whole_is_hidden_and_marked(tmp_path: Path) -> None:
+    text = "a " * telemetry.ASSISTANT_SCAN_CHARS
+    [event] = _assistants(tmp_path, "codex", text)
+    assert event["text"] == telemetry.HIDDEN
+    assert event["cut"] is True

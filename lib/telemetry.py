@@ -121,8 +121,8 @@ the scrubber is blind and every tool name and live run text is stored as
 telemetry mode, a private, normalized stream.jsonl beside events.jsonl
 stores replay events (assistant, thinking, tool_start, tool_end, plan,
 subagent, error, browser, steer), with a sequence and timestamp. Text previews are scrubbed before
-being clipped to 4096 UTF-8 bytes; an assistant message is clipped at 32 KiB instead, and a clipped
-one says `cut: true`. A browser event's URL keeps only its
+being clipped to 4096 UTF-8 bytes; an assistant message is scrubbed whole and then clipped at 32 KiB
+instead, and a clipped one says `cut: true`. One longer than 64 Ki characters is hidden whole. A browser event's URL keeps only its
 scheme, host, port and path (`scrub_url`). Prompts, raw tool arguments and the
 worker environment report are excluded. Like the raw log it is capped at
 20 MiB per generation with one backup; only its directory is stored in the
@@ -204,7 +204,7 @@ REPLAY_LOG_NAME = "stream.jsonl"
 REPLAY_ROOT_ENV = "ORCH_REPLAY_ROOT"
 PREVIEW_BYTES = 4096
 ASSISTANT_TEXT_BYTES = 32 * 1024
-ASSISTANT_SCAN_CHARS = ASSISTANT_TEXT_BYTES
+ASSISTANT_SCAN_CHARS = 2 * ASSISTANT_TEXT_BYTES
 MAX_LOG_BYTES = 20 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
 RECENT_STEPS = 20
@@ -1618,13 +1618,12 @@ class Replay:
         return text.encode("utf-8", errors="replace")[:PREVIEW_BYTES].decode("utf-8", errors="ignore")
 
     def assistant_text(self, value: str) -> dict[str, Any]:
-        text = self.scrub(value[:ASSISTANT_SCAN_CHARS], ASSISTANT_SCAN_CHARS)
+        """The whole message is scrubbed before it is cut: a secret across the cut is still matched whole."""
         if len(value) > ASSISTANT_SCAN_CHARS:
-            # The scrubber saw only part of the last word, which may be part of a secret.
-            text = text.rpartition(" ")[0] or HIDDEN
-        data = text.encode("utf-8", errors="replace")
-        if len(data) <= ASSISTANT_TEXT_BYTES and len(value) <= ASSISTANT_SCAN_CHARS:
-            return {"text": text}
+            return {"text": HIDDEN, "cut": True}
+        data = self.scrub(value, ASSISTANT_SCAN_CHARS).encode("utf-8", errors="replace")
+        if len(data) <= ASSISTANT_TEXT_BYTES:
+            return {"text": data.decode("utf-8")}
         return {"text": data[:ASSISTANT_TEXT_BYTES].decode("utf-8", errors="ignore"), "cut": True}
 
     def emit(self, now: float, kind: str, **fields: Any) -> int | None:
