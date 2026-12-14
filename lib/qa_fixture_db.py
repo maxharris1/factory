@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -16,6 +17,9 @@ from lib.qa_env import DEFAULT_STATE_REL, default_orch_db
 from lib.qa_storage import check_id
 
 MARKER_NAME = ".fixture-lane.json"
+ROWS_CAP = 100
+_EVIDENCE_KEYS = frozenset({"lane", "run_id", "tables"})
+_EVIDENCE_TABLE_KEYS = frozenset({"before_rows", "after_rows", "changed"})
 _MARKER_CAP = 4096
 _SIDECARS = ("-wal", "-shm", "-journal")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -93,6 +97,181 @@ def open_readwrite(handle: LaneHandle, *, env: Mapping[str, str] | None = None) 
         yield conn
     finally:
         conn.close()
+
+
+@dataclass(frozen=True)
+class TableStat:
+    rows: int
+    digest: str
+
+
+def snapshot(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> None:
+    """Save the database as this claim's baseline, inside the lane root so a
+    later process holding the same claim can restore it."""
+    with open_readonly(handle, env=env) as src:
+        baseline, _ = _baseline(handle)
+        dst = sqlite3.connect(baseline.as_uri() + "?mode=rwc", uri=True)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+
+
+def restore(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> None:
+    with open_readwrite(handle, env=env) as dst:
+        baseline, exists = _baseline(handle)
+        if not exists:
+            raise FixtureRefused(f"no baseline: lane {handle.lane} run {handle.run_id} has no snapshot")
+        src = sqlite3.connect(baseline.as_uri() + "?mode=ro", uri=True)
+        try:
+            src.backup(dst)
+        finally:
+            src.close()
+
+
+def tables(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> list[str]:
+    with open_readonly(handle, env=env) as conn:
+        return _tables(conn)
+
+
+def rows(
+    handle: LaneHandle,
+    table: str,
+    *,
+    columns: list[str] | None = None,
+    where: Mapping[str, object] | None = None,
+    limit: int = ROWS_CAP,
+    env: Mapping[str, str] | None = None,
+) -> list[dict[str, object]]:
+    """Up to `limit` rows of `table`, filtered by column equality. Every
+    identifier must name an existing table or column; values are bound."""
+    where = where or {}
+    with open_readonly(handle, env=env) as conn:
+        if table not in _tables(conn):
+            raise FixtureRefused(f"unknown identifier: table {table!r}")
+        known = _columns(conn, table)
+        selected = list(columns) if columns else known
+        for name in [*selected, *where]:
+            if name not in known:
+                raise FixtureRefused(f"unknown identifier: column {name!r} of {table!r}")
+        cols = ", ".join(map(_quote, selected))
+        sql = f"SELECT {cols} FROM {_quote(table)}"
+        if where:
+            sql += " WHERE " + " AND ".join(f"{_quote(name)} IS ?" for name in where)
+        sql += f" ORDER BY {cols} LIMIT ?"
+        cursor = conn.execute(sql, [*where.values(), min(max(limit, 1), ROWS_CAP)])
+        return [dict(zip(selected, row)) for row in cursor]
+
+
+def aggregate(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> dict[str, TableStat]:
+    """Each table's row count and a digest of its sorted rows, so an UPDATE
+    that keeps the count still shows as a change."""
+    stats = {}
+    with open_readonly(handle, env=env) as conn:
+        for table in _tables(conn):
+            cols = ", ".join(map(_quote, _columns(conn, table)))
+            digest = hashlib.sha256()
+            count = 0
+            for row in conn.execute(f"SELECT {cols} FROM {_quote(table)} ORDER BY {cols}"):
+                digest.update(repr(row).encode() + b"\n")
+                count += 1
+            stats[table] = TableStat(count, digest.hexdigest())
+    return stats
+
+
+def compare(
+    before: Mapping[str, TableStat], after: Mapping[str, TableStat]
+) -> dict[str, tuple[TableStat | None, TableStat | None]]:
+    return {
+        name: (before.get(name), after.get(name))
+        for name in sorted(before.keys() | after.keys())
+        if before.get(name) != after.get(name)
+    }
+
+
+def evidence(
+    handle: LaneHandle, before: Mapping[str, TableStat], after: Mapping[str, TableStat]
+) -> dict[str, object]:
+    return {
+        "lane": handle.lane,
+        "run_id": handle.run_id,
+        "tables": {
+            name: {
+                "before_rows": _count(before.get(name)),
+                "after_rows": _count(after.get(name)),
+                "changed": before.get(name) != after.get(name),
+            }
+            for name in sorted(before.keys() | after.keys())
+        },
+    }
+
+
+def write_evidence(
+    handle: LaneHandle,
+    record: Mapping[str, object],
+    dest: Path | str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Store `record` only if it holds nothing beyond the approved counts, so
+    no row value, digest or path can reach evidence."""
+    env = os.environ if env is None else env
+    _verify(handle, env)
+    _check_evidence(handle, record)
+    dest = Path(os.path.abspath(dest))
+    _check_not_production((dest,), env)
+    dest.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+
+
+def _check_evidence(handle: LaneHandle, record: Mapping[str, object]) -> None:
+    if set(record) != _EVIDENCE_KEYS:
+        raise FixtureRefused(f"unapproved evidence: fields {sorted(map(str, record))}")
+    if (record["lane"], record["run_id"]) != (handle.lane, handle.run_id):
+        raise FixtureRefused("unapproved evidence: lane or run_id differs from the handle")
+    entries = record["tables"]
+    if not isinstance(entries, Mapping):
+        raise FixtureRefused("unapproved evidence: tables is not a mapping")
+    for name, entry in entries.items():
+        if not (isinstance(name, str) and isinstance(entry, Mapping) and set(entry) == _EVIDENCE_TABLE_KEYS):
+            raise FixtureRefused(f"unapproved evidence: table entry {name!r}")
+        counts_ok = all(entry[key] is None or type(entry[key]) is int for key in ("before_rows", "after_rows"))
+        if not (counts_ok and type(entry["changed"]) is bool):
+            raise FixtureRefused(f"unapproved evidence: table entry {name!r} holds a non-count value")
+
+
+def _count(stat: TableStat | None) -> int | None:
+    return None if stat is None else stat.rows
+
+
+def _baseline(handle: LaneHandle) -> tuple[Path, bool]:
+    """The claim's baseline file, keyed on the claim so a re-claim of the root
+    cannot restore another claim's snapshot."""
+    marker = _marker(handle.lane, handle.run_id, _db_parts(handle.root, handle.db))
+    key = hashlib.sha256(json.dumps(marker, sort_keys=True).encode()).hexdigest()[:16]
+    name = f".fixture-baseline-{key}.db"
+    root_fd = _open_root(handle.root)
+    try:
+        exists = _db_exists(root_fd, (name,))
+    finally:
+        os.close(root_fd)
+    return handle.root / name, exists
+
+
+def _tables(conn: sqlite3.Connection) -> list[str]:
+    query = (
+        "SELECT name FROM sqlite_master"
+        " WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name"
+    )
+    return [name for (name,) in conn.execute(query)]
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
+    # pragma_table_info is denied by the read-only authorizer.
+    return [col[0] for col in conn.execute(f"SELECT * FROM {_quote(table)} LIMIT 0").description]
+
+
+def _quote(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
 
 
 def _read_only(action: int, *_: object) -> int:
