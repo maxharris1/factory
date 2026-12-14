@@ -11,3 +11,5 @@ Source of truth:
 - Brief generator & schemas: `lib/brief/qa.py`
 - Rendered lane snapshots (`head`, `regression`, `base-check`): `tests/snapshots/qa/`
 - Receipt & result validation: `lib/qa_audit.py`, `lib/qa_cloud.py`
+
+Visual targets are advisory; `pass_test` stays binding. Ingest stores an unbacked `compared` as `unavailable`.

@@ -14,7 +14,7 @@ from lib.brief.common import BriefError
 from lib.brief.qa import WORKTREE, pack_ids, render_qa_brief
 from lib.design_contract import bind, resolve_at
 from lib.dispatcher import Comment
-from lib.qa_cloud import _scenario
+from lib.qa_cloud import Detail, LaneRow, _scenario, decide, visual_claims
 from tests.qa_support import HEAD_A, HEAD_B, Harness, qa_config, qa_report, ready
 from tests.regenerate_brief_snapshots import QA_FACTS, download_link
 from tests.test_design_contract import PRIVATE, SIGNED, png
@@ -458,3 +458,134 @@ def test_a_malformed_target_is_refused(change: dict) -> None:
     scenario = replace(QA_FACTS.scenarios[0], target={**target, **change})
     with pytest.raises(BriefError, match="malformed visual target"):
         render_qa_brief(replace(QA_FACTS, scenarios=(scenario, *QA_FACTS.scenarios[1:])), "claude-cloud")
+
+
+SPATIAL = "the lane header stays above the fold at 390x844"
+
+
+def _target(fidelity: str = "directional", **extra: object) -> dict:
+    return {
+        "board": "QaLanePhone", "state": "idle", "fidelity": fidelity, "viewport": [390, 844],
+        "surface": {"x": 10, "y": 10, "width": 390, "height": 844},
+        "assets": [{"role": "still", "version": "abcd", "path": "design/QaLanePhone.png"}], **extra,
+    }
+
+
+def _skeleton(brief: str) -> dict:
+    section = brief.split("\n## Result file\n", 1)[1].split("\n\n## ", 1)[0]
+    [body] = [body for _, body in re.findall(r"^(`{4,})\n(.*?)\n\1$", section, re.M | re.S)]
+    return json.loads(body)
+
+
+def _detail(target: dict | None) -> Detail:
+    item = {"id": "qa-1", "criterion": "ac-2", "steps": "open the lane.", "passes": SPATIAL, "target": target}
+    return Detail(head=HEAD_A, scope="full", runner="claude-cloud", arm="primary", run_id="run-1", pr=1,
+                  ids=("qa-1",), live={"qa-1": item}, regression=(), new=())
+
+
+def _lane_result(visual: object = None, artifacts: tuple[str, ...] = ("after-screenshot.png", "pass-output.txt")) -> dict:
+    scenario = {
+        "id": "s-1", "criterion": "ac-2", "result": "verified", "cause": None, "observed": "header above the fold",
+        "artifacts": [{"path": f"s-1/{name}", "sha256": "0" * 64, "size": 1} for name in artifacts],
+        "findings": [], **({} if visual is None else {"visual": visual}),
+    }
+    return {"run_id": "run-1", "lane": 1, "kind": "head", "status": "PASS", "scenarios": [scenario]}
+
+
+def _manifest(result: dict, mismatched: tuple[str, ...] = ()) -> dict:
+    files = [dict(a) for item in result["scenarios"] for a in item["artifacts"]]
+    return {"files": files, "mismatches": [{"path": path, "reason": "sha256"} for path in mismatched]}
+
+
+def _reported(result: dict) -> LaneRow:
+    return LaneRow(
+        lane_id="l-1", run_id="run-1", job_id="j-1", slice=0, kind="head", lane_no=1, scenarios=("qa-1",),
+        commit=HEAD_A, base_commit=HEAD_B, runner="claude-cloud", agent_id="a-1", agent_url=None, state="reported",
+        attempt=1, reason=None, result=result, started_at=0.0, launch_called_at=0.0, pack_keys=None,
+    )
+
+
+def _spatial_brief() -> str:
+    spatial = replace(QA_FACTS.scenarios[0], pass_test=SPATIAL, target=_target())
+    return render_qa_brief(replace(QA_FACTS, scenarios=(spatial, *QA_FACTS.scenarios[1:])), "claude-cloud")
+
+
+def test_spatial_pass_test_survives_directional_target() -> None:
+    base = QA_FACTS.scenarios[0]
+    brief = _spatial_brief()
+
+    scenarios = brief.split("\n## Scenarios are fixed\n", 1)[1].split("\n\n## ", 1)[0]
+    assert SPATIAL in scenarios
+    rules = brief.split("\n## Visual targets\n", 1)[1].split("\n\n## ", 1)[0]
+    assert "The scenario's `pass_test` is the only binding claim" in rules
+    assert "judge it from the `pass_test` alone, whatever the target shows" in rules
+    entries = {s["id"]: s for s in _skeleton(brief)["scenarios"]}
+    assert entries[base.id]["visual"] == {
+        "target": "QaLanePhone/idle", "comparison": "<compared|unavailable>",
+        "drift": "<none|advisory|beyond-tolerance>",
+    }
+    assert all("visual" not in s for sid, s in entries.items() if sid != base.id)
+
+
+def test_directional_drift_is_advisory() -> None:
+    rules = _spatial_brief().split("\n## Visual targets\n", 1)[1].split("\n\n## ", 1)[0]
+    assert "When `fidelity` is `directional`, report drift in `observed` only, never as a finding" in rules
+    assert "beyond `constraints.tolerance_px` is a `[follow-up]` finding" in rules
+
+    detail = _detail(_target())
+    sent = _lane_result({"target": "QaLanePhone/idle", "comparison": "compared", "drift": "beyond-tolerance"})
+    stored = visual_claims(sent, detail, _manifest(sent))
+
+    [item] = stored["scenarios"]
+    assert item["visual"] == {"target": "QaLanePhone/idle", "comparison": "compared", "drift": "advisory"}
+    assert {k: v for k, v in item.items() if k != "visual"} == {
+        k: v for k, v in sent["scenarios"][0].items() if k != "visual"
+    }
+    assert decide([_reported(stored)], detail).table == (("qa-1", "ac-2", "Verified"),)
+
+    exact = visual_claims(sent, _detail(_target("exact")), _manifest(sent))
+    assert exact["scenarios"][0]["visual"]["drift"] == "beyond-tolerance"
+
+
+@pytest.mark.parametrize("target, visual, artifacts", [
+    ({"board": "QaLanePhone", "state": "idle", "unavailable": [{"kind": "missing"}]},
+     {"target": "QaLanePhone/idle", "comparison": "compared", "drift": "none"}, ("after-screenshot.png",)),
+    (_target("exact"), {"target": "QaLanePhone/idle", "comparison": "compared", "drift": "advisory"},
+     ("pass-output.txt",)),
+    (_target("exact"), None, ("after-screenshot.png",)),
+    (_target("exact"), {"target": "QaLanePhone/idle", "drift": "none"}, ("after-screenshot.png",)),
+    (_target("exact"), "compared", ("after-screenshot.png",)),
+    (_target("exact"), {"target": "Desktop/idle", "comparison": "compared", "drift": "none"},
+     ("after-screenshot.png",)),
+    (_target("exact"), {"comparison": "compared", "drift": "none"}, ("after-screenshot.png",)),
+], ids=["target-unavailable", "no-after-screenshot", "visual-absent", "comparison-omitted", "malformed",
+        "other-target", "target-omitted"])
+def test_missing_reference_is_never_a_verified_comparison(target: dict, visual: object, artifacts: tuple) -> None:
+    sent = _lane_result(visual, artifacts)
+
+    stored = visual_claims(sent, _detail(target), _manifest(sent))
+
+    [item] = stored["scenarios"]
+    assert item["visual"] == {"target": "QaLanePhone/idle", "comparison": "unavailable", "drift": "none"}
+    assert item["result"] == sent["scenarios"][0]["result"] == "verified"
+
+
+@pytest.mark.parametrize("manifest", [
+    {"files": [{"path": "s-1/pass-output.txt"}], "mismatches": [{"path": "s-1/after-screenshot.png", "reason": "missing"}]},
+    {"files": [{"path": "s-1/after-screenshot.png", "sha256": "0" * 64, "size": 1}], "mismatches": [{"path": "s-1/after-screenshot.png", "reason": "sha256"}]},
+], ids=["not-collected", "mismatched"])
+def test_a_screenshot_the_bundle_does_not_back_is_never_a_comparison(manifest: dict) -> None:
+    sent = _lane_result({"target": "QaLanePhone/idle", "comparison": "compared", "drift": "advisory"})
+
+    stored = visual_claims(sent, _detail(_target()), manifest)
+
+    assert stored["scenarios"][0]["visual"] == {"target": "QaLanePhone/idle", "comparison": "unavailable", "drift": "none"}
+
+
+def test_a_scenario_without_a_target_keeps_no_visual() -> None:
+    sent = _lane_result({"target": "QaLanePhone/idle", "comparison": "compared", "drift": "none"})
+
+    stored = visual_claims(sent, _detail(None), _manifest(sent))
+
+    assert "visual" not in stored["scenarios"][0]
+    assert "visual" in sent["scenarios"][0]

@@ -1,9 +1,9 @@
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal, cast
 
 from lib.handoff import matching_head
@@ -19,8 +19,9 @@ from lib.knowledge_claims import (
     claim_id,
 )
 from lib.knowledge_store import KnowledgeStore
-from lib.project_identity import ProjectId, ProjectIdentityRegistry, RepoKey
+from lib.project_identity import ProjectId, ProjectIdentityRegistry, RepoKey, project_id
 
+VERSION = 1
 MAX_NOTES = 20
 Kind = Literal["decision", "observation", "failed-approach", "next-check", "proof"]
 _SOURCES: dict[Kind, tuple[SourceKind, ClaimAuthority]] = {
@@ -31,6 +32,8 @@ _SOURCES: dict[Kind, tuple[SourceKind, ClaimAuthority]] = {
     "proof": ("test_proof", ClaimAuthority.VERIFIED_FACT),
 }
 _ENTRY_KEY = re.compile(r"ticket-memory\.[0-9a-f]{16}\.(?P<position>\d{3})\.(?P<kind>[a-z-]+)")
+_RECORD_KEYS = frozenset({"version", "project_id", "repo_key", "ticket_id", "head", "entries"})
+_ENTRY_KEYS = frozenset({"kind", "text", "head", "author", "url", "accepted_at", "comment_id", "position", "stale"})
 
 
 @dataclass(frozen=True)
@@ -144,3 +147,112 @@ def recall(
         )
     entries.sort(key=lambda entry: (entry.accepted_at, entry.comment_id, entry.position))
     return TicketMemory(result.project_id, result.repo_key, ticket_id, head, tuple(entries))
+
+
+def _require_text(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return value
+
+
+def _optional_text(value: object, field: str) -> str | None:
+    if value is None:
+        return None
+    return _require_text(value, field)
+
+
+def _format_utc(value: object) -> str:
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("accepted_at must be a timezone-aware datetime")
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _parse_utc(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("accepted_at must be an ISO-8601 string")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("accepted_at must be an ISO-8601 string") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("accepted_at must be timezone-aware")
+    return parsed.astimezone(timezone.utc)
+
+
+def _read_entry(raw: object) -> Entry:
+    if not isinstance(raw, Mapping) or set(raw.keys()) != _ENTRY_KEYS:
+        raise ValueError("invalid ticket memory entry fields")
+    raw_kind = raw["kind"]
+    if not isinstance(raw_kind, str) or raw_kind not in _SOURCES:
+        raise ValueError(f"unknown ticket memory kind {raw_kind!r}")
+    kind = cast(Kind, raw_kind)
+    head = _optional_text(raw["head"], "head")
+    if kind == "proof" and head is None:
+        raise ValueError("proof entry requires a head")
+    position = raw["position"]
+    if type(position) is not int or position < 0:
+        raise ValueError("position must be a non-negative int")
+    stale = raw["stale"]
+    if type(stale) is not bool:
+        raise ValueError("stale must be a bool")
+    return Entry(
+        kind=kind,
+        text=_require_text(raw["text"], "text"),
+        head=head,
+        author=_require_text(raw["author"], "author"),
+        url=_optional_text(raw["url"], "url"),
+        accepted_at=_parse_utc(raw["accepted_at"]),
+        comment_id=_require_text(raw["comment_id"], "comment_id"),
+        position=position,
+        stale=stale,
+    )
+
+
+def to_record(memory: TicketMemory) -> dict[str, object]:
+    if type(memory) is not TicketMemory:
+        raise TypeError("expected a TicketMemory")
+    entries: list[dict[str, object]] = []
+    for entry in memory.entries:
+        if type(entry) is not Entry:
+            raise TypeError("expected Entry instances in TicketMemory.entries")
+        entries.append(
+            {
+                "kind": entry.kind,
+                "text": entry.text,
+                "head": entry.head,
+                "author": entry.author,
+                "url": entry.url,
+                "accepted_at": _format_utc(entry.accepted_at),
+                "comment_id": entry.comment_id,
+                "position": entry.position,
+                "stale": entry.stale,
+            }
+        )
+    return {
+        "version": VERSION,
+        "project_id": str(memory.project_id),
+        "repo_key": str(memory.repo_key),
+        "ticket_id": memory.ticket_id,
+        "head": memory.head,
+        "entries": entries,
+    }
+
+
+def read_record(record: Mapping[str, object]) -> TicketMemory:
+    if not isinstance(record, Mapping):
+        raise ValueError("ticket memory record must be a mapping")
+    version = record.get("version")
+    if type(version) is not int or version != VERSION:
+        raise ValueError(f"unsupported ticket memory version {version!r}")
+    if set(record.keys()) != _RECORD_KEYS:
+        raise ValueError("invalid ticket memory record fields")
+    raw_entries = record["entries"]
+    if not isinstance(raw_entries, Sequence) or isinstance(raw_entries, (str, bytes, bytearray)):
+        raise ValueError("ticket memory entries must be a sequence")
+    return TicketMemory(
+        project_id=project_id(cast(str, record["project_id"])),
+        repo_key=RepoKey(_require_text(record["repo_key"], "repo_key")),
+        ticket_id=_require_text(record["ticket_id"], "ticket_id"),
+        head=_optional_text(record["head"], "head"),
+        entries=tuple(_read_entry(item) for item in raw_entries),
+    )

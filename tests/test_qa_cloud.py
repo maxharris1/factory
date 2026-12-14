@@ -411,10 +411,13 @@ class LabStorage(FakeStorage):
             [s_id(item) for item in row.scenarios],
             omit=self.lab.omitted.get(key, ()),
             corrupt=self.lab.corrupt.get(key, ()),
+            empty=self.lab.empty.get(key, ()),
         )
         result["artifacts"] = artifacts
         for item in result["scenarios"]:
             item["artifacts"] = [entry for entry in artifacts if entry["path"].startswith(f"{item['id']}/")]
+        if key in self.lab.receipted:
+            self.lab.receipted[key](result)
         self.objects[f"{folder}/{RESULT_NAME}"] = json.dumps(result).encode()
         if key not in self.lab.unbundled:
             self.objects[f"{folder}/{BUNDLE_NAME}"] = b"not a tar.gz" if key in self.lab.malformed_bundle else data
@@ -447,7 +450,9 @@ class Lab:
         self.unbundled: set[tuple[int, int]] = set()
         self.malformed_bundle: set[tuple[int, int]] = set()
         self.omitted: dict[tuple[int, int], set[str]] = {}
+        self.receipted: dict[tuple[int, int], Callable[[dict], None]] = {}
         self.corrupt: dict[tuple[int, int], set[str]] = {}
+        self.empty: dict[tuple[int, int], set[str]] = {}
         self.current_head = HEAD_A
         self.posted: dict[str, tuple[int, str]] = {}
         self.storage = LabStorage(self)
@@ -503,10 +508,12 @@ class Lab:
 
     def enqueue(self, *, ids: int = 5, regression: tuple[str, ...] = (), new: tuple[str, ...] = (), ticket: str = "784",
                 runner: str = "claude-cloud", arm: str = "primary",
-                packs: dict[str, str | None] | None = None, repo: str = REPO) -> str:
+                packs: dict[str, str | None] | None = None, repo: str = REPO,
+                targets: dict[str, dict] | None = None) -> str:
+        items = [{**item, "target": (targets or {}).get(item["id"])} for item in live(ids, packs)]
         detail = {
             "action": "qa", "head": HEAD_A, "scope": "full", "runner": runner, "arm": arm,
-            "scenarios": [f"qa-{n}" for n in range(1, ids + 1)], "live": live(ids, packs),
+            "scenarios": [f"qa-{n}" for n in range(1, ids + 1)], "live": items,
             "regression": list(regression), "new": list(new), "run_id": f"run-{ticket}-{runner}", "pr_number": "833",
         }
         job = self.run.queue.enqueue(
@@ -760,6 +767,141 @@ def test_lane_whose_doctor_failed_reports_blocked_and_no_finding(tmp_path: Path)
     assert lab.header()["result"] == "BLOCKED" and "cause" not in lab.header()
     assert "lane 1 (head): reported BLOCKED" in comment
     assert "[blocking]" not in comment
+
+
+def test_ingest_stores_only_the_visual_claims_the_lane_can_back(tmp_path: Path) -> None:
+    target = {
+        "board": "Desk", "state": "idle", "fidelity": "directional", "viewport": [1024, 768],
+        "surface": {"x": 0, "y": 0, "width": 1024, "height": 768},
+        "assets": [{"role": "still", "version": "abcd", "path": "design/Desk.png"}],
+    }
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=3, targets={"qa-1": target, "qa-2": {"board": "Gone", "state": "idle", "unavailable": []}})
+
+    def claim(result: dict) -> None:
+        for item in result["scenarios"]:
+            item["visual"] = {"target": "Desk/idle", "comparison": "compared", "drift": "beyond-tolerance"}
+
+    lab.broken[(0, 1)] = claim
+    lab.tick(4)
+
+    stored = json.loads(lab.run.rows("SELECT result FROM qa_lanes")[0][0])
+    assert {item["id"]: item.get("visual") for item in stored["scenarios"]} == {
+        "s-1": {"target": "Desk/idle", "comparison": "compared", "drift": "advisory"},
+        "s-2": {"target": "Gone/idle", "comparison": "unavailable", "drift": "none"},
+        "s-3": None,
+    }
+    assert lab.header()["result"] == "PASS"
+
+
+def _phone_target() -> dict:
+    return {
+        "board": "QaLanePhone", "state": "idle", "fidelity": "directional", "viewport": [390, 844],
+        "surface": {"x": 10, "y": 10, "width": 390, "height": 844},
+        "assets": [{"role": "still", "version": "abcd", "path": "design/QaLanePhone.png"}],
+    }
+
+
+def _claim_phone_comparison(target: str | None) -> Callable[[dict], None]:
+    def claim(result: dict) -> None:
+        visual = {"comparison": "compared", "drift": "advisory"}
+        result["scenarios"][0]["visual"] = visual if target is None else {"target": target, **visual}
+    return claim
+
+
+def _stored_visual(lab: Lab) -> dict:
+    [(result,)] = lab.run.rows("SELECT result FROM qa_lanes")
+    return json.loads(result)["scenarios"][0]["visual"]
+
+
+UNCOMPARED = {"target": "QaLanePhone/idle", "comparison": "unavailable", "drift": "none"}
+
+
+@pytest.mark.parametrize("outcome, verdict", [("verified", "BLOCKED"), ("needs-human", "PARTIAL")])
+def test_ingest_never_credits_a_comparison_without_its_collected_screenshot(
+    tmp_path: Path, outcome: str, verdict: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1, targets={"qa-1": _phone_target()})
+    lab.head_outcome["qa-1"] = outcome
+    lab.broken[(0, 1)] = _claim_phone_comparison("QaLanePhone/idle")
+    lab.omitted[(0, 1)] = {"s-1/after-screenshot.png"}
+    lab.tick(4)
+
+    assert _stored_visual(lab) == UNCOMPARED
+    assert lab.header()["result"] == verdict
+
+
+def _scenario_receipt_only(change: Callable[[dict], None]) -> Callable[[dict], None]:
+    def receipted(result: dict) -> None:
+        result["artifacts"] = []
+        [shot] = [a for a in result["scenarios"][0]["artifacts"] if a["path"] == "s-1/after-screenshot.png"]
+        change({"result": result, "shot": shot})
+    return receipted
+
+
+@pytest.mark.parametrize("change", [
+    lambda ctx: ctx["shot"].update(sha256="0" * 64),
+    lambda ctx: ctx["shot"].update(size=0),
+    lambda ctx: ctx["result"]["scenarios"][0]["artifacts"].remove(ctx["shot"]),
+], ids=["wrong-sha256", "wrong-size", "no-scenario-receipt"])
+@pytest.mark.parametrize("outcome, verdict", [("verified", "PASS"), ("needs-human", "PARTIAL")])
+def test_ingest_credits_a_comparison_only_with_a_screenshot_matching_its_receipt(
+    tmp_path: Path, change: Callable[[dict], None], outcome: str, verdict: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1, targets={"qa-1": _phone_target()})
+    lab.head_outcome["qa-1"] = outcome
+    lab.broken[(0, 1)] = _claim_phone_comparison("QaLanePhone/idle")
+    lab.receipted[(0, 1)] = _scenario_receipt_only(change)
+    lab.tick(4)
+
+    assert _stored_visual(lab) == UNCOMPARED
+    [(result,)] = lab.run.rows("SELECT result FROM qa_lanes")
+    assert json.loads(result)["scenarios"][0]["result"] == outcome
+    assert lab.header()["result"] == verdict
+
+
+@pytest.mark.parametrize("scenario_only", [True, False], ids=["scenario-receipt", "both-receipts"])
+@pytest.mark.parametrize("outcome, verdict", [("verified", "PASS"), ("needs-human", "PARTIAL")])
+def test_ingest_never_credits_a_comparison_with_an_empty_screenshot(
+    tmp_path: Path, scenario_only: bool, outcome: str, verdict: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1, targets={"qa-1": _phone_target()})
+    lab.head_outcome["qa-1"] = outcome
+    lab.broken[(0, 1)] = _claim_phone_comparison("QaLanePhone/idle")
+    lab.empty[(0, 1)] = {"s-1/after-screenshot.png"}
+    if scenario_only:
+        lab.receipted[(0, 1)] = _scenario_receipt_only(lambda ctx: None)
+    lab.tick(4)
+
+    assert _stored_visual(lab) == UNCOMPARED
+    [(result,)] = lab.run.rows("SELECT result FROM qa_lanes")
+    assert json.loads(result)["scenarios"][0]["result"] == outcome
+    assert lab.header()["result"] == verdict
+
+
+def test_ingest_credits_a_comparison_backed_by_its_scenario_receipt(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1, targets={"qa-1": _phone_target()})
+    lab.broken[(0, 1)] = _claim_phone_comparison("QaLanePhone/idle")
+    lab.receipted[(0, 1)] = _scenario_receipt_only(lambda ctx: None)
+    lab.tick(4)
+
+    assert _stored_visual(lab) == {**UNCOMPARED, "comparison": "compared", "drift": "advisory"}
+    assert lab.header()["result"] == "PASS"
+
+
+@pytest.mark.parametrize("named", ["Desktop/idle", None])
+def test_ingest_never_credits_a_comparison_against_another_reference(tmp_path: Path, named: str | None) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1, targets={"qa-1": _phone_target()})
+    lab.broken[(0, 1)] = _claim_phone_comparison(named)
+    lab.tick(4)
+
+    assert _stored_visual(lab) == UNCOMPARED
+    assert lab.header()["result"] == "PASS"
 
 
 def test_lane_ended_without_result_is_blocked(tmp_path: Path) -> None:
