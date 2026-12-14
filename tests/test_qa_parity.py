@@ -7,6 +7,7 @@ import signal
 import subprocess
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,17 +15,21 @@ import pytest
 
 from lib import qa_browser_evidence, qa_capabilities as caps, qa_env, qa_fixture_db, qa_smoke
 from lib.factory_md import QA_RUNNERS, QaConfig, QaLane, QaRunner
+from lib.qa_cloud import Detail, LaneRow, RunPlan, decide
 from lib.qa_env_manifest import (
     COMPARABLE_RECEIPT_KEYS,
     ClaimRequirement,
     EnvironmentManifest,
     OptionalProbe,
+    ScratchResources,
     build_manifest,
     probe_job_for,
+    scope_for_lane,
 )
 from lib.qa_observations import Observations, ProbeJob, read_observations
-from lib.qa_runners import Lane, claude_cloud, cursor_cloud
+from lib.qa_runners import Lane, UsageLimit, claude_cloud, cursor_cloud
 from lib.qa_runners.cursor_cloud import CursorCloudConfig, CursorCloudRunner
+from lib.queue import job_from_row
 from tests.conftest import sandbox_env
 from tests.cursor_api_fake import CursorApiFake
 from tests.test_local_qa_capabilities import (
@@ -35,7 +40,9 @@ from tests.test_local_qa_capabilities import (
     _boot_lane,
     _seed_notes,
 )
+from tests.test_qa_brief import fenced_json, sections
 from tests.test_qa_claude_cloud import _lane as _claude_lane, _runner as _claude_runner
+from tests.test_qa_cloud import Lab, _ready_thread
 
 CURSOR_KEY = "test-cursor-parity-key"
 DEFAULT_CLAIMS = (
@@ -390,6 +397,8 @@ def test_manifest_and_probe_job_validation() -> None:
         diagnostics=(),
     )
     manifest = build_manifest(job, raw_obs, (ClaimRequirement("needs-both", (caps.APP_SERVICES, caps.FIXTURES)),))
+    assert manifest.receipt()["origin"] == "rehearsal"
+    assert manifest.lane_view()["missing_optional"] == {"browser:weberror": caps.UNAVAILABLE}
     assert manifest.parity is False
     assert "sk-proj-" not in manifest.receipt()["explanations"]["needs-both"]
     assert manifest.receipt()["untestable"] == {
@@ -640,3 +649,117 @@ def test_receipts_hold_no_secrets_or_production_paths(
 
     assert not sentinel_db.exists()
     assert not sentinel_state.exists()
+
+
+def _dispatched_manifest(plan: RunPlan, row: LaneRow, runner: str) -> EnvironmentManifest:
+    status = caps.MEASURED if row.lane_no == 1 else caps.UNAVAILABLE
+    cap = caps.Capability(caps.BROWSER, status, "private detail", f"repair on {runner}")
+    obs = Observations((cap,), (), (), True, ("private diagnostic",))
+    paths = tuple(f"/tmp/{row.lane_id}/{name}" for name in ("worktree", "fixture.db", "evidence"))
+    return build_manifest(
+        probe_job_for(runner, plan.qa, row.lane_id, row.run_id, browser=True),
+        obs, (ClaimRequirement("submit", (caps.BROWSER,)),), origin="dispatched",
+        scratch=ScratchResources(row.lane_id, row.run_id, paths),
+    )
+
+
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+def test_each_dispatched_lane_sees_only_its_own_manifest(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=2, gate="block")
+    lab.worker.environ = {"ORCH_STATE_DIR": "/prod/state", "SENTINEL": "private value"}
+    lab.worker.environment_manifest = _dispatched_manifest
+    run_id = _ready_thread(lab)
+    lab.tick(4)
+    assert len(lab.launched()) == 2
+    numbers = dict(lab.run.rows("SELECT lane_id, lane_no FROM qa_lanes"))
+    for lane in lab.launched():
+        block = sections(lane.brief)["Environment manifest"]
+        assert "The factory dispatched this lane." in block
+        assert all(item not in block for item in ("private", "/prod/state", *QA_RUNNERS))
+        first = numbers[lane.lane_id] == 1
+        assert fenced_json(block) == {
+            "lane": lane.lane_id, "run_id": run_id, "origin": "dispatched", "complete": True,
+            "parity": first, "capabilities": {caps.BROWSER: caps.MEASURED if first else caps.UNAVAILABLE},
+            "missing_optional": {}, "untestable": {} if first else {"submit": [caps.BROWSER]},
+            "scratch": [f"/tmp/{lane.lane_id}/{name}" for name in ("worktree", "fixture.db", "evidence")],
+        }
+
+
+_SCRATCH = ScratchResources("lane", "run", ("/tmp/lane",))
+
+
+@pytest.mark.parametrize("change", [
+    {"lane": "other"}, {"run_id": "old"}, {"runner": "cursor-cloud"}, {"scratch": None},
+    {"scratch": replace(_SCRATCH, lane="other")}, {"scratch": replace(_SCRATCH, run_id="old")},
+    *({"scratch": replace(_SCRATCH, paths=("/tmp/lane", path))} for path in (
+        "relative/lane", "/tmp/lane/../other", "/tmp/lane-two", "/state/lane", "/database/lane",
+    )),
+])
+def test_scope_for_lane_refuses_foreign_manifests(change: dict) -> None:
+    job = ProbeJob("lane", "run", "local-docker", ())
+    manifest = build_manifest(job, Observations((), (), (), True, ()), (), origin="dispatched", scratch=_SCRATCH)
+    with pytest.raises(ValueError):
+        scope_for_lane(
+            replace(manifest, **change), lane="lane", run_id="run", runner=job.runner, origin="dispatched",
+            env={"ORCH_STATE_DIR": "/state", "ORCH_DB": "/database/orch.db"},
+        )
+
+
+def test_scope_for_lane_refuses_scratch_aliasing_default_state(tmp_path: Path) -> None:
+    state = tmp_path / qa_env.DEFAULT_STATE_REL
+    state.mkdir(parents=True)
+    alias = tmp_path / "scratch"
+    alias.symlink_to(state, target_is_directory=True)
+    job = ProbeJob("lane", "run", "local-docker", ())
+    scratch = ScratchResources("lane", "run", (str(alias / "lane"),))
+    manifest = build_manifest(job, Observations((), (), (), True, ()), (), scratch=scratch)
+    with pytest.raises(ValueError):
+        scope_for_lane(
+            manifest, lane="lane", run_id="run", runner=job.runner, origin="rehearsal", env={"HOME": str(tmp_path)},
+        )
+
+
+def test_rehearsal_manifest_is_refused_on_a_dispatched_lane(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.environment_manifest = lambda *args: replace(_dispatched_manifest(*args), origin="rehearsal")
+    job = lab.enqueue(ids=1)
+    lab.tick(3)
+    assert lab.launched() == []
+    assert lab.lanes()[0][3:5] == ("gap", "launch-failed:ValueError")
+    assert lab.header()["result"] == "BLOCKED"
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job) == [("done",)]
+
+
+def test_dispatched_manifest_preserves_qa_outcome(tmp_path: Path) -> None:
+    outcomes = []
+    for enabled in (False, True):
+        lab = Lab(tmp_path / str(enabled), lanes=1)
+        if enabled:
+            lab.worker.environment_manifest = _dispatched_manifest
+        job = lab.enqueue(ids=1)
+        with lab.run.queue.connect() as connection:
+            row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job,)).fetchone()
+            detail = Detail.of(json.loads(job_from_row(row, connection).request.detail))
+        lab.tick(3)
+        assert ("## Environment manifest" in lab.launched()[0].brief) == enabled
+        rows = lab.worker._lanes(detail.run_id)
+        outcomes.append((lab.lanes(), decide(rows, detail), lab.only_comment()))
+    assert outcomes[0] == outcomes[1]
+
+
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+def test_manifest_is_scoped_again_on_runner_fallback(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="block")
+    attempts = []
+
+    def manifest(plan: RunPlan, row: LaneRow, runner: str) -> EnvironmentManifest:
+        attempts.append(runner)
+        return _dispatched_manifest(plan, row, runner)
+
+    lab.worker.environment_manifest = manifest
+    lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+    _ready_thread(lab)
+    lab.tick(3)
+    assert attempts == ["claude-cloud", "cursor-cloud"]
+    assert lab.header()["runner"] == "cursor-cloud"
+    assert "## Environment manifest" in lab.fakes["cursor-cloud"].launched[0].brief

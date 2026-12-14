@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, get_args
 
 from lib import qa_capabilities as caps
 from lib.factory_md import QA_RUNNERS, QaConfig
 from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, Capability
+from lib.qa_env import default_orch_db
 from lib.qa_observations import DETAIL_CAP, Observations, ProbeJob
 from lib.qa_runners import claude_cloud, cursor_cloud, local_docker
 from lib.redact import redact
 
+ManifestOrigin = Literal["dispatched", "rehearsal"]
+MANIFEST_ORIGINS = get_args(ManifestOrigin)
 COMPARABLE_RECEIPT_KEYS = ("complete", "parity", "capabilities", "untestable", "missing_optional")
 _KNOWN_CAPABILITIES = frozenset({caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE, caps.BROWSER, caps.ARTIFACTS})
 _PROBE_JOB_BUILDERS = {
@@ -58,6 +64,27 @@ class UntestableClaim:
 
 
 @dataclass(frozen=True)
+class ScratchResources:
+    lane: str
+    run_id: str
+    paths: tuple[str, ...]
+
+
+def valid_scratch_path(raw: object, lane: str) -> bool:
+    if not isinstance(raw, str) or "\x00" in raw:
+        return False
+    path = Path(raw)
+    return path.is_absolute() and ".." not in path.parts and lane in path.parts[1:]
+
+
+def _check_scratch(scratch: ScratchResources, lane: str, run_id: str) -> None:
+    if (scratch.lane, scratch.run_id) != (lane, run_id):
+        raise ValueError("scratch belongs to another lane or run")
+    if not scratch.paths or not all(valid_scratch_path(path, lane) for path in scratch.paths):
+        raise ValueError("expected absolute scratch paths scoped to the lane")
+
+
+@dataclass(frozen=True)
 class EnvironmentManifest:
     runner: str
     lane: str
@@ -67,6 +94,8 @@ class EnvironmentManifest:
     untestable: tuple[UntestableClaim, ...]
     complete: bool
     diagnostics: tuple[str, ...]
+    origin: ManifestOrigin = "rehearsal"
+    scratch: ScratchResources | None = None
 
     @property
     def missing_optional(self) -> tuple[OptionalProbe, ...]:
@@ -83,20 +112,58 @@ class EnvironmentManifest:
             if cap.name not in optional_names and cap.status != INAPPLICABLE
         )
 
-    def receipt(self) -> dict[str, object]:
+    def _summary(self) -> dict[str, object]:
         return {
-            "runner": self.runner,
+            "origin": self.origin,
             "lane": self.lane,
             "run_id": self.run_id,
             "complete": self.complete,
             "parity": self.parity,
             "capabilities": {cap.name: cap.status for cap in self.capabilities},
+            "missing_optional": {probe.name: probe.status for probe in self.missing_optional},
+        }
+
+    def lane_view(self) -> dict[str, object]:
+        return {
+            **self._summary(),
+            "untestable": {item.claim: [cap.name for cap in item.missing] for item in self.untestable},
+            "scratch": list(self.scratch.paths) if self.scratch else [],
+        }
+
+    def receipt(self) -> dict[str, object]:
+        return {
+            **self._summary(),
+            "runner": self.runner,
             "untestable": {
                 item.claim: {cap.name: cap.status for cap in item.missing} for item in self.untestable
             },
-            "missing_optional": {probe.name: probe.status for probe in self.missing_optional},
             "explanations": {item.claim: item.reason for item in self.untestable},
         }
+
+
+def scope_for_lane(
+    manifest: EnvironmentManifest, *, lane: str, run_id: str, runner: str, origin: ManifestOrigin,
+    env: Mapping[str, str] | None = None,
+) -> EnvironmentManifest:
+    if (manifest.lane, manifest.run_id, manifest.runner) != (lane, run_id, runner):
+        raise ValueError("manifest belongs to another lane, run or runner")
+    if origin not in MANIFEST_ORIGINS or manifest.origin != origin:
+        raise ValueError("manifest origin does not match the lane")
+    if manifest.scratch is None:
+        raise ValueError("manifest has no scratch resources")
+    _check_scratch(manifest.scratch, lane, run_id)
+    env = os.environ if env is None else env
+    state_dirs = {Path(default_orch_db(env)).parent}
+    if env.get("ORCH_DB"):
+        state_dirs.add(Path(env["ORCH_DB"]).parent)
+    for raw in manifest.scratch.paths:
+        path = Path(raw)
+        resolved = path.resolve()
+        if lane not in resolved.parts or any(
+            path.is_relative_to(root.absolute()) or resolved.is_relative_to(root.resolve()) for root in state_dirs
+        ):
+            raise ValueError("scratch path leaves the lane or overlaps production state")
+    return manifest
 
 
 def probe_job_for(runner: str, qa: QaConfig, lane: str, run_id: str, *, browser: bool) -> ProbeJob:
@@ -143,9 +210,15 @@ def build_manifest(
     claims: Sequence[ClaimRequirement],
     *,
     optional: Iterable[str] = (),
+    origin: ManifestOrigin = "rehearsal",
+    scratch: ScratchResources | None = None,
 ) -> EnvironmentManifest:
     if job.runner not in QA_RUNNERS:
         raise ValueError(f"unknown QA runner {job.runner!r}; expected one of {', '.join(QA_RUNNERS)}")
+    if origin not in MANIFEST_ORIGINS:
+        raise ValueError("unknown manifest origin")
+    if scratch is not None:
+        _check_scratch(scratch, job.lane, job.run_id)
 
     by_name: dict[str, Capability] = {}
     for cap in observations.capabilities:
@@ -191,6 +264,8 @@ def build_manifest(
         runner=job.runner,
         lane=job.lane,
         run_id=job.run_id,
+        origin=origin,
+        scratch=scratch,
         capabilities=tuple(by_name.values()),
         optional=optional_probes,
         untestable=tuple(untestable),
