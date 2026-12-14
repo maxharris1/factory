@@ -184,3 +184,75 @@ def test_no_generated_file_holds_host_values_or_remote_writes(tmp_path, monkeypa
         assert value not in text
     for remote in ("git push", "git remote", "gh ", "curl", "wget", "http://", "https://"):
         assert remote not in text
+
+
+def _check_exit(root: Path) -> int:
+    return subprocess.run([root / CHECK], capture_output=True).returncode
+
+
+@pytest.mark.parametrize("ref", ["2026", "v1.3", "yes", "on-call"])
+def test_the_generated_check_passes_for_any_strict_branch(tmp_path, ref):
+    config = OrchConfig(
+        poll_seconds=60,
+        projects=(Project(repo="acme/shop-web", factory_ref=ref, intake=Intake(label="factory:ready")),),
+        trusted_logins={"alice": frozenset()},
+    )
+    result = validate_manifest(
+        {
+            "version": 1,
+            "project": {"id": "acme-shop"},
+            "trusted_ref": ref,
+            "repos": [{"repo": "acme/shop-web"}],
+            "product_source": {"kind": "doc", "location": "docs/product.md"},
+            "tracker": {"kind": "github"},
+            "intake": {"label": "factory:ready"},
+            "review": {"owners": ["alice"]},
+            "verification": {"profile": "none"},
+        },
+        TrustedSettings.from_orch_config(config),
+    )
+    assert result.findings == () and result.manifest is not None
+    files = render_skeleton(result.manifest)
+    assert parse_factory_md(files[0].text, strict=True)[0].base_branch == ref
+
+    write_skeleton(tmp_path, files)
+
+    assert _check_exit(tmp_path) == 0
+
+
+def test_the_generated_check_compares_front_matter_values_literally(tmp_path):
+    root = tmp_path / "dotted"
+    root.mkdir()
+    write_skeleton(root, render_skeleton(_manifest(trusted_ref="main", repos=[{"repo": "acme/shop-web", "base": "main"}])))
+    factory = root / FACTORY_MD
+    original = factory.read_text()
+
+    factory.write_text(original.replace("base_branch: main", "base_branch: mai."))
+    assert _check_exit(root) != 0
+
+    factory.write_text(original.replace("tickets: github", "tickets: linear") + "\n```yaml\ntickets: github\n```\n")
+    assert _check_exit(root) != 0
+
+    factory.write_text(original)
+    assert _check_exit(root) == 0
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["/home/someone/product.md", "~/product.md", "C:\\Users\\someone\\product.md", "file:///srv/product.md", "../../product.md"],
+)
+def test_a_local_host_path_product_source_is_refused(location):
+    manifest = _manifest(product_source={"kind": "doc", "location": location})
+
+    with pytest.raises(ScaffoldError, match="product_source.location"):
+        render_skeleton(manifest)
+
+
+def test_a_rerun_reports_an_entrypoint_that_lost_its_executable_bit(tmp_path):
+    write_skeleton(tmp_path, render_skeleton(_manifest()))
+    (tmp_path / CHECK).chmod(0o644)
+
+    report = write_skeleton(tmp_path, render_skeleton(_manifest()))
+
+    assert report.conflicts == (CHECK,)
+    assert (tmp_path / CHECK).stat().st_mode & 0o777 == 0o644

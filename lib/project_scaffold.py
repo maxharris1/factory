@@ -9,6 +9,7 @@ conflict. Nothing here starts a process or touches a remote.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +48,7 @@ class ScaffoldReport:
 def render_skeleton(manifest: ProjectManifest, repo: str | None = None) -> tuple[SkeletonFile, ...]:
     """Render the skeleton for the manifest repo named by repo, or the first repo when None."""
     entry = _entry(manifest, repo)
+    _refuse_local_path(manifest.product_source.location)
     factory_md = _factory_md(manifest, entry)
     _config, findings = parse_factory_md(factory_md, strict=True)
     if findings:
@@ -72,7 +74,12 @@ def write_skeleton(root: Path, files: tuple[SkeletonFile, ...]) -> ScaffoldRepor
         if not _parents_are_dirs(root, target):
             conflicts.append(item.path)
         elif os.path.lexists(target):
-            same = target.is_file() and not target.is_symlink() and target.read_bytes() == data
+            same = (
+                target.is_file()
+                and not target.is_symlink()
+                and target.read_bytes() == data
+                and (not item.executable or os.access(target, os.X_OK))
+            )
             (unchanged if same else conflicts).append(item.path)
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -89,6 +96,16 @@ def _parents_are_dirs(root: Path, target: Path) -> bool:
         if path.is_symlink() or (os.path.lexists(path) and not path.is_dir()):
             return False
     return True
+
+
+_LOCAL_PATH = re.compile(r"[/\\~]|[A-Za-z]:|file:", re.IGNORECASE)
+
+
+def _refuse_local_path(location: str) -> None:
+    if _LOCAL_PATH.match(location) or ".." in re.split(r"[/\\]", location):
+        raise ScaffoldError(
+            f"product_source.location {location!r} is a local host path; name a repository-relative path instead"
+        )
 
 
 def _entry(manifest: ProjectManifest, repo: str | None) -> ManifestRepo:
@@ -122,10 +139,16 @@ def _settings(manifest: ProjectManifest, entry: ManifestRepo) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _front_line(key: str, value: str) -> str:
+    line = yaml.safe_dump({key: value}, width=float("inf")).removesuffix("\n")
+    if "\n" in line:
+        raise ScaffoldError(f"{key} {value!r} does not fit on one front matter line")
+    return line
+
+
 def _factory_md(manifest: ProjectManifest, entry: ManifestRepo) -> str:
-    front = {
-        "base_branch": entry.base,
-        "tickets": manifest.tracker.kind,
+    pinned = (_front_line("base_branch", entry.base), _front_line("tickets", manifest.tracker.kind))
+    rest = {
         "builder": {"harness": "claude"},
         "reviewer": {"harness": "codex"},
         "review": {
@@ -140,7 +163,7 @@ def _factory_md(manifest: ProjectManifest, entry: ManifestRepo) -> str:
         f"- PRs target `{entry.base}`. Setup is `{SETUP}`; checks are `{CHECK}`.\n"
         f"- Project instructions are in `{INSTRUCTIONS}`; product notes are in `{PRODUCT_NOTES}`.\n"
     )
-    return f"---\n{yaml.safe_dump(front, sort_keys=False)}---\n\n{body}"
+    return f"---\n{pinned[0]}\n{pinned[1]}\n{yaml.safe_dump(rest, sort_keys=False)}---\n\n{body}"
 
 
 def _instructions(name: str, settings: str) -> str:
@@ -180,8 +203,11 @@ def _setup(manifest: ProjectManifest, entry: ManifestRepo) -> str:
 
 
 def _check(manifest: ProjectManifest, entry: ManifestRepo) -> str:
+    base_line = shlex.quote(_front_line("base_branch", entry.base))
+    tickets_line = shlex.quote(_front_line("tickets", manifest.tracker.kind))
     return _script_header(manifest, entry) + (
-        f'grep -qx "base_branch: $BASE_BRANCH" {FACTORY_MD}\n'
-        f'grep -qx "tickets: $TRACKER" {FACTORY_MD}\n'
+        f"FRONT=$(awk 'NR == 1 {{ if ($0 != \"---\") exit 1; next }} $0 == \"---\" {{ exit }} {{ print }}' {FACTORY_MD})\n"
+        f'printf "%s\\n" "$FRONT" | grep -qxF {base_line}\n'
+        f'printf "%s\\n" "$FRONT" | grep -qxF {tickets_line}\n'
         'echo "check: factory.md matches base $BASE_BRANCH and tracker $TRACKER"\n'
     )
