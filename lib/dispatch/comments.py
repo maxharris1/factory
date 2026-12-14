@@ -108,7 +108,6 @@ _ACCEPTED_MEMORY_OUTCOMES: dict[str, frozenset[str]] = {
     "rebase": frozenset({"queued-rebase"}),
 }
 
-_APPROVER_DECISION_KINDS = frozenset({"answers", "go", "rebase"})
 _QA_SCENARIO_ID = re.compile(r"^qa-[1-9][0-9]*$")
 _QA_UNSUCCESSFUL_WORDS = frozenset({"Failed", "Drift", "Not run", "Unverified"})
 _CLAIM_TEXT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -140,43 +139,81 @@ def _sanitize_claim_text(text: str, *, max_len: int | None = None) -> str:
     return cleaned[: max_len - 3].rstrip() + "..."
 
 
-def _trusted_bots_ci(
+def _trusted_github_login(
     trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    login: str,
+) -> bool:
+    wanted = login.casefold()
+    return any(
+        key.casefold() == wanted for key in trusted_logins.get("github", {})
+    )
+
+
+def _may_approve_handoff(
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals,
+    login: str,
+) -> bool:
+    if approvals.app_trust:
+        return approvals.may_approve(login)
+    return _trusted_github_login(trusted_logins, login)
+
+
+def _trusted_bots_for_author(
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals,
     author: str,
 ) -> frozenset[str]:
-    if author.startswith("linear:"):
-        return frozenset(trusted_logins.get("linear", {}).get(author, frozenset()))
-    wanted = author.casefold()
-    for login, bots in trusted_logins.get("github", {}).items():
-        if login.casefold() == wanted:
-            return frozenset(bots)
-    return frozenset()
+    bots = trusted_bots(trusted_logins, author)
+    app_bot = approvals.app_bot(author)
+    if app_bot is None:
+        return bots
+    return bots & {app_bot}
 
 
-def _may_approve_memory_source(
-    author: str,
+def _app_may_post_kind(approvals: Approvals, author: str, kind: str) -> bool:
+    app_bot = approvals.app_bot(author)
+    return app_bot in (None, ORCHESTRATOR) or kind in WORKER_KINDS
+
+
+def _trusted_handoff(
+    comment: Comment,
+    fields: Mapping[str, str],
+    expected_bot: str,
     *,
+    role: str,
     trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
-    approvals: Approvals | None,
-    slash_go: bool,
-    outcome: str,
+    approvals: Approvals,
 ) -> bool:
-    if approvals is not None:
-        if approvals.app_bot(author) is not None:
-            return False
-        if approvals.app_trust:
-            if author.startswith("linear:"):
-                return approvals.may_approve_linear(author)
-            return approvals.may_approve(author)
-        if author.startswith("linear:"):
-            if approvals.linear_users is not None:
-                return approvals.may_approve_linear(author)
-            return ORCHESTRATOR in _trusted_bots_ci(trusted_logins, author)
-        if slash_go or outcome == "handed-off":
-            return approvals.may_approve(author)
-        if approvals.logins:
-            return approvals.may_approve(author)
-    return ORCHESTRATOR in _trusted_bots_ci(trusted_logins, author)
+    if (
+        expected_bot == ORCHESTRATOR
+        and role == "orchestrator"
+        and fields.get("from") == "approver"
+        and fields.get("role") == "approver"
+        and _may_approve_handoff(trusted_logins, approvals, comment.author)
+        and approvals.app_bot(comment.author) is None
+    ):
+        return True
+    return (
+        fields.get("from") == expected_bot
+        and fields.get("role") == role
+        and expected_bot in _trusted_bots_for_author(trusted_logins, approvals, comment.author)
+        and _app_may_post_kind(approvals, comment.author, fields.get("kind", ""))
+    )
+
+
+def _approver_go_handoff(
+    comment: Comment,
+    fields: Mapping[str, str],
+    approvals: Approvals,
+) -> bool:
+    identity = (fields.get("from"), fields.get("role"))
+    return (
+        approvals.app_trust
+        and identity in ((ORCHESTRATOR, "orchestrator"), ("approver", "approver"))
+        and approvals.may_approve(comment.author)
+        and approvals.app_bot(comment.author) is None
+    )
 
 
 def _is_trusted_memory_source(
@@ -188,45 +225,54 @@ def _is_trusted_memory_source(
     trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
     approvals: Approvals | None,
 ) -> bool:
+    policy = approvals or Approvals()
     if fields is None:
-        return kind == "go" and _may_approve_memory_source(
-            comment.author,
+        return (
+            kind == "go"
+            and policy.may_approve(comment.author)
+            and policy.app_bot(comment.author) is None
+        )
+    if kind == "answers":
+        if outcome == "handed-off" and not policy.may_approve(comment.author):
+            return False
+        return _trusted_handoff(
+            comment,
+            fields,
+            ORCHESTRATOR,
+            role="orchestrator",
             trusted_logins=trusted_logins,
-            approvals=approvals,
-            slash_go=True,
-            outcome=outcome,
+            approvals=policy,
+        )
+    if kind in ("go", "rebase"):
+        return _trusted_handoff(
+            comment,
+            fields,
+            ORCHESTRATOR,
+            role="orchestrator",
+            trusted_logins=trusted_logins,
+            approvals=policy,
+        ) or _approver_go_handoff(comment, fields, policy)
+    if kind == "qa":
+        return (
+            fields.get("from") == ORCHESTRATOR
+            and fields.get("role", "qa") == "qa"
+            and ORCHESTRATOR in _trusted_bots_for_author(trusted_logins, policy, comment.author)
+            and _app_may_post_kind(policy, comment.author, kind)
         )
     sender = fields.get("from")
     if sender is None:
         return False
-    if sender == "approver":
-        return (
-            fields.get("role") == "approver"
-            and kind in _APPROVER_DECISION_KINDS
-            and _may_approve_memory_source(
-                comment.author,
-                trusted_logins=trusted_logins,
-                approvals=approvals,
-                slash_go=False,
-                outcome=outcome,
-            )
-        )
-    if approvals is not None and approvals.app_trust:
-        if (
-            kind in ("go", "rebase")
-            and sender == ORCHESTRATOR
-            and fields.get("role") == "orchestrator"
-            and approvals.app_bot(comment.author) is None
-            and approvals.may_approve(comment.author)
-        ):
-            return True
-        app_bot = approvals.app_bot(comment.author)
-        if app_bot is not None:
-            if sender != app_bot:
-                return False
-            if app_bot != ORCHESTRATOR and kind not in WORKER_KINDS:
-                return False
-    return sender in trusted_bots(trusted_logins, comment.author)
+    expected_role = {"ready": "builder", "verdict": "reviewer"}.get(kind)
+    if expected_role is None:
+        return False
+    return _trusted_handoff(
+        comment,
+        fields,
+        sender,
+        role=expected_role,
+        trusted_logins=trusted_logins,
+        approvals=policy,
+    )
 
 
 def _qa_unsuccessful_scenarios(body: str) -> tuple[str, ...]:
