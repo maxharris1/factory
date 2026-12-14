@@ -151,6 +151,57 @@ def test_linear_base_branch_override_is_an_allowed_base():
     assert validate_manifest(data, TRUSTED).findings == ()
 
 
+def _linear(base: str, ids: list[str]) -> dict[str, Any]:
+    return _manifest(
+        trusted_ref="dev",
+        repos=[{"repo": "acme/shop-api", "base": base}],
+        tracker={"kind": "linear", "linear_project_ids": ids},
+        intake={"linear_state": "Ready"},
+        product_source={"kind": "linear", "location": ids[0]},
+    )
+
+
+def test_linear_base_must_be_the_selected_projects_base_not_factory_ref():
+    findings = validate_manifest(_linear("dev", ["lin-shop"]), TRUSTED).findings
+
+    assert _codes(findings) == [("repos[0].base", "base-mismatch")]
+    assert "release" in findings[0].message
+
+
+def test_linear_base_must_belong_to_a_selected_linear_project():
+    project = Project(
+        repo="acme/shop-api",
+        factory_ref="dev",
+        linear_project_ids=frozenset({"api", "web"}),
+        intake=Intake(linear_state="Ready", base_branches={"api": "api-release", "web": "web-release"}),
+    )
+    config = OrchConfig(poll_seconds=60, projects=(project,), trusted_logins={"alice": frozenset()})
+    trusted = TrustedSettings.from_orch_config(config, journeys=("checkout",))
+
+    assert validate_manifest(_linear("api-release", ["api"]), trusted).findings == ()
+    findings = validate_manifest(_linear("web-release", ["api"]), trusted).findings
+    assert _codes(findings) == [("repos[0].base", "base-mismatch")]
+    assert _codes(validate_manifest(_linear("dev", ["api"]), trusted).findings) == [
+        ("repos[0].base", "base-mismatch")
+    ]
+
+
+def test_linear_project_without_override_bases_on_factory_ref():
+    project = Project(
+        repo="acme/shop-api",
+        factory_ref="dev",
+        linear_project_ids=frozenset({"api", "web"}),
+        intake=Intake(linear_state="Ready", base_branches={"web": "web-release"}),
+    )
+    config = OrchConfig(poll_seconds=60, projects=(project,), trusted_logins={"alice": frozenset()})
+    trusted = TrustedSettings.from_orch_config(config, journeys=("checkout",))
+
+    assert validate_manifest(_linear("dev", ["api"]), trusted).findings == ()
+    assert _codes(validate_manifest(_linear("web-release", ["api"]), trusted).findings) == [
+        ("repos[0].base", "base-mismatch")
+    ]
+
+
 def test_trusted_ref_must_match_registration():
     data = _manifest(trusted_ref="develop", repos=[{"repo": "acme/shop-web", "base": "main"}])
 
@@ -176,6 +227,60 @@ def test_duplicate_repo_in_manifest_is_field_specific():
     findings = validate_manifest(data, TRUSTED).findings
 
     assert _codes(findings) == [("repos[1].repo", "duplicate-repo")]
+
+
+def test_duplicate_repo_id_in_manifest_is_field_specific():
+    data = _manifest(
+        repos=[{"repo": "acme/shop-web", "repo_id": "R_1"}, {"repo": "acme/shop-old", "repo_id": "R_1"}]
+    )
+
+    findings = validate_manifest(data, TRUSTED).findings
+
+    assert _codes(findings) == [("repos[1].repo_id", "duplicate-repo")]
+
+
+def test_repo_id_bound_to_another_project_is_a_duplicate():
+    registry = ProjectIdentityRegistry.from_bindings(
+        [RepoBinding(project_id=project_id("other"), repo="acme/elsewhere", repo_id="R_1")]
+    )
+    trusted = TrustedSettings.from_orch_config(CONFIG, journeys=("checkout",), registry=registry)
+
+    findings = validate_manifest(_manifest(), trusted).findings
+
+    assert _codes(findings) == [("repos[0].repo_id", "duplicate-repo")]
+    assert "other" in findings[0].message
+
+
+def test_repo_bound_under_a_different_repo_id_is_a_duplicate():
+    registry = ProjectIdentityRegistry.from_bindings(
+        [RepoBinding(project_id=project_id("acme-shop"), repo="acme/shop-web", repo_id="R_9")]
+    )
+    trusted = TrustedSettings.from_orch_config(CONFIG, journeys=("checkout",), registry=registry)
+
+    findings = validate_manifest(_manifest(), trusted).findings
+
+    assert _codes(findings) == [("repos[0].repo_id", "duplicate-repo")]
+
+
+def test_same_project_may_restate_its_repo_id_or_rename_the_repo():
+    registry = ProjectIdentityRegistry.from_bindings(
+        [RepoBinding(project_id=project_id("acme-shop"), repo="acme/shop-old", repo_id="R_1")]
+    )
+    trusted = TrustedSettings.from_orch_config(CONFIG, journeys=("checkout",), registry=registry)
+
+    assert validate_manifest(_manifest(), trusted).findings == ()
+
+
+def test_valid_manifest_bindings_build_a_registry():
+    data = _manifest(
+        repos=[{"repo": "acme/shop-web", "repo_id": "R_1"}, {"repo": "acme/shop-old", "repo_id": "R_2"}]
+    )
+    manifest = validate_manifest(data, TRUSTED).manifest
+    assert manifest is not None
+
+    ProjectIdentityRegistry.from_bindings(
+        RepoBinding(project_id=manifest.project_id, repo=r.repo, repo_id=r.repo_id) for r in manifest.repos
+    )
 
 
 def test_repo_explicitly_owned_by_another_project_is_a_duplicate():
@@ -220,7 +325,7 @@ def test_incompatible_intake_is_field_specific(overrides: dict[str, Any], expect
 def test_linear_ids_outside_the_registration_are_incompatible():
     data = _manifest(
         trusted_ref="dev",
-        repos=[{"repo": "acme/shop-api", "base": "dev"}],
+        repos=[{"repo": "acme/shop-api", "base": "release"}],
         tracker={"kind": "linear", "linear_project_ids": ["lin-shop", "lin-other"]},
         intake={"linear_state": "Ready"},
     )
@@ -264,6 +369,7 @@ def test_review_owner_outside_trusted_logins_is_rejected():
         ({"repos": []}, [("repos", "required")]),
         ({"repos": [{"repo": "no-slash"}]}, [("repos[0].repo", "invalid")]),
         ({"repos": [{"repo": "acme/shop-web", "base": "bad..ref"}]}, [("repos[0].base", "invalid")]),
+        ({"repos": [{"repo": "acme/shop-web", "repo_id": "R 1"}]}, [("repos[0].repo_id", "invalid")]),
         ({"product_source": {"kind": "wiki", "location": "x"}}, [("product_source.kind", "invalid")]),
         ({"product_source": {"kind": "github", "location": "nope"}}, [("product_source.location", "invalid")]),
         ({"verification": {"profile": "mobile"}}, [("verification.profile", "invalid")]),
@@ -309,6 +415,7 @@ def test_existing_registration_imports_read_only_and_validates(project: Project)
     assert result.manifest is not None
     assert result.manifest.repos[0].repo == project.repo
     assert result.manifest.trusted_ref == project.factory_ref
+    assert result.manifest.repos[0].base == project.base_for(min(project.linear_project_ids, default=None))
     assert result.manifest.review_owners == ("Bob", "alice")
 
 
@@ -319,6 +426,8 @@ def test_import_of_linear_registration_carries_tracker_and_intake():
     assert data["tracker"] == {"kind": "linear", "linear_project_ids": ["lin-shop"]}
     assert data["intake"] == {"linear_state": "Ready"}
     assert data["product_source"] == {"kind": "linear", "location": "lin-shop"}
+    assert data["trusted_ref"] == "dev"
+    assert data["repos"] == [{"repo": "acme/shop-api", "base": "release"}]
 
 
 def test_import_of_unregistered_repo_fails():

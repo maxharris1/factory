@@ -38,6 +38,7 @@ _REQUIRED_TOP = ("project", "trusted_ref", "repos", "product_source", "tracker",
 _SECRET_KEY = re.compile(r"secret|token|passw|api[_-]?key|private[_-]?key|credential", re.IGNORECASE)
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}(?:\[bot\])?$")
 _TEXT = re.compile(r"^[^\x00-\x1f\x7f-\x9f]{1,255}$")
+_OPAQUE_ID = re.compile(r"^[^\s\x00-\x1f\x7f-\x9f]{1,128}$")
 
 
 @dataclass(frozen=True)
@@ -157,7 +158,9 @@ def import_registration(config: OrchConfig, repo: str) -> dict[str, Any]:
     }
     if project.factory_ref is not None:
         data["trusted_ref"] = project.factory_ref
-        data["repos"][0]["base"] = project.factory_ref
+    base = project.base_for(linear_ids[0] if linear_ids else None)
+    if base is not None:
+        data["repos"][0]["base"] = base
     if project.intake is not None:
         data["intake"] = (
             {"linear_state": project.intake.linear_state}
@@ -322,6 +325,7 @@ class _Validator:
             return None
         repos: list[ManifestRepo] = []
         seen: set[str] = set()
+        seen_ids: set[str] = set()
         for index, item in enumerate(value):
             where = f"repos[{index}]"
             section = self.section(item, where, ("repo", "base", "repo_id"))
@@ -333,7 +337,11 @@ class _Validator:
                 if section.get("base") is not None
                 else trusted_ref
             )
-            repo_id = self.text(section.get("repo_id"), f"{where}.repo_id", required=False)
+            repo_id = self.repo_id(section.get("repo_id"), f"{where}.repo_id")
+            if repo_id is not None:
+                if repo_id in seen_ids:
+                    self.add(f"{where}.repo_id", "duplicate-repo", f"repo_id {repo_id} is listed more than once")
+                seen_ids.add(repo_id)
             if repo is None:
                 continue
             try:
@@ -348,6 +356,13 @@ class _Validator:
             if base is not None:
                 repos.append(ManifestRepo(repo=repo, base=base, repo_id=repo_id))
         return tuple(repos)
+
+    def repo_id(self, value: object, where: str) -> str | None:
+        text = self.text(value, where, required=False)
+        if text is not None and _OPAQUE_ID.fullmatch(text) is None:
+            self.add(where, "invalid", f"{where} {text!r} must be one token without whitespace")
+            return None
+        return text
 
     def parse_product_source(self, value: object) -> ProductSource | None:
         section = self.section(value, "product_source", ("kind", "location"))
@@ -459,6 +474,7 @@ class _Validator:
     def check_trusted(self, manifest: ProjectManifest) -> None:
         for index, entry in enumerate(manifest.repos):
             self.check_owner(manifest.project_id, entry, f"repos[{index}].repo")
+            self.check_repo_id(manifest.project_id, entry, f"repos[{index}].repo_id")
             project = self.trusted.registration(entry.repo)
             if project is None:
                 continue
@@ -473,19 +489,38 @@ class _Validator:
         if binding.binding_source == "explicit" and binding.project_id != pid:
             self.add(where, "duplicate-repo", f"{entry.repo} already belongs to project {binding.project_id}")
 
-    def check_refs(self, manifest: ProjectManifest, entry: ManifestRepo, project: OrchProject, where: str) -> None:
-        if project.factory_ref is None:
+    def check_repo_id(self, pid: ProjectId, entry: ManifestRepo, where: str) -> None:
+        if entry.repo_id is None:
             return
-        if manifest.trusted_ref != project.factory_ref:
+        try:
+            bound = self.trusted.registry.resolve_binding(entry.repo)
+        except UnknownRepoError:
+            pass
+        else:
+            if bound.repo_id is not None and bound.repo_id != entry.repo_id:
+                self.add(where, "duplicate-repo", f"{entry.repo} is already identified by repo_id {bound.repo_id}")
+                return
+        try:
+            binding = self.trusted.registry.resolve_binding_by_id(entry.repo_id)
+        except UnknownRepoError:
+            return
+        if binding.project_id != pid and binding.normalized_repo != normalize_repo(entry.repo):
+            self.add(
+                where,
+                "duplicate-repo",
+                f"repo_id {entry.repo_id} already identifies {binding.repo} in project {binding.project_id}",
+            )
+
+    def check_refs(self, manifest: ProjectManifest, entry: ManifestRepo, project: OrchProject, where: str) -> None:
+        if project.factory_ref is not None and manifest.trusted_ref != project.factory_ref:
             self.add(
                 "trusted_ref",
                 "trusted-ref-mismatch",
                 f"orch.yml trusts {project.factory_ref} for {project.repo}, not {manifest.trusted_ref}",
             )
-        allowed = {project.factory_ref}
-        if project.intake is not None:
-            allowed.update(project.intake.base_branches.values())
-        if entry.base not in allowed:
+        selected = manifest.tracker.linear_project_ids if manifest.tracker.kind == "linear" else (None,)
+        allowed = {base for base in (project.base_for(lid) for lid in selected) if base is not None}
+        if allowed and entry.base not in allowed:
             self.add(
                 where,
                 "base-mismatch",
