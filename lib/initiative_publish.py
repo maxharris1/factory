@@ -1084,14 +1084,23 @@ def stage_publish(
         for repo in sorted({draft.ticket.repo for draft in drafts}):
             client.check_permissions(repo)
         _publish(client, drafts, plan, configs, intake, keys, linear_drafts, entries, activated, halt)
+    except PublishHalted:
+        raise
     except TrackerPermissionError as exc:
         reason = f"missing tracker permission: {_halt_reason(str(exc)) or type(exc).__name__}"
+        raise PublishHalted(reason, manifest(halted=True, halt_reason=reason)) from exc
+    except PublishError as exc:
+        reason = _halt_reason(str(exc)) or type(exc).__name__
         raise PublishHalted(reason, manifest(halted=True, halt_reason=reason)) from exc
     return manifest()
 
 
 def _halt_reason(reason: str) -> str:
     return " ".join(reason.split())
+
+
+def _valid_external_id(external_id: str, linear: bool) -> bool:
+    return bool(_LINEAR_ID.fullmatch(external_id)) if linear else external_id.isdigit() and int(external_id) > 0
 
 
 def _publish(
@@ -1117,23 +1126,28 @@ def _publish(
     for draft in order:
         tid, repo = draft.ticket.id, draft.ticket.repo
         resumed = entries.get(tid)
-        if resumed is not None and resumed.external_id is not None:
-            stored = _read_resumed(client, resumed, halt)
-            entries[tid] = replace(resumed, protected_reasons=plan.protected_review.get(tid, ()))
-        else:
-            entry = ManifestEntry(tid, repo, keys[tid], protected_reasons=plan.protected_review.get(tid, ()))
-            stored = _create_or_adopt(client, draft, keys[tid], halt, lambda: entries.__setitem__(tid, entry))
-            entries[tid] = replace(entry, external_id=stored.external_id)
-        valid = (
-            _LINEAR_ID.fullmatch(stored.external_id)
-            if linear
-            else stored.external_id.isdigit() and int(stored.external_id) > 0
-        )
-        if not valid or stored.repo != repo:
+        if resumed is None or resumed.external_id is None:
+            continue
+        stored = _read_resumed(client, resumed, halt)
+        if not _valid_external_id(stored.external_id, linear) or stored.repo != repo:
+            raise halt(tid, f"tracker returned {stored.repo}#{stored.external_id}")
+        if resumed.activated and not stored.active:
+            raise halt(tid, f"activated ticket {stored.repo}#{stored.external_id} is no longer active")
+        entries[tid] = replace(resumed, protected_reasons=plan.protected_review.get(tid, ()))
+        created[tid] = stored
+
+    for draft in order:
+        tid, repo = draft.ticket.id, draft.ticket.repo
+        if tid in created:
+            continue
+        entry = ManifestEntry(tid, repo, keys[tid], protected_reasons=plan.protected_review.get(tid, ()))
+        stored = _create_or_adopt(client, draft, keys[tid], halt, lambda: entries.__setitem__(tid, entry))
+        if not _valid_external_id(stored.external_id, linear) or stored.repo != repo:
             raise halt(tid, f"tracker returned {stored.repo}#{stored.external_id}")
         unique = ("", stored.external_id) if linear else (repo, stored.external_id)
         if taken.get(unique) not in (None, tid):
             raise halt(tid, f"tracker reused {repo}#{stored.external_id}")
+        entries[tid] = replace(entry, external_id=stored.external_id)
         taken[unique] = tid
         created[tid] = stored
 

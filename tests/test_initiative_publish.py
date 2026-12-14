@@ -1412,3 +1412,166 @@ def test_resume_rejects_incompatible_replan_with_prior_activation() -> None:
             resume_manifest=_round_trip(first),
         )
     assert fake.calls == []
+
+
+@pytest.mark.parametrize("tracker", ["github", "linear"])
+def test_resume_verifies_existing_ids_before_creating_new_drafts(tracker: str) -> None:
+    draft_b = DraftTicket(Ticket("b", APP), title="feat: b", body=_body())
+    draft_a = DraftTicket(Ticket("a", APP), title="feat: a", body=_body())
+    configs = {APP: _config(tracker)}
+    kwargs: dict[str, object] = {"intake_states": {APP: "Todo"}} if tracker == "linear" else {}
+
+    fake = _fake(tracker)
+    first = stage_publish(
+        "init",
+        (draft_b,),
+        configs,
+        fake,
+        authorization=_auth(tracker=tracker),
+        **kwargs,
+    )
+    b_id = first.entries["b"].external_id
+    assert b_id is not None
+
+    class MissingStoreTracker(type(fake)):
+        def read_ticket(self, repo, external_id):
+            self.calls.append(("read", repo, external_id))
+            raise PublishError(f"ticket {repo}#{external_id} not found in tracker store")
+
+    missing = MissingStoreTracker()
+    with pytest.raises(PublishHalted, match="not found in tracker store") as caught:
+        stage_publish(
+            "init",
+            (draft_a, draft_b),
+            configs,
+            missing,
+            authorization=_auth(tracker=tracker),
+            resume_manifest=_round_trip(first),
+            **kwargs,
+        )
+    assert missing.kinds("create") == []
+    assert missing.tickets == {}
+    assert "a" not in caught.value.manifest.entries
+    assert caught.value.manifest.entries["b"].external_id == b_id
+    assert caught.value.manifest.activated == ("b",)
+
+
+@pytest.mark.parametrize("tracker", ["github", "linear"])
+def test_id_collision_and_invalid_id_preserve_usable_manifest(tracker: str) -> None:
+    draft_b = DraftTicket(Ticket("b", APP), title="feat: b", body=_body())
+    draft_a = DraftTicket(Ticket("a", APP), title="feat: a", body=_body())
+    configs = {APP: _config(tracker)}
+    kwargs: dict[str, object] = {"intake_states": {APP: "Todo"}} if tracker == "linear" else {}
+
+    fake = _fake(tracker)
+    first = stage_publish(
+        "init",
+        (draft_b,),
+        configs,
+        fake,
+        authorization=_auth(tracker=tracker),
+        **kwargs,
+    )
+    b_id = first.entries["b"].external_id
+    assert b_id is not None
+
+    orig_create = fake.create_ticket
+
+    def colliding_create(repo, *, title, body, labels=(), program_key):
+        fake.calls.append(("create", repo, b_id))
+        return StoredTicket(repo, b_id, title, body, tuple(labels), "Backlog" if tracker == "linear" else "open")
+
+    fake.create_ticket = colliding_create
+    with pytest.raises(ReadbackMismatchError, match=re.escape(f"tracker reused {APP}#{b_id}")) as caught:
+        stage_publish(
+            "init",
+            (draft_a, draft_b),
+            configs,
+            fake,
+            authorization=_auth(tracker=tracker),
+            resume_manifest=_round_trip(first),
+            **kwargs,
+        )
+    halted = _round_trip(caught.value.manifest)
+    assert set(halted.entries) == {"b"}
+    assert halted.entries["b"].external_id == b_id
+    assert halted.activated == ("b",)
+
+    fake.create_ticket = orig_create
+    resumed = stage_publish(
+        "init",
+        (draft_a, draft_b),
+        configs,
+        fake,
+        authorization=_auth(tracker=tracker),
+        resume_manifest=halted,
+        **kwargs,
+    )
+    assert not resumed.halted
+    assert resumed.entries["b"].external_id == b_id
+    assert resumed.entries["a"].external_id != b_id
+    assert set(resumed.activated) == {"a", "b"}
+
+    # Invalid external_id format from tracker must also stay out of the halted manifest.
+    bad_fake = _fake(tracker)
+    orig_bad_create = bad_fake.create_ticket
+    count = 0
+
+    def invalid_second_create(repo, *, title, body, labels=(), program_key):
+        nonlocal count
+        count += 1
+        if count == 2:
+            bad_fake.calls.append(("create", repo, "not-valid"))
+            return StoredTicket(
+                repo, "not-valid", title, body, tuple(labels), "Backlog" if tracker == "linear" else "open"
+            )
+        return orig_bad_create(repo, title=title, body=body, labels=labels, program_key=program_key)
+
+    bad_fake.create_ticket = invalid_second_create
+    with pytest.raises(ReadbackMismatchError, match=re.escape(f"tracker returned {APP}#not-valid")) as bad_caught:
+        stage_publish(
+            "init",
+            (draft_a, draft_b),
+            configs,
+            bad_fake,
+            authorization=_auth(tracker=tracker),
+            **kwargs,
+        )
+    bad_halted = _round_trip(bad_caught.value.manifest)
+    assert set(bad_halted.entries) == {"a"}
+    assert bad_halted.entries["a"].external_id is not None
+
+
+@pytest.mark.parametrize("tracker", ["github", "linear"])
+def test_tracker_publish_error_after_partial_writes_halts_with_manifest(tracker: str) -> None:
+    draft_a = DraftTicket(Ticket("a", APP), title="feat: a", body=_body())
+    draft_b = DraftTicket(Ticket("b", APP), title="feat: b", body=_body())
+    configs = {APP: _config(tracker)}
+    kwargs: dict[str, object] = {"intake_states": {APP: "Todo"}} if tracker == "linear" else {}
+
+    fake = _fake(tracker)
+    orig_read = fake.read_ticket
+    reads = 0
+
+    def failing_read(repo, external_id):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            raise PublishError(f"ticket {repo}#{external_id} not found in tracker store")
+        return orig_read(repo, external_id)
+
+    fake.read_ticket = failing_read
+    with pytest.raises(PublishHalted, match="not found in tracker store") as caught:
+        stage_publish(
+            "init",
+            (draft_a, draft_b),
+            configs,
+            fake,
+            authorization=_auth(tracker=tracker),
+            **kwargs,
+        )
+    manifest = caught.value.manifest
+    assert manifest.halted is True
+    assert set(manifest.entries) == {"a", "b"}
+    assert all(entry.external_id is not None for entry in manifest.entries.values())
+    assert manifest.activated == ()

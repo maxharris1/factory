@@ -249,6 +249,28 @@ def _format_resume_command(
     return shlex.join(parts)
 
 
+def _same_manifest_progress(before: PublishManifest, after: PublishManifest) -> bool:
+    if before.activated != after.activated or before.entries.keys() != after.entries.keys():
+        return False
+    return all(
+        (
+            before.entries[tid].external_id,
+            before.entries[tid].dependencies,
+            before.entries[tid].conflicts,
+            before.entries[tid].readback_verified,
+            before.entries[tid].activated,
+        )
+        == (
+            after.entries[tid].external_id,
+            after.entries[tid].dependencies,
+            after.entries[tid].conflicts,
+            after.entries[tid].readback_verified,
+            after.entries[tid].activated,
+        )
+        for tid in before.entries
+    )
+
+
 def _same_file(a: Path, b: Path) -> bool:
     try:
         return a.resolve() == b.resolve()
@@ -697,8 +719,9 @@ def load_bundle(
 class _BaseFileTrackerStore:
     tracker: TrackerName
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, require_existing: bool = False) -> None:
         self._path = path
+        self._require_existing = require_existing
         self._state = self._load()
 
     def _default_state(self) -> dict[str, Any]:
@@ -713,6 +736,8 @@ class _BaseFileTrackerStore:
 
     def _load(self) -> dict[str, Any]:
         if not self._path.exists():
+            if self._require_existing:
+                raise PublishError(f"tracker store {self._path} does not exist")
             return self._default_state()
         raw = _load_structured(self._path, "tracker store")
         if not isinstance(raw, Mapping):
@@ -1671,7 +1696,6 @@ def _handle_publish(
             as_json=args.json,
         )
 
-    manifest_label = "--manifest" if args.manifest is not None else "--resume"
     for out_label, out_path in ((manifest_label, manifest_out), ("--store", args.store)):
         if out_path is not None and (path_err := _validate_output_path(out_path, out_label)) is not None:
             return _emit_publish_failure(
@@ -1685,16 +1709,34 @@ def _handle_publish(
     if client is not None:
         tracker_client = client
     elif args.store is not None:
+        staged_resume = (
+            [entry for entry in resume_manifest.entries.values() if entry.external_id is not None]
+            if resume_manifest is not None
+            else []
+        )
         try:
             tracker_client = (
-                LinearFileTrackerStore(args.store)
+                LinearFileTrackerStore(args.store, require_existing=bool(staged_resume))
                 if args.tracker == "linear"
-                else GitHubFileTrackerStore(args.store)
+                else GitHubFileTrackerStore(args.store, require_existing=bool(staged_resume))
             )
         except (InitiativeCliError, PublishError) as exc:
+            missing_resume_store = bool(staged_resume) and not args.store.exists()
+            error = str(exc)
+            if missing_resume_store:
+                refs = ", ".join(
+                    f"{entry.ticket_id} ({entry.repo}#{entry.external_id})"
+                    for entry in sorted(staged_resume, key=lambda item: item.ticket_id)
+                )
+                error = f"{error}; resume manifest {args.resume} references staged tickets: {refs}"
+            action = (
+                f"restore tracker store {args.store} or pass the --store path containing those staged tickets before retrying"
+                if missing_resume_store
+                else "use a tracker store matching --tracker or specify a fresh --store path"
+            )
             return _emit_publish_failure(
-                error=str(exc),
-                action="use a tracker store matching --tracker or specify a fresh --store path",
+                error=error,
+                action=action,
                 plan_report=plan_report,
                 as_json=args.json,
             )
@@ -1726,9 +1768,17 @@ def _handle_publish(
         save_error: str | None = None
         inline_manifest_json: str | None = None
         if manifest_out is not None:
-            saved_manifest_path, save_error, inline_manifest_json = _save_manifest_or_recover(
-                manifest_out, exc.manifest
-            )
+            if (
+                resume_manifest is not None
+                and args.resume is not None
+                and _same_file(manifest_out, args.resume)
+                and _same_manifest_progress(resume_manifest, exc.manifest)
+            ):
+                saved_manifest_path = manifest_out
+            else:
+                saved_manifest_path, save_error, inline_manifest_json = _save_manifest_or_recover(
+                    manifest_out, exc.manifest
+                )
         if saved_manifest_path is not None:
             retry_cmd = _format_resume_command(
                 args, resume_path=saved_manifest_path, actor=auth.actor, tracker=auth.tracker

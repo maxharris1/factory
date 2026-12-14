@@ -17,6 +17,7 @@ from lib.commands import initiative as initiative_cmd
 from lib.initiative_acceptance import acceptance_key, intent_revision
 from lib.initiative_publish import (
     AmbiguousCreateError,
+    PublishError,
     PublishManifest,
     StoredTicket,
     TrackerPermissionError,
@@ -1304,3 +1305,444 @@ def test_f5_invalid_program_key_fails_preflight_with_offending_id_and_retains_gr
     assert "Task A" in bad_ticket_plan.stderr
     assert "Task A" in bad_ticket_plan.stdout
     assert "Direct dependencies:" in bad_ticket_plan.stdout
+
+
+def test_f1_resume_missing_and_empty_store_preserve_manifest_and_create_nothing(tmp_path: Path) -> None:
+    factory_path = tmp_path / "factory.md"
+    factory_path.write_text(
+        "---\n" + yaml.safe_dump(_factory_config("github"), sort_keys=False) + "---\n",
+        encoding="utf-8",
+    )
+    spec_path = _write_json(
+        tmp_path / "spec.json",
+        {
+            "initiative_id": "demo",
+            "repo": "o/r",
+            "drafts": [
+                {
+                    "id": "B",
+                    "title": "Build B",
+                    "body": "Risk: low\nPlan first: no\n\n## Acceptance criteria\n- Implement B",
+                }
+            ],
+        },
+    )
+    store_path = tmp_path / "store.json"
+    manifest_path = tmp_path / "m.json"
+
+    first = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--manifest",
+            str(manifest_path),
+        ]
+    )
+    assert first.returncode == 0, first.stderr
+    orig_manifest = manifest_path.read_text(encoding="utf-8")
+    backup_store = tmp_path / "store.orig.json"
+    store_path.rename(backup_store)
+
+    _write_json(
+        spec_path,
+        {
+            "initiative_id": "demo",
+            "repo": "o/r",
+            "drafts": [
+                {
+                    "id": "A",
+                    "title": "Build A",
+                    "body": "Risk: low\nPlan first: no\n\n## Acceptance criteria\n- Implement A",
+                },
+                {
+                    "id": "B",
+                    "title": "Build B",
+                    "body": "Risk: low\nPlan first: no\n\n## Acceptance criteria\n- Implement B",
+                },
+            ],
+        },
+    )
+
+    missing_res = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--resume",
+            str(manifest_path),
+        ]
+    )
+    assert missing_res.returncode == 1
+    assert not store_path.exists()
+    assert manifest_path.read_text(encoding="utf-8") == orig_manifest
+    assert "does not exist" in missing_res.stderr
+    assert "restore tracker store" in missing_res.stderr
+    assert "planning flags" not in missing_res.stderr
+    assert "Direct dependencies:" in missing_res.stdout
+
+    # Existing-but-empty store must also verify B before creating A and preserve m.json.
+    _write_json(store_path, {"version": 1, "tracker": "github", "next_id": 1, "tickets": []})
+    empty_res = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--resume",
+            str(manifest_path),
+        ]
+    )
+    assert empty_res.returncode == 1
+    assert json.loads(store_path.read_text(encoding="utf-8"))["tickets"] == []
+    assert manifest_path.read_text(encoding="utf-8") == orig_manifest
+    assert "o/r#1 not found" in empty_res.stderr
+    match = re.search(r"`([^`]+)`", empty_res.stderr)
+    assert match is not None, empty_res.stderr
+    retry_tokens = shlex.split(match.group(1))
+
+    # Restoring the original store and running the printed retry succeeds with B #1 and A #2.
+    backup_store.replace(store_path)
+    resumed = _run_orch(retry_tokens[1:])
+    assert resumed.returncode == 0, resumed.stderr
+    final_manifest = PublishManifest.from_dict(json.loads(manifest_path.read_text(encoding="utf-8")))
+    assert final_manifest.entries["B"].external_id == "1"
+    assert final_manifest.entries["A"].external_id == "2"
+    assert set(final_manifest.activated) == {"A", "B"}
+
+
+def test_f1_cli_id_collision_preserves_usable_manifest_for_retry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    factory_path = tmp_path / "factory.md"
+    factory_path.write_text(
+        "---\n" + yaml.safe_dump(_factory_config("github"), sort_keys=False) + "---\n",
+        encoding="utf-8",
+    )
+    spec_path = _write_json(
+        tmp_path / "spec.json",
+        {
+            "initiative_id": "demo",
+            "repo": "o/r",
+            "drafts": [
+                {
+                    "id": "B",
+                    "title": "Build B",
+                    "body": "Risk: low\nPlan first: no\n\n## Acceptance criteria\n- Implement B",
+                }
+            ],
+        },
+    )
+    store_path = tmp_path / "store.json"
+    manifest_path = tmp_path / "m.json"
+
+    first = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--manifest",
+            str(manifest_path),
+        ]
+    )
+    assert first.returncode == 0, first.stderr
+    orig_manifest = manifest_path.read_text(encoding="utf-8")
+
+    _write_json(
+        spec_path,
+        {
+            "initiative_id": "demo",
+            "repo": "o/r",
+            "drafts": [
+                {
+                    "id": "A",
+                    "title": "Build A",
+                    "body": "Risk: low\nPlan first: no\n\n## Acceptance criteria\n- Implement A",
+                },
+                {
+                    "id": "B",
+                    "title": "Build B",
+                    "body": "Risk: low\nPlan first: no\n\n## Acceptance criteria\n- Implement B",
+                },
+            ],
+        },
+    )
+
+    backing = initiative_cmd.GitHubFileTrackerStore(store_path)
+
+    class ReusingClient:
+        def check_permissions(self, repo: str) -> None:
+            backing.check_permissions(repo)
+
+        def find_by_program_key(self, repo: str, program_key: str) -> Any:
+            return backing.find_by_program_key(repo, program_key)
+
+        def create_ticket(self, repo: str, *, title: str, body: str, labels: Any = (), program_key: str) -> StoredTicket:
+            return StoredTicket(repo=repo, external_id="1", title=title, body=body, labels=tuple(labels))
+
+        def update_ticket(self, repo: str, external_id: str, *, body: str) -> StoredTicket:
+            return backing.update_ticket(repo, external_id, body=body)
+
+        def read_ticket(self, repo: str, external_id: str) -> StoredTicket:
+            return backing.read_ticket(repo, external_id)
+
+        def activate_ticket(self, repo: str, external_id: str, *, label: str) -> StoredTicket:
+            return backing.activate_ticket(repo, external_id, label=label)
+
+    rc = initiative_cmd.initiative_command(
+        [
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--resume",
+            str(manifest_path),
+        ],
+        client=ReusingClient(),
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "tracker reused o/r#1" in captured.err
+    assert manifest_path.read_text(encoding="utf-8") == orig_manifest
+    match = re.search(r"`([^`]+)`", captured.err)
+    assert match is not None, captured.err
+    retry_tokens = shlex.split(match.group(1))
+
+    resumed = _run_orch(retry_tokens[1:])
+    assert resumed.returncode == 0, resumed.stderr
+    final_manifest = PublishManifest.from_dict(json.loads(manifest_path.read_text(encoding="utf-8")))
+    assert final_manifest.entries["B"].external_id == "1"
+    assert final_manifest.entries["A"].external_id == "2"
+
+
+def test_f3_seeded_missing_store_and_later_lookup_failure_report_writes_accurately(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    factory_path = tmp_path / "factory.md"
+    factory_path.write_text(
+        "---\n" + yaml.safe_dump(_factory_config("github"), sort_keys=False) + "---\n",
+        encoding="utf-8",
+    )
+    store_path = _write_json(tmp_path / "store.json", {"version": 1, "tracker": "github", "next_id": 2})
+    spec_path = _write_json(
+        tmp_path / "spec.json",
+        {
+            "initiative_id": "demo",
+            "repo": "o/r",
+            "drafts": [
+                {
+                    "id": "B",
+                    "title": "Build B",
+                    "body": "Risk: low\nPlan first: no\n\n## Acceptance criteria\n- Implement B",
+                }
+            ],
+        },
+    )
+    manifest_path = tmp_path / "m.json"
+
+    first = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--manifest",
+            str(manifest_path),
+        ]
+    )
+    assert first.returncode == 0, first.stderr
+    assert "B -> o/r#2" in first.stdout
+
+    store_path.unlink()
+    _write_json(
+        spec_path,
+        {
+            "initiative_id": "demo",
+            "repo": "o/r",
+            "drafts": [
+                {
+                    "id": "A",
+                    "title": "Build A",
+                    "body": "Risk: low\nPlan first: no\n\n## Acceptance criteria\n- Implement A",
+                },
+                {
+                    "id": "B",
+                    "title": "Build B",
+                    "body": "Risk: low\nPlan first: no\n\n## Acceptance criteria\n- Implement B",
+                },
+            ],
+        },
+    )
+
+    missing_res = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--resume",
+            str(manifest_path),
+        ]
+    )
+    assert missing_res.returncode == 1
+    assert not store_path.exists()
+    assert "Mode: publish (failed before tracker writes)" in missing_res.stdout
+    assert "restore tracker store" in missing_res.stderr
+    assert "planning flags" not in missing_res.stderr
+
+    # If a later lookup fails after partial writes, output must report those writes instead of zero writes.
+    fresh_store_path = tmp_path / "partial-store.json"
+    fresh_manifest_path = tmp_path / "partial-m.json"
+    backing = initiative_cmd.GitHubFileTrackerStore(fresh_store_path)
+
+    class LateLookupFailClient:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def check_permissions(self, repo: str) -> None:
+            backing.check_permissions(repo)
+
+        def find_by_program_key(self, repo: str, program_key: str) -> Any:
+            return backing.find_by_program_key(repo, program_key)
+
+        def create_ticket(self, repo: str, *, title: str, body: str, labels: Any = (), program_key: str) -> StoredTicket:
+            return backing.create_ticket(repo, title=title, body=body, labels=labels, program_key=program_key)
+
+        def update_ticket(self, repo: str, external_id: str, *, body: str) -> StoredTicket:
+            return backing.update_ticket(repo, external_id, body=body)
+
+        def read_ticket(self, repo: str, external_id: str) -> StoredTicket:
+            self.reads += 1
+            if self.reads == 2:
+                raise PublishError(f"ticket {repo}#{external_id} not found in tracker store {fresh_store_path}")
+            return backing.read_ticket(repo, external_id)
+
+        def activate_ticket(self, repo: str, external_id: str, *, label: str) -> StoredTicket:
+            return backing.activate_ticket(repo, external_id, label=label)
+
+    rc = initiative_cmd.initiative_command(
+        [
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(fresh_store_path),
+            "--manifest",
+            str(fresh_manifest_path),
+        ],
+        client=LateLookupFailClient(),
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "failed before tracker writes" not in captured.out
+    assert "Status: halted" in captured.out
+    assert "A -> o/r#1" in captured.out
+    assert "B -> o/r#2" in captured.out
+    assert "Direct dependencies:" in captured.out
+    assert "planning flags" not in captured.err
+    assert "--resume" in captured.err
+    saved = PublishManifest.from_dict(json.loads(fresh_manifest_path.read_text(encoding="utf-8")))
+    assert saved.halted is True
+    assert saved.entries["A"].external_id == "1"
+    assert saved.entries["B"].external_id == "2"
+
+    rc_json = initiative_cmd.initiative_command(
+        [
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(fresh_store_path),
+            "--resume",
+            str(fresh_manifest_path),
+            "--json",
+        ],
+        client=LateLookupFailClient(),
+    )
+    captured_json = capsys.readouterr()
+    assert rc_json == 1
+    payload = json.loads(captured_json.out)
+    assert payload["ok"] is False
+    assert payload["status"] == "halted"
+    assert payload["plan"]["tracker_writes"] == 2
+    assert payload["manifest"]["entries"]["A"]["external_id"] == "1"
+    assert payload["manifest"]["entries"]["B"]["external_id"] == "2"
