@@ -270,3 +270,45 @@ def test_ticket_repeating_a_rule_does_not_hide_the_rule_from_instructions(render
     assert pair["baseline"]["structural_failures"] == []
     assert pair["comparison"]["obligations_omitted_by_treatment"] == ["no-merge"]
     assert result["summary"]["treatment_shorter_and_omits_obligation"] == 1
+
+
+def _rendered_ids(cohort=COHORT, work=WORK) -> tuple[dict, list[str]]:
+    seen: list[str] = []
+
+    def spy(inputs: AsOfInput, sources: Mapping[str, str]) -> str:
+        seen.append(f"{inputs.record['id']}|{inputs.ticket}")
+        return _render(inputs, sources)
+
+    return _run(cohort=cohort, work=work, render=spy), seen
+
+
+@pytest.mark.parametrize("foreign_id", ["another/project#800", "another/project#7"], ids=["other-ticket", "same-number"])
+def test_work_filed_under_another_items_id_never_reaches_a_renderer(foreign_id):
+    work = {**WORK, "acme/app#7": WorkItem(foreign_id, "2026-11-09T08:00:00Z", "Delete the billing table.", ("ac-1",))}
+
+    result, seen = _rendered_ids(work=work)
+
+    assert seen == []
+    assert result["pairs"] == []
+    assert result["excluded"][0] == {"id": "acme/app#7", "reason": "work-id-mismatch", "work_id": foreign_id}
+    assert result["summary"]["pairs"] == 0
+
+
+def test_duplicate_record_ids_cannot_grow_the_paired_sample():
+    duplicated = copy.deepcopy(COHORT)
+    duplicated["records"].append({**duplicated["records"][0], "risk": "high"})
+
+    result, seen = _rendered_ids(cohort=duplicated)
+
+    assert seen == []
+    assert result["pairs"] == []
+    assert result["excluded"][:2] == [{"id": "acme/app#7", "reason": "duplicate-record-id"}] * 2
+    assert result["summary"]["pairs"] == 0
+    assert result["summary"]["excluded"] == 4
+
+
+def test_unique_matching_pairs_still_render_once_per_arm():
+    result, seen = _rendered_ids()
+
+    assert seen == ["acme/app#7|Add CSV export."] * 2
+    assert result["summary"]["pairs"] == 1
