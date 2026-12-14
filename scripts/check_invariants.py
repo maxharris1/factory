@@ -1295,7 +1295,7 @@ def _count_private_lib_imports(tree: ast.AST, rel: str, mod: str) -> int:
 
 SCOPE_SQL_OWNER = "lib/knowledge_store.py"
 SCOPE_SQL_FUNCTION = "scope_filter_clauses"
-_SCOPE_SQL_MARKER = "scope_kind = 'project'"
+_SCOPE_SQL_PREDICATE = re.compile(r"\bscope_kind\s*(?:[=!<>]|\b(?:IN|IS|LIKE|GLOB)\b)", re.IGNORECASE)
 
 
 def _enclosing_function(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> ast.AST | None:
@@ -1328,7 +1328,7 @@ def check_knowledge_scope_sql(root: Path = ROOT, *, cache: _RepoCache | None = N
         for node in ast.walk(tree):
             if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
                 continue
-            if _SCOPE_SQL_MARKER not in node.value:
+            if not _SCOPE_SQL_PREDICATE.search(node.value):
                 continue
             owner = _enclosing_function(node, parents)
             if rel == SCOPE_SQL_OWNER and owner is not None and owner.name == SCOPE_SQL_FUNCTION:

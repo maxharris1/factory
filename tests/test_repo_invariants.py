@@ -769,6 +769,62 @@ def test_knowledge_scope_sql_lint_catches_the_retrieval_copy(tmp_path: Path) -> 
     assert not any("knowledge_store.py" in err for err in errors)
 
 
+def _scope_sql_repo(tmp_path: Path, retrieval: str) -> list[str]:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "knowledge_store.py").write_text(
+        "def scope_filter_clauses(project, query):\n"
+        "    return f\"{project} AND scope_kind = 'project'\"\n",
+        encoding="utf-8",
+    )
+    (lib / "knowledge_retrieval.py").write_text(retrieval, encoding="utf-8")
+    return inv.check_knowledge_scope_sql(tmp_path)
+
+
+def test_knowledge_scope_sql_lint_ignores_spacing(tmp_path: Path) -> None:
+    errors = _scope_sql_repo(
+        tmp_path,
+        "def _build_candidate_query(project, query):\n"
+        "    branches = [\"(d.project_id = ? AND d.scope_kind='project')\"]\n"
+        "    branches.append(\"(d.project_id = ? AND d.scope_kind\\t=  'ticket' AND d.ticket_id = ?)\")\n"
+        "    return branches\n",
+    )
+    assert [err.split(":")[:2] for err in errors] == [
+        ["lib/knowledge_retrieval.py", "2"],
+        ["lib/knowledge_retrieval.py", "3"],
+    ]
+    assert all("lib.knowledge_store.scope_filter_clauses" in err for err in errors)
+
+
+def test_knowledge_scope_sql_lint_catches_a_branch_appended_to_the_helper(tmp_path: Path) -> None:
+    errors = _scope_sql_repo(
+        tmp_path,
+        "from lib.knowledge_store import scope_filter_clauses\n"
+        "def _build_candidate_query(project, query):\n"
+        "    clauses = [expr for expr, _ in scope_filter_clauses(project, query)]\n"
+        "    if query.include_global:\n"
+        "        clauses.append(\"(d.project_id IS NULL AND d.scope_kind = 'global')\")\n"
+        "    return clauses\n",
+    )
+    assert [err.split(":")[:2] for err in errors] == [["lib/knowledge_retrieval.py", "5"]]
+
+
+def test_knowledge_scope_sql_lint_requires_the_helper(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "knowledge_store.py").write_text(
+        "def _build_read_query(project, query):\n"
+        "    return \"project_id = ? AND scope_kind ='project'\"\n",
+        encoding="utf-8",
+    )
+    errors = inv.check_knowledge_scope_sql(tmp_path)
+    assert errors[0].startswith("lib/knowledge_store.py:2:")
+    assert errors[-1] == (
+        "lib/knowledge_store.py: define `scope_filter_clauses` here; "
+        "store reads and retrieval indexes both call it"
+    )
+
+
 def test_read_and_retrieval_queries_share_scope_clauses() -> None:
     from lib.knowledge_claims import ClaimResolutionQuery
     from lib.knowledge_retrieval import _build_candidate_query
