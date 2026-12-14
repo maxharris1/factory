@@ -304,7 +304,10 @@ def test_local_and_remote_examples_each_finish_through_their_own_database(recipi
     remote = _section(remote_text, "Finish the job")
     assert f"`orch job done {recipient}-bot " in local
     assert "ORCH-HANDOFF" not in local and "no orch database" not in local
-    assert "This device (pc) has no orch database: do not run `orch job done`." in remote
+    assert (
+        "This device (pc) has no orch database: do not run `orch job done`; the waiter runs it from your last line."
+        in remote
+    )
     assert "ORCH-HANDOFF: <comment-id>" in remote and f"orch job done {recipient}-bot" not in remote
     assert "$ORCH_JOB_PROOF" not in remote
     assert FACTORY_ROOT not in remote_text
