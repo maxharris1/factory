@@ -105,7 +105,7 @@ A ticket that was abandoned or closed without shipping gets no tile. A ticket cu
 
 ## Layout
 
-One pure function turns `tree` and the view state into positions: `treeLayout(tree, {back, compact})`, `back` being 0 (folded), 1 to `days`, or `"all"`. It returns plain data, every length in px from the top left of the timeline:
+One pure function turns `tree` and the view state into positions: `treeLayout(tree, {back, compact, now})`. `back` is 0 (folded), 1 to `days`, or `"all"`; `compact` is the layout under 700 wide; `now` is the snapshot's `generated_at_epoch`, from which day headings are worked out. Its first half, `treeColumns`, works out the columns and each chain's facts; `treeLayout` adds rows, bands and lines. It returns plain data, every length in px from the top left of the timeline:
 
 ```
 {
@@ -199,6 +199,7 @@ The strip is the only thing that says where a ticket stands. The in-progress str
 
 ## Copy
 
+- Dates: the dashboard's New York day format (`ETDAY` in `story_core.js`, "Sat, Dec 12"). The boards' "Sat 12 Dec" is a sample of where a date goes.
 - Controls: `◂ One more day back`, `◂◂ All the way back`, `Fold the past ▸`.
 - Sentence beside them: "Now and what is ahead. The past is folded into a pile at the start of each chain." · "Back to Sat 12 Dec. Scroll sideways." · "All the way back to Thu 10 Dec, where the oldest chain began. Scroll sideways."
 - Legend line under it: "A tile is a ticket. The strip on top is green when it is done, moving while it is in progress and grey while it waits." then one sample of each line: "the path already done", "waiting for work in progress", "waiting for something that is also waiting", "fixes a review left behind".
