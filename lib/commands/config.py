@@ -6,7 +6,6 @@ import argparse
 import json
 import re
 import secrets
-import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Sequence
@@ -31,8 +30,15 @@ from lib.orch_yml import (
 from lib.pstack_models import rules_text
 from lib.pstack_pin import Mode, doctor, install_skills, remove_claude_extras, unstable_checkout
 from lib.role_router import load_routing_yml
-from lib.self_deploy import own_repo
 from lib.ticket_check import TicketPreview, preview_ticket
+from lib.ticket_check_git import (
+    GitCheckoutError,
+    git_read_blob,
+    git_tree_blobs,
+    load_git_feature_map,
+    resolve_local_checkout,
+    resolve_trusted_revision,
+)
 from lib.commands.common import ROOT, _Parser, _machines_config
 
 
@@ -126,8 +132,6 @@ def _parser() -> _Parser:
 _FACTORY_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _TICKET_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+$")
 _GIT_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$")
-_HEX_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
-_GIT_TIMEOUT_SECONDS = 15
 
 
 class _TicketCheckError(Exception):
@@ -159,7 +163,7 @@ def _check_ticket(argv: list[str]) -> int:
             checkout_arg=args.checkout,
             features_dir_arg=args.features_dir,
         )
-    except _TicketCheckError as exc:
+    except (_TicketCheckError, GitCheckoutError) as exc:
         return _ticket_check_error(str(exc))
 
     preview = preview_ticket(
@@ -288,15 +292,15 @@ def _load_ticket_project_settings(
     if not _valid_git_ref(project.factory_ref):
         raise _TicketCheckError(f"{canonical_repo} has invalid factory_ref {project.factory_ref!r}")
 
-    checkout = _resolve_local_checkout(canonical_repo, checkout_arg)
-    revision = _resolve_trusted_revision(checkout, project.factory_ref)
-    blobs = _git_tree_blobs(checkout, revision)
+    checkout = resolve_local_checkout(canonical_repo, checkout_arg, fallback_root=ROOT)
+    revision = resolve_trusted_revision(checkout, project.factory_ref)
+    blobs = git_tree_blobs(checkout, revision)
     factory_blob = blobs.get("factory.md")
     if factory_blob is None:
         raise _TicketCheckError(
             f"{canonical_repo} has no factory.md at trusted ref {project.factory_ref} ({revision[:12]})"
         )
-    factory_text = _git_read_blob(checkout, factory_blob, label="factory.md")
+    factory_text = git_read_blob(checkout, factory_blob, label="factory.md")
     factory = _parse_factory_text(factory_text, source=f"{canonical_repo}@{project.factory_ref}:factory.md")
     if factory.base_branch != project.factory_ref:
         raise _TicketCheckError(
@@ -312,7 +316,7 @@ def _load_ticket_project_settings(
         return canonical_repo, factory, None, None
 
     verify = factory.qa.verify
-    feature_map = _load_git_feature_map(checkout, blobs, verify)
+    feature_map = load_git_feature_map(checkout, blobs, verify)
     if feature_map is None:
         return (
             canonical_repo,
@@ -352,112 +356,6 @@ def _parse_factory_text(text: str, *, source: str) -> FactoryConfig:
     if config is None or errors:
         raise _TicketCheckError(f"{source}: {errors[0] if errors else 'invalid factory.md'}")
     return config
-
-
-def _resolve_local_checkout(repo: str, checkout_arg: Path | None) -> Path:
-    if checkout_arg is not None:
-        if not checkout_arg.is_dir():
-            raise _TicketCheckError(f"checkout directory not found: {checkout_arg}")
-        return checkout_arg
-    wanted = repo.lower()
-    for candidate in (Path.cwd(), ROOT):
-        if own_repo(candidate) == wanted:
-            return candidate
-    raise _TicketCheckError(
-        f"cannot locate a local checkout for {repo}; pass --checkout or --factory"
-    )
-
-
-def _git_run(checkout: Path, *args: str) -> bytes:
-    try:
-        done = subprocess.run(
-            ["git", "-C", str(checkout), "-c", "protocol.allow=never", *args],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=_GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise _TicketCheckError(f"git failed in {checkout}: {type(exc).__name__}") from exc
-    if done.returncode != 0:
-        detail = done.stderr.decode("utf-8", errors="replace").strip()
-        raise _TicketCheckError(detail or f"git {args[0]} failed in {checkout}")
-    return done.stdout
-
-
-def _resolve_trusted_revision(checkout: Path, factory_ref: str) -> str:
-    candidates = [
-        f"refs/remotes/origin/{factory_ref}^{{commit}}",
-        f"refs/heads/{factory_ref}^{{commit}}",
-        f"refs/tags/{factory_ref}^{{commit}}",
-    ]
-    if _HEX_SHA.fullmatch(factory_ref):
-        candidates.append(f"{factory_ref}^{{commit}}")
-    for ref in candidates:
-        try:
-            done = subprocess.run(
-                ["git", "-C", str(checkout), "-c", "protocol.allow=never", "rev-parse", "--verify", "--quiet", ref],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=_GIT_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise _TicketCheckError(f"git failed in {checkout}: {type(exc).__name__}") from exc
-        if done.returncode == 0:
-            sha = done.stdout.decode("ascii", errors="replace").strip()
-            if _HEX_SHA.fullmatch(sha):
-                return sha
-    raise _TicketCheckError(
-        f"trusted factory_ref {factory_ref!r} not found in local checkout {checkout}"
-    )
-
-
-def _git_tree_blobs(checkout: Path, revision: str) -> dict[str, str]:
-    raw = _git_run(checkout, "ls-tree", "-r", "-z", revision)
-    blobs: dict[str, str] = {}
-    for entry in raw.split(b"\x00"):
-        if not entry:
-            continue
-        meta_bytes, sep, path_bytes = entry.partition(b"\t")
-        if not sep:
-            continue
-        parts = meta_bytes.decode("ascii", errors="replace").split(" ")
-        if len(parts) != 3:
-            continue
-        mode, obj_type, sha = parts
-        if obj_type != "blob" or mode not in ("100644", "100755"):
-            continue
-        blobs[path_bytes.decode("utf-8", errors="surrogateescape")] = sha
-    return blobs
-
-
-def _git_read_blob(checkout: Path, sha: str, *, label: str) -> str:
-    raw = _git_run(checkout, "cat-file", "blob", sha)
-    try:
-        return raw.decode("utf-8")
-    except UnicodeError as exc:
-        raise _TicketCheckError(f"{label} is not valid UTF-8") from exc
-
-
-def _load_git_feature_map(checkout: Path, blobs: dict[str, str], verify: str) -> FeatureMap | None:
-    tail = f"/{verify}/SKILL.md"
-    best = min((path for path in blobs if ("/" + path).endswith(tail)), default=None)
-    if best is None:
-        return None
-    skill_dir = best.removesuffix("/SKILL.md")
-    prefix = f"{skill_dir}/features/" if skill_dir else "features/"
-    dir_names = [
-        path[len(prefix):]
-        for path in blobs
-        if path.startswith(prefix) and "/" not in path[len(prefix):]
-    ]
-    return read_feature_map(
-        verify,
-        skill_dir,
-        dir_names,
-        lambda path: _git_read_blob(checkout, blobs[path], label=path),
-    )
 
 
 def _load_features_dir(features_dir: Path, verify: str) -> FeatureMap:

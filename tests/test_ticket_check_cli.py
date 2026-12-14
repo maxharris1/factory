@@ -738,3 +738,113 @@ def test_missing_verify_skill_in_checkout_fails_closed_for_features_draft(
     captured_ok = capsys.readouterr()
     assert code_ok == 0
     assert "status: ok" in captured_ok.out
+
+
+def test_subdirectory_cwd_and_checkout_resolve_full_trusted_tree(tmp_path: Path) -> None:
+    draft = tmp_path / "good.md"
+    draft.write_text(GOOD_DRAFT, encoding="utf-8")
+
+    root_run = _run_orch(
+        ["check-ticket", "--repo", "maxharris1/factory", "--draft", str(draft), "--json"],
+        cwd=ROOT,
+    )
+    assert root_run.returncode == 0, root_run.stderr
+
+    subdir_run = _run_orch(
+        ["check-ticket", "--repo", "maxharris1/factory", "--draft", str(draft), "--json"],
+        cwd=ROOT / "lib",
+    )
+    assert subdir_run.returncode == 0, subdir_run.stderr
+    assert subdir_run.stdout == root_run.stdout
+
+    deep_subdir_run = _run_orch(
+        ["check-ticket", "--repo", "maxharris1/factory", "--draft", str(draft), "--json"],
+        cwd=ROOT / "lib" / "commands",
+    )
+    assert deep_subdir_run.returncode == 0, deep_subdir_run.stderr
+    assert deep_subdir_run.stdout == root_run.stdout
+
+    explicit_subdir_run = _run_orch(
+        [
+            "check-ticket",
+            "--repo",
+            "maxharris1/factory",
+            "--draft",
+            str(draft),
+            "--checkout",
+            str(ROOT / "lib"),
+            "--json",
+        ],
+        cwd=tmp_path,
+    )
+    assert explicit_subdir_run.returncode == 0, explicit_subdir_run.stderr
+    assert explicit_subdir_run.stdout == root_run.stdout
+
+
+def test_checkout_subdir_not_in_trusted_ref_and_bare_clone(tmp_path: Path) -> None:
+    checkout = _init_checkout(tmp_path / "app", branch="main", features=("existing-flow",))
+    orch = _write_orch(tmp_path / "orch.yml", "owner/app", factory_ref="main")
+
+    _git(checkout, "checkout", "-b", "feature/new-dir")
+    new_subdir = checkout / "nested" / "subdir"
+    new_subdir.mkdir(parents=True)
+    (new_subdir / "note.txt").write_text("hi\n", encoding="utf-8")
+
+    bare = tmp_path / "app.git"
+    subprocess.run(
+        ["git", "clone", "--bare", str(checkout), str(bare)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    draft = tmp_path / "good.md"
+    draft.write_text(
+        "Risk: low\nPlan first: no\nDepends on: none\nTouches: web/app.tsx\nFeatures: existing-flow\n\n"
+        "## Acceptance criteria\n- qa(existing-flow): Verify the existing flow.\n",
+        encoding="utf-8",
+    )
+
+    root_run = _run_orch([
+        "check-ticket",
+        "--repo",
+        "owner/app",
+        "--draft",
+        str(draft),
+        "--orch",
+        str(orch),
+        "--checkout",
+        str(checkout),
+        "--json",
+    ])
+    assert root_run.returncode == 0, root_run.stderr
+
+    new_subdir_run = _run_orch([
+        "check-ticket",
+        "--repo",
+        "owner/app",
+        "--draft",
+        str(draft),
+        "--orch",
+        str(orch),
+        "--checkout",
+        str(new_subdir),
+        "--json",
+    ])
+    assert new_subdir_run.returncode == 0, new_subdir_run.stderr
+    assert new_subdir_run.stdout == root_run.stdout
+
+    bare_run = _run_orch([
+        "check-ticket",
+        "--repo",
+        "owner/app",
+        "--draft",
+        str(draft),
+        "--orch",
+        str(orch),
+        "--checkout",
+        str(bare),
+        "--json",
+    ])
+    assert bare_run.returncode == 0, bare_run.stderr
+    assert bare_run.stdout == root_run.stdout
