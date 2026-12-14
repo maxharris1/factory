@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import re
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
+from lib import ticket_memory
+from lib.approve_rule import open_blocking
 from lib.approver_commands import SlashQa, SlashQaWaive, parse_slash_go, parse_slash_qa, parse_slash_qa_waive
-from lib.dispatch.constants import FINISHED_STATES, OK_UNREAD, WATCHED_STATES
+from lib.dispatch.constants import FINISHED_STATES, OK_UNREAD, ORCHESTRATOR, WATCHED_STATES, WORKER_KINDS
+from lib.dispatch.decisions import Decision
 from lib.dispatch.errors_text import safe_ship_error
 from lib.dispatch.helpers import (
+    ACTED_VERDICT_OUTCOMES,
+    _REJECTED_OUTCOMES,
     _acted_verdict,
     _base_mismatch,
     _comment_order,
@@ -19,6 +31,7 @@ from lib.dispatch.helpers import (
     _matching_head,
     _redrive_eligible,
     _round_number,
+    trusted_bots,
 )
 from lib.dispatch.types import (
     Comment,
@@ -29,13 +42,560 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.handoff import HandoffError, parse_comment
+from lib.knowledge_claims import (
+    ClaimId,
+    ClaimRevision,
+    KnowledgeClaim,
+    claim_from_ticket_decision,
+)
+from lib.knowledge_store import KnowledgeStore
+from lib.markdown_items import MARKDOWN
+from lib.orch_yml import Approvals
+from lib.project_identity import ProjectIdentityRegistry
+from lib.redact import redact
 from lib.role_router import deferred_error, routing_paired
 from lib.wait import is_locked
+
+if TYPE_CHECKING:
+    from lib.evidence.receipt import EvidenceReceipt
+    from lib.handoff_check import ReceiptLookup
 
 _RECOVERS_EDITED = {
     "ready": frozenset({"queued-review", "answered-review", "queued-ci-fix"}),
     "verdict": frozenset({"answered-fix", "approve-ci-red-fix", "held-base-update"}),
 }
+
+_RESUMED_OUTCOMES = frozenset(
+    {
+        "resumed-plan",
+        "resumed-build",
+        "resumed-review",
+        "resumed-fix",
+        "resumed-update-from-main",
+        "resumed-clarify",
+        "resumed-qa",
+        "resumed-ci-handoff",
+    }
+)
+
+_ACCEPTED_MEMORY_OUTCOMES: dict[str, frozenset[str]] = {
+    "ready": frozenset({"queued-review", "answered-review", "queued-ci-fix", "stuck-ci-red-3"}),
+    "verdict": ACTED_VERDICT_OUTCOMES
+    | frozenset(
+        {
+            "stuck-ci-red-3",
+            "approve-ci-red",
+            "approve-ci-red-fix",
+            "answered-fix",
+            "waiting-max-repeat",
+            "waiting-max-unsat",
+            "evidence-check-revise-reported",
+            "evidence-check-blocked",
+            "evidence-check-approved",
+        }
+    ),
+    "qa": frozenset({"qa-reported"}),
+    "answers": _RESUMED_OUTCOMES | frozenset({"abandoned", "handed-off"}),
+    "go": _RESUMED_OUTCOMES
+    | frozenset(
+        {
+            "overruled-finding",
+            "queued-fix",
+            "queued-blocked-review",
+            "queued-hold-changes",
+        }
+    ),
+    "rebase": frozenset({"queued-rebase"}),
+}
+
+_QA_SCENARIO_ID = re.compile(r"^qa-[1-9][0-9]*$")
+_QA_UNSUCCESSFUL_WORDS = frozenset({"Failed", "Drift", "Not run", "Unverified"})
+_CLAIM_TEXT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_MAX_CLAIM_STATEMENT_LEN = 4096
+
+
+@dataclass(frozen=True)
+class AcceptedCommentSource:
+    comment: Comment
+    outcome: str
+    head: str | None
+    decisions: tuple[Decision, ...] = ()
+    failed_checks: tuple[str, ...] = ()
+
+
+def is_accepted_memory_outcome(kind: str | None, outcome: str) -> bool:
+    if not kind or not outcome or outcome.startswith(_REJECTED_OUTCOMES):
+        return False
+    allowed = _ACCEPTED_MEMORY_OUTCOMES.get(kind)
+    return allowed is not None and outcome in allowed
+
+
+def _sanitize_claim_text(text: str, *, max_len: int | None = None) -> str:
+    cleaned = _CLAIM_TEXT_CONTROL.sub(" ", text).strip()
+    if max_len is None or len(cleaned) <= max_len:
+        return cleaned
+    if max_len <= 3:
+        return cleaned[:max_len]
+    return cleaned[: max_len - 3].rstrip() + "..."
+
+
+def _trusted_github_login(
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    login: str,
+) -> bool:
+    wanted = login.casefold()
+    return any(
+        key.casefold() == wanted for key in trusted_logins.get("github", {})
+    )
+
+
+def _may_approve_handoff(
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals,
+    login: str,
+) -> bool:
+    if approvals.app_trust:
+        return approvals.may_approve(login)
+    return _trusted_github_login(trusted_logins, login)
+
+
+def _trusted_bots_for_author(
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals,
+    author: str,
+) -> frozenset[str]:
+    bots = trusted_bots(trusted_logins, author)
+    app_bot = approvals.app_bot(author)
+    if app_bot is None:
+        return bots
+    return bots & {app_bot}
+
+
+def _app_may_post_kind(approvals: Approvals, author: str, kind: str) -> bool:
+    app_bot = approvals.app_bot(author)
+    return app_bot in (None, ORCHESTRATOR) or kind in WORKER_KINDS
+
+
+def _trusted_handoff(
+    comment: Comment,
+    fields: Mapping[str, str],
+    expected_bot: str,
+    *,
+    role: str,
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals,
+) -> bool:
+    if (
+        expected_bot == ORCHESTRATOR
+        and role == "orchestrator"
+        and fields.get("from") == "approver"
+        and fields.get("role") == "approver"
+        and _may_approve_handoff(trusted_logins, approvals, comment.author)
+        and approvals.app_bot(comment.author) is None
+    ):
+        return True
+    return (
+        fields.get("from") == expected_bot
+        and fields.get("role") == role
+        and expected_bot in _trusted_bots_for_author(trusted_logins, approvals, comment.author)
+        and _app_may_post_kind(approvals, comment.author, fields.get("kind", ""))
+    )
+
+
+def _approver_go_handoff(
+    comment: Comment,
+    fields: Mapping[str, str],
+    approvals: Approvals,
+) -> bool:
+    identity = (fields.get("from"), fields.get("role"))
+    return (
+        approvals.app_trust
+        and identity in ((ORCHESTRATOR, "orchestrator"), ("approver", "approver"))
+        and approvals.may_approve(comment.author)
+        and approvals.app_bot(comment.author) is None
+    )
+
+
+def _is_trusted_memory_source(
+    comment: Comment,
+    kind: str,
+    fields: Mapping[str, str] | None,
+    *,
+    outcome: str,
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals | None,
+) -> bool:
+    policy = approvals or Approvals()
+    if fields is None:
+        return (
+            kind == "go"
+            and policy.may_approve(comment.author)
+            and policy.app_bot(comment.author) is None
+        )
+    if kind == "answers":
+        if outcome == "handed-off" and not policy.may_approve(comment.author):
+            return False
+        return _trusted_handoff(
+            comment,
+            fields,
+            ORCHESTRATOR,
+            role="orchestrator",
+            trusted_logins=trusted_logins,
+            approvals=policy,
+        )
+    if kind in ("go", "rebase"):
+        return _trusted_handoff(
+            comment,
+            fields,
+            ORCHESTRATOR,
+            role="orchestrator",
+            trusted_logins=trusted_logins,
+            approvals=policy,
+        ) or _approver_go_handoff(comment, fields, policy)
+    if kind == "qa":
+        return (
+            fields.get("from") == ORCHESTRATOR
+            and fields.get("role", "qa") == "qa"
+            and ORCHESTRATOR in _trusted_bots_for_author(trusted_logins, policy, comment.author)
+            and _app_may_post_kind(policy, comment.author, kind)
+        )
+    sender = fields.get("from")
+    if sender is None:
+        return False
+    expected_role = {"ready": "builder", "verdict": "reviewer"}.get(kind)
+    if expected_role is None:
+        return False
+    return _trusted_handoff(
+        comment,
+        fields,
+        sender,
+        role=expected_role,
+        trusted_logins=trusted_logins,
+        approvals=policy,
+    )
+
+
+def _qa_unsuccessful_scenarios(body: str) -> tuple[str, ...]:
+    tokens = MARKDOWN.parse(body)
+    found: list[str] = []
+    quoted = 0
+    row: list[str] = []
+    for index, token in enumerate(tokens):
+        if token.type == "blockquote_open":
+            quoted += 1
+        elif token.type == "blockquote_close":
+            quoted -= 1
+        elif quoted:
+            continue
+        elif token.type == "tr_open":
+            row = []
+        elif token.type == "inline" and index > 0 and tokens[index - 1].type == "td_open":
+            row.append(token.content.strip())
+        elif token.type == "tr_close" and len(row) >= 2:
+            scenario_id = row[0]
+            if _QA_SCENARIO_ID.fullmatch(scenario_id) and any(
+                cell in _QA_UNSUCCESSFUL_WORDS for cell in row[1:]
+            ):
+                found.append(scenario_id)
+    return tuple(dict.fromkeys(found))
+
+
+def _combined_known_receipts(
+    accepted: Sequence[EvidenceReceipt],
+    external: ReceiptLookup | None,
+) -> ReceiptLookup | None:
+    if not accepted:
+        return external
+    recent = tuple(reversed(accepted))
+    if external is None:
+        return recent
+    if not isinstance(external, Mapping) and not callable(external):
+        return recent + tuple(external)
+
+    def lookup(object_key: str) -> EvidenceReceipt | None:
+        for item in recent:
+            if item.object_key == object_key:
+                return item
+        if isinstance(external, Mapping):
+            return external.get(object_key)
+        return external(object_key)
+
+    return lookup
+
+
+def _source_notes(
+    source: AcceptedCommentSource,
+    fields: Mapping[str, str] | None,
+    body: str,
+    *,
+    known_receipts: ReceiptLookup | None = None,
+) -> tuple[tuple[ticket_memory.Note, ...], tuple[EvidenceReceipt, ...]]:
+    from lib.handoff_check import validate_handoff_delta
+
+    notes: list[ticket_memory.Note] = []
+    accepted_receipts: tuple[EvidenceReceipt, ...] = ()
+    head = source.head or None
+    if fields is not None:
+        validation = validate_handoff_delta(
+            source.comment.body,
+            head=head,
+            now=math.floor(source.comment.created_at),
+            known_receipts=known_receipts,
+        )
+        if validation.ok and validation.delta is not None:
+            delta = validation.delta
+            if head is not None:
+                accepted_receipts = delta.receipts
+            referenced_receipts = {key for fix in delta.fixes for key in fix.receipts}
+            for fix in delta.fixes:
+                text = _sanitize_claim_text(
+                    f"{fix.finding} ({fix.result}): {fix.change}",
+                    max_len=_MAX_CLAIM_STATEMENT_LEN,
+                )
+                if not text:
+                    continue
+                if fix.result == "pass":
+                    if head is not None:
+                        notes.append(ticket_memory.Note("proof", text))
+                else:
+                    notes.append(ticket_memory.Note("failed-approach", text))
+            if head is not None:
+                for receipt in delta.receipts:
+                    if receipt.object_key in referenced_receipts:
+                        continue
+                    text = _sanitize_claim_text(
+                        f"{receipt.requirement_id}: {receipt.claim} ({receipt.observation})",
+                        max_len=_MAX_CLAIM_STATEMENT_LEN,
+                    )
+                    if text:
+                        notes.append(ticket_memory.Note("proof", text))
+        if fields.get("kind") == "verdict" and fields.get("verdict") in ("REVISE", "BLOCKED"):
+            blocking_ids = tuple(dict.fromkeys(open_blocking(body)))
+            if blocking_ids:
+                notes.append(
+                    ticket_memory.Note(
+                        "failed-approach",
+                        _sanitize_claim_text(
+                            f"Open blocking findings: {', '.join(blocking_ids)}",
+                            max_len=_MAX_CLAIM_STATEMENT_LEN,
+                        ),
+                    )
+                )
+            elif fields.get("verdict") == "BLOCKED":
+                check = fields.get("check")
+                notes.append(
+                    ticket_memory.Note(
+                        "failed-approach",
+                        f"Verdict BLOCKED ({check})" if check else "Verdict BLOCKED",
+                    )
+                )
+        elif fields.get("kind") == "qa" and fields.get("result") in ("FAIL", "BLOCKED"):
+            result = fields["result"]
+            cause = fields.get("cause")
+            runner = fields.get("runner")
+            scope = fields.get("scope")
+            scenarios = _qa_unsuccessful_scenarios(body)
+            label = f"QA {result} ({cause})" if cause else f"QA {result}"
+            details: list[str] = []
+            if runner:
+                details.append(f"runner={runner}")
+            if scope:
+                details.append(f"scope={scope}")
+            if scenarios:
+                details.append(f"scenarios={', '.join(scenarios)}")
+            summary = f"{label}: {'; '.join(details)}" if details else label
+            notes.append(
+                ticket_memory.Note(
+                    "failed-approach",
+                    _sanitize_claim_text(summary, max_len=_MAX_CLAIM_STATEMENT_LEN),
+                )
+            )
+    failed_checks = tuple(
+        dict.fromkeys(
+            cleaned
+            for raw in source.failed_checks
+            if (cleaned := " ".join(redact(raw).split()))
+        )
+    )
+    if failed_checks:
+        notes.append(
+            ticket_memory.Note(
+                "failed-approach",
+                _sanitize_claim_text(
+                    f"Failed checks: {', '.join(failed_checks)}",
+                    max_len=_MAX_CLAIM_STATEMENT_LEN,
+                ),
+            )
+        )
+    return tuple(notes[: ticket_memory.MAX_NOTES]), accepted_receipts
+
+
+def _normalized_question(question: str) -> str:
+    return " ".join(question.split()).casefold()
+
+
+def _decision_claim_key(
+    project: str,
+    repo_key: str,
+    ticket_id: str,
+    decision: Decision,
+) -> str:
+    identity = (project, repo_key, ticket_id, decision.answer_id)
+    digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return f"ticket-memory.{digest[:16]}.{decision.position:03d}.decision"
+
+
+def claims_from_accepted_sources(
+    registry: ProjectIdentityRegistry,
+    repo: str,
+    ticket_id: str,
+    sources: Iterable[AcceptedCommentSource],
+    *,
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals | None = None,
+    known_receipts: ReceiptLookup | None = None,
+) -> tuple[KnowledgeClaim, ...]:
+    binding = registry.resolve_binding(repo)
+    ordered = sorted(sources, key=lambda source: _comment_order(source.comment))
+    external_receipts: ReceiptLookup | None = (
+        tuple(known_receipts)
+        if known_receipts is not None and not isinstance(known_receipts, Mapping) and not callable(known_receipts)
+        else known_receipts
+    )
+    seen_comments: set[str] = set()
+    seen_decisions: set[tuple[str, int]] = set()
+    prior_decisions: dict[str, list[ClaimId]] = {}
+    accepted_receipts: list[EvidenceReceipt] = []
+    claims: list[KnowledgeClaim] = []
+
+    for source in ordered:
+        comment = source.comment
+        if comment.id in seen_comments:
+            continue
+        seen_comments.add(comment.id)
+        if comment.edited_at is not None:
+            continue
+        fields: dict[str, str] | None
+        try:
+            handoff = parse_comment(comment.body)
+            fields = handoff.as_dict()
+            kind = fields.get("kind")
+            body = handoff.body
+        except HandoffError:
+            if parse_slash_go(comment.body) is None:
+                continue
+            fields = None
+            kind = "go"
+            body = comment.body
+        if not is_accepted_memory_outcome(kind, source.outcome):
+            continue
+        assert kind is not None
+        if not _is_trusted_memory_source(
+            comment,
+            kind,
+            fields,
+            outcome=source.outcome,
+            trusted_logins=trusted_logins,
+            approvals=approvals,
+        ):
+            continue
+
+        head = source.head or None
+        notes, new_receipts = _source_notes(
+            source,
+            fields,
+            body,
+            known_receipts=_combined_known_receipts(accepted_receipts, external_receipts),
+        )
+        if new_receipts:
+            accepted_receipts.extend(new_receipts)
+        if notes:
+            url = (
+                comment.url.strip()
+                if comment.url and comment.url.strip()
+                else f"{binding.normalized_repo}#{ticket_id}:comment:{comment.id}"
+            )
+            accepted = ticket_memory.AcceptedHandoff(
+                comment_id=comment.id,
+                author=comment.author,
+                url=url,
+                accepted_at=datetime.fromtimestamp(comment.created_at, tz=timezone.utc),
+                head=head,
+            )
+            claims.extend(
+                ticket_memory.claims_from_handoff(
+                    registry,
+                    repo,
+                    ticket_id,
+                    accepted,
+                    notes,
+                )
+            )
+
+        revision = (
+            ClaimRevision(version=1, git_sha=head, ref=binding.trusted_ref)
+            if head is not None
+            else None
+        )
+        for decision in sorted(source.decisions, key=lambda item: (item.position, item.answer_id)):
+            decision_key = (decision.answer_id, decision.position)
+            if decision_key in seen_decisions:
+                continue
+            seen_decisions.add(decision_key)
+            question_key = _normalized_question(decision.question)
+            clean_choice = _sanitize_claim_text(decision.choice, max_len=_MAX_CLAIM_STATEMENT_LEN)
+            if not clean_choice:
+                continue
+            clean_question = _sanitize_claim_text(decision.question)
+            bounded_decision = (
+                decision
+                if clean_choice == decision.choice and clean_question == decision.question
+                else replace(decision, question=clean_question, choice=clean_choice)
+            )
+            claim = claim_from_ticket_decision(
+                bounded_decision,
+                registry=registry,
+                repo=repo,
+                ticket_id=ticket_id,
+                claim_key=_decision_claim_key(
+                    str(binding.project_id),
+                    str(binding.repo_key),
+                    ticket_id,
+                    decision,
+                ),
+                revision=revision,
+            )
+            if question_key:
+                prior = prior_decisions.setdefault(question_key, [])
+                if prior:
+                    claim = replace(claim, supersedes=tuple(prior))
+                prior.append(claim.claim_id)
+            claims.append(claim)
+
+    return tuple(claims)
+
+
+def rebuild_ticket_memory(
+    store: KnowledgeStore,
+    registry: ProjectIdentityRegistry,
+    repo: str,
+    ticket_id: str,
+    sources: Iterable[AcceptedCommentSource],
+    *,
+    trusted_logins: Mapping[str, Mapping[str, frozenset[str]]],
+    approvals: Approvals | None = None,
+    known_receipts: ReceiptLookup | None = None,
+) -> int:
+    claims = claims_from_accepted_sources(
+        registry,
+        repo,
+        ticket_id,
+        sources,
+        trusted_logins=trusted_logins,
+        approvals=approvals,
+        known_receipts=known_receipts,
+    )
+    return ticket_memory.record(store, claims)
 
 
 class CommentsMixin:
