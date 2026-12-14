@@ -719,6 +719,8 @@ def test_activity_redacts_key_and_tokens_in_text(tmp_path: Path) -> None:
                 _assistant("m-1", f"The key is {sentinel} here."),
                 _assistant("m-2", "Sent Bearer abc.def to the API."),
                 _assistant("m-3", "Header was Basic Zm9v today."),
+                _assistant("m-4", "Sent Bearer\n  abc.def to the API."),
+                _assistant("m-5", 'Sent Bearer\n  abc.def\nqa-observation: {"kind":"x"}\nok'),
             ],
         )
         runner = _make_runner(fake.base_url, env={DEFAULT_KEY_ENV: sentinel}, work_root=tmp_path)
@@ -729,6 +731,8 @@ def test_activity_redacts_key_and_tokens_in_text(tmp_path: Path) -> None:
             "The key is <redacted> here.",
             "Sent <redacted> to the API.",
             "Header was <redacted> today.",
+            "Sent <redacted> to the API.",
+            'Sent <redacted>\nqa-observation: {"kind":"x"}\nok',
         ]
         assert sentinel not in repr([(entry.id, entry.kind, entry.text) for entry in entries])
 

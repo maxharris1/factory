@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
 import http.client
+from itertools import islice
 import json
 import math
 import os
@@ -13,10 +14,15 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+from types import MappingProxyType
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from lib import qa_capabilities
+from lib.factory_md import QaConfig
+from lib.qa_capabilities import APP_SERVICES, DATASTORE, UNAVAILABLE, Capability
+from lib.qa_observations import ProbeJob, needs_docker
 from lib.qa_runners import (
     ActivityEntry,
     ActivityKind,
@@ -40,6 +46,12 @@ DEFAULT_WORK_ROOT = Path("/tmp") / "factory-qa-cursor"
 API_VERSION = "cursor-api-v1"
 DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_LAUNCH_TIMEOUT_SECONDS = 30.0
+OBSERVATION_PREFIX = "qa-observation:"
+MAX_OBSERVATION_LINES = 256
+_DOCKER_LIMITATION = "Cursor cloud lanes are Docker-free. Use Docker-free boot, doctor and seed commands."
+CURSOR_CLOUD_LIMITS: Mapping[str, str] = MappingProxyType(
+    {APP_SERVICES: _DOCKER_LIMITATION, DATASTORE: _DOCKER_LIMITATION}
+)
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _MAX_ERROR_DETAIL_CHARS = 200
@@ -62,6 +74,51 @@ _ABSENT_STATUSES = frozenset({404, 405, 501})
 _MESSAGE_KINDS: dict[str, ActivityKind] = {"assistant_message": "assistant"}
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def cursor_probe_job(qa: QaConfig, lane: str, run_id: str, *, browser: bool) -> ProbeJob:
+    docker_needed = needs_docker(qa)
+    probes = []
+    limitations = []
+    for name, needed in qa_capabilities.describe(qa, browser=browser).items():
+        if not needed:
+            continue
+        if docker_needed and name in CURSOR_CLOUD_LIMITS:
+            limitations.append(Capability(name, UNAVAILABLE, CURSOR_CLOUD_LIMITS[name]))
+        else:
+            probes.append(name)
+    return ProbeJob(
+        lane=lane, run_id=run_id, runner=RUNNER_NAME, probes=tuple(probes), limitations=tuple(limitations)
+    )
+
+
+def cursor_probe_prompt(job: ProbeJob) -> str:
+    return "\n".join(
+        [
+            "Run each QA capability probe in this job and report every result in your replies.",
+            f"Probe job: {json.dumps(job.payload(), sort_keys=True)}",
+            f"Report each record on its own line that starts with `{OBSERVATION_PREFIX}` followed by one JSON object:",
+            f'- `{OBSERVATION_PREFIX} {{"kind":"probe","capability":"<name>","ok":true,"detail":"<what you saw>"}}`'
+            " for each listed probe, with `ok` false when it fails;",
+            f'- `{OBSERVATION_PREFIX} {{"kind":"data", ...}}` for the lane database evidence record;',
+            f'- `{OBSERVATION_PREFIX} {{"kind":"browser", ...}}` for each browser inspection report.',
+            f'Finish with `{OBSERVATION_PREFIX} {{"kind":"done"}}`. Probe only the capabilities listed.',
+        ]
+    )
+
+
+def _observation_payloads(entries: Sequence[ActivityEntry]) -> Iterator[str]:
+    for entry in entries:
+        for raw in entry.text.splitlines():
+            line = raw.strip()
+            if line.startswith(OBSERVATION_PREFIX):
+                yield line.removeprefix(OBSERVATION_PREFIX).strip() or line
+
+
+def cursor_observation_lines(entries: Sequence[ActivityEntry], *, max_lines: int = MAX_OBSERVATION_LINES) -> bytes:
+    if max_lines < 1:
+        raise ValueError("max_lines must be at least 1")
+    return "".join(f"{line}\n" for line in islice(_observation_payloads(entries), max_lines)).encode("utf-8")
 
 
 class _NotFound(LaunchFailed):
@@ -187,6 +244,44 @@ def _redact(text: str, secret: str) -> str:
     return cleaned
 
 
+def _redact_value(value: object, secret: str) -> object:
+    if isinstance(value, str):
+        return _redact(value, secret)
+    if isinstance(value, list):
+        return [_redact_value(item, secret) for item in value]
+    if isinstance(value, dict):
+        return {_redact(key, secret): _redact_value(item, secret) for key, item in value.items()}
+    return value
+
+
+def _redact_record(line: str, secret: str) -> str | None:
+    body = line.rstrip("\r\n")
+    stripped = body.strip()
+    if not stripped.startswith(OBSERVATION_PREFIX):
+        return None
+    try:
+        record = json.loads(stripped.removeprefix(OBSERVATION_PREFIX))
+    except (ValueError, RecursionError):
+        return None
+    redacted = json.dumps(_redact_value(record, secret), separators=(",", ":"))
+    return f"{OBSERVATION_PREFIX} {redacted}{line[len(body):]}"
+
+
+def _redact_message(text: str, secret: str) -> str:
+    parts: list[str] = []
+    ordinary: list[str] = []
+    for line in text.splitlines(keepends=True):
+        record = _redact_record(line, secret)
+        if record is None:
+            ordinary.append(line)
+            continue
+        parts.append(_redact("".join(ordinary), secret))
+        ordinary.clear()
+        parts.append(record)
+    parts.append(_redact("".join(ordinary), secret))
+    return "".join(parts)
+
+
 def _activity_entries(reply: dict[str, object], secret: str) -> list[ActivityEntry]:
     messages = reply.get("messages")
     if not isinstance(messages, list):
@@ -205,7 +300,7 @@ def _activity_entries(reply: dict[str, object], secret: str) -> list[ActivityEnt
             and message_type in _MESSAGE_KINDS
             and isinstance(text, str)
         ):
-            entries.append(ActivityEntry(entry_id, _MESSAGE_KINDS[message_type], _redact(text, secret)))
+            entries.append(ActivityEntry(entry_id, _MESSAGE_KINDS[message_type], _redact_message(text, secret)))
     return entries
 
 
