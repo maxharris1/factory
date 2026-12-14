@@ -1194,7 +1194,8 @@ class SessionDrawer(SignInLane):
         self.parked = seed_parked_qa(queue, now)
         heartbeat(run)
         super().__init__(auth_server(http, run, run / "comments.jsonl", settings=True,
-                                     heads={int(ticket): PARKED_HEAD for ticket in PARKED_RUNS}))
+                                     heads={int(HELD_TICKET): HELD_HEAD,
+                                            **{int(ticket): PARKED_HEAD for ticket in PARKED_RUNS}}))
         self.stopped = threading.Event()
         self.controls = threading.Lock()
         threading.Thread(target=self.beat, daemon=True).start()

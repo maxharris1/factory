@@ -405,7 +405,7 @@ def test_a_finished_job_reads_this_run_final_from_telemetry_recent(tmp_path: Pat
     run = cards["run"]
     assert run["title"] == "This run \u00b7 final" and cards["tests"] is None
     assert run["tiles"] == [["$0.31", "cost"], ["96k", "tokens in \u00b7 71% cached"]]
-    assert run["rows"] == [["tool calls", "30"], ["files touched", "0"], ["sub-agents", "none"]]
+    assert run["rows"] == [["tool calls", "30"], ["files touched", "0"], ["sub-agents", "none"], ["exit", "ok"]]
 
 
 def test_a_finished_job_outside_telemetry_recent_reads_no_reading(tmp_path: Path) -> None:
@@ -416,7 +416,7 @@ def test_a_finished_job_outside_telemetry_recent_reads_no_reading(tmp_path: Path
     run = cards["run"]
     assert run["title"] == "This run \u00b7 final"
     assert [t[0] for t in run["tiles"]] == ["no reading"] * 2
-    assert [v for _, v in run["rows"]] == ["no reading"] * 3
+    assert [v for _, v in run["rows"]] == ["no reading"] * 3 + ["ok"]
 
 
 def test_stream_sub_agents_update_the_row_and_run_facts_stay_open_across_polls(tmp_path: Path) -> None:

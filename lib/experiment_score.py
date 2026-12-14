@@ -15,6 +15,7 @@ _IDENTITY = ("project", "work_id", "work_type")
 _BINARY_UNITS = frozenset({
     "binary", "boolean", "bool", "indicator", "rate", "proportion", "share", "fraction", "probability",
 })
+MALFORMED_OUTCOMES = "malformed-outcomes"
 INTERPRETATION = (
     "observed outcome change on matched pairs; a recommendation for an operator, never applied automatically"
 )
@@ -38,6 +39,11 @@ def _exclusion(pair_id: str, pair: Mapping[str, Any]) -> str | None:
             return f"{key.replace('_', '-')}-mismatch"
     if arms[0]["work_id"] != pair_id:
         return "work-id-mismatch"
+    malformed = [
+        arm for arm, record in zip(ARMS, arms) if "outcomes" in record and not isinstance(record["outcomes"], Mapping)
+    ]
+    if malformed:
+        return f"{MALFORMED_OUTCOMES}:{','.join(malformed)}"
     return None
 
 
@@ -180,17 +186,49 @@ def joint_coverage(
     return {"credited": len(credited), "joint": joint, "required_metrics": list(missing), "missing": missing}
 
 
+def malformed_reasons(excluded: Sequence[Mapping[str, str]]) -> list[str]:
+    """Return one `malformed-outcomes:<pair-id>:<arms>` reason per excluded pair whose outcomes are not a mapping."""
+    prefix = f"{MALFORMED_OUTCOMES}:"
+    return [
+        f"{prefix}{row['id']}:{row['reason'].removeprefix(prefix)}"
+        for row in excluded
+        if row["reason"].startswith(prefix)
+    ]
+
+
+def partition(
+    spec: ExperimentSpec, pairs: Sequence[Mapping[str, Any]]
+) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], list[dict[str, str]]]:
+    """Split pairs into scorable, immature and excluded (with reasons), in pair-id order."""
+    window = spec.primary_outcome.maturity_window_hours
+    occurrences = Counter(str(pair.get("id")) for pair in pairs)
+    valid: list[Mapping[str, Any]] = []
+    immature: list[Mapping[str, Any]] = []
+    excluded: list[dict[str, str]] = []
+    for pair in sorted(pairs, key=lambda row: str(row.get("id"))):
+        pair_id = str(pair.get("id"))
+        reason = "duplicate-pair-id" if occurrences[pair_id] > 1 else _exclusion(pair_id, pair)
+        if reason:
+            excluded.append({"id": pair_id, "reason": reason})
+        elif not _matured(pair, window):
+            immature.append(pair)
+        else:
+            valid.append(pair)
+    return valid, immature, excluded
+
+
 def _verdict(
     primary: dict[str, Any],
     guardrails: list[dict[str, Any]],
     joint_coverage: dict[str, Any],
     immature: int,
+    malformed: list[str],
     spec: ExperimentSpec,
 ) -> tuple[str, list[str]]:
     failed = [g for g in guardrails if g["status"] == "fail"]
     if any(g["required"] for g in failed):
         return "rollback", [f"guardrail-failed:{g['metric']}" for g in failed]
-    reasons = [
+    reasons = malformed + [
         f"guardrail-insufficient:{g['metric']}" for g in guardrails if g["required"] and g["status"] == "insufficient"
     ]
     joint = [f"joint-evidence-missing:{metric}" for metric, count in joint_coverage["missing"].items() if count]
@@ -217,27 +255,14 @@ def _verdict(
 def score(spec: ExperimentSpec, pairs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Compare observed outcomes on validated same-project, same-work pairs; excluded rows never enter a statistic."""
     min_units = spec.sample_rule.min_units_per_arm
-    window = spec.primary_outcome.maturity_window_hours
-    occurrences = Counter(str(pair.get("id")) for pair in pairs)
-    valid: list[Mapping[str, Any]] = []
-    excluded: list[dict[str, str]] = []
-    immature: list[Mapping[str, Any]] = []
-    for pair in sorted(pairs, key=lambda row: str(row.get("id"))):
-        pair_id = str(pair.get("id"))
-        reason = "duplicate-pair-id" if occurrences[pair_id] > 1 else _exclusion(pair_id, pair)
-        if reason:
-            excluded.append({"id": pair_id, "reason": reason})
-        elif not _matured(pair, window):
-            immature.append(pair)
-        else:
-            valid.append(pair)
+    valid, immature, excluded = partition(spec, pairs)
 
     metric = spec.primary_outcome.metric
     binary = _binary(spec, valid)
     primary = _primary(valid, metric, min_units, binary)
     guardrails = [_guardrail(valid, guard, min_units) for guard in spec.safety_metrics]
     joint = joint_coverage(valid, spec)
-    verdict, reasons = _verdict(primary, guardrails, joint, len(immature), spec)
+    verdict, reasons = _verdict(primary, guardrails, joint, len(immature), malformed_reasons(excluded), spec)
 
     by_work_type: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for pair in valid:
