@@ -468,6 +468,7 @@ def test_the_session_start_sweep_kills_only_stale_orphans_of_old_basetemps(tmp_p
         "current": (1, "1-00:00:00", current.parent / "test_y0"),
         "current_via_symlink": (1, "1-00:00:00", alias / base.name / "pytest-7" / "popen-gw1"),
         "stale_by_option": (1, "1-00:00:00", f"--basetemp={stale}"),
+        "current_by_option": (1, "1-00:00:00", f"--basetemp={current}"),
         "another_users": (1, "1-00:00:00", stale),
     }
     children = {name: subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(path)],

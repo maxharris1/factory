@@ -122,7 +122,7 @@ def sweep_stale_orphans(basetemp: Path, min_age: int = 3600) -> list[Orphan]:
     """
     session = next((path for path in (basetemp, *basetemp.parents) if re.fullmatch(r"pytest-\d+", path.name)),
                    basetemp)
-    own = re.compile(rf"(?:^|[\s=])(\S*/pytest-of-{re.escape(getpass.getuser())}/pytest-\d+)(?=/|\s|$)")
+    own = re.compile(rf"(?:^|[\s=])([^\s=]*/pytest-of-{re.escape(getpass.getuser())}/pytest-\d+)(?=/|\s|$)")
     found = []
     for proc in orphans():
         if proc.ppid == 1 and proc.uid == os.getuid() and seconds(proc.etime) > min_age:
