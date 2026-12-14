@@ -12,11 +12,11 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args, runtime_checkable
+from typing import TYPE_CHECKING, Final, Literal, Protocol, Union, get_args, runtime_checkable
 
-from lib import job_detail
+from lib import job_detail, qa_audit
 from lib.approver_commands import SlashQa, SlashQaWaive
 from lib.dispatch.constants import ORCHESTRATOR, PAUSE_CLEARS, REJECTED_QA_NO_SCENARIOS, TERMINAL_STATES
 from lib.dispatch.helpers import (
@@ -35,12 +35,15 @@ from lib.dispatch.types import Comment, QaDiff, QaTargets, RouteError, TrackedTi
 from lib.factory_md import QaConfig
 from lib.feeder_gates import path_matches
 from lib.handoff import HandoffError, matching_head, parse_comment
-from lib.qa_evidence import has_visual_evidence
+from lib.qa_evidence import MANIFEST_NAME, has_visual_evidence
+from lib.qa_storage import PASS_OUTPUT, pack_key
 from lib.queue import QA_RECIPIENT, Job, JobRequest, SQLiteJobQueue, cancel_queued
+from lib.redact import redact
 from lib.update_check import HeadDiff
 
 if TYPE_CHECKING:
     from lib.evidence.scenarios import LiveScenarios
+    from lib.qa_attribution import Cause, LaneChecks, Role
 
 OPEN_STATES = ("queued", "running")
 _QA_RUN = re.compile(r"^\s*<!--\s*qa-run\s+([A-Za-z0-9._:-]+)\s*-->\s*$", re.MULTILINE)
@@ -215,6 +218,37 @@ GateAction = (
 )
 
 ENV_RETRIES = 1
+QaDiagnosisCause = Union["Cause", Literal["drift"]]
+
+
+@dataclass(frozen=True)
+class QaDiagnosisSource:
+    run_id: str | None
+    attempt: int | None
+    runner: str | None
+    arm: str | None
+    comment_id: str | None
+    link: str | None
+    evidence_link: str | None
+    lane: int | None = None
+
+
+@dataclass(frozen=True)
+class QaDiagnosisAttribution:
+    cause: QaDiagnosisCause
+    role: Role
+    inconclusive: bool
+
+
+@dataclass(frozen=True)
+class QaDiagnosis:
+    head: str
+    criterion: str | None
+    scenario: str | None
+    observed_result: str
+    attribution: QaDiagnosisAttribution
+    source: QaDiagnosisSource
+    next_check: str
 
 
 @dataclass(frozen=True)
@@ -222,6 +256,7 @@ class QaFix:
     link: str
     evidence_link: str | None
     failed: tuple[str, ...]
+    diagnosis: QaDiagnosis | None = None
 
 
 @dataclass(frozen=True)
@@ -1222,15 +1257,17 @@ class QaCoordinator:
 
     def park(self, ticket: TrackedTicket, comment: Comment, head: str) -> None:
         self.pause(ticket, comment, head)
+        message = (
+            f"waiting-max-qa: QA at {head} failed on its environment {ENV_RETRIES + 1} times; "
+            f"the APPROVE {_comment_link(comment)} waits for Max"
+        )
+        detail = json.loads(self.port._project_wake_detail(ticket, message))
+        detail["diagnosis"] = asdict(self.diagnose(ticket, head=head))
         self.port.wake_grok_once(
             ticket,
             reason="qa-env-failed",
             source_comment_id=comment.id,
-            detail=self.port._project_wake_detail(
-                ticket,
-                f"waiting-max-qa: QA at {head} failed on its environment {ENV_RETRIES + 1} times; "
-                f"the APPROVE {_comment_link(comment)} waits for Max",
-            ),
+            detail=json.dumps(detail, separators=(",", ":"), sort_keys=True),
             head=head,
             once_key=head,
         )
@@ -1343,15 +1380,98 @@ class QaCoordinator:
                 )
             connection.commit()
 
-    def fix(self, ticket: TrackedTicket, report_id: str) -> QaFix:
+    def _diagnosis_inputs(
+        self, ticket: TrackedTicket, head: str, report_id: str | None,
+    ) -> tuple[sqlite3.Row | None, dict, list[sqlite3.Row]]:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        where = "r.comment_id = ?" if report_id is not None else (
+            "r.head = ? AND r.arm = 'primary' AND r.state != 'stale'"
+        )
+        with self.connect() as connection:
+            run = connection.execute(
+                f"""
+                SELECT r.*, j.detail FROM qa_runs r LEFT JOIN jobs j ON j.id = r.job_id
+                WHERE r.repo = ? AND r.ticket_id = ? AND {where} ORDER BY r.rowid DESC LIMIT 1
+                """,
+                (*key, report_id if report_id is not None else head),
+            ).fetchone()
+            if run and run["scope"] == "none" and run["reason"]:
+                run = self._carried_source(run["run_id"], run["reason"]) or run
+            if not run:
+                return None, {}, []
+            detail = job_detail.as_object(job_detail.load_row(connection, run["job_id"], run["detail"])) or {}
+            rows = connection.execute(
+                "SELECT * FROM qa_lanes WHERE run_id = ? ORDER BY slice, attempt", (run["run_id"],)
+            )
+            latest = {row["slice"]: row for row in rows}
+            return run, detail, list(latest.values())
+
+    def diagnose(
+        self, ticket: TrackedTicket, *, head: str, report_id: str | None = None,
+        focus: Literal["auto", "drift"] = "auto",
+    ) -> QaDiagnosis:
+        run, detail, lanes = self._diagnosis_inputs(ticket, head, report_id)
+        if run:
+            report_id = run["comment_id"]
         report = next((comment for comment in ticket.comments if comment.id == report_id), None)
-        if report is None:
-            return QaFix(f"comment:{report_id}", None, ())
-        evidence = _EVIDENCE.search(report.body)
+        body = report.body if report else ""
+        if run:
+            fields = dict(run)
+        else:
+            try:
+                fields = parse_comment(body).as_dict()
+            except HandoffError:
+                fields = {}
+        head = fields.get("head") or head
+        evidence = _EVIDENCE.search(body)
+        source = QaDiagnosisSource(
+            run_id=fields.get("run_id") or _qa_run_id(body),
+            attempt=int(fields["attempt"]) if fields.get("attempt") else None,
+            runner=fields.get("runner"),
+            arm=fields.get("arm"),
+            comment_id=report_id,
+            link=_comment_link(report) if report else None,
+            evidence_link=evidence.group(1) if evidence else None,
+        )
+        live = {item["id"]: item for item in detail.get("live", [])}
+        drift = focus == "drift" or (fields.get("cause") == "drift" and not _tagged(body, "blocking"))
+        if lanes:
+            candidates = _lane_scenarios(lanes, detail, fields["evidence_dir"], head, ticket.current_head or head)
+            target = min(candidates, key=lambda item: item.priority(drift))
+            scenario = target.scenario
+            source = replace(source, lane=target.row["lane_no"])
+            criterion = target.entry.get("criterion")
+            pack = live.get(scenario, {}).get("pack")
+            attribution, observed = target.attribute(candidates, pack, detail, drift, body)
+        else:
+            attribution, observed = _report_attribution(body, fields.get("result"), fields.get("reason"), drift)
+            word = "Drift" if drift else "Failed"
+            rows = _scenario_rows(body)
+            match = re.search(r"\bqa-\d+\b", observed)
+            scenario = match.group() if match else next(
+                (sid for sid, value in rows if value == word), None
+            )
+            if not scenario and fields.get("result") == "BLOCKED":
+                scenario = next((sid for sid, value in rows if value is None), None)
+            if not scenario and len(detail.get("scenarios", [])) == 1:
+                scenario = detail["scenarios"][0]
+            criterion = None
+        if not isinstance(criterion, str) or not criterion.strip():
+            criterion = live.get(scenario, {}).get("criterion")
+        if not criterion:
+            match = re.search(rf"\b{scenario}\b[^\n]*?\b(ac-\d+)\b" if scenario else r"\b(ac-\d+)\b", body)
+            criterion = match.group(1) if match else None
+        check = _next_check(attribution.cause, ticket, scenario or criterion or "QA", head, source)
+        return QaDiagnosis(head, criterion, scenario, redact(observed), attribution, source, check)
+
+    def fix(self, ticket: TrackedTicket, report_id: str) -> QaFix:
+        diagnosis = self.diagnose(ticket, head=ticket.current_head or "", report_id=report_id)
+        report = next((comment for comment in ticket.comments if comment.id == report_id), None)
         return QaFix(
-            _comment_link(report),
-            evidence.group(1) if evidence else None,
-            tuple(qa_id for qa_id, word in _scenario_rows(report.body) if word == "Failed"),
+            diagnosis.source.link or f"comment:{report_id}",
+            diagnosis.source.evidence_link,
+            tuple(qa_id for qa_id, word in _scenario_rows(report.body if report else "") if word == "Failed"),
+            diagnosis,
         )
 
     def evidence(self, ticket: TrackedTicket, report_id: str) -> QaEvidence:
@@ -1403,6 +1523,7 @@ class QaCoordinator:
                     "head": head,
                     "verify": verify,
                     "drift": list(drift),
+                    "diagnosis": asdict(self.diagnose(ticket, head=head, report_id=report_id, focus="drift")),
                     "evidence_link": evidence.group(1) if evidence else None,
                     "link": _comment_link(report),
                     "ask": (
@@ -1439,6 +1560,7 @@ class QaCoordinator:
                         "project_bot": ticket.grok_bot,
                         "head": row["head"],
                         "finding": blocking,
+                        "diagnosis": asdict(self.diagnose(ticket, head=row["head"], report_id=report.id)),
                         "evidence_link": evidence.group(1) if evidence else None,
                         "link": _comment_link(report),
                     },
@@ -1545,9 +1667,8 @@ class QaCoordinator:
                 seen.add(source_id)
                 source = connection.execute(
                     """
-                    SELECT run_id, scope, state, result, reason, comment_id, started_at, evidence_dir,
-                           visual
-                    FROM qa_runs WHERE run_id = ?
+                    SELECT r.*, j.detail FROM qa_runs r LEFT JOIN jobs j ON j.id = r.job_id
+                    WHERE r.run_id = ?
                     """,
                     (source_id,),
                 ).fetchone()
@@ -1664,7 +1785,7 @@ class QaCoordinator:
             passed = sum(word == "Verified" for _qa_id, word in rows)
             evidence = _EVIDENCE.search(report.body)
             link = evidence.group(1) if evidence else _comment_link(report)
-            return {
+            detail: dict[str, object] = {
                 "result": row["result"],
                 "passed": passed,
                 "total": len(rows),
@@ -1674,6 +1795,9 @@ class QaCoordinator:
                     f"Evidence: {link}"
                 ),
             }
+            if row["result"] in ("FAIL", "BLOCKED"):
+                detail["diagnosis"] = asdict(self.diagnose(ticket, head=head, report_id=row["comment_id"]))
+            return detail
         reason = row["reason"] if row["state"] == "cancelled" and row["reason"] else "timeout"
         return {
             "result": None,
@@ -1893,3 +2017,178 @@ def _env_failure(row: sqlite3.Row) -> bool:
     return (row["result"] == "BLOCKED" and row["state"] != "stale") or (
         row["state"] == "cancelled" and row["reason"] in ("job-failed", "job-cancelled")
     )
+
+
+def _report_attribution(
+    body: str, result: str | None, reason: str | None, drift: bool,
+) -> tuple[QaDiagnosisAttribution, str]:
+    setup = QaDiagnosisAttribution("setup-failure", "lane-operator", True)
+    if reason in ("job-failed", "job-cancelled"):
+        return setup, f"absent evidence: {reason}"
+    if result == "FAIL" or drift:
+        tag = "drift" if drift else "blocking"
+        finding = next(iter(_tagged(body, tag)), f"absent evidence: no {tag} finding")
+        attribution = QaDiagnosisAttribution("drift", "qa", False) if drift else (
+            QaDiagnosisAttribution("product-defect", "builder", False)
+        )
+        return attribution, finding
+    gaps = body.partition("Gaps:")[2].split("\n\n")[0] or body
+    lines = [
+        line.strip("- ") for line in gaps.splitlines()
+        if line.strip() and not line.startswith(("<!--", "#", "|", "Evidence:"))
+    ]
+    for pattern, attribution in (
+        (r"doctor|reported BLOCKED|launch-failed|\bboot\b", setup),
+        (r"artifact-(missing|mismatch)|lane-(commit|method)|evidence-malformed|dropped-twice|handover-",
+         QaDiagnosisAttribution("invalid-evidence", "qa", True)),
+        (r"\b(pack|fixture)\b", QaDiagnosisAttribution("fixture-unavailable", "fixture-owner", True)),
+    ):
+        for line in lines:
+            if re.search(pattern, line, re.I):
+                return attribution, line
+    return QaDiagnosisAttribution("unknown", "qa", True), f"absent evidence: {next(iter(lines), 'no QA observation')}"
+
+
+def _next_check(
+    cause: QaDiagnosisCause, ticket: TrackedTicket, target: str, head: str, source: QaDiagnosisSource,
+) -> str:
+    at = f"{target} at {head[:12]}"
+    base = ticket.factory.base_branch
+    lane = f"lane {source.lane}" if source.lane else "the QA lane"
+    match cause:
+        case "product-defect":
+            return f"Reproduce {at} and compare the failing step with {base} before fixing it."
+        case "pre-existing":
+            return f"Confirm {target} fails the same way on {base} and track the existing defect."
+        case "setup-failure":
+            return f"Check boot logs and rerun the doctor for {lane} before retrying {at}."
+        case "fixture-unavailable":
+            return f"Restore the required fixture pack for {lane} and rerun {at}."
+        case "invalid-evidence":
+            return f"Compare the bundle from {lane} with its manifest and recollect evidence for {at}."
+        case "drift":
+            verify = ticket.factory.qa.verify if ticket.factory.qa else None
+            return f"Run maintain-verification-skill on {verify or 'the verify skill'} for {target} on {base}."
+        case "unknown":
+            return f"Record comparable observations for {at} and on {base} with the same fixture."
+
+
+@dataclass(frozen=True)
+class _LaneScenario:
+    row: sqlite3.Row
+    scenario: str
+    entry: dict
+    evidence: qa_audit.LaneEvidence
+    gaps: tuple[qa_audit.Gap, ...]
+
+    def priority(self, drift: bool) -> int:
+        if self.row["kind"] == "head":
+            if drift and self.entry.get("cause") == "drift":
+                return 0
+            if self.entry.get("result") == "failed" and self.entry.get("cause") == "product":
+                return 1
+            if self.entry.get("result") == "inconclusive":
+                return 2
+        if self.row["state"] != "reported" or self.evidence.result.get("status") == "BLOCKED" or self.gaps:
+            return 3
+        return 4
+
+    def observed(self) -> str:
+        observed = self.entry.get("observed")
+        findings = self.entry.get("findings")
+        if isinstance(observed, str) and observed.strip():
+            return observed
+        if isinstance(findings, list) and findings and isinstance(findings[0], dict):
+            observed = findings[0].get("observed")
+        return observed if isinstance(observed, str) else ""
+
+    def attribute(
+        self, candidates: list[_LaneScenario], pack: str | None, detail: dict, drift: bool, body: str,
+    ) -> tuple[QaDiagnosisAttribution, str]:
+        from lib.qa_attribution import attribute_failure
+
+        if drift and self.entry.get("cause") == "drift":
+            observed = self.observed() or next(iter(_tagged(body, "drift")), "absent evidence: no observation")
+            return QaDiagnosisAttribution("drift", "qa", False), observed
+        base_commit = detail.get("base_commit") or self.row["base_commit"]
+        base = next((
+            item for item in candidates
+            if item.scenario == self.scenario and item.row["kind"] in ("base-check", "regression")
+            and item.row["commit_sha"] == base_commit and item is not self
+        ), None)
+        current = self.checks(pack)
+        previous = base.checks(pack) if base else None
+        result = attribute_failure(current, previous, new_journey=self.scenario in detail.get("new", []))
+        observed = result.observation
+        if result.cause == "unknown" and (
+            observed.startswith(("head missing ", "base missing "))
+            or observed.endswith((" | no base observation", " | new journey without a baseline"))
+        ):
+            observed = f"absent evidence: {self.row['reason'] or observed}"
+        return QaDiagnosisAttribution(result.cause, result.role, result.inconclusive), observed
+
+    def checks(self, pack: str | None) -> LaneChecks:
+        from lib.qa_attribution import Check, LaneChecks, ScenarioResult
+
+        row = self.row
+        status = self.evidence.result.get("status")
+        reason = row["reason"] or ""
+        lane = f"lane {row['lane_no']} ({row['kind']})"
+        boot = fixture = artifact = app = None
+        if reason.startswith("launch-failed"):
+            boot = Check(False, f"{lane} {row['state']}: {reason}")
+        elif status in ("BLOCKED", "PASS", "ISSUES"):
+            doctor = self.evidence.result.get("doctor")
+            message = doctor if isinstance(doctor, str) and doctor.strip() else f"{lane} reported {status}"
+            boot = Check(status != "BLOCKED", message)
+            if boot.ok:
+                missing = pack and pack != "none" and pack_key(pack) not in json.loads(row["pack_keys"] or "[]")
+                fixture = Check(not missing, f"{lane} missing pack {pack}" if missing else f"{lane} fixture ready")
+        if reason.startswith(("dropped-twice", "handover-timeout", "handover-ended")):
+            artifact = Check(False, f"{lane} {reason}")
+        elif self.evidence.manifest and not self.gaps:
+            artifact = Check(True, f"{lane} manifest")
+        if self.entry:
+            app = ScenarioResult(self.entry["id"], self.entry["result"], self.observed(), self.entry.get("cause"))
+            mismatches = self.evidence.manifest.get("mismatches")
+            if app.result == "failed" and isinstance(mismatches, list):
+                for mismatch in mismatches:
+                    path = mismatch.get("path") if isinstance(mismatch, dict) else None
+                    if isinstance(path, str) and qa_audit.canonical_path(path).startswith(f"{app.id}/"):
+                        artifact = Check(False, f"{lane} artifact-mismatch {path}")
+                        break
+        return LaneChecks(boot, fixture, app, artifact, self.gaps)
+
+
+def _lane_scenarios(
+    rows: list[sqlite3.Row], detail: dict, folder: str | None, head: str, current_head: str,
+) -> list[_LaneScenario]:
+    from lib.brief.qa import AFTER_SCREENSHOT
+
+    evidence = []
+    for row in rows:
+        number = row["lane_no"]
+        result = (job_detail.as_object(row["result"]) or {}) if row["state"] == "reported" else {}
+        manifest = {}
+        if result and folder:
+            try:
+                manifest = job_detail.as_object((Path(folder) / f"lane-{number}" / MANIFEST_NAME).read_text()) or {}
+            except (OSError, ValueError):
+                pass
+        evidence.append(qa_audit.LaneEvidence(number, row["commit_sha"], result.get("method", ""), result, manifest))
+    asked = [
+        qa_audit.AskedScenario(sid, f"{sid}/{AFTER_SCREENSHOT}", f"{sid}/{PASS_OUTPUT}")
+        for sid in (item.replace("qa-", "s-", 1) for item in detail.get("scenarios", []))
+    ]
+    audit = qa_audit.audit(
+        [lane for lane in evidence if lane.result], asked, start_commit=head, current_head=current_head
+    )
+    gaps = () if audit == "clean" else audit
+    scenarios = []
+    for row, lane in zip(rows, evidence, strict=True):
+        entries = {item["id"]: item for item in lane.result.get("scenarios", [])}
+        for scenario in json.loads(row["scenarios"]):
+            sid = scenario.replace("qa-", "s-", 1)
+            relevant = tuple(gap for gap in gaps if gap.lane in (None, lane.lane) and gap.scenario in (None, sid))
+            scenarios.append(_LaneScenario(row, scenario, entries.get(sid, {}), lane, relevant))
+    return scenarios
