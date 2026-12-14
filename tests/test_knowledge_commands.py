@@ -1,31 +1,46 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 from types import MappingProxyType
 
 import pytest
 
 from lib.commands.knowledge import (
     CallerAuth,
+    ClaimInspection,
+    InspectionResult,
     KnowledgeCommandError,
+    ScopedKnowledgeQuery,
+    WhyCurrent,
+    _collect_supersedes_lineage,
     authorize_caller,
     build_scoped_query,
+    inspect_knowledge,
 )
+from lib.dispatch.decisions import Decision
 from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimEvidence,
     ClaimRevision,
     ClaimScope,
     ClaimSource,
+    ClaimState,
     KnowledgeClaim,
+    WithheldReason,
+    claim_from_ticket_decision,
     claim_id,
     resolve_claims,
+    supersede_claim,
 )
+from lib.knowledge_store import KnowledgeStore, claim_fingerprint, downgrade, upgrade
 from lib.orch_yml import GitHubApp, GitHubApps, OrchConfig, Project
 from lib.project_identity import ProjectIdentityRegistry, default_project_id, project_id
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+T1 = T0 + timedelta(hours=1)
+T2 = T0 + timedelta(hours=2)
 
 
 def _apps(*, enabled: bool) -> GitHubApps:
@@ -154,17 +169,32 @@ def test_build_scoped_query_fails_closed_on_foreign_and_invalid_scope(code, kwar
     _refused(code, build_scoped_query, _config(), **kwargs)
 
 
-def _claim(cid: str, scope: ClaimScope) -> KnowledgeClaim:
-    return KnowledgeClaim(
-        claim_id=claim_id(cid),
-        scope=scope,
-        claim_key=f"fact.{cid}",
-        statement=f"Restricted fact {cid}.",
-        source=ClaimSource(kind="approved_doc", actor="maxharris1", ref=f"ref:{cid}", recorded_at=T0),
-        authority=ClaimAuthority.APPROVED_INTENT,
-        revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="main"),
-        evidence=(ClaimEvidence(kind="document_section", locator="factory.md#risk", summary="rule"),),
-    )
+def _claim(cid: str, scope: ClaimScope, **overrides) -> KnowledgeClaim:
+    values = {
+        "claim_id": claim_id(cid),
+        "scope": scope,
+        "claim_key": f"fact.{cid}",
+        "statement": f"Restricted fact {cid}.",
+        "source": ClaimSource(kind="approved_doc", actor="maxharris1", ref=f"ref:{cid}", recorded_at=T0),
+        "authority": ClaimAuthority.APPROVED_INTENT,
+        "revision": ClaimRevision(version=1, git_sha="abcdef1234567", ref="main"),
+        "evidence": (ClaimEvidence(kind="document_section", locator="factory.md#risk", summary="rule"),),
+    }
+    values.update(overrides)
+    return KnowledgeClaim(**values)
+
+
+def _store(tmp_path: Path, *claims: KnowledgeClaim, name: str = "knowledge.sqlite") -> KnowledgeStore:
+    db_path = tmp_path / name
+    conn = sqlite3.connect(db_path)
+    try:
+        upgrade(conn)
+    finally:
+        conn.close()
+    store = KnowledgeStore(db_path)
+    for claim in claims:
+        store.record(claim)
+    return store
 
 
 def test_build_scoped_query_private_by_default_and_resolves_only_in_scope_claims():
@@ -206,3 +236,528 @@ def test_build_scoped_query_private_by_default_and_resolves_only_in_scope_claims
     )
     result = resolve_claims(claims, registry=scoped.registry, query=scoped.query, now=T0)
     assert sorted(str(claim.claim_id) for claim in result.active) == ["global", "mine", "own"]
+
+
+def test_inspect_explains_why_active_claim_is_current(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    evidence = (ClaimEvidence(kind="test_run", locator="tests/test_x.py::test_ok", summary="passed"),)
+    source = ClaimSource(kind="human_decision", actor="maxharris1", ref="pr#5335", recorded_at=T0)
+    claims = [
+        _claim(
+            "c-full",
+            ClaimScope.for_project(alpha),
+            source=source,
+            evidence=evidence,
+            revision=ClaimRevision(version=2, git_sha="abcdef1234567", ref="main"),
+        ),
+        _claim(
+            "c-sub",
+            ClaimScope.for_subsystem(alpha, "lib/commands"),
+            authority=ClaimAuthority.VERIFIED_FACT,
+            source=ClaimSource(kind="test_proof", actor="gemini-bot", ref="run#42", recorded_at=T0),
+            revision=ClaimRevision(version=3, ref="main"),
+            expires_at=T2,
+        ),
+        _claim("c-sha", ClaimScope.for_project(alpha), revision=ClaimRevision(version=1, git_sha="1234567abcdef")),
+        _claim(
+            "c-hash",
+            ClaimScope.for_project(alpha),
+            revision=ClaimRevision(version=4, content_hash="sha256:deadbeef01"),
+        ),
+        _claim("c-ver", ClaimScope.for_project(alpha), revision=ClaimRevision(version=5)),
+    ]
+    store = _store(tmp_path, *claims)
+    scoped = build_scoped_query(
+        _config(), caller="maxharris1", repo="acme/web", registry=reg, subsystems=("lib/commands/knowledge.py",)
+    )
+
+    result = inspect_knowledge(scoped, store, now=T1)
+    assert isinstance(result, InspectionResult)
+    assert result.project_id == alpha
+    assert result.repo == "acme/web"
+    assert result.evaluated_at == T1
+
+    by_id = {str(item.claim.claim_id): item for item in result.claims}
+    assert set(by_id) == {"c-full", "c-sub", "c-sha", "c-hash", "c-ver"}
+
+    full = by_id["c-full"]
+    assert isinstance(full, ClaimInspection)
+    assert full.status == "current"
+    assert (full.withheld_reason, full.withheld_detail, full.related_claim_ids) == (None, None, ())
+    assert full.fingerprint == claim_fingerprint(full.claim)
+    assert full.claim.source == source
+    assert full.claim.evidence == evidence
+    assert isinstance(full.why_current, WhyCurrent)
+    assert full.why_current.scope_match == "permitted-project"
+    assert full.why_current.authority is ClaimAuthority.APPROVED_INTENT
+    assert full.why_current.authority_rank == ClaimAuthority.APPROVED_INTENT.rank
+    assert full.why_current.freshness == "no-expiry"
+    assert full.why_current.expires_at is None
+    assert full.why_current.evaluated_at == T1
+    assert full.why_current.revision_anchor == "main@abcdef1234567 (v2)"
+    for token in ("approved_intent", "permitted-project", "human_decision", "maxharris1", "pr#5335", "main@abcdef1234567 (v2)", "no-expiry"):
+        assert token in full.why_current.summary
+
+    sub = by_id["c-sub"]
+    assert sub.why_current is not None
+    assert sub.why_current.scope_match == "permitted-subsystem"
+    assert sub.why_current.authority is ClaimAuthority.VERIFIED_FACT
+    assert sub.why_current.authority_rank == ClaimAuthority.VERIFIED_FACT.rank
+    assert sub.why_current.freshness == "valid-until-expiry"
+    assert sub.why_current.expires_at == T2
+    assert sub.why_current.revision_anchor == "main (v3)"
+    assert "valid-until-expiry" in sub.why_current.summary
+
+    assert by_id["c-sha"].why_current is not None
+    assert by_id["c-sha"].why_current.revision_anchor == "1234567abcdef (v1)"
+    assert by_id["c-hash"].why_current is not None
+    assert by_id["c-hash"].why_current.revision_anchor == "sha256:deadbeef01 (v4)"
+    assert by_id["c-ver"].why_current is not None
+    assert by_id["c-ver"].why_current.revision_anchor == "v5"
+    assert inspect_knowledge(scoped, store, now=T1) == result
+
+
+def test_inspect_reports_lineage_overrides_and_conflicts(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    scope = ClaimScope.for_project(alpha)
+    obs_source = ClaimSource(kind="code_observation", actor="gemini-bot", ref="obs:1", recorded_at=T0)
+    proof_source = ClaimSource(kind="test_proof", actor="gemini-bot", ref="test:1", recorded_at=T0)
+
+    claims = [
+        _claim("c1", scope, claim_key="policy.gate", statement="Rule v1."),
+        _claim("c2", scope, claim_key="policy.gate", statement="Rule v2.", supersedes=(claim_id("c1"),)),
+        _claim("c3", scope, claim_key="policy.gate", statement="Rule v3.", supersedes=(claim_id("c2"),)),
+        _claim(
+            "low-override",
+            scope,
+            claim_key="policy.gate",
+            statement="Outranked observation.",
+            authority=ClaimAuthority.VERIFIED_FACT,
+            source=proof_source,
+        ),
+        _claim(
+            "bad-superseder",
+            scope,
+            claim_key="policy.other",
+            statement="Attempted low-authority supersession.",
+            authority=ClaimAuthority.CODE_OBSERVATION,
+            source=obs_source,
+            supersedes=(claim_id("c3"),),
+        ),
+        _claim(
+            "explicit-conflict",
+            scope,
+            claim_key="policy.gate",
+            statement="Disputed lower claim.",
+            authority=ClaimAuthority.CODE_OBSERVATION,
+            source=obs_source,
+            state=ClaimState.CONFLICTING,
+        ),
+        _claim(
+            "tie-a",
+            scope,
+            claim_key="policy.tie",
+            statement="Use option A.",
+            authority=ClaimAuthority.VERIFIED_FACT,
+            source=proof_source,
+        ),
+        _claim(
+            "tie-b",
+            scope,
+            claim_key="policy.tie",
+            statement="Use option B.",
+            authority=ClaimAuthority.VERIFIED_FACT,
+            source=proof_source,
+        ),
+    ]
+    store = _store(tmp_path, *claims)
+    scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+
+    result = inspect_knowledge(scoped, store, now=T1, include_conflicting=True)
+    by_id = {str(item.claim.claim_id): item for item in result.claims}
+
+    c3 = by_id["c3"]
+    assert c3.status == "current"
+    assert c3.why_current is not None
+    assert c3.why_current.supersedes == (claim_id("c2"), claim_id("c1"))
+    assert c3.why_current.overridden_claim_ids == (claim_id("bad-superseder"), claim_id("low-override"))
+    assert c3.why_current.conflicts == (claim_id("explicit-conflict"),)
+    assert "supersedes 2" in c3.why_current.summary
+    assert "overrides 2" in c3.why_current.summary
+    assert "conflicts with 1" in c3.why_current.summary
+
+    assert by_id["tie-a"].status == "withheld"
+    assert by_id["tie-a"].withheld_reason is WithheldReason.CONFLICTING
+    assert by_id["tie-a"].why_current is None
+    assert by_id["tie-a"].related_claim_ids == (claim_id("tie-b"),)
+    assert by_id["tie-b"].related_claim_ids == (claim_id("tie-a"),)
+
+    cycle_edges = {
+        claim_id("a"): (claim_id("b"),),
+        claim_id("b"): (claim_id("c"),),
+        claim_id("c"): (claim_id("a"),),
+    }
+    assert _collect_supersedes_lineage(claim_id("a"), cycle_edges) == (claim_id("b"), claim_id("c"))
+    assert _collect_supersedes_lineage(claim_id("a"), {claim_id("a"): (claim_id("a"),)}) == ()
+
+
+def test_inspect_history_is_opt_in_and_filters_preserve_lineage(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    scope = ClaimScope.for_project(alpha)
+    obs_source = ClaimSource(kind="code_observation", actor="gemini-bot", ref="obs:2", recorded_at=T0)
+    claims = [
+        _claim("c1", scope, claim_key="policy.gate", statement="Rule v1."),
+        _claim("c2", scope, claim_key="policy.gate", statement="Rule v2.", supersedes=(claim_id("c1"),)),
+        _claim("c3", scope, claim_key="policy.gate", statement="Rule v3.", supersedes=(claim_id("c2"),)),
+        _claim(
+            "low",
+            scope,
+            claim_key="policy.gate",
+            statement="Low claim.",
+            authority=ClaimAuthority.CODE_OBSERVATION,
+            source=obs_source,
+        ),
+        _claim("exp", scope, claim_key="policy.exp", statement="Expired.", expires_at=T1),
+        _claim(
+            "conf",
+            scope,
+            claim_key="policy.gate",
+            statement="Conflicting.",
+            authority=ClaimAuthority.CODE_OBSERVATION,
+            source=obs_source,
+            state=ClaimState.CONFLICTING,
+        ),
+        _claim("rev", scope, claim_key="policy.rev", statement="Revoked.", state=ClaimState.REVOKED),
+    ]
+    store = _store(tmp_path, *claims)
+    scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+
+    default_res = inspect_knowledge(scoped, store, now=T1)
+    assert [str(item.claim.claim_id) for item in default_res.claims] == ["c3"]
+
+    flag_cases = [
+        ("include_superseded", WithheldReason.SUPERSEDED, {"c1", "c2"}),
+        ("include_expired", WithheldReason.EXPIRED, {"exp"}),
+        ("include_conflicting", WithheldReason.CONFLICTING, {"conf"}),
+        ("include_overridden", WithheldReason.OVERRIDDEN_BY_AUTHORITY, {"low"}),
+        ("include_revoked", WithheldReason.REVOKED, {"rev"}),
+    ]
+    for flag, expected_reason, expected_withheld in flag_cases:
+        res = inspect_knowledge(scoped, store, now=T1, **{flag: True})
+        withheld = [item for item in res.claims if item.status == "withheld"]
+        assert {str(item.claim.claim_id) for item in withheld} == expected_withheld
+        for item in withheld:
+            assert item.withheld_reason is expected_reason
+            assert item.withheld_detail
+            assert item.why_current is None
+            assert item.fingerprint == claim_fingerprint(item.claim)
+
+    by_id = inspect_knowledge(scoped, store, now=T1, claim_id="c3")
+    assert [str(item.claim.claim_id) for item in by_id.claims] == ["c3"]
+    assert by_id.claims[0].why_current is not None
+    assert by_id.claims[0].why_current.supersedes == (claim_id("c2"), claim_id("c1"))
+    assert by_id.claims[0].why_current.overridden_claim_ids == (claim_id("low"),)
+    assert by_id.claims[0].why_current.conflicts == (claim_id("conf"),)
+
+    by_key = inspect_knowledge(scoped, store, now=T1, claim_key="policy.gate", include_superseded=True)
+    assert {str(item.claim.claim_id) for item in by_key.claims} == {"c1", "c2", "c3"}
+    assert inspect_knowledge(scoped, store, now=T1, claim_id="missing-claim").claims == ()
+
+    missing_store = KnowledgeStore(tmp_path / "never-touched.sqlite")
+    for bad_kwargs in (
+        {"include_superseded": 1},
+        {"include_expired": "yes"},
+        {"include_conflicting": None},
+        {"include_overridden": 0},
+        {"include_revoked": []},
+        {"claim_key": ""},
+        {"claim_key": "Bad Key"},
+        {"claim_key": 7},
+        {"claim_id": ""},
+        {"claim_id": "bad id"},
+        {"claim_id": 7},
+        {"now": datetime(2026, 12, 1, 12, 0)},
+    ):
+        _refused("invalid-scope", inspect_knowledge, scoped, missing_store, **bad_kwargs)
+    assert not (tmp_path / "never-touched.sqlite").exists()
+
+
+def test_inspect_refuses_missing_or_unmigrated_store(tmp_path: Path):
+    scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web")
+
+    missing_path = tmp_path / "does-not-exist.sqlite"
+    with pytest.raises(KnowledgeCommandError) as missing_err:
+        inspect_knowledge(scoped, KnowledgeStore(missing_path), now=T1)
+    assert missing_err.value.code == "store-unavailable"
+    assert not missing_path.exists()
+    assert str(missing_path) not in missing_err.value.message
+
+    empty_path = tmp_path / "unmigrated.sqlite"
+    sqlite3.connect(empty_path).close()
+    _refused("schema-mismatch", inspect_knowledge, scoped, KnowledgeStore(empty_path), now=T1)
+
+    downgraded_path = tmp_path / "downgraded.sqlite"
+    conn = sqlite3.connect(downgraded_path)
+    try:
+        upgrade(conn)
+        downgrade(conn, to_version=0)
+    finally:
+        conn.close()
+    _refused("schema-mismatch", inspect_knowledge, scoped, KnowledgeStore(downgraded_path), now=T1)
+
+    corrupt_path = tmp_path / "corrupt.sqlite"
+    corrupt_path.write_bytes(b"not a sqlite database")
+    with pytest.raises(KnowledgeCommandError) as corrupt_err:
+        inspect_knowledge(scoped, KnowledgeStore(corrupt_path), now=T1)
+    assert corrupt_err.value.code == "store-unavailable"
+    assert str(corrupt_path) not in corrupt_err.value.message
+
+
+def test_inspect_never_exposes_foreign_claims(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    beta = project_id("proj-beta")
+    api_key = reg.resolve_binding("acme/api").repo_key
+
+    claims = [
+        _claim("mine", ClaimScope.for_project(alpha), claim_key="fact.shared"),
+        _claim(
+            "mine-dangling-foreign",
+            ClaimScope.for_project(alpha),
+            claim_key="fact.ref",
+            supersedes=(claim_id("foreign-beta"),),
+        ),
+        _claim("foreign-sibling", ClaimScope.for_ticket(alpha, "1", repo_key=api_key), claim_key="fact.shared"),
+        _claim("foreign-beta", ClaimScope.for_project(beta), claim_key="fact.shared"),
+        _claim("foreign-subsystem", ClaimScope.for_subsystem(alpha, "other/sub"), claim_key="fact.shared"),
+        _claim("foreign-personal", ClaimScope.for_personal("someone-else", project_id=alpha), claim_key="fact.shared"),
+        _claim("foreign-global", ClaimScope.for_global(), claim_key="fact.shared"),
+        _claim(
+            "foreign-superseder",
+            ClaimScope.for_project(beta),
+            claim_key="fact.shared",
+            supersedes=(claim_id("mine"),),
+        ),
+        _claim(
+            "foreign-superseded",
+            ClaimScope.for_project(beta),
+            claim_key="fact.shared",
+            state=ClaimState.SUPERSEDED,
+            superseded_by=claim_id("mine"),
+        ),
+    ]
+    foreign_ids = {
+        "foreign-sibling",
+        "foreign-beta",
+        "foreign-subsystem",
+        "foreign-personal",
+        "foreign-global",
+        "foreign-superseder",
+        "foreign-superseded",
+    }
+    store = _store(tmp_path, *claims)
+    scoped = build_scoped_query(
+        _config(),
+        caller="maxharris1",
+        repo="acme/web",
+        registry=reg,
+        subsystems=("lib/commands",),
+        ticket_id="1",
+    )
+
+    result = inspect_knowledge(
+        scoped,
+        store,
+        now=T1,
+        include_superseded=True,
+        include_expired=True,
+        include_conflicting=True,
+        include_overridden=True,
+        include_revoked=True,
+    )
+    returned_ids = {str(item.claim.claim_id) for item in result.claims}
+    assert returned_ids == {"mine", "mine-dangling-foreign"}
+    assert returned_ids.isdisjoint(foreign_ids)
+
+    for item in result.claims:
+        assert set(str(cid) for cid in item.related_claim_ids).isdisjoint(foreign_ids)
+        assert set(str(cid) for cid in item.claim.supersedes).isdisjoint(foreign_ids)
+        assert item.claim.superseded_by is None or str(item.claim.superseded_by) not in foreign_ids
+        assert item.why_current is not None
+        assert set(str(cid) for cid in item.why_current.supersedes).isdisjoint(foreign_ids)
+        assert set(str(cid) for cid in item.why_current.overridden_claim_ids).isdisjoint(foreign_ids)
+        assert set(str(cid) for cid in item.why_current.conflicts).isdisjoint(foreign_ids)
+        for fid in foreign_ids:
+            assert fid not in item.why_current.summary
+
+    dangling = next(item for item in result.claims if str(item.claim.claim_id) == "mine-dangling-foreign")
+    assert dangling.claim.supersedes == ()
+    assert dangling.fingerprint == claim_fingerprint(claims[1])
+
+    for fid in foreign_ids:
+        assert (
+            inspect_knowledge(
+                scoped,
+                store,
+                now=T1,
+                claim_id=fid,
+                include_superseded=True,
+                include_expired=True,
+                include_conflicting=True,
+                include_overridden=True,
+                include_revoked=True,
+            ).claims
+            == ()
+        )
+
+    for bad_scoped in (None, scoped.query, {"project_id": alpha}):
+        _refused("untrusted-caller", inspect_knowledge, bad_scoped, store, now=T1)
+
+    unregistered = ScopedKnowledgeQuery(
+        caller=scoped.caller,
+        registry=ProjectIdentityRegistry.empty(),
+        query=scoped.query,
+        project_id=scoped.project_id,
+        repo=scoped.repo,
+        repo_key=scoped.repo_key,
+    )
+    _refused("foreign-project", inspect_knowledge, unregistered, store, now=T1)
+
+
+def test_inspect_strips_out_of_scope_claim_links_and_retains_stored_fingerprint(tmp_path: Path):
+    reg = _multi_repo_registry()
+    decision = Decision(
+        question="Which merge gate applies?",
+        options=("Require review.",),
+        choice="Require review.",
+        answerer="maxharris1",
+        answered_at=int(T0.timestamp()),
+        answer_id="42",
+        position=0,
+        url="https://github.com/acme/web/issues/10#issuecomment-42",
+    )
+    ticket_claim = claim_from_ticket_decision(
+        decision,
+        registry=reg,
+        repo="acme/web",
+        ticket_id="10",
+        claim_key="policy.gate",
+    )
+    global_v0 = _claim("global-v0", ClaimScope.for_global(), claim_key="policy.gate", statement="Global v0.")
+    global_v1_base = _claim(
+        "global-v1",
+        ClaimScope.for_global(),
+        claim_key="policy.gate",
+        statement="Global v1.",
+        supersedes=(claim_id("global-v0"),),
+    )
+    superseded_ticket, global_v1 = supersede_claim(ticket_claim, global_v1_base)
+
+    store = _store(tmp_path, global_v0, superseded_ticket, global_v1, name="active-link.sqlite")
+    scoped_other = build_scoped_query(
+        _config(), caller="maxharris1", repo="other/web", registry=reg, include_global=True
+    )
+    res_other = inspect_knowledge(scoped_other, store, now=T1)
+    assert [str(item.claim.claim_id) for item in res_other.claims] == ["global-v1"]
+    current = res_other.claims[0]
+    assert current.why_current is not None
+    assert current.why_current.supersedes == (claim_id("global-v0"),)
+    assert current.claim.supersedes == (claim_id("global-v0"),)
+    assert ticket_claim.claim_id not in current.claim.supersedes
+    assert current.fingerprint == claim_fingerprint(global_v1)
+    assert current.fingerprint != claim_fingerprint(current.claim)
+
+    scoped_alpha_private = build_scoped_query(
+        _config(), caller="maxharris1", repo="acme/web", registry=reg, ticket_id="10", include_global=False
+    )
+    res_alpha_private = inspect_knowledge(scoped_alpha_private, store, now=T1)
+    assert [item.claim.claim_id for item in res_alpha_private.claims] == [ticket_claim.claim_id]
+    private_item = res_alpha_private.claims[0]
+    assert private_item.status == "current"
+    assert private_item.claim.superseded_by is None
+    assert private_item.claim.state is ClaimState.ACTIVE
+    assert private_item.fingerprint == claim_fingerprint(superseded_ticket)
+
+    scoped_alpha_global = build_scoped_query(
+        _config(), caller="maxharris1", repo="acme/web", registry=reg, ticket_id="10", include_global=True
+    )
+    res_alpha_global = inspect_knowledge(scoped_alpha_global, store, now=T1, include_superseded=True)
+    alpha_by_id = {item.claim.claim_id: item for item in res_alpha_global.claims}
+    assert alpha_by_id[ticket_claim.claim_id].claim.superseded_by == claim_id("global-v1")
+    assert alpha_by_id[ticket_claim.claim_id].claim.state is ClaimState.SUPERSEDED
+    assert alpha_by_id[claim_id("global-v1")].claim.supersedes == (claim_id("global-v0"), ticket_claim.claim_id)
+
+    global_v2_base = _claim("global-v2", ClaimScope.for_global(), claim_key="policy.gate", statement="Global v2.")
+    superseded_v1, global_v2 = supersede_claim(global_v1, global_v2_base)
+    expiring_ticket = claim_from_ticket_decision(
+        decision,
+        registry=reg,
+        repo="acme/web",
+        ticket_id="11",
+        claim_key="policy.exp",
+        expires_at=T1,
+    )
+    global_exp_base = _claim(
+        "global-exp",
+        ClaimScope.for_global(),
+        claim_key="policy.exp",
+        statement="Global expired.",
+        expires_at=T1,
+    )
+    superseded_exp_ticket, global_exp = supersede_claim(expiring_ticket, global_exp_base)
+    global_rev = _claim(
+        "global-rev",
+        ClaimScope.for_global(),
+        claim_key="policy.rev",
+        statement="Global revoked.",
+        state=ClaimState.REVOKED,
+        supersedes=(ticket_claim.claim_id,),
+    )
+    history_store = _store(
+        tmp_path,
+        global_v0,
+        superseded_ticket,
+        superseded_v1,
+        global_v2,
+        superseded_exp_ticket,
+        global_exp,
+        global_rev,
+        name="history-link.sqlite",
+    )
+    res_history = inspect_knowledge(
+        scoped_other,
+        history_store,
+        now=T1,
+        include_superseded=True,
+        include_expired=True,
+        include_revoked=True,
+    )
+    hist_by_id = {str(item.claim.claim_id): item for item in res_history.claims}
+    assert hist_by_id["global-v1"].status == "withheld"
+    assert hist_by_id["global-v1"].claim.supersedes == (claim_id("global-v0"),)
+    assert hist_by_id["global-v1"].claim.superseded_by == claim_id("global-v2")
+    assert hist_by_id["global-v1"].fingerprint == claim_fingerprint(superseded_v1)
+
+    assert hist_by_id["global-exp"].status == "withheld"
+    assert hist_by_id["global-exp"].claim.supersedes == ()
+    assert hist_by_id["global-exp"].fingerprint == claim_fingerprint(global_exp)
+
+    assert hist_by_id["global-rev"].status == "withheld"
+    assert hist_by_id["global-rev"].claim.supersedes == ()
+    assert hist_by_id["global-rev"].claim.state is ClaimState.REVOKED
+    assert hist_by_id["global-rev"].fingerprint == claim_fingerprint(global_rev)
+
+    scoped_exp_private = build_scoped_query(
+        _config(), caller="maxharris1", repo="acme/web", registry=reg, ticket_id="11", include_global=False
+    )
+    res_exp_private = inspect_knowledge(scoped_exp_private, history_store, now=T1, include_expired=True)
+    assert [item.claim.claim_id for item in res_exp_private.claims] == [expiring_ticket.claim_id]
+    exp_item = res_exp_private.claims[0]
+    assert exp_item.status == "withheld"
+    assert exp_item.withheld_reason is WithheldReason.EXPIRED
+    assert exp_item.claim.superseded_by is None
+    assert exp_item.claim.state is ClaimState.ACTIVE
+    assert exp_item.fingerprint == claim_fingerprint(superseded_exp_ticket)
