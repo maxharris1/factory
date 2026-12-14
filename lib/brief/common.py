@@ -77,12 +77,44 @@ class Lead:
 
 
 @dataclass(frozen=True)
+class TicketClaim:
+    id: str
+    text: str
+    owner: str | None = None
+    requirement_id: str | None = None
+
+
+@dataclass(frozen=True)
 class TicketText:
     brief: str | None
     brief_source: str
     criteria_text: str | None
     criteria: tuple[tuple[str, str], ...]
     criteria_source: str
+    claims: tuple[TicketClaim, ...] = ()
+    claims_source: str | None = None
+    qa_criteria: tuple[str, ...] | None = None
+
+
+def _role_context_claims(
+    raw: object, fallback_source: str
+) -> tuple[tuple[TicketClaim, ...], str | None]:
+    if not isinstance(raw, dict):
+        return (), None
+    from lib import role_context
+
+    try:
+        ctx = role_context.read_record(raw)
+    except (KeyError, TypeError, ValueError):
+        return (), None
+    if not ctx.intent.requirements:
+        return (), None
+    claims = tuple(
+        TicketClaim(id=req.ac, text=req.outcome, owner=req.owner, requirement_id=req.id)
+        for req in ctx.intent.requirements
+    )
+    source = _url_or(ctx.intent.source_url, _url_or(ctx.intent.issue_url, fallback_source))
+    return claims, source
 
 
 def ticket_texts(detail: dict[str, object], repo: str | None, pr: int | None) -> TicketText:
@@ -96,14 +128,42 @@ def ticket_texts(detail: dict[str, object], repo: str | None, pr: int | None) ->
         for item in (items if isinstance(items, list) else [])
         if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("text"), str)
     )
+    raw_qa = criteria.get("qa_criteria")
+    qa_criteria = (
+        tuple(item for item in raw_qa if isinstance(item, str))
+        if isinstance(raw_qa, list) and all(isinstance(item, str) for item in raw_qa)
+        else None
+    )
     pr_url = f"https://github.com/{repo}/pull/{pr}" if repo and pr else "the PR"
     brief_source = _url_or(detail.get("brief_url"), pr_url)
+    criteria_source = _url_or(criteria.get("source_url"), brief_source)
+    rc_claims, rc_source = _role_context_claims(detail.get("role_context"), brief_source)
+    proof_items = from_detail(detail.get("proof")) or ()
+    if rc_claims:
+        claims, claims_source = rc_claims, rc_source
+    elif listed and (qa_criteria is not None or proof_items):
+        proof_owners = {item.id: item.kind for item in proof_items}
+        qa_set = set(qa_criteria) if qa_criteria is not None else None
+        claims = tuple(
+            TicketClaim(
+                id=item_id,
+                text=item_text,
+                owner=("qa" if item_id in qa_set else "review") if qa_set is not None else proof_owners.get(item_id),
+            )
+            for item_id, item_text in listed
+        )
+        claims_source = criteria_source
+    else:
+        claims, claims_source = (), None
     return TicketText(
         brief=quoted,
         brief_source=brief_source,
         criteria_text=text if isinstance(text, str) and text and text != quoted else None,
         criteria=listed,
-        criteria_source=_url_or(criteria.get("source_url"), brief_source),
+        criteria_source=criteria_source,
+        claims=claims,
+        claims_source=claims_source,
+        qa_criteria=qa_criteria,
     )
 
 
