@@ -1,0 +1,15 @@
+{
+  "captured_with": "Synthetic gh api response (no live dispatch)",
+  "argv": [
+    "gh",
+    "api",
+    "-X",
+    "POST",
+    "repos/owner/repo/actions/workflows/17/dispatches",
+    "-f",
+    "ref=factory/issue-42"
+  ],
+  "returncode": 1,
+  "stdout": "{\"message\":\"Workflow does not have 'workflow_dispatch' trigger\",\"status\":\"422\"}",
+  "stderr": "gh: Workflow does not have 'workflow_dispatch' trigger (HTTP 422)\n"
+}

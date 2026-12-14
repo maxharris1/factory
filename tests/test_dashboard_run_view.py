@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import json
-from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -17,7 +16,6 @@ from tests.test_dashboard_ticket_view import HASH, _with_ids
 SIGN_IN = "Read-only view. Sign in with GitHub to watch the live transcript."
 NO_SESSION = "Read-only view. The live transcript needs a signed-in session."
 NO_STREAM = "No live transcript recorded for this run"
-SHOW_ALL = "show all actions"
 ENDED = "How this run endedHanded off to review: ready, CI green or ready, CI pending, start_before_ci."
 
 HARNESS = _patched(STORY_HARNESS, [
@@ -38,8 +36,9 @@ HARNESS = _patched(STORY_HARNESS, [
      "        text: leaves(n)}));\n"
      "      const pill = find(view, n => n.className === 'rv-pill'), all = find(thread, n => n.className === 'rv-all');\n"
      "      const running = find(thread, n => n.className === 'rv-running');\n"
-     "      const rail = walk(slot('run-rail'), n => n.tagName === 'summary').map(n => n.textContent);\n"
+     "      const rail = walk(slot('run-rail'), n => n.tagName === 'summary').map(n => leaves(n).join(' '));\n"
      "      const agents = walk(slot('run-rail'), n => n.tagName === 'dd')[2];\n"
+     "      const activity = find(slot('run-rail'), n => n.classList.contains('rr-activity') && !n.hidden);\n"
      "      const notice = find(thread, n => n.className === 'rv-notice');\n"
      "      const badge = find(slot('run-head'), n => n.classList.contains('sd-badge'));\n"
      "      steps.push({run: {badge: badge ? badge.textContent : '', rows, rail, agents: agents.textContent,\n"
@@ -47,7 +46,12 @@ HARNESS = _patched(STORY_HARNESS, [
      "        drop: drop && !drop.hidden ? drop.textContent : null,\n"
      "        sources: sources.map(s => [s.url, s.readyState])},\n"
      "        follow: {top: thread.scrollTop, pill: pill.hidden ? null : pill.textContent, all: all ? all.textContent : null,\n"
-     "        running: running && !running.hidden ? leaves(running) : null}});\n"
+     "        activity: activity && activity.open ? leaves(activity) : null,\n"
+     "        statusLines: walk(thread, n => n.className === 'rv-running' && !n.hidden).length,\n"
+     "        running: running && !running.hidden ? leaves(running) : null,\n"
+     "        running_after_rows: running ? thread.children.indexOf(running) > thread.children.indexOf(find(thread, n => n.tagName === 'ol')) : false,\n"
+     "        square: running ? walk(running, n => n.className === 'rv-square').map(sq => ({hidden: sq.attrs['aria-hidden'], cells: sq.children.length})) : [],\n"
+     "        steer_kids: walk(thread, n => n.className === 'rv-steer').map(n => n.children.map(c => c.className))}});\n"
      "    } else if (kind === 'frame') {\n"
      "      const src = source(-1); src.readyState = 1;\n"
      "      src.emit('message', {data: JSON.stringify(arg), lastEventId: String(arg.seq)});\n"
@@ -125,28 +129,27 @@ def _finished_job(snapshot: dict, has_stream: bool) -> str:
 
 
 @needs_node
-@pytest.mark.parametrize(("has_stream", "text"), [(False, NO_STREAM), (True, SHOW_ALL)])
+@pytest.mark.parametrize(("has_stream", "text"), [(False, NO_STREAM), (True, "")])
 def test_a_finished_job_shows_the_no_stream_line_unless_it_recorded_one(
     tmp_path: Path, has_stream: bool, text: str,
 ) -> None:
     snapshot = _live_snapshot(tmp_path, LIVE_ROW)
     job = _finished_job(snapshot, has_stream)
     (thread,), out = _threads(tmp_path, snapshot, SIGNED_IN, HASH + "&job=" + job)
-    assert thread == {"text": text + ENDED, "button": SHOW_ALL if has_stream else None, "sources": int(has_stream)}
+    assert thread == {"text": text + ENDED, "button": None, "sources": int(has_stream)}
     if not has_stream:
         _no_stream_request(out)
 
 
 @needs_node
-@pytest.mark.parametrize(("api", "text"), [
-    (SIGNED_IN, SHOW_ALL),
-    (_session(signed_in=True, login="max", csrf="x", replay=False), NO_STREAM),
+@pytest.mark.parametrize(("api", "text", "streams"), [
+    (SIGNED_IN, "Workingfollowing live", True),
+    (_session(signed_in=True, login="max", csrf="x", replay=False), NO_STREAM, False),
 ])
-def test_a_server_without_replay_shows_the_no_stream_line(tmp_path: Path, api: dict, text: str) -> None:
+def test_a_server_without_replay_shows_the_no_stream_line(tmp_path: Path, api: dict, text: str, streams: bool) -> None:
     snapshot = _streamed(_live_snapshot(tmp_path, LIVE_ROW), True)
     (thread,), out = _threads(tmp_path, snapshot, api)
-    streams = text == SHOW_ALL
-    assert thread == {"text": text, "button": SHOW_ALL if streams else None, "sources": int(streams)}
+    assert thread == {"text": text, "button": None, "sources": int(streams)}
     if not streams:
         _no_stream_request(out)
 
@@ -165,8 +168,6 @@ BURST = [
 ]
 AFTER_GAP = {"seq": 8, "ts": 120.0, "kind": "assistant", "text": "The test fails as expected."}
 SAID = {"seq": "1", "cls": "rv-say", "text": ["Reading the drawer code."]}
-FAILED = ["command \u00b7 pytest \u00b7 error \u00b7 9.0s", "1 failed"]
-FOLDED = {"seq": "2", "cls": "rv-burst", "text": ["2 actions", "Read 1 \u00b7 command 1", "1 error", "12s", "show", *FAILED]}
 GAP = {"seq": "6", "cls": "rv-gap", "text": ["earlier events rotated"]}
 SEEDED = ["Plan \u00b7 2 of 6 done", "Tests \u00b7 2 runs", "This run", "run facts"]
 
@@ -190,12 +191,13 @@ STREAM = f"/api/jobs/{JOB}/stream"
 
 
 @needs_node
-def test_a_live_stream_shows_agent_text_gaps_and_folded_bursts_then_turns_to_replay_on_end(tmp_path: Path) -> None:
+def test_a_live_stream_shows_agent_text_and_gaps_then_turns_to_replay_on_end(tmp_path: Path) -> None:
     seeded, live, ended = _runs(tmp_path, [RUN, *_frames(SAY, *BURST, AFTER_GAP), RUN, ["end", None], RUN])
-    assert seeded == {"badge": "LIVE", "rows": [], "rail": SEEDED, "agents": "1 running", "notice": None, "drop": None,
+    assert seeded == {"badge": "LIVE", "rows": [], "rail": ["Activity No actions yet", *SEEDED],
+                      "agents": "1 running", "notice": None, "drop": None,
                       "sources": [[STREAM, 0]]}, "plan and sub-agents come from status.json before any record"
     assert live["badge"] == "LIVE" and live["sources"] == [[STREAM, 1]]
-    assert live["rows"] == [SAID, FOLDED, GAP, {"seq": "8", "cls": "rv-say", "text": [AFTER_GAP["text"]]}]
+    assert live["rows"] == [SAID, GAP, {"seq": "8", "cls": "rv-say", "text": [AFTER_GAP["text"]]}]
     assert ended["badge"] == "REPLAY" and ended["rows"] == live["rows"]
     assert ended["sources"] == [[STREAM, 2]], "end closes the one stream"
 
@@ -212,8 +214,9 @@ def test_a_dropped_stream_keeps_its_rows_and_resumes_without_repeating_them(tmp_
     dropped, resumed = _runs(tmp_path, [*_frames(SAY, *BURST[:2]), ["error", 0], RUN,
                                         ["reopen", None], *_frames(*BURST), RUN])
     assert dropped["drop"] == "Stream dropped. Reconnecting from event 3\u2026"
-    assert dropped["badge"] == "LIVE" and dropped["rows"] == [SAID, {**FOLDED, "text": ["1 action", "Read 1", "2.0s", "show"]}]
-    assert resumed["drop"] is None and resumed["rows"] == [SAID, FOLDED]
+    assert dropped["badge"] == "LIVE" and dropped["rows"] == [SAID]
+    assert resumed["drop"] is None and resumed["rows"] == [SAID]
+    assert dropped["rail"][0] == "Activity 1 action" and resumed["rail"][0] == "Activity 2 actions"
     assert resumed["sources"] == [[STREAM, 1]], "the browser reconnected the same EventSource"
 
 
@@ -227,8 +230,8 @@ def test_five_polls_construct_one_event_source_and_duplicate_no_row(tmp_path: Pa
     (run,) = _runs(tmp_path, actions)
     seqs = [row["seq"] for row in run["rows"]]
     assert run["sources"] == [[STREAM, 1]], "exactly one EventSource across five polls"
-    assert seqs == ["1", "2", "6", "7"] and len(seqs) == len(set(seqs)), "replayed seqs 4-6 added no row"
-    assert run["rows"][1] == FOLDED
+    assert seqs == ["1", "6", "7"] and len(seqs) == len(set(seqs)), "replayed seqs 4-6 added no row"
+    assert run["rail"][0] == "Activity 2 actions"
 
 
 def _rerun(snapshot: dict, parts: list[str]) -> dict:
@@ -282,42 +285,23 @@ ROWS = [
 ]
 
 
-def _clock(ts: float) -> str:
-    return datetime.fromtimestamp(ts).strftime("%H:%M:%S")
-
-
 def _view(tmp_path: Path, actions: list) -> list[dict]:
     _, out = _threads(tmp_path, _job_snapshot(tmp_path), SIGNED_IN, actions=actions)
     return [{**step["run"], **step["follow"]} for step in out["steps"] if "run" in step]
 
 
 @needs_node
-def test_thread_rows_render_thinking_bursts_failures_sub_agents_steers_chapters_and_the_running_row(
-    tmp_path: Path,
-) -> None:
-    folded, thought, shown, refolded = _view(tmp_path, [
-        *_frames(*ROWS), RUN, ["click", {"cls": "rv-fold"}], RUN, ["click", {"cls": "rv-all"}], RUN,
-        ["click", {"cls": "rv-all"}], RUN])
-    burst = ["2 actions", "Read 1 · command 1", "1 error", "12s"]
+def test_thread_keeps_messages_thinking_steers_and_live_status(tmp_path: Path) -> None:
+    folded, thought = _view(tmp_path, [*_frames(*ROWS), RUN, ["click", {"cls": "rv-fold"}], RUN])
     assert folded["rows"] == [
         SAID,
-        {"seq": "2", "cls": "rv-chapter", "text": ["Read the drawer", "54s"]},
         {"seq": "3", "cls": "rv-thinking", "text": ["thought for 9s", "show"]},
-        {"seq": "4", "cls": "rv-burst", "text": [*burst, "show", *FAILED]},
-        {"cls": "rv-agent", "text": ["sub-agent", "Explore: find callers", "finished"]},
         {"seq": "9", "cls": "rv-steer", "text": ["qa-approver", "delivered", "pinned to PR", "Run the tests again."]},
-        {"seq": "10", "cls": "rv-chapter", "text": ["Write the tests"]},
-        {"seq": "11", "cls": "rv-burst", "text": ["1 action", "Edit 1", "show"]},
     ]
-    assert folded["running"] == ["Edit · running", "run_view.js · 6.0s", "following live"]
-    assert folded["all"] == "show all actions"
-    assert thought["rows"][2]["text"] == ["thought for 9s", "hide", "Check the callers first."]
-    assert shown["all"] == "fold all actions"
-    assert shown["rows"][3]["text"] == [*burst, "hide", _clock(T - 57), "Read", "run_view.js", "ok", "2.0s",
-                                        _clock(T - 54), "command", "pytest", "error", "9.0s", *FAILED]
-    assert shown["rows"][7]["text"] == ["1 action", "Edit 1", "hide", _clock(T - 3), "Edit", "run_view.js", "running"]
-    assert "/secret/arguments" not in str(shown["rows"]), "a tool line never shows its arguments"
-    assert refolded["rows"] == thought["rows"] and refolded["all"] == "show all actions"
+    assert folded["running"] == ["Editing run_view.js · 6.0s", "following live"]
+    assert folded["all"] is None
+    assert thought["rows"][1]["text"] == ["thought for 9s", "hide", "Check the callers first."]
+    assert "/secret/arguments" not in str(thought)
 
 
 @needs_node
@@ -337,12 +321,8 @@ def _agents(live: LiveRun, seq: int, now: float) -> dict:
     return {"seq": seq, "ts": now, "kind": "subagent", "subagents": json.loads(live.row(lambda v, _limit: v)["subagents"])}
 
 
-def _agent_rows(run: dict) -> list[list[str]]:
-    return [row["text"] for row in run["rows"] if row["cls"] == "rv-agent"]
-
-
 @needs_node
-def test_each_sub_agent_keeps_its_own_row_when_two_share_a_label(tmp_path: Path) -> None:
+def test_activity_counts_both_sub_agents_when_two_share_a_label(tmp_path: Path) -> None:
     live, records = LiveRun(), []
     for seq, (now, item, done) in enumerate([
         (100.0, {"tool": "spawn_agent", "status": "completed", "receiver_thread_ids": ["A"]}, True),
@@ -353,12 +333,12 @@ def test_each_sub_agent_keeps_its_own_row_when_two_share_a_label(tmp_path: Path)
         records.append(_agents(live, seq, now))
     (run,) = _view(tmp_path, [*_frames(*records), RUN])
     assert run["agents"] == "1 running · 1 finished"
-    assert _agent_rows(run) == [["sub-agent", "general-purpose", "finished · 42s"],
-                                ["sub-agent", "general-purpose", "running"]]
+    assert run["activity"][-2:] == ["sub-agents", "1 running · 1 finished"]
+    assert run["rows"] == []
 
 
 @needs_node
-def test_a_sub_agent_keeps_its_row_after_a_twin_leaves_the_snapshot(tmp_path: Path) -> None:
+def test_activity_keeps_counting_a_twin_after_it_leaves_the_snapshot(tmp_path: Path) -> None:
     later = [chr(c) for c in range(ord("C"), ord("J"))]
     steps = [(100.0, {"tool": "spawn_agent", "status": "completed", "receiver_thread_ids": ["A", "B"]}),
              (142.0, {"tool": "wait", "agents_states": {"A": {"status": "completed"}}})]
@@ -372,7 +352,8 @@ def test_a_sub_agent_keeps_its_row_after_a_twin_leaves_the_snapshot(tmp_path: Pa
         records.append(_agents(live, seq, now))
     (run,) = _view(tmp_path, [*_frames(*records), ["end", None], RUN])
     assert run["badge"] == "REPLAY"
-    assert [row[2] for row in _agent_rows(run)] == ["finished · 42s", "finished · 1m 40s"] + ["finished · 2.0s"] * 7
+    assert run["activity"][-2:] == ["sub-agents", "9 finished"]
+    assert run["rows"] == []
 
 
 def _replayed(tmp_path: Path, events: list[tuple[float, dict]]) -> list[dict]:
@@ -410,23 +391,13 @@ NINE = "ABCDEFGHI"
     + [(142.0 + n, _done(c)) for n, c in enumerate(NINE)],
     [(100.0, _spawn(*NINE))] + [(100.1, _launched(c)) for c in NINE] + [(142.0 + n, _done(c)) for n, c in enumerate(NINE)],
 ], ids=["one-by-one", "one-batch"])
-def test_every_sub_agent_ends_in_the_thread_even_after_it_leaves_the_rail_snapshot(
+def test_activity_counts_every_finished_sub_agent_even_after_it_leaves_the_rail_snapshot(
     tmp_path: Path, events: list,
 ) -> None:
     (run,) = _view(tmp_path, [*_frames(*_replayed(tmp_path, events)), ["end", None], RUN])
     assert run["badge"] == "REPLAY" and "running" not in run["agents"]
-    assert [row[1] for row in _agent_rows(run)] == [f"Explore: agent {c}" for c in NINE]
-    assert [row[2].split(" · ")[0] for row in _agent_rows(run)] == ["finished"] * 9
-
-
-@needs_node
-def test_a_finished_sub_agent_shows_how_long_it_ran(tmp_path: Path) -> None:
-    live = LiveRun()
-    live.tool_use("Task", "t", {"subagent_type": "Explore", "description": "find callers"}, 100.0)
-    spawned = _agents(live, 1, 100.0)
-    live.tool_result("t", False, "done", 142.0)
-    (run,) = _view(tmp_path, [*_frames(spawned, _agents(live, 2, 142.0)), RUN])
-    assert _agent_rows(run) == [["sub-agent", "Explore: find callers", "finished · 42s"]]
+    assert run["activity"][-2:] == ["sub-agents", "9 finished"]
+    assert run["rows"] == []
 
 
 @needs_node
@@ -442,3 +413,55 @@ def test_the_jump_to_live_pill_counts_only_records_that_change_the_thread(tmp_pa
         ["frame", {"seq": 42, "ts": T, "kind": "assistant", "text": "frame 42"}], RUN])
     assert held["pill"] is None and len(held["rows"]) == 40, "a side event adds nothing to the thread"
     assert more["pill"] == "1 new · jump to live"
+
+
+@needs_node
+def test_status_line_says_working_without_a_running_tool_and_stays_last(tmp_path: Path) -> None:
+    initial, after_frame, reading, running_cmd, running_tests, custom, after_tool, ended = _view(tmp_path, [
+        RUN,
+        ["frame", {"seq": 1, "ts": T, "kind": "assistant", "text": "frame 1"}], RUN,
+        ["frame", {"seq": 2, "ts": T - 3, "kind": "tool_start", "call_id": "a", "title": "Read", "detail": "run_view.js", "status": "running"}], RUN,
+        ["frame", {"seq": 3, "ts": T - 3, "kind": "tool_start", "call_id": "b", "title": "command", "detail": "pytest", "status": "running"}], RUN,
+        ["frame", {"seq": 4, "ts": T - 3, "kind": "tool_start", "call_id": "c", "title": "command", "detail": "Running tests", "status": "running"}], RUN,
+        ["frame", {"seq": 5, "ts": T - 3, "kind": "tool_start", "call_id": "d", "title": "Grep", "detail": "rv-running", "status": "running"}], RUN,
+        ["frame", {"seq": 6, "ts": T, "kind": "tool_end", "call_id": "a", "title": "Read", "status": "ok"}],
+        ["frame", {"seq": 7, "ts": T, "kind": "tool_end", "call_id": "b", "title": "command", "status": "ok"}],
+        ["frame", {"seq": 8, "ts": T, "kind": "tool_end", "call_id": "c", "title": "command", "status": "ok"}],
+        ["frame", {"seq": 9, "ts": T, "kind": "tool_end", "call_id": "d", "title": "Grep", "status": "ok"}], RUN,
+        ["end", None], RUN,
+    ])
+    for live in (initial, after_frame, after_tool):
+        assert live["running"] == ["Working", "following live"]
+        assert live["running_after_rows"] is True
+        assert live["square"] == [{"hidden": "true", "cells": 4}]
+    assert reading["running"] == ["Reading run_view.js · 6.0s", "following live"]
+    assert running_cmd["running"] == ["Running pytest · 6.0s", "following live"]
+    assert running_tests["running"] == ["Running tests · 6.0s", "following live"]
+    assert custom["running"] == ["Grep rv-running · 6.0s", "following live"]
+    assert ended["badge"] == "REPLAY" and ended["running"] is None
+
+
+@needs_node
+def test_pause_resume_and_stop_render_as_one_line_markers_and_a_nudge_keeps_its_block(tmp_path: Path) -> None:
+    records = [
+        {"seq": 1, "ts": T, "kind": "steer", "actor": "qa-approver", "op": "pause", "status": "applied"},
+        {"seq": 2, "ts": T + 1, "kind": "steer", "actor": "qa-approver", "op": "resume", "status": "delivered"},
+        {"seq": 3, "ts": T + 2, "kind": "steer", "actor": "qa-approver", "op": "stop", "status": "rejected"},
+        {"seq": 4, "ts": T + 3, "kind": "steer", "actor": "qa-approver", "op": "pause", "status": "queued"},
+        {"seq": 5, "ts": T + 4, "kind": "steer", "actor": "qa-approver", "op": "nudge", "status": "queued", "text": "Check the cap."},
+    ]
+    (run,) = _view(tmp_path, [*_frames(*records), RUN])
+    assert run["rows"] == [
+        {"seq": "1", "cls": "rv-steer", "text": ["qa-approver paused the run"]},
+        {"seq": "2", "cls": "rv-steer", "text": ["qa-approver resumed the run"]},
+        {"seq": "3", "cls": "rv-steer", "text": ["qa-approver asked to stop · rejected"]},
+        {"seq": "4", "cls": "rv-steer", "text": ["qa-approver asked to pause · queued"]},
+        {"seq": "5", "cls": "rv-steer", "text": ["qa-approver", "queued", "Check the cap."]},
+    ]
+    assert run["steer_kids"] == [
+        ["rv-marker rv-marker-pause"],
+        ["rv-marker rv-marker-resume"],
+        ["rv-marker rv-marker-stop rv-bad"],
+        ["rv-marker rv-marker-pause"],
+        ["rv-steer-box rv-steer-muted"],
+    ]
