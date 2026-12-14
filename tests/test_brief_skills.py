@@ -45,6 +45,8 @@ ROUTER_JOBS = [
     ("review", "claude", {"round": "2/3"}),
     ("build", "cursor", {}),
     ("review", "cursor", {"round": "2/3"}),
+    ("build", "gemini", {}),
+    ("review", "gemini", {"round": "2/3"}),
 ]
 ALL_JOBS = [*ROUTER_JOBS, ("fix", "claude", {"kind": "merge-only"})]
 
@@ -96,38 +98,34 @@ def _skills_prose(text: str) -> str:
     return "\n".join(line for line in skills.splitlines() if not line.startswith("- `/"))
 
 
-ADAPTER_PROSE = {
-    "claude": "`skills/pstack/docs/harness/claude-code.md`",
-    "codex": "`skills/factory/harness/codex.md`",
-    "cursor": "`skills/factory/harness/cursor.md`",
+ADAPTER_PATHS = {
+    "claude": "skills/pstack/docs/harness/claude-code.md",
+    "codex": "skills/factory/harness/codex.md",
+    "cursor": "skills/factory/harness/cursor.md",
+    "gemini": "skills/factory/harness/gemini.md",
+}
+READ_TOOLS = {
+    "claude": "`Read`, not the Skill tool",
+    "codex": "the shell",
+    "cursor": "the file-read tool or shell",
+    "gemini": "`read_file` or the shell",
 }
 
 
-@pytest.mark.parametrize(
-    ("action", "recipient", "extra"),
-    [job_ for job_ in ROUTER_JOBS if job_[1] in ("codex", "cursor") or job_[0] in ("plan", "build")],
-)
-def test_the_read_with_line_names_the_adapter_by_its_full_skills_path(
+@pytest.mark.parametrize(("action", "recipient", "extra"), ROUTER_JOBS)
+def test_the_read_with_line_names_the_harness_tool_and_points_at_the_adapter_by_position(
     action: str, recipient: str, extra: dict
 ) -> None:
     text = _brief(action, recipient, extra)
     read_with = next(line for line in _skills_prose(text).splitlines() if "Read each file with" in line)
-    assert ADAPTER_PROSE[recipient] in read_with
-    assert not re.search(r"`(docs/)?harness/(codex|claude-code|cursor)\.md`", text)
+    assert f"Read each file with {READ_TOOLS[recipient]} (Tools in your adapter, the last path)." in read_with
+    assert _named(text)[-1] == f"{FACTORY_ROOT}/{ADAPTER_PATHS[recipient]}"
 
 
 @pytest.mark.parametrize(("action", "recipient", "extra"), ROUTER_JOBS)
-def test_every_harness_path_in_the_skills_prose_exists_under_the_factory_checkout(
-    action: str, recipient: str, extra: dict
-) -> None:
-    text = _brief(action, recipient, extra)
-    paths = [path for path in re.findall(r"`([^`\s]+)`", _skills_prose(text)) if "harness/" in path]
-    assert paths
-    named = _named(text)
-    for path in paths:
-        assert path.startswith(("skills/factory/", "skills/pstack/"))
-        assert (ROOT / path).is_file()
-        assert f"{FACTORY_ROOT}/{path}" in named
+def test_the_skills_prose_names_no_path_a_worktree_could_resolve(action: str, recipient: str, extra: dict) -> None:
+    prose = _skills_prose(_brief(action, recipient, extra))
+    assert not re.findall(r"`[^`\s]*(?:skills|harness)/[^`\s]*`", prose)
 
 
 @pytest.mark.parametrize(("action", "recipient", "extra"), ROUTER_JOBS)
@@ -228,11 +226,64 @@ def test_a_bad_factory_root_fails_closed(root: str | None) -> None:
         _assert_questions_only(text, "factory_root")
 
 
-def test_a_harness_with_no_adapter_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("recipient", sorted(READ_TOOLS))
+def test_a_harness_with_no_adapter_fails_closed(monkeypatch: pytest.MonkeyPatch, recipient: str) -> None:
     from lib.brief import skills as brief_skills
 
-    monkeypatch.delitem(brief_skills.ADAPTERS, "cursor-bot")
-    _assert_questions_only(_brief("build", "cursor", {}), "cursor")
+    monkeypatch.delitem(brief_skills.ADAPTERS, f"{recipient}-bot")
+    assert resolve("builder", f"{recipient}-bot", FACTORY_ROOT) == f"{recipient}-bot has no pstack harness adapter"
+    _assert_questions_only(_brief("build", recipient, {}), recipient)
+
+
+PLACEMENTS = {"local": (FACTORY_ROOT, None), "remote": ("/srv/factory", "pc")}
+IDENTICAL_JOB = {"proof": [{"id": "ac-1", "kind": "review", "journeys": []}]}
+# Skills-section bytes for the identical build job. Harnesses differ only by
+# the read-with phrase and adapter path. Remote differs from local by
+# n_paths * (len("/srv/factory") - len(FACTORY_ROOT)) bytes.
+SKILLS_BYTES = {
+    ("claude", "local"): 1176, ("claude", "remote"): 1104,
+    ("codex", "local"): 1187, ("codex", "remote"): 1115,
+    ("cursor", "local"): 1178, ("cursor", "remote"): 1106,
+    ("gemini", "local"): 1175, ("gemini", "remote"): 1103,
+}
+
+
+def _section(text: str, heading: str) -> str:
+    return f"## {heading}\n" + text.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+
+
+def test_identical_jobs_keep_the_proof_bar_and_pinned_files_and_differ_only_in_documented_bytes() -> None:
+    briefs = {
+        (recipient, where): _brief("build", recipient, IDENTICAL_JOB, factory_root=root, remote_device=device)
+        for recipient in READ_TOOLS
+        for where, (root, device) in PLACEMENTS.items()
+    }
+    proof = {_section(text, "Proof") for text in briefs.values()}
+    assert len(proof) == 1 and "ac-1 (review)" in proof.pop()
+    for (recipient, where), text in briefs.items():
+        root = PLACEMENTS[where][0]
+        rels = [path.removeprefix(f"{root}/") for path in pinned_paths(text)]
+        assert all(path.startswith(f"{root}/skills/") for path in pinned_paths(text))
+        assert rels == [*(item.path for item in builder_files("build")), ADAPTER_PATHS[recipient]]
+    sizes = {key: len(_section(text, "Skills").encode()) for key, text in briefs.items()}
+    assert sizes == SKILLS_BYTES
+    shift = len(PLACEMENTS["remote"][0]) - len(FACTORY_ROOT)
+    for recipient in READ_TOOLS:
+        paths = len(pinned_paths(briefs[(recipient, "local")]))
+        assert sizes[(recipient, "remote")] - sizes[(recipient, "local")] == paths * shift
+
+
+@pytest.mark.parametrize("recipient", sorted(READ_TOOLS))
+def test_local_and_remote_examples_each_finish_through_their_own_database(recipient: str) -> None:
+    local = _section(_brief("build", recipient, {}), "Finish the job")
+    remote_text = _brief("build", recipient, {}, factory_root="/srv/factory", remote_device="pc")
+    remote = _section(remote_text, "Finish the job")
+    assert f"`orch job done {recipient}-bot " in local
+    assert "ORCH-HANDOFF" not in local and "no orch database" not in local
+    assert "This device (pc) has no orch database: do not run `orch job done`." in remote
+    assert "ORCH-HANDOFF: <comment-id>" in remote and f"orch job done {recipient}-bot" not in remote
+    assert "$ORCH_JOB_PROOF" not in remote
+    assert FACTORY_ROOT not in remote_text
 
 
 @pytest.mark.parametrize(("action", "recipient", "extra"), ROUTER_JOBS)
@@ -241,7 +292,7 @@ def test_the_device_check_runs_before_any_read(action: str, recipient: str, extr
     section = text.split("## Skills\n", 1)[1].split("\n## ", 1)[0]
     check = section.index("`test -f`")
     assert check < section.index(f"`{FACTORY_ROOT}/")
-    assert "post a `questions` handoff naming it, then stop" in section
+    assert "post a `questions` handoff naming it, then finish the job: do no other work." in section
 
 
 @pytest.mark.parametrize("recipient", ["claude", "codex", "cursor"])

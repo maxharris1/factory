@@ -36,8 +36,8 @@ The verdict names each `ac-<n>` and who can fix each finding. For brief-only err
 - working directory: this job's git worktree (`$ORCH_JOB_WORKTREE`); this brief is also at `$ORCH_JOB_BRIEF`
 
 ## Skills
-Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with the shell (`skills/factory/harness/codex.md`, Tools).
-1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it, then stop: do no work.
+Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with the shell (Tools in your adapter, the last path).
+1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it, then finish the job: do no other work.
 2. Read the router in full, then the rest as it says.
 
 - `/srv/orch/factory/skills/factory/factory-reviewer/SKILL.md`
@@ -153,8 +153,8 @@ The verdict names each `ac-<n>` and who can fix each finding. For brief-only err
 - working directory: this job's checkout on device mac (`$ORCH_JOB_WORKTREE`). `orch job run` makes a fresh one at the job's head: on the job's branch when that branch's tip is the head, else detached. One this job already has there is reused as it is, so after a requeue it may hold other commits or uncommitted work; never reset or discard it. Before you run any test, confirm `git rev-parse HEAD` is the head above; if not, check that head out. Its `.orch-worker*` records are git-excluded. Check out the branch the task names there; never clone. This brief is also at `$ORCH_JOB_BRIEF`.
 
 ## Skills
-Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with the shell (`skills/factory/harness/codex.md`, Tools).
-1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it, then stop: do no work.
+Read the router (the first path) and the pstack files it names, at these absolute paths in the deployed factory checkout, never the job's working directory. Read each file with the shell (Tools in your adapter, the last path).
+1. Before you read any of them, check that every path below exists (`test -f`). If one is missing, post a `questions` handoff naming it, then finish the job: do no other work.
 2. Read the router in full, then the rest as it says.
 
 - `/home/codex-bot/factory/skills/factory/factory-reviewer/SKILL.md`
