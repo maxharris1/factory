@@ -85,36 +85,41 @@ class _Offer:
 @dataclass(frozen=True)
 class _AskedOffer:
     text: str
-    options: tuple[str, ...]
-    tag: str | None
+    block: tuple[str, ...]
 
 
 def _norm_text(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
+def _question_text(line: str, *, classified_only: bool) -> str | None:
+    item = _LIST_ITEM.match(line)
+    classified = _CLASSIFIED.fullmatch(item.group(2)) if item else None
+    if classified:
+        return classified.group(2)
+    if classified_only or "?" not in line:
+        return None
+    return item.group(2) if item else line.strip()
+
+
 def _asked_offers(asked: str) -> tuple[_AskedOffer, ...]:
-    found: list[_AskedOffer] = []
-    skip = 0
-    for offer in _offers(asked):
-        if skip:
-            skip -= 1
-            continue
-        skip = len(offer.options)
-        if offer.tag is None and not offer.options and "?" not in offer.text:
-            continue
-        found.append(
-            _AskedOffer(
-                _norm_text(offer.text),
-                tuple(_norm_text(option) for option in offer.options),
-                offer.tag,
-            )
-        )
-    return tuple(found)
+    """Each question asked, with every line up to the next question as its terms."""
+    lines = asked.splitlines()
+    classified_only = any(_question_text(line, classified_only=True) for line in lines)
+    starts = [
+        (index, text)
+        for index, line in enumerate(lines)
+        if (text := _question_text(line, classified_only=classified_only)) is not None
+    ]
+    ends = [index for index, _ in starts[1:]] + [len(lines)]
+    return tuple(
+        _AskedOffer(_norm_text(text), tuple(_norm_text(line) for line in lines[start:end] if line.strip()))
+        for (start, text), end in zip(starts, ends)
+    )
 
 
-def _decides(question: str, text: str) -> bool:
-    return _norm_text(question) == text or any(offer.text == text for offer in _asked_offers(question))
+def _answers_question(question: str, text: str) -> bool:
+    return _norm_text(question) == text or [offer.text for offer in _asked_offers(question)] == [text]
 
 
 def _decided_offer(
@@ -233,6 +238,30 @@ def _every_option(offers: list[_Offer]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(loose + nested))
 
 
+def _plan_fields(
+    action: str,
+    state: sqlite3.Row,
+    question: Comment | None,
+    prior: Mapping[str, object] | None,
+) -> dict[str, object]:
+    paused_plan = gap_of(question) if question is not None else None
+    if action == "build" and state["paused_plan_text"] is not None:
+        plan_text = state["paused_plan_text"]
+    elif action == "build" and paused_plan is not None:
+        plan_text = paused_plan[0]
+    elif action in ("build", "plan"):
+        plan_text = (prior or {}).get("plan_text")
+    else:
+        plan_text = None
+    unmapped = (prior or {}).get("unmapped") if action == "plan" else None
+    return {
+        "plan_text": plan_text if isinstance(plan_text, str) and plan_text else None,
+        "plan_round": int(state["plan_gap_count"]) + 1 if action == "plan" else None,
+        "plan_mode": _stored_plan_mode(prior) if action == "plan" else None,
+        "unmapped": unmapped if isinstance(unmapped, str) and unmapped else None,
+    }
+
+
 def _prior_answer_id(prior: Mapping[str, object]) -> str | None:
     if prior.get("resume") is not True:
         return None
@@ -322,9 +351,20 @@ class QuestionsMixin:
     ) -> str:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if connection.execute(
+                """
+                SELECT 1 FROM review_events
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ? AND outcome = 'reused-decision'
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, comment.id),
+            ).fetchone():
+                connection.commit()
+                return "reused-decision"
             waiting = connection.execute(
                 """
-                SELECT workflow_state, paused_question_id, stuck, stuck_reason FROM ticket_state
+                SELECT workflow_state, paused_question_id, stuck, stuck_reason,
+                       paused_plan_text, plan_gap_count
+                FROM ticket_state
                 WHERE repo = ? AND ticket_id = ?
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
@@ -339,6 +379,7 @@ class QuestionsMixin:
                 and (answer := self._reusable_answer(connection, ticket, comment, action, recipient, generation))
                 is not None
             ):
+                prior = self._resumed_step_detail(connection, ticket, comment, action, comment.id)
                 step = PausedStep(
                     question_id=comment.id,
                     action=action,
@@ -346,7 +387,8 @@ class QuestionsMixin:
                     generation=generation,
                     head=head,
                     round_number=None if action == "plan" else self._review_context(ticket)[1] + 1,
-                    prior=self._resumed_step_detail(connection, ticket, comment, action, comment.id),
+                    **_plan_fields(action, waiting, comment, prior),
+                    prior=prior,
                 )
                 self._cancel_paused_step(connection, ticket, comment, action, recipient)
                 self._resume_step(
@@ -454,7 +496,7 @@ class QuestionsMixin:
         comments = {item.id: item for item in ticket.comments}
         rows = connection.execute(
             """
-            SELECT question_id, question, answer_id FROM decisions
+            SELECT question_id, question, choice, answer_id FROM decisions
             WHERE repo = ? AND ticket_id = ?
             ORDER BY answered_at DESC, answer_id DESC, position DESC
             """,
@@ -462,8 +504,12 @@ class QuestionsMixin:
         ).fetchall()
         answer_ids: set[str] = set()
         for offer in asked:
-            latest = next((row for row in rows if _decides(str(row["question"]), offer.text)), None)
-            if latest is None or _decided_offer(latest, comments, offer.text) != offer:
+            latest = next((row for row in rows if _answers_question(str(row["question"]), offer.text)), None)
+            if (
+                latest is None
+                or not str(latest["choice"]).strip()
+                or _decided_offer(latest, comments, offer.text) != offer
+            ):
                 return None
             answer_ids.add(str(latest["answer_id"]))
         answers = [
@@ -648,17 +694,6 @@ class QuestionsMixin:
             decisions = [self._stop_decision(ticket, question, stop, comment, _STOP_DEFAULTS[stop])]
         else:
             decisions = decisions_of(question, comment)
-        paused_plan = gap_of(question) if question is not None else None
-        if action == "build" and paused["paused_plan_text"] is not None:
-            plan_text = paused["paused_plan_text"]
-        elif action == "build" and paused_plan is not None:
-            plan_text = paused_plan[0]
-        elif action in ("build", "plan"):
-            plan_text = (prior or {}).get("plan_text")
-        else:
-            plan_text = None
-        plan_mode = _stored_plan_mode(prior) if action == "plan" else None
-        unmapped = (prior or {}).get("unmapped") if action == "plan" else None
         fresh = self._fresh_issue(ticket)
         head = str(paused["paused_head"]) if paused["paused_head"] is not None else None
         if action == "review" and fresh.current_head is not None:
@@ -670,10 +705,7 @@ class QuestionsMixin:
             generation=int(paused["paused_generation"]),
             head=head,
             round_number=None if action == "plan" else self._review_context(ticket)[1] + 1,
-            plan_text=plan_text if isinstance(plan_text, str) and plan_text else None,
-            plan_round=int(paused["plan_gap_count"]) + 1 if action == "plan" else None,
-            plan_mode=plan_mode,
-            unmapped=unmapped if isinstance(unmapped, str) and unmapped else None,
+            **_plan_fields(action, paused, question, prior),
             prior=prior,
         )
         with self._connect() as connection:
