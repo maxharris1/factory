@@ -106,7 +106,7 @@ def audit_observation(
     run: RunIdentity, side: Literal["head", "base"], lane: LaneEvidence, scenario: AskedScenario, digest: str,
 ) -> AuditedObservation | str:
     if not _names_revision(run.current_head, run.head, run.base_commit):
-        return "head moved or indistinguishable from base"
+        return "current head differs from the tested head or is ambiguous"
     if not run.run_id.strip() or type(lane.lane) is not int or lane.lane < 1:
         return "missing run or lane identity"
     commit, other = (run.head, run.base_commit) if side == "head" else (run.base_commit, run.head)

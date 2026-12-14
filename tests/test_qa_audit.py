@@ -416,7 +416,7 @@ class TestUnverifiedEvidence:
     @pytest.mark.parametrize("current", ["c" * 40, START[:6], ""])
     def test_moved_or_insufficient_head(self, current):
         result = _compare(_proof("head", "failed"), _proof("base", "verified"), current=current)
-        assert result.inconclusive and "head" in result.observation
+        assert result.inconclusive and "current head" in result.observation
 
     def test_wrong_build_even_when_lane_and_manifest_agree(self):
         head = _proof("head", "failed")

@@ -144,7 +144,7 @@ def attribute_run_failure(
             return _unknown(f"{side} missing receipt")
         audited = audit_observation(run, side, lane, scenario, receipt.sha256)
         if isinstance(audited, str):
-            return _unknown(f"{side} {audited}")
+            return _unknown(f"{side} evidence rejected ({audited})")
         entry = audited.entry
         try:
             prefix = lane_prefix(run.repo, run.run_id, lane.lane)
