@@ -51,7 +51,10 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             "criteria as `- ac-<n>: ...` lines copied word for word, keeping each `ac-<n>` id, "
             "`qa(<journey>):` tag, targeted journey, file or command, and named test or obligation; "
             "`Estimate: <n>`; and one `Depends on: part <i>, <k>` line naming every part it needs, "
-            "or `Depends on: none`. With GitHub tickets and an intake label, the dispatcher files each "
+            "or `Depends on: none`. Each part may list the files it writes on a `Touches: <paths>` line. "
+            "For parents with `Touches:`, the dispatcher rejects the split before filing if any part "
+            "lacks a matching write path or explicitly lists a path outside the parent's set. "
+            "With GitHub tickets and an intake label, the dispatcher files each "
             "parsed part as a ticket and the parent issue closes when its last part merges. Otherwise "
             "the plan waits for Max. Neither starts the build.",
             f"5. Post the plan handoff below with `round={facts['plan_round']}/2`: "
