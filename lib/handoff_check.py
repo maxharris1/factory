@@ -28,7 +28,10 @@ criterion it names (lib/proof.py, #1032). A plan or ready posted, by its
 GitHub created_at, from 2026-12-15 on may not carry a `## Verify, live`
 section (lib/evidence/scenarios.py live_section_refusal), and one posted
 before then needs that section, when it has one, to parse as QA reads it
-(live_section_problem). body_problems
+(live_section_problem). When a handoff carries a top-level `## Handoff delta`
+JSON block, validate_handoff_delta checks fix entries, inline receipts and
+reused receipt references read-only against lib/evidence/receipt.py while
+treating blockquoted or fenced text as data (#4912). body_problems
 runs the header and body checks alone, with no comment to read.
 """
 
@@ -36,6 +39,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import re
 import sqlite3
 import subprocess
@@ -44,6 +48,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 from markdown_it import MarkdownIt
@@ -51,14 +56,24 @@ from markdown_it.token import Token
 
 from lib.approve_rule import approve_refusal, open_blocking
 from lib.brief import brief_kind
-from lib.brief.common import BOTS, BriefError, detail_of, facts_of
+from lib.brief.common import BOTS, BriefError, detail_of, facts_of, finding_items
+from lib.evidence.receipt import (
+    VERSION as RECEIPT_VERSION,
+    EvidenceReceipt,
+    Verification,
+    read_record as read_receipt_record,
+    to_record as receipt_to_record,
+    verify as verify_receipt,
+)
 from lib.evidence.scenarios import live_section_problem
 from lib.github_actions import GH
 from lib.handoff import HandoffError, parse_comment, plan_estimate, plan_estimate_text
+from lib.intent_snapshot import IntentSnapshot
 from lib.markdown_items import MARKDOWN, entries, list_item_leads
 from lib.pr_title import validate_factory_pr_title
 from lib.proof import Required, from_detail, missing
 from lib.queue import Job, JobRequest, job_from_row
+from lib.redact import redact
 
 GH_TIMEOUT_SECONDS = 30.0
 RETRY_DELAYS = (2.0, 8.0)
@@ -79,6 +94,39 @@ _CRITERION_ID = re.compile(r"^ac-[1-9][0-9]*$")
 _FINDING_ID = re.compile(r"^f-[1-9][0-9]*$")
 _CRITERION_ENTRY = re.compile(r"^(?:\[blocking\]\s+)?[*_`]*(ac-[1-9][0-9]*)(?![0-9])", re.IGNORECASE)
 _FINDING_ITEM = re.compile(r"^\[(?:blocking|closed)\]\s+[*_`]*(f-[1-9][0-9]*)(?![0-9])", re.IGNORECASE)
+
+DELTA_VERSION = 1
+_DELTA_HEADING = "handoff delta"
+FixResult = Literal["pass", "fail", "blocked", "unverified"]
+FIX_RESULTS = frozenset({"pass", "fail", "blocked", "unverified"})
+ReceiptLookup = Mapping[str, EvidenceReceipt] | Iterable[EvidenceReceipt] | Callable[[str], EvidenceReceipt | None]
+
+_DELTA_KEYS = frozenset({"version", "fixes", "receipts", "reused_receipts", "intent_revision"})
+_FIX_KEYS = frozenset({"finding", "change", "result", "evidence_revision", "receipts", "intent_revision"})
+_REUSED_RECEIPT_KEYS = frozenset(
+    {"object_key", "sha256", "requirement_id", "tested_head", "intent_revision", "issue_key"}
+)
+_RECEIPT_REQUIRED_FIELDS = (
+    "issue_key",
+    "intent_revision",
+    "requirement_id",
+    "tested_head",
+    "claim",
+    "observation",
+    "environment",
+    "kind",
+    "object_key",
+    "sha256",
+    "expires_at",
+)
+_RECEIPT_KEYS = frozenset({"version", *_RECEIPT_REQUIRED_FIELDS})
+_FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_INTENT_REV = re.compile(r"^[0-9a-f]{16}$")
+_REQ_ID = re.compile(r"^req-[0-9a-f]{12}(?:-[0-9]+)?$")
+_RUN_ID = re.compile(r"^[0-9a-f]{32}$")
+_OBJECT_KEY = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_QUERY_PARAM = re.compile(r"[?&]\S*=")
 
 
 class NotFound(Exception):
@@ -114,6 +162,75 @@ class Expected:
     check: str | None = None
     criteria: tuple[str, ...] = ()
     prior_findings: tuple[str, ...] = ()
+    fix_findings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DeltaDiagnostic:
+    field: str
+    code: str
+    message: str
+
+    def format(self) -> str:
+        return f"{self.field}: {self.message}"
+
+
+@dataclass(frozen=True)
+class FixDelta:
+    finding: str
+    change: str
+    result: FixResult
+    evidence_revision: str
+    receipts: tuple[str, ...] = ()
+    intent_revision: str | None = None
+
+
+@dataclass(frozen=True)
+class ReusedReceiptRef:
+    object_key: str
+    sha256: str
+    requirement_id: str
+    tested_head: str | None = None
+    intent_revision: str | None = None
+    issue_key: str | None = None
+
+
+@dataclass(frozen=True)
+class HandoffDelta:
+    version: int = DELTA_VERSION
+    fixes: tuple[FixDelta, ...] = ()
+    receipts: tuple[EvidenceReceipt, ...] = ()
+    reused_receipts: tuple[ReusedReceiptRef, ...] = ()
+    intent_revision: str | None = None
+
+
+@dataclass(frozen=True)
+class ReceiptContext:
+    snapshot: IntentSnapshot
+    head: str
+    fetch: Callable[[str], bytes | None]
+    now: int
+    known_receipts: ReceiptLookup | None = None
+
+
+@dataclass(frozen=True)
+class DeltaValidation:
+    present: bool
+    delta: HandoffDelta | None
+    verified_receipts: tuple[Verification, ...]
+    diagnostics: tuple[DeltaDiagnostic, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.diagnostics
+
+    @property
+    def is_legacy(self) -> bool:
+        return not self.present
+
+    @property
+    def problems(self) -> list[str]:
+        return [item.format() for item in self.diagnostics]
 
 
 def expected_for(job: Job, bot: str) -> Expected:
@@ -147,6 +264,11 @@ def expected_for(job: Job, bot: str) -> Expected:
         prior_findings=(
             _ids((item["id"] for item in facts["prior_findings"]), _FINDING_ID)
             if handoff == "verdict" and not facts.get("qa_evidence_check") and not facts.get("update")
+            else ()
+        ),
+        fix_findings=(
+            _ids((item["id"] for item in finding_items(detail)), _FINDING_ID)
+            if job.request.action == "fix"
             else ()
         ),
     )
@@ -527,6 +649,8 @@ def problems(
     comment_id: str,
     read: Read,
     trusted_logins: Mapping[str, frozenset[str]],
+    *,
+    receipt_context: ReceiptContext | None = None,
 ) -> list[str]:
     """Why the handoff comment does not fit the job; empty when it does.
 
@@ -563,6 +687,7 @@ def problems(
         str(comment.get("body") or ""),
         posted_at=_posted_at(comment.get("created_at")),
         subject=f"comment {comment_id}",
+        receipt_context=receipt_context,
     )
     found.extend(check.problems)
     if check.ready_head is None:
@@ -575,6 +700,8 @@ def problems(
         found.append(
             f"head={check.ready_head} is not the head of #{number} ({pull.sha or 'unknown'})"
         )
+    if receipt_context is None and pull is not None and _FULL_SHA.fullmatch(pull.sha) and check.delta is not None:
+        found.extend(_delta_head_problems(check.delta, pull.sha))
     if pull is not None and pull.title is not None:
         title_error = validate_factory_pr_title(pull.title)
         if title_error is not None:
@@ -588,20 +715,33 @@ def body_problems(
     *,
     posted_at: float | None = None,
     subject: str = "handoff",
+    receipt_context: ReceiptContext | None = None,
 ) -> list[str]:
     """Why a handoff body does not fit the job, as `orch job done` checks it,
     without the comment's repo, PR, author and PR-head checks."""
-    return _check_body(expected, body, posted_at=posted_at, subject=subject).problems
+    return _check_body(
+        expected,
+        body,
+        posted_at=posted_at,
+        subject=subject,
+        receipt_context=receipt_context,
+    ).problems
 
 
 @dataclass(frozen=True)
 class _BodyCheck:
     problems: list[str]
     ready_head: str | None = None
+    delta: HandoffDelta | None = None
 
 
 def _check_body(
-    expected: Expected, handoff_text: str, *, posted_at: float | None, subject: str
+    expected: Expected,
+    handoff_text: str,
+    *,
+    posted_at: float | None,
+    subject: str,
+    receipt_context: ReceiptContext | None = None,
 ) -> _BodyCheck:
     try:
         handoff = parse_comment(handoff_text)
@@ -654,7 +794,24 @@ def _check_body(
     refusal = approve_refusal(fields, handoff.body)
     if refusal is not None:
         found.append(refusal.message)
-    return _BodyCheck(found, fields["head"] if kind == "ready" else None)
+    delta_head = receipt_context.head if receipt_context is not None else fields.get("head") or expected.head
+    delta_now = (
+        receipt_context.now
+        if receipt_context is not None
+        else (math.floor(posted_at) if posted_at is not None else None)
+    )
+    delta_check = validate_handoff_delta(
+        handoff.body,
+        snapshot=receipt_context.snapshot if receipt_context is not None else None,
+        head=delta_head,
+        fetch=receipt_context.fetch if receipt_context is not None else None,
+        now=delta_now,
+        known_receipts=receipt_context.known_receipts if receipt_context is not None else None,
+        expected_findings=expected.fix_findings if kind == "ready" else (),
+        require_fix=False,
+    )
+    found.extend(delta_check.problems)
+    return _BodyCheck(found, fields["head"] if kind == "ready" else None, delta_check.delta)
 
 
 def _verdict_body_problems(expected: Expected, verdict: str | None, body: str) -> list[str]:
@@ -780,3 +937,704 @@ def ready_at(expected: Expected, comment_id: str, read: Read) -> ReadyAt | None:
     if pull is None:
         return ReadyAt(named, None)
     return ReadyAt(pull.sha if _same_head(named, pull.sha) else named, pull.base)
+
+
+def delta_to_record(delta: HandoffDelta) -> dict[str, object]:
+    if type(delta) is not HandoffDelta:
+        raise TypeError("expected a handoff delta")
+    if type(delta.version) is not int or delta.version != DELTA_VERSION:
+        raise ValueError("unsupported handoff delta version")
+    record: dict[str, object] = {"version": delta.version}
+    if delta.intent_revision is not None:
+        record["intent_revision"] = delta.intent_revision
+    if delta.fixes:
+        record["fixes"] = [
+            {
+                "finding": fix.finding,
+                "change": fix.change,
+                "result": fix.result,
+                "evidence_revision": fix.evidence_revision,
+                **({"receipts": list(fix.receipts)} if fix.receipts else {}),
+                **({"intent_revision": fix.intent_revision} if fix.intent_revision is not None else {}),
+            }
+            for fix in delta.fixes
+        ]
+    if delta.receipts:
+        record["receipts"] = [receipt_to_record(receipt) for receipt in delta.receipts]
+    if delta.reused_receipts:
+        record["reused_receipts"] = [
+            {
+                "object_key": ref.object_key,
+                "sha256": ref.sha256,
+                "requirement_id": ref.requirement_id,
+                **({"tested_head": ref.tested_head} if ref.tested_head is not None else {}),
+                **({"intent_revision": ref.intent_revision} if ref.intent_revision is not None else {}),
+                **({"issue_key": ref.issue_key} if ref.issue_key is not None else {}),
+            }
+            for ref in delta.reused_receipts
+        ]
+    return record
+
+
+def format_handoff_delta(delta: HandoffDelta) -> str:
+    encoded = json.dumps(delta_to_record(delta), indent=2)
+    return f"## Handoff delta\n```json\n{encoded}\n```\n"
+
+
+def validate_handoff_delta(
+    body: str,
+    *,
+    snapshot: IntentSnapshot | None = None,
+    head: str | None = None,
+    fetch: Callable[[str], bytes | None] | None = None,
+    now: int | None = None,
+    known_receipts: ReceiptLookup | None = None,
+    expected_findings: Iterable[str] = (),
+    require_fix: bool = False,
+) -> DeltaValidation:
+    markdown_body, header_head = _split_handoff_body(body)
+    effective_head = head if head is not None else header_head
+    section_tokens, extract_error = _extract_delta_section(markdown_body)
+    if extract_error is not None:
+        return DeltaValidation(True, None, (), (extract_error,))
+    if section_tokens is None:
+        if require_fix:
+            return DeltaValidation(
+                False,
+                None,
+                (),
+                (DeltaDiagnostic("delta", "missing-delta", "fix handoff is missing a ## Handoff delta section"),),
+            )
+        return DeltaValidation(False, None, (), ())
+
+    payload, json_error = _parse_delta_payload(section_tokens)
+    if json_error is not None:
+        return DeltaValidation(True, None, (), (json_error,))
+    assert payload is not None
+
+    diagnostics: list[DeltaDiagnostic] = [
+        DeltaDiagnostic(f"delta.{key}", "invalid-field", f"unknown handoff delta field {key!r}")
+        for key in sorted(set(payload) - _DELTA_KEYS)
+    ]
+    if "version" not in payload:
+        diagnostics.append(DeltaDiagnostic("delta.version", "missing-field", "missing required delta field 'version'"))
+    elif type(payload["version"]) is not int or payload["version"] != DELTA_VERSION:
+        diagnostics.append(
+            DeltaDiagnostic("delta.version", "invalid-field", f"unsupported handoff delta version (expected {DELTA_VERSION})")
+        )
+
+    intent_revision = _optional_intent_revision(payload, "delta", snapshot, diagnostics)
+    lookup = _freeze_receipt_lookup(known_receipts)
+    seen_pairs: set[tuple[str, str]] = set()
+    declared_by_key: dict[str, list[EvidenceReceipt | None]] = {}
+    verified: list[Verification] = []
+    parsed_receipts: list[EvidenceReceipt] = []
+    parsed_reused: list[ReusedReceiptRef] = []
+
+    raw_receipts = _expect_list(payload, "receipts", "receipt objects", diagnostics)
+    for idx, raw in enumerate(raw_receipts):
+        prefix = f"receipts[{idx}]"
+        raw_key = raw.get("object_key") if isinstance(raw, dict) and isinstance(raw.get("object_key"), str) else None
+        receipt, entry_diags = _parse_inline_receipt(raw, prefix)
+        if entry_diags:
+            diagnostics.extend(entry_diags)
+            if raw_key is not None:
+                declared_by_key.setdefault(raw_key, []).append(None)
+            continue
+        assert receipt is not None
+        if not _claim_receipt_pair(seen_pairs, receipt.object_key, receipt.requirement_id, prefix, diagnostics):
+            declared_by_key.setdefault(receipt.object_key, []).append(None)
+            continue
+        parsed_receipts.append(receipt)
+        _record_verified(
+            receipt, prefix, snapshot=snapshot, head=effective_head, fetch=fetch, now=now,
+            diagnostics=diagnostics, verified=verified, declared_by_key=declared_by_key,
+        )
+
+    raw_reused = _expect_list(payload, "reused_receipts", "reused receipt references", diagnostics)
+    for idx, raw in enumerate(raw_reused):
+        prefix = f"reused_receipts[{idx}]"
+        raw_key = raw.get("object_key") if isinstance(raw, dict) and isinstance(raw.get("object_key"), str) else None
+        ref, ref_diags = _parse_reused_receipt(raw, prefix)
+        if ref_diags:
+            diagnostics.extend(ref_diags)
+            if raw_key is not None:
+                declared_by_key.setdefault(raw_key, []).append(None)
+            continue
+        assert ref is not None
+        if not _claim_receipt_pair(seen_pairs, ref.object_key, ref.requirement_id, prefix, diagnostics):
+            declared_by_key.setdefault(ref.object_key, []).append(None)
+            continue
+        parsed_reused.append(ref)
+        resolved, resolve_diags = _resolve_reused_receipt(ref, prefix, lookup)
+        if resolve_diags:
+            diagnostics.extend(resolve_diags)
+            declared_by_key.setdefault(ref.object_key, []).append(None)
+            continue
+        assert resolved is not None
+        _record_verified(
+            resolved, prefix, snapshot=snapshot, head=effective_head, fetch=fetch, now=now,
+            diagnostics=diagnostics, verified=verified, declared_by_key=declared_by_key,
+        )
+
+    fixes_field_invalid = "fixes" in payload and not isinstance(payload["fixes"], list)
+    raw_fixes = _expect_list(payload, "fixes", "fix updates", diagnostics)
+    parsed_fixes: list[FixDelta] = []
+    for idx, raw in enumerate(raw_fixes):
+        prefix = f"fixes[{idx}]"
+        fix, fix_diags = _parse_fix_entry(raw, prefix)
+        if fix_diags:
+            diagnostics.extend(fix_diags)
+            continue
+        assert fix is not None
+        parsed_fixes.append(fix)
+        _validate_fix_links(fix, prefix, snapshot, effective_head, declared_by_key, diagnostics)
+
+    if require_fix and not fixes_field_invalid and not raw_fixes:
+        diagnostics.append(
+            DeltaDiagnostic("fixes", "missing-field", "fix handoff delta must include at least one entry in 'fixes'")
+        )
+
+    wanted = tuple(dict.fromkeys(item for item in expected_findings if isinstance(item, str) and item.strip()))
+    if wanted:
+        named = {fix.finding.casefold() for fix in parsed_fixes}
+        omitted = [item for item in wanted if item.casefold() not in named]
+        if omitted:
+            diagnostics.append(
+                DeltaDiagnostic("fixes", "missing-finding", f"fix delta omits original finding {', '.join(omitted)}")
+            )
+
+    if not diagnostics and not parsed_fixes and not parsed_receipts and not parsed_reused:
+        diagnostics.append(
+            DeltaDiagnostic("delta", "missing-proof", "handoff delta must include at least one fix, receipt, or reused_receipt")
+        )
+
+    delta = (
+        HandoffDelta(
+            version=DELTA_VERSION,
+            fixes=tuple(parsed_fixes),
+            receipts=tuple(parsed_receipts),
+            reused_receipts=tuple(parsed_reused),
+            intent_revision=intent_revision,
+        )
+        if not diagnostics
+        else None
+    )
+    return DeltaValidation(True, delta, tuple(verified), tuple(diagnostics))
+
+
+def _expect_list(
+    payload: Mapping[str, object], key: str, desc: str, diagnostics: list[DeltaDiagnostic]
+) -> list[object]:
+    raw = payload.get(key, [])
+    if isinstance(raw, list):
+        return raw
+    diagnostics.append(DeltaDiagnostic(key, "invalid-field", f"{key!r} must be a list of {desc}"))
+    return []
+
+
+def _claim_receipt_pair(
+    seen: set[tuple[str, str]],
+    object_key: str,
+    requirement_id: str,
+    prefix: str,
+    diagnostics: list[DeltaDiagnostic],
+) -> bool:
+    pair = (object_key, requirement_id)
+    if pair in seen:
+        diagnostics.append(
+            DeltaDiagnostic(f"{prefix}.object_key", "duplicate-receipt", f"duplicate receipt for {object_key!r}")
+        )
+        return False
+    seen.add(pair)
+    return True
+
+
+def _record_verified(
+    receipt: EvidenceReceipt,
+    prefix: str,
+    *,
+    snapshot: IntentSnapshot | None,
+    head: str | None,
+    fetch: Callable[[str], bytes | None] | None,
+    now: int | None,
+    diagnostics: list[DeltaDiagnostic],
+    verified: list[Verification],
+    declared_by_key: dict[str, list[EvidenceReceipt | None]],
+) -> None:
+    check, verify_diags = _verify_delta_receipt(receipt, prefix, snapshot=snapshot, head=head, fetch=fetch, now=now)
+    if verify_diags:
+        diagnostics.extend(verify_diags)
+        declared_by_key.setdefault(receipt.object_key, []).append(None)
+        return
+    if check is not None:
+        verified.append(check)
+    declared_by_key.setdefault(receipt.object_key, []).append(receipt)
+
+
+def _validate_fix_links(
+    fix: FixDelta,
+    prefix: str,
+    snapshot: IntentSnapshot | None,
+    effective_head: str | None,
+    declared_by_key: Mapping[str, list[EvidenceReceipt | None]],
+    diagnostics: list[DeltaDiagnostic],
+) -> None:
+    if fix.intent_revision is not None and snapshot is not None and fix.intent_revision != snapshot.revision:
+        diagnostics.append(
+            DeltaDiagnostic(
+                f"{prefix}.intent_revision",
+                "wrong-revision",
+                f"fix intent_revision {fix.intent_revision} does not match current intent snapshot {snapshot.revision}",
+            )
+        )
+    if fix.result == "pass":
+        if effective_head is not None and not _head_matches(fix.evidence_revision, effective_head):
+            diagnostics.append(
+                DeltaDiagnostic(
+                    f"{prefix}.evidence_revision",
+                    "stale-revision",
+                    f"passing fix evidence_revision {fix.evidence_revision} does not match current head {effective_head}",
+                )
+            )
+        if not fix.receipts:
+            diagnostics.append(
+                DeltaDiagnostic(
+                    f"{prefix}.receipts",
+                    "missing-proof",
+                    f"passing fix for {fix.finding} must reference at least one verified receipt",
+                )
+            )
+    for j, key in enumerate(fix.receipts):
+        declared = declared_by_key.get(key)
+        if not declared:
+            diagnostics.append(
+                DeltaDiagnostic(
+                    f"{prefix}.receipts[{j}]",
+                    "unresolved-receipt",
+                    f"receipt {key!r} is not declared in delta 'receipts' or 'reused_receipts'",
+                )
+            )
+        elif fix.result == "pass" and any(item is None for item in declared):
+            diagnostics.append(
+                DeltaDiagnostic(
+                    f"{prefix}.receipts[{j}]",
+                    "unverified-pass",
+                    f"passing fix for {fix.finding} cannot claim pass with unverified receipt {key!r}",
+                )
+            )
+        elif fix.result == "pass" and any(item.tested_head != fix.evidence_revision for item in declared if item is not None):
+            diagnostics.append(
+                DeltaDiagnostic(
+                    f"{prefix}.receipts[{j}]",
+                    "stale-receipt",
+                    f"receipt {key!r} tested_head does not match fix evidence_revision {fix.evidence_revision}",
+                )
+            )
+
+
+def _split_handoff_body(text: str) -> tuple[str, str | None]:
+    try:
+        handoff = parse_comment(text)
+    except HandoffError:
+        return text, None
+    return handoff.body, handoff.as_dict().get("head")
+
+
+def _extract_delta_section(body: str) -> tuple[list[Token] | None, DeltaDiagnostic | None]:
+    try:
+        tokens = _MARKDOWN.parse(body)
+    except RecursionError:
+        return None, DeltaDiagnostic("delta", "malformed", "handoff markdown is too deeply nested")
+    found: list[Token] | None = None
+    active_start: int | None = None
+    for i, token in enumerate(tokens):
+        if token.type != "heading_open" or token.level != 0 or token.tag not in ("h1", "h2"):
+            continue
+        if active_start is not None:
+            found = tokens[active_start:i]
+            active_start = None
+        title = tokens[i + 1].content.strip().casefold() if i + 1 < len(tokens) and tokens[i + 1].type == "inline" else ""
+        if token.tag == "h2" and title == _DELTA_HEADING:
+            if found is not None:
+                return None, DeltaDiagnostic("delta", "duplicate-section", "handoff has duplicate ## Handoff delta section")
+            close = i + 2 if i + 2 < len(tokens) and tokens[i + 2].type == "heading_close" else i + 1
+            active_start = close + 1
+    if active_start is not None:
+        found = tokens[active_start:]
+    return found, None
+
+
+def _reject_json_constant(constant: str) -> object:
+    raise ValueError(f"invalid JSON constant {constant!r}")
+
+
+def _parse_delta_payload(tokens: list[Token]) -> tuple[dict[str, object] | None, DeltaDiagnostic | None]:
+    fences = [token for token in tokens if token.type == "fence" and token.level == 0]
+    if len(fences) != 1:
+        message = (
+            "## Handoff delta must contain one JSON fenced block"
+            if not fences
+            else f"## Handoff delta must contain exactly one JSON fenced block, found {len(fences)}"
+        )
+        return None, DeltaDiagnostic("delta", "malformed", message)
+    info = fences[0].info.strip().split(None, 1)[0].lower() if fences[0].info.strip() else ""
+    if info not in ("", "json"):
+        return None, DeltaDiagnostic("delta", "malformed", "## Handoff delta fence must be JSON")
+    try:
+        payload = json.loads(fences[0].content, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return None, DeltaDiagnostic("delta", "malformed", "## Handoff delta fence is not valid JSON")
+    if not isinstance(payload, dict):
+        return None, DeltaDiagnostic("delta", "malformed", "## Handoff delta JSON must be an object")
+    return payload, None
+
+
+def _delta_text_problem(value: object, label: str) -> str | None:
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        return f"{label} must be a non-empty single line"
+    if "//" in value or _QUERY_PARAM.search(value) or redact(value) != value:
+        return f"{label} must omit links and credentials"
+    return None
+
+
+def _object_key_problem(value: object) -> str | None:
+    if not isinstance(value, str) or ".." in value or not _OBJECT_KEY.fullmatch(value):
+        return "expected a relative storage object key"
+    for part in value.split("/"):
+        if part == "." or (not _RUN_ID.fullmatch(part) and redact(part) != part):
+            return "invalid storage object key component"
+    return None
+
+
+def _optional_intent_revision(
+    payload: Mapping[str, object],
+    prefix: str,
+    snapshot: IntentSnapshot | None,
+    diagnostics: list[DeltaDiagnostic],
+) -> str | None:
+    raw = payload.get("intent_revision")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not _INTENT_REV.fullmatch(raw):
+        diagnostics.append(
+            DeltaDiagnostic(f"{prefix}.intent_revision", "invalid-field", "intent_revision must be a 16-character hex string")
+        )
+        return None
+    if snapshot is not None and raw != snapshot.revision:
+        diagnostics.append(
+            DeltaDiagnostic(
+                f"{prefix}.intent_revision",
+                "wrong-revision",
+                f"intent_revision {raw} does not match current intent snapshot {snapshot.revision}",
+            )
+        )
+    return raw
+
+
+def _parse_inline_receipt(raw: object, prefix: str) -> tuple[EvidenceReceipt | None, list[DeltaDiagnostic]]:
+    if not isinstance(raw, dict):
+        return None, [DeltaDiagnostic(prefix, "malformed", "receipt entry must be a JSON object")]
+    found: list[DeltaDiagnostic] = []
+    if "version" not in raw:
+        found.append(DeltaDiagnostic(f"{prefix}.version", "missing-field", "missing required receipt field 'version'"))
+    elif type(raw["version"]) is not int or raw["version"] != RECEIPT_VERSION:
+        found.append(
+            DeltaDiagnostic(
+                f"{prefix}.version", "invalid-field", f"unsupported evidence receipt version (expected {RECEIPT_VERSION})"
+            )
+        )
+    for key in sorted(set(raw) - _RECEIPT_KEYS):
+        found.append(DeltaDiagnostic(f"{prefix}.{key}", "invalid-field", f"unknown receipt field {key!r}"))
+    for name in _RECEIPT_REQUIRED_FIELDS:
+        if name not in raw:
+            found.append(DeltaDiagnostic(f"{prefix}.{name}", "missing-field", f"missing required receipt field {name!r}"))
+    for name in ("issue_key", "claim", "observation", "environment"):
+        if name in raw and (problem := _delta_text_problem(raw[name], name)) is not None:
+            found.append(DeltaDiagnostic(f"{prefix}.{name}", "invalid-field", problem))
+    if "object_key" in raw and (problem := _object_key_problem(raw["object_key"])) is not None:
+        found.append(DeltaDiagnostic(f"{prefix}.object_key", "invalid-field", problem))
+    for name, pattern, desc in (
+        ("intent_revision", _INTENT_REV, "16-character hex string"),
+        ("requirement_id", _REQ_ID, "req-<12-hex> identifier"),
+        ("tested_head", _FULL_SHA, "40-character lowercase hex commit SHA"),
+        ("sha256", _SHA256, "64-character lowercase hex SHA-256 digest"),
+    ):
+        if name in raw and (not isinstance(raw[name], str) or not pattern.fullmatch(raw[name])):
+            found.append(DeltaDiagnostic(f"{prefix}.{name}", "invalid-field", f"{name} must be a {desc}"))
+    if "kind" in raw and raw["kind"] not in ("test-result", "screenshot"):
+        found.append(DeltaDiagnostic(f"{prefix}.kind", "invalid-field", "kind must be 'test-result' or 'screenshot'"))
+    if "expires_at" in raw and raw["expires_at"] is not None and type(raw["expires_at"]) is not int:
+        found.append(DeltaDiagnostic(f"{prefix}.expires_at", "invalid-field", "expires_at must be Unix seconds or null"))
+    if found:
+        return None, found
+    try:
+        return read_receipt_record(raw), []
+    except ValueError:
+        return None, [DeltaDiagnostic(prefix, "malformed", "receipt record failed schema validation")]
+
+
+def _parse_reused_receipt(raw: object, prefix: str) -> tuple[ReusedReceiptRef | None, list[DeltaDiagnostic]]:
+    if not isinstance(raw, dict):
+        return None, [DeltaDiagnostic(prefix, "malformed", "reused receipt entry must be a JSON object")]
+    found = [
+        DeltaDiagnostic(f"{prefix}.{key}", "invalid-field", f"unknown reused receipt field {key!r}")
+        for key in sorted(set(raw) - _REUSED_RECEIPT_KEYS)
+    ]
+    if "object_key" not in raw:
+        found.append(DeltaDiagnostic(f"{prefix}.object_key", "missing-field", "missing required reused receipt field 'object_key'"))
+    elif (problem := _object_key_problem(raw["object_key"])) is not None:
+        found.append(DeltaDiagnostic(f"{prefix}.object_key", "invalid-field", problem))
+    for name, pattern, desc, required in (
+        ("sha256", _SHA256, "64-character lowercase hex SHA-256 digest", True),
+        ("requirement_id", _REQ_ID, "req-<12-hex> identifier", True),
+        ("tested_head", _FULL_SHA, "40-character lowercase hex commit SHA", False),
+        ("intent_revision", _INTENT_REV, "16-character hex string", False),
+    ):
+        if name not in raw:
+            if required:
+                found.append(
+                    DeltaDiagnostic(f"{prefix}.{name}", "missing-field", f"missing required reused receipt field {name!r}")
+                )
+        elif raw[name] is not None or required:
+            if not isinstance(raw[name], str) or not pattern.fullmatch(raw[name]):
+                found.append(DeltaDiagnostic(f"{prefix}.{name}", "invalid-field", f"{name} must be a {desc}"))
+    issue_key = raw.get("issue_key")
+    if issue_key is not None and (problem := _delta_text_problem(issue_key, "issue_key")) is not None:
+        found.append(DeltaDiagnostic(f"{prefix}.issue_key", "invalid-field", problem))
+    if found:
+        return None, found
+    return (
+        ReusedReceiptRef(
+            object_key=str(raw["object_key"]),
+            sha256=str(raw["sha256"]),
+            requirement_id=str(raw["requirement_id"]),
+            tested_head=raw.get("tested_head") if isinstance(raw.get("tested_head"), str) else None,
+            intent_revision=raw.get("intent_revision") if isinstance(raw.get("intent_revision"), str) else None,
+            issue_key=issue_key if isinstance(issue_key, str) else None,
+        ),
+        [],
+    )
+
+
+def _freeze_receipt_lookup(
+    known_receipts: ReceiptLookup | None,
+) -> Mapping[str, EvidenceReceipt] | tuple[EvidenceReceipt, ...] | Callable[[str], EvidenceReceipt | None] | None:
+    if known_receipts is None or isinstance(known_receipts, Mapping) or callable(known_receipts):
+        return known_receipts
+    return tuple(known_receipts)
+
+
+def _lookup_reused_receipt(
+    ref: ReusedReceiptRef,
+    lookup: Mapping[str, EvidenceReceipt] | tuple[EvidenceReceipt, ...] | Callable[[str], EvidenceReceipt | None] | None,
+) -> EvidenceReceipt | None:
+    if lookup is None:
+        return None
+    if isinstance(lookup, Mapping):
+        candidate = lookup.get(ref.object_key)
+        return candidate if type(candidate) is EvidenceReceipt else None
+    if callable(lookup):
+        candidate = lookup(ref.object_key)
+        return candidate if type(candidate) is EvidenceReceipt else None
+    fallback: EvidenceReceipt | None = None
+    for item in lookup:
+        if type(item) is not EvidenceReceipt or item.object_key != ref.object_key:
+            continue
+        if item.requirement_id == ref.requirement_id:
+            return item
+        if fallback is None:
+            fallback = item
+    return fallback
+
+
+def _resolve_reused_receipt(
+    ref: ReusedReceiptRef,
+    prefix: str,
+    lookup: Mapping[str, EvidenceReceipt] | tuple[EvidenceReceipt, ...] | Callable[[str], EvidenceReceipt | None] | None,
+) -> tuple[EvidenceReceipt | None, list[DeltaDiagnostic]]:
+    resolved = _lookup_reused_receipt(ref, lookup)
+    if resolved is None:
+        return None, [
+            DeltaDiagnostic(
+                f"{prefix}.object_key", "unresolved-receipt", f"reused receipt {ref.object_key!r} could not be resolved"
+            )
+        ]
+    mismatches = [
+        DeltaDiagnostic(f"{prefix}.{name}", "receipt-mismatch", f"reused receipt {name} does not match resolved receipt")
+        for name in ("object_key", "sha256", "requirement_id", "tested_head", "intent_revision", "issue_key")
+        if (claimed := getattr(ref, name)) is not None and getattr(resolved, name) != claimed
+    ]
+    return (None, mismatches) if mismatches else (resolved, [])
+
+
+def _receipt_metadata_diagnostics(
+    receipt: EvidenceReceipt,
+    prefix: str,
+    *,
+    snapshot: IntentSnapshot | None,
+    head: str | None,
+    now: int | None,
+) -> list[DeltaDiagnostic]:
+    found: list[DeltaDiagnostic] = []
+    if head is not None and not _head_matches(receipt.tested_head, head):
+        found.append(
+            DeltaDiagnostic(
+                f"{prefix}.tested_head",
+                "stale-receipt",
+                f"receipt tested_head {receipt.tested_head} does not match current head {head}",
+            )
+        )
+    if snapshot is not None:
+        if receipt.intent_revision != snapshot.revision:
+            found.append(
+                DeltaDiagnostic(
+                    f"{prefix}.intent_revision",
+                    "wrong-revision",
+                    f"receipt intent_revision {receipt.intent_revision} does not match current intent snapshot {snapshot.revision}",
+                )
+            )
+        if receipt.issue_key != snapshot.issue_key:
+            found.append(
+                DeltaDiagnostic(
+                    f"{prefix}.issue_key",
+                    "wrong-criterion",
+                    f"receipt issue_key {receipt.issue_key!r} does not match snapshot issue {snapshot.issue_key!r}",
+                )
+            )
+        elif not any(req.id == receipt.requirement_id for req in snapshot.requirements):
+            found.append(
+                DeltaDiagnostic(
+                    f"{prefix}.requirement_id",
+                    "wrong-criterion",
+                    f"receipt requirement_id {receipt.requirement_id!r} is not in current intent snapshot",
+                )
+            )
+    if now is not None and receipt.expires_at is not None and now >= receipt.expires_at:
+        found.append(
+            DeltaDiagnostic(
+                f"{prefix}.expires_at", "expired-receipt", f"receipt expired at {receipt.expires_at} (now={now})"
+            )
+        )
+    return found
+
+
+def _verify_delta_receipt(
+    receipt: EvidenceReceipt,
+    prefix: str,
+    *,
+    snapshot: IntentSnapshot | None,
+    head: str | None,
+    fetch: Callable[[str], bytes | None] | None,
+    now: int | None,
+) -> tuple[Verification | None, list[DeltaDiagnostic]]:
+    if snapshot is None or head is None or fetch is None:
+        return None, _receipt_metadata_diagnostics(receipt, prefix, snapshot=snapshot, head=head, now=now)
+    if now is None:
+        if receipt.expires_at is not None:
+            return None, [
+                DeltaDiagnostic(f"{prefix}.expires_at", "expired-receipt", "cannot verify receipt expiry without current timestamp")
+            ]
+        effective_now = 0
+    else:
+        effective_now = now
+    if len(head) != 40 and not _same_head(receipt.tested_head, head):
+        return None, _receipt_metadata_diagnostics(receipt, prefix, snapshot=snapshot, head=head, now=effective_now)
+    target_head = head if len(head) == 40 else receipt.tested_head
+    check = verify_receipt(receipt, snapshot=snapshot, head=target_head, fetch=fetch, now=effective_now)
+    if check.status == "verified":
+        return check, []
+    if check.status == "absent":
+        return None, [
+            DeltaDiagnostic(f"{prefix}.object_key", "absent-artifact", f"receipt artifact {receipt.object_key!r} is absent from storage")
+        ]
+    if check.status == "digest-mismatch":
+        return None, [
+            DeltaDiagnostic(f"{prefix}.sha256", "digest-mismatch", f"receipt artifact {receipt.object_key!r} does not match declared sha256")
+        ]
+    return None, _receipt_metadata_diagnostics(receipt, prefix, snapshot=snapshot, head=head, now=effective_now)
+
+
+def _parse_fix_entry(raw: object, prefix: str) -> tuple[FixDelta | None, list[DeltaDiagnostic]]:
+    if not isinstance(raw, dict):
+        return None, [DeltaDiagnostic(prefix, "invalid-field", "fix entry must be a JSON object")]
+    found = [
+        DeltaDiagnostic(f"{prefix}.{key}", "invalid-field", f"unknown fix field {key!r}")
+        for key in sorted(set(raw) - _FIX_KEYS)
+    ]
+    for name, missing_msg in (
+        ("finding", "fix must name the original finding (e.g. 'f-1')"),
+        ("change", "fix must name the attempted change"),
+    ):
+        if raw.get(name) is None:
+            found.append(DeltaDiagnostic(f"{prefix}.{name}", "missing-field", missing_msg))
+        elif (problem := _delta_text_problem(raw[name], name)) is not None:
+            found.append(DeltaDiagnostic(f"{prefix}.{name}", "invalid-field", problem))
+    if raw.get("result") is None:
+        found.append(
+            DeltaDiagnostic(f"{prefix}.result", "missing-field", "fix must name the result ('pass', 'fail', 'blocked', or 'unverified')")
+        )
+    elif not isinstance(raw["result"], str) or raw["result"] not in FIX_RESULTS:
+        found.append(
+            DeltaDiagnostic(f"{prefix}.result", "invalid-field", "result must be one of 'pass', 'fail', 'blocked', 'unverified'")
+        )
+    if raw.get("evidence_revision") is None:
+        found.append(
+            DeltaDiagnostic(f"{prefix}.evidence_revision", "missing-field", "fix must name the 40-character evidence revision")
+        )
+    elif not isinstance(raw["evidence_revision"], str) or not _FULL_SHA.fullmatch(raw["evidence_revision"]):
+        found.append(
+            DeltaDiagnostic(
+                f"{prefix}.evidence_revision", "invalid-field", "evidence_revision must be a 40-character lowercase hex commit SHA"
+            )
+        )
+    raw_refs = raw.get("receipts")
+    receipt_refs: list[str] = []
+    if raw_refs is not None:
+        if not isinstance(raw_refs, list):
+            found.append(DeltaDiagnostic(f"{prefix}.receipts", "invalid-field", "'receipts' must be a list of receipt object keys"))
+        else:
+            for j, item in enumerate(raw_refs):
+                if (problem := _object_key_problem(item)) is not None:
+                    found.append(DeltaDiagnostic(f"{prefix}.receipts[{j}]", "invalid-field", problem))
+                else:
+                    assert isinstance(item, str)
+                    receipt_refs.append(item)
+    intent_revision = raw.get("intent_revision")
+    if intent_revision is not None and (not isinstance(intent_revision, str) or not _INTENT_REV.fullmatch(intent_revision)):
+        found.append(
+            DeltaDiagnostic(f"{prefix}.intent_revision", "invalid-field", "intent_revision must be a 16-character hex string")
+        )
+    if found:
+        return None, found
+    return (
+        FixDelta(
+            finding=str(raw["finding"]).strip(),
+            change=str(raw["change"]).strip(),
+            result=raw["result"],
+            evidence_revision=str(raw["evidence_revision"]),
+            receipts=tuple(receipt_refs),
+            intent_revision=intent_revision if isinstance(intent_revision, str) else None,
+        ),
+        [],
+    )
+
+
+def _head_matches(full_sha: str, current: str) -> bool:
+    return full_sha == current if len(current) == 40 else _same_head(full_sha, current)
+
+
+def _delta_head_problems(delta: HandoffDelta, pull_sha: str) -> list[str]:
+    found: list[str] = []
+    for i, fix in enumerate(delta.fixes):
+        if fix.result == "pass" and fix.evidence_revision != pull_sha:
+            found.append(
+                f"fixes[{i}].evidence_revision: passing fix evidence_revision {fix.evidence_revision} "
+                f"does not match PR head {pull_sha}"
+            )
+    for i, receipt in enumerate(delta.receipts):
+        if receipt.tested_head != pull_sha:
+            found.append(
+                f"receipts[{i}].tested_head: receipt tested_head {receipt.tested_head} does not match PR head {pull_sha}"
+            )
+    return found
