@@ -443,6 +443,11 @@ def test_record_conflicting_body_same_id_rejected(tmp_path: Path) -> None:
             super().__init__(*args, **kwargs)
             self.rollbacks = 0
 
+        def execute(self, sql: str, parameters=()):  # type: ignore[override]
+            if sql.strip().upper() == "ROLLBACK":
+                self.rollbacks += 1
+            return super().execute(sql, parameters)
+
         def rollback(self) -> None:
             self.rollbacks += 1
             super().rollback()
@@ -507,3 +512,89 @@ def test_record_fails_closed_on_missing_schema_or_open_transaction(tmp_path: Pat
         assert conn.in_transaction
         conn.rollback()
         assert conn.execute("SELECT COUNT(*) FROM knowledge_claims").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "connect_kwargs",
+    [
+        {},
+        {"isolation_level": None},
+        {"autocommit": True},
+    ],
+    ids=["default", "isolation_level_none", "autocommit_true"],
+)
+def test_record_persists_and_rolls_back_across_sqlite_modes(
+    tmp_path: Path, connect_kwargs: dict[str, object]
+) -> None:
+    path, schema = populated_fixture(tmp_path)
+    schema.initialize()
+    in_tx_at_close: list[bool] = []
+
+    class _ModeConnection(sqlite3.Connection):
+        def close(self) -> None:
+            in_tx_at_close.append(self.in_transaction)
+            super().close()
+
+    store = knowledge_store.KnowledgeStore(
+        path,
+        connect=lambda: sqlite3.connect(path, factory=_ModeConnection, **connect_kwargs),
+    )
+    claim = _claim("claim-mode")
+
+    first = store.record(claim)
+    second = store.record(claim)
+    with closing(sqlite3.connect(path)) as check:
+        count = check.execute("SELECT COUNT(*) FROM knowledge_claims").fetchone()[0]
+
+    assert (first, second, count) == (True, False, 1)
+    assert in_tx_at_close == [False, False]
+
+    with pytest.raises(DuplicateClaimError):
+        store.record(_claim("claim-mode", statement="Conflicting statement."))
+    assert in_tx_at_close[-1] is False
+
+    with closing(sqlite3.connect(path)) as check:
+        assert check.execute("SELECT COUNT(*) FROM knowledge_claims").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize(
+    "connect_kwargs",
+    [
+        {},
+        {"isolation_level": None},
+        {"autocommit": True},
+    ],
+    ids=["default", "isolation_level_none", "autocommit_true"],
+)
+def test_migrate_persists_and_rolls_back_across_sqlite_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    connect_kwargs: dict[str, object],
+) -> None:
+    path, _schema = populated_fixture(tmp_path)
+
+    with closing(sqlite3.connect(path, **connect_kwargs)) as conn:
+        assert knowledge_store.upgrade(conn) == knowledge_store.LATEST_VERSION
+        assert not conn.in_transaction
+    with closing(sqlite3.connect(path)) as check:
+        assert knowledge_store.schema_version(check) == knowledge_store.LATEST_VERSION
+
+    with closing(sqlite3.connect(path, **connect_kwargs)) as conn:
+        assert knowledge_store.downgrade(conn, to_version=0) == 0
+        assert not conn.in_transaction
+    with closing(sqlite3.connect(path)) as check:
+        assert knowledge_store.schema_version(check) == 0
+
+    broken = knowledge_store.Migration(
+        version=1,
+        up_sql=(*knowledge_store.MIGRATIONS[0].up_sql, "CREATE TABLE knowledge_claims (x)"),
+        down_sql=knowledge_store.MIGRATIONS[0].down_sql,
+    )
+    monkeypatch.setattr(knowledge_store, "_BY_VERSION", {1: broken})
+    with closing(sqlite3.connect(path, **connect_kwargs)) as conn:
+        with pytest.raises(sqlite3.OperationalError, match="already exists"):
+            knowledge_store.upgrade(conn)
+        assert not conn.in_transaction
+    with closing(sqlite3.connect(path)) as check:
+        assert knowledge_store.schema_version(check) == 0
+        assert knowledge_objects(check) == set()

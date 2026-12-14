@@ -7,7 +7,8 @@ import hashlib
 import json
 import sqlite3
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -235,6 +236,18 @@ def _row_to_claim(row: sqlite3.Row | Mapping[str, Any]) -> KnowledgeClaim:
     )
 
 
+@contextmanager
+def _immediate_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
 class KnowledgeStore:
     def __init__(
         self,
@@ -259,8 +272,7 @@ class KnowledgeStore:
         if conn.in_transaction:
             raise KnowledgeStoreError("commit the open transaction before recording a claim")
         try:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            with _immediate_transaction(conn):
                 version = schema_version(conn)
                 if version != LATEST_VERSION:
                     raise KnowledgeMigrationError(
@@ -272,19 +284,12 @@ class KnowledgeStore:
                 ).fetchone()
                 if existing is not None:
                     if existing[0] == columns["fingerprint"]:
-                        inserted = False
-                    else:
-                        raise DuplicateClaimError(
-                            f"claim_id {claim.claim_id!r} already exists with a different fingerprint"
-                        )
-                else:
-                    cursor = conn.execute(_INSERT_CLAIM_SQL, columns)
-                    inserted = cursor.rowcount == 1
-                conn.commit()
-                return inserted
-            except BaseException:
-                conn.rollback()
-                raise
+                        return False
+                    raise DuplicateClaimError(
+                        f"claim_id {claim.claim_id!r} already exists with a different fingerprint"
+                    )
+                cursor = conn.execute(_INSERT_CLAIM_SQL, columns)
+                return cursor.rowcount == 1
         finally:
             conn.close()
 
@@ -314,16 +319,11 @@ def _migrate(conn: sqlite3.Connection, target: int, *, upward: bool) -> int:
         raise KnowledgeMigrationError(f"version {target} is outside 0..{LATEST_VERSION}")
     current = _checked_version(conn, target, upward=upward)
     while current != target:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with _immediate_transaction(conn):
             current = _checked_version(conn, target, upward=upward)
             if current != target:
                 _step(conn, current, upward=upward)
                 current += 1 if upward else -1
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
     return current
 
 
