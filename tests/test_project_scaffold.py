@@ -237,6 +237,33 @@ def test_the_generated_check_compares_front_matter_values_literally(tmp_path):
     assert _check_exit(root) == 0
 
 
+def _relinear(text: str) -> str:
+    return text.replace("tickets: github", "tickets: linear") + "\n```yaml\ntickets: github\n```\n"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda text: text.replace("\n---\n", "\n--- \n", 1), id="closing-trailing-space"),
+        pytest.param(lambda text: _relinear(text).replace("\n---\n", "\n--- \n", 1), id="closing-trailing-space-relinear"),
+        pytest.param(lambda text: _relinear(text).replace("\n---\n", "\n\t---\r\n", 1), id="closing-tab-cr-relinear"),
+        pytest.param(lambda text: text.replace("---\n", "--- \n", 1), id="opening-trailing-space"),
+        pytest.param(lambda text: text.replace("---\n", " ---\t\n", 1), id="opening-surrounding-space"),
+        pytest.param(lambda text: text.replace("\n", "\r\n"), id="crlf"),
+        pytest.param(lambda text: text.replace("\n---\n", "\n", 1), id="unterminated"),
+    ],
+)
+def test_the_generated_check_agrees_with_strict_parsing_on_delimiters(tmp_path, mutate):
+    write_skeleton(tmp_path, render_skeleton(_manifest()))
+    factory = tmp_path / FACTORY_MD
+    factory.write_bytes(mutate(factory.read_text()).encode())
+
+    config, findings = parse_factory_md(factory.read_bytes().decode(), strict=True)
+    agrees = not findings and config is not None and (config.base_branch, config.tickets) == ("main", "github")
+
+    assert (_check_exit(tmp_path) == 0) == agrees
+
+
 @pytest.mark.parametrize(
     "location",
     ["/home/someone/product.md", "~/product.md", "C:\\Users\\someone\\product.md", "file:///srv/product.md", "../../product.md"],

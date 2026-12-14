@@ -206,7 +206,9 @@ def _check(manifest: ProjectManifest, entry: ManifestRepo) -> str:
     base_line = shlex.quote(_front_line("base_branch", entry.base))
     tickets_line = shlex.quote(_front_line("tickets", manifest.tracker.kind))
     return _script_header(manifest, entry) + (
-        f"FRONT=$(awk 'NR == 1 {{ if ($0 != \"---\") exit 1; next }} $0 == \"---\" {{ exit }} {{ print }}' {FACTORY_MD})\n"
+        "FRONT=$(awk '{ sub(/\\r$/, \"\"); mark = $0; gsub(/^[ \\t\\r\\v\\f]+|[ \\t\\r\\v\\f]+$/, \"\", mark) } "
+        'NR == 1 { if (mark != "---") exit 1; next } mark == "---" { closed = 1; exit } { print } '
+        f"END {{ if (!closed) exit 1 }}' {FACTORY_MD})\n"
         f'printf "%s\\n" "$FRONT" | grep -qxF {base_line}\n'
         f'printf "%s\\n" "$FRONT" | grep -qxF {tickets_line}\n'
         'echo "check: factory.md matches base $BASE_BRANCH and tracker $TRACKER"\n'
