@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import getpass
 import os
 import re
 import shutil
@@ -27,6 +28,14 @@ ANCHOR = re.compile(
 class Proc(NamedTuple):
     pid: int
     pgid: int
+    command: str
+
+
+class Orphan(NamedTuple):
+    pid: int
+    ppid: int
+    uid: int
+    etime: str
     command: str
 
 
@@ -75,6 +84,52 @@ def processes() -> list[Proc]:
         pid, pgid, stat, command = (line.split(None, 3) + ["", ""])[:4]
         if not stat.startswith("Z"):
             found.append(Proc(int(pid), int(pgid), command))
+    return found
+
+
+def orphans() -> list[Orphan]:
+    """Every process but zombies with its parent, owner and elapsed time, empty where `ps` is denied."""
+    ps = shutil.which("ps", path=SYSTEM_PATH) or "ps"
+    try:
+        listing = subprocess.run(
+            [ps, "-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "uid=", "-o", "etime=", "-o", "stat=",
+             "-o", "command="],
+            capture_output=True, text=True, check=True,
+        ).stdout
+    except PermissionError:
+        return []
+    found = []
+    for line in listing.splitlines():
+        pid, ppid, uid, etime, stat, command = (line.split(None, 5) + ["", ""])[:6]
+        if not stat.startswith("Z"):
+            found.append(Orphan(int(pid), int(ppid), int(uid), etime, command))
+    return found
+
+
+def seconds(etime: str) -> int:
+    """`ps` elapsed time, `[[dd-]hh:]mm:ss`, in seconds."""
+    days, _, clock = etime.rpartition("-")
+    total = 0
+    for part in clock.split(":"):
+        total = total * 60 + int(part)
+    return int(days or 0) * 86400 + total
+
+
+def sweep_stale_orphans(basetemp: Path, min_age: int = 3600) -> list[Orphan]:
+    """Kill this user's orphans older than min_age that name an earlier session's `pytest-of-<user>/pytest-N`.
+
+    A run killed mid-test leaves its reparented processes behind; nothing else reaps them.
+    """
+    session = next((path for path in (basetemp, *basetemp.parents) if re.fullmatch(r"pytest-\d+", path.name)),
+                   basetemp)
+    own = re.compile(rf"(?:^|[\s=])(\S*/pytest-of-{re.escape(getpass.getuser())}/pytest-\d+)(?=/|\s|$)")
+    found = []
+    for proc in orphans():
+        if proc.ppid == 1 and proc.uid == os.getuid() and seconds(proc.etime) > min_age:
+            named = {os.path.realpath(path) for path in own.findall(proc.command)}
+            if named and os.path.realpath(session) not in named:
+                found.append(proc)
+    kill((), (proc.pid for proc in found))
     return found
 
 
