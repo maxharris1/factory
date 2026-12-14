@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import subprocess
+from threading import Barrier
 from types import MappingProxyType
 
 import pytest
@@ -22,6 +25,7 @@ from lib.commands.knowledge import (
     authorize_caller,
     build_scoped_query,
     inspect_knowledge,
+    supersede_knowledge,
 )
 from lib.dispatch.decisions import Decision
 from lib.factory_md import parse_factory_md
@@ -1127,3 +1131,169 @@ def test_inspect_guidance_translates_git_subprocess_and_os_errors(
     assert info.value.code == "guidance-unavailable"
     assert str(checkout) not in info.value.message
     assert "git" not in info.value.message
+
+
+@pytest.mark.parametrize("observation", [False, True])
+def test_supersede_records_prior_value_reason_and_provenance(tmp_path: Path, observation: bool):
+    scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web")
+    prior = _claim("policy", ClaimScope.for_project(scoped.project_id))
+    if observation:
+        prior = replace(
+            prior, statement="Observed " + "x" * 3000, authority=ClaimAuthority.CODE_OBSERVATION,
+            source=ClaimSource("code_observation", "claude-bot", "scan", T0),
+        )
+    store = _store(tmp_path, prior)
+    before, = inspect_knowledge(scoped, store, now=T1).claims
+    url = "https://github.com/acme/web/issues/42"
+    edit = supersede_knowledge(
+        scoped, store, claim_id=prior.claim_id, expected_fingerprint=before.fingerprint, expected_version=1,
+        statement="Require review.", reason="Policy changed.", ref="issue:42", url=url, now=T2,
+    )
+
+    record = edit.record
+    assert edit.project_id == scoped.project_id
+    assert edit.prior == prior
+    assert edit.prior_fingerprint == before.fingerprint
+    assert edit.record_fingerprint == claim_fingerprint(record)
+    assert edit.target_state is ClaimState.SUPERSEDED
+    assert not edit.human_review_required
+    assert (record.scope, record.claim_key, record.statement) == (prior.scope, prior.claim_key, "Require review.")
+    assert record.authority is (ClaimAuthority.VERIFIED_FACT if observation else prior.authority)
+    assert record.revision == replace(prior.revision, version=2)
+    assert record.source == ClaimSource("human_decision", "maxharris1", "issue:42", T2, url)
+    assert record.supersedes == (prior.claim_id,)
+    evidence, = record.evidence
+    assert (evidence.kind, evidence.locator) == ("decision_record", "knowledge:policy@v1")
+    assert evidence.digest == f"sha256:{before.fingerprint}"
+    assert evidence.observed_at == T2
+    assert evidence.summary.startswith(f"Prior: {prior.statement[:40]}")
+    assert evidence.summary.endswith(" | Reason: Policy changed.")
+    assert len(evidence.summary) <= 1024
+
+    current, history = inspect_knowledge(scoped, store, now=T2, include_superseded=True).claims
+    assert current.status == "current" and current.claim == record
+    assert current.why_current.supersedes == (prior.claim_id,)
+    assert history.claim == replace(prior, state=ClaimState.SUPERSEDED, superseded_by=record.claim_id)
+    with closing(sqlite3.connect(store.path)) as conn:
+        fingerprints = dict(conn.execute("SELECT claim_id, fingerprint FROM knowledge_claims"))
+    assert fingerprints == {item.claim.claim_id: claim_fingerprint(item.claim) for item in (current, history)}
+
+
+@pytest.fixture
+def correction(tmp_path: Path):
+    scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web")
+    prior = _claim("policy", ClaimScope.for_project(scoped.project_id))
+    store = _store(tmp_path, prior)
+    before, = inspect_knowledge(scoped, store, now=T1).claims
+    return scoped, store, dict(
+        claim_id=prior.claim_id, expected_fingerprint=before.fingerprint,
+        statement="Require review.", reason="Policy changed.", ref="issue:42", now=T2,
+    )
+
+
+def _snapshot(store: KnowledgeStore):
+    with closing(sqlite3.connect(store.path)) as conn:
+        return conn.execute("SELECT * FROM knowledge_claims ORDER BY claim_id").fetchall()
+
+
+def test_stale_simultaneous_edit_is_refused_without_writes(correction):
+    scoped, store, args = correction
+    peer = build_scoped_query(_config(), caller="linear:op-1", repo="acme/web")
+    driver = build_scoped_query(_config(), caller="driver-user", role="driver", repo="acme/web")
+    other, = inspect_knowledge(peer, store, now=T1).claims
+    original = _snapshot(store)
+    _refused("untrusted-caller", supersede_knowledge, driver, store, **args)
+    assert _snapshot(store) == original
+    _refused("stale-edit", supersede_knowledge, scoped, store, **args, expected_version=2)
+    assert _snapshot(store) == original
+    _refused("stale-edit", supersede_knowledge, scoped, store, **(args | {"expected_fingerprint": "0" * 64}))
+    assert _snapshot(store) == original
+
+    supersede_knowledge(scoped, store, **args)
+    committed = _snapshot(store)
+    args.update(expected_fingerprint=other.fingerprint, statement="Peer correction.")
+    _refused("stale-edit", supersede_knowledge, peer, store, **args)
+    assert _snapshot(store) == committed
+
+
+def test_concurrent_writers_exactly_one_wins(correction):
+    scoped, store, args = correction
+    start = Barrier(6, timeout=10)
+
+    def write(i):
+        start.wait()
+        try:
+            supersede_knowledge(scoped, store, **(args | {"statement": f"Correction {i}"}))
+        except KnowledgeCommandError as exc:
+            return exc.code
+        return "ok"
+
+    with ThreadPoolExecutor(max_workers=start.parties) as pool:
+        outcomes = list(pool.map(write, range(start.parties)))
+    assert sorted(outcomes) == ["ok"] + ["stale-edit"] * 5
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute("SELECT state FROM knowledge_claims ORDER BY state").fetchall() == [
+            ("active",), ("superseded",),
+        ]
+
+
+@pytest.mark.parametrize("operation", ["UPDATE", "INSERT"])
+def test_supersede_rolls_back_if_write_is_ignored(correction, operation):
+    scoped, store, args = correction
+    with closing(sqlite3.connect(store.path)) as conn:
+        conn.execute(f"CREATE TRIGGER skip BEFORE {operation} ON knowledge_claims BEGIN SELECT RAISE(IGNORE); END")
+    original = _snapshot(store)
+    _refused("stale-edit", supersede_knowledge, scoped, store, **args)
+    assert _snapshot(store) == original
+
+
+def test_supersede_refuses_invalid_or_unavailable_edits(correction, tmp_path: Path):
+    scoped, store, args = correction
+    missing = KnowledgeStore(tmp_path / "missing.sqlite")
+    _refused("invalid-edit", supersede_knowledge, scoped, missing, **args, expected_version=True)
+    _refused("invalid-edit", supersede_knowledge, scoped, missing, **(args | {"reason": " "}))
+    _refused("foreign-project", supersede_knowledge, replace(scoped, repo=None), missing, **args)
+    _refused("store-unavailable", supersede_knowledge, scoped, missing, **args)
+    assert not missing.path.exists()
+    missing.path.touch()
+    _refused("schema-mismatch", supersede_knowledge, scoped, missing, **args)
+
+    foreign = build_scoped_query(_config(), caller="maxharris1", repo="other/web")
+    original = _snapshot(store)
+    for query, cid in ((foreign, "policy"), (scoped, "absent")):
+        with pytest.raises(KnowledgeCommandError) as error:
+            supersede_knowledge(query, store, **(args | {"claim_id": cid}))
+        assert error.value.code == "claim-unavailable"
+        assert str(error.value) == "claim is not available in this scope"
+    assert _snapshot(store) == original
+
+
+def test_supersede_preserves_caller_transaction(correction):
+    scoped, store, args = correction
+    with closing(sqlite3.connect(store.path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        injected = KnowledgeStore(store.path, connect=lambda: conn)
+        _refused("store-unavailable", supersede_knowledge, scoped, injected, **args)
+        assert conn.in_transaction
+        conn.rollback()
+
+
+def test_supersede_respects_hidden_lineage(tmp_path: Path):
+    private = build_scoped_query(_config(), caller="maxharris1", repo="acme/web")
+    public = build_scoped_query(_config(), caller="maxharris1", repo="other/web", include_global=True)
+    prior, successor = supersede_claim(
+        _claim("private", ClaimScope.for_project(private.project_id)), _claim("shared", ClaimScope.for_global())
+    )
+    store = _store(tmp_path, prior, successor)
+    args = dict(statement="Updated", reason="Policy changed", ref="issue:42", now=T2)
+    hidden, = inspect_knowledge(private, store, now=T1).claims
+    _refused(
+        "stale-edit", supersede_knowledge, private, store, claim_id=prior.claim_id,
+        expected_fingerprint=hidden.fingerprint, **args,
+    )
+    visible, = inspect_knowledge(public, store, now=T1).claims
+    edit = supersede_knowledge(
+        public, store, claim_id=successor.claim_id, expected_fingerprint=visible.fingerprint, **args,
+    )
+    assert edit.prior == visible.claim
+    assert edit.prior_fingerprint == claim_fingerprint(successor)
