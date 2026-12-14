@@ -1,10 +1,7 @@
 """Requested and executed routes for each attempt on one project's frozen cohort.
 
-Offline and read-only: the eligible work and its attempts come from the
-#5300 cohort export, and each attempt is joined by job id to its recorded
-routing (with routing.sample), job_exposure and job_telemetry rows. A field
-nothing recorded stays unknown; execution is never inferred from the queued
-recipient, a bot name or intake.
+Execution comes only from job_exposure and job_telemetry rows, never from the
+queued recipient, a bot name or intake; anything unrecorded stays unknown.
 """
 
 from __future__ import annotations
