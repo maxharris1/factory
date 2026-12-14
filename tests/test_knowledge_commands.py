@@ -51,7 +51,7 @@ from lib.knowledge_claims import (
 )
 from lib.knowledge_store import KnowledgeStore, claim_fingerprint, downgrade, upgrade
 from lib.orch_yml import GitHubApp, GitHubApps, OrchConfig, Project
-from lib.project_identity import ProjectIdentityRegistry, RepoKey, default_project_id, project_id
+from lib.project_identity import ProjectIdentityRegistry, RepoBinding, RepoKey, default_project_id, project_id
 from lib.project_manifest import ProjectManifest, TrustedSettings, validate_manifest
 from lib.project_rules import FactoryRead
 from lib.queue import SQLiteJobQueue
@@ -1762,6 +1762,68 @@ def _policy_case_setup(tmp_path: Path, case: str):
             base_edit | {"authority": ClaimAuthority.APPROVED_INTENT, "base_revision": "abcdef1234567"},
             "claim-unavailable",
         )
+    if case == "project-only-untrusted-ref":
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=reg)
+        target = _claim(
+            "t",
+            ClaimScope.for_project(alpha),
+            claim_key="policy.gate",
+            revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="feature"),
+        )
+        return project_op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "project-only-missing-ref":
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=reg)
+        target = _claim(
+            "t",
+            ClaimScope.for_project(alpha),
+            claim_key="policy.gate",
+            revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref=None),
+        )
+        return project_op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "project-only-ambiguous-trusted-ref":
+        split_reg = (
+            ProjectIdentityRegistry.empty()
+            .register_project("proj-alpha")
+            .bind_repo("proj-alpha", "acme/web", trusted_ref="main", repo_id="gh-100")
+            .bind_repo("proj-alpha", "acme/api", trusted_ref="dev", repo_id="gh-101")
+        )
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=split_reg)
+        target = _claim("t", ClaimScope.for_project(alpha), claim_key="policy.gate")
+        return project_op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "project-only-mixed-unset-trusted-ref":
+        mixed_reg = (
+            ProjectIdentityRegistry.empty()
+            .register_project("proj-alpha")
+            .bind_repo("proj-alpha", "acme/web", trusted_ref="main", repo_id="gh-100")
+            .bind_repo("proj-alpha", "acme/api", trusted_ref=None, repo_id="gh-101")
+        )
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=mixed_reg)
+        target = _claim("t", ClaimScope.for_project(alpha), claim_key="policy.gate")
+        return project_op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "project-only-no-repos":
+        empty_reg = ProjectIdentityRegistry.empty().register_project("proj-alpha")
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=empty_reg)
+        target = _claim("t", ClaimScope.for_project(alpha), claim_key="policy.gate")
+        return project_op, target, base_edit | {"base_revision": "abcdef1234567"}, "unsupported-policy-change"
+    if case == "project-only-elevate-untrusted-ref":
+        project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=reg)
+        target = _unprotected_claim(
+            "t",
+            ClaimScope.for_project(alpha),
+            revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="feature"),
+        )
+        backing = ClaimEvidence(kind="test_run", locator="tests/test_deploy.py::test_gate", summary="verified")
+        return (
+            project_op,
+            target,
+            base_edit
+            | {
+                "authority": ClaimAuthority.APPROVED_INTENT,
+                "base_revision": "abcdef1234567",
+                "supporting_evidence": (backing,),
+            },
+            "unsupported-policy-change",
+        )
     raise AssertionError(f"unknown case {case}")
 
 
@@ -1784,6 +1846,12 @@ def _policy_case_setup(tmp_path: Path, case: str):
         "personal-to-other-owner",
         "driver-promotion",
         "foreign-project-promote",
+        "project-only-untrusted-ref",
+        "project-only-missing-ref",
+        "project-only-ambiguous-trusted-ref",
+        "project-only-mixed-unset-trusted-ref",
+        "project-only-no-repos",
+        "project-only-elevate-untrusted-ref",
     ],
 )
 def test_unsupported_policy_change_refusals(tmp_path: Path, case: str):
@@ -1843,6 +1911,102 @@ def test_protected_supersede_requires_review_and_records_reasons(tmp_path: Path)
     evidence, = edit.record.evidence
     assert evidence.summary.endswith(f" | Protected: {','.join(expected)}")
     assert len(evidence.summary) <= 1024
+
+
+def test_project_only_protected_supersede_and_direct_validate_guards(tmp_path: Path):
+    reg = _multi_repo_registry()
+    alpha = project_id("proj-alpha")
+    beta = project_id("proj-beta")
+    project_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=reg)
+    repo_op = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+    target = _claim("gate", ClaimScope.for_project(alpha), claim_key="policy.gate")
+    store = _store(tmp_path, target)
+
+    edit = supersede_knowledge(
+        project_op,
+        store,
+        claim_id=target.claim_id,
+        expected_fingerprint=claim_fingerprint(target),
+        statement="Require two approvals.",
+        reason="Project-wide update on trusted ref.",
+        ref="pr:5490",
+        now=T2,
+        base_revision="abcdef1234567",
+    )
+    assert edit.target_state is ClaimState.SUPERSEDED
+    assert edit.human_review_required is True
+    assert edit.protected_reasons == ("approved-doc", "approved-intent", "protected-key:policy.")
+
+    untrusted_target = replace(target, revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="feature"))
+    _refused(
+        "unsupported-policy-change",
+        validate_policy_change,
+        repo_op,
+        None,
+        untrusted_target,
+        base_revision="abcdef1234567",
+    )
+    _refused(
+        "unsupported-policy-change",
+        validate_policy_change,
+        repo_op,
+        reg.resolve_binding("other/web"),
+        target,
+        base_revision="abcdef1234567",
+    )
+    forged = RepoBinding(project_id=alpha, repo="acme/web", trusted_ref="feature", repo_id="gh-100")
+    _refused(
+        "unsupported-policy-change",
+        validate_policy_change,
+        repo_op,
+        forged,
+        untrusted_target,
+        base_revision="abcdef1234567",
+    )
+    _refused(
+        "unsupported-policy-change",
+        validate_policy_change,
+        repo_op,
+        reg.resolve_binding("acme/web"),
+        _claim("foreign", ClaimScope.for_project(beta), claim_key="policy.gate"),
+        base_revision="abcdef1234567",
+    )
+    split_reg = (
+        ProjectIdentityRegistry.empty()
+        .register_project("proj-alpha")
+        .bind_repo("proj-alpha", "acme/web", trusted_ref="main", repo_id="gh-100")
+        .bind_repo("proj-alpha", "acme/api", trusted_ref="dev", repo_id="gh-101")
+    )
+    split_op = build_scoped_query(_config(), caller="maxharris1", project_id="proj-alpha", registry=split_reg)
+    api_key = split_reg.resolve_binding("acme/api").repo_key
+    api_target = _claim(
+        "api-gate",
+        ClaimScope.for_project(alpha, repo_key=api_key),
+        claim_key="policy.gate",
+        revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="main"),
+    )
+    _refused(
+        "unsupported-policy-change",
+        validate_policy_change,
+        split_op,
+        None,
+        api_target,
+        base_revision="abcdef1234567",
+    )
+    assert validate_policy_change(
+        split_op,
+        None,
+        replace(api_target, revision=ClaimRevision(version=1, git_sha="abcdef1234567", ref="dev")),
+        base_revision="abcdef1234567",
+    ) == ("approved-doc", "approved-intent", "protected-key:policy.")
+    _refused(
+        "invalid-edit",
+        validate_policy_change,
+        repo_op,
+        "acme/web",
+        target,
+        base_revision="abcdef1234567",
+    )
 
 
 def test_backed_elevation_succeeds(tmp_path: Path):

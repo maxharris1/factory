@@ -249,7 +249,7 @@ def _protection_reasons(
 
 
 def assess_policy_protection(claim: KnowledgeClaim) -> PolicyProtection:
-    """Return sorted protection reason tokens for a claim; empty means unprotected."""
+    """Return sorted protection reason tokens; key namespaces use dotted prefixes plus rule_engine."""
     return _protection_reasons(claim.authority, claim.source.kind, claim.scope, claim.claim_key)
 
 
@@ -275,23 +275,74 @@ def _check_requested_scope(scoped: ScopedKnowledgeQuery, scope: ClaimScope | Non
         raise _unsupported_policy_change()
 
 
-def validate_policy_change(
+def _validate_policy_inputs(
     scoped: ScopedKnowledgeQuery,
-    binding: RepoBinding | None,
-    target: KnowledgeClaim,
-    *,
-    authority: ClaimAuthority | None = None,
-    scope: ClaimScope | None = None,
-    base_revision: str | None = None,
-    supporting_evidence: Sequence[ClaimEvidence] = (),
-) -> PolicyProtection:
-    """Validate a policy promotion or supersession and return combined protection reasons."""
-    if not isinstance(scoped, ScopedKnowledgeQuery) or scoped.caller.role != "operator":
-        raise _untrusted()
+    authority: ClaimAuthority | None,
+    scope: ClaimScope | None,
+    supporting_evidence: Sequence[ClaimEvidence],
+) -> tuple[ClaimEvidence, ...]:
     if authority is not None and not isinstance(authority, ClaimAuthority):
         raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid")
     extra_evidence = _normalize_supporting_evidence(supporting_evidence)
     _check_requested_scope(scoped, scope)
+    return extra_evidence
+
+
+def _resolve_policy_bindings(
+    scoped: ScopedKnowledgeQuery,
+    binding: RepoBinding | None,
+    target: KnowledgeClaim,
+) -> tuple[RepoBinding, ...]:
+    if binding is not None:
+        try:
+            registered = scoped.registry.resolve_binding(binding.normalized_repo)
+        except ProjectIdentityError as exc:
+            raise _unsupported_policy_change() from exc
+        if (
+            registered != binding
+            or binding.project_id != scoped.project_id
+            or (scoped.repo is not None and binding.normalized_repo != scoped.repo)
+            or (target.scope.repo_key is not None and binding.repo_key != target.scope.repo_key)
+        ):
+            raise _unsupported_policy_change()
+        return (binding,)
+
+    if scoped.repo is not None:
+        try:
+            resolved = scoped.registry.resolve_binding(scoped.repo)
+        except ProjectIdentityError as exc:
+            raise _unsupported_policy_change() from exc
+        if resolved.project_id != scoped.project_id or (
+            target.scope.repo_key is not None and resolved.repo_key != target.scope.repo_key
+        ):
+            raise _unsupported_policy_change()
+        return (resolved,)
+
+    project = scoped.registry.get_project(scoped.project_id)
+    if project is None or not project.repos:
+        raise _unsupported_policy_change()
+    if target.scope.repo_key is not None:
+        matched = tuple(item for item in project.repos if item.repo_key == target.scope.repo_key)
+        if not matched:
+            raise _unsupported_policy_change()
+        return matched
+    return project.repos
+
+
+def _validate_policy_change(
+    scoped: ScopedKnowledgeQuery,
+    binding: RepoBinding | None,
+    target: KnowledgeClaim,
+    *,
+    authority: ClaimAuthority | None,
+    scope: ClaimScope | None,
+    base_revision: str | None,
+    extra_evidence: tuple[ClaimEvidence, ...],
+) -> PolicyProtection:
+    if binding is not None and not isinstance(binding, RepoBinding):
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid")
+    if target.scope.project_id is not None and target.scope.project_id != scoped.project_id:
+        raise _unsupported_policy_change()
 
     next_scope = target.scope if scope is None else scope
     if target.scope.kind == "personal" and (
@@ -307,14 +358,19 @@ def validate_policy_change(
         )
     )
 
-    if reasons and (
-        not isinstance(base_revision, str)
-        or _GIT_SHA.fullmatch(base_revision) is None
-        or target.revision.git_sha is None
-        or base_revision.casefold() != target.revision.git_sha.casefold()
-        or (binding is not None and binding.trusted_ref is not None and target.revision.ref != binding.trusted_ref)
-    ):
-        raise _unsupported_policy_change()
+    if reasons:
+        if (
+            not isinstance(base_revision, str)
+            or _GIT_SHA.fullmatch(base_revision) is None
+            or target.revision.git_sha is None
+            or base_revision.casefold() != target.revision.git_sha.casefold()
+        ):
+            raise _unsupported_policy_change()
+        bindings = _resolve_policy_bindings(scoped, binding, target)
+        if any(item.trusted_ref is not None for item in bindings) and any(
+            item.trusted_ref != target.revision.ref for item in bindings
+        ):
+            raise _unsupported_policy_change()
 
     elevates_to_policy = (
         next_authority.rank > target.authority.rank and next_authority is ClaimAuthority.APPROVED_INTENT
@@ -326,6 +382,34 @@ def validate_policy_change(
         raise _unsupported_policy_change()
 
     return reasons
+
+
+def validate_policy_change(
+    scoped: ScopedKnowledgeQuery,
+    binding: RepoBinding | None,
+    target: KnowledgeClaim,
+    *,
+    authority: ClaimAuthority | None = None,
+    scope: ClaimScope | None = None,
+    base_revision: str | None = None,
+    supporting_evidence: Sequence[ClaimEvidence] = (),
+) -> PolicyProtection:
+    """Validate a policy promotion or supersession and return combined protection reasons.
+
+    Protected targets without a git_sha anchor (e.g. ref-only ticket-decision claims) fail closed.
+    """
+    if not isinstance(scoped, ScopedKnowledgeQuery) or scoped.caller.role != "operator":
+        raise _untrusted()
+    extra_evidence = _validate_policy_inputs(scoped, authority, scope, supporting_evidence)
+    return _validate_policy_change(
+        scoped,
+        binding,
+        target,
+        authority=authority,
+        scope=scope,
+        base_revision=base_revision,
+        extra_evidence=extra_evidence,
+    )
 
 
 def _eligibility(config: OrchConfig, caller: str) -> tuple[
@@ -925,23 +1009,19 @@ def supersede_knowledge(
     if not isinstance(scoped, ScopedKnowledgeQuery) or scoped.caller.role != "operator":
         raise _untrusted()
     statement, reason, ref, url = _edit_text(statement, reason, ref, url)
-    if authority is not None and not isinstance(authority, ClaimAuthority):
-        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid")
-    extra_evidence = _normalize_supporting_evidence(supporting_evidence)
-    _check_requested_scope(scoped, scope)
+    extra_evidence = _validate_policy_inputs(scoped, authority, scope, supporting_evidence)
 
     def build(
         target: KnowledgeClaim, prior_fp: str, edit_now: datetime,
     ) -> tuple[KnowledgeClaim, KnowledgeClaim, bool, PolicyProtection]:
-        binding = scoped.registry.resolve_binding(scoped.repo) if scoped.repo is not None else None
-        protected_reasons = validate_policy_change(
+        protected_reasons = _validate_policy_change(
             scoped,
-            binding,
+            None,
             target,
             authority=authority,
             scope=scope,
             base_revision=base_revision,
-            supporting_evidence=extra_evidence,
+            extra_evidence=extra_evidence,
         )
         source, provenance = _provenance(
             scoped, target, prior_fp, edit_now, reason=reason, ref=ref, url=url,
