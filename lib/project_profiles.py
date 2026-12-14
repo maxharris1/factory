@@ -42,10 +42,11 @@ echo "setup: the example app uses only the python3 standard library"
 _WEB_SERVER = '''\
 import html
 import json
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
-ITEMS = Path(__file__).resolve().parent.parent / "fixtures" / "items.json"
+ITEMS = Path(__file__).resolve().parent.parent / "var" / "items.json"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -55,19 +56,40 @@ class Handler(BaseHTTPRequestHandler):
             return
         items = json.loads(ITEMS.read_text(encoding="utf-8"))
         rows = "".join(f"<li>{html.escape(item['name'])}</li>" for item in items)
-        body = f"<!doctype html>\\n<title>Items</title>\\n<ul>{rows}</ul>\\n".encode()
+        body = (
+            f"<!doctype html>\\n<title>Items</title>\\n<ul>{rows}</ul>\\n"
+            '<form method="post" action="/items">'
+            '<label>Item <input name="name" required></label><button>Add</button></form>'
+        ).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self):
+        if self.path != "/items":
+            self.send_error(404)
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        fields = parse_qs(self.rfile.read(length).decode())
+        name = fields.get("name", [""])[0].strip()
+        if not name:
+            self.send_error(400, "Enter an item name")
+            return
+        items = json.loads(ITEMS.read_text(encoding="utf-8"))
+        items.append({"name": name})
+        ITEMS.write_text(json.dumps(items, indent=2) + "\\n", encoding="utf-8")
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.end_headers()
+
     def log_message(self, format, *args):
         pass
 
 
 def make_server(port=8000):
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return HTTPServer(("127.0.0.1", port), Handler)
 
 
 if __name__ == "__main__":
@@ -81,12 +103,22 @@ _WEB_ITEMS = """\
 ]
 """
 
+_RESET_FIXTURES = """\
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p var
+cp fixtures/items.json var/items.json
+"""
+
 _WEB_SMOKE = '''\
 import html
 import json
+import subprocess
 import sys
 import threading
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -94,19 +126,56 @@ sys.path.insert(0, str(ROOT))
 
 from app.server import make_server  # noqa: E402
 
-items = json.loads((ROOT / "fixtures" / "items.json").read_text(encoding="utf-8"))
-server = make_server(port=0)
-threading.Thread(target=server.serve_forever, daemon=True).start()
-try:
-    url = f"http://127.0.0.1:{server.server_address[1]}/"
+
+@contextmanager
+def running_app():
+    subprocess.run([ROOT / "scripts/reset-fixtures.sh"], check=True)
+    with make_server(port=0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}/"
+        finally:
+            server.shutdown()
+
+
+def check_seeded_items(url):
+    items = json.loads((ROOT / "fixtures" / "items.json").read_text(encoding="utf-8"))
     with urllib.request.urlopen(url, timeout=10) as response:
         page = response.read().decode()
-finally:
-    server.shutdown()
-missing = [item["name"] for item in items if f"<li>{html.escape(item['name'])}</li>" not in page]
-if not items or missing:
-    sys.exit(f"smoke: GET / is missing seeded items {missing or 'because fixtures/items.json is empty'}")
-print(f"smoke: GET / listed {len(items)} seeded items")
+    missing = [item["name"] for item in items if f"<li>{html.escape(item['name'])}</li>" not in page]
+    if not items or missing:
+        sys.exit(f"smoke: GET / is missing seeded items {missing or 'because fixtures/items.json is empty'}")
+    print(f"smoke: GET / listed {len(items)} seeded items")
+    return page
+
+
+if __name__ == "__main__":
+    with running_app() as url:
+        check_seeded_items(url)
+'''
+
+_WEB_JOURNEY = '''\
+import html
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+from smoke import check_seeded_items, running_app
+
+with running_app() as url:
+    before = check_seeded_items(url)
+    name = "Tea & Coffee"
+    data = urllib.parse.urlencode({"name": name}).encode()
+    with urllib.request.urlopen(url + "items", data=data, timeout=10) as response:
+        if response.url != url:
+            sys.exit("journey: expected POST /items to redirect to the list")
+        after = response.read().decode()
+    row = f"<li>{html.escape(name)}</li>"
+    if after.count(row) != before.count(row) + 1:
+        sys.exit(f"journey: expected one new row for {name}")
+    print(f"journey: added {name}")
 '''
 
 _CLI = '''\
@@ -168,16 +237,23 @@ PROFILES: dict[str, Profile] = {
             verification=(
                 "`python3 scripts/smoke.py` starts `app/server.py` on a free local port and checks "
                 "that `GET /` lists every seeded item.",
+                "`python3 journeys/first-journey.py` runs the smoke check, adds Tea & Coffee "
+                "through the item form and checks the updated list.",
             ),
-            fixtures=("`fixtures/items.json` seeds the items the page lists.",),
+            fixtures=(
+                "`scripts/reset-fixtures.sh` replaces `var/items.json` with the seed from `fixtures/items.json`.",
+                "The smoke check and first journey reset the items before starting the server.",
+            ),
             files=(
                 SkeletonFile("app/__init__.py", ""),
                 SkeletonFile("app/server.py", _WEB_SERVER),
                 SkeletonFile("fixtures/items.json", _WEB_ITEMS),
+                SkeletonFile("scripts/reset-fixtures.sh", _RESET_FIXTURES, executable=True),
                 SkeletonFile("scripts/smoke.py", _WEB_SMOKE),
+                SkeletonFile("journeys/first-journey.py", _WEB_JOURNEY),
             ),
-            setup_steps=_STDLIB_ONLY,
-            check_steps="python3 scripts/smoke.py\n",
+            setup_steps=_STDLIB_ONLY + "[ -f var/items.json ] || scripts/reset-fixtures.sh\n",
+            check_steps="python3 journeys/first-journey.py\n",
         ),
         Profile(
             name="content",
@@ -205,7 +281,7 @@ PROFILES: dict[str, Profile] = {
         ),
         Profile(
             name="python",
-            summary="A Python command-line tool or library checked without a browser.",
+            summary="A Python command-line tool or library with unit tests and a CLI smoke check.",
             qa_profiles=("none",),
             capabilities=frozenset(),
             setup=("python3 is on PATH; the example CLI uses only the standard library.",),
@@ -225,7 +301,8 @@ PROFILES: dict[str, Profile] = {
         ),
         Profile(
             name="custom",
-            summary="A project that fits no other profile; the owner makes every choice.",
+            summary="Choose how to set up and verify the project. Replace the unresolved choices in "
+            "`scripts/check.sh` with your checks.",
             qa_profiles=QA_PROFILES,
             capabilities=frozenset(),
             setup=(),
@@ -251,6 +328,15 @@ def render_profile(manifest: ProjectManifest, name: str, repo: str | None = None
             f"{name} profile needs verification.profile {' or '.join(profile.qa_profiles)}, not {qa_profile}"
         )
     extra = {SETUP: _NEEDS_PYYAML + profile.setup_steps, CHECK: profile.check_steps}
+    if profile.unresolved:
+        choices = "\n".join(f"- {choice}" for choice in profile.unresolved)
+        extra[CHECK] += f"""\
+cat >&2 <<'CHOICES'
+Unresolved choices
+{choices}
+CHOICES
+exit 1
+"""
     skeleton = tuple(
         SkeletonFile(item.path, item.text + extra[item.path], item.executable) if item.path in extra else item
         for item in render_skeleton(manifest, repo)
