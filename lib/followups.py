@@ -565,7 +565,6 @@ def split_issue(
 
 
 def _split_write_set(part: SplitPart, parent: Collection[str]) -> tuple[str, ...]:
-    """The parent's Touches paths this part writes: its own `Touches:` field, else the paths it names."""
     if part.touches is not None:
         named = part.touches
     else:
