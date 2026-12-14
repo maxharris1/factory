@@ -140,17 +140,11 @@ def delivery(
     return Delivery(gap=gap, scan=scan)
 
 
-def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tuple[list[str], list[str]]:
+def members(rows: dict[int, Row]) -> tuple[set[int], dict[int, int]]:
+    """V2 cohort issue numbers present in rows, and each split child's parent."""
     from lib.followups import split_parent
-    from lib.pr_title import github_source
 
-    alerts = []
-    originals = set(range(START, LAST_ORIGINAL + 1))
-    cohort = originals | CARRY
-    absent = cohort.difference(rows)
-    if absent:
-        alerts.append(f"Missing {len(absent)} original or carried records. Check scan coverage.")
-    cohort.intersection_update(rows)
+    cohort = (set(range(START, LAST_ORIGINAL + 1)) | CARRY).intersection(rows)
     children = {}
     for number in sorted(rows):
         item = rows[number]
@@ -162,6 +156,19 @@ def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tu
             cohort.add(number)
         if "factory:v2" in _names(item):
             cohort.add(number)
+    return cohort, children
+
+
+def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tuple[list[str], list[str]]:
+    from lib.pr_title import github_source
+
+    alerts = []
+    originals = set(range(START, LAST_ORIGINAL + 1))
+    cohort = originals | CARRY
+    absent = cohort.difference(rows)
+    if absent:
+        alerts.append(f"Missing {len(absent)} original or carried records. Check scan coverage.")
+    cohort, children = members(rows)
     counts = [0, 0, 0, 0]
     for number in sorted(cohort):
         item = rows[number]

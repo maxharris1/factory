@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -139,6 +139,20 @@ def offer(
     return Offer(charters, found.minutes, found.actions, qa.fixtures_load)
 
 
+def offered_probes(
+    found: Config,
+    scenarios: Sequence[LaneScenario],
+    *,
+    lane: str = "",
+) -> frozenset[str]:
+    budget = Budget(min(found.actions, MAX_PROBES))
+    return frozenset(
+        probe.id
+        for scenario in scenarios
+        for probe in _charter(found, scenario, lane, budget).probes
+    )
+
+
 def _charter(found: Config, scenario: LaneScenario, lane: str, budget: Budget) -> Charter:
     steps = " ".join(scenario.steps)
     target = Scenario(scenario.id, scenario.criterion, steps, scenario.pass_test, scenario.pack, scenario.save)
@@ -258,8 +272,7 @@ def _artifact(folder: Path, root: Path, raw: object) -> str | None:
 def _parse_observation(
     raw: object,
     allowed: frozenset[str],
-    folder: Path,
-    root: Path,
+    resolve_artifact: Callable[[object], str | None],
 ) -> Observation | None:
     if not isinstance(raw, Mapping):
         return None
@@ -279,7 +292,7 @@ def _parse_observation(
     ):
         return None
     artifacts = tuple(
-        kept for item in artifacts_raw if (kept := _artifact(folder, root, item)) is not None
+        kept for item in artifacts_raw if (kept := resolve_artifact(item)) is not None
     )
     return Observation(
         probe=probe,
@@ -290,12 +303,60 @@ def _parse_observation(
     )
 
 
-def _reset_confirmed(raw: object, expected: str) -> bool:
+def _reset_confirmed(raw: object, expected: str | None) -> bool:
     return (
-        isinstance(raw, Mapping)
+        isinstance(expected, str)
+        and bool(expected.strip())
+        and isinstance(raw, Mapping)
         and raw.get("command") == expected
         and type(raw.get("exit_code")) is int
         and raw.get("exit_code") == 0
+    )
+
+
+def parse_record(
+    data: Mapping[str, object],
+    *,
+    run_id: str,
+    lane: int,
+    commit: str,
+    allowed: frozenset[str],
+    actions: int,
+    minutes: int,
+    expected_reset: str | None,
+    resolve_artifact: Callable[[object], str | None],
+) -> Exploration | Refused:
+    if (data.get("run_id"), _count(data.get("lane")), data.get("commit")) != (run_id, lane, commit):
+        return Refused("record is for another run, lane or commit")
+    raw_observations = data.get("observations")
+    stopped_raw = data.get("stopped")
+    elapsed = _elapsed(data)
+    if (
+        not isinstance(raw_observations, list)
+        or not isinstance(stopped_raw, str)
+        or stopped_raw not in _STOPPED
+        or elapsed is None
+    ):
+        return Refused("malformed exploration record")
+    valid: list[Observation] = []
+    dropped_out_of_charter = 0
+    for entry in raw_observations:
+        parsed = _parse_observation(entry, allowed, resolve_artifact)
+        if parsed is None:
+            dropped_out_of_charter += 1
+        else:
+            valid.append(parsed)
+    kept = tuple(valid[:actions])
+    dropped_over_budget = len(valid) - len(kept)
+    stopped: Stopped = "action-budget" if dropped_over_budget > 0 else stopped_raw
+    overrun = elapsed > timedelta(minutes=minutes)
+    return Exploration(
+        stopped=stopped,
+        overrun=overrun,
+        observations=kept,
+        dropped_out_of_charter=dropped_out_of_charter,
+        dropped_over_budget=dropped_over_budget,
+        reset_confirmed=_reset_confirmed(data.get("reset"), expected_reset),
     )
 
 
@@ -310,39 +371,18 @@ def read(
     data = _load_record(folder)
     if isinstance(data, Refused):
         return data
-    if (data.get("run_id"), _count(data.get("lane")), data.get("commit")) != (run_id, lane, commit):
-        return Refused("record is for another run, lane or commit")
-    raw_observations = data.get("observations")
-    stopped_raw = data.get("stopped")
-    elapsed = _elapsed(data)
-    if (
-        not isinstance(raw_observations, list)
-        or not isinstance(stopped_raw, str)
-        or stopped_raw not in _STOPPED
-        or elapsed is None
-    ):
-        return Refused("malformed exploration record")
     allowed = frozenset(probe.id for item in offer.charters for probe in item.probes)
     root = folder.resolve()
-    valid: list[Observation] = []
-    dropped_out_of_charter = 0
-    for entry in raw_observations:
-        parsed = _parse_observation(entry, allowed, folder, root)
-        if parsed is None:
-            dropped_out_of_charter += 1
-        else:
-            valid.append(parsed)
-    kept = tuple(valid[: offer.actions])
-    dropped_over_budget = len(valid) - len(kept)
-    stopped: Stopped = "action-budget" if dropped_over_budget > 0 else stopped_raw
-    overrun = elapsed > timedelta(minutes=offer.minutes)
-    return Exploration(
-        stopped=stopped,
-        overrun=overrun,
-        observations=kept,
-        dropped_out_of_charter=dropped_out_of_charter,
-        dropped_over_budget=dropped_over_budget,
-        reset_confirmed=_reset_confirmed(data.get("reset"), offer.reset),
+    return parse_record(
+        data,
+        run_id=run_id,
+        lane=lane,
+        commit=commit,
+        allowed=allowed,
+        actions=offer.actions,
+        minutes=offer.minutes,
+        expected_reset=offer.reset,
+        resolve_artifact=lambda item: _artifact(folder, root, item),
     )
 
 
