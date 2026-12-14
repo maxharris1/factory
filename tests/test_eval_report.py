@@ -1046,6 +1046,7 @@ def test_eval_report_imports_and_does_not_touch_network(
         "lib.orch_yml",
         "lib.post_ship",
         "lib.pricing",
+        "lib.report_measures",
         "lib.rule_engine",
         "lib.schema",
         "lib.telemetry",

@@ -501,6 +501,7 @@ class Metrics:
     qa: Qa | Unrecorded = Qa((), 0, ())
     weekly_digest: WeeklyDigest = WeeklyDigest()
     model_scorecard: tuple[ModelScorecardRow, ...] = ()
+    outcome_work: Mapping[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1328,6 +1329,8 @@ def open_snapshot(db: Path) -> sqlite3.Connection:
 
 
 def build_metrics(db: Path, *, since: str | None = None, until: str | None = None) -> Metrics:
+    from lib.report_measures import outcome_work
+
     window = metric_window(since, until)
     connection = open_snapshot(db)
     try:
@@ -1349,6 +1352,7 @@ def build_metrics(db: Path, *, since: str | None = None, until: str | None = Non
             qa=_qa(connection, tables, window),
             weekly_digest=_weekly_digest(connection, window),
             model_scorecard=_model_scorecard(connection, tables, window),
+            outcome_work=outcome_work(connection, window),
         )
     except sqlite3.DatabaseError as exc:
         raise EvalError(f"{db} is not a readable SQLite database: {exc}") from exc
@@ -1387,6 +1391,20 @@ def render_metrics(current: Metrics, baseline: Metrics | None = None) -> str:
             f"{row.role} {row.harness} {row.model} {row.effort} {'-' if row.escape_pct is None else row.escape_pct}"
             for row in current.model_scorecard
         )
+    if current.outcome_work.get("groups"):
+        lines.append("work per delivered outcome")
+        for group in current.outcome_work["groups"]:
+            lines.append(
+                f"{group['project']} {group['work_type']} delivered {group['delivered']} "
+                f"incomplete {group['incomplete']} abandoned {group['abandoned']} "
+                f"attempts-per-outcome {_none_text(group['attempts_per_outcome'])} "
+                "first-decision " + " ".join(f"{k}={v}" for k, v in group["first_decision"].items())
+            )
+            lines.extend(
+                f"  {name} measured {group[name]['measured']} missing {group[name]['missing']} "
+                f"p50 {_none_text(group[name]['p50'])} p90 {_none_text(group[name]['p90'])}"
+                for name in ("rounds", "retries", "active_seconds", "queue_seconds")
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -1446,6 +1464,7 @@ def _metrics_payload(metrics: Metrics) -> dict[str, object]:
             if not (key == "shadow_calibration" and value is None)
         },
         "model_scorecard": [asdict(row) for row in metrics.model_scorecard],
+        "outcome_work": dict(metrics.outcome_work),
     }
 
 
@@ -1482,6 +1501,10 @@ def render_qa(metrics: Metrics) -> str:
         for row in qa.disagreed
     )
     return "\n".join(lines) + "\n"
+
+
+def _none_text(value: object) -> str:
+    return "-" if value is None else str(value)
 
 
 def _ruled_text(value: int | None) -> str:

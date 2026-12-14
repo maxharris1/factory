@@ -1192,3 +1192,85 @@ def test_scorecard_averages_known_tokens_and_splits_exit0_failures(tmp_path: Pat
     assert payload["build"]["exit0_fail_pct"] == 40.0
     assert payload["review"]["avg_total_tokens"] is None
     assert payload["review"]["exit0_fail_pct"] == 0.0
+
+
+def _split_brief(parent: int) -> dict[str, object]:
+    return {"brief_text": f"**Brief**\n\n### Ticket\n```\nSplit from #{parent} (plan p).\n\nRisk: low\n```\n"}
+
+
+def _outcome_db(directory: Path) -> Path:
+    _dispatcher, queue = setup(directory)
+    with sqlite3.connect(queue.path) as connection:
+        telemetry.ensure_table(connection)
+        feeder.ensure_tables(connection)
+        for issue, state, bug in (("40", "split-parent", 0), ("41", "done", 0), ("42", "done", 0), ("50", "fed", 1), ("60", "abandoned", 0)):
+            connection.execute(
+                f"INSERT INTO {feeder.FEEDER_TABLE} (repo, issue, tracker, title, harness, state, bug, risk, "
+                "issue_created_at, ticket_id, first_seen_at, seen_at) "
+                "VALUES ('owner/repo', ?, 'github', 't', 'claude', ?, ?, 'low', 0, ?, 0, 0)",
+                (issue, state, bug, issue),
+            )
+        for ticket_id, state in (("40", "abandoned"), ("41", "merged"), ("42", "merged"), ("50", "building"), ("60", "abandoned")):
+            _ticket(connection, ticket_id, state=state)
+        _raw_job(connection, "40", "plan", {}, created=2)
+        _raw_job(connection, "41", "build", _split_brief(40), created=3, state="failed")
+        _raw_job(connection, "41", "build", _split_brief(40), created=4)
+        _raw_job(connection, "42", "build", _split_brief(40), created=4)
+        _raw_job(connection, "50", "build", {}, created=5)
+        _raw_job(connection, "60", "build", {}, created=5, state="failed")
+        for job_id, created in connection.execute("SELECT id, created_at FROM jobs").fetchall():
+            if not job_id.startswith("plan"):
+                _telemetry(connection, job_id, {}, elapsed=600)
+                connection.execute(
+                    f"UPDATE {telemetry.TABLE} SET started_at = ? WHERE job_id = ?", (created + 60, job_id)
+                )
+        _head_verdict(connection, "41", "v41-1", "R", day=5, review_round=1, lines=10)
+        _head_verdict(connection, "41", "v41-2", "A", day=6, review_round=2, lines=10)
+        _head_verdict(connection, "42", "v42-1", "A", day=6, review_round=1, lines=10)
+        connection.execute(
+            "UPDATE verdict_heads SET verdict = CASE comment_id WHEN 'v41-1' THEN 'REVISE' ELSE 'APPROVE' END"
+        )
+        _transition(connection, "41", 7)
+        _transition(connection, "42", 8)
+    return queue.path
+
+
+def test_a_split_parent_and_its_merged_parts_are_one_outcome_with_every_attempt(tmp_path: Path) -> None:
+    work = build_metrics(_outcome_db(tmp_path), since=SINCE, until=UNTIL).outcome_work
+
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["status"] == "delivered"
+    assert split["tickets"] == ["40", "41", "42"]
+    assert split["attempts"] == 4
+    assert split["first_decision"] == "revise"
+    assert split["rounds"] == {"value": 3, "label": "measured"}
+    assert split["retries"] == {"value": 1, "label": "measured"}
+    assert split["active_seconds"] == {"value": 1800, "label": "estimated"}
+    assert split["queue_seconds"] == {"value": 180, "label": "estimated"}
+    assert [row["id"] for row in work["outcomes"]] == ["owner/repo#40", "owner/repo#50", "owner/repo#60"]
+
+
+def test_work_per_outcome_groups_by_project_and_work_type_and_keeps_incomplete_work(
+    tmp_path: Path,
+) -> None:
+    db = _outcome_db(tmp_path)
+    groups = {group["work_type"]: group for group in build_metrics(db, since=SINCE, until=UNTIL).outcome_work["groups"]}
+
+    assert groups["bug-fix"]["delivered"] == 0
+    assert groups["bug-fix"]["incomplete"] == 1
+    assert groups["bug-fix"]["attempts_per_outcome"] is None
+    assert groups["bug-fix"]["rounds"] == {"measured": 0, "missing": 0, "p50": None, "p90": None}
+    feature = groups["feature"]
+    assert (feature["project"], feature["delivered"], feature["incomplete"], feature["abandoned"]) == (
+        "owner/repo", 1, 0, 1
+    )
+    assert feature["attempts_per_outcome"] == 4.0
+    assert feature["first_decision"] == {"revise": 1}
+    assert feature["rounds"] == {"measured": 1, "missing": 0, "p50": 3.0, "p90": 3.0}
+    assert feature["active_seconds"] == {"measured": 0, "missing": 1, "p50": None, "p90": None}
+
+    text = render_metrics(build_metrics(db, since=SINCE, until=UNTIL))
+    assert "owner/repo bug-fix delivered 0 incomplete 1 abandoned 0 attempts-per-outcome - first-decision" in text
+    assert "  rounds measured 1 missing 0 p50 3.0 p90 3.0" in text
+    payload = json.loads(render_metrics_json(build_metrics(db, since=SINCE, until=UNTIL)))
+    assert payload["outcome_work"]["groups"][0]["attempts_per_outcome"] is None
