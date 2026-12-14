@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -8,11 +9,12 @@ from pathlib import Path
 import pytest
 
 from lib import qa_cloud
-from lib.dispatch.qa import NOT_QA_REASON, _live_from_detail, _not_live_payload
+from lib.dispatch.constants import STOPPED_POLL_SECONDS
+from lib.dispatch.qa import NOT_QA_REASON, EnvFailed, _live_from_detail, _not_live_payload
 from lib.dispatcher import Comment
 from lib.evidence.scenarios import LiveScenarios, NotLive
 from lib.queue import SQLiteJobQueue, job_from_row
-from tests.qa_support import HEAD_A, Harness, approve_evidence_check, qa_config, qa_report, ready, scenarios, verdict
+from tests.qa_support import HEAD_A, HEAD_B, Harness, approve_evidence_check, qa_config, qa_report, ready, scenarios, verdict
 from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab
 from tests.test_qa_ruling import OLD_QA_RUNS
 
@@ -40,7 +42,9 @@ def test_a_partial_report_covers_the_gate_and_keeps_partial(tmp_path: Path, outc
     run.poll()
     run.finish("codex", "v1")
     run.post("v1", verdict(HEAD_A, "APPROVE"))
-    run.post("q1", body)
+    run.poll()
+    [(run_id,)] = run.rows("SELECT run_id FROM qa_runs")
+    run.post("q1", re.sub(r"<!-- qa-run \S+ -->", f"<!-- qa-run {run_id} -->", body))
     run.poll(2)
 
     assert run.rows("SELECT result FROM qa_runs WHERE comment_id = 'q1'") == [("PARTIAL",)]
@@ -222,3 +226,190 @@ def test_live_from_detail_handles_missing_not_live() -> None:
     rebuilt = _live_from_detail({"live": [], "regression": ["qa-1"], "new": []})
     assert rebuilt.not_live == ()
     assert rebuilt.regression == ("qa-1",)
+
+
+def _runs(run: Harness) -> list[tuple]:
+    return run.rows("SELECT run_id, attempt, state, result, reason, comment_id FROM qa_runs ORDER BY rowid")
+
+
+def _report(run: Harness, comment_id: str, result: str, *, run_id: str | None = None, attempt: int | None = None,
+            head: str = HEAD_A, runner: str = "claude-cloud", arm: str = "primary") -> str:
+    body = qa_report(head, result, runner=runner, arm=arm, body="QA lane timed out.\n" if result == "BLOCKED" else None)
+    if attempt is not None:
+        body = body.replace(" -->", f" attempt={attempt} -->", 1)
+    if run_id is not None:
+        body += f"\n<!-- qa-run {run_id} -->\n"
+    run.now[0] += STOPPED_POLL_SECONDS
+    run.post(comment_id, body)
+    run.poll()
+    return run.rows("SELECT outcome FROM handled_comments WHERE comment_id = ?", comment_id)[0][0]
+
+
+def _approved(tmp_path: Path) -> Harness:
+    run = Harness(tmp_path, qa_config(gate="block"))
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll()
+    return run
+
+
+def _retried(tmp_path: Path) -> tuple[Harness, str]:
+    run = _approved(tmp_path)
+    [(first, *_)] = _runs(run)
+    assert _report(run, "q1", "BLOCKED", run_id=first, attempt=1) == "qa-reported"
+    run.finish("qa", "q1")
+    run.poll()
+    assert [row[1:5] for row in _runs(run)] == [
+        (1, "cancelled", "BLOCKED", "env-retry"),
+        (2, "queued", None, None),
+    ]
+    return run, first
+
+
+def test_a_duplicate_report_of_a_reported_run_changes_nothing(tmp_path: Path) -> None:
+    run = _approved(tmp_path)
+    [(first, *_)] = _runs(run)
+    assert _report(run, "q1", "PASS", run_id=first, attempt=1) == "qa-reported"
+    run.poll()
+    runs, jobs = _runs(run), run.rows("SELECT id, action, state FROM jobs ORDER BY rowid")
+
+    assert _report(run, "q2", "FAIL", run_id=first, attempt=1) == "qa-duplicate"
+    assert _report(run, "q3", "FAIL") == "qa-duplicate"
+    assert run.dispatcher.qa.record(run.thread.snapshot(), run.thread.comments[-3], {
+        "kind": "qa", "from": "grok-bot", "role": "qa", "head": HEAD_A, "result": "FAIL",
+        "runner": "claude-cloud", "arm": "primary",
+    }) == "qa-duplicate"
+
+    assert _runs(run) == runs
+    assert run.rows("SELECT id, action, state FROM jobs ORDER BY rowid") == jobs
+
+
+@pytest.mark.parametrize("marker", ["run-id", "attempt"])
+def test_a_duplicate_attempt_1_report_leaves_the_retry_open(tmp_path: Path, marker: str) -> None:
+    run, first = _retried(tmp_path)
+    before, jobs = _runs(run), run.rows("SELECT id, state FROM jobs ORDER BY rowid")
+
+    duplicate = {"run_id": first} if marker == "run-id" else {"attempt": 1}
+    assert _report(run, "q1b", "BLOCKED", **duplicate) == "qa-duplicate"
+
+    assert _runs(run) == before
+    assert run.rows("SELECT id, state FROM jobs ORDER BY rowid") == jobs
+    assert run.rows("SELECT workflow_state FROM ticket_state") != [("waiting-max",)]
+    assert run.dispatcher.qa.held(run.thread.snapshot(), HEAD_A, False) is None
+
+
+def test_the_retry_report_still_reports_its_own_run(tmp_path: Path) -> None:
+    run, _first = _retried(tmp_path)
+    second = _runs(run)[1][0]
+
+    assert _report(run, "q2", "PASS", run_id=second, attempt=2) == "qa-reported"
+    assert [row[2:4] for row in _runs(run)] == [("cancelled", "BLOCKED"), ("reported", "PASS")]
+
+
+@pytest.mark.parametrize("marker", ["run-id", "attempt"])
+def test_a_late_failed_job_report_cannot_replace_the_newer_conclusion(tmp_path: Path, marker: str) -> None:
+    run = _approved(tmp_path)
+    [(first, *_)] = _runs(run)
+    run.finish("qa", None)
+    run.poll(2)
+    second = _runs(run)[1][0]
+    assert _report(run, "q2", "PASS", run_id=second, attempt=2) == "qa-reported"
+    run.poll()
+    before, jobs = _runs(run), run.rows("SELECT id, state FROM jobs ORDER BY rowid")
+
+    late = {"run_id": first} if marker == "run-id" else {"attempt": 1}
+    assert _report(run, "q1", "FAIL", **late) == "qa-stale"
+
+    assert _runs(run) == before
+    assert before[0][2:5] == ("cancelled", None, "job-failed")
+    assert run.rows("SELECT id, state FROM jobs ORDER BY rowid") == jobs
+
+
+def test_a_late_report_while_the_retry_is_open_is_stale_and_keeps_the_retry_open(tmp_path: Path) -> None:
+    run = _approved(tmp_path)
+    [(first, *_)] = _runs(run)
+    run.finish("qa", None)
+    run.poll(2)
+    before = _runs(run)
+
+    assert _report(run, "q1", "PASS", run_id=first, attempt=1) == "qa-stale"
+    assert _runs(run) == before
+    assert before[1][2] == "queued"
+
+
+def test_a_superseded_open_run_is_stale_and_does_not_count_as_an_env_failure(tmp_path: Path) -> None:
+    run = _approved(tmp_path)
+    [(first, *_)] = _runs(run)
+    with run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, attempt, scope, runner, arm, job_id,"
+            " state, reason, started_at, finished_at)"
+            " SELECT 'newer', repo, ticket_id, head, round, 1, scope, 'cursor-cloud', arm, job_id,"
+            " 'cancelled', 'job-failed', started_at, started_at FROM qa_runs WHERE run_id = ?",
+            (first,),
+        )
+        connection.commit()
+
+    assert _report(run, "q1", "BLOCKED", run_id=first, attempt=1) == "qa-stale"
+
+    assert [row[:4] for row in _runs(run)] == [(first, 1, "stale", "BLOCKED"), ("newer", 1, "cancelled", None)]
+    assert run.dispatcher.qa.status(run.thread.snapshot(), HEAD_A) == EnvFailed(1)
+
+
+def test_parallel_shootout_runners_do_not_supersede_each_other(tmp_path: Path) -> None:
+    run = Harness(tmp_path, qa_config(shootout=True))
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v1")
+    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.poll(2)
+    shootout = run.rows("SELECT run_id FROM qa_runs WHERE arm = 'shootout'")[0][0]
+    primary = run.rows("SELECT run_id FROM qa_runs WHERE arm = 'primary'")[0][0]
+
+    assert _report(run, "q1", "PASS", run_id=shootout, attempt=1, runner="cursor-cloud", arm="shootout") == (
+        "qa-reported"
+    )
+    assert _report(run, "q2", "PASS", run_id=primary, attempt=1) == "qa-reported"
+
+
+def test_an_unknown_run_marker_is_unmatched_and_never_falls_back(tmp_path: Path) -> None:
+    run = _approved(tmp_path)
+    before = _runs(run)
+
+    assert _report(run, "q1", "PASS", run_id="not-a-run", attempt=1) == "qa-unmatched"
+    assert _report(run, "q2", "PASS", attempt=7) == "qa-unmatched"
+    assert _runs(run) == before
+
+
+def test_an_off_head_report_is_stale_once_then_duplicate(tmp_path: Path) -> None:
+    run = _approved(tmp_path)
+    [(first, *_)] = _runs(run)
+    run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1")), head=HEAD_B)
+    run.poll()
+
+    assert _report(run, "q1", "FAIL", run_id=first, attempt=1) == "qa-stale"
+    assert _report(run, "q2", "PASS", run_id=first, attempt=1) == "qa-duplicate"
+    assert run.rows("SELECT state, result, comment_id FROM qa_runs WHERE run_id = ?", first) == [
+        ("stale", "FAIL", "q1")
+    ]
+
+
+def test_a_duplicate_report_after_a_waiver_keeps_the_head_covered(tmp_path: Path) -> None:
+    run, first = _retried(tmp_path)
+    second = _runs(run)[1][0]
+    assert _report(run, "q2", "BLOCKED", run_id=second, attempt=2) == "qa-reported"
+    run.finish("qa", "q2")
+    run.poll()
+    assert run.rows("SELECT workflow_state FROM ticket_state") == [("waiting-max",)]
+    run.post("w1", f"/qa waive {HEAD_A}\nverified on staging")
+    run.poll()
+    assert run.rows("SELECT head FROM qa_waivers") == [(HEAD_A,)]
+    covered = run.dispatcher.qa.status(run.thread.snapshot(), HEAD_A)
+
+    assert _report(run, "q1b", "BLOCKED", run_id=first, attempt=1) == "qa-duplicate"
+    assert _report(run, "q2b", "FAIL", run_id=second, attempt=2) == "qa-duplicate"
+
+    assert run.dispatcher.qa.status(run.thread.snapshot(), HEAD_A) == covered
+    assert run.rows("SELECT head FROM qa_waivers") == [(HEAD_A,)]

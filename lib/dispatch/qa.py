@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from lib.evidence.scenarios import LiveScenarios
 
 OPEN_STATES = ("queued", "running")
+_QA_RUN = re.compile(r"^\s*<!--\s*qa-run\s+([A-Za-z0-9._:-]+)\s*-->\s*$", re.MULTILINE)
 _TAGGED = re.compile(r"^\s*(?:[-*+]\s+)?(\[(blocking|drift)\].*?)\s*$")
 _EVIDENCE = re.compile(r"^\s*(?:[-*+]\s+)?Evidence:\s*(\S+)", re.MULTILINE)
 _TARGET = re.compile(r"\btarget ([A-Za-z0-9][\w-]*)/([A-Za-z0-9][\w-]*)")
@@ -801,39 +802,27 @@ class QaCoordinator:
             return "qa-untrusted"
         head = fields["head"]
         current = head == ticket.current_head
-        states = OPEN_STATES if current else (*OPEN_STATES, "cancelled")
-        marks = ", ".join("?" for _ in states)
+        key = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                f"""
-                SELECT run_id FROM qa_runs
-                WHERE repo = ? AND ticket_id = ? AND head = ? AND runner = ? AND arm = ?
-                  AND state IN ({marks})
-                ORDER BY rowid DESC LIMIT 1
-                """,
-                (ticket.repo.lower(), ticket.ticket_id, head, fields["runner"], fields["arm"], *states),
-            ).fetchone()
-            if row is not None:
+            if connection.execute(
+                "SELECT 1 FROM qa_runs WHERE repo = ? AND ticket_id = ? AND comment_id = ?", (*key, comment.id)
+            ).fetchone():
+                connection.commit()
+                return "qa-duplicate"
+            row = _reported_run(connection, key, fields, _qa_run_id(comment.body))
+            outcome, state = _report_outcome(connection, row, current)
+            if state is not None:
                 connection.execute(
                     """
                     UPDATE qa_runs
                     SET state = ?, result = ?, cause = ?, comment_id = ?, finished_at = ?
                     WHERE run_id = ?
                     """,
-                    (
-                        "reported" if current else "stale",
-                        fields["result"],
-                        fields.get("cause"),
-                        comment.id,
-                        self.queue.now(),
-                        row["run_id"],
-                    ),
+                    (state, fields["result"], fields.get("cause"), comment.id, self.queue.now(), row["run_id"]),
                 )
             connection.commit()
-        if not current:
-            return "qa-stale"
-        return "qa-reported" if row is not None else "qa-unmatched"
+        return outcome
 
     def ruling(self, ticket: TrackedTicket, comment: Comment, command: SlashQa) -> str:
         target, args = "arm = 'primary'", ()
@@ -1837,9 +1826,64 @@ def _tagged(body: str, tag: str) -> tuple[str, ...]:
     )
 
 
+def _qa_run_id(body: str) -> str | None:
+    found = _QA_RUN.findall(body)
+    return found[-1] if found else None
+
+
+def _reported_run(
+    connection: sqlite3.Connection, key: tuple[str, str], fields: Mapping[str, str], run_id: str | None
+) -> sqlite3.Row | None:
+    where = "repo = ? AND ticket_id = ? AND head = ? AND runner = ? AND arm = ? AND scope != 'none'"
+    args: list[object] = [*key, fields["head"], fields["runner"], fields["arm"]]
+    if run_id is not None:
+        where, args = f"{where} AND run_id = ?", [*args, run_id]
+    if "attempt" in fields:
+        where, args = f"{where} AND attempt = ?", [*args, int(fields["attempt"])]
+    return connection.execute(
+        f"""
+        SELECT rowid, run_id, repo, ticket_id, head, runner, arm, state, comment_id FROM qa_runs WHERE {where}
+        ORDER BY state IN ('queued', 'running') DESC, rowid DESC LIMIT 1
+        """,
+        args,
+    ).fetchone()
+
+
+def _report_outcome(
+    connection: sqlite3.Connection, row: sqlite3.Row | None, current: bool
+) -> tuple[str, str | None]:
+    if row is None:
+        return ("qa-unmatched" if current else "qa-stale"), None
+    if row["state"] == "reported" or row["comment_id"] is not None:
+        return "qa-duplicate", None
+    if not current:
+        return "qa-stale", None if row["state"] == "stale" else "stale"
+    if row["state"] not in OPEN_STATES:
+        return "qa-stale", None
+    if _superseded(connection, row):
+        return "qa-stale", "stale"
+    return "qa-reported", "reported"
+
+
+def _superseded(connection: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    where, args = "arm = 'primary'", ()
+    if row["arm"] != "primary":
+        where, args = "arm = ? AND runner = ?", (row["arm"], row["runner"])
+    return (
+        connection.execute(
+            f"""
+            SELECT 1 FROM qa_runs
+            WHERE repo = ? AND ticket_id = ? AND head = ? AND scope != 'none' AND rowid > ? AND {where}
+            """,
+            (row["repo"], row["ticket_id"], row["head"], row["rowid"], *args),
+        ).fetchone()
+        is not None
+    )
+
+
 def _env_failure(row: sqlite3.Row) -> bool:
     if row["reason"] == "resumed-qa":
         return False
-    return row["result"] == "BLOCKED" or (
+    return (row["result"] == "BLOCKED" and row["state"] != "stale") or (
         row["state"] == "cancelled" and row["reason"] in ("job-failed", "job-cancelled")
     )
