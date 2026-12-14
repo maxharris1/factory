@@ -181,6 +181,28 @@ def test_push_burst_crossing_fallback_boundary_scans_once(with_receipt):
     assert scans == [42]
 
 
+def _replay_pushes(history: list[dict], stamps: list[str]) -> list[str]:
+    scans = []
+    for run_id, stamp in enumerate(stamps, start=1000):
+        hour, minute = map(int, stamp.split(":"))
+        at = NOW.replace(hour=hour, minute=minute)
+        history.insert(0, audit_run(run_id, "push", at, conclusion=None, status="in_progress"))
+        if v2_rollout.delivery(history, at, run_id).scan:
+            scans.append(stamp)
+        history[0] = audit_run(run_id, "push", at)
+    return scans
+
+
+def test_sparse_pushes_without_receipts_respect_fallback_cooldown():
+    assert _replay_pushes([], ["01:46", "01:47", "02:46", "02:47"]) == ["01:46", "02:46"]
+
+    manual = NOW.replace(minute=45)
+    history = [audit_run(1, "workflow_dispatch", manual)]
+    history += [audit_run(2 + i, "push", manual - timedelta(minutes=1 + i), conclusion="cancelled") for i in range(95)]
+    assert _replay_pushes(history, ["03:46", "03:47", "04:46", "04:47"]) == ["03:46", "04:46"]
+    assert len(history) == 100
+
+
 @pytest.mark.parametrize("seconds", [30, 60])
 def test_dense_pushes_do_not_hide_fresh_receipt_or_repeat_fallback(monkeypatch, capsys, seconds):
     receipt = NOW.replace(minute=7)

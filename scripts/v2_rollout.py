@@ -26,7 +26,8 @@ FALLBACK_EPOCH = datetime(1970, 1, 1, 0, 17, tzinfo=timezone.utc) + GRACE
 BURST_COOLDOWN = timedelta(minutes=45)
 STALE_PR = timedelta(hours=2)
 PENDING_STATUSES = frozenset({"queued", "waiting", "pending"})
-AUDIT_RUNS_PATH = "actions/workflows/v2-rollout.yml/runs?per_page=100"
+AUDIT_PAGE = 100
+AUDIT_RUNS_PATH = f"actions/workflows/v2-rollout.yml/runs?per_page={AUDIT_PAGE}"
 Row = dict[str, Any]
 
 
@@ -71,7 +72,7 @@ def _audit_history() -> list[Row]:
         path = AUDIT_RUNS_PATH if page == 1 else f"{AUDIT_RUNS_PATH}&page={page}"
         batch = _read(path)["workflow_runs"]
         history.extend(batch)
-        if len(batch) < 100 or sum(r["event"] == "schedule" for r in history) >= 2:
+        if len(batch) < AUDIT_PAGE or sum(r["event"] == "schedule" for r in history) >= 2:
             break
         if _time(history[0]["created_at"]) - _time(history[-1]["created_at"]) >= timedelta(hours=4):
             break
@@ -106,6 +107,10 @@ def _is_earlier(row: Row, created: datetime, self_created: datetime, self_id: in
 
 def _slot(created: datetime) -> int:
     return (created - FALLBACK_EPOCH) // INTERVAL
+
+
+def _covers(history: list[Row], start: datetime) -> bool:
+    return len(history) < AUDIT_PAGE or any(r.get("created_at") and _time(r["created_at"]) <= start for r in history)
 
 
 def _fallback_due(created: datetime, last_scan: datetime | None) -> bool:
@@ -166,7 +171,7 @@ def delivery(
         and _is_earlier(r, (t := _time(r["created_at"])), self_created, self_id)
         and (floor is None or t > floor)
     )
-    if floor is None and prior_pushes:
+    if floor is None and prior_pushes and not _covers(history, prior_pushes[0] - INTERVAL):
         oldest_slot = _slot(prior_pushes[0])
         if _slot(self_created) - oldest_slot >= 2:
             prior_pushes = [t for t in prior_pushes if _slot(t) > oldest_slot]
