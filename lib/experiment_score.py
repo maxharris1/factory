@@ -187,7 +187,7 @@ def joint_coverage(
 
 
 def malformed_reasons(excluded: Sequence[Mapping[str, str]]) -> list[str]:
-    """Name each pair excluded for an `outcomes` value that is not a mapping, with the arms that carried it."""
+    """Return one `malformed-outcomes:<pair-id>:<arms>` reason per excluded pair whose outcomes are not a mapping."""
     prefix = f"{MALFORMED_OUTCOMES}:"
     return [
         f"{prefix}{row['id']}:{row['reason'].removeprefix(prefix)}"
