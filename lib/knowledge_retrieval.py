@@ -214,6 +214,7 @@ class RetrievalRequest:
     text: str
     budget_chars: int
     trusted_revisions: Mapping[str, str] = field(default_factory=dict)
+    withheld_sources: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if not isinstance(self.query, ClaimResolutionQuery):
@@ -232,6 +233,7 @@ class RetrievalRequest:
                 raise ValueError(f"invalid trusted revision entry ({repo!r}, {sha!r})")
             normalized[normalize_repo(repo)] = sha.strip().lower()
         object.__setattr__(self, "trusted_revisions", MappingProxyType(normalized))
+        object.__setattr__(self, "withheld_sources", frozenset(self.withheld_sources))
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,10 +260,15 @@ class Fact:
 
 @dataclass(frozen=True, slots=True)
 class FactPacket:
-    """Budget-bounded packet of verified facts and exact count of omitted authorized current hits."""
+    """Budget-bounded packet of verified facts and exact count of omitted authorized current hits.
+
+    withheld counts hits whose source kind the request withheld; stale counts index hits that
+    were no longer current (an expired, superseded or changed claim, or guidance at an untrusted revision)."""
 
     facts: tuple[Fact, ...]
     omitted: int
+    withheld: int = 0
+    stale: int = 0
 
     @property
     def rendered_chars(self) -> int:
@@ -686,6 +693,8 @@ def retrieve(
     freshness_cache: dict[str, float] = {}
     specificity_cache: dict[ClaimScope, float] = {}
     ranked: list[tuple[float, int, FactKind, str, str, tuple[str, ...]]] = []
+    withheld = 0
+    stale = 0
 
     for row in rows:
         doc_id = int(row[0])
@@ -694,6 +703,10 @@ def retrieve(
             ref_id = row[2]
             verified = verified_claims.get(ref_id)
             if verified is None:
+                stale += 1
+                continue
+            if verified.source_kind in request.withheld_sources:
+                withheld += 1
                 continue
             freshness = freshness_cache.get(verified.recorded_at)
             if freshness is None:
@@ -738,6 +751,7 @@ def retrieve(
                 or not isinstance(row_sha, str)
                 or request.trusted_revisions.get(normalize_repo(row_repo)) != row_sha.lower()
             ):
+                stale += 1
                 continue
             raw_authority = guidance_row[10]
             raw_source_kind = guidance_row[11]
@@ -751,6 +765,9 @@ def retrieve(
                 or not isinstance(raw_text, str)
                 or not isinstance(raw_links_json, str)
             ):
+                continue
+            if raw_source_kind in request.withheld_sources:
+                withheld += 1
                 continue
             try:
                 authority = ClaimAuthority(raw_authority)
@@ -802,7 +819,7 @@ def retrieve(
             used_chars += entry_len + sep
         else:
             omitted += 1
-    return FactPacket(facts=tuple(packed), omitted=omitted)
+    return FactPacket(facts=tuple(packed), omitted=omitted, withheld=withheld, stale=stale)
 
 
 def rebuild_index(

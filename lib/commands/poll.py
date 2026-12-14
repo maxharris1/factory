@@ -12,6 +12,7 @@ import types
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from lib import (
     change_classifier,
@@ -91,6 +92,10 @@ from lib.commands.common import (
     _retired,
     _runtime_config,
 )
+
+if TYPE_CHECKING:
+    from lib.dispatch.types import TrackedTicket
+    from lib.role_context import KnowledgeSources
 
 
 class _AfterPoll:
@@ -413,6 +418,7 @@ def _runtime(
         security_scans=False if create else security_scan.enabled(config.security_scan, os.environ),
         change_classifications=classify,
         policy_roots=policy_roots,
+        knowledge=None if create else _knowledge_sources(config, source, path),
     )
     source.error_sink = dispatcher.record_poll_error
     source.warning_sink = lambda line: print(f"orch poll: {line}", file=sys.stderr, flush=True)
@@ -426,6 +432,42 @@ def _runtime(
         source.unpolled_tickets = dispatcher.unpolled_linear_tickets
     t8.shipper = ReviewShipper(dispatcher, source)
     return dispatcher, source
+
+
+def _knowledge_sources(
+    config: OrchConfig, source: LivePollSource, path: Path
+) -> Callable[[TrackedTicket], KnowledgeSources | None]:
+    """Each ticket's project knowledge: claims in the state DB, the derived index beside it, and
+    factory.md at the project's factory_ref as trusted guidance for when the index cannot answer."""
+    from lib.knowledge_claims import ClaimScope
+    from lib.knowledge_sources import document_entries
+    from lib.knowledge_store import KnowledgeStore
+    from lib.project_identity import ProjectIdentityRegistry, normalize_repo
+    from lib.role_context import KnowledgeSources
+
+    registry = ProjectIdentityRegistry.from_orch_config(config)
+    store = KnowledgeStore(path)
+    index = path.with_suffix(".knowledge.sqlite")
+    projects = {normalize_repo(project.repo): project for project in config.projects}
+
+    def sources(ticket: TrackedTicket) -> KnowledgeSources | None:
+        project = projects.get(normalize_repo(ticket.repo))
+        if project is None or project.factory_ref is None:
+            return None
+        trusted = source.trusted_factory_text(project)
+        if trusted is None:
+            return None
+        revision, text = trusted
+        binding = registry.resolve_binding(project.repo)
+        scope = ClaimScope.for_project(binding.project_id, repo_key=binding.repo_key)
+        guidance = document_entries(
+            binding.normalized_repo, scope, "factory.md", text, revision=revision, ref=project.factory_ref
+        )
+        return KnowledgeSources(
+            index, store, registry, {binding.normalized_repo: revision}, trusted=tuple(guidance)
+        )
+
+    return sources
 
 
 def _classify_update(

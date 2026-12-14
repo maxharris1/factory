@@ -5,7 +5,7 @@ import re
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from lib.brief.common import _REPO, _SKILL, _URL, BriefError, code_span, fenced
 from lib.design_contract import MODES
@@ -14,6 +14,9 @@ from lib.pstack_pin import FACTORY_DIR
 from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.qa_env_manifest import MANIFEST_ORIGINS, valid_scratch_path
 from lib.qa_storage import PASS_OUTPUT, LaneLinks, UploadLink, pack_key
+
+if TYPE_CHECKING:
+    from lib.role_context import KnowledgeContext
 
 LaneKind = Literal["head", "regression", "base-check"]
 
@@ -61,6 +64,7 @@ class LaneFacts:
     links: LaneLinks
     design_refs: tuple[str, ...] = ()
     environment_manifest: Mapping[str, object] | None = None
+    knowledge: KnowledgeContext | None = None
 
 
 def design_ref_ok(ref: str) -> bool:
@@ -128,6 +132,7 @@ def render_qa_brief(facts: LaneFacts, runner: str) -> str:
         _health(facts),
         _driving(facts),
         _scenarios(facts),
+        *([_knowledge(facts.knowledge)] if facts.knowledge is not None else []),
         *([_visual(facts)] if facts.design_refs else []),
         *([_targets(facts)] if any(s.target is not None for s in facts.scenarios) else []),
         _packs(facts),
@@ -142,6 +147,12 @@ def render_qa_brief(facts: LaneFacts, runner: str) -> str:
         _never(facts),
     ]
     return "\n\n".join(section.rstrip() for section in sections) + "\n"
+
+
+def _knowledge(knowledge: KnowledgeContext) -> str:
+    from lib.role_context import render_knowledge
+
+    return render_knowledge(knowledge)
 
 
 def _check(facts: LaneFacts, runner: str) -> None:

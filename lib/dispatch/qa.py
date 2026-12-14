@@ -44,6 +44,7 @@ from lib.update_check import HeadDiff
 if TYPE_CHECKING:
     from lib.evidence.scenarios import LiveScenarios
     from lib.qa_attribution import Cause, LaneChecks, Role
+    from lib.role_context import KnowledgeContext
 
 OPEN_STATES = ("queued", "running")
 _QA_RUN = re.compile(r"^\s*<!--\s*qa-run\s+([A-Za-z0-9._:-]+)\s*-->\s*$", re.MULTILINE)
@@ -501,6 +502,8 @@ class QaPort(Protocol):
 
     def _write_state_label(self, ticket: TrackedTicket, state: str) -> None: ...
 
+    def _qa_knowledge(self, ticket: TrackedTicket) -> KnowledgeContext | None: ...
+
     def record_poll_error(
         self,
         repo: str,
@@ -727,6 +730,10 @@ class QaCoordinator:
             payload["visual_gaps"] = list(visual_gaps)
         if design_refs := _design_refs(ticket):
             payload["design_refs"] = list(design_refs)
+        if (knowledge := self.port._qa_knowledge(ticket)) is not None:
+            from lib.role_context import knowledge_record
+
+            payload["knowledge"] = knowledge_record(knowledge)
         job = self.queue.enqueue_in_transaction(
             connection,
             JobRequest(
