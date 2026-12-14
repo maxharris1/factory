@@ -5,8 +5,17 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from lib.followups import split_parent  # noqa: E402
+from lib.pr_title import github_source  # noqa: E402
 
 REPO = "maxharris1/factory"
 CARRY = {4972, 4973, 4974, 4975}
@@ -58,9 +67,9 @@ def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tu
         item = rows[number]
         if "pull_request" in item:
             continue
-        match = re.match(r"Split from #(\d+) \(plan ", item.get("body") or "")
-        if match and int(match[1]) in cohort:
-            children[number] = int(match[1])
+        parent = split_parent(item.get("body") or "")
+        if parent in cohort:
+            children[number] = parent
             cohort.add(number)
         if "factory:v2" in _names(item):
             cohort.add(number)
@@ -85,8 +94,8 @@ def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tu
     for number, item in rows.items():
         if "pull_request" not in item:
             continue
-        match = re.match(r"Fixes #(\d+)\b", item.get("body") or "", re.I)
-        if not match or int(match[1]) not in cohort:
+        source = github_source(item, REPO, str(number))
+        if not source or int(source[1:]) not in cohort:
             continue
         if item["pull_request"].get("merged_at"):
             merged += 1
@@ -108,6 +117,10 @@ def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tu
         alerts.append("No green main checkpoint in the latest 100 runs.")
     elif latest["head_sha"] != tip and now - _time(latest["updated_at"]) > timedelta(hours=1):
         alerts.append("Main differs from the last green head and its verification is over an hour old.")
+    for run in runs:
+        if run["status"] != "completed" and now - _time(run["created_at"]) > timedelta(hours=1):
+            alerts.append(f"Main run {run['status']} for over an hour. Check runner capacity.")
+            break
     if streak >= 3:
         alerts.append(f"{streak} cancelled main runs since the last completed non-cancelled result.")
     if any(r["head_sha"] == tip and r["conclusion"] == "failure" for r in runs[:1]):
