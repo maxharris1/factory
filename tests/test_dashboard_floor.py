@@ -629,7 +629,8 @@ def _qa_lane(lane_no: int, lane: list[str], repo: str | None = REPO, ticket_id: 
             "state": "running", "agent_url": None, "has_stream": True}
 
 
-QA_TICKET = dict(_qa_lane(1, [JOB_A[:16], JOB_A[16:]]), run=[JOB_W[:16], JOB_W[16:]])
+QA_TICKET = dict(_qa_lane(1, [JOB_A[:16], JOB_A[16:]]), run=[JOB_W[:16], JOB_W[16:]],
+                 scenarios=["qa-1", "qa-2"], telemetry={"live_activity": "Testing <save>"}, elapsed_seconds=3660)
 QA_ORPHAN = _qa_lane(6, [JOB_B[:16], JOB_B[16:]], None, None)
 QA_BAD = _qa_lane(5, ["BADHEX0000000000", JOB_W[16:]])
 
@@ -657,7 +658,9 @@ def test_the_script_qa_lane_row_is_the_server_qa_lane_row(tmp_path: Path, seeded
     assert '<span class="ticket">lane 6</span>' in qa
     assert "data-drawer-job" not in qa
     href = _e(ticket_page_href(QA_TICKET) + "&qa=" + JOB_W + "&lane=1")
-    assert re.findall(r'<a class="qa-lane-link" href="([^"]+)">([^<]+)</a>', qa) == [(href, "Open lane 1")]
+    assert re.findall(r'href="([^"]+)"', qa) == [href]
+    assert "Open lane" not in qa and "<button" not in qa
+    assert "Testing &lt;save&gt;" in qa and "0 of 2 scenarios" in qa and "1h 01m" in qa
 
 
 @pytest.fixture

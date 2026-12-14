@@ -144,6 +144,10 @@ ORDER_PREFIX = "/inbox-order"
 REPOS_PACK = ROOT / "tests" / "fixtures" / "dashboard_inbox_repos" / "status.json"
 REPOS_PREFIX = "/inbox-repos"
 REPOS_EMPTY_PREFIX = "/inbox-repos-empty"
+TREE_PACK = ROOT / "tests" / "fixtures" / "dashboard_tree" / "status.json"
+TREE_EMPTY_PACK = ROOT / "tests" / "fixtures" / "dashboard_tree" / "empty.json"
+TREE_PREFIX = "/tickets-tree"
+TREE_EMPTY_PREFIX = "/tickets-tree-empty"
 INBOX_BRIEFS_PREFIX = "/inbox-briefs"
 TICKET_QA_PREFIX = "/ticket-qa"
 INBOX_BRIEFS_READY = {
@@ -1657,6 +1661,10 @@ def main() -> int:
     repos = packed(db, evals, REPOS_PACK)
     MountedSite(run / "inbox-repos", repos, REPOS_PREFIX).mount(http, server)
     MountedSite(run / "inbox-repos-empty", repos, REPOS_EMPTY_PREFIX, poll, repos_empty_poll).mount(http, server)
+    for pack, prefix in ((TREE_PACK, TREE_PREFIX), (TREE_EMPTY_PACK, TREE_EMPTY_PREFIX)):
+        MountedSite(
+            run / prefix.lstrip("/"), packed(db, evals, pack), prefix, refresh_paths=("tickets.html",)
+        ).mount(http, server)
     briefs_initial, briefs_polled = seed_inbox_briefs(run / "inbox-briefs.db", evals, now)
     MountedSite(run / "inbox-briefs", briefs_initial, INBOX_BRIEFS_PREFIX, poll, lambda _s: briefs_polled).mount(
         http, server
@@ -1677,6 +1685,8 @@ def main() -> int:
     print(f"inbox order: http://127.0.0.1:{actual_port}{ORDER_PREFIX}/inbox.html", flush=True)
     print(f"inbox repos: http://127.0.0.1:{actual_port}{REPOS_PREFIX}/inbox.html", flush=True)
     print(f"inbox repos empty: http://127.0.0.1:{actual_port}{REPOS_EMPTY_PREFIX}/inbox.html", flush=True)
+    print(f"tickets tree: http://127.0.0.1:{actual_port}{TREE_PREFIX}/tickets.html", flush=True)
+    print(f"tickets tree empty: http://127.0.0.1:{actual_port}{TREE_EMPTY_PREFIX}/tickets.html", flush=True)
     print(f"inbox briefs: http://127.0.0.1:{actual_port}{INBOX_BRIEFS_PREFIX}/inbox.html", flush=True)
     print(f"session drawer: http://127.0.0.1:{actual_port}{DRAWER_PREFIX}/", flush=True)
     print(f"inbox acts: http://127.0.0.1:{actual_port}{INBOX_ACTS_PREFIX}/", flush=True)

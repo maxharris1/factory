@@ -6,8 +6,12 @@ from collections.abc import Callable
 
 import pytest
 
-from lib.feeder.template import IntakeTemplate, parse_intake
-from lib.followups import split_dependencies, split_issue, split_parts
+from lib.evidence.criteria import numbered
+from lib.feeder.template import BODY_LIMIT, IntakeTemplate, parse_intake
+from lib.feeder_gates import parse_gate_lines
+from lib.followups import SplitPart, _defuse_gate_lines, slice_sections, split_dependencies, split_issue, split_parts
+from tests.test_dispatch_split import DesignSplitFlow, _two_part_plan
+from tests.test_plan_size import estimated
 
 BOARD = "docs/design/mission-control/live-qa/artboards/QaLane.dc.html"
 JOURNEY = "dashboard-session-drawer"
@@ -133,3 +137,186 @@ def test_dropping_one_obligation_names_exactly_that_loss(lost, old, new):
 
 def test_backend_split_reports_no_false_loss():
     assert _losses(BACKEND_PARENT, BACKEND_PLAN, {}, BACKEND_REQUIREMENTS) == ()
+
+
+SPEC_PLAN = """## Proposed split
+
+### First half
+Scope: the widget's header in `lib/a.py`.
+- ac-1: The header shows A.
+Depends on: none
+Estimate: 150
+
+### Second half
+- ac-2: The footer shows B in `lib/b.py`.
+Depends on: part 1
+Estimate: 150
+"""
+
+DESIGN = """The header is one row: title left, status pill right.
+
+```text
+## Context & Anchors
+Risk: high
+```
+
+| State | Copy |
+| --- | --- |
+| empty | `Nothing yet` |"""
+CONTRACTS = "- A slice keeps its criteria.\n- Retries never duplicate a slice."
+ANCHORS = "- `lib/followups.py` `split_issue` builds the body."
+
+
+def _spec_parent(design: str = DESIGN, contracts: str = CONTRACTS, anchors: str = ANCHORS, goal: str = "Ship the widget.") -> str:
+    return (
+        "Risk: low\nPlan first: yes\nDepends on: none\nTouches: lib/a.py, lib/b.py\n"
+        "Design ref: docs/design/board.html\nFeatures: some-journey\n\n"
+        f"## Goal\n\n{goal}\n\n"
+        f"## Design & UX Specification\n\n{design}\n\n"
+        f"## Behavioral Contracts & Invariants\n\n{contracts}\n\n"
+        f"## Context & Anchors\n\n{anchors}\n\n"
+        "## Out of scope\n\n- The gadget.\n"
+    )
+
+
+def _slice(parent_body: str, plan: str = SPEC_PLAN, index: int = 0) -> tuple[SplitPart, str]:
+    parent = parse_intake(parent_body, ())
+    part = split_parts(plan)[index]
+    _, body = split_issue(
+        "5445", "https://x/pull/1#issuecomment-9", "9", index + 1, part, "low", (), (), parent.design_refs,
+        goal=parent.goal, out_of_scope=parent.out_of_scope,
+        touches=parse_gate_lines(parent_body, "").touches, sections=slice_sections(parent_body),
+    )
+    return part, body
+
+
+def test_slice_inherits_parent_spec_sections_between_goal_and_out_of_scope():
+    _, body = _slice(_spec_parent())
+    headings = ["## Goal", "## Design & UX Specification", "## Behavioral Contracts & Invariants",
+                "## Context & Anchors", "## Out of scope"]
+    assert [body.index(f"\n{heading}\n") for heading in headings] == sorted(
+        body.index(f"\n{heading}\n") for heading in headings
+    )
+    for heading, text in (("Design & UX Specification", DESIGN), ("Behavioral Contracts & Invariants", CONTRACTS),
+                          ("Context & Anchors", ANCHORS)):
+        assert f"## {heading}\n\n{_defuse_gate_lines(text)}\n\n" in body
+    assert body.count("\n## Context & Anchors\n") == 1
+    assert "- ac-1: The header shows A.\n\nEstimate: 150\n\n<!-- orch-split plan=9 part=1 -->" in body
+
+
+def test_filed_slices_carry_parent_spec_sections(tmp_path):
+    flow = DesignSplitFlow(tmp_path, issue_body=_spec_parent())
+    plan = _two_part_plan("- ac-1: Write A in `lib/a.py`.", "- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    bodies = [body for _, body, _ in flow.actions.issues.values()]
+    assert len(bodies) == 2
+    for body in bodies:
+        for heading in ("Design & UX Specification", "Behavioral Contracts & Invariants", "Context & Anchors"):
+            assert f"\n## {heading}\n\n> " in body
+
+
+def test_inherited_gate_lines_do_not_act_on_the_slice():
+    design = (
+        "Risk: high\n- qa: the page shows X\nTouches: lib/x.py\nType: banana\n"
+        "Features: foo\nDesign ref: docs/other.html\n\n### Acceptance criteria\n\n- ac-9: extra"
+    )
+    part, body = _slice(_spec_parent(design=design))
+    child = parse_intake(body, ())
+    assert child.risk == "low"
+    assert child.criteria == part.criteria
+    assert child.qa_criteria == ()
+    assert child.defects == ()
+    assert child.design_refs == ("docs/design/board.html",)
+    assert parse_gate_lines(body, "").touches == {"lib/a.py"}
+    assert [criterion.id for criterion in numbered(body)] == ["ac-1"]
+
+
+def test_oversized_sections_keep_design_and_note_the_rest():
+    design, contracts, anchors = "d" * 5_000, "c" * 5_000, "a" * 4_000
+    _, body = _slice(_spec_parent(design, contracts, anchors))
+    assert f"## Design & UX Specification\n\n> {design}\n\n" in body
+    assert body.count("(Behavioral Contracts & Invariants is in the parent ticket #5445)") == 1
+    assert body.count("(Context & Anchors is in the parent ticket #5445)") == 1
+    assert contracts not in body and anchors not in body
+    assert len(body) < 20_000
+
+
+def test_body_cap_drops_sections_in_order():
+    _, body = _slice(_spec_parent("d" * 8_000, "", "", goal="g" * 12_000))
+    assert "(Design & UX Specification is in the parent ticket #5445)" in body
+    assert "d" * 8_000 not in body
+    assert "g" * 12_000 in body
+    assert len(body) < 20_000
+
+
+def test_parent_without_spec_sections_renders_byte_identical_slice():
+    parent = (
+        "Risk: low\nPlan first: yes\nDepends on: none\nTouches: lib/a.py, lib/b.py\n"
+        "Design ref: docs/design/board.html\nFeatures: some-journey\n\n"
+        "## Goal\n\nShip the widget.\n\n## Out of scope\n\n- The gadget.\n"
+    )
+    assert slice_sections(parent) == ()
+    _, body = _slice(parent)
+    assert body == (
+        "Split from #5445 (plan https://x/pull/1#issuecomment-9).\n\nRisk: low\nPlan first: no\n"
+        "Depends on: none\nConflicts with: none\nTouches: lib/a.py\nDesign ref: docs/design/board.html\n\n"
+        "## Goal\n\nShip the widget.\n\n## Scope\n\n> the widget's header in `lib/a.py`.\n\n"
+        "## Out of scope\n\n- The gadget.\n\n## Acceptance criteria\n\n- ac-1: The header shows A.\n\n"
+        "Estimate: 150\n\n<!-- orch-split plan=9 part=1 -->"
+    )
+
+
+def test_part_section_replaces_parents():
+    plan = SPEC_PLAN.replace("Estimate: 150\n\n### Second", "Estimate: 150\n\n#### Context & Anchors\n\nmine\n\n### Second")
+    _, body = _slice(_spec_parent(), plan)
+    assert "## Context & Anchors\n\n> mine\n\n" in body
+    assert _defuse_gate_lines(ANCHORS) not in body
+    assert _defuse_gate_lines(DESIGN) in body and _defuse_gate_lines(CONTRACTS) in body
+
+
+def test_design_within_section_budget_is_kept_when_the_others_are_noted():
+    _, body = _slice(_spec_parent("d" * 8_900, "b" * 2_600, "c" * 2_500))
+    assert f"## Design & UX Specification\n\n> {'d' * 8_900}\n\n" in body
+    assert "(Behavioral Contracts & Invariants is in the parent ticket #5445)" in body
+    assert "(Context & Anchors is in the parent ticket #5445)" in body
+
+
+def test_a_noted_section_keeps_its_heading_so_it_never_joins_the_goal():
+    plan = SPEC_PLAN.replace("Scope: the widget's header in `lib/a.py`.\n", "")
+    _, body = _slice(_spec_parent("d" * 9_100, "", ""), plan)
+    assert "## Design & UX Specification\n\n(Design & UX Specification is in the parent ticket #5445)\n\n" in body
+    assert parse_intake(body, ()).goal == ("Ship the widget.",)
+
+
+def test_noted_section_without_scope_files_both_slices(tmp_path):
+    flow = DesignSplitFlow(tmp_path, issue_body=_spec_parent("d" * 9_100, "", ""))
+    plan = _two_part_plan("- ac-1: Write A in `lib/a.py`.", "- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert len(flow.actions.issues) == 2
+
+
+@pytest.mark.parametrize("goal_length", [11_586, 11_587, 11_588, 11_589])
+def test_dependent_slice_near_the_cap_notes_a_section_instead_of_rejecting_the_split(tmp_path, goal_length):
+    flow = DesignSplitFlow(tmp_path, issue_body=_spec_parent("x" * 8_000, "", "", goal="g" * goal_length))
+    plan = _two_part_plan("- ac-1: Write A in `lib/a.py`.", "Scope: Second change.\n- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert len(flow.actions.issues) == 2
+    second = flow.actions.issues[301][1]
+    assert "Depends on: #300\n" in second and len(second) < BODY_LIMIT
+    assert "(Design & UX Specification is in the parent ticket #1117)" in second
+
+
+def test_split_whose_slice_cannot_fit_the_feeder_cap_is_rejected(tmp_path):
+    flow = DesignSplitFlow(tmp_path, issue_body=_spec_parent("abc", "def", "ghi", goal="g" * 19_540))
+    plan = _two_part_plan("Scope: A.\n- ac-1: Write A in `lib/a.py`.", "Scope: B.\n- ac-2: Write B in `lib/b.py`.")
+    assert flow.plan("500", "ac=met", estimated(300, plan)) != "auto-split"
+    assert flow.actions.issues == {}
+
+
+def test_part_section_inside_a_fence_still_replaces_the_parents():
+    plan = SPEC_PLAN.replace(
+        "### Second half", "#### Design & UX Specification\n\n~~~text\nClick Cancel.\n~~~\n\n### Second half"
+    )
+    part, body = _slice(_spec_parent("Click Save."), plan)
+    assert part.sections == (("Design & UX Specification", "~~~text\nClick Cancel.\n~~~"),)
+    assert "Click Cancel." in body and "Click Save." not in body

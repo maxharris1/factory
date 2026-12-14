@@ -21,7 +21,16 @@ from typing import Literal, Protocol
 
 from markdown_it import MarkdownIt
 
-from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines, path_matches, path_tokens, unfenced_lines
+from lib.feeder_gates import (
+    FILE_PATH,
+    Ref,
+    _code_lines,
+    github_ref,
+    parse_gate_lines,
+    path_matches,
+    path_tokens,
+    unfenced_lines,
+)
 from lib.handoff import plan_estimate
 from lib.journeys import Journey, qa_tag
 
@@ -287,6 +296,10 @@ def _defuse_gate_lines(text: str) -> str:
 
 
 SPLIT_LIMIT = 4_000
+SLICE_SECTIONS = ("Design & UX Specification", "Behavioral Contracts & Invariants", "Context & Anchors")
+INHERITED_LIMIT = 9_000
+SPLIT_DEPENDS_WORST = 9_999_999
+"""The largest `Depends on:` issue a slice is sized for, so its sections do not depend on the numbers filed."""
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
 _SPLIT_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*?)\s*$")
 _SPLIT_CRITERION = re.compile(r"ac-\w+:", re.IGNORECASE)
@@ -327,21 +340,58 @@ class SplitPart:
     design_refs: tuple[str, ...] | None = None
     goal: str | None = None
     touches: tuple[str, ...] | None = None
+    sections: tuple[tuple[str, str], ...] = ()
+
+
+def _heading_key(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+_SLICE_KEYS = {_heading_key(heading): heading for heading in SLICE_SECTIONS}
+
+
+def slice_sections(text: str) -> tuple[tuple[str, str], ...]:
+    """Each of `SLICE_SECTIONS` the text has, with its body as written; a section ends at
+    the next heading of its depth or shallower, and headings inside code never count."""
+    lines = re.sub(r"\r\n?", "\n", text or "").split("\n")
+    code = _code_lines("\n".join(lines))
+    found: dict[str, str] = {}
+    current: tuple[str, int, int] | None = None
+
+    def close(end: int) -> None:
+        heading, _, start = current
+        found.setdefault(heading, "\n".join(lines[start:end]).strip("\n").rstrip())
+
+    for index, line in enumerate(lines):
+        match = None if index in code else _HEADING.match(line.strip())
+        if match is None:
+            continue
+        level = len(match.group(1))
+        if current is not None and level <= current[1]:
+            close(index)
+            current = None
+        if current is None and (heading := _SLICE_KEYS.get(_heading_key(match.group(2)))):
+            current = (heading, level, index + 1)
+    if current is not None:
+        close(len(lines))
+    return tuple((heading, found[heading]) for heading in SLICE_SECTIONS if found.get(heading))
+
+
+def _split_bounds(lines: list[str]) -> tuple[int, int] | None:
+    start, level = -1, 0
+    for index, line in enumerate(lines):
+        heading = _HEADING.match(line.strip())
+        if level and heading and len(heading.group(1)) <= level:
+            return start, index
+        if not level and heading and heading.group(2).lower() == "proposed split":
+            start, level = index, len(heading.group(1))
+    return None if start < 0 else (start, len(lines))
 
 
 def _split_section(lines: Iterable[str]) -> list[str]:
-    section: list[str] = []
-    level = 0
-    for line in lines:
-        heading = _HEADING.match(line.strip())
-        if level and heading and len(heading.group(1)) <= level:
-            break
-        if level:
-            section.append(line)
-        elif heading and heading.group(2).lower() == "proposed split":
-            level = len(heading.group(1))
-            section.append(line)
-    return section
+    lines = list(lines)
+    bounds = _split_bounds(lines)
+    return [] if bounds is None else lines[bounds[0]:bounds[1]]
 
 
 def proposed_split(plan_text: str) -> str:
@@ -359,19 +409,26 @@ def _bounded_split_text(section: list[str]) -> str:
 
 
 def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
-    section = _split_section(unfenced_lines(plan_text))
-    if not section:
+    raw = re.sub(r"\r\n?", "\n", plan_text or "").split("\n")
+    code = _code_lines("\n".join(raw))
+    unfenced = [(index, line) for index, line in enumerate(raw) if index not in code]
+    bounds = _split_bounds([line for _, line in unfenced])
+    if bounds is None:
         return ()
-    child = len(_HEADING.match(section[0].strip()).group(1)) + 1
-    blocks: list[tuple[str, list[str]]] = []
-    for line in section[1:]:
+    section = unfenced[bounds[0]:bounds[1]]
+    end = unfenced[bounds[1]][0] if bounds[1] < len(unfenced) else len(raw)
+    child = len(_HEADING.match(section[0][1].strip()).group(1)) + 1
+    blocks: list[tuple[str, list[str], int]] = []
+    for index, line in section[1:]:
         heading = _HEADING.match(line.strip())
         if heading and len(heading.group(1)) == child:
-            blocks.append((heading.group(2), []))
+            blocks.append((heading.group(2), [], index))
         elif blocks:
             blocks[-1][1].append(line)
+    starts = [start for _, _, start in blocks] + [end]
+    texts = ["\n".join(raw[start + 1:stop]) for start, stop in zip(starts, starts[1:])]
     kept = {}
-    for number, (title, block) in enumerate(blocks, 1):
+    for number, (title, block, _) in enumerate(blocks, 1):
         scope, lines = _split_scope(block)
         criteria, rest = _split_criteria(lines)
         if criteria:
@@ -392,6 +449,7 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
             design_refs=_split_design_ref_field(lines),
             goal=_split_goal(lines),
             touches=_split_touches(lines),
+            sections=slice_sections(texts[old - 1]),
         ))
     return tuple(parts) if len(parts) >= 2 else ()
 
@@ -549,8 +607,11 @@ def split_issue(
     goal: tuple[str, ...] = (),
     out_of_scope: tuple[str, ...] = (),
     touches: Collection[str] = (),
+    sections: tuple[tuple[str, str], ...] = (),
 ) -> tuple[str, str]:
     """The child issue's title and body; `journeys`, `design_refs` and the keyword arguments come from the parent."""
+    from lib.feeder.template import BODY_LIMIT
+
     depends = ", ".join(f"#{ref}" for ref in depends_on) or "none"
     criteria = "".join(f"- {criterion}\n" for criterion in part.criteria)
     goal_text = "\n\n".join(_ungated((part.goal,) if part.goal else goal))
@@ -561,14 +622,37 @@ def split_issue(
     write_set = _split_write_set(part, touches)
     touches_line = f"Touches: {', '.join(write_set)}\n" if write_set else ""
     estimate = "" if part.estimate is None else f"Estimate: {part.estimate}\n\n"
-    body = (
+    head = (
         f"Split from #{issue} (plan {plan_url}).\n\n"
         f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n{touches_line}"
         f"{_split_features(part.criteria, journeys)}"
-        f"{_split_design_refs(part, design_refs)}\n{goal_section}{scope}{excluded_section}"
+        f"{_split_design_refs(part, design_refs)}\n{goal_section}{scope}"
+    )
+    tail = (
+        f"{excluded_section}"
         f"## Acceptance criteria\n\n{criteria}\n{estimate}{split_marker(comment_id, number)}"
     )
+    worst = ", ".join(f"#{SPLIT_DEPENDS_WORST}" for _ in depends_on) or "none"
+    room = BODY_LIMIT - len(head) - len(tail) - (len(worst) - len(depends))
+    inherited = _inherited_sections(issue, part.sections, sections, room)
+    body = head + inherited + tail
     return (part.title or f"Part {number} of #{issue}")[:256], body
+
+
+def _inherited_sections(
+    issue: str, own: tuple[tuple[str, str], ...], parent: tuple[tuple[str, str], ...], room: int
+) -> str:
+    mine, theirs = dict(own), dict(parent)
+    blocks = {
+        heading: f"## {heading}\n\n{_defuse_gate_lines(text)}\n\n"
+        for heading in SLICE_SECTIONS
+        if (text := mine.get(heading) or theirs.get(heading))
+    }
+    kept = [heading for heading in blocks if heading not in mine]
+    while kept and (sum(len(blocks[h]) for h in kept) > INHERITED_LIMIT or len("".join(blocks.values())) >= room):
+        heading = kept.pop()
+        blocks[heading] = f"## {heading}\n\n({heading} is in the parent ticket #{issue})\n\n"
+    return "".join(blocks.values())
 
 
 def _ungated(paragraphs: Iterable[str]) -> tuple[str, ...]:
