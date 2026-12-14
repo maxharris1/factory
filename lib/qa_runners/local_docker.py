@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -397,7 +399,20 @@ class LocalDockerRunner:
         if not repo_cache.exists():
             repo_cache.parent.mkdir(parents=True, exist_ok=True)
             url = _assert_safe_source(self.config.repo_url_template.format(repo=lane.repo), home=self._home)
-            self._git_ok("clone", "--bare", "--", url, str(repo_cache), timeout=180)
+            staging = Path(tempfile.mkdtemp(dir=repo_cache.parent, prefix=f".{repo_cache.name}."))
+            try:
+                self._git_ok("clone", "--bare", "--", url, str(staging), timeout=180)
+                try:
+                    os.rename(staging, repo_cache)
+                except OSError as exc:
+                    if not (
+                        exc.errno in (errno.EEXIST, errno.ENOTEMPTY)
+                        and not repo_cache.is_symlink()
+                        and repo_cache.is_dir()
+                    ):
+                        raise LaunchFailed(f"failed to publish repo cache {repo_cache}: {exc}") from None
+            finally:
+                _remove(staging)
         lane_refs = f"refs/factory-qa/{container_name_for(lane.lane_id)}"
         refs = [f"{lane_refs}/base", *(f"{lane_refs}/c{index}" for index in range(len(lane.commits)))]
         try:

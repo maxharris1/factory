@@ -2,27 +2,39 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.request
 from collections import defaultdict
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import pytest
 
 from lib import qa_browser_evidence, qa_capabilities as caps, qa_evidence, qa_fixture_db, qa_storage
 from lib.factory_md import QaConfig, QaLane, QaRunner
-from lib.qa_runners.local_docker import write_lane_evidence
+from lib.qa_runners import Lane, LaunchFailed
+from lib.qa_runners.local_docker import (
+    LocalDockerConfig,
+    LocalDockerRunner,
+    container_name_for,
+    write_lane_evidence,
+)
 from tests.conftest import sandbox_env
 from tests.dashboard_test_support import Browser, needs_chrome
+from tests.test_qa_local_docker import CREDENTIAL, GIT_ENV, FakeDocker, git, source_repo
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 APP_SCRIPT = REPO_ROOT / "tests" / "fixtures" / "local_parity" / "app.py"
@@ -64,27 +76,88 @@ def _head_sha() -> str:
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
 
 
+def _collect_failure_output(proc: subprocess.Popen[str], deadline: float) -> tuple[int | None, str]:
+    chunks: list[bytes] = []
+    if proc.stderr is not None:
+        fd = proc.stderr.fileno()
+        drained_after_deadline = 0
+        while True:
+            remaining = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([fd], [], [], min(remaining, 0.05))
+            if ready:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if remaining <= 0.0:
+                    drained_after_deadline += len(chunk)
+                    if drained_after_deadline >= 65536:
+                        break
+                continue
+            if proc.poll() is not None or remaining <= 0.0:
+                break
+    if proc.poll() is None:
+        remaining = max(0.0, deadline - time.monotonic())
+        if remaining > 0.0:
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                pass
+    return proc.poll(), b"".join(chunks).decode("utf-8", errors="replace")
+
+
 def _wait_ready(proc: subprocess.Popen[str], timeout: float = 15.0) -> str:
     assert proc.stdout is not None
     deadline = time.monotonic() + timeout
+    stdout_fd = proc.stdout.fileno()
+    buf = b""
     while time.monotonic() < deadline:
         remaining = max(0.0, deadline - time.monotonic())
-        ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 0.25))
+        ready, _, _ = select.select([stdout_fd], [], [], min(remaining, 0.25))
         if not ready:
             if proc.poll() is not None:
                 break
             continue
-        line = proc.stdout.readline()
-        if not line:
+        chunk = os.read(stdout_fd, 4096)
+        if not chunk:
             break
+        buf += chunk
+        while b"\n" in buf:
+            raw_line, buf = buf.split(b"\n", 1)
+            line = raw_line.decode("utf-8", errors="replace")
+            if line.startswith("ready: "):
+                return line.removeprefix("ready: ").strip()
+    if buf:
+        line = buf.decode("utf-8", errors="replace")
         if line.startswith("ready: "):
             return line.removeprefix("ready: ").strip()
-    stderr = proc.stderr.read() if proc.stderr is not None else ""
-    raise RuntimeError(f"parity app never became ready (exit={proc.poll()}): {stderr}")
+    exit_code, stderr = _collect_failure_output(proc, deadline)
+    raise RuntimeError(f"parity app never became ready (exit={exit_code}): {stderr}")
+
+
+def _close_pipes(proc: subprocess.Popen[str]) -> None:
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            stream.close()
+
+
+def _seed_notes(handle: qa_fixture_db.LaneHandle, env: dict[str, str]) -> None:
+    with qa_fixture_db.open_readwrite(handle, env=env) as conn:
+        conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        conn.execute("INSERT INTO notes (body) VALUES (?)", (SEEDED_BODY,))
+        conn.commit()
 
 
 @contextmanager
-def _boot_lane(tmp: Path, lane_no: int, run_id: str) -> Iterator[_BootedLane]:
+def _boot_lane(
+    tmp: Path,
+    lane_no: int,
+    run_id: str,
+    *,
+    seed: Callable[[qa_fixture_db.LaneHandle, dict[str, str]], None] | None = None,
+    app_script: Path = APP_SCRIPT,
+    ready_timeout: float = 15.0,
+) -> Iterator[_BootedLane]:
     root = tmp / f"lane-{run_id}-{lane_no}"
     assert not root.exists()
     home = tmp / f"home-{run_id}-{lane_no}"
@@ -94,10 +167,7 @@ def _boot_lane(tmp: Path, lane_no: int, run_id: str) -> Iterator[_BootedLane]:
         home.mkdir(parents=True)
         env = sandbox_env(home)
         handle = qa_fixture_db.claim(root, "fixture.db", lane=str(lane_no), run_id=run_id, env=env)
-        with qa_fixture_db.open_readwrite(handle, env=env) as conn:
-            conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
-            conn.execute("INSERT INTO notes (body) VALUES (?)", (SEEDED_BODY,))
-            conn.commit()
+        (_seed_notes if seed is None else seed)(handle, env)
         qa_fixture_db.snapshot(handle, env=env)
         app_env = {
             **env,
@@ -107,17 +177,18 @@ def _boot_lane(tmp: Path, lane_no: int, run_id: str) -> Iterator[_BootedLane]:
             "QA_RUN_ID": handle.run_id,
         }
         proc = subprocess.Popen(
-            [sys.executable, str(APP_SCRIPT)],
+            [sys.executable, str(app_script)],
             env=app_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        url = _wait_ready(proc)
+        url = _wait_ready(proc, timeout=ready_timeout)
     except BaseException:
         if proc is not None:
             proc.kill()
             proc.wait(timeout=5)
+            _close_pipes(proc)
         shutil.rmtree(root, ignore_errors=True)
         raise
     try:
@@ -129,6 +200,7 @@ def _boot_lane(tmp: Path, lane_no: int, run_id: str) -> Iterator[_BootedLane]:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+        _close_pipes(proc)
 
 
 class _CdpContext:
@@ -488,3 +560,390 @@ def test_write_lane_evidence_refuses_a_result_for_another_run(tmp_path: Path) ->
     assert saved["run_id"] == "run-1"
     assert saved["lane"] == 1
     assert saved["commit"] == commit
+
+
+class _ConcurrentRun:
+    def __init__(
+        self,
+        docker: FakeDocker,
+        *,
+        on_git: Callable[[list[str], Path | None, int], subprocess.CompletedProcess[str] | None] | None = None,
+    ) -> None:
+        self.docker = docker
+        self._on_git = on_git
+        self._lock = threading.Lock()
+
+    def __call__(
+        self,
+        argv: list[str],
+        *,
+        cwd: Path | None = None,
+        timeout: int = 60,
+    ) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "git":
+            if self._on_git is not None:
+                override = self._on_git(argv, cwd, timeout)
+                if override is not None:
+                    return override
+            return subprocess.run(
+                list(argv),
+                cwd=cwd,
+                env=GIT_ENV,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        with self._lock:
+            return self.docker(argv, cwd=cwd, timeout=timeout)
+
+
+def _runner_lane(lane_id: str, commits: tuple[str, ...] = ()) -> Lane:
+    return Lane(
+        lane_id=lane_id,
+        brief="# QA lane brief\nRun checks.\n",
+        repo="maxharris1/cleffy",
+        base_ref="main",
+        environment_name="qa-local",
+        model=None,
+        commits=commits,
+    )
+
+
+def test_two_simultaneous_fixture_lanes_do_not_collide(tmp_path: Path) -> None:
+    commit = _head_sha()
+    with (
+        _boot_lane(tmp_path, lane_no=1, run_id="run-sim-1") as lane1,
+        _boot_lane(tmp_path, lane_no=2, run_id="run-sim-2") as lane2,
+    ):
+        assert lane1.url != lane2.url
+        assert urlparse(lane1.url).port != urlparse(lane2.url).port
+        assert lane1.handle.root != lane2.handle.root
+        assert lane1.handle.db != lane2.handle.db
+
+        base1 = qa_fixture_db.aggregate(lane1.handle, env=lane1.env)
+        base2 = qa_fixture_db.aggregate(lane2.handle, env=lane2.env)
+
+        id1_a = _api_submit(lane1, "lane-1-alpha")
+        id2_a = _api_submit(lane2, "lane-2-alpha")
+        id1_b = _api_submit(lane1, "lane-1-beta")
+        id2_b = _api_submit(lane2, "lane-2-beta")
+
+        expected1 = [
+            {"id": 1, "body": SEEDED_BODY},
+            {"id": id1_a, "body": "lane-1-alpha"},
+            {"id": id1_b, "body": "lane-1-beta"},
+        ]
+        expected2 = [
+            {"id": 1, "body": SEEDED_BODY},
+            {"id": id2_a, "body": "lane-2-alpha"},
+            {"id": id2_b, "body": "lane-2-beta"},
+        ]
+        assert _api_get_notes(lane1.url) == (200, expected1)
+        assert _api_get_notes(lane2.url) == (200, expected2)
+        assert qa_fixture_db.rows(lane1.handle, "notes", env=lane1.env) == expected1
+        assert qa_fixture_db.rows(lane2.handle, "notes", env=lane2.env) == expected2
+
+        after1 = qa_fixture_db.aggregate(lane1.handle, env=lane1.env)
+        after2 = qa_fixture_db.aggregate(lane2.handle, env=lane2.env)
+        assert after1 != base1
+        assert after2 != base2
+        assert after1 != after2
+
+        qa_fixture_db.restore(lane1.handle, env=lane1.env)
+        assert qa_fixture_db.aggregate(lane1.handle, env=lane1.env) == base1
+        assert _api_get_notes(lane1.url) == (200, [{"id": 1, "body": SEEDED_BODY}])
+        assert qa_fixture_db.aggregate(lane2.handle, env=lane2.env) == after2
+        assert qa_fixture_db.rows(lane2.handle, "notes", env=lane2.env) == expected2
+        assert _api_get_notes(lane2.url) == (200, expected2)
+
+        ev1 = tmp_path / "evidence-sim-1"
+        ev2 = tmp_path / "evidence-sim-2"
+        for lane, before, after, ev_dir in (
+            (lane1, base1, after1, ev1),
+            (lane2, base2, after2, ev2),
+        ):
+            fixture_ev = qa_fixture_db.evidence(lane.handle, before, after)
+            staged = tmp_path / f".{lane.run_id}-fixture-ev.json"
+            qa_fixture_db.write_evidence(lane.handle, fixture_ev, staged, env=lane.env)
+            fixture_bytes = staged.read_bytes()
+            staged.unlink()
+            write_lane_evidence(
+                ev_dir,
+                run_id=lane.run_id,
+                lane_no=lane.lane_no,
+                result={"run_id": lane.run_id, "lane": lane.lane_no, "commit": commit, "status": "PASS"},
+                files={"fixture-evidence.json": fixture_bytes},
+            )
+            assert qa_evidence.stored(ev_dir)["mismatches"] == []
+
+        assert json.loads((ev1 / qa_storage.RESULT_NAME).read_text(encoding="utf-8"))["run_id"] == "run-sim-1"
+        assert json.loads((ev2 / qa_storage.RESULT_NAME).read_text(encoding="utf-8"))["run_id"] == "run-sim-2"
+
+
+def test_two_simultaneous_runner_launches_share_a_cold_repo_cache(tmp_path: Path) -> None:
+    source, base_sha = source_repo(tmp_path)
+    work_root = tmp_path / "lanes"
+    repo_cache_root = tmp_path / "repos"
+    home = tmp_path / "home"
+    cfg = LocalDockerConfig(
+        work_root=work_root,
+        repo_cache_root=repo_cache_root,
+        repo_url_template=str(source),
+    )
+
+    barrier = threading.Barrier(2, timeout=10)
+    count_lock = threading.Lock()
+    bare_clone_calls = 0
+
+    def on_git(argv: list[str], cwd: Path | None, timeout: int) -> subprocess.CompletedProcess[str] | None:
+        nonlocal bare_clone_calls
+        if argv[:3] == ["git", "clone", "--bare"]:
+            with count_lock:
+                bare_clone_calls += 1
+            barrier.wait()
+        return None
+
+    docker = FakeDocker()
+    run = _ConcurrentRun(docker, on_git=on_git)
+    runner1 = LocalDockerRunner(cfg, run=run, home=home, environ=CREDENTIAL)
+    runner2 = LocalDockerRunner(cfg, run=run, home=home, environ=CREDENTIAL)
+    lane1 = _runner_lane("lane-cold-1", commits=(base_sha,))
+    lane2 = _runner_lane("lane-cold-2", commits=(base_sha,))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut1 = pool.submit(runner1.launch, lane1)
+        fut2 = pool.submit(runner2.launch, lane2)
+        launched1 = fut1.result()
+        launched2 = fut2.result()
+
+    assert bare_clone_calls == 2
+    assert launched1.agent_id != launched2.agent_id
+    dir1 = work_root / launched1.agent_id
+    dir2 = work_root / launched2.agent_id
+    assert dir1 != dir2
+    assert (dir1 / "worktree" / "app.txt").read_text(encoding="utf-8") == "base\n"
+    assert (dir2 / "worktree" / "app.txt").read_text(encoding="utf-8") == "base\n"
+    assert git("rev-parse", "HEAD", cwd=dir1 / "worktree") == base_sha
+    assert git("rev-parse", "HEAD", cwd=dir2 / "worktree") == base_sha
+
+    repo_cache = repo_cache_root / "maxharris1__cleffy.git"
+    assert list(repo_cache_root.iterdir()) == [repo_cache]
+    assert git("for-each-ref", "refs/factory-qa", cwd=repo_cache) == ""
+    assert set(docker.containers) == {launched1.agent_id, launched2.agent_id}
+
+
+def test_a_failed_fixture_boot_releases_its_port_process_and_root(tmp_path: Path) -> None:
+    def fail_seed(handle: qa_fixture_db.LaneHandle, env: dict[str, str]) -> None:
+        raise RuntimeError("seed boom")
+
+    with pytest.raises(RuntimeError, match="seed boom"):
+        with _boot_lane(tmp_path, lane_no=1, run_id="run-fail-seed", seed=fail_seed):
+            pass
+    assert not (tmp_path / "lane-run-fail-seed-1").exists()
+
+    exit_app = tmp_path / "exit_app.py"
+    exit_app.write_text("import sys\nsys.stderr.write('boot crashed\\n')\nsys.exit(3)\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="boot crashed"):
+        with _boot_lane(tmp_path, lane_no=2, run_id="run-fail-exit", app_script=exit_app):
+            pass
+    assert not (tmp_path / "lane-run-fail-exit-2").exists()
+
+    info_path = tmp_path / "stall-info.json"
+    stall_app = tmp_path / "stall_app.py"
+    stall_app.write_text(
+        "\n".join(
+            [
+                "import json, os, socket, time",
+                "sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+                "sock.bind(('127.0.0.1', 0))",
+                "sock.listen(1)",
+                "port = sock.getsockname()[1]",
+                f"info = {str(info_path)!r}",
+                "tmp = info + '.tmp'",
+                "with open(tmp, 'w', encoding='utf-8') as fh:",
+                "    json.dump({'pid': os.getpid(), 'port': port}, fh)",
+                "os.replace(tmp, info)",
+                "time.sleep(60)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="never became ready"):
+        with _boot_lane(
+            tmp_path,
+            lane_no=3,
+            run_id="run-fail-stall",
+            app_script=stall_app,
+            ready_timeout=1.5,
+        ):
+            pass
+    assert not (tmp_path / "lane-run-fail-stall-3").exists()
+    assert info_path.is_file()
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    with pytest.raises(ProcessLookupError):
+        os.kill(info["pid"], 0)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", info["port"]))
+
+
+def test_failed_fixture_boot_collects_stderr_when_stdout_closes_before_exit(tmp_path: Path) -> None:
+    eof_before_exit = tmp_path / "eof_before_exit.py"
+    eof_before_exit.write_text(
+        "\n".join(
+            [
+                "import os, sys, time",
+                "sys.stderr.write('boot crashed\\n')",
+                "sys.stderr.flush()",
+                "os.close(1)",
+                "time.sleep(0.15)",
+                "sys.exit(3)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"exit=3.*boot crashed"):
+        with _boot_lane(tmp_path, lane_no=1, run_id="run-eof-before-exit", app_script=eof_before_exit):
+            pass
+    assert not (tmp_path / "lane-run-eof-before-exit-1").exists()
+
+    late_stderr = tmp_path / "late_stderr.py"
+    late_stderr.write_text(
+        "\n".join(
+            [
+                "import os, sys, time",
+                "os.close(1)",
+                "time.sleep(0.1)",
+                "sys.stderr.write('late boot error\\n')",
+                "sys.stderr.flush()",
+                "sys.exit(4)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"exit=4.*late boot error"):
+        with _boot_lane(tmp_path, lane_no=2, run_id="run-late-stderr", app_script=late_stderr):
+            pass
+    assert not (tmp_path / "lane-run-late-stderr-2").exists()
+
+    stall_info_path = tmp_path / "eof-stall-info.json"
+    eof_then_stall = tmp_path / "eof_then_stall.py"
+    eof_then_stall.write_text(
+        "\n".join(
+            [
+                "import json, os, socket, sys, time",
+                "sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+                "sock.bind(('127.0.0.1', 0))",
+                "sock.listen(1)",
+                "port = sock.getsockname()[1]",
+                f"info = {str(stall_info_path)!r}",
+                "tmp = info + '.tmp'",
+                "with open(tmp, 'w', encoding='utf-8') as fh:",
+                "    json.dump({'pid': os.getpid(), 'port': port}, fh)",
+                "os.replace(tmp, info)",
+                "sys.stderr.write('stalled after eof\\n')",
+                "sys.stderr.flush()",
+                "os.close(1)",
+                "time.sleep(60)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match=r"exit=None.*stalled after eof"):
+        with _boot_lane(
+            tmp_path,
+            lane_no=3,
+            run_id="run-eof-stall",
+            app_script=eof_then_stall,
+            ready_timeout=1.5,
+        ):
+            pass
+    assert time.monotonic() - started < 10.0
+    assert not (tmp_path / "lane-run-eof-stall-3").exists()
+    assert stall_info_path.is_file()
+    stall_info = json.loads(stall_info_path.read_text(encoding="utf-8"))
+    with pytest.raises(ProcessLookupError):
+        os.kill(stall_info["pid"], 0)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", stall_info["port"]))
+
+
+def test_a_failed_runner_boot_leaves_no_partial_cache_or_lane_and_the_owner_env_untouched(tmp_path: Path) -> None:
+    home = tmp_path / "owner-home"
+    for rel, content in (
+        (Path(".local/state/factory/orch.db"), b"owner-orch-db"),
+        (Path(".config/factory/settings.yml"), b"owner: true\n"),
+        (Path(".ssh/id_ed25519"), b"owner-ssh-key\n"),
+    ):
+        dest = home / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+
+    source, base_sha = source_repo(tmp_path)
+    home_before = _snapshot_tree(home)
+    source_before = _snapshot_tree(source)
+    source_refs_before = git("for-each-ref", cwd=source)
+
+    work_root = tmp_path / "lanes"
+    repo_cache_root = tmp_path / "repos"
+    cfg = LocalDockerConfig(
+        work_root=work_root,
+        repo_cache_root=repo_cache_root,
+        repo_url_template=str(source),
+    )
+
+    def timeout_clone(argv: list[str], cwd: Path | None, timeout: int) -> subprocess.CompletedProcess[str] | None:
+        if argv[:3] == ["git", "clone", "--bare"]:
+            target = Path(argv[-1])
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (target / "objects").mkdir(exist_ok=True)
+            (target / "objects" / "partial.pack").write_bytes(b"truncated")
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return None
+
+    docker_timeout = FakeDocker()
+    runner_timeout = LocalDockerRunner(
+        cfg,
+        run=_ConcurrentRun(docker_timeout, on_git=timeout_clone),
+        home=home,
+        environ=CREDENTIAL,
+    )
+    lane_timeout = _runner_lane("lane-fail-clone", commits=(base_sha,))
+    with pytest.raises(LaunchFailed, match="timed out"):
+        runner_timeout.launch(lane_timeout)
+
+    repo_cache = repo_cache_root / "maxharris1__cleffy.git"
+    assert not repo_cache.exists()
+    assert list(repo_cache_root.iterdir()) == []
+    assert not (work_root / container_name_for(lane_timeout.lane_id)).exists()
+    assert list(work_root.iterdir()) == []
+    assert docker_timeout.containers == {}
+
+    docker_ok = FakeDocker()
+    runner_ok = LocalDockerRunner(cfg, run=docker_ok, home=home, environ=CREDENTIAL)
+    launched_ok = runner_ok.launch(_runner_lane("lane-recover-after-clone", commits=(base_sha,)))
+    assert (work_root / launched_ok.agent_id / "worktree" / "app.txt").read_text(encoding="utf-8") == "base\n"
+    runner_ok.stop(launched_ok.agent_id)
+    assert list(work_root.iterdir()) == []
+
+    docker_fail = FakeDocker(run_error="Unable to find image 'missing:latest' locally")
+    runner_fail = LocalDockerRunner(cfg, run=docker_fail, home=home, environ=CREDENTIAL)
+    lane_docker_fail = _runner_lane("lane-fail-docker", commits=(base_sha,))
+    with pytest.raises(LaunchFailed, match="Unable to find image"):
+        runner_fail.launch(lane_docker_fail)
+
+    assert not (work_root / container_name_for(lane_docker_fail.lane_id)).exists()
+    assert list(work_root.iterdir()) == []
+    assert docker_fail.containers == {}
+    assert list(repo_cache_root.iterdir()) == [repo_cache]
+    assert git("for-each-ref", "refs/factory-qa", cwd=repo_cache) == ""
+
+    assert _snapshot_tree(home) == home_before
+    assert _snapshot_tree(source) == source_before
+    assert git("for-each-ref", cwd=source) == source_refs_before
