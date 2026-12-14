@@ -13,7 +13,7 @@ from lib.brief import render_brief
 from lib.brief.common import detail_of, facts_of
 from lib.brief.review import lead as review_lead, review_mode
 from lib.dispatcher import Comment
-from lib.evidence.findings import blocking_ids, findings_evidence
+from lib.evidence.findings import blocking_ids, brief_owned_ids, findings_evidence
 from lib.factory_md import parse_factory_context, parse_factory_md
 from lib.followups import followup_findings
 from lib.handoff import parse_header_line
@@ -110,6 +110,21 @@ def test_findings_written_in_the_briefs_form_reach_the_next_rounds_evidence() ->
         bases={},
     )
     assert round_three.findings == ()
+
+
+def test_brief_only_findings_keep_their_id_and_rule() -> None:
+    brief = review_brief("1/3")
+    assert "put `Owner: brief.` after `f-<n>.`" in brief
+    item = item_forms(brief)["[blocking]"].replace("f-<n>.", "f-1. Owner: brief.")
+    assert brief_owned_ids(item) == {"f-1"}
+    evidence = findings_evidence(
+        comments=[posted_verdict("1/3", [item], "1")],
+        trusted_logins={"github": {"codex-app[bot]": frozenset({"codex-bot"})}},
+        reviewers={"codex-bot"},
+        current_round=2,
+        bases={},
+    )
+    assert [(f.id, f.rule) for f in evidence.findings] == [("f-1", "<the rule it breaks>")]
 
 
 def test_follow_up_findings_in_the_briefs_form_are_filed() -> None:

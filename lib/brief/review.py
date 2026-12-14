@@ -569,7 +569,8 @@ def handoff(bot: str, facts: dict) -> tuple[str, str]:
         "**Review round N of CAP: VERDICT**, then each criterion by `ac-<n>` with its state, owner and evidence "
         "in the form `- ac-<n>: <state>. Owner: <review|qa>. <evidence>.` Then number findings exactly as "
         f"`1. [blocking] f-<n>. Rule: <the rule it breaks>. <file:line>. <repro>.` The tag is one of {tags} "
-        f"and precedes the id and `Rule:` sentence.{closed}"
+        "and precedes the id and `Rule:` sentence. For a brief-only finding that no PR edit can fix, "
+        f"put `Owner: brief.` after `f-<n>.`{closed}"
     )
     if not facts.get("qa_evidence_check"):
         example += (

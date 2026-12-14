@@ -37,12 +37,17 @@ from lib.markdown_items import entries
 
 _ID_END = r"[*_`]*+(?![^\W_]|-[-*_`]*[^\W_])"
 _TAGGED = re.compile(rf"^\[(blocking|closed)\]\s+([*_`]*f-([1-9][0-9]*)(?={_ID_END}).*)$", re.IGNORECASE)
+_BRIEF_OWNER = re.compile(
+    r"[*_`]*(?:[.:][*_`]*)?\s+(?:\|\s+)?"
+    r"(?P<detail>[*_`]*Owner:[*_`]*\s+[*_`]*brief[*_`]*(?:\.[*_`]*(?:\s|$)|$).*)",
+    re.IGNORECASE,
+)
 _RULE = re.compile(r"\brule:\s*(.+?)(?:\.(?:\s|$)|$)", re.IGNORECASE)
 _ROUND = re.compile(r"^([1-9][0-9]*)")
 _MARKDOWN = MarkdownIt("commonmark").enable("table")
 _CRITERION = re.compile(
     rf"^(?P<tag>\[blocking\]\s+)?[*_`]*ac-(?P<n>[1-9][0-9]*){_ID_END}\s*"
-    r"(?:[:,|\u2013\u2014-]\s*)?[*_`]*(?P<status>unmet\b)?",
+    r"(?:[:,|\u2013\u2014-]\s*)?[*_`]*(?P<status>(?:unmet|unverified|unsatisfiable)\b)?",
     re.IGNORECASE,
 )
 
@@ -143,6 +148,26 @@ def blocking_ids(body: str) -> frozenset[str]:
         if criterion is not None and (criterion["tag"] or criterion["status"]):
             found.add(f"ac-{criterion['n']}")
     return frozenset(found)
+
+
+def brief_owned_findings(body: str) -> dict[str, str]:
+    owned: dict[str, str] = {}
+    other: set[str] = set()
+    for entry in entries(body):
+        finding = _TAGGED.match(entry)
+        if finding is None or finding.group(1).lower() != "blocking":
+            continue
+        key = f"f-{finding.group(3)}"
+        owner = _BRIEF_OWNER.match(entry, finding.end(3))
+        if owner is None:
+            other.add(key)
+        else:
+            owned[key] = owner["detail"]
+    return {key: text for key, text in owned.items() if key not in other}
+
+
+def brief_owned_ids(body: str) -> frozenset[str]:
+    return frozenset(brief_owned_findings(body))
 
 
 def _tagged_items(body: str) -> list[tuple[str, int, str]]:
