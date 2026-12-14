@@ -526,6 +526,116 @@ def test_qa_bare_tag_on_child_covers_all_parent_journeys(tmp_path: Path) -> None
             "In the editor, press <kbd>p</kbd> in normal mode.",
             "In the editor, press <kbd>P</kbd> in normal mode.",
         ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Open the editors\u2019 board. Pin a note. Share a note.\u2019",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads 'Open the editors' board. Pin a note. Share a note.'",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Open the editors\u2019 and reviewers\u2019 board. Pin a note. Share a note.\u2019",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Back in the \u201990s. Pin a note. Share a note.\u2019",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads 'Back in the '90s. Pin a note. Share a note.'",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Type `"` to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Type ``"`` to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Type `\u2019` to search. Pin a note. Share a note.\u2019",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Type <kbd>"</kbd> to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u201cSay \u201chi\u201d. Pin a note. Share a note.\u201d",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Say "hi". Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Type \'"\' to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Use a 12" screen. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads <em>Create a note. Pin a note. Share a note.</em>",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads ~~Create a note. Pin a note. Share a note.~~",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Create a note. Pin a note. Share a note.',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Create a note. Pin a note. Share a note.",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads `Create a note. Pin a note. Share a note.",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip (Create a note. Pin a note. Share a note.",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads <code>Create a note. Pin a note. Share a note.",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            'Check the onboarding tip reads "Type `" to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Open the editors\u2019 board. Pin a note. Click \u2018OK\u2019.\u2019",
+        ),
     ],
     ids=[
         "pin-unpin",
@@ -544,6 +654,28 @@ def test_qa_bare_tag_on_child_covers_all_parent_journeys(tmp_path: Path) -> None
         "multi-backtick-case",
         "quoted-case",
         "kbd-html-case",
+        "curly-single-possessive-copy",
+        "straight-single-possessive-copy",
+        "multiple-possessives-copy",
+        "curly-leading-apostrophe-copy",
+        "straight-leading-apostrophe-copy",
+        "quote-in-code-inside-quote",
+        "quote-in-multi-backtick-inside-quote",
+        "curly-quote-in-code-inside-quote",
+        "quote-in-html-inside-quote",
+        "nested-curly-double-quotes",
+        "nested-straight-double-quotes",
+        "nested-single-in-double-quote",
+        "inch-mark-inside-quote",
+        "em-html-copy",
+        "strikethrough-copy",
+        "unclosed-double-quote",
+        "unclosed-curly-single-quote",
+        "unclosed-code-span",
+        "unclosed-parenthesis",
+        "unclosed-html-code",
+        "unclosed-code-before-quote",
+        "possessive-with-nested-curly-quote",
     ],
 )
 def test_qa_unowned_substring_action_does_not_cover_dropped_check(
@@ -618,6 +750,83 @@ def test_qa_unowned_substring_action_does_not_cover_dropped_check(
             (QaCheck("ac-1", ("editor",), "In the editor, press `p` in normal mode."),),
             "qa(editor): Open a file. In the editor, press `p` in normal mode.",
         ),
+        (
+            "notes",
+            (
+                QaCheck("ac-1", ("notes",), "Check the tip reads \u2018Open the editors\u2019 board.\u2019"),
+                QaCheck("ac-2", ("notes",), "Pin a note."),
+            ),
+            "qa(notes): Check the tip reads \u2018Open the editors\u2019 board.\u2019 Pin a note.",
+        ),
+        (
+            "notes",
+            (
+                QaCheck("ac-1", ("notes",), "Check the tip reads 'Open the editors' board.'"),
+                QaCheck("ac-2", ("notes",), "Pin a note."),
+            ),
+            "qa(notes): Check the tip reads 'Open the editors' board.' Pin a note.",
+        ),
+        (
+            "notes",
+            (
+                QaCheck("ac-1", ("notes",), 'Check the tip reads "Type `"` to search."'),
+                QaCheck("ac-2", ("notes",), "Pin a note."),
+            ),
+            'qa(notes): Check the tip reads "Type `"` to search." Pin a note.',
+        ),
+        (
+            "notes",
+            (QaCheck("ac-1", ("notes",), "Pin a note."),),
+            "qa(notes): Open the editors' board. Pin a note.",
+        ),
+        (
+            "notes",
+            (QaCheck("ac-1", ("notes",), "Pin a note."),),
+            "qa(notes): Open the editors\u2019 board. Pin a note.",
+        ),
+        (
+            "notes",
+            (QaCheck("ac-1", ("notes",), "Pin a note."),),
+            "qa(notes): Click \u2018editors\u2019 to open. Pin a note. Click \u2018reviewers\u2019 to close.",
+        ),
+        (
+            "notes",
+            (QaCheck("ac-1", ("notes",), "Pin a note."),),
+            "qa(notes): Click 'editors' to open. Pin a note. Click 'reviewers' to close.",
+        ),
+        (
+            "notes",
+            (
+                QaCheck(
+                    "ac-1",
+                    ("notes",),
+                    "Check the onboarding tip reads \u2018Open the editors\u2019 board. Pin a note. Share a note.\u2019",
+                ),
+            ),
+            "qa(notes): Check the onboarding tip reads \u2018Open the editors\u2019 board. Pin a note. Share a note.\u2019",
+        ),
+        (
+            "notes",
+            (
+                QaCheck(
+                    "ac-1",
+                    ("notes",),
+                    'Check the onboarding tip reads "Type `"` to search. Pin a note. Share a note."',
+                ),
+            ),
+            'qa(notes): Check the onboarding tip reads "Type `"` to search. Pin a note. Share a note."',
+        ),
+        (
+            "notes",
+            (
+                QaCheck(
+                    "ac-1",
+                    ("notes",),
+                    'Check the onboarding tip reads "Create a note. Pin a note.',
+                ),
+            ),
+            'qa(notes): Check the onboarding tip reads "Create a note. Pin a note.',
+        ),
     ],
     ids=[
         "two-checks-merged",
@@ -627,6 +836,16 @@ def test_qa_unowned_substring_action_does_not_cover_dropped_check(
         "parenthetical-before-merged",
         "quoted-sentence-before-merged",
         "same-case-code-span-merged",
+        "curly-possessive-quote-before-merged",
+        "straight-possessive-quote-before-merged",
+        "quote-in-code-quote-before-merged",
+        "top-level-straight-possessive-merged",
+        "top-level-curly-possessive-merged",
+        "two-curly-single-quotes-merged",
+        "two-straight-single-quotes-merged",
+        "self-owns-curly-possessive-tip",
+        "self-owns-quote-in-code-tip",
+        "self-owns-unclosed-quote-tip",
     ],
 )
 def test_qa_merged_criterion_with_distinct_sentences_owns_each_check(

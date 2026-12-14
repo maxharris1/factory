@@ -106,11 +106,47 @@ def _parent_journeys(ticket: TrackedTicket) -> tuple[Journey, ...]:
 
 
 _ABBREV = re.compile(r"\b(?:e\.g|i\.e)\.$", re.IGNORECASE)
-_END_PUNCT = re.compile(r"[\w`\"'\u201d\u2019)\]][.!?]$")
-_INLINE_HTML_SPAN = re.compile(r"<(code|kbd|samp|q)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_END_PUNCT = re.compile(r"[\w`\"'\u201d\u2019\u00bb)\]}][.!?]$")
+_HTML_OPEN_TAG = re.compile(
+    r"<(?P<tag>[A-Za-z][A-Za-z0-9-]*)(?:\s+(?:[^<>\"']|\"[^\"]*\"|'[^']*')*)?(?P<self>/)?>"
+)
+_HTML_CLOSE_TAG = re.compile(r"</(?P<tag>[A-Za-z][A-Za-z0-9-]*)\s*>")
+_LITERAL_HTML_TAGS = frozenset({"code", "kbd", "samp", "q", "pre", "var"})
+_FORMATTING_HTML_TAGS = frozenset(
+    {
+        "a",
+        "abbr",
+        "b",
+        "blockquote",
+        "cite",
+        "del",
+        "em",
+        "i",
+        "ins",
+        "mark",
+        "s",
+        "small",
+        "span",
+        "strong",
+        "sub",
+        "sup",
+        "u",
+    }
+)
+_VOID_HTML_TAGS = frozenset({"br", "hr", "img", "input", "link", "meta"})
+_KNOWN_HTML_TAGS = _LITERAL_HTML_TAGS | _FORMATTING_HTML_TAGS
+_INNER_SENTENCE_BREAK = re.compile(r"[.!?]\s")
 _NEWLINE = re.compile(r"\r\n?|\n")
-_QUOTE_CLOSE = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019"}
-_BRACKET_CLOSE = {"(": ")", "[": "]"}
+_QUOTE_CLOSE = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019", "\u00ab": "\u00bb"}
+_ASYMMETRIC_QUOTE_CLOSERS = frozenset({"\u201d", "\u2019", "\u00bb"})
+_BRACKET_CLOSE = {"(": ")", "[": "]", "{": "}"}
+_BRACKET_CLOSERS = frozenset(_BRACKET_CLOSE.values())
+_OPEN_BEFORE = frozenset("([{\u201c\u2018\u00ab\"'")
+_POSSESSIVE_PREV = frozenset("sSxXzZ")
+
+
+class _AmbiguousSpanError(Exception):
+    pass
 
 
 def _run_end(text: str, pos: int, ch: str) -> int:
@@ -136,65 +172,287 @@ def _find_code_end(text: str, start: int) -> int | None:
     return None
 
 
+def _find_html_span(text: str, start: int, *, strict: bool) -> tuple[int, bool, int, int] | None:
+    match = _HTML_OPEN_TAG.match(text, start)
+    if match is None:
+        return None
+    tag = match.group("tag").casefold()
+    is_literal = tag in _LITERAL_HTML_TAGS
+    if match.group("self") is not None or tag in _VOID_HTML_TAGS:
+        return match.end(), is_literal, match.end(), match.end()
+    j = match.end()
+    n = len(text)
+    depth = 1
+    while j < n:
+        lt = text.find("<", j)
+        if lt == -1:
+            break
+        close_match = _HTML_CLOSE_TAG.match(text, lt)
+        if close_match is not None and close_match.group("tag").casefold() == tag:
+            depth -= 1
+            if depth == 0:
+                return close_match.end(), is_literal, match.end(), lt
+            j = close_match.end()
+            continue
+        if not is_literal:
+            open_match = _HTML_OPEN_TAG.match(text, lt)
+            if (
+                open_match is not None
+                and open_match.group("self") is None
+                and open_match.group("tag").casefold() == tag
+            ):
+                depth += 1
+                j = open_match.end()
+                continue
+        j = lt + 1
+    if strict and tag in _KNOWN_HTML_TAGS:
+        raise _AmbiguousSpanError("unclosed html tag")
+    return None
+
+
+def _is_intra_word_apostrophe(text: str, pos: int) -> bool:
+    return (
+        text[pos] in ("'", "\u2019")
+        and pos > 0
+        and text[pos - 1].isalnum()
+        and pos + 1 < len(text)
+        and text[pos + 1].isalnum()
+    )
+
+
+def _is_leading_apostrophe(text: str, pos: int) -> bool:
+    return (
+        text[pos] in ("'", "\u2019")
+        and (pos == 0 or text[pos - 1].isspace() or text[pos - 1] in _OPEN_BEFORE)
+        and pos + 1 < len(text)
+        and text[pos + 1].isalnum()
+    )
+
+
+def _is_top_level_possessive(text: str, pos: int) -> bool:
+    if text[pos] not in ("'", "\u2019") or pos == 0:
+        return False
+    if text[pos - 1] not in _POSSESSIVE_PREV:
+        return False
+    n = len(text)
+    if pos + 1 >= n or not text[pos + 1].isspace():
+        return False
+    k = pos + 1
+    while k < n and text[k].isspace():
+        k += 1
+    return k < n and text[k].isalpha()
+
+
+def _is_inch_mark(text: str, pos: int) -> bool:
+    return (
+        text[pos] == '"'
+        and pos > 0
+        and text[pos - 1].isdigit()
+        and (pos + 1 >= len(text) or not text[pos + 1].isalnum())
+    )
+
+
+def _is_nested_double_opener(text: str, pos: int) -> bool:
+    n = len(text)
+    return (
+        text[pos] == '"'
+        and pos > 0
+        and (text[pos - 1].isspace() or text[pos - 1] in "([{")
+        and pos + 1 < n
+        and not text[pos + 1].isspace()
+        and text[pos + 1] not in ".,;:!?)]}\"'"
+    )
+
+
 def _can_open_quote(text: str, pos: int) -> bool:
     ch = text[pos]
-    if ch in ("\u201c", "\u2018"):
+    if ch in ("\u201c", "\u2018", "\u00ab"):
         return True
     prev = text[pos - 1] if pos > 0 else ""
+    nxt = text[pos + 1] if pos + 1 < len(text) else ""
+    if nxt == "":
+        return False
     if ch == "'":
-        return not (prev.isalnum() or prev == "_")
-    return not prev.isalnum() or (pos + 1 < len(text) and text[pos + 1].isalnum())
+        if prev.isalnum() or prev == "_":
+            return False
+        return not (prev in ".!?,;:)]}" and nxt.isspace())
+    if ch == '"':
+        if _is_inch_mark(text, pos):
+            return False
+        if prev.isalnum() and not nxt.isalnum():
+            return False
+        return not (prev in ".!?,;:)]}" and nxt.isspace())
+    return False
 
 
-def _find_quote_end(text: str, start: int) -> int | None:
-    if not _can_open_quote(text, start):
-        return None
-    closer = _QUOTE_CLOSE[text[start]]
+def _has_unmatched_later_closer(text: str, pos: int, opener: str, closer: str) -> bool:
     n = len(text)
-    j = start + 1
+    depth = 0
+    j = pos
     while j < n:
-        if text[j] == "\\" and closer in ('"', "'"):
+        ch = text[j]
+        if ch == "\\" and closer in ('"', "'"):
             j += 2
             continue
-        if text[j] == closer:
-            if (
-                closer in ("'", "\u2019")
-                and j > start + 1
-                and text[j - 1].isalnum()
-                and j + 1 < n
-                and text[j + 1].isalnum()
-            ):
+        if ch == "`":
+            end = _find_code_end(text, j)
+            j = end if end is not None else _run_end(text, j, "`")
+            continue
+        if ch == "<":
+            html = _find_html_span(text, j, strict=False)
+            if html is not None:
+                j = html[0]
+                continue
+        if opener != closer and ch == opener:
+            depth += 1
+            j += 1
+            continue
+        if ch == closer:
+            if _is_intra_word_apostrophe(text, j):
+                j += 1
+                continue
+            if closer in ("'", "\u2019") and _is_leading_apostrophe(text, j):
+                if opener == closer:
+                    if j + 1 < n and text[j + 1].isdigit():
+                        j += 1
+                        continue
+                    depth += 1
+                j += 1
+                continue
+            if opener == closer == '"' and _is_nested_double_opener(text, j):
+                depth += 1
+                j += 1
+                continue
+            if depth == 0:
+                return True
+            depth -= 1
+            j += 1
+            continue
+        j += 1
+    return False
+
+
+def _find_nested_other_quote(
+    text: str,
+    start: int,
+    *,
+    outer_closer: str,
+    nest_depth: int,
+) -> int | None:
+    end = _find_quote_end(text, start, strict=False, nest_depth=nest_depth)
+    if end is None:
+        return None
+    inner = text[start + 1 : end - 1]
+    if outer_closer not in inner or _INNER_SENTENCE_BREAK.search(inner) is None:
+        return end
+    return None
+
+
+def _find_quote_end(
+    text: str,
+    start: int,
+    *,
+    strict: bool,
+    nest_depth: int = 0,
+) -> int | None:
+    if not _can_open_quote(text, start):
+        return None
+    opener = text[start]
+    closer = _QUOTE_CLOSE[opener]
+    n = len(text)
+    depth = 1
+    j = start + 1
+    while j < n:
+        ch = text[j]
+        if ch == "\\" and closer in ('"', "'"):
+            j += 2
+            continue
+        if ch == "`":
+            code_end = _find_code_end(text, j)
+            if code_end is not None:
+                j = code_end
+                continue
+            tick_end = _run_end(text, j, "`")
+            if strict and tick_end < n and text[tick_end] == closer:
+                raise _AmbiguousSpanError("unclosed code span before quote closer")
+            j = tick_end
+            continue
+        if ch == "<":
+            html = _find_html_span(text, j, strict=strict)
+            if html is not None:
+                j = html[0]
+                continue
+        if ch in _QUOTE_CLOSE and ch != opener and ch != closer and nest_depth < 4:
+            nested = _find_nested_other_quote(text, j, outer_closer=closer, nest_depth=nest_depth + 1)
+            if nested is not None:
+                j = nested
+                continue
+        if opener != closer and ch == opener:
+            depth += 1
+            j += 1
+            continue
+        if opener == closer == '"' and ch == '"' and _is_nested_double_opener(text, j):
+            depth += 1
+            j += 1
+            continue
+        if ch == closer:
+            if _is_intra_word_apostrophe(text, j):
+                j += 1
+                continue
+            if closer in ("'", "\u2019") and _is_leading_apostrophe(text, j):
+                if opener == closer and not (j + 1 < n and text[j + 1].isdigit()):
+                    depth += 1
+                j += 1
+                continue
+            if depth > 1:
+                depth -= 1
+                j += 1
+                continue
+            maybe_inner = (
+                (closer in ("'", "\u2019") and j > start + 1 and text[j - 1].isalnum())
+                or (closer == '"' and j > start + 1 and text[j - 1].isdigit())
+            )
+            if maybe_inner and _has_unmatched_later_closer(text, j + 1, opener, closer):
                 j += 1
                 continue
             return j + 1
         j += 1
+    if strict:
+        if opener == "'" and start + 1 < n and text[start + 1].isdigit():
+            return None
+        raise _AmbiguousSpanError("unclosed quote")
     return None
 
 
-def _next_literal_span(text: str, pos: int) -> tuple[int, bool] | None:
+def _next_span(text: str, pos: int, *, strict: bool) -> tuple[int, str, int, int] | None:
     ch = text[pos]
     if ch == "`":
         end = _find_code_end(text, pos)
-        return (end if end is not None else _run_end(text, pos, "`")), False
+        if end is None:
+            if strict:
+                raise _AmbiguousSpanError("unclosed code span")
+            return None
+        return end, "code", pos, end
     if ch == "<":
-        match = _INLINE_HTML_SPAN.match(text, pos)
-        if match is not None:
-            return match.end(), False
+        html = _find_html_span(text, pos, strict=strict)
+        if html is not None:
+            end, is_literal, inner_start, inner_end = html
+            return end, "html_literal" if is_literal else "html_format", inner_start, inner_end
     if ch in _QUOTE_CLOSE:
-        end = _find_quote_end(text, pos)
+        end = _find_quote_end(text, pos, strict=strict)
         if end is not None:
-            return end, True
+            return end, "quote", pos + 1, end - 1
     return None
 
 
-def _find_bracket_end(text: str, start: int) -> int | None:
+def _find_bracket_end(text: str, start: int) -> int:
     opener = text[start]
     closer = _BRACKET_CLOSE[opener]
     n = len(text)
     depth = 1
     j = start + 1
     while j < n:
-        span = _next_literal_span(text, j)
+        span = _next_span(text, j, strict=True)
         if span is not None:
             j = span[0]
             continue
@@ -205,7 +463,7 @@ def _find_bracket_end(text: str, start: int) -> int | None:
             if depth == 0:
                 return j + 1
         j += 1
-    return None
+    raise _AmbiguousSpanError("unclosed bracket")
 
 
 def _find_emphasis_end(text: str, start: int) -> tuple[int, int] | None:
@@ -213,13 +471,15 @@ def _find_emphasis_end(text: str, start: int) -> tuple[int, int] | None:
     n = len(text)
     open_end = _run_end(text, start, ch)
     width = open_end - start
+    if ch == "~" and width < 2:
+        return None
     if open_end >= n or text[open_end].isspace():
         return None
     if start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
         return None
     j = open_end
     while j < n:
-        span = _next_literal_span(text, j)
+        span = _next_span(text, j, strict=True)
         if span is not None:
             j = span[0]
             continue
@@ -237,10 +497,30 @@ def _find_emphasis_end(text: str, start: int) -> tuple[int, int] | None:
     return None
 
 
+def _is_unclosed_literal_start(text: str, pos: int) -> bool:
+    ch = text[pos]
+    if ch == "`":
+        return True
+    if ch in _QUOTE_CLOSE and _can_open_quote(text, pos):
+        return not (ch == "'" and pos + 1 < len(text) and text[pos + 1].isdigit())
+    if ch == "<":
+        match = _HTML_OPEN_TAG.match(text, pos)
+        return match is not None and match.group("self") is None and match.group("tag").casefold() in _LITERAL_HTML_TAGS
+    return False
+
+
+def _normalize_html_format(text: str, start: int, inner_start: int, inner_end: int, end: int) -> str:
+    open_tag = _NEWLINE.sub(" ", text[start:inner_start])
+    close_tag = _NEWLINE.sub(" ", text[inner_end:end])
+    inner = _normalize_inline(text[inner_start:inner_end]) if inner_start < inner_end else ""
+    return f"{open_tag}{inner}{close_tag}"
+
+
 def _normalize_inline(text: str) -> str:
     n = len(text)
     parts: list[str] = []
     pending_space = False
+    preserve_case = False
     i = 0
     while i < n:
         ch = text[i]
@@ -251,14 +531,51 @@ def _normalize_inline(text: str) -> str:
         if pending_space and parts:
             parts.append(" ")
         pending_space = False
-        span = _next_literal_span(text, i)
-        if span is not None:
-            parts.append(_NEWLINE.sub(" ", text[i : span[0]]))
-            i = span[0]
-            continue
-        parts.append(ch.casefold())
+        if not preserve_case:
+            span = _next_span(text, i, strict=False)
+            if span is not None:
+                end, kind, inner_start, inner_end = span
+                if kind == "html_format":
+                    parts.append(_normalize_html_format(text, i, inner_start, inner_end, end))
+                else:
+                    parts.append(_NEWLINE.sub(" ", text[i:end]))
+                i = end
+                continue
+            if _is_unclosed_literal_start(text, i):
+                preserve_case = True
+        parts.append(ch if preserve_case else ch.casefold())
         i += 1
     return "".join(parts)
+
+
+def _normalize_full(text: str) -> str:
+    return _normalize_inline(text).removesuffix(".")
+
+
+def _is_orphan_closer(text: str, pos: int) -> bool:
+    ch = text[pos]
+    if ch == '"':
+        return not _is_inch_mark(text, pos)
+    if ch in _ASYMMETRIC_QUOTE_CLOSERS:
+        if ch == "\u2019":
+            return not (
+                _is_intra_word_apostrophe(text, pos)
+                or _is_top_level_possessive(text, pos)
+                or _is_leading_apostrophe(text, pos)
+            )
+        return True
+    if ch == "'":
+        if _is_intra_word_apostrophe(text, pos) or _is_top_level_possessive(text, pos):
+            return False
+        if _is_leading_apostrophe(text, pos) and pos + 1 < len(text) and text[pos + 1].isdigit():
+            return False
+        return True
+    if ch in _BRACKET_CLOSERS:
+        return True
+    if ch == "<":
+        close_tag = _HTML_CLOSE_TAG.match(text, pos)
+        return close_tag is not None and close_tag.group("tag").casefold() in _KNOWN_HTML_TAGS
+    return False
 
 
 def _ends_enclosed_sentence(inner: str, text: str, pos: int) -> bool:
@@ -270,6 +587,13 @@ def _ends_enclosed_sentence(inner: str, text: str, pos: int) -> bool:
     while pos < n and text[pos].isspace():
         pos += 1
     return pos < n and text[pos].isupper()
+
+
+def _split_sentences(text: str) -> tuple[str, ...] | None:
+    try:
+        return _sentences(text)
+    except _AmbiguousSpanError:
+        return None
 
 
 def _sentences(text: str) -> tuple[str, ...]:
@@ -295,23 +619,26 @@ def _sentences(text: str) -> tuple[str, ...]:
         if pending_space and parts:
             parts.append(" ")
         pending_space = False
-        span = _next_literal_span(text, i)
+        span = _next_span(text, i, strict=True)
         if span is not None:
-            end, is_quote = span
-            chunk = _NEWLINE.sub(" ", text[i:end])
-            parts.append(chunk)
+            end, kind, inner_start, inner_end = span
+            if kind == "html_format":
+                parts.append(_normalize_html_format(text, i, inner_start, inner_end, end))
+            else:
+                parts.append(_NEWLINE.sub(" ", text[i:end]))
             i = end
-            if is_quote and _ends_enclosed_sentence(chunk[1:-1], text, i):
+            if kind in ("quote", "html_format") and _ends_enclosed_sentence(text[inner_start:inner_end], text, i):
                 flush()
             continue
-        if ch in _BRACKET_CLOSE and (end := _find_bracket_end(text, i)) is not None:
+        if ch in _BRACKET_CLOSE:
+            end = _find_bracket_end(text, i)
             parts.append(_normalize_inline(text[i:end]))
             inner = text[i + 1 : end - 1]
             i = end
             if _ends_enclosed_sentence(inner, text, i):
                 flush()
             continue
-        if ch in ("*", "_"):
+        if ch in ("*", "_", "~"):
             found = _find_emphasis_end(text, i)
             if found is not None:
                 end, width = found
@@ -325,6 +652,8 @@ def _sentences(text: str) -> tuple[str, ...]:
             parts.append(text[i:end])
             i = end
             continue
+        if _is_orphan_closer(text, i):
+            raise _AmbiguousSpanError("orphan closer")
         parts.append(ch.casefold())
         i += 1
         if ch in ".!?" and i < n and text[i].isspace() and _ABBREV.search("".join(parts)) is None:
@@ -334,8 +663,12 @@ def _sentences(text: str) -> tuple[str, ...]:
 
 
 def _matches_check(check_text: str, criterion_text: str) -> bool:
-    needle = _sentences(check_text)
-    haystack = _sentences(criterion_text)
+    if _normalize_full(check_text) == _normalize_full(criterion_text):
+        return True
+    needle = _split_sentences(check_text)
+    haystack = _split_sentences(criterion_text)
+    if needle is None or haystack is None:
+        return False
     if not needle:
         return not haystack
     width = len(needle)
