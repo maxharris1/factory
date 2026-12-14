@@ -913,7 +913,12 @@ _DRIFT = ("none", "advisory", "beyond-tolerance")
 
 
 def visual_claims(result: dict, detail: Detail, manifest: Mapping) -> dict:
-    collected = set(_manifest_paths(manifest.get("files"))) - set(_manifest_paths(manifest.get("mismatches")))
+    mismatched = {canonical_path(e["path"]) for e in _manifest_entries(manifest.get("mismatches"))}
+    collected = {
+        canonical_path(e["path"]): (e.get("sha256"), e.get("size"))
+        for e in _manifest_entries(manifest.get("files"))
+        if canonical_path(e["path"]) not in mismatched
+    }
     scenarios = []
     for item in result["scenarios"]:
         target = detail.live.get(qa_id(item["id"]), {}).get("target")
@@ -924,18 +929,28 @@ def visual_claims(result: dict, detail: Detail, manifest: Mapping) -> dict:
     return {**result, "scenarios": scenarios}
 
 
-def _manifest_paths(raw: object) -> list[str]:
+def _manifest_entries(raw: object) -> list[Mapping]:
     if not isinstance(raw, list):
         return []
-    return [canonical_path(e["path"]) for e in raw if isinstance(e, dict) and isinstance(e.get("path"), str)]
+    return [e for e in raw if isinstance(e, dict) and isinstance(e.get("path"), str)]
 
 
-def _visual(item: Mapping, target: Mapping, collected: set[str]) -> dict:
+def _screenshot_backed(item: Mapping, collected: Mapping[str, tuple[object, object]]) -> bool:
+    path = f"{item['id']}/{AFTER_SCREENSHOT}"
+    receipts = [
+        (e.get("sha256"), e.get("size"))
+        for e in _manifest_entries(item.get("artifacts"))
+        if canonical_path(e["path"]) == path
+    ]
+    return path in collected and receipts == [collected[path]]
+
+
+def _visual(item: Mapping, target: Mapping, collected: Mapping[str, tuple[object, object]]) -> dict:
     claim = item.get("visual")
     name = f"{target['board']}/{target['state']}"
     compared = (
         "unavailable" not in target
-        and f"{item['id']}/{AFTER_SCREENSHOT}" in collected
+        and _screenshot_backed(item, collected)
         and isinstance(claim, dict)
         and claim.get("target") == name
         and claim.get("comparison") == "compared"

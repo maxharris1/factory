@@ -493,7 +493,7 @@ def _lane_result(visual: object = None, artifacts: tuple[str, ...] = ("after-scr
 
 
 def _manifest(result: dict, mismatched: tuple[str, ...] = ()) -> dict:
-    files = [{"path": a["path"]} for item in result["scenarios"] for a in item["artifacts"]]
+    files = [dict(a) for item in result["scenarios"] for a in item["artifacts"]]
     return {"files": files, "mismatches": [{"path": path, "reason": "sha256"} for path in mismatched]}
 
 
@@ -572,7 +572,7 @@ def test_missing_reference_is_never_a_verified_comparison(target: dict, visual: 
 
 @pytest.mark.parametrize("manifest", [
     {"files": [{"path": "s-1/pass-output.txt"}], "mismatches": [{"path": "s-1/after-screenshot.png", "reason": "missing"}]},
-    {"files": [{"path": "s-1/after-screenshot.png"}], "mismatches": [{"path": "s-1/after-screenshot.png", "reason": "sha256"}]},
+    {"files": [{"path": "s-1/after-screenshot.png", "sha256": "0" * 64, "size": 1}], "mismatches": [{"path": "s-1/after-screenshot.png", "reason": "sha256"}]},
 ], ids=["not-collected", "mismatched"])
 def test_a_screenshot_the_bundle_does_not_back_is_never_a_comparison(manifest: dict) -> None:
     sent = _lane_result({"target": "QaLanePhone/idle", "comparison": "compared", "drift": "advisory"})

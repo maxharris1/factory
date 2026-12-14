@@ -415,6 +415,8 @@ class LabStorage(FakeStorage):
         result["artifacts"] = artifacts
         for item in result["scenarios"]:
             item["artifacts"] = [entry for entry in artifacts if entry["path"].startswith(f"{item['id']}/")]
+        if key in self.lab.receipted:
+            self.lab.receipted[key](result)
         self.objects[f"{folder}/{RESULT_NAME}"] = json.dumps(result).encode()
         if key not in self.lab.unbundled:
             self.objects[f"{folder}/{BUNDLE_NAME}"] = b"not a tar.gz" if key in self.lab.malformed_bundle else data
@@ -447,6 +449,7 @@ class Lab:
         self.unbundled: set[tuple[int, int]] = set()
         self.malformed_bundle: set[tuple[int, int]] = set()
         self.omitted: dict[tuple[int, int], set[str]] = {}
+        self.receipted: dict[tuple[int, int], Callable[[dict], None]] = {}
         self.corrupt: dict[tuple[int, int], set[str]] = {}
         self.current_head = HEAD_A
         self.posted: dict[str, tuple[int, str]] = {}
@@ -825,6 +828,47 @@ def test_ingest_never_credits_a_comparison_without_its_collected_screenshot(
 
     assert _stored_visual(lab) == UNCOMPARED
     assert lab.header()["result"] == verdict
+
+
+def _scenario_receipt_only(change: Callable[[dict], None]) -> Callable[[dict], None]:
+    def receipted(result: dict) -> None:
+        result["artifacts"] = []
+        [shot] = [a for a in result["scenarios"][0]["artifacts"] if a["path"] == "s-1/after-screenshot.png"]
+        change({"result": result, "shot": shot})
+    return receipted
+
+
+@pytest.mark.parametrize("change", [
+    lambda ctx: ctx["shot"].update(sha256="0" * 64),
+    lambda ctx: ctx["shot"].update(size=0),
+    lambda ctx: ctx["result"]["scenarios"][0]["artifacts"].remove(ctx["shot"]),
+], ids=["wrong-sha256", "wrong-size", "no-scenario-receipt"])
+@pytest.mark.parametrize("outcome, verdict", [("verified", "PASS"), ("needs-human", "PARTIAL")])
+def test_ingest_credits_a_comparison_only_with_a_screenshot_matching_its_receipt(
+    tmp_path: Path, change: Callable[[dict], None], outcome: str, verdict: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1, targets={"qa-1": _phone_target()})
+    lab.head_outcome["qa-1"] = outcome
+    lab.broken[(0, 1)] = _claim_phone_comparison("QaLanePhone/idle")
+    lab.receipted[(0, 1)] = _scenario_receipt_only(change)
+    lab.tick(4)
+
+    assert _stored_visual(lab) == UNCOMPARED
+    [(result,)] = lab.run.rows("SELECT result FROM qa_lanes")
+    assert json.loads(result)["scenarios"][0]["result"] == outcome
+    assert lab.header()["result"] == verdict
+
+
+def test_ingest_credits_a_comparison_backed_by_its_scenario_receipt(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1, targets={"qa-1": _phone_target()})
+    lab.broken[(0, 1)] = _claim_phone_comparison("QaLanePhone/idle")
+    lab.receipted[(0, 1)] = _scenario_receipt_only(lambda ctx: None)
+    lab.tick(4)
+
+    assert _stored_visual(lab) == {**UNCOMPARED, "comparison": "compared", "drift": "advisory"}
+    assert lab.header()["result"] == "PASS"
 
 
 @pytest.mark.parametrize("named", ["Desktop/idle", None])
