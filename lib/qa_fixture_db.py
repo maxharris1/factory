@@ -22,6 +22,7 @@ ROWS_CAP = 100
 _EVIDENCE_KEYS = frozenset({"lane", "run_id", "tables"})
 _EVIDENCE_TABLE_KEYS = frozenset({"before_rows", "after_rows", "changed"})
 _EVIDENCE_TABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_VIRTUAL_TABLE_SQL = re.compile(r"^\s*CREATE\s+VIRTUAL\s+TABLE\b", re.IGNORECASE)
 _MARKER_CAP = 4096
 _SIDECARS = ("-wal", "-shm", "-journal")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -144,11 +145,14 @@ def rows(
     limit: int = ROWS_CAP,
     env: Mapping[str, str] | None = None,
 ) -> list[dict[str, object]]:
-    """Rows of `table` filtered by column equality; an identifier that names
-    no existing table or column is refused."""
+    """Return rows filtered by column equality. Refuse virtual tables and
+    unknown table or column names."""
     where = where or {}
     with open_readonly(handle, env=env) as conn:
-        if table not in _tables(conn):
+        readable, virtual = _classify_tables(conn)
+        if table in virtual:
+            raise FixtureRefused(f"unsupported virtual table: {table!r}")
+        if table not in readable:
             raise FixtureRefused(f"unknown identifier: table {table!r}")
         known = _columns(conn, table)
         selected = list(columns) if columns else known
@@ -316,12 +320,23 @@ def _baseline(handle: LaneHandle) -> tuple[Path, bool]:
     return handle.root / name, exists
 
 
-def _tables(conn: sqlite3.Connection) -> list[str]:
+def _classify_tables(conn: sqlite3.Connection) -> tuple[list[str], set[str]]:
     query = (
-        "SELECT name FROM sqlite_master"
+        "SELECT name, rootpage, sql FROM sqlite_master"
         " WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name"
     )
-    return [name for (name,) in conn.execute(query)]
+    readable = []
+    virtual = set()
+    for name, rootpage, sql in conn.execute(query):
+        if rootpage == 0 or (isinstance(sql, str) and _VIRTUAL_TABLE_SQL.match(sql)):
+            virtual.add(name)
+        else:
+            readable.append(name)
+    return readable, virtual
+
+
+def _tables(conn: sqlite3.Connection) -> list[str]:
+    return _classify_tables(conn)[0]
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
