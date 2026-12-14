@@ -52,8 +52,8 @@ def _visits(markup: str, cls: str) -> list[str]:
 
 
 def _next_cards(markup: str) -> list[str]:
-    """The target state of each Can come next card, in order."""
-    return re.findall(r'<div class="card [a-z]+"><div class="head"><span class="to">([^<]+)</span>', markup)
+    """The target state of each Can come next row, in order."""
+    return re.findall(r'<span class="tb-next-to [a-z]+">([^<]+)</span>', markup)
 
 
 def _with_finished_tickets(tmp_path: Path) -> dict:

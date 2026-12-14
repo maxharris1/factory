@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tickets, Tree view</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+a{color:#c0caf5;text-decoration:none}a:hover{color:#9ece6a}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.btn{display:inline-block;padding:6px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.tag{padding:0 7px;border:1px solid #414868;font-size:12px;line-height:1.5;color:#a9b1d6;white-space:nowrap}
+.sg{position:absolute}.rd{background:#4f7a4a}.hot{background:#c0caf5}
+.fh{background:repeating-linear-gradient(90deg,#7aa2f7 0 4px,transparent 4px 8px);animation:fh .8s steps(8) infinite}
+.fv{background:repeating-linear-gradient(180deg,#7aa2f7 0 4px,transparent 4px 8px);animation:fv .8s steps(8) infinite}.fvu{animation-direction:reverse}
+.wh{background:repeating-linear-gradient(90deg,#8b93b8 0 4px,transparent 4px 8px)}.wv{background:repeating-linear-gradient(180deg,#8b93b8 0 4px,transparent 4px 8px)}
+.dh{background:repeating-linear-gradient(90deg,#8b93b8 0 2px,transparent 2px 6px)}.dv{background:repeating-linear-gradient(180deg,#8b93b8 0 2px,transparent 2px 6px)}
+.ah{position:absolute;width:0;height:0;border-left:8px solid #7aa2f7;border-top:5px solid transparent;border-bottom:5px solid transparent}.ahw{border-left-color:#8b93b8}
+@keyframes fh{to{background-position:8px 0}}@keyframes fv{to{background-position:0 8px}}
+@media (prefers-reduced-motion:reduce){.fh,.fv{animation:none}}
+.nd{position:absolute;box-sizing:border-box;display:flex;flex-direction:column;gap:5px;padding:10px 12px;text-align:left;cursor:pointer;font:inherit;color:#c0caf5;overflow:hidden}
+.nd:hover{filter:brightness(1.25)}
+.ti{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font:13px/17px 'Geist',ui-sans-serif,system-ui,sans-serif}
+.tile{position:absolute;box-sizing:border-box;display:block;overflow:hidden;box-shadow:inset 0 0 0 1px rgba(255,255,255,.07);text-decoration:none;color:#c0caf5;cursor:pointer}.tile:hover{filter:brightness(1.2)}
+.chip{flex:none;padding:0 6px;border:1px solid rgba(169,177,214,.4);background:rgba(169,177,214,.09);color:#a9b1d6;font-size:11px;line-height:1.6;font-weight:500}
+.cell{flex:1 1 220px;min-width:0;display:flex;flex-direction:column;gap:4px;padding:12px 14px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.n{font:600 26px/1.15 'JetBrains Mono',ui-monospace,monospace;letter-spacing:-.03em}
+</style>
+</helmet>
+<div style="min-height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<dc-import name="TopBar" hint-size="100%,108px"></dc-import>
+<main style="flex: 1 0 auto; box-sizing: border-box; width: 100%; max-width: 1600px; margin: 0 auto; padding: 16px 24px 32px; display: flex; flex-direction: column; gap: 16px">
+
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px">
+<h1 class="m" style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em">Tickets</h1>
+<div style="display: flex" aria-label="View"><a class="btn" href="#board" style="margin-right: -1px">Board</a><a class="btn" href="#table" style="margin-right: -1px">Table</a><a class="btn" href="#tree" aria-current="page" style="border-color: #9ece6a; color: #9ece6a; background: #1d2a1f">Tree</a></div>
+<div style="display: flex; align-items: center; gap: 8px"><span class="lab">project</span><div style="display: flex"><a class="btn" href="#project" style="margin-right: -1px; ">all</a><a class="btn" href="#project" style="margin-right: -1px; ">aut0</a><a class="btn" href="#project" style="margin-right: -1px; border-color: #9ece6a; color: #9ece6a; background: #1d2a1f">factory</a><a class="btn" href="#project" style="margin-right: -1px; ">cleffy</a><a class="btn" href="#project" style="margin-right: -1px; ">coo</a></div></div>
+<span style="flex: 1 1 100%; font-size: 20px; line-height: 1.4">Nothing needs you. 6 tickets are in progress, and the 2 that are waiting will start by themselves.</span>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; gap: 8px">
+<div class="cell"><span style="display: flex; align-items: center; gap: 8px"><svg aria-hidden="true" viewBox="0 0 14 14" width="14" height="14" style="flex: none; fill: none; stroke: #9ece6a; stroke-width: 2.2; stroke-linecap: square"><path d="M2 7.5 5.5 11 12 3.5"></path></svg><span class="n" style="color: #9ece6a">66</span><b style="font-size: 14px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #9ece6a">Done</b></span><span style="font-size: 13px; color: #a9b1d6">finished and merged in the last 24 hours</span></div>
+<div class="cell"><span style="display: flex; align-items: center; gap: 8px"><svg aria-hidden="true" viewBox="0 0 14 14" width="14" height="14" style="flex: none; fill: #7aa2f7"><path d="M3.5 2v10l8.5-5z"></path></svg><span class="n" style="color: #7aa2f7">6</span><b style="font-size: 14px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #7aa2f7">In progress</b></span><span style="font-size: 13px; color: #a9b1d6">the factory is working on them now</span></div>
+<div class="cell"><span style="display: flex; align-items: center; gap: 8px"><svg aria-hidden="true" viewBox="0 0 14 14" width="14" height="14" style="flex: none; fill: none; stroke: #c0caf5; stroke-width: 1.6"><rect x="2.5" y="6.5" width="9" height="6"></rect><path d="M4.5 6.5V4.5a2.5 2.5 0 0 1 5 0v2"></path></svg><span class="n" style="color: #c0caf5">2</span><b style="font-size: 14px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #c0caf5">Waiting</b></span><span style="font-size: 13px; color: #a9b1d6">each starts by itself when the ticket it waits for is done</span></div>
+<div class="cell"><span style="display: flex; align-items: center; gap: 8px"><svg aria-hidden="true" viewBox="0 0 14 14" width="14" height="14" style="flex: none; fill: none; stroke: #a9b1d6; stroke-width: 1.6; stroke-dasharray: 2.4 2.2"><circle cx="7" cy="7" r="5"></circle></svg><span class="n" style="color: #a9b1d6">20</span><b style="font-size: 14px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #a9b1d6">Not started</b></span><span style="font-size: 13px; color: #a9b1d6">leftover fixes from reviews that nobody has marked ready</span></div>
+<div class="cell"><span style="display: flex; align-items: center; gap: 8px"><svg aria-hidden="true" viewBox="0 0 14 14" width="14" height="14" style="flex: none; fill: none; stroke: #ff9e64; stroke-width: 2.2; stroke-linecap: square"><path d="M7 2.5v6M7 11.2v.3"></path></svg><span class="n" style="color: #a9b1d6">0</span><b style="font-size: 14px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #a9b1d6">Need you</b></span><span style="font-size: 13px; color: #a9b1d6">nothing is stuck on a decision from you</span></div>
+</div>
+
+<dc-import name="Tree" hint-size="100%,1900px"></dc-import>
+
+</main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":2340}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>
