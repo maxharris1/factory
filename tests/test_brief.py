@@ -15,7 +15,9 @@ from lib.brief.common import decided_section
 from lib.brief.rules import CONTRADICTIONS
 from lib.brief.skills import pinned_paths
 from lib.factory_md import CONTEXT_LIMIT, FactoryContext, parse_factory_context
-from lib.handoff import parse_header_line
+from lib.followups import split_issue, split_parts
+from lib.handoff import parse_comment, parse_header_line, plan_deletions, plan_estimate
+from lib.journeys import Journey, qa_tag
 from lib.queue import Job, JobRequest
 from tests.regenerate_brief_snapshots import (
     BOX_FACTORY_ROOT,
@@ -223,6 +225,108 @@ def test_plan_brief_estimate_counts_all_changed_lines(plan_mode: str) -> None:
     estimate_step_ceiling = 228
     assert len(estimate) <= estimate_step_ceiling
     assert "<!-- orch:v1 kind=plan from=claude-bot role=builder ac=<met|unmet> round=1/2 unsat=<id> -->" in text
+
+
+TICKET_CRITERIA = (
+    "Uploads over 10 MB are rejected with a size error.",
+    "qa(upload-file): A user uploads a file and sees it in the list.",
+)
+
+LIGHT_PLAN = """<!-- orch:v1 kind=plan from=claude-bot role=builder ac=met round=1/2 -->
+Estimate: 40
+Deletions: 0
+
+- ac-1: `lib/upload.py` checks the size before the write. Proof: `pytest tests/test_upload.py -k too_large`.
+- ac-2: no code change; the list already renders new files. Proof: `verify-app` journey `upload-file`.
+
+Unknowns: whether the 10 MB cap counts multipart headers. The client sends `Content-Length` for the body only,
+so the check reads that header.
+Edge case: a file of exactly 10 MB is accepted; `test_upload_at_cap` covers it.
+"""
+
+FULL_PLAN = """<!-- orch:v1 kind=plan from=claude-bot role=builder ac=met round=1/2 -->
+Estimate: 260
+Deletions: 30
+
+- ac-1: reject in `lib/upload.py` before streaming to storage. Proof: `pytest tests/test_upload.py -k too_large`.
+- ac-2: keep the list query as it is. Proof: `verify-app` journey `upload-file`.
+
+Unknowns: none that change the work or a proof.
+Tradeoff: checking the size in the proxy would reject earlier, but the proxy config is shared with
+other apps, so the app checks it and pays one wasted upload of up to 10 MB.
+
+## Proposed split
+
+### Reject oversized uploads
+- ac-1: Uploads over 10 MB are rejected with a size error.
+Estimate: 120
+Depends on: none
+
+### Show uploaded files
+- ac-2: qa(upload-file): A user uploads a file and sees it in the list.
+Estimate: 140
+Depends on: part 1
+"""
+
+
+@pytest.mark.parametrize("plan_mode", ["full", "light"])
+def test_plan_brief_binds_criteria_and_asks_for_unknowns(plan_mode: str) -> None:
+    text = render_brief(job("plan", plan_mode=plan_mode), bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    assert "do not reprint the ticket" in text
+    assert "goal and criteria bind" in text and "implementation suggestions are yours to revise" in text
+    assert "Name each material unknown" in text
+    assert ("name the options and why you chose one" in text) == (plan_mode == "full")
+
+
+def test_plan_brief_split_guidance_keeps_each_criterion_obligations() -> None:
+    text = render_brief(job("plan"), bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    size = next(line for line in text.splitlines() if line.startswith("4. The size check "))
+    assert "word for word" in size
+    assert "`ac-<n>` id" in size and "`qa(<journey>):` tag" in size
+    assert "targeted journey, file or command" in size
+    assert "named test or obligation" in size
+    assert "one `Depends on: part <i>, <k>` line naming every part it needs" in size
+
+
+@pytest.mark.parametrize("context", ["none", "linear"])
+def test_plan_brief_says_only_a_github_intake_repo_files_split_parts(context: str) -> None:
+    project = None
+    if context == "linear":
+        project, findings = parse_factory_context(FACTORY_MD.replace("tickets: github", "tickets: linear", 1))
+        assert project is not None, findings
+    text = render_brief(job("plan"), bot="claude-bot", factory_root=FACTORY_ROOT, context=project)
+    size = next(line for line in text.splitlines() if line.startswith("4. The size check "))
+    filing = next(sentence for sentence in size.split(". ") if "files each parsed part" in sentence)
+    assert "GitHub" in filing and "intake label" in filing
+    assert "parent issue closes when its last part merges" in filing
+    assert "Otherwise the plan waits for Max." in size
+
+
+@pytest.mark.parametrize(("plan", "estimate", "deletions"), [(LIGHT_PLAN, 40, 0), (FULL_PLAN, 260, 30)])
+def test_example_plans_map_each_criterion_to_a_proof(plan: str, estimate: int, deletions: int) -> None:
+    handoff = parse_comment(plan)
+    assert handoff.as_dict()["kind"] == "plan" and handoff.as_dict()["ac"] == "met"
+    assert plan_estimate(handoff.body) == estimate
+    assert plan_deletions(handoff.body) == deletions
+    mapping = handoff.body.split("## Proposed split")[0]
+    for number in (1, 2):
+        line = next(line for line in mapping.splitlines() if line.startswith(f"- ac-{number}: "))
+        assert "Proof: " in line
+    assert "Unknowns: " in mapping
+    assert not any(criterion in mapping for criterion in TICKET_CRITERIA)
+
+
+def test_full_example_plan_explains_its_tradeoff_and_splits_with_obligations() -> None:
+    assert "Tradeoff: " in FULL_PLAN and "Tradeoff: " not in LIGHT_PLAN
+    assert split_parts(LIGHT_PLAN) == ()
+    first, second = split_parts(FULL_PLAN)
+    assert first.criteria == (f"ac-1: {TICKET_CRITERIA[0]}",) and first.depends == ()
+    assert second.criteria == (f"ac-2: {TICKET_CRITERIA[1]}",) and second.depends == (1,)
+    assert (first.estimate, second.estimate) == (120, 140)
+    assert qa_tag(second.criteria[0]).journeys == ("upload-file",)
+    _, body = split_issue("42", "https://x/1", "7", 2, second, "low", (101,), (Journey("upload-file"),))
+    assert "Depends on: #101" in body and "Features: upload-file" in body
+    assert f"- ac-2: {TICKET_CRITERIA[1]}" in body
 
 
 @pytest.mark.parametrize(

@@ -26,36 +26,37 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             "2. Write the light plan yourself in one pass. Map each acceptance criterion to the "
             "affected file, edit and proof. Then check one concrete edge case and say how to verify it."
         )
+        stance = _STANCE
     else:
         mapping = (
-            "2. Map every acceptance criterion to the work that meets it, and name each criterion's "
-            "proof: the test, command or observation that will show it is met."
+            "2. Map every acceptance criterion to the work that meets it and a proof: a test, "
+            "command or observation."
         )
+        stance = f"{_STANCE} For a consequential tradeoff, name the options and why you chose one."
     return Lead(
         f"Plan {ticket_ref(facts)}: map every acceptance criterion to work and a proof.",
         (
             "Follow the router in Skills below.",
             f"1. {read_ticket_line(facts)}",
             *_first_plan_lines(facts),
-            f"{mapping} The plan lives in the plan handoff comment, never in a file in the repo.",
+            f"{mapping} The plan goes in the handoff, not a repo file. {stance}",
             *(journey_lines("plan", facts["qa_plan"]) if facts["qa_plan"] else []),
             "3. Estimate all added and deleted lines in all files: production code, tests, test fixtures, "
             "snapshots, and docs. Put `Estimate: <n>` on its own line in the plan body before any "
             "`## Proposed split`. `orch job done` requires it.",
             "4. The size check multiplies the estimate by "
-            f"{padding_text(facts['plan_padding_factor'])} and rounds up, because estimates run low. "
-            f"When that padded number is over {facts['plan_max_lines']} lines, or the ticket has more than {facts['plan_max_criteria']} acceptance criteria, add a "
-            "`## Proposed split` section with one `### <title>` block per smaller ticket. Under each title put its "
-            "criteria as `- ac-<n>: ...` lines, its expected lines as `Estimate: <n>`, and "
-            "`Depends on: part <k>` naming the earlier parts it builds on, or `Depends on: none`. "
-            "A part with no `Depends on:` line depends on the part before it. "
-            "Such a plan does not start the build. On a GitHub-ticket repo the dispatcher files each "
-            "part of a split it can parse as a ticket and leaves this ticket's issue open. The parent "
-            "issue closes when its last part merges. A split it cannot parse waits for Max, who answers "
-            "or splits the ticket.",
+            f"{padding_text(facts['plan_padding_factor'])} and rounds up. "
+            f"Above {facts['plan_max_lines']} lines or {facts['plan_max_criteria']} criteria, add a "
+            "`## Proposed split` with a `### <title>` block per part. Under each: its "
+            "criteria as `- ac-<n>: ...` lines copied word for word, keeping each `ac-<n>` id, "
+            "`qa(<journey>):` tag, targeted journey, file or command, and named test or obligation; "
+            "`Estimate: <n>`; and one `Depends on: part <i>, <k>` line naming every part it needs, "
+            "or `Depends on: none`. With GitHub tickets and an intake label, the dispatcher files each "
+            "parsed part as a ticket and the parent issue closes when its last part merges. Otherwise "
+            "the plan waits for Max. Neither starts the build.",
             f"5. Post the plan handoff below with `round={facts['plan_round']}/2`: "
-            "`ac=met` when every criterion is mapped, `ac=unmet` when one is not. With `ac=unmet`, "
-            "name the unmapped criterion as `unsat=<ac-n>`; leave `unsat=` out otherwise.",
+            "`ac=met` when every criterion is mapped, else `ac=unmet unsat=<ac-n>` naming the "
+            "unmapped one; omit `unsat=` otherwise.",
             title_line(facts),
             *answers_lines(detail_of(job)),
             *resume_lines(detail_of(job)),
@@ -63,6 +64,13 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
         ),
         ("The plan maps every `ac-<n>` to work and a named proof, and carries the `Estimate:` line.",),
     )
+
+
+_STANCE = (
+    "Cite each `ac-<n>`; do not reprint the ticket. Its goal and criteria bind; "
+    "its implementation suggestions are yours to revise. Name each material unknown (one that "
+    "changes the work or a proof) and how you settled it, or say none."
+)
 
 
 def _first_plan_lines(facts: dict) -> list[str]:
@@ -87,6 +95,6 @@ def handoff(bot: str, facts: dict) -> tuple[str, str]:
     example = (
         "The plan itself: the `Estimate: <n>` line, the criterion-to-work map with each "
         "criterion's proof, and any proposed split, in at most "
-        f"{PLAN_HANDOFF_LIMIT:,} characters (GitHub caps a comment at 65,536)."
+        f"{PLAN_HANDOFF_LIMIT:,} characters."
     )
     return header, example

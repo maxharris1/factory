@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from lib.followups import SplitPart, has_marker, proposed_split, split_link_mark
 from lib.queue import Job
 from tests.test_approver_credential import APP_BOT, MAX, grok_wakes
 from tests.test_brief import FACTORY_MD, FACTORY_ROOT
+from tests.test_brief import job as brief_job
 from tests.test_dispatcher import ANSWERS, GO, comment, handled_outcome, job_count
 from tests.test_followup_findings import FollowupActions
 from tests.test_resume_plan import PR, ResumeFlow
@@ -494,6 +496,29 @@ def test_a_split_that_does_not_parse_or_a_linear_or_unlabelled_repo_still_parks(
     assert flow.actions.issues == {}
     assert flow.state()["workflow_state"] == "waiting-max"
     assert len(size_wakes(flow)) == 1
+
+
+def brief_depends_line(*parts: int) -> str:
+    text = render_brief(brief_job("plan"), bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    size = next(line for line in text.splitlines() if line.startswith("4. The size check "))
+    template = next(code for code in re.findall(r"`([^`]*)`", size) if code.startswith("Depends on: part"))
+    refs = iter(str(part) for part in parts)
+    return re.sub(r"<[^>]+>", lambda _: next(refs, str(parts[-1])), template)
+
+
+def test_a_part_written_to_the_brief_keeps_every_prerequisite_when_filed(tmp_path: Path) -> None:
+    flow = SplitFlow(tmp_path)
+    parts = (
+        "## Proposed split\n"
+        "### One\n- ac-1: one.\nEstimate: 100\nDepends on: none\n"
+        "### Two\n- ac-2: two.\nEstimate: 100\nDepends on: none\n"
+        f"### Three\n- ac-3: three.\nEstimate: 100\n{brief_depends_line(1, 2)}\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, f"## Plan\n- ac-1: a.\n\n{parts}")) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301, 302]
+    assert "Depends on: #300, #301\n" in flow.actions.issues[302][1]
 
 
 WRAPPED_PARTS = (
