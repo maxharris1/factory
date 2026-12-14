@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from html import unescape
 from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import urlsplit
@@ -1182,3 +1183,60 @@ def test_the_session_drawer_lane_parks_qa_on_two_tickets_and_waives_only_the_unm
     comments = tmp_path / "lane" / "run" / "session-drawer" / "comments.jsonl"
     (comment,) = [json.loads(line) for line in comments.read_text().splitlines()]
     assert (comment["number"], comment["body"].splitlines()[0]) == (8, f"/qa waive {lane.PARKED_HEAD}")
+
+
+def _outcome_rows(html: str) -> tuple[str, dict[str, list[str]]]:
+    section = re.search(r'id="mc-rp-outcomes">(.*?)</section>', html, re.S).group(1)
+    assessment = re.search(r"Assessment\s*</[^>]+>\s*<[^>]+>([^<]+)<", section).group(1)
+    drawn = {}
+    for row in re.findall(r'<div class="mc-rp-g6 mc-rp-tr">(.*?)</div>', section):
+        cells = [unescape(v) for v in re.findall(r'<(?:b|span) class="mc-rp-v[^"]*">([^<]*)</', row)]
+        drawn[cells[0]] = cells[1:]
+    return assessment, drawn
+
+
+def test_the_default_boot_serves_a_report_page_per_outcome_cohort(tmp_path: Path) -> None:
+    cost, tokens = "Cost, measured, change per delivery", "Tokens, measured, change per delivery"
+    expected = {
+        "smaller": ("mixed", {
+            cost: ["$3.00", "$4.00", "+$0.50", "measured", "2 of 2"],
+            tokens: ["4,000", "6,000", "+500", "measured", "2 of 2"],
+            "Tokens, estimated, change per delivery": ["600", "1,200", "0", "estimated", "2 of 2"],
+            "Cost, estimated, change per delivery": ["unavailable"] * 4 + ["0 of 2"],
+        }),
+        "repeated": ("mixed", {cost: ["$6.00", "$4.00", "+$0.50", "measured", "4 of 4"],
+                               tokens: ["8,000", "6,000", "+500", "measured", "4 of 4"]}),
+        "failed-work": ("regressed", {
+            "Verified delivery": ["50%", "100%", "-50 pts", "measured", "4 of 4"],
+            cost: ["$4.00", "$4.00", "+$1.00", "measured", "4 of 4"],
+            tokens: ["6,000", "6,000", "+1,500", "measured", "4 of 4"],
+            "Escalations, change per delivery": ["4.0", "4.0", "+1.0", "measured", "4 of 4"],
+        }),
+        "zero-deliveries": ("regressed", {
+            cost: ["$1.00", "$4.00", "unavailable", "measured", "2 of 2"],
+            tokens: ["1,000", "6,000", "unavailable", "measured", "2 of 2"],
+            "Escalations, change per delivery": ["0.0", "4.0", "unavailable", "measured", "2 of 2"],
+        }),
+        "partial-coverage": ("mixed", {cost: ["$1.50", "$4.00", "unavailable", "measured", "3 of 4"],
+                                       tokens: ["1,500", "6,000", "unavailable", "measured", "3 of 4"]}),
+        "worse-escapes": ("regressed", {"Escaped defects": ["25%", "0%", "+25 pts", "measured", "4 of 4"]}),
+        "savings": ("improved", {cost: ["$3.00", "$4.00", "-$0.25", "measured", "4 of 4"],
+                                 tokens: ["4,000", "6,000", "-500", "measured", "4 of 4"]}),
+    }
+    process = boot(tmp_path)
+    try:
+        before: list[str] = []
+        url = ready_url(process, before=before)
+        assert f"report outcomes: {url}report-outcomes/<cohort>/report.html for {', '.join(expected)}" in before
+        for cohort, (assessment, rows) in expected.items():
+            base = f"{url}report-outcomes/{cohort}"
+            with urllib.request.urlopen(f"{base}/report.html", timeout=5) as response:
+                drawn_assessment, drawn = _outcome_rows(response.read().decode())
+            assert drawn_assessment == assessment, cohort
+            for label, cells in rows.items():
+                assert drawn[label] == cells, (cohort, label)
+            with urllib.request.urlopen(f"{base}/evals.json", timeout=5) as response:
+                assert json.load(response)["release_scorecard"]["comparison"]["assessment"] == assessment
+    finally:
+        process.kill()
+        process.wait(timeout=10)

@@ -87,7 +87,7 @@ def test_a_missing_baseline_is_unavailable_never_zero(tmp_path: Path, snapshot: 
 @pytest.mark.parametrize(("change", "project", "message"), [
     (lambda source: source.pop("release_scorecard"), "all", "The latest weekly report has no release scorecard."),
     (lambda source: None, "missing/repo", "No outcomes for this cohort in the latest weekly report."),
-    (lambda source: source["release_scorecard"]["comparison"][0].update(assessment="raw"), "all",
+    (lambda source: source["release_scorecard"]["rows"][0]["escape_rate"].update(label="raw"), "all",
      "The latest weekly report's scorecard could not be read."),
 ], ids=["unsupported", "no data", "invalid"])
 def test_an_unreadable_or_empty_scorecard_says_so(
@@ -127,3 +127,24 @@ def test_the_script_redraws_the_server_comparison_for_each_window(
     out = run_harness(tmp_path / "page", POLL_HARNESS, render_static_assets(snap)["app.js"], snap, "report",
                       [*IDS, "mc-rp-outcomes"], [["press", ["data-window", key]]], evals=served)
     assert out["html"]["mc-rp-outcomes"] == outcomes_html(report.render_main(snap, window(key)))
+
+
+def test_a_saved_total_comparison_is_redrawn_per_delivery(tmp_path: Path, snapshot: dict, release_report: dict) -> None:
+    source = json.loads(json.dumps(release_report))
+    cells = {
+        "current": {"escape_rate": (0.0, 2, 2), "cost_usd_measured": (3.0, 2, 2), "tokens_measured": (4000, 2, 2)},
+        "baseline": {"escape_rate": (0.0, 4, 4), "cost_usd_measured": (4.0, 4, 4), "tokens_measured": (6000, 4, 4)},
+    }
+    for side, report_json in (("current", source), ("baseline", source["baseline"])):
+        [row] = [r for r in report_json["release_scorecard"]["rows"] if (r["project"], r["period"]) == ("all", "all")]
+        for name, (value, covered, total) in cells[side].items():
+            row[name].update(value=value, covered=covered, total=total)
+    [saved] = [r for r in source["release_scorecard"]["comparison"] if r["project"] == "all"]
+    saved["delta"].update(escape_rate=0.0, cost_usd_measured=-1.0, tokens_measured=-2000)
+    saved["assessment"] = "improved"
+    html = outcomes_html(report.render_main({**snapshot, EVALS: bundle_for(tmp_path, source)}))
+    drawn = rows(html)
+    assert drawn["Cost, measured, change per delivery"][:3] == ["$3.00", "$4.00", "+$0.50"]
+    assert drawn["Tokens, measured, change per delivery"][:3] == ["4,000", "6,000", "+500"]
+    assert drawn["Escalations, change per delivery"][2] == "+0.3"
+    assert "mixed" in text(html) and "improved" not in text(html)
