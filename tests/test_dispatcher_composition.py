@@ -554,6 +554,18 @@ def no_targets(repo: str, head: str, manifests: tuple[str, ...]) -> tuple:
     raise AssertionError("the wiring test resolves no targets")
 
 
+def test_qa_value_classes_only_define_validation_methods() -> None:
+    tree = ast.parse(Path(qa.__file__).read_text())
+    methods = [
+        f"{cls.name}.{method.name}"
+        for cls in tree.body
+        if isinstance(cls, ast.ClassDef) and dataclasses.is_dataclass(getattr(qa, cls.name))
+        for method in cls.body
+        if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) and method.name != "__post_init__"
+    ]
+    assert methods == []
+
+
 def test_the_qa_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_through_its_port(
     tmp_path: Path,
 ) -> None:

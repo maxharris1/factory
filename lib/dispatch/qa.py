@@ -1437,12 +1437,12 @@ class QaCoordinator:
         drift = focus == "drift" or (fields.get("cause") == "drift" and not _tagged(body, "blocking"))
         if lanes:
             candidates = _lane_scenarios(lanes, detail, fields["evidence_dir"], head, ticket.current_head or head)
-            target = min(candidates, key=lambda item: item.priority(drift))
+            target = min(candidates, key=lambda item: _lane_priority(item, drift))
             scenario = target.scenario
             source = replace(source, lane=target.row["lane_no"])
             criterion = target.entry.get("criterion")
             pack = live.get(scenario, {}).get("pack")
-            attribution, observed = target.attribute(candidates, pack, detail, drift, body)
+            attribution, observed = _lane_attribution(target, candidates, pack, detail, drift, body)
         else:
             attribution, observed = _report_attribution(body, fields.get("result"), fields.get("reason"), drift)
             word = "Drift" if drift else "Failed"
@@ -2081,83 +2081,93 @@ class _LaneScenario:
     evidence: qa_audit.LaneEvidence
     gaps: tuple[qa_audit.Gap, ...]
 
-    def priority(self, drift: bool) -> int:
-        if self.row["kind"] == "head":
-            if drift and self.entry.get("cause") == "drift":
-                return 0
-            if self.entry.get("result") == "failed" and self.entry.get("cause") == "product":
-                return 1
-            if self.entry.get("result") == "inconclusive":
-                return 2
-        if self.row["state"] != "reported" or self.evidence.result.get("status") == "BLOCKED" or self.gaps:
-            return 3
-        return 4
 
-    def observed(self) -> str:
-        observed = self.entry.get("observed")
-        findings = self.entry.get("findings")
-        if isinstance(observed, str) and observed.strip():
-            return observed
-        if isinstance(findings, list) and findings and isinstance(findings[0], dict):
-            observed = findings[0].get("observed")
-        return observed if isinstance(observed, str) else ""
+def _lane_priority(target: _LaneScenario, drift: bool) -> int:
+    if target.row["kind"] == "head":
+        if drift and target.entry.get("cause") == "drift":
+            return 0
+        if target.entry.get("result") == "failed" and target.entry.get("cause") == "product":
+            return 1
+        if target.entry.get("result") == "inconclusive":
+            return 2
+    if target.row["state"] != "reported" or target.evidence.result.get("status") == "BLOCKED" or target.gaps:
+        return 3
+    return 4
 
-    def attribute(
-        self, candidates: list[_LaneScenario], pack: str | None, detail: dict, drift: bool, body: str,
-    ) -> tuple[QaDiagnosisAttribution, str]:
-        from lib.qa_attribution import attribute_failure
 
-        if drift and self.entry.get("cause") == "drift":
-            observed = self.observed() or next(iter(_tagged(body, "drift")), "absent evidence: no observation")
-            return QaDiagnosisAttribution("drift", "qa", False), observed
-        base_commit = detail.get("base_commit") or self.row["base_commit"]
-        base = next((
-            item for item in candidates
-            if item.scenario == self.scenario and item.row["kind"] in ("base-check", "regression")
-            and item.row["commit_sha"] == base_commit and item is not self
-        ), None)
-        current = self.checks(pack)
-        previous = base.checks(pack) if base else None
-        result = attribute_failure(current, previous, new_journey=self.scenario in detail.get("new", []))
-        observed = result.observation
-        if result.cause == "unknown" and (
-            observed.startswith(("head missing ", "base missing "))
-            or observed.endswith((" | no base observation", " | new journey without a baseline"))
-        ):
-            observed = f"absent evidence: {self.row['reason'] or observed}"
-        return QaDiagnosisAttribution(result.cause, result.role, result.inconclusive), observed
+def _observed_result(entry: dict) -> str:
+    observed = entry.get("observed")
+    findings = entry.get("findings")
+    if isinstance(observed, str) and observed.strip():
+        return observed
+    if isinstance(findings, list) and findings and isinstance(findings[0], dict):
+        observed = findings[0].get("observed")
+    return observed if isinstance(observed, str) else ""
 
-    def checks(self, pack: str | None) -> LaneChecks:
-        from lib.qa_attribution import Check, LaneChecks, ScenarioResult
 
-        row = self.row
-        status = self.evidence.result.get("status")
-        reason = row["reason"] or ""
-        lane = f"lane {row['lane_no']} ({row['kind']})"
-        boot = fixture = artifact = app = None
-        if reason.startswith("launch-failed"):
-            boot = Check(False, f"{lane} {row['state']}: {reason}")
-        elif status in ("BLOCKED", "PASS", "ISSUES"):
-            doctor = self.evidence.result.get("doctor")
-            message = doctor if isinstance(doctor, str) and doctor.strip() else f"{lane} reported {status}"
-            boot = Check(status != "BLOCKED", message)
-            if boot.ok:
-                missing = pack and pack != "none" and pack_key(pack) not in json.loads(row["pack_keys"] or "[]")
-                fixture = Check(not missing, f"{lane} missing pack {pack}" if missing else f"{lane} fixture ready")
-        if reason.startswith(("dropped-twice", "handover-timeout", "handover-ended")):
-            artifact = Check(False, f"{lane} {reason}")
-        elif self.evidence.manifest and not self.gaps:
-            artifact = Check(True, f"{lane} manifest")
-        if self.entry:
-            app = ScenarioResult(self.entry["id"], self.entry["result"], self.observed(), self.entry.get("cause"))
-            mismatches = self.evidence.manifest.get("mismatches")
-            if app.result == "failed" and isinstance(mismatches, list):
-                for mismatch in mismatches:
-                    path = mismatch.get("path") if isinstance(mismatch, dict) else None
-                    if isinstance(path, str) and qa_audit.canonical_path(path).startswith(f"{app.id}/"):
-                        artifact = Check(False, f"{lane} artifact-mismatch {path}")
-                        break
-        return LaneChecks(boot, fixture, app, artifact, self.gaps)
+def _lane_attribution(
+    target: _LaneScenario,
+    candidates: list[_LaneScenario],
+    pack: str | None,
+    detail: dict,
+    drift: bool,
+    body: str,
+) -> tuple[QaDiagnosisAttribution, str]:
+    from lib.qa_attribution import attribute_failure
+
+    if drift and target.entry.get("cause") == "drift":
+        observed = _observed_result(target.entry) or next(iter(_tagged(body, "drift")), "absent evidence: no observation")
+        return QaDiagnosisAttribution("drift", "qa", False), observed
+    base_commit = detail.get("base_commit") or target.row["base_commit"]
+    base = next((
+        item for item in candidates
+        if item.scenario == target.scenario and item.row["kind"] in ("base-check", "regression")
+        and item.row["commit_sha"] == base_commit and item is not target
+    ), None)
+    current = _lane_checks(target, pack)
+    previous = _lane_checks(base, pack) if base else None
+    result = attribute_failure(current, previous, new_journey=target.scenario in detail.get("new", []))
+    observed = result.observation
+    if result.cause == "unknown" and (
+        observed.startswith(("head missing ", "base missing "))
+        or observed.endswith((" | no base observation", " | new journey without a baseline"))
+    ):
+        observed = f"absent evidence: {target.row['reason'] or observed}"
+    return QaDiagnosisAttribution(result.cause, result.role, result.inconclusive), observed
+
+
+def _lane_checks(target: _LaneScenario, pack: str | None) -> LaneChecks:
+    from lib.qa_attribution import Check, LaneChecks, ScenarioResult
+
+    row = target.row
+    status = target.evidence.result.get("status")
+    reason = row["reason"] or ""
+    lane = f"lane {row['lane_no']} ({row['kind']})"
+    boot = fixture = artifact = app = None
+    if reason.startswith("launch-failed"):
+        boot = Check(False, f"{lane} {row['state']}: {reason}")
+    elif status in ("BLOCKED", "PASS", "ISSUES"):
+        doctor = target.evidence.result.get("doctor")
+        message = doctor if isinstance(doctor, str) and doctor.strip() else f"{lane} reported {status}"
+        boot = Check(status != "BLOCKED", message)
+        if boot.ok:
+            missing = pack and pack != "none" and pack_key(pack) not in json.loads(row["pack_keys"] or "[]")
+            fixture = Check(not missing, f"{lane} missing pack {pack}" if missing else f"{lane} fixture ready")
+    if reason.startswith(("dropped-twice", "handover-timeout", "handover-ended")):
+        artifact = Check(False, f"{lane} {reason}")
+    elif target.evidence.manifest and not target.gaps:
+        artifact = Check(True, f"{lane} manifest")
+    entry = target.entry
+    if entry:
+        app = ScenarioResult(entry["id"], entry["result"], _observed_result(entry), entry.get("cause"))
+        mismatches = target.evidence.manifest.get("mismatches")
+        if app.result == "failed" and isinstance(mismatches, list):
+            for mismatch in mismatches:
+                path = mismatch.get("path") if isinstance(mismatch, dict) else None
+                if isinstance(path, str) and qa_audit.canonical_path(path).startswith(f"{app.id}/"):
+                    artifact = Check(False, f"{lane} artifact-mismatch {path}")
+                    break
+    return LaneChecks(boot, fixture, app, artifact, target.gaps)
 
 
 def _lane_scenarios(
