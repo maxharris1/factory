@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import sqlite3
 from typing import NamedTuple
@@ -24,18 +25,21 @@ class Outcome(NamedTuple):
     regressed: bool
     revert: bool
     main_break: bool
+    undated: bool = False
 
 
 class Hit(NamedTuple):
     at: float
     revert: bool
     main_break: bool
+    known: bool = True
 
 
 class MainFix(NamedTuple):
     repo: str
     at: float
     references: set[str]
+    filed_heads: set[str]
     heads: set[str]
 
 
@@ -48,6 +52,7 @@ class FollowUp(NamedTuple):
     at: float
     pr_number: str | None
     touches: frozenset[str]
+    seen_at: float | None
 
 
 def outcomes(
@@ -56,22 +61,24 @@ def outcomes(
     ship_times: dict[Key, float],
     *,
     heads: dict[Key, str] | None = None,
+    until: float = math.inf,
 ) -> list[Outcome]:
     items = _feeder_items(connection, schema)
     tickets = {(item.repo, item.ticket_id): item for item in items if item.ticket_id}
-    follow_ups = [item for item in items if _kind(item) is not None]
-    overlap = _overlap_hits(follow_ups, tickets, ship_times)
-    main_fixes = _main_fixes(connection, schema)
+    follow_ups = [item for item in items if item.at <= until and (_kind(item) is not None or not _known(until, item))]
+    overlap = _overlap_hits(follow_ups, tickets, ship_times, until)
+    main_fixes = [fix for fix in _main_fixes(connection, schema) if fix.at <= until]
     if heads is None:
         heads = merged_heads(connection, schema)
     recorded = _recorded(connection, schema)
+    bounded = math.isfinite(until)
     result = []
     for key, ship_at in ship_times.items():
         repo = key[0]
         own = own_refs(key, tickets.get(key))
         head = heads.get(key, "").lower()
         hits = [
-            Hit(item.at, _kind(item) == "revert", False)
+            Hit(item.at, _kind(item) == "revert", False, _known(until, item))
             for item in follow_ups
             if item.repo == repo
             and ship_at < item.at <= ship_at + OBSERVED_SECONDS
@@ -81,27 +88,41 @@ def outcomes(
         ]
         hits += overlap.get(key, [])
         hits += [
-            Hit(fix.at, False, True)
+            Hit(fix.at, False, True, not bounded or bool(own & fix.references) or _names(head, fix.filed_heads))
             for fix in main_fixes
             if fix.repo == repo
             and ship_at < fix.at <= ship_at + MAIN_BREAK_SECONDS
-            and (own & fix.references or any(head.startswith(h) for h in fix.heads))
+            and (own & fix.references or _names(head, fix.heads))
         ]
-        if key in recorded:
-            hits.append(Hit(ship_at, recorded[key], False))
-        if hits:
+        for at, revert in recorded.get(key, []):
+            if not bounded:
+                hits.append(Hit(ship_at, revert, False))
+            elif at is None:
+                hits.append(Hit(ship_at, revert, False, False))
+            elif at <= until:
+                hits.append(Hit(max(at, ship_at), revert, False))
+        settled = [hit for hit in hits if hit.known]
+        if settled:
             result.append(
                 Outcome(
                     key,
-                    min(hit.at for hit in hits),
+                    min(hit.at for hit in settled),
                     True,
-                    any(hit.revert for hit in hits),
-                    any(hit.main_break for hit in hits),
+                    any(hit.revert for hit in settled),
+                    any(hit.main_break for hit in settled),
                 )
             )
         else:
-            result.append(Outcome(key, ship_at + OBSERVED_SECONDS, False, False, False))
+            result.append(Outcome(key, ship_at + OBSERVED_SECONDS, False, False, False, bool(hits)))
     return result
+
+
+def _known(until: float, *rows: FollowUp) -> bool:
+    return not math.isfinite(until) or all(row.seen_at is not None and row.seen_at <= until for row in rows)
+
+
+def _names(head: str, heads: set[str]) -> bool:
+    return any(head.startswith(h) for h in heads)
 
 
 def own_refs(key: Key, row: FollowUp | None) -> set[str]:
@@ -136,6 +157,7 @@ def _feeder_items(connection: sqlite3.Connection, schema: Schema) -> list[Follow
     ticket_id = "ticket_id" if "ticket_id" in columns else "NULL"
     pr_number = "pr_number" if "pr_number" in columns else "NULL"
     touches = "touches" if "touches" in columns else "NULL"
+    seen_at = "epoch(seen_at)" if "seen_at" in columns else "NULL"
     return [
         FollowUp(
             repo,
@@ -146,33 +168,45 @@ def _feeder_items(connection: sqlite3.Connection, schema: Schema) -> list[Follow
             at,
             None if pr is None else str(pr),
             frozenset(json.loads(paths or "[]")),
+            seen,
         )
-        for repo, issue, ticket, title, flag, at, pr, paths in connection.execute(
+        for repo, issue, ticket, title, flag, at, pr, paths, seen in connection.execute(
             f"SELECT lower(repo), issue, {ticket_id}, title, {bug}, epoch(issue_created_at) AS instant, "
-            f"{pr_number}, {touches} FROM feeder_items WHERE instant IS NOT NULL"
+            f"{pr_number}, {touches}, {seen_at} FROM feeder_items WHERE instant IS NOT NULL"
         )
     ]
 
 
 def _overlap_hits(
-    follow_ups: list[FollowUp], tickets: dict[Key, FollowUp], ship_times: dict[Key, float]
+    follow_ups: list[FollowUp], tickets: dict[Key, FollowUp], ship_times: dict[Key, float], until: float
 ) -> dict[Key, list[Hit]]:
     hits: dict[Key, list[Hit]] = {}
     for item in follow_ups:
         sources = {path for path in item.touches if _is_source(path)}
-        candidates = [
-            (ship_at, key)
-            for key, ship_at in ship_times.items()
-            if key[0] == item.repo
-            and item.at - OBSERVED_SECONDS <= ship_at < item.at
-            and key[1] != item.ticket_id
-            and key in tickets
-            and tickets[key].issue != item.issue
-            and sources & tickets[key].touches
-        ]
-        if candidates:
-            _, key = max(candidates)
-            hits.setdefault(key, []).append(Hit(item.at, _kind(item) == "revert", False))
+        item_known = _known(until, item)
+        if item_known and not sources:
+            continue
+        candidates = sorted(
+            (
+                (ship_at, key)
+                for key, ship_at in ship_times.items()
+                if key[0] == item.repo
+                and item.at - OBSERVED_SECONDS <= ship_at < item.at
+                and key[1] != item.ticket_id
+                and key in tickets
+                and tickets[key].issue != item.issue
+            ),
+            reverse=True,
+        )
+        attributed = True
+        for _, key in candidates:
+            known = item_known and _known(until, tickets[key])
+            if known and not sources & tickets[key].touches:
+                continue
+            hits.setdefault(key, []).append(Hit(item.at, _kind(item) == "revert", False, known and attributed))
+            if known:
+                break
+            attributed = False
     return hits
 
 
@@ -188,7 +222,8 @@ def _main_fixes(connection: sqlite3.Connection, schema: Schema) -> list[MainFix]
             repo,
             at,
             _references(f"{title or ''}\n{body or ''}", repo),
-            {head.lower() for head in _HEX.findall(f"{last_head or ''}\n{body or ''}")},
+            filed := {head.lower() for head in _HEX.findall(body or "")},
+            filed | {head.lower() for head in _HEX.findall(last_head or "")},
         )
         for repo, last_head, at, title, body in connection.execute(
             "SELECT lower(repo), last_head, epoch(filed_at) AS instant, title, body "
@@ -208,17 +243,17 @@ def merged_heads(connection: sqlite3.Connection, schema: Schema) -> dict[Key, st
     }
 
 
-def _recorded(connection: sqlite3.Connection, schema: Schema) -> dict[Key, bool]:
+def _recorded(connection: sqlite3.Connection, schema: Schema) -> dict[Key, list[tuple[float | None, bool]]]:
     columns = schema.get("shipped_outcomes", set())
     if not {"repo", "ticket_id"} <= columns:
         return {}
     revert = "revert" if "revert" in columns else "0"
-    recorded: dict[Key, bool] = {}
-    for repo, ticket_id, flag in connection.execute(
-        f"SELECT lower(repo), ticket_id, {revert} FROM shipped_outcomes"
+    recorded_at = "epoch(recorded_at)" if "recorded_at" in columns else "NULL"
+    recorded: dict[Key, list[tuple[float | None, bool]]] = {}
+    for repo, ticket_id, flag, at in connection.execute(
+        f"SELECT lower(repo), ticket_id, {revert}, {recorded_at} FROM shipped_outcomes"
     ):
-        key = (repo, str(ticket_id))
-        recorded[key] = recorded.get(key, False) or bool(flag)
+        recorded.setdefault((repo, str(ticket_id)), []).append((at, bool(flag)))
     return recorded
 
 
