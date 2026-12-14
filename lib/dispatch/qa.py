@@ -1436,7 +1436,7 @@ class QaCoordinator:
         live = {item["id"]: item for item in detail.get("live", [])}
         drift = focus == "drift" or (fields.get("cause") == "drift" and not _tagged(body, "blocking"))
         if lanes:
-            candidates = _lane_scenarios(lanes, detail, fields["evidence_dir"], head, ticket.current_head or head)
+            candidates = _lane_scenarios(lanes, detail, fields["evidence_dir"], head)
             target = min(candidates, key=lambda item: _lane_priority(item, drift))
             scenario = target.scenario
             source = replace(source, lane=target.row["lane_no"])
@@ -2171,7 +2171,7 @@ def _lane_checks(target: _LaneScenario, pack: str | None) -> LaneChecks:
 
 
 def _lane_scenarios(
-    rows: list[sqlite3.Row], detail: dict, folder: str | None, head: str, current_head: str,
+    rows: list[sqlite3.Row], detail: dict, folder: str | None, run_head: str,
 ) -> list[_LaneScenario]:
     from lib.brief.qa import AFTER_SCREENSHOT
 
@@ -2191,7 +2191,7 @@ def _lane_scenarios(
         for sid in (item.replace("qa-", "s-", 1) for item in detail.get("scenarios", []))
     ]
     audit = qa_audit.audit(
-        [lane for lane in evidence if lane.result], asked, start_commit=head, current_head=current_head
+        [lane for lane in evidence if lane.result], asked, start_commit=run_head, current_head=run_head
     )
     gaps = () if audit == "clean" else audit
     scenarios = []

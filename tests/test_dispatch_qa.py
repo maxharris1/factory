@@ -13,10 +13,14 @@ from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.qa import NOT_QA_REASON, EnvFailed, _live_from_detail, _not_live_payload
 from lib.dispatcher import Comment
 from lib.evidence.scenarios import LiveScenarios, NotLive
+from lib.factory_md import HoldConfig
 from lib.queue import SQLiteJobQueue, job_from_row
+from lib.update_check import HeadDiff
 from tests.qa_support import HEAD_A, HEAD_B, Harness, approve_evidence_check, qa_config, qa_report, ready, scenarios, verdict
 from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab, doctor_failed, drifted, with_verify
+from tests.test_qa_hold_wake import approve, wakes
 from tests.test_qa_ruling import OLD_QA_RUNS
+from tests.test_qa_scope_table import FakeDiff
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
@@ -526,6 +530,61 @@ def test_product_diagnosis_compares_observations_and_separates_drift(tmp_path: P
     assert drift["scenario"] == "qa-2" and "button renamed" in drift["observed_result"]
     assert drift["attribution"] == {"cause": "drift", "role": "qa", "inconclusive": False}
     assert "maintain-verification-skill" in drift["next_check"] and "verify-live" in drift["next_check"]
+
+
+def test_carried_fail_preserves_the_source_diagnosis_in_the_hold_wake(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="report")
+    with_verify(lab)
+    run = lab.run
+    factory = run.thread.base.factory
+    paths = ("src/**",)
+    run.thread.base = replace(
+        run.thread.base,
+        factory=replace(factory, ship="merge", hold=HoldConfig(paths=paths), qa=replace(factory.qa, paths=paths)),
+        changed_files=("src/app.tsx",),
+        labels=(),
+        label_events=(),
+    )
+    run.dispatcher.qa.qa_diff = FakeDiff({
+        (None, HEAD_A): HeadDiff("p1", (("src/app.tsx", 12),)),
+        (HEAD_A, HEAD_B): HeadDiff("p2", (("docs/readme.md", 4),)),
+    })
+    body = scenarios("qa-1", pack="demo")
+    approve(run, body)
+    run.poll()
+    lab.broken[0, 1] = _lost_draft
+    lab.broken[1, 1] = _retained_draft
+    _publish(lab)
+
+    lab.current_head = HEAD_B
+    run.post("r2", ready(HEAD_B, body=body), head=HEAD_B)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_B, "APPROVE"))
+    run.poll(3)
+
+    first, carried = wakes(run)
+    assert (first["head"], carried["head"]) == (HEAD_A, HEAD_B)
+    original = first["qa"]["diagnosis"]
+    assert original["attribution"]["cause"] == "product-defect"
+    assert run.rows("SELECT scope, result, reason FROM qa_runs WHERE head = ?", HEAD_B) == [
+        ("none", "FAIL", f"carried:{original['source']['run_id']}")
+    ]
+    assert carried["qa"]["diagnosis"] == original
+    assert _diagnosis(run, "qa-failed") == original
+
+
+def test_fix_preserves_the_report_diagnosis_after_the_head_moves(tmp_path: Path) -> None:
+    lab = _diagnosis_lab(tmp_path)
+    lab.broken[0, 1] = _lost_draft
+    lab.broken[1, 1] = _retained_draft
+    _publish(lab)
+    run = lab.run
+    report_id = _runs(run)[0][-1]
+    original = run.dispatcher.qa.fix(run.thread.snapshot(), report_id).diagnosis
+    assert original.attribution.cause == "product-defect"
+    run.thread.head = HEAD_B
+    assert run.dispatcher.qa.fix(run.thread.snapshot(), report_id).diagnosis == original
 
 
 @pytest.mark.parametrize("base,cause,role", [
