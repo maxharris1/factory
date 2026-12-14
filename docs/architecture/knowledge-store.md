@@ -26,6 +26,12 @@ Rows are fetched in one `UNION ALL` of disjoint equality seeks over `idx_knowled
 
 Every candidate is cross-checked against authoritative state before scoring: claim hits must still appear in `store.read(query).active` with an unchanged `claim_fingerprint`, and guidance hits must pass `_evaluate_scope` and match `request.trusted_revisions[repo]`. Verified hits are ranked by FTS5 BM25, scope/subsystem specificity, role-weighted source and evidence kinds, freshness decay, and direct evidence (breaking ties on `doc_id`), then packed greedily into `request.budget_chars` with source links and exact `omitted` accounting over authorized current hits only.
 
+### Rebuild and evaluation
+
+The index is disposable. To rebuild a lost or stale one, an operator runs `python -m lib.knowledge_retrieval rebuild --db <orch.db> --index <path>`, which prints `rebuilt <path>: <n> claims, <m> guidance sections`. Dispatch never runs it. It reads every claim through `KnowledgeStore.all_claims()` (the same read-only snapshot and schema check as `read`) and writes through `write_index`. A failed rebuild therefore leaves the previous index in place. `rebuild_index(index_path, store=..., guidance=...)` also takes `index_guidance` results at trusted revisions. The CLI indexes claims only, because no production loader for guidance inputs exists yet.
+
+`evaluate(cases, *, index_path, store, registry, now=None)` runs fixed `EvalCase(name, request, expected_ids, stale_ids)` queries through `retrieve` and returns an `EvalReport`. The report gives `recall` over the expected ids, `stale_hits` (stale ids returned), `p95_ms` retrieve latency and `empty_ok` (every case with no expected ids returned nothing and omitted nothing). `tests/test_knowledge_retrieval.py` holds the fixed set. It has 10 queries over 2,010 documents in two projects, with superseded, expired and old-revision decoys, plus empty-store and no-term cases.
+
 ## Rollback
 
 1. Stop the poller so nothing writes to the DB.

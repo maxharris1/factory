@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -23,11 +25,14 @@ from lib.knowledge_claims import (
     claim_id,
 )
 from lib.knowledge_retrieval import (
+    EvalCase,
     FactPacket,
     KnowledgeIndexFormatError,
     KnowledgeIndexMissingError,
     RetrievalRequest,
     Role,
+    evaluate,
+    rebuild_index,
     render_fact,
     render_packet,
     retrieve,
@@ -1044,3 +1049,264 @@ def test_multi_repo_isolation_headings_global_and_atomic_write(tmp_path: Path, m
         now=BASE_TIME + timedelta(hours=1),
     )
     assert {f.ref_id for f in after_failed_write.facts} == {"c-proj-wide", heading_guidance.anchor}
+
+
+def _bulk_record(store: KnowledgeStore, claims: list[KnowledgeClaim]) -> None:
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.executemany(
+            knowledge_store._INSERT_CLAIM_SQL,
+            [knowledge_store._claim_columns(claim) for claim in claims],
+        )
+
+
+def test_lost_index_is_rebuilt_from_store_and_guidance(tmp_path: Path) -> None:
+    registry = _registry()
+    store = _open_store(tmp_path)
+    index_path = tmp_path / "retrieval.sqlite"
+    current = _make_claim(
+        "c-current",
+        scope=ClaimScope.for_project(PROJECT_A, repo_key=REPO_KEY_A),
+        claim_key="queue.retry",
+        statement="Queue retries back off exponentially up to five minutes.",
+        url="https://github.com/acme/alpha/pull/7",
+    )
+    old = _make_claim(
+        "c-old",
+        scope=ClaimScope.for_project(PROJECT_A, repo_key=REPO_KEY_A),
+        claim_key="queue.retry_old",
+        statement="Queue retries back off linearly.",
+    )
+    replacement = _make_claim(
+        "c-new",
+        scope=ClaimScope.for_project(PROJECT_A, repo_key=REPO_KEY_A),
+        claim_key="queue.retry_old",
+        statement="Queue retries back off with jitter.",
+        recorded_at=BASE_TIME + timedelta(minutes=5),
+        supersedes=("c-old",),
+    )
+    foreign = _make_claim(
+        "c-foreign",
+        scope=ClaimScope.for_project(PROJECT_B, repo_key=REPO_KEY_B),
+        claim_key="queue.retry",
+        statement="Queue retries back off forever.",
+    )
+    guidance = _make_guidance(headings=("Queue",), text="Queue retries must be idempotent.")
+    for claim in (current, old, replacement, foreign):
+        store.record(claim)
+    rebuild_index(index_path, store=store, guidance=(guidance,))
+
+    request = RetrievalRequest(
+        query=ClaimResolutionQuery(requester_repo=REPO_A),
+        role="builder",
+        text="queue retries back off",
+        budget_chars=2000,
+        trusted_revisions={REPO_A: SHA_A_CURRENT},
+    )
+
+    def run() -> FactPacket:
+        return retrieve(request, index_path=index_path, store=store, registry=registry, now=BASE_TIME + timedelta(hours=1))
+
+    before = run()
+    assert {fact.ref_id for fact in before.facts} == {"c-current", "c-new", guidance.anchor}
+
+    index_path.unlink()
+    with pytest.raises(KnowledgeIndexMissingError):
+        run()
+    assert not index_path.exists()
+
+    stats = rebuild_index(index_path, store=store, guidance=(guidance,))
+    assert (stats.claim_count, stats.guidance_count) == (4, 1)
+    assert run() == before
+
+
+def test_rebuild_cli_reads_state_db_without_writing_it(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    for n in range(3):
+        store.record(
+            _make_claim(
+                f"c-{n}",
+                scope=ClaimScope.for_project(PROJECT_A, repo_key=REPO_KEY_A),
+                claim_key=f"cli.{n}",
+                statement=f"Claim number {n} for the rebuild command.",
+            )
+        )
+    with closing(sqlite3.connect(store.path)) as conn:
+        conn.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    db_before = store.path.read_bytes()
+    index_path = tmp_path / "derived" / "retrieval.sqlite"
+
+    result = subprocess.run(
+        [sys.executable, "-m", "lib.knowledge_retrieval", "rebuild", "--db", str(store.path), "--index", str(index_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"rebuilt {index_path}: 3 claims, 0 guidance sections"
+    assert store.path.read_bytes() == db_before
+    with closing(sqlite3.connect(index_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM docs WHERE kind = 'claim'").fetchone()[0] == 3
+
+    missing = subprocess.run(
+        [sys.executable, "-m", "lib.knowledge_retrieval", "rebuild", "--db", str(tmp_path / "nope.db"), "--index", str(index_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode == 1
+    assert not (tmp_path / "nope.db").exists()
+
+
+def test_failed_rebuild_keeps_the_previous_index(tmp_path: Path) -> None:
+    registry = _registry()
+    store = _open_store(tmp_path)
+    index_path = tmp_path / "retrieval.sqlite"
+    claim = _make_claim(
+        "c-keep",
+        scope=ClaimScope.for_project(PROJECT_A, repo_key=REPO_KEY_A),
+        claim_key="keep.me",
+        statement="Rollback keeps the previous index.",
+    )
+    store.record(claim)
+    rebuild_index(index_path, store=store)
+    before = index_path.read_bytes()
+
+    with closing(sqlite3.connect(store.path)) as conn:
+        knowledge_store.downgrade(conn, to_version=0)
+    with pytest.raises(knowledge_store.KnowledgeMigrationError):
+        rebuild_index(index_path, store=store)
+
+    assert index_path.read_bytes() == before
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+_TOPICS = (
+    "heartbeat", "quarantine", "checkpoint", "rollback", "throttle",
+    "watermark", "lease", "snapshot", "backpressure", "tombstone",
+)
+_FILLER_WORDS = (
+    "worker", "queue", "poller", "dispatch", "review", "branch", "merge", "budget",
+    "harness", "ticket", "label", "token", "cache", "index", "proof", "deploy",
+)
+
+
+def _evaluation_corpus(store: KnowledgeStore) -> tuple[list[EvalCase], list[GuidanceEntry]]:
+    import random
+
+    rng = random.Random(5183)
+    scope_a = ClaimScope.for_project(PROJECT_A, repo_key=REPO_KEY_A)
+    scope_b = ClaimScope.for_project(PROJECT_B, repo_key=REPO_KEY_B)
+    claims: list[KnowledgeClaim] = []
+    guidance: list[GuidanceEntry] = []
+    cases: list[EvalCase] = []
+    for topic in _TOPICS:
+        current = _make_claim(
+            f"{topic}-current", scope=scope_a, claim_key=f"{topic}.rule",
+            statement=f"The worker {topic} rule is enforced by the poller.",
+            recorded_at=BASE_TIME + timedelta(minutes=5),
+            supersedes=(f"{topic}-superseded",),
+        )
+        superseded = _make_claim(
+            f"{topic}-superseded", scope=scope_a, claim_key=f"{topic}.rule",
+            statement=f"The worker {topic} rule was disabled in the poller.",
+        )
+        expired = _make_claim(
+            f"{topic}-expired", scope=scope_a, claim_key=f"{topic}.temporary",
+            statement=f"Temporary worker {topic} override for the poller.",
+            expires_at=BASE_TIME + timedelta(minutes=30),
+        )
+        foreign = _make_claim(
+            f"{topic}-foreign", scope=scope_b, claim_key=f"{topic}.rule",
+            statement=f"The worker {topic} rule in another project.",
+        )
+        claims.extend((current, superseded, expired, foreign))
+        fresh_doc = _make_guidance(
+            path=f"docs/{topic}.md", line=1, headings=(topic.title(),),
+            text=f"Operators tune the worker {topic} rule here.",
+        )
+        old_doc = _make_guidance(
+            path=f"docs/{topic}.md", line=40, headings=(topic.title(),),
+            text=f"Legacy worker {topic} rule notes.", git_sha=SHA_A_OLD,
+        )
+        guidance.extend((fresh_doc, old_doc))
+        cases.append(
+            EvalCase(
+                name=topic,
+                request=RetrievalRequest(
+                    query=ClaimResolutionQuery(requester_repo=REPO_A),
+                    role="builder",
+                    text=f"worker {topic} rule",
+                    budget_chars=1200,
+                    trusted_revisions={REPO_A: SHA_A_CURRENT},
+                ),
+                expected_ids=frozenset({f"{topic}-current", fresh_doc.anchor}),
+                stale_ids=frozenset({f"{topic}-superseded", f"{topic}-expired", old_doc.anchor}),
+            )
+        )
+    for n in range(1950):
+        words = " ".join(rng.choice(_FILLER_WORDS) for _ in range(8))
+        claims.append(
+            _make_claim(
+                f"filler-{n}", scope=scope_a if n % 2 else scope_b, claim_key=f"filler.{n}",
+                statement=f"Filler {n}: {words}.",
+            )
+        )
+    _bulk_record(store, claims)
+    return cases, guidance
+
+
+def test_evaluation_on_fixed_queries(tmp_path: Path) -> None:
+    registry = _registry()
+    store = _open_store(tmp_path)
+    index_path = tmp_path / "retrieval.sqlite"
+    cases, guidance = _evaluation_corpus(store)
+    stats = rebuild_index(index_path, store=store, guidance=guidance)
+    assert stats.claim_count + stats.guidance_count == 2010
+
+    report = evaluate(cases, index_path=index_path, store=store, registry=registry, now=BASE_TIME + timedelta(hours=1))
+    print(report)
+
+    assert len(report.cases) == len(_TOPICS)
+    assert report.recall == 1.0
+    assert report.stale_hits == 0
+    assert report.empty_ok
+    assert report.p95_ms < 250.0
+
+
+def test_evaluation_empty_case(tmp_path: Path) -> None:
+    registry = _registry()
+    store = _open_store(tmp_path)
+    index_path = tmp_path / "retrieval.sqlite"
+    rebuild_index(index_path, store=store)
+
+    def case(name: str, text: str) -> EvalCase:
+        return EvalCase(
+            name=name,
+            request=RetrievalRequest(query=ClaimResolutionQuery(requester_repo=REPO_A), role="qa", text=text, budget_chars=500),
+            expected_ids=frozenset(),
+        )
+
+    empty = evaluate(
+        (case("empty-store", "worker heartbeat"), case("no-terms", "?! --")),
+        index_path=index_path, store=store, registry=registry, now=BASE_TIME,
+    )
+    assert (empty.recall, empty.stale_hits, empty.empty_ok) == (1.0, 0, True)
+
+    store.record(
+        _make_claim(
+            "c-heartbeat",
+            scope=ClaimScope.for_project(PROJECT_A, repo_key=REPO_KEY_A),
+            claim_key="hb",
+            statement="Worker heartbeat every minute.",
+        )
+    )
+    rebuild_index(index_path, store=store)
+    leaked = evaluate((case("should-be-empty", "worker heartbeat"),), index_path=index_path, store=store, registry=registry, now=BASE_TIME)
+    assert leaked.empty_ok is False
+    assert leaked.cases[0].returned_ids == ("c-heartbeat",)
+
+    assert evaluate((), index_path=index_path, store=store, registry=registry, now=BASE_TIME).recall == 1.0
