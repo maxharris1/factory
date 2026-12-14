@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
 import http.client
+from itertools import islice
 import json
 import math
 import os
@@ -13,10 +14,15 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+from types import MappingProxyType
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from lib import qa_capabilities
+from lib.factory_md import QaConfig
+from lib.qa_capabilities import APP_SERVICES, DATASTORE, UNAVAILABLE, Capability
+from lib.qa_observations import ProbeJob, needs_docker
 from lib.qa_runners import (
     ActivityEntry,
     ActivityKind,
@@ -40,6 +46,12 @@ DEFAULT_WORK_ROOT = Path("/tmp") / "factory-qa-cursor"
 API_VERSION = "cursor-api-v1"
 DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_LAUNCH_TIMEOUT_SECONDS = 30.0
+OBSERVATION_PREFIX = "qa-observation:"
+MAX_OBSERVATION_LINES = 256
+_DOCKER_LIMITATION = "Cursor cloud lanes are Docker-free. Use Docker-free boot, doctor and seed commands."
+CURSOR_CLOUD_LIMITS: Mapping[str, str] = MappingProxyType(
+    {APP_SERVICES: _DOCKER_LIMITATION, DATASTORE: _DOCKER_LIMITATION}
+)
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _MAX_ERROR_DETAIL_CHARS = 200
@@ -62,6 +74,51 @@ _ABSENT_STATUSES = frozenset({404, 405, 501})
 _MESSAGE_KINDS: dict[str, ActivityKind] = {"assistant_message": "assistant"}
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def cursor_probe_job(qa: QaConfig, lane: str, run_id: str, *, browser: bool) -> ProbeJob:
+    docker_needed = needs_docker(qa)
+    probes = []
+    limitations = []
+    for name, needed in qa_capabilities.describe(qa, browser=browser).items():
+        if not needed:
+            continue
+        if docker_needed and name in CURSOR_CLOUD_LIMITS:
+            limitations.append(Capability(name, UNAVAILABLE, CURSOR_CLOUD_LIMITS[name]))
+        else:
+            probes.append(name)
+    return ProbeJob(
+        lane=lane, run_id=run_id, runner=RUNNER_NAME, probes=tuple(probes), limitations=tuple(limitations)
+    )
+
+
+def cursor_probe_prompt(job: ProbeJob) -> str:
+    return "\n".join(
+        [
+            "Run each QA capability probe in this job and report every result in your replies.",
+            f"Probe job: {json.dumps(job.payload(), sort_keys=True)}",
+            f"Report each record on its own line that starts with `{OBSERVATION_PREFIX}` followed by one JSON object:",
+            f'- `{OBSERVATION_PREFIX} {{"kind":"probe","capability":"<name>","ok":true,"detail":"<what you saw>"}}`'
+            " for each listed probe, with `ok` false when it fails;",
+            f'- `{OBSERVATION_PREFIX} {{"kind":"data", ...}}` for the lane database evidence record;',
+            f'- `{OBSERVATION_PREFIX} {{"kind":"browser", ...}}` for each browser inspection report.',
+            f'Finish with `{OBSERVATION_PREFIX} {{"kind":"done"}}`. Probe only the capabilities listed.',
+        ]
+    )
+
+
+def _observation_payloads(entries: Sequence[ActivityEntry]) -> Iterator[str]:
+    for entry in entries:
+        for raw in entry.text.splitlines():
+            line = raw.strip()
+            if line.startswith(OBSERVATION_PREFIX):
+                yield line.removeprefix(OBSERVATION_PREFIX).strip() or line
+
+
+def cursor_observation_lines(entries: Sequence[ActivityEntry], *, max_lines: int = MAX_OBSERVATION_LINES) -> bytes:
+    if max_lines < 1:
+        raise ValueError("max_lines must be at least 1")
+    return "".join(f"{line}\n" for line in islice(_observation_payloads(entries), max_lines)).encode("utf-8")
 
 
 class _NotFound(LaunchFailed):
