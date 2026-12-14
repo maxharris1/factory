@@ -12,9 +12,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from lib import epoch, eval_report, post_ship, report_measures, types
+from lib import epoch, eval_report, exposure, post_ship, report_measures, types
 from lib.handoff import HEAD_SHA
 from lib.redact import redact
+from lib.schema import HARNESSES
 
 LABELS = frozenset({"positive", "negative"})
 POSITIVE_SOURCES = frozenset({"revert", "main-fix", "regression-fix"})
@@ -316,6 +317,7 @@ INCLUSION = (
     "as a follow-up or as a closer file overlap is unknown (undated)",
 )
 _EXPOSURE = ("factory_revision", "skills_lock_sha", "brief_template_hash")
+_ATTEMPT_EXPOSURE = ("harness", "model", *_EXPOSURE)
 _DIGEST = re.compile(r"[0-9a-f]{7,64}")
 
 
@@ -356,6 +358,13 @@ def _cohort_source(outcome: post_ship.Outcome, overruled: bool, cutoff: float, o
     return "overruled-false-positive" if overruled else "clean-shipped"
 
 
+def _fingerprint(values: list) -> dict[str, str]:
+    return {
+        name: value if isinstance(value, str) and _DIGEST.fullmatch(value) else post_ship.UNKNOWN
+        for name, value in zip(_EXPOSURE, values)
+    }
+
+
 def _exposures(
     connection: sqlite3.Connection, schema: post_ship.Schema, ships: dict[post_ship.Key, float]
 ) -> dict[post_ship.Key, dict[str, str]]:
@@ -365,16 +374,74 @@ def _exposures(
         return {}
     found: dict[post_ship.Key, dict[str, str]] = {}
     for repo, ticket, at, *values in connection.execute(
-        f"SELECT lower(j.repo), j.ticket_id, e.recorded_at, {', '.join(f'e.{name}' for name in _EXPOSURE)} "
-        "FROM job_exposure AS e JOIN jobs AS j ON j.id = e.job_id ORDER BY e.recorded_at, e.job_id"
+        f"SELECT lower(j.repo), j.ticket_id, epoch(e.recorded_at), {', '.join(f'e.{name}' for name in _EXPOSURE)} "
+        "FROM job_exposure AS e JOIN jobs AS j ON j.id = e.job_id ORDER BY epoch(e.recorded_at), e.job_id"
     ):
         key = (repo, str(ticket))
-        if key in ships and key not in found and at <= ships[key]:
-            found[key] = {
-                name: value if isinstance(value, str) and _DIGEST.fullmatch(value) else post_ship.UNKNOWN
-                for name, value in zip(_EXPOSURE, values)
-            }
+        if key in ships and key not in found and at is not None and at <= ships[key]:
+            found[key] = _fingerprint(values)
     return found
+
+
+def _attempts(
+    connection: sqlite3.Connection, schema: post_ship.Schema, ships: dict[post_ship.Key, float], repo: str
+) -> dict[post_ship.Key, list[dict]]:
+    jobs = schema.get("jobs", set())
+    if not {"id", "repo", "ticket_id", "action"} <= jobs:
+        return {}
+    columns = eval_report._columns(connection, "job_exposure")
+    join = ""
+    if {"job_id", "recorded_at"} <= columns:
+        join = "LEFT JOIN job_exposure e ON e.job_id = j.id"
+    fields = ", ".join(f"e.{name}" if join and name in columns else "NULL" for name in _ATTEMPT_EXPOSURE)
+    recorded = "epoch(e.recorded_at)" if join else "NULL"
+    created = "epoch(j.created_at)" if "created_at" in jobs else "NULL"
+    number = "j.attempt" if "attempt" in jobs else "NULL"
+    found: dict[post_ship.Key, list[dict]] = {}
+    for ticket, job, role, attempt, queued, at, harness, model, *values in connection.execute(
+        f"SELECT j.ticket_id, j.id, j.action, {number}, {created}, {recorded}, {fields} "
+        f"FROM jobs j {join} WHERE lower(j.repo) = ? AND j.action IN ('plan', 'build', 'review', 'fix') "
+        f"ORDER BY coalesce({created}, {recorded}), j.id",
+        (repo,),
+    ):
+        key = (repo, str(ticket))
+        if key not in ships or (queued is None and at is None):
+            continue
+        if any(t is not None and t > ships[key] for t in (queued, at)):
+            continue
+        try:
+            job_id = types.job_id(str(job))
+        except ValueError:
+            job_id = post_ship.UNKNOWN
+        if at is None:
+            harness = model = None
+            values = [None] * len(_EXPOSURE)
+        model = exposure.reported_model(model)
+        if model is None or "/" in model or "@" in model or redact(model) != model:
+            model = post_ship.UNKNOWN
+        found.setdefault(key, []).append({
+            "job_id": job_id,
+            "role": role,
+            "attempt": attempt if isinstance(attempt, int) and attempt > 0 else post_ship.UNKNOWN,
+            "harness": harness if harness in HARNESSES else post_ship.UNKNOWN,
+            "model": model,
+            **_fingerprint(values),
+        })
+    return found
+
+
+def _exposure_coverage(records: list[dict]) -> dict[str, int]:
+    total_attempts = unknown_attempts = unknown_tickets = 0
+    for record in records:
+        attempts = record["attempts"]
+        missing = sum(any(row[name] == post_ship.UNKNOWN for name in _ATTEMPT_EXPOSURE) for row in attempts)
+        total_attempts += len(attempts)
+        unknown_attempts += missing
+        unknown_tickets += int(not attempts or missing > 0)
+    return {
+        "total_tickets": len(records), "unknown_tickets": unknown_tickets,
+        "total_attempts": total_attempts, "unknown_attempts": unknown_attempts,
+    }
 
 
 def _qa_results(
@@ -393,12 +460,31 @@ def _qa_results(
     return results
 
 
-def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff: str | None = None) -> dict:
+def _standalone_snapshot(db: Path) -> sqlite3.Connection:
+    path = db.resolve()
+    wal = Path(f"{path}-wal")
+    if wal.exists() and wal.stat().st_size:
+        raise EvalCorpusError("--attempts-for needs a standalone snapshot without a pending WAL")
+    return sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
+
+
+def cohort(
+    db: Path, since: str | None = None, until: str | None = None, cutoff: str | None = None,
+    *, attempts_for: str | None = None,
+) -> dict:
     window = eval_report.metric_window(since, until)
-    with closing(eval_report.open_snapshot(db)) as connection:
+    if attempts_for is not None:
+        try:
+            attempts_for = types.repo_slug(attempts_for).lower()
+        except ValueError:
+            raise EvalCorpusError("--attempts-for requires OWNER/REPO") from None
+    snapshot = _standalone_snapshot(db) if attempts_for is not None else eval_report.open_snapshot(db)
+    with closing(snapshot) as connection:
         epoch.register(connection)
         schema = report_measures.snapshot_schema(connection)
         moves = report_measures.ticket_moves(connection, schema)
+        if attempts_for is not None:
+            moves = {key: rows for key, rows in moves.items() if key[0] == attempts_for}
         if (bound := eval_report._bound(cutoff, "--cutoff")) is not None:
             end = bound.timestamp()
             if window.until is not None and end < window.until:
@@ -425,6 +511,7 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
         overruled = _overruled(connection, schema)
         observed = report_measures.observed_through(connection, schema, end)
         exposures = _exposures(connection, schema, ships)
+        attempts = _attempts(connection, schema, ships, attempts_for) if attempts_for is not None else None
         qa = _qa_results(connection, ships)
     unknown_exposure = dict.fromkeys(_EXPOSURE, post_ship.UNKNOWN)
     records = []
@@ -440,15 +527,22 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
         found = tickets.get(key)
         if found is not None and (found.seen_at is None or found.seen_at > ships[key]):
             found = found._replace(work_type=post_ship.UNKNOWN, risk=post_ship.UNKNOWN)
+        inputs: dict[str, object] = {
+            "work_type": found.work_type if found else post_ship.UNKNOWN,
+            "risk": found.risk if found else post_ship.UNKNOWN,
+            **exposures.get(key, unknown_exposure),
+        }
+        if attempts is not None:
+            inputs["attempts"] = attempts.get(key, [])
+            if inputs["risk"] not in ("low", "medium", "high"):
+                inputs["risk"] = post_ship.UNKNOWN
         records.append(
             {
                 "id": f"{repo}#{ticket}",
                 "project": repo,
                 "ticket_id": ticket,
-                "work_type": found.work_type if found else post_ship.UNKNOWN,
-                "risk": found.risk if found else post_ship.UNKNOWN,
+                **inputs,
                 "revision": merged.lower() if HEAD_SHA.fullmatch(merged.lower()) else None,
-                **exposures.get(key, unknown_exposure),
                 "shipped_at": _iso(ships[key]),
                 "qa": qa.get(key, []),
                 "label": (
@@ -459,7 +553,7 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
                 "source": source,
             }
         )
-    return {
+    frozen = {
         "baseline_revision": BASELINE_REVISION,
         "since": None if window.since is None else _iso(window.since),
         "until": None if window.until is None else _iso(window.until),
@@ -469,10 +563,21 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
         "inclusion": list(INCLUSION),
         "records": records,
     }
+    if attempts is not None:
+        frozen["exposure_coverage"] = _exposure_coverage(records)
+        frozen["inclusion"].append(
+            "plan, build, review and fix attempts are ordered by creation time (recording time if unavailable) "
+            "and job id. A missing harness, model or fingerprint field makes exposure unknown for the attempt "
+            "and its ticket. Tickets without attempts count as unknown."
+        )
+    return frozen
 
 
-def export_cohort(db: Path, out: Path, since: str | None, until: str | None, cutoff: str | None) -> None:
-    frozen = cohort(db, since, until, cutoff)
+def export_cohort(
+    db: Path, out: Path, since: str | None, until: str | None, cutoff: str | None,
+    *, attempts_for: str | None = None,
+) -> None:
+    frozen = cohort(db, since, until, cutoff, attempts_for=attempts_for)
     if out.exists() and out.samefile(db):
         raise EvalCorpusError("--out must differ from --db")
     out.write_text(json.dumps(frozen, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n")

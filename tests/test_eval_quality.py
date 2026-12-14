@@ -203,3 +203,35 @@ def test_findings_without_an_id_that_differ_only_by_a_port_stay_distinct(one, tw
     for rows in ([fixed, wrong], [wrong, fixed]):
         rates = {rate.name: rate for rate in eval_quality.build({}, rows, []).rates}
         assert rates["false-positive rate"] == eval_quality.Rate("false-positive rate", 1, 2, 0, "measured")
+
+
+def _absolute(summary: str, round_: int, outcome: str, **extra: object) -> dict:
+    return {"repo": "org/p", "ticket": "24", "path": "lib/http.py", "rule": "retry", "round": round_,
+            "summary": summary, "outcome": outcome, **extra}
+
+
+def test_a_finding_without_an_id_keeps_identity_when_its_absolute_line_reference_moves():
+    opened = _absolute("Retries HTTP 400 at /workspace/lib/http.py:12", 1, "open")
+    fixed = _absolute("Retries HTTP 400 at /workspace/lib/http.py:30", 2, "fixed")
+
+    for rows in ([opened, fixed], [fixed, opened]):
+        quality = eval_quality.build({}, rows, [])
+        assert quality.occurrences == {eval_quality.finding_id(opened): 2}
+        assert quality.findings == {eval_quality.finding_id(opened): "genuine-defect"}
+
+
+@pytest.mark.parametrize(
+    ("one", "two"),
+    [
+        ("Retries HTTP 400 at /workspace/lib/http.py:12", "Retries HTTP 429 at /workspace/lib/http.py:12"),
+        ("Retries HTTP 400 at /workspace/lib/other.py:12", "Retries HTTP 400 at /workspace/lib/other.py:30"),
+        ("Cannot reach http://example.com/lib/http.py:8080", "Cannot reach http://example.com/lib/http.py:8443"),
+    ],
+)
+def test_absolute_findings_that_differ_by_code_port_or_unrelated_file_stay_distinct(one, two):
+    fixed = _absolute(one, 1, "fixed")
+    wrong = _absolute(two, 1, "overruled", adjudication="false-positive")
+
+    for rows in ([fixed, wrong], [wrong, fixed]):
+        rates = {rate.name: rate for rate in eval_quality.build({}, rows, []).rates}
+        assert rates["false-positive rate"] == eval_quality.Rate("false-positive rate", 1, 2, 0, "measured")
