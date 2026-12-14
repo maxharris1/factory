@@ -365,3 +365,24 @@ def test_continuous_outcomes_keep_the_normal_paired_estimator():
     primary = score(spec, _cheaper())["primary_outcome"]
 
     assert primary["estimator"] == "paired-normal" and primary["standard_error"] is not None
+
+
+def test_a_continuous_outcome_that_happens_to_take_zero_or_one_stays_continuous_in_every_task_group():
+    spec = _spec(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    dollars = {"feature": [(1.0, 0.0)] * 4 + [(0.0, 0.0)] * 4}
+
+    only = score(spec, _fixture(metric="cost_usd", rows=dollars))
+    mixed = score(spec, _fixture(metric="cost_usd", rows={**dollars, "bug-fix": [(0.5, 0.25)] * 5}))
+
+    assert only["primary_outcome"]["ci"] == pytest.approx([-0.8704, -0.1296], abs=1e-4)
+    assert only["verdict"] == "retain"
+    for result in (only, mixed):
+        for primary in (result["primary_outcome"], *result["task_mix"].values()):
+            assert primary["estimator"] == "paired-normal" and primary["standard_error"] is not None
+
+
+def test_a_rate_outcome_uses_one_estimator_across_task_groups():
+    result = score(_spec(), _fixture(rows={"feature": [(0, 1)] * 6, "bug-fix": [(0, 0.5)] * 5}))
+
+    assert {g["estimator"] for g in result["task_mix"].values()} == {result["primary_outcome"]["estimator"]}
+    assert result["primary_outcome"]["estimator"] == "paired-normal"

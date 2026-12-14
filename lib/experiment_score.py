@@ -12,6 +12,7 @@ from lib.post_ship import UNKNOWN
 CONFIDENCE = 0.95
 _Z = statistics.NormalDist().inv_cdf(0.5 + CONFIDENCE / 2)
 _IDENTITY = ("project", "work_id", "work_type")
+_BINARY_UNITS = frozenset({"rate", "proportion", "share", "fraction"})
 INTERPRETATION = (
     "observed outcome change on matched pairs; a recommendation for an operator, never applied automatically"
 )
@@ -112,9 +113,17 @@ def _paired_binary(matched: list[tuple[float, float]]) -> dict[str, Any]:
     return {"estimator": "paired-binary-exact", "effect": effect, "ci": [low, high], "standard_error": None}
 
 
-def _primary(pairs: Sequence[Mapping[str, Any]], metric: str, min_units: int) -> dict[str, Any]:
+def _binary(spec: ExperimentSpec, pairs: Sequence[Mapping[str, Any]]) -> bool:
+    """Only a rate outcome whose every scored value is 0 or 1 is a paired binary observation."""
+    outcome = spec.primary_outcome
+    unit = outcome.unit.strip().lower()
+    if unit not in _BINARY_UNITS and (unit or not outcome.metric.endswith("_rate")):
+        return False
+    return all(value in (0.0, 1.0) for pair in _values(pairs, outcome.metric)[0] for value in pair)
+
+
+def _primary(pairs: Sequence[Mapping[str, Any]], metric: str, min_units: int, binary: bool) -> dict[str, Any]:
     matched, missing = _values(pairs, metric)
-    binary = all(value in (0.0, 1.0) for pair in matched for value in pair)
     return {
         "sample_size": {"pairs": len(matched), "baseline": len(matched), "treatment": len(matched)},
         "missing": missing,
@@ -218,7 +227,8 @@ def score(spec: ExperimentSpec, pairs: Sequence[Mapping[str, Any]]) -> dict[str,
             valid.append(pair)
 
     metric = spec.primary_outcome.metric
-    primary = _primary(valid, metric, min_units)
+    binary = _binary(spec, valid)
+    primary = _primary(valid, metric, min_units, binary)
     guardrails = [_guardrail(valid, guard, min_units) for guard in spec.safety_metrics]
     joint = joint_coverage(valid, spec)
     verdict, reasons = _verdict(primary, guardrails, joint, len(immature), spec)
@@ -235,7 +245,7 @@ def score(spec: ExperimentSpec, pairs: Sequence[Mapping[str, Any]]) -> dict[str,
         "primary_outcome": {**spec.primary_outcome.to_dict(), **primary},
         "task_mix": {
             work_type: {
-                **_primary(by_work_type.get(work_type, []), metric, min_units),
+                **_primary(by_work_type.get(work_type, []), metric, min_units, binary),
                 "immature": immature_by_type[work_type],
             }
             for work_type in sorted(set(by_work_type) | set(immature_by_type))
