@@ -1336,3 +1336,337 @@ def test_qa_pass_without_evidence_url_skips_evidence_check_and_ships(tmp_path: P
 
     assert _evidence_checks(report_run) == []
 
+
+def _same_head_round2_approve(
+    tmp_path: Path,
+    *,
+    hold: HoldConfig | None = None,
+    labels: tuple[str, ...] = (),
+) -> Harness:
+    run, _approve = _waiting_approve(tmp_path)
+    if hold is not None or labels:
+        run.thread.base = replace(
+            run.thread.base,
+            factory=replace(run.thread.base.factory, hold=hold),
+            labels=labels,
+            changed_files=(),
+            label_events=(),
+            factory_md_trust_changed=False,
+        )
+    _qa_passes(run, "9001")
+    run.poll(2)
+    _claim_and_revise_evidence(run, "e1")
+    run.poll(3)
+    assert _outcome(run, "e1") == "queued-review-fix"
+    assert _state(run) == ("fixing", 1)
+
+    run.finish("claude", "r2")
+    run.post("r2", ready(HEAD_A, round_="2/3", body=scenarios("qa-1")), head=HEAD_A)
+    run.poll()
+    run.finish("codex", "v2")
+    run.post("v2", verdict(HEAD_A, "APPROVE", round_="2/3"))
+    return run
+
+
+def _check_key_for(head: str, review_round: int, report_id: str) -> str:
+    return f"review:{REPO.lower()}\x1f{TICKET}:{head}:r{review_round}:qa-{report_id}"
+
+
+def test_same_head_evidence_revise_resumes_round_two_evidence_check_and_ships(
+    tmp_path: Path,
+) -> None:
+    run = _same_head_round2_approve(tmp_path)
+    run.poll(3)
+
+    assert _evidence_checks(run) == [
+        (_check_key_for(HEAD_A, 1, "9001"), "1/3", "done"),
+        (_check_key_for(HEAD_A, 2, "9001"), "2/3", "queued"),
+    ]
+    assert _state(run) == ("review", 1)
+    assert _outcome(run, "v2") is None
+    assert run.actions.handoffs == []
+    assert run.rows("SELECT * FROM ship_intents") == []
+
+    reviews_before = run.rows("SELECT id FROM jobs WHERE action = 'review'")
+    fixes_before = run.rows("SELECT id FROM jobs WHERE action = 'fix'")
+    run.post("r2-dup", ready(HEAD_A, round_="2/3", body=scenarios("qa-1")), head=HEAD_A)
+    run.post("v2-dup", verdict(HEAD_A, "APPROVE", round_="2/3"))
+    run.poll(5)
+
+    assert run.rows("SELECT id FROM jobs WHERE action = 'review'") == reviews_before
+    assert run.rows("SELECT id FROM jobs WHERE action = 'fix'") == fixes_before
+    assert run.actions.handoffs == []
+
+    approve_evidence_check(run, "e2")
+    run.post("e2-dup", evidence_verdict(HEAD_A, "2/3"))
+    run.poll(3)
+
+    assert _outcome(run, "e2") == "evidence-check-approved"
+    assert _outcome(run, "v2") == "handed-off"
+    assert _state(run) == ("handed-off", 1)
+    assert run.actions.handoffs == [HEAD_A]
+    assert run.rows("SELECT comment_id, status FROM ship_intents") == [("v2", "completed")]
+    assert run.rows("SELECT id FROM jobs WHERE action = 'review'") == reviews_before
+    assert run.rows("SELECT id FROM jobs WHERE action = 'fix'") == fixes_before
+
+
+def test_same_head_round_two_evidence_revise_reaches_actionable_stop_or_fix(
+    tmp_path: Path,
+) -> None:
+    repeat = _same_head_round2_approve(tmp_path / "repeat")
+    repeat.poll(2)
+    _claim_and_revise_evidence(repeat, "e2")
+    repeat.poll(3)
+
+    assert _outcome(repeat, "e2") == "waiting-max-repeat"
+    assert _state(repeat) == ("waiting-max", 2)
+    assert _outcome(repeat, "v2") == "superseded-approve"
+    assert repeat.rows("SELECT action, source_comment_id FROM jobs WHERE recipient = 'grok'") == [
+        ("clarify", "e2")
+    ]
+    assert repeat.actions.handoffs == []
+
+    fresh = _same_head_round2_approve(tmp_path / "fresh")
+    fresh.poll(2)
+    _claim_and_revise_evidence(
+        fresh,
+        "e2",
+        body="1. [blocking] f-2. Rule: QA must prove logout. Missing screenshot.\n",
+    )
+    fresh.poll(3)
+
+    assert _outcome(fresh, "e2") == "queued-review-fix"
+    assert _state(fresh) == ("fixing", 2)
+    assert _outcome(fresh, "v2") == "superseded-approve"
+    fixes = fresh.rows(
+        "SELECT source_comment_id, head, detail FROM jobs WHERE action = 'fix' ORDER BY rowid"
+    )
+    assert len(fixes) == 2
+    assert fixes[1][:2] == ("e2", HEAD_A)
+    assert json.loads(fixes[1][2])["round"] == "3/3"
+    assert fresh.actions.handoffs == []
+
+
+def test_queue_evidence_check_dedupes_within_round_and_allows_next_round(tmp_path: Path) -> None:
+    run, approve = _waiting_approve(tmp_path)
+    run.post("9001", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/9001\n"))
+    snapshot = run.thread.snapshot()
+
+    assert run.dispatcher._queue_evidence_check(
+        snapshot, approve, head=HEAD_A, review_round=1, report_id="9001"
+    ) == (True, None)
+    assert run.dispatcher._queue_evidence_check(
+        snapshot, approve, head=HEAD_A, review_round=1, report_id="9001"
+    ) == (False, None)
+    job1 = run.queue.claim("codex")
+    assert job1 is not None
+    run.queue.finish(job1.id, owner="codex", handoff_comment_id="e1")
+    assert run.dispatcher._queue_evidence_check(
+        snapshot, approve, head=HEAD_A, review_round=1, report_id="9001"
+    ) == (False, None)
+
+    assert run.dispatcher._queue_evidence_check(
+        snapshot, approve, head=HEAD_A, review_round=2, report_id="9001"
+    ) == (True, None)
+    assert run.dispatcher._queue_evidence_check(
+        snapshot, approve, head=HEAD_A, review_round=2, report_id="9001"
+    ) == (False, None)
+    job2 = run.queue.claim("codex")
+    assert job2 is not None
+    run.queue.finish(job2.id, owner="codex", handoff_comment_id="e2")
+    assert run.dispatcher._queue_evidence_check(
+        snapshot, approve, head=HEAD_A, review_round=2, report_id="9001"
+    ) == (False, None)
+
+    assert _evidence_checks(run) == [
+        (_check_key_for(HEAD_A, 1, "9001"), "1/3", "done"),
+        (_check_key_for(HEAD_A, 2, "9001"), "2/3", "done"),
+    ]
+
+
+def test_changed_head_control_cannot_reuse_prior_qa_or_evidence_proof(tmp_path: Path) -> None:
+    after_revise, _approve = _waiting_approve(tmp_path / "after-revise")
+    _qa_passes(after_revise, "9001")
+    after_revise.poll(2)
+    _claim_and_revise_evidence(after_revise, "e1")
+    after_revise.poll(3)
+
+    after_revise.finish("claude", "r2")
+    after_revise.post("r2", ready(HEAD_B, round_="2/3", body=scenarios("qa-1")), head=HEAD_B)
+    after_revise.poll()
+    after_revise.finish("codex", "v2")
+    after_revise.post("v2", verdict(HEAD_B, "APPROVE", round_="2/3"))
+    after_revise.poll(3)
+
+    assert [row[0] for row in after_revise.qa_runs()] == [HEAD_A, HEAD_B]
+    assert after_revise.qa_runs()[1][4] == "queued"
+    assert _evidence_checks(after_revise) == [
+        (_check_key_for(HEAD_A, 1, "9001"), "1/3", "done"),
+    ]
+    assert after_revise.actions.handoffs == []
+
+    after_revise.post(
+        "9002", qa_report(HEAD_B, "PASS", body="Evidence: https://evidence.example/run/9002\n")
+    )
+    after_revise.finish("qa", "9002")
+    after_revise.poll(2)
+    assert _evidence_checks(after_revise) == [
+        (_check_key_for(HEAD_A, 1, "9001"), "1/3", "done"),
+        (_check_key_for(HEAD_B, 2, "9002"), "2/3", "queued"),
+    ]
+
+    bad_job = after_revise.queue.claim("codex")
+    assert bad_job is not None
+    after_revise.post("e-stale", evidence_verdict(HEAD_A, "1/3"))
+    after_revise.queue.finish(bad_job.id, owner="codex", handoff_comment_id="e-stale")
+    after_revise.poll(2)
+    assert _outcome(after_revise, "e-stale") == "rejected-evidence-check-job"
+    assert after_revise.actions.handoffs == []
+    assert after_revise.rows("SELECT * FROM ship_intents") == []
+
+    after_approve, _approve2 = _waiting_approve(
+        tmp_path / "after-approve", ship="handoff", finish_line="merge"
+    )
+    _qa_passes(after_approve, "9001")
+    after_approve.poll(2)
+    approve_evidence_check(after_approve, "e1")
+    after_approve.poll()
+    assert _state(after_approve) == ("merge-queue", 0)
+    assert after_approve.rows(
+        "SELECT comment_id, report_id FROM qa_evidence_approvals"
+    ) == [("e1", "9001")]
+
+    after_approve.post("r2", ready(HEAD_B, round_="2/3", body=scenarios("qa-1")), head=HEAD_B)
+    after_approve.poll()
+    after_approve.finish("codex", "v2")
+    after_approve.post("v2", verdict(HEAD_B, "APPROVE", round_="2/3"))
+    after_approve.poll(3)
+
+    assert [row[0] for row in after_approve.qa_runs()] == [HEAD_A, HEAD_B]
+    assert after_approve.qa_runs()[1][4] == "queued"
+    assert after_approve.rows("SELECT comment_id FROM ship_intents WHERE comment_id = 'v2'") == []
+
+    after_approve.post(
+        "9002", qa_report(HEAD_B, "PASS", body="Evidence: https://evidence.example/run/9002\n")
+    )
+    after_approve.finish("qa", "9002")
+    after_approve.poll(2)
+    assert _evidence_checks(after_approve) == [
+        (_check_key_for(HEAD_A, 1, "9001"), "1/3", "done"),
+        (_check_key_for(HEAD_B, 2, "9002"), "2/3", "queued"),
+    ]
+    assert after_approve.rows("SELECT comment_id FROM ship_intents WHERE comment_id = 'v2'") == []
+
+    approve_evidence_check(after_approve, "e2")
+    after_approve.poll()
+    assert _outcome(after_approve, "e2") == "evidence-check-approved"
+    assert _state(after_approve) == ("merge-queue", 1)
+    assert after_approve.rows("SELECT comment_id FROM ship_intents WHERE comment_id = 'v2'") == [
+        ("v2",)
+    ]
+
+
+def test_same_head_round_two_preserves_hold_waiver_and_ci_gates(tmp_path: Path) -> None:
+    held = _same_head_round2_approve(
+        tmp_path / "hold",
+        hold=HoldConfig(label="factory:hold", approver="maxharris1"),
+        labels=("factory:hold",),
+    )
+    held.poll(2)
+    assert _evidence_checks(held) == [
+        (_check_key_for(HEAD_A, 1, "9001"), "1/3", "done"),
+        (_check_key_for(HEAD_A, 2, "9001"), "2/3", "queued"),
+    ]
+    approve_evidence_check(held, "e2")
+    held.poll(2)
+    assert _state(held) == ("awaiting-ok", 1)
+    assert _outcome(held, "v2") is None
+    assert held.actions.handoffs == []
+    assert held.rows("SELECT * FROM ship_intents") == []
+
+    held.post("ok1", f"/ok {HEAD_A}", author="maxharris1")
+    held.poll(2)
+    assert _outcome(held, "v2") == "handed-off"
+    assert _state(held) == ("handed-off", 1)
+    assert held.actions.handoffs == [HEAD_A]
+    assert held.rows("SELECT comment_id, status FROM ship_intents") == [("v2", "completed")]
+
+    waive = _same_head_round2_approve(tmp_path / "waive")
+    waive.poll(2)
+    waive.post("w-open", f"/qa waive {HEAD_A}\nmanual check", author="maxharris1")
+    waive.poll(2)
+    assert _outcome(waive, "w-open") == "rejected-qa-waive-not-paused"
+    assert waive.actions.handoffs == []
+
+    waive.finish("codex", "q-ev")
+    waive.post("q-ev", QUESTION)
+    waive.poll(2)
+    assert _state(waive) == ("waiting-max", 1)
+    waive.post("w-paused", f"/qa waive {HEAD_A}\nmanual check", author="maxharris1")
+    waive.poll(2)
+    assert _outcome(waive, "w-paused") == "rejected-qa-waive-evidence-check"
+    assert waive.rows("SELECT * FROM qa_waivers") == []
+
+    waive.post("a-ev", ANSWER)
+    waive.poll(2)
+    assert [row[1:] for row in _evidence_checks(waive) if row[1] == "2/3"] == [
+        ("2/3", "done"),
+        ("2/3", "queued"),
+    ]
+    approve_evidence_check(waive, "e2")
+    waive.poll()
+    assert _outcome(waive, "v2") == "handed-off"
+    assert waive.actions.handoffs == [HEAD_A]
+
+    waived_other = Harness(tmp_path / "waived-other", replace(qa_config(), gate="block"))
+    with waived_other.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_waivers (repo, ticket_id, head, comment_id, author, waived_at, reason) "
+            "VALUES (?, ?, ?, 'w-head-a', 'maxharris1', 900.0, 'old head')",
+            (REPO.lower(), TICKET, HEAD_A),
+        )
+        connection.commit()
+    waived_other.post("r1", ready(HEAD_B, body=scenarios("qa-1")), head=HEAD_B)
+    waived_other.poll()
+    waived_other.finish("codex", "v1")
+    waived_other.post("v1", verdict(HEAD_B, "APPROVE"))
+    waived_other.poll(3)
+    assert [row[0] for row in waived_other.qa_runs()] == [HEAD_B]
+    assert waived_other.qa_runs()[0][4] == "queued"
+    assert waived_other.actions.handoffs == []
+
+    ci_pending = _same_head_round2_approve(tmp_path / "ci-pending")
+    ci_pending.thread.ci[HEAD_A] = CIResult("pending")
+    ci_pending.poll(3)
+    assert _evidence_checks(ci_pending) == [(_check_key_for(HEAD_A, 1, "9001"), "1/3", "done")]
+    assert _outcome(ci_pending, "v2") is None
+    assert ci_pending.actions.handoffs == []
+
+    ci_pending.thread.ci[HEAD_A] = CIResult("success")
+    ci_pending.poll(2)
+    assert _evidence_checks(ci_pending) == [
+        (_check_key_for(HEAD_A, 1, "9001"), "1/3", "done"),
+        (_check_key_for(HEAD_A, 2, "9001"), "2/3", "queued"),
+    ]
+    ci_pending.thread.ci[HEAD_A] = CIResult("pending")
+    approve_evidence_check(ci_pending, "e2")
+    ci_pending.poll(2)
+    assert _outcome(ci_pending, "e2") == "evidence-check-approved"
+    assert _outcome(ci_pending, "v2") is None
+    assert ci_pending.actions.handoffs == []
+
+    ci_pending.thread.ci[HEAD_A] = CIResult("success")
+    ci_pending.poll()
+    assert _outcome(ci_pending, "v2") == "handed-off"
+    assert ci_pending.actions.handoffs == [HEAD_A]
+    assert ci_pending.rows("SELECT comment_id, status FROM ship_intents") == [("v2", "completed")]
+
+    ci_red = _same_head_round2_approve(tmp_path / "ci-red")
+    ci_red.thread.ci[HEAD_A] = CIResult("failure", failed=(FailedCheck("test", cause="code"),))
+    ci_red.poll(2)
+    assert _outcome(ci_red, "v2") == "approve-ci-red"
+    assert _evidence_checks(ci_red) == [(_check_key_for(HEAD_A, 1, "9001"), "1/3", "done")]
+    assert ci_red.actions.handoffs == []
+    assert ci_red.rows("SELECT action, source_comment_id FROM jobs WHERE recipient = 'grok'") == [
+        ("blocked", "v2")
+    ]

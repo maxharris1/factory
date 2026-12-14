@@ -145,6 +145,66 @@ class TestAc1:
 
         assert len(_evidence_check_jobs(run)) == 1
 
+    @pytest.mark.parametrize("case", ["restored-head", "late-approve", "carried-late"])
+    def test_round_change_does_not_requeue_approved_report_check(
+        self, tmp_path: Path, case: str
+    ) -> None:
+        run = _approved_report_run(tmp_path / case)
+        if case == "carried-late":
+            with run.queue.connect() as connection:
+                [(job_id, detail)] = connection.execute(
+                    "SELECT id, detail FROM jobs WHERE action = 'review' AND handoff_comment_id = 'v1'"
+                ).fetchall()
+                data = json.loads(job_detail.load_row(connection, job_id, detail) or "{}")
+                data["evidence"]["qa"] = {
+                    "report_id": "q1",
+                    "result": "PASS",
+                    "report_url": None,
+                    "evidence_url": None,
+                }
+                slim, spill = job_detail.split(json.dumps(data))
+                if spill is not None:
+                    job_detail.write(job_detail.root(connection), job_id, spill)
+                connection.execute("UPDATE jobs SET detail = ? WHERE id = ?", (slim, job_id))
+                connection.commit()
+            _pass_and_queue_check(run, "q1")
+            assert _evidence_check_jobs(run) == []
+            run.post("v2", verdict(HEAD_A, "APPROVE", round_="2/3"))
+            run.poll(12)
+            assert _outcome(run, "v2") == "after-handoff"
+            assert run.queue.claim("codex") is None
+            assert _evidence_check_jobs(run) == []
+            return
+
+        _pass_and_queue_check(run, "q1")
+        approve_evidence_check(run, "e1")
+        run.poll(12)
+        assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["done"]
+
+        if case == "restored-head":
+            run.thread.ci[HEAD_B] = CIResult("success")
+            run.post("r2", ready(HEAD_B, round_="2/3", body=scenarios("qa-1")), head=HEAD_B)
+            _slow_poll(run, 1)
+            run.finish("codex", "v2")
+            run.post(
+                "v2",
+                verdict(HEAD_B, "REVISE", round_="2/3") + "- [blocking] f-1 revert change\n",
+            )
+            run.poll(3)
+            run.finish("claude", "r3")
+            run.post("r3", ready(HEAD_A, round_="3/3", body=scenarios("qa-1")), head=HEAD_A)
+            run.poll()
+            run.finish("codex", "v3")
+            run.post("v3", verdict(HEAD_A, "APPROVE", round_="3/3"))
+            run.poll(12)
+        else:
+            run.post("v2", verdict(HEAD_A, "APPROVE", round_="2/3"))
+            run.poll(12)
+            assert _outcome(run, "v2") == "after-handoff"
+
+        assert run.queue.claim("codex") is None
+        assert len(_evidence_check_jobs(run)) == 1
+
     @pytest.mark.parametrize("ship", ["handoff", "merge"])
     @pytest.mark.parametrize("check_verdict", ["queued", "REVISE", "BLOCKED"])
     def test_report_check_never_holds_ship(

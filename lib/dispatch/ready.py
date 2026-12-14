@@ -2152,13 +2152,14 @@ class ReadyMixin:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id, head),
             ).fetchall()
-            if any(
-                _detail_field(job_detail.load_row(connection, check["id"], check["detail"]), "source")
-                == "qa-evidence"
-                and _carried_report(connection, check) == report_id
-                for check in checks
-            ):
-                return False, None
+            for check in checks:
+                detail = job_detail.load_row(connection, check["id"], check["detail"])
+                if (
+                    _detail_field(detail, "source") == "qa-evidence"
+                    and (report_gate or _detail_round_number(detail) == review_round)
+                    and _carried_report(connection, check) == report_id
+                ):
+                    return False, None
             taken = connection.execute(
                 "SELECT count(*) FROM jobs WHERE dedupe_key = ? OR substr(dedupe_key, 1, ?) = ?",
                 (key, len(key) + 1, f"{key}:"),
