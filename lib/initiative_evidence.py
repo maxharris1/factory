@@ -2,7 +2,8 @@
 
 Each (outcome, proof method) pair is one obligation. Evidence counts only when
 it carries the approved proof method and asset pins by value, so a reused ID
-for a replaced method or a revised asset reads as stale. See #5006.
+for a replaced method or a revised asset reads as stale. A receipt counts only
+for the current ticket of the slice that reports it. See #5006.
 """
 
 from __future__ import annotations
@@ -59,25 +60,27 @@ class Rollup:
         return not self.gaps
 
 
-def _classify(item: Proof, obligation: Obligation, slices: set[str]) -> Status | None:
-    if item.slice_id not in slices:
+def _classify(item: Proof, obligation: Obligation, tickets: dict[str, str]) -> Status | None:
+    if item.slice_id not in tickets:
         return "unknown-owner"
     if item.proof != obligation.proof or set(item.assets) != set(obligation.assets):
         return "stale"
     if item.verification.status in ("wrong-revision", "expired"):
         return "stale"
-    if item.verification.status != "verified":
+    if item.verification.status != "verified" or item.verification.receipt is None:
         return "unverified"
+    if item.verification.receipt.issue_key != tickets[item.slice_id]:
+        return "stale"
     return None
 
 
-def _status(obligation: Obligation, evidence: list[Proof], slices: set[str]) -> Status:
+def _status(obligation: Obligation, evidence: list[Proof], tickets: dict[str, str]) -> Status:
     results = set()
     fallbacks = set()
     for item in evidence:
         if item.proof.id != obligation.proof.id:
             continue
-        if (problem := _classify(item, obligation, slices)) is None:
+        if (problem := _classify(item, obligation, tickets)) is None:
             results.add(item.passed)
         else:
             fallbacks.add(problem)
@@ -99,7 +102,7 @@ def rollup(initiative: Initiative, evidence: Iterable[Proof], *, merged: Collect
         elif item.outcome_id not in deferred:
             raise ValueError(f"evidence names unknown outcome {item.outcome_id}")
 
-    slices = {s.id for s in initiative.slices}
+    tickets = {s.id: s.ticket for s in initiative.slices}
     proofs = {p.id: p for p in initiative.proof_methods}
     assets = {a.id: a for a in initiative.design_assets}
     findings = []
@@ -107,7 +110,7 @@ def rollup(initiative: Initiative, evidence: Iterable[Proof], *, merged: Collect
         pins = tuple(assets[a] for a in outcome.asset_ids)
         for proof_id in outcome.proof_ids:
             obligation = Obligation(outcome.id, outcome.owner_id, proofs[proof_id], pins)
-            findings.append(Finding(obligation, _status(obligation, by_outcome[outcome.id], slices)))
+            findings.append(Finding(obligation, _status(obligation, by_outcome[outcome.id], tickets)))
 
     return Rollup(
         initiative.id,

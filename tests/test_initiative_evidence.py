@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from lib.evidence.receipt import Verification
+from lib.evidence.receipt import EvidenceReceipt, Verification
 from lib.initiative_evidence import Proof, rollup
 from lib.initiative_requirements import (
     DesignAsset,
@@ -42,8 +42,28 @@ def initiative():
     )
 
 
-def proof(outcome_id, method, *, slice_id="replay", assets=(), status="verified", passed=True):
-    return Proof(outcome_id, slice_id, method, tuple(assets), Verification(status), passed)
+TICKETS = {"replay": "issue-4454", "upload": "issue-4455"}
+
+
+def receipt(issue_key):
+    return EvidenceReceipt(
+        issue_key=issue_key,
+        intent_revision="0" * 16,
+        requirement_id="req-" + "0" * 12,
+        tested_head="0" * 40,
+        claim="The header shows four segments.",
+        observation="Four segments rendered.",
+        environment="local",
+        kind="screenshot",
+        object_key="evidence/header.png",
+        sha256="0" * 64,
+        expires_at=None,
+    )
+
+
+def proof(outcome_id, method, *, slice_id="replay", assets=(), status="verified", passed=True, ticket=None):
+    verified = receipt(ticket or TICKETS.get(slice_id, "issue-0000")) if status == "verified" else None
+    return Proof(outcome_id, slice_id, method, tuple(assets), Verification(status, receipt=verified), passed)
 
 
 def merged_proofs():
@@ -98,6 +118,8 @@ def test_merged_initiative_stays_incomplete_until_the_missing_progress_receipt_a
             (proof("progress", HEADER, assets=[BOARD]), proof("progress", HEADER, assets=[BOARD], passed=False)),
             "conflict",
         ),
+        ((proof("progress", HEADER, assets=[BOARD], ticket="issue-4455"),), "stale"),
+        ((Proof("progress", "replay", HEADER, (BOARD,), Verification("verified"), True),), "unverified"),
     ],
 )
 def test_each_gap_keeps_its_own_status(initiative, evidence, status):
@@ -153,6 +175,22 @@ def test_integrated_journey_spanning_two_slices(initiative):
     assert gaps(rollup(initiative, (*base, *by_slice.values()), merged=())) == {
         ("upload-replay", "journey"): "conflict"
     }
+
+
+def test_only_receipts_for_the_reporting_slices_current_ticket_count(initiative):
+    old = proof("progress", HEADER, assets=[BOARD])
+    retargeted = replace(initiative, version=2, slices=(Slice("replay", "issue-5000"), initiative.slices[1]))
+    assert gaps(rollup(retargeted, (*merged_proofs(), old), merged=())) == {
+        ("progress", "header"): "stale",
+        ("seek", "scrub"): "stale",
+    }
+    current = proof("progress", HEADER, assets=[BOARD], ticket="issue-5000")
+    assert gaps(rollup(retargeted, (*merged_proofs(), old, current), merged=())) == {("seek", "scrub"): "stale"}
+
+    base = (proof("seek", SCRUB), proof("progress", HEADER, assets=[BOARD]))
+    borrowed = proof("upload-replay", JOURNEY, slice_id="replay", ticket="issue-4455", passed=False)
+    assert rollup(initiative, (*base, proof("upload-replay", JOURNEY, slice_id="upload"), borrowed), merged=()).complete
+    assert gaps(rollup(initiative, (*base, borrowed), merged=())) == {("upload-replay", "journey"): "stale"}
 
 
 def test_every_required_proof_is_its_own_obligation(initiative):
