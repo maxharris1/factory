@@ -532,7 +532,7 @@ def test_workflow_separates_report_from_exception_flag():
     data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
     triggers = data[True] if True in data else data["on"]
     assert "workflow_dispatch" in triggers
-    assert triggers["schedule"] == [{"cron": "17 */2 * * *"}]
+    assert triggers["schedule"] == [{"cron": "17 * * * *"}]
     assert triggers["push"] == {"branches": ["main"]}
     assert data["permissions"] == {
         "actions": "read",
