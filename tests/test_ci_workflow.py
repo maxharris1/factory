@@ -10,7 +10,6 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 FORK_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
 PR_FORK_GUARD = "github.event.pull_request.head.repo.full_name == github.repository"
-MACOS_LABELS = ["self-hosted", "macOS", "factory-mac"]
 SECRET_REF = re.compile(r"\bsecrets\s*(?:\.(?!GITHUB_TOKEN\b)|\[)")
 TOKEN_SHAPE = re.compile(r"\bA[A-Z0-9]{28}\b|--token\s+\S")
 WORKFLOWS = sorted((ROOT / ".github/workflows").glob("*.yml"))
@@ -151,7 +150,7 @@ def test_macos_runs_only_on_nightly_schedule_and_manual_dispatch() -> None:
     assert set(triggers) == {"schedule", "workflow_dispatch"}
     assert "macos-pickup" not in workflow["jobs"]
     macos = workflow["jobs"]["macos"]
-    assert macos["runs-on"] == MACOS_LABELS
+    assert macos["runs-on"] == "macos-latest"
     runs = [step.get("run") for step in macos["steps"]]
     assert (
         "pytest tests/test_process_discovery.py tests/test_remote_tree.py "
@@ -173,6 +172,13 @@ def test_checks_runs_every_file_containing_serial_markers_explicitly() -> None:
     assert serial_files, "expected at least one serial test file"
     for rel in serial_files:
         assert rel in serial_cmd, f"{rel} has serial tests missing from main.yml checks: {serial_cmd}"
+
+
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda path: path.name)
+def test_no_job_targets_a_self_hosted_runner(path: Path) -> None:
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for name, job in workflow.get("jobs", {}).items():
+        assert {"self-hosted", "factory-mac", "macOS"}.isdisjoint(_labels(job)), (path.name, name)
 
 
 @pytest.mark.parametrize("path", WORKFLOWS, ids=lambda path: path.name)
