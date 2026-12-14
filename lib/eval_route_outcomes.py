@@ -185,6 +185,7 @@ class OutcomeSummary:
     immature_units: int
     unadjudicated_units: int
     verified_deliveries_per_assigned_unit: EvidenceRate
+    verified_deliveries_per_adjudicated_unit: EvidenceRate
     first_approvals_total: int
     first_approval_with_followup: EvidenceRate
     first_approval_without_followup: EvidenceRate
@@ -209,6 +210,7 @@ class OutcomeSummary:
             "immature_units": self.immature_units,
             "unadjudicated_units": self.unadjudicated_units,
             "verified_deliveries_per_assigned_unit": self.verified_deliveries_per_assigned_unit.to_dict(),
+            "verified_deliveries_per_adjudicated_unit": self.verified_deliveries_per_adjudicated_unit.to_dict(),
             "first_approvals_total": self.first_approvals_total,
             "first_approval_with_followup": self.first_approval_with_followup.to_dict(),
             "first_approval_without_followup": self.first_approval_without_followup.to_dict(),
@@ -386,6 +388,10 @@ class _ParsedRow:
     role: str | None
     attempt: int
     attempt_id: str | None
+    assigned_route: str | None
+    executed_route: str | None
+    route_state: str | None
+    fallback: bool
     risk: str | None
     task_class: str | None
     started_at: float | None
@@ -542,6 +548,26 @@ def _route_label(spec: object) -> str | None:
     return None
 
 
+def _routes_match(assigned: str | None, executed: str | None) -> bool:
+    if assigned is None or executed is None:
+        return True
+    if assigned == executed:
+        return True
+    return "/" not in assigned and executed.startswith(f"{assigned}/")
+
+
+def _is_bot_answerer(answerer: object) -> bool:
+    text = _norm_text(answerer)
+    if text is None:
+        return False
+    lower = text.lower()
+    return (
+        lower in {"bot", "orchestrator", "grok-bot", "claude-bot", "codex-bot", "cursor-bot", "gemini-bot"}
+        or lower.endswith("[bot]")
+        or lower.endswith("-bot")
+    )
+
+
 def _harness_from(row: Mapping[str, Any], executed_route: str | None) -> str | None:
     explicit = _norm_text(row.get("harness"))
     if explicit is not None:
@@ -632,6 +658,8 @@ def _merge_trace_into_rows(
                     row["assigned_route"] = req_label
                 if row.get("executed_route") is None and exec_label is not None:
                     row["executed_route"] = exec_label
+                if route_state in eval_route_trace.ROUTES and row.get("route") is None:
+                    row["route"] = route_state
                 if is_fallback:
                     row["fallback"] = True
                 if is_missing_exec:
@@ -646,6 +674,7 @@ def _merge_trace_into_rows(
                 "attempt": attempt,
                 "assigned_route": req_label,
                 "executed_route": exec_label,
+                "route": route_state if route_state in eval_route_trace.ROUTES else None,
                 "fallback": is_fallback,
                 "status": "executed" if exec_label is not None else "unknown",
             }
@@ -830,6 +859,10 @@ def _parse_row(
         role=_norm_text(route_dict["role"]),
         attempt=attempt_raw,
         attempt_id=_norm_text(route_dict["attempt_id"]),
+        assigned_route=assigned_route,
+        executed_route=executed_route,
+        route_state=route_state if route_state in eval_route_trace.ROUTES else None,
+        fallback=fallback,
         risk=_norm_risk(data.get("risk")),
         task_class=_norm_task_class(_first_present(data, "task_class", "work_type")),
         started_at=started_at,
@@ -909,6 +942,7 @@ def _extract_post_ship_records(
     post_ship_records: Mapping[str, Any] | Iterable[Any] | None,
     cutoff_ts: float | None,
     maturity_seconds: int,
+    row_shipped_at: Mapping[tuple[str, str], float] | None = None,
 ) -> tuple[dict[tuple[str, str], _PostShipItem], int]:
     if post_ship_records is None:
         return {}, 0
@@ -925,6 +959,7 @@ def _extract_post_ship_records(
     else:
         raw_items = list(post_ship_records)
 
+    ship_lookup = row_shipped_at or {}
     parsed: dict[tuple[str, str], _PostShipItem] = {}
     for item in raw_items:
         if isinstance(item, post_ship.Outcome):
@@ -932,24 +967,29 @@ def _extract_post_ship_records(
             wk = _norm_text(item.key[1])
             if proj is None or wk is None:
                 continue
+            shipped_at = ship_lookup.get((proj, wk))
             if cutoff_ts is not None and item.settled_at > cutoff_ts:
                 src = "immature"
-            elif item.revert:
-                src = "revert"
-            elif item.main_break:
-                src = "main-fix"
-            elif item.regressed:
-                src = "regression-fix"
-            elif item.undated:
-                src = "undated"
+                mature_flag: bool | None = False
             else:
-                src = "clean-shipped"
-            shipped_at = item.settled_at - maturity_seconds if not item.regressed else None
+                if item.revert:
+                    src = "revert"
+                elif item.main_break:
+                    src = "main-fix"
+                elif item.regressed:
+                    src = "regression-fix"
+                elif item.undated:
+                    src = "undated"
+                else:
+                    src = "clean-shipped"
+                if shipped_at is None and not item.regressed:
+                    shipped_at = item.settled_at - post_ship.OBSERVED_SECONDS
+                mature_flag = False if (item.regressed and shipped_at is None and cutoff_ts is not None) else None
             parsed[(proj, wk)] = _normalize_post_ship_source(
                 src,
                 shipped_at=shipped_at,
                 observed_seconds=None,
-                mature_flag=None,
+                mature_flag=mature_flag,
                 cutoff_ts=cutoff_ts,
                 maturity_seconds=maturity_seconds,
             )
@@ -967,9 +1007,12 @@ def _extract_post_ship_records(
         src_raw = item.get("source")
         if not isinstance(src_raw, str):
             raise EvalRouteOutcomesError(f"post_ship record missing source for {proj}#{wk}")
+        shipped_at = _parse_timestamp(item.get("shipped_at"), "shipped_at")
+        if shipped_at is None:
+            shipped_at = ship_lookup.get((proj, wk))
         parsed[(proj, wk)] = _normalize_post_ship_source(
             src_raw.strip().lower(),
-            shipped_at=_parse_timestamp(item.get("shipped_at"), "shipped_at"),
+            shipped_at=shipped_at,
             observed_seconds=_opt_non_negative_float(item.get("observed_seconds"), "observed_seconds"),
             mature_flag=_opt_flag(item.get("mature"), "mature"),
             cutoff_ts=cutoff_ts,
@@ -1004,7 +1047,10 @@ def _normalize_event(event: Mapping[str, Any]) -> tuple[tuple[str, str] | None, 
     return ((proj, wk) if proj is not None and wk is not None else None), normalized
 
 
-def _extract_followups(followups: Iterable[Mapping[str, Any]] | None) -> set[tuple[str, str]]:
+def _extract_followups(
+    followups: Iterable[Mapping[str, Any]] | None,
+    cutoff_ts: float | None = None,
+) -> set[tuple[str, str]]:
     found: set[tuple[str, str]] = set()
     if followups is None:
         return found
@@ -1016,8 +1062,15 @@ def _extract_followups(followups: Iterable[Mapping[str, Any]] | None) -> set[tup
         if proj is None or wk is None:
             continue
         status = item.get("status")
-        if status is None or (isinstance(status, str) and status.strip().lower() in _FOLLOWUP_ACTIVE_STATUSES):
-            found.add((proj, wk))
+        if status is not None and not (isinstance(status, str) and status.strip().lower() in _FOLLOWUP_ACTIVE_STATUSES):
+            continue
+        created = _parse_timestamp(_first_present(item, "created_at", "filed_at", "at"), "created_at")
+        if cutoff_ts is not None:
+            if created is not None and created > cutoff_ts:
+                continue
+            if created is None and item.get("require_dated"):
+                continue
+        found.add((proj, wk))
     return found
 
 
@@ -1077,11 +1130,12 @@ def _unit_wall_time(
         ends: list[float] = []
         for group in by_attempt.values():
             g_starts = [r.started_at for r in group if r.started_at is not None]
-            g_ends = [
-                r.finished_at if r.finished_at is not None else (r.started_at + r.wall_seconds)
-                for r in group
-                if r.finished_at is not None or (r.started_at is not None and r.wall_seconds is not None)
-            ]
+            g_ends: list[float] = []
+            for r in group:
+                if r.finished_at is not None:
+                    g_ends.append(r.finished_at)
+                elif r.started_at is not None and r.wall_seconds is not None:
+                    g_ends.append(r.started_at + r.wall_seconds)
             if not g_starts or not g_ends:
                 return None
             starts.append(min(g_starts))
@@ -1103,7 +1157,7 @@ def _unit_wall_time(
                     all_starts.append(extra[0])
         all_ends = [s[1] for s in spans.values() if s is not None]
         unit_wall = round(max(all_ends) - min(all_starts), 6)
-        repair_spans = [spans[wk] for wk in repair_keys if wk in spans and spans[wk] is not None]
+        repair_spans = [span for wk in repair_keys if (span := spans.get(wk)) is not None]
         repair_wall = (
             round(max(s[1] for s in repair_spans) - min(s[0] for s in repair_spans), 6)
             if repair_spans
@@ -1169,6 +1223,21 @@ def _attempt_metrics(unit_rows: list[_ParsedRow]) -> tuple[int, float | None, in
     return len(repair_attempts), round(math.fsum(repair_actives), 6), unknown_price, estimated_cost
 
 
+def _unit_fell_back(unit: eval_route_units.RouteUnit, unit_rows: list[_ParsedRow]) -> bool:
+    if any(r.fallback or r.route_state == "fallback" for r in unit_rows):
+        return True
+    executed_rows = [r for r in unit_rows if r.executed_route is not None or r.route_state is not None]
+    if not executed_rows:
+        return unit.fell_back
+    for row in executed_rows:
+        if row.route_state in ("assigned", "missing-execution", UNKNOWN):
+            continue
+        expected = row.assigned_route or unit.assigned_route
+        if not _routes_match(expected, row.executed_route):
+            return True
+    return False
+
+
 def _evaluate_unit(
     unit: eval_route_units.RouteUnit,
     unit_rows: list[_ParsedRow],
@@ -1213,41 +1282,53 @@ def _evaluate_unit(
                 maturity_seconds=maturity_seconds,
             )
 
+    mature_escapes = [
+        item for item in work_post_ship.values() if item.source in eval_corpus.POSITIVE_SOURCES and item.mature
+    ]
+    immature_escapes = [
+        item for item in work_post_ship.values() if item.source in eval_corpus.POSITIVE_SOURCES and not item.mature
+    ]
+    if mature_escapes:
+        mature_confirmed_escape = True
+        escape_status: EscapeStatus = (
+            "reversion" if any(i.source == "revert" for i in mature_escapes) else "verified-regression"
+        )
+    elif immature_escapes:
+        mature_confirmed_escape = False
+        escape_status = "immature-escape"
+    elif unit.status == "pending":
+        mature_confirmed_escape = False
+        escape_status = "pending"
+    elif unit.status == "lost":
+        mature_confirmed_escape = False
+        if not work_post_ship:
+            escape_status = "not-shipped"
+        elif any(i.source == "immature" for i in work_post_ship.values()):
+            escape_status = "immature"
+        elif all(i.source in _CLEAN_POST_SHIP and i.mature for i in work_post_ship.values()):
+            escape_status = "clean"
+        else:
+            escape_status = "unadjudicated"
+    elif unit.status == "unknown":
+        mature_confirmed_escape = False
+        escape_status = "unadjudicated"
+    elif any(work_post_ship.get(wk) is not None and work_post_ship[wk].source == "immature" for wk in required_keys):
+        mature_confirmed_escape = False
+        escape_status = "immature"
+    elif any(wk not in work_post_ship or work_post_ship[wk].source in _UNKNOWN_POST_SHIP for wk in required_keys):
+        mature_confirmed_escape = False
+        escape_status = "unadjudicated"
+    else:
+        mature_confirmed_escape = False
+        escape_status = "clean"
+
     if unit.status == "pending":
         delivery_status: DeliveryStatus = "pending"
-        escape_status: EscapeStatus = "pending"
-        mature_confirmed_escape = False
     elif unit.status == "lost":
         delivery_status = "lost"
-        escape_status = "not-shipped"
-        mature_confirmed_escape = False
     elif unit.status == "unknown":
         delivery_status = "unadjudicated"
-        escape_status = "unadjudicated"
-        mature_confirmed_escape = False
     else:
-        mature_escapes = [
-            item for item in work_post_ship.values() if item.source in eval_corpus.POSITIVE_SOURCES and item.mature
-        ]
-        immature_escapes = [
-            item for item in work_post_ship.values() if item.source in eval_corpus.POSITIVE_SOURCES and not item.mature
-        ]
-        if mature_escapes:
-            mature_confirmed_escape = True
-            escape_status = "reversion" if any(i.source == "revert" for i in mature_escapes) else "verified-regression"
-        elif immature_escapes:
-            mature_confirmed_escape = False
-            escape_status = "immature-escape"
-        elif any(work_post_ship.get(wk) is not None and work_post_ship[wk].source == "immature" for wk in required_keys):
-            mature_confirmed_escape = False
-            escape_status = "immature"
-        elif any(wk not in work_post_ship or work_post_ship[wk].source in _UNKNOWN_POST_SHIP for wk in required_keys):
-            mature_confirmed_escape = False
-            escape_status = "unadjudicated"
-        else:
-            mature_confirmed_escape = False
-            escape_status = "clean"
-
         terminal_keys = [wk for wk in required_keys if wk not in repaired_targets] or required_keys
         terminal_items = [work_post_ship.get(wk) for wk in terminal_keys]
         if all(item is not None and item.source in _CLEAN_POST_SHIP and item.mature for item in terminal_items):
@@ -1284,7 +1365,6 @@ def _evaluate_unit(
         unit.repairs > 0
         or any((unit.project, wk) in followup_keys for wk in unit.work_keys)
         or any(r.filed_followup for r in unit_rows)
-        or any(item.source in eval_corpus.POSITIVE_SOURCES for item in work_post_ship.values())
     )
 
     if unit.status == "pending" and not (first_review_verdict == "approve" and has_filed_followup):
@@ -1295,7 +1375,7 @@ def _evaluate_unit(
         first_approval_bucket = "not-first-approved"
     elif has_filed_followup:
         first_approval_bucket = "with-followup"
-    elif delivery_status == "verified":
+    elif delivery_status == "verified" or escape_status in ("clean", "reversion", "verified-regression"):
         first_approval_bucket = "without-followup"
     elif delivery_status == "pending":
         first_approval_bucket = "pending"
@@ -1346,7 +1426,7 @@ def _evaluate_unit(
         executed=unit.executed,
         executed_routes=unit.executed_routes,
         executed_path=unit.executed_path,
-        fell_back=unit.fell_back,
+        fell_back=_unit_fell_back(unit, unit_rows),
         status=unit.status,
         work_keys=unit.work_keys,
         distinct_attempts=unit.distinct_attempts,
@@ -1582,6 +1662,9 @@ def _summarize_units(
         immature_units=immature_units,
         unadjudicated_units=unadjudicated_units,
         verified_deliveries_per_assigned_unit=_make_rate(
+            verified_assigned, counts.assigned, pending=pending_assigned, unadjudicated=unadjudicated_assigned
+        ),
+        verified_deliveries_per_adjudicated_unit=_make_rate(
             verified_assigned, adjudicated_assigned, pending=pending_assigned, unadjudicated=unadjudicated_assigned
         ),
         first_approvals_total=fa_total,
@@ -1653,7 +1736,10 @@ def _reconcile(
         discrepancies.append("unit-count-mismatch")
 
     vd = overall.verified_deliveries_per_assigned_unit
-    if vd.denominator + vd.pending + vd.unadjudicated != overall.counts.assigned:
+    if vd.denominator != overall.counts.assigned:
+        discrepancies.append("assigned-denominator-mismatch")
+    vd_adj = overall.verified_deliveries_per_adjudicated_unit
+    if vd_adj.denominator + vd_adj.pending + vd_adj.unadjudicated != overall.counts.assigned:
         discrepancies.append("assigned-partition-mismatch")
 
     known_cost = round(units_report.costs.cost_usd, 6)
@@ -1792,7 +1878,17 @@ def build(
             resolved_rows += 1
     unresolved_rows = len(unique_parsed) - resolved_rows
 
-    post_ship_map, post_ship_submitted = _extract_post_ship_records(post_ship_records, cutoff_ts, maturity_seconds)
+    row_shipped_at: dict[tuple[str, str], float] = {}
+    for row in unique_parsed:
+        if row.project is not None and row.work_key is not None and row.shipped_at is not None:
+            key = (row.project, row.work_key)
+            existing_ship = row_shipped_at.get(key)
+            if existing_ship is None or row.shipped_at < existing_ship:
+                row_shipped_at[key] = row.shipped_at
+
+    post_ship_map, post_ship_submitted = _extract_post_ship_records(
+        post_ship_records, cutoff_ts, maturity_seconds, row_shipped_at=row_shipped_at
+    )
     post_ship_unmatched = sum(1 for key in post_ship_map if key not in work_to_unit)
 
     findings_by_unit: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1819,7 +1915,7 @@ def build(
         else:
             events_by_unit[uid].append(normalized)
 
-    followup_keys = _extract_followups(followups)
+    followup_keys = _extract_followups(followups, cutoff_ts)
     verdicts_map = _extract_verdicts(verdicts)
 
     unit_outcomes = tuple(
@@ -1842,10 +1938,10 @@ def build(
     by_assigned_units: dict[str, list[UnitOutcome]] = defaultdict(list)
     by_executed_units: dict[str, list[UnitOutcome]] = defaultdict(list)
     by_segment_units: dict[tuple[str, str, str], list[UnitOutcome]] = defaultdict(list)
-    for unit in unit_outcomes:
-        by_assigned_units[unit.assigned_route or UNKNOWN].append(unit)
-        by_executed_units[unit.executed_path].append(unit)
-        by_segment_units[(unit.project, unit.risk, unit.task_class)].append(unit)
+    for outcome in unit_outcomes:
+        by_assigned_units[outcome.assigned_route or UNKNOWN].append(outcome)
+        by_executed_units[outcome.executed_path].append(outcome)
+        by_segment_units[(outcome.project, outcome.risk, outcome.task_class)].append(outcome)
 
     overall = _summarize_units(
         list(unit_outcomes),
@@ -1935,7 +2031,12 @@ def _snapshot_projects(connection: sqlite3.Connection, schema: post_ship.Schema)
     return sorted(repos)
 
 
-def _snapshot_telemetry(connection: sqlite3.Connection, schema: post_ship.Schema) -> dict[str, dict[str, Any]]:
+def _snapshot_telemetry(
+    connection: sqlite3.Connection,
+    schema: post_ship.Schema,
+    active_pricing: Mapping[str, tuple[float, float, float, float]],
+    cutoff_bound: float | None = None,
+) -> dict[str, dict[str, Any]]:
     cols = schema.get("job_telemetry", set())
     if "job_id" not in cols:
         return {}
@@ -1947,32 +2048,253 @@ def _snapshot_telemetry(connection: sqlite3.Connection, schema: post_ship.Schema
         ("elapsed_seconds", "t.elapsed_seconds"),
         ("tokens_in", "t.tokens_in"),
         ("tokens_cached", "t.tokens_cached"),
+        ("tokens_cache_write", "t.tokens_cache_write"),
         ("tokens_out", "t.tokens_out"),
         ("tokens_unknown", "t.tokens_unknown"),
         ("cost_usd", "t.cost_usd"),
         ("cost_estimated", "t.cost_estimated"),
     )
     selected = ", ".join(expr if name in cols else "NULL" for name, expr in fields)
-    telemetry: dict[str, dict[str, Any]] = {}
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in connection.execute(f"SELECT {owner} AS job_id, {selected} FROM job_telemetry t"):
         job_id = str(row[0])
         values = dict(zip((name for name, _ in fields), row[1:]))
-        existing = telemetry.get(job_id)
-        if existing is None:
-            telemetry[job_id] = values
-            continue
-        for key in ("elapsed_seconds", "tokens_in", "tokens_cached", "tokens_out", "cost_usd"):
-            if values[key] is not None:
-                existing[key] = (existing[key] or 0) + values[key]
-        if values["started_at"] is not None:
-            existing["started_at"] = min(existing["started_at"], values["started_at"]) if existing["started_at"] is not None else values["started_at"]
-        if values["finished_at"] is not None:
-            existing["finished_at"] = max(existing["finished_at"], values["finished_at"]) if existing["finished_at"] is not None else values["finished_at"]
-        if values["tokens_unknown"]:
-            existing["tokens_unknown"] = 1
-        if values["cost_estimated"]:
-            existing["cost_estimated"] = 1
+        started = values["started_at"]
+        finished = values["finished_at"]
+        if cutoff_bound is not None:
+            if started is not None and started > cutoff_bound:
+                continue
+            if started is None and finished is not None and finished > cutoff_bound:
+                continue
+        grouped[job_id].append(values)
+
+    telemetry: dict[str, dict[str, Any]] = {}
+    for job_id, job_rows_tel in grouped.items():
+        first_harness = next((r["harness"] for r in job_rows_tel if r["harness"] is not None), None)
+        starts = [r["started_at"] for r in job_rows_tel if r["started_at"] is not None]
+        finishes = [r["finished_at"] for r in job_rows_tel if r["finished_at"] is not None]
+        elapsed_vals = [r["elapsed_seconds"] for r in job_rows_tel if r["elapsed_seconds"] is not None]
+
+        any_tokens_unknown = False
+        total_in = 0
+        total_cached = 0
+        total_cache_write = 0
+        total_out = 0
+        row_costs: list[float] = []
+        any_missing_cost = False
+        any_unknown_price = False
+        any_cost_estimated = False
+
+        for r in job_rows_tel:
+            raw_tu = r["tokens_unknown"]
+            t_in = r["tokens_in"]
+            t_cached = r["tokens_cached"]
+            t_cw = r["tokens_cache_write"]
+            t_out = r["tokens_out"]
+            if bool(raw_tu) or (t_in is None and t_out is None):
+                row_tokens_known = False
+            else:
+                row_tokens_known = pricing_lib.tokens_known(
+                    raw_tu,
+                    tokens_in=int(t_in or 0),
+                    tokens_cached=int(t_cached or 0),
+                    tokens_out=int(t_out or 0),
+                    tokens_cache_write=int(t_cw or 0),
+                )
+            if not row_tokens_known:
+                any_tokens_unknown = True
+            else:
+                total_in += int(t_in or 0)
+                total_cached += int(t_cached or 0)
+                total_cache_write += int(t_cw or 0)
+                total_out += int(t_out or 0)
+
+            stored = pricing_lib.reported_cost(r["cost_usd"])
+            if stored is not None:
+                row_costs.append(stored)
+                if r["cost_estimated"]:
+                    any_cost_estimated = True
+            elif row_tokens_known:
+                harness_norm = (_norm_text(r["harness"]) or "").lower()
+                resolved_cost: float | None = None
+                if harness_norm and harness_norm in active_pricing:
+                    resolution = pricing_lib.resolve_cost(
+                        harness_norm,
+                        None,
+                        tokens_unknown=0,
+                        tokens_in=int(t_in or 0),
+                        tokens_cached=int(t_cached or 0),
+                        tokens_out=int(t_out or 0),
+                        tokens_cache_write=int(t_cw or 0),
+                        pricing=active_pricing,
+                    )
+                    resolved_cost = resolution.cost_usd
+                if resolved_cost is not None:
+                    row_costs.append(resolved_cost)
+                    any_cost_estimated = True
+                else:
+                    any_missing_cost = True
+                    any_unknown_price = True
+            else:
+                any_missing_cost = True
+
+        telemetry[job_id] = {
+            "harness": first_harness,
+            "started_at": min(starts) if starts else None,
+            "finished_at": max(finishes) if finishes else None,
+            "elapsed_seconds": round(math.fsum(elapsed_vals), 6) if elapsed_vals else None,
+            "tokens_in": None if any_tokens_unknown else total_in,
+            "tokens_cached": None if any_tokens_unknown else total_cached,
+            "tokens_cache_write": None if any_tokens_unknown else total_cache_write,
+            "tokens_out": None if any_tokens_unknown else total_out,
+            "tokens_unknown": 1 if any_tokens_unknown else 0,
+            "cost_usd": None if (any_missing_cost or any_unknown_price) else round(math.fsum(row_costs), 6),
+            "cost_estimated": 0 if (any_missing_cost or any_unknown_price) else (1 if any_cost_estimated else 0),
+            "price_unknown": 1 if any_unknown_price else 0,
+        }
     return telemetry
+
+
+@dataclass(frozen=True)
+class _FeederLinkRow:
+    repo: str
+    issue: str
+    ticket_id: str | None
+    title: str
+    bug: bool
+    issue_created_at: float | None
+    pr_number: str | None
+    seen_at: float | None
+
+
+def _snapshot_feeder_links(
+    connection: sqlite3.Connection,
+    schema: post_ship.Schema,
+    selected_projects: list[str],
+) -> list[_FeederLinkRow]:
+    cols = schema.get("feeder_items", set())
+    if not {"repo", "issue"} <= cols:
+        return []
+    ticket_col = "ticket_id" if "ticket_id" in cols else "NULL"
+    title_col = "title" if "title" in cols else "''"
+    bug_col = "bug" if "bug" in cols else "0"
+    created_col = "epoch(issue_created_at)" if "issue_created_at" in cols else "NULL"
+    pr_col = "pr_number" if "pr_number" in cols else "NULL"
+    seen_col = "epoch(seen_at)" if "seen_at" in cols else "NULL"
+    selected = set(selected_projects)
+    found: list[_FeederLinkRow] = []
+    for repo, issue, ticket, title, bug, created, pr, seen in connection.execute(
+        f"SELECT lower(repo), issue, {ticket_col}, {title_col}, {bug_col}, {created_col}, {pr_col}, {seen_col} "
+        "FROM feeder_items"
+    ):
+        repo_str = str(repo)
+        if repo_str not in selected or issue is None:
+            continue
+        found.append(
+            _FeederLinkRow(
+                repo=repo_str,
+                issue=str(issue),
+                ticket_id=None if ticket is None else str(ticket),
+                title=str(title or ""),
+                bug=bool(bug),
+                issue_created_at=created,
+                pr_number=None if pr is None else str(pr),
+                seen_at=seen,
+            )
+        )
+    return found
+
+
+def _snapshot_repair_links(
+    feeder_rows: list[_FeederLinkRow],
+    filing_links: list[tuple[str, str, str]],
+    ships_at_cutoff: Mapping[post_ship.Key, float],
+    parent_by_ticket: Mapping[tuple[str, str], str],
+    cutoff_bound: float | None,
+    maturity_seconds: int,
+) -> dict[tuple[str, str], str]:
+    issue_to_ticket: dict[tuple[str, str], str] = {}
+    feeder_by_ticket: dict[tuple[str, str], _FeederLinkRow] = {}
+    for item in feeder_rows:
+        if item.ticket_id is not None:
+            if cutoff_bound is None or item.issue_created_at is None or item.issue_created_at <= cutoff_bound:
+                issue_to_ticket.setdefault((item.repo, item.issue), item.ticket_id)
+                feeder_by_ticket[(item.repo, item.ticket_id)] = item
+
+    def _creates_cycle(repo: str, child: str, target: str, mapping: Mapping[tuple[str, str], str]) -> bool:
+        cur: str | None = target
+        seen: set[str] = {child}
+        while cur is not None:
+            if cur in seen:
+                return True
+            seen.add(cur)
+            cur = mapping.get((repo, cur))
+        return False
+
+    repair_of: dict[tuple[str, str], str] = {}
+    sources_by_issue: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for repo, orig_tid, issue_str in filing_links:
+        sources_by_issue[(repo, issue_str)].add(orig_tid)
+
+    for (repo, issue_str), orig_tids in sorted(sources_by_issue.items()):
+        repair_tid = issue_to_ticket.get((repo, issue_str))
+        if repair_tid is None:
+            continue
+        candidates = sorted(tid for tid in orig_tids if tid != repair_tid)
+        if len(candidates) == 1 and not _creates_cycle(repo, repair_tid, candidates[0], repair_of):
+            repair_of[(repo, repair_tid)] = candidates[0]
+
+    for item in feeder_rows:
+        if item.ticket_id is None:
+            continue
+        key = (item.repo, item.ticket_id)
+        if key in repair_of or key in parent_by_ticket:
+            continue
+        if item.issue_created_at is None:
+            continue
+        if cutoff_bound is not None:
+            if item.issue_created_at > cutoff_bound:
+                continue
+            if item.seen_at is None or item.seen_at > cutoff_bound:
+                continue
+        fu = post_ship.FollowUp(
+            item.repo,
+            item.issue,
+            item.ticket_id,
+            item.title,
+            item.bug,
+            item.issue_created_at,
+            item.pr_number,
+            frozenset(),
+            item.seen_at,
+        )
+        if post_ship._kind(fu) not in ("revert", "fix"):
+            continue
+        refs = post_ship._references(item.title, item.repo)
+        if not refs:
+            continue
+        matched_targets: set[str] = set()
+        for orig_key, ship_at in ships_at_cutoff.items():
+            if orig_key[0] != item.repo or orig_key[1] == item.ticket_id:
+                continue
+            if not (ship_at < item.issue_created_at <= ship_at + maturity_seconds):
+                continue
+            orig_row = feeder_by_ticket.get(orig_key)
+            own = {orig_key[1]}
+            if orig_row is not None:
+                own.add(orig_row.issue)
+                if orig_row.pr_number is not None:
+                    own.add(orig_row.pr_number)
+            if item.issue in own:
+                continue
+            if own & refs:
+                matched_targets.add(orig_key[1])
+        if len(matched_targets) == 1:
+            target = next(iter(matched_targets))
+            if not _creates_cycle(item.repo, item.ticket_id, target, repair_of):
+                repair_of[key] = target
+
+    return repair_of
 
 
 def from_snapshot(
@@ -1987,6 +2309,12 @@ def from_snapshot(
     pricing: Mapping[str, tuple[float, float, float, float]] | None = None,
 ) -> RouteOutcomesReport:
     """Build a route-outcomes report from a standalone read-only factory SQLite snapshot."""
+    window = eval_report.metric_window(since, until)
+    active_pricing = pricing_lib.DEFAULT_PRICING if pricing is None else pricing
+    initial_cutoff_bound = _parse_timestamp(cutoff, "cutoff")
+    if initial_cutoff_bound is None:
+        initial_cutoff_bound = window.until
+
     with closing(eval_corpus._standalone_snapshot(db)) as connection:
         epoch.register(connection)
         schema = report_measures.snapshot_schema(connection)
@@ -2002,11 +2330,25 @@ def from_snapshot(
             selected_projects = sorted(set(selected_projects))
 
         moves = report_measures.ticket_moves(connection, schema)
-        all_ships = report_measures.ship_times(moves)
-        telemetry = _snapshot_telemetry(connection, schema)
+        if initial_cutoff_bound is not None:
+            moves_at_cutoff = {
+                key: bounded
+                for key, rows_m in moves.items()
+                if (bounded := [m for m in rows_m if m[1] <= initial_cutoff_bound])
+            }
+        else:
+            moves_at_cutoff = moves
+        ships_at_cutoff = report_measures.ship_times(moves_at_cutoff)
+        telemetry = _snapshot_telemetry(connection, schema, active_pricing, initial_cutoff_bound)
         tables = {str(r[0]) for r in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         verdicts_by_ticket = eval_report._scorecard_verdicts(connection, tables)
         feeder_tickets = eval_corpus._tickets(connection, schema)
+        feeder_links = _snapshot_feeder_links(connection, schema, selected_projects)
+        issue_created_lookup: dict[tuple[str, str], float] = {
+            (item.repo, item.issue): item.issue_created_at
+            for item in feeder_links
+            if item.issue_created_at is not None
+        }
         current_states = report_measures._current_states(connection, schema)
 
         job_rows: dict[str, tuple[str, str, str, str, int | None, float | None, str | None]] = {}
@@ -2025,52 +2367,92 @@ def from_snapshot(
                 if repo_str in selected_projects and action in eval_route_trace.ROLES:
                     jobs_by_ticket[(repo_str, tid_str)].append(jid_str)
 
-        followup_records: list[dict[str, Any]] = []
-        if "followup_filings" in tables and {"repo", "ticket_id", "status"} <= eval_report._columns(
-            connection, "followup_filings"
-        ):
-            for repo, tid, status in connection.execute("SELECT lower(repo), ticket_id, status FROM followup_filings"):
-                if str(repo) in selected_projects:
-                    followup_records.append({"repo": str(repo), "ticket": str(tid), "status": status})
+        raw_followups: list[tuple[str, str, str | None, str | None, float | None]] = []
+        if "followup_filings" in tables:
+            ff_cols = eval_report._columns(connection, "followup_filings")
+            if {"repo", "ticket_id", "status"} <= ff_cols:
+                issue_col = "issue_number" if "issue_number" in ff_cols else "NULL"
+                ff_created_col = "epoch(created_at)" if "created_at" in ff_cols else "NULL"
+                for repo, tid, status, issue_no, created_at in connection.execute(
+                    f"SELECT lower(repo), ticket_id, status, {issue_col}, {ff_created_col} FROM followup_filings"
+                ):
+                    repo_str = str(repo)
+                    if repo_str not in selected_projects:
+                        continue
+                    issue_str = None if issue_no is None else str(issue_no)
+                    eff_created = created_at
+                    if eff_created is None and "created_at" not in ff_cols and issue_str is not None:
+                        eff_created = issue_created_lookup.get((repo_str, issue_str))
+                    raw_followups.append((repo_str, str(tid), status, issue_str, eff_created))
 
-        raw_escalations: list[tuple[str, str, float | None, int]] = []
+        raw_decisions: list[tuple[str, str, str | None, int | None, str | None, str | None, str | None, float | None, bool, int]] = []
         events_observed = False
-        if "engine_decisions" in tables and {"repo", "ticket_id", "outcome"} <= eval_report._columns(
-            connection, "engine_decisions"
-        ):
-            events_observed = True
-            decided_col = "epoch(decided_at)" if "decided_at" in eval_report._columns(connection, "engine_decisions") else "NULL"
-            for idx, (repo, tid, decided) in enumerate(
-                connection.execute(
-                    f"SELECT lower(repo), ticket_id, {decided_col} FROM engine_decisions WHERE outcome = 'escalated'"
-                )
-            ):
-                if str(repo) in selected_projects:
-                    raw_escalations.append((str(repo), str(tid), decided, idx))
+        if "decisions" in tables:
+            dec_cols = eval_report._columns(connection, "decisions")
+            if {"repo", "ticket_id"} <= dec_cols:
+                events_observed = True
+                has_answered_at = "answered_at" in dec_cols
+                ans_id_col = "answer_id" if "answer_id" in dec_cols else "NULL"
+                pos_col = "position" if "position" in dec_cols else "NULL"
+                qid_col = "question_id" if "question_id" in dec_cols else "NULL"
+                q_col = "question" if "question" in dec_cols else "NULL"
+                answerer_col = "answerer" if "answerer" in dec_cols else "NULL"
+                answered_col = "epoch(answered_at)" if has_answered_at else "NULL"
+                for idx, (repo, tid, ans_id, pos, qid, qtext, answerer, answered_at) in enumerate(
+                    connection.execute(
+                        f"SELECT lower(repo), ticket_id, {ans_id_col}, {pos_col}, {qid_col}, {q_col}, "
+                        f"{answerer_col}, {answered_col} FROM decisions"
+                    )
+                ):
+                    if str(repo) in selected_projects:
+                        raw_decisions.append(
+                            (str(repo), str(tid), ans_id, pos, qid, qtext, answerer, answered_at, has_answered_at, idx)
+                        )
+
+        raw_escalations: list[tuple[str, str, str | None, str | None, float | None, bool, int]] = []
+        if "engine_decisions" in tables:
+            eng_cols = eval_report._columns(connection, "engine_decisions")
+            if {"repo", "ticket_id", "outcome"} <= eng_cols:
+                has_decided_at = "decided_at" in eng_cols
+                site_col = "site" if "site" in eng_cols else "NULL"
+                subj_col = "subject" if "subject" in eng_cols else "NULL"
+                decided_col = "epoch(decided_at)" if has_decided_at else "NULL"
+                for idx, (repo, tid, site, subj, decided) in enumerate(
+                    connection.execute(
+                        f"SELECT lower(repo), ticket_id, {site_col}, {subj_col}, {decided_col} "
+                        "FROM engine_decisions WHERE outcome = 'escalated'"
+                    )
+                ):
+                    if str(repo) in selected_projects:
+                        raw_escalations.append((str(repo), str(tid), site, subj, decided, has_decided_at, idx))
 
         findings: list[dict[str, Any]] = []
-        if "review_events" in tables and {"repo", "ticket_id", "comment_id", "outcome"} <= schema.get(
-            "review_events", set()
-        ):
-            for repo, tid, cid, outcome in connection.execute(
-                "SELECT lower(repo), ticket_id, comment_id, outcome FROM review_events"
-            ):
-                if str(repo) not in selected_projects:
-                    continue
-                if outcome == "overruled-finding":
-                    findings.append(
-                        {
+        if "review_events" in tables:
+            rev_cols = schema.get("review_events", set())
+            if {"repo", "ticket_id", "comment_id", "outcome"} <= rev_cols:
+                adj_col = "adjudication" if "adjudication" in rev_cols else "NULL"
+                for repo, tid, cid, outcome, adjudication in connection.execute(
+                    f"SELECT lower(repo), ticket_id, comment_id, outcome, {adj_col} FROM review_events"
+                ):
+                    if str(repo) not in selected_projects:
+                        continue
+                    if outcome == "overruled-finding":
+                        finding: dict[str, Any] = {
                             "repo": str(repo),
                             "ticket": str(tid),
                             "id": str(cid or f"{tid}-overruled"),
                             "outcome": "overruled",
-                            "adjudication": "false-positive",
                         }
-                    )
+                        adj = _norm_text(adjudication)
+                        if adj is not None and adj.lower() in eval_quality.ADJUDICATIONS:
+                            finding["adjudication"] = adj.lower()
+                        findings.append(finding)
 
         parent_by_ticket: dict[tuple[str, str], str] = {}
-        for _, (repo, tid, _, _, _, _, detail) in job_rows.items():
+        for _, (repo, tid, _, _, _, created, detail) in job_rows.items():
             if repo not in selected_projects or not detail:
+                continue
+            if initial_cutoff_bound is not None and created is not None and created > initial_cutoff_bound:
                 continue
             parsed_detail = job_detail.as_object(detail)
             brief = parsed_detail.get("brief_text") if parsed_detail else None
@@ -2081,7 +2463,7 @@ def from_snapshot(
 
         non_shipped_trace_jobs = eval_route_trace._jobs(
             connection,
-            sorted({jid for key, jids in jobs_by_ticket.items() if key not in all_ships for jid in jids}),
+            sorted({jid for key, jids in jobs_by_ticket.items() if key not in ships_at_cutoff for jid in jids}),
         )
         non_shipped_sources: dict[str, dict[str, dict | None]] = {
             proj: eval_route_trace._sources(
@@ -2092,23 +2474,64 @@ def from_snapshot(
             for proj in selected_projects
         }
 
-    window = eval_report.metric_window(since, until)
-    rows: list[dict[str, Any]] = []
-    post_ship_records: list[dict[str, Any]] = []
-    verdict_records: list[dict[str, Any]] = []
     resolved_since: str | None = since
     resolved_until: str | None = until
     resolved_cutoff: str | None = cutoff
-    included_tickets: set[tuple[str, str]] = set()
-
+    cohort_by_project: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     for project in selected_projects:
         frozen = eval_corpus.cohort(db, since, until, cutoff, attempts_for=project)
         traced = eval_route_trace.trace(db, project, since, until, cutoff)
         resolved_since = resolved_since or frozen["since"]
         resolved_until = resolved_until or frozen["until"]
         resolved_cutoff = resolved_cutoff or frozen["cutoff"]
-        cutoff_bound = _parse_timestamp(resolved_cutoff, "cutoff")
+        cohort_by_project[project] = (frozen, traced)
 
+    cutoff_bound = _parse_timestamp(resolved_cutoff, "cutoff")
+    if cutoff_bound is not None and cutoff_bound != initial_cutoff_bound:
+        moves_at_cutoff = {
+            key: bounded
+            for key, rows_m in moves.items()
+            if (bounded := [m for m in rows_m if m[1] <= cutoff_bound])
+        }
+        ships_at_cutoff = report_measures.ship_times(moves_at_cutoff)
+
+    followup_records: list[dict[str, Any]] = []
+    active_filing_links: list[tuple[str, str, str]] = []
+    for repo, tid, status, issue_str, eff_created in raw_followups:
+        if cutoff_bound is not None:
+            if eff_created is None or eff_created > cutoff_bound:
+                continue
+        record_fu: dict[str, Any] = {
+            "repo": repo,
+            "ticket": tid,
+            "status": status,
+            "created_at": eff_created,
+            "require_dated": True,
+        }
+        if issue_str is not None:
+            record_fu["issue_number"] = issue_str
+        followup_records.append(record_fu)
+        if issue_str is not None and (
+            status is None or (isinstance(status, str) and status.strip().lower() in _FOLLOWUP_ACTIVE_STATUSES)
+        ):
+            active_filing_links.append((repo, tid, issue_str))
+
+    repair_of_by_ticket = _snapshot_repair_links(
+        feeder_links,
+        active_filing_links,
+        ships_at_cutoff,
+        parent_by_ticket,
+        cutoff_bound,
+        maturity_seconds,
+    )
+
+    rows: list[dict[str, Any]] = []
+    post_ship_records: list[dict[str, Any]] = []
+    verdict_records: list[dict[str, Any]] = []
+    included_tickets: set[tuple[str, str]] = set()
+
+    for project in selected_projects:
+        frozen, traced = cohort_by_project[project]
         trace_by_key: dict[tuple[str, str, int], dict[str, Any]] = {
             (str(a["ticket_id"]), str(a["role"]), int(a["attempt"])): a for a in traced["attempts"]
         }
@@ -2129,10 +2552,12 @@ def from_snapshot(
                         "posted_at": v.posted,
                     }
                 )
-            move_rows = moves.get((project, tid), [])
+            move_rows = moves_at_cutoff.get((project, tid), [])
             ticket_start = move_rows[0][1] if move_rows else None
             ship_ts = _parse_timestamp(record.get("shipped_at"), "shipped_at")
-            parent_id = parent_by_ticket.get((project, tid))
+            repair_target = repair_of_by_ticket.get((project, tid))
+            parent_id = None if repair_target is not None else parent_by_ticket.get((project, tid))
+            work_kind = "repair" if repair_target is not None else ("split" if parent_id else "primary")
 
             role_seen: dict[str, int] = defaultdict(int)
             raw_attempts = record.get("attempts", [])
@@ -2142,7 +2567,8 @@ def from_snapshot(
                         "project": project,
                         "work_key": tid,
                         "parent_id": parent_id,
-                        "work_kind": "split" if parent_id else "primary",
+                        "repair_of": repair_target,
+                        "work_kind": work_kind,
                         "risk": record.get("risk"),
                         "task_class": record.get("work_type"),
                         "status": "complete",
@@ -2175,7 +2601,8 @@ def from_snapshot(
                         "project": project,
                         "work_key": tid,
                         "parent_id": parent_id,
-                        "work_kind": "split" if parent_id else "primary",
+                        "repair_of": repair_target,
+                        "work_kind": work_kind,
                         "attempt_id": None if jid == UNKNOWN else jid,
                         "role": role,
                         "attempt": pos,
@@ -2193,10 +2620,12 @@ def from_snapshot(
                         "active_seconds": tel.get("elapsed_seconds"),
                         "tokens_in": tel.get("tokens_in"),
                         "tokens_cached": tel.get("tokens_cached"),
+                        "tokens_cache_write": tel.get("tokens_cache_write"),
                         "tokens_out": tel.get("tokens_out"),
                         "tokens_unknown": tel.get("tokens_unknown"),
                         "cost_usd": tel.get("cost_usd"),
                         "cost_estimated": tel.get("cost_estimated"),
+                        "price_unknown": tel.get("price_unknown"),
                         "shipped_at": ship_ts,
                     }
                 )
@@ -2204,22 +2633,29 @@ def from_snapshot(
         candidate_non_shipped = sorted(
             {
                 key[1]
-                for key in (*moves, *jobs_by_ticket, *current_states)
-                if key[0] == project and key not in all_ships and key not in included_tickets
+                for key in (*moves_at_cutoff, *jobs_by_ticket, *current_states)
+                if key[0] == project and key not in ships_at_cutoff and key not in included_tickets
             }
         )
         for tid in candidate_non_shipped:
             key = (project, tid)
             f_item = feeder_tickets.get(key)
-            if f_item is not None and f_item.state == "split-parent":
+            f_item_pre_cutoff = f_item is not None and (
+                cutoff_bound is None or (f_item.seen_at is not None and f_item.seen_at <= cutoff_bound)
+            )
+            if f_item_pre_cutoff and f_item is not None and f_item.state == "split-parent":
                 continue
-            move_rows = [m for m in moves.get(key, []) if cutoff_bound is None or m[1] <= cutoff_bound]
+            move_rows = moves_at_cutoff.get(key, [])
             jids = [
                 jid
                 for jid in jobs_by_ticket.get(key, [])
-                if cutoff_bound is None or (job_rows[jid][5] is None or job_rows[jid][5] <= cutoff_bound)
+                if cutoff_bound is None or ((created_at := job_rows[jid][5]) is None or created_at <= cutoff_bound)
             ]
-            activity = [*(m[1] for m in move_rows), *(job_rows[jid][5] for jid in jids if job_rows[jid][5] is not None)]
+            activity: list[float] = [m[1] for m in move_rows]
+            for jid in jids:
+                created_at = job_rows[jid][5]
+                if created_at is not None:
+                    activity.append(created_at)
             if not activity:
                 continue
             last_at = max(activity)
@@ -2227,14 +2663,17 @@ def from_snapshot(
                 continue
             if cutoff_bound is not None and last_at > cutoff_bound:
                 continue
-            state_str = (move_rows[-1][0] if move_rows else current_states.get(key, "")).lower()
+            fallback_state = "" if moves.get(key) else current_states.get(key, "")
+            state_str = (move_rows[-1][0] if move_rows else fallback_state).lower()
             is_lost = state_str in ("abandoned", "refused", "failed", "cancelled", "canceled") or (
-                f_item is not None and f_item.state == "abandoned"
+                f_item_pre_cutoff and f_item is not None and f_item.state == "abandoned"
             )
             ticket_status = "failed" if is_lost else "pending"
-            risk = f_item.risk if f_item and f_item.risk in VALID_RISKS else UNKNOWN
-            task_class = f_item.work_type if f_item else UNKNOWN
-            parent_id = parent_by_ticket.get(key)
+            risk = f_item.risk if (f_item_pre_cutoff and f_item is not None and f_item.risk in VALID_RISKS) else UNKNOWN
+            task_class = f_item.work_type if (f_item_pre_cutoff and f_item is not None) else UNKNOWN
+            repair_target = repair_of_by_ticket.get(key)
+            parent_id = None if repair_target is not None else parent_by_ticket.get(key)
+            work_kind = "repair" if repair_target is not None else ("split" if parent_id else "primary")
             ticket_start = min(activity)
 
             for v in verdicts_by_ticket.get(key, []):
@@ -2256,7 +2695,8 @@ def from_snapshot(
                         "project": project,
                         "work_key": tid,
                         "parent_id": parent_id,
-                        "work_kind": "split" if parent_id else "primary",
+                        "repair_of": repair_target,
+                        "work_kind": work_kind,
                         "risk": risk,
                         "task_class": task_class,
                         "status": ticket_status,
@@ -2282,17 +2722,20 @@ def from_snapshot(
                 tel = telemetry.get(jid, {})
                 route_state = traced_attempt.get("route", UNKNOWN)
                 started = tel.get("started_at") if tel.get("started_at") is not None else (jcreated or ticket_start)
-                finished = tel.get("finished_at")
+                raw_finished = tel.get("finished_at")
+                finished_after_cutoff = cutoff_bound is not None and raw_finished is not None and raw_finished > cutoff_bound
+                finished = None if finished_after_cutoff else raw_finished
                 if started is not None and finished is not None and finished < started:
                     finished = started
-                row_status = "failed" if (is_lost or jstate == "failed") else "pending"
+                row_status = "failed" if (is_lost or (jstate == "failed" and not finished_after_cutoff)) else "pending"
                 rows.append(
                     {
                         "event_id": f"{project}:{tid}:{jid}:{pos}",
                         "project": project,
                         "work_key": tid,
                         "parent_id": parent_id,
-                        "work_kind": "split" if parent_id else "primary",
+                        "repair_of": repair_target,
+                        "work_kind": work_kind,
                         "attempt_id": jid,
                         "role": role,
                         "attempt": pos,
@@ -2310,25 +2753,50 @@ def from_snapshot(
                         "active_seconds": tel.get("elapsed_seconds"),
                         "tokens_in": tel.get("tokens_in"),
                         "tokens_cached": tel.get("tokens_cached"),
+                        "tokens_cache_write": tel.get("tokens_cache_write"),
                         "tokens_out": tel.get("tokens_out"),
                         "tokens_unknown": tel.get("tokens_unknown"),
                         "cost_usd": tel.get("cost_usd"),
                         "cost_estimated": tel.get("cost_estimated"),
+                        "price_unknown": tel.get("price_unknown"),
                     }
                 )
 
-    cutoff_bound = _parse_timestamp(resolved_cutoff, "cutoff")
-    events = [
-        {
-            "repo": repo,
-            "ticket": tid,
-            "actor": "human",
-            "kind": "decision",
-            "subject": f"escalated-{decided if decided is not None else idx}",
-        }
-        for repo, tid, decided, idx in raw_escalations
-        if cutoff_bound is None or decided is None or decided <= cutoff_bound
-    ]
+    events: list[dict[str, Any]] = []
+    for repo, tid, ans_id, pos, qid, qtext, answerer, answered_at, has_answered_at, idx in raw_decisions:
+        if cutoff_bound is not None and has_answered_at:
+            if answered_at is None or answered_at > cutoff_bound:
+                continue
+        actor = "bot" if _is_bot_answerer(answerer) else "human"
+        kind = "answer" if actor == "bot" else "decision"
+        if _norm_text(qid) is not None:
+            subject = f"{qid}:{pos if pos is not None else 0}"
+        elif _norm_text(ans_id) is not None:
+            subject = f"{ans_id}:{pos if pos is not None else 0}"
+        else:
+            subject = str(qtext or idx)
+        events.append(
+            {
+                "repo": repo,
+                "ticket": tid,
+                "actor": actor,
+                "kind": kind,
+                "subject": subject,
+            }
+        )
+    for repo, tid, site, subj, decided, has_decided_at, idx in raw_escalations:
+        if cutoff_bound is not None and has_decided_at:
+            if decided is None or decided > cutoff_bound:
+                continue
+        events.append(
+            {
+                "repo": repo,
+                "ticket": tid,
+                "actor": "bot",
+                "kind": "wake",
+                "subject": f"escalated:{site or ''}:{subj or (decided if decided is not None else idx)}",
+            }
+        )
 
     return build(
         rows,

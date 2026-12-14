@@ -151,9 +151,13 @@ def test_ac1_cohort_counts_denominators_pending_unadjudicated_and_segments():
     assert overall.unadjudicated_units == 1
 
     vd = overall.verified_deliveries_per_assigned_unit
-    assert (vd.numerator, vd.denominator, vd.pending, vd.unadjudicated) == (3, 4, 1, 1)
-    assert vd.value == 0.75
+    assert (vd.numerator, vd.denominator, vd.pending, vd.unadjudicated) == (3, 6, 1, 1)
+    assert vd.value == 0.5
     assert vd.status == "estimated"
+    vd_adj = overall.verified_deliveries_per_adjudicated_unit
+    assert (vd_adj.numerator, vd_adj.denominator, vd_adj.pending, vd_adj.unadjudicated) == (3, 4, 1, 1)
+    assert vd_adj.value == 0.75
+    assert vd_adj.status == "estimated"
 
     assert overall.first_approval_with_followup.numerator == 1
     assert overall.first_approval_with_followup.denominator == 4
@@ -375,7 +379,10 @@ def test_ac3_unknown_price_partial_telemetry_zero_deliveries_and_immature_cannot
     assert immature_claimed_clean.overall.verified_deliveries == 0
     assert immature_claimed_clean.overall.immature_units == 1
     assert immature_claimed_clean.overall.unadjudicated_units == 1
-    assert immature_claimed_clean.overall.verified_deliveries_per_assigned_unit.value is None
+    assert immature_claimed_clean.overall.verified_deliveries_per_assigned_unit.value == 0.0
+    assert immature_claimed_clean.overall.verified_deliveries_per_assigned_unit.status == "estimated"
+    assert immature_claimed_clean.overall.verified_deliveries_per_adjudicated_unit.value is None
+    assert immature_claimed_clean.overall.verified_deliveries_per_adjudicated_unit.status == "unavailable"
     assert immature_claimed_clean.overall.first_approval_without_followup.numerator == 0
     assert immature_claimed_clean.overall.first_approval_without_followup.unadjudicated == 1
     assert immature_claimed_clean.overall.costs.cost_per_verified_delivery_usd is None
@@ -489,8 +496,11 @@ def test_from_snapshot_joins_trace_post_ship_telemetry_verdicts_followups_and_ex
                                         verdict TEXT, review_round INTEGER, posted_at REAL);
             CREATE TABLE review_events (repo TEXT, ticket_id TEXT, comment_id TEXT, outcome TEXT);
             CREATE TABLE ship_intents (repo TEXT, ticket_id TEXT, comment_id TEXT);
-            CREATE TABLE followup_filings (repo TEXT, ticket_id TEXT, issue_number INTEGER, status TEXT);
+            CREATE TABLE followup_filings (repo TEXT, ticket_id TEXT, issue_number INTEGER, status TEXT, created_at REAL);
             CREATE TABLE engine_decisions (repo TEXT, ticket_id TEXT, outcome TEXT, decided_at REAL);
+            CREATE TABLE decisions (repo TEXT, ticket_id TEXT, answer_id TEXT, position INTEGER,
+                                    question_id TEXT, question TEXT, options TEXT, choice TEXT,
+                                    answerer TEXT, answered_at REAL, url TEXT);
             """
         )
         db.execute(exposure.DDL)
@@ -550,8 +560,12 @@ def test_from_snapshot_joins_trace_post_ship_telemetry_verdicts_followups_and_ex
             (REPO_A, "b" * 40, BASE_TS + 350.0),
         )
         db.execute("INSERT INTO ship_intents VALUES (?, '2', 'c-2')", (REPO_A,))
-        db.execute("INSERT INTO followup_filings VALUES (?, '2', 103, 'filed')", (REPO_A,))
+        db.execute("INSERT INTO followup_filings VALUES (?, '2', 103, 'filed', ?)", (REPO_A, ship_2 + DAY))
         db.execute("INSERT INTO engine_decisions VALUES (?, '2', 'escalated', ?)", (REPO_A, BASE_TS + 360.0))
+        db.execute(
+            "INSERT INTO decisions VALUES (?, '2', 'ans-1', 1, 'q-1', 'Proceed?', '[\"yes\"]', 'yes', 'Alice', ?, NULL)",
+            (REPO_A, BASE_TS + 365.0),
+        )
 
         db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '9', 'merged', ?)", (REPO_B, ship_1))
         db.execute("INSERT INTO feeder_items VALUES (?, '900', '9', 'other', 0, 'low', 'done', ?, ?, '9', '[]')",
@@ -574,6 +588,7 @@ def test_from_snapshot_joins_trace_post_ship_telemetry_verdicts_followups_and_ex
     assert report.overall.first_approval_without_followup.numerator == 1
     assert report.overall.first_approval_with_followup.numerator == 1
     assert report.overall.human_decisions.human_decisions == 1
+    assert report.overall.human_decisions.wakes == 1
     assert report.overall.costs.total_cost_usd == pytest.approx(2.50)
     assert report.overall.costs.cost_per_verified_delivery_usd == pytest.approx(2.50)
     assert all(unit.project == REPO_A for unit in report.units)
@@ -763,4 +778,344 @@ def test_from_snapshot_includes_non_shipped_lost_spend_and_pending_units(tmp_pat
     assert report.overall.costs.total_cost_usd == pytest.approx(3.50)
     assert report.overall.costs.cost_per_verified_delivery_usd == pytest.approx(3.50)
     assert report.overall.costs.cost_per_verified_delivery_status == "estimated"
+    vd = report.overall.verified_deliveries_per_assigned_unit
+    assert (vd.numerator, vd.denominator, vd.pending, vd.unadjudicated) == (1, 3, 1, 0)
+    assert vd.value == pytest.approx(1 / 3, abs=1e-4)
+    vd_adj = report.overall.verified_deliveries_per_adjudicated_unit
+    assert (vd_adj.numerator, vd_adj.denominator, vd_adj.pending, vd_adj.unadjudicated) == (1, 2, 1, 0)
+    assert vd_adj.value == 0.5
+    assert report.overall.fallback_units == 0
 
+
+def _make_snapshot_fixture(db_path, *, include_non_shipped: bool = True) -> tuple[float, str]:
+    ship_1 = BASE_TS + 100.0
+    cutoff = BASE_TS + 10 * DAY
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript(
+            """
+            CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL);
+            CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, workflow_state TEXT, merged_head TEXT);
+            CREATE TABLE jobs (id TEXT PRIMARY KEY, repo TEXT, ticket_id TEXT, action TEXT, state TEXT,
+                               created_at REAL, recipient TEXT, attempt INTEGER, detail TEXT);
+            CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY, bot TEXT, harness TEXT, repo TEXT,
+                                        started_at REAL, finished_at REAL, elapsed_seconds REAL,
+                                        tokens_in INTEGER, tokens_cached INTEGER, tokens_out INTEGER,
+                                        tokens_unknown INTEGER, cost_usd REAL, cost_estimated INTEGER,
+                                        parent_job_id TEXT);
+            CREATE TABLE feeder_items (repo TEXT, issue TEXT, ticket_id TEXT, title TEXT, bug INTEGER,
+                                       risk TEXT, state TEXT, issue_created_at REAL, seen_at REAL,
+                                       pr_number TEXT, touches TEXT);
+            CREATE TABLE verdict_heads (repo TEXT, ticket_id TEXT, comment_id TEXT, head TEXT,
+                                        verdict TEXT, review_round INTEGER, posted_at REAL);
+            CREATE TABLE ship_intents (repo TEXT, ticket_id TEXT, comment_id TEXT);
+            CREATE TABLE followup_filings (repo TEXT, ticket_id TEXT, issue_number INTEGER, status TEXT, created_at REAL);
+            CREATE TABLE engine_decisions (repo TEXT, ticket_id TEXT, outcome TEXT, decided_at REAL);
+            CREATE TABLE decisions (repo TEXT, ticket_id TEXT, answer_id TEXT, position INTEGER,
+                                    question_id TEXT, question TEXT, options TEXT, choice TEXT,
+                                    answerer TEXT, answered_at REAL, url TEXT);
+            CREATE TABLE review_events (repo TEXT, ticket_id TEXT, comment_id TEXT, outcome TEXT);
+            """
+        )
+        db.execute(exposure.DDL)
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '1', 'building', ?)", (REPO_A, BASE_TS))
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '1', 'merged', ?)", (REPO_A, ship_1))
+        db.execute("INSERT INTO ticket_state VALUES (?, '1', 'merged', ?)", (REPO_A, "a" * 40))
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '101', '1', 'feat: ok', 0, 'low', 'done', ?, ?, '1', '[\"lib/a.py\"]')",
+            (REPO_A, BASE_TS - 10.0, cutoff - 60.0),
+        )
+        db.execute(
+            "INSERT INTO jobs VALUES (?, ?, '1', 'build', 'done', ?, 'codex', 1, ?)",
+            (_job(1), REPO_A, BASE_TS + 5.0, _routing(builder="codex", reviewer="claude")),
+        )
+        _expose(db, 1, "codex", "gpt-5.5", "medium", BASE_TS + 10.0)
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'codex-bot', 'codex', ?, ?, ?, 40.0, 2000, 0, 500, 0, 1.00, 0, NULL)",
+            (_job(1), REPO_A, BASE_TS + 10.0, BASE_TS + 50.0),
+        )
+        db.execute("INSERT INTO verdict_heads VALUES (?, '1', 'c-1', ?, 'APPROVE', 1, ?)", (REPO_A, "a" * 40, BASE_TS + 80.0))
+        db.execute("INSERT INTO ship_intents VALUES (?, '1', 'c-1')", (REPO_A,))
+
+        if include_non_shipped:
+            db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '2', 'building', ?)", (REPO_A, BASE_TS + 200.0))
+            db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '2', 'abandoned', ?)", (REPO_A, BASE_TS + 300.0))
+            db.execute("INSERT INTO ticket_state VALUES (?, '2', 'abandoned', NULL)", (REPO_A,))
+            db.execute(
+                "INSERT INTO feeder_items VALUES (?, '102', '2', 'feat: lost', 0, 'low', 'abandoned', ?, ?, '2', '[]')",
+                (REPO_A, BASE_TS + 190.0, cutoff - 60.0),
+            )
+            db.execute(
+                "INSERT INTO jobs VALUES (?, ?, '2', 'build', 'failed', ?, 'codex', 1, ?)",
+                (_job(2), REPO_A, BASE_TS + 210.0, _routing(builder="codex", reviewer="claude")),
+            )
+            _expose(db, 2, "codex", "gpt-5.5", "medium", BASE_TS + 215.0)
+            db.execute(
+                "INSERT INTO job_telemetry VALUES (?, 'codex-bot', 'codex', ?, ?, ?, 60.0, 4000, 0, 1000, 0, 2.00, 0, NULL)",
+                (_job(2), REPO_A, BASE_TS + 215.0, BASE_TS + 275.0),
+            )
+            db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '3', 'building', ?)", (REPO_A, BASE_TS + 400.0))
+            db.execute("INSERT INTO ticket_state VALUES (?, '3', 'building', NULL)", (REPO_A,))
+            db.execute(
+                "INSERT INTO feeder_items VALUES (?, '103', '3', 'feat: wip', 0, 'low', 'open', ?, ?, '3', '[]')",
+                (REPO_A, BASE_TS + 390.0, cutoff - 60.0),
+            )
+            db.execute(
+                "INSERT INTO jobs VALUES (?, ?, '3', 'build', 'running', ?, 'codex', 1, ?)",
+                (_job(3), REPO_A, BASE_TS + 410.0, _routing(builder="codex", reviewer="claude")),
+            )
+            _expose(db, 3, "codex", "gpt-5.5", "medium", BASE_TS + 415.0)
+            db.execute(
+                "INSERT INTO job_telemetry VALUES (?, 'codex-bot', 'codex', ?, ?, ?, 20.0, 1000, 0, 200, 0, 0.50, 0, NULL)",
+                (_job(3), REPO_A, BASE_TS + 415.0, BASE_TS + 435.0),
+            )
+    return cutoff, eval_corpus._iso(cutoff)
+
+
+def test_f1_snapshot_freezes_assignments_and_spend_at_cutoff(tmp_path):
+    db_path = tmp_path / "f1.db"
+    cutoff, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=True)
+    before = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '3', 'merged', 1701000000)",
+            (REPO_A,),
+        )
+        db.execute("UPDATE ticket_state SET workflow_state = 'merged' WHERE repo = ? AND ticket_id = '3'", (REPO_A,))
+        db.execute(
+            "INSERT INTO jobs VALUES (?, ?, '3', 'review', 'done', 1700950000, 'claude', 1, ?)",
+            (_job(30), REPO_A, _routing(builder="codex", reviewer="claude")),
+        )
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'claude-bot', 'claude', ?, 1700950010, 1700950050, 40.0, 1000, 0, 500, 0, 1.25, 0, NULL)",
+            (_job(30), REPO_A),
+        )
+
+    after = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert after.reconciliation.reconciled is True
+    assert after.overall.counts.assigned == before.overall.counts.assigned == 3
+    assert after.overall.counts.pending == before.overall.counts.pending == 1
+    assert after.overall.costs.total_cost_usd == pytest.approx(3.50)
+    assert after.overall == before.overall
+
+
+def test_f2_verified_deliveries_per_assigned_unit_keeps_adjudicated_rate_and_pending_separate(tmp_path):
+    db_path = tmp_path / "f2.db"
+    _, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=True)
+    report = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    vd = report.overall.verified_deliveries_per_assigned_unit
+    vd_adj = report.overall.verified_deliveries_per_adjudicated_unit
+    assert (vd.numerator, vd.denominator, vd.pending, vd.unadjudicated, vd.status) == (1, 3, 1, 0, "estimated")
+    assert vd.value == pytest.approx(1 / 3, abs=1e-4)
+    assert (vd_adj.numerator, vd_adj.denominator, vd_adj.pending, vd_adj.unadjudicated, vd_adj.status) == (1, 2, 1, 0, "estimated")
+    assert vd_adj.value == 0.5
+    assert report.reconciliation.reconciled is True
+
+
+def test_f3_observed_human_decisions_use_decisions_table_and_separate_escalations(tmp_path):
+    db_alice = tmp_path / "f3_alice.db"
+    _, cutoff_iso = _make_snapshot_fixture(db_alice, include_non_shipped=False)
+    with closing(sqlite3.connect(db_alice)) as db, db:
+        db.execute(
+            "INSERT INTO decisions VALUES (?, '1', 'a1', 1, 'q1', 'Approve?', '[\"yes\"]', 'yes', 'Alice', ?, NULL)",
+            (REPO_A, BASE_TS + 50.0),
+        )
+        db.execute(
+            "INSERT INTO decisions VALUES (?, '1', 'a2', 1, 'q2', 'Late?', '[\"yes\"]', 'yes', 'Alice', 1701000000, NULL)",
+            (REPO_A,),
+        )
+        db.execute(
+            "INSERT INTO decisions VALUES (?, '1', 'a3', 1, 'q3', 'Bot?', '[\"yes\"]', 'yes', 'claude-bot', ?, NULL)",
+            (REPO_A, BASE_TS + 60.0),
+        )
+    r_alice = eval_route_outcomes.from_snapshot(db_alice, projects=[REPO_A], cutoff=cutoff_iso)
+    assert r_alice.overall.human_decisions.human_decisions == 1
+    assert r_alice.overall.human_decisions.bot_answers == 1
+    assert r_alice.overall.human_decisions.wakes == 0
+    assert r_alice.units[0].human_decisions == 1
+
+    db_esc = tmp_path / "f3_esc.db"
+    _, cutoff_iso = _make_snapshot_fixture(db_esc, include_non_shipped=False)
+    with closing(sqlite3.connect(db_esc)) as db, db:
+        db.execute("INSERT INTO engine_decisions VALUES (?, '1', 'escalated', ?)", (REPO_A, BASE_TS + 50.0))
+    r_esc = eval_route_outcomes.from_snapshot(db_esc, projects=[REPO_A], cutoff=cutoff_iso)
+    assert r_esc.overall.human_decisions.human_decisions == 0
+    assert r_esc.overall.human_decisions.wakes == 1
+    assert r_esc.units[0].human_decisions == 0
+
+
+def test_f4_overruled_finding_without_adjudication_preserves_unknown(tmp_path):
+    db_path = tmp_path / "f4.db"
+    _, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=False)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO review_events VALUES (?, '1', 'c-9', 'overruled-finding')", (REPO_A,))
+    report = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    fb = report.overall.false_blocks
+    assert (fb.numerator, fb.denominator, fb.unadjudicated, fb.status, fb.value) == (0, 0, 1, "unavailable", None)
+    assert report.overall.distinct_findings == 1
+    assert report.units[0].unadjudicated_findings == 1
+    assert report.units[0].false_blocks == 0
+
+
+def test_f5_first_approval_with_followup_requires_dated_filing_by_cutoff(tmp_path):
+    reverted_no_filing = eval_route_outcomes.build(
+        [_complete_row("1", post_ship_source="revert", filed_followup=False)],
+        followups=[],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert reverted_no_filing.units[0].has_filed_followup is False
+    assert reverted_no_filing.units[0].first_approval_bucket == "without-followup"
+    assert reverted_no_filing.overall.first_approval_with_followup.numerator == 0
+    assert reverted_no_filing.overall.first_approval_without_followup.numerator == 1
+
+    post_cutoff_direct = eval_route_outcomes.build(
+        [_complete_row("1", post_ship_source="clean-shipped", filed_followup=False)],
+        followups=[{"repo": REPO_A, "ticket": "1", "status": "filed", "created_at": MATURE_CUTOFF + 100.0}],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert post_cutoff_direct.units[0].has_filed_followup is False
+    assert post_cutoff_direct.units[0].first_approval_bucket == "without-followup"
+
+    db_path = tmp_path / "f5.db"
+    _, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=False)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO followup_filings VALUES (?, '1', 555, 'filed', 1701000000)", (REPO_A,))
+    r_snap = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert r_snap.units[0].has_filed_followup is False
+    assert r_snap.units[0].first_approval_bucket == "without-followup"
+
+
+def test_f6_mature_escapes_use_original_ship_time_and_ignore_repair_status():
+    row = _complete_row("1", post_ship_source=None, shipped_at=BASE_TS)
+    via_outcome = eval_route_outcomes.build(
+        [row],
+        post_ship_records=[post_ship.Outcome((REPO_A, "1"), BASE_TS + 100.0, True, True, False)],
+        cutoff=BASE_TS + 200.0,
+    )
+    via_mapping = eval_route_outcomes.build(
+        [row],
+        post_ship_records=[{"project": REPO_A, "work_key": "1", "source": "revert", "shipped_at": BASE_TS}],
+        cutoff=BASE_TS + 200.0,
+    )
+    assert (via_outcome.overall.mature_confirmed_escapes.numerator, via_outcome.overall.mature_confirmed_escapes.denominator) == (0, 0)
+    assert (via_mapping.overall.mature_confirmed_escapes.numerator, via_mapping.overall.mature_confirmed_escapes.denominator) == (0, 0)
+    assert via_outcome.units[0].escape_status == via_mapping.units[0].escape_status == "immature-escape"
+
+    for repair_status in ("running", "failed"):
+        repaired = eval_route_outcomes.build(
+            [
+                _complete_row("1", post_ship_source="revert", shipped_at=BASE_TS),
+                _complete_row(
+                    "2",
+                    work_kind="repair",
+                    repair_of="1",
+                    status=repair_status,
+                    post_ship_source=None,
+                    first_review_verdict=None,
+                ),
+            ],
+            cutoff=MATURE_CUTOFF,
+        )
+        assert repaired.units[0].mature_confirmed_escape is True
+        assert repaired.units[0].escape_status == "reversion"
+        assert (repaired.overall.mature_confirmed_escapes.numerator, repaired.overall.mature_confirmed_escapes.denominator) == (1, 1)
+
+
+def test_f7_snapshot_attributes_linked_repair_to_original_unit(tmp_path):
+    db_path = tmp_path / "f7.db"
+    cutoff, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=False)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO followup_filings VALUES (?, '1', 550, 'filed', ?)", (REPO_A, BASE_TS + 200.0))
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '550', '4', 'fix: repair #101', 1, 'low', 'done', ?, ?, '4', '[\"lib/a.py\"]')",
+            (REPO_A, BASE_TS + 200.0, cutoff - 60.0),
+        )
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '4', 'building', ?)", (REPO_A, BASE_TS + 300.0))
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '4', 'merged', ?)", (REPO_A, BASE_TS + 500.0))
+        db.execute("INSERT INTO ticket_state VALUES (?, '4', 'merged', ?)", (REPO_A, "c" * 40))
+        db.execute(
+            "INSERT INTO jobs VALUES (?, ?, '4', 'build', 'done', ?, 'codex', 1, ?)",
+            (_job(4), REPO_A, BASE_TS + 300.0, _routing(builder="codex", reviewer="claude")),
+        )
+        _expose(db, 4, "codex", "gpt-5.5", "medium", BASE_TS + 305.0)
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'codex-bot', 'codex', ?, ?, ?, 150.0, 2000, 0, 500, 0, 1.00, 0, NULL)",
+            (_job(4), REPO_A, BASE_TS + 305.0, BASE_TS + 455.0),
+        )
+        db.execute("INSERT INTO verdict_heads VALUES (?, '4', 'c-4', ?, 'APPROVE', 1, ?)", (REPO_A, "c" * 40, BASE_TS + 480.0))
+        db.execute("INSERT INTO ship_intents VALUES (?, '4', 'c-4')", (REPO_A,))
+
+    report = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert report.reconciliation.reconciled is True
+    assert report.overall.effective_units == 1
+    assert report.overall.counts.assigned == 1
+    assert report.overall.costs.distinct_attempts == 2
+    assert report.overall.costs.repair_attempts == 1
+    assert report.overall.wall_time.p50_seconds == pytest.approx(500.0)
+    assert report.overall.active_time.p50_seconds == pytest.approx(190.0)
+    assert report.units[0].work_keys == ("1", "4")
+    assert report.units[0].verified_delivery is True
+    assert report.units[0].mature_confirmed_escape is True
+
+
+def test_f8_unknown_child_spend_keeps_total_incomplete(tmp_path):
+    db_path = tmp_path / "f8.db"
+    _, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=False)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("UPDATE job_telemetry SET cost_usd = 0.0 WHERE job_id = ?", (_job(1),))
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'sub-bot', 'unpriced', ?, ?, ?, 5.0, 100, 0, 10, 0, NULL, 0, ?)",
+            (_job(99), REPO_A, BASE_TS + 20.0, BASE_TS + 25.0, _job(1)),
+        )
+    report = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert report.reconciliation.reconciled is True
+    assert report.overall.costs.known_tokens == 2610
+    assert report.overall.costs.tokens_complete is True
+    assert report.overall.costs.cost_complete is False
+    assert report.overall.costs.unknown_price_attempts == 1
+    assert report.overall.costs.total_cost_usd is None
+    assert report.overall.costs.cost_per_verified_delivery_usd is None
+    assert report.overall.costs.cost_per_verified_delivery_status == "unavailable"
+
+    db_priced = tmp_path / "f8_priced_child.db"
+    _, cutoff_iso = _make_snapshot_fixture(db_priced, include_non_shipped=False)
+    with closing(sqlite3.connect(db_priced)) as db, db:
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'sub-bot', 'claude', ?, ?, ?, 10.0, 1000000, 0, 100000, 0, NULL, 0, ?)",
+            (_job(98), REPO_A, BASE_TS + 20.0, BASE_TS + 30.0, _job(1)),
+        )
+    r_priced = eval_route_outcomes.from_snapshot(db_priced, projects=[REPO_A], cutoff=cutoff_iso)
+    assert r_priced.overall.costs.cost_complete is True
+    assert r_priced.overall.costs.cost_estimated_attempts == 1
+    assert r_priced.overall.costs.total_cost_usd == pytest.approx(5.50)
+    assert r_priced.overall.costs.cost_per_verified_delivery_status == "estimated"
+
+
+def test_f9_preserves_assigned_vs_fallback_classification_when_model_detail_differs(tmp_path):
+    db_path = tmp_path / "f9.db"
+    _, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=True)
+    traced = eval_route_trace.trace(db_path, REPO_A, cutoff=cutoff_iso)
+    assert traced["attempts"][0]["route"] == "assigned"
+
+    report = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert report.overall.fallback_units == 0
+    assert all(unit.fell_back is False for unit in report.units)
+
+    via_trace = eval_route_outcomes.build(
+        [_complete_row("1", assigned_route=None, executed_route=None)],
+        trace_attempts=[
+            {
+                "project": REPO_A,
+                "ticket_id": "1",
+                "role": "build",
+                "attempt": 1,
+                "retry": False,
+                "requested": {"harness": "codex", "model": "unknown", "effort": "unknown"},
+                "executed": {"harness": "codex", "model": "gpt-5.5", "effort": "medium"},
+                "route": "assigned",
+            }
+        ],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert via_trace.overall.fallback_units == 0
+    assert via_trace.units[0].fell_back is False
