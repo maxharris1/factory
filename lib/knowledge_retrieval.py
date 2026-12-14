@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import math
 import os
 import re
 import secrets
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping
+import sys
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,7 +32,7 @@ from lib.knowledge_claims import (
     _validate_utc,
 )
 from lib.knowledge_sources import GuidanceEntry, GuidanceIndex
-from lib.knowledge_store import KnowledgeStore, claim_fingerprint
+from lib.knowledge_store import KnowledgeMigrationError, KnowledgeStore, KnowledgeStoreError, claim_fingerprint
 from lib.project_identity import ProjectId, ProjectIdentityRegistry, RepoKey, normalize_repo
 
 Role = Literal["builder", "reviewer", "qa"]
@@ -745,3 +749,107 @@ def retrieve(
         else:
             omitted += 1
     return FactPacket(facts=tuple(packed), omitted=omitted)
+
+
+def rebuild_index(
+    index_path: Path | str,
+    *,
+    store: KnowledgeStore,
+    guidance: GuidanceIndex | Iterable[GuidanceEntry | GuidanceIndex] = (),
+    built_at: datetime | None = None,
+) -> IndexStats:
+    """Re-derive the retrieval index from every stored claim plus trusted guidance, replacing it atomically."""
+    return write_index(index_path, store.all_claims(), guidance, built_at=built_at)
+
+
+@dataclass(frozen=True)
+class EvalCase:
+    """A fixed query with the ids it must return and the stale ids it must never return."""
+
+    name: str
+    request: RetrievalRequest
+    expected_ids: frozenset[str]
+    stale_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class EvalCaseResult:
+    name: str
+    returned_ids: tuple[str, ...]
+    omitted: int
+    missed_ids: frozenset[str]
+    stale_hit_ids: frozenset[str]
+    latency_ms: float
+
+
+@dataclass(frozen=True)
+class EvalReport:
+    """Recall over expected ids, total stale hits, p95 retrieve latency, and whether every empty case stayed empty."""
+
+    cases: tuple[EvalCaseResult, ...]
+    recall: float
+    stale_hits: int
+    p95_ms: float
+    empty_ok: bool
+
+
+def evaluate(
+    cases: Sequence[EvalCase],
+    *,
+    index_path: Path | str,
+    store: KnowledgeStore,
+    registry: ProjectIdentityRegistry,
+    now: datetime | None = None,
+) -> EvalReport:
+    """Run each case through retrieve and score recall, stale hits, latency and empty cases."""
+    results: list[EvalCaseResult] = []
+    for case in cases:
+        started = time.perf_counter()
+        packet = retrieve(case.request, index_path=index_path, store=store, registry=registry, now=now)
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        returned = tuple(fact.ref_id for fact in packet.facts)
+        results.append(
+            EvalCaseResult(
+                name=case.name,
+                returned_ids=returned,
+                omitted=packet.omitted,
+                missed_ids=case.expected_ids.difference(returned),
+                stale_hit_ids=case.stale_ids.intersection(returned),
+                latency_ms=latency_ms,
+            )
+        )
+
+    expected_total = sum(len(case.expected_ids) for case in cases)
+    found = sum(len(case.expected_ids) - len(result.missed_ids) for case, result in zip(cases, results))
+    latencies = sorted(result.latency_ms for result in results)
+    p95_ms = latencies[math.ceil(0.95 * len(latencies)) - 1] if latencies else 0.0
+    return EvalReport(
+        cases=tuple(results),
+        recall=found / expected_total if expected_total else 1.0,
+        stale_hits=sum(len(result.stale_hit_ids) for result in results),
+        p95_ms=p95_ms,
+        empty_ok=all(
+            not result.returned_ids and result.omitted == 0
+            for case, result in zip(cases, results)
+            if not case.expected_ids
+        ),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m lib.knowledge_retrieval")
+    parser.add_argument("command", choices=("rebuild",))
+    parser.add_argument("--db", required=True)
+    parser.add_argument("--index", required=True)
+    args = parser.parse_args(argv)
+    try:
+        stats = rebuild_index(args.index, store=KnowledgeStore(args.db))
+    except (KnowledgeStoreError, KnowledgeMigrationError, sqlite3.DatabaseError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(f"rebuilt {stats.path}: {stats.claim_count} claims, {stats.guidance_count} guidance sections")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
