@@ -6,6 +6,7 @@ from decimal import Decimal
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -14,11 +15,13 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Literal
 
+from lib import harnesses
 from lib.eval_prompt_cost import ProviderUsage
 from lib.experiment_shadow import ModelDescriptor
-from lib.harness_env import harness_env, harness_environ
+from lib.harness_env import ApproverProfileExposed, harness_env, harness_environ
 from lib.review_calibration import VERDICTS
 from lib.reviewer_trial import Assessment, ReviewAdapter, ReviewRequest
+from lib.schema import MODEL_TOKEN
 
 if TYPE_CHECKING:
     from lib.orch_yml import Approvals
@@ -28,6 +31,28 @@ UsageCoverage = Literal["complete", "partial", "missing"]
 CostCoverage = Literal["reported", "missing"]
 
 _DEFAULT_COMMANDS: dict[HarnessName, tuple[str, ...]] = {"claude": ("claude",), "codex": ("codex",)}
+REQUIRED_FLAGS: dict[HarnessName, dict[str, str]] = {
+    "claude": {
+        "model": "--model",
+        "cost_ceiling": "--max-budget-usd",
+        "schema": "--json-schema",
+        "no_tools": "--tools",
+        "no_mcp": "--strict-mcp-config",
+        "no_persistence": "--no-session-persistence",
+        "no_slash": "--disable-slash-commands",
+        "no_settings": "--setting-sources",
+        "stream": "--output-format",
+    },
+    "codex": {
+        "model": "--model",
+        "cost_ceiling": "--max-budget-usd",
+        "schema": "--output-schema",
+        "sandbox": "--sandbox",
+        "cwd": "--cd",
+        "stream": "--json",
+        "no_repo": "--skip-git-repo-check",
+    },
+}
 _ENV_ALLOWLIST = frozenset({"PATH", "LANG", "TERM", "TZ", "HOME"})
 _DISPOSITION_KEYS = frozenset({"verdict", "summary", "findings"})
 _POLL_INTERVAL_SECONDS = 0.02
@@ -60,6 +85,7 @@ class ReviewWorkerConfig:
     timeout_seconds: float = 120.0
     reviewed: bool = False
     isolated: bool = False
+    kill_grace_seconds: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -82,9 +108,18 @@ class WorkerObservation:
 
 
 @dataclass(frozen=True)
+class BoundReport:
+    enforced: tuple[str, ...]
+    unmet: tuple[str, ...]
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
 class AdapterBuildResult:
     adapter: ReviewAdapter
     observations: Callable[[], tuple[WorkerObservation, ...]]
+    refused: tuple[str, ...] = ()
+    bounds: BoundReport | None = None
 
 
 def build_review_prompt(payload: str) -> str:
@@ -135,11 +170,13 @@ def build_claude_argv(command: Sequence[str], model_id: str, max_cost_usd: float
 
 def build_codex_argv(
     command: Sequence[str], model_id: str, cwd: str | os.PathLike[str], schema_path: str | os.PathLike[str],
+    max_cost_usd: float,
 ) -> list[str]:
     return [
         *command, "exec",
         "--json",
         "-m", model_id,
+        "--max-budget-usd", _format_usd(max_cost_usd),
         "-s", "read-only",
         "-C", str(cwd),
         "--skip-git-repo-check",
@@ -271,13 +308,15 @@ def parse_codex_stream(
 ) -> tuple[Disposition, ProviderUsage | None, UsageCoverage, float | None, CostCoverage]:
     last_message: str | None = None
     completed = False
+    model_seen = False
     usage_turns: list[dict[str, Any]] = []
     for event in _parse_jsonl(stdout):
-        if event.get("model") not in (None, expected_model_id):
-            raise ValueError("codex event model mismatch")
         item = event.get("item")
-        if isinstance(item, dict) and item.get("model") not in (None, expected_model_id):
-            raise ValueError("codex item model mismatch")
+        for source in (event, item):
+            if isinstance(source, dict) and source.get("model") is not None:
+                if source["model"] != expected_model_id:
+                    raise ValueError("codex stream model mismatch")
+                model_seen = True
         kind = event.get("type")
         if kind in ("turn.failed", "error") or event.get("is_error"):
             raise ValueError("codex stream reported an error")
@@ -295,6 +334,8 @@ def parse_codex_stream(
                 usage_turns.append(raw_usage)
     if not completed or last_message is None:
         raise ValueError("codex stream missing terminal completion or disposition")
+    if not model_seen:
+        raise ValueError("codex stream missing runtime model attestation")
     disposition = _parse_disposition(last_message)
     usage, usage_coverage = _merge_codex_usage(usage_turns)
     return disposition, usage, usage_coverage, None, "missing"
@@ -377,22 +418,86 @@ def _run_worker(
     return b"".join(stdout_chunks)
 
 
+def probe_worker_bounds(
+    harness: HarnessName, command: Sequence[str], *, env: Mapping[str, str], cwd: str,
+    timeout_seconds: float = 5.0,
+) -> BoundReport:
+    flags = REQUIRED_FLAGS[harness]
+    args = ["exec", "--help"] if harness == "codex" else ["--help"]
+    try:
+        stdout = _run_worker(
+            [*command, *args], prompt="", cwd=cwd, env=env,
+            cancel_event=threading.Event(), timeout_seconds=timeout_seconds,
+        )
+    except (OSError, ValueError) as exc:
+        return BoundReport((), tuple(flags), f"launch_blocked: {type(exc).__name__}")
+    help_text = stdout.decode("utf-8", errors="replace")
+    enforced = tuple(
+        name for name, flag in flags.items() if re.search(rf"(?<![\w-]){re.escape(flag)}(?![\w-])", help_text)
+    )
+    return BoundReport(enforced, tuple(name for name in flags if name not in enforced))
+
+
+def _preflight(config: ReviewWorkerConfig) -> tuple[str, ...]:
+    refused = []
+    if config.isolated is not True:
+        refused.append("isolation_required")
+    if config.reviewed is not True:
+        refused.append("unreviewed_config")
+    model = config.model
+    expected_family = "anthropic" if config.harness == "claude" else "openai"
+    cursor = harnesses.find("cursor")
+    if not isinstance(model.model_id, str) or not MODEL_TOKEN.fullmatch(model.model_id):
+        refused.append("model_invalid")
+    elif cursor is None or cursor.family_for_model(model.model_id) != expected_family:
+        refused.append("model_family_mismatch")
+    if model.paid is not False:
+        refused.append("paid_provider_disabled")
+    if model.available is not True:
+        refused.append("model_unavailable")
+    for name in ("max_cost_usd", "timeout_seconds", "kill_grace_seconds"):
+        try:
+            _positive_number(getattr(config, name), name)
+        except (ValueError, OverflowError):
+            refused.append(f"missing_limit:{name}")
+    try:
+        with tempfile.TemporaryDirectory(prefix="review-preflight-") as scratch:
+            build_worker_env(config.harness, scratch, account_home=config.account_home, approvals=config.approvals)
+    except ApproverProfileExposed:
+        refused.append("approver_profile_exposed")
+    except (OSError, ValueError) as exc:
+        refused.append(f"launch_blocked: {type(exc).__name__}")
+    return tuple(refused)
+
+
 def build_review_adapter(config: ReviewWorkerConfig) -> AdapterBuildResult:
     if config.harness not in _DEFAULT_COMMANDS:
         raise ValueError(f"unsupported review harness: {config.harness!r}")
-    _positive_number(config.timeout_seconds, "timeout_seconds")
     raw_command = _DEFAULT_COMMANDS[config.harness] if config.command is None else config.command
     if isinstance(raw_command, str) or not raw_command or any(not isinstance(p, str) or not p for p in raw_command):
         raise ValueError("command must be a non-empty sequence of non-empty strings")
     command = tuple(raw_command)
+    refused = _preflight(config)
+    bounds = None
+    if not refused:
+        with tempfile.TemporaryDirectory(prefix="review-probe-") as cwd:
+            env = build_worker_env(config.harness, cwd, account_home=config.account_home, approvals=config.approvals)
+            bounds = probe_worker_bounds(config.harness, command, env=env, cwd=cwd)
+        if bounds.reason:
+            refused = (bounds.reason,)
+        refused += tuple(f"unmet_bound:{name}" for name in bounds.unmet)
 
     lock = threading.Lock()
     recorded: list[WorkerObservation] = []
 
     def review(request: ReviewRequest) -> Assessment:
+        if refused:
+            raise PermissionError(f"review worker refused: {refused}")
         if request.model_id != config.model.model_id:
             raise ValueError("review request model mismatch")
         _positive_number(request.max_cost_usd, "max_cost_usd")
+        if config.max_cost_usd is None or request.max_cost_usd > config.max_cost_usd:
+            raise ValueError("review request exceeds configured cost ceiling")
         prompt = build_review_prompt(request.payload)
         started = time.monotonic()
         scratch_root = tempfile.mkdtemp(prefix="review-worker-")
@@ -413,7 +518,7 @@ def build_review_adapter(config: ReviewWorkerConfig) -> AdapterBuildResult:
                 with open(schema_path, "w", encoding="utf-8") as handle:
                     json.dump(REVIEW_RESPONSE_SCHEMA, handle, sort_keys=True)
                 os.chmod(schema_path, 0o600)
-                argv = build_codex_argv(command, request.model_id, cwd, schema_path)
+                argv = build_codex_argv(command, request.model_id, cwd, schema_path, request.max_cost_usd)
             stdout = _run_worker(
                 argv, prompt=prompt, cwd=cwd, env=env,
                 cancel_event=request.cancel_event, timeout_seconds=config.timeout_seconds,
@@ -436,9 +541,9 @@ def build_review_adapter(config: ReviewWorkerConfig) -> AdapterBuildResult:
         with lock:
             return tuple(recorded)
 
-    enabled = bool(config.reviewed and config.isolated)
+    enabled = not refused
     adapter = ReviewAdapter(
         harness=config.harness, model=config.model, review=review,
         max_cost_usd=config.max_cost_usd, reviewed=enabled, isolated=enabled,
     )
-    return AdapterBuildResult(adapter=adapter, observations=observations)
+    return AdapterBuildResult(adapter=adapter, observations=observations, refused=refused, bounds=bounds)
