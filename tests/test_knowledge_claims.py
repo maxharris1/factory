@@ -802,3 +802,378 @@ def test_lower_authorities_never_override_approved_intent():
         claim_id("c-inf"),
     }
 
+
+def test_reverse_superseded_by_cannot_let_code_observation_or_foreign_claim_override_intent():
+    reg = _registry()
+    alpha = project_id("proj-alpha")
+    beta = project_id("proj-beta")
+    query = ClaimResolutionQuery(requester_repo="acme/web")
+
+    ai_p1 = _claim(
+        "ai",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="auth.session_timeout",
+        statement="Session timeout must be 15 minutes.",
+        authority=ClaimAuthority.APPROVED_INTENT,
+        state=ClaimState.SUPERSEDED,
+        superseded_by=claim_id("obs"),
+        recorded_at=T0,
+    )
+    obs_proj = _claim(
+        "obs",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="auth.session_timeout",
+        statement="Code sets 60 minutes.",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        actor="claude-bot",
+        recorded_at=T1,
+    )
+    res_p1 = resolve_claims([ai_p1, obs_proj], registry=reg, query=query, now=T2)
+    assert res_p1.effective_for("auth.session_timeout") == ai_p1
+    assert [c.claim_id for c in res_p1.active] == [claim_id("ai")]
+    assert res_p1.superseded == ()
+    assert [w.claim.claim_id for w in res_p1.overridden] == [claim_id("obs")]
+
+    obs_sub = _claim(
+        "obs",
+        scope=ClaimScope.for_subsystem(alpha, "lib/auth"),
+        claim_key="auth.session_timeout",
+        statement="Code sets 60 minutes.",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        actor="claude-bot",
+        recorded_at=T1,
+    )
+    res_p1_sub_out = resolve_claims([ai_p1, obs_sub], registry=reg, query=query, now=T2)
+    assert res_p1_sub_out.effective_for("auth.session_timeout") == ai_p1
+    assert [c.claim_id for c in res_p1_sub_out.active] == [claim_id("ai")]
+    assert res_p1_sub_out.superseded == ()
+    assert [w.claim.claim_id for w in res_p1_sub_out.foreign] == [claim_id("obs")]
+
+    res_p1_sub_in = resolve_claims(
+        [ai_p1, obs_sub],
+        registry=reg,
+        query=ClaimResolutionQuery(requester_repo="acme/web", subsystems=("lib/auth",)),
+        now=T2,
+    )
+    assert res_p1_sub_in.effective_for("auth.session_timeout") == ai_p1
+    assert [c.claim_id for c in res_p1_sub_in.active] == [claim_id("ai")]
+    assert res_p1_sub_in.superseded == ()
+    assert [w.claim.claim_id for w in res_p1_sub_in.overridden] == [claim_id("obs")]
+
+    obs_p2 = _claim(
+        "obs",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="auth.session_timeout",
+        statement="Code sets 60 minutes.",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        actor="claude-bot",
+        recorded_at=T1,
+        supersedes=(claim_id("ai"),),
+    )
+    res_p2 = resolve_claims([ai_p1, obs_p2], registry=reg, query=query, now=T2)
+    assert res_p2.effective_for("auth.session_timeout") == ai_p1
+    assert [c.claim_id for c in res_p2.active] == [claim_id("ai")]
+    assert res_p2.superseded == ()
+    assert [w.claim.claim_id for w in res_p2.overridden] == [claim_id("obs")]
+
+    ai_p3 = _claim(
+        "ai",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="auth.session_timeout",
+        statement="Session timeout must be 15 minutes.",
+        authority=ClaimAuthority.APPROVED_INTENT,
+        state=ClaimState.SUPERSEDED,
+        superseded_by=claim_id("beta-claim"),
+        recorded_at=T0,
+    )
+    beta_claim = _claim(
+        "beta-claim",
+        scope=ClaimScope.for_project(beta),
+        claim_key="auth.session_timeout",
+        statement="Beta timeout is 5 minutes.",
+        authority=ClaimAuthority.APPROVED_INTENT,
+        recorded_at=T1,
+    )
+    res_p3 = resolve_claims([ai_p3, beta_claim], registry=reg, query=query, now=T2)
+    assert res_p3.effective_for("auth.session_timeout") == ai_p3
+    assert [c.claim_id for c in res_p3.active] == [claim_id("ai")]
+    assert res_p3.superseded == ()
+    assert [w.claim.claim_id for w in res_p3.foreign] == [claim_id("beta-claim")]
+
+
+def test_reverse_superseded_by_validates_scope_lifecycle_cycles_and_valid_links():
+    reg = _registry()
+    alpha = project_id("proj-alpha")
+    query = ClaimResolutionQuery(requester_repo="acme/web", subsystems=("lib/auth",))
+
+    ai_narrow = _claim(
+        "ai-narrow",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.narrow",
+        statement="Project timeout is 15m.",
+        state=ClaimState.SUPERSEDED,
+        superseded_by=claim_id("sub-intent"),
+        recorded_at=T0,
+    )
+    sub_intent = _claim(
+        "sub-intent",
+        scope=ClaimScope.for_subsystem(alpha, "lib/auth"),
+        claim_key="k.narrow",
+        statement="Subsystem timeout is 30m.",
+        recorded_at=T1,
+    )
+    res_narrow = resolve_claims([ai_narrow, sub_intent], registry=reg, query=query, now=T2)
+    assert res_narrow.superseded == ()
+    assert {w.claim.claim_id for w in res_narrow.conflicting} == {
+        claim_id("ai-narrow"),
+        claim_id("sub-intent"),
+    }
+
+    ai_rev = _claim(
+        "ai-rev",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.rev",
+        statement="Keep policy.",
+        state=ClaimState.SUPERSEDED,
+        superseded_by=claim_id("rev-sup"),
+        recorded_at=T0,
+    )
+    rev_sup = _claim(
+        "rev-sup",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.rev",
+        statement="Retracted policy.",
+        state=ClaimState.REVOKED,
+        recorded_at=T1,
+    )
+    ai_missing = _claim(
+        "ai-missing",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.missing",
+        statement="Still valid.",
+        state=ClaimState.SUPERSEDED,
+        superseded_by=claim_id("ghost-claim"),
+        recorded_at=T0,
+    )
+    global_intent = _claim(
+        "global-intent",
+        scope=ClaimScope.for_global(),
+        claim_key="k.global",
+        statement="Global rule.",
+        recorded_at=T0,
+    )
+    invalid_sup = _claim(
+        "invalid-sup",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.over",
+        statement="Invalid superseder.",
+        supersedes=(global_intent.claim_id,),
+        recorded_at=T1,
+    )
+    ai_over = _claim(
+        "ai-over",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.over",
+        statement="Must survive invalid superseder.",
+        state=ClaimState.SUPERSEDED,
+        superseded_by=invalid_sup.claim_id,
+        recorded_at=T0,
+    )
+    res_guards = resolve_claims(
+        [ai_rev, rev_sup, ai_missing, global_intent, invalid_sup, ai_over],
+        registry=reg,
+        query=query,
+        now=T2,
+    )
+    assert {c.claim_id for c in res_guards.active} == {
+        claim_id("ai-rev"),
+        claim_id("ai-missing"),
+        claim_id("global-intent"),
+        claim_id("ai-over"),
+    }
+    assert res_guards.superseded == ()
+    assert [w.claim.claim_id for w in res_guards.revoked] == [claim_id("rev-sup")]
+    assert [w.claim.claim_id for w in res_guards.overridden] == [claim_id("invalid-sup")]
+
+    rev_cyc_a = _claim(
+        "rev-cyc-a",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.revcyc",
+        statement="A",
+        state=ClaimState.SUPERSEDED,
+        superseded_by=claim_id("rev-cyc-b"),
+    )
+    rev_cyc_b = _claim(
+        "rev-cyc-b",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.revcyc",
+        statement="B",
+        state=ClaimState.SUPERSEDED,
+        superseded_by=claim_id("rev-cyc-a"),
+    )
+    rev_cyc_victim = _claim(
+        "rev-cyc-victim",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.victim",
+        statement="Survives cycle superseder.",
+        state=ClaimState.SUPERSEDED,
+        superseded_by=claim_id("rev-cyc-a"),
+    )
+    mix_a = _claim(
+        "mix-a",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.mixcyc",
+        statement="M1",
+        supersedes=(claim_id("mix-b"),),
+        state=ClaimState.SUPERSEDED,
+        superseded_by=claim_id("mix-c"),
+    )
+    mix_b = _claim(
+        "mix-b",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.mixcyc",
+        statement="M2",
+        supersedes=(claim_id("mix-c"),),
+    )
+    mix_c = _claim(
+        "mix-c",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.mixcyc",
+        statement="M3",
+    )
+    res_cycles = resolve_claims(
+        [rev_cyc_a, rev_cyc_b, rev_cyc_victim, mix_a, mix_b, mix_c],
+        registry=reg,
+        query=query,
+        now=T2,
+    )
+    assert [c.claim_id for c in res_cycles.active] == [claim_id("rev-cyc-victim")]
+    assert {w.claim.claim_id for w in res_cycles.conflicting} == {
+        claim_id("rev-cyc-a"),
+        claim_id("rev-cyc-b"),
+        claim_id("mix-a"),
+        claim_id("mix-b"),
+        claim_id("mix-c"),
+    }
+    assert all(w.detail == "supersession-cycle" for w in res_cycles.conflicting)
+    assert res_cycles.superseded == ()
+
+    old_valid = _claim(
+        "old-valid",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.valid",
+        statement="v1",
+        state=ClaimState.SUPERSEDED,
+        superseded_by=claim_id("new-valid"),
+        recorded_at=T0,
+    )
+    new_valid = _claim(
+        "new-valid",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.valid",
+        statement="v2",
+        recorded_at=T1,
+    )
+    old_mixed_sup = _claim(
+        "old-mixed",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.mixed",
+        statement="v1",
+        state=ClaimState.SUPERSEDED,
+        superseded_by=claim_id("obs-mixed"),
+        recorded_at=T0,
+    )
+    obs_mixed = _claim(
+        "obs-mixed",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.mixed",
+        statement="code says v0",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        recorded_at=T1,
+    )
+    new_mixed = _claim(
+        "new-mixed",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.mixed",
+        statement="v2",
+        supersedes=(old_mixed_sup.claim_id,),
+        recorded_at=T1,
+    )
+    res_valid = resolve_claims(
+        [old_valid, new_valid, old_mixed_sup, obs_mixed, new_mixed],
+        registry=reg,
+        query=query,
+        now=T2,
+    )
+    assert {c.claim_id for c in res_valid.active} == {claim_id("new-valid"), claim_id("new-mixed")}
+    sup_by_id = {w.claim.claim_id: w.related_claim_ids for w in res_valid.superseded}
+    assert sup_by_id == {
+        claim_id("old-valid"): (claim_id("new-valid"),),
+        claim_id("old-mixed"): (claim_id("new-mixed"),),
+    }
+    assert [w.claim.claim_id for w in res_valid.overridden] == [claim_id("obs-mixed")]
+
+
+def test_code_observation_blocked_when_higher_authority_is_conflicting():
+    reg = _registry()
+    alpha = project_id("proj-alpha")
+    query = ClaimResolutionQuery(requester_repo="acme/web")
+
+    explicit_intent = _claim(
+        "intent-conf",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.explicit",
+        statement="Timeout is 15m.",
+        state=ClaimState.CONFLICTING,
+        recorded_at=T0,
+    )
+    obs_explicit = _claim(
+        "obs-explicit",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.explicit",
+        statement="Code sets 60m.",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        recorded_at=T1,
+    )
+
+    cyc_intent_a = _claim(
+        "cyc-a",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.cyc",
+        statement="Timeout is 15m.",
+        supersedes=(claim_id("cyc-b"),),
+        recorded_at=T0,
+    )
+    cyc_intent_b = _claim(
+        "cyc-b",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.cyc",
+        statement="Timeout is 30m.",
+        supersedes=(claim_id("cyc-a"),),
+        recorded_at=T1,
+    )
+    obs_cyc = _claim(
+        "obs-cyc",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="k.cyc",
+        statement="Code sets 60m.",
+        authority=ClaimAuthority.CODE_OBSERVATION,
+        recorded_at=T1,
+    )
+
+    res = resolve_claims(
+        [explicit_intent, obs_explicit, cyc_intent_a, cyc_intent_b, obs_cyc],
+        registry=reg,
+        query=query,
+        now=T2,
+    )
+    assert res.active == ()
+    assert res.effective_for("k.explicit") is None
+    assert res.effective_for("k.cyc") is None
+    conf_by_id = {w.claim.claim_id: w for w in res.conflicting}
+    assert conf_by_id[claim_id("obs-explicit")].detail == "blocked-by-higher-authority-conflict"
+    assert conf_by_id[claim_id("obs-explicit")].related_claim_ids == (claim_id("intent-conf"),)
+    assert conf_by_id[claim_id("obs-cyc")].detail == "blocked-by-higher-authority-conflict"
+    assert conf_by_id[claim_id("obs-cyc")].related_claim_ids == (claim_id("cyc-a"), claim_id("cyc-b"))
+
+

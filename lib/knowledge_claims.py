@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Literal, NewType
+from typing import TYPE_CHECKING, Literal, NewType, get_args
 
 from lib.project_identity import (
     InvalidProjectIdError,
@@ -51,30 +51,9 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _TEXT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _WHITESPACE = re.compile(r"\s+")
 
-_VALID_SCOPE_KINDS = frozenset({"global", "personal", "project", "subsystem", "initiative", "ticket"})
-_VALID_SOURCE_KINDS = frozenset(
-    {
-        "approved_doc",
-        "human_decision",
-        "ticket_decision",
-        "test_proof",
-        "qa_evidence",
-        "code_observation",
-        "agent_inference",
-    }
-)
-_VALID_EVIDENCE_KINDS = frozenset(
-    {
-        "commit",
-        "file_span",
-        "test_run",
-        "qa_artifact",
-        "pr_comment",
-        "issue_comment",
-        "document_section",
-        "decision_record",
-    }
-)
+_VALID_SCOPE_KINDS = frozenset(get_args(ScopeKind))
+_VALID_SOURCE_KINDS = frozenset(get_args(SourceKind))
+_VALID_EVIDENCE_KINDS = frozenset(get_args(EvidenceKind))
 _SCOPE_ORDER: dict[ScopeKind, int] = {
     "global": 0,
     "project": 1,
@@ -971,22 +950,38 @@ def resolve_claims(
             )
         )
 
+    for cid, claim in in_scope.items():
+        if cid in invalid_superseders or claim.superseded_by is None:
+            continue
+        superseder = in_scope.get(claim.superseded_by)
+        if superseder is None or superseder.claim_id in invalid_superseders:
+            continue
+        ok, _ = can_supersede(superseder, claim)
+        if not ok:
+            continue
+        if cid not in valid_edges[superseder.claim_id]:
+            valid_edges[superseder.claim_id].append(cid)
+
     active_graph = {
         cid: tuple(targets) for cid, targets in valid_edges.items() if cid not in invalid_superseders
     }
     cycle_nodes = _find_cycle_nodes(active_graph)
+    conflicting_by_key: dict[str, list[KnowledgeClaim]] = {}
     if cycle_nodes:
         sorted_cycle = tuple(sorted(cycle_nodes))
         for cid in sorted_cycle:
             others = tuple(other for other in sorted_cycle if other != cid)
+            cycle_claim = in_scope[cid]
             withheld.append(
                 WithheldClaim(
-                    claim=in_scope[cid],
+                    claim=cycle_claim,
                     reason=WithheldReason.CONFLICTING,
                     detail="supersession-cycle",
                     related_claim_ids=others,
                 )
             )
+            if not cycle_claim.is_expired(eval_at):
+                conflicting_by_key.setdefault(cycle_claim.claim_key, []).append(cycle_claim)
 
     superseded_by_map: dict[ClaimId, list[ClaimId]] = {}
     for cid, targets in active_graph.items():
@@ -1000,10 +995,8 @@ def resolve_claims(
     for cid, claim in in_scope.items():
         if cid in invalid_superseders or cid in cycle_nodes:
             continue
-        superseders = list(superseded_by_map.get(cid, ()))
-        if claim.superseded_by is not None and claim.superseded_by not in superseders:
-            superseders.append(claim.superseded_by)
-        if claim.state is ClaimState.SUPERSEDED or superseders:
+        superseders = superseded_by_map.get(cid, ())
+        if superseders:
             withheld.append(
                 WithheldClaim(
                     claim=claim,
@@ -1030,6 +1023,7 @@ def resolve_claims(
                     detail="explicitly-conflicting",
                 )
             )
+            conflicting_by_key.setdefault(claim.claim_key, []).append(claim)
             continue
         remaining.append(claim)
 
@@ -1038,7 +1032,30 @@ def resolve_claims(
         by_key.setdefault(claim.claim_key, []).append(claim)
 
     active: list[KnowledgeClaim] = []
-    for group in by_key.values():
+    for key, group in by_key.items():
+        prior_conflicts = conflicting_by_key.get(key, ())
+        if prior_conflicts:
+            max_conflict_rank = max(item.authority.rank for item in prior_conflicts)
+            blocker_ids = tuple(
+                sorted(item.claim_id for item in prior_conflicts if item.authority.rank == max_conflict_rank)
+            )
+            unblocked: list[KnowledgeClaim] = []
+            for item in group:
+                if item.authority.rank < max_conflict_rank:
+                    withheld.append(
+                        WithheldClaim(
+                            claim=item,
+                            reason=WithheldReason.CONFLICTING,
+                            detail="blocked-by-higher-authority-conflict",
+                            related_claim_ids=blocker_ids,
+                        )
+                    )
+                else:
+                    unblocked.append(item)
+            group = unblocked
+            if not group:
+                continue
+
         max_rank = max(item.authority.rank for item in group)
         top = [item for item in group if item.authority.rank == max_rank]
         lower = [item for item in group if item.authority.rank < max_rank]
