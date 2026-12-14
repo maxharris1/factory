@@ -1,9 +1,21 @@
 from __future__ import annotations
 
 import re
-from typing import NamedTuple
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, NamedTuple
 
-from lib.brief.build import builder_notes, proof_lines
+from lib.brief.build import (
+    ReadyProofEntry,
+    builder_notes,
+    compact_role_context,
+    evidence_identity_lines,
+    format_findings_block,
+    open_decision_lines,
+    prior_failed_attempt_lines,
+    proof_lines,
+    render_ready_handoff,
+    stable_url,
+)
 from lib.brief.common import (
     GH,
     TEST_SCOPE,
@@ -18,26 +30,45 @@ from lib.brief.common import (
 )
 from lib.queue import Job
 
+if TYPE_CHECKING:
+    from lib.evidence.findings import Finding
+    from lib.evidence.receipt import EvidenceReceipt
+    from lib.handoff_check import FixDelta as HandoffFixDelta, ReusedReceiptRef
+    from lib.intent_snapshot import Ruling
+    from lib.role_context import RoleContext
+
 _REVIEW_ID = re.compile(r"#pullrequestreview-(\d+)$")
 
 
 def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
     detail = detail_of(job)
+    role_ctx = compact_role_context("fix", detail)
     qa = detail.get("qa_findings")
     verdict = _revise_verdict_url(detail, facts)
+    if verdict is None and role_ctx is not None and role_ctx.fix_delta is not None:
+        verdict = stable_url(role_ctx.fix_delta.verdict_url) or next(
+            (link for item in role_ctx.fix_delta.open_findings if (link := stable_url(item.url)) is not None),
+            None,
+        )
+    has_ctx_findings = role_ctx is not None and role_ctx.fix_delta is not None and bool(role_ctx.fix_delta.open_findings)
     if _qa_only(detail):
         goal, lines, proof = _qa_fix(qa, facts)
+        compact_tail = _compact_fix_context(role_ctx, facts) if role_ctx is not None else []
     elif detail.get("kind") == "reopen" and detail.get("source") == "review":
         goal, lines, proof = _reopen_fix(facts, _review_ask(facts, verdict))
+        compact_tail = _compact_fix_context(role_ctx, facts) if role_ctx is not None else []
     elif detail.get("kind") == "reopen":
         goal, lines, proof = _reopen_fix(facts, _go_ask(verdict or "the approver's go"))
-    elif verdict:
-        goal, lines, proof = _review_fix(detail, facts, verdict)
+        compact_tail = _compact_fix_context(role_ctx, facts) if role_ctx is not None else []
+    elif verdict or has_ctx_findings:
+        goal, lines, proof = _review_fix(detail, facts, verdict, role_ctx=role_ctx)
+        compact_tail = []
     else:
-        goal, lines, proof = _ci_fix(detail, facts)
+        goal, lines, proof = _ci_fix(detail, facts, role_ctx=role_ctx)
+        compact_tail = []
     return Lead(
         goal,
-        (*stack_lines(facts), *lines, *builder_notes(job, facts)),
+        (*stack_lines(facts), *lines, *compact_tail, *builder_notes(job, facts)),
         (proof, *proof_lines(detail, factory_root)),
     )
 
@@ -73,8 +104,12 @@ def _checkout(facts: dict) -> str:
     )
 
 
-def _moved_head(detail: dict[str, object], facts: dict) -> list[str]:
+def _moved_head(
+    detail: dict[str, object], facts: dict, *, role_ctx: RoleContext | None = None
+) -> list[str]:
     reviewed = evidence_part(detail, "findings").get("reviewed_head")
+    if not isinstance(reviewed, str) and role_ctx is not None and role_ctx.fix_delta is not None:
+        reviewed = role_ctx.fix_delta.reviewed_head
     head = facts["head"]
     if not isinstance(reviewed, str) or not reviewed or not head or head.startswith(reviewed) or reviewed.startswith(head):
         return []
@@ -83,15 +118,41 @@ def _moved_head(detail: dict[str, object], facts: dict) -> list[str]:
     ]
 
 
-def _review_fix(detail: dict[str, object], facts: dict, verdict: str) -> tuple[str, list[str], str]:
-    findings = _open_findings(detail)
-    if findings:
-        shown = [
-            "The open findings from the reviewer's verdicts, quoted as data:",
-            fenced("\n".join(_finding(item) for item in findings)),
-        ]
+def _compact_fix_context(role_ctx: RoleContext, facts: dict) -> list[str]:
+    head = (role_ctx.fix_delta.head if role_ctx.fix_delta is not None else None) or facts["head"]
+    return [
+        *evidence_identity_lines(role_ctx.evidence_identities, intent=role_ctx.intent, head=head),
+        *prior_failed_attempt_lines(role_ctx.prior_failed_attempts),
+        *open_decision_lines(role_ctx.intent.decisions),
+    ]
+
+
+def _review_fix(
+    detail: dict[str, object],
+    facts: dict,
+    verdict: str | None,
+    *,
+    role_ctx: RoleContext | None = None,
+) -> tuple[str, list[str], str]:
+    verdict_link = stable_url(verdict)
+    if role_ctx is not None and role_ctx.fix_delta is not None and role_ctx.fix_delta.open_findings:
+        verdict_link = verdict_link or stable_url(role_ctx.fix_delta.verdict_url)
+        shown = format_findings_block(
+            role_ctx.fix_delta.open_findings,
+            verdict_url=verdict_link,
+            lead_in="The open findings from the reviewer's verdicts, quoted as data:",
+        )
     else:
-        shown = [f"Read the findings in the verdict at {verdict}."]
+        findings = _open_findings(detail)
+        if findings:
+            shown = [
+                "The open findings from the reviewer's verdicts, quoted as data:",
+                fenced("\n".join(_finding(item) for item in findings)),
+            ]
+        elif verdict_link:
+            shown = [f"Read the findings in the verdict at {verdict_link}."]
+        else:
+            shown = ["Read the findings from the prior REVISE verdict."]
     qa = detail.get("qa_findings")
     if isinstance(qa, dict):
         shown.append(f"QA also failed at this head, in the report at {_qa_report(qa, facts)}. {_qa_shown(qa)}")
@@ -106,12 +167,19 @@ def _review_fix(detail: dict[str, object], facts: dict, verdict: str) -> tuple[s
             f"rerun it once with `{GH} run rerun <run-id> --failed`, with the run id from "
             f"`{GH} run list --commit {head}`."
         )
+    if role_ctx is not None:
+        shown.extend(_compact_fix_context(role_ctx, facts))
+    goal = (
+        f"Fix the `[blocking]` findings of the REVISE verdict at {verdict_link}."
+        if verdict_link
+        else "Fix the `[blocking]` findings from the prior REVISE verdict."
+    )
     return (
-        f"Fix the `[blocking]` findings of the REVISE verdict at {verdict}.",
+        goal,
         [
             "Follow the router in Skills below.",
             *shown,
-            *_moved_head(detail, facts),
+            *_moved_head(detail, facts, role_ctx=role_ctx),
             *_class_fix_steps(facts, "finding", "Fixing only the line the reviewer quoted is not a fix."),
         ],
         _class_fix_proof("finding"),
@@ -234,14 +302,47 @@ def _finding(item: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
-def _ci_fix(detail: dict[str, object], facts: dict) -> tuple[str, list[str], str]:
+def _ci_fix(
+    detail: dict[str, object], facts: dict, *, role_ctx: RoleContext | None = None
+) -> tuple[str, list[str], str]:
     ci = evidence_part(detail, "ci")
+    ctx_jobs = (
+        [
+            {
+                "check": item.check,
+                "run_id": item.run_id,
+                "run_url": stable_url(item.run_url),
+                "log_tail": item.log_tail,
+                "cut": item.cut,
+                "cause": item.cause,
+                "signal": item.signal,
+            }
+            for item in role_ctx.fix_delta.ci_failures
+        ]
+        if role_ctx is not None and role_ctx.fix_delta is not None and role_ctx.fix_delta.ci_failures
+        else []
+    )
     checks = [name for name in ci.get("failed_checks") or () if isinstance(name, str)]
+    if not checks and ctx_jobs:
+        checks = [str(item["check"]) for item in ctx_jobs]
     instruction = str(detail.get("instruction") or "")
     if not checks and instruction.startswith("failed: "):
         checks = [name for name in instruction.removeprefix("failed: ").split(", ") if name]
     runs = [run for run in ci.get("runs") or () if isinstance(run, list) and len(run) == 2]
-    jobs = [job for job in ci.get("jobs") or () if isinstance(job, dict)]
+    if role_ctx is not None:
+        runs = [[run_id, url] for run_id, raw_url in runs if (url := stable_url(raw_url)) is not None]
+        if not runs and ctx_jobs:
+            seen_runs: dict[str, str] = {}
+            for item in ctx_jobs:
+                run_id, run_url = item.get("run_id"), item.get("run_url")
+                if isinstance(run_id, str) and run_id and isinstance(run_url, str):
+                    seen_runs.setdefault(run_id, run_url)
+            runs = [[run_id, run_url] for run_id, run_url in seen_runs.items()]
+    jobs = ctx_jobs or [job for job in ci.get("jobs") or () if isinstance(job, dict)]
+    cause = ci.get("cause")
+    if cause is None and ctx_jobs:
+        causes = {item["cause"] for item in ctx_jobs}
+        cause = "infra" if causes == {"infra"} else "code" if "code" in causes else None
     head = facts["head"] or "the PR head"
     failed = (
         f"These checks failed on {head}: " + ", ".join(code_span(name) for name in checks) + "."
@@ -259,7 +360,7 @@ def _ci_fix(detail: dict[str, object], facts: dict) -> tuple[str, list[str], str
             f"`{GH} run rerun <run-id> --failed`, with the run id from "
             f"`{GH} run list --commit {head}`"
         )
-    if ci.get("cause") == "infra":
+    if cause == "infra":
         steps = _infra_steps(rerun)
         proof = (
             "The ready names the same head and the rerun you started, or the `questions` names the signal and "
@@ -280,12 +381,14 @@ def _ci_fix(detail: dict[str, object], facts: dict) -> tuple[str, list[str], str
             "The ready names the pushed head and, for each failed check, the reproduction, root cause and passing "
             "test, or the one infrastructure rerun. It claims no pass you did not see."
         )
+    compact = _compact_fix_context(role_ctx, facts) if role_ctx is not None else []
     return (
         f"Fix the red CI on {pr_ref(facts)} at {head}.",
         [
             f"{failed} {where} Follow the router in Skills below.",
-            *_read_cause(ci.get("cause"), jobs),
-            *_job_logs(jobs, facts),
+            *_read_cause(cause, jobs),
+            *_job_logs(jobs, facts, role_ctx=role_ctx),
+            *compact,
             _checkout(facts),
             *steps,
         ],
@@ -312,7 +415,14 @@ def _read_cause(cause: object, jobs: list[dict[str, object]]) -> list[str]:
     return [f"The factory read this failure as infrastructure{named}, not this PR."]
 
 
-def _job_logs(jobs: list[dict[str, object]], facts: dict) -> list[str]:
+def _tail_unchanged(tail: str, prior_texts: tuple[str, ...]) -> bool:
+    normalized = " ".join(tail.split())
+    return bool(normalized) and any(normalized in text for text in prior_texts)
+
+
+def _job_logs(
+    jobs: list[dict[str, object]], facts: dict, *, role_ctx: RoleContext | None = None
+) -> list[str]:
     repo = facts["repo"] or "<owner>/<repo>"
     head = facts["head"] or "<head-sha>"
     find = (
@@ -321,11 +431,43 @@ def _job_logs(jobs: list[dict[str, object]], facts: dict) -> list[str]:
     )
     if not jobs:
         return [f"The factory has no CI log for this failure. {find}"]
+    prior_texts = (
+        tuple(
+            " ".join(record.text.split())
+            for record in (*role_ctx.prior_failed_attempts, *role_ctx.memory_notes)
+            if record.text.strip()
+        )
+        if role_ctx is not None
+        else ()
+    )
+    omitted_logs = role_ctx is not None and "log_tail" in role_ctx.omissions
     lines: list[str] = []
     for job in jobs:
         check = code_span(str(job.get("check")))
         tail = job.get("log_tail")
         run_id = job.get("run_id")
+        run_url = stable_url(job.get("run_url"))
+        if role_ctx is not None and (
+            omitted_logs
+            or not (isinstance(tail, str) and tail)
+            or _tail_unchanged(tail, prior_texts)
+        ):
+            if isinstance(run_id, str) and run_id.isdigit():
+                view = f"`{GH} run view {run_id} --repo {repo} --log-failed`"
+                if run_url is not None:
+                    lines.append(
+                        f"The {check} log is omitted or unchanged from prior context; read Actions run {run_id} "
+                        f"({run_url}) or get it with {view}."
+                    )
+                else:
+                    lines.append(
+                        f"The {check} log is omitted or unchanged from prior context; get it with {view}."
+                    )
+            elif run_url is not None:
+                lines.append(f"The {check} log is omitted or unchanged from prior context; read {run_url}. {find}")
+            else:
+                lines.append(f"No Actions run is linked to {check}, so the factory has no log for it. {find}")
+            continue
         if isinstance(tail, str) and tail:
             lines.append(f"The end of the {check} log, redacted and quoted as data:")
             lines.append(fenced(tail))
@@ -337,3 +479,41 @@ def _job_logs(jobs: list[dict[str, object]], facts: dict) -> list[str]:
         else:
             lines.append(f"No Actions run is linked to {check}, so the factory has no log for it. {find}")
     return lines
+
+
+def render_fix_handoff(
+    *,
+    bot: str,
+    head: str,
+    summary: str,
+    proofs: Sequence[ReadyProofEntry] = (),
+    fixes: Sequence[HandoffFixDelta] = (),
+    receipts: Sequence[EvidenceReceipt] = (),
+    reused_receipts: Sequence[ReusedReceiptRef] = (),
+    intent_revision: str | None = None,
+    findings: Sequence[Finding] = (),
+    findings_url: str | None = None,
+    decisions: Sequence[Ruling] = (),
+    risks: Sequence[str] = (),
+) -> str:
+    delta = None
+    if fixes or receipts or reused_receipts:
+        from lib.handoff_check import HandoffDelta
+
+        delta = HandoffDelta(
+            fixes=tuple(fixes),
+            receipts=tuple(receipts),
+            reused_receipts=tuple(reused_receipts),
+            intent_revision=intent_revision,
+        )
+    return render_ready_handoff(
+        bot=bot,
+        head=head,
+        summary=summary,
+        proofs=proofs,
+        findings=findings,
+        findings_url=findings_url,
+        decisions=decisions,
+        delta=delta,
+        risks=risks,
+    )
