@@ -113,7 +113,7 @@ def test_dispatch_gives_every_harness_the_same_permitted_facts(tmp_path, knowled
 def test_qa_lanes_get_the_same_permitted_facts_without_the_verdict(tmp_path, knowledge):
     dispatcher, _ = setup(tmp_path)
     dispatcher.knowledge = lambda _ticket: KnowledgeSources(**{k: knowledge[k] for k in SOURCE_FIELDS})
-    selected = dispatcher.qa_knowledge(_alpha_ticket())
+    selected = dispatcher._qa_knowledge(_alpha_ticket())
     assert "c-proof" in ids(selected) and selected.withheld == 1
     raw = json.loads(json.dumps(role_context.knowledge_record(selected)))
     detail = qa_cloud.Detail.of({
@@ -131,7 +131,7 @@ def test_qa_job_detail_carries_the_selected_facts(tmp_path, knowledge):
 
     selected = select_knowledge("qa", **knowledge)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(Dispatcher, "qa_knowledge", lambda self, _ticket: selected, raising=False)
+        patch.setattr(Dispatcher, "_qa_knowledge", lambda self, _ticket: selected, raising=False)
         job = _qa_job(tmp_path, _brief_with_refs())
     assert role_context.read_knowledge(job["knowledge"]) == selected
 
@@ -207,7 +207,8 @@ def test_untrusted_fallback_sources_are_never_injected(knowledge, tmp_path):
 
 def test_knowledge_never_displaces_required_context(facts, knowledge):  # noqa: F811
     base = build_role_context("fix", facts)
-    budget = len(role_context._encoded(base)) + 40
+    floor = replace(base, knowledge=select_knowledge("fix", **knowledge, max_bytes=0))
+    budget = len(role_context._encoded(replace(floor, truncated=True, omissions=("knowledge",))))
     fix = inject_knowledge(base, **knowledge, max_bytes=budget)
     assert fix.fix_delta == base.fix_delta and fix.intent == base.intent
     assert ids(fix.knowledge) == {REQUIRED.anchor: "required-policy"}
@@ -218,6 +219,10 @@ def test_knowledge_never_displaces_required_context(facts, knowledge):  # noqa: 
     assert ids(later.knowledge) == {REQUIRED.anchor: "required-policy"}
     assert "knowledge" in later.omissions and later.knowledge.omitted == 3
     assert later.fix_delta == base.fix_delta
+
+    tight = inject_knowledge(base, **knowledge, max_bytes=len(role_context._encoded(floor)) - 1)
+    assert tight.knowledge is None and tight.omissions == ("knowledge",)
+    assert tight.fix_delta == base.fix_delta and tight.intent == base.intent
 
 
 def test_old_packets_without_knowledge_still_read(facts):  # noqa: F811
@@ -263,23 +268,29 @@ def test_a_verdict_superseded_during_selection_is_still_withheld(knowledge, role
     assert "c-verdict" not in ids(selected) and selected.withheld == 1
 
 
-def test_knowledge_metadata_never_truncates_required_reproductions(facts):  # noqa: F811
+@pytest.mark.parametrize(("prefix", "required"), [(0, ()), (38, ()), (0, (REQUIRED,)), (38, (REQUIRED,))])
+def test_knowledge_metadata_never_truncates_required_reproductions(facts, prefix, required):  # noqa: F811
     text = "Details " * 141 + "step: Run verify_export_619"
-    findings = tuple(Finding(f"f-{n}", "data", text, 1, "verdict") for n in range(1, 16))
+    findings = tuple(Finding(f"f-{n}", "data", "x" * prefix * (n == 1) + text, 1, "verdict") for n in range(1, 16))
     target = replace(facts.review_target, open_findings=findings)
     base = build_role_context("review", replace(facts, review_target=target))
-    assert len(role_context._encoded(base)) <= role_context.DEFAULT_MAX_BYTES - 20
-    packet = role_context.to_record(base)
-    commands = json.dumps(packet).count("verify_export_619")
-    assert commands == 15
+    assert len(role_context._encoded(base)) <= role_context.DEFAULT_MAX_BYTES
+    assert json.dumps(role_context.to_record(base)).count("verify_export_619") == 15
 
     injected = inject_knowledge(
         base, query=QUERY, text=TEXT, index_path="missing.sqlite", store=None, registry=_registry(),
-        trusted_revisions={REPO_A: SHA_A_CURRENT}, now=BASE_TIME,
+        trusted_revisions={REPO_A: SHA_A_CURRENT}, required=required, now=BASE_TIME,
     )
-    assert json.dumps(role_context.to_record(injected)).count("verify_export_619") == 15
-    assert injected.review_target == base.review_target
-    assert "open_findings.text" not in injected.omissions
+    for packet in (injected, role_context.attach_evidence(injected), role_context.attach_evidence(
+        replace(base, knowledge=select_knowledge("review", **dict(
+            query=QUERY, text=TEXT, index_path="missing.sqlite", store=None, registry=_registry(),
+            trusted_revisions={REPO_A: SHA_A_CURRENT}, required=required, now=BASE_TIME,
+        )))
+    )):
+        assert json.dumps(role_context.to_record(packet)).count("verify_export_619") == 15
+        assert packet.review_target == base.review_target
+        assert "open_findings.text" not in packet.omissions
+        assert len(role_context._encoded(packet)) <= role_context.DEFAULT_MAX_BYTES
 
 
 def test_an_expired_only_hit_falls_back_to_trusted_sources(knowledge, tmp_path):
@@ -299,3 +310,91 @@ def test_an_expired_only_hit_falls_back_to_trusted_sources(knowledge, tmp_path):
     expired = select_knowledge("build", **dict(query, now=BASE_TIME + timedelta(days=1)))
     assert expired.fallback == "stale-index"
     assert ids(expired) == {REQUIRED.anchor: "required-policy", TRUSTED.anchor: "trusted-fallback"}
+
+
+FACTORY_MD = "---\nship: handoff\n---\n# Factory\n\n## Risk\nSQLite WAL locking changes need human review.\n"
+
+
+def _polled_dispatcher(tmp_path, monkeypatch):
+    from lib.commands import poll
+
+    database = tmp_path / "orch.db"
+    orch = tmp_path / "orch.yml"
+    orch.write_text(
+        "poll_seconds: 60\n"
+        "grok:\n  webhook_url_env: U\n  webhook_key_env: K\n"
+        "trusted_logins:\n  grok-login: [grok-bot]\n"
+        f"projects:\n  - repo: {REPO_A}\n    factory_ref: main\n",
+        encoding="utf-8",
+    )
+    poll._runtime(database, orch, create=True)
+    dispatcher, source = poll._runtime(database, orch, create=False)
+    reads = []
+    monkeypatch.setattr(source, "_factory", lambda _project: None)
+    monkeypatch.setattr(source.github, "branch_sha", lambda repo, ref: SHA_A_CURRENT if ref == "main" else None)
+    monkeypatch.setattr(source, "_content_text", lambda *read: reads.append(read) or FACTORY_MD)
+    return dispatcher, database, reads
+
+
+def _briefs(dispatcher) -> list[str]:
+    raw = dispatcher._job_detail(_alpha_ticket(), action="review", head=HEAD, round_number=1, cap=3)
+    briefs = [
+        render_brief(
+            brief_job("review", bot, head=HEAD, raw_detail=raw), bot=f"{bot}-bot", factory_root=FACTORY_ROOT,
+            context=None, context_note="not configured",
+        )
+        for bot in ("codex", "claude")
+    ]
+    lane = role_context.knowledge_record(dispatcher._qa_knowledge(_alpha_ticket()))
+    knowledge = qa_cloud.Detail.of({
+        "head": HEAD, "scope": "full", "runner": "claude-cloud", "arm": "primary", "run_id": "r",
+        "pr_number": 1, "scenarios": [], "live": [], "knowledge": lane,
+    }).knowledge
+    briefs += [render_qa_brief(replace(QA_FACTS, knowledge=knowledge), r) for r in ("claude-cloud", "cursor-cloud")]
+    sections = [_knowledge_section(brief) for brief in briefs]
+    assert sections[0] == sections[1] and sections[2] == sections[3]
+    return briefs
+
+
+def test_the_poller_falls_back_to_trusted_factory_md_without_an_index(tmp_path, monkeypatch):
+    dispatcher, _database, reads = _polled_dispatcher(tmp_path, monkeypatch)
+    for brief in _briefs(dispatcher):
+        assert "SQLite WAL locking changes need human review." in brief
+        assert f"{REPO_A}@{SHA_A_CURRENT}:factory.md#L6" in brief
+        assert "fell back to trusted sources: no-index" in brief
+        assert "ship: handoff" not in _knowledge_section(brief)
+    assert reads == [(REPO_A, "factory.md", SHA_A_CURRENT)]
+
+
+def test_the_poller_delivers_indexed_facts_to_every_harness_and_qa(tmp_path, monkeypatch):
+    from lib.knowledge_sources import document_entries
+    from lib.knowledge_store import KnowledgeStore
+    from lib.project_identity import default_project_id
+
+    dispatcher, database, _reads = _polled_dispatcher(tmp_path, monkeypatch)
+    scope = ClaimScope.for_project(default_project_id(REPO_A), repo_key=REPO_KEY_A)
+    proof, verdict = replace(PROOF, scope=scope), replace(VERDICT, scope=scope)
+    store = KnowledgeStore(database)
+    for claim in (proof, verdict):
+        store.record(claim)
+    guidance = document_entries(REPO_A, scope, "factory.md", FACTORY_MD, revision=SHA_A_CURRENT, ref="main")
+    write_index(database.with_suffix(".knowledge.sqlite"), claims=(proof, verdict), guidance=guidance)
+    for brief in _briefs(dispatcher):
+        assert PROOF.statement in brief and VERDICT.statement not in brief
+        assert "fell back" not in brief
+
+
+def test_dispatch_applies_the_ticket_scope_to_every_source(tmp_path, knowledge):
+    dispatcher, _ = setup(tmp_path)
+    scope = ClaimScope.for_ticket(PROJECT_A, "42", repo_key=REPO_KEY_A)
+    required, trusted = replace(REQUIRED, scope=scope), replace(TRUSTED, scope=scope)
+    sources = {k: knowledge[k] for k in SOURCE_FIELDS}
+    sources.update(index_path=tmp_path / "missing.sqlite", required=(required,), trusted=(trusted,))
+    dispatcher.knowledge = lambda _ticket: KnowledgeSources(**sources)
+    expected = {REQUIRED.anchor: "required-policy", TRUSTED.anchor: "trusted-fallback"}
+    for action in ("build", "review"):
+        raw = dispatcher._job_detail(_alpha_ticket(), action=action, head=HEAD, round_number=1, cap=3)
+        assert ids(role_context.read_record(json.loads(raw)["role_context"]).knowledge) == expected
+    assert ids(dispatcher._qa_knowledge(_alpha_ticket())) == expected
+    other = replace(_alpha_ticket(), ticket_id="43")
+    assert ids(dispatcher._qa_knowledge(other)) == {}

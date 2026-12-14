@@ -467,7 +467,7 @@ class QaPort(Protocol):
 
     def _write_state_label(self, ticket: TrackedTicket, state: str) -> None: ...
 
-    def qa_knowledge(self, ticket: TrackedTicket) -> KnowledgeContext | None: ...
+    def _qa_knowledge(self, ticket: TrackedTicket) -> KnowledgeContext | None: ...
 
     def record_poll_error(
         self,
@@ -695,7 +695,7 @@ class QaCoordinator:
             payload["visual_gaps"] = list(visual_gaps)
         if design_refs := _design_refs(ticket):
             payload["design_refs"] = list(design_refs)
-        if (knowledge := self.port.qa_knowledge(ticket)) is not None:
+        if (knowledge := self.port._qa_knowledge(ticket)) is not None:
             from lib.role_context import knowledge_record
 
             payload["knowledge"] = knowledge_record(knowledge)

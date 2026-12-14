@@ -506,13 +506,19 @@ def _fit_budget(context: RoleContext, max_bytes: int) -> RoleContext:
         return context
 
     knowledge = context.knowledge
-    if knowledge and any(fact.reason != "required-policy" for fact in knowledge.facts):
+    if knowledge is not None:
+        bare = replace(context, knowledge=None)
         required = [fact for fact in knowledge.facts if fact.reason == "required-policy"]
-        dropped = len(knowledge.facts) - len(required)
-        knowledge = replace(_with_facts(knowledge, required), omitted=knowledge.omitted + dropped)
-        context = omit("knowledge", knowledge=knowledge)
-    if context.knowledge and not context.knowledge.facts and not fits():
+        if len(required) < len(knowledge.facts):
+            omitted = knowledge.omitted + len(knowledge.facts) - len(required)
+            context = omit("knowledge", knowledge=replace(_with_facts(knowledge, required), omitted=omitted))
+            if fits():
+                return context
         context = omit("knowledge", knowledge=None)
+        if fits():
+            return context
+        if len(_encoded(bare)) <= max_bytes:
+            return bare
     if context.planner and context.planner.prior_plan:
         context = omit("prior_plan", planner=replace(context.planner, prior_plan=None))
     if context.obligations and context.obligations.plan_text:

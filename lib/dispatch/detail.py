@@ -1081,7 +1081,7 @@ class DetailMixin:
         ) or packet
         detail["role_context"] = role_context.to_record(packet)
 
-    def qa_knowledge(self, ticket: TrackedTicket) -> KnowledgeContext | None:
+    def _qa_knowledge(self, ticket: TrackedTicket) -> KnowledgeContext | None:
         from lib.role_context import select_knowledge
 
         text = _ticket_criteria(ticket, full=True).text
@@ -1096,8 +1096,9 @@ class DetailMixin:
             sources = self.knowledge(ticket)
             if sources is None:
                 return None
+            query = ClaimResolutionQuery(requester_repo=ticket.repo, ticket_id=ticket.ticket_id)
             return select(
-                **sources.selection(), query=ClaimResolutionQuery(requester_repo=ticket.repo), text=text,
+                **sources.selection(), query=query, text=text,
                 now=datetime.fromtimestamp(self.queue.now(), timezone.utc),
             )
         except Exception as exc:
