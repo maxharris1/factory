@@ -1,18 +1,22 @@
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 
 import pytest
 
 from lib.factory_md import FactoryConfig, HoldConfig
-from lib.feeder_gates import GateLines, Holds, PathPolicy, Ref
+from lib.feeder_gates import GateLines, Holds, PathPolicy, Ref, github_ref, parse_gate_lines
 from lib.initiative_graph import InitiativeGraph, ReadySet, Ticket
 from lib.initiative_publish import (
     AuthorizationError,
     DraftTicket,
     PublishAuthorization,
     PublishError,
+    ReadbackMismatchError,
+    StoredTicket,
     plan_batch,
+    stage_publish,
 )
 
 APP = "org/app"
@@ -188,3 +192,243 @@ def test_invalid_authorization_and_risk_are_refused() -> None:
         replace(_auth(), actor=" ")
     with pytest.raises(ValueError, match="risk"):
         _draft("a", "a.py", risk="medium")
+
+
+LIB = "org/lib"
+
+
+class FakeGitHubTracker:
+    def __init__(self, tamper=None) -> None:
+        self.tickets: dict[tuple[str, str], StoredTicket] = {}
+        self.calls: list[tuple[str, str, str]] = []
+        self.next_id = {APP: 101, LIB: 201}
+        self.tamper = tamper or (lambda stored: stored)
+        self.ready_label: str | None = None
+
+    def create_ticket(self, repo, *, title, body, labels=(), program_key):
+        external_id = str(self.next_id[repo])
+        self.next_id[repo] += 1
+        stored = StoredTicket(repo, external_id, title, body, tuple(labels))
+        self.tickets[repo, external_id] = stored
+        self.calls.append(("create", repo, external_id))
+        return stored
+
+    def update_ticket(self, repo, external_id, *, body):
+        stored = self.tickets[repo, external_id] = replace(self.tickets[repo, external_id], body=body)
+        self.calls.append(("update", repo, external_id))
+        return stored
+
+    def read_ticket(self, repo, external_id):
+        self.calls.append(("read", repo, external_id))
+        return self.tamper(self.tickets[repo, external_id])
+
+    def activate_ticket(self, repo, external_id, *, label):
+        stored = self.tickets[repo, external_id]
+        stored = self.tickets[repo, external_id] = replace(
+            stored, labels=(*stored.labels, self.ready_label or label), active=True
+        )
+        self.calls.append(("activate", repo, external_id))
+        return stored
+
+    def kinds(self, kind: str) -> list[tuple[str, str]]:
+        return [(repo, number) for seen, repo, number in self.calls if seen == kind]
+
+
+def _body(*gates: str, risk: str = "low", plan_first: str = "no", extra: str = "") -> str:
+    return "\n".join((
+        "## Goal", "", "Ship the slice.", "", f"Risk: {risk}", f"Plan first: {plan_first}", *gates, "",
+        "## Acceptance criteria", "", "- ac-1: The slice works.", extra,
+    ))
+
+
+def _staged(tid, *touches, repo=APP, depends_on=(), conflicts_with=(), body=None, **fields) -> DraftTicket:
+    ticket = Ticket(tid, repo=repo, touches=touches, depends_on=depends_on, conflicts_with=conflicts_with)
+    fields.setdefault("title", f"feat: ship {tid}")
+    return DraftTicket(ticket, body=body if body is not None else _body(), **fields)
+
+
+CODE_AND_QUOTE = "\n```\nDepends on: b\n```\n\n> Depends on: c\n"
+STAGED = (
+    _staged(
+        "a",
+        "lib/a.py",
+        risk="high",
+        labels=("factory:hold",),
+        body=_body("Depends on: #77", "Touches: lib/a.py", risk="high", plan_first="yes", extra=CODE_AND_QUOTE),
+    ),
+    _staged("b", "lib/b.py", repo=LIB),
+    _staged("c", "lib/c.py", depends_on=("a", "b"), body=_body("Depends on: a, b", "Touches: lib/c.py")),
+    _staged("d", "lib/d.py", conflicts_with=("a",), body=_body("- **Blocked by:** none", "Conflicts with: a")),
+)
+STAGED_CONFIGS = {APP: _config(), LIB: _config()}
+
+
+def _stage(drafts=STAGED, client=None, configs=None, **kwargs):
+    kwargs.setdefault("authorization", _auth())
+    return stage_publish("init", drafts, configs or STAGED_CONFIGS, client or FakeGitHubTracker(), **kwargs)
+
+
+def test_stage_substitutes_real_ids_verifies_and_activates_only_the_batch() -> None:
+    fake = FakeGitHubTracker()
+    manifest = _stage(client=fake)
+
+    ids = {tid: entry.external_id for tid, entry in manifest.entries.items()}
+    assert ids == {"a": "101", "b": "201", "c": "102", "d": "103"}
+    stored = {tid: fake.tickets[entry.repo, entry.external_id] for tid, entry in manifest.entries.items()}
+    assert "Depends on: #101, org/lib#201\n" in stored["c"].body
+    assert parse_gate_lines(stored["c"].body, APP).blocked_by == {github_ref(APP, 101), github_ref(LIB, 201)}
+    assert "- **Depends on:** none\nConflicts with: #101\n" in stored["d"].body
+    assert stored["b"].body.endswith("Depends on: none\nTouches: lib/b.py\n\n<!-- factory-program-key: init:b -->\n")
+    a_body = stored["a"].body
+    for kept in ("Risk: high", "Plan first: yes", "Depends on: #77", "Touches: lib/a.py", CODE_AND_QUOTE.strip()):
+        assert kept in a_body
+    assert stored["a"].labels == ("factory:hold", "factory:ready")
+
+    phases = [("create", "update", "read", "activate").index(kind) for kind, _, _ in fake.calls]
+    assert phases == sorted(phases)
+    assert len(fake.kinds("read")) == 4
+    assert manifest.activated == manifest.plan.batch
+    assert set(manifest.activated) in ({"a", "b"}, {"b", "d"})
+    assert "c" not in manifest.activated
+    for tid, entry in manifest.entries.items():
+        assert entry.readback_verified
+        assert entry.activated is stored[tid].active is (tid in manifest.activated)
+    assert manifest.entries["c"].dependencies == (github_ref(APP, 101), github_ref(LIB, 201))
+    assert manifest.entries["a"].protected_reasons == ("Risk: high",)
+
+
+def _edit(tid, change):
+    number = {"a": "101", "c": "102"}[tid]
+    return lambda stored: change(stored) if stored.external_id == number else stored
+
+
+def _body_edit(tid, old, new):
+    def change(stored):
+        assert old in stored.body
+        return replace(stored, body=stored.body.replace(old, new))
+
+    return _edit(tid, change)
+
+
+@pytest.mark.parametrize(
+    ("tamper", "message"),
+    [
+        (_body_edit("c", "#101, ", ""), "gate lines"),
+        (_body_edit("c", "#101", "#999"), "gate lines"),
+        (_body_edit("c", "Ship the slice.", "Ship <ticket>."), "unresolved placeholder `<ticket>`"),
+        (_body_edit("c", "org/lib#201", "org/lib#201, b"), "gate line names unresolved b"),
+        (_body_edit("c", "\n<!-- factory-program-key: init:c -->", ""), "program key is None"),
+        (_body_edit("c", "init:c", "init:x"), "program key is init:x"),
+        (_body_edit("a", "Risk: high", "Risk: low"), "stored Risk is low"),
+        (_body_edit("c", "Touches: lib/c.py", "Touches: lib/other.py"), "gate lines"),
+        (_edit("a", lambda stored: replace(stored, labels=())), "dropped factory:hold"),
+        (_edit("c", lambda stored: replace(stored, active=True)), "active=True"),
+        (_edit("c", lambda stored: replace(stored, state="closed")), "closed"),
+    ],
+)
+def test_readback_mismatch_halts_before_any_activation(tamper, message) -> None:
+    fake = FakeGitHubTracker(tamper)
+    with pytest.raises(ReadbackMismatchError, match=re.escape(message)) as caught:
+        _stage(client=fake)
+    assert fake.kinds("activate") == []
+    assert caught.value.manifest.halted
+    assert caught.value.manifest.activated == ()
+
+
+@pytest.mark.parametrize(
+    ("drafts", "configs", "authorization", "message"),
+    [
+        (STAGED, {APP: _config("linear"), LIB: _config("linear")}, _auth(tracker="linear"), "not linear"),
+        ((_staged("a", "a.py", labels=("factory:ready",)),), None, _auth(), "intake label factory:ready"),
+        ((_staged("a", "a.py", title=""),), None, _auth(), "needs a title and a body"),
+        ((_staged("a", "a.py", body=" "),), None, _auth(), "needs a title and a body"),
+        (
+            (_staged("a", "a.py", body=_body(extra="<!-- factory-program-key: other:a -->")),),
+            None,
+            _auth(),
+            "program key other:a",
+        ),
+        ((_staged("a", "a.py", body=_body("Touches: b.py")),), None, _auth(), "Touches line names b.py"),
+        ((_staged("a", "a.py"),), None, None, "no publish authorization"),
+    ],
+)
+def test_preflight_refuses_before_any_tracker_write(drafts, configs, authorization, message) -> None:
+    fake = FakeGitHubTracker()
+    with pytest.raises(PublishError, match=re.escape(message)):
+        _stage(drafts, fake, configs, authorization=authorization)
+    assert fake.calls == []
+
+
+def test_body_edge_missing_from_graph_is_refused_before_any_write() -> None:
+    fake = FakeGitHubTracker()
+    drafts = (_staged("a", "a.py"), _staged("b", "b.py", body=_body("Depends on: a")))
+    with pytest.raises(PublishError, match=re.escape("b: Depends on line names a, graph has none")):
+        _stage(drafts, fake)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("line", ["Depends on: #77;a", "Depends on: #77 and a", "Depends on: #77 & a"])
+def test_draft_id_joined_to_an_external_ref_is_checked_as_its_own_entry(line) -> None:
+    fake = FakeGitHubTracker()
+    drafts = (_staged("a", "a.py"), _staged("b", "b.py", body=_body(line, "Touches: b.py")))
+    with pytest.raises(PublishError, match=re.escape("b: Depends on line names a, graph has none")):
+        _stage(drafts, fake)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("line", ["Depends on: #77 and #78", "Depends on: #77; #78", "Depends on: #77, and #78"])
+def test_external_refs_joined_by_a_conjunction_are_kept(line) -> None:
+    fake = FakeGitHubTracker()
+    manifest = _stage((_staged("a", "a.py", body=_body(line)),), fake)
+    body = fake.tickets[APP, "101"].body
+    assert "Depends on: #77, #78\n" in body
+    assert parse_gate_lines(body, APP).blocked_by == {github_ref(APP, 77), github_ref(APP, 78)}
+    assert manifest.activated == ("a",)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _body("Depends on: a", "<!-- note --> Depends on: #77;a"),
+        _body("<!-- note --> Depends on: #77, a"),
+        _body("<!-- note --> Depends on: a"),
+        _body("Depends on: a", extra="<!-- x --> Conflicts with: a"),
+    ],
+)
+def test_feeder_visible_header_the_rewriter_cannot_reach_is_refused_before_any_write(body) -> None:
+    fake = FakeGitHubTracker()
+    drafts = (_staged("a", "a.py"), _staged("b", "b.py", depends_on=("a",), body=body))
+    with pytest.raises(PublishError, match="b: "):
+        _stage(drafts, fake)
+    assert fake.calls == []
+
+
+def test_prose_that_starts_like_a_gate_keeps_its_text() -> None:
+    fake = FakeGitHubTracker()
+    prose = "- Conflicts with existing entries are reported to the user."
+    manifest = _stage((_staged("a", "a.py", body=_body("Depends on: none", extra=prose)),), fake)
+    body = fake.tickets[APP, "101"].body
+    assert prose in body
+    assert "Conflicts with: none" not in body
+    assert manifest.activated == ("a",)
+
+
+def test_prior_work_without_tracker_ids_is_refused_before_any_write() -> None:
+    a, b = _staged("a", "a.py"), _staged("b", "b.py", depends_on=("a",))
+    for kwargs in ({"done": ("a",)}, {"in_flight": ("a",)}):
+        fake = FakeGitHubTracker()
+        with pytest.raises(PublishError, match="a: prior work"):
+            _stage((a, b), fake, **kwargs)
+        assert fake.calls == []
+
+
+def test_activation_uses_and_verifies_the_configured_intake_label() -> None:
+    fake = FakeGitHubTracker()
+    manifest = _stage((_staged("a", "a.py"),), fake, intake_labels={APP: "queue:ready"})
+    assert manifest.activated == ("a",)
+    assert "queue:ready" in fake.tickets[APP, "101"].labels
+
+    fake = FakeGitHubTracker()
+    fake.ready_label = "factory:ready"
+    with pytest.raises(ReadbackMismatchError, match="queue:ready"):
+        _stage((_staged("a", "a.py"),), fake, intake_labels={APP: "queue:ready"})

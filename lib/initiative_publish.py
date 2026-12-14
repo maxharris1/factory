@@ -1,15 +1,34 @@
 from __future__ import annotations
 
+import heapq
 import re
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Literal
+from typing import Literal, Protocol
+
+from markdown_it import MarkdownIt
 
 from lib.factory_md import FactoryConfig
-from lib.feeder_gates import GateLines, Holds, PathPolicy, Ref, Tracker, Wait, matches_at_or_under
+from lib.feeder.template import parse_intake
+from lib.feeder_gates import (
+    _GATE_LINE,
+    GateLines,
+    Holds,
+    PathPolicy,
+    Ref,
+    Tracker,
+    Wait,
+    _visible_gate_lines,
+    github_ref,
+    github_refs,
+    matches_at_or_under,
+    parse_gate_lines,
+)
 from lib.initiative_graph import DEFAULT_SEARCH_BUDGET, InitiativeGraph, Ticket
+from lib.orch_yml import DEFAULT_INTAKE_LABEL
 from lib.schema import TICKETS
+from lib.ticket_check import _match_header, _split_gate_entries, preview_ticket
 
 Optimality = Literal["proven-widest", "feasible"]
 Risk = Literal["low", "high"]
@@ -21,6 +40,12 @@ class PublishError(ValueError):
 
 class AuthorizationError(PublishError):
     pass
+
+
+class ReadbackMismatchError(PublishError):
+    def __init__(self, message: str, manifest: PublishManifest) -> None:
+        super().__init__(message)
+        self.manifest = manifest
 
 
 def _require_text(name: str, value: str) -> str:
@@ -42,14 +67,92 @@ class PublishAuthorization:
             raise ValueError(f"tracker must be one of {TICKETS}: {self.tracker!r}")
 
 
+_PROGRAM_KEY_MARKER = re.compile(r"^<!-- factory-program-key: (?P<key>\S+) -->$")
+
+
+def program_key(initiative_id: str, ticket_id: str) -> str:
+    for name, part in (("initiative_id", initiative_id), ("ticket_id", ticket_id)):
+        _require_text(name, part)
+        if re.search(r"\s|-->", part):
+            raise ValueError(f"{name} cannot hold whitespace or -->: {part!r}")
+    return f"{initiative_id}:{ticket_id}"
+
+
+def program_key_marker(key: str) -> str:
+    return f"<!-- factory-program-key: {key} -->"
+
+
+def extract_program_key(body: str) -> str | None:
+    keys = [match.group("key") for line in body.splitlines() if (match := _PROGRAM_KEY_MARKER.match(line.strip()))]
+    if len(keys) > 1:
+        raise PublishError(f"body has {len(keys)} program key markers: {', '.join(keys)}")
+    return keys[0] if keys else None
+
+
 @dataclass(frozen=True)
 class DraftTicket:
     ticket: Ticket
     risk: Risk = "low"
+    title: str = ""
+    body: str = ""
+    labels: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.risk not in ("low", "high"):
             raise ValueError(f"risk must be low or high: {self.risk!r}")
+        object.__setattr__(self, "labels", tuple(_require_text("label", label) for label in self.labels))
+
+
+@dataclass(frozen=True)
+class StoredTicket:
+    repo: str
+    external_id: str
+    title: str
+    body: str
+    labels: tuple[str, ...] = ()
+    state: str = "open"
+    active: bool = False
+    linear_blocked_by: tuple[tuple[str, str | None], ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "repo", self.repo.strip().lower())
+        _require_text("external_id", self.external_id)
+
+
+@dataclass(frozen=True)
+class ManifestEntry:
+    ticket_id: str
+    repo: str
+    program_key: str
+    external_id: str | None = None
+    dependencies: tuple[Ref, ...] = ()
+    conflicts: tuple[Ref, ...] = ()
+    readback_verified: bool = False
+    activated: bool = False
+    protected_reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PublishManifest:
+    initiative_id: str
+    tracker: Tracker
+    plan: BatchPlan
+    entries: Mapping[str, ManifestEntry]
+    activated: tuple[str, ...] = ()
+    halted: bool = False
+    halt_reason: str | None = None
+
+
+class TrackerClient(Protocol):
+    def create_ticket(
+        self, repo: str, *, title: str, body: str, labels: Sequence[str] = (), program_key: str
+    ) -> StoredTicket: ...
+
+    def update_ticket(self, repo: str, external_id: str, *, body: str) -> StoredTicket: ...
+
+    def read_ticket(self, repo: str, external_id: str) -> StoredTicket: ...
+
+    def activate_ticket(self, repo: str, external_id: str, *, label: str) -> StoredTicket: ...
 
 
 @dataclass(frozen=True)
@@ -202,3 +305,312 @@ def plan_batch(
         protected_review=MappingProxyType(protected),
         explored=ready.explored,
     )
+
+
+_MARKDOWN = MarkdownIt("commonmark")
+_HIDDEN_BLOCKS = ("fence", "code_block", "html_block", "blockquote_open")
+_GATE_HEADERS = {
+    "Depends on": "depends on",
+    "Blocked by": "depends on",
+    "Conflicts with": "conflicts with",
+    "Touches": "touches",
+}
+
+
+def _lines(body: str) -> list[str]:
+    return re.sub(r"\r\n?", "\n", body).split("\n")
+
+
+def _top_level_gate_lines(lines: Sequence[str]) -> Iterable[tuple[int, re.Match[str]]]:
+    hidden: set[int] = set()
+    for token in _MARKDOWN.parse("\n".join(lines)):
+        if token.map and (
+            token.type in _HIDDEN_BLOCKS or (token.type == "heading_open" and token.markup.startswith("#"))
+        ):
+            hidden.update(range(*token.map))
+    for index, line in enumerate(lines):
+        if index not in hidden and (match := _GATE_LINE.match(line)) is not None and _match_header(line):
+            yield index, match
+
+
+def _gate_headers(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
+    for line in lines:
+        if (header := _match_header(line)) is not None and (kind := _GATE_HEADERS.get(header[0])):
+            yield kind, header[2]
+
+
+def _unresolved(value: str, repo: str) -> list[str]:
+    tokens = (raw.strip("*_") for entry in _split_gate_entries(value) for raw in entry.split())
+    return [token for token in tokens if token and token.lower() != "none" and not github_refs(token, repo)]
+
+
+def _unresolved_gates(body: str, repo: str) -> list[str]:
+    return [
+        token
+        for kind, value in _gate_headers(_visible_gate_lines(body))
+        if kind != "touches"
+        for token in _unresolved(value, repo)
+    ]
+
+
+def _gate_kind(match: re.Match[str]) -> str:
+    kind = " ".join(match.group("kind").lower().split())
+    return "depends on" if kind == "blocked by" else kind
+
+
+def _ref_list(refs: Iterable[Ref], home: str) -> str:
+    return ", ".join(ref.label(home) for ref in sorted(refs, key=Ref.sort_key)) or "none"
+
+
+def substitute_github_refs(
+    body: str, repo: str, *, dependencies: Iterable[Ref], conflicts: Iterable[Ref], touches: Iterable[str], key: str
+) -> str:
+    values = {"depends on": _ref_list(dependencies, repo), "conflicts with": _ref_list(conflicts, repo)}
+    lines = _lines(body)
+    seen: set[str] = set()
+    dropped: set[int] = set()
+    for index, match in _top_level_gate_lines(lines):
+        kind = _gate_kind(match)
+        if kind not in values:
+            seen.add(kind)
+        elif kind in seen:
+            dropped.add(index)
+        else:
+            seen.add(kind)
+            line = match.string
+            separator = re.match(r"[\s:*_]*", match.group("rest")).group(0)
+            lines[index] = (
+                line[: match.start("kind")]
+                + kind.capitalize()
+                + line[match.end("kind") : match.start("rest")]
+                + (separator if ":" in separator else ": ")
+                + values[kind]
+            )
+    kept = [line for index, line in enumerate(lines) if index not in dropped]
+    missing = ["Depends on: " + values["depends on"]] if "depends on" not in seen else []
+    if "conflicts with" not in seen and values["conflicts with"] != "none":
+        missing.append("Conflicts with: " + values["conflicts with"])
+    touches = sorted(touches)
+    if "touches" not in seen and touches:
+        missing.append("Touches: " + ", ".join(touches))
+    if extract_program_key(body) is None:
+        missing.extend(("", program_key_marker(key)))
+    text = "\n".join(kept).rstrip("\n")
+    return text + ("\n\n" + "\n".join(missing) if missing else "") + "\n"
+
+
+def _topological(drafts: Sequence[DraftTicket]) -> list[DraftTicket]:
+    by_id = {draft.ticket.id: draft for draft in drafts}
+    waiting = {tid: set(draft.ticket.depends_on) for tid, draft in by_id.items()}
+    ready = [tid for tid, deps in waiting.items() if not deps]
+    heapq.heapify(ready)
+    order: list[DraftTicket] = []
+    while ready:
+        tid = heapq.heappop(ready)
+        order.append(by_id[tid])
+        for other, deps in waiting.items():
+            if tid in deps:
+                deps.discard(tid)
+                if not deps:
+                    heapq.heappush(ready, other)
+    return order
+
+
+def _has_label(labels: Iterable[str], wanted: str) -> bool:
+    return any(label.casefold() == wanted.casefold() for label in labels)
+
+
+def _gate_refs(draft: DraftTicket, refs: Mapping[str, Ref]) -> tuple[tuple[Ref, ...], tuple[Ref, ...]]:
+    external = parse_gate_lines(draft.body, draft.ticket.repo)
+    dependencies = external.blocked_by | {refs[dep] for dep in draft.ticket.depends_on}
+    conflicts = external.conflicts_with | {refs[other] for other in draft.ticket.conflicts_with}
+    return tuple(sorted(dependencies, key=Ref.sort_key)), tuple(sorted(conflicts, key=Ref.sort_key))
+
+
+def _resolved_body(draft: DraftTicket, dependencies: Iterable[Ref], conflicts: Iterable[Ref], key: str) -> str:
+    return substitute_github_refs(
+        draft.body,
+        draft.ticket.repo,
+        dependencies=dependencies,
+        conflicts=conflicts,
+        touches=draft.ticket.touches,
+        key=key,
+    )
+
+
+def _preflight(draft: DraftTicket, key: str, intake_label: str, provisional: Mapping[str, Ref]) -> None:
+    tid, repo = draft.ticket.id, draft.ticket.repo
+    if not draft.title.strip() or not draft.body.strip():
+        raise PublishError(f"{tid}: draft needs a title and a body")
+    embedded = extract_program_key(draft.body)
+    if embedded not in (None, key):
+        raise PublishError(f"{tid}: body carries program key {embedded}, expected {key}")
+    if _has_label(draft.labels, intake_label):
+        raise PublishError(f"{tid}: draft labels carry intake label {intake_label}; activation adds it")
+    touches = parse_gate_lines(draft.body, repo).touches
+    if touches and touches != frozenset(draft.ticket.touches):
+        raise PublishError(
+            f"{tid}: Touches line names {', '.join(sorted(touches))}, graph has {', '.join(draft.ticket.touches)}"
+        )
+    named: dict[str, set[str]] = {}
+    for kind, value in _gate_headers(_visible_gate_lines(draft.body)):
+        if kind != "touches":
+            named.setdefault(kind, set()).update(_unresolved(value, repo))
+    for kind, ids in named.items():
+        edges = set(draft.ticket.depends_on if kind == "depends on" else draft.ticket.conflicts_with)
+        if ids != edges:
+            raise PublishError(
+                f"{tid}: {kind.capitalize()} line names {', '.join(sorted(ids)) or 'none'}, "
+                f"graph has {', '.join(sorted(edges)) or 'none'}"
+            )
+    if stray := _unresolved_gates(_resolved_body(draft, *_gate_refs(draft, provisional), key), repo):
+        raise PublishError(f"{tid}: gate line the publisher cannot rewrite names {', '.join(stray)}")
+
+
+def _readback_problem(
+    draft: DraftTicket,
+    entry: ManifestEntry,
+    stored: StoredTicket,
+    config: FactoryConfig,
+    intake_label: str,
+) -> str | None:
+    repo = draft.ticket.repo
+    if (stored.repo, stored.external_id) != (repo, entry.external_id):
+        return f"read back {stored.repo}#{stored.external_id}"
+    if stored.state != "open" or stored.active or _has_label(stored.labels, intake_label):
+        return f"stored ticket is {stored.state}, active={stored.active} before activation"
+    if missing := [label for label in draft.labels if not _has_label(stored.labels, label)]:
+        return f"stored labels dropped {', '.join(missing)}"
+    try:
+        stored_key = extract_program_key(stored.body)
+    except PublishError as exc:
+        return str(exc)
+    if stored_key != entry.program_key:
+        return f"stored program key is {stored_key}, expected {entry.program_key}"
+    if stray := _unresolved_gates(stored.body, repo):
+        return f"gate line names unresolved {', '.join(stray)}"
+    expected = GateLines(frozenset(entry.dependencies), frozenset(draft.ticket.touches), frozenset(entry.conflicts))
+    if (gates := parse_gate_lines(stored.body, repo)) != expected:
+        return f"stored gate lines {gates} differ from {expected}"
+    preview = preview_ticket(stored.body, repo=repo, title=stored.title, labels=stored.labels, factory=config)
+    if not (preview.ok and preview.intake_accepted):
+        return "intake would refuse it: " + "; ".join(defect.message for defect in preview.defects)
+    if preview.risk != draft.risk:
+        return f"stored Risk is {preview.risk}, draft is {draft.risk}"
+    if preview.plan_first != parse_intake(draft.body, draft.labels).plan_first:
+        return f"stored Plan first is {preview.plan_first}"
+    if (set(preview.dependencies), set(preview.conflicts), set(preview.paths)) != (
+        expected.blocked_by,
+        expected.conflicts_with,
+        expected.touches,
+    ):
+        return "intake preview reads different gates than the feeder"
+    return None
+
+
+def stage_publish(
+    initiative_id: str,
+    drafts: Sequence[DraftTicket],
+    configs: Mapping[str, FactoryConfig],
+    client: TrackerClient,
+    *,
+    authorization: PublishAuthorization | None,
+    intake_labels: Mapping[str, str] | None = None,
+    done: Iterable[str] = (),
+    in_flight: Iterable[str] = (),
+    blocked: Iterable[str] = (),
+    search_budget: int = DEFAULT_SEARCH_BUDGET,
+) -> PublishManifest:
+    """Create every draft inactive, write real ids into its gate lines, read all of them back, then
+    activate only the planned batch. Any readback mismatch halts before the first activation."""
+    done, in_flight = tuple(done), tuple(in_flight)
+    if prior := sorted({*done, *in_flight}):
+        raise PublishError(f"{', '.join(prior)}: prior work has no tracker id to keep; publish it before staging")
+    plan = plan_batch(
+        initiative_id,
+        drafts,
+        configs,
+        authorization=authorization,
+        done=done,
+        in_flight=in_flight,
+        blocked=blocked,
+        search_budget=search_budget,
+    )
+    if plan.tracker != "github":
+        raise PublishError(f"staged publishing supports github, not {plan.tracker}")
+    configs = {repo.strip().lower(): config for repo, config in configs.items()}
+    intake = {repo.strip().lower(): label for repo, label in (intake_labels or {}).items()}
+    label_for = {d.ticket.id: intake.get(d.ticket.repo, DEFAULT_INTAKE_LABEL) for d in drafts}
+    keys = {d.ticket.id: program_key(initiative_id, d.ticket.id) for d in drafts}
+    provisional = {d.ticket.id: github_ref(d.ticket.repo, n) for n, d in enumerate(drafts, 1)}
+    for draft in drafts:
+        _preflight(draft, keys[draft.ticket.id], label_for[draft.ticket.id], provisional)
+
+    entries: dict[str, ManifestEntry] = {}
+
+    def manifest(**changes: object) -> PublishManifest:
+        return replace(
+            PublishManifest(initiative_id, plan.tracker, plan, MappingProxyType(dict(entries))), **changes
+        )
+
+    def halt(tid: str, problem: str) -> ReadbackMismatchError:
+        reason = f"{tid}: {problem}"
+        return ReadbackMismatchError(reason, manifest(halted=True, halt_reason=reason))
+
+    taken: set[tuple[str, str]] = set()
+    created: dict[str, StoredTicket] = {}
+    order = _topological(drafts)
+    for draft in order:
+        tid, repo = draft.ticket.id, draft.ticket.repo
+        stored = client.create_ticket(
+            repo, title=draft.title, body=draft.body, labels=draft.labels, program_key=keys[tid]
+        )
+        entries[tid] = ManifestEntry(
+            tid,
+            repo,
+            keys[tid],
+            external_id=stored.external_id,
+            protected_reasons=plan.protected_review.get(tid, ()),
+        )
+        if not stored.external_id.isdigit() or int(stored.external_id) <= 0 or stored.repo != repo:
+            raise halt(tid, f"tracker returned {stored.repo}#{stored.external_id}")
+        if (repo, stored.external_id) in taken:
+            raise halt(tid, f"tracker reused {repo}#{stored.external_id}")
+        taken.add((repo, stored.external_id))
+        created[tid] = stored
+
+    refs = {tid: github_ref(entry.repo, entry.external_id) for tid, entry in entries.items()}
+    for draft in order:
+        tid, repo = draft.ticket.id, draft.ticket.repo
+        dependencies, conflicts = _gate_refs(draft, refs)
+        entry = entries[tid] = replace(entries[tid], dependencies=dependencies, conflicts=conflicts)
+        body = _resolved_body(draft, dependencies, conflicts, keys[tid])
+        if body != created[tid].body:
+            client.update_ticket(repo, entry.external_id, body=body)
+
+    verified: dict[str, StoredTicket] = {}
+    for draft in order:
+        tid, repo = draft.ticket.id, draft.ticket.repo
+        stored = client.read_ticket(repo, entries[tid].external_id)
+        if (problem := _readback_problem(draft, entries[tid], stored, configs[repo], label_for[tid])) is not None:
+            raise halt(tid, problem)
+        entries[tid] = replace(entries[tid], readback_verified=True)
+        verified[tid] = stored
+
+    by_id = {draft.ticket.id: draft for draft in drafts}
+    activated: list[str] = []
+    for tid in plan.batch:
+        entry = entries[tid]
+        stored = client.activate_ticket(entry.repo, entry.external_id, label=label_for[tid])
+        if label_for[tid] not in stored.labels:
+            raise halt(tid, f"activation did not apply intake label {label_for[tid]}")
+        if not (
+            stored.active
+            and stored.state == "open"
+            and stored.body == verified[tid].body
+            and all(_has_label(stored.labels, label) for label in by_id[tid].labels)
+        ):
+            raise halt(tid, "activation changed the stored ticket")
+        entries[tid] = replace(entry, activated=True)
+        activated.append(tid)
+    return manifest(activated=tuple(activated))
