@@ -202,15 +202,15 @@ OUTCOME_ROWS = (
     ("Verified delivery", "verified_delivery", "value", "verified_delivery", "rate"),
     ("Approved on first review", "first_review_approve", "value", "first_review_approve", "rate"),
     ("Escaped defects", "escape_rate", "value", "escape_rate", "rate"),
-    ("Escalations", "escalations", "value", "escalations", "count"),
+    ("Escalations, change per delivery", "escalations", "value", "escalations", "rounds"),
     ("Review rounds", "rounds", "value", "rounds", "rounds"),
     ("Review rounds, 90th", "rounds", "p90", "rounds_p90", "rounds"),
     ("Cycle time", "cycle_hours", "value", "cycle_hours", "hours"),
     ("Cycle time, 90th", "cycle_hours", "p90", "cycle_hours_p90", "hours"),
-    ("Tokens, measured", "tokens_measured", "value", "tokens_measured", "count"),
-    ("Tokens, estimated", "tokens_estimated", "value", "tokens_estimated", "count"),
-    ("Cost, measured", "cost_usd_measured", "value", "cost_usd_measured", "usd"),
-    ("Cost, estimated", "cost_usd_estimated", "value", "cost_usd_estimated", "usd"),
+    ("Tokens, measured, change per delivery", "tokens_measured", "value", "tokens_measured", "count"),
+    ("Tokens, estimated, change per delivery", "tokens_estimated", "value", "tokens_estimated", "count"),
+    ("Cost, measured, change per delivery", "cost_usd_measured", "value", "cost_usd_measured", "usd"),
+    ("Cost, estimated, change per delivery", "cost_usd_estimated", "value", "cost_usd_estimated", "usd"),
 )
 _ROWS = {row.metric: row for row in EVAL_ROWS}
 

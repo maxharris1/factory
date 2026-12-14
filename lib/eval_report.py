@@ -3090,6 +3090,7 @@ def _qa_link(row: _QaRow, pr: str) -> str:
 
 SCORECARD_VERSION = 1
 _USAGE_FIELDS = ("tokens_measured", "cost_usd_measured", "tokens_estimated", "cost_usd_estimated")
+_VOLUME_FIELDS = ("escalations", *_USAGE_FIELDS)
 
 
 def _release_line(row: dict) -> str:
@@ -3105,10 +3106,14 @@ def _release_line(row: dict) -> str:
 
 
 def _release_values(row: dict) -> dict[str, float | None]:
+    delivered = row["escape_rate"]["total"] if row else 0
     values = {}
     for name, cell in row.items():
         if isinstance(cell, dict):
             values[name] = cell["value"]
+            if name in _VOLUME_FIELDS:
+                complete = delivered and cell["covered"] == cell["total"] and cell["value"] is not None
+                values[name] = round(cell["value"] / delivered, 6) if complete else None
             if "p90" in cell:
                 values[f"{name}_p90"] = cell["p90"]
     return values
@@ -3130,31 +3135,34 @@ def _release_assessment(delta: dict[str, float | None]) -> str:
     return "mixed"
 
 
+def _release_sample(row: dict) -> dict[str, int]:
+    if not row:
+        return {"outcomes": 0, "settled": 0}
+    return {"outcomes": row["outcomes"], "settled": row["escape_rate"]["covered"]}
+
+
+def release_comparison(row: dict, base: dict) -> dict:
+    values, previous = _release_values(row), _release_values(base)
+    delta = {}
+    for name in values or previous:
+        value, old = values.get(name), previous.get(name)
+        delta[name] = None if value is None or old is None else round(value - old, 6)
+    return {
+        "sample": {"current": _release_sample(row), "baseline": _release_sample(base)},
+        "delta": delta,
+        "assessment": "unchanged" if row == base else _release_assessment(delta),
+    }
+
+
 def _scorecard_comparison(current: Metrics, baseline: Metrics) -> list[dict]:
     def totals(metrics: Metrics) -> dict[str, dict]:
         return {r["project"]: r for r in metrics.release_scorecard.get("rows", []) if r["period"] == "all"}
 
-    def sample(row: dict) -> dict[str, int]:
-        if not row:
-            return {"outcomes": 0, "settled": 0}
-        return {"outcomes": row["outcomes"], "settled": row["escape_rate"]["covered"]}
-
     now, before = totals(current), totals(baseline)
-    comparisons = []
-    for project in sorted(now.keys() | before.keys()):
-        row, base = now.get(project, {}), before.get(project, {})
-        values, previous = _release_values(row), _release_values(base)
-        delta = {}
-        for name in values or previous:
-            value, old = values.get(name), previous.get(name)
-            delta[name] = None if value is None or old is None else round(value - old, 6)
-        comparisons.append({
-            "project": project,
-            "sample": {"current": sample(row), "baseline": sample(base)},
-            "delta": delta,
-            "assessment": "unchanged" if row == base else _release_assessment(delta),
-        })
-    return comparisons
+    return [
+        {"project": project, **release_comparison(now.get(project, {}), before.get(project, {}))}
+        for project in sorted(now.keys() | before.keys())
+    ]
 
 
 def _release_usage(
