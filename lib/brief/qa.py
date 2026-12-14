@@ -420,7 +420,7 @@ def _targets(facts: LaneFacts) -> str:
     if reads:
         read = (
             "Read each target asset from git's object store, with no network, before the scenario's first step. "
-            f"The file is named by its blob `version`; the target's `assets` list gives its role and path:\n\n"
+            "The file is named by its blob `version`; the target's `assets` list gives its role and path:\n\n"
             + fenced("\n".join(dirs + reads))
             + "\n\n"
         )
