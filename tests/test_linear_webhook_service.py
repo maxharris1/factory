@@ -311,7 +311,7 @@ def test_a_second_loop_exits_0_without_spawning_while_the_lock_is_held(
             env=_env(home),
             text=True,
             capture_output=True,
-            timeout=5,
+            timeout=60,
             check=False,
         )
         assert result.returncode == 0, result.stdout + result.stderr

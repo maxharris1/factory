@@ -2,7 +2,7 @@ name: V2 rollout audit
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17 */2 * * *'
+    - cron: '17 * * * *'
   push:
     branches: [main]
 permissions:
