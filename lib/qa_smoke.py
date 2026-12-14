@@ -165,7 +165,6 @@ check_boot
 echo health >&3
 until {health}; do
     check_boot
-    [ -n "$pid" ] || exit 1
     sleep 0.25
 done
 check_boot

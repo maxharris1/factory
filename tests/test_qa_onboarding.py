@@ -421,7 +421,9 @@ def test_project_probe_repeats_in_a_clean_fixture(tmp_path, capsys, probe_docker
 
 
 @pytest.mark.parametrize("stage", ["setup", "boot", "health", "seed", "evidence root", "evidence write"])
-def test_project_probe_identifies_first_failure_and_skips_dependents(tmp_path, capsys, probe_docker, stage):
+def test_project_probe_identifies_first_failure_and_skips_dependents(
+    tmp_path, capsys, probe_docker, monkeypatch, stage,
+):
     root = tmp_path / "PRIVATE"
     if stage != "evidence root":
         root.mkdir()
@@ -436,6 +438,7 @@ def test_project_probe_identifies_first_failure_and_skips_dependents(tmp_path, c
         lane["boot"] = fail
     if stage == "health":
         lane["doctor"] = ["true", fail]
+        monkeypatch.setattr(lib.qa_smoke, "PROBE_SECONDS", 1)
     if stage == "seed":
         overrides["fixtures"] = {"load": fail}
     project = probe_project(tmp_path, lane=lane, **overrides)
@@ -472,6 +475,29 @@ def test_project_probe_waits_for_a_foreground_server(tmp_path, capsys, probe_doc
     project = probe_project(tmp_path, lane=lane, fixtures={})
     assert probe(smoke_orch(tmp_path, tmp_path), project) == 0
     assert "ok seed: not configured" in capsys.readouterr().out
+
+
+def test_project_probe_waits_for_a_service_after_its_launcher_exits(tmp_path, capsys, probe_docker):
+    lane = {"boot": "(sleep 0.5 && touch running) >/dev/null 2>&1 &",
+            "doctor": ["test -f running", "touch healthy"], "base_url": "http://localhost"}
+    project = probe_project(tmp_path, lane=lane)
+    assert probe(smoke_orch(tmp_path, tmp_path), project) == 0
+    output = capsys.readouterr().out
+    assert "ok health: passed" in output
+    assert "ok seed: passed" in output
+    assert probe_docker == ["version", "run"]
+
+
+def test_project_probe_stops_an_unhealthy_service_at_the_deadline(tmp_path, capsys, probe_docker, monkeypatch):
+    lane = {"boot": "true", "doctor": ["echo PRIVATE; test -f never"], "base_url": "http://localhost"}
+    project = probe_project(tmp_path, lane=lane, fixtures={"load": "echo PRIVATE >&3; touch seeded"})
+    monkeypatch.setattr(lib.qa_smoke, "PROBE_SECONDS", 1)
+    assert probe(smoke_orch(tmp_path, tmp_path), project) == 1
+    output = capsys.readouterr()
+    assert "PRIVATE" not in output.out + output.err
+    assert "first issue: health: timed out, check qa.lane.doctor" in output.out
+    assert "fail seed: skipped (health failed)" in output.out
+    assert probe_docker[-1] == "rm"
 
 
 def test_project_probe_requires_enabled_qa_in_the_commit(tmp_path, capsys, probe_docker):
