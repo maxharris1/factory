@@ -1,9 +1,8 @@
 """Rehearse a project's own verification path and record whether it tells a working build from a broken one.
 
-A rehearsal runs the path cold in a fresh workdir, once on the subject and once on a known-bad negative
-control. Only a subject that passes and a control the separate persistence read catches counts as
-demonstrated. A rehearsal is onboarding evidence: it never registers a repository, enables a gate or
-counts as a live delivery (`qa_run` reports it as a manual run that readiness refuses as a pilot).
+The path runs cold in a fresh workdir, once on the subject and once on a known-bad negative control.
+It is demonstrated only when the subject passes and the control is caught. A rehearsal is onboarding
+evidence, never a live delivery.
 """
 
 from __future__ import annotations
