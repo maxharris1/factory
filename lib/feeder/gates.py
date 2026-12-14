@@ -5,12 +5,11 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from lib.branch_stack import OpenPull
 from lib.dispatch.constants import TERMINAL_STATES
 from lib.feeder.store import FEEDER_TABLE
-from lib.feeder.template import IntakeIssue
 from lib.feeder_gates import (
     FILE_PATH,
     GateLines,
@@ -28,6 +27,7 @@ from lib.queue import _has_table
 
 if TYPE_CHECKING:
     from lib.feeder.runner import _Candidate
+    from lib.feeder.template import IntakeIssue
 
 LIGHT_PROD_FILES = 3
 FULL_PROD_FILES = 5
@@ -76,23 +76,42 @@ def _is_test_or_doc_path(path: str) -> bool:
     return any(word in _TEST_BASENAME_WORDS for word in _BASENAME_WORD_SPLIT.split(basename))
 
 
+class PlanScope(NamedTuple):
+    total: int
+    production: int
+    declared: bool
+
+
+def _is_concrete_write(path: str) -> bool:
+    return path.lower() != "n/a" and all(
+        part not in (".", "..") and re.fullmatch(r"[\w.@+-]+", part)
+        for part in path.split("/")
+    )
+
+
+def plan_scope(body: str, touches: Collection[str]) -> PlanScope:
+    paths = set(touches)
+    declared = bool(paths) and all(map(_is_concrete_write, paths))
+    if not declared:
+        paths.update(
+            _normalize_path(match.group(1))
+            for line in unfenced_lines(body)
+            for match in FILE_PATH.finditer(line)
+        )
+    production = sum(1 for path in paths if not _is_test_or_doc_path(path))
+    return PlanScope(len(paths), production, declared)
+
+
 def plan_mode_for(body: str, plan_first: bool | None = None, *, risk: str = "low") -> PlanMode:
     """full when Plan first: yes, high risk, or >4 production files;
     light when 3-4 production files or 4+ total paths; none otherwise."""
     if plan_first or risk == "high":
         return "full"
     text = body or ""
-    touches = parse_gate_lines(text, "").touches
-    files = {
-        _normalize_path(match.group(1))
-        for line in unfenced_lines(text)
-        for match in FILE_PATH.finditer(line)
-    }
-    paths = touches | files
-    prod_count = sum(1 for path in paths if not _is_test_or_doc_path(path))
-    if prod_count >= FULL_PROD_FILES:
+    scope = plan_scope(text, parse_gate_lines(text, "").touches)
+    if scope.production >= FULL_PROD_FILES:
         return "full"
-    if prod_count >= LIGHT_PROD_FILES or len(paths) >= LIGHT_TOTAL_PATHS:
+    if scope.production >= LIGHT_PROD_FILES or scope.total >= LIGHT_TOTAL_PATHS:
         return "light"
     return "none"
 

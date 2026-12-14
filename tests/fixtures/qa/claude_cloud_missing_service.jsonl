@@ -1,0 +1,6 @@
+{"kind":"probe","capability":"app services","ok":false,"detail":"app health check failed: upstream returned 503 with token sk-proj-99887766554433221100 and https://admin:supersecret@db.internal:5432/app"}
+{"kind":"probe","capability":"fixture readiness","ok":false,"detail":"seed command exited 1: app service unreachable at http://127.0.0.1:3000/seed"}
+{"kind":"probe","capability":"isolated datastore","ok":true,"detail":"lane SQLite database ready"}
+{"kind":"probe","capability":"browser diagnostics","ok":false,"detail":"browser open failed: ERR_CONNECTION_REFUSED at http://127.0.0.1:3000"}
+{"kind":"probe","capability":"artifacts","ok":true,"detail":"evidence written"}
+{"kind":"done"}

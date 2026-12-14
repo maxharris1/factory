@@ -28,7 +28,7 @@ pstack commit `c742dd61706fbacc1b95f1a20b7b988cf096ce6c`.
 
 The installer makes these skills available in each worker harness directory.
 
-`deslop`, `factory-builder`, `factory-qa`, `factory-reviewer`, `feed-ticket`, `headless-engineering`, `headless-plan`, `headless-review`, `orchestrator`, `poteto-mode`, `principle-prove-it-works`, `tdd`, `verify-factory`.
+`deslop`, `factory-builder`, `factory-qa`, `factory-reviewer`, `feed-ticket`, `headless-engineering`, `headless-plan`, `headless-review`, `init-project`, `orchestrator`, `poteto-mode`, `principle-prove-it-works`, `tdd`, `verify-factory`.
 
 | Key | File under the deployed checkout | Bytes | SHA-256 prefix | Purpose |
 | --- | --- | ---: | --- | --- |
@@ -46,7 +46,7 @@ The installer makes these skills available in each worker harness directory.
 | gemini | `skills/factory/harness/gemini.md` | 5219 | `ef5b8bdd7f11` | Map tools and fix rounds to Antigravity. |
 | orchestrator | `skills/factory/orchestrator/SKILL.md` | 18500 | `8272ef7733ef` | Route the wake and resume the maintenance pass. |
 | maintenance | `skills/pstack/skills/maintain-verification-skill/SKILL.md` | 4922 | `515c0eaa054b` | Check the feature map against source and live behavior. |
-| QA reference | `skills/factory/factory-qa/SKILL.md` | 730 | `bc70be0c8852` | Points to the lane renderer. No lane read required. |
+| QA reference | `skills/factory/factory-qa/SKILL.md` | 842 | `e5b632ada210` | Points to the lane renderer. No lane read required. |
 
 ### Required bytes by worker harness
 

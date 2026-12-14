@@ -74,6 +74,48 @@ def test_brief_has_the_sections_in_order() -> None:
     assert list(sections(render_qa_brief(QA_FACTS, "claude-cloud"))) == HEADINGS
 
 
+MANIFEST = {
+    "origin": "rehearsal", "lane": "lane-a", "run_id": QA_FACTS.run_id,
+    "complete": True, "parity": True, "capabilities": {"artifacts": "measured"},
+    "missing_optional": {}, "untestable": {}, "scratch": ["/tmp/lane-a/evidence"],
+}
+
+
+def test_environment_manifest_labels_dispatched_and_rehearsal_distinctly() -> None:
+    original = sections(render_qa_brief(QA_FACTS, "claude-cloud"))
+    for origin, label in (
+        ("dispatched", "The factory dispatched this lane."),
+        ("rehearsal", "This is a rehearsal that no dispatcher queued."),
+    ):
+        manifest = {**MANIFEST, "origin": origin}
+        facts = replace(QA_FACTS, environment_manifest=manifest)
+        brief = render_qa_brief(facts, "claude-cloud")
+        assert brief == render_qa_brief(facts, "cursor-cloud")
+        assert not any(name in brief.lower() for name in NAMES)
+        found = sections(brief)
+        block = found.pop("Environment manifest")
+        assert block.splitlines()[1] == label
+        assert "quoted data" in block and fenced_json(block) == manifest
+        assert found == original
+
+
+@pytest.mark.parametrize("manifest", [
+    {**MANIFEST, "origin": "unknown"},
+    {**MANIFEST, "run_id": "another-run"},
+    {**MANIFEST, "runner": "claude-cloud"},
+    {**MANIFEST, "capabilities": {"artifacts": {"detail": "private"}}},
+    {**MANIFEST, "missing_optional": {"artifacts": "private"}},
+    {**MANIFEST, "untestable": {"submit": {"reason": "private"}}},
+    {**MANIFEST, "parity": "private"},
+    {key: value for key, value in MANIFEST.items() if key != "complete"},
+    {**MANIFEST, "scratch": ["lane-a/evidence"]},
+    {**MANIFEST, "scratch": ["/tmp/lane-a/../lane-b"]},
+])
+def test_environment_manifest_is_validated(manifest: dict) -> None:
+    with pytest.raises(BriefError):
+        render_qa_brief(replace(QA_FACTS, environment_manifest=manifest), "claude-cloud")
+
+
 def test_visual_reference_follows_the_fixed_scenarios() -> None:
     refs = ("https://design.example.com/p/1", "docs/design/pricing.png")
     found = sections(render_qa_brief(replace(QA_FACTS, design_refs=refs), "claude-cloud"))

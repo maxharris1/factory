@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+
 from lib.brief.common import (
     QUESTIONS_LINES,
+    REQUIREMENT,
     Lead,
     answers_lines,
     detail_of,
+    exact_code_span,
     journey_lines,
     read_ticket_line,
     resume_lines,
@@ -34,7 +38,7 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
         )
         stance = f"{_STANCE} For a consequential tradeoff, name the options and why you chose one."
     return Lead(
-        f"Plan {ticket_ref(facts)}: map every acceptance criterion to work and a proof.",
+        f"Plan {ticket_ref(facts)}.",
         (
             "Follow the router in Skills below.",
             f"1. {read_ticket_line(facts)}",
@@ -51,7 +55,9 @@ def lead(job: Job, facts: dict, mode: str | None = None) -> Lead:
             "criteria as `- ac-<n>: ...` lines copied word for word, keeping each `ac-<n>` id, "
             "`qa(<journey>):` tag, targeted journey, file or command, and named test or obligation; "
             "`Estimate: <n>`; and one `Depends on: part <i>, <k>` line naming every part it needs, "
-            "or `Depends on: none`. With GitHub tickets and an intake label, the dispatcher files each "
+            "or `Depends on: none`. If the parent has `Touches:`, filing requires a matching write path "
+            "per part. Optional `Touches: <paths>` lines may list only matching paths. "
+            "With GitHub tickets and an intake label, the dispatcher files each "
             "parsed part as a ticket and the parent issue closes when its last part merges. Otherwise "
             "the plan waits for Max. Neither starts the build.",
             f"5. Post the plan handoff below with `round={facts['plan_round']}/2`: "
@@ -77,9 +83,16 @@ def _first_plan_lines(facts: dict) -> list[str]:
     if facts["plan_round"] != 2:
         return []
     lines = []
-    if facts["unmapped"]:
+    unmapped = facts["unmapped"]
+    if unmapped and unmapped.startswith(REQUIREMENT):
         lines.append(
-            f"The first plan left `{facts['unmapped']}` unmapped. Map it, and keep what the "
+            f"The first plan's split does not carry {_requirement_ref(unmapped.removeprefix(REQUIREMENT))} "
+            "as the ticket maps it. Copy the ticket's `(req: <id>, proof: <id>)` tags into the parts that own them, "
+            "add no ID the ticket does not name, and keep what the first plan already mapped."
+        )
+    elif unmapped:
+        lines.append(
+            f"The first plan left `{unmapped}` unmapped. Map it, and keep what the "
             "first plan already mapped."
         )
     if facts["plan_text"]:
@@ -87,14 +100,28 @@ def _first_plan_lines(facts: dict) -> list[str]:
     return lines
 
 
+# Longest requirement ID a correction quotes; split_coverage IDs have no length cap of their own.
+_REQUIREMENT_LIMIT = 128
+_REQUIREMENT_PREFIX = 64
+
+
+def _requirement_ref(requirement: str) -> str:
+    if requirement.isprintable() and requirement == requirement.strip() and len(requirement) <= _REQUIREMENT_LIMIT:
+        return f"requirement {exact_code_span(requirement)}"
+    prefix = "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode() for ch in requirement[:_REQUIREMENT_PREFIX]
+    )
+    digest = hashlib.sha256(requirement.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return (
+        f"the requirement whose ID begins {exact_code_span(prefix)} "
+        f"({len(requirement)} characters, SHA-256 `{digest}`)"
+    )
+
+
 def handoff(bot: str, facts: dict) -> tuple[str, str]:
     header = (
         f"<!-- orch:v1 kind=plan from={bot} role=builder ac=<met|unmet> "
         f"round={facts['plan_round']}/2 unsat=<id> -->"
     )
-    example = (
-        "The plan itself: the `Estimate: <n>` line, the criterion-to-work map with each "
-        "criterion's proof, and any proposed split, in at most "
-        f"{PLAN_HANDOFF_LIMIT:,} characters."
-    )
+    example = f"The plan and any proposed split in at most {PLAN_HANDOFF_LIMIT:,} characters."
     return header, example

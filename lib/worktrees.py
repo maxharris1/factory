@@ -368,6 +368,16 @@ def fetched_clone(root: Path, repo: str, heads: tuple[str, ...], template: str) 
     return clone
 
 
+def cached_clone(root: Path, repo: str, heads: tuple[str, ...], template: str) -> Path:
+    """The repo's bare clone holding every commit in heads, fetched only when one is missing."""
+    clone = _clone_path(root, repo)
+    if (clone / "HEAD").is_file():
+        with _clone_lock(clone):
+            if all(_has_commit(clone, head) for head in heads):
+                return clone
+    return fetched_clone(root, repo, heads, template)
+
+
 @contextmanager
 def detached_checkout(root: Path, repo: str, head: str, template: str) -> Iterator[Path]:
     """A throwaway detached worktree of the repo's shared clone at head (#503).

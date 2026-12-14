@@ -154,13 +154,19 @@ without the column, prints not ruled. A head with a reported primary
 and a reported shootout run is a pair, and each disagreeing pair lists
 both QA comment links. A window with no run prints one line.
 
-When the snapshot has model scorecard rows, render_metrics ends with
+When the snapshot has model scorecard rows, render_metrics includes
 each row's escape_pct: the percent of its shipped tickets whose
 lib.post_ship outcome regressed, among those whose outcome settled in
 the window (until now when --until is unset). A ticket counts for every
 bucket that ran a job on it, whenever that job ran, so a bucket with no
 job in the window still gets a row with 0 jobs. Tickets still in their
 post-ship watch are left out; a row with none settled prints -.
+
+Release scorecard v1 groups outcomes by project and UTC ISO week. Rates
+are fractions of covered outcomes. Verified delivery excludes incomplete
+outcomes from the rate while retaining them in the coverage total. For
+rounds and cycle_hours, value is the median. Usage coverage counts jobs,
+including earlier attempts on outcomes in the window.
 
 The weekly digest's shadow_calibration counts security_scans and
 change_classifications rows updated in the window, by status.
@@ -191,7 +197,7 @@ from lib.handoff import STATES, HandoffError, matching_head, parse_comment
 from lib.job_detail import load as load_job_detail
 from lib.load import Finding
 from lib.orch_yml import load_orch_yml
-from lib.pricing import resolve_cost
+from lib.pricing import resolve_cost, tokens_known
 from lib.rule_engine import GRANT_RULES, RULE_NAMES
 from lib.schema import AUT0_REPO, EFFORTS, MODEL_TOKEN, routed_effort_applies, routed_slot
 from lib.telemetry import owner_job
@@ -502,6 +508,7 @@ class Metrics:
     weekly_digest: WeeklyDigest = WeeklyDigest()
     model_scorecard: tuple[ModelScorecardRow, ...] = ()
     outcome_work: Mapping[str, object] = field(default_factory=dict)
+    release_scorecard: Mapping[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1345,6 +1352,7 @@ def build_metrics(db: Path, *, since: str | None = None, until: str | None = Non
             str(row[0])
             for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
+        work = outcome_work(connection, window)
         return Metrics(
             values=_metric_values(connection, tables, window),
             followups=_followups(connection, tables, window),
@@ -1352,7 +1360,8 @@ def build_metrics(db: Path, *, since: str | None = None, until: str | None = Non
             qa=_qa(connection, tables, window),
             weekly_digest=_weekly_digest(connection, window),
             model_scorecard=_model_scorecard(connection, tables, window),
-            outcome_work=outcome_work(connection, window),
+            outcome_work=work,
+            release_scorecard=_release_scorecard(connection, window, work["outcomes"]),
         )
     except sqlite3.DatabaseError as exc:
         raise EvalError(f"{db} is not a readable SQLite database: {exc}") from exc
@@ -1404,6 +1413,18 @@ def render_metrics(current: Metrics, baseline: Metrics | None = None) -> str:
                 f"  {name} measured {group[name]['measured']} missing {group[name]['missing']} "
                 f"p50 {_none_text(group[name]['p50'])} p90 {_none_text(group[name]['p90'])}"
                 for name in ("rounds", "retries", "active_seconds", "queue_seconds")
+            )
+    if current.release_scorecard.get("rows"):
+        lines.append(f"release scorecard v{current.release_scorecard['version']}")
+        lines.extend(_release_line(row) for row in current.release_scorecard["rows"])
+    if baseline is not None:
+        for row in _scorecard_comparison(current, baseline):
+            sample = row["sample"]
+            lines.append(
+                f"release scorecard delta {row['project']} {row['assessment']} "
+                f"current outcomes {sample['current']['outcomes']} settled {sample['current']['settled']} "
+                f"baseline outcomes {sample['baseline']['outcomes']} settled {sample['baseline']['settled']} "
+                + " ".join(f"{key} {_none_text(value)}" for key, value in row["delta"].items())
             )
     return "\n".join(lines) + "\n"
 
@@ -1465,6 +1486,7 @@ def _metrics_payload(metrics: Metrics) -> dict[str, object]:
         },
         "model_scorecard": [asdict(row) for row in metrics.model_scorecard],
         "outcome_work": dict(metrics.outcome_work),
+        "release_scorecard": dict(metrics.release_scorecard),
     }
 
 
@@ -1472,6 +1494,10 @@ def render_metrics_json(current: Metrics, baseline: Metrics | None = None) -> st
     payload = _metrics_payload(current)
     if baseline is not None:
         payload["baseline"] = _metrics_payload(baseline)
+        payload["release_scorecard"] = {
+            **current.release_scorecard,
+            "comparison": _scorecard_comparison(current, baseline),
+        }
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -3060,6 +3086,197 @@ def _qa_link(row: _QaRow, pr: str) -> str:
     if row.link:
         return row.link
     return f"https://github.com/{row.repo}/pull/{row.job_pr or pr}#issuecomment-{row.comment_id}"
+
+
+SCORECARD_VERSION = 1
+_USAGE_FIELDS = ("tokens_measured", "cost_usd_measured", "tokens_estimated", "cost_usd_estimated")
+
+
+def _release_line(row: dict) -> str:
+    parts = [row["project"], row["period"], "outcomes", str(row["outcomes"])]
+    for name, cell in row.items():
+        if not isinstance(cell, dict):
+            continue
+        value = _none_text(cell["value"])
+        if "p50" in cell:
+            value = f"p50 {_none_text(cell['p50'])} p90 {_none_text(cell['p90'])}"
+        parts.append(f"{name} {value} {cell['label']} {cell['covered']}/{cell['total']}")
+    return " ".join(parts)
+
+
+def _release_values(row: dict) -> dict[str, float | None]:
+    values = {}
+    for name, cell in row.items():
+        if isinstance(cell, dict):
+            values[name] = cell["value"]
+            if "p90" in cell:
+                values[f"{name}_p90"] = cell["p90"]
+    return values
+
+
+def _release_assessment(delta: dict[str, float | None]) -> str:
+    if (delta["escape_rate"] or 0) > 0 or (delta["verified_delivery"] or 0) < 0:
+        return "regressed"
+    if delta["escape_rate"] is None:
+        return "insufficient"
+    gains = {
+        name: value if name in ("verified_delivery", "first_review_approve") else -value
+        for name, value in delta.items() if value
+    }
+    if not gains:
+        return "unchanged"
+    if gains.keys() - {"first_review_approve"} and all(gain > 0 for gain in gains.values()):
+        return "improved"
+    return "mixed"
+
+
+def _scorecard_comparison(current: Metrics, baseline: Metrics) -> list[dict]:
+    def totals(metrics: Metrics) -> dict[str, dict]:
+        return {r["project"]: r for r in metrics.release_scorecard.get("rows", []) if r["period"] == "all"}
+
+    def sample(row: dict) -> dict[str, int]:
+        if not row:
+            return {"outcomes": 0, "settled": 0}
+        return {"outcomes": row["outcomes"], "settled": row["escape_rate"]["covered"]}
+
+    now, before = totals(current), totals(baseline)
+    comparisons = []
+    for project in sorted(now.keys() | before.keys()):
+        row, base = now.get(project, {}), before.get(project, {})
+        values, previous = _release_values(row), _release_values(base)
+        delta = {}
+        for name in values or previous:
+            value, old = values.get(name), previous.get(name)
+            delta[name] = None if value is None or old is None else round(value - old, 6)
+        comparisons.append({
+            "project": project,
+            "sample": {"current": sample(row), "baseline": sample(base)},
+            "delta": delta,
+            "assessment": "unchanged" if row == base else _release_assessment(delta),
+        })
+    return comparisons
+
+
+def _release_usage(
+    db: sqlite3.Connection, cutoff: MetricWindow
+) -> dict[post_ship.Key, list[dict[str, float]]]:
+    jobs = _columns(db, "jobs")
+    if not {"id", "repo", "ticket_id"} <= jobs:
+        return {}
+    detail = "CASE WHEN detail LIKE '%prompt_cost%' THEN job_detail(id, detail) END" if "detail" in jobs else "NULL"
+    clause, bounds = cutoff.sql("epoch(created_at)") if "created_at" in jobs else ("1", ())
+    by_ticket: dict[post_ship.Key, list[dict[str, float]]] = defaultdict(list)
+    by_job: dict[str, dict[str, float]] = {}
+    for job, repo, ticket, raw in db.execute(
+        f"SELECT id, lower(repo), ticket_id, {detail} FROM jobs WHERE {clause}", bounds
+    ):
+        usage: dict[str, float] = {}
+        prompt = _parse_detail(raw).get("prompt_cost")
+        if isinstance(prompt, dict) and prompt.get("job_id", job) == job:
+            estimate = prompt.get("estimated_tokens")
+            if type(estimate) is int and estimate >= 0:
+                usage["tokens_estimated"] = estimate
+        by_job[job] = usage
+        by_ticket[repo, str(ticket)].append(usage)
+
+    columns = _columns(db, "job_telemetry")
+    if "job_id" not in columns:
+        return by_ticket
+    fields = ", ".join(
+        name if name in columns else "NULL"
+        for name in (
+            "harness", "cost_usd", "cost_estimated", "tokens_unknown", "tokens_in", "tokens_cached", "tokens_out"
+        )
+    )
+    for job, harness, cost, estimated, unknown, raw_in, cached, raw_out in db.execute(
+        f"SELECT {owner_job(columns, 't')}, {fields} FROM job_telemetry t"
+    ):
+        if job not in by_job:
+            continue
+        t_in, _, cached, t_out = _normalize_tokens(harness, raw_in, cached, raw_out)
+        counts = dict(tokens_in=t_in, tokens_cached=cached, tokens_out=t_out)
+        if not tokens_known(unknown, **counts):
+            continue
+        usage = by_job[job]
+        usage["tokens_measured"] = usage.get("tokens_measured", 0) + t_in + t_out
+        usd = resolve_cost(harness or "", cost, cost_estimated=estimated, tokens_unknown=unknown, **counts)
+        if usd.cost_usd is not None:
+            name = "cost_usd_estimated" if usd.estimated else "cost_usd_measured"
+            usage[name] = usage.get(name, 0) + usd.cost_usd
+    return by_ticket
+
+
+def _score_cell(value: float | None, covered: int, total: int, label: str = "measured") -> dict:
+    return {
+        "value": value if covered else None,
+        "label": label if covered else "unavailable",
+        "covered": covered,
+        "total": total,
+    }
+
+
+def _score_rate(values: list[bool], total: int) -> dict:
+    return _score_cell(round(sum(values) / len(values), 4) if values else None, len(values), total)
+
+
+def _score_distribution(values: list[float], total: int) -> dict:
+    p50 = _metric_json_value(percentile(values, 0.5))
+    p90 = _metric_json_value(percentile(values, 0.9))
+    return {**_score_cell(p50, len(values), total), "p50": p50, "p90": p90}
+
+
+def _release_scorecard(db: sqlite3.Connection, window: MetricWindow, outcomes: list[dict]) -> dict:
+    if not outcomes:
+        return {"version": SCORECARD_VERSION, "rows": []}
+    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for outcome in outcomes:
+        project, at = outcome["project"], outcome["at"]
+        period = datetime.fromtimestamp(at, timezone.utc).strftime("%G-W%V") if at is not None else "unknown"
+        for key in ((project, period), (project, "all"), ("all", "all")):
+            groups[key].append(outcome)
+
+    cutoff = MetricWindow(until=window.until)
+    usage = _release_usage(db, cutoff)
+    decisions = _columns(db, "engine_decisions")
+    recorded = {"repo", "ticket_id", "outcome"} <= decisions
+    escalations: Counter[post_ship.Key] = Counter()
+    if recorded:
+        clause, bounds = cutoff.sql("decided_at")
+        escalations.update(
+            (repo, str(ticket)) for repo, ticket in db.execute(
+                f"SELECT lower(repo), ticket_id FROM engine_decisions WHERE outcome = 'escalated' AND {clause}", bounds
+            )
+        )
+
+    rows = []
+    for (project, period), members in sorted(groups.items()):
+        tickets = [(m["project"], ticket) for m in members for ticket in m["tickets"]]
+        jobs = [job for key in tickets for job in usage.get(key, ())]
+        delivered = [m for m in members if m["status"] == "delivered"]
+        deliveries = [m["status"] == "delivered" for m in members if m["status"] != "incomplete"]
+        approvals = [m["first_decision"] == "approve" for m in delivered if m["first_decision"] != "unknown"]
+        rounds = [m["rounds"]["value"] for m in delivered if m["rounds"]["label"] == "measured"]
+        escapes = [m["escaped"] for m in delivered if m["escaped"] is not None]
+        hours = [m["cycle_hours"] for m in delivered if m["cycle_hours"] is not None]
+        row = {
+            "project": project,
+            "period": period,
+            "outcomes": len(members),
+            "verified_delivery": _score_rate(deliveries, len(members)),
+            "first_review_approve": _score_rate(approvals, len(delivered)),
+            "rounds": _score_distribution(rounds, len(delivered)),
+            "escape_rate": _score_rate(escapes, len(delivered)),
+            "escalations": _score_cell(
+                sum(escalations[k] for k in tickets), len(members) if recorded else 0, len(members)
+            ),
+            "cycle_hours": _score_distribution(hours, len(delivered)),
+        }
+        for name in _USAGE_FIELDS:
+            values = [job[name] for job in jobs if name in job]
+            label = "estimated" if name.endswith("_estimated") else "measured"
+            row[name] = _score_cell(round(sum(values), 6), len(values), len(jobs), label)
+        rows.append(row)
+    return {"version": SCORECARD_VERSION, "rows": rows}
 
 
 _SCORECARD_ROLES = {"plan": "plan", "build": "build", "fix": "build", "review": "review"}

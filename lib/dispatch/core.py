@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from lib.dispatch.bookkeeping import LockLedger
 from lib.dispatch.cycle_clock import cycle_alarms
@@ -89,6 +90,7 @@ from lib.dispatch.types import (
     MovedHeadProbe,
     PoolRunner,
     QaDiff,
+    QaTargets,
     RebaseClassifier,
     Registration,
     RerunOutcome,
@@ -109,6 +111,9 @@ from lib.handoff import HandoffError, parse_comment
 from lib.job_state import JobStateConfig
 from lib.orch_yml import Approvals, Project
 from lib.queue import QueueError, SQLiteJobQueue
+
+if TYPE_CHECKING:
+    from lib.role_context import KnowledgeSources
 
 
 def _routing_unavailable(ticket: TrackedTicket, error: RoutingConfigError) -> RoutingUnavailable:
@@ -146,6 +151,7 @@ class DispatcherBase:
         ci_pool: Callable[[str], Sequence[PoolRunner]] | None = None,
         hold_carry: HoldCarry | None = None,
         qa_diff: QaDiff | None = None,
+        qa_targets: QaTargets | None = None,
         moved_head: MovedHeadProbe | None = None,
         stack_bounds: StackBoundsProbe | None = None,
         retarget_delta: RetargetDeltaProbe | None = None,
@@ -156,6 +162,7 @@ class DispatcherBase:
         security_scans: bool = False,
         change_classifications: bool = False,
         policy_roots: Mapping[str, Path] | None = None,
+        knowledge: Callable[[TrackedTicket], KnowledgeSources | None] | None = None,
     ):
         if state_path.resolve() != queue.path.resolve():
             raise QueueError("dispatcher state and queue must use one database")
@@ -198,6 +205,7 @@ class DispatcherBase:
         self.security_scans = security_scans
         self.change_classifications = change_classifications
         self.policy_roots = {repo.lower(): path for repo, path in (policy_roots or {}).items()}
+        self.knowledge = knowledge
         self.approvals = approvals if approvals is not None else Approvals()
         self.refused_harnesses = frozenset(refused_harnesses)
         self.ci_logs = ci_logs
@@ -235,7 +243,9 @@ class DispatcherBase:
         self._ticket_pass = False
         self._deferred_ships: dict[tuple[str, str], TrackedTicket] = {}
         self.review = ReviewCoordinator(queue=queue, connect=self._connect, port=self)
-        self.qa = QaCoordinator(queue=queue, connect=self._connect, qa_diff=qa_diff, port=self)
+        self.qa = QaCoordinator(
+            queue=queue, connect=self._connect, qa_diff=qa_diff, qa_targets=qa_targets, port=self
+        )
         self.holds = HoldCoordinator(
             queue=queue,
             connect=self._connect,

@@ -200,10 +200,21 @@ def test_approve_with_a_fail_spends_the_round_on_a_qa_fix(tmp_path: Path) -> Non
     assert [row[:3] for row in fixes] == [("claude", HEAD_A, "v1")]
     detail = json.loads(fixes[0][3])
     assert detail["round"] == "2/3"
+    [(run_id,)] = run.rows("SELECT run_id FROM qa_runs WHERE comment_id = 'q1'")
     assert detail["qa_findings"] == {
         "link": "comment:q1",
         "evidence_link": "https://example.test/run/1",
         "failed": ["qa-1"],
+        "diagnosis": {
+            "head": HEAD_A, "scenario": "qa-1", "criterion": "ac-1",
+            "observed_result": "[blocking] f-1 the saved draft is gone after reload",
+            "attribution": {"cause": "product-defect", "role": "builder", "inconclusive": False},
+            "source": {
+                "run_id": run_id, "attempt": 1, "runner": "claude-cloud", "arm": "primary", "lane": None,
+                "comment_id": "q1", "link": "comment:q1", "evidence_link": "https://example.test/run/1",
+            },
+            "next_check": f"Reproduce qa-1 at {HEAD_A[:12]} and compare the failing step with main before fixing it.",
+        },
     }
     assert run.rows("SELECT workflow_state, review_round FROM ticket_state") == [("fixing", 1)]
     assert run.rows("SELECT result, cause FROM qa_runs WHERE arm = 'primary'") == [("FAIL", "product")]

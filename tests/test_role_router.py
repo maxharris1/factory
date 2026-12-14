@@ -200,6 +200,47 @@ def test_second_light_plan_keeps_the_unmapped_criterion_and_estimate() -> None:
     assert "Estimate: <n>" in text and "round=2/2 unsat=<id> -->" in text
 
 
+@pytest.mark.parametrize(
+    ("requirement", "shown"),
+    [
+        ("progress/mobile", "`progress/mobile`"),
+        ("Fortschritt (mobil)", "`Fortschritt (mobil)`"),
+        ("a`b", "`` a`b ``"),
+        ("progress  mobile", "`progress  mobile`"),
+    ],
+)
+def test_second_plan_names_any_requirement_id_the_coverage_parser_accepts(requirement: str, shown: str) -> None:
+    text = _planning_brief(
+        "low", ("lib/view.py",), plan_mode="light",
+        plan_round=2, unmapped=f"requirement {requirement}", plan_text="The first plan.",
+    )
+    assert f"does not carry requirement {shown} as the ticket maps it." in text
+
+
+@pytest.mark.parametrize(
+    ("requirement", "prefix"),
+    [
+        ("a\nb", "`a\\nb`"),
+        ("a\u202eb", "`a\\u202eb`"),
+        ("x" * 129, "`" + "x" * 64 + "`"),
+        ("\ud800", "`\\ud800`"),
+    ],
+)
+def test_second_plan_names_a_requirement_id_it_cannot_quote_by_prefix_length_and_digest(
+    requirement: str, prefix: str
+) -> None:
+    text = _planning_brief(
+        "low", ("lib/view.py",), plan_mode="light",
+        plan_round=2, unmapped=f"requirement {requirement}", plan_text="The first plan.",
+    )
+    digest = hashlib.sha256(requirement.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    assert (
+        f"does not carry the requirement whose ID begins {prefix} "
+        f"({len(requirement)} characters, SHA-256 `{digest}`) as the ticket maps it."
+    ) in text
+    assert requirement not in text
+
+
 @pytest.mark.parametrize(("risk", "files"), [
     ("low", ("a.py", "b.py", "c.py", "d.py")),
     ("high", ("a.py", "b.py")),

@@ -109,6 +109,7 @@ def criteria_evidence(
     ready_starts_review: bool,
     pr_url: str | None = None,
     limit: int = TEXT_LIMIT,
+    whole: bool = False,
 ) -> CriteriaEvidence:
     """The issue fields and acceptance criteria. See the module doc."""
     candidates: list[tuple[str, str | None, str | None]] = []
@@ -127,7 +128,7 @@ def criteria_evidence(
         candidates.append(("pr", pr_url, pr_body))
     for source, url, body in candidates:
         if body is not None and body.strip():
-            text, criteria, cut = _criteria(body, limit)
+            text, criteria, cut = _criteria(body, limit, whole=whole)
             return CriteriaEvidence(issue_key, issue_url, source, url, text, criteria, cut, qa_criteria)
     return CriteriaEvidence(issue_key, issue_url, "none", None, EMPTY, (), None, qa_criteria)
 

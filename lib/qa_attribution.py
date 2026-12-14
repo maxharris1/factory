@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from lib.qa_audit import Gap
+from lib.evidence.receipt import EvidenceReceipt, verify
+from lib.intent_snapshot import IntentSnapshot
+from lib.qa_audit import AskedScenario, Gap, LaneEvidence, RunIdentity, audit_observation, canonical_path
+from lib.qa_storage import lane_prefix
 
 Cause = Literal["product-defect", "pre-existing", "setup-failure", "fixture-unavailable", "invalid-evidence", "unknown"]
 Role = Literal["builder", "product-owner", "lane-operator", "fixture-owner", "qa"]
@@ -30,6 +35,15 @@ class LaneChecks:
     app: ScenarioResult | None = None
     artifact: Check | None = None
     gaps: tuple[Gap, ...] = ()
+
+
+@dataclass(frozen=True)
+class LaneProof:
+    evidence: LaneEvidence
+    boot: Check
+    fixture: Check
+    fixture_id: str | None
+    receipt: EvidenceReceipt | None
 
 
 @dataclass(frozen=True)
@@ -88,7 +102,7 @@ def _assess(revision: str, lane: LaneChecks) -> Attribution | ScenarioResult:
     return _unknown(f"{revision} {app.id} {app.result} (cause {app.cause}): {app.observed}")
 
 
-def attribute_failure(head: LaneChecks, base: LaneChecks | None = None) -> Attribution:
+def attribute_failure(head: LaneChecks, base: LaneChecks | None = None, *, new_journey: bool = False) -> Attribution:
     current = _assess("head", head)
     if isinstance(current, Attribution):
         return current
@@ -96,6 +110,8 @@ def attribute_failure(head: LaneChecks, base: LaneChecks | None = None) -> Attri
     if current.result != "failed":
         return _unknown(detail)
     if base is None:
+        if new_journey:
+            return _unknown(f"{detail} | new journey without a baseline")
         return _unknown(f"{detail} | no base observation")
     previous = _assess("base", base)
     if isinstance(previous, Attribution):
@@ -109,3 +125,61 @@ def attribute_failure(head: LaneChecks, base: LaneChecks | None = None) -> Attri
     if previous.result == "failed" and same_observation:
         return Attribution("pre-existing", "product-owner", comparison)
     return _unknown(comparison)
+
+
+def attribute_run_failure(
+    scenario: AskedScenario,
+    head: LaneProof,
+    base: LaneProof | None = None,
+    *,
+    run: RunIdentity,
+    snapshot: IntentSnapshot,
+    now: int,
+    fetch: Callable[[str], bytes | None],
+    new_journey: bool = False,
+) -> Attribution:
+    def checks(side: Literal["head", "base"], proof: LaneProof) -> tuple[LaneChecks, EvidenceReceipt] | Attribution:
+        lane, receipt = proof.evidence, proof.receipt
+        if receipt is None:
+            return _unknown(f"{side} missing receipt")
+        audited = audit_observation(run, side, lane, scenario, receipt.sha256)
+        if isinstance(audited, str):
+            return _unknown(f"{side} evidence rejected ({audited})")
+        entry = audited.entry
+        try:
+            prefix = lane_prefix(run.repo, run.run_id, lane.lane)
+        except ValueError:
+            return _unknown(f"{side} invalid evidence location")
+        key = prefix + canonical_path(scenario.pass_output)
+        if receipt.kind != "test-result" or receipt.object_key != key or receipt.observation != entry.get("observed"):
+            return _unknown(f"{side} receipt does not match the scenario observation")
+        commit = run.head if side == "head" else run.base_commit
+        verified = verify(receipt, snapshot=snapshot, head=commit, fetch=fetch, now=now)
+        if verified.status != "verified" or verified.requirement is None:
+            return _unknown(f"{side} receipt {verified.status}")
+        if verified.requirement.ac != entry.get("criterion"):
+            return _unknown(f"{side} wrong criterion")
+        for path, digest in audited.media.items():
+            content = fetch(prefix + path)
+            if not content or hashlib.sha256(content).hexdigest() != digest:
+                return _unknown(f"{side} missing or mismatched artifact {path}")
+        app = ScenarioResult(scenario.id, entry["result"], receipt.observation, entry.get("cause"))
+        return LaneChecks(proof.boot, proof.fixture, app, Check(True, key)), receipt
+
+    current = checks("head", head)
+    if isinstance(current, Attribution):
+        return current
+    head_checks, head_receipt = current
+    if base is None:
+        return attribute_failure(head_checks, new_journey=new_journey)
+    previous = checks("base", base)
+    if isinstance(previous, Attribution):
+        return previous
+    base_checks, base_receipt = previous
+    if not head.fixture_id or not head.fixture_id.strip() or head.fixture_id != base.fixture_id:
+        return _unknown("head and base need the same fixture")
+    if head.evidence.method != base.evidence.method or head.evidence.lane == base.evidence.lane:
+        return _unknown("head and base need distinct lanes running the same method")
+    if head_receipt.environment != base_receipt.environment or head_receipt.requirement_id != base_receipt.requirement_id:
+        return _unknown("head and base need the same environment and requirement")
+    return attribute_failure(head_checks, base_checks)

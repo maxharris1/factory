@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -29,7 +30,7 @@ from lib.qa_fixture_db import (
     write_evidence,
 )
 
-USES = ("check", "open_readonly", "open_readwrite", "tables", "rows", "aggregate", "snapshot")
+USES = ("check", "open_readonly", "open_readwrite", "tables", "rows", "aggregate", "snapshot", "restore")
 
 
 @pytest.fixture
@@ -61,8 +62,9 @@ def _use(use: str, handle: LaneHandle, env: dict[str, str]) -> None:
     if use == "check":
         check(handle, env=env)
         return
-    if use in {"tables", "aggregate", "snapshot"}:
-        {"tables": tables, "aggregate": aggregate, "snapshot": snapshot}[use](handle, env=env)
+    operations = {"tables": tables, "aggregate": aggregate, "snapshot": snapshot, "restore": restore}
+    if use in operations:
+        operations[use](handle, env=env)
         return
     if use == "rows":
         rows(handle, "rows", env=env)
@@ -294,6 +296,8 @@ def test_stale_run_handle_refused(reclaim: dict[str, str], use: str, tmp_path: P
         env=env,
     )
     _seed(new, env, "b")
+    if use == "restore":
+        snapshot(new, env=env)
 
     with pytest.raises(FixtureRefused, match="stale run handle"):
         _use(use, old, env)
@@ -450,6 +454,89 @@ def test_scoped_reads_filter_and_reject_unknown_identifiers(tmp_path: Path, env:
     assert rows(handle, "tags", limit=0, env=env) == [{"name": "t000"}]
 
 
+def _has_fts5() -> bool:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        try:
+            conn.execute("CREATE VIRTUAL TABLE probe USING fts5(body)")
+        except sqlite3.OperationalError as exc:
+            if "no such module: fts5" in str(exc):
+                return False
+            raise
+    return True
+
+
+@pytest.mark.skipif(not _has_fts5(), reason="sqlite3 built without FTS5 support")
+def test_scoped_reads_with_fts5(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed_tables(handle, env)
+    before = aggregate(handle, env=env)
+    with open_readwrite(handle, env=env) as conn:
+        conn.executescript(
+            """
+            CREATE VIRTUAL TABLE docs USING fts5(body);
+            INSERT INTO docs VALUES ('first');
+            """
+        )
+    snapshot(handle, env=env)
+    data = handle.db.read_bytes()
+    mtime = handle.db.stat().st_mtime_ns
+    files = set(handle.root.iterdir())
+
+    listed = tables(handle, env=env)
+    assert "docs" not in listed
+    assert {"items", "docs_content"} <= set(listed)
+    for name in listed:
+        rows(handle, name, env=env)
+    assert rows(handle, "items", columns=["n"], where={"v": "x"}, limit=1, env=env) == [{"n": 1}]
+    with pytest.raises(FixtureRefused, match="unsupported virtual table.*docs"):
+        rows(handle, "docs", env=env)
+    with pytest.raises(FixtureRefused, match="unknown identifier"):
+        rows(handle, "missing", env=env)
+    with open_readonly(handle, env=env) as conn, pytest.raises(sqlite3.DatabaseError, match="authoriz"):
+        conn.execute("PRAGMA data_version")
+
+    after = aggregate(handle, env=env)
+    assert set(after) == set(listed)
+    assert after["items"] == before["items"]
+    assert after["items"].rows == 3
+    assert handle.db.read_bytes() == data
+    assert handle.db.stat().st_mtime_ns == mtime
+    assert set(handle.root.iterdir()) == files
+
+    record = evidence(handle, before, after)
+    dest = tmp_path / "ev.json"
+    write_evidence(handle, record, dest, env=env)
+    assert json.loads(dest.read_text()) == record
+    record["tables"]["docs"] = record["tables"]["items"]
+    with pytest.raises(FixtureRefused, match="unapproved evidence"):
+        write_evidence(handle, record, dest, env=env)
+
+    _lane(tmp_path, env, run_id="run-2")
+    with pytest.raises(FixtureRefused, match="stale run handle"):
+        rows(handle, "docs", env=env)
+
+
+def test_virtual_table_with_unavailable_module(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    with open_readwrite(handle, env=env) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE "CREATE VIRTUAL TABLE" (x);
+            INSERT INTO "CREATE VIRTUAL TABLE" VALUES (1);
+            PRAGMA writable_schema = ON;
+            INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql)
+            VALUES ('table', 'ghost', 'ghost', 0, 'CREATE VIRTUAL TABLE ghost USING missing_mod(x)');
+            PRAGMA writable_schema = OFF;
+            """
+        )
+
+    assert tables(handle, env=env) == ["CREATE VIRTUAL TABLE"]
+    assert rows(handle, "CREATE VIRTUAL TABLE", env=env) == [{"x": 1}]
+    assert set(aggregate(handle, env=env)) == {"CREATE VIRTUAL TABLE"}
+    with pytest.raises(FixtureRefused, match="unsupported virtual table.*ghost"):
+        rows(handle, "ghost", env=env)
+
+
 def test_reads_cannot_write(tmp_path: Path, env: dict[str, str]) -> None:
     handle = _lane(tmp_path, env)
     _seed_tables(handle, env)
@@ -503,12 +590,41 @@ def test_write_journey_repeats_identically_after_reset(tmp_path: Path, env: dict
     assert rows(handle, "items", env=env) == first_items
 
 
+def test_refused_restore_leaves_fresh_lane_db_absent(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+
+    with pytest.raises(FixtureRefused, match="no baseline"):
+        restore(handle, env=env)
+
+    assert not handle.db.exists()
+    assert list(handle.root.iterdir()) == [handle.root / MARKER_NAME]
+    with pytest.raises(FixtureRefused, match="no database"):
+        aggregate(handle, env=env)
+
+
+def test_refused_restore_keeps_seeded_lane_unchanged(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed_tables(handle, env)
+    before = aggregate(handle, env=env)
+    items = rows(handle, "items", env=env)
+    contents = handle.db.read_bytes()
+
+    with pytest.raises(FixtureRefused, match="no baseline"):
+        restore(handle, env=env)
+
+    assert handle.db.read_bytes() == contents
+    assert aggregate(handle, env=env) == before
+    assert rows(handle, "items", env=env) == items
+
+
 def test_restore_refuses_stale_handle_and_foreign_baseline(tmp_path: Path, env: dict[str, str]) -> None:
     old = _lane(tmp_path, env)
     _seed_tables(old, env)
     snapshot(old, env=env)
     new = claim(old.root, "fixture.db", lane="lane-a", run_id="run-2", env=env)
-    record = evidence(old, aggregate(new, env=env), aggregate(new, env=env))
+    _journey(new, env)
+    before = aggregate(new, env=env)
+    record = evidence(old, before, before)
 
     with pytest.raises(FixtureRefused, match="stale run handle"):
         restore(old, env=env)
@@ -516,6 +632,7 @@ def test_restore_refuses_stale_handle_and_foreign_baseline(tmp_path: Path, env: 
         write_evidence(old, record, tmp_path / "ev.json", env=env)
     with pytest.raises(FixtureRefused, match="no baseline"):
         restore(new, env=env)
+    assert aggregate(new, env=env) == before
     assert not (tmp_path / "ev.json").exists()
 
 

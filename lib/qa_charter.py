@@ -7,6 +7,9 @@ traits, the available fixtures drop probes that cannot run, the declared
 failure consequences rank what is left, and an explicit budget caps it. The
 charter carries the scenario and environment through unchanged; probes have
 no field that could alter them.
+
+A probe that mutates state runs only under a write action. Wording that reads
+as both a read and a write never resolves to one; only the caller's `action` can.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from lib.evidence.scenarios import Scenario
 
 ProbeKind = Literal["boundary", "recovery", "state-transition"]
 Consequence = Literal["data-loss", "duplicate-write", "unauthorized-access", "hidden-content", "stale-view"]
+Action = Literal["read", "write"]
 
 MAX_PROBES = 5
 
@@ -32,6 +36,7 @@ class Probe:
     evidence: str
     guards: frozenset[Consequence] = frozenset()
     fixture: str | None = None
+    writes: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,7 @@ class Intent:
     consequences: frozenset[Consequence]
     fixtures: frozenset[str]
     environment: str
+    action: Action | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +65,7 @@ class Charter:
     budget: Budget
     probes: tuple[Probe, ...]
     excluded: tuple[tuple[str, str], ...]
+    action: Action | Literal["unresolved"]
 
 
 SUBJECT = r"(?:user|editor|admin|viewer|owner|member|customer|someone|anyone|who|he|she|they)"
@@ -80,17 +87,32 @@ WRITE_ACTION = _action(
     "saves|submits|edits|renames|updates|changes|deletes|writes",
 )
 ROLE_TERM = re.compile(r"\b(?:role|roles|permission|permissions|admin|viewer|editor)\b", re.IGNORECASE)
-LIST_TERM = re.compile(r"\b(?:list|lists|table|feed|results|pagination|paged)\b", re.IGNORECASE)
+LIST_TERM = re.compile(r"\b(?:list|lists|listing|listings|table|feed|results|pagination|paged)\b", re.IGNORECASE)
+READ_TERM = re.compile(
+    r"\bread[\s-]?only\b|\b(?:view|views|viewing|browse|browsing|show|showing|display|displaying)\b", re.IGNORECASE
+)
 
 
-def _traits(target: str) -> set[str]:
-    """Save and role probes need a write in the target: "retry" or "viewer" alone names none."""
+def _resolve_action(target: str, declared: Action | None) -> Action | Literal["unresolved"]:
+    if declared:
+        return declared
+    if not WRITE_ACTION.search(target):
+        return "read"
+    if LIST_TERM.search(target) or READ_TERM.search(target):
+        return "unresolved"
+    return "write"
+
+
+def _traits(target: str, action: Action | Literal["unresolved"]) -> set[str]:
+    """Save and role probes need a write: "retry" or "viewer" alone names none."""
     traits = set()
-    if SAVE_ACTION.search(target):
-        traits.add("save")
     if LIST_TERM.search(target):
         traits.add("list")
-    if ROLE_TERM.search(target) and WRITE_ACTION.search(target):
+    if action != "write":
+        return traits
+    if SAVE_ACTION.search(target):
+        traits.add("save")
+    if ROLE_TERM.search(target):
         traits.add("role")
     return traits
 
@@ -103,6 +125,7 @@ CATALOG: tuple[Probe, ...] = (
         "Screenshots of the error and of the value after the retry, and the stored record count.",
         frozenset({"data-loss", "duplicate-write"}),
         "network-fault",
+        writes=True,
     ),
     Probe(
         "save-double-submit",
@@ -111,6 +134,7 @@ CATALOG: tuple[Probe, ...] = (
         "Press save twice before the first save returns.",
         "The stored record count and the network log showing one write.",
         frozenset({"duplicate-write"}),
+        writes=True,
     ),
     Probe(
         "save-reload",
@@ -119,6 +143,7 @@ CATALOG: tuple[Probe, ...] = (
         "Reload the page right after the save succeeds.",
         "A screenshot of the value after the reload.",
         frozenset({"data-loss", "stale-view"}),
+        writes=True,
     ),
     Probe(
         "save-longest-value",
@@ -127,6 +152,7 @@ CATALOG: tuple[Probe, ...] = (
         "Save the longest value the field accepts, then one character more.",
         "The stored value and the error shown for the overlong one.",
         frozenset({"data-loss"}),
+        writes=True,
     ),
     Probe(
         "list-last-item",
@@ -170,6 +196,15 @@ CATALOG: tuple[Probe, ...] = (
         "Add an item from another tab while scrolled down, then refresh.",
         "A screenshot showing the new item with the scroll position kept.",
         frozenset({"hidden-content", "stale-view"}),
+        writes=True,
+    ),
+    Probe(
+        "list-refresh-while-scrolled",
+        "list",
+        "state-transition",
+        "Open an item while scrolled down, go back, then refresh.",
+        "Screenshots before and after showing the same items with the scroll position kept.",
+        frozenset({"hidden-content", "stale-view"}),
     ),
     Probe(
         "list-empty",
@@ -187,6 +222,7 @@ CATALOG: tuple[Probe, ...] = (
         "The save response's status and a screenshot of the refusal.",
         frozenset({"unauthorized-access"}),
         "viewer-account",
+        writes=True,
     ),
     Probe(
         "role-revoked-mid-edit",
@@ -195,6 +231,7 @@ CATALOG: tuple[Probe, ...] = (
         "Revoke the role while the edit is open, then save.",
         "The save response's status and the stored value, unchanged.",
         frozenset({"unauthorized-access", "data-loss"}),
+        writes=True,
     ),
     Probe(
         "role-at-minimum",
@@ -202,6 +239,7 @@ CATALOG: tuple[Probe, ...] = (
         "boundary",
         "As the least role allowed to edit, save.",
         "A screenshot of the saved value.",
+        writes=True,
     ),
     Probe(
         "role-refusal-keeps-input",
@@ -210,20 +248,27 @@ CATALOG: tuple[Probe, ...] = (
         "After a refused save, regain the role and save again.",
         "Screenshots of the refusal and of the kept input saved on the second try.",
         frozenset({"data-loss"}),
+        writes=True,
     ),
 )
 
 
 def charter(intent: Intent, budget: Budget) -> Charter:
     """The probes for `intent`, best first, the top probe of each kind leading."""
-    traits = _traits(intent.target)
+    action = _resolve_action(intent.target, intent.action)
+    traits = _traits(intent.target, action)
     relevant = [probe for probe in CATALOG if probe.trait in traits]
     excluded = [
         (probe.id, f"needs fixture {probe.fixture}")
         for probe in relevant
         if probe.fixture and probe.fixture not in intent.fixtures
     ]
-    runnable = [probe for probe in relevant if not probe.fixture or probe.fixture in intent.fixtures]
+    excluded += [(probe.id, "needs a write action") for probe in relevant if probe.writes and action != "write"]
+    runnable = [
+        probe
+        for probe in relevant
+        if (not probe.fixture or probe.fixture in intent.fixtures) and (action == "write" or not probe.writes)
+    ]
     ranked = sorted(runnable, key=lambda probe: -len(probe.guards & intent.consequences))
     first: dict[str, Probe] = {}
     for probe in ranked:
@@ -232,4 +277,6 @@ def charter(intent: Intent, budget: Budget) -> Charter:
         probe for probe in ranked if first[probe.kind] is not probe
     ]
     excluded += [(probe.id, "over budget") for probe in ordered[budget.probes :]]
-    return Charter(intent.scenario, intent.environment, budget, tuple(ordered[: budget.probes]), tuple(excluded))
+    return Charter(
+        intent.scenario, intent.environment, budget, tuple(ordered[: budget.probes]), tuple(excluded), action
+    )

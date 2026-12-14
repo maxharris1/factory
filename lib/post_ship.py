@@ -84,7 +84,7 @@ def outcomes(
             and ship_at < item.at <= ship_at + OBSERVED_SECONDS
             and item.ticket_id not in own
             and item.issue not in own
-            and own & _references(item.title, item.repo)
+            and (not _known(until, item) or own & _references(item.title, item.repo))
         ]
         hits += overlap.get(key, [])
         hits += [

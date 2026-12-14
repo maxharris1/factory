@@ -66,6 +66,7 @@ from lib.commands.wait import (
     _wait,
     _wait_autostart,
 )
+from lib.commands.experiments import experiments_command
 from lib.commands.ops import (
     _accounts,
     _classify,
@@ -108,6 +109,7 @@ commands:
   doctor-runtime   check PyYAML, markdown-it-py and the shared dispatcher database
   eval-report      weekly eval report from a local log directory
   eval-corpus      export a labeled corpus or cohort, or score offline classifier predictions
+  experiments      offline reproducible experiment report comparing outcomes, attribution and recovery
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
@@ -200,14 +202,16 @@ doctor --live [--home PATH] [--machines PATH] [--orch PATH]
   stopped. Run it as each bot: it reads only this user's waiter config.
 
 eval-report --input PATH [--since TIME] [--until TIME] [--json]
-eval-report --db PATH --baseline PATH
+eval-report --db PATH [--baseline PATH] [--since TIME] [--until TIME] [--json]
   Print the weekly eval report for one directory of fixtures or
   collected logs. It does not contact GitHub or Linear. --json prints
-  the --input report as JSON.
-  --db prints the #209 metrics of a backed-up orch.db, opened read-only,
-  beside those of the --baseline snapshot (O4's), then the --db
-  snapshot's QA section, split by runner. Both must be plain SQLite
-  files; gunzip -k a .db.gz snapshot first.
+  either report as JSON.
+  --db reads a backed-up orch.db and shows metrics, QA by runner and
+  a release scorecard by project and ISO week. Coverage counts outcomes
+  for delivery and escalations, delivered outcomes for reviews, escapes
+  and cycle time, and jobs for tokens and cost. --baseline adds a second
+  snapshot for comparison. Both snapshots must be plain SQLite files.
+  Run gunzip -k on a .db.gz snapshot first.
 
 eval-corpus export --db PATH [--since TIME] [--until TIME] [--repo PATH]
                    --out PATH
@@ -238,6 +242,19 @@ eval-corpus score --corpus PATH --predictions PATH [--min-recall FLOAT]
   no prediction counts as unflagged. Exits 2 when recall is below
   --min-recall or fp_rate is above --max-fp-rate, or the gated ratio is
   undefined. Exits 1 naming path:line on a malformed line.
+
+experiments report --spec PATH [--pairs PATH] [--attribution PATH]
+                   [--recovery PATH] [--shadow PATH]
+                   [--db PATH [--since TIME] [--until TIME]]
+                   [--release LABEL] [--out PATH] [--json]
+  Publish a deterministic offline experiment report from an ExperimentSpec
+  and approved trial records or read-only orch.db snapshots. Compares matched
+  outcomes, QA attribution mistakes and recovery costs against the declared
+  guardrails and stop conditions, identifies the candidate revision and
+  rollback target, and reports what was measured alongside outstanding
+  uncertainty without altering routing. Missing evidence cannot produce a win.
+  --json prints canonical sorted JSON; --out writes the report atomically.
+  Exits 0 on success, 1 on unreadable or invalid inputs, and 2 on usage errors.
 
 log-message --repo OWNER/NAME [--pr N] --from BOT --to BOT [--kind KIND]
             [--log PATH]
@@ -815,6 +832,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_eval_report, argv[1:])
     if argv[0] == "eval-corpus":
         return _call(_eval_corpus, argv[1:])
+    if argv[0] == "experiments":
+        return _call(experiments_command, argv[1:])
     if argv[0] == "log-message":
         return _call(_log_message, argv[1:])
     if argv[0] == "poll":

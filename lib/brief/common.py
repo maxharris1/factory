@@ -54,8 +54,11 @@ _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
 _SKILL = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _HARNESS = re.compile(r"^(claude|codex|cursor|gemini)$")
 _UNMAPPED = re.compile(r"^(?:ac-[1-9][0-9]*|expected size|not named)$")
+REQUIREMENT = "requirement "
 _AC = re.compile(r"ac-[1-9][0-9]*")
 _URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
+_GH_PULL_URL = re.compile(r"^(https://[^/]+)/([^/]+/[^/]+)/pull/[1-9][0-9]*(?:[/?#].*)?$")
+_GH_ISSUE_REF = re.compile(r"^#([1-9][0-9]{0,9})$")
 # A PR number as the producers write it: a decimal string (TrackedTicket.pr_number).
 _NUMBER = re.compile(r"^[1-9][0-9]{0,9}$")
 _COMMENT_ID = re.compile(r"^[1-9][0-9]{0,19}$")
@@ -76,12 +79,84 @@ class Lead:
 
 
 @dataclass(frozen=True)
+class TicketClaim:
+    id: str
+    text: str
+    owner: str | None = None
+    requirement_id: str | None = None
+
+
+@dataclass(frozen=True)
 class TicketText:
     brief: str | None
     brief_source: str
     criteria_text: str | None
     criteria: tuple[tuple[str, str], ...]
     criteria_source: str
+    claims: tuple[TicketClaim, ...] = ()
+    claims_source: str | None = None
+    qa_criteria: tuple[str, ...] | None = None
+    claims_references: str | None = None
+
+
+def _resolve_source_url(
+    url: object,
+    *,
+    source: object,
+    issue_key: object,
+    source_issue: object,
+    repo: str | None,
+    fallback: str,
+) -> str:
+    candidate = _url_or(url, "")
+    if source == "issue" and repo:
+        issue_number = next(
+            (
+                match.group(1)
+                for ref in (issue_key, source_issue)
+                if isinstance(ref, str) and (match := _GH_ISSUE_REF.fullmatch(ref)) is not None
+            ),
+            None,
+        )
+        if issue_number is not None:
+            if not candidate:
+                return f"https://github.com/{repo}/issues/{issue_number}"
+            pull_match = _GH_PULL_URL.fullmatch(candidate)
+            if pull_match is not None and pull_match.group(2).casefold() == repo.casefold():
+                return f"{pull_match.group(1)}/{pull_match.group(2)}/issues/{issue_number}"
+    return candidate or fallback
+
+
+def _role_context_claims(
+    raw: object,
+    fallback_source: str,
+    *,
+    repo: str | None = None,
+    source_issue: object = None,
+) -> tuple[tuple[TicketClaim, ...], str | None]:
+    if not isinstance(raw, dict):
+        return (), None
+    from lib import role_context
+
+    try:
+        ctx = role_context.read_record(raw)
+    except (KeyError, TypeError, ValueError):
+        return (), None
+    if not ctx.intent.requirements:
+        return (), None
+    claims = tuple(
+        TicketClaim(id=req.ac, text=req.outcome, owner=req.owner, requirement_id=req.id)
+        for req in ctx.intent.requirements
+    )
+    source = _resolve_source_url(
+        _url_or(ctx.intent.source_url, _url_or(ctx.intent.issue_url, "")),
+        source=ctx.intent.source,
+        issue_key=ctx.intent.issue_key,
+        source_issue=source_issue,
+        repo=repo,
+        fallback=fallback_source,
+    )
+    return claims, source
 
 
 def ticket_texts(detail: dict[str, object], repo: str | None, pr: int | None) -> TicketText:
@@ -95,14 +170,58 @@ def ticket_texts(detail: dict[str, object], repo: str | None, pr: int | None) ->
         for item in (items if isinstance(items, list) else [])
         if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("text"), str)
     )
+    raw_qa = criteria.get("qa_criteria")
+    qa_criteria = (
+        tuple(item for item in raw_qa if isinstance(item, str))
+        if isinstance(raw_qa, list) and all(isinstance(item, str) for item in raw_qa)
+        else None
+    )
     pr_url = f"https://github.com/{repo}/pull/{pr}" if repo and pr else "the PR"
     brief_source = _url_or(detail.get("brief_url"), pr_url)
+    source_issue = detail.get("source_issue")
+    criteria_source = _resolve_source_url(
+        _url_or(criteria.get("source_url"), _url_or(criteria.get("issue_url"), "")),
+        source=criteria.get("source"),
+        issue_key=criteria.get("issue_key"),
+        source_issue=source_issue,
+        repo=repo,
+        fallback=brief_source,
+    )
+    rc_claims, rc_source = _role_context_claims(
+        detail.get("role_context"),
+        brief_source,
+        repo=repo,
+        source_issue=source_issue,
+    )
+    proof_items = from_detail(detail.get("proof")) or ()
+    if rc_claims:
+        claims, claims_source = rc_claims, rc_source
+    elif listed and (qa_criteria is not None or proof_items):
+        proof_owners = {item.id: item.kind for item in proof_items}
+        qa_set = set(qa_criteria) if qa_criteria is not None else None
+        claims = tuple(
+            TicketClaim(
+                id=item_id,
+                text=item_text,
+                owner=("qa" if item_id in qa_set else "review") if qa_set is not None else proof_owners.get(item_id),
+            )
+            for item_id, item_text in listed
+        )
+        claims_source = criteria_source
+    else:
+        claims, claims_source = (), None
+    raw_refs = detail.get("criteria_references")
+    claims_references = raw_refs if isinstance(raw_refs, str) else None
     return TicketText(
         brief=quoted,
         brief_source=brief_source,
         criteria_text=text if isinstance(text, str) and text and text != quoted else None,
         criteria=listed,
-        criteria_source=_url_or(criteria.get("source_url"), brief_source),
+        criteria_source=criteria_source,
+        claims=claims,
+        claims_source=claims_source,
+        qa_criteria=qa_criteria,
+        claims_references=claims_references,
     )
 
 
@@ -201,7 +320,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "source": source,
         "plan_round": plan_round(job.request.detail),
         "plan_title": "Plan" if build else "First plan",
-        "unmapped": unmapped if isinstance(unmapped, str) and _UNMAPPED.fullmatch(unmapped) else None,
+        "unmapped": unmapped if isinstance(unmapped, str) and _unmapped_ok(unmapped) else None,
         "plan_max_lines": (
             context.config.plan_max_lines if context is not None else DEFAULT_PLAN_MAX_LINES
         ),
@@ -223,6 +342,12 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "shared_paths": context.config.shared_paths if context is not None else None,
         "stack": _stack(detail.get("stack")),
     }
+
+
+def _unmapped_ok(unmapped: str) -> bool:
+    if not unmapped.startswith(REQUIREMENT):
+        return _UNMAPPED.fullmatch(unmapped) is not None
+    return len(unmapped) > len(REQUIREMENT)
 
 
 def _known_verify_skill_paths(recorded: object, verify: str | None, context: FactoryContext | None) -> set[str] | None:
@@ -627,10 +752,14 @@ def command_code(command: str) -> str:
 
 
 def code_span(text: str) -> str:
-    flat = " ".join(text.split())
-    longest = max((len(run) for run in re.findall(r"`+", flat)), default=0)
+    return exact_code_span(" ".join(text.split()))
+
+
+def exact_code_span(text: str) -> str:
+    """text in a code span that keeps every character, for one-line printable text."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
     ticks = "`" * (longest + 1)
-    return f"{ticks} {flat} {ticks}" if longest else f"{ticks}{flat}{ticks}"
+    return f"{ticks} {text} {ticks}" if longest else f"{ticks}{text}{ticks}"
 
 
 LIVE_SECTION_CUTOFF = datetime(2026, 12, 15, tzinfo=timezone.utc)

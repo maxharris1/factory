@@ -35,7 +35,7 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
             f"smoke set, {TEST_SCOPE} With no conflicts to resolve, the smoke set is enough.",
             push,
             *(_approved_notes(head, facts) if approved else ()),
-            *builder_notes(job, facts, show_decided=False),
+            *builder_notes(job, facts, show_decided=False, run_pre_ready=False),
             NO_CI_WAIT,
         ),
         (

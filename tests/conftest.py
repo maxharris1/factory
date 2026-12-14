@@ -350,6 +350,7 @@ def _0_reap_spawned_groups(request: pytest.FixtureRequest):
 def _sweep_spawned_groups(tmp_path_factory: pytest.TempPathFactory):
     from tests import child_reaper
 
+    procs.sweep_stale_orphans(tmp_path_factory.getbasetemp())
     yield
     if leaked := procs.sweep(child_reaper.issued, tmp_path_factory.getbasetemp(), grace=5):
         pytest.fail(

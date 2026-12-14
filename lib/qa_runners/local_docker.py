@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote
 
-from lib import qa_evidence, qa_storage
+from lib import qa_capabilities, qa_evidence, qa_storage
+from lib.factory_md import QaConfig
+from lib.qa_observations import ProbeJob
 from lib.qa_runners import (
     AgentInfo,
     AgentStatus,
@@ -92,6 +94,11 @@ def _default_run(
 def container_name_for(lane_id: str) -> str:
     digest = hashlib.sha256(lane_id.encode("utf-8")).hexdigest()[:16]
     return f"factory-qa-{digest}"
+
+
+def local_probe_job(qa: QaConfig, lane: str, run_id: str, *, browser: bool) -> ProbeJob:
+    probes = tuple(name for name, needed in qa_capabilities.describe(qa, browser=browser).items() if needed)
+    return ProbeJob(lane=lane, run_id=run_id, runner=RUNNER_NAME, probes=probes)
 
 
 def _is_daemon_outage(stderr: str) -> bool:

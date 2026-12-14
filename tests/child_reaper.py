@@ -31,6 +31,7 @@ from pathlib import Path
 
 import pytest
 
+from tests import procs
 from tests.procs import TAG, alive
 
 PROC = Path("/proc")
@@ -88,7 +89,12 @@ def _table() -> dict[int, tuple[int, int]]:
             fields = stat.rpartition(")")[2].split()
             table[int(entry.name)] = (int(fields[1]), int(fields[2]))
         return table
-    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True).stdout
+    # An empty table means the platform denied `ps` (the Codex macOS sandbox), so leak checks
+    # are a no-op there; they still run in CI and in the factory's own checks.
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True).stdout
+    except PermissionError:
+        return {}
     return {int(pid): (int(ppid), int(pgid)) for pid, ppid, pgid in (line.split() for line in out.splitlines())}
 
 
@@ -156,12 +162,15 @@ def kill(leftovers: set[int], protected: set[int], table: dict[int, tuple[int, i
             pass
 
 
-def reap(before: set[int], tag: str) -> None:
+def reap(before: set[int], tag: str, root: Path | None = None) -> None:
     me = os.getpid()
     protected = before | {me}
     for _ in range(3):
         table = _table()
-        leftovers = ((descendants(me, table) | tagged(tag)) & table.keys()) - protected
+        owned = descendants(me, table) | tagged(tag)
+        if root is not None:
+            owned.update(proc.pid for proc in procs.loops({tag}, root))
+        leftovers = (owned & table.keys()) - protected
         if not leftovers:
             return
         kill(leftovers, protected, table)
@@ -285,7 +294,8 @@ def pytest_timeout_set_timer(item: pytest.Item, settings):
 
     def handler(signum, frame):
         __tracebackhide__ = True
-        reap(item.stash.get(_before, set()), item.stash.get(_tag, ""))
+        fixtures = getattr(item, "funcargs", None) or {}
+        reap(item.stash.get(_before, set()), item.stash.get(_tag, ""), fixtures.get("tmp_path"))
         timeout_handler(signum, frame)
 
     signal.signal(signal.SIGALRM, handler)
