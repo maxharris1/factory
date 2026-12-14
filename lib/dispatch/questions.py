@@ -13,6 +13,8 @@ from lib.dispatch.constants import (
     FINISHED_STATES,
     HANDED_OFF_EXTERNALLY,
     PAUSE_CLEARS,
+    STOPPED_STATES,
+    TERMINAL_STATES,
 )
 from lib.dispatch.decisions import (
     Decision,
@@ -41,7 +43,13 @@ from lib.dispatch.helpers import (
     red_checks,
 )
 from lib.dispatch.plan import gap_of
-from lib.dispatch.retry import _has_running_job
+from lib.dispatch.retry import (
+    _action_role,
+    _collect_attempts,
+    _harness_job_rows,
+    _has_running_job,
+    changed_conditions,
+)
 from lib.dispatch.shared_rules import RebaseStep
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import Comment, PausedStep, Registration, RouteError, RoundGrant, TrackedTicket
@@ -61,6 +69,7 @@ _LIST_ITEM = re.compile(r"^(\s*)(?:[-*]|[0-9]+[.)])\s+(\S.*?)\s*$")
 _CLASSIFIED = re.compile(r"\[(observable|default-able|product)\]\s+(\S.*)")
 _DEFAULT = re.compile(r"^(\s*)Default:\s*(\S.*?)\s*$")
 _STOP_DEFAULTS = {"repeat": "Another round", "unsat": "Change the criterion"}
+_NO_REUSE_STATES = TERMINAL_STATES | {*STOPPED_STATES, HANDED_OFF_EXTERNALLY, "waiting-max"}
 
 
 @dataclass(frozen=True)
@@ -71,6 +80,50 @@ class _Offer:
     options: tuple[str, ...]
     tag: str | None = None
     default: str | None = None
+
+
+@dataclass(frozen=True)
+class _AskedOffer:
+    text: str
+    options: tuple[str, ...]
+    tag: str | None
+
+
+def _norm_text(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _asked_offers(asked: str) -> tuple[_AskedOffer, ...]:
+    found: list[_AskedOffer] = []
+    skip = 0
+    for offer in _offers(asked):
+        if skip:
+            skip -= 1
+            continue
+        skip = len(offer.options)
+        if offer.tag is None and not offer.options and "?" not in offer.text:
+            continue
+        found.append(
+            _AskedOffer(
+                _norm_text(offer.text),
+                tuple(_norm_text(option) for option in offer.options),
+                offer.tag,
+            )
+        )
+    return tuple(found)
+
+
+def _decides(question: str, text: str) -> bool:
+    return _norm_text(question) == text or any(offer.text == text for offer in _asked_offers(question))
+
+
+def _decided_offer(
+    row: sqlite3.Row, comments: Mapping[str, Comment], text: str
+) -> _AskedOffer | None:
+    question = comments.get(str(row["question_id"]))
+    if question is None or question.edited_at is not None:
+        return None
+    return next((offer for offer in _asked_offers(_handoff_body(question)) if offer.text == text), None)
 
 
 def decisions_of(question: Comment | None, answer: Comment) -> list[Decision]:
@@ -276,6 +329,45 @@ class QuestionsMixin:
                 """,
                 (ticket.repo.lower(), ticket.ticket_id),
             ).fetchone()
+            if (
+                waiting is not None
+                and not waiting["stuck"]
+                and waiting["workflow_state"] not in _NO_REUSE_STATES
+                and not evidence_check
+                and action != "clarify"
+                and recipient != "grok"
+                and (answer := self._reusable_answer(connection, ticket, comment, action, recipient, generation))
+                is not None
+            ):
+                step = PausedStep(
+                    question_id=comment.id,
+                    action=action,
+                    recipient=recipient,
+                    generation=generation,
+                    head=head,
+                    round_number=None if action == "plan" else self._review_context(ticket)[1] + 1,
+                    prior=self._resumed_step_detail(connection, ticket, comment, action, comment.id),
+                )
+                self._cancel_paused_step(connection, ticket, comment, action, recipient)
+                self._resume_step(
+                    connection,
+                    ticket,
+                    answer,
+                    step,
+                    [],
+                    None,
+                    source_comment=comment,
+                    keep_state=str(waiting["workflow_state"]),
+                )
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO review_events (repo, ticket_id, comment_id, outcome)
+                    VALUES (?, ?, ?, 'reused-decision')
+                    """,
+                    (ticket.repo.lower(), ticket.ticket_id, comment.id),
+                )
+                connection.commit()
+                return "reused-decision"
             if waiting is not None and waiting["workflow_state"] == "blocked":
                 connection.commit()
                 return "questions-while-blocked"
@@ -346,6 +438,100 @@ class QuestionsMixin:
             )
             connection.commit()
         return "waiting-max"
+
+    def _reusable_answer(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        comment: Comment,
+        action: str,
+        recipient: str,
+        generation: int,
+    ) -> Comment | None:
+        asked = _asked_offers(_handoff_body(comment))
+        if not asked:
+            return None
+        comments = {item.id: item for item in ticket.comments}
+        rows = connection.execute(
+            """
+            SELECT question_id, question, answer_id FROM decisions
+            WHERE repo = ? AND ticket_id = ?
+            ORDER BY answered_at DESC, answer_id DESC, position DESC
+            """,
+            (ticket.repo.lower(), ticket.ticket_id),
+        ).fetchall()
+        answer_ids: set[str] = set()
+        for offer in asked:
+            latest = next((row for row in rows if _decides(str(row["question"]), offer.text)), None)
+            if latest is None or _decided_offer(latest, comments, offer.text) != offer:
+                return None
+            answer_ids.add(str(latest["answer_id"]))
+        answers = [
+            self._answer_in_scope(
+                connection, ticket, comments.get(answer_id), action, recipient, generation
+            )
+            for answer_id in answer_ids
+        ]
+        if any(answer is None for answer in answers):
+            return None
+        return max(answers, key=_comment_order)
+
+    def _answer_in_scope(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        answer: Comment | None,
+        action: str,
+        recipient: str,
+        generation: int,
+    ) -> Comment | None:
+        if answer is None or answer.edited_at is not None:
+            return None
+        try:
+            fields = parse_comment(answer.body).as_dict()
+        except HandoffError:
+            return None
+        if fields["kind"] != "answers" or not self._trusted(
+            ticket, answer, fields, "grok-bot", role="orchestrator"
+        ):
+            return None
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        handled = connection.execute(
+            "SELECT outcome FROM handled_comments WHERE repo = ? AND ticket_id = ? AND comment_id = ?",
+            (*key, answer.id),
+        ).fetchone()
+        if handled is None or not str(handled["outcome"]).startswith("resumed-"):
+            return None
+        scope = connection.execute(
+            """
+            SELECT id, action, recipient, generation FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ?
+              AND source_comment_id = ? AND dedupe_key LIKE 't5:%'
+            ORDER BY created_at ASC, rowid ASC LIMIT 1
+            """,
+            (*key, answer.id),
+        ).fetchone()
+        if (
+            scope is None
+            or int(scope["generation"]) != generation
+            or scope["recipient"] != recipient
+            or _action_role(str(scope["action"])) != _action_role(action)
+        ):
+            return None
+        jobs = _harness_job_rows(connection, key)
+        since = next((index for index, job in enumerate(jobs) if job.id == scope["id"]), None)
+        if since is None:
+            return None
+        attempts = _collect_attempts(connection, jobs[since:], ticket=ticket, trusted=self._trusted)
+        if any(
+            item.state in ("failed", "stuck") and _action_role(item.action) == _action_role(action)
+            for item in attempts
+        ) or any(
+            condition.startswith("harness-changed:")
+            for condition in changed_conditions(attempts, ticket, None, step_action=action, recipient=recipient)
+        ):
+            return None
+        return answer
 
     def _cancel_paused_step(
         self,
@@ -567,7 +753,11 @@ class QuestionsMixin:
         step: PausedStep,
         decisions: list[Decision],
         grant: RoundGrant | None,
+        *,
+        source_comment: Comment | None = None,
+        keep_state: str | None = None,
     ) -> str:
+        source_comment = comment if source_comment is None else source_comment
         record_decisions(connection, ticket, step.question_id, decisions)
         prior = step.prior or {}
         rebase = prior.get("rebase") if prior.get("kind") == "rebase" else None
@@ -604,13 +794,13 @@ class QuestionsMixin:
             self._enqueue_step(
                 connection,
                 ticket,
-                comment,
+                source_comment,
                 JobRequest(
                     repo=ticket.repo,
                     ticket_id=ticket.ticket_id,
                     action=step.action,
                     recipient=step.recipient,
-                    source_comment_id=comment.id,
+                    source_comment_id=source_comment.id,
                     timeout_seconds=ticket.job_timeout_minutes * 60,
                     generation=step.generation,
                     head=step.head,
@@ -654,7 +844,12 @@ class QuestionsMixin:
             "SELECT paused_evidence_state, paused_qa_state FROM ticket_state WHERE repo = ? AND ticket_id = ?",
             (ticket.repo.lower(), ticket.ticket_id),
         ).fetchone()
-        resumed_state = paused["paused_evidence_state"] or paused["paused_qa_state"] or _state_for_action(step.action)
+        resumed_state = (
+            keep_state
+            or paused["paused_evidence_state"]
+            or paused["paused_qa_state"]
+            or _state_for_action(step.action)
+        )
         write_workflow_state(
             connection,
             ticket.repo,
