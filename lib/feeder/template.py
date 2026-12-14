@@ -16,6 +16,7 @@ from lib.dispatch.types import StackParent
 from lib.dispatcher import Comment
 from lib.factory_md import FactoryContext
 from lib.feeder_gates import _strip_raw_html_comments, is_main_fix, path_matches
+from lib.github_actions import CI_SKIP_DIRECTIVE
 from lib.handoff import Handoff, HandoffError, format_comment, parse_comment
 from lib.journeys import Journey, JourneyCode, QaCriterion, QaPlan, parse_features, problems, qa_tag
 from lib.pr_title import prefixed
@@ -507,13 +508,18 @@ def _ticket_name(issue: IntakeIssue) -> str:
     return issue.key if issue.tracker == "linear" else f"#{issue.key}"
 
 
+def _without_ci_directives(text: str) -> str:
+    return CI_SKIP_DIRECTIVE.sub(lambda match: f"({match.group(0)[1:-1]})", text)
+
+
 def _start_commit_message(issue: IntakeIssue) -> str:
-    subject = f"Start {_ticket_name(issue)}: {issue.title}"[:200]
+    subject = f"Start {_ticket_name(issue)}: {_without_ci_directives(issue.title)}"[:200]
     return f"{subject}\n\n\nskip-checks: true"
 
 
 def _pull_title(issue: IntakeIssue) -> str:
-    return prefixed(_ticket_name(issue), " ".join(issue.title.split())[:180])
+    title = _without_ci_directives(" ".join(issue.title.split()))
+    return prefixed(_ticket_name(issue), title[:180])
 
 
 def _stack_line(parent: StackParent) -> str:

@@ -24,7 +24,7 @@ from lib.dispatcher import (
     _comment_order,
 )
 from lib.dispatch.types import BaseCheck, CheckRow, CIChange, PoolRunner, PullReview, RunJob, ci_fresh
-from lib.feeder.template import IntakeIssue, _start_commit_message
+from lib.feeder.template import IntakeIssue, _pull_title, _start_commit_message
 from lib.followups import ISSUE_BODY_LIMIT
 from lib.github_actions import (
     GH,
@@ -42,7 +42,7 @@ from lib import main_fix
 from lib.hook_t7 import T7Hook
 from lib.hook_t8 import T8Hook
 from lib.queue import Job, SQLiteJobQueue
-from tests.github_skip_rules import default_squash, skips_workflows
+from tests.github_skip_rules import default_squash, has_bracket_directive, skips_workflows
 from tests.test_hooks import (
     TRUSTED_LOGINS,
     FakeBot,
@@ -893,6 +893,45 @@ def test_start_commit_ci_event_matrix(
         assert fragment in evaluated
     if route == "factory-squash-start+impl":
         assert "skip-checks:" not in evaluated.lower()
+
+
+_DIRECTIVES = ("[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]")
+_START_PREFIX_LENGTH = len("Start #42: ")
+
+
+def _ending_at(position: int, directive: str = "[skip ci]") -> str:
+    return "x" * (position - _START_PREFIX_LENGTH - len(directive)) + directive
+
+
+_DIRECTIVE_TITLES = [
+    pytest.param(f"Prevent {cased} inheritance", id=f"embedded {cased}")
+    for directive in _DIRECTIVES
+    for cased in (directive, directive.upper(), directive.title())
+] + [
+    pytest.param("[skip ci]", id="whole title"),
+    pytest.param("[SKIP CI] at start", id="at start"),
+    pytest.param("At the end [Ci Skip]", id="at end"),
+    pytest.param(_ending_at(199), id="ends at 199"),
+    pytest.param(_ending_at(200), id="ends at 200"),
+    pytest.param(_ending_at(201), id="ends at 201"),
+    pytest.param(_ending_at(204), id="straddles the cut"),
+    pytest.param("Explain skip-checks: true [no ci]", id="trailer text in title"),
+    pytest.param("Collapsed [skip  ci] spacing", id="spacing the PR title collapses"),
+]
+
+
+@pytest.mark.parametrize("title", _DIRECTIVE_TITLES)
+def test_start_commit_with_directive_title_keeps_main_push_eligible(title: str) -> None:
+    ticket = replace(_START_MATRIX_ISSUE, title=title)
+    start = _start_commit_message(ticket)
+
+    assert start.startswith("Start #42: ")
+    assert skips_workflows(start)
+    assert skips_workflows(default_squash([start]))
+    assert not skips_workflows(default_squash([start, _IMPL_COMMIT_MESSAGE]))
+    assert not skips_workflows(_factory_squash_message([start, _IMPL_COMMIT_MESSAGE]))
+    assert _pull_title(ticket).startswith("#42: ")
+    assert not has_bracket_directive(_pull_title(ticket))
 
 
 @pytest.mark.parametrize(
