@@ -1382,3 +1382,33 @@ def test_resume_pending_entry_is_adopted_by_lookup() -> None:
     assert len(unlanded.kinds("create")) == 4
     assert len(unlanded.tickets) == 4
     assert created_once.activated == created_once.plan.batch
+
+
+def test_resume_rejects_incompatible_replan_with_prior_activation() -> None:
+    drafts = (
+        DraftTicket(Ticket("a", APP), title="feat: a", body=_body()),
+        DraftTicket(Ticket("b", APP, conflicts_with=("a",)), title="feat: b", body=_body("Conflicts with: a")),
+    )
+    configs = {APP: _config("github")}
+    fake = FakeGitHubTracker()
+    first = stage_publish(
+        "init",
+        drafts,
+        configs,
+        fake,
+        authorization=_auth(tracker="github"),
+        blocked=("a",),
+    )
+    assert first.activated == ("b",)
+    fake.calls.clear()
+
+    with pytest.raises(PublishError, match="already activated b"):
+        stage_publish(
+            "init",
+            drafts,
+            configs,
+            fake,
+            authorization=_auth(tracker="github"),
+            resume_manifest=_round_trip(first),
+        )
+    assert fake.calls == []

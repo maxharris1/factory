@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import shlex
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -32,6 +35,7 @@ from lib.initiative_publish import (
     TrackerPermissionError,
     extract_program_key,
     plan_batch,
+    program_key,
     stage_publish,
 )
 from lib.initiative_requirements import (
@@ -146,10 +150,103 @@ def _load_structured(path: Path, label: str) -> object:
 
 
 def _write_atomic(path: Path, payload: object) -> None:
+    if path.is_dir():
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _validate_output_path(path: Path, label: str) -> str | None:
+    if not path.name or path.name in (".", ".."):
+        return f"{label} {path} must be a file path, not a directory"
+    if path.is_dir():
+        return f"{label} {path} is a directory; pass a file path"
+    probe = path.parent
+    while True:
+        if probe.exists() or probe.is_symlink():
+            if not probe.is_dir():
+                return f"{label} {path} has non-directory parent {probe}"
+            if not os.access(probe, os.W_OK | os.X_OK):
+                return f"{label} parent directory {probe} is not writable"
+            break
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    return None
+
+
+def _save_manifest_or_recover(
+    manifest_out: Path,
+    manifest: PublishManifest,
+) -> tuple[Path | None, str | None, str | None]:
+    payload = manifest.to_dict()
+    try:
+        _write_atomic(manifest_out, payload)
+        return manifest_out, None, None
+    except OSError as exc:
+        serialized = render_json(payload)
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                prefix="orch-initiative-manifest-",
+                suffix=".json",
+                delete=False,
+            ) as handle:
+                handle.write(serialized)
+                recovery_path = Path(handle.name)
+            return (
+                recovery_path,
+                f"failed to write manifest {manifest_out}: {exc}; saved recovery manifest to {recovery_path}",
+                None,
+            )
+        except OSError as fallback_exc:
+            return (
+                None,
+                f"failed to write manifest {manifest_out}: {exc} (recovery save failed: {fallback_exc})",
+                serialized,
+            )
+
+
+def _format_resume_command(
+    args: argparse.Namespace,
+    *,
+    resume_path: Path,
+    actor: str,
+    tracker: str,
+) -> str:
+    parts = ["orch", "initiative", "publish", "--spec", str(args.spec)]
+    if args.evidence is not None:
+        parts.extend(["--evidence", str(args.evidence)])
+    if args.acceptance is not None:
+        parts.extend(["--acceptance", str(args.acceptance)])
+    if args.configs is not None:
+        parts.extend(["--configs", str(args.configs)])
+    for entry in args.factory or ():
+        parts.extend(["--factory", entry])
+    for item in args.done or ():
+        parts.extend(["--done", item])
+    for item in args.in_flight or ():
+        parts.extend(["--in-flight", item])
+    for item in args.blocked or ():
+        parts.extend(["--blocked", item])
+    for item in args.merged or ():
+        parts.extend(["--merged", item])
+    if args.search_budget != DEFAULT_SEARCH_BUDGET:
+        parts.extend(["--search-budget", str(args.search_budget)])
+    if args.store is not None:
+        parts.extend(["--store", str(args.store)])
+    parts.extend(["--resume", str(resume_path), "--authorize", "--actor", actor, "--tracker", tracker])
+    if args.json:
+        parts.append("--json")
+    return shlex.join(parts)
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -928,6 +1025,21 @@ def _verdict_dict(verdict: Verdict) -> dict[str, Any]:
     }
 
 
+def _validate_program_keys(bundle: InitiativeBundle) -> list[str]:
+    problems: list[str] = []
+    try:
+        program_key(bundle.initiative_id, "ticket")
+    except ValueError as exc:
+        problems.append(str(exc))
+    for draft in bundle.drafts:
+        tid = draft.ticket.id
+        try:
+            program_key("initiative", tid)
+        except ValueError as exc:
+            problems.append(f"{tid}: {exc}")
+    return problems
+
+
 def _dry_run_draft_preflight(bundle: InitiativeBundle) -> list[str]:
     if not bundle.configs:
         return []
@@ -957,8 +1069,11 @@ def _dry_run_draft_preflight(bundle: InitiativeBundle) -> list[str]:
         except PublishError as exc:
             problems.append(f"{tid}: {exc}")
             continue
-        expected = f"{bundle.initiative_id}:{tid}"
-        if embedded not in (None, expected):
+        try:
+            expected: str | None = program_key(bundle.initiative_id, tid)
+        except ValueError:
+            expected = None
+        if expected is not None and embedded not in (None, expected):
             problems.append(f"{tid}: body carries program key {embedded}, expected {expected}")
         gates = parse_gate_lines(draft.body, draft.ticket.repo)
         if gates.touches and gates.touches != frozenset(draft.ticket.touches):
@@ -1029,7 +1144,7 @@ def build_plan_report(bundle: InitiativeBundle, *, search_budget: int = DEFAULT_
         ready_layers = [list(layer) for layer in graph.ready_layers()]
         longest_chain = list(graph.longest_dependency_chain())
 
-    preflight_errors: list[str] = []
+    preflight_errors: list[str] = _validate_program_keys(bundle)
     ready: ReadySet | None = None
     try:
         ready = graph.ready_set(
@@ -1042,9 +1157,10 @@ def build_plan_report(bundle: InitiativeBundle, *, search_budget: int = DEFAULT_
         preflight_errors.append(str(exc))
 
     batch_plan: BatchPlan | None = None
-    if bundle.configs and bundle.drafts and validation.is_valid and not preflight_errors:
-        preflight_errors.extend(_dry_run_draft_preflight(bundle))
-        if not preflight_errors:
+    if bundle.configs and bundle.drafts and validation.is_valid:
+        draft_errors = _dry_run_draft_preflight(bundle)
+        preflight_errors.extend(draft_errors)
+        if ready is not None and not draft_errors:
             (tracker,) = {bundle.configs[d.ticket.repo].tickets for d in bundle.drafts}
             try:
                 batch_plan = plan_batch(
@@ -1059,7 +1175,7 @@ def build_plan_report(bundle: InitiativeBundle, *, search_budget: int = DEFAULT_
                     blocked=bundle.blocked,
                     search_budget=search_budget,
                 )
-            except PublishError as exc:
+            except (PublishError, ValueError) as exc:
                 preflight_errors.append(str(exc))
 
     evidence_data = (
@@ -1202,12 +1318,18 @@ def _format_receipt_line(rec: Mapping[str, Any]) -> str:
     return f"{issue}:{key} ({rec['verification_status']}, {outcome})"
 
 
-def render_plan_text(report: Mapping[str, Any]) -> str:
-    lines: list[str] = [
-        f"Initiative: {report['initiative_id']}",
-        "Mode: dry-run (no tracker writes)",
-        "Direct dependencies:",
-    ]
+def render_plan_text(
+    report: Mapping[str, Any],
+    *,
+    include_initiative: bool = True,
+    mode_line: str | None = "Mode: dry-run (no tracker writes)",
+) -> str:
+    lines: list[str] = []
+    if include_initiative:
+        lines.append(f"Initiative: {report['initiative_id']}")
+    if mode_line is not None:
+        lines.append(mode_line)
+    lines.append("Direct dependencies:")
     deps = report["direct_dependencies"]
     if deps:
         for tid, targets in sorted(deps.items()):
@@ -1319,17 +1441,20 @@ def render_publish_text(
         f"Activated: {', '.join(manifest.activated) if manifest.activated else '(none)'}",
         "Staged tickets:",
     ]
-    for tid, entry in sorted(manifest.entries.items()):
-        ext = entry.external_id or "pending"
-        flags = []
-        if entry.readback_verified:
-            flags.append("verified")
-        if entry.activated:
-            flags.append("activated")
-        if entry.protected_reasons:
-            flags.append(f"protected: {', '.join(entry.protected_reasons)}")
-        suffix = f" [{'; '.join(flags)}]" if flags else ""
-        lines.append(f"  {tid} -> {entry.repo}#{ext}{suffix}")
+    if manifest.entries:
+        for tid, entry in sorted(manifest.entries.items()):
+            ext = entry.external_id or "pending"
+            flags = []
+            if entry.readback_verified:
+                flags.append("verified")
+            if entry.activated:
+                flags.append("activated")
+            if entry.protected_reasons:
+                flags.append(f"protected: {', '.join(entry.protected_reasons)}")
+            suffix = f" [{'; '.join(flags)}]" if flags else ""
+            lines.append(f"  {tid} -> {entry.repo}#{ext}{suffix}")
+    else:
+        lines.append("  (none)")
     if manifest.halt_reason:
         lines.append(f"Halt reason: {manifest.halt_reason}")
     if manifest_path is not None:
@@ -1349,23 +1474,50 @@ def _emit_publish_failure(
     as_json: bool,
     manifest: PublishManifest | None = None,
     manifest_path: Path | None = None,
+    actor: str | None = None,
+    inline_manifest_json: str | None = None,
 ) -> int:
     print(f"orch initiative publish: {error}", file=sys.stderr)
     print(f"orch initiative publish: next step: {action}", file=sys.stderr)
     if as_json:
+        plan_copy = dict(plan_report)
+        plan_copy["mode"] = "publish"
+        plan_copy["tracker_writes"] = (
+            sum(1 for entry in manifest.entries.values() if entry.external_id is not None)
+            if manifest is not None
+            else 0
+        )
         payload: dict[str, Any] = {
             "ok": False,
+            "status": ("halted" if manifest.halted else "published") if manifest is not None else "failed",
             "error": error,
             "action": action,
-            "plan": plan_report,
+            "plan": plan_copy,
         }
         if manifest is not None:
             payload["manifest"] = manifest.to_dict()
         if manifest_path is not None:
             payload["manifest_path"] = str(manifest_path)
         print(render_json(payload), end="")
+    elif manifest is not None:
+        print(
+            render_publish_text(
+                manifest,
+                actor=actor or "(unknown)",
+                manifest_path=manifest_path,
+            ),
+            end="",
+        )
+        if inline_manifest_json is not None:
+            print("Recoverable manifest JSON:")
+            print(inline_manifest_json, end="")
+        print()
+        print(render_plan_text(plan_report, include_initiative=False, mode_line=None), end="")
     else:
-        print(render_plan_text(plan_report), end="")
+        print(
+            render_plan_text(plan_report, mode_line="Mode: publish (failed before tracker writes)"),
+            end="",
+        )
     return 1
 
 
@@ -1458,7 +1610,8 @@ def _handle_publish(
     for flag in args.factory or ():
         _, path = _parse_factory_flag(flag)
         inputs.append(path)
-    for out_label, out_path in (("--manifest", manifest_out), ("--store", args.store)):
+    manifest_label = "--manifest" if args.manifest is not None else "--resume"
+    for out_label, out_path in ((manifest_label, manifest_out), ("--store", args.store)):
         if out_path is not None and any(_same_file(out_path, inp) for inp in inputs):
             raise InitiativeCliError(f"{out_label} {out_path} cannot be the same file as an input")
     if manifest_out is not None and args.store is not None and _same_file(manifest_out, args.store):
@@ -1518,6 +1671,16 @@ def _handle_publish(
             as_json=args.json,
         )
 
+    manifest_label = "--manifest" if args.manifest is not None else "--resume"
+    for out_label, out_path in ((manifest_label, manifest_out), ("--store", args.store)):
+        if out_path is not None and (path_err := _validate_output_path(out_path, out_label)) is not None:
+            return _emit_publish_failure(
+                error=path_err,
+                action=f"pass a writable file path to {out_label} before publishing",
+                plan_report=plan_report,
+                as_json=args.json,
+            )
+
     tracker_client: TrackerClient | LinearTrackerClient
     if client is not None:
         tracker_client = client
@@ -1559,35 +1722,76 @@ def _handle_publish(
             resume_manifest=resume_manifest,
         )
     except PublishHalted as exc:
+        saved_manifest_path: Path | None = None
+        save_error: str | None = None
+        inline_manifest_json: str | None = None
         if manifest_out is not None:
-            _write_atomic(manifest_out, exc.manifest.to_dict())
+            saved_manifest_path, save_error, inline_manifest_json = _save_manifest_or_recover(
+                manifest_out, exc.manifest
+            )
+        if saved_manifest_path is not None:
+            retry_cmd = _format_resume_command(
+                args, resume_path=saved_manifest_path, actor=auth.actor, tracker=auth.tracker
+            )
+            resume_hint = f"resolve the failure and resume safely with `{retry_cmd}`"
+        elif inline_manifest_json is not None:
             resume_hint = (
-                f"resolve the failure and resume safely with "
-                f"`orch initiative publish --spec {args.spec} --resume {manifest_out} "
-                f"--authorize --actor {auth.actor} --tracker {auth.tracker}`"
+                "save the manifest JSON printed below to a writable file, resolve the failure, "
+                "and pass it to --resume"
             )
         else:
             resume_hint = (
                 "resolve the failure and re-run with --manifest PATH so halted state is saved for --resume"
             )
         return _emit_publish_failure(
-            error=str(exc),
+            error=str(exc) if save_error is None else f"{exc}; {save_error}",
             action=resume_hint,
             plan_report=plan_report,
             as_json=args.json,
             manifest=exc.manifest,
-            manifest_path=manifest_out,
+            manifest_path=saved_manifest_path,
+            actor=auth.actor,
+            inline_manifest_json=inline_manifest_json,
         )
-    except (AuthorizationError, PublishError) as exc:
+    except (AuthorizationError, PublishError, ValueError) as exc:
+        action = (
+            "restore the original planning flags (--blocked, --search-budget) or inspect the resume manifest before retrying"
+            if args.resume is not None
+            else "fix the check above and re-run `orch initiative plan` before publishing"
+        )
         return _emit_publish_failure(
             error=str(exc),
-            action="fix the check above and re-run `orch initiative plan` before publishing",
+            action=action,
             plan_report=plan_report,
             as_json=args.json,
         )
 
     if manifest_out is not None:
-        _write_atomic(manifest_out, manifest.to_dict())
+        saved_manifest_path, save_error, inline_manifest_json = _save_manifest_or_recover(manifest_out, manifest)
+        if save_error is not None:
+            if saved_manifest_path is not None:
+                retry_cmd = _format_resume_command(
+                    args, resume_path=saved_manifest_path, actor=auth.actor, tracker=auth.tracker
+                )
+                action = (
+                    f"tracker state was already written; inspect or copy {saved_manifest_path}, "
+                    f"or resume safely with `{retry_cmd}`"
+                )
+            else:
+                action = (
+                    "tracker state was already written; save the manifest JSON printed below "
+                    "to a writable file before retrying with --resume"
+                )
+            return _emit_publish_failure(
+                error=save_error,
+                action=action,
+                plan_report=plan_report,
+                as_json=args.json,
+                manifest=manifest,
+                manifest_path=saved_manifest_path,
+                actor=auth.actor,
+                inline_manifest_json=inline_manifest_json,
+            )
 
     if args.json:
         payload: dict[str, Any] = {
@@ -1653,6 +1857,6 @@ def initiative_command(
         if args.command == "publish":
             return _handle_publish(args, client=client)
         return _handle_status(args)
-    except (InitiativeCliError, OSError) as exc:
+    except (InitiativeCliError, OSError, ValueError) as exc:
         print(f"orch initiative {args.command}: {exc}", file=sys.stderr)
         return 1

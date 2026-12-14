@@ -973,6 +973,11 @@ def _check_resume(
         raise PublishError(
             f"resume manifest activated {list(resume.activated)} disagrees with the entries marked activated"
         )
+    if incompatible := [tid for tid in resume.activated if tid not in plan.batch]:
+        raise PublishError(
+            f"resume manifest already activated {', '.join(incompatible)}, "
+            f"which is not in planned batch {', '.join(plan.batch) or '(none)'}"
+        )
     by_id = {draft.ticket.id: draft for draft in drafts}
     linear = plan.tracker == "linear"
     seen_ids: dict[tuple[str, str], str] = {}
@@ -1044,7 +1049,10 @@ def stage_publish(
     linear = plan.tracker == "linear"
     configs = {repo.strip().lower(): config for repo, config in configs.items()}
     intake = _intake_for(plan.tracker, drafts, client, intake_labels, intake_states)
-    keys = {d.ticket.id: program_key(initiative_id, d.ticket.id) for d in drafts}
+    try:
+        keys = {d.ticket.id: program_key(initiative_id, d.ticket.id) for d in drafts}
+    except ValueError as exc:
+        raise PublishError(str(exc)) from exc
     linear_drafts = frozenset(keys) if linear else None
     if linear:
         prefix = "Z" * (max(map(len, keys)) + 1)

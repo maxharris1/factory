@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -905,3 +907,400 @@ def test_plan_cli_overlays_factory_done_deferred_split_coverage_and_usage(tmp_pa
     bad_sub = _run_orch(["initiative", "unknown-cmd"])
     assert bad_sub.returncode == 2
 
+
+def _conflict_spec_and_factory(
+    tmp_path: Path,
+    *,
+    initiative_id: str = "demo",
+    body_a: str = "Risk: low\nPlan first: no\n\n## Acceptance criteria\n- Implement A",
+    ticket_a_id: str = "A",
+) -> tuple[Path, Path]:
+    spec_path = _write_json(
+        tmp_path / "spec.json",
+        {
+            "initiative_id": initiative_id,
+            "repo": "o/r",
+            "drafts": [
+                {"id": ticket_a_id, "title": "Build A", "body": body_a},
+                {
+                    "id": "B",
+                    "title": "Build B",
+                    "conflicts_with": [ticket_a_id],
+                    "body": "Risk: low\nPlan first: no\n\n## Acceptance criteria\n- Implement B",
+                },
+            ],
+        },
+    )
+    factory_path = tmp_path / "factory.md"
+    factory_path.write_text(
+        "---\n" + yaml.safe_dump(_factory_config("github"), sort_keys=False) + "---\n",
+        encoding="utf-8",
+    )
+    return spec_path, factory_path
+
+
+def test_f1_resume_rejects_incompatible_replan_with_prior_activation(tmp_path: Path) -> None:
+    spec_path, factory_path = _conflict_spec_and_factory(tmp_path)
+    store_path = tmp_path / "store.json"
+    manifest_path = tmp_path / "m.json"
+
+    first = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--blocked",
+            "A",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--manifest",
+            str(manifest_path),
+        ]
+    )
+    assert first.returncode == 0, first.stderr
+    assert "Activated: B" in first.stdout
+
+    manifest_before = manifest_path.read_text(encoding="utf-8")
+    second = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--resume",
+            str(manifest_path),
+        ]
+    )
+    assert second.returncode == 1
+    assert "B" in second.stderr
+    assert "Direct dependencies:" in second.stdout
+    assert manifest_path.read_text(encoding="utf-8") == manifest_before
+
+    store_tickets = {t["title"]: t for t in json.loads(store_path.read_text(encoding="utf-8"))["tickets"]}
+    assert store_tickets["Build B"]["active"] is True
+    assert store_tickets["Build A"]["active"] is False
+
+
+def test_f2_invalid_manifest_destination_rejected_before_staging_and_post_save_failure_is_recoverable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec_path, factory_path = _conflict_spec_and_factory(tmp_path)
+    store_path = tmp_path / "store.json"
+    manifest_dir = tmp_path / "manifest-dir"
+    manifest_dir.mkdir()
+
+    dir_res = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--manifest",
+            str(manifest_dir),
+        ]
+    )
+    assert dir_res.returncode == 1
+    assert "directory" in dir_res.stderr.lower()
+    assert "Direct dependencies:" in dir_res.stdout
+    assert not store_path.exists()
+    assert not list(tmp_path.glob(".*.tmp"))
+
+    # Non-directory parent must also fail before staging.
+    file_parent = tmp_path / "not-a-dir"
+    file_parent.write_text("file\n", encoding="utf-8")
+    bad_parent_res = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--manifest",
+            str(file_parent / "m.json"),
+        ]
+    )
+    assert bad_parent_res.returncode == 1
+    assert not store_path.exists()
+
+    # Retrying with a valid file now succeeds cleanly.
+    valid_manifest = tmp_path / "m.json"
+    ok_res = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--manifest",
+            str(valid_manifest),
+        ]
+    )
+    assert ok_res.returncode == 0, ok_res.stderr
+
+    # If saving the manifest still fails after activation, surface a recoverable manifest.
+    store2 = tmp_path / "store2.json"
+    manifest2 = tmp_path / "m2.json"
+    orig_write_atomic = initiative_cmd._write_atomic
+
+    def flaky_write_atomic(path: Path, payload: object) -> None:
+        if path == manifest2:
+            raise OSError("simulated disk full saving manifest")
+        orig_write_atomic(path, payload)
+
+    monkeypatch.setattr(initiative_cmd, "_write_atomic", flaky_write_atomic)
+    rc = initiative_cmd.initiative_command(
+        [
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store2),
+            "--manifest",
+            str(manifest2),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "simulated disk full" in captured.err
+    assert "Activated: A" in captured.out
+    assert "Mode: dry-run" not in captured.out
+    match = re.search(r"`([^`]+)`", captured.err)
+    assert match is not None, captured.err
+    retry_tokens = shlex.split(match.group(1))
+    assert retry_tokens[:3] == ["orch", "initiative", "publish"]
+    recovery_path = Path(retry_tokens[retry_tokens.index("--resume") + 1])
+    assert recovery_path.is_file()
+    try:
+        resumed = _run_orch(retry_tokens[1:])
+        assert resumed.returncode == 0, resumed.stderr
+        assert len(json.loads(store2.read_text(encoding="utf-8"))["tickets"]) == 2
+    finally:
+        recovery_path.unlink(missing_ok=True)
+
+
+def test_f3_readback_halt_reports_actual_halted_state_and_staged_ids_alongside_graph(tmp_path: Path) -> None:
+    spec_path, factory_path = _conflict_spec_and_factory(tmp_path, body_a="Missing intake fields")
+    store_path = tmp_path / "store.json"
+    manifest_path = tmp_path / "m.json"
+
+    res = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--manifest",
+            str(manifest_path),
+        ]
+    )
+    assert res.returncode == 1
+    assert "Mode: dry-run" not in res.stdout
+    assert "no tracker writes" not in res.stdout.lower()
+    assert "Status: halted" in res.stdout
+    assert "A -> o/r#1" in res.stdout
+    assert "B -> o/r#2" in res.stdout
+    assert f"Manifest: {manifest_path}" in res.stdout
+    assert "Direct dependencies:" in res.stdout
+    assert "Temporary conflicts:" in res.stdout
+
+    res_json = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--resume",
+            str(manifest_path),
+            "--json",
+        ]
+    )
+    assert res_json.returncode == 1
+    payload = json.loads(res_json.stdout)
+    assert payload["ok"] is False
+    assert payload["status"] == "halted"
+    assert payload["plan"]["mode"] == "publish"
+    assert payload["plan"]["tracker_writes"] == 2
+    assert payload["manifest"]["halted"] is True
+
+
+def test_f4_printed_retry_command_preserves_store_config_and_planning_flags(tmp_path: Path) -> None:
+    spec_path, factory_path = _conflict_spec_and_factory(tmp_path)
+    store_path = _write_json(
+        tmp_path / "store.json",
+        {"version": 1, "tracker": "github", "denied_repos": ["o/r"]},
+    )
+    manifest_path = tmp_path / "m.json"
+
+    halted = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--blocked",
+            "A",
+            "--search-budget",
+            "5",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--manifest",
+            str(manifest_path),
+        ]
+    )
+    assert halted.returncode == 1
+    match = re.search(r"`([^`]+)`", halted.stderr)
+    assert match is not None, halted.stderr
+    retry_tokens = shlex.split(match.group(1))
+    assert retry_tokens[:3] == ["orch", "initiative", "publish"]
+    assert "--store" in retry_tokens
+    assert "--factory" in retry_tokens
+    assert "--blocked" in retry_tokens
+    assert "--search-budget" in retry_tokens
+    assert "--resume" in retry_tokens
+
+    # Clear denied_repos and execute the printed retry command verbatim.
+    _write_json(store_path, {"version": 1, "tracker": "github", "denied_repos": []})
+    resumed = _run_orch(retry_tokens[1:])
+    assert resumed.returncode == 0, resumed.stderr
+    assert "Activated: B" in resumed.stdout
+    store_tickets = {t["title"]: t for t in json.loads(store_path.read_text(encoding="utf-8"))["tickets"]}
+    assert store_tickets["Build B"]["active"] is True
+    assert store_tickets["Build A"]["active"] is False
+
+
+def test_f5_invalid_program_key_fails_preflight_with_offending_id_and_retains_graph(tmp_path: Path) -> None:
+    spec_path, factory_path = _conflict_spec_and_factory(tmp_path, initiative_id="Spring project")
+    store_path = tmp_path / "store.json"
+    manifest_path = tmp_path / "m.json"
+
+    dry = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--dry-run",
+        ]
+    )
+    assert dry.returncode == 1
+    assert "Spring project" in dry.stderr
+    assert "Spring project" in dry.stdout
+    assert "Preflight errors:" in dry.stdout
+    assert "Direct dependencies:" in dry.stdout
+    assert "Temporary conflicts:" in dry.stdout
+
+    plan_no_cfg = _run_orch(["initiative", "plan", "--spec", str(spec_path)])
+    assert plan_no_cfg.returncode == 1
+    assert "Spring project" in plan_no_cfg.stderr
+    assert "Spring project" in plan_no_cfg.stdout
+    assert "Direct dependencies:" in plan_no_cfg.stdout
+
+    pub = _run_orch(
+        [
+            "initiative",
+            "publish",
+            "--spec",
+            str(spec_path),
+            "--factory",
+            f"o/r={factory_path}",
+            "--authorize",
+            "--actor",
+            "owner",
+            "--tracker",
+            "github",
+            "--store",
+            str(store_path),
+            "--manifest",
+            str(manifest_path),
+        ]
+    )
+    assert pub.returncode == 1
+    assert "Spring project" in pub.stderr
+    assert "Spring project" in pub.stdout
+    assert "Direct dependencies:" in pub.stdout
+    assert not store_path.exists()
+    assert not manifest_path.exists()
+
+    # Also verify invalid ticket IDs fail preflight with the offending ticket ID.
+    bad_ticket_spec, _ = _conflict_spec_and_factory(tmp_path, initiative_id="demo", ticket_a_id="Task A")
+    bad_ticket_plan = _run_orch(["initiative", "plan", "--spec", str(bad_ticket_spec)])
+    assert bad_ticket_plan.returncode == 1
+    assert "Task A" in bad_ticket_plan.stderr
+    assert "Task A" in bad_ticket_plan.stdout
+    assert "Direct dependencies:" in bad_ticket_plan.stdout
