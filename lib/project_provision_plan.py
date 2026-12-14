@@ -12,21 +12,26 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, is_dataclass, replace
 from pathlib import Path
+from typing import Any
 
-from lib.orch_yml import DEFAULT_INTAKE_LABEL
+from lib.orch_yml import DEFAULT_INTAKE_LABEL, Intake
 from lib.orch_yml import Project as OrchProject
-from lib.project_identity import UnknownRepoError, normalize_repo, split_repo
-from lib.project_manifest import ProjectManifest, TrustedSettings
+from lib.project_identity import RepoBinding, UnknownRepoError, normalize_repo, split_repo
+from lib.project_manifest import ManifestRepo, ProjectManifest, TrustedSettings, recheck_manifest
 from lib.project_profiles import PROFILES, render_profile
 from lib.project_scaffold import CHECK, SETUP, SkeletonFile, _entry
 from lib.self_deploy import own_repo
-from lib.ticket_check_git import GitCheckoutError, git_read_blob, git_tree_blobs, resolve_trusted_revision
+from lib.ticket_check_git import GitCheckoutError, git_blob_bytes, git_tree_entries, resolve_branch_revision
 
 CREATE = "create"
 ADOPT = "adopt"
 VISIBILITIES = ("private", "public")
+TREE = "040000"
+REGULAR = ("100644", "100755")
+REGISTRATION_FIELDS = ("factory_ref", "linear_project_ids", "intake", "base_branches")
 
 
 class StalePreviewError(ValueError):
@@ -110,7 +115,8 @@ def preview(
     rendered = render_profile(manifest, request.profile, entry.repo)
     profile = PROFILES[request.profile]
     registered = trusted.registration(name)
-    blockers: list[Blocker] = []
+    binding = _binding(trusted, name)
+    blockers = [Blocker(f.code, f"{f.field}: {f.message}") for f in recheck_manifest(manifest, trusted)]
 
     if request.visibility not in VISIBILITIES:
         blockers.append(Blocker("missing-visibility", f"State whether {name} is {' or '.join(VISIBILITIES)}."))
@@ -119,7 +125,7 @@ def preview(
     files: tuple[FileAction, ...] = ()
     if checkout is None:
         files = tuple(FileAction(item.path, "add") for item in rendered)
-        if registered is not None or _bound(trusted, name):
+        if registered is not None or binding is not None:
             blockers.append(Blocker("repository-exists", f"{name} is already registered; adopt it instead."))
         if owner not in request.create_owners:
             blockers.append(Blocker("missing-authority", f"No approval to create repositories under {owner}."))
@@ -127,16 +133,30 @@ def preview(
         if own_repo(checkout) != name:
             raise ValueError(f"checkout is not a clone of {name}")
         try:
-            revision = resolve_trusted_revision(checkout, entry.base)
+            revision = resolve_branch_revision(checkout, entry.base)
         except GitCheckoutError:
             blockers.append(Blocker("missing-branch", f"The checkout has no {entry.base} branch to adopt."))
         else:
             files = _compare(checkout, revision, rendered)
+        occupied = [item.path for item in files if item.action == "conflict"]
+        if occupied:
+            blockers.append(Blocker(
+                "occupied-path",
+                f"Existing entries in {entry.base} occupy {', '.join(occupied)}; adding them would replace them.",
+            ))
 
     labels: tuple[str, ...] = ()
     if manifest.intake is not None and manifest.tracker.kind == "github":
         labels = (manifest.intake.label or DEFAULT_INTAKE_LABEL,)
-    registration = _registration_diff(manifest, name, registered)
+    after = _registered_after(manifest, entry, name, registered)
+    registration = _registration_diff(name, registered, after)
+    for lid in manifest.tracker.linear_project_ids or (None,):
+        if after.base_for(lid) != entry.base:
+            where = f" for Linear project {lid}" if lid else ""
+            blockers.append(Blocker(
+                "base-mismatch",
+                f"The registration would base {name}{where} on {after.base_for(lid)}, not {entry.base}.",
+            ))
     added = [item.path for item in files if item.action == "add"]
     operations: list[Operation] = []
     if request.mode == CREATE:
@@ -180,9 +200,10 @@ def preview(
         blockers=tuple(blockers),
         digest="",
     )
-    payload = json.dumps(
-        [asdict(manifest), asdict(request), asdict(plan)], sort_keys=True, default=sorted,
-    )
+    authority = {
+        "reviewers": trusted.reviewers, "journeys": trusted.journeys, "registration": registered, "binding": binding,
+    }
+    payload = json.dumps([manifest, request, plan, authority], sort_keys=True, default=_plain)
     return replace(plan, digest=hashlib.sha256(payload.encode()).hexdigest())
 
 
@@ -225,21 +246,36 @@ def render(plan: ProvisionPlan) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _bound(trusted: TrustedSettings, repo: str) -> bool:
+def _plain(value: Any) -> Any:
+    if is_dataclass(value):
+        return {item.name: getattr(value, item.name) for item in fields(value)}
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    raise TypeError(f"cannot digest {type(value).__name__}")
+
+
+def _binding(trusted: TrustedSettings, repo: str) -> RepoBinding | None:
     try:
-        trusted.registry.resolve_binding(repo)
+        return trusted.registry.resolve_binding(repo)
     except UnknownRepoError:
-        return False
-    return True
+        return None
 
 
 def _compare(checkout: Path, revision: str, rendered: tuple[SkeletonFile, ...]) -> tuple[FileAction, ...]:
-    blobs = git_tree_blobs(checkout, revision)
+    """Add only where nothing exists at the path or any parent; any other existing entry stays as it is."""
+    tree = git_tree_entries(checkout, revision)
     actions = []
     for item in rendered:
-        if item.path not in blobs:
+        parts = item.path.split("/")
+        parents = ["/".join(parts[:end]) for end in range(1, len(parts))]
+        mode, sha = tree.get(item.path, (None, ""))
+        if mode == TREE or any(tree.get(parent, (TREE,))[0] != TREE for parent in parents):
+            action = "conflict"
+        elif mode is None:
             action = "add"
-        elif git_read_blob(checkout, blobs[item.path], label=item.path) == item.text:
+        elif mode in REGULAR and git_blob_bytes(checkout, sha) == item.text.encode():
             action = "keep"
         else:
             action = "preserve"
@@ -247,33 +283,47 @@ def _compare(checkout: Path, revision: str, rendered: tuple[SkeletonFile, ...]) 
     return tuple(actions)
 
 
-def _registration_diff(
-    manifest: ProjectManifest, repo: str, registered: OrchProject | None,
-) -> tuple[RegistrationChange, ...]:
-    linear = manifest.tracker.kind == "linear"
-    if manifest.intake is None:
-        intake = None
-    elif linear:
-        intake = f"linear_state {manifest.intake.linear_state}"
-    else:
-        intake = f"label {manifest.intake.label or DEFAULT_INTAKE_LABEL}"
-    after = {
-        "factory_ref": manifest.trusted_ref,
-        "linear_project_ids": ", ".join(sorted(manifest.tracker.linear_project_ids)) or None,
-        "intake": intake,
-    }
-    before: dict[str, str | None] = dict.fromkeys(after)
+def _registered_after(
+    manifest: ProjectManifest, entry: ManifestRepo, repo: str, registered: OrchProject | None,
+) -> OrchProject:
+    """The orch.yml entry after applying the plan: an existing one keeps every setting the manifest omits."""
     if registered is not None:
-        current = registered.intake
-        before = {
-            "factory_ref": registered.factory_ref,
-            "linear_project_ids": ", ".join(sorted(registered.linear_project_ids)) or None,
-            "intake": None if current is None else (
-                f"linear_state {current.linear_state}" if registered.linear_project_ids
-                else f"label {current.label or DEFAULT_INTAKE_LABEL}"
-            ),
-        }
-    changes = [RegistrationChange(key, before[key], after[key]) for key in after if before[key] != after[key]]
+        return replace(registered, factory_ref=registered.factory_ref or manifest.trusted_ref)
+    ids = manifest.tracker.linear_project_ids
+    intake = None
+    if manifest.intake is not None:
+        intake = Intake(
+            label=manifest.intake.label,
+            linear_state=manifest.intake.linear_state,
+            base_branches={lid: entry.base for lid in ids if entry.base != manifest.trusted_ref},
+        )
+    return OrchProject(repo=repo, factory_ref=manifest.trusted_ref, linear_project_ids=frozenset(ids), intake=intake)
+
+
+def _registration_fields(project: OrchProject | None) -> dict[str, str | None]:
+    if project is None:
+        return dict.fromkeys(REGISTRATION_FIELDS)
+    intake = project.intake
+    if intake is None:
+        shown = None
+    elif project.linear_project_ids:
+        shown = f"linear_state {intake.linear_state}"
+    else:
+        shown = f"label {intake.label or DEFAULT_INTAKE_LABEL}"
+    branches = {} if intake is None else intake.base_branches
+    return {
+        "factory_ref": project.factory_ref,
+        "linear_project_ids": ", ".join(sorted(project.linear_project_ids)) or None,
+        "intake": shown,
+        "base_branches": ", ".join(f"{lid} -> {base}" for lid, base in sorted(branches.items())) or None,
+    }
+
+
+def _registration_diff(
+    repo: str, registered: OrchProject | None, after: OrchProject,
+) -> tuple[RegistrationChange, ...]:
+    before, now = _registration_fields(registered), _registration_fields(after)
+    changes = [RegistrationChange(key, before[key], now[key]) for key in REGISTRATION_FIELDS if before[key] != now[key]]
     if registered is None:
         changes.insert(0, RegistrationChange("repo", None, repo))
     return tuple(changes)

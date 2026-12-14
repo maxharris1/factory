@@ -30,7 +30,7 @@ def _trusted(*registrations: Project) -> TrustedSettings:
     )
 
 
-def _manifest(repo: str, trusted: TrustedSettings) -> ProjectManifest:
+def _manifest(repo: str, trusted: TrustedSettings, **changes: Any) -> ProjectManifest:
     data: dict[str, Any] = {
         "version": 1,
         "project": {"id": "shop" if repo == SHOP else "new-app"},
@@ -42,6 +42,8 @@ def _manifest(repo: str, trusted: TrustedSettings) -> ProjectManifest:
         "review": {"owners": ["alice"]},
         "verification": {"profile": "none"},
     }
+    data.update(changes)
+    data = {key: value for key, value in data.items() if value is not None}
     result = validate_manifest(data, trusted)
     assert result.manifest is not None, result.findings
     return result.manifest
@@ -53,13 +55,16 @@ def _git(root: Path, *args: str) -> str:
     ).strip()
 
 
-def _shop(root: Path, files: dict[str, str]) -> None:
+def _shop(root: Path, files: dict[str, str | bytes]) -> None:
     root.mkdir()
     _git(root, "init", "-q", "-b", "main")
     _git(root, "remote", "add", "origin", f"https://github.com/{SHOP}.git")
     for path, text in files.items():
         (root / path).parent.mkdir(parents=True, exist_ok=True)
-        (root / path).write_text(text)
+        if isinstance(text, bytes):
+            (root / path).write_bytes(text)
+        else:
+            (root / path).write_text(text)
     _git(root, "add", ".")
     _git(root, "commit", "-qm", "initial")
 
@@ -212,9 +217,9 @@ def test_creating_a_registered_repository_is_refused_not_overwritten(adopted):
 
 def test_adoption_without_the_base_branch_plans_no_files(adopted):
     root, manifest, trusted = adopted
+    _git(root, "branch", "-m", "develop")
     plan = provision.preview(
-        replace(manifest, repos=(replace(manifest.repos[0], base="release"),)),
-        trusted, provision.ProvisionRequest(provision.ADOPT, "python", "private"), checkout=root,
+        manifest, trusted, provision.ProvisionRequest(provision.ADOPT, "python", "private"), checkout=root,
     )
 
     assert [b.code for b in plan.blockers] == ["missing-branch"]
@@ -240,3 +245,109 @@ def test_mode_and_checkout_must_be_explicit_and_match(adopted, tmp_path):
         provision.preview(
             manifest, trusted, provision.ProvisionRequest(provision.ADOPT, "python", "private"), checkout=other,
         )
+
+
+ADOPT_PYTHON = provision.ProvisionRequest(provision.ADOPT, "python", "private")
+LINEAR = {"kind": "linear", "linear_project_ids": ["L1"]}
+
+
+def test_changed_authority_invalidates_the_preview_and_blocks_a_fresh_one(adopted):
+    root, manifest, trusted = adopted
+    plan = provision.preview(manifest, trusted, ADOPT_PYTHON, checkout=root)
+    assert plan.ready
+
+    no_reviewers = replace(trusted, reviewers=frozenset())
+    with pytest.raises(provision.StalePreviewError):
+        provision.require_current(plan, manifest, no_reviewers, ADOPT_PYTHON, checkout=root)
+    fresh = provision.preview(manifest, no_reviewers, ADOPT_PYTHON, checkout=root)
+    assert "untrusted-owner" in {b.code for b in fresh.blockers}
+
+    registered = trusted.registrations[0]
+    narrowed = replace(
+        trusted, registrations=(replace(registered, intake=replace(registered.intake, trusted=frozenset({"bob"}))),),
+    )
+    assert validate_manifest(_data_of(manifest), narrowed).manifest is not None
+    with pytest.raises(provision.StalePreviewError):
+        provision.require_current(plan, manifest, narrowed, ADOPT_PYTHON, checkout=root)
+
+
+def _data_of(manifest: ProjectManifest) -> dict[str, Any]:
+    return {
+        "version": 1, "project": {"id": manifest.project_id}, "trusted_ref": manifest.trusted_ref,
+        "repos": [{"repo": r.repo, "base": r.base} for r in manifest.repos],
+        "product_source": {"kind": "doc", "location": "docs/product.md"}, "tracker": {"kind": "github"},
+        "intake": {"label": manifest.intake.label}, "review": {"owners": list(manifest.review_owners)},
+        "verification": {"profile": "none"},
+    }
+
+
+def test_omitted_settings_keep_the_existing_registration(adopted):
+    root, _manifest_with_intake, trusted = adopted
+    plan = provision.preview(_manifest(SHOP, trusted, intake=None), trusted, ADOPT_PYTHON, checkout=root)
+    assert plan.registration == ()
+
+    linear = _trusted(Project(
+        repo=SHOP, factory_ref="main", linear_project_ids=frozenset({"L1", "L2"}), intake=Intake(linear_state="Ready"),
+    ))
+    subset = _manifest(SHOP, linear, tracker=LINEAR, intake={"linear_state": "Ready"})
+    plan = provision.preview(subset, linear, ADOPT_PYTHON, checkout=root)
+    assert plan.registration == ()
+    assert plan.ready
+
+
+def test_the_registration_diff_carries_the_previewed_branch():
+    trusted = _trusted()
+    create = provision.ProvisionRequest(provision.CREATE, "python", "private", frozenset({"acme"}))
+    manifest = _manifest(
+        NEW, trusted, repos=[{"repo": NEW, "base": "release"}], tracker=LINEAR, intake={"linear_state": "Ready"},
+    )
+
+    plan = provision.preview(manifest, trusted, create)
+
+    assert plan.ready
+    assert ("base_branches", None, "L1 -> release") in [(c.field, c.before, c.after) for c in plan.registration]
+
+    github = _manifest(NEW, trusted, repos=[{"repo": NEW, "base": "release"}])
+    plan = provision.preview(github, trusted, create)
+    assert [b.code for b in plan.blockers] == ["base-mismatch"]
+
+
+def test_a_tag_is_not_a_base_branch(adopted):
+    root, manifest, trusted = adopted
+    _git(root, "branch", "-m", "develop")
+    _git(root, "tag", "main")
+
+    plan = provision.preview(manifest, trusted, ADOPT_PYTHON, checkout=root)
+
+    assert [b.code for b in plan.blockers] == ["missing-branch"]
+    assert "open-pull-request" not in {op.kind for op in plan.operations}
+
+
+def test_adoption_never_adds_over_an_occupied_path(tmp_path):
+    trusted = _trusted(Project(repo=SHOP, factory_ref="main", intake=Intake(label="factory:ready")))
+    manifest = _manifest(SHOP, trusted)
+    root = tmp_path / "shop"
+    _shop(root, {"README.md": "# Shop\n", "scripts": "not a directory\n"})
+    (root / "factory.md").symlink_to("README.md")
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "occupied")
+
+    plan = provision.preview(manifest, trusted, ADOPT_PYTHON, checkout=root)
+
+    actions = {f.path: f.action for f in plan.files}
+    assert actions["factory.md"] == "preserve"
+    assert actions[SETUP] == actions[CHECK] == "conflict"
+    assert [b.code for b in plan.blockers] == ["occupied-path"]
+    pull = next(op for op in plan.operations if op.kind == "open-pull-request")
+    assert pull.target == f"{sum(a == 'add' for a in actions.values())} new files against main"
+
+
+def test_a_differing_file_that_is_not_utf8_is_preserved(tmp_path):
+    trusted = _trusted(Project(repo=SHOP, factory_ref="main", intake=Intake(label="factory:ready")))
+    manifest = _manifest(SHOP, trusted)
+    root = tmp_path / "shop"
+    _shop(root, {INSTRUCTIONS: "hello".encode("utf-16")})
+
+    plan = provision.preview(manifest, trusted, ADOPT_PYTHON, checkout=root)
+
+    assert {f.path: f.action for f in plan.files}[INSTRUCTIONS] == "preserve"

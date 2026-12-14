@@ -175,6 +175,17 @@ def validate_manifest(data: object, trusted: TrustedSettings) -> ManifestResult:
     return _Validator(trusted).run(data)
 
 
+def recheck_manifest(manifest: ProjectManifest, trusted: TrustedSettings) -> tuple[ManifestFinding, ...]:
+    """Repeat every check of a parsed manifest that depends on trusted settings."""
+    validator = _Validator(trusted)
+    validator.check_owners([(f"review.owners[{i}]", login) for i, login in enumerate(manifest.review_owners)])
+    validator.check_journeys(
+        [(f"verification.journeys[{i}]", j) for i, j in enumerate(manifest.verification.journeys)]
+    )
+    validator.check_trusted(manifest)
+    return tuple(validator.findings)
+
+
 class _Validator:
     def __init__(self, trusted: TrustedSettings) -> None:
         self.trusted = trusted
@@ -425,13 +436,17 @@ class _Validator:
         owners = self.strings(section.get("owners"), "review.owners", required=True)
         if not owners:
             return None
-        reviewers = {login.casefold() for login in self.trusted.reviewers}
         for where, login in owners:
             if _LOGIN.fullmatch(login) is None:
                 self.add(where, "invalid", f"{where} {login!r} is not a login")
-            elif login.casefold() not in reviewers:
-                self.add(where, "untrusted-owner", f"{login} is not a trusted approver in orch.yml")
+        self.check_owners([(where, login) for where, login in owners if _LOGIN.fullmatch(login) is not None])
         return tuple(login for _, login in owners)
+
+    def check_owners(self, owners: list[tuple[str, str]]) -> None:
+        reviewers = {login.casefold() for login in self.trusted.reviewers}
+        for where, login in owners:
+            if login.casefold() not in reviewers:
+                self.add(where, "untrusted-owner", f"{login} is not a trusted approver in orch.yml")
 
     def parse_verification(self, value: object) -> Verification | None:
         section = self.section(value, "verification", ("profile", "verify", "journeys"))
@@ -445,11 +460,15 @@ class _Validator:
         for where, journey in journeys:
             if JOURNEY_ID.fullmatch(journey) is None:
                 self.add(where, "invalid", f"{where} {journey!r} is not a journey id")
-            elif journey not in self.trusted.journeys:
-                self.add(where, "absent-journey", f"journey {journey} is not in the feature map")
+        self.check_journeys([(where, j) for where, j in journeys if JOURNEY_ID.fullmatch(j) is not None])
         if profile is None:
             return None
         return Verification(profile=profile, verify=verify, journeys=tuple(j for _, j in journeys))
+
+    def check_journeys(self, journeys: list[tuple[str, str]]) -> None:
+        for where, journey in journeys:
+            if journey not in self.trusted.journeys:
+                self.add(where, "absent-journey", f"journey {journey} is not in the feature map")
 
     def parse_capabilities(self, value: object) -> tuple[str, ...] | None:
         items = self.strings(value, "capabilities", required=False)
