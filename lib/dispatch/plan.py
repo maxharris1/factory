@@ -135,13 +135,15 @@ _FORMATTING_HTML_TAGS = frozenset(
 )
 _VOID_HTML_TAGS = frozenset({"br", "hr", "img", "input", "link", "meta"})
 _KNOWN_HTML_TAGS = _LITERAL_HTML_TAGS | _FORMATTING_HTML_TAGS
-_INNER_SENTENCE_BREAK = re.compile(r"[.!?]\s")
+_INNER_SENTENCE_BREAK = re.compile(r"[.!?][\"'\u201d\u2019\u00bb)\]}]*\s")
+_YEAR_OR_DECADE = re.compile(r"\d{2}[sS]?")
 _NEWLINE = re.compile(r"\r\n?|\n")
 _QUOTE_CLOSE = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019", "\u00ab": "\u00bb"}
 _ASYMMETRIC_QUOTE_CLOSERS = frozenset({"\u201d", "\u2019", "\u00bb"})
 _BRACKET_CLOSE = {"(": ")", "[": "]", "{": "}"}
 _BRACKET_CLOSERS = frozenset(_BRACKET_CLOSE.values())
 _OPEN_BEFORE = frozenset("([{\u201c\u2018\u00ab\"'")
+_SENTENCE_START_OPEN = _OPEN_BEFORE | frozenset("*_~")
 _POSSESSIVE_PREV = frozenset("sSxXzZ")
 
 
@@ -252,40 +254,69 @@ def _is_inch_mark(text: str, pos: int) -> bool:
     )
 
 
-def _is_nested_double_opener(text: str, pos: int) -> bool:
+def _is_nested_straight_opener(text: str, pos: int, ch: str) -> bool:
     n = len(text)
-    return (
-        text[pos] == '"'
-        and pos > 0
-        and (text[pos - 1].isspace() or text[pos - 1] in "([{")
-        and pos + 1 < n
-        and not text[pos + 1].isspace()
-        and text[pos + 1] not in ".,;:!?)]}\"'"
-    )
+    if (
+        text[pos] != ch
+        or pos == 0
+        or not (text[pos - 1].isspace() or text[pos - 1] in "([{")
+        or pos + 1 >= n
+        or text[pos + 1].isspace()
+    ):
+        return False
+    if ch == "'" and text[pos + 1].isdigit():
+        return False
+    if text[pos + 1] not in ".,;:!?)]}\"'":
+        return True
+    return pos + 2 < n and text[pos + 2] == ch
+
+
+def _digit_single_quote_end(text: str, pos: int) -> int | None:
+    n = len(text)
+    if text[pos] != "'" or pos + 1 >= n or not text[pos + 1].isdigit():
+        return None
+    k = pos + 1
+    while k < n and text[k].isalnum():
+        k += 1
+    if k < n and text[k] == "'" and (k + 1 >= n or not text[k + 1].isalnum()):
+        token = text[pos + 1 : k]
+        if k + 1 == n and _YEAR_OR_DECADE.fullmatch(token) is not None:
+            return None
+        return k + 1
+    return None
 
 
 def _can_open_quote(text: str, pos: int) -> bool:
     ch = text[pos]
     if ch in ("\u201c", "\u2018", "\u00ab"):
         return True
+    n = len(text)
     prev = text[pos - 1] if pos > 0 else ""
-    nxt = text[pos + 1] if pos + 1 < len(text) else ""
+    nxt = text[pos + 1] if pos + 1 < n else ""
     if nxt == "":
         return False
+    before_opener = prev == "" or prev.isspace() or prev in "([{"
+    if nxt.isspace():
+        return before_opener and pos + 2 < n and text[pos + 2] == ch
+    if nxt in ".,;:!?)]}\"'" and not before_opener:
+        return False
     if ch == "'":
-        if prev.isalnum() or prev == "_":
-            return False
-        return not (prev in ".!?,;:)]}" and nxt.isspace())
+        return not (prev.isalnum() or prev == "_")
     if ch == '"':
         if _is_inch_mark(text, pos):
             return False
-        if prev.isalnum() and not nxt.isalnum():
-            return False
-        return not (prev in ".!?,;:)]}" and nxt.isspace())
+        return not (prev.isalnum() and not nxt.isalnum())
     return False
 
 
-def _has_unmatched_later_closer(text: str, pos: int, opener: str, closer: str) -> bool:
+def _has_unmatched_later_closer(
+    text: str,
+    pos: int,
+    opener: str,
+    closer: str,
+    *,
+    nest_depth: int = 0,
+) -> bool:
     n = len(text)
     depth = 0
     j = pos
@@ -303,6 +334,11 @@ def _has_unmatched_later_closer(text: str, pos: int, opener: str, closer: str) -
             if html is not None:
                 j = html[0]
                 continue
+        if ch in _QUOTE_CLOSE and ch != opener and ch != closer and nest_depth < 4:
+            nested = _find_nested_other_quote(text, j, outer_closer=closer, nest_depth=nest_depth + 1)
+            if nested is not None:
+                j = nested
+                continue
         if opener != closer and ch == opener:
             depth += 1
             j += 1
@@ -314,12 +350,22 @@ def _has_unmatched_later_closer(text: str, pos: int, opener: str, closer: str) -
             if closer in ("'", "\u2019") and _is_leading_apostrophe(text, j):
                 if opener == closer:
                     if j + 1 < n and text[j + 1].isdigit():
-                        j += 1
+                        digit_end = _digit_single_quote_end(text, j)
+                        j = digit_end if digit_end is not None else j + 1
                         continue
                     depth += 1
                 j += 1
                 continue
-            if opener == closer == '"' and _is_nested_double_opener(text, j):
+            if depth == 0 and closer in ("'", "\u2019") and _is_top_level_possessive(text, j):
+                j += 1
+                continue
+            if depth == 0 and closer == '"' and _is_inch_mark(text, j):
+                j += 1
+                continue
+            if opener == closer and (
+                _is_nested_straight_opener(text, j, closer)
+                or (depth == 0 and _can_open_quote(text, j))
+            ):
                 depth += 1
                 j += 1
                 continue
@@ -391,7 +437,7 @@ def _find_quote_end(
             depth += 1
             j += 1
             continue
-        if opener == closer == '"' and ch == '"' and _is_nested_double_opener(text, j):
+        if opener == closer and ch == closer and _is_nested_straight_opener(text, j, closer):
             depth += 1
             j += 1
             continue
@@ -400,7 +446,11 @@ def _find_quote_end(
                 j += 1
                 continue
             if closer in ("'", "\u2019") and _is_leading_apostrophe(text, j):
-                if opener == closer and not (j + 1 < n and text[j + 1].isdigit()):
+                if opener == closer:
+                    if j + 1 < n and text[j + 1].isdigit():
+                        digit_end = _digit_single_quote_end(text, j)
+                        j = digit_end if digit_end is not None else j + 1
+                        continue
                     depth += 1
                 j += 1
                 continue
@@ -408,11 +458,22 @@ def _find_quote_end(
                 depth -= 1
                 j += 1
                 continue
+            if (
+                opener == closer == "'"
+                and start + 1 < n
+                and text[start + 1].isdigit()
+                and _is_top_level_possessive(text, j)
+                and any(c.isspace() for c in text[start + 1 : j])
+            ):
+                j += 1
+                continue
             maybe_inner = (
-                (closer in ("'", "\u2019") and j > start + 1 and text[j - 1].isalnum())
-                or (closer == '"' and j > start + 1 and text[j - 1].isdigit())
+                (closer in ("'", "\u2019") and _is_top_level_possessive(text, j))
+                or (closer == '"' and j > start + 1 and text[j - 1].isdigit() and j + 1 < n and text[j + 1].isspace())
             )
-            if maybe_inner and _has_unmatched_later_closer(text, j + 1, opener, closer):
+            if maybe_inner and _has_unmatched_later_closer(
+                text, j + 1, opener, closer, nest_depth=nest_depth
+            ):
                 j += 1
                 continue
             return j + 1
@@ -585,6 +646,8 @@ def _ends_enclosed_sentence(inner: str, text: str, pos: int) -> bool:
     if pos >= n or not text[pos].isspace():
         return False
     while pos < n and text[pos].isspace():
+        pos += 1
+    while pos < n and text[pos] in _SENTENCE_START_OPEN:
         pos += 1
     return pos < n and text[pos].isupper()
 

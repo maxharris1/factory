@@ -636,6 +636,26 @@ def test_qa_bare_tag_on_child_covers_all_parent_journeys(tmp_path: Path) -> None
             "Pin a note.",
             "Check the onboarding tip reads \u2018Open the editors\u2019 board. Pin a note. Click \u2018OK\u2019.\u2019",
         ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads \u2018Open the editors\u2019 board. Pin a note. Click \u2018Notes\u2019.\u2019",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads 'Open the editors' board. Pin a note. Back in the '90s'",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check ('Open the editors' board. Pin a note.') today.",
+        ),
+        (
+            "notes",
+            "Pin a note.",
+            "Check the onboarding tip reads 'Press '9' to save. Pin a note. Share a note.'",
+        ),
     ],
     ids=[
         "pin-unpin",
@@ -676,6 +696,10 @@ def test_qa_bare_tag_on_child_covers_all_parent_journeys(tmp_path: Path) -> None
         "unclosed-html-code",
         "unclosed-code-before-quote",
         "possessive-with-nested-curly-quote",
+        "possessive-with-nested-s-ending-curly-quote",
+        "possessive-with-trailing-decade-quote",
+        "possessive-inside-parenthesized-quote",
+        "nested-digit-quote-inside-single-quote",
     ],
 )
 def test_qa_unowned_substring_action_does_not_cover_dropped_check(
@@ -865,6 +889,75 @@ def test_qa_merged_criterion_with_distinct_sentences_owns_each_check(
     assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
 
     assert list(flow.actions.issues) == [300, 301]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("Open the editors\u2019 board.", "Click \u2018Notes\u2019."),
+        ("Open the editors' board.", "Click 'Notes'."),
+        ("Open the editors\u2019 board.", "Click \u2018Notes\u2019 to open."),
+        ("Open the editors' board.", "Click 'Notes' to open."),
+        ('Use a 12" screen.', 'Set width to "10".'),
+        ('Use a 12" screen.', 'Set width to "10" now.'),
+        ("Open the editors\u2019 board.", "Click (\u2018Notes\u2019)."),
+        ('Type "\'".', "Click 'Notes'."),
+        ("Type '\"'.", 'Set width to "10" now.'),
+        ("Click '+'.", "Click 'Notes' to open."),
+        ('Click ".".', 'Set width to "10" now.'),
+        ("Check the tip reads \u2018Open the editors\u2019 board.\u2019", "Click \u2018Notes\u2019."),
+        ("Check the tip reads 'Open the editors' board.'", "Click 'Notes'."),
+        ('Check the tip reads "Use a 12" screen."', 'Set width to "10".'),
+        ("Open the editors' board.", "Check the tip reads \"Use '90s.\""),
+        ("Open the editors' board.", "Open the '90s archive."),
+        ("Click '+'.", "Open the '90s archive."),
+        ("Click '.'.", "Open the '90s archive."),
+        ("Press '9' to save.", "Click 'Notes' to open."),
+        ("\u2018Notes\u2019 opens.", 'Check the tip reads "Done."'),
+    ],
+    ids=[
+        "curly-possessive-and-curly-quote",
+        "straight-possessive-and-straight-quote",
+        "curly-possessive-and-mid-sentence-curly-quote",
+        "straight-possessive-and-mid-sentence-straight-quote",
+        "inch-mark-and-digit-double-quote",
+        "inch-mark-and-mid-sentence-digit-double-quote",
+        "curly-possessive-and-bracketed-curly-quote",
+        "single-quote-in-double-and-single-quote",
+        "double-quote-in-single-and-mid-sentence-double-quote",
+        "punct-single-quote-and-mid-sentence-single-quote",
+        "punct-double-quote-and-mid-sentence-double-quote",
+        "nested-curly-possessive-and-curly-quote",
+        "nested-straight-possessive-and-straight-quote",
+        "nested-inch-mark-and-digit-double-quote",
+        "possessive-and-decade-inside-double-quote",
+        "possessive-and-top-level-decade",
+        "punct-single-quote-and-top-level-decade",
+        "period-single-quote-and-top-level-decade",
+        "digit-single-quote-and-mid-sentence-single-quote",
+        "quote-started-sentence-and-quoted-sentence",
+    ],
+)
+def test_qa_reordering_owned_checks_preserves_valid_split(
+    tmp_path: Path,
+    first: str,
+    second: str,
+) -> None:
+    checks = (
+        QaCheck("ac-1", ("notes",), first),
+        QaCheck("ac-2", ("notes",), second),
+    )
+    for label, merged in (("forward", f"{first} {second}"), ("reversed", f"{second} {first}")):
+        plan_obj = _qa_plan((Journey("notes"),), checks)
+        flow = QaSplitFlow(tmp_path / label, plan_obj, features="notes")
+        split_plan = (
+            "## Proposed split\n\n"
+            f"### Merged\n- ac-1: qa(notes): {merged}\n\nEstimate: 150\n\n"
+            "### Backend\n- ac-2: Backend persists the state.\n\nEstimate: 150\n"
+        )
+
+        assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split", label
+        assert list(flow.actions.issues) == [300, 301], label
 
 
 def test_qa_unowned_child_truncated_past_live_qa_cutoff_files_nothing(
