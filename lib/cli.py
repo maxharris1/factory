@@ -34,6 +34,7 @@ from lib.commands.common import (
 )
 from lib.commands.config import (
     _check_config,
+    _check_ticket,
     _doctor,
     _install_skills,
 )
@@ -101,6 +102,7 @@ usage: orch <command> [options]
 commands:
   check-config     validate orch.yml, machines.yml and factory.md
   check-handoff    validate a local handoff body against a job
+  check-ticket     read-only preflight preview of a ticket draft against trusted settings
   install-skills   install the pinned pstack and router skills
   doctor           canary the pinned poteto-mode skill
   doctor-runtime   check PyYAML, markdown-it-py and the shared dispatcher database
@@ -161,6 +163,18 @@ check-handoff [--job-id ID] --file PATH|- [--db PATH] [--brief PATH]
   passing --db or --brief alone uses only that source. Prints ok and exits 0
   when valid, prints each defect to stderr and exits 1 when invalid, or exits
   2 on usage, metadata or read errors.
+
+check-ticket --repo OWNER/NAME --draft PATH|- [--title TEXT] [--label LABEL ...]
+             [--orch PATH] [--factory PATH] [--checkout PATH]
+             [--features-dir PATH] [--json]
+  Preview what the backlog feeder will parse and decide for a local ticket
+  draft (file or stdin with -) against trusted project settings, without
+  touching live issues, credentials or orch.db. Resolves factory.md and the
+  qa.verify feature map from orch.yml's factory_ref in --checkout (or the
+  matching local checkout), or from explicit --factory and --features-dir.
+  --json prints the same preview fields as a sorted JSON object. Exits 0
+  when there are no defects, 1 when defects are reported (still printing
+  the preview), and 2 on usage, config or read errors.
 
 install-skills [--home PATH] [--project PATH] [--cloud] [--allow-unstable-checkout]
                [--remove-claude-extras]
@@ -789,6 +803,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_check_config, argv[1:])
     if argv[0] == "check-handoff":
         return _call(check_handoff_command, argv[1:])
+    if argv[0] == "check-ticket":
+        return _call(_check_ticket, argv[1:])
     if argv[0] == "install-skills":
         return _call(_install_skills, argv[1:])
     if argv[0] == "doctor":
