@@ -16,12 +16,14 @@ from lib.feeder_gates import (
     GateLines,
     Holds,
     PathPolicy,
+    Progress,
     Ref,
     Tracker,
     Wait,
     _visible_gate_lines,
     github_ref,
     github_refs,
+    linear_status,
     matches_at_or_under,
     parse_gate_lines,
 )
@@ -143,7 +145,7 @@ class PublishManifest:
     halt_reason: str | None = None
 
 
-class TrackerClient(Protocol):
+class _TicketWriter(Protocol):
     def create_ticket(
         self, repo: str, *, title: str, body: str, labels: Sequence[str] = (), program_key: str
     ) -> StoredTicket: ...
@@ -152,7 +154,17 @@ class TrackerClient(Protocol):
 
     def read_ticket(self, repo: str, external_id: str) -> StoredTicket: ...
 
+
+class TrackerClient(_TicketWriter, Protocol):
     def activate_ticket(self, repo: str, external_id: str, *, label: str) -> StoredTicket: ...
+
+
+class LinearTrackerClient(_TicketWriter, Protocol):
+    """`create_ticket` must leave the ticket outside the intake state; only `activate_ticket` moves it in."""
+
+    def add_linear_blocker(self, repo: str, external_id: str, *, blocker_id: str) -> StoredTicket: ...
+
+    def activate_ticket(self, repo: str, external_id: str, *, state: str) -> StoredTicket: ...
 
 
 @dataclass(frozen=True)
@@ -339,18 +351,39 @@ def _gate_headers(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
             yield kind, header[2]
 
 
-def _unresolved(value: str, repo: str) -> list[str]:
+_LINEAR_ID = re.compile(r"^[A-Z][A-Z0-9]*-[1-9][0-9]*$")
+_LINEAR_CLOSED = frozenset({"completed", "canceled", "cancelled", "closed", "done"})
+
+
+def _resolved(token: str, repo: str, linear_drafts: frozenset[str] | None) -> bool:
+    if linear_drafts is None:
+        return bool(github_refs(token, repo))
+    # Draft ids such as P09-1 look like Linear keys but are not tracker ids yet.
+    return _LINEAR_ID.fullmatch(token) is not None and token not in linear_drafts
+
+
+def _tokens(value: str) -> Iterator[str]:
     tokens = (raw.strip("*_") for entry in _split_gate_entries(value) for raw in entry.split())
-    return [token for token in tokens if token and token.lower() != "none" and not github_refs(token, repo)]
+    return (token for token in tokens if token and token.lower() != "none")
 
 
-def _unresolved_gates(body: str, repo: str) -> list[str]:
-    return [
-        token
-        for kind, value in _gate_headers(_visible_gate_lines(body))
-        if kind != "touches"
-        for token in _unresolved(value, repo)
-    ]
+def _unresolved(value: str, repo: str, linear_drafts: frozenset[str] | None) -> list[str]:
+    return [token for token in _tokens(value) if not _resolved(token, repo, linear_drafts)]
+
+
+def _gate_values(body: str) -> Iterator[tuple[str, str]]:
+    return ((kind, value) for kind, value in _gate_headers(_visible_gate_lines(body)) if kind != "touches")
+
+
+def _unresolved_gates(body: str, repo: str, linear_drafts: frozenset[str] | None) -> list[str]:
+    return [token for _, value in _gate_values(body) for token in _unresolved(value, repo, linear_drafts)]
+
+
+def _linear_keys(body: str, linear_drafts: frozenset[str]) -> dict[str, set[str]]:
+    named: dict[str, set[str]] = {"depends on": set(), "conflicts with": set()}
+    for kind, value in _gate_values(body):
+        named[kind].update(token for token in _tokens(value) if _resolved(token, "", linear_drafts))
+    return named
 
 
 def _gate_kind(match: re.Match[str]) -> str:
@@ -420,10 +453,19 @@ def _has_label(labels: Iterable[str], wanted: str) -> bool:
     return any(label.casefold() == wanted.casefold() for label in labels)
 
 
-def _gate_refs(draft: DraftTicket, refs: Mapping[str, Ref]) -> tuple[tuple[Ref, ...], tuple[Ref, ...]]:
-    external = parse_gate_lines(draft.body, draft.ticket.repo)
-    dependencies = external.blocked_by | {refs[dep] for dep in draft.ticket.depends_on}
-    conflicts = external.conflicts_with | {refs[other] for other in draft.ticket.conflicts_with}
+def _gate_refs(
+    draft: DraftTicket, refs: Mapping[str, Ref], linear_drafts: frozenset[str] | None
+) -> tuple[tuple[Ref, ...], tuple[Ref, ...]]:
+    repo = draft.ticket.repo
+    if linear_drafts is None:
+        external = parse_gate_lines(draft.body, repo)
+        blockers, conflicting = external.blocked_by, external.conflicts_with
+    else:
+        named = _linear_keys(draft.body, linear_drafts)
+        blockers = {Ref("linear", repo, key) for key in named["depends on"]}
+        conflicting = {Ref("linear", repo, key) for key in named["conflicts with"]}
+    dependencies = blockers | {refs[dep] for dep in draft.ticket.depends_on}
+    conflicts = conflicting | {refs[other] for other in draft.ticket.conflicts_with}
     return tuple(sorted(dependencies, key=Ref.sort_key)), tuple(sorted(conflicts, key=Ref.sort_key))
 
 
@@ -438,24 +480,34 @@ def _resolved_body(draft: DraftTicket, dependencies: Iterable[Ref], conflicts: I
     )
 
 
-def _preflight(draft: DraftTicket, key: str, intake_label: str, provisional: Mapping[str, Ref]) -> None:
+def _preflight(
+    draft: DraftTicket,
+    key: str,
+    intake_label: str | None,
+    provisional: Mapping[str, Ref],
+    linear_drafts: frozenset[str] | None,
+) -> None:
     tid, repo = draft.ticket.id, draft.ticket.repo
     if not draft.title.strip() or not draft.body.strip():
         raise PublishError(f"{tid}: draft needs a title and a body")
     embedded = extract_program_key(draft.body)
     if embedded not in (None, key):
         raise PublishError(f"{tid}: body carries program key {embedded}, expected {key}")
-    if _has_label(draft.labels, intake_label):
+    if intake_label is not None and _has_label(draft.labels, intake_label):
         raise PublishError(f"{tid}: draft labels carry intake label {intake_label}; activation adds it")
-    touches = parse_gate_lines(draft.body, repo).touches
-    if touches and touches != frozenset(draft.ticket.touches):
+    gates = parse_gate_lines(draft.body, repo)
+    if linear_drafts is not None and (github := gates.blocked_by | gates.conflicts_with):
         raise PublishError(
-            f"{tid}: Touches line names {', '.join(sorted(touches))}, graph has {', '.join(draft.ticket.touches)}"
+            f"{tid}: Linear draft names GitHub refs {_ref_list(github, repo)}; Linear blockers are native relations"
+        )
+    if gates.touches and gates.touches != frozenset(draft.ticket.touches):
+        raise PublishError(
+            f"{tid}: Touches line names {', '.join(sorted(gates.touches))}, "
+            f"graph has {', '.join(draft.ticket.touches)}"
         )
     named: dict[str, set[str]] = {}
-    for kind, value in _gate_headers(_visible_gate_lines(draft.body)):
-        if kind != "touches":
-            named.setdefault(kind, set()).update(_unresolved(value, repo))
+    for kind, value in _gate_values(draft.body):
+        named.setdefault(kind, set()).update(_unresolved(value, repo, linear_drafts))
     for kind, ids in named.items():
         edges = set(draft.ticket.depends_on if kind == "depends on" else draft.ticket.conflicts_with)
         if ids != edges:
@@ -463,8 +515,30 @@ def _preflight(draft: DraftTicket, key: str, intake_label: str, provisional: Map
                 f"{tid}: {kind.capitalize()} line names {', '.join(sorted(ids)) or 'none'}, "
                 f"graph has {', '.join(sorted(edges)) or 'none'}"
             )
-    if stray := _unresolved_gates(_resolved_body(draft, *_gate_refs(draft, provisional), key), repo):
+    resolved = _resolved_body(draft, *_gate_refs(draft, provisional, linear_drafts), key)
+    if stray := _unresolved_gates(resolved, repo, linear_drafts):
         raise PublishError(f"{tid}: gate line the publisher cannot rewrite names {', '.join(stray)}")
+
+
+def _linear_blocker_problem(
+    entry: ManifestEntry, stored: StoredTicket, linear_drafts: frozenset[str], created: frozenset[str]
+) -> str | None:
+    named = _linear_keys(stored.body, linear_drafts)
+    expected = {dep.key for dep in entry.dependencies}
+    for kind, refs in (("depends on", entry.dependencies), ("conflicts with", entry.conflicts)):
+        if named[kind] != {ref.key for ref in refs}:
+            return (
+                f"stored Linear {kind.capitalize()} line names {', '.join(sorted(named[kind])) or 'none'}, "
+                f"manifest has {_ref_list(refs, '')}"
+            )
+    keys = [key for key, _ in stored.linear_blocked_by]
+    if len(set(keys)) != len(keys) or set(keys) != expected or not all(map(_LINEAR_ID.fullmatch, keys)):
+        return f"native blockers are {', '.join(keys) or 'none'}, expected {', '.join(sorted(expected)) or 'none'}"
+    for key, state_type in stored.linear_blocked_by:
+        progress = linear_status(state_type).progress
+        if progress is Progress.UNFINISHED or (key in created and progress is not Progress.OPEN):
+            return f"native blocker {key} is {state_type}"
+    return None
 
 
 def _readback_problem(
@@ -472,13 +546,22 @@ def _readback_problem(
     entry: ManifestEntry,
     stored: StoredTicket,
     config: FactoryConfig,
-    intake_label: str,
+    intake: str,
+    linear_drafts: frozenset[str] | None,
+    created: frozenset[str],
 ) -> str | None:
     repo = draft.ticket.repo
     if (stored.repo, stored.external_id) != (repo, entry.external_id):
         return f"read back {stored.repo}#{stored.external_id}"
-    if stored.state != "open" or stored.active or _has_label(stored.labels, intake_label):
-        return f"stored ticket is {stored.state}, active={stored.active} before activation"
+    if linear_drafts is None:
+        if stored.state != "open" or stored.active or _has_label(stored.labels, intake):
+            return f"stored ticket is {stored.state}, active={stored.active} before activation"
+    elif (
+        stored.active
+        or not stored.state.strip()
+        or stored.state.casefold() in (intake.casefold(), *_LINEAR_CLOSED)
+    ):
+        return f"stored ticket is {stored.state!r}, active={stored.active} before activation"
     if missing := [label for label in draft.labels if not _has_label(stored.labels, label)]:
         return f"stored labels dropped {', '.join(missing)}"
     try:
@@ -487,12 +570,30 @@ def _readback_problem(
         return str(exc)
     if stored_key != entry.program_key:
         return f"stored program key is {stored_key}, expected {entry.program_key}"
-    if stray := _unresolved_gates(stored.body, repo):
+    gates = parse_gate_lines(stored.body, repo)
+    if linear_drafts is not None and (github := gates.blocked_by | gates.conflicts_with):
+        return f"Linear gate lines name GitHub refs {_ref_list(github, repo)}"
+    if stray := _unresolved_gates(stored.body, repo, linear_drafts):
         return f"gate line names unresolved {', '.join(stray)}"
-    expected = GateLines(frozenset(entry.dependencies), frozenset(draft.ticket.touches), frozenset(entry.conflicts))
-    if (gates := parse_gate_lines(stored.body, repo)) != expected:
+    touches = frozenset(draft.ticket.touches)
+    if linear_drafts is None:
+        expected = GateLines(frozenset(entry.dependencies), touches, frozenset(entry.conflicts))
+        native = expected.blocked_by
+    else:
+        expected = GateLines(touches=touches)
+        native = frozenset(Ref("linear", repo, dep.key) for dep in entry.dependencies)
+        if (problem := _linear_blocker_problem(entry, stored, linear_drafts, created)) is not None:
+            return problem
+    if gates != expected:
         return f"stored gate lines {gates} differ from {expected}"
-    preview = preview_ticket(stored.body, repo=repo, title=stored.title, labels=stored.labels, factory=config)
+    preview = preview_ticket(
+        stored.body,
+        repo=repo,
+        title=stored.title,
+        labels=stored.labels,
+        factory=config,
+        linear_blocked_by=stored.linear_blocked_by,
+    )
     if not (preview.ok and preview.intake_accepted):
         return "intake would refuse it: " + "; ".join(defect.message for defect in preview.defects)
     if preview.risk != draft.risk:
@@ -500,7 +601,7 @@ def _readback_problem(
     if preview.plan_first != parse_intake(draft.body, draft.labels).plan_first:
         return f"stored Plan first is {preview.plan_first}"
     if (set(preview.dependencies), set(preview.conflicts), set(preview.paths)) != (
-        expected.blocked_by,
+        native,
         expected.conflicts_with,
         expected.touches,
     ):
@@ -508,21 +609,46 @@ def _readback_problem(
     return None
 
 
+def _intake_for(
+    tracker: Tracker,
+    drafts: Sequence[DraftTicket],
+    client: TrackerClient | LinearTrackerClient,
+    intake_labels: Mapping[str, str] | None,
+    intake_states: Mapping[str, str] | None,
+) -> dict[str, str]:
+    if tracker == "github":
+        if intake_states is not None:
+            raise PublishError("intake_states are Linear workflow states; a GitHub initiative takes intake_labels")
+        labels = {repo.strip().lower(): label for repo, label in (intake_labels or {}).items()}
+        return {d.ticket.id: labels.get(d.ticket.repo, DEFAULT_INTAKE_LABEL) for d in drafts}
+    if intake_labels is not None:
+        raise PublishError("intake_labels are GitHub labels; a Linear initiative takes intake_states")
+    if not callable(getattr(client, "add_linear_blocker", None)):
+        raise PublishError("Linear client cannot add native blocks relations (no add_linear_blocker)")
+    states = {repo.strip().lower(): state for repo, state in (intake_states or {}).items()}
+    for repo in sorted({d.ticket.repo for d in drafts}):
+        if not isinstance(states.get(repo), str) or not states[repo].strip():
+            raise PublishError(f"repo {repo} has no Linear intake state")
+    return {d.ticket.id: states[d.ticket.repo] for d in drafts}
+
+
 def stage_publish(
     initiative_id: str,
     drafts: Sequence[DraftTicket],
     configs: Mapping[str, FactoryConfig],
-    client: TrackerClient,
+    client: TrackerClient | LinearTrackerClient,
     *,
     authorization: PublishAuthorization | None,
     intake_labels: Mapping[str, str] | None = None,
+    intake_states: Mapping[str, str] | None = None,
     done: Iterable[str] = (),
     in_flight: Iterable[str] = (),
     blocked: Iterable[str] = (),
     search_budget: int = DEFAULT_SEARCH_BUDGET,
 ) -> PublishManifest:
-    """Create every draft inactive, write real ids into its gate lines, read all of them back, then
-    activate only the planned batch. Any readback mismatch halts before the first activation."""
+    """Create every draft inactive, write real ids into its gate lines (and, on Linear, wire native blocks
+    relations), read all of them back, then activate only the planned batch. Any readback mismatch halts
+    before the first activation."""
     done, in_flight = tuple(done), tuple(in_flight)
     if prior := sorted({*done, *in_flight}):
         raise PublishError(f"{', '.join(prior)}: prior work has no tracker id to keep; publish it before staging")
@@ -536,15 +662,19 @@ def stage_publish(
         blocked=blocked,
         search_budget=search_budget,
     )
-    if plan.tracker != "github":
-        raise PublishError(f"staged publishing supports github, not {plan.tracker}")
+    linear = plan.tracker == "linear"
     configs = {repo.strip().lower(): config for repo, config in configs.items()}
-    intake = {repo.strip().lower(): label for repo, label in (intake_labels or {}).items()}
-    label_for = {d.ticket.id: intake.get(d.ticket.repo, DEFAULT_INTAKE_LABEL) for d in drafts}
+    intake = _intake_for(plan.tracker, drafts, client, intake_labels, intake_states)
     keys = {d.ticket.id: program_key(initiative_id, d.ticket.id) for d in drafts}
-    provisional = {d.ticket.id: github_ref(d.ticket.repo, n) for n, d in enumerate(drafts, 1)}
+    linear_drafts = frozenset(keys) if linear else None
+    if linear:
+        prefix = "Z" * (max(map(len, keys)) + 1)
+        provisional = {d.ticket.id: Ref("linear", d.ticket.repo, f"{prefix}-{n}") for n, d in enumerate(drafts, 1)}
+    else:
+        provisional = {d.ticket.id: github_ref(d.ticket.repo, n) for n, d in enumerate(drafts, 1)}
     for draft in drafts:
-        _preflight(draft, keys[draft.ticket.id], label_for[draft.ticket.id], provisional)
+        tid = draft.ticket.id
+        _preflight(draft, keys[tid], None if linear else intake[tid], provisional, linear_drafts)
 
     entries: dict[str, ManifestEntry] = {}
 
@@ -572,27 +702,44 @@ def stage_publish(
             external_id=stored.external_id,
             protected_reasons=plan.protected_review.get(tid, ()),
         )
-        if not stored.external_id.isdigit() or int(stored.external_id) <= 0 or stored.repo != repo:
+        valid = (
+            _LINEAR_ID.fullmatch(stored.external_id)
+            if linear
+            else stored.external_id.isdigit() and int(stored.external_id) > 0
+        )
+        if not valid or stored.repo != repo:
             raise halt(tid, f"tracker returned {stored.repo}#{stored.external_id}")
-        if (repo, stored.external_id) in taken:
+        unique = ("", stored.external_id) if linear else (repo, stored.external_id)
+        if unique in taken:
             raise halt(tid, f"tracker reused {repo}#{stored.external_id}")
-        taken.add((repo, stored.external_id))
+        taken.add(unique)
         created[tid] = stored
 
-    refs = {tid: github_ref(entry.repo, entry.external_id) for tid, entry in entries.items()}
+    if linear:
+        refs = {tid: Ref("linear", entry.repo, entry.external_id) for tid, entry in entries.items()}
+    else:
+        refs = {tid: github_ref(entry.repo, entry.external_id) for tid, entry in entries.items()}
     for draft in order:
         tid, repo = draft.ticket.id, draft.ticket.repo
-        dependencies, conflicts = _gate_refs(draft, refs)
+        dependencies, conflicts = _gate_refs(draft, refs, linear_drafts)
         entry = entries[tid] = replace(entries[tid], dependencies=dependencies, conflicts=conflicts)
         body = _resolved_body(draft, dependencies, conflicts, keys[tid])
         if body != created[tid].body:
             client.update_ticket(repo, entry.external_id, body=body)
 
+    if linear:
+        for draft in order:
+            entry = entries[draft.ticket.id]
+            for dependency in entry.dependencies:
+                client.add_linear_blocker(entry.repo, entry.external_id, blocker_id=dependency.key)
+
+    created_ids = frozenset(entry.external_id for entry in entries.values())
     verified: dict[str, StoredTicket] = {}
     for draft in order:
         tid, repo = draft.ticket.id, draft.ticket.repo
         stored = client.read_ticket(repo, entries[tid].external_id)
-        if (problem := _readback_problem(draft, entries[tid], stored, configs[repo], label_for[tid])) is not None:
+        problem = _readback_problem(draft, entries[tid], stored, configs[repo], intake[tid], linear_drafts, created_ids)
+        if problem is not None:
             raise halt(tid, problem)
         entries[tid] = replace(entries[tid], readback_verified=True)
         verified[tid] = stored
@@ -601,12 +748,19 @@ def stage_publish(
     activated: list[str] = []
     for tid in plan.batch:
         entry = entries[tid]
-        stored = client.activate_ticket(entry.repo, entry.external_id, label=label_for[tid])
-        if label_for[tid] not in stored.labels:
-            raise halt(tid, f"activation did not apply intake label {label_for[tid]}")
+        if linear:
+            stored = client.activate_ticket(entry.repo, entry.external_id, state=intake[tid])
+            if stored.state != intake[tid]:
+                raise halt(tid, f"activation left state {stored.state!r}, not intake state {intake[tid]!r}")
+            kept = stored.linear_blocked_by == verified[tid].linear_blocked_by
+        else:
+            stored = client.activate_ticket(entry.repo, entry.external_id, label=intake[tid])
+            if intake[tid] not in stored.labels:
+                raise halt(tid, f"activation did not apply intake label {intake[tid]}")
+            kept = stored.state == "open"
         if not (
             stored.active
-            and stored.state == "open"
+            and kept
             and stored.body == verified[tid].body
             and all(_has_label(stored.labels, label) for label in by_id[tid].labels)
         ):
