@@ -966,31 +966,6 @@ def _unify_guardrails(
     return unified
 
 
-def _valid_mature_pairs(spec: ExperimentSpec, pairs: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    occurrences = Counter(str(pair.get("id")) for pair in pairs)
-    window = spec.primary_outcome.maturity_window_hours
-    valid: list[Mapping[str, Any]] = []
-    for pair in sorted(pairs, key=lambda row: str(row.get("id"))):
-        pair_id = str(pair.get("id"))
-        if occurrences[pair_id] > 1:
-            continue
-        arms = [pair.get(arm) for arm in ARMS]
-        if not all(isinstance(arm, Mapping) for arm in arms):
-            continue
-        identities_ok = True
-        for key in ("project", "work_id", "work_type"):
-            vals = [arm.get(key) for arm in arms]
-            if any(not isinstance(v, str) or v.strip().lower() in ("", UNKNOWN) for v in vals) or vals[0] != vals[1]:
-                identities_ok = False
-                break
-        if not identities_ok or arms[0]["work_id"] != pair_id:
-            continue
-        ages = [_finite_number(arm.get("observed_hours")) for arm in arms]
-        if all(age is not None and age >= window for age in ages):
-            valid.append(pair)
-    return valid
-
-
 def _stop_condition_triggered(comparator: str, observed: float, threshold: float) -> bool:
     if comparator == "gt":
         return observed > threshold
@@ -1158,7 +1133,8 @@ def _decide_verdict(
         if high < 0:
             return "rollback", ["primary-outcome-worse"]
 
-    inconclusive_reasons: list[str] = [f"missing-evidence:{item}" for item in missing_evidence]
+    inconclusive_reasons = experiment_score.malformed_reasons(score_result["excluded"])
+    inconclusive_reasons.extend(f"missing-evidence:{item}" for item in missing_evidence)
     inconclusive_reasons.extend(
         f"guardrail-insufficient:{g['metric']}" for g in guardrails if g["required"] and g["status"] == "insufficient"
     )
@@ -1524,7 +1500,7 @@ def build_report(
     )
     pairs_digest = _canonical_sha256(normalized_pairs) if pairs_provided else None
     score_result = experiment_score.score(spec, normalized_pairs)
-    valid_pairs = _valid_mature_pairs(spec, normalized_pairs)
+    valid_pairs = experiment_score.partition(spec, normalized_pairs)[0]
 
     attribution_section, attribution_measured, _, attribution_bounds = _evaluate_attribution(attribution)
     recovery_section, recovery_measured, _ = _evaluate_recovery(recovery)
