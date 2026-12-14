@@ -8,7 +8,7 @@ import pytest
 from lib.dashboard import render_static_assets, tickets_json
 from tests.dashboard_test_support import needs_node, run_harness
 from tests.test_dashboard_qa_run import GRADED, HARNESS, QA_SESSION, RUN_ID
-from tests.test_dashboard_run_view import NO_SESSION, SIGN_IN
+from tests.test_dashboard_run_view import NO_SESSION
 from tests.test_dashboard_story import LIVE_ROW, RUNNING, STORY_IDS, _live_snapshot, _patched
 from tests.test_dashboard_ticket_view import HASH, LOOK, QA_RUN, _with_ids
 
@@ -136,7 +136,7 @@ def test_scrubbing_holds_the_frame_while_live_extends_the_timeline(tmp_path: Pat
 
 @needs_node
 @pytest.mark.parametrize(("session", "notice"), [
-    ({"status": 200, "body": {"signed_in": False, "qa_detail": True}}, SIGN_IN + "Sign in with GitHub"),
+    ({"status": 200, "body": {"signed_in": False, "qa_detail": True}}, "Sign in to watch this lane.Sign in with GitHub"),
     ({"status": 404, "body": {}}, NO_SESSION),
     ({"status": 200, "body": {**QA_SESSION["body"], "replay": False}}, "Read-only view."),
     ({"status": 200, "body": {**QA_SESSION["body"], "qa_detail": False}}, "Read-only view."),
@@ -199,7 +199,7 @@ def test_scenario_and_words_follow_the_stream_and_end_keeps_the_replay(tmp_path:
                ["end", None], ["poll", {}], LOOK]
     lane, ended = _lane(tmp_path, actions)
     assert "head 123abcd" in lane["view"] and "local-docker" in lane["view"] and "REPORTED" in lane["view"]
-    assert "qa-2" in lane["heading"] and "Passes when " + GRADED["scenarios"][1]["pass_test"] in lane["heading"]
+    assert lane["heading"] == "qa-2" + GRADED["scenarios"][1]["pass_test"] and "Passes when" not in lane["view"]
     assert "Plan" in lane["view"] and all(s["id"] in lane["view"] for s in GRADED["scenarios"])
     assert "In its own words" in lane["view"] and "Checking Next." in lane["view"]
     assert "Hidden thought" not in lane["view"]
@@ -220,7 +220,7 @@ def test_signing_out_closes_the_lane_and_stops_detail_reads(tmp_path: Path) -> N
     actions = [["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}],
                ["click", {"button": "Sign out"}], ["settle", None], ["poll", {}], LOOK]
     (out,) = _lane(tmp_path, actions, detail={**REPLAY, "state": "running"})
-    assert SIGN_IN in out["view"] and "Checking Next." not in out["view"]
+    assert "Sign in to watch this lane." in out["view"] and "Checking Next." not in out["view"]
     assert out["sources"] == [[STREAM, 2]] and out["asks"].count(DETAIL) == 1
 
 
