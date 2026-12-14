@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import secrets
 import sqlite3
 import sys
 from collections.abc import Callable, Iterator, Mapping
@@ -236,20 +237,37 @@ def _row_to_claim(row: sqlite3.Row | Mapping[str, Any]) -> KnowledgeClaim:
     )
 
 
+def _owns_transaction(conn: sqlite3.Connection, savepoint: str) -> bool:
+    if not conn.in_transaction:
+        return False
+    try:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+    except sqlite3.OperationalError as error:
+        if f"no such savepoint: {savepoint}" in str(error):
+            return False
+        raise
+    return True
+
+
 @contextmanager
 def _immediate_transaction(
     conn: sqlite3.Connection,
     *,
     error_cls: type[RuntimeError] = KnowledgeStoreError,
 ) -> Iterator[None]:
+    savepoint = f"_knowledge_tx_{secrets.token_hex(8)}"
     conn.execute("BEGIN IMMEDIATE")
+    savepoint_set = False
     try:
+        conn.execute(f"SAVEPOINT {savepoint}")
+        savepoint_set = True
         yield
         conn.execute("COMMIT")
-        if conn.in_transaction:
+        if _owns_transaction(conn, savepoint):
+            conn.execute("ROLLBACK")
             raise error_cls("transaction remained open after COMMIT")
     except BaseException:
-        if conn.in_transaction:
+        if conn.in_transaction and (not savepoint_set or _owns_transaction(conn, savepoint)):
             conn.execute("ROLLBACK")
         raise
 
@@ -335,6 +353,7 @@ def _migrate(conn: sqlite3.Connection, target: int, *, upward: bool) -> int:
         raise KnowledgeMigrationError(f"version {target} is outside 0..{LATEST_VERSION}")
     current = _checked_version(conn, target, upward=upward)
     while current != target:
+        _check_migration_connection(conn)
         with _immediate_transaction(conn, error_cls=KnowledgeMigrationError):
             current = _checked_version(conn, target, upward=upward)
             if current != target:
