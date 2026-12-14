@@ -290,11 +290,21 @@ SPLIT_LIMIT = 4_000
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
 _SPLIT_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*?)\s*$")
 _SPLIT_CRITERION = re.compile(r"ac-\w+:", re.IGNORECASE)
-_SPLIT_FIELD = re.compile(r"^(?:estimate|depends\s+on|risk):", re.IGNORECASE)
+_SPLIT_FIELD = re.compile(
+    r"^(?:estimate|depends\s+on|risk|(?:(?:\*\*|__)\s*)?design\s+ref(?:\s*(?:\*\*|__))?):",
+    re.IGNORECASE,
+)
 _SPLIT_SCOPE = re.compile(r"^(?:scope:\s*(.*)|#+\s+scope:?)$", re.IGNORECASE)
 _SPLIT_RISK = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?risk:(?:\*\*)?\s*(\S*?)\.?$", re.IGNORECASE)
+_SPLIT_DESIGN_REF = re.compile(
+    r"^(?:[-*+]\s+)?(?:(?P<open>\*\*|__)\s*)?design\s+ref\s*(?P<close>\*\*|__)?\s*:"
+    r"(?(open)(?(close)|(?P<late>(?P=open))?))\s*(?P<inner>\*\*|__)?(?P<value>.*?)\s*$",
+    re.IGNORECASE,
+)
 _SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
 _SPLIT_REFS = re.compile(r"(?:parts?\s*)?\d+(?:\s*(?:,|and|&)\s*(?:parts?\s*)?\d+)*", re.IGNORECASE)
+_DESIGN_REF_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+;=%-]+$")
+_DESIGN_REF_PATH = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}$")
 
 
 @dataclass(frozen=True)
@@ -305,6 +315,7 @@ class SplitPart:
     depends: tuple[int, ...] | None
     risk: str | None = None
     scope: str = ""
+    design_refs: tuple[str, ...] | None = None
 
 
 def _split_section(lines: Iterable[str]) -> list[str]:
@@ -367,6 +378,7 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
             depends=None if depends is None else tuple(renumber[number] for number in depends),
             risk=_split_risk(lines),
             scope=scope,
+            design_refs=_split_design_ref_field(lines),
         ))
     return tuple(parts) if len(parts) >= 2 else ()
 
@@ -431,6 +443,47 @@ def _split_risk(lines: list[str]) -> str | None:
     return None
 
 
+def _split_design_ref_field(lines: list[str]) -> tuple[str, ...] | None:
+    found = False
+    refs: list[str] = []
+    for line in lines:
+        match = _SPLIT_DESIGN_REF.match(line)
+        if match is None:
+            continue
+        found = True
+        value, inner, mark = match["value"], match["inner"], match["open"]
+        if inner:
+            value = value[: -len(inner)] if value.endswith(inner) else inner + value
+        if mark and not (match["close"] or match["late"]) and value.endswith(mark):
+            value = value[: -len(mark)]
+        tokens = [token for raw in re.split(r"[\s,]+", value.strip()) if (token := raw.strip("`"))]
+        if not tokens or (len(tokens) == 1 and tokens[0].lower() == "none"):
+            continue
+        refs.extend(tokens)
+    if not found:
+        return None
+    return tuple(dict.fromkeys(refs))
+
+
+def _is_approved_design_ref(ref: str) -> bool:
+    if not ref or ref.lower() == "none":
+        return False
+    if _DESIGN_REF_URL.fullmatch(ref):
+        return True
+    return bool(_DESIGN_REF_PATH.fullmatch(ref)) and ".." not in ref.split("/")
+
+
+def approved_design_refs(refs: Iterable[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(ref for ref in refs if _is_approved_design_ref(ref)))
+
+
+def unapproved_design_refs(part: SplitPart, parent: tuple[str, ...]) -> tuple[str, ...]:
+    if not part.design_refs:
+        return ()
+    allowed = set(approved_design_refs(parent))
+    return tuple(dict.fromkeys(ref for ref in part.design_refs if ref not in allowed))
+
+
 def _split_depends(lines: list[str], number: int) -> tuple[int, ...] | None:
     for line in lines:
         match = _SPLIT_DEPENDS.search(line)
@@ -463,8 +516,9 @@ def split_issue(
     risk: str,
     depends_on: tuple[int, ...],
     journeys: tuple[Journey, ...] = (),
+    design_refs: tuple[str, ...] = (),
 ) -> tuple[str, str]:
-    """The child issue's title and body; `journeys` are the parent's `Features:` journeys."""
+    """The child issue's title and body; `journeys` and `design_refs` come from the parent."""
     depends = ", ".join(f"#{ref}" for ref in depends_on) or "none"
     criteria = "".join(f"- {criterion}\n" for criterion in part.criteria)
     scope = f"## Scope\n\n{_defuse_gate_lines(part.scope)}\n\n" if part.scope else ""
@@ -472,10 +526,21 @@ def split_issue(
     body = (
         f"Split from #{issue} (plan {plan_url}).\n\n"
         f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n"
-        f"{_split_features(part.criteria, journeys)}\n{scope}"
+        f"{_split_features(part.criteria, journeys)}"
+        f"{_split_design_refs(part, design_refs)}\n{scope}"
         f"## Acceptance criteria\n\n{criteria}\n{estimate}{split_marker(comment_id, number)}"
     )
     return (part.title or f"Part {number} of #{issue}")[:256], body
+
+
+def _split_design_refs(part: SplitPart, parent: tuple[str, ...]) -> str:
+    approved = approved_design_refs(parent)
+    if part.design_refs is None:
+        selected = approved
+    else:
+        allowed = set(approved)
+        selected = tuple(dict.fromkeys(ref for ref in part.design_refs if ref in allowed))
+    return f"Design ref: {', '.join(selected)}\n" if selected else ""
 
 
 def _split_named(criteria: tuple[str, ...], parent: tuple[Journey, ...]) -> tuple[str, ...]:

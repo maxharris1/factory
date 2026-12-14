@@ -18,6 +18,7 @@ from lib.feeder_gates import GateLines, Holds, github_ref, parse_gate_lines
 from lib.followups import (
     SPLIT_LIMIT,
     SplitPart,
+    approved_design_refs,
     followup_findings,
     followup_issue,
     has_marker,
@@ -28,6 +29,7 @@ from lib.followups import (
     split_marker,
     split_parent,
     split_parts,
+    unapproved_design_refs,
 )
 from tests import regenerate_brief_snapshots as snapshots
 from tests.merge_queue_support import Board, sha
@@ -1203,3 +1205,85 @@ def test_a_risk_line_ends_a_wrapped_criterion_unless_indented() -> None:
     first, second = split_parts(plan)
     assert (first.criteria, first.risk) == (("ac-1: a continued.",), "low")
     assert (second.criteria, second.risk) == (("ac-2: b Risk: low stays in the criterion.",), None)
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("Design ref: docs/a.html\n", ("docs/a.html",)),
+        ("- **Design ref:** `docs/a.html`, `docs/b.html`\n", ("docs/a.html", "docs/b.html")),
+        ("**Design ref**: docs/a.html\n", ("docs/a.html",)),
+        ("Design ref: none\n", ()),
+        ("Design ref: None\n", ()),
+        ("", None),
+    ],
+    ids=["plain", "bold-bullet-backticks", "bold-label", "none", "none-title", "omitted"],
+)
+def test_a_split_part_reads_its_optional_design_ref_line(
+    line: str, expected: tuple[str, ...] | None
+) -> None:
+    plan = f"## Proposed split\n### A\n- ac-1: a.\n{line}Estimate: 100\n### B\n- ac-2: b.\n"
+    first, second = split_parts(plan)
+    assert (first.design_refs, first.criteria, first.estimate, second.design_refs) == (
+        expected,
+        ("ac-1: a.",),
+        100,
+        None,
+    )
+
+
+def test_design_ref_line_ends_wrapped_criterion_and_ignores_indented_scope_and_fences() -> None:
+    plan = """## Proposed split
+### A
+- ac-1: a
+  continued.
+**Design ref:** `docs/a.html`
+Scope:
+- Keep note.
+  - Design ref: docs/ignored.html
+```markdown
+Design ref: docs/fenced.html
+```
+### B
+- ac-2: b
+  Design ref: docs/indented.html
+"""
+    first, second = split_parts(plan)
+    assert (first.criteria, first.design_refs) == (("ac-1: a continued.",), ("docs/a.html",))
+    assert (second.criteria, second.design_refs) == (
+        ("ac-2: b Design ref: docs/indented.html",),
+        None,
+    )
+    _, body = split_issue("4454", "url", "77", 1, first, "low", (), (), ("docs/a.html", "docs/b.html"))
+    assert sum(line.startswith("Design ref:") for line in body.splitlines()) == 1
+    assert parse_intake(body, ()).design_refs == ("docs/a.html",)
+
+
+def test_approved_and_unapproved_design_refs_enforce_strict_contract() -> None:
+    approved = approved_design_refs(
+        (
+            "https://claude.ai/artifact/ShVtSkNkaqwoEug8yY9keL",
+            "docs/design/a.html",
+            "docs/design/a.html",
+            "https://example.com/a,b",
+            "http://insecure.example/mock",
+            "../outside.png",
+            "/etc/passwd",
+            "javascript:alert(1)",
+            "docs/my mock.png",
+            "none",
+            "None",
+        )
+    )
+    assert approved == (
+        "https://claude.ai/artifact/ShVtSkNkaqwoEug8yY9keL",
+        "docs/design/a.html",
+    )
+    omitted = SplitPart("A", ("ac-1: a.",), 100, None)
+    opted_out = SplitPart("B", ("ac-2: b.",), 100, None, design_refs=())
+    scoped = SplitPart("C", ("ac-3: c.",), 100, None, design_refs=("docs/design/a.html",))
+    bad = SplitPart("D", ("ac-4: d.",), 100, None, design_refs=("docs/design/a.html", "../outside.png", "docs/other.png"))
+    assert unapproved_design_refs(omitted, approved) == ()
+    assert unapproved_design_refs(opted_out, approved) == ()
+    assert unapproved_design_refs(scoped, approved) == ()
+    assert unapproved_design_refs(bad, approved) == ("../outside.png", "docs/other.png")

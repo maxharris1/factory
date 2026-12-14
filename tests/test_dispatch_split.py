@@ -10,11 +10,17 @@ import pytest
 import lib.dispatch
 import lib.dispatcher
 from lib.dispatcher import Dispatcher
-from lib.dispatch.types import RetryableStateError, TrackedTicket
+from lib.dispatch.qa import _design_refs as qa_design_refs
+from lib.dispatch.types import Comment, RetryableStateError, TrackedTicket
 from lib.evidence.criteria import numbered
+from lib.factory_md import FactoryConfig, FactoryContext
+from lib.feeder.template import IntakeIssue, _brief as render_feeder_brief, parse_brief_design_refs, parse_intake
+from lib.followups import split_issue, split_marker, split_parts
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
+from tests.qa_support import HEAD_A, Harness, qa_config, ready
 from tests.test_approver_credential import MAX
 from tests.test_plan_size import SPLIT_BODY, FlakyCreates, SplitFlow, estimated, size_wakes
+from tests.test_qa_cloud import NEW_JOURNEY_ISSUE
 from tests.test_wait import _exec_calls
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1051,3 +1057,380 @@ def test_qa_rejected_pending_split_parks_once_and_recovers(
     assert len(size_wakes(flow)) == 1
     assert flow.say("501", "/go\nBuild it as one PR.", MAX) == "resumed-build"
     assert flow.state()["workflow_state"] == "building"
+
+
+DESIGN_4454_REFS = (
+    "https://claude.ai/artifact/ShVtSkNkaqwoEug8yY9keL",
+    "docs/design/mission-control/live-qa/README.md",
+    "docs/design/mission-control/live-qa/artboards/QaLane.dc.html",
+    "docs/design/mission-control/live-qa/artboards/QaStates.dc.html",
+)
+
+
+class DesignSplitFlow(SplitFlow):
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        issue_body: str | None,
+        brief_refs: tuple[str, ...] = (),
+        fail_at: int = 0,
+    ) -> None:
+        self.parent_body = issue_body
+        self.brief_refs = brief_refs
+        super().__init__(tmp_path, fail_at=fail_at)
+
+    def snapshot(self) -> TrackedTicket:
+        ticket = super().snapshot()
+        brief_comment = ticket.brief_comment
+        if self.brief_refs and brief_comment is not None:
+            section = "\n\n### Design reference\n" + "".join(f"- {ref}\n" for ref in self.brief_refs)
+            brief_comment = replace(brief_comment, body=brief_comment.body + section)
+        return replace(ticket, issue_body=self.parent_body, brief_comment=brief_comment)
+
+
+def _child_feeder_brief(
+    factory: FactoryConfig, number: int, title: str, body: str, *, qa: QaPlan | None = None
+) -> str:
+    intake = parse_intake(body, ("factory:ready",))
+    assert intake.defects == (), body
+    issue = IntakeIssue(
+        repo="owner/repo",
+        tracker="github",
+        key=str(number),
+        title=title,
+        body=body,
+        labels=("factory:ready",),
+        created_at=1.0,
+        applied_by="maxharris1",
+        url=f"https://github.com/owner/repo/issues/{number}",
+    )
+    context = FactoryContext(config=replace(factory, qa=qa_config(gate="block")), body="")
+    return render_feeder_brief(
+        issue,
+        context,
+        number=number,
+        branch=f"factory/issue-{number}",
+        base="main",
+        risk=intake.risk or "low",
+        state="building",
+        visible=True,
+        template=intake,
+        qa=qa,
+    )
+
+
+def _child_qa_payload(tmp_path: Path, brief_text: str, child_body: str) -> dict:
+    brief_comment = Comment(id="brief", author="maxharris1", created_at=1.0, body=brief_text)
+    run = Harness(tmp_path, qa_config(gate="block"), brief=brief_comment, issue_body=child_body)
+    run.post("r1", ready(HEAD_A), head=HEAD_A)
+    run.poll()
+    [job] = run.qa_jobs()
+    return job
+
+
+def test_4454_replay_carries_approved_design_refs_to_every_child_brief_and_qa_input(
+    tmp_path: Path,
+) -> None:
+    parent_body = (
+        "Risk: low\nPlan first: yes\nDepends on: none\n"
+        f"Features: {REPLAY_JOURNEY}\n"
+        f"Design ref: {', '.join(DESIGN_4454_REFS)}\n\n"
+        "## Acceptance criteria\n"
+        "- The header shows a bar with one segment per scenario.\n"
+        "- A frame request that answers 404 shows `frame expired` in place of the image.\n"
+        f"- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+    )
+    split_plan = (
+        "## Proposed split\n\n"
+        "### the QA lane view: header and Plan\n"
+        "- ac-1: The header shows a bar with one segment per scenario.\n"
+        "Depends on: none\nEstimate: 100\n\n"
+        "### the QA lane view: browser stage\n"
+        "- ac-2: A frame request that answers 404 shows `frame expired` in place of the image.\n"
+        "Depends on: part 1\nEstimate: 100\n\n"
+        "### the QA lane view: the sign-in lane replay\n"
+        f"- ac-3: qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "Depends on: part 2\nEstimate: 100\n"
+    )
+    flow = DesignSplitFlow(tmp_path / "split", issue_body=parent_body)
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301, 302]
+
+    for number, (title, body, _) in flow.actions.issues.items():
+        intake = parse_intake(body, ("factory:ready",))
+        assert intake.defects == (), body
+        assert intake.design_refs == DESIGN_4454_REFS
+        assert sum(line.startswith("Design ref:") for line in body.splitlines()) == 1
+
+        qa = _qa_plan(
+            (Journey(REPLAY_JOURNEY),),
+            (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),),
+        )
+        brief_text = _child_feeder_brief(flow.factory, number, title, body, qa=qa)
+        assert "### Design reference" in brief_text
+        assert parse_brief_design_refs(brief_text) == DESIGN_4454_REFS
+
+        child_ticket = replace(
+            flow.snapshot(),
+            brief_comment=Comment(id=f"b-{number}", author="maxharris1", created_at=1.0, body=brief_text),
+            issue_body=body,
+        )
+        assert qa_design_refs(child_ticket) == DESIGN_4454_REFS
+
+        qa_issue_body = body if number == 302 else f"## Acceptance criteria\n- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        payload = _child_qa_payload(tmp_path / f"qa-{number}", brief_text, qa_issue_body)
+        assert payload["design_refs"] == list(DESIGN_4454_REFS)
+
+
+def test_mixed_parent_per_part_design_ref_scopes_design_child_and_opts_out_backend(
+    tmp_path: Path,
+) -> None:
+    lane_board = "docs/design/mission-control/live-qa/artboards/QaLane.dc.html"
+    states_board = "docs/design/mission-control/live-qa/artboards/QaStates.dc.html"
+    parent_body = (
+        "Risk: low\nPlan first: yes\nDepends on: none\n"
+        f"Design ref: {lane_board}, {states_board}\n\n"
+        "## Acceptance criteria\n"
+        "- Render the lane stage.\n"
+        "- Persist replay query state.\n"
+    )
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Lane stage\n"
+        "- ac-1: Render the lane stage.\n"
+        f"Design ref: `{lane_board}`\n"
+        "Depends on: none\nEstimate: 150\n\n"
+        "### Backend state\n"
+        "- ac-2: Persist replay query state.\n"
+        "Design ref: none\n"
+        "Depends on: part 1\nEstimate: 150\n"
+    )
+    flow = DesignSplitFlow(tmp_path / "split", issue_body=parent_body)
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+    (design_title, design_body, _), (backend_title, backend_body, _) = flow.actions.issues.values()
+
+    design_intake = parse_intake(design_body, ("factory:ready",))
+    assert design_intake.defects == ()
+    assert design_intake.design_refs == (lane_board,)
+    assert states_board not in design_body
+
+    qa = _qa_plan((Journey("bulk-export", new=True),), (QaCheck("ac-1", ("bulk-export",), "export works"),))
+    design_brief = _child_feeder_brief(flow.factory, 300, design_title, design_body, qa=qa)
+    assert parse_brief_design_refs(design_brief) == (lane_board,)
+    design_payload = _child_qa_payload(tmp_path / "qa-design", design_brief, NEW_JOURNEY_ISSUE)
+    assert design_payload["design_refs"] == [lane_board]
+
+    backend_intake = parse_intake(backend_body, ("factory:ready",))
+    assert backend_intake.defects == ()
+    assert backend_intake.design_refs == ()
+    assert "Design ref:" not in backend_body
+
+    backend_brief = _child_feeder_brief(flow.factory, 301, backend_title, backend_body, qa=qa)
+    assert "### Design reference" not in backend_brief
+    assert parse_brief_design_refs(backend_brief) == ()
+    backend_payload = _child_qa_payload(tmp_path / "qa-backend", backend_brief, NEW_JOURNEY_ISSUE)
+    assert "design_refs" not in backend_payload
+
+
+def test_backend_control_split_emits_no_design_refs_anywhere(tmp_path: Path) -> None:
+    parent_body = (
+        "Risk: low\nPlan first: yes\nDepends on: none\n\n"
+        "## Acceptance criteria\n"
+        "- poll_once enqueues one shadow classification per changed ticket.\n"
+        "- has_pending reports a queued classification.\n"
+    )
+    split_plan = (
+        "## Proposed split\n\n"
+        "### enqueue from poll_once\n"
+        "- ac-1: poll_once enqueues one shadow classification per changed ticket.\n"
+        "Depends on: none\nEstimate: 150\n\n"
+        "### has_pending\n"
+        "- ac-2: has_pending reports a queued classification.\n"
+        "Depends on: part 1\nEstimate: 150\n"
+    )
+    flow = DesignSplitFlow(tmp_path / "split", issue_body=parent_body)
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+    qa = _qa_plan((Journey("bulk-export", new=True),), (QaCheck("ac-1", ("bulk-export",), "export works"),))
+    for number, (title, body, _) in flow.actions.issues.items():
+        assert "Design ref:" not in body
+        assert parse_intake(body, ("factory:ready",)).design_refs == ()
+        brief_text = _child_feeder_brief(flow.factory, number, title, body, qa=qa)
+        assert "### Design reference" not in brief_text
+        assert parse_brief_design_refs(brief_text) == ()
+        payload = _child_qa_payload(tmp_path / f"qa-{number}", brief_text, NEW_JOURNEY_ISSUE)
+        assert "design_refs" not in payload
+
+
+def test_rejected_parent_design_refs_never_reach_children_briefs_or_qa(tmp_path: Path) -> None:
+    approved = "docs/design/mission-control/live-qa/artboards/QaLane.dc.html"
+    rejected = (
+        "../outside.png",
+        "http://insecure.example/mock",
+        "/etc/passwd",
+        "javascript:alert(1)",
+    )
+    parent_body = (
+        "Risk: low\nPlan first: yes\nDepends on: none\n"
+        f"Design ref: {approved}, {', '.join(rejected)}\n\n"
+        "## Acceptance criteria\n- Render board.\n- Persist state.\n"
+    )
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Part 1\n- ac-1: Render board.\nDepends on: none\nEstimate: 150\n\n"
+        "### Part 2\n- ac-2: Persist state.\nDepends on: part 1\nEstimate: 150\n"
+    )
+    flow = DesignSplitFlow(tmp_path / "mixed", issue_body=parent_body)
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+
+    qa = _qa_plan((Journey("bulk-export", new=True),), (QaCheck("ac-1", ("bulk-export",), "export works"),))
+    for number, (title, body, _) in flow.actions.issues.items():
+        intake = parse_intake(body, ("factory:ready",))
+        assert intake.defects == ()
+        assert intake.design_refs == (approved,)
+        for bad in rejected:
+            assert bad not in body
+        brief_text = _child_feeder_brief(flow.factory, number, title, body, qa=qa)
+        assert parse_brief_design_refs(brief_text) == (approved,)
+        payload = _child_qa_payload(tmp_path / f"qa-mixed-{number}", brief_text, NEW_JOURNEY_ISSUE)
+        assert payload["design_refs"] == [approved]
+
+    only_bad_body = (
+        "Risk: low\nPlan first: yes\nDepends on: none\n"
+        f"Design ref: {', '.join(rejected)}\n\n"
+        "## Acceptance criteria\n- Render board.\n- Persist state.\n"
+    )
+    only_bad_flow = DesignSplitFlow(tmp_path / "only-bad", issue_body=only_bad_body)
+    assert only_bad_flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    for _, body, _ in only_bad_flow.actions.issues.values():
+        assert "Design ref:" not in body
+        for bad in rejected:
+            assert bad not in body
+
+    fallback_flow = DesignSplitFlow(
+        tmp_path / "brief-fallback",
+        issue_body=None,
+        brief_refs=(approved, "docs/my mock.png", "../secret.png", "https://example.com/a,b", "none"),
+    )
+    assert fallback_flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    for _, body, _ in fallback_flow.actions.issues.values():
+        assert parse_intake(body, ("factory:ready",)).design_refs == (approved,)
+        for bad in ("docs/my mock.png", "../secret.png", "https://example.com/a,b"):
+            assert bad not in body
+
+    edited_away_flow = DesignSplitFlow(
+        tmp_path / "issue-body-wins",
+        issue_body=(
+            "Risk: low\nPlan first: yes\nDepends on: none\n\n"
+            "## Acceptance criteria\n- Render board.\n- Persist state.\n"
+        ),
+        brief_refs=(approved,),
+    )
+    assert edited_away_flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    for _, body, _ in edited_away_flow.actions.issues.values():
+        assert "Design ref:" not in body
+        assert approved not in body
+
+    part = split_parts(split_plan)[0]
+    _, direct_body = split_issue(
+        "4454",
+        "https://example.invalid/plan",
+        "500",
+        1,
+        part,
+        "low",
+        (),
+        (),
+        (approved, "../outside.png", approved, "none", "http://insecure.example/mock"),
+    )
+    assert parse_intake(direct_body, ()).design_refs == (approved,)
+    assert sum(line.startswith("Design ref:") for line in direct_body.splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    "bad_ref",
+    ["../outside.png", "docs/unapproved.png"],
+    ids=["traversal", "not-in-parent"],
+)
+def test_per_part_unapproved_or_rejected_design_ref_rejects_split(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_ref: str,
+) -> None:
+    parent_body = (
+        "Risk: low\nPlan first: yes\nDepends on: none\n"
+        "Design ref: docs/design/approved.png\n\n"
+        "## Acceptance criteria\n- Render board.\n- Persist state.\n"
+    )
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### Part 1\n- ac-1: Render board.\nDesign ref: {bad_ref}\nDepends on: none\nEstimate: 150\n\n"
+        "### Part 2\n- ac-2: Persist state.\nDepends on: part 1\nEstimate: 150\n"
+    )
+    flow = DesignSplitFlow(tmp_path, issue_body=parent_body)
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
+    assert flow.actions.issues == {}
+    assert flow.state()["workflow_state"] == "waiting-max"
+    err = capsys.readouterr().err
+    assert "bad-design-ref" in err
+    assert bad_ref in err
+
+
+def test_refiling_same_design_plan_preserves_markers_dependencies_and_single_header(
+    tmp_path: Path,
+) -> None:
+    parent_body = (
+        "Risk: low\nPlan first: yes\nDepends on: none\n"
+        f"Design ref: {', '.join(DESIGN_4454_REFS)}\n\n"
+        "## Acceptance criteria\n"
+        "- Render the header.\n"
+        "- Render the stage.\n"
+    )
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Header\n- ac-1: Render the header.\nDepends on: none\nEstimate: 150\n\n"
+        "### Stage\n- ac-2: Render the stage.\nDepends on: part 1\nEstimate: 150\n"
+    )
+    flow = DesignSplitFlow(tmp_path, issue_body=parent_body, fail_at=2)
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    assert list(flow.actions.issues) == [300]
+    assert flow.state()["workflow_state"] == "plan-check"
+
+    flow.poll()
+    assert flow.actions.creates == 2
+    assert list(flow.actions.issues) == [300, 301]
+    assert flow.state()["workflow_state"] == "abandoned"
+
+    flow.poll()
+    assert flow.actions.creates == 2
+
+    (_, first_body, _), (_, second_body, _) = flow.actions.issues.values()
+    assert split_marker("500", 1) in first_body
+    assert split_marker("500", 2) in second_body
+    assert "Depends on: none\n" in first_body
+    assert "Depends on: #300\n" in second_body
+    for body in (first_body, second_body):
+        assert sum(line.startswith("Design ref:") for line in body.splitlines()) == 1
+        assert parse_intake(body, ("factory:ready",)).design_refs == DESIGN_4454_REFS
+
+    parts = split_parts(split_plan)
+    first_again = split_issue(
+        "1117",
+        "https://github.com/owner/repo/pull/42#issuecomment-500",
+        "500",
+        1,
+        parts[0],
+        "high",
+        (),
+        (),
+        DESIGN_4454_REFS,
+    )[1]
+    assert first_again == first_body
+    assert sum(line.startswith("Design ref:") for line in first_again.splitlines()) == 1
