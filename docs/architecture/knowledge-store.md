@@ -18,6 +18,14 @@ Rows are fetched in one `UNION ALL` of disjoint equality seeks over `idx_knowled
 
 `state_backup.backup` copies through a read-only online backup connection (including uncheckpointed WAL frames), and `state_backup.restore` preserves all `knowledge_claims` rows, fingerprints, and supersession lineage alongside the rest of `orch.db`.
 
+## Retrieval
+
+`lib/knowledge_retrieval.py` keeps a separate, derived SQLite FTS5 index file outside `orch.db` (no state DB migration). `write_index(path, claims, guidance)` builds `index_meta`, `docs`, `idx_docs_scope`, and external-content `docs_fts` (over `headings` and `text`) into a sibling temporary file and swaps it into place with `os.replace`.
+
+`retrieve(request, *, index_path, store, registry, now=None)` runs `_authorize_query(registry, request.query)` before opening either SQLite file, then opens the index with `?mode=ro` (`uri=True`) and checks `index_meta.format_version == INDEX_FORMAT_VERSION` (raising `KnowledgeIndexMissingError` without creating a missing file, or `KnowledgeIndexFormatError` on mismatch). Candidate SQL quotes word tokens into a literal FTS5 `MATCH` expression and binds the authorized `project_id`, `repo_key`, `owner_id`, and `include_global` predicates before ranking, snippeting, or counting, so an unrelated project with matching terms receives `FactPacket(facts=(), omitted=0)`.
+
+Every candidate is cross-checked against authoritative state before scoring: claim hits must still appear in `store.read(query).active` with an unchanged `claim_fingerprint`, and guidance hits must pass `_evaluate_scope` and match `request.trusted_revisions[repo]`. Verified hits are ranked by FTS5 BM25, scope/subsystem specificity, role-weighted source and evidence kinds, freshness decay, and direct evidence (breaking ties on `doc_id`), then packed greedily into `request.budget_chars` with source links and exact `omitted` accounting over authorized current hits only.
+
 ## Rollback
 
 1. Stop the poller so nothing writes to the DB.
