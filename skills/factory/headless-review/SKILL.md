@@ -18,6 +18,12 @@ Audit a pull request beyond surface grep and prove every blocking finding by run
    4. You ran a targeted test or script against the real code that fails loud if wrong.
    5. You reproduced it in the running app (owned by QA in the factory).
 
+## Findings that block
+
+- A changed load-bearing invariant or a run-proven regression blocks only with a reproduction: the command and its failing output, or the exact `file:line` path walked.
+- Style or design preferences never block.
+- A finding whose rule an earlier round already resolved gets no new block unless a fresh run fails it again on this head. Then the brief's `repeat=` and follow-up rules apply.
+
 ## Adversarial verification (`interrogate`)
 
 - **Risk-gated helpers:** Only spawn adversarial helpers (`interrogate reviewers` model line) on `risk: high` PRs or changes touching security, auth, concurrency, or hold/core state machines. On routine `risk: low` full reviews, run the adversarial pass yourself without spawning sub-agents.
