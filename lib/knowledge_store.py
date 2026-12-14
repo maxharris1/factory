@@ -237,11 +237,17 @@ def _row_to_claim(row: sqlite3.Row | Mapping[str, Any]) -> KnowledgeClaim:
 
 
 @contextmanager
-def _immediate_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+def _immediate_transaction(
+    conn: sqlite3.Connection,
+    *,
+    error_cls: type[RuntimeError] = KnowledgeStoreError,
+) -> Iterator[None]:
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield
         conn.execute("COMMIT")
+        if conn.in_transaction:
+            raise error_cls("transaction remained open after COMMIT")
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
@@ -312,14 +318,24 @@ def downgrade(conn: sqlite3.Connection, *, to_version: int = 0) -> int:
     return _migrate(conn, to_version, upward=False)
 
 
-def _migrate(conn: sqlite3.Connection, target: int, *, upward: bool) -> int:
+def _check_migration_connection(conn: sqlite3.Connection) -> None:
+    legacy = getattr(sqlite3, "LEGACY_TRANSACTION_CONTROL", None)
+    autocommit = getattr(conn, "autocommit", legacy)
+    if autocommit is not True and autocommit != legacy:
+        raise KnowledgeMigrationError(
+            f"unsupported sqlite autocommit mode {autocommit!r}; use default or autocommit=True"
+        )
     if conn.in_transaction:
         raise KnowledgeMigrationError("commit the open transaction before migrating")
+
+
+def _migrate(conn: sqlite3.Connection, target: int, *, upward: bool) -> int:
+    _check_migration_connection(conn)
     if not 0 <= target <= LATEST_VERSION:
         raise KnowledgeMigrationError(f"version {target} is outside 0..{LATEST_VERSION}")
     current = _checked_version(conn, target, upward=upward)
     while current != target:
-        with _immediate_transaction(conn):
+        with _immediate_transaction(conn, error_cls=KnowledgeMigrationError):
             current = _checked_version(conn, target, upward=upward)
             if current != target:
                 _step(conn, current, upward=upward)
