@@ -31,6 +31,7 @@ from pathlib import Path
 
 import pytest
 
+from tests import procs
 from tests.procs import TAG, alive
 
 PROC = Path("/proc")
@@ -161,12 +162,15 @@ def kill(leftovers: set[int], protected: set[int], table: dict[int, tuple[int, i
             pass
 
 
-def reap(before: set[int], tag: str) -> None:
+def reap(before: set[int], tag: str, root: Path | None = None) -> None:
     me = os.getpid()
     protected = before | {me}
     for _ in range(3):
         table = _table()
-        leftovers = ((descendants(me, table) | tagged(tag)) & table.keys()) - protected
+        owned = descendants(me, table) | tagged(tag)
+        if root is not None:
+            owned.update(proc.pid for proc in procs.loops({tag}, root))
+        leftovers = (owned & table.keys()) - protected
         if not leftovers:
             return
         kill(leftovers, protected, table)
@@ -290,7 +294,8 @@ def pytest_timeout_set_timer(item: pytest.Item, settings):
 
     def handler(signum, frame):
         __tracebackhide__ = True
-        reap(item.stash.get(_before, set()), item.stash.get(_tag, ""))
+        fixtures = getattr(item, "funcargs", None) or {}
+        reap(item.stash.get(_before, set()), item.stash.get(_tag, ""), fixtures.get("tmp_path"))
         timeout_handler(signum, frame)
 
     signal.signal(signal.SIGALRM, handler)

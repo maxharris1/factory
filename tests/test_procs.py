@@ -10,11 +10,12 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-from lib import remote
+from lib import job_run, remote
 from tests import procs
 from tests.procs import TAG, alive, open_files
 
@@ -163,6 +164,108 @@ def test_reap_kills_a_supervise_loop_group_and_its_straggler(tmp_path: Path) -> 
     members = _wait(lambda: len(group := _group(loop.pid)) >= 2 and group)
     assert [proc.pid for proc in procs.reap(_mine(), tmp_path)] == [loop.pid]
     _assert_group_gone(loop, members)
+
+
+@contextmanager
+def _waiter_and_anchor(root: Path):
+    script = root / "waiter-service.sh"
+    script.write_text("sleep 60 & wait\n")
+    waiter = subprocess.Popen(
+        ["bash", str(script), "claude-bot", "_supervise", str(root / "state")], start_new_session=True,
+    )
+    anchor = subprocess.Popen(
+        [sys.executable, "-I", "-S", "-c", job_run._ANCHOR, "1",
+         sys.executable, "-c", "import time; time.sleep(60)", str(root)],
+        stdout=subprocess.DEVNULL, start_new_session=True,
+    )
+    try:
+        yield waiter, anchor
+    finally:
+        procs.kill([waiter.pid, anchor.pid])
+        waiter.wait(timeout=5)
+        anchor.wait(timeout=5)
+
+
+def test_reap_kills_a_waiter_supervise_loop_and_a_darwin_run_anchor_by_root(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(procs, "environ", lambda pid: None)
+    with _waiter_and_anchor(tmp_path) as loops:
+        members = [_wait(lambda: len(group := _group(loop.pid)) >= 2 and group) for loop in loops]
+        expected = {loop.pid for loop in loops}
+        assert {proc.pid for proc in procs.loops(_mine(), tmp_path)} == expected
+        assert {proc.pid for proc in procs.reap(_mine(), tmp_path)} == expected
+        for loop, group in zip(loops, members, strict=True):
+            _assert_group_gone(loop, group)
+
+
+def test_reap_spares_a_sibling_basetemps_waiter_loop_and_anchor(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(procs, "environ", lambda pid: None)
+    (mine := tmp_path / "pytest-1").mkdir()
+    (other := tmp_path / "pytest-10").mkdir()
+    with _waiter_and_anchor(other) as loops:
+        unrelated = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", "import time; time.sleep(60)",
+             "_supervise", str(mine / "state"), "ORCH_RUN_ORDER_FD", str(mine)],
+            start_new_session=True,
+        )
+        try:
+            assert procs.reap(_mine(), mine) == []
+            assert all(popen.poll() is None for popen in (*loops, unrelated))
+        finally:
+            unrelated.kill()
+            unrelated.wait(timeout=5)
+
+
+def test_the_gate_embedding_the_anchor_is_not_itself_an_anchor() -> None:
+    gate = job_run.gate_argv(3, 4, -1, ["sleep", "60"])
+    assert procs.ANCHOR.fullmatch(" ".join(gate)) is None
+
+
+TIMEOUT_WAITER = """
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from tests import child_reaper, procs
+
+
+def test_hang(tmp_path, monkeypatch):
+    monkeypatch.setattr(procs, "environ", lambda pid: None)
+    script = tmp_path / "waiter-service.sh"
+    script.write_text("sleep 60 & wait")
+    with Path("waiter.pid").open("w") as record:
+        subprocess.run([
+            sys.executable, "-c",
+            "import subprocess, sys; p = subprocess.Popen(sys.argv[1:], start_new_session=True); print(p.pid)",
+            "bash", str(script), "claude-bot", "_supervise", str(tmp_path / "state"),
+        ], stdout=record, stderr=subprocess.DEVNULL, check=True)
+    pid = int(Path("waiter.pid").read_text())
+    assert pid not in child_reaper.descendants(os.getpid())
+    time.sleep(60)
+"""
+
+
+def test_the_timeout_handler_reaps_a_detached_waiter_loop(tmp_path: Path) -> None:
+    (tmp_path / "conftest.py").write_text(
+        "from pathlib import Path\nfrom tests import child_reaper\nchild_reaper.PROC = Path('no-proc')\n"
+    )
+    (tmp_path / "test_hang.py").write_text(TIMEOUT_WAITER)
+    record = tmp_path / "waiter.pid"
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "tests.child_reaper",
+             "--timeout=2", "--timeout-method=signal", "--basetemp", str(tmp_path / "bt"), "test_hang.py"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=30, env={**os.environ, "PYTHONPATH": str(ROOT)},
+        )
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "Timeout (>2.0s) from pytest-timeout" in result.stdout, result.stdout
+        pid = int(record.read_text())
+        assert not alive(pid)
+        assert not _group(pid)
+    finally:
+        if record.exists() and record.read_text().strip():
+            procs.kill([int(record.read_text())])
 
 
 @linux
