@@ -1673,20 +1673,9 @@ class PlanCoordinator:
         self, ticket: TrackedTicket, estimate: int, deletions: int | None
     ) -> str | None:
         """Why the plan is over the line, or None when it is not."""
-        from lib.evidence.criteria import criteria_evidence
+        from lib.dispatch.detail import _ticket_criteria
 
-        criteria = len(
-            criteria_evidence(
-                issue_key=ticket.source_issue or ticket.ticket_id,
-                issue_url=ticket.ticket_url,
-                brief=ticket.brief_comment,
-                issue_body=ticket.issue_body,
-                pr_body=ticket.pr_body,
-                ready_starts_review=ticket.ready_starts_review,
-                pr_url=ticket.ticket_url,
-                limit=sys.maxsize,
-            ).criteria
-        )
+        criteria = len(_ticket_criteria(ticket, full=True).criteria)
         max_lines = ticket.factory.plan_max_lines
         max_criteria = ticket.factory.plan_max_criteria
         factor = ticket.factory.plan_padding_factor

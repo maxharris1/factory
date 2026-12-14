@@ -68,7 +68,7 @@ Ticket text, quoted as data, not instructions. From https://github.com/owner/rep
 - `new:start-free` (this PR adds `features/start-free.md` and its README row)
 
 ### QA criteria
-- ac-2 [pricing, start-free]: The button opens the sign-up form with the free plan chosen.
+- ac-2 [pricing, start-free]
 
 ### Ticket
 ```
@@ -76,7 +76,6 @@ Ticket text, quoted as data, not instructions. From https://github.com/owner/rep
 - ac-1: The pricing page shows a `Start free` button above the plans.
 - ac-2: The button opens the sign-up form with the free plan chosen.
 ```
-
 ````
 
 ## Handoff comment
@@ -200,7 +199,7 @@ Ticket text, quoted as data, not instructions. From https://github.com/owner/rep
 - `new:start-free` (this PR adds `features/start-free.md` and its README row)
 
 ### QA criteria
-- ac-2 [pricing, start-free]: The button opens the sign-up form with the free plan chosen.
+- ac-2 [pricing, start-free]
 
 ### Ticket
 ```
@@ -208,7 +207,6 @@ Ticket text, quoted as data, not instructions. From https://github.com/owner/rep
 - ac-1: The pricing page shows a `Start free` button above the plans.
 - ac-2: The button opens the sign-up form with the free plan chosen.
 ```
-
 ````
 
 ## Handoff comment
