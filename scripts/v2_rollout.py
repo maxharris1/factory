@@ -20,8 +20,11 @@ REPO = "maxharris1/factory"
 CARRY = {4972, 4973, 4974, 4975}
 START = 4862
 LAST_ORIGINAL = 4971
-INTERVAL = timedelta(hours=2)
+INTERVAL = timedelta(hours=1)
 GRACE = timedelta(minutes=30)
+FALLBACK_EPOCH = datetime(1970, 1, 1, 0, 17, tzinfo=timezone.utc) + GRACE
+BURST_COOLDOWN = timedelta(minutes=45)
+STALE_PR = timedelta(hours=2)
 PENDING_STATUSES = frozenset({"queued", "waiting", "pending"})
 AUDIT_RUNS_PATH = "actions/workflows/v2-rollout.yml/runs?per_page=100"
 Row = dict[str, Any]
@@ -62,6 +65,29 @@ def _time(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
+def _audit_history() -> list[Row]:
+    history = []
+    for page in range(1, 6):
+        path = AUDIT_RUNS_PATH if page == 1 else f"{AUDIT_RUNS_PATH}&page={page}"
+        batch = _read(path)["workflow_runs"]
+        history.extend(batch)
+        if len(batch) < 100 or sum(r["event"] == "schedule" for r in history) >= 2:
+            break
+        if _time(history[0]["created_at"]) - _time(history[-1]["created_at"]) >= timedelta(hours=4):
+            break
+    return history
+
+
+def _closed_pulls(start: datetime) -> list[Row]:
+    pulls = []
+    for page in range(1, 51):
+        batch = _read(f"pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
+        pulls.extend(batch)
+        if len(batch) < 100 or _time(batch[-1]["updated_at"]) < start:
+            return pulls
+    raise ValueError("Closed PRs in the last hour exceed the scan window.")
+
+
 def _same_id(left: Any, right: Any) -> bool:
     return left is not None and right is not None and str(left) == str(right)
 
@@ -76,6 +102,14 @@ def _is_earlier(row: Row, created: datetime, self_created: datetime, self_id: in
         return int(row_id) < int(self_id)
     except (TypeError, ValueError):
         return False
+
+
+def _slot(created: datetime) -> int:
+    return (created - FALLBACK_EPOCH) // INTERVAL
+
+
+def _fallback_due(created: datetime, last_scan: datetime | None) -> bool:
+    return last_scan is None or (_slot(created) > _slot(last_scan) and created - last_scan >= BURST_COOLDOWN)
 
 
 def delivery(
@@ -95,7 +129,7 @@ def delivery(
         reverse=True,
     )
     if not receipts:
-        gap: str | None = "Scheduled audit missing: no scheduled receipt in the latest 100 runs."
+        gap: str | None = f"Scheduled audit missing: no scheduled receipt in the latest {len(history)} runs."
     elif now - receipts[0] > window:
         missed = max(1, int((now - receipts[0]) // INTERVAL))
         unit = "slot" if missed == 1 else "slots"
@@ -132,12 +166,16 @@ def delivery(
         and _is_earlier(r, (t := _time(r["created_at"])), self_created, self_id)
         and (floor is None or t > floor)
     )
+    if floor is None and prior_pushes:
+        oldest_slot = _slot(prior_pushes[0])
+        if _slot(self_created) - oldest_slot >= 2:
+            prior_pushes = [t for t in prior_pushes if _slot(t) > oldest_slot]
+
     last_scan: datetime | None = None
     for created in prior_pushes:
-        if last_scan is None or created - last_scan >= INTERVAL:
+        if _fallback_due(created, last_scan):
             last_scan = created
-    scan = last_scan is None or self_created - last_scan >= INTERVAL
-    return Delivery(gap=gap, scan=scan)
+    return Delivery(gap=gap, scan=_fallback_due(self_created, last_scan))
 
 
 def members(rows: dict[int, Row]) -> tuple[set[int], dict[int, int]]:
@@ -198,7 +236,7 @@ def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tu
         elif item["state"] == "open":
             active += 1
             age = now - _time(item["updated_at"])
-            if age > INTERVAL:
+            if age > STALE_PR:
                 alerts.append(f"PR #{number} quiet for over two hours. Inspect job status.")
             elif age > timedelta(minutes=15) and not any(s.startswith("orch:state/") for s in _names(item)):
                 alerts.append(f"PR #{number} has no visible workflow state after 15 minutes.")
@@ -246,7 +284,7 @@ def decide(now: datetime | None = None) -> int:
         print("scan=true")
         return 0
     now = now or datetime.now(timezone.utc)
-    history = _read(AUDIT_RUNS_PATH)["workflow_runs"]
+    history = _audit_history()
     result = delivery(history, now, os.environ.get("GITHUB_RUN_ID") or None, event=event)
     value = "true" if result.scan else "false"
     _write_output("scan", value)
@@ -255,8 +293,10 @@ def decide(now: datetime | None = None) -> int:
 
 
 def report(now: datetime | None = None) -> int:
+    from scripts import v2_flow
+
     now = now or datetime.now(timezone.utc)
-    history = _read(AUDIT_RUNS_PATH)["workflow_runs"]
+    history = _audit_history()
     event = os.environ.get("GITHUB_EVENT_NAME") or None
     run_id = os.environ.get("GITHUB_RUN_ID") or None
     result = delivery(history, now, run_id, event=event)
@@ -265,6 +305,9 @@ def report(now: datetime | None = None) -> int:
     runs = _read("actions/workflows/main.yml/runs?branch=main&per_page=100")["workflow_runs"]
     facts, alerts = assess(rows, runs, tip, now)
     all_alerts = ([result.gap] if result.gap else []) + alerts
+    cutoff = now.replace(minute=0, second=0, microsecond=0)
+    pulls = _closed_pulls(cutoff - v2_flow.WINDOW)
+    flow = v2_flow.report(rows, runs, tip, cutoff, pulls)
 
     print(f"## Factory V2 at {now:%Y-%m-%d %H:%M UTC}\n")
     if run_id:
@@ -276,6 +319,7 @@ def report(now: datetime | None = None) -> int:
     print("\n### Inspect\n")
     for alert in all_alerts or ["No exceptions in these checks."]:
         print("- " + alert)
+    print("\n" + flow, end="")
     print(f"\nReport completed with {len(all_alerts)} exceptions.")
     _write_output("exceptions", str(len(all_alerts)))
     return 0
