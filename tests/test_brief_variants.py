@@ -20,7 +20,7 @@ from lib.github_actions import GhResult, GitHubReviewActions
 from lib.factory_md import CheckCommand, parse_factory_context
 from lib.journeys import Journey, QaCheck, QaPlan
 from lib.waiter import ContextResult, Waiter
-from tests.regenerate_brief_snapshots import FACTORY_MD, HEAD, QA_FACTORY_MD, _job, with_qa
+from tests.regenerate_brief_snapshots import FACTORY_MD, HEAD, PRE_READY, QA_FACTORY_MD, _job, with_qa
 from tests.test_dispatcher import (
     ANSWERS,
     QUESTIONS,
@@ -646,6 +646,22 @@ def test_an_answered_review_fix_keeps_its_verdict_after_max_retries_it(tmp_path:
     task = _claimed_task(flow)
     assert _is_review_fix(task)
     assert "REVISE verdict at https://github.com/owner/repo/pull/42#issuecomment-revise-1/3" in task
+
+
+@pytest.mark.parametrize(
+    "action, extra",
+    [("update-from-main", {"round": "1/3"}), ("fix", {"kind": "merge-only", "round": "1/3"})],
+)
+def test_merge_only_brief_does_not_ask_the_builder_to_run_pre_ready(action: str, extra: dict[str, object]):
+    context, findings = parse_factory_context(FACTORY_MD.replace("review:\n", PRE_READY))
+    assert context is not None, findings
+    job = _job(action, "codex", 1, HEAD, extra)
+    task = _task(render_brief(job, bot="codex-bot", context=context, factory_root="/srv/orch/factory"))
+
+    assert "the factory runs `pytest -q tests/fast`" in task
+    assert "until it passes at the pushed head" in task
+    assert "Run it yourself before you post" not in task
+    assert "Do not run the whole suite yourself" in task
 
 
 NO_CI_BASE = "feature/upload-only-intake"
