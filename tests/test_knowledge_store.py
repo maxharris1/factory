@@ -226,9 +226,32 @@ def test_cli_absent_path_leaves_neighbors_untouched(
 
     assert knowledge_store.main([command, "--db", str(absent)]) == 1
 
-    assert f"error: {absent}: unable to open database file" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert err.startswith(f"error: {absent}: ")
+    assert "No such file or directory" in err
     assert not absent.exists()
     assert neighbor_path.read_bytes() == neighbor_bytes
+    assert sorted(os.listdir(tmp_path)) == listing
+
+
+@pytest.mark.parametrize("supplied", ["missing/../case%201.db", "loop/../case%201.db"])
+@pytest.mark.parametrize("command", ["status", "upgrade", "downgrade"])
+def test_cli_unresolvable_path_does_not_reach_an_existing_db(
+    tmp_path: Path, supplied: str, command: str,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    target, _schema = populated_fixture(tmp_path, name="case%201.db")
+    knowledge_store.main(["upgrade", "--db", str(target)])
+    (tmp_path / "loop").symlink_to("loop")
+    target_bytes = target.read_bytes()
+    listing = sorted(os.listdir(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    capsys.readouterr()
+
+    assert knowledge_store.main([command, "--db", supplied]) == 1
+
+    assert capsys.readouterr().err.startswith(f"error: {supplied}: ")
+    assert target.read_bytes() == target_bytes
     assert sorted(os.listdir(tmp_path)) == listing
 
 
