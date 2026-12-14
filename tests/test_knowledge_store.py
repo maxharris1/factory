@@ -2,6 +2,7 @@ import hashlib
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -557,44 +558,548 @@ def test_record_persists_and_rolls_back_across_sqlite_modes(
         assert check.execute("SELECT COUNT(*) FROM knowledge_claims").fetchone()[0] == 1
 
 
-@pytest.mark.parametrize(
-    "connect_kwargs",
-    [
-        {},
-        {"isolation_level": None},
-        {"autocommit": True},
-    ],
-    ids=["default", "isolation_level_none", "autocommit_true"],
+def _assert_write_lock_available(
+    path: Path,
+    *,
+    expected_version: int,
+    expected_objects: set[tuple[str, str]],
+) -> None:
+    with closing(sqlite3.connect(path, timeout=0.0, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        try:
+            assert knowledge_store.schema_version(other) == expected_version
+            assert knowledge_objects(other) == expected_objects
+        finally:
+            if other.in_transaction:
+                other.execute("ROLLBACK")
+
+
+class _FailOnCommitConnection(sqlite3.Connection):
+    def execute(self, sql: str, parameters=()):
+        if sql.strip().upper() == "COMMIT":
+            raise sqlite3.OperationalError("injected commit failure")
+        return super().execute(sql, parameters)
+
+
+class _NoopCommitConnection(sqlite3.Connection):
+    def execute(self, sql: str, parameters=()):
+        if sql.strip().upper() == "COMMIT":
+            return self.cursor()
+        return super().execute(sql, parameters)
+
+
+_SUPPORTED_MODES = (
+    pytest.param({}, id="default"),
+    pytest.param({"isolation_level": None}, id="isolation_level_none"),
+    pytest.param({"autocommit": True}, id="autocommit_true"),
 )
-def test_migrate_persists_and_rolls_back_across_sqlite_modes(
+
+
+@pytest.mark.parametrize("connect_kwargs", _SUPPORTED_MODES)
+def test_migrate_persists_and_releases_lock_across_sqlite_modes(
+    tmp_path: Path,
+    connect_kwargs: dict[str, object],
+) -> None:
+    path, _schema = populated_fixture(tmp_path)
+    with closing(sqlite3.connect(path)) as baseline:
+        before = unrelated_digest(baseline)
+
+    with closing(sqlite3.connect(path, **connect_kwargs)) as conn:
+        assert knowledge_store.upgrade(conn) == knowledge_store.LATEST_VERSION
+        assert not conn.in_transaction
+        _assert_write_lock_available(
+            path,
+            expected_version=knowledge_store.LATEST_VERSION,
+            expected_objects=KNOWLEDGE_OBJECTS,
+        )
+    with closing(sqlite3.connect(path)) as reopened:
+        assert knowledge_store.schema_version(reopened) == knowledge_store.LATEST_VERSION
+        assert knowledge_objects(reopened) == KNOWLEDGE_OBJECTS
+        assert unrelated_digest(reopened) == before
+
+    with closing(sqlite3.connect(path, **connect_kwargs)) as conn:
+        assert knowledge_store.downgrade(conn, to_version=0) == 0
+        assert not conn.in_transaction
+        _assert_write_lock_available(path, expected_version=0, expected_objects=set())
+    with closing(sqlite3.connect(path)) as reopened:
+        assert knowledge_store.schema_version(reopened) == 0
+        assert knowledge_objects(reopened) == set()
+        assert unrelated_digest(reopened) == before
+
+
+@pytest.mark.parametrize(
+    ("commit_before_migrate", "direction"),
+    [
+        (False, "upgrade"),
+        (False, "downgrade"),
+        (True, "upgrade"),
+        (True, "downgrade"),
+    ],
+    ids=["fresh_upgrade", "fresh_downgrade", "post_commit_upgrade", "post_commit_downgrade"],
+)
+def test_migrate_refuses_autocommit_false_before_mutation(
+    tmp_path: Path,
+    commit_before_migrate: bool,
+    direction: str,
+) -> None:
+    path, schema = populated_fixture(tmp_path)
+    if direction == "downgrade":
+        schema.initialize()
+    with closing(sqlite3.connect(path)) as baseline:
+        expected_version = knowledge_store.schema_version(baseline)
+        expected_objects = knowledge_objects(baseline)
+        before = unrelated_digest(baseline)
+
+    with closing(sqlite3.connect(path, autocommit=False)) as conn:
+        if commit_before_migrate:
+            conn.execute("COMMIT")
+            assert not conn.in_transaction
+        run = knowledge_store.upgrade if direction == "upgrade" else knowledge_store.downgrade
+        with pytest.raises(knowledge_store.KnowledgeMigrationError, match=r"unsupported.*autocommit"):
+            run(conn)
+        assert conn.in_transaction is (not commit_before_migrate)
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+    with closing(sqlite3.connect(path)) as reopened:
+        assert knowledge_store.schema_version(reopened) == expected_version
+        assert knowledge_objects(reopened) == expected_objects
+        assert unrelated_digest(reopened) == before
+
+
+@pytest.mark.parametrize("bad_autocommit", [1, "custom"], ids=["int_one", "str_custom"])
+def test_migrate_refuses_unrecognized_autocommit_value_before_mutation(
+    tmp_path: Path,
+    bad_autocommit: object,
+) -> None:
+    path, _schema = populated_fixture(tmp_path)
+    with closing(sqlite3.connect(path)) as baseline:
+        before = unrelated_digest(baseline)
+
+    class _CustomAutocommitConnection(sqlite3.Connection):
+        @property
+        def autocommit(self) -> object:
+            return bad_autocommit
+
+    with closing(sqlite3.connect(path, factory=_CustomAutocommitConnection)) as conn:
+        with pytest.raises(knowledge_store.KnowledgeMigrationError, match=r"unsupported.*autocommit"):
+            knowledge_store.upgrade(conn)
+        assert not conn.in_transaction
+
+    with closing(sqlite3.connect(path)) as reopened:
+        assert knowledge_store.schema_version(reopened) == 0
+        assert knowledge_objects(reopened) == set()
+        assert unrelated_digest(reopened) == before
+
+
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_migrate_rolls_back_and_raises_if_commit_leaves_transaction_open(
+    tmp_path: Path,
+    direction: str,
+) -> None:
+    path, schema = populated_fixture(tmp_path)
+    claim = _claim("claim-keep")
+    if direction == "downgrade":
+        schema.initialize()
+        assert knowledge_store.KnowledgeStore(path).record(claim) is True
+    with closing(sqlite3.connect(path)) as baseline:
+        expected_version = knowledge_store.schema_version(baseline)
+        expected_objects = knowledge_objects(baseline)
+        before = unrelated_digest(baseline)
+
+    with closing(sqlite3.connect(path, factory=_NoopCommitConnection)) as conn:
+        run = knowledge_store.upgrade if direction == "upgrade" else knowledge_store.downgrade
+        with pytest.raises(
+            knowledge_store.KnowledgeMigrationError,
+            match=r"remained open after COMMIT",
+        ):
+            run(conn)
+        assert not conn.in_transaction
+        _assert_write_lock_available(
+            path,
+            expected_version=expected_version,
+            expected_objects=expected_objects,
+        )
+
+    with closing(sqlite3.connect(path)) as reopened:
+        reopened.row_factory = sqlite3.Row
+        assert knowledge_store.schema_version(reopened) == expected_version
+        assert knowledge_objects(reopened) == expected_objects
+        assert unrelated_digest(reopened) == before
+        if direction == "downgrade":
+            row = reopened.execute("SELECT * FROM knowledge_claims").fetchone()
+            assert row is not None
+            assert knowledge_store._row_to_claim(row) == claim
+
+
+@pytest.mark.parametrize("connect_kwargs", _SUPPORTED_MODES)
+@pytest.mark.parametrize("failure_phase", ["ddl", "commit"])
+def test_upgrade_midway_failure_restores_state_and_releases_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    connect_kwargs: dict[str, object],
+    failure_phase: str,
+) -> None:
+    path, _schema = populated_fixture(tmp_path)
+    with closing(sqlite3.connect(path)) as baseline:
+        before = unrelated_digest(baseline)
+
+    kwargs = dict(connect_kwargs)
+    if failure_phase == "ddl":
+        broken = knowledge_store.Migration(
+            version=1,
+            up_sql=(*knowledge_store.MIGRATIONS[0].up_sql, "CREATE TABLE knowledge_claims (x)"),
+            down_sql=knowledge_store.MIGRATIONS[0].down_sql,
+        )
+        monkeypatch.setattr(knowledge_store, "_BY_VERSION", {1: broken})
+        expected_match = "already exists"
+    else:
+        kwargs["factory"] = _FailOnCommitConnection
+        expected_match = "injected commit failure"
+
+    with closing(sqlite3.connect(path, **kwargs)) as conn:
+        with pytest.raises(sqlite3.OperationalError, match=expected_match):
+            knowledge_store.upgrade(conn)
+        assert not conn.in_transaction
+        _assert_write_lock_available(path, expected_version=0, expected_objects=set())
+
+    with closing(sqlite3.connect(path)) as reopened:
+        assert knowledge_store.schema_version(reopened) == 0
+        assert knowledge_objects(reopened) == set()
+        assert unrelated_digest(reopened) == before
+
+
+@pytest.mark.parametrize("connect_kwargs", _SUPPORTED_MODES)
+@pytest.mark.parametrize("failure_phase", ["ddl", "commit"])
+def test_downgrade_midway_failure_restores_claims_and_releases_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    connect_kwargs: dict[str, object],
+    failure_phase: str,
+) -> None:
+    path, schema = populated_fixture(tmp_path)
+    schema.initialize()
+    claim = _claim("claim-keep")
+    assert knowledge_store.KnowledgeStore(path).record(claim) is True
+    with closing(sqlite3.connect(path)) as baseline:
+        before = unrelated_digest(baseline)
+
+    kwargs = dict(connect_kwargs)
+    if failure_phase == "ddl":
+        broken = knowledge_store.Migration(
+            version=1,
+            up_sql=knowledge_store.MIGRATIONS[0].up_sql,
+            down_sql=(*knowledge_store.MIGRATIONS[0].down_sql, "DROP TABLE nonexistent_knowledge_table"),
+        )
+        monkeypatch.setattr(knowledge_store, "_BY_VERSION", {1: broken})
+        expected_match = "no such table"
+    else:
+        kwargs["factory"] = _FailOnCommitConnection
+        expected_match = "injected commit failure"
+
+    with closing(sqlite3.connect(path, **kwargs)) as conn:
+        with pytest.raises(sqlite3.OperationalError, match=expected_match):
+            knowledge_store.downgrade(conn, to_version=0)
+        assert not conn.in_transaction
+        _assert_write_lock_available(
+            path,
+            expected_version=knowledge_store.LATEST_VERSION,
+            expected_objects=KNOWLEDGE_OBJECTS,
+        )
+
+    with closing(sqlite3.connect(path)) as reopened:
+        reopened.row_factory = sqlite3.Row
+        assert knowledge_store.schema_version(reopened) == knowledge_store.LATEST_VERSION
+        assert knowledge_objects(reopened) == KNOWLEDGE_OBJECTS
+        assert unrelated_digest(reopened) == before
+        row = reopened.execute("SELECT * FROM knowledge_claims").fetchone()
+        assert row is not None
+        assert knowledge_store._row_to_claim(row) == claim
+
+
+@pytest.mark.parametrize(
+    ("connect_kwargs", "explicit_begin"),
+    [
+        ({}, False),
+        ({"isolation_level": None}, True),
+        ({"autocommit": True}, True),
+        ({"autocommit": False}, False),
+    ],
+    ids=["default", "isolation_level_none", "autocommit_true", "autocommit_false"],
+)
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+@pytest.mark.parametrize("caller_finishes_with", ["COMMIT", "ROLLBACK"])
+def test_migrate_preserves_caller_owned_transaction(
+    tmp_path: Path,
+    connect_kwargs: dict[str, object],
+    explicit_begin: bool,
+    direction: str,
+    caller_finishes_with: str,
+) -> None:
+    path, schema = populated_fixture(tmp_path)
+    if direction == "downgrade":
+        schema.initialize()
+    with closing(sqlite3.connect(path)) as baseline:
+        expected_version = knowledge_store.schema_version(baseline)
+        expected_objects = knowledge_objects(baseline)
+        original_recipient = baseline.execute(
+            "SELECT recipient FROM jobs WHERE id = 'job-1'"
+        ).fetchone()[0]
+
+    with closing(sqlite3.connect(path, **connect_kwargs)) as conn:
+        if explicit_begin:
+            conn.execute("BEGIN")
+        conn.execute("UPDATE jobs SET recipient = 'caller-pending' WHERE id = 'job-1'")
+        assert conn.in_transaction
+
+        run = knowledge_store.upgrade if direction == "upgrade" else knowledge_store.downgrade
+        with pytest.raises(knowledge_store.KnowledgeMigrationError):
+            run(conn)
+
+        assert conn.in_transaction
+        assert (
+            conn.execute("SELECT recipient FROM jobs WHERE id = 'job-1'").fetchone()[0]
+            == "caller-pending"
+        )
+        with closing(sqlite3.connect(path)) as observer:
+            assert (
+                observer.execute("SELECT recipient FROM jobs WHERE id = 'job-1'").fetchone()[0]
+                == original_recipient
+            )
+            assert knowledge_store.schema_version(observer) == expected_version
+            assert knowledge_objects(observer) == expected_objects
+
+        conn.execute(caller_finishes_with)
+        assert not conn.in_transaction
+
+    expected_recipient = "caller-pending" if caller_finishes_with == "COMMIT" else original_recipient
+    with closing(sqlite3.connect(path)) as reopened:
+        assert (
+            reopened.execute("SELECT recipient FROM jobs WHERE id = 'job-1'").fetchone()[0]
+            == expected_recipient
+        )
+        assert knowledge_store.schema_version(reopened) == expected_version
+        assert knowledge_objects(reopened) == expected_objects
+
+
+class _InterleavingConnection(sqlite3.Connection):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.after_commit: Callable[[sqlite3.Connection], None] | None = None
+        self.after_abort: Callable[[sqlite3.Connection], None] | None = None
+
+    def execute(self, sql: str, parameters=()):  # type: ignore[override]
+        was_in_transaction = self.in_transaction
+        try:
+            cursor = super().execute(sql, parameters)
+        except sqlite3.Error:
+            if was_in_transaction and not self.in_transaction and self.after_abort is not None:
+                hook = self.after_abort
+                self.after_abort = None
+                hook(self)
+            raise
+        if sql.strip().upper() == "COMMIT" and self.after_commit is not None:
+            hook = self.after_commit
+            self.after_commit = None
+            hook(self)
+        return cursor
+
+
+def _start_caller_tx_on_other_thread(conn: sqlite3.Connection) -> None:
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            assert not conn.in_transaction
+            conn.execute("BEGIN")
+            conn.execute("INSERT INTO caller VALUES (1)")
+            assert conn.in_transaction
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert errors == []
+
+
+@pytest.mark.parametrize("connect_kwargs", _SUPPORTED_MODES)
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_migrate_preserves_caller_transaction_started_after_commit(
+    tmp_path: Path,
+    connect_kwargs: dict[str, object],
+    direction: str,
+) -> None:
+    path, schema = populated_fixture(tmp_path)
+    if direction == "downgrade":
+        schema.initialize()
+    with closing(sqlite3.connect(path)) as setup:
+        setup.execute("CREATE TABLE caller (x INTEGER)")
+        setup.commit()
+
+    expected_version = knowledge_store.LATEST_VERSION if direction == "upgrade" else 0
+    expected_objects = KNOWLEDGE_OBJECTS if direction == "upgrade" else set()
+
+    with closing(
+        sqlite3.connect(
+            path,
+            check_same_thread=False,
+            factory=_InterleavingConnection,
+            **connect_kwargs,
+        )
+    ) as conn:
+        conn.after_commit = _start_caller_tx_on_other_thread
+        run = knowledge_store.upgrade if direction == "upgrade" else knowledge_store.downgrade
+        assert run(conn) == expected_version
+
+        assert conn.in_transaction
+        assert conn.execute("SELECT x FROM caller").fetchall() == [(1,)]
+        with closing(sqlite3.connect(path)) as observer:
+            assert knowledge_store.schema_version(observer) == expected_version
+            assert knowledge_objects(observer) == expected_objects
+            assert observer.execute("SELECT x FROM caller").fetchall() == []
+
+        conn.execute("COMMIT")
+        assert not conn.in_transaction
+
+    with closing(sqlite3.connect(path)) as reopened:
+        assert knowledge_store.schema_version(reopened) == expected_version
+        assert knowledge_objects(reopened) == expected_objects
+        assert reopened.execute("SELECT x FROM caller").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("connect_kwargs", _SUPPORTED_MODES)
+def test_migrate_cleanup_preserves_caller_transaction_after_auto_rollback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     connect_kwargs: dict[str, object],
 ) -> None:
     path, _schema = populated_fixture(tmp_path)
-
-    with closing(sqlite3.connect(path, **connect_kwargs)) as conn:
-        assert knowledge_store.upgrade(conn) == knowledge_store.LATEST_VERSION
-        assert not conn.in_transaction
-    with closing(sqlite3.connect(path)) as check:
-        assert knowledge_store.schema_version(check) == knowledge_store.LATEST_VERSION
-
-    with closing(sqlite3.connect(path, **connect_kwargs)) as conn:
-        assert knowledge_store.downgrade(conn, to_version=0) == 0
-        assert not conn.in_transaction
-    with closing(sqlite3.connect(path)) as check:
-        assert knowledge_store.schema_version(check) == 0
+    with closing(sqlite3.connect(path)) as setup:
+        setup.execute("CREATE TABLE caller (x INTEGER)")
+        setup.commit()
 
     broken = knowledge_store.Migration(
         version=1,
-        up_sql=(*knowledge_store.MIGRATIONS[0].up_sql, "CREATE TABLE knowledge_claims (x)"),
+        up_sql=(
+            *knowledge_store.MIGRATIONS[0].up_sql,
+            "UPDATE OR ROLLBACK jobs SET id = 'job-1' WHERE id = 'job-2'",
+        ),
         down_sql=knowledge_store.MIGRATIONS[0].down_sql,
     )
     monkeypatch.setattr(knowledge_store, "_BY_VERSION", {1: broken})
-    with closing(sqlite3.connect(path, **connect_kwargs)) as conn:
-        with pytest.raises(sqlite3.OperationalError, match="already exists"):
+
+    with closing(
+        sqlite3.connect(
+            path,
+            check_same_thread=False,
+            factory=_InterleavingConnection,
+            **connect_kwargs,
+        )
+    ) as conn:
+        conn.after_abort = _start_caller_tx_on_other_thread
+        with pytest.raises(sqlite3.IntegrityError):
             knowledge_store.upgrade(conn)
+
+        assert conn.in_transaction
+        assert conn.execute("SELECT x FROM caller").fetchall() == [(1,)]
+        with closing(sqlite3.connect(path)) as observer:
+            assert knowledge_store.schema_version(observer) == 0
+            assert knowledge_objects(observer) == set()
+            assert observer.execute("SELECT x FROM caller").fetchall() == []
+
+        conn.execute("COMMIT")
         assert not conn.in_transaction
-    with closing(sqlite3.connect(path)) as check:
-        assert knowledge_store.schema_version(check) == 0
-        assert knowledge_objects(check) == set()
+
+    with closing(sqlite3.connect(path)) as reopened:
+        assert knowledge_store.schema_version(reopened) == 0
+        assert knowledge_objects(reopened) == set()
+        assert reopened.execute("SELECT x FROM caller").fetchall() == [(1,)]
+
+
+def test_multistep_migrate_preserves_caller_transaction_opened_between_steps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    migrations = (
+        knowledge_store.MIGRATIONS[0],
+        knowledge_store.Migration(2, ("CREATE TABLE knowledge_two (x)",), ("DROP TABLE knowledge_two",)),
+    )
+    monkeypatch.setattr(knowledge_store, "MIGRATIONS", migrations)
+    monkeypatch.setattr(knowledge_store, "LATEST_VERSION", 2)
+    monkeypatch.setattr(knowledge_store, "_BY_VERSION", {m.version: m for m in migrations})
+
+    path, _schema = populated_fixture(tmp_path)
+    with closing(sqlite3.connect(path)) as setup:
+        setup.execute("CREATE TABLE caller (x INTEGER)")
+        setup.commit()
+
+    with closing(
+        sqlite3.connect(path, check_same_thread=False, factory=_InterleavingConnection)
+    ) as conn:
+        conn.after_commit = _start_caller_tx_on_other_thread
+        with pytest.raises(knowledge_store.KnowledgeMigrationError, match="open transaction"):
+            knowledge_store.upgrade(conn, to_version=2)
+
+        assert conn.in_transaction
+        assert conn.execute("SELECT x FROM caller").fetchall() == [(1,)]
+        conn.execute("COMMIT")
+        assert not conn.in_transaction
+
+    with closing(sqlite3.connect(path)) as reopened:
+        assert knowledge_store.schema_version(reopened) == 1
+        assert reopened.execute("SELECT x FROM caller").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("connect_kwargs", _SUPPORTED_MODES)
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+@pytest.mark.parametrize("sql_limit", [50, 20, 5], ids=["limit_50", "limit_20", "limit_5"])
+def test_migrate_midway_sql_length_limit_restores_state_and_releases_lock(
+    tmp_path: Path,
+    connect_kwargs: dict[str, object],
+    direction: str,
+    sql_limit: int,
+) -> None:
+    path, schema = populated_fixture(tmp_path)
+    claim = _claim("claim-keep")
+    if direction == "downgrade":
+        schema.initialize()
+        assert knowledge_store.KnowledgeStore(path).record(claim) is True
+    with closing(sqlite3.connect(path)) as baseline:
+        expected_version = knowledge_store.schema_version(baseline)
+        expected_objects = knowledge_objects(baseline)
+        before = unrelated_digest(baseline)
+
+    trigger = "CREATE TABLE knowledge_claims" if direction == "upgrade" else "DROP INDEX"
+
+    class _SqlLimitConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters=()):  # type: ignore[override]
+            cursor = super().execute(sql, parameters)
+            if trigger in sql:
+                self.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, sql_limit)
+            return cursor
+
+    with closing(sqlite3.connect(path, factory=_SqlLimitConnection, **connect_kwargs)) as conn:
+        original_limit = conn.getlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH)
+        run = knowledge_store.upgrade if direction == "upgrade" else knowledge_store.downgrade
+        with pytest.raises(sqlite3.DataError):
+            run(conn)
+        assert conn.getlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH) == sql_limit
+        conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, original_limit)
+        assert not conn.in_transaction
+        _assert_write_lock_available(
+            path,
+            expected_version=expected_version,
+            expected_objects=expected_objects,
+        )
+
+    with closing(sqlite3.connect(path)) as reopened:
+        reopened.row_factory = sqlite3.Row
+        assert knowledge_store.schema_version(reopened) == expected_version
+        assert knowledge_objects(reopened) == expected_objects
+        assert unrelated_digest(reopened) == before
+        if direction == "downgrade":
+            row = reopened.execute("SELECT * FROM knowledge_claims").fetchone()
+            assert row is not None
+            assert knowledge_store._row_to_claim(row) == claim

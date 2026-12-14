@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import secrets
 import sqlite3
 import sys
 from collections.abc import Callable, Iterator, Mapping
@@ -236,15 +237,55 @@ def _row_to_claim(row: sqlite3.Row | Mapping[str, Any]) -> KnowledgeClaim:
     )
 
 
-@contextmanager
-def _immediate_transaction(conn: sqlite3.Connection) -> Iterator[None]:
-    conn.execute("BEGIN IMMEDIATE")
+def _execute_cleanup_sql(conn: sqlite3.Connection, sql: str) -> None:
+    needed = len(sql.encode("utf-8"))
+    getlimit = getattr(conn, "getlimit", None)
+    setlimit = getattr(conn, "setlimit", None)
+    limit_const = getattr(sqlite3, "SQLITE_LIMIT_SQL_LENGTH", None)
+    previous_limit: int | None = None
+    if callable(getlimit) and callable(setlimit) and limit_const is not None:
+        current = getlimit(limit_const)
+        if 0 <= current < needed:
+            previous_limit = setlimit(limit_const, needed)
     try:
+        conn.execute(sql)
+    finally:
+        if previous_limit is not None:
+            setlimit(limit_const, previous_limit)
+
+
+def _owns_transaction(conn: sqlite3.Connection, savepoint: str) -> bool:
+    if not conn.in_transaction:
+        return False
+    try:
+        _execute_cleanup_sql(conn, f"ROLLBACK TO {savepoint}")
+    except sqlite3.OperationalError as error:
+        if f"no such savepoint: {savepoint}" in str(error):
+            return False
+        raise
+    return True
+
+
+@contextmanager
+def _immediate_transaction(
+    conn: sqlite3.Connection,
+    *,
+    error_cls: type[RuntimeError] = KnowledgeStoreError,
+) -> Iterator[None]:
+    savepoint = f"_knowledge_tx_{secrets.token_hex(8)}"
+    conn.execute("BEGIN IMMEDIATE")
+    savepoint_set = False
+    try:
+        conn.execute(f"SAVEPOINT {savepoint}")
+        savepoint_set = True
         yield
         conn.execute("COMMIT")
+        if _owns_transaction(conn, savepoint):
+            _execute_cleanup_sql(conn, "ROLLBACK")
+            raise error_cls("transaction remained open after COMMIT")
     except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
+        if conn.in_transaction and (not savepoint_set or _owns_transaction(conn, savepoint)):
+            _execute_cleanup_sql(conn, "ROLLBACK")
         raise
 
 
@@ -312,14 +353,25 @@ def downgrade(conn: sqlite3.Connection, *, to_version: int = 0) -> int:
     return _migrate(conn, to_version, upward=False)
 
 
-def _migrate(conn: sqlite3.Connection, target: int, *, upward: bool) -> int:
+def _check_migration_connection(conn: sqlite3.Connection) -> None:
+    legacy = getattr(sqlite3, "LEGACY_TRANSACTION_CONTROL", None)
+    autocommit = getattr(conn, "autocommit", legacy)
+    if autocommit is not True and autocommit != legacy:
+        raise KnowledgeMigrationError(
+            f"unsupported sqlite autocommit mode {autocommit!r}; use default or autocommit=True"
+        )
     if conn.in_transaction:
         raise KnowledgeMigrationError("commit the open transaction before migrating")
+
+
+def _migrate(conn: sqlite3.Connection, target: int, *, upward: bool) -> int:
+    _check_migration_connection(conn)
     if not 0 <= target <= LATEST_VERSION:
         raise KnowledgeMigrationError(f"version {target} is outside 0..{LATEST_VERSION}")
     current = _checked_version(conn, target, upward=upward)
     while current != target:
-        with _immediate_transaction(conn):
+        _check_migration_connection(conn)
+        with _immediate_transaction(conn, error_cls=KnowledgeMigrationError):
             current = _checked_version(conn, target, upward=upward)
             if current != target:
                 _step(conn, current, upward=upward)
