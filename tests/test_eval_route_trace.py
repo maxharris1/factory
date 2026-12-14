@@ -147,3 +147,82 @@ def test_repeated_export_is_stable_read_only_and_holds_one_project(snapshot, tmp
 def test_export_refuses_to_overwrite_its_snapshot(snapshot):
     with pytest.raises(eval_route_trace.eval_corpus.EvalCorpusError):
         eval_route_trace.export(snapshot, snapshot, REPO)
+
+
+def test_dispatcher_failover_counts_as_fallback_from_the_original_request(snapshot):
+    from lib.dispatch.helpers import routing_after_failover
+    from lib.role_router import Candidate
+
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        [source] = db.execute("SELECT detail FROM jobs WHERE id = ?", (_job(2),)).fetchone()
+        detail = routing_after_failover(json.loads(source), "build", Candidate("gemini", "gemini-pro", "medium"), _job(2))
+        db.execute("DELETE FROM job_exposure WHERE job_id = ?", (_job(2),))
+        db.execute("UPDATE jobs SET attempt = 1, recipient = 'gemini', detail = ? WHERE id = ?",
+                   (json.dumps(detail), _job(4)))
+        _expose(db, 4, "gemini", "gemini-pro", "medium")
+    traced = eval_route_trace.trace(snapshot, REPO)
+    replacement = _attempts(traced)[("build", 2)]
+    assert replacement["route"] == "fallback"
+    assert replacement["requested"]["harness"] == "codex"
+    assert replacement["executed"]["harness"] == "gemini"
+    assert traced["counts"]["build"]["fallback"] == 1
+
+
+def test_undated_exposure_stays_unknown_like_the_cohort(snapshot):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("ALTER TABLE job_exposure DROP COLUMN recorded_at")
+    plan = _attempts(eval_route_trace.trace(snapshot, REPO))[("plan", 1)]
+    assert set(plan["executed"].values()) == {"unknown"}
+    assert plan["route"] == "unknown"
+
+
+def test_unparsable_recorded_at_stays_unknown(snapshot):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("UPDATE job_exposure SET recorded_at = 'not-a-time' WHERE job_id = ?", (_job(1),))
+    plan = _attempts(eval_route_trace.trace(snapshot, REPO))[("plan", 1)]
+    assert set(plan["executed"].values()) == {"unknown"}
+    assert plan["route"] == "unknown"
+
+
+def test_effort_the_model_does_not_support_stays_unknown(snapshot):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("UPDATE job_exposure SET model = 'gemini-3.8-flash', effort = 'medium' WHERE job_id = ?",
+                   (_job(3),))
+        db.execute("UPDATE job_exposure SET harness = 'cursor', effort = 'high' WHERE job_id = ?", (_job(1),))
+        db.execute("UPDATE jobs SET detail = ? WHERE id = ?",
+                   (_routing(builder="codex", reviewer="gemini", reviewer_model="gemini-3.8-flash",
+                             reviewer_effort="low"), _job(3)))
+    rows = _attempts(eval_route_trace.trace(snapshot, REPO))
+    assert rows[("review", 1)]["executed"]["effort"] == "unknown"
+    assert rows[("review", 1)]["requested"]["effort"] == "unknown"
+    assert rows[("plan", 1)]["executed"]["effort"] == "unknown"
+
+
+@pytest.mark.parametrize("banner", [
+    "codex-cli 0.98.0 (private-host operator-7)",
+    "operator-7 1.2.3",
+    "1.2.3 (operator-7)",
+    "1.2.3-operator7",
+])
+def test_cli_version_with_identifiers_is_unknown(snapshot, tmp_path, banner):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("UPDATE job_exposure SET cli_version = ? WHERE job_id = ?", (banner, _job(2)))
+    out = tmp_path / "trace.json"
+    eval_route_trace.export(snapshot, out, REPO)
+    assert "operator" not in out.read_text() and "private" not in out.read_text()
+    assert _attempts(json.loads(out.read_text()))[("build", 1)]["executed"]["cli_version"] == "unknown"
+
+
+@pytest.mark.parametrize("banner", ["2.1.0 (Claude Code)", "codex-cli 0.98.0", "0.12.1", "1.0.0-beta.2"])
+def test_recognized_cli_versions_survive(snapshot, banner):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("UPDATE job_exposure SET cli_version = ? WHERE job_id = ?", (banner, _job(2)))
+    assert _attempts(eval_route_trace.trace(snapshot, REPO))[("build", 1)]["executed"]["cli_version"] == banner
+
+
+def test_failover_source_from_another_project_stays_unknown(snapshot):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("UPDATE jobs SET detail = ? WHERE id = ?",
+                   (json.dumps({"routing": {"builder": "gemini"}, "failover_of": _job(6)}), _job(4)))
+    replacement = _attempts(eval_route_trace.trace(snapshot, REPO))[("build", 2)]
+    assert replacement["requested"]["harness"] == "unknown"
