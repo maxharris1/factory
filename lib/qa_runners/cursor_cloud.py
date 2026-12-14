@@ -254,22 +254,32 @@ def _redact_value(value: object, secret: str) -> object:
     return value
 
 
-def _redact_line(line: str, secret: str) -> str:
+def _redact_record(line: str, secret: str) -> str | None:
     body = line.rstrip("\r\n")
     stripped = body.strip()
-    if stripped.startswith(OBSERVATION_PREFIX):
-        try:
-            record = json.loads(stripped.removeprefix(OBSERVATION_PREFIX))
-        except (ValueError, RecursionError):
-            pass
-        else:
-            redacted = json.dumps(_redact_value(record, secret), separators=(",", ":"))
-            return f"{OBSERVATION_PREFIX} {redacted}{line[len(body):]}"
-    return _redact(line, secret)
+    if not stripped.startswith(OBSERVATION_PREFIX):
+        return None
+    try:
+        record = json.loads(stripped.removeprefix(OBSERVATION_PREFIX))
+    except (ValueError, RecursionError):
+        return None
+    redacted = json.dumps(_redact_value(record, secret), separators=(",", ":"))
+    return f"{OBSERVATION_PREFIX} {redacted}{line[len(body):]}"
 
 
 def _redact_message(text: str, secret: str) -> str:
-    return "".join(_redact_line(line, secret) for line in text.splitlines(keepends=True))
+    parts: list[str] = []
+    ordinary: list[str] = []
+    for line in text.splitlines(keepends=True):
+        record = _redact_record(line, secret)
+        if record is None:
+            ordinary.append(line)
+            continue
+        parts.append(_redact("".join(ordinary), secret))
+        ordinary.clear()
+        parts.append(record)
+    parts.append(_redact("".join(ordinary), secret))
+    return "".join(parts)
 
 
 def _activity_entries(reply: dict[str, object], secret: str) -> list[ActivityEntry]:
