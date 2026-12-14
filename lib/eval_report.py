@@ -3090,6 +3090,7 @@ def _qa_link(row: _QaRow, pr: str) -> str:
 
 SCORECARD_VERSION = 1
 _USAGE_FIELDS = ("tokens_measured", "cost_usd_measured", "tokens_estimated", "cost_usd_estimated")
+_VOLUME_FIELDS = ("escalations", *_USAGE_FIELDS)
 
 
 def _release_line(row: dict) -> str:
@@ -3105,10 +3106,14 @@ def _release_line(row: dict) -> str:
 
 
 def _release_values(row: dict) -> dict[str, float | None]:
+    delivered = row["escape_rate"]["total"] if row else 0
     values = {}
     for name, cell in row.items():
         if isinstance(cell, dict):
             values[name] = cell["value"]
+            if name in _VOLUME_FIELDS:
+                complete = delivered and cell["covered"] == cell["total"] and cell["value"] is not None
+                values[name] = round(cell["value"] / delivered, 6) if complete else None
             if "p90" in cell:
                 values[f"{name}_p90"] = cell["p90"]
     return values

@@ -70,8 +70,8 @@ def test_the_comparison_names_its_window_cohort_and_sample(
     drawn = rows(html)
     assert drawn["Escaped defects"] == ["50%", "100%", "-50 pts", "measured", "2 of 3"]
     assert drawn["Cycle time, 90th"] == ["81.6 h", "96.0 h", "-14.4 h", "measured", "3 of 3"]
-    assert drawn["Tokens, estimated"] == ["300", "300", "0", "estimated", "1 of 6"]
-    assert drawn["Cost, estimated"] == ["unavailable", "unavailable", "unavailable", "unavailable", "0 of 6"]
+    assert drawn["Tokens, estimated, change per delivery"] == ["300", "300", "unavailable", "estimated", "1 of 6"]
+    assert drawn["Cost, estimated, change per delivery"] == ["unavailable", "unavailable", "unavailable", "unavailable", "0 of 6"]
 
 
 def test_a_missing_baseline_is_unavailable_never_zero(tmp_path: Path, snapshot: dict, release_report: dict) -> None:
