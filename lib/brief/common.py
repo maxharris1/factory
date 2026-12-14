@@ -53,7 +53,7 @@ _ROUND = re.compile(r"^([1-9][0-9]*)/([1-9][0-9]*)$")
 _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
 _SKILL = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _HARNESS = re.compile(r"^(claude|codex|cursor|gemini)$")
-_UNMAPPED = re.compile(r"^(?:ac-[1-9][0-9]*|expected size|not named)$")
+_UNMAPPED = re.compile(r"^(?:ac-[1-9][0-9]*|expected size|not named|requirement [A-Za-z0-9][A-Za-z0-9._:-]{0,63})$")
 _AC = re.compile(r"ac-[1-9][0-9]*")
 _URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 # A PR number as the producers write it: a decimal string (TrackedTicket.pr_number).

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import lib.dispatch
+from lib.brief import render_brief
 import lib.dispatch.plan as dispatch_plan
 import lib.dispatcher
 from lib.dispatcher import Dispatcher
@@ -18,13 +19,14 @@ from lib.evidence.criteria import numbered
 from lib.factory_md import FactoryConfig, FactoryContext
 from lib.feeder.template import IntakeIssue, _brief as render_feeder_brief, parse_brief_design_refs, parse_intake
 from lib.feeder_gates import parse_gate_lines
-from lib.followups import split_issue, split_marker, split_parts
+from lib.followups import has_marker, split_issue, split_link_marker, split_marker, split_parts
 from lib.github_actions import GhResult, GitHubReviewActions
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
 from lib.orch_yml import Intake, Project
 from tests.qa_support import HEAD_A, Harness, qa_config, ready
 from tests.test_approver_credential import MAX
-from tests.test_plan_size import SPLIT_BODY, FlakyCreates, SplitFlow, estimated, size_wakes
+from tests.test_brief import FACTORY_ROOT
+from tests.test_plan_size import SPLIT_BODY, FlakyCreates, SplitFlow, estimated, plan_header, size_wakes
 from tests.test_qa_cloud import NEW_JOURNEY_ISSUE
 from tests.test_wait import _exec_calls
 
@@ -1724,6 +1726,124 @@ def test_inherited_goal_does_not_repeat_parent_gate_lines(tmp_path: Path) -> Non
         "- ac-1: Write the first half.\nTouches: lib/a.py", "- ac-1: Write the second half.\nTouches: lib/b.py"
     )
     assert _split_locks(tmp_path, parent_body, plan) == ({"lib/a.py"}, {"lib/b.py"})
+
+
+MAPPED_PARENT = (
+    "Risk: high\nPlan first: yes\nDepends on: none\n\n"
+    "## Goal\nPin and keep notes.\n\n"
+    "## Acceptance criteria\n"
+    "- Pins a note (req: pin).\n"
+    "- Persists pinned notes (req: persist, proof: persist-test).\n"
+)
+PIN = "- ac-1: Pins a note (req: pin)."
+PERSIST = "- ac-2: Persists pinned notes (req: persist, proof: persist-test)."
+MAPPED_SPLIT = _two_part_plan(PIN, PERSIST)
+
+
+def _mapped_flow(tmp_path: Path, parent: str = MAPPED_PARENT, *, fail_at: int = 0) -> DesignSplitFlow:
+    flow = DesignSplitFlow(tmp_path, issue_body=parent, fail_at=fail_at)
+    flow.actions = RecordingActions()
+    flow.actions.fail_at = fail_at
+    flow.dispatcher.review_actions = flow.actions
+    return flow
+
+
+def _no_tracker_writes(flow: DesignSplitFlow) -> None:
+    assert not {"file_issue", "comment_once", "close_pull"} & set(flow.actions.called)
+    assert flow.actions.issues == {}
+    assert flow.actions.pr_comments == []
+    assert flow.actions.pulls_closed == []
+    assert size_wakes(flow) == []
+
+
+def test_mapped_split_missing_requirement_is_corrected_then_files_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    flow = _mapped_flow(tmp_path)
+
+    dropped = _two_part_plan(PIN, "- ac-2: Persists pinned notes.")
+    assert flow.plan("500", "ac=met", estimated(300, dropped)) == "queued-plan-gap"
+
+    assert flow.state()["workflow_state"] == "planning"
+    _no_tracker_writes(flow)
+    assert "auto-split rejected: requirement-lost: persist (missing)" in capsys.readouterr().err
+    second = flow.claim("plan")
+    assert json.loads(second.request.detail)["unmapped"] == "requirement persist"
+    task = render_brief(second, bot="claude-bot", factory_root=FACTORY_ROOT, context=None)
+    assert "The first plan's split does not carry requirement `persist` as the ticket maps it." in task
+
+    flow.queue.finish(second.id, owner="claude", handoff_comment_id="600")
+    corrected = plan_header("ac=met", 2) + estimated(300, MAPPED_SPLIT)
+    assert flow.say("600", corrected, "claude-login") == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+    assert flow.actions.creates == 2
+    flow.poll()
+    assert flow.actions.creates == 2
+    assert len([text for text in flow.actions.pr_comments if has_marker(text, split_link_marker("600"))]) == 1
+
+
+@pytest.mark.parametrize(
+    ("second", "lost"),
+    [
+        ("- ac-2: Persists pinned notes (req: persist).", "persist (proof dropped: persist-test)"),
+        (PERSIST + "\n- ac-3: Archives notes (req: archive).", "archive (unknown)"),
+    ],
+    ids=["downgraded", "unknown"],
+)
+def test_mapped_split_downgraded_or_unknown_requirement_is_a_plan_gap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], second: str, lost: str
+) -> None:
+    flow = _mapped_flow(tmp_path)
+
+    assert flow.plan("500", "ac=met", estimated(300, _two_part_plan(PIN, second))) == "queued-plan-gap"
+
+    _no_tracker_writes(flow)
+    assert f"requirement-lost: {lost}" in capsys.readouterr().err
+    assert json.loads(flow.claim("plan").request.detail)["unmapped"] == f"requirement {lost.split()[0]}"
+
+
+def test_a_second_plan_that_still_loses_a_requirement_is_stuck(tmp_path: Path) -> None:
+    flow = _mapped_flow(tmp_path)
+    dropped = estimated(300, _two_part_plan(PIN, "- ac-2: Persists pinned notes."))
+    assert flow.plan("500", "ac=met", dropped) == "queued-plan-gap"
+
+    flow.finish_with("600")
+    assert flow.say("600", plan_header("ac=met", 2) + dropped, "claude-login") == "stuck-plan-gaps"
+
+    assert flow.state()["workflow_state"] == "stuck"
+    _no_tracker_writes(flow)
+
+
+LEGACY_PARENT = (
+    "Risk: high\nPlan first: yes\nDepends on: none\n\n"
+    "## Acceptance criteria\n- Pins a note.\n- Persists pinned notes.\n"
+)
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [_two_part_plan("- ac-1: Pins a note.", "- ac-2: Persists pinned notes."), MAPPED_SPLIT],
+    ids=["untagged", "stray-tags"],
+)
+def test_legacy_unmapped_split_keeps_existing_outcomes(tmp_path: Path, plan: str) -> None:
+    flow = _mapped_flow(tmp_path, LEGACY_PARENT)
+    assert flow.plan("500", "ac=met", estimated(300, plan)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+
+
+def test_mapped_split_partial_filing_does_not_duplicate_children(tmp_path: Path) -> None:
+    flow = _mapped_flow(tmp_path, fail_at=2)
+
+    assert flow.plan("500", "ac=met", estimated(300, MAPPED_SPLIT)) == "auto-split"
+    assert list(flow.actions.issues) == [300]
+    assert flow.state()["workflow_state"] == "plan-check"
+
+    flow.poll()
+    assert list(flow.actions.issues) == [300, 301]
+    assert flow.actions.creates == 2
+    flow.poll()
+    assert flow.actions.creates == 2
+    assert len(flow.links()) == 1
 
 
 PRIORITY_TIERS = ("priority:p0", "priority:p1", "priority:p2", "priority:p3")

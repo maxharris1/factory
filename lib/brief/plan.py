@@ -79,9 +79,17 @@ def _first_plan_lines(facts: dict) -> list[str]:
     if facts["plan_round"] != 2:
         return []
     lines = []
-    if facts["unmapped"]:
+    unmapped = facts["unmapped"]
+    if unmapped and unmapped.startswith("requirement "):
+        requirement = unmapped.removeprefix("requirement ")
         lines.append(
-            f"The first plan left `{facts['unmapped']}` unmapped. Map it, and keep what the "
+            f"The first plan's split does not carry requirement `{requirement}` as the ticket maps "
+            "it. Copy the ticket's `(req: <id>, proof: <id>)` tags into the parts that own them, "
+            "add no ID the ticket does not name, and keep what the first plan already mapped."
+        )
+    elif unmapped:
+        lines.append(
+            f"The first plan left `{unmapped}` unmapped. Map it, and keep what the "
             "first plan already mapped."
         )
     if facts["plan_text"]:
