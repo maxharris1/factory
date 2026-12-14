@@ -828,10 +828,18 @@ def test_qa_lane_triggers_on_floor_and_tickets_match_server_and_preserve_links(t
         assert "data-drawer-job" not in html_out
         assert re.findall(r"&amp;qa=([0-9a-f]+)&amp;lane=(\d+)", html_out) == [
             (QA_RUN_ID, "1"), (QA_RUN_ID, "2"), (QA_RUN_ID, "3")]
-    assert re.search(r'<li><span class="[^"]+">lane 6</span><span class="what">local-docker · lane 6</span>', server_floor)
+    assert server_floor.count("<a ") == 3
+    assert (
+        f'<a class="tile qa" href="ticket.html#t=MAXHARRIS1%2FCLEFFY%2340&amp;qa={QA_RUN_ID}&amp;lane=1">'
+        in server_floor
+    )
+    chips = _block(server_floor, '<div class="fl-chips">')
+    assert (
+        '<span class="ticket">lane 6</span><span class="muted">local-docker</span><span class="chip warn">gap</span>'
+        in chips
+    )
     assert QA_LANE_ORPHAN not in server_tickets
     assert 'href="ticket.html#t=maxharris1%2Fcleffy%2340"' in server_tickets
-    assert 'href="ticket.html#t=MAXHARRIS1%2FCLEFFY%2340"' in server_floor
     assert re.search(
         r'<div class="mc-tk-item" data-card="maxharris1/cleffy#40">'
         r'<a [^>]*href="ticket\.html#t=maxharris1%2Fcleffy%2340"[^>]*>(?:(?!<button).)*?</a>'
