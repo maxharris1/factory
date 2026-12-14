@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -85,7 +86,18 @@ def _main_ci(runs: list[Row], tip: str) -> str:
     return f"{head}: {evidence}."
 
 
-def movement(rows: dict[int, Row], runs: list[Row], tip: str, cutoff: datetime) -> list[str]:
+def _closed_pulls(start: datetime) -> list[Row]:
+    """Closed PRs updated since start, whatever their number. A merge's update time is never before it."""
+    pulls = []
+    for page in range(1, 51):
+        batch = _read(f"pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
+        pulls += batch
+        if len(batch) < 100 or _time(batch[-1]["updated_at"]) < start:
+            return pulls
+    raise ValueError("Closed PRs in the last hour exceed the scan window.")
+
+
+def movement(rows: dict[int, Row], pulls: Sequence[Row], runs: list[Row], tip: str, cutoff: datetime) -> list[str]:
     start = cutoff - WINDOW
     cohort, _ = members(rows)
     linked = _sources(rows)
@@ -96,7 +108,8 @@ def movement(rows: dict[int, Row], runs: list[Row], tip: str, cutoff: datetime) 
     v2 = sorted(pr for pr, source in linked.items() if source in cohort)
     starts = [pr for pr in v2 if in_window(_time(rows[pr]["created_at"]))]
     v2_merges = [pr for pr in v2 if in_window(_merged_at(rows[pr]))]
-    merges = sorted(n for n, row in rows.items() if "pull_request" in row and in_window(_merged_at(row)))
+    merges = {n for n, row in rows.items() if "pull_request" in row and in_window(_merged_at(row))}
+    merges = sorted(merges | {int(p["number"]) for p in pulls if p["merged_at"] and in_window(_time(p["merged_at"]))})
     return [
         f"## Factory V2 flow {start:%Y-%m-%d %H:%M}–{cutoff:%H:%M} UTC",
         "",
@@ -129,6 +142,20 @@ def _delivered(number: int, rows: dict[int, Row], linked: dict[int, int]) -> boo
     )
 
 
+def _ancestors(number: int, parents: dict[int, int]) -> set[int]:
+    found = set()
+    while number in parents and parents[number] not in found:
+        number = parents[number]
+        found.add(number)
+    return found
+
+
+def _complete(number: int, rows: dict[int, Row], linked: dict[int, int], parents: dict[int, int]) -> bool:
+    """Whether every leaf of the number's split family is delivered."""
+    family = _family(number, rows, parents)
+    return number in rows and all(_delivered(n, rows, linked) for n in family if n not in parents.values())
+
+
 def routing(rows: dict[int, Row], now: datetime) -> tuple[list[Item], list[str]]:
     linked = _sources(rows)
     parents = {}
@@ -137,7 +164,7 @@ def routing(rows: dict[int, Row], now: datetime) -> tuple[list[Item], list[str]]
             parent = split_parent(row.get("body") or "")
             if parent is not None:
                 parents[number] = parent
-    items, depends, families, open_prs = [], {}, {}, {}
+    items, depends, open_prs = [], {}, {}
     for root in ROUTING:
         item = Item(root)
         items.append(item)
@@ -145,7 +172,6 @@ def routing(rows: dict[int, Row], now: datetime) -> tuple[list[Item], list[str]]
             item.notes.append(f"#{root} not in scan")
             continue
         family = _family(root, rows, parents)
-        families[root] = family
         leaves = sorted(n for n in family if n not in parents.values())
         prs = sorted(pr for pr, source in linked.items() if source in family)
         item.prs = [pr for pr in prs if rows[pr]["state"] == "open"]
@@ -161,11 +187,20 @@ def routing(rows: dict[int, Row], now: datetime) -> tuple[list[Item], list[str]]
             if row["state"] == "open" and number in leaves:
                 refs = parse_gate_lines(row.get("body") or "", REPO).blocked_by
                 for ref in sorted(refs, key=lambda r: r.sort_key()):
-                    local = ref.repo == REPO.lower() and ref.key.isdigit()
-                    if not (local and _delivered(int(ref.key), rows, linked)):
-                        item.waits.append(ref.label(REPO))
-                        if local:
-                            depends.setdefault(root, set()).add(int(ref.key))
+                    if not (ref.tracker == "github" and ref.repo == REPO.lower() and re.fullmatch(r"[0-9]{1,9}", ref.key)):
+                        if "an external dependency" not in item.waits:
+                            item.waits.append("an external dependency")
+                            item.notes.append(f"#{root} external dependency not checked")
+                        continue
+                    dependency = int(ref.key)
+                    if dependency not in rows:
+                        item.waits.append(f"#{dependency} (not in scan)")
+                        item.notes.append(f"#{root} dependency #{dependency} not in scan")
+                    elif _complete(dependency, rows, linked, parents):
+                        continue
+                    else:
+                        item.waits.append(f"#{dependency}")
+                    depends.setdefault(root, set()).add(dependency)
         if family - set(leaves) and rows[root]["state"] == "closed" and not all(
             _delivered(n, rows, linked) for n in leaves
         ):
@@ -190,18 +225,16 @@ def routing(rows: dict[int, Row], now: datetime) -> tuple[list[Item], list[str]]
             quiet = now - _time(rows[pr]["updated_at"])
             if quiet <= STALE:
                 continue
-            held = sorted(
-                other for other, refs in depends.items()
-                if refs & (families[item.root] | {pr}) and other != item.root
-            )
+            holder = {pr, linked[pr], *_ancestors(linked[pr], parents)}
+            held = sorted(other for other, refs in depends.items() if refs & holder and other != item.root)
             holds = _bounded([f"#{n}" for n in held]) if held else "no routing work"
             stale.append(f"{_pr(pr)} for #{item.root} quiet {int(quiet / timedelta(hours=1))}h, holds {holds}")
     return items, stale
 
 
-def report(rows: dict[int, Row], runs: list[Row], tip: str, cutoff: datetime) -> str:
+def report(rows: dict[int, Row], runs: list[Row], tip: str, cutoff: datetime, pulls: Sequence[Row] = ()) -> str:
     items, stale = routing(rows, cutoff)
-    lines = movement(rows, runs, tip, cutoff)
+    lines = movement(rows, pulls, runs, tip, cutoff)
     lines += ["", f"### Routing work ({len(items)} items)", ""]
     for status in STATUSES:
         group = [i for i in items if i.status == status]
@@ -241,7 +274,7 @@ def main() -> None:
     rows = _recent()
     tip = _read("commits/main")["sha"]
     runs = _read("actions/workflows/main.yml/runs?branch=main&per_page=100")["workflow_runs"]
-    print(report(rows, runs, tip, cutoff), end="")
+    print(report(rows, runs, tip, cutoff, _closed_pulls(cutoff - WINDOW)), end="")
 
 
 if __name__ == "__main__":

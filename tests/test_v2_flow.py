@@ -1,5 +1,7 @@
+import sys
 from datetime import datetime, timedelta, timezone
 
+from scripts import v2_flow, v2_rollout
 from scripts.v2_flow import ROUTING, report
 
 CUTOFF = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
@@ -158,3 +160,65 @@ def test_output_is_bounded_deterministic_and_free_of_ticket_text():
     shuffled = dict(reversed(list(rows.items())))
     assert report(shuffled, [dict(green(), conclusion=marker, status=marker)], TIP, CUTOFF) == text
     assert len(text.splitlines()) < 30
+
+
+def test_all_repo_merges_include_prs_below_the_v2_scan_floor(monkeypatch, capsys):
+    rows = routing_fixture()
+    old_pr = dict(pr(1234, merged=at(-timedelta(minutes=5))), number=1234, merged_at=at(-timedelta(minutes=5)))
+    edge = dict(old_pr, number=1235, merged_at=at(timedelta(0)))
+    unmerged = dict(old_pr, number=1236, merged_at=None)
+    stale = dict(old_pr, number=1237, merged_at=OLD, updated_at=OLD)
+    pulls = [dict(p, updated_at=at(-timedelta(minutes=1))) for p in (edge, old_pr, unmerged)] + [stale]
+    issues = [dict(row, number=n) for n, row in sorted(rows.items(), reverse=True)]
+
+    def read(path: str):
+        if path.startswith("issues"):
+            return issues
+        if path.startswith("pulls"):
+            return pulls if path.endswith("&page=1") else []
+        if path == "commits/main":
+            return {"sha": TIP}
+        return {"workflow_runs": [green()]}
+
+    monkeypatch.setattr(v2_flow, "_read", read)
+    monkeypatch.setattr(v2_rollout, "_read", read)
+    monkeypatch.setattr(sys, "argv", ["v2_flow", CUTOFF.isoformat()])
+    v2_flow.main()
+    assert f"- All-repo merges 1: [#1234]({URL}1234)\n" in capsys.readouterr().out
+
+
+def test_dependency_on_a_delivered_split_parent_is_not_a_wait():
+    rows = routing_fixture()
+    rows[5325]["body"] = "Depends on: #5318"
+    lines = section(report(rows, [green()], TIP, CUTOFF), "Routing work (10 items)")
+    assert "- Dependency wait 1: #5326 on #5402" in lines
+    assert not any("#5325 on" in line for line in lines)
+
+
+def test_stale_pr_holds_only_work_on_it_its_source_or_ancestors():
+    rows = routing_fixture()
+    rows[5403] = issue("factory:v2", body="Split from #5321 (plan y).")
+    rows[6403] = pr(5403, updated=at(-timedelta(minutes=15)))
+    rows[5326]["body"] = "Depends on: #5403"
+    stale = section(report(rows, [green()], TIP, CUTOFF), "Stale handoffs over two hours")
+    assert stale == [f"- [#6402]({URL}6402) for #5321 quiet 3h, holds #5325"]
+
+
+def test_external_dependency_label_is_fixed_and_bounded():
+    rows = routing_fixture()
+    rows[5325]["body"] = "Depends on: team/__bold__#123"
+    text = report(rows, [green()], TIP, CUTOFF)
+    assert "__bold__" not in text and "team/" not in text
+    assert "#5325 on an external dependency" in text
+    rows[5325]["body"] = f"Depends on: team/{'x' * 60000}#123"
+    assert len(report(rows, [green()], TIP, CUTOFF)) < 3000
+
+
+def test_unobserved_dependency_is_flagged_as_incomplete_coverage():
+    rows = routing_fixture()
+    rows[5325]["body"] = "Depends on: #5293"
+    text = report(rows, [green()], TIP, CUTOFF)
+    assert "#5325 on #5293 (not in scan)" in text
+    assert section(text, "Verification coverage")[1] == (
+        "- Unknown or incomplete 1: #5325 dependency #5293 not in scan"
+    )
