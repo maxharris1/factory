@@ -1632,3 +1632,12 @@ def test_report_guards_each_section_independently(
     assert out["errors"] == []
     for section_id, extract in checked_sections:
         assert out["html"][section_id] == extract(expected), section_id
+
+
+def test_a_measured_fact_value_wraps_inside_its_card_on_a_narrow_phone() -> None:
+    rule = re.search(r"\.mc-rp-mf>b\{([^}]*)\}", report.CSS)
+    assert rule, "report.css styles the measured fact value"
+    decls = dict(d.split(":", 1) for d in rule.group(1).split(";") if d)
+    assert decls.get("flex", "0 1 auto").split()[1] != "0", decls
+    assert decls.get("min-width") == "0", decls
+    assert decls.get("overflow-wrap") == "anywhere", decls
