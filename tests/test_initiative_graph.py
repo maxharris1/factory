@@ -3,6 +3,7 @@ from __future__ import annotations
 from io import StringIO
 from itertools import combinations
 import random
+from time import perf_counter
 
 import pytest
 
@@ -20,6 +21,7 @@ from lib.feeder_gates import (
     blocker_waits,
 )
 from lib.initiative_graph import (
+    DEFAULT_SEARCH_BUDGET,
     EdgeRef,
     InitiativeGraph,
     RedundantEdge,
@@ -285,6 +287,10 @@ def test_widest_ready_set_prefers_more_parallel_leaves_over_single_hub_and_honor
     assert ready.eligible == ("a-hub", "b-leaf", "c-leaf")
     assert ready.widest == ("b-leaf", "c-leaf")
     assert ready.widest_alternatives == (("b-leaf", "c-leaf"),)
+    greedy = hub_and_leaves.ready_set(search_budget=0)
+    assert greedy.explored == 0
+    assert not greedy.optimal
+    assert greedy.widest == ("a-hub",)
 
     multi_holder = InitiativeGraph(
         (
@@ -372,6 +378,8 @@ def test_rejects_duplicate_invalid_inputs_and_caller_mutation() -> None:
         graph.ready_set(done=("ghost",))
     with pytest.raises(ValueError, match="multiple states"):
         graph.ready_set(done=("a",), in_flight=("a",))
+    with pytest.raises(ValueError, match="search_budget"):
+        graph.ready_set(search_budget=-1)
 
 
 def test_empty_graph_duplicate_dependency_and_error_plan_formatting() -> None:
@@ -434,6 +442,63 @@ def _exhaustive_widest(
                 admissible.append(batch)
     max_size = max(len(batch) for batch in admissible)
     return tuple(sorted(batch for batch in admissible if len(batch) == max_size))
+
+
+def test_search_budget_is_shared_and_plans_disclose_unproved_optimality() -> None:
+    graph = InitiativeGraph(
+        (
+            Ticket("a", touches=("x",)),
+            Ticket("b", touches=("x",)),
+            Ticket("c", touches=("y",)),
+            Ticket("d", touches=("y",)),
+            Ticket("e"),
+        )
+    )
+    ready = graph.ready_set(search_budget=4)
+    assert ready.explored == 4
+    assert not ready.optimal
+    assert ready.widest == ("a", "c", "e")
+    assert _replay_batch(graph, ready.widest) is None
+    stream = StringIO()
+    plan = print_plan(graph, file=stream, search_budget=4)
+    assert plan == graph.format_plan(search_budget=4)
+    assert "Safe ready set (optimality not proved): a, c, e" in stream.getvalue()
+    assert "Widest" not in plan
+    exact = graph.ready_set()
+    assert exact.optimal
+    assert graph.ready_set(search_budget=exact.explored) == exact
+
+
+@pytest.mark.parametrize("shape", ["chain", "dense"])
+def test_connected_portfolio_search_budget(shape: str) -> None:
+    tickets = tuple(
+        Ticket(f"t{i:03}", touches=(f"f{i}.py", f"f{i+1}.py") if shape == "chain" else ("busy.py",))
+        for i in range(110)
+    )
+    policies = {"default": PathPolicy(max_holders=3)} if shape == "dense" else {}
+    in_flight = ("t109",) if shape == "dense" else ()
+    runs = []
+    for order in (tickets, tickets, tickets[::-1]):
+        graph = InitiativeGraph(order, policies=policies)
+        start = perf_counter()
+        ready = graph.ready_set(in_flight=in_flight)
+        elapsed = perf_counter() - start
+        print(f"{shape} {elapsed:.4f}s explored={ready.explored} width={len(ready.widest)} optimal={ready.optimal}")
+        assert ready.explored == DEFAULT_SEARCH_BUDGET
+        assert not ready.optimal
+        assert len(ready.widest) == (55 if shape == "chain" else 2)
+        for batch in ready.widest_alternatives:
+            assert _replay_batch(graph, batch, in_flight=in_flight) is None
+        runs.append(ready)
+    assert runs[0] == runs[1] == runs[2]
+
+
+def test_interleaved_components_keep_first_32_exhaustive_alternatives() -> None:
+    tickets = tuple(Ticket(f"t{i:02}", touches=(f"f{i % 3}",)) for i in range(12))
+    graph = InitiativeGraph(tickets)
+    expected = _exhaustive_widest(graph, tuple(ticket.id for ticket in tickets))
+    assert len(expected) == 64
+    assert graph.ready_set().widest_alternatives == expected[:32]
 
 
 def test_in_flight_directory_capacity_admits_one_sibling_and_releases_when_parent_completes() -> None:
@@ -593,5 +658,8 @@ def test_widest_ready_set_matches_exhaustive_holds_oracle_on_generated_cases() -
         for batch in ready.widest_alternatives:
             assert _replay_batch(graph, batch, in_flight=in_flight) is None
         expected_alternatives = _exhaustive_widest(graph, ready.eligible, in_flight=in_flight)
+        assert ready.optimal
         assert ready.widest_alternatives == expected_alternatives
         assert ready.widest == expected_alternatives[0]
+        reversed_graph = InitiativeGraph(graph.tickets[::-1], policies=graph.policies)
+        assert reversed_graph.ready_set(done=done, in_flight=in_flight, blocked=blocked) == ready
