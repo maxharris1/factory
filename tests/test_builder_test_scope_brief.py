@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from tests.regenerate_brief_snapshots import render_snapshot
+from lib.brief import render_brief
+from lib.brief.build import PROOF_EXAMPLE
+from tests.regenerate_brief_snapshots import PROOF, render_snapshot
+from tests.test_brief import job
 
 SCOPE = (
     "CI runs the full suite and is the gate: a red CI comes back to you "
@@ -58,3 +61,49 @@ def test_plan_and_review_briefs_carry_neither_line(kind: str) -> None:
     for section in sections(kind):
         assert SCOPE not in section
         assert NEVER_FULL_SUITE not in section
+
+
+def _proof(kind: str, **extra: object) -> str:
+    detail = {"gitBranchName": "factory/issue-42", "proof": PROOF, **extra}
+    text = render_brief(
+        job(kind, "claude", **detail), bot="claude-bot", context=None, factory_root="/home/claude-bot/factory"
+    )
+    return text.split("## Proof\n", 1)[1].split("\n## Job\n", 1)[0]
+
+
+@pytest.mark.parametrize(
+    ("ticket_type", "baseline"),
+    [
+        ("bug-fix", "the reproduction that fails before your change"),
+        ("feature", "the behavior before your change"),
+        (None, "the behavior before your change"),
+        ("perf-issue", "the baseline measurement before your change"),
+    ],
+)
+def test_build_proof_leads_with_baseline_delta_and_open_risks(ticket_type: str | None, baseline: str) -> None:
+    proof = _proof("build", **({"ticket_type": ticket_type} if ticket_type else {}))
+    assert (
+        "The ready names the pushed head and each criterion's test or command with its output. "
+        f"It leads with {baseline}, the observed delta after it and each risk you leave unresolved."
+    ) in proof
+
+
+def test_design_build_inspects_the_binding_reference_and_states_gaps() -> None:
+    brief = "**Brief for #42**\n\n### Design reference\n- https://claude.ai/public/artifacts/x\n\n### Ticket\n"
+    assert "binding design reference" not in _proof("build")
+    proof = _proof("build", brief_text=brief)
+    assert (
+        "Open the binding design reference under `### Design reference`, compare your result with it, "
+        "and name each gap in the ready."
+    ) in proof
+
+
+@pytest.mark.parametrize("kind", ["build", "fix"])
+def test_proof_keeps_ids_and_runnable_checks_without_summary_or_ci_polling(kind: str) -> None:
+    fix = {"instruction": "https://github.com/owner/repo/pull/42#issuecomment-7", "round": "2/3"}
+    proof = _proof(kind, **(fix if kind == "fix" else {}))
+    assert "- ac-1 (review)" in proof and PROOF_EXAMPLE in proof
+    assert (
+        "Give each entry the smallest check that decides it: a runnable command and its output, "
+        "or `unverified` where the shape below allows. Do not restate the ticket or wait on CI."
+    ) in proof

@@ -20,24 +20,28 @@ def lead(job: Job, facts: dict, factory_root: str | None = None) -> Lead:
             "Never run `git merge`."
             if facts["onto_from"]
             else f"2. `git rebase origin/{base}`, without `--rebase-merges`. Never run `git merge`.",
-            "3. Resolve each conflict without changing behavior, then `git rebase --continue`.",
+            f"3. Conflict or not, name each PR assumption `origin/{base}` changed, their overlap, each "
+            "side's tests and any open decision. Resolve each conflict without changing behavior, keeping "
+            "both changes, then `git rebase --continue`.",
             f"4. Check that `git rev-list --merges origin/{base}..HEAD` prints nothing.",
-            f"5. Run only the tests for the files you touched while resolving conflicts, plus a short "
-            f"smoke set, {TEST_SCOPE}",
+            "5. Run only the tests for the files you touched and for each side, plus a short smoke set, "
+            f"{TEST_SCOPE}",
             f"6. `git push --force-with-lease={branch}:{head} origin HEAD:{branch}`. "
             "Never push with a bare `--force`.",
             "7. Post the ready handoff below with the head you pushed, and finish the job.",
-            "If a conflict cannot be resolved without changing behavior, or the wall-clock budget runs "
-            "short: list the files with `git diff --name-only --diff-filter=U`, run "
+            "If a conflict or open decision cannot be resolved without changing behavior or deciding what a "
+            "change is for, or the wall-clock budget runs short: list the files with "
+            "`git diff --name-only --diff-filter=U`, run "
             f"`git rebase --abort 2>/dev/null; git reset --hard {head}` (the abort ends a rebase still in "
             "progress, the reset undoes one that already finished), "
             f"check that `git rev-parse HEAD` prints `{head}`, push nothing, and post a `questions` "
-            "handoff that names each file. That questions handoff is the job's handoff.",
+            "handoff that names each file and open decision. That questions handoff is the job's handoff.",
             *builder_notes(job, facts, show_decided=False),
             NO_CI_WAIT,
         ),
         (
-            f"The ready names the pushed head: `origin/{base}` plus the PR's commits, with no merge commit.",
+            f"The ready names the pushed head: `origin/{base}` plus the PR's commits, with no merge commit, "
+            "and step 3's findings.",
             *proof_lines(detail_of(job), factory_root),
         ),
     )
