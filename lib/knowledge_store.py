@@ -3,12 +3,35 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import sqlite3
 import sys
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from lib.knowledge_claims import (
+    ClaimAuthority,
+    ClaimEvidence,
+    ClaimRevision,
+    ClaimScope,
+    ClaimSource,
+    ClaimState,
+    DuplicateClaimError,
+    KnowledgeClaim,
+    claim_id,
+)
+from lib.project_identity import ProjectId, RepoKey
 
 
 class KnowledgeMigrationError(RuntimeError):
+    pass
+
+
+class KnowledgeStoreError(RuntimeError):
     pass
 
 
@@ -60,6 +83,210 @@ MIGRATIONS: tuple[Migration, ...] = (
 )
 LATEST_VERSION = MIGRATIONS[-1].version
 _BY_VERSION = {migration.version: migration for migration in MIGRATIONS}
+DEFAULT_BUSY_TIMEOUT_SECONDS = 2.0
+_INSERT_CLAIM_SQL = """
+    INSERT INTO knowledge_claims (
+        claim_id, scope_kind, project_id, owner_id, subsystem, initiative_id,
+        ticket_id, repo_key, claim_key, statement, authority, state, expires_at,
+        superseded_by, source_json, revision_json, evidence_json, supersedes_json,
+        fingerprint, recorded_at
+    ) VALUES (
+        :claim_id, :scope_kind, :project_id, :owner_id, :subsystem, :initiative_id,
+        :ticket_id, :repo_key, :claim_key, :statement, :authority, :state, :expires_at,
+        :superseded_by, :source_json, :revision_json, :evidence_json, :supersedes_json,
+        :fingerprint, :recorded_at
+    ) ON CONFLICT(fingerprint) DO NOTHING
+"""
+
+
+def _canonical_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _claim_payload(claim: KnowledgeClaim) -> dict[str, Any]:
+    return {
+        "scope": {
+            "kind": claim.scope.kind,
+            "project_id": claim.scope.project_id,
+            "owner_id": claim.scope.owner_id,
+            "subsystem": claim.scope.subsystem,
+            "initiative_id": claim.scope.initiative_id,
+            "ticket_id": claim.scope.ticket_id,
+            "repo_key": claim.scope.repo_key,
+        },
+        "claim_key": claim.claim_key,
+        "statement": claim.statement,
+        "source": {
+            "kind": claim.source.kind,
+            "actor": claim.source.actor,
+            "ref": claim.source.ref,
+            "recorded_at": _iso(claim.source.recorded_at),
+            "url": claim.source.url,
+        },
+        "authority": claim.authority.value,
+        "revision": {
+            "version": claim.revision.version,
+            "git_sha": claim.revision.git_sha,
+            "ref": claim.revision.ref,
+            "content_hash": claim.revision.content_hash,
+        },
+        "evidence": [
+            {
+                "kind": item.kind,
+                "locator": item.locator,
+                "summary": item.summary,
+                "digest": item.digest,
+                "observed_at": None if item.observed_at is None else _iso(item.observed_at),
+            }
+            for item in claim.evidence
+        ],
+        "state": claim.state.value,
+        "expires_at": None if claim.expires_at is None else _iso(claim.expires_at),
+        "supersedes": list(claim.supersedes),
+        "superseded_by": claim.superseded_by,
+    }
+
+
+def claim_fingerprint(claim: KnowledgeClaim) -> str:
+    """Return the SHA-256 hex digest of all semantic claim fields except claim_id."""
+    return hashlib.sha256(_canonical_json(_claim_payload(claim)).encode("utf-8")).hexdigest()
+
+
+def _claim_columns(claim: KnowledgeClaim) -> dict[str, str | None]:
+    payload = _claim_payload(claim)
+    scope = payload["scope"]
+    source = payload["source"]
+    return {
+        "claim_id": claim.claim_id,
+        "scope_kind": scope["kind"],
+        "project_id": scope["project_id"],
+        "owner_id": scope["owner_id"],
+        "subsystem": scope["subsystem"],
+        "initiative_id": scope["initiative_id"],
+        "ticket_id": scope["ticket_id"],
+        "repo_key": scope["repo_key"],
+        "claim_key": payload["claim_key"],
+        "statement": payload["statement"],
+        "authority": payload["authority"],
+        "state": payload["state"],
+        "expires_at": payload["expires_at"],
+        "superseded_by": payload["superseded_by"],
+        "source_json": _canonical_json(source),
+        "revision_json": _canonical_json(payload["revision"]),
+        "evidence_json": _canonical_json(payload["evidence"]),
+        "supersedes_json": _canonical_json(payload["supersedes"]),
+        "fingerprint": hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest(),
+        "recorded_at": source["recorded_at"],
+    }
+
+
+def _row_to_claim(row: sqlite3.Row | Mapping[str, Any]) -> KnowledgeClaim:
+    source = json.loads(row["source_json"])
+    revision = json.loads(row["revision_json"])
+    evidence = json.loads(row["evidence_json"])
+    supersedes = json.loads(row["supersedes_json"])
+    return KnowledgeClaim(
+        claim_id=claim_id(row["claim_id"]),
+        scope=ClaimScope(
+            kind=row["scope_kind"],
+            project_id=None if row["project_id"] is None else ProjectId(row["project_id"]),
+            owner_id=row["owner_id"],
+            subsystem=row["subsystem"],
+            initiative_id=row["initiative_id"],
+            ticket_id=row["ticket_id"],
+            repo_key=None if row["repo_key"] is None else RepoKey(row["repo_key"]),
+        ),
+        claim_key=row["claim_key"],
+        statement=row["statement"],
+        source=ClaimSource(
+            kind=source["kind"],
+            actor=source["actor"],
+            ref=source["ref"],
+            recorded_at=datetime.fromisoformat(source["recorded_at"]),
+            url=source.get("url"),
+        ),
+        authority=ClaimAuthority(row["authority"]),
+        revision=ClaimRevision(
+            version=revision["version"],
+            git_sha=revision.get("git_sha"),
+            ref=revision.get("ref"),
+            content_hash=revision.get("content_hash"),
+        ),
+        evidence=tuple(
+            ClaimEvidence(
+                kind=item["kind"],
+                locator=item["locator"],
+                summary=item["summary"],
+                digest=item.get("digest"),
+                observed_at=(
+                    None if item.get("observed_at") is None else datetime.fromisoformat(item["observed_at"])
+                ),
+            )
+            for item in evidence
+        ),
+        state=ClaimState(row["state"]),
+        expires_at=None if row["expires_at"] is None else datetime.fromisoformat(row["expires_at"]),
+        supersedes=tuple(claim_id(item) for item in supersedes),
+        superseded_by=None if row["superseded_by"] is None else claim_id(row["superseded_by"]),
+    )
+
+
+class KnowledgeStore:
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        connect: Callable[[], sqlite3.Connection] | None = None,
+    ) -> None:
+        self.path = Path(path)
+        self._connect_fn = connect
+
+    def _connect(self) -> sqlite3.Connection:
+        if self._connect_fn is not None:
+            return self._connect_fn()
+        conn = sqlite3.connect(self.path, timeout=DEFAULT_BUSY_TIMEOUT_SECONDS)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def record(self, claim: KnowledgeClaim) -> bool:
+        """Persist claim once; return False on duplicate observation, raise on conflicting claim_id."""
+        columns = _claim_columns(claim)
+        conn = self._connect()
+        if conn.in_transaction:
+            raise KnowledgeStoreError("commit the open transaction before recording a claim")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                version = schema_version(conn)
+                if version != LATEST_VERSION:
+                    raise KnowledgeMigrationError(
+                        f"knowledge schema version {version} does not match expected {LATEST_VERSION}"
+                    )
+                existing = conn.execute(
+                    "SELECT fingerprint FROM knowledge_claims WHERE claim_id = ?",
+                    (columns["claim_id"],),
+                ).fetchone()
+                if existing is not None:
+                    if existing[0] == columns["fingerprint"]:
+                        inserted = False
+                    else:
+                        raise DuplicateClaimError(
+                            f"claim_id {claim.claim_id!r} already exists with a different fingerprint"
+                        )
+                else:
+                    cursor = conn.execute(_INSERT_CLAIM_SQL, columns)
+                    inserted = cursor.rowcount == 1
+                conn.commit()
+                return inserted
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
 
 
 def schema_version(conn: sqlite3.Connection) -> int:

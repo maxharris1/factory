@@ -3,6 +3,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,19 @@ import pytest
 from lib import knowledge_store
 from lib.commands.db import check_db_invariants
 from lib.dispatch.schema import StateSchema
+from lib.knowledge_claims import (
+    ClaimAuthority,
+    ClaimEvidence,
+    ClaimId,
+    ClaimRevision,
+    ClaimScope,
+    ClaimSource,
+    ClaimState,
+    DuplicateClaimError,
+    KnowledgeClaim,
+    claim_id,
+)
+from lib.project_identity import RepoKey, project_id
 from lib.queue import JobRequest, SQLiteJobQueue
 
 KNOWLEDGE_OBJECTS = {
@@ -336,3 +350,160 @@ def test_rollback_restore_moves_the_wal_and_shm_aside() -> None:
     doc = (Path(__file__).resolve().parents[1] / "docs/architecture/knowledge-store.md").read_text()
     restore = next(line for line in doc.splitlines() if "orch restore-db" in line)
     assert "<path>-wal" in restore and "<path>-shm" in restore
+
+
+_T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+_T1 = _T0 + timedelta(hours=2)
+
+
+def _claim(
+    cid: str,
+    *,
+    project: str = "proj-alpha",
+    ticket_id: str = "42",
+    statement: str = "Retry backoff must stay capped at 30s.",
+    recorded_at: datetime = _T0,
+    expires_at: datetime | None = _T1,
+    observed_at: datetime | None = _T0,
+    supersedes: tuple[ClaimId, ...] = (),
+) -> KnowledgeClaim:
+    return KnowledgeClaim(
+        claim_id=claim_id(cid),
+        scope=ClaimScope.for_ticket(project_id(project), ticket_id, repo_key=RepoKey("gh-100")),
+        claim_key="dispatch.retry_backoff",
+        statement=statement,
+        source=ClaimSource(
+            kind="ticket_decision",
+            actor="maxharris1",
+            ref="acme/web#42:answer:a1:0",
+            recorded_at=recorded_at,
+            url="https://github.com/acme/web/issues/42#issuecomment-1",
+        ),
+        authority=ClaimAuthority.TICKET_DECISION,
+        revision=ClaimRevision(
+            version=1,
+            git_sha="abcdef1234567",
+            ref="main",
+            content_hash="sha256:0123456789abcdef",
+        ),
+        evidence=(
+            ClaimEvidence(
+                kind="decision_record",
+                locator="acme/web#42:answer:a1:0",
+                summary="Keep retry backoff capped at 30s.",
+                digest="sha256:fedcba9876543210",
+                observed_at=observed_at,
+            ),
+        ),
+        state=ClaimState.ACTIVE,
+        expires_at=expires_at,
+        supersedes=supersedes,
+    )
+
+
+def test_record_duplicate_observation_is_idempotent(tmp_path: Path) -> None:
+    path, schema = populated_fixture(tmp_path)
+    schema.initialize()
+    store = knowledge_store.KnowledgeStore(path)
+    claim = _claim("claim-1", supersedes=(claim_id("claim-0"),))
+
+    assert store.record(claim) is True
+    assert store.record(claim) is False
+
+    plus_five = timezone(timedelta(hours=5))
+    offset_copy = _claim(
+        "claim-1",
+        recorded_at=_T0.astimezone(plus_five),
+        expires_at=_T1.astimezone(plus_five),
+        observed_at=_T0.astimezone(plus_five),
+        supersedes=(claim_id("claim-0"),),
+    )
+    assert store.record(offset_copy) is False
+
+    fresh_id_copy = _claim("claim-2", supersedes=(claim_id("claim-0"),))
+    assert store.record(fresh_id_copy) is False
+
+    with closing(sqlite3.connect(path)) as conn:
+        conn.row_factory = sqlite3.Row
+        assert conn.execute("SELECT COUNT(*) FROM knowledge_claims").fetchone()[0] == 1
+        row = conn.execute("SELECT * FROM knowledge_claims").fetchone()
+        assert row is not None
+        assert row["fingerprint"] == knowledge_store.claim_fingerprint(claim)
+        assert row["recorded_at"] == claim.source.recorded_at.isoformat()
+        assert knowledge_store._row_to_claim(row) == claim
+
+
+def test_record_conflicting_body_same_id_rejected(tmp_path: Path) -> None:
+    path, schema = populated_fixture(tmp_path)
+    schema.initialize()
+    tracked: list[tuple[bool, int]] = []
+
+    class _TrackedConnection(sqlite3.Connection):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.rollbacks = 0
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+            super().rollback()
+
+        def close(self) -> None:
+            tracked.append((self.in_transaction, self.rollbacks))
+            super().close()
+
+    store = knowledge_store.KnowledgeStore(
+        path,
+        connect=lambda: sqlite3.connect(path, timeout=2.0, factory=_TrackedConnection),
+    )
+    original = _claim("claim-1", project="proj-alpha", ticket_id="42")
+    assert store.record(original) is True
+
+    with closing(sqlite3.connect(path)) as conn:
+        conn.row_factory = sqlite3.Row
+        before = dict(conn.execute("SELECT * FROM knowledge_claims WHERE claim_id = 'claim-1'").fetchone())
+
+    different_statement = _claim(
+        "claim-1",
+        project="proj-alpha",
+        ticket_id="42",
+        statement="Retry backoff must stay capped at 60s.",
+    )
+    with pytest.raises(DuplicateClaimError):
+        store.record(different_statement)
+    assert tracked[-1] == (False, 1)
+
+    other_project = _claim("claim-1", project="proj-beta", ticket_id="42")
+    with pytest.raises(DuplicateClaimError):
+        store.record(other_project)
+    assert tracked[-1] == (False, 1)
+
+    with closing(sqlite3.connect(path)) as conn:
+        conn.row_factory = sqlite3.Row
+        assert conn.execute("SELECT COUNT(*) FROM knowledge_claims").fetchone()[0] == 1
+        after = dict(conn.execute("SELECT * FROM knowledge_claims WHERE claim_id = 'claim-1'").fetchone())
+        assert after == before
+        conn.execute("BEGIN IMMEDIATE")
+        conn.rollback()
+
+
+def test_record_fails_closed_on_missing_schema_or_open_transaction(tmp_path: Path) -> None:
+    path, schema = populated_fixture(tmp_path)
+    store = knowledge_store.KnowledgeStore(path)
+    claim = _claim("claim-1")
+
+    with pytest.raises(knowledge_store.KnowledgeMigrationError):
+        store.record(claim)
+    with closing(sqlite3.connect(path)) as conn:
+        assert knowledge_store.schema_version(conn) == 0
+        assert knowledge_objects(conn) == set()
+
+    schema.initialize()
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE jobs SET recipient = recipient")
+        assert conn.in_transaction
+        injected_store = knowledge_store.KnowledgeStore(path, connect=lambda: conn)
+        with pytest.raises(knowledge_store.KnowledgeStoreError, match="open transaction"):
+            injected_store.record(claim)
+        assert conn.in_transaction
+        conn.rollback()
+        assert conn.execute("SELECT COUNT(*) FROM knowledge_claims").fetchone()[0] == 0
