@@ -45,6 +45,7 @@ _SECTIONS = {
     key: (re.compile(_SECTION_HEADING.format(name=name), re.IGNORECASE), paragraphs)
     for key, name, paragraphs in (
         ("criteria", r"acceptance\s+criteria", False),
+        ("goal", r"goal", True),
         ("assumed_environment", r"assumed\s+environment", True),
         ("out_of_scope", r"out\s+of\s+scope", True),
     )
@@ -128,6 +129,7 @@ class IntakeTemplate:
     warnings: tuple[str, ...] = ()
     target_branch: str | None = None
     design_refs: tuple[str, ...] = ()
+    goal: tuple[str, ...] = ()
 
 
 def _unfenced(body: str) -> list[str]:
@@ -458,6 +460,7 @@ def parse_intake(body: str, labels: Collection[str], *, head: str | None = None)
         warnings=tuple(warnings),
         target_branch=target_branch,
         design_refs=design_refs,
+        goal=tuple(sections["goal"]),
     )
 
 

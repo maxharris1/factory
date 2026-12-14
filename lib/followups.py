@@ -21,7 +21,7 @@ from typing import Literal, Protocol
 
 from markdown_it import MarkdownIt
 
-from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines, unfenced_lines
+from lib.feeder_gates import FILE_PATH, Ref, github_ref, parse_gate_lines, path_matches, unfenced_lines
 from lib.handoff import plan_estimate
 from lib.journeys import Journey, qa_tag
 
@@ -291,7 +291,7 @@ _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*(?:(?<=\s)#+\s*)?$")
 _SPLIT_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.*?)\s*$")
 _SPLIT_CRITERION = re.compile(r"ac-\w+:", re.IGNORECASE)
 _SPLIT_FIELD = re.compile(
-    r"^(?:estimate|depends\s+on|risk|(?:(?:\*\*|__)\s*)?design\s+ref(?:\s*(?:\*\*|__))?):",
+    r"^(?:estimate|depends\s+on|risk|goal|touches|(?:(?:\*\*|__)\s*)?design\s+ref(?:\s*(?:\*\*|__))?):",
     re.IGNORECASE,
 )
 _SPLIT_SCOPE = re.compile(r"^(?:scope:\s*(.*)|#+\s+scope:?)$", re.IGNORECASE)
@@ -301,6 +301,8 @@ _SPLIT_DESIGN_REF = re.compile(
     r"(?(open)(?(close)|(?P<late>(?P=open))?))\s*(?P<inner>\*\*|__)?(?P<value>.*?)\s*$",
     re.IGNORECASE,
 )
+_SPLIT_GOAL = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?goal:(?:\*\*)?\s*(.*?)\s*$", re.IGNORECASE)
+_SPLIT_TOUCHES = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?touches:", re.IGNORECASE)
 _SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
 _SPLIT_REFS = re.compile(r"(?:parts?\s*)?\d+(?:\s*(?:,|and|&)\s*(?:parts?\s*)?\d+)*", re.IGNORECASE)
 _DESIGN_REF_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+;=%-]+$")
@@ -316,6 +318,8 @@ class SplitPart:
     risk: str | None = None
     scope: str = ""
     design_refs: tuple[str, ...] | None = None
+    goal: str | None = None
+    touches: tuple[str, ...] | None = None
 
 
 def _split_section(lines: Iterable[str]) -> list[str]:
@@ -379,6 +383,8 @@ def split_parts(plan_text: str) -> tuple[SplitPart, ...]:
             risk=_split_risk(lines),
             scope=scope,
             design_refs=_split_design_ref_field(lines),
+            goal=_split_goal(lines),
+            touches=_split_touches(lines),
         ))
     return tuple(parts) if len(parts) >= 2 else ()
 
@@ -441,6 +447,21 @@ def _split_risk(lines: list[str]) -> str | None:
             value = match.group(1).lower()
             return value if value in ("low", "high") else None
     return None
+
+
+def _split_goal(lines: list[str]) -> str | None:
+    for line in lines:
+        match = _SPLIT_GOAL.match(line.strip())
+        if match and match.group(1):
+            return match.group(1)
+    return None
+
+
+def _split_touches(lines: list[str]) -> tuple[str, ...] | None:
+    found = [line for line in lines if _SPLIT_TOUCHES.match(line.strip())]
+    if not found:
+        return None
+    return tuple(sorted(parse_gate_lines("\n".join(found), "").touches))
 
 
 def _split_design_ref_field(lines: list[str]) -> tuple[str, ...] | None:
@@ -517,20 +538,39 @@ def split_issue(
     depends_on: tuple[int, ...],
     journeys: tuple[Journey, ...] = (),
     design_refs: tuple[str, ...] = (),
+    *,
+    goal: tuple[str, ...] = (),
+    out_of_scope: tuple[str, ...] = (),
+    touches: Collection[str] = (),
 ) -> tuple[str, str]:
-    """The child issue's title and body; `journeys` and `design_refs` come from the parent."""
+    """The child issue's title and body; `journeys`, `design_refs` and the keyword arguments come from the parent."""
     depends = ", ".join(f"#{ref}" for ref in depends_on) or "none"
     criteria = "".join(f"- {criterion}\n" for criterion in part.criteria)
+    goal_text = part.goal or "\n\n".join(goal)
+    goal_section = f"## Goal\n\n{goal_text}\n\n" if goal_text else ""
     scope = f"## Scope\n\n{_defuse_gate_lines(part.scope)}\n\n" if part.scope else ""
+    excluded = "".join(f"- {item}\n" for item in out_of_scope)
+    excluded_section = f"## Out of scope\n\n{excluded}\n" if excluded else ""
+    write_set = _split_write_set(part, touches)
+    touches_line = f"Touches: {', '.join(write_set)}\n" if write_set else ""
     estimate = "" if part.estimate is None else f"Estimate: {part.estimate}\n\n"
     body = (
         f"Split from #{issue} (plan {plan_url}).\n\n"
-        f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n"
+        f"Risk: {risk}\nPlan first: no\nDepends on: {depends}\nConflicts with: none\n{touches_line}"
         f"{_split_features(part.criteria, journeys)}"
-        f"{_split_design_refs(part, design_refs)}\n{scope}"
+        f"{_split_design_refs(part, design_refs)}\n{goal_section}{scope}{excluded_section}"
         f"## Acceptance criteria\n\n{criteria}\n{estimate}{split_marker(comment_id, number)}"
     )
     return (part.title or f"Part {number} of #{issue}")[:256], body
+
+
+def _split_write_set(part: SplitPart, parent: Collection[str]) -> tuple[str, ...]:
+    """The parent's Touches paths this part writes: its own `Touches:` field, else the paths it names."""
+    if part.touches is not None:
+        named = part.touches
+    else:
+        named = FILE_PATH.findall(" ".join((part.title, part.scope, *part.criteria)))
+    return tuple(dict.fromkeys(path for path in named if path_matches(parent, path)))
 
 
 def _split_design_refs(part: SplitPart, parent: tuple[str, ...]) -> str:

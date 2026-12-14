@@ -1287,3 +1287,34 @@ def test_approved_and_unapproved_design_refs_enforce_strict_contract() -> None:
     assert unapproved_design_refs(opted_out, approved) == ()
     assert unapproved_design_refs(scoped, approved) == ()
     assert unapproved_design_refs(bad, approved) == ("../outside.png", "docs/other.png")
+
+
+def test_split_parts_reads_part_goal_and_touches_fields() -> None:
+    plan = (
+        "## Proposed split\n"
+        "### A\n- ac-1: a\n  continued.\nGoal: Lanes refuse stale handles.\n"
+        "Touches: `lib/a.py`, tests/test_a.py\nEstimate: 100\n"
+        "### B\n- ac-2: b\nTouches: lib/b.py\n"
+        "### C\n- ac-3: c.\n"
+    )
+    first, second, third = split_parts(plan)
+    assert (first.criteria, first.goal, first.touches, first.estimate) == (
+        ("ac-1: a continued.",),
+        "Lanes refuse stale handles.",
+        ("lib/a.py", "tests/test_a.py"),
+        100,
+    )
+    assert (second.criteria, second.goal, second.touches) == (("ac-2: b",), None, ("lib/b.py",))
+    assert (third.goal, third.touches) == (None, None)
+
+
+def test_part_goal_overrides_parent_goal() -> None:
+    plan = "## Proposed split\n### A\n- ac-1: a.\nGoal: Only the handle.\n### B\n- ac-2: b.\n"
+    first, second = split_parts(plan)
+    parent_goal = ("A tester repeats a journey on disposable data.",)
+    _, own = split_issue("4874", "url", "77", 1, first, "low", (), goal=parent_goal)
+    _, inherited = split_issue("4874", "url", "77", 2, second, "low", (), goal=parent_goal)
+    assert parse_intake(own, ()).goal == ("Only the handle.",)
+    assert parse_intake(inherited, ()).goal == parent_goal
+    _, bare = split_issue("4874", "url", "77", 2, second, "low", ())
+    assert "## Goal" not in bare

@@ -28,7 +28,7 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.factory_md import effective_estimate, padded_estimate, padding_text
-from lib.feeder_gates import FILE_PATH, matches_at_or_under
+from lib.feeder_gates import FILE_PATH, matches_at_or_under, parse_gate_lines
 from lib.followups import (
     SplitPart,
     approved_design_refs,
@@ -121,6 +121,15 @@ def _parent_design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
     return approved_design_refs(ref for ref in raw if design_ref_ok(ref))
 
 
+def _parent_contract(ticket: TrackedTicket) -> tuple[tuple[str, ...], tuple[str, ...], frozenset[str]]:
+    from lib.feeder import parse_intake
+
+    if ticket.issue_body is None:
+        return (), (), frozenset()
+    parent = parse_intake(ticket.issue_body, ())
+    return parent.goal, parent.out_of_scope, parse_gate_lines(ticket.issue_body, ticket.repo).touches
+
+
 def _render_split_child(
     ticket: TrackedTicket,
     *,
@@ -132,6 +141,7 @@ def _render_split_child(
     journeys: tuple[Journey, ...],
     design_refs: tuple[str, ...],
 ) -> tuple[str, str]:
+    goal, out_of_scope, touches = _parent_contract(ticket)
     return split_issue(
         _split_issue_number(ticket),
         plan_url,
@@ -142,6 +152,9 @@ def _render_split_child(
         depends_on,
         journeys,
         design_refs,
+        goal=goal,
+        out_of_scope=out_of_scope,
+        touches=touches,
     )
 
 

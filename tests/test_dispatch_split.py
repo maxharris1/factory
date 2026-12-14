@@ -15,6 +15,7 @@ from lib.dispatch.types import Comment, RetryableStateError, TrackedTicket
 from lib.evidence.criteria import numbered
 from lib.factory_md import FactoryConfig, FactoryContext
 from lib.feeder.template import IntakeIssue, _brief as render_feeder_brief, parse_brief_design_refs, parse_intake
+from lib.feeder_gates import parse_gate_lines
 from lib.followups import split_issue, split_marker, split_parts
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
 from tests.qa_support import HEAD_A, Harness, qa_config, ready
@@ -1434,3 +1435,95 @@ def test_refiling_same_design_plan_preserves_markers_dependencies_and_single_hea
     )[1]
     assert first_again == first_body
     assert sum(line.startswith("Design ref:") for line in first_again.splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    ("parent_touches", "first_names", "expected"),
+    [
+        ("lib/a.py, lib/b.py", "lib/a.py", ({"lib/a.py"}, {"lib/b.py"})),
+        ("lib/qa/, lib/b.py", "lib/qa/fixture.py", ({"lib/qa/fixture.py"}, {"lib/b.py"})),
+        ("lib/qa/, lib/b.py", "lib/other.py", (set(), {"lib/b.py"})),
+    ],
+    ids=["file", "directory", "outside-directory"],
+)
+def test_read_only_anchor_and_sibling_only_file_are_not_path_locks(
+    tmp_path: Path, parent_touches: str, first_names: str, expected: tuple[set[str], set[str]]
+) -> None:
+    parent_body = (
+        f"Risk: low\nPlan first: yes\nDepends on: none\nTouches: {parent_touches}\n\n"
+        "## Acceptance criteria\n- Write the first half.\n- Write the second half.\n"
+    )
+    split_plan = (
+        "## Proposed split\n\n"
+        "### First half\n"
+        f"- ac-1: `{first_names}` writes the first half, read from `lib/x.py`.\n"
+        "Depends on: none\nEstimate: 150\n\n"
+        "### Second half\n"
+        "- ac-1: `lib/b.py` writes the second half.\n"
+        "Depends on: part 1\nEstimate: 150\n"
+    )
+    flow = DesignSplitFlow(tmp_path / "split", issue_body=parent_body)
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    locks = tuple(
+        set(parse_gate_lines(body, "owner/repo").touches) for _, body, _ in flow.actions.issues.values()
+    )
+    assert locks == expected
+
+
+PARENT_4874 = """Risk: high
+Plan first: yes
+Depends on: none
+Touches: lib/qa_fixture_db.py, tests/test_qa_fixture_db.py
+
+<!-- factory-intelligence-v1:P05-03 -->
+
+## Goal
+A tester should be able to inspect persisted outcomes and repeat a journey using only disposable project data.
+
+## Context & Anchors
+Factory Intelligence / P05-03 / Developer environment parity. Keep scratch database proof scoped to the test lane. Preserve the scratch journey's prohibition on opening live dispatcher state.
+
+## Acceptance criteria
+- An isolated fixture supports baseline snapshot, scoped read queries, aggregate before/after comparison and restore. Repeating a write journey after reset gives identical results.
+- Two lanes cannot see each other's changes. Missing isolation, a production target or a stale run handle refuses access. Stored evidence contains only approved fields.
+
+## Out of scope
+- Production snapshots, unrestricted SQL consoles or shared credentials.
+"""
+
+SPLIT_4874 = """## Proposed split
+
+### Lane-local fixture handle that refuses unisolated, production and stale access
+- ac-1: `lib/qa_fixture_db.py` `claim` returns a lane handle whose every use refuses (`FixtureRefused`) when isolation is missing (db outside the lane root, a symlink escape, a symlinked root or a missing lane marker), when the target is production (`$ORCH_DB`, `$ORCH_STATE_DIR`, `default_orch_db`, `~/.local/state/factory`, `/srv/orch`), or when the run handle is stale (the lane was re-claimed for another run). Proof: `env -u ORCH_DB -u ORCH_STATE_DIR python -m pytest -q tests/test_qa_fixture_db.py -k "refuses or stale"`.
+- ac-2: Two lanes claimed on separate roots cannot open or see each other's database through their handles. Proof: `test_two_lanes_do_not_see_each_other` (handle and open level).
+Estimate: 190
+Depends on: none
+
+### Snapshot, scoped reads, aggregate comparison, restore and approved-field evidence
+- ac-1: Through a lane handle, a tester can snapshot a baseline, run scoped read-only queries (no raw SQL), compare aggregate before/after per table and restore the baseline. A write journey repeated after a restore gives identical aggregates. Proof: `test_snapshot_restore_round_trip`, `test_scoped_reads_filter_and_reject_unknown_identifiers`, `test_reads_cannot_write`, `test_compare_reports_only_changed_tables`, `test_write_journey_repeats_identically_after_reset`.
+- ac-2: A write and a restore in one lane leave the other lane's aggregates unchanged. Proof: `test_two_lanes_do_not_see_each_other` (data level).
+- ac-3: Stored evidence contains only the approved fields (`lane`, `run_id`, per-table `before_rows`/`after_rows`/`changed`), never row values or paths, and writing extra fields is refused. Proof: `test_evidence_has_only_approved_fields`.
+Estimate: 250
+Depends on: part 1
+"""
+
+
+def test_4874_replay_child_carries_goal_exclusions_and_write_set(tmp_path: Path) -> None:
+    parent = parse_intake(PARENT_4874, ())
+    parent_touches = {"lib/qa_fixture_db.py", "tests/test_qa_fixture_db.py"}
+    flow = DesignSplitFlow(tmp_path / "split", issue_body=PARENT_4874)
+
+    assert flow.plan("500", "ac=met", estimated(440, SPLIT_4874)) == "auto-split"
+    assert list(flow.actions.issues) == [300, 301]
+    locks = []
+    for (_, body, _), part in zip(flow.actions.issues.values(), split_parts(SPLIT_4874)):
+        child = parse_intake(body, ("factory:ready",))
+        assert child.defects == (), body
+        assert child.criteria == part.criteria
+        assert child.goal == parent.goal
+        assert child.out_of_scope == parent.out_of_scope
+        touches = set(parse_gate_lines(body, "owner/repo").touches)
+        assert touches <= parent_touches
+        locks.append(touches)
+    assert locks == [parent_touches, set()]
