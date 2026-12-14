@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -71,6 +72,22 @@ def test_only_the_custom_profile_leaves_choices_unresolved():
     assert custom.qa_profiles == QA_PROFILES
 
 
+def test_custom_profile_reports_unresolved_choices(tmp_path):
+    write_skeleton(tmp_path, render_profile(_manifest("none"), "custom"))
+    choices = PROFILES["custom"].unresolved
+    assert {choice.split(":")[0] for choice in choices} == {"setup", "verification", "fixtures"}
+    notes = (tmp_path / PROFILE_NOTES).read_text().split("## Unresolved choices\n")[1]
+    assert notes.splitlines() == [f"- {choice}" for choice in choices]
+
+    check = _run(tmp_path, CHECK)
+
+    assert check.returncode != 0
+    assert "check: factory.md matches base main and tracker github" in check.stdout
+    assert "Unresolved choices" in check.stderr
+    for choice in choices:
+        assert choice in check.stderr
+
+
 def test_capabilities_follow_the_kind_of_application():
     assert BROWSER in PROFILES["web"].capabilities
     assert FIXTURES in PROFILES["web"].capabilities
@@ -118,6 +135,50 @@ def test_the_web_example_finds_seeded_items_the_page_escapes(tmp_path):
 
     assert check.returncode == 0, check.stdout + check.stderr
     assert "smoke: GET / listed 2 seeded items" in check.stdout
+
+
+def test_web_first_journey_passes_and_the_fixture_resets(tmp_path):
+    write_skeleton(tmp_path, render_profile(_manifest("full-stack"), "web"))
+    seed = tmp_path / "fixtures/items.json"
+    original = seed.read_bytes()
+    items = tmp_path / "var/items.json"
+
+    check = _run(tmp_path, CHECK)
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert "journey: added Tea & Coffee" in check.stdout
+    expected = [*json.loads(original), {"name": "Tea & Coffee"}]
+    assert json.loads(items.read_bytes()) == expected
+
+    items.write_text("stale data")
+    journey = subprocess.run(
+        [sys.executable, tmp_path / "journeys/first-journey.py"], capture_output=True, text=True, timeout=60
+    )
+    assert journey.returncode == 0, journey.stdout + journey.stderr
+    assert json.loads(items.read_bytes()) == expected
+    reset = _run(tmp_path, "scripts/reset-fixtures.sh")
+    assert reset.returncode == 0, reset.stderr
+    assert items.read_bytes() == seed.read_bytes() == original
+
+
+def test_python_check_runs_without_a_browser(tmp_path):
+    files = render_profile(_manifest("none"), "python")
+    write_skeleton(tmp_path, files)
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "dirname").symlink_to(shutil.which("dirname"))
+    python = tools / "python3"
+    python.write_text('#!/bin/sh\nexec "$PYTHON" "$@"\n')
+    python.chmod(0o755)
+
+    check = _run(tmp_path, CHECK, {"PATH": str(tools), "PYTHON": sys.executable})
+
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert "Hello, Ada!" in check.stdout
+    assert "Ran 1 test" in check.stderr
+    assert BROWSER not in PROFILES["python"].capabilities
+    for item in files:
+        assert "browser" not in item.text.lower()
+        assert "playwright" not in item.text.lower()
 
 
 def test_the_python_example_check_runs_its_unit_tests(tmp_path):
