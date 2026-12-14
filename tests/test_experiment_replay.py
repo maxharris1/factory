@@ -231,7 +231,7 @@ def test_real_brief_sections_count_only_proof_requests():
         ticket = TicketText(None, "x", None, tuple((c, f"Do {c}.") for c in inputs.criteria), "x")
         proof = proof_lines({"proof": [{"id": c, "kind": "review", "journeys": []} for c in inputs.criteria]})
         prompt = "\n".join(
-            [ticket_section(ticket, review=False, criteria_url="x") or "", "## Rules", *sources.values(), *proof]
+            [ticket_section(ticket, review=False, criteria_url="x") or "", "## Rules", *sources.values(), "## Proof", *proof]
         )
         return prompt if sources == BASELINE_TEXT else prompt.replace("- ac-10 (review)\n", "")
 
@@ -241,3 +241,32 @@ def test_real_brief_sections_count_only_proof_requests():
 
     assert pair["baseline"]["proof_coverage"]["missing"] == []
     assert pair["treatment"]["proof_coverage"]["missing"] == ["ac-10"]
+
+
+@pytest.mark.parametrize("unrelated", [
+    "\n## Scope\n- ac-2 is out of scope.\n",
+    "- ac-2 is out of scope.\n",
+], ids=["other-section", "prose-bullet-in-proof"])
+def test_only_entries_in_the_proof_list_count_as_proof_requests(unrelated):
+    def scopes_out_ac2(inputs: AsOfInput, sources: Mapping[str, str]) -> str:
+        prompt = _render(inputs, sources)
+        return prompt if sources == BASELINE_TEXT else prompt.replace("- ac-2: <command>\n", unrelated)
+
+    pair = _run(render=scopes_out_ac2)["pairs"][0]
+
+    assert pair["baseline"]["proof_coverage"]["missing"] == []
+    assert pair["treatment"]["proof_coverage"]["missing"] == ["ac-2"]
+    assert "missing-proof:ac-2" in pair["treatment"]["structural_failures"]
+
+
+@pytest.mark.parametrize("render", [_render, _fenced_render], ids=["raw-ticket", "fenced-ticket"])
+def test_ticket_repeating_a_rule_does_not_hide_the_rule_from_instructions(render):
+    work = {**WORK, "acme/app#7": WorkItem("acme/app#7", "2026-11-09T08:00:00Z", OBLIGATIONS[0].text, ("ac-1", "ac-2"))}
+
+    result = _run(work=work, render=render)
+    pair = result["pairs"][0]
+
+    assert pair["comparison"]["prompt_bytes_delta"] < 0
+    assert pair["baseline"]["structural_failures"] == []
+    assert pair["comparison"]["obligations_omitted_by_treatment"] == ["no-merge"]
+    assert result["summary"]["treatment_shorter_and_omits_obligation"] == 1

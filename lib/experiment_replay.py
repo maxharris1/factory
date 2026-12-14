@@ -84,28 +84,46 @@ def as_of_input(record: Mapping[str, object], work: WorkItem) -> AsOfInput:
 
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+_HEADING = re.compile(r"(?m)^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$")
 
 
-def _instructions(prompt: str, ticket: str) -> str:
-    """prompt without the quoted ticket text and fenced blocks, which are data rather than instructions."""
-    if ticket.strip():
-        prompt = prompt.replace(ticket, "")
-    kept: list[str] = []
-    fence = ""
-    for line in prompt.splitlines():
+def _without_ticket(prompt: str, ticket: str) -> str:
+    """prompt without the copy of the ticket that its Ticket section quotes; identical text elsewhere stays."""
+    if not ticket.strip():
+        return prompt
+    for heading in _HEADING.finditer(prompt):
+        if heading.group(1).lower() != "ticket":
+            continue
+        at = prompt.find(ticket, heading.end())
+        following = _HEADING.search(prompt, heading.end())
+        if at != -1 and (following is None or at <= following.start()):
+            return prompt[:at] + prompt[at + len(ticket):]
+    return prompt
+
+
+def _instructions(prompt: str, ticket: str) -> list[tuple[str, str]]:
+    """(section heading, line) for each line outside the quoted ticket and fenced blocks, which are data."""
+    kept: list[tuple[str, str]] = []
+    fence = section = ""
+    for line in _without_ticket(prompt, ticket).splitlines():
         marker = _FENCE.match(line)
         if not fence:
             if marker:
                 fence = marker.group(1)
+            elif heading := _HEADING.match(line):
+                section = heading.group(1)
             else:
-                kept.append(line)
+                kept.append((section, line))
         elif marker and marker.group(1).startswith(fence) and not line[marker.end():].strip():
             fence = ""
-    return "\n".join(kept)
+    return kept
 
 
-def _requests_proof(instructions: str, criterion: str) -> bool:
-    return re.search(rf"(?m)^\s*[-*]\s+{re.escape(criterion)}(?![\w-])", instructions) is not None
+def _requests_proof(instructions: list[tuple[str, str]], criterion: str) -> bool:
+    entry = re.compile(rf"\s*[-*]\s+{re.escape(criterion)}\s*(?:[:(]|$)")
+    return any(
+        re.match(r"proof\b", section, re.IGNORECASE) and entry.match(line) for section, line in instructions
+    )
 
 
 @dataclass(frozen=True)
@@ -150,7 +168,8 @@ def _run_arm(variant: Variant, inputs: AsOfInput, obligations: Sequence[Obligati
     cost = measure_prompt(variant.artifact.name, prompt)
     instructions = _instructions(prompt, inputs.ticket)
     missing = [c for c in inputs.criteria if not _requests_proof(instructions, c)]
-    omitted = [o.name for o in obligations if o.text not in instructions]
+    text = "\n".join(line for _, line in instructions)
+    omitted = [o.name for o in obligations if o.text not in text]
     return ArmResult(
         artifact,
         hashes,
