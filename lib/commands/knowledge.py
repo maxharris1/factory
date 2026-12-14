@@ -3,7 +3,7 @@ from __future__ import annotations
 import sqlite3
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Literal
 
@@ -13,6 +13,7 @@ from lib.knowledge_claims import (
     ClaimId,
     ClaimResolutionQuery,
     ClaimRevision,
+    ClaimState,
     InvalidClaimError,
     InvalidScopeError,
     KnowledgeClaim,
@@ -264,6 +265,19 @@ def _collect_supersedes_lineage(
     return tuple(lineage)
 
 
+def _sanitize_claim_links(
+    claim: KnowledgeClaim,
+    in_scope_ids: frozenset[ClaimId],
+) -> KnowledgeClaim:
+    supersedes = tuple(cid for cid in claim.supersedes if cid in in_scope_ids)
+    drop_superseded_by = claim.superseded_by is not None and claim.superseded_by not in in_scope_ids
+    if supersedes == claim.supersedes and not drop_superseded_by:
+        return claim
+    if drop_superseded_by:
+        return replace(claim, supersedes=supersedes, superseded_by=None, state=ClaimState.ACTIVE)
+    return replace(claim, supersedes=supersedes)
+
+
 def _format_why_summary(
     claim: KnowledgeClaim,
     *,
@@ -411,7 +425,7 @@ def inspect_knowledge(
         )
         inspections.append(
             ClaimInspection(
-                claim=claim,
+                claim=_sanitize_claim_links(claim, in_scope_ids),
                 status="current",
                 withheld_reason=None,
                 withheld_detail=None,
@@ -432,7 +446,7 @@ def inspect_knowledge(
         related = tuple(rel for rel in item.related_claim_ids if rel in in_scope_ids and rel != claim.claim_id)
         inspections.append(
             ClaimInspection(
-                claim=claim,
+                claim=_sanitize_claim_links(claim, in_scope_ids),
                 status="withheld",
                 withheld_reason=item.reason,
                 withheld_detail=item.detail,
