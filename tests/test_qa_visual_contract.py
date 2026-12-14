@@ -298,3 +298,42 @@ def test_a_broken_manifest_keeps_other_targets(tmp_path: Path) -> None:
     assert [(g["kind"], g["board"]) for g in other_target["unavailable"]] == [("invalid", "Other")]
     assert [(g["kind"], g["board"]) for g in shapeless_target["unavailable"]] == [("invalid", "Shapeless")]
     assert ("invalid", "design/weird.json") in [(g["kind"], g["board"]) for g in job["visual_gaps"]]
+
+
+@pytest.mark.parametrize("preview, surface", [
+    ((0, 680), {"x": 10, "y": 10, "width": 820, "height": 680}),
+    ((820, 0), {"x": 10, "y": 10, "width": 820, "height": 680}),
+    ((820, 680), {"x": 10, "y": 10, "width": float("inf"), "height": 680}),
+])
+def test_an_unusable_preview_or_surface_keeps_other_targets(
+    tmp_path: Path, preview: tuple[int, int], surface: dict
+) -> None:
+    other, other_files = _board("Other", preview, (840, 700), surface=surface)
+    repo, commit = _repo(
+        tmp_path, [_board("Desk", (1024, 768), (1044, 788)), _board("Phone", (390, 844), (410, 864))],
+        {"design/other.json": json.dumps({"boards": [other]}).encode(), **other_files},
+    )
+    (tmp_path / "db").mkdir()
+
+    run = _queued(
+        tmp_path, _resolving(repo, commit), (MANIFEST, "design/other.json"),
+        "open the desk at target Desk/idle.", "open the phone at target Phone/idle.",
+    )
+
+    [job] = [job for job in run.qa_jobs() if job["arm"] == "primary"]
+    assert [t["viewport"] for t in _targets(job)] == [[1024, 768], [390, 844]]
+    assert [(g["kind"], g["board"]) for g in job["visual_gaps"]] == [("invalid", "Other")]
+
+
+def test_a_deeply_nested_manifest_keeps_other_targets(tmp_path: Path) -> None:
+    repo, commit = _repo(
+        tmp_path, [_board("Desk", (1024, 768), (1044, 788))],
+        {"design/other.json": b"[" * 100_000 + b"]" * 100_000},
+    )
+    (tmp_path / "db").mkdir()
+
+    run = _queued(tmp_path, _resolving(repo, commit), (MANIFEST, "design/other.json"), "open the desk at target Desk/idle.")
+
+    [job] = [job for job in run.qa_jobs() if job["arm"] == "primary"]
+    assert [t["viewport"] for t in _targets(job)] == [[1024, 768]]
+    assert [(g["kind"], g["board"]) for g in job["visual_gaps"]] == [("invalid", "design/other.json")]

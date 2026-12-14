@@ -326,8 +326,9 @@ class _Board:
             return None
         viewport = preview_size(self.data["source"].decode("utf-8", "replace"))
         image = png_size(self.data["still"])
-        if viewport is None:
-            self.gap("invalid", "source declares no $preview width and height", role="source")
+        if viewport is None or min(viewport) <= 0:
+            self.gap("invalid", "source declares no positive $preview width and height", role="source")
+            viewport = None
         if image is None:
             self.gap("invalid", "still is not a PNG", role="still")
         box = self.spec.get("surface")
@@ -338,7 +339,7 @@ class _Board:
             return None
         try:
             surface = Rect(*(int(box[k]) for k in ("x", "y", "width", "height")))
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             self.gap("invalid", "surface needs integer x, y, width and height", role="still")
             return None
         if (
@@ -396,7 +397,7 @@ def resolve(manifest: Mapping, root: Path) -> Resolution:
         board = _Board(spec, root, conflicts, withheld)
         try:
             targets.extend(board.targets())
-        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        except (AttributeError, ArithmeticError, KeyError, TypeError, ValueError) as exc:
             board.gap("invalid", f"board is malformed ({type(exc).__name__})")
         gaps.extend(board.gaps)
     return Resolution(tuple(targets), tuple(gaps), withheld)
@@ -466,7 +467,7 @@ def resolve_at(clone: Path, revision: str, manifest_path: str) -> Resolution:
         return _unresolved("missing", manifest_path, f"{manifest_path} does not exist at {revision}")
     try:
         manifest = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return _unresolved("invalid", manifest_path, f"{manifest_path} is not JSON")
     if not isinstance(manifest, Mapping):
         return _unresolved("invalid", manifest_path, f"{manifest_path} is not a JSON object")
