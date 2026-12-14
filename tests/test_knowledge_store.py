@@ -234,7 +234,9 @@ def test_cli_absent_path_leaves_neighbors_untouched(
     assert sorted(os.listdir(tmp_path)) == listing
 
 
-@pytest.mark.parametrize("supplied", ["missing/../case%201.db", "loop/../case%201.db"])
+@pytest.mark.parametrize(
+    "supplied", ["missing/../case%201.db", "loop/../case%201.db", "plain.db/../case%201.db"]
+)
 @pytest.mark.parametrize("command", ["status", "upgrade", "downgrade"])
 def test_cli_unresolvable_path_does_not_reach_an_existing_db(
     tmp_path: Path, supplied: str, command: str,
@@ -243,6 +245,7 @@ def test_cli_unresolvable_path_does_not_reach_an_existing_db(
     target, _schema = populated_fixture(tmp_path, name="case%201.db")
     knowledge_store.main(["upgrade", "--db", str(target)])
     (tmp_path / "loop").symlink_to("loop")
+    (tmp_path / "plain.db").write_bytes(b"")
     target_bytes = target.read_bytes()
     listing = sorted(os.listdir(tmp_path))
     monkeypatch.chdir(tmp_path)
