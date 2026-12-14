@@ -13,6 +13,7 @@ import pytest
 import yaml
 
 from lib import cli, job_detail
+from lib.commands import experiments as experiments_cmd
 from lib.experiment_spec import parse_experiment_spec
 from tests.test_eval_metrics import _raw_job, setup as setup_metrics_db
 
@@ -1399,3 +1400,156 @@ def test_unknown_or_unruled_attribution_cannot_turn_guardrail_or_stop_failure_in
     assert guard_zero["source"] == "attribution"
     assert guard_zero["conflict"] is True
     assert rep_zero_pass["verdict"] == "inconclusive"
+
+
+def test_ruled_runs_with_missing_result_or_audit_gap_cannot_produce_a_win(tmp_path: Path):
+    fp_spec = _spec_dict(
+        mode="off",
+        extra_safety=[{"metric": "qa_false_pass_rate", "comparator": "max", "threshold": 0.0, "required": True}],
+    )
+    stop_spec = _spec_dict(
+        mode="off",
+        stop_conditions=[
+            {
+                "name": "rollback-on-false-pass",
+                "metric": "qa_false_pass_rate",
+                "comparator": "gt",
+                "threshold": 0.0,
+                "action": "rollback",
+            }
+        ],
+    )
+
+    rep_clean = _report_json(
+        tmp_path / "clean_guard",
+        spec_data=fp_spec,
+        pairs=_pairs_fixture(),
+        attribution=_attribution_fixture(treatment_false_pass=True),
+        recovery=_recovery_fixture(),
+    )
+    assert rep_clean["attribution"]["treatment"]["false_passes"] == {"numerator": 1, "denominator": 2, "rate": 0.5}
+    assert {g["metric"]: g for g in rep_clean["guardrails"]}["qa_false_pass_rate"]["status"] == "fail"
+    assert rep_clean["verdict"] == "rollback"
+    assert rep_clean["uncertainty"]["missing_evidence"] == []
+
+    rep_clean_stop = _report_json(
+        tmp_path / "clean_stop",
+        spec_data=stop_spec,
+        pairs=_pairs_fixture(),
+        attribution=_attribution_fixture(treatment_false_pass=True),
+        recovery=_recovery_fixture(),
+    )
+    assert rep_clean_stop["stop_conditions"][0]["status"] == "triggered"
+    assert rep_clean_stop["verdict"] == "rollback"
+
+    def _mutate(mode: str) -> dict:
+        attr = _attribution_fixture(treatment_false_pass=True)
+        if mode == "deleted_result":
+            del attr["treatment"]["runs"][0]["result"]
+        elif mode == "null_result":
+            attr["treatment"]["runs"][0]["result"] = None
+        elif mode == "artifact_missing":
+            attr["treatment"]["runs"][0]["audit"] = [{"kind": "artifact-missing", "scenario": "checkout"}]
+        elif mode == "lane_commit":
+            attr["treatment"]["runs"][0]["audit"] = [{"kind": "lane-commit", "scenario": None, "lane": 1, "detail": "wrong commit"}]
+        return attr
+
+    cases = (
+        ("deleted_result", "missing_result_runs", "attribution:treatment-missing-result", "missing result"),
+        ("null_result", "missing_result_runs", "attribution:treatment-missing-result", "missing result"),
+        ("artifact_missing", "audit_gap_runs", "attribution:treatment-audit-gap", "audit gaps"),
+        ("lane_commit", "audit_gap_runs", "attribution:treatment-audit-gap", "audit gaps"),
+    )
+
+    for mode, count_field, missing_tag, item_phrase in cases:
+        rep_guard = _report_json(
+            tmp_path / f"guard_{mode}",
+            spec_data=fp_spec,
+            pairs=_pairs_fixture(),
+            attribution=_mutate(mode),
+            recovery=_recovery_fixture(),
+        )
+        assert rep_guard["attribution"]["treatment"]["false_passes"] == {"numerator": 0, "denominator": 1, "rate": 0.0}
+        guard = {g["metric"]: g for g in rep_guard["guardrails"]}["qa_false_pass_rate"]
+        assert guard["observed"] == 0.0
+        assert guard["status"] == "insufficient"
+        assert rep_guard["verdict"] == "inconclusive"
+        assert "guardrail-insufficient:qa_false_pass_rate" in rep_guard["reasons"]
+        assert missing_tag in rep_guard["uncertainty"]["missing_evidence"]
+        assert any("treatment" in item and item_phrase in item for item in rep_guard["uncertainty"]["items"])
+        assert rep_guard["attribution"]["treatment"][count_field] == 1
+        assert rep_guard["uncertainty"][f"attribution_{count_field}"]["treatment"] == 1
+        rendered_text = experiments_cmd.render_text(rep_guard)
+        assert f"{count_field}=1" in rendered_text
+        assert item_phrase in rendered_text
+
+        rep_stop = _report_json(
+            tmp_path / f"stop_{mode}",
+            spec_data=stop_spec,
+            pairs=_pairs_fixture(),
+            attribution=_mutate(mode),
+            recovery=_recovery_fixture(),
+        )
+        assert rep_stop["attribution"]["treatment"]["false_passes"] == {"numerator": 0, "denominator": 1, "rate": 0.0}
+        assert rep_stop["stop_conditions"][0]["observed"] == 0.0
+        assert rep_stop["stop_conditions"][0]["status"] == "insufficient"
+        assert rep_stop["stop_conditions"][0]["triggered"] is False
+        assert "stop-condition-insufficient:rollback-on-false-pass" in rep_stop["reasons"]
+        assert missing_tag in rep_stop["uncertainty"]["missing_evidence"]
+        assert rep_stop["verdict"] == "inconclusive"
+
+    rep_default_missing = _report_json(
+        tmp_path / "default_spec_missing_result",
+        spec_data=_spec_dict(mode="off"),
+        pairs=_pairs_fixture(),
+        attribution=_mutate("deleted_result"),
+        recovery=_recovery_fixture(),
+    )
+    assert "attribution:treatment-missing-result" in rep_default_missing["uncertainty"]["missing_evidence"]
+    assert any("treatment" in item and "missing result" in item for item in rep_default_missing["uncertainty"]["items"])
+    assert rep_default_missing["verdict"] == "inconclusive"
+
+    for label, mutate_second in (
+        ("deleted_result", lambda run: run.pop("result")),
+        ("artifact_missing", lambda run: run.__setitem__("audit", [{"kind": "artifact-missing", "scenario": "checkout"}])),
+    ):
+        breach_attr = _attribution_fixture(treatment_false_pass=True)
+        mutate_second(breach_attr["treatment"]["runs"][1])
+        rep_breach = _report_json(
+            tmp_path / f"confirmed_breach_{label}",
+            spec_data=fp_spec,
+            pairs=_pairs_fixture(),
+            attribution=breach_attr,
+            recovery=_recovery_fixture(),
+        )
+        assert rep_breach["attribution"]["treatment"]["false_passes"] == {"numerator": 1, "denominator": 1, "rate": 1.0}
+        assert {g["metric"]: g for g in rep_breach["guardrails"]}["qa_false_pass_rate"]["status"] == "fail"
+        assert rep_breach["verdict"] == "rollback"
+
+    inc_spec = _spec_dict(
+        mode="off",
+        extra_safety=[{"metric": "qa_false_pass_rate", "comparator": "max_increase", "threshold": 0.0, "required": True}],
+    )
+    for label, mutate_base, expected_tag in (
+        ("deleted_result", lambda run: run.pop("result"), "attribution:baseline-missing-result"),
+        ("artifact_missing", lambda run: run.__setitem__("audit", [{"kind": "artifact-missing", "scenario": "checkout"}]), "attribution:baseline-audit-gap"),
+    ):
+        base_attr = _attribution_fixture(treatment_false_pass=True)
+        extra_b = copy.deepcopy(base_attr["baseline"]["runs"][0])
+        extra_b["identity"]["run_id"] = "b5"
+        extra_b_ruling = copy.deepcopy(base_attr["baseline"]["rulings"][0])
+        extra_b_ruling["identity"]["run_id"] = "b5"
+        base_attr["baseline"]["runs"].append(extra_b)
+        base_attr["baseline"]["rulings"].append(extra_b_ruling)
+        mutate_base(base_attr["baseline"]["runs"][0])
+        rep_base = _report_json(
+            tmp_path / f"baseline_{label}",
+            spec_data=inc_spec,
+            pairs=_pairs_fixture(),
+            attribution=base_attr,
+            recovery=_recovery_fixture(),
+        )
+        assert rep_base["attribution"]["baseline"]["false_passes"] == {"numerator": 1, "denominator": 2, "rate": 0.5}
+        assert {g["metric"]: g for g in rep_base["guardrails"]}["qa_false_pass_rate"]["status"] == "insufficient"
+        assert expected_tag in rep_base["uncertainty"]["missing_evidence"]
+        assert rep_base["verdict"] == "inconclusive"

@@ -282,24 +282,12 @@ def _count_dict(count: eval_qa_attribution.Count, *, include_rate: bool) -> dict
     return out
 
 
-def _matching_ruling_result(
-    run: eval_qa_attribution.ClassifiedRun,
-    rulings: Sequence[eval_qa_attribution.OperatorRuling],
-) -> Literal["PASS", "FAIL"] | None:
-    for ruling in rulings:
-        identity = ruling.identity
-        if (
-            identity.head != run.identity.head
-            or identity.base_commit != run.identity.base_commit
-            or not identity.head.startswith(identity.current_head)
-            or identity.base_commit.startswith(identity.current_head)
-        ):
-            continue
-        operator = ruling.ruled_by.strip().lower()
-        if not operator or operator == run.runner.lower():
-            continue
-        return ruling.result
-    return None
+@dataclass(frozen=True)
+class _AttributionUncertainty:
+    unknown_audit_runs: int
+    audit_gap_runs: int
+    missing_result_runs: int
+    bounds: dict[str, tuple[float, float]]
 
 
 def _analyze_attribution_uncertainty(
@@ -307,18 +295,20 @@ def _analyze_attribution_uncertainty(
     rulings: Sequence[eval_qa_attribution.OperatorRuling],
     filters: Mapping[str, str | None],
     report: eval_qa_attribution.Report,
-) -> tuple[int, dict[str, tuple[float, float]]]:
+) -> _AttributionUncertainty:
     by_ruling_key: dict[tuple[str, str], list[eval_qa_attribution.OperatorRuling]] = {}
     for ruling in rulings:
-        key = (ruling.identity.repo.lower(), ruling.identity.run_id)
+        key = eval_qa_attribution._key(ruling.identity)
         by_ruling_key.setdefault(key, []).append(ruling)
 
     by_key: dict[tuple[str, str], list[_ParsedRun]] = {}
     for item in parsed_runs:
-        key = (item.run.identity.repo.lower(), item.run.identity.run_id)
+        key = eval_qa_attribution._key(item.run.identity)
         by_key.setdefault(key, []).append(item)
 
     unknown_audit_runs = 0
+    audit_gap_runs = 0
+    missing_result_runs = 0
     fp_add_true = fp_add_false = fp_either = 0
     ff_add_true = ff_add_false = ff_either = 0
 
@@ -337,10 +327,19 @@ def _analyze_attribution_uncertainty(
         ):
             continue
 
-        expected = _matching_ruling_result(first, by_ruling_key.get((repo, run_id), ()))
-        if any(item.audit_unknown for item in group):
+        expected, _ = eval_qa_attribution._ruling(first, by_ruling_key.get((repo, run_id), ()))
+        has_unknown_audit = any(item.audit_unknown for item in group)
+        has_audit_gap = any(bool(item.run.gaps) for item in group)
+        has_missing_result = any(item.raw_result is None for item in group)
+        if has_unknown_audit:
             unknown_audit_runs += 1
-            raw_results = {item.raw_result for item in group if item.audit_unknown}
+        if has_audit_gap:
+            audit_gap_runs += 1
+        if has_missing_result:
+            missing_result_runs += 1
+
+        if has_unknown_audit or has_audit_gap or has_missing_result:
+            raw_results = {item.raw_result for item in group}
             if "PASS" in raw_results or None in raw_results:
                 if expected == "FAIL":
                     fp_add_true += 1
@@ -355,7 +354,7 @@ def _analyze_attribution_uncertainty(
                     ff_add_false += 1
                 else:
                     ff_either += 1
-        elif expected is None and not any(item.run.gaps for item in group):
+        elif expected is None:
             if first.result == "PASS":
                 fp_either += 1
             elif first.result == "FAIL":
@@ -376,11 +375,20 @@ def _analyze_attribution_uncertainty(
             (ff.numerator + ff_add_true + ff_either) / (ff.denominator + ff_add_true + ff_either),
         )
         bounds["false_failures"] = (float(ff.numerator), float(ff.numerator + ff_add_true + ff_either))
-    return unknown_audit_runs, bounds
+    return _AttributionUncertainty(
+        unknown_audit_runs=unknown_audit_runs,
+        audit_gap_runs=audit_gap_runs,
+        missing_result_runs=missing_result_runs,
+        bounds=bounds,
+    )
 
 
 def _serialize_attribution_report(
-    report: eval_qa_attribution.Report, *, unknown_audit_runs: int = 0
+    report: eval_qa_attribution.Report,
+    *,
+    unknown_audit_runs: int = 0,
+    audit_gap_runs: int = 0,
+    missing_result_runs: int = 0,
 ) -> dict[str, Any]:
     total_runs = report.unlabelled_runs.denominator
     ruled_runs = total_runs - report.unlabelled_runs.numerator
@@ -391,6 +399,8 @@ def _serialize_attribution_report(
         "ruled_runs": ruled_runs,
         "audited_comparisons": audited_comparisons,
         "unknown_audit_runs": unknown_audit_runs,
+        "audit_gap_runs": audit_gap_runs,
+        "missing_result_runs": missing_result_runs,
         "false_passes": _count_dict(report.false_passes, include_rate=True),
         "false_failures": _count_dict(report.false_failures, include_rate=True),
         "unlabelled_runs": _count_dict(report.unlabelled_runs, include_rate=False),
@@ -430,10 +440,14 @@ def _evaluate_attribution(
             "baseline_ruled_runs": 0,
             "baseline_audited_comparisons": 0,
             "baseline_unknown_audit_runs": 0,
+            "baseline_audit_gap_runs": 0,
+            "baseline_missing_result_runs": 0,
             "treatment_runs": 0,
             "treatment_ruled_runs": 0,
             "treatment_audited_comparisons": 0,
             "treatment_unknown_audit_runs": 0,
+            "treatment_audit_gap_runs": 0,
+            "treatment_missing_result_runs": 0,
             "filters": {"runner": None, "project": None, "scenario": None},
             "sha256": None,
         }
@@ -495,11 +509,16 @@ def _evaluate_attribution(
             )
         except ValueError as exc:
             raise ExperimentReportError(f"attribution.{arm}: {exc}") from None
-        unknown_audit_runs, bounds = _analyze_attribution_uncertainty(parsed_runs, rulings, filters, built)
-        serialized = _serialize_attribution_report(built, unknown_audit_runs=unknown_audit_runs)
+        uncertainty = _analyze_attribution_uncertainty(parsed_runs, rulings, filters, built)
+        serialized = _serialize_attribution_report(
+            built,
+            unknown_audit_runs=uncertainty.unknown_audit_runs,
+            audit_gap_runs=uncertainty.audit_gap_runs,
+            missing_result_runs=uncertainty.missing_result_runs,
+        )
         arms_out[arm] = serialized
-        arm_bounds[arm] = bounds
-        canonical_payload["arms"][arm] = {"report": serialized, "bounds": bounds}
+        arm_bounds[arm] = uncertainty.bounds
+        canonical_payload["arms"][arm] = {"report": serialized, "bounds": uncertainty.bounds}
 
     digest = _canonical_sha256(canonical_payload)
     base, treat = arms_out["baseline"], arms_out["treatment"]
@@ -542,10 +561,14 @@ def _evaluate_attribution(
         "baseline_ruled_runs": 0 if base is None else base["ruled_runs"],
         "baseline_audited_comparisons": 0 if base is None else base["audited_comparisons"],
         "baseline_unknown_audit_runs": 0 if base is None else base["unknown_audit_runs"],
+        "baseline_audit_gap_runs": 0 if base is None else base["audit_gap_runs"],
+        "baseline_missing_result_runs": 0 if base is None else base["missing_result_runs"],
         "treatment_runs": 0 if treat is None else treat["total_runs"],
         "treatment_ruled_runs": 0 if treat is None else treat["ruled_runs"],
         "treatment_audited_comparisons": 0 if treat is None else treat["audited_comparisons"],
         "treatment_unknown_audit_runs": 0 if treat is None else treat["unknown_audit_runs"],
+        "treatment_audit_gap_runs": 0 if treat is None else treat["audit_gap_runs"],
+        "treatment_missing_result_runs": 0 if treat is None else treat["missing_result_runs"],
         "filters": filters,
         "sha256": digest,
     }
@@ -1088,6 +1111,10 @@ def _missing_evidence(
                 missing.append(f"attribution:{arm}-no-audited-comparisons")
             if arm_data is not None and arm_data.get("unknown_audit_runs", 0) > 0:
                 missing.append(f"attribution:{arm}-unknown-audit")
+            if arm_data is not None and arm_data.get("audit_gap_runs", 0) > 0:
+                missing.append(f"attribution:{arm}-audit-gap")
+            if arm_data is not None and arm_data.get("missing_result_runs", 0) > 0:
+                missing.append(f"attribution:{arm}-missing-result")
     if not recovery["provided"]:
         missing.append("recovery")
     else:
@@ -1194,12 +1221,16 @@ def _build_uncertainty(
     attr_unlabelled: dict[str, dict[str, str] | None] = {}
     attr_links: dict[str, int] = {}
     attr_unknown_audits: dict[str, int | None] = {}
+    attr_audit_gaps: dict[str, int | None] = {}
+    attr_missing_results: dict[str, int | None] = {}
     for arm in ARMS:
         arm_data = attribution.get(arm)
         if arm_data is None:
             attr_unlabelled[arm] = None
             attr_links[arm] = 0
             attr_unknown_audits[arm] = None
+            attr_audit_gaps[arm] = None
+            attr_missing_results[arm] = None
         else:
             ur = arm_data["unlabelled_runs"]
             us = arm_data["unlabelled_scenarios"]
@@ -1209,6 +1240,8 @@ def _build_uncertainty(
             }
             attr_links[arm] = len(arm_data["links"])
             attr_unknown_audits[arm] = int(arm_data.get("unknown_audit_runs", 0))
+            attr_audit_gaps[arm] = int(arm_data.get("audit_gap_runs", 0))
+            attr_missing_results[arm] = int(arm_data.get("missing_result_runs", 0))
 
     rec_in_flight: dict[str, dict[str, int] | None] = {}
     for arm in ARMS:
@@ -1258,6 +1291,16 @@ def _build_uncertainty(
         if unknown_audits > 0:
             items.append(
                 f"attribution: {arm} has {unknown_audits}/{arm_data['total_runs']} run(s) with unknown audit status"
+            )
+        audit_gaps = int(arm_data.get("audit_gap_runs", 0))
+        if audit_gaps > 0:
+            items.append(
+                f"attribution: {arm} has {audit_gaps}/{arm_data['total_runs']} run(s) with audit gaps"
+            )
+        missing_results = int(arm_data.get("missing_result_runs", 0))
+        if missing_results > 0:
+            items.append(
+                f"attribution: {arm} has {missing_results}/{arm_data['total_runs']} run(s) with missing result"
             )
         if arm_data["links"]:
             items.append(f"attribution: {arm} has {len(arm_data['links'])} moved-head or replayed run link(s)")
@@ -1310,6 +1353,8 @@ def _build_uncertainty(
         "missing_evidence": list(missing_evidence),
         "attribution_unlabelled": attr_unlabelled,
         "attribution_unknown_audit_runs": attr_unknown_audits,
+        "attribution_audit_gap_runs": attr_audit_gaps,
+        "attribution_missing_result_runs": attr_missing_results,
         "attribution_moved_or_replayed_links": attr_links,
         "recovery_in_flight": rec_in_flight,
         "insufficient_guardrails": insufficient_guardrails,
@@ -1673,16 +1718,17 @@ def render_text(report: Mapping[str, Any]) -> str:
                 ff = arm_data["false_failures"]
                 ur = arm_data["unlabelled_runs"]
                 us = arm_data["unlabelled_scenarios"]
-                unknown_suffix = (
-                    f" unknown_audit_runs={arm_data['unknown_audit_runs']}"
-                    if arm_data.get("unknown_audit_runs", 0) > 0
-                    else ""
-                )
+                extra_parts = [
+                    f"{field}={arm_data[field]}"
+                    for field in ("unknown_audit_runs", "audit_gap_runs", "missing_result_runs")
+                    if arm_data.get(field, 0) > 0
+                ]
+                extra_suffix = f" {' '.join(extra_parts)}" if extra_parts else ""
                 lines.append(
                     f"  {arm}: false_passes={fp['numerator']}/{fp['denominator']} ({_fmt_num(fp['rate'])}) "
                     f"false_failures={ff['numerator']}/{ff['denominator']} ({_fmt_num(ff['rate'])}) "
                     f"unlabelled_runs={ur['numerator']}/{ur['denominator']} "
-                    f"unlabelled_scenarios={us['numerator']}/{us['denominator']}{unknown_suffix}"
+                    f"unlabelled_scenarios={us['numerator']}/{us['denominator']}{extra_suffix}"
                 )
         if attr["comparison"] is not None:
             comp = attr["comparison"]
