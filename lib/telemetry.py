@@ -122,8 +122,9 @@ telemetry mode, a private, normalized stream.jsonl beside events.jsonl
 stores replay events (assistant, thinking, tool_start, tool_end, plan,
 subagent, error, browser, steer), with a sequence and timestamp. Text previews are scrubbed before
 being clipped to 4096 UTF-8 bytes; an assistant message is scrubbed whole and then clipped at 32 KiB
-instead, and a clipped one says `cut: true`. One longer than 64 Ki characters once its long whitespace runs are
-squeezed (`Scrubber.squeeze`, which never changes the scrubbed text) is hidden whole. A browser event's URL keeps only its
+instead, and a clipped one says `cut: true`. One longer than a line the stream reads (1 Mi characters) once
+its long whitespace runs are squeezed (`Scrubber.squeeze`, which never changes the scrubbed text) is hidden
+whole. A browser event's URL keeps only its
 scheme, host, port and path (`scrub_url`). Prompts, raw tool arguments and the
 worker environment report are excluded. Like the raw log it is capped at
 20 MiB per generation with one backup; only its directory is stored in the
@@ -205,9 +206,9 @@ REPLAY_LOG_NAME = "stream.jsonl"
 REPLAY_ROOT_ENV = "ORCH_REPLAY_ROOT"
 PREVIEW_BYTES = 4096
 ASSISTANT_TEXT_BYTES = 32 * 1024
-ASSISTANT_SCAN_CHARS = 2 * ASSISTANT_TEXT_BYTES
 MAX_LOG_BYTES = 20 * 1024 * 1024
 MAX_LINE_BYTES = 1024 * 1024
+ASSISTANT_SCAN_CHARS = MAX_LINE_BYTES
 RECENT_STEPS = 20
 MAX_TOOL_TYPES = 40
 LABEL_LIMIT = 40
@@ -1731,7 +1732,7 @@ class Replay:
         self._check_space_run()
         if key in self.pending or text:
             before = self.pending.get(key, "")
-            if snapshot and before is not None and self.scrub.squeeze(text).startswith(before):
+            if snapshot and before is not None and self._extends(before, text):
                 before = ""
             if key not in self.pending and len(self.pending) >= MAX_TRACKED:
                 self.pending.clear()
@@ -1801,6 +1802,18 @@ class Replay:
         self.pending.clear()
         self.thinking_pending.clear()
         self._thinking_closed.clear()
+
+    def _extends(self, before: str, text: str) -> bool:
+        """Whether `text` starts with the message squeezed into `before`. Its trailing whitespace run may go on in
+        `text`, and squeezed that longer run keeps only its first `space_run + 1` characters."""
+        head = before.rstrip()
+        squeezed = self.scrub.squeeze(text)
+        if not squeezed.startswith(head):
+            return False
+        tail, rest = before[len(head) :], squeezed[len(head) :]
+        run = rest[: len(rest) - len(rest.lstrip())]
+        keep = self.scrub.space_run
+        return run.startswith(tail) or (len(run) == 2 * keep + 1 and run.startswith(tail[: keep + 1]))
 
     def _squeeze_onto(self, before: str, text: str) -> str:
         """`squeeze(before + text)`, rescanning only the whitespace that ends the already squeezed `before`."""

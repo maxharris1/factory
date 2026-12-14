@@ -121,9 +121,14 @@ def test_the_byte_limit_and_cut_apply_to_the_scrubbed_text(tmp_path: Path, harne
     assert solid["cut"] is True
 
 
-def test_a_message_too_long_to_scrub_whole_is_hidden_and_marked(tmp_path: Path) -> None:
-    text = "a " * telemetry.ASSISTANT_SCAN_CHARS
-    [event] = _assistants(tmp_path, "codex", text)
+def test_a_message_streamed_past_the_longest_line_is_hidden_and_marked(tmp_path: Path) -> None:
+    assert telemetry.ASSISTANT_SCAN_CHARS == telemetry.MAX_LINE_BYTES
+    session, _, _, _ = _session(tmp_path)
+    chunk = "a " * 50_000
+    deltas = [_assistant(chunk, delta=True)] * (telemetry.ASSISTANT_SCAN_CHARS // len(chunk) + 1)
+    session.consume(io.BytesIO(_stream(*deltas)))
+    session.finish(0)
+    [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
     assert event["text"] == telemetry.HIDDEN
     assert event["cut"] is True
 
@@ -187,3 +192,52 @@ def test_a_message_squeezed_before_a_spaced_secret_is_learned_is_hidden(tmp_path
     replay.assistant(0.0, "assistant", "pineapple", done=True)
     [event] = [json.loads(line) for line in path.read_text().splitlines()]
     assert event["text"] == telemetry.HIDDEN
+
+
+def _streamed(tmp_path: Path, stream: str, text: str, environ) -> dict:
+    if stream != "claude-deltas":
+        [event] = _assistants(tmp_path, stream, text, environ=environ)
+        return event
+    session, _, _, _ = _session(tmp_path, environ=environ)
+    chunks = [text[index : index + 1000] for index in range(0, len(text), 1000)]
+    session.consume(io.BytesIO(_stream(*(_assistant(chunk, delta=True) for chunk in chunks))))
+    session.finish(0)
+    [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
+    return event
+
+
+@pytest.mark.parametrize("stream", ["claude", "codex", "claude-deltas"])
+def test_padding_beside_a_spaced_secret_is_decided_by_the_scrubbed_text(tmp_path: Path, stream: str) -> None:
+    environ = {"DEPLOY_SECRET": "violet" + " " * 4 + "pineapple"}
+    whole = _streamed(tmp_path / "whole", stream, ("hello" + " " * 9) * 5000, environ)
+    assert whole == {**whole, "text": " ".join(["hello"] * 5000)}
+    assert "cut" not in whole
+    long = _streamed(tmp_path / "long", stream, ("hello" + " " * 9) * 70_000, environ)
+    assert long["text"] == " ".join(["hello"] * 70_000)[: telemetry.ASSISTANT_TEXT_BYTES]
+    assert long["cut"] is True
+
+
+@pytest.mark.parametrize("harness", ["claude", "cursor"])
+@pytest.mark.parametrize(
+    "start, rest",
+    [("a" * 15_000 + " " * 3, "\n" + "b" * 4996), ("Start ", "\nend"), ("x" + " " * 20, "\t\ty"), ("x  ", "y")],
+)
+def test_a_snapshot_after_its_own_delta_replaces_it(tmp_path: Path, harness: str, start: str, rest: str) -> None:
+    session, _, _, _ = _session(tmp_path, harness=harness, environ={"DEPLOY_SECRET": "violet pineapple"})
+    session.consume(io.BytesIO(_stream(_assistant(start, delta=True), _assistant(start + rest))))
+    session.finish(0)
+    [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
+    assert event == {**event, "text": " ".join((start + rest).split())}
+    assert "cut" not in event
+
+
+@pytest.mark.parametrize(
+    "start, snapshot",
+    [("x" + " " * 2, "x \ty"), ("x" + " " * 3, "x" + " " * 2 + "y")],
+)
+def test_a_snapshot_that_does_not_extend_the_delta_is_appended(tmp_path: Path, start: str, snapshot: str) -> None:
+    session, _, _, _ = _session(tmp_path, environ={"DEPLOY_SECRET": "violet pineapple"})
+    session.consume(io.BytesIO(_stream(_assistant(start, delta=True), _assistant(snapshot))))
+    session.finish(0)
+    [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
+    assert event["text"] == " ".join((start + snapshot).split())
