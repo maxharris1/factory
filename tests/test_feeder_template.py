@@ -2146,3 +2146,24 @@ def test_parse_intake_reads_goal_section() -> None:
     assert parsed.criteria == ("It works.",)
     assert parsed.out_of_scope == ("Production snapshots.",)
     assert parse_intake(body(), ()).goal == ()
+
+
+ROUTED_FACTORY_MD = UI_QA_FACTORY_MD.replace("review:\n", "routing:\n  budget: medium\nreview:\n", 1)
+
+
+def test_a_routed_brief_names_no_worker_as_assigned() -> None:
+    text = body(criteria=("- [ ] It works.",), extra="Type: bug-fix")
+    brief = _render_ui_brief(text, factory_text=ROUTED_FACTORY_MD)
+    head = brief.split("### Ticket")[0]
+    assert "Builder:" not in head
+    assert "- Workers: the `medium` routing budget picks the builder and reviewer at dispatch" in head
+    assert "- Risk: low" in head
+    assert "- Type: bug-fix" in head
+    assert "- PR: #501 on branch `factory/issue-7` off `main`" in head
+    assert "### Acceptance criteria\n- It works." in head
+
+
+def test_a_fixed_brief_keeps_the_default_pair() -> None:
+    head = _render_ui_brief(body()).split("### Ticket")[0]
+    assert "\n- Builder: claude; reviewer: codex\n" in head
+    assert "- Workers:" not in head

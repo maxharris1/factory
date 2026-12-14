@@ -52,7 +52,7 @@
 .mc-rp-metric{font-size:15px;color:var(--text);overflow-wrap:anywhere}
 .mc-rp-mf{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);color:var(--text-2)}
 .mc-rp-mf>span{min-width:0;overflow-wrap:anywhere}
-.mc-rp-mf>b{flex:0 0 auto;color:var(--text);font-variant-numeric:tabular-nums;text-align:right}
+.mc-rp-mf>b{min-width:0;overflow-wrap:anywhere;color:var(--text);font-variant-numeric:tabular-nums;text-align:right}
 .mc-rp-dsub{margin:14px 0 6px;font:500 11px/1.4 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
 .mc-rp-g6{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,.7fr) minmax(0,1.5fr) minmax(0,1.5fr) minmax(0,1.3fr) minmax(0,1.9fr);gap:0 12px;padding:7px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums;text-align:right}
 .mc-rp-g9{display:grid;grid-template-columns:minmax(0,.6fr) minmax(0,.7fr) minmax(0,1.8fr) minmax(0,.7fr) minmax(0,.5fr) minmax(0,.5fr) minmax(0,.8fr) minmax(0,.7fr) minmax(0,1.2fr);gap:0 12px;padding:7px 0;border-top:1px solid var(--line);font:12px/1.5 var(--mono);font-variant-numeric:tabular-nums;text-align:right}

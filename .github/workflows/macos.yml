@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   macos:
-    runs-on: [self-hosted, macOS, factory-mac]
+    runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - name: Runner identity
