@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -14,15 +16,24 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lib.followups import split_parent  # noqa: E402
-from lib.pr_title import github_source  # noqa: E402
-
 REPO = "maxharris1/factory"
 CARRY = {4972, 4973, 4974, 4975}
 START = 4862
 LAST_ORIGINAL = 4971
-INTERVAL = timedelta(hours=2)
+INTERVAL = timedelta(hours=1)
+GRACE = timedelta(minutes=30)
+FALLBACK_EPOCH = datetime(1970, 1, 1, 0, 17, tzinfo=timezone.utc) + GRACE
+BURST_COOLDOWN = timedelta(minutes=45)
+STALE_PR = timedelta(hours=2)
+PENDING_STATUSES = frozenset({"queued", "waiting", "pending"})
+AUDIT_RUNS_PATH = "actions/workflows/v2-rollout.yml/runs?per_page=100"
 Row = dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Delivery:
+    gap: str | None
+    scan: bool
 
 
 def _read(path: str) -> Any:
@@ -54,14 +65,124 @@ def _time(stamp: str) -> datetime:
     return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
 
 
-def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tuple[list[str], list[str]]:
-    alerts = []
-    originals = set(range(START, LAST_ORIGINAL + 1))
-    cohort = originals | CARRY
-    absent = cohort.difference(rows)
-    if absent:
-        alerts.append(f"Missing {len(absent)} original or carried records. Check scan coverage.")
-    cohort.intersection_update(rows)
+def _audit_history() -> list[Row]:
+    history = []
+    for page in range(1, 6):
+        path = AUDIT_RUNS_PATH if page == 1 else f"{AUDIT_RUNS_PATH}&page={page}"
+        batch = _read(path)["workflow_runs"]
+        history.extend(batch)
+        if len(batch) < 100 or sum(r["event"] == "schedule" for r in history) >= 2:
+            break
+        if _time(history[0]["created_at"]) - _time(history[-1]["created_at"]) >= timedelta(hours=4):
+            break
+    return history
+
+
+def _closed_pulls(start: datetime) -> list[Row]:
+    pulls = []
+    for page in range(1, 51):
+        batch = _read(f"pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
+        pulls.extend(batch)
+        if len(batch) < 100 or _time(batch[-1]["updated_at"]) < start:
+            return pulls
+    raise ValueError("Closed PRs in the last hour exceed the scan window.")
+
+
+def _same_id(left: Any, right: Any) -> bool:
+    return left is not None and right is not None and str(left) == str(right)
+
+
+def _is_earlier(row: Row, created: datetime, self_created: datetime, self_id: int | str | None) -> bool:
+    if created != self_created:
+        return created < self_created
+    row_id = row.get("id")
+    if row_id is None or self_id is None:
+        return False
+    try:
+        return int(row_id) < int(self_id)
+    except (TypeError, ValueError):
+        return False
+
+
+def _slot(created: datetime) -> int:
+    return (created - FALLBACK_EPOCH) // INTERVAL
+
+
+def _fallback_due(created: datetime, last_scan: datetime | None) -> bool:
+    return last_scan is None or (_slot(created) > _slot(last_scan) and created - last_scan >= BURST_COOLDOWN)
+
+
+def delivery(
+    history: list[Row],
+    now: datetime,
+    self_id: int | str | None = None,
+    *,
+    event: str | None = None,
+) -> Delivery:
+    self_row = next((r for r in history if _same_id(r.get("id"), self_id)), None)
+    self_event = event if event is not None else (self_row.get("event", "push") if self_row else "push")
+    self_created = _time(self_row["created_at"]) if self_row and self_row.get("created_at") else now
+
+    window = INTERVAL + GRACE
+    receipts = sorted(
+        (_time(r["created_at"]) for r in history if r.get("event") == "schedule" and r.get("created_at")),
+        reverse=True,
+    )
+    if not receipts:
+        gap: str | None = f"Scheduled audit missing: no scheduled receipt in the latest {len(history)} runs."
+    elif now - receipts[0] > window:
+        missed = max(1, int((now - receipts[0]) // INTERVAL))
+        unit = "slot" if missed == 1 else "slots"
+        gap = f"Scheduled audit missing: last receipt {receipts[0]:%Y-%m-%d %H:%M UTC}, ~{missed} {unit} missed."
+    elif len(receipts) < 2:
+        gap = (
+            f"Scheduled audit recovering: last receipt {receipts[0]:%Y-%m-%d %H:%M UTC}; "
+            "awaiting a second consecutive scheduled receipt."
+        )
+    elif receipts[0] - receipts[1] > window:
+        gap = (
+            f"Scheduled audit recovering: last receipt {receipts[0]:%Y-%m-%d %H:%M UTC} "
+            f"followed a gap since {receipts[1]:%Y-%m-%d %H:%M UTC}; "
+            "awaiting a second consecutive scheduled receipt."
+        )
+    else:
+        gap = None
+
+    if self_event != "push":
+        return Delivery(gap=gap, scan=True)
+    if gap is None or (receipts and self_created - receipts[0] <= window):
+        return Delivery(gap=gap, scan=False)
+
+    floor = receipts[0] + window if receipts else None
+
+    prior_pushes = sorted(
+        t
+        for r in history
+        if r.get("event") == "push"
+        and not _same_id(r.get("id"), self_id)
+        and r.get("conclusion") != "cancelled"
+        and r.get("status") not in PENDING_STATUSES
+        and r.get("created_at")
+        and _is_earlier(r, (t := _time(r["created_at"])), self_created, self_id)
+        and (floor is None or t > floor)
+    )
+    if floor is None and prior_pushes:
+        oldest_slot = _slot(prior_pushes[0])
+        if _slot(self_created) - oldest_slot >= 2:
+            prior_pushes = [t for t in prior_pushes if _slot(t) > oldest_slot]
+
+    last_scan: datetime | None = None
+    for created in prior_pushes:
+        if _fallback_due(created, last_scan):
+            last_scan = created
+    return Delivery(gap=gap, scan=_fallback_due(self_created, last_scan))
+
+
+def members(rows: dict[int, Row]) -> tuple[set[int], dict[int, int]]:
+    """V2 cohort issue numbers present in rows, and each split child's parent."""
+    from lib.followups import split_parent
+
+    cohort = (set(range(START, LAST_ORIGINAL + 1)) | CARRY).intersection(rows)
     children = {}
     for number in sorted(rows):
         item = rows[number]
@@ -73,6 +194,19 @@ def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tu
             cohort.add(number)
         if "factory:v2" in _names(item):
             cohort.add(number)
+    return cohort, children
+
+
+def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tuple[list[str], list[str]]:
+    from lib.pr_title import github_source
+
+    alerts = []
+    originals = set(range(START, LAST_ORIGINAL + 1))
+    cohort = originals | CARRY
+    absent = cohort.difference(rows)
+    if absent:
+        alerts.append(f"Missing {len(absent)} original or carried records. Check scan coverage.")
+    cohort, children = members(rows)
     counts = [0, 0, 0, 0]
     for number in sorted(cohort):
         item = rows[number]
@@ -102,7 +236,7 @@ def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tu
         elif item["state"] == "open":
             active += 1
             age = now - _time(item["updated_at"])
-            if age > INTERVAL:
+            if age > STALE_PR:
                 alerts.append(f"PR #{number} quiet for over two hours. Inspect job status.")
             elif age > timedelta(minutes=15) and not any(s.startswith("orch:state/") for s in _names(item)):
                 alerts.append(f"PR #{number} has no visible workflow state after 15 minutes.")
@@ -135,21 +269,72 @@ def assess(rows: dict[int, Row], runs: list[Row], tip: str, now: datetime) -> tu
     return facts, alerts
 
 
-def main() -> None:
-    now = datetime.now(timezone.utc)
+def _write_output(key: str, value: str) -> None:
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    with Path(path).open("a", encoding="utf-8") as handle:
+        handle.write(f"{key}={value}\n")
+
+
+def decide(now: datetime | None = None) -> int:
+    event = os.environ.get("GITHUB_EVENT_NAME") or "push"
+    if event != "push":
+        _write_output("scan", "true")
+        print("scan=true")
+        return 0
+    now = now or datetime.now(timezone.utc)
+    history = _audit_history()
+    result = delivery(history, now, os.environ.get("GITHUB_RUN_ID") or None, event=event)
+    value = "true" if result.scan else "false"
+    _write_output("scan", value)
+    print(f"scan={value}")
+    return 0
+
+
+def report(now: datetime | None = None) -> int:
+    from scripts import v2_flow
+
+    now = now or datetime.now(timezone.utc)
+    history = _audit_history()
+    event = os.environ.get("GITHUB_EVENT_NAME") or None
+    run_id = os.environ.get("GITHUB_RUN_ID") or None
+    result = delivery(history, now, run_id, event=event)
     rows = _recent()
     tip = _read("commits/main")["sha"]
     runs = _read("actions/workflows/main.yml/runs?branch=main&per_page=100")["workflow_runs"]
     facts, alerts = assess(rows, runs, tip, now)
+    all_alerts = ([result.gap] if result.gap else []) + alerts
+    cutoff = now.replace(minute=0, second=0, microsecond=0)
+    pulls = _closed_pulls(cutoff - v2_flow.WINDOW)
+    flow = v2_flow.report(rows, runs, tip, cutoff, pulls)
+
     print(f"## Factory V2 at {now:%Y-%m-%d %H:%M UTC}\n")
+    if run_id:
+        server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+        repo = os.environ.get("GITHUB_REPOSITORY", REPO)
+        print(f"Run: {server}/{repo}/actions/runs/{run_id}\n")
     for fact in facts:
         print("- " + fact)
     print("\n### Inspect\n")
-    for alert in alerts or ["No exceptions in these checks."]:
+    for alert in all_alerts or ["No exceptions in these checks."]:
         print("- " + alert)
-    if alerts:
-        raise SystemExit(1)
+    print("\n" + flow, end="")
+    print(f"\nReport completed with {len(all_alerts)} exceptions.")
+    _write_output("exceptions", str(len(all_alerts)))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    command = args[0] if args else "report"
+    if len(args) > 1 or command not in {"decide", "report"}:
+        print("usage: v2_rollout.py [decide|report]", file=sys.stderr)
+        return 2
+    if command == "decide":
+        return decide()
+    return report()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

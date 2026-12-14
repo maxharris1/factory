@@ -38,6 +38,7 @@ from lib.evidence.findings import Finding, FindingsEvidence, findings_evidence
 from lib.evidence.receipt import EvidenceReceipt
 from lib.factory_md import parse_factory_context
 from lib.handoff import parse_comment
+from lib.handoff_marker import handoff_marker
 from lib.handoff_check import (
     Expected,
     FixDelta as HandoffFixDelta,
@@ -1073,3 +1074,293 @@ def test_ready_guidance_and_renderer_satisfy_handoff_validator_without_delta(tmp
         check=False,
     )
     assert check.returncode == 0, check.stdout + check.stderr
+
+
+PYTEST_OUTPUT = "\n".join(
+    [
+        "============================= test session starts ==============================",
+        "collected 14 items",
+        "",
+        "tests/test_compact_handoffs.py ..............                            [100%]",
+        "",
+        "============================== 14 passed in 1.84s ==============================",
+    ]
+)
+PYTEST_COMMAND = "env -u ORCH_DB python -m pytest -q tests/test_compact_handoffs.py"
+
+
+def _multi_round_comments(*, legacy: bool) -> list[tuple[str, str]]:
+    snap = _snapshot()
+    fresh = _receipt(snap, tested_head=HEAD_2, req_index=0, object_key="tests/ac1.txt")
+
+    def full_proofs() -> tuple[ReadyProofEntry, ...]:
+        return (
+            ReadyProofEntry(id="ac-1", command=PYTEST_COMMAND, output=PYTEST_OUTPUT),
+            ReadyProofEntry(id="ac-2", command=PYTEST_COMMAND, output=PYTEST_OUTPUT),
+        )
+
+    def followup_proofs(link: str) -> tuple[ReadyProofEntry, ...]:
+        if legacy:
+            return full_proofs()
+        return (
+            ReadyProofEntry(id="ac-1", command=PYTEST_COMMAND, output=PYTEST_OUTPUT, link=link),
+            ReadyProofEntry(id="ac-2", same_as="ac-1"),
+        )
+
+    def unchanged(ac: str, url: str) -> CriterionVerdict:
+        evidence = "Unchanged pass" if not legacy else f"Re-ran `{PYTEST_COMMAND}` at the new head: 14 passed in 1.84s"
+        return CriterionVerdict(ac, "met", "review", evidence, proof_url=url)
+
+    ready_r1 = render_ready_handoff(
+        bot="claude-bot", head=HEAD_1, summary="Added compact renderers.", proofs=full_proofs(), legacy=legacy
+    )
+    verdict_r1 = render_verdict_handoff(
+        bot="codex-bot",
+        round_text="1/3",
+        head=HEAD_1,
+        ac="unmet",
+        verdict="REVISE",
+        risk="low",
+        criteria=(
+            CriterionVerdict("ac-1", "met", "review", f"Ran `{PYTEST_COMMAND}`: 14 passed in 1.84s"),
+            CriterionVerdict("ac-2", "unmet", "review", "Replay test missing"),
+        ),
+        findings=(
+            VerdictFinding("f-1", "blocking", "Missing replay test", rule="replay reconstructs obligations"),
+        ),
+        changed_lines=120,
+        plan_estimate=245,
+        legacy=legacy,
+    )
+    fix_r2 = render_fix_handoff(
+        bot="claude-bot",
+        head=HEAD_2,
+        summary="Added the replay test for f-1.",
+        proofs=followup_proofs(READY_URL_1),
+        fixes=(
+            HandoffFixDelta(
+                finding="f-1",
+                change="Added replay test",
+                result="pass",
+                evidence_revision=HEAD_2,
+                receipts=(fresh.object_key,),
+                intent_revision=snap.revision,
+            ),
+        ),
+        receipts=(fresh,),
+        intent_revision=snap.revision,
+        legacy=legacy,
+    )
+    verdict_r2 = render_verdict_handoff(
+        bot="codex-bot",
+        round_text="2/3",
+        head=HEAD_2,
+        ac="unmet",
+        verdict="REVISE",
+        risk="low",
+        criteria=(unchanged("ac-1", READY_URL_1), CriterionVerdict("ac-2", "unmet", "review", "Replay misses findings")),
+        findings=(
+            VerdictFinding("f-1", "closed", "Replay test added", url=READY_URL_1),
+            VerdictFinding("f-2", "blocking", "Replay misses findings", rule="replay reconstructs obligations", url=VERDICT_URL_2),
+        ),
+        changed_lines=135,
+        plan_estimate=245,
+        legacy=legacy,
+    )
+    fix_r3 = render_fix_handoff(
+        bot="claude-bot",
+        head=HEAD_2,
+        summary="Replay now reconstructs open findings.",
+        proofs=followup_proofs(VERDICT_URL_2),
+        legacy=legacy,
+    )
+    verdict_r3 = render_verdict_handoff(
+        bot="codex-bot",
+        round_text="3/3",
+        head=HEAD_2,
+        ac="met",
+        verdict="APPROVE",
+        risk="low",
+        criteria=(unchanged("ac-1", READY_URL_1), unchanged("ac-2", VERDICT_URL_2)),
+        findings=(VerdictFinding("f-2", "closed", "Replay reconstructs findings", url=VERDICT_URL_2),),
+        changed_lines=150,
+        plan_estimate=245,
+        legacy=legacy,
+    )
+    return [
+        ("1", ready_r1),
+        ("1", verdict_r1),
+        ("2", fix_r2),
+        ("2", verdict_r2),
+        ("3", fix_r3),
+        ("3", verdict_r3),
+    ]
+
+
+def _round_bytes(comments: list[tuple[str, str]], *, without_delta: bool = False) -> dict[str, int]:
+    totals: dict[str, int] = {}
+    for round_no, body in comments:
+        if without_delta:
+            body = body.split("\n\n## Handoff delta\n")[0]
+        totals[round_no] = totals.get(round_no, 0) + len(body.encode("utf-8"))
+    return totals
+
+
+def test_multi_round_comment_bytes_compact_vs_legacy() -> None:
+    compact_comments = _multi_round_comments(legacy=False)
+    compact = _round_bytes(compact_comments)
+    without_delta = _round_bytes(compact_comments, without_delta=True)
+    legacy = _round_bytes(_multi_round_comments(legacy=True))
+
+    print("\nround  compact  compact-without-delta  legacy")
+    for r in compact:
+        print(f"{r:>5}  {compact[r]:>7}  {without_delta[r]:>21}  {legacy[r]:>6}")
+    print(f"total  {sum(compact.values()):>7}  {sum(without_delta.values()):>21}  {sum(legacy.values()):>6}")
+
+    assert compact["1"] == legacy["1"]
+    assert all(without_delta[r] < legacy[r] for r in ("2", "3"))
+    assert compact["3"] < legacy["3"]
+    assert compact["2"] > without_delta["2"]
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["compact", "legacy"])
+def test_existing_parsers_accept_compact_and_legacy_handoffs(legacy: bool) -> None:
+    snap = _snapshot()
+    comments = _multi_round_comments(legacy=legacy)
+    receipt_ctx = ReceiptContext(
+        snapshot=snap,
+        head=HEAD_2,
+        fetch=lambda key: ARTIFACT_BYTES if key == "tests/ac1.txt" else None,
+        now=1_900_000_000,
+    )
+    proof = (Required("ac-1", "review"), Required("ac-2", "review"))
+    for index, (round_no, body) in enumerate(comments):
+        fields = parse_comment(body).as_dict()
+        if fields["kind"] == "ready":
+            assert fields["from"] == "claude-bot"
+            expected = Expected(
+                repo="owner/repo", pr=42, branch="factory/issue-5287", bot="claude-bot",
+                role="builder", kind="ready", head=None, round=None, proof=proof,
+            )
+            context = receipt_ctx if "## Handoff delta" in body else None
+        else:
+            assert fields["from"] == "codex-bot"
+            assert fields["round"] == f"{round_no}/3"
+            prior = ("f-1",) if round_no == "2" else ("f-2",) if round_no == "3" else ()
+            expected = Expected(
+                repo="owner/repo", pr=42, branch="factory/issue-5287", bot="codex-bot",
+                role="reviewer", kind="verdict", head=fields["head"], round=fields["round"],
+                criteria=("ac-1", "ac-2"), prior_findings=prior,
+            )
+            context = None
+        assert body_problems(expected, body, receipt_context=context) == [], (index, body)
+        if legacy:
+            assert "## Handoff delta" not in body
+            assert "https://" not in body
+
+
+def test_legacy_ready_handoff_refuses_shared_proof_run() -> None:
+    with pytest.raises(ValueError):
+        render_ready_handoff(
+            bot="claude-bot",
+            head=HEAD_1,
+            summary="s",
+            proofs=(ReadyProofEntry(id="ac-1", command="true", output="ok"), ReadyProofEntry(id="ac-2", same_as="ac-1")),
+            legacy=True,
+        )
+
+
+def _waiting_job_detail(action: str, role_ctx_record: dict | None, **flags: object) -> dict[str, object]:
+    extra: dict[str, object] = {
+        "build": {"gitBranchName": "factory/issue-5287", "proof": [{"id": "ac-1", "kind": "review", "journeys": []}]},
+        "fix": {"instruction": VERDICT_URL_1, "round": "2/3", "evidence": _evidence()},
+        "review": {"round": "2/3", "risk": "low", "evidence": _evidence()},
+    }[action]
+    if role_ctx_record is not None:
+        extra["role_context"] = role_ctx_record
+    extra.update(flags)
+    return extra
+
+
+def _valid_role_context(action: str) -> dict:
+    snap = _snapshot()
+    fresh = _receipt(snap, tested_head=HEAD_2, req_index=0, object_key="tests/ac1.txt")
+    facts = {
+        "build": CanonicalFacts(
+            intent=snap,
+            receipts=(fresh,),
+            obligations=BuilderObligations(
+                branch="factory/issue-5287", base_branch="main", start_head=HEAD_2,
+                proof=(ProofObligation("ac-1", "review"),),
+            ),
+        ),
+        "fix": CanonicalFacts(intent=snap, receipts=(fresh,), fix_delta=FixDelta(head=HEAD_2, round="2/3")),
+        "review": CanonicalFacts(
+            intent=snap,
+            receipts=(fresh,),
+            review_target=ReviewTarget(head=HEAD_2, base_branch="main", round="2/3", changed_lines=48),
+        ),
+    }[action]
+    return role_context.to_record(build_role_context(action, facts))
+
+
+WAITING = [("build", "claude", "claude-bot"), ("fix", "claude", "claude-bot"), ("review", "codex", "codex-bot")]
+
+
+def _is_compact(action: str, brief: str) -> bool:
+    if action == "review":
+        return "Prior proof receipts" in brief and "link prior proof URLs for unchanged passes" in brief
+    return "Prior proof receipts" in brief and "Follow-up handoff format" in brief
+
+
+@pytest.mark.parametrize(("action", "recipient", "bot"), WAITING)
+@pytest.mark.parametrize(
+    ("case", "flags", "with_ctx", "compact"),
+    [
+        ("queued-before-compact", {}, False, False),
+        ("explicit-legacy", {"legacy_handoff": True}, True, False),
+        ("control", {}, True, True),
+        ("truthy-string-is-not-legacy", {"legacy_handoff": "yes"}, True, True),
+        ("one-is-not-legacy", {"legacy_handoff": 1}, True, True),
+        ("false-is-not-legacy", {"legacy_handoff": False}, True, True),
+    ],
+)
+def test_waiting_jobs_render_legacy_brief(
+    action: str, recipient: str, bot: str, case: str, flags: dict, with_ctx: bool, compact: bool
+) -> None:
+    detail = _waiting_job_detail(action, _valid_role_context(action) if with_ctx else None, **flags)
+    job = _job(action, recipient, 1, HEAD_2, detail)
+    brief = render_brief(job, bot=bot, context=_context_factory(), factory_root="/srv/orch/factory")
+
+    assert "## Goal" in brief
+    assert _is_compact(action, brief) is compact, case
+    if not compact:
+        assert "Follow-up handoff format" not in brief
+        assert "Prior proof receipts" not in brief
+
+    if action == "review":
+        facts = {"head": HEAD_2, "risk": "low", "round": "2/3", "round_number": 2, "followup_from": None, "block_on": "any-failure", "qa_evidence_check": False}
+        _, example = review_handoff(bot, facts, detail)
+        assert ("link prior proof URLs" in example) is compact
+    else:
+        _, example = ready_handoff(bot, detail)
+        assert (example == "What changed, the Proof above, and anything left open.") is not compact
+
+
+@pytest.mark.parametrize(("action", "recipient", "bot"), WAITING)
+@pytest.mark.parametrize("legacy", [False, True], ids=["compact", "legacy"])
+def test_remote_completion_marker_survives_compact_and_legacy_briefs(
+    action: str, recipient: str, bot: str, legacy: bool
+) -> None:
+    flags = {"legacy_handoff": True} if legacy else {}
+    job = _job(action, recipient, 1, HEAD_2, _waiting_job_detail(action, _valid_role_context(action), **flags))
+    brief = render_brief(
+        job, bot=bot, context=_context_factory(), factory_root="/srv/orch/factory", remote_device="pc"
+    )
+    assert _is_compact(action, brief) is not legacy
+    assert "ORCH-HANDOFF: <comment-id>" in brief
+    assert "ORCH-HANDOFF: failed" in brief
+
+    _, body = _multi_round_comments(legacy=legacy)[2]
+    transcript = f"Posted the handoff.\n\n{body}\nORCH-HANDOFF: 123456\n"
+    assert handoff_marker(transcript) == "123456"
