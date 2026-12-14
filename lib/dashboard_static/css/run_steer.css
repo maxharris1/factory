@@ -2,7 +2,12 @@
 .rv-controls{margin-left:auto}
 .rv-controls button{min-height:32px;padding:0 12px;border:1px solid var(--line-hi);background:var(--field);
 color:var(--text);font:500 13px var(--mono);cursor:pointer}
+.rv-controls .rv-toggle[aria-pressed="true"]{border-color:currentColor;color:var(--ok)}
 .rv-controls .rv-stop{border-color:currentColor;color:var(--bad)}
+.rv-confirm{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px 12px;padding:4px 8px;
+background:var(--bg);box-shadow:inset 0 0 0 1px var(--bad)}
+.rv-confirm[hidden]{display:none}
+.rv-confirm-text{color:var(--text);font:13px/1.4 var(--sans)}
 .rv-result,.rv-reason{color:var(--text-2);font:13px/1.4 var(--mono);overflow-wrap:anywhere}
 .rv-result:empty{display:none}
 .rv-composer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;border-top:1px solid var(--line);padding-top:10px}
