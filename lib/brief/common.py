@@ -96,6 +96,7 @@ class TicketText:
     claims: tuple[TicketClaim, ...] = ()
     claims_source: str | None = None
     qa_criteria: tuple[str, ...] | None = None
+    claims_references: str | None = None
 
 
 def _resolve_source_url(
@@ -209,6 +210,8 @@ def ticket_texts(detail: dict[str, object], repo: str | None, pr: int | None) ->
         claims_source = criteria_source
     else:
         claims, claims_source = (), None
+    raw_refs = detail.get("criteria_references")
+    claims_references = raw_refs if isinstance(raw_refs, str) else None
     return TicketText(
         brief=quoted,
         brief_source=brief_source,
@@ -218,6 +221,7 @@ def ticket_texts(detail: dict[str, object], repo: str | None, pr: int | None) ->
         claims=claims,
         claims_source=claims_source,
         qa_criteria=qa_criteria,
+        claims_references=claims_references,
     )
 
 

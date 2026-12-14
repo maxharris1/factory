@@ -992,3 +992,218 @@ def test_4454_fenced_blank_lines_before_criteria_are_preserved(tmp_path, role: s
     assert ticket_sec is not None
     assert "foo\n\n\nbar" in ticket_sec
     assert "Source disagreement:" not in ticket_sec
+
+
+@pytest.mark.parametrize("role", ["plan", "build", "fix", "review"])
+def test_4454_divergent_reference_target_is_surfaced_in_all_roles(tmp_path, role: str) -> None:
+    from tests.test_brief_review_evidence import fences, section
+
+    body_with_ref = BODY_4454.replace(
+        CLAIMS_4454[1][2], "Follow [the spec][spec]."
+    ).replace(
+        "\n## Out of scope\n",
+        "\n[spec]: https://example.org/design/v2\n\n## Out of scope\n",
+    )
+    rendered, _ = _fixture_4454_roles(
+        tmp_path,
+        issue_body=body_with_ref,
+        feeder_body=body_with_ref.replace("/design/v2", "/design/v1"),
+    )
+    brief, _ = rendered[role]
+    ticket_sec = section(brief, "Ticket")
+    assert ticket_sec is not None
+    assert "Source disagreement:" in ticket_sec, role
+    assert BRIEF_4454_URL in ticket_sec, role
+    assert ISSUE_4454_URL in ticket_sec, role
+    quoted = "\n".join(body for _, body in fences(ticket_sec))
+    assert "https://example.org/design/v1" in quoted, role
+    assert "https://example.org/design/v2" in quoted, role
+    assert quoted.count("Follow [the spec][spec].") == 2, role
+
+
+@pytest.mark.parametrize("role", ["plan", "build", "fix", "review"])
+def test_4454_divergent_reference_outside_criteria_and_missing_definition(tmp_path, role: str) -> None:
+    from tests.test_brief_review_evidence import fences, section
+
+    base_with_ref = BODY_4454.replace(CLAIMS_4454[1][2], "Follow [the spec][spec].")
+    issue_bottom_v2 = base_with_ref + "\n[spec]: https://example.org/design/v2\n"
+    feeder_bottom_v1 = base_with_ref + "\n[spec]: https://example.org/design/v1\n"
+
+    # Reference defined outside the Acceptance criteria section in both sources with different URLs.
+    rendered, _ = _fixture_4454_roles(tmp_path / "bottom", issue_body=issue_bottom_v2, feeder_body=feeder_bottom_v1)
+    brief, _ = rendered[role]
+    ticket_sec = section(brief, "Ticket")
+    assert ticket_sec is not None
+    assert "Source disagreement:" in ticket_sec, role
+    quoted = "\n".join(body for _, body in fences(ticket_sec))
+    assert "https://example.org/design/v1" in quoted, role
+    assert "https://example.org/design/v2" in quoted, role
+
+    # Reference defined in issue, missing in feeder.
+    rendered_missing_feeder, _ = _fixture_4454_roles(
+        tmp_path / "missing_feeder", issue_body=issue_bottom_v2, feeder_body=base_with_ref
+    )
+    ts_mf = section(rendered_missing_feeder[role][0], "Ticket")
+    assert ts_mf is not None
+    assert "Source disagreement:" in ts_mf, role
+    assert "https://example.org/design/v2" in ts_mf, role
+
+    # Reference defined in feeder, removed in issue.
+    rendered_missing_issue, _ = _fixture_4454_roles(
+        tmp_path / "missing_issue", issue_body=base_with_ref, feeder_body=feeder_bottom_v1
+    )
+    ts_mi = section(rendered_missing_issue[role][0], "Ticket")
+    assert ts_mi is not None
+    assert "Source disagreement:" in ts_mi, role
+    assert "https://example.org/design/v1" in ts_mi, role
+
+
+def test_direct_and_internal_reference_target_disagreements() -> None:
+    from lib.brief.common import TicketClaim, TicketText
+    from lib.brief.inline import divergent_brief_criteria, ticket_section
+
+    # Non-feeder brief vs criteria_text with conflicting reference targets.
+    rendered = ticket_section(
+        TicketText(
+            brief="## Goal\nShip it.\n\n## Acceptance criteria\n- Follow [the spec][spec].\n\n[spec]: https://example.org/v1\n",
+            brief_source=BRIEF_4454_URL,
+            criteria_text="## Acceptance criteria\n- Follow [the spec][spec].\n\n[spec]: https://example.org/v2\n",
+            criteria=(("ac-1", "Follow [the spec][spec]."),),
+            criteria_source=ISSUE_4454_URL,
+            claims=(TicketClaim("ac-1", "Follow [the spec][spec].", owner="review", requirement_id="req-1234567890ab"),),
+            claims_source=ISSUE_4454_URL,
+        ),
+        review=True,
+        criteria_url=ISSUE_4454_URL,
+    )
+    assert rendered is not None
+    assert "Source disagreement:" in rendered
+    assert "https://example.org/v1" in rendered
+    assert "https://example.org/v2" in rendered
+
+    # Feeder brief with internal reference conflict (header vs quoted ticket) and title mismatch.
+    internal_conflict = (
+        "### Acceptance criteria\n- Follow [the spec][spec].\n\n[spec]: https://example.org/v1\n\n"
+        "### Ticket\n```\n## Acceptance criteria\n- Follow [the spec][spec].\n\n[spec]: https://example.org/v2\n```\n"
+    )
+    claims = (TicketClaim("ac-1", "Follow [the spec][spec].", owner="review", requirement_id="req-1234567890ab"),)
+    div = divergent_brief_criteria(internal_conflict, claims, canonical_references="[spec]: https://example.org/v2")
+    assert div is not None
+    assert "https://example.org/v1" in div
+    assert "https://example.org/v2" in div
+
+    title_conflict = divergent_brief_criteria(
+        '## Acceptance criteria\n- Follow [the spec][spec].\n\n[spec]: https://example.org/v2 "Old title"\n',
+        claims,
+        canonical_references='[spec]: https://example.org/v2 "New title"',
+    )
+    assert title_conflict is not None
+    assert '"Old title"' in title_conflict
+
+
+@pytest.mark.parametrize("role", ["plan", "build", "fix", "review"])
+def test_4454_bold_acceptance_criteria_label_renders_claims_once(tmp_path, role: str) -> None:
+    from lib.eval_prompt_cost import measure_prompt
+    from tests.test_brief_review_evidence import section
+
+    bold_issue = BODY_4454.replace("## Acceptance criteria", "**Acceptance criteria**")
+    rendered, _ = _fixture_4454_roles(tmp_path / "issue_bold", issue_body=bold_issue)
+    brief, detail = rendered[role]
+    ticket_sec = section(brief, "Ticket")
+    assert ticket_sec is not None
+    assert "Source disagreement:" not in ticket_sec, role
+    reqs = detail["role_context"]["intent"]["requirements"]
+    for (ac_id, owner, _, claim_text), req in zip(CLAIMS_4454, reqs, strict=True):
+        assert brief.count(claim_text) == 1, f"{role} rendered {ac_id} {brief.count(claim_text)} times"
+        assert req["id"] in ticket_sec
+        assert f"owner: {owner}" in ticket_sec
+    assert measure_prompt(role, brief).sections["ticket"].redundant_bytes == 0
+
+    # Both issue and feeder using bold/underscore label.
+    under_body = BODY_4454.replace("## Acceptance criteria", "__Acceptance criteria__")
+    rendered_both, _ = _fixture_4454_roles(tmp_path / "both_bold", issue_body=under_body, feeder_body=under_body)
+    brief_both, _ = rendered_both[role]
+    ts_both = section(brief_both, "Ticket")
+    assert ts_both is not None
+    assert "Source disagreement:" not in ts_both, role
+    for _, _, _, claim_text in CLAIMS_4454:
+        assert brief_both.count(claim_text) == 1, role
+
+
+@pytest.mark.parametrize("role", ["plan", "build", "fix", "review"])
+def test_orchestrate_brief_comment_renders_claims_once_in_all_roles(tmp_path, role: str) -> None:
+    from dataclasses import replace
+
+    from lib.handoff import parse_comment
+    from lib.orchestrate import brief_comment as orch_brief_comment
+    from lib.queue import JobRequest
+    from tests.test_brief_review_evidence import section
+
+    context, findings = parse_factory_context(FACTORY_MD)
+    assert context is not None, findings
+    raw_orch = orch_brief_comment(
+        risk="low",
+        goal="Preserve drafts.",
+        acceptance_criteria=["Keep draft rows."],
+        likely_files=["lib/drafts.py"],
+        done_evidence="pytest tests/test_drafts.py",
+        out_of_scope=["Archive rows."],
+    )
+    bc = comment("100", raw_orch, author="grok-login", url=BRIEF_4454_URL)
+    bt = parse_comment(raw_orch).body.strip()
+    dispatcher, _ = setup(tmp_path)
+
+    def render_role(issue_body: str) -> tuple[str, dict[str, object]]:
+        snap = replace(
+            ticket(bc, head=HEAD_4454),
+            repo="maxharris1/factory",
+            ticket_id="4500",
+            pr_number=4500,
+            source_issue="#4454",
+            ticket_url=ISSUE_4454_URL,
+            issue_body=issue_body,
+            brief=BRIEF_4454_URL,
+            brief_url=BRIEF_4454_URL,
+            brief_text=bt,
+            brief_comment=bc,
+            git_branch_name="factory/issue-4454",
+        )
+        with dispatcher._connect() as conn:
+            recipient = "codex" if role == "review" else "claude"
+            head = None if role in ("plan", "build") else HEAD_4454
+            rn = 1 if role in ("fix", "review") else None
+            cap = 1 if role in ("fix", "review") else None
+            raw = dispatcher._job_detail(snap, action=role, head=head, round_number=rn, cap=cap, connection=conn)
+            req = JobRequest(snap.repo, snap.ticket_id, role, recipient, bc.id, 60, head=head, detail=raw)
+            if role in ("fix", "review"):
+                req = dispatcher._with_evidence(conn, snap, bc, req)
+            brief = render_brief(
+                job(role, recipient, head=head, raw_detail=req.detail),
+                bot=f"{recipient}-bot",
+                context=context,
+                context_ref="main",
+                factory_root=FACTORY_ROOT,
+            )
+            return brief, json.loads(req.detail or "{}")
+
+    # Empty issue body: brief is sole source; claim appears once with metadata across all four roles.
+    brief_empty, detail_empty = render_role("")
+    ts_empty = section(brief_empty, "Ticket")
+    assert ts_empty is not None
+    assert "Source disagreement:" not in ts_empty, role
+    assert brief_empty.count("Keep draft rows.") == 1, role
+    assert detail_empty["role_context"]["intent"]["requirements"][0]["id"] in ts_empty
+    assert "owner: review" in ts_empty
+    assert BRIEF_4454_URL in ts_empty
+    if role in ("plan", "build"):
+        assert "Preserve drafts." in ts_empty
+        assert "lib/drafts.py" in ts_empty
+        assert "Archive rows." in ts_empty
+
+    # Divergent edited issue body vs orchestrate brief: disagreement surfaced across all four roles.
+    brief_div, _ = render_role("**Acceptance criteria**\n- Keep published rows.\n")
+    ts_div = section(brief_div, "Ticket")
+    assert ts_div is not None
+    assert "Source disagreement:" in ts_div, role
+    assert "Keep draft rows." in ts_div, role
+    assert "Keep published rows." in ts_div, role

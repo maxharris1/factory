@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import textwrap
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
@@ -16,6 +16,7 @@ BRIEF_TEXT_LIMIT = TEXT_LIMIT
 PLAN_TEXT_LIMIT = PLAN_HANDOFF_LIMIT
 
 _MARKDOWN = MarkdownIt("commonmark")
+_LABEL_LEVEL = 7
 _AC_HEADING = re.compile(r"^acceptance criteria\b", re.IGNORECASE)
 _END_HEADING = re.compile(r"^(?:\*\*|__)?(assumed\s+environment|out\s+of\s+scope)(?:\*\*|__)?:?$", re.IGNORECASE)
 _TICKET_HEADING = re.compile(r"^ticket$", re.IGNORECASE)
@@ -152,6 +153,206 @@ def _headings(tokens: list[Token]) -> list[tuple[int, int, int, int, str]]:
     ]
 
 
+def _labels(tokens: list[Token]) -> list[tuple[int, int, int, int, str]]:
+    """Each top-level paragraph whose first line is only one bold span, as a heading below level 6."""
+    labels: list[tuple[int, int, int, int, str]] = []
+    for index, token in enumerate(tokens[:-1]):
+        if token.type != "paragraph_open" or token.level != 0 or token.map is None:
+            continue
+        children = [
+            child
+            for child in tokens[index + 1].children or []
+            if child.type != "text" or child.content
+        ]
+        kinds = [child.type for child in children[:4]]
+        if kinds[:3] == ["strong_open", "text", "strong_close"] and kinds[3:] in ([], ["softbreak"]):
+            labels.append((index, token.map[0], token.map[0] + 1, _LABEL_LEVEL, children[1].content.strip()))
+    return labels
+
+
+def _section_headings(tokens: list[Token]) -> list[tuple[int, int, int, int, str]]:
+    return sorted(_headings(tokens) + _labels(tokens), key=lambda item: item[1])
+
+
+def _extract_references(text: str) -> dict[str, tuple[str, str]]:
+    if not text or not text.strip():
+        return {}
+    env: dict[str, object] = {}
+    _MARKDOWN.parse(text, env)
+    refs = env.get("references")
+    if not isinstance(refs, dict):
+        return {}
+    return {
+        key: (str(entry.get("href", "")), str(entry.get("title", "")))
+        for key, entry in refs.items()
+        if isinstance(key, str) and isinstance(entry, dict)
+    }
+
+
+def _brief_references(brief: str) -> dict[str, tuple[str, str]]:
+    split = _split_feeder_brief(brief)
+    if split is None:
+        return _extract_references(brief)
+    header_lines, inner_body, after_lines = split
+    merged = _extract_references(inner_body)
+    merged.update(_extract_references("\n".join([*header_lines, "", *after_lines])))
+    return merged
+
+
+def _resolved_link_targets(
+    text: str, refs: Mapping[str, tuple[str, str]]
+) -> tuple[tuple[str, str, str], ...]:
+    md_refs = {key: {"href": href, "title": title} for key, (href, title) in refs.items()}
+    tokens = _MARKDOWN.parseInline(text, {"references": md_refs})
+    found: list[tuple[str, str, str]] = []
+
+    def walk(nodes: Sequence[Token] | None) -> None:
+        for tok in nodes or ():
+            if tok.type == "link_open":
+                found.append(("link", str(tok.attrs.get("href", "")), str(tok.attrs.get("title", ""))))
+            elif tok.type == "image":
+                found.append(("image", str(tok.attrs.get("src", "")), str(tok.attrs.get("title", ""))))
+            if tok.children:
+                walk(tok.children)
+
+    walk(tokens)
+    return tuple(found)
+
+
+def _items_references_match(
+    items: Sequence[str],
+    refs_a: Mapping[str, tuple[str, str]],
+    refs_b: Mapping[str, tuple[str, str]],
+) -> bool:
+    if not refs_a and not refs_b:
+        return True
+    for item in items:
+        _, body = _split_ac_prefix(item)
+        if _resolved_link_targets(body, refs_a) != _resolved_link_targets(body, refs_b):
+            return False
+    return True
+
+
+def _used_reference_keys(items: Sequence[str], available_keys: Sequence[str]) -> set[str]:
+    if not items or not available_keys:
+        return set()
+    marker_to_key = {f"urn:factory-ref:{index}": key for index, key in enumerate(available_keys)}
+    probe_refs = {key: {"href": marker, "title": ""} for marker, key in marker_to_key.items()}
+    used: set[str] = set()
+
+    def walk(nodes: Sequence[Token] | None) -> None:
+        for tok in nodes or ():
+            if tok.type == "link_open":
+                href = tok.attrs.get("href")
+                if isinstance(href, str) and href in marker_to_key:
+                    used.add(marker_to_key[href])
+            elif tok.type == "image":
+                src = tok.attrs.get("src")
+                if isinstance(src, str) and src in marker_to_key:
+                    used.add(marker_to_key[src])
+            if tok.children:
+                walk(tok.children)
+
+    for item in items:
+        _, body = _split_ac_prefix(item)
+        tokens = _MARKDOWN.parseInline(body, {"references": dict(probe_refs)})
+        walk(tokens)
+    return used
+
+
+def _reference_definitions_for_keys(body: str, keys: set[str]) -> dict[str, tuple[int, str]]:
+    if not body or not body.strip() or not keys:
+        return {}
+    env: dict[str, object] = {}
+    _MARKDOWN.parse(body, env)
+    refs = env.get("references")
+    if not isinstance(refs, dict):
+        return {}
+    lines = body.splitlines()
+    found: dict[str, tuple[int, str]] = {}
+    for key in keys:
+        entry = refs.get(key)
+        if not isinstance(entry, dict):
+            continue
+        span = entry.get("map")
+        if isinstance(span, list) and len(span) == 2 and all(isinstance(n, int) for n in span):
+            start, end = span
+            if 0 <= start < end <= len(lines):
+                rendered = textwrap.dedent("\n".join(lines[start:end])).strip()
+                if rendered:
+                    found[key] = (start, rendered)
+                    continue
+        href = str(entry.get("href", ""))
+        title = str(entry.get("title", ""))
+        fallback = f'[{key.lower()}]: {href} "{title}"' if title else f"[{key.lower()}]: {href}"
+        found[key] = (len(lines), fallback)
+    return found
+
+
+def claim_reference_definitions(
+    body: str,
+    claims: Sequence[TicketClaim | str],
+    *,
+    exclude: Mapping[str, tuple[str, str]] | None = None,
+) -> str:
+    """Return dedented Markdown reference definitions from body used by claims, or ''."""
+    if not body or not body.strip() or not claims:
+        return ""
+    refs = _extract_references(body)
+    if not refs:
+        return ""
+    texts = [claim.text if isinstance(claim, TicketClaim) else claim for claim in claims]
+    used = _used_reference_keys(texts, list(refs))
+    if exclude:
+        used = {key for key in used if exclude.get(key) != refs[key]}
+    if not used:
+        return ""
+    defs = _reference_definitions_for_keys(body, used)
+    ordered = sorted(defs.values(), key=lambda item: item[0])
+    return "\n".join(text for _, text in ordered)
+
+
+def brief_reference_definitions(
+    brief: str,
+    claims: Sequence[TicketClaim | str],
+    *,
+    exclude: Mapping[str, tuple[str, str]] | None = None,
+) -> str:
+    """Return dedented Markdown reference definitions from brief (including quoted ticket) used by claims."""
+    if not brief or not brief.strip() or not claims:
+        return ""
+    split = _split_feeder_brief(brief)
+    if split is None:
+        return claim_reference_definitions(brief, claims, exclude=exclude)
+    header_lines, inner_body, after_lines = split
+    outer_text = "\n".join([*header_lines, "", *after_lines])
+    inner_refs = _extract_references(inner_body)
+    outer_refs = _extract_references(outer_text)
+    merged_refs = {**inner_refs, **outer_refs}
+    if not merged_refs:
+        return ""
+    texts = [claim.text if isinstance(claim, TicketClaim) else claim for claim in claims]
+    used = _used_reference_keys(texts, list(merged_refs))
+    if exclude:
+        used = {key for key in used if exclude.get(key) != merged_refs[key]}
+    if not used:
+        return ""
+    outer_keys = used & set(outer_refs)
+    inner_keys = used - outer_keys
+    parts: list[str] = []
+    if outer_keys:
+        outer_defs = _reference_definitions_for_keys(outer_text, outer_keys)
+        parts.extend(text for _, text in sorted(outer_defs.values(), key=lambda item: item[0]))
+    if inner_keys:
+        inner_defs = _reference_definitions_for_keys(inner_body, inner_keys)
+        parts.extend(text for _, text in sorted(inner_defs.values(), key=lambda item: item[0]))
+    return "\n".join(parts)
+
+
+def _append_missing_refs(section_text: str, ref_text: str) -> str:
+    return f"{section_text}\n\n{ref_text}" if ref_text else section_text
+
+
 def _extract_item_text(inline_content: str) -> tuple[str, str]:
     whole_raw = " ".join(line.strip() for line in inline_content.splitlines())
     first_raw = inline_content.split("\n", 1)[0].strip()
@@ -283,7 +484,7 @@ def _find_section(
     lines: list[str], pattern: re.Pattern[str], *, ac_mode: bool = False
 ) -> _ParsedSection | None:
     tokens = _MARKDOWN.parse("\n".join(lines))
-    headings = _headings(tokens)
+    headings = _section_headings(tokens)
     match = next((item for item in headings if pattern.match(item[4])), None)
     if match is None:
         return None
@@ -430,22 +631,34 @@ def _split_feeder_brief(brief: str) -> tuple[list[str], str, list[str]] | None:
     return None
 
 
-def _dedupe_qa_criteria(
-    header_lines: list[str], target_claims: Sequence[TicketClaim]
-) -> tuple[list[str], bool]:
-    if not target_claims:
-        return header_lines, False
-    tokens = _MARKDOWN.parse("\n".join(header_lines))
+def _qa_section_bounds(lines: list[str]) -> tuple[int, int, int] | None:
+    tokens = _MARKDOWN.parse("\n".join(lines))
     headings = _headings(tokens)
     match = next((item for item in headings if _QA_CRITERIA_HEADING.match(item[4])), None)
     if match is None:
-        return header_lines, False
+        return None
     _, start, body_start, level, _ = match
-    end = len(header_lines)
+    end = len(lines)
     for _, line, _, other_level, _ in headings:
         if line > start and other_level <= level:
             end = line
             break
+    return start, body_start, end
+
+
+def _dedupe_qa_criteria(
+    header_lines: list[str],
+    target_claims: Sequence[TicketClaim],
+    *,
+    brief_refs: Mapping[str, tuple[str, str]] | None = None,
+    canonical_refs: Mapping[str, tuple[str, str]] | None = None,
+) -> tuple[list[str], bool]:
+    if not target_claims:
+        return header_lines, False
+    bounds = _qa_section_bounds(header_lines)
+    if bounds is None:
+        return header_lines, False
+    _, body_start, end = bounds
     by_id = {claim.id.lower(): claim for claim in target_claims}
     seen_qa: set[str] = set()
     updated = list(header_lines)
@@ -463,8 +676,16 @@ def _dedupe_qa_criteria(
         if target.owner is not None and target.owner != "qa":
             return header_lines, True
         qa_text = (parsed["text"] or "").strip()
-        if qa_text and qa_text != _qa_claim_text(target.text):
-            return header_lines, True
+        if qa_text:
+            target_qa_text = _qa_claim_text(target.text)
+            if qa_text != target_qa_text:
+                return header_lines, True
+            if (
+                brief_refs is not None
+                and canonical_refs is not None
+                and _resolved_link_targets(qa_text, brief_refs) != _resolved_link_targets(target_qa_text, canonical_refs)
+            ):
+                return header_lines, True
         seen_qa.add(ac_id.lower())
         updated[idx] = f"- {ac_id} [{parsed['ids']}]"
     if any(claim.owner == "qa" and claim.id.lower() not in seen_qa for claim in target_claims):
@@ -507,55 +728,77 @@ def _disagreement_note(source_a: str, source_b: str, authoritative: str) -> str:
 
 
 def _qa_section_lines(lines: list[str]) -> list[str]:
-    tokens = _MARKDOWN.parse("\n".join(lines))
-    headings = _headings(tokens)
-    match = next((item for item in headings if _QA_CRITERIA_HEADING.match(item[4])), None)
-    if match is None:
+    bounds = _qa_section_bounds(lines)
+    if bounds is None:
         return []
-    _, start, _, level, _ = match
-    end = len(lines)
-    for _, line, _, other_level, _ in headings:
-        if line > start and other_level <= level:
-            end = line
-            break
+    start, _, end = bounds
     return _trim_trailing_blanks(lines[start:end])
 
 
-def _section_reference_text(lines: list[str], section: _ParsedSection) -> str:
-    if not section.reference_lines:
-        return ""
-    kept = [lines[idx] for idx in section.reference_lines if 0 <= idx < len(lines)]
-    return textwrap.dedent("\n".join(kept)).strip()
+def _qa_line_texts(qa_lines: Sequence[str]) -> list[str]:
+    texts: list[str] = []
+    for line in qa_lines:
+        parsed = _QA_CHECK_LINE.match(line)
+        if parsed is not None and (text := (parsed["text"] or "").strip()):
+            texts.append(text)
+    return texts
 
 
-def divergent_brief_criteria(brief: str, canonical_claims: Sequence[TicketClaim]) -> str | None:
+def divergent_brief_criteria(
+    brief: str,
+    canonical_claims: Sequence[TicketClaim],
+    *,
+    canonical_references: str | None = None,
+) -> str | None:
     if not brief or not brief.strip():
         return None
+    canonical_ref_map = _extract_references(canonical_references) if canonical_references is not None else None
     split = _split_feeder_brief(brief)
     if split is None:
         if not canonical_claims:
             return None
         lines = brief.splitlines()
         brief_ac = _find_section(lines, _AC_HEADING, ac_mode=True)
-        ac_disagrees = brief_ac is not None and not _raw_matches_claims(brief_ac.items, canonical_claims)
-        _, qa_disagrees = _dedupe_qa_criteria(lines, canonical_claims)
+        brief_refs = _extract_references(brief)
+        ac_disagrees = brief_ac is not None and (
+            not _raw_matches_claims(brief_ac.items, canonical_claims)
+            or (
+                canonical_ref_map is not None
+                and not _items_references_match(brief_ac.items, brief_refs, canonical_ref_map)
+            )
+        )
+        _, qa_disagrees = _dedupe_qa_criteria(
+            lines, canonical_claims, brief_refs=brief_refs, canonical_refs=canonical_ref_map
+        )
         if not ac_disagrees and not qa_disagrees:
             return None
         parts: list[str] = []
         if ac_disagrees and brief_ac is not None:
-            parts.append("\n".join(_trim_trailing_blanks(lines[brief_ac.start : brief_ac.end])))
+            ac_text = "\n".join(_trim_trailing_blanks(lines[brief_ac.start : brief_ac.end]))
+            missing = claim_reference_definitions(brief, brief_ac.items, exclude=_extract_references(ac_text))
+            parts.append(_append_missing_refs(ac_text, missing))
         if qa_disagrees and (qa_lines := _qa_section_lines(lines)):
-            parts.append("\n".join(qa_lines))
+            qa_text = "\n".join(qa_lines)
+            existing = _extract_references("\n\n".join([*parts, qa_text]))
+            missing = claim_reference_definitions(brief, _qa_line_texts(qa_lines), exclude=existing)
+            parts.append(_append_missing_refs(qa_text, missing))
         return "\n\n".join(parts) or None
 
-    header_lines, inner_body, _ = split
+    header_lines, inner_body, after_lines = split
     inner_lines = inner_body.splitlines()
+    outer_text = "\n".join([*header_lines, "", *after_lines])
+    header_refs = _extract_references(outer_text)
+    inner_refs = _extract_references(inner_body)
+    feeder_refs = {**inner_refs, **header_refs}
     header_ac = _find_section(header_lines, _AC_HEADING)
     inner_ac = _find_section(inner_lines, _AC_HEADING, ac_mode=True)
     internal_disagrees = (
         header_ac is not None
         and inner_ac is not None
-        and not _raw_ac_match(header_ac.items, inner_ac.items)
+        and (
+            not _raw_ac_match(header_ac.items, inner_ac.items)
+            or not _items_references_match(header_ac.items, feeder_refs, inner_refs)
+        )
     )
     feeder_ac_items: tuple[str, ...] | None = None
     if not internal_disagrees:
@@ -566,37 +809,58 @@ def divergent_brief_criteria(brief: str, canonical_claims: Sequence[TicketClaim]
     ac_disagrees = bool(
         canonical_claims
         and feeder_ac_items is not None
-        and not _raw_matches_claims(feeder_ac_items, canonical_claims)
+        and (
+            not _raw_matches_claims(feeder_ac_items, canonical_claims)
+            or (
+                canonical_ref_map is not None
+                and not _items_references_match(feeder_ac_items, feeder_refs, canonical_ref_map)
+            )
+        )
     )
     qa_targets = (
         tuple(canonical_claims)
         if canonical_claims
         else tuple(TicketClaim(f"ac-{idx}", text) for idx, text in enumerate(feeder_ac_items or (), start=1))
     )
-    _, qa_disagrees = _dedupe_qa_criteria(header_lines, qa_targets)
+    _, qa_disagrees = _dedupe_qa_criteria(
+        header_lines,
+        qa_targets,
+        brief_refs=feeder_refs,
+        canonical_refs=canonical_ref_map if canonical_claims else None,
+    )
     if not internal_disagrees and not ac_disagrees and not qa_disagrees:
         return None
 
     parts: list[str] = []
     if internal_disagrees and header_ac is not None and inner_ac is not None:
-        parts.append("\n".join(_trim_trailing_blanks(header_lines[header_ac.start : header_ac.end])))
+        header_text = "\n".join(_trim_trailing_blanks(header_lines[header_ac.start : header_ac.end]))
+        missing_header = claim_reference_definitions(
+            outer_text, header_ac.items, exclude=_extract_references(header_text)
+        )
+        parts.append(_append_missing_refs(header_text, missing_header))
         if qa_disagrees and (qa_lines := _qa_section_lines(header_lines)):
             parts.append("\n".join(qa_lines))
         inner_text = "\n".join(_trim_trailing_blanks(inner_lines[inner_ac.start : inner_ac.end]))
-        parts.append("### Ticket\n" + _inner_fence(inner_text))
+        missing_inner = claim_reference_definitions(
+            inner_body, inner_ac.items, exclude=_extract_references(inner_text)
+        )
+        parts.append("### Ticket\n" + _inner_fence(_append_missing_refs(inner_text, missing_inner)))
         return "\n\n".join(parts)
 
     if ac_disagrees:
         if header_ac is not None:
             ac_text = "\n".join(_trim_trailing_blanks(header_lines[header_ac.start : header_ac.end]))
-            if inner_ac is not None and (refs := _section_reference_text(inner_lines, inner_ac)):
-                if refs not in ac_text:
-                    ac_text = f"{ac_text}\n\n{refs}"
-            parts.append(ac_text)
+            missing = brief_reference_definitions(brief, header_ac.items, exclude=_extract_references(ac_text))
+            parts.append(_append_missing_refs(ac_text, missing))
         elif inner_ac is not None:
-            parts.append("\n".join(_trim_trailing_blanks(inner_lines[inner_ac.start : inner_ac.end])))
+            ac_text = "\n".join(_trim_trailing_blanks(inner_lines[inner_ac.start : inner_ac.end]))
+            missing = brief_reference_definitions(brief, inner_ac.items, exclude=_extract_references(ac_text))
+            parts.append(_append_missing_refs(ac_text, missing))
     if qa_disagrees and (qa_lines := _qa_section_lines(header_lines)):
-        parts.append("\n".join(qa_lines))
+        qa_text = "\n".join(qa_lines)
+        existing = _extract_references("\n\n".join([*parts, qa_text]))
+        missing = brief_reference_definitions(brief, _qa_line_texts(qa_lines), exclude=existing)
+        parts.append(_append_missing_refs(qa_text, missing))
     return "\n\n".join(parts) or None
 
 
@@ -606,20 +870,26 @@ def _process_brief(
     brief_source: str,
     canonical_source: str,
     disagreements: list[str],
+    *,
+    canonical_refs: Mapping[str, tuple[str, str]] | None = None,
 ) -> str | None:
     split = _split_feeder_brief(brief)
     if split is None:
         if not canonical_claims:
             return brief
         lines = brief.splitlines()
+        brief_refs = _extract_references(brief)
         remove_ranges: list[tuple[int, int]] = []
         brief_ac = _find_section(lines, _AC_HEADING, ac_mode=True)
         if brief_ac is not None:
-            if _raw_matches_claims(brief_ac.items, canonical_claims):
+            refs_ok = canonical_refs is None or _items_references_match(brief_ac.items, brief_refs, canonical_refs)
+            if _raw_matches_claims(brief_ac.items, canonical_claims) and refs_ok:
                 remove_ranges.extend(_section_remove_ranges(lines, brief_ac))
             else:
                 disagreements.append(_disagreement_note(brief_source, canonical_source, canonical_source))
-        updated_lines, qa_disagrees = _dedupe_qa_criteria(lines, canonical_claims)
+        updated_lines, qa_disagrees = _dedupe_qa_criteria(
+            lines, canonical_claims, brief_refs=brief_refs, canonical_refs=canonical_refs
+        )
         if qa_disagrees:
             disagreements.append(_disagreement_note(brief_source, canonical_source, canonical_source))
         if not remove_ranges and updated_lines == lines:
@@ -631,6 +901,9 @@ def _process_brief(
 
     header_lines, inner_body, after_lines = split
     inner_lines = inner_body.splitlines()
+    header_refs = _extract_references("\n".join([*header_lines, "", *after_lines]))
+    inner_refs = _extract_references(inner_body)
+    feeder_refs = {**inner_refs, **header_refs}
     header_remove: list[tuple[int, int]] = []
     inner_remove: list[tuple[int, int]] = []
     dedent_header_sections: list[_ParsedSection] = []
@@ -644,6 +917,7 @@ def _process_brief(
             and inner_sec is not None
             and inner_sec.items_removable
             and _raw_items_match(header_sec.items, inner_sec.items)
+            and _items_references_match(header_sec.items, feeder_refs, inner_refs)
         ):
             inner_remove.extend(_section_remove_ranges(inner_lines, inner_sec))
             dedent_inner_sections.append(inner_sec)
@@ -652,7 +926,9 @@ def _process_brief(
     inner_ac = _find_section(inner_lines, _AC_HEADING, ac_mode=True)
     feeder_ac_items: tuple[str, ...] | None = None
     if header_ac is not None and inner_ac is not None:
-        if _raw_ac_match(header_ac.items, inner_ac.items):
+        if _raw_ac_match(header_ac.items, inner_ac.items) and _items_references_match(
+            header_ac.items, feeder_refs, inner_refs
+        ):
             if inner_ac.items_removable:
                 inner_remove.extend(_section_remove_ranges(inner_lines, inner_ac))
                 dedent_inner_sections.append(inner_ac)
@@ -665,7 +941,8 @@ def _process_brief(
         feeder_ac_items = inner_ac.items
 
     if canonical_claims and feeder_ac_items is not None:
-        if _raw_matches_claims(feeder_ac_items, canonical_claims):
+        refs_ok = canonical_refs is None or _items_references_match(feeder_ac_items, feeder_refs, canonical_refs)
+        if _raw_matches_claims(feeder_ac_items, canonical_claims) and refs_ok:
             if header_ac is not None and header_ac.items_removable:
                 header_remove.extend(_section_remove_ranges(header_lines, header_ac))
                 dedent_header_sections.append(header_ac)
@@ -680,7 +957,12 @@ def _process_brief(
         if canonical_claims
         else tuple(TicketClaim(f"ac-{idx}", text) for idx, text in enumerate(feeder_ac_items or (), start=1))
     )
-    updated_header, qa_disagrees = _dedupe_qa_criteria(header_lines, qa_targets)
+    updated_header, qa_disagrees = _dedupe_qa_criteria(
+        header_lines,
+        qa_targets,
+        brief_refs=feeder_refs,
+        canonical_refs=canonical_refs if canonical_claims else None,
+    )
     if qa_disagrees:
         disagreements.append(_disagreement_note(brief_source, canonical_source, canonical_source))
 
@@ -758,6 +1040,17 @@ def ticket_section(
             if upgraded_canon := _upgrade_first_line_claims(canonical_claims, brief_sec):
                 canonical_claims = upgraded_canon
 
+    if ticket.claims_references is not None:
+        canonical_ref_text: str | None = ticket.claims_references
+        canonical_ref_map: dict[str, tuple[str, str]] | None = _extract_references(ticket.claims_references)
+    elif ticket.criteria_text and criteria_source == canonical_source:
+        ct_defined = claim_reference_definitions(ticket.criteria_text, canonical_claims)
+        canonical_ref_text = ct_defined or None
+        canonical_ref_map = _extract_references(ticket.criteria_text) if ct_defined else None
+    else:
+        canonical_ref_text = None
+        canonical_ref_map = None
+
     disagreements: list[str] = []
     criteria_blocks: list[tuple[str, str]] = []
 
@@ -772,12 +1065,19 @@ def ticket_section(
     criteria_text_kept = False
     ct_ref_appendix: str | None = None
     if ticket.criteria_text:
+        ct_refs = _extract_references(ticket.criteria_text)
+        if ct_sec is not None and canonical_ref_map is not None:
+            ct_compared_refs = {**canonical_ref_map, **ct_refs} if criteria_source == canonical_source else ct_refs
+            ct_refs_ok = _items_references_match(ct_sec.items, ct_compared_refs, canonical_ref_map)
+        else:
+            ct_refs_ok = True
         ct_matches = (
             covers_whole
             and ct_sec is not None
             and ct_sec.items_removable
             and bool(canonical_claims)
             and _raw_matches_claims(ct_sec.items, canonical_claims)
+            and ct_refs_ok
         )
         if ct_matches and not evidence_disagrees:
             if not has_rich_metadata and all(
@@ -801,7 +1101,7 @@ def ticket_section(
                 ct_sec is not None
                 and ct_sec.items
                 and canonical_claims
-                and not _raw_matches_claims(ct_sec.items, canonical_claims)
+                and (not _raw_matches_claims(ct_sec.items, canonical_claims) or not ct_refs_ok)
             ):
                 disagreements.append(_disagreement_note(criteria_source, canonical_source, canonical_source))
 
@@ -813,21 +1113,44 @@ def ticket_section(
         if listed_ev:
             criteria_blocks.append((listed_ev, criteria_source))
 
+    brief_disagreements_before = len(disagreements)
+    brief_rendered = (
+        _process_brief(
+            ticket.brief,
+            canonical_claims,
+            brief_source,
+            canonical_source,
+            disagreements,
+            canonical_refs=canonical_ref_map,
+        )
+        if ticket.brief
+        else None
+    )
+    brief_disagreed = len(disagreements) > brief_disagreements_before
+
     if canonical_claims and not (
         criteria_text_kept
         and not has_rich_metadata
         and all(_format_criterion(item_id, text) in (ticket.criteria_text or "") for item_id, text in evidence_criteria)
     ):
         formatted = "\n".join(_format_claim(claim, bullet=has_rich_metadata) for claim in canonical_claims)
+        covered_refs: dict[str, tuple[str, str]] = {}
+        for block_text, block_source in criteria_blocks:
+            if block_source == canonical_source:
+                covered_refs.update(_extract_references(block_text))
         if ct_ref_appendix:
-            formatted = f"{formatted}\n\n{ct_ref_appendix}"
+            covered_refs.update(_extract_references(ct_ref_appendix))
+        if brief_rendered is not None and not brief_disagreed:
+            covered_refs.update(_brief_references(brief_rendered))
+        missing_canon_refs = (
+            claim_reference_definitions(canonical_ref_text, canonical_claims, exclude=covered_refs)
+            if canonical_ref_text
+            else ""
+        )
+        appendix_parts = [part for part in (ct_ref_appendix, missing_canon_refs) if part]
+        if appendix_parts:
+            formatted = f"{formatted}\n\n" + "\n".join(appendix_parts)
         criteria_blocks.append((formatted, canonical_source))
-
-    brief_rendered = (
-        _process_brief(ticket.brief, canonical_claims, brief_source, canonical_source, disagreements)
-        if ticket.brief
-        else None
-    )
 
     deduped_disagreements = list(dict.fromkeys(disagreements))
     lines = ["## Ticket"]

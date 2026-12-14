@@ -1074,15 +1074,24 @@ class DetailMixin:
             facts = replace(facts, review_target=target)
         packet = role_context.build_role_context(action, facts, now=int(self.queue.now()))
         detail["role_context"] = role_context.to_record(packet)
-        if action in ("fix", "review") and ticket.brief_text and "brief_text" not in detail:
-            from lib.brief.common import TicketClaim
-            from lib.brief.inline import divergent_brief_criteria
+        from lib.brief.common import TicketClaim
+        from lib.brief.inline import (
+            brief_reference_definitions,
+            claim_reference_definitions,
+            divergent_brief_criteria,
+        )
 
-            claims = tuple(
-                TicketClaim(id=req.ac, text=req.outcome, owner=req.owner, requirement_id=req.id)
-                for req in intent.requirements
-            )
-            if divergent := divergent_brief_criteria(ticket.brief_text, claims):
+        claims = tuple(
+            TicketClaim(id=req.ac, text=req.outcome, owner=req.owner, requirement_id=req.id)
+            for req in intent.requirements
+        )
+        canonical_refs = claim_reference_definitions(body, claims)
+        if canonical_refs or (ticket.brief_text and brief_reference_definitions(ticket.brief_text, claims)):
+            detail["criteria_references"] = canonical_refs
+        if action in ("fix", "review") and ticket.brief_text and "brief_text" not in detail:
+            if divergent := divergent_brief_criteria(
+                ticket.brief_text, claims, canonical_references=canonical_refs
+            ):
                 detail.update(brief_text=divergent, brief_url=ticket.brief_url)
 
     def _local_gate_head(
