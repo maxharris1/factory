@@ -578,17 +578,20 @@ def _lines(body: str) -> list[str]:
     return re.sub(r"\r\n?", "\n", body).split("\n")
 
 
-def _top_level_gate_lines(lines: Sequence[str]) -> Iterable[tuple[int, re.Match[str]]]:
+def _top_level_gate_lines(lines: Sequence[str]) -> Iterable[tuple[int, re.Match[str], str]]:
+    """Raw gate lines the feeder reads, each with the comment text after its header that must stay hidden."""
     seen: set[int] = set()
-    for index, visible in visible_gate_entries("\n".join(lines)):
-        if index in seen or index >= len(lines):
+    for index, visible, hidden in visible_gate_entries("\n".join(lines)):
+        if index is None or index in seen or index >= len(lines):
             continue
         raw = lines[index]
         match = _GATE_LINE.match(raw)
         if match is None or _match_header(raw) is None or _GATE_LINE.match(visible) is None:
             continue
+        if any(column < match.start("rest") for column in hidden):
+            continue
         seen.add(index)
-        yield index, match
+        yield index, match, "".join(raw[column] for column in hidden)
 
 
 def _gate_headers(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
@@ -618,7 +621,7 @@ def _unresolved(value: str, repo: str, linear_drafts: frozenset[str] | None) -> 
 
 
 def _gate_values(body: str) -> Iterator[tuple[str, str]]:
-    visible = (text for _index, text in visible_gate_entries(body))
+    visible = (text for _index, text, _hidden in visible_gate_entries(body))
     return ((kind, value) for kind, value in _gate_headers(visible) if kind != "touches")
 
 
@@ -649,10 +652,12 @@ def substitute_github_refs(
     lines = _lines(body)
     seen: set[str] = set()
     dropped: set[int] = set()
-    for index, match in _top_level_gate_lines(lines):
+    for index, match, comment in _top_level_gate_lines(lines):
         kind = _gate_kind(match)
         if kind not in values:
             seen.add(kind)
+        elif kind in seen and comment:
+            lines[index] = comment
         elif kind in seen:
             dropped.add(index)
         else:
@@ -665,6 +670,7 @@ def substitute_github_refs(
                 + line[match.end("kind") : match.start("rest")]
                 + (separator if ":" in separator else ": ")
                 + values[kind]
+                + (" " + comment if comment else "")
             )
     kept = [line for index, line in enumerate(lines) if index not in dropped]
     missing = ["Depends on: " + values["depends on"]] if "depends on" not in seen else []
@@ -677,6 +683,26 @@ def substitute_github_refs(
         missing.extend(("", program_key_marker(key)))
     text = "\n".join(kept).rstrip("\n")
     return text + ("\n\n" + "\n".join(missing) if missing else "") + "\n"
+
+
+def _gate_form(body: str) -> tuple[str, dict[str, frozenset[str]]]:
+    """A body's text without the gate values, and the tokens each gate kind names.
+
+    Earlier publishes appended a gate line instead of rewriting one inside HTML. Both forms
+    carry the same text and gates, so an activated ticket written either way still matches.
+    """
+    lines = _lines(body)
+    dropped: set[int] = set()
+    for index, _match, comment in _top_level_gate_lines(lines):
+        if comment:
+            lines[index] = comment
+        else:
+            dropped.add(index)
+    text = "\n".join(line for index, line in enumerate(lines) if index not in dropped)
+    named: dict[str, set[str]] = {}
+    for kind, value in _gate_headers(line for _index, line, _hidden in visible_gate_entries(body)):
+        named.setdefault(kind, set()).update(_tokens(value))
+    return text, {kind: frozenset(tokens) for kind, tokens in named.items()}
 
 
 def _topological(drafts: Sequence[DraftTicket]) -> list[DraftTicket]:
@@ -1159,7 +1185,7 @@ def _publish(
         body = _resolved_body(draft, dependencies, conflicts, keys[tid])
         entry = entries[tid]
         if entry.activated:
-            if body != created[tid].body:
+            if _gate_form(body) != _gate_form(created[tid].body):
                 raise halt(tid, "activated ticket body differs from resolved draft")
             entries[tid] = replace(entry, dependencies=dependencies, conflicts=conflicts)
             continue

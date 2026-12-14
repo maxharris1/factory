@@ -9,7 +9,7 @@ from types import MappingProxyType
 import pytest
 
 from lib.factory_md import FactoryConfig, HoldConfig
-from lib.feeder_gates import GateLines, Holds, PathPolicy, Ref, github_ref, parse_gate_lines
+from lib.feeder_gates import GateLines, Holds, PathPolicy, Ref, _visible_gate_lines, github_ref, parse_gate_lines
 from lib.initiative_graph import InitiativeGraph, ReadySet, Ticket
 from lib.initiative_publish import (
     AmbiguousCreateError,
@@ -452,6 +452,93 @@ def test_a_draft_gate_inside_html_is_rewritten_on_the_line_the_feeder_reads() ->
     assert "Depends on: a\n" not in stored
     assert "<div>\nDepends on: #101\n</div>" in stored
     assert parse_gate_lines(stored, APP).blocked_by == {github_ref(APP, 101)}
+
+
+@pytest.mark.parametrize(
+    ("extra", "hidden"),
+    [
+        ("<div>\nDepends on: a <!-- note\nBlocked by: #999\n-->\n</div>", "#999"),
+        ("<div>\nDepends on: a <!-- note\nsecret text\n-->\n</div>", "secret text"),
+        ("\nDepends on: a <!-- note\nBlocked by: #999\n-->\n", "#999"),
+        ("<div>\nDepends on: a <!-- x --> <!-- note\nBlocked by: #999\n-->\n</div>", "#999"),
+        ("\nDepends on: a\nBlocked by: a <!-- note\nBlocked by: #999\n-->\n", "#999"),
+        ("\n- Depends on: a <!-- note\n  Blocked by: #999\n  -->\n", "#999"),
+    ],
+)
+def test_rewriting_a_visible_gate_keeps_its_comment_hidden(extra: str, hidden: str) -> None:
+    fake = FakeGitHubTracker()
+    drafts = (_staged("a", "a.py"), _staged("b", "b.py", depends_on=("a",), body=_body(extra=extra)))
+    manifest = _stage(drafts, fake)
+    stored = fake.tickets[APP, manifest.entries["b"].external_id].body
+    assert "Depends on: #101" in stored
+    assert hidden in stored
+    assert parse_gate_lines(stored, APP).blocked_by == {github_ref(APP, 101)}
+    assert not any(hidden in line for line in _visible_gate_lines(stored))
+    assert not manifest.halted
+
+
+def test_a_gate_after_a_nonbreaking_space_line_is_rewritten_in_place() -> None:
+    fake = FakeGitHubTracker()
+    drafts = (
+        _staged("a", "a.py"),
+        _staged("b", "b.py", depends_on=("a",), body=_body(extra="\n \nDepends on: a")),
+    )
+    manifest = _stage(drafts, fake)
+    stored = fake.tickets[APP, manifest.entries["b"].external_id].body
+    assert " \nDepends on: #101\n" in stored
+    assert parse_gate_lines(stored, APP).blocked_by == {github_ref(APP, 101)}
+
+
+LEGACY_HTML_GATE = _body(extra="<div>\nDepends on: none\n</div>")
+
+
+def _halt_after_first_activation(fake, drafts):
+    orig_activate = fake.activate_ticket
+    _deny(fake, "activate_ticket", 2)
+    with pytest.raises(PublishHalted) as caught:
+        _stage(drafts, fake)
+    fake.activate_ticket = orig_activate
+    fake.calls.clear()
+    return _round_trip(caught.value.manifest)
+
+
+# What the publisher stored before it rewrote gate lines inside HTML in place.
+LEGACY_APPENDED = LEGACY_HTML_GATE + "\n\nDepends on: none\nTouches: a.py\n\n<!-- factory-program-key: init:a -->\n"
+
+
+def test_resume_accepts_a_ticket_activated_with_the_old_appended_gate_line() -> None:
+    fake = FakeGitHubTracker()
+    drafts = (_staged("a", "a.py", body=LEGACY_HTML_GATE), _staged("b", "b.py"))
+    halted = _halt_after_first_activation(fake, drafts)
+    assert halted.activated == ("a",)
+    fake.tickets[APP, "101"] = replace(fake.tickets[APP, "101"], body=LEGACY_APPENDED)
+
+    manifest = _stage(drafts, fake, resume_manifest=halted)
+    assert manifest.activated == ("a", "b")
+    assert fake.kinds("activate") == [(APP, "102")]
+    assert fake.kinds("update") == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("Ship the slice.", "Ship another slice."),
+        ("none\nTouches", "#5\nTouches"),
+        ("<div>\nDepends on: none", "<div>\nDepends on: #5"),
+        ("Touches: a.py", "Touches: b.py"),
+        ("Depends on: none\n</div>", "Depends on: none <!-- edited -->\n</div>"),
+    ],
+)
+def test_resume_still_halts_on_an_edited_activated_ticket(old: str, new: str) -> None:
+    fake = FakeGitHubTracker()
+    drafts = (_staged("a", "a.py", body=LEGACY_HTML_GATE), _staged("b", "b.py"))
+    halted = _halt_after_first_activation(fake, drafts)
+    assert old in LEGACY_APPENDED
+    fake.tickets[APP, "101"] = replace(fake.tickets[APP, "101"], body=LEGACY_APPENDED.replace(old, new, 1))
+    with pytest.raises(ReadbackMismatchError, match="activated ticket body differs"):
+        _stage(drafts, fake, resume_manifest=halted)
+    assert fake.kinds("update") == []
+    assert fake.kinds("activate") == []
 
 
 def test_prose_that_starts_like_a_gate_keeps_its_text() -> None:
