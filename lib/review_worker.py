@@ -1,0 +1,444 @@
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+import json
+import math
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from typing import TYPE_CHECKING, Any, Literal
+
+from lib.eval_prompt_cost import ProviderUsage
+from lib.experiment_shadow import ModelDescriptor
+from lib.harness_env import harness_env, harness_environ
+from lib.review_calibration import VERDICTS
+from lib.reviewer_trial import Assessment, ReviewAdapter, ReviewRequest
+
+if TYPE_CHECKING:
+    from lib.orch_yml import Approvals
+
+HarnessName = Literal["claude", "codex"]
+UsageCoverage = Literal["complete", "partial", "missing"]
+CostCoverage = Literal["reported", "missing"]
+
+_DEFAULT_COMMANDS: dict[HarnessName, tuple[str, ...]] = {"claude": ("claude",), "codex": ("codex",)}
+_ENV_ALLOWLIST = frozenset({"PATH", "LANG", "TERM", "TZ", "HOME"})
+_DISPOSITION_KEYS = frozenset({"verdict", "summary", "findings"})
+_POLL_INTERVAL_SECONDS = 0.02
+_PROMPT_HEADER = (
+    "Review the frozen payload below using no external tools, files, or trackers. "
+    "Respond only with a JSON object matching the required schema "
+    '({"verdict": "approve" | "block", "summary": string, "findings": string[]}).\n\n'
+)
+
+REVIEW_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["verdict", "summary", "findings"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["approve", "block"]},
+        "summary": {"type": "string"},
+        "findings": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+
+@dataclass(frozen=True)
+class ReviewWorkerConfig:
+    harness: HarnessName
+    model: ModelDescriptor
+    max_cost_usd: float | None = None
+    command: tuple[str, ...] | None = None
+    account_home: str | None = None
+    approvals: Approvals | None = None
+    timeout_seconds: float = 120.0
+    reviewed: bool = False
+    isolated: bool = False
+
+
+@dataclass(frozen=True)
+class Disposition:
+    verdict: Literal["approve", "block"]
+    summary: str
+    findings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkerObservation:
+    harness: HarnessName
+    model_id: str
+    disposition: Disposition
+    elapsed_ms: float
+    usage: ProviderUsage | None
+    usage_coverage: UsageCoverage
+    cost_usd: float | None
+    cost_coverage: CostCoverage
+
+
+@dataclass(frozen=True)
+class AdapterBuildResult:
+    adapter: ReviewAdapter
+    observations: Callable[[], tuple[WorkerObservation, ...]]
+
+
+def build_review_prompt(payload: str) -> str:
+    return f"{_PROMPT_HEADER}{payload}"
+
+
+def build_worker_env(
+    harness: HarnessName,
+    scratch_dir: str | os.PathLike[str],
+    *,
+    base_env: Mapping[str, str] | None = None,
+    account_home: str | None = None,
+    approvals: Approvals | None = None,
+) -> dict[str, str]:
+    source = os.environ if base_env is None else base_env
+    env = {k: v for k, v in source.items() if k in _ENV_ALLOWLIST or k.startswith("LC_")}
+    env.update(harness_env(harness, account_home))
+    env["TMPDIR"] = str(scratch_dir)
+    return harness_environ(env, approvals)
+
+
+def _positive_number(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite positive number")
+    return float(value)
+
+
+def _format_usd(amount: float) -> str:
+    return format(Decimal(str(_positive_number(amount, "max_cost_usd"))), "f")
+
+
+def build_claude_argv(command: Sequence[str], model_id: str, max_cost_usd: float) -> list[str]:
+    schema_json = json.dumps(REVIEW_RESPONSE_SCHEMA, separators=(",", ":"), sort_keys=True)
+    return [
+        *command, "-p",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--model", model_id,
+        "--max-budget-usd", _format_usd(max_cost_usd),
+        "--json-schema", schema_json,
+        "--tools", "",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+        "--setting-sources", "",
+    ]
+
+
+def build_codex_argv(
+    command: Sequence[str], model_id: str, cwd: str | os.PathLike[str], schema_path: str | os.PathLike[str],
+) -> list[str]:
+    return [
+        *command, "exec",
+        "--json",
+        "-m", model_id,
+        "-s", "read-only",
+        "-C", str(cwd),
+        "--skip-git-repo-check",
+        "--output-schema", str(schema_path),
+        "-c", 'approval_policy="never"',
+        "-",
+    ]
+
+
+def _nonneg_int(raw: object) -> int | None:
+    if raw is None:
+        return None
+    if type(raw) is not int or raw < 0:
+        raise ValueError("invalid token count")
+    return raw
+
+
+def _finalize_usage(usage: ProviderUsage) -> tuple[ProviderUsage | None, UsageCoverage]:
+    fields = (usage.tokens_in, usage.tokens_cached, usage.tokens_out)
+    known = sum(value is not None for value in fields)
+    if known == 0:
+        return None, "missing"
+    return usage, ("complete" if known == len(fields) else "partial")
+
+
+def _parse_disposition(raw: object) -> Disposition:
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, dict) or set(data.keys()) != _DISPOSITION_KEYS:
+        raise ValueError("disposition does not match review response schema")
+    verdict, summary, findings = data["verdict"], data["summary"], data["findings"]
+    if type(verdict) is not str or verdict not in VERDICTS:
+        raise ValueError("invalid disposition verdict")
+    if type(summary) is not str:
+        raise ValueError("invalid disposition summary")
+    if not isinstance(findings, list) or any(type(item) is not str for item in findings):
+        raise ValueError("invalid disposition findings")
+    return Disposition(verdict=verdict, summary=summary, findings=tuple(findings))
+
+
+def _parse_jsonl(stdout: bytes) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for line in stdout.decode("utf-8").splitlines():
+        parsed = json.loads(line)
+        if not isinstance(parsed, dict):
+            raise ValueError("stream line is not a JSON object")
+        events.append(parsed)
+    return events
+
+
+def _parse_claude_usage(raw: object) -> tuple[ProviderUsage | None, UsageCoverage]:
+    if raw is None:
+        return None, "missing"
+    if not isinstance(raw, dict):
+        raise ValueError("invalid claude usage object")
+    base_in = _nonneg_int(raw.get("input_tokens"))
+    cache_write = _nonneg_int(raw.get("cache_creation_input_tokens"))
+    cache_read = _nonneg_int(raw.get("cache_read_input_tokens"))
+    out = _nonneg_int(raw.get("output_tokens"))
+    tokens_in = None if base_in is None else base_in + (cache_write or 0) + (cache_read or 0)
+    return _finalize_usage(ProviderUsage(tokens_in, cache_read, out))
+
+
+def _parse_claude_cost(raw: object) -> tuple[float | None, CostCoverage]:
+    if raw is None:
+        return None, "missing"
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw < 0:
+        raise ValueError("invalid claude total_cost_usd")
+    return float(raw), "reported"
+
+
+def parse_claude_stream(
+    stdout: bytes, expected_model_id: str,
+) -> tuple[Disposition, ProviderUsage | None, UsageCoverage, float | None, CostCoverage]:
+    init_seen = False
+    result_event: dict[str, Any] | None = None
+    for event in _parse_jsonl(stdout):
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init":
+            if event.get("model") != expected_model_id:
+                raise ValueError("claude init model mismatch")
+            init_seen = True
+        elif kind == "assistant":
+            message = event.get("message")
+            if isinstance(message, dict) and message.get("model") not in (None, expected_model_id):
+                raise ValueError("claude assistant model mismatch")
+        elif kind == "result":
+            result_event = event
+    if not init_seen or result_event is None:
+        raise ValueError("claude stream missing init or result event")
+    subtype = result_event.get("subtype")
+    if (
+        result_event.get("is_error")
+        or result_event.get("terminal_reason") == "aborted_streaming"
+        or (subtype is not None and subtype != "success")
+    ):
+        raise ValueError("claude result reported an error")
+    model_usage = result_event.get("modelUsage")
+    if model_usage is not None and (not isinstance(model_usage, dict) or set(model_usage) != {expected_model_id}):
+        raise ValueError("claude modelUsage model mismatch")
+
+    structured = result_event.get("structured_output")
+    if structured is not None:
+        if not isinstance(structured, dict):
+            raise ValueError("invalid claude structured_output")
+        disposition = _parse_disposition(structured)
+    elif isinstance(result_event.get("result"), str):
+        disposition = _parse_disposition(result_event["result"])
+    else:
+        raise ValueError("claude result missing disposition")
+
+    usage, usage_coverage = _parse_claude_usage(result_event.get("usage"))
+    cost_usd, cost_coverage = _parse_claude_cost(result_event.get("total_cost_usd"))
+    return disposition, usage, usage_coverage, cost_usd, cost_coverage
+
+
+def _merge_codex_usage(turns: list[dict[str, Any]]) -> tuple[ProviderUsage | None, UsageCoverage]:
+    if not turns:
+        return None, "missing"
+    totals: list[int | None] = [0, 0, 0]
+    for raw in turns:
+        for idx, key in enumerate(("input_tokens", "cached_input_tokens", "output_tokens")):
+            count = _nonneg_int(raw.get(key))
+            totals[idx] = None if count is None or totals[idx] is None else totals[idx] + count
+    return _finalize_usage(ProviderUsage(totals[0], totals[1], totals[2]))
+
+
+def parse_codex_stream(
+    stdout: bytes, expected_model_id: str,
+) -> tuple[Disposition, ProviderUsage | None, UsageCoverage, float | None, CostCoverage]:
+    last_message: str | None = None
+    completed = False
+    usage_turns: list[dict[str, Any]] = []
+    for event in _parse_jsonl(stdout):
+        if event.get("model") not in (None, expected_model_id):
+            raise ValueError("codex event model mismatch")
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("model") not in (None, expected_model_id):
+            raise ValueError("codex item model mismatch")
+        kind = event.get("type")
+        if kind in ("turn.failed", "error") or event.get("is_error"):
+            raise ValueError("codex stream reported an error")
+        if kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+            text = item.get("text")
+            if not isinstance(text, str):
+                raise ValueError("codex agent_message missing text")
+            last_message = text
+        elif kind == "turn.completed":
+            completed = True
+            raw_usage = event.get("usage")
+            if raw_usage is not None:
+                if not isinstance(raw_usage, dict):
+                    raise ValueError("invalid codex usage object")
+                usage_turns.append(raw_usage)
+    if not completed or last_message is None:
+        raise ValueError("codex stream missing terminal completion or disposition")
+    disposition = _parse_disposition(last_message)
+    usage, usage_coverage = _merge_codex_usage(usage_turns)
+    return disposition, usage, usage_coverage, None, "missing"
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _run_worker(
+    argv: Sequence[str], *, prompt: str, cwd: str, env: Mapping[str, str],
+    cancel_event: threading.Event, timeout_seconds: float,
+) -> bytes:
+    if cancel_event.is_set():
+        raise InterruptedError("review worker cancelled")
+    proc = subprocess.Popen(
+        list(argv), cwd=cwd, env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    stdout_chunks: list[bytes] = []
+
+    def _write_stdin() -> None:
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(prompt.encode("utf-8"))
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def _read_stdout() -> None:
+        assert proc.stdout is not None
+        try:
+            stdout_chunks.append(proc.stdout.read())
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    threads = (
+        threading.Thread(target=_write_stdin, daemon=True),
+        threading.Thread(target=_read_stdout, daemon=True),
+    )
+    for thread in threads:
+        thread.start()
+
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while True:
+            if cancel_event.is_set():
+                _kill_group(proc)
+                proc.wait()
+                raise InterruptedError("review worker cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_group(proc)
+                proc.wait()
+                raise TimeoutError("review worker timed out")
+            try:
+                proc.wait(timeout=min(_POLL_INTERVAL_SECONDS, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
+            _kill_group(proc)
+            proc.wait()
+        for thread in threads:
+            thread.join(timeout=1.0)
+
+    if proc.returncode != 0:
+        raise ValueError(f"review worker exited with status {proc.returncode}")
+    return b"".join(stdout_chunks)
+
+
+def build_review_adapter(config: ReviewWorkerConfig) -> AdapterBuildResult:
+    if config.harness not in _DEFAULT_COMMANDS:
+        raise ValueError(f"unsupported review harness: {config.harness!r}")
+    _positive_number(config.timeout_seconds, "timeout_seconds")
+    raw_command = _DEFAULT_COMMANDS[config.harness] if config.command is None else config.command
+    if isinstance(raw_command, str) or not raw_command or any(not isinstance(p, str) or not p for p in raw_command):
+        raise ValueError("command must be a non-empty sequence of non-empty strings")
+    command = tuple(raw_command)
+
+    lock = threading.Lock()
+    recorded: list[WorkerObservation] = []
+
+    def review(request: ReviewRequest) -> Assessment:
+        if request.model_id != config.model.model_id:
+            raise ValueError("review request model mismatch")
+        _positive_number(request.max_cost_usd, "max_cost_usd")
+        prompt = build_review_prompt(request.payload)
+        started = time.monotonic()
+        scratch_root = tempfile.mkdtemp(prefix="review-worker-")
+        try:
+            os.chmod(scratch_root, 0o700)
+            cwd = os.path.join(scratch_root, "cwd")
+            tmp_dir = os.path.join(scratch_root, "tmp")
+            for path in (cwd, tmp_dir):
+                os.mkdir(path, 0o700)
+                os.chmod(path, 0o700)
+            env = build_worker_env(
+                config.harness, tmp_dir, account_home=config.account_home, approvals=config.approvals,
+            )
+            if config.harness == "claude":
+                argv = build_claude_argv(command, request.model_id, request.max_cost_usd)
+            else:
+                schema_path = os.path.join(scratch_root, "schema.json")
+                with open(schema_path, "w", encoding="utf-8") as handle:
+                    json.dump(REVIEW_RESPONSE_SCHEMA, handle, sort_keys=True)
+                os.chmod(schema_path, 0o600)
+                argv = build_codex_argv(command, request.model_id, cwd, schema_path)
+            stdout = _run_worker(
+                argv, prompt=prompt, cwd=cwd, env=env,
+                cancel_event=request.cancel_event, timeout_seconds=config.timeout_seconds,
+            )
+        finally:
+            shutil.rmtree(scratch_root, ignore_errors=True)
+
+        parser = parse_claude_stream if config.harness == "claude" else parse_codex_stream
+        disposition, usage, usage_coverage, cost_usd, cost_coverage = parser(stdout, request.model_id)
+        observation = WorkerObservation(
+            harness=config.harness, model_id=request.model_id, disposition=disposition,
+            elapsed_ms=(time.monotonic() - started) * 1000.0, usage=usage,
+            usage_coverage=usage_coverage, cost_usd=cost_usd, cost_coverage=cost_coverage,
+        )
+        with lock:
+            recorded.append(observation)
+        return Assessment(model_id=request.model_id, verdict=disposition.verdict, cost_usd=cost_usd, usage=usage)
+
+    def observations() -> tuple[WorkerObservation, ...]:
+        with lock:
+            return tuple(recorded)
+
+    enabled = bool(config.reviewed and config.isolated)
+    adapter = ReviewAdapter(
+        harness=config.harness, model=config.model, review=review,
+        max_cost_usd=config.max_cost_usd, reviewed=enabled, isolated=enabled,
+    )
+    return AdapterBuildResult(adapter=adapter, observations=observations)
