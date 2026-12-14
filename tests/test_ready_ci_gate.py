@@ -17,8 +17,28 @@ from lib.dispatch.constants import (
     CI_SILENT_SECONDS,
 )
 from lib.dispatch.types import RunJob, ci_on_base
+from lib.dispatcher import CIResult, TicketRef
+from lib.factory_md import parse_factory_md
+from lib.feeder import Feeder
+from lib.github_actions import CheckFacts
+from lib.orch_yml import Project
+from lib.poll.github import _required_checks_for
+from lib.poll.graphql import PullSnapshot
+from lib.poll_source import FedPulls, HTTPResult, LivePollSource
 from tests.merge_queue_support import APPROVE, PR, READY, sha
 from tests.test_ci_rerun import RerunBoard, built
+from tests.test_ci_workflow_dispatch import _DispatchPollGh, check_run, wf_run
+from tests.test_feeder import (
+    FACTORY_MD,
+    GITHUB_ORCH,
+    FakeGitHub,
+    FakeLinear,
+    context_for,
+    machines,
+    orch_config,
+)
+from tests.test_github_actions import HEAD
+from tests.test_live_poll import FACTORY, config as live_config, linear_issue
 from tests.test_ready_after_approve import approved_on_red_ci
 from tests.test_review_before_ci import (
     board_with,
@@ -756,3 +776,294 @@ def test_a_same_head_ready_after_a_ci_fix_on_a_non_infra_red_is_dedupe_dropped_a
     assert [job["action"] for job in board.jobs()] == ["build", "fix"]
     assert [reason for reason, _ in needs_attention(board)] == ["dedupe-dropped"]
     assert ci_waits(board) == []
+
+
+FACTORY_REPO = "maxharris1/factory"
+MAIN_REPAIR_FACTORY_MD = (
+    FACTORY.format(tickets="github", ship="handoff")
+    .replace("  verify: none\n", "  verify: none\n  start_before_ci: true\n")
+    .replace("skills: []\n---", "skills: []\nfeeder:\n  required_checks: ['test (*)']\n---")
+)
+
+
+def _record_main_fix_rows(
+    board: RerunBoard,
+    tmp_path: Path,
+    *,
+    repo: str = FACTORY_REPO,
+    ticket_id: str = "42",
+    issue: int = 900,
+    tracker: str = "github",
+    pr_number: str = "42",
+) -> None:
+    feeder = Feeder(
+        board.queue,
+        orch_config(tmp_path, GITHUB_ORCH),
+        machines(tmp_path),
+        github=FakeGitHub(),
+        linear=FakeLinear(),
+        factory_for=lambda project: context_for(FACTORY_MD),
+        head=lambda: None,
+        log=lambda line: None,
+    )
+    with board.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO feeder_main_fix (marker, repo, base, state, issue, last_head, filed_at, title, body) "
+            "VALUES ('m', ?, 'main', 'open', ?, ?, 1.0, 'main is red', '')",
+            (repo.lower(), issue, sha(9)),
+        )
+        connection.execute(
+            "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, "
+            "issue_created_at, branch, pr_number, ticket_id, first_seen_at, seen_at) "
+            "VALUES (?, ?, ?, 'main is red', 'claude', 'fed', 'high', "
+            "1.0, ?, ?, ?, 1.0, 1.0)",
+            (repo.lower(), str(issue), tracker, f"factory/issue-{issue}", pr_number, ticket_id),
+        )
+    board.dispatcher.feeder = feeder
+
+
+def _recorded_shard_pages(
+    *,
+    shard_job_id: int = 20,
+    plan_conclusion: str | None = "success",
+) -> tuple[list[dict], list[dict]]:
+    checks = [
+        check_run(10, "plan", plan_conclusion, "2026-11-25T01:38:00Z", 100),
+        check_run(11, "ci", "success", "2026-11-25T01:38:05Z", 100),
+        check_run(shard_job_id, "test (6)", "failure", "2026-11-25T01:40:00Z", 200),
+    ]
+    workflows = [
+        wf_run(100, "pull_request", ".github/workflows/ci.yml", "2026-11-25T01:37:55Z"),
+        wf_run(200, "workflow_dispatch", ".github/workflows/tests.yml", "2026-11-25T01:39:55Z"),
+    ]
+    return checks, workflows
+
+
+def _poll_ci(
+    db_path: Path,
+    checks: list[dict],
+    workflows: list[dict],
+    *,
+    repo: str = FACTORY_REPO,
+    number: str = "42",
+    labels: tuple[str, ...] = (),
+) -> tuple[CIResult, _DispatchPollGh]:
+    gh = _DispatchPollGh(MAIN_REPAIR_FACTORY_MD, checks, workflows)
+    gh.pull = {
+        "state": "open",
+        "base": {"ref": "main", "sha": "b" * 40},
+        "labels": [{"name": label} for label in labels],
+    }
+    gh.issues = [
+        {"number": int(number), "pull_request": {}, "labels": [{"name": label} for label in labels]}
+    ]
+    orch = replace(live_config(), projects=(Project(repo, factory_ref="main"),))
+    source = LivePollSource(orch, gh_runner=gh, fed_pulls=FedPulls(db_path))
+    try:
+        (ticket,) = source.tracked_tickets((TicketRef(repo, number, "github"),))
+    finally:
+        source.close()
+    return ticket.ci[gh.head], gh
+
+
+def _assert_no_dispatch_calls(calls: list[list[str]]) -> None:
+    assert not any(
+        "dispatches" in part or "workflow_dispatch" in part or part == "POST"
+        for call in calls
+        for part in call
+    )
+
+
+def test_a_red_dispatched_shard_gates_a_main_repair_and_reaches_ci_repair(tmp_path: Path) -> None:
+    board = RerunBoard(tmp_path)
+    board.factory = replace(board.factory, start_before_ci=True, required_checks=("test (*)",))
+    pr = board.open("42", HEAD, repo=FACTORY_REPO)
+    board.go(pr, "go")
+    board.poll()
+    board.finish("claude")
+    _record_main_fix_rows(board, tmp_path, repo=FACTORY_REPO, ticket_id="42")
+
+    checks, workflows = _recorded_shard_pages(shard_job_id=20)
+    first_ci, first_gh = _poll_ci(board.queue.path, checks, workflows)
+    _assert_no_dispatch_calls(first_gh.calls)
+    assert first_ci.status == "failure"
+    assert [(check.name, check.run_id) for check in first_ci.failed] == [("test (6)", "200")]
+
+    pr.ci[pr.head] = first_ci
+    ready = board.ready(pr, pr.head)
+    board.poll()
+
+    assert board.outcome(ready) is None
+    assert board.reruns == [(FACTORY_REPO, "200")]
+    assert board.ci_wait() == ["ci-rerun"]
+    assert board.jobs("review") == []
+    assert board.jobs("fix") == []
+
+    rerun_checks, rerun_workflows = _recorded_shard_pages(shard_job_id=21)
+    rerun_ci, rerun_gh = _poll_ci(board.queue.path, rerun_checks, rerun_workflows)
+    _assert_no_dispatch_calls(rerun_gh.calls)
+    assert rerun_ci.status == "failure"
+    assert [(check.name, check.run_id, check.job_id) for check in rerun_ci.failed] == [
+        ("test (6)", "200", "21")
+    ]
+
+    pr.ci[pr.head] = rerun_ci
+    board.poll()
+
+    assert board.outcome(ready) == "queued-ci-fix"
+    assert board.jobs("review") == []
+    [fix] = board.jobs("fix")
+    evidence = json.loads(fix["detail"])["evidence"]["ci"]
+    assert [(job["check"], job["run_id"]) for job in evidence["jobs"]] == [("test (6)", "200")]
+
+
+@pytest.mark.parametrize("case", ["ordinary", "label-only", "other-repo"])
+def test_only_a_recorded_main_repair_gates_dispatched_shards(tmp_path: Path, case: str) -> None:
+    board = RerunBoard(tmp_path)
+    board.factory = replace(board.factory, start_before_ci=True, required_checks=("test (*)",))
+    pr = board.open("42", HEAD, repo=FACTORY_REPO)
+    board.go(pr, "go")
+    board.poll()
+    board.finish("claude")
+
+    labels: tuple[str, ...] = ()
+    if case == "label-only":
+        labels = ("main-fix",)
+    elif case == "other-repo":
+        _record_main_fix_rows(board, tmp_path, repo="other/repo", ticket_id="42")
+
+    checks, workflows = _recorded_shard_pages()
+    polled_ci, gh = _poll_ci(board.queue.path, checks, workflows, labels=labels)
+    _assert_no_dispatch_calls(gh.calls)
+    assert polled_ci.status == "success"
+    assert polled_ci.failed == ()
+
+    pending_checks, pending_workflows = _recorded_shard_pages(plan_conclusion=None)
+    pending_ci, pending_gh = _poll_ci(board.queue.path, pending_checks, pending_workflows, labels=labels)
+    _assert_no_dispatch_calls(pending_gh.calls)
+    assert pending_ci.status == "pending"
+    assert pending_ci.failed == ()
+
+    pr.ci[pr.head] = pending_ci
+    ready = board.ready(pr, pr.head)
+    board.poll()
+
+    assert board.outcome(ready) == "queued-review"
+    assert [job["head"] for job in board.jobs("review")] == [pr.head]
+    assert board.jobs("fix") == []
+    assert board.reruns == []
+
+
+def test_last_read_cache_invalidates_when_pr_becomes_a_main_repair(tmp_path: Path) -> None:
+    board = RerunBoard(tmp_path)
+    checks, workflows = _recorded_shard_pages()
+    gh = _DispatchPollGh(MAIN_REPAIR_FACTORY_MD, checks, workflows)
+    gh.pull = {"state": "open", "base": {"ref": "main", "sha": "b" * 40}}
+    orch = replace(live_config(), projects=(Project(FACTORY_REPO, factory_ref="main"),))
+    source = LivePollSource(orch, gh_runner=gh, fed_pulls=FedPulls(board.queue.path))
+    try:
+        project = orch.projects[0]
+        factory = source._factory(project)
+        pull = source._github_pull(project.repo, "42")
+        snapshot = PullSnapshot(
+            "42", "fp-1", pull, (), CheckFacts(gh.head, tuple(checks), {"total_count": 0})
+        )
+        before = source._github_ticket(project, factory, "42", snapshot=snapshot)
+        assert before.ci[gh.head].status == "success"
+
+        _record_main_fix_rows(board, tmp_path, repo=FACTORY_REPO, ticket_id="42")
+        source._ticket_cache.clear()
+        after = source._github_ticket(project, factory, "42", snapshot=snapshot)
+        assert after.ci[gh.head].status == "failure"
+        assert [check.name for check in after.ci[gh.head].failed] == ["test (6)"]
+    finally:
+        source.close()
+
+
+def test_required_checks_for_main_fix_dedupes_and_respects_no_ci_base() -> None:
+    factory_text = (
+        FACTORY.format(tickets="github", ship="handoff")
+        .replace(
+            "skills: []\n---",
+            "skills: []\nci:\n  branches: [main]\n  required_checks: [ci, 'test (*)']\n"
+            "feeder:\n  required_checks: ['test (*)', lint]\n---",
+        )
+    )
+    factory, findings = parse_factory_md(factory_text)
+    assert factory is not None and not [f for f in findings if f.severity == "error"]
+    main_pull = {"base": {"ref": "main"}}
+    no_ci_pull = {"base": {"ref": "docs-only"}}
+
+    assert _required_checks_for(factory, main_pull) == ("ci", "test (*)")
+    assert _required_checks_for(factory, main_pull, main_fix=True) == ("ci", "test (*)", "lint")
+    assert _required_checks_for(factory, no_ci_pull, main_fix=True) == ()
+
+    fed_pulls = FedPulls()
+    try:
+        assert fed_pulls.main_fix(FACTORY_REPO, "42") is False
+    finally:
+        fed_pulls.close()
+
+
+def test_linear_main_repair_gates_dispatched_shards_by_identifier(tmp_path: Path) -> None:
+    board = RerunBoard(tmp_path)
+    linear_factory_md = (
+        FACTORY.format(tickets="linear", ship="handoff")
+        .replace("skills: []\n---", "skills: []\nfeeder:\n  required_checks: ['test (*)']\n---")
+    )
+    checks, workflows = _recorded_shard_pages()
+    gh = _DispatchPollGh(linear_factory_md, checks, workflows)
+    gh.pull = {"state": "open", "base": {"ref": "main", "sha": "b" * 40}}
+
+    def transport(url, headers, body, timeout):
+        del url, headers, body, timeout
+        return HTTPResult(200, json.dumps({"data": {"issue": linear_issue(identifier="AUT-42")}}))
+
+    orch = live_config(linear=True)
+    source = LivePollSource(
+        orch,
+        environ={"LINEAR_KEY": "secret-linear-key"},
+        gh_runner=gh,
+        linear_transport=transport,
+        fed_pulls=FedPulls(board.queue.path),
+    )
+    try:
+        (before,) = source.tracked_tickets((TicketRef("acme/widgets", "AUT-42", "linear"),))
+        assert before.ci[gh.head].status == "success"
+
+        _record_main_fix_rows(
+            board,
+            tmp_path,
+            repo="acme/widgets",
+            ticket_id="AUT-42",
+            issue=900,
+            tracker="linear",
+            pr_number="12",
+        )
+        source._ticket_cache.clear()
+        (after,) = source.tracked_tickets((TicketRef("acme/widgets", "AUT-42", "linear"),))
+        assert after.ci[gh.head].status == "failure"
+        assert [check.name for check in after.ci[gh.head].failed] == ["test (6)"]
+    finally:
+        source.close()
+
+
+def test_superseded_red_dispatched_shard_on_main_repair_reads_success(tmp_path: Path) -> None:
+    board = RerunBoard(tmp_path)
+    _record_main_fix_rows(board, tmp_path, repo=FACTORY_REPO, ticket_id="42")
+    checks = [
+        check_run(10, "plan", "success", "2026-11-25T01:38:00Z", 100),
+        check_run(11, "ci", "success", "2026-11-25T01:38:05Z", 100),
+        check_run(20, "test (6)", "failure", "2026-11-25T01:40:00Z", 200),
+        check_run(30, "test (6)", "success", "2026-11-25T01:45:00Z", 201),
+    ]
+    workflows = [
+        wf_run(100, "pull_request", ".github/workflows/ci.yml", "2026-11-25T01:37:55Z"),
+        wf_run(200, "workflow_dispatch", ".github/workflows/tests.yml", "2026-11-25T01:39:55Z"),
+        wf_run(201, "workflow_dispatch", ".github/workflows/tests.yml", "2026-11-25T01:44:55Z"),
+    ]
+
+    polled_ci, gh = _poll_ci(board.queue.path, checks, workflows)
+    _assert_no_dispatch_calls(gh.calls)
+    assert polled_ci.status == "success"
+    assert polled_ci.failed == ()
