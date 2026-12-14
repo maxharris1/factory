@@ -386,3 +386,17 @@ def test_a_rate_outcome_uses_one_estimator_across_task_groups():
 
     assert {g["estimator"] for g in result["task_mix"].values()} == {result["primary_outcome"]["estimator"]}
     assert result["primary_outcome"]["estimator"] == "paired-normal"
+
+
+@pytest.mark.parametrize("unit", ["binary", "boolean", "indicator", "ratio", "rate", ""])
+def test_an_explicitly_binary_unit_keeps_the_exact_paired_binary_interval(unit):
+    spec = _spec(unit=unit)
+
+    wins = score(spec, _fixture(rows={"feature": [(0, 1)] * 5}))
+    ties = score(spec, _fixture(rows={"feature": [(0, 0)] * 6 + [(1, 1)] * 6}))
+
+    assert wins["primary_outcome"]["estimator"] == "paired-binary-exact"
+    assert wins["primary_outcome"]["ci"] == pytest.approx([-0.04365, 1], abs=1e-4)
+    assert wins["verdict"] == "inconclusive"
+    assert ties["primary_outcome"]["estimator"] == "paired-binary-exact"
+    assert ties["primary_outcome"]["ci"] == pytest.approx([-0.2646, 0.2646], abs=1e-4)

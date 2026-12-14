@@ -12,7 +12,9 @@ from lib.post_ship import UNKNOWN
 CONFIDENCE = 0.95
 _Z = statistics.NormalDist().inv_cdf(0.5 + CONFIDENCE / 2)
 _IDENTITY = ("project", "work_id", "work_type")
-_BINARY_UNITS = frozenset({"rate", "proportion", "share", "fraction"})
+_BINARY_UNITS = frozenset({
+    "binary", "boolean", "bool", "indicator", "rate", "ratio", "proportion", "share", "fraction", "probability",
+})
 INTERPRETATION = (
     "observed outcome change on matched pairs; a recommendation for an operator, never applied automatically"
 )
@@ -114,7 +116,7 @@ def _paired_binary(matched: list[tuple[float, float]]) -> dict[str, Any]:
 
 
 def _binary(spec: ExperimentSpec, pairs: Sequence[Mapping[str, Any]]) -> bool:
-    """Only a rate outcome whose every scored value is 0 or 1 is a paired binary observation."""
+    """A binary or rate outcome (by unit, or a unitless `*_rate` metric) whose every scored value is 0 or 1."""
     outcome = spec.primary_outcome
     unit = outcome.unit.strip().lower()
     if unit not in _BINARY_UNITS and (unit or not outcome.metric.endswith("_rate")):
