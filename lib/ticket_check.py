@@ -75,46 +75,38 @@ _HEADER_LINE = re.compile(
 )
 _WRAPPED_EMPHASIS = re.compile(r"^(\*\*|__)(?P<inner>.+)\1$")
 _STANDALONE_NONE = re.compile(r"^[`'\"]?none[`'\"]?\.?$", re.IGNORECASE)
-_STARTS_WITH_NONE = re.compile(r"^[`'\"]?none\b", re.IGNORECASE)
+_NONE_WORD = re.compile(r"\bnone\b", re.IGNORECASE)
 _LINEAR_KEY = re.compile(r"\b[A-Z][A-Z0-9]*-\d+\b")
+_URL_CANDIDATE = re.compile(r"https?://[^\s,;()\[\]<>`'\"]+", re.IGNORECASE)
+_URL_TRAIL = ".:!?*_~"
+_GH_ISSUE_URL_PREFIX = re.compile(
+    r"^https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/",
+    re.IGNORECASE,
+)
+_GH_ISSUE_URL = re.compile(
+    r"^https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/(?P<num>\d+)(?:[/?#].*)?$",
+    re.IGNORECASE,
+)
 _LINEAR_ISSUE_URL = re.compile(
-    r"https?://linear\.app/[^/\s()]+/issue/[A-Z][A-Z0-9]*-\d+(?:[/?#][^\s,;)\]>]*)?",
+    r"^https?://linear\.app/[^/\s()]+/issue/[A-Z][A-Z0-9]*-\d+(?:[/?#].*)?$",
     re.IGNORECASE,
 )
-_VALID_GH_URL = re.compile(
-    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d{1,18}(?:[/?#][^\s,;)\]>]*|(?=[\s,;)\]>.:!?]|$))",
-    re.IGNORECASE,
-)
-_VALID_GH_MD_LINK = re.compile(
-    r"\[[^\]\n#]*\]\(\s*"
-    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d{1,18}(?:[/?#][^\s,;)\]>]*)?"
-    r"\s*\)",
-    re.IGNORECASE,
-)
-_VALID_LINEAR_MD_LINK = re.compile(
-    r"\[[^\]\n#]*\]\(\s*"
-    r"https?://linear\.app/[^/\s()]+/issue/[A-Z][A-Z0-9]*-\d+(?:[/?#][^\s,;)\]>]*)?"
-    r"\s*\)",
-    re.IGNORECASE,
-)
-_OVERSIZED_REF = re.compile(
-    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d{19,}[^\s,;)\]>]*"
-    r"|(?<![\w/.-])[\w.-]+/[\w.-]+#\d{19,}[^\s,;)\]>]*"
-    r"|(?<![\w/&#])#\d{19,}[^\s,;)\]>]*",
-    re.IGNORECASE,
-)
-_BAD_GH_URL = re.compile(
-    r"https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/(?!\d{1,18}(?:[/?#\s,;)\]>.:!?]|$))[^\s,;)\]>]*",
+_MD_LINK = re.compile(
+    r"\[(?P<label>[^\]\n]*)\]\(\s*<?(?P<url>https?://[^\s,;()\[\]<>`'\"]+)>?"
+    r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\s*\)",
     re.IGNORECASE,
 )
 _VALID_HASH_REF = re.compile(r"^(?:[\w.-]+/[\w.-]+)?#\d{1,18}$")
+_OVERSIZED_HASH_REF = re.compile(r"^(?:[\w.-]+/[\w.-]+)?#\d{19,}$")
+_HASH_ENTRY = re.compile(r"[^\s,;()\[\]]*#[^\s,;()\[\]]*")
 _SCHEMELESS_REF_URL = re.compile(
     r"^(?:(?:www\.)?(?:github\.com|linear\.app)/|[\w.-]+/[\w.-]+/(?:issues|pull)/)",
     re.IGNORECASE,
 )
-_ANY_URL = re.compile(r"https?://[^\s,;)\]>]+", re.IGNORECASE)
 _BARE_NUMBER_REF = re.compile(
-    r"(?:^|[\s,])(?:(?:PR|pull\s+request|issue)\s+)?(?P<num>\d+)\b",
+    r"(?:^|(?<=[\s,;()\[\]]))[`'\"*_~<]*"
+    r"(?P<ref>(?:(?:PR|pull\s+request|issue)\s+)?(?P<num>\d+))"
+    r"(?=[`'\"*_~>.:!?]*(?:[\s,;()\[\]]|$))",
     re.IGNORECASE,
 )
 _PARENS = re.compile(r"\([^)]*\)")
@@ -574,58 +566,67 @@ def _check_gate_references(
             seen.add(token)
             findings.append(TicketFinding("error", "bad-reference", field, reason, value=token))
 
-    for match in _OVERSIZED_REF.finditer(masked):
-        token = match.group(0)
-        _add(token, f"`{field}:` reference `{token}` exceeds the 18-digit GitHub issue/PR limit")
-    remaining = _OVERSIZED_REF.sub(" ", masked)
+    def _record_url(raw_url: str) -> None:
+        url = raw_url.rstrip(_URL_TRAIL)
+        gh_match = _GH_ISSUE_URL.fullmatch(url)
+        if gh_match is not None:
+            if len(gh_match.group("num")) > 18:
+                _add(url, f"`{field}:` reference `{url}` exceeds the 18-digit GitHub issue/PR limit")
+            return
+        if _GH_ISSUE_URL_PREFIX.match(url):
+            _add(url, f"`{field}:` URL `{url}` does not end in a GitHub issue or PR number")
+            return
+        if is_linear and _LINEAR_ISSUE_URL.fullmatch(url):
+            return
+        if has_colon:
+            _add(url, f"`{field}:` URL `{url}` is not a supported issue or PR reference")
 
-    for match in _BAD_GH_URL.finditer(remaining):
-        token = match.group(0)
-        _add(token, f"`{field}:` URL `{token}` does not end in a GitHub issue or PR number")
-    remaining = _BAD_GH_URL.sub(" ", remaining)
+    def _replace_md_link(match: re.Match[str]) -> str:
+        _record_url(match.group("url"))
+        label = match.group("label")
+        return f",{label}," if "#" in label else ","
 
-    without_urls = _VALID_GH_URL.sub(" ", _VALID_GH_MD_LINK.sub(" ", remaining))
-    if is_linear:
-        without_urls = _LINEAR_ISSUE_URL.sub(" ", _VALID_LINEAR_MD_LINK.sub(" ", without_urls))
+    without_urls = _MD_LINK.sub(_replace_md_link, masked)
 
-    if has_colon:
-        for match in _ANY_URL.finditer(without_urls):
-            token = match.group(0)
-            _add(token, f"`{field}:` URL `{token}` is not a supported issue or PR reference")
-        without_urls = _ANY_URL.sub(" ", without_urls)
+    def _replace_url(match: re.Match[str]) -> str:
+        _record_url(match.group(0))
+        return ","
+
+    without_urls = _URL_CANDIDATE.sub(_replace_url, without_urls)
 
     for raw in re.split(r"[\s,;()\[\]]+", without_urls):
-        token = raw.lstrip("`'\"<*").rstrip("`'\">*.!?:")
+        token = raw.lstrip("`'\"<*~").rstrip("`'\">*~.!?:")
         if not token:
             continue
         if "#" in token:
-            if not _VALID_HASH_REF.fullmatch(token):
+            if _OVERSIZED_HASH_REF.fullmatch(token):
+                _add(token, f"`{field}:` reference `{token}` exceeds the 18-digit GitHub issue/PR limit")
+            elif not _VALID_HASH_REF.fullmatch(token):
                 _add(token, f"`{field}:` reference `{token}` is not a valid `#N` or `owner/repo#N` reference")
-        elif has_colon and _SCHEMELESS_REF_URL.match(token):
+        elif _SCHEMELESS_REF_URL.match(token):
             _add(
                 token,
                 f"`{field}:` entry `{token}` is not a valid `#N`, `owner/repo#N`, or `https://` issue/PR URL",
             )
 
-    if has_colon:
-        without_valid_refs = _PARENS.sub(" ", re.sub(r"\S*#\S*", " ", without_urls))
-        if is_linear:
-            without_valid_refs = _LINEAR_KEY.sub(" ", without_valid_refs)
-        for match in _BARE_NUMBER_REF.finditer(without_valid_refs):
-            token = match.group(0).strip(" ,")
-            _add(
-                token,
-                f"`{field}:` entry `{token}` is missing `#` (use `#{match.group('num')}` or `owner/repo#{match.group('num')}`)",
-            )
+    without_valid_refs = _HASH_ENTRY.sub(",", _PARENS.sub(" ", without_urls))
+    if is_linear:
+        without_valid_refs = _LINEAR_KEY.sub(",", without_valid_refs)
+    for match in _BARE_NUMBER_REF.finditer(without_valid_refs):
+        token = match.group("ref")
+        _add(
+            token,
+            f"`{field}:` entry `{token}` is missing `#` (use `#{match.group('num')}` or `owner/repo#{match.group('num')}`)",
+        )
 
-        has_valid_ref = bool(github_refs(masked, repo)) or (is_linear and bool(_LINEAR_KEY.search(masked)))
-        if has_valid_ref and _STARTS_WITH_NONE.match(masked) and not findings:
-            _add("none", f"`{field}:` mixes `none` with issue/PR references")
-        if not has_valid_ref and not findings:
-            _add(
-                value,
-                f"`{field}:` value `{value}` contains no valid issue/PR reference (use `#N`, `owner/repo#N`, a GitHub issue/PR URL, or `none`)",
-            )
+    has_valid_ref = bool(github_refs(masked, repo)) or (is_linear and bool(_LINEAR_KEY.search(masked)))
+    if has_valid_ref and _NONE_WORD.search(without_valid_refs) and not findings:
+        _add("none", f"`{field}:` mixes `none` with issue/PR references")
+    if has_colon and not has_valid_ref and not findings:
+        _add(
+            value,
+            f"`{field}:` value `{value}` contains no valid issue/PR reference (use `#N`, `owner/repo#N`, a GitHub issue/PR URL, or `none`)",
+        )
     return findings
 
 

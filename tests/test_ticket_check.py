@@ -892,3 +892,182 @@ def test_predecessor_supplied_journeys_match_feeder_conditional_handling() -> No
     assert bad_syntax.ok is False
     assert bad_syntax.intake_accepted is False
     assert ("features-unknown", "Features") in [(d.code, d.field) for d in bad_syntax.defects]
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_field", "expected_values"),
+    [
+        ("Depends on: #12,34", "Depends on", ("34",)),
+        ("Depends on: 34,#12", "Depends on", ("34",)),
+        ("Depends on: #12;34", "Depends on", ("34",)),
+        ("Depends on: #12,34,56", "Depends on", ("34", "56")),
+        ("Depends on: owner/other#12,34", "Depends on", ("34",)),
+        ("Depends on: #12, `34`", "Depends on", ("34",)),
+        ("Depends on: #12, **34**", "Depends on", ("34",)),
+        ("Depends on: #12, __34__", "Depends on", ("34",)),
+        ("Depends on: #12,PR 34", "Depends on", ("PR 34",)),
+        ("Blocked by: #12,34", "Blocked by", ("34",)),
+        ("Conflicts with: #12,34", "Conflicts with", ("34",)),
+        ("Depends on #12,34", "Depends on", ("34",)),
+        ("Depends on: #12, none", "Depends on", ("none",)),
+        ("Depends on: https://github.com/owner/other/issues/12,34", "Depends on", ("34",)),
+        (
+            "Depends on: https://github.com/owner/other/issues/34.5",
+            "Depends on",
+            ("https://github.com/owner/other/issues/34.5",),
+        ),
+        (
+            "Depends on: `https://github.com/owner/other/issues/abc`",
+            "Depends on",
+            ("https://github.com/owner/other/issues/abc",),
+        ),
+        (
+            "Depends on: https://github.com/owner/other/issues/34_extra",
+            "Depends on",
+            ("https://github.com/owner/other/issues/34_extra",),
+        ),
+        (
+            "Depends on github.com/owner/other/issues/34",
+            "Depends on",
+            ("github.com/owner/other/issues/34",),
+        ),
+    ],
+)
+def test_adjacent_and_wrapped_bad_references_report_offending_field(
+    header: str, expected_field: str, expected_values: tuple[str, ...]
+) -> None:
+    if header.startswith("Depends on"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    assert res.ok is False
+    bad_values = [
+        d.value for d in res.defects if d.code == "bad-reference" and d.field == expected_field
+    ]
+    for expected in expected_values:
+        assert expected in bad_values, f"expected {expected!r} on {expected_field!r}, got {res.defects}"
+
+
+def test_adjacent_valid_hash_refs_and_paren_notes_with_refs_pass() -> None:
+    for header in (
+        "Depends on: #12,#34",
+        "Depends on: #12 (phase 2, see #34)",
+        "Depends on: ~~#12~~",
+        "Blocked by #4, PR #9, open PR #10",
+    ):
+        body = BUG_DRAFT.replace("Depends on: none", header) if header.startswith("Depends on") else f"{header}\n{BUG_DRAFT}"
+        res = preview_ticket(body, repo="home/repo")
+        assert res.ok is True, f"{header!r} produced {res.defects}"
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_deps", "expected_conflicts"),
+    [
+        (
+            "Depends on: `https://github.com/owner/repo/issues/34`",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Blocked by: `https://github.com/owner/repo/issues/34`",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Conflicts with: `https://github.com/owner/repo/pull/34`",
+            (),
+            (Ref("github", "owner/repo", "34"),),
+        ),
+        (
+            "Blocked by `https://github.com/owner/repo/issues/34`",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: `https://github.com/owner/repo/issues/34#issuecomment-123`",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            'Depends on: "https://github.com/owner/repo/issues/34"',
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: 'https://github.com/owner/repo/issues/34'",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: *https://github.com/owner/repo/issues/34*",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: **https://github.com/owner/repo/issues/34**, #12",
+            (Ref("github", "home/repo", "12"), Ref("github", "owner/repo", "34")),
+            (),
+        ),
+        (
+            "Depends on: _https://github.com/owner/repo/issues/34_",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: __https://github.com/owner/repo/issues/34__, #12",
+            (Ref("github", "home/repo", "12"), Ref("github", "owner/repo", "34")),
+            (),
+        ),
+        (
+            "Depends on: ~~https://github.com/owner/repo/issues/34~~",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: <https://github.com/owner/repo/issues/34>",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: (https://github.com/owner/repo/issues/34)",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: [issue 34](<https://github.com/owner/repo/issues/34>)",
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            'Depends on: [issue 34](https://github.com/owner/repo/issues/34 "Issue 34")',
+            (Ref("github", "owner/repo", "34"),),
+            (),
+        ),
+        (
+            "Depends on: https://github.com/owner/repo/issues/34,https://github.com/owner/repo/issues/56",
+            (Ref("github", "owner/repo", "34"), Ref("github", "owner/repo", "56")),
+            (),
+        ),
+    ],
+)
+def test_markdown_delimited_github_issue_urls_preserve_feeder_grammar(
+    header: str, expected_deps: tuple[Ref, ...], expected_conflicts: tuple[Ref, ...]
+) -> None:
+    if header.startswith("Depends on"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    gates = parse_gate_lines(body, "home/repo")
+    assert res.ok is True, f"unexpected defects for {header!r}: {res.defects}"
+    assert res.dependencies == expected_deps == tuple(sorted(gates.blocked_by, key=Ref.sort_key))
+    assert res.conflicts == expected_conflicts == tuple(sorted(gates.conflicts_with, key=Ref.sort_key))
+
+
+def test_markdown_delimited_linear_issue_url_passes() -> None:
+    body = BUG_DRAFT.replace("Depends on: none", "Depends on: `https://linear.app/acme/issue/ENG-42`")
+    res = preview_ticket(body, repo="home/repo", factory=_factory(tickets="linear"))
+    assert res.ok is True, f"unexpected defects: {res.defects}"
