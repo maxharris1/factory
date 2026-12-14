@@ -1115,6 +1115,78 @@ def test_a_reasked_question_wait_brief_carries_risk_prior_attempts_and_the_earli
     assert "prior_decisions" not in fresh_payload
 
 
+def test_prior_attempts_skips_bookkeeping_events_and_keeps_the_real_failure_cause(
+    tmp_path: Path,
+) -> None:
+    board = Board(tmp_path / "timeout")
+    first = board.start("building")
+    board.post("901", CACHE_QUESTION)
+    board.queue.finish(first, owner="claude", handoff_comment_id="901")
+    board.poll()
+    assert board.workflow_state() == "waiting-max"
+
+    board.post("902", CACHE_ANSWER, bot="grok")
+    board.poll()
+    resumed = board.queue.claim("claude")
+    assert resumed is not None
+    stale = list(board.comments)
+    board.poll(at=board.now[0] + board.timeout + 5, comments=stale)
+    assert board.events(resumed.id) == ["timed-out", "reconcile-deferred"]
+    board.poll()
+
+    retry = board.queue.claim("claude")
+    assert retry is not None
+    board.post("903", CACHE_REASK)
+    board.queue.finish(retry.id, owner="claude", handoff_comment_id="903")
+    board.poll()
+    assert board.workflow_state() == "waiting-max"
+
+    snapshot = board.snapshot()
+    with board.queue.connect() as connection:
+        assert wait_brief.enqueue(connection, [snapshot], board.now[0]) == 1
+        (raw,) = connection.execute("SELECT input_json FROM wait_briefs").fetchone()
+    payload = json.loads(raw)
+    assert payload["prior_attempts"] == [
+        "build attempt 1 gen 1 done",
+        "build attempt 1 gen 1 failed (timed-out)",
+        "build attempt 2 gen 2 done",
+    ]
+
+    repo, ticket_id = snapshot.repo, str(snapshot.ticket_id)
+    with board.queue.connect() as connection:
+        t = board.now[0] + 100
+        record_job_event(connection, first, "usage-limit", "lane paused", t - 30)
+        record_job_event(connection, first, "requeued-usage-limit", "requeued", t - 20)
+        record_job_event(connection, first, "handoff-unverified", "missing comment", t - 10)
+        record_job_event(connection, resumed.id, "pre-ready-failed", "gate red", t)
+        record_job_event(connection, resumed.id, "done-deferred", "head unread", t + 1)
+        record_job_event(connection, resumed.id, "waiting-max", "no T6 retry", t + 2)
+        connection.execute(
+            """
+            INSERT INTO jobs (
+                id, repo, ticket_id, action, recipient, source_comment_id,
+                timeout_seconds, generation, attempt, state, created_at,
+                finished_at, last_activity_at, failure_handled, dedupe_key
+            ) VALUES (
+                'requeued-then-failed', ?, ?, 'fix', 'claude', '903',
+                60, 2, 1, 'failed', ?, ?, ?, 1, 'test:requeued-then-failed'
+            )
+            """,
+            (repo, ticket_id, t + 10, t + 20, t + 20),
+        )
+        record_job_event(connection, "requeued-then-failed", "usage-limit", "prior run", t + 11)
+        record_job_event(connection, "requeued-then-failed", "requeued-usage-limit", "requeued", t + 12)
+        record_job_event(connection, "requeued-then-failed", "reconcile-deferred", "no read", t + 21)
+        connection.commit()
+        lines = wait_brief._prior_attempts(connection, repo, ticket_id, wait_brief._tables(connection))
+    assert lines == (
+        "build attempt 1 gen 1 done",
+        "build attempt 1 gen 1 failed (pre-ready-failed)",
+        "build attempt 2 gen 2 done",
+        "fix attempt 1 gen 2 failed",
+    )
+
+
 def test_the_wait_brief_asks_for_risk_evidence_recommendation_and_prior_attempts() -> None:
     token = "ghp_" + "A1b2" * 9
     brief_in = wait_brief.BriefInput(

@@ -127,6 +127,33 @@ INPUT_COMMENT_CAP = 6000
 INPUT_EVIDENCE_CAP = 300
 INPUT_MAX_PRIOR_ATTEMPTS = 5
 INPUT_MAX_PRIOR_DECISIONS = 4
+_BOOKKEEPING_EVENTS = frozenset({
+    "reconcile-deferred",
+    "done-deferred",
+    "requeue-deferred",
+    "retry-deferred",
+    "restore-deferred",
+    "restored-claim",
+    "timeout-held",
+    "retry-skipped",
+    "handoff-verified",
+    "handoff-unverified",
+    "memory-wait",
+    "rerouted",
+    "pre-ready-passed",
+    "local-gate-passed",
+    "local-gate-unavailable",
+    "local-gate-retry",
+    "handed-off",
+    "after-merge",
+    "waiting-max",
+    "resumed-by-answers",
+    "stack-parent-closed",
+    "base-mismatch",
+    "queue-owns-update",
+    "advisory-failed",
+    "advisory-lagging",
+})
 MAX_COMPLETION_TOKENS = 1200
 MAX_RUNNING_REQUESTS = 2
 CONTEXT_KEY = re.compile(r"[a-z_]{1,32}")
@@ -505,6 +532,32 @@ def _evidence_line(text: str) -> str:
     return _cap(" ".join(_redact(text).split()), INPUT_EVIDENCE_CAP)
 
 
+def _failure_causes(connection: sqlite3.Connection, job_ids: Sequence[str]) -> dict[str, str]:
+    if not job_ids:
+        return {}
+    marks = ", ".join("?" for _ in job_ids)
+    rows = connection.execute(
+        f"""
+        SELECT job_id, event FROM job_events
+        WHERE job_id IN ({marks}) AND trim(event) != ''
+        ORDER BY recorded_at DESC, id DESC
+        """,
+        tuple(job_ids),
+    ).fetchall()
+    causes: dict[str, str] = {}
+    stopped: set[str] = set()
+    for job_id, raw in rows:
+        jid = str(job_id)
+        if jid in stopped or jid in causes:
+            continue
+        event = str(raw).strip()
+        if event.startswith(("requeued", "released-")):
+            stopped.add(jid)
+        elif event not in _BOOKKEEPING_EVENTS:
+            causes[jid] = event
+    return causes
+
+
 def _prior_attempts(
     connection: sqlite3.Connection, repo: str, ticket_id: str, tables: set[str]
 ) -> tuple[str, ...]:
@@ -513,18 +566,12 @@ def _prior_attempts(
     rows = connection.execute(
         f"""
         SELECT
+            jobs.id,
             jobs.action,
             jobs.attempt,
             jobs.generation,
             jobs.state,
-            jobs.head,
-            (
-                SELECT event.event
-                FROM job_events AS event
-                WHERE event.job_id = jobs.id AND trim(event.event) != ''
-                ORDER BY event.recorded_at DESC, event.id DESC
-                LIMIT 1
-            ) AS cause
+            jobs.head
         FROM jobs
         WHERE lower(jobs.repo) = ?
           AND jobs.ticket_id = ?
@@ -535,11 +582,13 @@ def _prior_attempts(
         """,
         (repo.lower(), ticket_id, INPUT_MAX_PRIOR_ATTEMPTS),
     ).fetchall()
+    causes = _failure_causes(connection, [str(row[0]) for row in rows if row[4] != "done"])
     lines: list[str] = []
-    for action, attempt, generation, state, head, cause in reversed(rows):
+    for job_id, action, attempt, generation, state, head in reversed(rows):
         parts = [f"{action} attempt {attempt} gen {generation} {state}"]
-        if isinstance(cause, str) and cause.strip():
-            parts.append(f"({cause.strip()})")
+        cause = causes.get(str(job_id))
+        if cause:
+            parts.append(f"({cause})")
         if isinstance(head, str) and head.strip():
             parts.append(f"head {head.strip()[:7]}")
         line = _evidence_line(" ".join(parts))
