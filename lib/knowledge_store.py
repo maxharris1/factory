@@ -19,6 +19,7 @@ from typing import Any
 from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimEvidence,
+    ClaimId,
     ClaimResolutionQuery,
     ClaimResolutionResult,
     ClaimRevision,
@@ -28,7 +29,12 @@ from lib.knowledge_claims import (
     DuplicateClaimError,
     KnowledgeClaim,
     _authorize_query,
+    _evaluate_scope,
+    _find_cycle_nodes,
+    _normalize_statement,
+    _validate_utc,
     resolve_claims,
+    scope_covers,
 )
 from lib.project_identity import ProjectId, ProjectIdentityRegistry
 
@@ -143,6 +149,19 @@ def _build_read_query(
 
 
 _SORTED_JSON_ENCODE = json.JSONEncoder(sort_keys=False, separators=(",", ":")).encode
+_ENCODE_BASESTRING_ASCII = json.encoder.encode_basestring_ascii
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedCandidateClaim:
+    claim_id: str
+    scope: ClaimScope
+    authority: ClaimAuthority
+    statement: str
+    source_kind: str
+    recorded_at: str
+    evidence_kinds: tuple[str, ...]
+    links: tuple[str, ...]
 
 
 def _iso(value: datetime) -> str:
@@ -299,7 +318,10 @@ def _tuple_to_claim(row: Sequence[Any]) -> KnowledgeClaim:
     )
 
 
-def _row_claim_fingerprint(row: Sequence[Any]) -> str:
+def _row_claim_fingerprint(
+    row: Sequence[Any],
+    scope_json_cache: dict[tuple[Any, ...], str] | None = None,
+) -> str:
     (
         _cid,
         scope_kind,
@@ -320,31 +342,218 @@ def _row_claim_fingerprint(row: Sequence[Any]) -> str:
         evidence_json,
         supersedes_json,
     ) = row
-    scope_json = _SORTED_JSON_ENCODE(
-        {
-            "initiative_id": initiative_id,
-            "kind": scope_kind,
-            "owner_id": owner_id,
-            "project_id": project_id,
-            "repo_key": repo_key,
-            "subsystem": subsystem,
-            "ticket_id": ticket_id,
-        }
-    )
+    scope_key = (scope_kind, project_id, owner_id, subsystem, initiative_id, ticket_id, repo_key)
+    scope_json = None if scope_json_cache is None else scope_json_cache.get(scope_key)
+    if scope_json is None:
+        scope_json = _SORTED_JSON_ENCODE(
+            {
+                "initiative_id": initiative_id,
+                "kind": scope_kind,
+                "owner_id": owner_id,
+                "project_id": project_id,
+                "repo_key": repo_key,
+                "subsystem": subsystem,
+                "ticket_id": ticket_id,
+            }
+        )
+        if scope_json_cache is not None:
+            scope_json_cache[scope_key] = scope_json
+    expires_json = "null" if expires_at is None else _ENCODE_BASESTRING_ASCII(expires_at)
+    superseded_by_json = "null" if superseded_by is None else _ENCODE_BASESTRING_ASCII(superseded_by)
     payload_json = (
-        f'{{"authority":{_SORTED_JSON_ENCODE(authority)},'
-        f'"claim_key":{_SORTED_JSON_ENCODE(claim_key)},'
+        f'{{"authority":{_ENCODE_BASESTRING_ASCII(authority)},'
+        f'"claim_key":{_ENCODE_BASESTRING_ASCII(claim_key)},'
         f'"evidence":{evidence_json},'
-        f'"expires_at":{_SORTED_JSON_ENCODE(expires_at)},'
+        f'"expires_at":{expires_json},'
         f'"revision":{revision_json},'
         f'"scope":{scope_json},'
         f'"source":{source_json},'
-        f'"state":{_SORTED_JSON_ENCODE(state)},'
-        f'"statement":{_SORTED_JSON_ENCODE(statement)},'
-        f'"superseded_by":{_SORTED_JSON_ENCODE(superseded_by)},'
+        f'"state":{_ENCODE_BASESTRING_ASCII(state)},'
+        f'"statement":{_ENCODE_BASESTRING_ASCII(statement)},'
+        f'"superseded_by":{superseded_by_json},'
         f'"supersedes":{supersedes_json}}}'
     )
     return hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+
+
+def _verified_links(cid: str, source_url: str | None, evidence: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    if source_url:
+        return (source_url,)
+    if len(evidence) == 1:
+        locator = evidence[0].get("locator")
+        return (locator,) if locator else (f"claim:{cid}",)
+    locators = tuple(dict.fromkeys(item["locator"] for item in evidence if item.get("locator")))
+    return locators if locators else (f"claim:{cid}",)
+
+
+def _verified_from_claim(claim: KnowledgeClaim) -> _VerifiedCandidateClaim:
+    if claim.source.url:
+        links: tuple[str, ...] = (claim.source.url,)
+    else:
+        locators = tuple(dict.fromkeys(item.locator for item in claim.evidence if item.locator))
+        links = locators if locators else (f"claim:{claim.claim_id}",)
+    return _VerifiedCandidateClaim(
+        claim_id=claim.claim_id,
+        scope=claim.scope,
+        authority=claim.authority,
+        statement=claim.statement,
+        source_kind=claim.source.kind,
+        recorded_at=_iso(claim.source.recorded_at),
+        evidence_kinds=tuple(item.kind for item in claim.evidence),
+        links=links,
+    )
+
+
+def _resolve_active_candidate_rows(
+    kept_rows: list[Sequence[Any]],
+    *,
+    resolved_project_id: ProjectId,
+    resolved_repo_key: Any,
+    query: ClaimResolutionQuery,
+    eval_at: datetime,
+) -> list[tuple[Sequence[Any], ClaimScope, ClaimAuthority]]:
+    scope_cache: dict[tuple[Any, ...], ClaimScope] = {}
+    scope_permitted: dict[tuple[Any, ...], bool] = {}
+    in_scope: dict[ClaimId, tuple[Sequence[Any], ClaimScope, ClaimAuthority, ClaimState]] = {}
+
+    for row in kept_rows:
+        cid = ClaimId(row[0])
+        if cid in in_scope:
+            raise DuplicateClaimError(f"duplicate claim_id {cid!r}")
+        scope_key = (row[1], row[2], row[3], row[4], row[5], row[6], row[7])
+        scope = scope_cache.get(scope_key)
+        if scope is None:
+            scope = ClaimScope(
+                kind=row[1],
+                project_id=row[2],
+                owner_id=row[3],
+                subsystem=row[4],
+                initiative_id=row[5],
+                ticket_id=row[6],
+                repo_key=row[7],
+            )
+            scope_cache[scope_key] = scope
+            permitted, _reason = _evaluate_scope(
+                scope,
+                resolved_project_id=resolved_project_id,
+                resolved_repo_key=resolved_repo_key,
+                query=query,
+            )
+            scope_permitted[scope_key] = permitted
+        if not scope_permitted[scope_key]:
+            continue
+        state = ClaimState(row[11])
+        if state is ClaimState.REVOKED:
+            continue
+        in_scope[cid] = (row, scope, ClaimAuthority(row[10]), state)
+
+    valid_edges: dict[ClaimId, list[ClaimId]] = {}
+    invalid_superseders: set[ClaimId] = set()
+
+    for cid, (row, scope, authority, _state) in in_scope.items():
+        sup_json = row[17]
+        if sup_json == "[]":
+            continue
+        accepted: list[ClaimId] = []
+        rejected = False
+        for raw_target in json.loads(sup_json):
+            target_id = ClaimId(raw_target)
+            target = in_scope.get(target_id)
+            if target is None:
+                continue
+            if cid == target_id or authority.rank < target[2].rank or not scope_covers(scope, target[1]):
+                rejected = True
+                break
+            accepted.append(target_id)
+        if rejected:
+            invalid_superseders.add(cid)
+        elif accepted:
+            valid_edges[cid] = accepted
+
+    for cid, (row, scope, authority, _state) in in_scope.items():
+        if cid in invalid_superseders:
+            continue
+        raw_sup_by = row[13]
+        if raw_sup_by is None:
+            continue
+        sup_by = ClaimId(raw_sup_by)
+        superseder = in_scope.get(sup_by)
+        if superseder is None or sup_by in invalid_superseders:
+            continue
+        if sup_by == cid or superseder[2].rank < authority.rank or not scope_covers(superseder[1], scope):
+            continue
+        targets = valid_edges.setdefault(sup_by, [])
+        if cid not in targets:
+            targets.append(cid)
+
+    active_graph = {
+        cid: tuple(targets)
+        for cid, targets in valid_edges.items()
+        if targets and cid not in invalid_superseders
+    }
+    cycle_nodes = _find_cycle_nodes(active_graph) if active_graph else set()
+
+    exp_cache: dict[str, bool] = {}
+
+    def is_expired(row: Sequence[Any], state: ClaimState) -> bool:
+        if state is ClaimState.EXPIRED:
+            return True
+        expires_at = row[12]
+        if expires_at is None:
+            return False
+        cached = exp_cache.get(expires_at)
+        if cached is None:
+            cached = eval_at >= _validate_utc(datetime.fromisoformat(expires_at), "expires_at")
+            exp_cache[expires_at] = cached
+        return cached
+
+    conflicting_by_key: dict[str, list[tuple[Sequence[Any], ClaimScope, ClaimAuthority]]] = {}
+    for cid in cycle_nodes:
+        row, scope, authority, state = in_scope[cid]
+        if not is_expired(row, state):
+            conflicting_by_key.setdefault(row[8], []).append((row, scope, authority))
+
+    superseded_ids: set[ClaimId] = set()
+    for cid, targets in active_graph.items():
+        if cid in cycle_nodes:
+            continue
+        for target_id in targets:
+            if target_id not in cycle_nodes:
+                superseded_ids.add(target_id)
+
+    by_key: dict[str, list[tuple[Sequence[Any], ClaimScope, ClaimAuthority]]] = {}
+    for cid, (row, scope, authority, state) in in_scope.items():
+        if cid in invalid_superseders or cid in cycle_nodes or cid in superseded_ids:
+            continue
+        if is_expired(row, state):
+            continue
+        if state is ClaimState.CONFLICTING:
+            conflicting_by_key.setdefault(row[8], []).append((row, scope, authority))
+            continue
+        by_key.setdefault(row[8], []).append((row, scope, authority))
+
+    active: list[tuple[Sequence[Any], ClaimScope, ClaimAuthority]] = []
+    for key, group in by_key.items():
+        prior_conflicts = conflicting_by_key.get(key)
+        if not prior_conflicts and len(group) == 1:
+            active.append(group[0])
+            continue
+        if prior_conflicts:
+            max_conflict_rank = max(item[2].rank for item in prior_conflicts)
+            group = [item for item in group if item[2].rank >= max_conflict_rank]
+            if not group:
+                continue
+        max_rank = max(item[2].rank for item in group)
+        top = [item for item in group if item[2].rank == max_rank]
+        top_statements = {_normalize_statement(item[0][9]) for item in top}
+        if len(top_statements) > 1:
+            continue
+        winning_statement = next(iter(top_statements))
+        active.extend(top)
+        for item in group:
+            if item[2].rank < max_rank and _normalize_statement(item[0][9]) == winning_statement:
+                active.append(item)
+    return active
 
 
 def _candidate_closure_rows(
@@ -501,30 +710,56 @@ class KnowledgeStore:
         claims = self._read_claims(sql, params)
         return resolve_claims(claims, registry=registry, query=query, now=now)
 
-    def _read_active_for_candidates(
+    def _read_verified_active_candidates(
         self,
         query: ClaimResolutionQuery,
-        candidate_ids: AbstractSet[str],
+        expected_fingerprints: Mapping[str, str],
         *,
         registry: ProjectIdentityRegistry,
         now: datetime | None = None,
-    ) -> dict[str, tuple[KnowledgeClaim, str]]:
-        resolved_project_id, _repo, _repo_key = _authorize_query(registry, query)
-        if not candidate_ids:
+    ) -> dict[str, _VerifiedCandidateClaim]:
+        resolved_project_id, _repo, resolved_repo_key = _authorize_query(registry, query)
+        eval_at = datetime.now(timezone.utc) if now is None else _validate_utc(now, "now")
+        if not expected_fingerprints:
             return {}
         sql, params = _build_read_query(resolved_project_id, query)
         rows = self._read_raw_rows(sql, params)
-        kept_rows = _candidate_closure_rows(rows, candidate_ids)
+        kept_rows = _candidate_closure_rows(rows, expected_fingerprints.keys())
         if not kept_rows:
             return {}
-        row_by_id = {row[0]: row for row in kept_rows}
-        claims = [_tuple_to_claim(row) for row in kept_rows]
-        resolution = resolve_claims(claims, registry=registry, query=query, now=now)
-        return {
-            claim.claim_id: (claim, _row_claim_fingerprint(row_by_id[claim.claim_id]))
-            for claim in resolution.active
-            if claim.claim_id in candidate_ids
-        }
+        active_rows = _resolve_active_candidate_rows(
+            kept_rows,
+            resolved_project_id=resolved_project_id,
+            resolved_repo_key=resolved_repo_key,
+            query=query,
+            eval_at=eval_at,
+        )
+        scope_json_cache: dict[tuple[Any, ...], str] = {}
+        verified: dict[str, _VerifiedCandidateClaim] = {}
+        loads = json.loads
+        for row, scope, authority in active_rows:
+            cid = row[0]
+            expected_fp = expected_fingerprints.get(cid)
+            if expected_fp is None:
+                continue
+            if _row_claim_fingerprint(row, scope_json_cache) == expected_fp:
+                source = loads(row[14])
+                evidence = loads(row[16])
+                verified[cid] = _VerifiedCandidateClaim(
+                    claim_id=cid,
+                    scope=scope,
+                    authority=authority,
+                    statement=row[9],
+                    source_kind=source["kind"],
+                    recorded_at=source["recorded_at"],
+                    evidence_kinds=tuple(item["kind"] for item in evidence),
+                    links=_verified_links(cid, source.get("url"), evidence),
+                )
+            else:
+                live_claim = _tuple_to_claim(row)
+                if claim_fingerprint(live_claim) == expected_fp:
+                    verified[cid] = _verified_from_claim(live_claim)
+        return verified
 
     def all_claims(self) -> list[KnowledgeClaim]:
         """Export every stored claim, in claim_id order, for rebuilding derived indexes."""

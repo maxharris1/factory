@@ -173,12 +173,13 @@ _INSERT_DOC_SQL = """
     )
 """
 
-_SELECT_CANDIDATE_COLUMNS = (
-    "d.doc_id, d.kind, d.scope_kind, d.project_id, d.owner_id, d.subsystem, "
-    "d.initiative_id, d.ticket_id, d.repo_key, d.repo, d.ref_id, d.fingerprint, "
-    "d.revision_sha, d.authority, d.source_kind, d.evidence_kinds, d.recorded_at, "
-    "d.headings, d.text, d.links_json, bm25(docs_fts, 2.0, 1.0) AS bm25_score"
+_SELECT_CANDIDATE_COLUMNS = "d.doc_id, d.kind, d.ref_id, d.fingerprint, bm25(docs_fts, 2.0, 1.0)"
+_SELECT_GUIDANCE_COLUMNS = (
+    "doc_id, scope_kind, project_id, owner_id, subsystem, initiative_id, "
+    "ticket_id, repo_key, repo, revision_sha, authority, source_kind, "
+    "evidence_kinds, text, links_json"
 )
+_SQLITE_IN_CHUNK_SIZE = 500
 
 
 class KnowledgeRetrievalError(RuntimeError):
@@ -265,13 +266,6 @@ class FactPacket:
     @property
     def rendered_chars(self) -> int:
         return len(render_packet(self))
-
-
-@dataclass(frozen=True, slots=True)
-class _RankedCandidate:
-    doc_id: int
-    score: float
-    fact: Fact
 
 
 def render_fact(fact: Fact) -> str:
@@ -513,14 +507,11 @@ def _open_index_readonly(
     connect: Callable[[], sqlite3.Connection] | None,
 ) -> sqlite3.Connection:
     if connect is not None:
-        conn = connect()
-        if conn.row_factory is None:
-            conn.row_factory = sqlite3.Row
-        return conn
+        return connect()
     if not index_path.is_file():
         raise KnowledgeIndexMissingError(f"knowledge retrieval index not found: {index_path}")
     try:
-        conn = sqlite3.connect(
+        return sqlite3.connect(
             f"{index_path.resolve().as_uri()}?mode=ro",
             uri=True,
             timeout=DEFAULT_BUSY_TIMEOUT_SECONDS,
@@ -529,8 +520,6 @@ def _open_index_readonly(
         if not index_path.exists():
             raise KnowledgeIndexMissingError(f"knowledge retrieval index not found: {index_path}") from error
         raise KnowledgeIndexFormatError(f"cannot open knowledge retrieval index {index_path}: {error}") from error
-    conn.row_factory = sqlite3.Row
-    return conn
 
 
 def _verify_index_format(conn: sqlite3.Connection) -> None:
@@ -540,23 +529,49 @@ def _verify_index_format(conn: sqlite3.Connection) -> None:
         raise KnowledgeIndexFormatError(f"invalid knowledge retrieval index metadata: {error}") from error
     if row is None:
         raise KnowledgeIndexFormatError("knowledge retrieval index metadata row is missing")
-    version = int(row["format_version"])
+    version = int(row[0])
     if version != INDEX_FORMAT_VERSION:
         raise KnowledgeIndexFormatError(
             f"knowledge retrieval index format version {version} does not match expected {INDEX_FORMAT_VERSION}"
         )
 
 
-def _scope_from_row(row: sqlite3.Row) -> ClaimScope | None:
+def _fetch_guidance_rows(conn: sqlite3.Connection, doc_ids: list[int]) -> dict[int, tuple[object, ...]]:
+    guidance_by_id: dict[int, tuple[object, ...]] = {}
+    for start in range(0, len(doc_ids), _SQLITE_IN_CHUNK_SIZE):
+        chunk = doc_ids[start : start + _SQLITE_IN_CHUNK_SIZE]
+        placeholders = ",".join("?" for _ in chunk)
+        fetched = conn.execute(
+            f"SELECT {_SELECT_GUIDANCE_COLUMNS} FROM docs WHERE doc_id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        for row in fetched:
+            guidance_by_id[int(row[0])] = tuple(row)
+    return guidance_by_id
+
+
+def _scope_from_guidance_row(row: Sequence[object]) -> ClaimScope | None:
+    kind = row[1]
+    project_id = row[2]
+    owner_id = row[3]
+    subsystem = row[4]
+    initiative_id = row[5]
+    ticket_id = row[6]
+    repo_key = row[7]
+    if not isinstance(kind, str):
+        return None
+    for optional in (project_id, owner_id, subsystem, initiative_id, ticket_id, repo_key):
+        if optional is not None and not isinstance(optional, str):
+            return None
     try:
         return ClaimScope(
-            kind=row["scope_kind"],
-            project_id=None if row["project_id"] is None else ProjectId(row["project_id"]),
-            owner_id=row["owner_id"],
-            subsystem=row["subsystem"],
-            initiative_id=row["initiative_id"],
-            ticket_id=row["ticket_id"],
-            repo_key=None if row["repo_key"] is None else RepoKey(row["repo_key"]),
+            kind=kind,  # type: ignore[arg-type]
+            project_id=None if project_id is None else ProjectId(project_id),
+            owner_id=owner_id,
+            subsystem=subsystem,
+            initiative_id=initiative_id,
+            ticket_id=ticket_id,
+            repo_key=None if repo_key is None else RepoKey(repo_key),
         )
     except InvalidScopeError:
         return None
@@ -644,6 +659,8 @@ def retrieve(
         sql, params = _build_candidate_query(fts_expr, resolved_project_id, resolved_repo_key, request.query)
         try:
             rows = conn.execute(sql, params).fetchall()
+            guidance_ids = [int(row[0]) for row in rows if row[1] == "guidance"]
+            guidance_rows = _fetch_guidance_rows(conn, guidance_ids) if guidance_ids else {}
         except sqlite3.DatabaseError as error:
             raise KnowledgeIndexFormatError(f"failed to query knowledge retrieval index: {error}") from error
     finally:
@@ -652,44 +669,58 @@ def retrieve(
     if not rows:
         return FactPacket(facts=(), omitted=0)
 
-    candidate_claim_ids = {row["ref_id"] for row in rows if row["kind"] == "claim"}
-    active_claims = (
-        store._read_active_for_candidates(request.query, candidate_claim_ids, registry=registry, now=eval_at)
-        if candidate_claim_ids
+    expected_fingerprints = {row[2]: row[3] for row in rows if row[1] == "claim"}
+    verified_claims = (
+        store._read_verified_active_candidates(
+            request.query,
+            expected_fingerprints,
+            registry=registry,
+            now=eval_at,
+        )
+        if expected_fingerprints
         else {}
     )
 
-    ranked: list[_RankedCandidate] = []
+    role_source_boost = _ROLE_SOURCE_BOOST[request.role]
+    role_evidence_boost = _ROLE_EVIDENCE_BOOST[request.role]
+    freshness_cache: dict[str, float] = {}
+    specificity_cache: dict[ClaimScope, float] = {}
+    ranked: list[tuple[float, int, FactKind, str, str, tuple[str, ...]]] = []
+
     for row in rows:
-        kind = row["kind"]
+        doc_id = int(row[0])
+        kind = row[1]
         if kind == "claim":
-            entry = active_claims.get(row["ref_id"])
-            if entry is None:
+            ref_id = row[2]
+            verified = verified_claims.get(ref_id)
+            if verified is None:
                 continue
-            live_claim, row_fp = entry
-            expected_fp = row["fingerprint"]
-            if row_fp != expected_fp and claim_fingerprint(live_claim) != expected_fp:
-                continue
-            evidence_kinds = tuple(ev.kind for ev in live_claim.evidence)
-            score = _score_candidate(
-                bm25_score=row["bm25_score"],
-                scope=live_claim.scope,
-                role=request.role,
-                source_kind=live_claim.source.kind,
-                evidence_kinds=evidence_kinds,
-                authority=live_claim.authority,
-                recorded_at=live_claim.source.recorded_at,
-                eval_at=eval_at,
+            freshness = freshness_cache.get(verified.recorded_at)
+            if freshness is None:
+                freshness = _freshness_score(datetime.fromisoformat(verified.recorded_at), eval_at)
+                freshness_cache[verified.recorded_at] = freshness
+            specificity = specificity_cache.get(verified.scope)
+            if specificity is None:
+                specificity = _scope_specificity(verified.scope)
+                specificity_cache[verified.scope] = specificity
+            ev_kinds = verified.evidence_kinds
+            ev_boost = max((role_evidence_boost.get(ev_kind, 0.0) for ev_kind in ev_kinds), default=0.0)
+            direct_count = sum(1 for ev_kind in ev_kinds if ev_kind in _DIRECT_EVIDENCE_KINDS)
+            ev_score = (verified.authority.rank / 20.0) + 0.6 * (direct_count / (direct_count + 2.0))
+            score = (
+                max(0.0, -float(row[4]))
+                + specificity
+                + role_source_boost.get(verified.source_kind, 0.0)
+                + ev_boost
+                + freshness
+                + ev_score
             )
-            fact = Fact(
-                kind="claim",
-                ref_id=live_claim.claim_id,
-                snippet=_truncate_snippet(live_claim.statement),
-                links=_claim_links(live_claim),
-            )
-            ranked.append(_RankedCandidate(doc_id=int(row["doc_id"]), score=score, fact=fact))
+            ranked.append((-score, doc_id, "claim", verified.claim_id, verified.statement, verified.links))
         elif kind == "guidance":
-            scope = _scope_from_row(row)
+            guidance_row = guidance_rows.get(doc_id)
+            if guidance_row is None:
+                continue
+            scope = _scope_from_guidance_row(guidance_row)
             if scope is None:
                 continue
             permitted, _reason = _evaluate_scope(
@@ -700,18 +731,31 @@ def retrieve(
             )
             if not permitted:
                 continue
-            row_repo = row["repo"]
-            row_sha = row["revision_sha"]
+            row_repo = guidance_row[8]
+            row_sha = guidance_row[9]
             if (
                 not isinstance(row_repo, str)
                 or not isinstance(row_sha, str)
                 or request.trusted_revisions.get(normalize_repo(row_repo)) != row_sha.lower()
             ):
                 continue
+            raw_authority = guidance_row[10]
+            raw_source_kind = guidance_row[11]
+            raw_evidence_kinds = guidance_row[12]
+            raw_text = guidance_row[13]
+            raw_links_json = guidance_row[14]
+            if (
+                not isinstance(raw_authority, str)
+                or not isinstance(raw_source_kind, str)
+                or not isinstance(raw_evidence_kinds, str)
+                or not isinstance(raw_text, str)
+                or not isinstance(raw_links_json, str)
+            ):
+                continue
             try:
-                authority = ClaimAuthority(row["authority"])
-                parsed_evidence = json.loads(row["evidence_kinds"])
-                parsed_links = json.loads(row["links_json"])
+                authority = ClaimAuthority(raw_authority)
+                parsed_evidence = json.loads(raw_evidence_kinds)
+                parsed_links = json.loads(raw_links_json)
             except (ValueError, TypeError, json.JSONDecodeError):
                 continue
             if (
@@ -725,33 +769,37 @@ def retrieve(
             evidence_kinds = tuple(parsed_evidence)
             links = tuple(parsed_links)
             score = _score_candidate(
-                bm25_score=row["bm25_score"],
+                bm25_score=float(row[4]),
                 scope=scope,
                 role=request.role,
-                source_kind=row["source_kind"],
+                source_kind=raw_source_kind,
                 evidence_kinds=evidence_kinds,
                 authority=authority,
                 recorded_at=None,
                 eval_at=eval_at,
             )
-            fact = Fact(
-                kind="guidance",
-                ref_id=row["ref_id"],
-                snippet=_truncate_snippet(row["text"]),
-                links=links,
-            )
-            ranked.append(_RankedCandidate(doc_id=int(row["doc_id"]), score=score, fact=fact))
+            ranked.append((-score, doc_id, "guidance", str(row[2]), raw_text, links))
 
-    ranked.sort(key=lambda item: (-item.score, item.doc_id))
+    ranked.sort(key=lambda item: (item[0], item[1]))
 
     packed: list[Fact] = []
     used_chars = 0
     omitted = 0
-    for candidate in ranked:
-        entry_len = len(render_fact(candidate.fact)) + (1 if packed else 0)
-        if used_chars + entry_len <= request.budget_chars:
-            packed.append(candidate.fact)
-            used_chars += entry_len
+    budget = request.budget_chars
+    for idx, (_neg_score, _doc_id, kind, ref_id, text, links) in enumerate(ranked):
+        sep = 1 if packed else 0
+        remaining = budget - used_chars - sep
+        if remaining < 4:
+            omitted += len(ranked) - idx
+            break
+        snippet = _truncate_snippet(text)
+        if len(snippet) + 4 > remaining:
+            omitted += 1
+            continue
+        entry_len = len(snippet) + 3 + sum(len(link) for link in links) + 2 * (len(links) - 1)
+        if entry_len <= remaining:
+            packed.append(Fact(kind=kind, ref_id=ref_id, snippet=snippet, links=links))
+            used_chars += entry_len + sep
         else:
             omitted += 1
     return FactPacket(facts=tuple(packed), omitted=omitted)
@@ -806,13 +854,15 @@ def evaluate(
     store: KnowledgeStore,
     registry: ProjectIdentityRegistry,
     now: datetime | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> EvalReport:
     """Run each case through retrieve and score recall, stale hits, latency and empty cases."""
+    active_clock = time.perf_counter if clock is None else clock
     results: list[EvalCaseResult] = []
     for case in cases:
-        started = time.perf_counter()
+        started = active_clock()
         packet = retrieve(case.request, index_path=index_path, store=store, registry=registry, now=now)
-        latency_ms = (time.perf_counter() - started) * 1000.0
+        latency_ms = max(0.0, (active_clock() - started) * 1000.0)
         returned = tuple(fact.ref_id for fact in packet.facts)
         results.append(
             EvalCaseResult(

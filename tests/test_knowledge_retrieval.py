@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import gc
 import json
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -1268,7 +1270,15 @@ def test_evaluation_on_fixed_queries(tmp_path: Path) -> None:
     stats = rebuild_index(index_path, store=store, guidance=guidance)
     assert stats.claim_count + stats.guidance_count == 2010
 
-    report = evaluate(cases, index_path=index_path, store=store, registry=registry, now=BASE_TIME + timedelta(hours=1))
+    gc.collect()
+    report = evaluate(
+        cases,
+        index_path=index_path,
+        store=store,
+        registry=registry,
+        now=BASE_TIME + timedelta(hours=1),
+        clock=time.process_time,
+    )
     print(report)
 
     assert len(report.cases) == len(_TOPICS)
@@ -1507,3 +1517,130 @@ def test_candidate_scoped_resolution_preserves_unmatched_lineage_conflicts_and_m
     assert {fact.ref_id for fact in packet.facts} == expected
     assert packet.omitted == 0
 
+
+def test_evaluate_clock_defaults_to_perf_counter_and_supports_custom_clock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = _registry()
+    store = _open_store(tmp_path)
+    index_path = tmp_path / "retrieval.sqlite"
+    claim = _make_claim(
+        "c-clock",
+        scope=ClaimScope.for_project(PROJECT_A, repo_key=REPO_KEY_A),
+        claim_key="clock.rule",
+        statement="Worker clock rule is deterministic.",
+    )
+    store.record(claim)
+    rebuild_index(index_path, store=store)
+    eval_cases = (
+        EvalCase(
+            name="clock-1",
+            request=RetrievalRequest(
+                query=ClaimResolutionQuery(requester_repo=REPO_A),
+                role="builder",
+                text="worker clock rule",
+                budget_chars=500,
+            ),
+            expected_ids=frozenset({"c-clock"}),
+        ),
+        EvalCase(
+            name="clock-2",
+            request=RetrievalRequest(
+                query=ClaimResolutionQuery(requester_repo=REPO_A),
+                role="builder",
+                text="worker clock rule",
+                budget_chars=500,
+            ),
+            expected_ids=frozenset({"c-clock"}),
+        ),
+    )
+
+    perf_ticks = iter([10.0, 10.125, 20.0, 20.300])
+    monkeypatch.setattr("lib.knowledge_retrieval.time.perf_counter", lambda: next(perf_ticks))
+    default_report = evaluate(eval_cases, index_path=index_path, store=store, registry=registry, now=BASE_TIME)
+    assert default_report.recall == 1.0
+    assert default_report.p95_ms == pytest.approx(300.0)
+
+    custom_ticks = iter([5.0, 5.010, 6.0, 6.020])
+    custom_report = evaluate(
+        eval_cases,
+        index_path=index_path,
+        store=store,
+        registry=registry,
+        now=BASE_TIME,
+        clock=lambda: next(custom_ticks),
+    )
+    assert custom_report.recall == 1.0
+    assert custom_report.p95_ms == pytest.approx(20.0)
+
+
+def test_candidate_fast_path_rejects_tampered_store_and_ignores_tampered_index_fields(
+    tmp_path: Path,
+) -> None:
+    registry = _registry()
+    store = _open_store(tmp_path)
+    index_path = tmp_path / "retrieval.sqlite"
+    scope = ClaimScope.for_project(PROJECT_A, repo_key=REPO_KEY_A)
+    token = "quartz"
+
+    c_live = _make_claim(
+        "c-live",
+        scope=scope,
+        claim_key="k.live",
+        statement=f"Live   {token}   statement.",
+        url="https://example.com/live",
+    )
+    c_tampered_ev = _make_claim(
+        "c-tampered-ev",
+        scope=scope,
+        claim_key="k.ev",
+        statement=f"Claim {token} with tampered evidence.",
+    )
+    c_tampered_rev = _make_claim(
+        "c-tampered-rev",
+        scope=scope,
+        claim_key="k.rev",
+        statement=f"Claim {token} with tampered revision.",
+    )
+    for claim in (c_live, c_tampered_ev, c_tampered_rev):
+        store.record(claim)
+    rebuild_index(index_path, store=store)
+
+    with closing(sqlite3.connect(store.path)) as conn:
+        conn.execute(
+            "UPDATE knowledge_claims SET evidence_json = ? WHERE claim_id = 'c-tampered-ev'",
+            (json.dumps([{"digest": None, "kind": "file_span", "locator": "lib/tampered.py#L1", "observed_at": None, "summary": "tampered"}]),),
+        )
+        conn.execute(
+            "UPDATE knowledge_claims SET revision_json = ? WHERE claim_id = 'c-tampered-rev'",
+            (json.dumps({"content_hash": None, "git_sha": "f" * 40, "ref": "main", "version": 2}),),
+        )
+        conn.commit()
+
+    with closing(sqlite3.connect(index_path)) as conn:
+        conn.execute(
+            "UPDATE docs SET text = ?, links_json = ?, source_kind = ? WHERE ref_id = 'c-live'",
+            ("Tampered index snippet", json.dumps(["https://evil.example/link"]), "agent_inference"),
+        )
+        conn.commit()
+
+    # Exact budget after collapsing spaces: "Live quartz statement. (https://example.com/live)" -> 49 chars
+    expected_rendered = "Live quartz statement. (https://example.com/live)"
+    packet = retrieve(
+        RetrievalRequest(
+            query=ClaimResolutionQuery(requester_repo=REPO_A),
+            role="builder",
+            text=token,
+            budget_chars=len(expected_rendered),
+        ),
+        index_path=index_path,
+        store=store,
+        registry=registry,
+        now=BASE_TIME + timedelta(hours=1),
+    )
+    assert [fact.ref_id for fact in packet.facts] == ["c-live"]
+    assert packet.facts[0].snippet == "Live quartz statement."
+    assert packet.facts[0].links == ("https://example.com/live",)
+    assert packet.omitted == 0
+    assert packet.rendered_chars == len(expected_rendered)
