@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Mapping, Protocol
 
 from lib.project_identity import ProjectId, ProjectIdentityError, UnknownRepoError, normalize_repo
 from lib.project_manifest import ProjectManifest, TrustedSettings
@@ -71,14 +71,16 @@ class ProvisionTracker(Protocol):
     """`create_repo` records `marker` on the remote within the same call, and `get_repo` returns it.
 
     After a lost create response, the marker is the only proof the repo is ours.
+    `create_file` writes only when `path` is absent on the branch and returns False, writing nothing, when it exists.
     """
 
     def get_repo(self, repo: str) -> RemoteRepo | None: ...
     def create_repo(self, repo: str, visibility: str, marker: ProvisionMarker) -> RemoteRepo: ...
     def branch_exists(self, repo: str, branch: str) -> bool: ...
     def create_branch(self, repo: str, branch: str) -> None: ...
+    def list_files(self, repo: str, branch: str) -> Mapping[str, RemoteFile]: ...
     def get_file(self, repo: str, branch: str, path: str) -> RemoteFile | None: ...
-    def put_file(self, repo: str, branch: str, path: str, content: bytes, executable: bool) -> None: ...
+    def create_file(self, repo: str, branch: str, path: str, content: bytes, executable: bool) -> bool: ...
     def has_label(self, repo: str, label: str) -> bool: ...
     def create_label(self, repo: str, label: str) -> None: ...
     def get_staged_registration(self, repo: str) -> StagedRegistration | None: ...
@@ -169,26 +171,32 @@ def apply_plan(
     def verify() -> None:
         _verified_id(tracker.get_repo(plan.repo), plan, pinned_id, manifest, trusted)
 
+    branch_exists = tracker.branch_exists(plan.repo, plan.branch)
     verify()
-    if not tracker.branch_exists(plan.repo, plan.branch):
+    if not branch_exists:
         tracker.create_branch(plan.repo, plan.branch)
-    for item in files:
+    wanted = {item.path: RemoteFile(item.text.encode(), item.executable) for item in files}
+    existing = tracker.list_files(plan.repo, plan.branch)
+    verify()
+    if any(wanted.get(path) != remote_file for path, remote_file in existing.items()):
+        raise ProvisionHaltError("unowned-file")
+    for path, remote_file in wanted.items():
+        if path in existing:
+            continue
         verify()
-        wanted = RemoteFile(item.text.encode(), item.executable)
-        existing = tracker.get_file(plan.repo, plan.branch, item.path)
-        if existing is None:
-            tracker.put_file(plan.repo, plan.branch, item.path, wanted.content, wanted.executable)
-        elif existing != wanted:
-            raise ProvisionHaltError("unowned-file")
+        if not tracker.create_file(plan.repo, plan.branch, path, remote_file.content, remote_file.executable):
+            if tracker.get_file(plan.repo, plan.branch, path) != remote_file:
+                raise ProvisionHaltError("unowned-file")
     for label in plan.labels:
+        has_label = tracker.has_label(plan.repo, label)
         verify()
-        if not tracker.has_label(plan.repo, label):
+        if not has_label:
             tracker.create_label(plan.repo, label)
     registration = StagedRegistration(plan.repo, manifest.project_id, plan.digest, plan.registration)
-    verify()
     staged = tracker.get_staged_registration(plan.repo)
+    verify()
     if staged is None:
         tracker.stage_registration(registration)
     elif staged != registration:
         raise ProvisionHaltError("registration-mismatch")
-    return ProvisionResult(pinned_id, plan.branch, tuple(item.path for item in files), plan.labels, registration)
+    return ProvisionResult(pinned_id, plan.branch, tuple(wanted), plan.labels, registration)
