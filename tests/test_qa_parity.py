@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import signal
+import subprocess
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
@@ -8,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from lib import qa_browser_evidence, qa_capabilities as caps, qa_fixture_db
+from lib import qa_browser_evidence, qa_capabilities as caps, qa_env, qa_fixture_db, qa_smoke
 from lib.factory_md import QA_RUNNERS, QaConfig, QaLane, QaRunner
 from lib.qa_env_manifest import (
     COMPARABLE_RECEIPT_KEYS,
@@ -21,6 +25,7 @@ from lib.qa_env_manifest import (
 from lib.qa_observations import Observations, ProbeJob, read_observations
 from lib.qa_runners import Lane, claude_cloud, cursor_cloud
 from lib.qa_runners.cursor_cloud import CursorCloudConfig, CursorCloudRunner
+from tests.conftest import sandbox_env
 from tests.cursor_api_fake import CursorApiFake
 from tests.test_local_qa_capabilities import (
     SEEDED_BODY,
@@ -28,6 +33,7 @@ from tests.test_local_qa_capabilities import (
     _api_get_notes,
     _api_submit,
     _boot_lane,
+    _seed_notes,
 )
 from tests.test_qa_claude_cloud import _lane as _claude_lane, _runner as _claude_runner
 
@@ -77,17 +83,24 @@ def _seeded_journey_stream(
     *,
     fail_signals: Iterable[str] = (),
     probe_overrides: dict[str, tuple[bool, str]] | None = None,
+    probe_sequences: dict[str, Sequence[tuple[bool, str]]] | None = None,
     omit_probes: Iterable[str] = (),
     emit_browser: bool = True,
 ) -> bytes:
     overrides = probe_overrides or {}
+    sequences = probe_sequences or {}
     active = set(job.probes) - set(omit_probes)
     records: list[dict[str, object]] = []
 
     def add_probe(capability: str, ok: bool, detail: str) -> None:
-        if capability in active:
-            ok, detail = overrides.get(capability, (ok, detail))
-            records.append({"kind": "probe", "capability": capability, "ok": ok, "detail": detail})
+        if capability not in active:
+            return
+        if capability in sequences:
+            for seq_ok, seq_detail in sequences[capability]:
+                records.append({"kind": "probe", "capability": capability, "ok": seq_ok, "detail": seq_detail})
+            return
+        ok, detail = overrides.get(capability, (ok, detail))
+        records.append({"kind": "probe", "capability": capability, "ok": ok, "detail": detail})
 
     with _boot_lane(tmp_path, lane_no=lane_no, run_id=job.run_id) as booted:
         status, seeded_notes = _api_get_notes(booted.url)
@@ -172,6 +185,7 @@ def _run_adapter_manifest(
     optional: Iterable[str] = (),
     fail_signals: Iterable[str] = (),
     probe_overrides: dict[str, tuple[bool, str]] | None = None,
+    probe_sequences: dict[str, Sequence[tuple[bool, str]]] | None = None,
     omit_probes: Iterable[str] = (),
     emit_browser: bool = True,
 ) -> tuple[Observations, EnvironmentManifest]:
@@ -184,11 +198,36 @@ def _run_adapter_manifest(
         job,
         fail_signals=fail_signals,
         probe_overrides=probe_overrides,
+        probe_sequences=probe_sequences,
         omit_probes=omit_probes,
         emit_browser=emit_browser,
     )
     obs = _collect_for_adapter(adapter_root, runner_name, job, raw, qa, browser=browser)
     return obs, build_manifest(job, obs, claims, optional=optional)
+
+
+def _run_smoke_script(qa: QaConfig, cwd: Path, *, timeout: float) -> tuple[bool, str, str]:
+    with subprocess.Popen(
+        ["sh", "-c", qa_smoke._script(qa)],
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as proc:
+        try:
+            stdout, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            stdout, _ = proc.communicate()
+            return False, f"smoke script timed out after {timeout:.1f}s", stdout
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+    if proc.returncode == 0:
+        return True, "smoke script passed after delayed readiness", stdout
+    return False, f"smoke script exited {proc.returncode}", stdout
 
 
 def test_same_seeded_journey_yields_comparable_receipts(tmp_path: Path) -> None:
@@ -357,3 +396,247 @@ def test_manifest_and_probe_job_validation() -> None:
         "needs-both": {caps.APP_SERVICES: caps.UNAVAILABLE, caps.FIXTURES: caps.INAPPLICABLE}
     }
     assert manifest.receipt()["missing_optional"] == {"browser:weberror": caps.UNAVAILABLE}
+
+
+@pytest.mark.parametrize(
+    ("history", "failure_detail"),
+    [
+        (
+            [(True, "browser events captured"), (False, "browser crashed after submit")],
+            "browser crashed after submit",
+        ),
+        (
+            [(False, "browser crashed before submit"), (True, "browser events captured")],
+            "browser crashed before submit",
+        ),
+    ],
+    ids=["ok-then-fail", "fail-then-ok"],
+)
+def test_contradictory_browser_history_never_reports_parity(
+    tmp_path: Path, history: list[tuple[bool, str]], failure_detail: str
+) -> None:
+    qa = _qa()
+    receipts: dict[str, dict[str, object]] = {}
+    for lane_no, runner_name in enumerate(QA_RUNNERS, start=1):
+        _, manifest = _run_adapter_manifest(
+            tmp_path,
+            runner_name,
+            lane_no,
+            qa,
+            DEFAULT_CLAIMS,
+            probe_sequences={caps.BROWSER: history},
+        )
+        receipt = manifest.receipt()
+        assert manifest.parity is False
+        assert receipt["capabilities"][caps.BROWSER] == caps.UNAVAILABLE
+        assert receipt["untestable"] == {"browser-submit-journey": {caps.BROWSER: caps.UNAVAILABLE}}
+        explanations = receipt["explanations"]
+        assert isinstance(explanations, dict)
+        for testable_claim in ("seeded-note-journey", "artifact-evidence"):
+            assert testable_claim not in receipt["untestable"]
+            assert testable_claim not in explanations
+        explanation = explanations["browser-submit-journey"]
+        assert explanation.startswith("browser-submit-journey cannot be tested:")
+        assert failure_detail in explanation
+        assert runner_name in explanation
+        receipts[runner_name] = receipt
+
+    comparable = [_comparable(receipts[name]) for name in QA_RUNNERS]
+    assert comparable[0] == comparable[1] == comparable[2]
+
+
+def test_delayed_readiness_after_clean_launcher_exit(tmp_path: Path) -> None:
+    delayed_ws = tmp_path / "delayed-ready"
+    delayed_ws.mkdir()
+    qa_delayed = QaConfig(
+        runners=tuple(QaRunner(name, "qa-prod") for name in QA_RUNNERS),
+        lane=QaLane(
+            boot="(sleep 0.5 && touch ready) >/dev/null 2>&1 &",
+            base_url="http://127.0.0.1:3000",
+            doctor=("test -f ready", "touch healthy"),
+        ),
+        profile="full-stack",
+        fixtures_load="touch seeded",
+    )
+    ok, detail, stdout = _run_smoke_script(qa_delayed, delayed_ws, timeout=5.0)
+    assert ok is True
+    assert stdout.splitlines() == ["boot", "health", "seed"]
+    assert (delayed_ws / "ready").is_file()
+    assert (delayed_ws / "healthy").is_file()
+    assert (delayed_ws / "seeded").is_file()
+
+    _, delayed_manifest = _run_adapter_manifest(
+        tmp_path / "delayed-manifest",
+        "local-docker",
+        1,
+        qa_delayed,
+        DEFAULT_CLAIMS,
+        probe_overrides={caps.APP_SERVICES: (ok, detail)},
+    )
+    delayed_receipt = delayed_manifest.receipt()
+    assert delayed_receipt["capabilities"][caps.APP_SERVICES] == caps.MEASURED
+    assert delayed_manifest.untestable == ()
+    assert delayed_manifest.parity is True
+
+    never_ws = tmp_path / "never-ready"
+    never_ws.mkdir()
+    qa_never = QaConfig(
+        runners=tuple(QaRunner(name, "qa-prod") for name in QA_RUNNERS),
+        lane=QaLane(
+            boot="true",
+            base_url="http://127.0.0.1:3000",
+            doctor=("test -f never-ready",),
+        ),
+        profile="full-stack",
+        fixtures_load="touch seeded",
+    )
+    never_ok, never_detail, never_stdout = _run_smoke_script(qa_never, never_ws, timeout=0.8)
+    assert never_ok is False
+    never_stages = never_stdout.splitlines()
+    assert "health" in never_stages
+    assert "seed" not in never_stages
+    assert not (never_ws / "seeded").exists()
+
+    _, never_manifest = _run_adapter_manifest(
+        tmp_path / "never-manifest",
+        "local-docker",
+        2,
+        qa_never,
+        DEFAULT_CLAIMS,
+        probe_overrides={caps.APP_SERVICES: (False, never_detail)},
+    )
+    never_receipt = never_manifest.receipt()
+    assert never_receipt["capabilities"][caps.APP_SERVICES] == caps.UNAVAILABLE
+    assert never_manifest.parity is False
+    assert never_receipt["untestable"] == {
+        "seeded-note-journey": {caps.APP_SERVICES: caps.UNAVAILABLE},
+        "browser-submit-journey": {caps.APP_SERVICES: caps.UNAVAILABLE},
+    }
+    explanations = never_receipt["explanations"]
+    assert isinstance(explanations, dict)
+    assert "artifact-evidence" not in never_receipt["untestable"]
+    assert "artifact-evidence" not in explanations
+    for claim_name in ("seeded-note-journey", "browser-submit-journey"):
+        explanation = explanations[claim_name]
+        assert explanation.startswith(f"{claim_name} cannot be tested:")
+        assert caps.APP_SERVICES in explanation
+        assert caps.UNAVAILABLE in explanation
+        assert never_detail in explanation
+        assert "local-docker" in explanation
+
+
+def test_missing_snapshot_refuses_restore_without_a_fixture(tmp_path: Path) -> None:
+    lane_root = tmp_path / "no-snapshot-lane"
+    home = tmp_path / "no-snapshot-home"
+    lane_root.mkdir()
+    home.mkdir()
+    env = sandbox_env(home)
+    handle = qa_fixture_db.claim(lane_root, "fixture.db", lane="1", run_id="run-no-snapshot", env=env)
+    _seed_notes(handle, env)
+    before = qa_fixture_db.aggregate(handle, env=env)
+    before_bytes = handle.db.read_bytes()
+
+    with pytest.raises(qa_fixture_db.FixtureRefused, match="no baseline") as exc_info:
+        qa_fixture_db.restore(handle, env=env)
+
+    assert list(handle.root.glob(".fixture-baseline-*")) == []
+    assert sorted(p.name for p in handle.root.iterdir()) == sorted([qa_fixture_db.MARKER_NAME, "fixture.db"])
+    assert qa_fixture_db.aggregate(handle, env=env) == before
+    assert handle.db.read_bytes() == before_bytes
+
+    qa = _qa()
+    receipts: dict[str, dict[str, object]] = {}
+    records = [
+        {"kind": "probe", "capability": caps.APP_SERVICES, "ok": True, "detail": "fixture app responded 200"},
+        {"kind": "probe", "capability": caps.FIXTURES, "ok": True, "detail": "seeded note readable over API"},
+        {"kind": "probe", "capability": caps.DATASTORE, "ok": False, "detail": str(exc_info.value)},
+        {"kind": "probe", "capability": caps.BROWSER, "ok": True, "detail": "browser events captured"},
+        {"kind": "probe", "capability": caps.ARTIFACTS, "ok": True, "detail": "evidence recorded"},
+        {"kind": "done"},
+    ]
+    raw = "".join(json.dumps(record, sort_keys=True) + "\n" for record in records).encode("utf-8")
+
+    for lane_no, runner_name in enumerate(QA_RUNNERS, start=1):
+        adapter_root = tmp_path / f"missing-snapshot-{runner_name}-{lane_no}"
+        adapter_root.mkdir(parents=True, exist_ok=True)
+        job = probe_job_for(runner_name, qa, str(lane_no), f"run-no-snapshot-{lane_no}", browser=True)
+        obs = _collect_for_adapter(adapter_root, runner_name, job, raw, qa, browser=True)
+        manifest = build_manifest(job, obs, DEFAULT_CLAIMS)
+        receipt = manifest.receipt()
+        assert manifest.complete is True
+        assert manifest.parity is False
+        assert receipt["capabilities"][caps.DATASTORE] == caps.UNAVAILABLE
+        assert receipt["untestable"] == {"seeded-note-journey": {caps.DATASTORE: caps.UNAVAILABLE}}
+        explanations = receipt["explanations"]
+        assert isinstance(explanations, dict)
+        for testable_claim in ("browser-submit-journey", "artifact-evidence"):
+            assert testable_claim not in receipt["untestable"]
+            assert testable_claim not in explanations
+        explanation = explanations["seeded-note-journey"]
+        assert explanation.startswith("seeded-note-journey cannot be tested:")
+        assert "no baseline" in explanation
+        assert runner_name in explanation
+        receipts[runner_name] = receipt
+
+    comparable = [_comparable(receipts[name]) for name in QA_RUNNERS]
+    assert comparable[0] == comparable[1] == comparable[2]
+
+
+def test_receipts_hold_no_secrets_or_production_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_secret = "sentinel-env-secret-98765432"
+    probe_secret = "probe-bearer-9988776655443322"
+    url_pass = "sentinelpass123"
+    url_host = "prod-db.sentinel.internal"
+    sentinel_state = tmp_path / "prod-state-sentinel"
+    sentinel_db = sentinel_state / "orch.db"
+
+    monkeypatch.setenv("FACTORY_SENTINEL_SECRET", env_secret)
+    monkeypatch.setenv("ORCH_DB", str(sentinel_db))
+    monkeypatch.setenv("ORCH_STATE_DIR", str(sentinel_state))
+
+    qa = _qa()
+    forbidden = (
+        env_secret,
+        probe_secret,
+        url_pass,
+        url_host,
+        str(sentinel_db),
+        str(sentinel_state),
+        str(qa_env.DEFAULT_STATE_REL),
+        "/srv/orch",
+    )
+    failing_detail = (
+        f"boot failed at https://sentinel-user:{url_pass}@{url_host}/v1/boot "
+        f"with Bearer {probe_secret} and secret={env_secret}"
+    )
+
+    for lane_no, runner_name in enumerate(QA_RUNNERS, start=1):
+        _, normal_manifest = _run_adapter_manifest(
+            tmp_path / "normal", runner_name, lane_no, qa, DEFAULT_CLAIMS
+        )
+        assert normal_manifest.parity is True
+        normal_serialized = json.dumps(normal_manifest.receipt(), sort_keys=True)
+        for secret in forbidden:
+            assert secret not in normal_serialized
+
+        _, failed_manifest = _run_adapter_manifest(
+            tmp_path / "failed",
+            runner_name,
+            lane_no + 10,
+            qa,
+            DEFAULT_CLAIMS,
+            probe_overrides={caps.APP_SERVICES: (False, failing_detail)},
+        )
+        assert failed_manifest.parity is False
+        failed_receipt = failed_manifest.receipt()
+        failed_serialized = json.dumps(failed_receipt, sort_keys=True)
+        for secret in forbidden:
+            assert secret not in failed_serialized
+        explanation = failed_receipt["explanations"]["seeded-note-journey"]
+        assert "[redacted-url]" in explanation
+        assert "[redacted]" in explanation
+
+    assert not sentinel_db.exists()
+    assert not sentinel_state.exists()
