@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import hashlib
 import http.client
@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 from types import MappingProxyType
 import urllib.error
 import urllib.parse
@@ -22,7 +23,7 @@ import urllib.request
 from lib import qa_capabilities
 from lib.factory_md import QaConfig
 from lib.qa_capabilities import APP_SERVICES, DATASTORE, UNAVAILABLE, Capability
-from lib.qa_observations import ProbeJob, needs_docker
+from lib.qa_observations import DETAIL_CAP, Observations, ProbeJob, needs_docker, read_observations
 from lib.qa_runners import (
     ActivityEntry,
     ActivityKind,
@@ -32,10 +33,12 @@ from lib.qa_runners import (
     LaunchError,
     LaunchFailed,
     Launched,
+    Runner,
     RunnerOutage,
     UsageLimit,
     register,
 )
+from lib.redact import redact
 
 RUNNER_NAME = "cursor-cloud"
 DEFAULT_API_BASE = "https://api.cursor.com"
@@ -48,6 +51,9 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_LAUNCH_TIMEOUT_SECONDS = 30.0
 OBSERVATION_PREFIX = "qa-observation:"
 MAX_OBSERVATION_LINES = 256
+DEFAULT_COLLECTION_TIMEOUT_SECONDS = 600.0
+DEFAULT_COLLECTION_POLL_INTERVAL_SECONDS = 5.0
+_COLLECTION_NEXT_STEP = "inspect the agent conversation and re-run the lane"
 _DOCKER_LIMITATION = "Cursor cloud lanes are Docker-free. Use Docker-free boot, doctor and seed commands."
 CURSOR_CLOUD_LIMITS: Mapping[str, str] = MappingProxyType(
     {APP_SERVICES: _DOCKER_LIMITATION, DATASTORE: _DOCKER_LIMITATION}
@@ -119,6 +125,75 @@ def cursor_observation_lines(entries: Sequence[ActivityEntry], *, max_lines: int
     if max_lines < 1:
         raise ValueError("max_lines must be at least 1")
     return "".join(f"{line}\n" for line in islice(_observation_payloads(entries), max_lines)).encode("utf-8")
+
+
+def _sanitize_diagnostic(text: str) -> str:
+    return " ".join(redact(text).split())[:DETAIL_CAP]
+
+
+def _check_bound(value: float, label: str) -> None:
+    if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{label} must be a finite number >= 0")
+
+
+def collect_cursor_observations(
+    runner: Runner,
+    agent_id: str,
+    job: ProbeJob,
+    qa: QaConfig,
+    *,
+    browser: bool,
+    timeout_seconds: float = DEFAULT_COLLECTION_TIMEOUT_SECONDS,
+    poll_interval: float = DEFAULT_COLLECTION_POLL_INTERVAL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Observations:
+    _check_bound(timeout_seconds, "timeout_seconds")
+    _check_bound(poll_interval, "poll_interval")
+
+    obs = read_observations(job, b"", qa, browser=browser)
+    interrupted: str | None = None
+    cleanup: list[str] = []
+    deadline = clock() + timeout_seconds
+    try:
+        while True:
+            try:
+                state = runner.status(agent_id)
+                lines = cursor_observation_lines(runner.activity(agent_id))
+            except (LaunchError, OSError, TimeoutError) as exc:
+                interrupted = _sanitize_diagnostic(str(exc) or type(exc).__name__)
+                break
+            if lines:
+                obs = read_observations(job, lines, qa, browser=browser)
+            if obs.complete:
+                break
+            if state == "ended":
+                interrupted = "Cursor run ended before done record"
+                break
+            remaining = deadline - clock()
+            if remaining <= 0:
+                interrupted = f"timed out after {timeout_seconds:g}s waiting for the done record"
+                break
+            sleep(min(poll_interval, remaining))
+    finally:
+        try:
+            runner.stop(agent_id)
+        except (LaunchError, OSError) as exc:
+            safe_id = agent_id if _AGENT_ID_PATTERN.fullmatch(agent_id) else _sanitize_diagnostic(agent_id)
+            cleanup.append(
+                f"cleanup failed for agent {safe_id}: "
+                f"{_sanitize_diagnostic(str(exc) or type(exc).__name__)}; "
+                "cancel it from the Cursor agents dashboard"
+            )
+
+    if interrupted is None and not cleanup:
+        return obs
+    extra = [f"collection interrupted: {interrupted}; {_COLLECTION_NEXT_STEP}"] if interrupted else []
+    return replace(
+        obs,
+        complete=obs.complete and interrupted is None,
+        diagnostics=obs.diagnostics + tuple(extra + cleanup),
+    )
 
 
 class _NotFound(LaunchFailed):

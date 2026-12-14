@@ -221,6 +221,7 @@ class CursorApiFake:
         self._lock = threading.Lock()
         self._requests: list[RecordedRequest] = []
         self._queue: deque[ScriptedResponse] = deque()
+        self._failures: dict[tuple[str, str], ScriptedResponse] = {}
         self._agents: dict[str, _FakeAgent] = {}
         self._minted = 0
         self.cancel_statuses: list[int] = []
@@ -270,6 +271,10 @@ class CursorApiFake:
     def delete_agent(self, agent_id: str) -> None:
         with self._lock:
             del self._agents[agent_id]
+
+    def fail_next(self, method: str, path: str, status: int, body: Mapping[str, Any] | str | None = None) -> None:
+        with self._lock:
+            self._failures[(method, path)] = ScriptedResponse(status=status, body=body)
 
     def _create_agent_locked(self, repos: list[dict[str, str]], *, with_run: bool) -> _FakeAgent:
         self._minted += 1
@@ -342,6 +347,9 @@ class CursorApiFake:
             self._requests.append(recorded)
             if self._queue:
                 return self._queue.popleft()
+            failure = self._failures.pop((recorded.method, recorded.path), None)
+            if failure is not None:
+                return failure
         if not self._is_authorized(recorded.header("Authorization")):
             return ScriptedResponse(status=401, body=RECORDED_INVALID_API_KEY_RESPONSE)
         if recorded.method == "GET" and recorded.path == "/v1/environments":
