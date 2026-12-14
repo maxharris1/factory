@@ -1062,7 +1062,6 @@ def _summarize_attempts(rows: list[_NormalizedRow]) -> list[_AttemptSummary]:
                 explicitly_numbered_roles.add(role_key)
                 numbered_ids[(role_key[0], role_key[1], event.attempt)].add(attempt_id)
 
-    base_events_by_id = {attempt_id: list(events) for attempt_id, events in by_id.items()}
     by_anon: dict[tuple[str, str, int], list[_NormalizedRow]] = defaultdict(list)
     for row in anon_rows:
         role_key = (row.work_key or "", row.role or "")
@@ -1075,7 +1074,7 @@ def _summarize_attempts(rows: list[_NormalizedRow]) -> list[_AttemptSummary]:
         else:
             matching_ids = role_attempt_ids.get((role_key[0], role_key[1], _is_retry_row(row), row.attempt))
             if matching_ids:
-                compatible = [aid for aid in matching_ids if _can_join_attempt_id(base_events_by_id[aid], row)]
+                compatible = [aid for aid in matching_ids if _can_join_attempt_id(by_id[aid], row)]
                 if len(compatible) == 1:
                     by_id[compatible[0]].append(row)
                     continue
