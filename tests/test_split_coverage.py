@@ -294,3 +294,135 @@ def test_records_are_frozen_and_normalize_proof_ids():
         Deferral("progress", DECISION_URL, "#4500").destination = "#4501"
     with pytest.raises(FrozenInstanceError):
         CoverageReport().missing = ("progress",)
+
+
+def _child_body(*criteria: str) -> str:
+    part = SplitPart("Replay", criteria, 60, ())
+    _, body = split_issue("4454", f"{ISSUE}#issuecomment-1", "1", 1, part, "low", ())
+    assert parse_intake(body, ()).defects == ()
+    return body
+
+
+def test_requirement_tag_proofs_stay_scoped_to_outcomes_in_that_tag(replay):
+    swapped_body = _child_body(
+        "Show bar (req: progress; proof: scrub) and seek (req: seek; proof: header)"
+    )
+    swapped_claims = claims_from_child("replay", swapped_body)
+    assert swapped_claims == (
+        Claim("replay", "progress", ("scrub",), label="ac-1"),
+        Claim("replay", "seek", ("header",), label="ac-1"),
+    )
+    swapped_report = check_coverage(replay, swapped_claims)
+    assert not swapped_report.ok
+    assert swapped_report.downgraded == (("progress", ("header",)), ("seek", ("scrub",)))
+
+    reordered_body = _child_body(
+        "Seek (proof: header; req: seek) and show bar (proof: scrub; req: progress)"
+    )
+    assert check_coverage(replay, claims_from_child("replay", reordered_body)) == swapped_report
+
+    partial_body = _child_body("Show bar (req: progress; proof: header) and seek (req: seek)")
+    partial_claims = claims_from_child("replay", partial_body)
+    assert partial_claims == (
+        Claim("replay", "progress", ("header",), label="ac-1"),
+        Claim("replay", "seek", (), label="ac-1"),
+    )
+    assert check_coverage(replay, partial_claims).downgraded == (("seek", ("scrub",)),)
+
+    shared_body = _child_body(
+        "Show bar (req: progress; proof: header) and seek (req: seek; proof: scrub) proof: shared",
+        "Merge same outcome (req: progress; proof: header) and (req: progress; proof: segments) and (req: seek)",
+    )
+    assert claims_from_child("replay", shared_body) == (
+        Claim("replay", "progress", ("header", "shared"), label="ac-1"),
+        Claim("replay", "seek", ("scrub", "shared"), label="ac-1"),
+        Claim("replay", "progress", ("header", "segments"), label="ac-2"),
+        Claim("replay", "seek", (), label="ac-2"),
+    )
+
+
+def test_parser_preserves_exact_stable_ids_without_crediting_prefixes(replay):
+    initiative = replace(
+        replay,
+        proof_methods=(
+            *replay.proof_methods,
+            ProofMethod("header/mobile", "Check mobile header layout."),
+            ProofMethod("header:mobile", "Check namespaced header layout."),
+            ProofMethod("header+mobile", "Check combined header layout."),
+            ProofMethod("header(mobile)", "Check parenthesized header layout."),
+        ),
+    )
+    seek = "Move scrubber (req: seek) proof: scrub"
+
+    for token in ("header/mobile", "header:mobile", "header+mobile", "header(mobile)"):
+        body = _child_body(f"Show bar (req: progress) proof: {token}", seek)
+        claims = claims_from_child("replay", body)
+        assert claims[0] == Claim("replay", "progress", (token,), label="ac-1")
+        report = check_coverage(initiative, claims)
+        assert not report.ok
+        assert report.downgraded == (("progress", ("header",)),)
+
+    for malformed in ("`header`/mobile", "header:"):
+        body = _child_body(f"Show bar (req: progress) proof: {malformed}", seek)
+        claims = claims_from_child("replay", body)
+        assert claims[0] == Claim("replay", "progress", (), label="ac-1")
+        assert check_coverage(initiative, claims).downgraded == (("progress", ("header",)),)
+
+    slash_req_body = _child_body("Show bar (req: progress/mobile) proof: header", seek)
+    slash_req_claims = claims_from_child("replay", slash_req_body)
+    assert slash_req_claims[0] == Claim("replay", "progress/mobile", ("header",), label="ac-1")
+    slash_report = check_coverage(initiative, slash_req_claims)
+    assert not slash_report.ok
+    assert slash_report.missing == ("progress",)
+    assert slash_report.unknown == ("progress/mobile",)
+
+    exact_slash = replace(
+        initiative,
+        outcomes=(
+            initiative.outcomes[0],
+            replace(initiative.outcomes[1], id="progress/mobile", proof_ids=("header/mobile",)),
+        ),
+    )
+    exact_body = _child_body("Show bar (req: progress/mobile) proof: header/mobile", seek)
+    assert check_coverage(exact_slash, claims_from_child("replay", exact_body)).ok
+
+
+def test_comma_separated_tags_stop_before_next_tag_and_are_order_independent(replay):
+    seek = "Move scrubber (req: seek) proof: scrub"
+    first_body = _child_body("Show bar (req: progress) proof: scrub, proof: header", seek)
+    second_body = _child_body("Show bar (req: progress) proof: header, proof: scrub", seek)
+
+    first_claims = claims_from_child("replay", first_body)
+    second_claims = claims_from_child("replay", second_body)
+    assert first_claims == second_claims
+    assert first_claims[0] == Claim("replay", "progress", ("header", "scrub"), label="ac-1")
+
+    first_report = check_coverage(replay, first_claims)
+    assert first_report.ok
+    assert check_coverage(replay, second_claims) == first_report
+
+    variants = _child_body(
+        "ac-1: Compact tags (req: progress) proof: scrub,proof:header",
+        "ac-2: Spaced colon (req: progress) proof: scrub, proof : header",
+        "ac-3: Scoped comma proofs (req: progress; proof: scrub, proof: header)",
+        "ac-4: Scoped comma proofs reversed (req: progress; proof: header, proof: scrub)",
+        "ac-5: Comma req and proof (req: progress, proof: header)",
+        "ac-6: Comma proof and req (proof: header, req: progress)",
+        "ac-7: Multiple req tags (req: seek, req: progress) proof: scrub, header",
+        "ac-8: Non-tag keys ignored (req: progress) proof: header, waterproof: yes non-proof: scrub",
+        "ac-9: Parenthesized proof after comma (req: progress) proof: scrub, (proof: header)",
+        "ac-10: Parenthesized proof after comma reversed (req: progress) proof: header, (proof: scrub)",
+    )
+    assert claims_from_child("replay", variants) == (
+        Claim("replay", "progress", ("header", "scrub"), label="ac-1"),
+        Claim("replay", "progress", ("header", "scrub"), label="ac-2"),
+        Claim("replay", "progress", ("header", "scrub"), label="ac-3"),
+        Claim("replay", "progress", ("header", "scrub"), label="ac-4"),
+        Claim("replay", "progress", ("header",), label="ac-5"),
+        Claim("replay", "progress", ("header",), label="ac-6"),
+        Claim("replay", "seek", ("header", "scrub"), label="ac-7"),
+        Claim("replay", "progress", ("header", "scrub"), label="ac-7"),
+        Claim("replay", "progress", ("header",), label="ac-8"),
+        Claim("replay", "progress", ("header", "scrub"), label="ac-9"),
+        Claim("replay", "progress", ("header", "scrub"), label="ac-10"),
+    )
