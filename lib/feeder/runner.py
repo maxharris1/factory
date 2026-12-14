@@ -385,6 +385,13 @@ class _Holder:
     ticket: tuple[str, str] | None
     capped_release: bool
     watch: bool
+    in_flight: bool
+    go_id: str | None
+
+
+class _GoRecovery(NamedTuple):
+    accepted: dict[Ref, str]
+    unreadable: set[Ref]
 
 
 class _StateWrite(NamedTuple):
@@ -507,18 +514,23 @@ class Feeder:
         read_errors += self._recover_interrupted(candidates, read_repos)
         with self.queue.connect() as connection:
             paused = intake_pause.read(connection)
-        states = {candidate.ref: self._state(candidate) for candidate in candidates}
-        begun = {c.ref for c in candidates if self._row(c)["branch"] is not None}
-        split = {c.ref for c in candidates if states[c.ref] == "split-parent"}
-        refusable = {
-            c.ref
-            for c in candidates
-            if states[c.ref] in UNSTARTED or (states[c.ref] in IN_FLIGHT and c.ref not in begun)
+        rows = {c.ref: self._row(c) for c in candidates}
+        states = {ref: row["state"] for ref, row in rows.items()}
+        begun = {ref for ref, row in rows.items() if row["branch"] is not None}
+        pulls = {
+            ref: github_ref(ref.repo, row["pr_number"])
+            for ref, row in rows.items() if row["pr_number"] is not None and states[ref] not in FINAL
         }
+        split = {c.ref for c in candidates if states[c.ref] == "split-parent"}
+        pending = {
+            ref for ref, state in states.items()
+            if state in UNSTARTED or (state in IN_FLIGHT and ref not in begun)
+        }
+        refusable = pending - begun
         malformed = {c.ref for c in candidates if c.ref in refusable and c.template.defects}
         targets, target_errors = self._target_holds(candidates, begun, split | malformed, read_repos, now)
         parent_holds, parent_errors = self._stack_parents(
-            candidates, refusable, begun, split | malformed | targets.keys()
+            candidates, pending, begun, split | malformed | targets.keys()
         )
         targets.update(parent_holds)
         unread, unlanded, map_errors = self._add_map_defects(candidates, states, targets.keys())
@@ -532,8 +544,8 @@ class Feeder:
                 and candidate.ref not in split
             }
 
-        waits, critical, holds, capped, gate_read, unblocks, tiers = self._gates(
-            candidates, states, refusals() | split, unlanded.keys() & refusable - split
+        waits, critical, holds, recovery, gate_read, unblocks, tiers = self._gates(
+            candidates, states, pulls, refusals() | split, unlanded.keys() & refusable - split
         )
         for candidate in candidates:
             if candidate.ref in unlanded and candidate.ref not in waits:
@@ -571,23 +583,27 @@ class Feeder:
         blocked_on: list[tuple[_Candidate, Wait]] = []
         busy = {candidate.ref.repo for candidate in candidates} if paused else set()
         errors = read_errors + stop_errors + target_errors + parent_errors + map_errors + (0 if gate_read else 1)
-        order = sorted(candidates, key=lambda item: (states[item.ref] not in IN_FLIGHT, *item.order()))
+        order = sorted(candidates, key=lambda item: (
+            item.ref not in recovery.accepted, states[item.ref] not in IN_FLIGHT, *item.order()
+        ))
         while order:
             candidate = next(
                 (c for c in order if states[c.ref] in IN_FLIGHT or share_room.get(c.ref.repo, 0) > 0),
                 order[0],
             )
             order.remove(candidate)
-            if candidate.ref in skip or candidate.ref in unread:
+            if candidate.ref in skip or candidate.ref in unread or candidate.ref in recovery.unreadable:
                 continue
             state = self._state(candidate)
             if state in FINAL:
                 continue
+            accepted_go = recovery.accepted.get(candidate.ref)
+            aliases = (pulls[candidate.ref],) if candidate.ref in pulls else ()
             wait = None
             if candidate.ref not in begun:
                 wait = targets.get(candidate.ref) or line_stop(stops.get(candidate.line), candidate.issue.labels)
-            if wait is None and state in UNSTARTED:
-                wait = waits.get(candidate.ref) or holds.collision(candidate.ref, candidate.lines)
+            if wait is None and accepted_go is None:
+                wait = waits.get(candidate.ref) or holds.collision(candidate.ref, candidate.lines, aliases)
             if wait is not None:
                 writes.append(_state_write(candidate, "waiting-blocked", reason=wait.reason))
                 if wait.open_blockers and candidate.ref.tracker == "github":
@@ -609,7 +625,8 @@ class Feeder:
                     else f"reviewer harness {', '.join(eligible_reviewers)}"
                 )
                 reason = f"{refused_role} is in refused_harnesses"
-                writes.append(_state_write(candidate, "waiting-blocked", reason=reason))
+                if accepted_go is None:
+                    writes.append(_state_write(candidate, "waiting-blocked", reason=reason))
                 blocked += 1
                 self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} refused: {reason}")
                 continue
@@ -628,21 +645,25 @@ class Feeder:
             for h in affected:
                 room[h] -= 1
             sharing = holds.co_holders(candidate.ref, candidate.lines)
-            holds.take(candidate.ref, (), _holding(candidate.lines, candidate.ref in capped))
-            self._go_published = False
+            if accepted_go is None:
+                holds.take(candidate.ref, aliases, candidate.lines)
+            self._go_published = accepted_go is not None
             try:
-                ref = self._feed(candidate, now, holds)
+                ref = self._feed(candidate, now, holds, accepted_go)
             except _Held as held:
-                holds.drop(candidate.ref)
+                if accepted_go is None:
+                    holds.drop(candidate.ref)
+                    writes.append(_state_write(candidate, "waiting-blocked", reason=held.wait.reason))
                 for h in affected:
                     room[h] += 1
-                writes.append(_state_write(candidate, "waiting-blocked", reason=held.wait.reason))
                 blocked += 1
                 continue
             except _SplitParent as refusal:
-                holds.drop(candidate.ref)
                 for h in affected:
                     room[h] += 1
+                if accepted_go is not None:
+                    continue
+                holds.drop(candidate.ref)
                 reason = f"already split into parts ({refusal.evidence})"
                 writes.append(_state_write(candidate, "split-parent", reason=reason))
                 self.log(f"feeder: {candidate.issue.repo}#{candidate.issue.key} refused: {reason}")
@@ -1676,7 +1697,7 @@ class Feeder:
     def _stack_parents(
         self,
         candidates: Sequence[_Candidate],
-        refusable: Collection[Ref],
+        pending: Collection[Ref],
         begun: Collection[Ref],
         skip: Collection[Ref],
     ) -> tuple[dict[Ref, Wait], int]:
@@ -1684,7 +1705,7 @@ class Feeder:
         errors = 0
         aliases: dict[Ref, set[Ref]] | None = None
         for candidate in candidates:
-            if candidate.ref not in refusable or candidate.ref in skip:
+            if candidate.ref not in pending or candidate.ref in skip:
                 continue
             if candidate.ref not in begun:
                 target = candidate.template.target_branch
@@ -1737,26 +1758,55 @@ class Feeder:
 
     # -- gates (#156) ----------------------------------------------------------------
 
+    def _in_flight_go(
+        self, rows: Mapping[Ref, _Holder], ended: set[Ref], candidates: Sequence[_Candidate]
+    ) -> _GoRecovery:
+        repos = {p.repo.lower(): p.repo for p in self.config.projects}
+        linear_ids = {c.ref: c.issue.linear_id for c in candidates if c.issue.linear_id}
+        accepted: dict[Ref, str] = {}
+        unreadable: set[Ref] = set()
+        for ref, row in rows.items():
+            if not row.in_flight or row.released or ref in ended:
+                continue
+            if row.go_id is not None:
+                accepted[ref] = row.go_id
+                continue
+            if row.pull is None:
+                continue
+            try:
+                if ref.tracker == "linear":
+                    if self.linear is None or ref not in linear_ids:
+                        unreadable.add(ref)
+                        continue
+                    comments = self.linear.linear_comments(linear_ids[ref])
+                else:
+                    comments = self.github.comments(repos.get(ref.repo, ref.repo), int(row.pull.key))
+                go = _existing_comment(comments, "go", self._orchestrator_authors(ref.tracker))
+            except Exception as exc:
+                unreadable.add(ref)
+                self.log(f"feeder: cannot read go for {ref.repo}#{ref.key}: {safe_ship_error(exc)}")
+                continue
+            if go is not None:
+                accepted[ref] = go.id
+        return _GoRecovery(accepted, unreadable)
+
     def _gates(
         self,
         candidates: Sequence[_Candidate],
         states: Mapping[Ref, str],
+        pulls: Mapping[Ref, Ref],
         refused: Collection[Ref] = frozenset(),
         unless_waiting: Collection[Ref] = frozenset(),
     ) -> tuple[
         dict[Ref, Wait],
         dict[tuple[str, str, str], str],
         Holds,
-        set[Ref],
+        _GoRecovery,
         bool,
         dict[Ref, int],
         dict[Ref, int | None],
     ]:
-        """Blocker waits, the critical-path blocker flags, the holds of
-        tickets in flight, the holders that hold as capped, whether the
-        status read (when one was needed) succeeded, how many tickets each
-        candidate unblocks, and each candidate's effective tier. A ticket
-        refused at intake is not gated, but every candidate, fed or not,
+        """A ticket refused at intake is not gated, but every candidate, fed or not,
         passes its tier to its blockers. A ticket in `unless_waiting` is
         refused too once the statuses show it waits on no blocker."""
         rows = self._feeder_rows()
@@ -1775,7 +1825,7 @@ class Feeder:
             if c.lines.blocked_by
         }
         pull_of = {ref: row.pull for ref, row in rows.items() if row.pull is not None}
-        known = set(rows) | set(pull_of.values()) | {c.ref for c in candidates}
+        known = set(rows) | set(pull_of.values()) | set(pulls.values()) | {c.ref for c in candidates}
         watched = {ref: row.pull for ref, row in rows.items() if row.watch and row.pull is not None}
         tracked = {project.repo.lower() for project in self.config.projects}
 
@@ -1784,7 +1834,11 @@ class Feeder:
                 c for c in candidates if states[c.ref] in UNSTARTED and c.ref not in refused
             ]
             gated = {c.ref: lines_of[c.ref] for c in unstarted if c.ref in lines_of}
-            conflicts = {ref for c in unstarted for ref in c.lines.conflicts_with}
+            conflicts = {
+                ref for c in candidates
+                if states[c.ref] in (*UNSTARTED, *IN_FLIGHT) and c.ref not in refused
+                for ref in c.lines.conflicts_with
+            }
             flaggable = {ref: lines for ref, lines in lines_of.items() if ref not in refused}
             outside = {
                 ref
@@ -1821,11 +1875,6 @@ class Feeder:
         if late := set(unless_waiting) - set(refused) - blocker_waits(gated, statuses).keys():
             unstarted, gated, conflicts, flaggable, outside = scope({*refused, *late})
             external = {ref for ref in conflicts if ref not in known}
-        holders = {
-            ref: row
-            for ref, row in rows.items()
-            if not row.released and (row.lines or ref in conflicts or row.pull in conflicts)
-        }
         holds = Holds(policies={
             c.ref.repo: PathPolicy(
                 shared=c.context.config.shared_paths,
@@ -1847,16 +1896,19 @@ class Feeder:
             ):
                 released.append(ref)
         ended = {*released, *labelled}
+        recovery = self._in_flight_go(rows, ended, candidates)
+        holders = {
+            ref: row
+            for ref, row in rows.items()
+            if not row.released and ref not in ended
+            and (not row.in_flight or ref in recovery.accepted or ref in recovery.unreadable)
+            and (row.lines or ref in conflicts or row.pull in conflicts)
+        }
         capped = self._capped({row.ticket for row in holders.values() if row.ticket})
         flips: list[tuple[Ref, bool]] = []
-        capped_refs: set[Ref] = set()
         for ref, row in sorted(holders.items()):
-            if ref in ended:
-                continue
             pull = row.pull
             is_capped = row.ticket in capped
-            if is_capped:
-                capped_refs.add(ref)
             if is_capped != row.capped_release:
                 flips.append((ref, is_capped))
             holds.take(ref, () if pull is None else (pull,), _holding(row.lines, is_capped))
@@ -1885,7 +1937,8 @@ class Feeder:
             critical[(blocker.repo, blocker.key, ATTENTION_CRITICAL_PATH)] = (
                 f"gates {len(found)} candidates, best tier {'none' if best is None else best}"
             )
-        return blocker_waits(gated, statuses), critical, holds, capped_refs, ok, unblocks, tiers
+        ok = ok and not recovery.unreadable
+        return blocker_waits(gated, statuses), critical, holds, recovery, ok, unblocks, tiers
 
     def _feeder_rows(self) -> dict[Ref, _Holder]:
         """Tickets fed or feeding, and whether each one's PR status is still read."""
@@ -1894,7 +1947,7 @@ class Feeder:
             rows = connection.execute(
                 f"""
                 SELECT repo, issue, tracker, pr_number, ticket_id, touches, conflicts,
-                       released, capped_release,
+                       released, capped_release, state, go_comment_id,
                        NOT released OR state IN ({",".join("?" * len(FED))}) AS watch
                 FROM {FEEDER_TABLE} AS feed
                 WHERE state IN ({",".join("?" * len(HOLDING))})
@@ -1915,6 +1968,8 @@ class Feeder:
                 ticket=(row["repo"], row["ticket_id"]) if row["ticket_id"] else None,
                 capped_release=bool(row["capped_release"]),
                 watch=bool(row["watch"]),
+                in_flight=row["state"] in IN_FLIGHT,
+                go_id=row["go_comment_id"],
             )
         return found
 
@@ -2388,7 +2443,7 @@ class Feeder:
                         bug = excluded.bug,
                         tier = excluded.tier,
                         own_tier = excluded.own_tier,
-                        risk = CASE WHEN state IN ({unstarted}) THEN excluded.risk
+                        risk = CASE WHEN {FEED_NOT_BEGUN} AND state IN ({unstarted}) THEN excluded.risk
                                     ELSE risk END,
                         base_branch = CASE WHEN {FEED_NOT_BEGUN} THEN excluded.base_branch
                                            ELSE base_branch END,
@@ -2583,7 +2638,9 @@ class Feeder:
 
     # -- one ticket ----------------------------------------------------------------
 
-    def _feed(self, candidate: _Candidate, now: float, holds: Holds) -> TicketRef | None:
+    def _feed(
+        self, candidate: _Candidate, now: float, holds: Holds, accepted_go: str | None
+    ) -> TicketRef | None:
         """Feed one ticket; None when its recorded PR is no longer open.
 
         Raises _Held, before any write, when the open PR it would reuse is
@@ -2707,6 +2764,8 @@ class Feeder:
         existing_go = _existing_comment(
             existing, "go", authors, preferred_id=row["go_comment_id"]
         )
+        go_id = row["go_comment_id"] or accepted_go or (existing_go.id if existing_go else None)
+        self._go_published = go_id is not None
         brief_id = row["brief_comment_id"] or (
             None if existing_brief is None else existing_brief.id
         )
@@ -2743,12 +2802,9 @@ class Feeder:
                 repo, number,
                 [FACTORY_LABEL, f"orch:state/{state}", *([MAIN_FIX_LABEL] if main_fix else [])],
             )
-        go_id = row["go_comment_id"] or (None if existing_go is None else existing_go.id)
         if go_id is None:
             self._go_published = True
             go_id = post(_go(issue, state=state, risk=risk, number=number, visible=linear))
-        else:
-            self._go_published = True
         self._record(candidate, go_comment_id=go_id, state="fed", fed_at=now, error=None)
         return TicketRef(repo, ticket_id, issue.tracker)
 
