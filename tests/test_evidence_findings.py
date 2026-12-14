@@ -119,6 +119,11 @@ def test_proof_gaps_block_even_without_a_blocking_tag():
     assert blocking_ids("- ac-1: unverified.\n- **ac-2**: unsatisfiable.\n- ac-3: met.") == {"ac-1", "ac-2"}
 
 
+def test_markdown_around_the_separator_and_status_preserves_proof_gaps():
+    body = "- **ac-1:** unverified.\n- __ac-2:__ __unsatisfiable__.\n- `ac-3:` unmet.\n- **ac-4:** unmet_count."
+    assert blocking_ids(body) == {"ac-1", "ac-2", "ac-3"}
+
+
 def test_round_one_has_no_earlier_findings_or_head():
     bundle = _bundle((), round_=1)
     assert bundle.findings == ()

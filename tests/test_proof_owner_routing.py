@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from lib.dispatch.qa import Wait
 from lib.dispatch.shared_rules import STOP_OPTIONS
+from lib.dispatcher import RetryableStateError
 from lib.queue import Job
 from tests.test_approver_credential import MAX, AppFlow, grok_wakes
-from tests.test_dispatcher import comment, job_count
+from tests.test_dispatcher import comment, handled_outcome, job_count
 from tests.test_repeat import decisions
 from tests.test_rounds_and_caps import APPROVE, HEADS, round_of
 from tests.test_unsatisfiable_criterion import revise
@@ -78,6 +81,77 @@ def test_replay_4461_owner_dispute_parks_without_a_fix_job(tmp_path: Path) -> No
     assert f"> {FINDING}" in detail["question"]
     for option in STOP_OPTIONS["unsat"]:
         assert option.name in detail["question"]
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "2. [blocking] Rule: lib/menu.py:42 crashes on empty items.",
+        "| Finding | Detail |\n| --- | --- |\n| [blocking] | Fix the crash. |",
+        "2. [blocking] f-1-extra. Rule: Fix the crash.",
+        "- **ac-2:** unverified. Missing QA evidence.",
+        "- **ac-3:** unsatisfiable.",
+        "- `ac-3:` unmet.",
+    ],
+)
+def test_other_blockers_require_a_fix(tmp_path: Path, other: str) -> None:
+    flow = first_review(tmp_path)
+    body = f"{FINDING}\n\n{other}"
+
+    assert revise(flow, "1/3", "dispute", " ac=met", body) == "queued-review-fix"
+    assert job_count(flow.queue, "fix") == 1
+    assert not grok_wakes(flow, "clarify")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "1. [blocking] f-1. **Owner**: brief. Rule: ac-3 needs Owner: qa.",
+        "| Finding | Owner | Rule |\n| --- | --- | --- |\n| [blocking] f-1 | Owner: brief | ac-3 needs Owner: qa. |",
+    ],
+)
+def test_markdown_brief_owner_requests_clarification(tmp_path: Path, body: str) -> None:
+    flow = first_review(tmp_path)
+
+    assert revise(flow, "1/3", "dispute", " ac=met", body) == "waiting-max-unsat"
+    assert job_count(flow.queue, "fix") == 0
+    [wake] = grok_wakes(flow, "clarify")
+    assert "ac-3 needs Owner: qa." in json.loads(wake["detail"])["detail"]
+
+
+@pytest.mark.parametrize(
+    ("ci", "retry", "state", "outcome"),
+    [
+        ("success", "failure", "waiting-max", "waiting-max-unsat"),
+        ("failure", "success", "fixing", "queued-review-fix"),
+        ("success", "qa-running", "waiting-max", "waiting-max-unsat"),
+    ],
+)
+def test_label_retry_uses_committed_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ci: str, retry: str, state: str, outcome: str
+) -> None:
+    flow = first_review(tmp_path)
+    flow.factory = replace(flow.factory, start_before_ci=True)
+    flow.ci = ci
+    actions = flow.dispatcher.review_actions
+    actions.state_failures.add(("owner/repo", state))
+    with pytest.raises(RetryableStateError):
+        revise(flow, "1/3", "dispute", " ac=met", VERDICT_BODY)
+    assert flow.state()["workflow_state"] == state
+
+    actions.state_failures.clear()
+    actions.states.clear()
+    if retry == "qa-running":
+        monkeypatch.setattr(flow.dispatcher.qa, "gate", lambda *args, **kwargs: Wait("revise-qa-running"))
+    else:
+        flow.ci = retry
+    flow.dispatcher.process(flow.snapshot())
+
+    assert actions.states == [state]
+    assert handled_outcome(flow.queue, "dispute") == outcome
+    assert flow.state()["workflow_state"] == state
+    assert job_count(flow.queue, "fix") == int(state == "fixing")
+    assert len(grok_wakes(flow, "clarify")) == int(state == "waiting-max")
 
 
 def test_an_owner_dispute_never_grants_approval(tmp_path: Path) -> None:
