@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import sqlite3
-import subprocess
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, replace
@@ -389,7 +388,7 @@ def _inspect_guidance(
             documents=guidance.documents,
             permitted_paths=guidance.permitted_paths,
         )
-    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError) as exc:
         raise _guidance_unavailable() from exc
 
     inspections: list[GuidanceInspection] = []

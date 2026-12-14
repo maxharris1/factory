@@ -238,3 +238,28 @@ def test_headings_in_examples_are_content_and_duplicate_sections_invalidate_once
     assert [e.text for e in product] == [example, step, step]
     assert product[-1].headings == ("Test", "Check")
     assert after.invalidated_since(before) == (product[-1].anchor,)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.TimeoutExpired(cmd=["git", "show-ref"], timeout=15),
+        OSError("git executable missing"),
+    ],
+)
+def test_git_subprocess_and_os_errors_raise_value_error(
+    checkout, factory, manifest, monkeypatch: pytest.MonkeyPatch, error: Exception
+):
+    from lib import knowledge_sources
+
+    real_run = subprocess.run
+
+    def fail_show_ref(cmd, *args, **kwargs):
+        if "show-ref" in cmd:
+            raise error
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(knowledge_sources.subprocess, "run", fail_show_ref)
+    with pytest.raises(ValueError, match="cannot read trusted guidance with git show-ref") as info:
+        index_guidance(checkout, PROJECT, factory, manifest)
+    assert str(checkout) not in str(info.value)

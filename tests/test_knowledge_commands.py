@@ -1089,3 +1089,41 @@ def test_inspect_guidance_filters_foreign_subsystem_and_repo_key_mismatch(tmp_pa
         assert res_mismatch.guidance == ()
         assert "Require approval" not in repr(res_mismatch)
         assert "Keep the receipt" not in repr(res_mismatch)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.TimeoutExpired(cmd=["git", "show-ref"], timeout=15),
+        OSError("git executable missing"),
+    ],
+)
+def test_inspect_guidance_translates_git_subprocess_and_os_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+):
+    from lib import knowledge_sources
+
+    reg = _multi_repo_registry()
+    store = _store(tmp_path)
+    checkout = _guidance_checkout(tmp_path)
+    scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web", registry=reg)
+    request = GuidanceRequest(
+        checkout=checkout,
+        project=Project(repo="acme/web", factory_ref="main"),
+        factory=_guidance_factory(),
+        manifest=_guidance_manifest(),
+    )
+
+    real_run = subprocess.run
+
+    def fail_show_ref(cmd, *args, **kwargs):
+        if "show-ref" in cmd:
+            raise error
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(knowledge_sources.subprocess, "run", fail_show_ref)
+    with pytest.raises(KnowledgeCommandError) as info:
+        inspect_knowledge(scoped, store, now=T1, guidance=request)
+    assert info.value.code == "guidance-unavailable"
+    assert str(checkout) not in info.value.message
+    assert "git" not in info.value.message
