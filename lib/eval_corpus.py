@@ -309,8 +309,9 @@ INCLUSION = (
     "outcome evidence and QA results after the cutoff are ignored; inputs are taken at or before the ship",
     "revision is the merged head only when the ship is the merge; work type and risk only when the feeder "
     "row was last refreshed by the ship; otherwise unknown",
-    "an outcome not settled by the cutoff is unknown (immature); with no feeder observation after it settled, "
-    "unknown (missing); a recorded regression without a date at or before the cutoff makes it unknown (undated)",
+    "an outcome not settled by the cutoff is unknown (immature); with no feeder observation of its project after "
+    "it settled and at or before the cutoff, unknown (missing); a regression known only from a recorded outcome, "
+    "follow-up or main-fix head not dated at or before the cutoff makes it unknown (undated)",
 )
 _ADMINISTRATIVE = frozenset({"split-parent", "abandoned"})
 _EXPOSURE = ("factory_revision", "skills_lock_sha", "brief_template_hash")
@@ -342,13 +343,18 @@ def _tickets(connection: sqlite3.Connection, schema: post_ship.Schema) -> dict[p
     }
 
 
-def _observed_until(connection: sqlite3.Connection, schema: post_ship.Schema) -> float:
-    instants = []
-    if "seen_at" in schema.get("feeder_items", set()):
-        instants += [at for (at,) in connection.execute("SELECT max(epoch(seen_at)) FROM feeder_items")]
-    if "at" in eval_report._columns(connection, "feeder_poll"):
-        instants += [at for (at,) in connection.execute("SELECT max(epoch(at)) FROM feeder_poll")]
-    return max((at for at in instants if at is not None), default=-math.inf)
+def _observed(connection: sqlite3.Connection, schema: post_ship.Schema, cutoff: float) -> dict[str, float]:
+    columns = schema.get("feeder_items", set())
+    observed: dict[str, float] = {}
+    for column in ("first_seen_at", "seen_at"):
+        if {"repo", column} <= columns:
+            for repo, at in connection.execute(
+                f"SELECT lower(repo), max(epoch({column})) FROM feeder_items "
+                f"WHERE epoch({column}) <= ? GROUP BY lower(repo)",
+                (cutoff,),
+            ):
+                observed[repo] = max(at, observed.get(repo, at))
+    return observed
 
 
 def _cohort_source(outcome: post_ship.Outcome, overruled: bool, cutoff: float, observed: float) -> str:
@@ -439,7 +445,7 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
             for outcome in post_ship.outcomes(connection, schema, all_ships, heads=heads, until=end)
         }
         overruled = _overruled(connection, schema)
-        observed = _observed_until(connection, schema)
+        observed = _observed(connection, schema, end)
         exposures = _exposures(connection, schema, ships)
         qa = _qa_results(connection, ships)
     unknown_exposure = dict.fromkeys(_EXPOSURE, post_ship.UNKNOWN)
@@ -451,7 +457,7 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
             types.ticket_id(ticket)
         except ValueError:
             raise EvalCorpusError("invalid repository or ticket id in snapshot") from None
-        source = _cohort_source(outcomes[key], key in overruled, end, observed)
+        source = _cohort_source(outcomes[key], key in overruled, end, observed.get(repo, -math.inf))
         merged = heads.get(key, "") if merged_at.get(key) == ships[key] else ""
         found = tickets.get(key)
         if found is not None and (found.seen_at is None or found.seen_at > ships[key]):

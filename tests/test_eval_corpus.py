@@ -441,6 +441,7 @@ def cohort_snapshot(tmp_path):
         _merged(db, "20", HEAD)
         _item(db, "90", 'Revert "#20: change"', SHIP + DAY)
         _item(db, "91", 'Revert "#34: change"', SHIP + 9 * DAY)
+        _item(db, "92", "Tidy the docs index", SHIP + 7.5 * DAY)
         add_job(db, "j1", repo=REPO, ticket_id="20", state="done", created_at=SHIP - DAY)
         add_job(db, "j2", action="fix", repo=REPO, ticket_id="20", state="done", created_at=SHIP + DAY)
         db.executemany(
@@ -598,3 +599,58 @@ def test_cohort_of_a_snapshot_without_transitions_is_empty(tmp_path):
     assert _cohort(db, out) == 0
     frozen = json.loads(out.read_text())
     assert (frozen["cutoff"], frozen["records"]) == (None, [])
+
+
+def test_a_clean_label_needs_its_project_observed_by_the_cutoff(cohort_snapshot, tmp_path):
+    clean = _records(cohort_snapshot, tmp_path / "clean.json", "--cutoff", CUTOFF)
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        db.execute("DELETE FROM feeder_items WHERE issue = '92'")
+        _item(db, "93", "Other project chore", SHIP + 7.5 * DAY, repo="other/project")
+    rows = _records(cohort_snapshot, tmp_path / "missing.json", "--cutoff", CUTOFF)
+    for ticket in ("31", "32"):
+        assert (clean[ticket]["label"], clean[ticket]["source"]) == ("negative", "clean-shipped")
+        assert (rows[ticket]["label"], rows[ticket]["source"]) == ("unknown", "missing")
+
+
+def _label(rows, ticket):
+    return rows[ticket]["label"], rows[ticket]["source"]
+
+
+@pytest.mark.parametrize(
+    ("seen", "expected"), [(SHIP + 2 * DAY, ("positive", "regression-fix")), (SHIP + 9 * DAY, ("unknown", "undated"))]
+)
+def test_a_follow_up_settles_only_with_its_version_known_by_the_cutoff(cohort_snapshot, tmp_path, seen, expected):
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        _ship(db, "37", SHIP + 6 * DAY)
+        _item(db, "72", "investigate #37", SHIP + 7 * DAY, bug=1)
+        _ship(db, "38", SHIP)
+        _item(db, "73", "investigate #38", SHIP + DAY, bug=1)
+        db.execute("UPDATE feeder_items SET seen_at = ? WHERE issue = '72'", (SHIP + 10 * DAY,))
+        db.execute("UPDATE feeder_items SET seen_at = ? WHERE issue = '73'", (seen,))
+    rows = _records(cohort_snapshot, tmp_path / "cohort.json", "--cutoff", CUTOFF)
+    assert _label(rows, "38") == expected
+    assert _label(rows, "37") == ("unknown", "immature")
+
+
+@pytest.mark.parametrize(
+    ("seen", "expected"), [(SHIP + 2 * DAY, ("positive", "regression-fix")), (SHIP + 9 * DAY, ("unknown", "undated"))]
+)
+def test_an_overlapping_fix_settles_only_with_rows_known_by_the_cutoff(cohort_snapshot, tmp_path, seen, expected):
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        _ship(db, "39", SHIP)
+        _item(db, "39", "#39: change", SHIP - 2 * DAY, ticket="39")
+        _item(db, "74", "fix: crash on load", SHIP + DAY)
+        db.execute("UPDATE feeder_items SET touches = '[\"lib/a.py\"]' WHERE issue IN ('39', '74')")
+        db.execute("UPDATE feeder_items SET seen_at = ? WHERE issue = '74'", (seen,))
+    assert _label(_records(cohort_snapshot, tmp_path / "cohort.json", "--cutoff", CUTOFF), "39") == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [(f"red at `{HEAD}`", ("positive", "main-fix")), ("red at `" + "0" * 40 + "`", ("unknown", "undated"))],
+)
+def test_a_main_fix_settles_only_on_the_head_it_was_filed_for(cohort_snapshot, tmp_path, body, expected):
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        db.execute("UPDATE ticket_state SET ticket_id = '31' WHERE ticket_id = '20'")
+        _main_fix(db, SHIP + DAY / 2, last_head=HEAD, body=body)
+    assert _label(_records(cohort_snapshot, tmp_path / "cohort.json", "--cutoff", CUTOFF), "31") == expected
