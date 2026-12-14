@@ -164,3 +164,53 @@ def test_diagnostic_failure_does_not_hide_the_action_error(page):
     assert report["instrumentation"]["response"] == "unavailable"
     assert not any(page.context.listeners.values())
     assert "private" not in json.dumps(report)
+
+
+def test_sanitize_report_enforces_schema_bounds_and_truncation():
+    for invalid in (
+        "not-a-mapping",
+        {"expected": "not-a-sequence", "observed": []},
+        {"expected": [], "observed": ["not-a-mapping"]},
+        {"expected": [], "observed": [], "instrumentation": "bad"},
+        {"action": "click"},
+    ):
+        with pytest.raises(ValueError):
+            browser.sanitize_report(invalid)
+
+    excess = [{"kind": "response", "status": 200, "secret": "drop"}] * (browser.MAX_EVENTS + 5)
+    sanitized = browser.sanitize_report(
+        {
+            "action": "click",
+            "expected": excess,
+            "observed": [{"kind": "console", "level": "error", "at_ms": 15, "extra": "drop"}, {"kind": "console", "at_ms": -1}],
+            "instrumentation": {"response": "measured", "console": "bogus"},
+            "duration_ms": 10**7 + 1,
+            "viewport": {"width": 1280, "height": 720, "extra": "drop"},
+            "geometry": {"x": 0, "y": 0, "width": float("nan"), "height": 10},
+            "smuggled": "drop",
+        }
+    )
+
+    assert set(sanitized) == {
+        "action",
+        "expected",
+        "observed",
+        "instrumentation",
+        "truncated",
+        "duration_ms",
+        "viewport",
+        "geometry",
+    }
+    assert len(sanitized["expected"]) == browser.MAX_EVENTS
+    assert sanitized["truncated"] is True
+    assert sanitized["observed"] == [{"kind": "console", "level": "error", "at_ms": 15}, {"kind": "console"}]
+    assert sanitized["instrumentation"] == {
+        "response": "measured",
+        "requestfailed": "unavailable",
+        "console": "unavailable",
+        "weberror": "unavailable",
+    }
+    assert sanitized["duration_ms"] == 0
+    assert sanitized["viewport"] == {"width": 1280, "height": 720}
+    assert sanitized["geometry"] is None
+    assert "drop" not in json.dumps(sanitized, allow_nan=False)

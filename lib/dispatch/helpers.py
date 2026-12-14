@@ -636,6 +636,10 @@ def _acted_verdict(outcome: str | None) -> bool:
     )
 
 
+def _accepted_approve(outcome: str | None) -> bool:
+    return _acted_verdict(outcome) or outcome == "approve-ci-red-fix"
+
+
 def _round_number(value: object) -> int | None:
     """The N of a round field "N/CAP" (or "N"), or None."""
     if not isinstance(value, str):

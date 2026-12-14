@@ -1,0 +1,22 @@
+# Knowledge store schema
+
+`lib/knowledge_store.py` owns every `knowledge_*` table and index in the state DB (`orch.db`) and nothing else. `knowledge_schema` holds one row with the module's schema version. `knowledge_claims` holds one row per claim, with its scope flattened into columns and its source, revision, evidence and supersedes stored as JSON. `idx_knowledge_claims_scope` serves scoped reads. Version 0 means none of these objects exist.
+
+`StateSchema.initialize()` calls `knowledge_store.upgrade()` last, on its own connection. The migrations never touch another table, row or index, and they do not use `PRAGMA user_version`.
+
+## Locking
+
+Each version step runs under one `BEGIN IMMEDIATE`, and its DDL and version row commit or roll back together. The runner re-reads the version after it takes the lock, so two processes that upgrade at once apply each step once. An upgrade of a DB already at the target version only reads, so poller restarts take no write lock. The poller gives its own writes a 2-second busy budget (`BOOKKEEPING_BUSY_SECONDS`). `tests/test_knowledge_store.py` checks that each step, run against 5,000 `jobs` rows while another connection keeps reading, holds the lock for under 500 ms and that the reader never pauses for 500 ms or more. In WAL mode readers never wait for the migration.
+
+The runner refuses to start inside an open transaction. Commit or roll back first.
+
+## Rollback
+
+1. Stop the poller so nothing writes to the DB.
+2. Back up the DB: `orch db-backup pre-knowledge-rollback --db <path>`.
+3. Remove the knowledge schema: `python -m lib.knowledge_store downgrade --db <path> --to 0`. It prints `knowledge schema version 0`. `python -m lib.knowledge_store status --db <path>` prints the current version at any time.
+4. Check the rest of the DB: `orch db check-invariants --db <path>`.
+5. Deploy the previous revision and start the poller. A revision that still calls `upgrade()` from `StateSchema.initialize()` will create the schema again on startup, so deploy one that predates the knowledge store.
+6. If any step fails, restore the backup. `orch restore-db` refuses to overwrite a DB, so first move `<path>`, `<path>-wal` and `<path>-shm` aside (SQLite replays a leftover `-wal` onto the restored file), then run `orch restore-db --db <path> --backup <backup>`.
+
+Downgrading to version 0 drops every claim. Restore the step-2 backup to get claims back.

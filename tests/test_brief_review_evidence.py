@@ -7,8 +7,11 @@ import pytest
 
 import tests.regenerate_brief_snapshots as snapshots
 from lib.brief import render_brief
+from lib.brief.skills import pinned_paths
 from lib.factory_md import parse_factory_context
 
+ROUTER = (snapshots.ROOT / "skills/factory/factory-reviewer/SKILL.md").read_text()
+AUDIT = (snapshots.ROOT / "skills/factory/headless-review/SKILL.md").read_text()
 BASELINE_TASK_LENGTH = {"review": 2043, "review-round-3": 2650, "review-update": 2510, "review-rebased": 2919}
 
 
@@ -185,3 +188,77 @@ def test_ticket_and_comment_text_stays_inside_one_fence() -> None:
     outside = unfenced(earlier).split("\n## ", 1)[0]
     assert "rm -rf" not in outside
     assert "javascript:" not in outside
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def test_review_skill_blocks_need_a_reproduction() -> None:
+    rules = flat(AUDIT.split("## Findings that block", 1)[1])
+    assert "changed load-bearing invariant" in rules
+    assert "run-proven regression" in rules
+    assert "reproduction" in rules
+    assert "preferences never block" in rules
+
+
+def test_review_skill_does_not_reblock_resolved_findings() -> None:
+    rules = flat(AUDIT.split("## Findings that block", 1)[1])
+    assert "an earlier round already resolved gets no new block" in rules
+    assert "unless a fresh run fails it again on this head" in rules
+    assert "`repeat=`" in rules
+
+
+def test_review_skill_defers_to_the_brief_qa_gate() -> None:
+    assert "QA coverage step (`qa.gate`)" in flat(ROUTER)
+    for text in (ROUTER, AUDIT):
+        assert "qa.gate: block" not in text
+        assert "qa.gate: report" not in text
+
+
+REVIEW_MODES = {
+    "full": ({}, ["reviewer", "proof", "audit"]),
+    "light": ({"changed_lines": 12}, ["reviewer", "proof"]),
+    "fix-check": ({"kind": "review-round-2-evidence"}, ["reviewer", "proof"]),
+    "update-check": ({"kind": "review-update"}, ["reviewer", "proof"]),
+    "evidence-check": ({"source": "qa-evidence"}, ["reviewer"]),
+}
+READS = {
+    "skills/factory/factory-reviewer/SKILL.md": "reviewer",
+    "skills/pstack/skills/principle-prove-it-works/SKILL.md": "proof",
+    "skills/factory/headless-review/SKILL.md": "audit",
+    "skills/pstack/docs/harness/claude-code.md": "claude",
+}
+
+
+@pytest.mark.parametrize("mode", sorted(REVIEW_MODES))
+def test_review_modes_read_only_their_scoped_skills(mode: str) -> None:
+    overrides, expected = REVIEW_MODES[mode]
+    action, _, attempt, head, detail = snapshots.CASES[overrides.get("kind", "review")]
+    extra = {key: value for key, value in overrides.items() if key != "kind"}
+    job = snapshots._job(action, "claude", attempt, head, {**detail, "reviewer_harness": "claude", **extra})
+    root = "/home/claude-bot/factory"
+    text = render_brief(job, bot="claude-bot", context=None, remote_device="pc", factory_root=root)
+    assert f"Mode: `{mode}`" in text
+    reads = [READS[path.removeprefix(f"{root}/")] for path in pinned_paths(text) or ()]
+    assert reads == [*expected, "claude"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "duty"),
+    [
+        ("full", "load-bearing fact, then where grep stops, then the proof ladder"),
+        ("light", "reads the whole diff and the CI result in one pass"),
+        ("fix-check", "runs targeted tests for the fix"),
+        ("update-check", "previously met `ac-<n>` still hold"),
+        ("evidence-check", "judges only the `qa` criteria"),
+    ],
+)
+def test_each_review_mode_keeps_its_proof_duty(mode: str, duty: str) -> None:
+    steps = flat(ROUTER.split("## Steps", 1)[1].split("\n## ", 1)[0])
+    assert duty in steps, mode
+
+
+def test_scoped_review_modes_raise_no_block_outside_their_boundary() -> None:
+    steps = flat(ROUTER.split("## Steps", 1)[1].split("\n## ", 1)[0])
+    assert "raises no new block outside that boundary unless a criterion fails" in steps
