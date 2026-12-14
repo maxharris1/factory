@@ -1639,7 +1639,7 @@ def test_evidence_summary_exposes_claim_observations_replay_before_after_environ
         {
             "id": "qa-2",
             "criterion": "ac-2",
-            "steps": "Open the new drawer.",
+            "steps": "Open the new drawer list.",
             "passes": "Drawer renders cleanly.",
             "pack": None,
             "saves": ["before-screenshot.png", "after-screenshot.png"],
@@ -1658,7 +1658,14 @@ def test_evidence_summary_exposes_claim_observations_replay_before_after_environ
             "base_commit": BASE,
             "live": live,
             "new": ["qa-2"],
-            "exploration": {"minutes": 5, "actions": 4, "action": "read", "consequences": [], "fixtures": []},
+            "exploration": {
+                "minutes": 5,
+                "actions": 4,
+                "action": "read",
+                "consequences": ["hidden-content"],
+                "fixtures": ["long-list"],
+                "reset": "scripts/reset.sh",
+            },
             "environment_manifest": {
                 "origin": "dispatched",
                 "lane": "lane-1",
@@ -1739,7 +1746,7 @@ def test_evidence_summary_exposes_claim_observations_replay_before_after_environ
             "stopped": "charter-done",
             "observations": [
                 {
-                    "probe": "empty-state-refresh",
+                    "probe": "list-filter-clear",
                     "steps": ["Reload with empty filter", "Press Enter twice"],
                     "observed": "Flash of empty table before rows appear.",
                     "counterevidence": "Loading placeholder briefly disappears.",
@@ -1845,7 +1852,7 @@ def test_evidence_summary_exposes_claim_observations_replay_before_after_environ
             "lane_no": 1,
             "tested_head_short": HEAD[:12],
             "advisory": True,
-            "probe": "empty-state-refresh",
+            "probe": "list-filter-clear",
             "steps": ["Reload with empty filter", "Press Enter twice"],
             "observed": "Flash of empty table before rows appear.",
             "counterevidence": "Loading placeholder briefly disappears.",
@@ -2163,11 +2170,22 @@ def test_signed_urls_are_never_exposed_or_persisted_and_confinement_holds_for_ex
 
 def test_exploration_caps_scrubbing_identity_mismatch_and_lane_commit_mismatch(tmp_path: Path) -> None:
     db = tmp_path / "orch.db"
+    live = [
+        {**LIVE[0], "steps": "Open the saved items list."},
+        LIVE[1],
+    ]
     _seed(
         db,
         detail={
-            "live": LIVE[:2],
-            "exploration": {"minutes": 5, "actions": 2, "action": "read", "consequences": [], "fixtures": []},
+            "live": live,
+            "exploration": {
+                "minutes": 5,
+                "actions": 2,
+                "action": "read",
+                "consequences": ["hidden-content"],
+                "fixtures": ["long-list"],
+                "reset": "reset.sh",
+            },
         },
     )
     with sqlite3.connect(db) as connection:
@@ -2201,16 +2219,16 @@ def test_exploration_caps_scrubbing_identity_mismatch_and_lane_commit_mismatch(t
             "commit": HEAD,
             "started_at": "2026-12-14T10:00:00+00:00",
             "ended_at": "2026-12-14T10:01:00+00:00",
-            "stopped": "action-budget",
+            "stopped": "charter-done",
             "observations": [
                 {
-                    "probe": f"probe-{n}",
+                    "probe": probe,
                     "steps": [f"use {TOKEN} at /Users/x/file\x00 {SIGNED_S3}"],
                     "observed": f"saw {AWS_KEY} in /home/runner/work/secret",
                     "counterevidence": f"contradicts {TOKEN}",
                     "artifacts": ["exploration/kept.png", "exploration/missing.png"],
                 }
-                for n in range(5)
+                for probe in ("list-last-item", "list-filter-clear", "list-last-item", "list-filter-clear")
             ],
             "reset": {"command": "reset.sh", "exit_code": 1},
         },
@@ -2244,9 +2262,187 @@ def test_exploration_caps_scrubbing_identity_mismatch_and_lane_commit_mismatch(t
 
     exp = detail["evidence"]["exploratory"]
     assert len(exp["findings"]) == 2
+    assert [f["probe"] for f in exp["findings"]] == ["list-last-item", "list-filter-clear"]
+    assert exp["lanes"][0]["stopped"] == "action-budget"
     assert [a["status"] for a in exp["findings"][0]["artifacts"]] == ["available", "missing"]
     assert exp["findings"][0]["artifacts"][1]["url"] is None
     assert exp["findings"][0]["artifacts"][1]["unavailable_reason"]
     assert exp["lanes"][0]["reset_confirmed"] is False
     assert exp["lanes"][1]["status"] == "refused"
     assert "another run, lane or commit" in exp["lanes"][1]["unavailable_reason"]
+
+
+def test_superseded_head_covers_carry_forward_waivers_and_distinguishes_same_head_reruns(tmp_path: Path) -> None:
+    # f-1: A later scope='none' carry-forward row for a newer head supersedes the original run.
+    db_carry = tmp_path / "carry.db"
+    _seed(db_carry, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db_carry) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified", observed="ok")))
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
+            "result, reason, started_at, finished_at) "
+            "VALUES (?, 'maxharris1/factory', '4388', ?, 3, 'none', 'claude-cloud', 'primary', NULL, 'reported', "
+            "'PASS', ?, ?, ?)",
+            ("e" * 32, NEW_HEAD, "carried:" + RUN_ID, NOW - 100, NOW - 100),
+        )
+    root_carry, folder_carry = _evidence_root(tmp_path / "carry-ev", db_carry)
+    _evidence(folder_carry, 1, {"s-1/after-screenshot.png": b"png"})
+    carried = _detail(db_carry, evidence_root=root_carry, now=NOW)
+    assert carried is not None
+    assert carried["evidence"]["standing"] == "superseded"
+    assert carried["evidence"]["current_proof"] is False
+    assert carried["evidence"]["superseded_by_head_short"] == NEW_HEAD[:12]
+    assert carried["evidence"]["scenarios"][0]["current_proof"] is False
+    assert carried["evidence"]["scenarios"][0]["after"]["current_proof"] is False
+    assert carried["evidence"]["scenarios"][0]["after"]["status"] == "superseded"
+
+    # A later scope='none' row or shootout/running row on the SAME head does NOT supersede the primary run,
+    # whereas a later reported non-none rerun on the same head and arm DOES supersede it.
+    db_same = tmp_path / "same.db"
+    _seed(db_same, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db_same) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified", observed="ok")))
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
+            "result, reason, started_at, finished_at) "
+            "VALUES (?, 'maxharris1/factory', '4388', ?, 2, 'none', 'alt-runner', 'primary', NULL, 'reported', "
+            "'PASS', ?, ?, ?)",
+            ("d" * 32, HEAD, "carried:" + RUN_ID, NOW - 200, NOW - 200),
+        )
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
+            "result, started_at, finished_at) "
+            "VALUES (?, 'maxharris1/factory', '4388', ?, 2, 'full', 'alt-runner', 'shootout', 's1', 'reported', "
+            "'PASS', ?, ?)",
+            ("c" * 32, HEAD, NOW - 150, NOW - 140),
+        )
+    root_same, folder_same = _evidence_root(tmp_path / "same-ev", db_same)
+    _evidence(folder_same, 1, {"s-1/after-screenshot.png": b"png"})
+    still_current = _detail(db_same, evidence_root=root_same, now=NOW)
+    assert still_current is not None
+    assert still_current["evidence"]["standing"] == "current"
+    assert still_current["evidence"]["current_proof"] is True
+
+    with sqlite3.connect(db_same) as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, "
+            "result, started_at, finished_at) "
+            "VALUES (?, 'maxharris1/factory', '4388', ?, 3, 'full', 'alt-runner-2', 'primary', 'r2', 'reported', "
+            "'PASS', ?, ?)",
+            ("b" * 32, HEAD, NOW - 100, NOW - 90),
+        )
+    rerun = _detail(db_same, evidence_root=root_same, now=NOW)
+    assert rerun is not None
+    assert rerun["evidence"]["standing"] == "superseded"
+    assert rerun["evidence"]["current_proof"] is False
+    assert rerun["evidence"]["superseded_by_head_short"] is None
+
+    # A qa_waivers row for a newer head also supersedes the earlier run.
+    db_waived = tmp_path / "waived.db"
+    _seed(db_waived, detail={"live": LIVE[:1]})
+    with sqlite3.connect(db_waived) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), result=_reported(_item("s-1", "verified", observed="ok")))
+        connection.execute(
+            "INSERT INTO qa_waivers (repo, ticket_id, head, comment_id, author, waived_at, reason) "
+            "VALUES ('maxharris1/factory', '4388', ?, 'c-1', 'maxharris1', ?, 'waived')",
+            (NEW_HEAD, NOW - 100),
+        )
+    waived = _detail(db_waived, now=NOW)
+    assert waived is not None
+    assert waived["evidence"]["standing"] == "superseded"
+    assert waived["evidence"]["current_proof"] is False
+    assert waived["evidence"]["superseded_by_head_short"] == NEW_HEAD[:12]
+
+
+def test_exploration_matches_qa_exploration_charter_filtering_and_reset_validation(tmp_path: Path) -> None:
+    from lib import qa_exploration
+    from tests import test_qa_exploration
+
+    offer = test_qa_exploration._read_offer(tmp_path / "offer", actions=2)
+    live = [
+        {
+            "id": "qa-1",
+            "criterion": test_qa_exploration.LIST_SCENARIO["criterion"],
+            "steps": test_qa_exploration.LIST_SCENARIO["steps"],
+            "passes": "shown",
+            "pack": "demo",
+            "saves": [],
+        }
+    ]
+    explore_base = {**test_qa_exploration.EXPLORE, "actions": 2}
+    record_payload = {
+        "run_id": RUN_ID,
+        "lane": 1,
+        "commit": HEAD,
+        "started_at": "2026-12-14T10:00:00Z",
+        "ended_at": "2026-12-14T10:01:00Z",
+        "stopped": "charter-done",
+        "observations": [
+            test_qa_exploration._observation("invented-probe"),
+            test_qa_exploration._observation("list-last-item"),
+            test_qa_exploration._observation("list-filter-clear"),
+        ],
+        "reset": {"command": "make status", "exit_code": 0},
+    }
+
+    # Case 1: configured reset 'make seed', record ran 'make status' -> matches qa_exploration.read.
+    db = tmp_path / "configured.db"
+    _seed(db, detail={"live": live, "exploration": {**explore_base, "reset": offer.reset}})
+    with sqlite3.connect(db) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), scenarios=["qa-1"], result=_reported(_item("s-1", "verified")))
+    root, folder = _evidence_root(tmp_path / "ev1", db)
+    _evidence(folder, 1, {"s-1/after-screenshot.png": b"png"})
+    _write_exploration(folder, 1, record_payload)
+
+    direct = qa_exploration.read(folder / "lane-1", offer, run_id=RUN_ID, lane=1, commit=HEAD)
+    assert isinstance(direct, qa_exploration.Exploration)
+    detail = _detail(db, evidence_root=root, now=NOW)
+    assert detail is not None
+    exp = detail["evidence"]["exploratory"]
+    assert [f["probe"] for f in exp["findings"]] == [o.probe for o in direct.observations] == [
+        "list-last-item",
+        "list-filter-clear",
+    ]
+    assert exp["lanes"][0]["reset_confirmed"] is direct.reset_confirmed is False
+    assert exp["lanes"][0]["stopped"] == direct.stopped == "charter-done"
+
+    # Case 2: configured reset omitted (cannot be checked) -> reset remains unconfirmed even if 'make seed' exits 0.
+    db_unchecked = tmp_path / "unchecked.db"
+    _seed(db_unchecked, detail={"live": live, "exploration": explore_base})
+    with sqlite3.connect(db_unchecked) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), scenarios=["qa-1"], result=_reported(_item("s-1", "verified")))
+    root2, folder2 = _evidence_root(tmp_path / "ev2", db_unchecked)
+    _evidence(folder2, 1, {"s-1/after-screenshot.png": b"png"})
+    _write_exploration(folder2, 1, {**record_payload, "reset": {"command": "make seed", "exit_code": 0}})
+    unchecked = _detail(db_unchecked, evidence_root=root2, now=NOW)
+    assert unchecked is not None
+    assert [f["probe"] for f in unchecked["evidence"]["exploratory"]["findings"]] == [
+        "list-last-item",
+        "list-filter-clear",
+    ]
+    assert unchecked["evidence"]["exploratory"]["lanes"][0]["reset_confirmed"] is False
+
+    # Case 3: configured reset matches 'make seed' with exit 0 -> reset_confirmed is True.
+    db_ok = tmp_path / "ok.db"
+    _seed(db_ok, detail={"live": live, "exploration": {**explore_base, "reset": "make seed"}})
+    with sqlite3.connect(db_ok) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), scenarios=["qa-1"], result=_reported(_item("s-1", "verified")))
+    root3, folder3 = _evidence_root(tmp_path / "ev3", db_ok)
+    _evidence(folder3, 1, {"s-1/after-screenshot.png": b"png"})
+    _write_exploration(folder3, 1, {**record_payload, "reset": {"command": "make seed", "exit_code": 0}})
+    confirmed = _detail(db_ok, evidence_root=root3, now=NOW)
+    assert confirmed is not None
+    assert confirmed["evidence"]["exploratory"]["lanes"][0]["reset_confirmed"] is True
+
+    # Case 4: unrequested exploration (no detail['exploration']) is ignored.
+    db_off = tmp_path / "off.db"
+    _seed(db_off, detail={"live": live})
+    with sqlite3.connect(db_off) as connection:
+        _add_lane(connection, lane_id=_lane_id(1), scenarios=["qa-1"], result=_reported(_item("s-1", "verified")))
+    root4, folder4 = _evidence_root(tmp_path / "ev4", db_off)
+    _evidence(folder4, 1, {"s-1/after-screenshot.png": b"png"})
+    _write_exploration(folder4, 1, record_payload)
+    off = _detail(db_off, evidence_root=root4, now=NOW)
+    assert off is not None
+    assert off["evidence"]["exploratory"]["lanes"] == []
+    assert off["evidence"]["exploratory"]["findings"] == []

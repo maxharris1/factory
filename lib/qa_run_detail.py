@@ -16,14 +16,13 @@ import sqlite3
 import stat
 import time
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import get_args
 from urllib.parse import quote
 
 from lib import qa_evidence, qa_exploration
-from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, design_ref_ok
+from lib.brief.qa import AFTER_SCREENSHOT, PASS_OUTPUT, Scenario as LaneScenario, design_ref_ok
 from lib.dashboard import _id_parts, _qa_agent_url
 from lib.dashboard_telemetry import _text
 from lib.design_contract import is_private_link
@@ -65,7 +64,6 @@ UNAVAILABLE_ARTIFACTS_MAX = 20
 EXPLORATION_FINDINGS_MAX = qa_exploration.MAX_ACTIONS
 EXPLORATION_STEPS_MAX = 20
 EXPLORATION_ARTIFACTS_MAX = 12
-PROBE_LIMIT = 64
 VISUAL_TARGET_LIMIT = 128
 ENV_CAPS_MAX = 16
 ENV_LANES_MAX = 16
@@ -89,7 +87,6 @@ _RUN_SCOPES = frozenset(("full", "targeted", "smoke", "none"))
 _FIDELITIES = frozenset(("exact", "adaptive", "directional"))
 _VISUAL_COMPARISONS = frozenset(("compared", "unavailable"))
 _VISUAL_DRIFTS = frozenset(("none", "advisory", "beyond-tolerance"))
-_EXPLORATION_STOPPED = frozenset(("time-budget", "action-budget", "charter-done"))
 _MANIFEST_ORIGINS = frozenset(("dispatched", "rehearsal"))
 _CAPABILITY_STATUSES = frozenset(("measured", "unavailable", "unverified", "inapplicable"))
 _EXPLORATION_DIR = "exploration"
@@ -104,6 +101,18 @@ class _RunStanding:
     superseded_by_head_short: str | None
     pruned: bool
     retention_expired: bool
+
+
+@dataclass(frozen=True)
+class DbProofState:
+    state: str | None
+    ruling: object
+    ruled_at: object
+    head: object
+    evidence_dir: object
+    standing: _RunStanding
+    retention_expiry: float | None
+    lane_commits: tuple[tuple[object, ...], ...]
 
 
 @dataclass(frozen=True)
@@ -200,6 +209,109 @@ def read_qa_run_detail(
     }
 
 
+def db_proof_state(
+    connection: sqlite3.Connection,
+    run_id: str,
+    *,
+    now: float | None = None,
+) -> DbProofState | None:
+    if not isinstance(run_id, str) or _id_parts(run_id) is None:
+        return None
+    tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "qa_runs" not in tables:
+        return None
+    cursor = connection.execute("SELECT rowid AS _rowid, * FROM qa_runs WHERE run_id = ?", (run_id,))
+    found = cursor.fetchone()
+    if found is None:
+        return None
+    row = dict(zip([column[0] for column in cursor.description], found))
+    row_rowid = row.pop("_rowid")
+    now_ts = time.time() if now is None else float(now)
+    retention_expiry = _retention_expiry_at(connection, row, tables)
+    standing = _run_standing(connection, row, row_rowid, tables, None, now_ts, retention_expiry=retention_expiry)
+    lane_commits: tuple[tuple[object, ...], ...] = ()
+    if "qa_lanes" in tables:
+        lane_commits = tuple(
+            tuple(entry)
+            for entry in connection.execute(
+                "SELECT lane_no, slice, attempt, kind, state, commit_sha FROM qa_lanes "
+                "WHERE run_id = ? ORDER BY lane_no, attempt, rowid",
+                (run_id,),
+            ).fetchall()
+        )
+    return DbProofState(
+        state=row["state"] if isinstance(row.get("state"), str) else None,
+        ruling=row.get("ruling"),
+        ruled_at=row.get("ruled_at"),
+        head=row.get("head"),
+        evidence_dir=row.get("evidence_dir"),
+        standing=standing,
+        retention_expiry=retention_expiry,
+        lane_commits=lane_commits,
+    )
+
+
+def next_evidence_expiry(
+    connection: sqlite3.Connection,
+    run_id: str,
+    *,
+    evidence_root: Path | None = None,
+    now: float | None = None,
+) -> float | None:
+    if evidence_root is None or not isinstance(run_id, str) or _id_parts(run_id) is None:
+        return None
+    tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "qa_runs" not in tables or "qa_lanes" not in tables:
+        return None
+    cols = {str(col[1]) for col in connection.execute("PRAGMA table_info(qa_runs)")}
+    ev_col = "evidence_dir" if "evidence_dir" in cols else "NULL AS evidence_dir"
+    found = connection.execute(f"SELECT {ev_col} FROM qa_runs WHERE run_id = ?", (run_id,)).fetchone()
+    if found is None:
+        return None
+    lane_nos = sorted({
+        row[0]
+        for row in connection.execute("SELECT DISTINCT lane_no FROM qa_lanes WHERE run_id = ?", (run_id,))
+        if type(row[0]) is int
+    })
+    if not lane_nos:
+        return None
+    now_ts = time.time() if now is None else float(now)
+    earliest: float | None = None
+    with qa_evidence.open_run_evidence(evidence_root, run_id, found[0]) as run_fd:
+        if run_fd is None:
+            return None
+        for lane_no in lane_nos:
+            with qa_evidence.open_lane_dir(run_fd, lane_no) as lane_fd:
+                manifest = None if lane_fd is None else qa_evidence.read_confined_json(lane_fd, qa_evidence.MANIFEST_NAME)
+            if manifest is None:
+                continue
+            earliest = _earlier_future(earliest, manifest.get("expires_at"), now_ts)
+            listed = manifest.get("files")
+            kept = 0
+            seen: set[tuple[str, ...]] = set()
+            for item in listed if isinstance(listed, list) else ():
+                if kept >= LANE_FILES_MAX:
+                    break
+                parts = _safe_parts(item.get("path") if isinstance(item, dict) else None)
+                if parts is None or parts == (RESULT_NAME,) or parts in seen:
+                    continue
+                seen.add(parts)
+                kept += 1
+                earliest = _earlier_future(earliest, item.get("expires_at"), now_ts)
+    return earliest
+
+
+def _earlier_future(current: float | None, candidate: object, now: float) -> float | None:
+    ts = _finite_timestamp(candidate)
+    if ts is None or ts <= now:
+        return current
+    return ts if current is None or ts < current else current
+
+
+def _finite_timestamp(value: object) -> float | None:
+    return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+
+
 def _run_standing(
     connection: sqlite3.Connection,
     row: dict[str, object],
@@ -207,9 +319,12 @@ def _run_standing(
     tables: set[str],
     current_head: str | None,
     now: float,
+    *,
+    retention_expiry: float | None = None,
 ) -> _RunStanding:
     pruned = row.get("bucket_deleted_at") is not None
-    retention_expired = _is_retention_expired(connection, row, tables, now)
+    deadline = _retention_expiry_at(connection, row, tables) if retention_expiry is None else retention_expiry
+    retention_expired = deadline is not None and now >= deadline
     state = row.get("state")
     if state == "cancelled":
         return _RunStanding("cancelled", False, "run was cancelled", None, pruned, retention_expired)
@@ -226,7 +341,7 @@ def _run_standing(
             pruned,
             retention_expired,
         )
-    newer = _superseding_run(connection, row, row_rowid)
+    newer = _superseding_run(connection, row, row_rowid, tables)
     if newer is not None:
         head_changed = isinstance(newer, str) and newer != row.get("head")
         return _RunStanding(
@@ -247,42 +362,60 @@ def _run_standing(
 
 
 def _superseding_run(
-    connection: sqlite3.Connection, row: dict[str, object], row_rowid: object
+    connection: sqlite3.Connection, row: dict[str, object], row_rowid: object, tables: set[str]
 ) -> str | None:
     started_at = row.get("started_at")
     if type(started_at) not in (int, float) or not math.isfinite(started_at) or type(row_rowid) is not int:
         return None
-    found = connection.execute(
-        "SELECT head FROM qa_runs "
-        "WHERE repo = ? AND ticket_id = ? AND arm = ? AND run_id != ? "
-        "AND scope != 'none' AND state != 'cancelled' "
+    repo, ticket_id, head = row.get("repo"), row.get("ticket_id"), row.get("head")
+    newer_head = connection.execute(
+        "SELECT head, started_at FROM qa_runs "
+        "WHERE lower(repo) = lower(?) AND ticket_id = ? AND run_id != ? "
+        "AND head != ? AND head != '' "
         "AND (started_at > ? OR (started_at = ? AND rowid > ?)) "
-        "AND (state = 'reported' OR head != ?) "
         "ORDER BY started_at DESC, rowid DESC LIMIT 1",
-        (
-            row.get("repo"),
-            row.get("ticket_id"),
-            row.get("arm"),
-            row.get("run_id"),
-            started_at,
-            started_at,
-            row_rowid,
-            row.get("head"),
-        ),
+        (repo, ticket_id, row.get("run_id"), head, started_at, started_at, row_rowid),
     ).fetchone()
-    if found is None:
+    waived_head: tuple[object, object] | None = None
+    if "qa_waivers" in tables:
+        waiver_cols = {str(col[1]) for col in connection.execute("PRAGMA table_info(qa_waivers)")}
+        if {"repo", "ticket_id", "head", "waived_at"} <= waiver_cols:
+            waived_head = connection.execute(
+                "SELECT head, waived_at FROM qa_waivers "
+                "WHERE lower(repo) = lower(?) AND ticket_id = ? AND head != ? AND head != '' AND waived_at > ? "
+                "ORDER BY waived_at DESC, rowid DESC LIMIT 1",
+                (repo, ticket_id, head, started_at),
+            ).fetchone()
+    if newer_head is not None or waived_head is not None:
+        candidates = [
+            (head_val, ts)
+            for item in (newer_head, waived_head)
+            if item is not None
+            for head_val, ts in ((item[0], _finite_timestamp(item[1])),)
+        ]
+        best_head = max(candidates, key=lambda pair: pair[1] if pair[1] is not None else float("-inf"))[0]
+        return best_head if isinstance(best_head, str) else ""
+    rerun = connection.execute(
+        "SELECT head FROM qa_runs "
+        "WHERE lower(repo) = lower(?) AND ticket_id = ? AND arm = ? AND run_id != ? "
+        "AND head = ? AND scope != 'none' AND state = 'reported' "
+        "AND (started_at > ? OR (started_at = ? AND rowid > ?)) "
+        "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+        (repo, ticket_id, row.get("arm"), row.get("run_id"), head, started_at, started_at, row_rowid),
+    ).fetchone()
+    if rerun is None:
         return None
-    return found[0] if isinstance(found[0], str) else ""
+    return rerun[0] if isinstance(rerun[0], str) else ""
 
 
-def _is_retention_expired(
-    connection: sqlite3.Connection, row: dict[str, object], tables: set[str], now: float
-) -> bool:
+def _retention_expiry_at(
+    connection: sqlite3.Connection, row: dict[str, object], tables: set[str]
+) -> float | None:
     if "ticket_state" not in tables:
-        return False
+        return None
     cols = {str(col[1]) for col in connection.execute("PRAGMA table_info(ticket_state)")}
     if not {"repo", "ticket_id", "workflow_state"} <= cols:
-        return False
+        return None
     closed_col = "closed_at" if "closed_at" in cols else "NULL AS closed_at"
     state_row = connection.execute(
         f"SELECT workflow_state, {closed_col} FROM ticket_state "
@@ -290,7 +423,7 @@ def _is_retention_expired(
         (row.get("repo"), row.get("ticket_id")),
     ).fetchone()
     if state_row is None or state_row[0] not in qa_evidence.CLOSED_STATES:
-        return False
+        return None
     closed_at: float | None = None
     if "ticket_transitions" in tables:
         trans_cols = {str(col[1]) for col in connection.execute("PRAGMA table_info(ticket_transitions)")}
@@ -301,15 +434,16 @@ def _is_retention_expired(
                 f"WHERE lower(repo) = lower(?) AND ticket_id = ? AND to_state IN ({placeholders})",
                 (row.get("repo"), row.get("ticket_id"), *qa_evidence.CLOSED_STATES),
             ).fetchone()
-            if found is not None and type(found[0]) in (int, float) and math.isfinite(found[0]):
-                closed_at = float(found[0])
-    if closed_at is None and type(state_row[1]) in (int, float) and math.isfinite(state_row[1]):
-        closed_at = float(state_row[1])
-    return closed_at is not None and closed_at <= now - qa_evidence.RETENTION
+            if found is not None:
+                closed_at = _finite_timestamp(found[0])
+    if closed_at is None:
+        closed_at = _finite_timestamp(state_row[1])
+    return None if closed_at is None else closed_at + qa_evidence.RETENTION
 
 
 def _is_expired(expires_at: object, now: float) -> bool:
-    return type(expires_at) in (int, float) and math.isfinite(expires_at) and now >= float(expires_at)
+    ts = _finite_timestamp(expires_at)
+    return ts is not None and now >= ts
 
 
 def _latest_lanes(lanes: list[dict[str, object]]) -> dict[object, dict[str, object]]:
@@ -333,18 +467,22 @@ def _read_store(
         if lane.get("kind") == "head"
     }
     exp_config = qa_exploration.config(detail.get("exploration"))
+    expected_reset = _expected_exploration_reset(detail)
     with qa_evidence.open_run_evidence(evidence_root, run_id, row.get("evidence_dir")) as run_fd:
         if run_fd is None:
             return _EvidenceStore(root_attached=True, run_folder_available=False, lanes={})
         lane_map: dict[int, _LaneInventory] = {}
         for lane_no in sorted({lane["lane_no"] for lane in lanes if type(lane.get("lane_no")) is int}):
             head_lane = latest_head_by_lane_no.get(lane_no)
+            lane_scenarios = _lane_exploration_scenarios(detail, head_lane) if head_lane is not None else ()
             lane_map[lane_no] = _read_lane_inventory(
                 run_fd,
                 run_id,
                 lane_no,
                 head_lane=head_lane,
                 exp_config=exp_config,
+                lane_scenarios=lane_scenarios,
+                expected_reset=expected_reset,
                 standing=standing,
                 now=now,
             )
@@ -358,6 +496,8 @@ def _read_lane_inventory(
     *,
     head_lane: dict[str, object] | None,
     exp_config: qa_exploration.Config | None,
+    lane_scenarios: tuple[LaneScenario, ...],
+    expected_reset: str | None,
     standing: _RunStanding,
     now: float,
 ) -> _LaneInventory:
@@ -365,7 +505,9 @@ def _read_lane_inventory(
         manifest = None if lane_fd is None else qa_evidence.read_confined_json(lane_fd, qa_evidence.MANIFEST_NAME)
         if manifest is None:
             exploration = (
-                _read_lane_exploration(lane_fd, run_id, lane_no, head_lane, exp_config, {}, standing, False)
+                _read_lane_exploration(
+                    lane_fd, run_id, lane_no, head_lane, exp_config, lane_scenarios, expected_reset, {}, standing, False
+                )
                 if head_lane is not None
                 else None
             )
@@ -417,7 +559,16 @@ def _read_lane_inventory(
             by_path[path_str] = record
         exploration = (
             _read_lane_exploration(
-                lane_fd, run_id, lane_no, head_lane, exp_config, by_path, standing, manifest_expired
+                lane_fd,
+                run_id,
+                lane_no,
+                head_lane,
+                exp_config,
+                lane_scenarios,
+                expected_reset,
+                by_path,
+                standing,
+                manifest_expired,
             )
             if head_lane is not None
             else None
@@ -434,17 +585,76 @@ def _artifact_url(run_id: str, lane_no: int, parts: tuple[str, ...]) -> str:
     return f"/qa/runs/{run_id}/lane-{lane_no}/" + "/".join(quote(part, safe="") for part in parts)
 
 
+def _expected_exploration_reset(detail: dict[str, object]) -> str | None:
+    raw_exp = detail.get("exploration")
+    candidates = (
+        raw_exp.get("reset") if isinstance(raw_exp, dict) else None,
+        detail.get("fixtures_load"),
+    )
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate
+    return None
+
+
+def _lane_exploration_scenarios(
+    detail: dict[str, object], head_lane: dict[str, object]
+) -> tuple[LaneScenario, ...]:
+    live = detail.get("live")
+    if not isinstance(live, list):
+        return ()
+    live_by_id: dict[str, dict[str, object]] = {}
+    for item in live:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            live_by_id[qa_id(item["id"])] = item
+    asked = [qa_id(sid) for sid in _lane_scenarios(head_lane.get("scenarios"))]
+    scenarios: list[LaneScenario] = []
+    seen: set[str] = set()
+    for qid in asked:
+        if qid in seen or qid not in live_by_id:
+            continue
+        seen.add(qid)
+        item = live_by_id[qid]
+        criterion = item.get("criterion")
+        steps = item.get("steps")
+        passes = item.get("passes")
+        if not isinstance(criterion, str) or not isinstance(steps, str) or not isinstance(passes, str):
+            continue
+        pack = item.get("pack")
+        scenarios.append(
+            LaneScenario(
+                id=qid,
+                criterion=criterion,
+                steps=(steps,),
+                pass_test=passes,
+                pack=pack if isinstance(pack, str) and pack else "none",
+                save=tuple(_save(item.get("saves"))),
+            )
+        )
+    return tuple(scenarios)
+
+
+def _safe_exploration_artifact(raw: object) -> str | None:
+    parts = _safe_parts(raw)
+    if parts is None or len(parts) < 2 or parts[0] != _EXPLORATION_DIR:
+        return None
+    return "/".join(parts)
+
+
 def _read_lane_exploration(
     lane_fd: int | None,
     run_id: str,
     lane_no: int,
     head_lane: dict[str, object],
     exp_config: qa_exploration.Config | None,
+    lane_scenarios: tuple[LaneScenario, ...],
+    expected_reset: str | None,
     by_path: dict[str, _FileRecord],
     standing: _RunStanding,
     manifest_expired: bool,
 ) -> _ExplorationRead | None:
-    requested = exp_config is not None
+    if exp_config is None:
+        return None
     head_short = _short_sha(head_lane.get("commit_sha"))
 
     def _summary(
@@ -469,11 +679,11 @@ def _read_lane_exploration(
         )
 
     if lane_fd is None:
-        return _summary("unavailable", reason="lane evidence directory missing") if requested else None
+        return _summary("unavailable", reason="lane evidence directory missing")
     try:
         dir_info = os.lstat(_EXPLORATION_DIR, dir_fd=lane_fd)
     except FileNotFoundError:
-        return _summary("unavailable", reason="no exploration record") if requested else None
+        return _summary("unavailable", reason="no exploration record")
     except OSError:
         return _summary("refused", reason="malformed exploration record")
     if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
@@ -487,7 +697,7 @@ def _read_lane_exploration(
         try:
             os.lstat(_EXPLORATION_FILE, dir_fd=exp_fd)
         except FileNotFoundError:
-            return _summary("unavailable", reason="no exploration record") if requested else None
+            return _summary("unavailable", reason="no exploration record")
         except OSError:
             return _summary("refused", reason="malformed exploration record")
         if standing.pruned:
@@ -508,41 +718,35 @@ def _read_lane_exploration(
 
     if data is None:
         return _summary("refused", reason="malformed exploration record")
-    if (
-        data.get("run_id") != run_id
-        or type(data.get("lane")) is not int
-        or data.get("lane") != lane_no
-        or data.get("commit") != head_lane.get("commit_sha")
-    ):
+    commit = head_lane.get("commit_sha")
+    if not isinstance(commit, str):
         return _summary("refused", reason="record is for another run, lane or commit")
-    stopped = _enum_or_none(data.get("stopped"), _EXPLORATION_STOPPED)
-    raw_observations = data.get("observations")
-    if stopped is None or not isinstance(raw_observations, list) or not _valid_iso_window(data):
-        return _summary("refused", reason="malformed exploration record")
-
-    action_cap = min(exp_config.actions, EXPLORATION_FINDINGS_MAX) if exp_config is not None else EXPLORATION_FINDINGS_MAX
-    findings: list[dict[str, object]] = []
-    for raw_obs in raw_observations:
-        if len(findings) >= action_cap:
-            break
-        parsed = _parse_exploration_finding(raw_obs, lane_fd, run_id, lane_no, head_short, by_path, standing)
-        if parsed is not None:
-            findings.append(parsed)
-    reset = data.get("reset")
-    reset_confirmed = (
-        isinstance(reset, dict)
-        and isinstance(reset.get("command"), str)
-        and bool(reset["command"].strip())
-        and type(reset.get("exit_code")) is int
-        and reset["exit_code"] == 0
+    allowed = qa_exploration.offered_probes(exp_config, lane_scenarios, lane=f"lane-{lane_no}")
+    parsed = qa_exploration.parse_record(
+        data,
+        run_id=run_id,
+        lane=lane_no,
+        commit=commit,
+        allowed=allowed,
+        actions=min(exp_config.actions, EXPLORATION_FINDINGS_MAX),
+        minutes=exp_config.minutes,
+        expected_reset=expected_reset,
+        resolve_artifact=_safe_exploration_artifact,
     )
+    if isinstance(parsed, qa_exploration.Refused):
+        return _summary("refused", reason=parsed.reason)
+
+    findings = [
+        _format_exploration_finding(obs, lane_fd, run_id, lane_no, head_short, by_path, standing)
+        for obs in parsed.observations
+    ]
     return _ExplorationRead(
         lane_summary={
             "lane_no": lane_no,
             "tested_head_short": head_short,
             "status": "recorded",
-            "stopped": stopped,
-            "reset_confirmed": reset_confirmed,
+            "stopped": parsed.stopped,
+            "reset_confirmed": parsed.reset_confirmed,
             "finding_count": len(findings),
             "unavailable_reason": None,
         },
@@ -550,66 +754,37 @@ def _read_lane_exploration(
     )
 
 
-def _valid_iso_window(data: dict[str, object]) -> bool:
-    started_raw, ended_raw = data.get("started_at"), data.get("ended_at")
-    if not isinstance(started_raw, str) or not isinstance(ended_raw, str):
-        return False
-    try:
-        elapsed = datetime.fromisoformat(ended_raw) - datetime.fromisoformat(started_raw)
-    except (ValueError, TypeError):
-        return False
-    return elapsed >= timedelta(0)
-
-
-def _parse_exploration_finding(
-    raw: object,
+def _format_exploration_finding(
+    obs: qa_exploration.Observation,
     lane_fd: int,
     run_id: str,
     lane_no: int,
     head_short: str | None,
     by_path: dict[str, _FileRecord],
     standing: _RunStanding,
-) -> dict[str, object] | None:
-    if not isinstance(raw, dict):
-        return None
-    probe = _scrub(raw.get("probe"), PROBE_LIMIT)
-    steps_raw = raw.get("steps")
-    observed = _scrub(raw.get("observed"), OBSERVED_LIMIT)
-    counter_raw = raw.get("counterevidence")
-    artifacts_raw = raw.get("artifacts", [])
-    if (
-        probe is None
-        or not isinstance(steps_raw, list)
-        or not all(isinstance(step, str) for step in steps_raw)
-        or observed is None
-        or (counter_raw is not None and not isinstance(counter_raw, str))
-        or not isinstance(artifacts_raw, list)
-    ):
-        return None
+) -> dict[str, object]:
     steps = [
         cleaned
-        for item in steps_raw[:EXPLORATION_STEPS_MAX]
+        for item in obs.steps[:EXPLORATION_STEPS_MAX]
         if (cleaned := _scrub(item, FINDING_LIMIT)) is not None
     ]
-    counterevidence = None if counter_raw is None else _scrub(counter_raw, OBSERVED_LIMIT)
+    observed = _scrub(obs.observed, OBSERVED_LIMIT) or ""
+    counterevidence = None if obs.counterevidence is None else _scrub(obs.counterevidence, OBSERVED_LIMIT)
     artifacts: list[dict[str, object]] = []
     seen_paths: set[str] = set()
-    for item in artifacts_raw:
+    for path_str in obs.artifacts:
         if len(artifacts) >= EXPLORATION_ARTIFACTS_MAX:
             break
-        parts = _safe_parts(item)
-        if parts is None or len(parts) < 2 or parts[0] != _EXPLORATION_DIR:
-            continue
-        path_str = "/".join(parts)
         if path_str in seen_paths:
             continue
         seen_paths.add(path_str)
+        parts = tuple(path_str.split("/"))
         artifacts.append(_exploration_artifact_link(lane_fd, run_id, lane_no, parts, by_path.get(path_str), standing))
     return {
         "lane_no": lane_no,
         "tested_head_short": head_short,
         "advisory": True,
-        "probe": probe,
+        "probe": obs.probe,
         "steps": steps,
         "observed": observed,
         "counterevidence": counterevidence,

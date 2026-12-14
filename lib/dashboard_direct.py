@@ -31,6 +31,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
@@ -152,11 +153,59 @@ def _stderr(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
+_REAL_WALL_TIME = time.time
+
+
+def _wall_time() -> float:
+    wall = getattr(time, "time", None)
+    return float(wall()) if callable(wall) else _REAL_WALL_TIME()
+
+
+def _earliest_future(wall_now: float, *deadlines: float | None) -> float | None:
+    future = [ts for ts in deadlines if ts is not None and ts > wall_now]
+    return min(future) if future else None
+
+
+def _db_state_matches_detail(detail: dict, db_state: qa_run_detail.DbProofState | None) -> bool:
+    if db_state is None or db_state.state != "reported":
+        return False
+    if (db_state.ruling, db_state.ruled_at) != (detail.get("ruling"), detail.get("ruled_at")):
+        return False
+    evidence = detail.get("evidence")
+    if not isinstance(evidence, dict):
+        return True
+    if db_state.standing.standing != "current":
+        return (
+            evidence.get("standing") == db_state.standing.standing
+            and evidence.get("current_proof") is False
+            and evidence.get("superseded_by_head_short") == db_state.standing.superseded_by_head_short
+        )
+    return evidence.get("standing") in ("current", "expired")
+
+
+@dataclass(frozen=True)
+class _CachedQaDetail:
+    stamp: float
+    version: tuple
+    detail: dict
+    db_state: qa_run_detail.DbProofState
+    file_expiry: float | None
+    next_expiry: float | None
+    mono_expiry: float | None
+
+    def expired(self, mono_now: float, wall_now: float) -> bool:
+        if mono_now - self.stamp >= QA_DETAIL_CACHE_SECONDS:
+            return True
+        if self.next_expiry is not None and wall_now >= self.next_expiry:
+            return True
+        return self.mono_expiry is not None and mono_now >= self.mono_expiry
+
+
 class QaRunDetails:
     def __init__(self, db: Path, evidence_root: Path | None) -> None:
         self._db = db
         self._evidence_root = evidence_root
-        self._cache: dict[str, tuple[float, tuple, dict]] = {}
+        self._cache: dict[str, _CachedQaDetail] = {}
         self._cache_lock = threading.Lock()
         self._forgotten = 0
         self._probe: tuple[tuple[int, int], sqlite3.Connection, int] | None = None
@@ -165,39 +214,63 @@ class QaRunDetails:
 
     def read(self, run_id: str) -> dict | None:
         now = time.monotonic()
+        wall_now = _wall_time()
         version = self._db_version()
         with self._cache_lock:
             cached = self._cache.get(run_id)
             forgotten = self._forgotten
-        if cached is not None and now - cached[0] >= QA_DETAIL_CACHE_SECONDS:
+        if cached is not None and cached.expired(now, wall_now):
             cached = None
-        if cached is not None and version is not None and cached[1] == version:
-            return cached[2]
+        if cached is not None and version is not None and cached.version == version:
+            return cached.detail
         try:
             with contextlib.closing(open_readonly(self._db)) as connection:
                 if cached is None:
                     stamp, detail = now, self._read(connection, run_id)
                 else:
-                    stamp, detail = cached[0], cached[2]
-                version = None
+                    stamp, detail = cached.stamp, cached.detail
+                cache_entry: _CachedQaDetail | None = None
                 if detail is not None and detail["state"] == "reported":
                     version = self._db_version()
-                    row = connection.execute(
-                        "SELECT state, ruling, ruled_at FROM qa_runs WHERE run_id = ?", (run_id,)
-                    ).fetchone()
-                    if row is None or tuple(row) != ("reported", detail["ruling"], detail["ruled_at"]):
-                        version, detail = None, self._read(connection, run_id)
+                    db_state = qa_run_detail.db_proof_state(connection, run_id, now=wall_now)
+                    if cached is not None:
+                        valid = db_state is not None and db_state == cached.db_state
+                        file_expiry = cached.file_expiry if valid else None
+                    else:
+                        valid = _db_state_matches_detail(detail, db_state)
+                        file_expiry = (
+                            qa_run_detail.next_evidence_expiry(
+                                connection, run_id, evidence_root=self._evidence_root, now=wall_now
+                            )
+                            if valid
+                            else None
+                        )
+                    if not valid:
+                        detail = self._read(connection, run_id)
+                    elif version is not None and db_state is not None:
+                        next_expiry = _earliest_future(wall_now, file_expiry, db_state.retention_expiry)
+                        mono_expiry = None if next_expiry is None else now + max(0.0, next_expiry - wall_now)
+                        cache_entry = _CachedQaDetail(
+                            stamp, version, detail, db_state, file_expiry, next_expiry, mono_expiry
+                        )
         except (DashboardError, sqlite3.Error) as exc:
             raise SnapshotUnavailable(f"qa run detail unavailable: {exc}") from None
         with self._cache_lock:
             admitted = time.monotonic()
-            self._cache = {key: entry for key, entry in self._cache.items()
-                           if key != run_id and admitted - entry[0] < QA_DETAIL_CACHE_SECONDS}
-            if (version is not None and forgotten == self._forgotten
-                    and admitted - stamp < QA_DETAIL_CACHE_SECONDS):
+            admitted_wall = _wall_time()
+            self._cache = {
+                key: entry
+                for key, entry in self._cache.items()
+                if key != run_id and not entry.expired(admitted, admitted_wall)
+            }
+            if (
+                cache_entry is not None
+                and forgotten == self._forgotten
+                and not cache_entry.expired(admitted, admitted_wall)
+            ):
                 while len(self._cache) >= MAX_QA_DETAIL_CACHE:
-                    self._cache.pop(min(self._cache, key=lambda key: self._cache[key][0]))
-                self._cache[run_id] = (stamp, version, detail)
+                    self._cache.pop(min(self._cache, key=lambda key: self._cache[key].stamp))
+                self._cache[run_id] = cache_entry
         return detail
 
     def forget(self, run_id: str) -> None:
@@ -207,7 +280,7 @@ class QaRunDetails:
 
     def _read(self, connection: sqlite3.Connection, run_id: str) -> dict | None:
         return qa_run_detail.read_qa_run_detail(
-            connection, run_id, evidence_root=self._evidence_root
+            connection, run_id, evidence_root=self._evidence_root, now=_wall_time()
         )
 
     def _db_version(self) -> tuple | None:
