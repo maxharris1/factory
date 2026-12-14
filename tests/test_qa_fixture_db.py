@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import os
 import sqlite3
 from pathlib import Path
@@ -12,13 +14,21 @@ from lib.qa_fixture_db import (
     MARKER_NAME,
     FixtureRefused,
     LaneHandle,
+    aggregate,
     check,
     claim,
+    compare,
+    evidence,
     open_readonly,
     open_readwrite,
+    restore,
+    rows,
+    snapshot,
+    tables,
+    write_evidence,
 )
 
-USES = ("check", "open_readonly", "open_readwrite")
+USES = ("check", "open_readonly", "open_readwrite", "tables", "rows", "aggregate", "snapshot")
 
 
 @pytest.fixture
@@ -49,6 +59,12 @@ def _rows(handle: LaneHandle, env: dict[str, str]) -> list[str]:
 def _use(use: str, handle: LaneHandle, env: dict[str, str]) -> None:
     if use == "check":
         check(handle, env=env)
+        return
+    if use in {"tables", "aggregate", "snapshot"}:
+        {"tables": tables, "aggregate": aggregate, "snapshot": snapshot}[use](handle, env=env)
+        return
+    if use == "rows":
+        rows(handle, "rows", env=env)
         return
     opener = open_readonly if use == "open_readonly" else open_readwrite
     with opener(handle, env=env) as conn:
@@ -312,6 +328,18 @@ def test_two_lanes_do_not_see_each_other(tmp_path: Path, env: dict[str, str]) ->
         conn.execute("INSERT INTO rows VALUES ('write')")
     assert _rows(a, env) == ["from-a"]
 
+    snapshot(a, env=env)
+    a_files = sorted(a.root.iterdir())
+    snapshot(b, env=env)
+    assert sorted(a.root.iterdir()) == a_files
+    a0, b0 = aggregate(a, env=env), aggregate(b, env=env)
+    _journey(a, env)
+    assert aggregate(a, env=env) != a0
+    assert aggregate(b, env=env) == b0
+    restore(a, env=env)
+    assert aggregate(a, env=env) == a0
+    assert aggregate(b, env=env) == b0
+
 
 def _nested_roots(tmp_path: Path) -> tuple[Path, Path]:
     outer = tmp_path / "p"
@@ -351,3 +379,278 @@ def test_open_readonly_refuses_missing_database(tmp_path: Path, env: dict[str, s
     with pytest.raises(FixtureRefused), open_readonly(handle, env=env):
         pass
     assert not handle.db.exists()
+
+
+def _seed_tables(handle: LaneHandle, env: dict[str, str]) -> None:
+    with open_readwrite(handle, env=env) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT, n INTEGER);
+            CREATE TABLE notes (body TEXT);
+            CREATE TABLE tags (name TEXT);
+            INSERT INTO items (v, n) VALUES ('x', 1), ('y', 2), ('x', 3);
+            INSERT INTO notes VALUES ('first');
+            INSERT INTO tags VALUES ('t1');
+            """
+        )
+
+
+def _journey(handle: LaneHandle, env: dict[str, str]) -> None:
+    with open_readwrite(handle, env=env) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS rows (value TEXT)")
+        conn.execute("INSERT INTO rows VALUES ('journey')")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'items'").fetchone():
+            conn.execute("INSERT INTO items (v, n) VALUES ('z', 9)")
+            conn.execute("UPDATE items SET n = n + 10 WHERE v = 'x'")
+            conn.execute("DELETE FROM items WHERE v = 'y'")
+        conn.commit()
+
+
+def test_snapshot_restore_round_trip(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed_tables(handle, env)
+    baseline = aggregate(handle, env=env)
+    seeded = rows(handle, "items", env=env)
+    snapshot(handle, env=env)
+
+    _journey(handle, env)
+    assert aggregate(handle, env=env) != baseline
+
+    restore(handle, env=env)
+    assert aggregate(handle, env=env) == baseline
+    assert rows(handle, "items", env=env) == seeded
+    assert seeded == [{"id": 1, "v": "x", "n": 1}, {"id": 2, "v": "y", "n": 2}, {"id": 3, "v": "x", "n": 3}]
+
+
+def test_scoped_reads_filter_and_reject_unknown_identifiers(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed_tables(handle, env)
+
+    assert tables(handle, env=env) == ["items", "notes", "tags"]
+    assert rows(handle, "items", columns=["n"], where={"v": "x"}, env=env) == [{"n": 1}, {"n": 3}]
+    assert rows(handle, "items", where={"v": "x' OR 1=1 --"}, env=env) == []
+    for bad in (
+        {"table": "missing"},
+        {"table": "items; DROP TABLE items"},
+        {"table": "sqlite_master"},
+        {"table": "items", "columns": ["nope"]},
+        {"table": "items", "columns": ['v" FROM notes --']},
+        {"table": "items", "where": {"nope": 1}},
+        {"table": "items", "where": {"1=1 OR v": 1}},
+    ):
+        with pytest.raises(FixtureRefused, match="unknown identifier"):
+            rows(handle, env=env, **bad)
+    assert len(rows(handle, "items", env=env)) == 3
+
+    with open_readwrite(handle, env=env) as conn:
+        conn.executemany("INSERT INTO tags VALUES (?)", [(f"t{i:03}",) for i in range(150)])
+        conn.commit()
+    assert len(rows(handle, "tags", limit=1000, env=env)) == 100
+    assert rows(handle, "tags", limit=0, env=env) == [{"name": "t000"}]
+
+
+def test_reads_cannot_write(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed_tables(handle, env)
+    before = (hashlib.sha256(handle.db.read_bytes()).hexdigest(), handle.db.stat().st_mtime_ns)
+
+    tables(handle, env=env)
+    rows(handle, "items", where={"v": "x'; DELETE FROM items; --"}, env=env)
+    for hostile in ("items; DROP TABLE items", 'items" WHERE 0; DELETE FROM items; --'):
+        with pytest.raises(FixtureRefused):
+            rows(handle, hostile, env=env)
+    aggregate(handle, env=env)
+
+    assert (hashlib.sha256(handle.db.read_bytes()).hexdigest(), handle.db.stat().st_mtime_ns) == before
+    assert sorted(p.name for p in handle.root.iterdir()) == sorted([MARKER_NAME, handle.db.name])
+
+
+def test_compare_reports_only_changed_tables(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed_tables(handle, env)
+    before = aggregate(handle, env=env)
+
+    with open_readwrite(handle, env=env) as conn:
+        conn.execute("UPDATE notes SET body = 'edited'")
+        conn.execute("CREATE TABLE extra (x INTEGER)")
+        conn.commit()
+    after = aggregate(handle, env=env)
+
+    changed = compare(before, after)
+    assert set(changed) == {"notes", "extra"}
+    assert changed["notes"][0].rows == changed["notes"][1].rows == 1
+    assert changed["extra"][0] is None
+    assert changed["extra"][1].rows == 0
+
+
+def test_write_journey_repeats_identically_after_reset(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed_tables(handle, env)
+    baseline = aggregate(handle, env=env)
+    snapshot(handle, env=env)
+
+    _journey(handle, env)
+    first = aggregate(handle, env=env)
+    first_items = rows(handle, "items", env=env)
+    restore(handle, env=env)
+    _journey(handle, env)
+    second = aggregate(handle, env=env)
+
+    assert first == second
+    assert compare(baseline, first) == compare(baseline, second)
+    assert set(compare(baseline, first)) == {"items", "rows"}
+    assert rows(handle, "items", env=env) == first_items
+
+
+def test_restore_refuses_stale_handle_and_foreign_baseline(tmp_path: Path, env: dict[str, str]) -> None:
+    old = _lane(tmp_path, env)
+    _seed_tables(old, env)
+    snapshot(old, env=env)
+    new = claim(old.root, "fixture.db", lane="lane-a", run_id="run-2", env=env)
+    record = evidence(old, aggregate(new, env=env), aggregate(new, env=env))
+
+    with pytest.raises(FixtureRefused, match="stale run handle"):
+        restore(old, env=env)
+    with pytest.raises(FixtureRefused, match="stale run handle"):
+        write_evidence(old, record, tmp_path / "ev.json", env=env)
+    with pytest.raises(FixtureRefused, match="no baseline"):
+        restore(new, env=env)
+    assert not (tmp_path / "ev.json").exists()
+
+
+def test_evidence_has_only_approved_fields(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed_tables(handle, env)
+    with open_readwrite(handle, env=env) as conn:
+        conn.execute("INSERT INTO notes VALUES ('sekret-row-value')")
+        conn.commit()
+    before = aggregate(handle, env=env)
+    _journey(handle, env)
+    after = aggregate(handle, env=env)
+    dest = tmp_path / "ev.json"
+
+    write_evidence(handle, evidence(handle, before, after), dest, env=env)
+
+    text = dest.read_text()
+    stored = json.loads(text)
+    assert set(stored) == {"lane", "run_id", "tables"}
+    assert (stored["lane"], stored["run_id"]) == ("lane-a", "run-1")
+    assert stored["tables"]["rows"] == {"before_rows": None, "after_rows": 1, "changed": True}
+    assert stored["tables"]["notes"] == {"before_rows": 2, "after_rows": 2, "changed": False}
+    for entry in stored["tables"].values():
+        assert set(entry) == {"before_rows", "after_rows", "changed"}
+    for leaked in ["sekret-row-value", str(handle.root), str(handle.db), *(s.digest for s in after.values())]:
+        assert leaked not in text
+
+    good = evidence(handle, before, after)
+    bad_records = [
+        {**good, "rows": []},
+        {**good, "tables": {**good["tables"], "notes": {**good["tables"]["notes"], "values": ["x"]}}},
+        {**good, "tables": {**good["tables"], "notes": {**good["tables"]["notes"], "after_rows": "2"}}},
+        {**good, "tables": {**good["tables"], "notes": {**good["tables"]["notes"], "changed": 1}}},
+        {**good, "tables": {**good["tables"], "notes": {"before_rows": 2, "after_rows": 2}}},
+        {**good, "lane": "lane-b"},
+        {**good, "run_id": "run-9"},
+    ]
+    for record in bad_records:
+        target = tmp_path / "bad.json"
+        with pytest.raises(FixtureRefused):
+            write_evidence(handle, record, target, env=env)
+        assert not target.exists()
+
+    with pytest.raises(FixtureRefused, match="production target"):
+        prod = {**env, "ORCH_STATE_DIR": str(tmp_path / "prod")}
+        write_evidence(handle, good, tmp_path / "prod" / "ev.json", env=prod)
+
+
+def test_compare_ignores_order_ties_between_distinct_values(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    with open_readwrite(handle, env=env) as conn:
+        conn.execute("CREATE TABLE names (v TEXT COLLATE NOCASE, n)")
+        conn.executemany("INSERT INTO names VALUES (?, ?)", [("A", 1), ("a", 1.0), ("b", 2), ("B", 2.0)])
+        conn.commit()
+    before = aggregate(handle, env=env)
+    listed = rows(handle, "names", env=env)
+
+    with open_readwrite(handle, env=env) as conn:
+        conn.execute("CREATE INDEX by_value ON names(v DESC, n DESC)")
+        conn.commit()
+
+    assert compare(before, aggregate(handle, env=env)) == {}
+    assert rows(handle, "names", env=env) == listed
+    assert evidence(handle, before, aggregate(handle, env=env))["tables"]["names"]["changed"] is False
+
+
+def test_evidence_refuses_table_names_that_are_not_lane_tables(tmp_path: Path, env: dict[str, str]) -> None:
+    handle = _lane(tmp_path, env)
+    _seed(handle, env, "private row")
+    snapshot(handle, env=env)
+    stats = aggregate(handle, env=env)
+    dest = tmp_path / "ev.json"
+
+    for key in (str(handle.db), str(handle.root), "private row", "private_row", "fixture.db"):
+        record = evidence(handle, stats, stats)
+        record["tables"][key] = record["tables"].pop("rows")
+        with pytest.raises(FixtureRefused, match="unapproved evidence"):
+            write_evidence(handle, record, dest, env=env)
+        assert not dest.exists()
+
+    with open_readwrite(handle, env=env) as conn:
+        conn.execute('CREATE TABLE "/mnt/fixture/lane.db" (x)')
+        conn.commit()
+    pathlike = aggregate(handle, env=env)
+    with pytest.raises(FixtureRefused, match="unapproved evidence"):
+        write_evidence(handle, evidence(handle, stats, pathlike), dest, env=env)
+    assert not dest.exists()
+
+    with open_readwrite(handle, env=env) as conn:
+        conn.execute('DROP TABLE "/mnt/fixture/lane.db"')
+        conn.execute("DROP TABLE rows")
+        conn.execute("CREATE TABLE added (x)")
+        conn.commit()
+    write_evidence(handle, evidence(handle, stats, aggregate(handle, env=env)), dest, env=env)
+    assert json.loads(dest.read_text())["tables"] == {
+        "added": {"before_rows": None, "after_rows": 0, "changed": True},
+        "rows": {"before_rows": 1, "after_rows": None, "changed": True},
+    }
+
+
+def test_evidence_cannot_overwrite_lane_state(tmp_path: Path, env: dict[str, str]) -> None:
+    a = _lane(tmp_path, env, "lane-a")
+    b = _lane(tmp_path, env, "lane-b")
+    _seed(a, env, "from-a")
+    _seed(b, env, "from-b")
+    snapshot(a, env=env)
+    snapshot(b, env=env)
+    a0, b0 = aggregate(a, env=env), aggregate(b, env=env)
+    files = {p: p.read_bytes() for h in (a, b) for p in h.root.iterdir()}
+    record = evidence(a, a0, a0)
+
+    outside = tmp_path / "out"
+    outside.mkdir()
+    (outside / "into-b").symlink_to(b.root)
+    (outside / "b.db").symlink_to(b.db)
+    targets = [
+        a.db,
+        b.db,
+        *[p for p in files if p.name != MARKER_NAME],
+        a.root / "ev.json",
+        b.root / "ev.json",
+        b.root / MARKER_NAME,
+        outside / "into-b" / "ev.json",
+        outside / "b.db",
+        outside / MARKER_NAME,
+        outside,
+    ]
+    for dest in targets:
+        with pytest.raises(FixtureRefused):
+            write_evidence(a, record, dest, env=env)
+
+    assert {p: p.read_bytes() for h in (a, b) for p in h.root.iterdir()} == files
+    assert not (outside / MARKER_NAME).exists()
+    restore(a, env=env)
+    assert (aggregate(a, env=env), aggregate(b, env=env)) == (a0, b0)
+
+    write_evidence(a, record, outside / "ev.json", env=env)
+    write_evidence(a, record, outside / "ev.json", env=env)
+    assert json.loads((outside / "ev.json").read_text())["lane"] == "lane-a"
