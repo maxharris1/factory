@@ -14,6 +14,7 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -1065,6 +1066,203 @@ def test_a_device_without_flock_keeps_every_named_folder(
 
     assert hold.removed == {} and hold.kept == {"j": "cannot-lock"} and hold.held == ()
     assert (folder / "repo" / "README").exists() and not (root / "jobs" / "j.cleanup").exists()
+
+
+def path_without_flock(tmp_path: Path, *, include_python: bool = True) -> str:
+    name = "no-flock-bin" if include_python else "no-lock-bin"
+    bin_dir = tmp_path / name
+    bin_dir.mkdir(exist_ok=True)
+    for tool in (
+        "sh", "bash", "git", "cat", "mkdir", "grep", "touch", "mv", "rm",
+        "ls", "sed", "tail", "lsof", "ps", "sleep", "env", "xargs", "tr", "cut",
+        "sort", "find", "chmod", "rmdir", "awk", "id", "sysctl", "pgrep",
+        "uname", "nproc", "taskset", "kill", "wc", "od", "pwd",
+    ):
+        found = shutil.which(tool)
+        if found and not (bin_dir / tool).exists():
+            (bin_dir / tool).symlink_to(found)
+    if include_python and not (bin_dir / "python3").exists():
+        (bin_dir / "python3").symlink_to(sys.executable)
+    assert shutil.which("flock", path=str(bin_dir)) is None
+    (tmp_path / ".bash_profile").write_text(f"export PATH={shlex.quote(str(bin_dir))}\n")
+    return str(bin_dir)
+
+
+def run_device_cli(tmp_path: Path, root: Path, plan: Plan, path: str) -> job_cleanup.Report:
+    device = tmp_path / "cli-device"
+    proc = device / "proc"
+    orch = device / "orch.py"
+    if not orch.exists():
+        proc = fake_proc(device, {"1": ("0", device)})
+        orch.write_text(DEVICE_ORCH)
+    done = subprocess.run(
+        [sys.executable, str(orch), "cleanup", "device", "--root", str(root)],
+        input=plan.to_json(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=ROOT,
+        env={"HOME": str(tmp_path), "PATH": path, "FAKE_PROC": str(proc)},
+    )
+    assert done.returncode == 0, done.stderr
+    said = remote._marked(done.stdout, job_cleanup.MARK)
+    assert said is not None, done.stdout
+    return job_cleanup.Report.parse(said)
+
+
+def test_cleanup_prunes_finished_jobs_without_the_flock_binary(tmp_path: Path) -> None:
+    root = work_root(tmp_path)
+    folder = job_folder(root, "done1")
+    no_flock = path_without_flock(tmp_path)
+
+    hold = run_device_cli(tmp_path, root, Plan(frozenset({"done1"}), NOW - 6 * HOUR, False), no_flock)
+    assert hold.held == ("done1",) and hold.kept == {}
+    finish = run_device_cli(
+        tmp_path, root, Plan(frozenset(hold.held), NOW - 6 * HOUR, False, job_cleanup.FINISH), no_flock
+    )
+
+    assert set(finish.removed) == {"done1"} and finish.kept == {}
+    assert not folder.exists()
+    assert (root / "jobs-kept" / "done1" / job_leftovers.KEPT_JSON).exists()
+
+    kept = job_folder(root, "kept1")
+    no_lock = path_without_flock(tmp_path, include_python=False)
+    blocked = run_device_cli(tmp_path, root, Plan(frozenset({"kept1"}), NOW - 6 * HOUR, False), no_lock)
+    assert blocked.removed == {} and blocked.held == () and blocked.kept == {"kept1": "cannot-lock"}
+    assert (kept / "repo" / "README").exists()
+
+
+def test_cleanup_without_flock_keeps_held_and_reclaimed_jobs(tmp_path: Path) -> None:
+    root = work_root(tmp_path)
+    jobs = root / "jobs"
+    finished = wall_clock_days_ago()
+    held_folder = job_folder(root, "held", when=finished)
+    reclaimed_folder = job_folder(root, "reclaimed", when=finished)
+    no_flock = path_without_flock(tmp_path)
+
+    hold_bin = tmp_path / "hold-touch-bin"
+    hold_bin.mkdir()
+    real_touch = shutil.which("touch")
+    assert real_touch is not None
+    (hold_bin / "touch").write_text(
+        f'#!/bin/sh\necho holding\nIFS= read -r _\nexec {shlex.quote(real_touch)} "$@"\n'
+    )
+    (hold_bin / "touch").chmod(0o755)
+
+    claim_cmd = f"d=$1; lk=$(command -v flock 2>/dev/null); {remote._CLAIM}"
+    holder = subprocess.Popen(
+        ["sh", "-c", claim_cmd, "claim", str(jobs / "held")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={"HOME": str(tmp_path), "PATH": f"{hold_bin}:{no_flock}"},
+    )
+    try:
+        assert holder.stdout is not None and holder.stdin is not None
+        assert holder.stdout.readline().strip() == "holding", holder.stderr.read()
+
+        reclaim = subprocess.run(
+            ["sh", "-c", claim_cmd, "claim", str(jobs / "reclaimed")],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={"HOME": str(tmp_path), "PATH": no_flock},
+        )
+        assert reclaim.returncode == 0, reclaim.stderr
+
+        plan = Plan(
+            frozenset({"held", "reclaimed"}),
+            time.time() - 6 * HOUR,
+            False,
+            finished_at={"held": finished, "reclaimed": finished},
+        )
+        report = run_device_cli(tmp_path, root, plan, no_flock)
+    finally:
+        if holder.stdin is not None and not holder.stdin.closed:
+            holder.stdin.close()
+        holder.wait(timeout=10)
+
+    assert holder.returncode == 0
+    assert report.removed == {} and report.held == ()
+    assert report.kept == {"held": "lock-held", "reclaimed": "claimed-since"}
+    assert (held_folder / "repo" / "README").exists()
+    assert (reclaimed_folder / "repo" / "README").exists()
+
+
+def test_claim_without_flock_waits_for_the_cleanup_lock(tmp_path: Path) -> None:
+    root = work_root(tmp_path)
+    jobs = root / "jobs"
+    runner = checkout_folder(tmp_path, root, "j")
+    no_flock = path_without_flock(tmp_path)
+    (jobs / "j").rename(jobs / "j.cleanup")
+
+    with job_cleanup._claim_lock(jobs, "j") as locked:
+        assert locked
+        checkout = subprocess.Popen(
+            ["sh", "-c", runner.checkout_script()],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={"HOME": str(tmp_path), "PATH": no_flock, **GIT_ENV},
+        )
+        time.sleep(0.5)
+        assert checkout.poll() is None
+        assert (jobs / "j.claimed").stat().st_mtime < wall_clock_days_ago(1)
+        assert not (jobs / "j").exists() and (jobs / "j.cleanup").exists()
+    out, err = checkout.communicate(timeout=60)
+
+    assert checkout.returncode == 0, err
+    assert "reused" in out
+    assert (jobs / "j" / "README").exists() and not (jobs / "j.cleanup").exists()
+    assert (jobs / "j.claimed").stat().st_mtime > wall_clock_days_ago(1 / 24)
+
+    (jobs / "j").rename(jobs / "j.cleanup")
+    age(jobs / "j.claimed", wall_clock_days_ago())
+    start_cmd = remote.start_script(
+        runner.target, ["/bin/sh", "-c", WORKER, "worker", str(runner.report)], {}
+    )
+    with job_cleanup._claim_lock(jobs, "j") as locked:
+        assert locked
+        start = subprocess.Popen(
+            ["sh", "-c", start_cmd],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            env={"HOME": str(tmp_path), "PATH": no_flock, **GIT_ENV},
+        )
+        time.sleep(0.5)
+        assert start.poll() is None
+        assert (jobs / "j.claimed").stat().st_mtime < wall_clock_days_ago(1)
+        assert not (jobs / "j").exists() and (jobs / "j.cleanup").exists()
+    _, err = start.communicate(timeout=60)
+
+    assert start.returncode == 0, err
+    assert runner.report.read_text().strip() == "True True"
+    assert (jobs / "j" / "README").exists() and not (jobs / "j.cleanup").exists()
+    assert (jobs / "j.claimed").stat().st_mtime > wall_clock_days_ago(1 / 24)
+
+    lock_path = jobs / "j.lock"
+    (jobs / "j.claimed").unlink()
+    with open(lock_path, "a") as old:
+        fcntl.flock(old, fcntl.LOCK_EX)
+        claim = subprocess.Popen(
+            ["sh", "-c", f"d=$1; lk=$(command -v flock 2>/dev/null); {remote._CLAIM}",
+             "claim", str(jobs / "j")],
+            env={"HOME": str(tmp_path), "PATH": no_flock},
+        )
+        time.sleep(0.3)
+        assert claim.poll() is None
+        lock_path.unlink()
+        with open(lock_path, "a") as new:
+            fcntl.flock(new, fcntl.LOCK_EX)
+            old.close()
+            time.sleep(0.3)
+            assert not (jobs / "j.claimed").exists(), "claimed on the unlinked lock inode"
+            assert claim.poll() is None
+        assert claim.wait(timeout=30) == 0
+    assert (jobs / "j.claimed").exists() and lock_path.exists()
 
 
 def test_a_claim_moves_a_set_aside_checkout_back_and_leaves_one_beside_a_present_folder(

@@ -811,7 +811,9 @@ def start_script(
     )
     inner = (
         f"d={directory}; "
-        f"lk=$({_FLOCK_ON_START_OR_LOGIN_PATH}); {_CLAIM} || exit {START_REFUSED}; "
+        f"lk=$({_FLOCK_ON_START_OR_LOGIN_PATH}); lk_py=; "
+        f'[ -n "$lk" ] || lk_py=$({_PYTHON_ON_START_OR_LOGIN_PATH}); '
+        f"{_CLAIM} || exit {START_REFUSED}; "
         f"if {_IS_DARWIN}; then {darwin}; fi; "
         f"{_CAN_SCAN} || exit {START_REFUSED}; "
         f"[ -r /proc/self/environ ] || exit {START_REFUSED}; "
@@ -1425,24 +1427,43 @@ _PREFLIGHT = (
 # `flock` on `<job-dir>.lock`, the lock `orch cleanup device` takes around
 # each move or empty of the folder. The claim touches `<job-dir>.claimed`,
 # which cleanup reads under the lock, and moves `<job-dir>.cleanup` back to
-# `<job-dir>` when cleanup set the folder aside first. With no `flock` ($lk
-# empty) the claim runs unlocked; cleanup then leaves every folder alone.
+# `<job-dir>` when cleanup set the folder aside first.
 # `ino` compares inode numbers: `-ef` against /dev/fd/9 never matches on
 # macOS, whose devfs gives /dev/fd/9 another st_dev (#1298).
 _RELOCK = 75
+_PY_FLOCK = (
+    "import fcntl, signal, sys; "
+    "signal.signal(signal.SIGALRM, lambda *_: sys.exit(1)); "
+    "signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM}); "
+    "signal.alarm(int(sys.argv[1])); "
+    "fcntl.flock(int(sys.argv[2]), fcntl.LOCK_EX)"
+)
 _CLAIM = (
     '{ claim() { touch -- "$d.claimed" && { [ -e "$d" ] || [ -L "$d" ] '
     '|| [ ! -d "$d.cleanup" ] || [ -L "$d.cleanup" ] || mv -- "$d.cleanup" "$d"; }; }; '
     'ino() { ls -iL -- "$1" 2>/dev/null | { read -r i _ && echo "$i"; }; }; '
-    'held() { "$lk" -w 600 9 || return 1; held_ino=$(ino /dev/fd/9); '
+    'lock9() { if [ -n "$lk" ]; then "$lk" -w 600 9; '
+    f'else "$lk_py" -c {shlex.quote(_PY_FLOCK)} 600 9; fi; }}; '
+    'held() { lock9 || return 1; held_ino=$(ino /dev/fd/9); '
     f'[ -z "$held_ino" ] || [ "$(ino "$d.lock")" = "$held_ino" ] || return {_RELOCK}; claim; }}; '
     f'locked() {{ while {{ held; }} 9>>"$d.lock"; lr=$?; [ "$lr" -eq {_RELOCK} ]; do :; done; '
     'return "$lr"; }; '
-    'mkdir -p -- "${d%/*}" && if [ -n "$lk" ]; then locked; else claim; fi; }'
+    'if [ -z "$lk" ] && [ -z "${lk_py:-}" ]; then '
+    'lk_py=$(command -v python3 2>/dev/null); '
+    '[ -z "$lk_py" ] || "$lk_py" -c "import fcntl" >/dev/null 2>&1 || lk_py=; fi; '
+    'mkdir -p -- "${d%/*}" && if [ -n "$lk" ] || [ -n "${lk_py:-}" ]; then locked; else claim; fi; }'
 )
 _FLOCK_ON_START_OR_LOGIN_PATH = (
     f"command -v flock 2>/dev/null || {LOGIN_SHELL} -lc 'command -v flock | sed s/^/orch-flock:/' "
     "< /dev/null 2> /dev/null | sed -n 's/^orch-flock://p' | tail -n 1"
+)
+_PYTHON_ON_START_OR_LOGIN_PATH = (
+    'p=$(command -v python3 2>/dev/null) && "$p" -c "import fcntl" >/dev/null 2>&1 '
+    '&& printf "%s\\n" "$p" '
+    f"|| {LOGIN_SHELL} -lc "
+    "'p=$(command -v python3 2>/dev/null) && \"$p\" -c \"import fcntl\" >/dev/null 2>&1 "
+    "&& printf \"orch-python:%s\\n\" \"$p\"' "
+    "< /dev/null 2> /dev/null | sed -n 's/^orch-python://p' | tail -n 1"
 )
 # Clones (git init + fetch, so a job directory that already holds orch's
 # worker record still takes the checkout) or reuses the job's checkout, puts
@@ -1482,7 +1503,7 @@ _CHECKOUT = (
     'd=$1; u=$2; h=$3; m=$4; n=$5; b=$6; c=$7; w=$8; '
     f"fail() {{ printf '{_CHECKOUT_MARK} %s\\n' \"$*\" >&2; exit 3; }}; "
     "export GIT_TERMINAL_PROMPT=0; "
-    'lk=$(command -v flock 2>/dev/null); '
+    'lk=$(command -v flock 2>/dev/null); lk_py=; '
     f'{_CLAIM} || fail "cannot claim $d"; '
     'mkdir -p -- "$d" || fail "cannot make $d"; '
     'cd -- "$d" || fail "cannot enter $d"; '
