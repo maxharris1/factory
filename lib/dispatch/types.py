@@ -703,6 +703,10 @@ class ReviewActions(Protocol):
         """Post body on the PR unless a comment carrying marker exists."""
         ...
 
+    def issue_labels(self, ticket: TrackedTicket, number: int) -> tuple[str, ...]:
+        """All labels currently on issue `number` in the ticket's repo."""
+        ...
+
     def open_issue_labels(self, ticket: TrackedTicket, number: int) -> tuple[str, ...] | None:
         """The labels of issue `number` in the ticket's repo, or None once it is closed."""
         ...

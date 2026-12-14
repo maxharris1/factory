@@ -6,7 +6,7 @@ import posixpath
 import re
 import sqlite3
 import sys
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -49,10 +49,49 @@ from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
 
 if TYPE_CHECKING:
     from lib.feeder.template import IntakeTemplate
+    from lib.orch_yml import Project
+
+
+_SPLIT_COHORT_LABEL = "factory:v2"
 
 
 def _split_issue_number(ticket: TrackedTicket) -> str:
     return (ticket.source_issue or ticket.ticket_id).removeprefix("#")
+
+
+def _split_parent_number(ticket: TrackedTicket) -> int | None:
+    if not ticket.source_issue:
+        return None
+    raw = ticket.source_issue.removeprefix("#")
+    if not raw.isdigit():
+        return None
+    number = int(raw)
+    return number if number >= 1 else None
+
+
+def _split_child_labels(
+    intake_label: str,
+    parent_labels: Collection[str],
+    priority_labels: Sequence[str],
+) -> tuple[str, ...]:
+    labels: list[str] = []
+    seen: set[str] = set()
+
+    def add(label: str) -> None:
+        key = label.casefold()
+        if label and key not in seen:
+            seen.add(key)
+            labels.append(label)
+
+    add(intake_label)
+    present = {label.casefold() for label in parent_labels}
+    for priority in priority_labels:
+        if priority.casefold() in present:
+            add(priority)
+            break
+    if _SPLIT_COHORT_LABEL.casefold() in present:
+        add(_SPLIT_COHORT_LABEL)
+    return tuple(labels)
 
 
 _URL = re.compile(r"https?://\S+")
@@ -902,6 +941,9 @@ class _PendingSplit:
 
 @runtime_checkable
 class PlanPort(Protocol):
+    @property
+    def wake_routes(self) -> Mapping[str, Project]: ...
+
     def _effective_cap(
         self,
         ticket: TrackedTicket,
@@ -1415,6 +1457,26 @@ class PlanCoordinator:
         except RetryableStateError:
             self.port.record_poll_error(ticket.repo, ticket.ticket_id, "waiting-max-label")
 
+    def _project_priority_labels(self, repo: str) -> tuple[str, ...]:
+        project = self.port.wake_routes.get(repo.lower())
+        if project is None or project.intake is None:
+            return ()
+        return project.intake.priority_labels
+
+    def _split_labels(
+        self, ticket: TrackedTicket, actions: ReviewActions
+    ) -> tuple[str, ...]:
+        assert ticket.intake_label is not None
+        parent = _split_parent_number(ticket)
+        read = getattr(actions, "issue_labels", None)
+        if parent is None or read is None:
+            return (ticket.intake_label,)
+        return _split_child_labels(
+            ticket.intake_label,
+            read(ticket, parent),
+            self._project_priority_labels(ticket.repo),
+        )
+
     def finish_auto_split(self, ticket: TrackedTicket) -> None:
         pending = self._pending_split(ticket)
         if pending is None:
@@ -1439,6 +1501,7 @@ class PlanCoordinator:
             if not parts:
                 self._park_rejected_split(ticket, pending, plan_url)
                 return
+            labels = self._split_labels(ticket, actions)
             numbers: list[int] = []
             journeys = split_journeys(parts, _parent_journeys(ticket))
             design_refs = _parent_design_refs(ticket)
@@ -1458,7 +1521,7 @@ class PlanCoordinator:
                         ticket,
                         title,
                         body,
-                        (ticket.intake_label,),
+                        labels,
                         split_marker(comment_id, number),
                         pending.since,
                     )

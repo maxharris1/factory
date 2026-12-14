@@ -1,5 +1,6 @@
 import ast
 import importlib
+import json
 import pkgutil
 import subprocess
 from dataclasses import replace
@@ -17,7 +18,9 @@ from lib.factory_md import FactoryConfig, FactoryContext
 from lib.feeder.template import IntakeIssue, _brief as render_feeder_brief, parse_brief_design_refs, parse_intake
 from lib.feeder_gates import parse_gate_lines
 from lib.followups import split_issue, split_marker, split_parts
+from lib.github_actions import GhResult, GitHubReviewActions
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
+from lib.orch_yml import Intake, Project
 from tests.qa_support import HEAD_A, Harness, qa_config, ready
 from tests.test_approver_credential import MAX
 from tests.test_plan_size import SPLIT_BODY, FlakyCreates, SplitFlow, estimated, size_wakes
@@ -1601,3 +1604,315 @@ def test_inherited_goal_does_not_repeat_parent_gate_lines(tmp_path: Path) -> Non
         "- ac-1: Write the first half.\nTouches: lib/a.py", "- ac-1: Write the second half.\nTouches: lib/b.py"
     )
     assert _split_locks(tmp_path, parent_body, plan) == ({"lib/a.py"}, {"lib/b.py"})
+
+
+PRIORITY_TIERS = ("priority:p0", "priority:p1", "priority:p2", "priority:p3")
+
+
+class LabeledSplitActions(FlakyCreates):
+    def __init__(self, parent_labels: dict[int, tuple[str, ...]], fail_at: int = 0) -> None:
+        super().__init__(fail_at)
+        self.parent_labels = parent_labels
+        self.label_reads: list[int] = []
+        self.fail_label_read = False
+
+    def issue_labels(self, ticket: TrackedTicket, number: int) -> tuple[str, ...]:
+        del ticket
+        if self.fail_label_read:
+            self.fail_label_read = False
+            raise RuntimeError("transient label read failure")
+        self.label_reads.append(number)
+        return self.parent_labels.get(number, ())
+
+
+class LabeledSplitFlow(SplitFlow):
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        parent_number: int = 4874,
+        parent_labels: tuple[str, ...] = (),
+        priority_labels: tuple[str, ...] | None = PRIORITY_TIERS,
+        intake_label: str | None = "factory:ready",
+        tickets: str = "github",
+        fail_at: int = 0,
+        register_project: bool = True,
+    ) -> None:
+        self.parent_number = parent_number
+        super().__init__(tmp_path, fail_at=fail_at, tickets=tickets, intake_label=intake_label)
+        self.actions = LabeledSplitActions({parent_number: parent_labels}, fail_at=fail_at)
+        self.dispatcher.review_actions = self.actions
+        if register_project:
+            intake = (
+                Intake(linear_state="In Progress", priority_from_linear=True)
+                if tickets == "linear"
+                else Intake(label=intake_label, priority_labels=priority_labels or ())
+            )
+            self.dispatcher.wake_routes["owner/repo"] = Project(
+                "owner/repo",
+                linear_project_ids=frozenset({"lin-1"}) if tickets == "linear" else frozenset(),
+                intake=intake,
+            )
+
+    def snapshot(self) -> TrackedTicket:
+        source = "AUT-42" if self.factory.tickets == "linear" else f"#{self.parent_number}"
+        return replace(super().snapshot(), source_issue=source)
+
+
+def test_4874_split_replay_carries_intake_effective_priority_and_cohort_only(
+    tmp_path: Path,
+) -> None:
+    forbidden = (
+        "approved",
+        "ok",
+        "orch:state/planning",
+        "orch:state/abandoned",
+        "factory:stop",
+        "stop",
+        "human-hold",
+        "factory:hold",
+        "bug",
+        "urgent",
+        "enhancement",
+    )
+    flow = LabeledSplitFlow(
+        tmp_path / "replay",
+        parent_number=4874,
+        parent_labels=("factory:ready", "priority:p2", "priority:p1", "factory:v2", *forbidden),
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+    assert flow.actions.label_reads == [4874]
+    for _, _, labels in flow.actions.issues.values():
+        assert labels == ("factory:ready", "priority:p1", "factory:v2")
+        assert not (set(labels) & set(forbidden))
+        assert "priority:p2" not in labels
+
+    custom = LabeledSplitFlow(
+        tmp_path / "custom",
+        parent_number=4874,
+        intake_label="custom:ready",
+        priority_labels=("priority:p0", "priority:p1", "priority:p2"),
+        parent_labels=("Custom:Ready", "Priority:P1", "Factory:V2"),
+    )
+    assert custom.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+    for _, _, labels in custom.actions.issues.values():
+        assert labels == ("custom:ready", "priority:p1", "factory:v2")
+
+    overlap = LabeledSplitFlow(
+        tmp_path / "overlap",
+        parent_number=4874,
+        intake_label="priority:p1",
+        priority_labels=("priority:p1", "priority:p2"),
+        parent_labels=("Priority:P1", "Factory:V2"),
+    )
+    assert overlap.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+    for _, _, labels in overlap.actions.issues.values():
+        assert labels == ("priority:p1", "factory:v2")
+
+
+def test_split_reentry_after_interrupted_filing_and_changed_operator_priority(
+    tmp_path: Path,
+) -> None:
+    flow = LabeledSplitFlow(
+        tmp_path / "reentry",
+        parent_number=4874,
+        parent_labels=("factory:ready", "priority:p1", "factory:v2"),
+        fail_at=2,
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+    assert list(flow.actions.issues) == [300]
+    assert flow.actions.issues[300][2] == ("factory:ready", "priority:p1", "factory:v2")
+    assert flow.state()["workflow_state"] == "plan-check"
+
+    title_1, body_1, _ = flow.actions.issues[300]
+    flow.actions.issues[300] = (title_1, body_1, ("factory:ready", "priority:p0", "factory:v2"))
+    flow.actions.parent_labels[4874] = ("factory:ready", "priority:p2", "factory:v2")
+
+    flow.poll()
+    assert flow.actions.creates == 2
+    assert list(flow.actions.issues) == [300, 301]
+    assert flow.actions.issues[300][2] == ("factory:ready", "priority:p0", "factory:v2")
+    assert flow.actions.issues[301][2] == ("factory:ready", "priority:p2", "factory:v2")
+    assert flow.state()["workflow_state"] == "abandoned"
+
+    flow.poll()
+    assert flow.actions.creates == 2
+
+
+def test_split_transient_parent_label_read_failure_retries_before_filing(
+    tmp_path: Path,
+) -> None:
+    flow = LabeledSplitFlow(
+        tmp_path,
+        parent_number=4874,
+        parent_labels=("factory:ready", "priority:p1", "factory:v2"),
+    )
+    flow.actions.fail_label_read = True
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+    assert flow.actions.issues == {}
+    assert flow.state()["workflow_state"] == "plan-check"
+
+    flow.poll()
+    assert list(flow.actions.issues) == [300, 301]
+    for _, _, labels in flow.actions.issues.values():
+        assert labels == ("factory:ready", "priority:p1", "factory:v2")
+    assert flow.state()["workflow_state"] == "abandoned"
+
+
+def test_split_without_parent_tier_carries_only_intake_and_present_cohort(
+    tmp_path: Path,
+) -> None:
+    with_cohort = LabeledSplitFlow(
+        tmp_path / "with-cohort",
+        parent_number=4874,
+        parent_labels=("factory:ready", "factory:v2", "bug"),
+    )
+    assert with_cohort.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+    for _, _, labels in with_cohort.actions.issues.values():
+        assert labels == ("factory:ready", "factory:v2")
+
+    plain = LabeledSplitFlow(
+        tmp_path / "plain",
+        parent_number=4874,
+        parent_labels=("factory:ready", "bug"),
+    )
+    assert plain.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+    for _, _, labels in plain.actions.issues.values():
+        assert labels == ("factory:ready",)
+
+
+def test_split_on_nonparticipating_project_adds_no_priority_or_cohort_labels(
+    tmp_path: Path,
+) -> None:
+    unconfigured = LabeledSplitFlow(
+        tmp_path / "no-priority-config",
+        parent_number=1117,
+        priority_labels=(),
+        parent_labels=("factory:ready", "priority:p1", "bug", "human-hold"),
+    )
+    assert unconfigured.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+    for _, _, labels in unconfigured.actions.issues.values():
+        assert labels == ("factory:ready",)
+
+    unregistered = LabeledSplitFlow(
+        tmp_path / "unregistered",
+        parent_number=1117,
+        parent_labels=("factory:ready", "priority:p1", "bug"),
+        register_project=False,
+    )
+    assert unregistered.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+    for _, _, labels in unregistered.actions.issues.values():
+        assert labels == ("factory:ready",)
+
+
+def test_linear_split_behavior_is_unchanged(tmp_path: Path) -> None:
+    flow = LabeledSplitFlow(
+        tmp_path,
+        tickets="linear",
+        intake_label=None,
+        parent_labels=("factory:ready", "priority:p1", "factory:v2"),
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "waiting-max-size"
+    assert flow.actions.issues == {}
+    assert flow.actions.label_reads == []
+    assert flow.state()["workflow_state"] == "waiting-max"
+
+
+def test_split_replay_through_real_github_actions_reads_live_labels_and_avoids_relabels(
+    tmp_path: Path,
+) -> None:
+    parent_labels = ["factory:ready", "priority:p1", "priority:p3", "factory:v2", "human-hold", "orch:state/planning"]
+    filed: dict[int, dict[str, object]] = {}
+    calls: list[tuple[str, ...]] = []
+    fail_second_create = [True]
+    next_number = [5013]
+
+    def runner(argv: tuple[str, ...] | list[str], timeout: float) -> GhResult:
+        del timeout
+        raw_args = tuple(argv[argv.index("api") + 1 :])
+        calls.append(raw_args)
+        api_args = raw_args[2:] if raw_args[:1] == ("--cache",) else raw_args
+        if api_args == ("user",):
+            return GhResult(0, json.dumps({"login": "maxharris1"}), "")
+        if api_args == ("--paginate", "repos/owner/repo/issues/4874/labels?per_page=100"):
+            return GhResult(0, json.dumps([{"name": name} for name in parent_labels]), "")
+        if len(api_args) == 2 and api_args[0] == "--paginate" and api_args[1].startswith("repos/owner/repo/issues?state=all&since="):
+            return GhResult(0, json.dumps(list(filed.values())), "")
+        if api_args[:3] == ("-X", "POST", "repos/owner/repo/issues"):
+            if fail_second_create[0] and len(filed) == 1:
+                fail_second_create[0] = False
+                return GhResult(1, "", "gh: HTTP 502")
+            fields: dict[str, list[str]] = {}
+            for index, part in enumerate(api_args):
+                if part == "-f" and index + 1 < len(api_args):
+                    key, _, value = api_args[index + 1].partition("=")
+                    fields.setdefault(key, []).append(value)
+            number = next_number[0]
+            next_number[0] += 1
+            filed[number] = {
+                "number": number,
+                "title": fields["title"][0],
+                "body": fields["body"][0],
+                "labels": [{"name": name} for name in fields.get("labels[]", [])],
+                "user": {"login": "maxharris1"},
+            }
+            return GhResult(0, json.dumps({"number": number}), "")
+        if api_args == ("--paginate", "repos/owner/repo/issues/42/comments?per_page=100"):
+            return GhResult(0, "[]", "")
+        if api_args[:3] == ("-X", "POST", "repos/owner/repo/issues/42/comments"):
+            return GhResult(0, json.dumps({"id": 900}), "")
+        if api_args == ("repos/owner/repo/pulls/42",):
+            return GhResult(0, json.dumps({"state": "open", "merged": False}), "")
+        if api_args[:3] == ("-X", "PATCH", "repos/owner/repo/pulls/42"):
+            return GhResult(0, json.dumps({"state": "closed"}), "")
+        if api_args == ("--paginate", "repos/owner/repo/issues/42/labels?per_page=100"):
+            return GhResult(0, "[]", "")
+        if api_args[:3] == ("-X", "POST", "repos/owner/repo/issues/42/labels"):
+            return GhResult(0, "[]", "")
+        raise AssertionError(f"unexpected gh call: {api_args}")
+
+    actions = GitHubReviewActions(runner=runner, cache_ttl="60s")
+    flow = LabeledSplitFlow(tmp_path, parent_number=4874)
+    flow.dispatcher.review_actions = actions
+
+    assert flow.plan("500", "ac=met", estimated(300, SPLIT_BODY)) == "auto-split"
+    assert list(filed) == [5013]
+    assert [item["name"] for item in filed[5013]["labels"]] == ["factory:ready", "priority:p1", "factory:v2"]
+    assert flow.state()["workflow_state"] == "plan-check"
+
+    filed[5013]["labels"] = [{"name": "factory:ready"}, {"name": "priority:p0"}, {"name": "factory:v2"}]
+    parent_labels[:] = ["factory:ready", "priority:p2", "factory:v2"]
+
+    flow.poll()
+    assert list(filed) == [5013, 5014]
+    assert [item["name"] for item in filed[5013]["labels"]] == ["factory:ready", "priority:p0", "factory:v2"]
+    assert [item["name"] for item in filed[5014]["labels"]] == ["factory:ready", "priority:p2", "factory:v2"]
+    assert flow.state()["workflow_state"] == "abandoned"
+
+    issue_posts = [call for call in calls if call[:3] == ("-X", "POST", "repos/owner/repo/issues")]
+    assert len(issue_posts) == 3
+    child_label_writes = [
+        call for call in calls
+        if any(f"/issues/{n}/labels" in arg for n in (5013, 5014, 4874) for arg in call)
+        and "-X" in call
+    ]
+    assert child_label_writes == []
+    label_reads = [call for call in calls if any("issues/4874/labels" in arg for arg in call)]
+    assert len(label_reads) == 2
+    assert all("--cache" not in call for call in label_reads)
+
+    created = actions.file_repo_issue(
+        "owner/repo",
+        "Dedup check",
+        "body\n\n<!-- dedup-marker -->",
+        ("factory:ready", "Factory:Ready", "priority:p1", "PRIORITY:P1", "factory:v2"),
+        "<!-- dedup-marker -->",
+        10_000.0,
+    )
+    assert [item["name"] for item in filed[created]["labels"]] == ["factory:ready", "priority:p1", "factory:v2"]

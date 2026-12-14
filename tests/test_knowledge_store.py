@@ -9,22 +9,33 @@ from pathlib import Path
 
 import pytest
 
-from lib import knowledge_store
+from lib import knowledge_store, state_backup
 from lib.commands.db import check_db_invariants
 from lib.dispatch.schema import StateSchema
 from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimEvidence,
     ClaimId,
+    ClaimResolutionQuery,
     ClaimRevision,
     ClaimScope,
     ClaimSource,
     ClaimState,
     DuplicateClaimError,
     KnowledgeClaim,
+    SourceKind,
+    UnauthorizedScopeError,
+    WithheldReason,
     claim_id,
+    supersede_claim,
 )
-from lib.project_identity import RepoKey, project_id
+from lib.project_identity import (
+    ProjectIdentityRegistry,
+    RepoKey,
+    UnknownProjectError,
+    UnknownRepoError,
+    project_id,
+)
 from lib.queue import JobRequest, SQLiteJobQueue
 
 KNOWLEDGE_OBJECTS = {
@@ -362,7 +373,11 @@ def _claim(
     *,
     project: str = "proj-alpha",
     ticket_id: str = "42",
+    scope: ClaimScope | None = None,
+    claim_key: str = "dispatch.retry_backoff",
     statement: str = "Retry backoff must stay capped at 30s.",
+    authority: ClaimAuthority = ClaimAuthority.TICKET_DECISION,
+    source_kind: SourceKind = "ticket_decision",
     recorded_at: datetime = _T0,
     expires_at: datetime | None = _T1,
     observed_at: datetime | None = _T0,
@@ -370,17 +385,17 @@ def _claim(
 ) -> KnowledgeClaim:
     return KnowledgeClaim(
         claim_id=claim_id(cid),
-        scope=ClaimScope.for_ticket(project_id(project), ticket_id, repo_key=RepoKey("gh-100")),
-        claim_key="dispatch.retry_backoff",
+        scope=scope or ClaimScope.for_ticket(project_id(project), ticket_id, repo_key=RepoKey("gh-100")),
+        claim_key=claim_key,
         statement=statement,
         source=ClaimSource(
-            kind="ticket_decision",
+            kind=source_kind,
             actor="maxharris1",
             ref="acme/web#42:answer:a1:0",
             recorded_at=recorded_at,
             url="https://github.com/acme/web/issues/42#issuecomment-1",
         ),
-        authority=ClaimAuthority.TICKET_DECISION,
+        authority=authority,
         revision=ClaimRevision(
             version=1,
             git_sha="abcdef1234567",
@@ -1103,3 +1118,353 @@ def test_migrate_midway_sql_length_limit_restores_state_and_releases_lock(
             row = reopened.execute("SELECT * FROM knowledge_claims").fetchone()
             assert row is not None
             assert knowledge_store._row_to_claim(row) == claim
+
+
+def _registry() -> ProjectIdentityRegistry:
+    reg = ProjectIdentityRegistry.empty().register_project("proj-alpha")
+    reg = reg.bind_repo("proj-alpha", "acme/web", trusted_ref="main", repo_id="gh-100")
+    reg = reg.bind_repo("proj-alpha", "acme/api", trusted_ref="main", repo_id="gh-101")
+    reg = reg.register_project("proj-beta")
+    reg = reg.bind_repo("proj-beta", "other/web", trusted_ref="main", repo_id="gh-200")
+    return reg
+
+
+def test_read_without_project_scope_rejected(tmp_path: Path) -> None:
+    path, schema = populated_fixture(tmp_path)
+    schema.initialize()
+    registry = _registry()
+    connect_calls = 0
+
+    def recording_connect() -> sqlite3.Connection:
+        nonlocal connect_calls
+        connect_calls += 1
+        return sqlite3.connect(path)
+
+    store = knowledge_store.KnowledgeStore(path, connect=recording_connect)
+
+    for query in (
+        ClaimResolutionQuery(),
+        ClaimResolutionQuery(ticket_id="42"),
+        ClaimResolutionQuery(owner_id="maxharris1"),
+        ClaimResolutionQuery(requester_repo="acme/web", project_id=project_id("proj-beta"), ticket_id="42"),
+    ):
+        with pytest.raises(UnauthorizedScopeError):
+            store.read(query, registry=registry, now=_T0)
+
+    with pytest.raises(UnknownProjectError):
+        store.read(ClaimResolutionQuery(project_id=project_id("proj-unknown")), registry=registry, now=_T0)
+
+    with pytest.raises(UnknownRepoError):
+        store.read(ClaimResolutionQuery(requester_repo="ghost/repo"), registry=registry, now=_T0)
+
+    assert connect_calls == 0
+
+    missing = tmp_path / "missing.db"
+    with pytest.raises(knowledge_store.KnowledgeStoreError):
+        knowledge_store.KnowledgeStore(missing).read(
+            ClaimResolutionQuery(project_id=project_id("proj-alpha")),
+            registry=registry,
+            now=_T0,
+        )
+    assert not missing.exists()
+
+    unmigrated_dir = tmp_path / "unmigrated"
+    unmigrated_dir.mkdir()
+    unmigrated_path, _ = populated_fixture(unmigrated_dir)
+    with pytest.raises(knowledge_store.KnowledgeMigrationError):
+        knowledge_store.KnowledgeStore(unmigrated_path).read(
+            ClaimResolutionQuery(project_id=project_id("proj-alpha")),
+            registry=registry,
+            now=_T0,
+        )
+
+    with closing(sqlite3.connect(path)) as open_conn:
+        open_conn.execute("UPDATE jobs SET recipient = recipient")
+        assert open_conn.in_transaction
+        injected = knowledge_store.KnowledgeStore(path, connect=lambda: open_conn)
+        with pytest.raises(knowledge_store.KnowledgeStoreError, match="open transaction"):
+            injected.read(ClaimResolutionQuery(project_id=project_id("proj-alpha")), registry=registry, now=_T0)
+        assert open_conn.in_transaction
+        open_conn.rollback()
+
+    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            result = knowledge_store.KnowledgeStore(path).read(
+                ClaimResolutionQuery(project_id=project_id("proj-alpha")),
+                registry=registry,
+                now=_T0,
+            )
+            assert result.active == ()
+            assert result.withheld == ()
+        finally:
+            writer.execute("ROLLBACK")
+
+
+def test_read_rejects_second_project_with_same_ticket_id(tmp_path: Path) -> None:
+    path, schema = populated_fixture(tmp_path)
+    schema.initialize()
+    registry = _registry()
+    store = knowledge_store.KnowledgeStore(path)
+
+    alpha = project_id("proj-alpha")
+    beta = project_id("proj-beta")
+
+    alpha_ticket = _claim(
+        "claim-alpha-ticket",
+        scope=ClaimScope.for_ticket(alpha, "42"),
+        claim_key="dispatch.alpha_ticket",
+        statement="Alpha ticket 42 rule.",
+    )
+    beta_ticket = _claim(
+        "claim-beta-ticket",
+        scope=ClaimScope.for_ticket(beta, "42"),
+        claim_key="dispatch.beta_ticket",
+        statement="Beta ticket 42 rule.",
+    )
+    alpha_project = _claim(
+        "claim-alpha-project",
+        scope=ClaimScope.for_project(alpha),
+        claim_key="policy.alpha_project",
+        statement="Alpha project rule.",
+        authority=ClaimAuthority.APPROVED_INTENT,
+        source_kind="approved_doc",
+    )
+    global_claim = _claim(
+        "claim-global",
+        scope=ClaimScope.for_global(),
+        claim_key="policy.global_rule",
+        statement="Global policy rule.",
+        authority=ClaimAuthority.APPROVED_INTENT,
+        source_kind="approved_doc",
+    )
+    alpha_personal = _claim(
+        "claim-alpha-personal",
+        scope=ClaimScope.for_personal("maxharris1", project_id=alpha),
+        claim_key="pref.alpha_style",
+        statement="Alpha personal preference.",
+        authority=ClaimAuthority.INFERRED_PREFERENCE,
+        source_kind="agent_inference",
+    )
+    unscoped_personal = _claim(
+        "claim-unscoped-personal",
+        scope=ClaimScope.for_personal("maxharris1"),
+        claim_key="pref.global_style",
+        statement="Unscoped personal preference.",
+        authority=ClaimAuthority.INFERRED_PREFERENCE,
+        source_kind="agent_inference",
+    )
+    beta_personal = _claim(
+        "claim-beta-personal",
+        scope=ClaimScope.for_personal("maxharris1", project_id=beta),
+        claim_key="pref.beta_style",
+        statement="Beta personal preference.",
+        authority=ClaimAuthority.INFERRED_PREFERENCE,
+        source_kind="agent_inference",
+    )
+    alpha_subsystem = _claim(
+        "claim-alpha-subsystem",
+        scope=ClaimScope.for_subsystem(alpha, "lib/dispatch"),
+        claim_key="eng.dispatch_fact",
+        statement="Dispatch subsystem fact.",
+        authority=ClaimAuthority.VERIFIED_FACT,
+        source_kind="test_proof",
+    )
+    alpha_other_subsystem = _claim(
+        "claim-alpha-billing",
+        scope=ClaimScope.for_subsystem(alpha, "lib/billing"),
+        claim_key="eng.billing_fact",
+        statement="Billing subsystem fact.",
+        authority=ClaimAuthority.VERIFIED_FACT,
+        source_kind="test_proof",
+    )
+    alpha_initiative = _claim(
+        "claim-alpha-initiative",
+        scope=ClaimScope.for_initiative(alpha, "P07"),
+        claim_key="init.p07_goal",
+        statement="Initiative P07 goal.",
+        authority=ClaimAuthority.APPROVED_INTENT,
+        source_kind="approved_doc",
+    )
+    web_key = registry.resolve_binding("acme/web").repo_key
+    api_key = registry.resolve_binding("acme/api").repo_key
+    alpha_web_local = _claim(
+        "claim-alpha-web",
+        scope=ClaimScope.for_ticket(alpha, "42", repo_key=web_key),
+        claim_key="eng.web_local",
+        statement="Web-repo local ticket rule.",
+    )
+    alpha_api_local = _claim(
+        "claim-alpha-api",
+        scope=ClaimScope.for_ticket(alpha, "42", repo_key=api_key),
+        claim_key="eng.api_local",
+        statement="API-repo local ticket rule.",
+    )
+
+    for claim in (
+        alpha_ticket,
+        beta_ticket,
+        alpha_project,
+        global_claim,
+        alpha_personal,
+        unscoped_personal,
+        beta_personal,
+        alpha_subsystem,
+        alpha_other_subsystem,
+        alpha_initiative,
+        alpha_web_local,
+        alpha_api_local,
+    ):
+        assert store.record(claim) is True
+
+    alpha_res = store.read(
+        ClaimResolutionQuery(project_id=alpha, ticket_id="42"),
+        registry=registry,
+        now=_T0,
+    )
+    assert {c.claim_id for c in alpha_res.active} == {
+        claim_id("claim-alpha-ticket"),
+        claim_id("claim-alpha-project"),
+        claim_id("claim-global"),
+    }
+    all_alpha_ids = {c.claim_id for c in alpha_res.active} | {w.claim.claim_id for w in alpha_res.withheld}
+    assert {claim_id("claim-beta-ticket"), claim_id("claim-beta-personal")}.isdisjoint(all_alpha_ids)
+    assert {(w.claim.claim_id, w.reason, w.detail) for w in alpha_res.foreign} == {
+        (claim_id("claim-alpha-web"), WithheldReason.FOREIGN, "foreign-repo"),
+        (claim_id("claim-alpha-api"), WithheldReason.FOREIGN, "foreign-repo"),
+    }
+
+    with pytest.raises(UnauthorizedScopeError):
+        store.read(
+            ClaimResolutionQuery(requester_repo="acme/web", project_id=beta, ticket_id="42"),
+            registry=registry,
+            now=_T0,
+        )
+
+    beta_res = store.read(
+        ClaimResolutionQuery(project_id=beta, ticket_id="42", include_global=False),
+        registry=registry,
+        now=_T0,
+    )
+    assert [c.claim_id for c in beta_res.active] == [claim_id("claim-beta-ticket")]
+    assert beta_res.withheld == ()
+
+    no_global = store.read(
+        ClaimResolutionQuery(project_id=alpha, ticket_id="42", include_global=False),
+        registry=registry,
+        now=_T0,
+    )
+    assert {c.claim_id for c in no_global.active} == {
+        claim_id("claim-alpha-ticket"),
+        claim_id("claim-alpha-project"),
+    }
+
+    with_owner = store.read(
+        ClaimResolutionQuery(
+            requester_repo="acme/web",
+            ticket_id="42",
+            owner_id="maxharris1",
+            subsystems=("lib/dispatch/verdict",),
+            initiative_id="P07",
+            include_global=False,
+        ),
+        registry=registry,
+        now=_T0,
+    )
+    assert {c.claim_id for c in with_owner.active} == {
+        claim_id("claim-alpha-ticket"),
+        claim_id("claim-alpha-web"),
+        claim_id("claim-alpha-project"),
+        claim_id("claim-alpha-personal"),
+        claim_id("claim-unscoped-personal"),
+        claim_id("claim-alpha-subsystem"),
+        claim_id("claim-alpha-initiative"),
+    }
+    assert {(w.claim.claim_id, w.detail) for w in with_owner.foreign} == {
+        (claim_id("claim-alpha-api"), "foreign-repo"),
+        (claim_id("claim-alpha-billing"), "foreign-subsystem"),
+    }
+    assert claim_id("claim-beta-personal") not in {
+        c.claim_id for c in with_owner.active
+    } | {w.claim.claim_id for w in with_owner.withheld}
+
+    wrong_owner = store.read(
+        ClaimResolutionQuery(project_id=alpha, owner_id="someone-else", include_global=False),
+        registry=registry,
+        now=_T0,
+    )
+    assert [c.claim_id for c in wrong_owner.active] == [claim_id("claim-alpha-project")]
+
+
+def test_backup_restore_preserves_lineage(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    backup_path = tmp_path / "backup" / "orch.db"
+    path, _schema = populated_fixture(state_dir)
+    with closing(sqlite3.connect(path)) as conn:
+        assert knowledge_store.upgrade(conn) == knowledge_store.LATEST_VERSION
+
+    registry = _registry()
+    web_key = registry.resolve_binding("acme/web").repo_key
+    ticket_scope = ClaimScope.for_ticket(project_id("proj-alpha"), "42", repo_key=web_key)
+    store = knowledge_store.KnowledgeStore(path)
+    query = ClaimResolutionQuery(requester_repo="acme/web", ticket_id="42")
+
+    c1_base = _claim(
+        "claim-1",
+        scope=ticket_scope,
+        statement="Retry backoff capped at 15s.",
+        recorded_at=_T0,
+        expires_at=None,
+    )
+    c2_base = _claim(
+        "claim-2",
+        scope=ticket_scope,
+        statement="Retry backoff capped at 30s.",
+        recorded_at=_T0 + timedelta(minutes=10),
+        expires_at=None,
+    )
+    c1, c2 = supersede_claim(c1_base, c2_base)
+    c3 = _claim(
+        "claim-3",
+        scope=ticket_scope,
+        statement="Retry backoff capped at 45s.",
+        recorded_at=_T0 + timedelta(minutes=20),
+        expires_at=None,
+        supersedes=(claim_id("claim-2"),),
+    )
+    c_expired = _claim(
+        "claim-expired",
+        scope=ticket_scope,
+        claim_key="dispatch.max_retries",
+        statement="Max retries is 2.",
+        recorded_at=_T0,
+        expires_at=_T0 + timedelta(minutes=30),
+    )
+    claims = (c1, c2, c3, c_expired)
+    fixed_now = _T1
+
+    wal_path = Path(f"{path}-wal")
+    shm_path = Path(f"{path}-shm")
+    with closing(sqlite3.connect(path)) as holder:
+        assert holder.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        for claim in claims:
+            assert store.record(claim) is True
+        assert wal_path.exists() and wal_path.stat().st_size > 0
+        before = store.read(query, registry=registry, now=fixed_now)
+        assert [c.claim_id for c in before.active] == [claim_id("claim-3")]
+        assert {w.claim.claim_id for w in before.superseded} == {claim_id("claim-1"), claim_id("claim-2")}
+        assert [w.claim.claim_id for w in before.expired] == [claim_id("claim-expired")]
+        state_backup.backup(path, backup_path)
+
+    path.unlink()
+    wal_path.unlink(missing_ok=True)
+    shm_path.unlink(missing_ok=True)
+    state_backup.restore(backup_path, path)
+
+    after = store.read(query, registry=registry, now=fixed_now)
+    assert after == before
+    for claim in claims:
+        assert store.record(claim) is False
+    with closing(sqlite3.connect(path)) as conn:
+        assert check_db_invariants(conn) == []

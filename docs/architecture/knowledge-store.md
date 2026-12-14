@@ -10,6 +10,14 @@ Each version step runs under one `BEGIN IMMEDIATE`, and its DDL and version row 
 
 The runner refuses to start inside an open transaction. Commit or roll back first.
 
+## Reads
+
+`KnowledgeStore.read(query, *, registry, now=None)` authorizes the query through `_authorize_query(registry, query)` before opening SQLite, so unscoped, unknown-project, or unauthorized cross-project reads fail before any SQL runs. Default reads open the DB with `?mode=ro` (`uri=True`) under a deferred `BEGIN` snapshot, verify `schema_version == LATEST_VERSION`, and never create a missing file or take a write lock.
+
+Rows are fetched in one `UNION ALL` of disjoint equality seeks over `idx_knowledge_claims_scope` (`project_id`, `scope_kind`, `ticket_id`), emitting only the branches the query requests and binding `project_id` to the authorized project (or `IS NULL` for global and unscoped personal claims). Foreign projects are excluded in SQL and never enter `active` or `withheld`; `resolve_claims` then applies exact `repo_key`, subsystem prefix, expiry, and supersession rules.
+
+`state_backup.backup` copies through a read-only online backup connection (including uncheckpointed WAL frames), and `state_backup.restore` preserves all `knowledge_claims` rows, fingerprints, and supersession lineage alongside the rest of `orch.db`.
+
 ## Rollback
 
 1. Stop the poller so nothing writes to the DB.

@@ -18,15 +18,19 @@ from typing import Any
 from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimEvidence,
+    ClaimResolutionQuery,
+    ClaimResolutionResult,
     ClaimRevision,
     ClaimScope,
     ClaimSource,
     ClaimState,
     DuplicateClaimError,
     KnowledgeClaim,
+    _authorize_query,
     claim_id,
+    resolve_claims,
 )
-from lib.project_identity import ProjectId, RepoKey
+from lib.project_identity import ProjectId, ProjectIdentityRegistry, RepoKey
 
 
 class KnowledgeMigrationError(RuntimeError):
@@ -99,6 +103,43 @@ _INSERT_CLAIM_SQL = """
         :fingerprint, :recorded_at
     ) ON CONFLICT(fingerprint) DO NOTHING
 """
+_SELECT_CLAIM_COLUMNS = (
+    "claim_id, scope_kind, project_id, owner_id, subsystem, initiative_id, "
+    "ticket_id, repo_key, claim_key, statement, authority, state, expires_at, "
+    "superseded_by, source_json, revision_json, evidence_json, supersedes_json"
+)
+
+
+def _build_read_query(
+    resolved_project_id: ProjectId,
+    query: ClaimResolutionQuery,
+) -> tuple[str, tuple[str, ...]]:
+    select = f"SELECT {_SELECT_CLAIM_COLUMNS} FROM knowledge_claims WHERE "
+    branches: list[str] = [f"{select}project_id = ? AND scope_kind = 'project'"]
+    params: list[str] = [resolved_project_id]
+
+    if query.ticket_id is not None:
+        branches.append(f"{select}project_id = ? AND scope_kind = 'ticket' AND ticket_id = ?")
+        params.extend((resolved_project_id, query.ticket_id))
+
+    if query.subsystems:
+        branches.append(f"{select}project_id = ? AND scope_kind = 'subsystem'")
+        params.append(resolved_project_id)
+
+    if query.initiative_id is not None:
+        branches.append(f"{select}project_id = ? AND scope_kind = 'initiative' AND initiative_id = ?")
+        params.extend((resolved_project_id, query.initiative_id))
+
+    if query.owner_id is not None:
+        branches.append(f"{select}project_id = ? AND scope_kind = 'personal' AND owner_id = ?")
+        params.extend((resolved_project_id, query.owner_id))
+        branches.append(f"{select}project_id IS NULL AND scope_kind = 'personal' AND owner_id = ?")
+        params.append(query.owner_id)
+
+    if query.include_global:
+        branches.append(f"{select}project_id IS NULL AND scope_kind = 'global'")
+
+    return " UNION ALL ".join(branches), tuple(params)
 
 
 def _canonical_json(value: object) -> str:
@@ -305,6 +346,52 @@ class KnowledgeStore:
         conn = sqlite3.connect(self.path, timeout=DEFAULT_BUSY_TIMEOUT_SECONDS)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def _connect_readonly(self) -> sqlite3.Connection:
+        if self._connect_fn is not None:
+            return self._connect_fn()
+        try:
+            conn = sqlite3.connect(
+                f"{self.path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=DEFAULT_BUSY_TIMEOUT_SECONDS,
+            )
+        except sqlite3.OperationalError as error:
+            raise KnowledgeStoreError(f"cannot open knowledge store {self.path}: {error}") from error
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def read(
+        self,
+        query: ClaimResolutionQuery,
+        *,
+        registry: ProjectIdentityRegistry,
+        now: datetime | None = None,
+    ) -> ClaimResolutionResult:
+        """Read and resolve claims for an authorized project scope without acquiring a write lock."""
+        resolved_project_id, _repo, _repo_key = _authorize_query(registry, query)
+        sql, params = _build_read_query(resolved_project_id, query)
+        conn = self._connect_readonly()
+        if conn.in_transaction:
+            raise KnowledgeStoreError("commit the open transaction before reading claims")
+        try:
+            if conn.row_factory is None:
+                conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            try:
+                version = schema_version(conn)
+                if version != LATEST_VERSION:
+                    raise KnowledgeMigrationError(
+                        f"knowledge schema version {version} does not match expected {LATEST_VERSION}"
+                    )
+                rows = conn.execute(sql, params).fetchall()
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+        claims = [_row_to_claim(row) for row in rows]
+        return resolve_claims(claims, registry=registry, query=query, now=now)
 
     def record(self, claim: KnowledgeClaim) -> bool:
         """Persist claim once; return False on duplicate observation, raise on conflicting claim_id."""

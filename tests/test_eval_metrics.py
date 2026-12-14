@@ -1701,6 +1701,7 @@ def test_release_comparison_preserves_weekly_consumers(tmp_path: Path) -> None:
     weekly = collect_weekly(tmp_path)
     assert weekly["state"] == "ok" and weekly["weeks"][0]["metrics"]
     assert {"weekly_digest", "model_scorecard"} <= weekly.keys()
+    assert weekly.pop("release_scorecard")["comparison"]["assessment"] == "unchanged"
     del plain["release_scorecard"]
     path.write_text(json.dumps(plain))
-    assert collect_weekly(tmp_path) == weekly
+    assert collect_weekly(tmp_path) == {**weekly, "release_scorecard": {"project": "all", "state": "unsupported"}}
