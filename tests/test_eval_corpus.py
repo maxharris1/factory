@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import cli, epoch
+from lib import cli, epoch, eval_report
 from lib.feeder import store as feeder
 from lib.redact import redact
 from tests.test_dashboard import add_job, make_db
@@ -478,6 +478,15 @@ def test_cohort_freezes_the_redacted_split_and_revert_fixture(cohort_snapshot, t
     assert first.read_bytes() == second.read_bytes() == COHORT_FIXTURE.read_bytes()
     text = first.read_text()
     assert "example.org" not in text and "ghp_" not in text
+
+
+def test_outcome_work_takes_no_delivery_from_an_administrative_closure(cohort_snapshot, tmp_path):
+    out = tmp_path / "cohort.json"
+    assert _cohort(cohort_snapshot, out, "--cutoff", CUTOFF) == 0
+    work = eval_report.build_metrics(cohort_snapshot).outcome_work
+
+    assert sum(group["delivered"] for group in work["groups"]) == len(json.loads(out.read_text())["records"])
+    assert next(row for row in work["outcomes"] if row["id"] == f"{REPO}#30")["status"] != "delivered"
 
 
 def test_cohort_ignores_evidence_after_the_cutoff(cohort_snapshot, tmp_path):

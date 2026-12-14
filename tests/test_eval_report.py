@@ -1986,6 +1986,13 @@ def test_model_scorecard_verdict_evidence_sources_and_rejected_filtering(tmp_pat
     assert (rows["m-approvals"].r1_approve_pct, rows["m-approvals"].avg_review_rounds) == (100.0, 1.0)
     assert (rows["m-revises"].r1_approve_pct, rows["m-revises"].avg_review_rounds) == (0.0, 1.0)
     assert (rows["m-null-round"].r1_approve_pct, rows["m-null-round"].avg_review_rounds) == (100.0, 1.0)
+    work = {row["id"]: row for row in build_metrics(path).outcome_work["outcomes"]}
+    assert (work["owner/repo#null-round"]["first_decision"], work["owner/repo#null-round"]["rounds"]["value"]) == (
+        "approve", 1
+    )
+    assert (work["owner/repo#only-rejected"]["first_decision"], work["owner/repo#only-rejected"]["rounds"]["value"]) == (
+        "unknown", 0
+    )
 
     legacy = tmp_path / "legacy_no_review_events.db"
     with sqlite3.connect(legacy) as db:

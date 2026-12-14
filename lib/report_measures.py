@@ -7,7 +7,7 @@ from lib import epoch, job_detail, post_ship
 from lib.dispatch.constants import TERMINAL_STATES
 from lib.dispatch.helpers import _ticket_block
 from lib.dispatch.types import CHECK_FAILED
-from lib.eval_report import MetricWindow, NoRatio, percentile, shipped
+from lib.eval_report import MetricWindow, NoRatio, _scorecard_verdicts, percentile, shipped
 from lib.followups import split_parent
 from lib.telemetry import owner_job
 
@@ -40,6 +40,7 @@ _TABLES = (
     "job_telemetry",
     "ci_job_history",
     "feeder_items",
+    "feeder_split_unsettled",
     "feeder_main_fix",
     "shipped_outcomes",
     "deploy_events",
@@ -391,12 +392,12 @@ def _flow_window(
 
 
 WORK_MEASURES = ("rounds", "retries", "active_seconds", "queue_seconds")
-_RETRIED = ("failed", "cancelled")
+ADMINISTRATIVE = frozenset({"split-parent", "abandoned"})
 
 
 class _Attempt(NamedTuple):
     key: Key
-    state: str
+    attempt: int | None
     created: float
     brief: str | None
 
@@ -414,7 +415,8 @@ def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWi
     ships = ship_times(moves)
     states = {key: rows[-1][0] for key, rows in moves.items()} | _current_states(connection, schema)
     attempts = _attempts(connection, schema)
-    issues, work_types = _feeder_issues(connection, schema)
+    issues, work_types, administrative = _feeder_issues(connection, schema)
+    unsettled = _unsettled_splits(connection, schema)
     parents = {
         (attempt.key[0], issues[attempt.key]): str(parent)
         for attempt in attempts.values()
@@ -430,7 +432,10 @@ def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWi
             root = parents[(repo, root)]
             seen.add(root)
         outcomes.setdefault(f"{repo}#{root}", _Outcome(repo, root, [])).keys.append(key)
-    verdicts = _verdicts(connection, schema)
+    tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    verdicts = _scorecard_verdicts(connection, tables)
+    verdicts_recorded = _has(schema, verdict_heads={"repo", "ticket_id", "comment_id"})
+    retries_recorded = _has(schema, jobs={"attempt"})
     spent = _spent(connection, schema)
     by_ticket: dict[Key, list[tuple[str, _Attempt]]] = {}
     for job_id, attempt in attempts.items():
@@ -445,15 +450,19 @@ def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWi
             and not shipped(key[0], states.get(key, ""))
             and states.get(key) not in TERMINAL_STATES
         ]
-        delivered = [ships[key] for key in outcome.keys if key in ships]
-        status = "incomplete" if open_keys else "delivered" if delivered else "abandoned"
+        delivered = [ships[key] for key in outcome.keys if key in ships and key not in administrative]
+        if open_keys or (outcome.repo, outcome.root) in unsettled:
+            status = "incomplete"
+        else:
+            status = "delivered" if delivered else "abandoned"
         activity = [at for key in outcome.keys for _, at in moves.get(key, [])]
         last = max([*activity, *(attempt.created for _, attempt in jobs)], default=None)
         at = max(delivered) if status == "delivered" else last
         if not window.contains(at):
             continue
         decisions = sorted(
-            (posted, verdict) for key in outcome.keys for posted, verdict in verdicts.get(key, [])
+            (verdict.posted is None, verdict.posted or 0.0, index, verdict.approved)
+            for index, verdict in enumerate(verdict for key in outcome.keys for verdict in verdicts.get(key, []))
         )
         timed = [seconds for job_id, _ in jobs if (seconds := spent.get(job_id, (None, None))[0]) is not None]
         queued = [
@@ -469,9 +478,9 @@ def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWi
                 "status": status,
                 "tickets": [ticket for _, ticket in outcome.keys],
                 "attempts": len(jobs),
-                "first_decision": decisions[0][1] if decisions else UNKNOWN,
-                "rounds": _labelled(len(decisions), "verdict_heads" in schema),
-                "retries": _labelled(sum(attempt.state in _RETRIED for _, attempt in jobs), "jobs" in schema),
+                "first_decision": ("approve" if decisions[0][-1] else "revise") if decisions else UNKNOWN,
+                "rounds": _labelled(len(decisions), verdicts_recorded),
+                "retries": _labelled(sum((attempt.attempt or 1) > 1 for _, attempt in jobs), retries_recorded),
                 "active_seconds": _covered(timed, len(jobs)),
                 "queue_seconds": _covered(queued, len(jobs)),
             }
@@ -540,42 +549,47 @@ def _current_states(connection: sqlite3.Connection, schema: Schema) -> dict[Key,
 def _attempts(connection: sqlite3.Connection, schema: Schema) -> dict[str, _Attempt]:
     if not _has(schema, jobs={"id", "repo", "ticket_id", "action", "state", "created_at", "detail"}):
         return {}
+    attempt = "attempt" if "attempt" in schema["jobs"] else "NULL"
     found = {}
-    for job_id, repo, ticket_id, action, state, created, detail in connection.execute(
-        "SELECT id, lower(repo), ticket_id, action, state, epoch(created_at), detail FROM jobs ORDER BY created_at, id"
+    for job_id, repo, ticket_id, action, number, created, detail in connection.execute(
+        f"SELECT id, lower(repo), ticket_id, action, {attempt}, epoch(created_at), detail FROM jobs "
+        "ORDER BY created_at, id"
     ):
         brief = None
         if action in ("plan", "build"):
             data = job_detail.as_object(job_detail.load_row(connection, job_id, detail))
             brief = data.get("brief_text") if data else None
-        found[str(job_id)] = _Attempt((repo, str(ticket_id)), state, created, brief if isinstance(brief, str) else None)
+        found[str(job_id)] = _Attempt((repo, str(ticket_id)), number, created, brief if isinstance(brief, str) else None)
     return found
 
 
-def _feeder_issues(connection: sqlite3.Connection, schema: Schema) -> tuple[dict[Key, str], dict[Key, str]]:
+def _feeder_issues(
+    connection: sqlite3.Connection, schema: Schema
+) -> tuple[dict[Key, str], dict[Key, str], set[Key]]:
     if not _has(schema, feeder_items={"repo", "issue", "ticket_id", "bug"}):
-        return {}, {}
+        return {}, {}, set()
+    state = "state" if "state" in schema["feeder_items"] else "NULL"
     issues: dict[Key, str] = {}
     work_types: dict[Key, str] = {}
-    for repo, issue, ticket_id, bug in connection.execute(
-        "SELECT lower(repo), issue, ticket_id, bug FROM feeder_items"
+    administrative: set[Key] = set()
+    for repo, issue, ticket_id, bug, item_state in connection.execute(
+        f"SELECT lower(repo), issue, ticket_id, bug, {state} FROM feeder_items"
     ):
         work_types[(repo, str(issue))] = "bug-fix" if bug else "feature"
         if ticket_id is not None:
             issues[(repo, str(ticket_id))] = str(issue)
-    return issues, work_types
+            if item_state in ADMINISTRATIVE:
+                administrative.add((repo, str(ticket_id)))
+    return issues, work_types, administrative
 
 
-def _verdicts(connection: sqlite3.Connection, schema: Schema) -> dict[Key, list[tuple[float, str]]]:
-    if not _has(schema, verdict_heads={"repo", "ticket_id", "posted_at"}):
-        return {}
-    verdict = "lower(verdict)" if "verdict" in schema["verdict_heads"] else "NULL"
-    found: dict[Key, list[tuple[float, str]]] = {}
-    for repo, ticket_id, posted, value in connection.execute(
-        f"SELECT lower(repo), ticket_id, coalesce(epoch(posted_at), 9e999), {verdict} FROM verdict_heads"
-    ):
-        found.setdefault((repo, str(ticket_id)), []).append((posted, value or UNKNOWN))
-    return found
+def _unsettled_splits(connection: sqlite3.Connection, schema: Schema) -> set[Key]:
+    if not _has(schema, feeder_split_unsettled={"repo", "parent"}):
+        return set()
+    return {
+        (repo, str(parent))
+        for repo, parent in connection.execute("SELECT lower(repo), parent FROM feeder_split_unsettled")
+    }
 
 
 def _spent(connection: sqlite3.Connection, schema: Schema) -> dict[str, tuple[float | None, float | None]]:

@@ -29,7 +29,7 @@ from lib.factory_md import HoldConfig
 from lib.queue import JobRequest
 from lib.state_backup import backup
 from lib.update_check import UpdateClass
-from tests.test_dispatcher import setup
+from tests.test_dispatcher import GO, comment, setup, ticket
 from tests.merge_queue_support import Board, sha
 from tests.test_lifecycle import HEADS, Flow
 from tests.test_remote_start import config_of, machines_file
@@ -690,6 +690,7 @@ def _raw_job(
     created: int = 3,
     handoff: str | None = None,
     state: str = "done",
+    attempt: int = 1,
 ) -> None:
     job_id = f"{action}-{ticket_id}-{connection.execute('SELECT COUNT(*) FROM jobs').fetchone()[0]}"
     connection.execute(
@@ -698,9 +699,9 @@ def _raw_job(
             id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,
             timeout_seconds, generation, attempt, head, detail, state, created_at,
             last_activity_at, handoff_comment_id
-        ) VALUES (?, ?, 'owner/repo', ?, ?, 'claude', 's', 60, 1, 1, ?, ?, ?, ?, 0, ?)
+        ) VALUES (?, ?, 'owner/repo', ?, ?, 'claude', 's', 60, 1, ?, ?, ?, ?, ?, 0, ?)
         """,
-        (job_id, job_id, ticket_id, action, head, json.dumps(detail), state, _day(created), handoff),
+        (job_id, job_id, ticket_id, action, attempt, head, json.dumps(detail), state, _day(created), handoff),
     )
 
 
@@ -1214,7 +1215,7 @@ def _outcome_db(directory: Path) -> Path:
             _ticket(connection, ticket_id, state=state)
         _raw_job(connection, "40", "plan", {}, created=2)
         _raw_job(connection, "41", "build", _split_brief(40), created=3, state="failed")
-        _raw_job(connection, "41", "build", _split_brief(40), created=4)
+        _raw_job(connection, "41", "build", _split_brief(40), created=4, attempt=2)
         _raw_job(connection, "42", "build", _split_brief(40), created=4)
         _raw_job(connection, "50", "build", {}, created=5)
         _raw_job(connection, "60", "build", {}, created=5, state="failed")
@@ -1274,3 +1275,58 @@ def test_work_per_outcome_groups_by_project_and_work_type_and_keeps_incomplete_w
     assert "  rounds measured 1 missing 0 p50 3.0 p90 3.0" in text
     payload = json.loads(render_metrics_json(build_metrics(db, since=SINCE, until=UNTIL)))
     assert payload["outcome_work"]["groups"][0]["attempts_per_outcome"] is None
+
+
+def test_retries_count_retry_jobs_not_failed_attempts(tmp_path: Path) -> None:
+    now = [100.0]
+    dispatcher, queue = setup(tmp_path, now)
+    dispatcher.process(ticket(comment("go-1", GO.format(state="building"), author="grok-login")))
+    for claim_at in (110, 130):
+        now[0] = claim_at
+        job = queue.claim("claude")
+        assert job is not None
+        now[0] = claim_at + 10
+        queue.finish(job.id, owner="claude", handoff_comment_id=None)
+        now[0] = claim_at + 11
+        dispatcher.reconcile_jobs()
+
+    [row] = build_metrics(queue.path).outcome_work["outcomes"]
+    assert row["retries"] == {"value": 1, "label": "measured"}
+
+
+def test_an_unsettled_split_stays_incomplete_and_withholds_its_ratio(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "INSERT INTO feeder_split_unsettled (repo, parent, checked_at) VALUES ('owner/repo', 40, ?)", (_day(8),)
+        )
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+
+    assert next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")["status"] == "incomplete"
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert (feature["delivered"], feature["incomplete"], feature["attempts_per_outcome"]) == (0, 1, None)
+
+
+def test_rounds_without_posting_times_are_still_counted(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("ALTER TABLE verdict_heads DROP COLUMN posted_at")
+    work = build_metrics(db, since=SINCE, until=UNTIL).outcome_work
+
+    split = next(row for row in work["outcomes"] if row["id"] == "owner/repo#40")
+    assert split["rounds"] == {"value": 3, "label": "measured"}
+    feature = next(group for group in work["groups"] if group["work_type"] == "feature")
+    assert feature["rounds"] == {"measured": 1, "missing": 0, "p50": 3.0, "p90": 3.0}
+
+
+def test_retries_are_unavailable_when_jobs_record_no_attempt(tmp_path: Path) -> None:
+    db = _outcome_db(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute("ALTER TABLE jobs DROP COLUMN attempt")
+    feature = next(
+        group
+        for group in build_metrics(db, since=SINCE, until=UNTIL).outcome_work["groups"]
+        if group["work_type"] == "feature"
+    )
+
+    assert feature["retries"] == {"measured": 0, "missing": 1, "p50": None, "p90": None}
