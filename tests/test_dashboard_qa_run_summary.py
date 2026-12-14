@@ -2,6 +2,7 @@ from pathlib import Path
 
 from tests.dashboard_test_support import needs_node
 from tests.test_dashboard_qa_run import DETAIL, HARNESS, QA_SESSION, RUN_ID, _qa_cell, _detail_reads
+from tests.test_dashboard_qa_run_actions import _click
 from tests.test_dashboard_story import _patched
 from tests.test_dashboard_ticket_view import QA_RUN
 
@@ -47,7 +48,7 @@ def test_signed_out_shows_snapshot_header_and_sign_in_instead_of_summary(tmp_pat
 def test_500_keeps_header_and_styled_retry_fetches_detail_again(tmp_path: Path) -> None:
     replies = [{"status": 500, "body": {}}, {"status": 200, "body": DETAIL}]
     failed, retried = _qa_cell(tmp_path, {"/api/session": QA_SESSION, PATH: replies}, qa=[SNAPSHOT],
-                               clicks=({"button": "Try again", "cls": "qa-act"},))
+                               then=(_click("Try again"),))
     assert "1 of 2 verified" in failed["view"] and "Could not load this run's detail." in failed["view"]
     assert _detail_reads(failed) == [PATH]
     assert _detail_reads(retried) == [PATH, PATH]
