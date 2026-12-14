@@ -1767,6 +1767,14 @@ def test_split_issue_children_preserve_proof_ownership_and_flag_dropped_qa() -> 
             "The server rejects uploaded images wider than 4000 px.",
         ),
         (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "When an uploaded image is wider than 4000 px, the API returns HTTP 413.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "The API returns HTTP 413 for upload.bin above 4000 px.",
+        ),
+        (
             "lib/dispatcher.py, tests/test_dispatcher.py",
             "The dispatcher opens the lane for the next QA job when capacity frees up.",
         ),
@@ -1783,8 +1791,16 @@ def test_split_issue_children_preserve_proof_ownership_and_flag_dropped_qa() -> 
             "On mobile network failures, the poller backs off without dispatching.",
         ),
         (
+            "lib/poller.py, tests/test_poller.py",
+            "The worker pauses retries on mobile carrier outages.",
+        ),
+        (
             "lib/evidence/receipt.py, tests/test_evidence_receipt.py",
             "A review-only test result and a live screenshot round-trip. Persist stable object keys without signed URLs or raw secrets.",
+        ),
+        (
+            "lib/evidence/receipt.py, tests/test_evidence_receipt.py",
+            "Persist screenshot keys and screenshot storage metadata without raw secrets.",
         ),
     ],
 )
@@ -1831,10 +1847,25 @@ Verify deterministic backend behavior.
         "When the API returns HTTP 413 above 4000 px, an error banner appears on the page.",
         "When GET /api/items returns JSON payload, clicking the Retry button opens the error dialog.",
         "After the API returns HTTP 500, a visible validation error appears at 390 px.",
+        "After the API returns HTTP 413, the submit button fits on one line at 390 px.",
+        "After the API returns HTTP 413 above 4000 px, the submit button fits on one line at 390 px.",
+        "After the API returns HTTP 413, the form fits on one line at 390 px.",
+        "The API returns HTTP 200; at 390x844, the card fits in two columns.",
+        "The API returns HTTP 413 and the error message fits on one line at 390 px.",
+        "At 390 px, the form fits on one line after the API returns HTTP 413.",
+        "After the API returns HTTP 413, the image preview fits on one line at 390 px.",
+        "After the API returns HTTP 200, the preview keeps a 16:9 aspect ratio.",
         "The API returns HTTP 200; at 390 px wide, the header stays aligned.",
         "Clicking a job opens the lane view.",
         "The header collapses on mobile.",
+        "On mobile only, the header collapses.",
+        "The header collapses on mobile portrait screens.",
+        "On mobile landscape viewports, the tabs stack.",
+        "On tablet portrait screens, the sidebar collapses.",
         "On mobile devices, the submit button is visible.",
+        "The checkout page matches the reference screenshot.",
+        "The checkout page matches the baseline screenshot.",
+        "Compare the rendered checkout page against the golden screenshot.",
     ],
 )
 def test_visible_ui_and_mixed_criteria_require_live_proof(criterion: str) -> None:

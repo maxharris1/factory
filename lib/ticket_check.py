@@ -221,13 +221,16 @@ _UI_VIEWPORT_LAYOUT = re.compile(
     r"|\b(?:viewport|breakpoint|touch\s+targets?|horizontal\s+scroll|sideways\s+scroll|"
     r"scrolls?\s+sideways|horizontal\s+overflow|visual\s+regression|visual\s+parity|"
     r"pixel[- ]exact|above\s+the\s+fold|sticky\s+(?:header|bar|frame|screen|footer))\b"
-    r"|\b(?:on\s+(?:a\s+)?(?:phone|mobile|desktop|tablet)"
-    r"(?=\s*(?:$|[,.;:!?()\[\]—–])|\s+-\s|"
-    r"\s+(?:devices?|phones?|screens?|browsers?|viewports?|layouts?|views?|widths?|displays?|ui|web|"
-    r"safari|chrome|firefox|ios|android|"
-    r"and|or|without|with|when|while|if|at|in|for|to|as|the|both|all|each|every|it|users?|operators?)\b)"
-    r"|at\s+(?:phone|mobile|desktop|tablet)\s+(?:width|viewport|size)\b"
-    r"|(?:phone|mobile|desktop|tablet)\s+(?:layout|views?|appearance)\b))",
+    r"|\b(?:on\s+(?:a\s+)?(?:phone|mobile|desktop|tablet)\b"
+    r"(?![\s-]+(?:networks?|networking|cellular|carriers?|roaming|data|connections?|connectivity|"
+    r"bandwidth|latency|timeouts?|outages?|disconnects?|failovers?|signals?|links?|sockets?|"
+    r"modems?|hotspots?|tethering|vpns?|prox(?:y|ies)|traffic|requests?|apis?|backends?|servers?|"
+    r"services?|webhooks?|sync|3g|4g|5g|lte|tcp|udp|tls|dns|sms|calls?|numbers?|verification|"
+    r"auth|tokens?|billing|plans?|sim)\b)"
+    r"|at\s+(?:phone|mobile|desktop|tablet)\s+(?:(?:portrait|landscape)\s+)?"
+    r"(?:width|viewport|size|screens?|breakpoints?)\b"
+    r"|(?:phone|mobile|desktop|tablet)\s+(?:(?:portrait|landscape)\s+)?"
+    r"(?:layout|views?|appearance|screens?|breakpoints?)\b))",
     re.IGNORECASE,
 )
 _UI_INTERACTION = re.compile(
@@ -245,10 +248,10 @@ _UI_INTERACTION = re.compile(
 )
 _UI_VISUAL_STATE = re.compile(
     r"(?:\b(?:visual\s+state|visually\s+(?:matches?|identical|unchanged|distinct)|"
-    r"both\s+lane\s+views|lane\s+views?\s+(?:are|stay|remain)|"
-    r"(?:capture[sd]?|capturing|takes?|taking)\s+(?:a\s+)?screenshot|"
-    r"screenshot\s+(?:matches?|shows?|displays?|confirms?|proves?|diff|parity|comparison)|"
-    r"visual\s+screenshot|in\s+the\s+screenshot|matches?\s+the\s+screenshot)\b"
+    r"both\s+lane\s+views|lane\s+views?\s+(?:are|stay|remain))\b"
+    r"|\bscreenshots?\b(?![\s-]+(?:round[- ]?trips?|storage|uploads?|downloads?|objects?|keys?|urls?|"
+    r"buckets?|blobs?|bytes?|hashes?|digests?|receipts?|manifests?|metadata|retention|cleanup|"
+    r"prun(?:e|ing)|purg(?:e|ing)|expir(?:y|ation|ing)|ttl|presign(?:ed)?|s3|r2|gcs)\b)"
     r"|\b(?:stays?\s+visible|remains?\s+visible|"
     r"leaves?\s+(?:the\s+)?\w+(?:\s+\w+){0,3}\s+visible|"
     r"visible\s+(?:on\s+(?:the\s+)?(?:page|screen)|in\s+the\s+(?:ui|browser|viewport|page))|"
@@ -265,8 +268,9 @@ _UI_WIDGET = re.compile(
     re.IGNORECASE,
 )
 _UI_DISPLAY_VERB = re.compile(
-    r"\b(?:show(?:s|n)?|display(?:s|ed)?|renders|appears?|visible|hidden|disappears?|opens?|closes?|stays?|"
-    r"remains?|spans?|aligned|wraps?|truncat(?:es?|ed)|clipped|overlaps?|unchanged)\b",
+    r"\b(?:show(?:s|n)?|display(?:s|ed)?|renders?|appears?|visible|hidden|hides?|disappears?|opens?|closes?|stays?|"
+    r"remains?|spans?|fits?|stacks?|stacked|collaps(?:es?|ed)|expands?|expanded|align(?:s|ed)?|"
+    r"wraps?|truncat(?:es?|ed)|clips?|clipped|overlaps?|overflows?|center(?:s|ed)?|pins?|pinned|unchanged)\b",
     re.IGNORECASE,
 )
 _BACKEND_ASSERTION = re.compile(
@@ -277,6 +281,23 @@ _BACKEND_ASSERTION = re.compile(
     r"json\s+(?:response|payload|output|object|array|field)|return(?:s|ing)?\s+json\b|"
     r"exit\s+code|stdout|stderr|sqlite|database|parse_intake|split_issue|"
     r"cli\s+invocation|raises?\s+\w*error)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_SPLIT = re.compile(
+    r"(?:\.(?=\s|$)|[!?;]+|,(?!\d)|\b(?:and|but|then|while|whereas|after|before|when|once|if)\b)",
+    re.IGNORECASE,
+)
+_BACKEND_METRIC_CLAUSE = re.compile(
+    r"(?:\b(?:backend|server|worker|api|endpoint|parser|validator|processor|encoder|decoder|resizer|"
+    r"pars(?:es?|ing)|validat(?:es?|ing)|decod(?:es?|ing)|encod(?:es?|ing)|resiz(?:es?|ing))\b"
+    r"|\b(?:(?:images?|photos?|pictures?|avatars?|uploads?|files?|assets?|media|payloads?|requests?|"
+    r"pngs?|jpegs?|jpgs?|webps?|gifs?|svgs?|bitmaps?|videos?)"
+    r"\s+(?:(?:is|are)\s+)?(?:wider|taller|larger|bigger|greater|smaller|shorter|narrower|"
+    r"exceed(?:s|ing)?|over|above|under|below|up\s+to|max(?:imum)?|dimensions?|resolution)\b"
+    r"|\d{3,4}\s*(?:x|×|by)\s*\d{3,4}\s+(?:png|jpeg|jpg|webp|gif|svg|bitmap|image|photo|avatar|file|video)\b"
+    r"|(?:width|height|size|dimensions?|resolution)\s*(?:(?:is|are)\s+)?"
+    r"(?:(?:wider|taller|larger|bigger|greater|smaller|shorter|narrower|"
+    r"exceed(?:s|ing)?|over|above|under|below|up\s+to|max(?:imum)?)\b|>=?|<=?)))",
     re.IGNORECASE,
 )
 
@@ -961,6 +982,14 @@ def _parse_proof_mappings(visible: Sequence[_VisibleLine]) -> tuple[frozenset[st
     return frozenset(review_mapped), frozenset(qa_mapped)
 
 
+def _has_ui_metric(text: str) -> bool:
+    return bool(
+        _UI_PX.search(text)
+        or _UI_VIEWPORT_DIMS.search(text)
+        or _UI_AMBIGUOUS_METRIC.search(text)
+    )
+
+
 def _is_ui_observable_criterion(text: str) -> bool:
     plain = _INLINE_CODE.sub(" ", text)
     if (
@@ -971,13 +1000,19 @@ def _is_ui_observable_criterion(text: str) -> bool:
         or (_UI_VISIBLE.search(plain) and (_UI_PX.search(plain) or _UI_VIEWPORT_DIMS.search(plain)))
     ):
         return True
-    if _BACKEND_ASSERTION.search(plain):
+    if not _has_ui_metric(plain):
         return False
-    return bool(
-        _UI_PX.search(plain)
-        or _UI_VIEWPORT_DIMS.search(plain)
-        or _UI_AMBIGUOUS_METRIC.search(plain)
-    )
+    if not _BACKEND_ASSERTION.search(plain):
+        return True
+    for clause in _CLAUSE_SPLIT.split(plain):
+        if not _has_ui_metric(clause):
+            continue
+        if _BACKEND_ASSERTION.search(clause):
+            continue
+        if _BACKEND_METRIC_CLAUSE.search(clause) and not _UI_WIDGET.search(clause):
+            continue
+        return True
+    return False
 
 
 def _format_journey_names(ids: Sequence[str]) -> str:
