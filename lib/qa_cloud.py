@@ -2598,6 +2598,7 @@ def _scenario(item: Mapping) -> Scenario:
         pass_test=item["passes"],
         pack=item.get("pack") or "none",
         save=named + tuple(name for name in (AFTER_SCREENSHOT, PASS_OUTPUT) if name not in named),
+        target=item.get("target"),
     )
 
 
