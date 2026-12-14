@@ -15,7 +15,7 @@ from typing import Literal
 
 import pytest
 
-from lib import device_sync
+from lib import device_sync, merged_sources
 from lib.branch_stack import OpenPull
 from lib.device_monitor import DeviceMonitor
 from lib.device_pool import DevicePool
@@ -41,6 +41,7 @@ from lib.followups import has_marker, split_parent
 from lib.github_actions import GhResult, GitHubReviewActions
 from lib.handoff import Handoff, format_comment, parse_comment
 from lib.machines_yml import load_machines_yml
+from lib.main_fix import VERIFY_SECONDS
 from lib.orch_yml import load_orch_yml
 from lib.queue import JobRequest, SQLiteJobQueue
 from tests.github_skip_rules import has_bracket_directive, skips_workflows
@@ -223,12 +224,14 @@ class FakeGitHub:
         )
 
     def pull_state(self, repo: str, number: int) -> str:
+        self._maybe_fail("pull_state")
         pull = self.pulls[(repo, number)]
         if pull.get("merged"):
             return "merged"
         return pull.get("state", "open")
 
     def pull_base(self, repo: str, number: int) -> str:
+        self._maybe_fail("pull_base")
         return self.pulls[(repo, number)]["base"]
 
     def pull_landing(self, repo: str, number: int) -> ParentFacts:
@@ -1551,6 +1554,140 @@ def test_a_closed_main_fix_with_main_still_red_files_one_new_issue(tmp_path: Pat
     first, second = (github.filed[MAIN[0], n]["body"].splitlines()[0] for n in (900, 901))
     assert first != second
     assert main_fix_rows(tmp_path / "orch.db") == [("closed", 900), ("open", 901)]
+
+
+def repaired_main_fix(tmp_path: Path, *, recorded: bool):
+    """#900 fed as build PR #501, which then merged into main while main's checks still show RED_SHA."""
+    now = [10_000.0]
+    feeder, queue, github, _ = make_feeder(tmp_path, factory_text=REQUIRED_MD, now=now)
+    github.issues["owner/app"] = [issue(1)]
+    red_main(github)
+    dispatcher_for(tmp_path, queue, feeder).poll_once(FeederSource(github))
+    assert main_fixes(github) == [900]
+    github.pulls[MAIN[0], 501]["merged"] = True
+    if recorded:
+        with queue.connect() as connection:
+            merged_sources.record(connection, "owner/app", "501", "#900", now[0])
+    else:
+        github.close_issue("owner/app", 900, completed=True)
+    return feeder, queue, github, now
+
+
+def claude_jobs(queue: SQLiteJobQueue) -> list[str]:
+    return [job.request.ticket_id for job in queue.outstanding() if job.request.recipient == "claude"]
+
+
+def merged_source_rows(db: Path) -> list[tuple[str, int]]:
+    with sqlite3.connect(db) as connection:
+        return connection.execute("SELECT pr_number, issue FROM merged_sources").fetchall()
+
+
+@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "tracking-lag"])
+def test_a_merged_repair_awaiting_its_run_holds_intake_without_a_second_build(
+    tmp_path: Path, recorded: bool
+) -> None:
+    feeder, queue, github, now = repaired_main_fix(tmp_path, recorded=recorded)
+    db = tmp_path / "orch.db"
+    pulls = dict(github.pulls)
+
+    def poll(feeder: Feeder) -> None:
+        now[0] += 60
+        dispatcher_for(tmp_path, feeder.queue, feeder).poll_once(FeederSource(github))
+
+    for _ in range(3):
+        poll(feeder)
+    restarted = Feeder(
+        SQLiteJobQueue(db, clock=lambda: now[0]), feeder.config, feeder.machines,
+        github=github, linear=feeder.linear, factory_for=feeder.factory_for, head=lambda: None,
+    )
+    poll(restarted)
+
+    assert github.filed[MAIN[0], 900]["state"] == "closed"
+    assert main_fixes(github) == [900]
+    assert github.pulls.keys() == pulls.keys()
+    assert claude_jobs(queue) == ["501"]
+    assert main_fix_rows(db) == [("open", 900)]
+    assert merged_source_rows(db) == [("501", 900)]
+    assert rows(db)["1"]["state"] == "waiting-blocked"
+    assert rows(db)["1"]["waiting_reason"].startswith("main is red at c0ffee12")
+
+    green_main(github)
+    poll(restarted)
+
+    assert main_fix_rows(db) == [("closed", 900)]
+    assert main_fixes(github) == [900]
+    assert [pull["head"] for pull in github.pulls.values()] == ["factory/issue-900", "factory/issue-1"]
+
+
+NEW_SHA = "e" * 40
+NEWER_SHA = "f" * 40
+
+
+@pytest.mark.parametrize("sequence", ["new-red", "superseded-red"])
+def test_a_repaired_base_files_one_incident_for_a_new_red_revision(
+    tmp_path: Path, sequence: str
+) -> None:
+    feeder, _, github, now = repaired_main_fix(tmp_path, recorded=True)
+
+    def poll() -> int:
+        now[0] += 60
+        return feeder.feed_once().errors
+
+    head = NEW_SHA
+    if sequence == "superseded-red":
+        assert poll() == 0
+        assert main_fixes(github) == [900]
+        head = NEWER_SHA
+    github.main_checks[MAIN] = {"test (2/3)": BaseCheck("test (2/3)", "failure", "960", "1", head)}
+    github.run_logs[MAIN[0], "960"] = {"test (2/3)": "FAILED tests/test_new.py::test_z - new boom"}
+    assert poll() == 0
+    assert poll() == 0
+
+    assert main_fixes(github) == [900, 901]
+    filed = github.filed[MAIN[0], 901]
+    assert filed["title"].startswith(f"Main is red at {head[:8]}")
+    assert head in filed["body"] and "new boom" in filed["body"]
+    assert RED_SHA not in filed["body"]
+    assert main_fix_rows(tmp_path / "orch.db") == [("closed", 900), ("open", 901)]
+
+
+@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "tracking-lag"])
+def test_a_repair_whose_run_never_arrives_files_once_at_the_deadline(
+    tmp_path: Path, recorded: bool
+) -> None:
+    """A cancelled run on the merge commit and a run that never starts both leave the stale red."""
+    feeder, _, github, now = repaired_main_fix(tmp_path, recorded=recorded)
+    db = tmp_path / "orch.db"
+    merged_at = now[0]
+    while now[0] + 600 < merged_at + VERIFY_SECONDS:
+        now[0] += 600
+        assert feeder.feed_once().errors == 0
+    assert main_fixes(github) == [900]
+    assert main_fix_rows(db) == [("open", 900)]
+    assert rows(db)["1"]["state"] == "waiting-blocked"
+
+    now[0] = merged_at + VERIFY_SECONDS + 660
+    feeder.feed_once()
+    now[0] += 60
+    feeder.feed_once()
+
+    assert main_fixes(github) == [900, 901]
+    assert github.filed[MAIN[0], 901]["title"].startswith(f"Main is red at {RED_SHA[:8]}")
+    assert main_fix_rows(db) == [("closed", 900), ("open", 901)]
+
+
+@pytest.mark.parametrize("step", ["base_checks", "pull_base", "pull_state"])
+def test_an_unread_repair_holds_without_counting_as_green(tmp_path: Path, step: str) -> None:
+    feeder, _, github, now = repaired_main_fix(tmp_path, recorded=False)
+    db = tmp_path / "orch.db"
+    github.fail[step] = 1
+    now[0] += 60
+
+    assert feeder.feed_once().errors >= 1
+
+    assert main_fixes(github) == [900]
+    assert main_fix_rows(db) == [("open", 900)]
+    assert rows(db)["1"]["state"] == "waiting-blocked"
 
 
 @pytest.mark.parametrize("step", ["file_issue", "file_issue_after"])

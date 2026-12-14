@@ -1353,7 +1353,24 @@ class Feeder:
                 except Exception as exc:
                     self.log(f"feeder: cannot read main-fix {repo}#{row.issue}: {safe_ship_error(exc)}")
             try:
-                for action in decide(row, line.read, issue_open=issue_open, feed_begun=feed_begun):
+                repaired_at = None
+                if (
+                    row is not None
+                    and row.state == "open"
+                    and issue_open is False
+                    and line.read.red is not None
+                    and line.read.red.head == row.last_head
+                ):
+                    repaired_at = self._main_fix_repaired_at(line, row)
+                actions = decide(
+                    row,
+                    line.read,
+                    issue_open=issue_open,
+                    feed_begun=feed_begun,
+                    repaired_at=repaired_at,
+                    now=now,
+                )
+                for action in actions:
                     if isinstance(action, File):
                         claimed = self._claim_main_fix(line, repo, base, action.red, now)
                         if claimed is not None:
@@ -1378,6 +1395,39 @@ class Feeder:
                 errors += 1
                 self.log(f"feeder: main-fix for {repo}@{base} not filed yet: {safe_ship_error(exc)}")
         return errors
+
+    def _main_fix_repaired_at(self, line: _MainLine, row: MainFixRow) -> float | None:
+        """When a PR for row's issue merged into row's base. A merge GitHub shows but
+        tracking has not recorded yet is recorded now, so every hold has a start."""
+        assert row.issue is not None
+        repo, issue = row.repo, str(row.issue)
+        found = self._main_fix_merge(repo, row.issue)
+        if found is None:
+            with self.queue.connect() as connection:
+                fed = connection.execute(
+                    f"SELECT pr_number FROM {FEEDER_TABLE} "
+                    "WHERE repo = ? AND issue = ? AND pr_number IS NOT NULL",
+                    (repo, issue),
+                ).fetchone()
+            if fed is None or self.github.pull_state(line.project.repo, int(fed[0])) != "merged":
+                return None
+            self._close_merged_feed(repo, issue, int(fed[0]))
+            found = self._main_fix_merge(repo, row.issue)
+            if found is None:
+                return None
+        pr, recorded_at = found
+        return recorded_at if self.github.pull_base(line.project.repo, pr) == row.base else None
+
+    def _main_fix_merge(self, repo: str, issue: int) -> tuple[int, float] | None:
+        with self.queue.connect() as connection:
+            if not _has_table(connection, merged_sources.TABLE):
+                return None
+            found = connection.execute(
+                f"SELECT pr_number, recorded_at FROM {merged_sources.TABLE} "
+                "WHERE repo = ? AND issue = ? ORDER BY recorded_at DESC LIMIT 1",
+                (repo, issue),
+            ).fetchone()
+        return None if found is None else (int(found[0]), float(found[1]))
 
     def _main_fix_feed_begun(self, repo: str, issue: int) -> bool:
         with self.queue.connect() as connection:

@@ -18,6 +18,7 @@ from lib.main_fix import (
     MainRead,
     Resume,
     Retire,
+    VERIFY_SECONDS,
     decide,
     head_comment,
     head_marker,
@@ -90,6 +91,30 @@ def test_decide(row, read, issue_open, actions) -> None:
 )
 def test_decide_leaves_an_issue_whose_feed_began_open(row, read, issue_open, actions) -> None:
     assert decide(row, read, issue_open=issue_open, feed_begun=True) == actions
+
+
+REPAIRED = 100.0
+
+
+@pytest.mark.parametrize(
+    ("read", "issue_open", "repaired_at", "now", "actions"),
+    [
+        (RED_READ, False, REPAIRED, REPAIRED + 1, ()),
+        (RED_READ, False, REPAIRED, REPAIRED + VERIFY_SECONDS - 1, ()),
+        (GREEN, False, REPAIRED, REPAIRED + 1, (Retire(OPEN),)),
+        (LATER_READ, False, REPAIRED, REPAIRED + 1, (Retire(OPEN), File(LATER))),
+        (RED_READ, False, REPAIRED, REPAIRED + VERIFY_SECONDS, (Retire(OPEN), File(RED))),
+        (FAILED, False, REPAIRED, REPAIRED + 1, ()),
+        (RED_READ, None, REPAIRED, REPAIRED + 1, ()),
+        (RED_READ, False, None, REPAIRED + 1, (Retire(OPEN), File(RED))),
+    ],
+)
+def test_decide_holds_a_closed_issue_while_its_merged_repair_is_verified(
+    read, issue_open, repaired_at, now, actions
+) -> None:
+    assert decide(
+        OPEN, read, issue_open=issue_open, feed_begun=True, repaired_at=repaired_at, now=now
+    ) == actions
 
 
 def test_close_comment_reports_only_what_the_feeder_observed() -> None:

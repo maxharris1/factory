@@ -18,6 +18,7 @@ from lib.feeder_gates import MAIN_FIX_LABEL
 
 MAIN_FIX_TABLE = "feeder_main_fix"
 BREAK_GLASS_LABEL = "incident:break-glass"
+VERIFY_SECONDS = 3 * 3600
 LOGGED_JOBS = 3
 LINE_CHARS = 300
 CHECKS_CHARS = 2_000
@@ -78,10 +79,18 @@ Action = File | Resume | Retire | Comment | Close
 
 
 def decide(
-    row: MainFixRow | None, read: MainRead, *, issue_open: bool | None, feed_begun: bool
+    row: MainFixRow | None,
+    read: MainRead,
+    *,
+    issue_open: bool | None,
+    feed_begun: bool,
+    repaired_at: float | None = None,
+    now: float = 0.0,
 ) -> tuple[Action, ...]:
     """What to do for one base, given its active row (filing, open or closing)
-    and this poll's read. issue_open is None when the issue's state is unknown."""
+    and this poll's read. issue_open is None when the issue's state is unknown.
+    repaired_at is when a PR fixing the row's issue merged into the base: until
+    VERIFY_SECONDS after it, red at the row's own head is the stale run, not news."""
     if read.failed:
         return ()
     if row is not None and row.state == "closing":
@@ -96,6 +105,12 @@ def decide(
         return (File(read.red),)
     if row.state == "filing":
         return (Resume(row),)
+    if (
+        repaired_at is not None
+        and read.red.head == row.last_head
+        and now < repaired_at + VERIFY_SECONDS
+    ):
+        return ()
     if issue_open is False:
         return (Retire(row), File(read.red))
     if issue_open is True and read.red.head != row.last_head:
