@@ -213,14 +213,21 @@ _PROOF_OWNER_REVIEW = re.compile(
 )
 
 _UI_VIEWPORT_DIMS = re.compile(r"\b\d{3,4}\s*(?:x|×|by)\s*\d{3,4}\b", re.IGNORECASE)
-_UI_VIEWPORT_OR_PX = re.compile(
-    r"(?:\b\d+(?:\.\d+)?\s*(?:css\s+)?px\b"
+_UI_PX = re.compile(r"\b\d+(?:\.\d+)?\s*(?:css\s+)?px\b", re.IGNORECASE)
+_UI_AMBIGUOUS_METRIC = re.compile(r"\baspect\s+ratio\b", re.IGNORECASE)
+_UI_VISIBLE = re.compile(r"\bvisible\b", re.IGNORECASE)
+_UI_VIEWPORT_LAYOUT = re.compile(
+    r"(?:\bat\s+(?:a\s+)?\d{3,4}\s*(?:css\s+)?px\s+(?:wide|viewport|width|screen)\b"
     r"|\b(?:viewport|breakpoint|touch\s+targets?|horizontal\s+scroll|sideways\s+scroll|"
     r"scrolls?\s+sideways|horizontal\s+overflow|visual\s+regression|visual\s+parity|"
-    r"aspect\s+ratio|pixel[- ]exact|above\s+the\s+fold|sticky\s+(?:header|bar|frame|screen|footer))\b"
-    r"|\b(?:on\s+(?:a\s+)?(?:phone|mobile|desktop|tablet)|"
-    r"at\s+(?:phone|mobile|desktop|tablet)\s+(?:width|viewport|size)|"
-    r"(?:phone|mobile|desktop)\s+(?:layout|views?|appearance))\b)",
+    r"pixel[- ]exact|above\s+the\s+fold|sticky\s+(?:header|bar|frame|screen|footer))\b"
+    r"|\b(?:on\s+(?:a\s+)?(?:phone|mobile|desktop|tablet)"
+    r"(?=\s*(?:$|[,.;:!?()\[\]—–])|\s+-\s|"
+    r"\s+(?:devices?|phones?|screens?|browsers?|viewports?|layouts?|views?|widths?|displays?|ui|web|"
+    r"safari|chrome|firefox|ios|android|"
+    r"and|or|without|with|when|while|if|at|in|for|to|as|the|both|all|each|every|it|users?|operators?)\b)"
+    r"|at\s+(?:phone|mobile|desktop|tablet)\s+(?:width|viewport|size)\b"
+    r"|(?:phone|mobile|desktop|tablet)\s+(?:layout|views?|appearance)\b))",
     re.IGNORECASE,
 )
 _UI_INTERACTION = re.compile(
@@ -229,35 +236,47 @@ _UI_INTERACTION = re.compile(
     r"|\b(?:click|tap|hover|drag|focus|scroll)\s+(?:the|a|an|on)\s+"
     r"(?:[a-z0-9-]+\s+){0,3}(?:button|link|tab|row|card|item|chip|cell|toggle|checkbox|"
     r"input|menu|drawer|modal|dialog|icon|control|scrubber|thumbnail|bar|area|page|panel|view|list)\b"
-    r"|\b(?:opens?\s+(?:the\s+)?(?:drawer|modal|dialog|dropdown|popover|tooltip|sidebar|page|view|lane|tab)|"
-    r"closes?\s+(?:the\s+)?(?:drawer|modal|dialog|dropdown|popover))\b"
+    r"|\b(?:opens?\s+(?:(?:the|a|an)\s+)?(?:(?:[a-z0-9-]+\s+)?(?:drawer|modal|dialog|dropdown|popover|tooltip|sidebar)|"
+    r"(?:lane\s+)?(?:page|view)|tab)|"
+    r"closes?\s+(?:(?:the|a|an)\s+)?(?:[a-z0-9-]+\s+)?(?:drawer|modal|dialog|dropdown|popover))\b"
     r"|\b(?:sign(?:s|ed|ing)?\s+in\s+(?:with|as|via|on)|after\s+reloading\s+the\s+page|"
     r"page\s+reload|in\s+the\s+browser|in\s+headless\s+chrom(?:e|ium))\b)",
     re.IGNORECASE,
 )
 _UI_VISUAL_STATE = re.compile(
-    r"(?:\b(?:screenshot|visual\s+state|visually\s+(?:matches?|identical|unchanged|distinct)|"
-    r"both\s+lane\s+views|lane\s+views?\s+(?:are|stay|remain))\b"
+    r"(?:\b(?:visual\s+state|visually\s+(?:matches?|identical|unchanged|distinct)|"
+    r"both\s+lane\s+views|lane\s+views?\s+(?:are|stay|remain)|"
+    r"(?:capture[sd]?|capturing|takes?|taking)\s+(?:a\s+)?screenshot|"
+    r"screenshot\s+(?:matches?|shows?|displays?|confirms?|proves?|diff|parity|comparison)|"
+    r"visual\s+screenshot|in\s+the\s+screenshot|matches?\s+the\s+screenshot)\b"
     r"|\b(?:stays?\s+visible|remains?\s+visible|"
     r"leaves?\s+(?:the\s+)?\w+(?:\s+\w+){0,3}\s+visible|"
+    r"visible\s+(?:on\s+(?:the\s+)?(?:page|screen)|in\s+the\s+(?:ui|browser|viewport|page))|"
+    r"(?:shows?|displays?|appears?)\s+(?:a\s+|an\s+|the\s+)?visible|"
+    r"(?:ui|page|screen)\s+(?:shows?|displays?|renders?|updates?|stays?|remains?)|"
     r"does\s+not\s+scroll|no\s+(?:horizontal|sideways)\s+(?:scroll|overflow)|"
-    r"spans?\s+the\s+(?:full\s+)?width|measures?\s+at\s+least)\b)",
+    r"spans?\s+the\s+(?:full\s+)?width|"
+    r"measures?\s+at\s+least\s+\d+(?:\.\d+)?\s*(?:css\s+)?px)\b)",
     re.IGNORECASE,
 )
 _UI_WIDGET = re.compile(
     r"\b(?:modal|dialog|drawer|toast|tooltip|dropdown|popover|sidebar|navbar|breadcrumb|"
-    r"scrubber|thumbnail|carousel|banner|empty\s+state|loading\s+spinner|skeleton|button)\b",
+    r"scrubber|thumbnail|carousel|banner|empty\s+state|loading\s+spinner|skeleton|button|checkbox)\b",
     re.IGNORECASE,
 )
 _UI_DISPLAY_VERB = re.compile(
-    r"\b(?:shows?|displays?|appears?|visible|hidden|disappears?|opens?|closes?|stays?|"
+    r"\b(?:show(?:s|n)?|display(?:s|ed)?|renders|appears?|visible|hidden|disappears?|opens?|closes?|stays?|"
     r"remains?|spans?|aligned|wraps?|truncat(?:es?|ed)|clipped|overlaps?|unchanged)\b",
     re.IGNORECASE,
 )
 _BACKEND_ASSERTION = re.compile(
-    r"\b(?:rendered\s+html\s+contains|html\s+string|returns?\s+http\b|http\s+\d{3}\b|"
-    r"json\s+(?:response|payload|output|object|array|field)|returns?\s+json\b|exit\s+code|stdout|stderr|"
-    r"sqlite|database|parse_intake|split_issue|cli\s+invocation|raises?\s+\w*error)\b",
+    r"\b(?:rendered\s+html\s+contains|html\s+string|"
+    r"return(?:s|ing)?\s+(?:http\b|(?:status(?:\s+code)?\s+)?[1-5]\d{2}\b)|"
+    r"(?:http|status(?:\s+code)?)\s+[1-5]\d{2}\b|"
+    r"(?:api|endpoint|backend|server|worker)\s+(?:returns?|returning|rejects?|accepts?|responds?)\b|"
+    r"json\s+(?:response|payload|output|object|array|field)|return(?:s|ing)?\s+json\b|"
+    r"exit\s+code|stdout|stderr|sqlite|database|parse_intake|split_issue|"
+    r"cli\s+invocation|raises?\s+\w*error)\b",
     re.IGNORECASE,
 )
 
@@ -945,16 +964,20 @@ def _parse_proof_mappings(visible: Sequence[_VisibleLine]) -> tuple[frozenset[st
 def _is_ui_observable_criterion(text: str) -> bool:
     plain = _INLINE_CODE.sub(" ", text)
     if (
-        _UI_VIEWPORT_OR_PX.search(plain)
+        _UI_VIEWPORT_LAYOUT.search(plain)
         or _UI_INTERACTION.search(plain)
         or _UI_VISUAL_STATE.search(plain)
+        or (_UI_WIDGET.search(plain) and _UI_DISPLAY_VERB.search(plain))
+        or (_UI_VISIBLE.search(plain) and (_UI_PX.search(plain) or _UI_VIEWPORT_DIMS.search(plain)))
     ):
         return True
     if _BACKEND_ASSERTION.search(plain):
         return False
-    if _UI_VIEWPORT_DIMS.search(plain):
-        return True
-    return bool(_UI_WIDGET.search(plain) and _UI_DISPLAY_VERB.search(plain))
+    return bool(
+        _UI_PX.search(plain)
+        or _UI_VIEWPORT_DIMS.search(plain)
+        or _UI_AMBIGUOUS_METRIC.search(plain)
+    )
 
 
 def _format_journey_names(ids: Sequence[str]) -> str:

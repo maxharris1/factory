@@ -1749,3 +1749,197 @@ def test_split_issue_children_preserve_proof_ownership_and_flag_dropped_qa() -> 
     assert child3.ok is True
     assert child3.warnings == ()
     assert [(c.id, c.owner, c.qa_gate_status) for c in child3.criteria] == [("ac-1", "review", "not-applicable")]
+
+
+@pytest.mark.parametrize(
+    ("touches", "criterion"),
+    [
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "The API returns HTTP 413 when an uploaded image is wider than 4000 px.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "An API returning HTTP 413 above 4000 px.",
+        ),
+        (
+            "lib/upload_api.py, tests/test_upload_api.py",
+            "The server rejects uploaded images wider than 4000 px.",
+        ),
+        (
+            "lib/dispatcher.py, tests/test_dispatcher.py",
+            "The dispatcher opens the lane for the next QA job when capacity frees up.",
+        ),
+        (
+            "lib/dispatcher.py, tests/test_dispatcher.py",
+            "A dispatcher opens a lane for queued jobs.",
+        ),
+        (
+            "lib/poller.py, tests/test_poller.py",
+            "The poller stays idle on mobile network failures.",
+        ),
+        (
+            "lib/poller.py, tests/test_poller.py",
+            "On mobile network failures, the poller backs off without dispatching.",
+        ),
+        (
+            "lib/evidence/receipt.py, tests/test_evidence_receipt.py",
+            "A review-only test result and a live screenshot round-trip. Persist stable object keys without signed URLs or raw secrets.",
+        ),
+    ],
+)
+def test_backend_only_criteria_do_not_trigger_ui_journey_warnings(
+    touches: str, criterion: str
+) -> None:
+    body = f"""\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: {touches}
+
+## Goal
+Verify deterministic backend behavior.
+
+## Acceptance criteria
+- {criterion}
+
+## Out of scope
+- Dashboard changes.
+"""
+    res = _assert_parser_parity(
+        body,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+    )
+    assert res.ok is True
+    assert res.uncovered_criteria == ()
+    assert [(c.owner, c.assignment, c.qa_gate_status) for c in res.criteria] == [
+        ("review", "review-default", "not-applicable"),
+    ]
+    assert res.warnings == ()
+
+
+@pytest.mark.parametrize(
+    "criterion",
+    [
+        "A visible submit button at 390 px.",
+        "At 390 px, the submit button is visible.",
+        "When POST /api/upload returns HTTP 413, the submit button stays visible at 390 px.",
+        "The API returns HTTP 200 and the submit button is visible.",
+        "The API returns HTTP 200 and renders a submit button at 390 px.",
+        "The API returns HTTP 200 and renders a visible submit button at 390 px.",
+        "When the API returns HTTP 413, an error banner appears on the page.",
+        "When the API returns HTTP 413 above 4000 px, an error banner appears on the page.",
+        "When GET /api/items returns JSON payload, clicking the Retry button opens the error dialog.",
+        "After the API returns HTTP 500, a visible validation error appears at 390 px.",
+        "The API returns HTTP 200; at 390 px wide, the header stays aligned.",
+        "Clicking a job opens the lane view.",
+        "The header collapses on mobile.",
+        "On mobile devices, the submit button is visible.",
+    ],
+)
+def test_visible_ui_and_mixed_criteria_require_live_proof(criterion: str) -> None:
+    body = f"""\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/app.py, tests/test_app.py
+
+## Goal
+Keep visible UI behavior covered by live QA even when paired with API terms.
+
+## Acceptance criteria
+- {criterion}
+
+## Out of scope
+- Unrelated views.
+"""
+    res = _assert_parser_parity(
+        body,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+    )
+    assert res.ok is True
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in res.criteria] == [
+        ("ac-1", "review", "review-default", "uncovered"),
+    ]
+    codes = {w.code for w in res.warnings}
+    assert "ui-no-executable-journey" in codes
+    assert "qa-gate-uncovered" in codes
+
+
+def test_explicit_qa_and_proof_mappings_remain_authoritative() -> None:
+    factory = _factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block")
+
+    qa_tagged_backend = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/upload_api.py
+Features: upload-flow
+
+## Goal
+Exercise upload limit end to end.
+
+## Acceptance criteria
+- qa(upload-flow): The API returns HTTP 413 above 4000 px.
+
+## Out of scope
+- Other endpoints.
+"""
+    qa_res = _assert_parser_parity(qa_tagged_backend, factory=factory, feature_ids=("upload-flow",))
+    assert qa_res.ok is True
+    assert qa_res.warnings == ()
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in qa_res.criteria] == [
+        ("ac-1", "qa", "qa-tag", "covered"),
+    ]
+
+    proof_mapped_qa_backend = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/upload_api.py
+
+## Goal
+Verify upload limit with explicit QA mapping.
+
+## Proof mapping
+- ac-1 (qa): upload-flow
+
+## Acceptance criteria
+- The API returns HTTP 413 above 4000 px.
+
+## Out of scope
+- Other endpoints.
+"""
+    mapped_qa_res = _assert_parser_parity(proof_mapped_qa_backend, factory=factory, feature_ids=("upload-flow",))
+    assert mapped_qa_res.ok is True
+    assert [(c.id, c.owner, c.qa_gate_status) for c in mapped_qa_res.criteria] == [
+        ("ac-1", "review", "uncovered"),
+    ]
+    assert ("qa-gate-uncovered", "ac-1") in [(w.code, w.value) for w in mapped_qa_res.warnings]
+
+    proof_mapped_review_ui = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/app.py
+
+## Goal
+Verify button visibility via review proof mapping.
+
+## Proof mapping
+- ac-1 (review): verified by `tests/test_app.py::test_submit_button`
+
+## Acceptance criteria
+- A visible submit button at 390 px.
+- review: When the API returns HTTP 200, the submit button stays visible at 390 px.
+
+## Out of scope
+- Other views.
+"""
+    mapped_review_res = _assert_parser_parity(proof_mapped_review_ui, factory=factory, feature_ids=("upload-flow",))
+    assert mapped_review_res.ok is True
+    assert mapped_review_res.warnings == ()
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in mapped_review_res.criteria] == [
+        ("ac-1", "review", "review-mapped", "not-applicable"),
+        ("ac-2", "review", "review-mapped", "not-applicable"),
+    ]
