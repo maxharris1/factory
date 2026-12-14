@@ -367,9 +367,29 @@ def test_body_edge_missing_from_graph_is_refused_before_any_write() -> None:
     assert fake.calls == []
 
 
+@pytest.mark.parametrize("line", ["Depends on: #77;a", "Depends on: #77 and a", "Depends on: #77 & a"])
+def test_draft_id_joined_to_an_external_ref_is_checked_as_its_own_entry(line) -> None:
+    fake = FakeGitHubTracker()
+    drafts = (_staged("a", "a.py"), _staged("b", "b.py", body=_body(line, "Touches: b.py")))
+    with pytest.raises(PublishError, match=re.escape("b: Depends on line names a, graph has none")):
+        _stage(drafts, fake)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("line", ["Depends on: #77 and #78", "Depends on: #77; #78", "Depends on: #77, and #78"])
+def test_external_refs_joined_by_a_conjunction_are_kept(line) -> None:
+    fake = FakeGitHubTracker()
+    manifest = _stage((_staged("a", "a.py", body=_body(line)),), fake)
+    body = fake.tickets[APP, "101"].body
+    assert "Depends on: #77, #78\n" in body
+    assert parse_gate_lines(body, APP).blocked_by == {github_ref(APP, 77), github_ref(APP, 78)}
+    assert manifest.activated == ("a",)
+
+
 @pytest.mark.parametrize(
     "body",
     [
+        _body("Depends on: a", "<!-- note --> Depends on: #77;a"),
         _body("<!-- note --> Depends on: #77, a"),
         _body("<!-- note --> Depends on: a"),
         _body("Depends on: a", extra="<!-- x --> Conflicts with: a"),

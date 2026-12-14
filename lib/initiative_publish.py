@@ -28,7 +28,7 @@ from lib.feeder_gates import (
 from lib.initiative_graph import DEFAULT_SEARCH_BUDGET, InitiativeGraph, Ticket
 from lib.orch_yml import DEFAULT_INTAKE_LABEL
 from lib.schema import TICKETS
-from lib.ticket_check import _match_header, preview_ticket
+from lib.ticket_check import _match_header, _split_gate_entries, preview_ticket
 
 Optimality = Literal["proven-widest", "feasible"]
 Risk = Literal["low", "high"]
@@ -340,7 +340,7 @@ def _gate_headers(lines: Iterable[str]) -> Iterator[tuple[str, str]]:
 
 
 def _unresolved(value: str, repo: str) -> list[str]:
-    tokens = (raw.strip("*_") for raw in re.split(r"[\s,]+", value))
+    tokens = (raw.strip("*_") for entry in _split_gate_entries(value) for raw in entry.split())
     return [token for token in tokens if token and token.lower() != "none" and not github_refs(token, repo)]
 
 
