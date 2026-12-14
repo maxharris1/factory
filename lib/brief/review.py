@@ -96,8 +96,8 @@ _QA_GATE_OUTCOMES = {
     "report": "a note in the verdict, not a `[blocking]` finding",
 }
 _PROOF = (
-    "The verdict names each `ac-<n>` and who can fix each finding. For brief-only errors, cite the text "
-    "and explain why no PR edit can fix it. "
+    "The verdict names each `ac-<n>` and who can fix each finding. For a brief-only error, "
+    "put `Owner: brief.` after `f-<n>.`, cite the text and explain why no PR edit can fix it. "
     "The orchestrator corrects trusted briefs. Never ask the builder to edit one.",
 )
 
@@ -567,10 +567,9 @@ def handoff(bot: str, facts: dict) -> tuple[str, str]:
     )
     example = (
         "**Review round N of CAP: VERDICT**, then each criterion by `ac-<n>` with its state, owner and evidence "
-        "in the form `- ac-<n>: <state>. Owner: <review|qa>. <evidence>.` Then number findings exactly as "
+        "as `- ac-<n>: <state>. Owner: <review|qa>. <evidence>.` Number findings as "
         f"`1. [blocking] f-<n>. Rule: <the rule it breaks>. <file:line>. <repro>.` The tag is one of {tags} "
-        "and precedes the id and `Rule:` sentence. For a brief-only finding that no PR edit can fix, "
-        f"put `Owner: brief.` after `f-<n>.`{closed}"
+        f"and precedes the id.{closed}"
     )
     if not facts.get("qa_evidence_check"):
         example += (
