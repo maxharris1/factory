@@ -1071,3 +1071,133 @@ def test_markdown_delimited_linear_issue_url_passes() -> None:
     body = BUG_DRAFT.replace("Depends on: none", "Depends on: `https://linear.app/acme/issue/ENG-42`")
     res = preview_ticket(body, repo="home/repo", factory=_factory(tickets="linear"))
     assert res.ok is True, f"unexpected defects: {res.defects}"
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_field", "expected_values"),
+    [
+        ("Depends on: #12, PR 34-36", "Depends on", ("PR 34-36",)),
+        ("Depends on: #12, PR 34/35", "Depends on", ("PR 34/35",)),
+        ("Blocked by: #12, PR 34-36", "Blocked by", ("PR 34-36",)),
+        ("Conflicts with: #12, PR 34/35", "Conflicts with", ("PR 34/35",)),
+        ("Blocked by #12, PR 34-36", "Blocked by", ("PR 34-36",)),
+        ("Conflicts with #12, PR 34/35", "Conflicts with", ("PR 34/35",)),
+        ("Depends on: PR 34-36", "Depends on", ("PR 34-36",)),
+        ("Blocked by PR 34-36", "Blocked by", ("PR 34-36",)),
+        ("Depends on PR 34/35", "Depends on", ("PR 34/35",)),
+        ("Blocked by PR 34", "Blocked by", ("PR 34",)),
+        ("Depends on: #12, PR 34 - 36", "Depends on", ("PR 34 - 36",)),
+        ("Depends on: #12, PR 34..36", "Depends on", ("PR 34..36",)),
+        ("Depends on: #12, PRs 34-36", "Depends on", ("PRs 34-36",)),
+        ("Depends on: #12, pull request 34/35", "Depends on", ("pull request 34/35",)),
+        ("Depends on: #12, issue 34-36", "Depends on", ("issue 34-36",)),
+        ("Depends on: #12, issues 34/35", "Depends on", ("issues 34/35",)),
+        ("Depends on: #12, PR 34a", "Depends on", ("PR 34a",)),
+        ("Depends on: #12, `PR 34-36`", "Depends on", ("PR 34-36",)),
+        ("Depends on: #12, **PR 34/35**", "Depends on", ("PR 34/35",)),
+        ("Depends on: #12, __PR 34-36__", "Depends on", ("PR 34-36",)),
+        ("Depends on: #12, PR 34-36.", "Depends on", ("PR 34-36",)),
+        ("Depends on: #12, 34-36", "Depends on", ("34-36",)),
+        ("Depends on: #12, 34/35", "Depends on", ("34/35",)),
+        ("Depends on: #12 and 34", "Depends on", ("34",)),
+        ("Depends on: #12 & 34", "Depends on", ("34",)),
+        ("Depends on: #12, #34 - 36", "Depends on", ("#34 - 36",)),
+        ("Depends on: #12, PR #34 - 36", "Depends on", ("PR #34 - 36",)),
+        ("Depends on: #12, PR 34, 35", "Depends on", ("PR 34", "35")),
+        ("Depends on: #12, PR-34", "Depends on", ("PR-34",)),
+        ("Depends on owner/other/issues/34", "Depends on", ("owner/other/issues/34",)),
+    ],
+)
+def test_malformed_pr_and_range_references_flag_whole_entry_on_field(
+    header: str, expected_field: str, expected_values: tuple[str, ...]
+) -> None:
+    if header.startswith("Depends on"):
+        body = BUG_DRAFT.replace("Depends on: none", header)
+    else:
+        body = f"{header}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    gates = parse_gate_lines(body, "home/repo")
+    assert res.ok is False, f"expected bad-reference for {header!r}, got ok=True"
+    assert res.dependencies == tuple(sorted(gates.blocked_by, key=Ref.sort_key))
+    assert res.conflicts == tuple(sorted(gates.conflicts_with, key=Ref.sort_key))
+    bad_values = [
+        d.value for d in res.defects if d.code == "bad-reference" and d.field == expected_field
+    ]
+    for expected in expected_values:
+        assert expected in bad_values, f"expected {expected!r} on {expected_field!r}, got {res.defects}"
+
+
+@pytest.mark.parametrize(
+    ("line", "location", "expected_deps", "expected_conflicts"),
+    [
+        ("Blocked by #12 for 2 days.", "goal", (Ref("github", "home/repo", "12"),), ()),
+        ("Blocked by: #12 for 2 days.", "top", (Ref("github", "home/repo", "12"),), ()),
+        ("Depends on: #12 for 2 days.", "depends", (Ref("github", "home/repo", "12"),), ()),
+        ("Depends on #12 for 2 days.", "goal", (Ref("github", "home/repo", "12"),), ()),
+        ("Conflicts with #12 for 2 days.", "goal", (), (Ref("github", "home/repo", "12"),)),
+        ("Conflicts with: #12 for 2 days.", "top", (), (Ref("github", "home/repo", "12"),)),
+        ("Blocked by #12 for 2-3 days.", "goal", (Ref("github", "home/repo", "12"),), ()),
+        ("Blocked by #12 for 1 or 2 days.", "goal", (Ref("github", "home/repo", "12"),), ()),
+        ("Blocked by #12 in phase 2.", "goal", (Ref("github", "home/repo", "12"),), ()),
+        ("Depends on: #12, phase 2 rollout.", "depends", (Ref("github", "home/repo", "12"),), ()),
+        ("Depends on: #12, waiting 2 days for deploy.", "depends", (Ref("github", "home/repo", "12"),), ()),
+        ("Depends on: #12, 2 days left.", "depends", (Ref("github", "home/repo", "12"),), ()),
+        (
+            "Blocked by: #137. Does not touch `lib/dashboard_page.py`; wait 2 hours.",
+            "top",
+            (Ref("github", "home/repo", "137"),),
+            (),
+        ),
+        (
+            "Blocked by: #12. None of the UI paths change.",
+            "top",
+            (Ref("github", "home/repo", "12"),),
+            (),
+        ),
+        (
+            "Blocked by #12 and #15 for 2 days.",
+            "goal",
+            (Ref("github", "home/repo", "12"), Ref("github", "home/repo", "15")),
+            (),
+        ),
+        ("Depends on: #12 — retry 3 times.", "depends", (Ref("github", "home/repo", "12"),), ()),
+        (
+            "Depends on: #12 (see #34, #56)",
+            "depends",
+            (
+                Ref("github", "home/repo", "12"),
+                Ref("github", "home/repo", "34"),
+                Ref("github", "home/repo", "56"),
+            ),
+            (),
+        ),
+        ("Blocked by 2 days of CI outage.", "goal", (), ()),
+    ],
+)
+def test_prose_notes_with_numbers_on_gate_lines_do_not_false_positive(
+    line: str,
+    location: str,
+    expected_deps: tuple[Ref, ...],
+    expected_conflicts: tuple[Ref, ...],
+) -> None:
+    if location == "depends":
+        body = BUG_DRAFT.replace("Depends on: none", line)
+    elif location == "goal":
+        body = BUG_DRAFT.replace("## Goal\n", f"## Goal\n{line}\n", 1)
+    else:
+        body = f"{line}\n{BUG_DRAFT}"
+
+    res = preview_ticket(body, repo="home/repo")
+    gates = parse_gate_lines(body, "home/repo")
+    assert res.ok is True, f"unexpected defects for {line!r}: {res.defects}"
+    assert res.defects == ()
+    assert res.dependencies == expected_deps == tuple(sorted(gates.blocked_by, key=Ref.sort_key))
+    assert res.conflicts == expected_conflicts == tuple(sorted(gates.conflicts_with, key=Ref.sort_key))
+
+
+def test_prefixed_bad_ref_alongside_prose_number_flags_only_bad_ref() -> None:
+    body = BUG_DRAFT.replace("## Goal\n", "## Goal\nBlocked by #12, PR 34 for 2 days.\n", 1)
+    res = preview_ticket(body, repo="home/repo")
+    assert res.ok is False
+    assert [(d.code, d.field, d.value) for d in res.defects] == [("bad-reference", "Blocked by", "PR 34")]

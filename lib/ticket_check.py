@@ -75,9 +75,9 @@ _HEADER_LINE = re.compile(
 )
 _WRAPPED_EMPHASIS = re.compile(r"^(\*\*|__)(?P<inner>.+)\1$")
 _STANDALONE_NONE = re.compile(r"^[`'\"]?none[`'\"]?\.?$", re.IGNORECASE)
-_NONE_WORD = re.compile(r"\bnone\b", re.IGNORECASE)
 _LINEAR_KEY = re.compile(r"\b[A-Z][A-Z0-9]*-\d+\b")
-_URL_CANDIDATE = re.compile(r"https?://[^\s,;()\[\]<>`'\"]+", re.IGNORECASE)
+_URL_BODY = r"https?://[^\s,;()\[\]<>`'\"]+"
+_URL_CANDIDATE = re.compile(_URL_BODY, re.IGNORECASE)
 _URL_TRAIL = ".:!?*_~"
 _GH_ISSUE_URL_PREFIX = re.compile(
     r"^https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/",
@@ -92,23 +92,46 @@ _LINEAR_ISSUE_URL = re.compile(
     re.IGNORECASE,
 )
 _MD_LINK = re.compile(
-    r"\[(?P<label>[^\]\n]*)\]\(\s*<?(?P<url>https?://[^\s,;()\[\]<>`'\"]+)>?"
+    rf"\[(?P<label>[^\]\n]*)\]\(\s*<?(?P<url>{_URL_BODY})>?"
     r"(?:\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\s*\)",
+    re.IGNORECASE,
+)
+_GATE_ENTRY_PART = re.compile(
+    rf"{_MD_LINK.pattern}"
+    r"|\([^()\n]*\)"
+    r"|(?P<delim>[,;]+|\s+(?:and|or|&)\s+)",
+    re.IGNORECASE,
+)
+_EDGE_CONJUNCTION = re.compile(
+    r"^(?:(?:and|or|&)\s+)+|(?:\s+(?:and|or|&))+$",
     re.IGNORECASE,
 )
 _VALID_HASH_REF = re.compile(r"^(?:[\w.-]+/[\w.-]+)?#\d{1,18}$")
 _OVERSIZED_HASH_REF = re.compile(r"^(?:[\w.-]+/[\w.-]+)?#\d{19,}$")
-_HASH_ENTRY = re.compile(r"[^\s,;()\[\]]*#[^\s,;()\[\]]*")
+_HASH_ENTRY = re.compile(
+    r"(?:(?:(?:open|draft)\s+)?(?:PRs?|pull\s+requests?|issues?)\s+)?[^\s,;()\[\]]*#[^\s,;()\[\]]*",
+    re.IGNORECASE,
+)
 _SCHEMELESS_REF_URL = re.compile(
     r"^(?:(?:www\.)?(?:github\.com|linear\.app)/|[\w.-]+/[\w.-]+/(?:issues|pull)/)",
     re.IGNORECASE,
 )
-_BARE_NUMBER_REF = re.compile(
+_PREFIXED_NUMBER_REF = re.compile(
     r"(?:^|(?<=[\s,;()\[\]]))[`'\"*_~<]*"
-    r"(?P<ref>(?:(?:PR|pull\s+request|issue)\s+)?(?P<num>\d+))"
-    r"(?=[`'\"*_~>.:!?]*(?:[\s,;()\[\]]|$))",
+    r"(?P<ref>"
+    r"(?:PRs?|pull\s+requests?|issues?)"
+    r"(?:\s*:\s*|\s+|-|(?=\d))"
+    r"(?P<target>\d[^\s,;()\[\]`'\"<>]*"
+    r"(?:\s*(?:-|–|—|/|\.\.)\s*\d[^\s,;()\[\]`'\"<>]*)*)"
+    r")",
     re.IGNORECASE,
 )
+_BARE_NUMBER_RANGE = re.compile(
+    r"^(?:(?:-|–|—|/|\.\.)\s*)?\d+(?:\s*(?:-|–|—|/|\.\.)\s*\d*)*$"
+)
+_BARE_NUMBER_TOKEN = re.compile(r"^\d+(?:(?:-|–|—|/|\.\.)\d*)*$")
+_ENTRY_LEAD = "`'\"*_~<"
+_ENTRY_TRAIL = "`'\"*_~>.:!?"
 _PARENS = re.compile(r"\([^)]*\)")
 _LINE_SUFFIX = re.compile(r":\d+(?:-\d+)?$")
 _URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
@@ -373,6 +396,48 @@ def _normalize_header_name(raw: str) -> str:
     return _HEADER_NAMES[collapsed]
 
 
+def _split_gate_entries(text: str) -> list[str]:
+    entries: list[str] = []
+    pos = 0
+    for match in _GATE_ENTRY_PART.finditer(text):
+        if match.group("delim") is None:
+            continue
+        chunk = _EDGE_CONJUNCTION.sub("", text[pos : match.start()].strip()).strip()
+        if chunk and chunk.lower() not in ("and", "or", "&"):
+            entries.append(chunk)
+        pos = match.end()
+    tail = _EDGE_CONJUNCTION.sub("", text[pos:].strip()).strip()
+    if tail and tail.lower() not in ("and", "or", "&"):
+        entries.append(tail)
+    return entries
+
+
+def _bare_number_tokens(text: str) -> list[str]:
+    cleaned = text.strip().lstrip(_ENTRY_LEAD).rstrip(_ENTRY_TRAIL).strip()
+    if not cleaned:
+        return []
+    if _BARE_NUMBER_RANGE.fullmatch(cleaned):
+        return [cleaned]
+    parts = [part.lstrip(_ENTRY_LEAD).rstrip(_ENTRY_TRAIL) for part in cleaned.split()]
+    if parts and all(_BARE_NUMBER_TOKEN.fullmatch(part) for part in parts):
+        return parts
+    return []
+
+
+def _looks_like_bare_gate_value(value: str) -> bool:
+    if "#" in value or "github.com/" in value.lower():
+        return True
+    stripped_parens = _PARENS.sub(" ", value)
+    if _PREFIXED_NUMBER_REF.search(stripped_parens):
+        return True
+    for raw in re.split(r"[\s,;()\[\]]+", value):
+        token = raw.lstrip(_ENTRY_LEAD).rstrip(_ENTRY_TRAIL)
+        if token and _SCHEMELESS_REF_URL.match(token):
+            return True
+    entries = _split_gate_entries(stripped_parens)
+    return bool(entries) and all(_bare_number_tokens(entry) for entry in entries)
+
+
 def _match_header(line: str) -> tuple[str, bool, str] | None:
     match = _HEADER_LINE.match(line)
     if match is None:
@@ -389,7 +454,7 @@ def _match_header(line: str) -> tuple[str, bool, str] | None:
     if not has_colon:
         if name not in ("Depends on", "Blocked by", "Conflicts with"):
             return None
-        if "#" not in value and "github.com/" not in value.lower():
+        if not _looks_like_bare_gate_value(value):
             return None
     return name, has_colon, value
 
@@ -581,46 +646,78 @@ def _check_gate_references(
         if has_colon:
             _add(url, f"`{field}:` URL `{url}` is not a supported issue or PR reference")
 
+    def _record_number_entry(token: str, target: str) -> None:
+        if target.isdigit():
+            if len(target) > 18:
+                _add(token, f"`{field}:` reference `{token}` exceeds the 18-digit GitHub issue/PR limit")
+            else:
+                _add(
+                    token,
+                    f"`{field}:` entry `{token}` is missing `#` (use `#{target}` or `owner/repo#{target}`)",
+                )
+        else:
+            _add(
+                token,
+                f"`{field}:` entry `{token}` is not a valid `#N` or `owner/repo#N` reference "
+                "(list each issue or PR separately as `#N`)",
+            )
+
     def _replace_md_link(match: re.Match[str]) -> str:
         _record_url(match.group("url"))
         label = match.group("label")
-        return f",{label}," if "#" in label else ","
-
-    without_urls = _MD_LINK.sub(_replace_md_link, masked)
+        return f" {label} " if "#" in label else " "
 
     def _replace_url(match: re.Match[str]) -> str:
         _record_url(match.group(0))
-        return ","
+        return " "
 
-    without_urls = _URL_CANDIDATE.sub(_replace_url, without_urls)
+    def _replace_prefixed_number(match: re.Match[str]) -> str:
+        raw_ref = match.group("ref")
+        raw_target = match.group("target")
+        target = raw_target.rstrip(_ENTRY_TRAIL)
+        trim = len(raw_target) - len(target)
+        token = raw_ref[:-trim] if trim else raw_ref
+        _record_number_entry(token, target)
+        return " "
 
-    for raw in re.split(r"[\s,;()\[\]]+", without_urls):
-        token = raw.lstrip("`'\"<*~").rstrip("`'\">*~.!?:")
-        if not token:
+    saw_none_entry = False
+    for entry in _split_gate_entries(masked):
+        rest = _MD_LINK.sub(_replace_md_link, entry)
+        rest = _URL_CANDIDATE.sub(_replace_url, rest)
+
+        for raw in re.split(r"[\s,;()\[\]]+", rest):
+            token = raw.lstrip("`'\"<*~").rstrip("`'\">*~.!?:")
+            if not token:
+                continue
+            if "#" in token:
+                if _OVERSIZED_HASH_REF.fullmatch(token):
+                    _add(token, f"`{field}:` reference `{token}` exceeds the 18-digit GitHub issue/PR limit")
+                elif not _VALID_HASH_REF.fullmatch(token):
+                    _add(token, f"`{field}:` reference `{token}` is not a valid `#N` or `owner/repo#N` reference")
+            elif _SCHEMELESS_REF_URL.match(token):
+                _add(
+                    token,
+                    f"`{field}:` entry `{token}` is not a valid `#N`, `owner/repo#N`, or `https://` issue/PR URL",
+                )
+
+        remainder = _HASH_ENTRY.sub(" ", _PARENS.sub(" ", rest))
+        if is_linear:
+            remainder = _LINEAR_KEY.sub(" ", remainder)
+        remainder = _PREFIXED_NUMBER_REF.sub(_replace_prefixed_number, remainder)
+
+        cleaned = remainder.strip().lstrip(_ENTRY_LEAD).rstrip(_ENTRY_TRAIL).strip()
+        if cleaned.lower() == "none":
+            saw_none_entry = True
             continue
-        if "#" in token:
-            if _OVERSIZED_HASH_REF.fullmatch(token):
-                _add(token, f"`{field}:` reference `{token}` exceeds the 18-digit GitHub issue/PR limit")
-            elif not _VALID_HASH_REF.fullmatch(token):
-                _add(token, f"`{field}:` reference `{token}` is not a valid `#N` or `owner/repo#N` reference")
-        elif _SCHEMELESS_REF_URL.match(token):
-            _add(
-                token,
-                f"`{field}:` entry `{token}` is not a valid `#N`, `owner/repo#N`, or `https://` issue/PR URL",
-            )
-
-    without_valid_refs = _HASH_ENTRY.sub(",", _PARENS.sub(" ", without_urls))
-    if is_linear:
-        without_valid_refs = _LINEAR_KEY.sub(",", without_valid_refs)
-    for match in _BARE_NUMBER_REF.finditer(without_valid_refs):
-        token = match.group("ref")
-        _add(
-            token,
-            f"`{field}:` entry `{token}` is missing `#` (use `#{match.group('num')}` or `owner/repo#{match.group('num')}`)",
-        )
+        for token in _bare_number_tokens(remainder):
+            if token[0] in "-–—/.":
+                whole = _PARENS.sub(" ", entry).strip().lstrip(_ENTRY_LEAD).rstrip(_ENTRY_TRAIL).strip()
+                _record_number_entry(whole or token, token)
+            else:
+                _record_number_entry(token, token)
 
     has_valid_ref = bool(github_refs(masked, repo)) or (is_linear and bool(_LINEAR_KEY.search(masked)))
-    if has_valid_ref and _NONE_WORD.search(without_valid_refs) and not findings:
+    if has_valid_ref and saw_none_entry and not findings:
         _add("none", f"`{field}:` mixes `none` with issue/PR references")
     if has_colon and not has_valid_ref and not findings:
         _add(
