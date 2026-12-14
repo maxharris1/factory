@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +12,7 @@ import pytest
 from lib.factory_md import QA_PROFILES
 from lib.orch_yml import Intake, OrchConfig, Project
 from lib.project_manifest import ProjectManifest, TrustedSettings, validate_manifest
-from lib.project_profiles import PROFILE_NOTES, PROFILES, render_profile
+from lib.project_profiles import CHECK_PREREQUISITE, PROFILE_NOTES, PROFILES, render_profile
 from lib.project_scaffold import CHECK, SETUP, ScaffoldError, render_skeleton, write_skeleton
 from lib.qa_capabilities import APP_SERVICES, BROWSER, DATASTORE, FIXTURES
 
@@ -39,8 +42,8 @@ def _manifest(qa_profile: str) -> ProjectManifest:
     return result.manifest
 
 
-def _run(root: Path, script: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([root / script], capture_output=True, text=True, timeout=60)
+def _run(root: Path, script: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([root / script], capture_output=True, text=True, timeout=60, env=env)
 
 
 def test_the_registry_offers_the_five_starting_points():
@@ -57,7 +60,7 @@ def test_every_profile_declares_setup_verification_and_fixtures(name):
         assert declared or any(item.startswith(area) for item in profile.unresolved), (name, area)
 
     notes = {item.path: item.text for item in render_profile(_manifest(profile.qa_profiles[0]), name)}[PROFILE_NOTES]
-    for item in (*profile.setup, *profile.verification, *profile.fixtures, *profile.unresolved):
+    for item in (CHECK_PREREQUISITE, *profile.setup, *profile.verification, *profile.fixtures, *profile.unresolved):
         assert f"- {item}\n" in notes
 
 
@@ -93,6 +96,28 @@ def test_the_smoke_example_runs_in_a_disposable_directory(tmp_path, name, qa_pro
     assert check.returncode == 0, check.stdout + check.stderr
     assert "check: factory.md matches base main and tracker github" in check.stdout
     assert check_says in check.stdout
+
+
+@pytest.mark.parametrize("name", sorted(PROFILES))
+def test_setup_refuses_a_python_without_the_pyyaml_the_check_needs(tmp_path, name):
+    write_skeleton(tmp_path / "app", render_profile(_manifest(PROFILES[name].qa_profiles[0]), name))
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", tmp_path / "clean"], check=True, timeout=60)
+    env = {**os.environ, "PATH": f"{tmp_path / 'clean' / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+
+    setup = _run(tmp_path / "app", SETUP, env)
+
+    assert setup.returncode != 0
+    assert "setup: scripts/check.sh needs python3 with PyYAML" in setup.stderr
+
+
+def test_the_web_example_finds_seeded_items_the_page_escapes(tmp_path):
+    write_skeleton(tmp_path, render_profile(_manifest("full-stack"), "web"))
+    (tmp_path / "fixtures" / "items.json").write_text(json.dumps([{"name": "Tea & Coffee"}, {"name": "<b>Bold</b>"}]))
+
+    check = _run(tmp_path, CHECK)
+
+    assert check.returncode == 0, check.stdout + check.stderr
+    assert "smoke: GET / listed 2 seeded items" in check.stdout
 
 
 def test_the_python_example_check_runs_its_unit_tests(tmp_path):

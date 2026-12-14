@@ -13,6 +13,7 @@ from lib.project_scaffold import CHECK, SETUP, ScaffoldError, SkeletonFile, rend
 from lib.qa_capabilities import APP_SERVICES, BROWSER, DATASTORE, FIXTURES
 
 PROFILE_NOTES = "docs/profile.md"
+CHECK_PREREQUISITE = f"python3 with PyYAML is on PATH; `{CHECK}` reads the factory.md front matter with it."
 
 
 @dataclass(frozen=True)
@@ -30,9 +31,12 @@ class Profile:
     check_steps: str = ""
 
 
-_NEEDS_PYTHON = """\
-command -v python3 >/dev/null || { echo "setup: python3 is required" >&2; exit 1; }
-echo "setup: the example uses only the python3 standard library"
+_NEEDS_PYYAML = f"""\
+python3 -c "import yaml" 2>/dev/null || {{ echo "setup: {CHECK} needs python3 with PyYAML" >&2; exit 1; }}
+"""
+
+_STDLIB_ONLY = """\
+echo "setup: the example app uses only the python3 standard library"
 """
 
 _WEB_SERVER = '''\
@@ -78,6 +82,7 @@ _WEB_ITEMS = """\
 """
 
 _WEB_SMOKE = '''\
+import html
 import json
 import sys
 import threading
@@ -98,7 +103,7 @@ try:
         page = response.read().decode()
 finally:
     server.shutdown()
-missing = [item["name"] for item in items if f"<li>{item['name']}</li>" not in page]
+missing = [item["name"] for item in items if f"<li>{html.escape(item['name'])}</li>" not in page]
 if not items or missing:
     sys.exit(f"smoke: GET / is missing seeded items {missing or 'because fixtures/items.json is empty'}")
 print(f"smoke: GET / listed {len(items)} seeded items")
@@ -171,7 +176,7 @@ PROFILES: dict[str, Profile] = {
                 SkeletonFile("fixtures/items.json", _WEB_ITEMS),
                 SkeletonFile("scripts/smoke.py", _WEB_SMOKE),
             ),
-            setup_steps=_NEEDS_PYTHON,
+            setup_steps=_STDLIB_ONLY,
             check_steps="python3 scripts/smoke.py\n",
         ),
         Profile(
@@ -215,7 +220,7 @@ PROFILES: dict[str, Profile] = {
                 SkeletonFile("app/__main__.py", _CLI_MAIN),
                 SkeletonFile("tests/test_cli.py", _CLI_TEST),
             ),
-            setup_steps=_NEEDS_PYTHON,
+            setup_steps=_STDLIB_ONLY,
             check_steps=_CLI_CHECK,
         ),
         Profile(
@@ -245,7 +250,7 @@ def render_profile(manifest: ProjectManifest, name: str, repo: str | None = None
         raise ScaffoldError(
             f"{name} profile needs verification.profile {' or '.join(profile.qa_profiles)}, not {qa_profile}"
         )
-    extra = {SETUP: profile.setup_steps, CHECK: profile.check_steps}
+    extra = {SETUP: _NEEDS_PYYAML + profile.setup_steps, CHECK: profile.check_steps}
     skeleton = tuple(
         SkeletonFile(item.path, item.text + extra[item.path], item.executable) if item.path in extra else item
         for item in render_skeleton(manifest, repo)
@@ -265,7 +270,7 @@ def _notes(profile: Profile, project: str, qa_profile: str) -> str:
         f"- QA capabilities: {capabilities}",
     ]
     for title, items in (
-        ("Setup", profile.setup),
+        ("Setup", (CHECK_PREREQUISITE, *profile.setup)),
         ("Verification", profile.verification),
         ("Fixtures", profile.fixtures),
         ("Unresolved choices", profile.unresolved),
