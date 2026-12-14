@@ -344,20 +344,6 @@ def _tickets(connection: sqlite3.Connection, schema: post_ship.Schema) -> dict[p
     }
 
 
-def _observed(connection: sqlite3.Connection, schema: post_ship.Schema, cutoff: float) -> dict[str, float]:
-    columns = schema.get("feeder_items", set())
-    observed: dict[str, float] = {}
-    for column in ("first_seen_at", "seen_at"):
-        if {"repo", column} <= columns:
-            for repo, at in connection.execute(
-                f"SELECT lower(repo), max(epoch({column})) FROM feeder_items "
-                f"WHERE epoch({column}) <= ? GROUP BY lower(repo)",
-                (cutoff,),
-            ):
-                observed[repo] = max(at, observed.get(repo, at))
-    return observed
-
-
 def _cohort_source(outcome: post_ship.Outcome, overruled: bool, cutoff: float, observed: float) -> str:
     if outcome.regressed:
         return "revert" if outcome.revert else "main-fix" if outcome.main_break else "regression-fix"
@@ -431,22 +417,13 @@ def cohort(db: Path, since: str | None = None, until: str | None = None, cutoff:
             and at <= end
             and (key not in tickets or tickets[key].state not in report_measures.ADMINISTRATIVE)
         }
-        merged_at = {
-            key: next(at for state, at in rows if state == "merged")
-            for key, rows in moves.items()
-            if any(state == "merged" for state, _ in rows)
-        }
-        heads = {
-            key: head
-            for key, head in post_ship.merged_heads(connection, schema).items()
-            if merged_at.get(key, math.inf) <= end
-        }
+        merged_at, heads = report_measures.merged_heads_at(connection, schema, moves, end)
         outcomes = {
             outcome.key: outcome
             for outcome in post_ship.outcomes(connection, schema, all_ships, heads=heads, until=end)
         }
         overruled = _overruled(connection, schema)
-        observed = _observed(connection, schema, end)
+        observed = report_measures.observed_through(connection, schema, end)
         exposures = _exposures(connection, schema, ships)
         qa = _qa_results(connection, ships)
     unknown_exposure = dict.fromkeys(_EXPOSURE, post_ship.UNKNOWN)

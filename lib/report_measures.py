@@ -1,6 +1,7 @@
 import sqlite3
 from bisect import bisect_left
 from collections import Counter
+from datetime import datetime, timezone
 from typing import NamedTuple
 
 from lib import epoch, job_detail, post_ship
@@ -411,11 +412,57 @@ class _Outcome(NamedTuple):
     keys: list[Key]
 
 
-def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWindow()) -> dict[str, object]:
+def merged_heads_at(
+    connection: sqlite3.Connection, schema: Schema, moves: Moves, cutoff: float
+) -> tuple[dict[Key, float], dict[Key, str]]:
+    merged_at = {
+        key: next(at for state, at in rows if state == "merged")
+        for key, rows in moves.items()
+        if any(state == "merged" for state, _ in rows)
+    }
+    heads = {
+        key: head
+        for key, head in post_ship.merged_heads(connection, schema).items()
+        if key in merged_at and merged_at[key] <= cutoff
+    }
+    return merged_at, heads
+
+
+def observed_through(connection: sqlite3.Connection, schema: Schema, cutoff: float) -> dict[str, float]:
+    columns = schema.get("feeder_items", set())
+    observed: dict[str, float] = {}
+    for column in ("first_seen_at", "seen_at"):
+        if {"repo", column} <= columns:
+            for repo, at in connection.execute(
+                f"SELECT lower(repo), max(epoch({column})) FROM feeder_items "
+                f"WHERE epoch({column}) <= ? GROUP BY lower(repo)",
+                (cutoff,),
+            ):
+                observed[repo] = max(at, observed.get(repo, at))
+    return observed
+
+
+def _release_escapes(
+    connection: sqlite3.Connection, schema: Schema, moves: Moves, ships: dict[Key, float], window: MetricWindow
+) -> dict[Key, bool]:
+    cutoff = window.until if window.until is not None else datetime.now(timezone.utc).timestamp()
+    _, heads = merged_heads_at(connection, schema, moves, cutoff)
+    observed = observed_through(connection, schema, cutoff)
+    return {
+        outcome.key: outcome.regressed
+        for outcome in post_ship.outcomes(connection, schema, ships, heads=heads, until=cutoff)
+        if outcome.regressed or (
+            not outcome.undated and observed.get(outcome.key[0], float("-inf")) >= outcome.settled_at
+        )
+    }
+
+
+def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWindow()) -> dict[str, list[dict]]:
     epoch.register(connection)
     schema = snapshot_schema(connection)
     moves = ticket_moves(connection, schema)
     ships = ship_times(moves)
+    escapes = _release_escapes(connection, schema, moves, ships, window) if ships else {}
     states = {key: rows[-1][0] for key, rows in moves.items()} | _current_states(connection, schema)
     attempts = _attempts(connection, schema)
     feeder_issues, work_types, administrative, feeder_split_parents = _feeder_issues(connection, schema)
@@ -480,6 +527,13 @@ def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWi
         at = max(delivered) if status == "delivered" else last
         if not window.contains(at):
             continue
+        escaped = cycle_hours = None
+        if status == "delivered":
+            cycle_hours = (at - min(activity)) / 3600
+            if any(escapes.get(key) for key in delivered_keys):
+                escaped = True
+            elif delivered_keys <= escapes.keys():
+                escaped = False
         decisions = sorted(
             (verdict for key in outcome.keys for verdict in verdicts.get(key, [])), key=lambda verdict: verdict.sequence
         )
@@ -492,6 +546,9 @@ def outcome_work(connection: sqlite3.Connection, window: MetricWindow = MetricWi
         rows.append(
             {
                 "id": name,
+                "at": at,
+                "cycle_hours": cycle_hours,
+                "escaped": escaped,
                 "project": outcome.repo,
                 "work_type": work_types.get((outcome.repo, outcome.root), UNKNOWN),
                 "status": status,
