@@ -203,6 +203,7 @@ class FakeGitHubTracker:
         self.calls: list[tuple[str, str, str]] = []
         self.next_id = {APP: 101, LIB: 201}
         self.tamper = tamper or (lambda stored: stored)
+        self.ready_label: str | None = None
 
     def create_ticket(self, repo, *, title, body, labels=(), program_key):
         external_id = str(self.next_id[repo])
@@ -221,10 +222,10 @@ class FakeGitHubTracker:
         self.calls.append(("read", repo, external_id))
         return self.tamper(self.tickets[repo, external_id])
 
-    def activate_ticket(self, repo, external_id):
+    def activate_ticket(self, repo, external_id, *, label):
         stored = self.tickets[repo, external_id]
         stored = self.tickets[repo, external_id] = replace(
-            stored, labels=(*stored.labels, "factory:ready"), active=True
+            stored, labels=(*stored.labels, self.ready_label or label), active=True
         )
         self.calls.append(("activate", repo, external_id))
         return stored
@@ -356,3 +357,58 @@ def test_preflight_refuses_before_any_tracker_write(drafts, configs, authorizati
     with pytest.raises(PublishError, match=re.escape(message)):
         _stage(drafts, fake, configs, authorization=authorization)
     assert fake.calls == []
+
+
+def test_body_edge_missing_from_graph_is_refused_before_any_write() -> None:
+    fake = FakeGitHubTracker()
+    drafts = (_staged("a", "a.py"), _staged("b", "b.py", body=_body("Depends on: a")))
+    with pytest.raises(PublishError, match=re.escape("b: Depends on line names a, graph has none")):
+        _stage(drafts, fake)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _body("<!-- note --> Depends on: #77, a"),
+        _body("<!-- note --> Depends on: a"),
+        _body("Depends on: a", extra="<!-- x --> Conflicts with: a"),
+    ],
+)
+def test_feeder_visible_header_the_rewriter_cannot_reach_is_refused_before_any_write(body) -> None:
+    fake = FakeGitHubTracker()
+    drafts = (_staged("a", "a.py"), _staged("b", "b.py", depends_on=("a",), body=body))
+    with pytest.raises(PublishError, match="b: "):
+        _stage(drafts, fake)
+    assert fake.calls == []
+
+
+def test_prose_that_starts_like_a_gate_keeps_its_text() -> None:
+    fake = FakeGitHubTracker()
+    prose = "- Conflicts with existing entries are reported to the user."
+    manifest = _stage((_staged("a", "a.py", body=_body("Depends on: none", extra=prose)),), fake)
+    body = fake.tickets[APP, "101"].body
+    assert prose in body
+    assert "Conflicts with: none" not in body
+    assert manifest.activated == ("a",)
+
+
+def test_prior_work_without_tracker_ids_is_refused_before_any_write() -> None:
+    a, b = _staged("a", "a.py"), _staged("b", "b.py", depends_on=("a",))
+    for kwargs in ({"done": ("a",)}, {"in_flight": ("a",)}):
+        fake = FakeGitHubTracker()
+        with pytest.raises(PublishError, match="a: prior work"):
+            _stage((a, b), fake, **kwargs)
+        assert fake.calls == []
+
+
+def test_activation_uses_and_verifies_the_configured_intake_label() -> None:
+    fake = FakeGitHubTracker()
+    manifest = _stage((_staged("a", "a.py"),), fake, intake_labels={APP: "queue:ready"})
+    assert manifest.activated == ("a",)
+    assert "queue:ready" in fake.tickets[APP, "101"].labels
+
+    fake = FakeGitHubTracker()
+    fake.ready_label = "factory:ready"
+    with pytest.raises(ReadbackMismatchError, match="queue:ready"):
+        _stage((_staged("a", "a.py"),), fake, intake_labels={APP: "queue:ready"})
