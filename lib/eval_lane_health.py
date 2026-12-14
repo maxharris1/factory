@@ -10,8 +10,9 @@ fallback starts a new lane instead of rescuing an old one.
 Only attempts of `repo` that started in [since, until) count, whatever the job's
 later fate (active, cancelled, failed, unmerged). An attempt's outcome is its
 latest observation before `until`; observations at or after `until` are ignored,
-so later work cannot improve the frozen result. A missing timestamp, or
-disagreeing observations at the latest instant, make the outcome unknown.
+so later work cannot improve the frozen result. A missing or inconsistent
+timestamp, no observation before `until`, disagreeing observations at the
+latest instant or an unrecognised state make the outcome unknown.
 """
 
 from __future__ import annotations
