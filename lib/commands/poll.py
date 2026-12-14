@@ -15,6 +15,7 @@ from pathlib import Path
 
 from lib import (
     change_classifier,
+    design_contract,
     device_wake,
     disk_wake,
     health,
@@ -28,6 +29,7 @@ from lib import (
 from lib.redact import redact
 from lib.dashboard_push import CHILD_ENV, LivePusher, PollPusher, Spawn, poll_pusher_for, push_timer_tick
 from lib.device_monitor import DeviceMonitor, read_memory
+from lib.design_contract import Resolution
 from lib.dispatch.cycle_clock import CycleClock
 from lib.dispatcher import Dispatcher, PollCycleFailed, PollLoop, ReviewShipper, ShipError
 from lib.feeder import Feeder
@@ -401,6 +403,7 @@ def _runtime(
         ci_pool=source.github.list_runners,
         hold_carry=_hold_carry,
         qa_diff=_qa_diff,
+        qa_targets=_qa_targets,
         moved_head=_moved_head_probe,
         stack_bounds=_stack_bounds_probe,
         retarget_delta=_retarget_delta_probe,
@@ -450,6 +453,13 @@ def _qa_diff(repo: str, base: str, since: str | None, head: str) -> HeadDiff:
         worktrees.work_root(None), repo, heads, worktrees.url_template(None)
     )
     return head_diff(clone, since, head, f"refs/remotes/origin/{base}")
+
+
+def _qa_targets(repo: str, head: str, manifests: tuple[str, ...]) -> tuple[Resolution, ...]:
+    clone = worktrees.fetched_clone(
+        worktrees.work_root(None), repo, (head,), worktrees.url_template(None)
+    )
+    return tuple(design_contract.resolve_at(clone, head, path) for path in manifests)
 
 
 def _hold_carry(repo: str, base: str, approved: str, head: str) -> MergeUpdate:

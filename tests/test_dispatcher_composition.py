@@ -536,21 +536,26 @@ def no_diff(repo: str, base: str, since: str | None, head: str) -> HeadDiff:
     raise AssertionError("the wiring test reads no diff")
 
 
+def no_targets(repo: str, head: str, manifests: tuple[str, ...]) -> tuple:
+    raise AssertionError("the wiring test resolves no targets")
+
+
 def test_the_qa_coordinator_is_a_collaborator_that_reaches_the_dispatcher_only_through_its_port(
     tmp_path: Path,
 ) -> None:
-    dispatcher = Harness(tmp_path, None, qa_diff=no_diff).dispatcher
+    dispatcher = Harness(tmp_path, None, qa_diff=no_diff, qa_targets=no_targets).dispatcher
     assert type(dispatcher.qa) is QaCoordinator
     assert dispatcher.qa.port is dispatcher
     assert dispatcher.qa.qa_diff is no_diff
+    assert dispatcher.qa.qa_targets is no_targets
     assert QaCoordinator not in Dispatcher.__mro__
     assert [base for base in Dispatcher.__mro__ if base.__module__ == qa.__name__] == []
     assert isinstance(dispatcher, QaPort)
 
     signature = inspect.signature(QaCoordinator.__init__, eval_str=True)
     fields = list(signature.parameters.values())[1:]
-    assert [field.name for field in fields] == ["queue", "connect", "qa_diff", "port"]
-    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * 4
+    assert [field.name for field in fields] == ["queue", "connect", "qa_diff", "qa_targets", "port"]
+    assert [field.kind for field in fields] == [inspect.Parameter.KEYWORD_ONLY] * 5
     assert all(field.annotation is not inspect.Parameter.empty for field in fields)
     assert signature.parameters["port"].annotation is QaPort
 

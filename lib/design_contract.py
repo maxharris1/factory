@@ -8,10 +8,14 @@ size and the manifest's `surface` places it in the still.
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import stat
 import struct
-from collections.abc import Mapping
+import subprocess
+import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -376,3 +380,110 @@ def resolve(manifest: Mapping, root: Path) -> Resolution:
         gaps.extend(board.gaps)
     return Resolution(tuple(targets), tuple(gaps), withheld)
 
+
+
+# Read-only and offline: no transport, no user or system config, literal paths.
+_GIT_ENV = {
+    "GIT_ALLOW_PROTOCOL": "",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_LITERAL_PATHSPECS": "1",
+}
+
+
+def _git(clone: Path, *args: str) -> bytes | None:
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(clone), *args],
+            capture_output=True, timeout=30, env={**os.environ, **_GIT_ENV}, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _repo_path(rel: str) -> bool:
+    return (
+        bool(rel)
+        and not rel.startswith(("/", "-"))
+        and not any(c in rel for c in "\\\0")
+        and ".." not in rel.split("/")
+        and not _is_link(rel)
+    )
+
+
+def _blob_at(clone: Path, commit: str, rel: str) -> bytes | None:
+    """A regular file's bytes at `commit`; a tree, symlink or submodule reads as absent."""
+    listing = _git(clone, "ls-tree", "-z", commit, "--", rel)
+    if not listing:
+        return None
+    meta, _, name = listing.split(b"\0", 1)[0].partition(b"\t")
+    mode, kind, oid = meta.split(b" ")
+    if kind != b"blob" or mode not in (b"100644", b"100755") or name != rel.encode():
+        return None
+    return _git(clone, "cat-file", "blob", oid.decode())
+
+
+def _unresolved(kind: GapKind, board: str, detail: str) -> Resolution:
+    return Resolution((), (Gap(kind, board, None, None, _scrub_text(detail, frozenset(), every_link=True)),))
+
+
+def resolve_at(clone: Path, revision: str, manifest_path: str) -> Resolution:
+    if not _repo_path(manifest_path):
+        return _unresolved("inaccessible", manifest_path, f"{manifest_path} is not a path inside the repository")
+    found = None if revision.startswith("-") else _git(clone, "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}")
+    if not found:
+        return _unresolved("inaccessible", manifest_path, f"revision {revision} is not in the clone")
+    commit = found.decode().strip()
+    raw = _blob_at(clone, commit, manifest_path)
+    if raw is None:
+        return _unresolved("missing", manifest_path, f"{manifest_path} does not exist at {revision}")
+    try:
+        manifest = json.loads(raw)
+    except ValueError:
+        return _unresolved("invalid", manifest_path, f"{manifest_path} is not JSON")
+    if not isinstance(manifest, Mapping):
+        return _unresolved("invalid", manifest_path, f"{manifest_path} is not a JSON object")
+    boards = [b for b in manifest.get("boards") or () if isinstance(b, Mapping)]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for spec in _asset_specs(boards):
+            rel = str(spec.get("path") or "")
+            if _repo_path(rel) and (data := _blob_at(clone, commit, rel)) is not None:
+                try:
+                    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (root / rel).write_bytes(data)
+                except OSError:
+                    continue
+        return resolve(manifest, root)
+
+
+def bind(resolutions: Sequence[Resolution], board: str, state: str) -> dict:
+    """The approved target for one board state, else why it is unavailable.
+
+    The first resolution naming `board` decides; with none, manifest-level gaps explain the absence.
+    """
+    records = [r.record() for r in resolutions]
+    record = next(
+        (rec for rec in records if any(item["board"] == board for item in rec["targets"] + rec["gaps"])),
+        None,
+    )
+    if record is None:
+        gaps = [g for rec in records if not rec["targets"] for g in rec["gaps"] if g["state"] is None and g["role"] is None]
+        missing = f"no approved target manifest names board {board}"
+    else:
+        for target in record["targets"]:
+            if (target["board"], target["state"]) == (board, state):
+                return {**target, "assets": [a for a in target["assets"] if "url" not in a]}
+        board_has_targets = any(t["board"] == board for t in record["targets"])
+        gaps = [
+            g for g in record["gaps"]
+            if g["board"] == board and (g["state"] == state or (g["state"] is None and not board_has_targets))
+        ]
+        missing = f"unknown state {board}/{state}"
+    return {
+        "board": board,
+        "state": state,
+        "unavailable": gaps or [{"kind": "missing", "board": board, "state": state, "role": None, "detail": missing}],
+    }
