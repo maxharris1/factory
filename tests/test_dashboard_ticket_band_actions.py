@@ -49,13 +49,8 @@ def _held_snapshot(tmp_path: Path) -> dict:
     lane.seed_held_qa(queue, run, time.time())
     config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
     return dashboard_cli.collect(
-        run / "orch.db",
-        now=time.time(),
-        evals_dir=run / "evals",
-        refresh_seconds=config.refresh_seconds,
-        job_states=job_states,
-        poll_seconds=poll_seconds,
-        orch=orch,
+        run / "orch.db", now=time.time(), evals_dir=run / "evals",
+        refresh_seconds=config.refresh_seconds, job_states=job_states, poll_seconds=poll_seconds, orch=orch,
     )
 
 
@@ -64,9 +59,8 @@ def _run_band(
 ) -> dict:
     assert 'data-page="story"' in render_pages(snapshot)["ticket.html"]
     script = render_static_assets(snapshot)["app.js"]
-    out = run_harness(
-        tmp_path, BAND_HARNESS, script, snapshot, "story", STORY_IDS, actions or [], query, tickets_json(snapshot), api
-    )
+    out = run_harness(tmp_path, BAND_HARNESS, script, snapshot, "story", STORY_IDS, actions or [],
+                      query, tickets_json(snapshot), api)
     assert out["tickets"] >= 1
     return out
 
@@ -87,10 +81,7 @@ def _row_whens(panel_html: str) -> list[str]:
 
 
 def _buttons(panel_html: str) -> list[tuple[str, str]]:
-    return [
-        (attrs, _text(label))
-        for attrs, label in re.findall(r"<button([^>]*)>(.*?)</button>", panel_html, re.S)
-    ]
+    return [(a, _text(label)) for a, label in re.findall(r"<button([^>]*)>(.*?)</button>", panel_html, re.S)]
 
 
 @needs_node
@@ -100,49 +91,31 @@ def test_waiting_sentence_is_clickable_and_opens_action_rows_with_no_card_grid(t
     band_closed = _band_html(closed)
     say = re.search(
         r'<button class="tb-say tb-wait" type="button" data-band="next" aria-expanded="(\w+)">(.*?)</button>',
-        band_closed,
-        re.S,
-    )
+        band_closed, re.S)
     assert say, band_closed
-    assert say.group(1) == "false"
-    assert _text(say.group(2)).startswith("Waiting on you")
+    assert say.group(1) == "false" and _text(say.group(2)).startswith("Waiting on you")
     assert "what can happen next" in band_closed and "your call" in band_closed
-    is_open, _ = _next_panel(closed)
-    assert not is_open
+    assert not _next_panel(closed)[0]
 
-    opened = _run_band(
-        tmp_path / "opened",
-        snap,
-        _query(HELD_ADDRESS),
-        [["click", {"cls": "tb-wait"}]],
-    )["html"]["storyview"]
+    opened = _run_band(tmp_path / "opened", snap, _query(HELD_ADDRESS), [["click", {"cls": "tb-wait"}]])["html"]["storyview"]
     band_open = _band_html(opened)
     assert 'class="tb-say tb-wait" type="button" data-band="next" aria-expanded="true"' in band_open
     assert 'class="tb-fact tb-toggle" data-band="next" type="button" aria-expanded="true"' in band_open
     is_open, panel = _next_panel(opened)
-    assert is_open
-    assert 'class="jd-next"' not in panel
-    assert 'class="tb-next"' in panel
+    assert is_open and 'class="jd-next"' not in panel and 'class="tb-next"' in panel
     whens = _row_whens(panel)
     assert whens and all(w.startswith("If ") for w in whens), whens
-    labels = [label for _, label in _buttons(panel)]
-    assert labels == ["Merge OK", "Request changes…", "Re-run QA", "Close", "Hand off"]
+    assert [label for _, label in _buttons(panel)] == ["Merge OK", "Request changes…", "Re-run QA", "Close", "Hand off"]
 
 
 @needs_node
 def test_signed_out_shows_rows_and_no_buttons(tmp_path: Path) -> None:
     snap = _held_snapshot(tmp_path)
-    out = _run_band(
-        tmp_path,
-        snap,
-        _query(HELD_ADDRESS),
-        [["click", {"cls": "tb-wait"}]],
-        api={"/api/session": {"status": 200, "body": {"signed_in": False}}},
-    )["html"]["storyview"]
+    out = _run_band(tmp_path, snap, _query(HELD_ADDRESS), [["click", {"cls": "tb-wait"}]],
+                    api={"/api/session": {"status": 200, "body": {"signed_in": False}}})["html"]["storyview"]
     is_open, panel = _next_panel(out)
-    assert is_open
     whens = _row_whens(panel)
-    assert whens and all(w.startswith("If ") for w in whens), whens
+    assert is_open and whens and all(w.startswith("If ") for w in whens), whens
     assert _buttons(panel) == []
 
 
@@ -152,94 +125,44 @@ def test_merge_ok_reads_head_posts_act_and_resets_when_wait_clears(tmp_path: Pat
     cleared = copy.deepcopy(snap["tickets"])
     for row in cleared:
         if row["ticket_id"] == "7":
-            row["wait"] = None
-            row["actions"] = []
-            row["state"] = "merge-queue"
-    out = _run_band(
-        tmp_path / "act",
-        snap,
-        _query(HELD_ADDRESS),
-        [
-            ["click", {"cls": "tb-wait"}],
-            ["settle", None],
-            ["click", {"button": "Merge OK"}],
-            ["settle", None],
-        ],
-        api={
-            "/api/head": [
-                {"status": 200, "body": {"head": HEAD_SHA}},
-                {"status": 200, "body": {"head": MOVED_SHA}},
-            ],
-            "/api/act": {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-1"}},
-        },
-    )
+            row.update({"wait": None, "actions": [], "state": "merge-queue"})
+    acts = [["click", {"cls": "tb-wait"}], ["settle", None], ["click", {"button": "Merge OK"}], ["settle", None]]
+    posted = {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-1"}}
+    out = _run_band(tmp_path / "act", snap, _query(HELD_ADDRESS), acts, api={
+        "/api/head": [{"status": 200, "body": {"head": HEAD_SHA}}, {"status": 200, "body": {"head": MOVED_SHA}}],
+        "/api/act": posted})
     posts = [s for s in out["steps"] if "post" in s]
     assert [p["path"] for p in posts] == ["/api/head", "/api/act"]
     assert posts[0]["post"] == {"repo": "maxharris1/factory", "pr": 7}
-    assert posts[1]["post"] == {
-        "repo": "maxharris1/factory",
-        "ticket_id": "7",
-        "action": "ok",
-        "expect_state": "awaiting-ok",
-        "expect_why": "visual-qa-review",
-        "head": HEAD_SHA,
-    }
+    assert posts[1]["post"] == {"repo": "maxharris1/factory", "ticket_id": "7", "action": "ok",
+                                "expect_state": "awaiting-ok", "expect_why": "visual-qa-review", "head": HEAD_SHA}
     _, panel = _next_panel(out["html"]["storyview"])
     assert f"Your answer is tied to head {HEAD_SHA[:12]}." in panel
     assert "Posted. The factory acts on its next poll" in panel
-    assert "https://github.com/maxharris1/factory/pull/7#issuecomment-1" in panel
+    assert posted["body"]["url"] in panel
 
-    after_poll = _run_band(
-        tmp_path / "poll",
-        snap,
-        _query(HELD_ADDRESS),
-        [
-            ["click", {"cls": "tb-wait"}],
-            ["settle", None],
-            ["click", {"button": "Merge OK"}],
-            ["settle", None],
-            ["poll", {"tickets": cleared}],
-        ],
-        api={
-            "/api/head": {"status": 200, "body": {"head": HEAD_SHA}},
-            "/api/act": {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-1"}},
-        },
-    )
+    after_poll = _run_band(tmp_path / "poll", snap, _query(HELD_ADDRESS), [*acts, ["poll", {"tickets": cleared}]],
+                           api={"/api/head": {"status": 200, "body": {"head": HEAD_SHA}}, "/api/act": posted})
     _, panel_after = _next_panel(after_poll["html"]["storyview"])
-    assert "Posted. The factory acts on its next poll" not in panel_after
-    assert _buttons(panel_after) == []
+    assert "Posted. The factory acts on its next poll" not in panel_after and _buttons(panel_after) == []
 
 
 @needs_node
 def test_request_changes_requires_words_and_posts_with_head(tmp_path: Path) -> None:
     snap = _held_snapshot(tmp_path)
-    out = _run_band(
-        tmp_path,
-        snap,
-        _query(HELD_ADDRESS),
-        [
-            ["click", {"cls": "tb-wait"}],
-            ["settle", None],
-            ["click", {"button": "Request changes…"}],
-            ["click", {"button": "Send"}],
-            ["type", {"target": {"cls": "tb-ask-box"}, "text": "Fix the spacing on the footer."}],
-            ["click", {"button": "Send"}],
-            ["settle", None],
-        ],
-        api={
-            "/api/head": {"status": 200, "body": {"head": HEAD_SHA}},
-            "/api/act": {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-2"}},
-        },
-    )
+    out = _run_band(tmp_path, snap, _query(HELD_ADDRESS), [
+        ["click", {"cls": "tb-wait"}], ["settle", None], ["click", {"button": "Request changes…"}],
+        ["click", {"button": "Send"}], ["type", {"target": {"cls": "tb-ask-box"}, "text": "Fix the spacing on the footer."}],
+        ["click", {"button": "Send"}], ["settle", None],
+    ], api={"/api/head": {"status": 200, "body": {"head": HEAD_SHA}},
+            "/api/act": {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-2"}}})
     assert any(s.get("click") == {"button": "Send"} and s.get("disabled") for s in out["steps"])
     posts = [s for s in out["steps"] if "post" in s]
     assert [p["path"] for p in posts] == ["/api/head", "/api/act"]
-    assert posts[1]["post"]["action"] == "request-changes"
+    assert posts[1]["post"]["action"] == "request-changes" and posts[1]["post"]["head"] == HEAD_SHA
     assert posts[1]["post"]["words"] == "Fix the spacing on the footer."
-    assert posts[1]["post"]["head"] == HEAD_SHA
     _, panel = _next_panel(out["html"]["storyview"])
-    assert "tb-ask-box" not in panel
-    assert "Posted. The factory acts on its next poll" in panel
+    assert "tb-ask-box" not in panel and "Posted. The factory acts on its next poll" in panel
 
 
 @needs_node
@@ -247,36 +170,20 @@ def test_visual_qa_band_reads_qa_run_head_and_disables_on_head_changed(tmp_path:
     snap = _held_snapshot(tmp_path)
     ticket = next(row for row in snap["tickets"] if row["ticket_id"] == "7")
     run_id = "".join(ticket["visual_qa"]["run"])
-    out = _run_band(
-        tmp_path,
-        snap,
-        _query(HELD_ADDRESS),
-        [
-            ["click", {"cls": "tb-wait"}],
-            ["settle", None],
-            ["click", {"button": "Re-run QA"}],
-            ["settle", None],
-            ["click", {"button": "Merge OK"}],
-            ["click", {"button": "Request changes…"}],
-            ["click", {"button": "Re-run QA"}],
-            ["settle", None],
-        ],
-        api={
-            "/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "x", "qa_detail": True}},
-            f"/api/qa/runs/{run_id}": {
-                "status": 200,
-                "body": {"run_id": run_id, "state": "reported", "head_parts": [HEAD_SHA[:20], HEAD_SHA[20:]]},
-            },
-            "/api/head": {"status": 200, "body": {"head": MOVED_SHA}},
-            "/api/act": [
-                {"status": 409, "body": {"error": "head-changed", "head": MOVED_SHA}},
-                {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-3"}},
-            ],
-        },
-    )
+    out = _run_band(tmp_path, snap, _query(HELD_ADDRESS), [
+        ["click", {"cls": "tb-wait"}], ["settle", None], ["click", {"button": "Re-run QA"}], ["settle", None],
+        ["click", {"button": "Merge OK"}], ["click", {"button": "Request changes…"}],
+        ["click", {"button": "Re-run QA"}], ["settle", None],
+    ], api={
+        "/api/session": {"status": 200, "body": {"signed_in": True, "login": "max", "csrf": "x", "qa_detail": True}},
+        f"/api/qa/runs/{run_id}": {"status": 200, "body": {"run_id": run_id, "state": "reported",
+                                                           "head_parts": [HEAD_SHA[:20], HEAD_SHA[20:]]}},
+        "/api/head": {"status": 200, "body": {"head": MOVED_SHA}},
+        "/api/act": [{"status": 409, "body": {"error": "head-changed", "head": MOVED_SHA}},
+                     {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-3"}}],
+    })
     posts = [s for s in out["steps"] if "post" in s]
-    assert [p["path"] for p in posts] == ["/api/act"]
-    assert posts[0]["post"]["head"] == HEAD_SHA
+    assert [p["path"] for p in posts] == ["/api/act"] and posts[0]["post"]["head"] == HEAD_SHA
     assert "/api/head" not in out["asks"]
     _, panel = _next_panel(out["html"]["storyview"])
     assert "The head moved. Reload to see the new run." in panel
@@ -289,32 +196,18 @@ def test_non_qa_awaiting_ok_requires_review_after_head_changed(tmp_path: Path) -
     snap = _held_snapshot(tmp_path)
     for row in snap["tickets"]:
         if row["ticket_id"] == "7":
-            row["wait"] = {"why": "awaiting-ok"}
-            row["actions"] = ["ok", "close"]
-    out = _run_band(
-        tmp_path,
-        snap,
-        _query(HELD_ADDRESS),
-        [
-            ["click", {"cls": "tb-wait"}],
-            ["settle", None],
-            ["click", {"button": "Merge OK"}],
-            ["settle", None],
-            ["click", {"button": "Merge OK"}],
-            ["settle", None],
-        ],
-        api={
-            "/api/head": {"status": 200, "body": {"head": HEAD_SHA}},
-            "/api/act": [
-                {"status": 409, "body": {"error": "head-changed", "head": MOVED_SHA}},
-                {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-3"}},
-            ],
-        },
-    )
+            row.update({"wait": {"why": "awaiting-ok"}, "actions": ["ok", "close"]})
+    out = _run_band(tmp_path, snap, _query(HELD_ADDRESS), [
+        ["click", {"cls": "tb-wait"}], ["settle", None], ["click", {"button": "Merge OK"}], ["settle", None],
+        ["click", {"button": "Merge OK"}], ["settle", None],
+    ], api={
+        "/api/head": {"status": 200, "body": {"head": HEAD_SHA}},
+        "/api/act": [{"status": 409, "body": {"error": "head-changed", "head": MOVED_SHA}},
+                     {"status": 200, "body": {"url": "https://github.com/maxharris1/factory/pull/7#issuecomment-3"}}],
+    })
     posts = [s for s in out["steps"] if "post" in s]
     assert [p["path"] for p in posts] == ["/api/head", "/api/act", "/api/act"]
-    assert posts[1]["post"]["head"] == HEAD_SHA
-    assert posts[2]["post"]["head"] == MOVED_SHA
+    assert [posts[1]["post"]["head"], posts[2]["post"]["head"]] == [HEAD_SHA, MOVED_SHA]
     _, panel = _next_panel(out["html"]["storyview"])
     assert f"Your answer is tied to head {MOVED_SHA[:12]}." in panel
     assert "Posted. The factory acts on its next poll" in panel
@@ -323,53 +216,31 @@ def test_non_qa_awaiting_ok_requires_review_after_head_changed(tmp_path: Path) -
 @needs_node
 def test_not_approver_refusal_shows_message_and_drops_buttons(tmp_path: Path) -> None:
     snap = _held_snapshot(tmp_path)
-    out = _run_band(
-        tmp_path,
-        snap,
-        _query(HELD_ADDRESS),
-        [
-            ["click", {"cls": "tb-wait"}],
-            ["click", {"button": "Close"}],
-            ["settle", None],
-        ],
-        api={"/api/act": {"status": 403, "body": {"error": "not-approver"}}},
-    )
+    out = _run_band(tmp_path, snap, _query(HELD_ADDRESS),
+                    [["click", {"cls": "tb-wait"}], ["click", {"button": "Close"}], ["settle", None]],
+                    api={"/api/act": {"status": 403, "body": {"error": "not-approver"}}})
     _, panel = _next_panel(out["html"]["storyview"])
     assert "Only the factory's approver can act from the dashboard. Nothing was posted." in _text(panel)
-    assert _buttons(panel) == []
-    assert _row_whens(panel)
+    assert _buttons(panel) == [] and _row_whens(panel)
 
 
 @needs_node
 def test_session_ended_refusal_signs_out_and_drops_buttons(tmp_path: Path) -> None:
     snap = _held_snapshot(tmp_path)
-    out = _run_band(
-        tmp_path,
-        snap,
-        _query(HELD_ADDRESS),
-        [
-            ["click", {"cls": "tb-wait"}],
-            ["click", {"button": "Close"}],
-            ["settle", None],
-        ],
-        api={"/api/act": {"status": 401, "body": {"error": "no-session"}}},
-    )
+    out = _run_band(tmp_path, snap, _query(HELD_ADDRESS),
+                    [["click", {"cls": "tb-wait"}], ["click", {"button": "Close"}], ["settle", None]],
+                    api={"/api/act": {"status": 401, "body": {"error": "no-session"}}})
     _, panel = _next_panel(out["html"]["storyview"])
     assert "Your GitHub sign-in has ended." in _text(panel)
-    assert _buttons(panel) == []
-    assert _row_whens(panel)
+    assert _buttons(panel) == [] and _row_whens(panel)
 
 
 @needs_node
 def test_non_waiting_ticket_keeps_span_sentence_and_renders_rows_without_buttons(tmp_path: Path) -> None:
     snap = _fixture(tmp_path)
     out = _run_band(tmp_path, snap, _query(RUNNING), [["click", {"attr": {"data-band": "next"}}]])["html"]["storyview"]
-    band = _band_html(out)
-    assert '<span class="tb-say">' in band
+    assert '<span class="tb-say">' in _band_html(out)
     is_open, panel = _next_panel(out)
-    assert is_open
-    assert 'class="jd-next"' not in panel
     whens = _row_whens(panel)
-    assert whens and all(w.startswith("If ") for w in whens), whens
-    assert _buttons(panel) == []
-    assert any(to in panel for to in ("ship", "fixing"))
+    assert is_open and 'class="jd-next"' not in panel and whens and all(w.startswith("If ") for w in whens), whens
+    assert _buttons(panel) == [] and any(to in panel for to in ("ship", "fixing"))
