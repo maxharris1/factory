@@ -54,6 +54,7 @@ _BRANCH = re.compile(r"^[A-Za-z0-9._/-]+$")
 _SKILL = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _HARNESS = re.compile(r"^(claude|codex|cursor|gemini)$")
 _UNMAPPED = re.compile(r"^(?:ac-[1-9][0-9]*|expected size|not named)$")
+REQUIREMENT = "requirement "
 _AC = re.compile(r"ac-[1-9][0-9]*")
 _URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 # A PR number as the producers write it: a decimal string (TrackedTicket.pr_number).
@@ -201,7 +202,7 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "source": source,
         "plan_round": plan_round(job.request.detail),
         "plan_title": "Plan" if build else "First plan",
-        "unmapped": unmapped if isinstance(unmapped, str) and _UNMAPPED.fullmatch(unmapped) else None,
+        "unmapped": unmapped if isinstance(unmapped, str) and _unmapped_ok(unmapped) else None,
         "plan_max_lines": (
             context.config.plan_max_lines if context is not None else DEFAULT_PLAN_MAX_LINES
         ),
@@ -223,6 +224,12 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
         "shared_paths": context.config.shared_paths if context is not None else None,
         "stack": _stack(detail.get("stack")),
     }
+
+
+def _unmapped_ok(unmapped: str) -> bool:
+    if not unmapped.startswith(REQUIREMENT):
+        return _UNMAPPED.fullmatch(unmapped) is not None
+    return len(unmapped) > len(REQUIREMENT)
 
 
 def _known_verify_skill_paths(recorded: object, verify: str | None, context: FactoryContext | None) -> set[str] | None:
@@ -627,10 +634,14 @@ def command_code(command: str) -> str:
 
 
 def code_span(text: str) -> str:
-    flat = " ".join(text.split())
-    longest = max((len(run) for run in re.findall(r"`+", flat)), default=0)
+    return exact_code_span(" ".join(text.split()))
+
+
+def exact_code_span(text: str) -> str:
+    """text in a code span that keeps every character, for one-line printable text."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
     ticks = "`" * (longest + 1)
-    return f"{ticks} {flat} {ticks}" if longest else f"{ticks}{flat}{ticks}"
+    return f"{ticks} {text} {ticks}" if longest else f"{ticks}{text}{ticks}"
 
 
 LIVE_SECTION_CUTOFF = datetime(2026, 12, 15, tzinfo=timezone.utc)
