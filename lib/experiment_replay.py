@@ -83,8 +83,29 @@ def as_of_input(record: Mapping[str, object], work: WorkItem) -> AsOfInput:
     )
 
 
-def _mentions(prompt: str, criterion: str) -> bool:
-    return re.search(rf"(?<![\w-]){re.escape(criterion)}(?![\w-])", prompt) is not None
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+
+
+def _instructions(prompt: str, ticket: str) -> str:
+    """prompt without the quoted ticket text and fenced blocks, which are data rather than instructions."""
+    if ticket.strip():
+        prompt = prompt.replace(ticket, "")
+    kept: list[str] = []
+    fence = ""
+    for line in prompt.splitlines():
+        marker = _FENCE.match(line)
+        if not fence:
+            if marker:
+                fence = marker.group(1)
+            else:
+                kept.append(line)
+        elif marker and marker.group(1).startswith(fence) and not line[marker.end():].strip():
+            fence = ""
+    return "\n".join(kept)
+
+
+def _requests_proof(instructions: str, criterion: str) -> bool:
+    return re.search(rf"(?m)^\s*[-*]\s+{re.escape(criterion)}(?![\w-])", instructions) is not None
 
 
 @dataclass(frozen=True)
@@ -127,8 +148,9 @@ def _run_arm(variant: Variant, inputs: AsOfInput, obligations: Sequence[Obligati
             [], [o.name for o in obligations], [f"render-error:{type(error).__name__}"],
         )
     cost = measure_prompt(variant.artifact.name, prompt)
-    missing = [c for c in inputs.criteria if not _mentions(prompt, c)]
-    omitted = [o.name for o in obligations if o.text not in prompt]
+    instructions = _instructions(prompt, inputs.ticket)
+    missing = [c for c in inputs.criteria if not _requests_proof(instructions, c)]
+    omitted = [o.name for o in obligations if o.text not in instructions]
     return ArmResult(
         artifact,
         hashes,

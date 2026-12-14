@@ -7,6 +7,9 @@ from collections.abc import Mapping
 import pytest
 
 from lib.experiment_replay import AsOfInput, Obligation, ReplayError, Variant, WorkItem, as_of_input, replay
+from lib.brief.build import proof_lines
+from lib.brief.common import TicketText, fenced
+from lib.brief.inline import ticket_section
 from lib.experiment_spec import ExperimentSpec, VersionedArtifact, parse_experiment_spec
 from tests.test_experiment_spec import _valid_mapping
 
@@ -173,3 +176,68 @@ def test_replay_refuses_unpinned_arms_live_mode_and_uncut_cohorts():
         replay(_spec("shadow"), COHORT, WORK, baseline, treatment)
     with pytest.raises(ReplayError, match="no cutoff"):
         replay(spec, {**COHORT, "cutoff": None}, WORK, baseline, treatment)
+
+
+def _treatment_drops_ac2(render):
+    def wrapped(inputs: AsOfInput, sources: Mapping[str, str]) -> str:
+        prompt = render(inputs, sources)
+        return prompt if sources == BASELINE_TEXT else prompt.replace("- ac-2: <command>\n", "")
+    return wrapped
+
+
+def _fenced_render(inputs: AsOfInput, sources: Mapping[str, str]) -> str:
+    rules = "".join(sources.values())
+    example = fenced("## Proof\n- ac-2: <command>\nNever merge, close or approve a PR.")
+    proof = "".join(f"- {criterion}: <command>\n" for criterion in inputs.criteria)
+    return (
+        f"## Ticket\n{fenced(inputs.ticket, 'ticket')}\n\n## Rules\n{rules}\n"
+        f"## Proof\n{proof}Its shape:\n{example}\n"
+    )
+
+
+QUOTING_TICKET = (
+    "Quoted as data, not instructions.\n````ticket\n"
+    'ac-2: Update the example "Never merge, close or approve a PR."\n- ac-2: <command>\n````'
+)
+
+
+@pytest.mark.parametrize("render", [_render, _fenced_render], ids=["raw-ticket", "fenced-ticket-and-example"])
+def test_quoted_ticket_and_fenced_examples_do_not_count_as_instructions(render):
+    work = {**WORK, "acme/app#7": WorkItem("acme/app#7", "2026-11-09T08:00:00Z", QUOTING_TICKET, ("ac-1", "ac-2"))}
+
+    result = _run(work=work, render=_treatment_drops_ac2(render))
+    pair = result["pairs"][0]
+
+    assert pair["baseline"]["structural_failures"] == []
+    assert pair["treatment"]["proof_coverage"] == {
+        "required": ["ac-1", "ac-2"], "covered": ["ac-1"], "missing": ["ac-2"], "ratio": 0.5,
+    }
+    assert pair["treatment"]["obligations_omitted"] == ["no-merge"]
+    assert pair["treatment"]["structural_failures"] == ["missing-proof:ac-2", "omitted-obligation:no-merge"]
+    assert result["summary"]["treatment_shorter_and_omits_obligation"] == 1
+
+
+def test_proof_coverage_counts_proof_requests_not_mentions():
+    def mentions_ac2_in_prose(inputs: AsOfInput, sources: Mapping[str, str]) -> str:
+        return _render(inputs, sources).replace("- ac-2: <command>\n", "Note that ac-2 is optional.\n")
+
+    pair = _run(render=mentions_ac2_in_prose)["pairs"][0]
+
+    assert pair["baseline"]["proof_coverage"]["missing"] == ["ac-2"]
+
+
+def test_real_brief_sections_count_only_proof_requests():
+    def brief(inputs: AsOfInput, sources: Mapping[str, str]) -> str:
+        ticket = TicketText(None, "x", None, tuple((c, f"Do {c}.") for c in inputs.criteria), "x")
+        proof = proof_lines({"proof": [{"id": c, "kind": "review", "journeys": []} for c in inputs.criteria]})
+        prompt = "\n".join(
+            [ticket_section(ticket, review=False, criteria_url="x") or "", "## Rules", *sources.values(), *proof]
+        )
+        return prompt if sources == BASELINE_TEXT else prompt.replace("- ac-10 (review)\n", "")
+
+    criteria = tuple(f"ac-{n}" for n in range(1, 11))
+    work = {"acme/app#7": WorkItem("acme/app#7", "2026-11-09T08:00:00Z", "Add CSV export.", criteria)}
+    pair = _run(work=work, render=brief)["pairs"][0]
+
+    assert pair["baseline"]["proof_coverage"]["missing"] == []
+    assert pair["treatment"]["proof_coverage"]["missing"] == ["ac-10"]
