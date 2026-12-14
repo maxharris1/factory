@@ -27,6 +27,10 @@ Mark each claim `behavior:` (seen in code, a run or the live app, with its sourc
 
 Run `validate_manifest` against trusted settings and clear every finding before showing the manifest. A proof journey enters `verification.journeys` only once a feature map holds it. Never write a secret into either.
 
+## Verification rehearsal
+
+Give each project its own path, per pstack's create-verification-skill: a named feature, a reset, a cold launch, the action, a separate read of what persisted checked against a known value, and a negative control env that makes a known-bad build. Run `rehearse` from `lib/project_verification_check.py` at the revision and paste `onboarding_step(receipt)` into Proof journeys: the check, capability gaps and upkeep owner. Only `demonstrated` counts; a setup outage, no negative control, an uncaught control or a foreign receipt does not. A rehearsal cannot register a repo, enable a gate or count as a live delivery.
+
 ## Stop
 
 Stop before any external action: creating a repo, editing orch.yml, filing tickets, labels, publishing, provisioning, or changing the owner's project. List each as an open decision for someone with that authority.

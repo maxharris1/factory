@@ -1,0 +1,218 @@
+"""Rehearse a project's own verification path and record whether it tells a working build from a broken one.
+
+A rehearsal runs the path cold in a fresh workdir, once on the subject and once on a known-bad negative
+control. Only a subject that passes and a control the separate persistence read catches counts as
+demonstrated. A rehearsal is onboarding evidence: it never registers a repository, enables a gate or
+counts as a live delivery (`qa_run` reports it as a manual run that readiness refuses as a pilot).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shlex
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+
+from lib.project_identity import ProjectId, project_id
+from lib.project_readiness import QaRun
+
+CAPABILITIES = ("browser", "cli", "database", "http")
+OUTPUT_LIMIT = 512
+STEP_TIMEOUT = 60
+
+DEMONSTRATED = "demonstrated"
+SETUP_OUTAGE = "setup-outage"
+SUBJECT_FAILED = "subject-failed"
+NO_NEGATIVE_CONTROL = "no-negative-control"
+CONTROL_OUTAGE = "control-outage"
+NOT_DISCRIMINATING = "not-discriminating"
+
+_SETUP_STEPS = frozenset({"reset", "launch"})
+
+
+@dataclass(frozen=True)
+class VerificationPath:
+    project_id: ProjectId
+    revision: str
+    feature: str
+    upkeep_owner: str
+    launch: tuple[str, ...]
+    act: tuple[str, ...]
+    read: tuple[str, ...]
+    expect: str
+    exercises: frozenset[str]
+    inapplicable: frozenset[str]
+    negative_control: Mapping[str, str] | None
+    reset: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        project_id(self.project_id)
+        for field in ("revision", "feature"):
+            if not getattr(self, field).strip():
+                raise ValueError(f"a verification path needs a {field}")
+        if not self.upkeep_owner.strip():
+            raise ValueError("a verification path needs an upkeep owner")
+        for step in ("launch", "act", "read"):
+            if not getattr(self, step):
+                raise ValueError(f"a verification path needs a {step} command")
+        if not self.expect:
+            raise ValueError("a verification path needs an expected output")
+        unknown = (self.exercises | self.inapplicable) - set(CAPABILITIES)
+        if unknown:
+            raise ValueError(f"unknown capability {sorted(unknown)}")
+        both = self.exercises & self.inapplicable
+        if both:
+            raise ValueError(f"{sorted(both)} both exercised and inapplicable")
+
+    def steps(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        named = (("reset", self.reset), ("launch", self.launch), ("act", self.act), ("read", self.read))
+        return tuple((name, argv) for name, argv in named if argv)
+
+
+@dataclass(frozen=True)
+class StepRecord:
+    name: str
+    argv: tuple[str, ...]
+    exit_code: int | None
+    stdout: str
+    stdout_sha256: str
+    stderr: str
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    workdir: str
+    steps: tuple[StepRecord, ...]
+    caught_at: str | None
+
+    @property
+    def passed(self) -> bool:
+        return self.caught_at is None
+
+    @property
+    def setup_outage(self) -> bool:
+        return self.caught_at in _SETUP_STEPS
+
+    @property
+    def read_stdout(self) -> str | None:
+        last = self.steps[-1]
+        return last.stdout.strip() if last.name == "read" else None
+
+
+@dataclass(frozen=True)
+class Receipt:
+    project_id: ProjectId
+    revision: str
+    feature: str
+    status: str
+    check: tuple[str, ...]
+    negative_control: tuple[str, ...]
+    subject: RunRecord
+    control: RunRecord | None
+    gaps: tuple[str, ...]
+    inapplicable: tuple[str, ...]
+    upkeep_owner: str
+
+    @property
+    def demonstrated(self) -> bool:
+        return self.status == DEMONSTRATED
+
+    def qa_run(self, link: str) -> QaRun:
+        return QaRun(
+            link=link,
+            source="manual",
+            result="PASS" if self.demonstrated else "FAIL",
+            configured_lane=False,
+            live_scenarios=False,
+            evidence_stored=True,
+        )
+
+
+def rehearse(path: VerificationPath) -> Receipt:
+    subject = _run(path, {})
+    control = None
+    if subject.setup_outage:
+        status = SETUP_OUTAGE
+    elif not subject.passed:
+        status = SUBJECT_FAILED
+    elif path.negative_control is None:
+        status = NO_NEGATIVE_CONTROL
+    else:
+        control = _run(path, path.negative_control)
+        if control.setup_outage:
+            status = CONTROL_OUTAGE
+        elif control.passed:
+            status = NOT_DISCRIMINATING
+        else:
+            status = DEMONSTRATED
+    return Receipt(
+        project_id=path.project_id,
+        revision=path.revision,
+        feature=path.feature,
+        status=status,
+        check=tuple(shlex.join(argv) for _, argv in path.steps()),
+        negative_control=tuple(f"{key}={value}" for key, value in sorted((path.negative_control or {}).items())),
+        subject=subject,
+        control=control,
+        gaps=tuple(c for c in CAPABILITIES if c not in path.exercises and c not in path.inapplicable),
+        inapplicable=tuple(sorted(path.inapplicable)),
+        upkeep_owner=path.upkeep_owner,
+    )
+
+
+def demonstrated_for(receipts: Iterable[Receipt], project: str, revision: str) -> bool:
+    return any(r.demonstrated and r.project_id == project and r.revision == revision for r in receipts)
+
+
+def onboarding_step(receipt: Receipt) -> str:
+    control = ", ".join(receipt.negative_control) or "none"
+    return "\n".join(
+        (
+            f"Verification rehearsal for {receipt.project_id} at {receipt.revision}: "
+            f"{receipt.feature} {receipt.status}.",
+            f"check (fresh workdir each run): {' && '.join(receipt.check)}; negative control: {control}",
+            f"gaps: {', '.join(receipt.gaps) or 'none'}; inapplicable: {', '.join(receipt.inapplicable) or 'none'}",
+            f"owner: {receipt.upkeep_owner} keeps this path current as the project changes.",
+            "Rehearsal only: it does not register a repository, enable a gate or count as a live delivery.",
+        )
+    )
+
+
+def _run(path: VerificationPath, overlay: Mapping[str, str]) -> RunRecord:
+    workdir = tempfile.mkdtemp(prefix=f"rehearsal-{path.project_id}-")
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": workdir,
+        "TMPDIR": workdir,
+        "LANG": "C.UTF-8",
+        **overlay,
+    }
+    steps: list[StepRecord] = []
+    caught_at = None
+    try:
+        for name, argv in path.steps():
+            record, stdout = _step(name, argv, workdir, env)
+            steps.append(record)
+            if record.exit_code != 0 or (name == "read" and stdout.strip() != path.expect):
+                caught_at = name
+                break
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    return RunRecord(workdir, tuple(steps), caught_at)
+
+
+def _step(name: str, argv: tuple[str, ...], workdir: str, env: Mapping[str, str]) -> tuple[StepRecord, str]:
+    try:
+        done = subprocess.run(
+            argv, cwd=workdir, env=dict(env), capture_output=True, text=True, timeout=STEP_TIMEOUT, check=False
+        )
+        exit_code, stdout, stderr = done.returncode, done.stdout, done.stderr
+    except (OSError, subprocess.TimeoutExpired) as error:
+        exit_code, stdout, stderr = None, "", str(error)
+    digest = hashlib.sha256(stdout.encode()).hexdigest()
+    record = StepRecord(name, argv, exit_code, stdout[:OUTPUT_LIMIT], digest, stderr[:OUTPUT_LIMIT])
+    return record, stdout
