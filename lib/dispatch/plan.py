@@ -31,6 +31,7 @@ from lib.factory_md import effective_estimate, padded_estimate, padding_text
 from lib.feeder_gates import FILE_PATH, matches_at_or_under
 from lib.followups import (
     SplitPart,
+    approved_design_refs,
     proposed_split,
     split_comment,
     split_dependencies,
@@ -39,6 +40,7 @@ from lib.followups import (
     split_link_marker,
     split_marker,
     split_parts,
+    unapproved_design_refs,
 )
 from lib.handoff import HandoffError, parse_comment, plan_deletions, plan_estimate
 from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
@@ -103,6 +105,44 @@ def _parent_journeys(ticket: TrackedTicket) -> tuple[Journey, ...]:
     from lib.feeder import parse_intake
 
     return parse_intake(ticket.issue_body or "", ()).journeys
+
+
+def _parent_design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
+    from lib.brief.qa import design_ref_ok
+    from lib.feeder import parse_intake
+    from lib.feeder.template import parse_brief_design_refs
+
+    if ticket.issue_body is not None:
+        raw = parse_intake(ticket.issue_body, ()).design_refs
+    elif ticket.brief_comment is not None:
+        raw = parse_brief_design_refs(ticket.brief_comment.body)
+    else:
+        return ()
+    return approved_design_refs(ref for ref in raw if design_ref_ok(ref))
+
+
+def _render_split_child(
+    ticket: TrackedTicket,
+    *,
+    plan_url: str,
+    comment_id: str,
+    number: int,
+    part: SplitPart,
+    depends_on: tuple[int, ...],
+    journeys: tuple[Journey, ...],
+    design_refs: tuple[str, ...],
+) -> tuple[str, str]:
+    return split_issue(
+        _split_issue_number(ticket),
+        plan_url,
+        comment_id,
+        number,
+        part,
+        _child_risk(ticket, part),
+        depends_on,
+        journeys,
+        design_refs,
+    )
 
 
 _ABBREV = re.compile(r"\b(?:e\.g|i\.e)\.$", re.IGNORECASE)
@@ -781,17 +821,27 @@ def _intake_split(
     if not parts:
         return ()
     journeys = split_journeys(parts, _parent_journeys(ticket))
+    design_refs = _parent_design_refs(ticket)
     children: list[tuple[IntakeTemplate, str]] = []
     for number, part in enumerate(parts, 1):
-        _, body = split_issue(
-            _split_issue_number(ticket),
-            plan_url,
-            comment_id,
-            number,
-            part,
-            _child_risk(ticket, part),
-            (),
-            journeys[number - 1],
+        if unapproved := unapproved_design_refs(part, design_refs):
+            refs = ", ".join(unapproved)
+            print(
+                f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split part {number} rejected: "
+                f"bad-design-ref: unapproved design ref(s): {refs}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return ()
+        _, body = _render_split_child(
+            ticket,
+            plan_url=plan_url,
+            comment_id=comment_id,
+            number=number,
+            part=part,
+            depends_on=(),
+            journeys=journeys[number - 1],
+            design_refs=design_refs,
         )
         child = parse_intake(body, (ticket.intake_label,))
         if child.defects:
@@ -1371,19 +1421,19 @@ class PlanCoordinator:
             if not parts:
                 self._park_rejected_split(ticket, pending, plan_url)
                 return
-            issue = _split_issue_number(ticket)
             numbers: list[int] = []
             journeys = split_journeys(parts, _parent_journeys(ticket))
+            design_refs = _parent_design_refs(ticket)
             for number, (part, depends) in enumerate(zip(parts, split_dependencies(parts)), 1):
-                title, body = split_issue(
-                    issue,
-                    plan_url,
-                    comment_id,
-                    number,
-                    part,
-                    _child_risk(ticket, part),
-                    tuple(numbers[ref - 1] for ref in depends),
-                    journeys[number - 1],
+                title, body = _render_split_child(
+                    ticket,
+                    plan_url=plan_url,
+                    comment_id=comment_id,
+                    number=number,
+                    part=part,
+                    depends_on=tuple(numbers[ref - 1] for ref in depends),
+                    journeys=journeys[number - 1],
+                    design_refs=design_refs,
                 )
                 numbers.append(
                     actions.file_issue(
