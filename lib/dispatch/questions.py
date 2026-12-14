@@ -92,28 +92,35 @@ def _norm_text(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
-def _question_text(line: str, *, classified_only: bool) -> str | None:
+def _question_text(lines: list[str], index: int) -> str | None:
+    """A tagged item, a line with `?`, or a list item with nested options; never fewer."""
+    line = lines[index]
     item = _LIST_ITEM.match(line)
     classified = _CLASSIFIED.fullmatch(item.group(2)) if item else None
     if classified:
         return classified.group(2)
-    if classified_only or "?" not in line:
+    if item and _options_after(lines[index + 1 :], len(item.group(1)))[0]:
+        return item.group(2)
+    if "?" not in line:
         return None
     return item.group(2) if item else line.strip()
 
 
 def _asked_offers(asked: str) -> tuple[_AskedOffer, ...]:
-    """Each question asked, with every line up to the next question as its terms."""
+    """Each question asked; its terms are the lines before the first question plus its own lines."""
     lines = asked.splitlines()
-    classified_only = any(_question_text(line, classified_only=True) for line in lines)
     starts = [
-        (index, text)
-        for index, line in enumerate(lines)
-        if (text := _question_text(line, classified_only=classified_only)) is not None
+        (index, text) for index in range(len(lines)) if (text := _question_text(lines, index)) is not None
     ]
+    if not starts:
+        return ()
     ends = [index for index, _ in starts[1:]] + [len(lines)]
+    shared = tuple(_norm_text(line) for line in lines[: starts[0][0]] if line.strip())
     return tuple(
-        _AskedOffer(_norm_text(text), tuple(_norm_text(line) for line in lines[start:end] if line.strip()))
+        _AskedOffer(
+            _norm_text(text),
+            shared + tuple(_norm_text(line) for line in lines[start:end] if line.strip()),
+        )
         for (start, text), end in zip(starts, ends)
     )
 

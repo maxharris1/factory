@@ -1446,6 +1446,9 @@ DEFAULTED = "- [default-able] Which retention period should we use?\n  {first}\n
 COSTED = "- [product] Should we use cache A?\n  Cost: {cost} a month\n"
 LISTED = "**Questions**\n- Which cache should we use?\n- Which retention period should we use?\n"
 PAIRED_EMPTY = "**Question**\nShould we use cache A or cache B?\n\n**Answer**\n\n"
+UNTAGGED_RETENTION = "- Which retention period should we use?\n"
+RESTATED = "**Restatement**\nCache A will cost {cost}/month.\n**Questions**\n- [product] Should we use cache A?\n"
+NESTED = "- Choose the cache backend:\n  - Cache A\n  - Cache B\n"
 
 
 def _answered(board: Board, job_id: str, question: str, answer: str) -> str:
@@ -1471,8 +1474,27 @@ def _answered(board: Board, job_id: str, question: str, answer: str) -> str:
             DEFAULTED.format(first="- One week", second="Default: Four weeks"),
         ),
         (COSTED.format(cost="$100"), "Yes.\n", COSTED.format(cost="$100,000")),
+        (
+            CACHE_QUESTION.split("\n", 1)[1],
+            "Use Cache A.\n",
+            UNTAGGED_RETENTION + CACHE_QUESTION.split("\n", 1)[1],
+        ),
+        (
+            UNTAGGED_RETENTION + CACHE_QUESTION.split("\n", 1)[1],
+            "Use Cache A.\n",
+            UNTAGGED_RETENTION + CACHE_QUESTION.split("\n", 1)[1],
+        ),
+        (RESTATED.format(cost="$100"), "Yes.\n", RESTATED.format(cost="$100,000")),
     ],
-    ids=["unanswered-sibling", "empty-paired-choice", "moved-default", "changed-cost"],
+    ids=[
+        "unanswered-sibling",
+        "empty-paired-choice",
+        "moved-default",
+        "changed-cost",
+        "added-untagged-question",
+        "unanswered-untagged-question",
+        "changed-restated-cost",
+    ],
 )
 def test_a_reask_without_an_attributable_answer_on_unchanged_terms_waits_on_max(
     tmp_path: Path, question: str, answer: str, reask: str
@@ -1496,8 +1518,10 @@ def test_a_reask_without_an_attributable_answer_on_unchanged_terms_waits_on_max(
         ]).split("\n", 1)[1]),
         (DEFAULTED.format(first="Default: One week", second="- Four weeks"), "Use the default.\n"),
         (COSTED.format(cost="$100"), "Yes.\n"),
+        (RESTATED.format(cost="$100"), "Yes.\n"),
+        (NESTED, "Use Cache A.\n"),
     ],
-    ids=["listed-under-heading", "same-default", "same-cost"],
+    ids=["listed-under-heading", "same-default", "same-cost", "same-restated-cost", "nested-options"],
 )
 def test_a_fully_answered_reask_on_unchanged_terms_is_reused(
     tmp_path: Path, question: str, answer: str
