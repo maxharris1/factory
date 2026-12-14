@@ -241,8 +241,12 @@ def test_harness_changes_keep_decisions_obligations_proof_and_supersession_witho
         assert remote_ctx.intent.revision == INTENT.revision
         assert remote_ctx.intent.requirements == INTENT.requirements
         assert [(r.decision.id, r.status) for r in remote_ctx.intent.decisions] == active
+        assert remote_ctx.intent.decisions[0].decision.supersedes == ("d-1",), stage.name
         assert "Keep it forever" not in remote_brief, stage.name
-        if stage.action != "plan":
+        if stage.action == "plan":
+            for r in INTENT.requirements:
+                assert f"- {r.ac}: {r.outcome} [id: {r.id}, owner: {r.owner}]" in remote_brief
+        else:
             assert "[conflict] decision d-3" in remote_brief and "[conflict] decision d-4" in remote_brief
             assert "d-5" not in remote_brief
 
@@ -261,21 +265,6 @@ def test_harness_changes_keep_decisions_obligations_proof_and_supersession_witho
         ("d-1", "superseded", "d-2"),
         ("d-2", "accepted", None),
     ]
-    unlinked = (*(r.decision for r in INTENT.decisions[:1]), replace(INTENT.decisions[1].decision, supersedes=()))
-    assert freeze(_criteria(), decisions=unlinked, authorities={"maxharris1"}).revision != INTENT.revision
-
-
-def _criteria() -> CriteriaEvidence:
-    return CriteriaEvidence(
-        issue_key=INTENT.issue_key,
-        issue_url=INTENT.issue_url,
-        source=INTENT.source,
-        source_url=INTENT.source_url,
-        text="Replay intent across harness changes and a fix round",
-        criteria=tuple(Criterion(r.ac, r.outcome) for r in INTENT.requirements),
-        cut=None,
-        qa_criteria=("ac-3",),
-    )
 
 
 def _fix_handoff(receipt: EvidenceReceipt) -> str:

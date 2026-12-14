@@ -16,7 +16,7 @@ The dispatcher builds each packet from the frozen intent, the receipts and the i
 ## What the fixture proves
 
 - **No shared transcript.** The decoded packet equals the dispatcher's packet, and the worker's brief has the same bytes as the dispatcher's. The transcript sentinel is absent from every wire payload and every brief.
-- **Decisions and supersession.** Every packet has the same intent revision and requirements. Its active decisions are the accepted `d-2` and the conflicting `d-3` and `d-4`. The superseded answer `d-1` never reaches a packet or brief, and neither does the unauthorized `d-5`. The frozen intent record still keeps `d-1` as superseded by `d-2`. Dropping the `supersedes` link changes the revision, so the revision encodes the supersession.
+- **Decisions and supersession.** Every packet has the same intent revision and requirements. Its active decisions are the accepted `d-2` and the conflicting `d-3` and `d-4`. The superseded answer `d-1` never reaches a packet or brief, and neither does the unauthorized `d-5`. The worker's decoded `d-2` still names its predecessor in `supersedes: d-1`. The dispatcher's frozen intent record keeps the rest: `d-1`'s answer and the reverse ruling that `d-2` supersedes it.
 - **Obligations.** The build packet keeps all three proof obligations, including the QA journey. The fix and verification packets keep open finding `f-1`, the reviewed head and the verdict URL.
 - **Current proof.** The build, review and fix briefs run on three different harnesses but print the same `[valid]` line for the receipt tested at `1111…`.
 - **No stale success.** At verification the head is `2222…`. The receipt tested at `1111…` and an expired receipt both show as `[stale]`, and only the fresh receipt shows as `[valid]`. At merge preparation the handoff validator rejects a passing fix that cites the old-head receipt (`stale-receipt`) or the expired one (`expired-receipt`). It accepts a fix that cites the fresh receipt.
@@ -25,9 +25,9 @@ The dispatcher builds each packet from the frozen intent, the receipts and the i
 ## Unresolved gaps
 
 1. **The brief does not recheck expiry when the worker runs.** A packet sets `stale` when the dispatcher builds it. `evidence_identity_lines` rechecks the head and the intent but not `expires_at`. A receipt that expires between dispatch and the worker's run still shows `[valid]`. The handoff validator still rejects the receipt, so success stays blocked. `test_gap_brief_rechecks_expiry_when_the_worker_runs` is a strict xfail.
-2. **The plan brief renders nothing from the packet except project knowledge.** Open decisions reach build, fix and review briefs but not plan briefs. `test_gap_plan_brief_shows_open_decisions` is a strict xfail.
+2. **The plan brief omits open decisions.** It renders the requirements with their IDs and owners from the packet. Open decisions reach build, fix and review briefs but not plan briefs. `test_gap_plan_brief_shows_open_decisions` is a strict xfail.
 3. **Workers see only open decisions.** Accepted decisions travel in the packet, but no brief prints them. `build_role_context` drops `missing-authority` rulings, so the renderer's `missing-authority` label never appears for a packet.
-4. **Supersession history stays with the dispatcher.** Packets carry only the surviving answer. The record of which decision replaced which exists only in the frozen intent record.
+4. **Supersession history stays with the dispatcher.** Packets carry the surviving decision and its `supersedes` link, not the superseded answer or the reverse ruling. The worker takes the intent revision from the packet without recomputing it, so clearing the link in a packet leaves the revision unchanged.
 5. **Not exercised.** The fixture runs no live harness, `orch job run`, GitHub API or QA journey. It models merge preparation with the handoff-delta validator, not the ship gate in `lib/dispatch/ship.py`. Byte equality holds for one harness's brief. Briefs for different harnesses differ outside the packet-derived lines.
 
 ## Replay
