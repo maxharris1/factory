@@ -221,8 +221,25 @@ def test_knowledge_never_displaces_required_context(facts, knowledge):  # noqa: 
     assert later.fix_delta == base.fix_delta
 
     tight = inject_knowledge(base, **knowledge, max_bytes=len(role_context._encoded(floor)) - 1)
-    assert tight.knowledge is None and tight.omissions == ("knowledge",)
+    assert ids(tight.knowledge) == {REQUIRED.anchor: "required-policy"}
+    assert tight.omissions == ("memory_notes",)
     assert tight.fix_delta == base.fix_delta and tight.intent == base.intent
+
+
+def test_optional_fields_are_shed_before_required_policy(facts, knowledge):  # noqa: F811
+    base = build_role_context("build", facts)
+    filler = role_context.DEFAULT_MAX_BYTES - 100 - len(role_context._encoded(base))
+    base = replace(base, obligations=replace(base.obligations, plan_text="x" * filler))
+    assert len(role_context._encoded(base)) <= role_context.DEFAULT_MAX_BYTES
+
+    for packet in (
+        inject_knowledge(base, **knowledge),
+        role_context.attach_evidence(replace(base, knowledge=select_knowledge("build", **knowledge))),
+    ):
+        assert ids(packet.knowledge) == {REQUIRED.anchor: "required-policy"}
+        assert packet.obligations.plan_text is None and "plan_text" in packet.omissions
+        assert "budget-floor" not in packet.omissions
+        assert len(role_context._encoded(packet)) <= role_context.DEFAULT_MAX_BYTES
 
 
 def test_old_packets_without_knowledge_still_read(facts):  # noqa: F811
@@ -290,7 +307,18 @@ def test_knowledge_metadata_never_truncates_required_reproductions(facts, prefix
         assert json.dumps(role_context.to_record(packet)).count("verify_export_619") == 15
         assert packet.review_target == base.review_target
         assert "open_findings.text" not in packet.omissions
-        assert len(role_context._encoded(packet)) <= role_context.DEFAULT_MAX_BYTES
+        if required:
+            assert ids(packet.knowledge) == {REQUIRED.anchor: "required-policy"}
+            for bot in ("codex", "claude"):
+                brief = render_brief(
+                    brief_job("review", bot, head=HEAD, raw_detail=json.dumps(
+                        {"role_context": role_context.to_record(packet)}
+                    )),
+                    bot=f"{bot}-bot", factory_root=FACTORY_ROOT, context=None, context_note="not configured",
+                )
+                assert REQUIRED.text in brief
+        else:
+            assert len(role_context._encoded(packet)) <= role_context.DEFAULT_MAX_BYTES
 
 
 def test_an_expired_only_hit_falls_back_to_trusted_sources(knowledge, tmp_path):
@@ -382,6 +410,32 @@ def test_the_poller_delivers_indexed_facts_to_every_harness_and_qa(tmp_path, mon
     for brief in _briefs(dispatcher):
         assert PROOF.statement in brief and VERDICT.statement not in brief
         assert "fell back" not in brief
+
+
+def test_the_documented_rebuild_serves_the_poller(tmp_path, monkeypatch, capsys):
+    from lib.knowledge_retrieval import main as knowledge_cli
+    from lib.knowledge_store import KnowledgeStore
+    from lib.project_identity import default_project_id
+
+    dispatcher, database, _reads = _polled_dispatcher(tmp_path, monkeypatch)
+    scope = ClaimScope.for_project(default_project_id(REPO_A), repo_key=REPO_KEY_A)
+    store = KnowledgeStore(database)
+    for claim in (replace(PROOF, scope=scope), replace(VERDICT, scope=scope)):
+        store.record(claim)
+    index = database.with_suffix(".knowledge.sqlite")
+    assert knowledge_cli(["rebuild", "--db", str(database), "--index", str(index)]) == 0
+    assert "0 guidance sections" in capsys.readouterr().out
+    for brief in _briefs(dispatcher):
+        assert PROOF.statement in brief and VERDICT.statement not in brief
+        assert "SQLite WAL locking changes need human review." in brief
+        assert "stale-index" not in brief
+
+
+def test_an_index_with_guidance_at_another_revision_stays_stale(knowledge, tmp_path):
+    index = tmp_path / "mixed.sqlite"
+    old = replace(TRUSTED, revision=replace(TRUSTED.revision, git_sha=SHA_A_OLD))
+    write_index(index, claims=(PROOF, VERDICT), guidance=(old, REQUIRED))
+    assert select_knowledge("build", **dict(knowledge, index_path=index)).fallback == "stale-index"
 
 
 def test_dispatch_applies_the_ticket_scope_to_every_source(tmp_path, knowledge):

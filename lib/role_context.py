@@ -356,13 +356,17 @@ def _guidance_fact(entry: GuidanceEntry, reason: KnowledgeReason) -> KnowledgeFa
     return _fact(entry.anchor, reason, snippet, (entry.anchor,))
 
 
-def _index_is_stale(index_path: Path, repos: set[str], trusted_revisions: Mapping[str, str]) -> bool:
+def _unindexed_guidance(index_path: Path, repos: set[str], trusted_revisions: Mapping[str, str]) -> set[str] | None:
+    """The repos whose guidance the index does not hold, as a claims-only rebuild leaves it,
+    or None when it holds any repo's guidance at a revision other than the trusted one."""
     with closing(sqlite3.connect(f"{index_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
         rows = conn.execute("SELECT DISTINCT repo, lower(revision_sha) FROM docs WHERE kind = 'guidance'").fetchall()
     indexed: dict[str, set[str]] = {}
     for repo, sha in rows:
         indexed.setdefault(repo, set()).add(sha)
-    return any(indexed.get(repo) != {trusted_revisions.get(repo)} for repo in repos)
+    if any(indexed.get(repo, set()) - {trusted_revisions.get(repo)} for repo in repos):
+        return None
+    return {repo for repo in repos if repo not in indexed}
 
 
 def select_knowledge(
@@ -403,12 +407,27 @@ def select_knowledge(
     def fits(candidate: KnowledgeContext) -> bool:
         return len(_encoded(candidate)) <= max_bytes
 
+    def add_trusted(knowledge: KnowledgeContext, entries: Sequence[GuidanceEntry]) -> KnowledgeContext:
+        for entry in entries:
+            fact = _guidance_fact(entry, "trusted-fallback")
+            if fact.ref_id in seen:
+                continue
+            candidate = _with_facts(knowledge, (*knowledge.facts, fact))
+            if fits(candidate):
+                knowledge = candidate
+                seen.add(fact.ref_id)
+            else:
+                knowledge = replace(knowledge, omitted=knowledge.omitted + 1)
+        return knowledge
+
     path = Path(index_path)
     packet = None
+    unindexed: set[str] | None = set()
     fallback: FallbackReason = "no-index"
     if path.exists():
         try:
-            if _index_is_stale(path, {normalize_repo(e.repo) for e in (*trusted, *required)}, revisions):
+            unindexed = _unindexed_guidance(path, {normalize_repo(e.repo) for e in (*trusted, *required)}, revisions)
+            if unindexed is None:
                 fallback = "stale-index"
             else:
                 room = max(0, max_bytes - len(_encoded(knowledge)))
@@ -424,21 +443,11 @@ def select_knowledge(
         selected = (*facts, *(_fact(f.ref_id, "retrieved", f.snippet, f.links) for f in retrieved))
         candidate = replace(_with_facts(knowledge, selected), omitted=packet.omitted)
         if fits(candidate) and (retrieved or not (packet.omitted or packet.stale)):
-            return candidate
+            seen.update(fact.ref_id for fact in retrieved)
+            return add_trusted(candidate, [e for e in trusted if normalize_repo(e.repo) in unindexed])
         fallback = "stale-index" if packet.stale and not (retrieved or packet.omitted) else "budget-overflow"
 
-    knowledge = replace(knowledge, fallback=fallback)
-    for entry in trusted:
-        fact = _guidance_fact(entry, "trusted-fallback")
-        if fact.ref_id in seen:
-            continue
-        candidate = _with_facts(knowledge, (*knowledge.facts, fact))
-        if fits(candidate):
-            knowledge = candidate
-            seen.add(fact.ref_id)
-        else:
-            knowledge = replace(knowledge, omitted=knowledge.omitted + 1)
-    return knowledge
+    return add_trusted(replace(knowledge, fallback=fallback), trusted)
 
 
 def inject_knowledge(context: RoleContext, *, max_bytes: int = DEFAULT_MAX_BYTES, **selection) -> RoleContext:
@@ -494,30 +503,34 @@ def to_record(context: RoleContext) -> dict[str, object]:
     return json.loads(_encoded(context))
 
 
+def _without_knowledge(context: RoleContext) -> RoleContext:
+    omissions = tuple(name for name in context.omissions if name not in ("knowledge", "budget-floor"))
+    return replace(context, knowledge=None, truncated=bool(omissions), omissions=omissions)
+
+
 def _fit_budget(context: RoleContext, max_bytes: int) -> RoleContext:
     def omit(name: str, **changes) -> RoleContext:
         omissions = context.omissions if name in context.omissions else (*context.omissions, name)
         return replace(context, truncated=True, omissions=omissions, **changes)
 
-    def fits() -> bool:
-        return len(_encoded(context)) <= max_bytes
+    def fits(packet: RoleContext | None = None) -> bool:
+        return len(_encoded(packet or context)) <= max_bytes
 
     if fits():
         return context
 
-    knowledge = context.knowledge
-    if knowledge is not None:
-        bare = replace(context, knowledge=None)
-        required = [fact for fact in knowledge.facts if fact.reason == "required-policy"]
-        if len(required) < len(knowledge.facts):
-            omitted = knowledge.omitted + len(knowledge.facts) - len(required)
-            context = omit("knowledge", knowledge=replace(_with_facts(knowledge, required), omitted=omitted))
-            if fits():
-                return context
+    knowledge, bare = context.knowledge, replace(context, knowledge=None)
+    required = [fact for fact in knowledge.facts if fact.reason == "required-policy"] if knowledge else []
+    if knowledge is not None and len(required) < len(knowledge.facts):
+        omitted = knowledge.omitted + len(knowledge.facts) - len(required)
+        context = omit("knowledge", knowledge=replace(_with_facts(knowledge, required), omitted=omitted))
+        if fits():
+            return context
+    if knowledge is not None and not required:
         context = omit("knowledge", knowledge=None)
         if fits():
             return context
-        if len(_encoded(bare)) <= max_bytes:
+        if fits(bare):
             return bare
     if context.planner and context.planner.prior_plan:
         context = omit("prior_plan", planner=replace(context.planner, prior_plan=None))
@@ -548,6 +561,10 @@ def _fit_budget(context: RoleContext, max_bytes: int) -> RoleContext:
     for limit in (160, 0):
         if fits():
             return context
+        if fits(_without_knowledge(context)):
+            if context.knowledge is None:
+                return _without_knowledge(context)
+            break
         target = context.fix_delta or context.review_target
         if target and any(len(f.text) > limit for f in target.open_findings):
             findings = tuple(replace(f, text=f.text[:limit]) for f in target.open_findings)
