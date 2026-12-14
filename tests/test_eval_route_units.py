@@ -1,6 +1,7 @@
 import itertools
 import json
 import random
+from dataclasses import replace
 from typing import Any, cast
 
 import pytest
@@ -788,6 +789,41 @@ def test_explicit_and_implicit_retries_without_attempt_id_include_each_distinct_
         assert report.costs.cost_usd == 2.0
         assert report.units[0].retries == 0
 
+
+
+def _assert_one_fallback_retry(rows: list[RouteRow]) -> None:
+    for perm in itertools.permutations(rows):
+        report = eval_route_units.build(perm)
+        assert report.effective_units == 1
+        unit = report.units[0]
+        assert unit.assigned_route == "A"
+        assert unit.status == "complete"
+        assert report.costs.distinct_attempts == 2
+        assert report.costs.cost_usd == 3.0
+        assert unit.retries == 1
+
+
+def test_fallback_after_identified_assignment_counts_the_failed_attempt():
+    assignment = _route_row(1, at=0, assigned_route="A", status="assigned", attempt_id="a1")
+    failed = _route_row(1, at=1, assigned_route="A", executed_route="A", status="failed", cost_usd=1)
+    fallback = _route_row(1, at=2, assigned_route="B", executed_route="B", fallback=True, status="complete", cost_usd=2)
+
+    _assert_one_fallback_retry([assignment, failed, fallback])
+    _assert_one_fallback_retry([failed, fallback])
+    _assert_one_fallback_retry([assignment, failed, replace(fallback, work_kind="retry")])
+    _assert_one_fallback_retry([assignment, replace(failed, attempt_id="a1"), replace(fallback, attempt_id="b1")])
+    _assert_one_fallback_retry([assignment, failed, fallback, fallback])
+    _assert_one_fallback_retry(
+        [assignment, replace(failed, event_id="e1"), replace(fallback, event_id="e2"), replace(fallback, event_id="e2")]
+    )
+    _assert_one_fallback_retry(
+        [
+            assignment,
+            failed,
+            _route_row(1, at=1.5, assigned_route="B", executed_route="B", fallback=True, status="running"),
+            fallback,
+        ]
+    )
 
 def test_non_executed_rows_with_zero_usage_or_explicit_false_do_not_count_as_executed():
     cancelled = eval_route_units.build([_route_row(1, status="cancelled", executed=False, cost_usd=0)])
