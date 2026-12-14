@@ -21,6 +21,7 @@ from lib.queue import JobCancelledError, JobRequest, QueueError, SQLiteJobQueue
 from tests.fake_docker import Docker
 from tests.handoff_store import serve_job
 from tests.pool_helpers import LOCAL_BOX_MACHINES, pool_claim
+from tests.test_usage_readings import rebased
 
 ROOT = Path(__file__).resolve().parents[1]
 ORCH = ROOT / "bin" / "orch"
@@ -1643,7 +1644,7 @@ probe = "--input-format" in sys.argv
 account = os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "login"))
 json.dump(dict(os.environ), open(os.path.join(here, f"probe-env-{{account}}.json" if probe else "env.json"), "w"))
 if probe:
-    sys.stdout.write(open({str(USAGE / "claude-2.1.322-get_usage.jsonl")!r}).read())
+    sys.stdout.write(open(os.path.join(here, "get_usage.jsonl")).read())
 elif os.path.basename(__file__) == "codex":
     sys.stdout.write(open({str(USAGE / "codex-exec-json.jsonl")!r}).read())
 """
@@ -1652,10 +1653,8 @@ elif os.path.basename(__file__) == "codex":
 def _plant_rollout(home: Path, lines: int | None = None) -> None:
     day = home / "sessions" / "2026" / "11" / "14"
     day.mkdir(parents=True)
-    rollout = (USAGE / "codex-rollout.jsonl").read_text(encoding="utf-8").splitlines(keepends=True)
-    (day / f"rollout-2026-11-14T16-20-00-{ROLLOUT_THREAD}.jsonl").write_text(
-        "".join(rollout[:lines]), encoding="utf-8"
-    )
+    rollout = rebased((USAGE / "codex-rollout.jsonl").read_bytes(), time.time()).splitlines(keepends=True)
+    (day / f"rollout-2026-11-14T16-20-00-{ROLLOUT_THREAD}.jsonl").write_bytes(b"".join(rollout[:lines]))
 
 
 @pytest.mark.parametrize("account", ["placed", "default"])
@@ -1693,6 +1692,9 @@ def test_cli_job_run_runs_a_box_job_as_its_slots_account_and_reads_every_account
     harness.parent.mkdir()
     harness.write_text(ACCOUNT_HARNESS, encoding="utf-8")
     harness.chmod(0o755)
+    (harness.parent / "get_usage.jsonl").write_bytes(
+        rebased((USAGE / "claude-2.1.322-get_usage.jsonl").read_bytes(), time.time())
+    )
     for name in ACCOUNT_HOME.values():
         monkeypatch.delenv(name, raising=False)
     planted = {name: f"planted-{name}" for names in ACCOUNT_TOKENS.values() for name in names}

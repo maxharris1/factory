@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tree view component</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.btn{display:inline-block;padding:6px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.tag{padding:0 7px;border:1px solid #414868;font-size:12px;line-height:1.5;color:#a9b1d6;white-space:nowrap}
+.sg{position:absolute}.rd{background:#4f7a4a}.hot{background:#c0caf5}
+.fh{background:repeating-linear-gradient(90deg,#7aa2f7 0 4px,transparent 4px 8px);animation:fh .8s steps(8) infinite}
+.fv{background:repeating-linear-gradient(180deg,#7aa2f7 0 4px,transparent 4px 8px);animation:fv .8s steps(8) infinite}.fvu{animation-direction:reverse}
+.wh{background:repeating-linear-gradient(90deg,#8b93b8 0 4px,transparent 4px 8px)}.wv{background:repeating-linear-gradient(180deg,#8b93b8 0 4px,transparent 4px 8px)}
+.dh{background:repeating-linear-gradient(90deg,#8b93b8 0 2px,transparent 2px 6px)}.dv{background:repeating-linear-gradient(180deg,#8b93b8 0 2px,transparent 2px 6px)}
+.ah{position:absolute;width:0;height:0;border-left:8px solid #7aa2f7;border-top:5px solid transparent;border-bottom:5px solid transparent}.ahw{border-left-color:#8b93b8}
+@keyframes fh{to{background-position:8px 0}}@keyframes fv{to{background-position:0 8px}}
+@media (prefers-reduced-motion:reduce){.fh,.fv{animation:none}}
+.nd{position:absolute;box-sizing:border-box;display:flex;flex-direction:column;gap:5px;padding:10px 12px;text-align:left;cursor:pointer;font:inherit;color:#c0caf5;overflow:hidden}
+.nd:hover{filter:brightness(1.25)}
+.ti{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font:13px/17px 'Geist',ui-sans-serif,system-ui,sans-serif}
+.tile{position:absolute;box-sizing:border-box;display:block;overflow:hidden;box-shadow:inset 0 0 0 1px rgba(255,255,255,.07);text-decoration:none;color:#c0caf5;cursor:pointer}.tile:hover{filter:brightness(1.2)}
+.chip{flex:none;padding:0 6px;border:1px solid rgba(169,177,214,.4);background:rgba(169,177,214,.09);color:#a9b1d6;font-size:11px;line-height:1.6;font-weight:500}
+</style>
+</helmet>
+<section class="pan" style="color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px">
+<span style="flex: 1 1 300px; font-size: 15px; color: #c0caf5">{{ showing }}</span>
+<sc-if value="{{ canMore }}" hint-placeholder-val="{{ true }}"><button type="button" class="btn" onClick="{{ more }}">◂ One more day back</button></sc-if>
+<sc-if value="{{ canMore }}" hint-placeholder-val="{{ true }}"><button type="button" class="btn" onClick="{{ all }}">◂◂ All the way back</button></sc-if>
+<sc-if value="{{ canFold }}" hint-placeholder-val="{{ false }}"><button type="button" class="btn" onClick="{{ fold }}">Fold the past ▸</button></sc-if>
+<dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import>
+</div>
+<sc-if value="{{ hasTree }}" hint-placeholder-val="{{ true }}">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; margin-top: 8px; font-size: 13px; color: #a9b1d6">
+<span>A tile is a ticket. The strip on top is green when it is done, moving while it is in progress and grey while it waits.</span>
+<span style="display: flex; align-items: center; gap: 8px"><i aria-hidden="true" class="rd" style="width: 28px; height: 2px"></i>the path already done</span>
+<span style="display: flex; align-items: center; gap: 8px"><i aria-hidden="true" class="fh" style="width: 28px; height: 2px"></i>waiting for work in progress</span>
+<span style="display: flex; align-items: center; gap: 8px"><i aria-hidden="true" class="wh" style="width: 28px; height: 2px"></i>waiting for something that is also waiting</span>
+<span style="display: flex; align-items: center; gap: 8px"><i aria-hidden="true" class="dh" style="width: 28px; height: 2px"></i>fixes a review left behind</span>
+</div>
+</sc-if>
+<sc-if value="{{ isEmpty }}" hint-placeholder-val="{{ false }}">
+<div style="margin-top: 12px; padding: 40px 20px; display: flex; flex-direction: column; align-items: center; gap: 8px; background: #1a1b26; box-shadow: 0 0 0 1px rgba(255,255,255,.07); text-align: center">
+<b class="m" style="font-size: 14px">No chains to show</b>
+<span style="max-width: 460px; font-size: 14px; color: #a9b1d6">When a ticket in this project is labelled ready, its chain appears here. Finished chains leave this view the day after they finish; the Table view keeps them.</span>
+</div>
+</sc-if>
+
+<sc-if value="{{ hasTree }}" hint-placeholder-val="{{ true }}">
+<div ref="{{ setSc }}" data-tl-scroll="1" style="overflow-x: auto; margin-top: 12px; background: #1a1b26; box-shadow: 0 0 0 1px rgba(255,255,255,.07)">
+<div style="position: relative; width: {{ W }}px; min-width: 100%; height: {{ H }}px">
+<sc-for list="{{ bands }}" as="b" hint-placeholder-count="4"><div aria-hidden="true" style="position: absolute; left: 0; right: 0; top: {{ b.y }}px; height: {{ b.h }}px; background: {{ b.bg }}"></div></sc-for>
+<div aria-hidden="true" style="position: absolute; left: {{ nowX }}px; top: 0; width: {{ nowW }}px; height: {{ H }}px; background: rgba(122,162,247,.1); box-shadow: inset 1px 0 0 rgba(122,162,247,.45), inset -1px 0 0 rgba(122,162,247,.45)"></div>
+<sc-for list="{{ seps }}" as="v" hint-placeholder-count="1"><i aria-hidden="true" class="sg" style="left: {{ v.x }}px; top: 0; width: 1px; height: {{ H }}px; background: #414868"></i></sc-for>
+<sc-for list="{{ heads }}" as="h" hint-placeholder-count="4"><div style="position: absolute; left: {{ h.x }}px; top: 8px; width: {{ h.w }}px"><div style="position: sticky; left: {{ stick }}px; width: max-content; max-width: 100%; display: flex; align-items: baseline; gap: 10px; white-space: nowrap"><b style="font-size: 14px; letter-spacing: .05em; text-transform: uppercase; color: {{ h.ink }}">{{ h.label }}</b><span style="font-size: 12px; color: #8b93b8; overflow: hidden; text-overflow: ellipsis">{{ h.sub }}</span></div></div></sc-for>
+<sc-for list="{{ segs }}" as="s" hint-placeholder-count="2"><i aria-hidden="true" class="sg {{ s.cls }}" style="left: {{ s.x }}px; top: {{ s.y }}px; width: {{ s.w }}px; height: {{ s.h }}px"></i></sc-for>
+<sc-for list="{{ arrows }}" as="a" hint-placeholder-count="1"><i aria-hidden="true" class="{{ a.cls }}" style="left: {{ a.x }}px; top: {{ a.y }}px"></i></sc-for>
+<sc-for list="{{ caps }}" as="c" hint-placeholder-count="1"><i aria-hidden="true" class="sg" style="left: {{ c.x }}px; top: {{ c.y }}px; width: 10px; height: 10px; background: #9ece6a"></i></sc-for>
+<sc-for list="{{ cards }}" as="n" hint-placeholder-count="6"><a class="tile" href="{{ n.href }}" style="left: {{ n.x }}px; top: {{ n.y }}px; width: {{ n.w }}px; height: {{ n.h }}px; background: {{ n.bg }}; outline: {{ n.outline }}; outline-offset: -1px">
+<sc-if value="{{ n.hasStrip }}" hint-placeholder-val="{{ true }}"><span aria-hidden="true" style="display: block; height: 12px"><dc-import name="PixelStrip" effect="{{ n.fx }}" tint="{{ n.tint }}" still="{{ n.still }}" seed="{{ n.seed }}" strip-height="12" cell="4" hint-size="100%,12px"></dc-import></span></sc-if>
+<span style="position: absolute; left: 0; right: 0; top: 12px; display: flex; flex-direction: column; gap: 4px; padding: 8px 10px 0">
+<span class="m" style="display: flex; align-items: center; gap: 8px; font-size: 12px; line-height: 18px"><sc-if value="{{ n.hasChip }}" hint-placeholder-val="{{ true }}"><span class="chip">{{ n.ty }}</span></sc-if><b style="min-width: 0; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: {{ n.ink }}">{{ n.idText }}</b></span>
+<span class="ti" style="color: {{ n.titleInk }}">{{ n.title }}</span>
+</span>
+</a></sc-for>
+<sc-for list="{{ piles }}" as="n" hint-placeholder-count="2"><button type="button" class="tile" onClick="{{ n.pick }}" style="left: {{ n.x }}px; top: {{ n.y }}px; width: {{ n.w }}px; height: {{ n.h }}px; display: flex; flex-direction: column; justify-content: flex-start; align-items: stretch; padding: 0; border: 0; background: #24283b; box-shadow: 4px 4px 0 -1px #1a1b26, 4px 4px 0 0 #35503a; text-align: left; font: inherit">
+<span aria-hidden="true" style="display: block; height: 12px"><dc-import name="PixelStrip" effect="decay" tint="#9ece6a" still="{{ true }}" seed="3" strip-height="12" cell="4" hint-size="100%,12px"></dc-import></span>
+<span style="position: absolute; left: 0; right: 0; top: 12px; display: flex; flex-direction: column; gap: 4px; padding: 8px 10px 0">
+<span style="display: flex; align-items: baseline; gap: 8px; white-space: nowrap"><b class="m" style="font-size: 22px; line-height: 26px; letter-spacing: -0.03em; color: #9ece6a">{{ n.big }}</b><span style="font-size: 14px; color: #a9b1d6">{{ n.word }}</span></span>
+<span class="m" style="font-size: 12px; color: #7dcfff">{{ n.sub }}</span>
+</span>
+</button></sc-for>
+<sc-for list="{{ bands }}" as="b" hint-placeholder-count="4"><div style="position: absolute; left: 0; right: 0; top: {{ b.y }}px; height: {{ b.capH }}px; pointer-events: none; z-index: 2"><div style="position: sticky; left: 0; box-sizing: border-box; width: {{ b.capW }}px; height: 100%; padding: 12px 14px 0; display: flex; flex-direction: column; gap: 7px; background: {{ b.bg }}; pointer-events: auto">
+<sc-if value="{{ b.wide }}" hint-placeholder-val="{{ true }}">
+<span aria-hidden="true" style="position: absolute; right: 0; top: 0; bottom: 0; width: 1px; background: #414868"></span>
+<span class="ti" style="font-size: 14px; line-height: 18px; font-weight: 600">{{ b.name }} <span style="font-weight: 400; color: #a9b1d6">{{ b.more }}</span></span>
+<span style="display: flex; align-items: center; gap: 8px"><sc-if value="{{ b.hasTy }}" hint-placeholder-val="{{ true }}"><span class="tag">{{ b.ty }}</span></sc-if><span aria-hidden="true" style="flex: 1; display: flex; height: 8px; background: #13141c"><sc-for list="{{ b.bar }}" as="q" hint-placeholder-count="4"><i style="flex: {{ q.n }} 0 0; background: {{ q.bg }}"></i></sc-for></span></span>
+<span style="font-size: 12px; line-height: 16px; color: #a9b1d6">{{ b.summary }}</span>
+</sc-if>
+<sc-if value="{{ b.narrow }}" hint-placeholder-val="{{ false }}">
+<span style="font-size: 14px; line-height: 18px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ b.name }}</span>
+<span style="display: flex; align-items: center; gap: 8px; min-width: 0"><span aria-hidden="true" style="flex: 0 0 72px; display: flex; height: 8px; background: #13141c"><sc-for list="{{ b.bar }}" as="q" hint-placeholder-count="4"><i style="flex: {{ q.n }} 0 0; background: {{ q.bg }}"></i></sc-for></span><span style="min-width: 0; font-size: 12px; line-height: 16px; color: #a9b1d6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ b.summary }}</span></span>
+</sc-if>
+</div></div></sc-for>
+<sc-if value="{{ wide }}" hint-placeholder-val="{{ true }}"><div style="position: absolute; left: 0; right: 0; top: 0; height: 44px; pointer-events: none; z-index: 2"><div style="position: sticky; left: 0; box-sizing: border-box; width: {{ LW }}px; height: 100%; padding: 12px 14px 0; background: #1a1b26; box-shadow: 1px 0 0 #414868"><b class="lab">Chains of tickets</b></div></div></sc-if>
+</div>
+</div>
+</sc-if>
+</section>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"back":{"editor":"enum","options":["0","1","2","3","all"],"default":"0"},"asof":{"editor":"enum","options":["now","filed"],"default":"now"},"scroll":{"editor":"enum","options":["now","start"],"default":"now"},"compact":{"editor":"boolean","default":false},"empty":{"editor":"boolean","default":false},"$preview":{"width":1392,"height":1900}}'>
+class Component extends DCLogic {
+  data() {
+    if (!this._d) this._d = {"days":["12-10","12-11","12-12","12-13"],"chains":[{"id":"live","name":"Mission Control live run and QA view","ty":"Feature","more":0,"tk":[{"id":4435,"t":"Scrub pass-test-output.txt at evidence intake","s":"s","dy":"12-11","ty":"feature"},{"id":4436,"t":"Add head_parts, arm and has_comment to the QA run detail","s":"s","dy":"12-11","ty":"feature"},{"id":4437,"t":"Record a Right / Wrong ruling on a named QA run from the setting…","s":"s","dy":"12-11","ty":"feature"},{"id":4438,"t":"Publish direct, replay and qa_detail flags on /api/session","s":"s","dy":"12-11","ty":"feature"},{"id":4439,"t":"Deliver or reject a queued steer from the session-drawer fixture…","s":"s","dy":"12-11","ty":"feature"},{"id":4440,"t":"Sign per-scenario checkpoint upload links for a QA lane","s":"s","dy":"12-11","ty":"feature"},{"id":4441,"t":"Live_thread.js, one model that turns a job stream into thread rows","s":"s","dy":"12-11","ty":"feature"},{"id":4442,"t":"The ticket band at the top of ticket.html","s":"s","dy":"12-11","ty":"feature"},{"id":4443,"t":"POST /api/qa/runs/<run>/ruling for the approver","s":"s","d":[4437],"dy":"12-11","ty":"feature"},{"id":4444,"t":"Seed a ticket held for visual QA with a full QA run in the sign-…","s":"s","d":[4439],"dy":"12-11","ty":"feature"},{"id":4445,"t":"Tell cloud QA lanes to upload one checkpoint after each scenario","s":"s","d":[4440],"dy":"12-11","ty":"feature"},{"id":4446,"t":"Select a run, QA run or lane by address on ticket.html, with a h…","s":"s","d":[4442],"dy":"12-11","ty":"feature"},{"id":4447,"t":"Turn cloud lane checkpoints into scenario and browser stream eve…","s":"s","d":[4445],"dy":"12-11","ty":"feature"},{"id":4448,"t":"The run view's scrolling thread on the Ticket page","s":"s","d":[4441,4446],"dy":"12-12","ty":"feature"},{"id":4449,"t":"The QA run view: verdict, scenarios and lanes","s":"s","d":[4446,4436,4444],"dy":"12-11","ty":"feature"},{"id":4450,"t":"Publish each lane's feed kind, replay or checkpoints","s":"s","d":[4447,4436],"dy":"12-11","ty":"feature"},{"id":4451,"t":"The run view's header and side rail","s":"s","d":[4448],"dy":"12-12","ty":"feature"},{"id":4452,"t":"Nudge, pause and stop a running job from the run view","s":"s","d":[4448,4439],"dy":"12-12","ty":"feature"},{"id":4453,"t":"The QA run view's proof panel","s":"s","d":[4449,4435],"dy":"12-11","ty":"feature"},{"id":4454,"t":"The QA lane view with browser replay","s":"s","d":[4449,4448],"dy":"12-12","ty":"feature"},{"id":4455,"t":"The Inbox QA card reads the run's detail when it is selected","s":"s","d":[4449,4438],"dy":"12-11","ty":"feature"},{"id":4456,"t":"How a run ended, and what to do next, on an ended run","s":"s","d":[4451,4452],"dy":"12-13","ty":"feature"},{"id":4457,"t":"Sign off a QA hold and rule on the run from the QA run view","s":"s","d":[4453,4443,4438],"dy":"12-12","ty":"feature"},{"id":4458,"t":"The QA lane view for a cloud lane's checkpoints","s":"s","d":[4454,4450],"dy":"12-12","ty":"feature"},{"id":4459,"t":"The ticket band and run view on a phone","s":"s","d":[4456],"dy":"12-13","ty":"feature"},{"id":4460,"t":"The QA run view on a phone","s":"s","d":[4457],"dy":"12-12","ty":"feature"},{"id":4461,"t":"The QA lane views on a phone","s":"s","d":[4458],"dy":"12-12","ty":"feature"},{"id":4462,"t":"Open the Ticket page, not the Session Drawer, from the Floor, Ti…","s":"s","d":[4459,4461,4455,4460],"dy":"12-13","ty":"feature"},{"id":4463,"t":"Journeys for the ticket run view, the QA run view and the QA lan…","s":"s","d":[4462],"dy":"12-13","ty":"docs"},{"id":4464,"t":"Delete the Session Drawer","s":"f","d":[4462,4463],"ty":"refactor"},{"id":4477,"t":"","s":"s","k":"fu","d":[4439],"dy":"12-12","ty":"leftover"},{"id":4495,"t":"","s":"s","k":"fu","d":[4447],"dy":"12-11","ty":"leftover"},{"id":4620,"t":"","s":"s","k":"fu","d":[4454],"dy":"12-12","ty":"leftover"},{"id":4846,"t":"","s":"u","k":"fu","d":[4464],"ty":"leftover"}]},{"id":"poll","name":"Enqueue shadow security scans and kick drain from poll loop","ty":"Feature","more":1,"tk":[{"id":4833,"t":"Enqueue shadow security scans and kick drain from poll loop","s":"f","ty":"feature"},{"id":4834,"t":"Enqueue shadow change classifications and kick drain from poll l…","s":"w","d":[4833],"ty":"feature"}]},{"id":"waive","name":"Owner QA waiver for a QA gate parked in waiting-max, pinned to t…","ty":"Feature","more":0,"tk":[{"id":4762,"t":"Owner QA waiver for a QA gate parked in waiting-max, pinned to t…","s":"f","ty":"feature"},{"id":4845,"t":"","s":"u","k":"fu","d":[4762],"ty":"leftover"}]},{"id":"postship","name":"Detect 7-day fix-forward regressions via pr_number and touches o…","ty":"Bug fix","more":1,"tk":[{"id":4839,"t":"Detect 7-day fix-forward regressions via pr_number and touches o…","s":"s","dy":"12-13","ty":"bug fix"},{"id":4840,"t":"Fix inverted overruled-finding label and mine git fix-forwards","s":"f","d":[4839],"ty":"bug fix"},{"id":4843,"t":"","s":"u","k":"fu","d":[4839],"ty":"leftover"}]},{"id":"model","name":"Model update-from-main (TQ, TU), rebase returns and TR's update retry","ty":"","more":0,"tk":[{"id":2110,"t":"Model update-from-main (TQ, TU), rebase returns and TR's update retry","s":"s","dy":"12-12"},{"id":4746,"t":"","s":"s","k":"fu","d":[2110],"dy":"12-13","ty":"leftover"},{"id":4793,"t":"","s":"f","k":"fu","d":[4746],"ty":"leftover"}]},{"id":"single","name":"Record device_backoff on remote preflight missing-binary errors…","ty":"Bug fix","more":0,"tk":[{"id":4837,"t":"Record device_backoff on remote preflight missing-binary errors…","s":"f","ty":"bug fix"}]},{"id":"replay","name":"Emit call_id and scrubbed detail on replay tool_start and tool_e…","ty":"Feature","more":3,"tk":[{"id":4342,"t":"Emit call_id and scrubbed detail on replay tool_start and tool_e…","s":"s","dy":"12-10","ty":"feature"},{"id":4344,"t":"Emit scrubbed thinking events in normalized replay stream","s":"s","d":[4342],"dy":"12-10","ty":"feature"},{"id":4380,"t":"Record scrubbed browser error messages on browser replay frames","s":"s","dy":"12-10","ty":"feature"},{"id":4383,"t":"Emit scenario start and end markers in local lane replay streams","s":"s","d":[4380],"dy":"12-11","ty":"feature"},{"id":4410,"t":"","s":"u","k":"fu","d":[4383],"ty":"leftover"},{"id":4423,"t":"","s":"s","k":"fu","d":[4383],"dy":"12-12","ty":"leftover"}]},{"id":"steer","name":"Enable live steering for remote Claude jobs via orch steer-run","ty":"Feature","more":3,"tk":[{"id":4343,"t":"Enable live steering for remote Claude jobs via orch steer-run","s":"s","dy":"12-10","ty":"feature"},{"id":4345,"t":"Enable live steering for remote Codex jobs via orch steer-run","s":"s","d":[4343],"dy":"12-10","ty":"feature"},{"id":4378,"t":"Publish ticket spend and active QA lane scenarios and telemetry","s":"s","dy":"12-10","ty":"feature"},{"id":4382,"t":"Record and publish per-job steerable flag on running jobs","s":"s","d":[4378],"dy":"12-10","ty":"feature"},{"id":4361,"t":"","s":"u","k":"fu","d":[4343],"ty":"leftover"},{"id":4376,"t":"","s":"u","k":"fu","d":[4345],"ty":"leftover"},{"id":4397,"t":"","s":"u","k":"fu","d":[4345],"ty":"leftover"}]},{"id":"quality","name":"Compute 7-day and 28-day shipped-work hold rate","ty":"Feature","more":11,"tk":[{"id":4591,"t":"Compute 7-day and 28-day shipped-work hold rate","s":"s","dy":"12-12","ty":"feature"},{"id":4592,"t":"Wire Did shipped work hold measure card on Report","s":"s","d":[4591],"dy":"12-12","ty":"feature"},{"id":4593,"t":"Add 7-day post-ship escape_pct to model_scorecard","s":"s","d":[4591],"dy":"12-12","ty":"feature"},{"id":4594,"t":"Add escaped-defect replay corpus export and scorer CLI","s":"s","d":[4591],"dy":"12-12","ty":"feature"},{"id":4595,"t":"Add sensitive-surface detector and semantic security scan parser","s":"s","dy":"12-12","ty":"feature"},{"id":4596,"t":"Add shadow-mode security_scan config, ledger, and drain CLI","s":"s","d":[4595,4594],"dy":"12-12","ty":"feature"},{"id":4597,"t":"Add nested POLICY.md and Risk & Invariants context loader","s":"s","dy":"12-12","ty":"feature"},{"id":4598,"t":"Add simple LLM Risk, Decisions, and scope-OK classifier core","s":"s","d":[4597],"dy":"12-12","ty":"feature"},{"id":4599,"t":"Add shadow-mode ledger, drain CLI, and hold-comparison report","s":"s","d":[4598,4596],"dy":"12-12","ty":"feature"},{"id":4601,"t":"Hold orch.yml only when TRUST_KEYS differ from base","s":"s","d":[4599],"dy":"12-12","ty":"feature"},{"id":4602,"t":"Add slot capacity utilization and landing-to-prod deploy latency","s":"s","d":[4591],"dy":"12-12","ty":"feature"},{"id":4603,"t":"Wire capacity utilization and landing-to-prod on Report","s":"s","d":[4602,4592],"dy":"12-12","ty":"feature"},{"id":4624,"t":"","s":"s","k":"fu","d":[4591],"dy":"12-12","ty":"leftover"},{"id":4638,"t":"","s":"s","k":"fu","d":[4595],"dy":"12-13","ty":"leftover"},{"id":4640,"t":"","s":"s","k":"fu","d":[4594],"dy":"12-12","ty":"leftover"},{"id":4688,"t":"","s":"s","k":"fu","d":[4596],"dy":"12-12","ty":"leftover"},{"id":4703,"t":"","s":"s","k":"fu","d":[4599],"dy":"12-12","ty":"leftover"},{"id":4732,"t":"","s":"s","k":"fu","d":[4688],"dy":"12-12","ty":"leftover"}]},{"id":"batch","name":"Batch tracked PR reads in one GraphQL call per repo with REST fallback","ty":"","more":0,"tk":[{"id":2118,"t":"Batch tracked PR reads in one GraphQL call per repo with REST fallback","s":"s","dy":"12-12"},{"id":4739,"t":"","s":"s","k":"fu","d":[2118],"dy":"12-12","ty":"leftover"},{"id":4741,"t":"","s":"s","k":"fu","d":[2118],"dy":"12-12","ty":"leftover"},{"id":4782,"t":"","s":"s","k":"fu","d":[4741],"dy":"12-13","ty":"leftover"}]}]};
+    return this._d;
+  }
+  componentDidMount() { this.fix(); }
+  componentDidUpdate() { this.fix(); }
+  fix() {
+    var el = this._sc || (typeof document !== 'undefined' ? document.querySelector('[data-tl-scroll]') : null);
+    if (!el || this._key === this._doneKey) return;
+    el.scrollLeft = this._to || 0;
+    this._doneKey = this._key;
+  }
+
+  /* The same chain on 11 Dec at 2:10 AM ET, minutes after its 30 tickets were filed. */
+  filed(ch) {
+    var started = { 4439: 1, 4436: 1, 4441: 1, 4440: 1, 4438: 1, 4435: 1, 4437: 1 };
+    var tk = ch.tk.filter(function (n) { return n.k !== 'fu'; }).map(function (n) {
+      return { id: n.id, t: n.t, ty: n.ty, d: n.d || [], s: started[n.id] ? 'f' : 'w' };
+    });
+    return { id: ch.id, name: ch.name, ty: ch.ty, more: 0, tk: tk };
+  }
+
+  renderVals() {
+    var self = this, st = this.state || {}, p = this.props, D = this.data();
+    var flag = function (v) { return v === true || v === 'true'; };
+    var compact = flag(p.compact), empty = flag(p.empty);
+    /* every size on the tree, in px. compact is the 390-wide layout */
+    var CW = compact ? 208 : 236, GX = compact ? 28 : 40, PX = CW + GX, NH = 88, PY = 100;
+    var LW = compact ? 0 : 226, X0 = compact ? 12 : LW + 20, HEAD = 50, PAD = 14, CAP = compact ? 62 : 0;
+    var asof = p.asof === 'filed';
+    var days = asof ? [] : D.days;
+    var back = st.back != null ? st.back : (p.back === 'all' ? days.length : Math.min(Number(p.back) || 0, days.length));
+    var DAYNAME = { '12-09': 'Wed 9 Dec', '12-10': 'Thu 10 Dec', '12-11': 'Fri 11 Dec', '12-12': 'Sat 12 Dec', '12-13': 'Sun 13 Dec' };
+    var firstDay = days.length - back;
+    var more = function () { self.setState({ back: Math.min(days.length, back + 1) }); };
+
+    var src = empty ? [] : asof ? [this.filed(D.chains[0])] : D.chains;
+    var rank = function (ch) { var s = ch.tk.map(function (n) { return n.s; }).join(''); return /[fwy]/.test(s) ? 0 : /u/.test(s) ? 1 : 2; };
+    src = src.map(function (ch, i) { return { ch: ch, r: rank(ch), i: i }; }).sort(function (a, b) { return a.r - b.r || a.i - b.i; }).map(function (x) { return x.ch; });
+
+    /* a finished chain stays only while the day it finished is on screen (today always is) */
+    src = src.filter(function (ch) {
+      if (rank(ch) < 2 || asof) return true;
+      var last = '';
+      ch.tk.forEach(function (n) { if (n.dy && n.dy > last) last = n.dy; });
+      return days.indexOf(last) >= Math.min(firstDay, days.length - 1);
+    });
+
+    /* pass 1: which column every ticket belongs in */
+    var maxSub = days.map(function () { return 0; }), K = 1, anyEarly = false, anyJust = false;
+    var plans = src.map(function (ch) {
+      var all = ch.tk, by = {}, kids = {};
+      all.forEach(function (n) { by[n.id] = n; });
+      all.forEach(function (n) { (n.d || []).forEach(function (d) { if (by[d]) (kids[d] = kids[d] || []).push(n.id); }); });
+      var depth = {}, sub = {}, zone = {};
+      var dep = function (n) {
+        if (n.s === 's' || n.s === 'f' || n.s === 'y') return 0;
+        if (depth[n.id] != null) return depth[n.id];
+        var m = 0;
+        (n.d || []).forEach(function (d) { if (by[d]) m = Math.max(m, dep(by[d])); });
+        return (depth[n.id] = m + 1);
+      };
+      var di = function (n) { return days.indexOf(n.dy); };
+      var shown = function (n) { return n.s === 's' && di(n) >= firstDay; };
+      var sb = function (n) {
+        if (sub[n.id] != null) return sub[n.id];
+        var m = -1;
+        (n.d || []).forEach(function (d) { var x = by[d]; if (x && shown(x) && di(x) === di(n)) m = Math.max(m, sb(x)); });
+        return (sub[n.id] = m + 1);
+      };
+      var hidden = 0, hiddenFu = 0, lastDay = '';
+      all.forEach(function (n) {
+        if (n.dy && n.dy > lastDay) lastDay = n.dy;
+        if (n.s === 'f' || n.s === 'y') zone[n.id] = 'now';
+        else if (n.s !== 's') { zone[n.id] = 'a' + dep(n); K = Math.max(K, dep(n)); }
+        else if (shown(n)) { zone[n.id] = 'd' + di(n) + ':' + sb(n); maxSub[di(n)] = Math.max(maxSub[di(n)], sb(n)); }
+        else if (back === 0 && (kids[n.id] || []).some(function (c) { return by[c].s !== 's'; })) { zone[n.id] = 'just'; anyJust = true; }
+        else { zone[n.id] = 'pile'; hidden++; if (n.k === 'fu') hiddenFu++; anyEarly = true; }
+      });
+      return { ch: ch, all: all, by: by, zone: zone, hidden: hidden, hiddenFu: hiddenFu, lastDay: lastDay };
+    });
+
+    /* pass 2: the columns, shared by every chain */
+    var cols = [], colOf = {}, heads = [], seps = [];
+    var add = function (key) { colOf[key] = cols.length; cols.push(key); return X0 + (cols.length - 1) * PX; };
+    if (anyEarly) heads.push({ x: add('early'), w: CW, label: 'Earlier', sub: 'folded away', ink: '#8b93b8' });
+    if (back === 0 && anyJust) heads.push({ x: add('just'), w: CW, label: 'Last done', sub: 'what came right before', ink: '#9ece6a' });
+    for (var d = firstDay; d < days.length; d++) {
+      var n0 = 0;
+      plans.forEach(function (P) { P.all.forEach(function (n) { if (P.zone[n.id].indexOf('d' + d + ':') === 0) n0++; }); });
+      var x0 = 0;
+      for (var s2 = 0; s2 <= maxSub[d]; s2++) { var xx = add('d' + d + ':' + s2); if (!s2) x0 = xx; }
+      heads.push({ x: x0, w: (maxSub[d] + 1) * PX - GX, label: DAYNAME[days[d]] + (d === days.length - 1 ? ' · today' : ''), sub: n0 + ' done', ink: '#9ece6a' });
+      seps.push({ x: x0 - GX / 2 });
+    }
+    var nowX = add('now');
+    heads.push({ x: nowX, w: CW, label: 'Now', sub: 'in progress', ink: '#7aa2f7' });
+    for (var k = 1; k <= K; k++) heads.push({ x: add('a' + k), w: CW, label: k === 1 ? 'Next in line' : k + (k === 2 ? 'nd' : k === 3 ? 'rd' : 'th') + ' in line', sub: k === 1 ? 'waiting on one thing' : k === 2 ? 'waiting on two in a row' : '', ink: '#c0caf5' });
+    var W = X0 + cols.length * PX - GX + 24;
+
+    /* pass 3: rows inside each chain, then draw */
+    var bands = [], cards = [], piles = [], segs = [], arrows = [], caps = [], y = HEAD;
+    var seg = function (x, yy, w, h, cls) { segs.push({ x: x, y: yy, w: w, h: h, cls: cls }); };
+    var line = function (x1, y1, x2, y2, kind) {
+      var H = kind === 'flow' ? 'fh' : kind === 'wait' ? 'wh' : kind === 'fu' ? 'dh' : 'rd';
+      var V = kind === 'flow' ? (y2 < y1 ? 'fv fvu' : 'fv') : kind === 'wait' ? 'wv' : kind === 'fu' ? 'dv' : 'rd';
+      var head = kind === 'flow' || kind === 'wait', end = head ? x2 - 8 : x2, xm = x2 - GX / 2;
+      if (y1 === y2) seg(x1, y1 - 1, end - x1, 2, H);
+      else {
+        seg(x1, y1 - 1, xm - x1, 2, H);
+        seg(xm - 1, Math.min(y1, y2), 2, Math.abs(y2 - y1), V);
+        seg(xm, y2 - 1, end - xm, 2, H);
+      }
+      if (head) arrows.push({ x: end, y: y2 - 5, cls: kind === 'flow' ? 'ah' : 'ah ahw' });
+    };
+    var place = function (order, pile) {
+      order.sort(function (a, b) { return a.ci - b.ci; });
+      var run = function () {
+        var byCol = {};
+        order.forEach(function (o) { (byCol[o.ci] = byCol[o.ci] || []).push(o); });
+        Object.keys(byCol).map(Number).sort(function (a, b) { return a - b; }).forEach(function (ci) {
+          var col = byCol[ci], i = 0;
+          col.forEach(function (o) {
+            var ds = o.deps.filter(function (x) { return x.ci < ci && x.pos != null; });
+            var od = ds.filter(function (x) { return x.n.s !== 's'; });
+            if (od.length && o.n.k !== 'fu') ds = od;
+            if (o.want != null && !ds.length) o.des = o.want;
+            else if (ds.length) { var s = 0; ds.forEach(function (x) { s += x.pos; }); o.des = s / ds.length; }
+            else o.des = i++;
+          });
+          var prev = -1;
+          col.sort(function (a, b) { return Math.round(a.des) - Math.round(b.des) || (a.n.k === 'fu' ? 1 : 0) - (b.n.k === 'fu' ? 1 : 0) || a.des - b.des || a.n.id - b.n.id; })
+            .forEach(function (o) { o.pos = Math.max(Math.round(o.des), prev + 1); prev = o.pos; });
+        });
+      };
+      run();
+      order.forEach(function (o) {
+        var ch = order.filter(function (x) { return x.deps.indexOf(o) >= 0 && x.ci > o.ci && x.n.k !== 'fu'; });
+        if (o.n.s !== 'f' && !o.deps.filter(function (x) { return x.ci < o.ci; }).length && ch.length) { var s = 0; ch.forEach(function (x) { s += x.pos; }); o.want = s / ch.length; }
+      });
+      order.forEach(function (o) { o.pos = null; });
+      run();
+      var mn = 1e9, mx = 0;
+      order.forEach(function (o) { mn = Math.min(mn, o.pos); });
+      if (pile) { var s = 0, c = 0; order.forEach(function (o) { if (o.viaPile) { s += o.pos; c++; } }); pile.pos = c ? Math.round(s / c) : mn === 1e9 ? 0 : mn; mn = Math.min(mn, pile.pos); }
+      if (mn === 1e9) mn = 0;
+      order.forEach(function (o) { o.pos -= mn; mx = Math.max(mx, o.pos); });
+      if (pile) { pile.pos -= mn; mx = Math.max(mx, pile.pos); }
+      return mx + 1;
+    };
+
+    plans.forEach(function (P) {
+      var ch = P.ch, objs = {}, list = [];
+      P.all.forEach(function (n) { if (P.zone[n.id] !== 'pile') { objs[n.id] = { n: n, ci: colOf[P.zone[n.id]] }; list.push(objs[n.id]); } });
+      list.forEach(function (o) {
+        o.deps = (o.n.d || []).map(function (d) { return objs[d]; }).filter(function (x) { return x; });
+        o.viaPile = (o.n.d || []).some(function (d) { return P.by[d] && P.zone[d] === 'pile'; });
+      });
+      var pile = P.hidden ? { pos: 0 } : null;
+      var rows = place(list, pile);
+      var top = y + CAP + PAD, bandH = CAP + Math.max(compact ? 0 : 132, PAD * 2 + rows * PY - (PY - NH));
+      var XY = function (o) { return { x: X0 + o.ci * PX, y: top + o.pos * PY }; };
+      var pileAt = pile ? { x: X0 + colOf.early * PX, y: top + pile.pos * PY } : null;
+      var last = null;
+      list.forEach(function (o) {
+        var q = XY(o), n = o.n, s = n.s;
+        if (!last || q.x > last.x || (q.x === last.x && q.y < last.y)) last = q;
+        o.deps.forEach(function (pd) {
+          if (pd.ci >= o.ci) return;
+          var a = XY(pd);
+          line(a.x + CW, a.y + NH / 2, q.x, q.y + NH / 2, n.k === 'fu' ? 'fu' : pd.n.s === 's' ? 'done' : pd.n.s === 'f' || pd.n.s === 'y' ? 'flow' : 'wait');
+        });
+        if (o.viaPile && pileAt) line(pileAt.x + CW, pileAt.y + NH / 2, q.x, q.y + NH / 2, n.k === 'fu' ? 'fu' : 'done');
+        cards.push({
+          x: q.x, y: q.y, w: CW, h: NH, idText: (D.repo || 'factory') + '#' + n.id, ty: n.ty || '', hasChip: !!n.ty,
+          title: n.k === 'fu' ? 'Fixes left by the review of ' + ((n.d || []).length ? '#' + n.d[0] : 'an earlier ticket') : n.t,
+          /* the strip says where the ticket stands: solid green done, moving blue now, flat grey waiting, none not started */
+          hasStrip: s !== 'u', fx: s === 's' ? 'decay' : s === 'f' ? 'field' : 'static', tint: s === 's' ? '#9ece6a' : s === 'f' ? '#7aa2f7' : s === 'y' ? '#ff9e64' : '#6b7399', still: s !== 'f', seed: n.id % 89 + 1,
+          bg: s === 'f' ? '#2e3558' : s === 'u' ? '#1a1b26' : '#24283b',
+          outline: s === 'u' ? '1px dashed #6b7399' : 'none',
+          ink: '#c0caf5', titleInk: s === 's' ? '#a9b1d6' : '#c0caf5',
+          /* in the build: ticket.html#t=<ticket>, the link a Floor tile uses. Here: the ticket page design on the live-view canvas */
+          href: s === 's' ? 'https://claude.ai/artifact/ShVtSkNkaqwoEug8yY9keL#artboard-RunEnded' : 'https://claude.ai/artifact/ShVtSkNkaqwoEug8yY9keL#artboard-Main'
+        });
+      });
+      if (pile) {
+        var real = P.hidden - P.hiddenFu;
+        piles.push({ x: pileAt.x, y: pileAt.y, w: CW, h: NH, big: String(real || P.hidden), word: real === 1 ? 'ticket done' : real ? 'tickets done' : 'leftovers done', sub: back < days.length ? 'Show one more day back' : '', pick: more });
+      }
+      var c2 = { s: 0, f: 0, w: 0, u: 0, y: 0 }, fuF = 0;
+      ch.tk.forEach(function (n) { if (n.k !== 'fu' || n.s !== 's') c2[n.s]++; if (n.k === 'fu' && n.s === 'f') fuF++; });
+      var tickets = ch.tk.filter(function (n) { return n.k !== 'fu'; }), done = tickets.filter(function (n) { return n.s === 's'; }).length, t = tickets.length;
+      var finished = !(c2.f || c2.w || c2.u || c2.y);
+      /* a finished chain ends with a full stop */
+      if (finished && back === days.length && last) { seg(last.x + CW, last.y + NH / 2 - 1, 16, 2, 'rd'); caps.push({ x: last.x + CW + 16, y: last.y + NH / 2 - 5 }); }
+      var solo = t === 1 && done === 0;
+      var bits = [done === t ? (t === 1 ? '1 ticket done' : 'All ' + t + ' done') : done ? done + ' of ' + t + ' done' : solo ? (c2.f - fuF ? '1 ticket in progress' : '1 ticket') : t + ' tickets'];
+      if (c2.f - fuF && !solo) bits.push((c2.f - fuF) + ' in progress');
+      if (c2.y) bits.push(c2.y + (c2.y === 1 ? ' needs you' : ' need you'));
+      if (c2.w) bits.push(c2.w + ' waiting');
+      if (fuF) bits.push(fuF + ' leftover in progress');
+      if (c2.u) bits.push(c2.u + (c2.u === 1 ? ' leftover' : ' leftovers') + ' not started');
+      bands.push({
+        y: y, h: bandH, name: ch.name, more: ch.more ? 'and ' + ch.more + ' more' : '', ty: ch.ty, hasTy: !!ch.ty,
+        summary: bits.join(' · ') + (finished ? ' · finished ' + DAYNAME[P.lastDay] : ''),
+        bar: [{ n: c2.s, bg: '#9ece6a' }, { n: c2.f, bg: '#7aa2f7' }, { n: c2.y, bg: '#ff9e64' }, { n: c2.w, bg: '#a9b1d6' }, { n: c2.u, bg: '#3b4261' }],
+        capW: compact ? 342 : LW, capH: compact ? CAP : bandH, wide: !compact, narrow: compact,
+        bg: finished ? '#1c1e2b' : '#1f2230'
+      });
+      y += bandH + 10;
+    });
+    var H = empty ? 0 : y - 10 + 12;
+
+    this._to = asof || (p.scroll === 'start' && st.back == null) ? 0 : Math.max(0, nowX - X0 - (compact ? 64 : PX * (back > 0 ? 2 : 4)));
+    this._key = String(back) + ':' + (st.back == null ? 'p' : 's');
+    var showing = asof ? 'Minutes after 30 tickets were filed: 7 start at once, and the other 23 line up behind them.' :
+      back === 0 ? 'Now and what is ahead. The past is folded into a pile at the start of each chain.' :
+        back === days.length ? 'All the way back to ' + DAYNAME[days[0]] + ', where the oldest chain began. Scroll sideways.' :
+          'Back to ' + DAYNAME[days[firstDay]] + '. Scroll sideways.';
+    return {
+      W: W, H: H, nowX: nowX - GX / 2, nowW: PX, heads: heads, seps: seps, bands: bands, cards: cards, piles: piles, segs: segs, arrows: arrows, caps: caps,
+      LW: LW, stick: X0, setSc: function (el) { self._sc = el; }, showing: empty ? 'Nothing in this project is in progress, waiting or finished in the last day.' : showing,
+      isEmpty: empty, hasTree: !empty, wide: !compact,
+      canMore: !asof && !empty && back < days.length, canFold: !asof && !empty && back > 0,
+      more: more, all: function () { self.setState({ back: days.length }); }, fold: function () { self.setState({ back: 0 }); }
+    };
+  }
+}
+</script>
+</body>
+</html>

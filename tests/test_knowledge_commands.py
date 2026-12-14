@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
@@ -24,6 +25,7 @@ from lib.commands.knowledge import (
     _collect_supersedes_lineage,
     authorize_caller,
     build_scoped_query,
+    challenge_knowledge,
     inspect_knowledge,
     supersede_knowledge,
 )
@@ -1179,6 +1181,82 @@ def test_supersede_records_prior_value_reason_and_provenance(tmp_path: Path, obs
     assert fingerprints == {item.claim.claim_id: claim_fingerprint(item.claim) for item in (current, history)}
 
 
+def _stored_fingerprints(store: KnowledgeStore) -> dict[str, str]:
+    with closing(sqlite3.connect(store.path)) as conn:
+        return dict(conn.execute("SELECT claim_id, fingerprint FROM knowledge_claims"))
+
+
+@pytest.mark.parametrize("observation", [False, True])
+def test_challenge_records_provenance_and_conflicts_target(tmp_path: Path, observation: bool):
+    scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web")
+    prior = _claim("policy", ClaimScope.for_project(scoped.project_id))
+    if observation:
+        prior = replace(
+            prior, authority=ClaimAuthority.CODE_OBSERVATION,
+            source=ClaimSource("code_observation", "claude-bot", "scan", T0),
+        )
+    store = _store(tmp_path, prior)
+    before, = inspect_knowledge(scoped, store, now=T1).claims
+    url = "https://github.com/acme/web/issues/42"
+    edit = challenge_knowledge(
+        scoped, store, claim_id=prior.claim_id, expected_fingerprint=before.fingerprint, expected_version=1,
+        statement="Review is optional.", reason="Contradicts the runbook.", ref="issue:42", url=url, now=T2,
+    )
+
+    record = edit.record
+    assert edit.prior == prior
+    assert edit.prior_fingerprint == before.fingerprint
+    assert edit.record_fingerprint == claim_fingerprint(record)
+    assert edit.target_state is ClaimState.CONFLICTING
+    assert not edit.human_review_required
+    assert record.state is ClaimState.CONFLICTING
+    assert (record.scope, record.claim_key, record.statement) == (prior.scope, prior.claim_key, "Review is optional.")
+    assert record.authority is (ClaimAuthority.VERIFIED_FACT if observation else prior.authority)
+    assert record.source == ClaimSource("human_decision", "maxharris1", "issue:42", T2, url)
+    assert (record.supersedes, record.superseded_by) == ((), None)
+    evidence, = record.evidence
+    assert (evidence.kind, evidence.locator) == ("decision_record", "knowledge:policy@v1")
+    assert evidence.digest == f"sha256:{before.fingerprint}"
+    assert evidence.summary == f"Prior: {prior.statement} | Reason: Contradicts the runbook."
+
+    assert inspect_knowledge(scoped, store, now=T2).claims == ()
+    withheld = inspect_knowledge(scoped, store, now=T2, include_conflicting=True).claims
+    assert {(item.status, item.withheld_reason) for item in withheld} == {("withheld", WithheldReason.CONFLICTING)}
+    assert {item.claim for item in withheld} == {replace(prior, state=ClaimState.CONFLICTING), record}
+    assert _stored_fingerprints(store) == {item.claim.claim_id: claim_fingerprint(item.claim) for item in withheld}
+
+
+def test_driver_challenge_of_higher_authority_keeps_target_active(tmp_path: Path):
+    operator = build_scoped_query(_config(), caller="maxharris1", repo="acme/web")
+    driver = build_scoped_query(_config(), caller="driver-user", role="driver", repo="acme/web")
+    prior = _claim("policy", ClaimScope.for_project(driver.project_id))
+    store = _store(tmp_path, prior)
+    before, = inspect_knowledge(driver, store, now=T1).claims
+    with closing(sqlite3.connect(store.path)) as conn:
+        target_row = conn.execute("SELECT * FROM knowledge_claims").fetchone()
+    args = dict(
+        claim_id=prior.claim_id, expected_fingerprint=before.fingerprint,
+        statement="Review is optional.", reason="Code skips review.", ref="scan:7", now=T2,
+    )
+    edit = challenge_knowledge(driver, store, **args)
+
+    record = edit.record
+    assert edit.target_state is ClaimState.ACTIVE
+    assert edit.human_review_required is True
+    assert record.state is ClaimState.CONFLICTING
+    assert record.authority is ClaimAuthority.CODE_OBSERVATION
+    assert record.source == ClaimSource("code_observation", "driver-user", "scan:7", T2)
+    with closing(sqlite3.connect(store.path)) as conn:
+        assert conn.execute("SELECT * FROM knowledge_claims WHERE claim_id = ?", (prior.claim_id,)).fetchone() == target_row
+    current, = inspect_knowledge(operator, store, now=T2).claims
+    assert (current.status, current.claim, current.fingerprint) == ("current", prior, before.fingerprint)
+    assert current.why_current.conflicts == (record.claim_id,)
+
+    after = _dump(store)
+    _refused("stale-edit", challenge_knowledge, driver, store, **(args | {"statement": "Again."}))
+    assert _dump(store) == after
+
+
 @pytest.fixture
 def correction(tmp_path: Path):
     scoped = build_scoped_query(_config(), caller="maxharris1", repo="acme/web")
@@ -1191,81 +1269,178 @@ def correction(tmp_path: Path):
     )
 
 
-def _snapshot(store: KnowledgeStore):
+_REFUSAL_MESSAGES = {
+    "untrusted-caller": "caller is not authorized for knowledge commands",
+    "claim-unavailable": "claim is not available in this scope",
+    "stale-edit": "claim is no longer current",
+    "schema-mismatch": "knowledge store schema does not match",
+    "store-unavailable": "knowledge store is not available",
+}
+
+
+def _dump(store: KnowledgeStore):
+    if not store.path.exists():
+        return None
     with closing(sqlite3.connect(store.path)) as conn:
-        return conn.execute("SELECT * FROM knowledge_claims ORDER BY claim_id").fetchall()
+        return list(conn.iterdump())
 
 
-def test_stale_simultaneous_edit_is_refused_without_writes(correction):
-    scoped, store, args = correction
+def _as_driver(edit, scoped, store, args, tmp_path):
+    return build_scoped_query(_config(), caller="driver-user", role="driver", repo="acme/web"), store, args
+
+
+def _foreign_claim(edit, scoped, store, args, tmp_path):
+    return build_scoped_query(_config(), caller="maxharris1", repo="other/web"), store, args
+
+
+def _unknown_claim(edit, scoped, store, args, tmp_path):
+    return scoped, store, args | {"claim_id": "absent"}
+
+
+def _already_edited(edit, scoped, store, args, tmp_path):
     peer = build_scoped_query(_config(), caller="linear:op-1", repo="acme/web")
+    edit(scoped, store, **args)
+    return peer, store, args | {"statement": "Peer correction."}
+
+
+def _already_challenged(edit, scoped, store, args, tmp_path):
     driver = build_scoped_query(_config(), caller="driver-user", role="driver", repo="acme/web")
-    other, = inspect_knowledge(peer, store, now=T1).claims
-    original = _snapshot(store)
-    _refused("untrusted-caller", supersede_knowledge, driver, store, **args)
-    assert _snapshot(store) == original
-    _refused("stale-edit", supersede_knowledge, scoped, store, **args, expected_version=2)
-    assert _snapshot(store) == original
-    _refused("stale-edit", supersede_knowledge, scoped, store, **(args | {"expected_fingerprint": "0" * 64}))
-    assert _snapshot(store) == original
-
-    supersede_knowledge(scoped, store, **args)
-    committed = _snapshot(store)
-    args.update(expected_fingerprint=other.fingerprint, statement="Peer correction.")
-    _refused("stale-edit", supersede_knowledge, peer, store, **args)
-    assert _snapshot(store) == committed
+    challenge_knowledge(driver, store, **args)
+    return driver, store, args | {"statement": "Second challenge."}
 
 
-def test_concurrent_writers_exactly_one_wins(correction):
-    scoped, store, args = correction
-    start = Barrier(6, timeout=10)
+def _version_mismatch(edit, scoped, store, args, tmp_path):
+    return scoped, store, args | {"expected_version": 2}
 
-    def write(i):
+
+def _fingerprint_mismatch(edit, scoped, store, args, tmp_path):
+    return scoped, store, args | {"expected_fingerprint": "0" * 64}
+
+
+def _schema_unmigrated(edit, scoped, store, args, tmp_path):
+    empty = tmp_path / "empty.sqlite"
+    sqlite3.connect(empty).close()
+    return scoped, KnowledgeStore(empty), args
+
+
+def _schema_future(edit, scoped, store, args, tmp_path):
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute("UPDATE knowledge_schema SET version = 99")
+    return scoped, store, args
+
+
+def _missing_store(edit, scoped, store, args, tmp_path):
+    return scoped, KnowledgeStore(tmp_path / "missing.sqlite"), args
+
+
+def _fingerprint_collision(edit, scoped, store, args, tmp_path):
+    dry = _store(tmp_path, _claim("policy", ClaimScope.for_project(scoped.project_id)), name="dry.sqlite")
+    taken = edit(scoped, dry, **args).record_fingerprint
+    foreign = build_scoped_query(_config(), caller="maxharris1", repo="other/web")
+    store.record(_claim("decoy", ClaimScope.for_project(foreign.project_id)))
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute("UPDATE knowledge_claims SET fingerprint = ? WHERE claim_id = 'decoy'", (taken,))
+    return scoped, store, args
+
+
+_EDITS = {"supersede": supersede_knowledge, "challenge": challenge_knowledge}
+_SHARED_REFUSALS = [
+    (_foreign_claim, "claim-unavailable", "foreign-claim"),
+    (_unknown_claim, "claim-unavailable", "unknown-claim"),
+    (_already_edited, "stale-edit", "already-edited"),
+    (_version_mismatch, "stale-edit", "version-mismatch"),
+    (_fingerprint_mismatch, "stale-edit", "fingerprint-mismatch"),
+    (_schema_unmigrated, "schema-mismatch", "schema-unmigrated"),
+    (_schema_future, "schema-mismatch", "schema-future"),
+    (_missing_store, "store-unavailable", "missing-store"),
+    (_fingerprint_collision, "stale-edit", "fingerprint-collision"),
+]
+
+
+@pytest.mark.parametrize(
+    ("edit", "arrange", "code"),
+    [
+        pytest.param(supersede_knowledge, _as_driver, "untrusted-caller", id="supersede-driver"),
+        pytest.param(challenge_knowledge, _already_challenged, "stale-edit", id="challenge-already-challenged"),
+        *(
+            pytest.param(edit, arrange, code, id=f"{name}-{case}")
+            for name, edit in _EDITS.items()
+            for arrange, code, case in _SHARED_REFUSALS
+        ),
+    ],
+)
+def test_cas_edit_refusals(correction, tmp_path: Path, edit, arrange, code):
+    scoped, store, args = arrange(edit, *correction, tmp_path)
+    before = _dump(store)
+    with pytest.raises(KnowledgeCommandError) as error:
+        edit(scoped, store, **args)
+    assert (error.value.code, str(error.value)) == (code, _REFUSAL_MESSAGES[code])
+    assert _dump(store) == before
+
+
+def test_operator_supersede_after_driver_challenge_still_succeeds(correction, tmp_path: Path):
+    scoped, store, args = _already_challenged(challenge_knowledge, *correction, tmp_path)
+    edit = supersede_knowledge(correction[0], store, **args)
+    assert edit.target_state is ClaimState.SUPERSEDED
+
+
+def _race(edits) -> list[str]:
+    start = Barrier(len(edits), timeout=10)
+
+    def write(edit):
         start.wait()
         try:
-            supersede_knowledge(scoped, store, **(args | {"statement": f"Correction {i}"}))
+            edit()
         except KnowledgeCommandError as exc:
             return exc.code
         return "ok"
 
     with ThreadPoolExecutor(max_workers=start.parties) as pool:
-        outcomes = list(pool.map(write, range(start.parties)))
-    assert sorted(outcomes) == ["ok"] + ["stale-edit"] * 5
+        return sorted(pool.map(write, edits))
+
+
+def _states(store: KnowledgeStore) -> list[tuple[str]]:
     with closing(sqlite3.connect(store.path)) as conn:
-        assert conn.execute("SELECT state FROM knowledge_claims ORDER BY state").fetchall() == [
-            ("active",), ("superseded",),
-        ]
+        return conn.execute("SELECT state FROM knowledge_claims ORDER BY state").fetchall()
 
 
+def test_concurrent_writers_exactly_one_wins(correction):
+    scoped, store, args = correction
+    edits = [
+        partial(supersede_knowledge if i % 2 else challenge_knowledge, scoped, store, **(args | {"statement": f"Edit {i}"}))
+        for i in range(6)
+    ]
+    assert _race(edits) == ["ok"] + ["stale-edit"] * 5
+    assert _states(store) in ([("active",), ("superseded",)], [("conflicting",), ("conflicting",)])
+
+
+def test_concurrent_driver_challenges_exactly_one_wins(correction):
+    _, store, args = correction
+    driver = build_scoped_query(_config(), caller="driver-user", role="driver", repo="acme/web")
+    edits = [partial(challenge_knowledge, driver, store, **(args | {"statement": f"Edit {i}"})) for i in range(6)]
+    assert _race(edits) == ["ok"] + ["stale-edit"] * 5
+    assert _states(store) == [("active",), ("conflicting",)]
+
+
+@pytest.mark.parametrize("edit", _EDITS.values(), ids=_EDITS.keys())
 @pytest.mark.parametrize("operation", ["UPDATE", "INSERT"])
-def test_supersede_rolls_back_if_write_is_ignored(correction, operation):
+def test_edit_rolls_back_if_write_is_ignored(correction, operation, edit):
     scoped, store, args = correction
     with closing(sqlite3.connect(store.path)) as conn:
         conn.execute(f"CREATE TRIGGER skip BEFORE {operation} ON knowledge_claims BEGIN SELECT RAISE(IGNORE); END")
-    original = _snapshot(store)
-    _refused("stale-edit", supersede_knowledge, scoped, store, **args)
-    assert _snapshot(store) == original
+    original = _dump(store)
+    _refused("stale-edit", edit, scoped, store, **args)
+    assert _dump(store) == original
 
 
-def test_supersede_refuses_invalid_or_unavailable_edits(correction, tmp_path: Path):
+@pytest.mark.parametrize("edit", _EDITS.values(), ids=_EDITS.keys())
+def test_edit_refuses_invalid_edits_before_opening_store(correction, tmp_path: Path, edit):
     scoped, store, args = correction
     missing = KnowledgeStore(tmp_path / "missing.sqlite")
-    _refused("invalid-edit", supersede_knowledge, scoped, missing, **args, expected_version=True)
-    _refused("invalid-edit", supersede_knowledge, scoped, missing, **(args | {"reason": " "}))
-    _refused("foreign-project", supersede_knowledge, replace(scoped, repo=None), missing, **args)
-    _refused("store-unavailable", supersede_knowledge, scoped, missing, **args)
+    _refused("invalid-edit", edit, scoped, missing, **args, expected_version=True)
+    _refused("invalid-edit", edit, scoped, missing, **(args | {"reason": " "}))
+    _refused("foreign-project", edit, replace(scoped, repo=None), missing, **args)
     assert not missing.path.exists()
-    missing.path.touch()
-    _refused("schema-mismatch", supersede_knowledge, scoped, missing, **args)
-
-    foreign = build_scoped_query(_config(), caller="maxharris1", repo="other/web")
-    original = _snapshot(store)
-    for query, cid in ((foreign, "policy"), (scoped, "absent")):
-        with pytest.raises(KnowledgeCommandError) as error:
-            supersede_knowledge(query, store, **(args | {"claim_id": cid}))
-        assert error.value.code == "claim-unavailable"
-        assert str(error.value) == "claim is not available in this scope"
-    assert _snapshot(store) == original
 
 
 def test_supersede_preserves_caller_transaction(correction):
