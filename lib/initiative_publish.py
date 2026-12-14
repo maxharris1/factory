@@ -945,6 +945,73 @@ def _create_or_adopt(
         raise halt(tid, f"create for {key} stayed ambiguous after one retry") from exc
 
 
+def _stored_identity_problem(entry: ManifestEntry, stored: StoredTicket) -> str | None:
+    if (stored.repo, stored.external_id) != (entry.repo, entry.external_id):
+        return f"read back {stored.repo}#{stored.external_id}, expected {entry.repo}#{entry.external_id}"
+    try:
+        stored_key = extract_program_key(stored.body)
+    except PublishError as exc:
+        return str(exc)
+    if stored_key != entry.program_key:
+        return f"stored {stored.repo}#{stored.external_id} has program key {stored_key}, expected {entry.program_key}"
+    return None
+
+
+def _check_resume(
+    resume: PublishManifest,
+    plan: BatchPlan,
+    drafts: Sequence[DraftTicket],
+    keys: Mapping[str, str],
+) -> None:
+    if resume.initiative_id != plan.initiative_id:
+        raise PublishError(f"resume manifest is for initiative {resume.initiative_id}, not {plan.initiative_id}")
+    if resume.tracker != plan.tracker:
+        raise PublishError(f"resume manifest is for tracker {resume.tracker}, not {plan.tracker}")
+    if len(set(resume.activated)) != len(resume.activated):
+        raise PublishError(f"resume manifest activated repeats a ticket: {list(resume.activated)}")
+    if set(resume.activated) != {tid for tid, entry in resume.entries.items() if entry.activated}:
+        raise PublishError(
+            f"resume manifest activated {list(resume.activated)} disagrees with the entries marked activated"
+        )
+    if incompatible := [tid for tid in resume.activated if tid not in plan.batch]:
+        raise PublishError(
+            f"resume manifest already activated {', '.join(incompatible)}, "
+            f"which is not in planned batch {', '.join(plan.batch) or '(none)'}"
+        )
+    by_id = {draft.ticket.id: draft for draft in drafts}
+    linear = plan.tracker == "linear"
+    seen_ids: dict[tuple[str, str], str] = {}
+    for tid, entry in resume.entries.items():
+        if entry.ticket_id != tid:
+            raise PublishError(f"resume manifest entry {tid} has ticket_id {entry.ticket_id!r}")
+        draft = by_id.get(tid)
+        if draft is None:
+            raise PublishError(f"resume manifest names unknown ticket {tid}")
+        if entry.repo != draft.ticket.repo:
+            raise PublishError(f"{tid}: resume manifest repo is {entry.repo}, draft repo is {draft.ticket.repo}")
+        if entry.program_key != keys[tid]:
+            raise PublishError(f"{tid}: resume manifest program key is {entry.program_key}, expected {keys[tid]}")
+        if entry.activated and (entry.external_id is None or not entry.readback_verified):
+            raise PublishError(f"{tid}: activated resume entry needs an external_id and readback_verified")
+        if entry.external_id is not None:
+            _text(entry.external_id, f"entries[{tid}].external_id")
+            unique = ("", entry.external_id) if linear else (entry.repo, entry.external_id)
+            if (other := seen_ids.get(unique)) is not None:
+                raise PublishError(f"{tid}: resume manifest shares external_id {entry.external_id} with {other}")
+            seen_ids[unique] = tid
+
+
+def _read_resumed(
+    client: TrackerClient | LinearTrackerClient,
+    entry: ManifestEntry,
+    halt: Callable[[str, str], ReadbackMismatchError],
+) -> StoredTicket:
+    stored = client.read_ticket(entry.repo, entry.external_id)
+    if (problem := _stored_identity_problem(entry, stored)) is not None:
+        raise halt(entry.ticket_id, problem)
+    return stored
+
+
 def stage_publish(
     initiative_id: str,
     drafts: Sequence[DraftTicket],
@@ -958,12 +1025,14 @@ def stage_publish(
     in_flight: Iterable[str] = (),
     blocked: Iterable[str] = (),
     search_budget: int = DEFAULT_SEARCH_BUDGET,
+    resume_manifest: PublishManifest | None = None,
 ) -> PublishManifest:
     """Create every draft inactive, write real ids into its gate lines (and, on Linear, wire native blocks
     relations), read all of them back, then activate only the planned batch. Any readback mismatch halts
     before the first activation. A repo the client lacks permissions on halts before the first tracker call;
     a permission error later halts with every ticket created and activated so far in `PublishHalted.manifest`,
-    plus any ticket whose create was ambiguous, kept with no external id until a lookup finds it."""
+    plus any ticket whose create was ambiguous, kept with no external id until a lookup finds it. Passing a
+    validated `resume_manifest` reads prior ids directly and skips already-activated entries."""
     done, in_flight = tuple(done), tuple(in_flight)
     if prior := sorted({*done, *in_flight}):
         raise PublishError(f"{', '.join(prior)}: prior work has no tracker id to keep; publish it before staging")
@@ -980,7 +1049,10 @@ def stage_publish(
     linear = plan.tracker == "linear"
     configs = {repo.strip().lower(): config for repo, config in configs.items()}
     intake = _intake_for(plan.tracker, drafts, client, intake_labels, intake_states)
-    keys = {d.ticket.id: program_key(initiative_id, d.ticket.id) for d in drafts}
+    try:
+        keys = {d.ticket.id: program_key(initiative_id, d.ticket.id) for d in drafts}
+    except ValueError as exc:
+        raise PublishError(str(exc)) from exc
     linear_drafts = frozenset(keys) if linear else None
     if linear:
         prefix = "Z" * (max(map(len, keys)) + 1)
@@ -990,9 +1062,11 @@ def stage_publish(
     for draft in drafts:
         tid = draft.ticket.id
         _preflight(draft, keys[tid], None if linear else intake[tid], provisional, linear_drafts)
+    if resume_manifest is not None:
+        _check_resume(resume_manifest, plan, drafts, keys)
 
-    entries: dict[str, ManifestEntry] = {}
-    activated: list[str] = []
+    entries: dict[str, ManifestEntry] = dict(resume_manifest.entries) if resume_manifest is not None else {}
+    activated: list[str] = list(resume_manifest.activated) if resume_manifest is not None else []
 
     def manifest(**changes: object) -> PublishManifest:
         return replace(
@@ -1010,14 +1084,23 @@ def stage_publish(
         for repo in sorted({draft.ticket.repo for draft in drafts}):
             client.check_permissions(repo)
         _publish(client, drafts, plan, configs, intake, keys, linear_drafts, entries, activated, halt)
+    except PublishHalted:
+        raise
     except TrackerPermissionError as exc:
         reason = f"missing tracker permission: {_halt_reason(str(exc)) or type(exc).__name__}"
+        raise PublishHalted(reason, manifest(halted=True, halt_reason=reason)) from exc
+    except PublishError as exc:
+        reason = _halt_reason(str(exc)) or type(exc).__name__
         raise PublishHalted(reason, manifest(halted=True, halt_reason=reason)) from exc
     return manifest()
 
 
 def _halt_reason(reason: str) -> str:
     return " ".join(reason.split())
+
+
+def _valid_external_id(external_id: str, linear: bool) -> bool:
+    return bool(_LINEAR_ID.fullmatch(external_id)) if linear else external_id.isdigit() and int(external_id) > 0
 
 
 def _publish(
@@ -1033,25 +1116,39 @@ def _publish(
     halt: Callable[[str, str], ReadbackMismatchError],
 ) -> None:
     linear = linear_drafts is not None
-    taken: set[tuple[str, str]] = set()
+    taken: dict[tuple[str, str], str] = {
+        ("", entry.external_id) if linear else (entry.repo, entry.external_id): tid
+        for tid, entry in entries.items()
+        if entry.external_id is not None
+    }
     created: dict[str, StoredTicket] = {}
     order = _topological(drafts)
     for draft in order:
         tid, repo = draft.ticket.id, draft.ticket.repo
+        resumed = entries.get(tid)
+        if resumed is None or resumed.external_id is None:
+            continue
+        stored = _read_resumed(client, resumed, halt)
+        if not _valid_external_id(stored.external_id, linear) or stored.repo != repo:
+            raise halt(tid, f"tracker returned {stored.repo}#{stored.external_id}")
+        if resumed.activated and not stored.active:
+            raise halt(tid, f"activated ticket {stored.repo}#{stored.external_id} is no longer active")
+        entries[tid] = replace(resumed, protected_reasons=plan.protected_review.get(tid, ()))
+        created[tid] = stored
+
+    for draft in order:
+        tid, repo = draft.ticket.id, draft.ticket.repo
+        if tid in created:
+            continue
         entry = ManifestEntry(tid, repo, keys[tid], protected_reasons=plan.protected_review.get(tid, ()))
         stored = _create_or_adopt(client, draft, keys[tid], halt, lambda: entries.__setitem__(tid, entry))
-        entries[tid] = replace(entry, external_id=stored.external_id)
-        valid = (
-            _LINEAR_ID.fullmatch(stored.external_id)
-            if linear
-            else stored.external_id.isdigit() and int(stored.external_id) > 0
-        )
-        if not valid or stored.repo != repo:
+        if not _valid_external_id(stored.external_id, linear) or stored.repo != repo:
             raise halt(tid, f"tracker returned {stored.repo}#{stored.external_id}")
         unique = ("", stored.external_id) if linear else (repo, stored.external_id)
-        if unique in taken:
+        if taken.get(unique) not in (None, tid):
             raise halt(tid, f"tracker reused {repo}#{stored.external_id}")
-        taken.add(unique)
+        entries[tid] = replace(entry, external_id=stored.external_id)
+        taken[unique] = tid
         created[tid] = stored
 
     if linear:
@@ -1061,17 +1158,28 @@ def _publish(
     for draft in order:
         tid, repo = draft.ticket.id, draft.ticket.repo
         dependencies, conflicts = _gate_refs(draft, refs, linear_drafts)
-        entry = entries[tid] = replace(entries[tid], dependencies=dependencies, conflicts=conflicts)
         body = _resolved_body(draft, dependencies, conflicts, keys[tid])
+        entry = entries[tid]
+        if entry.activated:
+            if body != created[tid].body:
+                raise halt(tid, "activated ticket body differs from resolved draft")
+            entries[tid] = replace(entry, dependencies=dependencies, conflicts=conflicts)
+            continue
+        entry = entries[tid] = replace(entry, dependencies=dependencies, conflicts=conflicts)
         if body != created[tid].body:
+            entries[tid] = replace(entry, readback_verified=False)
             client.update_ticket(repo, entry.external_id, body=body)
 
     if linear:
         for draft in order:
-            entry = entries[draft.ticket.id]
-            existing = {key for key, _ in created[draft.ticket.id].linear_blocked_by}
+            tid = draft.ticket.id
+            entry = entries[tid]
+            if entry.activated:
+                continue
+            existing = {key for key, _ in created[tid].linear_blocked_by}
             for dependency in entry.dependencies:
                 if dependency.key not in existing:
+                    entries[tid] = replace(entries[tid], readback_verified=False)
                     client.add_linear_blocker(entry.repo, entry.external_id, blocker_id=dependency.key)
 
     created_ids = frozenset(entry.external_id for entry in entries.values())
@@ -1079,16 +1187,26 @@ def _publish(
     verified: dict[str, StoredTicket] = {}
     for draft in order:
         tid, repo = draft.ticket.id, draft.ticket.repo
-        stored = client.read_ticket(repo, entries[tid].external_id)
-        problem = _readback_problem(draft, entries[tid], stored, configs[repo], intake[tid], unassigned, created_ids)
+        entry = entries[tid]
+        stored = client.read_ticket(repo, entry.external_id)
+        if entry.activated:
+            problem = _stored_identity_problem(entry, stored) or (
+                None if stored.active else f"activated ticket {stored.repo}#{stored.external_id} is no longer active"
+            )
+        else:
+            problem = _readback_problem(draft, entry, stored, configs[repo], intake[tid], unassigned, created_ids)
         if problem is not None:
+            if not entry.activated:
+                entries[tid] = replace(entry, readback_verified=False)
             raise halt(tid, problem)
-        entries[tid] = replace(entries[tid], readback_verified=True)
+        entries[tid] = replace(entry, readback_verified=True)
         verified[tid] = stored
 
     by_id = {draft.ticket.id: draft for draft in drafts}
     for tid in plan.batch:
         entry = entries[tid]
+        if entry.activated:
+            continue
         if linear:
             stored = client.activate_ticket(entry.repo, entry.external_id, state=intake[tid])
             if stored.state != intake[tid]:

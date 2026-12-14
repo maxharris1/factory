@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 from collections.abc import Callable, Sequence
@@ -1080,6 +1081,25 @@ class DetailMixin:
             ticket, criteria.text, lambda **selection: role_context.inject_knowledge(packet, **selection)
         ) or packet
         detail["role_context"] = role_context.to_record(packet)
+        from lib.brief.common import TicketClaim
+        from lib.brief.inline import (
+            brief_reference_definitions,
+            claim_reference_definitions,
+            divergent_brief_criteria,
+        )
+
+        claims = tuple(
+            TicketClaim(id=req.ac, text=req.outcome, owner=req.owner, requirement_id=req.id)
+            for req in intent.requirements
+        )
+        canonical_refs = claim_reference_definitions(body, claims)
+        if canonical_refs or (ticket.brief_text and brief_reference_definitions(ticket.brief_text, claims)):
+            detail["criteria_references"] = canonical_refs
+        if action in ("fix", "review") and ticket.brief_text and "brief_text" not in detail:
+            if divergent := divergent_brief_criteria(
+                ticket.brief_text, claims, canonical_references=canonical_refs
+            ):
+                detail.update(brief_text=divergent, brief_url=ticket.brief_url)
 
     def _qa_knowledge(self, ticket: TrackedTicket) -> KnowledgeContext | None:
         from lib.role_context import select_knowledge
@@ -1239,18 +1259,46 @@ _VERDICT_AUTHOR_REJECTIONS = frozenset(
 )
 
 
+_GH_PULL_URL = re.compile(r"^(https://[^/]+)/([^/]+/[^/]+)/pull/[1-9][0-9]*(?:[/?#].*)?$")
+
+
+def _source_issue_url(ticket: TrackedTicket) -> str | None:
+    if ticket.source_issue and ticket.source_issue.startswith("#"):
+        issue_number = ticket.source_issue.removeprefix("#")
+        if issue_number.isdigit() and ticket.repo:
+            match = _GH_PULL_URL.fullmatch(ticket.ticket_url or "")
+            if match is not None and match.group(2).casefold() == ticket.repo.casefold():
+                return f"{match.group(1)}/{match.group(2)}/issues/{issue_number}"
+            if (
+                ticket.ticket_url
+                and f"/{ticket.repo.casefold()}/issues/{issue_number}" in ticket.ticket_url.casefold()
+            ):
+                return ticket.ticket_url
+            return f"https://github.com/{ticket.repo}/issues/{issue_number}"
+    return ticket.ticket_url
+
+
+def _pr_url(ticket: TrackedTicket) -> str | None:
+    if ticket.ticket_url and _GH_PULL_URL.fullmatch(ticket.ticket_url) is not None:
+        return ticket.ticket_url
+    if ticket.repo and ticket.pr_number:
+        return f"https://github.com/{ticket.repo}/pull/{ticket.pr_number}"
+    return ticket.ticket_url
+
+
 def _ticket_criteria(ticket: TrackedTicket, *, full: bool = False) -> CriteriaEvidence:
     from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence
 
     return criteria_evidence(
         issue_key=ticket.source_issue or ticket.ticket_id,
-        issue_url=ticket.ticket_url,
+        issue_url=_source_issue_url(ticket),
         brief=ticket.brief_comment,
         issue_body=ticket.issue_body,
         pr_body=ticket.pr_body,
         ready_starts_review=ticket.ready_starts_review,
-        pr_url=ticket.ticket_url,
+        pr_url=_pr_url(ticket),
         limit=sys.maxsize if full else TEXT_LIMIT,
+        whole=True,
     )
 
 

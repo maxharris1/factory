@@ -55,6 +55,9 @@ def _retry(tmp_path, monkeypatch, action, settings, *, pin="", factory=ROUTED):
     detail = json.loads(request.detail)
     assert detail["retry_of"] == failed.id
     assert detail["resume"] is True
+    assert not any(
+        c.startswith("harness-changed:") for c in detail["retry_context"]["changed_conditions"]
+    )
     return json.loads(failed.request.detail)["routing"], detail["routing"]
 
 

@@ -60,9 +60,8 @@ Add a Start free button to the pricing page.
 ````
 The acceptance criteria below are from https://github.com/owner/repo/pull/42#issuecomment-1.
 ````ticket
-## Acceptance criteria
-- ac-1: The pricing page shows a `Start free` button above the plans.
-- ac-2: The button opens the sign-up form with the free plan chosen.
+- ac-1: The pricing page shows a `Start free` button above the plans. [owner: review]
+- ac-2: The button opens the sign-up form with the free plan chosen. [owner: qa]
 ````
 
 ## Handoff comment
@@ -188,9 +187,8 @@ Add a Start free button to the pricing page.
 ````
 The acceptance criteria below are from https://github.com/owner/repo/pull/42#issuecomment-1.
 ````ticket
-## Acceptance criteria
-- ac-1: The pricing page shows a `Start free` button above the plans.
-- ac-2: The button opens the sign-up form with the free plan chosen.
+- ac-1: The pricing page shows a `Start free` button above the plans. [owner: review]
+- ac-2: The button opens the sign-up form with the free plan chosen. [owner: qa]
 ````
 
 ## Handoff comment

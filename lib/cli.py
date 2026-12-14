@@ -67,6 +67,7 @@ from lib.commands.wait import (
     _wait_autostart,
 )
 from lib.commands.experiments import experiments_command
+from lib.commands.initiative import initiative_command
 from lib.commands.ops import (
     _accounts,
     _classify,
@@ -110,6 +111,7 @@ commands:
   eval-report      weekly eval report from a local log directory
   eval-corpus      export a labeled corpus or cohort, or score offline classifier predictions
   experiments      offline reproducible experiment report comparing outcomes, attribution and recovery
+  initiative       preview ready layers, authorize staged publication, and inspect initiative evidence status
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
@@ -255,6 +257,28 @@ experiments report --spec PATH [--pairs PATH] [--attribution PATH]
   uncertainty without altering routing. Missing evidence cannot produce a win.
   --json prints canonical sorted JSON; --out writes the report atomically.
   Exits 0 on success, 1 on unreadable or invalid inputs, and 2 on usage errors.
+
+initiative plan --spec PATH [--evidence PATH] [--acceptance PATH]
+                [--configs PATH] [--factory OWNER/NAME=PATH ...]
+                [--done ID ...] [--in-flight ID ...] [--blocked ID ...]
+                [--merged ID ...] [--search-budget N] [--json]
+initiative publish --spec PATH [--manifest PATH] [--resume PATH] [--store PATH]
+                   [--configs PATH] [--factory OWNER/NAME=PATH ...]
+                   [--authorize --actor ACTOR --tracker github|linear]
+                   [--dry-run] [--evidence PATH] [--acceptance PATH]
+                   [--done ID ...] [--in-flight ID ...] [--blocked ID ...]
+                   [--merged ID ...] [--search-budget N] [--json]
+initiative status --spec PATH [--evidence PATH] [--acceptance PATH]
+                  [--merged ID ...] [--head SHA] [--strict] [--json]
+  Preview an initiative ticket graph, authorize staged publication through
+  the idempotent publisher, and inspect outstanding outcomes against approved
+  intent even after child tickets merge. plan and publish --dry-run make zero
+  tracker writes and print direct dependencies, temporary conflicts, ready
+  layers, unmet claims and proof sources. Explicit publish requires
+  --authorize --actor ACTOR --tracker github|linear, saves halted manifests
+  atomically for safe --resume without duplicates, and leaves the graph
+  inspectable on failed checks. Exits 0 on success, 1 on failed checks or
+  unreadable inputs, and 2 on usage errors.
 
 log-message --repo OWNER/NAME [--pr N] --from BOT --to BOT [--kind KIND]
             [--log PATH]
@@ -834,6 +858,8 @@ def main(argv: list[str] | None = None) -> int:
         return _call(_eval_corpus, argv[1:])
     if argv[0] == "experiments":
         return _call(experiments_command, argv[1:])
+    if argv[0] == "initiative":
+        return _call(initiative_command, argv[1:])
     if argv[0] == "log-message":
         return _call(_log_message, argv[1:])
     if argv[0] == "poll":
