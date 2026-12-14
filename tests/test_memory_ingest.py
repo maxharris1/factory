@@ -1,20 +1,24 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
+from lib import knowledge_store, ticket_memory
+from lib.dispatch.bookkeeping import LOCK_MISS_BUDGET
 from lib.dispatch.comments import (
     AcceptedCommentSource,
     claims_from_accepted_sources,
     is_accepted_memory_outcome,
+    rebuild_from_state_db,
     rebuild_ticket_memory,
 )
 from lib.dispatch.decisions import Decision
 from lib.dispatch.questions import decisions_of
 from lib.dispatch.schema import StateSchema
-from lib.dispatch.types import Comment
+from lib.dispatch.types import CIResult, Comment, FailedCheck
 from lib.evidence.receipt import EvidenceReceipt
 from lib.handoff_check import FixDelta, HandoffDelta, format_handoff_delta, validate_handoff_delta
 from lib.knowledge_claims import (
@@ -23,11 +27,11 @@ from lib.knowledge_claims import (
     WithheldReason,
     claim_from_ticket_decision,
 )
-from lib.knowledge_store import KnowledgeStore
-from lib.orch_yml import Approvals
+from lib.knowledge_store import KnowledgeStore, claim_fingerprint
+from lib.orch_yml import Approvals, Project
 from lib.project_identity import ProjectIdentityRegistry, UnknownRepoError
 from lib.qa_cloud import Decision as QaDecision, Detail as QaDetail, render_comment
-from lib.queue import SQLiteJobQueue
+from lib.queue import JobRequest, SQLiteJobQueue
 from lib.ticket_memory import MAX_NOTES, recall
 
 HEAD_A = "a" * 40
@@ -1253,4 +1257,512 @@ def test_accepted_unsuccessful_qa_and_evidence_check_verdicts_are_retained(
             trusted_logins=run_qa.dispatcher.trusted_logins,
         )
         == ()
+    )
+
+
+def _make_project_dispatcher(
+    db_path: Path,
+    *,
+    logs: list[str] | None = None,
+):
+    from lib.dispatcher import Dispatcher
+    from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions
+    from tests.test_max_actions import MAX_TRUST
+
+    project = Project(repo="owner/repo", factory_ref="main")
+    queue = SQLiteJobQueue(db_path, clock=lambda: 100.0)
+    dispatcher = Dispatcher(
+        db_path,
+        queue,
+        trusted_logins=MAX_TRUST,
+        review_actions=FakeReviewActions(),
+        grok_delivery=FakeGrokDelivery(),
+        projects=[project],
+        approvals=Approvals(logins=frozenset({"maxharris1"})),
+        log=logs.append if logs is not None else None,
+    )
+    registry = ProjectIdentityRegistry.from_orch_projects([project])
+    return dispatcher, queue, registry
+
+
+def _query_rows(db_path: Path, sql: str) -> list[tuple[object, ...]]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return [tuple(row) for row in conn.execute(sql).fetchall()]
+    finally:
+        conn.close()
+
+
+def _finish_next_job(queue: SQLiteJobQueue, recipient: str, handoff_comment_id: str) -> None:
+    job = queue.claim(recipient)
+    assert job is not None
+    queue.finish(job.id, owner=recipient, handoff_comment_id=handoff_comment_id)
+
+
+def _schema_snapshot(db_path: Path) -> list[tuple[object, ...]]:
+    return _query_rows(
+        db_path,
+        "SELECT type, name, tbl_name, sql FROM sqlite_master "
+        "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+    )
+
+
+def _claim_signature(store: KnowledgeStore) -> list[tuple[str, str]]:
+    return [(claim.claim_id, claim_fingerprint(claim)) for claim in store.all_claims()]
+
+
+def _ready_with_delta(head: str, *, finding: str, change: str, object_key: str, sha256: str) -> str:
+    receipt = _receipt(head=head, object_key=object_key, sha256=sha256)
+    delta = HandoffDelta(
+        fixes=(
+            FixDelta(
+                finding=finding,
+                change=change,
+                result="pass",
+                evidence_revision=head,
+                receipts=(receipt.object_key,),
+            ),
+        ),
+        receipts=(receipt,),
+    )
+    return f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={head} -->\n{format_handoff_delta(delta)}"
+
+
+def test_cache_failure_does_not_double_dispatch_or_erase_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_dispatcher import VERDICT, handled_outcome, seed_review_job, ticket as disp_ticket
+    from tests.test_max_actions import QUESTIONS, body as max_body, comment as disp_comment
+
+    def run_sequence(case_dir: Path, *, inject_faults: bool):
+        case_dir.mkdir()
+        db_path = case_dir / "orch.db"
+        logs: list[str] = []
+        dispatcher, queue, _ = _make_project_dispatcher(db_path, logs=logs)
+        seed_review_job(dispatcher, queue, HEAD_A)
+
+        q1 = disp_comment(
+            "questions-1",
+            QUESTIONS,
+            author="claude-login",
+            created_at=10,
+            url="https://github.com/owner/repo/pull/42#issuecomment-questions-1",
+        )
+        dispatcher.process(disp_ticket(q1, head=HEAD_A))
+
+        a1 = disp_comment(
+            "answer-1",
+            max_body("answer", "Use the house font."),
+            author="maxharris1",
+            created_at=20,
+            url="https://github.com/owner/repo/pull/42#issuecomment-answer-1",
+        )
+        dispatcher.process(disp_ticket(q1, a1, head=HEAD_A))
+        initial_claims = _claim_signature(KnowledgeStore(db_path))
+        assert len(initial_claims) == 1
+
+        q2 = disp_comment(
+            "questions-2",
+            QUESTIONS,
+            author="claude-login",
+            created_at=30,
+            url="https://github.com/owner/repo/pull/42#issuecomment-questions-2",
+        )
+        dispatcher.process(disp_ticket(q1, a1, q2, head=HEAD_A))
+
+        a2 = disp_comment(
+            "answer-2",
+            max_body("answer", "Switch to monospace font."),
+            author="maxharris1",
+            created_at=40,
+            url="https://github.com/owner/repo/pull/42#issuecomment-answer-2",
+        )
+        if inject_faults:
+            def raise_locked(self, claim):
+                raise sqlite3.OperationalError("database is locked")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(KnowledgeStore, "record", raise_locked)
+                dispatcher.process(disp_ticket(q1, a1, q2, a2, head=HEAD_A))
+        else:
+            dispatcher.process(disp_ticket(q1, a1, q2, a2, head=HEAD_A))
+
+        _finish_next_job(queue, "codex", "verdict-1")
+        v1 = disp_comment(
+            "verdict-1",
+            VERDICT.format(round="1/3", head=HEAD_A, verdict="REVISE", risk="high")
+            + "- [blocking] f-1 Preserve existing history on cache failure.\n",
+            author="codex-login",
+            created_at=50,
+            url="https://github.com/owner/repo/pull/42#issuecomment-verdict-1",
+        )
+        final_ticket = disp_ticket(q1, a1, q2, a2, v1, head=HEAD_A)
+        if inject_faults:
+            def raise_runtime(self, claim):
+                raise RuntimeError("cache write exploded")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(KnowledgeStore, "record", raise_runtime)
+                dispatcher.process(final_ticket)
+        else:
+            dispatcher.process(final_ticket)
+
+        dispatcher.process(final_ticket)
+        return dispatcher, queue, db_path, logs, initial_claims
+
+    control_disp, control_queue, control_db, _, _ = run_sequence(tmp_path / "control", inject_faults=False)
+    fault_disp, fault_queue, fault_db, fault_logs, initial_claims = run_sequence(
+        tmp_path / "fault", inject_faults=True
+    )
+
+    jobs_sql = "SELECT action, recipient, source_comment_id, state FROM jobs ORDER BY rowid"
+    handled_sql = "SELECT comment_id, outcome FROM handled_comments ORDER BY comment_id"
+    decisions_sql = "SELECT answer_id, position, question, choice FROM decisions ORDER BY answer_id, position"
+
+    assert _query_rows(fault_db, jobs_sql) == _query_rows(control_db, jobs_sql)
+    assert _query_rows(fault_db, handled_sql) == _query_rows(control_db, handled_sql)
+    assert _query_rows(fault_db, decisions_sql) == _query_rows(control_db, decisions_sql)
+    assert handled_outcome(fault_queue, "answer-2") == "resumed-review"
+    assert handled_outcome(fault_queue, "verdict-1") == "queued-review-fix"
+
+    stored_after_fault = _claim_signature(KnowledgeStore(fault_db))
+    assert set(initial_claims).issubset(set(stored_after_fault))
+    assert fault_disp.lock_ledger.misses == 1
+    assert "memory_ingest" in fault_disp.lock_ledger.summary()
+    assert fault_disp._source_errors == {}
+    assert _query_rows(fault_db, "SELECT * FROM poll_errors") == []
+    assert any("OperationalError" in entry for entry in fault_logs)
+    assert any("RuntimeError" in entry for entry in fault_logs)
+
+    spent_dir = tmp_path / "spent"
+    spent_dir.mkdir()
+    spent_db = spent_dir / "orch.db"
+    spent_disp, spent_queue, _ = _make_project_dispatcher(spent_db)
+    seed_review_job(spent_disp, spent_queue, HEAD_A)
+    q_spent = disp_comment(
+        "questions-spent",
+        QUESTIONS,
+        author="claude-login",
+        created_at=10,
+        url="https://github.com/owner/repo/pull/42#issuecomment-questions-spent",
+    )
+    spent_disp.process(disp_ticket(q_spent, head=HEAD_A))
+    for _ in range(LOCK_MISS_BUDGET):
+        spent_disp.lock_ledger.missed("prior")
+    assert spent_disp.lock_ledger.spent()
+
+    record_calls = 0
+
+    def spy_record(self, claim):
+        nonlocal record_calls
+        record_calls += 1
+        return False
+
+    monkeypatch.setattr(KnowledgeStore, "record", spy_record)
+    a_spent = disp_comment(
+        "answer-spent",
+        max_body("answer", "Deferred by spent budget."),
+        author="maxharris1",
+        created_at=20,
+        url="https://github.com/owner/repo/pull/42#issuecomment-answer-spent",
+    )
+    spent_disp.process(disp_ticket(q_spent, a_spent, head=HEAD_A))
+    assert handled_outcome(spent_queue, "answer-spent") == "resumed-review"
+    assert record_calls == 0
+    assert spent_disp.lock_ledger.misses == LOCK_MISS_BUDGET + 1
+    assert "memory_ingest" in spent_disp.lock_ledger.summary()
+
+
+def test_rebuild_from_state_db_matches_live_projection(tmp_path: Path) -> None:
+    from tests.test_dispatcher import VERDICT, handled_outcome, ticket as disp_ticket
+    from tests.test_max_actions import QUESTIONS, body as max_body, comment as disp_comment
+
+    live_db = tmp_path / "live.db"
+    dispatcher, queue, registry = _make_project_dispatcher(live_db)
+
+    queue.enqueue(
+        JobRequest(
+            repo="owner/repo",
+            ticket_id="42",
+            action="build",
+            recipient="claude",
+            source_comment_id="go-1",
+            timeout_seconds=5400,
+        ),
+        dedupe_key="build:go-1",
+    )
+    _finish_next_job(queue, "claude", "ready-ci")
+
+    ready_ci = disp_comment(
+        "ready-ci",
+        f"<!-- orch:v1 kind=ready from=claude-bot role=builder head={HEAD_A} -->\nReady for CI.\n",
+        author="claude-login",
+        created_at=10,
+        url="https://github.com/owner/repo/pull/42#issuecomment-ready-ci",
+    )
+    red_ci = {
+        HEAD_A: CIResult(
+            "failure",
+            failed=(FailedCheck("unit-tests", cause="code"), FailedCheck("lint", cause="code")),
+        )
+    }
+    dispatcher.process(disp_ticket(ready_ci, head=HEAD_A, ci=red_ci))
+    assert handled_outcome(queue, "ready-ci") == "queued-ci-fix"
+
+    _finish_next_job(queue, "claude", "ready-green")
+    ready_green = disp_comment(
+        "ready-green",
+        _ready_with_delta(
+            HEAD_A,
+            finding="f-0",
+            change="Fixed failing unit and lint checks",
+            object_key="qa/pr-42/fix-0.txt",
+            sha256=SHA256_A,
+        ),
+        author="claude-login",
+        created_at=20,
+        url="https://github.com/owner/repo/pull/42#issuecomment-ready-green",
+    )
+    green_ci = {HEAD_A: CIResult("success")}
+    dispatcher.process(disp_ticket(ready_ci, ready_green, head=HEAD_A, ci=green_ci))
+    assert handled_outcome(queue, "ready-green") == "queued-review"
+
+    q1 = disp_comment(
+        "questions-1",
+        QUESTIONS,
+        author="claude-login",
+        created_at=30,
+        url="https://github.com/owner/repo/pull/42#issuecomment-questions-1",
+    )
+    dispatcher.process(disp_ticket(ready_ci, ready_green, q1, head=HEAD_A, ci=green_ci))
+
+    a1 = disp_comment(
+        "answer-1",
+        max_body("answer", "Use the house font."),
+        author="maxharris1",
+        created_at=40,
+        url="https://github.com/owner/repo/pull/42#issuecomment-answer-1",
+    )
+    dispatcher.process(disp_ticket(ready_ci, ready_green, q1, a1, head=HEAD_A, ci=green_ci))
+    assert handled_outcome(queue, "answer-1") == "resumed-review"
+
+    q2 = disp_comment(
+        "questions-2",
+        QUESTIONS,
+        author="claude-login",
+        created_at=50,
+        url="https://github.com/owner/repo/pull/42#issuecomment-questions-2",
+    )
+    dispatcher.process(disp_ticket(ready_ci, ready_green, q1, a1, q2, head=HEAD_A, ci=green_ci))
+
+    a2 = disp_comment(
+        "answer-2",
+        max_body("answer", "Switch to monospace font."),
+        author="maxharris1",
+        created_at=60,
+        url="https://github.com/owner/repo/pull/42#issuecomment-answer-2",
+    )
+    dispatcher.process(disp_ticket(ready_ci, ready_green, q1, a1, q2, a2, head=HEAD_A, ci=green_ci))
+    assert handled_outcome(queue, "answer-2") == "resumed-review"
+
+    _finish_next_job(queue, "codex", "verdict-1")
+    v1 = disp_comment(
+        "verdict-1",
+        VERDICT.format(round="1/3", head=HEAD_A, verdict="REVISE", risk="high")
+        + "- [blocking] f-2 Handle empty header.\n",
+        author="codex-login",
+        created_at=70,
+        url="https://github.com/owner/repo/pull/42#issuecomment-verdict-1",
+    )
+    final_ticket = disp_ticket(ready_ci, ready_green, q1, a1, q2, a2, v1, head=HEAD_A, ci=green_ci)
+    dispatcher.process(final_ticket)
+    assert handled_outcome(queue, "verdict-1") == "queued-review-fix"
+
+    live_store = KnowledgeStore(live_db)
+    live_sig = _claim_signature(live_store)
+    live_record = ticket_memory.to_record(recall(live_store, registry, "owner/repo", "42", head=HEAD_A))
+    assert len(live_sig) == 5
+    recalled_texts = [entry["text"] for entry in live_record["entries"]]
+    assert any("Failed checks: unit-tests, lint" in text for text in recalled_texts)
+    assert any("f-0 (pass):" in text for text in recalled_texts)
+    assert any("Switch to monospace font." in text for text in recalled_texts)
+    assert not any("Use the house font." in text for text in recalled_texts)
+    assert any("f-2" in text for text in recalled_texts)
+
+    fresh_db = tmp_path / "fresh.db"
+    fresh_queue = SQLiteJobQueue(fresh_db, clock=lambda: 100.0)
+    StateSchema(state_path=fresh_db, connect=fresh_queue.connect).initialize()
+    fresh_store = KnowledgeStore(fresh_db)
+    rebuilt_count = rebuild_from_state_db(
+        live_db,
+        final_ticket,
+        registry=registry,
+        trusted_logins=dispatcher.trusted_logins,
+        approvals=dispatcher.approvals,
+        store=fresh_store,
+    )
+    assert rebuilt_count == len(live_sig)
+    assert _claim_signature(fresh_store) == live_sig
+    assert (
+        ticket_memory.to_record(recall(fresh_store, registry, "owner/repo", "42", head=HEAD_A))
+        == live_record
+    )
+
+    moved_ticket = disp_ticket(ready_ci, ready_green, q1, a1, q2, a2, v1, head=HEAD_B, ci=green_ci)
+    moved_db = tmp_path / "moved.db"
+    moved_queue = SQLiteJobQueue(moved_db, clock=lambda: 100.0)
+    StateSchema(state_path=moved_db, connect=moved_queue.connect).initialize()
+    moved_store = KnowledgeStore(moved_db)
+    assert (
+        rebuild_from_state_db(
+            live_db,
+            moved_ticket,
+            registry=registry,
+            trusted_logins=dispatcher.trusted_logins,
+            approvals=dispatcher.approvals,
+            store=moved_store,
+        )
+        == len(live_sig)
+    )
+    assert _claim_signature(moved_store) == live_sig
+
+    assert (
+        rebuild_from_state_db(
+            live_db,
+            final_ticket,
+            registry=registry,
+            trusted_logins=dispatcher.trusted_logins,
+            approvals=dispatcher.approvals,
+        )
+        == 0
+    )
+
+
+def test_knowledge_store_rollback_keeps_dispatch_and_rebuild_restores_projection(
+    tmp_path: Path,
+) -> None:
+    from tests.test_dispatcher import VERDICT, handled_outcome, ticket as disp_ticket
+    from tests.test_max_actions import QUESTIONS, body as max_body, comment as disp_comment
+
+    baseline_db = tmp_path / "baseline.db"
+    baseline_queue = SQLiteJobQueue(baseline_db, clock=lambda: 100.0)
+    StateSchema(state_path=baseline_db, connect=baseline_queue.connect).initialize()
+    baseline_schema = _schema_snapshot(baseline_db)
+
+    def run_case(case_dir: Path, *, downgrade_before_verdict: bool):
+        case_dir.mkdir()
+        db_path = case_dir / "orch.db"
+        logs: list[str] = []
+        dispatcher, queue, registry = _make_project_dispatcher(db_path, logs=logs)
+        queue.enqueue(
+            JobRequest(
+                repo="owner/repo",
+                ticket_id="42",
+                action="build",
+                recipient="claude",
+                source_comment_id="go-1",
+                timeout_seconds=5400,
+            ),
+            dedupe_key="build:go-1",
+        )
+        _finish_next_job(queue, "claude", "ready-1")
+
+        r1 = disp_comment(
+            "ready-1",
+            _ready_with_delta(
+                HEAD_A,
+                finding="f-0",
+                change="Initial verified implementation",
+                object_key="qa/pr-42/initial.txt",
+                sha256=SHA256_A,
+            ),
+            author="claude-login",
+            created_at=10,
+            url="https://github.com/owner/repo/pull/42#issuecomment-ready-1",
+        )
+        green_ci = {HEAD_A: CIResult("success")}
+        dispatcher.process(disp_ticket(r1, head=HEAD_A, ci=green_ci))
+
+        q1 = disp_comment(
+            "questions-1",
+            QUESTIONS,
+            author="claude-login",
+            created_at=20,
+            url="https://github.com/owner/repo/pull/42#issuecomment-questions-1",
+        )
+        dispatcher.process(disp_ticket(r1, q1, head=HEAD_A, ci=green_ci))
+        a1 = disp_comment(
+            "answer-1",
+            max_body("answer", "Keep the rollback-safe cache."),
+            author="maxharris1",
+            created_at=30,
+            url="https://github.com/owner/repo/pull/42#issuecomment-answer-1",
+        )
+        dispatcher.process(disp_ticket(r1, q1, a1, head=HEAD_A, ci=green_ci))
+        assert _schema_snapshot(db_path) == baseline_schema
+
+        if downgrade_before_verdict:
+            conn = sqlite3.connect(db_path)
+            try:
+                assert knowledge_store.downgrade(conn, to_version=0) == 0
+            finally:
+                conn.close()
+
+        _finish_next_job(queue, "codex", "verdict-1")
+        v1 = disp_comment(
+            "verdict-1",
+            VERDICT.format(round="1/3", head=HEAD_A, verdict="REVISE", risk="high")
+            + "- [blocking] f-1 Verify downgrade resilience.\n",
+            author="codex-login",
+            created_at=40,
+            url="https://github.com/owner/repo/pull/42#issuecomment-verdict-1",
+        )
+        final_ticket = disp_ticket(r1, q1, a1, v1, head=HEAD_A, ci=green_ci)
+        dispatcher.process(final_ticket)
+        assert handled_outcome(queue, "verdict-1") == "queued-review-fix"
+
+        fix_jobs_before = _query_rows(
+            db_path, "SELECT id FROM jobs WHERE action = 'fix' AND source_comment_id = 'verdict-1'"
+        )
+        assert len(fix_jobs_before) == 1
+        dispatcher.process(final_ticket)
+        fix_jobs_after = _query_rows(
+            db_path, "SELECT id FROM jobs WHERE action = 'fix' AND source_comment_id = 'verdict-1'"
+        )
+        assert fix_jobs_after == fix_jobs_before
+        assert dispatcher._source_errors == {}
+        assert _query_rows(db_path, "SELECT * FROM poll_errors") == []
+
+        if downgrade_before_verdict:
+            assert any(
+                "KnowledgeMigrationError" in line or "OperationalError" in line
+                for line in logs
+            )
+            conn = sqlite3.connect(db_path)
+            try:
+                assert knowledge_store.upgrade(conn) == knowledge_store.LATEST_VERSION
+            finally:
+                conn.close()
+            rebuilt = rebuild_from_state_db(
+                db_path,
+                final_ticket,
+                registry=registry,
+                trusted_logins=dispatcher.trusted_logins,
+                approvals=dispatcher.approvals,
+            )
+            assert rebuilt == 3
+
+        return db_path, registry
+
+    rollback_db, registry = run_case(tmp_path / "rollback", downgrade_before_verdict=True)
+    control_db, _ = run_case(tmp_path / "control", downgrade_before_verdict=False)
+
+    rollback_store = KnowledgeStore(rollback_db)
+    control_store = KnowledgeStore(control_db)
+    assert _claim_signature(rollback_store) == _claim_signature(control_store)
+    assert ticket_memory.to_record(
+        recall(rollback_store, registry, "owner/repo", "42", head=HEAD_A)
+    ) == ticket_memory.to_record(
+        recall(control_store, registry, "owner/repo", "42", head=HEAD_A)
     )
