@@ -67,13 +67,25 @@ def resolve_local_checkout(
 
 
 def resolve_trusted_revision(checkout: Path, factory_ref: str) -> str:
-    candidates = [
-        f"refs/remotes/origin/{factory_ref}^{{commit}}",
-        f"refs/heads/{factory_ref}^{{commit}}",
-        f"refs/tags/{factory_ref}^{{commit}}",
-    ]
+    candidates = [*_branch_refs(factory_ref), f"refs/tags/{factory_ref}^{{commit}}"]
     if _HEX_SHA.fullmatch(factory_ref):
         candidates.append(f"{factory_ref}^{{commit}}")
+    return _first_revision(checkout, candidates, factory_ref)
+
+
+def resolve_branch_revision(checkout: Path, branch: str) -> str:
+    """Resolve a branch, never a tag, a bare commit or an alias such as HEAD, to its commit."""
+    done = _run_git(checkout, "check-ref-format", "--branch", branch)
+    if done.returncode != 0 or done.stdout.decode("utf-8", errors="replace").strip() != branch:
+        raise GitCheckoutError(f"{branch!r} is not a branch name")
+    return _first_revision(checkout, _branch_refs(branch), branch)
+
+
+def _branch_refs(branch: str) -> list[str]:
+    return [f"refs/remotes/origin/{branch}^{{commit}}", f"refs/heads/{branch}^{{commit}}"]
+
+
+def _first_revision(checkout: Path, candidates: list[str], factory_ref: str) -> str:
     for ref in candidates:
         done = _run_git(checkout, "rev-parse", "--verify", "--quiet", ref)
         if done.returncode == 0:
@@ -104,8 +116,24 @@ def git_tree_blobs(checkout: Path, revision: str) -> dict[str, str]:
     return blobs
 
 
+def git_tree_entries(checkout: Path, revision: str) -> dict[str, tuple[str, str]]:
+    """Map every path in the tree, directories included, to its (mode, object id)."""
+    raw = _git_stdout(checkout, "ls-tree", "--full-tree", "-r", "-t", "-z", revision)
+    entries: dict[str, tuple[str, str]] = {}
+    for entry in raw.split(b"\x00"):
+        meta_bytes, sep, path_bytes = entry.partition(b"\t")
+        parts = meta_bytes.decode("ascii", errors="replace").split(" ")
+        if sep and len(parts) == 3:
+            entries[path_bytes.decode("utf-8", errors="surrogateescape")] = (parts[0], parts[2])
+    return entries
+
+
+def git_blob_bytes(checkout: Path, sha: str) -> bytes:
+    return _git_stdout(checkout, "cat-file", "blob", sha)
+
+
 def git_read_blob(checkout: Path, sha: str, *, label: str) -> str:
-    raw = _git_stdout(checkout, "cat-file", "blob", sha)
+    raw = git_blob_bytes(checkout, sha)
     try:
         return raw.decode("utf-8")
     except UnicodeError as exc:
