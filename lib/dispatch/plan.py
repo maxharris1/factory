@@ -16,6 +16,7 @@ from lib.dispatch.helpers import (
     _round_number,
     _scope,
     _stored_plan_mode,
+    _ticket_block,
     plan_mode_of as plan_mode_of,
     plan_slot_for as plan_slot_for,
 )
@@ -28,7 +29,7 @@ from lib.dispatch.types import (
     TrackedTicket,
 )
 from lib.factory_md import effective_estimate, padded_estimate, padding_text
-from lib.feeder_gates import FILE_PATH, matches_at_or_under
+from lib.feeder_gates import FILE_PATH, matches_at_or_under, parse_gate_lines, path_tokens
 from lib.followups import (
     SplitPart,
     approved_design_refs,
@@ -129,7 +130,8 @@ def _split_child_risk(parent_risk: str, part: SplitPart, hold_paths: Collection[
         return "high"
     if parent_risk == "low":
         return "low"
-    paths = _named_paths(" ".join((part.title, *part.criteria)))
+    prose = _URL.sub(" ", " ".join((part.title, part.scope, *part.criteria)))
+    paths = [*_named_paths(prose), *path_tokens(prose), *(part.touches or ())]
     if parent_risk == "high" and paths and all(_low_risk_path(path, hold_paths) for path in paths):
         return "low"
     return "high"
@@ -160,6 +162,18 @@ def _parent_design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
     return approved_design_refs(ref for ref in raw if design_ref_ok(ref))
 
 
+def _parent_contract(ticket: TrackedTicket) -> tuple[tuple[str, ...], tuple[str, ...], frozenset[str]]:
+    from lib.feeder import parse_intake
+
+    body = ticket.issue_body
+    if body is None and ticket.brief_comment is not None:
+        body = _ticket_block(ticket.brief_comment.body)
+    if body is None:
+        return (), (), frozenset()
+    parent = parse_intake(body, ())
+    return parent.goal, parent.out_of_scope, parse_gate_lines(body, ticket.repo).touches
+
+
 def _render_split_child(
     ticket: TrackedTicket,
     *,
@@ -171,6 +185,7 @@ def _render_split_child(
     journeys: tuple[Journey, ...],
     design_refs: tuple[str, ...],
 ) -> tuple[str, str]:
+    goal, out_of_scope, touches = _parent_contract(ticket)
     return split_issue(
         _split_issue_number(ticket),
         plan_url,
@@ -181,6 +196,9 @@ def _render_split_child(
         depends_on,
         journeys,
         design_refs,
+        goal=goal,
+        out_of_scope=out_of_scope,
+        touches=touches,
     )
 
 
