@@ -1,31 +1,37 @@
 ---
 name: headless-engineering
-description: Curated headless engineering principles, per-type playbooks, and sub-agent policy distilled from pstack for factory plan and build jobs.
+description: Task-specialized engineering principles, playbooks, and delegation technique for factory plan and build jobs.
 ---
 
 # Headless engineering
 
-Distilled engineering discipline from pstack for headless factory jobs. Every choice serves one goal: clean, minimal, verified code that merges on the first review.
+Practical engineering technique distilled from pstack for factory plan and build jobs. Operating rules, pre-ready gates, and handoff formats live in the role brief and `factory-builder/SKILL.md`.
 
 ## Core principles
 
-- **Model the domain.** Name the data shape and organizing structure (state machine, typed model, table/registry) before writing logic. Validate at system boundaries; trust internal types and keep core logic pure.
-- **Laziness protocol & subtract before you add.** Bias to deletion and the smallest diff that meets the criteria. Remove dead weight and collapse one-caller wrappers first. Never ship speculative abstractions or belt-and-suspenders guards that "might help".
-- **Fix root causes & attack the premise.** Trace every bug to the first place the system went wrong; every shipped line traces to evidence. If two fixes sharing a premise fail the same gate, test the premise directly before writing another fix.
-- **Test behavior, not implementation.** Assert observable user or API outcomes so tests fail when behavior breaks and survive internal refactors. Prefer no test over a brittle mock-heavy test.
-- **Comments discipline.** Keep a comment only for a non-obvious *why* the code cannot express (external/vendor constraints, public API contracts, issue/RFC links). Never add narration, section banners, or workaround sermons.
+- **Model the domain.** Name the data shape and structure (state machine, typed model, registry) before writing logic. Validate at boundaries; trust internal types and keep core logic pure.
+- **Subtract before you add.** Bias to deletion and the smallest diff meeting the criteria. Remove dead weight and one-caller wrappers first; never ship speculative abstractions or redundant guards.
+- **Fix root causes & attack the premise.** Trace bugs to the first place the system went wrong. If two fixes sharing a premise fail the same gate, test the premise directly before writing another fix.
+- **Test behavior, not implementation.** Assert observable outcomes so tests fail when behavior breaks and survive refactors. Prefer no test over a brittle mock-heavy test.
+- **Diff hygiene & comments.** Strip narrating comments, section banners, dead defensive guards, workaround sermons, and unrelated edits. Keep a comment only for a non-obvious *why* (external constraints, public API contracts, issue/RFC links).
+
+## Scoped fixes
+
+For narrow fixes (a failing test, single bug, `<=5` touched files, or one subsystem), go straight to the failing target, direct callers, and targeted tests; skip unrelated codebase discovery. This takes precedence over delegation.
 
 ## Playbook by ticket type
 
-Follow the block matching the ticket's `Type:` line (default `feature`):
+Follow the block matching `Type:` (default `feature`) and its verification method:
 
-- **feature:** Name the data shape and module boundary first. Build in small verifiable units, keep the diff focused on the criteria, and verify against the real artifact.
-- **bug-fix:** Reproduce on the matching surface first. Binary-search to the confirmed mechanism. Write a failing regression test first when a cheap local test path exists (`tdd`), apply the minimal fix, and paste failing-then-passing output.
-- **refactoring:** Pin current behavior with tests or snapshots before moving structure. Subtract dead weight first, migrate callers and delete legacy APIs in one wave, and confirm the diff lowers reader load without changing behavior.
-- **perf-issue:** Measure a baseline first. Apply the cheapest lever that hits the target (don't do it -> don't repeat it -> do it less/later/cheaper). Cite before/after measurements on the real artifact.
+- **bug-fix:** Reproduce on the failing surface and isolate root cause. Verify with a failing-then-passing regression test (`tdd`) or real-surface before/after repro. Challenge the premise if two fixes fail the same gate.
+- **perf-issue:** Measure a reproducible baseline (latency, allocations, query/IO count). Apply the cheapest lever (`don't do it -> don't repeat it -> do it less/later/cheaper`) and verify with before/after measurements on the same workload.
+- **feature:** Name data shape and module boundary first. Build in verifiable units and verify with boundary/behavior tests plus real-artifact or live QA journey checks.
+- **refactoring:** Pin observable behavior with existing tests or snapshots first. Remove dead weight, migrate callers, and delete legacy APIs in one wave, then confirm unchanged behavior.
 
-## Sub-agent policy
+## Delegation technique
 
-- **Default to direct execution** on focused 1-4 file builds and all fix rounds. Never spawn frontier sub-agents for routine edits or single-module changes.
-- **Parallel slice workers:** On a large build spanning disjoint files or modules, you may delegate bounded slices to lower-tier helpers using the brief's model line for the ticket type (`feature, refactoring`, `bug-fix`, or `perf-issue`; use `hardest tasks` only for genuinely subtle concurrency/algorithmic slices). Give each writing helper its own worktree and a strict file scope; review its diff yourself. Helpers never push, post, or open PRs.
-- **Diff-gated comment hygiene:** On a first build only, if your diff adds new comments or docstrings, run one cheap-tier `comment-sicko` pass (`judgment and prose` model line, `<pstack>/agents/comment-sicko.md`) over the diff to strip narration and flag workaround code. Skip it on fix rounds and when your diff adds no comments.
+When delegating slices on a large multi-module build (optional; skip for scoped fixes), pick the brief's model line per slice (`feature, refactoring`, `bug-fix`, `perf-issue`; reserve `hardest tasks` for subtle concurrency or algorithms). Give each writing helper its own worktree and disjoint file scope, and inspect its diff before integrating.
+
+## Proof and stop contracts
+
+Preserve the brief's proof and stop contracts: record real command or observation proof per `ac-<n>`, post `questions` on genuine product ambiguity or an unmet dependency, and stop at handoff.

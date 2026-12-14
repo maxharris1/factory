@@ -1191,6 +1191,7 @@ class Browser:
         os.close(from_chrome)
         self._buffer = b""
         self._id = 0
+        self._events: list[dict] = []
         target = self._call("Target.createTarget", url="about:blank")["targetId"]
         self.session = self._call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
         self.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-reduced-motion", "value": "reduce"}])
@@ -1211,6 +1212,17 @@ class Browser:
             if reply.get("id") == self._id:
                 assert "error" not in reply, reply["error"]
                 return reply["result"]
+            if "method" in reply:
+                self._events.append(reply)
+
+    def drain_events(self) -> list[dict]:
+        while b"\0" in self._buffer:
+            raw, self._buffer = self._buffer.split(b"\0", 1)
+            reply = json.loads(raw)
+            if "method" in reply:
+                self._events.append(reply)
+        events, self._events = self._events, []
+        return events
 
     def call(self, method: str, **params: object) -> dict:
         return self._call(method, self.session, **params)

@@ -12,9 +12,10 @@ from lib import job_detail
 from lib.brief import render_brief
 from lib.cli import _retry_refusal
 from lib.device_pool import DevicePool
+from lib.dispatch import helpers as dispatch_helpers
 from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.retry import _stopped_harness_job
-from lib.dispatch.types import CIResult
+from lib.dispatch.types import CIResult, Comment
 from lib.dispatcher import ShipError
 from lib.factory_md import QaLane, parse_factory_context
 from lib.handoff import parse_comment
@@ -40,7 +41,9 @@ from tests.test_ci_fresh import AFTER, BEFORE
 from tests.test_ci_fresh_run import RUN, FreshRunBoard, actions_row, gated
 from tests.test_dispatcher import RETRY as BOARD_RETRY
 from tests.test_qa_hold_wake import EVIDENCED, approve as approve_held, held
+from tests.test_ready_ci_gate import on_base
 from tests.test_remote_start import config_of, machines_file
+from tests.test_review_before_ci import board_with
 
 pytestmark = pytest.mark.usefixtures("every_wake_reaches_grok")
 
@@ -107,23 +110,46 @@ def _approved_report_run(
     *,
     qa=None,
     ship: str = "handoff",
+    approved: str = HEAD_A,
 ) -> Harness:
     run = Harness(tmp_path, qa_config(gate="report") if qa is None else qa, ship=ship)
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
     run.poll()
     run.finish("codex", "v1")
-    run.post("v1", verdict(HEAD_A, "APPROVE"))
+    run.post("v1", verdict(approved, "APPROVE"))
     run.poll()
     return run
 
 
-def _pass_and_queue_check(run: Harness, report_id: str = "q1") -> None:
+def _pass_after_manual_qa(run: Harness, approve: Comment, head: str = HEAD_A) -> None:
+    run.poll()
+    run.dispatcher.qa.enqueue(
+        run.thread.snapshot(), approve, head=head, review_round=1, trigger="approve"
+    )
+    _pass_and_queue_check(run, "q1", head)
+
+
+def _pass_and_queue_check(run: Harness, report_id: str = "q1", head: str = HEAD_A) -> None:
+    run.post(
+        report_id,
+        qa_report(head, "PASS", body=f"Evidence: https://evidence.example/run/{report_id}\n"),
+    )
+    run.finish("qa", report_id)
+    run.poll(12)
+
+
+def _queue_report_check(run: Harness, approve: Comment, report_id: str = "q1") -> None:
     run.post(
         report_id,
         qa_report(HEAD_A, "PASS", body=f"Evidence: https://evidence.example/run/{report_id}\n"),
     )
     run.finish("qa", report_id)
-    run.poll(12)
+    run.poll(3)
+    assert _evidence_check_jobs(run) == []
+    queued, _answered = run.dispatcher._queue_evidence_check(
+        run.thread.snapshot(), approve, head=HEAD_A, review_round=1, report_id=report_id
+    )
+    assert queued
 
 
 class TestAc1:
@@ -144,6 +170,100 @@ class TestAc1:
         run.poll(12)
 
         assert len(_evidence_check_jobs(run)) == 1
+
+    @pytest.mark.parametrize("approved", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+    def test_short_and_full_approve_each_queue_one_check(
+        self, tmp_path: Path, approved: str
+    ) -> None:
+        run = _approved_report_run(tmp_path, approved=approved)
+        assert _outcome(run, "v1") == "handed-off"
+        assert run.actions.handoffs == [HEAD_A]
+
+        _pass_and_queue_check(run, "q1")
+        _slow_poll(run)
+
+        [(job_id, state, data)] = _evidence_check_jobs(run)
+        assert state == "queued"
+        assert data["evidence"]["qa"]["report_id"] == "q1"
+        assert run.rows("SELECT head, source_comment_id FROM jobs WHERE id = ?", job_id) == [
+            (HEAD_A, "v1")
+        ]
+        assert run.actions.handoffs == [HEAD_A]
+
+    @pytest.mark.parametrize("approved", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+    def test_stale_approve_after_gate_switch_queues_no_check(
+        self, tmp_path: Path, approved: str
+    ) -> None:
+        run = Harness(tmp_path, qa_config(gate="block"))
+        run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+        run.poll()
+        run.thread.base = replace(
+            run.thread.base,
+            factory=replace(run.thread.base.factory, qa=qa_config(gate="report")),
+        )
+        run.finish("codex", "v1")
+        run.post("v1", verdict(approved, "APPROVE", "2/3"))
+        run.poll()
+        assert _outcome(run, "v1") == "stale-approve"
+
+        _pass_and_queue_check(run, "q1")
+
+        assert _evidence_check_jobs(run) == []
+        assert run.actions.handoffs == []
+
+    @pytest.mark.parametrize("late", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+    def test_ignored_late_approve_leaves_check_on_accepted_approve(
+        self, tmp_path: Path, late: str
+    ) -> None:
+        run = _approved_report_run(tmp_path)
+        run.post("late", verdict(late, "APPROVE", "2/3"))
+
+        _pass_and_queue_check(run, "q1")
+
+        assert _outcome(run, "late") == "after-handoff"
+
+        [(job_id, _state, data)] = _evidence_check_jobs(run)
+        assert run.rows("SELECT source_comment_id FROM jobs WHERE id = ?", job_id) == [("v1",)]
+        assert data["round"] == "1/3"
+        assert run.actions.handoffs == [HEAD_A]
+
+    @pytest.mark.parametrize("late", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+    def test_approve_on_stuck_ticket_queues_no_check(self, tmp_path: Path, late: str) -> None:
+        run = Harness(tmp_path, qa_config(gate="block"))
+        run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+        run.poll()
+        for _ in range(2):
+            run.finish("codex", None)
+            run.poll(3)
+        assert run.rows("SELECT stuck, stuck_reason FROM ticket_state") == [(1, "job-failed-2")]
+        run.thread.base = replace(
+            run.thread.base,
+            factory=replace(run.thread.base.factory, qa=qa_config(gate="report")),
+        )
+        run.post("late", verdict(late, "APPROVE", "2/3"))
+        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+        run.finish("qa", "q1")
+        _slow_poll(run, 5)
+
+        assert _outcome(run, "late") == "ticket-stuck"
+        assert _evidence_check_jobs(run) == []
+        assert run.actions.handoffs == []
+
+    @pytest.mark.parametrize("late", [HEAD_A, HEAD_A[:12]], ids=["full", "short"])
+    def test_approve_on_stuck_ticket_leaves_check_on_accepted_approve(
+        self, tmp_path: Path, late: str
+    ) -> None:
+        run = _approved_on_red_start_before_ci(tmp_path)
+        _fail_fix_twice(run)
+        run.post("late", verdict(late, "APPROVE", "2/3"))
+        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+        run.finish("qa", "q1")
+        _slow_poll(run, 5)
+
+        assert _outcome(run, "late") == "ticket-stuck"
+        [(job_id, _state, data)] = _evidence_check_jobs(run)
+        assert run.rows("SELECT source_comment_id FROM jobs WHERE id = ?", job_id) == [("v1",)]
+        assert data["round"] == "1/3"
 
     @pytest.mark.parametrize("case", ["restored-head", "late-approve", "carried-late"])
     def test_round_change_does_not_requeue_approved_report_check(
@@ -224,9 +344,7 @@ class TestAc1:
                 run.dispatcher.qa.enqueue(
                     run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
                 )
-                run.post("q1", qa_report(HEAD_A, "PASS", body="Evidence: https://evidence.example/run/q1\n"))
-                run.finish("qa", "q1")
-                run.poll()
+                _queue_report_check(run, approve)
                 checks = _evidence_check_jobs(run)
                 assert len(checks) == 1 and checks[0][1] == "queued"
                 assert run.actions.handoffs == [] and run.actions.merges == []
@@ -346,7 +464,7 @@ class TestAc1:
         q_run.dispatcher.qa.enqueue(
             q_run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
         )
-        _pass_and_queue_check(q_run, "q1")
+        _queue_report_check(q_run, approve)
         check = q_run.queue.claim("codex")
         assert check is not None
         q_run.post("eq1", question_body)
@@ -369,7 +487,7 @@ class TestAc1:
         fail_run.dispatcher.qa.enqueue(
             fail_run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
         )
-        _pass_and_queue_check(fail_run, "q1")
+        _queue_report_check(fail_run, approve)
         for _ in range(2):
             fail_run.finish("codex", None)
             fail_run.poll(3)
@@ -473,9 +591,8 @@ class TestAc1:
         )
         approve_held(run, scenarios("qa-1"))
         run.poll()
-        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
-        run.finish("qa", "q1")
-        run.poll(3)
+        approve = next(comment for comment in run.thread.comments if comment.id == "v1")
+        _queue_report_check(run, approve)
         assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["queued"]
         assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
         if check_state in ("running", "cancelled-slot"):
@@ -556,7 +673,7 @@ class TestAc1:
         run.dispatcher.qa.enqueue(
             run.thread.snapshot(), approve, head=HEAD_A, review_round=1, trigger="approve"
         )
-        _pass_and_queue_check(run, "q1")
+        _queue_report_check(run, approve)
         later_ready = run.post("r2", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
         check = run.queue.claim("codex")
         assert check is not None
@@ -582,6 +699,12 @@ class TestAc1:
             "closed-pr",
             "no-pr",
             "gate-block",
+            "unrelated-short-approve",
+            "stale-short-approve",
+            "ambiguous-short-approve",
+            "edited-short-approve",
+            "untrusted-short-approve",
+            "evidence-check-short-approve",
         ],
     )
     def test_no_check_when(self, tmp_path: Path, case: str) -> None:
@@ -633,17 +756,62 @@ class TestAc1:
             )
             run.finish("qa", "q1")
             run.poll(12)
-        elif case == "untrusted-approve":
+        elif case in ("untrusted-approve", "untrusted-short-approve"):
+            approved = HEAD_A if case == "untrusted-approve" else HEAD_A[:12]
             run = Harness(tmp_path, qa_config(gate="report"))
             run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
             run.poll()
             run.finish("codex", "v1")
-            untrusted = run.post("v1", verdict(HEAD_A, "APPROVE"), author="stranger")
+            untrusted = run.post("v1", verdict(approved, "APPROVE"), author="stranger")
             run.poll()
             run.dispatcher.qa.enqueue(
                 run.thread.snapshot(), untrusted, head=HEAD_A, review_round=1, trigger="approve"
             )
             _pass_and_queue_check(run, "q1")
+        elif case == "unrelated-short-approve":
+            run = Harness(tmp_path, qa_config(gate="report"))
+            run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+            run.poll()
+            run.finish("codex", "v1")
+            approve = run.post("v1", verdict(HEAD_B[:12], "APPROVE"))
+            _pass_after_manual_qa(run, approve)
+        elif case == "stale-short-approve":
+            run = _approved_report_run(tmp_path, approved=HEAD_A[:12])
+            approve = next(comment for comment in run.thread.comments if comment.id == "v1")
+            run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1")), head=HEAD_B)
+            _pass_after_manual_qa(run, approve, HEAD_B)
+        elif case == "ambiguous-short-approve":
+            twin = HEAD_A[:12] + "b" * 28
+            run = Harness(tmp_path, qa_config(gate="report"))
+            run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+            run.poll()
+            run.finish("codex", "v1")
+            run.post("v1", verdict(HEAD_A, "REVISE"))
+            run.post("r2", ready(twin, "2/3", body=scenarios("qa-1")), head=twin)
+            run.poll()
+            run.finish("codex", "v2")
+            assert sorted(run.rows("SELECT DISTINCT head FROM jobs WHERE action = 'review'")) == [
+                (HEAD_A,),
+                (twin,),
+            ]
+            approve = run.post("v2", verdict(HEAD_A[:12], "APPROVE", "2/3"))
+            _pass_after_manual_qa(run, approve, twin)
+        elif case == "edited-short-approve":
+            run = Harness(tmp_path, qa_config(gate="report"))
+            run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+            run.poll()
+            run.finish("codex", "v1")
+            approve = run.thread.post(
+                "v1", verdict(HEAD_A[:12], "APPROVE"), at=run.now[0], edited_at=run.now[0]
+            )
+            _pass_after_manual_qa(run, approve)
+        elif case == "evidence-check-short-approve":
+            run = Harness(tmp_path, qa_config(gate="report"))
+            run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+            run.poll()
+            run.finish("codex", "v1")
+            approve = run.post("v1", evidence_verdict(HEAD_A[:12]))
+            _pass_after_manual_qa(run, approve)
         elif case == "no-approve":
             run = Harness(tmp_path, qa_config(gate="report"))
             ready_comment = run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
@@ -853,9 +1021,7 @@ class TestAc1:
         run.poll(2)
         assert _outcome(run, "rebase-1") == "queued-rebase"
 
-        run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
-        run.finish("qa", "q1")
-        run.poll(3)
+        _queue_report_check(run, approve)
         assert [state for _id, state, _data in _evidence_check_jobs(run)] == ["queued"]
 
         fix = run.queue.claim("claude")
@@ -1113,3 +1279,97 @@ class TestAc2:
             "Run the verify skill",
         ):
             assert forbidden not in brief, forbidden
+
+
+@pytest.mark.parametrize(
+    ("outcome", "accepted"),
+    [
+        ("handed-off", True),
+        ("handed-off-reconciled", True),
+        ("merge-queue", True),
+        ("merged", True),
+        ("approve-ci-red-fix", True),
+        (None, False),
+        ("stale-approve", False),
+        ("after-handoff", False),
+        ("ticket-stuck", False),
+        ("superseded-approve", False),
+        ("rejected-over-cap", False),
+        ("verdict-while-blocked", False),
+        ("approve-ci-not-green", False),
+        ("ticket-abandoned", False),
+        ("duplicate-verdict", False),
+    ],
+)
+def test_accepted_approve_outcomes(outcome: str | None, accepted: bool) -> None:
+    assert dispatch_helpers._accepted_approve(outcome) is accepted
+
+
+@pytest.mark.job_bound
+@pytest.mark.parametrize("late_head", [sha(1), sha(1)[:12]], ids=["full", "short"])
+def test_ci_silence_deferred_late_approve_never_sources_check(
+    tmp_path: Path, late_head: str
+) -> None:
+    board = board_with(tmp_path, on=True)
+    reported = on_base(board, "dev")
+    board.factory = replace(
+        board.factory, qa=qa_config(gate="report"), ci_silence_grace_minutes=1
+    )
+    pr = board.open("42", sha(1))
+    pr.ci[sha(1)] = "pending"
+    board.go(pr, "go-42")
+    board.poll()
+    build = board.claim("claude")
+    board.ready(pr, sha(1), "r1", body=scenarios("qa-1"))
+    board.queue.finish(build.id, owner="claude", handoff_comment_id="r1")
+    board.poll()
+    review = board.claim("codex")
+    board.post(pr, "v1", verdict(sha(1), "APPROVE"), "codex-login")
+    v1_comment = pr.comments[-1]
+    board.queue.finish(review.id, owner="codex", handoff_comment_id="v1")
+    board.poll()
+
+    for _ in range(10):
+        if board.state("42")["stuck_reason"] == "ci-never-started":
+            break
+        board.now[0] += 60
+        board.poll()
+    assert board.state("42")["stuck_reason"] == "ci-never-started"
+
+    board.post(pr, "late", verdict(late_head, "APPROVE", "2/3"), "codex-login")
+    board.dispatcher.qa.enqueue(
+        board.snapshot(pr), v1_comment, head=sha(1), review_round=1, trigger="approve"
+    )
+    qa = board.claim("qa")
+    board.post(pr, "q1", qa_report(sha(1), "PASS", body=EVIDENCED), "grok-login")
+    board.queue.finish(qa.id, owner="qa", handoff_comment_id="q1")
+    for _ in range(2):
+        board.now[0] += STOPPED_POLL_SECONDS + 1
+        board.poll()
+
+    assert (board.outcome("q1"), board.outcome("v1"), board.outcome("late")) == (
+        "qa-reported",
+        None,
+        None,
+    )
+    machines = machines_file(tmp_path, box_enabled=False)
+    pool = DevicePool(board.queue, config_of(machines))
+    assert pool.claim("codex") is None
+
+    pr.mergeable, pr.mergeable_state = None, None
+    reported.add(sha(1))
+    pr.ci[sha(1)] = "success"
+    for _ in range(2):
+        board.now[0] += STOPPED_POLL_SECONDS + 1
+        board.poll()
+
+    assert (board.outcome("v1"), board.outcome("late")) == ("merge-queue", "after-handoff")
+    claimed = pool.claim("codex")
+    assert claimed is not None
+    job, _placement = claimed
+    detail = json.loads(job.request.detail or "{}")
+    assert (detail.get("source"), job.request.source_comment_id, detail.get("round")) == (
+        "qa-evidence",
+        "v1",
+        "1/3",
+    )

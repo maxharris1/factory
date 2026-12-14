@@ -105,7 +105,7 @@ commands:
   doctor           canary the pinned poteto-mode skill
   doctor-runtime   check PyYAML, markdown-it-py and the shared dispatcher database
   eval-report      weekly eval report from a local log directory
-  eval-corpus      export a labeled corpus or score offline classifier predictions
+  eval-corpus      export a labeled corpus or cohort, or score offline classifier predictions
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
@@ -204,6 +204,17 @@ eval-corpus export --db PATH [--since TIME] [--until TIME] [--repo PATH]
   once seven days have passed by --until or the latest transition.
   --repo fills files and a missing summary from read-only git show, and
   also mines git log for Revert commits and 7-day same-file fix commits.
+
+eval-corpus cohort --db PATH [--since TIME] [--until TIME] [--cutoff TIME]
+                   --out PATH
+  Freeze a benchmark cohort from an orch.db snapshot opened read-only:
+  one JSON object recording the pinned baseline revision, window,
+  maturity cutoff (default --until or the latest transition), inclusion
+  rules and adjudication source, then one record per shipped ticket in
+  id order with project, work type, risk, merged revision, the first
+  job's factory, skills and brief revisions, and QA results reported by
+  the ship. Evidence after the cutoff is ignored, and an outcome the
+  cutoff has not settled is labeled unknown.
 
 eval-corpus score --corpus PATH --predictions PATH [--min-recall FLOAT]
                   [--max-fp-rate FLOAT] [--json]
