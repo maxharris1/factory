@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import heapq
 import re
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
@@ -515,6 +516,11 @@ def _preflight(
                 f"{tid}: {kind.capitalize()} line names {', '.join(sorted(ids)) or 'none'}, "
                 f"graph has {', '.join(sorted(edges)) or 'none'}"
             )
+    if linear_drafts is not None and (external := _linear_keys(draft.body, linear_drafts)["conflicts with"]):
+        raise PublishError(
+            f"{tid}: Conflicts with line names {', '.join(sorted(external))} outside the initiative; "
+            "the feeder does not enforce Linear conflicts"
+        )
     resolved = _resolved_body(draft, *_gate_refs(draft, provisional, linear_drafts), key)
     if stray := _unresolved_gates(resolved, repo, linear_drafts):
         raise PublishError(f"{tid}: gate line the publisher cannot rewrite names {', '.join(stray)}")
@@ -734,11 +740,12 @@ def stage_publish(
                 client.add_linear_blocker(entry.repo, entry.external_id, blocker_id=dependency.key)
 
     created_ids = frozenset(entry.external_id for entry in entries.values())
+    unassigned = linear_drafts - created_ids if linear else None
     verified: dict[str, StoredTicket] = {}
     for draft in order:
         tid, repo = draft.ticket.id, draft.ticket.repo
         stored = client.read_ticket(repo, entries[tid].external_id)
-        problem = _readback_problem(draft, entries[tid], stored, configs[repo], intake[tid], linear_drafts, created_ids)
+        problem = _readback_problem(draft, entries[tid], stored, configs[repo], intake[tid], unassigned, created_ids)
         if problem is not None:
             raise halt(tid, problem)
         entries[tid] = replace(entries[tid], readback_verified=True)
@@ -752,7 +759,7 @@ def stage_publish(
             stored = client.activate_ticket(entry.repo, entry.external_id, state=intake[tid])
             if stored.state != intake[tid]:
                 raise halt(tid, f"activation left state {stored.state!r}, not intake state {intake[tid]!r}")
-            kept = stored.linear_blocked_by == verified[tid].linear_blocked_by
+            kept = Counter(stored.linear_blocked_by) == Counter(verified[tid].linear_blocked_by)
         else:
             stored = client.activate_ticket(entry.repo, entry.external_id, label=intake[tid])
             if intake[tid] not in stored.labels:

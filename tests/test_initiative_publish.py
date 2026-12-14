@@ -609,6 +609,15 @@ class _NoBlocks:
             {},
             "b: Depends on line names P09-1, graph has none",
         ),
+        ((_staged("a", "a.py", body=_body("Conflicts with: ENG-77")),), {}, "a: Conflicts with line names ENG-77"),
+        (
+            (
+                _staged("P09-1", "a.py"),
+                _staged("b", "b.py", conflicts_with=("P09-1",), body=_body("Conflicts with: P09-1, OPS-8")),
+            ),
+            {},
+            "b: Conflicts with line names OPS-8",
+        ),
     ],
 )
 def test_linear_preflight_refuses_before_any_tracker_write(drafts, kwargs, message) -> None:
@@ -641,3 +650,27 @@ def test_linear_activation_must_land_in_intake_state_with_blockers_intact() -> N
 
     with pytest.raises(ReadbackMismatchError, match="activation changed the stored ticket"):
         _stage_linear(drafts, DropsBlockers())
+
+
+def test_linear_draft_id_equal_to_its_assigned_key_verifies() -> None:
+    fake = FakeLinearTracker()
+    manifest = _stage_linear((_staged("APP-1", "a.py"), _staged("b", "b.py", depends_on=("APP-1",))), fake)
+    assert {tid: entry.external_id for tid, entry in manifest.entries.items()} == {"APP-1": "APP-1", "b": "APP-2"}
+    assert "Depends on: APP-1\n" in fake.tickets["APP-2"].body
+    assert fake.tickets["APP-2"].linear_blocked_by == (("APP-1", "backlog"),)
+    assert manifest.activated == ("APP-1",)
+
+
+def test_linear_activation_accepts_reordered_native_blockers() -> None:
+    reverse = lambda stored: replace(stored, linear_blocked_by=stored.linear_blocked_by[::-1])
+    fake = FakeLinearTracker(reverse, external={"OPS-8": "started"})
+    drafts = (_staged("a", "a.py", body=_body("Depends on: ENG-77, OPS-8")), _staged("b", "b.py"))
+    assert _stage_linear(drafts, fake).activated == ("a", "b")
+
+    class ChangesBlockerStatus(FakeLinearTracker):
+        def activate_ticket(self, repo, external_id, *, state):
+            stored = super().activate_ticket(repo, external_id, state=state)
+            return replace(stored, linear_blocked_by=tuple((key, "canceled") for key, _ in stored.linear_blocked_by))
+
+    with pytest.raises(ReadbackMismatchError, match="activation changed the stored ticket"):
+        _stage_linear(drafts, ChangesBlockerStatus(external={"OPS-8": "started"}))
