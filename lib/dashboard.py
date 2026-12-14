@@ -172,7 +172,7 @@ jobs per repo, by repo. `lanes` lists the launching and running lanes,
 newest started first, then up to RECENT_QA_LANES other lanes that finished
 within QA_LANE_WINDOW seconds, newest finished first. Each is {repo,
 ticket_id, run, lane, lane_no, runner, state, agent_url, has_stream,
-scenarios, telemetry}.
+scenarios, elapsed_seconds, telemetry}.
 `repo` and `ticket_id` come from the lane's qa_runs row, or None without
 one. `run` and `lane` are the run and lane ids as two 16-character halves,
 or None when an id is not 32 hex. A page can open `/replay/<lane_id>` from
@@ -1738,7 +1738,8 @@ def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> l
     scenarios = _qa_lane_scenarios(connection, "l.")
     select = (
         f"SELECT {'r.repo, r.ticket_id' if runs else 'NULL AS repo, NULL AS ticket_id'}, l.run_id, l.lane_id, "
-        f"l.lane_no, l.runner, l.state, l.agent_url, {scenarios}, {stream} AS has_stream FROM qa_lanes AS l "
+        f"l.lane_no, l.runner, l.state, l.agent_url, l.started_at, l.finished_at, {scenarios}, "
+        f"{stream} AS has_stream FROM qa_lanes AS l "
         + ("LEFT JOIN qa_runs AS r ON r.run_id = l.run_id " if runs else "")
     )
     rows = [
@@ -1765,6 +1766,9 @@ def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> l
             "agent_url": _qa_agent_url(row["agent_url"]),
             "has_stream": bool(row["has_stream"]),
             "scenarios": _qa_asked(row["scenarios"]),
+            "elapsed_seconds": _age(
+                now if row["finished_at"] is None else epoch.read(row["finished_at"]), row["started_at"]
+            ),
             "telemetry": live.get(str(row["lane_id"])) if row["state"] in open_states else None,
         }
         for row in rows

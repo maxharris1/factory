@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tree view: rules and data</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0;background:#1a1b26}
+.m{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.lab{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8}
+.pan{min-width:0;padding:14px 16px 16px;background:#1f2230;box-shadow:0 0 0 1px rgba(255,255,255,.07)}
+.h2{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px;margin:0 0 12px;font:600 13px/1.3 'JetBrains Mono',ui-monospace,monospace;color:#c0caf5}
+.sq{display:inline-block;width:7px;height:7px;margin-right:9px;background:#9ece6a}
+.btn{display:inline-block;padding:6px 12px;border:1px solid #414868;background:#13141c;color:#c0caf5;font:500 12px/1.4 'JetBrains Mono',ui-monospace,monospace;cursor:pointer}
+.tag{padding:0 7px;border:1px solid #414868;font-size:12px;line-height:1.5;color:#a9b1d6;white-space:nowrap}
+.sg{position:absolute}.rd{background:#4f7a4a}.hot{background:#c0caf5}
+.fh{background:repeating-linear-gradient(90deg,#7aa2f7 0 4px,transparent 4px 8px);animation:fh .8s steps(8) infinite}
+.fv{background:repeating-linear-gradient(180deg,#7aa2f7 0 4px,transparent 4px 8px);animation:fv .8s steps(8) infinite}.fvu{animation-direction:reverse}
+.wh{background:repeating-linear-gradient(90deg,#8b93b8 0 4px,transparent 4px 8px)}.wv{background:repeating-linear-gradient(180deg,#8b93b8 0 4px,transparent 4px 8px)}
+.dh{background:repeating-linear-gradient(90deg,#8b93b8 0 2px,transparent 2px 6px)}.dv{background:repeating-linear-gradient(180deg,#8b93b8 0 2px,transparent 2px 6px)}
+.ah{position:absolute;width:0;height:0;border-left:8px solid #7aa2f7;border-top:5px solid transparent;border-bottom:5px solid transparent}.ahw{border-left-color:#8b93b8}
+@keyframes fh{to{background-position:8px 0}}@keyframes fv{to{background-position:0 8px}}
+@media (prefers-reduced-motion:reduce){.fh,.fv{animation:none}}
+.nd{position:absolute;box-sizing:border-box;display:flex;flex-direction:column;gap:5px;padding:10px 12px;text-align:left;cursor:pointer;font:inherit;color:#c0caf5;overflow:hidden}
+.nd:hover{filter:brightness(1.25)}
+.ti{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font:13px/17px 'Geist',ui-sans-serif,system-ui,sans-serif}
+.tile{position:absolute;box-sizing:border-box;display:block;overflow:hidden;box-shadow:inset 0 0 0 1px rgba(255,255,255,.07);text-decoration:none;color:#c0caf5;cursor:pointer}.tile:hover{filter:brightness(1.2)}
+.chip{flex:none;padding:0 6px;border:1px solid rgba(169,177,214,.4);background:rgba(169,177,214,.09);color:#a9b1d6;font-size:11px;line-height:1.6;font-weight:500}
+.tb{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:13px;line-height:1.5}
+.tb th,.tb td{padding:8px 12px 8px 0;text-align:left;vertical-align:top;border-bottom:1px solid #2a2e42}
+.tb thead th{font:500 11px/1.4 'JetBrains Mono',ui-monospace,monospace;letter-spacing:.08em;text-transform:uppercase;color:#8b93b8;border-bottom:1px solid #414868}
+.tb tbody th{font-weight:600;color:#c0caf5}
+.tb td{color:#a9b1d6}
+.tb tr:last-child th,.tb tr:last-child td{border-bottom:0}
+.k{font-family:'JetBrains Mono',ui-monospace,Menlo,monospace;font-size:12px;color:#c0caf5;font-variant-numeric:tabular-nums}
+.sw{display:inline-block;width:10px;height:10px;margin-right:7px;vertical-align:-1px;box-shadow:0 0 0 1px rgba(255,255,255,.18)}
+.mk{position:absolute;width:22px;height:22px;background:#c0caf5;color:#1a1b26;font:700 12px/22px 'JetBrains Mono',ui-monospace,monospace;text-align:center}
+.no{flex:none;display:inline-block;width:22px;height:22px;margin-right:8px;background:#c0caf5;color:#1a1b26;font:700 12px/22px 'JetBrains Mono',ui-monospace,monospace;text-align:center}
+.cap{font-size:13px;line-height:1.45;color:#a9b1d6}
+.cap b{display:block;font-size:14px;color:#c0caf5}
+.lead{margin:0;max-width:980px;font-size:16px;line-height:1.5;color:#c0caf5}
+.note{margin:12px 0 0;font-size:13px;color:#a9b1d6}
+</style>
+</helmet>
+<div style="min-height: 100vh; box-sizing: border-box; background: #1a1b26; color: #c0caf5; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 14px; line-height: 1.5">
+<main style="box-sizing: border-box; width: 100%; margin: 0 auto; padding: 28px 24px 32px; display: flex; flex-direction: column; gap: 16px">
+
+<div style="display: flex; flex-direction: column; gap: 6px">
+<h1 class="m" style="margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em">Rules and data</h1>
+<p class="lead">How tickets become chains, columns, rows and lines, what the controls do, what is left out, and the data the dashboard has to publish first. The packet's README in the factory repo says the same in full and wins where the two differ.</p>
+</div>
+<section class="pan">
+<h2 class="h2"><span><i class="sq" aria-hidden="true"></i>1 · Where it lives</span><span style="font-weight: 400; color: #a9b1d6"></span></h2>
+<table class="tb">
+<thead><tr><th scope="col" style="width: 26%">Rule</th><th scope="col" style="width: 74%">Detail</th></tr></thead>
+<tbody>
+<tr><th scope="row">A third view</th><td>Tree is a view of the Tickets page, beside Board and Table. In <span class="k">lib/dashboard_pages/tickets.py</span>, <span class="k">VIEWS</span> gains a third entry. Board and Table do not change.</td></tr>
+<tr><th scope="row">The page around it</th><td>The heading, view switch, project filter, sentence and five counters on board 1 show where the view sits. This reference does not specify them. The tree is the one panel under them.</td></tr>
+<tr><th scope="row">Project filter</th><td>The tree shows the chains of the project chosen in the page's filter. With "all", chains from every project share the timeline, and the ticket on each tile already names its project.</td></tr>
+</tbody>
+</table>
+</section>
+<section class="pan">
+<h2 class="h2"><span><i class="sq" aria-hidden="true"></i>2 · Chains</span><span style="font-weight: 400; color: #a9b1d6"></span></h2>
+<table class="tb">
+<thead><tr><th scope="col" style="width: 26%">Rule</th><th scope="col" style="width: 74%">Detail</th></tr></thead>
+<tbody>
+<tr><th scope="row">What a chain is</th><td>Tickets joined by any of three links: one depends on the other, one was split from the other, or one is the leftover fixes from the other's review. A ticket with no link is a chain of one.</td></tr>
+<tr><th scope="row">Slices are not drawn</th><td>A ticket the planner cut into slices is one tile: the ticket. It is done when it has shipped, in progress while any slice is, waiting while any slice waits. Slices' links to other tickets belong to their ticket.</td></tr>
+<tr><th scope="row">Leftovers</th><td>A leftover ticket gets a tile with the chip "leftover" and the name "Fixes left by the review of #N". It joins its source by the dotted line.</td></tr>
+<tr><th scope="row">Which chains show</th><td>Every chain with a ticket in progress, waiting, not started or needing you. A finished chain shows only while the day it finished is on screen; today always is.</td></tr>
+<tr><th scope="row">Order, top to bottom</th><td>Chains with something in progress, waiting or needing you first. Then chains where only not-started tickets remain. Then finished chains. Inside each group, lowest root ticket first.</td></tr>
+<tr><th scope="row">Name</th><td>The root ticket's name. With several roots: the lowest-numbered root's name and "and N more". A name written at filing is not in this build.</td></tr>
+<tr><th scope="row">Type tag</th><td>The root ticket's type. Left out when it states none.</td></tr>
+<tr><th scope="row">Count line</th><td>Counts tickets, not leftovers: "23 of 30 done · 1 in progress · 2 waiting". Then leftovers: "1 leftover not started". A finished chain adds "finished Sat 12 Dec". Singular forms: "1 ticket done", "1 ticket in progress".</td></tr>
+</tbody>
+</table>
+</section>
+<section class="pan">
+<h2 class="h2"><span><i class="sq" aria-hidden="true"></i>3 · Columns</span><span style="font-weight: 400; color: #a9b1d6"></span></h2>
+<table class="tb">
+<thead><tr><th scope="col" style="width: 26%">Rule</th><th scope="col" style="width: 74%">Detail</th></tr></thead>
+<tbody>
+<tr><th scope="row">One set for every chain</th><td>All chains share the same columns, so a column means the same thing in every band. Left to right is time: past, now, what comes after.</td></tr>
+<tr><th scope="row">Earlier</th><td>One pile per chain that has done tickets older than the first day shown. Present only if some chain has a pile.</td></tr>
+<tr><th scope="row">Last done</th><td>Only when the past is folded. Done tickets that a ticket not yet done depends on directly. Every other done ticket is in the pile.</td></tr>
+<tr><th scope="row">Day columns</th><td>Only when going back. One group per day, oldest first, headed "Sat 12 Dec" and "Sun 13 Dec · today" with the number done that day. A ticket sits in the day it shipped. Inside a day, a ticket that depends on another from the same day sits one column to its right, so a day is as many columns wide as its longest same-day run.</td></tr>
+<tr><th scope="row">Now</th><td>Tickets in progress and tickets that need you. Always present, always tinted.</td></tr>
+<tr><th scope="row">Next in line, 2nd in line, …</th><td>Tickets waiting or not started, by how many unfinished tickets stand between them and Now: 1 waits only on tickets that are done, in progress or needing you; 2 waits on a ticket in column 1; and so on. As many columns as the deepest chain needs. Sub-lines: "waiting on one thing", "waiting on two in a row", then none.</td></tr>
+</tbody>
+</table>
+</section>
+<section class="pan">
+<h2 class="h2"><span><i class="sq" aria-hidden="true"></i>4 · Rows and lines</span><span style="font-weight: 400; color: #a9b1d6"></span></h2>
+<table class="tb">
+<thead><tr><th scope="col" style="width: 26%">Rule</th><th scope="col" style="width: 74%">Detail</th></tr></thead>
+<tbody>
+<tr><th scope="row">Rows</th><td>Inside a band each column stacks its tiles on whole rows, 100 apart. A tile takes the row nearest the average row of the unfinished tickets it depends on; with none, of the done ones. Ties go to the lower ticket number.</td></tr>
+<tr><th scope="row">In progress on top</th><td>A ticket in progress with nothing earlier on screen takes the top rows, in ticket order.</td></tr>
+<tr><th scope="row">Leftovers after tickets</th><td>When a leftover and a ticket want the same row, the ticket gets it and the leftover takes the next free row.</td></tr>
+<tr><th scope="row">Roots line up</th><td>A tile with nothing to its left moves to the average row of the tiles that depend on it, so a line runs level where it can.</td></tr>
+<tr><th scope="row">Pile row</th><td>The pile takes the average row of the tiles joined to it.</td></tr>
+<tr><th scope="row">Lines</th><td>One line per link whose two ends are both on screen, of the kind on the Anatomy board. A link to a pile starts at the pile. Nothing is drawn for a link to a ticket outside the chain.</td></tr>
+<tr><th scope="row">No overlaps</th><td>Two tiles never share a column and row. Lines may cross lines; they pass under tiles.</td></tr>
+</tbody>
+</table>
+</section>
+<section class="pan">
+<h2 class="h2"><span><i class="sq" aria-hidden="true"></i>5 · Controls, scroll and links</span><span style="font-weight: 400; color: #a9b1d6"></span></h2>
+<table class="tb">
+<thead><tr><th scope="col" style="width: 26%">Rule</th><th scope="col" style="width: 74%">Detail</th></tr></thead>
+<tbody>
+<tr><th scope="row">A tile is a link</th><td>Selecting a tile opens that ticket's page: <span class="k">ticket.html#t=&lt;ticket&gt;</span>, the link a Floor tile uses. No selection state, no panel, no highlight in the tree.</td></tr>
+<tr><th scope="row">◂ One more day back</th><td>Shows one more day column. A pile does the same. Hidden once every day is shown.</td></tr>
+<tr><th scope="row">◂◂ All the way back</th><td>Shows every day back to the oldest chain's first shipped ticket.</td></tr>
+<tr><th scope="row">Fold the past ▸</th><td>Returns to Now and what is ahead. Shown only after going back.</td></tr>
+<tr><th scope="row">The sentence</th><td>"Now and what is ahead. The past is folded into a pile at the start of each chain." · "Back to Sat 12 Dec. Scroll sideways." · "All the way back to Thu 10 Dec, where the oldest chain began. Scroll sideways."</td></tr>
+<tr><th scope="row">Where it opens</th><td>Scrolled so Now is in view with what is ahead to its right: when folded, four columns sit between the chain labels and Now; after going back, two. At 390 wide Now starts 76 from the left edge. Using a control scrolls to the same place again.</td></tr>
+<tr><th scope="row">Sideways only</th><td>The timeline scrolls sideways inside its box. The page scrolls up and down. Chain labels stay at the left edge.</td></tr>
+<tr><th scope="row">Keyboard</th><td>Tiles, piles and controls are reached with Tab in reading order: controls, then each band left to right. Focus shows the dashboard's usual ring.</td></tr>
+<tr><th scope="row">Nothing to show</th><td>Board 4: the sentence, no controls, and a box that says "No chains to show" with one line on when chains appear.</td></tr>
+</tbody>
+</table>
+</section>
+<section class="pan">
+<h2 class="h2"><span><i class="sq" aria-hidden="true"></i>6 · Not in the tree</span><span style="font-weight: 400; color: #a9b1d6"></span></h2>
+<p style="margin: 0; max-width: 1100px; font-size: 14px; color: #a9b1d6">Left out on purpose, so do not add them: a status word on a tile; the stage (built, reviewed, merged in); the bot, model, round, timer or heartbeat; slices or steps; buttons that act on a ticket; a selected state or a side panel; a type filter; a legend beyond the one line above the timeline. The Board and Table views and the ticket page carry all of that.</p>
+</section>
+<section class="pan">
+<h2 class="h2"><span><i class="sq" aria-hidden="true"></i>7 · Data it needs</span><span style="font-weight: 400; color: #a9b1d6">a dashed tag marks what the dashboard does not publish yet</span></h2>
+<table class="tb">
+<thead><tr><th scope="col" style="width: 20%">The tree needs</th><th scope="col" style="width: 16%">For</th><th scope="col" style="width: 26%">Today</th><th scope="col" style="width: 38%">Where it comes from</th></tr></thead>
+<tbody>
+<tr><th scope="row">Ticket, project, title</th><td>The tile</td><td>Published on every feeder item and ticket row.</td><td>No change.</td></tr>
+<tr><th scope="row">Done, in progress, needs you, waiting</th><td>Column, strip, fill</td><td>In the snapshot, on two kinds of row.</td><td>Done: the ticket row has <span class="k">shipped_how</span>. Needs you: it has a <span class="k">wait</span>, or the feeder item is <span class="k">refused-intake</span>. Waiting: the feeder item is <span class="k">eligible</span>, <span class="k">waiting-capacity</span> or <span class="k">waiting-blocked</span>. In progress: everything else that is tracked or fed.</td></tr>
+<tr><th scope="row">Not started <dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></th><td>Dashed tiles</td><td>Not published: the feeder only sees tickets labelled ready.</td><td>Leftovers the factory filed itself: a <span class="k">followup_filings</span> row with an issue number and no feeder item.</td></tr>
+<tr><th scope="row">Day it shipped</th><td>Day columns</td><td><span class="k">shipped_at</span> is on every ticket row.</td><td>Counted in whole days before today, New York time.</td></tr>
+<tr><th scope="row">Every ticket it depends on <dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></th><td>Lines, column depth</td><td><span class="k">blocked_by</span> exists only while an item is waiting, and lists only what still blocks it.</td><td>The feeder keeps every <span class="k">Depends on</span> ref on the item, each poll that sees it.</td></tr>
+<tr><th scope="row">Split parent <dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></th><td>Folding slices into their ticket</td><td>Not published.</td><td>The feeder keeps the <span class="k">Split from #N</span> number on the item; <span class="k">split_parent(body)</span> in <span class="k">lib/followups.py</span> already reads it.</td></tr>
+<tr><th scope="row">Leftover of <dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></th><td>Leftover tiles, dotted line</td><td>Not published.</td><td><span class="k">followup_filings</span> names the source ticket and the issue filed for it.</td></tr>
+<tr><th scope="row">Type <dc-import name="NewTag" kind="data" hint-size="80px,18px"></dc-import></th><td>Chip, chain tag</td><td>Not published.</td><td>The feeder keeps the <span class="k">Type:</span> value on the item; failing that, the title prefix (<span class="k">feat</span>, <span class="k">fix</span>, <span class="k">refactor</span>, <span class="k">perf</span>, <span class="k">docs</span>). Neither: no chip.</td></tr>
+<tr><th scope="row">Older done tickets</th><td>Piles and "all the way back"</td><td>Every shipped ticket stays in the snapshot.</td><td>Done tickets from the last 14 days are listed. Older ones are counted on the chain's pile and never unfold.</td></tr>
+<tr><th scope="row">Links for tickets already shipped</th><td>Chains that began before this ships</td><td>Never recorded.</td><td>Not backfilled. Such a ticket shows as a chain of one, or not at all once shipped.</td></tr>
+</tbody>
+</table>
+</section>
+<section class="pan">
+<h2 class="h2"><span><i class="sq" aria-hidden="true"></i>8 · Done means</span><span style="font-weight: 400; color: #a9b1d6"></span></h2>
+<table class="tb">
+<thead><tr><th scope="col" style="width: 26%">Rule</th><th scope="col" style="width: 74%">Detail</th></tr></thead>
+<tbody>
+<tr><th scope="row">Matches the boards</th><td>At 1440 wide the Tree view matches board 1 for layout, spacing, colour, type and motion; after "One more day back", board 2; at 390 wide, board 3, with nothing cut off and no sideways scroll of the page itself.</td></tr>
+<tr><th scope="row">Real data only</th><td>Every tile, count and line comes from the snapshot. No sample ticket from these boards ships.</td></tr>
+<tr><th scope="row">Reduced motion</th><td>With <span class="k">prefers-reduced-motion</span>, the in-progress strip and the blue dashes are still.</td></tr>
+<tr><th scope="row">Fits the dashboard</th><td>No external fonts, scripts or images beyond what the dashboard already loads. The page stays under its content security policy.</td></tr>
+<tr><th scope="row">Board and Table untouched</th><td>Both views render as before, and the view switch remembers the choice the way it does today.</td></tr>
+<tr><th scope="row">Tested</th><td>Layout tests cover: no two tiles in one column and row; every line has two ends on screen; a finished chain leaves the day after it finishes; the empty state.</td></tr>
+</tbody>
+</table>
+</section>
+</main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":3240}}'>
+class Component extends DCLogic {
+  renderVals() { return { yes: true, no: false }; }
+}
+</script>
+</body>
+</html>

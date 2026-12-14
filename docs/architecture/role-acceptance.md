@@ -70,7 +70,7 @@ Brief counts exclude skill contents. Read names follow the [pinned inventory](ag
 | QA regression-fallback | none | 13942 | 13647 |
 | QA base-check | verify-live | 14527 | 14061 |
 | QA base-check-fallback | none | 13951 | 13656 |
-| Driver question | none | 1938 | 3028 |
+| Driver question | none | 1938 | 3324 |
 | Intake and triage wake | orchestrator | 862 | 862 |
 | Fresh upkeep pass | maintenance | 1304 | 1658 |
 | Triage follow-up | none | 381 | 591 |

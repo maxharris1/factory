@@ -619,7 +619,7 @@ def test_floor_qa_link_opens_the_lane_on_the_ticket_page(floor_lane) -> None:
     chrome.wait_for("document.querySelector('#link-text')?.textContent === 'LIVE'", "Floor live")
     lane = _load_lane().HELD_QA_RUN
     link = f"""document.querySelector('#fl-qa a[href$="&qa={lane}&lane=1"]')"""
-    assert chrome.run(f"{link}.textContent") == "Open lane 1"
+    assert "reported" in chrome.run(f"{link}.textContent")
     assert not chrome.run("!!document.querySelector('#fl-qa button')")
     chrome.run(f"{link}.click()")
     chrome.wait_for("document.querySelector('#tk-view .rv-auth button')?.checkVisibility()", "lane sign-in")
