@@ -52,12 +52,19 @@ def open_files(pid: int) -> set[str]:
 
 
 def processes() -> list[Proc]:
-    """Every process but zombies, from one ps listing."""
+    """Every process but zombies, from one ps listing.
+
+    Empty where the platform denies `ps` (the Codex macOS sandbox), so leak checks are a
+    no-op there; they still run in CI and in the factory's own checks.
+    """
     ps = shutil.which("ps", path=SYSTEM_PATH) or "ps"
-    listing = subprocess.run(
-        [ps, "-A", "-ww", "-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "command="],
-        capture_output=True, text=True, check=True,
-    ).stdout
+    try:
+        listing = subprocess.run(
+            [ps, "-A", "-ww", "-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "command="],
+            capture_output=True, text=True, check=True,
+        ).stdout
+    except PermissionError:
+        return []
     found = []
     for line in listing.splitlines():
         pid, pgid, stat, command = (line.split(None, 3) + ["", ""])[:4]
