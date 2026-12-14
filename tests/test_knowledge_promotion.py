@@ -175,6 +175,18 @@ def test_only_tickets_agreeing_on_the_behavior_count(registry: ProjectIdentityRe
     assert [r for _, r in pair.local] == [LocalReason.ISOLATED] * 2
 
 
+def test_behaviors_differing_only_in_case_or_spacing_do_not_agree(registry: ProjectIdentityRegistry) -> None:
+    a = 'The parser emits "OK", never "ok".'
+    b = 'The parser emits "ok", never "OK".'
+    given = [sighting(registry, str(i), text=t) for i, t in enumerate([a, b, b], 1)]
+    [proposal] = propose(given, contracts=CONTRACTS).proposals
+    assert (proposal.statement, proposal.ticket_ids) == (b, ("2", "3"))
+    assert propose(given[:2], contracts=CONTRACTS).proposals == ()
+
+    spaced = [sighting(registry, "1", text='Logs "a  b"'), sighting(registry, "2", text='Logs "a b"')]
+    assert propose(spaced, contracts=CONTRACTS).proposals == ()
+
+
 def test_conflicting_recurring_behaviors_stay_local(registry: ProjectIdentityRegistry) -> None:
     keeps = "The parser keeps empty rows"
     given = [sighting(registry, "1"), sighting(registry, "2")]

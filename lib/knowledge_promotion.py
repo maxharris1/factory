@@ -20,7 +20,6 @@ from lib.knowledge_claims import (
     ClaimState,
     KnowledgeClaim,
     KnowledgeClaimError,
-    _normalize_statement,
     claim_id,
     supersede_claim,
 )
@@ -142,7 +141,7 @@ def propose(
         scope = sighting.observation.scope
         assert scope.project_id is not None
         behaviors = lessons.setdefault((scope.project_id, sighting.lesson_key), {})
-        behaviors.setdefault(_normalize_statement(sighting.observation.statement), []).append(sighting)
+        behaviors.setdefault(sighting.observation.statement, []).append(sighting)
 
     proposals = []
     for (project, lesson_key), behaviors in sorted(lessons.items()):
