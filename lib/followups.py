@@ -306,6 +306,10 @@ _SPLIT_TOUCHES = re.compile(r"^(?:[-*+]\s+)?(?:\*\*)?touches:", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"[.;](?=\s|$)|\n")
 _LIST_JOINERS = frozenset({"and", "or", "&"})
 _ANCHOR_REACH = 3
+_MARKER_LINKS = frozenset(
+    {"a", "an", "the", "this", "that", "for", "of", "in", "on", "to", "by", "with", "from", "at", "as", "is", "are",
+     "and", "or", "&", "file", "files", "input", "inputs", "source", "sources"}
+)
 _SPLIT_DEPENDS = re.compile(r"\bdepends\s+on:\s*(.*?)\s*\.?\s*$", re.IGNORECASE)
 _SPLIT_REFS = re.compile(r"(?:parts?\s*)?\d+(?:\s*(?:,|and|&)\s*(?:parts?\s*)?\d+)*", re.IGNORECASE)
 _DESIGN_REF_URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+;=%-]+$")
@@ -609,10 +613,20 @@ def _reachable(words: list[str], first: int, last: int) -> bool:
     return last - first - 1 <= _ANCHOR_REACH and not any(word.endswith(",") for word in words[first:last])
 
 
+def _modifies_other_noun(words: list[str], end: int) -> bool:
+    """Whether the marker ending before word `end` describes the plain word after it, as in `read-only queries`."""
+    if end >= len(words) or words[end - 1][-1] in ",:)" or path_tokens(words[end]):
+        return False
+    word = _bare(words[end])
+    return word.isalpha() and word not in _MARKER_LINKS
+
+
 def _read_only_words(words: list[str]) -> set[int]:
-    """The indexes of the path words a read-only marker covers. A marker ending in `:`, or
-    `read from`, covers the list of paths after it; any other covers the nearer of the path
-    before it and the list after it, within `_ANCHOR_REACH` words and not across a comma."""
+    """The indexes of the path words a read-only marker covers. A marker that describes another
+    word (`read-only queries`) covers none. A marker ending in `:`, or `read from`, covers the
+    list of paths after it, and one whose phrase ends `is <path>` covers that path. Any other
+    covers the nearer of the path before it and the list after it, within `_ANCHOR_REACH`
+    words and not across a comma."""
     paths = [i for i, word in enumerate(words) if path_tokens(word)]
     covered: set[int] = set()
     i = 0
@@ -623,9 +637,19 @@ def _read_only_words(words: list[str]) -> set[int]:
             continue
         while end < len(words) and (later := _marker_end(words, end)) is not None:
             end = later
-        after = next((j for j in paths if j >= end and _reachable(words, end - 1, j)), None)
+        if _modifies_other_noun(words, end):
+            i = end
+            continue
+        after = next((j for j in paths if j >= end), None)
+        named = (
+            after is not None
+            and _bare(words[after - 1]) in ("is", "are")
+            and not any(word.endswith(",") for word in words[end - 1 : after])
+        )
+        if after is not None and not (named or _reachable(words, end - 1, after)):
+            after = None
         before = next((j for j in reversed(paths) if j < i and _reachable(words, j, i)), None)
-        lists = words[end - 1].endswith(":") or _bare(words[end - 1]) == "from"
+        lists = named or words[end - 1].endswith(":") or _bare(words[end - 1]) == "from"
         if after is not None and (lists or before is None or after - end < i - before - 1):
             covered |= _path_list(words, after, paths)
         elif before is not None and not lists:

@@ -1576,10 +1576,25 @@ def _two_part_plan(first: str, second: str) -> str:
         ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py, read from lib/c.py and lib/b.py.", {"lib/a.py"}),
         ("docs/reference.md, lib/b.py", "- ac-1: Update docs/reference.md.", {"docs/reference.md"}),
         ("lib/anchors.py, lib/b.py", "- ac-1: Rename lib/anchors.py.", {"lib/anchors.py"}),
+        (
+            "lib/a.py, lib/b.py",
+            "Scope: Write lib/a.py. The read-only anchor for this part is lib/b.py.\n- ac-1: Write the first half.",
+            {"lib/a.py"},
+        ),
+        (
+            "lib/a.py, lib/b.py",
+            "Scope: Write lib/a.py and the read-only anchor for this part is lib/b.py.\n- ac-1: Write the first half.",
+            {"lib/a.py"},
+        ),
+        ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py to support read-only queries.", {"lib/a.py"}),
+        ("lib/a.py, lib/b.py", "- ac-1: Add read-only queries to lib/a.py.", {"lib/a.py"}),
+        ("lib/a.py, lib/b.py", "- ac-1: Update lib/a.py from the read-only file lib/b.py.", {"lib/a.py"}),
     ],
     ids=[
         "scope-anchor", "extensionless", "filename-prefix", "anchor-list", "trailing-anchor",
-        "read-from-list", "marker-word-in-path", "marker-word-in-filename",
+        "read-from-list", "marker-word-in-path", "marker-word-in-filename", "anchor-is-path",
+        "write-then-anchor-is-path", "read-only-noun-after-write", "read-only-noun-before-write",
+        "read-only-file",
     ],
 )
 def test_prose_write_set_is_exact_and_skips_read_only_anchors(
