@@ -312,7 +312,7 @@ INCLUSION = (
     "an outcome not settled by the cutoff is unknown (immature); with no feeder observation of its project after "
     "it settled and at or before the cutoff, unknown (missing); a regression known only from a recorded outcome, "
     "follow-up or main-fix head not dated at or before the cutoff makes it unknown (undated)",
-    "a feeder row last refreshed after the cutoff has an unknown kind and touches, so an outcome it could settle "
+    "a feeder row last refreshed after the cutoff has an unknown title, kind and touches, so an outcome it could settle "
     "as a follow-up or as a closer file overlap is unknown (undated)",
 )
 _EXPOSURE = ("factory_revision", "skills_lock_sha", "brief_template_hash")

@@ -692,3 +692,22 @@ def test_a_follow_up_is_classified_only_from_its_version_known_by_the_cutoff(coh
         db.execute("UPDATE feeder_items SET seen_at = ? WHERE issue = '76'", (SHIP + 10 * DAY,))
     rows = _records(cohort_snapshot, tmp_path / "cohort.json", "--cutoff", CUTOFF)
     assert _label(rows, "7") == ("unknown", "undated")
+
+
+@pytest.mark.parametrize("later_title", ["investigate #7", "investigate"])
+def test_a_follow_up_title_seen_after_the_cutoff_leaves_a_shipment_unknown(cohort_snapshot, tmp_path, later_title):
+    other = "other/project"
+    with closing(sqlite3.connect(cohort_snapshot)) as db, db:
+        _ship(db, "7", SHIP)
+        _item(db, "76", later_title, SHIP + DAY)
+        db.execute("UPDATE feeder_items SET first_seen_at = ?, seen_at = ? WHERE issue = '76'", (SHIP + 10 * DAY,) * 2)
+        _ship(db, "38", SHIP)
+        _item(db, "73", "investigate #38", SHIP + DAY, bug=1)
+        _ship(db, "6", SHIP - 7 * DAY)
+        _ship(db, "8", SHIP, repo=other)
+        _item(db, "94", "Other project chore", SHIP + 7.5 * DAY, repo=other)
+    rows = _records(cohort_snapshot, tmp_path / "cohort.json", "--cutoff", CUTOFF)
+    assert _label(rows, "7") == ("unknown", "undated")
+    assert _label(rows, "38") == ("positive", "regression-fix")
+    assert _label(rows, "6") == ("negative", "clean-shipped")
+    assert rows["8"]["id"] == f"{other}#8" and _label(rows, "8") == ("negative", "clean-shipped")
