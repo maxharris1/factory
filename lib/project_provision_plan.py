@@ -14,7 +14,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 from lib.orch_yml import DEFAULT_INTAKE_LABEL, Intake
@@ -253,6 +253,8 @@ def _plain(value: Any) -> Any:
         return dict(value)
     if isinstance(value, (set, frozenset)):
         return sorted(value)
+    if isinstance(value, PurePath):
+        return value.as_posix()
     raise TypeError(f"cannot digest {type(value).__name__}")
 
 

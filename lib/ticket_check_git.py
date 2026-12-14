@@ -74,7 +74,10 @@ def resolve_trusted_revision(checkout: Path, factory_ref: str) -> str:
 
 
 def resolve_branch_revision(checkout: Path, branch: str) -> str:
-    """Resolve a branch, never a tag or a bare commit, to its commit."""
+    """Resolve a branch, never a tag, a bare commit or an alias such as HEAD, to its commit."""
+    done = _run_git(checkout, "check-ref-format", "--branch", branch)
+    if done.returncode != 0 or done.stdout.decode("utf-8", errors="replace").strip() != branch:
+        raise GitCheckoutError(f"{branch!r} is not a branch name")
     return _first_revision(checkout, _branch_refs(branch), branch)
 
 

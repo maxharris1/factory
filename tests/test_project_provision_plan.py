@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from lib import project_provision_plan as provision
-from lib.orch_yml import Intake, Project
+from lib.orch_yml import Intake, Project, QaStorage
 from lib.project_identity import ProjectIdentityRegistry, RepoBinding, project_id
 from lib.project_manifest import ProjectManifest, TrustedSettings, validate_manifest
 from lib.project_profiles import PROFILES, render_profile
@@ -17,7 +17,7 @@ from lib.project_scaffold import CHECK, INSTRUCTIONS, SETUP
 NEW = "acme/new-app"
 SHOP = "acme/shop"
 ADDITIVE = {"create-repository", "push-initial-commit", "open-pull-request", "ensure-label", "register-project"}
-READ_ONLY_GIT = {"remote", "rev-parse", "ls-tree", "cat-file"}
+READ_ONLY_GIT = {"remote", "check-ref-format", "rev-parse", "ls-tree", "cat-file"}
 
 
 def _trusted(*registrations: Project) -> TrustedSettings:
@@ -321,6 +321,43 @@ def test_a_tag_is_not_a_base_branch(adopted):
 
     assert [b.code for b in plan.blockers] == ["missing-branch"]
     assert "open-pull-request" not in {op.kind for op in plan.operations}
+
+
+def test_head_is_not_a_base_branch(tmp_path):
+    trusted = TrustedSettings(reviewers=frozenset({"alice"}))
+    manifest = _manifest(SHOP, trusted, trusted_ref="HEAD")
+    root = tmp_path / "shop"
+    _shop(root, {"README.md": "# Shop\n"})
+    _git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+
+    plan = provision.preview(manifest, trusted, ADOPT_PYTHON, checkout=root)
+
+    assert "missing-branch" in [b.code for b in plan.blockers]
+    assert plan.revision is None
+    assert "open-pull-request" not in {op.kind for op in plan.operations}
+
+
+def test_adoption_previews_a_registration_with_qa_storage(adopted):
+    root, _manifest_unused, _trusted_unused = adopted
+    storage = QaStorage(
+        "review-bucket", "us-east-1", None, "EXAMPLE_ACCESS", "EXAMPLE_SECRET", Path("/tmp/qa"),
+        evidence_url="https://qa.example.org",
+    )
+    trusted = _trusted(Project(
+        repo=SHOP, factory_ref="main", intake=Intake(label="factory:ready"), qa_storage=storage,
+    ))
+    manifest = _manifest(SHOP, trusted)
+
+    plan = provision.preview(manifest, trusted, ADOPT_PYTHON, checkout=root)
+
+    assert plan.ready
+    moved = _trusted(Project(
+        repo=SHOP, factory_ref="main", intake=Intake(label="factory:ready"),
+        qa_storage=replace(storage, evidence_root=Path("/tmp/qa-other")),
+    ))
+    with pytest.raises(provision.StalePreviewError):
+        provision.require_current(plan, manifest, moved, ADOPT_PYTHON, checkout=root)
 
 
 def test_adoption_never_adds_over_an_occupied_path(tmp_path):
