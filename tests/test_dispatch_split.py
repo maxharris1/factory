@@ -11,8 +11,10 @@ import lib.dispatch
 import lib.dispatcher
 from lib.dispatcher import Dispatcher
 from lib.dispatch.types import RetryableStateError, TrackedTicket
-from lib.journeys import Journey, QaCheck, QaPlan
-from tests.test_plan_size import SPLIT_BODY, FlakyCreates, SplitFlow, estimated
+from lib.evidence.criteria import numbered
+from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
+from tests.test_approver_credential import MAX
+from tests.test_plan_size import SPLIT_BODY, FlakyCreates, SplitFlow, estimated, size_wakes
 from tests.test_wait import _exec_calls
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -398,8 +400,16 @@ def test_qa_unowned_finish_auto_split_files_nothing(
     assert flow.actions.issues == {}
     assert flow.links() == []
     assert flow.actions.pulls_closed == []
-    assert flow.state()["workflow_state"] == "plan-check"
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert len(size_wakes(flow)) == 1
     assert f"qa-unowned: ac-1 [{REPLAY_JOURNEY}]: {REPLAY_TEXT}" in capsys.readouterr().err
+
+    flow.poll()
+    assert capsys.readouterr().err == ""
+    assert flow.actions.issues == {}
+    assert len(size_wakes(flow)) == 1
+    assert flow.say("501", "/go\nBuild it.", MAX) == "resumed-build"
+    assert flow.state()["workflow_state"] == "building"
 
 
 def test_qa_reordered_split_with_renumbered_ac_ids_files_its_parts(tmp_path: Path) -> None:
@@ -487,3 +497,171 @@ def test_qa_bare_tag_on_child_covers_all_parent_journeys(tmp_path: Path) -> None
     assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
 
     assert list(flow.actions.issues) == [300, 301]
+
+
+@pytest.mark.parametrize(
+    ("journey", "unowned", "tagged"),
+    [
+        ("notes", "Pin a note.", "Unpin a note."),
+        ("export", "Export succeeds.", "Cancel export succeeds."),
+        ("export", "Export succeeds", "Export succeeds when offline"),
+    ],
+    ids=["pin-unpin", "export-cancel-export", "trailing-clause"],
+)
+def test_qa_unowned_substring_action_does_not_cover_dropped_check(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    journey: str,
+    unowned: str,
+    tagged: str,
+) -> None:
+    plan_obj = _qa_plan(
+        (Journey(journey),),
+        (
+            QaCheck("ac-1", (journey,), unowned),
+            QaCheck("ac-2", (journey,), tagged),
+        ),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features=journey)
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### First\n- ac-1: {unowned}\n"
+        f"- ac-2: qa({journey}): {tagged}\n\nEstimate: 150\n\n"
+        f"### Second\n- ac-1: qa({journey}): {tagged}\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert f"qa-unowned: ac-1 [{journey}]: {unowned}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("journey", "checks", "merged"),
+    [
+        (
+            "notes",
+            (
+                QaCheck("ac-1", ("notes",), "Pin a note."),
+                QaCheck("ac-2", ("notes",), "Unpin a note."),
+            ),
+            "qa(notes): Pin a note. Unpin a note.",
+        ),
+        (
+            "export",
+            (QaCheck("ac-1", ("export",), "Export succeeds."),),
+            "qa(export): The stage matches board `foo.html`. Export succeeds.",
+        ),
+    ],
+    ids=["two-checks-merged", "prefix-sentence-merged"],
+)
+def test_qa_merged_criterion_with_distinct_sentences_owns_each_check(
+    tmp_path: Path,
+    journey: str,
+    checks: tuple[QaCheck, ...],
+    merged: str,
+) -> None:
+    plan_obj = _qa_plan((Journey(journey),), checks)
+    flow = QaSplitFlow(tmp_path, plan_obj, features=journey)
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### Merged\n- ac-1: {merged}\n\nEstimate: 150\n\n"
+        "### Backend\n- ac-2: Backend persists the state.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+
+
+def test_qa_unowned_child_truncated_past_live_qa_cutoff_files_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan_obj = _qa_plan(
+        (Journey("export"),),
+        (QaCheck("ac-1", ("export",), "Export succeeds."),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="export")
+    long_criterion = "System captures the operation. " * 700
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### Export\n- ac-1: {long_criterion}\n"
+        "- ac-2: qa(export): Export succeeds.\n\nEstimate: 150\n\n"
+        "### Backend\n- ac-3: Backend persists the state.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "waiting-max-size"
+
+    assert flow.actions.issues == {}
+    assert "qa-unowned: ac-1 [export]: Export succeeds." in capsys.readouterr().err
+
+
+def test_qa_child_within_live_qa_cutoff_emits_live_check_and_files(tmp_path: Path) -> None:
+    plan_obj = _qa_plan(
+        (Journey("export"),),
+        (QaCheck("ac-1", ("export",), "Export succeeds."),),
+    )
+    flow = QaSplitFlow(tmp_path, plan_obj, features="export")
+    short_criterion = "System captures the operation. " * 100
+    split_plan = (
+        "## Proposed split\n\n"
+        f"### Export\n- ac-1: {short_criterion}\n"
+        "- ac-2: qa(export): Export succeeds.\n\nEstimate: 150\n\n"
+        "### Backend\n- ac-3: Backend persists the state.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+
+    assert list(flow.actions.issues) == [300, 301]
+    _, first_body, _ = flow.actions.issues[300]
+    emitted = qa_plan(
+        "verify-app",
+        QA_BASE,
+        (Journey("export"),),
+        ((c.id, c.text) for c in numbered(first_body)),
+    )
+    assert emitted.checks == (QaCheck("ac-2", ("export",), "Export succeeds."),)
+
+
+@pytest.mark.parametrize("fail_at", [1, 2], ids=["none-filed", "one-filed"])
+def test_qa_rejected_pending_split_parks_once_and_recovers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fail_at: int
+) -> None:
+    plan_obj = _qa_plan((Journey("notes"),), ())
+    flow = QaSplitFlow(tmp_path, plan_obj, features="notes")
+    flow.actions.fail_at = fail_at
+    split_plan = (
+        "## Proposed split\n\n"
+        "### Pin\n- ac-1: Pin a note.\n\nEstimate: 150\n\n"
+        "### Backend\n- ac-2: Backend persists the note.\n\nEstimate: 150\n"
+    )
+
+    assert flow.plan("500", "ac=met", estimated(300, split_plan)) == "auto-split"
+    assert flow.state()["workflow_state"] == "plan-check"
+    expected_issues = [] if fail_at == 1 else [300]
+    assert list(flow.actions.issues) == expected_issues
+
+    flow.qa_plan = _qa_plan(
+        (Journey("notes"),),
+        (QaCheck("ac-1", ("notes",), "Pin a note."),),
+    )
+    capsys.readouterr()
+
+    flow.poll()
+
+    assert list(flow.actions.issues) == expected_issues
+    assert flow.links() == []
+    assert flow.actions.pulls_closed == []
+    assert flow.state()["workflow_state"] == "waiting-max"
+    assert len(size_wakes(flow)) == 1
+    assert "qa-unowned: ac-1 [notes]: Pin a note." in capsys.readouterr().err
+
+    flow.poll()
+    flow.poll()
+
+    assert capsys.readouterr().err == ""
+    assert list(flow.actions.issues) == expected_issues
+    assert flow.actions.pulls_closed == []
+    assert len(size_wakes(flow)) == 1
+    assert flow.say("501", "/go\nBuild it as one PR.", MAX) == "resumed-build"
+    assert flow.state()["workflow_state"] == "building"

@@ -41,7 +41,7 @@ from lib.followups import (
     split_parts,
 )
 from lib.handoff import HandoffError, parse_comment, plan_deletions, plan_estimate
-from lib.journeys import Journey, QaCheck, QaPlan
+from lib.journeys import Journey, QaCheck, QaPlan, qa_plan
 from lib.queue import STOPPED_BY_APPROVER, Job, JobRequest, SQLiteJobQueue
 
 if TYPE_CHECKING:
@@ -105,26 +105,52 @@ def _parent_journeys(ticket: TrackedTicket) -> tuple[Journey, ...]:
     return parse_intake(ticket.issue_body or "", ()).journeys
 
 
+_SENTENCE_BREAK = re.compile(r'(?<!\be\.g)(?<!\bi\.e)([.!?][)"\'\]`]*)\s+')
+
+
 def _norm(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
-def _child_owns(child: IntakeTemplate, check_text: str, journey: str) -> bool:
+def _sentences(text: str) -> tuple[str, ...]:
+    norm = _norm(text)
+    if not norm:
+        return ()
+    return tuple(part.removesuffix(".") for part in _SENTENCE_BREAK.sub(r"\1\n", norm).split("\n"))
+
+
+def _matches_check(check_text: str, criterion_text: str) -> bool:
+    needle = _sentences(check_text)
+    haystack = _sentences(criterion_text)
+    if not needle:
+        return not haystack
+    width = len(needle)
+    return any(haystack[i : i + width] == needle for i in range(len(haystack) - width + 1))
+
+
+def _child_qa_plan(parent: QaPlan, child: IntakeTemplate, body: str) -> QaPlan | None:
+    from lib.evidence.criteria import numbered
+
+    if not child.journeys:
+        return None
+    criteria = ((criterion.id, criterion.text) for criterion in numbered(body))
+    emitted = qa_plan(parent.verify, parent.base_sha, child.journeys, criteria)
+    return QaPlan.parse("\n".join(emitted.render()))
+
+
+def _child_owns(child: QaPlan | None, check_text: str, journey: str) -> bool:
+    if child is None:
+        return False
     features = {item.id for item in child.journeys}
     if journey not in features:
         return False
-    needle = _norm(check_text)
-    for criterion in child.qa_criteria:
-        bound = features & set(criterion.journeys) if criterion.journeys else features
-        if journey not in bound:
-            continue
-        haystack = _norm(criterion.text)
-        if needle in haystack if needle else haystack == "":
-            return True
-    return False
+    return any(
+        journey in emitted.journeys and _matches_check(check_text, emitted.text)
+        for emitted in child.checks
+    )
 
 
-def _unowned(plan: QaPlan, children: Collection[IntakeTemplate]) -> tuple[QaCheck, str] | None:
+def _unowned(plan: QaPlan, children: Collection[QaPlan | None]) -> tuple[QaCheck, str] | None:
     for check in plan.checks:
         for journey in check.journeys:
             if not any(_child_owns(child, check.text, journey) for child in children):
@@ -132,17 +158,30 @@ def _unowned(plan: QaPlan, children: Collection[IntakeTemplate]) -> tuple[QaChec
     return None
 
 
-def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...]:
+def _intake_split(
+    ticket: TrackedTicket,
+    plan_text: str,
+    *,
+    comment_id: str = "",
+    plan_url: str = "",
+) -> tuple[SplitPart, ...]:
     from lib.feeder import parse_intake
 
     parts = split_parts(plan_text)
     if not parts:
         return ()
     journeys = split_journeys(parts, _parent_journeys(ticket))
-    children: list[IntakeTemplate] = []
+    children: list[tuple[IntakeTemplate, str]] = []
     for number, part in enumerate(parts, 1):
         _, body = split_issue(
-            _split_issue_number(ticket), "", "", number, part, _child_risk(ticket, part), (), journeys[number - 1]
+            _split_issue_number(ticket),
+            plan_url,
+            comment_id,
+            number,
+            part,
+            _child_risk(ticket, part),
+            (),
+            journeys[number - 1],
         )
         child = parse_intake(body, (ticket.intake_label,))
         if child.defects:
@@ -152,7 +191,7 @@ def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...
             codes = "criteria-mismatch"
             reasons = f"expected {len(part.criteria)} criteria, intake read {len(child.criteria)}"
         else:
-            children.append(child)
+            children.append((child, body))
             continue
         print(
             f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split part {number} rejected: {codes}: {reasons}",
@@ -160,16 +199,18 @@ def _intake_split(ticket: TrackedTicket, plan_text: str) -> tuple[SplitPart, ...
             flush=True,
         )
         return ()
-    qa_plan = QaPlan.parse(ticket.brief_comment.body) if ticket.brief_comment is not None else None
-    if qa_plan is not None and (missing := _unowned(qa_plan, children)) is not None:
-        check, journey = missing
-        print(
-            f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split rejected: "
-            f"qa-unowned: {check.ac} [{journey}]: {check.text}",
-            file=sys.stderr,
-            flush=True,
-        )
-        return ()
+    parent_qa = QaPlan.parse(ticket.brief_comment.body) if ticket.brief_comment is not None else None
+    if parent_qa is not None:
+        child_plans = [_child_qa_plan(parent_qa, child, body) for child, body in children]
+        if (missing := _unowned(parent_qa, child_plans)) is not None:
+            check, journey = missing
+            print(
+                f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split rejected: "
+                f"qa-unowned: {check.ac} [{journey}]: {check.text}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return ()
     return parts
 
 
@@ -178,6 +219,7 @@ class _PendingSplit:
     comment_id: str
     plan_text: str
     since: float
+    closing: bool = False
 
 
 @runtime_checkable
@@ -324,7 +366,12 @@ class PlanCoordinator:
         mapped = ac == "met" and estimate is not None
         over_size = self._plan_over_size(ticket, estimate, plan_deletions(plan_text)) if mapped else None
         parts = (
-            self._auto_split_parts(ticket, plan_text)
+            self._auto_split_parts(
+                ticket,
+                plan_text,
+                comment_id=comment.id,
+                plan_url=_comment_link(comment),
+            )
             if mapped and over_size is not None
             else ()
         )
@@ -379,28 +426,14 @@ class PlanCoordinator:
                     "paused_question_id": comment.id,
                     "paused_plan_text": plan_text,
                 }
-                self.queue.enqueue_in_transaction(
+                self._enqueue_plan_size_wake(
                     connection,
-                    self.port._grok_request(
-                        JobRequest(
-                            repo=ticket.repo,
-                            ticket_id=ticket.ticket_id,
-                            action="clarify",
-                            recipient="grok",
-                            source_comment_id=comment.id,
-                            timeout_seconds=ticket.job_timeout_minutes * 60,
-                            generation=generation,
-                            detail=self.port._project_wake_detail(
-                                ticket,
-                                f"plan-over-size: {over_size}, {_comment_link(comment)}\n"
-                                f"{proposed_split(plan_text)}",
-                            ),
-                        )
-                    ),
-                    dedupe_key=(
-                        f"plan-size:{_scope(ticket.repo, ticket.ticket_id)}:"
-                        f"{comment.id}"
-                    ),
+                    ticket,
+                    comment_id=comment.id,
+                    plan_url=_comment_link(comment),
+                    plan_text=plan_text,
+                    generation=generation,
+                    over_size=over_size,
                 )
             elif mapped:
                 next_state = "building"
@@ -542,19 +575,60 @@ class PlanCoordinator:
         self.port._write_state_label(ticket, next_state)
         return True, outcome
 
+    def _enqueue_plan_size_wake(
+        self,
+        connection: sqlite3.Connection,
+        ticket: TrackedTicket,
+        *,
+        comment_id: str,
+        plan_url: str,
+        plan_text: str,
+        generation: int,
+        over_size: str,
+    ) -> None:
+        self.queue.enqueue_in_transaction(
+            connection,
+            self.port._grok_request(
+                JobRequest(
+                    repo=ticket.repo,
+                    ticket_id=ticket.ticket_id,
+                    action="clarify",
+                    recipient="grok",
+                    source_comment_id=comment_id,
+                    timeout_seconds=ticket.job_timeout_minutes * 60,
+                    generation=generation,
+                    detail=self.port._project_wake_detail(
+                        ticket,
+                        f"plan-over-size: {over_size}, {plan_url}\n"
+                        f"{proposed_split(plan_text)}",
+                    ),
+                )
+            ),
+            dedupe_key=(
+                f"plan-size:{_scope(ticket.repo, ticket.ticket_id)}:"
+                f"{comment_id}"
+            ),
+        )
+
     def _auto_split_parts(
-        self, ticket: TrackedTicket, plan_text: str
+        self,
+        ticket: TrackedTicket,
+        plan_text: str,
+        *,
+        comment_id: str = "",
+        plan_url: str = "",
     ) -> tuple[SplitPart, ...]:
         if ticket.factory.tickets != "github" or not ticket.intake_label:
             return ()
-        return _intake_split(ticket, plan_text)
+        return _intake_split(ticket, plan_text, comment_id=comment_id, plan_url=plan_url)
 
     def _pending_split(self, ticket: TrackedTicket) -> _PendingSplit | None:
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self.connect() as connection:
             row = connection.execute(
                 """
-                SELECT state.plan_check_comment_id, state.paused_plan_text
+                SELECT state.plan_check_comment_id, state.paused_plan_text,
+                       state.split_close_comment_id
                 FROM ticket_state AS state
                 JOIN plan_events AS event
                   ON event.repo = state.repo AND event.ticket_id = state.ticket_id
@@ -575,59 +649,148 @@ class PlanCoordinator:
                 """,
                 key,
             ).fetchone()[0]
+        comment_id = str(row["plan_check_comment_id"])
         return _PendingSplit(
-            str(row["plan_check_comment_id"]),
+            comment_id,
             str(row["paused_plan_text"]),
             float(since or 0.0),
+            closing=row["split_close_comment_id"] == comment_id,
         )
+
+    def _park_rejected_split(
+        self,
+        ticket: TrackedTicket,
+        pending: _PendingSplit,
+        plan_url: str,
+    ) -> None:
+        estimate = plan_estimate(pending.plan_text)
+        over_size = (
+            self._plan_over_size(ticket, estimate, plan_deletions(pending.plan_text))
+            if estimate is not None
+            else None
+        )
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            state = connection.execute(
+                """
+                SELECT generation FROM ticket_state
+                WHERE repo = ? AND ticket_id = ?
+                  AND workflow_state = 'plan-check' AND plan_check_comment_id = ?
+                """,
+                (*key, pending.comment_id),
+            ).fetchone()
+            if state is None:
+                connection.rollback()
+                return
+            generation = int(state["generation"])
+            written = write_workflow_state(
+                connection,
+                ticket.repo,
+                ticket.ticket_id,
+                "waiting-max",
+                source="plan-split-rejected",
+                at=self.queue.now(),
+                guard="workflow_state = 'plan-check' AND plan_check_comment_id = ?",
+                guard_args=(pending.comment_id,),
+                also={
+                    "plan_check_comment_id": None,
+                    "split_close_comment_id": None,
+                    "paused_action": "build",
+                    "paused_recipient": ticket.factory.builder_harness,
+                    "paused_head": None,
+                    "paused_generation": generation,
+                    "paused_question_id": pending.comment_id,
+                    "paused_plan_text": pending.plan_text,
+                },
+            )
+            if not written:
+                connection.rollback()
+                return
+            self._enqueue_plan_size_wake(
+                connection,
+                ticket,
+                comment_id=pending.comment_id,
+                plan_url=plan_url,
+                plan_text=pending.plan_text,
+                generation=generation,
+                over_size=over_size or "auto-split rejected",
+            )
+            connection.execute(
+                """
+                UPDATE plan_events SET outcome = 'waiting-max-size'
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                """,
+                (*key, pending.comment_id),
+            )
+            connection.execute(
+                """
+                UPDATE handled_comments SET outcome = 'waiting-max-size'
+                WHERE repo = ? AND ticket_id = ? AND comment_id = ?
+                  AND outcome = 'auto-split'
+                """,
+                (*key, pending.comment_id),
+            )
+            connection.commit()
+        try:
+            self.port._write_state_label(ticket, "waiting-max")
+        except RetryableStateError:
+            self.port.record_poll_error(ticket.repo, ticket.ticket_id, "waiting-max-label")
 
     def finish_auto_split(self, ticket: TrackedTicket) -> None:
         pending = self._pending_split(ticket)
         if pending is None:
             return
         comment_id = pending.comment_id
-        parts = _intake_split(ticket, pending.plan_text)
-        if not parts:
-            return
-        issue = _split_issue_number(ticket)
-        plan_url = next(
-            (
-                _comment_link(comment)
-                for comment in ticket.comments
-                if comment.id == comment_id
-            ),
-            f"comment:{comment_id}",
-        )
         actions = self.port._review_actions(ticket)
-        numbers: list[int] = []
-        journeys = split_journeys(parts, _parent_journeys(ticket))
-        for number, (part, depends) in enumerate(zip(parts, split_dependencies(parts)), 1):
-            title, body = split_issue(
-                issue,
-                plan_url,
-                comment_id,
-                number,
-                part,
-                _child_risk(ticket, part),
-                tuple(numbers[ref - 1] for ref in depends),
-                journeys[number - 1],
+        if not pending.closing:
+            plan_url = next(
+                (
+                    _comment_link(comment)
+                    for comment in ticket.comments
+                    if comment.id == comment_id
+                ),
+                f"comment:{comment_id}",
             )
-            numbers.append(
-                actions.file_issue(
-                    ticket,
-                    title,
-                    body,
-                    (ticket.intake_label,),
-                    split_marker(comment_id, number),
-                    pending.since,
+            parts = self._auto_split_parts(
+                ticket,
+                pending.plan_text,
+                comment_id=comment_id,
+                plan_url=plan_url,
+            )
+            if not parts:
+                self._park_rejected_split(ticket, pending, plan_url)
+                return
+            issue = _split_issue_number(ticket)
+            numbers: list[int] = []
+            journeys = split_journeys(parts, _parent_journeys(ticket))
+            for number, (part, depends) in enumerate(zip(parts, split_dependencies(parts)), 1):
+                title, body = split_issue(
+                    issue,
+                    plan_url,
+                    comment_id,
+                    number,
+                    part,
+                    _child_risk(ticket, part),
+                    tuple(numbers[ref - 1] for ref in depends),
+                    journeys[number - 1],
                 )
+                numbers.append(
+                    actions.file_issue(
+                        ticket,
+                        title,
+                        body,
+                        (ticket.intake_label,),
+                        split_marker(comment_id, number),
+                        pending.since,
+                    )
+                )
+            actions.comment_once(
+                ticket,
+                split_comment(comment_id, tuple(numbers)),
+                split_link_marker(comment_id),
             )
-        actions.comment_once(
-            ticket,
-            split_comment(comment_id, tuple(numbers)),
-            split_link_marker(comment_id),
-        )
-        self._mark_split_closing(ticket, comment_id)
+            self._mark_split_closing(ticket, comment_id)
         try:
             actions.close_pull(ticket)
         except AlreadyMergedShip:
@@ -652,14 +815,7 @@ class PlanCoordinator:
         """True when this split filed every child, posted its link, and sent
         the parent PR's close, so a closed PR is the split's own close."""
         pending = self._pending_split(ticket)
-        if pending is None:
-            return False
-        with self.connect() as connection:
-            row = connection.execute(
-                "SELECT split_close_comment_id FROM ticket_state WHERE repo = ? AND ticket_id = ?",
-                (ticket.repo.lower(), ticket.ticket_id),
-            ).fetchone()
-        return row is not None and row["split_close_comment_id"] == pending.comment_id
+        return pending is not None and pending.closing
 
     def _abandon_split(self, ticket: TrackedTicket, comment_id: str) -> None:
         with self.connect() as connection:
