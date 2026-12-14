@@ -1,15 +1,15 @@
-"""Select the reviewer pilot cohort from frozen first-review history, fully offline.
+"""Select the reviewer pilot cohort from frozen first-review history, offline.
 
-Run from the repo root:
+Usage:
 
     python3 scripts/review_cohort.py --project maxharris1/factory --db snapshot.db \\
         --history history.jsonl --checkout ../factory --spec pilot.yml \\
         --calibration calibration.json --challenger claude=claude-opus-5-5 --challenger codex=gpt-5.5 \\
         --pins pins.jsonl [--since 2026-12-01T00:00:00Z] [--until 2026-12-14T00:00:00Z]
 
-Inputs are read and never written, and nothing is fetched:
+Inputs are read-only and nothing is fetched:
 - `--db`: a Factory snapshot, opened read-only. It names each ticket's first review,
-  reviewed head, risk, type and the harness that actually executed each build.
+  reviewed head, risk, type and the harness that actually ran each build.
 - `--history`: JSONL, one record per work (`owner/repo#n`) with `opted_in`, `private`,
   `initiative_id`, `parent_id`, the initial `requirements` and dated round-1 `events`.
 - `--checkout`: a local clone of `--project`; it supplies the diff between base and reviewed head.
