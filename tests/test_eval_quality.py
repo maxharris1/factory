@@ -191,6 +191,8 @@ def test_a_finding_without_an_id_keeps_identity_when_its_line_reference_moves(be
     [
         ("Cannot bind localhost:8080", "Cannot bind localhost:8443"),
         ("Cannot reach http://example.com:8080", "Cannot reach http://example.com:8443"),
+        ("Cannot reach example.com:8080", "Cannot reach example.com:8443"),
+        ("Cannot reach https://api.example.com:8080", "Cannot reach https://api.example.com:8443"),
         ("Cannot reach 127.0.0.1:8080", "Cannot reach 127.0.0.1:8443"),
     ],
 )

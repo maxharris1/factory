@@ -9,10 +9,11 @@ Three ledgers stay apart:
   reviewer's finding id (`f-<n>`, as `lib/evidence/findings.py` carries it),
   so the same finding raised again in a later round, however reworded, is one
   finding. A record without an id falls back to its path, rule and summary
-  with shas, line references (`line 12`, `a.py:12`, `#L12`), case and
-  spacing normalised; other numbers, such as status codes and ports, still
-  tell findings apart. A fixed finding is a genuine defect. An overrule is a
-  false positive only when someone confirmed it as one, and a coverage
+  with shas, line references (`line 12`, `#L12`, and `<file>:12` naming the
+  finding's own file), case and spacing normalised; other numbers, such as
+  status codes and ports, still tell findings apart. A fixed finding is a
+  genuine defect. An overrule is a false positive only when someone
+  confirmed it as one, and a coverage
   dispute when it was adjudicated as one; any other overrule, and an open
   finding, is unadjudicated.
 - operator overhead: distinct human decisions, bot answers and wakes, with
@@ -57,11 +58,7 @@ EVENT_KINDS = frozenset({"decision", "answer", "wake"})
 _UNKNOWN_SOURCES = frozenset({"immature", "missing", "undated"})
 _CLEAN_SOURCES = frozenset({"clean-shipped", "overruled-false-positive"})
 _SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
-_LINE_REF = re.compile(
-    r"\b(lines?\s+)\d+(?:\s*-\s*\d+)?"
-    r"|(?<!//)\b((?:[\w.-]+/)*[\w-]+\.[a-z]\w*:)\d+(?:-\d+)?"
-    r"|(#l)\d+(?:-l\d+)?"
-)
+_LINE_REF = re.compile(r"\b(lines?\s+)\d+(?:\s*-\s*\d+)?|(#l)\d+(?:-l\d+)?")
 _SPACE = re.compile(r"\s+")
 
 
@@ -101,13 +98,20 @@ class Quality:
     cutoff: str | None
 
 
+def _line_ref(match: re.Match[str]) -> str:
+    return f"{''.join(filter(None, match.groups()))}#"
+
+
 def finding_id(finding: dict) -> str:
     scope = (str(finding["repo"]).lower(), str(finding["ticket"]))
     if finding.get("id"):
         parts = (*scope, str(finding["id"]).lower())
     else:
         summary = _SHA.sub("<sha>", str(finding["summary"]).lower())
-        summary = _LINE_REF.sub(lambda match: f"{''.join(filter(None, match.groups()))}#", summary)
+        summary = _LINE_REF.sub(_line_ref, summary)
+        name = re.escape(str(finding["path"]).lower().rsplit("/", 1)[-1])
+        if name:
+            summary = re.sub(rf"(?<![\w.:/-])((?:[\w.-]+/)*{name}:)\d+(?:-\d+)?", _line_ref, summary)
         summary = _SPACE.sub(" ", summary).strip()
         parts = (*scope, str(finding["path"]), str(finding["rule"]), summary)
     key = "\0".join(parts)
