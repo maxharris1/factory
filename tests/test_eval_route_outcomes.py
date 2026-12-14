@@ -1,0 +1,766 @@
+from __future__ import annotations
+
+import json
+import random
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+from lib import eval_corpus, eval_route_outcomes, eval_route_trace, exposure, post_ship
+from lib.eval_route_outcomes import EvalRouteOutcomesError
+
+REPO_A = "acme/alpha"
+REPO_B = "acme/beta"
+DAY = 86400.0
+BASE_TS = 1_700_000_000.0
+MATURE_CUTOFF = BASE_TS + 14 * DAY
+TEMPLATE = "c" * 64
+
+
+def _job(n: int) -> str:
+    return f"{n:032x}"
+
+
+def _routing(**routing: object) -> str:
+    return json.dumps({"routing": routing})
+
+
+def _expose(db: sqlite3.Connection, n: int, harness: str, model: str, effort: str, at: float) -> None:
+    db.execute(
+        "INSERT INTO job_exposure (job_id, model, cli_version, brief_sha256, skill_paths, host, factory_revision, "
+        "recorded_at, effort, harness, skills_lock_sha, brief_template_hash) "
+        "VALUES (?, ?, '1.0.0', ?, '[]', 'host-1', ?, ?, ?, ?, ?, ?)",
+        (_job(n), model, "d" * 64, "e" * 40, at, effort, harness, "f" * 64, TEMPLATE),
+    )
+
+
+def _complete_row(
+    work_key: str,
+    *,
+    project: str = REPO_A,
+    risk: str = "low",
+    task_class: str = "feature",
+    assigned_route: str = "claude/opus",
+    executed_route: str = "claude/opus",
+    attempt_id: str | None = None,
+    event_id: str | None = None,
+    role: str = "build",
+    attempt: int = 1,
+    started_at: float = BASE_TS,
+    finished_at: float = BASE_TS + 120.0,
+    active_seconds: float = 40.0,
+    tokens: int = 2000,
+    cost_usd: float = 0.50,
+    status: str = "complete",
+    first_review_verdict: str | None = "approve",
+    post_ship_source: str | None = "clean-shipped",
+    **extra: object,
+) -> dict[str, object]:
+    row: dict[str, object] = {
+        "event_id": event_id or f"ev-{project}-{work_key}-{role}-{attempt}",
+        "project": project,
+        "work_key": work_key,
+        "risk": risk,
+        "task_class": task_class,
+        "attempt_id": attempt_id or f"att-{project}-{work_key}-{role}-{attempt}",
+        "role": role,
+        "attempt": attempt,
+        "assigned_route": assigned_route,
+        "executed_route": executed_route,
+        "status": status,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "active_seconds": active_seconds,
+        "tokens": tokens,
+        "cost_usd": cost_usd,
+    }
+    if first_review_verdict is not None:
+        row["first_review_verdict"] = first_review_verdict
+    if post_ship_source is not None:
+        row["post_ship_source"] = post_ship_source
+        row["shipped_at"] = finished_at
+    row.update(extra)
+    return row
+
+
+def test_ac1_cohort_counts_denominators_pending_unadjudicated_and_segments():
+    rows = [
+        _complete_row("1", project=REPO_A, risk="low", task_class="feature", assigned_route="claude/opus",
+                      executed_route="claude/opus", cost_usd=1.0, tokens=2000, active_seconds=40.0,
+                      started_at=BASE_TS, finished_at=BASE_TS + 100.0, first_review_verdict="approve",
+                      post_ship_source="clean-shipped"),
+        _complete_row("2", project=REPO_A, risk="low", task_class="feature", assigned_route="claude/opus",
+                      executed_route="claude/opus", cost_usd=1.5, tokens=3000, active_seconds=50.0,
+                      started_at=BASE_TS + 200.0, finished_at=BASE_TS + 320.0, first_review_verdict="approve",
+                      post_ship_source="revert"),
+        _complete_row("3", project=REPO_A, risk="low", task_class="feature", assigned_route="claude/opus",
+                      executed_route="claude/opus", cost_usd=2.0, tokens=4000, active_seconds=80.0,
+                      started_at=BASE_TS + 400.0, finished_at=BASE_TS + 700.0, first_review_verdict="revise",
+                      post_ship_source="clean-shipped"),
+        _complete_row("4", project=REPO_A, risk="low", task_class="feature", assigned_route="claude/opus",
+                      executed_route="claude/opus", status="running", cost_usd=0.4, tokens=800,
+                      active_seconds=20.0, started_at=BASE_TS + 800.0, finished_at=BASE_TS + 830.0,
+                      first_review_verdict=None, post_ship_source=None),
+        _complete_row("5", project=REPO_A, risk="low", task_class="feature", assigned_route="claude/opus",
+                      executed_route="claude/opus", cost_usd=0.6, tokens=1200, active_seconds=30.0,
+                      started_at=MATURE_CUTOFF - 2 * DAY - 100.0, finished_at=MATURE_CUTOFF - 2 * DAY,
+                      first_review_verdict="approve", post_ship_source="immature"),
+        _complete_row("1", project=REPO_B, risk="high", task_class="bug-fix", assigned_route="codex/gpt-5",
+                      executed_route="codex/gpt-5", status="failed", attempt=1, cost_usd=1.0, tokens=2000,
+                      active_seconds=30.0, started_at=BASE_TS, finished_at=BASE_TS + 60.0,
+                      first_review_verdict=None, post_ship_source=None),
+        _complete_row("1", project=REPO_B, risk="high", task_class="bug-fix", assigned_route="codex/gpt-5",
+                      executed_route="gemini/pro", fallback=True, status="complete", attempt=2, cost_usd=2.0,
+                      tokens=4000, active_seconds=60.0, started_at=BASE_TS + 70.0, finished_at=BASE_TS + 190.0,
+                      first_review_verdict="approve", post_ship_source="clean-shipped"),
+    ]
+    findings = [
+        {"repo": REPO_A, "ticket": "3", "id": "f-1", "round": 1, "outcome": "open"},
+        {"repo": REPO_A, "ticket": "3", "id": "f-1", "round": 2, "outcome": "fixed"},
+        {"repo": REPO_A, "ticket": "1", "id": "f-2", "round": 1, "outcome": "overruled", "adjudication": "false-positive"},
+        {"repo": REPO_A, "ticket": "2", "id": "f-3", "round": 1, "outcome": "overruled"},
+        {"repo": REPO_B, "ticket": "1", "id": "f-1", "round": 1, "outcome": "overruled", "adjudication": "coverage"},
+    ]
+    events = [
+        {"repo": REPO_A, "ticket": "2", "actor": "human", "kind": "decision", "subject": "revert-policy"},
+        {"repo": REPO_A, "ticket": "2", "actor": "human", "kind": "decision", "subject": "revert-policy"},
+        {"repo": REPO_A, "ticket": "3", "actor": "human", "kind": "decision", "subject": "api-shape"},
+        {"repo": REPO_A, "ticket": "3", "actor": "bot", "kind": "answer", "subject": "clarify"},
+        {"repo": REPO_A, "ticket": "3", "actor": "bot", "kind": "wake", "subject": "retry-1"},
+        {"repo": REPO_A, "ticket": "3", "actor": "bot", "kind": "wake", "subject": "retry-1"},
+    ]
+    followups = [
+        {"repo": REPO_A, "ticket": "2", "issue": "99", "status": "filed"},
+    ]
+
+    report = eval_route_outcomes.build(
+        rows,
+        findings=findings,
+        events=events,
+        followups=followups,
+        cutoff=MATURE_CUTOFF,
+    )
+
+    overall = report.overall
+    assert overall.effective_units == 6
+    assert overall.counts.assigned == 6
+    assert overall.counts.pending == 1
+    assert overall.verified_deliveries == 3
+    assert overall.immature_units == 1
+    assert overall.unadjudicated_units == 1
+
+    vd = overall.verified_deliveries_per_assigned_unit
+    assert (vd.numerator, vd.denominator, vd.pending, vd.unadjudicated) == (3, 4, 1, 1)
+    assert vd.value == 0.75
+    assert vd.status == "estimated"
+
+    assert overall.first_approval_with_followup.numerator == 1
+    assert overall.first_approval_with_followup.denominator == 4
+    assert overall.first_approval_with_followup.pending == 1
+    assert overall.first_approval_with_followup.unadjudicated == 1
+    assert overall.first_approval_without_followup.numerator == 2
+    assert overall.first_approval_without_followup.denominator == 4
+    assert overall.first_approval_without_followup.pending == 1
+    assert overall.first_approval_without_followup.unadjudicated == 1
+
+    esc = overall.mature_confirmed_escapes
+    assert (esc.numerator, esc.denominator, esc.pending, esc.unadjudicated) == (1, 4, 1, 1)
+    assert overall.reversions == 1
+    assert overall.verified_regressions == 0
+
+    fb = overall.false_blocks
+    assert (fb.numerator, fb.denominator, fb.unadjudicated) == (1, 3, 1)
+    assert fb.status == "estimated"
+    assert overall.distinct_findings == 4
+    assert overall.finding_repeats == 1
+
+    hd = overall.human_decisions
+    assert (hd.human_decisions, hd.units_with_human_decision, hd.bot_answers, hd.wakes, hd.repeated_wakes) == (
+        2, 2, 1, 2, 1
+    )
+    assert (hd.denominator, hd.pending, hd.unadjudicated) == (5, 1, 0)
+
+    assert set(report.by_assigned_route) == {"claude/opus", "codex/gpt-5"}
+    assert set(report.by_executed_path) == {"claude/opus", "codex/gpt-5 -> gemini/pro"}
+    assert report.by_assigned_route["codex/gpt-5"].effective_units == 1
+    assert report.by_assigned_route["codex/gpt-5"].fallback_units == 1
+    assert report.by_assigned_route["codex/gpt-5"].costs.total_cost_usd == 3.0
+    assert report.by_assigned_route["codex/gpt-5"].costs.retries == 1
+    assert report.by_executed_path["codex/gpt-5 -> gemini/pro"].costs.total_cost_usd == 3.0
+
+    assert set(report.by_segment) == {
+        f"{REPO_A}|low|feature",
+        f"{REPO_B}|high|bug-fix",
+    }
+    seg_b = report.by_segment[f"{REPO_B}|high|bug-fix"]
+    assert (seg_b.project, seg_b.risk, seg_b.task_class) == (REPO_B, "high", "bug-fix")
+    assert set(seg_b.by_assigned_route) == {"codex/gpt-5"}
+    assert set(seg_b.by_executed_path) == {"codex/gpt-5 -> gemini/pro"}
+    assert report.reconciliation.reconciled is True
+
+
+def test_ac2_fast_approval_followed_by_repair_wall_vs_active_percentiles_and_reconciliation():
+    rows = [
+        _complete_row("10", role="build", attempt=1, attempt_id="u1-b1",
+                      assigned_route="fast-route", executed_route="fast-route",
+                      started_at=BASE_TS, finished_at=BASE_TS + 80.0, active_seconds=30.0,
+                      tokens=1000, cost_usd=0.25, first_review_verdict=None, post_ship_source=None),
+        _complete_row("10", role="review", attempt=1, attempt_id="u1-r1",
+                      assigned_route="fast-route", executed_route="fast-route",
+                      started_at=BASE_TS + 80.0, finished_at=BASE_TS + 100.0, active_seconds=10.0,
+                      tokens=500, cost_usd=0.05, first_review_verdict="approve",
+                      post_ship_source="regression-fix", shipped_at=BASE_TS + 100.0),
+        _complete_row("11", work_kind="repair", repair_of="10", role="build", attempt=1, attempt_id="u1-rep-b1",
+                      risk="medium", task_class="bug-fix",
+                      assigned_route="deep-route", executed_route="deep-route",
+                      started_at=BASE_TS + 500.0, finished_at=BASE_TS + 800.0, active_seconds=160.0,
+                      tokens=3500, cost_usd=1.20, first_review_verdict=None, post_ship_source=None),
+        _complete_row("11", work_kind="repair", repair_of="10", role="review", attempt=1, attempt_id="u1-rep-r1",
+                      risk="medium", task_class="bug-fix",
+                      assigned_route="deep-route", executed_route="deep-route",
+                      started_at=BASE_TS + 800.0, finished_at=BASE_TS + 900.0, active_seconds=20.0,
+                      tokens=1000, cost_usd=0.30, first_review_verdict="approve",
+                      post_ship_source="clean-shipped", shipped_at=BASE_TS + 900.0),
+        _complete_row("20", role="build", attempt=1, attempt_id="u2-b1",
+                      assigned_route="fast-route", executed_route="fast-route",
+                      started_at=BASE_TS, finished_at=BASE_TS + 300.0, active_seconds=100.0,
+                      tokens=2000, cost_usd=0.70, first_review_verdict="approve",
+                      post_ship_source="clean-shipped", shipped_at=BASE_TS + 300.0),
+        _complete_row("30", role="build", attempt=1, attempt_id="u3-b1",
+                      assigned_route="fast-route", executed_route="fast-route",
+                      status="failed", started_at=BASE_TS, finished_at=BASE_TS + 200.0, active_seconds=90.0,
+                      tokens=4000, cost_usd=2.50, first_review_verdict=None, post_ship_source=None),
+    ]
+
+    report = eval_route_outcomes.build(rows, cutoff=MATURE_CUTOFF)
+    assert report.reconciliation.reconciled is True
+    assert report.reconciliation.discrepancies == ()
+
+    by_key = {u.work_keys[0]: u for u in report.units}
+    u1 = by_key["10"]
+    assert u1.assigned_route == "fast-route"
+    assert u1.executed_path == "fast-route -> deep-route"
+    assert (u1.risk, u1.task_class) == ("low", "feature")
+    assert u1.distinct_attempts == 4
+    assert u1.repair_attempts == 2
+    assert u1.repairs == 1
+    assert u1.active_seconds == 220.0
+    assert u1.repair_active_seconds == 180.0
+    assert u1.wall_seconds == 900.0
+    assert u1.repair_wall_seconds == 400.0
+    assert u1.tokens == 6000
+    assert u1.cost_usd == 1.80
+    assert u1.verified_delivery is True
+    assert u1.mature_confirmed_escape is True
+    assert u1.first_approval_bucket == "with-followup"
+
+    fast = report.by_assigned_route["fast-route"]
+    assert fast.effective_units == 3
+    assert fast.verified_deliveries == 2
+    assert fast.counts.lost == 1
+    assert fast.first_approval_with_followup.numerator == 1
+    assert fast.first_approval_without_followup.numerator == 1
+    assert fast.mature_confirmed_escapes.numerator == 1
+    assert fast.mature_confirmed_escapes.denominator == 2
+
+    assert fast.wall_time.p50_seconds == 600.0
+    assert fast.wall_time.p90_seconds == 840.0
+    assert fast.active_time.p50_seconds == 160.0
+    assert fast.active_time.p90_seconds == 208.0
+    assert fast.active_time.total_seconds == 410.0
+
+    assert fast.costs.total_cost_usd == 5.0
+    assert fast.costs.cost_per_verified_delivery_usd == 2.5
+    assert fast.costs.cost_per_verified_delivery_status == "measured"
+    assert fast.costs.total_tokens == 12000
+    assert fast.costs.tokens_per_verified_delivery == 6000.0
+    assert fast.costs.tokens_per_verified_delivery_status == "measured"
+
+    assert report.reconciliation.source_rows == 6
+    assert report.reconciliation.source_distinct_attempts == 6
+    assert report.reconciliation.known_cost_usd == pytest.approx(5.0)
+    assert report.reconciliation.known_tokens == 12000
+    assert report.reconciliation.known_active_seconds == pytest.approx(410.0)
+
+    rng = random.Random(42)
+    shuffled = [*rows, rows[0], rows[2]]
+    rng.shuffle(shuffled)
+    replayed = eval_route_outcomes.build(shuffled, cutoff=MATURE_CUTOFF)
+    assert replayed.reconciliation.duplicate_events_ignored == 2
+    assert replayed.overall == report.overall
+    assert replayed.by_assigned_route == report.by_assigned_route
+    assert replayed.by_executed_path == report.by_executed_path
+    assert replayed.by_segment == report.by_segment
+
+
+def test_ac2_explicit_wall_seconds_includes_repair_and_rejects_partial_repair_timing():
+    rows = [
+        _complete_row("1", attempt_id="a1", started_at=None, finished_at=None,
+                      wall_seconds=120.0, active_seconds=40.0, shipped_at=BASE_TS,
+                      post_ship_source="regression-fix"),
+        _complete_row("2", work_kind="repair", repair_of="1", attempt_id="a2",
+                      started_at=None, finished_at=None, wall_seconds=300.0, active_seconds=80.0,
+                      shipped_at=BASE_TS + 500.0, post_ship_source="clean-shipped"),
+    ]
+    report = eval_route_outcomes.build(rows, cutoff=MATURE_CUTOFF)
+    u = report.units[0]
+    assert u.wall_seconds == 420.0
+    assert u.repair_wall_seconds == 300.0
+    assert u.active_seconds == 120.0
+
+    rows_partial = [
+        rows[0],
+        {**rows[1], "wall_seconds": None},
+    ]
+    partial = eval_route_outcomes.build(rows_partial, cutoff=MATURE_CUTOFF)
+    assert partial.units[0].wall_seconds is None
+    assert partial.overall.wall_time.p50_seconds is None
+    assert partial.overall.wall_time.missing_telemetry == 1
+    assert partial.overall.wall_time.status == "unavailable"
+
+
+def test_ac3_unknown_price_partial_telemetry_zero_deliveries_and_immature_cannot_yield_free_success():
+    unknown_price = eval_route_outcomes.build(
+        [
+            _complete_row("1", harness="unpriced-harness", cost_usd=None, tokens=None,
+                          tokens_in=5000, tokens_out=1000),
+        ],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert unknown_price.overall.verified_deliveries == 1
+    assert unknown_price.overall.costs.unknown_price_attempts == 1
+    assert unknown_price.overall.costs.cost_complete is False
+    assert unknown_price.overall.costs.total_cost_usd is None
+    assert unknown_price.overall.costs.cost_per_verified_delivery_usd is None
+    assert unknown_price.overall.costs.cost_per_verified_delivery_status == "unavailable"
+    assert unknown_price.overall.costs.tokens_per_verified_delivery == 6000.0
+
+    partial = eval_route_outcomes.build(
+        [
+            _complete_row("1", cost_usd=1.0, tokens=2000, active_seconds=30.0),
+            _complete_row("2", cost_usd=None, tokens=None, active_seconds=None, tokens_unknown=1),
+        ],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert partial.overall.costs.cost_complete is False
+    assert partial.overall.costs.tokens_complete is False
+    assert partial.overall.costs.active_complete is False
+    assert partial.overall.costs.cost_per_verified_delivery_usd is None
+    assert partial.overall.costs.tokens_per_verified_delivery is None
+    assert partial.overall.active_time.missing_telemetry == 1
+    assert partial.overall.active_time.status == "estimated"
+
+    zero_verified = eval_route_outcomes.build(
+        [
+            _complete_row("1", status="failed", cost_usd=2.0, tokens=4000,
+                          first_review_verdict=None, post_ship_source=None),
+        ],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert zero_verified.overall.verified_deliveries == 0
+    assert zero_verified.overall.verified_deliveries_per_assigned_unit.value == 0.0
+    assert zero_verified.overall.costs.cost_per_verified_delivery_usd is None
+    assert zero_verified.overall.costs.tokens_per_verified_delivery is None
+    assert zero_verified.overall.wall_time.p50_seconds is None
+    assert zero_verified.overall.active_time.p50_seconds is None
+
+    immature_claimed_clean = eval_route_outcomes.build(
+        [
+            _complete_row("1", finished_at=MATURE_CUTOFF - 2 * DAY, shipped_at=MATURE_CUTOFF - 2 * DAY,
+                          post_ship_source="clean-shipped", first_review_verdict="approve"),
+        ],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert immature_claimed_clean.overall.verified_deliveries == 0
+    assert immature_claimed_clean.overall.immature_units == 1
+    assert immature_claimed_clean.overall.unadjudicated_units == 1
+    assert immature_claimed_clean.overall.verified_deliveries_per_assigned_unit.value is None
+    assert immature_claimed_clean.overall.first_approval_without_followup.numerator == 0
+    assert immature_claimed_clean.overall.first_approval_without_followup.unadjudicated == 1
+    assert immature_claimed_clean.overall.costs.cost_per_verified_delivery_usd is None
+
+    missing_exec = eval_route_outcomes.build(
+        [
+            _complete_row("1", cost_usd=1.0, tokens=2000, active_seconds=30.0),
+        ],
+        trace_attempts=[
+            {
+                "project": REPO_A,
+                "ticket_id": "1",
+                "role": "review",
+                "attempt": 1,
+                "retry": False,
+                "requested": {"harness": "claude", "model": "claude-opus-5-5", "effort": "high"},
+                "executed": {"harness": "unknown", "model": "unknown", "effort": "unknown"},
+                "route": "missing-execution",
+            }
+        ],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert missing_exec.overall.costs.missing_execution_attempts == 1
+    assert missing_exec.overall.costs.cost_complete is False
+    assert missing_exec.overall.costs.cost_per_verified_delivery_usd is None
+    assert missing_exec.overall.costs.tokens_per_verified_delivery is None
+
+
+def test_ac3_builtin_complete_and_missing_data_controls():
+    suite = eval_route_outcomes.controls()
+    assert set(suite) == {"complete", "missing_data"}
+
+    complete = suite["complete"]
+    assert complete.reconciliation.reconciled is True
+    assert complete.overall.verified_deliveries > 0
+    assert complete.overall.verified_deliveries_per_assigned_unit.status == "measured"
+    assert complete.overall.first_approval_with_followup.status == "measured"
+    assert complete.overall.first_approval_without_followup.status == "measured"
+    assert complete.overall.mature_confirmed_escapes.status == "measured"
+    assert complete.overall.false_blocks.status == "measured"
+    assert complete.overall.human_decisions.status == "measured"
+    assert complete.overall.wall_time.status == "measured"
+    assert complete.overall.active_time.status == "measured"
+    assert complete.overall.costs.cost_complete is True
+    assert complete.overall.costs.tokens_complete is True
+    assert complete.overall.costs.cost_per_verified_delivery_usd is not None
+    assert complete.overall.costs.cost_per_verified_delivery_status == "measured"
+    assert complete.overall.costs.tokens_per_verified_delivery is not None
+
+    missing = suite["missing_data"]
+    assert missing.reconciliation.reconciled is True
+    assert missing.overall.verified_deliveries == 0
+    assert missing.overall.immature_units >= 1
+    assert missing.overall.costs.unknown_price_attempts >= 1
+    assert missing.overall.costs.cost_complete is False
+    assert missing.overall.costs.tokens_complete is False
+    assert missing.overall.costs.cost_per_verified_delivery_usd is None
+    assert missing.overall.costs.cost_per_verified_delivery_status == "unavailable"
+    assert missing.overall.costs.tokens_per_verified_delivery is None
+    assert missing.overall.costs.tokens_per_verified_delivery_status == "unavailable"
+    assert missing.overall.wall_time.p50_seconds is None
+    assert missing.overall.active_time.p50_seconds is None
+    assert missing.overall.first_approval_without_followup.numerator == 0
+
+
+def test_pricing_fallback_marks_estimated_and_respects_custom_table():
+    rows = [
+        _complete_row(
+            "1",
+            harness="claude",
+            cost_usd=None,
+            tokens=None,
+            tokens_in=1_000_000,
+            tokens_cached=0,
+            tokens_out=100_000,
+        ),
+    ]
+    report = eval_route_outcomes.build(rows, cutoff=MATURE_CUTOFF)
+    assert report.overall.costs.cost_complete is True
+    assert report.overall.costs.cost_estimated_attempts == 1
+    assert report.overall.costs.total_cost_usd == pytest.approx(4.5)
+    assert report.overall.costs.cost_per_verified_delivery_usd == pytest.approx(4.5)
+    assert report.overall.costs.cost_per_verified_delivery_status == "estimated"
+
+    unpriced = eval_route_outcomes.build(rows, cutoff=MATURE_CUTOFF, pricing={})
+    assert unpriced.overall.costs.unknown_price_attempts == 1
+    assert unpriced.overall.costs.cost_complete is False
+    assert unpriced.overall.costs.cost_per_verified_delivery_usd is None
+
+
+def test_from_snapshot_joins_trace_post_ship_telemetry_verdicts_followups_and_exports_stably(tmp_path):
+    db_path = tmp_path / "orch.db"
+    ship_1 = BASE_TS + 100.0
+    ship_2 = BASE_TS + 400.0
+    cutoff = BASE_TS + 10 * DAY
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript(
+            """
+            CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL);
+            CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, workflow_state TEXT, merged_head TEXT);
+            CREATE TABLE jobs (id TEXT PRIMARY KEY, repo TEXT, ticket_id TEXT, action TEXT, state TEXT,
+                               created_at REAL, recipient TEXT, attempt INTEGER, detail TEXT);
+            CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY, bot TEXT, harness TEXT, repo TEXT,
+                                        started_at REAL, finished_at REAL, elapsed_seconds REAL,
+                                        tokens_in INTEGER, tokens_cached INTEGER, tokens_out INTEGER,
+                                        tokens_unknown INTEGER, cost_usd REAL, cost_estimated INTEGER);
+            CREATE TABLE feeder_items (repo TEXT, issue TEXT, ticket_id TEXT, title TEXT, bug INTEGER,
+                                       risk TEXT, state TEXT, issue_created_at REAL, seen_at REAL,
+                                       pr_number TEXT, touches TEXT);
+            CREATE TABLE verdict_heads (repo TEXT, ticket_id TEXT, comment_id TEXT, head TEXT,
+                                        verdict TEXT, review_round INTEGER, posted_at REAL);
+            CREATE TABLE review_events (repo TEXT, ticket_id TEXT, comment_id TEXT, outcome TEXT);
+            CREATE TABLE ship_intents (repo TEXT, ticket_id TEXT, comment_id TEXT);
+            CREATE TABLE followup_filings (repo TEXT, ticket_id TEXT, issue_number INTEGER, status TEXT);
+            CREATE TABLE engine_decisions (repo TEXT, ticket_id TEXT, outcome TEXT, decided_at REAL);
+            """
+        )
+        db.execute(exposure.DDL)
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '1', 'building', ?)", (REPO_A, BASE_TS))
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '1', 'merged', ?)", (REPO_A, ship_1))
+        db.execute("INSERT INTO ticket_state VALUES (?, '1', 'merged', ?)", (REPO_A, "a" * 40))
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '101', '1', 'feat: alpha', 0, 'low', 'done', ?, ?, '1', '[\"lib/a.py\"]')",
+            (REPO_A, BASE_TS - 10.0, BASE_TS),
+        )
+        db.execute(
+            "INSERT INTO jobs VALUES (?, ?, '1', 'build', 'done', ?, 'codex', 1, ?)",
+            (_job(1), REPO_A, BASE_TS + 5.0, _routing(builder="codex", reviewer="claude", builder_model="gpt-5.5")),
+        )
+        _expose(db, 1, "codex", "gpt-5.5", "medium", BASE_TS + 10.0)
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'codex-bot', 'codex', ?, ?, ?, 45.0, 2000, 0, 500, 0, 0.75, 0)",
+            (_job(1), REPO_A, BASE_TS + 10.0, BASE_TS + 55.0),
+        )
+        db.execute(
+            "INSERT INTO jobs VALUES (?, ?, '1', 'review', 'done', ?, 'claude', 1, ?)",
+            (_job(2), REPO_A, BASE_TS + 60.0, _routing(builder="codex", reviewer="claude", reviewer_model="claude-opus-5-5")),
+        )
+        _expose(db, 2, "gemini", "gemini-3.8-pro", "high", BASE_TS + 65.0)
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'gemini-bot', 'gemini', ?, ?, ?, 25.0, 1000, 0, 300, 0, 0.25, 0)",
+            (_job(2), REPO_A, BASE_TS + 65.0, BASE_TS + 90.0),
+        )
+        db.execute(
+            "INSERT INTO verdict_heads VALUES (?, '1', 'c-1', ?, 'APPROVE', 1, ?)",
+            (REPO_A, "a" * 40, BASE_TS + 92.0),
+        )
+        db.execute("INSERT INTO ship_intents VALUES (?, '1', 'c-1')", (REPO_A,))
+
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '2', 'building', ?)", (REPO_A, BASE_TS + 200.0))
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '2', 'merged', ?)", (REPO_A, ship_2))
+        db.execute("INSERT INTO ticket_state VALUES (?, '2', 'merged', ?)", (REPO_A, "b" * 40))
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '102', '2', 'fix: beta', 1, 'high', 'done', ?, ?, '2', '[\"lib/b.py\"]')",
+            (REPO_A, BASE_TS + 190.0, BASE_TS + 200.0),
+        )
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '103', NULL, 'Revert #102', 1, 'high', 'open', ?, ?, NULL, '[\"lib/b.py\"]')",
+            (REPO_A, ship_2 + DAY, cutoff - 60.0),
+        )
+        db.execute(
+            "INSERT INTO jobs VALUES (?, ?, '2', 'build', 'done', ?, 'codex', 1, ?)",
+            (_job(3), REPO_A, BASE_TS + 210.0, _routing(builder="codex", reviewer="claude", builder_model="gpt-5.5")),
+        )
+        _expose(db, 3, "codex", "gpt-5.5", "medium", BASE_TS + 220.0)
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'codex-bot', 'codex', ?, ?, ?, 60.0, 3000, 0, 1000, 0, 1.50, 0)",
+            (_job(3), REPO_A, BASE_TS + 220.0, BASE_TS + 280.0),
+        )
+        db.execute(
+            "INSERT INTO verdict_heads VALUES (?, '2', 'c-2', ?, 'APPROVE', 1, ?)",
+            (REPO_A, "b" * 40, BASE_TS + 350.0),
+        )
+        db.execute("INSERT INTO ship_intents VALUES (?, '2', 'c-2')", (REPO_A,))
+        db.execute("INSERT INTO followup_filings VALUES (?, '2', 103, 'filed')", (REPO_A,))
+        db.execute("INSERT INTO engine_decisions VALUES (?, '2', 'escalated', ?)", (REPO_A, BASE_TS + 360.0))
+
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '9', 'merged', ?)", (REPO_B, ship_1))
+        db.execute("INSERT INTO feeder_items VALUES (?, '900', '9', 'other', 0, 'low', 'done', ?, ?, '9', '[]')",
+                   (REPO_B, BASE_TS - 10.0, cutoff))
+
+    cutoff_iso = eval_corpus._iso(cutoff)
+    assert eval_route_trace.trace(db_path, REPO_A, cutoff=cutoff_iso)["cutoff"] == cutoff_iso
+
+    out1 = tmp_path / "out1.json"
+    out2 = tmp_path / "out2.json"
+    report = eval_route_outcomes.export_snapshot(db_path, out1, projects=[REPO_A], cutoff=cutoff_iso)
+    eval_route_outcomes.export_snapshot(db_path, out2, projects=[REPO_A], cutoff=cutoff_iso)
+
+    assert out1.read_text(encoding="utf-8") == out2.read_text(encoding="utf-8")
+    assert report.reconciliation.reconciled is True
+    assert report.overall.effective_units == 2
+    assert report.overall.verified_deliveries == 1
+    assert report.overall.mature_confirmed_escapes.numerator == 1
+    assert report.overall.mature_confirmed_escapes.denominator == 2
+    assert report.overall.first_approval_without_followup.numerator == 1
+    assert report.overall.first_approval_with_followup.numerator == 1
+    assert report.overall.human_decisions.human_decisions == 1
+    assert report.overall.costs.total_cost_usd == pytest.approx(2.50)
+    assert report.overall.costs.cost_per_verified_delivery_usd == pytest.approx(2.50)
+    assert all(unit.project == REPO_A for unit in report.units)
+
+    rendered = eval_route_outcomes.render(report)
+    assert "assigned:" in rendered
+    assert "actual:" in rendered
+    assert "reconciled=true" in rendered
+
+    with pytest.raises(EvalRouteOutcomesError):
+        eval_route_outcomes.export_snapshot(db_path, db_path, projects=[REPO_A], cutoff=cutoff_iso)
+
+
+def test_validation_rejects_invalid_inputs():
+    with pytest.raises(EvalRouteOutcomesError):
+        eval_route_outcomes.build([], maturity_seconds=0)
+    with pytest.raises(EvalRouteOutcomesError):
+        eval_route_outcomes.build([_complete_row("1", started_at=200.0, finished_at=100.0)], cutoff=MATURE_CUTOFF)
+    with pytest.raises(EvalRouteOutcomesError):
+        eval_route_outcomes.build([_complete_row("1", wall_seconds=-5.0)], cutoff=MATURE_CUTOFF)
+
+
+def test_empty_cohort_and_unresolved_rows_reconcile_without_free_successes():
+    empty = eval_route_outcomes.build([])
+    assert empty.overall.effective_units == 0
+    assert empty.overall.costs.cost_per_verified_delivery_usd is None
+    assert empty.overall.wall_time.p50_seconds is None
+    assert empty.reconciliation.reconciled is True
+
+    with_unresolved = eval_route_outcomes.build(
+        [
+            _complete_row("1"),
+            {"event_id": "bad-proj", "project": "not-a-slug", "work_key": "2", "status": "complete", "cost_usd": 1.0},
+            {
+                "event_id": "bad-parent",
+                "project": REPO_A,
+                "work_key": "3",
+                "work_kind": "repair",
+                "parent_unresolved": True,
+                "status": "complete",
+                "cost_usd": 1.0,
+            },
+        ],
+        findings=[{"repo": REPO_A, "ticket": "999", "id": "f-unmatched", "outcome": "fixed"}],
+        events=[{"repo": REPO_A, "ticket": "999", "actor": "human", "kind": "decision", "subject": "orphan"}],
+        cutoff=MATURE_CUTOFF,
+        events_observed=False,
+    )
+    assert with_unresolved.overall.effective_units == 1
+    assert len(with_unresolved.unresolved) == 2
+    assert with_unresolved.reconciliation.resolved_rows == 1
+    assert with_unresolved.reconciliation.unresolved_rows == 2
+    assert with_unresolved.reconciliation.findings_unmatched == 1
+    assert with_unresolved.reconciliation.events_unmatched == 1
+    assert with_unresolved.reconciliation.reconciled is True
+    assert with_unresolved.overall.human_decisions.denominator == 0
+    assert with_unresolved.overall.human_decisions.unadjudicated == 1
+    assert with_unresolved.overall.human_decisions.status == "unavailable"
+
+
+def test_post_ship_outcome_objects_and_immature_repair_cannot_yield_free_success():
+    rows = [
+        _complete_row("1", post_ship_source=None, shipped_at=BASE_TS),
+        _complete_row("2", post_ship_source=None, shipped_at=BASE_TS),
+        _complete_row("3", post_ship_source=None, shipped_at=BASE_TS),
+    ]
+    ps_outcomes = [
+        post_ship.Outcome((REPO_A, "1"), BASE_TS + 7 * DAY, False, False, False),
+        post_ship.Outcome((REPO_A, "2"), BASE_TS + 1 * DAY, True, True, False),
+        post_ship.Outcome((REPO_A, "3"), MATURE_CUTOFF + DAY, True, False, True),
+    ]
+    report = eval_route_outcomes.build(rows, post_ship_records=ps_outcomes, cutoff=MATURE_CUTOFF)
+    by_wk = {u.work_keys[0]: u for u in report.units}
+    assert by_wk["1"].verified_delivery is True
+    assert by_wk["2"].verified_delivery is False
+    assert by_wk["2"].mature_confirmed_escape is True
+    assert by_wk["3"].verified_delivery is False
+    assert by_wk["3"].delivery_status == "immature"
+    assert report.reconciliation.reconciled is True
+
+    immature_repair = eval_route_outcomes.build(
+        [
+            _complete_row("10", post_ship_source="regression-fix", shipped_at=BASE_TS),
+            _complete_row(
+                "11",
+                work_kind="repair",
+                repair_of="10",
+                post_ship_source="clean-shipped",
+                started_at=MATURE_CUTOFF - DAY - 60.0,
+                finished_at=MATURE_CUTOFF - DAY,
+                shipped_at=MATURE_CUTOFF - DAY,
+            ),
+        ],
+        cutoff=MATURE_CUTOFF,
+    )
+    assert immature_repair.overall.verified_deliveries == 0
+    assert immature_repair.overall.immature_units == 1
+    assert immature_repair.overall.costs.cost_per_verified_delivery_usd is None
+
+    encoded = json.dumps(report.to_dict(), sort_keys=True, allow_nan=False)
+    assert json.loads(encoded)["reconciliation"]["reconciled"] is True
+
+
+def test_from_snapshot_includes_non_shipped_lost_spend_and_pending_units(tmp_path):
+    db_path = tmp_path / "orch_mixed.db"
+    ship_1 = BASE_TS + 100.0
+    cutoff = BASE_TS + 10 * DAY
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript(
+            """
+            CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL);
+            CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, workflow_state TEXT, merged_head TEXT);
+            CREATE TABLE jobs (id TEXT PRIMARY KEY, repo TEXT, ticket_id TEXT, action TEXT, state TEXT,
+                               created_at REAL, recipient TEXT, attempt INTEGER, detail TEXT);
+            CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY, bot TEXT, harness TEXT, repo TEXT,
+                                        started_at REAL, finished_at REAL, elapsed_seconds REAL,
+                                        tokens_in INTEGER, tokens_cached INTEGER, tokens_out INTEGER,
+                                        tokens_unknown INTEGER, cost_usd REAL, cost_estimated INTEGER);
+            CREATE TABLE feeder_items (repo TEXT, issue TEXT, ticket_id TEXT, title TEXT, bug INTEGER,
+                                       risk TEXT, state TEXT, issue_created_at REAL, seen_at REAL,
+                                       pr_number TEXT, touches TEXT);
+            CREATE TABLE verdict_heads (repo TEXT, ticket_id TEXT, comment_id TEXT, head TEXT,
+                                        verdict TEXT, review_round INTEGER, posted_at REAL);
+            CREATE TABLE ship_intents (repo TEXT, ticket_id TEXT, comment_id TEXT);
+            """
+        )
+        db.execute(exposure.DDL)
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '1', 'building', ?)", (REPO_A, BASE_TS))
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '1', 'merged', ?)", (REPO_A, ship_1))
+        db.execute("INSERT INTO ticket_state VALUES (?, '1', 'merged', ?)", (REPO_A, "a" * 40))
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '101', '1', 'feat: ok', 0, 'low', 'done', ?, ?, '1', '[\"lib/a.py\"]')",
+            (REPO_A, BASE_TS - 10.0, cutoff - 60.0),
+        )
+        db.execute(
+            "INSERT INTO jobs VALUES (?, ?, '1', 'build', 'done', ?, 'codex', 1, ?)",
+            (_job(1), REPO_A, BASE_TS + 5.0, _routing(builder="codex", reviewer="claude")),
+        )
+        _expose(db, 1, "codex", "gpt-5.5", "medium", BASE_TS + 10.0)
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'codex-bot', 'codex', ?, ?, ?, 40.0, 2000, 0, 500, 0, 1.00, 0)",
+            (_job(1), REPO_A, BASE_TS + 10.0, BASE_TS + 50.0),
+        )
+        db.execute("INSERT INTO verdict_heads VALUES (?, '1', 'c-1', ?, 'APPROVE', 1, ?)", (REPO_A, "a" * 40, BASE_TS + 80.0))
+        db.execute("INSERT INTO ship_intents VALUES (?, '1', 'c-1')", (REPO_A,))
+
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '2', 'building', ?)", (REPO_A, BASE_TS + 200.0))
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '2', 'abandoned', ?)", (REPO_A, BASE_TS + 300.0))
+        db.execute("INSERT INTO ticket_state VALUES (?, '2', 'abandoned', NULL)", (REPO_A,))
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '102', '2', 'feat: lost', 0, 'low', 'abandoned', ?, ?, '2', '[]')",
+            (REPO_A, BASE_TS + 190.0, cutoff - 60.0),
+        )
+        db.execute(
+            "INSERT INTO jobs VALUES (?, ?, '2', 'build', 'failed', ?, 'codex', 1, ?)",
+            (_job(2), REPO_A, BASE_TS + 210.0, _routing(builder="codex", reviewer="claude")),
+        )
+        _expose(db, 2, "codex", "gpt-5.5", "medium", BASE_TS + 215.0)
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'codex-bot', 'codex', ?, ?, ?, 60.0, 4000, 0, 1000, 0, 2.00, 0)",
+            (_job(2), REPO_A, BASE_TS + 215.0, BASE_TS + 275.0),
+        )
+
+        db.execute("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '3', 'building', ?)", (REPO_A, BASE_TS + 400.0))
+        db.execute("INSERT INTO ticket_state VALUES (?, '3', 'building', NULL)", (REPO_A,))
+        db.execute(
+            "INSERT INTO feeder_items VALUES (?, '103', '3', 'feat: wip', 0, 'low', 'open', ?, ?, '3', '[]')",
+            (REPO_A, BASE_TS + 390.0, cutoff - 60.0),
+        )
+        db.execute(
+            "INSERT INTO jobs VALUES (?, ?, '3', 'build', 'running', ?, 'codex', 1, ?)",
+            (_job(3), REPO_A, BASE_TS + 410.0, _routing(builder="codex", reviewer="claude")),
+        )
+        _expose(db, 3, "codex", "gpt-5.5", "medium", BASE_TS + 415.0)
+        db.execute(
+            "INSERT INTO job_telemetry VALUES (?, 'codex-bot', 'codex', ?, ?, ?, 20.0, 1000, 0, 200, 0, 0.50, 0)",
+            (_job(3), REPO_A, BASE_TS + 415.0, BASE_TS + 435.0),
+        )
+
+    cutoff_iso = eval_corpus._iso(cutoff)
+    report = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    assert report.reconciliation.reconciled is True
+    assert report.overall.effective_units == 3
+    assert report.overall.verified_deliveries == 1
+    assert report.overall.counts.lost == 1
+    assert report.overall.counts.pending == 1
+    assert report.overall.costs.total_cost_usd == pytest.approx(3.50)
+    assert report.overall.costs.cost_per_verified_delivery_usd == pytest.approx(3.50)
+    assert report.overall.costs.cost_per_verified_delivery_status == "estimated"
+
