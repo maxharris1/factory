@@ -456,9 +456,10 @@ def test_every_test_has_its_loops_groups_killed_at_teardown(tmp_path: Path) -> N
 
 
 def test_the_session_start_sweep_kills_only_stale_orphans_of_old_basetemps(tmp_path: Path, monkeypatch) -> None:
-    base = tmp_path / f"pytest-of-{getpass.getuser()}"
+    root = tmp_path / "run=42"
+    base = root / f"pytest-of-{getpass.getuser()}"
     (current := base / "pytest-7" / "popen-gw0").mkdir(parents=True)
-    (alias := tmp_path / "alias").symlink_to(tmp_path)
+    (alias := tmp_path / "alias").symlink_to(root)
     stale = base / "pytest-3"
     cases = {
         "stale": (1, "01:00:01", stale / "test_x0"),
@@ -466,6 +467,7 @@ def test_the_session_start_sweep_kills_only_stale_orphans_of_old_basetemps(tmp_p
         "young": (1, "59:59", stale),
         "parented": (os.getpid(), "1-00:00:00", stale),
         "current": (1, "1-00:00:00", current.parent / "test_y0"),
+        "current_bare": (1, "1-00:00:00", current),
         "current_via_symlink": (1, "1-00:00:00", alias / base.name / "pytest-7" / "popen-gw1"),
         "stale_by_option": (1, "1-00:00:00", f"--basetemp={stale}"),
         "current_by_option": (1, "1-00:00:00", f"--basetemp={current}"),
