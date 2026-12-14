@@ -9,6 +9,7 @@ from lib.initiative_requirements import Initiative
 
 _TAG_AT = re.compile(r"(?P<kind>req|proof)\s*:(?=[\s,;)]|$)", re.IGNORECASE)
 _TAG_KEYWORD = re.compile(r"(?:\(\s*)?(?:req|proof)\s*:(?=[\s,;)]|$)", re.IGNORECASE)
+_COMPACT_REQ_TOKEN = re.compile(r"req\s*:", re.IGNORECASE)
 _LABEL_PREFIX = re.compile(r"[^\s,;():]+\s*:(?=[\s,;)]|$)")
 _AC_PREFIX = re.compile(r"^(?:\*\*|__|`)?(ac-\d+)(?:\*\*|__|`)?\s*:\s*", re.IGNORECASE)
 
@@ -148,24 +149,34 @@ def _read_id_token(text: str, pos: int) -> tuple[str | None, int, bool]:
     return (raw or None), end, True
 
 
-def _parse_tags(text: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+def _is_proof_group_gap(gap: str) -> bool:
+    return all(ch.isspace() or ch in ",;()" for ch in gap)
+
+
+def _scan_tags(text: str) -> tuple[tuple[str, ...], tuple[str, ...], bool, bool]:
     req_ids: list[str] = []
     proof_ids: list[str] = []
     has_req = False
+    pure_proof = True
     cursor = 0
     while True:
         match = _find_next_tag(text, cursor)
         if match is None:
             break
+        if not _is_proof_group_gap(text[cursor : match.start()]):
+            pure_proof = False
         kind = match.group("kind").lower()
         if kind == "req":
             has_req = True
+            pure_proof = False
         target = req_ids if kind == "req" else proof_ids
         pos = _skip_ws(text, match.end())
         token, pos, consumed = _read_id_token(text, pos)
         if consumed:
             if token:
                 target.append(token)
+            else:
+                pure_proof = False
             while True:
                 comma_pos = _skip_ws(text, pos)
                 if comma_pos >= len(text) or text[comma_pos] != ",":
@@ -175,10 +186,41 @@ def _parse_tags(text: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
                 if not next_consumed:
                     break
                 if token:
+                    if (
+                        kind == "proof"
+                        and text[next_pos] != "`"
+                        and (token.startswith("(") or _COMPACT_REQ_TOKEN.match(token))
+                    ):
+                        pure_proof = False
                     target.append(token)
+                else:
+                    pure_proof = False
                 pos = after_token
+        else:
+            pure_proof = False
         cursor = pos
-    return tuple(dict.fromkeys(req_ids)), tuple(dict.fromkeys(proof_ids)), has_req
+    if not proof_ids or not _is_proof_group_gap(text[cursor:]):
+        pure_proof = False
+    return tuple(dict.fromkeys(req_ids)), tuple(dict.fromkeys(proof_ids)), has_req, pure_proof
+
+
+def _extract_span_remainder(
+    criterion: str,
+    start: int,
+    end: int,
+    inner: list[tuple[int, int, list[tuple[tuple[str, ...], tuple[str, ...]]]]],
+) -> tuple[str, list[tuple[tuple[str, ...], tuple[str, ...]]]]:
+    inner.sort(key=lambda item: item[0])
+    parts: list[str] = []
+    last = start + 1
+    inner_tags: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    for s_start, s_end, s_tags in inner:
+        parts.append(criterion[last:s_start])
+        parts.append(" ")
+        last = s_end
+        inner_tags.extend(s_tags)
+    parts.append(criterion[last:end])
+    return "".join(parts), inner_tags
 
 
 def _extract_req_tags(criterion: str) -> tuple[list[tuple[tuple[str, ...], tuple[str, ...]]], str]:
@@ -201,39 +243,37 @@ def _extract_req_tags(criterion: str) -> tuple[list[tuple[tuple[str, ...], tuple
             start = stack.pop()
             inner = [item for item in spans if start < item[0] and item[1] < i + 1]
             if inner:
-                inner.sort(key=lambda item: item[0])
-                remainder_parts: list[str] = []
-                last = start + 1
-                inner_tags: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
-                for s_start, s_end, s_tags in inner:
-                    remainder_parts.append(criterion[last:s_start])
-                    remainder_parts.append(" ")
-                    last = s_end
-                    inner_tags.extend(s_tags)
-                remainder_parts.append(criterion[last:i])
-                outer_reqs, outer_proofs, outer_has_req = _parse_tags("".join(remainder_parts))
+                remainder, inner_tags = _extract_span_remainder(criterion, start, i, inner)
+                outer_reqs, outer_proofs, outer_has_req, outer_pure_proof = _scan_tags(remainder)
                 if outer_proofs or outer_has_req:
                     spans = [item for item in spans if not (start < item[0] and item[1] < i + 1)]
-                    scoped_tags: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
-                        (req_ids, (*local_proofs, *outer_proofs))
-                        for req_ids, local_proofs in inner_tags
-                    ]
-                    if outer_reqs:
-                        scoped_tags.append((outer_reqs, outer_proofs))
+                    if outer_has_req or outer_pure_proof:
+                        scoped_tags: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+                            (req_ids, (*local_proofs, *outer_proofs))
+                            for req_ids, local_proofs in inner_tags
+                        ]
+                        if outer_reqs:
+                            scoped_tags.append((outer_reqs, outer_proofs))
+                    else:
+                        scoped_tags = inner_tags
                     spans.append((start, i + 1, scoped_tags))
             else:
-                req_ids, local_proofs, has_req = _parse_tags(criterion[start + 1 : i])
+                req_ids, local_proofs, has_req, pure_proof = _scan_tags(criterion[start + 1 : i])
                 if has_req:
                     spans.append((start, i + 1, [(req_ids, local_proofs)] if req_ids else []))
+                elif local_proofs and not pure_proof:
+                    spans.append((start, i + 1, []))
         i += 1
     if stack:
-        for unclosed_start in stack:
-            if any(unclosed_start < s_start for s_start, _, _ in spans):
-                continue
-            _, _, has_req = _parse_tags(criterion[unclosed_start + 1 :])
-            if has_req:
-                spans.append((unclosed_start, len(criterion), []))
-                break
+        for unclosed_start in reversed(stack):
+            inner = [item for item in spans if unclosed_start < item[0]]
+            remainder, inner_tags = _extract_span_remainder(
+                criterion, unclosed_start, len(criterion), inner
+            )
+            _, unclosed_proofs, unclosed_has_req, _ = _scan_tags(remainder)
+            if unclosed_has_req or unclosed_proofs:
+                spans = [item for item in spans if not (unclosed_start < item[0])]
+                spans.append((unclosed_start, len(criterion), inner_tags))
     spans.sort(key=lambda item: item[0])
     parts: list[str] = []
     last = 0
@@ -255,7 +295,7 @@ def claims_from_child(slice_id: str, body: str) -> tuple[Claim, ...]:
         tags, outside = _extract_req_tags(criterion)
         if not tags:
             continue
-        _, shared_proofs, _ = _parse_tags(outside)
+        _, shared_proofs, _, _ = _scan_tags(outside)
         prefix = _AC_PREFIX.match(criterion)
         label = prefix.group(1).lower() if prefix else f"ac-{position}"
         proofs_by_outcome: dict[str, list[str]] = {}

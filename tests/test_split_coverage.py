@@ -535,3 +535,57 @@ def test_namespaced_ids_starting_with_tag_keywords_are_preserved(replay):
     )
     exact_body = _child_body("Show bar (req: req:progress) proof: proof:header", seek)
     assert check_coverage(exact_namespaced, claims_from_child("replay", exact_body)).ok
+
+
+def test_non_req_and_compact_parenthesized_groups_do_not_leak_proofs(replay):
+    seek = "Move scrubber (req: seek) proof: scrub"
+    for criterion in (
+        "Show bar (req: progress) and seek (req:seek; proof: header)",
+        "Seek (req:seek; proof: header) and show bar (req: progress)",
+        "Show bar (req: progress) and seek (proof: header; req:seek)",
+        "Show bar (req: progress) and seek (req:seek, proof: header)",
+        "Show bar (req: progress) and seek (proof: header, req:seek)",
+        "Show bar (req: progress) and seek (proof: header, (req:seek))",
+        "Show bar (req: progress) and seek (req:seek proof: header)",
+        "Show bar (req: progress) and seek (req:`seek`; proof: header)",
+        "Show bar (req: progress) and seek (REQ:seek; proof: header)",
+        "Show bar (req: progress) and seek (`req: seek`; proof: header)",
+        "Show bar (req: progress) and seek (**req: seek**; proof: header)",
+        "Show bar (req: progress) and seek (seek; proof: header)",
+        "Show bar (req: progress) and seek (other: seek; proof: header)",
+        "Show bar (req: progress) and seek ((req:seek); proof: header)",
+        "Show bar (req: progress) and seek (req:seek; (proof: header))",
+        "Show bar ((req: progress) and (req:seek; proof: header))",
+        "Show bar ((req: progress) and req:seek; proof: header)",
+        "Show bar (req: progress) and seek (req:seek; proof: header",
+        "Show bar (req: progress) and ((req: seek); proof: header",
+    ):
+        body = _child_body(criterion, seek)
+        claims = claims_from_child("replay", body)
+        progress_claims = [c for c in claims if c.outcome_id == "progress"]
+        assert progress_claims == [Claim("replay", "progress", (), label="ac-1")], criterion
+        report = check_coverage(replay, claims)
+        assert not report.ok, criterion
+        assert report.downgraded == (("progress", ("header",)),), criterion
+
+    with_shared_outside = _child_body(
+        "Show bar (req: progress) and seek (req:seek; proof: header) proof: scrub",
+        seek,
+    )
+    assert claims_from_child("replay", with_shared_outside)[0] == Claim(
+        "replay", "progress", ("scrub",), label="ac-1"
+    )
+    assert check_coverage(replay, claims_from_child("replay", with_shared_outside)).downgraded == (
+        ("progress", ("header",)),
+    )
+
+    pure_paren_proof = _child_body("Show bar (req: progress) (proof: header)", seek)
+    assert check_coverage(replay, claims_from_child("replay", pure_paren_proof)).ok
+
+    namespaced_paren_proof = _child_body("Show bar (req: progress) (proof: req:header)", seek)
+    assert claims_from_child("replay", namespaced_paren_proof)[0] == Claim(
+        "replay", "progress", ("req:header",), label="ac-1"
+    )
+    assert check_coverage(replay, claims_from_child("replay", namespaced_paren_proof)).downgraded == (
+        ("progress", ("header",)),
+    )
