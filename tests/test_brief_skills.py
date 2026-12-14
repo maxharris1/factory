@@ -23,6 +23,7 @@ from lib.brief.skills import (
     resolve,
 )
 from lib.factory_md import parse_factory_context
+from lib.feeder import plan_mode_for
 from lib.ticket_type import ticket_type_of
 from lib.pstack_models import brief_lines
 from lib.pstack_pin import install_skills, load_pin
@@ -626,6 +627,15 @@ def test_every_skill_scope_resolves_the_exact_golden_file_list() -> None:
         assert "deslop/SKILL.md" not in _brief(action, "claude", extra)
 
 
+def _type_bullets(raw: str) -> dict[str, str]:
+    bullets: dict[str, str] = {}
+    for line in raw.splitlines():
+        match = re.match(r"^\s*-\s+\*\*(bug-fix|perf-issue|feature|refactoring):\*\*\s*(.+)$", line)
+        if match:
+            bullets[match.group(1)] = match.group(2)
+    return bullets
+
+
 def test_headless_skills_specialize_verification_skip_unrelated_discovery_and_preserve_contracts() -> None:
     engineering_raw = (ROOT / "skills/factory/headless-engineering/SKILL.md").read_text(encoding="utf-8")
     plan_raw = (ROOT / "skills/factory/headless-plan/SKILL.md").read_text(encoding="utf-8")
@@ -635,21 +645,21 @@ def test_headless_skills_specialize_verification_skip_unrelated_discovery_and_pr
     assert len(engineering_raw.encode("utf-8")) <= 4000
     assert len(plan_raw.encode("utf-8")) <= 2000
 
+    expected_methods = {
+        "bug-fix": ("regression test", "before/after"),
+        "perf-issue": ("before/after", "workload"),
+        "feature": ("boundary/behavior", "live QA"),
+        "refactoring": ("snapshot", "unchanged behavior"),
+    }
+    for name, raw in (("headless-engineering", engineering_raw), ("headless-plan", plan_raw)):
+        bullets = _type_bullets(raw)
+        assert set(bullets) == set(expected_methods), name
+        for ticket_type, required_tokens in expected_methods.items():
+            for token in required_tokens:
+                assert token in bullets[ticket_type], (name, ticket_type, token)
+
     for text in (engineering, plan):
-        for token in (
-            "bug-fix:",
-            "perf-issue:",
-            "feature:",
-            "refactoring:",
-            "regression test",
-            "before/after",
-            "boundary/behavior",
-            "live QA",
-            "unrelated codebase discovery",
-            "ac-<n>",
-            "`questions`",
-            "stop at",
-        ):
+        for token in ("unrelated codebase discovery", "ac-<n>", "`questions`", "stop at"):
             assert token in text, token
 
     assert "challenge the premise" in engineering.lower()
@@ -665,6 +675,60 @@ def test_headless_skills_specialize_verification_skip_unrelated_discovery_and_pr
     for kept_plan_rule in ("Deletions: <n>", "Risk: low", "Risk: high", "hold.paths"):
         assert kept_plan_rule in plan, kept_plan_rule
     assert "line-count and criterion-count caps" not in plan
+
+
+@pytest.mark.parametrize(
+    ("label", "touches"),
+    [
+        (
+            "six-files-one-subsystem",
+            (
+                "lib/brief/build.py",
+                "lib/brief/plan.py",
+                "lib/brief/fix.py",
+                "lib/brief/common.py",
+                "lib/brief/skills.py",
+                "lib/brief/inline.py",
+            ),
+        ),
+        (
+            "five-files-two-subsystems",
+            (
+                "lib/brief/build.py",
+                "lib/brief/plan.py",
+                "lib/brief/fix.py",
+                "lib/feeder/gates.py",
+                "lib/feeder/runner.py",
+            ),
+        ),
+    ],
+)
+def test_scoped_fix_full_plan_has_no_conflicting_discovery_instructions(
+    label: str, touches: tuple[str, ...]
+) -> None:
+    body = "Type: bug-fix\nTouches: " + ", ".join(touches) + "\n"
+    assert plan_mode_for(body, plan_first=False, risk="low") == "full", label
+    paths = pinned_paths(_brief("plan", "claude", {"ticket_type": "bug-fix"}))
+    assert paths is not None and HEADLESS_PLAN in paths and HEADLESS_ENGINEERING in paths
+
+    plan_lines = (ROOT / "skills/factory/headless-plan/SKILL.md").read_text(encoding="utf-8").splitlines()
+    scoped_line = next(line for line in plan_lines if "Scoped fixes" in line)
+    other_line = next(line for line in plan_lines if "how explorer" in line)
+
+    assert "`<=5` files or one subsystem" in scoped_line
+    assert "skip unrelated codebase discovery and sub-agents" in scoped_line
+    assert "precedence" in scoped_line.lower()
+
+    assert "`>5` files or multiple subsystems" not in other_line
+    assert "`>5` files across multiple subsystems" in other_line
+    assert "you may fan out read-only explorers" in other_line
+
+    engineering = " ".join(
+        (ROOT / "skills/factory/headless-engineering/SKILL.md").read_text(encoding="utf-8").split()
+    )
+    assert "`<=5` touched files, or one subsystem" in engineering
+    assert "takes precedence" in engineering.lower()
+    assert "skip for scoped fixes" in engineering.lower()
 
 
 @pytest.mark.parametrize("ticket_type", ["bug-fix", "perf-issue", "feature", "refactoring"])
@@ -696,7 +760,6 @@ def test_task_examples_select_expected_required_reads_without_routing_changes(ti
         )
     )
     assert scoped_fix == (builder, TDD, PROVE_IT_WORKS, adapter)
-    assert HEADLESS_ENGINEERING not in scoped_fix and HEADLESS_PLAN not in scoped_fix
 
 
 @pytest.mark.parametrize(

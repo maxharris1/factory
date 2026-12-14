@@ -10,8 +10,8 @@ Produce a grounded, minimal plan a builder can execute in one pass. Plan caps, s
 ## Grounding
 
 1. Start from the criteria, `Touches:`, and anchors. Verify every path, symbol, schema, and caller in source (`file:line`); never guess.
-2. **Scoped fixes (`<=5` files or one subsystem):** read only named `Touches:`, failure sites, and direct callers/tests—skip unrelated codebase discovery and sub-agents.
-3. **Cross-cutting scopes (`>5` files or multiple subsystems):** fan out read-only explorers (`how explorer` model line) across 2-4 disjoint angles for `file:line` facts and invariants, then synthesize.
+2. **Scoped fixes (`<=5` files or one subsystem):** read only named `Touches:`, failure sites, and direct callers/tests—skip unrelated codebase discovery and sub-agents. This takes precedence over step 3.
+3. **Other scopes (`>5` files across multiple subsystems):** when step 2 does not apply, you may fan out read-only explorers (`how explorer` model line) across 2-4 disjoint angles for `file:line` facts and invariants, then synthesize.
 
 ## Design
 

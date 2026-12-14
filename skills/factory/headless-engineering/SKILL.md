@@ -17,7 +17,7 @@ Practical engineering technique distilled from pstack for factory plan and build
 
 ## Scoped fixes
 
-For narrow fixes (a failing test, single bug, or `<=5` touched files in one subsystem), go straight to the failing target, direct callers, and targeted tests. Skip unrelated codebase discovery.
+For narrow fixes (a failing test, single bug, `<=5` touched files, or one subsystem), go straight to the failing target, direct callers, and targeted tests; skip unrelated codebase discovery. This takes precedence over delegation.
 
 ## Playbook by ticket type
 
@@ -30,7 +30,7 @@ Follow the block matching `Type:` (default `feature`) and its verification metho
 
 ## Delegation technique
 
-On large multi-module builds, pick the brief's model line per slice (`feature, refactoring`, `bug-fix`, `perf-issue`; reserve `hardest tasks` for subtle concurrency or algorithms). Give each writing helper its own worktree and disjoint file scope, and inspect its diff before integrating.
+When delegating slices on a large multi-module build (optional; skip for scoped fixes), pick the brief's model line per slice (`feature, refactoring`, `bug-fix`, `perf-issue`; reserve `hardest tasks` for subtle concurrency or algorithms). Give each writing helper its own worktree and disjoint file scope, and inspect its diff before integrating.
 
 ## Proof and stop contracts
 
