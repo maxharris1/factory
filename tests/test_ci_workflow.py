@@ -94,6 +94,18 @@ def test_main_workflow_coalesces_pushes_and_runs_full_sharded_suite() -> None:
     assert any("scripts/shard_files.py --emit-timings" in step.get("run", "") for step in test["steps"])
 
 
+def test_main_workflow_fetches_main_ref_only_off_main() -> None:
+    steps = _workflow("main.yml")["jobs"]["test"]["steps"]
+    checkout = next(i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/checkout@"))
+    fetch = next(
+        i for i, step in enumerate(steps) if "refs/heads/main:refs/remotes/origin/main" in step.get("run", "")
+    )
+    pytest_step = next(i for i, step in enumerate(steps) if "pytest -n 4" in step.get("run", ""))
+    assert checkout < fetch < pytest_step
+    assert steps[fetch]["if"] == "github.ref != 'refs/heads/main'"
+    assert "fetch-depth" not in steps[checkout].get("with", {})
+
+
 def test_browser_workflow_is_path_gated_and_lists_every_chrome_test_file() -> None:
     workflow = _workflow("browser.yml")
     triggers = workflow[True]
