@@ -1,0 +1,359 @@
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Sequence
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from lib import qa_browser_evidence, qa_capabilities as caps, qa_fixture_db
+from lib.factory_md import QA_RUNNERS, QaConfig, QaLane, QaRunner
+from lib.qa_env_manifest import (
+    COMPARABLE_RECEIPT_KEYS,
+    ClaimRequirement,
+    EnvironmentManifest,
+    OptionalProbe,
+    build_manifest,
+    probe_job_for,
+)
+from lib.qa_observations import Observations, ProbeJob, read_observations
+from lib.qa_runners import Lane, claude_cloud, cursor_cloud
+from lib.qa_runners.cursor_cloud import CursorCloudConfig, CursorCloudRunner
+from tests.cursor_api_fake import CursorApiFake
+from tests.test_local_qa_capabilities import (
+    SEEDED_BODY,
+    SUBMITTED_BODY,
+    _api_get_notes,
+    _api_submit,
+    _boot_lane,
+)
+from tests.test_qa_claude_cloud import _lane as _claude_lane, _runner as _claude_runner
+
+CURSOR_KEY = "test-cursor-parity-key"
+DEFAULT_CLAIMS = (
+    ClaimRequirement("seeded-note-journey", (caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE)),
+    ClaimRequirement("browser-submit-journey", (caps.APP_SERVICES, caps.BROWSER)),
+    ClaimRequirement("artifact-evidence", (caps.ARTIFACTS,)),
+)
+
+
+def _qa(boot: str = "python tests/fixtures/local_parity/app.py", *, profile: str = "full-stack") -> QaConfig:
+    return QaConfig(
+        runners=tuple(QaRunner(name, "qa-prod") for name in QA_RUNNERS),
+        lane=QaLane(boot=boot, base_url="http://127.0.0.1:3000"),
+        profile=profile,
+        fixtures_load="seed notes" if profile != "none" else None,
+    )
+
+
+class _BrowserContext:
+    def __init__(self, fail_signals: Iterable[str] = ()) -> None:
+        self._listeners: dict[str, list[Callable[[object], None]]] = defaultdict(list)
+        self._fail_signals = frozenset(fail_signals)
+
+    def on(self, signal: str, callback: Callable[[object], None]) -> None:
+        if signal in self._fail_signals:
+            raise NotImplementedError(signal)
+        self._listeners[signal].append(callback)
+
+    def remove_listener(self, signal: str, callback: Callable[[object], None]) -> None:
+        self._listeners[signal].remove(callback)
+
+    def emit(self, signal: str, payload: object) -> None:
+        for callback in list(self._listeners[signal]):
+            callback(payload)
+
+
+def _comparable(receipt: dict[str, object]) -> dict[str, object]:
+    return {key: receipt[key] for key in COMPARABLE_RECEIPT_KEYS}
+
+
+def _seeded_journey_stream(
+    tmp_path: Path,
+    lane_no: int,
+    job: ProbeJob,
+    *,
+    fail_signals: Iterable[str] = (),
+    probe_overrides: dict[str, tuple[bool, str]] | None = None,
+    omit_probes: Iterable[str] = (),
+    emit_browser: bool = True,
+) -> bytes:
+    overrides = probe_overrides or {}
+    active = set(job.probes) - set(omit_probes)
+    records: list[dict[str, object]] = []
+
+    def add_probe(capability: str, ok: bool, detail: str) -> None:
+        if capability in active:
+            ok, detail = overrides.get(capability, (ok, detail))
+            records.append({"kind": "probe", "capability": capability, "ok": ok, "detail": detail})
+
+    with _boot_lane(tmp_path, lane_no=lane_no, run_id=job.run_id) as booted:
+        status, seeded_notes = _api_get_notes(booted.url)
+        assert status == 200 and seeded_notes == [{"id": 1, "body": SEEDED_BODY}]
+        add_probe(caps.APP_SERVICES, True, "fixture app responded 200")
+        add_probe(caps.FIXTURES, True, "seeded note readable over API")
+
+        baseline = qa_fixture_db.aggregate(booted.handle, env=booted.env)
+        context = _BrowserContext(fail_signals=fail_signals)
+        page = SimpleNamespace(context=context, viewport_size={"width": 1280, "height": 720})
+        expected = [{"kind": "response", "method": "POST", "resource_type": "fetch", "status": 201}]
+        with qa_browser_evidence.capture_action(page, "click", expected=expected) as browser_report:
+            note_id = _api_submit(booted, SUBMITTED_BODY)
+            req = SimpleNamespace(method="POST", resource_type="fetch", is_navigation_request=lambda: False)
+            context.emit("response", SimpleNamespace(request=req, status=201))
+        if emit_browser and caps.BROWSER in active:
+            records.append({"kind": "browser", **browser_report})
+            add_probe(caps.BROWSER, True, "browser events captured")
+
+        assert qa_fixture_db.rows(booted.handle, "notes", where={"id": note_id}, env=booted.env) == [
+            {"id": note_id, "body": SUBMITTED_BODY}
+        ]
+        first_pass = qa_fixture_db.aggregate(booted.handle, env=booted.env)
+        assert first_pass != baseline
+        qa_fixture_db.restore(booted.handle, env=booted.env)
+        assert qa_fixture_db.aggregate(booted.handle, env=booted.env) == baseline
+        assert _api_submit(booted, SUBMITTED_BODY) == note_id
+        assert qa_fixture_db.aggregate(booted.handle, env=booted.env) == first_pass
+
+        if caps.DATASTORE in active:
+            records.append({"kind": "data", **qa_fixture_db.evidence(booted.handle, baseline, first_pass)})
+            add_probe(caps.DATASTORE, True, "record queried, restored and replayed")
+        add_probe(caps.ARTIFACTS, True, "evidence recorded")
+
+    records.append({"kind": "done"})
+    return "".join(json.dumps(record, sort_keys=True) + "\n" for record in records).encode("utf-8")
+
+
+def _collect_for_adapter(
+    tmp_path: Path, runner_name: str, job: ProbeJob, raw: bytes, qa: QaConfig, *, browser: bool
+) -> Observations:
+    if runner_name == "local-docker":
+        return read_observations(job, raw, qa, browser=browser)
+    if runner_name == "claude-cloud":
+        runner, _ = _claude_runner(tmp_path / "claude")
+        launched = runner.launch(_claude_lane(f"lane-{job.lane}"))
+        chunks = iter([raw, None])
+        return claude_cloud.collect_observations(
+            runner, launched.agent_id, job, qa, lambda: next(chunks, None), browser=browser
+        )
+    if runner_name == "cursor-cloud":
+        messages = [
+            {"id": f"m-{idx}", "type": "assistant_message", "text": f"{cursor_cloud.OBSERVATION_PREFIX} {line}"}
+            for idx, line in enumerate(raw.decode("utf-8").splitlines(), start=1)
+        ]
+        with CursorApiFake(expected_key=CURSOR_KEY) as fake:
+            cfg = CursorCloudConfig(api_base=fake.base_url, timeout_seconds=2.0, work_root=tmp_path / "cursor")
+            runner = CursorCloudRunner(cfg, environ={"CURSOR_API_KEY": CURSOR_KEY})
+            lane = Lane(
+                lane_id=f"{job.run_id}:{job.lane}:1",
+                brief=cursor_cloud.cursor_probe_prompt(job),
+                repo="maxharris1/factory",
+                base_ref="main",
+                environment_name="factory",
+                model=None,
+            )
+            agent_id = runner.launch(lane).agent_id
+            fake.set_conversation(agent_id, messages)
+            entries = runner.activity(agent_id)
+        return read_observations(job, cursor_cloud.cursor_observation_lines(entries), qa, browser=browser)
+    raise AssertionError(f"unexpected runner {runner_name!r}")
+
+
+def _run_adapter_manifest(
+    tmp_path: Path,
+    runner_name: str,
+    lane_no: int,
+    qa: QaConfig,
+    claims: Sequence[ClaimRequirement],
+    *,
+    browser: bool = True,
+    optional: Iterable[str] = (),
+    fail_signals: Iterable[str] = (),
+    probe_overrides: dict[str, tuple[bool, str]] | None = None,
+    omit_probes: Iterable[str] = (),
+    emit_browser: bool = True,
+) -> tuple[Observations, EnvironmentManifest]:
+    adapter_root = tmp_path / f"{runner_name}-{lane_no}"
+    adapter_root.mkdir(parents=True, exist_ok=True)
+    job = probe_job_for(runner_name, qa, str(lane_no), f"run-{runner_name}-{lane_no}", browser=browser)
+    raw = _seeded_journey_stream(
+        adapter_root,
+        lane_no,
+        job,
+        fail_signals=fail_signals,
+        probe_overrides=probe_overrides,
+        omit_probes=omit_probes,
+        emit_browser=emit_browser,
+    )
+    obs = _collect_for_adapter(adapter_root, runner_name, job, raw, qa, browser=browser)
+    return obs, build_manifest(job, obs, claims, optional=optional)
+
+
+def test_same_seeded_journey_yields_comparable_receipts(tmp_path: Path) -> None:
+    qa = _qa()
+    receipts: dict[str, dict[str, object]] = {}
+    for lane_no, runner_name in enumerate(QA_RUNNERS, start=1):
+        obs, manifest = _run_adapter_manifest(tmp_path, runner_name, lane_no, qa, DEFAULT_CLAIMS)
+        assert obs.data and obs.browser
+        assert manifest.complete is True and manifest.parity is True
+        assert manifest.untestable == () and manifest.missing_optional == () and manifest.diagnostics == ()
+        assert {cap.name: cap.status for cap in manifest.capabilities} == dict.fromkeys(
+            (caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE, caps.BROWSER, caps.ARTIFACTS), caps.MEASURED
+        )
+        receipt = manifest.receipt()
+        json.dumps(receipt, allow_nan=False)
+        receipts[runner_name] = receipt
+
+    comparable = [_comparable(receipts[name]) for name in QA_RUNNERS]
+    assert comparable[0] == comparable[1] == comparable[2]
+    for field in ("runner", "lane", "run_id"):
+        assert len({receipt[field] for receipt in receipts.values()}) == len(QA_RUNNERS)
+
+
+def test_missing_required_service_explains_why_a_claim_cannot_be_tested(tmp_path: Path) -> None:
+    docker_qa = _qa(boot="docker compose up")
+    assert probe_job_for("local-docker", docker_qa, "1", "run-1", browser=True).limitations == ()
+    docker_receipts: dict[str, dict[str, object]] = {}
+    docker_manifests: dict[str, EnvironmentManifest] = {}
+    for lane_no, runner_name in enumerate(QA_RUNNERS, start=1):
+        _, manifest = _run_adapter_manifest(tmp_path / "docker", runner_name, lane_no, docker_qa, DEFAULT_CLAIMS)
+        docker_manifests[runner_name] = manifest
+        docker_receipts[runner_name] = manifest.receipt()
+
+    assert docker_manifests["local-docker"].parity is True and docker_manifests["local-docker"].untestable == ()
+    for cloud in ("claude-cloud", "cursor-cloud"):
+        receipt = docker_receipts[cloud]
+        assert docker_manifests[cloud].parity is False
+        assert receipt["untestable"] == {
+            "seeded-note-journey": {caps.APP_SERVICES: caps.UNAVAILABLE, caps.DATASTORE: caps.UNAVAILABLE},
+            "browser-submit-journey": {caps.APP_SERVICES: caps.UNAVAILABLE},
+        }
+        explanations = receipt["explanations"]
+        assert isinstance(explanations, dict) and "artifact-evidence" not in explanations
+        for claim_name in ("seeded-note-journey", "browser-submit-journey"):
+            explanation = explanations[claim_name]
+            assert explanation.startswith(f"{claim_name} cannot be tested:")
+            assert "Docker" in explanation and cloud in explanation
+    assert _comparable(docker_receipts["claude-cloud"]) == _comparable(docker_receipts["cursor-cloud"])
+    assert docker_receipts["claude-cloud"]["explanations"] != docker_receipts["cursor-cloud"]["explanations"]
+
+    secret_detail = "boot failed against https://user:pw@db.internal/app using Bearer sk-proj-1234567890abcdef1234"
+    _, failed = _run_adapter_manifest(
+        tmp_path / "failed-service",
+        "local-docker",
+        10,
+        _qa(),
+        DEFAULT_CLAIMS,
+        probe_overrides={caps.APP_SERVICES: (False, secret_detail)},
+    )
+    assert failed.parity is False
+    failed_reason = failed.receipt()["explanations"]["seeded-note-journey"]
+    assert failed_reason.startswith("seeded-note-journey cannot be tested:")
+    assert caps.APP_SERVICES in failed_reason and caps.UNAVAILABLE in failed_reason and "local-docker" in failed_reason
+    assert "[redacted-url]" in failed_reason
+    for secret in ("sk-proj-", "db.internal", "user:pw"):
+        assert secret not in failed_reason
+
+    _, omitted = _run_adapter_manifest(
+        tmp_path / "omitted-fixture", "local-docker", 11, _qa(), DEFAULT_CLAIMS, omit_probes=(caps.FIXTURES,)
+    )
+    assert omitted.parity is False
+    assert omitted.receipt()["untestable"] == {"seeded-note-journey": {caps.FIXTURES: caps.UNVERIFIED}}
+    omitted_reason = omitted.receipt()["explanations"]["seeded-note-journey"]
+    assert "no probe has run" in omitted_reason and "local-docker" in omitted_reason
+
+
+def test_missing_optional_probe_is_identified_separately(tmp_path: Path) -> None:
+    qa = _qa()
+    signal_receipts: dict[str, dict[str, object]] = {}
+    for lane_no, runner_name in enumerate(QA_RUNNERS, start=1):
+        _, manifest = _run_adapter_manifest(
+            tmp_path / "missing-signal", runner_name, lane_no, qa, DEFAULT_CLAIMS, fail_signals=("weberror",)
+        )
+        assert manifest.untestable == () and manifest.parity is True
+        assert [(p.name, p.status) for p in manifest.missing_optional] == [("browser:weberror", caps.UNAVAILABLE)]
+        receipt = manifest.receipt()
+        assert receipt["missing_optional"] == {"browser:weberror": caps.UNAVAILABLE}
+        signal_receipts[runner_name] = receipt
+    assert _comparable(signal_receipts[QA_RUNNERS[0]]) == _comparable(signal_receipts[QA_RUNNERS[1]])
+    assert _comparable(signal_receipts[QA_RUNNERS[1]]) == _comparable(signal_receipts[QA_RUNNERS[2]])
+
+    non_browser_claims = (
+        ClaimRequirement("seeded-note-journey", (caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE)),
+        ClaimRequirement("artifact-evidence", (caps.ARTIFACTS,)),
+    )
+    opt_receipts: dict[str, dict[str, object]] = {}
+    for lane_no, runner_name in enumerate(QA_RUNNERS, start=1):
+        _, manifest = _run_adapter_manifest(
+            tmp_path / "optional-cap",
+            runner_name,
+            lane_no,
+            qa,
+            non_browser_claims,
+            optional=(caps.BROWSER,),
+            omit_probes=(caps.BROWSER,),
+            emit_browser=False,
+        )
+        assert manifest.untestable == () and manifest.parity is True
+        assert manifest.missing_optional == (OptionalProbe(caps.BROWSER, caps.UNVERIFIED, "no probe has run"),)
+        receipt = manifest.receipt()
+        assert receipt["missing_optional"] == {caps.BROWSER: caps.UNVERIFIED}
+        opt_receipts[runner_name] = receipt
+    assert _comparable(opt_receipts[QA_RUNNERS[0]]) == _comparable(opt_receipts[QA_RUNNERS[1]])
+    assert _comparable(opt_receipts[QA_RUNNERS[1]]) == _comparable(opt_receipts[QA_RUNNERS[2]])
+
+
+def test_manifest_and_probe_job_validation() -> None:
+    qa = _qa()
+    with pytest.raises(ValueError, match="unknown QA runner"):
+        probe_job_for("unknown-runner", qa, "1", "run-1", browser=True)
+
+    job = probe_job_for("local-docker", qa, "1", "run-1", browser=True)
+    all_measured = tuple(
+        caps.Capability(name, caps.MEASURED, "ok")
+        for name in (caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE, caps.BROWSER, caps.ARTIFACTS)
+    )
+    obs = Observations(capabilities=all_measured, data=(), browser=(), complete=True, diagnostics=())
+
+    with pytest.raises(ValueError, match="unknown QA runner"):
+        build_manifest(ProbeJob("1", "run-1", "unknown-runner", ()), obs, DEFAULT_CLAIMS)
+    with pytest.raises(ValueError, match="unknown QA capability"):
+        build_manifest(job, obs, (ClaimRequirement("bad-cap", ("made-up",)),))
+    with pytest.raises(ValueError, match="unknown optional QA capability"):
+        build_manifest(job, obs, DEFAULT_CLAIMS, optional=("made-up",))
+    with pytest.raises(ValueError, match="non-empty"):
+        build_manifest(job, obs, (ClaimRequirement("   ", (caps.ARTIFACTS,)),))
+    with pytest.raises(ValueError, match="duplicate claim"):
+        build_manifest(job, obs, (ClaimRequirement("dup", (caps.ARTIFACTS,)), ClaimRequirement("dup", (caps.BROWSER,))))
+    with pytest.raises(ValueError, match="at least one capability"):
+        build_manifest(job, obs, (ClaimRequirement("empty", ()),))
+    with pytest.raises(ValueError, match="both optional and required"):
+        build_manifest(job, obs, DEFAULT_CLAIMS, optional=(caps.BROWSER,))
+
+    partial_obs = Observations((caps.Capability(caps.ARTIFACTS, caps.MEASURED, "ok"),), (), (), True, ())
+    with pytest.raises(ValueError, match="missing from observations"):
+        build_manifest(job, partial_obs, (ClaimRequirement("needs-app", (caps.APP_SERVICES,)),))
+
+    all_ok_inst = dict.fromkeys(("response", "requestfailed", "console", "weberror"), caps.MEASURED)
+    raw_obs = Observations(
+        capabilities=(
+            caps.Capability(caps.APP_SERVICES, caps.UNAVAILABLE, "token sk-proj-1234567890abcdef1234", "fix it"),
+            caps.Capability(caps.FIXTURES, caps.INAPPLICABLE),
+            caps.Capability(caps.DATASTORE, caps.MEASURED, "ok"),
+            caps.Capability(caps.BROWSER, caps.MEASURED, "ok"),
+            caps.Capability(caps.ARTIFACTS, caps.MEASURED, "ok"),
+        ),
+        data=(),
+        browser=({"instrumentation": all_ok_inst}, {"instrumentation": {**all_ok_inst, "weberror": caps.UNAVAILABLE}}),
+        complete=False,
+        diagnostics=(),
+    )
+    manifest = build_manifest(job, raw_obs, (ClaimRequirement("needs-both", (caps.APP_SERVICES, caps.FIXTURES)),))
+    assert manifest.parity is False
+    assert "sk-proj-" not in manifest.receipt()["explanations"]["needs-both"]
+    assert manifest.receipt()["untestable"] == {
+        "needs-both": {caps.APP_SERVICES: caps.UNAVAILABLE, caps.FIXTURES: caps.INAPPLICABLE}
+    }
+    assert manifest.receipt()["missing_optional"] == {"browser:weberror": caps.UNAVAILABLE}
