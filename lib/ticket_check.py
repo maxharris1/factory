@@ -17,11 +17,29 @@ from markdown_it.token import Token
 from lib.evidence.criteria import TEXT_LIMIT, criteria_evidence
 from lib.factory_md import FactoryConfig
 from lib.feeder.gates import PlanMode, plan_mode_for
-from lib.feeder.template import BODY_LIMIT, parse_intake, ui_surface_warnings
+from lib.feeder.template import (
+    _OPS_ACTION,
+    _OPS_TAG,
+    BODY_LIMIT,
+    _has_design_heading,
+    _section_items,
+    _unfenced,
+    parse_intake,
+    ui_surface_warnings,
+)
 from lib.feeder_gates import Progress, Ref, github_refs, is_main_fix, linear_status, parse_gate_lines
-from lib.journeys import NO_VERIFY, FeatureMap, Journey, map_problems, qa_tag
+from lib.journeys import NO_VERIFY, FeatureMap, Journey, map_problems, match_pr_surface, qa_tag
 
 CriterionOwner = Literal["review", "qa", "operator"]
+CriterionAssignment = Literal[
+    "qa-tag",
+    "review-mapped",
+    "review-default",
+    "ops-tag",
+    "ops-inferred",
+]
+QaGateStatus = Literal["covered", "uncovered", "unreachable", "not-applicable"]
+QaGateMode = Literal["block", "report", "off"]
 FindingSeverity = Literal["error", "warning"]
 StartState = Literal["building", "planning"]
 
@@ -169,6 +187,123 @@ _ANGLE_PLACEHOLDER_WORDS = frozenset({
     "scope", "sha", "slug", "target", "tbd", "text", "ticket", "todo", "url", "value",
 })
 
+_REVIEW_TAG = re.compile(r"^(?:review\s*:|\(review\)|\[review\])\s*", re.IGNORECASE)
+_PROOF_SECTION_HEADING = re.compile(
+    r"^(?:proof(?:\s+(?:mapping|plan|ownership))?|verification(?:\s+(?:mapping|plan))?"
+    r"|criterion\s*(?:->|→)\s*(?:work\s*(?:->|→)\s*)?proof|verify,\s*live)\s*:?$",
+    re.IGNORECASE,
+)
+_NOT_LIVE_LINE = re.compile(r"^(?:[-*+]\s+)?not\s+live\s*:\s*(?P<rest>.+)$", re.IGNORECASE)
+_NOT_LIVE_AC = re.compile(r"\b(ac-\d+)\b", re.IGNORECASE)
+_PROOF_LINE_AC = re.compile(
+    r"^(?:[-*+]\s+|\|\s*)?(?:\*\*|__|`)?(?P<id>ac-\d+)(?:\*\*|__|`)?"
+    r"(?:\s*(?::|->|→|\||—|–|-|\(|\[))(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+_PROOF_OWNER_QA = re.compile(
+    r"^\s*(?:qa\b|(?:\(|\[)\s*qa\b|\|\s*qa\s*\||owner\s*[:=]\s*qa\b)",
+    re.IGNORECASE,
+)
+_PROOF_OWNER_REVIEW = re.compile(
+    r"(?:^\s*(?:review\b|(?:\(|\[)\s*review\b|\|\s*review\s*\||owner\s*[:=]\s*review\b)"
+    r"|\b(?:not\s+live|unit\s+tests?|automated\s+(?:browser\s+)?tests?|browser\s+tests?|"
+    r"integration\s+tests?|contract\s+tests?|snapshot\s+tests?|pytest|vitest|jest|"
+    r"verified\s+by\s+(?:review|test|pytest)|::test_|\btest_[A-Za-z0-9_]+)\b)",
+    re.IGNORECASE,
+)
+
+_UI_VIEWPORT_DIMS = re.compile(r"\b\d{3,4}\s*(?:x|×|by)\s*\d{3,4}\b", re.IGNORECASE)
+_UI_VIEWPORT_OR_PX = re.compile(
+    r"(?:\b\d+(?:\.\d+)?\s*(?:css\s+)?px\b"
+    r"|\b(?:viewport|breakpoint|touch\s+targets?|horizontal\s+scroll|sideways\s+scroll|"
+    r"scrolls?\s+sideways|horizontal\s+overflow|visual\s+regression|visual\s+parity|"
+    r"aspect\s+ratio|pixel[- ]exact|above\s+the\s+fold|sticky\s+(?:header|bar|frame|screen|footer))\b"
+    r"|\b(?:on\s+(?:a\s+)?(?:phone|mobile|desktop|tablet)|"
+    r"at\s+(?:phone|mobile|desktop|tablet)\s+(?:width|viewport|size)|"
+    r"(?:phone|mobile|desktop)\s+(?:layout|views?|appearance))\b)",
+    re.IGNORECASE,
+)
+_UI_INTERACTION = re.compile(
+    r"(?:\b(?:clicking|tapping|hovering|scrolling|dragging|focusing)\s+"
+    r"(?:the|a|an|on|to|in|through|past|down|up)\b"
+    r"|\b(?:click|tap|hover|drag|focus|scroll)\s+(?:the|a|an|on)\s+"
+    r"(?:[a-z0-9-]+\s+){0,3}(?:button|link|tab|row|card|item|chip|cell|toggle|checkbox|"
+    r"input|menu|drawer|modal|dialog|icon|control|scrubber|thumbnail|bar|area|page|panel|view|list)\b"
+    r"|\b(?:opens?\s+(?:the\s+)?(?:drawer|modal|dialog|dropdown|popover|tooltip|sidebar|page|view|lane|tab)|"
+    r"closes?\s+(?:the\s+)?(?:drawer|modal|dialog|dropdown|popover))\b"
+    r"|\b(?:sign(?:s|ed|ing)?\s+in\s+(?:with|as|via|on)|after\s+reloading\s+the\s+page|"
+    r"page\s+reload|in\s+the\s+browser|in\s+headless\s+chrom(?:e|ium))\b)",
+    re.IGNORECASE,
+)
+_UI_VISUAL_STATE = re.compile(
+    r"(?:\b(?:screenshot|visual\s+state|visually\s+(?:matches?|identical|unchanged|distinct)|"
+    r"both\s+lane\s+views|lane\s+views?\s+(?:are|stay|remain))\b"
+    r"|\b(?:stays?\s+visible|remains?\s+visible|"
+    r"leaves?\s+(?:the\s+)?\w+(?:\s+\w+){0,3}\s+visible|"
+    r"does\s+not\s+scroll|no\s+(?:horizontal|sideways)\s+(?:scroll|overflow)|"
+    r"spans?\s+the\s+(?:full\s+)?width|measures?\s+at\s+least)\b)",
+    re.IGNORECASE,
+)
+_UI_WIDGET = re.compile(
+    r"\b(?:modal|dialog|drawer|toast|tooltip|dropdown|popover|sidebar|navbar|breadcrumb|"
+    r"scrubber|thumbnail|carousel|banner|empty\s+state|loading\s+spinner|skeleton|button)\b",
+    re.IGNORECASE,
+)
+_UI_DISPLAY_VERB = re.compile(
+    r"\b(?:shows?|displays?|appears?|visible|hidden|disappears?|opens?|closes?|stays?|"
+    r"remains?|spans?|aligned|wraps?|truncat(?:es?|ed)|clipped|overlaps?|unchanged)\b",
+    re.IGNORECASE,
+)
+_BACKEND_ASSERTION = re.compile(
+    r"\b(?:rendered\s+html\s+contains|html\s+string|returns?\s+http\b|http\s+\d{3}\b|"
+    r"json\s+(?:response|payload|output|object|array|field)|returns?\s+json\b|exit\s+code|stdout|stderr|"
+    r"sqlite|database|parse_intake|split_issue|cli\s+invocation|raises?\s+\w*error)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_FIXTURE_GAP = re.compile(
+    r"\b(?:"
+    r"missing\s+(?:a\s+|the\s+)?(?:test\s+)?(?:fixtures?|fixture\s+packs?|seeds?|seeded\s+data|test\s+data)"
+    r"|no\s+(?:existing\s+)?(?:fixtures?|fixture\s+packs?|seeded\s+(?:fixtures?|data)|seed\s+data)"
+    r"|(?:fixtures?|fixture\s+packs?|seeds?)\s+(?:is|are)\s+"
+    r"(?:missing|unavailable|not\s+yet\s+(?:created|seeded|available|present))"
+    r"|(?:fixtures?|fixture\s+packs?|seeds?)\s+(?:does|do)\s+not\s+exist"
+    r")\b",
+    re.IGNORECASE,
+)
+_NEEDS_FIXTURE_GAP = re.compile(
+    r"\b(?:needs?|requires?)\s+(?:a\s+)?(?:new\s+)?(?:fixtures?|fixture\s+packs?|seeded\s+data|seed\s+data)\b",
+    re.IGNORECASE,
+)
+_QA_BACKREF = re.compile(
+    r"\b(?:"
+    r"same\s+as\s+above"
+    r"|as\s+above"
+    r"|(?:at|in|with|using|from|on)\s+the\s+same\s+(?:viewport|fixture|lane|session|setup|seed|pack)"
+    r"|from\s+(?:above|ac-\d+|the\s+previous\s+(?:step|criterion|scenario))"
+    r"|previous\s+(?:step|criterion|scenario)(?:'s)?\s+(?:fixture|state|session|viewport|setup)"
+    r")\b",
+    re.IGNORECASE,
+)
+_PACK_REF = re.compile(r"\bpack\s+([A-Za-z0-9][\w-]*)", re.IGNORECASE)
+_PACK_STOPWORDS = frozenset({
+    "a", "an", "the", "of", "in", "into", "on", "to", "for", "from", "with",
+    "is", "are", "was", "were", "that", "this", "it", "and", "or", "not", "no",
+    "loaded", "data", "files", "file", "dir", "path",
+})
+_UNNAMED_FIXTURE_REF = re.compile(
+    r"\b(?:with|using|against|in|on)\s+(?:a|the)\s+(?:seeded\s+|custom\s+|test\s+)?"
+    r"(?:fixture(?:\s+pack)?|seed\s+data)\b",
+    re.IGNORECASE,
+)
+_CONCRETE_FIXTURE_SPEC = re.compile(
+    r"(?:\b[A-Z][A-Z0-9_]*(?:_PACK|_FIXTURE)\b"
+    r"|(?:tests/fixtures/|deploy/|[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.(?:json|sql|db|ya?ml|csv|toml|py|mjs|js|html))"
+    r"|/(?:session-drawer|inbox-order|inbox-repos|inbox-repos-empty|inbox-acts)/"
+    r"|#drawer-[a-z0-9-]+)",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class CriterionPreview:
@@ -176,13 +311,19 @@ class CriterionPreview:
     owner: CriterionOwner
     text: str
     journeys: tuple[str, ...] | None = ()
+    assignment: CriterionAssignment = "review-default"
+    qa_gate_status: QaGateStatus = "not-applicable"
+    qa_gate_reason: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
             "id": self.id,
             "owner": self.owner,
+            "assignment": self.assignment,
             "text": self.text,
             "journeys": None if self.journeys is None else list(self.journeys),
+            "qa_gate_status": self.qa_gate_status,
+            "qa_gate_reason": self.qa_gate_reason,
         }
 
 
@@ -236,6 +377,7 @@ class TicketPreview:
     body_limit: int = BODY_LIMIT
     title_length: int | None = None
     title_limit: int = TITLE_LIMIT
+    qa_gate: QaGateMode | None = None
 
     @property
     def ok(self) -> bool:
@@ -261,6 +403,18 @@ class TicketPreview:
     def review_criteria(self) -> tuple[CriterionPreview, ...]:
         return tuple(item for item in self.criteria if item.owner == "review")
 
+    @property
+    def covered_criteria(self) -> tuple[CriterionPreview, ...]:
+        return tuple(item for item in self.criteria if item.qa_gate_status == "covered")
+
+    @property
+    def uncovered_criteria(self) -> tuple[CriterionPreview, ...]:
+        return tuple(item for item in self.criteria if item.qa_gate_status == "uncovered")
+
+    @property
+    def unreachable_criteria(self) -> tuple[CriterionPreview, ...]:
+        return tuple(item for item in self.criteria if item.qa_gate_status == "unreachable")
+
     def to_dict(self) -> dict[str, object]:
         return {
             "ok": self.ok,
@@ -283,6 +437,16 @@ class TicketPreview:
             "journeys": [{"id": j.id, "new": j.new} for j in self.journeys],
             "design_refs": list(self.design_refs),
             "criteria": [item.to_dict() for item in self.criteria],
+            "qa_gate": self.qa_gate,
+            "proof_assignments": {
+                "qa_gate": self.qa_gate,
+                "qa": [item.id for item in self.qa_criteria if item.id is not None],
+                "review": [item.id for item in self.review_criteria if item.id is not None],
+                "operator": [item.text for item in self.operator_criteria],
+                "covered": [item.id for item in self.covered_criteria if item.id is not None],
+                "uncovered": [item.id for item in self.uncovered_criteria if item.id is not None],
+                "unreachable": [item.id for item in self.unreachable_criteria if item.id is not None],
+            },
             "assumed_environment": list(self.assumed_environment),
             "out_of_scope": list(self.out_of_scope),
             "defects": [item.to_dict() for item in self.defects],
@@ -727,24 +891,488 @@ def _check_gate_references(
     return findings
 
 
+def _ops_assignments(body: str) -> tuple[CriterionAssignment, ...]:
+    assignments: list[CriterionAssignment] = []
+    for item in _section_items(_unfenced(body))["criteria"]:
+        tagged = _OPS_TAG.match(item)
+        if tagged:
+            assignments.append("ops-tag")
+        elif qa_tag(item) is None and _OPS_ACTION.search(item):
+            assignments.append("ops-inferred")
+    return tuple(assignments)
+
+
+def _strip_parentheticals(text: str) -> str:
+    out: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            out.append(" ")
+        elif ch == ")" and depth > 0:
+            depth -= 1
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _parse_proof_mappings(visible: Sequence[_VisibleLine]) -> tuple[frozenset[str], frozenset[str]]:
+    review_mapped: set[str] = set()
+    qa_mapped: set[str] = set()
+    for item in visible:
+        if item.in_blockquote or not _PROOF_SECTION_HEADING.match(item.section.strip()):
+            continue
+        text = item.text.strip()
+        not_live = _NOT_LIVE_LINE.match(text)
+        if not_live is not None:
+            for ac_id in _NOT_LIVE_AC.findall(_strip_parentheticals(not_live.group("rest"))):
+                review_mapped.add(ac_id.lower())
+            continue
+        match = _PROOF_LINE_AC.match(text)
+        if match is None:
+            continue
+        ac_id = match.group("id").lower()
+        rest = match.group("rest")
+        if _PROOF_OWNER_QA.search(rest):
+            qa_mapped.add(ac_id)
+            review_mapped.discard(ac_id)
+        elif _PROOF_OWNER_REVIEW.search(rest):
+            review_mapped.add(ac_id)
+    return frozenset(review_mapped), frozenset(qa_mapped)
+
+
+def _is_ui_observable_criterion(text: str) -> bool:
+    plain = _INLINE_CODE.sub(" ", text)
+    if (
+        _UI_VIEWPORT_OR_PX.search(plain)
+        or _UI_INTERACTION.search(plain)
+        or _UI_VISUAL_STATE.search(plain)
+    ):
+        return True
+    if _BACKEND_ASSERTION.search(plain):
+        return False
+    if _UI_VIEWPORT_DIMS.search(plain):
+        return True
+    return bool(_UI_WIDGET.search(plain) and _UI_DISPLAY_VERB.search(plain))
+
+
+def _format_journey_names(ids: Sequence[str]) -> str:
+    return ", ".join(f"`{item}`" for item in ids)
+
+
+def _qa_gate_mode(factory: FactoryConfig | None) -> QaGateMode | None:
+    if factory is None:
+        return None
+    if factory.qa is None:
+        return "off"
+    return "block" if factory.qa.gate == "block" else "report"
+
+
 def _criteria_preview(
     builder_items: Sequence[str],
     ops_items: Sequence[str],
     journeys: tuple[Journey, ...],
+    *,
+    ops_assignments: Sequence[CriterionAssignment],
+    review_mapped_ids: frozenset[str],
+    qa_mapped_ids: frozenset[str],
+    qa_gate: QaGateMode | None,
+    verify_missing: bool,
+    known_ids: frozenset[str] | None,
+    pending_blockers: Collection[Ref],
+    repo: str,
 ) -> tuple[CriterionPreview, ...]:
     every = tuple(journey.id for journey in journeys) or None
+    listed = {journey.id: journey for journey in journeys}
+    blocker_labels = ", ".join(
+        ref.label(repo) for ref in sorted(pending_blockers, key=Ref.sort_key)
+    )
     out: list[CriterionPreview] = []
     for position, item in enumerate(builder_items, start=1):
         prefix = _AC_PREFIX.match(item)
         criterion_id = prefix.group(1).lower() if prefix else f"ac-{position}"
-        tag = qa_tag(item[prefix.end():] if prefix else item)
-        if tag is None:
-            out.append(CriterionPreview(id=criterion_id, owner="review", text=item, journeys=()))
+        criterion_body = item[prefix.end():] if prefix else item
+        tag = qa_tag(criterion_body)
+        if tag is not None:
+            bound = tag.journeys or every
+            status: QaGateStatus
+            reason: str
+            if not journeys:
+                status = "unreachable"
+                reason = "tagged for QA, but no `Features:` line names an executable journey"
+            elif unbound := [j for j in tag.journeys if j not in listed]:
+                status = "unreachable"
+                reason = f"tagged for QA with unbound journey(s) {_format_journey_names(unbound)}, not listed in `Features:`"
+            elif qa_gate == "off":
+                status = "unreachable"
+                reason = "tagged for QA, but `factory.md` has QA disabled (`qa` is off)"
+            elif verify_missing:
+                status = "unreachable"
+                reason = "tagged for QA, but `factory.md` sets no `qa.verify` skill"
+            else:
+                target_ids = bound or ()
+                missing = (
+                    [j for j in target_ids if j in listed and not listed[j].new and j not in known_ids]
+                    if known_ids is not None
+                    else []
+                )
+                if missing:
+                    status = "unreachable"
+                    if pending_blockers:
+                        reason = (
+                            f"bound to journey(s) {_format_journey_names(missing)} not yet in the feature map "
+                            f"(pending blocker {blocker_labels})"
+                        )
+                    else:
+                        reason = f"bound to journey(s) {_format_journey_names(missing)} missing from the feature map"
+                else:
+                    status = "covered"
+                    if known_ids is None and any(j in listed and not listed[j].new for j in target_ids):
+                        reason = (
+                            f"covered under `### QA criteria` via {_format_journey_names(target_ids)}; "
+                            "feature map not supplied to confirm journey existence"
+                        )
+                    else:
+                        reason = f"covered under `### QA criteria` via {_format_journey_names(target_ids)}"
+            out.append(
+                CriterionPreview(
+                    id=criterion_id,
+                    owner="qa",
+                    text=item,
+                    journeys=bound,
+                    assignment="qa-tag",
+                    qa_gate_status=status,
+                    qa_gate_reason=reason,
+                )
+            )
+            continue
+
+        inline_review = _REVIEW_TAG.match(criterion_body) is not None
+        if inline_review or criterion_id in review_mapped_ids:
+            out.append(
+                CriterionPreview(
+                    id=criterion_id,
+                    owner="review",
+                    text=item,
+                    journeys=(),
+                    assignment="review-mapped",
+                    qa_gate_status="not-applicable",
+                    qa_gate_reason="explicitly mapped to review proof (not under `### QA criteria`)",
+                )
+            )
+            continue
+
+        is_ui = _is_ui_observable_criterion(criterion_body)
+        if is_ui or criterion_id in qa_mapped_ids:
+            subject = (
+                "criterion mapped to QA in proof notes"
+                if not is_ui
+                else "UI-observable criterion"
+            )
+            if qa_gate == "block":
+                reason = (
+                    f"{subject} is assigned to review, not under `### QA criteria`; "
+                    "current `qa.gate: block` treats it as uncovered (`[blocking]` in review)"
+                )
+            elif qa_gate == "report":
+                reason = (
+                    f"{subject} is assigned to review, not under `### QA criteria`; "
+                    "current `qa.gate: report` notes it as uncovered in review"
+                )
+            elif qa_gate == "off":
+                reason = f"{subject} has no live QA coverage (`factory.md` has QA disabled)"
+            else:
+                reason = (
+                    f"{subject} is assigned to review, not under `### QA criteria`; "
+                    "QA gate will treat it as uncovered unless tagged `qa:` or explicitly mapped"
+                )
+            out.append(
+                CriterionPreview(
+                    id=criterion_id,
+                    owner="review",
+                    text=item,
+                    journeys=(),
+                    assignment="review-default",
+                    qa_gate_status="uncovered",
+                    qa_gate_reason=reason,
+                )
+            )
         else:
-            out.append(CriterionPreview(id=criterion_id, owner="qa", text=item, journeys=tag.journeys or every))
-    for item in ops_items:
-        out.append(CriterionPreview(id=None, owner="operator", text=item, journeys=()))
+            out.append(
+                CriterionPreview(
+                    id=criterion_id,
+                    owner="review",
+                    text=item,
+                    journeys=(),
+                    assignment="review-default",
+                    qa_gate_status="not-applicable",
+                    qa_gate_reason="deterministic non-UI criterion verified by review",
+                )
+            )
+
+    for index, item in enumerate(ops_items):
+        assignment = ops_assignments[index] if index < len(ops_assignments) else "ops-inferred"
+        reason = (
+            "explicit operator action (`ops:`); excluded from builder and QA proof"
+            if assignment == "ops-tag"
+            else "inferred operator action from wording without `ops:` tag; excluded from builder and QA proof"
+        )
+        out.append(
+            CriterionPreview(
+                id=None,
+                owner="operator",
+                text=item,
+                journeys=(),
+                assignment=assignment,
+                qa_gate_status="not-applicable",
+                qa_gate_reason=reason,
+            )
+        )
     return tuple(out)
+
+
+def _pack_ids(text: str) -> list[str]:
+    found: list[str] = []
+    for match in _PACK_REF.finditer(text):
+        pack_id = match.group(1)
+        if pack_id.lower() in _PACK_STOPWORDS:
+            continue
+        if pack_id not in found:
+            found.append(pack_id)
+    return found
+
+
+def _proof_advisory_warnings(
+    *,
+    body: str,
+    visible: Sequence[_VisibleLine],
+    criteria: Sequence[CriterionPreview],
+    journeys: tuple[Journey, ...],
+    design_refs: tuple[str, ...],
+    assumed_environment: tuple[str, ...],
+    touches: Collection[str],
+    factory: FactoryConfig | None,
+    qa_gate: QaGateMode | None,
+    verify_missing: bool,
+    known_ids: frozenset[str] | None,
+    feature_map: FeatureMap | None,
+    fixture_packs: Collection[str] | None,
+) -> list[TicketFinding]:
+    advisory: list[TicketFinding] = []
+    builder = [item for item in criteria if item.owner != "operator"]
+    qa_items = [item for item in criteria if item.owner == "qa"]
+    has_ui_contract = (
+        bool(design_refs)
+        or _has_design_heading(body)
+        or any(
+            item.qa_gate_status == "uncovered"
+            for item in builder
+            if item.owner == "review"
+        )
+    )
+    all_review_mapped = bool(builder) and all(item.assignment == "review-mapped" for item in builder)
+
+    if journeys and known_ids is None and not verify_missing:
+        names = _format_journey_names([j.id for j in journeys])
+        advisory.append(
+            TicketFinding(
+                "warning",
+                "missing-feature-info",
+                "Features",
+                f"cannot verify `Features:` journey(s) {names}: no feature map or feature_ids were provided to preview",
+            )
+        )
+
+    if journeys and qa_items:
+        has_bare_qa = any(
+            (tag := qa_tag(item.text)) is not None and not tag.journeys
+            for item in qa_items
+        )
+        if not has_bare_qa:
+            bound_ids = {j for item in qa_items for j in (item.journeys or ())}
+            for journey in journeys:
+                if journey.id not in bound_ids:
+                    advisory.append(
+                        TicketFinding(
+                            "warning",
+                            "unused-feature",
+                            "Features",
+                            f"`Features:` lists `{journey.id}`, but no `qa:` criterion binds it",
+                            value=journey.id,
+                        )
+                    )
+
+    if has_ui_contract and not all_review_mapped:
+        if qa_gate == "off":
+            advisory.append(
+                TicketFinding(
+                    "warning",
+                    "ui-no-executable-journey",
+                    "Features",
+                    "ticket defines a UI contract, but `factory.md` has QA disabled (`qa` is off) "
+                    "so no executable QA journey can run",
+                )
+            )
+        elif verify_missing and not journeys:
+            advisory.append(
+                TicketFinding(
+                    "warning",
+                    "ui-no-executable-journey",
+                    "Features",
+                    "ticket defines a UI contract, but `factory.md` sets no `qa.verify` skill "
+                    "so no executable QA journey can run",
+                )
+            )
+        elif not qa_items:
+            if journeys:
+                names = _format_journey_names([j.id for j in journeys])
+                advisory.append(
+                    TicketFinding(
+                        "warning",
+                        "ui-no-executable-journey",
+                        "Acceptance criteria",
+                        f"ticket lists `Features:` ({names}) for a UI contract, but has no `qa:` criteria "
+                        "so no QA scenario will execute",
+                    )
+                )
+            else:
+                suggestions = (
+                    match_pr_surface(touches, feature_map=feature_map).source_path_journeys
+                    if feature_map is not None
+                    else ()
+                )
+                hint = (
+                    f"; matching feature-map journeys: {_format_journey_names(suggestions)}"
+                    if suggestions
+                    else ""
+                )
+                advisory.append(
+                    TicketFinding(
+                        "warning",
+                        "ui-no-executable-journey",
+                        "Features",
+                        f"ticket defines a UI contract with no executable QA journey "
+                        f"(missing `Features:` and `qa:` criteria{hint})",
+                    )
+                )
+                if known_ids is None and not verify_missing:
+                    advisory.append(
+                        TicketFinding(
+                            "warning",
+                            "missing-feature-info",
+                            "Features",
+                            "UI contract has no `Features:` line and no feature map or feature_ids "
+                            "were provided to identify available journeys",
+                        )
+                    )
+
+    for item in builder:
+        if item.owner == "review" and item.qa_gate_status == "uncovered" and qa_gate != "off":
+            advisory.append(
+                TicketFinding(
+                    "warning",
+                    "qa-gate-uncovered",
+                    "Acceptance criteria",
+                    f"`{item.id}`: {item.qa_gate_reason}",
+                    value=item.id,
+                )
+            )
+
+    for item in criteria:
+        if item.owner == "operator" and item.assignment == "ops-inferred":
+            advisory.append(
+                TicketFinding(
+                    "warning",
+                    "inferred-operator-criterion",
+                    "Acceptance criteria",
+                    f"criterion {item.text!r} is auto-assigned to `operator` without an `ops:` prefix; "
+                    "add `ops:` if operator work is intended or rephrase if it belongs to builder/review",
+                )
+            )
+
+    has_fixture_loader = factory is not None and factory.qa is not None and bool(factory.qa.fixtures_load)
+    known_packs = frozenset(fixture_packs) if fixture_packs is not None else None
+    seen_fixture_fields: set[tuple[str, str | None]] = set()
+
+    def _add_fixture_warning(field: str, message: str, value: str | None = None) -> None:
+        key = (field, value)
+        if key not in seen_fixture_fields:
+            seen_fixture_fields.add(key)
+            advisory.append(TicketFinding("warning", "missing-fixture-info", field, message, value=value))
+
+    for line in visible:
+        if line.in_blockquote:
+            continue
+        section_key = line.section.rstrip(":").strip().casefold()
+        if section_key == "out of scope":
+            continue
+        plain = _INLINE_CODE.sub(" ", line.text)
+        explicit_gap = _EXPLICIT_FIXTURE_GAP.search(plain)
+        if explicit_gap is not None:
+            _add_fixture_warning(
+                line.section,
+                f"`{line.section}` notes missing fixture information ({explicit_gap.group(0)!r})",
+                value=explicit_gap.group(0),
+            )
+            continue
+        needs_gap = _NEEDS_FIXTURE_GAP.search(plain)
+        if (
+            needs_gap is not None
+            and section_key != "assumed environment"
+            and not _CONCRETE_FIXTURE_SPEC.search(line.text)
+            and not _pack_ids(plain)
+        ):
+            _add_fixture_warning(
+                line.section,
+                f"`{line.section}` requires fixture setup ({needs_gap.group(0)!r}) without naming a fixture",
+                value=needs_gap.group(0),
+            )
+
+    for item in qa_items:
+        plain = _INLINE_CODE.sub(" ", item.text)
+        backref = _QA_BACKREF.search(plain)
+        if backref is not None:
+            _add_fixture_warning(
+                "Acceptance criteria",
+                f"QA criterion `{item.id}` relies on an earlier criterion's setup/fixture ({backref.group(0)!r}); "
+                "state the fixture and viewport directly so the scenario is self-contained",
+                value=item.id,
+            )
+
+        packs = _pack_ids(plain)
+        for pack_id in packs:
+            if known_packs is not None:
+                if pack_id not in known_packs:
+                    _add_fixture_warning(
+                        "Acceptance criteria",
+                        f"QA criterion `{item.id}` names fixture pack `{pack_id}`, "
+                        "which is not in the available fixture packs",
+                        value=pack_id,
+                    )
+            elif not assumed_environment and not has_fixture_loader:
+                _add_fixture_warning(
+                    "Assumed environment",
+                    f"QA criterion `{item.id}` names fixture pack `{pack_id}`, but neither "
+                    "`## Assumed environment` nor `qa.fixtures.load` explains how to load it",
+                    value=pack_id,
+                )
+
+        if (
+            not packs
+            and _UNNAMED_FIXTURE_REF.search(plain)
+            and not _CONCRETE_FIXTURE_SPEC.search(item.text)
+            and not assumed_environment
+            and not has_fixture_loader
+        ):
+            _add_fixture_warning(
+                "Assumed environment",
+                f"QA criterion `{item.id}` references a fixture without naming it or specifying "
+                "`## Assumed environment` / `qa.fixtures.load`",
+                value=item.id,
+            )
+
+    return advisory
 
 
 def _known_feature_ids(
@@ -778,6 +1406,7 @@ def preview_ticket(
     factory: FactoryConfig | None = None,
     feature_ids: Collection[str] | None = None,
     feature_map: FeatureMap | None = None,
+    fixture_packs: Collection[str] | None = None,
     linear_blocked_by: Sequence[tuple[str, str | None]] = (),
 ) -> TicketPreview:
     """Preview what the feeder will parse and decide for a ticket draft, with zero I/O."""
@@ -806,28 +1435,28 @@ def preview_ticket(
 
     map_defects: list[TicketFinding] = []
     map_warnings: list[TicketFinding] = []
+    known_ids = _known_feature_ids(feature_ids, feature_map)
+    verify_missing = factory is not None and (factory.qa is None or factory.qa.verify is None)
     if template.journeys:
-        if factory is not None and (factory.qa is None or factory.qa.verify is None):
+        if verify_missing:
             map_defects.append(TicketFinding("error", NO_VERIFY[0], "Features", NO_VERIFY[1]))
-        else:
-            known_ids = _known_feature_ids(feature_ids, feature_map)
-            if known_ids is not None:
-                for code, reason in map_problems(template.journeys, known_ids):
-                    if code == "features-unknown" and pending_blockers:
-                        blocker_labels = ", ".join(
-                            ref.label(repo) for ref in sorted(pending_blockers, key=Ref.sort_key)
+        elif known_ids is not None:
+            for code, reason in map_problems(template.journeys, known_ids):
+                if code == "features-unknown" and pending_blockers:
+                    blocker_labels = ", ".join(
+                        ref.label(repo) for ref in sorted(pending_blockers, key=Ref.sort_key)
+                    )
+                    map_warnings.append(
+                        TicketFinding(
+                            "warning",
+                            "features-unknown-pending",
+                            "Features",
+                            f"{reason}; conditional while waiting on {blocker_labels} "
+                            "(refused at intake only if blockers finish without adding it)",
                         )
-                        map_warnings.append(
-                            TicketFinding(
-                                "warning",
-                                "features-unknown-pending",
-                                "Features",
-                                f"{reason}; conditional while waiting on {blocker_labels} "
-                                "(refused at intake only if blockers finish without adding it)",
-                            )
-                        )
-                    else:
-                        map_defects.append(TicketFinding("error", code, "Features", reason))
+                    )
+                else:
+                    map_defects.append(TicketFinding("error", code, "Features", reason))
     defects.extend(map_defects)
     intake_accepted = not template.defects and not map_defects
 
@@ -964,6 +1593,39 @@ def preview_ticket(
                 )
             break
 
+    qa_gate = _qa_gate_mode(factory)
+    review_mapped_ids, qa_mapped_ids = _parse_proof_mappings(visible)
+    criteria = _criteria_preview(
+        template.criteria,
+        template.ops_criteria,
+        template.journeys,
+        ops_assignments=_ops_assignments(body),
+        review_mapped_ids=review_mapped_ids,
+        qa_mapped_ids=qa_mapped_ids,
+        qa_gate=qa_gate,
+        verify_missing=verify_missing,
+        known_ids=known_ids,
+        pending_blockers=pending_blockers,
+        repo=repo,
+    )
+    warnings.extend(
+        _proof_advisory_warnings(
+            body=body,
+            visible=visible,
+            criteria=criteria,
+            journeys=template.journeys,
+            design_refs=template.design_refs,
+            assumed_environment=template.assumed_environment,
+            touches=gates.touches,
+            factory=factory,
+            qa_gate=qa_gate,
+            verify_missing=verify_missing,
+            known_ids=known_ids,
+            feature_map=feature_map,
+            fixture_packs=fixture_packs,
+        )
+    )
+
     return TicketPreview(
         repo=repo,
         title=title,
@@ -982,7 +1644,7 @@ def preview_ticket(
         conflicts=tuple(sorted(gates.conflicts_with, key=Ref.sort_key)),
         journeys=template.journeys,
         design_refs=template.design_refs,
-        criteria=_criteria_preview(template.criteria, template.ops_criteria, template.journeys),
+        criteria=criteria,
         assumed_environment=template.assumed_environment,
         out_of_scope=template.out_of_scope,
         defects=tuple(defects),
@@ -993,4 +1655,5 @@ def preview_ticket(
         body_limit=BODY_LIMIT,
         title_length=title_length,
         title_limit=TITLE_LIMIT,
+        qa_gate=qa_gate,
     )

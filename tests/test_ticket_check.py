@@ -109,16 +109,26 @@ Ensure planning-session research (`file:line` anchors, invariants, design links)
 """
 
 
-def _factory(*, tickets: str = "github", verify: str | None = "verify-factory", qa_paths: tuple[str, ...] = ()) -> FactoryConfig:
+def _factory(
+    *,
+    tickets: str = "github",
+    verify: str | None = "verify-factory",
+    qa_paths: tuple[str, ...] = (),
+    gate: str = "report",
+    fixtures_load: str | None = None,
+    qa_enabled: bool = True,
+) -> FactoryConfig:
     qa = (
         QaConfig(
             runners=(QaRunner("local-docker", "default"),),
             lane=QaLane(boot="python3 -m http.server", base_url="http://127.0.0.1:8000"),
             profile="none",
+            gate=gate,
             paths=qa_paths,
+            fixtures_load=fixtures_load,
             verify=verify,
         )
-        if verify is not None or qa_paths
+        if qa_enabled and (verify is not None or qa_paths or fixtures_load is not None or gate != "report")
         else None
     )
     return FactoryConfig(
@@ -1201,3 +1211,541 @@ def test_prefixed_bad_ref_alongside_prose_number_flags_only_bad_ref() -> None:
     res = preview_ticket(body, repo="home/repo")
     assert res.ok is False
     assert [(d.code, d.field, d.value) for d in res.defects] == [("bad-reference", "Blocked by", "PR 34")]
+
+
+ISSUE_4461_DRAFT = """\
+Risk: low
+Plan first: no
+Depends on: #4458
+Touches: lib/dashboard_static/css/qa_lane.css, lib/dashboard_static/css/qa_lane_checkpoints.css, lib/dashboard_static/js/qa_lane.js, tests/test_dashboard_qa_lane_phone.py
+Features: dashboard-session-drawer
+Design ref: docs/design/mission-control/live-qa/README.md, docs/design/mission-control/live-qa/artboards/QaLanePhone.dc.html
+
+## Goal
+Make both lane views work on a phone.
+
+## Design & UX Specification
+- Applies at 480px wide and below.
+- Visual non-negotiables: no sideways page scroll at 390px; controls at least 44px tall.
+
+## Acceptance criteria
+- qa(dashboard-session-drawer): In the sign-in lane of the default QA boot at a 390 by 844 viewport, open `/ticket.html#t=maxharris1%2Ffactory%237` and lane 1's `replay`. Scrolling the text under the frame leaves the frame image and scrubber visible.
+- qa(dashboard-session-drawer): At the same viewport, open the lane address built from `#drawer-qa-live`: the scenarios are a list and `Open cloud session` spans the width.
+- At 390px wide, `◀ key`, `key ▶` and each scenario item measure at least 44px tall.
+- At 1280px wide both lane views are unchanged from before this ticket.
+
+## Out of scope
+- Any desktop change.
+"""
+
+
+def test_replay_issue_4461_explains_uncovered_qa_gate_criteria_without_mutating_intake() -> None:
+    blocking_factory = _factory(
+        verify="verify-factory",
+        qa_paths=("lib/dashboard_static/**",),
+        gate="block",
+    )
+    res = _assert_parser_parity(
+        ISSUE_4461_DRAFT,
+        factory=blocking_factory,
+        feature_ids=("dashboard-session-drawer",),
+    )
+
+    assert res.ok is True
+    assert res.intake_accepted is True
+    assert res.defects == ()
+    assert res.qa_gate == "block"
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in res.criteria] == [
+        ("ac-1", "qa", "qa-tag", "covered"),
+        ("ac-2", "qa", "qa-tag", "covered"),
+        ("ac-3", "review", "review-default", "uncovered"),
+        ("ac-4", "review", "review-default", "uncovered"),
+    ]
+    assert [c.id for c in res.uncovered_criteria] == ["ac-3", "ac-4"]
+    assert res.unreachable_criteria == ()
+    for item in res.uncovered_criteria:
+        assert item.qa_gate_reason is not None
+        assert "qa.gate: block" in item.qa_gate_reason
+        assert "QA criteria" in item.qa_gate_reason
+
+    warning_triples = [(w.code, w.field, w.value) for w in res.warnings]
+    assert ("qa-gate-uncovered", "Acceptance criteria", "ac-3") in warning_triples
+    assert ("qa-gate-uncovered", "Acceptance criteria", "ac-4") in warning_triples
+    assert ("missing-fixture-info", "Acceptance criteria", "ac-2") in warning_triples
+
+    payload = json.loads(json.dumps(res.to_dict()))
+    assert payload["qa_gate"] == "block"
+    assert payload["proof_assignments"] == {
+        "qa_gate": "block",
+        "qa": ["ac-1", "ac-2"],
+        "review": ["ac-3", "ac-4"],
+        "operator": [],
+        "covered": ["ac-1", "ac-2"],
+        "uncovered": ["ac-3", "ac-4"],
+        "unreachable": [],
+    }
+    assert payload["criteria"][2]["assignment"] == "review-default"
+    assert payload["criteria"][2]["qa_gate_status"] == "uncovered"
+
+    report_res = preview_ticket(
+        ISSUE_4461_DRAFT,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="report"),
+        feature_ids=("dashboard-session-drawer",),
+    )
+    assert report_res.qa_gate == "report"
+    assert [c.id for c in report_res.uncovered_criteria] == ["ac-3", "ac-4"]
+    assert all("qa.gate: report" in (c.qa_gate_reason or "") for c in report_res.uncovered_criteria)
+
+
+def test_preview_shows_explicit_qa_review_and_operator_assignments() -> None:
+    body = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_pages/inbox.py, tests/test_inbox.py
+Features: dashboard-inbox-order
+
+## Goal
+Show inbox empty state and document deployment steps.
+
+## Proof mapping
+- ac-2 (review): verified by `tests/test_inbox.py::test_empty_state_height`
+
+## Acceptance criteria
+- qa(dashboard-inbox-order): On `/inbox-order/`, an empty inbox shows "Inbox clear".
+- At 390px wide, the empty state card measures at least 44px tall.
+- review: The empty-state helper returns `"Inbox clear"` when zero rows exist.
+- Deterministic JSON snapshot omits null items.
+- ops: Clear the CDN cache after shipping.
+- Restart the dashboard service after deploying.
+
+## Out of scope
+- Filtering inbox items.
+"""
+    res = _assert_parser_parity(
+        body,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",), gate="block"),
+        feature_ids=("dashboard-inbox-order",),
+    )
+    assert res.ok is True
+    assert res.intake_accepted is True
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in res.criteria] == [
+        ("ac-1", "qa", "qa-tag", "covered"),
+        ("ac-2", "review", "review-mapped", "not-applicable"),
+        ("ac-3", "review", "review-mapped", "not-applicable"),
+        ("ac-4", "review", "review-default", "not-applicable"),
+        (None, "operator", "ops-tag", "not-applicable"),
+        (None, "operator", "ops-inferred", "not-applicable"),
+    ]
+    assert res.uncovered_criteria == ()
+    assert [(w.code, w.field) for w in res.warnings] == [
+        ("inferred-operator-criterion", "Acceptance criteria"),
+    ]
+    payload = json.loads(json.dumps(res.to_dict()))
+    assert payload["proof_assignments"]["qa"] == ["ac-1"]
+    assert payload["proof_assignments"]["review"] == ["ac-2", "ac-3", "ac-4"]
+    assert payload["proof_assignments"]["operator"] == [
+        "Clear the CDN cache after shipping.",
+        "Restart the dashboard service after deploying.",
+    ]
+
+
+def test_flags_ui_contract_with_no_executable_journey() -> None:
+    ui_no_journey = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/css/qa_lane.css
+
+## Goal
+Adjust replay layout on mobile.
+
+## Design & UX Specification
+- At 390px wide the frame stays pinned while narration scrolls.
+
+## Acceptance criteria
+- At 390px wide, scrolling the narration leaves the frame visible without horizontal scroll.
+
+## Out of scope
+- Desktop changes.
+"""
+    fmap = FeatureMap(
+        verify="verify-factory",
+        skill_dir="skills/factory/verify-factory",
+        journeys=(
+            FeatureJourney(
+                "dashboard-qa-lane",
+                "skills/factory/verify-factory/features/dashboard-qa-lane.md",
+                source_paths=("lib/dashboard_static/css/qa_lane.css",),
+            ),
+        ),
+    )
+    res = preview_ticket(
+        ui_no_journey,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_map=fmap,
+    )
+    assert res.ok is True
+    assert res.intake_accepted is True
+    assert [c.id for c in res.uncovered_criteria] == ["ac-1"]
+    codes = [(w.code, w.field) for w in res.warnings]
+    assert ("ui-no-executable-journey", "Features") in codes
+    assert ("qa-gate-uncovered", "Acceptance criteria") in codes
+    journey_warning = next(w for w in res.warnings if w.code == "ui-no-executable-journey")
+    assert "dashboard-qa-lane" in journey_warning.message
+
+    features_without_qa = ui_no_journey.replace("Touches:", "Features: dashboard-qa-lane\nTouches:")
+    res_no_qa = preview_ticket(
+        features_without_qa,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_map=fmap,
+    )
+    assert res_no_qa.ok is True
+    assert ("ui-no-executable-journey", "Acceptance criteria") in [(w.code, w.field) for w in res_no_qa.warnings]
+
+    qa_off = preview_ticket(
+        ui_no_journey,
+        repo=REPO,
+        factory=_factory(qa_enabled=False),
+        feature_map=fmap,
+    )
+    assert qa_off.qa_gate == "off"
+    assert ("ui-no-executable-journey", "Features") in [(w.code, w.field) for w in qa_off.warnings]
+
+    no_verify = preview_ticket(
+        ui_no_journey,
+        repo=REPO,
+        factory=_factory(verify=None, qa_paths=("lib/dashboard_static/**",), gate="block"),
+    )
+    assert ("ui-no-executable-journey", "Features") in [(w.code, w.field) for w in no_verify.warnings]
+
+    missing_journey_draft = ui_no_journey.replace("Touches:", "Features: missing-journey\nTouches:").replace(
+        "- At 390px wide,", "- qa(missing-journey): At 390px wide,"
+    )
+    unreachable = preview_ticket(
+        missing_journey_draft,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_map=fmap,
+    )
+    assert unreachable.ok is False
+    assert [(c.id, c.qa_gate_status) for c in unreachable.criteria] == [("ac-1", "unreachable")]
+    assert [c.id for c in unreachable.unreachable_criteria] == ["ac-1"]
+
+
+def test_identifies_missing_fixture_and_feature_information() -> None:
+    no_feature_map = preview_ticket(
+        UI_SLICE_DRAFT,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+    )
+    assert no_feature_map.ok is True
+    assert ("missing-feature-info", "Features") in [(w.code, w.field) for w in no_feature_map.warnings]
+
+    unused_feature_draft = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_pages/inbox.py
+Features: dashboard-inbox-order, dashboard-qa-run
+
+## Goal
+Check inbox order.
+
+## Acceptance criteria
+- qa(dashboard-inbox-order): On `/inbox-order/`, urgent items appear first.
+
+## Out of scope
+- QA run view changes.
+"""
+    unused_res = preview_ticket(
+        unused_feature_draft,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+        feature_ids=("dashboard-inbox-order", "dashboard-qa-run"),
+    )
+    assert unused_res.ok is True
+    assert ("unused-feature", "Features", "dashboard-qa-run") in [
+        (w.code, w.field, w.value) for w in unused_res.warnings
+    ]
+
+    missing_fixture_draft = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_pages/backlog.py
+Features: dashboard-backlog-gates
+
+## Goal
+Render backlog gate counters for empty projects.
+
+## Context & Anchors
+- Currently missing fixture data for empty-project backlog packs.
+
+## Acceptance criteria
+- qa(dashboard-backlog-gates): Run pack backlog-empty and verify `#bl-counters` shows 0 ready items.
+- qa(dashboard-backlog-gates): Same as above, click `Show all gates`.
+
+## Out of scope
+- No fixture changes for archived repos.
+"""
+    missing_pack = preview_ticket(
+        missing_fixture_draft,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+        feature_ids=("dashboard-backlog-gates",),
+        fixture_packs=("default",),
+    )
+    assert missing_pack.ok is True
+    fixture_warnings = [w for w in missing_pack.warnings if w.code == "missing-fixture-info"]
+    assert any(w.value == "backlog-empty" for w in fixture_warnings)
+    assert any(w.value == "ac-2" for w in fixture_warnings)
+    assert any(w.field == "Context & Anchors" for w in fixture_warnings)
+
+    unnamed_fixture_draft = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_pages/backlog.py
+Features: dashboard-backlog-gates
+
+## Goal
+Verify backlog filters.
+
+## Acceptance criteria
+- qa(dashboard-backlog-gates): Using a seeded fixture, verify `#bl-counters` renders counts.
+
+## Out of scope
+- Layout redesign.
+"""
+    unnamed_res = preview_ticket(
+        unnamed_fixture_draft,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+        feature_ids=("dashboard-backlog-gates",),
+    )
+    assert ("missing-fixture-info", "Assumed environment", "ac-1") in [
+        (w.code, w.field, w.value) for w in unnamed_res.warnings
+    ]
+
+    provided_env_res = preview_ticket(
+        unnamed_fixture_draft.replace(
+            "## Acceptance criteria",
+            "## Assumed environment\n- Load `QA_LANE_PACK=tests/fixtures/dashboard_backlog/status.json`.\n\n## Acceptance criteria",
+        ),
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_pages/**",)),
+        feature_ids=("dashboard-backlog-gates",),
+    )
+    assert not any(w.code == "missing-fixture-info" for w in provided_env_res.warnings)
+
+    provided_loader_res = preview_ticket(
+        unnamed_fixture_draft,
+        repo=REPO,
+        factory=_factory(
+            verify="verify-factory",
+            qa_paths=("lib/dashboard_pages/**",),
+            fixtures_load="python3 scripts/load_fixtures.py",
+        ),
+        feature_ids=("dashboard-backlog-gates",),
+    )
+    assert not any(w.code == "missing-fixture-info" for w in provided_loader_res.warnings)
+
+    out_of_scope_only = BUG_DRAFT.replace(
+        "- Changing heading levels or section names.",
+        "- No fixture changes or missing fixture setup.",
+    )
+    assert preview_ticket(out_of_scope_only, repo=REPO).warnings == ()
+
+
+def test_explicit_proof_mapping_and_backend_criteria_avoid_false_warnings() -> None:
+    fixed_4461 = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/css/qa_lane.css, tests/test_dashboard_qa_lane_phone.py
+Features: dashboard-qa-lane
+Design ref: docs/design/mission-control/live-qa/stills/QaLanePhone.png
+
+## Goal
+An operator can read replay narration on a phone without losing the frame or the controls.
+
+## Design & UX Specification
+- Match the board hierarchy with existing tokens.
+
+## Acceptance criteria
+- qa(dashboard-qa-lane): At 390x844, sign in and open ticket #7 lane 1 replay. Scroll the narration; text moves while the frame and scrubber stay visible.
+- qa(dashboard-qa-lane): At 390x844 on ticket #7's signed-in lane 1 replay, both key-step controls measure at least 44 CSS px tall.
+
+## Out of scope
+- Desktop redesign.
+"""
+    clean_qa = preview_ticket(
+        fixed_4461,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_ids=("dashboard-qa-lane",),
+    )
+    assert clean_qa.ok is True
+    assert clean_qa.warnings == ()
+    assert [c.qa_gate_status for c in clean_qa.criteria] == ["covered", "covered"]
+
+    explicit_review_mapped = ISSUE_4461_DRAFT.replace(
+        "At the same viewport, open",
+        "At a 390 by 844 viewport in the sign-in lane, open",
+    ).replace(
+        "## Out of scope",
+        "## Proof mapping\n- Not live: ac-3 (verified by headless Chrome test `test_phone_controls_are_44px_tall`), "
+        "ac-4 (verified by 1280px DOM parity test)\n\n## Out of scope",
+    )
+    mapped_res = preview_ticket(
+        explicit_review_mapped,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_ids=("dashboard-session-drawer",),
+    )
+    assert mapped_res.ok is True
+    assert mapped_res.warnings == ()
+    assert [(c.id, c.owner, c.assignment, c.qa_gate_status) for c in mapped_res.criteria] == [
+        ("ac-1", "qa", "qa-tag", "covered"),
+        ("ac-2", "qa", "qa-tag", "covered"),
+        ("ac-3", "review", "review-mapped", "not-applicable"),
+        ("ac-4", "review", "review-mapped", "not-applicable"),
+    ]
+
+    mismatched_proof_section = BUG_DRAFT.replace(
+        "## Out of scope",
+        "## Proof mapping\n- ac-1 (qa): dashboard-qa-lane\n\n## Out of scope",
+    )
+    mismatch_res = preview_ticket(
+        mismatched_proof_section,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", gate="block"),
+    )
+    assert [c.id for c in mismatch_res.uncovered_criteria] == ["ac-1"]
+    assert ("qa-gate-uncovered", "Acceptance criteria", "ac-1") in [
+        (w.code, w.field, w.value) for w in mismatch_res.warnings
+    ]
+
+    not_live_parenthetical = ISSUE_4461_DRAFT.replace(
+        "At the same viewport, open",
+        "At a 390 by 844 viewport in the sign-in lane, open",
+    ).replace(
+        "## Out of scope",
+        "## Proof mapping\n- Not live: ac-3 (uses same helper as ac-4)\n\n## Out of scope",
+    )
+    parenthetical_res = preview_ticket(
+        not_live_parenthetical,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_ids=("dashboard-session-drawer",),
+    )
+    assert [c.id for c in parenthetical_res.uncovered_criteria] == ["ac-4"]
+
+    self_contained_same_page = fixed_4461.replace(
+        "both key-step controls measure at least 44 CSS px tall.",
+        "clicking Undo stays on the same page and keeps the same state.",
+    )
+    same_page_res = preview_ticket(
+        self_contained_same_page,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+        feature_ids=("dashboard-qa-lane",),
+    )
+    assert same_page_res.warnings == ()
+
+    backend_dimensions = BUG_DRAFT.replace(
+        "- Existing single-line criteria parse identically.",
+        "- Backend worker parses 1024x1024 PNG dimensions and returns JSON with width and height.",
+    )
+    backend_dim_res = preview_ticket(
+        backend_dimensions,
+        repo=REPO,
+        factory=_factory(verify="verify-factory", gate="block"),
+    )
+    assert backend_dim_res.warnings == ()
+    assert backend_dim_res.uncovered_criteria == ()
+
+
+def test_does_not_infer_ownership_from_file_extension_or_mutate_intake() -> None:
+    frontend_ext_backend_logic = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/js/format.js, lib/dashboard_static/css/tokens.css, apps/web/view.tsx, web/index.html
+
+## Goal
+Extract duration formatting helper and rename an internal CSS variable.
+
+## Acceptance criteria
+- `formatDuration(90)` returns `"1m 30s"` and handles `0` and negative values.
+- `GET /api/tickets` returns HTTP 200 with JSON field `status`.
+- Rendered HTML contains heading `"Inbox clear"` when zero rows exist.
+
+## Out of scope
+- Visual or layout changes.
+"""
+    no_qa_paths = _assert_parser_parity(
+        frontend_ext_backend_logic,
+        factory=_factory(verify="verify-factory", qa_paths=(), gate="block"),
+    )
+    assert no_qa_paths.ok is True
+    assert no_qa_paths.intake_accepted is True
+    assert no_qa_paths.warnings == ()
+    assert [(c.owner, c.assignment, c.qa_gate_status) for c in no_qa_paths.criteria] == [
+        ("review", "review-default", "not-applicable"),
+        ("review", "review-default", "not-applicable"),
+        ("review", "review-default", "not-applicable"),
+    ]
+
+    with_qa_paths = _assert_parser_parity(
+        frontend_ext_backend_logic,
+        factory=_factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block"),
+    )
+    assert with_qa_paths.ok is True
+    assert with_qa_paths.intake_accepted is True
+    assert all(c.owner == "review" and c.qa_gate_status == "not-applicable" for c in with_qa_paths.criteria)
+    assert [w.code for w in with_qa_paths.warnings] == ["ui-no-design-or-qa"]
+
+
+def test_split_issue_children_preserve_proof_ownership_and_flag_dropped_qa() -> None:
+    from lib.followups import SplitPart, split_dependencies, split_issue, split_journeys
+
+    parent = parse_intake(ISSUE_4461_DRAFT, ())
+    parts = (
+        SplitPart("Part 1: phone replay", (parent.criteria[0],), 80, None),
+        SplitPart("Part 2: phone target heights and desktop parity", (parent.criteria[2], parent.criteria[3]), 60, (1,)),
+        SplitPart("Part 3: pure helper cleanup", ("`parseLaneQuery('?lane=1')` returns `1`.",), 20, ()),
+    )
+    bodies = [
+        split_issue("4461", "https://example.test/plan", "77", number, part, "low", tuple(5000 + dep for dep in deps), journeys)[1]
+        for number, (part, deps, journeys) in enumerate(
+            zip(parts, split_dependencies(parts), split_journeys(parts, parent.journeys)), 1
+        )
+    ]
+
+    factory = _factory(verify="verify-factory", qa_paths=("lib/dashboard_static/**",), gate="block")
+    child1 = _assert_parser_parity(bodies[0], factory=factory, feature_ids=("dashboard-session-drawer",))
+    assert child1.ok is True
+    assert child1.warnings == ()
+    assert [(c.id, c.owner, c.qa_gate_status) for c in child1.criteria] == [("ac-1", "qa", "covered")]
+
+    child2 = _assert_parser_parity(bodies[1], factory=factory, feature_ids=("dashboard-session-drawer",))
+    assert child2.ok is True
+    assert child2.intake_accepted is True
+    assert [(c.id, c.owner, c.qa_gate_status) for c in child2.criteria] == [
+        ("ac-1", "review", "uncovered"),
+        ("ac-2", "review", "uncovered"),
+    ]
+    child2_codes = [(w.code, w.value) for w in child2.warnings]
+    assert ("ui-no-executable-journey", None) in child2_codes
+    assert ("qa-gate-uncovered", "ac-1") in child2_codes
+    assert ("qa-gate-uncovered", "ac-2") in child2_codes
+
+    child3 = _assert_parser_parity(bodies[2], factory=factory, feature_ids=("dashboard-session-drawer",))
+    assert child3.ok is True
+    assert child3.warnings == ()
+    assert [(c.id, c.owner, c.qa_gate_status) for c in child3.criteria] == [("ac-1", "review", "not-applicable")]
