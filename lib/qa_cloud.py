@@ -909,6 +909,41 @@ def rejection(lane: LaneRow, result: object, verify: str | None) -> str | None:
     return None
 
 
+_DRIFT = ("none", "advisory", "beyond-tolerance")
+
+
+def visual_claims(result: dict, detail: Detail) -> dict:
+    scenarios = []
+    for item in result["scenarios"]:
+        target = detail.live.get(qa_id(item["id"]), {}).get("target")
+        stored = {k: v for k, v in item.items() if k != "visual"}
+        if target is not None:
+            stored["visual"] = _visual(item, target)
+        scenarios.append(stored)
+    return {**result, "scenarios": scenarios}
+
+
+def _visual(item: Mapping, target: Mapping) -> dict:
+    claim, artifacts = item.get("visual"), item.get("artifacts")
+    screenshot = f"{item['id']}/{AFTER_SCREENSHOT}"
+    compared = (
+        "unavailable" not in target
+        and isinstance(artifacts, list)
+        and any(isinstance(a, dict) and a.get("path") == screenshot for a in artifacts)
+        and isinstance(claim, dict)
+        and claim.get("comparison") == "compared"
+        and claim.get("drift") in _DRIFT
+    )
+    drift = claim["drift"] if compared else "none"
+    if drift == "beyond-tolerance" and target.get("fidelity") == "directional":
+        drift = "advisory"
+    return {
+        "target": f"{target['board']}/{target['state']}",
+        "comparison": "compared" if compared else "unavailable",
+        "drift": drift,
+    }
+
+
 def newest(rows: Sequence[LaneRow]) -> dict[int, LaneRow]:
     latest: dict[int, LaneRow] = {}
     for row in sorted(rows, key=lambda item: (item.slice, item.attempt)):
@@ -1918,7 +1953,7 @@ class QaWorker:
             return False
         if release:
             self._release(row, exit_code=0)
-        self._close(row, "reported", None, result=result)
+        self._close(row, "reported", None, result=visual_claims(result, plan.detail))
         return True
 
     def _release(self, row: LaneRow, *, exit_code: int | None = None) -> None:

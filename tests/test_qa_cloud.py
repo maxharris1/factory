@@ -503,10 +503,12 @@ class Lab:
 
     def enqueue(self, *, ids: int = 5, regression: tuple[str, ...] = (), new: tuple[str, ...] = (), ticket: str = "784",
                 runner: str = "claude-cloud", arm: str = "primary",
-                packs: dict[str, str | None] | None = None, repo: str = REPO) -> str:
+                packs: dict[str, str | None] | None = None, repo: str = REPO,
+                targets: dict[str, dict] | None = None) -> str:
+        items = [{**item, "target": (targets or {}).get(item["id"])} for item in live(ids, packs)]
         detail = {
             "action": "qa", "head": HEAD_A, "scope": "full", "runner": runner, "arm": arm,
-            "scenarios": [f"qa-{n}" for n in range(1, ids + 1)], "live": live(ids, packs),
+            "scenarios": [f"qa-{n}" for n in range(1, ids + 1)], "live": items,
             "regression": list(regression), "new": list(new), "run_id": f"run-{ticket}-{runner}", "pr_number": "833",
         }
         job = self.run.queue.enqueue(
@@ -760,6 +762,31 @@ def test_lane_whose_doctor_failed_reports_blocked_and_no_finding(tmp_path: Path)
     assert lab.header()["result"] == "BLOCKED" and "cause" not in lab.header()
     assert "lane 1 (head): reported BLOCKED" in comment
     assert "[blocking]" not in comment
+
+
+def test_ingest_stores_only_the_visual_claims_the_lane_can_back(tmp_path: Path) -> None:
+    target = {
+        "board": "Desk", "state": "idle", "fidelity": "directional", "viewport": [1024, 768],
+        "surface": {"x": 0, "y": 0, "width": 1024, "height": 768},
+        "assets": [{"role": "still", "version": "abcd", "path": "design/Desk.png"}],
+    }
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=3, targets={"qa-1": target, "qa-2": {"board": "Gone", "state": "idle", "unavailable": []}})
+
+    def claim(result: dict) -> None:
+        for item in result["scenarios"]:
+            item["visual"] = {"target": "x/y", "comparison": "compared", "drift": "beyond-tolerance"}
+
+    lab.broken[(0, 1)] = claim
+    lab.tick(4)
+
+    stored = json.loads(lab.run.rows("SELECT result FROM qa_lanes")[0][0])
+    assert {item["id"]: item.get("visual") for item in stored["scenarios"]} == {
+        "s-1": {"target": "Desk/idle", "comparison": "compared", "drift": "advisory"},
+        "s-2": {"target": "Gone/idle", "comparison": "unavailable", "drift": "none"},
+        "s-3": None,
+    }
+    assert lab.header()["result"] == "PASS"
 
 
 def test_lane_ended_without_result_is_blocked(tmp_path: Path) -> None:

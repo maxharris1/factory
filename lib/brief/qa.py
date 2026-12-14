@@ -483,10 +483,15 @@ def _targets(facts: LaneFacts) -> str:
         "(width and height in CSS pixels) and keep it for the whole scenario. A scenario with no target runs "
         "at the default viewport.\n\n"
         + read
-        + f"Compare the scenario's `{AFTER_SCREENSHOT}` with the target's still, where `surface` places the "
-        "viewport inside the still and `fidelity` and `constraints` say how close it must be. Report material "
-        "drift in that scenario's `observed` text and as a `[follow-up]` finding. A target is advisory: it never "
-        "replaces or changes the scenario's binding `pass_test` or its result.\n\n"
+        + "The scenario's `pass_test` is the only binding claim. When it makes a spatial claim, such as a "
+        "position, an order or a size at a viewport, judge it from the `pass_test` alone, whatever the target "
+        "shows. A target is advisory: it never replaces or changes the `pass_test` or the scenario's result.\n\n"
+        f"Compare the scenario's `{AFTER_SCREENSHOT}` with the target's still, where `surface` places the "
+        "viewport inside the still and `fidelity` and `constraints` say how close it must be. When `fidelity` is "
+        "`directional`, report drift in `observed` only, never as a finding. When it is `exact` or `adaptive`, "
+        "drift beyond `constraints.tolerance_px` is a `[follow-up]` finding that names the target.\n\n"
+        "Fill the scenario's `visual` entry. Set `comparison` to `compared` only when you viewed both the saved "
+        f"`{AFTER_SCREENSHOT}` and the target's still; otherwise set it to `unavailable` and `drift` to `none`.\n\n"
         "A target with `unavailable` has no viewport or assets: run the scenario at the default viewport and say "
         "in `observed` that its target was unavailable and why. An unavailable target, or an asset git cannot "
         "read, is never a reason for `BLOCKED` or a failed scenario."
@@ -631,6 +636,11 @@ def _result(facts: LaneFacts, kind: _Kind) -> str:
                     for name in scenario.save
                 ],
                 "observed": "<observed result, including counterevidence or unreachable reference>",
+                **({"visual": {
+                    "target": f"{scenario.target['board']}/{scenario.target['state']}",
+                    "comparison": "<compared|unavailable>",
+                    "drift": "<none|advisory|beyond-tolerance>",
+                }} if scenario.target is not None else {}),
                 "findings": [
                     {
                         "tag": "<[blocking]|[follow-up]>",

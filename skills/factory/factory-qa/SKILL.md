@@ -11,3 +11,5 @@ Source of truth:
 - Brief generator & schemas: `lib/brief/qa.py`
 - Rendered lane snapshots (`head`, `regression`, `base-check`): `tests/snapshots/qa/`
 - Receipt & result validation: `lib/qa_audit.py`, `lib/qa_cloud.py`
+
+Visual targets are advisory. A scenario's `pass_test` stays the only binding claim, including any spatial claim in it, and `directional` drift is reported in `observed` only. Result ingest (`visual_claims` in `lib/qa_cloud.py`) stores a scenario's `visual.comparison` as `compared` only when its target was delivered and its `after-screenshot.png` is in `artifacts`; any other claim is stored as `unavailable`.
