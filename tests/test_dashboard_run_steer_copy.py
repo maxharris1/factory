@@ -142,8 +142,8 @@ def test_queued_nudge_from_signed_in_login_renders_you_while_others_keep_actor(t
     queued_run, settled_run = [s["run"]["rows"] for s in out["steps"] if "run" in s]
     assert [r["text"] for r in queued_run] == [["you", "queued", "Check the cap."]]
     assert [r["text"] for r in settled_run] == [
-        ["qa-approver", "delivered", "Check the cap."],
         ["other-user", "queued", "Hold on."],
+        ["qa-approver", "delivered", "Check the cap."],
         ["qa-approver asked to pause · queued"],
     ]
 

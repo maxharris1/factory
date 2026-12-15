@@ -1269,6 +1269,8 @@ def _observer_lab(tmp_path: Path, runner: str, replay_root: Path, observer: str)
         no_bot_dir = replay_root.with_name("replay-without-bot-dir")
         no_bot_dir.mkdir(mode=0o755, exist_ok=True)
         lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(no_bot_dir)}
+    elif observer == "unset":
+        lab.worker.environ = {}
     return lab
 
 
@@ -1313,7 +1315,7 @@ def _offline_report(lab: Lab) -> tuple[RunnerDiagnosis, str, str]:
 
 
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
-@pytest.mark.parametrize("observer", ["refused", "unavailable"])
+@pytest.mark.parametrize("observer", ["refused", "unavailable", "unset"])
 def test_worker_unobservable_checkpoint_is_not_silence(
     tmp_path: Path, replay_root: Path, runner: str, observer: str
 ) -> None:
@@ -1371,7 +1373,7 @@ def test_worker_observable_controls_keep_measured_stage(
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
 def test_observer_state_leaves_qa_outcome_unchanged(tmp_path: Path, replay_root: Path, runner: str) -> None:
     outcomes = {}
-    for observer in ("enabled", "refused", "unavailable"):
+    for observer in ("enabled", "refused", "unavailable", "unset"):
         lab = _observer_lab(tmp_path / observer, runner, replay_root, observer)
         _timed_out_with_checkpoint(lab, runner, checkpoint=True)
         lab.tick(2)
@@ -1385,3 +1387,4 @@ def test_observer_state_leaves_qa_outcome_unchanged(tmp_path: Path, replay_root:
     assert outcomes["enabled"][1] == "BLOCKED"
     assert outcomes["refused"] == outcomes["enabled"]
     assert outcomes["unavailable"] == outcomes["enabled"]
+    assert outcomes["unset"] == outcomes["enabled"]
