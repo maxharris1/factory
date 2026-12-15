@@ -503,6 +503,18 @@ _CONCRETE_FIXTURE_SPEC = re.compile(
     r"|#drawer-[a-z0-9-]+)",
     re.IGNORECASE,
 )
+_UNAVAILABLE_WORDS = r"pruned|expired|purged|deleted|unavailable"
+_STATE_ENTITY = (
+    r"runs?|sessions?|items?|records?|entr(?:y|ies)|files?|artifacts?|archives?|"
+    r"media|frames?|lanes?|tickets?|jobs?|tokens?|links?|users?|accounts?|states?"
+)
+_UNAVAILABLE_ENTITY = re.compile(
+    rf"\b(?P<state>{_UNAVAILABLE_WORDS})\s+(?P<entity>{_STATE_ENTITY})\b"
+    rf"|\b(?P<subject>{_STATE_ENTITY})\s+(?:is|are|was|were|has\s+been|have\s+been)\s+(?P<pred>{_UNAVAILABLE_WORDS})\b",
+    re.IGNORECASE,
+)
+_UNAVAILABLE_STATE = re.compile(rf"\b(?P<state>{_UNAVAILABLE_WORDS})\b", re.IGNORECASE)
+_STATE_NEGATION = re.compile(r"(?:\bnot\s+|\bnon-)$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -1289,11 +1301,74 @@ def _visible_reqs(criterion: str, reqs: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(req for req in reqs if req in visible) or reqs
 
 
+def _format_state_phrase(state: str, entity: str) -> str:
+    if entity.endswith("s") or entity == "media":
+        return f"{state} {entity}"
+    article = "an" if state[0] in "aeiou" else "a"
+    return f"{article} {state} {entity}"
+
+
+def _unavailable_state(text: str) -> tuple[str, str] | None:
+    plain = _INLINE_CODE.sub(" ", text)
+    for match in _UNAVAILABLE_ENTITY.finditer(plain):
+        state = (match.group("state") or match.group("pred")).lower()
+        entity = (match.group("entity") or match.group("subject")).lower()
+        state_pos = match.start("state") if match.group("state") else match.start("pred")
+        if _STATE_NEGATION.search(plain[:state_pos]):
+            continue
+        return state, _format_state_phrase(state, entity)
+    for match in _UNAVAILABLE_STATE.finditer(plain):
+        if _STATE_NEGATION.search(plain[:match.start()]):
+            continue
+        state = match.group("state").lower()
+        return state, _format_state_phrase(state, "state")
+    return None
+
+
+def _assumed_names_state(assumed_environment: Sequence[str], state: str) -> bool:
+    pattern = re.compile(rf"(?<![a-z0-9]){re.escape(state)}(?![a-z0-9])", re.IGNORECASE)
+    return any(pattern.search(line) for line in assumed_environment)
+
+
+def _missing_state_seed(
+    claim_text: str,
+    raw_text: str,
+    assumed_environment: Sequence[str],
+) -> str | None:
+    found = _unavailable_state(claim_text)
+    if found is None:
+        return None
+    state, phrase = found
+    has_concrete = any(
+        not match.group(0).lower().startswith("tests/test_")
+        for match in _CONCRETE_FIXTURE_SPEC.finditer(raw_text)
+    )
+    if has_concrete or _pack_ids(_INLINE_CODE.sub(" ", claim_text)):
+        return None
+    if _assumed_names_state(assumed_environment, state):
+        return None
+    return phrase
+
+
+def _state_seed_clause(journeys: Sequence[str], phrase: str) -> str:
+    if len(journeys) == 1:
+        target = f"`{journeys[0]}`"
+    elif journeys:
+        target = f"one of {_format_journey_names(journeys)}"
+    else:
+        target = "its QA journey"
+    return (
+        f"needs {target} to reach {phrase}; "
+        "name the fixture that seeds it or file that seeding as a prerequisite before dispatch"
+    )
+
+
 def _review_coverage(
     items: Sequence[CriterionPreview],
     journeys: tuple[Journey, ...],
     qa_mapped_ids: frozenset[str],
     qa_gate: QaGateMode | None,
+    assumed_environment: Sequence[str] = (),
 ) -> Iterator[CriterionPreview]:
     claims = []
     live: dict[str, CriterionPreview] = {}
@@ -1348,6 +1423,8 @@ def _review_coverage(
             elif qa_gate == "report":
                 reason += " `qa.gate: report` notes this in review."
             reason += f" {_qa_tag_correction(journeys, missing, unreachable)}"
+            if phrase := _missing_state_seed(claim_text, item.text, assumed_environment):
+                reason += f" Live proof {_state_seed_clause([j.id for j in journeys], phrase)}."
         yield replace(item, qa_gate_status="uncovered", qa_gate_reason=reason)
 
 
@@ -1364,6 +1441,7 @@ def _criteria_preview(
     known_ids: frozenset[str] | None,
     pending_blockers: Collection[Ref],
     repo: str,
+    assumed_environment: Sequence[str] = (),
 ) -> tuple[CriterionPreview, ...]:
     every = tuple(journey.id for journey in journeys) or None
     listed = {journey.id: journey for journey in journeys}
@@ -1444,7 +1522,7 @@ def _criteria_preview(
             )
         )
 
-    out = list(_review_coverage(out, journeys, qa_mapped_ids, qa_gate))
+    out = list(_review_coverage(out, journeys, qa_mapped_ids, qa_gate, assumed_environment))
     for index, item in enumerate(ops_items):
         assignment = ops_assignments[index] if index < len(ops_assignments) else "ops-inferred"
         reason = (
@@ -1684,6 +1762,17 @@ def _proof_advisory_warnings(
                     f"QA criterion `{item.id}` names fixture pack `{pack_id}`, but neither "
                     "`## Assumed environment` nor `qa.fixtures.load` explains how to load it",
                     value=pack_id,
+                )
+
+        if qa_gate != "off":
+            _, claim_text = _extract_req_tags(item.text)
+            qa_tagged = qa_tag(claim_text)
+            body_text = qa_tagged.text if qa_tagged is not None else claim_text
+            if phrase := _missing_state_seed(body_text, item.text, assumed_environment):
+                _add_fixture_warning(
+                    "Assumed environment",
+                    f"QA criterion `{item.id}` {_state_seed_clause(item.journeys or (), phrase)}",
+                    value=item.id,
                 )
 
         if (
@@ -1935,6 +2024,7 @@ def preview_ticket(
         known_ids=known_ids,
         pending_blockers=pending_blockers,
         repo=repo,
+        assumed_environment=template.assumed_environment,
     )
     warnings.extend(
         _proof_advisory_warnings(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import builtins
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -2265,7 +2266,8 @@ Features: dashboard-qa-run
     assert "missing from the feature map" in warning.message
 
     paired = _assert_parser_parity(body, factory=_blocking_factory(), feature_ids=("dashboard-qa-run",))
-    assert paired.warnings == ()
+    assert [w for w in paired.warnings if w.code == "qa-gate-uncovered"] == []
+    assert [(w.code, w.value) for w in paired.warnings] == [("missing-fixture-info", "ac-2")]
     [review] = paired.review_criteria
     assert (review.id, review.assignment, review.journeys) == ("ac-1", "review-mapped", ())
     assert review.qa_gate_reason and "ac-2" in review.qa_gate_reason
@@ -2725,3 +2727,201 @@ def test_data_condition_masks_only_itself_not_the_visible_clause_after_it(line: 
         assert f'`ac-2`: UI-observable criterion ("{flagged}")' in text
     else:
         assert "`ac-2`" not in text
+
+
+_PENDING_ONLY_JOURNEY = """\
+# Dashboard QA Run
+
+## Fixtures
+- Seeds only a pending run on ticket #7. No pruned run is seeded by default.
+
+## Source paths
+- `lib/dashboard_static/js/qa_run.js`
+- `lib/qa_run_detail.py`
+"""
+
+_SYNTHETIC_PRUNED_DRAFT = """\
+Risk: low
+Plan first: no
+Depends on: none
+Touches: lib/dashboard_static/js/qa_run.js, tests/test_dashboard_qa_run.py, lib/qa_run_detail.py, tests/test_qa_run_detail.py
+Features: dashboard-qa-run
+
+## Goal
+Show a pruned notice when a QA run's artifacts are pruned and refuse raw media fetches.
+
+## Acceptance criteria
+- qa(dashboard-qa-run): Sign in and open a pruned run on ticket #7. The page shows the pruned notice and no screenshot. Save a screenshot and pass-test output. (req: pruned-notice, proof: live-notice)
+- review: `tests/test_dashboard_qa_run.py` checks that a pruned run page shows the pruned notice and no screenshot. (req: pruned-notice, proof: page-notice)
+- review: `GET /api/runs/7/media` returns HTTP 410 for a pruned run. (req: no-media, proof: unit-no-media)
+
+## Out of scope
+- Retention policy changes.
+"""
+
+
+def _write_pending_only_features(tmp_path: Path) -> Path:
+    features_dir = tmp_path / "features"
+    features_dir.mkdir()
+    (features_dir / "README.md").write_text("# Features\n\n- [dashboard-qa-run](dashboard-qa-run.md)\n", encoding="utf-8")
+    (features_dir / "dashboard-qa-run.md").write_text(_PENDING_ONLY_JOURNEY, encoding="utf-8")
+    return features_dir
+
+
+def test_unavailable_state_prerequisite_in_synthetic_and_skill_example(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from lib.brief.review import _qa_gate_step
+    from lib.commands.config import _check_ticket
+    from tests.test_feed_ticket_skill import SKILL_MD, _markdown_blocks
+
+    root = Path(__file__).resolve().parents[1]
+    features_dir = _write_pending_only_features(tmp_path)
+    expected_owners = [
+        {"id": "ac-1", "kind": "qa", "journeys": ["dashboard-qa-run"]},
+        {"id": "ac-2", "kind": "review", "journeys": []},
+        {"id": "ac-3", "kind": "review", "journeys": []},
+    ]
+    expected_warning = (
+        "QA criterion `ac-1` needs `dashboard-qa-run` to reach a pruned run; "
+        "name the fixture that seeds it or file that seeding as a prerequisite before dispatch"
+    )
+
+    draft = tmp_path / "synthetic.md"
+    draft.write_text(_SYNTHETIC_PRUNED_DRAFT, encoding="utf-8")
+    args = [
+        "--repo", REPO, "--draft", str(draft), "--handoffs",
+        "--factory", str(root / "factory.md"), "--features-dir", str(features_dir),
+    ]
+    assert _check_ticket([*args, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["intake_accepted"] is True and payload["defects"] == []
+    assert payload["handoffs"]["review_owners"] == expected_owners
+    assert payload["proof_assignments"] == {
+        "qa_gate": "block",
+        "qa": ["ac-1"],
+        "review": ["ac-2", "ac-3"],
+        "operator": [],
+        "covered": ["ac-1"],
+        "uncovered": [],
+        "unreachable": [],
+    }
+    assert payload["warnings"] == [{
+        "severity": "warning",
+        "code": "missing-fixture-info",
+        "field": "Assumed environment",
+        "message": expected_warning,
+        "value": "ac-1",
+    }]
+    assert _check_ticket(args) == 0
+    text = capsys.readouterr().out
+    assert "ac-1 [qa: dashboard-qa-run]" in text and "ac-2 [review]" in text and "ac-3 [review]" in text
+    assert f"[missing-fixture-info] (Assumed environment) {expected_warning}" in text
+
+    blocks = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
+    assert len(blocks) == 4
+    skill_draft = tmp_path / "skill-unavailable.md"
+    skill_draft.write_text(blocks[3], encoding="utf-8")
+    skill_args = [
+        "--repo", REPO, "--draft", str(skill_draft), "--handoffs",
+        "--factory", str(root / "factory.md"), "--features-dir", str(features_dir),
+    ]
+    assert _check_ticket([*skill_args, "--json"]) == 0
+    skill_payload = json.loads(capsys.readouterr().out)
+    assert skill_payload["ok"] is True and skill_payload["intake_accepted"] is True
+    assert skill_payload["warnings"] == [] and skill_payload["defects"] == []
+    assert skill_payload["handoffs"]["review_owners"] == expected_owners
+    assert skill_payload["proof_assignments"] == payload["proof_assignments"]
+    assert _check_ticket(skill_args) == 0
+    skill_text = capsys.readouterr().out
+    assert "warnings (0): none" in skill_text
+    assert "ac-1 [qa: dashboard-qa-run]" in skill_text and "ac-2 [review]" in skill_text and "ac-3 [review]" in skill_text
+
+    unseeded = re.sub(r"## Assumed environment\n.*?\n\n", "", blocks[3], flags=re.DOTALL)
+    assert unseeded != blocks[3]
+    unseeded_draft = tmp_path / "skill-unseeded.md"
+    unseeded_draft.write_text(unseeded, encoding="utf-8")
+    unseeded_args = [
+        "--repo", REPO, "--draft", str(unseeded_draft), "--handoffs",
+        "--factory", str(root / "factory.md"), "--features-dir", str(features_dir),
+    ]
+    assert _check_ticket([*unseeded_args, "--json"]) == 0
+    unseeded_payload = json.loads(capsys.readouterr().out)
+    assert unseeded_payload["warnings"] == payload["warnings"]
+    assert _check_ticket(unseeded_args) == 0
+    assert f"[missing-fixture-info] (Assumed environment) {expected_warning}" in capsys.readouterr().out
+
+    assert _qa_gate_step("block", True) == (
+        "QA coverage (factory.md `qa.gate: block`). A criterion observable in the UI that "
+        "is not under the brief's `### QA criteria` is a `[blocking]` finding. "
+        "If the list omits “Save must show a receipt”, cite the id and list for the orchestrator. "
+        "That comparison is the repro. "
+        "Distinguish missing coverage from broken code. Never waive the gate."
+    )
+
+
+@pytest.mark.parametrize(
+    ("criterion", "assumed", "expected_phrase"),
+    [
+        ("qa(dashboard-qa-run): Open an expired session and check the notice.", "", "an expired session"),
+        ("qa(dashboard-qa-run): Open a purged archive and verify the banner.", "", "a purged archive"),
+        ("qa(dashboard-qa-run): Open a deleted ticket and verify the notice.", "", "a deleted ticket"),
+        ("qa(dashboard-qa-run): Open an unavailable run and check the banner.", "", "an unavailable run"),
+        ("qa(dashboard-qa-run): Verify the active run is not deleted and stays visible.", "", None),
+        ("qa(dashboard-qa-run): Verify a non-expired session stays active.", "", None),
+        ("qa(dashboard-qa-run): Load `tests/fixtures/pruned.sql` and open a pruned run.", "", None),
+        ("qa(dashboard-qa-run): Run pack pruned-run and open a pruned run.", "Seed `pack pruned-run`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seed a pruned run.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Enable `FEATURE_X=1`.", "a pruned run"),
+    ],
+    ids=[
+        "expired", "purged", "deleted", "unavailable", "not-deleted", "non-expired",
+        "concrete-fixture", "pack-id", "assumed-matches", "assumed-unrelated",
+    ],
+)
+def test_unavailable_state_fixture_rules(criterion: str, assumed: str, expected_phrase: str | None) -> None:
+    env_block = f"## Assumed environment\n- {assumed}\n\n" if assumed else ""
+    body = f"""\
+Risk: low
+Plan first: no
+Depends on: none
+Features: dashboard-qa-run
+
+{env_block}## Acceptance criteria
+- {criterion}
+"""
+    res = preview_ticket(
+        body, repo=REPO, factory=_blocking_factory(), feature_ids=(_RUN,), fixture_packs=("pruned-run",),
+    )
+    warnings = [w for w in res.warnings if w.code == "missing-fixture-info"]
+    if expected_phrase is None:
+        assert warnings == []
+    else:
+        [warning] = warnings
+        assert (warning.field, warning.value) == ("Assumed environment", "ac-1")
+        assert f"needs `{_RUN}` to reach {expected_phrase};" in warning.message
+        assert "prerequisite before dispatch" in warning.message
+
+
+def test_uncovered_review_claim_appends_unavailable_state_prerequisite() -> None:
+    body = _pairing_draft(
+        "review: `tests/test_dashboard_qa_run.py` verifies the run page shows a pruned notice for a pruned run. "
+        "(req: pruned-notice, proof: page-notice)",
+    )
+    res = _assert_parser_parity(body, factory=_blocking_factory(), feature_ids=(_RUN,))
+    [warning] = [w for w in res.warnings if w.code == "qa-gate-uncovered"]
+    assert "needs `dashboard-qa-run` to reach a pruned run;" in warning.message
+    assert "prerequisite before dispatch" in warning.message
+    assert not any(w.code == "missing-fixture-info" for w in res.warnings)
+
+    seeded = body.replace(
+        "## Acceptance criteria",
+        "## Assumed environment\n- Seed a pruned run in `deploy/qa-dashboard-lane.py`.\n\n## Acceptance criteria",
+    )
+    seeded_res = _assert_parser_parity(seeded, factory=_blocking_factory(), feature_ids=(_RUN,))
+    [seeded_warning] = [w for w in seeded_res.warnings if w.code == "qa-gate-uncovered"]
+    assert "prerequisite before dispatch" not in seeded_warning.message
+
+    off_res = _assert_parser_parity(body, factory=_factory(qa_enabled=False, gate="block"), feature_ids=(_RUN,))
+    assert off_res.criteria[0].qa_gate_reason is not None
+    assert "prerequisite before dispatch" not in off_res.criteria[0].qa_gate_reason
