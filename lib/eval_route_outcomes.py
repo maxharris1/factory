@@ -2748,11 +2748,16 @@ def from_snapshot(
         ships_at_cutoff = report_measures.ship_times(moves_at_cutoff)
     telemetry = _aggregate_telemetry(raw_telemetry, active_pricing, cutoff_bound)
 
+    active_at_cutoff = set(moves_at_cutoff)
     parent_by_ticket: dict[tuple[str, str], str] = {}
-    for _, (repo, tid, _, _, _, created, detail) in job_rows.items():
-        if repo not in selected_projects or not detail:
+    for repo, tid, action, _, _, created, detail in job_rows.values():
+        if repo not in selected_projects:
             continue
         if cutoff_bound is not None and created is not None and created > cutoff_bound:
+            continue
+        if created is not None and action in eval_route_trace.ROLES:
+            active_at_cutoff.add((repo, tid))
+        if not detail:
             continue
         parsed_detail = job_detail.as_object(detail)
         brief = parsed_detail.get("brief_text") if parsed_detail else None
@@ -2769,7 +2774,9 @@ def from_snapshot(
             and (item.issue_created_at is None or item.issue_created_at <= cutoff_bound)
         ):
             parent_by_ticket.setdefault((item.repo, item.ticket_id), item.split_parent)
-    split_parent_issues = {(repo, parent) for (repo, _), parent in parent_by_ticket.items()}
+    split_parent_issues = {
+        (repo, parent) for (repo, tid), parent in parent_by_ticket.items() if (repo, tid) in active_at_cutoff
+    }
     split_parent_tickets = {
         (item.repo, item.ticket_id)
         for item in feeder_links
