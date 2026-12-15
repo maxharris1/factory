@@ -18,6 +18,7 @@ HOUR = 3600.0
 T0 = 1_700_000_000.0
 END = T0 + 2 * 24 * HOUR
 CUTOFF = END + HOUR
+MATURE = T0 + 10 * 86400
 SINCE, UNTIL = eval_corpus._iso(T0 - HOUR), eval_corpus._iso(END)
 H1, H2, H3, H4, H5 = ("1" * 40, "2" * 40, "3" * 40, "4" * 40, "5" * 40)
 
@@ -306,3 +307,187 @@ def test_abbreviated_verdict_head_matches_submission(snapshot):
     _edit(snapshot, ("UPDATE verdict_heads SET head = ? WHERE comment_id = 'c1'", H1[:7]))
     prs = {row["ticket"]: row for row in _build(snapshot)["prs"]}
     assert prs["1"]["first_review"] == "exact-head"
+
+
+def _mature(path, maturity_seconds=7 * 86400):
+    return scorecard.build(
+        path, [REPO], since=SINCE, until=UNTIL, cutoff=eval_corpus._iso(MATURE), maturity_seconds=maturity_seconds,
+    )
+
+
+@pytest.fixture
+def measured(snapshot):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        _move(db, "3", "abandoned", T0 + 4000)
+        db.execute("UPDATE feeder_items SET seen_at = ? WHERE ticket_id = '4'", (MATURE - HOUR,))
+        db.execute("UPDATE verdict_heads SET review_round = 2 WHERE ticket_id = '2'")
+        db.execute(
+            "INSERT INTO job_telemetry (job_id, bot, harness, repo, started_at, finished_at, elapsed_seconds, cost_usd) "
+            "SELECT id, recipient, 'codex', repo, created_at, created_at + 10, 10, "
+            "CASE WHEN ticket_id = '3' THEN 5 ELSE 1 END FROM jobs"
+        )
+    return snapshot
+
+
+def test_metrics_include_unsuccessful_spend_and_censoring(measured):
+    ledger = _mature(measured)
+    metrics = ledger["metrics"]
+    assert ledger["manifest"]["maturity_seconds"] == 7 * 86400
+    assert ledger["denominators"]["delivery"]["by_status"] == {"verified": 1, "lost": 1, "pending": 1}
+    delivery = metrics["verified_delivery"]
+    assert (delivery["numerator"], delivery["denominator"], delivery["missing_reasons"]) == (1, 3, {"pending": 1})
+    assert metrics["escaped_defects"]["denominator"] == 1
+    time = metrics["time_to_delivery_seconds"]
+    assert (time["value"], time["censored"], time["observed"]) == (1990, 2, 3)
+    assert [row["duration_seconds"] for row in ledger["initiatives"]] == [1990, 890, MATURE - END + HOUR]
+    assert metrics["review_rounds"]["known_total"] == 3
+    assert metrics["review_rounds"]["observed"] == 2
+    assert metrics["retries"]["value"] == 1
+    for name, total in (("cost_usd", 16), ("active_seconds", 80)):
+        metric = metrics[name]
+        assert (metric["known_total"], metric["value"], metric["per_verified"]) == (total, total, total)
+        assert (metric["observed"], metric["expected"], metric["missing"]) == (8, 8, 0)
+
+
+def test_missing_inputs_quantified_per_metric(measured):
+    _edit(
+        measured,
+        ("UPDATE job_telemetry SET cost_usd = NULL WHERE started_at = ?", T0 + 3110),
+        ("UPDATE jobs SET attempt = NULL WHERE ticket_id = '4'",),
+        ("DROP TABLE decisions",),
+    )
+    metrics = _mature(measured)["metrics"]
+    assert (metrics["cost_usd"]["known_total"], metrics["cost_usd"]["missing"]) == (11, 1)
+    assert metrics["cost_usd"]["per_verified"] is metrics["cost_usd"]["value"] is None
+    assert metrics["active_seconds"]["per_verified"] == 80
+    assert metrics["retries"]["missing"] == 1
+    assert metrics["human_interventions"]["missing"] == 3
+    assert metrics["human_interventions"]["value"] is None
+    assert metrics["review_rounds"]["missing"] == 2
+    for metric in metrics.values():
+        assert metric["expected"] == metric["observed"] + metric["missing"]
+        assert sum(metric["missing_reasons"].values()) == metric["missing"]
+
+    _edit(measured, ("UPDATE job_telemetry SET finished_at = ? WHERE started_at = ?", MATURE + 1, T0 + 10))
+    later = _mature(measured)["metrics"]
+    assert (later["active_seconds"]["known_total"], later["active_seconds"]["missing"]) == (70, 1)
+    assert later["active_seconds"]["per_verified"] is None
+    assert later["cost_usd"]["missing"] == 2
+
+
+def test_no_inference_from_authorship_comment_length_or_merge(snapshot):
+    _edit(
+        snapshot,
+        ("ALTER TABLE jobs ADD COLUMN author TEXT DEFAULT 'owner'",),
+        ("ALTER TABLE jobs ADD COLUMN rendered_bytes INTEGER DEFAULT 123456",),
+        ("ALTER TABLE jobs ADD COLUMN estimated_tokens INTEGER DEFAULT 5000",),
+    )
+    metrics = _mature(snapshot)["metrics"]
+    assert metrics["verified_delivery"]["numerator"] == 0
+    assert metrics["verified_delivery"]["missing_reasons"] == {"unadjudicated": 1, "pending": 2}
+    assert metrics["time_to_delivery_seconds"]["value"] is None
+    assert metrics["time_to_delivery_seconds"]["censored"] == 3
+    assert metrics["cost_usd"]["known_total"] is None
+    assert metrics["cost_usd"]["missing"] == 8
+    assert metrics["human_interventions"]["value"] == 0
+
+
+def test_unique_recorded_human_interventions(measured):
+    with closing(sqlite3.connect(measured)) as db, db:
+        db.executemany(
+            "INSERT INTO decisions (repo, ticket_id, question_id, position, answerer, answered_at) "
+            "VALUES (?, ?, 'q', ?, ?, ?)",
+            [(REPO, "2", 1, "Alice", T0 + 50)] * 2 + [
+                (REPO, "2", 2, "claude-bot", T0 + 60),
+                (REPO, "2", 3, "Alice", MATURE + 1),
+                (REPO, "3", 1, "Alice", T0 + 3500),
+            ],
+        )
+    assert _mature(measured)["metrics"]["human_interventions"]["value"] == 2
+    _edit(measured, ("UPDATE decisions SET answerer = NULL WHERE ticket_id = '3'",))
+    human = _mature(measured)["metrics"]["human_interventions"]
+    assert (human["known_total"], human["missing"], human["value"]) == (1, 1, None)
+    _edit(measured, ("UPDATE decisions SET answered_at = NULL WHERE position = 3",))
+    partial = _mature(measured)["metrics"]["human_interventions"]
+    assert (partial["known_total"], partial["missing"]) == (1, 2)
+
+
+def test_mature_escape_and_no_verified_denominator(measured):
+    _edit(
+        measured,
+        ("CREATE TABLE shipped_outcomes (repo TEXT, ticket_id TEXT, revert INTEGER, recorded_at REAL)",),
+        ("INSERT INTO shipped_outcomes VALUES (?, '2', 1, ?)", REPO, T0 + 5000),
+    )
+    early = _mature(measured, maturity_seconds=11 * 86400)["metrics"]
+    assert early["escaped_defects"]["missing_reasons"]["immature-escape"] == 1
+    assert early["escaped_defects"]["value"] is None
+    mature = _mature(measured)["metrics"]
+    assert mature["escaped_defects"]["value"] == 1
+    assert mature["verified_delivery"]["numerator"] == 0
+    assert mature["cost_usd"]["value"] == 16
+    assert mature["cost_usd"]["per_verified"] is mature["active_seconds"]["per_verified"] is None
+
+
+def test_secondary_usage_and_estimates_require_complete_dated_inputs(measured):
+    _edit(
+        measured,
+        ("ALTER TABLE job_telemetry ADD COLUMN parent_job_id TEXT",),
+        ("INSERT INTO job_telemetry (job_id, parent_job_id, started_at, finished_at, elapsed_seconds, cost_usd) "
+         "SELECT 'helper', id, created_at, created_at + 5, 5, 2 FROM jobs WHERE ticket_id = '4'",),
+        ("UPDATE job_telemetry SET cost_usd = NULL, tokens_in = 1000000, tokens_cached = 0, tokens_out = 0 "
+         "WHERE started_at = ?", T0 + 10),
+    )
+    metrics = _mature(measured)["metrics"]
+    assert metrics["cost_usd"]["estimated_attempts"] == 1
+    assert metrics["cost_usd"]["per_verified"] == 19.5
+    assert metrics["active_seconds"]["per_verified"] == 85
+    _edit(
+        measured,
+        ("UPDATE job_telemetry SET tokens_out = NULL WHERE started_at = ?", T0 + 10),
+        ("UPDATE job_telemetry SET finished_at = NULL, started_at = NULL WHERE job_id = 'helper'",),
+    )
+    partial = _mature(measured)["metrics"]
+    assert (partial["cost_usd"]["known_total"], partial["cost_usd"]["missing"]) == (15, 2)
+    assert (partial["active_seconds"]["known_total"], partial["active_seconds"]["missing"]) == (80, 1)
+
+
+def test_delivery_requires_observation_through_declared_maturity(measured):
+    _edit(measured, ("UPDATE feeder_items SET seen_at = ? WHERE ticket_id = '4'", T0 + 8 * 86400))
+    assert _mature(measured)["metrics"]["verified_delivery"]["numerator"] == 1
+    longer = _mature(measured, maturity_seconds=9 * 86400)
+    assert longer["metrics"]["verified_delivery"]["numerator"] == 0
+    assert longer["metrics"]["escaped_defects"]["denominator"] == 0
+    assert longer["metrics"]["cost_usd"]["per_verified"] is None
+
+
+def test_delivery_median_unreached_and_tied_censoring(measured):
+    _edit(measured, ("UPDATE ticket_transitions SET at = ? WHERE to_state = 'abandoned'", T0 + 5100))
+    time = _mature(measured)["metrics"]["time_to_delivery_seconds"]
+    assert (time["value"], time["events"], time["censored"]) == (None, 1, 2)
+
+
+def test_ratios_divide_all_usage_by_verified_results_only(measured):
+    with closing(sqlite3.connect(measured)) as db, db:
+        _move(db, "4", "merged", END - 30)
+    metrics = _mature(measured)["metrics"]
+    assert metrics["verified_delivery"]["numerator"] == 2
+    assert metrics["cost_usd"]["per_verified"] == 8
+    assert metrics["active_seconds"]["per_verified"] == 40
+
+
+def test_undated_attempt_cannot_make_usage_look_complete(measured):
+    _edit(measured, ("UPDATE jobs SET created_at = NULL WHERE ticket_id = '4'",))
+    metrics = _mature(measured)["metrics"]
+    assert (metrics["cost_usd"]["known_total"], metrics["cost_usd"]["missing"]) == (15, 1)
+    assert metrics["retries"]["missing"] == 1
+    assert metrics["time_to_delivery_seconds"]["missing"] == 1
+    assert metrics["active_seconds"]["per_verified"] is None
+
+
+def test_missing_head_keeps_rounds_and_late_receipt_does_not_inflate_them(measured):
+    with closing(sqlite3.connect(measured)) as db, db:
+        _verdict(db, "1", "late", H1, "REVISE", T0 + 120, accepted=False, handled=MATURE + 1)
+        db.execute("UPDATE verdict_heads SET head = NULL, review_round = NULL WHERE ticket_id = '1'")
+    ledger = _mature(measured)
+    assert ledger["prs"][0]["first_review"] == "unknown"
+    assert ledger["metrics"]["review_rounds"]["known_total"] == 3
