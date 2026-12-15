@@ -63,8 +63,7 @@ _HANDLE = re.compile(r"(?<![\w.@/])@[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?")
 _SHA = re.compile(r"\b(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,64}\b")
 _HASH_TICKET = re.compile(r"(?<![\w&])#\d+\b")
 _KEYED_TICKET = re.compile(r"\b([A-Z][A-Z0-9]{1,9})-\d+\b")
-# Standards and algorithms read like tracker keys (SHA-256, UTF-8) but name no project.
-_STANDARD_PREFIXES = frozenset({"AES", "CVE", "HTTP", "ISO", "MD", "RFC", "SHA", "TLS", "UTF"})
+_NON_TRACKER_STANDARDS = frozenset({"AES", "CVE", "HTTP", "ISO", "MD", "RFC", "SHA", "TLS", "UTF"})
 _HEX = re.compile(r"\b[0-9a-fA-F]{7,64}\b")
 _CATEGORIES = frozenset({
     "url", "email", "home-path", "handle", "repo-ref", "private-copy",
@@ -212,15 +211,14 @@ def proposal_digest(version: int, lesson_key: str, statement: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _decode(text: str) -> tuple[str, bool]:
-    """Undo percent and JSON escapes until stable; False when DECODE_ROUNDS is not enough."""
+def _decode_or_none(text: str) -> str | None:
     current = text
     for _ in range(DECODE_ROUNDS):
         decoded = _JSON_ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else m[2], urllib.parse.unquote(current))
         if decoded == current:
-            return current, True
+            return current
         current = decoded
-    return current, False
+    return None
 
 
 def _normalize(text: str) -> str:
@@ -277,7 +275,6 @@ def _always(_match: re.Match[str]) -> bool:
 
 
 def _rules(forbidden: _Forbidden, *, fold_case: bool) -> list[_Rule]:
-    """Ordered (category, pattern, applies) rules shared by scrubbing and leak verification."""
     keyed_ticket = re.compile(_KEYED_TICKET.pattern, re.IGNORECASE if fold_case else 0)
     rules: list[tuple[str, re.Pattern[str] | None, Callable[[re.Match[str]], bool]]] = [
         ("url", _URL, _always),
@@ -286,7 +283,7 @@ def _rules(forbidden: _Forbidden, *, fold_case: bool) -> list[_Rule]:
         ("handle", _HANDLE, _always),
         ("repo-ref", _REPO_REF, _always),
         ("ticket-ref", _HASH_TICKET, _always),
-        ("ticket-ref", keyed_ticket, lambda m: m[1].upper() not in _STANDARD_PREFIXES),
+        ("ticket-ref", keyed_ticket, lambda m: m[1].upper() not in _NON_TRACKER_STANDARDS),
         ("private-copy", forbidden.private, _always),
         ("user-data", forbidden.user, _always),
         ("origin-identifier", forbidden.origin, _always),
@@ -325,8 +322,7 @@ def _has_secret(text: str) -> bool:
 
 
 def _check_content(name: str, value: str, forbidden: _Forbidden, *, fold_case: bool) -> None:
-    decoded, settled = _decode(value)
-    if not settled or decoded != value:
+    if _decode_or_none(value) != value:
         raise SanitizationError(f"{name} holds percent or JSON-escaped content")
     if _has_secret(value) or redact(value) != value:
         raise SanitizationError(f"{name} holds secret-like content")
@@ -495,7 +491,7 @@ def propose_generalization(
     raw_key = candidate.proposed_key or claim.claim_key
     raw_statement = candidate.proposed_statement or claim.statement
     for name, raw in (("lesson key", raw_key), ("statement", raw_statement)):
-        if _has_secret(raw) or _has_secret(_decode(raw)[0]):
+        if _has_secret(raw) or _has_secret(_decode_or_none(raw) or ""):
             raise SanitizationError(f"{name} holds a secret")
 
     forbidden = _forbidden(record, claim, candidate.privacy)
