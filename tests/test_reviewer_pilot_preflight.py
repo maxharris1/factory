@@ -1157,3 +1157,578 @@ def test_preflight_enforces_judgment_disposition_contract_across_all_paths(
         assert valid["decision"]["recommendation"] == "propose-mix"
         assert valid["decision"]["promotion_rehearsal"]["proposed_incumbent"] == CLAUDE
         assert valid["decision"]["promotion_rehearsal"]["feasible"] is True
+
+
+def _feasibility_spec(**overrides):
+    shadow = _valid_mapping(mode="shadow", sample_rule={"sample_rate": 0.2, "salt": "pilot-2"})
+    shadow["limits"]["max_budget_usd"] = overrides.pop("max_budget_usd", 250.0)
+    shadow["limits"]["max_units"] = overrides.pop("max_units", 1000)
+    shadow["limits"]["max_duration_days"] = overrides.pop("max_duration_days", 90)
+    if "max_shadow_samples" in overrides:
+        sample_cap = overrides.pop("max_shadow_samples")
+        if sample_cap is None:
+            shadow["limits"].pop("max_shadow_samples", None)
+        else:
+            shadow["limits"]["max_shadow_samples"] = sample_cap
+    else:
+        shadow["limits"]["max_shadow_samples"] = 1000
+    if "sample_rate" in overrides:
+        shadow["sample_rule"]["sample_rate"] = overrides.pop("sample_rate")
+    raw = _spec(
+        project=PROJECT,
+        incumbent={"route": CODEX, "model_version": "m1", "prompt_version": "p1", "pinned_since": "2026-10-01"},
+        challengers=[{
+            "route": CLAUDE, "tier": "established", "model_version": "m1", "prompt_version": "p1",
+            "pinned_since": "2026-10-01",
+        }],
+        minimum_gain=overrides.pop("minimum_gain", 0.10),
+        decision_date=overrides.pop("decision_date", "2026-12-31"),
+        maturity_days=overrides.pop("maturity_days", 14),
+        max_interval_width=overrides.pop("max_interval_width", 0.5),
+        shadow_experiment=shadow,
+        **overrides,
+    )
+    return rtr.parse_spec(raw)
+
+
+def _feasibility_inputs(*, observed=60, window_days=3.0, required=None, complete=None, shortfalls=None, exclusions=None):
+    req = observed if required is None else required
+    comp = observed if complete is None else complete
+    sf = {key: 0 for key in reviewer_pilot_preflight.SHORTFALLS}
+    if shortfalls:
+        sf.update(shortfalls)
+    excl = {key: 0 for key in reviewer_pilot_preflight.EXCLUSIONS}
+    if exclusions:
+        excl.update(exclusions)
+    reconciliation = {
+        "funnel": {
+            "candidates": req,
+            "eligible_intake": req,
+            "independent_assignments": observed,
+            "no_fallback": observed,
+            "verified_execution": observed,
+            "resolved_review": observed,
+            "independent_judgment": observed,
+            "mature_outcome": observed,
+        },
+        "exclusions": excl,
+    }
+    cov = {
+        "required": req,
+        "complete": comp,
+        "shortfalls": sf,
+        "production_comparisons": comp,
+        "report": {"recommendation": "withhold", "reasons": []},
+    }
+    assumptions = {
+        "discordance": 0.25,
+        "alpha": 0.05,
+        "power": 0.80,
+        "capacity_per_day": 20.0,
+        "price_per_pair_usd": 0.50,
+        "window_days": window_days,
+    }
+    return assumptions, reconciliation, cov
+
+
+def test_design_example_target():
+    parsed = _feasibility_spec(minimum_gain=0.10, max_interval_width=0.5)
+    assumptions, reconciliation, cov = _feasibility_inputs(observed=120, window_days=3.0)
+    result = reviewer_pilot_preflight.feasibility(parsed, assumptions, reconciliation, cov, "2026-10-01")
+
+    assert 190 <= result["target_pairs"] <= 240
+    assert result["target_pairs"] == 207
+    assert result["power_target"] == 207
+    assert result["precision_target"] == 38
+    assert result["status"] == "feasible"
+    assert result["probability"] > 0.99
+    assert result["applied"] is False
+
+    tight = reviewer_pilot_preflight.feasibility(
+        parsed, {**assumptions, "precision": 0.15}, reconciliation, cov, "2026-10-01",
+    )
+    assert tight["power_target"] == 207
+    assert tight["precision_target"] == 294
+    assert tight["target_pairs"] == 294
+
+
+@pytest.mark.parametrize("scenario,expected_status,expected_limit,expected_reason", [
+    ("feasible", "feasible", "arrivals", None),
+    ("zero-arrivals", "infeasible", "arrivals", "zero-arrivals"),
+    ("unknown-price-none", "unknown", None, "unknown-price"),
+    ("unknown-price-string", "unknown", None, "unknown-price"),
+    ("missing-window", "unknown", None, "missing-evidence:observed-window"),
+    ("incomplete-coverage", "unknown", None, "missing-evidence:incomplete-coverage"),
+    ("coverage-wrong-head", "unknown", None, "missing-evidence:wrong-head"),
+    ("missing-assumption-discordance", "unknown", None, "missing-assumption:discordance"),
+    ("missing-assumption-power", "unknown", None, "missing-assumption:power"),
+    ("missing-assumption-capacity", "unknown", None, "missing-assumption:capacity_per_day"),
+    ("starved-role-mixups", "infeasible", "arrivals", "insufficient-arrivals"),
+    ("capacity-cap", "infeasible", "capacity", "capacity-below-target"),
+    ("budget-cap", "infeasible", "budget", "budget-below-target"),
+    ("max-units-cap", "infeasible", "max_units", "max-units-below-target"),
+    ("max-shadow-samples-cap", "infeasible", "max_shadow_samples", "max-shadow-samples-below-target"),
+    ("max-duration-cap", "infeasible", "max_duration_days", "max-duration-below-target"),
+    ("immature-reconciliation", "unknown", None, "missing-evidence:immature-outcome"),
+    ("maturity-cap", "infeasible", "maturity", "maturity-exceeds-horizon"),
+])
+def test_feasibility_statuses(scenario, expected_status, expected_limit, expected_reason):
+    parsed = _feasibility_spec(minimum_gain=0.10, decision_date="2026-12-31", maturity_days=14, max_budget_usd=500.0)
+    as_of = "2026-10-01"
+    assumptions, reconciliation, cov = _feasibility_inputs(observed=120, window_days=3.0)
+
+    if scenario == "zero-arrivals":
+        assumptions, reconciliation, cov = _feasibility_inputs(observed=0, window_days=3.0)
+    elif scenario == "unknown-price-none":
+        assumptions["price_per_pair_usd"] = None
+    elif scenario == "unknown-price-string":
+        assumptions["price_per_pair_usd"] = "unknown"
+    elif scenario == "missing-window":
+        assumptions.pop("window_days")
+    elif scenario == "incomplete-coverage":
+        assumptions, reconciliation, cov = _feasibility_inputs(observed=120, window_days=3.0, required=120, complete=80)
+    elif scenario == "coverage-wrong-head":
+        assumptions, reconciliation, cov = _feasibility_inputs(
+            observed=119, window_days=3.0, required=120, complete=119, shortfalls={"wrong-head": 1},
+        )
+    elif scenario == "missing-assumption-discordance":
+        assumptions.pop("discordance")
+    elif scenario == "missing-assumption-power":
+        assumptions.pop("power")
+    elif scenario == "missing-assumption-capacity":
+        assumptions.pop("capacity_per_day")
+    elif scenario == "starved-role-mixups":
+        assumptions, reconciliation, cov = _feasibility_inputs(
+            observed=2, window_days=3.0, required=301, complete=2,
+            shortfalls={"role-mismatch": 299}, exclusions={"role-mismatch": 299},
+        )
+    elif scenario == "capacity-cap":
+        assumptions["capacity_per_day"] = 1.0
+    elif scenario == "budget-cap":
+        parsed = _feasibility_spec(minimum_gain=0.10, decision_date="2026-12-31", maturity_days=14, max_budget_usd=25.0)
+    elif scenario == "max-units-cap":
+        parsed = _feasibility_spec(minimum_gain=0.10, decision_date="2026-12-31", maturity_days=14, max_budget_usd=500.0, max_units=40)
+    elif scenario == "max-shadow-samples-cap":
+        parsed = _feasibility_spec(minimum_gain=0.10, decision_date="2026-12-31", maturity_days=14, max_budget_usd=500.0, max_shadow_samples=100)
+    elif scenario == "max-duration-cap":
+        parsed = _feasibility_spec(minimum_gain=0.10, decision_date="2026-12-31", maturity_days=14, max_budget_usd=500.0, max_duration_days=14)
+    elif scenario == "immature-reconciliation":
+        assumptions, reconciliation, cov = _feasibility_inputs(
+            observed=119, window_days=3.0, required=119, complete=119, exclusions={"immature-outcome": 1},
+        )
+    elif scenario == "maturity-cap":
+        as_of = "2026-12-20"
+
+    result = reviewer_pilot_preflight.feasibility(parsed, assumptions, reconciliation, cov, as_of)
+    assert result["applied"] is False
+    assert result["status"] == expected_status
+    assert result["binding_limit"] == expected_limit
+    if expected_reason is None:
+        assert result["reasons"] == []
+        assert result["probability"] >= 0.5
+    else:
+        assert expected_reason in result["reasons"]
+    if expected_status == "unknown":
+        assert result["probability"] is None
+        assert result["expected_pairs"] is None
+    elif expected_status == "infeasible":
+        if scenario in ("zero-arrivals", "capacity-cap", "budget-cap", "max-units-cap", "max-shadow-samples-cap", "maturity-cap"):
+            assert result["probability"] == 0.0
+        else:
+            assert result["probability"] < 0.01
+    if scenario == "starved-role-mixups":
+        assert result["limits"]["observed_units"] == 2
+        assert result["limits"]["arrival_rate_per_day"] == pytest.approx(2.0 / 3.0, abs=1e-5)
+        assert result["expected_pairs"] < 20.0
+    if scenario == "budget-cap":
+        assert result["limits"]["budget"] == 50
+        assert result["expected_pairs"] == 50.0
+    if scenario == "capacity-cap":
+        assert result["limits"]["capacity"] == 77
+        assert result["expected_pairs"] == 77.0
+
+
+def test_never_expands_eligibility():
+    parsed = _feasibility_spec(minimum_gain=0.10, decision_date="2026-12-31", maturity_days=14, max_budget_usd=25.0)
+    expected_scope = {"project": PROJECT, "role": "reviewer", "risk": "low", "work_type": "feature"}
+    forbidden_terms = ("expand", "widen", "broaden", "suggested_scope", "recommended_sample_rate")
+
+    for observed, price in ((0, 0.5), (2, 0.5), (120, None)):
+        assumptions, reconciliation, cov = _feasibility_inputs(
+            observed=observed, window_days=3.0, required=observed + 50, complete=observed,
+            shortfalls={"role-mismatch": 50}, exclusions={"role-mismatch": 50},
+        )
+        assumptions["price_per_pair_usd"] = price
+        result = reviewer_pilot_preflight.feasibility(parsed, assumptions, reconciliation, cov, "2026-10-01")
+        assert result["scope"] == expected_scope
+        assert result["pinned"]["sample_rate"] == parsed.shadow.sample_rule.sample_rate
+        assert result["applied"] is False
+        serialized = json.dumps(result).lower()
+        for term in forbidden_terms:
+            assert term not in serialized
+
+    assumptions, reconciliation, cov = _feasibility_inputs(observed=2, window_days=3.0)
+    for bad in (
+        {"sample_rate": 0.5},
+        {"expand_eligibility": True},
+        {"risk": "high"},
+        {"scope": {"risk": "high"}},
+        {"max_units": 5000},
+        {"max_shadow_samples": 5000},
+        {"max_duration_days": 365},
+    ):
+        with pytest.raises(ValueError):
+            reviewer_pilot_preflight.feasibility(parsed, {**assumptions, **bad}, reconciliation, cov, "2026-10-01")
+
+
+def test_preflight_cli_feasibility_end_to_end(tmp_path, inputs, recorded, paired, no_worker_calls):
+    head = recorded[0]["events"][-1]["head"]
+    stale = recorded[0]["events"][0]["head"]
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+    private = tmp_path / "pilot"
+    before = {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(private.iterdir())
+    }
+    source, labels = tmp_path / "outcomes.json", tmp_path / "judgments.jsonl"
+    source.write_text(json.dumps(outcomes))
+    labels.write_text("".join(json.dumps(row) + "\n" for row in judgments))
+
+    assumptions_path = tmp_path / "assumptions.yml"
+    assumptions_path.write_text(
+        "discordance: 0.25\nalpha: 0.05\npower: 0.80\ncapacity_per_day: 20\n"
+        "price_per_pair_usd: 0.50\nwindow_days: 60.0\n"
+    )
+    out_infeasible = subprocess.check_output([
+        sys.executable, SCRIPT, *inputs, "--outcomes", str(source), "--judgments", str(labels),
+        "--assumptions", str(assumptions_path), "--as-of", "2027-01-23T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE)
+    report_infeasible = json.loads(out_infeasible)
+    assert report_infeasible["applied"] is False
+    assert report_infeasible["readiness"] == "infeasible"
+    assert report_infeasible["feasibility"]["status"] == "infeasible"
+    assert report_infeasible["feasibility"]["limits"]["observed_units"] == 2
+    assert report_infeasible["feasibility"]["limits"]["window_days"] == pytest.approx(60.0)
+    assert report_infeasible["feasibility"]["limits"]["budget"] == 50
+    assert report_infeasible["feasibility"]["limits"]["max_units"] == 40
+    assert report_infeasible["feasibility"]["limits"]["max_shadow_samples"] == 100
+    assert report_infeasible["feasibility"]["limits"]["max_duration_days"] == 14
+    assert report_infeasible["feasibility"]["probability"] == 0.0
+    assert report_infeasible["feasibility"]["binding_limit"] == "arrivals"
+    assert report_infeasible["feasibility"]["reasons"] == [
+        "insufficient-arrivals", "budget-below-target", "max-units-below-target", "max-shadow-samples-below-target",
+    ]
+    assert report_infeasible["scope"] == {"project": PROJECT, "role": "reviewer", "risk": "low", "work_type": "feature"}
+
+    unknown_price_path = tmp_path / "unknown_price.yml"
+    unknown_price_path.write_text(
+        "discordance: 0.25\nalpha: 0.05\npower: 0.80\ncapacity_per_day: 20\n"
+        "price_per_pair_usd: unknown\nwindow_days: 60.0\n"
+    )
+    report_unknown = json.loads(subprocess.check_output([
+        sys.executable, SCRIPT, *inputs, "--outcomes", str(source), "--judgments", str(labels),
+        "--assumptions", str(unknown_price_path), "--as-of", "2027-01-23T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE))
+    assert report_unknown["readiness"] == "unknown"
+    assert report_unknown["feasibility"]["status"] == "unknown"
+    assert "unknown-price" in report_unknown["reasons"]
+    assert report_unknown["feasibility"]["probability"] is None
+
+    no_window_path = tmp_path / "no_window.yml"
+    no_window_path.write_text(
+        "discordance: 0.25\nalpha: 0.05\npower: 0.80\ncapacity_per_day: 20\nprice_per_pair_usd: 0.50\n"
+    )
+    report_no_window = json.loads(subprocess.check_output([
+        sys.executable, SCRIPT, *inputs, "--outcomes", str(source), "--judgments", str(labels),
+        "--assumptions", str(no_window_path), "--as-of", "2027-01-23T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE))
+    assert report_no_window["readiness"] == "unknown"
+    assert report_no_window["feasibility"]["status"] == "unknown"
+    assert "missing-evidence:observed-window" in report_no_window["reasons"]
+
+    report_since_until = json.loads(subprocess.check_output([
+        sys.executable, SCRIPT, *inputs[:-2], "--outcomes", str(source), "--judgments", str(labels),
+        "--assumptions", str(no_window_path),
+        "--since", "2026-11-30T00:00:00Z", "--until", "2026-12-03T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE))
+    assert report_since_until["feasibility"]["limits"]["window_days"] == pytest.approx(3.0)
+    assert report_since_until["feasibility"]["pinned"]["as_of"] == "2026-12-03T00:00:00Z"
+    assert report_since_until["feasibility"]["status"] == "unknown"
+    assert report_since_until["feasibility"]["limits"]["observed_units"] == 0
+    assert "missing-evidence:future-evidence" in report_since_until["feasibility"]["reasons"]
+
+    empty_source, empty_labels = tmp_path / "empty_outcomes.json", tmp_path / "empty_judgments.jsonl"
+    empty_source.write_text('{"rows": [], "post_ship": []}')
+    empty_labels.write_text("")
+    report_zero = json.loads(subprocess.check_output([
+        sys.executable, SCRIPT, *inputs[:-2], "--outcomes", str(empty_source), "--judgments", str(empty_labels),
+        "--assumptions", str(no_window_path),
+        "--since", "2026-11-01T00:00:00Z", "--until", "2026-11-04T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE))
+    assert report_zero["readiness"] == "infeasible"
+    assert report_zero["feasibility"]["status"] == "infeasible"
+    assert report_zero["feasibility"]["binding_limit"] == "arrivals"
+    assert "zero-arrivals" in report_zero["feasibility"]["reasons"]
+    assert report_zero["feasibility"]["probability"] == 0.0
+
+    wrong_head_outcomes = json.loads(json.dumps(outcomes))
+    wrong_head_outcomes["rows"][1]["reviewed_head"] = stale
+    wrong_source = tmp_path / "wrong_outcomes.json"
+    wrong_source.write_text(json.dumps(wrong_head_outcomes))
+    report_wrong = json.loads(subprocess.check_output([
+        sys.executable, SCRIPT, *inputs, "--outcomes", str(wrong_source), "--judgments", str(labels),
+        "--assumptions", str(assumptions_path), "--as-of", "2027-01-23T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE))
+    assert report_wrong["readiness"] == "withhold"
+    assert report_wrong["feasibility"]["status"] == "unknown"
+    assert "missing-evidence:wrong-head" in report_wrong["feasibility"]["reasons"]
+
+    role_mixup_outcomes = json.loads(json.dumps(outcomes))
+    for row in role_mixup_outcomes["rows"]:
+        if row["work_key"] == "8":
+            row["role"] = "builder"
+    role_source = tmp_path / "role_outcomes.json"
+    role_source.write_text(json.dumps(role_mixup_outcomes))
+    report_mixup = json.loads(subprocess.check_output([
+        sys.executable, SCRIPT, *inputs, "--outcomes", str(role_source), "--judgments", str(labels),
+        "--assumptions", str(assumptions_path), "--as-of", "2027-01-23T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE))
+    assert report_mixup["readiness"] == "infeasible"
+    assert report_mixup["feasibility"]["status"] == "infeasible"
+    assert report_mixup["reconciliation"]["exclusions"]["role-mismatch"] == 1
+    assert report_mixup["coverage"]["shortfalls"]["role-mismatch"] == 1
+    assert report_mixup["coverage"]["shortfalls"]["missing-revision"] == 0
+    assert report_mixup["feasibility"]["limits"]["observed_units"] == 1
+
+    assert {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(private.iterdir())
+    } == before
+    print(json.dumps(report_infeasible["feasibility"], sort_keys=True))
+
+
+def test_feasibility_enforces_pinned_pilot_limits():
+    shadow = _valid_mapping(mode="shadow", sample_rule={"sample_rate": 0.2, "salt": "pilot-2"})
+    shadow["limits"]["max_budget_usd"] = 250.0
+    default_spec = rtr.parse_spec(_spec(
+        project=PROJECT,
+        incumbent={"route": CODEX, "model_version": "m1", "prompt_version": "p1", "pinned_since": "2026-10-01"},
+        challengers=[{
+            "route": CLAUDE, "tier": "established", "model_version": "m1", "prompt_version": "p1",
+            "pinned_since": "2026-10-01",
+        }],
+        minimum_gain=0.10, decision_date="2026-12-31", maturity_days=14, max_interval_width=0.5,
+        shadow_experiment=shadow,
+    ))
+    assumptions, reconciliation, cov = _feasibility_inputs(observed=120, window_days=3.0)
+    capped = reviewer_pilot_preflight.feasibility(default_spec, assumptions, reconciliation, cov, "2026-10-01")
+    assert capped["target_pairs"] == 207
+    assert capped["expected_pairs"] == 40.0
+    assert capped["probability"] == 0.0
+    assert capped["status"] == "infeasible"
+    assert capped["binding_limit"] == "max_units"
+    assert "max-units-below-target" in capped["reasons"]
+    assert "max-shadow-samples-below-target" in capped["reasons"]
+    assert "max-duration-below-target" in capped["reasons"]
+
+    def spec_with_limits(**limit_overrides):
+        sh = _valid_mapping(mode="shadow", sample_rule={"sample_rate": 0.2, "salt": "pilot-2"})
+        sh["limits"].update(max_units=1000, max_shadow_samples=1000, max_duration_days=90, max_budget_usd=500.0)
+        for k, v in limit_overrides.items():
+            if v is None:
+                sh["limits"].pop(k, None)
+            else:
+                sh["limits"][k] = v
+        return rtr.parse_spec(_spec(
+            project=PROJECT,
+            incumbent={"route": CODEX, "model_version": "m1", "prompt_version": "p1", "pinned_since": "2026-10-01"},
+            challengers=[{
+                "route": CLAUDE, "tier": "established", "model_version": "m1", "prompt_version": "p1",
+                "pinned_since": "2026-10-01",
+            }],
+            minimum_gain=0.10, decision_date="2026-12-31", maturity_days=14, max_interval_width=0.5,
+            shadow_experiment=sh,
+        ))
+
+    unit_cap = reviewer_pilot_preflight.feasibility(spec_with_limits(max_units=206), assumptions, reconciliation, cov, "2026-10-01")
+    assert unit_cap["probability"] == 0.0
+    assert unit_cap["status"] == "infeasible"
+    assert unit_cap["binding_limit"] == "max_units"
+    assert unit_cap["expected_pairs"] == 206.0
+    assert "max-units-below-target" in unit_cap["reasons"]
+
+    sample_cap = reviewer_pilot_preflight.feasibility(spec_with_limits(max_shadow_samples=206), assumptions, reconciliation, cov, "2026-10-01")
+    assert sample_cap["probability"] == 0.0
+    assert sample_cap["status"] == "infeasible"
+    assert sample_cap["binding_limit"] == "max_shadow_samples"
+    assert sample_cap["expected_pairs"] == 206.0
+    assert "max-shadow-samples-below-target" in sample_cap["reasons"]
+
+    zero_samples = reviewer_pilot_preflight.feasibility(spec_with_limits(max_shadow_samples=0), assumptions, reconciliation, cov, "2026-10-01")
+    assert zero_samples["probability"] == 0.0
+    assert zero_samples["status"] == "infeasible"
+    assert zero_samples["expected_pairs"] == 0.0
+
+    dur_cap_capacity = reviewer_pilot_preflight.feasibility(
+        spec_with_limits(max_duration_days=14), {**assumptions, "capacity_per_day": 10.0}, reconciliation, cov, "2026-10-01",
+    )
+    assert dur_cap_capacity["probability"] == 0.0
+    assert dur_cap_capacity["status"] == "infeasible"
+    assert dur_cap_capacity["limits"]["intake_days"] == 14.0
+    assert dur_cap_capacity["limits"]["capacity"] == 140
+    assert "capacity-below-target" in dur_cap_capacity["reasons"]
+    assert "max-duration-below-target" in dur_cap_capacity["reasons"]
+
+    dur_cap_arrivals = reviewer_pilot_preflight.feasibility(
+        spec_with_limits(max_duration_days=14), assumptions, reconciliation, cov, "2026-10-01",
+    )
+    assert dur_cap_arrivals["status"] == "infeasible"
+    assert dur_cap_arrivals["binding_limit"] == "max_duration_days"
+    assert dur_cap_arrivals["limits"]["intake_days"] == 14.0
+    assert dur_cap_arrivals["expected_pairs"] == pytest.approx(112.0)
+    assert dur_cap_arrivals["probability"] < 0.01
+    assert "insufficient-arrivals" in dur_cap_arrivals["reasons"]
+    assert "max-duration-below-target" in dur_cap_arrivals["reasons"]
+
+    unbounded_shadow = reviewer_pilot_preflight.feasibility(
+        spec_with_limits(max_shadow_samples=None), assumptions, reconciliation, cov, "2026-10-01",
+    )
+    assert unbounded_shadow["status"] == "feasible"
+    assert unbounded_shadow["probability"] > 0.99
+
+
+def test_preflight_cli_feasibility_bounds_evidence_by_window_as_of_and_maturity(
+    tmp_path, recorded, spec, capsys, monkeypatch, no_worker_calls,
+):
+    from lib import reviewer_pilot
+    from lib.reviewer_trial import Assessment
+    from tests.test_reviewer_pilot import _adapter
+
+    head = recorded[0]["events"][-1]["head"]
+    with closing(sqlite3.connect(tmp_path / "snapshot.db")) as db, db:
+        db.execute("UPDATE job_exposure SET harness='claude' WHERE job_id='9-review-1'")
+    history = tmp_path / "history.jsonl"
+    history.write_text("".join(json.dumps(row) + "\n" for row in recorded))
+    spec["shadow_experiment"]["sample_rule"]["salt"] = "pilot-14"
+    spec["shadow_experiment"]["limits"].update(
+        max_units=1000, max_shadow_samples=1000, max_duration_days=200, max_budget_usd=1000.0,
+    )
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(spec))
+    parsed = rtr.parse_spec(spec)
+    private = tmp_path / "pilot"
+    plan = reviewer_pilot.preview(
+        parsed, db=tmp_path / "snapshot.db", history=history, checkout=tmp_path / "checkout", max_cost_usd=0.5,
+    )
+    plan.pin(private)
+    win_since, win_until = "2026-12-01T11:30:00Z", "2026-12-01T12:42:00Z"
+    private_window = tmp_path / "pilot-window"
+    win_plan = reviewer_pilot.preview(
+        parsed, db=tmp_path / "snapshot.db", history=history, checkout=tmp_path / "checkout", max_cost_usd=0.5,
+        since=win_since, until=win_until,
+    )
+    win_plan.pin(private_window)
+
+    def review(request):
+        return Assessment(request.model_id, "approve" if request.model_id == "gpt-5" else "block", cost_usd=0.1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reviewer_pilot.time, "time", lambda: B)
+        for directory, kw in ((private, {}), (private_window, {"since": win_since, "until": win_until})):
+            reviewer_pilot.run(
+                parsed, directory=directory, db=tmp_path / "snapshot.db", history=history,
+                checkout=tmp_path / "checkout", max_cost_usd=0.5,
+                adapters=(_adapter(review), _adapter(review, "codex")),
+                launch=True, capacity=lambda: True, **kw,
+            )
+
+    outcomes, judgments = _with_coverage_fields(
+        *_production(spec, {"8": CODEX, "9": CLAUDE}), head,
+    )
+    source, labels = tmp_path / "outcomes.json", tmp_path / "judgments.jsonl"
+    source.write_text(json.dumps(outcomes))
+    labels.write_text("".join(json.dumps(row) + "\n" for row in judgments))
+
+    assumptions_path = tmp_path / "assumptions.yml"
+    assumptions_path.write_text(
+        "discordance: 0.25\nalpha: 0.05\npower: 0.80\ncapacity_per_day: 20\n"
+        "price_per_pair_usd: 0.05\nwindow_days: 0.05\n"
+    )
+    no_window_path = tmp_path / "no_window.yml"
+    no_window_path.write_text(
+        "discordance: 0.25\nalpha: 0.05\npower: 0.80\ncapacity_per_day: 20\nprice_per_pair_usd: 0.05\n"
+    )
+    base_args = [
+        sys.executable, SCRIPT,
+        "--spec", str(spec_path), "--db", str(tmp_path / "snapshot.db"),
+        "--history", str(history), "--checkout", str(tmp_path / "checkout"),
+        "--max-cost-usd", "0.5", "--outcomes", str(source), "--judgments", str(labels),
+    ]
+
+    before_reviews = json.loads(subprocess.check_output([
+        *base_args, "--private", str(private), "--assumptions", str(assumptions_path), "--as-of", "2026-11-01",
+    ], text=True, stderr=subprocess.PIPE))
+    assert before_reviews["readiness"] != "ready"
+    assert before_reviews["feasibility"]["status"] == "unknown"
+    assert before_reviews["feasibility"]["probability"] is None
+    assert before_reviews["feasibility"]["expected_pairs"] is None
+    assert before_reviews["feasibility"]["limits"]["observed_units"] == 0
+    assert "missing-evidence:future-evidence" in before_reviews["feasibility"]["reasons"]
+
+    before_outcomes = json.loads(subprocess.check_output([
+        *base_args, "--private", str(private_window), "--assumptions", str(no_window_path),
+        "--since", win_since, "--until", win_until, "--as-of", "2026-12-03T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE))
+    assert before_outcomes["readiness"] != "ready"
+    assert before_outcomes["feasibility"]["status"] == "unknown"
+    assert before_outcomes["feasibility"]["probability"] is None
+    assert before_outcomes["feasibility"]["limits"]["observed_units"] == 0
+    assert "missing-evidence:future-evidence" in before_outcomes["feasibility"]["reasons"]
+
+    immature_outcomes = json.loads(json.dumps(outcomes))
+    for ps in immature_outcomes["post_ship"]:
+        ps["mature"] = True
+        ps["observed_seconds"] = 30 * DAY
+    forged_source = tmp_path / "forged_outcomes.json"
+    forged_source.write_text(json.dumps(immature_outcomes))
+    before_maturity = json.loads(subprocess.check_output([
+        sys.executable, SCRIPT,
+        "--spec", str(spec_path), "--db", str(tmp_path / "snapshot.db"),
+        "--history", str(history), "--checkout", str(tmp_path / "checkout"),
+        "--max-cost-usd", "0.5", "--private", str(private_window),
+        "--outcomes", str(forged_source), "--judgments", str(labels),
+        "--assumptions", str(no_window_path),
+        "--since", win_since, "--until", win_until, "--as-of", "2027-01-18T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE))
+    assert before_maturity["readiness"] != "ready"
+    assert before_maturity["feasibility"]["status"] == "unknown"
+    assert before_maturity["feasibility"]["probability"] is None
+    assert before_maturity["feasibility"]["limits"]["observed_units"] == 0
+    assert "missing-evidence:immature-follow-up" in before_maturity["feasibility"]["reasons"]
+
+    window_after_as_of = json.loads(subprocess.check_output([
+        *base_args, "--assumptions", str(no_window_path),
+        "--since", "2026-12-01T00:00:00Z", "--until", "2026-12-10T00:00:00Z", "--as-of", "2026-12-05T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE))
+    assert window_after_as_of["feasibility"]["status"] == "unknown"
+    assert "missing-evidence:future-evidence" in window_after_as_of["feasibility"]["reasons"]
+
+    unbounded_shrunk = json.loads(subprocess.check_output([
+        *base_args, "--private", str(private), "--assumptions", str(assumptions_path), "--as-of", "2027-01-23T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE))
+    assert unbounded_shrunk["readiness"] != "ready"
+    assert unbounded_shrunk["feasibility"]["status"] == "unknown"
+    assert unbounded_shrunk["feasibility"]["probability"] is None
+    assert unbounded_shrunk["feasibility"]["limits"]["observed_units"] == 0
+    assert "missing-evidence:observed-window" in unbounded_shrunk["feasibility"]["reasons"]
+
+    mature_ready = json.loads(subprocess.check_output([
+        *base_args, "--private", str(private_window), "--assumptions", str(no_window_path),
+        "--since", win_since, "--until", win_until, "--as-of", "2027-01-23T00:00:00Z",
+    ], text=True, stderr=subprocess.PIPE))
+    assert mature_ready["readiness"] == "ready"
+    assert mature_ready["reasons"] == []
+    assert mature_ready["feasibility"]["status"] == "feasible"
+    assert mature_ready["feasibility"]["limits"]["observed_units"] == 2
+    assert mature_ready["feasibility"]["limits"]["window_days"] == pytest.approx(0.05)
+    assert mature_ready["feasibility"]["probability"] > 0.99

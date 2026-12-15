@@ -1,8 +1,9 @@
-"""Sanitize one verified local engineering lesson into a pending, reviewable general proposal.
+"""Sanitize one verified local engineering lesson into a reviewable general proposal, and publish it once approved.
 
 A proposal carries no origin identifiers, private copy, evidence URLs or user
-data; provenance lives only in the separate OriginAuditLink. Nothing here
-writes to a KnowledgeStore: publishing a proposal is a later, human-reviewed step.
+data; provenance lives only in the separate OriginAuditLink. Publishing needs a
+trusted reviewer's approval of the exact proposal digest, and writes the
+provenance as an audit claim scoped to the origin project alone.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from lib.knowledge_claims import (
     ClaimResolutionQuery,
     ClaimRevision,
     ClaimScope,
+    ClaimSource,
     ClaimState,
     KnowledgeClaim,
     KnowledgeClaimError,
@@ -40,17 +42,23 @@ from lib.secret_scan import PATTERNS as SECRET_PATTERNS
 GENERALIZATION_VERSION = 1
 GENERAL_KEY_PREFIX = "general."
 PROPOSAL_ID_PREFIX = "general-prop-"
+LESSON_ID_PREFIX = "general-"
+AUDIT_ID_PREFIX = "general-audit-"
+AUDIT_KEY_PREFIX = "audit.generalization."
+PUBLISHER_ACTOR = "knowledge-generalization"
 
 LessonKind = Literal["engineering_technique", "product_preference"]
 
-_BLOCKED_KEY_PREFIXES = (
-    "product.", "preference.", "preferences.", "ux.", "copy.", "branding.",
-    "pricing.", "persona.", "vision.", "onboarding.",
-)
+_BLOCKED_KEY_SEGMENTS = frozenset({
+    "product", "preference", "preferences", "ux", "copy", "branding",
+    "pricing", "persona", "vision", "onboarding",
+})
 _PREFERENCE_AUTHORITIES = frozenset({ClaimAuthority.INFERRED_PREFERENCE, ClaimAuthority.APPROVED_INTENT})
 _CLAIM_KEY = re.compile(r"^[a-z0-9][a-z0-9._:/-]{0,199}$")
 _KEY_SEPARATORS = "._:/-"
+_SEGMENT_BOUNDARY = re.compile(r"[.:/]")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
+_ID_SUFFIX = re.compile(r"^[0-9a-f]{32}$")
 _PROTECTED_REASON = re.compile(r"^(?:approved-intent|approved-doc|global-scope|protected-key:[a-z_.]+)$")
 
 _MARKDOWN_LINK = re.compile(r"\[([^\]\n]*)\]\([^)\n]*\)")
@@ -275,7 +283,9 @@ class _Forbidden:
     shas: tuple[str, ...]
 
 
-def _forbidden(record: ProjectRecord, claim: KnowledgeClaim, privacy: OriginPrivacyContext) -> _Forbidden:
+def _forbidden(
+    record: ProjectRecord, claim: KnowledgeClaim, privacy: OriginPrivacyContext, reviewers: Iterable[str]
+) -> _Forbidden:
     origin: list[str] = [record.project_id]
     for binding in record.repos:
         origin += [binding.repo, binding.normalized_repo, binding.owner, binding.name, binding.repo_key]
@@ -283,7 +293,7 @@ def _forbidden(record: ProjectRecord, claim: KnowledgeClaim, privacy: OriginPriv
         for previous in binding.previous_repos:
             owner, _, name = previous.partition("/")
             origin += [previous, owner, name]
-    user: list[str] = [claim.source.actor, *privacy.user_identifiers]
+    user: list[str] = [claim.source.actor, *reviewers, *privacy.user_identifiers]
     manifest = privacy.manifest
     if manifest is not None:
         origin += [manifest.project_id, manifest.name or "", manifest.product_source.location]
@@ -440,9 +450,22 @@ def _utc_now(now: datetime | None) -> datetime:
     return now.astimezone(timezone.utc)
 
 
+def _bare_key(key: str) -> str:
+    key = key.lower()
+    while key.startswith(GENERAL_KEY_PREFIX):
+        key = key.removeprefix(GENERAL_KEY_PREFIX)
+    return key
+
+
 def _blocked_key(key: str) -> bool:
-    bare = key.removeprefix(GENERAL_KEY_PREFIX)
-    return any(k.startswith(prefix) for k in (key, bare) for prefix in _BLOCKED_KEY_PREFIXES)
+    """A preference word anywhere in the key blocks it, so no project, repo or general prefix hides it."""
+    return any(segment in _BLOCKED_KEY_SEGMENTS for segment in _SEGMENT_BOUNDARY.split(key.lower()))
+
+
+def _trusted_reviewer(trusted: TrustedSettings, login: str) -> bool:
+    """The factory approver boundary: a human login, compared case-insensitively; an app's [bot] login never approves."""
+    folded = login.casefold()
+    return not folded.endswith("[bot]") and folded in {reviewer.casefold() for reviewer in trusted.reviewers}
 
 
 def _check_eligible(
@@ -513,9 +536,9 @@ def _check_stored(
 
 
 def _sanitize_key(raw: str, forbidden: _Forbidden, applied: set[str]) -> str:
-    key = _scrub(raw.lower().removeprefix(GENERAL_KEY_PREFIX), forbidden, applied, placeholder=False)
+    key = _scrub(_bare_key(raw), forbidden, applied, placeholder=False)
     key = re.sub(rf"([{re.escape(_KEY_SEPARATORS)}])[{re.escape(_KEY_SEPARATORS)}]+", r"\1", key)
-    key = key.strip(_KEY_SEPARATORS)
+    key = _bare_key(key.strip(_KEY_SEPARATORS)).strip(_KEY_SEPARATORS)
     lesson_key = f"{GENERAL_KEY_PREFIX}{key}"
     if not key or _CLAIM_KEY.fullmatch(lesson_key) is None or _blocked_key(lesson_key):
         raise SanitizationError("lesson key is empty or invalid after sanitization")
@@ -530,8 +553,11 @@ def _sanitize_statement(raw: str, forbidden: _Forbidden, applied: set[str]) -> s
 
 
 def _protected_reasons(lesson_key: str, claim: KnowledgeClaim) -> tuple[str, ...]:
+    """Assess the key from every segment boundary, so a protected namespace under any prefix still needs review."""
     reasons: set[str] = set(assess_policy_protection(claim))
-    for key in (lesson_key, lesson_key.removeprefix(GENERAL_KEY_PREFIX)):
+    bare = _bare_key(lesson_key)
+    keys = (lesson_key, bare, *(bare[m.end():] for m in _SEGMENT_BOUNDARY.finditer(bare)))
+    for key in keys:
         reasons.update(assess_policy_protection(replace(claim, scope=ClaimScope.for_global(), claim_key=key)))
     return tuple(sorted(reasons))
 
@@ -557,7 +583,7 @@ def propose_generalization(
         if _has_secret(raw) or _has_secret(_decode_or_none(raw) or ""):
             raise SanitizationError(f"{name} holds a secret")
 
-    forbidden = _forbidden(record, claim, candidate.privacy)
+    forbidden = _forbidden(record, claim, candidate.privacy, trusted.reviewers)
     applied: set[str] = set()
     lesson_key = _sanitize_key(raw_key, forbidden, applied)
     statement = _sanitize_statement(raw_statement, forbidden, applied)
@@ -586,3 +612,307 @@ def propose_generalization(
         source_recorded_at=claim.source.recorded_at,
     )
     return GeneralizationDraft(proposal=proposal, origin_link=origin_link)
+
+
+@dataclass(frozen=True)
+class GeneralizationApproval:
+    """A trusted reviewer's sign-off on one exact proposal digest and the protections it raises."""
+
+    proposal_id: str
+    proposal_digest: str
+    reviewer: str
+    approved_at: datetime
+    acknowledged_protections: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.proposal_digest, str) or _DIGEST.fullmatch(self.proposal_digest) is None:
+            raise EligibilityError("approval names an invalid proposal_digest")
+        if self.proposal_id != f"{PROPOSAL_ID_PREFIX}{self.proposal_digest[:32]}":
+            raise EligibilityError("approval proposal_id does not match its digest")
+        if not isinstance(self.reviewer, str) or not self.reviewer.strip():
+            raise EligibilityError("approval requires a reviewer")
+        if not isinstance(self.approved_at, datetime) or self.approved_at.utcoffset() is None:
+            raise EligibilityError("approved_at must be a timezone-aware datetime")
+        object.__setattr__(self, "approved_at", _utc_now(self.approved_at))
+        acknowledged = _strings(self.acknowledged_protections, "acknowledged_protections")
+        if any(_PROTECTED_REASON.fullmatch(reason) is None for reason in acknowledged):
+            raise EligibilityError("approval acknowledges an unknown protection")
+        object.__setattr__(self, "acknowledged_protections", tuple(sorted(set(acknowledged))))
+
+
+@dataclass(frozen=True)
+class PublishedLesson:
+    lesson: KnowledgeClaim
+    audit_claim: KnowledgeClaim
+    human_review_flags: tuple[str, ...]
+
+
+def _audit_claim(draft: GeneralizationDraft, approval: GeneralizationApproval, lesson_id: str) -> KnowledgeClaim:
+    link = draft.origin_link
+    digest = link.proposal_digest
+    revision = link.source_revision
+    record = {
+        "version": link.version,
+        "lesson_claim_id": lesson_id,
+        "reviewer": approval.reviewer,
+        "approved_at": approval.approved_at.isoformat(),
+        "proposal_id": link.proposal_id,
+        "proposal_digest": digest,
+        "origin_project_id": link.origin_project_id,
+        "origin_repo_key": link.origin_repo_key,
+        "source_claim_id": link.source_claim_id,
+        "source_claim_key": link.source_claim_key,
+        "source_url": link.source_url,
+        "source_recorded_at": link.source_recorded_at.isoformat(),
+        "source_revision": {
+            "version": revision.version,
+            "git_sha": revision.git_sha,
+            "ref": revision.ref,
+            "content_hash": revision.content_hash,
+        },
+    }
+    return KnowledgeClaim(
+        claim_id=ClaimId(f"{AUDIT_ID_PREFIX}{digest[:32]}"),
+        scope=ClaimScope.for_project(link.origin_project_id),
+        claim_key=f"{AUDIT_KEY_PREFIX}{digest[:32]}",
+        statement=json.dumps(record, sort_keys=True),
+        source=ClaimSource(
+            kind="human_decision", actor=approval.reviewer, ref=link.proposal_id, recorded_at=approval.approved_at
+        ),
+        authority=ClaimAuthority.VERIFIED_FACT,
+        revision=revision,
+        evidence=(
+            *link.source_evidence,
+            ClaimEvidence(
+                kind="decision_record",
+                locator=link.proposal_id,
+                summary="general lesson publication approved",
+                digest=f"sha256:{digest}",
+                observed_at=approval.approved_at,
+            ),
+        ),
+    )
+
+
+def _lesson_claim(proposal: GeneralizationProposal, approval: GeneralizationApproval) -> KnowledgeClaim:
+    content_hash = f"sha256:{proposal.proposal_digest}"
+    return KnowledgeClaim(
+        claim_id=ClaimId(f"{LESSON_ID_PREFIX}{proposal.proposal_digest[:32]}"),
+        scope=ClaimScope.for_global(),
+        claim_key=proposal.lesson_key,
+        statement=proposal.statement,
+        source=ClaimSource(
+            kind="human_decision", actor=PUBLISHER_ACTOR, ref=proposal.proposal_id, recorded_at=approval.approved_at
+        ),
+        authority=ClaimAuthority.VERIFIED_FACT,
+        revision=ClaimRevision(version=1, content_hash=content_hash),
+        evidence=(
+            ClaimEvidence(
+                kind="decision_record",
+                locator=proposal.proposal_id,
+                summary="approved general lesson",
+                digest=content_hash,
+                observed_at=approval.approved_at,
+            ),
+        ),
+    )
+
+
+def _check_unpublished(
+    store: KnowledgeStore, lesson: KnowledgeClaim, audit: KnowledgeClaim, eval_at: datetime
+) -> None:
+    """A global lesson resolves in every scope, so any other unrevoked, unexpired claim on its key, in any
+    scope or lifecycle state, would withhold it or be withheld by it; only revoked or expired rows step aside."""
+    wanted = {claim.claim_id: claim_fingerprint(claim) for claim in (lesson, audit)}
+    keys = {lesson.claim_key, audit.claim_key}
+    for stored in store.all_claims():
+        if stored.claim_id in wanted:
+            if claim_fingerprint(stored) != wanted[stored.claim_id]:
+                raise EligibilityError(f"{stored.claim_id} already holds a different, revoked or edited claim")
+        elif (
+            stored.claim_key in keys
+            and stored.state is not ClaimState.REVOKED
+            and not stored.is_expired(eval_at)
+        ):
+            raise EligibilityError(f"another live claim already holds {stored.claim_key}")
+
+
+def publish_general_lesson(
+    candidate: GeneralizationCandidate,
+    approval: GeneralizationApproval,
+    *,
+    trusted: TrustedSettings,
+    store: KnowledgeStore,
+    now: datetime | None = None,
+) -> PublishedLesson:
+    """Re-run every proposal gate, then record the origin-only audit claim followed by the global lesson.
+
+    The audit claim is written first so a crash between the two writes leaves a private orphan, never an
+    unaudited global lesson; retrying the same approval completes the publication idempotently.
+    """
+    if not isinstance(approval, GeneralizationApproval):
+        raise EligibilityError(f"expected GeneralizationApproval, got {type(approval).__name__}")
+    if not isinstance(store, KnowledgeStore):
+        raise EligibilityError("publishing requires a KnowledgeStore")
+    eval_at = _utc_now(now)
+    if not isinstance(trusted, TrustedSettings) or not _trusted_reviewer(trusted, approval.reviewer):
+        raise EligibilityError("approval reviewer is not trusted")
+    if not candidate.source_claim.source.recorded_at <= approval.approved_at <= eval_at:
+        raise EligibilityError("approval must fall between the source recording and now")
+    draft = propose_generalization(candidate, trusted=trusted, store=store, now=eval_at)
+    proposal = draft.proposal
+    if (approval.proposal_id, approval.proposal_digest) != (proposal.proposal_id, proposal.proposal_digest):
+        raise EligibilityError("approval does not cover the current proposal")
+    if set(approval.acknowledged_protections) != set(proposal.protected_reasons):
+        raise EligibilityError("approval must acknowledge exactly the proposal's protected reasons")
+
+    lesson = _lesson_claim(proposal, approval)
+    audit = _audit_claim(draft, approval, lesson.claim_id)
+    _check_unpublished(store, lesson, audit, eval_at)
+    store.record(audit)
+    store.record(lesson)
+    return PublishedLesson(lesson=lesson, audit_claim=audit, human_review_flags=proposal.protected_reasons)
+
+
+@dataclass(frozen=True)
+class OriginAuditRecord:
+    link: OriginAuditLink
+    lesson_claim_id: ClaimId
+    audit_claim_id: ClaimId
+    reviewer: str
+    approved_at: datetime
+
+
+def _parse_iso_utc(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _non_empty_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _parse_audit_record(
+    audit: KnowledgeClaim,
+    lesson_claim_id: str,
+    suffix: str,
+    resolved_project_id: ProjectId,
+) -> OriginAuditRecord | None:
+    if (
+        audit.scope.kind != "project"
+        or audit.scope.project_id != resolved_project_id
+        or audit.scope.repo_key is not None
+        or audit.source.kind != "human_decision"
+        or audit.claim_key != f"{AUDIT_KEY_PREFIX}{suffix}"
+        or len(audit.evidence) < 2
+        or audit.evidence[-1].kind != "decision_record"
+    ):
+        return None
+    try:
+        record = json.loads(audit.statement)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(record, dict) or "origin_repo_key" not in record or "source_url" not in record:
+        return None
+    version = record.get("version")
+    digest = record.get("proposal_digest")
+    proposal_id = f"{PROPOSAL_ID_PREFIX}{suffix}"
+    decision = audit.evidence[-1]
+    expected_revision = {
+        "version": audit.revision.version,
+        "git_sha": audit.revision.git_sha,
+        "ref": audit.revision.ref,
+        "content_hash": audit.revision.content_hash,
+    }
+    if (
+        type(version) is not int
+        or version != GENERALIZATION_VERSION
+        or not isinstance(digest, str)
+        or _DIGEST.fullmatch(digest) is None
+        or digest[:32] != suffix
+        or record.get("proposal_id") != proposal_id
+        or record.get("lesson_claim_id") != lesson_claim_id
+        or record.get("origin_project_id") != resolved_project_id
+        or record.get("source_revision") != expected_revision
+        or decision.locator != proposal_id
+        or decision.digest != f"sha256:{digest}"
+    ):
+        return None
+    reviewer = _non_empty_str(record.get("reviewer"))
+    source_claim_id = _non_empty_str(record.get("source_claim_id"))
+    source_claim_key = _non_empty_str(record.get("source_claim_key"))
+    approved_at = _parse_iso_utc(record.get("approved_at"))
+    source_recorded_at = _parse_iso_utc(record.get("source_recorded_at"))
+    if (
+        reviewer is None
+        or reviewer != audit.source.actor
+        or source_claim_id is None
+        or source_claim_key is None
+        or approved_at is None
+        or approved_at != audit.source.recorded_at
+        or decision.observed_at != approved_at
+        or source_recorded_at is None
+    ):
+        return None
+    raw_repo_key = record.get("origin_repo_key")
+    if raw_repo_key is not None and _non_empty_str(raw_repo_key) is None:
+        return None
+    raw_source_url = record.get("source_url")
+    if raw_source_url is not None and _non_empty_str(raw_source_url) is None:
+        return None
+    link = OriginAuditLink(
+        version=version,
+        proposal_id=proposal_id,
+        proposal_digest=digest,
+        origin_project_id=resolved_project_id,
+        origin_repo_key=RepoKey(raw_repo_key) if raw_repo_key is not None else None,
+        source_claim_id=ClaimId(source_claim_id),
+        source_claim_key=source_claim_key,
+        source_revision=audit.revision,
+        source_evidence=audit.evidence[:-1],
+        source_url=raw_source_url,
+        source_recorded_at=source_recorded_at,
+    )
+    return OriginAuditRecord(
+        link=link,
+        lesson_claim_id=ClaimId(lesson_claim_id),
+        audit_claim_id=audit.claim_id,
+        reviewer=reviewer,
+        approved_at=approved_at,
+    )
+
+
+def lookup_origin_link(
+    lesson_claim_id: str,
+    *,
+    query: ClaimResolutionQuery,
+    trusted: TrustedSettings,
+    store: KnowledgeStore,
+    now: datetime | None = None,
+) -> OriginAuditRecord | None:
+    """Return a published lesson's origin audit record for the origin project only, else None."""
+    if not isinstance(query, ClaimResolutionQuery):
+        raise EligibilityError(f"expected ClaimResolutionQuery, got {type(query).__name__}")
+    if not isinstance(trusted, TrustedSettings):
+        raise EligibilityError("origin audit lookup requires trusted settings")
+    if not isinstance(store, KnowledgeStore):
+        raise EligibilityError("origin audit lookup requires a KnowledgeStore")
+    eval_at = _utc_now(now)
+    result = store.read(replace(query, include_global=False), registry=trusted.registry, now=eval_at)
+    if not isinstance(lesson_claim_id, str) or not lesson_claim_id.startswith(LESSON_ID_PREFIX):
+        return None
+    suffix = lesson_claim_id.removeprefix(LESSON_ID_PREFIX)
+    if _ID_SUFFIX.fullmatch(suffix) is None:
+        return None
+    audit_id = f"{AUDIT_ID_PREFIX}{suffix}"
+    audit = next((claim for claim in result.active if claim.claim_id == audit_id), None)
+    if audit is None:
+        return None
+    return _parse_audit_record(audit, lesson_claim_id, suffix, result.project_id)

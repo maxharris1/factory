@@ -79,7 +79,7 @@ def test_run_log_is_the_chronological_path_with_the_revisit_repeated(tmp_path: P
     assert job["flow"]["path"] == TICKET_40_PATH
     markup = _story(tmp_path, snapshot, _query(TICKET_40))
     assert _visits(markup, "journey") == TICKET_40_PATH
-    assert re.findall(r'<li class="st-row[^"]*\bnow\b[^"]*" data-visit="(\d+)"', markup) == ["4"]
+    assert re.findall(r'<button[^>]*data-visit="(\d+)"[^>]*aria-pressed="true"', markup) == ["4"]
 
 
 @needs_node

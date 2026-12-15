@@ -55,7 +55,7 @@ def _seeded(tmp_path: Path) -> dict:
 
 
 def _context(markup: str, shown: bool = True) -> str:
-    band = markup.split('<nav class="jd-crumb"', 1)[0]
+    band = markup.split('<section class="tk-view"', 1)[0]
     found = re.search(r'<section class="jd-panel st-context" data-sec="context"( hidden)?>(.*?)</section>', band, re.S)
     assert found, "the ticket band holds a Project context panel"
     assert (found.group(1) is None) == shown

@@ -470,9 +470,9 @@ def _standalone_snapshot(db: Path) -> sqlite3.Connection:
 
 def cohort(
     db: Path, since: str | None = None, until: str | None = None, cutoff: str | None = None,
-    *, attempts_for: str | None = None,
+    *, attempts_for: str | None = None, until_exclusive: bool = False,
 ) -> dict:
-    window = eval_report.metric_window(since, until)
+    window = eval_report.metric_window(since, until, until_exclusive=until_exclusive)
     if attempts_for is not None:
         try:
             attempts_for = types.repo_slug(attempts_for).lower()

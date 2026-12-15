@@ -2562,9 +2562,10 @@ def from_snapshot(
     allocation_unit: AllocationUnit = "initiative",
     maturity_seconds: int = DEFAULT_MATURITY_SECONDS,
     pricing: Mapping[str, tuple[float, float, float, float]] | None = None,
+    until_exclusive: bool = False,
 ) -> RouteOutcomesReport:
     """Build a route-outcomes report from a standalone read-only factory SQLite snapshot."""
-    window = eval_report.metric_window(since, until)
+    window = eval_report.metric_window(since, until, until_exclusive=until_exclusive)
     active_pricing = pricing_lib.DEFAULT_PRICING if pricing is None else pricing
     initial_cutoff_bound = _parse_timestamp(cutoff, "cutoff")
     if initial_cutoff_bound is None:
@@ -2731,8 +2732,12 @@ def from_snapshot(
     resolved_cutoff: str | None = cutoff
     cohort_by_project: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     for project in selected_projects:
-        frozen = eval_corpus.cohort(db, since, until, cutoff, attempts_for=project)
-        traced = eval_route_trace.trace(db, project, since, until, cutoff)
+        frozen = eval_corpus.cohort(
+            db, since, until, cutoff, attempts_for=project, until_exclusive=until_exclusive,
+        )
+        traced = eval_route_trace.trace(
+            db, project, since, until, cutoff, until_exclusive=until_exclusive,
+        )
         resolved_since = resolved_since or frozen["since"]
         resolved_until = resolved_until or frozen["until"]
         resolved_cutoff = resolved_cutoff or frozen["cutoff"]

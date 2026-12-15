@@ -20,7 +20,7 @@ def _band(markup: str) -> dict:
     body = band.group(1)
     cells = re.findall(r'<li class="(tb-cell[^"]*)"([^>]*)>(.*?)</li>', body, re.S)
     return {
-        "first": markup.index('<section class="tb-band"') < markup.index('<nav class="jd-crumb"'),
+        "first": markup.index('<section class="tb-band"') < markup.index('<section class="tk-view"'),
         "id": _text(re.search(r'<span class="tb-id">(.*?)</span>', body, re.S).group(1)),
         "title": _text(m.group(1)) if (m := re.search(r'<span class="tb-title"[^>]*>(.*?)</span>', body, re.S)) else None,
         "cells": [{"cls": set(cls.split()), "current": 'aria-current="true"' in attrs, "text": _text(text)}
@@ -170,7 +170,7 @@ def _sections(tmp_path: Path, clicks: list[str], poll: bool = False) -> dict:
     tmp_path.mkdir(exist_ok=True)
     actions = [["click", {"attr": {"data-band": name}}] for name in clicks] + ([["poll", {}]] if poll else [])
     markup = _run(tmp_path, _with_ci(_live_fixture(tmp_path), "601"), _query(RUNNING), actions)["html"]["storyview"]
-    band, rest = markup.split('<nav class="jd-crumb"', 1)
+    band, rest = markup.split('<section class="tk-view"', 1)
     toggles = dict(re.findall(r'<button class="tb-fact tb-toggle" data-band="(\w+)" type="button" aria-expanded="(\w+)">',
                               band))
     shown = re.findall(r'<section class="jd-panel[^"]*" data-sec="(\w+)"[^>]*?( hidden)?>', band)
@@ -206,7 +206,7 @@ def test_the_open_section_survives_the_poll(tmp_path: Path) -> None:
 @needs_node
 def test_each_section_holds_the_panel_it_held_before(tmp_path: Path) -> None:
     markup = _run(tmp_path, _with_ci(_live_fixture(tmp_path), "601"), _query(RUNNING))["html"]["storyview"]
-    band = markup.split('<nav class="jd-crumb"', 1)[0]
+    band = markup.split('<section class="tk-view"', 1)[0]
     assert '<canvas class="jd-journey"' in band
     assert "Checks on PR #601" in band
     assert "What can happen next" in band and 'class="tb-next"' in band and 'class="jd-next"' not in band
@@ -227,7 +227,7 @@ def _seeded_snapshot(tmp_path: Path) -> dict:
 
 
 def _open_panel(markup: str) -> tuple[str, str, str]:
-    band = markup.split('<nav class="jd-crumb"', 1)[0]
+    band = markup.split('<section class="tk-view"', 1)[0]
     opened = [(sec, body) for sec, hidden, body in
               re.findall(r'<section class="jd-panel[^"]*" data-sec="(\w+)"( hidden)?>(.*?)</section>', band, re.S)
               if not hidden]
