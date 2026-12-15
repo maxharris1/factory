@@ -10,7 +10,7 @@ import tempfile
 import types
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass
+from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass, replace
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
@@ -24,6 +24,7 @@ from lib.journeys import map_ids, skill_dir
 from lib.load import load_yaml
 from lib.markdown_fences import non_fenced_lines
 from lib.orch_yml import OrchConfig
+from lib import project_drift
 from lib.project_adoption import AdoptionReport, discover_project
 from lib.project_identity import (
     InvalidRepoError,
@@ -106,6 +107,8 @@ class _EvidenceInput:
     proofs: tuple[Proof, ...] = ()
     qa_runs: tuple[QaRun, ...] = ()
     pilot: _PilotInput | None = None
+    revision: str | None = None
+    recorded: date | None = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +122,8 @@ class _Assessment:
     pilot_head: str | None
     evidence_sha256: str
     factory_sha256: str | None
+    evidence: _EvidenceInput
+    drift: list[dict[str, Any]] | None = None
 
 
 class LocalTracker:
@@ -1092,7 +1097,109 @@ def _assessment(args: argparse.Namespace) -> _Assessment | None:
         pilot_head=run.head,
         evidence_sha256=evidence_sha256,
         factory_sha256=factory_sha256,
+        evidence=evidence,
     )
+
+
+def _drift_target(
+    data: object, evidence: _EvidenceInput, checkout: Path, trusted: TrustedSettings
+) -> project_drift.Target:
+    project, trusted_ref = _at(data, ("project", "id"), None), _at(data, ("trusted_ref",), None)
+    verify, journeys = _at(data, ("verification", "verify"), None), _at(data, ("verification", "journeys"), [])
+    repos = _at(data, ("repos",), [])
+    if not (
+        isinstance(project, str) and isinstance(trusted_ref, str) and isinstance(verify, str | None)
+        and isinstance(journeys, list) and isinstance(repos, list)
+    ):
+        raise ValueError("recorded manifest lacks a project id, trusted_ref, repos or verification")
+    registered = tuple(
+        (repo, registration.factory_ref)
+        for entry in repos
+        if isinstance(repo := _at(entry, ("repo",), None), str)
+        and (registration := trusted.registration(repo)) is not None
+    )
+    return project_drift.Target(
+        project=project,
+        checkout=checkout,
+        trusted_ref=trusted_ref,
+        verify=verify,
+        journeys=tuple(str(journey) for journey in journeys),
+        registered_refs=registered,
+        tested_revision=evidence.revision,
+        evidence_recorded=evidence.recorded,
+    )
+
+
+def _load_ledger(path: Path) -> dict[str, Any]:
+    text = _read_text(path)
+    if text is None:
+        return project_drift.empty_ledger()
+    try:
+        ledger = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: invalid JSON: {exc.msg}") from exc
+    if not isinstance(ledger, dict) or ledger.get("version") != project_drift.LEDGER_VERSION:
+        raise ValueError(f"{path}: expected a version {project_drift.LEDGER_VERSION} drift ledger")
+    return ledger
+
+
+def _scan_drift(observations: list[project_drift.Observation], args: argparse.Namespace) -> list[dict[str, Any]]:
+    at = _parse_as_of(args.as_of).isoformat()
+    if args.ledger is None:
+        ledger = project_drift.record(project_drift.empty_ledger(), observations, at=at)
+    else:
+        args.ledger.parent.mkdir(parents=True, exist_ok=True)
+        with _locked(args.ledger.parent):
+            ledger = project_drift.record(_load_ledger(args.ledger), observations, at=at)
+            _write_atomic(args.ledger, json.dumps(ledger, indent=2, sort_keys=True) + "\n")
+    projects = {observation.project for observation in observations}
+    return [item for item in project_drift.current(ledger) if item["project"] in projects]
+
+
+def _drift_lines(incidents: list[dict[str, Any]]) -> list[str]:
+    lines = [f"Drift: {len(incidents)} current finding(s)"]
+    lines.extend(
+        f"  {item['project']} {item['kind']} {item['subject']}: {item['detail']}"
+        f" [{item['id']}, since {item['opened']['at']}]"
+        for item in incidents
+    )
+    return lines
+
+
+def _load_targets(path: Path) -> list[dict[str, Path]]:
+    data = load_yaml(path.read_text(encoding="utf-8"))
+    entries = data.get("projects") if isinstance(data, Mapping) else None
+    if not isinstance(entries, list):
+        raise ValueError(f"{path}: expected a projects list")
+    targets = []
+    keys = ("state", "evidence", "checkout")
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, Mapping) or not all(isinstance(entry.get(k), str) for k in keys):
+            raise ValueError(f"{path}: projects[{i}] needs state, evidence and checkout paths")
+        targets.append({k: path.parent / entry[k] for k in keys})
+    return targets
+
+
+def _observe_entry(entry: Mapping[str, Path], trusted: TrustedSettings, as_of: date) -> project_drift.Observation:
+    try:
+        progress = _load_progress(entry["state"])
+        evidence = _load_evidence(entry["evidence"])[0]
+        target = _drift_target(progress["manifest"]["data"], evidence, entry["checkout"], trusted)
+    except (OSError, ValueError) as exc:
+        return project_drift.unreachable(str(entry["state"]), str(exc))
+    return project_drift.observe(target, as_of)
+
+
+def _drift(args: argparse.Namespace) -> int:
+    trusted = _trusted(common._runtime_config(args.orch), None)
+    as_of = _parse_as_of(args.as_of)
+    observations = [_observe_entry(entry, trusted, as_of) for entry in _load_targets(args.targets)]
+    incidents = _scan_drift(observations, args)
+    if args.json:
+        print(json.dumps({"current": incidents}, indent=2, sort_keys=True))
+    else:
+        print("\n".join(_drift_lines(incidents)))
+    return 1 if incidents else 0
 
 
 def _line(name: str, status: str, detail: str, links: tuple[str, ...]) -> str:
@@ -1120,6 +1227,8 @@ def _format_doctor(found: _Assessment) -> str:
     lines.append(f"resume from {report.resume_from or 'none'}")
     lines.append(f"recommend activation: {'yes' if report.recommend_activation(readiness) else 'no'}")
     lines.append("operator approval required")
+    if found.drift is not None:
+        lines.extend(_drift_lines(found.drift))
     return "\n".join(lines) + "\n"
 
 
@@ -1140,6 +1249,7 @@ def _doctor_payload(found: _Assessment) -> dict[str, Any]:
         "operator_approval_required": True,
         "evidence_sha256": found.evidence_sha256,
         "factory_sha256": found.factory_sha256,
+        **({"drift": found.drift} if found.drift is not None else {}),
     }
 
 
@@ -1154,8 +1264,11 @@ def _doctor(args: argparse.Namespace) -> int:
     found = _assessment(args)
     if found is None:
         return 1
+    if args.checkout is not None:
+        target = _drift_target(found.progress["manifest"]["data"], found.evidence, args.checkout, found.trusted)
+        found = replace(found, drift=_scan_drift([project_drift.observe(target, _parse_as_of(args.as_of))], args))
     _print_doctor(found, as_json=args.json)
-    return 0 if found.report.recommend_activation(found.readiness) else 1
+    return 0 if found.report.recommend_activation(found.readiness) and not found.drift else 1
 
 
 def _activate(args: argparse.Namespace) -> int:
@@ -1270,7 +1383,18 @@ def project_command(argv: list[str]) -> int:
         command.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
         command.add_argument("--features-dir", type=Path)
         command.add_argument("--json", action="store_true")
+    doctor.add_argument("--checkout", type=Path)
+    doctor.add_argument("--ledger", type=Path)
+    doctor.add_argument("--as-of")
     doctor.set_defaults(handler=_doctor)
+
+    drift = subparsers.add_parser("drift", allow_abbrev=False)
+    drift.add_argument("--targets", type=Path, required=True)
+    drift.add_argument("--ledger", type=Path)
+    drift.add_argument("--as-of")
+    drift.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    drift.add_argument("--json", action="store_true")
+    drift.set_defaults(handler=_drift)
     activate.add_argument("--authorize", action="store_true")
     activate.add_argument("--actor", metavar="LOGIN")
     activate.set_defaults(handler=_activate)
