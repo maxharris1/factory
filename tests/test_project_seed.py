@@ -205,6 +205,55 @@ def test_conflicting_active_claim_raises_before_any_write(store, record, scope):
     assert store.all_claims() == rows
 
 
+@pytest.fixture
+def revised_seed(store, record):
+    seed_project(store, record, approve(record), TRUSTED)
+    revision = replace(REV, git_sha="b" * 40)
+    source = store.read(QUERY, registry=REGISTRY).effective_for("onboarding.source_revision.acme.books")
+    args = edit_args(source) | {"statement": f"{REPO} main at {revision.git_sha}"}
+    supersede_knowledge(scoped_query(), store, **args, base_revision=REV.git_sha)
+    return replace(record, source_revisions=(revision,))
+
+
+def test_revised_seed_rejects_conflict_between_project_and_bound_repo(store, revised_seed):
+    registry = REGISTRY.bind_repo(PID, "acme/api", trusted_ref="main")
+    scope = ClaimScope.for_project(PID, repo_key=registry.resolve_binding("acme/api").repo_key)
+    key = "onboarding.journey.vote"
+    journey = store.read(QUERY, registry=registry).effective_for(key)
+    store.record(replace(journey, claim_id="repo-vote", scope=scope, statement="Private vote."))
+    rows = store.all_claims()
+    with pytest.raises(SeedConflictError) as error:
+        seed_project(store, revised_seed, approve(revised_seed), replace(TRUSTED, registry=registry))
+    assert error.value.findings == (f"active claim conflicts: {key}",)
+    assert store.all_claims() == rows
+
+
+@pytest.mark.parametrize("case", ["different-statement", "same-statement", "active-peer"])
+def test_revised_seed_cannot_reactivate_operator_challenged_claim(store, revised_seed, case):
+    target = vision_constraint(store)
+    peer = None
+    if case == "active-peer":
+        peer = replace(target, claim_id="other-vision", revision=replace(target.revision, git_sha="c" * 40))
+        assert store.record(peer)
+    args = edit_args(target)
+    if case == "same-statement":
+        args["statement"] = target.statement
+    challenge_knowledge(scoped_query(), store, **args)
+    assert store.read(QUERY, registry=REGISTRY).effective_for(target.claim_key) == peer
+    rows = store.all_claims()
+    with pytest.raises(SeedConflictError) as error:
+        seed_project(store, revised_seed, approve(revised_seed), TRUSTED)
+    assert error.value.findings == (f"active claim conflicts: {target.claim_key}",)
+    assert store.all_claims() == rows
+
+
+def test_revised_seed_preserves_effective_constraint_after_driver_challenge(store, revised_seed):
+    target = vision_constraint(store)
+    challenge_knowledge(scoped_query("driver"), store, **edit_args(target))
+    seed_project(store, revised_seed, approve(revised_seed), TRUSTED)
+    assert target in store.read(QUERY, registry=REGISTRY).active
+
+
 def test_repeat_rejects_same_id_with_different_provenance(store, record):
     approval = approve(record)
     seed_project(store, record, approval, TRUSTED)

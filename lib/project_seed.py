@@ -264,20 +264,28 @@ def plan_seed(record: OnboardingRecord, approval: OnboardingApproval, trusted: T
 
 def _existing_claims(
     store: KnowledgeStore, pid: ProjectId, trusted: TrustedSettings,
-) -> tuple[dict[ClaimId, KnowledgeClaim], dict[str, set[str]]]:
+) -> tuple[dict[ClaimId, KnowledgeClaim], dict[str, set[str]], set[str]]:
     existing: dict[ClaimId, KnowledgeClaim] = {}
     active_by_key: dict[str, set[str]] = {}
+    unresolved: set[str] = set()
     project = trusted.registry.require_project(pid)
     for repo in (None, *(binding.repo for binding in project.repos)):
         query = ClaimResolutionQuery(project_id=pid, requester_repo=repo, include_global=False)
         result = store.read(query, registry=trusted.registry)
+        top_rank: dict[str, int] = {}
         for claim in result.active:
             existing[claim.claim_id] = claim
             active_by_key.setdefault(claim.claim_key, set()).add(claim.statement)
+            top_rank[claim.claim_key] = max(top_rank.get(claim.claim_key, 0), claim.authority.rank)
         for item in result.withheld:
-            if item.reason is not WithheldReason.FOREIGN:
-                existing[item.claim.claim_id] = item.claim
-    return existing, active_by_key
+            if item.reason is WithheldReason.FOREIGN:
+                continue
+            claim = item.claim
+            existing[claim.claim_id] = claim
+            # Only a stronger active claim in this scope can outweigh a challenge.
+            if item.reason is WithheldReason.CONFLICTING and claim.authority.rank >= top_rank.get(claim.claim_key, 0):
+                unresolved.add(claim.claim_key)
+    return existing, active_by_key, unresolved
 
 
 def seed_project(
@@ -285,12 +293,15 @@ def seed_project(
 ) -> SeedResult:
     plan = plan_seed(record, approval, trusted)
     claims = plan.approved + plan.provisional
-    existing, active_by_key = _existing_claims(store, plan.project_id, trusted)
+    existing, active_by_key, unresolved = _existing_claims(store, plan.project_id, trusted)
     conflicts = tuple(
         f"active claim conflicts: {claim.claim_key}"
         for claim in claims
         if claim.claim_id not in existing
-        and any(statement != claim.statement for statement in active_by_key.get(claim.claim_key, ()))
+        and (
+            claim.claim_key in unresolved
+            or any(statement != claim.statement for statement in active_by_key.get(claim.claim_key, ()))
+        )
     )
     if conflicts:
         raise SeedConflictError(conflicts)
