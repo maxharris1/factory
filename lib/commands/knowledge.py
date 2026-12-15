@@ -59,6 +59,7 @@ from lib.knowledge_store import (
     _claim_columns,
     _claim_payload,
     _immediate_transaction,
+    _iso,
     _tuple_to_claim,
     claim_fingerprint,
     schema_version,
@@ -1140,10 +1141,6 @@ def _scoped(args: argparse.Namespace, config: OrchConfig) -> ScopedKnowledgeQuer
     )
 
 
-def _iso(value: datetime | None) -> str | None:
-    return None if value is None else value.isoformat()
-
-
 def _inspection_payload(result: InspectionResult) -> dict[str, object]:
     claims = []
     for item in sorted(result.claims, key=lambda inspection: inspection.claim.claim_id):
@@ -1164,7 +1161,7 @@ def _inspection_payload(result: InspectionResult) -> dict[str, object]:
                 "overridden_claim_ids": sorted(why.overridden_claim_ids),
                 "supersedes": list(why.supersedes),
                 "freshness": why.freshness,
-                "expires_at": _iso(why.expires_at),
+                "expires_at": None if why.expires_at is None else _iso(why.expires_at),
                 "evaluated_at": _iso(why.evaluated_at),
                 "conflicts": sorted(why.conflicts),
                 "revision_anchor": why.revision_anchor,
