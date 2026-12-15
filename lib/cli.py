@@ -318,10 +318,10 @@ project apply --state DIR --approver LOGIN --digest SHA256 [--rehearse DIR]
   without --rehearse it exits 2 before reading anything. With --rehearse it
   re-validates the manifest against orch.yml and writes the repository,
   files, labels and staged registration under the rehearsal directory, then
-  records approval and apply in DIR/progress.json unless it changed during
-  the rehearsal (a stale-plan halt). Exits 0 on success, 1 on findings or a
-  provisioning halt (writing nothing to progress.json), and 2 on usage,
-  configuration or I/O errors.
+  records approval and apply in DIR/progress.json. It holds DIR's lock from
+  reading the plan to recording it, so a concurrent plan waits and then fails.
+  Exits 0 on success, 1 on findings or a provisioning halt (writing nothing to
+  progress.json), and 2 on usage, configuration or I/O errors.
 
 knowledge inspect --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
                   [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]

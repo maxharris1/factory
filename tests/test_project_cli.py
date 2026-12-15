@@ -2,6 +2,7 @@ import json
 import socket
 import stat
 import subprocess
+import threading
 from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
@@ -824,27 +825,36 @@ def test_apply_rehearses_create_into_local_directory(project, capsys):
     assert "approval" not in replanned and "apply" not in replanned
 
 
-def test_apply_never_overwrites_a_plan_saved_during_rehearsal(project, capsys, monkeypatch):
+def test_apply_serializes_rehearsal_against_replanning(project, capsys, monkeypatch):
     progress, _, _ = _ready_progress(INTAKE_MANIFEST)
     digest = progress["plan"]["digest"]
     real_apply = project_commands.apply_plan
+    replan_codes: list[int] = []
+    replan = threading.Thread(target=lambda: replan_codes.append(cli.main([
+        "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
+        "--visibility", "public", "--create-owner", "acme", "--features-dir", "features",
+    ])))
+    blocked: list[bool] = []
 
     def replan_midway(*args):
-        result = real_apply(*args)
-        assert cli.main([
-            "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
-            "--visibility", "public", "--create-owner", "acme", "--features-dir", "features",
-        ]) == 0
-        return result
+        replan.start()
+        replan.join(timeout=0.5)
+        blocked.append(replan.is_alive())
+        return real_apply(*args)
 
     monkeypatch.setattr(project_commands, "apply_plan", replan_midway)
     capsys.readouterr()
-    assert cli.main(_apply_args(digest, "--rehearse", "rehearsal")) == 1
-    assert "halted: stale-plan" in capsys.readouterr().err
+    code = cli.main(_apply_args(digest, "--rehearse", "rehearsal"))
+    replan.join(timeout=10)
+    assert blocked == [True]
+    assert code == 0
+    assert replan_codes == [2]
+    assert "changed while planning" in capsys.readouterr().err
     saved = json.loads(PROGRESS.read_text())
-    assert saved["plan"]["request"]["visibility"] == "public"
-    assert saved["plan"]["digest"] != digest
-    assert "approval" not in saved and "apply" not in saved
+    assert saved["plan"]["digest"] == digest
+    assert saved["apply"]["digest"] == digest
+    marker = json.loads((project / "rehearsal" / "acme" / "book-vote" / "repo.json").read_text())["marker"]
+    assert marker["plan_digest"] == digest
 
 
 def test_apply_halts_on_pinned_id_before_creating_rehearsal_repo(project, capsys):

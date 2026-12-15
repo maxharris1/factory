@@ -665,7 +665,12 @@ def _apply(args: argparse.Namespace) -> int:
     if args.rehearse is None:
         print("orch project apply: live provisioning is not available; rehearse with --rehearse DIR", file=sys.stderr)
         return 2
-    progress, raw_progress = _read_progress(args.state)
+    with _locked(args.state):
+        return _apply_locked(args)
+
+
+def _apply_locked(args: argparse.Namespace) -> int:
+    progress = _load_progress(args.state)
     plan, request = _recorded_plan(progress)
     manifest_entry = progress["manifest"]
     try:
@@ -699,8 +704,7 @@ def _apply(args: argparse.Namespace) -> int:
             "digest": plan.digest,
         }
         updated = {**progress, "approval": asdict(approval), "apply": apply_record}
-        if not _save_progress(path, json.dumps(updated, indent=2, sort_keys=True) + "\n", expected=raw_progress):
-            raise ProvisionHaltError("stale-plan")
+        _write_atomic(path, json.dumps(updated, indent=2, sort_keys=True) + "\n")
     except ProvisionHaltError as exc:
         print(f"orch project apply: halted: {exc.code}", file=sys.stderr)
         return 1
