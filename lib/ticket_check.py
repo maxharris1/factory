@@ -302,6 +302,7 @@ _COORDINATED_OBJECT = re.compile(
     r"raises?|matches?|must|should|will|can|cannot|may)\b))[^.;!?]*",
     re.IGNORECASE,
 )
+_RELATIVE_CLAUSE = re.compile(r"\b(?:that|which|who|whose)\b[^.;!?]*", re.IGNORECASE)
 _DATA_ASSERTION = re.compile(
     r"\b(?:logs?|records?|payloads?|responses?|json|output|stdout|stderr|events?|traces?)(?:\s+entr(?:y|ies))?\s+"
     rf"{_UI_DISPLAY_VERB.pattern}.*?(?=[.;!?](?:\s|$)|,\s+(?:(?:and|but|while|then)\b|"
@@ -1277,7 +1278,8 @@ def _visible_reqs(criterion: str, reqs: tuple[str, ...]) -> tuple[str, ...]:
     for tag in _REQ_TAG_GROUP.finditer(criterion):
         segment = criterion[start:tag.start()]
         previous_visible = bool(_ui_evidence(segment)) or (
-            previous_visible and _COORDINATED_OBJECT.fullmatch(_INLINE_CODE.sub(" x ", segment)) is not None
+            previous_visible
+            and _COORDINATED_OBJECT.fullmatch(_RELATIVE_CLAUSE.sub("", _INLINE_CODE.sub(" x ", segment))) is not None
         )
         if previous_visible:
             visible.update(req for ids, _ in _extract_req_tags(tag.group(0))[0] for req in ids)

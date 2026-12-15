@@ -2363,6 +2363,31 @@ def _split_child(criterion: str) -> str:
             _pairing_draft(
                 _LIVE_REASON,
                 "review: The run page shows a message (req: reason, proof: page-test) "
+                "and a Retry button that is disabled (req: retry, proof: page-retry).",
+            ),
+            (_RUN,), "ac-2", ("retry",),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test), "
+                "a Retry link, which opens the log (req: retry, proof: page-retry) "
+                "and a Cancel button whose label is greyed out (req: cancel, proof: page-cancel).",
+            ),
+            (_RUN,), "ac-2", ("retry", "cancel"),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and `GET /api/runs/7/media` returns a list that is empty (req: no-media, proof: api-test).",
+            ),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
                 "and the rendered HTML contains no Retry button (req: no-retry, proof: html-test).",
             ),
             (_RUN,), None, (),
@@ -2386,6 +2411,7 @@ def _split_child(criterion: str) -> str:
         "matching-live-proof", "default-owned-match", "server-half-of-covered-claim", "server-assertion",
         "rendered-html", "file-policy", "unrelated-req", "untagged-scenario", "unmatched-visible-half",
         "shared-display-verb", "shared-display-verb-list", "shared-page-context",
+        "relative-clause-object", "relative-clause-list", "relative-clause-in-server-assertion",
         "coordinated-html-assertion", "coordinated-server-assertion",
         "missing-from-feature-map", "unbound-journey", "split-sibling-part",
     ],
