@@ -3944,6 +3944,7 @@ def test_worker_service_replay_root(tmp_path: Path, replay_root: Path, mode: str
     assert any("stalled at checkpoint-without-bundle;" in line for line in lab.logs)
     assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
     lab.worker.stream_activity()
+    assert lab.storage.fetched.count(live_key("s-1.json")) == 1
     assert lane_telemetry(lab) == []
     assert [path.relative_to(default) for path in default.rglob("*")] == [Path("qa")]
     assert stat.S_IMODE((default / "qa").stat().st_mode) == 0o750
@@ -3976,6 +3977,26 @@ def test_private_progress_beside_healthy_lane(tmp_path: Path, replay_root: Path)
     lab.worker.stream_activity()
     assert lane_telemetry(lab) == []
     assert [path.relative_to(replay_root) for path in replay_root.rglob("*")] == [Path("qa")]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+def test_private_checkpoint_first_seen_at_timeout_is_read_once(tmp_path: Path, replay_root: Path) -> None:
+    from tests.test_qa_cloud_checkpoints import live_key, note
+
+    replay_root.parent.chmod(0o700)
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.tick()
+    lab.storage.objects[live_key("s-1.json")] = note("s-1", "private session")
+    _poll_at(lab, start + 300)
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    assert any("stalled at checkpoint-without-bundle;" in line for line in lab.logs)
+    lab.worker.stream_activity()
+    assert lab.storage.fetched.count(live_key("s-1.json")) == 1
+    assert lane_telemetry(lab) == []
 
 
 def test_lane_activity_is_appended_once_across_ticks_and_a_restart(tmp_path: Path, replay_root: Path) -> None:

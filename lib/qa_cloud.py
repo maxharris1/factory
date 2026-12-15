@@ -1903,8 +1903,11 @@ class QaWorker:
                 if target.refused is not None or not target.shared_root:
                     return
                 if self._progress_only():
-                    observed = row.lane_id in self._checkpointed
-                    results[row.lane_id] = Milestone.CHECKPOINT if observed else self._live_stage(row, repo)
+                    if not self._checkpoint_seen(row) and self._live_stage(row, repo) != Milestone.CHECKPOINT:
+                        results[row.lane_id] = Milestone.RUNNER_ACCEPTED
+                        return
+                    self._checkpointed.add(row.lane_id)
+                    results[row.lane_id] = Milestone.CHECKPOINT
                     return
                 with self._stream_lock:
                     current = self._streams.get(row.lane_id)
@@ -2093,8 +2096,23 @@ class QaWorker:
                 _upsert_lane_telemetry(connection, row, repo, replay, self.queue.now())
         return times, True
 
-    def _poll_progress(self, row: LaneRow, repo: str) -> bool:
+    def _checkpoint_seen(self, row: LaneRow) -> bool:
         if row.lane_id in self._checkpointed:
+            return True
+        recorder = self.progress
+        if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
+            return False
+        try:
+            saved = recorder.load(Attempt(row.lane_id, row.run_id, row.attempt, row.runner))
+        except Exception:
+            return False
+        if saved.reached is None or saved.reached < Milestone.CHECKPOINT:
+            return False
+        self._checkpointed.add(row.lane_id)
+        return True
+
+    def _poll_progress(self, row: LaneRow, repo: str) -> bool:
+        if self._checkpoint_seen(row):
             return True
         try:
             milestone = self._live_stage(row, repo)
