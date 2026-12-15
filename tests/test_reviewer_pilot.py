@@ -1,16 +1,20 @@
 import hashlib
 import json
+import sqlite3
 import stat
 import subprocess
 import sys
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from lib import review_worker, reviewer_pilot
+from lib.eval_prompt_cost import ProviderUsage
 from lib.experiment_shadow import ModelDescriptor
 from lib.experiment_spec import AssignmentSubject, assign_experiment, parse_experiment_spec
+from lib.reviewer_trial import Assessment, ReviewAdapter
 from scripts import reviewer_pilot as cli
 from scripts.route_trial_report import parse_spec
 from tests.test_experiment_spec import _valid_mapping
@@ -179,3 +183,234 @@ def test_prepare_worker_only_returns_pinned_config_without_calls(tmp_path, spec,
     (directory / "plan.json").write_text("{}")
     with pytest.raises(PermissionError, match="plan"):
         plan.prepare_worker(**kwargs)
+
+
+def _adapter(review, harness="claude"):
+    model = "claude-opus-4-6" if harness == "claude" else "gpt-5"
+    return ReviewAdapter(harness, ModelDescriptor(model), review, max_cost_usd=0.5, reviewed=True, isolated=True)
+
+
+def _events(tmp_path):
+    return [json.loads(line) for line in (tmp_path / "pilot" / "ledger.jsonl").read_bytes().splitlines()]
+
+
+def _run(inputs, capsys, *adapters, flags=("--launch", "--spare-capacity")):
+    assert cli.main(["run", *inputs, *flags], adapters=adapters) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_seeded_run_reserves_before_review_and_replay_cannot_spend_twice(tmp_path, inputs, capsys, monkeypatch):
+    assert cli.main(inputs) == 0
+    preview = json.loads(capsys.readouterr().out)
+    selected, = [row for row in preview["cases"] if row["action"] == "would-run"]
+    snapshot = (tmp_path / "snapshot.db").read_bytes()
+    calls = []
+
+    def review(request):
+        calls.append((_events(tmp_path)[-1], hashlib.sha256(request.payload.encode()).hexdigest()))
+        return Assessment(request.model_id, "block", cost_usd=0.12, usage=ProviderUsage(100, 20, 10))
+
+    from lib.github_actions import GitHubReviewActions
+    from lib.queue import SQLiteJobQueue
+
+    for owner, method in ((GitHubReviewActions, "post_issue_comment"), (GitHubReviewActions, "merge"),
+                          (SQLiteJobQueue, "enqueue")):
+        monkeypatch.setattr(owner, method, lambda *a, **kw: pytest.fail("unexpected delivery"))
+    result = _run(inputs, capsys, _adapter(review))
+    assert result["skips"] == {"not_sampled": 1, "sibling-allocation": 1}
+    assert result["spent_usd"] == 0.12 and result["completed"] == 1
+    assert "block" not in json.dumps(result)
+    reservation, digest = calls[0]
+    assert reservation["event"] == "reserve" and reservation["case_id"] == selected["case_id"]
+    assert digest == selected["input_sha256"]
+    ledger = tmp_path / "pilot" / "ledger.jsonl"
+    assert stat.S_IMODE(ledger.stat().st_mode) == 0o600
+    settled = _events(tmp_path)[-1]
+    assert settled["event"] == "settle" and settled["record"]["verdict"] == "block"
+    assert settled["record"]["usage"]["tokens_out"] == 10
+    assert "Price item" not in ledger.read_text()
+    again = _run(inputs, capsys, _adapter(review))
+    assert again["skips"]["duplicate_case"] == 1 and again["spent_usd"] == 0.12
+    assert len(calls) == 1 and (tmp_path / "snapshot.db").read_bytes() == snapshot
+
+
+def _pin_pair(tmp_path, inputs, spec, capsys, **limits):
+    shadow = spec["shadow_experiment"]
+    shadow["sample_rule"]["salt"] = "pilot-14"
+    shadow["limits"].update(limits)
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    assert cli.main(inputs) == 0
+    assert json.loads(capsys.readouterr().out)["selected"] == 2
+
+
+def test_refuses_before_launch_and_honors_actual_primary(tmp_path, spec, inputs, capsys):
+    with closing(sqlite3.connect(tmp_path / "snapshot.db")) as db, db:
+        db.execute("UPDATE job_exposure SET harness='claude' WHERE job_id='9-review-1'")
+    _pin_pair(tmp_path, inputs, spec, capsys)
+    calls = []
+
+    def review(request):
+        calls.append(request.model_id)
+        return Assessment(request.model_id, "approve", cost_usd=0)
+
+    adapters = [_adapter(review, name) for name in ("claude", "codex")]
+    for flags, reason in [(("--launch",), "no_spare_capacity"), (("--spare-capacity",), "launch_required")]:
+        result = _run(inputs, capsys, *adapters, flags=flags)
+        assert result["skips"][reason] == 2
+    assert _run(inputs, capsys, replace(adapters[0], isolated=False))["skips"]["isolation_required"] == 2
+    assert not calls
+    assert _run(inputs, capsys, *adapters)["completed"] == 2
+    assert sorted(calls) == ["claude-opus-4-6", "gpt-5"]
+
+
+@pytest.mark.parametrize("answer,category", [
+    (TimeoutError(), "incomplete"), (InterruptedError(), "incomplete"),
+    (OSError("private error"), "failed"), (None, "completed"),
+])
+def test_exhaustion_counts_unknown_cost_at_ceiling_across_runs(tmp_path, spec, inputs, capsys, answer, category):
+    _pin_pair(tmp_path, inputs, spec, capsys, max_budget_usd=0.5)
+    calls = []
+
+    def review(request):
+        calls.append(request.model_id)
+        if answer:
+            raise answer
+        return Assessment(request.model_id, "block")
+
+    for _ in range(2):
+        result = _run(inputs, capsys, _adapter(review))
+        assert result[category] == 1 and result["spent_usd"] == 0.5
+        assert result["skips"]["budget_exhausted:max_budget_usd"] == 1
+    assert len(calls) == 1
+    assert "private error" not in str(_events(tmp_path))
+
+
+def test_breach_stops_remaining_reviews_and_survives_restart(tmp_path, spec, inputs, capsys):
+    _pin_pair(tmp_path, inputs, spec, capsys)
+    calls = []
+
+    def overrun(request):
+        calls.append(request.model_id)
+        return Assessment(request.model_id, "approve", cost_usd=0.51)
+
+    for _ in range(2):
+        result = _run(inputs, capsys, _adapter(overrun))
+        assert result["stopped"] and result["failed"] == 1 and result["spent_usd"] == 0.51
+    assert len(calls) == 1
+    assert _events(tmp_path)[-1]["event"] == "stop"
+
+
+def test_process_crash_leaves_a_charged_reservation(tmp_path, spec, inputs, capsys):
+    _pin_pair(tmp_path, inputs, spec, capsys, max_budget_usd=0.5)
+    crash = """
+import os
+from tests.test_reviewer_pilot import _adapter, cli
+cli.main(adapters=(_adapter(lambda request: os._exit(73)),))
+"""
+    child = subprocess.run([sys.executable, "-c", crash, "run", *inputs, "--launch", "--spare-capacity"])
+    assert child.returncode == 73
+    assert _events(tmp_path)[-1]["event"] == "reserve"
+    result = _run(inputs, capsys, _adapter(lambda request: pytest.fail("spent twice")))
+    assert result["incomplete"] == 1 and result["spent_usd"] == 0.5
+    assert result["skips"] == {"duplicate_case": 1, "budget_exhausted:max_budget_usd": 1, "sibling-allocation": 1}
+
+
+def test_disposable_workers_hold_the_ledger_lock_through_teardown(tmp_path, spec, inputs, capsys, monkeypatch):
+    from tests.test_review_worker import _stream_lines
+
+    _pin_pair(tmp_path, inputs, spec, capsys, max_budget_usd=0.6)
+    directories = []
+    response = "\n".join(_stream_lines("claude", "claude-opus-4-6", cost_usd=0.1))
+    worker = """
+import fcntl, sys
+assert "Price item" in sys.stdin.read()
+with open(sys.argv[1], "rb") as stream:
+    try:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(sys.argv[2])
+    else:
+        sys.exit("ledger was unlocked during review")
+"""
+
+    def disposable(argv, *, cwd, prompt, **kwargs):
+        if "--help" in argv:
+            return " ".join(review_worker.REQUIRED_FLAGS["claude"].values()).encode()
+        assert prompt.startswith(review_worker.build_review_prompt(""))
+        assert not any(path.exists() for path in directories)
+        directories.append(Path(cwd))
+        return subprocess.check_output(
+            [sys.executable, "-I", "-S", "-c", worker, tmp_path / "pilot" / "ledger.jsonl", response],
+            cwd=cwd, input=prompt.encode(), env={},
+        )
+
+    monkeypatch.setattr(review_worker, "_run_worker", disposable)
+    config = review_worker.ReviewWorkerConfig(
+        "claude", ModelDescriptor("claude-opus-4-6"), max_cost_usd=0.5, reviewed=True, isolated=True,
+    )
+    built = review_worker.build_review_adapter(config)
+    assert not built.refused
+    result = _run(inputs, capsys, built.adapter)
+    assert result["completed"] == 2 and result["spent_usd"] == 0.2
+    assert len(set(directories)) == 2 and not any(path.exists() for path in directories)
+
+
+def test_thousand_subjects_run_only_the_seeded_sample_once(tmp_path, spec, inputs, capsys, monkeypatch):
+    from tests.test_eval_review_inputs import _candidate
+
+    shadow = spec["shadow_experiment"]
+    shadow["limits"].update(max_units=1000, max_shadow_samples=1000)
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    candidates = {f"{PROJECT}#{i}": _candidate(str(i), opted_in=True) for i in range(1000)}
+    monkeypatch.setattr(reviewer_pilot.review_cohort, "_resolve", lambda *args: candidates.copy())
+    monkeypatch.setattr(reviewer_pilot, "_primaries", lambda *args: dict.fromkeys(candidates, "codex"))
+    assert cli.main(inputs) == 0
+    preview = json.loads(capsys.readouterr().out)
+    selected = [row["case_id"] for row in preview["cases"] if row["action"] == "would-run"]
+    experiment = parse_experiment_spec(shadow)
+    assert len(selected) == sum(assign_experiment(experiment, c.subject).assigned for c in candidates.values()) == 213
+    adapter = _adapter(lambda request: Assessment(request.model_id, "approve", cost_usd=0.01))
+    result = _run(inputs, capsys, adapter)
+    assert result["completed"] == 213 and result["skips"] == {"not_sampled": 787}
+    assert _run(inputs, capsys, adapter)["skips"]["duplicate_case"] == 213
+    assert [e["case_id"] for e in _events(tmp_path) if e["event"] == "settle"] == selected
+
+
+def test_rejects_changed_sample_or_broken_ledger_before_retry(tmp_path, spec, inputs, capsys, recorded):
+    _pin_pair(tmp_path, inputs, spec, capsys)
+    history = tmp_path / "history.jsonl"
+    original = history.read_bytes()
+    recorded[2]["opted_in"] = False
+    history.write_text("".join(json.dumps(row) + "\n" for row in recorded))
+    worker = _adapter(lambda request: pytest.fail("unexpected launch"))
+    with pytest.raises(SystemExit):
+        _run(inputs, capsys, worker)
+    assert "ledger does not match" in capsys.readouterr().err
+    history.write_bytes(original)
+    with (tmp_path / "pilot" / "ledger.jsonl").open("ab") as stream:
+        stream.write(b'{"event":"reserve"}\n')
+    with pytest.raises(SystemExit):
+        _run(inputs, capsys, worker)
+    assert "invalid ledger" in capsys.readouterr().err
+
+
+def test_unavailable_worker_releases_without_using_sample_limit(tmp_path, spec, inputs, capsys):
+    _pin_pair(tmp_path, inputs, spec, capsys, max_shadow_samples=1)
+    adapter = _adapter(lambda request: pytest.fail("unavailable worker launched"))
+    result = _run(inputs, capsys, replace(adapter, model=replace(adapter.model, available=False)))
+    assert result["spent_usd"] == 0 and result["skips"]["model_unavailable"] == 2
+    assert [row["event"] for row in _events(tmp_path)] == ["pin", "reserve", "release", "reserve", "release"]
+
+
+def test_capacity_is_checked_per_case_and_sample_limit_survives_restart(tmp_path, inputs, spec, capsys):
+    _pin_pair(tmp_path, inputs, spec, capsys, max_shadow_samples=1)
+    capacity = iter([False, True])
+    worker = _adapter(lambda request: Assessment(request.model_id, "approve", cost_usd=0))
+    first = reviewer_pilot.run(
+        parse_spec(spec), directory=tmp_path / "pilot", db=tmp_path / "snapshot.db",
+        history=tmp_path / "history.jsonl", checkout=tmp_path / "checkout", max_cost_usd=0.5,
+        adapters=(worker,), launch=True, capacity=lambda: next(capacity),
+    )
+    assert first["skips"]["no_spare_capacity"] == 1 and first["completed"] == 1
+    again = _run(inputs, capsys, worker)
+    assert again["skips"]["budget_exhausted:max_shadow_samples"] == 1 and again["completed"] == 1
