@@ -13,12 +13,15 @@ configured runner, so it is still listed among the eligible fallbacks.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
 
+from lib.factory_md import QA_ALLOCATION_MAX_REVISION as MAX_REVISION
 from lib.factory_md import QA_RUNNERS, QaAllocation, QaConfig, QaRunner
 from lib.load import is_strict_int
+from lib.types import ticket_id
 
 POLICY_SCHEME = "qa-alloc/v1"
 MAX_UNIT_LENGTH = 200
@@ -68,9 +71,7 @@ def assignment_unit(repo: str, ticket: str) -> str:
         raise ValueError(f"invalid repo slug {repo!r}")
     if not isinstance(ticket, str) or _CONTROL.search(ticket) is not None:
         raise ValueError("ticket must be a string without control characters")
-    ticket_norm = ticket.strip()
-    if not ticket_norm or any(ch.isspace() for ch in ticket_norm):
-        raise ValueError("ticket must be a non-empty token without whitespace")
+    ticket_norm = ticket_id(ticket.strip())
     unit = f"{repo_norm}#{ticket_norm}"
     if len(unit) > MAX_UNIT_LENGTH:
         raise ValueError(f"assignment unit exceeds {MAX_UNIT_LENGTH} characters")
@@ -80,8 +81,8 @@ def assignment_unit(repo: str, ticket: str) -> str:
 def _canonical_weights(
     allocation: QaAllocation, configured: set[str] | None = None
 ) -> tuple[tuple[str, int], ...]:
-    if not is_strict_int(allocation.revision) or allocation.revision < 1:
-        raise ValueError("qa.allocation.revision must be a positive integer")
+    if not is_strict_int(allocation.revision) or not 1 <= allocation.revision <= MAX_REVISION:
+        raise ValueError(f"qa.allocation.revision must be an integer from 1 to {MAX_REVISION}")
     if not allocation.weights:
         raise ValueError("qa.allocation.weights must be non-empty")
     by_runner: dict[str, int] = {}
@@ -159,7 +160,7 @@ def decide_qa_runner(
     selected = _draw_runner(version, unit, canonical)
     assignment_id = hashlib.sha256(f"{version}\x1f{unit}".encode("utf-8")).hexdigest()[:16]
     target = by_name[selected]
-    return QaRunnerDecision(
+    decision = QaRunnerDecision(
         selected=selected,
         unit=unit,
         revision=qa.allocation.revision,
@@ -170,3 +171,6 @@ def decide_qa_runner(
         model=target.model,
         fallbacks=tuple(runner for runner in eligible if runner.name != selected),
     )
+    if len(json.dumps(decision.record())) > MAX_RECORD_LENGTH:
+        raise ValueError(f"assignment record exceeds {MAX_RECORD_LENGTH} characters")
+    return decision

@@ -266,6 +266,7 @@ TRUST_KEYS = ("hold", "ship", "finish_line", "builder", "reviewer", "ci", "qa", 
 _FEEDER_KEYS = {"max_holders_per_path", "exclusive_paths", "required_checks"}
 DEFAULT_MAX_HOLDERS_PER_PATH = 2
 QA_RUNNERS = ("claude-cloud", "cursor-cloud", "local-docker")
+QA_ALLOCATION_MAX_REVISION = 10**9
 QA_GATES = ("report", "block")
 QA_PROFILES = ("full-stack", "supabase", "none")
 QA_VIDEO = ("multi-step", "always", "never")
@@ -1440,7 +1441,7 @@ def _qa_allocation(
     if revision is None:
         problems.append(Finding("error", "missing required field 'qa.allocation.revision'"))
     else:
-        revision = _qa_int(revision, "qa.allocation.revision", 1, None, 0, problems)
+        revision = _qa_int(revision, "qa.allocation.revision", 1, QA_ALLOCATION_MAX_REVISION, 0, problems)
     weights = _qa_weights(value, listed, problems, unknown)
     if any(item.severity == "error" for item in problems[start:]):
         return None

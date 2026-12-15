@@ -11,6 +11,7 @@ import yaml
 from lib.factory_md import QaAllocation, QaConfig, QaLane, QaRunner, parse_factory_md
 from lib.qa_runner_policy import (
     MAX_RECORD_LENGTH,
+    MAX_REVISION,
     MAX_TOKEN_LENGTH,
     MAX_UNIT_LENGTH,
     POLICY_SCHEME,
@@ -462,3 +463,58 @@ def test_record_stays_bounded_at_maximum_field_lengths() -> None:
     assert decision is not None
     assert len(decision.unit) == MAX_UNIT_LENGTH
     assert len(json.dumps(decision.record())) <= MAX_RECORD_LENGTH
+
+
+def _two_runner_qa(revision: int, token: str = "qa") -> QaConfig:
+    return QaConfig(
+        runners=(
+            QaRunner(name="claude-cloud", environment=token, model=token),
+            QaRunner(name="cursor-cloud", environment=token, model=token),
+        ),
+        lane=QaLane(boot="echo boot", base_url="http://127.0.0.1:8080"),
+        profile="none",
+        allocation=QaAllocation(revision=revision, weights=(("claude-cloud", 1), ("cursor-cloud", 1))),
+    )
+
+
+@pytest.mark.parametrize("revision", [MAX_REVISION + 1, 10**200])
+def test_revision_above_the_bound_is_refused(revision: int) -> None:
+    qa = _two_runner_qa(revision)
+    with pytest.raises(ValueError, match="revision"):
+        decide_qa_runner(qa, CORPUS_REPO, "1")
+    with pytest.raises(ValueError, match="revision"):
+        policy_version(qa.allocation)
+
+
+def test_record_at_the_revision_bound_fits_the_serialized_limit() -> None:
+    qa = _two_runner_qa(MAX_REVISION, token="t" * MAX_TOKEN_LENGTH)
+    ticket = "9" * (MAX_UNIT_LENGTH - len(CORPUS_REPO) - 1)
+    decision = decide_qa_runner(qa, CORPUS_REPO, ticket)
+    assert decision is not None
+    assert len(json.dumps(decision.record())) <= MAX_RECORD_LENGTH
+
+
+@pytest.mark.parametrize(
+    "ticket",
+    ["https://example.org", "0", "01", "ABC-0", "abc_1", "-1", "ABC-", "5919?x=1", "a/b", "#1"],
+)
+def test_ticket_outside_the_ticket_id_format_is_refused(ticket: str) -> None:
+    with pytest.raises(ValueError):
+        assignment_unit(CORPUS_REPO, ticket)
+    with pytest.raises(ValueError):
+        decide_qa_runner(_two_runner_qa(1), CORPUS_REPO, ticket)
+
+
+@pytest.mark.parametrize("ticket", ["5919", "ENG-42", "ab1-7"])
+def test_ticket_in_the_ticket_id_format_is_accepted(ticket: str) -> None:
+    assert assignment_unit(CORPUS_REPO, ticket) == f"{CORPUS_REPO}#{ticket}"
+
+
+def test_record_over_the_serialized_limit_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    import lib.qa_runner_policy as policy
+
+    qa = _two_runner_qa(1)
+    record = decide_qa_runner(qa, CORPUS_REPO, "1").record()
+    monkeypatch.setattr(policy, "MAX_RECORD_LENGTH", len(json.dumps(record)) - 1)
+    with pytest.raises(ValueError, match="record exceeds"):
+        decide_qa_runner(qa, CORPUS_REPO, "1")
