@@ -53,6 +53,13 @@ class Snapshot:
                         " (?, ?, 'qa-job', 1, 'head', 1, '[]', ?, 'base', 'codex', 'reported', ?, ?)",
                         f"{run_id}-{lane_attempt}", run_id, head, lane_attempt, T0 + start)
 
+    def lane(self, run_id, slice, start, finish, *, head=H1):
+        self._write("INSERT INTO qa_lanes (lane_id, run_id, job_id, slice, kind, lane_no, scenarios, commit_sha,"
+                    " base_commit, runner, state, attempt, started_at, finished_at) VALUES"
+                    " (?, ?, 'qa-job', ?, 'head', ?, '[]', ?, 'base', 'codex', 'reported', 1, ?, ?)",
+                    f"{run_id}-s{slice}", run_id, slice, slice, head, T0 + start,
+                    None if finish is None else T0 + finish)
+
     def job(self, job_id, comment, created, finished, *, action, recipient, repo=PROJECT, ticket="7",
             head=H1, attempt=1, timeout=3600):
         self._write("INSERT INTO jobs (id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,"
@@ -431,8 +438,10 @@ def test_what_if_unchanged_is_observed_and_waits_recover_only_qa_only_time(snap)
     assert reviews["r"]["dispatch"]["unchanged"] == T0 + 3000
     assert _lower(what_if, "recovered_seconds") == {"unchanged": 0, "5m": 2700, "10m": 2400, "20m": 1800}
     assert _lower(what_if, "credited_results") == {"unchanged": 1, "5m": 0, "10m": 0, "20m": 0}
-    assert _lower(what_if, "superseded_results") == {"unchanged": 0, "5m": 1, "10m": 1, "20m": 1}
-    assert _lower(what_if, "duplicated_qa_seconds") == {"unchanged": 0, "5m": 2700, "10m": 2400, "20m": 1800}
+    assert _lower(what_if, "supersession_unknown") == {"unchanged": 0, "5m": 1, "10m": 1, "20m": 1}
+    assert _lower(what_if, "superseded_results") == {"unchanged": 0, "5m": 0, "10m": 0, "20m": 0}
+    assert _lower(what_if, "estimated_duplicated_run_seconds") == {
+        "unchanged": 0, "5m": 2700, "10m": 2400, "20m": 1800}
     assert what_if["5m"]["upper"] == what_if["5m"]["lower"]
 
 
@@ -465,7 +474,7 @@ def test_what_if_late_product_fail_is_a_delayed_finding_and_rerun_risk(snap):
 
     assert _lower(what_if, "delayed_findings") == {"unchanged": 0, "5m": 1, "10m": 1, "20m": 0}
     assert _lower(what_if, "rerun_risks") == {"unchanged": 0, "5m": 1, "10m": 1, "20m": 0}
-    assert _lower(what_if, "superseded_results") == {"unchanged": 0, "5m": 1, "10m": 1, "20m": 0}
+    assert _lower(what_if, "late_results") == {"unchanged": 0, "5m": 2, "10m": 2, "20m": 0}
 
 
 def test_what_if_rejected_head_qa_never_credits_the_newer_head(snap):
@@ -523,3 +532,70 @@ def test_what_if_reports_sample_coverage_and_bounds(snap):
     bounds = without_slots["5m"]
     assert (bounds["lower"]["recovered_seconds"], bounds["upper"]["recovered_seconds"]) == (0, 2700)
     assert _what_if(snap)[0]["5m"]["lower"]["recovered_seconds"] == 2700
+
+
+@pytest.mark.parametrize("unknown_reason", ["no-slots", "unplaced-worker", "timed-out-qa"])
+def test_what_if_known_blocker_holds_both_bounds_when_capacity_or_qa_is_unknown(snap, unknown_reason):
+    snap.verdict("r", handled=1200)
+    snap.qa("q", start=-60, finish=900, result="PASS")
+    snap.ci("ci", 0, 1200)
+    snap.fix("f", "r", created=1200)
+    slots = None
+    if unknown_reason != "no-slots":
+        slots = {"claude": 1}
+    if unknown_reason == "unplaced-worker":
+        snap.worker("w", -100, None, 1300)
+    if unknown_reason == "timed-out-qa":
+        snap.job("qa-job", "ready", -60, 900, action="qa", recipient="qa", timeout=300)
+
+    result = eval_qa_fix_wait.collect(snap.path, PROJECT, SINCE, UNTIL, slots=slots)
+
+    assert result["partition"]["other_blocker"] == 900
+    assert all(result["reviews"][0]["dispatch"][wait][bound] == T0 + 1200
+               for wait in ("5m", "10m", "20m") for bound in ("lower", "upper"))
+
+
+def _placed_fix(snap, created, placed, finished):
+    snap.fix("f", "r", created=created, finished=finished)
+    snap._write("CREATE TABLE IF NOT EXISTS account_placements"
+                " (job_id TEXT, account TEXT, harness TEXT, device TEXT, placed_at REAL)")
+    snap._write("INSERT INTO account_placements VALUES ('f', 'account', 'claude', 'mac', ?)", T0 + placed)
+
+
+@pytest.mark.parametrize(("next_head", "unchanged", "moved"), [
+    (1300, (1, 0, 0), (1, 0, 0)),
+    (700, (1, 0, 0), (1, 1, 0)),
+    (None, (1, 0, 1), (1, 0, 1)),
+])
+def test_what_if_superseded_only_after_the_next_head_and_unknown_without_one(snap, next_head, unchanged, moved):
+    snap.verdict("r")
+    snap.qa("q", start=0, finish=650, result="PASS")
+    snap.job("qa-job", "ready", 0, 650, action="qa", recipient="qa", timeout=600)
+    _placed_fix(snap, 600, 1000, 1200)
+    if next_head is not None:
+        snap.qa("next", head=H2, start=next_head, finish=next_head + 100, result="PASS")
+
+    what_if, reviews = _what_if(snap)
+
+    assert reviews["r"]["dispatch"]["5m"]["lower"] == T0 + 300
+    keys = ("late_results", "superseded_results", "supersession_unknown")
+    assert tuple(what_if["unchanged"][key] for key in keys) == unchanged
+    assert tuple(what_if["5m"]["lower"][key] for key in keys) == moved
+
+
+@pytest.mark.parametrize(("slices", "measured"), [(1, 600), (2, 1200)])
+def test_what_if_duplicated_cost_sums_recorded_lane_time(snap, slices, measured):
+    snap.verdict("r")
+    snap.qa("q", start=-60, finish=900, result="PASS")
+    for slice in range(1, slices + 1):
+        snap.lane("q", slice, -60, 900)
+    snap.fix("f", "r", created=900)
+    snap.verdict("bare", ticket="8")
+    snap.qa("no-lanes", ticket="8", start=-60, finish=900, result="PASS")
+    snap.fix("f8", "bare", created=900, ticket="8")
+
+    what_if, _ = _what_if(snap)
+
+    assert what_if["5m"]["lower"]["duplicated_lane_seconds"] == measured
+    assert what_if["5m"]["lower"]["estimated_duplicated_run_seconds"] == 600
+    assert what_if["unchanged"]["duplicated_lane_seconds"] == 0

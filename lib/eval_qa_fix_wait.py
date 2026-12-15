@@ -19,10 +19,15 @@ The what-if (#5758) replays each joined review with the QA gate releasing W
 minutes after the REVISE. The fix moves earlier only through QA-only seconds
 (QA-only and unknown for the upper bound) running back from its observed
 dispatch, and keeps the observed lag between gate release and dispatch, so
-time another gate held never moves. A review held by an approval or an
-answered fix keeps its observed dispatch. Evidence is only the review's own
-head: a result landing after the moved dispatch is a delayed finding when it
-is a product FAIL and superseded otherwise, never coverage for a newer head.
+time another gate held never moves. A known blocker outranks every unknown, so
+neither bound crosses it. A review held by an approval or an answered fix
+keeps its observed dispatch. Evidence is only the review's own head: a result
+landing after the moved dispatch is late, and a delayed finding when it is a
+product FAIL. It is superseded once the fix's next head would have been pushed,
+the observed push shifted by the time the dispatch moved; with no next head
+seen, its supersession is unknown. Duplicated cost is recorded lane time after
+the moved dispatch, and run wall-clock is a separate estimate for runs without
+complete lane times.
 """
 
 from __future__ import annotations
@@ -66,6 +71,7 @@ class QaRun:
     cause: str | None
     lane_retries: int
     timeout_seconds: int | None = None
+    lanes: tuple[tuple[float, float | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -94,6 +100,7 @@ class Review:
     fix_jobs: tuple[FixJob, ...]
     later_heads: tuple[str, ...]
     later_heads_after_fix: tuple[str, ...]
+    next_head_at: float | None = None
 
 
 def _same(left: str | None, right: str | None) -> bool:
@@ -162,6 +169,11 @@ def join(connection: sqlite3.Connection, project: str, since: float | None, unti
                 AND epoch(e.recorded_at) < ?) AS requeues
         FROM jobs j WHERE lower(j.repo) = ? AND epoch(j.created_at) < ?
         ORDER BY epoch(j.created_at), j.id""", stop, project, stop)
+    lanes: dict[str, list[tuple[float, float | None]]] = defaultdict(list)
+    for run_id, started, finished in _rows(connection, """
+            SELECT run_id, epoch(started_at), epoch(finished_at) FROM qa_lanes
+            WHERE epoch(started_at) < ? ORDER BY epoch(started_at), lane_id""", stop):
+        lanes[run_id].append((started, closed(finished)))
 
     seen: dict[str, list[tuple[float, str]]] = {}
     for ticket, head, at in [(v["ticket_id"], v["head"], v["posted_at"]) for v in verdicts
@@ -194,14 +206,15 @@ def join(connection: sqlite3.Connection, project: str, since: float | None, unti
         after_fix = list(dict.fromkeys(other for at, other in moved if at >= dispatched))
         qa = [QaRun(r["run_id"], r["head"], r["round"], r["attempt"], r["started_at"], end,
                     *((r["result"], r["cause"]) if end is not None else (None, None)), r["lane_retries"],
-                    r["timeout_seconds"])
+                    r["timeout_seconds"], tuple(lanes[r["run_id"]]))
               for r in runs for end in [closed(r["finished_at"])] if r["ticket_id"] == ticket and _same(r["head"], head)
               and (r["finished_at"] is None or r["finished_at"] >= posted)]
         accepted = v["accepted_at"] if v["accepted_at"] is not None and v["accepted_at"] < stop else None
         outcome = v["outcome"] if accepted is not None else None
         reviews.append(Review(project, ticket, head, v["comment_id"], posted, accepted, outcome,
                               _status(v["handled"], accepted, outcome, qa, fixes, later),
-                              tuple(qa), tuple(fixes), tuple(later), tuple(after_fix)))
+                              tuple(qa), tuple(fixes), tuple(later), tuple(after_fix),
+                              min((at for at, _ in moved if at >= dispatched), default=None)))
     return reviews
 
 
@@ -347,11 +360,11 @@ def partition(review: Review, workers: Iterable[Interval], blockers: Iterable[In
     for left, right, active in _sweep(spans):
         if not (active["qa"] or active["uncertain_qa"]):
             continue
-        if (not active["qa"] or active["unknown"] or slots is None or not fix
+        if active["other_blocker"]:
+            kind = "other_blocker"
+        elif (not active["qa"] or active["unknown"] or slots is None or not fix
                 or review.later_heads or review.accepted_at < review.posted_at):
             kind = "unknown"
-        elif active["other_blocker"]:
-            kind = "other_blocker"
         elif active["busy"] >= slots:
             kind = "no_capacity"
         else:
@@ -412,28 +425,38 @@ def _finding(run: QaRun) -> bool:
     return run.result == "FAIL" and run.cause != "drift"
 
 
+def _duplicated(run: QaRun, at: float) -> tuple[float, float]:
+    if run.lanes and all(end is not None for _, end in run.lanes):
+        return sum(max(0.0, end - max(start, at)) for start, end in run.lanes), 0.0
+    return 0.0, max(0.0, run.finished_at - max(run.started_at, at))
+
+
 def _scenario(cases: Iterable[tuple[Review, float]]) -> dict[str, float]:
     recovered: dict[str, list[Interval]] = defaultdict(list)
-    earliest: dict[str, tuple[QaRun, float]] = {}
+    earliest: dict[str, tuple[QaRun, float, float | None]] = {}
     moved = rerun_risks = 0
     for review, at in cases:
         fix_at = review.fix_jobs[0].created_at
         moved += at < fix_at
         recovered[review.work].append(Interval(at, fix_at, "recovered"))
         rerun_risks += any(_finding(run) and run.finished_at > at for run in review.qa_runs)
+        pushed = None if review.next_head_at is None else review.next_head_at - (fix_at - at)
         for run in review.qa_runs:
             if run.run_id not in earliest or at < earliest[run.run_id][1]:
-                earliest[run.run_id] = (run, at)
-    results = [(run, at) for run, at in earliest.values() if run.result is not None]
-    late = [run for run, at in results if run.finished_at > at]
+                earliest[run.run_id] = (run, at, pushed)
+    results = [case for case in earliest.values() if case[0].result is not None]
+    late = [(run, pushed) for run, at, pushed in results if run.finished_at > at]
+    duplicated = [_duplicated(run, at) for run, at, _ in earliest.values()]
     return {
         "moved": moved,
         "recovered_seconds": sum(right - left for group in recovered.values() for left, right, _ in _sweep(group)),
         "credited_results": len(results) - len(late),
-        "delayed_findings": sum(map(_finding, late)),
-        "superseded_results": sum(not _finding(run) for run in late),
-        "duplicated_qa_seconds": sum(run.finished_at - max(run.started_at, at)
-                                     for run, at in earliest.values() if run.finished_at > at),
+        "late_results": len(late),
+        "delayed_findings": sum(_finding(run) for run, _ in late),
+        "superseded_results": sum(pushed is not None and run.finished_at > pushed for run, pushed in late),
+        "supersession_unknown": sum(pushed is None for _, pushed in late),
+        "duplicated_lane_seconds": sum(lane for lane, _ in duplicated),
+        "estimated_duplicated_run_seconds": sum(run for _, run in duplicated),
         "rerun_risks": rerun_risks,
     }
 
