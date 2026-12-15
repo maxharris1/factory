@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -648,6 +649,7 @@ def test_diagnosis_and_cli_cannot_retry_deliver_or_mutate():
         "argparse",
         "datetime",
         "json",
+        "math",
         "pathlib",
         "sys",
         "lib.eval_lane_health",
@@ -1332,3 +1334,266 @@ def test_offline_observer_states():
     truncated_cursor = truncated.runners["cursor-cloud"]
     assert truncated_cursor.stage_counts == {"accepted-observer-unavailable": 1}
     assert truncated_cursor.intervals["accept→activity"].unknown_counts == {"unknown:not-observable": 1}
+
+
+def _slow_warning(observations, progress, *, cutoff: float, threshold: float = 420.0):
+    return build_diagnosis(
+        observations,
+        progress,
+        repo=REPO,
+        since=SINCE,
+        until=SINCE + timedelta(seconds=cutoff),
+        slow_warning_seconds=threshold,
+    ).slow_warning
+
+
+def test_slow_warning_flags_an_active_accepted_attempt_once_at_the_threshold():
+    running = [_obs("w1", 5, "running", started=0)]
+    accepted = _progress_record("w1", milestones={"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 10})
+
+    pending = _slow_warning(running, [accepted], cutoff=10 + 419)
+    assert pending.status_counts["pending"] == 1
+    assert pending.status_counts["flagged"] == 0
+    assert pending.stages_by_status == {"pending": {"accepted-without-activity": 1}}
+
+    flagged = _slow_warning(running * 3, [accepted] * 3, cutoff=10 + 420)
+    assert flagged.attempts == 1
+    assert flagged.status_counts["flagged"] == 1
+    assert flagged.outcomes_by_status == {"flagged": {"active": 1}}
+    assert flagged.stages_by_status == {"flagged": {"accepted-without-activity": 1}}
+
+    bundled = _progress_record(
+        "w1", milestones={"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 10, "CHECKPOINT": 200, "BUNDLE": 430}
+    )
+    assert _slow_warning(running, [bundled], cutoff=430).status_counts["cleared"] == 1
+    finished = [*running, _obs("w1", 430, "reported", started=0, finished=430)]
+    assert _slow_warning(finished, [accepted], cutoff=430).status_counts["cleared"] == 1
+    cancelled = [*running, _obs("w1", 430, "cancelled", started=0, finished=430)]
+    assert _slow_warning(cancelled, [accepted], cutoff=430).status_counts["censored"] == 1
+
+    late_bundle = _progress_record(
+        "w1", milestones={"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 10, "BUNDLE": 431}
+    )
+    late_read = [*running, _obs("w1", 431, "reported", started=0, finished=425)]
+    leaked = _slow_warning(late_read, [late_bundle], cutoff=430)
+    assert leaked.status_counts["flagged"] == 1
+    assert leaked.stages_by_status == {"flagged": {"accepted-without-activity": 1}}
+
+    unavailable = _progress_record("w1", milestones={"RUNNER_ACCEPTED": 10}, observer="unavailable")
+    blind = _slow_warning(running, [unavailable], cutoff=430)
+    assert blind.stages_by_status == {"flagged": {"accepted-observer-unavailable": 1}}
+
+    no_progress = _slow_warning(running, [], cutoff=430)
+    assert no_progress.status_counts["unavailable"] == 1
+    assert no_progress.status_counts["flagged"] == 0
+
+
+def test_slow_warning_replay_after_completion_separates_outcomes_and_keeps_gaps_visible():
+    def accepted(lane: str, **extra: float) -> dict:
+        return _progress_record(lane, milestones={"LAUNCH_CALLED": 0, "RUNNER_ACCEPTED": 10, **extra})
+
+    observations = [
+        *_attempt_obs("late", 0, 700, "reported", slice=0),
+        *_attempt_obs("timeout-1", 0, 1800, "timed-out", "no-result-in-time", slice=1),
+        *_attempt_obs("timeout-2", 1900, 3700, "timed-out", "no-result-in-time", slice=1),
+        *_attempt_obs("cancel-late", 0, 600, "cancelled", slice=2),
+        *_attempt_obs("cancel-early", 0, 200, "cancelled", slice=3),
+        *_attempt_obs("fast", 0, 100, "reported", slice=4),
+        _obs("still-running", 86000, "running", started=86000, slice=5),
+        *_attempt_obs("unaccepted", 0, 1800, "timed-out", "no-result-in-time", slice=6),
+        *_attempt_obs("no-accept-time", 0, 1800, "timed-out", "no-result-in-time", slice=7),
+        *_attempt_obs("no-progress", 0, 1800, "timed-out", "no-result-in-time", slice=8),
+        *_attempt_obs("conflict", 0, 1800, "timed-out", "no-result-in-time", slice=9),
+    ]
+    progress = [
+        accepted("late", CHECKPOINT=200, BUNDLE=700),
+        accepted("timeout-1"),
+        _progress_record("timeout-2", milestones={"LAUNCH_CALLED": 1900, "RUNNER_ACCEPTED": 1910}),
+        accepted("cancel-late", FIRST_ACTIVITY=30),
+        accepted("cancel-early"),
+        accepted("fast", CHECKPOINT=60, BUNDLE=100),
+        _progress_record("still-running", milestones={"RUNNER_ACCEPTED": 86200}),
+        _progress_record("unaccepted", milestones={"LAUNCH_CALLED": 0}),
+        _progress_record("no-accept-time", milestones={"LAUNCH_CALLED": 0, "FIRST_ACTIVITY": 30}),
+        accepted("conflict"),
+        accepted("conflict", FIRST_ACTIVITY=30),
+    ]
+
+    expected = _slow_warning(observations, progress, cutoff=86400)
+    assert expected.attempts == 11
+    assert expected.status_counts == {
+        "flagged": 4,
+        "pending": 1,
+        "cleared": 1,
+        "censored": 1,
+        "unaccepted": 1,
+        "missing-acceptance-time": 1,
+        "unavailable": 1,
+        "ambiguous": 1,
+    }
+    assert expected.outcomes_by_status == {
+        "flagged": {"product": 1, "no-result": 2, "cancelled": 1},
+        "pending": {"active": 1},
+        "cleared": {"product": 1},
+        "censored": {"cancelled": 1},
+        "unaccepted": {"no-result": 1},
+        "missing-acceptance-time": {"no-result": 1},
+        "unavailable": {"no-result": 1},
+        "ambiguous": {"no-result": 1},
+    }
+    assert expected.stages_by_status["flagged"] == {
+        "accepted-without-activity": 2,
+        "activity-without-checkpoint": 1,
+        "checkpoint-without-bundle": 1,
+    }
+
+    repeated = observations + observations[:4]
+    random.Random(7).shuffle(repeated)
+    assert _slow_warning(repeated, progress + progress[:3], cutoff=86400) == expected
+
+    text = render_text(build_diagnosis(
+        observations, progress, repo=REPO, since=SINCE, until=UNTIL, slow_warning_seconds=420
+    ))
+    assert (
+        "  flagged 4/11: no-result-timeout=2, late-product-report=1, censored-cancellation=1"
+    ) in text
+
+
+def test_slow_warning_cli_is_opt_in_offline_deterministic_and_redacted(tmp_path: Path):
+    obs_file = tmp_path / "observations.jsonl"
+    progress_file = tmp_path / "progress.jsonl"
+    observations = [
+        *_attempt_obs("lane-secret-late", 0, 400, "reported", slice=0),
+        *_attempt_obs("lane-secret-fast", 0, 100, "reported", slice=1),
+        _obs("lane-secret-live", 85000, "running", started=85000, slice=2),
+    ]
+    progress = [
+        _progress_record("lane-secret-late", milestones={"RUNNER_ACCEPTED": 10, "CHECKPOINT": 50, "BUNDLE": 400}),
+        _progress_record("lane-secret-fast", milestones={"RUNNER_ACCEPTED": 10, "BUNDLE": 100}),
+        _progress_record("lane-secret-live", milestones={"RUNNER_ACCEPTED": 86200}),
+    ]
+    obs_file.write_text("\n".join(json.dumps(r) for r in observations) + "\n", encoding="utf-8")
+    progress_file.write_text("\n".join(json.dumps(r) for r in progress) + "\n", encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    base = [
+        sys.executable, str(SCRIPT),
+        "--project", REPO,
+        "--since", "2026-12-14T00:00:00Z",
+        "--until", "2026-12-15T00:00:00Z",
+        "--observations", str(obs_file),
+        "--progress", str(progress_file),
+    ]
+    paths = [tmp_path, *tmp_path.iterdir()]
+    for p in reversed(paths):
+        os.chmod(p, 0o555 if p.is_dir() else 0o444)
+    try:
+        def run(*extra: str) -> str:
+            res = subprocess.run([*base, *extra], capture_output=True, text=True, check=False)
+            assert res.returncode == 0, res.stderr
+            return res.stdout
+
+        plain_text, plain_json = run(), run("--format", "json")
+        warned = [run("--slow-warning-seconds", "300") for _ in range(2)]
+        warned_json = [run("--slow-warning-seconds", "300", "--format", "json") for _ in range(2)]
+        rejected = [
+            subprocess.run([*base, "--slow-warning-seconds", bad], capture_output=True, text=True, check=False)
+            for bad in ("0", "-5", "nan", "inf")
+        ]
+    finally:
+        for p in paths:
+            os.chmod(p, 0o755 if p.is_dir() else 0o644)
+
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+    reference = build_diagnosis(observations, progress, repo=REPO, since=SINCE, until=UNTIL)
+    assert plain_text == render_text(reference)
+    assert "Slow attempt warning" not in plain_text
+    assert "slow_warning" not in json.loads(plain_json)
+
+    assert warned[0] == warned[1]
+    assert warned_json[0] == warned_json[1]
+    assert warned[0].startswith(plain_text.rstrip("\n"))
+    assert "Slow attempt warning (opt-in): alert 300s after acceptance" in warned[0]
+    assert "  flagged 1/3: late-product-report=1 | stages: checkpoint-without-bundle=1" in warned[0]
+    assert "  pending 1/3: active=1 | stages: accepted-without-activity=1" in warned[0]
+    assert "lane-secret" not in warned[0] + warned_json[0]
+
+    payload = json.loads(warned_json[0])
+    assert {k: v for k, v in payload.items() if k != "slow_warning"} == json.loads(plain_json)
+    assert payload["slow_warning"]["threshold_seconds"] == 300
+    assert payload["slow_warning"]["cutoff"] == "2026-12-15T00:00:00Z"
+    assert payload["slow_warning"]["status_counts"]["flagged"] == 1
+    assert payload["slow_warning"]["status_counts"]["cleared"] == 1
+    assert payload["slow_warning"]["outcomes_by_status"]["flagged"] == {"product": 1}
+
+    for res in rejected:
+        assert res.returncode == 2
+        assert "--slow-warning-seconds" in res.stderr
+
+
+def test_slow_warning_ignores_progress_differences_after_the_cutoff():
+    running = [_obs("a", 1, "running")]
+    snapshot = _progress_record("a", milestones={"RUNNER_ACCEPTED": 0})
+    later = _progress_record("a", milestones={"RUNNER_ACCEPTED": 0, "BUNDLE": 421})
+    alone = _slow_warning(running, [snapshot], cutoff=420)
+    assert alone.status_counts["flagged"] == 1
+    assert _slow_warning(running, [later], cutoff=420) == alone
+    assert _slow_warning(running, [snapshot, later], cutoff=420) == alone
+    assert _slow_warning(running, [later, snapshot], cutoff=420) == alone
+
+    disagree = _progress_record("a", milestones={"RUNNER_ACCEPTED": 0, "FIRST_ACTIVITY": 30})
+    assert _slow_warning(running, [snapshot, disagree], cutoff=420).status_counts["ambiguous"] == 1
+
+
+@pytest.mark.parametrize(
+    ("state", "reason", "outcome"),
+    [
+        ("reported", None, "product"),
+        ("cancelled", None, "cancelled"),
+        ("timed-out", "no-result-in-time", "no-result"),
+    ],
+)
+def test_slow_warning_resolves_the_attempt_with_events_at_the_cutoff(state, reason, outcome):
+    accepted = _progress_record("a", milestones={"RUNNER_ACCEPTED": 0})
+    seen_at_cutoff = _slow_warning([_obs("a", 420, "running")], [accepted], cutoff=420)
+    assert seen_at_cutoff.status_counts["flagged"] == 1
+    assert seen_at_cutoff.outcomes_by_status == {"flagged": {"active": 1}}
+
+    finished = _attempt_obs("a", 0, 500, state, reason)
+    at_finish = _slow_warning(finished, [accepted], cutoff=500)
+    assert at_finish.outcomes_by_status == {"flagged": {outcome: 1}}
+    after_finish = _slow_warning(finished, [accepted], cutoff=501)
+    assert replace(after_finish, cutoff=at_finish.cutoff) == at_finish
+
+    preempted = _slow_warning(_attempt_obs("a", 0, 420, state, reason), [accepted], cutoff=420)
+    assert preempted.status_counts["censored" if state == "cancelled" else "cleared"] == 1
+
+
+def test_slow_warning_cli_snapshot_honors_a_finish_at_the_cutoff(tmp_path: Path):
+    db_file = tmp_path / "snapshot.db"
+    _seed_qa_db(db_file)
+    progress_file = tmp_path / "progress.jsonl"
+    progress_file.write_text(
+        json.dumps(_progress_record("db-lane-1", milestones={"RUNNER_ACCEPTED": 10})) + "\n", encoding="utf-8"
+    )
+
+    def warning_at(until: str) -> dict:
+        res = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--project", REPO,
+                "--db", str(db_file),
+                "--progress", str(progress_file),
+                "--until", until,
+                "--slow-warning-seconds", "100",
+                "--format", "json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        warning = json.loads(res.stdout)["slow_warning"]
+        return {k: warning[k] for k in ("status_counts", "outcomes_by_status")}
+
+    at_finish = warning_at("2026-12-14T00:01:50Z")
+    assert at_finish["outcomes_by_status"] == {"cleared": {"product": 1}}
+    assert warning_at("2026-12-14T00:01:51Z") == at_finish

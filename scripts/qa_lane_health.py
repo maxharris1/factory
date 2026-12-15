@@ -13,12 +13,16 @@ Usage (read-only; writes only to stdout, performs no retry, delivery, or mutatio
 Pass `--db snapshot.db` instead of `--observations` to read a frozen Factory
 SQLite snapshot in read-only mode. Omit `--since` to default to 7 days before
 `--until`. Add `--format json` for deterministic JSON output.
+
+Add `--slow-warning-seconds N` to also count accepted attempts that had no
+bundle or finish N seconds after acceptance, evaluated at `--until`.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -77,7 +81,15 @@ def main(argv: list[str] | None = None) -> int:
         default="text",
         help="Output format written to stdout (default: text).",
     )
+    parser.add_argument(
+        "--slow-warning-seconds",
+        type=float,
+        help="Opt-in: seconds after runner acceptance without a bundle or finish before an attempt is flagged.",
+    )
     args = parser.parse_args(argv)
+    threshold = args.slow_warning_seconds
+    if threshold is not None and not (math.isfinite(threshold) and threshold > 0):
+        parser.error("--slow-warning-seconds must be a positive finite number")
 
     try:
         until = parse_utc(args.until)
@@ -98,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
             since=since,
             until=until,
             recovery_cases=recovery_cases,
+            slow_warning_seconds=threshold,
         )
     except (OSError, ValueError, EvalLaneHealthError) as exc:
         parser.error(str(exc))
