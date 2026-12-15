@@ -50,6 +50,7 @@ from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, PendingBundle, collect, lane_dir, record_evidence_dir, recycle,
     run_dir, stored, verdict_checkpoint,
 )
+from lib.qa_lane_progress import Attempt, LaneProgress, Milestone, ProgressRecorder, diagnose
 from lib.qa_runners import (
     AccountState, AccountStateReader, ActivityEntry, Lane, Runner, RunnerOutage, UsageLimit, pools,
 )
@@ -1318,10 +1319,54 @@ class QaWorker:
     _replay_notes: dict[str, str] = field(default_factory=dict)
     _telemetry_ready: bool = False
     environment_manifest: Callable[[RunPlan, LaneRow, str], EnvironmentManifest | None] | None = None
+    progress: ProgressRecorder | None = None
+    _progress_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _progress_errors: set[str] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if self.progress is None:
+            self.progress = ProgressRecorder(self.queue.path.parent / "qa-progress")
         with self.queue.connect() as connection:
             ensure_qa_lanes(connection)
+
+    def _progress(
+        self, row: LaneRow, milestone: Milestone | None = None, now: float | None = None,
+    ) -> LaneProgress | None:
+        if row.runner == LOCAL_DOCKER_RUNNER or self.progress is None:
+            return None
+        attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
+        if milestone is not None and now is None:
+            now = self.queue.now()
+        with self._progress_lock:
+            try:
+                observable = self._streams_activity(row.runner) and hasattr(self.runners.get(row.runner), "activity")
+                if milestone is None:
+                    return self.progress.load(
+                        attempt, activity_observable=observable, launch_called_at=row.launch_called_at,
+                        started_at=row.started_at, agent_id=row.agent_id,
+                    )
+                return self.progress.record(
+                    attempt, milestone, now, activity_observable=observable,
+                    launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
+                )
+            except Exception as exc:
+                if row.lane_id not in self._progress_errors:
+                    self._progress_errors.add(row.lane_id)
+                    self.log(f"qa progress: {type(exc).__name__}")
+                return None
+
+    def _log_stall(self, row: LaneRow) -> None:
+        progress = self._progress(row)
+        if progress is None or progress.reached is None:
+            return
+        diagnosis = diagnose(progress)
+        intervals = " ".join(
+            f"{name}={value:.1f}s" if isinstance(value, float) else f"{name}={value}"
+            for name, value in diagnosis.intervals.items()
+        )
+        self.log(
+            f"qa lane {row.lane_no} of {row.run_id} attempt {row.attempt}: stalled at {diagnosis.stage}; {intervals}"
+        )
 
     def tick(self) -> None:
         self._reconcile_terminal_telemetry()
@@ -1556,9 +1601,11 @@ class QaWorker:
         with self.queue.connect() as connection:
             if self._yields(connection, job.id, runner, plan.qa, self.queue.now()) is not None:
                 return "deferred"
-            connection.execute(
-                "UPDATE qa_lanes SET launch_called_at = ? WHERE lane_id = ?", (self.queue.now(), row.lane_id)
-            )
+            if row.launch_called_at is None or runner == LOCAL_DOCKER_RUNNER:
+                row = replace(row, launch_called_at=self.queue.now())
+                connection.execute(
+                    "UPDATE qa_lanes SET launch_called_at = ? WHERE lane_id = ?", (row.launch_called_at, row.lane_id)
+                )
         limited: list[str] = []
         while True:
             try:
@@ -1570,6 +1617,7 @@ class QaWorker:
                         f"qa lane {row.lane_no} of {row.run_id}: launch failed on {runner}: "
                         f"{type(exc).__name__}: {_safe_log_detail(exc)}"
                     )
+                    self._progress(row, Milestone.LAUNCH_CALLED, row.launch_called_at)
                     self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
                     return "gap"
                 with self.queue.connect() as connection:
@@ -1594,11 +1642,13 @@ class QaWorker:
                     f"qa lane {row.lane_no} of {row.run_id}: launch failed on {runner}: "
                     f"{type(exc).__name__}: {_safe_log_detail(exc)}"
                 )
+                self._progress(row, Milestone.LAUNCH_CALLED, row.launch_called_at)
                 self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
                 return "gap"
             break
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            accepted_at = self.queue.now()
             updated = connection.execute(
                 """
                 UPDATE qa_lanes SET agent_id = ?, agent_url = ?, state = 'running', started_at = ?, pack_keys = ?,
@@ -1606,16 +1656,17 @@ class QaWorker:
                 WHERE lane_id = ? AND state = 'launching'
                 """,
                 (
-                    launched.agent_id, launched.url, self.queue.now(), _keys(links),
+                    launched.agent_id, launched.url, accepted_at, _keys(links),
                     0 if self._streams_activity(runner) else None, row.lane_id,
                 ),
             ).rowcount
             connection.commit()
         if updated == 1:
-            self._start_telemetry(
-                plan,
-                replace(row, agent_id=launched.agent_id, agent_url=launched.url, state="running"),
+            row = replace(
+                row, agent_id=launched.agent_id, agent_url=launched.url, state="running", started_at=accepted_at,
             )
+            self._progress(row, Milestone.RUNNER_ACCEPTED, accepted_at)
+            self._start_telemetry(plan, row)
         return "launched"
 
     def _lane_inputs(
@@ -1704,6 +1755,8 @@ class QaWorker:
             observed = result is not None or verdict_checkpoint(
                 row.run_id, row.lane_no, row.commit, storage=self.storage(plan.repo), repo=plan.repo,
             )
+            if observed and result is None:
+                self._progress(row, Milestone.CHECKPOINT)
             if trigger == "timeout-final-intake":
                 self._close(row, "timed-out", "handover-timeout" if observed else "no-result-in-time", result=result)
             else:
@@ -1837,15 +1890,20 @@ class QaWorker:
                         f"{type(exc).__name__}: {_safe_log_detail(exc)}"
                     )
                     continue
+                new_activity = False
                 for entry in entries:
                     key = _entry_key(row.lane_id, entry.id)
                     if key in stream.written:
                         continue
-                    replay.emit(self.queue.now(), entry.kind, text=replay.preview(entry.text), id=key)
+                    observed_at = self.queue.now()
+                    replay.emit(observed_at, entry.kind, text=replay.preview(entry.text), id=key)
                     if not replay.log.available:
                         del self._streams[row.lane_id]
                         return polled, False
                     stream.written.add(key)
+                    if not new_activity:
+                        self._progress(row, Milestone.FIRST_ACTIVITY, observed_at)
+                        new_activity = True
         if self._gets_checkpoints(row.runner) and not self._checkpoints(row, repo, target, stream):
             return times, False
         if activity is not None:
@@ -1912,6 +1970,8 @@ class QaWorker:
                     pass
                 if checkpoint is None:
                     self.log(f"{where}: checkpoint note for {sid} skipped")
+                else:
+                    self._progress(row, Milestone.CHECKPOINT)
             if checkpoint is not None and sid not in stream.written:
                 if not emit("scenario", id=sid, phase="end", result=checkpoint[0]):
                     return False
@@ -1986,11 +2046,14 @@ class QaWorker:
             with self.queue.connect() as connection:
                 record_evidence_dir(connection, row.run_id, run_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id))
         reason = rejection(row, result, plan.qa.verify)
+        if pending or reason is not None:
+            self._progress(row, Milestone.CHECKPOINT)
         if reason is not None:
             self._drop(row, reason, stop=release)
             return True
         if pending:
             return False
+        self._progress(row, Milestone.BUNDLE)
         if release:
             self._release(row, exit_code=0)
         folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
@@ -2033,6 +2096,7 @@ class QaWorker:
                     pass
             _relaunch(connection, row, self.queue.now())
             connection.commit()
+        self._log_stall(row)
 
     def _exploration_blocks(self, plan: RunPlan, rows: Sequence[LaneRow]) -> tuple[str, ...]:
         config = qa_exploration.config(plan.detail.exploration)
@@ -2504,6 +2568,8 @@ class QaWorker:
                     _finalize_telemetry_on_connection(connection, row.lane_id, row.job_id, exit_code=exit_code)
                 except Exception:
                     pass
+        if state != "reported":
+            self._log_stall(row)
 
     def _lanes(self, run_id: str) -> list[LaneRow]:
         with self.queue.connect() as connection:

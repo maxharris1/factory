@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from lib import telemetry
 from lib.qa_cloud import Detail, LaneRow, decide
 from lib.qa_lane_progress import (
     SERIALIZED_KEYS,
@@ -17,6 +18,13 @@ from lib.qa_lane_progress import (
     diagnose,
     observe,
 )
+from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage
+from lib.qa_storage import VERDICT_NAME, lane_prefix
+from tests.qa_support import REPO
+from tests.test_qa_cloud import Activity, Lab, replay_root
+from tests.test_qa_cloud_checkpoints import note, png
+
+__all__ = ["replay_root"]
 
 
 def _attempt(
@@ -374,3 +382,210 @@ def test_unsafe_lane_id_rejected(tmp_path: Path) -> None:
     bad = _attempt(lane_id="../escape")
     with pytest.raises(ValueError):
         recorder.load(bad)
+
+
+def _saved(lab: Lab, lane: int = 1) -> LaneProgress:
+    [identity] = lab.run.rows("SELECT lane_id, run_id, attempt, runner FROM qa_lanes WHERE lane_no = ?", lane)
+    recorder = ProgressRecorder(lab.run.queue.path.parent / "qa-progress")
+    return recorder.load(Attempt(*identity))
+
+
+def _running(tmp_path: Path, runner: str, root: Path | None = None) -> Lab:
+    lab = Lab(tmp_path, lanes=1, runners=(runner,))
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(root)} if root else {}
+    if runner == "cursor-cloud":
+        lab.fakes[runner].activity = Activity()
+    lab.enqueue(ids=1, runner=runner)
+    lab.silent.add((0, 1))
+    return lab
+
+
+def _checkpoint(lab: Lab) -> None:
+    [(run_id,)] = lab.run.rows("SELECT run_id FROM qa_lanes")
+    prefix = lane_prefix(REPO, run_id, 1) + "live/qa-1"
+    lab.storage.objects[prefix + ".png"] = png()
+    lab.storage.objects[prefix + ".json"] = note("qa-1", "title visible")
+    lab.worker.stream_activity()
+
+
+def test_worker_launch_failure_is_no_runner_response(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=2)
+    lab.enqueue(ids=2)
+    lab.tick()
+    lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage("offline"))
+    called = lab.run.now[0]
+    lab.tick()
+
+    assert lab.lanes()[1][3:5] == ("gap", "launch-failed:RunnerOutage")
+    progress = _saved(lab, 2)
+    assert progress.observed == {Milestone.LAUNCH_CALLED: called}
+    assert diagnose(progress).stage == "no-runner-response"
+    assert diagnose(progress).intervals["launch→accept"] == "unknown:not-reached"
+    assert any("attempt 1: stalled at no-runner-response" in line for line in lab.logs)
+
+
+def test_worker_failed_fallback_records_the_last_runner(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+    lab.enqueue(ids=1)
+    lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage("offline"))
+    lab.fakes["cursor-cloud"].launch_errors.append(LaunchFailed("bad image"))
+    lab.tick()
+
+    progress = _saved(lab)
+    assert progress.attempt.runner == "cursor-cloud"
+    assert progress.reached is Milestone.LAUNCH_CALLED
+    assert any("stalled at no-runner-response" in line for line in lab.logs)
+
+
+def test_worker_restart_during_launch_keeps_first_call_time(tmp_path: Path) -> None:
+    lab = _running(tmp_path, "claude-cloud")
+    runner = lab.fakes["claude-cloud"]
+    launch = runner.launch
+
+    def interrupted(lane: Lane) -> Launched:
+        launch(lane)
+        raise SystemExit
+
+    called = lab.run.now[0]
+    runner.launch = interrupted
+    with pytest.raises(SystemExit):
+        lab.tick()
+    runner.launch = launch
+    lab.worker = lab.new_worker()
+    lab.run.now[0] += 30
+    lab.tick()
+
+    assert len(lab.launched()) == 1
+    assert _saved(lab).observed == {Milestone.LAUNCH_CALLED: called, Milestone.RUNNER_ACCEPTED: called + 30}
+
+
+def test_worker_cursor_activity_without_checkpoint(tmp_path: Path, replay_root: Path) -> None:
+    lab = _running(tmp_path, "cursor-cloud", replay_root)
+    runner = lab.fakes["cursor-cloud"]
+    launch = runner.launch
+
+    def delayed(lane: Lane) -> Launched:
+        lab.run.now[0] += 4.5
+        return launch(lane)
+
+    runner.launch = delayed
+    called = lab.run.now[0]
+    lab.tick()
+    assert _saved(lab).reached is Milestone.RUNNER_ACCEPTED
+    runner.activity.say("first", "second")
+    first = lab.run.now[0]
+    lab.worker.stream_activity()
+    runner.activity.say("later")
+    lab.tick()
+    lab.worker.stream_activity()
+    lab.run.now[0] += 300
+    lab.tick()
+
+    progress = _saved(lab)
+    assert progress.observed == {
+        Milestone.LAUNCH_CALLED: called, Milestone.RUNNER_ACCEPTED: called + 4.5,
+        Milestone.FIRST_ACTIVITY: first,
+    }
+    assert diagnose(progress).stage == "activity-without-checkpoint"
+    [stall] = [line for line in lab.logs if "stalled at activity-without-checkpoint" in line]
+    assert "launch→accept=4.5s" in stall and "accept→activity=30.0s" in stall
+
+
+def test_worker_claude_checkpoint_without_bundle(tmp_path: Path, replay_root: Path) -> None:
+    lab = _running(tmp_path, "claude-cloud", replay_root)
+    lab.tick()
+    seen = lab.run.now[0]
+    _checkpoint(lab)
+    lab.run.now[0] += 300
+    lab.tick()
+
+    progress = _saved(lab)
+    assert progress.observed[Milestone.CHECKPOINT] == seen
+    assert diagnose(progress).stage == "checkpoint-without-bundle"
+    [stall] = [line for line in lab.logs if "stalled at checkpoint-without-bundle" in line]
+    assert "accept→activity=unknown:not-observable" in stall
+    assert "activity→checkpoint=unknown:not-observable" in stall
+
+
+def test_worker_verdict_checkpoint_at_final_intake_counts(tmp_path: Path) -> None:
+    lab = _running(tmp_path, "cursor-cloud")
+    lab.tick()
+    [(run_id, commit, agent)] = lab.run.rows("SELECT run_id, commit_sha, agent_id FROM qa_lanes")
+    lab.storage.objects[lane_prefix(REPO, run_id, 1) + VERDICT_NAME] = json.dumps(
+        {"run_id": run_id, "lane": 1, "commit": commit}
+    ).encode()
+    lab.fakes["cursor-cloud"].end(agent)
+    ended = lab.run.now[0]
+    lab.tick()
+
+    assert lab.lanes()[0][3:5] == ("gap", "handover-ended")
+    assert _saved(lab).observed[Milestone.CHECKPOINT] == ended
+    [stall] = [line for line in lab.logs if "stalled at checkpoint-without-bundle" in line]
+    assert "accept→activity=unknown:not-observable" in stall
+
+
+def test_worker_pending_result_keeps_first_observation_until_timeout(tmp_path: Path) -> None:
+    lab = _running(tmp_path, "claude-cloud")
+    lab.tick()
+    lab.silent.clear()
+    lab.unbundled.add((0, 1))
+    seen = lab.run.now[0]
+    lab.tick()
+    lab.run.now[0] += 300
+    lab.tick()
+
+    assert lab.lanes()[0][3:5] == ("timed-out", "handover-timeout")
+    assert _saved(lab).observed[Milestone.CHECKPOINT] == seen
+    assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
+
+
+def test_worker_rejected_result_is_only_a_checkpoint(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.tick()
+
+    assert _saved(lab).reached is Milestone.CHECKPOINT
+    assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_worker_valid_bundle_is_handover_complete(tmp_path: Path, replay_root: Path, runner: str) -> None:
+    lab = _running(tmp_path, runner, replay_root)
+    lab.tick()
+    seen = lab.run.now[0]
+    _checkpoint(lab)
+    lab.run.now[0] += 7.5
+    lab.silent.clear()
+    lab.tick()
+    lab.worker.stream_activity()
+
+    progress = _saved(lab)
+    assert progress.observed[Milestone.BUNDLE] == seen + 7.5
+    assert diagnose(progress).stage == "handover-complete"
+    assert diagnose(progress).intervals["checkpoint→bundle"] == 7.5
+    assert not any("stalled at" in line for line in lab.logs)
+
+
+def test_worker_restart_and_relaunch_keep_attempts_apart(tmp_path: Path, replay_root: Path) -> None:
+    lab = _running(tmp_path, "cursor-cloud", replay_root)
+    lab.tick()
+    _checkpoint(lab)
+    original = _saved(lab)
+    assert original.reached is Milestone.CHECKPOINT
+    lab.worker = lab.new_worker()
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    lab.fakes["cursor-cloud"].activity.say("late")
+    lab.tick()
+    lab.worker.stream_activity()
+    assert _saved(lab) == original
+
+    lab.silent.clear()
+    lab.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab.tick(2)
+    assert _saved(lab) == original
+    retry = _saved(lab, 2)
+    assert retry.attempt.attempt == 2 and retry.attempt.lane_id != original.attempt.lane_id
+    assert retry.reached is Milestone.BUNDLE
+    assert diagnose(retry).intervals["checkpoint→bundle"] == "unknown:implied"
+    assert len([line for line in lab.logs if "attempt 1: stalled at checkpoint-without-bundle" in line]) == 1
