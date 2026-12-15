@@ -169,6 +169,7 @@ class CheckRow:
     workflow: str = ""
     run_created_at: float | None = None
     gates: bool = True
+    run_status: str | None = None
 
 
 @dataclass(frozen=True)

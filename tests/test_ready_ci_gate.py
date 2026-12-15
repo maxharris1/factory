@@ -2500,3 +2500,227 @@ def test_main_repair_recovery_head_change_and_close_retire_unclaimed_advice(
     assert e_board.attention(reason) == []
     e_board.now[0] += 120
     assert claim_next(e_board.queue.path, claimer="local", now=lambda: e_board.now[0]) is None
+
+
+def test_main_repair_retires_obsolete_unclaimed_advice_on_reason_change_and_base_error(
+    tmp_path: Path,
+) -> None:
+    reason = MAIN_FIX_PROOF_UNAVAILABLE
+
+    def setup_pull(name: str):
+        board, pr, dispatches = _setup_main_repair_board(tmp_path / name, outcome="ambiguous")
+        board.dispatcher.grok_delivery = PullDriverDelivery()
+        checks, wf = _routine_pr_checks(repo=FACTORY_REPO, head=pr.head)
+        pr.ci[pr.head], _ = _poll_ci(board.queue.path, checks, wf, head=pr.head)
+        ready = board.ready(pr, pr.head)
+        board.poll()
+        board.now[0] += CI_SILENT_SECONDS + 1
+        board.poll()
+        assert len(board.attention(reason)) == 1
+        assert "no required checks after 10m" in board.attention(reason)[0]
+        return board, pr, dispatches, ready
+
+    # 1. Missing base workflow replaces obsolete dispatch advice in both flag and unclaimed wake.
+    b_board, b_pr, _, _ = setup_pull("missing-base-replaces-unclaimed-wake")
+    b_board.base = {}
+    b_green, b_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=b_pr.head, run_id=200)
+    b_pr.ci[b_pr.head], _ = _poll_ci(b_board.queue.path, b_green, b_wf, head=b_pr.head)
+    b_board.poll()
+    b_board.poll()
+    [b_flag] = b_board.attention(reason)
+    assert "no main run matching test (*)" in b_flag
+    assert "fix test (*) workflow on base or push a new head" in b_flag
+    b_claimed = claim_next(b_board.queue.path, claimer="local", now=lambda: b_board.now[0])
+    assert b_claimed is not None
+    b_payload = json.dumps(b_claimed.wake)
+    assert "no main run matching test (*)" in b_payload
+    assert "fix test (*) workflow on base or push a new head" in b_payload
+    assert "no required checks after 10m" not in b_payload
+    assert "dispatch .github/workflows/main.yml" not in b_payload
+    assert claim_next(b_board.queue.path, claimer="local", now=lambda: b_board.now[0]) is None
+
+    # 2. Transient HTTP 503 on base check read retires obsolete dispatch advice once checks arrive.
+    e_board, e_pr, _, e_ready = setup_pull("base-503-retires-dispatch-advice")
+    real_base_checks = e_board.base_checks
+
+    def failing_base_checks(repo: str, branch: str):
+        del repo, branch
+        raise GitHubAdapterError("service unavailable", http_status=503)
+
+    e_board.dispatcher.ci_base_checks = failing_base_checks
+    e_green, e_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=e_pr.head, run_id=201)
+    e_pr.ci[e_pr.head], _ = _poll_ci(e_board.queue.path, e_green, e_wf, head=e_pr.head)
+    e_board.poll()
+    assert e_board.attention(reason) == []
+    assert claim_next(e_board.queue.path, claimer="local", now=lambda: e_board.now[0]) is None
+    assert e_board.jobs("review") == []
+
+    e_board.dispatcher.ci_base_checks = real_base_checks
+    e_board.poll()
+    assert e_board.outcome(e_ready) == "queued-review"
+
+    # 3. Multiple unclaimed reason transitions keep only the current reason in the pull inbox.
+    m_board, m_pr, _, _ = setup_pull("multi-transition-unclaimed-wake")
+    m_skip, m_skip_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=m_pr.head, run_id=202)
+    m_skip[-1]["conclusion"] = "skipped"
+    m_pr.ci[m_pr.head], _ = _poll_ci(m_board.queue.path, m_skip, m_skip_wf, head=m_pr.head)
+    m_board.poll()
+    assert "test (8/8) skipped" in m_board.attention(reason)[0]
+
+    m_board.base = {}
+    m_board.poll()
+    [m_flag] = m_board.attention(reason)
+    assert "fix test (*) workflow on base or push a new head" in m_flag
+    m_claimed = claim_next(m_board.queue.path, claimer="local", now=lambda: m_board.now[0])
+    assert m_claimed is not None
+    m_payload = json.dumps(m_claimed.wake)
+    assert "fix test (*) workflow on base or push a new head" in m_payload
+    assert "test (8/8) skipped" not in m_payload
+    assert "no required checks after 10m" not in m_payload
+    assert claim_next(m_board.queue.path, claimer="local", now=lambda: m_board.now[0]) is None
+
+    # 4. A claimed wake whose lease expires after the reason changed on the same head is not redelivered.
+    x_board, x_pr, _, _ = setup_pull("expired-lease-after-reason-change")
+    old_lease = claim_next(
+        x_board.queue.path, claimer="local", lease_seconds=60, now=lambda: x_board.now[0]
+    )
+    assert old_lease is not None
+    assert "no required checks after 10m" in json.dumps(old_lease.wake)
+    x_board.base = {}
+    x_green, x_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=x_pr.head, run_id=203)
+    x_pr.ci[x_pr.head], _ = _poll_ci(x_board.queue.path, x_green, x_wf, head=x_pr.head)
+    x_board.poll()
+    assert "fix test (*) workflow on base or push a new head" in x_board.attention(reason)[0]
+    x_board.now[0] += 120
+    assert claim_next(x_board.queue.path, claimer="local", now=lambda: x_board.now[0]) is None
+    x_board.poll()
+    refreshed = claim_next(x_board.queue.path, claimer="local", now=lambda: x_board.now[0])
+    assert refreshed is not None
+    assert "fix test (*) workflow on base or push a new head" in json.dumps(refreshed.wake)
+
+
+def test_main_repair_reuses_in_flight_workflow_run_before_advising_dispatch(
+    tmp_path: Path,
+) -> None:
+    reason = MAIN_FIX_PROOF_UNAVAILABLE
+
+    # 1. Partial shards from an in_progress workflow run hold silently and reuse the run.
+    board, pr, dispatches = _setup_main_repair_board(tmp_path / "inflight-partial", outcome="ambiguous")
+    board.dispatcher.grok_delivery = PullDriverDelivery()
+    routine_checks, routine_wf = _routine_pr_checks(repo=FACTORY_REPO, head=pr.head)
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, routine_checks, routine_wf, head=pr.head)
+    ready = board.ready(pr, pr.head)
+    board.poll()
+    assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+
+    rows, runs = _dispatched_shard_pages(repo=FACTORY_REPO, head=pr.head)
+    runs[-1].update(status="in_progress", conclusion=None, head_sha=pr.head)
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, rows[:-1], runs, head=pr.head)
+    board.poll()
+
+    assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+    assert board.attention(reason) == []
+    assert claim_next(board.queue.path, claimer="local", now=lambda: board.now[0]) is None
+    assert board.outcome(ready) is None
+    assert board.jobs("review") == []
+
+    # Once shard 8 finishes green on the same run, proof reuses that run and queues review.
+    done_rows, done_runs = _dispatched_shard_pages(repo=FACTORY_REPO, head=pr.head)
+    done_runs[-1].update(status="completed", conclusion="success", head_sha=pr.head)
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, done_rows, done_runs, head=pr.head)
+    board.poll()
+    assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+    assert board.outcome(ready) == "queued-review"
+    assert board.attention(reason) == []
+
+    # 2. Once the workflow run ends with shard 8 still absent, manual dispatch advice is exposed.
+    e_board, e_pr, e_dispatches = _setup_main_repair_board(
+        tmp_path / "ended-partial", outcome="ambiguous"
+    )
+    e_board.dispatcher.grok_delivery = PullDriverDelivery()
+    e_routine, e_routine_wf = _routine_pr_checks(repo=FACTORY_REPO, head=e_pr.head)
+    e_pr.ci[e_pr.head], _ = _poll_ci(e_board.queue.path, e_routine, e_routine_wf, head=e_pr.head)
+    e_board.ready(e_pr, e_pr.head)
+    e_board.poll()
+    e_board.now[0] += CI_SILENT_SECONDS + 1
+    e_board.poll()
+    assert len(e_board.attention(reason)) == 1
+
+    e_rows, e_runs = _dispatched_shard_pages(repo=FACTORY_REPO, head=e_pr.head)
+    e_runs[-1].update(status="queued", conclusion=None, head_sha=e_pr.head)
+    e_pr.ci[e_pr.head], _ = _poll_ci(e_board.queue.path, e_rows[:-1], e_runs, head=e_pr.head)
+    e_board.poll()
+    assert e_dispatches == [(FACTORY_REPO, 555, "factory/issue-900", e_pr.head)]
+    assert e_board.attention(reason) == []
+    assert claim_next(e_board.queue.path, claimer="local", now=lambda: e_board.now[0]) is None
+
+    e_runs[-1].update(status="completed", conclusion="success", head_sha=e_pr.head)
+    e_pr.ci[e_pr.head], _ = _poll_ci(e_board.queue.path, e_rows[:-1], e_runs, head=e_pr.head)
+    e_board.poll()
+    [e_flag] = e_board.attention(reason)
+    assert "missing test (8/8)" in e_flag
+    e_claimed = claim_next(e_board.queue.path, claimer="local", now=lambda: e_board.now[0])
+    assert e_claimed is not None
+    assert "missing test (8/8)" in json.dumps(e_claimed.wake)
+
+    # 3. All reported shards skipped while the workflow run is still in_progress holds silently.
+    s_board, s_pr, _ = _setup_main_repair_board(tmp_path / "inflight-skipped", outcome="ambiguous")
+    s_board.dispatcher.grok_delivery = PullDriverDelivery()
+    s_rows, s_runs = _dispatched_shard_pages(repo=FACTORY_REPO, head=s_pr.head)
+    for row in s_rows:
+        if row["name"].startswith("test ("):
+            row["conclusion"] = "skipped"
+    s_runs[-1].update(status="in_progress", conclusion=None, head_sha=s_pr.head)
+    s_pr.ci[s_pr.head], _ = _poll_ci(s_board.queue.path, s_rows[:-1], s_runs, head=s_pr.head)
+    s_board.ready(s_pr, s_pr.head)
+    s_board.poll()
+    assert s_board.attention(reason) == []
+    assert claim_next(s_board.queue.path, claimer="local", now=lambda: s_board.now[0]) is None
+
+    s_runs[-1].update(status="completed", conclusion="skipped", head_sha=s_pr.head)
+    s_pr.ci[s_pr.head], _ = _poll_ci(s_board.queue.path, s_rows[:-1], s_runs, head=s_pr.head)
+    s_board.poll()
+    assert "skipped" in s_board.attention(reason)[0]
+    assert claim_next(s_board.queue.path, claimer="local", now=lambda: s_board.now[0]) is not None
+
+    # 4. Unreadable workflow-runs page (HTTP 503) holds partial shards without advising dispatch,
+    #    while still accepting a complete 8-shard green proof.
+    u_board, u_pr, _ = _setup_main_repair_board(tmp_path / "unread-workflow-runs", outcome="ambiguous")
+    u_board.dispatcher.grok_delivery = PullDriverDelivery()
+    u_rows, _ = _dispatched_shard_pages(repo=FACTORY_REPO, head=u_pr.head)
+
+    class _FailingWorkflowRunsGh(_DispatchPollGh):
+        def __call__(self, argv, timeout):
+            if any("/actions/runs?head_sha=" in part for part in argv):
+                self.calls.append(list(argv))
+                return GhResult(1, "", "gh: Service Unavailable (HTTP 503)")
+            return super().__call__(argv, timeout)
+
+    def poll_with_503(checks: list[dict]) -> CIResult:
+        gh = _FailingWorkflowRunsGh(MAIN_REPAIR_FACTORY_MD, checks, [])
+        gh.head = u_pr.head
+        gh.pull = {
+            "state": "open",
+            "head": {"sha": u_pr.head, "ref": "factory/issue-900"},
+            "base": {"ref": "main", "sha": "b" * 40},
+            "labels": [],
+        }
+        gh.issues = [{"number": 42, "pull_request": {}, "labels": []}]
+        orch = replace(live_config(), projects=(Project(FACTORY_REPO, factory_ref="main"),))
+        source = LivePollSource(orch, gh_runner=gh, fed_pulls=FedPulls(u_board.queue.path))
+        try:
+            (ticket,) = source.tracked_tickets((TicketRef(FACTORY_REPO, "42", "github"),))
+        finally:
+            source.close()
+        return ticket.ci[u_pr.head]
+
+    u_pr.ci[u_pr.head] = poll_with_503(u_rows[:-1])
+    u_ready = u_board.ready(u_pr, u_pr.head)
+    u_board.poll()
+    assert u_board.attention(reason) == []
+    assert claim_next(u_board.queue.path, claimer="local", now=lambda: u_board.now[0]) is None
+    assert u_board.outcome(u_ready) is None
+
+    u_pr.ci[u_pr.head] = poll_with_503(u_rows)
+    u_board.poll()
+    assert u_board.outcome(u_ready) == "queued-review"

@@ -1166,10 +1166,18 @@ class GitHubReviewActions:
 
         runs = _latest_attempts(runs)
         keep = [True] * len(runs)
-        if any(
+        has_failed_suite = any(
             run.get("conclusion") in CHECK_FAILED and _check_suite_id(run) is not None
             for run in runs
-        ):
+        )
+        has_required_suite = bool(required_checks) and any(
+            _matches_required(str(run.get("name")), required_checks)
+            and (_check_suite_id(run) is not None or _actions_run_id(run) is not None)
+            for run in runs
+        )
+        workflow_runs: dict[int, _WorkflowRunMeta] | None | object = None
+        read_workflows = has_failed_suite or has_required_suite
+        if read_workflows:
             workflow_runs = self._head_workflow_runs(repo, head)
             if workflow_runs is _WORKFLOW_RUNS_SHORT_READ:
                 return CIResult(
@@ -1177,9 +1185,29 @@ class GitHubReviewActions:
                     checks=tuple(_check_row(run, gates=False) for run in runs),
                     observation_complete=False,
                 )
-            if isinstance(workflow_runs, dict) and workflow_runs:
+            if has_failed_suite and isinstance(workflow_runs, dict) and workflow_runs:
                 keep = _filter_non_pr_runs(runs, workflow_runs, required_checks)
-        checks = tuple(map(_check_row, runs, keep))
+        workflow_map = workflow_runs if isinstance(workflow_runs, dict) else None
+        runs_by_id = (
+            {str(meta.run_id): meta for meta in workflow_map.values()}
+            if workflow_map is not None
+            else {}
+        )
+        unread_workflows = read_workflows and workflow_map is None
+        checks = tuple(
+            _check_row(
+                run,
+                gate,
+                run_status=_workflow_run_status(
+                    run,
+                    workflow_map,
+                    runs_by_id,
+                    unread=unread_workflows,
+                    required_checks=required_checks,
+                ),
+            )
+            for run, gate in zip(runs, keep, strict=True)
+        )
         statuses = _status_rows(combined)
         failed: list[FailedCheck] = []
         pending: list[str] = []
@@ -1276,10 +1304,13 @@ class GitHubReviewActions:
             return _WORKFLOW_RUNS_SHORT_READ
         result: dict[int, _WorkflowRunMeta] = {}
         for item in raw_runs:
-            run_id = item.get("id")
+            run_id = _int(item.get("id"))
             suite_id = _int(item.get("check_suite_id"))
             event = item.get("event")
-            if _int(run_id) is None or suite_id is None or not isinstance(event, str):
+            if run_id is None or suite_id is None or not isinstance(event, str):
+                continue
+            item_head = item.get("head_sha")
+            if isinstance(item_head, str) and item_head and item_head.lower() != head.lower():
                 continue
             run_number = _int(item.get("run_number"))
             path = item.get("path")
@@ -1290,11 +1321,15 @@ class GitHubReviewActions:
                 workflow = f"workflow-id:{workflow_id}"
             else:
                 workflow = None
+            status = item.get("status")
+            conclusion = item.get("conclusion")
             result[suite_id] = _WorkflowRunMeta(
                 run_id=run_id,
                 run_number=-1 if run_number is None else run_number,
                 event=event,
                 workflow=workflow,
+                status=status if isinstance(status, str) and status else None,
+                conclusion=conclusion if isinstance(conclusion, str) and conclusion else None,
             )
         return result
 
@@ -1842,6 +1877,8 @@ class _WorkflowRunMeta:
     run_number: int
     event: str
     workflow: str | None
+    status: str | None = None
+    conclusion: str | None = None
 
 
 def _run_app_key(run: Mapping[str, Any]) -> str:
@@ -2002,7 +2039,47 @@ def _failed_check(name: str, details: object, cause: Cause, signal: str | None) 
     )
 
 
-def _check_row(run: dict[str, Any], gates: bool = True) -> CheckRow:
+def _actions_run_id(run: Mapping[str, Any]) -> str | None:
+    details = run.get("details_url")
+    if not isinstance(details, str):
+        return None
+    match = _ACTIONS_RUN.search(details)
+    return None if match is None else match.group(1)
+
+
+def _workflow_run_status(
+    run: Mapping[str, Any],
+    workflow_runs: Mapping[int, _WorkflowRunMeta] | None,
+    runs_by_id: Mapping[str, _WorkflowRunMeta],
+    *,
+    unread: bool,
+    required_checks: Sequence[str],
+) -> str | None:
+    if unread:
+        if (
+            required_checks
+            and _matches_required(str(run.get("name")), required_checks)
+            and (_check_suite_id(run) is not None or _actions_run_id(run) is not None)
+        ):
+            return "unknown"
+        return None
+    if workflow_runs is None:
+        return None
+    suite_id = _check_suite_id(run)
+    meta = workflow_runs.get(suite_id) if suite_id is not None else None
+    if meta is None:
+        run_id = _actions_run_id(run)
+        meta = runs_by_id.get(run_id) if run_id is not None else None
+    if meta is None:
+        return None
+    if meta.conclusion is not None:
+        return "completed"
+    return meta.status
+
+
+def _check_row(
+    run: dict[str, Any], gates: bool = True, *, run_status: str | None = None
+) -> CheckRow:
     conclusion = run.get("conclusion")
     status = _board_status(run.get("status"), conclusion)
     details = run.get("details_url")
@@ -2019,6 +2096,7 @@ def _check_row(run: dict[str, Any], gates: bool = True) -> CheckRow:
         check_id=None if run.get("id") is None else str(run["id"]),
         workflow=_workflow_identity(run),
         gates=gates,
+        run_status=run_status,
     )
 
 
