@@ -1300,6 +1300,7 @@ TICKET_VIEWS = r"""
 (() => ({
   board: document.querySelector('.mc-tk-board').checkVisibility(),
   table: document.querySelector('.mc-tk-table').checkVisibility(),
+  tree: document.querySelector('#mc-tt').checkVisibility(),
   pressed: [...document.querySelectorAll('#mc-tk-views button')]
     .map(b => [b.getAttribute('data-tk-view'), b.getAttribute('aria-pressed')]),
   rows: document.querySelectorAll('.mc-tk-table tbody tr[data-row]').length,
@@ -1341,8 +1342,11 @@ def _pick_view(chrome: _Chrome, view: str) -> dict:
 
 
 def test_tickets_view_toggle_switches_in_page_and_survives_a_reload(tmp_path: Path) -> None:
-    board_pressed = [["board", "true"], ["table", "false"]]
-    table_pressed = [["board", "false"], ["table", "true"]]
+    def check_view(seen: dict, active: str) -> None:
+        views = ("board", "table", "tree")
+        assert [v for v in views if seen[v]] == [active], seen
+        assert seen["pressed"] == [[v, str(v == active).lower()] for v in views], seen
+
     with _chrome(tmp_path) as (chrome, site):
         _open(chrome, site, "tickets.html")
         chrome.run("window.__marker = 1; true")
@@ -1350,16 +1354,40 @@ def test_tickets_view_toggle_switches_in_page_and_survives_a_reload(tmp_path: Pa
         picked = _pick_view(chrome, "table")
         _open(chrome, site, "tickets.html")
         reloaded = chrome.run(TICKET_VIEWS)
+        tree = _pick_view(chrome, "tree")
+        _open(chrome, site, "tickets.html")
+        tree_reloaded = chrome.run(TICKET_VIEWS)
         _pick_view(chrome, "board")
         _open(chrome, site, "tickets.html")
         back = chrome.run(TICKET_VIEWS)
-    assert (start["board"], start["table"], start["pressed"]) == (True, False, board_pressed), start
+    check_view(start, "board")
     assert start["rows"] > 0, start
-    assert (picked["board"], picked["table"], picked["pressed"]) == (False, True, table_pressed), picked
+    check_view(picked, "table")
     assert (picked["marker"], picked["navigations"]) == (True, 1), picked
-    assert (reloaded["board"], reloaded["table"], reloaded["pressed"]) == (False, True, table_pressed), reloaded
+    check_view(reloaded, "table")
     assert not reloaded["marker"], reloaded
-    assert (back["board"], back["table"], back["pressed"]) == (True, False, board_pressed), back
+    check_view(tree, "tree")
+    check_view(tree_reloaded, "tree")
+    check_view(back, "board")
+
+
+def test_tree_labels_stay_at_the_left_as_the_timeline_scrolls(tmp_path: Path) -> None:
+    pack = Path(__file__).parent / "fixtures/dashboard_tree/status.json"
+    with _chrome(tmp_path, width=900, overlay=json.loads(pack.read_text())) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        _pick_view(chrome, "tree")
+        geometry = chrome.run("""
+          (() => {
+            const box = document.querySelector('.mc-tt-scroll');
+            const labels = [...box.querySelectorAll('.mc-tt-label')];
+            const left = box.getBoundingClientRect().left;
+            const now = box.querySelector('.mc-tt-now');
+            box.scrollLeft = 310;
+            return [box.scrollLeft, now.offsetWidth, now.offsetHeight === box.scrollHeight,
+                    labels.map(n => [n.getBoundingClientRect().left - left, n.offsetWidth])];
+          })()
+        """)
+    assert geometry == [310, 276, True, [[0, 226]] * 4]
 
 
 def _paint_under_a_pinned_clock(chrome: _Chrome, site: _Site) -> None:

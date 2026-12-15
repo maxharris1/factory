@@ -17,8 +17,8 @@ from lib.dashboard_pages.common import (
 from lib.dashboard_pages.slots import TILE_STATE
 from lib.dashboard_static import read_asset
 
-CSS = read_asset("css/tickets.css")
-SCRIPT = read_asset("js/tickets.js")
+CSS = read_asset("css/tickets.css") + read_asset("css/tickets_tree.css")
+SCRIPT = read_asset("js/tickets_tree_layout.js") + read_asset("js/tickets.js")
 
 STRIP_HEIGHT = 6
 TABLE_CAP = 14
@@ -26,7 +26,7 @@ RELAY_WINDOW = 6
 _VERDICT = {"routed": "accent", "shipped": "ok", "stale": "muted", "rejected": "warn",
             "stuck": "bad", "blocked": "bad", "waiting": "warn", "unstuck": "accent", "other": "muted"}
 _NEEDS_ME = {"waiting", "stopped", "stale"}
-VIEWS = (("board", "board"), ("table", "table"))
+VIEWS = (("board", "board"), ("table", "table"), ("tree", "tree"))
 STATES = ("open", "shipped", "stopped")
 LOG_FILTERS = (("all", "all"), ("needs", "needs me"), ("shipped", "shipped"), ("wakes", "grok wakes"))
 SEARCH_HINT = "a ticket id, a PR number, or words from the title"
@@ -1128,6 +1128,7 @@ def render_main(snapshot: dict) -> str:
     else:
         board_html = "".join(_column_html(col) for col in view.columns)
         inner = f'<div class="mc-tk-board" data-pane="board">{board_html}</div>{_table_html(view)}'
+    inner += '<div id="mc-tt" data-pane="tree"></div>'
     count_text = f"{_num(view.open)} open" if view.available else ""
     count_html = (
         f'<span class="mc-tk-open-head"><span id="mc-tk-count">{_e(count_text)}</span>{_views_html()}</span>'
