@@ -11,6 +11,7 @@ from dataclasses import asdict
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -20,10 +21,35 @@ from lib.load import load_yaml
 from lib.markdown_fences import non_fenced_lines
 from lib.orch_yml import OrchConfig
 from lib.project_adoption import AdoptionReport, discover_project
-from lib.project_identity import InvalidRepoError, ProjectIdentityRegistry, UnknownRepoError
+from lib.project_identity import (
+    InvalidRepoError,
+    ProjectId,
+    ProjectIdentityRegistry,
+    UnknownRepoError,
+    normalize_repo,
+    split_repo,
+)
 from lib.project_manifest import TrustedSettings, import_registration, validate_manifest
 from lib.project_profiles import PROFILES
-from lib.project_provision_plan import ADOPT, CREATE, VISIBILITIES, ProvisionRequest, preview, render
+from lib.project_provision import (
+    ProvisionMarker,
+    RemoteFile,
+    RemoteRepo,
+    StagedRegistration,
+)
+from lib.project_provision_plan import (
+    ADOPT,
+    CREATE,
+    VISIBILITIES,
+    Blocker,
+    FileAction,
+    Operation,
+    ProvisionPlan,
+    ProvisionRequest,
+    RegistrationChange,
+    preview,
+    render,
+)
 from lib.remote import RemoteError, plain_branch
 from lib.self_deploy import own_repo
 from lib.ticket_check_git import GitCheckoutError, git_tree_blobs, resolve_checkout_root, resolve_trusted_revision
@@ -32,6 +58,148 @@ SECTIONS = ("Vision", "Users", "Exclusions", "Proof journeys", "Open decisions")
 _NAMES = {name.casefold(): name for name in SECTIONS}
 _STALE_PLAN_KEYS = ("approval", "apply", "activation")
 _DISCOVERY_MODES = {"init": CREATE, "adopt": ADOPT}
+_PLAN_NESTED_ITEMS: dict[str, type[Any]] = {
+    "registration": RegistrationChange,
+    "files": FileAction,
+    "operations": Operation,
+    "blockers": Blocker,
+}
+_PLAN_STR_TUPLES = frozenset({"labels", "checks", "access", "host_tasks"})
+_MISSING_PLAN_ERROR = "missing or invalid recorded plan; run orch project plan first"
+
+
+class LocalTracker:
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+
+    def _path(self, *parts: str, under: Path | None = None) -> Path:
+        root = self.root.resolve()
+        base = root if under is None else under.resolve()
+        if not base.is_relative_to(root):
+            raise ValueError(f"path escapes rehearsal root: {base}")
+        candidate = base
+        for part in parts:
+            if not part or part.startswith("/") or "\x00" in part or ".." in Path(part).parts:
+                raise ValueError(f"invalid path component: {part!r}")
+            candidate = candidate / part
+        resolved = candidate.resolve()
+        if resolved == base or not resolved.is_relative_to(base) or not resolved.is_relative_to(root):
+            raise ValueError(f"path escapes rehearsal root: {'/'.join(parts)!r}")
+        return resolved
+
+    def _repo_dir(self, repo: str) -> Path:
+        owner, name = split_repo(repo)
+        return self._path(owner, name)
+
+    def _branch_dir(self, repo: str, branch: str) -> Path:
+        branches = self._path("branches", under=self._repo_dir(repo))
+        return self._path(branch, under=branches)
+
+    def _file_path(self, repo: str, branch: str, path: str) -> Path:
+        return self._path(path, under=self._branch_dir(repo, branch))
+
+    def get_repo(self, repo: str) -> RemoteRepo | None:
+        path = self._path("repo.json", under=self._repo_dir(repo))
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        raw_marker = data.get("marker")
+        marker = (
+            None
+            if raw_marker is None
+            else ProvisionMarker(ProjectId(raw_marker["project_id"]), raw_marker["plan_digest"])
+        )
+        return RemoteRepo(data["repo"], data["repo_id"], data["visibility"], marker)
+
+    def create_repo(self, repo: str, visibility: str, marker: ProvisionMarker) -> RemoteRepo:
+        name = normalize_repo(repo)
+        path = self._path("repo.json", under=self._repo_dir(name))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        repo_id = f"local-{sha256(name.encode('utf-8')).hexdigest()[:16]}"
+        remote = RemoteRepo(name, repo_id, visibility, marker)
+        payload = {
+            "repo": remote.repo,
+            "repo_id": remote.repo_id,
+            "visibility": remote.visibility,
+            "marker": {"project_id": marker.project_id, "plan_digest": marker.plan_digest},
+        }
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        return remote
+
+    def branch_exists(self, repo: str, branch: str) -> bool:
+        return self._branch_dir(repo, branch).is_dir()
+
+    def create_branch(self, repo: str, branch: str) -> None:
+        self._branch_dir(repo, branch).mkdir(parents=True, exist_ok=True)
+
+    def list_files(self, repo: str, branch: str) -> Mapping[str, RemoteFile]:
+        branch_dir = self._branch_dir(repo, branch)
+        if not branch_dir.is_dir():
+            return {}
+        files: dict[str, RemoteFile] = {}
+        for entry in sorted(branch_dir.rglob("*")):
+            if entry.is_symlink() and not entry.resolve().is_relative_to(branch_dir):
+                raise ValueError(f"path escapes rehearsal root: {entry}")
+            if entry.is_file():
+                rel = entry.relative_to(branch_dir).as_posix()
+                files[rel] = RemoteFile(entry.read_bytes(), bool(entry.stat().st_mode & 0o100))
+        return files
+
+    def get_file(self, repo: str, branch: str, path: str) -> RemoteFile | None:
+        target = self._file_path(repo, branch, path)
+        if not target.is_file():
+            return None
+        return RemoteFile(target.read_bytes(), bool(target.stat().st_mode & 0o100))
+
+    def create_file(self, repo: str, branch: str, path: str, content: bytes, executable: bool) -> bool:
+        target = self._file_path(repo, branch, path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with target.open("xb") as handle:
+                handle.write(content)
+        except FileExistsError:
+            return False
+        target.chmod(0o755 if executable else 0o644)
+        return True
+
+    def _labels(self, repo: str) -> list[str]:
+        path = self._path("labels.json", under=self._repo_dir(repo))
+        if not path.exists():
+            return []
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
+            raise ValueError(f"{path}: expected a JSON list of labels")
+        return data
+
+    def has_label(self, repo: str, label: str) -> bool:
+        return label in self._labels(repo)
+
+    def create_label(self, repo: str, label: str) -> None:
+        current = self._labels(repo)
+        if label in current:
+            return
+        path = self._path("labels.json", under=self._repo_dir(repo))
+        _write_atomic(path, json.dumps(sorted({*current, label}), indent=2) + "\n")
+
+    def get_staged_registration(self, repo: str) -> StagedRegistration | None:
+        path = self._path("registration.json", under=self._repo_dir(repo))
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        changes = tuple(RegistrationChange(**item) for item in data["changes"])
+        return StagedRegistration(
+            repo=data["repo"],
+            project_id=ProjectId(data["project_id"]),
+            plan_digest=data["plan_digest"],
+            changes=changes,
+        )
+
+    def stage_registration(self, registration: StagedRegistration) -> None:
+        path = self._path("registration.json", under=self._repo_dir(registration.repo))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(json.dumps(asdict(registration), indent=2, sort_keys=True) + "\n")
 
 
 def record_findings(text: str) -> list[str]:
@@ -297,8 +465,8 @@ def _adopt(args: argparse.Namespace) -> int:
     return 0
 
 
-def _plan(args: argparse.Namespace) -> int:
-    progress_path = args.state / "progress.json"
+def _load_progress(state: Path) -> dict[str, Any]:
+    progress_path = state / "progress.json"
     raw_progress = progress_path.read_text(encoding="utf-8")
     try:
         progress = json.loads(raw_progress)
@@ -316,6 +484,59 @@ def _plan(args: argparse.Namespace) -> int:
     discovery = progress.get("discovery")
     if discovery is not None and not isinstance(discovery, dict):
         raise ValueError(f"{progress_path}: invalid discovery record")
+    return progress
+
+
+def _recorded_plan(progress: Mapping[str, Any]) -> tuple[ProvisionPlan, ProvisionRequest]:
+    record = progress.get("plan")
+    if not isinstance(record, dict):
+        raise ValueError(_MISSING_PLAN_ERROR)
+    raw_plan = record.get("plan")
+    raw_request = record.get("request")
+    if not isinstance(raw_plan, dict) or not isinstance(raw_request, dict):
+        raise ValueError(_MISSING_PLAN_ERROR)
+
+    raw_owners = raw_request.get("create_owners")
+    if not isinstance(raw_owners, list) or not all(isinstance(owner, str) for owner in raw_owners):
+        raise ValueError(_MISSING_PLAN_ERROR)
+    try:
+        request = ProvisionRequest(**{**raw_request, "create_owners": frozenset(raw_owners)})
+    except TypeError as exc:
+        raise ValueError(_MISSING_PLAN_ERROR) from exc
+    if (
+        not isinstance(request.mode, str)
+        or not isinstance(request.profile, str)
+        or (request.visibility is not None and not isinstance(request.visibility, str))
+    ):
+        raise ValueError(_MISSING_PLAN_ERROR)
+
+    converted: dict[str, Any] = {}
+    for key, value in raw_plan.items():
+        if key in _PLAN_NESTED_ITEMS:
+            if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+                raise ValueError(_MISSING_PLAN_ERROR)
+            item_cls = _PLAN_NESTED_ITEMS[key]
+            try:
+                converted[key] = tuple(item_cls(**item) for item in value)
+            except TypeError as exc:
+                raise ValueError(_MISSING_PLAN_ERROR) from exc
+        elif key in _PLAN_STR_TUPLES:
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise ValueError(_MISSING_PLAN_ERROR)
+            converted[key] = tuple(value)
+        else:
+            converted[key] = value
+    try:
+        plan = ProvisionPlan(**converted)
+    except TypeError as exc:
+        raise ValueError(_MISSING_PLAN_ERROR) from exc
+    return plan, request
+
+
+def _plan(args: argparse.Namespace) -> int:
+    progress = _load_progress(args.state)
+    manifest_entry = progress["manifest"]
+    discovery = progress.get("discovery")
 
     mode = args.mode
     if mode is None:
