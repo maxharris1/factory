@@ -93,9 +93,10 @@ body:has(.ql-replay) #hud{flex:1;min-height:0;display:flex;flex-direction:column
 flex:1;min-height:0;display:flex;flex-direction:column}
 .tk-view:has(.ql-replay){gap:0}
 .ql-replay{flex:1;min-height:0;margin-top:12px;overflow-y:auto;align-content:start;grid-auto-rows:max-content;
-container-type:size}
+row-gap:8px;container-type:size}
 .ql-replay>.ql-browser{display:contents}
-.ql-screen{position:sticky;top:0;z-index:1;display:flex;flex-direction:column;max-height:60cqh;padding-bottom:4px;
+.ql-replay .ql-legend,.ql-replay .ql-shots{margin-top:0}
+.ql-screen{position:sticky;top:0;z-index:1;display:flex;flex-direction:column;max-height:55cqh;padding-bottom:4px;
 background:var(--panel)}
 .ql-screen>.ql-stage{flex:0 1 auto;min-height:0}
 .ql-screen>.ql-address{flex-wrap:nowrap;white-space:nowrap;overflow:hidden}

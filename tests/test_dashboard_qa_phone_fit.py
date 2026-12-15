@@ -65,10 +65,9 @@ LANE_PHONE = BOX + r"""
 const view = document.getElementById('tk-view'), crumbs = view.querySelector('.ql-crumbs');
 const area = view.querySelector('.ql-replay'), strip = view.querySelector('.ql-shots');
 const words = [...view.querySelectorAll('h2')].find(h => h.textContent.startsWith('In its own words'));
-area.scrollTop = 0;
 const shots = [...strip.querySelectorAll('.ql-shot')], outer = box(strip);
 const seen = {
-  page: document.scrollingElement.scrollWidth,
+  page: document.scrollingElement.scrollWidth, area: box(area), below: box(view.querySelector('.ql-screen')).bottom,
   crumbs: [crumbs.textContent, box(crumbs).height], here: crumbs.querySelector('[aria-current]').getAttribute('href'),
   strip: outer, words: box(words), head: box(view.querySelector('.ql-head .ql-strip')).height,
   inside: shots.every(s => (r => r.top >= outer.top - 0.5 && r.bottom <= outer.bottom + 0.5)(box(s))),
@@ -83,13 +82,19 @@ return seen; })()
 """
 
 
-def test_replay_lane_at_390_counts_lanes_and_keeps_thumbnails_above_the_words(tmp_path: Path) -> None:
-    with _lane_page(tmp_path, 390, 844, REPLAY, _replay_records()) as chrome:
+@pytest.mark.parametrize("opened_at", [390, 1440])
+def test_replay_lane_at_390_counts_lanes_and_keeps_thumbnails_above_the_words(tmp_path: Path, opened_at: int) -> None:
+    with _lane_page(tmp_path, opened_at, 844, REPLAY, _replay_records()) as chrome:
         _ready(chrome, LANE_LOADED)
+        if opened_at != 390:
+            lane_phone._resize(chrome, 390, 844)
+            _ready(chrome, "window.innerWidth === 390")
+            chrome.run(lane_phone.FRAMES)
         seen = chrome.run(LANE_PHONE)
     assert seen["crumbs"] == ["cleffy#40 · qa 1 · lane 1 of 2", 32] and seen["page"] <= 390, seen
     assert seen["head"] == 12, seen
     assert seen["inside"] and seen["strip"]["bottom"] <= seen["words"]["top"], seen
+    assert seen["below"] <= seen["strip"]["top"] and seen["strip"]["bottom"] <= seen["area"]["bottom"], seen
     assert len(seen["hits"]) >= 2 and all(seen["hits"]), seen
     assert seen["scrolled"] > 0 and seen["screen"]["top"] >= 0 and seen["screen"]["bottom"] <= 844, seen
 
