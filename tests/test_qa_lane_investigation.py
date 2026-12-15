@@ -449,6 +449,22 @@ def _missing_observations(lane: SimpleNamespace) -> InvestigationRequest:
     return replace(lane.request, measurement=replace(lane.request.measurement, observations=None))
 
 
+def _missing_measured_baseline(lane: SimpleNamespace) -> InvestigationRequest:
+    return replace(lane.request, measurement=replace(lane.request.measurement, measured_baseline=None))
+
+
+def _same_count_replacement_baseline(lane: SimpleNamespace) -> InvestigationRequest:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'reseeded' WHERE id = 1")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    reseeded_baseline = qa_fixture_db.aggregate(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'first' WHERE id = 1")
+        conn.commit()
+    return replace(lane.request, target=replace(lane.target, baseline=reseeded_baseline))
+
+
 def _forged_baseline_mismatch(lane: SimpleNamespace) -> InvestigationRequest:
     with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
         conn.execute("DELETE FROM tickets")
@@ -596,6 +612,16 @@ def _reset_left_changes(lane: SimpleNamespace) -> InvestigationRequest:
             id="missing-observations",
         ),
         pytest.param(
+            _missing_measured_baseline,
+            "no measured baseline",
+            id="missing-measured-baseline",
+        ),
+        pytest.param(
+            _same_count_replacement_baseline,
+            "claim-time baseline does not match the measured baseline",
+            id="same-count-replacement-baseline",
+        ),
+        pytest.param(
             _forged_baseline_mismatch,
             "claim-time baseline does not match the measured baseline",
             id="forged-baseline-mismatch",
@@ -674,6 +700,28 @@ def test_declines_unmeasured_database_in_same_lane_root(lane: SimpleNamespace) -
         "fixture handle does not match the measured database"
     )
     assert not (lane.work_dir / "exploration").exists()
+
+
+def test_in_place_baseline_mutation_declines_until_remeasured(lane: SimpleNamespace) -> None:
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'reseeded' WHERE id = 1")
+        conn.commit()
+    qa_fixture_db.snapshot(lane.handle, env=lane.env)
+    reseeded = qa_fixture_db.aggregate(lane.handle, env=lane.env)
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'first' WHERE id = 1")
+        conn.commit()
+
+    lane.baseline["tickets"] = reseeded["tickets"]
+    assert check_eligibility(lane.request, clock=lambda: NOW) == Declined(
+        "claim-time baseline does not match the measured baseline"
+    )
+
+    with qa_fixture_db.open_readwrite(lane.handle, env=lane.env) as conn:
+        conn.execute("UPDATE tickets SET title = 'reseeded' WHERE id = 1")
+        conn.commit()
+    fresh = measure(lane.request.binding, lane.target, QA, probes=lane.probes)
+    assert isinstance(check_eligibility(replace(lane.request, measurement=fresh), clock=lambda: NOW), Eligible)
 
 
 def test_request_rejects_invalid_fields(lane: SimpleNamespace) -> None:

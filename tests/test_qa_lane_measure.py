@@ -14,7 +14,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -24,7 +24,7 @@ from lib import qa_exploration, qa_fixture_db
 from lib.brief.qa import Scenario as LaneScenario
 from lib.factory_md import QA_RUNNERS, QaConfig, QaLane, QaRunner
 from lib.qa_env_manifest import ClaimRequirement, ManifestOrigin, build_manifest, probe_job_for
-from lib.qa_fixture_db import FixtureRefused, LaneHandle, claim
+from lib.qa_fixture_db import FixtureRefused, LaneHandle, TableStat, claim
 from lib.qa_lane_measure import (
     LaneBinding,
     LaneMeasurement,
@@ -1588,3 +1588,46 @@ def test_measure_binds_loopback_origin_and_validates_measurement(
     for bad in ("http://example.com:80", "https://127.0.0.1:8080", "http://127.0.0.1:8080/", "http://127.0.0.1:0"):
         with pytest.raises(ValueError, match="canonical loopback http origin"):
             LaneMeasurement(binding, (app_ok,), measured_origin=bad)
+
+
+def test_measure_binds_immutable_baseline_and_validates_measurement(
+    dashboard_lane: SimpleNamespace, tmp_path: Path
+) -> None:
+    lane = dashboard_lane
+    qa = _qa_config(profile="none")
+    mutable_baseline = dict(lane.baseline)
+
+    measured = measure(lane.binding, replace(lane.target, baseline=mutable_baseline), qa, probes=_lane_probes(lane))
+    assert isinstance(measured.measured_baseline, MappingProxyType)
+    assert measured.measured_baseline == lane.baseline
+    assert "measured_baseline" not in measured.receipt()
+    mutable_baseline.clear()
+    assert measured.measured_baseline == lane.baseline
+    with pytest.raises(TypeError):
+        measured.measured_baseline["feeder_items"] = TableStat(0, "0" * 64)  # type: ignore[index]
+
+    no_handle = measure(lane.binding, replace(lane.target, handle=None, baseline=None), qa, probes=_lane_probes(lane))
+    assert _statuses(no_handle)[caps.FIXTURES] == caps.INAPPLICABLE
+    assert no_handle.measured_baseline is None
+
+    no_baseline = measure(lane.binding, replace(lane.target, baseline=None), qa, probes=_lane_probes(lane))
+    assert _statuses(no_baseline)[caps.FIXTURES] == caps.UNAVAILABLE
+    assert no_baseline.measured_baseline is None
+
+    no_restore = measure(lane.binding, lane.target, qa, probes=_lane_probes(lane, restore=lambda _h, _e: None))
+    assert _statuses(no_restore)[caps.FIXTURES] == caps.UNAVAILABLE
+    assert no_restore.measured_baseline is None
+
+    binding = _binding(tmp_path)
+    fix_ok = Measured(caps.FIXTURES, caps.MEASURED, "reset ok", binding)
+    fix_na = Measured(caps.FIXTURES, caps.INAPPLICABLE, "no handle", binding)
+    raw = {"tickets": TableStat(2, "a" * 64)}
+    direct = LaneMeasurement(binding, (fix_ok,), measured_baseline=raw)
+    assert isinstance(direct.measured_baseline, MappingProxyType)
+    raw["tickets"] = TableStat(2, "b" * 64)
+    assert direct.measured_baseline == {"tickets": TableStat(2, "a" * 64)}
+    with pytest.raises(ValueError, match="measured fixtures"):
+        LaneMeasurement(binding, (fix_na,), measured_baseline=raw)
+    for bad in ("not-a-mapping", {1: TableStat(1, "a")}, {"tickets": ("1", "a")}):
+        with pytest.raises(ValueError, match="measured_baseline"):
+            LaneMeasurement(binding, (fix_ok,), measured_baseline=bad)  # type: ignore[arg-type]

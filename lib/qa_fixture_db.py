@@ -142,11 +142,6 @@ def snapshot_aggregate(
         conn.close()
 
 
-def has_snapshot(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> bool:
-    """Whether this claim has a readable baseline snapshot."""
-    return snapshot_aggregate(handle, env=env) is not None
-
-
 def restore(handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> None:
     _verify(handle, os.environ if env is None else env)
     baseline, exists = _baseline(handle)

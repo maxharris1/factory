@@ -138,10 +138,15 @@ def _check_isolated_reset(
         os.path.realpath(handle.db) not in {os.path.realpath(path) for path in manifest.scratch.paths}
     ):
         return Declined("fixture handle does not match the measured database")
+    measured_baseline = measurement.measured_baseline
+    if measured_baseline is None:
+        return Declined("no measured baseline")
+    if qa_fixture_db.compare(measured_baseline, target.baseline):
+        return Declined("claim-time baseline does not match the measured baseline")
     observations = measurement.observations
     expected_tables = {
         name: {"before_rows": stat.rows, "after_rows": stat.rows, "changed": False}
-        for name, stat in target.baseline.items()
+        for name, stat in measured_baseline.items()
     }
     if (
         observations is None
@@ -160,7 +165,7 @@ def _check_isolated_reset(
         return Declined(f"fixture isolation refused ({type(exc).__name__})")
     if snapshot_stats is None:
         return Declined("no fixture baseline snapshot")
-    if qa_fixture_db.compare(target.baseline, snapshot_stats):
+    if qa_fixture_db.compare(measured_baseline, snapshot_stats):
         return Declined("fixture baseline snapshot does not match claim-time baseline")
     return None
 

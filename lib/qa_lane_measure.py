@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from lib import qa_browser_evidence
@@ -55,6 +56,13 @@ _REQUIRED_BROWSER_SIGNALS = ("response", "console")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FixtureOp = Callable[[LaneHandle, Mapping[str, str] | None], None]
 _FixtureResult = tuple[str, str, dict[str, object] | None]
+_ResetResult = tuple[str, str, dict[str, object] | None, dict[str, TableStat] | None]
+
+
+def _valid_baseline(value: object) -> bool:
+    return isinstance(value, Mapping) and all(
+        type(name) is str and isinstance(stat, TableStat) for name, stat in value.items()
+    )
 
 
 def _check_int(value: object, what: str, *, minimum: int) -> int:
@@ -183,6 +191,7 @@ class LaneMeasurement:
     observations: Observations | None = None
     manifest: EnvironmentManifest | None = None
     measured_origin: str | None = None
+    measured_baseline: Mapping[str, TableStat] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.binding, LaneBinding):
@@ -212,6 +221,12 @@ class LaneMeasurement:
                 raise ValueError("measured_origin must be a canonical loopback http origin")
             if not any(item.capability == caps.APP_SERVICES and item.status == MEASURED for item in self.measured):
                 raise ValueError("measured_origin requires measured app services")
+        if self.measured_baseline is not None:
+            if not _valid_baseline(self.measured_baseline):
+                raise ValueError("measured_baseline must map table names to TableStat")
+            if not any(item.capability == caps.FIXTURES and item.status == MEASURED for item in self.measured):
+                raise ValueError("measured_baseline requires measured fixtures")
+            object.__setattr__(self, "measured_baseline", MappingProxyType(dict(self.measured_baseline)))
 
     def receipt(self) -> dict[str, object]:
         receipt: dict[str, object] = {
@@ -375,10 +390,7 @@ class LaneTarget:
             raise ValueError("env must be a mapping or None")
         if self.queue_db is not None and not isinstance(self.queue_db, Path):
             raise ValueError("queue_db must be a Path or None")
-        if self.baseline is not None and not (
-            isinstance(self.baseline, Mapping)
-            and all(type(name) is str and isinstance(stat, TableStat) for name, stat in self.baseline.items())
-        ):
+        if self.baseline is not None and not _valid_baseline(self.baseline):
             raise ValueError("baseline must map table names to TableStat or be None")
 
 
@@ -602,26 +614,27 @@ def _probe_isolation(binding: LaneBinding, target: LaneTarget) -> _FixtureResult
     return MEASURED, f"{len(current)} tables match claim baseline", record
 
 
-def _probe_reset(binding: LaneBinding, target: LaneTarget, probes: LaneProbes) -> _FixtureResult:
+def _probe_reset(binding: LaneBinding, target: LaneTarget, probes: LaneProbes) -> _ResetResult:
     gate = _fixture_gate(binding, target)
     if gate is not None:
-        return *gate, None
-    handle, baseline, env = target.handle, target.baseline, target.env
-    assert handle is not None and baseline is not None
+        return *gate, None, None
+    handle, raw_baseline, env = target.handle, target.baseline, target.env
+    assert handle is not None and raw_baseline is not None
+    baseline = dict(raw_baseline)
     try:
         before = qa_fixture_db.aggregate(handle, env=env)
         probes.mutate(handle, env)
         if not qa_fixture_db.compare(before, qa_fixture_db.aggregate(handle, env=env)):
-            return UNAVAILABLE, "probe mutation changed nothing", None
+            return UNAVAILABLE, "probe mutation changed nothing", None, None
         probes.restore(handle, env)
         after = qa_fixture_db.aggregate(handle, env=env)
     except Exception as exc:
-        return UNAVAILABLE, f"fixture reset failed ({type(exc).__name__})", None
+        return UNAVAILABLE, f"fixture reset failed ({type(exc).__name__})", None, None
     record = qa_fixture_db.evidence(handle, baseline, after)
     changed = qa_fixture_db.compare(baseline, after)
     if changed:
-        return UNAVAILABLE, f"reset left {len(changed)} tables changed", record
-    return MEASURED, f"reset restored {len(after)} tables to claim baseline", record
+        return UNAVAILABLE, f"reset left {len(changed)} tables changed", record, None
+    return MEASURED, f"reset restored {len(after)} tables to claim baseline", record, after
 
 
 def measure(
@@ -656,14 +669,17 @@ def measure(
     browser_status, browser_reason, browser_report = _probe_browser(target, probes)
     artifacts_status, artifacts_reason, artifact_dir = _probe_artifacts(binding, target)
     isolation = _probe_isolation(binding, target)
-    reset = _probe_reset(binding, target, probes)
+    reset_status, reset_reason, reset_record, reset_baseline = _probe_reset(binding, target, probes)
     results = {
         caps.APP_SERVICES: app_services,
         caps.BROWSER: (browser_status, browser_reason),
         caps.ARTIFACTS: (artifacts_status, artifacts_reason),
     }
     evidence: dict[str, dict[str, object]] = {}
-    for name, (status, reason, record) in ((caps.DATASTORE, isolation), (caps.FIXTURES, reset)):
+    for name, (status, reason, record) in (
+        (caps.DATASTORE, isolation),
+        (caps.FIXTURES, (reset_status, reset_reason, reset_record)),
+    ):
         if record is not None:
             try:
                 qa_fixture_db.check_record(record)
@@ -682,6 +698,9 @@ def measure(
         parsed_origin = loopback_origin(target.base_url)
         if parsed_origin is not None:
             measured_origin = _format_loopback_origin(parsed_origin)
+    measured_baseline: Mapping[str, TableStat] | None = None
+    if results[caps.FIXTURES][0] == MEASURED and reset_baseline is not None:
+        measured_baseline = MappingProxyType(dict(reset_baseline))
 
     measured = tuple(Measured(name, *results[name], binding) for name in _PROBE_ORDER)
     observations = Observations(
@@ -710,4 +729,5 @@ def measure(
         observations=observations,
         manifest=scoped,
         measured_origin=measured_origin,
+        measured_baseline=measured_baseline,
     )
