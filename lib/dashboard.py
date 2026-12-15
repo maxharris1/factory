@@ -23,8 +23,9 @@ environment values, and of a head only the 7-character short sha in `ci_runs`; t
 ORCH_* path variables). SQLite takes the `round` field out of jobs.detail
 with json_extract; the round is kept only when it is digits/digits.
 The harness report takes only kind, risk and routing out of it the same
-way (lib/harness_report.py), and the open fault projection extracts only
-fault and device (lib/fault_wake.py). No full job detail is read.
+way (lib/harness_report.py), the open fault projection extracts only
+fault and device (lib/fault_wake.py), and supplied knowledge extracts only
+role_context.knowledge and knowledge (lib/dashboard_knowledge.py). No full job detail is read.
 Every free-text value (stuck reasons, poll_errors, deferrals, log lines)
 goes through `redact`. It runs its rules
 on the text as written and again on a decoded copy (percent and JSON
@@ -232,7 +233,7 @@ every <, > and & is written as a JSON escape:
     {schema: 1, generated_at_epoch, tickets: {"<repo>#<ticket_id>": record}}
     record:   {repo, ticket_id, state, state_age_seconds, round, hops,
                off_chart_count, terminal, hops_to_shipped, all_durations_known,
-               visits, shipped, stopped, spend, jobs, qa, actions}
+               visits, shipped, stopped, spend, jobs, qa, actions, knowledge}
     actions:  the ticket's status.json row `actions`, the same list
     spend:    {jobs, tokens_in, tokens_out, cost_usd} over every job the
                ticket ever had (ticket_totals), NO_SPEND with none
@@ -264,6 +265,25 @@ every <, > and & is written as a JSON escape:
                QA_RECORD_RUNS, each shaped as a qa.runs entry; runs of scope
                none and cancelled or stale runs are left out, except
                runs cancelled job-failed or job-cancelled, which can park QA
+    knowledge: per-job supplied knowledge from lib/dashboard_knowledge.py:
+               {jobs: [{job, action, state, reason, fallback, omitted,
+               withheld, foreign, more, facts: [{ref, reason, snippet, links,
+               more_links}]}], more}
+
+Knowledge (#4963): each ticket record carries bounded, project-scoped,
+redacted supplied knowledge for up to the 10 newest jobs (`more` counts the
+rest), up to 12 facts per job (`more` counts the rest) and up to 4 links per
+fact (`more_links` counts the rest). Each job's `job` is its 8-character id
+and `state` is `available`, `none` (null packet), or `unavailable` with
+`reason` `not-recorded` (no packet recorded or invalid detail JSON) or
+`unreadable` (packet failed `read_knowledge`). Anchors publish as
+`{repo, sha, path, line}` with 16-character sha parts, claims publish as
+`{kind: "claim", id_hash}` using the first 16 hex of sha256, same-project
+GitHub URLs publish as `{repo, path}`, foreign anchors and foreign GitHub
+URLs are dropped (foreign anchor facts counted in `foreign`), other URLs
+render via `redact`, and cross-project refs in snippets become
+`[other project]`. Old-snapshot contract: a tickets.json record with no
+`knowledge` key means unavailable.
 
 A key is the stored repo and ticket id, redacted but not cut short, so it
 can be longer than the record's shown `repo` and `ticket_id`. Tickets that
@@ -434,7 +454,8 @@ from lib.queue import (
 )
 from lib.role_router import ORCHESTRATOR_BOT, ROOT, ROUTING_PATH, role_matrix
 from lib.schema import TICKETS
-from lib import max_actions
+from lib import dashboard_knowledge, max_actions
+from lib.project_identity import ProjectIdentityRegistry
 from lib.qa_evidence import evidence_status
 from lib.status import PAUSED_STATES, _hold_approvers
 from lib.wait import OWNING_BOTS
@@ -780,6 +801,7 @@ def collect_snapshot(
     waiters: Mapping[str, Sequence[str] | None] | None = None,
     routing_path: Path = ROOT / ROUTING_PATH,
     inbox_waits: dict[tuple[str, str], tuple[str, str]] | None = None,
+    project_registry: ProjectIdentityRegistry | None = None,
 ) -> dict:
     """Read everything once. `last_cycle_at` is when the poller's last cycle
     ended (the live push passes it); without it poll health is "unknown".
@@ -861,6 +883,14 @@ def collect_snapshot(
         )
         measures = report_measures.measures(connection, now, total_slots=total_slots or None)
         open_faults = fault_wake.read_open_faults(connection, lambda: self_deploy.own_repo(ROOT))
+        knowledge = dashboard_knowledge.ticket_knowledge(
+            connection,
+            set(db["ticket_records"]),
+            db["tables"],
+            orch,
+            registry=project_registry,
+            actions=ACTIONS,
+        )
         connection.execute("COMMIT")
     except sqlite3.Error as exc:
         raise DashboardError(f"cannot read database: {exc}") from exc
@@ -914,6 +944,7 @@ def collect_snapshot(
                 {name: value for name, value in item.items() if name not in ("flow", "record")}
                 for item in db["ticket_jobs"].get(key, [])
             ],
+            "knowledge": knowledge.get(key, dashboard_knowledge.EMPTY),
         }
         for key, record in db["ticket_records"].items()
     }
@@ -3499,6 +3530,7 @@ def _read_db(
         engine_escalated = int(row["escalated"])
 
     return {
+        "tables": tables,
         "queue": {
             "totals": totals,
             "by_recipient_action": [groups[key] for key in sorted(groups)],

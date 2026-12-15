@@ -41,7 +41,7 @@ CLEFFY = "maxharris1/cleffy"
 RECORD_KEYS = {
     "repo", "ticket_id", "state", "state_age_seconds", "round", "hops", "off_chart_count",
     "terminal", "hops_to_shipped", "all_durations_known", "visits", "shipped", "stopped", "spend", "jobs", "qa",
-    "actions",
+    "actions", "knowledge",
 }
 VISIT_KEYS = {
     "state", "who", "started_at", "duration_seconds", "time_known", "off_chart", "reason", "current",

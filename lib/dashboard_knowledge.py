@@ -1,0 +1,347 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import urllib.parse
+from collections.abc import Iterable
+from typing import TYPE_CHECKING
+
+from lib import epoch
+from lib.project_identity import ProjectIdentityError, ProjectIdentityRegistry
+from lib.redact import redact
+from lib.role_context import KnowledgeContext, KnowledgeFact, read_knowledge
+
+if TYPE_CHECKING:
+    from lib.orch_yml import OrchConfig
+
+MAX_JOBS = 10
+MAX_FACTS = 12
+MAX_LINKS = 4
+SNIPPET_LIMIT = 300
+LINE_LIMIT = 300
+KNOWLEDGE_REASONS = ("required-policy", "retrieved", "trusted-fallback")
+OTHER_PROJECT_MARK = "[other project]"
+EMPTY: dict[str, object] = {"jobs": [], "more": 0}
+
+_DIGEST = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_WAIT_REPO = r"[\w.-]{1,39}/[\w.-]{1,100}"
+_REPO_NO_TRAILING_DOT = r"[\w.-]{1,39}/(?:[\w.-]{0,99}[\w-])"
+_ANCHOR = re.compile(
+    rf"^(?P<repo>{_WAIT_REPO})@(?P<sha>[0-9a-fA-F]{{7,64}}):(?P<path>[^#]+)#L(?P<line>[1-9][0-9]*)$",
+    re.ASCII,
+)
+_URL_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+_GITHUB_REF = re.compile(
+    rf"(?<![\w.-])(?:https?://)?(?:www\.)?github\.com/(?P<repo>{_REPO_NO_TRAILING_DOT})(?:/[^\s'\"<>),;\]]*)?",
+    re.ASCII | re.IGNORECASE,
+)
+_BARE_GITHUB_LINK = re.compile(
+    rf"^(?:www\.)?github\.com/(?P<repo>{_REPO_NO_TRAILING_DOT})(?:/.*)?$",
+    re.ASCII | re.IGNORECASE,
+)
+_ANCHOR_REF = re.compile(
+    rf"(?<![\w./-])(?P<repo>{_WAIT_REPO})@[0-9a-fA-F]{{7,64}}:[^\s'\"<>),;\]]*",
+    re.ASCII,
+)
+_ISSUE_REF = re.compile(
+    rf"(?<![\w./-])(?P<repo>{_WAIT_REPO})#[1-9][0-9]{{0,9}}(?!\w)",
+    re.ASCII,
+)
+
+
+def _clean(value: object, limit: int = LINE_LIMIT) -> str:
+    text = redact(str(value))
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text
+
+
+def _enum(value: object, allowed: Iterable[str]) -> str:
+    text = str(value)
+    return text if text in tuple(allowed) else "other"
+
+
+def _digest(value: str) -> list[str]:
+    low = value.lower()
+    if not _DIGEST.fullmatch(low):
+        return [_clean(value)]
+    return [low[i : i + 16] for i in range(0, len(low), 16)]
+
+
+def _id_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def _project_registry(
+    orch: OrchConfig | ProjectIdentityRegistry | None,
+    registry: ProjectIdentityRegistry | None,
+) -> ProjectIdentityRegistry | None:
+    if registry is not None:
+        return registry
+    if isinstance(orch, ProjectIdentityRegistry):
+        return orch
+    if orch is None:
+        return None
+    return ProjectIdentityRegistry.from_orch_config(orch)
+
+
+def _allowed_repos(repo: str, registry: ProjectIdentityRegistry | None) -> frozenset[str]:
+    own = repo.casefold()
+    if registry is None:
+        return frozenset({own})
+    try:
+        binding = registry.resolve_binding(repo)
+        project = registry.get_project(binding.project_id)
+    except ProjectIdentityError:
+        return frozenset({own})
+    if project is None:
+        return frozenset({own})
+    return frozenset({own, *(item.normalized_repo for item in project.repos)})
+
+
+def _parse_anchor(value: str) -> tuple[str, str, str, int] | None:
+    match = _ANCHOR.fullmatch(value)
+    if match is None:
+        return None
+    return match.group("repo"), match.group("sha"), match.group("path"), int(match.group("line"))
+
+
+def _publish_anchor(
+    repo: str, sha: str, path: str, line: int, allowed_repos: frozenset[str]
+) -> dict[str, object]:
+    return {
+        "repo": _clean(repo),
+        "sha": _digest(sha),
+        "path": _clean(_scrub_cross_project(path, allowed_repos)),
+        "line": line,
+    }
+
+
+def _publish_ref(ref_id: str, allowed_repos: frozenset[str]) -> dict[str, object] | None:
+    anchor = _parse_anchor(ref_id)
+    if anchor is not None:
+        repo, sha, path, line = anchor
+        if repo.casefold() not in allowed_repos:
+            return None
+        return _publish_anchor(repo, sha, path, line, allowed_repos)
+    return {"kind": "claim", "id_hash": _id_hash(ref_id.removeprefix("claim:"))}
+
+
+def _scrub_cross_project(text: str, allowed_repos: frozenset[str]) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        if match.group("repo").casefold() in allowed_repos:
+            return match.group(0)
+        trailing = "." if match.group(0).endswith(".") else ""
+        return OTHER_PROJECT_MARK + trailing
+
+    result = _GITHUB_REF.sub(_replace, text)
+    result = _ANCHOR_REF.sub(_replace, result)
+    return _ISSUE_REF.sub(_replace, result)
+
+
+def _publish_link(link: str, allowed_repos: frozenset[str]) -> dict[str, object] | str | None:
+    anchor = _parse_anchor(link)
+    if anchor is not None:
+        repo, sha, path, line = anchor
+        if repo.casefold() not in allowed_repos:
+            return None
+        return _publish_anchor(repo, sha, path, line, allowed_repos)
+    if link.startswith("claim:"):
+        return {"kind": "claim", "id_hash": _id_hash(link[len("claim:") :])}
+    if _URL_SCHEME.match(link):
+        parsed = urllib.parse.urlsplit(link)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() in ("http", "https") and host in ("github.com", "www.github.com"):
+            segments = [segment for segment in parsed.path.split("/") if segment]
+            if len(segments) >= 2 and ".." not in segments:
+                repo = f"{segments[0]}/{segments[1]}"
+                if re.fullmatch(_WAIT_REPO, repo, re.ASCII):
+                    if repo.casefold() not in allowed_repos:
+                        return None
+                    rest = "/".join(segments[2:])
+                    if parsed.fragment:
+                        rest = f"{rest}#{parsed.fragment}" if rest else f"#{parsed.fragment}"
+                    return {"repo": _clean(repo), "path": _clean(_scrub_cross_project(rest, allowed_repos))}
+        return _clean(link)
+    bare = _BARE_GITHUB_LINK.fullmatch(link)
+    if bare is not None and bare.group("repo").casefold() not in allowed_repos:
+        return None
+    return _clean(_scrub_cross_project(link, allowed_repos))
+
+
+def _publish_fact(fact: KnowledgeFact, allowed_repos: frozenset[str]) -> dict[str, object] | None:
+    ref = _publish_ref(fact.ref_id, allowed_repos)
+    if ref is None:
+        return None
+    kept_links: list[dict[str, object] | str] = []
+    for raw_link in fact.links:
+        published = _publish_link(raw_link, allowed_repos)
+        if published is not None:
+            kept_links.append(published)
+    return {
+        "ref": ref,
+        "reason": _enum(fact.reason, KNOWLEDGE_REASONS),
+        "snippet": _clean(_scrub_cross_project(fact.snippet, allowed_repos), SNIPPET_LIMIT),
+        "links": kept_links[:MAX_LINKS],
+        "more_links": max(0, len(kept_links) - MAX_LINKS),
+    }
+
+
+def _decode_packet(kind: str, raw: object) -> tuple[str, str | None, KnowledgeContext | None]:
+    if kind == "null":
+        return "none", None, None
+    if kind != "object" or not isinstance(raw, str):
+        return "unavailable", "unreadable", None
+    try:
+        packet = read_knowledge(json.loads(raw))
+    except (ValueError, TypeError):
+        return "unavailable", "unreadable", None
+    if packet is None:
+        return "none", None, None
+    return "available", None, packet
+
+
+def _decode_row(
+    detail_valid: object,
+    rc_type: object,
+    rc_k_type: object,
+    rc_k: object,
+    qa_k_type: object,
+    qa_k: object,
+) -> tuple[str, str | None, KnowledgeContext | None]:
+    if not detail_valid:
+        return "unavailable", "not-recorded", None
+    if rc_type is not None:
+        if rc_type == "null":
+            if qa_k_type is None:
+                return "unavailable", "not-recorded", None
+        elif rc_type != "object":
+            return "unavailable", "unreadable", None
+        elif rc_k_type is not None:
+            return _decode_packet(str(rc_k_type), rc_k)
+        elif qa_k_type is None:
+            return "unavailable", "not-recorded", None
+    if qa_k_type is not None:
+        return _decode_packet(str(qa_k_type), qa_k)
+    return "unavailable", "not-recorded", None
+
+
+def _job_entry(
+    raw_job_id: str,
+    action: str,
+    state: str,
+    reason: str | None,
+    packet: KnowledgeContext | None,
+    allowed_repos: frozenset[str],
+) -> dict[str, object]:
+    job_id = _clean(raw_job_id[:8], 8)
+    if packet is None:
+        return {
+            "job": job_id,
+            "action": action,
+            "state": state,
+            "reason": reason,
+            "fallback": None,
+            "omitted": 0,
+            "withheld": 0,
+            "foreign": 0,
+            "more": 0,
+            "facts": [],
+        }
+    kept: list[dict[str, object]] = []
+    foreign = 0
+    for fact in packet.facts:
+        published = _publish_fact(fact, allowed_repos)
+        if published is None:
+            foreign += 1
+        else:
+            kept.append(published)
+    return {
+        "job": job_id,
+        "action": action,
+        "state": state,
+        "reason": reason,
+        "fallback": None if packet.fallback is None else _clean(packet.fallback),
+        "omitted": max(0, int(packet.omitted)),
+        "withheld": max(0, int(packet.withheld)),
+        "foreign": foreign,
+        "more": max(0, len(kept) - MAX_FACTS),
+        "facts": kept[:MAX_FACTS],
+    }
+
+
+def ticket_knowledge(
+    connection: sqlite3.Connection,
+    keys: set[tuple[str, str]],
+    tables: set[str],
+    orch: OrchConfig | ProjectIdentityRegistry | None = None,
+    *,
+    registry: ProjectIdentityRegistry | None = None,
+    actions: Iterable[str] | None = None,
+) -> dict[tuple[str, str], dict[str, object]]:
+    """Read bounded, scrubbed per-job supplied knowledge for each ticket key.
+
+    Only `$.role_context.knowledge` and `$.knowledge` are extracted from `jobs.detail`.
+    """
+    if not keys or "jobs" not in tables:
+        return {}
+    if actions is None:
+        from lib.dashboard import ACTIONS
+
+        allowed_actions: tuple[str, ...] = tuple(ACTIONS)
+    else:
+        allowed_actions = tuple(actions)
+
+    epoch.register(connection)
+    resolved_registry = _project_registry(orch, registry)
+    scope_cache: dict[str, frozenset[str]] = {}
+    columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(jobs)")}
+    has_detail = "detail" in columns
+    detail_select = (
+        "CASE WHEN json_valid(detail) THEN 1 ELSE 0 END, "
+        "CASE WHEN json_valid(detail) THEN json_type(detail, '$.role_context') END, "
+        "CASE WHEN json_valid(detail) THEN json_type(detail, '$.role_context.knowledge') END, "
+        "CASE WHEN json_valid(detail) THEN json_extract(detail, '$.role_context.knowledge') END, "
+        "CASE WHEN json_valid(detail) THEN json_type(detail, '$.knowledge') END, "
+        "CASE WHEN json_valid(detail) THEN json_extract(detail, '$.knowledge') END"
+        if has_detail
+        else "0, NULL, NULL, NULL, NULL, NULL"
+    )
+
+    jobs_by_ticket: dict[tuple[str, str], list[dict[str, object]]] = {}
+    more_by_ticket: dict[tuple[str, str], int] = {}
+    for (
+        raw_id,
+        raw_repo,
+        raw_ticket,
+        raw_action,
+        detail_valid,
+        rc_type,
+        rc_k_type,
+        rc_k,
+        qa_k_type,
+        qa_k,
+    ) in connection.execute(
+        f"SELECT jobs.id, jobs.repo, jobs.ticket_id, jobs.action, {detail_select} "
+        f"FROM jobs ORDER BY {epoch.sql('jobs.created_at')} DESC, jobs.rowid DESC"
+    ):
+        repo = str(raw_repo)
+        key = (repo.casefold(), str(raw_ticket))
+        if key not in keys:
+            continue
+        jobs_list = jobs_by_ticket.setdefault(key, [])
+        if len(jobs_list) >= MAX_JOBS:
+            more_by_ticket[key] = more_by_ticket.get(key, 0) + 1
+            continue
+        allowed = scope_cache.get(key[0])
+        if allowed is None:
+            allowed = _allowed_repos(repo, resolved_registry)
+            scope_cache[key[0]] = allowed
+        state, reason, packet = _decode_row(detail_valid, rc_type, rc_k_type, rc_k, qa_k_type, qa_k)
+        jobs_list.append(_job_entry(str(raw_id), _enum(raw_action, allowed_actions), state, reason, packet, allowed))
+    return {
+        key: {"jobs": jobs_list, "more": more_by_ticket.get(key, 0)}
+        for key, jobs_list in jobs_by_ticket.items()
+    }
