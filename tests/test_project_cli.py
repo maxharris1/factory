@@ -826,6 +826,128 @@ def test_apply_rehearses_create_into_local_directory(project, capsys):
     assert PROGRESS.read_bytes() == applied
 
 
+def test_partial_create_apply_names_remaining_and_resumes(project, capsys, monkeypatch):
+    progress, manifest, _ = _ready_progress(INTAKE_MANIFEST)
+    plan, request = _recorded_plan(progress)
+    files = render_profile(manifest, request.profile, plan.repo)
+    args = _apply_args(plan.digest, "--rehearse", "rehearsal")
+    root = project / "rehearsal" / plan.repo
+    branch = root / "branches" / plan.branch
+    first = branch / files[0].path
+    settings = Path("orch.yml").read_bytes()
+    capsys.readouterr()
+
+    class Interrupted(LocalTracker):
+        def create_file(self, repo, branch, path, content, executable):
+            if path == files[1].path:
+                raise OSError("quota exceeded")
+            return super().create_file(repo, branch, path, content, executable)
+
+    def saved_apply():
+        saved = json.loads(PROGRESS.read_text())
+        assert Path("orch.yml").read_bytes() == settings
+        assert saved.pop("approval") == {"approver": "alice", "digest": plan.digest}
+        record = saved.pop("apply")
+        assert saved == progress
+        assert record["digest"] == plan.digest
+        assert record["host_tasks"] == list(plan.host_tasks)
+        return record
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_commands, "LocalTracker", Interrupted)
+        assert cli.main(args) == 1
+    output = capsys.readouterr()
+    assert "halted: tracker-error: quota exceeded" in output.err
+    remaining = [
+        *(f"seed-file {item.path}" for item in files[1:]),
+        "ensure-label factory:ready",
+        "stage-registration acme/book-vote",
+    ]
+    assert output.out.splitlines()[1:] == [
+        "Host-only tasks:", *(f"- {task}" for task in plan.host_tasks),
+        "remaining:", *(f"- {step}" for step in remaining),
+    ]
+    partial = saved_apply()
+    assert partial["halt"] == "tracker-error"
+    assert partial["remaining"] == remaining
+    assert first.read_bytes() == files[0].text.encode()
+    seeded_at = first.stat().st_mtime_ns
+
+    registration = root / "registration.json"
+    registration.write_text(json.dumps({
+        "repo": plan.repo, "project_id": manifest.project_id, "plan_digest": plan.digest, "changes": [],
+    }))
+    assert cli.main([*args, "--json"]) == 1
+    output = capsys.readouterr()
+    assert "halted: registration-mismatch" in output.err
+    assert json.loads(output.out) == saved_apply() == {
+        **partial, "halt": "registration-mismatch", "remaining": ["stage-registration acme/book-vote"],
+    }
+    registration.unlink()
+
+    assert cli.main(args) == 0
+    assert capsys.readouterr().out.endswith("remaining: none\n")
+    complete = saved_apply()
+    assert complete["remaining"] == [] and complete["halt"] is None
+    assert json.loads(registration.read_text()) == complete["registration"]
+    assert json.loads((root / "labels.json").read_text()) == ["factory:ready"]
+    assert snapshot(branch) == {Path(item.path): item.text.encode() for item in files}
+    assert first.stat().st_mtime_ns == seeded_at
+
+    before = _tree_snapshot(project)
+    trackers = []
+    counting = project_commands._CountingTracker
+
+    def capture(inner):
+        trackers.append(counting(inner))
+        return trackers[-1]
+
+    monkeypatch.setattr(project_commands, "_CountingTracker", capture)
+    assert cli.main(args) == 0
+    assert capsys.readouterr().out.endswith("remaining: none\n")
+    assert [tracker.writes for tracker in trackers] == [0]
+    assert _tree_snapshot(project) == before
+
+
+@pytest.mark.parametrize("executable", [True, False])
+def test_apply_checks_disk_after_first_write_raises(project, capsys, monkeypatch, executable):
+    progress, _, _ = _ready_progress(INTAKE_MANIFEST)
+    args = _apply_args(progress["plan"]["digest"], "--rehearse", "rehearsal", "--json")
+    assert cli.main(args) == 0
+    (project / "rehearsal/acme/book-vote/branches/main/scripts/setup.sh").unlink()
+    capsys.readouterr()
+
+    class Interrupted(LocalTracker):
+        def create_file(self, repo, branch, path, content, mode):
+            super().create_file(repo, branch, path, content, executable)
+            raise ValueError("interrupted")
+
+    monkeypatch.setattr(project_commands, "LocalTracker", Interrupted)
+    assert cli.main(args) == 1
+    record = json.loads(capsys.readouterr().out)
+    assert record == json.loads(PROGRESS.read_text())["apply"]
+    assert record["halt"] == "tracker-error"
+    assert record["remaining"] == ([] if executable else ["seed-file scripts/setup.sh"])
+
+
+@pytest.mark.parametrize("missing_file", [False, True])
+def test_apply_does_not_record_unreadable_remainder(project, capsys, missing_file):
+    progress, _, _ = _ready_progress(INTAKE_MANIFEST)
+    args = _apply_args(progress["plan"]["digest"], "--rehearse", "rehearsal")
+    assert cli.main(args) == 0
+    before = PROGRESS.read_bytes()
+    root = project / "rehearsal/acme/book-vote"
+    (root / "labels.json").write_text("null")
+    capsys.readouterr()
+    if missing_file:
+        (root / "branches/main/scripts/setup.sh").unlink()
+    assert cli.main(args) == 2
+    output = capsys.readouterr()
+    assert "expected a JSON list of labels" in output.err
+    assert not output.out
+    assert PROGRESS.read_bytes() == before
+
+
 def test_apply_serializes_rehearsal_against_replanning(project, capsys, monkeypatch):
     progress, _, _ = _ready_progress(INTAKE_MANIFEST)
     digest = progress["plan"]["digest"]
@@ -887,6 +1009,8 @@ def test_concurrent_plan_fails_only_when_apply_changed_progress(project, capsys,
     assert "approval" not in saved and "apply" not in saved
     usage = " ".join(cli.USAGE.split())
     assert "a concurrent plan waits for it and then fails if apply changed DIR/progress.json" in usage
+    assert "After a partial failure, apply records the halt, host-only tasks and exact remaining steps" in usage
+    assert "repeating an unchanged apply makes no writes" in usage
 
 
 def test_apply_halts_on_pinned_id_before_creating_rehearsal_repo(project, capsys):

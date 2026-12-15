@@ -327,8 +327,13 @@ project apply --state DIR --approver LOGIN --digest SHA256 [--rehearse DIR]
   records approval and apply in DIR/progress.json. It holds DIR's lock from
   reading the plan to recording it, so a concurrent plan waits for it and then
   fails if apply changed DIR/progress.json since that plan read it.
-  Exits 0 on success, 1 on findings or a provisioning halt (writing nothing to
-  progress.json), and 2 on usage, configuration or I/O errors.
+  After a partial failure, apply records the halt, host-only tasks and exact
+  remaining steps. Rerun it to resume. Success prints "remaining: none" and
+  repeating an unchanged apply makes no writes. Use --json for the record.
+  Exits 0 on success, 1 on findings, provisioning halts or recorded tracker
+  errors, and 2 on usage, configuration or other I/O errors. Failures before
+  the first write attempt or while inspecting remaining steps leave
+  progress.json unchanged.
 
 project doctor --state DIR --evidence PATH [--factory PATH] [--orch PATH]
                [--features-dir DIR] [--json]
