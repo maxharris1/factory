@@ -1288,6 +1288,13 @@ _ACTIVE_QA_JOB = (
 )
 
 
+class _ProgressDefault:
+    pass
+
+
+_AUTO_PROGRESS = _ProgressDefault()
+
+
 @dataclass
 class QaWorker:
     queue: SQLiteJobQueue
@@ -1320,12 +1327,12 @@ class QaWorker:
     _replay_notes: dict[str, str] = field(default_factory=dict)
     _telemetry_ready: bool = False
     environment_manifest: Callable[[RunPlan, LaneRow, str], EnvironmentManifest | None] | None = None
-    progress: ProgressRecorder | None = None
+    progress: ProgressRecorder | _ProgressDefault | None = _AUTO_PROGRESS
     _progress_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _progress_errors: set[str] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.progress is None:
+        if self.progress is _AUTO_PROGRESS:
             self.progress = ProgressRecorder(self.queue.path.parent / "qa-progress")
         with self.queue.connect() as connection:
             ensure_qa_lanes(connection)
@@ -1333,7 +1340,8 @@ class QaWorker:
     def _progress(
         self, row: LaneRow, milestone: Milestone | None = None, now: float | None = None,
     ) -> LaneProgress | None:
-        if row.runner == LOCAL_DOCKER_RUNNER or self.progress is None:
+        recorder = self.progress
+        if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
             return None
         attempt = Attempt(row.lane_id, row.run_id, row.attempt, row.runner)
         if milestone is not None and now is None:
@@ -1342,14 +1350,18 @@ class QaWorker:
             try:
                 observable = self._streams_activity(row.runner) and hasattr(self.runners.get(row.runner), "activity")
                 if milestone is None:
-                    return self.progress.load(
+                    result = recorder.load(
                         attempt, activity_observable=observable, launch_called_at=row.launch_called_at,
                         started_at=row.started_at, agent_id=row.agent_id,
                     )
-                return self.progress.record(
-                    attempt, milestone, now, activity_observable=observable,
-                    launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
-                )
+                else:
+                    result = recorder.record(
+                        attempt, milestone, now, activity_observable=observable,
+                        launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
+                    )
+                if not isinstance(result, LaneProgress):
+                    raise TypeError(f"expected LaneProgress, got {type(result).__name__}")
+                return result
             except Exception as exc:
                 if row.lane_id not in self._progress_errors:
                     self._progress_errors.add(row.lane_id)
@@ -2091,7 +2103,11 @@ class QaWorker:
         except (EvidenceRefused, StorageError) as exc:
             if result_at is not None:
                 self._progress(row, Milestone.CHECKPOINT, result_at)
-            elif isinstance(exc, EvidenceRefused) and self._gets_checkpoints(row.runner):
+            elif (
+                isinstance(exc, EvidenceRefused)
+                and self.progress is not None
+                and self._gets_checkpoints(row.runner)
+            ):
                 with suppress(EvidenceRefused, StorageError):
                     if verdict_checkpoint(row.run_id, row.lane_no, row.commit, storage=storage, repo=plan.repo):
                         self._progress(row, Milestone.CHECKPOINT)

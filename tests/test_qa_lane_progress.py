@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
 from lib import telemetry
+from lib.handoff import parse_comment
 from lib.qa_cloud import Detail, LaneRow, decide
 from lib.qa_lane_progress import (
     SERIALIZED_KEYS,
@@ -18,10 +21,10 @@ from lib.qa_lane_progress import (
     diagnose,
     observe,
 )
-from lib.qa_runners import Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
+from lib.qa_runners import ActivityEntry, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_storage import BUNDLE_NAME, RESULT_NAME, VERDICT_NAME, StorageError, lane_prefix
-from tests.qa_support import REPO
-from tests.test_qa_cloud import Activity, Lab, replay_root
+from tests.qa_support import REPO, SIGNATURE, STORE
+from tests.test_qa_cloud import STREAM_SECRET, Activity, Lab, replay_root
 from tests.test_qa_cloud_checkpoints import note, png
 
 __all__ = ["replay_root"]
@@ -692,3 +695,393 @@ def test_worker_restart_and_relaunch_keep_attempts_apart(tmp_path: Path, replay_
     assert retry.reached is Milestone.BUNDLE
     assert diagnose(retry).intervals["checkpoint→bundle"] == "unknown:implied"
     assert len([line for line in lab.logs if "attempt 1: stalled at checkpoint-without-bundle" in line]) == 1
+
+
+_RECORDER_SECRET = "recorder-token-canary-9182"
+_RECORDER_PRIVATE_LINK = "https://private.invalid/recorder?token=recorder-sig-7741"
+
+
+class _FailingRecorder:
+    def __init__(self, message: str | None = None) -> None:
+        self.calls = 0
+        self._message = message or f"recorder boom secret={_RECORDER_SECRET} link={_RECORDER_PRIVATE_LINK}"
+
+    def _fail(self) -> NoReturn:
+        self.calls += 1
+        raise RuntimeError(self._message)
+
+    def load(self, *args: object, **kwargs: object) -> NoReturn:
+        self._fail()
+
+    def record(self, *args: object, **kwargs: object) -> NoReturn:
+        self._fail()
+
+    def save(self, *args: object, **kwargs: object) -> NoReturn:
+        self._fail()
+
+    def path_for(self, *args: object, **kwargs: object) -> NoReturn:
+        self._fail()
+
+
+class _MalformedRecorder:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def load(self, *args: object, **kwargs: object) -> object:
+        self.calls += 1
+        return {"not": "a-lane-progress"}
+
+    def record(self, *args: object, **kwargs: object) -> object:
+        self.calls += 1
+        return "not-a-lane-progress"
+
+
+def _worker_snapshot(lab: Lab) -> dict[str, object]:
+    return {
+        "qa_lanes": lab.run.rows(
+            """
+            SELECT slice, kind, attempt, state, reason, runner, launch_called_at, started_at, finished_at, result
+            FROM qa_lanes
+            ORDER BY slice, attempt
+            """
+        ),
+        "jobs": lab.run.rows("SELECT state, handoff_comment_id FROM jobs ORDER BY rowid"),
+        "launched": {
+            name: [
+                (lane.repo, lane.base_ref, lane.environment_name, lane.model, lane.commits, lane.brief)
+                for lane in fake.launched
+            ]
+            for name, fake in sorted(lab.fakes.items())
+        },
+        "stopped": {name: list(fake.stopped) for name, fake in sorted(lab.fakes.items())},
+        "posted": [
+            (comment_id, pr, body, parse_comment(body).as_dict())
+            for comment_id, (pr, body) in sorted(lab.posted.items())
+        ],
+    }
+
+
+def _run_worker_scenario(scenario: str, tmp_path: Path, replay_root: Path, progress: object) -> Lab:
+    if scenario == "cursor-pass":
+        lab = _running(tmp_path, "cursor-cloud", replay_root)
+        lab.worker = dataclasses.replace(lab.worker, progress=progress)
+        lab.tick()
+        lab.fakes["cursor-cloud"].activity.say("checking route")
+        lab.worker.stream_activity()
+        lab.tick()
+        _checkpoint(lab)
+        lab.silent.clear()
+        lab.tick()
+        lab.worker.stream_activity()
+        assert lab.lanes()[0][3:5] == ("reported", None)
+        assert lab.header()["result"] == "PASS"
+        return lab
+
+    if scenario == "claude-pass":
+        lab = Lab(tmp_path, lanes=1, runners=("claude-cloud",))
+        lab.worker = dataclasses.replace(lab.worker, progress=progress)
+        lab.enqueue(ids=1, runner="claude-cloud")
+        lab.tick(2)
+        assert lab.lanes()[0][3:5] == ("reported", None)
+        assert lab.header()["result"] == "PASS"
+        return lab
+
+    if scenario == "fallback-fail":
+        lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"))
+        lab.worker = dataclasses.replace(lab.worker, progress=progress)
+        lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage("offline"))
+        lab.head_outcome["qa-1"] = "failed"
+        lab.enqueue(ids=1, runner="claude-cloud")
+        lab.tick(4)
+        assert [(row[1], row[3], row[5]) for row in lab.lanes()] == [
+            ("head", "reported", "cursor-cloud"),
+            ("base-check", "reported", "cursor-cloud"),
+        ]
+        assert lab.header()["result"] == "FAIL"
+        return lab
+
+    if scenario == "launch-gap-blocked":
+        lab = Lab(tmp_path, lanes=2, runners=("claude-cloud",))
+        lab.worker = dataclasses.replace(lab.worker, progress=progress)
+        lab.enqueue(ids=2, runner="claude-cloud")
+        lab.tick()
+        lab.fakes["claude-cloud"].launch_errors.append(RunnerOutage("offline"))
+        lab.tick(2)
+        assert lab.lanes()[1][3:5] == ("gap", "launch-failed:RunnerOutage")
+        assert lab.header()["result"] == "BLOCKED"
+        return lab
+
+    if scenario == "timeout-silent":
+        lab = _running(tmp_path, "cursor-cloud", replay_root)
+        lab.worker = dataclasses.replace(lab.worker, progress=progress)
+        lab.tick()
+        lab.fakes["cursor-cloud"].activity.say("booting server")
+        lab.worker.stream_activity()
+        lab.run.now[0] += 300
+        lab.tick()
+        assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+        assert lab.fakes["cursor-cloud"].stopped == ["cursor-cloud-1"]
+        assert lab.header()["result"] == "BLOCKED"
+        return lab
+
+    if scenario == "timeout-pending-bundle":
+        lab = _running(tmp_path, "claude-cloud")
+        lab.worker = dataclasses.replace(lab.worker, progress=progress)
+        lab.tick()
+        lab.silent.clear()
+        lab.unbundled.add((0, 1))
+        lab.tick()
+        lab.run.now[0] += 300
+        lab.tick()
+        assert lab.lanes()[0][3:5] == ("timed-out", "handover-timeout")
+        assert lab.fakes["claude-cloud"].stopped == ["claude-cloud-1"]
+        assert lab.header()["result"] == "BLOCKED"
+        return lab
+
+    if scenario == "refused-corrupt-result":
+        lab = _running(tmp_path, "claude-cloud")
+        lab.worker = dataclasses.replace(lab.worker, progress=progress)
+        lab.tick()
+        [(run_id, commit)] = lab.run.rows("SELECT run_id, commit_sha FROM qa_lanes")
+        prefix = lane_prefix(REPO, run_id, 1)
+        lab.storage.objects[prefix + RESULT_NAME] = b"invalid"
+        lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
+            {"run_id": run_id, "lane": 1, "commit": commit}
+        ).encode()
+        lab.tick()
+        lab.silent.clear()
+        lab.tick(2)
+        assert [(row[2], row[3], row[4]) for row in lab.lanes()] == [
+            (1, "dropped", "evidence-refused"),
+            (2, "reported", None),
+        ]
+        assert lab.header()["result"] == "PASS"
+        return lab
+
+    if scenario == "refused-malformed-bundle":
+        lab = _running(tmp_path, "claude-cloud")
+        lab.worker = dataclasses.replace(lab.worker, progress=progress)
+        lab.tick()
+        lab.silent.clear()
+        lab.malformed_bundle.add((0, 1))
+        lab.tick(3)
+        assert [(row[2], row[3], row[4]) for row in lab.lanes()] == [
+            (1, "dropped", "evidence-refused"),
+            (2, "reported", None),
+        ]
+        assert lab.header()["result"] == "PASS"
+        return lab
+
+    if scenario == "rejected-relaunch-pass":
+        lab = Lab(tmp_path, lanes=1, runners=("claude-cloud",))
+        lab.worker = dataclasses.replace(lab.worker, progress=progress)
+        lab.enqueue(ids=1, runner="claude-cloud")
+        lab.broken[(0, 1)] = lambda result: result.pop("commit")
+        lab.tick(3)
+        assert [(row[2], row[3]) for row in lab.lanes()] == [(1, "dropped"), (2, "reported")]
+        assert lab.header()["result"] == "PASS"
+        return lab
+
+    raise AssertionError(f"unknown scenario: {scenario}")
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "cursor-pass",
+        "claude-pass",
+        "fallback-fail",
+        "launch-gap-blocked",
+        "timeout-silent",
+        "timeout-pending-bundle",
+        "refused-corrupt-result",
+        "refused-malformed-bundle",
+        "rejected-relaunch-pass",
+    ],
+)
+def test_failing_recorder_leaves_worker_behavior_unchanged(
+    tmp_path: Path, replay_root: Path, scenario: str
+) -> None:
+    baseline = _run_worker_scenario(scenario, tmp_path / "none", replay_root, progress=None)
+    recorder = _FailingRecorder()
+    failing = _run_worker_scenario(scenario, tmp_path / "failing", replay_root, progress=recorder)
+
+    assert _worker_snapshot(failing) == _worker_snapshot(baseline)
+    assert recorder.calls > 0
+    progress_logs = [line for line in failing.logs if line.startswith("qa progress:")]
+    lane_count = len(failing.lanes())
+    assert 1 <= len(progress_logs) <= lane_count
+    assert all(line == "qa progress: RuntimeError" for line in progress_logs)
+    assert not any(_RECORDER_SECRET in line or _RECORDER_PRIVATE_LINK in line for line in failing.logs)
+
+
+def test_optional_progress_none_and_malformed_recorder_isolated(tmp_path: Path) -> None:
+    lab_none = _running(tmp_path / "none", "claude-cloud")
+    lab_none.worker = dataclasses.replace(lab_none.worker, progress=None)
+    assert lab_none.worker.progress is None
+    lab_none.tick()
+    [(run_id, commit)] = lab_none.run.rows("SELECT run_id, commit_sha FROM qa_lanes")
+    prefix = lane_prefix(REPO, run_id, 1)
+    lab_none.storage.objects[prefix + RESULT_NAME] = b"invalid"
+    lab_none.storage.objects[prefix + VERDICT_NAME] = json.dumps(
+        {"run_id": run_id, "lane": 1, "commit": commit}
+    ).encode()
+    lab_none.storage.fetched.clear()
+    lab_none.tick()
+
+    assert lab_none.lanes()[0][3:5] == ("dropped", "evidence-refused")
+    assert not (lab_none.run.queue.path.parent / "qa-progress").exists()
+    assert not any(key.endswith(VERDICT_NAME) for key in lab_none.storage.fetched)
+
+    lab_close = _running(tmp_path / "malformed-close", "claude-cloud")
+    bad_close = _MalformedRecorder()
+    lab_close.worker = dataclasses.replace(lab_close.worker, progress=bad_close)
+    lab_close.tick()
+    lab_close.run.now[0] += 300
+    lab_close.tick()
+
+    assert bad_close.calls > 0
+    assert lab_close.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+    assert lab_close.header()["result"] == "BLOCKED"
+    assert [line for line in lab_close.logs if line.startswith("qa progress:")] == ["qa progress: TypeError"]
+    assert not any("stalled at" in line for line in lab_close.logs)
+
+    lab_drop = Lab(tmp_path / "malformed-drop", lanes=1, runners=("claude-cloud",))
+    bad_drop = _MalformedRecorder()
+    lab_drop.worker = dataclasses.replace(lab_drop.worker, progress=bad_drop)
+    lab_drop.enqueue(ids=1, runner="claude-cloud")
+    lab_drop.broken[(0, 1)] = lambda result: result.pop("commit")
+    lab_drop.tick(3)
+
+    assert bad_drop.calls > 0
+    assert [(row[2], row[3]) for row in lab_drop.lanes()] == [(1, "dropped"), (2, "reported")]
+    assert lab_drop.header()["result"] == "PASS"
+    assert [line for line in lab_drop.logs if line.startswith("qa progress:")] == [
+        "qa progress: TypeError",
+        "qa progress: TypeError",
+    ]
+    assert not any("stalled at" in line for line in lab_drop.logs)
+
+
+def test_progress_data_and_logs_exclude_sensitive_and_raw_browser_data(
+    tmp_path: Path, replay_root: Path
+) -> None:
+    private_query_url = "https://private.invalid/qa/artifact?token=privlink-canary-4419"
+    activity_payload = "ACTIVITY_PAYLOAD_CANARY_8821"
+    checkpoint_payload = "CHECKPOINT_NOTE_CANARY_3394"
+    result_payload = "RESULT_PAYLOAD_CANARY_6612"
+    raw_browser_canary = "RAW_BROWSER_DOM_CANARY_5507"
+    credential_canary = "ghp_secretCanaryToken9876543210"
+
+    def feed_sensitive(lab: Lab) -> None:
+        lab.worker.environ = {
+            telemetry.REPLAY_ROOT_ENV: str(replay_root),
+            "CURSOR_API_KEY": STREAM_SECRET,
+            "GITHUB_TOKEN": credential_canary,
+        }
+        activity = lab.fakes["cursor-cloud"].activity
+        activity.say(
+            f"{activity_payload} {STREAM_SECRET} {credential_canary} {private_query_url} {STORE}/{SIGNATURE}"
+        )
+        activity.entries.append(
+            ActivityEntry(
+                "browser-1",
+                "browser",
+                f"click #checkout-btn <div data-canary='{raw_browser_canary}'>",
+            )
+        )
+        lab.worker.stream_activity()
+        [(run_id,)] = lab.run.rows("SELECT run_id FROM qa_lanes")
+        prefix = lane_prefix(REPO, run_id, 1) + "live/qa-1"
+        lab.storage.objects[prefix + ".png"] = png()
+        lab.storage.objects[prefix + ".json"] = note(
+            "qa-1",
+            f"{checkpoint_payload} {STREAM_SECRET} {credential_canary} {private_query_url}",
+        )
+        lab.tick()
+        lab.worker.stream_activity()
+
+    lab_done = _running(tmp_path / "done", "cursor-cloud", replay_root)
+    lab_done.receipted[(0, 1)] = lambda result: result["scenarios"][0].update(
+        {"notes": f"{result_payload} {STREAM_SECRET} {private_query_url}"}
+    )
+    lab_done.tick()
+    feed_sensitive(lab_done)
+    lab_done.silent.clear()
+    lab_done.tick()
+    lab_done.worker.stream_activity()
+    assert lab_done.header()["result"] == "PASS"
+    done_progress = _saved(lab_done)
+    assert done_progress.reached is Milestone.BUNDLE
+    assert {Milestone.FIRST_ACTIVITY, Milestone.CHECKPOINT, Milestone.BUNDLE} <= set(done_progress.observed)
+    assert lab_done.storage.signed
+
+    lab_stalled = _running(tmp_path / "stalled", "cursor-cloud", replay_root)
+    lab_stalled.tick()
+    feed_sensitive(lab_stalled)
+    lab_stalled.run.now[0] += 300
+    lab_stalled.tick()
+    assert lab_stalled.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+    stalled_progress = _saved(lab_stalled)
+    assert stalled_progress.reached is Milestone.CHECKPOINT
+    assert {Milestone.FIRST_ACTIVITY, Milestone.CHECKPOINT} <= set(stalled_progress.observed)
+
+    lab_failing = _running(tmp_path / "failing", "cursor-cloud", replay_root)
+    recorder = _FailingRecorder(
+        f"boom {STREAM_SECRET} {credential_canary} {private_query_url} {activity_payload} {raw_browser_canary}"
+    )
+    lab_failing.worker = dataclasses.replace(lab_failing.worker, progress=recorder)
+    lab_failing.tick()
+    feed_sensitive(lab_failing)
+    lab_failing.run.now[0] += 300
+    lab_failing.tick()
+    assert recorder.calls > 0
+
+    agent_rows = [
+        row
+        for lab in (lab_done, lab_stalled, lab_failing)
+        for row in lab.run.rows("SELECT agent_id, agent_url FROM qa_lanes")
+    ]
+    assert len(agent_rows) == 3 and all(agent_id and agent_url for agent_id, agent_url in agent_rows)
+    agent_canaries = {value for row in agent_rows for value in row}
+    canaries = {
+        STREAM_SECRET,
+        credential_canary,
+        STORE,
+        SIGNATURE,
+        "agents.invalid",
+        private_query_url,
+        activity_payload,
+        checkpoint_payload,
+        result_payload,
+        raw_browser_canary,
+        *agent_canaries,
+    }
+
+    valid_milestones = {m.name for m in Milestone}
+    progress_files = [
+        path
+        for lab in (lab_done, lab_stalled, lab_failing)
+        for path in sorted((lab.run.queue.path.parent / "qa-progress").glob("*"))
+    ]
+    assert len(progress_files) == 2
+    for path in progress_files:
+        text = path.read_text(encoding="utf-8")
+        raw = json.loads(text)
+        assert set(raw.keys()) == SERIALIZED_KEYS
+        assert raw["reached"] in valid_milestones
+        assert isinstance(raw["observed"], dict) and raw["observed"]
+        for name, ts in raw["observed"].items():
+            assert name in valid_milestones
+            assert type(ts) in (int, float) and math.isfinite(ts)
+        for canary in canaries:
+            assert canary not in text, f"canary {canary!r} leaked into {path.name}"
+
+    all_logs = [*lab_done.logs, *lab_stalled.logs, *lab_failing.logs]
+    stall_logs = [line for line in all_logs if "stalled at" in line]
+    progress_logs = [line for line in all_logs if line.startswith("qa progress:")]
+    assert len(stall_logs) == 1 and "stalled at checkpoint-without-bundle" in stall_logs[0]
+    assert progress_logs == ["qa progress: RuntimeError"]
+    for line in (*stall_logs, *progress_logs):
+        for canary in canaries:
+            assert canary not in line, f"canary {canary!r} leaked into log {line!r}"
