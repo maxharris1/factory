@@ -42,7 +42,7 @@ from lib.machines_yml import DEFAULT_ORCH_HOST, Device, MachinesConfig
 from lib.orch_yml import QaStorage, load_orch_yml
 from lib.qa_audit import Gap, GapKind
 from lib.qa_cloud import (
-    BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, Decision, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
+    BACKOFF_SECONDS, CIRCUIT_BACKOFF_SECONDS, TELEMETRY_FINISH_TIMEOUT, TELEMETRY_POLL_TIMEOUT, Decision, Detail, LaneRow, QaWorker, SCENARIO_MARKER_CAP, Stale, _BrowserCapture, _LocalLaneTelemetry,
     audited, decide, newest,
     plan_slices, qa_id, render_comment, s_id, save_name, _safe_log_detail,
 )
@@ -1402,6 +1402,234 @@ def test_failure_on_a_new_journey_is_blocking_with_no_base_check(tmp_path: Path)
         lab.only_comment()
     )
     assert "[follow-up]" not in lab.only_comment()
+
+
+def test_timed_out_base_check_keeps_head_failure_and_withholds_regression_claim(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=2)
+    lab.head_outcome["qa-2"] = "failed"
+    lab.silent.add((1, 1))
+    lab.tick(4)
+    lab.run.now[0] += 300
+    lab.tick(2)
+
+    decision, expected = _decided_comment(lab)
+    comment = lab.only_comment()
+    assert comment == expected
+    assert decision.result == "BLOCKED"
+    assert decision.cause is None
+    assert lab.header()["result"] == "BLOCKED"
+    assert "cause" not in lab.header()
+    assert decision.table == (("qa-1", "ac-1", "Verified"), ("qa-2", "ac-2", "Failed"))
+    assert "| qa-1 | ac-1 | Verified |" in comment and "| qa-2 | ac-2 | Failed |" in comment
+    assert "lane 2 (base-check): timed-out, no-result-in-time" in decision.gaps
+    assert "- lane 2 (base-check): timed-out, no-result-in-time" in comment
+    finding = "- [unresolved] qa-2 (ac-2): failed at the head commit; base comparison unresolved (no base result)"
+    assert decision.findings == (finding,)
+    assert finding in comment
+    assert "not on the base commit" not in comment
+    assert all("not on the base commit" not in item for item in decision.findings)
+    assert "[blocking]" not in comment
+    assert "[follow-up]" not in comment
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("inconclusive", "inconclusive at the base commit"),
+        ("needs-human", "needs human at the base commit"),
+        ("drift", "drift at the base commit"),
+        ("unverified-verified", "unverified at the base commit"),
+        ("unverified-failed", "unverified at the base commit"),
+    ],
+)
+def test_unresolved_base_outcomes_never_attribute_or_turn_head_green(
+    tmp_path: Path, case: str, reason: str
+) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=2)
+    lab.head_outcome["qa-2"] = "failed"
+    if case in ("inconclusive", "needs-human"):
+        lab.base_outcome["qa-2"] = case
+        lab.tick(5)
+    elif case == "drift":
+        with_verify(lab)
+        lab.broken[(1, 1)] = drifted(0)
+        lab.tick(5)
+    else:
+        lab.base_outcome["qa-2"] = "verified" if case == "unverified-verified" else "failed"
+        lab.unbundled.add((1, 1))
+        lab.tick(4)
+        lab.run.now[0] += 300
+        lab.tick(2)
+
+    decision, expected = _decided_comment(lab)
+    comment = lab.only_comment()
+    assert comment == expected
+    assert decision.result == "BLOCKED"
+    assert decision.result not in ("PASS", "PARTIAL")
+    assert decision.cause is None
+    assert lab.header()["result"] == "BLOCKED"
+    assert ("qa-2", "ac-2", "Failed") in decision.table
+    assert "| qa-2 | ac-2 | Failed |" in comment
+    finding = f"- [unresolved] qa-2 (ac-2): failed at the head commit; base comparison unresolved ({reason})"
+    assert decision.findings == (finding,)
+    assert finding in comment
+    assert f"qa-2: base comparison unresolved ({reason})" in decision.gaps
+    assert "not on the base commit" not in comment
+    assert "also on the base commit" not in comment
+    assert "[blocking]" not in comment
+    assert "[follow-up]" not in comment
+    assert "[drift]" not in comment
+
+
+def _lane_row(
+    *,
+    slice_no: int,
+    kind: str,
+    lane_no: int,
+    scenarios: tuple[str, ...],
+    state: str = "reported",
+    reason: str | None = None,
+    result: dict | None = None,
+) -> LaneRow:
+    return LaneRow(
+        lane_id=f"lane-{lane_no}",
+        run_id="run-5897",
+        job_id="job-5897",
+        slice=slice_no,
+        kind=kind,
+        lane_no=lane_no,
+        scenarios=scenarios,
+        commit=HEAD_A if kind == "head" else BASE,
+        base_commit=BASE,
+        runner="claude-cloud",
+        agent_id=f"agent-{lane_no}",
+        agent_url=f"https://example.invalid/lane-{lane_no}",
+        state=state,
+        attempt=1,
+        reason=reason,
+        result=result,
+        started_at=1000.0,
+        launch_called_at=1000.0,
+        pack_keys=None,
+    )
+
+
+def _detail(ids: tuple[str, ...], *, new: tuple[str, ...] = ()) -> Detail:
+    return Detail(
+        head=HEAD_A,
+        scope="full",
+        runner="claude-cloud",
+        arm="primary",
+        run_id="run-5897",
+        pr=833,
+        ids=ids,
+        live={item: {"id": item, "criterion": f"ac-{item.removeprefix('qa-')}"} for item in ids},
+        regression=(),
+        new=new,
+        base_commit=BASE,
+    )
+
+
+@pytest.mark.parametrize(
+    ("base_rows", "reason"),
+    [
+        ((), "no base result"),
+        (
+            (
+                _lane_row(
+                    slice_no=1,
+                    kind="base-check",
+                    lane_no=2,
+                    scenarios=("qa-2",),
+                    state="gap",
+                    reason="handover-ended",
+                    result=None,
+                ),
+            ),
+            "unverified at the base commit",
+        ),
+        (
+            (
+                _lane_row(
+                    slice_no=1,
+                    kind="base-check",
+                    lane_no=2,
+                    scenarios=("qa-2",),
+                    state="reported",
+                    result={"status": "PASS", "scenarios": [{"id": "s-2", "result": "unverified"}]},
+                ),
+            ),
+            "unverified at the base commit",
+        ),
+    ],
+    ids=["missing-base", "checkpoint-only-unverified", "reported-unverified"],
+)
+def test_decide_missing_and_unverified_base_inputs_stay_blocked_and_unresolved(
+    base_rows: tuple[LaneRow, ...], reason: str
+) -> None:
+    head = _lane_row(
+        slice_no=0,
+        kind="head",
+        lane_no=1,
+        scenarios=("qa-1", "qa-2"),
+        result={
+            "status": "ISSUES",
+            "scenarios": [scenario("s-1", "verified"), scenario("s-2", "failed")],
+        },
+    )
+    decision = decide((head, *base_rows), _detail(("qa-1", "qa-2")))
+
+    assert decision.result == "BLOCKED"
+    assert decision.cause is None
+    assert decision.table == (("qa-1", "ac-1", "Verified"), ("qa-2", "ac-2", "Failed"))
+    assert decision.findings == (
+        f"- [unresolved] qa-2 (ac-2): failed at the head commit; base comparison unresolved ({reason})",
+    )
+    assert f"qa-2: base comparison unresolved ({reason})" in decision.gaps
+    assert all("[blocking]" not in item and "[follow-up]" not in item for item in decision.findings)
+
+
+def test_mixed_report_uses_each_scenarios_own_base_comparison(tmp_path: Path) -> None:
+    resolved = Lab(tmp_path / "resolved", lanes=1)
+    resolved.enqueue(ids=4, new=("qa-3",))
+    resolved.head_outcome.update({"qa-1": "failed", "qa-2": "failed", "qa-3": "failed"})
+    resolved.base_outcome.update({"qa-1": "verified", "qa-2": "failed"})
+    resolved.tick(6)
+
+    resolved_decision, resolved_expected = _decided_comment(resolved)
+    resolved_comment = resolved.only_comment()
+    assert resolved_comment == resolved_expected
+    assert (resolved_decision.result, resolved_decision.cause) == ("FAIL", "product")
+    assert resolved_decision.gaps == ()
+    assert resolved_decision.findings == (
+        "- [blocking] qa-1 (ac-1): failed at the head commit and not on the base commit",
+        "- [follow-up] qa-2 (ac-2): failed at the head commit and also on the base commit",
+        "- [blocking] qa-3 (ac-3): failed at the head commit on a journey new in this pull request",
+    )
+    assert brief_ids(resolved.launched()[-1].brief) == {"s-1", "s-2"}
+
+    mixed = Lab(tmp_path / "mixed", lanes=1)
+    mixed.enqueue(ids=5, new=("qa-3",))
+    mixed.head_outcome.update({"qa-1": "failed", "qa-2": "failed", "qa-3": "failed", "qa-4": "failed"})
+    mixed.base_outcome.update({"qa-1": "verified", "qa-2": "failed", "qa-4": "inconclusive"})
+    mixed.tick(6)
+
+    mixed_decision, mixed_expected = _decided_comment(mixed)
+    mixed_comment = mixed.only_comment()
+    assert mixed_comment == mixed_expected
+    assert mixed_decision.result == "BLOCKED"
+    assert mixed_decision.cause is None
+    assert mixed_decision.findings == (
+        "- [blocking] qa-1 (ac-1): failed at the head commit and not on the base commit",
+        "- [follow-up] qa-2 (ac-2): failed at the head commit and also on the base commit",
+        "- [blocking] qa-3 (ac-3): failed at the head commit on a journey new in this pull request",
+        "- [unresolved] qa-4 (ac-4): failed at the head commit; base comparison unresolved (inconclusive at the base commit)",
+    )
+    assert mixed_decision.gaps == ("qa-4: base comparison unresolved (inconclusive at the base commit)",)
+    for finding in mixed_decision.findings:
+        assert finding in mixed_comment
 
 
 NEW_JOURNEY_BRIEF = Comment(
