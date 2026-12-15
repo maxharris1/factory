@@ -1156,6 +1156,9 @@ def test_invalid_stored_timeout_falls_back_to_the_current_setting(
     job_id = lab.enqueue(ids=1)
     with lab.run.queue.connect() as connection:
         connection.execute("UPDATE jobs SET timeout_seconds = ? WHERE id = ?", (stored, job_id))
+    posts: list[str] = []
+    post = lab.post
+    lab.worker.post = lambda repo, pr, body, marker: posts.append(marker) or post(repo, pr, body, marker)
     lab.silent.add((0, 1))
     lab.tick()
 
@@ -1163,13 +1166,26 @@ def test_invalid_stored_timeout_falls_back_to_the_current_setting(
     assert [line for line in lab.logs if "timeout" in line] == [
         f"qa run run-784-claude-cloud: stored timeout {decoded} is invalid; using qa.timeout_minutes 30"
     ]
+    assert lab.run.rows("SELECT timeout_seconds FROM jobs WHERE id = ?", job_id) == [(30 * 60,)]
     [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    lab.run.now[0] = started + 30
+    lab.run.dispatcher.reconcile_jobs()
     _poll_at(lab, started + 30 * 60 - 1)
+    lab.run.dispatcher.reconcile_jobs()
     assert [row[3] for row in lab.lanes()] == ["running"]
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("running",)]
     _poll_at(lab, started + 30 * 60)
     lab.tick()
     assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
     assert lab.header()["result"] == "BLOCKED"
+    finished = lab.run.rows("SELECT state, finished_at, handoff_comment_id FROM jobs WHERE id = ?", job_id)
+    assert finished == [("done", finished[0][1], "qa-comment-1")] and finished[0][1] is not None
+
+    for _ in range(4):
+        lab.run.dispatcher.reconcile_jobs()
+        lab.tick()
+    assert len(posts) == 1
+    assert lab.run.rows("SELECT state, finished_at, handoff_comment_id FROM jobs WHERE id = ?", job_id) == finished
 
 
 def test_wrong_checkpoint_is_refused_not_counted_as_a_verdict(tmp_path: Path) -> None:

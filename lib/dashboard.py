@@ -460,7 +460,7 @@ from lib.project_rules import read_rows as read_project_rules
 from lib.qa_cloud import SCENARIO_RESULTS, qa_id
 from lib.queue import (
     ACTIONS, HARNESS_ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, STOPPED_BY_APPROVER, PriorityMark,
-    passed_head, priority_marks,
+    passed_head, priority_marks, stored_timeout,
 )
 from lib.role_router import ORCHESTRATOR_BOT, ROOT, ROUTING_PATH, role_matrix
 from lib.schema import TICKETS
@@ -3003,7 +3003,7 @@ def _read_db(
                 "action": _enum(row["action"], ACTIONS),
                 "recipient": _enum(row["recipient"], RECIPIENTS),
             }
-            timeout = int(row["timeout_seconds"])
+            timeout = stored_timeout(row["timeout_seconds"])
             job_state: str | None = None
             cause: str | None = None
             if row["state"] == "running":

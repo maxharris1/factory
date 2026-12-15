@@ -1696,6 +1696,11 @@ def _validate_request(request: JobRequest) -> None:
         raise QueueError("attempt must be 1 or 2")
 
 
+def stored_timeout(value: object) -> int:
+    """A jobs.timeout_seconds that is not an integer reads as 0, not an error."""
+    return value if type(value) is int else 0
+
+
 def job_from_row(row: sqlite3.Row, connection: sqlite3.Connection) -> Job:
     return _job(row, connection)
 
@@ -1708,7 +1713,7 @@ def _job(row: sqlite3.Row, connection: sqlite3.Connection) -> Job:
         action=str(row["action"]),
         recipient=str(row["recipient"]),
         source_comment_id=str(row["source_comment_id"]),
-        timeout_seconds=int(row["timeout_seconds"]),
+        timeout_seconds=stored_timeout(row["timeout_seconds"]),
         generation=int(row["generation"]),
         attempt=int(row["attempt"]),
         head=str(row["head"]) if row["head"] is not None else None,

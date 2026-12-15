@@ -1486,7 +1486,7 @@ class QaWorker:
         low: dict[str, bool] = {}
         with self.queue.connect() as connection:
             jobs = [
-                _qa_job(
+                job_from_row(
                     connection.execute("SELECT * FROM jobs WHERE id = ?", (candidate.id,)).fetchone(),
                     connection,
                 )
@@ -2412,6 +2412,11 @@ class QaWorker:
                 f"qa run {detail.run_id}: stored timeout {stored} is invalid;"
                 f" using qa.timeout_minutes {qa.timeout_minutes}"
             )
+            # Heartbeat, finish and the dispatcher's timeout sweep read the row.
+            with self.queue.connect() as connection:
+                connection.execute(
+                    "UPDATE jobs SET timeout_seconds = ? WHERE id = ?", (qa.timeout_minutes * 60, job.id)
+                )
         entry = self._storage(job)
         rows = self._lanes(detail.run_id)
         base = (
@@ -2632,7 +2637,7 @@ class QaWorker:
     def _active_jobs(self) -> list[Job]:
         with self.queue.connect() as connection:
             return [
-                _qa_job(row, connection)
+                job_from_row(row, connection)
                 for row in connection.execute(
                     f"SELECT * FROM jobs WHERE {_ACTIVE_QA_JOB} ORDER BY created_at, id", (QA_RECIPIENT,)
                 )
@@ -2926,12 +2931,6 @@ def _insert(connection: sqlite3.Connection, facts: tuple, *, attempt: int, now: 
         """,
         (uuid.uuid4().hex, *facts, attempt, now, facts[0]),
     )
-
-
-def _qa_job(row: sqlite3.Row, connection: sqlite3.Connection) -> Job:
-    if type(row["timeout_seconds"]) is not int:
-        return job_from_row({**dict(row), "timeout_seconds": 0}, connection)
-    return job_from_row(row, connection)
 
 
 def _set_state(
