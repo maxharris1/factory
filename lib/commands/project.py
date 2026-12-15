@@ -32,6 +32,7 @@ from lib.project_identity import (
 from lib.project_manifest import TrustedSettings, import_registration, validate_manifest
 from lib.project_profiles import PROFILES
 from lib.project_provision import (
+    ProvisionHaltError,
     ProvisionMarker,
     RemoteFile,
     RemoteRepo,
@@ -99,9 +100,15 @@ class LocalTracker:
         return self._path(path, under=self._branch_dir(repo, branch))
 
     def get_repo(self, repo: str) -> RemoteRepo | None:
-        path = self._path("repo.json", under=self._repo_dir(repo))
-        if not path.exists():
+        name = normalize_repo(repo)
+        repo_dir = self._repo_dir(name)
+        if not repo_dir.exists() and not repo_dir.is_symlink():
             return None
+        if not repo_dir.is_dir():
+            return RemoteRepo(name, "", "", None)
+        path = self._path("repo.json", under=repo_dir)
+        if not path.is_file():
+            return RemoteRepo(name, "", "", None)
         data = json.loads(path.read_text(encoding="utf-8"))
         raw_marker = data.get("marker")
         marker = (
@@ -113,18 +120,24 @@ class LocalTracker:
 
     def create_repo(self, repo: str, visibility: str, marker: ProvisionMarker) -> RemoteRepo:
         name = normalize_repo(repo)
-        path = self._path("repo.json", under=self._repo_dir(name))
-        path.parent.mkdir(parents=True, exist_ok=True)
+        repo_dir = self._repo_dir(name)
+        if repo_dir.exists() or repo_dir.is_symlink():
+            raise ProvisionHaltError("repository-exists")
+        path = self._path("repo.json", under=repo_dir)
+        repo_dir.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            repo_dir.mkdir(exist_ok=False)
+        except FileExistsError as exc:
+            raise ProvisionHaltError("repository-exists") from exc
         repo_id = f"local-{sha256(name.encode('utf-8')).hexdigest()[:16]}"
         remote = RemoteRepo(name, repo_id, visibility, marker)
-        payload = {
-            "repo": remote.repo,
-            "repo_id": remote.repo_id,
-            "visibility": remote.visibility,
-            "marker": {"project_id": marker.project_id, "plan_digest": marker.plan_digest},
-        }
-        with path.open("x", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        try:
+            with path.open("x", encoding="utf-8") as handle:
+                handle.write(json.dumps(asdict(remote), indent=2, sort_keys=True) + "\n")
+        except BaseException:
+            path.unlink(missing_ok=True)
+            repo_dir.rmdir()
+            raise
         return remote
 
     def branch_exists(self, repo: str, branch: str) -> bool:

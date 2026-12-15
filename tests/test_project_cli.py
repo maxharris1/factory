@@ -14,7 +14,7 @@ from lib.commands import common
 from lib.commands.project import LocalTracker, _load_progress, _recorded_plan, _trusted
 from lib.project_manifest import validate_manifest
 from lib.project_profiles import render_profile
-from lib.project_provision import ProvisionApproval, ProvisionHaltError, apply_plan
+from lib.project_provision import ProvisionApproval, ProvisionHaltError, ProvisionMarker, apply_plan
 from lib.project_provision_plan import CREATE, ProvisionRequest, preview
 
 ORCH = """poll_seconds: 60
@@ -628,3 +628,70 @@ def test_local_tracker_halts_on_foreign_state(project):
     with pytest.raises(ValueError):
         LocalTracker(rehearsal).create_file(plan.repo, "main", "escape-link/pwn.txt", b"x", False)
     assert not (outside / "pwn.txt").exists()
+
+
+def test_local_tracker_refuses_existing_repo_without_metadata(project):
+    progress, manifest, trusted = _ready_progress(MANIFEST + "intake: {label: factory:ready}\n")
+    plan, request = _recorded_plan(progress)
+    approval = ProvisionApproval("alice", plan.digest)
+
+    rehearsal = project / "rehearsal-missing-meta"
+    apply_plan(plan, manifest, trusted, request, approval, LocalTracker(rehearsal))
+    repo_json = rehearsal / "acme" / "book-vote" / "repo.json"
+    repo_json.unlink()
+    before = _tree_snapshot(rehearsal)
+
+    with pytest.raises(ProvisionHaltError) as exc:
+        apply_plan(plan, manifest, trusted, request, approval, LocalTracker(rehearsal))
+    assert exc.value.code == "repository-exists"
+    assert not repo_json.exists()
+    assert _tree_snapshot(rehearsal) == before
+
+    public_request = ProvisionRequest(CREATE, "python", "public", frozenset({"acme"}))
+    public_plan = preview(manifest, trusted, public_request)
+    assert public_plan.ready
+    with pytest.raises(ProvisionHaltError) as exc:
+        apply_plan(
+            public_plan,
+            manifest,
+            trusted,
+            public_request,
+            ProvisionApproval("alice", public_plan.digest),
+            LocalTracker(rehearsal),
+        )
+    assert exc.value.code == "repository-exists"
+    assert not repo_json.exists()
+    assert _tree_snapshot(rehearsal) == before
+
+    with pytest.raises(ProvisionHaltError) as exc:
+        LocalTracker(rehearsal).create_repo(plan.repo, "private", ProvisionMarker(manifest.project_id, plan.digest))
+    assert exc.value.code == "repository-exists"
+    assert not repo_json.exists()
+    assert _tree_snapshot(rehearsal) == before
+
+    for label, setup in (
+        (
+            "populated",
+            lambda d: (
+                (d / "branches" / "main").mkdir(parents=True),
+                (d / "branches" / "main" / "README.md").write_bytes(b"hi"),
+            ),
+        ),
+        ("empty-dir", lambda d: d.mkdir(parents=True)),
+        ("file-collision", lambda d: (d.parent.mkdir(parents=True, exist_ok=True), d.write_bytes(b"not a dir"))),
+    ):
+        root = project / f"rehearsal-{label}"
+        repo_dir = root / "acme" / "book-vote"
+        setup(repo_dir)
+        snap = _tree_snapshot(root)
+        with pytest.raises(ProvisionHaltError, match="repository-exists"):
+            apply_plan(plan, manifest, trusted, request, approval, LocalTracker(root))
+        assert _tree_snapshot(root) == snap
+        with pytest.raises(ProvisionHaltError, match="repository-exists"):
+            LocalTracker(root).create_repo(plan.repo, "private", ProvisionMarker(manifest.project_id, plan.digest))
+        assert _tree_snapshot(root) == snap
+
+    sibling = project / "rehearsal-sibling"
+    (sibling / "acme" / "other-repo").mkdir(parents=True)
+    result = apply_plan(plan, manifest, trusted, request, approval, LocalTracker(sibling))
+    assert result.repo_id.startswith("local-")
