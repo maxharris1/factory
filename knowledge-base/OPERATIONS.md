@@ -34,11 +34,19 @@ For explicitly authorized maintenance, a host administrator can run
 [`dashboard-http-service.sh`](../deploy/dashboard-http-service.sh) with
 `refresh-preview <sha256>` to check an approved build, then `refresh <sha256>`
 to replace the handler and restart only the HTTP unit. A verified current
-build needs no restart. The command saves the prior handler as
+build needs no restart. Both commands need read access to the service
+environment file even with `DASHBOARD_PROBE_ADDR` set. An upgrade checks
+for anonymous denial on QA detail only when direct mode and GitHub actions
+are both enabled.
+
+The command saves the prior handler as
 `factory-dashboard-http.py.previous` beside the installed file and attempts
 to restore it if restart or verification fails. Exit 6 means recovery failed.
-The [service tests](../tests/test_dashboard_http_service.py) exercise both
-automatic recovery and a new refresh using an approved previous copy.
+For manual recovery, set `DASHBOARD_RELEASE_APP` to that saved file and
+run `refresh` with its approved SHA-256. Recovery verifies health and release
+identity even for older handlers without QA detail. It replaces the saved
+file only after verification succeeds. The [service tests](../tests/test_dashboard_http_service.py)
+cover both recovery paths.
 
 ## Hand off without losing evidence
 

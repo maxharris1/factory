@@ -1717,7 +1717,7 @@ def test_refresh_preview_rehearses_the_stale_handler_and_changes_nothing(
     assert result.returncode == 0, result.stdout + result.stderr
     info = node.installed_app.stat()
     assert f"owner {info.st_uid}:{info.st_gid} mode {stat.S_IMODE(info.st_mode):04o}" in result.stdout
-    assert "qa detail: route absent (stale handler or not direct mode)" in result.stdout
+    assert "qa detail: route absent (older handler, direct mode off or GitHub actions off)" in result.stdout
     assert result.stdout.splitlines()[-1] == f"would refresh: installed {old} -> approved {preview.digest[:12]}"
     preview.assert_read_only(before)
     assert node.units.state(HTTP_UNIT) == ("active", "enabled")
@@ -2050,10 +2050,13 @@ def _assert_live_and_isolated(node: Node, restarts: int) -> None:
     assert node._verb("status", SERVICE).returncode == 0
 
 
-def test_refresh_replaces_only_the_handler_atomically_and_preserves_state(stale: Preview, app: Listener) -> None:
+@pytest.mark.parametrize("client_id", [None, "", "SENTINEL-client"])
+def test_refresh_replaces_only_the_handler_atomically_and_preserves_state(
+        stale: Preview, app: Listener, client_id: str | None) -> None:
     node = stale.node
-    node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory")
-    app.status = 403
+    node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory",
+                   DASHBOARD_GITHUB_CLIENT_ID=client_id)
+    app.status = 403 if client_id else 404
     installed = node.installed_app
     previous = installed.with_suffix(".py.previous")
     before = _surroundings(stale)
@@ -2071,7 +2074,7 @@ def test_refresh_replaces_only_the_handler_atomically_and_preserves_state(stale:
     assert _surroundings(stale) == before
     paths = [path for _, path, _ in app.requests]
     detail = "/api/qa/runs/" + "0" * 32
-    assert paths.count(detail) == 2
+    assert paths.count(detail) == (2 if client_id else 1)
     assert "/" in paths[paths.index(detail) + 1:]
     _assert_live_and_isolated(node, 1)
     node.verify(0, "verified current", DASHBOARD_RELEASE_APP=str(stale.approved))
@@ -2098,6 +2101,28 @@ def test_refresh_noop_and_preflight_refusal_mutate_nothing(preview: Preview) -> 
     preview.assert_read_only(before)
 
 
+@pytest.mark.parametrize("verb", ["refresh-preview", "refresh"])
+@pytest.mark.parametrize("problem", ["missing", "unreadable", "invalid"])
+def test_refresh_refuses_bad_env_even_with_probe_override(
+        stale: Preview, app: Listener, verb: str, problem: str) -> None:
+    node = stale.node
+    if problem == "missing":
+        node.env_file.unlink()
+    elif problem == "unreadable":
+        node.env_file.chmod(0)
+        if os.access(node.env_file, os.R_OK):
+            pytest.skip("process can read mode 0000")
+    else:
+        node.env_file.write_bytes(b"DASHBOARD_GITHUB_CLIENT_ID=SENTINEL\0")
+    node.installed_app.with_suffix(".py.previous").write_bytes(b"keep")
+    before = stale.snapshot()
+    result = stale.run(verb=verb, DASHBOARD_PROBE_ADDR=_addr(app))
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "refused: environment:" in result.stdout
+    assert "SENTINEL" not in result.stdout + result.stderr
+    stale.assert_read_only(before)
+
+
 @pytest.mark.parametrize("kind", ["symlink", "directory"])
 def test_refresh_refuses_unsafe_previous_copy(stale: Preview, kind: str) -> None:
     previous = stale.node.installed_app.with_suffix(".py.previous")
@@ -2110,12 +2135,36 @@ def test_refresh_refuses_unsafe_previous_copy(stale: Preview, kind: str) -> None
     stale.assert_read_only(before)
 
 
-def test_refresh_recovers_manually_from_previous_copy(stale: Preview) -> None:
+@pytest.mark.parametrize("failure", [None, "restart", "stale-process", "both-restarts"])
+def test_refresh_recovers_manually_from_previous_copy(
+        stale: Preview, app: Listener, failure: str | None) -> None:
     node = stale.node
+    node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory",
+                   DASHBOARD_GITHUB_CLIENT_ID="SENTINEL-client")
     previous = node.installed_app.with_suffix(".py.previous")
+    app.status = 403
     assert stale.run(verb="refresh").returncode == 0
+    app.status = 404
+    if failure == "restart":
+        (node.units.dir / f"fail-once.restart.{HTTP_UNIT}").touch()
+    elif failure == "stale-process":
+        (node.units.dir / f"freeze-start-once.{HTTP_UNIT}").touch()
+    elif failure == "both-restarts":
+        node.units.fail("restart", HTTP_UNIT)
     old = hashlib.sha256(STALE).hexdigest()
     result = stale.run(old, verb="refresh", DASHBOARD_RELEASE_APP=str(previous))
+    if failure:
+        assert node.installed_app.read_bytes() == stale.approved.read_bytes()
+        assert previous.read_bytes() == STALE
+        if failure == "both-restarts":
+            assert result.returncode == 6, result.stdout + result.stderr
+            backup, = node.lib_dir.glob(".factory-dashboard-http.py.copy.*")
+            assert f"next: inspect {backup}" in result.stderr
+            assert backup.read_bytes() == stale.approved.read_bytes()
+            return
+        assert result.returncode == 1, result.stdout + result.stderr
+        _assert_live_and_isolated(node, 3)
+        return
     assert result.returncode == 0, result.stdout + result.stderr
     assert node.installed_app.read_bytes() == STALE
     assert previous.read_bytes() == stale.approved.read_bytes()
@@ -2135,7 +2184,8 @@ def test_refresh_restores_previous_handler_on_restart_and_postcheck_failure(
         (node.units.dir / f"freeze-start-once.{HTTP_UNIT}").touch()
     else:
         app.status = 404
-        node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory")
+        node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory",
+                       DASHBOARD_GITHUB_CLIENT_ID="SENTINEL-client")
         (node.lib_dir / "release-pin").write_text(f"sha256={stale.digest}\n")
     before = _surroundings(stale)
     old = _sha12(node.installed_app)

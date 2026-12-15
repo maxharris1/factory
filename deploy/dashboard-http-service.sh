@@ -47,12 +47,15 @@
 # writing, 1 for failure before replacement or after successful recovery,
 # and 6 if recovery failed. To reinstall an approved previous build, set
 # DASHBOARD_RELEASE_APP to the saved .previous file and supply its sha256.
+# Recovery rotates .previous only after verification and does not require
+# the QA detail route, which older handlers may lack.
 #
 # Live means factory-dashboard-http.service is active, factory-dashboard.service
 # is not, and the tailnet address answers with Server: factory-dashboard.
 # The env file is parsed as systemd 255 parses an EnvironmentFile. Only
-# TAILNET_IP, DASHBOARD_PORT and the path keys are read from it, and only the
-# address and the paths (in the drop-in) leave it. install refuses (exit 78)
+# TAILNET_IP, DASHBOARD_PORT, the path keys and DASHBOARD_GITHUB_CLIENT_ID
+# are used. Only the address and the paths (in the drop-in) leave it.
+# install refuses (exit 78)
 # before changing anything if a required key is missing, a path is unsafe,
 # DASHBOARD_SESSION_STORE is not a directory of mode 0700 owned by
 # factory-dash, only one of DASHBOARD_DB_PATH and DASHBOARD_FACTORY_DIR is
@@ -573,7 +576,7 @@ QA_DETAIL_PATH=/api/qa/runs/00000000000000000000000000000000
 
 refresh_preflight() {
     local approved="$1" source lib dest unit_file interp reason addr out code release digest installed
-    local target pid pin current now same argv
+    local target pid pin current now same argv db client_id
     source="${DASHBOARD_RELEASE_APP:-${SOURCE_DIR}/${APP}}"
     unit_file="${UNIT_DIR}/${HTTP_UNIT}"
 
@@ -621,6 +624,15 @@ refresh_preflight() {
         return 3
     fi
     echo "preview: privileges uid ${EUID} can replace ${dest}"
+
+    if ! db="$(env_value DASHBOARD_DB_PATH)" || ! client_id="$(env_value DASHBOARD_GITHUB_CLIENT_ID)"; then
+        preview_refuse environment "cannot read or parse ${ENV_FILE}" "check the service environment file and permissions"
+        return 3
+    fi
+    PF_REQUIRE_DETAIL=
+    if [[ -n "$db" && -n "$client_id" ]]; then
+        PF_REQUIRE_DETAIL=1
+    fi
 
     reason="$(live_reason)"
     [[ -n "$reason" ]] || reason="$(cutover_reason)"
@@ -710,7 +722,7 @@ print("compiled", hashlib.sha256(data).hexdigest())
 
     case "$(response_status "$addr" "$QA_DETAIL_PATH")" in
         401 | 403) echo "preview: qa detail: present (denied without a session)" ;;
-        404) echo "preview: qa detail: route absent (stale handler or not direct mode)" ;;
+        404) echo "preview: qa detail: route absent (older handler, direct mode off or GitHub actions off)" ;;
         *) echo "preview: qa detail: broken or unreachable" ;;
     esac
     PF_SOURCE="$source"
@@ -765,7 +777,7 @@ verify_release_digest() {
 }
 
 restart_and_verify() {
-    local expected="$1" db
+    local expected="$1"
     step=swap
     reason="installed handler does not match ${expected:0:12} or its original permissions"
     handler_matches "$PF_DEST" "$expected" || return 1
@@ -780,16 +792,12 @@ restart_and_verify() {
     [[ -z "$reason" ]] || return 1
     reason="cannot verify running handler ${expected:0:12}"
     verify_release_digest "$expected" || return 1
-    if [[ "$expected" != "$PF_INSTALLED" ]]; then
-        reason="cannot determine direct mode"
-        db="$(env_value DASHBOARD_DB_PATH)" || return 1
-        if [[ -n "$db" ]]; then
-            reason="anonymous QA detail probe did not return 401 or 403"
-            case "$(response_status "$PF_ADDR" "$QA_DETAIL_PATH")" in
-                401 | 403) ;;
-                *) return 1 ;;
-            esac
-        fi
+    if [[ "$expected" != "$PF_INSTALLED" && -n "$PF_REQUIRE_DETAIL" ]]; then
+        reason="anonymous QA detail probe did not return 401 or 403"
+        case "$(response_status "$PF_ADDR" "$QA_DETAIL_PATH")" in
+            401 | 403) ;;
+            *) return 1 ;;
+        esac
     fi
 }
 
@@ -807,11 +815,12 @@ restore_previous() {
     disk="$(sha256_of "$PF_DEST")" || disk=unknown
     echo "RECOVERY FAILED at restore-${step}: ${reason}; on disk ${disk:0:12}," \
         "${HTTP_UNIT} $(unit_state "$HTTP_UNIT"); next: inspect ${backup} and systemctl status ${HTTP_UNIT}" >&2
+    copy=  # Keep the reported backup if it is the staged copy.
     return 6
 }
 
 refresh() (
-    local approved="$1" backup staged= copy= restored= meta= step reason
+    local approved="$1" previous backup staged= copy= restored= meta= step reason
     refresh_preflight "$approved" || return
     if [[ -n "$PF_CURRENT" ]]; then
         echo "no-op: verified current ${approved:0:12}"
@@ -821,9 +830,9 @@ refresh() (
         preview_refuse restart "invalid DASHBOARD_START_WAIT" "use a whole number of seconds"
         return 3
     fi
-    backup="${PF_DEST}.previous"
-    if [[ -L "$backup" || ( -e "$backup" && ! -f "$backup" ) ]]; then
-        preview_refuse backup "${backup} is not a regular file" "check the previous handler path"
+    previous="${PF_DEST}.previous"
+    if [[ -L "$previous" || ( -e "$previous" && ! -f "$previous" ) ]]; then
+        preview_refuse backup "${previous} is not a regular file" "check the previous handler path"
         return 3
     fi
 
@@ -833,8 +842,15 @@ refresh() (
         echo "refresh failed at stage: cannot prepare approved handler" >&2
         return 1
     fi
-    if ! stage_file copy "$PF_DEST" "$PF_INSTALLED" ||
-        ! mv -fT -- "$copy" "$backup" || ! handler_matches "$backup" "$PF_INSTALLED"; then
+    if ! stage_file copy "$PF_DEST" "$PF_INSTALLED"; then
+        echo "refresh failed at backup: cannot copy ${PF_DEST}" >&2
+        return 1
+    fi
+    backup="$previous"
+    if [[ "$PF_SOURCE" -ef "$previous" ]]; then
+        backup="$copy"
+        PF_REQUIRE_DETAIL=
+    elif ! mv -fT -- "$copy" "$backup" || ! handler_matches "$backup" "$PF_INSTALLED"; then
         echo "refresh failed at backup: cannot save ${backup}" >&2
         return 1
     fi
@@ -850,8 +866,12 @@ refresh() (
             return 1
         fi
     elif restart_and_verify "$approved"; then
-        echo "refreshed: ${PF_INSTALLED:0:12} -> ${approved:0:12}; previous saved at ${backup}; verified current"
-        return 0
+        if [[ "$backup" == "$previous" ]] || mv -fT -- "$backup" "$previous"; then
+            echo "refreshed: ${PF_INSTALLED:0:12} -> ${approved:0:12}; previous saved at ${previous}; verified current"
+            return 0
+        fi
+        step=backup
+        reason="cannot save ${previous}"
     fi
     restore_previous
 )
