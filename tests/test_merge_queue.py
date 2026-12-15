@@ -18,7 +18,7 @@ from lib.factory_md import HoldConfig
 from lib.queue import retire_requeued
 from lib.update_check import UpdateClass
 from tests.merge_queue_support import Board, sha
-from tests.test_ready_ci_gate import NO_CI_BASE, on_base
+from tests.test_ready_ci_gate import NO_CI_BASE, ci_events, on_base
 from tests.test_remote_start import config_of, machines_file
 
 
@@ -998,3 +998,150 @@ def test_an_updating_member_is_not_moved_to_review_by_a_new_patch(tmp_path: Path
 
     assert board.state("1")["workflow_state"] == "updating"
     assert [job["head"] for job in board.jobs("review", "1")] == [sha(1)]
+
+
+def _capped_notices(board: Board, number: str) -> list[tuple[str, str]]:
+    return [
+        flag
+        for flag in _attention(board, number)
+        if flag[0] in ("ready-after-cap", "unannounced-head-after-cap")
+    ]
+
+
+def test_a_ready_after_an_uncovered_head_capped_adds_no_second_notice(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    board.factory = replace(board.factory, rounds_high=1)
+    older, _younger = _uncovered_pair(board)
+    board.poll()
+    assert board.state("1")["workflow_state"] == "capped"
+    _restart(board)
+    ready = board.ready(older, NEW)
+    board.now[0] += STOPPED_POLL_SECONDS + 1
+    board.poll()
+
+    assert board.outcome(ready) == "capped-ready"
+    [notice] = _capped_notices(board, "1")
+    assert notice[0] == "unannounced-head-after-cap"
+    assert len(board.wakes("capped")) == 1
+
+
+def test_an_uncovered_head_capped_by_a_crashed_poll_is_announced_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board = Board(tmp_path)
+    board.factory = replace(board.factory, rounds_high=1)
+    _older, _younger = _uncovered_pair(board)
+    leave = Dispatcher._leave_queue_uncovered
+
+    def crash_after(self, *args, **kwargs):
+        leave(self, *args, **kwargs)
+        raise SystemExit("simulated exit")
+
+    monkeypatch.setattr(Dispatcher, "_leave_queue_uncovered", crash_after)
+    with pytest.raises(SystemExit):
+        board.poll()
+    monkeypatch.setattr(Dispatcher, "_leave_queue_uncovered", leave)
+    _restart(board)
+    for _ in range(3):
+        board.now[0] += STOPPED_POLL_SECONDS + 1
+        board.poll()
+
+    row = board.state("1")
+    assert (row["workflow_state"], row["approved_head"]) == ("capped", None)
+    [notice] = _capped_notices(board, "1")
+    assert NEW[:12] in notice[1]
+    [wake] = board.wakes("capped")
+    assert NEW[:12] in wake["detail"]
+
+
+def test_a_stale_ready_does_not_suppress_review_of_the_uncovered_head(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    older = board.open("1", sha(1))
+    younger = board.open("2", sha(2))
+    board.build_and_approve(older, mergeable=None)
+    board.build_and_approve(younger, mergeable=None)
+    racing = board.ready(older, NEW)
+    board.poll()
+    assert board.outcome(racing) == "stale-ready-head"
+
+    older.push(NEW)
+    board.actions.patch_ids.update({sha(1): "a" * 40, NEW: "b" * 40})
+    younger.mergeable, younger.mergeable_state = True, "clean"
+    board.poll()
+    board.poll()
+    _restart(board)
+    for _ in range(3):
+        board.poll()
+
+    row = board.state("1")
+    assert (row["workflow_state"], row["approved_head"]) == ("review", None)
+    reviews = [job for job in board.jobs("review", "1") if job["head"] == NEW]
+    assert [json.loads(job["detail"])["round"] for job in reviews] == ["2/3"]
+    assert board.actions.merges == [(True, sha(2))]
+
+
+def test_a_push_back_to_an_earlier_revised_head_gets_the_next_round(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    older = board.open("1", sha(1))
+    older.mergeable, older.mergeable_state = None, None
+    board.go(older, "go-1")
+    board.poll()
+    board.finish("claude")
+    board.ready(older, sha(1))
+    board.poll()
+    board.finish("codex")
+    board.revise(older, "1/3")
+    board.poll()
+    board.finish("claude")
+    older.push(sha(4), state="unknown")
+    older.mergeable = None
+    board.ready(older, sha(4))
+    board.poll()
+    board.finish("codex")
+    board.approve(older, "2/3")
+    board.poll()
+    assert board.state("1")["workflow_state"] == "merge-queue"
+
+    older.push(sha(1), state="unknown")
+    older.mergeable = None
+    board.actions.patch_ids.update({sha(4): "a" * 40, sha(1): "b" * 40})
+    for _ in range(3):
+        board.poll()
+
+    row = board.state("1")
+    assert (row["workflow_state"], row["approved_head"]) == ("review", None)
+    reviews = [job for job in board.jobs("review", "1") if job["head"] == sha(1)]
+    assert [json.loads(job["detail"])["round"] for job in reviews] == ["1/3", "3/3"]
+    assert board.actions.merges == []
+
+
+@pytest.mark.parametrize("cap", [3, 1])
+def test_an_uncovered_head_on_a_base_ci_never_runs_on_is_routed(
+    tmp_path: Path, cap: int
+) -> None:
+    board = Board(tmp_path)
+    on_base(board, NO_CI_BASE)
+    board.factory = replace(board.factory, rounds_high=cap)
+    older = board.open("1", sha(1))
+    older.ci[sha(1)] = "pending"
+    board.build_and_approve(older, mergeable=None)
+    assert board.state("1")["workflow_state"] == "merge-queue"
+    older.push(NEW, ci="pending", state="unknown")
+    older.mergeable = None
+    board.actions.patch_ids.update({sha(1): "a" * 40, NEW: "b" * 40})
+    for _ in range(5):
+        board.poll()
+
+    row = board.state("1")
+    assert row["approved_head"] is None
+    reviews = [job for job in board.jobs("review", "1") if job["head"] == NEW]
+    if cap == 3:
+        assert row["workflow_state"] == "review"
+        assert [json.loads(job["detail"])["round"] for job in reviews] == ["2/3"]
+    else:
+        assert (row["workflow_state"], reviews) == ("capped", [])
+        [notice] = _capped_notices(board, "1")
+        assert NEW[:12] in notice[1]
+        [wake] = board.wakes("capped")
+    assert (NEW, "success") not in ci_events(board)
+    assert board.actions.merges == []
