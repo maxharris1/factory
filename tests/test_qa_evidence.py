@@ -501,3 +501,123 @@ def test_other_scenario_files_are_stored_byte_identical(root: Path) -> None:
     assert (scenario / "notes.txt").read_bytes() == HOME_TOKEN_TEXT
     assert (scenario / "after-screenshot.png").read_bytes() == png
     assert (scenario / PASS_OUTPUT).read_bytes() != HOME_TOKEN_TEXT
+
+
+EXPLORATION_MEDIA = (
+    "exploration/after-screenshot.png",
+    "exploration/probe.webm",
+    "exploration/nested/deep/shot.png",
+)
+MEDIA_CASES = {"empty": (), "exploration-only": EXPLORATION_MEDIA}
+
+
+def _lane_with(run_folder: Path, *paths: str, ids: tuple[str, ...] = ("s-1",)) -> Path:
+    lane = run_folder / "lane-1"
+    lane.mkdir(parents=True)
+    scenarios = [{"id": sid, "result": "needs-human"} for sid in ids]
+    (lane / RESULT_NAME).write_text(json.dumps(_result(scenarios=scenarios)))
+    for rel in paths:
+        (lane / rel).parent.mkdir(parents=True, exist_ok=True)
+        (lane / rel).write_bytes(b"media")
+    return run_folder
+
+
+@pytest.mark.parametrize("case", sorted(MEDIA_CASES))
+def test_exploration_media_is_not_visual_evidence(tmp_path: Path, case: str) -> None:
+    run_folder = _lane_with(tmp_path / "run", *MEDIA_CASES[case])
+
+    assert qa_evidence.visual_evidence_files(run_folder) == ()
+    assert qa_evidence.has_visual_evidence(run_folder) is False
+
+
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+@pytest.mark.parametrize("case", ["empty", "exploration-only", "exploration+required"])
+def test_exploration_media_alone_ships_like_an_empty_lane(tmp_path: Path, case: str) -> None:
+    from lib.hold import VISUAL_QA_REASON
+    from tests.qa_support import HEAD_A, approve_evidence_check, qa_report
+    from tests.test_visual_qa_hold import EVIDENCED, _record_primary_evidence, _setup_approved, _wakes
+
+    run = _setup_approved(tmp_path, hold=None)
+    required = ("s-1/after-screenshot.png",) if case == "exploration+required" else ()
+    folder = _lane_with(tmp_path / "ev", *MEDIA_CASES.get(case, EXPLORATION_MEDIA), *required)
+    run_id = _record_primary_evidence(run, HEAD_A, folder)
+    run.post("q1", qa_report(HEAD_A, "PASS", body=EVIDENCED))
+    run.poll(4)
+    approve_evidence_check(run)
+    run.poll(2)
+
+    [(visual,)] = run.rows("SELECT visual FROM qa_runs WHERE run_id = ?", run_id)
+    if required:
+        assert visual == 1
+        assert run.actions.merges == []
+        assert run.rows("SELECT workflow_state FROM ticket_state") == [("awaiting-ok",)]
+        assert run.rows("SELECT reasons FROM ship_holds") == [(VISUAL_QA_REASON,)]
+        assert [wake["reasons"] for wake in _wakes(run)] == [[VISUAL_QA_REASON]]
+    else:
+        assert visual == 0
+        assert run.actions.merges == [(True, HEAD_A)]
+        assert run.rows("SELECT workflow_state FROM ticket_state") == [("merged",)]
+        assert run.rows("SELECT reasons FROM ship_holds") == []
+        assert _wakes(run) == []
+
+
+def test_advisory_record_keeps_its_media_out_of_required_proof(root: Path, tmp_path: Path) -> None:
+    from lib import qa_exploration
+    from tests.test_qa_exploration import EXPLORE, _offer, _record
+
+    offered = _offer(tmp_path / "offer", EXPLORE)
+    assert isinstance(offered, qa_exploration.Offer)
+    probe = offered.charters[0].probes[0].id
+    media = ["exploration/after-screenshot.png", "exploration/probe.webm"]
+    record = _record(
+        run_id=RUN, commit="c0ffee",
+        observations=[
+            {"probe": probe, "steps": ["Open"], "observed": "ok", "counterevidence": None, "artifacts": media}
+        ],
+    )
+    bundle = _bundle(
+        _file(qa_exploration.RECORD, json.dumps(record).encode()),
+        *(_file(path, b"media") for path in media),
+        _file("s-1/after-screenshot.png", b"shot"),
+    )
+    scenarios = [{"id": "s-1", "result": "needs-human"}]
+    assert _collect(root, _storage(_result(scenarios=scenarios), bundle)) is not None
+    lane = _lane_dir(root)
+
+    stored = [entry["path"] for entry in json.loads((lane / "manifest.json").read_text())["files"]]
+    assert stored == [
+        "exploration/after-screenshot.png",
+        "exploration/exploration.json",
+        "exploration/probe.webm",
+        RESULT_NAME,
+        "s-1/after-screenshot.png",
+    ]
+    assert qa_evidence.visual_evidence_files(lane.parent) == ("lane-1/s-1/after-screenshot.png",)
+    read = qa_exploration.read(lane, offered, run_id=RUN, lane=1, commit="c0ffee")
+    assert isinstance(read, qa_exploration.Exploration)
+    assert [obs.artifacts for obs in read.observations] == [tuple(media)]
+
+
+@pytest.mark.parametrize(
+    ("ids", "paths", "required"),
+    [
+        (("s-1", "exploration"), ("exploration/after-screenshot.png", "exploration/probe.webm"),
+         ("lane-1/exploration/after-screenshot.png", "lane-1/exploration/probe.webm")),
+        (("s-1",), ("s-1/exploration/clip.webm", "exploration/probe.webm"), ("lane-1/s-1/exploration/clip.webm",)),
+    ],
+    ids=["scenario-named-exploration", "nested-scenario-folder"],
+)
+def test_scenario_named_exploration_stays_required(
+    tmp_path: Path, ids: tuple[str, ...], paths: tuple[str, ...], required: tuple[str, ...]
+) -> None:
+    run_folder = _lane_with(tmp_path / "run", *paths, ids=ids)
+
+    stored = sorted(p.relative_to(run_folder).as_posix() for p in run_folder.rglob("*") if p.is_file())
+    assert stored == sorted([f"lane-1/{path}" for path in paths] + ["lane-1/result.json"])
+    assert qa_evidence.visual_evidence_files(run_folder) == required
+
+
+def test_duplicate_scenario_ids_keep_exploration_required(tmp_path: Path) -> None:
+    run_folder = _lane_with(tmp_path / "run", "exploration/probe.webm", ids=("s-1", "s-1"))
+
+    assert qa_evidence.visual_evidence_files(run_folder) == ("lane-1/exploration/probe.webm",)
