@@ -22,11 +22,11 @@ import pytest
 from lib import device_sync, lane_limit, skill_preflight
 from lib.device_pool import Placement, choose_device
 from lib.device_monitor import DeviceMonitor
-from lib.dispatcher import Dispatcher
+from lib.dispatcher import Dispatcher, TicketRef
 from lib.job_state import LAGGING_BACKOFF_SECONDS, LAGGING_WAIT_SECONDS, free_requeues
 from lib.queue import JobRequest
 from lib.remote import SshTransport
-from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, TRUSTED_LOGINS
+from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, FakeSource, TRUSTED_LOGINS
 from tests.test_remote_start import FakeTransport
 from tests.test_skill_preflight import (
     Device,
@@ -86,6 +86,30 @@ class Factory:
     def poll(self, at: float) -> None:
         self.now[0] = at
         self.dispatcher.reconcile_jobs()
+
+    def track(self, repo: str = "owner/repo", ticket_id: str = "42", tracker: str = "github") -> None:
+        with sqlite3.connect(self.device.db) as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO tracked_tickets (repo, ticket_id, tracker, tracked_at) "
+                "VALUES (?, ?, ?, ?)",
+                (repo.lower(), ticket_id, tracker, self.now[0]),
+            )
+
+    def poll_without_read(self, at: float, source: FakeSource | None = None) -> None:
+        self.now[0] = at
+        self.dispatcher.poll_once(FakeSource() if source is None else source)
+
+    def advance_origin(self, label: str) -> str:
+        (self.root / "later").write_text(f"{label}\n", encoding="utf-8")
+        subprocess.run([*git_in(self.root), "add", "later"], check=True)
+        subprocess.run([*git_in(self.root), "commit", "-qm", label], check=True)
+        sha = subprocess.run(
+            [*git_in(self.root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        subprocess.run([*git_in(self.root), "update-ref", "refs/remotes/origin/main", sha], check=True)
+        subprocess.run([*git_in(self.root), "reset", "-q", "--hard", self.head], check=True)
+        self.later = sha
+        return sha
 
     def deployed(self) -> None:
         subprocess.run([*git_in(self.root), "reset", "-q", "--hard", self.later], check=True)
@@ -471,3 +495,96 @@ def test_a_box_factory_root_that_links_to_the_source_checkout_still_refuses_ever
     factory.poll(START + 935)
     assert factory.jobs() == [(job_id, "failed", 1)]
     assert factory.stuck() == (1, "device-lagging")
+
+
+class _RateLimitedSource(FakeSource):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fresh_calls = 0
+
+    def fresh_ticket(self, ref: TicketRef) -> None:
+        del ref
+        self.fresh_calls += 1
+        raise RuntimeError("HTTP 403 secondary rate limit")
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["box-behind-origin", "pc-behind-box"])
+@pytest.mark.parametrize("fresh_raises", [True, False], ids=["fresh-raises", "no-read"])
+def test_a_lagging_refusal_requeues_without_an_authoritative_ticket_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lock_root: Path,
+    remote: bool,
+    fresh_raises: bool,
+) -> None:
+    factory = Factory(tmp_path, monkeypatch, lock_root, remote=remote)
+    if remote:
+        subprocess.run(
+            ["git", "clone", "-q", str(factory.root), str(factory.device.checkout)], check=True
+        )
+        factory.deployed()
+    factory.track()
+    source: FakeSource = _RateLimitedSource() if fresh_raises else FakeSource()
+
+    job_id, started = factory.device.run_one()
+    assert started is None
+    assert state(factory.device.db, job_id) == "failed"
+    expected_device = "pc" if remote else "box"
+    assert [row[:3] for row in sync_rows(factory.device.db)] == [
+        (expected_device, "claude-bot", "lagging")
+    ]
+
+    backoff = LAGGING_BACKOFF_SECONDS[0]
+    factory.poll_without_read(START + backoff - 1, source)
+    assert state(factory.device.db, job_id) == "failed", "no requeue before the backoff"
+    assert "requeue-deferred" in factory.events(job_id)
+    assert "reconcile-deferred" not in factory.events(job_id)
+
+    factory.poll_without_read(START + backoff, source)
+    assert factory.jobs() == [(job_id, "queued", 1)], "same row requeued with attempt 1"
+    assert factory.stuck() == (0, None)
+    assert factory.free_requeues(job_id) == 0
+    assert "reconcile-deferred" not in factory.events(job_id)
+    assert "requeued-lagging" in factory.events(job_id)
+    if isinstance(source, _RateLimitedSource):
+        assert source.fresh_calls == 0
+
+
+def test_lagging_refusals_without_ticket_reads_stick_device_lagging_not_job_failed_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock_root: Path
+) -> None:
+    factory = Factory(tmp_path, monkeypatch, lock_root)
+    factory.track()
+    source = _RateLimitedSource()
+    job_id, started = factory.device.run_one()
+    assert started is None
+
+    refused_at = START
+    used = 0
+    while True:
+        backoff = LAGGING_BACKOFF_SECONDS[min(used, len(LAGGING_BACKOFF_SECONDS) - 1)]
+        factory.poll_without_read(refused_at + backoff, source)
+        if refused_at + backoff - START >= LAGGING_WAIT_SECONDS:
+            break
+        assert factory.jobs() == [(job_id, "queued", 1)], "same row, attempt stays 1"
+        assert factory.stuck() == (0, None), "not stuck inside the bound"
+        assert factory.free_requeues(job_id) == 0
+        assert "failed-unstarted" not in factory.events(job_id)
+        assert "reconcile-deferred" not in factory.events(job_id)
+        used += 1
+        factory.advance_origin(f"deploy-{used}")
+        refused_at += backoff + 1
+        factory.refused(refused_at, job_id)
+
+    assert used >= 2
+    assert source.fresh_calls == 0
+    assert factory.stuck() == (1, "device-lagging")
+    [wake] = factory.wakes()
+    assert wake["job_id"] == job_id
+    assert "device still lagging after 15 min" in wake["detail"]
+    assert f"origin/main at {factory.later[:12]}" in wake["detail"]
+    assert factory.jobs() == [(job_id, "failed", 1)], "no attempt 2"
+    assert factory.free_requeues(job_id) == 0
+    assert "failed-unstarted" not in factory.events(job_id)
+    assert "reconcile-deferred" not in factory.events(job_id)
+    assert not any("job-failed-2" in line for line in factory.lines)

@@ -1558,6 +1558,42 @@ def test_a_closed_main_fix_with_main_still_red_files_one_new_issue(tmp_path: Pat
     assert main_fix_rows(tmp_path / "orch.db") == [("closed", 900), ("open", 901)]
 
 
+@pytest.mark.parametrize("case", ["manual-close", "unmerged-pr", "unrelated-push", "other-base"])
+def test_a_closed_main_fix_without_its_merged_repair_still_refiles(tmp_path: Path, case: str) -> None:
+    now = [10_000.0]
+    feeder, queue, github, _ = make_feeder(tmp_path, box=1, factory_text=REQUIRED_MD, now=now)
+    github.issues[MAIN[0]] = [issue(42)]
+    if case == "manual-close":
+        _review(queue, "claude")
+    red_main(github)
+    assert feeder.feed_once().errors == 0
+    assert main_fixes(github) == [900]
+
+    if case == "manual-close":
+        assert not github.pulls
+    elif case == "unmerged-pr":
+        github.pulls[MAIN[0], 501]["state"] = "closed"
+    elif case == "unrelated-push":
+        github.pulls[MAIN[0], 590] = {"head": "docs", "base": "main", "merged": True}
+        with queue.connect() as connection:
+            merged_sources.record(connection, MAIN[0], "590", "#89", now[0])
+            merged_sources.settle(connection, MAIN[0], [590], now[0])
+        github.main_checks[MAIN]["docs"] = BaseCheck("docs", "success", "950", "1", NEW_SHA)
+    elif case == "other-base":
+        github.pulls[MAIN[0], 501].update(merged=True, base="release")
+        with queue.connect() as connection:
+            merged_sources.record(connection, MAIN[0], "501", "#900", now[0])
+
+    github.close_issue(MAIN[0], 900)
+    for _ in range(2):
+        now[0] += 60
+        assert feeder.feed_once().errors == 0
+        assert main_fixes(github) == [900, 901]
+        assert open_main_fixes(github) == [901]
+        assert RED_SHA in github.filed[MAIN[0], 901]["body"]
+        assert rows(tmp_path / "orch.db")["42"]["state"] == "waiting-blocked"
+
+
 def repaired_main_fix(tmp_path: Path, *, recorded: bool, red=red_main):
     """#900 fed as build PR #501, which then merged into main while main's checks still show RED_SHA."""
     now = [10_000.0]

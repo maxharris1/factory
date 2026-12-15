@@ -9,6 +9,7 @@ import html
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.parse
@@ -21,9 +22,11 @@ from lib.dashboard import _blocked_by, render_pages, tickets_json, write_snapsho
 from lib.dashboard_evals import evals_json
 from lib.dashboard_pages import backlog, inbox, mc_shell
 from lib.schema import EFFORTS
+from scripts import verify_dashboard
 from tests import test_dashboard_machine as machine_test
 from tests import test_dashboard_mc_accounts as accounts_test
 from tests import test_dashboard_tickets as tickets_test
+from tests import test_verify_dashboard as verifier
 from tests.test_dashboard_backlog import PACK
 from tests.test_dashboard_floor import _crowded, _disabled, _fourteen, _held, _rooms
 from tests.test_dashboard_inbox import ARTBOARD_SAMPLES, PACK as DRIVER_PACK
@@ -585,6 +588,45 @@ SLOTS = r"""
   };
 })()
 """
+
+
+verify_lane = verifier.lane
+
+
+def test_signed_in_journey_observes_ticket_7_failed_qa_proof(tmp_path: Path) -> None:
+    evidence = tmp_path / "evidence"
+    code, report = verifier.verify(
+        "--out-dir", evidence, "--timeout", "120", timeout=480, TMPDIR=str(tmp_path), QA_LANE_PACK="missing.json"
+    )
+    print(json.dumps(report))
+    assert code == 0 and report["ok"] is True and report["stage"] == "journey"
+    assert report["qa_run"] == "7" * 32
+    assert (report["selected_scenario_id"], report["proof_scenario_id"], report["proof_criterion_id"]) == (
+        "qa-2", "qa-2", "ac-2")
+    assert report["viewport"] == "1440x900" and report["tested_revision"] and report["revision"]
+    assert 0 < report["time_to_first_proof_seconds"] < 120
+    shot = Path(report["screenshot"])
+    assert shot == evidence.resolve() / "after-screenshot.png"
+    assert shot.read_bytes()[16:24] == (1440).to_bytes(4, "big") + (900).to_bytes(4, "big")
+    assert json.loads(Path(report["browser_events"]).read_text()) == []
+    assert not list(tmp_path.glob("verify-dashboard-*"))
+    url = urllib.parse.urlsplit(report["url"])
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection((url.hostname, url.port), timeout=1)
+
+
+def test_browser_answers_favicon_and_blocks_non_loopback_requests(verify_lane) -> None:
+    args, pages, requests = verify_lane
+    origin = args[1]
+    pages["/page"] = (200, "<script>fetch('http://192.0.2.1/x').catch(() => {})</script>")
+    with verify_dashboard.chrome(CHROME, (800, 600), 30) as browser:
+        browser.send("Page.navigate", url=f"{origin}/page")
+        browser.wait("document.readyState === 'complete'", "page")
+        assert browser.evaluate("fetch('/favicon.ico').then(r => r.status)") == 204
+        browser.wait("new Promise(done => setTimeout(() => done(true), 200))", "settle")
+    assert ("GET", "/page") in requests and ("GET", "/favicon.ico") not in requests
+    assert {"kind": "blocked", "url": "http://192.0.2.1/x"} in browser.events
+    assert browser.process.poll() is not None
 
 
 @pytest.fixture
@@ -1300,6 +1342,7 @@ TICKET_VIEWS = r"""
 (() => ({
   board: document.querySelector('.mc-tk-board').checkVisibility(),
   table: document.querySelector('.mc-tk-table').checkVisibility(),
+  tree: document.querySelector('#mc-tt').checkVisibility(),
   pressed: [...document.querySelectorAll('#mc-tk-views button')]
     .map(b => [b.getAttribute('data-tk-view'), b.getAttribute('aria-pressed')]),
   rows: document.querySelectorAll('.mc-tk-table tbody tr[data-row]').length,
@@ -1341,8 +1384,11 @@ def _pick_view(chrome: _Chrome, view: str) -> dict:
 
 
 def test_tickets_view_toggle_switches_in_page_and_survives_a_reload(tmp_path: Path) -> None:
-    board_pressed = [["board", "true"], ["table", "false"]]
-    table_pressed = [["board", "false"], ["table", "true"]]
+    def check_view(seen: dict, active: str) -> None:
+        views = ("board", "table", "tree")
+        assert [v for v in views if seen[v]] == [active], seen
+        assert seen["pressed"] == [[v, str(v == active).lower()] for v in views], seen
+
     with _chrome(tmp_path) as (chrome, site):
         _open(chrome, site, "tickets.html")
         chrome.run("window.__marker = 1; true")
@@ -1350,16 +1396,40 @@ def test_tickets_view_toggle_switches_in_page_and_survives_a_reload(tmp_path: Pa
         picked = _pick_view(chrome, "table")
         _open(chrome, site, "tickets.html")
         reloaded = chrome.run(TICKET_VIEWS)
+        tree = _pick_view(chrome, "tree")
+        _open(chrome, site, "tickets.html")
+        tree_reloaded = chrome.run(TICKET_VIEWS)
         _pick_view(chrome, "board")
         _open(chrome, site, "tickets.html")
         back = chrome.run(TICKET_VIEWS)
-    assert (start["board"], start["table"], start["pressed"]) == (True, False, board_pressed), start
+    check_view(start, "board")
     assert start["rows"] > 0, start
-    assert (picked["board"], picked["table"], picked["pressed"]) == (False, True, table_pressed), picked
+    check_view(picked, "table")
     assert (picked["marker"], picked["navigations"]) == (True, 1), picked
-    assert (reloaded["board"], reloaded["table"], reloaded["pressed"]) == (False, True, table_pressed), reloaded
+    check_view(reloaded, "table")
     assert not reloaded["marker"], reloaded
-    assert (back["board"], back["table"], back["pressed"]) == (True, False, board_pressed), back
+    check_view(tree, "tree")
+    check_view(tree_reloaded, "tree")
+    check_view(back, "board")
+
+
+def test_tree_labels_stay_at_the_left_as_the_timeline_scrolls(tmp_path: Path) -> None:
+    pack = Path(__file__).parent / "fixtures/dashboard_tree/status.json"
+    with _chrome(tmp_path, width=900, overlay=json.loads(pack.read_text())) as (chrome, site):
+        _open(chrome, site, "tickets.html")
+        _pick_view(chrome, "tree")
+        geometry = chrome.run("""
+          (() => {
+            const box = document.querySelector('.mc-tt-scroll');
+            const labels = [...box.querySelectorAll('.mc-tt-label')];
+            const left = box.getBoundingClientRect().left;
+            const now = box.querySelector('.mc-tt-now');
+            box.scrollLeft = 310;
+            return [box.scrollLeft, now.offsetWidth, now.offsetHeight === box.scrollHeight,
+                    labels.map(n => [n.getBoundingClientRect().left - left, n.offsetWidth])];
+          })()
+        """)
+    assert geometry == [310, 276, True, [[0, 226]] * 4]
 
 
 def _paint_under_a_pinned_clock(chrome: _Chrome, site: _Site) -> None:

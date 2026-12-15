@@ -133,8 +133,9 @@ def test_main_workflow_fetch_guard_compares_ref_case_sensitively(tmp_path: Path,
 def test_browser_workflow_is_path_gated_and_lists_every_chrome_test_file() -> None:
     workflow = _workflow("browser.yml")
     triggers = workflow[True]
-    assert "lib/dashboard*.py" in triggers["pull_request"]["paths"]
-    assert "lib/dashboard_static/**" in triggers["pull_request"]["paths"]
+    paths = triggers["pull_request"]["paths"]
+    assert "lib/dashboard*.py" in paths
+    assert "lib/dashboard_static/**" in paths
     assert "push" not in triggers
     assert "schedule" in triggers and "workflow_dispatch" in triggers
     job = workflow["jobs"]["browser"]
@@ -149,6 +150,7 @@ def test_browser_workflow_is_path_gated_and_lists_every_chrome_test_file() -> No
     )
     assert chrome_files, "expected browser test files"
     for rel in chrome_files:
+        assert any(Path(rel).match(pattern) for pattern in paths), f"{rel} does not trigger browser.yml"
         assert rel in cmd, f"{rel} runs Chrome tests but is missing from browser.yml: {cmd}"
 
 
