@@ -928,10 +928,17 @@ class MergeQueueMixin:
             return QueueWait("stack", stack_wait)
         if ticket.mergeable_state not in ("dirty", "behind") and not _behind_base_workflow(ticket):
             return None
-        # A new head unrelated to this approval cannot start an approved
-        # update. A previous update can itself need another base merge.
+        # A conflicting builder ready can get no CI until we merge the
+        # base (#255). Only the ready already validated by T2 for this
+        # exact head can request that repair. It never grants approval.
         if row["update_from_head"] is None and not self._approval_carries(ticket, str(row["approved_head"]), head):
-            return QueueWait("approval", "new head needs review before base update")
+            pending = self._silent_ci_waits.get((ticket.repo.lower(), ticket.ticket_id))
+            if (
+                ticket.mergeable_state != "dirty" or pending is None or pending[0] != head
+                or pending[1] not in ticket.comments or pending[1].edited_at is not None
+                or parse_comment(pending[1].body).as_dict()["kind"] != "ready"
+            ):
+                return QueueWait("approval", "new head needs review before base update")
         return QueueWait("update", "base update out")
 
     def _maybe_queue_base_update(self, ticket: TrackedTicket, row: sqlite3.Row) -> bool:

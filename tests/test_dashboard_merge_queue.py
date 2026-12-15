@@ -121,6 +121,24 @@ def test_a_changed_head_cannot_use_the_queue_approval(tmp_path: Path, conflict: 
     assert merge_rows(snapshot(board))[0]["merge_queue"]["reason"] == "approval"
 
 
+@pytest.mark.parametrize("case", ["untrusted", "other-head", "duplicate"])
+def test_only_a_trusted_ready_for_the_new_conflicting_head_can_request_repair(tmp_path: Path, case: str) -> None:
+    board = Board(tmp_path)
+    [pr] = _queue_of(board, "1")
+    pr.push(sha(2), state="dirty")
+    del pr.ci[pr.head]
+    board.ready(pr, sha(3) if case == "other-head" else pr.head)
+    if case == "untrusted":
+        pr.comments[-1] = replace(pr.comments[-1], author="other-user")
+    if case == "duplicate":
+        board.ready(pr, pr.head, comment_id="second-ready")
+    board.poll()
+    updates = [job["head"] for job in board.jobs("update-from-main")]
+    assert updates == ([pr.head] if case == "duplicate" else [])
+    assert board.state("1")["approved_head"] == sha(1)
+    assert not board.actions.merges
+
+
 def test_unavailable_fresh_read_hides_cached_green_checks(tmp_path: Path, monkeypatch) -> None:
     board = Board(tmp_path)
     _queue_of(board, "1")
