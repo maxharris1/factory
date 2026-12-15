@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from lib import cli
 from lib import eval_qa_attribution as qa
 from lib import eval_quality, eval_recovery, eval_report, handoff_check, intent_snapshot, knowledge_store
 from lib import initiative_acceptance as acceptance
@@ -20,7 +21,7 @@ from lib.evidence import CriteriaEvidence, Criterion
 from lib.evidence.receipt import EvidenceReceipt
 from lib.experiment_replay import Obligation, Variant, WorkItem, replay
 from lib.experiment_score import score
-from lib.experiment_spec import parse_experiment_spec
+from lib.experiment_spec import AssignmentSubject, assign_experiment, parse_experiment_spec
 from lib.feeder.template import parse_intake
 from lib.followups import split_dependencies, split_issue, split_parts
 from lib.initiative_evidence import Proof
@@ -39,6 +40,7 @@ from lib.retry_diagnosis import Attempt, diagnose_retry
 from lib.split_coverage import check_coverage, claims_from_child
 from tests.test_eval_report import _seed_scorecard_schema
 from tests.test_experiment_spec import _valid_mapping
+from tests.test_experiments_cli import _write_inputs
 
 NOTES, BOOKS = "acme/notes-ui", "acme/book-vote"
 ITEMS = {NOTES: "note", BOOKS: "vote"}
@@ -357,16 +359,29 @@ FULL_PROOF = SHORT_PROOF + "\n- ac-2 (qa): reload"
 
 def _spec():
     mapping = _valid_mapping()
-    assert not parse_experiment_spec(mapping).is_enabled
     mapping["eligibility"]["include_repos"] = list(ITEMS)
     for arm, proof in (("baseline", FULL_PROOF), ("treatment", SHORT_PROOF)):
         mapping[arm] = dict(name="proof", version=arm, sha256=sha256(proof.encode()).hexdigest())
-    mapping["rollback"]["target"] = mapping["baseline"]
-    return parse_experiment_spec(dict(mapping, mode="replay"))
+    mapping["rollback"] = dict(target=mapping["baseline"], procedure="Set mode to off and restore proof@baseline.")
+    return parse_experiment_spec(mapping)
+
+
+@pytest.mark.parametrize("repo", ITEMS)
+def test_default_off_and_replay_preserve_baseline(repo):
+    spec = _spec()
+    subject = AssignmentSubject(repo, "2", initiative_id="1", risk="low", ticket_type="feature",
+                                harness="codex", role="builder")
+    disabled = assign_experiment(spec, subject)
+    assert spec.mode == "off" and not spec.is_enabled
+    assert not disabled.assigned and disabled.reason == "experiment_off"
+    trial = assign_experiment(replace(spec, mode="replay"), subject)
+    assert trial.assigned and trial.candidate_artifact == spec.treatment
+    assert disabled.active_artifact == trial.active_artifact == spec.baseline == spec.rollback_target
+    assert not disabled.exercises_live_changes and not trial.exercises_live_changes
 
 
 def test_matched_structural_replay():
-    spec = _spec()
+    spec = replace(_spec(), mode="replay")
     records, work = [], {}
     for repo in ITEMS:
         _, children = _split(repo)
@@ -395,18 +410,89 @@ def test_matched_structural_replay():
         assert pair["comparison"]["provider_tokens_delta"] == "unknown"
 
 
-def test_improvement_with_safety_on_different_work_is_inconclusive():
-    spec = _spec()
+SAFETY = dict(escaped_defect_rate=0, missing_mandatory_proof_count=0)
+
+
+def _pairs(numbers, before, after):
     pairs = []
     for repo in ITEMS:
-        for number in range(10):
-            key = f"{repo}#{number + 10}"
+        for number in numbers:
+            key = f"{repo}#{number}"
             unit = dict(project=repo, work_id=key, work_type="feature", observed_hours=168)
-            safety = dict(escaped_defect_rate=0, missing_mandatory_proof_count=0)
-            before = dict(first_review_approval_rate=0) if number < 5 else safety
-            after = dict(first_review_approval_rate=1) if number < 5 else safety
-            pairs.append(dict(id=key, baseline=dict(unit, outcomes=before), treatment=dict(unit, outcomes=after)))
-    result = score(spec, pairs)
+            pairs.append(dict(id=key, baseline=dict(unit, outcomes=before.copy()),
+                              treatment=dict(unit, outcomes=after.copy())))
+    return pairs
+
+
+def _matched_pairs(numbers):
+    return _pairs(numbers, dict(SAFETY, first_review_approval_rate=0), dict(SAFETY, first_review_approval_rate=1))
+
+
+def _report(tmp_path, capsys, pairs, *, false_pass=False):
+    spec = _spec()
+    data = spec.to_dict()
+    data["safety_metrics"].append(dict(metric="qa_false_pass_rate", comparator="max", threshold=0, required=True))
+    attribution, recovery = {}, {}
+    for arm, head in (("baseline", HEAD), ("treatment", "c" * 40)):
+        runs, rulings, events = [], [], []
+        for repo in ITEMS:
+            identity = dict(repo=repo, run_id=f"{arm}-10", head=head, base_commit=BASE, current_head=head)
+            runs.append(dict(identity=identity, runner="codex", result="PASS", scenarios={"reload": "verified"},
+                             audit="clean"))
+            defect = false_pass and arm == "treatment" and repo == NOTES
+            rulings.append(dict(identity=identity, ruled_by="operator", result="FAIL" if defect else "PASS",
+                                scenarios={"reload": "product-defect" if defect else "verified"}))
+            events.append(dict(id=f"{arm}-{repo}", kind="attempt", repo=repo, ticket="10", job=arm, head=head,
+                               status="passed", cause="clean", at=0))
+        attribution[arm] = dict(runs=runs, rulings=rulings)
+        recovery[arm] = events
+    paths = _write_inputs(tmp_path, spec_data=data, pairs=pairs, attribution=attribution, recovery=recovery)
+    args = [arg for key, path in paths.items() for arg in (f"--{key}", str(path))]
+    assert cli.main(["experiments", "report", *args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["mode"] == "off" and report["experiment_enabled"] is False
+    assert report["promoted"] is False and report["routing_altered"] is False
+    assert report["rollback"]["target"] == report["baseline_revision"] == spec.baseline.to_dict()
+    assert report["candidate_revision"] == spec.treatment.to_dict()
+    primary = report["matched_outcomes"]["primary_outcome"]
+    assert primary["effect"] == 1 and primary["ci"][0] > 0
+    return report
+
+
+@pytest.mark.parametrize("regression", [pytest.param(None, id="all-pass"), *SAFETY, "qa_false_pass_rate"])
+def test_matched_report_guardrails(tmp_path, capsys, regression):
+    pairs = _matched_pairs(range(10, 15))
+    if regression in SAFETY:
+        pairs[0]["treatment"]["outcomes"][regression] = 1
+    report = _report(tmp_path, capsys, pairs, false_pass=regression == "qa_false_pass_rate")
+    measured = report["measured"]["matched_outcomes"]
+    assert measured["eligible_pairs"] == measured["scored_pairs"] == measured["joint_pairs"] == 10
+    guards = {g["metric"]: g for g in report["guardrails"]}
+    assert set(guards) == {*SAFETY, "qa_false_pass_rate"}
+    for metric, guard in guards.items():
+        assert guard["required"] and guard["status"] == ("fail" if metric == regression else "pass")
+        assert guard["source"] == ("matched_outcomes" if metric in SAFETY else "attribution")
+    if regression is None:
+        assert report["verdict"] == "retain" and not report["reasons"]
+    else:
+        assert guards[regression]["observed"] == (0.1 if regression in SAFETY else 0.5)
+        assert report["verdict"] == "rollback" and f"guardrail-failed:{regression}" in report["reasons"]
+
+
+def test_unrecorded_proof_count_blocks_retain(tmp_path, capsys):
+    pairs = _matched_pairs(range(10, 16))
+    del pairs[0]["treatment"]["outcomes"]["missing_mandatory_proof_count"]
+    report = _report(tmp_path, capsys, pairs)
+    assert all(g["status"] == "pass" for g in report["guardrails"])
+    assert report["measured"]["matched_outcomes"]["joint_pairs"] == 11
+    assert report["verdict"] == "inconclusive"
+    assert report["reasons"] == ["missing-evidence:matched_outcomes:joint-safety:missing_mandatory_proof_count"]
+
+
+def test_improvement_with_safety_on_different_work_is_inconclusive(tmp_path, capsys):
+    pairs = _pairs(range(10, 15), dict(first_review_approval_rate=0), dict(first_review_approval_rate=1))
+    pairs += _pairs(range(15, 20), SAFETY, SAFETY)
+    result = score(_spec(), pairs)
     assert result["primary_outcome"]["effect"] == 1 and result["primary_outcome"]["ci"][0] > 0
     assert all(g["status"] == "pass" and g["pairs"] == 10 for g in result["guardrails"])
     assert result["joint_coverage"]["credited"] == 10 and result["joint_coverage"]["joint"] == 0
@@ -414,17 +500,39 @@ def test_improvement_with_safety_on_different_work_is_inconclusive():
     assert result["reasons"] == [
         "joint-evidence-missing:escaped_defect_rate", "joint-evidence-missing:missing_mandatory_proof_count",
     ]
+    report = _report(tmp_path, capsys, pairs)
+    measured = report["measured"]["matched_outcomes"]
+    assert measured["eligible_pairs"] == 20 and measured["scored_pairs"] == 10
+    assert measured["joint_pairs"] == 0 and measured["joint_missing"] == dict.fromkeys(SAFETY, 10)
+    assert all(g["status"] == "pass" for g in report["guardrails"])
+    assert report["verdict"] == "inconclusive"
+    assert report["reasons"] == [f"missing-evidence:matched_outcomes:joint-safety:{metric}" for metric in SAFETY]
 
 
 def test_published_measurements():
     root = Path(__file__).resolve().parents[1]
     page = root / "docs/architecture/factory-outcomes.md"
     report = page.read_text()
-    assert "[1f05a0da](../initiatives/factory-intelligence/evaluation.md#baseline)" in report
-    assert "env -u ORCH_DB python3 -m pytest -q tests/test_factory_outcomes.py" in report
-    assert "](../../tests/test_factory_outcomes.py)" in report
-    for module in ("intent_snapshot", "role_context", "handoff_check", "experiment_replay", "experiment_score"):
-        assert f"](../../lib/{module}.py)" in report
+    sections = dict(section.split("\n", 1) for section in report.split("\n## ")[1:])
+    fixture = sections["Fixture results"]
+    production = sections["Measured production cohorts"]
+    unknowns = sections["Remaining unknowns"]
+    assert "[1f05a0da](../initiatives/factory-intelligence/evaluation.md#baseline)" in production
+    assert "orch eval-report --db" in production and "orch experiments report --spec" in production
+    assert "billed cost" in unknowns and "human decisions" in unknowns
+    assert "env -u ORCH_DB python3 -m pytest -q tests/test_factory_outcomes.py" in fixture
+    assert "](../../tests/test_factory_outcomes.py)" in fixture
+    for module in ("intent_snapshot", "role_context", "handoff_check", "experiment_replay", "experiment_score",
+                   "experiment_spec", "commands/experiments"):
+        assert f"](../../lib/{module}.py)" in fixture
+    assert _spec().baseline.sha256 in fixture
+    for metric in ("missing_mandatory_proof_count", "escaped_defect_rate", "qa_false_pass_rate"):
+        row, = (line for line in fixture.splitlines() if line.startswith(f"| `{metric}` |"))
+        assert "`rollback`" in row and "`proof@baseline`" in row
+    control, = (line for line in fixture.splitlines() if "Disjoint work" in line)
+    assert "`joint_pairs = 0`" in control and "`inconclusive`" in control
+    for metric in SAFETY:
+        assert f"missing-evidence:matched_outcomes:joint-safety:{metric}" in control
     measurements = {
         "Product completion": ("4/4", "initiative_acceptance", "split_coverage", "feeder/template", "followups"),
         "First review approval": ("3/4", "eval_report"),
@@ -436,7 +544,7 @@ def test_published_measurements():
         "Onboarding": ("2/2", "project_readiness", "project_verification_check", "project_manifest"),
     }
     for outcome, (result, *modules) in measurements.items():
-        row, = (line for line in report.splitlines() if line.startswith(f"| {outcome} |"))
+        row, = (line for line in fixture.splitlines() if line.startswith(f"| {outcome} |"))
         assert result in row
         for module in modules:
             target = f"../../lib/{module}.py"
