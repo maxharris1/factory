@@ -1,8 +1,3 @@
-"""Rehearse greenfield initialization and adoption end to end on disposable repositories.
-
-The pilot checklist in docs/architecture/project-lifecycle.md is the command sequence these tests run.
-"""
-
 from __future__ import annotations
 
 import json
