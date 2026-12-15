@@ -378,11 +378,12 @@ def test_selected_replay_thumbnail_stays_in_the_strip_across_the_breakpoint(tmp_
         gate.set()
 
 
-TIMED_OUT = "Array.from(document.querySelectorAll('#tk-view .rv-notice'))" \
-            ".some(n => n.textContent.includes('no-result-in-time'))"
+TIMED_OUT = "Array.from(document.querySelectorAll('#tk-view .ql-head .ql-top'))" \
+            ".some(n => n.checkVisibility() && n.innerText.includes('TIMED_OUT') && " \
+            "n.innerText.includes('no-result-in-time'))"
 
 
-def test_timed_out_lane_keeps_its_notice_across_the_breakpoint(tmp_path: Path) -> None:
+def test_timed_out_lane_keeps_its_reason_in_the_header_across_the_breakpoint(tmp_path: Path) -> None:
     waiting = {**CLOUD, "has_stream": False, "has_browser": False}
     out = {**RUNNING, "state": "reported",
            "lanes": [{**waiting, "state": "timed_out", "reason": "no-result-in-time"}]}
@@ -392,9 +393,8 @@ def test_timed_out_lane_keeps_its_notice_across_the_breakpoint(tmp_path: Path) -
         for width, height in ((1280, 900), (390, 844)):
             _resize(chrome, width, height)
             _ready(chrome, f"window.innerWidth === {width}")
-            chrome.run("new Promise(r => setTimeout(() => r(true), 300))")
-            seen = chrome.run("({notice: " + TIMED_OUT + ", head: !!document.querySelector('#tk-view .ql-head')})")
-            assert seen == {"notice": True, "head": False}, (width, seen)
+            chrome.run(FRAMES)
+            assert chrome.run(TIMED_OUT), width
 
 
 RESULTS = (("qa-1", "verified"), ("qa-2", "failed"), ("qa-3", "verified"))

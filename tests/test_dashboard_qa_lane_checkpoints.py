@@ -32,7 +32,9 @@ def _checkpoint(seq: int, scenario: str) -> list:
 def test_no_checkpoint_yet(tmp_path: Path) -> None:
     waiting = {**CLOUD, "has_stream": False, "has_browser": False, "elapsed_seconds": 75}
     (lane,) = _lane(tmp_path, [LOOK], detail={**RUNNING, "lanes": [waiting]})
-    assert lane["heading"] == "Starting the app. No scenario has finished yet."
+    assert lane["heading"] == "No scenario result observed yet."
+    assert "No lane stream yet." in lane["view"] and lane["back"] == RUN
+    assert "Starting" not in lane["view"] and "checking" not in lane["view"]
     assert [row[0] for row in lane["rows"]] == ["qa-1", "qa-2", "qa-3", "qa-4"]
     assert [row[-1] for row in lane["rows"]] == ["waiting"] * 4
     assert "RUNNING" in lane["view"] and "claude-cloud · 1m 15s in" in lane["view"]
@@ -60,7 +62,7 @@ def test_a_lane_whose_feed_changes_swaps_the_view(tmp_path: Path) -> None:
     replay, cloud = _lane(tmp_path, [LOOK, ["poll", {}], LOOK], detail=[RUNNING, {**RUNNING, "lanes": [CLOUD]}])
     assert replay["sources"] == [[STREAM, 0]] and "Plan" in replay["view"]
     assert cloud["sources"] == [[STREAM, 2], [STREAM, 0]] and "Plan" not in cloud["view"]
-    assert cloud["heading"] == "Starting the app. No scenario has finished yet."
+    assert cloud["heading"] == "No scenario result observed yet."
 
 
 @needs_node
@@ -69,8 +71,9 @@ def test_a_lane_that_times_out_before_a_stream_keeps_its_reason(tmp_path: Path) 
     over = {**silent, "state": "timed-out", "reason": "no-result-in-time"}
     detail = [{**RUNNING, "lanes": [silent]}, {**RUNNING, "lanes": [over]}]
     running, ended = _lane(tmp_path, [LOOK, ["poll", {}], LOOK], detail=detail)
-    assert running["heading"] == "Starting the app. No scenario has finished yet."
-    assert "No stream for lane 1 · timed-out · no-result-in-time" in ended["view"]
+    assert running["heading"] == "No scenario result observed yet."
+    assert "No lane stream yet." in running["view"]
+    assert "TIMED-OUT" in ended["view"] and "no-result-in-time" in ended["view"]
     assert "Starting the app" not in ended["view"] and "Open cloud session ↗" in ended["view"]
 
 
@@ -79,7 +82,7 @@ def test_a_lane_that_times_out_with_a_stream_keeps_its_reason(tmp_path: Path) ->
     over = {**CLOUD, "state": "timed-out", "reason": "no-result-in-time"}
     (lane,) = _lane(tmp_path, [_checkpoint(1, "s-1"), LOOK], detail={**RUNNING, "lanes": [over]})
     assert "Starting the app" not in lane["view"] and "no-result-in-time" in lane["view"]
-    assert lane["heading"] == "No scenario finished. The lane timed-out."
+    assert lane["heading"] == "No scenario result observed. The lane timed-out."
     assert [row[-1] for row in lane["rows"]] == ["waiting"] * 4
 
 
@@ -102,6 +105,22 @@ def _ran(seq: int, scenario: str, result: str, note: str, age: int, image: bool 
     if image:
         out.append(["message", {**_checkpoint(seq + 1, scenario)[1], "ts": ts}])
     return out + [["message", {"kind": "assistant", "seq": seq + 2, "ts": ts, "text": note, "scenario": scenario}]]
+
+
+@needs_node
+def test_a_stream_that_fails_before_any_record_shows_a_playback_problem(tmp_path: Path) -> None:
+    actions = [LOOK, ["streamfail", None], LOOK, ["poll", {}], LOOK]
+    actions += _ran(1, "s-1", "verified", "Pressed Next.", 60) + _ran(4, "s-2", "failed", "Next stayed on.", 30) + [LOOK]
+    connecting, failed, retry, restored = _lane(tmp_path, actions, detail=LIVE)
+    for lane in (connecting, failed):
+        assert "RUNNING" in lane["view"] and "claude-cloud" in lane["view"] and SESSION in lane["pages"]
+        assert "Starting" not in lane["view"] and "checking" not in lane["view"]
+        assert [row[-1] for row in lane["rows"]] == ["waiting"] * 4
+        assert not any(url.startswith(FRAMES) for url in lane["asks"])
+    assert "Playback problem" in failed["view"] and failed["back"] == RUN
+    assert retry["sources"] == [[STREAM, 2], [STREAM, 0]]
+    assert "Playback problem" not in restored["view"] and restored["heading"] == "2 of 4 scenarios checked1 failed"
+    assert restored["selected"] == "qa-2" and FRAMES + "000005.jpg" in restored["asks"]
 
 
 @needs_node
