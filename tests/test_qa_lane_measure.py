@@ -4,11 +4,15 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import threading
+from collections import defaultdict
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -380,8 +384,12 @@ def _same_owner(binding: LaneBinding, target: LaneTarget) -> ScratchOwner:
     return binding.owner
 
 
+def _no_driver() -> Any:
+    raise ModuleNotFoundError("No module named 'playwright'")
+
+
 def _probes(**overrides: Any) -> LaneProbes:
-    return LaneProbes(**{"read_owner": _same_owner, **overrides})
+    return LaneProbes(**{"read_owner": _same_owner, "open_page": _no_driver, **overrides})
 
 
 def _statuses(measurement: LaneMeasurement) -> dict[str, str]:
@@ -716,3 +724,365 @@ def test_measure_enforces_runner_limitations(tmp_path: Path, env: dict[str, str]
     manifest = measurement.manifest
     assert manifest is not None and not manifest.parity
     assert {cap.name: cap.status for cap in manifest.capabilities} == _statuses(measurement)
+
+
+class _Context:
+    def __init__(self, unsupported: tuple[str, ...]) -> None:
+        self.listeners: dict[str, list[Callable[[Any], None]]] = defaultdict(list)
+        self.unsupported = unsupported
+
+    def on(self, event: str, callback: Callable[[Any], None]) -> None:
+        if event in self.unsupported:
+            raise NotImplementedError(event)
+        self.listeners[event].append(callback)
+
+    def remove_listener(self, event: str, callback: Callable[[Any], None]) -> None:
+        self.listeners[event].remove(callback)
+
+
+class _Page:
+    def __init__(
+        self,
+        events: list[tuple[str, Any]],
+        *,
+        unsupported: tuple[str, ...] = (),
+        goto_error: Exception | None = None,
+        main: Callable[[str], Any] | None = None,
+    ) -> None:
+        self.context = _Context(unsupported)
+        self.viewport_size = {"width": 1280, "height": 720}
+        self.events = events
+        self.goto_error = goto_error
+        self.main = main
+        self.visited: list[str] = []
+        self.url = "about:blank"
+
+    def goto(self, url: str) -> Any:
+        self.visited.append(url)
+        for signal, payload in self.events:
+            for callback in list(self.context.listeners[signal]):
+                callback(payload)
+        if self.goto_error is not None:
+            raise self.goto_error
+        if self.main is not None:
+            response = self.main(url)
+        else:
+            statuses = [p.status for s, p in self.events if s == "response" and p.request.is_navigation_request()]
+            response = _main_document(statuses[0], url) if statuses else None
+        if response is not None:
+            self.url = response.url
+        return response
+
+
+def _main_document(status: int, url: str, *, redirected_from: str | None = None) -> Any:
+    previous = None if redirected_from is None else SimpleNamespace(url=redirected_from, redirected_from=None)
+    return SimpleNamespace(status=status, url=url, request=SimpleNamespace(url=url, redirected_from=previous))
+
+
+def _response(status: int, *, navigation: bool = True, resource_type: str = "document") -> tuple[str, Any]:
+    request = SimpleNamespace(
+        method="GET",
+        resource_type=resource_type,
+        url=f"http://127.0.0.1:9/private?token={SECRET}",
+        headers={"cookie": SECRET},
+        is_navigation_request=lambda: navigation,
+    )
+    return "response", SimpleNamespace(request=request, status=status, url=request.url, body=lambda: RAW_QUERY.encode())
+
+
+def _console(level: str = "log") -> tuple[str, Any]:
+    return "console", SimpleNamespace(type=level, text=f"{RAW_QUERY} {SECRET}")
+
+
+def _page_error() -> tuple[str, Any]:
+    return "weberror", SimpleNamespace(error=SimpleNamespace(name="TypeError", message=SECRET, stack=RAW_QUERY))
+
+
+def _opener(page: _Page, opened: list[_Page] | None = None) -> Callable[[], Any]:
+    def open_page() -> Any:
+        if opened is not None:
+            opened.append(page)
+        return nullcontext(page)
+
+    return open_page
+
+
+def _browser_target(tmp_path: Path, env: dict[str, str], server: str) -> LaneTarget:
+    return LaneTarget(base_url=server + "/", artifact_dir=_artifact_dir(tmp_path), browser=True, env=env)
+
+
+def test_measure_browser_end_to_end_with_network_and_console(
+    tmp_path: Path, env: dict[str, str], server: str
+) -> None:
+    binding = _binding(tmp_path)
+    target = _browser_target(tmp_path, env, server)
+    page = _Page([_response(200), _response(200, navigation=False, resource_type="stylesheet"), _console("warning")])
+
+    measurement = measure(binding, target, _qa_config(), probes=_probes(open_page=_opener(page)))
+
+    assert page.visited == [server + "/"]
+    assert _statuses(measurement) == {
+        caps.APP_SERVICES: caps.MEASURED,
+        caps.BROWSER: caps.MEASURED,
+        caps.ARTIFACTS: caps.MEASURED,
+        caps.DATASTORE: caps.INAPPLICABLE,
+        caps.FIXTURES: caps.INAPPLICABLE,
+    }
+    assert _reasons(measurement)[caps.BROWSER] == "navigate ok (2 responses, 1 console)"
+    assert measurement.observations is not None
+    (report,) = measurement.observations.browser
+    assert report["action"] == "navigate"
+    assert [event["kind"] for event in report["observed"]] == ["navigation", "response", "console"]
+    assert report["instrumentation"] == dict.fromkeys(("response", "requestfailed", "console", "weberror"), caps.MEASURED)
+    manifest = measurement.manifest
+    assert manifest is not None and manifest.complete and manifest.parity
+    assert manifest.missing_optional == ()
+    assert {probe.name: probe.status for probe in manifest.optional} == {
+        f"browser:{signal}": caps.MEASURED for signal in ("response", "requestfailed", "console", "weberror")
+    }
+    assert {cap.name: cap.status for cap in manifest.capabilities} == _statuses(measurement)
+
+
+@pytest.mark.parametrize(
+    ("events", "reason"),
+    [
+        ([_response(200)], "navigate ok (1 responses, 0 console)"),
+        ([_response(200), _console(), _console("error"), _page_error()], "navigate ok (1 responses, 2 console)"),
+    ],
+)
+def test_measure_browser_quiet_or_noisy_console_is_measured(
+    tmp_path: Path, env: dict[str, str], server: str, events: list[tuple[str, Any]], reason: str
+) -> None:
+    probes = _probes(open_page=_opener(_Page(events)))
+    measurement = measure(_binding(tmp_path), _browser_target(tmp_path, env, server), _qa_config(), probes=probes)
+    assert (measurement.measured[1].status, measurement.measured[1].reason) == (caps.MEASURED, reason)
+    assert measurement.manifest is not None and measurement.manifest.parity
+
+
+@pytest.mark.parametrize(
+    ("unsupported", "status", "reason"),
+    [
+        (("weberror", "requestfailed"), caps.MEASURED, "navigate ok (1 responses, 1 console)"),
+        (("console",), caps.UNAVAILABLE, "browser console listener unavailable"),
+        (("response", "console"), caps.UNAVAILABLE, "browser response, console listener unavailable"),
+    ],
+)
+def test_measure_browser_partial_instrumentation_surfaces_missing_optional(
+    tmp_path: Path, env: dict[str, str], server: str, unsupported: tuple[str, ...], status: str, reason: str
+) -> None:
+    page = _Page([_response(200), _console()], unsupported=unsupported)
+    measurement = measure(
+        _binding(tmp_path), _browser_target(tmp_path, env, server), _qa_config(), probes=_probes(open_page=_opener(page))
+    )
+
+    assert (measurement.measured[1].status, measurement.measured[1].reason) == (status, reason)
+    manifest = measurement.manifest
+    assert manifest is not None
+    missing = {f"browser:{signal}": caps.UNAVAILABLE for signal in unsupported}
+    assert {probe.name: probe.status for probe in manifest.missing_optional} == missing
+    assert manifest.receipt()["missing_optional"] == missing
+    assert manifest.parity is (status == caps.MEASURED)
+
+
+@pytest.mark.parametrize(
+    ("page", "reason"),
+    [
+        (_Page([]), "browser navigate returned no main document"),
+        (
+            _Page([_response(204, navigation=False, resource_type="fetch")]),
+            "browser navigate returned no main document",
+        ),
+        (_Page([_response(500), _console()]), "browser main document was not 2xx"),
+        (
+            _Page([_response(500), _response(200, navigation=False, resource_type="image")]),
+            "browser main document was not 2xx",
+        ),
+        (_Page([_response(200)], goto_error=TimeoutError(SECRET)), "browser probe failed (TimeoutError)"),
+    ],
+)
+def test_measure_browser_unavailable_keeps_sanitized_report(
+    tmp_path: Path, env: dict[str, str], server: str, page: _Page, reason: str
+) -> None:
+    measurement = measure(
+        _binding(tmp_path), _browser_target(tmp_path, env, server), _qa_config(), probes=_probes(open_page=_opener(page))
+    )
+
+    assert (measurement.measured[1].status, measurement.measured[1].reason) == (caps.UNAVAILABLE, reason)
+    assert measurement.observations is not None and len(measurement.observations.browser) == 1
+    assert measurement.manifest is not None and not measurement.manifest.parity
+
+
+OFF_LANE = "https://example.invalid/sign-in"
+
+
+@pytest.mark.parametrize(
+    ("events", "main", "reason"),
+    [
+        (
+            [_response(503), _response(200)],
+            lambda url: _main_document(503, url),
+            "browser main document was not 2xx",
+        ),
+        (
+            [_response(302), _response(200)],
+            lambda url: _main_document(200, OFF_LANE, redirected_from=url),
+            "browser navigate left the lane origin",
+        ),
+        (
+            [_response(302), _response(200)],
+            lambda url: _main_document(200, url, redirected_from=OFF_LANE),
+            "browser navigate left the lane origin",
+        ),
+        (
+            [_response(200)],
+            lambda url: _main_document(200, url.replace("127.0.0.1", "localhost")),
+            "browser navigate left the lane origin",
+        ),
+    ],
+)
+def test_measure_browser_proof_comes_from_the_lane_main_document(
+    tmp_path: Path,
+    env: dict[str, str],
+    server: str,
+    events: list[tuple[str, Any]],
+    main: Callable[[str], Any],
+    reason: str,
+) -> None:
+    page = _Page(events, main=main)
+    measurement = measure(
+        _binding(tmp_path), _browser_target(tmp_path, env, server), _qa_config(), probes=_probes(open_page=_opener(page))
+    )
+
+    assert (measurement.measured[1].status, measurement.measured[1].reason) == (caps.UNAVAILABLE, reason)
+    assert measurement.manifest is not None and not measurement.manifest.parity
+    assert measurement.observations is not None
+    (report,) = measurement.observations.browser
+    assert [event["kind"] for event in report["observed"]] == ["navigation"] * len(events)
+    assert "example.invalid" not in json.dumps([measurement.receipt(), report])
+
+
+@pytest.mark.parametrize(
+    ("open_page", "reason"),
+    [
+        (_no_driver, "no browser driver (ModuleNotFoundError)"),
+        (_raise(RuntimeError(f"chromium missing {SECRET}")), "browser probe failed (RuntimeError)"),
+        (lambda: object(), "browser probe failed (TypeError)"),
+    ],
+)
+def test_measure_browser_without_driver_is_unavailable(
+    tmp_path: Path, env: dict[str, str], server: str, open_page: Callable[[], Any], reason: str
+) -> None:
+    measurement = measure(
+        _binding(tmp_path), _browser_target(tmp_path, env, server), _qa_config(), probes=_probes(open_page=open_page)
+    )
+
+    assert (measurement.measured[1].status, measurement.measured[1].reason) == (caps.UNAVAILABLE, reason)
+    assert measurement.observations is not None and measurement.observations.browser == ()
+    assert measurement.manifest is not None and not measurement.manifest.parity
+    assert SECRET not in json.dumps(measurement.receipt())
+
+
+def test_lane_probes_require_callable_open_page() -> None:
+    with pytest.raises(ValueError, match="callable"):
+        LaneProbes(open_page="chromium")
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://example.com/",
+        "https://127.0.0.1/",
+        f"http://user:{SECRET}@127.0.0.1/",
+        "http://127.0.0.1/\nx",
+        "http://127.0.0.1:0/",
+        "file:///etc/passwd",
+    ],
+)
+def test_measure_browser_refuses_non_loopback_before_opening_page(
+    tmp_path: Path, env: dict[str, str], base_url: str
+) -> None:
+    opened: list[_Page] = []
+    probes = _probes(open_page=_opener(_Page([_response(200)]), opened))
+    target = LaneTarget(base_url=base_url, browser=True, env=env)
+
+    measurement = measure(_binding(tmp_path), target, _qa_config(), probes=probes)
+
+    assert (measurement.measured[1].status, measurement.measured[1].reason) == (
+        caps.UNAVAILABLE,
+        "base_url must be loopback http",
+    )
+    assert opened == []
+    assert measurement.observations is not None and measurement.observations.browser == ()
+
+
+def test_measure_browser_redacts_sensitive_payloads_and_errors(
+    tmp_path: Path, env: dict[str, str], server: str
+) -> None:
+    page = _Page(
+        [_response(200), _console("error"), _page_error()],
+        goto_error=RuntimeError(f"{RAW_QUERY}\n{SECRET} {server}/private"),
+    )
+    target = replace(_browser_target(tmp_path, env, server), base_url=f"{server}/?token={SECRET}")
+    measurement = measure(_binding(tmp_path), target, _qa_config(), probes=_probes(open_page=_opener(page)))
+
+    assert measurement.measured[1].reason == "browser probe failed (RuntimeError)"
+    assert measurement.observations is not None and measurement.manifest is not None
+    dumped = json.dumps(
+        [measurement.receipt(), measurement.manifest.receipt(), measurement.observations.browser]
+    )
+    for leaked in (SECRET, RAW_QUERY, server, "private", "cookie"):
+        assert leaked not in dumped
+    for item in measurement.measured:
+        assert "\n" not in item.reason and len(item.reason) <= DETAIL_CAP
+
+
+def _fake_playwright(monkeypatch: pytest.MonkeyPatch, calls: list[object]) -> _Page:
+    page = _Page([_response(200), _console()])
+    page.set_default_timeout = lambda ms: calls.append(("timeout", ms))
+    context = SimpleNamespace(new_page=lambda: page, close=lambda: calls.append("context.close"))
+    browser = SimpleNamespace(new_context=lambda: context, close=lambda: calls.append("browser.close"))
+
+    def launch(**kwargs: object) -> Any:
+        calls.append(("launch", kwargs))
+        return browser
+
+    module = ModuleType("playwright.sync_api")
+    module.sync_playwright = lambda: nullcontext(SimpleNamespace(chromium=SimpleNamespace(launch=launch)))
+    monkeypatch.setitem(sys.modules, "playwright", ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
+    return page
+
+
+def test_default_open_page_launches_headless_chromium_and_cleans_up(
+    tmp_path: Path, env: dict[str, str], server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[object] = []
+    page = _fake_playwright(monkeypatch, calls)
+    probes = LaneProbes(read_owner=_same_owner)
+
+    measurement = measure(_binding(tmp_path), _browser_target(tmp_path, env, server), _qa_config(), probes=probes)
+
+    assert measurement.measured[1].status == caps.MEASURED
+    assert calls == [("launch", {"headless": True}), ("timeout", 10_000), "context.close", "browser.close"]
+
+    calls.clear()
+    page.goto_error = TimeoutError("navigation timed out")
+    failed = measure(_binding(tmp_path), _browser_target(tmp_path, env, server), _qa_config(), probes=probes)
+    assert failed.measured[1].reason == "browser probe failed (TimeoutError)"
+    assert calls[-2:] == ["context.close", "browser.close"]
+
+
+def test_default_open_page_without_playwright_is_unavailable(
+    tmp_path: Path, env: dict[str, str], server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    measurement = measure(
+        _binding(tmp_path),
+        _browser_target(tmp_path, env, server),
+        _qa_config(),
+        probes=LaneProbes(read_owner=_same_owner),
+    )
+    assert (measurement.measured[1].status, measurement.measured[1].reason) == (
+        caps.UNAVAILABLE,
+        "no browser driver (ModuleNotFoundError)",
+    )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import importlib
 import os
 import re
 import secrets
@@ -8,10 +9,13 @@ import stat
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+from lib import qa_browser_evidence
 from lib import qa_capabilities as caps
 from lib import qa_fixture_db
 from lib.factory_md import QA_RUNNERS, QaConfig
@@ -44,6 +48,9 @@ _DEAD_PROC_STATES = frozenset({b"Z", b"X", b"x"})
 _PROBE_ORDER = (caps.APP_SERVICES, caps.BROWSER, caps.ARTIFACTS, caps.DATASTORE, caps.FIXTURES)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _HTTP_TIMEOUT_SECONDS = 5
+_BROWSER_TIMEOUT_MS = 10_000
+_BROWSER_EXPECTED = ({"kind": "navigation", "method": "GET", "status": 200},)
+_REQUIRED_BROWSER_SIGNALS = ("response", "console")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -256,6 +263,24 @@ def _default_http_get(url: str) -> int:
         return int(exc.code)
 
 
+@contextmanager
+def _default_open_page() -> Iterator[Any]:
+    # Optional lane driver, deliberately absent from requirements.txt.
+    sync_api = importlib.import_module("playwright.sync_api")
+    with sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        try:
+            context = browser.new_context()
+            try:
+                page = context.new_page()
+                page.set_default_timeout(_BROWSER_TIMEOUT_MS)
+                yield page
+            finally:
+                context.close()
+        finally:
+            browser.close()
+
+
 @dataclass(frozen=True)
 class LaneTarget:
     base_url: str | None = None
@@ -284,9 +309,10 @@ class LaneTarget:
 class LaneProbes:
     read_owner: Callable[[LaneBinding, LaneTarget], ScratchOwner] = _default_read_owner
     http_get: Callable[[str], int] = _default_http_get
+    open_page: Callable[[], AbstractContextManager[Any]] = _default_open_page
 
     def __post_init__(self) -> None:
-        if not callable(self.read_owner) or not callable(self.http_get):
+        if not all(callable(probe) for probe in (self.read_owner, self.http_get, self.open_page)):
             raise ValueError("lane probes must be callable")
 
 
@@ -418,12 +444,61 @@ def _probe_artifacts(binding: LaneBinding, target: LaneTarget) -> tuple[str, str
     return MEASURED, f"wrote and read back {size} bytes", raw
 
 
-def _probe_browser(target: LaneTarget) -> tuple[str, str]:
+def _origin(url: object) -> tuple[str, str | None, int] | None:
+    if type(url) is not str:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return parts.scheme, parts.hostname, parts.port or 80
+    except ValueError:
+        return None
+
+
+def _lane_document_problem(base_url: str, page: Any, main: Any) -> str | None:
+    if main is None:
+        return "browser navigate returned no main document"
+    lane = _origin(base_url)
+    urls = [main.url, page.url]
+    request = main.request
+    while request is not None:
+        urls.append(request.url)
+        request = request.redirected_from
+    if any(_origin(url) != lane for url in urls):
+        return "browser navigate left the lane origin"
+    status = main.status
+    if type(status) is not int or not 200 <= status < 300:
+        return "browser main document was not 2xx"
+    return None
+
+
+def _probe_browser(target: LaneTarget, probes: LaneProbes) -> tuple[str, str, dict[str, object] | None]:
     if not target.browser:
-        return INAPPLICABLE, "browser not requested"
+        return INAPPLICABLE, "browser not requested", None
     if target.base_url is None:
-        return INAPPLICABLE, "no base_url configured"
-    return UNAVAILABLE, "browser capture probe not configured"
+        return INAPPLICABLE, "no base_url configured", None
+    if not _is_loopback_http(target.base_url):
+        return UNAVAILABLE, "base_url must be loopback http", None
+    raw = None
+    try:
+        with probes.open_page() as page:
+            with qa_browser_evidence.capture_action(page, "navigate", expected=_BROWSER_EXPECTED) as raw:
+                main = page.goto(target.base_url)
+            document_problem = _lane_document_problem(target.base_url, page, main)
+    except Exception as exc:
+        if raw is None and isinstance(exc, ImportError):
+            return UNAVAILABLE, f"no browser driver ({type(exc).__name__})", None
+        report = None if raw is None else qa_browser_evidence.sanitize_report(raw)
+        return UNAVAILABLE, f"browser probe failed ({type(exc).__name__})", report
+    report = qa_browser_evidence.sanitize_report(raw)
+    instrumentation = report["instrumentation"]
+    missing = [signal for signal in _REQUIRED_BROWSER_SIGNALS if instrumentation[signal] != MEASURED]
+    if missing:
+        return UNAVAILABLE, f"browser {', '.join(missing)} listener unavailable", report
+    if document_problem is not None:
+        return UNAVAILABLE, document_problem, report
+    kinds = [event["kind"] for event in report["observed"]]
+    responses = kinds.count("navigation") + kinds.count("response")
+    return MEASURED, f"navigate ok ({responses} responses, {kinds.count('console')} console)", report
 
 
 def _probe_fixture_db(target: LaneTarget, what: str) -> tuple[str, str]:
@@ -454,10 +529,12 @@ def measure(
         raise ValueError("fixture handle belongs to another lane or run")
 
     job = probe_job_for(binding.runner, qa, binding.lane, binding.run_id, browser=target.browser)
+    app_services = _probe_app_services(binding, target, probes)
+    browser_status, browser_reason, browser_report = _probe_browser(target, probes)
     artifacts_status, artifacts_reason, artifact_dir = _probe_artifacts(binding, target)
     results = {
-        caps.APP_SERVICES: _probe_app_services(binding, target, probes),
-        caps.BROWSER: _probe_browser(target),
+        caps.APP_SERVICES: app_services,
+        caps.BROWSER: (browser_status, browser_reason),
         caps.ARTIFACTS: (artifacts_status, artifacts_reason),
         caps.DATASTORE: _probe_fixture_db(target, "isolation"),
         caps.FIXTURES: _probe_fixture_db(target, "reset"),
@@ -470,7 +547,7 @@ def measure(
     observations = Observations(
         capabilities=tuple(Capability(item.capability, item.status, item.reason) for item in measured),
         data=(),
-        browser=(),
+        browser=() if browser_report is None else (browser_report,),
         complete=True,
         diagnostics=(),
     )
