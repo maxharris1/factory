@@ -276,12 +276,14 @@ def tree_tickets(
                 done_days_ago = min(days) if days else None
             base = own or slice_tiles[0]
             repo = base["key"].rsplit("#", 1)[0]
-            if own_item is not None:
+            first = next(k for k in slices if k in tiles or k in items_by_id)
+            meta_item = own_item or (None if first in tiles else items_by_id[first])
+            if meta_item is not None:
                 title, resolved_type = _parse_title_and_type(
-                    own_item.get("title"), own_item.get("ticket_type")
+                    meta_item.get("title"), meta_item.get("ticket_type")
                 )
             else:
-                title, resolved_type = slice_tiles[0]["title"], slice_tiles[0]["type"]
+                title, resolved_type = tiles[first]["title"], tiles[first]["type"]
             tile = {
                 "key": f"{repo}#{top[1]}",
                 "address": address,

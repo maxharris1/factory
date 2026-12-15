@@ -627,6 +627,28 @@ class TestSlices:
         )
         assert [(t["key"], t["state"]) for t in result] == [("maxharris1/factory#10", "progress")]
 
+    @pytest.mark.parametrize(
+        "rows",
+        [[], [_row("111", source="#11", pr="111", state="abandoned")]],
+        ids=["split-again", "auto-split"],
+    )
+    def test_parent_without_item_takes_title_from_lowest_slice_even_when_split_again(
+        self, rows: list[dict]
+    ) -> None:
+        result = tree_tickets(
+            [
+                _item("11", state="split-parent", split_parent="10", title="perf: Speed up imports"),
+                _item("12", state="eligible", split_parent="10", title="fix: Retry exports"),
+                _item("13", state="eligible", split_parent="11", title="feat: Cache reads"),
+            ],
+            rows,
+            [],
+            now=NOW,
+        )
+        assert [(t["key"], t["title"], t["type"]) for t in result] == [
+            ("maxharris1/factory#10", "Speed up imports", "perf")
+        ]
+
     def _nested_split(self, extra_rows: list[dict]) -> dict[str, dict]:
         result = tree_tickets(
             [
