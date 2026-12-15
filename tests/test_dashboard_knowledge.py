@@ -451,6 +451,9 @@ def test_correction_path_matches_claim_scope(tmp_path: Path) -> None:
         "c-ticket": _claim("c-ticket", ClaimScope(kind="ticket", project_id=PROJECT_ID, ticket_id="12")),
         "c-subsys": _claim("c-subsys", ClaimScope(kind="subsystem", project_id=PROJECT_ID, subsystem="dashboard")),
         "c-initiv": _claim("c-initiv", ClaimScope(kind="initiative", project_id=PROJECT_ID, initiative_id="p07")),
+        "c-opaque": _claim(
+            "c-opaque", ClaimScope(kind="project", project_id=PROJECT_ID), claim_key="fact." + "5f" * 16
+        ),
     }
     _record_claims(db, *claims.values())
 
@@ -461,8 +464,10 @@ def test_correction_path_matches_claim_scope(tmp_path: Path) -> None:
         _inspect_cmd("--project", PROJECT_ID, "--ticket", "12", "--claim-key", key),
         _inspect_cmd("--project", PROJECT_ID, "--subsystem", "dashboard", "--claim-key", key),
         _inspect_cmd("--project", PROJECT_ID, "--initiative", "p07", "--claim-key", key),
+        _inspect_cmd("--project", PROJECT_ID),
     ]
-    assert [fact["provenance"]["scope"] for fact in facts] == ["global", "ticket", "subsystem", "initiative"]
+    assert facts[-1]["provenance"]["claim_key"] == "fact.[redacted]"
+    assert [fact["provenance"]["scope"] for fact in facts] == ["global", "ticket", "subsystem", "initiative", "project"]
 
 
 def test_snapshot_explains_supplied_guidance(tmp_path: Path) -> None:

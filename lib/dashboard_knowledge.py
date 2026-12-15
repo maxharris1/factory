@@ -299,6 +299,10 @@ def _claim_provenance(row: _ClaimRow, allowed_repos: frozenset[str]) -> dict[str
     }
 
 
+def _key_survives_scrub(claim_key: str) -> bool:
+    return "[redacted" not in claim_key and OTHER_PROJECT_MARK not in claim_key
+
+
 def _claim_correct(row: _ClaimRow, scope: _TicketScope, claim_key: str) -> dict[str, object]:
     if row.scope_kind == "global":
         flags = ["--repo", _clean(scope.repo), "--include-global"]
@@ -308,8 +312,7 @@ def _claim_correct(row: _ClaimRow, scope: _TicketScope, claim_key: str) -> dict[
                     "initiative": ("--initiative", row.initiative_id)}.get(row.scope_kind)
         if narrower is not None:
             flags += [narrower[0], _clean(narrower[1])]
-    # A scrubbed key would name a different claim, so the caller narrows by scope alone.
-    if "[redacted" not in claim_key and OTHER_PROJECT_MARK not in claim_key:
+    if _key_survives_scrub(claim_key):
         flags += ["--claim-key", claim_key]
     return {
         "via": "orch knowledge",
