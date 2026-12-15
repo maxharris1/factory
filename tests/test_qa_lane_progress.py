@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn
 
@@ -11,6 +12,7 @@ import pytest
 from lib import telemetry
 from lib.handoff import parse_comment
 from lib.qa_cloud import Detail, LaneRow, decide
+from lib.qa_lane_diagnosis import RunnerDiagnosis, build_diagnosis, load_progress, render_text, report_to_dict
 from lib.qa_lane_progress import (
     SERIALIZED_KEYS,
     Attempt,
@@ -1254,3 +1256,132 @@ def test_progress_data_and_logs_exclude_sensitive_and_raw_browser_data(
     for line in (*stall_logs, *progress_logs):
         for canary in canaries:
             assert canary not in line, f"canary {canary!r} leaked into log {line!r}"
+
+
+_REFUSED_ROOT = "relative/replay"
+
+
+def _observer_lab(tmp_path: Path, runner: str, replay_root: Path, observer: str) -> Lab:
+    lab = _running(tmp_path, runner, replay_root)
+    if observer == "refused":
+        lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: _REFUSED_ROOT}
+    elif observer == "unavailable":
+        no_bot_dir = replay_root.with_name("replay-without-bot-dir")
+        no_bot_dir.mkdir(mode=0o755, exist_ok=True)
+        lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(no_bot_dir)}
+    return lab
+
+
+def _timed_out_with_checkpoint(lab: Lab, runner: str, *, checkpoint: bool) -> None:
+    lab.tick()
+    if runner == "cursor-cloud" and checkpoint:
+        lab.fakes[runner].activity.say("WORKER_CONTENT_CANARY_2291")
+    if checkpoint:
+        _checkpoint(lab)
+    else:
+        lab.worker.stream_activity()
+    lab.run.now[0] += 300
+    lab.tick()
+    lab.worker.stream_activity()
+
+
+def _offline_report(lab: Lab) -> tuple[RunnerDiagnosis, str, str]:
+    queue_path = lab.run.queue.path
+    [(started,)] = lab.run.rows("SELECT MIN(started_at) FROM qa_lanes")
+    since = datetime.fromtimestamp(started - 3600, timezone.utc)
+    until = datetime.fromtimestamp(lab.run.now[0] + 1, timezone.utc)
+    lanes = lab.run.rows(
+        "SELECT lane_id, kind, slice, commit_sha, runner, started_at, finished_at, state, reason FROM qa_lanes"
+    )
+    observations = [
+        {
+            "lane_id": lane_id, "repo": REPO, "pr": 1, "kind": kind, "slice": lane_slice, "head": head,
+            "runner": runner, "started_at": started_at, "finished_at": finished_at, "at": finished_at,
+            "state": state, "reason": reason,
+        }
+        for lane_id, kind, lane_slice, head, runner, started_at, finished_at, state, reason in lanes
+    ]
+    report = build_diagnosis(
+        observations,
+        load_progress(queue_path.parent / "qa-progress"),
+        repo=REPO,
+        since=since,
+        until=until,
+    )
+    [runner_report] = report.runners.values()
+    return runner_report, render_text(report), json.dumps(report_to_dict(report))
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+@pytest.mark.parametrize("observer", ["refused", "unavailable"])
+def test_worker_unobservable_checkpoint_is_not_silence(
+    tmp_path: Path, replay_root: Path, runner: str, observer: str
+) -> None:
+    lab = _observer_lab(tmp_path / observer, runner, replay_root, observer)
+    _timed_out_with_checkpoint(lab, runner, checkpoint=True)
+    assert lab.lanes()[0][3:5] == ("timed-out", "no-result-in-time")
+
+    lab.worker = lab.new_worker()
+    saved = _saved(lab)
+    assert saved.observer == "unavailable"
+    assert set(saved.observed) == {Milestone.LAUNCH_CALLED, Milestone.RUNNER_ACCEPTED}
+    diagnosis = diagnose(saved)
+    assert diagnosis.stage == "accepted-observer-unavailable"
+    assert diagnosis.intervals["accept→activity"] == "unknown:not-observable"
+    assert diagnosis.intervals["activity→checkpoint"] == "unknown:not-observable"
+    [stall] = [line for line in lab.logs if "stalled at" in line]
+    assert "stalled at accepted-observer-unavailable" in stall
+
+    offline, text, payload = _offline_report(lab)
+    assert offline.stage_counts == {"accepted-observer-unavailable": 1}
+    assert offline.intervals["activity→checkpoint"].unknown_counts == {"unknown:not-observable": 1}
+    assert offline.delay_finding.stage is None
+
+    progress_files = list((lab.run.queue.path.parent / "qa-progress").glob("*"))
+    published = [stall, text, payload, *(path.read_text(encoding="utf-8") for path in progress_files)]
+    for canary in (_REFUSED_ROOT, str(replay_root), "replay root", "replay log", "WORKER_CONTENT_CANARY_2291",
+                   "title visible", "Error", "Traceback"):
+        assert not any(canary in item for item in published), canary
+
+
+@pytest.mark.parametrize(
+    ("runner", "checkpoint", "stage"),
+    [
+        ("claude-cloud", True, "checkpoint-without-bundle"),
+        ("cursor-cloud", True, "checkpoint-without-bundle"),
+        ("claude-cloud", False, "accepted-without-checkpoint"),
+        ("cursor-cloud", False, "accepted-without-activity"),
+    ],
+    ids=["claude-checkpoint", "cursor-checkpoint", "claude-silent", "cursor-silent"],
+)
+def test_worker_observable_controls_keep_measured_stage(
+    tmp_path: Path, replay_root: Path, runner: str, checkpoint: bool, stage: str
+) -> None:
+    lab = _observer_lab(tmp_path, runner, replay_root, "enabled")
+    _timed_out_with_checkpoint(lab, runner, checkpoint=checkpoint)
+
+    lab.worker = lab.new_worker()
+    saved = _saved(lab)
+    assert saved.observer == "available"
+    assert any(f"stalled at {stage}" in line for line in lab.logs)
+    offline, _, _ = _offline_report(lab)
+    assert offline.stage_counts == {stage: 1}
+
+
+@pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
+def test_observer_state_leaves_qa_outcome_unchanged(tmp_path: Path, replay_root: Path, runner: str) -> None:
+    outcomes = {}
+    for observer in ("enabled", "refused", "unavailable"):
+        lab = _observer_lab(tmp_path / observer, runner, replay_root, observer)
+        _timed_out_with_checkpoint(lab, runner, checkpoint=True)
+        lab.tick(2)
+        outcomes[observer] = (
+            lab.lanes(),
+            lab.header()["result"],
+            lab.run.rows("SELECT state FROM jobs ORDER BY rowid"),
+            [(name, list(fake.stopped)) for name, fake in sorted(lab.fakes.items())],
+        )
+
+    assert outcomes["enabled"][1] == "BLOCKED"
+    assert outcomes["refused"] == outcomes["enabled"]
+    assert outcomes["unavailable"] == outcomes["enabled"]
