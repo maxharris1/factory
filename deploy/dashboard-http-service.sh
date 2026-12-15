@@ -28,12 +28,14 @@
 # and 3 with "refused:" and "next:" lines otherwise. The approved build is
 # DASHBOARD_RELEASE_APP, else the app beside this script, and must have the
 # given sha256. DASHBOARD_LIB_DIR must not end in a symlink, and the unit's
-# ExecStart and main process must each be Python running the app in it as the
-# script, with only value-less options (-I, -B, ...) and no other arguments. A
-# release pin must be the approved build. The preview only reads files, asks
-# systemctl is-active, is-enabled and show, compiles the approved build with
-# the unit's interpreter (-I -S -B, so no site hooks or bytecode) without
-# running it, and sends anonymous GETs to the live address: / for the Server
+# ExecStart and main process must each run the app in it as the script with
+# the unit's interpreter, named by an absolute path to the same file, and only
+# value-less options (-I, -B, ...) and no other arguments. That interpreter
+# must compile the approved build and print its sha256, which only Python
+# running the probe does. A release pin must be the approved build. The
+# preview only reads files, asks systemctl is-active, is-enabled and show,
+# compiles the approved build with the unit's interpreter (-I -S -B, so no
+# site hooks or bytecode) without running it, and sends anonymous GETs to the live address: / for the Server
 # header and one QA run detail path, whose status it only reports. It says "no-op" only when verify
 # reports the approved build current and the app did not change meanwhile.
 #
@@ -535,12 +537,14 @@ real_dir() {
         [[ "$dir" == "${parent%/}/$(basename -- "$1")" ]] && printf '%s\n' "$dir"
 }
 
-# Whether argv $2... is Python running script $1: the interpreter, options
-# that take no value, then $1 as the absolute last argument.
+# Whether argv $3... is interpreter $2 running script $1: $2 by an absolute
+# path to the same file, options that take no value, then $1 as the absolute
+# last argument.
 runs_handler() {
-    local target="$1"
-    (($# > 2)) || return 1
-    shift 2
+    local target="$1" interp="$2"
+    (($# > 3)) && [[ "$3" == /* && "$(realpath -e -- "$3" 2>/dev/null)" == "$(realpath -e -- "$interp")" ]] ||
+        return 1
+    shift 3
     while (($# > 1)) && [[ "$1" =~ ^-[BEIOPSsu]+$ ]]; do
         shift
     done
@@ -614,12 +618,15 @@ refresh_preview() {
             "check the installed unit"
         return 3
     fi
-    if ! out="$("$interp" -I -S -B -c '
-import sys
+    out="$("$interp" -I -S -B -c '
+import hashlib, sys
 with open(sys.argv[1], "rb") as f:
-    compile(f.read(), sys.argv[1], "exec")
-' "$source" 2>&1)"; then
-        preview_refuse runtime "${interp} cannot compile ${source}: ${out##*$'\n'}" \
+    data = f.read()
+compile(data, sys.argv[1], "exec")
+print("compiled", hashlib.sha256(data).hexdigest())
+' "$source" 2>&1)" || true
+    if [[ "$out" != "compiled ${approved}" ]]; then
+        preview_refuse runtime "${interp} did not compile ${source}: ${out##*$'\n'}" \
             "approve a build that ${interp} can run"
         return 3
     fi
@@ -627,16 +634,16 @@ with open(sys.argv[1], "rb") as f:
 
     target="$(realpath -e -- "$dest")"
     read -ra argv < <(sed -n 's/^ExecStart=//p' "$unit_file" | tail -n 1)
-    if ! runs_handler "$target" "${argv[@]}"; then
-        preview_refuse destination "ExecStart= in ${unit_file} does not run ${dest}" \
+    if ! runs_handler "$target" "$interp" "${argv[@]}"; then
+        preview_refuse destination "ExecStart= in ${unit_file} does not run ${dest} with ${interp}" \
             "check the installed unit and DASHBOARD_LIB_DIR"
         return 3
     fi
     pid="$("$SYSTEMCTL" show --no-pager -p MainPID "$HTTP_UNIT" 2>/dev/null | sed -n 's/^MainPID=//p')" || pid=
     if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]] ||
         ! mapfile -d '' -t argv <"${DASHBOARD_PROC_DIR:-/proc}/${pid}/cmdline" 2>/dev/null ||
-        ! runs_handler "$target" "${argv[@]}"; then
-        preview_refuse destination "${HTTP_UNIT} main pid ${pid:-unknown} does not run ${dest}" \
+        ! runs_handler "$target" "$interp" "${argv[@]}"; then
+        preview_refuse destination "${HTTP_UNIT} main pid ${pid:-unknown} does not run ${dest} with ${interp}" \
             "check systemctl status ${HTTP_UNIT} and DASHBOARD_LIB_DIR"
         return 3
     fi

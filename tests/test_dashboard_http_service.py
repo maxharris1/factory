@@ -1654,6 +1654,10 @@ class Preview:
             f"ExecStart={interpreter} -I {handler or self.node.installed_app}\n" if line.startswith("ExecStart=")
             else line for line in unit.read_text(encoding="utf-8").splitlines(keepends=True)),
             encoding="utf-8")
+        self.set_process(interpreter.encode(), b"-I", bytes(self.node.installed_app))
+
+    def set_process(self, *argv: bytes) -> None:
+        (self.node.proc / "42/cmdline").write_bytes(b"".join(arg + b"\0" for arg in argv))
 
     def run(self, digest: str | None = None, **env: str) -> subprocess.CompletedProcess:
         return _run(self.node.units, "refresh-preview", digest or self.digest, **{
@@ -1761,14 +1765,12 @@ def _unit_runs_other_handler(p: Preview) -> None:
 
 
 def _process_runs_other_handler(p: Preview) -> None:
-    other = _other_handler(p)
-    (p.node.proc / "42/cmdline").write_bytes(b"python3\0-I\0" + bytes(other) + b"\0")
+    p.set_process(sys.executable.encode(), b"-I", bytes(_other_handler(p)))
 
 
 def _service_runs_other_handler(p: Preview) -> None:
     _unit_runs_other_handler(p)
-    other = p.root / "other" / "factory-dashboard-http.py"
-    (p.node.proc / "42/cmdline").write_bytes(b"python3\0-I\0" + bytes(other) + b"\0")
+    p.set_process(sys.executable.encode(), b"-I", bytes(p.root / "other" / "factory-dashboard-http.py"))
 
 
 def _wrapped_handler(p: Preview) -> list[str]:
@@ -1797,8 +1799,33 @@ def _service_wraps_handler(p: Preview) -> None:
 
 def _process_runs_module(p: Preview) -> None:
     p.node.installed_app.write_bytes(STALE)
-    (p.node.proc / "42/cmdline").write_bytes(
-        b"python3\0-m\0http.server\0" + bytes(p.node.installed_app) + b"\0")
+    p.set_process(sys.executable.encode(), b"-m", b"http.server", bytes(p.node.installed_app))
+
+
+def _echo_interpreter(p: Preview) -> None:
+    """An executable that exits 0 and prints its arguments without compiling anything."""
+    echo = p.root / "echo"
+    echo.write_text('#!/bin/sh\necho "$@"\n')
+    echo.chmod(0o755)
+    p.set_interpreter(str(echo))
+
+
+def _echo_interpreter_on_stale_handler(p: Preview) -> None:
+    p.node.installed_app.write_bytes(b"# old\n")
+    _echo_interpreter(p)
+
+
+def _echo_interpreter_on_uncompilable_source(p: Preview) -> None:
+    _echo_interpreter_on_stale_handler(p)
+    _uncompilable_source(p)
+
+
+def _process_runs_handler_with_other_executable(p: Preview) -> None:
+    p.set_process(b"/usr/bin/tail", bytes(p.node.installed_app))
+
+
+def _process_runs_handler_with_relative_interpreter(p: Preview) -> None:
+    p.set_process(b"python3", b"-I", bytes(p.node.installed_app))
 
 
 REFUSALS = {
@@ -1823,6 +1850,11 @@ REFUSALS = {
     "process-wraps-handler": (_process_wraps_handler, "destination"),
     "service-wraps-handler": (_service_wraps_handler, "destination"),
     "process-runs-module": (_process_runs_module, "destination"),
+    "interpreter-not-python": (_echo_interpreter_on_stale_handler, "runtime"),
+    "interpreter-not-python-uncompilable": (_echo_interpreter_on_uncompilable_source, "runtime"),
+    "interpreter-not-python-current": (_echo_interpreter, "runtime"),
+    "process-other-executable": (_process_runs_handler_with_other_executable, "destination"),
+    "process-relative-interpreter": (_process_runs_handler_with_relative_interpreter, "destination"),
 }
 
 
