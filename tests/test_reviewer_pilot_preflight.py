@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -7,8 +8,11 @@ from pathlib import Path
 
 import pytest
 
+from scripts import route_trial_report
 from tests.test_review_cohort import PROJECT, _add_jobs, recorded as recorded
-from tests.test_reviewer_pilot import _production, inputs as inputs, no_worker_calls as no_worker_calls, spec as spec
+from tests.test_reviewer_pilot import (
+    _events, _production, inputs as inputs, no_worker_calls as no_worker_calls, paired as paired, spec as spec,
+)
 from tests.test_route_trial_report import B, DAY
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/reviewer_pilot_preflight.py"
@@ -16,13 +20,28 @@ CODEX = "codex/gpt-5"
 CLAUDE = "claude/claude-opus-4-6"
 
 
-def _run(tmp_path, inputs, outcomes, judgments):
+def _run(tmp_path, inputs, outcomes, judgments, *, include_private=False):
     source, labels = tmp_path / "outcomes.json", tmp_path / "judgments.jsonl"
     source.write_text(json.dumps(outcomes))
     labels.write_text("".join(json.dumps(row) + "\n" for row in judgments))
+    cli_inputs = inputs if include_private else inputs[:-2]
     return subprocess.check_output([
-        sys.executable, SCRIPT, *inputs[:-2], "--outcomes", source, "--judgments", labels,
+        sys.executable, SCRIPT, *cli_inputs, "--outcomes", source, "--judgments", labels,
     ], text=True, stderr=subprocess.PIPE)
+
+
+def _with_coverage_fields(outcomes, judgments, head, *, judged_at=B + 2):
+    for row in outcomes["rows"]:
+        if row.get("first_review_verdict") is not None:
+            row["reviewed_head"] = head
+    for label in judgments:
+        label["judged_at"] = judged_at
+    return outcomes, judgments
+
+
+def _rewrite_ledger(tmp_path, events):
+    ledger = tmp_path / "pilot" / "ledger.jsonl"
+    ledger.write_text("".join(json.dumps(e, sort_keys=True, separators=(",", ":")) + "\n" for e in events))
 
 
 def test_reconciliation_counts_each_exclusion_once(tmp_path, inputs, recorded, spec):
@@ -179,3 +198,185 @@ def test_repeated_first_review_cannot_resolve_conflicting_evidence(tmp_path, inp
     assert result["exclusions"]["fallback"] == 1
     assert result["exclusions"]["retry"] == 1
     assert result["funnel"]["mature_outcome"] == 0
+
+
+def test_no_call_export_end_to_end_reports_full_coverage(tmp_path, inputs, recorded, paired, capsys, no_worker_calls):
+    from scripts import reviewer_pilot_preflight
+
+    head = recorded[0]["events"][-1]["head"]
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+    private = tmp_path / "pilot"
+    before = {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(private.iterdir())
+    }
+    source, labels = tmp_path / "outcomes.json", tmp_path / "judgments.jsonl"
+    source.write_text(json.dumps(outcomes))
+    labels.write_text("".join(json.dumps(row) + "\n" for row in judgments))
+
+    assert reviewer_pilot_preflight.main([*inputs, "--outcomes", str(source), "--judgments", str(labels)]) == 0
+    in_process_output = capsys.readouterr().out
+    report = json.loads(in_process_output)
+    assert report["applied"] is False
+    assert report["readiness"] == "ready"
+    assert report["reasons"] == []
+    cov = report["coverage"]
+    assert cov["required"] == 2
+    assert cov["complete"] == 2
+    assert cov["production_comparisons"] == 2
+    assert cov["shortfalls"] == {
+        "future-evidence": 0, "missing-judgment": 0, "missing-revision": 0,
+        "shadow-only": 0, "synthetic": 0, "wrong-head": 0,
+    }
+    assert cov["export"]["coverage"] == {
+        "disagreements": {"required": 1, "judged": 1},
+        "agreements": {"required": 1, "judged": 1},
+    }
+    assert cov["export"]["intake"] == 2
+    assert cov["export"]["shadow_pairs"] == 2
+    assert cov["report"]["rehearsal"]["complete"] == 2
+    assert cov["report"]["identical_case"]["pairs"] == 2
+    assert cov["report"]["applied"] is False
+    assert {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(private.iterdir())
+    } == before
+
+    cli_output = _run(tmp_path, inputs, outcomes, judgments, include_private=True)
+    assert cli_output == in_process_output
+    for rows in (outcomes["rows"], outcomes["post_ship"], judgments):
+        rows.reverse()
+    assert _run(tmp_path, inputs, outcomes, judgments, include_private=True) == cli_output
+    print(json.dumps({"readiness": report["readiness"], "reasons": report["reasons"], "coverage": cov}, sort_keys=True))
+
+
+@pytest.mark.parametrize("scenario,shortfall", [
+    ("wrong-head-review", "wrong-head"),
+    ("wrong-head-ledger-input", "wrong-head"),
+    ("missing-revision-head", "missing-revision"),
+    ("missing-revision-ledger", "missing-revision"),
+    ("future-row-at", "future-evidence"),
+    ("future-shipped-at", "future-evidence"),
+    ("future-judged-at", "future-evidence"),
+    ("future-ledger-as-of", "future-evidence"),
+    ("missing-judgment", "missing-judgment"),
+    ("missing-judged-at", "missing-judgment"),
+    ("non-independent-judgment", "missing-judgment"),
+])
+def test_withholds_on_wrong_head_missing_revision_or_future_evidence(
+    tmp_path, inputs, spec, recorded, paired, scenario, shortfall,
+):
+    head = recorded[0]["events"][-1]["head"]
+    stale = recorded[0]["events"][0]["head"]
+    cutoff = route_trial_report.parse_spec(spec).cutoff
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+
+    if scenario == "wrong-head-review":
+        outcomes["rows"][1]["reviewed_head"] = stale
+    elif scenario == "wrong-head-ledger-input":
+        events = _events(tmp_path)
+        events[-1]["record"]["input_sha256"] = "0" * 64
+        _rewrite_ledger(tmp_path, events)
+    elif scenario == "missing-revision-head":
+        del outcomes["rows"][1]["reviewed_head"]
+    elif scenario == "missing-revision-ledger":
+        events = _events(tmp_path)
+        _rewrite_ledger(tmp_path, events[:3])
+    elif scenario == "future-row-at":
+        outcomes["rows"][1]["at"] = cutoff + 1
+    elif scenario == "future-shipped-at":
+        outcomes["post_ship"][0]["shipped_at"] = cutoff + 1
+    elif scenario == "future-judged-at":
+        judgments[0]["judged_at"] = cutoff + 1
+    elif scenario == "future-ledger-as-of":
+        events = _events(tmp_path)
+        events[-1]["record"]["as_of"] = cutoff + 1
+        _rewrite_ledger(tmp_path, events)
+    elif scenario == "missing-judgment":
+        judgments.pop(0)
+    elif scenario == "missing-judged-at":
+        del judgments[0]["judged_at"]
+    elif scenario == "non-independent-judgment":
+        judgments[0]["family"] = "openai"
+
+    report = json.loads(_run(tmp_path, inputs, outcomes, judgments, include_private=True))
+    assert report["applied"] is False
+    assert report["readiness"] == "withhold"
+    assert shortfall in report["reasons"]
+    cov = report["coverage"]
+    assert cov["required"] == 2
+    assert cov["complete"] == 1
+    assert cov["production_comparisons"] == 1
+    assert cov["shortfalls"][shortfall] == 1
+    if scenario == "future-judged-at":
+        assert cov["shortfalls"]["missing-judgment"] == 0
+
+
+def test_synthetic_results_never_count_as_production(tmp_path, inputs, spec, recorded, paired):
+    head = recorded[0]["events"][-1]["head"]
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+
+    flagged_outcomes = json.loads(json.dumps(outcomes))
+    flagged_judgments = json.loads(json.dumps(judgments))
+    for row in flagged_outcomes["rows"]:
+        if row["work_key"] == "8":
+            row["synthetic"] = True
+    flagged_outcomes["post_ship"][0]["synthetic"] = True
+    flagged_judgments[0]["synthetic"] = True
+    report = json.loads(_run(tmp_path, inputs, flagged_outcomes, flagged_judgments, include_private=True))
+    assert report["readiness"] == "withhold"
+    assert "synthetic" in report["reasons"]
+    assert report["coverage"]["shortfalls"]["synthetic"] == 1
+    assert report["coverage"]["production_comparisons"] == 1
+    assert report["coverage"]["complete"] == 1
+
+    extra_outcomes, extra_judgments = _with_coverage_fields(*_production(spec, {"99": CODEX}), head)
+    for flag in (True, False):
+        injected_outcomes = json.loads(json.dumps(extra_outcomes))
+        injected_judgments = json.loads(json.dumps(extra_judgments))
+        if flag:
+            for row in injected_outcomes["rows"]:
+                row["synthetic"] = True
+            injected_outcomes["post_ship"][0]["synthetic"] = True
+            injected_judgments[0]["synthetic"] = True
+        mixed_outcomes = {
+            "rows": outcomes["rows"] + injected_outcomes["rows"],
+            "post_ship": outcomes["post_ship"] + injected_outcomes["post_ship"],
+        }
+        mixed_report = json.loads(_run(tmp_path, inputs, mixed_outcomes, judgments + injected_judgments, include_private=True))
+        assert mixed_report["readiness"] == "withhold"
+        assert "synthetic" in mixed_report["reasons"]
+        assert mixed_report["coverage"]["shortfalls"]["synthetic"] == 1
+        assert mixed_report["coverage"]["production_comparisons"] == 2
+
+    shadow_outcomes = json.loads(json.dumps(outcomes))
+    for row in shadow_outcomes["rows"]:
+        del row["assigned_route"]
+    shadow_report = json.loads(_run(tmp_path, inputs, shadow_outcomes, judgments, include_private=True))
+    assert shadow_report["readiness"] == "withhold"
+    assert "shadow-only" in shadow_report["reasons"]
+    assert shadow_report["coverage"]["shortfalls"]["shadow-only"] == 2
+    assert shadow_report["coverage"]["production_comparisons"] == 0
+    assert shadow_report["coverage"]["export"]["shadow_pairs"] == 2
+    assert shadow_report["coverage"]["export"]["intake"] == 0
+    assert shadow_report["coverage"]["complete"] == 0
+
+
+def test_withholds_on_immature_delivery_or_safety_breach(tmp_path, inputs, recorded, paired):
+    head = recorded[0]["events"][-1]["head"]
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+
+    immature = json.loads(json.dumps(outcomes))
+    immature["post_ship"][0].update(shipped_at=B + 59 * DAY, mature=True, observed_seconds=30 * DAY)
+    report = json.loads(_run(tmp_path, inputs, immature, judgments, include_private=True))
+    assert report["readiness"] == "withhold"
+    assert report["coverage"]["shortfalls"]["future-evidence"] == 0
+    assert report["coverage"]["complete"] == 1
+    assert report["coverage"]["production_comparisons"] == 1
+    assert "immature-follow-up:codex/gpt-5" in report["reasons"]
+
+    missed = json.loads(json.dumps(judgments))
+    missed[0].update(verdict="block", disposition="false-approval", material_miss=True)
+    safety_report = json.loads(_run(tmp_path, inputs, outcomes, missed, include_private=True))
+    assert safety_report["readiness"] == "withhold"
+    assert "material-miss:codex/gpt-5" in safety_report["reasons"]
