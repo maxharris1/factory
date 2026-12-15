@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -635,3 +636,442 @@ def test_workflow_separates_report_from_exception_flag():
     assert exception_steps == [steps[flag_idx]]
     assert "steps.decide.outputs.scan == 'true'" in steps[flag_idx]["if"]
     assert "steps.report.outputs.exceptions != '0'" in steps[flag_idx]["if"]
+
+
+def recorded_run(
+    run_id: int,
+    *,
+    event: str = "push",
+    created_at: str = "2026-12-15T16:32:15Z",
+    run_started_at: str | None = None,
+    attempt: int = 1,
+    status: str = "completed",
+    conclusion: str | None = "failure",
+    head_branch: str = "main",
+    path: str = ".github/workflows/v2-rollout.yml",
+    repo: str = "maxharris1/factory",
+) -> dict:
+    return {
+        "id": run_id,
+        "run_attempt": attempt,
+        "event": event,
+        "status": status,
+        "conclusion": conclusion,
+        "head_branch": head_branch,
+        "path": path,
+        "created_at": created_at,
+        "run_started_at": run_started_at or created_at,
+        "repository": {"full_name": repo},
+    }
+
+
+def recorded_jobs(
+    run_id: int,
+    steps: list[tuple[str, str, str | None]],
+    *,
+    attempt: int = 1,
+    status: str = "completed",
+    conclusion: str | None = "failure",
+    job_name: str = "inspect",
+) -> dict:
+    return {
+        "total_count": 1,
+        "jobs": [
+            {
+                "id": run_id * 10,
+                "run_id": run_id,
+                "run_attempt": attempt,
+                "name": job_name,
+                "status": status,
+                "conclusion": conclusion,
+                "steps": [
+                    {"name": name, "status": step_status, "conclusion": step_conclusion, "number": idx}
+                    for idx, (name, step_status, step_conclusion) in enumerate(steps, start=1)
+                ],
+            }
+        ],
+    }
+
+
+COMPLETED_WITH_EXCEPTIONS_STEPS = [
+    ("Set up job", "completed", "success"),
+    ("Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "completed", "success"),
+    ("Decide whether to run fallback scan", "completed", "success"),
+    ("Run astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2", "completed", "success"),
+    ("Run uv pip install --require-hashes -r requirements.lock", "completed", "success"),
+    ("Report queue and main integration exceptions", "completed", "success"),
+    ("Flag report exceptions", "completed", "failure"),
+    ("Complete job", "completed", "success"),
+]
+
+SKIPPED_STEPS = [
+    ("Set up job", "completed", "success"),
+    ("Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "completed", "success"),
+    ("Decide whether to run fallback scan", "completed", "success"),
+    ("Run astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2", "completed", "skipped"),
+    ("Run uv pip install --require-hashes -r requirements.lock", "completed", "skipped"),
+    ("Report queue and main integration exceptions", "completed", "skipped"),
+    ("Flag report exceptions", "completed", "skipped"),
+    ("Complete job", "completed", "success"),
+]
+
+
+def test_outcome_classifies_recorded_runs():
+    push_completed = recorded_run(49590489326, event="push", created_at="2026-12-15T16:32:15Z", conclusion="failure")
+    push_jobs = recorded_jobs(49590489326, COMPLETED_WITH_EXCEPTIONS_STEPS, conclusion="failure")
+    assert v2_rollout.outcome(push_completed, push_jobs) == "completed"
+
+    sched_completed = recorded_run(
+        49569840381, event="schedule", created_at="2026-12-15T14:59:22Z", conclusion="failure"
+    )
+    sched_jobs = recorded_jobs(49569840381, COMPLETED_WITH_EXCEPTIONS_STEPS, conclusion="failure")
+    assert v2_rollout.outcome(sched_completed, sched_jobs) == "completed"
+
+    push_skipped = recorded_run(49589772702, event="push", created_at="2026-12-15T16:29:01Z", conclusion="success")
+    skipped_jobs = recorded_jobs(49589772702, SKIPPED_STEPS, conclusion="success")
+    assert v2_rollout.outcome(push_skipped, skipped_jobs) == "skipped"
+
+    checkout_failed_steps = [
+        ("Set up job", "completed", "success"),
+        ("Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "completed", "failure"),
+        ("Decide whether to run fallback scan", "completed", "skipped"),
+        ("Report queue and main integration exceptions", "completed", "skipped"),
+    ]
+    assert v2_rollout.outcome(push_completed, recorded_jobs(49590489326, checkout_failed_steps)) == "setup_failed"
+
+    uv_failed_steps = [
+        ("Set up job", "completed", "success"),
+        ("Decide whether to run fallback scan", "completed", "success"),
+        ("Run astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2", "completed", "failure"),
+        ("Run uv pip install --require-hashes -r requirements.lock", "completed", "skipped"),
+        ("Report queue and main integration exceptions", "completed", "skipped"),
+    ]
+    assert v2_rollout.outcome(push_completed, recorded_jobs(49590489326, uv_failed_steps)) == "setup_failed"
+
+    cancelled_run = recorded_run(49590489326, conclusion="cancelled")
+    report_cancelled_steps = [
+        ("Decide whether to run fallback scan", "completed", "success"),
+        ("Report queue and main integration exceptions", "completed", "cancelled"),
+    ]
+    assert (
+        v2_rollout.outcome(cancelled_run, recorded_jobs(49590489326, report_cancelled_steps, conclusion="cancelled"))
+        == "cancelled"
+    )
+    assert (
+        v2_rollout.outcome(cancelled_run, recorded_jobs(49590489326, SKIPPED_STEPS, conclusion="cancelled"))
+        == "cancelled"
+    )
+    assert v2_rollout.outcome(cancelled_run, recorded_jobs(49590489326, [], conclusion="cancelled")) == "cancelled"
+
+    report_failed_steps = [
+        ("Decide whether to run fallback scan", "completed", "success"),
+        ("Report queue and main integration exceptions", "completed", "failure"),
+        ("Flag report exceptions", "completed", "skipped"),
+    ]
+    assert v2_rollout.outcome(push_completed, recorded_jobs(49590489326, report_failed_steps)) == "report_failed"
+
+    pending_run = recorded_run(49590489326, status="in_progress", conclusion=None)
+    pending_job = recorded_jobs(
+        49590489326,
+        [("Report queue and main integration exceptions", "in_progress", None)],
+        status="in_progress",
+        conclusion=None,
+    )
+    assert v2_rollout.outcome(pending_run, pending_job) == "pending"
+    assert (
+        v2_rollout.outcome(
+            push_completed,
+            recorded_jobs(
+                49590489326,
+                [("Report queue and main integration exceptions", "in_progress", None)],
+                status="completed",
+                conclusion=None,
+            ),
+        )
+        == "pending"
+    )
+
+
+@pytest.mark.parametrize(
+    ("run_overrides", "jobs_overrides"),
+    [
+        ({"repo": "other/factory"}, {}),
+        ({"path": ".github/workflows/main.yml"}, {}),
+        ({"head_branch": "feature/other"}, {}),
+        ({}, {"run_id": 999999}),
+        ({"attempt": 2}, {"attempt": 1}),
+        ({}, {"job_name": "other"}),
+        ({}, {"steps": [("Decide whether to run fallback scan", "completed", "success")]}),
+    ],
+    ids=[
+        "wrong-repo",
+        "wrong-workflow-path",
+        "non-main-branch",
+        "wrong-run-id",
+        "stale-attempt",
+        "missing-inspect-job",
+        "missing-report-step",
+    ],
+)
+def test_outcome_rejects_unbound_evidence(run_overrides, jobs_overrides):
+    run_row = recorded_run(49590489326, **run_overrides)
+    jobs_payload = recorded_jobs(
+        jobs_overrides.get("run_id", 49590489326),
+        jobs_overrides.get("steps", COMPLETED_WITH_EXCEPTIONS_STEPS),
+        attempt=jobs_overrides.get("attempt", 1),
+        job_name=jobs_overrides.get("job_name", "inspect"),
+    )
+    assert v2_rollout.outcome(run_row, jobs_payload) == "unbound"
+
+
+def test_latest_receipt_skips_non_reports_and_binds_trigger_time(monkeypatch):
+    self_created = datetime(2026, 12, 15, 16, 40, 0, tzinfo=timezone.utc)
+    r_completed = recorded_run(
+        49590489326,
+        created_at="2026-12-15T16:32:15Z",
+        run_started_at="2026-12-15T16:35:00Z",
+        conclusion="failure",
+    )
+    r_setup_failed = recorded_run(49590489327, created_at="2026-12-15T16:34:00Z", conclusion="failure")
+    r_skipped = recorded_run(49589772702, created_at="2026-12-15T16:36:00Z", conclusion="success")
+    r_self = recorded_run(49590489399, created_at="2026-12-15T16:40:00Z", status="in_progress", conclusion=None)
+
+    setup_failed_steps = [
+        ("Decide whether to run fallback scan", "completed", "success"),
+        ("Run astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2", "completed", "failure"),
+        ("Report queue and main integration exceptions", "completed", "skipped"),
+    ]
+    payloads = {
+        "actions/runs/49589772702/attempts/1/jobs": recorded_jobs(49589772702, SKIPPED_STEPS, conclusion="success"),
+        "actions/runs/49590489327/attempts/1/jobs": recorded_jobs(49590489327, setup_failed_steps),
+        "actions/runs/49590489326/attempts/1/jobs": recorded_jobs(49590489326, COMPLETED_WITH_EXCEPTIONS_STEPS),
+    }
+    monkeypatch.setattr(v2_rollout, "_read", payloads.__getitem__)
+
+    lookup = v2_rollout.latest_receipt(
+        [r_self, r_skipped, r_setup_failed, r_completed], self_created, 49590489399, complete=True
+    )
+    assert lookup.reads == 3
+    assert lookup.uncertainty is None
+    assert lookup.receipt == v2_rollout.Receipt(
+        run_id=49590489326,
+        attempt=1,
+        event="push",
+        created=datetime(2026, 12, 15, 16, 32, 15, tzinfo=timezone.utc),
+        exceptions=True,
+    )
+
+
+def test_latest_receipt_orders_out_of_order_and_duplicate_rows(monkeypatch):
+    same_second = "2026-12-15T16:32:15Z"
+    self_created = datetime(2026, 12, 15, 16, 32, 15, tzinfo=timezone.utc)
+    older_id = recorded_run(100, created_at=same_second, conclusion="success")
+    newer_id = recorded_run(150, created_at=same_second, attempt=2, conclusion="success")
+    newer_id_dup_old = recorded_run(150, created_at=same_second, attempt=1, conclusion="failure")
+    later_id = recorded_run(250, created_at=same_second, conclusion="success")
+    self_row = recorded_run(200, created_at=same_second, status="in_progress", conclusion=None)
+    sched_row = recorded_run(190, event="schedule", created_at="2026-12-15T16:32:14Z", conclusion="failure")
+
+    clean_steps = [
+        ("Decide whether to run fallback scan", "completed", "success"),
+        ("Report queue and main integration exceptions", "completed", "success"),
+        ("Flag report exceptions", "completed", "skipped"),
+    ]
+    probed: list[str] = []
+
+    def fake_read(path: str):
+        probed.append(path)
+        if path == "actions/runs/150/attempts/2/jobs":
+            return recorded_jobs(150, clean_steps, attempt=2, conclusion="success")
+        raise AssertionError(f"unexpected probe: {path}")
+
+    monkeypatch.setattr(v2_rollout, "_read", fake_read)
+    shuffled = [older_id, later_id, newer_id_dup_old, sched_row, self_row, newer_id, older_id]
+    lookup = v2_rollout.latest_receipt(shuffled, self_created, 200, complete=True)
+
+    assert probed == ["actions/runs/150/attempts/2/jobs"]
+    assert lookup.reads == 1
+    assert lookup.uncertainty is None
+    assert lookup.receipt == v2_rollout.Receipt(
+        run_id=150,
+        attempt=2,
+        event="push",
+        created=self_created,
+        exceptions=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_mode", ["called_process_error", "timeout", "bad_json", "missing_jobs", "stale_attempt"]
+)
+def test_latest_receipt_stale_or_unreadable_newer_run_is_uncertain(monkeypatch, failure_mode):
+    self_created = datetime(2026, 12, 15, 16, 40, 0, tzinfo=timezone.utc)
+    newer = recorded_run(302, created_at="2026-12-15T16:35:00Z", attempt=2, conclusion="failure")
+    older = recorded_run(301, created_at="2026-12-15T16:30:00Z", attempt=1, conclusion="failure")
+
+    def fake_read(path: str):
+        if path == "actions/runs/302/attempts/2/jobs":
+            if failure_mode == "called_process_error":
+                raise subprocess.CalledProcessError(1, ["gh", "api"])
+            if failure_mode == "timeout":
+                raise subprocess.TimeoutExpired(["gh", "api"], 40)
+            if failure_mode == "bad_json":
+                raise json.JSONDecodeError("bad", "{", 1)
+            if failure_mode == "missing_jobs":
+                return {"workflow_runs": []}
+            return recorded_jobs(302, COMPLETED_WITH_EXCEPTIONS_STEPS, attempt=1)
+        if path == "actions/runs/301/attempts/1/jobs":
+            return recorded_jobs(301, COMPLETED_WITH_EXCEPTIONS_STEPS, attempt=1)
+        raise AssertionError(f"unexpected path: {path}")
+
+    monkeypatch.setattr(v2_rollout, "_read", fake_read)
+    lookup = v2_rollout.latest_receipt([newer, older], self_created, 303, complete=True)
+    assert lookup.reads == 2
+    assert lookup.receipt is not None
+    assert lookup.receipt.run_id == 301
+    assert lookup.uncertainty is not None
+    assert "302" in lookup.uncertainty
+
+
+def test_latest_receipt_cold_start_and_truncated_absence(monkeypatch):
+    self_created = datetime(2026, 12, 15, 16, 40, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(v2_rollout, "_read", lambda _path: (_ for _ in ()).throw(AssertionError("should not read")))
+
+    cold = v2_rollout.latest_receipt([], self_created, 500, complete=True)
+    assert cold == v2_rollout.Lookup(receipt=None, uncertainty=None, reads=0)
+
+    truncated = v2_rollout.latest_receipt([], self_created, 500, complete=False)
+    assert truncated.receipt is None
+    assert truncated.reads == 0
+    assert truncated.uncertainty is not None
+    assert "visible" in truncated.uncertainty
+
+    short_page = [recorded_run(1, created_at="2026-12-15T16:00:00Z")]
+    monkeypatch.setattr(v2_rollout, "_read", lambda _path: {"workflow_runs": short_page})
+    rows, complete = v2_rollout._audit_history()
+    assert rows == short_page
+    assert complete is True
+
+    full_page = [
+        recorded_run(
+            200 + i,
+            created_at=(self_created - timedelta(minutes=3 * i)).isoformat().replace("+00:00", "Z"),
+        )
+        for i in range(100)
+    ]
+    monkeypatch.setattr(v2_rollout, "_read", lambda _path: {"workflow_runs": full_page})
+    rows, complete = v2_rollout._audit_history()
+    assert len(rows) == 100
+    assert complete is False
+
+
+def test_latest_receipt_read_budget_is_constant(monkeypatch):
+    self_created = datetime(2026, 12, 15, 16, 40, 0, tzinfo=timezone.utc)
+    history = [
+        recorded_run(
+            1000 + i,
+            created_at=(self_created - timedelta(minutes=500 - i)).isoformat().replace("+00:00", "Z"),
+            conclusion="success",
+        )
+        for i in range(500)
+    ]
+    calls = 0
+
+    def fake_read(path: str):
+        nonlocal calls
+        calls += 1
+        run_id = int(path.split("/")[2])
+        return recorded_jobs(run_id, SKIPPED_STEPS, conclusion="success")
+
+    monkeypatch.setattr(v2_rollout, "_read", fake_read)
+    lookup = v2_rollout.latest_receipt(history, self_created, 9999, complete=False)
+    assert calls == v2_rollout.MAX_RECEIPT_PROBES
+    assert lookup.reads == v2_rollout.MAX_RECEIPT_PROBES
+    assert lookup.receipt is None
+    assert lookup.uncertainty is not None
+    assert str(v2_rollout.MAX_RECEIPT_PROBES) in lookup.uncertainty
+
+    fail_calls = 0
+
+    def failing_read(_path: str):
+        nonlocal fail_calls
+        fail_calls += 1
+        raise subprocess.CalledProcessError(1, ["gh", "api"])
+
+    monkeypatch.setattr(v2_rollout, "_read", failing_read)
+    failed = v2_rollout.latest_receipt(history, self_created, 9999, complete=False)
+    assert fail_calls == v2_rollout.MAX_RECEIPT_PROBES
+    assert failed.reads == v2_rollout.MAX_RECEIPT_PROBES
+    assert failed.receipt is None
+    assert failed.uncertainty is not None
+
+
+def test_decide_exposes_receipt_uncertainty_on_stderr_only(monkeypatch, capsys, tmp_path):
+    output = tmp_path / "gh_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    now = datetime(2026, 12, 15, 16, 40, 0, tzinfo=timezone.utc)
+    completed_push = recorded_run(49590489326, created_at="2026-12-15T16:32:15Z", conclusion="failure")
+    current_push = recorded_run(49590489399, created_at="2026-12-15T16:40:00Z", status="in_progress", conclusion=None)
+    stale_schedule = recorded_run(10, event="schedule", created_at="2026-12-15T12:00:00Z", conclusion="success")
+    gap_history = [current_push, completed_push, stale_schedule]
+
+    def read_with_receipt(path: str):
+        if path == v2_rollout.AUDIT_RUNS_PATH:
+            return {"workflow_runs": gap_history}
+        if path == "actions/runs/49590489326/attempts/1/jobs":
+            return recorded_jobs(49590489326, COMPLETED_WITH_EXCEPTIONS_STEPS)
+        raise AssertionError(f"unexpected path: {path}")
+
+    monkeypatch.setattr(v2_rollout, "_read", read_with_receipt)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_RUN_ID", "49590489399")
+    assert v2_rollout.decide(now=now) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "scan=false\n"
+    assert output.read_text(encoding="utf-8").splitlines()[-1] == "scan=false"
+    assert "receipt=49590489326/1 created=2026-12-15T16:32:15Z exceptions=true" in captured.err
+    assert "uncertainty=" not in captured.err
+
+    monkeypatch.setattr(v2_rollout, "_read", lambda _path: {"workflow_runs": gap_history})
+    assert v2_rollout.decide(now=now) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "scan=false\n"
+    assert "uncertainty=" in captured.err
+
+    healthy_schedule = recorded_run(20, event="schedule", created_at="2026-12-15T16:00:00Z", conclusion="success")
+    healthy_prev = recorded_run(19, event="schedule", created_at="2026-12-15T15:00:00Z", conclusion="success")
+    healthy_paths: list[str] = []
+
+    def read_healthy(path: str):
+        healthy_paths.append(path)
+        assert path == v2_rollout.AUDIT_RUNS_PATH
+        return {"workflow_runs": [current_push, completed_push, healthy_schedule, healthy_prev]}
+
+    monkeypatch.setattr(v2_rollout, "_read", read_healthy)
+    assert v2_rollout.decide(now=now) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "scan=false\n"
+    assert captured.err == ""
+    assert healthy_paths == [v2_rollout.AUDIT_RUNS_PATH]
+
+    recovering_paths: list[str] = []
+
+    def read_recovering(path: str):
+        recovering_paths.append(path)
+        assert path == v2_rollout.AUDIT_RUNS_PATH
+        return {"workflow_runs": [current_push, completed_push, healthy_schedule]}
+
+    monkeypatch.setattr(v2_rollout, "_read", read_recovering)
+    assert v2_rollout.decide(now=now) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "scan=false\n"
+    assert captured.err == ""
+    assert recovering_paths == [v2_rollout.AUDIT_RUNS_PATH]
+
+    for non_push in ("schedule", "workflow_dispatch"):
+        monkeypatch.setattr(v2_rollout, "_read", lambda _path: (_ for _ in ()).throw(AssertionError("no reads")))
+        monkeypatch.setenv("GITHUB_EVENT_NAME", non_push)
+        assert v2_rollout.decide(now=now) == 0
+        captured = capsys.readouterr()
+        assert captured.out == "scan=true\n"
+        assert captured.err == ""
