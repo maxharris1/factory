@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -189,12 +190,14 @@ def test_mixed_and_unmatched_work_are_reported(snapshot):
 def test_script_output_is_byte_identical_across_runs(snapshot, tmp_path):
     command = [sys.executable, str(SCRIPT), "--db", str(snapshot), "--project", PROJECT,
                "--since", FIRST, "--until", LAST]
+    original = snapshot.read_bytes(), snapshot.stat().st_mtime_ns
     runs = [subprocess.run(command, capture_output=True, check=True).stdout for _ in range(2)]
     assert runs[0] == runs[1]
     assert json.loads(runs[0]) == eval_handoff_usage.collect(snapshot, PROJECT, FIRST, LAST)
     out = tmp_path / "usage.json"
     subprocess.run([*command, "--out", str(out)], capture_output=True, check=True)
     assert out.read_bytes() == runs[0]
+    assert (snapshot.read_bytes(), snapshot.stat().st_mtime_ns) == original
 
 
 def test_preserves_distinct_known_actions_and_leaves_unknown_roles_uncounted(tmp_path):
@@ -265,3 +268,164 @@ def test_incomplete_strata_stay_visible_but_never_count_as_matched(tmp_path, mis
     assert len(result["unmatched"]) == 1
     assert result["unmatched"][0]["formats"] == ["compact", "legacy"]
     assert result["coverage"]["exposure"] == (0 if missing in ("exposure", "model", "effort") else 2)
+
+
+@pytest.fixture
+def matched(snapshot):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.executescript("""
+            DELETE FROM jobs WHERE id = 'review';
+            DELETE FROM job_telemetry WHERE job_id = 'secondary';
+            UPDATE jobs SET ticket_id = '8' WHERE id = 'retry';
+            INSERT INTO feeder_items VALUES ('acme/widgets', '8', 8, 'merged', 0, 'low', 0);
+            UPDATE job_telemetry SET cost_estimated = 0 WHERE job_id = 'retry';
+        """)
+    return snapshot
+
+
+@pytest.mark.parametrize(("change", "measure"), [
+    ("UPDATE job_telemetry SET tokens_cached = NULL WHERE job_id = 'first'", "tokens"),
+    ("UPDATE job_telemetry SET tokens_unknown = 1 WHERE job_id = 'retry'", "tokens"),
+    ("UPDATE job_telemetry SET tokens_cached = 101 WHERE job_id = 'first'", "tokens"),
+    ("UPDATE job_telemetry SET cost_usd = NULL, harness = NULL WHERE job_id = 'retry'", "cost"),
+    ("UPDATE jobs SET detail = json_remove(detail, '$.prompt_cost.estimated_tokens') WHERE id = 'first'",
+     "estimated_tokens"),
+    ("UPDATE jobs SET detail = json_remove(detail, '$.prompt_cost.rendered') WHERE id = 'first'", "rendered_bytes"),
+])
+def test_partial_coverage_blocks_comparison(matched, change, measure):
+    with closing(sqlite3.connect(matched)) as db, db:
+        db.execute(change)
+    result = eval_handoff_usage.collect(matched, PROJECT)
+    assert result["matched_strata"] == 1
+    comparison, = result["comparisons"]
+    assert comparison["claim"] == "insufficient"
+    assert comparison["missing"] == [measure]
+    assert "delta_per_work" not in comparison
+    groups = result["groups"]
+    assert sorted(g["coverage"][measure]["covered"] for g in groups) == [0, 1]
+    assert all(g["coverage"][measure]["total"] == 1 for g in groups)
+    if measure == "tokens":
+        assert result["totals"]["tokens_out"] is None
+        assert result["totals"]["cost_usd_measured"] == 2
+    if measure == "cost":
+        assert result["totals"]["cost_usd_measured"] is result["totals"]["cost_usd_estimated"] is None
+        assert result["totals"]["tokens_out"] == 40
+
+
+def test_comparison_uses_per_work_deltas_and_keeps_estimates_separate(matched):
+    with closing(sqlite3.connect(matched)) as db, db:
+        db.executescript("""
+            INSERT INTO feeder_items VALUES ('acme/widgets', '9', 9, 'merged', 0, 'low', 0);
+            INSERT INTO jobs SELECT 'peer', repo, '9', action, state, created_at, attempt,
+                json_set(detail, '$.prompt_cost.job_id', 'peer') FROM jobs WHERE id = 'retry';
+            INSERT INTO job_exposure VALUES ('peer', 'codex', 'gpt-5.5', 'high', 1);
+            INSERT INTO job_telemetry VALUES ('peer', NULL, 'codex', 300, 100, 30, 0, 1.25, 0);
+        """)
+    comparison, = eval_handoff_usage.collect(matched, PROJECT)["comparisons"]
+    assert comparison["claim"] == "comparable"
+    assert comparison["delta_per_work"] == {
+        "tokens_in_uncached": 140, "tokens_cached": 60, "tokens_out": 20,
+        "estimated_tokens": 10, "rendered_bytes": 41,
+        "cost_usd_measured": -0.25, "cost_usd_estimated": 0,
+    }
+    with closing(sqlite3.connect(matched)) as db, db:
+        db.execute("UPDATE job_telemetry SET cost_estimated = 1 WHERE job_id = 'peer'")
+    comparison, = eval_handoff_usage.collect(matched, PROJECT)["comparisons"]
+    assert comparison["claim"] == "insufficient"
+    assert comparison["missing"] == ["cost_basis"]
+
+
+@pytest.mark.parametrize(("form", "reason"), [("compact", "mixed_work"), (None, "unrecorded_work")])
+def test_inconsistent_work_cannot_support_a_savings_claim(matched, form, reason):
+    _add_build(matched, "again", "7", LAST, form)
+    result = eval_handoff_usage.collect(matched, PROJECT)
+    assert result["sequence_comparisons"] == []
+    comparison, = result["comparisons"]
+    assert comparison["claim"] == "insufficient"
+    assert reason in comparison["missing"]
+    assert "delta_per_work" not in comparison
+
+
+def test_partial_exposure_cannot_support_a_savings_claim(matched):
+    with closing(sqlite3.connect(matched)) as db, db:
+        db.execute("UPDATE job_exposure SET recorded_at = NULL WHERE job_id = 'first'")
+    result = eval_handoff_usage.collect(matched, PROJECT)
+    assert result["coverage"]["exposure"] == 1
+    assert result["comparisons"] == []
+    assert any(g["model"] == "unknown" for g in result["groups"])
+
+
+def test_output_excludes_text_identifiers_urls_paths_and_secrets(matched):
+    private = "private prompt /home/operator https://example.org ghp_" + "Z" * 32
+    with closing(sqlite3.connect(matched)) as db, db:
+        db.execute("UPDATE jobs SET detail = json_set(detail, '$.brief_text', ?)", (private,))
+        db.execute("UPDATE feeder_items SET risk = ?", (private,))
+        db.execute("UPDATE job_exposure SET model = 'private-user'")
+        db.execute("UPDATE jobs SET ticket_id = 'private-ticket' WHERE id = 'first'")
+        db.execute("UPDATE feeder_items SET ticket_id = 'private-ticket' WHERE ticket_id = '7'")
+    result = eval_handoff_usage.collect(matched, PROJECT, FIRST, LAST)
+    assert all(g["risk"] == g["model"] == "unknown" for g in result["groups"])
+    assert result["comparisons"] == []
+    text = json.dumps(result)
+    for marker in ("private", "/home", "https://", "ghp_", str(matched), PROJECT):
+        assert marker not in text
+
+
+def test_snapshot_and_pending_wal_are_never_overwritten(snapshot, tmp_path):
+    command = [sys.executable, str(SCRIPT), "--db", str(snapshot), "--project", PROJECT,
+               "--since", FIRST, "--until", LAST]
+    original = snapshot.read_bytes(), snapshot.stat().st_mtime_ns
+    alias = tmp_path / "alias.db"
+    alias.hardlink_to(snapshot)
+    refused = subprocess.run([*command, "--out", str(alias)], capture_output=True, text=True)
+    assert refused.returncode != 0
+    assert str(snapshot) not in refused.stderr
+    wal = Path(f"{snapshot}-wal")
+    wal.write_bytes(b"pending")
+    refused = subprocess.run(command, capture_output=True, text=True)
+    assert refused.returncode != 0 and "WAL" in refused.stderr
+    assert not refused.stdout and str(snapshot) not in refused.stderr
+    assert (snapshot.read_bytes(), snapshot.stat().st_mtime_ns) == original
+    assert wal.read_bytes() == b"pending"
+
+
+def test_reproduce_command_runs_on_an_operator_snapshot(snapshot, tmp_path):
+    result = eval_handoff_usage.collect(snapshot, PROJECT, FIRST, LAST)
+    help_text = subprocess.check_output([sys.executable, str(SCRIPT), "--help"], text=True)
+    assert "sqlite3" in help_text and ".backup" in help_text and "JSON" in help_text
+    command = result["reproduce"]
+    assert 'python3 scripts/handoff_usage.py --db "$SNAPSHOT" --project "$PROJECT"' in command
+    assert FIRST in command and LAST in command
+    out = tmp_path / "handoff-usage.json"
+    subprocess.run(command, shell=True, check=True, cwd=SCRIPT.parents[1],
+                   env={**os.environ, "SNAPSHOT": str(snapshot), "PROJECT": PROJECT, "OUT": str(out)})
+    assert json.loads(out.read_text()) == result
+
+
+def test_sequence_cost_counts_every_retry_and_requires_matching_coverage(matched):
+    with closing(sqlite3.connect(matched)) as db, db:
+        for job, original, usd in (("later1", "first", 0.25), ("later2", "retry", 0.5), ("later3", "retry", 0.75)):
+            db.execute("""
+                INSERT INTO jobs SELECT ?, repo, ticket_id, action, state, ?, 2,
+                    json_set(detail, '$.prompt_cost.job_id', ?) FROM jobs WHERE id = ?
+            """, (job, LAST, job, original))
+            db.execute("INSERT INTO job_exposure VALUES (?, 'codex', 'gpt-5.5', 'high', 1)", (job,))
+            db.execute("INSERT INTO job_telemetry VALUES (?, NULL, 'codex', 10, 0, 1, 0, ?, 0)", (job, usd))
+    result = eval_handoff_usage.collect(matched, PROJECT)
+    initial, later = result["comparisons"]
+    assert initial["delta_per_work"]["cost_usd_measured"] == -0.5
+    assert later["delta_per_work"]["cost_usd_measured"] == 1.0
+    sequence, = result["sequence_comparisons"]
+    assert sequence["delta_per_work"]["cost_usd_measured"] == 0.5
+    assert sequence["compact_work"] == sequence["legacy_work"] == 1
+    with closing(sqlite3.connect(matched)) as db, db:
+        db.execute("DELETE FROM job_telemetry WHERE job_id = 'later3'")
+    result = eval_handoff_usage.collect(matched, PROJECT)
+    sequence, = result["sequence_comparisons"]
+    assert sequence["claim"] == "insufficient" and "delta_per_work" not in sequence
+    later = next(g for g in result["groups"] if g["attempt"] == "later" and g["format"] == "compact")
+    assert later["coverage"]["tokens"] == {"covered": 1, "total": 2}
+    assert later["cost_usd_measured"] is None and later["cost_basis"] == "unknown"
+    with closing(sqlite3.connect(matched)) as db, db:
+        db.execute("DELETE FROM job_exposure WHERE job_id = 'later3'")
+    assert eval_handoff_usage.collect(matched, PROJECT)["sequence_comparisons"] == []
