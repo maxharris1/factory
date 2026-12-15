@@ -67,6 +67,7 @@ EXPECTED_JOURNEYS = frozenset({
     "dashboard-qa-lane",
     "dashboard-qa-run",
     "dashboard-ticket-run",
+    "dashboard-tickets-tree",
     "cli-scratch-db",
 })
 EXPECTED_PINNED = frozenset({
@@ -81,6 +82,7 @@ EXPECTED_PINNED = frozenset({
     "verify-factory/features/dashboard-qa-lane.md",
     "verify-factory/features/dashboard-qa-run.md",
     "verify-factory/features/dashboard-ticket-run.md",
+    "verify-factory/features/dashboard-tickets-tree.md",
 })
 
 

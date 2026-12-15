@@ -189,6 +189,14 @@ LONG_MODEL = "claude_sonnet_4_6_" * 8
 
 def _rich_report(tmp_path: Path) -> dict:
     snapshot = _distinct(_snapshot(tmp_path))
+    readiness = {
+        "version": 1, "repo": "demo/alpha", "items": [{"check": "browser", "status": "inapplicable"}],
+        "knowledge_gaps": ["proof-journey-" * 8],
+    }
+    snapshot["projects"] = [
+        {"repo": "demo/alpha", "tracker": "github", "readiness": readiness},
+        {"repo": "demo/beta", "tracker": "github"},
+    ]
     snapshot["harness_report"]["since_mix"]["rows"][0]["model"] = LONG_MODEL
     now = snapshot["generated_at_epoch"]
     return _shipping(snapshot, [now - 60, now - 86400 - 60, now - 5 * 86400])
@@ -3025,7 +3033,8 @@ REPORT = r"""
   return {
     tiles: [...document.querySelectorAll('#mc-rp-tiles .mc-rp-tile')].map(box),
     rows: [...document.querySelectorAll('.mc-rp > :not(.mc-rp-title)')].map(box),
-    panels: ['#mc-rp-tiles', '#mc-rp-outcomes', '.mc-rp-rounds', '.mc-rp-hands', '.mc-rp-tokens', '.mc-rp-shipped',
+    panels: ['#mc-rp-tiles', '#mc-rp-readiness', '#mc-rp-outcomes', '.mc-rp-rounds', '.mc-rp-hands',
+             '.mc-rp-tokens', '.mc-rp-shipped',
              '#mc-rp-models', '#mc-rp-digest', '#mc-rp-scorecard', '#mc-rp-measures'].map(one),
     table: [...document.querySelectorAll('.mc-rp-tr')].map(row => {
       const cells = [...row.children].filter(c => c.checkVisibility()).map(c => c.getBoundingClientRect());
@@ -3063,13 +3072,13 @@ def test_report_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
     page = _report_at(tmp_path, 1440)
     scroll = page["scroll"]
     tiles, rows, panels = page["tiles"], page["rows"], page["panels"]
-    tile_strip, outcomes, rounds, hands, tokens, shipped, models, digest, scorecard, measures = panels
+    tile_strip, readiness, outcomes, rounds, hands, tokens, shipped, models, digest, scorecard, measures = panels
     assert scroll == {"page": 0, "wider": []}
     assert page["model"] and len(page["table"]) == 3 + 2 + 1 + 1, page["table"]
     assert len(tiles) == 5 and len({tile[1] for tile in tiles}) == 1, tiles
     assert tiles[0][0] == 24 and tiles[-1][2] == 1440 - 24, tiles
     assert all(abs(left[2] + 12 - right[0]) <= 1 for left, right in zip(tiles, tiles[1:])), tiles
-    assert len(rows) == 8 and all(row[0] == 24 and row[2] == 1440 - 24 for row in rows), rows
+    assert len(rows) == 9 and all(row[0] == 24 and row[2] == 1440 - 24 for row in rows), rows
     assert all(abs(above[3] + 16 - below[1]) <= 1 for above, below in zip(rows, rows[1:])), rows
     usage = _artboard_row(1440 - 48, (3, 520, ARTBOARD_PAN_PAD), (2, 440, ARTBOARD_PAN_PAD))
     spend = _artboard_row(1440 - 48, (3, 560, ARTBOARD_PAN_PAD), (2, 400, ARTBOARD_PAN_PAD))
@@ -3078,7 +3087,7 @@ def test_report_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
         assert left[0] == 24 and left[1] == right[1] and abs(left[2] + 16 - right[0]) <= 1, (left, right)
         assert right[2] == 1440 - 24, right
         assert abs(left[0] + want[0] - left[2]) <= 1 and abs(right[2] - want[1] - right[0]) <= 1, (left, right, want)
-    for full in (tile_strip, outcomes, models, digest, scorecard, measures):
+    for full in (tile_strip, readiness, outcomes, models, digest, scorecard, measures):
         assert full[0] == 24 and full[2] == 1440 - 24, full
 
 
@@ -3219,3 +3228,165 @@ def test_long_titles_clip_at_two_lines_and_long_labels_end_with_an_ellipsis(tmp_
     assert seen["titleLines"] == 2 and seen["titleInside"], seen
     assert seen["idClipped"] and seen["idInside"], seen
     assert seen["dashed"] == "dashed", seen
+
+
+TREE_LINES_CHECK = r"""
+(() => {
+  const box = n => { const r = n.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top),
+    Math.round(r.width), Math.round(r.height)]; };
+  const tile = id => box(document.querySelector(`a.mc-tt-tile[data-ticket="maxharris1/factory#${id}"]`));
+  const pile = box(document.querySelector('button.mc-tt-pile[data-chain="maxharris1/factory#201"]'));
+  const lines = [...document.querySelectorAll('#mc-tt i.mc-tt-line')].map(n => {
+    const cs = getComputedStyle(n);
+    return {
+      kind: n.getAttribute('data-kind'),
+      box: box(n),
+      bg: cs.backgroundColor,
+      img: cs.backgroundImage,
+      anim: cs.animationName,
+      dur: cs.animationDuration,
+      timing: cs.animationTimingFunction,
+      dir: cs.animationDirection,
+      running: n.getAnimations().filter(a => a.playState === 'running').length,
+      hidden: n.getAttribute('aria-hidden'),
+    };
+  });
+  const arrows = [...document.querySelectorAll('#mc-tt i.mc-tt-arrow')].map(n => {
+    const cs = getComputedStyle(n);
+    return {
+      kind: n.getAttribute('data-kind'),
+      box: box(n),
+      color: cs.borderLeftColor,
+      hidden: n.getAttribute('aria-hidden'),
+    };
+  });
+  const legend = document.querySelector('#mc-tt .mc-tt-legend');
+  const samples = [...legend.querySelectorAll('i.mc-tt-sample')].map(n => {
+    const cs = getComputedStyle(n);
+    return {
+      kind: n.getAttribute('data-kind'),
+      box: box(n),
+      anim: cs.animationName,
+      running: n.getAnimations().filter(a => a.playState === 'running').length,
+      text: n.parentNode.textContent,
+    };
+  });
+  const tiles = [...document.querySelectorAll('#mc-tt a.mc-tt-tile, #mc-tt button.mc-tt-pile')].map(box);
+  const overlapsTile = lines.some(l => tiles.some(t =>
+    l.box[0] < t[0] + t[2] && l.box[0] + l.box[2] > t[0] &&
+    l.box[1] < t[1] + t[3] && l.box[1] + l.box[3] > t[1]
+  ));
+  const scrollRect = document.querySelector('#mc-tt .mc-tt-scroll').getBoundingClientRect();
+  const labelRect = document.querySelector('#mc-tt .mc-tt-label')?.getBoundingClientRect();
+  const viewLeft = labelRect ? Math.max(scrollRect.left, labelRect.right) : scrollRect.left;
+  const stickyBottom = [...document.querySelectorAll('.statusline, .mc-tabs')]
+    .filter(n => n.checkVisibility())
+    .map(n => n.getBoundingClientRect().top);
+  const viewBottom = Math.min(innerHeight, ...stickyBottom);
+  const allTiles = [...document.querySelectorAll('#mc-tt a.mc-tt-tile')];
+  const visibleTiles = allTiles.filter(n => {
+    const r = n.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    return cx > viewLeft && cx < Math.min(scrollRect.right, innerWidth) && cy > 0 && cy < viewBottom;
+  });
+  const tileOnTop = visibleTiles.length > 0 && visibleTiles.every(n => {
+    const r = n.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return hit && n.contains(hit);
+  }) && allTiles.every(n =>
+    Number(getComputedStyle(n).zIndex) >= 1
+  ) && [...document.querySelectorAll('#mc-tt i.mc-tt-line, #mc-tt i.mc-tt-arrow')].every(n =>
+    (Number(getComputedStyle(n).zIndex) || 0) < 1
+  );
+  return {
+    pile,
+    tiles: Object.fromEntries([203, 204, 205, 206, 207, 211, 212].map(id => [String(id), tile(id)])),
+    lines, arrows, samples, overlapsTile, tileOnTop,
+    legendText: legend.textContent,
+    legendWidth: Math.round(legend.getBoundingClientRect().width),
+    paneWidth: Math.round(document.getElementById('mc-tt').getBoundingClientRect().width),
+  };
+})()
+"""
+
+
+@pytest.mark.parametrize("reduced", [False, True], ids=["motion", "reduced"])
+def test_tree_lines_arrows_and_legend_motion(tmp_path: Path, reduced: bool) -> None:
+    with _chrome(tmp_path, overlay=json.loads(TREE_PACK.read_text()), reduced=reduced) as (chrome, site):
+        _open_tree(chrome, site)
+        seen = chrome.run(TREE_LINES_CHECK)
+    assert not seen["overlapsTile"] and seen["tileOnTop"], seen
+    assert len(seen["lines"]) == 8 and len(seen["arrows"]) == 3, seen
+    assert all(l["hidden"] == "true" for l in seen["lines"])
+    assert all(a["hidden"] == "true" and a["box"][2:] == [8, 10] for a in seen["arrows"]), seen["arrows"]
+
+    flow_lines = [l for l in seen["lines"] if l["kind"] == "flow"]
+    still_lines = [l for l in seen["lines"] if l["kind"] != "flow"]
+    assert len(flow_lines) == 2 and len(still_lines) == 6
+    assert all(l["anim"] == "none" and l["running"] == 0 for l in still_lines)
+    if reduced:
+        assert all(l["anim"] == "none" and l["running"] == 0 for l in flow_lines), flow_lines
+        assert all(s["anim"] == "none" and s["running"] == 0 for s in seen["samples"]), seen["samples"]
+    else:
+        assert all(l["anim"] == "mc-tt-fh" and l["dur"] == "0.8s" and l["running"] == 1 for l in flow_lines), flow_lines
+        flow_sample = next(s for s in seen["samples"] if s["kind"] == "flow")
+        assert flow_sample["anim"] == "mc-tt-fh" and flow_sample["running"] == 1, flow_sample
+
+    t = seen["tiles"]
+    arrow_targets = {(a["kind"], a["box"][0] + a["box"][2], a["box"][1] + 5) for a in seen["arrows"]}
+    assert arrow_targets == {
+        ("flow", t["205"][0], t["205"][1] + 44),
+        ("flow", t["212"][0], t["212"][1] + 44),
+        ("wait", t["206"][0], t["206"][1] + 44),
+    }
+    assert [(s["kind"], s["text"], s["box"][2:]) for s in seen["samples"]] == [
+        ("done", "the path already done", [28, 2]),
+        ("flow", "waiting for work in progress", [28, 2]),
+        ("wait", "waiting for something that is also waiting", [28, 2]),
+        ("leftover", "fixes a review left behind", [28, 2]),
+    ]
+    assert seen["legendWidth"] <= seen["paneWidth"]
+
+
+def test_tree_controls_scroll_and_lines_stay_under_tiles(tmp_path: Path) -> None:
+    with _chrome(tmp_path, overlay=json.loads(TREE_PACK.read_text())) as (chrome, site):
+        _open_tree(chrome, site)
+        chrome.run("document.querySelector('#mc-tt button[data-tt-back=\"more\"]').click(); true")
+        back1 = chrome.run(TREE_LINES_CHECK)
+        scrolled = chrome.run(r"""(() => {
+          const scroll = document.querySelector('#mc-tt .mc-tt-scroll');
+          const sr = scroll.getBoundingClientRect();
+          const label = document.querySelector('#mc-tt .mc-tt-label').getBoundingClientRect();
+          const t204 = document.querySelector('#mc-tt a.mc-tt-tile[data-ticket="maxharris1/factory#204"]').getBoundingClientRect();
+          return {
+            scrollLeft: scroll.scrollLeft,
+            docOverflow: document.documentElement.scrollWidth - innerWidth,
+            t204Inside: t204.left >= label.right && t204.right <= sr.right,
+            btns: [...document.querySelectorAll('#mc-tt .mc-tt-btn')].map(b => b.getAttribute('data-tt-back')),
+          };
+        })()""")
+        chrome.run("document.querySelector('#mc-tt button[data-tt-back=\"all\"]').click(); true")
+        back_all = chrome.run(r"""(() => ({
+          dayCols: document.querySelectorAll('#mc-tt .mc-tt-head[data-col^="day-"]').length,
+          piles: document.querySelectorAll('#mc-tt button.mc-tt-pile').length,
+          btns: [...document.querySelectorAll('#mc-tt .mc-tt-btn')].map(b => b.getAttribute('data-tt-back')),
+          cap: (() => {
+            const c = document.querySelector('#mc-tt i.mc-tt-cap');
+            if (!c) return null;
+            const r = c.getBoundingClientRect();
+            return [Math.round(r.width), Math.round(r.height), getComputedStyle(c).backgroundColor];
+          })(),
+          docOverflow: document.documentElement.scrollWidth - innerWidth,
+        }))()""")
+        chrome.run("document.querySelector('#mc-tt button[data-tt-back=\"fold\"]').click(); true")
+        chrome.run("document.querySelector('#mc-tt button.mc-tt-pile').click(); true")
+        via_pile = chrome.run(r"""(() => ({
+          hasToday: [...document.querySelectorAll('#mc-tt .mc-tt-head b')].some(b => b.textContent.endsWith('· today')),
+          docOverflow: document.documentElement.scrollWidth - innerWidth,
+        }))()""")
+    assert not back1["overlapsTile"] and back1["tileOnTop"], back1
+    assert scrolled["scrollLeft"] > 0 and scrolled["t204Inside"] and scrolled["docOverflow"] <= 0, scrolled
+    assert scrolled["btns"] == ["more", "all", "fold"], scrolled
+    assert back_all["dayCols"] == 3 and back_all["piles"] == 0 and back_all["btns"] == ["fold"], back_all
+    assert back_all["cap"] == [10, 10, "rgb(158, 206, 106)"] and back_all["docOverflow"] <= 0, back_all
+    assert via_pile["hasToday"] and via_pile["docOverflow"] <= 0, via_pile

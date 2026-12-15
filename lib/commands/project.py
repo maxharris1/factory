@@ -8,13 +8,13 @@ import re
 import sys
 import tempfile
 import types
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass
+from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass, replace
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal, NewType, Union, get_args, get_origin, get_type_hints
+from typing import Any, Literal, NamedTuple, NewType, Union, get_args, get_origin, get_type_hints
 
 import yaml
 
@@ -24,6 +24,7 @@ from lib.journeys import map_ids, skill_dir
 from lib.load import load_yaml
 from lib.markdown_fences import non_fenced_lines
 from lib.orch_yml import OrchConfig
+from lib import project_drift
 from lib.project_adoption import AdoptionReport, discover_project
 from lib.project_identity import (
     InvalidRepoError,
@@ -35,11 +36,12 @@ from lib.project_identity import (
 )
 from lib.project_manifest import ProjectManifest, TrustedSettings, import_registration, validate_manifest
 from lib.project_pilot import PilotApproval, PilotReport, PilotRun, assess_pilot
-from lib.project_profiles import PROFILES
+from lib.project_profiles import PROFILES, render_profile
 from lib.project_provision import (
     ProvisionApproval,
     ProvisionHaltError,
     ProvisionMarker,
+    ProvisionTracker,
     RemoteFile,
     RemoteRepo,
     StagedRegistration,
@@ -65,7 +67,24 @@ from lib.ticket_check_git import GitCheckoutError, git_tree_blobs, resolve_check
 
 SECTIONS = ("Vision", "Users", "Exclusions", "Proof journeys", "Open decisions")
 _NAMES = {name.casefold(): name for name in SECTIONS}
-_STALE_PLAN_KEYS = ("approval", "apply", "activation")
+
+
+class _Link(NamedTuple):
+    own: tuple[str, ...]
+    upstream: tuple[str, ...]
+
+
+_MANIFEST_SHA = ("manifest", "sha256")
+_PLAN_DIGEST = ("plan", "digest")
+_Stage = tuple[str, tuple[_Link, ...]]
+_STAGES: tuple[_Stage, ...] = (
+    ("plan", (_Link(("manifest_sha256",), _MANIFEST_SHA),)),
+    ("approval", (_Link(("digest",), _PLAN_DIGEST),)),
+    ("apply", (_Link(("digest",), _PLAN_DIGEST),)),
+    ("activation", (_Link(("plan_digest",), _PLAN_DIGEST), _Link(("manifest_sha256",), _MANIFEST_SHA))),
+)
+_REDO = {"plan": "plan", "approval": "apply", "apply": "apply", "activation": "activate"}
+_ABSENT = object()
 _DISCOVERY_MODES = {"init": CREATE, "adopt": ADOPT}
 _PLAN_NESTED_ITEMS: dict[str, type[Any]] = {
     "registration": RegistrationChange,
@@ -88,6 +107,8 @@ class _EvidenceInput:
     proofs: tuple[Proof, ...] = ()
     qa_runs: tuple[QaRun, ...] = ()
     pilot: _PilotInput | None = None
+    revision: str | None = None
+    recorded: date | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +122,8 @@ class _Assessment:
     pilot_head: str | None
     evidence_sha256: str
     factory_sha256: str | None
+    evidence: _EvidenceInput
+    drift: list[dict[str, Any]] | None = None
 
 
 class LocalTracker:
@@ -395,14 +418,93 @@ def _locked(directory: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def _save_progress(path: Path, text: str, *, expected: str | None = None) -> bool:
-    """Replace progress.json; with `expected`, only while it still holds that text."""
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def _save_progress(path: Path, text: str, *, expected: str | None) -> bool:
+    """Replace progress.json only while it still holds `expected`, or is still absent when that is None."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with _locked(path.parent):
-        if expected is not None and path.read_text(encoding="utf-8") != expected:
+        if _read_text(path) != expected:
             return False
         _write_atomic(path, text)
     return True
+
+
+def _at(value: object, path: tuple[str, ...], missing: object) -> object:
+    for key in path:
+        if not isinstance(value, dict) or key not in value:
+            return missing
+        value = value[key]
+    return value
+
+
+def _reconcile(progress: Mapping[str, Any], stages: tuple[_Stage, ...] = _STAGES) -> tuple[dict[str, Any], list[str]]:
+    kept = dict(progress)
+    dropped = []
+    for name, links in stages:
+        if name in kept and any(_at(kept[name], link.own, _ABSENT) != _at(kept, link.upstream, None) for link in links):
+            del kept[name]
+            dropped.append(name)
+    return kept, dropped
+
+
+def _report_stages(reused: list[str], dropped: list[str]) -> None:
+    if reused:
+        print(f"Reusing recorded {', '.join(reused)}", file=sys.stderr)
+    if dropped:
+        redo = ", ".join(dict.fromkeys(_REDO[name] for name in dropped))
+        print(f"Dropped stale {', '.join(dropped)} (re-run orch project {redo})", file=sys.stderr)
+
+
+def _planned_checkout(progress: Mapping[str, Any]) -> Path:
+    recorded = progress["plan"].get("checkout", _at(progress, ("discovery", "checkout"), None))
+    if not isinstance(recorded, str) or not recorded:
+        raise ProvisionHaltError("stale-plan")
+    return Path(recorded)
+
+
+def _replans_to(
+    progress: Mapping[str, Any],
+    manifest: ProjectManifest,
+    config: OrchConfig,
+    features_dir: Path | None,
+) -> bool:
+    try:
+        plan, request = _recorded_plan(progress)
+        checkout = _resolve_checkout(_planned_checkout(progress)) if plan.mode == ADOPT else None
+        trusted = _trusted(config, features_dir, checkout=checkout, data=progress["manifest"]["data"])
+        return preview(manifest, trusted, request, repo=plan.repo, checkout=checkout).digest == plan.digest
+    except (ValueError, GitCheckoutError):
+        return False
+
+
+def _save_carried(
+    path: Path,
+    progress: dict[str, Any],
+    command: str,
+    doing: str,
+    replans: Callable[[Mapping[str, Any]], bool],
+) -> dict[str, Any]:
+    raw = _read_text(path)
+    try:
+        prior = _parse_progress(path, raw) if raw is not None else {}
+    except ValueError:
+        prior = {}
+    candidate = progress | {name: prior[name] for name, _ in _STAGES if name in prior}
+    stale = []
+    if "plan" in candidate and not replans(candidate):
+        del candidate["plan"]
+        stale.append("plan")
+    kept, dropped = _reconcile(candidate)
+    if not _save_progress(path, json.dumps(kept, indent=2, sort_keys=True) + "\n", expected=raw):
+        raise ValueError(f"{path} changed while {doing}; run orch project {command} again")
+    _report_stages([name for name, _ in _STAGES if name in kept], [*stale, *dropped])
+    return kept
 
 
 def _format_adoption(report: AdoptionReport, path: Path) -> str:
@@ -461,10 +563,11 @@ def _init(args: argparse.Namespace) -> int:
             "record_sha256": sha256(record).hexdigest(),
         },
     }
-    text = json.dumps(progress, indent=2, sort_keys=True) + "\n"
-    _save_progress(path, text)
+    progress = _save_carried(
+        path, progress, "init", "initializing", lambda saved: _replans_to(saved, manifest, config, args.features_dir),
+    )
     if args.json:
-        print(text, end="")
+        print(json.dumps(progress, indent=2, sort_keys=True))
     else:
         print(f"Validated {manifest.project_id}. Saved progress to {path}")
     return 0
@@ -526,7 +629,9 @@ def _adopt(args: argparse.Namespace) -> int:
             "revision": report.revision,
         },
     }
-    _save_progress(path, json.dumps(progress, indent=2, sort_keys=True) + "\n")
+    progress = _save_carried(
+        path, progress, "adopt", "adopting", lambda saved: _replans_to(saved, manifest, config, args.features_dir),
+    )
     if args.json:
         print(json.dumps({"progress": progress, "report": asdict(report)}, indent=2, sort_keys=True))
     else:
@@ -541,6 +646,10 @@ def _load_progress(state: Path) -> dict[str, Any]:
 def _read_progress(state: Path) -> tuple[dict[str, Any], str]:
     progress_path = state / "progress.json"
     raw_progress = progress_path.read_text(encoding="utf-8")
+    return _parse_progress(progress_path, raw_progress), raw_progress
+
+
+def _parse_progress(progress_path: Path, raw_progress: str) -> dict[str, Any]:
     try:
         progress = json.loads(raw_progress)
     except json.JSONDecodeError as exc:
@@ -557,7 +666,7 @@ def _read_progress(state: Path) -> tuple[dict[str, Any], str]:
     discovery = progress.get("discovery")
     if discovery is not None and not isinstance(discovery, dict):
         raise ValueError(f"{progress_path}: invalid discovery record")
-    return progress, raw_progress
+    return progress
 
 
 def _recorded_plan(progress: Mapping[str, Any]) -> tuple[ProvisionPlan, ProvisionRequest]:
@@ -678,17 +787,128 @@ def _plan(args: argparse.Namespace) -> int:
         "dry_run": dry_run,
         "manifest_sha256": manifest_entry["sha256"],
     }
-    updated = dict(progress)
-    for key in _STALE_PLAN_KEYS:
-        updated.pop(key, None)
-    updated["plan"] = plan_record
+    if checkout is not None:
+        plan_record["checkout"] = str(checkout.resolve())
+    updated, dropped = _reconcile({**progress, "plan": plan_record}, _STAGES[1:])
     if not _save_progress(path, json.dumps(updated, indent=2, sort_keys=True) + "\n", expected=raw_progress):
         raise ValueError(f"{path} changed while planning; run orch project plan again")
+    previous = progress.get("plan")
+    same = isinstance(previous, dict) and previous.get("digest") == provision_plan.digest
+    reused = [f"plan {provision_plan.digest[:12]}"] if same else []
+    _report_stages([*reused, *(name for name, _ in _STAGES[1:] if name in updated)], dropped)
     if args.json:
         print(json.dumps(plan_record, indent=2, sort_keys=True))
     else:
         print(dry_run, end="")
     return 0
+
+
+class _CountingTracker:
+    def __init__(self, inner: ProvisionTracker) -> None:
+        self._inner = inner
+        self.writes = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def create_repo(self, repo: str, visibility: str, marker: ProvisionMarker) -> RemoteRepo:
+        self.writes += 1
+        return self._inner.create_repo(repo, visibility, marker)
+
+    def create_branch(self, repo: str, branch: str) -> None:
+        self.writes += 1
+        self._inner.create_branch(repo, branch)
+
+    def create_file(self, repo: str, branch: str, path: str, content: bytes, executable: bool) -> bool:
+        self.writes += 1
+        return self._inner.create_file(repo, branch, path, content, executable)
+
+    def create_label(self, repo: str, label: str) -> None:
+        self.writes += 1
+        self._inner.create_label(repo, label)
+
+    def stage_registration(self, registration: StagedRegistration) -> None:
+        self.writes += 1
+        self._inner.stage_registration(registration)
+
+
+def _verify_adopt_plan(
+    plan: ProvisionPlan,
+    manifest: ProjectManifest,
+    trusted: TrustedSettings,
+    request: ProvisionRequest,
+    approval: ProvisionApproval,
+    checkout: Path,
+) -> None:
+    if (
+        approval.digest != plan.digest
+        or approval.approver.casefold() not in {login.casefold() for login in trusted.reviewers}
+    ):
+        raise ProvisionHaltError("unapproved")
+    if not plan.ready:
+        raise ProvisionHaltError("blocked")
+    try:
+        current = preview(manifest, trusted, request, repo=plan.repo, checkout=checkout)
+    except ValueError as exc:
+        raise ProvisionHaltError("stale-plan") from exc
+    if current.digest != plan.digest:
+        raise ProvisionHaltError("stale-plan")
+    if current != plan:
+        raise ProvisionHaltError("plan-mismatch")
+
+
+def _remaining(
+    plan: ProvisionPlan, tracker: ProvisionTracker | None = None, *, wanted: Mapping[str, RemoteFile] | None = None,
+) -> list[str]:
+    if plan.mode == ADOPT:
+        return [f"{op.kind}: {op.target}" for op in plan.operations]
+    assert tracker is not None
+    repo, branch = plan.repo, plan.branch
+    remote = tracker.get_repo(repo)
+    marker = remote.marker if remote else None
+    if marker is not None and marker.plan_digest != plan.digest:
+        marker = None
+    steps = []
+    if marker is None:
+        steps.append(f"create-repository {repo}")
+    has_branch = marker is not None and tracker.branch_exists(repo, branch)
+    if not has_branch:
+        steps.append(f"create-branch {branch}")
+    for item in plan.files:
+        if item.action != "add":
+            continue
+        actual = tracker.get_file(repo, branch, item.path) if has_branch else None
+        if actual is None or (wanted is not None and actual != wanted[item.path]):
+            steps.append(f"seed-file {item.path}")
+    for label in plan.labels:
+        if marker is None or not tracker.has_label(repo, label):
+            steps.append(f"ensure-label {label}")
+    if marker is None or tracker.get_staged_registration(repo) != StagedRegistration(
+        repo, marker.project_id, plan.digest, plan.registration,
+    ):
+        steps.append(f"stage-registration {repo}")
+    return steps
+
+
+def _format_apply(record: Mapping[str, Any], path: Path, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(record, indent=2, sort_keys=True))
+        return
+    if record["mode"] == ADOPT:
+        summary = f"Adopt apply for {record['repo']} ({record['branch']}). No remote or checkout writes"
+    elif record["halt"] is None:
+        labels = ", ".join(record["labels"]) or "none"
+        summary = (
+            f"Rehearsed {record['repo']}: {len(record['seeded'])} files on {record['branch']}, "
+            f"labels {labels}, in {record['rehearse']}"
+        )
+    else:
+        summary = f"Partial apply of {record['repo']} in {record['rehearse']}"
+    print(f"{summary}. Saved progress to {path}")
+    for title, entries in (("Host-only tasks", record["host_tasks"]), ("remaining", record["remaining"])):
+        print(f"{title}:" if entries else f"{title}: none")
+        for entry in entries:
+            print(f"- {entry}")
 
 
 def _apply(args: argparse.Namespace) -> int:
@@ -700,17 +920,26 @@ def _apply(args: argparse.Namespace) -> int:
 
 
 def _apply_locked(args: argparse.Namespace) -> int:
-    progress = _load_progress(args.state)
+    progress, raw_progress = _read_progress(args.state)
     plan, request = _recorded_plan(progress)
     manifest_entry = progress["manifest"]
+    tracker = None
+    halt = None
     try:
         record = progress["plan"]
         if record.get("digest") != plan.digest or record.get("manifest_sha256") != manifest_entry["sha256"]:
             raise ProvisionHaltError("stale-plan")
-        if plan.mode != CREATE:
+        if plan.mode not in (CREATE, ADOPT):
             raise ProvisionHaltError("unsupported-mode")
-        trusted = _trusted(common._runtime_config(args.orch), args.features_dir)
-        result = validate_manifest(manifest_entry["data"], trusted)
+        checkout_path = checkout = None
+        if plan.mode == ADOPT:
+            if request.mode != ADOPT:
+                raise ProvisionHaltError("stale-plan")
+            checkout_path = _planned_checkout(progress)
+            checkout = _resolve_checkout(checkout_path)
+        data = manifest_entry["data"]
+        trusted = _trusted(common._runtime_config(args.orch), args.features_dir, checkout=checkout, data=data)
+        result = validate_manifest(data, trusted)
         if result.findings:
             print(*(f"{f.field} {f.code}: {f.message}" for f in result.findings), sep="\n", file=sys.stderr)
             return 1
@@ -719,35 +948,61 @@ def _apply_locked(args: argparse.Namespace) -> int:
         path = _guard_state(
             args.state,
             inputs=(args.orch,),
-            directories=((args.rehearse, "the rehearsal directory"), (args.features_dir, "the feature map")),
+            directories=(
+                (args.rehearse, "the rehearsal directory"),
+                (args.features_dir, "the feature map"),
+                (checkout_path, "the checkout"),
+                (checkout, "the checkout"),
+            ),
         )
         approval = ProvisionApproval(args.approver, args.digest)
-        outcome = apply_plan(plan, manifest, trusted, request, approval, LocalTracker(args.rehearse))
-        apply_record = {
-            "rehearse": str(args.rehearse.resolve()),
-            "repo": plan.repo,
-            "repo_id": outcome.repo_id,
-            "branch": outcome.branch,
-            "seeded": list(outcome.seeded),
-            "labels": list(outcome.labels),
-            "registration": asdict(outcome.registration),
-            "digest": plan.digest,
-        }
-        updated = {**progress, "approval": asdict(approval), "apply": apply_record}
-        _write_atomic(path, json.dumps(updated, indent=2, sort_keys=True) + "\n")
+        if checkout is not None:
+            _verify_adopt_plan(plan, manifest, trusted, request, approval, checkout)
+        else:
+            tracker = _CountingTracker(LocalTracker(args.rehearse))
+            outcome = apply_plan(plan, manifest, trusted, request, approval, tracker)
     except ProvisionHaltError as exc:
         print(f"orch project apply: halted: {exc.code}", file=sys.stderr)
-        return 1
+        if tracker is None or not tracker.writes:
+            return 1
+        halt = exc.code
+    except (OSError, ValueError) as exc:
+        if tracker is None or not tracker.writes:
+            raise
+        halt = "tracker-error"
+        print(f"orch project apply: halted: {halt}: {exc}", file=sys.stderr)
 
-    if args.json:
-        print(json.dumps(apply_record, indent=2, sort_keys=True))
-    else:
-        labels = ", ".join(outcome.labels) or "none"
-        print(
-            f"Rehearsed {plan.repo}: {len(outcome.seeded)} files on {outcome.branch}, labels {labels}, "
-            f"in {apply_record['rehearse']}. Saved progress to {path}"
+    apply_record: dict[str, Any] = {
+        "mode": plan.mode,
+        "rehearse": str(args.rehearse.resolve()),
+        "repo": plan.repo,
+        "branch": plan.branch,
+        "digest": plan.digest,
+        "host_tasks": list(plan.host_tasks),
+        "halt": halt,
+    }
+    if plan.mode == ADOPT:
+        apply_record.update(revision=plan.revision, remaining=_remaining(plan))
+    elif halt is None:
+        apply_record.update(
+            repo_id=outcome.repo_id,
+            seeded=list(outcome.seeded),
+            labels=list(outcome.labels),
+            registration=asdict(outcome.registration),
+            remaining=[],
         )
-    return 0
+    else:
+        wanted = {
+            item.path: RemoteFile(item.text.encode(), item.executable)
+            for item in render_profile(manifest, request.profile, plan.repo)
+        }
+        apply_record["remaining"] = _remaining(plan, tracker, wanted=wanted)
+    updated = {**progress, "approval": asdict(approval), "apply": apply_record}
+    text = json.dumps(updated, indent=2, sort_keys=True) + "\n"
+    if text != raw_progress:
+        _write_atomic(path, text)
+    _format_apply(apply_record, path, as_json=args.json)
+    return 0 if halt is None and not apply_record["remaining"] else 1
 
 
 def _coerce(hint: Any, raw: object, where: str) -> Any:
@@ -842,7 +1097,109 @@ def _assessment(args: argparse.Namespace) -> _Assessment | None:
         pilot_head=run.head,
         evidence_sha256=evidence_sha256,
         factory_sha256=factory_sha256,
+        evidence=evidence,
     )
+
+
+def _drift_target(
+    data: object, evidence: _EvidenceInput, checkout: Path, trusted: TrustedSettings
+) -> project_drift.Target:
+    project, trusted_ref = _at(data, ("project", "id"), None), _at(data, ("trusted_ref",), None)
+    verify, journeys = _at(data, ("verification", "verify"), None), _at(data, ("verification", "journeys"), [])
+    repos = _at(data, ("repos",), [])
+    if not (
+        isinstance(project, str) and isinstance(trusted_ref, str) and isinstance(verify, str | None)
+        and isinstance(journeys, list) and isinstance(repos, list)
+    ):
+        raise ValueError("recorded manifest lacks a project id, trusted_ref, repos or verification")
+    registered = tuple(
+        (repo, registration.factory_ref)
+        for entry in repos
+        if isinstance(repo := _at(entry, ("repo",), None), str)
+        and (registration := trusted.registration(repo)) is not None
+    )
+    return project_drift.Target(
+        project=project,
+        checkout=checkout,
+        trusted_ref=trusted_ref,
+        verify=verify,
+        journeys=tuple(str(journey) for journey in journeys),
+        registered_refs=registered,
+        tested_revision=evidence.revision,
+        evidence_recorded=evidence.recorded,
+    )
+
+
+def _load_ledger(path: Path) -> dict[str, Any]:
+    text = _read_text(path)
+    if text is None:
+        return project_drift.empty_ledger()
+    try:
+        ledger = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: invalid JSON: {exc.msg}") from exc
+    if not isinstance(ledger, dict) or ledger.get("version") != project_drift.LEDGER_VERSION:
+        raise ValueError(f"{path}: expected a version {project_drift.LEDGER_VERSION} drift ledger")
+    return ledger
+
+
+def _scan_drift(observations: list[project_drift.Observation], args: argparse.Namespace) -> list[dict[str, Any]]:
+    at = _parse_as_of(args.as_of).isoformat()
+    if args.ledger is None:
+        ledger = project_drift.record(project_drift.empty_ledger(), observations, at=at)
+    else:
+        args.ledger.parent.mkdir(parents=True, exist_ok=True)
+        with _locked(args.ledger.parent):
+            ledger = project_drift.record(_load_ledger(args.ledger), observations, at=at)
+            _write_atomic(args.ledger, json.dumps(ledger, indent=2, sort_keys=True) + "\n")
+    projects = {observation.project for observation in observations}
+    return [item for item in project_drift.current(ledger) if item["project"] in projects]
+
+
+def _drift_lines(incidents: list[dict[str, Any]]) -> list[str]:
+    lines = [f"Drift: {len(incidents)} current finding(s)"]
+    lines.extend(
+        f"  {item['project']} {item['kind']} {item['subject']}: {item['detail']}"
+        f" [{item['id']}, since {item['opened']['at']}]"
+        for item in incidents
+    )
+    return lines
+
+
+def _load_targets(path: Path) -> list[dict[str, Path]]:
+    data = load_yaml(path.read_text(encoding="utf-8"))
+    entries = data.get("projects") if isinstance(data, Mapping) else None
+    if not isinstance(entries, list):
+        raise ValueError(f"{path}: expected a projects list")
+    targets = []
+    keys = ("state", "evidence", "checkout")
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, Mapping) or not all(isinstance(entry.get(k), str) for k in keys):
+            raise ValueError(f"{path}: projects[{i}] needs state, evidence and checkout paths")
+        targets.append({k: path.parent / entry[k] for k in keys})
+    return targets
+
+
+def _observe_entry(entry: Mapping[str, Path], trusted: TrustedSettings, as_of: date) -> project_drift.Observation:
+    try:
+        progress = _load_progress(entry["state"])
+        evidence = _load_evidence(entry["evidence"])[0]
+        target = _drift_target(progress["manifest"]["data"], evidence, entry["checkout"], trusted)
+    except (OSError, ValueError) as exc:
+        return project_drift.unreachable(str(entry["state"]), str(exc))
+    return project_drift.observe(target, as_of)
+
+
+def _drift(args: argparse.Namespace) -> int:
+    trusted = _trusted(common._runtime_config(args.orch), None)
+    as_of = _parse_as_of(args.as_of)
+    observations = [_observe_entry(entry, trusted, as_of) for entry in _load_targets(args.targets)]
+    incidents = _scan_drift(observations, args)
+    if args.json:
+        print(json.dumps({"current": incidents}, indent=2, sort_keys=True))
+    else:
+        print("\n".join(_drift_lines(incidents)))
+    return 1 if incidents else 0
 
 
 def _line(name: str, status: str, detail: str, links: tuple[str, ...]) -> str:
@@ -870,6 +1227,8 @@ def _format_doctor(found: _Assessment) -> str:
     lines.append(f"resume from {report.resume_from or 'none'}")
     lines.append(f"recommend activation: {'yes' if report.recommend_activation(readiness) else 'no'}")
     lines.append("operator approval required")
+    if found.drift is not None:
+        lines.extend(_drift_lines(found.drift))
     return "\n".join(lines) + "\n"
 
 
@@ -890,6 +1249,7 @@ def _doctor_payload(found: _Assessment) -> dict[str, Any]:
         "operator_approval_required": True,
         "evidence_sha256": found.evidence_sha256,
         "factory_sha256": found.factory_sha256,
+        **({"drift": found.drift} if found.drift is not None else {}),
     }
 
 
@@ -904,8 +1264,11 @@ def _doctor(args: argparse.Namespace) -> int:
     found = _assessment(args)
     if found is None:
         return 1
+    if args.checkout is not None:
+        target = _drift_target(found.progress["manifest"]["data"], found.evidence, args.checkout, found.trusted)
+        found = replace(found, drift=_scan_drift([project_drift.observe(target, _parse_as_of(args.as_of))], args))
     _print_doctor(found, as_json=args.json)
-    return 0 if found.report.recommend_activation(found.readiness) else 1
+    return 0 if found.report.recommend_activation(found.readiness) and not found.drift else 1
 
 
 def _activate(args: argparse.Namespace) -> int:
@@ -1020,7 +1383,18 @@ def project_command(argv: list[str]) -> int:
         command.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
         command.add_argument("--features-dir", type=Path)
         command.add_argument("--json", action="store_true")
+    doctor.add_argument("--checkout", type=Path)
+    doctor.add_argument("--ledger", type=Path)
+    doctor.add_argument("--as-of")
     doctor.set_defaults(handler=_doctor)
+
+    drift = subparsers.add_parser("drift", allow_abbrev=False)
+    drift.add_argument("--targets", type=Path, required=True)
+    drift.add_argument("--ledger", type=Path)
+    drift.add_argument("--as-of")
+    drift.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    drift.add_argument("--json", action="store_true")
+    drift.set_defaults(handler=_drift)
     activate.add_argument("--authorize", action="store_true")
     activate.add_argument("--actor", metavar="LOGIN")
     activate.set_defaults(handler=_activate)

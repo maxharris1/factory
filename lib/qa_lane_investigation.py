@@ -1,0 +1,479 @@
+"""Read-only investigation after a lane's mandatory result (#5792, #5789, #5785)."""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import stat
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Protocol
+
+from lib import qa_capabilities as caps
+from lib import qa_charter, qa_exploration, qa_fixture_db
+from lib.brief.qa import Scenario as LaneScenario
+from lib.factory_md import QaConfig
+from lib.qa_charter import Capture, Probe
+from lib.qa_exploration import Observation
+from lib.qa_fixture_db import LaneHandle
+from lib.qa_lane_measure import LaneBinding, LaneMeasurement, LaneTarget, gate_exploration, loopback_origin
+from lib.qa_storage import RESULT_CAP, RESULT_NAME
+
+_RESULT_STATUSES = frozenset({"PASS", "ISSUES", "BLOCKED"})
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+_WRITE_PROBES = frozenset(probe.id for probe in qa_charter.CATALOG if probe.writes)
+_SELECTION = "selection-rapid-switch"
+ProbeRunner = Callable[[Probe, Path, float], Observation]
+
+
+@dataclass(frozen=True)
+class InvestigationRequest:
+    lane_no: int
+    kind: str
+    binding: LaneBinding
+    measurement: LaneMeasurement
+    qa: QaConfig
+    exploration: qa_exploration.Config | None
+    scenarios: tuple[LaneScenario, ...]
+    work_dir: Path
+    lane_deadline: float
+    target: LaneTarget
+    url: str
+    requested: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if type(self.lane_no) is not int or self.lane_no < 1:
+            raise ValueError("lane_no must be a positive integer")
+        if not isinstance(self.work_dir, Path):
+            raise ValueError("work_dir must be a Path")
+        if isinstance(self.lane_deadline, bool) or not isinstance(self.lane_deadline, (int, float)):
+            raise ValueError("lane_deadline must be a time.monotonic() reading")
+        if not isinstance(self.target, LaneTarget):
+            raise ValueError("target must be a LaneTarget")
+        if type(self.url) is not str:
+            raise ValueError("url must be a string")
+        if not isinstance(self.requested, tuple) or not all(type(item) is str for item in self.requested):
+            raise ValueError("requested must be a tuple of strings")
+
+
+@dataclass(frozen=True)
+class Declined:
+    reason: str
+
+
+@dataclass(frozen=True)
+class Eligible:
+    offer: qa_exploration.Offer
+    probes: tuple[Probe, ...]
+
+
+class RestoreFn(Protocol):
+    def __call__(self, handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> None: ...
+
+
+class ReadbackCheck(Protocol):
+    def __call__(self, handle: LaneHandle, *, env: Mapping[str, str] | None = None) -> bool: ...
+
+
+@dataclass(frozen=True)
+class ResetReport:
+    attempted: bool
+    command: str
+    exit_code: int
+    verified: bool
+    detail: str
+    evidence: Mapping[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class Investigated:
+    exploration: qa_exploration.Exploration | qa_exploration.Refused
+    actions: int
+    reset: ResetReport
+    cleanup_ran: bool = True
+    cleanup_error: str | None = None
+
+
+def _read_result(path: Path) -> object | Declined:
+    try:
+        fd = os.open(path, _READ_FLAGS)
+    except OSError:
+        return Declined("no mandatory result")
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return Declined("no mandatory result")
+        if info.st_size > RESULT_CAP:
+            return Declined("malformed mandatory result")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(RESULT_CAP + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > RESULT_CAP:
+        return Declined("malformed mandatory result")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return Declined("malformed mandatory result")
+
+
+def _check_result(request: InvestigationRequest) -> Declined | None:
+    data = _read_result(request.work_dir / RESULT_NAME)
+    if isinstance(data, Declined):
+        return data
+    if not isinstance(data, Mapping):
+        return Declined("malformed mandatory result")
+    status, scenarios = data.get("status"), data.get("scenarios")
+    if (
+        type(status) is not str
+        or status not in _RESULT_STATUSES
+        or not isinstance(scenarios, list)
+        or not scenarios
+        or not all(isinstance(item, Mapping) for item in scenarios)
+    ):
+        return Declined("malformed mandatory result")
+    lane = data.get("lane")
+    if data.get("run_id") != request.binding.run_id or type(lane) is not int or lane != request.lane_no:
+        return Declined("mandatory result is for another run or lane")
+    if data.get("commit") != request.binding.revision:
+        return Declined("mandatory result is for another head")
+    return None
+
+
+def _remaining(deadline: float, clock: Callable[[], float]) -> float | None:
+    now = clock()
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return None
+    return deadline - now
+
+
+def _check_isolated_reset(
+    binding: LaneBinding, target: LaneTarget, measurement: LaneMeasurement
+) -> Declined | None:
+    handle = target.handle
+    if handle is None:
+        return Declined("no fixture handle")
+    if target.baseline is None:
+        return Declined("no claim-time baseline")
+    if (handle.lane, handle.run_id) != (binding.lane, binding.run_id) or (
+        os.path.realpath(handle.root) != os.path.realpath(binding.owner.root)
+    ):
+        return Declined("fixture handle belongs to another lane or run")
+    manifest = measurement.manifest
+    if manifest is None or manifest.scratch is None or (
+        os.path.realpath(handle.db) not in {os.path.realpath(path) for path in manifest.scratch.paths}
+    ):
+        return Declined("fixture handle does not match the measured database")
+    measured_baseline = measurement.measured_baseline
+    if measured_baseline is None:
+        return Declined("no measured baseline")
+    if qa_fixture_db.compare(measured_baseline, target.baseline):
+        return Declined("claim-time baseline does not match the measured baseline")
+    observations = measurement.observations
+    expected_tables = {
+        name: {"before_rows": stat.rows, "after_rows": stat.rows, "changed": False}
+        for name, stat in measured_baseline.items()
+    }
+    if (
+        observations is None
+        or not observations.data
+        or any(
+            record.get("lane") != binding.lane
+            or record.get("run_id") != binding.run_id
+            or record.get("tables") != expected_tables
+            for record in observations.data
+        )
+    ):
+        return Declined("claim-time baseline does not match the measured baseline")
+    try:
+        snapshot_stats = qa_fixture_db.snapshot_aggregate(handle, env=target.env)
+    except Exception as exc:
+        return Declined(f"fixture isolation refused ({type(exc).__name__})")
+    if snapshot_stats is None:
+        return Declined("no fixture baseline snapshot")
+    if qa_fixture_db.compare(measured_baseline, snapshot_stats):
+        return Declined("fixture baseline snapshot does not match claim-time baseline")
+    return None
+
+
+def _check_target_origin(url: str, target: LaneTarget, measurement: LaneMeasurement) -> Declined | None:
+    app_measured = any(
+        item.capability == caps.APP_SERVICES and item.status == caps.MEASURED for item in measurement.measured
+    )
+    measured = (
+        None
+        if not app_measured or measurement.measured_origin is None
+        else loopback_origin(measurement.measured_origin)
+    )
+    if measured is None or target.base_url is None:
+        return Declined("no measured lane origin")
+    target_origin = loopback_origin(target.base_url)
+    if target_origin is None:
+        return Declined("target is not loopback http")
+    requested = loopback_origin(url)
+    if requested is None:
+        return Declined("target is not loopback http")
+    if target_origin != measured or requested != measured:
+        return Declined("target is not the measured lane origin")
+    return None
+
+
+def _select_probes(offer: qa_exploration.Offer, requested: tuple[str, ...]) -> tuple[Probe, ...] | Declined:
+    offered = tuple(dict.fromkeys(probe for item in offer.charters for probe in item.probes if not probe.writes))
+    offered_ids = {probe.id for probe in offered}
+    for probe_id in requested:
+        if probe_id in _WRITE_PROBES:
+            return Declined(f"write probe refused: {probe_id}")
+        if probe_id not in offered_ids:
+            return Declined(f"probe outside the charter: {probe_id}")
+    if not offered:
+        return Declined("no runnable probe")
+    if not requested:
+        return offered
+    wanted = set(requested)
+    return tuple(probe for probe in offered if probe.id in wanted)
+
+
+def check_eligibility(
+    request: InvestigationRequest, *, clock: Callable[[], float] = time.monotonic
+) -> Eligible | Declined:
+    found = request.exploration
+    if found is None:
+        return Declined("not requested")
+    if found.action != "read":
+        return Declined("write exploration refused: the lane is read-only")
+
+    refused = _check_result(request)
+    if refused is not None:
+        return refused
+
+    gated = gate_exploration(
+        request.measurement, request.binding, found, request.scenarios, request.qa, kind=request.kind
+    )
+    if isinstance(gated, qa_exploration.Unavailable):
+        return Declined(gated.reason)
+
+    remaining = _remaining(request.lane_deadline, clock)
+    if remaining is None or not qa_exploration.has_handover_reserve(remaining, gated.minutes):
+        return Declined("too little lane time for the budget and Hand-over")
+
+    refused = _check_isolated_reset(request.binding, request.target, request.measurement)
+    if refused is not None:
+        return refused
+
+    refused = _check_target_origin(request.url, request.target, request.measurement)
+    if refused is not None:
+        return refused
+
+    probes = _select_probes(gated, request.requested)
+    if isinstance(probes, Declined):
+        return probes
+    return Eligible(offer=gated, probes=probes)
+
+
+def _write_json(path: Path, data: object) -> None:
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        tmp = f".{path.name}.{secrets.token_hex(8)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(data, stream)
+            os.replace(tmp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        except Exception:
+            os.unlink(tmp, dir_fd=directory)
+            raise
+    finally:
+        os.close(directory)
+
+
+class SelectionSession(Protocol):
+    def select(self, row: str) -> None:
+        """Request a row without waiting for its details to load."""
+        ...
+
+    def wait_settled(self, deadline: float) -> None: ...
+    def refresh(self) -> None: ...
+    def snapshot(self) -> tuple[str, str]:
+        """Return the selected row and the identity shown in its detail panel."""
+        ...
+
+
+def evaluate_selection_captures(captures: tuple[Capture, ...], exploration_dir: Path) -> Observation:
+    settled, refreshed = captures
+    artifact = f"{_SELECTION}.json"
+    _write_json(exploration_dir / artifact, [asdict(c) for c in captures])
+    contrary = "\n".join(
+        f"previous={c.previous} requested={c.requested} selected={c.selected} shown={c.shown}"
+        for c in qa_charter.contradictions(captures)
+    )
+    return Observation(
+        probe=_SELECTION,
+        steps=(f"Select {settled.previous}", f"Immediately select {settled.requested}", "Wait for details", "Refresh"),
+        observed=(
+            f"settled selected={settled.selected} shown={settled.shown}\n"
+            f"refreshed selected={refreshed.selected} shown={refreshed.shown}"
+        ),
+        counterevidence=contrary or None,
+        artifacts=(f"exploration/{artifact}",),
+    )
+
+
+def drive_selection_rapid_switch(
+    session: SelectionSession, first: str, second: str, *, exploration_dir: Path, deadline: float
+) -> Observation:
+    session.select(first)
+    session.select(second)
+    session.wait_settled(deadline)
+    settled = Capture(first, second, *session.snapshot())
+    session.refresh()
+    refreshed = Capture(first, second, *session.snapshot())
+    return evaluate_selection_captures((settled, refreshed), exploration_dir)
+
+
+def _valid_artifact(work_dir: Path, name: str) -> bool:
+    if not name.startswith("exploration/") or "\\" in name or "\x00" in name or name == qa_exploration.RECORD:
+        return False
+    path = work_dir
+    for part in name.split("/"):
+        if part in ("", ".", ".."):
+            return False
+        path = path / part
+        if path.is_symlink():
+            return False
+    info = path.stat()
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _reset_and_verify(
+    request: InvestigationRequest, command: str, restore: RestoreFn, readback_check: ReadbackCheck | None
+) -> ResetReport:
+    handle, env = request.target.handle, request.target.env
+    baseline = request.measurement.measured_baseline
+    assert handle is not None and baseline is not None
+    try:
+        restore(handle, env=env)
+    except Exception as exc:
+        return ResetReport(True, command, 1, False, f"fixture reset failed ({type(exc).__name__})")
+
+    try:
+        after = qa_fixture_db.aggregate(handle, env=env)
+        evidence = qa_fixture_db.evidence(handle, baseline, after)
+        qa_fixture_db.check_record(evidence)
+        changed = qa_fixture_db.compare(baseline, after)
+    except Exception as exc:
+        return ResetReport(True, command, 0, False, f"reset readback failed ({type(exc).__name__})")
+
+    if changed:
+        detail = f"reset left {len(changed)} table{'s' if len(changed) != 1 else ''} changed"
+        return ResetReport(True, command, 0, False, detail, evidence)
+    if readback_check is not None:
+        try:
+            ok = readback_check(handle, env=env)
+        except Exception as exc:
+            return ResetReport(True, command, 0, False, f"readback check failed ({type(exc).__name__})", evidence)
+        if ok is not True:
+            return ResetReport(True, command, 0, False, "readback check did not confirm reset", evidence)
+
+    detail = f"reset restored {len(after)} table{'s' if len(after) != 1 else ''} to claim baseline"
+    return ResetReport(True, command, 0, True, detail, evidence)
+
+
+def investigate(
+    request: InvestigationRequest,
+    runners: Mapping[str, ProbeRunner],
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    cleanup: Callable[[], None] | None = None,
+    restore: RestoreFn | None = qa_fixture_db.restore,
+    readback_check: ReadbackCheck | None = None,
+) -> Investigated | Declined:
+    """Each runner spends one attempt and must bound its I/O by the supplied monotonic deadline."""
+    eligible = check_eligibility(request, clock=clock)
+    if isinstance(eligible, Declined):
+        return eligible
+    if not callable(restore):
+        return Declined("no fixture reset runner")
+
+    record = request.work_dir / qa_exploration.RECORD
+    try:
+        record.parent.mkdir(exist_ok=True)
+    except OSError:
+        return Declined("cannot create exploration directory")
+    if record.parent.is_symlink():
+        return Declined("symlinked exploration directory")
+
+    offer = eligible.offer
+    start = end = clock()
+    started_at = datetime.now(UTC)
+    deadline = min(start + offer.minutes * 60, request.lane_deadline - qa_exploration.HANDOVER_MARGIN_MINUTES * 60)
+    actions = 0
+    observations = []
+    stopped = "charter-done"
+    cleanup_error = None
+    try:
+        for probe in eligible.probes:
+            run = runners.get(probe.id)
+            if run is None:
+                continue
+            if actions >= offer.actions:
+                stopped = "action-budget"
+                break
+            if clock() >= deadline:
+                stopped = "time-budget"
+                break
+            actions += 1
+            try:
+                outcome = run(probe, record.parent, deadline)
+                if outcome.probe != probe.id or not all(
+                    _valid_artifact(request.work_dir, path) for path in outcome.artifacts
+                ):
+                    stopped = "probe-error"
+                    break
+                observations.append(asdict(outcome))
+            except TimeoutError:
+                stopped = "time-budget"
+                break
+            except Exception:
+                stopped = "probe-error"
+                break
+            finally:
+                end = clock()
+            if end >= deadline:
+                stopped = "time-budget"
+                break
+    finally:
+        try:
+            if cleanup is not None:
+                cleanup()
+        except Exception as exc:
+            cleanup_error = type(exc).__name__
+        finally:
+            reset = _reset_and_verify(request, offer.reset, restore, readback_check)
+
+    ended_at = started_at + timedelta(seconds=end - start)
+    binding = request.binding
+    data = {
+        "run_id": binding.run_id,
+        "lane": request.lane_no,
+        "commit": binding.revision,
+        "started_at": started_at.isoformat(),
+        "ended_at": ended_at.isoformat(),
+        "stopped": stopped,
+        "observations": observations,
+        "reset": {"command": reset.command, "exit_code": reset.exit_code, "verified": reset.verified},
+    }
+    parsed: qa_exploration.Exploration | qa_exploration.Refused
+    try:
+        _write_json(record, data)
+    except OSError:
+        parsed = qa_exploration.Refused("cannot write exploration record")
+    else:
+        parsed = qa_exploration.read(
+            request.work_dir, offer, run_id=binding.run_id, lane=request.lane_no, commit=binding.revision
+        )
+    return Investigated(parsed, actions, reset, cleanup_error=cleanup_error)

@@ -288,7 +288,11 @@ project init --record PATH --manifest PATH --state DIR
              [--orch PATH] [--features-dir DIR] [--json]
   Validate a new project's discovery record and manifest against orch.yml
   and feature maps. Registered repositories require adoption. On success,
-  write only DIR/progress.json and print a summary or the stored JSON.
+  write only DIR/progress.json, carrying forward a recorded plan whose
+  request still plans to the same digest and approval, apply and activation
+  entries that still match the manifest and plan digest, and print a summary
+  or the stored JSON. Stderr names each reused and dropped entry. A
+  concurrent change to DIR/progress.json, including its creation, exits 2.
   Exits 0 on success, 1 on findings, and 2 on usage, configuration or I/O errors.
 
 project adopt --checkout DIR --state DIR [--manifest PATH] [--record PATH]
@@ -296,9 +300,10 @@ project adopt --checkout DIR --state DIR [--manifest PATH] [--record PATH]
   Inspect a registered local checkout read-only against orch.yml and an
   optional manifest (defaulting to import_registration) and discovery record,
   resolving journeys from --features-dir or the checkout's verify skill at
-  trusted_ref. On success, write only DIR/progress.json and print the
-  discovery report (or JSON with --json). Exits 0 on success, 1 on findings,
-  and 2 on usage, configuration, git or I/O errors.
+  trusted_ref. On success, write only DIR/progress.json, carrying forward
+  matching recorded entries as init does (a moved base branch drops the
+  plan), and print the discovery report (or JSON with --json). Exits 0 on
+  success, 1 on findings, and 2 on usage, configuration, git or I/O errors.
 
 project plan --state DIR --profile {web,content,service,python,custom}
              [--mode {create,adopt}] [--visibility {private,public}]
@@ -306,26 +311,36 @@ project plan --state DIR --profile {web,content,service,python,custom}
              [--orch PATH] [--features-dir DIR] [--json]
   Preview creating or adopting a project from DIR/progress.json without
   contacting remotes or mutating checkouts or orch.yml. Saves the request,
-  serialized plan, digest and rendered dry run into DIR/progress.json
-  (dropping stale approval, apply and activation entries) and prints the
-  dry run (or JSON with --json). Exits 0 on success, 1 on manifest findings,
+  serialized plan, digest and rendered dry run into DIR/progress.json, keeps
+  approval, apply and activation entries when the digest is unchanged and
+  drops them otherwise, names both on stderr, and prints the dry run (or
+  JSON with --json). Exits 0 on success, 1 on manifest findings,
   and 2 on usage, configuration, git or I/O errors.
 
 project apply --state DIR --approver LOGIN --digest SHA256 [--rehearse DIR]
               [--orch PATH] [--features-dir DIR] [--json]
-  Apply the create plan recorded in DIR/progress.json once LOGIN, a trusted
-  approver in orch.yml, approves its digest. Live provisioning is refused:
-  without --rehearse it exits 2 before reading anything. With --rehearse it
-  re-validates the manifest against orch.yml and writes the repository,
-  files, labels and staged registration under the rehearsal directory, then
-  records approval and apply in DIR/progress.json. It holds DIR's lock from
-  reading the plan to recording it, so a concurrent plan waits for it and then
-  fails if apply changed DIR/progress.json since that plan read it.
-  Exits 0 on success, 1 on findings or a provisioning halt (writing nothing to
-  progress.json), and 2 on usage, configuration or I/O errors.
+  Apply the plan recorded in DIR/progress.json once LOGIN, a trusted
+  approver in orch.yml, approves its digest. Without --rehearse it exits 2
+  before reading anything. Live provisioning is unavailable.
+  Apply revalidates the manifest and plan against orch.yml. Create writes
+  the repository, files, labels and staged registration under the rehearsal
+  directory. Adopt rechecks the recorded checkout and reports all planned
+  operations and host-only tasks without changing the checkout, tracker,
+  rehearsal directory or orch.yml.
+  Both modes record approval and apply in DIR/progress.json. Apply holds
+  DIR's lock from reading the plan to recording it, so a concurrent plan
+  waits for it and then fails if apply changed DIR/progress.json since
+  that plan read it.
+  After a partial failure, apply records the halt, host-only tasks and exact
+  remaining steps. Rerun it to resume. Success prints "remaining: none" and
+  repeating an unchanged apply makes no writes. Use --json for the record.
+  Exits 0 on success, 1 on remaining operations, findings, provisioning halts
+  or recorded tracker errors, and 2 on usage, configuration or other I/O
+  errors. Failures before the first write attempt or while inspecting
+  remaining steps leave progress.json unchanged.
 
 project doctor --state DIR --evidence PATH [--factory PATH] [--orch PATH]
-               [--features-dir DIR] [--json]
+               [--features-dir DIR] [--checkout DIR [--ledger PATH] [--as-of DATE]] [--json]
   Read-only. Re-validate the manifest in DIR/progress.json against orch.yml,
   then assess the readiness proofs, QA runs and pilot evidence in the YAML at
   PATH, using --factory's qa config to decide whether the pilot needs QA.
@@ -334,6 +349,21 @@ project doctor --state DIR --evidence PATH [--factory PATH] [--orch PATH]
   JSON with --json. Exits 0 when activation is recommended, 1 on manifest or
   factory.md findings or incomplete evidence, and 2 on usage, configuration,
   malformed evidence or I/O errors.
+  With --checkout, also runs the drift check below for this project and exits
+  1 on any current drift finding.
+
+project drift --targets PATH [--ledger PATH] [--as-of DATE] [--orch PATH] [--json]
+  Read-only health check for periodic upkeep, idle projects included. PATH
+  lists projects as {state, evidence, checkout} paths relative to it. Each
+  project is checked on its own against its trusted_ref in the checkout:
+  orch.yml registering another ref, the ref moving off the evidence's
+  `revision`, manifest journeys whose feature file or source paths are gone,
+  and evidence whose `recorded` date is missing or over 30 days old. An
+  unreachable checkout or unreadable state is its own finding and never stops
+  the other projects. --ledger keeps one incident per problem across scans and
+  marks it resolved, with when and at which revision, once a scan no longer
+  sees it. Prints the current findings. Exits 0 with none, 1 with any, and 2
+  on usage or I/O errors.
 
 project activate --state DIR --evidence PATH [--factory PATH]
                  [--authorize] [--actor LOGIN] [--orch PATH] [--features-dir DIR] [--json]

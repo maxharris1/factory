@@ -79,7 +79,7 @@ def _held(tmp_path: Path, then: tuple = (), act: object = POSTED, ticket: dict =
 
 
 def _click(button: str) -> list:
-    cls = {"Remove": "qa-drop", "Try again": "qa-retry"}.get(button, "qa-act")
+    cls = "qa-drop" if button == "Remove" else "qa-act"
     return ["click", {"button": button, "cls": cls}]
 
 

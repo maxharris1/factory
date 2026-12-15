@@ -30,6 +30,7 @@ from lib.feeder import ensure_tables as ensure_feeder_tables  # noqa: E402
 from lib.job_state import RUN_DIED, record_job_event  # noqa: E402
 from lib.machines_yml import load_machines_yml  # noqa: E402
 from lib.queue import JobRequest, SQLiteJobQueue  # noqa: E402
+from lib.role_context import KnowledgeContext, KnowledgeFact, knowledge_record  # noqa: E402
 
 REPO = "maxharris1/factory"
 JOBS = (("1", "build", "claude"), ("2", "review", "codex"), ("3", "plan", "claude"))
@@ -37,6 +38,10 @@ TICKETS = (
     ("4", "fixing", 1, None, ("intake", "questions", "building", "review", "fixing")),
     ("5", "merged", 1, None, ("intake", "questions", "building", "review", "ship", "merged")),
     ("6", "stuck", 0, "the build never went green", ("intake", "questions", "building", "stuck")),
+)
+KNOWLEDGE_FACTS = (
+    (f"{REPO}@{'5d498649' * 5}:factory.md#L70", "trusted-fallback", "PRs target main and titles name their issue."),
+    ("claim:qa-lane-retired-claim", "retrieved", "QA evidence links stay on the ticket."),
 )
 TITLES = {"4": "Show the live run on the ticket page", "5": "Publish QA evidence for each lane",
           "6": "Retry the build on a fresh worker"}
@@ -520,10 +525,20 @@ def seed_tickets(queue: SQLiteJobQueue, clock: list[float], now: float, evidence
     clock[0] = now
 
 
+def qa_knowledge() -> dict[str, object]:
+    facts = tuple(
+        KnowledgeFact(ref_id=ref, reason=reason, snippet=snippet, links=(ref,),
+                      bytes=len(f"{snippet} ({ref})".encode()))
+        for ref, reason, snippet in KNOWLEDGE_FACTS
+    )
+    return knowledge_record(KnowledgeContext(facts=facts, fallback="no-index", bytes=sum(f.bytes for f in facts)))
+
+
 def seed_qa_job(queue: SQLiteJobQueue, clock: list[float], at: float, evidence: Path | None = None) -> None:
     clock[0] = at + 5
     queue.enqueue(JobRequest(
         repo=REPO, ticket_id="5", action="qa", recipient="qa", source_comment_id="qa-5-qa", timeout_seconds=600,
+        detail=json.dumps({"knowledge": qa_knowledge()}),
     ), dedupe_key="qa-lane-5-qa")
     job = queue.claim("qa")
     clock[0] = at + 80
