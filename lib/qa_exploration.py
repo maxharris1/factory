@@ -153,11 +153,14 @@ def offer(
     qa: QaConfig,
     *,
     kind: str,
+    attempt: int = 1,
 ) -> Offer | Unavailable:
     if found is None:
         return Unavailable("not requested")
     if kind != "head":
         return Unavailable(f"{kind} lanes do not explore")
+    if type(attempt) is not int or attempt != 1:
+        return Unavailable("replacement lane does not repeat exploration")
     if manifest is None or not manifest.complete:
         return Unavailable("no complete environment manifest")
     statuses = {cap.name: cap.status for cap in manifest.capabilities}
@@ -186,7 +189,10 @@ def offered_probes(
     scenarios: Sequence[LaneScenario],
     *,
     lane: str = "",
+    attempt: int = 1,
 ) -> frozenset[str]:
+    if type(attempt) is not int or attempt != 1:
+        return frozenset()
     eligible = _eligible_scenarios(found, scenarios)
     if not eligible:
         return frozenset()

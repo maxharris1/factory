@@ -1037,3 +1037,275 @@ def test_required_scenarios_timeouts_and_gate_decisions_remain_identical(
     ):
         assert on[key] == off[key], key
 
+
+def test_retry_and_resume_refuse_exploration_when_saved_scenario_diverges_from_current_plan(
+    tmp_path: Path,
+) -> None:
+    opted_qa = _qa_with_exploration(VALID_EXPLORATION)
+    journeys = (Journey("dashboard-qa-run"), Journey("other-journey"))
+    initial_brief, initial_issue = _brief_and_issue(
+        journeys, (("ac-1", LIST_TEXT), ("ac-2", SELECTION_TEXT))
+    )
+    fx = _DispatchQaFixture(
+        tmp_path / "swapped-retry", opted_qa, brief=initial_brief, issue_body=initial_issue
+    )
+    fx.head_outcomes["qa-1"] = "inconclusive"
+    fx.run.post("r1", ready(HEAD_A), head=HEAD_A)
+    fx.run.poll()
+
+    attempt1_jobs = fx.run.qa_jobs()
+    assert len(attempt1_jobs) == 1
+    assert attempt1_jobs[0]["exploration"]["scenarios"] == ["qa-2"]
+
+    fx.tick(3)
+    fx.run.poll()
+    fx.run.finish("codex", "v1")
+
+    swapped_brief, swapped_issue = _brief_and_issue(
+        journeys, (("ac-1", SELECTION_TEXT), ("ac-2", LIST_TEXT))
+    )
+    fx.run.thread.base = replace(
+        fx.run.thread.base,
+        brief_comment=swapped_brief,
+        issue_body=swapped_issue,
+        read_issue_body=lambda: swapped_issue,
+    )
+    fx.head_outcomes["qa-1"] = "verified"
+    fx.run.post("v1", verdict(HEAD_A, "APPROVE"))
+    fx.run.poll()
+
+    jobs = fx.run.qa_jobs()
+    assert len(jobs) == 2
+    assert "`other-journey`" in jobs[1]["live"][0]["steps"]
+    assert "exploration" not in jobs[1]
+
+    fx.tick(3)
+    attempt2_lanes = fx.launched()[1:]
+    assert len(attempt2_lanes) == 1
+    assert "## Exploration (optional)" not in attempt2_lanes[0].brief
+    assert "list-filter-clear" not in attempt2_lanes[0].brief
+
+    with fx.run.queue.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "UPDATE qa_runs SET result = 'BLOCKED' WHERE run_id = ?",
+            (jobs[1]["run_id"],),
+        )
+        fx.run.dispatcher.qa.resume_in_transaction(
+            connection,
+            fx.run.thread.snapshot(),
+            Comment(id="ans-1", author="maxharris1", created_at=99.0, body="ok"),
+            HEAD_A,
+            1,
+            "qa-resume:swapped",
+        )
+        connection.commit()
+    resumed_jobs = fx.run.qa_jobs()
+    assert len(resumed_jobs) == 3
+    assert "exploration" not in resumed_jobs[2]
+
+
+def test_replacement_lane_does_not_receive_second_exploration_budget(
+    tmp_path: Path,
+) -> None:
+    from lib.qa_run_detail import read_qa_run_detail
+
+    opted_qa = _qa_with_exploration(VALID_EXPLORATION)
+    combined_text = (
+        "qa(dashboard-qa-run): User selects a row from a list and opens its detail panel."
+    )
+    brief, issue_body = _brief_and_issue(
+        (Journey("dashboard-qa-run"),),
+        (("ac-1", combined_text),),
+    )
+    three_observations = [
+        _observation("selection-rapid-switch"),
+        _observation("list-filter-clear"),
+        _observation("list-refresh-while-scrolled"),
+    ]
+    fx = _DispatchQaFixture(
+        tmp_path / "replacement",
+        opted_qa,
+        brief=brief,
+        issue_body=issue_body,
+        observations=lambda row: three_observations if row.kind == "head" else None,
+    )
+    base_upload = fx.storage._upload
+
+    def upload_with_bad_lane1_method(folder: str) -> None:
+        base_upload(folder)
+        if folder.endswith("/lane-1"):
+            key = f"{folder}/{RESULT_NAME}"
+            result = json.loads(fx.storage.objects[key].decode())
+            result["method"] = "wrong-method"
+            fx.storage.objects[key] = json.dumps(result).encode()
+
+    fx.storage._upload = upload_with_bad_lane1_method
+    fx.run.post("r1", ready(HEAD_A), head=HEAD_A)
+    fx.run.poll()
+    fx.tick(5)
+
+    [job] = fx.run.qa_jobs()
+    [(qa_attempt,)] = fx.run.rows(
+        "SELECT attempt FROM qa_runs WHERE run_id = ?", job["run_id"]
+    )
+    assert qa_attempt == 1
+
+    lanes = list(fx.lane_rows().values())
+    assert [(row.lane_no, row.attempt, row.state, row.reason) for row in lanes] == [
+        (1, 1, "dropped", "wrong-method"),
+        (2, 2, "reported", None),
+    ]
+    assert lanes[0].job_id == lanes[1].job_id
+    assert lanes[0].run_id == lanes[1].run_id
+
+    offered_lanes = [
+        (row.lane_no, row.attempt)
+        for row, lane in fx.launched_with_rows()
+        if "## Exploration (optional)" in lane.brief
+    ]
+    assert offered_lanes == [(1, 1)]
+    assert len(fx.posted) == 1
+    assert "result=PASS" in fx.posted[0][1]
+    assert "Exploratory observations, lane 2" not in fx.posted[0][1]
+
+    exp_cfg = qa_exploration.config(job["exploration"])
+    assert exp_cfg is not None
+    lane2_scenario = (
+        LaneScenario(
+            "s-1",
+            "ac-1",
+            (job["live"][0]["steps"],),
+            job["live"][0]["passes"],
+            "none",
+            (),
+        ),
+    )
+    lane2_manifest = _measured_manifest(fx.run_plan(job), lanes[1], "claude-cloud")
+    assert isinstance(
+        qa_exploration.offer(
+            exp_cfg,
+            lane2_scenario,
+            lane2_manifest,
+            fx.run.thread.base.factory.qa,
+            kind="head",
+            attempt=2,
+        ),
+        qa_exploration.Unavailable,
+    )
+    assert qa_exploration.offered_probes(exp_cfg, lane2_scenario, attempt=2) == frozenset()
+
+    with fx.run.queue.connect() as connection:
+        detail = read_qa_run_detail(
+            connection,
+            job["run_id"],
+            evidence_root=fx.evidence_root,
+            now=fx.run.now[0],
+        )
+    assert detail is not None
+    assert detail["evidence"]["exploratory"]["findings"] == []
+
+
+@pytest.mark.parametrize(
+    "qa_dict",
+    [
+        pytest.param(BASE_QA, id="missing-policy"),
+        pytest.param(
+            _qa_with_exploration({**VALID_EXPLORATION, "enabled": False}),
+            id="disabled-policy",
+        ),
+    ],
+)
+def test_missing_or_disabled_policy_preserves_knowledge_context_when_issue_refreshes(
+    tmp_path: Path, qa_dict: dict
+) -> None:
+    from lib.knowledge_retrieval import write_index
+    from lib.role_context import KnowledgeSources
+    from tests.test_dispatcher import setup, ticket
+    from tests.test_knowledge_context import PROOF, REQUIRED, TRUSTED, VERDICT
+    from tests.test_knowledge_retrieval import (
+        BASE_TIME,
+        REPO_A,
+        SHA_A_CURRENT,
+        _open_store,
+        _registry,
+    )
+
+    store = _open_store(tmp_path)
+    for claim in (PROOF, VERDICT):
+        store.record(claim)
+    index = tmp_path / "retrieval.sqlite"
+    write_index(index, claims=(PROOF, VERDICT), guidance=(REQUIRED, TRUSTED))
+    sources = KnowledgeSources(
+        index_path=index,
+        store=store,
+        registry=_registry(),
+        trusted_revisions={REPO_A: SHA_A_CURRENT},
+        trusted=(TRUSTED,),
+        required=(REQUIRED,),
+    )
+
+    _, qa = _parse_qa(qa_dict)
+    dispatcher, queue = setup(tmp_path)
+    queue.now = lambda: BASE_TIME.timestamp()
+    dispatcher.knowledge = lambda _ticket: sources
+
+    reads = 0
+
+    def refreshed_issue_body() -> str:
+        nonlocal reads
+        reads += 1
+        return "## Acceptance criteria\n- SQLite WAL locking readers never stall"
+
+    base_ticket = ticket(repo=REPO_A)
+    ready_comment = Comment(
+        id="r1",
+        author="claude-login",
+        created_at=10.0,
+        body=ready(HEAD_A, body=scenarios("qa-1")),
+    )
+    tracked = replace(
+        base_ticket,
+        factory=replace(base_ticket.factory, qa=qa),
+        issue_body="## Acceptance criteria\n- Readers never stall",
+        read_issue_body=refreshed_issue_body,
+        comments=(ready_comment,),
+        current_head=HEAD_A,
+    )
+
+    dispatcher.qa.enqueue(tracked, ready_comment, head=HEAD_A, review_round=1)
+    assert reads == 1
+
+    with queue.connect() as connection:
+        rows = connection.execute(
+            "SELECT detail FROM jobs WHERE action = 'qa' ORDER BY rowid"
+        ).fetchall()
+    assert len(rows) == 1
+    first = json.loads(rows[0]["detail"])
+    assert "exploration" not in first
+    assert first["knowledge"]["bytes"] == 177
+    first_links = [
+        link for fact in first["knowledge"]["facts"] for link in fact["links"]
+    ]
+    assert "POLICY.md#L20" not in first_links
+
+    with queue.connect() as connection:
+        connection.execute(
+            "UPDATE qa_runs SET state = 'reported', result = 'BLOCKED' WHERE run_id = ?",
+            (first["run_id"],),
+        )
+        connection.commit()
+    dispatcher.qa.retry(
+        tracked,
+        Comment(id="v1", author="codex-login", created_at=20.0, body=verdict(HEAD_A, "APPROVE")),
+        HEAD_A,
+    )
+    assert reads == 1
+    with queue.connect() as connection:
+        rows = connection.execute(
+            "SELECT detail FROM jobs WHERE action = 'qa' ORDER BY rowid"
+        ).fetchall()
+    assert len(rows) == 2
+    retried = json.loads(rows[1]["detail"])
+    assert "exploration" not in retried
+    assert retried["knowledge"] == first["knowledge"]

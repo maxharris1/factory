@@ -1628,7 +1628,9 @@ class QaWorker:
                 env=self.environ, queue_db=self.queue.path,
             )
         scenarios = tuple(_scenario(plan.detail.live[item]) for item in row.scenarios)
-        offer = qa_exploration.offer(exploration, scenarios, manifest, plan.qa, kind=row.kind)
+        offer = qa_exploration.offer(
+            exploration, scenarios, manifest, plan.qa, kind=row.kind, attempt=row.attempt
+        )
         return scenarios, manifest, offer
 
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
