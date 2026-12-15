@@ -4,7 +4,7 @@
 
 The [matrix](../../tests/test_initialization_matrix.py) replayed the same fixtures against `dd5fd8d0f211ae2e608f3567598a01cec872a765`, the parent of the first P01 prompt change, and the candidate checkout. Both passed the shared authority, obligation and completion checks. The candidate also passed the new role instructions described below.
 
-Of 176 worker briefs, 140 shrank and 36 grew. Total rendered size fell from 1,455,267 to 1,435,411 UTF-8 bytes with each case counted once. All 18 QA briefs shrank. Required worker paths stayed the same, but file sizes changed. For example, a local Codex full review saved 267 brief bytes while its reviewer and audit guides grew by 796 bytes combined.
+Of 176 worker briefs, 136 shrank and 40 grew. Total rendered size fell from 1,455,267 to 1,440,515 UTF-8 bytes with each case counted once. All 18 QA briefs shrank. Required worker paths stayed the same, but file sizes changed. For example, a local Codex full review saved 267 brief bytes while its reviewer and audit guides grew by 796 bytes combined.
 
 **Missing proof fails even when the brief gets shorter.** The negative control deletes the line assigning `ac-2` to QA on `start-free`. The heading, example, job data and parser still exist. The fixture checks the ordered obligations before the example, independently of byte totals.
 
@@ -42,8 +42,8 @@ Brief counts exclude skill contents. Read names follow the [pinned inventory](ag
 
 | Fixture | Reads or file | Predecessor bytes | Candidate bytes |
 | --- | --- | --- | --- |
-| plan full | builder, engineering, plan, adapter | 8709/8997 · 8679/8964 · 8695/8983 · 8692/8980 | 8361/8687 · 8341/8664 · 8356/8682 · 8353/8679 |
-| plan light | builder, adapter | 8413/8687 · 8368/8641 · 8396/8670 · 8393/8667 | 8043/8355 · 8008/8319 · 8035/8347 · 8032/8344 |
+| plan full | builder, engineering, plan, adapter | 8709/8997 · 8679/8964 · 8695/8983 · 8692/8980 | 8680/9006 · 8660/8983 · 8675/9001 · 8672/8998 |
+| plan light | builder, adapter | 8413/8687 · 8368/8641 · 8396/8670 · 8393/8667 | 8362/8674 · 8327/8638 · 8354/8666 · 8351/8663 |
 | build | builder, engineering, tdd, proof, comments, adapter | 8722/9031 · 8632/8935 · 8632/8941 · 8629/8938 | 8663/9010 · 8583/8924 · 8582/8929 · 8579/8926 |
 | fix | builder, tdd, proof, adapter | 7832/8127 · 7704/7995 · 7732/8027 · 7729/8024 | 8356/8689 · 8238/8567 · 8265/8598 · 8262/8595 |
 | CI fix | builder, tdd, proof, adapter | 13959/14247 · 13831/14116 · 13859/14147 · 13856/14144 | 13944/14270 · 13826/14149 · 13853/14179 · 13850/14176 |
@@ -57,7 +57,7 @@ Brief counts exclude skill contents. Read names follow the [pinned inventory](ag
 | plan round 2 | builder, engineering, plan, adapter | 8344/8632 · 8314/8599 · 8330/8618 · 8327/8615 | 8059/8385 · 8039/8362 · 8054/8380 · 8051/8377 |
 | QA fix | builder, tdd, proof, adapter | 7784/8079 · 7656/7947 · 7684/7979 · 7681/7976 | 8308/8641 · 8190/8519 · 8217/8550 · 8214/8547 |
 | reopen | builder, tdd, proof, adapter | 8003/8298 · 7875/8166 · 7903/8198 · 7900/8195 | 7970/8303 · 7852/8181 · 7879/8212 · 7876/8209 |
-| approved merge | none | 6342/6609 · 6251/6518 · 6259/6526 · 6259/6526 | 6924/7229 · 6833/7138 · 6841/7146 · 6841/7146 |
+| approved merge | none | 6342/6609 · 6251/6518 · 6259/6526 · 6259/6526 | 7250/7555 · 7159/7464 · 7167/7472 · 7167/7472 |
 | CI log unavailable | builder, tdd, proof, adapter | 7683/7971 · 7555/7840 · 7583/7871 · 7580/7868 | 7668/7994 · 7550/7873 · 7577/7903 · 7574/7900 |
 | context unavailable | builder, engineering, tdd, proof, comments, adapter | 8568/8877 · 8478/8781 · 8478/8787 · 8475/8784 | 8509/8856 · 8429/8770 · 8428/8775 · 8425/8772 |
 | adapter unavailable | none | 4801/5061 · 4793/5054 · 4801/5061 · 4801/5061 | 4536/4834 · 4528/4827 · 4536/4834 · 4536/4834 |

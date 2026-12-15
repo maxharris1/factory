@@ -29,7 +29,8 @@ RECORD_CAP = 1024 * 1024
 HANDOVER_MARGIN_MINUTES = 5
 HEADING = "## Exploration (optional)"
 RECORD = "exploration/exploration.json"
-_HANDOVER = "\n\n## Hand-over\n"
+_HANDOVER = "## Hand-over"
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 Stopped = Literal["time-budget", "action-budget", "charter-done"]
 _STOPPED = frozenset(get_args(Stopped))
 _HOME_PATH = re.compile(r"(?:/home/|/Users/)\S+|/root(?![^\s/])\S*")
@@ -128,6 +129,8 @@ def offer(
         return Unavailable("fixture reset is not measured")
     if found.minutes * 2 > qa.timeout_minutes:
         return Unavailable("budget exceeds half the lane timeout")
+    if found.minutes + HANDOVER_MARGIN_MINUTES >= qa.timeout_minutes:
+        return Unavailable("budget leaves no time for the required checks and Hand-over")
     budget = Budget(min(found.actions, MAX_PROBES))
     charters = tuple(
         item
@@ -207,10 +210,29 @@ def brief_section(found: Offer, timeout_minutes: int) -> str:
     )
 
 
+def _handovers(lines: Sequence[str]) -> list[int] | None:
+    found: list[int] = []
+    fence: str | None = None
+    for index, line in enumerate(lines):
+        marker = _FENCE.fullmatch(line)
+        if fence is not None:
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip(" \t"):
+                fence = None
+        elif marker and not (marker[1][0] == "`" and "`" in marker[2]):
+            fence = marker[1]
+        elif line == _HANDOVER and index > 0 and lines[index - 1] == "":
+            found.append(index)
+    return None if fence is not None else found
+
+
 def with_exploration(brief: str, section: str) -> str:
-    if brief.count(_HANDOVER) != 1:
-        raise ValueError("the brief needs exactly one Hand-over section")
-    return brief.replace(_HANDOVER, f"\n\n{section.rstrip()}{_HANDOVER}")
+    """brief with section before its one top-level Hand-over; unchanged when that heading is missing or ambiguous."""
+    lines = brief.split("\n")
+    found = _handovers(lines)
+    if found is None or len(found) != 1:
+        return brief
+    [index] = found
+    return "\n".join([*lines[:index], section.rstrip(), "", *lines[index:]])
 
 
 def _clean(text: str) -> str:

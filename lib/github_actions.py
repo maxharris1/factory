@@ -86,6 +86,7 @@ from lib.dispatch.types import (
     Cause,
     CheckRow,
     CIJobStatus,
+    DispatchOutcome,
     HttpAdapterError,
     PoolRunner,
     PullReview,
@@ -467,8 +468,11 @@ class GitHubReviewActions:
             raise GitHubAdapterError(f"{branch} moved to {moved}, not {head}")
 
     def branch_tip(self, ticket: TrackedTicket, branch: str) -> str:
-        endpoint = f"{_repo_path(ticket.repo)}/git/ref/heads/{_branch(branch)}"
-        return _ref_sha(_object(self._json(endpoint)), branch)
+        return self._branch_tip(_repo_path(ticket.repo), _branch(branch), use_cache=True)
+
+    def _branch_tip(self, repo_path: str, branch: str, *, use_cache: bool) -> str:
+        endpoint = f"{repo_path}/git/ref/heads/{branch}"
+        return _ref_sha(_object(self._json(endpoint, use_cache=use_cache)), branch)
 
     def commits_ahead(self, ticket: TrackedTicket, *, base: str, head: str) -> int:
         base = quote(_branch(base), safe="/")
@@ -1438,6 +1442,61 @@ class GitHubReviewActions:
             if len(listed) < 100:
                 return jobs
             number += 1
+
+    def proof_workflow(self, repo: str, run_id: str) -> tuple[int, str]:
+        if not isinstance(run_id, str) or not re.fullmatch(r"[0-9]+", run_id):
+            raise GitHubAdapterError("Actions run id is not a number")
+        try:
+            raw = self._json(f"{_repo_path(repo)}/actions/runs/{run_id}")
+        except GitHubAdapterError as exc:
+            exc.retryable = _transient(exc) or exc.rate_limited
+            raise
+        run = _object(raw)
+        workflow_id = _int(run.get("workflow_id"))
+        if workflow_id is None:
+            raise GitHubAdapterError("workflow run has no numeric workflow id")
+        path = run.get("path")
+        if not isinstance(path, str) or not re.fullmatch(r"\.github/workflows/[^/\\\r\n]+\.ya?ml", path):
+            raise GitHubAdapterError("workflow run has no valid workflow path")
+        return workflow_id, path
+
+    def dispatch_workflow(self, repo: str, workflow_id: int, branch: str, head: str) -> DispatchOutcome:
+        """GitHub resolves the branch again at dispatch, so callers must verify
+        the run's head even after 'requested'. An 'ambiguous' POST may have
+        landed and must not be repeated.
+        """
+        path = _repo_path(repo)
+        branch = _branch(branch)
+        if branch.startswith("refs/") or _SHA.fullmatch(branch.lower()):
+            raise GitHubAdapterError("dispatch requires a plain branch name")
+        _sha(head, "head")
+        if _int(workflow_id) is None:
+            raise GitHubAdapterError("Actions workflow id is not a number")
+
+        try:
+            raw_ref = self._json(f"{path}/git/ref/heads/{branch}", use_cache=False)
+        except GitHubAdapterError as exc:
+            if exc.http_status == 404:
+                return "moved"
+            exc.write_confirmed = False
+            exc.retryable = _transient(exc) or exc.rate_limited
+            raise
+        try:
+            tip = _ref_sha(_object(raw_ref), branch)
+        except GitHubAdapterError as exc:
+            exc.write_confirmed = False
+            raise
+        if tip != head:
+            return "moved"
+
+        endpoint = f"{path}/actions/workflows/{workflow_id}/dispatches"
+        try:
+            self._call("-X", "POST", endpoint, "-f", f"ref={branch}")
+        except GitHubAdapterError as exc:
+            if _transient(exc) or exc.rate_limited:
+                return "ambiguous"
+            raise
+        return "requested"
 
     def rerun_failed_jobs(self, repo: str, run_ids: Sequence[str]) -> RerunOutcome:
         return self._rerun(repo, run_ids, "rerun-failed-jobs")

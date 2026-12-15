@@ -19,6 +19,7 @@ from lib.dispatch.types import CIChange, PullReview
 from lib.dispatcher import CIResult, Comment
 from lib.feeder import FEEDER_TABLE
 from lib.intake_risk import INTAKE_RISK_SCHEMA, INTAKE_RISK_TABLE, stored_risk
+from lib.main_fix import MAIN_FIX_TABLE
 
 
 BACKOFF_SECONDS = 300.0
@@ -267,8 +268,22 @@ class FedPulls:
         ).fetchone()
         return None if row is None or row[0] is None else float(row[0])
 
-    def _columns(self) -> set[str]:
-        return {row[1] for row in self._connection.execute(f"PRAGMA table_info({FEEDER_TABLE})")}
+    @_locked
+    def main_fix(self, repo: str, ticket_id: str) -> bool:
+        if not {"repo", "issue", "ticket_id"} <= self._columns():
+            return False
+        if not {"repo", "issue"} <= self._columns(MAIN_FIX_TABLE):
+            return False
+        row = self._connection.execute(
+            f"SELECT 1 FROM {FEEDER_TABLE} AS item JOIN {MAIN_FIX_TABLE} AS fix "
+            "ON fix.repo = item.repo AND CAST(fix.issue AS TEXT) = item.issue "
+            "WHERE item.repo = ? AND item.ticket_id = ?",
+            (repo.lower(), ticket_id),
+        ).fetchone()
+        return row is not None
+
+    def _columns(self, table: str = FEEDER_TABLE) -> set[str]:
+        return {row[1] for row in self._connection.execute(f"PRAGMA table_info({table})")}
 
     def _read(self, column: str, repo: str, identifier: str) -> str | None:
         if column not in self._columns():

@@ -70,7 +70,7 @@ def test_a_failed_scenario_shows_its_heading_chips_should_saw_finding_screenshot
 @needs_node
 def test_a_recycled_file_reads_recycled_and_is_not_a_link(tmp_path: Path) -> None:
     (proof,) = _proofs(tmp_path, NEEDS_YOU_FIRST)
-    assert '<span class="qa-h">qa-4 · ac-4</span>' in proof and _chips(proof) == []
+    assert '<span class="qa-h">qa-4 · ac-4</span>' in proof and _chips(proof) == ["needs you"]
     row = _row(proof, "recycled.png")
     assert row.startswith('<div class="qp-file">') and "<span class=\"qp-side\">recycled</span>" in row
     assert "qa-4/recycled.png" not in proof

@@ -1,0 +1,52 @@
+# Following an approved PR
+
+Open **Floor → Merge queue** or expand **Merge queue** on Tickets. Select
+a ticket for its history or the CI badge for the PR's GitHub checks.
+The position on a ticket links back to the queue.
+
+In a project with `finish_line: merge`, the dispatcher owns the PR after
+approval. It records the `merged` outcome when the PR lands. Routine
+completion can produce a notice without waking Grok. A project that finishes
+at `ready-for-review` can hand off a ticket without entering this queue.
+An external approver or a hold can still be required before shipping.
+
+## Reading a wait
+
+Each repository has its own order, oldest approval first. Search keeps the
+original positions. **Since approval** includes time spent on earlier steps.
+**Current step** measures how long the dispatcher has observed the same
+blocker on this head. A base update includes the wait for a builder and the
+work itself. A 30-minute highlight is a prompt to investigate. It has no
+effect on eligibility, retries or priority.
+
+| What you see | What to check |
+| --- | --- |
+| Green CI with a conflict or a branch behind base | The checks ran on the earlier head. Look for an update job and its builder, then fresh checks on the pushed commit. |
+| Waiting for a CI rerun | The dispatcher limits automatic retries per head. A matching failure on the base branch can hold the PR until the base recovers. |
+| Updating base for a long time | Inspect the builder's job and heartbeat in the ticket. A second failed update stops the ticket for attention. |
+| New commit needs review | Check that the approval covers the latest commit. A substantive conflict resolution needs another review. |
+| Approval on hold or waiting for an approver | Inspect the ticket's hold and the current head before acting. Green checks alone cannot release a hold. |
+| Waiting for a turn | Check the first PR in this repository. A later PR may share files with it or another PR may already have merged this poll. |
+| Awaiting next poll or PR unavailable | Check the poller health indicator. The dashboard can show position before it has a usable check result. |
+
+## How work moves
+
+The dispatcher merges at most one PR per repository per poll. A ready PR
+can pass a PR waiting on an update, pending checks or a confirmed hold.
+The dispatcher re-reads the candidate and applies its own approval, CI,
+QA, target branch and hold checks. The existing file overlap limit still
+applies during updates and checks. If no candidate can merge while checks
+run or a hold is active, one later PR can start a base update.
+
+Approved updates use `update-from-main`. The builder merges the base into
+the PR, resolves conflicts, regenerates affected outputs from their inputs
+and tests the resolution. If the intended behavior is unclear it stops
+before pushing. The dispatcher classifies the resulting changes before
+carrying approval. Separate rebase jobs use a lease tied to the original
+commit.
+
+The [dispatcher](../../lib/dispatch/merge_queue.py) and the
+[dashboard](../../lib/merge_queue_status.py) share the membership query.
+The poller keeps only the latest observation for each member. The dashboard
+reads it without contacting GitHub. A missing or outdated observation
+cannot grant approval or trigger work.

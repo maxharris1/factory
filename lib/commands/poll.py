@@ -403,6 +403,8 @@ def _runtime(
         ci_rerun=source.github.rerun_failed_jobs,
         ci_full_rerun=source.github.rerun_workflow_runs,
         ci_base_checks=source.github.base_checks,
+        ci_proof_workflow=source.github.proof_workflow,
+        ci_dispatch=source.github.dispatch_workflow,
         ci_runs=source.github.run_jobs,
         ci_job_log=source.github.job_log,
         ci_pool=source.github.list_runners,
