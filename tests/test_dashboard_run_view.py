@@ -13,9 +13,9 @@ from tests.test_dashboard_floor import EVENT_SOURCE
 from tests.test_dashboard_story import LIVE_ROW, RUNNING, STORY_HARNESS, STORY_IDS, _live_snapshot, _patched, _query
 from tests.test_dashboard_ticket_view import HASH, _with_ids
 
-SIGN_IN = "Read-only view. Sign in with GitHub to watch the live transcript."
+SIGN_IN = "Sign in to read this run."
 NO_SESSION = "Read-only view. The live transcript needs a signed-in session."
-NO_STREAM = "No live transcript recorded for this run"
+NO_STREAM = "No transcript was recorded for this run."
 ENDED = "How this run endedHanded off to review: ready, CI green or ready, CI pending, start_before_ci."
 
 HARNESS = _patched(STORY_HARNESS, [
