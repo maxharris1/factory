@@ -19,7 +19,7 @@ from lib.dispatch.constants import (
 from lib.dispatch.types import BaseCheck, RunJob, ci_on_base
 from lib.dispatcher import CIResult, Dispatcher, TicketRef
 from lib.factory_md import parse_factory_md
-from lib.github_actions import CheckFacts, GhResult, GitHubReviewActions
+from lib.github_actions import CheckFacts, GhResult, GitHubAdapterError, GitHubReviewActions
 from lib.orch_yml import Project
 from lib.poll.github import _required_checks_for
 from lib.poll.graphql import PullSnapshot
@@ -1386,3 +1386,234 @@ def test_superseded_red_dispatched_shard_on_main_repair_reads_success(tmp_path: 
     _assert_no_dispatch_calls(gh.calls)
     assert polled_ci.status == "success"
     assert polled_ci.failed == ()
+
+
+def test_main_repair_partial_shards_hold_pending_and_later_red_shard_reaches_ci_repair(
+    tmp_path: Path,
+) -> None:
+    board = RerunBoard(tmp_path)
+    board.factory = replace(board.factory, start_before_ci=True, required_checks=("test (*)",))
+    pr = board.open("42", HEAD, repo=FACTORY_REPO)
+    board.go(pr, "go")
+    board.poll()
+    board.finish("claude")
+    feed_main_fix(board, tmp_path, repo=FACTORY_REPO, ticket_id="42", issue=900)
+    dispatches = _wire_proof_dispatch(board)
+
+    routine_checks, routine_workflows = _routine_pr_checks()
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, routine_checks, routine_workflows)
+    ready = board.ready(pr, pr.head)
+    board.poll()
+    assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+    assert board.outcome(ready) is None
+
+    # Complete check-runs page containing only shards 1-6 of 8 must not post proof or start review.
+    rows, workflows = _dispatched_shard_pages()
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, rows[:-2], workflows)
+    board.poll()
+
+    assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+    assert board.outcome(ready) is None
+    assert board.jobs("review") == []
+    assert board.state("42", repo=FACTORY_REPO)["review_round"] == 0
+    assert board.actions.notices == []
+    assert board.ci_wait() == ["ci-pending"]
+
+    # When all 8 shards appear with shard 8 red, it reaches rerun and then CI repair.
+    red_rows, red_workflows = _dispatched_shard_pages()
+    red_rows[-1] = _repo_check_run(208, "test (8/8)", "failure", "2026-11-25T01:40:00Z", 200)
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, red_rows, red_workflows)
+    board.poll()
+
+    assert board.outcome(ready) is None
+    assert board.reruns == [(FACTORY_REPO, "200")]
+    assert board.ci_wait() == ["ci-rerun"]
+    assert board.jobs("review") == []
+    assert board.jobs("fix") == []
+
+    rerun_rows, rerun_workflows = _dispatched_shard_pages()
+    rerun_rows[-1] = _repo_check_run(218, "test (8/8)", "failure", "2026-11-25T01:45:00Z", 200)
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, rerun_rows, rerun_workflows)
+    board.poll()
+
+    assert board.outcome(ready) == "queued-ci-fix"
+    assert board.jobs("review") == []
+    [fix] = board.jobs("fix")
+    evidence = json.loads(fix["detail"])["evidence"]["ci"]
+    assert [(job["check"], job["run_id"]) for job in evidence["jobs"]] == [("test (8/8)", "200")]
+
+
+def test_main_repair_incomplete_shards_hold_on_skipped_unannounced_and_unreadable_base(
+    tmp_path: Path,
+) -> None:
+    board = RerunBoard(tmp_path)
+    board.factory = replace(board.factory, start_before_ci=True, required_checks=("test (*)",))
+    pr = board.open("42", HEAD, repo=FACTORY_REPO)
+    board.go(pr, "go")
+    board.poll()
+    board.finish("claude")
+    feed_main_fix(board, tmp_path, repo=FACTORY_REPO, ticket_id="42", issue=900)
+    _wire_proof_dispatch(board)
+
+    # A skipped required shard is not a successful full shard set.
+    skipped_rows, skipped_workflows = _dispatched_shard_pages()
+    skipped_rows[-1] = _repo_check_run(208, "test (8/8)", "skipped", "2026-11-25T01:40:00Z", 200)
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, skipped_rows, skipped_workflows)
+    ready = board.ready(pr, pr.head)
+    board.poll()
+
+    assert board.outcome(ready) is None
+    assert board.jobs("review") == []
+    assert board.actions.notices == []
+
+    # An unannounced head with only shards 1-6 green must also stay held until all 8 pass.
+    pr.head = sha(2)
+    partial_rows, partial_workflows = _dispatched_shard_pages(head=pr.head)
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, partial_rows[:-2], partial_workflows, head=pr.head)
+    board.poll()
+
+    assert board.jobs("review") == []
+    assert board.actions.notices == []
+
+    # When base checks fail transiently, hold until the shard inventory can be verified.
+    base_failed = [False]
+    real_base_checks = board.base_checks
+
+    def flaky_base_checks(repo: str, branch: str):
+        if not base_failed[0]:
+            base_failed[0] = True
+            raise GitHubAdapterError("temporary failure", http_status=503)
+        return real_base_checks(repo, branch)
+
+    board.dispatcher.ci_base_checks = flaky_base_checks
+    full_rows, full_workflows = _dispatched_shard_pages(head=pr.head)
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, full_rows, full_workflows, head=pr.head)
+    board.poll()
+
+    assert board.jobs("review") == []
+    assert board.actions.notices == []
+
+    board.poll()
+
+    [review] = board.jobs("review")
+    assert review["head"] == pr.head
+    assert len(board.actions.notices) == 1
+    for shard in range(1, 9):
+        assert f"test ({shard}/8)" in board.actions.notices[0]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "proof-workflow-503",
+        "base-checks-503",
+        "pre-post-ref-read-503",
+        "ambiguous-post-not-retried",
+        "permanent-workflow-404",
+    ],
+)
+def test_main_repair_retries_transient_pre_dispatch_reads_without_duplicating_post(
+    tmp_path: Path, case: str
+) -> None:
+    board = RerunBoard(tmp_path)
+    board.factory = replace(board.factory, start_before_ci=True, required_checks=("test (*)",))
+    pr = board.open("42", HEAD, repo=FACTORY_REPO)
+    board.go(pr, "go")
+    board.poll()
+    board.finish("claude")
+    feed_main_fix(board, tmp_path, repo=FACTORY_REPO, ticket_id="42", issue=900)
+    dispatches = _wire_proof_dispatch(board)
+
+    lookups: list[tuple[str, str]] = []
+    if case == "proof-workflow-503":
+        def flaky_proof_workflow(repo: str, run_id: str) -> tuple[int, str]:
+            lookups.append((repo, run_id))
+            if len(lookups) == 1:
+                raise GitHubAdapterError("temporary failure", http_status=503)
+            return (555, ".github/workflows/main.yml")
+
+        board.dispatcher.ci_proof_workflow = flaky_proof_workflow
+    elif case == "base-checks-503":
+        base_calls = [0]
+        real_base_checks = board.base_checks
+
+        def flaky_base_checks(repo: str, branch: str):
+            base_calls[0] += 1
+            if base_calls[0] == 1:
+                raise GitHubAdapterError("temporary failure", http_status=503)
+            return real_base_checks(repo, branch)
+
+        board.dispatcher.ci_base_checks = flaky_base_checks
+    elif case == "permanent-workflow-404":
+        def missing_proof_workflow(repo: str, run_id: str) -> tuple[int, str]:
+            lookups.append((repo, run_id))
+            raise GitHubAdapterError("not found", http_status=404)
+
+        board.dispatcher.ci_proof_workflow = missing_proof_workflow
+
+    gh_calls: list[list[str]] = []
+    if case in ("pre-post-ref-read-503", "ambiguous-post-not-retried"):
+        ref_reads = [0]
+
+        def fake_dispatch_gh(argv, timeout):
+            del timeout
+            gh_calls.append(list(argv))
+            if any("/git/ref/heads/factory/issue-900" in part for part in argv):
+                ref_reads[0] += 1
+                if case == "pre-post-ref-read-503" and ref_reads[0] == 1:
+                    return GhResult(1, "", "gh: Service Unavailable (HTTP 503)")
+                return GhResult(
+                    0,
+                    json.dumps(
+                        {"ref": "refs/heads/factory/issue-900", "object": {"type": "commit", "sha": pr.head}}
+                    ),
+                    "",
+                )
+            if any("/actions/workflows/555/dispatches" in part for part in argv):
+                if case == "ambiguous-post-not-retried":
+                    return GhResult(1, "", "gh: Service Unavailable (HTTP 503)")
+                return GhResult(0, "", "")
+            raise AssertionError(f"unexpected gh call: {argv}")
+
+        board.dispatcher.ci_dispatch = GitHubReviewActions(runner=fake_dispatch_gh).dispatch_workflow
+
+    routine_checks, routine_workflows = _routine_pr_checks()
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, routine_checks, routine_workflows)
+    ready = board.ready(pr, pr.head)
+
+    for _ in range(4):
+        board.now[0] += 60
+        board.poll()
+
+    assert board.outcome(ready) is None
+    assert board.jobs("review") == []
+    assert board.ci_wait() == ["ci-pending"]
+    with board.queue.connect() as connection:
+        outcomes = [
+            row["outcome"]
+            for row in connection.execute(
+                "SELECT outcome FROM ci_fresh_runs WHERE trigger = 'main-fix-proof'"
+            ).fetchall()
+        ]
+
+    if case == "proof-workflow-503":
+        assert lookups == [(FACTORY_REPO, "900"), (FACTORY_REPO, "900")]
+        assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+        assert outcomes == ["requested"]
+    elif case == "base-checks-503":
+        assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+        assert outcomes == ["requested"]
+    elif case == "pre-post-ref-read-503":
+        posts = [call for call in gh_calls if "POST" in call]
+        ref_gets = [call for call in gh_calls if any("/git/ref/heads/" in part for part in call)]
+        assert len(ref_gets) == 2
+        assert len(posts) == 1
+        assert outcomes == ["requested"]
+    elif case == "ambiguous-post-not-retried":
+        posts = [call for call in gh_calls if "POST" in call]
+        assert len(posts) == 1
+        assert outcomes == ["ambiguous"]
+    elif case == "permanent-workflow-404":
+        assert lookups == [(FACTORY_REPO, "900")]
+        assert dispatches == []
+        assert outcomes == ["unavailable"]

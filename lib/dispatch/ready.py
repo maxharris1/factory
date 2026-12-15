@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
@@ -115,6 +115,7 @@ _UNANNOUNCED_GREEN_STATES = frozenset({"building", "fixing", "review"})
 _UNANNOUNCED_GREEN_SOURCE = "unannounced-green-head"
 _CI_LOG_READS = 64
 MAIN_FIX_PROOF_TRIGGER = "main-fix-proof"
+_SHARD_FRACTION = re.compile(r"^(.*)\(([1-9][0-9]*)/([1-9][0-9]*)\)(.*)$")
 READY_TAKEOVERS = ("queued-review", "answered-review", "queued-ci-fix")
 _REENTERS_FROM = {"handoff": ("handed-off", "merge-queue"), "rebase": ("fixing",)}
 
@@ -1284,13 +1285,38 @@ class ReadyMixin:
         if verdict.status == "failure":
             return verdict, False
         if verdict.status == "success":
-            return (result, True) if result.status == "success" else "ci-pending"
+            if result.status == "success" and self._main_fix_shards_complete(
+                ticket, required, result
+            ):
+                return result, True
+            return "ci-pending"
         missing_globs = tuple(
             glob for glob in required if f"{glob} (not reported)" in verdict.pending
         )
         if missing_globs:
             self._dispatch_main_fix_proof(ticket, head, branch, missing_globs)
         return "ci-pending"
+
+    def _main_fix_shards_complete(
+        self, ticket: TrackedTicket, required: tuple[str, ...], result: CIResult
+    ) -> bool:
+        base_branch = ticket.pr_base or ticket.factory.base_branch
+        base = self._base_checks_for(ticket.repo, base_branch)
+        if base is None:
+            return False
+        expected: set[str] = set()
+        for glob in required:
+            matched = {name for name in base if fnmatchcase(name, glob)}
+            if not matched:
+                return False
+            expected.update(matched)
+        latest = _latest_required_checks(result, required)
+        if not latest or any(row.conclusion != "success" for row in latest.values()):
+            return False
+        expected.update(_shard_family_expected(latest))
+        return all(
+            name in latest and latest[name].conclusion == "success" for name in expected
+        )
 
     def _dispatch_main_fix_proof(
         self,
@@ -1330,6 +1356,13 @@ class ReadyMixin:
                 try:
                     wf_id, wf_path = self.ci_proof_workflow(ticket.repo, run_id)
                 except Exception as exc:
+                    if _is_transient_proof_error(exc):
+                        if self.log is not None:
+                            self.log(
+                                f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
+                                f"workflow lookup failed ({_safe_refusal(exc)[0]}); will retry"
+                            )
+                        return
                     unavailable_detail = _safe_refusal(exc)[0]
                     break
                 workflows[wf_id] = wf_path
@@ -1371,15 +1404,36 @@ class ReadyMixin:
             ).rowcount
         if not inserted:
             return
+        retry_before_post = False
         detail: str | None = None
+        outcome = "refused"
         try:
             outcome = self.ci_dispatch(ticket.repo, workflow_id, branch, head)
             if outcome not in ("requested", "ambiguous", "moved"):
                 detail = f"unexpected dispatch outcome: {outcome!r}"
                 outcome = "refused"
         except Exception as exc:
-            outcome = "refused"
             detail = _safe_refusal(exc)[0]
+            if getattr(exc, "write_confirmed", True) is False and _is_transient_proof_error(exc):
+                retry_before_post = True
+            else:
+                outcome = "refused"
+        if retry_before_post:
+            with self._connect() as connection:
+                connection.execute(
+                    """
+                    DELETE FROM ci_fresh_runs
+                    WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
+                      AND outcome = 'dispatching'
+                    """,
+                    (*key, head, MAIN_FIX_PROOF_TRIGGER),
+                )
+            if self.log is not None:
+                self.log(
+                    f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
+                    f"pre-dispatch read failed ({detail}); will retry"
+                )
+            return
         with self._connect() as connection:
             connection.execute(
                 """
@@ -2776,9 +2830,16 @@ def _check_row_order(row: CheckRow) -> tuple[int, int]:
     return run, check
 
 
-def _main_fix_proof_comment(
-    repo: str, head: str, result: CIResult, required: tuple[str, ...]
-) -> tuple[str, str]:
+def _is_transient_proof_error(exc: Exception) -> bool:
+    if getattr(exc, "retryable", False) or getattr(exc, "rate_limited", False):
+        return True
+    status = getattr(exc, "http_status", None)
+    if isinstance(status, int):
+        return status >= 500 or status == 429
+    return isinstance(exc, (OSError, TimeoutError))
+
+
+def _latest_required_checks(result: CIResult, required: tuple[str, ...]) -> dict[str, CheckRow]:
     latest: dict[str, CheckRow] = {}
     for row in result.gate_checks:
         if not any(fnmatchcase(row.name, glob) for glob in required):
@@ -2786,6 +2847,27 @@ def _main_fix_proof_comment(
         current = latest.get(row.name)
         if current is None or _check_row_order(row) > _check_row_order(current):
             latest[row.name] = row
+    return latest
+
+
+def _shard_family_expected(names: Iterable[str]) -> set[str]:
+    expected: set[str] = set()
+    for name in names:
+        match = _SHARD_FRACTION.fullmatch(name)
+        if match is None:
+            continue
+        prefix, index_str, total_str, suffix = match.groups()
+        index, total = int(index_str), int(total_str)
+        if 1 <= index <= total:
+            for shard in range(1, total + 1):
+                expected.add(f"{prefix}({shard}/{total}){suffix}")
+    return expected
+
+
+def _main_fix_proof_comment(
+    repo: str, head: str, result: CIResult, required: tuple[str, ...]
+) -> tuple[str, str]:
+    latest = _latest_required_checks(result, required)
     shards = [latest[name] for name in sorted(latest, key=_shard_sort_key)]
     run_urls = [
         f"https://github.com/{repo}/actions/runs/{run_id}"

@@ -1446,7 +1446,12 @@ class GitHubReviewActions:
     def proof_workflow(self, repo: str, run_id: str) -> tuple[int, str]:
         if not isinstance(run_id, str) or not re.fullmatch(r"[0-9]+", run_id):
             raise GitHubAdapterError("Actions run id is not a number")
-        run = _object(self._json(f"{_repo_path(repo)}/actions/runs/{run_id}"))
+        try:
+            raw = self._json(f"{_repo_path(repo)}/actions/runs/{run_id}")
+        except GitHubAdapterError as exc:
+            exc.retryable = _transient(exc) or exc.rate_limited
+            raise
+        run = _object(raw)
         workflow_id = _int(run.get("workflow_id"))
         if workflow_id is None:
             raise GitHubAdapterError("workflow run has no numeric workflow id")
@@ -1469,10 +1474,17 @@ class GitHubReviewActions:
             raise GitHubAdapterError("Actions workflow id is not a number")
 
         try:
-            tip = self._branch_tip(path, branch, use_cache=False)
+            raw_ref = self._json(f"{path}/git/ref/heads/{branch}", use_cache=False)
         except GitHubAdapterError as exc:
             if exc.http_status == 404:
                 return "moved"
+            exc.write_confirmed = False
+            exc.retryable = _transient(exc) or exc.rate_limited
+            raise
+        try:
+            tip = _ref_sha(_object(raw_ref), branch)
+        except GitHubAdapterError as exc:
+            exc.write_confirmed = False
             raise
         if tip != head:
             return "moved"
