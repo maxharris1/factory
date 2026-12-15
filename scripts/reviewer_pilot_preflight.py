@@ -146,11 +146,19 @@ def _route_state(row: dict) -> str:
 
 
 def _missing_execution(row: dict) -> bool:
-    return row.get("executed") is False or bool(row.get("missing_execution")) or _route_state(row) == "missing-execution"
+    return (
+        eval_route_outcomes._invalid_execution_route(row)
+        or row.get("executed") is False
+        or bool(row.get("missing_execution"))
+        or _route_state(row) == "missing-execution"
+    )
 
 
 def _is_fallback(row: dict, route: str) -> bool:
     executed = reviewer_pilot._executed_route(row)
+    if eval_route_outcomes._invalid_execution_route(row):
+        # A distinct alias can disprove a match, but cannot prove execution.
+        executed = eval_route_outcomes._alias_label(row)
     return (
         row.get("fallback") is True
         or _route_state(row) == "fallback"
