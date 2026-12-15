@@ -20,7 +20,7 @@ class ApprovalCoverageMixin:
         return patches is not None and patches[0] == patches[1]
 
     def _patch_changed(self, ticket: TrackedTicket, approved_head: str, head: str) -> bool:
-        """Both stable patch ids read, and head's differs: an unread one never counts."""
+        """True only when both patch ids read and differ; an unread id is not a change."""
         if _matching_head(approved_head, head) is not None:
             return False
         patches = self._read_patches(ticket, approved_head, head)

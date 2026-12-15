@@ -485,7 +485,7 @@ class MergeQueueMixin:
             self.queue.cancel(str(job["id"]), reason, connection=connection)
 
     def _uncovered_queue_head(self, ticket: TrackedTicket, head: str) -> str | None:
-        """The approved head when head is a proven new patch its approval does not cover."""
+        """The approved head, when head is a proven new patch that approval does not cover."""
         approved = self._queue_row(ticket)["approved_head"]
         if approved is None or not self._patch_changed(ticket, str(approved), head):
             return None
