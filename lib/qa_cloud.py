@@ -92,6 +92,7 @@ UnservedReason = Literal[
 ]
 MOVE_REASONS: frozenset[str] = frozenset(get_args(MoveReason))
 UNSERVED_REASONS: frozenset[str] = frozenset(get_args(UnservedReason))
+PERMANENT_UNSERVED_REASONS: frozenset[str] = frozenset({"unconfigured", "unregistered"})
 _UNSET = object()
 
 OPEN = ("launching", "running")
@@ -1470,6 +1471,7 @@ class QaWorker:
     progress: ProgressRecorder | _ProgressDefault | None = _AUTO_PROGRESS
     _progress_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _progress_errors: set[str] = field(default_factory=set, init=False, repr=False)
+    _usage_limited_until: dict[str, float] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.progress is _AUTO_PROGRESS:
@@ -1747,9 +1749,51 @@ class QaWorker:
             if noted:
                 self.log(f"qa job {job.id}: unserved (assigned {assignment.selected}, low-disk)")
             return
+        with self.queue.connect() as connection:
+            pre_spent = self._spent_recipients(connection, now)
+            pre_reasons: dict[str, MoveReason] = {}
+            for candidate in assignment.order:
+                reason = self._pre_plan_ineligible_reason(connection, job, candidate, now, spent=pre_spent)
+                if reason is None:
+                    pre_reasons.clear()
+                    break
+                pre_reasons[candidate] = reason
+        if pre_reasons and any(reason not in PERMANENT_UNSERVED_REASONS for reason in pre_reasons.values()):
+            try:
+                self._storage(job)
+            except ValueError as exc:
+                self._unplanned(job, exc, now)
+                return
+            noted_unserved_pre: str | None = None
+            with self.queue.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                _restart_wait(connection, job.id, now)
+                if _record_unserved_event(
+                    connection, job, assigned=assignment.selected, stage="claim", now=now, reasons=pre_reasons
+                ):
+                    noted_unserved_pre = _format_unserved_reasons(pre_reasons)
+                connection.commit()
+            if noted_unserved_pre is not None:
+                self.log(f"qa job {job.id}: unserved (assigned {assignment.selected}, {noted_unserved_pre})")
+            return
         try:
             plan = self._plan(job)
         except Exception as exc:
+            if not isinstance(exc, ValueError):
+                with self.queue.connect() as connection:
+                    spent = self._spent_recipients(connection, now)
+                    selected_reason = self._pre_plan_ineligible_reason(
+                        connection, job, assignment.selected, now, spent=spent
+                    )
+                if selected_reason is not None and selected_reason not in PERMANENT_UNSERVED_REASONS:
+                    try:
+                        self._storage(job)
+                    except ValueError as storage_exc:
+                        self._unplanned(job, storage_exc, now)
+                        return
+                    with self.queue.connect() as connection:
+                        _restart_wait(connection, job.id, now)
+                    return
             self._unplanned(job, exc, now)
             return
         candidates = (assignment.selected,) if plan.qa.shootout else assignment.order
@@ -1757,10 +1801,11 @@ class QaWorker:
         moved_log: tuple[str, MoveReason] | None = None
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            spent = self._spent_recipients(connection, now)
             reasons: dict[str, MoveReason] = {}
             chosen: str | None = None
             for candidate in candidates:
-                ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now)
+                ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now, spent=spent)
                 if ineligible is None:
                     chosen = candidate
                     break
@@ -1769,7 +1814,8 @@ class QaWorker:
                 for candidate, reason in reasons.items():
                     if reason == "capacity":
                         waiting[candidate] += 1
-                _restart_wait(connection, job.id, now)
+                if any(reason not in PERMANENT_UNSERVED_REASONS for reason in reasons.values()):
+                    _restart_wait(connection, job.id, now)
                 if _record_unserved_event(
                     connection, job, assigned=assignment.selected, stage="claim", now=now, reasons=reasons
                 ):
@@ -1883,13 +1929,24 @@ class QaWorker:
                     if all(item.name != runner for item in plan.qa.runners)
                     else "unregistered" if runner not in self.runners else None
                 )
+                persistent_spent: frozenset[str] = frozenset()
+                if unusable is None and runner in self.shares_usage_with:
+                    with self.queue.connect() as connection:
+                        persistent_spent = self._spent_recipients(connection, self.queue.now())
+                    if self.shares_usage_with[runner] in persistent_spent:
+                        unusable = "shared-account-limit"
                 if unusable is not None:
                     launch_reasons[runner] = unusable
-                    spent = frozenset(self.shares_usage_with[name] for name in limited)
+                    spent = persistent_spent | frozenset(self.shares_usage_with[name] for name in limited)
                     moved, skipped = self._move_to_next(job, plan, row, runner, unusable, spent)
                     if moved is None:
+                        unusable_exc: Exception = (
+                            UsageLimit("shared account limit")
+                            if unusable == "shared-account-limit"
+                            else RunnerOutage(f"runner {unusable}")
+                        )
                         self._requeue(
-                            job, plan, runner, RunnerOutage(f"runner {unusable}"), limited,
+                            job, plan, runner, unusable_exc, limited,
                             launch_reasons=launch_reasons, skipped_reasons=skipped, spent=spent,
                         )
                         return "requeued"
@@ -1909,14 +1966,19 @@ class QaWorker:
                     self._progress(row, Milestone.LAUNCH_CALLED, row.launch_called_at)
                     self._close(row, "gap", f"launch-failed:{type(exc).__name__}")
                     return "gap"
+                now = self.queue.now()
                 with self.queue.connect() as connection:
-                    _back_off(connection, runner, self.queue.now() + BACKOFF_SECONDS)
+                    _back_off(connection, runner, now + BACKOFF_SECONDS)
                     if isinstance(exc, RunnerOutage):
-                        _runner_failed(connection, job.request.repo, runner, type(exc).__name__, self.queue.now())
+                        _runner_failed(connection, job.request.repo, runner, type(exc).__name__, now)
                 launch_reason: MoveReason = "launch-usage-limit" if isinstance(exc, UsageLimit) else "launch-outage"
                 launch_reasons[runner] = launch_reason
                 if isinstance(exc, UsageLimit) and runner in self.shares_usage_with:
                     limited.append(runner)
+                    recipient = self.shares_usage_with[runner]
+                    self._usage_limited_until[recipient] = max(
+                        self._usage_limited_until.get(recipient, 0.0), now + BACKOFF_SECONDS
+                    )
                 spent = frozenset(self.shares_usage_with[name] for name in limited)
                 moved, skipped = self._move_to_next(job, plan, row, runner, launch_reason, spent)
                 if moved is None:
@@ -3005,6 +3067,7 @@ class QaWorker:
                     ),
                 )
                 if assignment is not None:
+                    all_spent = spent | self._spent_recipients(connection, now)
                     unserved_reasons: dict[str, MoveReason] = {
                         **(skipped_reasons or {}),
                         **(launch_reasons or {}),
@@ -3012,7 +3075,7 @@ class QaWorker:
                     for candidate in assignment.order:
                         if candidate in unserved_reasons:
                             continue
-                        ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now, spent=spent)
+                        ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now, spent=all_spent)
                         if ineligible is not None:
                             unserved_reasons[candidate] = ineligible
                     if _record_unserved_event(
@@ -3050,17 +3113,18 @@ class QaWorker:
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             now = self.queue.now()
+            all_spent = spent | self._spent_recipients(connection, now)
             chosen: str | None = None
             for candidate in following:
                 if assignment is not None:
-                    ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now, spent=spent)
+                    ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now, spent=all_spent)
                     if ineligible is not None:
                         skipped[candidate] = ineligible
                         continue
                 else:
                     if (
                         candidate not in self.runners
-                        or self.shares_usage_with.get(candidate) in spent
+                        or self.shares_usage_with.get(candidate) in all_spent
                         or _backed_off(connection, candidate, now)
                         or self._yields(connection, job.id, candidate, plan.qa, now) is not None
                         or _open_count(connection, candidate) >= self.max_cloud_lanes
@@ -3090,6 +3154,67 @@ class QaWorker:
             connection.commit()
         return (replace(row, runner=chosen, launch_called_at=now) if moved and chosen is not None else None), skipped
 
+    def _spent_recipients(self, connection: sqlite3.Connection, now: float) -> frozenset[str]:
+        if not self.shares_usage_with:
+            return frozenset()
+        backed_off = {
+            row[0]
+            for row in connection.execute(
+                "SELECT runner FROM qa_runner_backoff WHERE until > ?", (now,)
+            ).fetchall()
+            if row[0] in self.shares_usage_with
+        }
+        if not backed_off:
+            return frozenset()
+        spent: set[str] = {
+            self.shares_usage_with[name]
+            for name in backed_off
+            if self._usage_limited_until.get(self.shares_usage_with[name], 0.0) > now
+        }
+        rows = connection.execute(
+            """
+            SELECT event, detail FROM job_events
+            WHERE event IN ('qa-requeued', 'qa-runner-moved') AND recorded_at > ?
+            """,
+            (now - BACKOFF_SECONDS,),
+        ).fetchall()
+        for row in rows:
+            if row["event"] == "qa-requeued":
+                for entry in row["detail"].split(","):
+                    name, _, cause = entry.partition(":")
+                    if cause == UsageLimit.__name__ and name in backed_off:
+                        spent.add(self.shares_usage_with[name])
+            else:
+                try:
+                    payload = json.loads(row["detail"])
+                except json.JSONDecodeError:
+                    continue
+                if (
+                    isinstance(payload, Mapping)
+                    and payload.get("reason") == "launch-usage-limit"
+                    and payload.get("from") in backed_off
+                ):
+                    spent.add(self.shares_usage_with[payload["from"]])
+        return frozenset(spent)
+
+    def _pre_plan_ineligible_reason(
+        self,
+        connection: sqlite3.Connection,
+        job: Job,
+        runner: str,
+        now: float,
+        *,
+        spent: frozenset[str] = frozenset(),
+    ) -> MoveReason | None:
+        if runner not in self.runners:
+            return "unregistered"
+        if _backed_off(connection, runner, now):
+            return "circuit-open" if _circuit_open(connection, job.request.repo, runner) else "backoff"
+        recipient = self.shares_usage_with.get(runner)
+        if recipient is not None and recipient in spent:
+            return "shared-account-limit"
+        return None
+
     def _ineligible_reason(
         self,
         connection: sqlite3.Connection,
@@ -3102,15 +3227,12 @@ class QaWorker:
     ) -> MoveReason | None:
         if all(item.name != runner for item in qa.runners):
             return "unconfigured"
-        if runner not in self.runners:
-            return "unregistered"
-        if _backed_off(connection, runner, now):
-            return "circuit-open" if _circuit_open(connection, job.request.repo, runner) else "backoff"
-        recipient = self.shares_usage_with.get(runner)
-        if recipient is not None and recipient in spent:
-            return "shared-account-limit"
+        pre = self._pre_plan_ineligible_reason(connection, job, runner, now, spent=spent)
+        if pre is not None:
+            return pre
         if self._paused(connection, runner, qa, now) is not None:
             return "paused"
+        recipient = self.shares_usage_with.get(runner)
         if recipient is not None and recipient in self._owed(connection, job.id):
             serving = self.recipient_serving(connection, recipient)
             if claim_order(connection, recipient, now=now, serving=serving):

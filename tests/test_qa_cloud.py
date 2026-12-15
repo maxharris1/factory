@@ -2313,14 +2313,34 @@ def test_no_eligible_runner_stays_queued_and_unserved(tmp_path: Path, case: str)
         lab.tick()
         assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
         assert lab.fakes["cursor-cloud"].launched == []
+        launch_unserved = {
+            "assigned": "claude-cloud",
+            "reasons": {"claude-cloud": "launch-usage-limit", "cursor-cloud": "shared-account-limit"},
+            "stage": "launch",
+        }
+        assert _assignment_events(lab, job_id, "qa-unserved") == [launch_unserved]
+        assert any("unserved" in line for line in lab.logs)
+
+        lab.tick()
+        lab.worker = lab.new_worker()
+        lab.tick()
+        assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+        assert lab.fakes["cursor-cloud"].launched == []
+        assert _assignment_events(lab, job_id, "qa-runner-moved") == []
         assert _assignment_events(lab, job_id, "qa-unserved") == [
+            launch_unserved,
             {
                 "assigned": "claude-cloud",
-                "reasons": {"claude-cloud": "launch-usage-limit", "cursor-cloud": "shared-account-limit"},
-                "stage": "launch",
-            }
+                "reasons": {"claude-cloud": "backoff", "cursor-cloud": "shared-account-limit"},
+                "stage": "claim",
+            },
         ]
-        assert any("unserved" in line for line in lab.logs)
+
+        run.now[0] += BACKOFF_SECONDS
+        lab.tick(2)
+        assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done",)]
+        assert len(lab.fakes["claude-cloud"].launched) == 1
+        assert lab.fakes["cursor-cloud"].launched == []
         return
 
     if case == "both-paused":
@@ -2507,6 +2527,237 @@ def test_assigned_receipt_reports_unmoved_and_unaccepted_attempts(tmp_path: Path
     assert parsed["result"] == "BLOCKED"
     assert parsed["runner"] == "claude-cloud"
     assert "Runner: assigned cursor-cloud, accepted none (attempted claude-cloud; moved: paused)" in comment
+
+
+def test_shared_account_usage_limit_blocks_sibling_across_jobs_and_allows_outage_fallback(tmp_path: Path) -> None:
+    shares = {"claude-cloud": "claude", "cursor-cloud": "claude"}
+    lab = Lab(
+        tmp_path / "usage-limit",
+        gate="block",
+        lanes=1,
+        runners=("claude-cloud", "cursor-cloud"),
+        allocation=QaAllocation(1, (("claude-cloud", 100), ("cursor-cloud", 0))),
+        shares_usage_with=shares,
+    )
+    run = lab.run
+    run_id_1 = _ready_thread(lab)
+    job_1 = _qa_job_id(lab, run_id_1)
+    lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("shared limit"))
+    lab.tick()
+    assert run.rows("SELECT state FROM jobs WHERE id = ?", job_1) == [("queued",)]
+
+    detail_2 = {
+        "action": "qa",
+        "head": HEAD_A,
+        "scope": "full",
+        "runner": "cursor-cloud",
+        "arm": "primary",
+        "scenarios": ["qa-1"],
+        "live": live(1),
+        "regression": [],
+        "new": [],
+        "run_id": "run-sibling-shared-2",
+        "pr_number": "834",
+        "assignment": {
+            "selected": {"runner": "cursor-cloud", "environment": "full-stack", "model": None},
+            "fallbacks": [{"runner": "claude-cloud", "environment": "full-stack", "model": None}],
+        },
+    }
+    job_2 = run.queue.enqueue(
+        JobRequest(
+            repo=REPO, ticket_id="785", action="qa", recipient="qa", source_comment_id="c-785",
+            timeout_seconds=300, head=HEAD_A, detail=json.dumps(detail_2),
+        ),
+        dedupe_key="qa:785:cursor-cloud:primary",
+    ).id
+    lab.tick()
+    assert run.rows("SELECT state FROM jobs WHERE id = ?", job_2) == [("queued",)]
+    assert lab.fakes["cursor-cloud"].launched == []
+    assert _assignment_events(lab, job_2, "qa-unserved") == [
+        {
+            "assigned": "cursor-cloud",
+            "reasons": {"claude-cloud": "backoff", "cursor-cloud": "shared-account-limit"},
+            "stage": "claim",
+        }
+    ]
+
+    lab_outage = Lab(
+        tmp_path / "outage",
+        gate="block",
+        lanes=1,
+        runners=("claude-cloud", "cursor-cloud"),
+        allocation=QaAllocation(1, (("claude-cloud", 100), ("cursor-cloud", 0))),
+        shares_usage_with=shares,
+    )
+    run_outage_id = _ready_thread(lab_outage)
+    job_outage = _qa_job_id(lab_outage, run_outage_id)
+    lab_outage.fakes["claude-cloud"].launch_errors.append(RunnerOutage("upstream 503"))
+    lab_outage.tick(3)
+    assert lab_outage.run.rows("SELECT state FROM jobs WHERE id = ?", job_outage) == [("done",)]
+    assert len(lab_outage.fakes["cursor-cloud"].launched) == 1
+    assert "Runner: assigned claude-cloud, accepted cursor-cloud (moved: launch-outage)" in lab_outage.only_comment()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["single-unregistered", "all-permanent-mixed", "mixed-permanent-and-transient"],
+)
+def test_permanent_unserved_assignment_times_out_visibly(tmp_path: Path, case: str) -> None:
+    if case == "single-unregistered":
+        runners = ("cursor-cloud",)
+        allocation = QaAllocation(1, (("cursor-cloud", 100),))
+        shares: dict[str, str] = {}
+    else:
+        runners = ("claude-cloud", "cursor-cloud")
+        allocation = QaAllocation(1, (("claude-cloud", 0), ("cursor-cloud", 100)))
+        shares = BOTH if case == "mixed-permanent-and-transient" else {}
+    lab = Lab(
+        tmp_path,
+        gate="block",
+        lanes=1,
+        runners=runners,
+        allocation=allocation,
+        shares_usage_with=shares,
+        timeout_minutes=5,
+    )
+    run = lab.run
+    run_id = _ready_thread(lab)
+    job_id = _qa_job_id(lab, run_id)
+    [(initial_activity,)] = run.rows("SELECT last_activity_at FROM jobs WHERE id = ?", job_id)
+    lab.worker.runners = {"claude-cloud": lab.fakes["claude-cloud"]}
+    if case == "all-permanent-mixed":
+        only_cursor = replace(
+            run.thread.base.factory.qa,
+            runners=tuple(item for item in run.thread.base.factory.qa.runners if item.name == "cursor-cloud"),
+        )
+        lab.worker.factory = lambda repo: replace(run.thread.base.factory, qa=only_cursor)
+    elif case == "mixed-permanent-and-transient":
+        pause = _pause(lab, "claude", 600)
+
+    for step in range(15):
+        lab.tick()
+        if step == 1 and case != "mixed-permanent-and-transient":
+            assert run.rows("SELECT state, last_activity_at FROM jobs WHERE id = ?", job_id) == [
+                ("queued", initial_activity)
+            ]
+        run.dispatcher.reconcile_jobs()
+
+    if case == "mixed-permanent-and-transient":
+        assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+        assert run.rows("SELECT event FROM job_events WHERE job_id = ? AND event = 'timed-out'", job_id) == []
+        run.now[0] = pause.until + 1
+        lab.tick(3)
+        assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done",)]
+        assert "Runner: assigned cursor-cloud, accepted claude-cloud (moved: unregistered)" in lab.only_comment()
+        return
+
+    [(state, last_activity)] = run.rows("SELECT state, last_activity_at FROM jobs WHERE id = ?", job_id)
+    assert state == "failed"
+    assert last_activity == initial_activity + 300.0
+    events = [event for (event,) in run.rows("SELECT event FROM job_events WHERE job_id = ? ORDER BY id", job_id)]
+    assert "qa-unserved" in events
+    assert "timed-out" in events
+    assert "qa-no-retry" in events
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "single-runner-factory-outage",
+        "single-runner-base-commit-outage",
+        "two-runner-fallback-factory-outage",
+        "assigned-missing-storage-still-fails",
+    ],
+)
+def test_assigned_runner_backoff_never_reads_factory_md_or_fails_on_outage(tmp_path: Path, case: str) -> None:
+    if case == "two-runner-fallback-factory-outage":
+        runners = ("claude-cloud", "cursor-cloud")
+        allocation = QaAllocation(1, (("claude-cloud", 100), ("cursor-cloud", 0)))
+        shares = BOTH
+    else:
+        runners = ("claude-cloud",)
+        allocation = QaAllocation(1, (("claude-cloud", 100),))
+        shares = {}
+    lab = Lab(
+        tmp_path,
+        gate="block",
+        lanes=1,
+        runners=runners,
+        allocation=allocation,
+        shares_usage_with=shares,
+    )
+    run = lab.run
+    run_id = _ready_thread(lab)
+    job_id = _qa_job_id(lab, run_id)
+
+    if case == "assigned-missing-storage-still-fails":
+        _set_backoff(lab, "claude-cloud")
+        lab.worker.evidence = {}
+        lab.tick()
+        assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("failed",)]
+        assert run.rows("SELECT event FROM job_events WHERE job_id = ? AND event = 'qa-no-plan'", job_id) == [
+            ("qa-no-plan",)
+        ]
+        return
+
+    if case == "two-runner-fallback-factory-outage":
+        pause = _pause(lab, "cursor", 60)
+        lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+        lab.tick()
+        assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+        run.now[0] = pause.until + 1
+        known = lab.worker.factory
+        outage_until = run.now[0] + 90
+
+        def flaky_factory(repo: str):
+            if run.now[0] < outage_until:
+                raise OSError("factory.md returned HTTP 503")
+            return known(repo)
+
+        lab.worker.factory = flaky_factory
+        while run.now[0] < outage_until:
+            lab.tick()
+        run.dispatcher.reconcile_jobs()
+        assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+        assert run.rows("SELECT event FROM job_events WHERE job_id = ? AND event = 'qa-no-plan'", job_id) == []
+        lab.tick(3)
+        assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done",)]
+        assert "Runner: assigned claude-cloud, accepted cursor-cloud (moved: backoff)" in lab.only_comment()
+        return
+
+    lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+    lab.tick()
+    assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("queued",)]
+    fetches: list[float] = []
+    if case == "single-runner-factory-outage":
+        known = lab.worker.factory
+
+        def outage(repo: str):
+            if run.now[0] < 1300:
+                fetches.append(run.now[0])
+                raise OSError("factory.md returned HTTP 503")
+            return known(repo)
+
+        lab.worker.factory = outage
+    else:
+        lab.worker = lab.new_worker()
+        known_base = lab.worker.base_commit
+
+        def base_outage(repo: str, branch: str, head: str) -> str:
+            if run.now[0] < 1300:
+                fetches.append(run.now[0])
+                raise OSError("base fetch outage")
+            return known_base(repo, branch, head)
+
+        lab.worker.base_commit = base_outage
+
+    while run.now[0] < 1300:
+        lab.tick()
+    assert fetches == []
+    run.dispatcher.reconcile_jobs()
+    lab.tick(2)
+    assert run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("done",)]
+    assert run.rows("SELECT event FROM job_events WHERE job_id = ? AND event = 'qa-no-plan'", job_id) == []
 
 
 def test_no_runner_registered_claims_nothing(tmp_path: Path) -> None:
