@@ -17,7 +17,8 @@ from typing import Any
 
 from lib import qa_browser_evidence
 from lib import qa_capabilities as caps
-from lib import qa_fixture_db
+from lib import qa_exploration, qa_fixture_db
+from lib.brief.qa import Scenario as LaneScenario
 from lib.factory_md import QA_RUNNERS, QaConfig
 from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, Capability
 from lib.qa_env_manifest import (
@@ -236,6 +237,36 @@ def accept(measurement: LaneMeasurement, expected: LaneBinding) -> LaneMeasureme
     if changed:
         return Stale(changed, "fresh observations required")
     return measurement
+
+
+def gate_exploration(
+    measurement: LaneMeasurement,
+    expected: LaneBinding,
+    found: qa_exploration.Config | None,
+    scenarios: Sequence[LaneScenario],
+    qa: QaConfig,
+    *,
+    kind: str,
+) -> qa_exploration.Offer | qa_exploration.Unavailable:
+    if found is None:
+        return qa_exploration.Unavailable("not requested")
+    accepted = accept(measurement, expected)
+    if isinstance(accepted, Stale):
+        return qa_exploration.Unavailable(f"stale lane measurement ({', '.join(accepted.fields)})")
+
+    failures = [
+        f"{item.capability} unavailable: {item.reason}"
+        for item in accepted.measured
+        if item.status == UNAVAILABLE
+    ]
+    if failures:
+        return qa_exploration.Unavailable("; ".join(failures))
+
+    manifest = accepted.manifest
+    statuses = {item.capability: item.status for item in accepted.measured}
+    if manifest is None or {cap.name: cap.status for cap in manifest.capabilities} != statuses:
+        return qa_exploration.Unavailable("manifest does not match the lane measurement")
+    return qa_exploration.offer(found, scenarios, manifest, qa, kind=kind, attempt=expected.attempt)
 
 
 class _Unavailable(Exception):
