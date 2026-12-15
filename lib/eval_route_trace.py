@@ -246,8 +246,10 @@ def _counts(attempts: list[dict], tickets: list[str]) -> dict[str, dict[str, int
 
 
 def trace(db: Path, project: str, since: str | None = None, until: str | None = None,
-          cutoff: str | None = None) -> dict:
-    frozen = eval_corpus.cohort(db, since, until, cutoff, attempts_for=project)
+          cutoff: str | None = None, *, until_exclusive: bool = False) -> dict:
+    frozen = eval_corpus.cohort(
+        db, since, until, cutoff, attempts_for=project, until_exclusive=until_exclusive,
+    )
     records = frozen["records"]
     ids = sorted({a["job_id"] for r in records for a in r["attempts"] if a["job_id"] != UNKNOWN})
     with closing(eval_corpus._standalone_snapshot(db)) as connection:

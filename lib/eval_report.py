@@ -335,6 +335,7 @@ FollowUp = tuple[str, str, str]
 class MetricWindow:
     since: float | None = None
     until: float | None = None
+    until_exclusive: bool = False
 
     def sql(self, column: str) -> tuple[str, tuple[float, ...]]:
         clauses: list[str] = []
@@ -343,7 +344,7 @@ class MetricWindow:
             clauses.append(f"{column} >= ?")
             params.append(self.since)
         if self.until is not None:
-            clauses.append(f"{column} <= ?")
+            clauses.append(f"{column} {'<' if self.until_exclusive else '<='} ?")
             params.append(self.until)
         return " AND ".join(clauses) or "1", tuple(params)
 
@@ -352,7 +353,9 @@ class MetricWindow:
             return self.since is None and self.until is None
         if self.since is not None and at < self.since:
             return False
-        return self.until is None or at <= self.until
+        if self.until is None:
+            return True
+        return at < self.until if self.until_exclusive else at <= self.until
 
     def text(self) -> str:
         start, end = (
@@ -1310,12 +1313,13 @@ WINDOWED_METRICS = (
 )
 
 
-def metric_window(since: str | None, until: str | None) -> MetricWindow:
+def metric_window(since: str | None, until: str | None, *, until_exclusive: bool = False) -> MetricWindow:
     return MetricWindow(
         *(
             None if bound is None else bound.timestamp()
             for bound in (_bound(since, "--since"), _bound(until, "--until"))
-        )
+        ),
+        until_exclusive=until_exclusive,
     )
 
 
