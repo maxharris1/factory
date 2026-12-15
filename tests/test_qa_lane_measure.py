@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from typing import Any
 import pytest
 
 from lib import qa_capabilities as caps
+from lib import qa_fixture_db
 from lib.factory_md import QA_RUNNERS, QaConfig, QaLane, QaRunner
 from lib.qa_env_manifest import ClaimRequirement, ManifestOrigin
 from lib.qa_fixture_db import FixtureRefused, LaneHandle, claim
@@ -1086,3 +1088,192 @@ def test_default_open_page_without_playwright_is_unavailable(
         caps.UNAVAILABLE,
         "no browser driver (ModuleNotFoundError)",
     )
+
+
+def _fixture_lane(
+    tmp_path: Path, env: dict[str, str], *, table: str = "items", value: str = "seed"
+) -> tuple[LaneHandle, dict[str, qa_fixture_db.TableStat]]:
+    handle = _claim_lane(tmp_path, env)
+    with sqlite3.connect(handle.db) as conn:
+        conn.execute(f'CREATE TABLE "{table}" (id INTEGER PRIMARY KEY, value TEXT)')
+        conn.executemany(f'INSERT INTO "{table}" (value) VALUES (?)', [(value,), ("other",)])
+    conn.close()
+    qa_fixture_db.snapshot(handle, env=env)
+    return handle, qa_fixture_db.aggregate(handle, env=env)
+
+
+def _fixture_target(handle: LaneHandle, baseline: Any, env: dict[str, str]) -> LaneTarget:
+    return LaneTarget(handle=handle, baseline=baseline, browser=False, env=env)
+
+
+def _no_op(handle: LaneHandle, env: Any) -> None:
+    pass
+
+
+def _raise_query(handle: LaneHandle, env: Any) -> None:
+    raise sqlite3.OperationalError(f"{RAW_QUERY} {SECRET}")
+
+
+def test_measure_fixture_isolation_and_reset_measured(tmp_path: Path, env: dict[str, str]) -> None:
+    handle, baseline = _fixture_lane(tmp_path, env)
+    binding = _binding(tmp_path)
+
+    measurement = measure(binding, _fixture_target(handle, baseline, env), _qa_config(profile="none"), probes=_probes())
+
+    assert _statuses(measurement)[caps.DATASTORE] == caps.MEASURED
+    assert _statuses(measurement)[caps.FIXTURES] == caps.MEASURED
+    assert _reasons(measurement)[caps.DATASTORE] == "1 tables match claim baseline"
+    assert _reasons(measurement)[caps.FIXTURES] == "reset restored 1 tables to claim baseline"
+    assert measurement.observations is not None
+    data = measurement.observations.data
+    assert len(data) == 2
+    for record in data:
+        qa_fixture_db.check_record(record)
+        assert (record["lane"], record["run_id"]) == ("lane-a", "run-1")
+    assert data[0]["tables"] == {"items": {"before_rows": 2, "after_rows": 2, "changed": False}}
+    assert qa_fixture_db.aggregate(handle, env=env) == baseline
+    assert "qa_reset_probe" not in qa_fixture_db.tables(handle, env=env)
+    manifest = measurement.manifest
+    assert manifest is not None and manifest.scratch is not None
+    assert {str(handle.root), str(handle.db)} <= set(manifest.scratch.paths)
+    assert {cap.name: cap.status for cap in manifest.capabilities} == _statuses(measurement)
+    assert accept(measurement, binding) is measurement
+
+
+def test_measure_fixture_stale_row_fails_isolation_before_reset(tmp_path: Path, env: dict[str, str]) -> None:
+    handle, baseline = _fixture_lane(tmp_path, env)
+    with sqlite3.connect(handle.db) as conn:
+        conn.execute("INSERT INTO items (value) VALUES ('stale')")
+    conn.close()
+
+    measurement = measure(
+        _binding(tmp_path), _fixture_target(handle, baseline, env), _qa_config(), probes=_probes()
+    )
+
+    assert _statuses(measurement)[caps.DATASTORE] == caps.UNAVAILABLE
+    assert _reasons(measurement)[caps.DATASTORE] == "stale rows in 1 tables"
+    assert _statuses(measurement)[caps.FIXTURES] == caps.MEASURED
+    assert qa_fixture_db.aggregate(handle, env=env) == baseline
+
+
+@pytest.mark.parametrize("via", ["queue_db", "env"])
+def test_measure_refuses_production_fixture_before_mutation(tmp_path: Path, env: dict[str, str], via: str) -> None:
+    handle, baseline = _fixture_lane(tmp_path, env)
+    with sqlite3.connect(handle.db) as conn:
+        conn.execute("INSERT INTO items (value) VALUES ('post-snapshot')")
+    conn.close()
+    target = _fixture_target(handle, baseline, env)
+    if via == "queue_db":
+        target = replace(target, queue_db=handle.db)
+    else:
+        target = replace(target, env={**env, "ORCH_DB": str(handle.db)})
+
+    with pytest.raises(ValueError, match="overlaps production state"):
+        measure(_binding(tmp_path), target, _qa_config(), probes=_probes())
+
+    with sqlite3.connect(handle.db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM items").fetchone() == (3,)
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'qa_reset_probe'").fetchall() == []
+    conn.close()
+
+
+def test_measure_fixture_evidence_follows_runner_limitation(tmp_path: Path, env: dict[str, str]) -> None:
+    handle, baseline = _fixture_lane(tmp_path, env)
+    binding = _binding(tmp_path, runner="claude-cloud")
+    qa = _qa_config("full-stack", boot="docker compose up")
+
+    measurement = measure(binding, _fixture_target(handle, baseline, env), qa, probes=_probes())
+
+    assert _statuses(measurement)[caps.DATASTORE] == caps.UNAVAILABLE
+    assert _statuses(measurement)[caps.FIXTURES] == caps.MEASURED
+    assert measurement.observations is not None and len(measurement.observations.data) == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "datastore", "fixtures", "records"),
+    [
+        ("no-baseline", (caps.UNAVAILABLE, "no claim-time baseline"), (caps.UNAVAILABLE, "no claim-time baseline"), 0),
+        (
+            "reclaimed",
+            (caps.UNAVAILABLE, "fixture isolation refused (FixtureRefused)"),
+            (caps.UNAVAILABLE, "fixture isolation refused (FixtureRefused)"),
+            0,
+        ),
+        (
+            "foreign-owner",
+            (caps.UNAVAILABLE, "fixture root is not the scratch owner's root"),
+            (caps.UNAVAILABLE, "fixture root is not the scratch owner's root"),
+            0,
+        ),
+        ("no-op-mutate", (caps.MEASURED, "1 tables match claim baseline"), (caps.UNAVAILABLE, "probe mutation changed nothing"), 1),
+        ("no-op-restore", (caps.MEASURED, "1 tables match claim baseline"), (caps.UNAVAILABLE, "reset left 1 tables changed"), 2),
+        (
+            "raising-restore",
+            (caps.MEASURED, "1 tables match claim baseline"),
+            (caps.UNAVAILABLE, "fixture reset failed (OperationalError)"),
+            1,
+        ),
+        ("bad-table-name", (caps.UNAVAILABLE, "fixture evidence refused"), (caps.UNAVAILABLE, "fixture evidence refused"), 0),
+    ],
+)
+def test_measure_fixture_unavailable(
+    tmp_path: Path,
+    env: dict[str, str],
+    case: str,
+    datastore: tuple[str, str],
+    fixtures: tuple[str, str],
+    records: int,
+) -> None:
+    handle, baseline = _fixture_lane(tmp_path, env, table="bad-name" if case == "bad-table-name" else "items")
+    binding = _binding(tmp_path)
+    target = _fixture_target(handle, baseline, env)
+    probes = _probes()
+    if case == "no-baseline":
+        target = replace(target, baseline=None)
+    elif case == "reclaimed":
+        claim(handle.root, "run/orch.db", lane="lane-a", run_id="run-2", env=env)
+    elif case == "foreign-owner":
+        other = tmp_path / "other" / "lane-a"
+        other.mkdir(parents=True)
+        binding = _binding(tmp_path, owner=ScratchOwner(pid=1001, started=4200, root=str(other)))
+    elif case == "no-op-mutate":
+        probes = _probes(mutate=_no_op)
+    elif case == "no-op-restore":
+        probes = _probes(restore=_no_op)
+    elif case == "raising-restore":
+        probes = _probes(restore=_raise_query)
+
+    measurement = measure(binding, target, _qa_config(), probes=probes)
+
+    statuses, reasons = _statuses(measurement), _reasons(measurement)
+    assert (statuses[caps.DATASTORE], reasons[caps.DATASTORE]) == datastore
+    assert (statuses[caps.FIXTURES], reasons[caps.FIXTURES]) == fixtures
+    assert measurement.observations is not None
+    assert len(measurement.observations.data) == records
+
+
+def test_measure_fixture_receipt_counts_only(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nonce = "n0nce" * 6
+    monkeypatch.setattr(secrets, "token_hex", lambda nbytes=None: nonce)
+    handle, baseline = _fixture_lane(tmp_path, env, value=SECRET)
+
+    measurement = measure(
+        _binding(tmp_path), _fixture_target(handle, baseline, env), _qa_config(), probes=_probes(restore=_raise_query)
+    )
+
+    assert measurement.manifest is not None and measurement.observations is not None
+    dumped = json.dumps([measurement.receipt(), measurement.manifest.receipt(), measurement.observations.data])
+    banned = [SECRET, RAW_QUERY, nonce, "SELECT", "INSERT", "CREATE", *(stat.digest for stat in baseline.values())]
+    assert [word for word in banned if word in dumped] == []
+    assert all(len(item.reason) <= DETAIL_CAP and "\n" not in item.reason for item in measurement.measured)
+
+
+def test_lane_probes_and_target_validate_fixture_fields(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="callable"):
+        LaneProbes(mutate="insert")
+    with pytest.raises(ValueError, match="callable"):
+        LaneProbes(restore="backup")
+    with pytest.raises(ValueError, match="baseline"):
+        LaneTarget(baseline={"items": (2, "digest")})

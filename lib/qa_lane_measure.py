@@ -33,7 +33,7 @@ from lib.qa_env_manifest import (
     scope_for_lane,
     valid_scratch_path,
 )
-from lib.qa_fixture_db import FixtureRefused, LaneHandle
+from lib.qa_fixture_db import FixtureRefused, LaneHandle, TableStat
 from lib.qa_observations import DETAIL_CAP, Observations
 from lib.qa_storage import check_id
 from lib.redact import redact
@@ -52,6 +52,8 @@ _BROWSER_TIMEOUT_MS = 10_000
 _BROWSER_EXPECTED = ({"kind": "navigation", "method": "GET", "status": 200},)
 _REQUIRED_BROWSER_SIGNALS = ("response", "console")
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FixtureOp = Callable[[LaneHandle, Mapping[str, str] | None], None]
+_FixtureResult = tuple[str, str, dict[str, object] | None]
 
 
 def _check_int(value: object, what: str, *, minimum: int) -> int:
@@ -281,6 +283,17 @@ def _default_open_page() -> Iterator[Any]:
             browser.close()
 
 
+def _mutate_probe_table(handle: LaneHandle, env: Mapping[str, str] | None) -> None:
+    with qa_fixture_db.open_readwrite(handle, env=env) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS qa_reset_probe (nonce TEXT)")
+        conn.execute("INSERT INTO qa_reset_probe (nonce) VALUES (?)", (secrets.token_hex(16),))
+        conn.commit()
+
+
+def _restore_baseline(handle: LaneHandle, env: Mapping[str, str] | None) -> None:
+    qa_fixture_db.restore(handle, env=env)
+
+
 @dataclass(frozen=True)
 class LaneTarget:
     base_url: str | None = None
@@ -289,6 +302,7 @@ class LaneTarget:
     browser: bool = True
     env: Mapping[str, str] | None = None
     queue_db: Path | None = None
+    baseline: Mapping[str, TableStat] | None = None
 
     def __post_init__(self) -> None:
         if self.base_url is not None and type(self.base_url) is not str:
@@ -303,6 +317,11 @@ class LaneTarget:
             raise ValueError("env must be a mapping or None")
         if self.queue_db is not None and not isinstance(self.queue_db, Path):
             raise ValueError("queue_db must be a Path or None")
+        if self.baseline is not None and not (
+            isinstance(self.baseline, Mapping)
+            and all(type(name) is str and isinstance(stat, TableStat) for name, stat in self.baseline.items())
+        ):
+            raise ValueError("baseline must map table names to TableStat or be None")
 
 
 @dataclass(frozen=True)
@@ -310,9 +329,13 @@ class LaneProbes:
     read_owner: Callable[[LaneBinding, LaneTarget], ScratchOwner] = _default_read_owner
     http_get: Callable[[str], int] = _default_http_get
     open_page: Callable[[], AbstractContextManager[Any]] = _default_open_page
+    mutate: _FixtureOp = _mutate_probe_table
+    restore: _FixtureOp = _restore_baseline
 
     def __post_init__(self) -> None:
-        if not all(callable(probe) for probe in (self.read_owner, self.http_get, self.open_page)):
+        if not all(
+            callable(probe) for probe in (self.read_owner, self.http_get, self.open_page, self.mutate, self.restore)
+        ):
             raise ValueError("lane probes must be callable")
 
 
@@ -501,10 +524,58 @@ def _probe_browser(target: LaneTarget, probes: LaneProbes) -> tuple[str, str, di
     return MEASURED, f"navigate ok ({responses} responses, {kinds.count('console')} console)", report
 
 
-def _probe_fixture_db(target: LaneTarget, what: str) -> tuple[str, str]:
-    if target.handle is None:
+def _fixture_gate(binding: LaneBinding, target: LaneTarget) -> tuple[str, str] | None:
+    handle = target.handle
+    if handle is None:
         return INAPPLICABLE, "no fixture database handle"
-    return UNAVAILABLE, f"fixture {what} probe not configured"
+    try:
+        qa_fixture_db.check(handle, env=target.env)
+    except Exception as exc:
+        return UNAVAILABLE, f"fixture isolation refused ({type(exc).__name__})"
+    if os.path.realpath(handle.root) != os.path.realpath(binding.owner.root):
+        return UNAVAILABLE, "fixture root is not the scratch owner's root"
+    if target.baseline is None:
+        return UNAVAILABLE, "no claim-time baseline"
+    return None
+
+
+def _probe_isolation(binding: LaneBinding, target: LaneTarget) -> _FixtureResult:
+    gate = _fixture_gate(binding, target)
+    if gate is not None:
+        return *gate, None
+    handle, baseline = target.handle, target.baseline
+    assert handle is not None and baseline is not None
+    try:
+        current = qa_fixture_db.aggregate(handle, env=target.env)
+    except Exception as exc:
+        return UNAVAILABLE, f"fixture isolation failed ({type(exc).__name__})", None
+    record = qa_fixture_db.evidence(handle, baseline, current)
+    stale = qa_fixture_db.compare(baseline, current)
+    if stale:
+        return UNAVAILABLE, f"stale rows in {len(stale)} tables", record
+    return MEASURED, f"{len(current)} tables match claim baseline", record
+
+
+def _probe_reset(binding: LaneBinding, target: LaneTarget, probes: LaneProbes) -> _FixtureResult:
+    gate = _fixture_gate(binding, target)
+    if gate is not None:
+        return *gate, None
+    handle, baseline, env = target.handle, target.baseline, target.env
+    assert handle is not None and baseline is not None
+    try:
+        before = qa_fixture_db.aggregate(handle, env=env)
+        probes.mutate(handle, env)
+        if not qa_fixture_db.compare(before, qa_fixture_db.aggregate(handle, env=env)):
+            return UNAVAILABLE, "probe mutation changed nothing", None
+        probes.restore(handle, env)
+        after = qa_fixture_db.aggregate(handle, env=env)
+    except Exception as exc:
+        return UNAVAILABLE, f"fixture reset failed ({type(exc).__name__})", None
+    record = qa_fixture_db.evidence(handle, baseline, after)
+    changed = qa_fixture_db.compare(baseline, after)
+    if changed:
+        return UNAVAILABLE, f"reset left {len(changed)} tables changed", record
+    return MEASURED, f"reset restored {len(after)} tables to claim baseline", record
 
 
 def measure(
@@ -527,33 +598,47 @@ def measure(
         raise ValueError("probes must be LaneProbes")
     if target.handle is not None and (target.handle.lane, target.handle.run_id) != (binding.lane, binding.run_id):
         raise ValueError("fixture handle belongs to another lane or run")
+    paths = [binding.owner.root]
+    if target.handle is not None:
+        paths += [str(target.handle.root), str(target.handle.db)]
+    state_dirs = production_state_dirs(target.env, target.queue_db)
+    if any(overlaps_production_state(Path(path), state_dirs) for path in paths):
+        raise ValueError("scratch path leaves the lane or overlaps production state")
 
     job = probe_job_for(binding.runner, qa, binding.lane, binding.run_id, browser=target.browser)
     app_services = _probe_app_services(binding, target, probes)
     browser_status, browser_reason, browser_report = _probe_browser(target, probes)
     artifacts_status, artifacts_reason, artifact_dir = _probe_artifacts(binding, target)
+    isolation = _probe_isolation(binding, target)
+    reset = _probe_reset(binding, target, probes)
     results = {
         caps.APP_SERVICES: app_services,
         caps.BROWSER: (browser_status, browser_reason),
         caps.ARTIFACTS: (artifacts_status, artifacts_reason),
-        caps.DATASTORE: _probe_fixture_db(target, "isolation"),
-        caps.FIXTURES: _probe_fixture_db(target, "reset"),
     }
+    evidence: dict[str, dict[str, object]] = {}
+    for name, (status, reason, record) in ((caps.DATASTORE, isolation), (caps.FIXTURES, reset)):
+        if record is not None:
+            try:
+                qa_fixture_db.check_record(record)
+            except FixtureRefused:
+                status, reason, record = UNAVAILABLE, "fixture evidence refused", None
+        results[name] = (status, reason)
+        if record is not None:
+            evidence[name] = record
     for limit in job.limitations:
         if limit.name in results and results[limit.name][0] != INAPPLICABLE:
             results[limit.name] = (UNAVAILABLE, limit.detail)
+            evidence.pop(limit.name, None)
 
     measured = tuple(Measured(name, *results[name], binding) for name in _PROBE_ORDER)
     observations = Observations(
         capabilities=tuple(Capability(item.capability, item.status, item.reason) for item in measured),
-        data=(),
+        data=tuple(evidence.values()),
         browser=() if browser_report is None else (browser_report,),
         complete=True,
         diagnostics=(),
     )
-    paths = [binding.owner.root]
-    if target.handle is not None:
-        paths += [str(target.handle.root), str(target.handle.db)]
     if artifact_dir is not None and results[caps.ARTIFACTS][0] == MEASURED:
         paths.append(artifact_dir)
     scratch = ScratchResources(binding.lane, binding.run_id, tuple(dict.fromkeys(paths)))
