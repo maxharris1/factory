@@ -333,3 +333,27 @@ def test_an_arm_from_another_frozen_input_is_never_scored_as_the_pair():
     drifted = replace(case, challengers=tuple(replace(c, payload=impostor.payload) for c in case.challengers))
     arms, excluded = era.build_arms(replace(sample, cases=(drifted,)), variants, salt="s")
     assert not arms and [(row.case_id, row.reason) for row in excluded] == [(case.case_id, "mismatched-input")]
+
+
+def test_blind_item_ids_bind_to_text_and_compare_rejects_stale_packet():
+    _, arms, _, adjudications, (_, _, defect) = _setup()
+    omission = _arm(arms, defect, "omission")
+    original = [
+        era.ReviewOutput(arm.arm_id, "block" if arm.case_id == defect else "approve",
+                         "1. [blocking] Refund taxes twice." if arm.case_id == defect else "Size: 1.")
+        for arm in arms
+    ]
+    changed = [
+        era.ReviewOutput(arm.arm_id, "block", "1. [blocking] Rename amt.") if arm.arm_id == omission.arm_id else out
+        for arm, out in zip(arms, original)
+    ]
+    packet_old = era.blind(arms, original, salt="s")
+    packet_new = era.blind(arms, changed, salt="s")
+    old_id = next(item.item_id for item in packet_old.items if packet_old.arm_by_item[item.item_id] == omission.arm_id)
+    new_id = next(item.item_id for item in packet_new.items if packet_new.arm_by_item[item.item_id] == omission.arm_id)
+    assert old_id != new_id
+
+    audits = [era.audit_delivery(arm, _delivery(arm)) for arm in arms]
+    assessments = {item.item_id: "defect:double-tax" for item in packet_old.items}
+    with pytest.raises(era.AdviceError, match="does not match review outputs"):
+        era.compare(arms, changed, audits, adjudications, packet_old, assessments)
