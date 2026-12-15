@@ -1891,6 +1891,35 @@ def test_refresh_preview_is_a_noop_on_a_verified_current_deployment(preview: Pre
     preview.assert_read_only(before)
 
 
+def test_refresh_preview_is_a_noop_when_compiling_the_approved_source_warns(preview: Preview) -> None:
+    """A SyntaxWarning on stderr is a diagnostic, not part of the compiled digest."""
+    with preview.approved.open("a", encoding="utf-8") as f:
+        f.write('DIGITS = "\\d+"\nassert (DIGITS, 1)\n')
+    shutil.copyfile(preview.approved, preview.node.installed_app)
+    preview.node.units.process(f"@{int(preview.node.installed_app.stat().st_ctime) + 60}")
+    assert preview.node.verify(0, "verified current", DASHBOARD_RELEASE_APP=str(preview.approved))
+    before = preview.snapshot()
+    result = preview.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "SyntaxWarning" in result.stderr
+    assert result.stdout.splitlines()[-1] == f"no-op: verified current {preview.digest[:12]}"
+    preview.assert_read_only(before)
+
+
+def test_refresh_preview_refuses_an_interpreter_that_exits_nonzero_after_compiling(
+        preview: Preview, tmp_path: Path) -> None:
+    shim = tmp_path / "python-fails"
+    shim.write_text(f'#!/bin/sh\n{sys.executable} "$@"\nexit 1\n')
+    shim.chmod(0o755)
+    preview.set_interpreter(str(shim))
+    before = preview.snapshot()
+    result = preview.run()
+    assert result.returncode == 3, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[-2].startswith(f"refused: runtime: {shim} did not compile "), result.stdout
+    preview.assert_read_only(before)
+
+
 def test_refresh_preview_runs_no_handler_code(preview: Preview, tmp_path: Path) -> None:
     marker = tmp_path / "ran"
     preview.approved.write_text(f"open({str(marker)!r}, 'w').write('ran')\n", encoding="utf-8")

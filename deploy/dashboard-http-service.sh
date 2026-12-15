@@ -31,13 +31,15 @@
 # ExecStart and main process must each run the app in it as the script with
 # the unit's interpreter, named by an absolute path to the same file, and only
 # value-less options (-I, -B, ...) and no other arguments. That interpreter
-# must compile the approved build and print its sha256, which only Python
-# running the probe does. A release pin must be the approved build. The
-# preview only reads files, asks systemctl is-active, is-enabled and show,
-# compiles the approved build with the unit's interpreter (-I -S -B, so no
-# site hooks or bytecode) without running it, and sends anonymous GETs to the live address: / for the Server
-# header and one QA run detail path, whose status it only reports. It says "no-op" only when verify
-# reports the approved build current and the app did not change meanwhile.
+# must compile the approved build, print its sha256 and exit 0, which only
+# Python running the probe does; its warnings go to stderr, not the
+# comparison. A release pin must be the approved build. The preview only
+# reads files, asks systemctl is-active, is-enabled and show, compiles the
+# approved build with the unit's interpreter (-I -S -B, so no site hooks or
+# bytecode) without running it, and sends anonymous GETs to the live address:
+# / for the Server header and one QA run detail path, whose status it only
+# reports. It says "no-op" only when verify reports the approved build current
+# and the app did not change meanwhile.
 #
 # Live means factory-dashboard-http.service is active, factory-dashboard.service
 # is not, and the tailnet address answers with Server: factory-dashboard.
@@ -618,15 +620,16 @@ refresh_preview() {
             "check the installed unit"
         return 3
     fi
+    code=0
     out="$("$interp" -I -S -B -c '
 import hashlib, sys
 with open(sys.argv[1], "rb") as f:
     data = f.read()
 compile(data, sys.argv[1], "exec")
 print("compiled", hashlib.sha256(data).hexdigest())
-' "$source" 2>&1)" || true
-    if [[ "$out" != "compiled ${approved}" ]]; then
-        preview_refuse runtime "${interp} did not compile ${source}: ${out##*$'\n'}" \
+' "$source")" || code=$?
+    if ((code != 0)) || [[ "$out" != "compiled ${approved}" ]]; then
+        preview_refuse runtime "${interp} did not compile ${source}: exit ${code}${out:+, ${out##*$'\n'}}" \
             "approve a build that ${interp} can run"
         return 3
     fi
