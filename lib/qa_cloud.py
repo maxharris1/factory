@@ -66,6 +66,33 @@ from lib.role_context import KnowledgeContext, read_knowledge
 SliceKind = Literal["head", "regression", "base-check"]
 Result = Literal["PASS", "PARTIAL", "FAIL", "BLOCKED"]
 Cause = Literal["product", "drift"]
+MoveReason = Literal[
+    "unconfigured",
+    "unregistered",
+    "circuit-open",
+    "backoff",
+    "paused",
+    "shared-account-limit",
+    "capacity",
+    "launch-outage",
+    "launch-usage-limit",
+]
+UnservedReason = Literal[
+    "unconfigured",
+    "unregistered",
+    "circuit-open",
+    "backoff",
+    "paused",
+    "shared-account-limit",
+    "capacity",
+    "launch-outage",
+    "launch-usage-limit",
+    "low-disk",
+    "placement",
+]
+MOVE_REASONS: frozenset[str] = frozenset(get_args(MoveReason))
+UNSERVED_REASONS: frozenset[str] = frozenset(get_args(UnservedReason))
+_UNSET = object()
 
 OPEN = ("launching", "running")
 REPLAY_FINISHED = -1
@@ -788,6 +815,40 @@ class LaneRow:
 
 
 @dataclass(frozen=True)
+class Assignment:
+    selected: str
+    fallbacks: tuple[str, ...] = ()
+    assignment_id: str | None = None
+    policy_version: str | None = None
+
+    @property
+    def order(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys((self.selected, *self.fallbacks)))
+
+    @classmethod
+    def of(cls, raw: object) -> Assignment | None:
+        if not isinstance(raw, Mapping):
+            return None
+        selected_entry = raw.get("selected")
+        selected = selected_entry.get("runner") if isinstance(selected_entry, Mapping) else None
+        if not isinstance(selected, str) or not selected:
+            return None
+        fallbacks: list[str] = []
+        for entry in raw.get("fallbacks") or ():
+            runner = entry.get("runner") if isinstance(entry, Mapping) else None
+            if isinstance(runner, str) and runner and runner != selected and runner not in fallbacks:
+                fallbacks.append(runner)
+        assignment_id = raw.get("assignment_id")
+        policy_version = raw.get("policy_version")
+        return cls(
+            selected=selected,
+            fallbacks=tuple(fallbacks),
+            assignment_id=assignment_id if isinstance(assignment_id, str) and assignment_id else None,
+            policy_version=policy_version if isinstance(policy_version, str) and policy_version else None,
+        )
+
+
+@dataclass(frozen=True)
 class Detail:
     head: str
     scope: str
@@ -803,6 +864,7 @@ class Detail:
     design_refs: tuple[str, ...] = ()
     knowledge: KnowledgeContext | None = None
     exploration: object = None
+    assignment: Assignment | None = None
 
     @classmethod
     def of(cls, raw: Mapping) -> Detail:
@@ -822,6 +884,7 @@ class Detail:
             design_refs=tuple(ref for ref in raw.get("design_refs") or () if isinstance(ref, str) and ref),
             knowledge=read_knowledge(raw.get("knowledge")),
             exploration=raw.get("exploration"),
+            assignment=Assignment.of(raw.get("assignment")),
         )
 
 
@@ -1145,6 +1208,29 @@ def _where(gap: Gap) -> str:
     return f"{qa_id(gap.scenario)}: " if lane is None else f"{qa_id(gap.scenario)} ({lane}): "
 
 
+def _assignment_receipt_line(
+    detail: Detail,
+    *,
+    runner: str,
+    accepted_runner: str | None,
+    move_reason: str | None,
+) -> str | None:
+    if detail.assignment is None:
+        return None
+    assigned = detail.assignment.selected
+    reason = move_reason if move_reason in MOVE_REASONS else None
+    if accepted_runner is None:
+        if runner != assigned:
+            suffix = f"attempted {runner}; moved: {reason}" if reason else f"attempted {runner}"
+            return f"Runner: assigned {assigned}, accepted none ({suffix})"
+        return f"Runner: assigned {assigned}, accepted none"
+    if accepted_runner == assigned:
+        return f"Runner: assigned {assigned}, accepted {accepted_runner}"
+    if reason:
+        return f"Runner: assigned {assigned}, accepted {accepted_runner} (moved: {reason})"
+    return f"Runner: assigned {assigned}, accepted {accepted_runner}"
+
+
 def render_comment(
     plan: RunPlan | None,
     detail: Detail,
@@ -1155,6 +1241,8 @@ def render_comment(
     lanes: Sequence[tuple[LaneRow, str]],
     evidence_url: str | None = None,
     exploration: Sequence[str] = (),
+    accepted_runner: str | None | object = _UNSET,
+    move_reason: str | None = None,
 ) -> str:
     fields = [
         "kind=qa", f"from={ORCHESTRATOR}", "role=qa", f"head={detail.head}", f"result={decision.result}",
@@ -1168,6 +1256,19 @@ def render_comment(
         fields.append(f"env={plan.qa.profile}")
     fields.extend((f"runner={runner}", f"arm={detail.arm}", f"attempt={attempt}"))
     parts = [f"<!-- orch:v1 {' '.join(fields)} -->", f"## QA result: {decision.result}"]
+    resolved_accepted = (
+        next((row.runner for row, _ in lanes if row.agent_id), None)
+        if accepted_runner is _UNSET
+        else accepted_runner
+    )
+    receipt_line = _assignment_receipt_line(
+        detail,
+        runner=runner,
+        accepted_runner=resolved_accepted if isinstance(resolved_accepted, str) else None,
+        move_reason=move_reason,
+    )
+    if receipt_line is not None:
+        parts.append(receipt_line)
     if decision.table:
         parts.append(scenario_table(decision.table))
     if human := [f"- {item} ({criterion})" for item, criterion, word in decision.table if word == "Needs human"]:
@@ -1572,6 +1673,10 @@ class QaWorker:
             if "live" not in raw:
                 self._fail_old(job)
                 continue
+            assignment = Assignment.of(raw.get("assignment"))
+            if assignment is not None and raw.get("arm", "primary") == "primary":
+                self._claim_assigned(job, assignment, low, waiting, now)
+                continue
             runner = raw["runner"]
             if runner not in self.runners:
                 continue
@@ -1619,6 +1724,83 @@ class QaWorker:
                     _reserve(connection, job, plan, plan.slices[0], runner, attempt=1, now=now)
                 connection.commit()
         return waiting
+
+    def _claim_assigned(
+        self,
+        job: Job,
+        assignment: Assignment,
+        low: dict[str, bool],
+        waiting: Counter[str],
+        now: float,
+    ) -> None:
+        repo = job.request.repo.lower()
+        if repo not in low:
+            low[repo] = self._disk_low(repo)
+        if low[repo]:
+            with self.queue.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                _restart_wait(connection, job.id, now)
+                noted = _record_unserved_event(
+                    connection, job, assigned=assignment.selected, stage="claim", now=now, reason="low-disk"
+                )
+                connection.commit()
+            if noted:
+                self.log(f"qa job {job.id}: unserved (assigned {assignment.selected}, low-disk)")
+            return
+        try:
+            plan = self._plan(job)
+        except Exception as exc:
+            self._unplanned(job, exc, now)
+            return
+        candidates = (assignment.selected,) if plan.qa.shootout else assignment.order
+        noted_unserved: str | None = None
+        moved_log: tuple[str, MoveReason] | None = None
+        with self.queue.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            reasons: dict[str, MoveReason] = {}
+            chosen: str | None = None
+            for candidate in candidates:
+                ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now)
+                if ineligible is None:
+                    chosen = candidate
+                    break
+                reasons[candidate] = ineligible
+            if chosen is None:
+                for candidate, reason in reasons.items():
+                    if reason == "capacity":
+                        waiting[candidate] += 1
+                _restart_wait(connection, job.id, now)
+                if _record_unserved_event(
+                    connection, job, assigned=assignment.selected, stage="claim", now=now, reasons=reasons
+                ):
+                    noted_unserved = _format_unserved_reasons(reasons)
+            elif not self.place(connection, job.id, job.request.repo):
+                _restart_wait(connection, job.id, now)
+                if _record_unserved_event(
+                    connection, job, assigned=assignment.selected, stage="claim", now=now, reason="placement"
+                ):
+                    noted_unserved = "placement"
+            elif _take(connection, job.id, now) and plan.slices:
+                _reserve(connection, job, plan, plan.slices[0], chosen, attempt=1, now=now)
+                if chosen != assignment.selected:
+                    move_reason = reasons[assignment.selected]
+                    record_runner_moved(connection, plan.detail.run_id, chosen)
+                    _record_runner_moved_event(
+                        connection,
+                        job,
+                        assigned=assignment.selected,
+                        from_runner=assignment.selected,
+                        to_runner=chosen,
+                        reason=move_reason,
+                        stage="claim",
+                        now=now,
+                    )
+                    moved_log = (chosen, move_reason)
+            connection.commit()
+        if moved_log is not None:
+            self.log(f"qa job {job.id}: moved {assignment.selected} -> {moved_log[0]} ({moved_log[1]})")
+        elif noted_unserved is not None:
+            self.log(f"qa job {job.id}: unserved (assigned {assignment.selected}, {noted_unserved})")
 
     def _grant(self, job: Job, plan: RunPlan, waiting: Counter[str]) -> None:
         rows = self._lanes(plan.detail.run_id)
@@ -1693,7 +1875,28 @@ class QaWorker:
                     "UPDATE qa_lanes SET launch_called_at = ? WHERE lane_id = ?", (row.launch_called_at, row.lane_id)
                 )
         limited: list[str] = []
+        launch_reasons: dict[str, MoveReason] = {}
         while True:
+            if first and plan.detail.assignment is not None:
+                unusable: MoveReason | None = (
+                    "unconfigured"
+                    if all(item.name != runner for item in plan.qa.runners)
+                    else "unregistered" if runner not in self.runners else None
+                )
+                if unusable is not None:
+                    launch_reasons[runner] = unusable
+                    spent = frozenset(self.shares_usage_with[name] for name in limited)
+                    moved, skipped = self._move_to_next(job, plan, row, runner, unusable, spent)
+                    if moved is None:
+                        self._requeue(
+                            job, plan, runner, RunnerOutage(f"runner {unusable}"), limited,
+                            launch_reasons=launch_reasons, skipped_reasons=skipped, spent=spent,
+                        )
+                        return "requeued"
+                    self.log(f"qa lane {row.lane_no} of {row.run_id}: {runner} {unusable}; moving to {moved.runner}")
+                    row = moved
+                    runner = row.runner
+                    continue
             try:
                 lane, links = self._lane(plan, row, runner)
                 launched = self.runners[runner].launch(lane)
@@ -1710,16 +1913,21 @@ class QaWorker:
                     _back_off(connection, runner, self.queue.now() + BACKOFF_SECONDS)
                     if isinstance(exc, RunnerOutage):
                         _runner_failed(connection, job.request.repo, runner, type(exc).__name__, self.queue.now())
+                launch_reason: MoveReason = "launch-usage-limit" if isinstance(exc, UsageLimit) else "launch-outage"
+                launch_reasons[runner] = launch_reason
                 if isinstance(exc, UsageLimit) and runner in self.shares_usage_with:
                     limited.append(runner)
-                following = self._next_runner(job, plan, runner, {self.shares_usage_with[name] for name in limited})
-                moved = self._move(row, following) if following is not None else None
+                spent = frozenset(self.shares_usage_with[name] for name in limited)
+                moved, skipped = self._move_to_next(job, plan, row, runner, launch_reason, spent)
                 if moved is None:
-                    self._requeue(job, plan, runner, exc, limited)
+                    self._requeue(
+                        job, plan, runner, exc, limited,
+                        launch_reasons=launch_reasons, skipped_reasons=skipped, spent=spent,
+                    )
                     return "requeued"
                 self.log(
                     f"qa lane {row.lane_no} of {row.run_id}: {runner} {type(exc).__name__} "
-                    f"({_safe_log_detail(exc)}); moving to {following}"
+                    f"({_safe_log_detail(exc)}); moving to {moved.runner}"
                 )
                 row = moved
                 runner = row.runner
@@ -2602,7 +2810,12 @@ class QaWorker:
             return
         for gap in () if verdict == "clean" else verdict:
             self.log(f"qa audit {detail.run_id}: {gap.detail}")
-        runner = rows[0].runner if rows else detail.runner
+        accepted_runner = next((row.runner for row in rows if row.agent_id), None)
+        runner = accepted_runner or (rows[0].runner if rows else detail.runner)
+        move_reason: str | None = None
+        if detail.assignment is not None and runner != detail.assignment.selected:
+            with self.queue.connect() as connection:
+                move_reason = _last_move_reason(connection, job.id, runner)
         storage_entry = self.evidence.get(job.request.repo.lower()) or self.evidence.get(job.request.repo)
         evidence_url = (
             f"{storage_entry.evidence_url.rstrip('/')}/qa/runs/{detail.run_id}"
@@ -2612,6 +2825,7 @@ class QaWorker:
         body = render_comment(
             plan, detail, outcome, runner=runner, attempt=job.request.attempt, lanes=lanes, evidence_url=evidence_url,
             exploration=self._exploration_blocks(plan, rows),
+            accepted_runner=accepted_runner, move_reason=move_reason,
         )
         comment_id = self.post(job.request.repo, detail.pr, body, f"<!-- qa-run {detail.run_id} -->")
         if plan.factory.tickets == "linear":
@@ -2753,13 +2967,27 @@ class QaWorker:
             return False
         return True
 
-    def _requeue(self, job: Job, plan: RunPlan, runner: str, exc: Exception, limited: Sequence[str]) -> None:
+    def _requeue(
+        self,
+        job: Job,
+        plan: RunPlan,
+        runner: str,
+        exc: Exception,
+        limited: Sequence[str],
+        *,
+        launch_reasons: Mapping[str, MoveReason] | None = None,
+        skipped_reasons: Mapping[str, MoveReason] | None = None,
+        spent: frozenset[str] = frozenset(),
+    ) -> None:
         now = self.queue.now()
         causes = [f"{name}:{UsageLimit.__name__}" for name in limited if name != runner]
+        assignment = plan.detail.assignment
+        initial_runner = assignment.selected if assignment is not None else plan.detail.runner
+        noted_unserved: str | None = None
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("DELETE FROM qa_lanes WHERE run_id = ? AND agent_id IS NULL", (plan.detail.run_id,))
-            record_runner_moved(connection, plan.detail.run_id, plan.detail.runner)
+            record_runner_moved(connection, plan.detail.run_id, initial_runner)
             changed = connection.execute(
                 "UPDATE jobs SET state = 'queued', last_activity_at = ? WHERE id = ? AND state = 'running'",
                 (now, job.id),
@@ -2776,41 +3004,120 @@ class QaWorker:
                         QA_RECIPIENT, ",".join([*causes, f"{runner}:{type(exc).__name__}"]), now,
                     ),
                 )
+                if assignment is not None:
+                    unserved_reasons: dict[str, MoveReason] = {
+                        **(skipped_reasons or {}),
+                        **(launch_reasons or {}),
+                    }
+                    for candidate in assignment.order:
+                        if candidate in unserved_reasons:
+                            continue
+                        ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now, spent=spent)
+                        if ineligible is not None:
+                            unserved_reasons[candidate] = ineligible
+                    if _record_unserved_event(
+                        connection, job, assigned=assignment.selected, stage="launch", now=now, reasons=unserved_reasons
+                    ):
+                        noted_unserved = _format_unserved_reasons(unserved_reasons)
             connection.commit()
         if changed:
             self.log(f"qa job {job.id}: requeued {runner}: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            if assignment is not None and noted_unserved is not None:
+                self.log(f"qa job {job.id}: unserved (assigned {assignment.selected}, {noted_unserved})")
         self._plans.pop(plan.detail.run_id, None)
 
-    def _move(self, row: LaneRow, runner: str) -> LaneRow | None:
+    def _move_to_next(
+        self,
+        job: Job,
+        plan: RunPlan,
+        row: LaneRow,
+        from_runner: str,
+        reason: MoveReason,
+        spent: frozenset[str],
+    ) -> tuple[LaneRow | None, dict[str, MoveReason]]:
+        skipped: dict[str, MoveReason] = {}
+        if plan.detail.arm != "primary" or plan.qa.shootout:
+            return None, skipped
+        assignment = plan.detail.assignment
+        if assignment is not None:
+            order = assignment.order
+            following = order[order.index(from_runner) + 1 :] if from_runner in order else ()
+        else:
+            names = tuple(item.name for item in plan.qa.runners)
+            following = names[names.index(from_runner) + 1 :] if from_runner in names else ()
+        if not following:
+            return None, skipped
         with self.queue.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            called_at = self.queue.now()
-            moved = _open_count(connection, runner) < self.max_cloud_lanes and connection.execute(
-                "UPDATE qa_lanes SET runner = ?, launch_called_at = ? WHERE lane_id = ? AND state = 'launching'",
-                (runner, called_at, row.lane_id),
-            ).rowcount == 1
-            if moved:
-                record_runner_moved(connection, row.run_id, runner)
+            now = self.queue.now()
+            chosen: str | None = None
+            for candidate in following:
+                if assignment is not None:
+                    ineligible = self._ineligible_reason(connection, job, candidate, plan.qa, now, spent=spent)
+                    if ineligible is not None:
+                        skipped[candidate] = ineligible
+                        continue
+                else:
+                    if (
+                        candidate not in self.runners
+                        or self.shares_usage_with.get(candidate) in spent
+                        or _backed_off(connection, candidate, now)
+                        or self._yields(connection, job.id, candidate, plan.qa, now) is not None
+                        or _open_count(connection, candidate) >= self.max_cloud_lanes
+                    ):
+                        continue
+                chosen = candidate
+                break
+            moved = False
+            if chosen is not None:
+                moved = connection.execute(
+                    "UPDATE qa_lanes SET runner = ?, launch_called_at = ? WHERE lane_id = ? AND state = 'launching'",
+                    (chosen, now, row.lane_id),
+                ).rowcount == 1
+                if moved:
+                    record_runner_moved(connection, row.run_id, chosen)
+                    if assignment is not None:
+                        _record_runner_moved_event(
+                            connection,
+                            job,
+                            assigned=assignment.selected,
+                            from_runner=from_runner,
+                            to_runner=chosen,
+                            reason=reason,
+                            stage="launch",
+                            now=now,
+                        )
             connection.commit()
-        return replace(row, runner=runner, launch_called_at=called_at) if moved else None
+        return (replace(row, runner=chosen, launch_called_at=now) if moved and chosen is not None else None), skipped
 
-    def _next_runner(self, job: Job, plan: RunPlan, runner: str, spent: set[str]) -> str | None:
-        if plan.detail.arm != "primary" or plan.qa.shootout:
-            return None
-        names = [item.name for item in plan.qa.runners]
-        following = names[names.index(runner) + 1 :] if runner in names else []
-        now = self.queue.now()
-        with self.queue.connect() as connection:
-            return next(
-                (
-                    name for name in following
-                    if name in self.runners
-                    and self.shares_usage_with.get(name) not in spent
-                    and not _backed_off(connection, name, now)
-                    and self._yields(connection, job.id, name, plan.qa, now) is None
-                ),
-                None,
-            )
+    def _ineligible_reason(
+        self,
+        connection: sqlite3.Connection,
+        job: Job,
+        runner: str,
+        qa: QaConfig,
+        now: float,
+        *,
+        spent: frozenset[str] = frozenset(),
+    ) -> MoveReason | None:
+        if all(item.name != runner for item in qa.runners):
+            return "unconfigured"
+        if runner not in self.runners:
+            return "unregistered"
+        if _backed_off(connection, runner, now):
+            return "circuit-open" if _circuit_open(connection, job.request.repo, runner) else "backoff"
+        recipient = self.shares_usage_with.get(runner)
+        if recipient is not None and recipient in spent:
+            return "shared-account-limit"
+        if self._paused(connection, runner, qa, now) is not None:
+            return "paused"
+        if recipient is not None and recipient in self._owed(connection, job.id):
+            serving = self.recipient_serving(connection, recipient)
+            if claim_order(connection, recipient, now=now, serving=serving):
+                return "shared-account-limit"
+        if _open_count(connection, runner) >= self.max_cloud_lanes:
+            return "capacity"
+        return None
 
     def _paused(
         self, connection: sqlite3.Connection, runner: str, qa: QaConfig, now: float
@@ -3356,6 +3663,108 @@ def _backed_off(connection: sqlite3.Connection, runner: str, now: float) -> bool
     return connection.execute(
         "SELECT 1 FROM qa_runner_backoff WHERE runner = ? AND until > ?", (runner, now)
     ).fetchone() is not None
+
+
+def _circuit_open(connection: sqlite3.Connection, repo: str, runner: str) -> bool:
+    row = connection.execute(
+        "SELECT failures FROM qa_runner_failures WHERE repo = ? AND runner = ?", (repo.lower(), runner)
+    ).fetchone()
+    return row is not None and row[0] >= CIRCUIT_THRESHOLD
+
+
+def _format_unserved_reasons(reasons: Mapping[str, MoveReason]) -> str:
+    return ", ".join(f"{name}={reason}" for name, reason in sorted(reasons.items()))
+
+
+def _record_runner_moved_event(
+    connection: sqlite3.Connection,
+    job: Job,
+    *,
+    assigned: str,
+    from_runner: str,
+    to_runner: str,
+    reason: MoveReason,
+    stage: Literal["claim", "launch"],
+    now: float,
+) -> None:
+    if reason not in MOVE_REASONS:
+        raise ValueError(f"unknown move reason {reason!r}")
+    payload = json.dumps(
+        {"assigned": assigned, "from": from_runner, "reason": reason, "stage": stage, "to": to_runner},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    connection.execute(
+        """
+        INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail, recorded_at)
+        VALUES (?, ?, ?, ?, ?, 'qa-runner-moved', ?, ?)
+        """,
+        (job.id, job.request.repo.lower(), job.request.ticket_id, job.request.action, QA_RECIPIENT, payload, now),
+    )
+
+
+def _record_unserved_event(
+    connection: sqlite3.Connection,
+    job: Job,
+    *,
+    assigned: str,
+    stage: Literal["claim", "launch"],
+    now: float,
+    reasons: Mapping[str, MoveReason] | None = None,
+    reason: UnservedReason | None = None,
+) -> bool:
+    if reason is not None:
+        if reason not in UNSERVED_REASONS:
+            raise ValueError(f"unknown unserved reason {reason!r}")
+        data: dict[str, object] = {"assigned": assigned, "reason": reason, "stage": stage}
+    else:
+        checked = dict(reasons or {})
+        for cause in checked.values():
+            if cause not in MOVE_REASONS:
+                raise ValueError(f"unknown move reason {cause!r}")
+        data = {"assigned": assigned, "reasons": checked, "stage": stage}
+    payload = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    latest = connection.execute(
+        """
+        SELECT event, detail FROM job_events
+        WHERE job_id = ? AND event IN ('qa-unserved', 'qa-runner-moved', 'qa-requeued')
+        ORDER BY id DESC LIMIT 1
+        """,
+        (job.id,),
+    ).fetchone()
+    if latest is not None and latest["event"] == "qa-unserved" and latest["detail"] == payload:
+        return False
+    connection.execute(
+        """
+        INSERT INTO job_events (job_id, repo, ticket_id, action, recipient, event, detail, recorded_at)
+        VALUES (?, ?, ?, ?, ?, 'qa-unserved', ?, ?)
+        """,
+        (job.id, job.request.repo.lower(), job.request.ticket_id, job.request.action, QA_RECIPIENT, payload, now),
+    )
+    return True
+
+
+def _last_move_reason(connection: sqlite3.Connection, job_id: str, to_runner: str) -> str | None:
+    rows = connection.execute(
+        """
+        SELECT event, detail FROM job_events
+        WHERE job_id = ? AND event IN ('qa-runner-moved', 'qa-requeued')
+        ORDER BY id DESC
+        """,
+        (job_id,),
+    ).fetchall()
+    for row in rows:
+        if row["event"] == "qa-requeued":
+            return None
+        try:
+            payload = json.loads(row["detail"])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, Mapping) and payload.get("to") == to_runner:
+            reason = payload.get("reason")
+            if isinstance(reason, str) and reason in MOVE_REASONS:
+                return reason
+    return None
 
 
 def _back_off(connection: sqlite3.Connection, runner: str, until: float) -> None:
