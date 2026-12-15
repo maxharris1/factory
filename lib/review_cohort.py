@@ -3,19 +3,37 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
-from collections import defaultdict
-from collections.abc import Mapping
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from lib import epoch, eval_corpus, eval_report, eval_review_inputs, eval_route_trace, types
-from lib.eval_review_inputs import Challenger, Exclusion, ReviewCandidate, ReviewEvent, ReviewSample
+from lib.eval_review_inputs import Challenger, Exclusion, FrozenCase, ReviewCandidate, ReviewEvent, ReviewSample
 from lib.experiment_replay import WorkItem
-from lib.experiment_spec import AssignmentSubject, ExperimentSpec
+from lib.experiment_spec import AssignmentSubject, ExperimentSpec, allocation_key_for
+from lib.redact import redact
+
+_REDACTED = re.compile(r"\[redacted[\w-]*\]")
+_INDEX_LINE = re.compile(r"^index [0-9a-f]{40}\.\.[0-9a-f]{40}(?: [0-7]{6})?$", re.MULTILINE)
+CATEGORIES: dict[str, tuple[str, ...]] = {
+    "missing-history": (
+        "missing-history", "missing-review", "missing-requirements", "missing-diff", "missing-evidence",
+        "input-after-as-of",
+    ),
+    "ambiguous-revision": ("ambiguous-revision", "ambiguous-diff", "conflicting-retry", "work-id-mismatch"),
+    "ambiguous-exposure": ("ambiguous-exposure",),
+    "opt-out": ("not_opted_in",),
+    "sensitive-input": ("sensitive-input", "contaminated-input"),
+    "calibration-overlap": ("calibration",),
+    "sibling-allocation": ("sibling-allocation",),
+    "not-sampled": ("not_sampled",),
+}
 
 
 @dataclass(frozen=True)
@@ -107,6 +125,8 @@ def _project_record(record: dict, review: _FirstReview) -> ReviewCandidate | str
         return "ambiguous-revision"
     if review.subject.harness in (None, "unknown"):
         return "ambiguous-exposure"
+    if review.subject.ticket_type != "feature":
+        return "type-not-eligible"
     subject = replace(
         review.subject, opted_in=record.get("opted_in") is True,
         initiative_id=record.get("initiative_id"), parent_id=record.get("parent_id"),
@@ -139,14 +159,16 @@ def _project_record(record: dict, review: _FirstReview) -> ReviewCandidate | str
             if head != review.head:
                 return "ambiguous-revision"
             at = review.boundary
-        elif kind != "ready" and head != review.head:
-            continue
-        text = event.get("text", "") if kind in ("proof", "check") else ""
+        text = event.get("text", "") if kind in ("proof", "check") and head == review.head else ""
         base, actor = event.get("base", ""), event.get("actor", "")
         if not all(isinstance(value, str) for value in (head, base, text, actor)):
             return "missing-history"
         events.append(ReviewEvent(kind, at.isoformat(), head, base, text, actor, bool(event.get("contaminated"))))
     return ReviewCandidate(subject, work, tuple(events), review.builder_model)
+
+
+def _evidence(events: Iterable[ReviewEvent], base: str, head: str) -> list[ReviewEvent]:
+    return [e for e in events if e.kind in ("proof", "check") and eval_review_inputs._reviewed(e, base, head)]
 
 
 def _recorded_candidate(records: set[ReviewCandidate | str], checkout: Path) -> ReviewCandidate | str:
@@ -175,15 +197,17 @@ def _recorded_candidate(records: set[ReviewCandidate | str], checkout: Path) -> 
     patch = _diff(checkout, base, head)
     if patch is None:
         return "missing-history"
+    evidence = (e.text for e in _evidence(events, base, head))
+    texts = (work.ticket, *work.criteria, _INDEX_LINE.sub("", patch), *evidence)
+    if any(len(_REDACTED.findall(redact(text))) > len(_REDACTED.findall(text)) for text in texts):
+        return "sensitive-input"
     diff = ReviewEvent("diff", at.isoformat(), head, base, patch)
     return ReviewCandidate(subject, work, (*events, diff), model)
 
 
-def freeze_review_cohort(
-    spec: ExperimentSpec, *, project: str, db: Path, history: Path, checkout: Path,
-    challengers: Mapping[str, Challenger], since: str | None = None, until: str | None = None,
-) -> ReviewSample:
-    project = types.repo_slug(project).lower()
+def _resolve(
+    project: str, db: Path, history: Path, checkout: Path, since: str | None, until: str | None,
+) -> dict[str, ReviewCandidate | str]:
     if eval_corpus._head_slug(checkout) != project:
         raise ValueError("checkout does not match project")
     with closing(eval_corpus._standalone_snapshot(db)) as connection:
@@ -196,16 +220,206 @@ def freeze_review_cohort(
                 work = record["work"]
                 if work in reviews:
                     records[work].add(_project_record(record, reviews[work]))
+    return {work: _recorded_candidate(records[work], checkout) for work in reviews}
 
-    candidates = []
-    excluded = []
-    for work in reviews:
-        candidate = _recorded_candidate(records[work], checkout)
-        if isinstance(candidate, ReviewCandidate):
-            candidates.append(candidate)
-            continue
-        key = f"{spec.experiment_id}\x1f{spec.sample_rule.salt}\x1f{work}"
-        excluded.append(Exclusion(hashlib.sha256(key.encode()).hexdigest(), candidate))
 
+def _case_id(spec: ExperimentSpec, work: str) -> str:
+    return hashlib.sha256(f"{spec.experiment_id}\x1f{spec.sample_rule.salt}\x1f{work}".encode()).hexdigest()
+
+
+def _freeze(
+    spec: ExperimentSpec, resolved: Mapping[str, ReviewCandidate | str], challengers: Mapping[str, Challenger],
+) -> ReviewSample:
+    candidates = [c for c in resolved.values() if isinstance(c, ReviewCandidate)]
+    excluded = [Exclusion(_case_id(spec, work), c) for work, c in resolved.items() if isinstance(c, str)]
     sample = eval_review_inputs.freeze_review_inputs(spec, candidates, challengers=challengers)
     return ReviewSample(sample.cases, tuple(sorted([*excluded, *sample.excluded], key=lambda row: row.case_id)))
+
+
+def freeze_review_cohort(
+    spec: ExperimentSpec, *, project: str, db: Path, history: Path, checkout: Path,
+    challengers: Mapping[str, Challenger], since: str | None = None, until: str | None = None,
+) -> ReviewSample:
+    project = types.repo_slug(project).lower()
+    return _freeze(spec, _resolve(project, db, history, checkout, since, until), challengers)
+
+
+@dataclass(frozen=True)
+class EvidencePin:
+    kind: str
+    recorded_at: str
+    sha256: str
+
+
+@dataclass(frozen=True)
+class CasePin:
+    case_id: str
+    work: str
+    allocation_key: str
+    boundary: str
+    requirements_id: str
+    requirements_recorded_at: str
+    requirements_sha256: str
+    base: str
+    head: str
+    diff_sha256: str
+    evidence: tuple[EvidencePin, ...]
+
+
+@dataclass(frozen=True)
+class PilotCohort:
+    candidates: int
+    sample: ReviewSample
+    pins: tuple[CasePin, ...]
+    work_by_case: dict[str, str]
+    history_sha256: str
+
+    def by_reason(self) -> dict[str, int]:
+        return dict(sorted(Counter(row.reason for row in self.sample.excluded).items()))
+
+    def by_category(self) -> dict[str, int]:
+        counts = dict.fromkeys([*CATEGORIES, "not-eligible"], 0)
+        for reason, count in self.by_reason().items():
+            category = next((name for name, reasons in CATEGORIES.items() if reason in reasons), "not-eligible")
+            counts[category] += count
+        return counts
+
+    def private_cases(self) -> Iterable[dict]:
+        for case, pin in zip(self.sample.cases, self.pins, strict=True):
+            yield {
+                **asdict(pin),
+                "as_of": case.as_of,
+                "input_sha256": case.input_sha256,
+                "payload": next((c.payload for c in case.challengers if c.payload is not None), None),
+                "challengers": {
+                    c.harness: {"status": c.status, "input_sha256": case.input_sha256 if c.payload else None}
+                    for c in case.challengers
+                },
+            }
+
+    def private_exclusions(self) -> Iterable[dict]:
+        for row in self.sample.excluded:
+            yield {"work": self.work_by_case[row.case_id], **asdict(row)}
+
+    def summary(self) -> dict:
+        cases = [
+            {
+                "case_id": case.case_id,
+                "input_sha256": case.input_sha256,
+                "challengers": {c.harness: c.status for c in case.challengers},
+            }
+            for case in self.sample.cases
+        ]
+        exclusions = [asdict(row) for row in self.sample.excluded]
+        return {
+            "format": "review-cohort/1",
+            "history_sha256": self.history_sha256,
+            "cohort_sha256": _json_digest({"cases": cases, "exclusions": exclusions}),
+            "candidates": self.candidates,
+            "eligible": len(cases),
+            "excluded": len(exclusions),
+            "by_category": self.by_category(),
+            "by_reason": self.by_reason(),
+            "cases": cases,
+        }
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _json_digest(value: object) -> str:
+    return _sha256(json.dumps(value, sort_keys=True, separators=(",", ":")))
+
+
+def _utc(at: str) -> str:
+    return at.replace("+00:00", "Z")
+
+
+def _pin(case: FrozenCase, work: str, key: str, candidate: ReviewCandidate) -> CasePin:
+    requirements = candidate.requirements
+    assert requirements is not None
+    diff = next(e for e in candidate.events if e.kind == "diff")
+    evidence = {
+        EvidencePin(e.kind, _utc(e.recorded_at), _sha256(e.text))
+        for e in _evidence(candidate.events, diff.base, diff.head)
+    }
+    return CasePin(
+        case.case_id, work, key, case.as_of, requirements.id, _utc(requirements.recorded_at),
+        _json_digest({"ticket": requirements.ticket, "criteria": requirements.criteria}),
+        diff.base, diff.head, _sha256(diff.text),
+        tuple(sorted(evidence, key=lambda pin: (pin.recorded_at, pin.kind, pin.sha256))),
+    )
+
+
+def _units(spec: ExperimentSpec, subject: AssignmentSubject) -> set[str]:
+    return {allocation_key_for(spec.allocation_unit, subject), allocation_key_for("initiative", subject)}
+
+
+def _work_id(subject: AssignmentSubject) -> str:
+    return f"{subject.repo.strip().lower()}#{subject.ticket_id.strip()}"
+
+
+def _history_metadata(history: Path, calibration: Sequence[AssignmentSubject]) -> tuple[list[AssignmentSubject], str]:
+    controls = {_work_id(s): s for s in calibration}
+    subjects = list(calibration)
+    digests = set()
+    with history.open(encoding="utf-8") as lines:
+        for line in lines:
+            if line.strip():
+                record = json.loads(line)
+                if isinstance(record.get("events"), list):
+                    record["events"] = sorted({_json_digest(event) for event in record["events"]})
+                digests.add(_json_digest(record))
+                control = controls.get(str(record["work"]).lower())
+                if control is not None:
+                    subjects.append(replace(
+                        control, initiative_id=record.get("initiative_id"), parent_id=record.get("parent_id"),
+                    ))
+    return subjects, _json_digest(sorted(digests))
+
+
+def select_pilot_cohort(
+    spec: ExperimentSpec, *, project: str, db: Path, history: Path, checkout: Path,
+    challengers: Mapping[str, Challenger], calibration: Sequence[AssignmentSubject] = (),
+    since: str | None = None, until: str | None = None,
+) -> PilotCohort:
+    """Select the paired pilot cases: one per allocation unit and initiative, the lowest case id.
+
+    Calibration subjects block their own work and every work sharing their
+    allocation unit or initiative, as given or as their history records them.
+    Every ticket with a first review in the window is a candidate, so cases and
+    exclusions together account for all of them.
+    """
+    project = types.repo_slug(project).lower()
+    resolved = _resolve(project, db, history, checkout, since, until)
+    controls = {_work_id(s) for s in calibration}
+    subjects, history_sha256 = _history_metadata(history, calibration)
+    blocked = set().union(*(_units(spec, s) for s in subjects))
+    selectable: dict[str, tuple[str, str, set[str], ReviewCandidate]] = {}
+    for work, candidate in resolved.items():
+        if isinstance(candidate, ReviewCandidate):
+            units = _units(spec, candidate.subject)
+            if work in controls or units & blocked:
+                resolved[work] = "calibration"
+            else:
+                key = allocation_key_for(spec.allocation_unit, candidate.subject)
+                selectable[_case_id(spec, work)] = (work, key, units, candidate)
+    sample = _freeze(spec, resolved, challengers)
+
+    cases, pins, excluded, taken = [], [], list(sample.excluded), set()
+    for case in sample.cases:
+        work, key, units, candidate = selectable[case.case_id]
+        if units & taken:
+            excluded.append(Exclusion(case.case_id, "sibling-allocation"))
+            continue
+        taken |= units
+        cases.append(case)
+        pins.append(_pin(case, work, key, candidate))
+    return PilotCohort(
+        len(resolved),
+        ReviewSample(tuple(cases), tuple(sorted(excluded, key=lambda row: row.case_id))),
+        tuple(pins),
+        {_case_id(spec, work): work for work in resolved},
+        history_sha256,
+    )

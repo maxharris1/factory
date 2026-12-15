@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import wait_brief
+from lib import orchestrate, wait_brief
 from lib.device_pool import DevicePool
 from lib.dispatch.types import RetryableStateError
 from lib.dispatcher import CIResult, Dispatcher, PollCycleFailed, TicketRef, TrackedTicket
@@ -1252,3 +1252,342 @@ def test_a_wait_brief_input_without_evidence_fields_round_trips_unchanged() -> N
     ):
         with pytest.raises(ValueError):
             wait_brief.BriefInput.from_dict(bad)
+
+
+CACHE_PAIRED_ANSWER = (
+    "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\n"
+    "**Question**\n"
+    "Should we use cache A or cache B?\n"
+    "**Answer**\n"
+    "Cache A\n"
+)
+
+
+def _answered_build(board: Board, answer: str = CACHE_ANSWER) -> str:
+    first = board.start("building")
+    board.post("901", CACHE_QUESTION)
+    board.queue.finish(first, owner="claude", handoff_comment_id="901")
+    board.poll()
+    assert board.workflow_state() == "waiting-max"
+    board.post("902", answer, bot="grok")
+    board.poll()
+    resumed = board.queue.claim("claude")
+    assert resumed is not None
+    return resumed.id
+
+
+def _reask(board: Board, job_id: str, body: str = CACHE_REASK, then=None) -> None:
+    board.post("903", body)
+    board.queue.finish(job_id, owner="claude", handoff_comment_id="903")
+    if then is not None:
+        then(board)
+    board.poll()
+
+
+def _counts(board: Board) -> dict[str, int]:
+    with board.queue.connect() as connection:
+        return {
+            "decisions": connection.execute("SELECT count(*) FROM decisions").fetchone()[0],
+            "clarify": connection.execute(
+                "SELECT count(*) FROM jobs WHERE action = 'clarify'"
+            ).fetchone()[0],
+            "reused": connection.execute(
+                "SELECT count(*) FROM review_events WHERE outcome = 'reused-decision'"
+            ).fetchone()[0],
+        }
+
+
+@pytest.mark.parametrize("answer", [CACHE_ANSWER, CACHE_PAIRED_ANSWER], ids=["plain", "paired"])
+def test_a_question_answered_in_the_same_scope_is_reused_without_waiting_on_max(
+    tmp_path: Path, answer: str
+) -> None:
+    board = Board(tmp_path)
+    resumed = _answered_build(board, answer)
+    before = _counts(board)
+
+    _reask(board, resumed)
+    board.poll()
+
+    snapshot = board.snapshot()
+    assert board.dispatcher._handled_outcome(snapshot, "903") == "reused-decision"
+    assert board.workflow_state() == "building"
+    assert _counts(board) == {**before, "reused": 1}
+    row = board.ticket_row()
+    assert row["cap_extra"] == 0 and row["paused_question_id"] is None
+    with board.queue.connect() as connection:
+        jobs = connection.execute(
+            "SELECT id, source_comment_id, dedupe_key, state FROM jobs "
+            "WHERE action = 'build' AND dedupe_key LIKE 't5:%:903:902'"
+        ).fetchall()
+    assert [(job["source_comment_id"], job["state"]) for job in jobs] == [("903", "queued")]
+    again = board.queue.claim("claude")
+    assert again is not None and again.id == jobs[0]["id"]
+    detail = json.loads(again.request.detail)
+    assert detail["resume"] is True and "902" in detail["instruction"], detail
+    assert [item["answer_id"] for item in detail["decisions"]] == ["902"], detail
+
+
+def _fail_answered_attempt(board: Board, job_id: str) -> str:
+    board.fail(job_id)
+    board.poll()
+    retry = board.queue.claim("claude")
+    assert retry is not None
+    return retry.id
+
+
+def _edit_answer(board: Board, job_id: str) -> str:
+    board.comments = [
+        replace(item, edited_at=item.created_at + 0.5) if item.id == "902" else item
+        for item in board.comments
+    ]
+    return job_id
+
+
+def _later_step(action: str, recipient: str, generation: int):
+    def insert(board: Board) -> None:
+        snapshot = board.snapshot()
+        with board.queue.connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO jobs (
+                    id, repo, ticket_id, action, recipient, source_comment_id,
+                    timeout_seconds, generation, attempt, state, created_at,
+                    finished_at, last_activity_at, failure_handled, dedupe_key
+                ) VALUES ('later-step', ?, ?, ?, ?, '903', 60, ?, 1, 'done', ?, ?, ?, 1, 'test:later-step')
+                """,
+                (snapshot.repo, str(snapshot.ticket_id), action, recipient, generation, *[board.now[0]] * 3),
+            )
+            connection.commit()
+
+    return insert
+
+
+def _keep(board: Board, job_id: str) -> str:
+    return job_id
+
+
+@pytest.mark.parametrize(
+    ("mutate", "then", "reask", "same_question"),
+    [
+        (_fail_answered_attempt, None, CACHE_REASK, True),
+        (_keep, _later_step("build", "claude", 7), CACHE_REASK, True),
+        (_keep, _later_step("build", "codex", 1), CACHE_REASK, True),
+        (_keep, _later_step("review", "claude", 1), CACHE_REASK, True),
+        (_edit_answer, None, CACHE_REASK, True),
+        (_keep, None, CACHE_REASK + "  - Cache C\n", True),
+        (_keep, None, CACHE_REASK.replace("[product]", "[default-able]"), False),
+        (_keep, None, CACHE_REASK + "- [product] Should the cache be sharded?\n", True),
+        (_keep, None, CACHE_REASK.replace("CACHE A or cache B", "cache A or cache C"), False),
+    ],
+    ids=[
+        "answered-attempt-failed",
+        "new-generation",
+        "new-harness",
+        "other-role",
+        "edited-answer",
+        "added-option",
+        "changed-tag",
+        "added-question",
+        "changed-question",
+    ],
+)
+def test_a_question_reasked_after_a_material_change_escalates_with_evidence(
+    tmp_path: Path, mutate, then, reask: str, same_question: bool
+) -> None:
+    board = Board(tmp_path)
+    resumed = _answered_build(board)
+    job_id = mutate(board, resumed)
+    before = _counts(board)
+
+    _reask(board, job_id, reask, then)
+
+    assert board.workflow_state() == "waiting-max"
+    assert board.dispatcher._handled_outcome(board.snapshot(), "903") == "waiting-max"
+    assert _counts(board) == {**before, "clarify": before["clarify"] + 1}
+    with board.queue.connect() as connection:
+        assert wait_brief.enqueue(connection, [board.snapshot()], board.now[0]) == 1
+        (raw,) = connection.execute("SELECT input_json FROM wait_briefs").fetchone()
+    payload = json.loads(raw)
+    assert payload["risk"] == "high"
+    assert payload["prior_attempts"], payload
+    if same_question:
+        assert any("Use Cache A." in line for line in payload["prior_decisions"]), payload
+    system, _ = wait_brief.build_messages(wait_brief.BriefInput.from_dict(payload), {"why": "question"})
+    for key in ("risk", "what_changed", "evidence", "prior_attempts"):
+        assert f"`{key}`" in system["content"]
+    assert "`recommended` must not be `null`" in system["content"]
+
+
+def test_an_unstructured_question_is_never_reused(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    first = board.start("building")
+    board.post("901", QUESTIONS)
+    board.queue.finish(first, owner="claude", handoff_comment_id="901")
+    board.poll()
+    board.post("902", ANSWERS, bot="grok")
+    board.poll()
+    resumed = board.queue.claim("claude")
+    assert resumed is not None
+    _reask(board, resumed.id, QUESTIONS)
+    assert board.workflow_state() == "waiting-max"
+    assert _counts(board)["reused"] == 0
+
+
+def _questions(body: str) -> str:
+    return "<!-- orch:v1 kind=questions from=claude-bot role=builder -->\n" + body
+
+
+def _answers(body: str) -> str:
+    return "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator -->\n" + body
+
+
+RETENTION = "- [product] Which retention period should we use?\n"
+DEFAULTED = "- [default-able] Which retention period should we use?\n  {first}\n  {second}\n"
+COSTED = "- [product] Should we use cache A?\n  Cost: {cost} a month\n"
+LISTED = "**Questions**\n- Which cache should we use?\n- Which retention period should we use?\n"
+PAIRED_EMPTY = "**Question**\nShould we use cache A or cache B?\n\n**Answer**\n\n"
+UNTAGGED_RETENTION = "- Which retention period should we use?\n"
+RESTATED = "**Restatement**\nCache A will cost {cost}/month.\n**Questions**\n- [product] Should we use cache A?\n"
+NESTED = "- Choose the cache backend:\n  - Cache A\n  - Cache B\n"
+PROMPT = '- [product] Which confirmation prompt should we display?\n  - "Confirm deletion"\n{last}'
+PROMPT_ANSWER = (
+    "**Question**\nWhich confirmation prompt should we display?\n\n**Answer**\nUse \"Delete draft?\".\n"
+)
+
+
+def _answered(board: Board, job_id: str, question: str, answer: str) -> str:
+    board.post("901", _questions(question))
+    board.queue.finish(job_id, owner="claude", handoff_comment_id="901")
+    board.poll()
+    assert board.workflow_state() == "waiting-max"
+    board.post("902", _answers(answer), bot="grok")
+    board.poll()
+    resumed = board.queue.claim("claude")
+    assert resumed is not None
+    return resumed
+
+
+@pytest.mark.parametrize(
+    ("question", "answer", "reask"),
+    [
+        (CACHE_QUESTION.split("\n", 1)[1] + RETENTION, "Use Cache A.\n", RETENTION),
+        (CACHE_QUESTION.split("\n", 1)[1], PAIRED_EMPTY, CACHE_QUESTION.split("\n", 1)[1]),
+        (
+            DEFAULTED.format(first="Default: One week", second="- Four weeks"),
+            "Use the default.\n",
+            DEFAULTED.format(first="- One week", second="Default: Four weeks"),
+        ),
+        (COSTED.format(cost="$100"), "Yes.\n", COSTED.format(cost="$100,000")),
+        (
+            CACHE_QUESTION.split("\n", 1)[1],
+            "Use Cache A.\n",
+            UNTAGGED_RETENTION + CACHE_QUESTION.split("\n", 1)[1],
+        ),
+        (
+            UNTAGGED_RETENTION + CACHE_QUESTION.split("\n", 1)[1],
+            "Use Cache A.\n",
+            UNTAGGED_RETENTION + CACHE_QUESTION.split("\n", 1)[1],
+        ),
+        (RESTATED.format(cost="$100"), "Yes.\n", RESTATED.format(cost="$100,000")),
+        (PROMPT.format(last='  - "Delete draft?"\n'), PROMPT_ANSWER, PROMPT.format(last="")),
+    ],
+    ids=[
+        "unanswered-sibling",
+        "empty-paired-choice",
+        "moved-default",
+        "changed-cost",
+        "added-untagged-question",
+        "unanswered-untagged-question",
+        "changed-restated-cost",
+        "removed-question-mark-option",
+    ],
+)
+def test_a_reask_without_an_attributable_answer_on_unchanged_terms_waits_on_max(
+    tmp_path: Path, question: str, answer: str, reask: str
+) -> None:
+    board = Board(tmp_path)
+    resumed = _answered(board, board.start("building"), question, answer).id
+
+    _reask(board, resumed, _questions(reask))
+
+    assert board.dispatcher._handled_outcome(board.snapshot(), "903") == "waiting-max"
+    assert board.workflow_state() == "waiting-max"
+    assert _counts(board)["reused"] == 0
+
+
+@pytest.mark.parametrize(
+    ("question", "answer"),
+    [
+        (LISTED, orchestrate.answers_for([
+            ("Which cache should we use?", "Cache A."),
+            ("Which retention period should we use?", "1 week."),
+        ]).split("\n", 1)[1]),
+        (DEFAULTED.format(first="Default: One week", second="- Four weeks"), "Use the default.\n"),
+        (COSTED.format(cost="$100"), "Yes.\n"),
+        (RESTATED.format(cost="$100"), "Yes.\n"),
+        (NESTED, "Use Cache A.\n"),
+        (PROMPT.format(last='  - "Delete draft?"\n'), PROMPT_ANSWER),
+    ],
+    ids=[
+        "listed-under-heading",
+        "same-default",
+        "same-cost",
+        "same-restated-cost",
+        "nested-options",
+        "question-mark-option",
+    ],
+)
+def test_a_fully_answered_reask_on_unchanged_terms_is_reused(
+    tmp_path: Path, question: str, answer: str
+) -> None:
+    board = Board(tmp_path)
+    resumed = _answered(board, board.start("building"), question, answer).id
+
+    _reask(board, resumed, _questions(question))
+
+    assert board.dispatcher._handled_outcome(board.snapshot(), "903") == "reused-decision"
+    assert board.workflow_state() == "building"
+
+
+def test_replaying_a_committed_reuse_keeps_its_one_runnable_step(tmp_path: Path, monkeypatch) -> None:
+    board = Board(tmp_path)
+    resumed = _answered_build(board)
+    mark = board.dispatcher._mark_handled
+
+    def skip_903(ticket, comment_id, outcome):
+        if comment_id != "903":
+            mark(ticket, comment_id, outcome)
+
+    monkeypatch.setattr(board.dispatcher, "_mark_handled", skip_903)
+    _reask(board, resumed)
+    monkeypatch.setattr(board.dispatcher, "_mark_handled", mark)
+    board.poll()
+
+    assert board.dispatcher._handled_outcome(board.snapshot(), "903") == "reused-decision"
+    assert board.workflow_state() == "building"
+    step = board.queue.claim("claude")
+    assert step is not None and step.request.source_comment_id == "903"
+
+
+@pytest.mark.parametrize("ac", ["met", "unmet"])
+def test_a_reused_step_keeps_its_plan(tmp_path: Path, ac: str) -> None:
+    board = Board(tmp_path)
+    planner = board.start("planning")
+    board.post("800", PLAN.format(round=1, ac=ac))
+    board.queue.finish(planner, owner="claude", handoff_comment_id="800")
+    board.poll()
+    nxt = board.queue.claim("claude")
+    assert nxt is not None
+    action = nxt.request.action
+    first = _answered(board, nxt.id, CACHE_QUESTION.split("\n", 1)[1], "Use Cache A.\n")
+    prior = json.loads(first.request.detail)
+    _reask(board, first.id)
+
+    assert board.dispatcher._handled_outcome(board.snapshot(), "903") == "reused-decision"
+    again = board.queue.claim("claude")
+    assert again is not None and again.request.action == action
+    detail = json.loads(again.request.detail)
+    for key in ("plan_text", "plan_round", "unmapped", "plan_mode"):
+        assert detail.get(key) == prior.get(key), key
+    assert detail.get("plan_text"), detail
+

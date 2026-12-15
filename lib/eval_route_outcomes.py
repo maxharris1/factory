@@ -253,6 +253,7 @@ class UnitOutcome:
     delivery_status: DeliveryStatus
     verified_delivery: bool
     first_review_verdict: Literal["approve", "revise", "unknown"]
+    first_review_work_key: str | None
     has_filed_followup: bool
     first_approval_bucket: FirstApprovalBucket
     escape_status: EscapeStatus
@@ -620,9 +621,36 @@ def _flatten_trace(trace_attempts: Mapping[str, Any] | Iterable[Mapping[str, Any
     return flat
 
 
+def _is_after_cutoff(
+    started_at: float | None,
+    finished_at: float | None,
+    at: float | None,
+    cutoff_ts: float | None,
+) -> bool:
+    if cutoff_ts is None:
+        return False
+    if started_at is not None:
+        return started_at > cutoff_ts
+    if finished_at is not None:
+        return finished_at > cutoff_ts
+    if at is not None:
+        return at > cutoff_ts
+    return False
+
+
+def _trace_after_cutoff(entry: Mapping[str, Any], cutoff_ts: float | None) -> bool:
+    started_at = _parse_timestamp(_first_present(entry, "started_at", "created_at"), "started_at")
+    finished_at = _parse_timestamp(_first_present(entry, "finished_at", "completed_at"), "finished_at")
+    if started_at is not None and finished_at is not None and finished_at < started_at:
+        raise EvalRouteOutcomesError("finished_at must not be earlier than started_at")
+    at = _parse_timestamp(entry.get("at"), "at")
+    return _is_after_cutoff(started_at, finished_at, at, cutoff_ts)
+
+
 def _merge_trace_into_rows(
     raw_rows: list[Mapping[str, Any]],
     trace_entries: list[dict[str, Any]],
+    cutoff_ts: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[tuple[str, str], set[tuple[str, int]]]]:
     rows = [dict(row) for row in raw_rows]
     index: dict[tuple[str, str, str, int], list[int]] = defaultdict(list)
@@ -640,6 +668,8 @@ def _merge_trace_into_rows(
     missing_exec_by_work: dict[tuple[str, str], set[tuple[str, int]]] = defaultdict(set)
 
     for entry in trace_entries:
+        if _trace_after_cutoff(entry, cutoff_ts):
+            continue
         proj = _norm_project(_first_present(entry, "project", "repo"))
         wk = _norm_text(_first_present(entry, "work_key", "ticket_id", "ticket"))
         role = (_norm_text(entry.get("role")) or "").lower()
@@ -1458,6 +1488,7 @@ def _evaluate_unit(
     if verdict_candidates:
         verdict_candidates.sort()
         first_review_verdict: Literal["approve", "revise", "unknown"] = verdict_candidates[0][3]
+        first_review_work_key: str | None = verdict_candidates[0][2]
     else:
         inline_verdicts = [
             (r.attempt, r.started_at if r.started_at is not None else math.inf, r.work_key or "", r.first_review_verdict)
@@ -1468,8 +1499,10 @@ def _evaluate_unit(
         if inline_verdicts:
             inline_verdicts.sort()
             first_review_verdict = inline_verdicts[0][3]
+            first_review_work_key = inline_verdicts[0][2] or None
         else:
             first_review_verdict = "unknown"
+            first_review_work_key = None
 
     has_filed_followup = (
         any((unit.project, wk) in followup_keys for wk in unit.work_keys)
@@ -1561,6 +1594,7 @@ def _evaluate_unit(
         delivery_status=delivery_status,
         verified_delivery=delivery_status == "verified",
         first_review_verdict=first_review_verdict,
+        first_review_work_key=first_review_work_key,
         has_filed_followup=has_filed_followup,
         first_approval_bucket=first_approval_bucket,
         escape_status=escape_status,
@@ -1991,17 +2025,12 @@ def build(
             raise EvalRouteOutcomesError("each row must be a RouteRow or mapping")
 
     trace_list = _flatten_trace(trace_attempts)
-    merged_rows, missing_exec_by_work = _merge_trace_into_rows(raw_list, trace_list)
+    merged_rows, missing_exec_by_work = _merge_trace_into_rows(raw_list, trace_list, cutoff_ts=cutoff_ts)
     parsed_all: list[_ParsedRow] = []
     for row in merged_rows:
         parsed = _parse_row(row, active_pricing, events_observed, cutoff_ts=cutoff_ts)
-        if cutoff_ts is not None:
-            if parsed.started_at is not None and parsed.started_at > cutoff_ts:
-                continue
-            if parsed.started_at is None and parsed.finished_at is not None and parsed.finished_at > cutoff_ts:
-                continue
-            if parsed.started_at is None and parsed.finished_at is None and parsed.at is not None and parsed.at > cutoff_ts:
-                continue
+        if _is_after_cutoff(parsed.started_at, parsed.finished_at, parsed.at, cutoff_ts):
+            continue
         parsed_all.append(parsed)
     unique_parsed, duplicate_events_ignored = _deduplicate_parsed(parsed_all)
 

@@ -1587,6 +1587,7 @@ class QaWorker:
                     f"({_safe_log_detail(exc)}); moving to {following}"
                 )
                 runner = following
+                row = replace(row, runner=following)
                 continue
             except Exception as exc:
                 self.log(
@@ -1613,7 +1614,7 @@ class QaWorker:
         if updated == 1:
             self._start_telemetry(
                 plan,
-                replace(row, runner=runner, agent_id=launched.agent_id, agent_url=launched.url, state="running"),
+                replace(row, agent_id=launched.agent_id, agent_url=launched.url, state="running"),
             )
         return "launched"
 

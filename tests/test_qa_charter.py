@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from lib.evidence.scenarios import Scenario
-from lib.qa_charter import CATALOG, MAX_PROBES, Budget, Intent, charter
+from lib.qa_charter import CATALOG, MAX_PROBES, Budget, Capture, Intent, charter, contradictions
 
 SAVE = Intent(
     scenario=Scenario("qa-1", "ac-1", "Edit the case title and save.", 'the title reads "Renamed".', None, ()),
@@ -269,3 +269,84 @@ def test_authorized_writes_and_long_lists_keep_their_probes_fixtures_and_budget(
     assert result.budget == Budget(3)
     assert all(probe.evidence for probe in result.probes)
     assert result.scenario == intent.scenario
+
+
+SELECTION = Intent(
+    scenario=Scenario(
+        "qa-5", "ac-5", "In the dashboard-qa-run table, select scenario qa-2 and read its proof panel.",
+        "the proof panel shows qa-2's criterion.", None, (),
+    ),
+    target="select a scenario row in the table and inspect its proof panel",
+    consequences=frozenset({"stale-view"}),
+    fixtures=frozenset(),
+    environment="preview",
+)
+
+
+def test_selecting_a_row_with_linked_proof_gets_a_read_only_rapid_switch_probe() -> None:
+    result = charter(SELECTION, Budget(MAX_PROBES))
+
+    probe = next(probe for probe in result.probes if probe.trait == "selection")
+    assert probe.id == "selection-rapid-switch"
+    assert probe.ask == (
+        "Select one row, then another before its detail loads; wait out the delayed response, then refresh."
+    )
+    assert probe.evidence == (
+        "The old and new scenario ids, the selected row and the proof identity shown after each settles, "
+        "with a screenshot as contradictory evidence wherever they diverge."
+    )
+    assert not probe.writes
+    assert result.action == "read"
+    assert result.scenario == SELECTION.scenario
+    assert result.environment == SELECTION.environment
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "long list of cases",
+        "select a page size for the plain table of cases",
+        "the about page",
+        "the proof panel for the release notes",
+    ],
+)
+def test_a_target_without_a_selection_linked_to_a_detail_gets_no_selection_probe(target: str) -> None:
+    result = charter(replace(SELECTION, target=target, fixtures=frozenset({"long-list"})), Budget(MAX_PROBES))
+
+    considered = {probe.id for probe in result.probes} | {probe_id for probe_id, _ in result.excluded}
+    assert "selection-rapid-switch" not in considered
+
+
+def test_an_exhausted_budget_cuts_the_selection_probe() -> None:
+    intent = replace(SELECTION, consequences=frozenset({"hidden-content"}), fixtures=frozenset({"long-list"}))
+
+    result = charter(intent, Budget(1))
+
+    assert [probe.id for probe in result.probes] == ["list-last-item"]
+    assert ("selection-rapid-switch", "over budget") in result.excluded
+
+
+def test_switching_selection_after_a_write_wording_stays_read_only() -> None:
+    result = charter(replace(SELECTION, target="select the row that changes the evidence panel"), Budget(MAX_PROBES))
+
+    assert result.action == "read"
+    assert [probe.id for probe in result.probes] == ["selection-rapid-switch"]
+
+
+STABLE = (
+    Capture(previous="qa-1", requested="qa-2", selected="qa-2", shown="qa-2"),
+    Capture(previous="qa-2", requested="qa-3", selected="qa-3", shown="qa-3"),
+)
+STALE = (
+    Capture(previous="qa-1", requested="qa-2", selected="qa-2", shown="qa-2"),
+    Capture(previous="qa-2", requested="qa-3", selected="qa-3", shown="qa-2"),
+    Capture(previous="qa-3", requested="qa-4", selected="qa-3", shown="qa-3"),
+)
+
+
+def test_a_stable_matching_sequence_has_no_contradiction() -> None:
+    assert contradictions(STABLE) == ()
+
+
+def test_a_stale_response_sequence_names_each_capture_that_diverges() -> None:
+    assert contradictions(STALE) == STALE[1:]
