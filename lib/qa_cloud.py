@@ -1323,6 +1323,7 @@ class QaWorker:
     _bucket_retry_at: dict[str, float] = field(default_factory=dict)
     environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
     _streams: dict[str, LaneStream] = field(default_factory=dict, repr=False)
+    _stream_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _owed_polls: SimpleQueue[str] = field(default_factory=SimpleQueue, repr=False)
     _replay_notes: dict[str, str] = field(default_factory=dict)
     _telemetry_ready: bool = False
@@ -1403,9 +1404,25 @@ class QaWorker:
             waiting = self._claim()
         except Exception as exc:
             self.log(f"qa claim: {type(exc).__name__}: {exc}")
+        pending: list[tuple[Job, RunPlan, list[LaneRow]]] = []
         for job in self._active_jobs():
             try:
-                self._advance(job, waiting)
+                final = self._advance(job, waiting)
+                if final:
+                    pending.append((job, *final))
+                    continue
+                if self._job_state(job.id) == "running":
+                    self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
+            except Exception as exc:
+                self.log(f"qa run {job.id}: {type(exc).__name__}: {exc}")
+        if not pending:
+            return
+        self._observe_final([(row, plan.repo) for _, plan, rows in pending for row in rows])
+        for job, plan, rows in pending:
+            try:
+                for row in rows:
+                    self._close(row, "timed-out", "no-result-in-time")
+                self._settle_lanes(job, plan)
                 if self._job_state(job.id) == "running":
                     self.queue.heartbeat(job.id, owner=QA_RECIPIENT)
             except Exception as exc:
@@ -1584,7 +1601,7 @@ class QaWorker:
             if room <= 0:
                 break
 
-    def _advance(self, job: Job, waiting: Counter[str]) -> None:
+    def _advance(self, job: Job, waiting: Counter[str]) -> tuple[RunPlan, list[LaneRow]] | None:
         detail = Detail.of(json.loads(job.request.detail or "{}"))
         if job.state != "running" or self._run_cancelled(detail.run_id):
             self._cancel(job, detail)
@@ -1594,10 +1611,17 @@ class QaWorker:
             if row.state == "launching" and self._launch(job, plan, row) == "requeued":
                 return
         self._grant(job, plan, waiting)
+        pending: list[LaneRow] = []
         for row in self._lanes(detail.run_id):
             if row.state == "running":
                 self._owe_activity(row)
-                self._watch(plan, row)
+                self._watch(plan, row, pending)
+        if pending:
+            return plan, pending
+        self._settle_lanes(job, plan)
+
+    def _settle_lanes(self, job: Job, plan: RunPlan) -> None:
+        detail = plan.detail
         rows = self._lanes(detail.run_id)
         if any(row.state in OPEN for row in rows):
             return
@@ -1746,7 +1770,7 @@ class QaWorker:
             commits=tuple(dict.fromkeys(sha for sha in (facts.commit, facts.base_commit) if sha)),
         ), links
 
-    def _watch(self, plan: RunPlan, row: LaneRow) -> None:
+    def _watch(self, plan: RunPlan, row: LaneRow, pending: list[LaneRow]) -> None:
         runner = self.runners[row.runner]
         trigger = row.reason
         try:
@@ -1782,6 +1806,11 @@ class QaWorker:
             if observed and result is None:
                 self._progress(row, Milestone.CHECKPOINT)
             if trigger == "timeout-final-intake":
+                if not observed and row.runner == "claude-cloud" and self.progress is not None:
+                    if self._streams_activity(row.runner):
+                        pending.append(row)
+                        return
+                    self._progress(row, unavailable=True)
                 self._close(row, "timed-out", "handover-timeout" if observed else "no-result-in-time", result=result)
             else:
                 self._close(row, "gap", "handover-ended" if observed else "ended-without-result", result=result)
@@ -1791,13 +1820,79 @@ class QaWorker:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: evidence refused: {exc}")
             self._drop(row, "evidence-refused", stop=trigger not in FINAL_INTAKE)
 
+    def _progress_only(self) -> bool:
+        env = self._environ()
+        root = env.get("ORCH_QA_PROGRESS_ROOT")
+        return bool(root) and root == env.get(telemetry.REPLAY_ROOT_ENV)
+
     def _streams_activity(self, runner: str) -> bool:
+        if self._progress_only() and runner != "claude-cloud":
+            return False
         return bool(self.environ.get(telemetry.REPLAY_ROOT_ENV)) and (
             hasattr(self.runners.get(runner), "activity") or self._gets_checkpoints(runner)
         )
 
     def _gets_checkpoints(self, runner: str) -> bool:
         return runner != LOCAL_DOCKER_RUNNER and self.storage is not None
+
+    def _observe_final(self, pending: list[tuple[LaneRow, str]]) -> None:
+        deadline = time.monotonic() + TELEMETRY_FINISH_TIMEOUT
+        probes: dict[str, threading.Thread] = {}
+        results: dict[str, Milestone] = {}
+
+        def probe(row: LaneRow, repo: str) -> None:
+            try:
+                target = telemetry.replay_target(row.lane_id, QA_RECIPIENT, self.queue.path.parent, self.environ)
+                if target.refused is not None or not target.shared_root:
+                    return
+                with self._stream_lock:
+                    current = self._streams.get(row.lane_id)
+                    if current is None or current.replay.log.path.parent != target.directory:
+                        stream = self._open_stream(row, target)
+                        if stream is None:
+                            return
+                        stream.replay.log.close()
+                results[row.lane_id] = self._live_stage(row, repo, closing=True)
+            except Exception:
+                return
+
+        for row, repo in pending:
+            try:
+                thread = threading.Thread(target=probe, args=(row, repo), daemon=True)
+                thread.start()
+            except Exception:
+                continue
+            probes[row.lane_id] = thread
+        for row, _ in pending:
+            if thread := probes.get(row.lane_id):
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            milestone = results.get(row.lane_id)
+            self._progress(row, milestone, unavailable=milestone is None)
+
+    def _live_stage(
+        self, row: LaneRow, repo: str, *, closing: bool, waited: set[str] | None = None,
+    ) -> Milestone:
+        storage = self.storage(repo)
+        sids, pairs = _checkpoint_pairs(row, repo, storage)
+        failed = False
+        for sid, halves in pairs.items():
+            if not closing and len(halves) == 1 and waited is not None and sid not in waited:
+                waited.add(sid)
+                continue
+            for kind, key in halves.items():
+                try:
+                    data = _fetch(storage, key, CHECKPOINT_NOTE_CAP if kind == "json" else CHECKPOINT_IMAGE_CAP)
+                except StorageError:
+                    data = None
+                if data is None:
+                    failed = True
+                    continue
+                valid = _checkpoint_note(data, sids, sid) is not None if kind == "json" else _png_ok(data)
+                if valid:
+                    return Milestone.CHECKPOINT
+        if failed:
+            raise StorageError("checkpoint unavailable")
+        return Milestone.RUNNER_ACCEPTED
 
     def _owe_activity(self, row: LaneRow) -> None:
         if self._streams_activity(row.runner):
@@ -1860,7 +1955,7 @@ class QaWorker:
                 self._note(row, f"replay log off ({target.refused})")
                 self._progress(row, unavailable=True)
                 polled, whole = times, True
-            elif activity is None and not self._gets_checkpoints(row.runner):
+            elif not self._streams_activity(row.runner):
                 polled, whole = times, True
             else:
                 polled, whole = self._poll(row, repo, target, activity, times)
@@ -1889,18 +1984,31 @@ class QaWorker:
         except Exception as exc:
             self.log(
                 f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
-                f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+                f"{type(exc).__name__}: {_stream_error(row, exc)}"
             )
 
     def _poll(
         self, row: LaneRow, repo: str, target: telemetry.ReplayTarget,
         activity: Callable[[str], list[ActivityEntry]] | None, times: int,
     ) -> tuple[int, bool]:
-        stream = self._streams.get(row.lane_id) or self._open_stream(row, target)
-        if stream is None:
-            self._progress(row, unavailable=True)
-            return 0, False
-        self._streams[row.lane_id] = stream
+        with self._stream_lock:
+            stream = self._streams.get(row.lane_id) or self._open_stream(row, target)
+            if stream is None:
+                self._progress(row, unavailable=True)
+                return 0, False
+            self._streams[row.lane_id] = stream
+        if self._progress_only():
+            if stream.recorded:
+                return times, True
+            try:
+                milestone = self._live_stage(row, repo, closing=row.state not in OPEN, waited=stream.waited)
+            except Exception:
+                self._note(row, "checkpoints unavailable")
+                return times, row.state not in OPEN
+            if milestone == Milestone.CHECKPOINT:
+                self._progress(row, milestone)
+                stream.recorded = True
+            return times, True
         replay = stream.replay
         if activity is not None and not stream.recorded:
             with self.queue.connect() as connection:
@@ -1913,7 +2021,7 @@ class QaWorker:
                 except Exception as exc:
                     self.log(
                         f"qa lane {row.lane_no} of {row.run_id}: activity stream: "
-                        f"{type(exc).__name__}: {_safe_log_detail(exc)}"
+                        f"{type(exc).__name__}: {_stream_error(row, exc)}"
                     )
                     continue
                 new_activity = False
@@ -1924,7 +2032,7 @@ class QaWorker:
                     observed_at = self.queue.now()
                     replay.emit(observed_at, entry.kind, text=replay.preview(entry.text), id=key)
                     if not replay.log.available:
-                        del self._streams[row.lane_id]
+                        self._end_stream(row)
                         return polled, False
                     stream.written.add(key)
                     if not new_activity:
@@ -1941,16 +2049,10 @@ class QaWorker:
         where = f"qa lane {row.lane_no} of {row.run_id}"
         storage = self.storage(repo)
         try:
-            prefix = lane_prefix(repo, row.run_id, row.lane_no) + LIVE_DIR
-            keys = storage.list_keys(prefix)
+            sids, pairs = _checkpoint_pairs(row, repo, storage)
         except (StorageError, ValueError) as exc:
-            self._note(row, f"checkpoints: {type(exc).__name__}: {_safe_log_detail(exc)}")
+            self._note(row, f"checkpoints: {type(exc).__name__}: {_stream_error(row, exc)}")
             return False
-        sids = {s_id(item): s_id(item) for item in row.scenarios} | {item: s_id(item) for item in row.scenarios}
-        pairs: dict[str, dict[str, str]] = {}
-        for key in keys:
-            if (found := _CHECKPOINT_KEY.fullmatch(key.removeprefix(prefix))) and found[1] in sids:
-                pairs.setdefault(sids[found[1]], {})[found[2]] = key
         closed = row.state not in OPEN
         replay = stream.replay
 
@@ -1983,7 +2085,7 @@ class QaWorker:
                 except StorageError as exc:
                     if wait(pending["png"]):
                         continue
-                    self.log(f"{where}: checkpoint image for {sid} skipped ({_safe_log_detail(exc)})")
+                    self.log(f"{where}: checkpoint image for {sid} skipped ({_stream_error(row, exc)})")
                 else:
                     if image is not None and not _png_ok(image):
                         image = None
@@ -1996,8 +2098,8 @@ class QaWorker:
                     pass
                 if checkpoint is None:
                     self.log(f"{where}: checkpoint note for {sid} skipped")
-                else:
-                    self._progress(row, Milestone.CHECKPOINT)
+            if checkpoint is not None or image is not None:
+                self._progress(row, Milestone.CHECKPOINT)
             if checkpoint is not None and sid not in stream.written:
                 if not emit("scenario", id=sid, phase="end", result=checkpoint[0]):
                     return False
@@ -2043,12 +2145,17 @@ class QaWorker:
             return None
         self._replay_notes.pop(row.lane_id, None)
         replay = telemetry.Replay(log, telemetry.Scrubber(self.environ))
-        replay.seq, written = _written(path)
+        try:
+            replay.seq, written = _written(path)
+        except Exception:
+            log.close()
+            raise
         return LaneStream(replay, written)
 
     def _end_stream(self, row: LaneRow) -> None:
         self._replay_notes.pop(row.lane_id, None)
-        stream = self._streams.pop(row.lane_id, None)
+        with self._stream_lock:
+            stream = self._streams.pop(row.lane_id, None)
         if stream is not None:
             stream.replay.log.close()
             if stream.frames is not None:
@@ -2466,7 +2573,7 @@ class QaWorker:
     def _log_stream_opener(self, row: LaneRow) -> Callable[[str], _LogProc] | None:
         if row.runner != LOCAL_DOCKER_RUNNER or not row.agent_id:
             return None
-        if not self._environ().get(telemetry.REPLAY_ROOT_ENV):
+        if not self._environ().get(telemetry.REPLAY_ROOT_ENV) or self._progress_only():
             return None
         opener = getattr(self.runners.get(row.runner), "open_log_stream", None)
         return opener if callable(opener) else None
@@ -2675,6 +2782,20 @@ LIVE_ACTIVITY_LIMIT = 120
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 _ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+
+
+def _stream_error(row: LaneRow, exc: Exception) -> str:
+    return "unavailable" if row.state == "timed-out" else _safe_log_detail(exc)
+
+
+def _checkpoint_pairs(row: LaneRow, repo: str, storage: Storage) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    prefix = lane_prefix(repo, row.run_id, row.lane_no) + LIVE_DIR
+    sids = {s_id(item): s_id(item) for item in row.scenarios} | {item: s_id(item) for item in row.scenarios}
+    pairs: dict[str, dict[str, str]] = {}
+    for key in storage.list_keys(prefix):
+        if (found := _CHECKPOINT_KEY.fullmatch(key.removeprefix(prefix))) and found[1] in sids:
+            pairs.setdefault(sids[found[1]], {})[found[2]] = key
+    return sids, pairs
 
 
 def _fetch(storage: Storage, key: str, cap: int) -> bytes | None:
