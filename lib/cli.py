@@ -114,7 +114,7 @@ commands:
   eval-corpus      export a labeled corpus or cohort, or score offline classifier predictions
   experiments      offline reproducible experiment report comparing outcomes, attribution and recovery
   initiative       preview ready layers, authorize staged publication, and inspect initiative evidence status
-  project          validate discovery records, adopt checkouts, and preview project plans
+  project          validate discovery records, adopt checkouts, preview plans, and report readiness
   knowledge        inspect, challenge, or supersede project-scoped knowledge claims
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
@@ -323,6 +323,17 @@ project apply --state DIR --approver LOGIN --digest SHA256 [--rehearse DIR]
   fails if apply changed DIR/progress.json since that plan read it.
   Exits 0 on success, 1 on findings or a provisioning halt (writing nothing to
   progress.json), and 2 on usage, configuration or I/O errors.
+
+project doctor --state DIR --evidence PATH [--factory PATH] [--orch PATH]
+               [--features-dir DIR] [--json]
+  Read-only. Re-validate the manifest in DIR/progress.json against orch.yml,
+  then assess the readiness proofs, QA runs and pilot evidence in the YAML at
+  PATH, using --factory's qa config to decide whether the pilot needs QA.
+  Prints each readiness remedy and pilot repair with its stable key, where to
+  resume, and whether activation is recommended (always an operator call), or
+  JSON with --json. Exits 0 when activation is recommended, 1 on manifest or
+  factory.md findings or incomplete evidence, and 2 on usage, configuration,
+  malformed evidence or I/O errors.
 
 knowledge inspect --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
                   [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]
