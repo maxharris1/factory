@@ -721,8 +721,7 @@ def _qa_runner(runner: dict) -> str:
 
 
 def _qa_projects(projects: object, roles_map: dict[str, dict]) -> tuple[QaProject, ...]:
-    """Each project's cloud QA runner order as `dispatch.qa` reads it from factory.md. A project with no
-    runners is off only when the runner facts were read; otherwise it is unknown."""
+    """Per-project cloud QA runner order from factory.md. No runners reads as off only when the facts were read."""
     t = ROUTING_CONFIG["text"]
     raw = (roles_map.get("qa") or {}).get("runners")
     read = isinstance(raw, list)

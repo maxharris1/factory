@@ -738,8 +738,6 @@ def _qa_seat(model: str, share: int) -> dict:
 
 
 def qa_mix_snapshot(base: dict, tmp_path: Path, cursor_share: int = 95) -> dict:
-    """Two projects with opposite factory.md runner orders, one with QA off, one not read yet, and a saved
-    Cursor QA share."""
     matrix = _matrix(tmp_path, QA_ROUTING, repos={repo: RepoRouting.of(c) for repo, c in QA_REPOS.items()})
     return {
         **base,
