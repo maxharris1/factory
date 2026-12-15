@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from typing import NamedTuple
 
+from lib import merge_queue_status
 from lib.dispatch.constants import (
     BASE_UPDATE_GRACE_SECONDS,
     CI_BEHIND_BASE_WORKFLOW,
-    STACK_PARENT_CLOSED,
     TERMINAL_STATES,
     UPDATE_CI_WAIT_REASON,
     UPDATE_CI_WAIT_SECONDS,
@@ -32,6 +33,7 @@ from lib.dispatch.retry import _harness_job_active
 from lib.dispatch.transitions import write_workflow_state
 from lib.dispatch.types import (
     BaseMismatch,
+    CIResult,
     Comment,
     RetryableStateError,
     RouteError,
@@ -59,16 +61,11 @@ from lib.update_check import UpdateClass, UpdateScope
 
 MERGES_BEFORE_OVERLAP_WAITS = 1
 
-_MEMBER = f"""
-    workflow_state IN ('merge-queue', 'updating', 'waiting-external')
-    AND approved_head IS NOT NULL
-    AND stuck = 0
-    AND NOT EXISTS (
-        SELECT 1 FROM needs_attention AS hold
-        WHERE hold.repo = ticket_state.repo AND hold.ticket_id = ticket_state.ticket_id
-            AND hold.reason = '{STACK_PARENT_CLOSED}'
-    )
-"""
+
+class QueueWait(NamedTuple):
+    code: str
+    detail: str
+    held: HoldDecision | None = None
 
 
 class MergeQueueMixin:
@@ -508,6 +505,7 @@ class MergeQueueMixin:
         return True, "merge-queue"
 
     def _advance_merge_queues(self) -> None:
+        self._queue_waits.clear()
         for row in self._merge_queue_members():
             polled = self._polled.get((str(row["repo"]), str(row["ticket_id"])))
             if polled is not None and _failed_update_may_settle(row, polled):
@@ -535,7 +533,7 @@ class MergeQueueMixin:
                     head, behind, reads, head_held=head_wait == "held"
                 )
                 if (
-                    head_wait == "held"
+                    head_wait in ("held", "checks")
                     and not merged_or_stopped
                     and not updating
                     and not self._update_job_in_flight(repo)
@@ -544,7 +542,8 @@ class MergeQueueMixin:
         self._record_queue_ci_waits()
 
     def _record_queue_ci_waits(self) -> None:
-        for row in self._merge_queue_members():
+        members = self._merge_queue_members()
+        for row in members:
             key = (str(row["repo"]), str(row["ticket_id"]))
             polled = self._polled.get(key)
             if polled is None:
@@ -588,26 +587,34 @@ class MergeQueueMixin:
                 DELETE FROM ci_waits WHERE reason = ? AND NOT EXISTS (
                     SELECT 1 FROM ticket_state
                     WHERE ticket_state.repo = ci_waits.repo
-                        AND ticket_state.ticket_id = ci_waits.ticket_id AND {_MEMBER}
+                        AND ticket_state.ticket_id = ci_waits.ticket_id AND {merge_queue_status.MEMBER}
                 )
                 """,
                 (CI_BEHIND_BASE_WORKFLOW,),
             )
+            merge_queue_status.record(
+                connection, members, self._polled | self._fresh_reads, self._queue_waits, self.queue.now()
+            )
 
     def _record_queue_error(self, row: sqlite3.Row, exc: Exception) -> None:
+        self._queue_waits[(row["repo"], row["ticket_id"])] = "error"
         self.record_poll_error(
             str(row["repo"]), str(row["ticket_id"]), f"merge-queue:{type(exc).__name__}"
         )
 
     def _advance_merge_queue(self, row: sqlite3.Row, *, update_out: bool) -> str | None:
-        polled = self._polled.get((str(row["repo"]), str(row["ticket_id"])))
+        key = (str(row["repo"]), str(row["ticket_id"]))
+        polled = self._polled.get(key)
         if polled is None:
+            self._queue_waits[key] = "unread"
             return None
         try:
             ticket = self._fresh_ticket(polled)
         except BaseMismatch:
+            self._queue_waits[key] = "base-mismatch"
             return None
         if ticket is None:
+            self._queue_waits[key] = "unread"
             return None
         self._polled[(ticket.repo.lower(), ticket.ticket_id)] = ticket
         if ticket.merged:
@@ -619,23 +626,51 @@ class MergeQueueMixin:
             self._check_updating_member(ticket, row)
             return "update-or-ci"
         if ticket.factory.finish_line != "merge":
+            self._queue_waits[key] = "disabled"
             if row["queue_hold_head"] is not None:
                 self._clear_queue_hold(ticket)
             return None
-        if not update_out and self._maybe_queue_base_update(ticket, row):
-            return "update-or-ci"
         head = ticket.current_head
-        wait, held = self._queue_head_wait(ticket, row, head)
+        wait = self._queue_head_wait(ticket, row, head)
         if wait is not None:
-            self._sync_queue_hold(ticket, row, head, held)
-            self._log_queue_wait(ticket, head, wait)
-            if held is not None and held.unread is None:
+            if wait.code == "update" and not update_out and self._maybe_queue_base_update(ticket, row):
+                return "update-or-ci"
+            self._queue_waits[key] = wait.code
+            self._sync_queue_hold(ticket, row, head, wait.held)
+            self._log_queue_wait(ticket, head, wait.detail)
+            if wait.code == "held":
                 return "held"
+            if wait.code == "ci-failed" and head:
+                self._recover_queue_ci(ticket, row, head)
+            if wait.code in ("ci", "qa", "evidence"):
+                return "checks"
             return "update-or-ci" if _waits_on_update_or_ci(ticket) else None
         if row["queue_hold_head"] is not None:
             self._clear_queue_hold(ticket)
         self._merge_queue_head(ticket, row, head)
         return None
+
+    def _recover_queue_ci(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> None:
+        """A failure after green has no unhandled ready or verdict to drive CI recovery."""
+        if (
+            row["workflow_state"] != "merge-queue" or row["approved_head"] != head
+            or row["update_from_head"] is not None or not ticket.ci[head].observation_complete
+            or (self.ci_rerun is None and not ticket.factory.start_before_ci)
+        ):
+            return
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self._connect() as connection:
+            if _harness_job_active(connection, key):
+                return
+        source = self._queue_comment(ticket, row)
+        settled = self._settled_red(ticket, source, head, ticket.ci[head])
+        if isinstance(settled, str):
+            self._queue_waits[key] = settled
+            return
+        # Use the same repair policy as an APPROVE arriving on red CI. Never
+        # turn a held PR or a partial check rollup into an automatic edit.
+        if ticket.factory.start_before_ci and not settled.pending and not self.holds.in_play(ticket, head):
+            self._fix_queue_ci(ticket, row, source, head, settled)
 
     def _update_orphaned(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> bool:
         """#660: no ready will settle a head its gone update job pushed.
@@ -773,6 +808,12 @@ class MergeQueueMixin:
         settled = self._settled_red(ticket, source, head, ci)
         if isinstance(settled, str):
             return False
+        return self._fix_queue_ci(ticket, row, source, head, settled)
+
+    def _fix_queue_ci(
+        self, ticket: TrackedTicket, row: sqlite3.Row, source: Comment, head: str, settled: CIResult
+    ) -> bool:
+        generation = int(row["generation"])
         _status, count = self._record_ci_result(ticket, head, settled.status)
         if self._mark_stuck_on_third_red(ticket, source, head, count):
             return True
@@ -789,8 +830,7 @@ class MergeQueueMixin:
         self._set_workflow_state(ticket, "fixing")
         if self.log is not None:
             self.log(
-                f"update CI red: {ticket.repo}#{ticket.ticket_id} at {head[:12]}, "
-                "its update job gone: CI fix queued"
+                f"merge-queue: {ticket.repo}#{ticket.ticket_id} at {head[:12]}: CI fix queued"
             )
         return True
 
@@ -825,7 +865,10 @@ class MergeQueueMixin:
                 continue
             try:
                 ticket = reads[key] = self._fresh_ticket(polled)
-                if ticket is None or ticket.merged or ticket.closed:
+                if ticket is None:
+                    self._queue_waits[key] = "unread"
+                    continue
+                if ticket.merged or ticket.closed:
                     continue
                 if overlap_waits and self._waits_behind(head, waiting, ticket):
                     continue
@@ -834,20 +877,22 @@ class MergeQueueMixin:
                 current = ticket.current_head
                 if current is None:
                     continue
-                wait, held = self._queue_head_wait(ticket, row, current)
+                wait = self._queue_head_wait(ticket, row, current)
                 if wait is not None:
-                    self._sync_queue_hold(ticket, row, current, held)
+                    self._queue_waits[key] = wait.code
+                    self._sync_queue_hold(ticket, row, current, wait.held)
                     continue
                 if row["queue_hold_head"] is not None:
                     self._clear_queue_hold(ticket)
                 if self.log is not None:
-                    why = "its hold" if head_held else "its update or CI"
+                    why = "its hold" if head_held else "its update or checks"
                     self.log(
                         f"merge-queue: {ticket.repo}#{ticket.ticket_id} merges ahead of "
                         f"#{head['ticket_id']}, which waits on {why}"
                     )
                 self._merge_queue_head(ticket, row, current)
             except BaseMismatch:
+                self._queue_waits[key] = "base-mismatch"
                 reads[key] = None
                 continue
             except Exception as exc:
@@ -875,13 +920,34 @@ class MergeQueueMixin:
             if counted == "update-failed-1":
                 self._settle_failed_update_head(ticket)
 
+    def _base_update_wait(
+        self, ticket: TrackedTicket, row: sqlite3.Row, head: str
+    ) -> QueueWait | None:
+        stack_wait = _stack_wait(ticket, head)
+        if stack_wait is not None:
+            return QueueWait("stack", stack_wait)
+        if ticket.mergeable_state not in ("dirty", "behind") and not _behind_base_workflow(ticket):
+            return None
+        # A conflicting builder ready can get no CI until we merge the
+        # base (#255). Only the ready already validated by T2 for this
+        # exact head can request that repair. It never grants approval.
+        if row["update_from_head"] is None and not self._approval_carries(ticket, str(row["approved_head"]), head):
+            pending = self._silent_ci_waits.get((ticket.repo.lower(), ticket.ticket_id))
+            if (
+                ticket.mergeable_state != "dirty" or pending is None or pending[0] != head
+                or pending[1] not in ticket.comments or pending[1].edited_at is not None
+                or parse_comment(pending[1].body).as_dict()["kind"] != "ready"
+            ):
+                return QueueWait("approval", "new head needs review before base update")
+        return QueueWait("update", "base update out")
+
     def _maybe_queue_base_update(self, ticket: TrackedTicket, row: sqlite3.Row) -> bool:
-        if self._update_job_in_flight(ticket.repo):
+        if self._update_job_in_flight(ticket.repo) or self._base_update_out(ticket):
             return False
-        if ticket.mergeable_state in ("dirty", "behind") and not self._base_update_out(ticket):
+        if ticket.mergeable_state in ("dirty", "behind"):
             self._queue_update(ticket, row)
             return True
-        if _behind_base_workflow(ticket) and not self._base_update_out(ticket):
+        if _behind_base_workflow(ticket):
             base = ticket.factory.base_branch
             self._queue_update(
                 ticket,
@@ -902,7 +968,10 @@ class MergeQueueMixin:
                 continue
             try:
                 ticket = self._fresh_ticket(polled)
-                if ticket is None or ticket.closed:
+                if ticket is None:
+                    self._queue_waits[key] = "unread"
+                    continue
+                if ticket.closed:
                     continue
                 self._polled[key] = ticket
                 if ticket.merged:
@@ -910,6 +979,7 @@ class MergeQueueMixin:
                     continue
                 self._check_updating_member(ticket, row)
             except BaseMismatch:
+                self._queue_waits[key] = "base-mismatch"
                 continue
             except Exception as exc:
                 self._record_queue_error(row, exc)
@@ -934,6 +1004,8 @@ class MergeQueueMixin:
                     ):
                         continue
                     ticket = self._fresh_ticket(polled)
+                    if ticket is None:
+                        self._queue_waits[key] = "unread"
                 if ticket is None or ticket.closed or ticket.current_head is None:
                     continue
                 self._polled[key] = ticket
@@ -944,11 +1016,16 @@ class MergeQueueMixin:
                     if row["queue_hold_head"] is not None:
                         self._clear_queue_hold(ticket)
                     return
-                if _stack_wait(ticket, ticket.current_head) is not None:
+                wait = self._base_update_wait(ticket, row, ticket.current_head)
+                if wait is None:
+                    continue
+                if wait.code != "update":
+                    self._queue_waits[key] = wait.code
                     continue
                 if self._maybe_queue_base_update(ticket, row):
                     return
             except BaseMismatch:
+                self._queue_waits[key] = "base-mismatch"
                 continue
             except Exception as exc:
                 self._record_queue_error(row, exc)
@@ -958,6 +1035,7 @@ class MergeQueueMixin:
     ) -> bool:
         if not _may_share_files(waiting, entry):
             return False
+        self._queue_waits[(entry.repo.lower(), entry.ticket_id)] = "overlap"
         self._log_queue_wait(
             entry,
             entry.current_head,
@@ -968,33 +1046,33 @@ class MergeQueueMixin:
     def _queue_head_wait_reason(
         self, ticket: TrackedTicket, row: sqlite3.Row, head: str | None
     ) -> str | None:
-        return self._queue_head_wait(ticket, row, head)[0]
+        wait = self._queue_head_wait(ticket, row, head)
+        return wait.detail if wait else None
 
     def _queue_head_wait(
         self, ticket: TrackedTicket, row: sqlite3.Row, head: str | None
-    ) -> tuple[str | None, HoldDecision | None]:
-        if ticket.mergeable_state in ("dirty", "behind") or _behind_base_workflow(ticket):
-            return "base update out", None
+    ) -> QueueWait | None:
         if head is None:
-            return "head unread", None
-        stack_wait = _stack_wait(ticket, head)
-        if stack_wait is not None:
-            return stack_wait, None
+            return QueueWait("unread", "head unread")
+        base_wait = self._base_update_wait(ticket, row, head)
+        if base_wait is not None:
+            return base_wait
         if ticket.mergeable is not True:
-            return f"not mergeable ({ticket.mergeable_state or 'pending'})", None
+            return QueueWait("mergeability", f"not mergeable ({ticket.mergeable_state or 'pending'})")
         ci = ticket.ci.get(head)
         if ci is None or not ci.clears:
-            return f"CI {'missing' if ci is None else ci.status} at {head[:12]}", None
+            code = "ci-failed" if ci and ci.status == "failure" else "ci"
+            return QueueWait(code, f"CI {'missing' if ci is None else ci.status} at {head[:12]}")
         approved = str(row["approved_head"])
         if not self._approval_carries(ticket, approved, head):
-            return f"approval at {approved[:12]} does not cover {head[:12]}", None
+            return QueueWait("approval", f"approval at {approved[:12]} does not cover {head[:12]}")
         qa_wait = self._queue_qa_wait(ticket, row, head)
         if qa_wait is not None:
-            return qa_wait, None
+            return qa_wait
         ship = ticket.factory.ship
         if ship.startswith("after:"):
             # The approver's ok still ships it (ReviewShipper).
-            return f"ship {ship} waits for the approver's ok", None
+            return QueueWait("external", f"ship {ship} waits for the approver's ok")
         held = self.holds.held(ticket, head)
         if held is not None:
             parts = [",".join(held.reasons)] if held.reasons else []
@@ -1002,8 +1080,8 @@ class MergeQueueMixin:
                 parts.append("paths: " + ", ".join(held.paths[:3]))
             if held.unread is not None:
                 parts.append(f"unread: {held.unread}")
-            return f"held ({', '.join(parts)})", held
-        return None, None
+            return QueueWait("hold-unread" if held.unread is not None else "held", f"held ({', '.join(parts)})", held)
+        return None
 
     def _queue_hold_config(self, ticket: TrackedTicket) -> HoldConfig:
         if ticket.factory.configured_hold_applies:
@@ -1165,7 +1243,7 @@ class MergeQueueMixin:
             )
             connection.commit()
 
-    def _queue_qa_wait(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> str | None:
+    def _queue_qa_wait(self, ticket: TrackedTicket, row: sqlite3.Row, head: str) -> QueueWait | None:
         gated = self._approve_qa(
             ticket, self._queue_comment(ticket, row), head, int(row["review_round"] or 0) + 1
         )
@@ -1174,7 +1252,13 @@ class MergeQueueMixin:
         spent, outcome = gated
         if spent:
             self._leave_merge_queue(ticket, outcome)
-        return f"QA {outcome} at {head[:12]}"
+        if outcome == "approve-evidence-check":
+            code = "evidence"
+        elif outcome in ("approve-qa-running", "approve-qa-pending", "approve-qa-env-retry"):
+            code = "qa"
+        else:
+            code = "qa-blocked"
+        return QueueWait(code, f"QA {outcome} at {head[:12]}")
 
     def _log_queue_wait(self, ticket: TrackedTicket, head: str | None, reason: str) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
@@ -1262,6 +1346,7 @@ class MergeQueueMixin:
             self.holds.ship_head(ticket, head)
         except ShipError as exc:
             if exc.retryable or type(exc).__name__ == "HeadMismatchError":
+                self._queue_waits[(ticket.repo.lower(), ticket.ticket_id)] = "retry"
                 # The head moved under the merge, or GitHub is not ready: the
                 # next poll reads the PR again.
                 self.record_poll_error(
@@ -1421,6 +1506,7 @@ class MergeQueueMixin:
                 guard_args=(row["workflow_state"],),
             )
             connection.commit()
+        self._queue_waits.pop((ticket.repo.lower(), ticket.ticket_id), None)
         if self.log is not None:
             self.log(
                 f"updating: {ticket.repo}#{ticket.ticket_id} "
@@ -1564,7 +1650,7 @@ class MergeQueueMixin:
     def _queue_owns_base_updates(self, repo: str, ticket_id: str) -> bool:
         with self._connect() as connection:
             return connection.execute(
-                f"SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND {_MEMBER}",
+                f"SELECT 1 FROM ticket_state WHERE repo = ? AND ticket_id = ? AND {merge_queue_status.MEMBER}",
                 (repo.lower(), ticket_id),
             ).fetchone() is not None
 
@@ -1599,13 +1685,13 @@ class MergeQueueMixin:
                    approve_comment_id, update_failures, update_from_head,
                    update_failed_job, generation, review_round, queue_hold_head
             FROM ticket_state
-            WHERE {_MEMBER}
+            WHERE {merge_queue_status.MEMBER}
         """
         args: tuple[str, ...] = ()
         if repo is not None:
             query += " AND repo = ?"
             args = (repo.lower(),)
-        query += " ORDER BY repo, approved_at, ticket_id"
+        query += f" ORDER BY {merge_queue_status.ORDER}"
         with self._connect() as connection:
             return connection.execute(query, args).fetchall()
 

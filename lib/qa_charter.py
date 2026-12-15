@@ -68,6 +68,18 @@ class Charter:
     action: Action | Literal["unresolved"]
 
 
+@dataclass(frozen=True)
+class Capture:
+    previous: str
+    requested: str
+    selected: str
+    shown: str
+
+
+def contradictions(captures: tuple[Capture, ...]) -> tuple[Capture, ...]:
+    return tuple(capture for capture in captures if {capture.selected, capture.shown} != {capture.requested})
+
+
 SUBJECT = r"(?:user|editor|admin|viewer|owner|member|customer|someone|anyone|who|he|she|they)"
 OBJECT = r"(?:the|a|an|this|that|these|those|its|their|his|her|my|your|our|each|every|all|some|it|them)"
 
@@ -88,6 +100,8 @@ WRITE_ACTION = _action(
 )
 ROLE_TERM = re.compile(r"\b(?:role|roles|permission|permissions|admin|viewer|editor)\b", re.IGNORECASE)
 LIST_TERM = re.compile(r"\b(?:list|lists|listing|listings|table|feed|results|pagination|paged)\b", re.IGNORECASE)
+SELECT_TERM = re.compile(r"\b(?:select|selects|selecting|selected|selection)\b", re.IGNORECASE)
+DETAIL_TERM = re.compile(r"\b(?:detail|details|panel|pane|proof|evidence|inspector)\b", re.IGNORECASE)
 READ_TERM = re.compile(
     r"\bread[\s-]?only\b|\b(?:view|views|viewing|browse|browsing|show|showing|display|displaying)\b", re.IGNORECASE
 )
@@ -108,6 +122,8 @@ def _traits(target: str, action: Action | Literal["unresolved"]) -> set[str]:
     traits = set()
     if LIST_TERM.search(target):
         traits.add("list")
+    if SELECT_TERM.search(target) and DETAIL_TERM.search(target):
+        traits.add("selection")
     if action != "write":
         return traits
     if SAVE_ACTION.search(target):
@@ -213,6 +229,15 @@ CATALOG: tuple[Probe, ...] = (
         "Open the list with no items.",
         "A screenshot of the empty state.",
         fixture="empty-list",
+    ),
+    Probe(
+        "selection-rapid-switch",
+        "selection",
+        "state-transition",
+        "Select one row, then another before its detail loads; wait out the delayed response, then refresh.",
+        "The old and new scenario ids, the selected row and the proof identity shown after each settles, "
+        "with a screenshot as contradictory evidence wherever they diverge.",
+        frozenset({"stale-view"}),
     ),
     Probe(
         "role-below-minimum",

@@ -580,14 +580,14 @@ factory:
   factory-builder/SKILL.md: d48ae837c74af69ff343c1da17d2aeb482662d993c1198d7adf6ac93cab125f1
   factory-qa/SKILL.md: e5b632ada2106ce7a1a52cfd6b8f99afe2e769538f694ca1d579b0b5dbfe6664
   factory-reviewer/SKILL.md: 3a72d3ce61dcf13ee01c75a24609541205f161ef3984af6808d35a187b6340d4
-  feed-ticket/SKILL.md: ea4036615955fc8dd6b03bee90622d7cfd69ffe95b8f7f072826ef6de6bfbc31
+  feed-ticket/SKILL.md: 1b2d59ad182026e5aa845701de893d30e95bbd12a0583806c75427405e1e1a13
   harness/codex.md: 7990a6deb21566e3036d8c2e2c12486cd78f1760bdd0fc450c354fe3c786be26
   harness/cursor.md: 6182e4578639ba0257e4d2e60cbc78f17764378e9f8caba11b7e0f76574c0e17
   harness/gemini.md: ef5b8bdd7f11fd914d4b0d401cc3752223d0315902a99abc25aad0fd6d1cf917
   headless-engineering/SKILL.md: 4319d25fcb274fab643ba87d69e4c00f3020f8fadc824cbdd739957287a94cf1
   headless-plan/SKILL.md: 4c282bfd2c3fa235f9aec400b9e32e6171c0a90386e13f42fb38a4f9a8e36d5c
   headless-review/SKILL.md: d2dc95bedf1831153dc1262a224413f40bee51bc965604fe190e3eeedf43dd8d
-  init-project/SKILL.md: 6cd7ca21cc97922a208232f0cdd9fd994c764cfbcbc5ca74fbb6b5d9618cba39
+  init-project/SKILL.md: f9e53b0239f54935e211feba7e140c143a57a02ccece5dffb5335dcb479e0bc7
   orchestrator/SKILL.md: 8272ef7733ef63be373d9ed034a018be200276249d7dccfcfa2152985a0c782b
   verify-factory/SKILL.md: 2e284c85a43f125126c3c39c5050e8f25f6d320ead3beccad5912ed2bd1f2acd
   verify-factory/browser_errors.py: 0d9daee3ebd281780056359f8d5323f09aef608121f5e1e804b4ac416c61f4dc
@@ -600,7 +600,7 @@ factory:
   verify-factory/features/dashboard-mission-control.md: 603f51e3aaae2ca7a4b327b1223e883a4e19273eceab9fd435f1461a5781a6ef
   verify-factory/features/dashboard-qa-lane.md: 91a40e95b8ed2d2466e7c39516f1278524bfd56e51d9af8d171f6023ba25d216
   verify-factory/features/dashboard-qa-run.md: 257a11235c2b3bdb39cd0a411dc63e0079a5ddeb5dd362deec8b0f25c22143bc
-  verify-factory/features/dashboard-ticket-run.md: e943d8e56629e65c48295b9933c4737294b86e6b5f041171ddae519e4875c08a
+  verify-factory/features/dashboard-ticket-run.md: 1e28b0a43aae05149e34b0c3b34d482d5fbc4270b286371260d18fcc0ca62f76
 kit:
   LICENSE: 702f5f331b56aff0e33d8c7826df5202559f894145eb70355c6477b55b5bb8a0
   deslop/SKILL.md: 2f7b7def74af7ed11f5b44b4d32f0f91fca8c5d1f92bf2171e8d12fd33a0f810

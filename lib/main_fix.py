@@ -1,7 +1,6 @@
 """Main-fix filing (issue #1061): one GitHub issue per red streak on a base branch.
 
-A streak runs from the first red read of a base's required checks to the
-first green read. Its row in `feeder_main_fix` holds the issue's marker and
+Each streak's row in `feeder_main_fix` holds the issue's marker and
 the title and body rendered when the streak began, so a retry after a crash
 finds the issue it already filed and posts what the first red head showed.
 This module decides and renders; lib/feeder.py reads GitHub and writes the row.
@@ -19,11 +18,14 @@ from lib.feeder_gates import MAIN_FIX_LABEL
 
 MAIN_FIX_TABLE = "feeder_main_fix"
 BREAK_GLASS_LABEL = "incident:break-glass"
+VERIFY_SECONDS = 3 * 3600
 LOGGED_JOBS = 3
 LINE_CHARS = 300
 CHECKS_CHARS = 2_000
 TESTS_CHARS = 3_000
 _FENCE_LINE = re.compile(r"^( {0,3})(?=```|~~~)")
+_RED_HEAD = re.compile(r" is (?:red|still red, now) at `([^`\s]+)`")
+_RUN_LINK = re.compile(r"^- `.*`: https://github\.com/[^/\s]+/[^/\s]+/actions/runs/([0-9]+)$", re.MULTILINE)
 
 
 def is_break_glass(labels: Collection[str], *, enabled: bool) -> bool:
@@ -45,8 +47,14 @@ class MainFixRow:
 
 @dataclass(frozen=True)
 class MainRead:
+    """green_head is the one revision the required checks all passed at and
+    green_run the oldest run behind them, else both are None. A read with
+    neither red nor green_run is unknown."""
+
     red: MainRed | None
     failed: bool
+    green_run: int | None = None
+    green_head: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,21 +83,38 @@ class Close:
     row: MainFixRow
 
 
-Action = File | Resume | Retire | Comment | Close
+@dataclass(frozen=True)
+class Overdue:
+    row: MainFixRow
+
+
+Action = File | Resume | Retire | Comment | Close | Overdue
 
 
 def decide(
-    row: MainFixRow | None, read: MainRead, *, issue_open: bool | None, feed_begun: bool
+    row: MainFixRow | None,
+    read: MainRead,
+    *,
+    issue_open: bool | None,
+    feed_begun: bool,
+    repaired_at: float | None = None,
+    now: float = 0.0,
 ) -> tuple[Action, ...]:
     """What to do for one base, given its active row (filing, open or closing)
-    and this poll's read. issue_open is None when the issue's state is unknown."""
+    and this poll's read. issue_open is None when the issue's state is unknown.
+    repaired_at is when a PR fixing the row's open issue merged into the base.
+    Once a build began on the issue, only a read that verifies the row ends it."""
     if read.failed:
-        return ()
+        return (Overdue(row),) if row is not None and _overdue(row, issue_open, feed_begun, repaired_at, now) else ()
     if row is not None and row.state == "closing":
         return (Close(row),)
+    if row is not None and row.state == "open" and repaired_at is not None:
+        return _verify_repair(row, read, repaired_at, now)
     if read.red is None:
         if row is None:
             return ()
+        if feed_begun and not verified(row, read, repaired=needs_new_head(row, issue_open, None)):
+            return (Overdue(row),) if _overdue(row, issue_open, feed_begun, None, now) else ()
         if row.state == "filing" or feed_begun or issue_open is False:
             return (Retire(row),)
         return () if issue_open is None else (Close(row),)
@@ -102,6 +127,73 @@ def decide(
     if issue_open is True and read.red.head != row.last_head:
         return (Comment(row, read.red),)
     return ()
+
+
+def _verify_repair(
+    row: MainFixRow, read: MainRead, repaired_at: float, now: float
+) -> tuple[Action, ...]:
+    """Only a verifying read retires a repaired row. A failure the row's issue
+    did not cover is a new incident, filed with its own revision's checks only.
+    Once VERIFY_SECONDS pass with no new run to settle it, covered red refiles
+    and an unknown read is reported on the issue."""
+    if read.red is None:
+        if verified(row, read, repaired=True):
+            return (Retire(row),)
+        return (Overdue(row),) if now >= repaired_at + VERIFY_SECONDS else ()
+    covered = covered_run(row)
+    fresh = [
+        check for check in read.red.checks
+        if check.head_sha != row.last_head and int(check.run_id) > covered
+    ]
+    if fresh:
+        head = max(fresh, key=lambda check: int(check.run_id)).head_sha
+        return (Retire(row), File(MainRed(head, tuple(c for c in fresh if c.head_sha == head))))
+    if now < repaired_at + VERIFY_SECONDS:
+        return ()
+    return (Retire(row), File(read.red))
+
+
+def _overdue(
+    row: MainFixRow, issue_open: bool | None, feed_begun: bool, repaired_at: float | None, now: float
+) -> bool:
+    """Whether a closed issue's verification is past its deadline: VERIFY_SECONDS
+    after its repair merged, or after it was filed when its build began."""
+    if row.state != "open" or issue_open is not False:
+        return False
+    if repaired_at is not None:
+        return now >= repaired_at + VERIFY_SECONDS
+    return feed_begun and now >= row.filed_at + VERIFY_SECONDS
+
+
+def needs_new_head(row: MainFixRow, issue_open: bool | None, repaired_at: float | None) -> bool:
+    """Whether green verification must be at a revision row never reported red:
+    true once a repair merged into the base or while the issue's state is unread."""
+    return row.state == "open" and (repaired_at is not None or issue_open is None)
+
+
+def verified(row: MainFixRow, read: MainRead, *, repaired: bool) -> bool:
+    """Whether read is green at one revision from runs no older than the
+    failures row reported. After a repair merges, that revision must also be
+    one row's issue and its comments never reported red."""
+    return (
+        read.red is None
+        and read.green_run is not None
+        and read.green_run >= covered_run(row)
+        and read.green_head is not None
+        and (not repaired or read.green_head not in red_heads(row))
+    )
+
+
+def red_heads(row: MainFixRow) -> set[str]:
+    """The revisions row's issue and its comments reported red."""
+    return {row.last_head, *_RED_HEAD.findall(row.body)}
+
+
+def covered_run(row: MainFixRow) -> int:
+    """The newest Actions run listed under any red checks the row's issue and
+    its comments reported."""
+    sections = [part.partition("\n## ")[0] for part in row.body.split("\n## Red checks\n")[1:]]
+    return max((int(run) for section in sections for run in _RUN_LINK.findall(section)), default=0)
 
 
 def marked_issue_fate(row: MainFixRow, number: int) -> Literal["feed", "hold", "close"]:
@@ -118,14 +210,28 @@ def head_marker(row: MainFixRow, head: str) -> str:
     return f"<!-- factory-main-fix-head id={row.repo.lower()}:{row.base}:{row.filed_at} head={head} -->"
 
 
+def overdue_marker(row: MainFixRow) -> str:
+    return f"<!-- factory-main-fix-overdue id={row.repo.lower()}:{row.base}:{row.filed_at} -->"
+
+
+def overdue_comment(row: MainFixRow, required: Sequence[str]) -> str:
+    patterns = ", ".join(f"`{pattern}`" for pattern in required)
+    return (
+        f"{overdue_marker(row)}\n\nThe required checks ({patterns}) have no result on `{row.base}` "
+        f"newer than the failures reported here, {VERIFY_SECONDS // 3600} hours on. The feeder keeps "
+        f"other tickets on `{row.base}` waiting until they pass. Re-run the required workflows on "
+        f"`{row.base}`; if they no longer start, fix the workflow.\n"
+    )
+
+
 def close_marker(row: MainFixRow) -> str:
     return f"<!-- factory-main-fix-close id={row.repo.lower()}:{row.base}:{row.filed_at} -->"
 
 
 def close_comment(row: MainFixRow) -> str:
     return (
-        f"{close_marker(row)}\n\n`{row.base}` is green again and no build started on this issue, "
-        "so the feeder closes it.\n"
+        f"{close_marker(row)}\n\nThe feeder found no reported failures for required checks on `{row.base}`. "
+        "No build started on this issue, so the feeder is closing it.\n"
     )
 
 

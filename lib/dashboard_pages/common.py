@@ -270,11 +270,16 @@ def checks_named(ci: dict) -> str:
     return ci.get("cause") or ", ".join(ci["checks"]) or "checks pending"
 
 
-def checks_link(ticket: dict) -> str:
+def checks_href(ticket: dict) -> str | None:
     refs = github_refs(ticket)
     if refs is None or refs["pr"] is None:
-        return ""
-    return f'<a href="https://github.com/{_e(refs["repo"])}/pull/{refs["pr"]}/checks">checks</a>'
+        return None
+    return f'https://github.com/{refs["repo"]}/pull/{refs["pr"]}/checks'
+
+
+def checks_link(ticket: dict) -> str:
+    href = checks_href(ticket)
+    return f'<a href="{_e(href)}">checks</a>' if href else ""
 
 
 def _panel(

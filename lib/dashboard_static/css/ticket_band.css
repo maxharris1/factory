@@ -54,3 +54,4 @@
 .tb-act{margin-left:0;min-height:44px}
 .tb-ask-box{font-size:16px}
 }
+.tb-merge{color:var(--accent);white-space:normal;overflow-wrap:anywhere}

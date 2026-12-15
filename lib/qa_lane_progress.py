@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import tempfile
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from enum import IntEnum
+from pathlib import Path
+from types import MappingProxyType
+from typing import Literal
+
+_LOGGER = logging.getLogger(__name__)
+
+Stage = Literal[
+    "no-runner-response",
+    "accepted-without-activity",
+    "accepted-without-checkpoint",
+    "activity-without-checkpoint",
+    "checkpoint-without-bundle",
+    "handover-complete",
+]
+
+UnknownReason = Literal[
+    "unknown:not-reported",
+    "unknown:not-observable",
+    "unknown:implied",
+    "unknown:not-reached",
+]
+
+IntervalValue = float | UnknownReason
+
+SERIALIZED_KEYS: frozenset[str] = frozenset({
+    "lane_id",
+    "run_id",
+    "attempt",
+    "runner",
+    "reached",
+    "observed",
+})
+
+
+class Milestone(IntEnum):
+    LAUNCH_CALLED = 1
+    RUNNER_ACCEPTED = 2
+    FIRST_ACTIVITY = 3
+    CHECKPOINT = 4
+    BUNDLE = 5
+
+
+_MILESTONES_BY_NAME: Mapping[str, Milestone] = MappingProxyType({m.name: m for m in Milestone})
+
+
+@dataclass(frozen=True)
+class Attempt:
+    lane_id: str
+    run_id: str
+    attempt: int
+    runner: str
+
+
+@dataclass(frozen=True)
+class LaneProgress:
+    attempt: Attempt
+    reached: Milestone | None = None
+    observed: Mapping[Milestone, float] = field(default_factory=lambda: MappingProxyType({}))
+    activity_observable: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.observed, MappingProxyType):
+            object.__setattr__(self, "observed", MappingProxyType(dict(self.observed)))
+
+
+@dataclass(frozen=True)
+class Diagnosis:
+    stage: Stage
+    intervals: Mapping[str, IntervalValue]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.intervals, MappingProxyType):
+            object.__setattr__(self, "intervals", MappingProxyType(dict(self.intervals)))
+
+
+def _finite_float(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"expected finite number, got {type(value).__name__}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("expected finite number")
+    return result
+
+
+def observe(
+    progress: LaneProgress,
+    attempt: Attempt,
+    milestone: Milestone,
+    now: float,
+) -> LaneProgress:
+    """Advance progress monotonically for a matching attempt without inventing skipped times."""
+    if attempt != progress.attempt:
+        return progress
+    if progress.reached is not None and milestone <= progress.reached:
+        return progress
+    ts = _finite_float(now)
+    updated_observed = dict(progress.observed)
+    updated_observed[milestone] = ts
+    return LaneProgress(
+        attempt=progress.attempt,
+        reached=milestone,
+        observed=updated_observed,
+        activity_observable=progress.activity_observable,
+    )
+
+
+def _interval(progress: LaneProgress, start: Milestone, end: Milestone) -> IntervalValue:
+    if progress.reached is None or progress.reached < end:
+        return "unknown:not-reached"
+    if start not in progress.observed or end not in progress.observed:
+        return "unknown:implied"
+    return max(0.0, progress.observed[end] - progress.observed[start])
+
+
+def diagnose(progress: LaneProgress) -> Diagnosis:
+    reached = progress.reached
+    if reached is None or reached == Milestone.LAUNCH_CALLED:
+        stage: Stage = "no-runner-response"
+    elif reached == Milestone.RUNNER_ACCEPTED:
+        stage = "accepted-without-activity" if progress.activity_observable else "accepted-without-checkpoint"
+    elif reached == Milestone.FIRST_ACTIVITY:
+        stage = "activity-without-checkpoint"
+    elif reached == Milestone.CHECKPOINT:
+        stage = "checkpoint-without-bundle"
+    else:
+        stage = "handover-complete"
+
+    if progress.activity_observable:
+        accept_to_activity = _interval(progress, Milestone.RUNNER_ACCEPTED, Milestone.FIRST_ACTIVITY)
+        activity_to_checkpoint = _interval(progress, Milestone.FIRST_ACTIVITY, Milestone.CHECKPOINT)
+    else:
+        accept_to_activity = "unknown:not-observable"
+        activity_to_checkpoint = "unknown:not-observable"
+
+    intervals: dict[str, IntervalValue] = {
+        "launch→accept": _interval(progress, Milestone.LAUNCH_CALLED, Milestone.RUNNER_ACCEPTED),
+        "accept→activity": accept_to_activity,
+        "activity→checkpoint": activity_to_checkpoint,
+        "checkpoint→bundle": _interval(progress, Milestone.CHECKPOINT, Milestone.BUNDLE),
+        "boot": "unknown:not-reported",
+        "doctor": "unknown:not-reported",
+    }
+    return Diagnosis(stage=stage, intervals=intervals)
+
+
+def _fold_seeds(
+    progress: LaneProgress,
+    *,
+    launch_called_at: float | None,
+    started_at: float | None,
+    agent_id: str | None,
+) -> LaneProgress:
+    if launch_called_at is not None:
+        progress = observe(progress, progress.attempt, Milestone.LAUNCH_CALLED, launch_called_at)
+    if started_at is not None and isinstance(agent_id, str) and agent_id.strip():
+        progress = observe(progress, progress.attempt, Milestone.RUNNER_ACCEPTED, started_at)
+    return progress
+
+
+def _serialize(progress: LaneProgress) -> dict[str, object]:
+    return {
+        "lane_id": progress.attempt.lane_id,
+        "run_id": progress.attempt.run_id,
+        "attempt": progress.attempt.attempt,
+        "runner": progress.attempt.runner,
+        "reached": None if progress.reached is None else progress.reached.name,
+        "observed": {m.name: progress.observed[m] for m in sorted(progress.observed)},
+    }
+
+
+def _parse_payload(
+    raw: object,
+    attempt: Attempt,
+    *,
+    activity_observable: bool,
+) -> tuple[LaneProgress | None, str | None]:
+    if not isinstance(raw, dict):
+        return None, "payload is not an object"
+    if set(raw.keys()) != SERIALIZED_KEYS:
+        return None, "payload keys do not match allowlist"
+
+    raw_attempt = raw["attempt"]
+    if (
+        raw["lane_id"] != attempt.lane_id
+        or raw["run_id"] != attempt.run_id
+        or type(raw_attempt) is not int
+        or raw_attempt != attempt.attempt
+        or raw["runner"] != attempt.runner
+    ):
+        return None, "stored attempt does not match"
+
+    raw_observed = raw["observed"]
+    if not isinstance(raw_observed, dict):
+        return None, "observed is not an object"
+
+    observed: dict[Milestone, float] = {}
+    for key, value in raw_observed.items():
+        if not isinstance(key, str) or key not in _MILESTONES_BY_NAME:
+            return None, "unknown milestone in observed"
+        try:
+            observed[_MILESTONES_BY_NAME[key]] = _finite_float(value)
+        except ValueError:
+            return None, "invalid timestamp in observed"
+
+    raw_reached = raw["reached"]
+    if raw_reached is None:
+        reached: Milestone | None = None
+    elif isinstance(raw_reached, str) and raw_reached in _MILESTONES_BY_NAME:
+        reached = _MILESTONES_BY_NAME[raw_reached]
+    else:
+        return None, "invalid reached milestone"
+
+    if (reached is None) != (not observed):
+        return None, "reached and observed are inconsistent"
+    if reached is not None and reached != max(observed):
+        return None, "reached does not match highest observed milestone"
+
+    return (
+        LaneProgress(
+            attempt=attempt,
+            reached=reached,
+            observed=observed,
+            activity_observable=activity_observable,
+        ),
+        None,
+    )
+
+
+class ProgressRecorder:
+    def __init__(self, root: Path, *, log: Callable[[str], None] | None = None) -> None:
+        self.root = Path(root)
+        self._log = log
+
+    def _emit_log(self, message: str) -> None:
+        if self._log is not None:
+            self._log(message)
+        else:
+            _LOGGER.warning("%s", message)
+
+    def path_for(self, attempt: Attempt) -> Path:
+        lane_id = attempt.lane_id
+        if (
+            not isinstance(lane_id, str)
+            or not lane_id
+            or "/" in lane_id
+            or "\\" in lane_id
+            or "\x00" in lane_id
+            or lane_id in (".", "..")
+        ):
+            raise ValueError(f"invalid lane_id for progress path: {lane_id!r}")
+        if type(attempt.attempt) is not int or attempt.attempt < 1:
+            raise ValueError(f"invalid attempt number: {attempt.attempt!r}")
+        return self.root / f"{lane_id}-{attempt.attempt}.json"
+
+    def _read_disk(self, attempt: Attempt, *, activity_observable: bool) -> LaneProgress | None:
+        path = self.path_for(attempt)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeDecodeError) as exc:
+            self._emit_log(
+                f"qa progress: ignoring unreadable file for {attempt.lane_id} attempt {attempt.attempt}: "
+                f"{type(exc).__name__}"
+            )
+            return None
+
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError:
+            self._emit_log(
+                f"qa progress: ignoring corrupt JSON for {attempt.lane_id} attempt {attempt.attempt}"
+            )
+            return None
+
+        parsed, error = _parse_payload(raw, attempt, activity_observable=activity_observable)
+        if parsed is None:
+            self._emit_log(
+                f"qa progress: ignoring invalid file for {attempt.lane_id} attempt {attempt.attempt}: {error}"
+            )
+            return None
+        return parsed
+
+    def load(
+        self,
+        attempt: Attempt,
+        *,
+        activity_observable: bool = True,
+        launch_called_at: float | None = None,
+        started_at: float | None = None,
+        agent_id: str | None = None,
+    ) -> LaneProgress:
+        disk = self._read_disk(attempt, activity_observable=activity_observable)
+        base = disk if disk is not None else LaneProgress(attempt=attempt, activity_observable=activity_observable)
+        return _fold_seeds(
+            base,
+            launch_called_at=launch_called_at,
+            started_at=started_at,
+            agent_id=agent_id,
+        )
+
+    def save(self, progress: LaneProgress) -> Path:
+        target = self.path_for(progress.attempt)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(_serialize(progress), sort_keys=True, allow_nan=False) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return target
+
+    def record(
+        self,
+        attempt: Attempt,
+        milestone: Milestone,
+        now: float,
+        *,
+        activity_observable: bool = True,
+        launch_called_at: float | None = None,
+        started_at: float | None = None,
+        agent_id: str | None = None,
+    ) -> LaneProgress:
+        disk = self._read_disk(attempt, activity_observable=activity_observable)
+        base = disk if disk is not None else LaneProgress(attempt=attempt, activity_observable=activity_observable)
+        seeded = _fold_seeds(
+            base,
+            launch_called_at=launch_called_at,
+            started_at=started_at,
+            agent_id=agent_id,
+        )
+        updated = observe(seeded, attempt, milestone, now)
+        if disk is None or updated.reached != disk.reached or updated.observed != disk.observed:
+            self.save(updated)
+        return updated

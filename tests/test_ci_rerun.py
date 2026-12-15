@@ -1265,12 +1265,31 @@ def test_a_red_the_base_shares_holds_with_no_charge_rerun_or_fix(tmp_path: Path)
     assert board.base_reads == [("owner/repo", "main"), ("owner/repo", "main")]
 
 
-def feed_main_fix(board: RerunBoard, tmp_path: Path, ticket_id: str = "42") -> None:
+def feed_main_fix(
+    board: RerunBoard,
+    tmp_path: Path,
+    ticket_id: str = "42",
+    *,
+    repo: str = "owner/repo",
+    issue: int = 900,
+    tracker: str = "github",
+    pr_number: str | None = None,
+    branch: str | None = None,
+) -> None:
+    resolved_branch = branch or f"factory/issue-{issue}"
+    resolved_pr = ticket_id if pr_number is None else pr_number
+    github = FakeGitHub()
+    if resolved_pr.isdigit():
+        github.pulls[(repo, int(resolved_pr))] = {
+            "head": resolved_branch,
+            "base": "main",
+            "state": "open",
+        }
     feeder = Feeder(
         board.queue,
         orch_config(tmp_path, GITHUB_ORCH),
         machines(tmp_path),
-        github=FakeGitHub(),
+        github=github,
         linear=FakeLinear(),
         factory_for=lambda project: context_for(FACTORY_MD),
         head=lambda: None,
@@ -1279,15 +1298,22 @@ def feed_main_fix(board: RerunBoard, tmp_path: Path, ticket_id: str = "42") -> N
     with board.queue.connect() as connection:
         connection.execute(
             "INSERT INTO feeder_main_fix (marker, repo, base, state, issue, last_head, filed_at, title, body) "
-            "VALUES ('m', 'owner/repo', 'main', 'open', 900, ?, 1.0, 'main is red', '')",
-            (sha(9),),
+            "VALUES ('m', ?, 'main', 'open', ?, ?, 1.0, 'main is red', '')",
+            (repo.lower(), issue, sha(9)),
         )
         connection.execute(
             "INSERT INTO feeder_items (repo, issue, tracker, title, harness, state, risk, "
             "issue_created_at, branch, pr_number, ticket_id, first_seen_at, seen_at) "
-            "VALUES ('owner/repo', '900', 'github', 'main is red', 'claude', 'fed', 'high', "
-            "1.0, 'factory/issue-900', ?, ?, 1.0, 1.0)",
-            (ticket_id, ticket_id),
+            "VALUES (?, ?, ?, 'main is red', 'claude', 'fed', 'high', "
+            "1.0, ?, ?, ?, 1.0, 1.0)",
+            (
+                repo.lower(),
+                str(issue),
+                tracker,
+                resolved_branch,
+                resolved_pr,
+                ticket_id,
+            ),
         )
     board.dispatcher.feeder = feeder
 

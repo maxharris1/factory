@@ -31,11 +31,14 @@ from lib.dispatch.types import (
 from lib.factory_md import effective_estimate, padded_estimate, padding_text
 from lib.feeder_gates import FILE_PATH, matches_at_or_under, parse_gate_lines, path_matches, path_tokens
 from lib.followups import (
+    SPLIT_DEPENDS_WORST,
     SplitPart,
     _split_write_set,
     _ungated,
     approved_design_refs,
+    missing_qa_parts,
     proposed_split,
+    slice_sections,
     split_comment,
     split_dependencies,
     split_issue,
@@ -148,7 +151,22 @@ def _child_risk(ticket: TrackedTicket, part: SplitPart) -> str:
 def _parent_journeys(ticket: TrackedTicket) -> tuple[Journey, ...]:
     from lib.feeder import parse_intake
 
-    return parse_intake(ticket.issue_body or "", ()).journeys
+    return parse_intake(_parent_body(ticket) or "", ()).journeys
+
+
+def _parent_qa_paths(
+    ticket: TrackedTicket,
+    parent_journeys: tuple[Journey, ...],
+    parent_qa: QaPlan | None,
+) -> tuple[str, ...]:
+    qa = ticket.factory.qa
+    if qa is None or not qa.verify or not qa.paths or not parent_journeys:
+        return ()
+    if parent_qa is not None and parent_qa.checks:
+        return qa.paths
+    from lib.feeder import parse_intake
+
+    return qa.paths if parse_intake(_parent_body(ticket) or "", ()).qa_criteria else ()
 
 
 def _parent_design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
@@ -165,7 +183,7 @@ def _parent_design_refs(ticket: TrackedTicket) -> tuple[str, ...]:
     return approved_design_refs(ref for ref in raw if design_ref_ok(ref))
 
 
-_ParentContract = tuple[tuple[str, ...], tuple[str, ...], frozenset[str]]
+_ParentContract = tuple[tuple[str, ...], tuple[str, ...], frozenset[str], tuple[tuple[str, str], ...]]
 
 
 def _parent_body(ticket: TrackedTicket) -> str | None:
@@ -179,9 +197,9 @@ def _parent_contract(ticket: TrackedTicket) -> _ParentContract:
 
     body = _parent_body(ticket)
     if body is None:
-        return (), (), frozenset()
+        return (), (), frozenset(), ()
     parent = parse_intake(body, ())
-    return parent.goal, parent.out_of_scope, parse_gate_lines(body, ticket.repo).touches
+    return parent.goal, parent.out_of_scope, parse_gate_lines(body, ticket.repo).touches, slice_sections(body)
 
 
 def _render_split_child(
@@ -196,7 +214,7 @@ def _render_split_child(
     journeys: tuple[Journey, ...],
     design_refs: tuple[str, ...],
 ) -> tuple[str, str]:
-    goal, out_of_scope, touches = contract
+    goal, out_of_scope, touches, sections = contract
     return split_issue(
         _split_issue_number(ticket),
         plan_url,
@@ -210,6 +228,7 @@ def _render_split_child(
         goal=goal,
         out_of_scope=out_of_scope,
         touches=touches,
+        sections=sections,
     )
 
 
@@ -898,7 +917,7 @@ def _requirement_gap(parent: Iterable[Claim], children: Iterable[Claim]) -> tupl
 def _child_contract_defect(
     contract: _ParentContract, number: int, part: SplitPart, child: IntakeTemplate, body: str
 ) -> str | None:
-    goal, out_of_scope, touches = contract
+    goal, out_of_scope, touches, _ = contract
     if touches:
         for path in part.touches or ():
             if not path_matches(touches, path):
@@ -919,7 +938,7 @@ def _child_contract_defect(
 @dataclass(frozen=True)
 class _SplitCheck:
     parts: tuple[SplitPart, ...] = ()
-    lost: str | None = None
+    unmapped: str | None = None
 
 
 def _intake_split(
@@ -930,12 +949,15 @@ def _intake_split(
     plan_url: str = "",
 ) -> _SplitCheck:
     from lib.feeder import parse_intake
+    from lib.feeder.template import BODY_LIMIT
     from lib.split_coverage import claims_from_child
 
     parts = split_parts(plan_text)
     if not parts:
         return _SplitCheck()
-    journeys = split_journeys(parts, _parent_journeys(ticket))
+    depends = split_dependencies(parts)
+    parent_journeys = _parent_journeys(ticket)
+    journeys = split_journeys(parts, parent_journeys)
     design_refs = _parent_design_refs(ticket)
     contract = _parent_contract(ticket)
     children: list[tuple[IntakeTemplate, str]] = []
@@ -956,12 +978,14 @@ def _intake_split(
             comment_id=comment_id,
             number=number,
             part=part,
-            depends_on=(),
+            depends_on=(SPLIT_DEPENDS_WORST,) * len(depends[number - 1]),
             journeys=journeys[number - 1],
             design_refs=design_refs,
         )
         child = parse_intake(body, (ticket.intake_label,))
-        if child.defects:
+        if len(body) >= BODY_LIMIT:
+            defect = f"too-long: {len(body)} characters, the feeder cuts at {BODY_LIMIT}"
+        elif child.defects:
             codes = ", ".join(defect.code for defect in child.defects)
             reasons = "; ".join(defect.reason for defect in child.defects)
             defect = f"{codes}: {reasons}"
@@ -979,6 +1003,14 @@ def _intake_split(
         )
         return _SplitCheck()
     parent_qa = QaPlan.parse(ticket.brief_comment.body) if ticket.brief_comment is not None else None
+    if missing_qa := missing_qa_parts(parts, _parent_qa_paths(ticket, parent_journeys, parent_qa), contract[2]):
+        reasons = "; ".join(f"part {number} touches qa paths and has no qa criterion" for number in missing_qa)
+        print(
+            f"orch plan: {ticket.repo} {ticket.ticket_id} auto-split rejected: qa-missing: {reasons}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return _SplitCheck(unmapped=f"qa-split {','.join(str(number) for number in missing_qa)}")
     if parent_qa is not None:
         child_plans = [_child_qa_plan(parent_qa, child, body) for child, body in children]
         if (missing := _unowned(parent_qa, child_plans)) is not None:
@@ -1001,7 +1033,7 @@ def _intake_split(
             file=sys.stderr,
             flush=True,
         )
-        return _SplitCheck(lost=outcome)
+        return _SplitCheck(unmapped=f"requirement {outcome}")
     return _SplitCheck(parts)
 
 
@@ -1209,7 +1241,7 @@ class PlanCoordinator:
                 return True, "auto-split"
             gap_count = int(state["plan_gap_count"])
             paused: dict[str, object] = {}
-            if mapped and over_size is not None and check.lost is None:
+            if mapped and over_size is not None and check.unmapped is None:
                 next_state = "waiting-max"
                 outcome = "waiting-max-size"
                 paused = {
@@ -1229,7 +1261,7 @@ class PlanCoordinator:
                     generation=generation,
                     over_size=over_size,
                 )
-            elif mapped and check.lost is None:
+            elif mapped and check.unmapped is None:
                 next_state = "building"
                 outcome = "queued-plan-build"
                 request = JobRequest(
@@ -1300,8 +1332,8 @@ class PlanCoordinator:
                             plan_text=plan_text,
                             unmapped=(
                                 _unmapped(fields, plan_text)
-                                if check.lost is None
-                                else f"requirement {check.lost}"
+                                if check.unmapped is None
+                                else check.unmapped
                             ),
                         ),
                     ),

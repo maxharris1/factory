@@ -20,7 +20,7 @@ from lib.dispatch.bookkeeping import LockLedger, bookkeeping_write, must_write
 from lib.dispatch.constants import OWN_CLOSE_SETTLE_SECONDS
 from lib.dispatch.types import BaseCheck, FailedCheck, ParentFacts, ParentMerged, RetargetProof, StackParent
 from lib.dispatcher import Comment, TicketRef, TrackedTicket, safe_ship_error
-from lib.evidence.ci import CIEvidence, MainRed, ci_evidence, main_red, run_logs_by_job
+from lib.evidence.ci import CIEvidence, MainRed, ci_evidence, main_green, main_red, run_logs_by_job
 from lib.evidence.criteria import numbered
 from lib.factory_md import FactoryContext
 from lib.feeder.gates import (
@@ -106,6 +106,7 @@ from lib.main_fix import (
     File,
     MainFixRow,
     MainRead,
+    Overdue,
     Retire,
     close_comment,
     close_marker,
@@ -116,6 +117,10 @@ from lib.main_fix import (
     issue_title,
     marked_issue_fate,
     marker,
+    needs_new_head,
+    overdue_comment,
+    overdue_marker,
+    verified,
 )
 from lib.machines_yml import MachinesConfig
 from lib.natural_intake import INTAKE_STATE_LABEL
@@ -307,12 +312,13 @@ class FeedReport:
     natural_queued: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass
 class _MainLine:
     project: Project
     label: str
     required: tuple[str, ...]
     read: MainRead
+    hold: Wait | None = None
 
 
 @dataclass
@@ -1321,20 +1327,24 @@ class Feeder:
                 continue
             base = project.base_for(None) or config.base_branch
             eligible.append((project, label, base, tuple(config.required_checks)))
-        reds = self.fan_out(
-            [(project.repo, base, required) for project, _, base, required in eligible], self._base_red
+        reads = self.fan_out(
+            [(project.repo, base, required) for project, _, base, required in eligible], self._base_read
         )
         lines: dict[tuple[str, str], _MainLine] = {}
         errors = 0
-        for (project, label, base, required), red in zip(eligible, reds):
-            if isinstance(red, Exception):
+        for (project, label, base, required), read in zip(eligible, reads):
+            if isinstance(read, Exception):
                 errors += 1
-                self.log(f"feeder: cannot read main CI for {project.repo}@{base}: {safe_ship_error(red)}")
+                self.log(f"feeder: cannot read main CI for {project.repo}@{base}: {safe_ship_error(read)}")
                 read = MainRead(None, True)
-            else:
-                read = MainRead(red, False)
             lines[(project.repo.lower(), base)] = _MainLine(project, label, required, read)
         return lines, errors
+
+    def _base_read(self, line: tuple[str, str, Sequence[str]]) -> MainRead:
+        repo, base, required = line
+        checks = self.github.base_checks(repo, base)
+        head, run = main_green(checks, required) or (None, None)
+        return MainRead(main_red(checks, required), False, green_run=run, green_head=head)
 
     def _base_red(self, line: tuple[str, str, Sequence[str]]) -> MainRed | None:
         repo, base, required = line
@@ -1346,14 +1356,40 @@ class Feeder:
             row = self._main_fix_row(repo, base)
             issue_open: bool | None = None
             feed_begun = False
-            if row is not None and row.issue is not None and not line.read.failed:
+            if row is not None and row.issue is not None:
                 feed_begun = self._main_fix_feed_begun(repo, row.issue)
                 try:
                     issue_open = self.github.issue_state(line.project.repo, row.issue) == "open"
                 except Exception as exc:
                     self.log(f"feeder: cannot read main-fix {repo}#{row.issue}: {safe_ship_error(exc)}")
+            if row is not None and not verified(row, line.read, repaired=True):
+                line.hold = Wait(f"main-fix {repo}#{row.issue} waits for green required checks on {base}")
             try:
-                for action in decide(row, line.read, issue_open=issue_open, feed_begun=feed_begun):
+                repaired_at = None
+                if row is not None and row.state == "open" and (
+                    issue_open is False
+                    or (
+                        issue_open is True
+                        and feed_begun
+                        and line.read.red is None
+                        and not line.read.failed
+                        and not verified(row, line.read, repaired=True)
+                    )
+                ):
+                    repaired_at = self._main_fix_repaired_at(line, row)
+                if row is not None and verified(
+                    row, line.read, repaired=needs_new_head(row, issue_open, repaired_at)
+                ):
+                    line.hold = None
+                actions = decide(
+                    row,
+                    line.read,
+                    issue_open=issue_open,
+                    feed_begun=feed_begun,
+                    repaired_at=repaired_at,
+                    now=now,
+                )
+                for action in actions:
                     if isinstance(action, File):
                         claimed = self._claim_main_fix(line, repo, base, action.red, now)
                         if claimed is not None:
@@ -1364,6 +1400,12 @@ class Feeder:
                         continue
                     if isinstance(action, Close):
                         self._close_main_fix(line, action.row)
+                        continue
+                    if isinstance(action, Overdue):
+                        self.github.post_issue_comment_once(
+                            line.project.repo, action.row.issue,
+                            overdue_comment(action.row, line.required), overdue_marker(action.row),
+                        )
                         continue
                     claim = None
                     if action.row.state == "filing":
@@ -1378,6 +1420,42 @@ class Feeder:
                 errors += 1
                 self.log(f"feeder: main-fix for {repo}@{base} not filed yet: {safe_ship_error(exc)}")
         return errors
+
+    def _main_fix_repaired_at(self, line: _MainLine, row: MainFixRow) -> float | None:
+        """When the newest PR for row's issue merged into row's base. A merge of the
+        issue's feed PR that tracking has not recorded yet is recorded first, so every
+        hold has a start; a deferred record raises and the hold stays."""
+        assert row.issue is not None
+        repo, issue = row.repo, str(row.issue)
+        merges = self._main_fix_merges(repo, row.issue)
+        with self.queue.connect() as connection:
+            fed = connection.execute(
+                f"SELECT pr_number FROM {FEEDER_TABLE} "
+                "WHERE repo = ? AND issue = ? AND pr_number IS NOT NULL",
+                (repo, issue),
+            ).fetchone()
+        if (
+            fed is not None
+            and int(fed[0]) not in dict(merges)
+            and self.github.pull_state(line.project.repo, int(fed[0])) == "merged"
+        ):
+            must_write(self._close_merged_feed(repo, issue, int(fed[0])))
+            merges = self._main_fix_merges(repo, row.issue)
+        for pr, recorded_at in merges:
+            if self.github.pull_base(line.project.repo, pr) == row.base:
+                return recorded_at
+        return None
+
+    def _main_fix_merges(self, repo: str, issue: int) -> list[tuple[int, float]]:
+        with self.queue.connect() as connection:
+            if not _has_table(connection, merged_sources.TABLE):
+                return []
+            found = connection.execute(
+                f"SELECT pr_number, recorded_at FROM {merged_sources.TABLE} "
+                "WHERE repo = ? AND issue = ? ORDER BY recorded_at DESC",
+                (repo, issue),
+            ).fetchall()
+        return [(int(pr), float(at)) for pr, at in found]
 
     def _main_fix_feed_begun(self, repo: str, issue: int) -> bool:
         with self.queue.connect() as connection:
@@ -1536,9 +1614,9 @@ class Feeder:
             raise
         with self.queue.connect() as connection:
             connection.execute(
-                f"UPDATE {MAIN_FIX_TABLE} SET last_head = ?, claimed_by = NULL "
+                f"UPDATE {MAIN_FIX_TABLE} SET last_head = ?, body = body || ?, claimed_by = NULL "
                 "WHERE marker = ? AND claimed_by = ?",
-                (red.head, row.marker, claim),
+                (red.head, body, row.marker, claim),
             )
         self.log(f"feeder: added {red.head[:8]} log to main-fix {repo}#{row.issue}")
 
@@ -1559,7 +1637,7 @@ class Feeder:
                 "WHERE marker = ? AND claimed_by = ?",
                 (row.marker, claim),
             )
-        self.log(f"feeder: closed never-fed main-fix {repo}#{row.issue}: {row.base} is green")
+        self.log(f"feeder: closed never-fed main-fix {repo}#{row.issue} on {row.base}")
 
     def _begin_main_fix_close(self, row: MainFixRow) -> str | None:
         claim = uuid.uuid4().hex
@@ -1595,8 +1673,10 @@ class Feeder:
         for key, main in mains.items():
             if main.read.failed:
                 stops[key] = Wait(f"main CI unreadable for {key[1]}")
+            elif main.read.red is not None:
+                stops[key] = main.read.red.wait
             else:
-                stops[key] = None if main.read.red is None else main.read.red.wait
+                stops[key] = main.hold
         reads: dict[tuple[str, str | None], tuple[str, str, Sequence[str]]] = {}
         for candidate in candidates:
             required = candidate.context.config.required_checks
@@ -2432,17 +2512,22 @@ class Feeder:
         def work(connection: sqlite3.Connection) -> None:
             for candidate in candidates:
                 issue = candidate.issue
+                parent = split_parent(issue.body)
                 connection.execute(
                     f"""
                     INSERT INTO {FEEDER_TABLE} (
                         repo, issue, tracker, title, harness, state, urgent, bug, tier, own_tier,
                         risk, issue_created_at, first_seen_at, seen_at, touches, conflicts,
+                        depends_on, split_parent, ticket_type,
                         base_branch, target_source
-                    ) VALUES (?, ?, ?, ?, ?, 'eligible', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, 'eligible', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(repo, issue) DO UPDATE SET
                         title = excluded.title,
                         touches = excluded.touches,
                         conflicts = excluded.conflicts,
+                        depends_on = excluded.depends_on,
+                        split_parent = excluded.split_parent,
+                        ticket_type = excluded.ticket_type,
                         urgent = excluded.urgent,
                         bug = excluded.bug,
                         tier = excluded.tier,
@@ -2475,6 +2560,11 @@ class Feeder:
                         json.dumps(
                             [[ref.tracker, ref.repo, ref.key] for ref in sorted(candidate.lines.conflicts_with)]
                         ),
+                        json.dumps(
+                            [[ref.tracker, ref.repo, ref.key] for ref in sorted(candidate.lines.blocked_by)]
+                        ),
+                        None if parent is None else str(parent),
+                        candidate.template.ticket_type,
                         candidate.base,
                         candidate.target_source,
                     ),
@@ -2584,7 +2674,7 @@ class Feeder:
                 )
         return errors
 
-    def _close_merged_feed(self, repo: str, issue: str, number: int) -> None:
+    def _close_merged_feed(self, repo: str, issue: str, number: int) -> bool:
         write = _StateWrite("closed", f"PR #{number} is merged", None, repo, issue)
 
         def work(connection: sqlite3.Connection) -> None:
@@ -2596,7 +2686,7 @@ class Feeder:
             if not _dispatcher_merged(connection, repo, str(number)):
                 merged_sources.record(connection, repo, str(number), f"#{issue}", self.queue.now())
 
-        bookkeeping_write(self.queue.connect, work, site="_close_merged_feed", ledger=self.ledger)
+        return bookkeeping_write(self.queue.connect, work, site="_close_merged_feed", ledger=self.ledger)
 
     def _set_states(self, writes: Sequence[_StateWrite], *, site: str = "_set_states") -> bool:
         if not writes:
@@ -2630,7 +2720,7 @@ class Feeder:
 
         must_write(bookkeeping_write(self.queue.connect, work, site="_start_feed", ledger=self.ledger))
         if closing[0]:
-            raise _Held(Wait(f"{_ticket_name(candidate.issue)} was closed because its base is green"))
+            raise _Held(Wait(f"{_ticket_name(candidate.issue)} is closing or already closed"))
 
     def _record(self, candidate: _Candidate, **values: object) -> None:
         assignments = ", ".join(f"{name} = ?" for name in values)
@@ -2850,6 +2940,18 @@ class Feeder:
                 (repo.lower(), ticket_id),
             ).fetchone()
         return row is not None
+
+    def main_fix_branch(self, repo: str, ticket_id: str) -> str | None:
+        with self.queue.connect() as connection:
+            row = connection.execute(
+                f"SELECT item.branch FROM {FEEDER_TABLE} AS item JOIN {MAIN_FIX_TABLE} AS fix "
+                "ON fix.repo = item.repo AND CAST(fix.issue AS TEXT) = item.issue "
+                "WHERE item.repo = ? AND item.ticket_id = ?",
+                (repo.lower(), ticket_id),
+            ).fetchone()
+        if row is None or not row[0]:
+            return None
+        return str(row[0])
 
     def review_base_unless_stacked(self, ticket: TrackedTicket, head: str) -> str | None:
         number = int(ticket.pr_number) if ticket.pr_number else None

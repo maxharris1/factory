@@ -124,6 +124,10 @@ else stale.
 project from the ci_pool_reads table: the poller's last pool read, and
 the redacted error text when it failed.
 
+Merge queue: each member in `tickets` carries `merge_queue` with its position
+and size within the repo, age since approval, latest CI and base observations,
+reason and wait duration. The position is independent of dashboard filters.
+
 CI attention (#955): `ci_attention` is {base_red, stale}: base_red counts
 the open tickets whose red CI is held because the PR base fails the same
 check, stale the open tickets flagged needs-attention `ci-stale`.
@@ -172,7 +176,7 @@ jobs per repo, by repo. `lanes` lists the launching and running lanes,
 newest started first, then up to RECENT_QA_LANES other lanes that finished
 within QA_LANE_WINDOW seconds, newest finished first. Each is {repo,
 ticket_id, run, lane, lane_no, runner, state, agent_url, has_stream,
-scenarios, telemetry}.
+scenarios, elapsed_seconds, telemetry}.
 `repo` and `ticket_id` come from the lane's qa_runs row, or None without
 one. `run` and `lane` are the run and lane ids as two 16-character halves,
 or None when an id is not 32 hex. A page can open `/replay/<lane_id>` from
@@ -365,6 +369,7 @@ from lib.dashboard_flow import (
 from lib.dashboard_telemetry import attach as attach_telemetry
 from lib.dashboard_telemetry import _maybe_count, read_telemetry, summaries, ticket_totals
 from lib.dashboard_usage import read_usage
+from lib import merge_queue_status
 from lib.dispatch.constants import (
     CI_BASE_RED,
     CI_INFRA_BLOCKED_REASON,
@@ -1738,7 +1743,8 @@ def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> l
     scenarios = _qa_lane_scenarios(connection, "l.")
     select = (
         f"SELECT {'r.repo, r.ticket_id' if runs else 'NULL AS repo, NULL AS ticket_id'}, l.run_id, l.lane_id, "
-        f"l.lane_no, l.runner, l.state, l.agent_url, {scenarios}, {stream} AS has_stream FROM qa_lanes AS l "
+        f"l.lane_no, l.runner, l.state, l.agent_url, l.started_at, l.finished_at, {scenarios}, "
+        f"{stream} AS has_stream FROM qa_lanes AS l "
         + ("LEFT JOIN qa_runs AS r ON r.run_id = l.run_id " if runs else "")
     )
     rows = [
@@ -1765,6 +1771,9 @@ def _qa_lanes(connection: sqlite3.Connection, tables: set[str], now: float) -> l
             "agent_url": _qa_agent_url(row["agent_url"]),
             "has_stream": bool(row["has_stream"]),
             "scenarios": _qa_asked(row["scenarios"]),
+            "elapsed_seconds": _age(
+                now if row["finished_at"] is None else epoch.read(row["finished_at"]), row["started_at"]
+            ),
             "telemetry": live.get(str(row["lane_id"])) if row["state"] in open_states else None,
         }
         for row in rows
@@ -3165,6 +3174,11 @@ def _read_db(
                         **waiting,
                     }
                 )
+        updates = {
+            (repo.casefold(), ticket_id): job for job, repo, ticket_id in active
+            if job["action"] == "update-from-main"
+        }
+        merge_queue_status.attach(connection, tables, state_columns, ticket_rows, updates, now)
         _visual_qa_for_holds(connection, tables, ticket_rows, wait_facts)
         _open_questions_for_tickets(connection, tables, ticket_rows)
     qa_runs = _qa_runs(connection, now, tables, ticket_info, qa_job_rows)

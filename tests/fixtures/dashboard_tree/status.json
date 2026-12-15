@@ -1,0 +1,22 @@
+{"tree": {"days": 3, "chains": [
+  {"id": "maxharris1/factory#201", "name": "Publish the tree block", "more": 0, "type": "feature", "older_done": 0, "tickets": [
+    {"key": "maxharris1/factory#201", "address": "maxharris1/factory#201", "label": "factory#201", "title": "Publish the tree block", "type": "feature", "state": "done", "leftover": false, "depends_on": [], "done_days_ago": 2},
+    {"key": "maxharris1/factory#202", "address": "maxharris1/factory#202", "label": "factory#202", "title": "Lay out the columns", "type": "feature", "state": "done", "leftover": false, "depends_on": ["maxharris1/factory#201"], "done_days_ago": 1},
+    {"key": "maxharris1/factory#203", "address": "maxharris1/factory#203", "label": "factory#203", "title": "Lay out the rows", "type": "feature", "state": "done", "leftover": false, "depends_on": ["maxharris1/factory#202"], "done_days_ago": 0},
+    {"key": "maxharris1/factory#204", "address": "maxharris1/factory#204", "label": "factory#204", "title": "Draw the tiles", "type": "feature", "state": "progress", "leftover": false, "depends_on": ["maxharris1/factory#203"], "done_days_ago": null},
+    {"key": "maxharris1/factory#205", "address": "maxharris1/factory#205", "label": "factory#205", "title": "Draw the lines", "type": "feature", "state": "waiting", "leftover": false, "depends_on": ["maxharris1/factory#204"], "done_days_ago": null},
+    {"key": "maxharris1/factory#206", "address": "maxharris1/factory#206", "label": "factory#206", "title": "Add the controls", "type": "feature", "state": "waiting", "leftover": false, "depends_on": ["maxharris1/factory#205"], "done_days_ago": null},
+    {"key": "maxharris1/factory#207", "address": "maxharris1/factory#207", "label": "factory#207", "title": "Fixes left by the review of #204", "type": null, "state": "not-started", "leftover": true, "depends_on": ["maxharris1/factory#204"], "done_days_ago": null}
+  ]},
+  {"id": "maxharris1/factory#211", "name": "Read the clock once per poll", "more": 0, "type": "bug fix", "older_done": 0, "tickets": [
+    {"key": "maxharris1/factory#211", "address": "maxharris1/factory#211", "label": "factory#211", "title": "Read the clock once per poll", "type": "bug fix", "state": "needs-you", "leftover": false, "depends_on": [], "done_days_ago": null},
+    {"key": "maxharris1/factory#212", "address": "maxharris1/factory#212", "label": "factory#212", "title": "Show the poll time on Machine", "type": "bug fix", "state": "waiting", "leftover": false, "depends_on": ["maxharris1/factory#211"], "done_days_ago": null}
+  ]},
+  {"id": "maxharris1/factory#231", "name": "Record the poll time", "more": 0, "type": null, "older_done": 0, "tickets": [
+    {"key": "maxharris1/factory#231", "address": "maxharris1/factory#231", "label": "factory#231", "title": "Record the poll time", "type": null, "state": "progress", "leftover": false, "depends_on": [], "done_days_ago": null}
+  ]},
+  {"id": "maxharris1/factory#221", "name": "Rename the report columns", "more": 0, "type": "refactor", "older_done": 0, "tickets": [
+    {"key": "maxharris1/factory#221", "address": "maxharris1/factory#221", "label": "factory#221", "title": "Rename the report columns", "type": "refactor", "state": "done", "leftover": false, "depends_on": [], "done_days_ago": 0},
+    {"key": "maxharris1/factory#222", "address": "maxharris1/factory#222", "label": "factory#222", "title": "Drop the unused report totals", "type": "refactor", "state": "done", "leftover": false, "depends_on": ["maxharris1/factory#221"], "done_days_ago": 0}
+  ]}
+]}}

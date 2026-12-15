@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
 import re
 import sqlite3
+import sys
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from contextlib import closing
@@ -11,8 +14,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+from lib.commands import common
 from lib.knowledge_claims import (
     _ALLOWED_AUTHORITY_BY_SOURCE,
+    _GIT_SHA,
     _OPAQUE_ID,
     AuthorityViolationError,
     ClaimAuthority,
@@ -21,12 +26,14 @@ from lib.knowledge_claims import (
     ClaimResolutionQuery,
     ClaimResolutionResult,
     ClaimRevision,
+    ClaimScope,
     ClaimSource,
     ClaimState,
     InvalidClaimError,
     InvalidScopeError,
     InvalidSupersessionError,
     KnowledgeClaim,
+    SourceKind,
     UnauthorizedScopeError,
     WithheldReason,
     _authorize_query,
@@ -50,7 +57,9 @@ from lib.knowledge_store import (
     KnowledgeStoreError,
     _build_read_query,
     _claim_columns,
+    _claim_payload,
     _immediate_transaction,
+    _iso,
     _tuple_to_claim,
     claim_fingerprint,
     schema_version,
@@ -60,12 +69,14 @@ from lib.project_identity import (
     ProjectId,
     ProjectIdentityError,
     ProjectIdentityRegistry,
+    RepoBinding,
     RepoKey,
     normalize_repo,
 )
 from lib.project_identity import project_id as validate_project_id
 from lib.project_manifest import ProjectManifest
 from lib.project_rules import FactoryRead
+from lib.wait import WaitError
 
 CallerRole = Literal["operator", "driver"]
 ErrorCode = Literal[
@@ -79,9 +90,25 @@ ErrorCode = Literal[
     "stale-edit",
     "claim-unavailable",
     "invalid-edit",
+    "unsupported-policy-change",
 ]
 FreshnessState = Literal["no-expiry", "valid-until-expiry", "expired"]
+PolicyProtection = tuple[str, ...]
 _LINEAR_PREFIX = "linear:"
+_PROTECTED_KEY_PREFIXES: tuple[str, ...] = (
+    "policy.",
+    "trust.",
+    "approval.",
+    "approver.",
+    "hold.",
+    "gate.",
+    "workflow.",
+    "rule_engine",
+    "factory_md.",
+    "orch_yml.",
+    "credential.",
+    "redaction.",
+)
 
 
 class KnowledgeCommandError(ValueError):
@@ -121,6 +148,7 @@ class KnowledgeEdit:
     record_fingerprint: str
     target_state: ClaimState
     human_review_required: bool = False
+    protected_reasons: PolicyProtection = ()
 
 
 @dataclass(frozen=True)
@@ -147,6 +175,7 @@ class ClaimInspection:
     related_claim_ids: tuple[ClaimId, ...]
     fingerprint: str
     why_current: WhyCurrent | None
+    protected_reasons: PolicyProtection = ()
 
 
 def _normalize_guidance_paths(value: object, field: str) -> tuple[str, ...]:
@@ -200,6 +229,194 @@ def _untrusted() -> KnowledgeCommandError:
 
 def _guidance_unavailable() -> KnowledgeCommandError:
     return KnowledgeCommandError("guidance-unavailable", "trusted guidance is not available")
+
+
+def _unsupported_policy_change() -> KnowledgeCommandError:
+    return KnowledgeCommandError("unsupported-policy-change", "policy change is not supported")
+
+
+def _protection_reasons(
+    authority: ClaimAuthority,
+    source_kind: SourceKind,
+    scope: ClaimScope,
+    claim_key: str,
+) -> PolicyProtection:
+    reasons: list[str] = []
+    if authority is ClaimAuthority.APPROVED_INTENT:
+        reasons.append("approved-intent")
+    if source_kind == "approved_doc":
+        reasons.append("approved-doc")
+    if scope.kind == "global":
+        reasons.append("global-scope")
+    for prefix in _PROTECTED_KEY_PREFIXES:
+        if claim_key.startswith(prefix):
+            reasons.append(f"protected-key:{prefix}")
+            break
+    return tuple(sorted(reasons))
+
+
+def assess_policy_protection(claim: KnowledgeClaim) -> PolicyProtection:
+    """Return sorted protection reason tokens; key namespaces use dotted prefixes plus rule_engine."""
+    return _protection_reasons(claim.authority, claim.source.kind, claim.scope, claim.claim_key)
+
+
+def _normalize_supporting_evidence(value: object) -> tuple[ClaimEvidence, ...]:
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(value, Iterable):
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid")
+    items = tuple(value)
+    if any(not isinstance(item, ClaimEvidence) for item in items):
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid")
+    return items
+
+
+def _check_requested_scope(scoped: ScopedKnowledgeQuery, scope: ClaimScope | None) -> None:
+    if scope is None:
+        return
+    if not isinstance(scope, ClaimScope):
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid")
+    if (
+        scope.kind == "global"
+        or scope.project_id != scoped.project_id
+        or (scope.repo_key is not None and scope.repo_key != scoped.repo_key)
+    ):
+        raise _unsupported_policy_change()
+
+
+def _validate_policy_inputs(
+    scoped: ScopedKnowledgeQuery,
+    authority: ClaimAuthority | None,
+    scope: ClaimScope | None,
+    supporting_evidence: Sequence[ClaimEvidence],
+) -> tuple[ClaimEvidence, ...]:
+    if authority is not None and not isinstance(authority, ClaimAuthority):
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid")
+    extra_evidence = _normalize_supporting_evidence(supporting_evidence)
+    _check_requested_scope(scoped, scope)
+    return extra_evidence
+
+
+def _resolve_policy_bindings(
+    scoped: ScopedKnowledgeQuery,
+    binding: RepoBinding | None,
+    target: KnowledgeClaim,
+) -> tuple[RepoBinding, ...]:
+    if binding is not None:
+        try:
+            registered = scoped.registry.resolve_binding(binding.normalized_repo)
+        except ProjectIdentityError as exc:
+            raise _unsupported_policy_change() from exc
+        if (
+            registered != binding
+            or binding.project_id != scoped.project_id
+            or (scoped.repo is not None and binding.normalized_repo != scoped.repo)
+            or (target.scope.repo_key is not None and binding.repo_key != target.scope.repo_key)
+        ):
+            raise _unsupported_policy_change()
+        return (binding,)
+
+    if scoped.repo is not None:
+        try:
+            resolved = scoped.registry.resolve_binding(scoped.repo)
+        except ProjectIdentityError as exc:
+            raise _unsupported_policy_change() from exc
+        if resolved.project_id != scoped.project_id or (
+            target.scope.repo_key is not None and resolved.repo_key != target.scope.repo_key
+        ):
+            raise _unsupported_policy_change()
+        return (resolved,)
+
+    project = scoped.registry.get_project(scoped.project_id)
+    if project is None or not project.repos:
+        raise _unsupported_policy_change()
+    if target.scope.repo_key is not None:
+        matched = tuple(item for item in project.repos if item.repo_key == target.scope.repo_key)
+        if not matched:
+            raise _unsupported_policy_change()
+        return matched
+    return project.repos
+
+
+def _validate_policy_change(
+    scoped: ScopedKnowledgeQuery,
+    binding: RepoBinding | None,
+    target: KnowledgeClaim,
+    *,
+    authority: ClaimAuthority | None,
+    scope: ClaimScope | None,
+    base_revision: str | None,
+    extra_evidence: tuple[ClaimEvidence, ...],
+) -> PolicyProtection:
+    if binding is not None and not isinstance(binding, RepoBinding):
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid")
+    if target.scope.project_id is not None and target.scope.project_id != scoped.project_id:
+        raise _unsupported_policy_change()
+
+    next_scope = target.scope if scope is None else scope
+    if target.scope.kind == "personal" and (
+        next_scope.kind != "personal" or next_scope.owner_id != target.scope.owner_id
+    ):
+        raise _unsupported_policy_change()
+
+    next_authority = _record_authority(target, scoped.caller.source_kind) if authority is None else authority
+    reasons = tuple(
+        sorted(
+            set(assess_policy_protection(target))
+            | set(_protection_reasons(next_authority, scoped.caller.source_kind, next_scope, target.claim_key))
+        )
+    )
+
+    if reasons:
+        if (
+            not isinstance(base_revision, str)
+            or _GIT_SHA.fullmatch(base_revision) is None
+            or target.revision.git_sha is None
+            or base_revision.casefold() != target.revision.git_sha.casefold()
+        ):
+            raise _unsupported_policy_change()
+        bindings = _resolve_policy_bindings(scoped, binding, target)
+        if any(item.trusted_ref is not None for item in bindings) and any(
+            item.trusted_ref != target.revision.ref for item in bindings
+        ):
+            raise _unsupported_policy_change()
+
+    elevates_to_policy = (
+        next_authority.rank > target.authority.rank and next_authority is ClaimAuthority.APPROVED_INTENT
+    )
+    elevates_inferred = (
+        target.authority is ClaimAuthority.INFERRED_PREFERENCE and next_authority.rank > target.authority.rank
+    )
+    if (elevates_to_policy or elevates_inferred) and not extra_evidence:
+        raise _unsupported_policy_change()
+
+    return reasons
+
+
+def validate_policy_change(
+    scoped: ScopedKnowledgeQuery,
+    binding: RepoBinding | None,
+    target: KnowledgeClaim,
+    *,
+    authority: ClaimAuthority | None = None,
+    scope: ClaimScope | None = None,
+    base_revision: str | None = None,
+    supporting_evidence: Sequence[ClaimEvidence] = (),
+) -> PolicyProtection:
+    """Validate a policy promotion or supersession and return combined protection reasons.
+
+    Protected targets without a git_sha anchor (e.g. ref-only ticket-decision claims) fail closed.
+    """
+    if not isinstance(scoped, ScopedKnowledgeQuery) or scoped.caller.role != "operator":
+        raise _untrusted()
+    extra_evidence = _validate_policy_inputs(scoped, authority, scope, supporting_evidence)
+    return _validate_policy_change(
+        scoped,
+        binding,
+        target,
+        authority=authority,
+        scope=scope,
+        base_revision=base_revision,
+        extra_evidence=extra_evidence,
+    )
 
 
 def _eligibility(config: OrchConfig, caller: str) -> tuple[
@@ -593,6 +810,7 @@ def inspect_knowledge(
                 related_claim_ids=(),
                 fingerprint=claim_fingerprint(claim),
                 why_current=why,
+                protected_reasons=assess_policy_protection(claim),
             )
         )
 
@@ -614,6 +832,7 @@ def inspect_knowledge(
                 related_claim_ids=related,
                 fingerprint=claim_fingerprint(claim),
                 why_current=None,
+                protected_reasons=assess_policy_protection(claim),
             )
         )
 
@@ -634,16 +853,17 @@ def _edit_record_id(kind: str, prior_claim_id: ClaimId, prior_fingerprint: str) 
 
 def _provenance(
     scoped: ScopedKnowledgeQuery, prior: KnowledgeClaim, prior_fingerprint: str, edit_now: datetime,
-    *, reason: str, ref: str, url: str | None,
+    *, reason: str, ref: str, url: str | None, protected_reasons: PolicyProtection = (),
 ) -> tuple[ClaimSource, tuple[ClaimEvidence, ...]]:
     source = ClaimSource(scoped.caller.source_kind, scoped.caller.caller, ref, edit_now, url)
-    budget = 1024 - len("Prior:  | Reason: ")
+    suffix = f" | Protected: {','.join(protected_reasons)}" if protected_reasons else ""
+    budget = 1024 - len("Prior:  | Reason: ") - len(suffix)
     statement = _truncate_text(prior.statement, max(budget // 2, budget - len(reason)))
     reason = _truncate_text(reason, budget - len(statement))
     evidence = ClaimEvidence(
         kind="decision_record",
         locator=f"knowledge:{prior.claim_id}@v{prior.revision.version}",
-        summary=f"Prior: {statement} | Reason: {reason}",
+        summary=f"Prior: {statement} | Reason: {reason}{suffix}",
         digest=f"sha256:{prior_fingerprint}",
         observed_at=edit_now,
     )
@@ -686,7 +906,7 @@ def _cas_edit(
     expected_fingerprint: str,
     expected_version: int | None,
     now: datetime | None,
-    build: Callable[[KnowledgeClaim, str, datetime], tuple[KnowledgeClaim | None, KnowledgeClaim, bool]],
+    build: Callable[[KnowledgeClaim, str, datetime], tuple[KnowledgeClaim | None, KnowledgeClaim, bool, PolicyProtection]],
 ) -> KnowledgeEdit:
     if not isinstance(scoped, ScopedKnowledgeQuery):
         raise _untrusted()
@@ -724,7 +944,7 @@ def _cas_edit(
             ):
                 raise _stale_edit()
 
-            updated, record, review = build(target, prior_fp, result.evaluated_at)
+            updated, record, review, protected_reasons = build(target, prior_fp, result.evaluated_at)
             if conn.execute("SELECT 1 FROM knowledge_claims WHERE claim_id = ?", (record.claim_id,)).fetchone():
                 raise _stale_edit()
             if updated is not None:
@@ -745,6 +965,7 @@ def _cas_edit(
                 record_fingerprint=claim_fingerprint(record),
                 target_state=updated.state if updated is not None else target.state,
                 human_review_required=review,
+                protected_reasons=protected_reasons,
             )
     except KnowledgeMigrationError as exc:
         raise KnowledgeCommandError("schema-mismatch", "knowledge store schema does not match") from exc
@@ -753,6 +974,25 @@ def _cas_edit(
     except (KnowledgeStoreError, sqlite3.Error, OSError) as exc:
         raise KnowledgeCommandError("store-unavailable", "knowledge store is not available") from exc
     except (InvalidClaimError, InvalidScopeError, AuthorityViolationError, InvalidSupersessionError) as exc:
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid") from exc
+
+
+def _record_authority(target: KnowledgeClaim, source_kind: SourceKind) -> ClaimAuthority:
+    allowed = _ALLOWED_AUTHORITY_BY_SOURCE[source_kind]
+    if target.authority in allowed:
+        return target.authority
+    return min(allowed, key=lambda authority: authority.rank)
+
+
+def _edit_text(statement: str, reason: str, ref: str, url: str | None) -> tuple[str, str, str, str | None]:
+    try:
+        return (
+            _validate_text(statement, "statement"),
+            _validate_text(reason, "reason"),
+            _validate_line(ref, "ref"),
+            None if url is None else _validate_line(url, "url", max_len=2048),
+        )
+    except InvalidClaimError as exc:
         raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid") from exc
 
 
@@ -768,37 +1008,243 @@ def supersede_knowledge(
     ref: str,
     url: str | None = None,
     now: datetime | None = None,
+    authority: ClaimAuthority | None = None,
+    scope: ClaimScope | None = None,
+    base_revision: str | None = None,
+    supporting_evidence: Sequence[ClaimEvidence] = (),
 ) -> KnowledgeEdit:
     if not isinstance(scoped, ScopedKnowledgeQuery) or scoped.caller.role != "operator":
         raise _untrusted()
-    try:
-        statement = _validate_text(statement, "statement")
-        reason = _validate_text(reason, "reason")
-        ref = _validate_line(ref, "ref")
-        if url is not None:
-            url = _validate_line(url, "url", max_len=2048)
-    except InvalidClaimError as exc:
-        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid") from exc
+    statement, reason, ref, url = _edit_text(statement, reason, ref, url)
+    extra_evidence = _validate_policy_inputs(scoped, authority, scope, supporting_evidence)
 
-    def build(target: KnowledgeClaim, prior_fp: str, edit_now: datetime) -> tuple[KnowledgeClaim, KnowledgeClaim, bool]:
-        authority = target.authority
-        if authority not in _ALLOWED_AUTHORITY_BY_SOURCE["human_decision"]:
-            authority = ClaimAuthority.VERIFIED_FACT
-        source, evidence = _provenance(scoped, target, prior_fp, edit_now, reason=reason, ref=ref, url=url)
+    def build(
+        target: KnowledgeClaim, prior_fp: str, edit_now: datetime,
+    ) -> tuple[KnowledgeClaim, KnowledgeClaim, bool, PolicyProtection]:
+        protected_reasons = _validate_policy_change(
+            scoped,
+            None,
+            target,
+            authority=authority,
+            scope=scope,
+            base_revision=base_revision,
+            extra_evidence=extra_evidence,
+        )
+        source, provenance = _provenance(
+            scoped, target, prior_fp, edit_now, reason=reason, ref=ref, url=url,
+            protected_reasons=protected_reasons,
+        )
         replacement = KnowledgeClaim(
             claim_id=_edit_record_id("supersede", target.claim_id, prior_fp),
-            scope=target.scope,
+            scope=target.scope if scope is None else scope,
             claim_key=target.claim_key,
             statement=statement,
             source=source,
-            authority=authority,
+            authority=_record_authority(target, source.kind) if authority is None else authority,
             revision=ClaimRevision(target.revision.version + 1, target.revision.git_sha, target.revision.ref),
-            evidence=evidence,
+            evidence=(*provenance, *extra_evidence),
         )
         updated, linked = supersede_claim(target, replacement)
-        return updated, linked, False
+        return updated, linked, bool(protected_reasons), protected_reasons
 
     return _cas_edit(
         scoped, store, claim_id=claim_id, expected_fingerprint=expected_fingerprint,
         expected_version=expected_version, now=now, build=build,
     )
+
+
+def challenge_knowledge(
+    scoped: ScopedKnowledgeQuery,
+    store: KnowledgeStore,
+    *,
+    claim_id: str,
+    expected_fingerprint: str,
+    expected_version: int | None = None,
+    statement: str,
+    reason: str,
+    ref: str,
+    url: str | None = None,
+    now: datetime | None = None,
+) -> KnowledgeEdit:
+    if not isinstance(scoped, ScopedKnowledgeQuery) or scoped.caller.role not in ("operator", "driver"):
+        raise _untrusted()
+    statement, reason, ref, url = _edit_text(statement, reason, ref, url)
+
+    def build(
+        target: KnowledgeClaim, prior_fp: str, edit_now: datetime,
+    ) -> tuple[KnowledgeClaim | None, KnowledgeClaim, bool, PolicyProtection]:
+        protected_reasons = assess_policy_protection(target)
+        source, evidence = _provenance(
+            scoped, target, prior_fp, edit_now, reason=reason, ref=ref, url=url,
+            protected_reasons=protected_reasons,
+        )
+        record = KnowledgeClaim(
+            claim_id=_edit_record_id("challenge", target.claim_id, prior_fp),
+            scope=target.scope,
+            claim_key=target.claim_key,
+            statement=statement,
+            source=source,
+            authority=_record_authority(target, source.kind),
+            revision=ClaimRevision(target.revision.version + 1, target.revision.git_sha, target.revision.ref),
+            evidence=evidence,
+            state=ClaimState.CONFLICTING,
+        )
+        if scoped.caller.role == "driver" and protected_reasons:
+            return None, record, True, protected_reasons
+        if record.authority.rank >= target.authority.rank:
+            return replace(target, state=ClaimState.CONFLICTING), record, bool(protected_reasons), protected_reasons
+        return None, record, True, protected_reasons
+
+    return _cas_edit(
+        scoped, store, claim_id=claim_id, expected_fingerprint=expected_fingerprint,
+        expected_version=expected_version, now=now, build=build,
+    )
+
+
+_INCLUDE_FLAGS = {
+    "superseded": "include_superseded",
+    "expired": "include_expired",
+    "conflicting": "include_conflicting",
+    "overridden": "include_overridden",
+    "revoked": "include_revoked",
+}
+
+
+def _scope_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--caller", required=True)
+    parser.add_argument("--role", choices=("operator", "driver"))
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--repo")
+    target.add_argument("--project")
+    parser.add_argument("--owner")
+    parser.add_argument("--subsystem", action="append", default=[])
+    parser.add_argument("--initiative")
+    parser.add_argument("--ticket")
+    parser.add_argument("--include-global", action="store_true")
+    parser.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--json", action="store_true")
+
+
+def _scoped(args: argparse.Namespace, config: OrchConfig) -> ScopedKnowledgeQuery:
+    return build_scoped_query(
+        config,
+        caller=args.caller,
+        role=args.role,
+        repo=args.repo,
+        project_id=args.project,
+        owner_id=args.owner,
+        subsystems=tuple(args.subsystem),
+        initiative_id=args.initiative,
+        ticket_id=args.ticket,
+        include_global=args.include_global,
+    )
+
+
+def _inspection_payload(result: InspectionResult) -> dict[str, object]:
+    claims = []
+    for item in sorted(result.claims, key=lambda inspection: inspection.claim.claim_id):
+        why = item.why_current
+        claims.append({
+            "claim_id": item.claim.claim_id,
+            "fingerprint": item.fingerprint,
+            "status": item.status,
+            "withheld_reason": None if item.withheld_reason is None else item.withheld_reason.value,
+            "withheld_detail": item.withheld_detail,
+            "related_claim_ids": sorted(item.related_claim_ids),
+            "protected_reasons": sorted(item.protected_reasons),
+            "claim": _claim_payload(item.claim),
+            "why_current": None if why is None else {
+                "scope_match": why.scope_match,
+                "authority": why.authority.value,
+                "authority_rank": why.authority_rank,
+                "overridden_claim_ids": sorted(why.overridden_claim_ids),
+                "supersedes": list(why.supersedes),
+                "freshness": why.freshness,
+                "expires_at": None if why.expires_at is None else _iso(why.expires_at),
+                "evaluated_at": _iso(why.evaluated_at),
+                "conflicts": sorted(why.conflicts),
+                "revision_anchor": why.revision_anchor,
+                "summary": why.summary,
+            },
+        })
+    return {
+        "ok": True,
+        "command": "inspect",
+        "project_id": result.project_id,
+        "repo": result.repo,
+        "evaluated_at": _iso(result.evaluated_at),
+        "claims": claims,
+    }
+
+
+def _render_inspection(payload: dict[str, object]) -> str:
+    claims = payload["claims"]
+    if not claims:
+        return f"no claims in scope for {payload['project_id']}\n"
+    blocks = []
+    for item in claims:
+        claim = item["claim"]
+        source = claim["source"]
+        why = item["why_current"]
+        if why is not None:
+            reason = why["summary"]
+        else:
+            reason = f"withheld ({item['withheld_reason']}): {item['withheld_detail']}"
+        lines = [
+            f"{item['claim_id']}  {item['status']}  {claim['claim_key']}  "
+            f"{claim['authority']} v{claim['revision']['version']}",
+            f"  statement: {claim['statement']}",
+            f"  why: {reason}",
+            f"  source: {source['kind']} by {source['actor']} ({source['ref']})",
+        ]
+        lines.extend(f"  evidence: {evidence['summary']}" for evidence in claim["evidence"])
+        if item["protected_reasons"]:
+            lines.append(f"  protected: {', '.join(item['protected_reasons'])}")
+        lines.append(f"  fingerprint: {item['fingerprint']}")
+        blocks.append("\n".join(lines) + "\n")
+    return "\n".join(blocks)
+
+
+def _inspect(args: argparse.Namespace, config: OrchConfig, db: Path) -> dict[str, object]:
+    included = {_INCLUDE_FLAGS[name]: True for name in args.include}
+    result = inspect_knowledge(
+        _scoped(args, config),
+        KnowledgeStore(db),
+        claim_key=args.claim_key,
+        claim_id=args.claim_id,
+        **included,
+    )
+    return _inspection_payload(result)
+
+
+def knowledge_command(argv: list[str]) -> int:
+    parser = common._Parser(prog="orch knowledge")
+    inspect = parser.add_subparsers(dest="command", required=True).add_parser("inspect", allow_abbrev=False)
+    _scope_args(inspect)
+    claim = inspect.add_mutually_exclusive_group()
+    claim.add_argument("--claim-key")
+    claim.add_argument("--claim-id")
+    inspect.add_argument("--include", action="append", choices=tuple(_INCLUDE_FLAGS), default=[])
+    args = parser.parse_args(argv)
+
+    config = common._runtime_config(args.orch)
+    try:
+        db = common._db_path(args.db)
+    except WaitError as exc:
+        print(f"orch knowledge {args.command}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        payload = _inspect(args, config, db)
+    except KnowledgeCommandError as exc:
+        if args.json:
+            refusal = {"ok": False, "command": args.command, "error": {"code": exc.code, "message": exc.message}}
+            print(json.dumps(refusal, sort_keys=True, indent=2))
+        else:
+            print(f"orch knowledge {args.command}: refused ({exc.code}): {exc.message}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(payload, sort_keys=True, indent=2))
+    else:
+        print(_render_inspection(payload), end="")
+    return 0

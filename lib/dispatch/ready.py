@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
+from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
 
 from lib import job_detail
@@ -80,6 +82,7 @@ from lib.dispatch.types import (
     CHECK_FAILED,
     BaseCheck,
     BaseMismatch,
+    CheckRow,
     CIResult,
     Comment,
     FailedCheck,
@@ -87,6 +90,7 @@ from lib.dispatch.types import (
     RouteError,
     TicketRef,
     TrackedTicket,
+    ci_required,
     stale_units,
 )
 from lib.factory_md import padded_estimate
@@ -110,6 +114,8 @@ _AFTER_BUILD_STATES = frozenset({"review", "fixing", "awaiting-ok", "handed-off"
 _UNANNOUNCED_GREEN_STATES = frozenset({"building", "fixing", "review"})
 _UNANNOUNCED_GREEN_SOURCE = "unannounced-green-head"
 _CI_LOG_READS = 64
+MAIN_FIX_PROOF_TRIGGER = "main-fix-proof"
+_SHARD_FRACTION = re.compile(r"^(.*)\(([1-9][0-9]*)/([1-9][0-9]*)\)(.*)$")
 READY_TAKEOVERS = ("queued-review", "answered-review", "queued-ci-fix")
 _REENTERS_FROM = {"handoff": ("handed-off", "merge-queue"), "rebase": ("fixing",)}
 
@@ -355,19 +361,27 @@ class ReadyMixin:
         result = gate_red or ticket.ci.get(head) or ticket.ci.get(reported_head)
         pending = result is None or result.status == "pending"
         covering = self._red_ci_approval_covering(ticket, head)
+        if (
+            pending
+            and (result is None or not result.reported)
+            and ticket.mergeable_state == "dirty"
+            and not self._queue_owns_base_updates(ticket.repo, ticket.ticket_id)
+        ):
+            return False, self._queue_base_update(
+                ticket,
+                comment,
+                head,
+                review_round,
+                workflow_state=state if state in FIX_REPLAY_STATES else "fixing",
+            )
+        proof_rows: tuple[CheckRow, ...] | None = None
+        if gate_red is None and covering is None:
+            proved = self._main_fix_proof(ticket, head, result)
+            if isinstance(proved, str):
+                return False, proved
+            result, proof_rows = proved
+            pending = result is None or result.status == "pending"
         if pending:
-            if (
-                (result is None or not result.reported)
-                and ticket.mergeable_state == "dirty"
-                and not self._queue_owns_base_updates(ticket.repo, ticket.ticket_id)
-            ):
-                return False, self._queue_base_update(
-                    ticket,
-                    comment,
-                    head,
-                    review_round,
-                    workflow_state=state if state in FIX_REPLAY_STATES else "fixing",
-                )
             if covering is not None:
                 return False, "approved-ci-pending"
             if not ticket.factory.start_before_ci:
@@ -407,6 +421,12 @@ class ReadyMixin:
         )
         generation = self._generation(ticket.repo, ticket.ticket_id)
         if covering is None and recorded_status in ("pending", "success", "not-run"):
+            if proof_rows is not None:
+                self._require_cross_family_review(ticket, comment.id)
+                _, completed_rounds = self._review_context(ticket)
+                if rebase is not None or completed_rounds + 1 <= self._effective_cap(ticket):
+                    if not self._post_main_fix_proof_evidence(ticket, head, proof_rows):
+                        return False, "ci-pending"
             queued, answered = self._queue_review(
                 ticket,
                 comment,
@@ -1244,6 +1264,207 @@ class ReadyMixin:
                 f"fresh CI run for {stale} refused{why}"
             )
 
+    def _main_fix_proof_branch(self, ticket: TrackedTicket) -> str | None:
+        if not ticket.factory.required_checks or ticket.no_ci_base is not None:
+            return None
+        lookup = getattr(self.feeder, "main_fix_branch", None)
+        if lookup is None:
+            return None
+        return lookup(ticket.repo, ticket.ticket_id)
+
+    def _main_fix_proof_ready(self, ticket: TrackedTicket, result: CIResult) -> bool:
+        if self._main_fix_proof_branch(ticket) is None:
+            return True
+        if not result.reported or not result.observation_complete:
+            return False
+        return self._main_fix_proof_rows(ticket, ticket.factory.required_checks, result) is not None
+
+    def _main_fix_proof(
+        self, ticket: TrackedTicket, head: str, result: CIResult | None
+    ) -> tuple[CIResult | None, tuple[CheckRow, ...] | None] | str:
+        branch = self._main_fix_proof_branch(ticket)
+        if branch is None:
+            return result, None
+        required = ticket.factory.required_checks
+        if result is not None and result.status == "failure":
+            return result, None
+        if result is None or not result.reported or not result.observation_complete:
+            return "ci-pending"
+        verdict = ci_required(result, required)
+        if verdict.status == "failure":
+            return verdict, None
+        if verdict.status == "success":
+            proof_rows = (
+                self._main_fix_proof_rows(ticket, required, result)
+                if result.status == "success"
+                else None
+            )
+            if proof_rows is not None:
+                return result, proof_rows
+            return "ci-pending"
+        missing_globs = tuple(
+            glob for glob in required if f"{glob} (not reported)" in verdict.pending
+        )
+        if missing_globs:
+            self._dispatch_main_fix_proof(ticket, head, branch, missing_globs)
+        return "ci-pending"
+
+    def _main_fix_proof_rows(
+        self, ticket: TrackedTicket, required: tuple[str, ...], result: CIResult
+    ) -> tuple[CheckRow, ...] | None:
+        base_branch = ticket.pr_base or ticket.factory.base_branch
+        base = self._base_checks_for(ticket.repo, base_branch)
+        if base is None:
+            return None
+        return _select_required_proof_rows(result, required, base)
+
+    def _dispatch_main_fix_proof(
+        self,
+        ticket: TrackedTicket,
+        head: str,
+        branch: str,
+        globs: tuple[str, ...],
+    ) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self._connect() as connection:
+            existing = connection.execute(
+                """
+                SELECT 1 FROM ci_fresh_runs
+                WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
+                """,
+                (*key, head, MAIN_FIX_PROOF_TRIGGER),
+            ).fetchone()
+        if existing is not None or self.ci_proof_workflow is None or self.ci_dispatch is None:
+            return
+        base_branch = ticket.pr_base or ticket.factory.base_branch
+        base = self._base_checks_for(ticket.repo, base_branch)
+        if base is None:
+            return
+        matching_run_ids = list(
+            dict.fromkeys(
+                check.run_id
+                for check in base.values()
+                if check.run_id and any(fnmatchcase(check.name, glob) for glob in globs)
+            )
+        )
+        workflows: dict[int, str] = {}
+        unavailable_detail: str | None = None
+        if not matching_run_ids:
+            unavailable_detail = f"no {base_branch} run matching {', '.join(globs)}"
+        else:
+            for run_id in matching_run_ids:
+                try:
+                    wf_id, wf_path = self.ci_proof_workflow(ticket.repo, run_id)
+                except Exception as exc:
+                    if _is_transient_proof_error(exc):
+                        if self.log is not None:
+                            self.log(
+                                f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
+                                f"workflow lookup failed ({_safe_refusal(exc)[0]}); will retry"
+                            )
+                        return
+                    unavailable_detail = _safe_refusal(exc)[0]
+                    break
+                workflows[wf_id] = wf_path
+            if unavailable_detail is None and len(workflows) != 1:
+                unavailable_detail = f"expected 1 proof workflow, got {len(workflows)}"
+        if unavailable_detail is not None:
+            with self._connect() as connection:
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO ci_fresh_runs
+                        (repo, ticket_id, head, trigger, outcome, run_ids, requested_at, detail)
+                    VALUES (?, ?, ?, ?, 'unavailable', ?, ?, ?)
+                    """,
+                    (
+                        *key,
+                        head,
+                        MAIN_FIX_PROOF_TRIGGER,
+                        json.dumps(matching_run_ids),
+                        self.queue.now(),
+                        unavailable_detail,
+                    ),
+                )
+            if self.log is not None:
+                self.log(
+                    f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
+                    f"unavailable ({unavailable_detail}); holding pending"
+                )
+            return
+        [(workflow_id, workflow_path)] = workflows.items()
+        payload = json.dumps({"path": workflow_path, "workflow_id": workflow_id}, sort_keys=True)
+        with self._connect() as connection:
+            inserted = connection.execute(
+                """
+                INSERT OR IGNORE INTO ci_fresh_runs
+                    (repo, ticket_id, head, trigger, outcome, run_ids, requested_at, detail)
+                VALUES (?, ?, ?, ?, 'dispatching', ?, ?, NULL)
+                """,
+                (*key, head, MAIN_FIX_PROOF_TRIGGER, payload, self.queue.now()),
+            ).rowcount
+        if not inserted:
+            return
+        retry_before_post = False
+        detail: str | None = None
+        outcome = "refused"
+        try:
+            outcome = self.ci_dispatch(ticket.repo, workflow_id, branch, head)
+            if outcome not in ("requested", "ambiguous", "moved"):
+                detail = f"unexpected dispatch outcome: {outcome!r}"
+                outcome = "refused"
+        except Exception as exc:
+            detail = _safe_refusal(exc)[0]
+            if getattr(exc, "write_confirmed", True) is False and _is_transient_proof_error(exc):
+                retry_before_post = True
+            else:
+                outcome = "refused"
+        if retry_before_post:
+            with self._connect() as connection:
+                connection.execute(
+                    """
+                    DELETE FROM ci_fresh_runs
+                    WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
+                      AND outcome = 'dispatching'
+                    """,
+                    (*key, head, MAIN_FIX_PROOF_TRIGGER),
+                )
+            if self.log is not None:
+                self.log(
+                    f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
+                    f"pre-dispatch read failed ({detail}); will retry"
+                )
+            return
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE ci_fresh_runs
+                SET outcome = ?, detail = ?
+                WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
+                """,
+                (outcome, detail, *key, head, MAIN_FIX_PROOF_TRIGGER),
+            )
+        if self.log is not None:
+            suffix = f" ({detail})" if detail else ""
+            self.log(
+                f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
+                f"workflow {workflow_id} ({workflow_path}) on {branch}: {outcome}{suffix}"
+            )
+
+    def _post_main_fix_proof_evidence(
+        self, ticket: TrackedTicket, head: str, proof_rows: tuple[CheckRow, ...]
+    ) -> bool:
+        body, marker = _main_fix_proof_comment(ticket.repo, head, proof_rows)
+        try:
+            self._review_actions(ticket).comment_once(ticket, body, marker)
+        except Exception as exc:
+            if self.log is not None:
+                self.log(
+                    f"main-fix proof evidence: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
+                    f"comment failed ({_safe_refusal(exc)[0]}); holding pending"
+                )
+            return False
+        return True
+
     def _flag_refused(self, ticket: TrackedTicket, head: str, text: str) -> None:
         self.flag_attention(ticket.repo, ticket.ticket_id, CI_RERUN_REFUSED, text)
         source = self._latest_trusted_comment(ticket)
@@ -1412,6 +1633,12 @@ class ReadyMixin:
         source = self._latest_trusted_comment(ticket, kinds=("ready", "go"))
         if source is None:
             return
+        proved = self._main_fix_proof(ticket, head, result)
+        if isinstance(proved, str):
+            return
+        result, proof_rows = proved
+        if result is None or result.status != "success":
+            return
         if self.feeder is not None:
             base = self.feeder.review_base_unless_stacked(ticket, head)
             if base is None:
@@ -1441,6 +1668,10 @@ class ReadyMixin:
                 self._require_cross_family_review(ticket, source.id)
             except RouteError as error:
                 self._reject_route(ticket, error)
+                return
+            if proof_rows is not None and not self._post_main_fix_proof_evidence(
+                ticket, head, proof_rows
+            ):
                 return
             self._record_ci_result(ticket, head, "success")
             self._queue_review(
@@ -1481,7 +1712,7 @@ class ReadyMixin:
         if result is None or result.status != "success" or self._is_stuck(ticket):
             return
         state = self._review_context(ticket)[0]
-        if state not in TERMINAL_STATES:
+        if state not in TERMINAL_STATES and self._main_fix_proof_ready(ticket, result):
             with self._connect() as connection:
                 failed = connection.execute(
                     """
@@ -2583,3 +2814,187 @@ def _safe_refusal(exc: Exception) -> tuple[str, str]:
     http = f"HTTP {status}" if status is not None else ""
     detail = " ".join(part for part in (type(exc).__name__, http, message or "") if part)
     return detail, (f" ({http})" if http else "") + f": {message or type(exc).__name__}"
+
+
+def _shard_sort_key(name: str) -> tuple[tuple[int, int | str], ...]:
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part.casefold())
+        for part in re.split(r"([0-9]+)", name)
+        if part
+    )
+
+
+def _check_run_key(row: CheckRow) -> str:
+    if row.run_id:
+        return f"actions-run:{row.run_id}"
+    if row.workflow and not row.workflow.startswith("check:"):
+        return row.workflow
+    return ""
+
+
+def _workflow_num(workflow: str) -> int:
+    if workflow.startswith(("actions-run:", "suite:")):
+        suffix = workflow.partition(":")[2]
+        if suffix.isdigit():
+            return int(suffix)
+    return -1
+
+
+def _check_row_order(row: CheckRow) -> tuple[int, float, int]:
+    run = int(row.run_id) if row.run_id and row.run_id.isdigit() else _workflow_num(row.workflow)
+    started = row.started_at if row.started_at is not None else -1.0
+    check = int(row.check_id) if row.check_id and row.check_id.isdigit() else -1
+    return run, started, check
+
+
+def _is_transient_proof_error(exc: Exception) -> bool:
+    if getattr(exc, "retryable", False) or getattr(exc, "rate_limited", False):
+        return True
+    status = getattr(exc, "http_status", None)
+    if isinstance(status, int):
+        return status >= 500 or status == 429
+    return isinstance(exc, (OSError, TimeoutError))
+
+
+def _shard_family_key(name: str) -> tuple[str, int, str] | None:
+    match = _SHARD_FRACTION.fullmatch(name)
+    if match is None:
+        return None
+    prefix, index_str, total_str, suffix = match.groups()
+    index, total = int(index_str), int(total_str)
+    if 1 <= index <= total:
+        return prefix, total, suffix
+    return None
+
+
+def _shard_family_expected(names: Iterable[str]) -> set[str]:
+    expected: set[str] = set()
+    for name in names:
+        family = _shard_family_key(name)
+        if family is None:
+            continue
+        prefix, total, suffix = family
+        for shard in range(1, total + 1):
+            expected.add(f"{prefix}({shard}/{total}){suffix}")
+    return expected
+
+
+def _select_required_proof_rows(
+    result: CIResult,
+    required: tuple[str, ...],
+    base: Mapping[str, BaseCheck],
+) -> tuple[CheckRow, ...] | None:
+    expected: set[str] = set()
+    for glob in required:
+        matched = {name for name in base if fnmatchcase(name, glob)}
+        if not matched:
+            return None
+        expected.update(matched)
+    matching = [
+        row
+        for row in result.gate_checks
+        if any(fnmatchcase(row.name, glob) for glob in required)
+    ]
+    if not matching:
+        return None
+    expected.update(_shard_family_expected(expected))
+    expected.update(_shard_family_expected(row.name for row in matching))
+
+    all_names = expected | {row.name for row in matching}
+    parent = {name: name for name in all_names}
+
+    def find(name: str) -> str:
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    def union(left: str, right: str) -> None:
+        root_left, root_right = find(left), find(right)
+        if root_left != root_right:
+            parent[root_right] = root_left
+
+    by_family: dict[tuple[str, int, str], str] = {}
+    for name in all_names:
+        family = _shard_family_key(name)
+        if family is not None:
+            union(by_family.setdefault(family, name), name)
+
+    by_base_run: dict[str, str] = {}
+    for name in expected:
+        base_check = base.get(name)
+        if base_check is not None and base_check.run_id:
+            union(by_base_run.setdefault(base_check.run_id, name), name)
+
+    by_pr_run_glob: dict[tuple[str, str], str] = {}
+    for row in matching:
+        run_key = _check_run_key(row)
+        if not run_key:
+            continue
+        for glob in required:
+            if fnmatchcase(row.name, glob):
+                union(by_pr_run_glob.setdefault((run_key, glob), row.name), row.name)
+
+    groups: dict[str, set[str]] = {}
+    for name in all_names:
+        groups.setdefault(find(name), set()).add(name)
+
+    selected: dict[str, CheckRow] = {}
+    for members in groups.values():
+        group_rows = [row for row in matching if row.name in members]
+        if not group_rows:
+            return None
+        by_run: dict[str, list[CheckRow]] = {}
+        for row in group_rows:
+            by_run.setdefault(_check_run_key(row), []).append(row)
+        newest_rows = max(
+            by_run.values(),
+            key=lambda rows: max(_check_row_order(row) for row in rows),
+        )
+        run_latest: dict[str, CheckRow] = {}
+        for row in newest_rows:
+            current = run_latest.get(row.name)
+            if current is None or _check_row_order(row) > _check_row_order(current):
+                run_latest[row.name] = row
+        if any(row.conclusion != "success" for row in run_latest.values()):
+            return None
+        if not all(name in run_latest for name in members & expected):
+            return None
+        selected.update(run_latest)
+
+    return tuple(selected[name] for name in sorted(selected, key=_shard_sort_key))
+
+
+def _main_fix_proof_comment(
+    repo: str, head: str, proof_rows: tuple[CheckRow, ...]
+) -> tuple[str, str]:
+    shards = sorted(proof_rows, key=lambda row: _shard_sort_key(row.name))
+    run_urls = [
+        f"https://github.com/{repo}/actions/runs/{run_id}"
+        for run_id in dict.fromkeys(row.run_id for row in shards if row.run_id)
+    ]
+    marker = f"<!-- orch:main-fix-proof:{head} -->"
+    lines = [
+        marker,
+        f"Main repair verification passed for `{head}`.",
+        "",
+    ]
+    if len(run_urls) == 1:
+        lines.append(f"- Run: {run_urls[0]}")
+    elif run_urls:
+        lines.append(f"- Runs: {', '.join(run_urls)}")
+    lines.append(f"- Head: `{head}`")
+    if shards:
+        lines.extend(["", "| Shard | Result | Link |", "| --- | --- | --- |"])
+        for row in shards:
+            conclusion = row.conclusion or row.status
+            if row.log_url:
+                link = row.log_url
+            elif row.run_id and row.job_id:
+                link = f"https://github.com/{repo}/actions/runs/{row.run_id}/job/{row.job_id}"
+            elif row.run_id:
+                link = f"https://github.com/{repo}/actions/runs/{row.run_id}"
+            else:
+                link = "-"
+            lines.append(f"| `{row.name}` | {conclusion} | {link} |")
+    return "\n".join(lines), marker

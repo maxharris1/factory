@@ -1333,6 +1333,63 @@ def check_gate_line_visibility(root: Path = ROOT, *, cache: _RepoCache | None = 
     return errors
 
 
+SCOPE_SQL_OWNER = "lib/knowledge_store.py"
+SCOPE_SQL_FUNCTION = "scope_filter_clauses"
+_SCOPE_SQL_PREDICATE = re.compile(r"\bscope_kind\s*(?:[=!<>]|\b(?:IN|IS|LIKE|GLOB)\b)", re.IGNORECASE)
+
+
+def _enclosing_function(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> ast.AST | None:
+    current: ast.AST | None = node
+    while current is not None:
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return current
+        current = parents.get(current)
+    return None
+
+
+def check_knowledge_scope_sql(root: Path = ROOT, *, cache: _RepoCache | None = None) -> list[str]:
+    """One scope-SQL writer. Store reads and retrieval both call it."""
+    errors: list[str] = []
+    lib_dir = root / "lib"
+    lib_files = cache.files("lib") if cache is not None else (
+        [(path.relative_to(root).as_posix(), path) for path in sorted(lib_dir.rglob("*.py"))]
+        if lib_dir.is_dir() else []
+    )
+    owner_found = False
+    seen: set[tuple[str, int]] = set()
+    for rel, path in lib_files:
+        tree = cache.tree(path, rel) if cache is not None else _parse_python(rel, path.read_text(encoding="utf-8"))
+        if tree is None:
+            continue
+        parents: dict[ast.AST, ast.AST] = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parents[child] = parent
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                continue
+            if not _SCOPE_SQL_PREDICATE.search(node.value):
+                continue
+            owner = _enclosing_function(node, parents)
+            if rel == SCOPE_SQL_OWNER and owner is not None and owner.name == SCOPE_SQL_FUNCTION:
+                owner_found = True
+                continue
+            key = (rel, node.lineno)
+            if key in seen:
+                continue
+            seen.add(key)
+            errors.append(
+                f"{rel}:{node.lineno}: knowledge scope SQL copied here; "
+                f"call `{SCOPE_SQL_OWNER.removesuffix('.py').replace('/', '.')}.{SCOPE_SQL_FUNCTION}`"
+            )
+    if (root / SCOPE_SQL_OWNER).is_file() and not owner_found:
+        errors.append(
+            f"{SCOPE_SQL_OWNER}: define `{SCOPE_SQL_FUNCTION}` here; "
+            "store reads and retrieval indexes both call it"
+        )
+    return errors
+
+
 def check_private_import_ratchet(
     root: Path = ROOT, *, cache: _RepoCache | None = None, baseline: int = PRIVATE_IMPORT_BASELINE
 ) -> list[str]:
@@ -1369,6 +1426,7 @@ def run_all(root: Path = ROOT, *, check_prose: bool = False) -> list[str]:
     errors.extend(check_dependency_manifest(root, cache=cache))
     errors.extend(check_private_import_ratchet(root, cache=cache))
     errors.extend(check_gate_line_visibility(root, cache=cache))
+    errors.extend(check_knowledge_scope_sql(root, cache=cache))
     if check_prose:
         errors.extend(check_prose_hygiene(root))
     return errors

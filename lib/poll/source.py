@@ -2283,10 +2283,11 @@ class LivePollSource:
             else self._last_reads.get((project.repo.lower(), number))
         )
         probed = None if snapshot is None else snapshot.fingerprint
+        main_fix = self.fed_pulls.main_fix(project.repo, number)
         if (
             not reusable(last, probed, read_at)
             or bool(last.hold_inputs) != factory.configured_hold_applies
-            or last.required_checks != _required_checks_for(factory, last.pull)
+            or last.required_checks != _required_checks_for(factory, last.pull, main_fix=main_fix)
         ):
             last = None
         if last is not None:
@@ -2323,7 +2324,7 @@ class LivePollSource:
             hold_inputs = self._hold_inputs(
                 project.repo, number, factory, pull, labels=None if snapshot is None else snapshot.labels
             )
-            required_checks = _required_checks_for(factory, pull)
+            required_checks = _required_checks_for(factory, pull, main_fix=main_fix)
             ci = self.github.ci_status(
                 project.repo,
                 head,
@@ -2750,10 +2751,11 @@ class LivePollSource:
                     ),
                 )
             pr_title = _open_title(pull)
+            main_fix = self.fed_pulls.main_fix(project.repo, identifier)
             raw = self.github.ci_status(
                 project.repo,
                 head,
-                required_checks=_required_checks_for(factory, pull),
+                required_checks=_required_checks_for(factory, pull, main_fix=main_fix),
                 facts=None if snapshot is None else snapshot.checks,
             )
             ci[head] = self._gated_ci(
