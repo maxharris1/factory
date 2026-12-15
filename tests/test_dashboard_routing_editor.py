@@ -18,7 +18,12 @@ from lib.routing_settings import (
 )
 from lib.schema import EFFORTS
 from tests.test_dashboard import NOW, seeded
-from tests.dashboard_test_support import OVERRIDE, ROUTING_EDITOR, _config, _defaults, _reset, _save, _yml
+from tests.dashboard_test_support import (
+    OVERRIDE, ROUTING_EDITOR, _config, _defaults, _posts, _reset, _save, _yml, needs_node,
+)
+from tests.test_dashboard import snapshot_for
+from tests.test_dashboard_mc_accounts import SAVE_MIX, SETTLE, _drive_mix, _routing_rows
+from tests.test_dashboard_routing_panel import BETA_ORDER, OUT_OF_100, qa_mix_snapshot, qa_policy
 
 TOKEN = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 OVERRIDE_LINE = "build: claude 50 hard, codex 25, gemini 25 easy; review: claude 50, codex 50, gemini 0"
@@ -619,3 +624,38 @@ def test_error_words_are_non_empty_plain_strings():
     assert expected <= set(accounts.ROUTING_ERRORS)
     for code, words in accounts.ROUTING_ERRORS.items():
         assert isinstance(words, str) and words and words != code
+
+
+def _share_box(harness):
+    return {"attr": {"aria-label": f"{harness} qa share percent"}}
+
+
+@needs_node
+def test_a_saved_95_percent_cursor_qa_share_never_promises_cloud_traffic(tmp_path):
+    base = snapshot_for(tmp_path / "site")
+    before = qa_mix_snapshot(base, tmp_path, cursor_share=0)
+    saved = qa_mix_snapshot(base, tmp_path, cursor_share=95)
+    saved["routing_editor"]["version"] = saved["mix"]["version"] = 4
+    saved["generated_at_epoch"] += 5
+    out = _drive_mix(tmp_path / "node", before, [
+        ["click", {"attr": {"data-role": "qa"}}],
+        ["type", {"pick": _share_box("cursor"), "value": "95"}],
+        ["type", {"pick": _share_box("claude"), "value": "5"}],
+        ["grab", "routing"], SAVE_MIX, SETTLE, ["poll", saved], ["grab", "routing"],
+    ])
+    preview, after = [step["grab"] for step in out["steps"] if "grab" in step]
+    text = accounts.ROUTING_CONFIG["text"]
+    for view in (preview, after):
+        assert qa_policy(view) == qa_policy(accounts.routing_panel(accounts.routing_model(before), "qa"))
+        assert ("configured", "org/beta", "factory.md qa.runners", BETA_ORDER) in qa_policy(view)
+        rows = {row["harness"]: row for row in _routing_rows(view)}
+        assert (rows["cursor"]["value"], rows["cursor"]["note"]) == ("95%", text["qaShareNote"])
+        for promise in (OUT_OF_100, "of every 100 jobs", text["footApply"]):
+            assert promise not in view
+        assert text["qaFootApply"] in view
+    (post,) = _posts(out)
+    assert post["body"] == {"op": "save", "target": "routing", "expect": 3, "value": {
+        "claude": {"difficulty": "any", "build": 100, "review": 0, "qa": 5},
+        "codex": {"difficulty": "any", "build": 0, "review": 100},
+        "cursor": {"difficulty": "any", "qa": 95},
+    }}
