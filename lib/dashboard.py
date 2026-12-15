@@ -277,8 +277,9 @@ every <, > and & is written as a JSON escape:
                runs cancelled job-failed or job-cancelled, which can park QA
     knowledge: per-job supplied knowledge from lib/dashboard_knowledge.py:
                {jobs: [{job, action, state, reason, fallback, omitted,
-               withheld, foreign, more, facts: [{ref, reason, snippet, links,
-               more_links}]}], more}
+               withheld, foreign, more, facts: [{ref, kind, reason, snippet,
+               links, more_links, status, superseded_by, provenance,
+               correct}]}], more}
 
 Knowledge (#4963): each ticket record carries bounded, project-scoped,
 redacted supplied knowledge for up to the 10 newest jobs (`more` counts the
@@ -292,7 +293,23 @@ and `state` is `available`, `none` (null packet), or `unavailable` with
 GitHub URLs publish as `{repo, path}`, foreign anchors and foreign GitHub
 URLs are dropped (foreign anchor facts counted in `foreign`), other URLs
 render via `redact`, and cross-project refs in snippets become
-`[other project]`. Old-snapshot contract: a tickets.json record with no
+`[other project]`.
+
+Each fact explains itself (#5678). `kind` is `guidance` (a repo anchor) or
+`claim`. A guidance fact is `current`, its `provenance` is the anchor and its
+`correct` is `{via: "pull-request", repo, path, line}`. A claim fact is looked
+up in `knowledge_claims` read-only: `status` is `revoked`, `historical`
+(superseded; `superseded_by` is the superseder's `{kind, id_hash}`),
+`expired` (stored or `expires_at` at or before the snapshot), `conflicting`,
+`current`, or `unknown` (no row or unreadable row, with null `provenance`).
+Personal, owner-bound and other-project claims are dropped and counted in
+`foreign`. `provenance` is `{kind, claim_key, scope, authority, source: {kind,
+ref, recorded_at}, revision: {version, git_sha, ref}, evidence: [{kind,
+locator}], more_evidence}` with up to 4 same-project evidence items. Only a
+`current` claim carries `correct`: `{via: "orch knowledge", inspect: argv,
+then: ["challenge", "supersede"]}`, where `inspect` is the `orch knowledge
+inspect` call that shows the claim to an authorized `--caller`, and its
+fingerprint for the edit. Old-snapshot contract: a tickets.json record with no
 `knowledge` key means unavailable.
 
 A key is the stored repo and ticket id, redacted but not cut short, so it
@@ -900,6 +917,7 @@ def collect_snapshot(
             orch,
             registry=project_registry,
             actions=ACTIONS,
+            now=now,
         )
         connection.execute("COMMIT")
     except sqlite3.Error as exc:

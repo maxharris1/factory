@@ -3,11 +3,25 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 from lib.dashboard import PAGES, collect_snapshot, snapshot_text, tickets_json
+from lib.cli import main as orch_main
+from lib.knowledge_claims import (
+    ClaimAuthority,
+    ClaimEvidence,
+    ClaimRevision,
+    ClaimScope,
+    ClaimSource,
+    ClaimState,
+    KnowledgeClaim,
+    claim_id,
+)
+from lib.knowledge_store import KnowledgeStore
+from lib.knowledge_store import upgrade as knowledge_upgrade
 from lib.orch_yml import OrchConfig, Project
-from lib.project_identity import ProjectIdentityRegistry
+from lib.project_identity import ProjectIdentityRegistry, default_project_id
 from lib.role_context import KnowledgeContext, KnowledgeFact, knowledge_record
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db, seeded
 
@@ -321,3 +335,230 @@ def test_rendered_screens_unchanged(tmp_path: Path) -> None:
 
     for name in ("status.json", *PAGES):
         assert snapshot_text(snap_rich, name) == snapshot_text(snap_plain, name), name
+
+
+CLAIM_T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+PROJECT_ID = default_project_id(REPO)
+CALLER = "<caller>"
+
+
+def _claim(cid: str, scope: ClaimScope, **overrides: object) -> KnowledgeClaim:
+    values: dict[str, object] = {
+        "claim_id": claim_id(cid),
+        "scope": scope,
+        "claim_key": "policy.redaction.tickets",
+        "statement": "Tickets snapshots stay scrubbed.",
+        "source": ClaimSource(
+            kind="approved_doc", actor="maxharris1", ref=f"{REPO}#12", recorded_at=CLAIM_T0,
+            url=f"https://github.com/{REPO}/pull/12",
+        ),
+        "authority": ClaimAuthority.APPROVED_INTENT,
+        "revision": ClaimRevision(version=2, git_sha=SHA, ref="main", content_hash="sha256:" + "ab" * 32),
+        "evidence": (ClaimEvidence(kind="document_section", locator="factory.md#risk", summary="rule"),),
+    }
+    values.update(overrides)
+    return KnowledgeClaim(**values)  # type: ignore[arg-type]
+
+
+def _record_claims(db: Path, *claims: KnowledgeClaim) -> None:
+    with sqlite3.connect(db) as connection:
+        knowledge_upgrade(connection)
+    store = KnowledgeStore(db)
+    for claim in claims:
+        store.record(claim)
+
+
+def _claim_facts(db: Path, log: Path, *cids: str) -> list[dict]:
+    packet = _packet(tuple(_fact(cid, f"Supplied {cid[-6:]}", links=(f"claim:{cid}",)) for cid in cids))
+    with sqlite3.connect(db) as connection:
+        add_job(connection, "j-claims", ticket_id="12", created_at=NOW - 100, detail=_role_detail(packet))
+    return _tickets(db, log)[f"{REPO}#12"]["knowledge"]["jobs"][0]
+
+
+def _inspect_cmd(*flags: str) -> list[str]:
+    return ["orch", "knowledge", "inspect", "--caller", CALLER, *flags]
+
+
+def test_snapshot_explains_supplied_claim(tmp_path: Path, capsys) -> None:
+    db, log = _base_db(tmp_path)
+    cid = "tm-" + "5f" * 16
+    knowledge_locator = "knowledge:tm-" + "6e" * 16 + "@v1"
+    claim = _claim(
+        cid,
+        ClaimScope(kind="project", project_id=PROJECT_ID),
+        statement=f"Never publish {SECRET_TOKEN}.",
+        evidence=(
+            ClaimEvidence(kind="pr_comment", locator=f"https://github.com/{REPO}/pull/12", summary="same"),
+            ClaimEvidence(kind="pr_comment", locator=f"https://github.com/{FOREIGN_REPO}/pull/9", summary="x"),
+            ClaimEvidence(kind="decision_record", locator=knowledge_locator, summary="prior"),
+        ),
+    )
+    _record_claims(db, claim)
+
+    entry = _claim_facts(db, log, cid)
+    raw = json.dumps(entry)
+    assert cid not in raw
+    assert SECRET_TOKEN not in raw
+    assert FOREIGN_REPO not in raw
+    assert entry["foreign"] == 0
+    (fact,) = entry["facts"]
+    assert fact["ref"] == {"kind": "claim", "id_hash": hashlib.sha256(cid.encode()).hexdigest()[:16]}
+    assert fact["kind"] == "claim"
+    assert fact["status"] == "current"
+    assert fact["superseded_by"] is None
+    assert fact["reason"] == "retrieved"
+    assert fact["provenance"] == {
+        "kind": "claim",
+        "claim_key": "policy.redaction.tickets",
+        "scope": "project",
+        "authority": "approved_intent",
+        "source": {"kind": "approved_doc", "ref": f"{REPO}#12", "recorded_at": CLAIM_T0.isoformat()},
+        "revision": {"version": 2, "git_sha": [SHA[:16], SHA[16:32], SHA[32:]], "ref": "main"},
+        "evidence": [
+            {"kind": "pr_comment", "locator": {"repo": REPO, "path": "pull/12"}},
+            {
+                "kind": "decision_record",
+                "locator": {
+                    "kind": "claim",
+                    "id_hash": hashlib.sha256(("tm-" + "6e" * 16).encode()).hexdigest()[:16],
+                    "version": 1,
+                },
+            },
+        ],
+        "more_evidence": 0,
+    }
+    assert fact["correct"] == {
+        "via": "orch knowledge",
+        "inspect": _inspect_cmd("--project", PROJECT_ID, "--claim-key", "policy.redaction.tickets"),
+        "then": ["challenge", "supersede"],
+    }
+
+    orch_yml = tmp_path / "orch.yml"
+    orch_yml.write_text(
+        f"poll_seconds: 30\nprojects:\n  - repo: {REPO}\ntrusted_logins:\n  maxharris1: [claude-bot]\n",
+        encoding="utf-8",
+    )
+    argv = [part.replace(CALLER, "maxharris1") for part in fact["correct"]["inspect"][1:]]
+    assert orch_main([*argv, "--orch", str(orch_yml), "--db", str(db), "--json"]) == 0
+    (inspected,) = json.loads(capsys.readouterr().out)["claims"]
+    assert (inspected["claim_id"], inspected["status"]) == (cid, "current")
+
+
+def test_correction_path_matches_claim_scope(tmp_path: Path) -> None:
+    db, log = _base_db(tmp_path)
+    claims = {
+        "c-global": _claim("c-global", ClaimScope(kind="global"), claim_key="global.rule"),
+        "c-ticket": _claim("c-ticket", ClaimScope(kind="ticket", project_id=PROJECT_ID, ticket_id="12")),
+        "c-subsys": _claim("c-subsys", ClaimScope(kind="subsystem", project_id=PROJECT_ID, subsystem="dashboard")),
+        "c-initiv": _claim("c-initiv", ClaimScope(kind="initiative", project_id=PROJECT_ID, initiative_id="p07")),
+    }
+    _record_claims(db, *claims.values())
+
+    facts = _claim_facts(db, log, *claims)["facts"]
+    key = "policy.redaction.tickets"
+    assert [fact["correct"]["inspect"] for fact in facts] == [
+        _inspect_cmd("--repo", REPO, "--include-global", "--claim-key", "global.rule"),
+        _inspect_cmd("--project", PROJECT_ID, "--ticket", "12", "--claim-key", key),
+        _inspect_cmd("--project", PROJECT_ID, "--subsystem", "dashboard", "--claim-key", key),
+        _inspect_cmd("--project", PROJECT_ID, "--initiative", "p07", "--claim-key", key),
+    ]
+    assert [fact["provenance"]["scope"] for fact in facts] == ["global", "ticket", "subsystem", "initiative"]
+
+
+def test_snapshot_explains_supplied_guidance(tmp_path: Path) -> None:
+    db, log = _base_db(tmp_path)
+    anchor = f"{REPO}@{SHA}:factory.md#L70"
+    packet = _packet((_fact(anchor, "PRs target main", reason="trusted-fallback"),))
+    with sqlite3.connect(db) as connection:
+        add_job(connection, "j-guide", ticket_id="12", created_at=NOW - 100, detail=_role_detail(packet))
+
+    (fact,) = _tickets(db, log)[f"{REPO}#12"]["knowledge"]["jobs"][0]["facts"]
+    assert fact["kind"] == "guidance"
+    assert fact["status"] == "current"
+    assert fact["superseded_by"] is None
+    assert fact["reason"] == "trusted-fallback"
+    assert fact["provenance"] == {"kind": "guidance", **fact["ref"]}
+    assert fact["correct"] == {"via": "pull-request", "repo": REPO, "path": "factory.md", "line": 70}
+
+
+def test_superseded_claim_is_historical(tmp_path: Path) -> None:
+    db, log = _base_db(tmp_path)
+    scope = ClaimScope(kind="project", project_id=PROJECT_ID)
+    old_id = "tm-" + "1a" * 16
+    new_id = "supersede:" + "2b" * 16
+    claims = [
+        _claim(old_id, scope, state=ClaimState.SUPERSEDED, superseded_by=claim_id(new_id)),
+        _claim(new_id, scope, claim_key="policy.new", supersedes=(claim_id(old_id),)),
+        _claim("c-expired", scope, state=ClaimState.EXPIRED),
+        _claim("c-lapsed", scope, expires_at=datetime.fromtimestamp(NOW - 1, tz=timezone.utc)),
+        _claim("c-later", scope, expires_at=datetime.fromtimestamp(NOW + 3600, tz=timezone.utc)),
+        _claim("c-revoked", scope, state=ClaimState.REVOKED),
+        _claim("c-conflict", scope, state=ClaimState.CONFLICTING),
+    ]
+    _record_claims(db, *claims)
+
+    entry = _claim_facts(db, log, old_id, *(claim.claim_id for claim in claims[2:]), "c-missing")
+    assert old_id not in json.dumps(entry)
+    assert new_id not in json.dumps(entry)
+    historical, *others = entry["facts"]
+    assert historical["status"] == "historical"
+    assert historical["superseded_by"] == {"kind": "claim", "id_hash": hashlib.sha256(new_id.encode()).hexdigest()[:16]}
+    assert historical["snippet"] == f"Supplied {old_id[-6:]}"
+    assert historical["provenance"]["claim_key"] == "policy.redaction.tickets"
+    assert historical["correct"] is None
+    assert [(fact["status"], fact["correct"]) for fact in others] == [
+        ("expired", None),
+        ("expired", None),
+        ("current", others[2]["correct"]),
+        ("revoked", None),
+        ("conflicting", None),
+        ("unknown", None),
+    ]
+    assert others[2]["correct"] is not None
+    missing = others[-1]
+    assert missing["kind"] == "claim"
+    assert missing["provenance"] is None
+    assert missing["superseded_by"] is None
+
+
+def test_snapshot_drops_foreign_and_personal_claims_and_bounds_evidence(tmp_path: Path) -> None:
+    db, log = _base_db(tmp_path)
+    evidence = tuple(
+        ClaimEvidence(kind="commit", locator=f"https://github.com/{REPO}/commit/{i}", summary=f"e{i}")
+        for i in range(6)
+    )
+    claims = [
+        _claim("c-foreign", ClaimScope(kind="project", project_id=default_project_id(FOREIGN_REPO))),
+        _claim("c-personal", ClaimScope(kind="personal", owner_id="maxharris1")),
+        _claim("c-mine-personal", ClaimScope(kind="personal", project_id=PROJECT_ID, owner_id="maxharris1")),
+        _claim("c-bounded", ClaimScope(kind="project", project_id=PROJECT_ID), evidence=evidence),
+    ]
+    _record_claims(db, *claims)
+    packet = _packet(tuple(_fact(claim.claim_id, f"Supplied {claim.claim_id}") for claim in claims))
+    with sqlite3.connect(db) as connection:
+        add_job(connection, "j-claims", ticket_id="12", created_at=NOW - 100, detail=_role_detail(packet))
+        master_before = connection.execute("SELECT * FROM sqlite_master ORDER BY name").fetchall()
+    sha_before = hashlib.sha256(db.read_bytes()).hexdigest()
+
+    entry = _tickets(db, log)[f"{REPO}#12"]["knowledge"]["jobs"][0]
+
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == sha_before
+    with sqlite3.connect(db) as connection:
+        assert connection.execute("SELECT * FROM sqlite_master ORDER BY name").fetchall() == master_before
+    assert entry["foreign"] == 3
+    (fact,) = entry["facts"]
+    assert fact["snippet"] == "Supplied c-bounded"
+    assert [item["locator"] for item in fact["provenance"]["evidence"]] == [
+        {"repo": REPO, "path": f"commit/{i}"} for i in range(4)
+    ]
+    assert fact["provenance"]["more_evidence"] == 2
+
+
+def test_corrupt_claim_row_is_unknown(tmp_path: Path) -> None:
+    db, log = _base_db(tmp_path)
+    _record_claims(db, _claim("c-corrupt", ClaimScope(kind="project", project_id=PROJECT_ID)))
+    with sqlite3.connect(db) as connection:
+        connection.execute("UPDATE knowledge_claims SET evidence_json = '{not-json'")
+
+    (fact,) = _claim_facts(db, log, "c-corrupt")["facts"]
+    assert (fact["status"], fact["provenance"], fact["correct"]) == ("unknown", None, None)
