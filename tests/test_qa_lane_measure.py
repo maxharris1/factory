@@ -20,9 +20,10 @@ from typing import Any
 import pytest
 
 from lib import qa_capabilities as caps
-from lib import qa_fixture_db
+from lib import qa_exploration, qa_fixture_db
+from lib.brief.qa import Scenario as LaneScenario
 from lib.factory_md import QA_RUNNERS, QaConfig, QaLane, QaRunner
-from lib.qa_env_manifest import ClaimRequirement, ManifestOrigin
+from lib.qa_env_manifest import ClaimRequirement, ManifestOrigin, build_manifest, probe_job_for
 from lib.qa_fixture_db import FixtureRefused, LaneHandle, claim
 from lib.qa_lane_measure import (
     LaneBinding,
@@ -34,9 +35,10 @@ from lib.qa_lane_measure import (
     Stale,
     _parse_proc_stat_started,
     accept,
+    gate_exploration,
     measure,
 )
-from lib.qa_observations import DETAIL_CAP
+from lib.qa_observations import DETAIL_CAP, Observations
 from tests.test_qa_dashboard_lane import boot, ready_url
 
 REV_A = "a" * 40
@@ -1323,6 +1325,12 @@ def _lane_probes(lane: SimpleNamespace, **overrides: Any) -> LaneProbes:
     return LaneProbes(**{"open_page": _opener(_lane_page(lane.url)), **overrides})
 
 
+def _drift_row(handle: LaneHandle) -> None:
+    with sqlite3.connect(handle.db) as conn:
+        conn.execute("UPDATE feeder_items SET title = 'drift' WHERE rowid = (SELECT MIN(rowid) FROM feeder_items)")
+    conn.close()
+
+
 def test_local_lane_measures_each_capability(dashboard_lane: SimpleNamespace, env: dict[str, str]) -> None:
     lane = dashboard_lane
     binding, target, handle = lane.binding, lane.target, lane.handle
@@ -1366,9 +1374,7 @@ def test_local_lane_measures_each_capability(dashboard_lane: SimpleNamespace, en
             PROBE_ORDER
         ) - inapplicable
 
-    with sqlite3.connect(handle.db) as conn:
-        conn.execute("UPDATE feeder_items SET title = 'drift' WHERE rowid = (SELECT MIN(rowid) FROM feeder_items)")
-    conn.close()
+    _drift_row(handle)
     drifted = measure(binding, target, qa, probes=_lane_probes(lane))
     assert (_statuses(drifted)[caps.DATASTORE], _reasons(drifted)[caps.DATASTORE]) == (
         caps.UNAVAILABLE,
@@ -1379,6 +1385,119 @@ def test_local_lane_measures_each_capability(dashboard_lane: SimpleNamespace, en
     assert qa_fixture_db.aggregate(handle, env=env) == lane.baseline
     assert "qa_reset_probe" not in qa_fixture_db.tables(handle, env=env)
     assert _leftover_probe_files(lane.artifacts) == []
+
+
+EXPLORE = qa_exploration.config({"minutes": 2, "actions": 4, "fixtures": ["long-list"]})
+SCENARIOS = (LaneScenario("qa-1", "ac-3", ("Open the ticket list.",), "Tickets appear", "dashboard", ()),)
+EXPLORATION_QA = replace(_qa_config(profile="none"), fixtures_load="make seed")
+
+
+def test_gate_exploration_offers_on_healthy_lane(dashboard_lane: SimpleNamespace) -> None:
+    lane = dashboard_lane
+    measurement = measure(lane.binding, lane.target, EXPLORATION_QA, probes=_lane_probes(lane))
+    assert _statuses(measurement) == dict.fromkeys(PROBE_ORDER, caps.MEASURED)
+
+    result = gate_exploration(measurement, lane.binding, EXPLORE, SCENARIOS, EXPLORATION_QA, kind="head")
+
+    assert isinstance(result, qa_exploration.Offer)
+    assert result.reset == EXPLORATION_QA.fixtures_load
+    assert result.charters[0].environment == lane.binding.lane
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        pytest.param(caps.DATASTORE, id="stale-rows"),
+        pytest.param(caps.FIXTURES, id="ineffective-reset"),
+        pytest.param(caps.BROWSER, id="missing-browser"),
+        pytest.param(
+            caps.ARTIFACTS,
+            id="unwritable-artifacts",
+            marks=pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes"),
+        ),
+    ],
+)
+def test_gate_exploration_refuses_single_fault(dashboard_lane: SimpleNamespace, fault: str) -> None:
+    lane = dashboard_lane
+    probes = _lane_probes(lane)
+    if fault == caps.DATASTORE:
+        _drift_row(lane.handle)
+    elif fault == caps.FIXTURES:
+        probes = replace(probes, restore=_no_op)
+    elif fault == caps.BROWSER:
+        probes = replace(probes, open_page=_no_driver)
+    elif fault == caps.ARTIFACTS:
+        lane.artifacts.chmod(0o555)
+
+    measurement = measure(lane.binding, lane.target, EXPLORATION_QA, optional=(fault,), probes=probes)
+    expected = dict.fromkeys(PROBE_ORDER, caps.MEASURED)
+    expected[fault] = caps.UNAVAILABLE
+    assert _statuses(measurement) == expected
+    assert measurement.manifest is not None and measurement.manifest.parity
+    receipt = measurement.receipt()
+
+    result = gate_exploration(measurement, lane.binding, EXPLORE, SCENARIOS, EXPLORATION_QA, kind="head")
+
+    assert result == qa_exploration.Unavailable(f"{fault} unavailable: {_reasons(measurement)[fault]}")
+    assert measurement.receipt() == receipt
+    assert receipt["capabilities"][fault]["status"] == caps.UNAVAILABLE
+    assert {cap.name: cap.status for cap in measurement.manifest.capabilities} == expected
+
+
+def test_gate_exploration_config_flag_cannot_create_measurement(dashboard_lane: SimpleNamespace) -> None:
+    lane = dashboard_lane
+    binding = lane.binding
+    target = replace(lane.target, handle=None, browser=True)
+    qa = EXPLORATION_QA
+    missing = measure(binding, target, qa, probes=_lane_probes(lane, open_page=_no_driver))
+    assert _statuses(missing)[caps.BROWSER] == caps.UNAVAILABLE
+    assert _statuses(missing)[caps.FIXTURES] == caps.INAPPLICABLE
+    refused = gate_exploration(missing, binding, EXPLORE, SCENARIOS, qa, kind="head")
+    assert isinstance(refused, qa_exploration.Unavailable) and caps.BROWSER in refused.reason
+
+    measurement = measure(binding, target, qa, probes=_lane_probes(lane))
+    assert gate_exploration(measurement, binding, EXPLORE, SCENARIOS, qa, kind="head") == (
+        qa_exploration.Unavailable("fixture reset is not measured")
+    )
+    claimed = tuple(caps.Capability(name, caps.MEASURED) for name in PROBE_ORDER)
+    forged = build_manifest(
+        probe_job_for(binding.runner, qa, binding.lane, binding.run_id, browser=True),
+        Observations(claimed, (), (), True, ()),
+        (),
+        origin=binding.origin,
+    )
+    for manifest in (forged, None):
+        swapped = replace(measurement, manifest=manifest)
+        assert gate_exploration(swapped, binding, EXPLORE, SCENARIOS, qa, kind="head") == (
+            qa_exploration.Unavailable("manifest does not match the lane measurement")
+        )
+
+
+def test_gate_exploration_checks_binding_and_attempt(dashboard_lane: SimpleNamespace) -> None:
+    lane = dashboard_lane
+    binding = lane.binding
+    qa = EXPLORATION_QA
+    target = replace(lane.target, browser=False)
+    measurement = measure(binding, target, qa, probes=_lane_probes(lane))
+    assert _statuses(measurement)[caps.BROWSER] == caps.INAPPLICABLE
+    result = gate_exploration(measurement, binding, EXPLORE, SCENARIOS, qa, kind="head")
+    assert isinstance(result, qa_exploration.Offer)
+    assert gate_exploration(measurement, binding, EXPLORE, SCENARIOS, qa, kind="base") == (
+        qa_exploration.Unavailable("base lanes do not explore")
+    )
+
+    changed = replace(binding, owner=replace(binding.owner, started=binding.owner.started + 1))
+    assert gate_exploration(measurement, changed, EXPLORE, SCENARIOS, qa, kind="head") == (
+        qa_exploration.Unavailable("stale lane measurement (owner)")
+    )
+    assert gate_exploration(measurement, changed, None, SCENARIOS, qa, kind="head") == (
+        qa_exploration.Unavailable("not requested")
+    )
+    retry = replace(binding, attempt=2)
+    replacement = measure(retry, target, qa, probes=_lane_probes(lane))
+    assert gate_exploration(replacement, retry, EXPLORE, SCENARIOS, qa, kind="head") == (
+        qa_exploration.Unavailable("replacement lane does not repeat exploration")
+    )
 
 
 def test_local_lane_real_playwright_browser(dashboard_lane: SimpleNamespace) -> None:
