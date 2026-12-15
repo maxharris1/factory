@@ -87,6 +87,10 @@ def _buttons(panel_html: str) -> list[tuple[str, str]]:
     return [(a, _text(label)) for a, label in re.findall(r"<button([^>]*)>(.*?)</button>", rows, re.S)]
 
 
+def _any_control(panel_html: str) -> list[str]:
+    return re.findall(r"<(?:button|summary|textarea|input)\b[^>]*>", panel_html)
+
+
 @needs_node
 def test_waiting_sentence_is_clickable_and_opens_action_rows_with_no_card_grid(tmp_path: Path) -> None:
     snap = _held_snapshot(tmp_path)
@@ -113,13 +117,13 @@ def test_waiting_sentence_is_clickable_and_opens_action_rows_with_no_card_grid(t
 
 @needs_node
 def test_signed_out_shows_rows_and_no_buttons(tmp_path: Path) -> None:
-    snap = _held_snapshot(tmp_path)
+    snap = _with_factory_hold(_held_snapshot(tmp_path))
     out = _run_band(tmp_path, snap, _query(HELD_ADDRESS), [["click", {"cls": "tb-wait"}]],
                     api={"/api/session": {"status": 200, "body": {"signed_in": False}}})["html"]["storyview"]
     is_open, panel = _next_panel(out)
     whens = _row_whens(panel)
     assert is_open and whens and all(w.startswith("If ") for w in whens), whens
-    assert _buttons(panel) == []
+    assert _any_control(panel) == []
 
 
 @needs_node
@@ -218,24 +222,24 @@ def test_non_qa_awaiting_ok_requires_review_after_head_changed(tmp_path: Path) -
 
 @needs_node
 def test_not_approver_refusal_shows_message_and_drops_buttons(tmp_path: Path) -> None:
-    snap = _held_snapshot(tmp_path)
+    snap = _with_factory_hold(_held_snapshot(tmp_path))
     out = _run_band(tmp_path, snap, _query(HELD_ADDRESS),
                     [["click", {"cls": "tb-wait"}], ["click", {"button": "Close"}], ["settle", None]],
                     api={"/api/act": {"status": 403, "body": {"error": "not-approver"}}})
     _, panel = _next_panel(out["html"]["storyview"])
     assert "Only the factory's approver can act from the dashboard. Nothing was posted." in _text(panel)
-    assert _buttons(panel) == [] and _row_whens(panel)
+    assert _any_control(panel) == [] and _row_whens(panel)
 
 
 @needs_node
 def test_session_ended_refusal_signs_out_and_drops_buttons(tmp_path: Path) -> None:
-    snap = _held_snapshot(tmp_path)
+    snap = _with_factory_hold(_held_snapshot(tmp_path))
     out = _run_band(tmp_path, snap, _query(HELD_ADDRESS),
                     [["click", {"cls": "tb-wait"}], ["click", {"button": "Close"}], ["settle", None]],
                     api={"/api/act": {"status": 401, "body": {"error": "no-session"}}})
     _, panel = _next_panel(out["html"]["storyview"])
     assert "Your GitHub sign-in has ended." in _text(panel)
-    assert _buttons(panel) == [] and _row_whens(panel)
+    assert _any_control(panel) == [] and _row_whens(panel)
 
 
 @needs_node
@@ -281,9 +285,12 @@ def test_next_section_offers_the_same_controls_as_the_hero(
                     api={"/api/session": {"status": 200, "body": session},
                          "/api/label/state": {"status": 200, "body": {"on": False, "label": "factory:hold"}}})
     hero, band = _hero_and_band_controls(out["html"]["storyview"])
+    if not signed_in:
+        assert band == [] and _any_control(_next_panel(out["html"]["storyview"])[1]) == []
+        return
     assert band == hero
     assert f"Comment on PR #{ticket}…" in band and "Hold" in " ".join(band)
-    assert ("Stop this job" in band) == (stop and signed_in)
+    assert ("Stop this job" in band) == stop
 
 
 @needs_node
