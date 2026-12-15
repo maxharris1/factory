@@ -21,6 +21,7 @@ from lib.dispatch.constants import (
     CI_INFRA_BLOCKED_REASON,
     CI_SILENT_REASON,
     CI_STALE_REASON,
+    MAIN_FIX_PROOF_UNAVAILABLE,
     OK_COVERED_STATES,
     OK_WITHOUT_APPROVE,
     TERMINAL_STATES,
@@ -345,8 +346,14 @@ def write_workflow_state(
             (*key, CI_BASE_RED),
         )
         connection.execute(
-            "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?, ?)",
-            (*key, CI_SILENT_REASON, CI_INFRA_BLOCKED_REASON, CI_STALE_REASON),
+            "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?, ?, ?)",
+            (
+                *key,
+                CI_SILENT_REASON,
+                CI_INFRA_BLOCKED_REASON,
+                CI_STALE_REASON,
+                MAIN_FIX_PROOF_UNAVAILABLE,
+            ),
         )
     if state in TERMINAL_STATES or state in OK_COVERED_STATES:
         connection.execute(

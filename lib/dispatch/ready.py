@@ -7,6 +7,7 @@ import re
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,7 @@ from lib.dispatch.constants import (
     FIX_REPLAY_STATES,
     HARNESS_WORK,
     LOCAL_GATE_WAITING,
+    MAIN_FIX_PROOF_UNAVAILABLE,
     SHIP_ERROR_LIMIT,
     TERMINAL_STATES,
     UNANNOUNCED_AFTER_CAP,
@@ -305,6 +307,9 @@ class ReadyMixin:
             if fresh is not None:
                 head = _matching_head(reported_head, fresh.current_head)
             if head is None:
+                current = fresh.current_head if fresh is not None else ticket.current_head
+                if current is None or not self._has_main_fix_proof_row(ticket, current):
+                    self._clear_main_fix_proof_unavailable(ticket)
                 return True, "stale-ready-head"
             assert fresh is not None
             if _at_base(fresh, reported_head):
@@ -1279,6 +1284,84 @@ class ReadyMixin:
             return False
         return self._main_fix_proof_rows(ticket, ticket.factory.required_checks, result) is not None
 
+    def _has_main_fix_proof_row(self, ticket: TrackedTicket, head: str) -> bool:
+        with self._connect() as connection:
+            return (
+                connection.execute(
+                    """
+                    SELECT 1 FROM ci_fresh_runs
+                    WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
+                    """,
+                    (ticket.repo.lower(), ticket.ticket_id, head, MAIN_FIX_PROOF_TRIGGER),
+                ).fetchone()
+                is not None
+            )
+
+    def _expose_main_fix_proof_unavailable(
+        self, ticket: TrackedTicket, head: str, text: str
+    ) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        want = text[:SHIP_ERROR_LIMIT]
+        dedupe_key = f"t7:{_scope(ticket.repo, ticket.ticket_id)}:{MAIN_FIX_PROOF_UNAVAILABLE}:{head}"
+        with self._connect() as connection:
+            flag = connection.execute(
+                "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+            ).fetchone()
+            have_wake = (
+                connection.execute("SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)).fetchone()
+                is not None
+                or connection.execute(
+                    "SELECT 1 FROM skipped_wakes WHERE dedupe_key = ?", (dedupe_key,)
+                ).fetchone()
+                is not None
+            )
+        have_flag = flag["detail"] if flag is not None else None
+        if have_flag != want:
+
+            def work(connection: sqlite3.Connection) -> None:
+                connection.execute(
+                    "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                    (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+                )
+                self._flag_attention_once(
+                    connection, ticket.repo, ticket.ticket_id, MAIN_FIX_PROOF_UNAVAILABLE, want
+                )
+
+            bookkeeping_write(
+                self._connect, work, site="_expose_main_fix_proof_unavailable", ledger=self.lock_ledger
+            )
+        if not have_wake:
+            source = self._latest_trusted_comment(ticket)
+            self.wake_grok_once(
+                ticket,
+                reason=MAIN_FIX_PROOF_UNAVAILABLE,
+                head=head,
+                once_key=head,
+                source_comment_id=source.id if source is not None else "",
+                detail=self._project_wake_detail(ticket, want),
+            )
+
+    def _clear_main_fix_proof_unavailable(self, ticket: TrackedTicket) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self._connect() as connection:
+            flag = connection.execute(
+                "SELECT 1 FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+            ).fetchone()
+        if flag is None:
+            return
+
+        def work(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+            )
+
+        bookkeeping_write(
+            self._connect, work, site="_clear_main_fix_proof_unavailable", ledger=self.lock_ledger
+        )
+
     def _main_fix_proof(
         self, ticket: TrackedTicket, head: str, result: CIResult | None
     ) -> tuple[CIResult | None, tuple[CheckRow, ...] | None] | str:
@@ -1287,11 +1370,17 @@ class ReadyMixin:
             return result, None
         required = ticket.factory.required_checks
         if result is not None and result.status == "failure":
+            self._clear_main_fix_proof_unavailable(ticket)
             return result, None
         if result is None or not result.reported or not result.observation_complete:
+            if (result is None or not result.reported) and not self._has_main_fix_proof_row(
+                ticket, head
+            ):
+                self._clear_main_fix_proof_unavailable(ticket)
             return "ci-pending"
         verdict = ci_required(result, required)
         if verdict.status == "failure":
+            self._clear_main_fix_proof_unavailable(ticket)
             return verdict, None
         if verdict.status == "success":
             proof_rows = (
@@ -1299,6 +1388,7 @@ class ReadyMixin:
                 if result.status == "success"
                 else None
             )
+            self._clear_main_fix_proof_unavailable(ticket)
             if proof_rows is not None:
                 return result, proof_rows
             return "ci-pending"
@@ -1307,6 +1397,8 @@ class ReadyMixin:
         )
         if missing_globs:
             self._dispatch_main_fix_proof(ticket, head, branch, missing_globs)
+        else:
+            self._clear_main_fix_proof_unavailable(ticket)
         return "ci-pending"
 
     def _main_fix_proof_rows(
@@ -1329,16 +1421,38 @@ class ReadyMixin:
         with self._connect() as connection:
             existing = connection.execute(
                 """
-                SELECT 1 FROM ci_fresh_runs
+                SELECT outcome, run_ids, requested_at, detail FROM ci_fresh_runs
                 WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
                 """,
                 (*key, head, MAIN_FIX_PROOF_TRIGGER),
             ).fetchone()
-        if existing is not None or self.ci_proof_workflow is None or self.ci_dispatch is None:
+        if existing is not None:
+            outcome = str(existing["outcome"])
+            requested_at = float(existing["requested_at"])
+            if outcome in ("unavailable", "refused") or (
+                outcome in ("dispatching", "requested", "ambiguous", "moved")
+                and self.queue.now() - requested_at >= CI_SILENT_SECONDS
+            ):
+                text = _main_fix_proof_unavailable_detail(
+                    outcome,
+                    branch=branch,
+                    head=head,
+                    globs=globs,
+                    run_ids_raw=existing["run_ids"],
+                    requested_at=requested_at,
+                    detail=existing["detail"],
+                )
+                self._expose_main_fix_proof_unavailable(ticket, head, text)
+            else:
+                self._clear_main_fix_proof_unavailable(ticket)
+            return
+        if self.ci_proof_workflow is None or self.ci_dispatch is None:
+            self._clear_main_fix_proof_unavailable(ticket)
             return
         base_branch = ticket.pr_base or ticket.factory.base_branch
         base = self._base_checks_for(ticket.repo, base_branch)
         if base is None:
+            self._clear_main_fix_proof_unavailable(ticket)
             return
         matching_run_ids = list(
             dict.fromkeys(
@@ -1362,6 +1476,7 @@ class ReadyMixin:
                                 f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
                                 f"workflow lookup failed ({_safe_refusal(exc)[0]}); will retry"
                             )
+                        self._clear_main_fix_proof_unavailable(ticket)
                         return
                     unavailable_detail = _safe_refusal(exc)[0]
                     break
@@ -1369,6 +1484,8 @@ class ReadyMixin:
             if unavailable_detail is None and len(workflows) != 1:
                 unavailable_detail = f"expected 1 proof workflow, got {len(workflows)}"
         if unavailable_detail is not None:
+            requested_at = self.queue.now()
+            run_ids_raw = json.dumps(matching_run_ids)
             with self._connect() as connection:
                 connection.execute(
                     """
@@ -1380,8 +1497,8 @@ class ReadyMixin:
                         *key,
                         head,
                         MAIN_FIX_PROOF_TRIGGER,
-                        json.dumps(matching_run_ids),
-                        self.queue.now(),
+                        run_ids_raw,
+                        requested_at,
                         unavailable_detail,
                     ),
                 )
@@ -1390,9 +1507,20 @@ class ReadyMixin:
                     f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
                     f"unavailable ({unavailable_detail}); holding pending"
                 )
+            text = _main_fix_proof_unavailable_detail(
+                "unavailable",
+                branch=branch,
+                head=head,
+                globs=globs,
+                run_ids_raw=run_ids_raw,
+                requested_at=requested_at,
+                detail=unavailable_detail,
+            )
+            self._expose_main_fix_proof_unavailable(ticket, head, text)
             return
         [(workflow_id, workflow_path)] = workflows.items()
         payload = json.dumps({"path": workflow_path, "workflow_id": workflow_id}, sort_keys=True)
+        requested_at = self.queue.now()
         with self._connect() as connection:
             inserted = connection.execute(
                 """
@@ -1400,7 +1528,7 @@ class ReadyMixin:
                     (repo, ticket_id, head, trigger, outcome, run_ids, requested_at, detail)
                 VALUES (?, ?, ?, ?, 'dispatching', ?, ?, NULL)
                 """,
-                (*key, head, MAIN_FIX_PROOF_TRIGGER, payload, self.queue.now()),
+                (*key, head, MAIN_FIX_PROOF_TRIGGER, payload, requested_at),
             ).rowcount
         if not inserted:
             return
@@ -1433,6 +1561,7 @@ class ReadyMixin:
                     f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
                     f"pre-dispatch read failed ({detail}); will retry"
                 )
+            self._clear_main_fix_proof_unavailable(ticket)
             return
         with self._connect() as connection:
             connection.execute(
@@ -1449,6 +1578,19 @@ class ReadyMixin:
                 f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
                 f"workflow {workflow_id} ({workflow_path}) on {branch}: {outcome}{suffix}"
             )
+        if outcome == "refused":
+            text = _main_fix_proof_unavailable_detail(
+                outcome,
+                branch=branch,
+                head=head,
+                globs=globs,
+                run_ids_raw=payload,
+                requested_at=requested_at,
+                detail=detail,
+            )
+            self._expose_main_fix_proof_unavailable(ticket, head, text)
+        else:
+            self._clear_main_fix_proof_unavailable(ticket)
 
     def _post_main_fix_proof_evidence(
         self, ticket: TrackedTicket, head: str, proof_rows: tuple[CheckRow, ...]
@@ -2998,3 +3140,76 @@ def _main_fix_proof_comment(
                 link = "-"
             lines.append(f"| `{row.name}` | {conclusion} | {link} |")
     return "\n".join(lines), marker
+
+
+def _bounded_action_message(prefix: str, reason: str, action: str) -> str:
+    suffix = f"; {action}"
+    full = f"{prefix}{reason}{suffix}"
+    if len(full) <= SHIP_ERROR_LIMIT:
+        return full
+    available = SHIP_ERROR_LIMIT - len(prefix) - len(suffix)
+    if available >= 4:
+        return f"{prefix}{reason[: available - 3].rstrip()}...{suffix}"
+    if available > 0:
+        return f"{prefix}{reason[:available]}{suffix}"
+    prefix_budget = SHIP_ERROR_LIMIT - len(suffix)
+    if prefix_budget > 0:
+        return f"{prefix[:prefix_budget].rstrip(': ')}{suffix}"
+    return action[:SHIP_ERROR_LIMIT]
+
+
+def _proof_workflow_label(run_ids_raw: str | None) -> str:
+    if run_ids_raw:
+        try:
+            parsed = json.loads(run_ids_raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            path = parsed.get("path")
+            if isinstance(path, str) and path.strip():
+                return path.strip()
+            workflow_id = parsed.get("workflow_id")
+            if workflow_id is not None and not isinstance(workflow_id, bool):
+                return f"workflow {workflow_id}"
+    return "proof workflow"
+
+
+def _main_fix_proof_unavailable_detail(
+    outcome: str,
+    *,
+    branch: str,
+    head: str,
+    globs: tuple[str, ...],
+    run_ids_raw: str | None,
+    requested_at: float,
+    detail: str | None,
+) -> str:
+    short_head = head[:12]
+    clean_detail = " ".join((detail or "").split())
+    if outcome == "unavailable":
+        globs_text = ", ".join(globs) if globs else "required"
+        return _bounded_action_message(
+            f"main-fix proof unavailable for {short_head} ({branch}): ",
+            clean_detail or "workflow unavailable",
+            f"fix {globs_text} workflow on base or push a new head",
+        )
+    workflow = _proof_workflow_label(run_ids_raw)
+    action = f"dispatch {workflow} on {branch} by hand, or push a new head"
+    if outcome == "refused":
+        return _bounded_action_message(
+            f"main-fix proof refused for {short_head}: ",
+            clean_detail or "dispatch refused",
+            action,
+        )
+    timestamp = datetime.fromtimestamp(float(requested_at), tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    mins = max(1, int(CI_SILENT_SECONDS // 60))
+    reason = f"no required checks after {mins}m"
+    if clean_detail:
+        reason = f"{reason} ({clean_detail})"
+    return _bounded_action_message(
+        f"main-fix proof {outcome} at {timestamp} for {short_head}: ",
+        reason,
+        action,
+    )

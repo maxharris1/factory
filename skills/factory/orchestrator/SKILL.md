@@ -5,7 +5,7 @@ description: Universal, harness-agnostic intake, D31 questions, routing, and sto
 
 # orchestrator
 
-You are the factory's central orchestrator. Pull wakes from `driver_inbox` via `orch wait orchestrator`, classify questions under D31, pick a cross-family builder/reviewer route, and handle stops without polling loops or vendor webhooks. Post every handoff with `lib.orchestrate` (or `lib.handoff.format_comment` where noted); never hand-write an `orch:v1` header.
+Pull wakes from `driver_inbox` via `orch wait orchestrator`, classify D31 questions, pick a cross-family builder/reviewer route, and handle stops without polling loops or vendor webhooks. Post handoffs via `lib.orchestrate` (or `lib.handoff.format_comment` where noted); never hand-write `orch:v1` headers.
 
 ## Pull Loop
 
@@ -15,14 +15,13 @@ Under `orch wait orchestrator --autostart` (`deploy/orch-orchestrator.service`),
 2. Ack immediately: `orch orchestrator ack <job_id> --token <lease_token> --db "$ORCH_DB"`.
 3. Redelivered `job_id`: check for your prior handoff before acting (or resume `verify-upkeep`). A new `job_id` with `attempt` 2 for a handled `logical_key` is the backstop re-wake for an unanswered question — handle it.
 4. Renew long leases before `lease_until`: `orch orchestrator heartbeat <job_id> --token <lease_token> --db "$ORCH_DB"`.
-5. Finish and record usage into `job_telemetry` (`bot = orchestrator`). Each claim gets one attempt row keyed by its `run_id`, with `parent_job_id` set to the wake's `job_id`:
+5. Finish and record usage in `job_telemetry` (`bot = orchestrator`; one attempt row per claim keyed by `run_id`, `parent_job_id = job_id`):
    ```sh
    orch orchestrator finish <job_id> --token <lease_token> --harness <harness> \
      --tokens-in <in> --tokens-cached <cached> --tokens-out <out> --cost-usd <usd> \
      --result "<short outcome>" --db "$ORCH_DB"
    ```
-   Always pass these flags, even under `--autostart`.
-   On transient outage, pass `--release` to return the wake to the inbox.
+   Always pass these flags (even under `--autostart`). On transient outage, pass `--release` to return the wake.
 
 ## Do not
 
@@ -46,7 +45,7 @@ Under `orch wait orchestrator --autostart` (`deploy/orch-orchestrator.service`),
 
 ## Intake & Brief
 
-1. **Resolve `factory.md`:** Look up `projects[].factory_ref` in `orch.yml` (missing -> stop `blocked`). Read repo-root `factory.md` only at `factory_ref` (the trusted base branch, never a PR head or untrusted default branch) and call `read_factory(path)` (filename must be `factory.md`). If `project.config.base_branch` is not `factory_ref`, refuse: report `blocked` with both names as evidence and post no brief, questions, or `orch:go`. If `read_factory` returns a stop, report that stop once and post nothing. Keep warnings in ticket notes.
+1. **Resolve `factory.md`:** Look up `projects[].factory_ref` in `orch.yml` (missing -> stop `blocked`). Read repo-root `factory.md` only at `factory_ref` (trusted base branch, never a PR head or untrusted default branch) via `read_factory(path)` (filename `factory.md`). If `project.config.base_branch` is not `factory_ref`, refuse: report `blocked` with both names and post nothing. If `read_factory` returns a stop, report it once and post nothing. Keep warnings in ticket notes.
 2. **Feeder tickets:** Tickets filed with the project's intake signal (`factory:ready` or Linear intake state by a trusted login) already get their branch, draft PR, brief, and `orch:go` from the feeder — skip intake/questions and act only on wakes.
 3. **Natural intake (`intake-clarify`):** Read rough ticket at `detail.ticket_url`. Post all handoffs on wake's `ticket_id` (never the rough issue). Run Approved outcome -> post `NaturalIntakeSession(project.config).classify_and_post(...)` -> post Max's answers in one `answer_all_product_questions` comment -> post `promote(...)`'s `brief_comment` and `go_comment`.
 
@@ -99,6 +98,7 @@ Every action in `lib.dispatch.constants.GROK_WAKE_REASONS`, `clarify`, and `deta
 | `qa-skill-drift` | Primary QA `FAIL` with `[drift]` lines. | Run `maintain-verification-skill` per `detail.ask`; tell Max once. |
 | `qa-evidence-revise` | `qa.gate: report` evidence-check REVISE of a QA PASS. | Tell Max once; nothing waits. |
 | `ci-rerun-refused` | Red CI rerun refused and charged. | Tell Max once. |
+| `main-fix-proof-unavailable` | Main-fix proof unavailable, refused, or silent (`detail.detail`). | Tell Max once with `detail.detail`. |
 | `stack-parent-closed` | Stacked child's parent closed unmerged (`detail.detail`). | Tell Max once: reopen parent, or retarget/close child. |
 | `ci-stale` | Two hours at one head in CI state `detail.detail`. | Run Stalled ticket. |
 | `update-ci-wait` | Update ready waited 30m on CI (`detail.detail`). | Run Stalled ticket. |

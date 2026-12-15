@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,8 @@ from lib.dispatch.constants import (
     CI_INFRA_WAIT_SECONDS,
     CI_SILENT_REASON,
     CI_SILENT_SECONDS,
+    MAIN_FIX_PROOF_UNAVAILABLE,
+    SHIP_ERROR_LIMIT,
 )
 from lib.dispatch.types import BaseCheck, RunJob, ci_on_base
 from lib.dispatcher import CIResult, Dispatcher, TicketRef
@@ -1868,3 +1871,428 @@ def test_main_repair_multi_run_evidence_unannounced_rerun_and_non_fraction_group
     assert f"https://github.com/{FACTORY_REPO}/actions/runs/100" in m_notice
     assert f"https://github.com/{FACTORY_REPO}/actions/runs/201" in m_notice
     assert f"https://github.com/{FACTORY_REPO}/actions/runs/200" not in m_notice
+
+
+def _setup_main_repair_board(
+    path: Path, *, head: str = HEAD, outcome: str = "requested"
+) -> tuple[RerunBoard, PR, list[tuple[str, int, str, str]]]:
+    board = RerunBoard(path)
+    board.factory = replace(board.factory, start_before_ci=True, required_checks=("test (*)",))
+    pr = board.open("42", head, repo=FACTORY_REPO)
+    board.go(pr, "go")
+    board.poll()
+    board.finish("claude")
+    feed_main_fix(board, path, repo=FACTORY_REPO, ticket_id="42", issue=900)
+    dispatches = _wire_proof_dispatch(board, outcome=outcome)
+    return board, pr, dispatches
+
+
+def _restarted_dispatcher(board: RerunBoard) -> Dispatcher:
+    return Dispatcher(
+        board.queue.path,
+        board.queue,
+        trusted_logins=TRUSTED_LOGINS,
+        review_actions=board.actions,
+        grok_delivery=FakeGrokDelivery(),
+        feeder=board.dispatcher.feeder,
+        ci_base_checks=board.base_checks,
+        ci_proof_workflow=board.dispatcher.ci_proof_workflow,
+        ci_dispatch=board.dispatcher.ci_dispatch,
+    )
+
+
+def test_main_repair_proof_survives_restart_in_flight_ambiguity_and_head_change(
+    tmp_path: Path,
+) -> None:
+    reason = MAIN_FIX_PROOF_UNAVAILABLE
+
+    d_board, d_pr, d_dispatches = _setup_main_repair_board(tmp_path / "dispatching")
+    dispatched_at = d_board.now[0]
+    dispatched_iso = datetime.fromtimestamp(dispatched_at, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with d_board.queue.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO ci_fresh_runs
+                (repo, ticket_id, head, trigger, outcome, run_ids, requested_at, detail)
+            VALUES (?, ?, ?, 'main-fix-proof', 'dispatching', ?, ?, NULL)
+            """,
+            (
+                FACTORY_REPO.lower(),
+                "42",
+                d_pr.head,
+                json.dumps({"path": ".github/workflows/main.yml", "workflow_id": 555}, sort_keys=True),
+                dispatched_at,
+            ),
+        )
+    routine_checks, routine_workflows = _routine_pr_checks(repo=FACTORY_REPO, head=d_pr.head)
+    d_pr.ci[d_pr.head], _ = _poll_ci(d_board.queue.path, routine_checks, routine_workflows, head=d_pr.head)
+    d_ready = d_board.ready(d_pr, d_pr.head)
+    d_board.poll()
+    d_board.now[0] = dispatched_at + CI_SILENT_SECONDS - 1
+    _restarted_dispatcher(d_board).process(d_board.snapshot(d_pr))
+
+    assert d_dispatches == []
+    assert d_board.attention(reason) == []
+    assert d_board.jobs(reason) == []
+    assert d_board.outcome(d_ready) is None
+    assert d_board.jobs("review") == []
+
+    d_board.now[0] = dispatched_at + CI_SILENT_SECONDS
+    d_board.poll()
+    d_board.poll()
+    _restarted_dispatcher(d_board).process(d_board.snapshot(d_pr))
+
+    assert d_dispatches == []
+    [d_flag] = d_board.attention(reason)
+    assert len(d_flag) <= SHIP_ERROR_LIMIT
+    for token in (
+        "dispatching",
+        dispatched_iso,
+        d_pr.head[:12],
+        ".github/workflows/main.yml",
+        "factory/issue-900",
+        "10m",
+        "dispatch .github/workflows/main.yml on factory/issue-900 by hand, or push a new head",
+    ):
+        assert token in d_flag
+    [d_wake] = d_board.jobs(reason)
+    assert d_wake["head"] == d_pr.head
+    assert json.loads(d_wake["detail"])["detail"] == d_flag
+
+    a_board, a_pr, a_dispatches = _setup_main_repair_board(tmp_path / "ambiguous", outcome="ambiguous")
+    a_checks, a_wf = _routine_pr_checks(repo=FACTORY_REPO, head=a_pr.head)
+    a_pr.ci[a_pr.head], _ = _poll_ci(a_board.queue.path, a_checks, a_wf, head=a_pr.head)
+    a_ready = a_board.ready(a_pr, a_pr.head)
+    a_board.poll()
+    with a_board.queue.connect() as connection:
+        ambiguous_at = float(
+            connection.execute(
+                "SELECT requested_at FROM ci_fresh_runs WHERE trigger = 'main-fix-proof' AND head = ?",
+                (a_pr.head,),
+            ).fetchone()["requested_at"]
+        )
+    ambiguous_iso = datetime.fromtimestamp(ambiguous_at, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    a_board.now[0] = ambiguous_at + CI_SILENT_SECONDS - 60
+    a_board.poll()
+
+    assert a_dispatches == [(FACTORY_REPO, 555, "factory/issue-900", a_pr.head)]
+    assert a_board.attention(reason) == []
+    assert a_board.jobs(reason) == []
+
+    a_board.now[0] = ambiguous_at + CI_SILENT_SECONDS
+    a_board.poll()
+    a_board.poll()
+
+    assert a_dispatches == [(FACTORY_REPO, 555, "factory/issue-900", a_pr.head)]
+    [a_flag] = a_board.attention(reason)
+    assert len(a_flag) <= SHIP_ERROR_LIMIT
+    for token in (
+        "ambiguous",
+        ambiguous_iso,
+        a_pr.head[:12],
+        ".github/workflows/main.yml",
+        "factory/issue-900",
+        "10m",
+        "dispatch .github/workflows/main.yml on factory/issue-900 by hand, or push a new head",
+    ):
+        assert token in a_flag
+    [a_wake] = a_board.jobs(reason)
+    assert a_wake["head"] == a_pr.head
+
+    a_pr.ci[a_pr.head] = CIResult("pending", reported=True, observation_complete=False)
+    a_board.poll()
+    assert a_board.attention(reason) == [a_flag]
+
+    run_checks, run_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=a_pr.head, running_shards=(8,))
+    a_pr.ci[a_pr.head], _ = _poll_ci(a_board.queue.path, run_checks, run_wf, head=a_pr.head)
+    a_board.poll()
+    assert a_board.attention(reason) == []
+    assert a_dispatches == [(FACTORY_REPO, 555, "factory/issue-900", a_pr.head)]
+    assert a_board.jobs("review") == []
+
+    green_checks, green_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=a_pr.head, run_id=200)
+    a_pr.ci[a_pr.head], _ = _poll_ci(a_board.queue.path, green_checks, green_wf, head=a_pr.head)
+    a_board.poll()
+    assert a_board.attention(reason) == []
+    assert a_dispatches == [(FACTORY_REPO, 555, "factory/issue-900", a_pr.head)]
+    assert a_board.outcome(a_ready) == "queued-review"
+    assert len(a_board.actions.notices) == 1
+    assert [job["head"] for job in a_board.jobs("review")] == [a_pr.head]
+
+    g_board, g_pr, g_dispatches = _setup_main_repair_board(tmp_path / "preexisting-green")
+    g_checks, g_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=g_pr.head, run_id=300)
+    g_pr.ci[g_pr.head], _ = _poll_ci(g_board.queue.path, g_checks, g_wf, head=g_pr.head)
+    g_ready = g_board.ready(g_pr, g_pr.head)
+    g_board.poll()
+    assert g_dispatches == []
+    assert g_board.outcome(g_ready) == "queued-review"
+    assert len(g_board.actions.notices) == 1
+    assert f"https://github.com/{FACTORY_REPO}/actions/runs/300" in g_board.actions.notices[0]
+
+    inf_board, inf_pr, inf_dispatches = _setup_main_repair_board(tmp_path / "preexisting-inflight")
+    inf_run_checks, inf_run_wf = _dispatched_shard_pages(
+        repo=FACTORY_REPO, head=inf_pr.head, running_shards=(8,), run_id=301
+    )
+    inf_pr.ci[inf_pr.head], _ = _poll_ci(inf_board.queue.path, inf_run_checks, inf_run_wf, head=inf_pr.head)
+    inf_ready = inf_board.ready(inf_pr, inf_pr.head)
+    inf_board.poll()
+    assert inf_dispatches == []
+    assert inf_board.outcome(inf_ready) is None
+    assert inf_board.jobs("review") == []
+
+    inf_done_checks, inf_done_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=inf_pr.head, run_id=301)
+    inf_pr.ci[inf_pr.head], _ = _poll_ci(inf_board.queue.path, inf_done_checks, inf_done_wf, head=inf_pr.head)
+    inf_board.poll()
+    assert inf_dispatches == []
+    assert inf_board.outcome(inf_ready) == "queued-review"
+    assert len(inf_board.actions.notices) == 1
+    assert f"https://github.com/{FACTORY_REPO}/actions/runs/301" in inf_board.actions.notices[0]
+
+    h_board, h_pr, h_dispatches = _setup_main_repair_board(tmp_path / "head-change", outcome="ambiguous")
+    head_a = h_pr.head
+    ha_checks, ha_wf = _routine_pr_checks(repo=FACTORY_REPO, head=head_a)
+    h_pr.ci[head_a], _ = _poll_ci(h_board.queue.path, ha_checks, ha_wf, head=head_a)
+    ready_a = h_board.ready(h_pr, head_a)
+    h_board.poll()
+    h_board.now[0] += CI_SILENT_SECONDS
+    h_board.poll()
+    assert len(h_board.attention(reason)) == 1
+    assert head_a[:12] in h_board.attention(reason)[0]
+    assert len(h_board.jobs(reason)) == 1
+
+    head_b = sha(2)
+    h_pr.head = head_b
+    h_pr.ci[head_b] = CIResult("pending", reported=False)
+    ha_green_checks, ha_green_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=head_a, run_id=400)
+    h_pr.ci[head_a], _ = _poll_ci(h_board.queue.path, ha_green_checks, ha_green_wf, head=head_a)
+    h_board.poll()
+    assert h_board.outcome(ready_a) == "stale-ready-head"
+    assert h_board.attention(reason) == []
+    assert h_board.jobs("review") == []
+
+    hb_checks, hb_wf = _routine_pr_checks(repo=FACTORY_REPO, head=head_b)
+    h_pr.ci[head_b], _ = _poll_ci(h_board.queue.path, hb_checks, hb_wf, head=head_b)
+    ready_b = h_board.ready(h_pr, head_b, "ready-b")
+    h_board.poll()
+    h_board.poll()
+    assert h_dispatches == [
+        (FACTORY_REPO, 555, "factory/issue-900", head_a),
+        (FACTORY_REPO, 555, "factory/issue-900", head_b),
+    ]
+    assert h_board.outcome(ready_b) is None
+    assert h_board.jobs("review") == []
+    assert h_board.actions.notices == []
+
+    hb_green_checks, hb_green_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=head_b, run_id=401)
+    h_pr.ci[head_b], _ = _poll_ci(h_board.queue.path, hb_green_checks, hb_green_wf, head=head_b)
+    h_board.poll()
+    assert h_board.outcome(ready_b) == "queued-review"
+    assert [job["head"] for job in h_board.jobs("review")] == [head_b]
+    assert len(h_board.actions.notices) == 1
+    assert head_b in h_board.actions.notices[0]
+    assert head_a not in h_board.actions.notices[0]
+
+
+def test_main_repair_bad_results_cannot_satisfy_and_unavailable_exposes_one_reason(
+    tmp_path: Path,
+) -> None:
+    reason = MAIN_FIX_PROOF_UNAVAILABLE
+
+    s_board, s_pr, _ = _setup_main_repair_board(tmp_path / "superseded")
+    run_200_green, wf_200 = _dispatched_shard_pages(repo=FACTORY_REPO, head=s_pr.head, run_id=200)
+    run_201_partial = [
+        _repo_check_run(300 + shard, f"test ({shard}/8)", "success", "2026-11-25T01:45:00Z", 201, head=s_pr.head)
+        for shard in range(1, 7)
+    ]
+    wf_201 = [*wf_200, wf_run(201, "workflow_dispatch", ".github/workflows/main.yml", "2026-11-25T01:44:55Z")]
+    s_pr.ci[s_pr.head], _ = _poll_ci(s_board.queue.path, [*run_200_green, *run_201_partial], wf_201, head=s_pr.head)
+    s_ready = s_board.ready(s_pr, s_pr.head)
+    s_board.poll()
+    assert s_board.outcome(s_ready) is None
+    assert s_board.jobs("review") == []
+    assert s_board.actions.notices == []
+
+    run_201_skipped = [
+        *run_201_partial,
+        _repo_check_run(307, "test (7/8)", "success", "2026-11-25T01:45:00Z", 201, head=s_pr.head),
+        _repo_check_run(308, "test (8/8)", "skipped", "2026-11-25T01:45:00Z", 201, head=s_pr.head),
+    ]
+    s_pr.ci[s_pr.head], _ = _poll_ci(s_board.queue.path, [*run_200_green, *run_201_skipped], wf_201, head=s_pr.head)
+    s_board.poll()
+    assert s_board.outcome(s_ready) is None
+    assert s_board.jobs("review") == []
+    assert s_board.actions.notices == []
+
+    for case_name, include_prior_green in (("cancelled-alone", False), ("cancelled-superseding-green", True)):
+        c_board, c_pr, _ = _setup_main_repair_board(tmp_path / case_name)
+        prior_rows, prior_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=c_pr.head, run_id=200)
+        if include_prior_green:
+            target_run = 201
+            cancelled_rows = [
+                *prior_rows,
+                *(
+                    _repo_check_run(
+                        300 + shard,
+                        f"test ({shard}/8)",
+                        "cancelled" if shard == 8 else "success",
+                        "2026-11-25T01:45:00Z",
+                        201,
+                        head=c_pr.head,
+                    )
+                    for shard in range(1, 9)
+                ),
+            ]
+            cancelled_wf = [
+                *prior_wf,
+                wf_run(201, "workflow_dispatch", ".github/workflows/main.yml", "2026-11-25T01:44:55Z"),
+            ]
+        else:
+            target_run = 200
+            cancelled_rows = list(prior_rows)
+            cancelled_rows[-1] = _repo_check_run(
+                208, "test (8/8)", "cancelled", "2026-11-25T01:40:00Z", 200, head=c_pr.head
+            )
+            cancelled_wf = prior_wf
+        c_pr.ci[c_pr.head], _ = _poll_ci(c_board.queue.path, cancelled_rows, cancelled_wf, head=c_pr.head)
+        c_ready = c_board.ready(c_pr, c_pr.head)
+        c_board.poll()
+        assert c_board.outcome(c_ready) is None
+        assert c_board.reruns == [(FACTORY_REPO, str(target_run))]
+        assert c_board.jobs("review") == []
+        assert c_board.actions.notices == []
+
+        rerun_rows = list(cancelled_rows)
+        rerun_rows[-1] = _repo_check_run(
+            target_run * 10 + 8, "test (8/8)", "cancelled", "2026-11-25T01:50:00Z", target_run, head=c_pr.head
+        )
+        c_pr.ci[c_pr.head], _ = _poll_ci(c_board.queue.path, rerun_rows, cancelled_wf, head=c_pr.head)
+        c_board.poll()
+        assert c_board.outcome(c_ready) == "queued-ci-fix"
+        assert c_board.jobs("review") == []
+        assert c_board.actions.notices == []
+
+    w_board, w_pr, _ = _setup_main_repair_board(tmp_path / "wrong-head")
+    wrong_head = sha(7)
+    wrong_checks, wrong_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=wrong_head, run_id=250)
+    w_pr.ci[wrong_head], _ = _poll_ci(w_board.queue.path, wrong_checks, wrong_wf, head=wrong_head)
+    absent_checks, absent_wf = _routine_pr_checks(repo=FACTORY_REPO, head=w_pr.head)
+    w_pr.ci[w_pr.head], _ = _poll_ci(w_board.queue.path, absent_checks, absent_wf, head=w_pr.head)
+    w_ready = w_board.ready(w_pr, w_pr.head)
+    w_board.poll()
+    assert w_board.outcome(w_ready) is None
+    assert w_board.jobs("review") == []
+    assert w_board.actions.notices == []
+
+    partial_checks, partial_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=w_pr.head, run_id=251)
+    w_pr.ci[w_pr.head], _ = _poll_ci(w_board.queue.path, partial_checks[:-2], partial_wf, head=w_pr.head)
+    w_board.poll()
+    assert w_board.outcome(w_ready) is None
+    assert w_board.jobs("review") == []
+    assert w_board.actions.notices == []
+
+    fixture_path = (
+        Path(__file__).resolve().parent
+        / "fixtures"
+        / "github"
+        / "gh-transcripts"
+        / "dispatch-422-no-trigger.json"
+    )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    r_board, r_pr, _ = _setup_main_repair_board(tmp_path / "refused-422")
+    post_calls: list[list[str]] = []
+
+    def fake_refused_gh(argv, timeout):
+        del timeout
+        if any("/git/ref/heads/factory/issue-900" in part for part in argv):
+            return GhResult(
+                0,
+                json.dumps({"ref": "refs/heads/factory/issue-900", "object": {"type": "commit", "sha": r_pr.head}}),
+                "",
+            )
+        if any("/actions/workflows/555/dispatches" in part for part in argv):
+            post_calls.append(list(argv))
+            return GhResult(fixture["returncode"], fixture["stdout"], fixture["stderr"])
+        raise AssertionError(f"unexpected gh call: {argv}")
+
+    r_board.dispatcher.ci_dispatch = GitHubReviewActions(runner=fake_refused_gh).dispatch_workflow
+    r_checks, r_wf = _routine_pr_checks(repo=FACTORY_REPO, head=r_pr.head)
+    r_pr.ci[r_pr.head], _ = _poll_ci(r_board.queue.path, r_checks, r_wf, head=r_pr.head)
+    r_ready = r_board.ready(r_pr, r_pr.head)
+    r_board.poll()
+    r_board.poll()
+    _restarted_dispatcher(r_board).process(r_board.snapshot(r_pr))
+
+    assert len(post_calls) == 1
+    assert r_board.outcome(r_ready) is None
+    assert r_board.jobs("review") == []
+    assert r_board.actions.notices == []
+    [r_flag] = r_board.attention(reason)
+    assert len(r_flag) <= SHIP_ERROR_LIMIT
+    for token in (
+        "refused",
+        r_pr.head[:12],
+        "422",
+        "workflow_dispatch",
+        ".github/workflows/main.yml",
+        "factory/issue-900",
+        "dispatch .github/workflows/main.yml on factory/issue-900 by hand, or push a new head",
+    ):
+        assert token in r_flag
+    [r_wake] = r_board.jobs(reason)
+    assert r_wake["head"] == r_pr.head
+    assert json.loads(r_wake["detail"])["detail"] == r_flag
+
+    r_pr.closed = True
+    r_board.poll()
+    assert r_board.attention(reason) == []
+
+    for unavail_case, expected_why in (
+        ("zero-workflows", "no main run matching test (*)"),
+        ("two-workflows", "expected 1 proof workflow, got 2"),
+        ("lookup-404", "HTTP 404"),
+    ):
+        u_board, u_pr, u_dispatches = _setup_main_repair_board(tmp_path / unavail_case)
+        lookups: list[str] = []
+        if unavail_case == "zero-workflows":
+            u_board.base = {}
+        elif unavail_case == "two-workflows":
+            u_board.base = {
+                "test (1/8)": BaseCheck("test (1/8)", "success", "900", "9001", sha(9)),
+                "test (2/8)": BaseCheck("test (2/8)", "failure", "901", "9002", sha(9)),
+            }
+            u_board.dispatcher.ci_proof_workflow = lambda repo, run_id: (
+                (555, ".github/workflows/main.yml") if run_id == "900" else (556, ".github/workflows/other.yml")
+            )
+        elif unavail_case == "lookup-404":
+            def missing_workflow(repo: str, run_id: str) -> tuple[int, str]:
+                lookups.append(run_id)
+                raise GitHubAdapterError("not found", http_status=404)
+
+            u_board.dispatcher.ci_proof_workflow = missing_workflow
+
+        u_checks, u_wf = _routine_pr_checks(repo=FACTORY_REPO, head=u_pr.head)
+        u_pr.ci[u_pr.head], _ = _poll_ci(u_board.queue.path, u_checks, u_wf, head=u_pr.head)
+        u_ready = u_board.ready(u_pr, u_pr.head)
+        u_board.poll()
+        u_board.poll()
+        _restarted_dispatcher(u_board).process(u_board.snapshot(u_pr))
+
+        assert u_dispatches == []
+        if unavail_case == "lookup-404":
+            assert lookups == ["900"]
+        assert u_board.outcome(u_ready) is None
+        assert u_board.jobs("review") == []
+        assert u_board.actions.notices == []
+        [u_flag] = u_board.attention(reason)
+        assert len(u_flag) <= SHIP_ERROR_LIMIT
+        for token in (
+            "unavailable",
+            u_pr.head[:12],
+            "factory/issue-900",
+            expected_why,
+            "fix test (*) workflow on base or push a new head",
+        ):
+            assert token in u_flag
+        [u_wake] = u_board.jobs(reason)
+        assert u_wake["head"] == u_pr.head
+        assert json.loads(u_wake["detail"])["detail"] == u_flag

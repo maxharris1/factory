@@ -41,6 +41,7 @@ CI_SILENT_REASON = "ci-silent"
 CI_NEVER_STARTED = "ci-never-started"
 UNANNOUNCED_AFTER_CAP = "unannounced-head-after-cap"
 CI_RERUN_REFUSED = "ci-rerun-refused"
+MAIN_FIX_PROOF_UNAVAILABLE = "main-fix-proof-unavailable"
 ORCHESTRATOR = "grok-bot"
 # #170: the kinds a worker bot's App login may post once the switch is on.
 WORKER_KINDS = frozenset({"plan", "questions", "ready", "verdict", "stuck"})
@@ -109,6 +110,7 @@ GROK_WAKE_REASONS = (
     STACK_PARENT_CLOSED,
     CI_STALE_REASON,
     UPDATE_CI_WAIT_REASON,
+    MAIN_FIX_PROOF_UNAVAILABLE,
 )
 GROK_WAKE_SKIP = frozenset({"done", "refused", "rejected", "unparsed", "stale"})
 ORCHESTRATOR_COMMAND_KINDS = frozenset({"retry", "rebase", "answers", "go"})
