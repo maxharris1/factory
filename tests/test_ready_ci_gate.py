@@ -25,7 +25,7 @@ from lib.factory_md import parse_factory_md
 from lib.github_actions import CheckFacts, GhResult, GitHubAdapterError, GitHubReviewActions
 from lib.grok_delivery import PullDriverDelivery
 from lib.orch_yml import Project
-from lib.orchestrator_pull import claim_next
+from lib.orchestrator_pull import claim_next, finish_wake
 from lib.poll.github import _required_checks_for
 from lib.poll.graphql import PullSnapshot
 from lib.poll_source import FedPulls, HTTPResult, LivePollSource
@@ -2724,3 +2724,277 @@ def test_main_repair_reuses_in_flight_workflow_run_before_advising_dispatch(
     u_pr.ci[u_pr.head] = poll_with_503(u_rows)
     u_board.poll()
     assert u_board.outcome(u_ready) == "queued-review"
+
+
+def test_main_repair_retires_obsolete_advice_on_workflow_runs_short_read_and_reports_persistent_short_read(
+    tmp_path: Path,
+) -> None:
+    reason = MAIN_FIX_PROOF_UNAVAILABLE
+
+    def setup_pull(name: str):
+        board, pr, dispatches = _setup_main_repair_board(tmp_path / name, outcome="ambiguous")
+        board.dispatcher.grok_delivery = PullDriverDelivery()
+        checks, wf = _routine_pr_checks(repo=FACTORY_REPO, head=pr.head)
+        pr.ci[pr.head], _ = _poll_ci(board.queue.path, checks, wf, head=pr.head)
+        ready = board.ready(pr, pr.head)
+        board.poll()
+        board.now[0] += CI_SILENT_SECONDS + 1
+        board.poll()
+        assert len(board.attention(reason)) == 1
+        assert "no required checks after 10m" in board.attention(reason)[0]
+        return board, pr, dispatches, ready
+
+    class _ShortWorkflowRunsGh(_DispatchPollGh):
+        def __call__(self, argv, timeout):
+            if any("/actions/runs?head_sha=" in part for part in argv):
+                self.calls.append(list(argv))
+                return GhResult(
+                    0,
+                    json.dumps(
+                        {"total_count": len(self._workflows) + 1, "workflow_runs": self._workflows}
+                    ),
+                    "",
+                )
+            return super().__call__(argv, timeout)
+
+    def poll_short_workflow_runs(db_path: Path, head: str, checks: list[dict], workflows: list[dict]) -> CIResult:
+        gh = _ShortWorkflowRunsGh(MAIN_REPAIR_FACTORY_MD, checks, workflows)
+        gh.head = head
+        gh.pull = {
+            "state": "open",
+            "head": {"sha": head, "ref": "factory/issue-900"},
+            "base": {"ref": "main", "sha": "b" * 40},
+            "labels": [],
+        }
+        gh.issues = [{"number": 42, "pull_request": {}, "labels": []}]
+        orch = replace(live_config(), projects=(Project(FACTORY_REPO, factory_ref="main"),))
+        source = LivePollSource(orch, gh_runner=gh, fed_pulls=FedPulls(db_path))
+        try:
+            (ticket,) = source.tracked_tickets((TicketRef(FACTORY_REPO, "42", "github"),))
+        finally:
+            source.close()
+        return ticket.ci[head]
+
+    # 1. All 8 green shards arriving with a short workflow-runs read keep review pending
+    #    and retire the obsolete "no required checks after 10m" advice immediately.
+    board, pr, dispatches, ready = setup_pull("short-read-retires-obsolete-advice")
+    green, wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=pr.head, run_id=200)
+    pr.ci[pr.head] = poll_short_workflow_runs(board.queue.path, pr.head, green, wf)
+    board.poll()
+
+    assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+    assert board.outcome(ready) is None
+    assert board.jobs("review") == []
+    assert board.attention(reason) == []
+    assert claim_next(board.queue.path, claimer="local", now=lambda: board.now[0]) is None
+
+    # Recovery on the next poll queues review with no stale advice.
+    pr.ci[pr.head], _ = _poll_ci(board.queue.path, green, wf, head=pr.head)
+    board.poll()
+    assert board.outcome(ready) == "queued-review"
+    assert board.attention(reason) == []
+    assert claim_next(board.queue.path, claimer="local", now=lambda: board.now[0]) is None
+
+    # 2. A persistent short workflow-runs read reports one read failure after the grace period
+    #    without suggesting another dispatch, and does not spin across later polls.
+    p_board, p_pr, p_dispatches, p_ready = setup_pull("persistent-short-read")
+    p_green, p_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=p_pr.head, run_id=201)
+    p_pr.ci[p_pr.head] = poll_short_workflow_runs(p_board.queue.path, p_pr.head, p_green, p_wf)
+    p_board.poll()
+    assert p_board.attention(reason) == []
+    assert claim_next(p_board.queue.path, claimer="local", now=lambda: p_board.now[0]) is None
+
+    p_board.now[0] += CI_SILENT_SECONDS + 1
+    p_pr.ci[p_pr.head] = poll_short_workflow_runs(p_board.queue.path, p_pr.head, p_green, p_wf)
+    p_board.poll()
+    [p_flag] = p_board.attention(reason)
+    assert "read failed" in p_flag.lower()
+    assert "dispatch" not in p_flag.lower()
+    assert "by hand" not in p_flag.lower()
+    p_wake = claim_next(p_board.queue.path, claimer="local", now=lambda: p_board.now[0])
+    assert p_wake is not None
+    p_payload = json.dumps(p_wake.wake)
+    assert "read failed" in p_payload.lower()
+    assert "dispatch" not in p_payload.lower()
+    assert "no required checks after 10m" not in p_payload
+    assert finish_wake(
+        p_board.queue.path,
+        p_wake.job_id,
+        lease_token=p_wake.lease_token,
+        now=lambda: p_board.now[0],
+    )
+    wake_count = len(p_board.jobs(reason))
+
+    p_board.now[0] += 86400
+    p_pr.ci[p_pr.head] = poll_short_workflow_runs(p_board.queue.path, p_pr.head, p_green, p_wf)
+    p_board.poll()
+    assert p_dispatches == [(FACTORY_REPO, 555, "factory/issue-900", p_pr.head)]
+    assert p_board.jobs("review") == []
+    assert p_board.attention(reason) == [p_flag]
+    assert len(p_board.jobs(reason)) == wake_count
+    assert claim_next(p_board.queue.path, claimer="local", now=lambda: p_board.now[0]) is None
+
+    p_pr.ci[p_pr.head], _ = _poll_ci(p_board.queue.path, p_green, p_wf, head=p_pr.head)
+    p_board.poll()
+    assert p_board.outcome(p_ready) == "queued-review"
+    assert p_board.attention(reason) == []
+
+
+def test_main_repair_reports_persistent_read_failures_once_without_dispatch_advice(
+    tmp_path: Path,
+) -> None:
+    reason = MAIN_FIX_PROOF_UNAVAILABLE
+
+    def setup_pull(name: str):
+        board, pr, dispatches = _setup_main_repair_board(tmp_path / name, outcome="ambiguous")
+        board.dispatcher.grok_delivery = PullDriverDelivery()
+        checks, wf = _routine_pr_checks(repo=FACTORY_REPO, head=pr.head)
+        pr.ci[pr.head], _ = _poll_ci(board.queue.path, checks, wf, head=pr.head)
+        ready = board.ready(pr, pr.head)
+        board.poll()
+        board.now[0] += CI_SILENT_SECONDS + 1
+        board.poll()
+        assert len(board.attention(reason)) == 1
+        assert "no required checks after 10m" in board.attention(reason)[0]
+        return board, pr, dispatches, ready
+
+    class _Http403WorkflowRunsGh(_DispatchPollGh):
+        def __init__(self, factory: str, checks: list[dict], workflows: list[dict], counter: list[int]):
+            super().__init__(factory, checks, workflows)
+            self._counter = counter
+
+        def __call__(self, argv, timeout):
+            if any("/actions/runs?head_sha=" in part for part in argv):
+                self._counter[0] += 1
+                self.calls.append(list(argv))
+                return GhResult(1, "", "gh: Forbidden (HTTP 403)")
+            return super().__call__(argv, timeout)
+
+    def poll_with_403(db_path: Path, head: str, checks: list[dict], counter: list[int]) -> CIResult:
+        gh = _Http403WorkflowRunsGh(MAIN_REPAIR_FACTORY_MD, checks, [], counter)
+        gh.head = head
+        gh.pull = {
+            "state": "open",
+            "head": {"sha": head, "ref": "factory/issue-900"},
+            "base": {"ref": "main", "sha": "b" * 40},
+            "labels": [],
+        }
+        gh.issues = [{"number": 42, "pull_request": {}, "labels": []}]
+        orch = replace(live_config(), projects=(Project(FACTORY_REPO, factory_ref="main"),))
+        source = LivePollSource(orch, gh_runner=gh, fed_pulls=FedPulls(db_path))
+        try:
+            (ticket,) = source.tracked_tickets((TicketRef(FACTORY_REPO, "42", "github"),))
+        finally:
+            source.close()
+        return ticket.ci[head]
+
+    # 1. Seven green shards with HTTP 403 on /actions/runs?head_sha=... retires obsolete
+    #    dispatch advice during the grace period, then reports the read failure once at +601s
+    #    without suggesting another dispatch, and does not spin at +86400s.
+    board, pr, dispatches, ready = setup_pull("workflow-runs-403-seven-shards")
+    rows, wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=pr.head, run_id=200)
+    failed_reads = [0]
+
+    pr.ci[pr.head] = poll_with_403(board.queue.path, pr.head, rows[:-1], failed_reads)
+    board.poll()
+    assert failed_reads == [1]
+    assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+    assert board.jobs("review") == []
+    assert board.attention(reason) == []
+    assert claim_next(board.queue.path, claimer="local", now=lambda: board.now[0]) is None
+
+    board.now[0] += CI_SILENT_SECONDS + 1
+    pr.ci[pr.head] = poll_with_403(board.queue.path, pr.head, rows[:-1], failed_reads)
+    board.poll()
+    assert failed_reads == [2]
+    assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+    assert board.jobs("review") == []
+    [flag] = board.attention(reason)
+    assert "403" in flag
+    assert "read failed" in flag.lower()
+    assert "dispatch" not in flag.lower()
+    assert "by hand" not in flag.lower()
+    claimed = claim_next(board.queue.path, claimer="local", now=lambda: board.now[0])
+    assert claimed is not None
+    payload = json.dumps(claimed.wake)
+    assert "403" in payload
+    assert "dispatch" not in payload.lower()
+    assert "by hand" not in payload.lower()
+    assert finish_wake(
+        board.queue.path,
+        claimed.job_id,
+        lease_token=claimed.lease_token,
+        now=lambda: board.now[0],
+    )
+    wake_count = len(board.jobs(reason))
+
+    board.now[0] += 86400
+    pr.ci[pr.head] = poll_with_403(board.queue.path, pr.head, rows[:-1], failed_reads)
+    board.poll()
+    assert failed_reads == [3]
+    assert dispatches == [(FACTORY_REPO, 555, "factory/issue-900", pr.head)]
+    assert board.jobs("review") == []
+    assert board.attention(reason) == [flag]
+    assert len(board.jobs(reason)) == wake_count
+    assert claim_next(board.queue.path, claimer="local", now=lambda: board.now[0]) is None
+
+    # Recovery to 8 green shards (even while workflow-runs still 403s) clears the alert and queues review.
+    pr.ci[pr.head] = poll_with_403(board.queue.path, pr.head, rows, failed_reads)
+    board.poll()
+    assert board.outcome(ready) == "queued-review"
+    assert board.attention(reason) == []
+
+    # 2. All reported required shards skipped with HTTP 403 on /actions/runs?head_sha=...
+    #    also reports the read failure once after the grace period without suggesting dispatch.
+    s_board, s_pr, _, _ = setup_pull("workflow-runs-403-skipped-shards")
+    s_rows, _ = _dispatched_shard_pages(repo=FACTORY_REPO, head=s_pr.head, run_id=202)
+    for row in s_rows:
+        if row["name"].startswith("test ("):
+            row["conclusion"] = "skipped"
+    s_reads = [0]
+    s_pr.ci[s_pr.head] = poll_with_403(s_board.queue.path, s_pr.head, s_rows[:-1], s_reads)
+    s_board.poll()
+    assert s_board.attention(reason) == []
+    assert claim_next(s_board.queue.path, claimer="local", now=lambda: s_board.now[0]) is None
+
+    s_board.now[0] += CI_SILENT_SECONDS + 1
+    s_pr.ci[s_pr.head] = poll_with_403(s_board.queue.path, s_pr.head, s_rows[:-1], s_reads)
+    s_board.poll()
+    [s_flag] = s_board.attention(reason)
+    assert "403" in s_flag
+    assert "dispatch" not in s_flag.lower()
+    s_wake = claim_next(s_board.queue.path, claimer="local", now=lambda: s_board.now[0])
+    assert s_wake is not None
+    assert "403" in json.dumps(s_wake.wake)
+    assert "dispatch" not in json.dumps(s_wake.wake).lower()
+
+    # 3. Persistent HTTP 503 on base checks retires obsolete dispatch advice on poll 1,
+    #    then reports the read failure once after the grace period without suggesting dispatch.
+    b_board, b_pr, _, b_ready = setup_pull("persistent-base-checks-503")
+    real_base = b_board.base_checks
+
+    def always_503(repo: str, branch: str):
+        del repo, branch
+        raise GitHubAdapterError("service unavailable", http_status=503)
+
+    b_board.dispatcher.ci_base_checks = always_503
+    b_green, b_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=b_pr.head, run_id=203)
+    b_pr.ci[b_pr.head], _ = _poll_ci(b_board.queue.path, b_green, b_wf, head=b_pr.head)
+    b_board.poll()
+    assert b_board.attention(reason) == []
+    assert claim_next(b_board.queue.path, claimer="local", now=lambda: b_board.now[0]) is None
+
+    b_board.now[0] += CI_SILENT_SECONDS + 1
+    b_board.poll()
+    [b_flag] = b_board.attention(reason)
+    assert "503" in b_flag
+    assert "dispatch" not in b_flag.lower()
+    b_wake = claim_next(b_board.queue.path, claimer="local", now=lambda: b_board.now[0])
+    assert b_wake is not None
+    assert "503" in json.dumps(b_wake.wake)
+    assert "dispatch" not in json.dumps(b_wake.wake).lower()
+
+    b_board.dispatcher.ci_base_checks = real_base
+    b_board.poll()
+    assert b_board.outcome(b_ready) == "queued-review"
+    assert b_board.attention(reason) == []

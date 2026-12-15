@@ -42,6 +42,7 @@ CI_NEVER_STARTED = "ci-never-started"
 UNANNOUNCED_AFTER_CAP = "unannounced-head-after-cap"
 CI_RERUN_REFUSED = "ci-rerun-refused"
 MAIN_FIX_PROOF_UNAVAILABLE = "main-fix-proof-unavailable"
+MAIN_FIX_PROOF_READ_ERROR_TRIGGER = "main-fix-proof-read-error"
 ORCHESTRATOR = "grok-bot"
 # #170: the kinds a worker bot's App login may post once the switch is on.
 WORKER_KINDS = frozenset({"plan", "questions", "ready", "verdict", "stuck"})

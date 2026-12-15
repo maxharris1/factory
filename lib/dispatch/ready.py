@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
@@ -18,6 +18,7 @@ from lib.dispatch.ci_recovery import (
     INACTIVE_CI_STATES,
     active_ci_incidents,
     ci_incident_ends_in_state,
+    has_main_fix_proof_read_error,
     has_pending_main_fix_proof_advice,
     resolve_ci_incidents,
     retire_main_fix_proof_unavailable,
@@ -41,6 +42,7 @@ from lib.dispatch.constants import (
     FIX_REPLAY_STATES,
     HARNESS_WORK,
     LOCAL_GATE_WAITING,
+    MAIN_FIX_PROOF_READ_ERROR_TRIGGER,
     MAIN_FIX_PROOF_UNAVAILABLE,
     SHIP_ERROR_LIMIT,
     TERMINAL_STATES,
@@ -1303,6 +1305,106 @@ class ReadyMixin:
                 is not None
             )
 
+    def _has_main_fix_proof_read_error(self, ticket: TrackedTicket, head: str) -> bool:
+        with self._connect() as connection:
+            return has_main_fix_proof_read_error(
+                connection, (ticket.repo.lower(), ticket.ticket_id), head=head
+            )
+
+    def _clear_main_fix_proof_read_error(
+        self, ticket: TrackedTicket, head: str | None = None
+    ) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self._connect() as connection:
+            if not has_main_fix_proof_read_error(connection, key, head=head):
+                return
+
+        def work(connection: sqlite3.Connection) -> None:
+            if head is None:
+                connection.execute(
+                    """
+                    DELETE FROM ci_fresh_runs
+                    WHERE repo = ? AND ticket_id = ? AND trigger = ?
+                    """,
+                    (*key, MAIN_FIX_PROOF_READ_ERROR_TRIGGER),
+                )
+            else:
+                connection.execute(
+                    """
+                    DELETE FROM ci_fresh_runs
+                    WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
+                    """,
+                    (*key, head, MAIN_FIX_PROOF_READ_ERROR_TRIGGER),
+                )
+
+        bookkeeping_write(
+            self._connect, work, site="_clear_main_fix_proof_read_error", ledger=self.lock_ledger
+        )
+
+    def _handle_main_fix_proof_read_error(
+        self,
+        ticket: TrackedTicket,
+        head: str,
+        branch: str,
+        *,
+        detail: str,
+    ) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        now = self.queue.now()
+        clean_detail = " ".join(detail.split()) or "GitHub Actions read failed"
+        with self._connect() as connection:
+            existing = connection.execute(
+                """
+                SELECT requested_at FROM ci_fresh_runs
+                WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
+                """,
+                (*key, head, MAIN_FIX_PROOF_READ_ERROR_TRIGGER),
+            ).fetchone()
+        if existing is None:
+            requested_at = now
+
+            def insert_work(connection: sqlite3.Connection) -> None:
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO ci_fresh_runs
+                        (repo, ticket_id, head, trigger, outcome, run_ids, requested_at, detail)
+                    VALUES (?, ?, ?, ?, 'read-failed', '[]', ?, ?)
+                    """,
+                    (*key, head, MAIN_FIX_PROOF_READ_ERROR_TRIGGER, now, clean_detail),
+                )
+
+            bookkeeping_write(
+                self._connect,
+                insert_work,
+                site="_handle_main_fix_proof_read_error",
+                ledger=self.lock_ledger,
+            )
+            with self._connect() as connection:
+                row = connection.execute(
+                    """
+                    SELECT requested_at FROM ci_fresh_runs
+                    WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
+                    """,
+                    (*key, head, MAIN_FIX_PROOF_READ_ERROR_TRIGGER),
+                ).fetchone()
+                if row is not None:
+                    requested_at = float(row["requested_at"])
+        else:
+            requested_at = float(existing["requested_at"])
+        if now - requested_at < CI_SILENT_SECONDS:
+            self._clear_main_fix_proof_unavailable(ticket, clear_read_error=False)
+            return
+        text = _main_fix_proof_unavailable_detail(
+            "read-failed",
+            branch=branch,
+            head=head,
+            globs=ticket.factory.required_checks,
+            run_ids_raw=None,
+            requested_at=requested_at,
+            detail=clean_detail,
+        )
+        self._expose_main_fix_proof_unavailable(ticket, head, text, wake_tag="read-failed")
+
     def _expose_main_fix_proof_unavailable(
         self,
         ticket: TrackedTicket,
@@ -1456,17 +1558,29 @@ class ReadyMixin:
             )
 
     def _clear_main_fix_proof_unavailable(
-        self, ticket: TrackedTicket, *, exclude_head: str | None = None, check: bool = True
+        self,
+        ticket: TrackedTicket,
+        *,
+        exclude_head: str | None = None,
+        check: bool = True,
+        clear_read_error: bool = True,
     ) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
         if check:
             with self._connect() as connection:
-                if not has_pending_main_fix_proof_advice(connection, key):
+                if not has_pending_main_fix_proof_advice(connection, key) and not (
+                    clear_read_error
+                    and has_main_fix_proof_read_error(connection, key, exclude_head=exclude_head)
+                ):
                     return
 
         def work(connection: sqlite3.Connection) -> None:
             retire_main_fix_proof_unavailable(
-                connection, key, self.queue.now(), exclude_head=exclude_head
+                connection,
+                key,
+                self.queue.now(),
+                exclude_head=exclude_head,
+                clear_read_error=clear_read_error,
             )
 
         bookkeeping_write(
@@ -1476,7 +1590,9 @@ class ReadyMixin:
     def _reconcile_main_fix_proof_unavailable(self, ticket: TrackedTicket) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self._connect() as connection:
-            if not has_pending_main_fix_proof_advice(connection, key):
+            if not has_pending_main_fix_proof_advice(connection, key) and not has_main_fix_proof_read_error(
+                connection, key
+            ):
                 return
         state = self._review_context(ticket)[0]
         branch = self._main_fix_proof_branch(ticket)
@@ -1489,23 +1605,34 @@ class ReadyMixin:
             return
         self._clear_main_fix_proof_unavailable(ticket, exclude_head=head, check=False)
         with self._connect() as connection:
-            if not has_pending_main_fix_proof_advice(connection, key):
+            if not has_pending_main_fix_proof_advice(connection, key) and not has_main_fix_proof_read_error(
+                connection, key, head=head
+            ):
                 return
         result = ticket.ci.get(head)
         if result is None:
-            if not self._has_main_fix_proof_row(ticket, head):
+            if not self._has_main_fix_proof_row(ticket, head) and not self._has_main_fix_proof_read_error(
+                ticket, head
+            ):
                 self._clear_main_fix_proof_unavailable(ticket, check=False)
             return
         if result.status == "failure":
             self._clear_main_fix_proof_unavailable(ticket, check=False)
             return
+        required = ticket.factory.required_checks
         if not result.observation_complete:
+            if _all_required_globs_present(result.checks, required):
+                self._handle_main_fix_proof_read_error(
+                    ticket,
+                    head,
+                    branch,
+                    detail=result.workflow_runs_error or "CI check observation incomplete",
+                )
             return
         if not result.reported:
             if not self._has_main_fix_proof_row(ticket, head):
                 self._clear_main_fix_proof_unavailable(ticket, check=False)
             return
-        required = ticket.factory.required_checks
         verdict = ci_required(result, required)
         if verdict.status == "failure" or _has_running_required_shard(result, required):
             self._clear_main_fix_proof_unavailable(ticket, check=False)
@@ -1517,43 +1644,69 @@ class ReadyMixin:
             base_branch = ticket.pr_base or ticket.factory.base_branch
             base = self._base_checks_for(ticket.repo, base_branch)
             if base is None:
+                base_error = self._base_checks_errors.get((ticket.repo.lower(), base_branch))
+                if base_error is not None:
+                    self._handle_main_fix_proof_read_error(
+                        ticket, head, branch, detail=f"base checks read failed ({base_error})"
+                    )
+                else:
+                    self._clear_main_fix_proof_unavailable(ticket, check=False)
+                return
+            inspection = _inspect_required_proof_rows(result, required, base)
+            if inspection.rows is not None or inspection.in_flight:
                 self._clear_main_fix_proof_unavailable(ticket, check=False)
                 return
-            proof_rows, incomplete_reason, missing_base = _inspect_required_proof_rows(
-                result, required, base
-            )
-            if proof_rows is not None or (incomplete_reason is None and not missing_base):
-                self._clear_main_fix_proof_unavailable(ticket, check=False)
+            if inspection.status_unknown:
+                self._handle_main_fix_proof_read_error(
+                    ticket,
+                    head,
+                    branch,
+                    detail=result.workflow_runs_error or "workflow run status unreadable",
+                )
                 return
+            self._clear_main_fix_proof_read_error(ticket, head)
             self._expose_terminal_incomplete_proof(
                 ticket,
                 head,
                 branch,
                 required,
                 base_branch=base_branch,
-                incomplete_reason=incomplete_reason,
-                missing_base=missing_base,
+                incomplete_reason=inspection.incomplete_reason,
+                missing_base=inspection.missing_base,
             )
             return
         missing_globs = tuple(
             glob for glob in required if f"{glob} (not reported)" in verdict.pending
         )
         if missing_globs:
-            if not self._has_main_fix_proof_row(ticket, head):
+            if not self._has_main_fix_proof_row(ticket, head) and not self._has_main_fix_proof_read_error(
+                ticket, head
+            ):
                 self._clear_main_fix_proof_unavailable(ticket, check=False)
             return
         if not result.pending and any(f"{glob} (no success)" in verdict.pending for glob in required):
             if _has_in_flight_required_run(result, required):
                 self._clear_main_fix_proof_unavailable(ticket, check=False)
                 return
+            if _has_unknown_required_run(result, required):
+                self._handle_main_fix_proof_read_error(
+                    ticket,
+                    head,
+                    branch,
+                    detail=result.workflow_runs_error or "workflow run status unreadable",
+                )
+                return
             base_branch = ticket.pr_base or ticket.factory.base_branch
             base = self._base_checks_for(ticket.repo, base_branch)
             if base is not None:
-                _rows, incomplete_reason, missing_base = _inspect_required_proof_rows(
-                    result, required, base
+                inspection = _inspect_required_proof_rows(result, required, base)
+                incomplete_reason, missing_base = (
+                    inspection.incomplete_reason,
+                    inspection.missing_base,
                 )
             else:
                 incomplete_reason, missing_base = None, ()
+            self._clear_main_fix_proof_read_error(ticket, head)
             self._expose_terminal_incomplete_proof(
                 ticket,
                 head,
@@ -1623,11 +1776,18 @@ class ReadyMixin:
         if result is not None and result.status == "failure":
             self._clear_main_fix_proof_unavailable(ticket)
             return result, None
-        if result is None or not result.reported or not result.observation_complete:
-            if (result is None or not result.reported) and not self._has_main_fix_proof_row(
-                ticket, head
-            ):
+        if result is None or not result.reported:
+            if not self._has_main_fix_proof_row(ticket, head):
                 self._clear_main_fix_proof_unavailable(ticket)
+            return "ci-pending"
+        if not result.observation_complete:
+            if _all_required_globs_present(result.checks, required):
+                self._handle_main_fix_proof_read_error(
+                    ticket,
+                    head,
+                    branch,
+                    detail=result.workflow_runs_error or "CI check observation incomplete",
+                )
             return "ci-pending"
         verdict = ci_required(result, required)
         if verdict.status == "failure":
@@ -1640,25 +1800,38 @@ class ReadyMixin:
             base_branch = ticket.pr_base or ticket.factory.base_branch
             base = self._base_checks_for(ticket.repo, base_branch)
             if base is None:
+                base_error = self._base_checks_errors.get((ticket.repo.lower(), base_branch))
+                if base_error is not None:
+                    self._handle_main_fix_proof_read_error(
+                        ticket, head, branch, detail=f"base checks read failed ({base_error})"
+                    )
+                else:
+                    self._clear_main_fix_proof_unavailable(ticket)
+                return "ci-pending"
+            inspection = _inspect_required_proof_rows(result, required, base)
+            if inspection.rows is not None:
+                self._clear_main_fix_proof_unavailable(ticket)
+                return result, inspection.rows
+            if inspection.in_flight:
                 self._clear_main_fix_proof_unavailable(ticket)
                 return "ci-pending"
-            proof_rows, incomplete_reason, missing_base = _inspect_required_proof_rows(
-                result, required, base
-            )
-            if proof_rows is not None:
-                self._clear_main_fix_proof_unavailable(ticket)
-                return result, proof_rows
-            if incomplete_reason is None and not missing_base:
-                self._clear_main_fix_proof_unavailable(ticket)
+            if inspection.status_unknown:
+                self._handle_main_fix_proof_read_error(
+                    ticket,
+                    head,
+                    branch,
+                    detail=result.workflow_runs_error or "workflow run status unreadable",
+                )
                 return "ci-pending"
+            self._clear_main_fix_proof_read_error(ticket, head)
             self._expose_terminal_incomplete_proof(
                 ticket,
                 head,
                 branch,
                 required,
                 base_branch=base_branch,
-                incomplete_reason=incomplete_reason,
-                missing_base=missing_base,
+                incomplete_reason=inspection.incomplete_reason,
+                missing_base=inspection.missing_base,
             )
             return "ci-pending"
         missing_globs = tuple(
@@ -1674,14 +1847,25 @@ class ReadyMixin:
             if _has_in_flight_required_run(result, required):
                 self._clear_main_fix_proof_unavailable(ticket)
                 return "ci-pending"
+            if _has_unknown_required_run(result, required):
+                self._handle_main_fix_proof_read_error(
+                    ticket,
+                    head,
+                    branch,
+                    detail=result.workflow_runs_error or "workflow run status unreadable",
+                )
+                return "ci-pending"
             base_branch = ticket.pr_base or ticket.factory.base_branch
             base = self._base_checks_for(ticket.repo, base_branch)
             if base is not None:
-                _rows, incomplete_reason, missing_base = _inspect_required_proof_rows(
-                    result, required, base
+                inspection = _inspect_required_proof_rows(result, required, base)
+                incomplete_reason, missing_base = (
+                    inspection.incomplete_reason,
+                    inspection.missing_base,
                 )
             else:
                 incomplete_reason, missing_base = None, ()
+            self._clear_main_fix_proof_read_error(ticket, head)
             self._expose_terminal_incomplete_proof(
                 ticket,
                 head,
@@ -1721,6 +1905,7 @@ class ReadyMixin:
                 (*key, head, MAIN_FIX_PROOF_TRIGGER),
             ).fetchone()
         if existing is not None:
+            self._clear_main_fix_proof_read_error(ticket, head)
             outcome = str(existing["outcome"])
             requested_at = float(existing["requested_at"])
             if outcome in ("unavailable", "refused") or (
@@ -1746,7 +1931,13 @@ class ReadyMixin:
         base_branch = ticket.pr_base or ticket.factory.base_branch
         base = self._base_checks_for(ticket.repo, base_branch)
         if base is None:
-            self._clear_main_fix_proof_unavailable(ticket)
+            base_error = self._base_checks_errors.get((ticket.repo.lower(), base_branch))
+            if base_error is not None:
+                self._handle_main_fix_proof_read_error(
+                    ticket, head, branch, detail=f"base checks read failed ({base_error})"
+                )
+            else:
+                self._clear_main_fix_proof_unavailable(ticket)
             return
         matching_run_ids = list(
             dict.fromkeys(
@@ -1765,12 +1956,15 @@ class ReadyMixin:
                     wf_id, wf_path = self.ci_proof_workflow(ticket.repo, run_id)
                 except Exception as exc:
                     if _is_transient_proof_error(exc):
+                        refusal = _safe_refusal(exc)[0]
                         if self.log is not None:
                             self.log(
                                 f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
-                                f"workflow lookup failed ({_safe_refusal(exc)[0]}); will retry"
+                                f"workflow lookup failed ({refusal}); will retry"
                             )
-                        self._clear_main_fix_proof_unavailable(ticket)
+                        self._handle_main_fix_proof_read_error(
+                            ticket, head, branch, detail=f"proof workflow lookup failed ({refusal})"
+                        )
                         return
                     unavailable_detail = _safe_refusal(exc)[0]
                     break
@@ -1778,6 +1972,7 @@ class ReadyMixin:
             if unavailable_detail is None and len(workflows) != 1:
                 unavailable_detail = f"expected 1 proof workflow, got {len(workflows)}"
         if unavailable_detail is not None:
+            self._clear_main_fix_proof_read_error(ticket, head)
             requested_at = self.queue.now()
             run_ids_raw = json.dumps(matching_run_ids)
             with self._connect() as connection:
@@ -1855,7 +2050,12 @@ class ReadyMixin:
                     f"main-fix proof: {ticket.repo}#{ticket.ticket_id} at {head[:12]} "
                     f"pre-dispatch read failed ({detail}); will retry"
                 )
-            self._clear_main_fix_proof_unavailable(ticket)
+            self._handle_main_fix_proof_read_error(
+                ticket,
+                head,
+                branch,
+                detail=f"pre-dispatch read failed ({detail or 'transient error'})",
+            )
             return
         with self._connect() as connection:
             connection.execute(
@@ -1873,6 +2073,7 @@ class ReadyMixin:
                 f"workflow {workflow_id} ({workflow_path}) on {branch}: {outcome}{suffix}"
             )
         if outcome == "refused":
+            self._clear_main_fix_proof_read_error(ticket, head)
             text = _main_fix_proof_unavailable_detail(
                 outcome,
                 branch=branch,
@@ -2336,7 +2537,9 @@ class ReadyMixin:
             if self.ci_base_checks is not None:
                 try:
                     self._base_checks[key] = self.ci_base_checks(repo, base)
+                    self._base_checks_errors.pop(key, None)
                 except Exception as exc:
+                    self._base_checks_errors[key] = _safe_refusal(exc)[0]
                     if self.log is not None:
                         self.log(f"ci base: {repo} {base} unavailable: {type(exc).__name__}")
         return self._base_checks[key]
@@ -3315,8 +3518,18 @@ def _shard_family_expected(names: Iterable[str]) -> set[str]:
     return expected
 
 
-def _run_not_ended(row: CheckRow) -> bool:
-    return row.run_status is not None and row.run_status != "completed"
+def _run_is_in_flight(row: CheckRow) -> bool:
+    return row.run_status is not None and row.run_status not in ("completed", "unknown")
+
+
+def _run_status_unknown(row: CheckRow) -> bool:
+    return row.run_status == "unknown"
+
+
+def _all_required_globs_present(rows: Sequence[CheckRow], required: tuple[str, ...]) -> bool:
+    return bool(required) and all(
+        any(fnmatchcase(row.name, glob) for row in rows) for glob in required
+    )
 
 
 def _has_running_required_shard(result: CIResult, required: tuple[str, ...]) -> bool:
@@ -3329,10 +3542,27 @@ def _has_running_required_shard(result: CIResult, required: tuple[str, ...]) -> 
 
 def _has_in_flight_required_run(result: CIResult, required: tuple[str, ...]) -> bool:
     return any(
-        _run_not_ended(row)
+        _run_is_in_flight(row)
         for row in result.gate_checks
         if any(fnmatchcase(row.name, glob) for glob in required)
     )
+
+
+def _has_unknown_required_run(result: CIResult, required: tuple[str, ...]) -> bool:
+    return any(
+        _run_status_unknown(row)
+        for row in result.gate_checks
+        if any(fnmatchcase(row.name, glob) for glob in required)
+    )
+
+
+@dataclass(frozen=True)
+class _ProofInspection:
+    rows: tuple[CheckRow, ...] | None = None
+    incomplete_reason: str | None = None
+    missing_base: tuple[str, ...] = ()
+    in_flight: bool = False
+    status_unknown: bool = False
 
 
 def _format_shard_list(items: Sequence[str], *, limit: int = 3) -> str:
@@ -3360,7 +3590,7 @@ def _inspect_required_proof_rows(
     result: CIResult,
     required: tuple[str, ...],
     base: Mapping[str, BaseCheck],
-) -> tuple[tuple[CheckRow, ...] | None, str | None, tuple[str, ...]]:
+) -> _ProofInspection:
     expected: set[str] = set()
     missing_base: list[str] = []
     for glob in required:
@@ -3370,14 +3600,14 @@ def _inspect_required_proof_rows(
         else:
             expected.update(matched)
     if missing_base:
-        return None, None, tuple(missing_base)
+        return _ProofInspection(missing_base=tuple(missing_base))
     matching = [
         row
         for row in result.gate_checks
         if any(fnmatchcase(row.name, glob) for glob in required)
     ]
     if not matching:
-        return None, "no required checks reported", ()
+        return _ProofInspection(incomplete_reason="no required checks reported")
     expected.update(_shard_family_expected(expected))
     expected.update(_shard_family_expected(row.name for row in matching))
 
@@ -3424,6 +3654,7 @@ def _inspect_required_proof_rows(
     non_success: list[CheckRow] = []
     missing_names: list[str] = []
     in_flight = False
+    status_unknown = False
     for members in groups.values():
         group_rows = [row for row in matching if row.name in members]
         if not group_rows:
@@ -3444,8 +3675,11 @@ def _inspect_required_proof_rows(
         bad = [row for row in run_latest.values() if row.conclusion != "success"]
         absent = [name for name in (members & expected) if name not in run_latest]
         if bad or absent:
-            if any(_run_not_ended(row) for row in newest_rows):
+            if any(_run_is_in_flight(row) for row in newest_rows):
                 in_flight = True
+                continue
+            if any(_run_status_unknown(row) for row in newest_rows):
+                status_unknown = True
                 continue
             non_success.extend(bad)
             missing_names.extend(absent)
@@ -3453,7 +3687,9 @@ def _inspect_required_proof_rows(
         selected.update(run_latest)
 
     if in_flight:
-        return None, None, ()
+        return _ProofInspection(in_flight=True)
+    if status_unknown:
+        return _ProofInspection(status_unknown=True)
 
     if non_success or missing_names:
         parts: list[str] = []
@@ -3467,9 +3703,9 @@ def _inspect_required_proof_rows(
         if missing_names:
             ordered_missing = sorted(set(missing_names), key=_shard_sort_key)
             parts.append(f"missing {_format_shard_list(ordered_missing)}")
-        return None, "; ".join(parts), ()
+        return _ProofInspection(incomplete_reason="; ".join(parts))
 
-    return tuple(selected[name] for name in sorted(selected, key=_shard_sort_key)), None, ()
+    return _ProofInspection(rows=tuple(selected[name] for name in sorted(selected, key=_shard_sort_key)))
 
 
 def _select_required_proof_rows(
@@ -3477,7 +3713,7 @@ def _select_required_proof_rows(
     required: tuple[str, ...],
     base: Mapping[str, BaseCheck],
 ) -> tuple[CheckRow, ...] | None:
-    return _inspect_required_proof_rows(result, required, base)[0]
+    return _inspect_required_proof_rows(result, required, base).rows
 
 
 def _main_fix_proof_comment(
@@ -3559,6 +3795,12 @@ def _main_fix_proof_unavailable_detail(
 ) -> str:
     short_head = head[:12]
     clean_detail = " ".join((detail or "").split())
+    if outcome == "read-failed":
+        return _bounded_action_message(
+            f"main-fix proof read failed for {short_head}: ",
+            clean_detail or "GitHub Actions read failed",
+            "check GitHub Actions read access or wait for reads to recover",
+        )
     if outcome == "unavailable":
         globs_text = ", ".join(globs) if globs else "required"
         return _bounded_action_message(

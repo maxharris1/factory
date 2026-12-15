@@ -9,6 +9,7 @@ from lib.dispatch.constants import (
     CI_NEVER_STARTED,
     CI_SILENT_REASON,
     HANDED_OFF_EXTERNALLY,
+    MAIN_FIX_PROOF_READ_ERROR_TRIGGER,
     MAIN_FIX_PROOF_UNAVAILABLE,
     TERMINAL_STATES,
 )
@@ -199,6 +200,32 @@ def has_pending_main_fix_proof_advice(
     return False
 
 
+def has_main_fix_proof_read_error(
+    connection: sqlite3.Connection,
+    key: tuple[str, str],
+    *,
+    head: str | None = None,
+    exclude_head: str | None = None,
+) -> bool:
+    if not _has_table(connection, "ci_fresh_runs"):
+        return False
+    rows = connection.execute(
+        """
+        SELECT head FROM ci_fresh_runs
+        WHERE repo = ? AND ticket_id = ? AND trigger = ?
+        """,
+        (*key, MAIN_FIX_PROOF_READ_ERROR_TRIGGER),
+    ).fetchall()
+    for row in rows:
+        stored = str(row["head"] or "")
+        if head is not None and not _same_head(stored, head):
+            continue
+        if exclude_head is not None and _same_head(stored, exclude_head):
+            continue
+        return True
+    return False
+
+
 def retire_main_fix_proof_unavailable(
     connection: sqlite3.Connection,
     key: tuple[str, str],
@@ -206,6 +233,7 @@ def retire_main_fix_proof_unavailable(
     *,
     exclude_head: str | None = None,
     reason: str = "main-fix proof unavailable cleared",
+    clear_read_error: bool = True,
 ) -> None:
     if _has_table(connection, "jobs"):
         rows = connection.execute(
@@ -271,6 +299,33 @@ def retire_main_fix_proof_unavailable(
                     "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
                     (*key, MAIN_FIX_PROOF_UNAVAILABLE),
                 )
+    if clear_read_error and _has_table(connection, "ci_fresh_runs"):
+        if exclude_head is None:
+            connection.execute(
+                """
+                DELETE FROM ci_fresh_runs
+                WHERE repo = ? AND ticket_id = ? AND trigger = ?
+                """,
+                (*key, MAIN_FIX_PROOF_READ_ERROR_TRIGGER),
+            )
+        else:
+            rows = connection.execute(
+                """
+                SELECT head FROM ci_fresh_runs
+                WHERE repo = ? AND ticket_id = ? AND trigger = ?
+                """,
+                (*key, MAIN_FIX_PROOF_READ_ERROR_TRIGGER),
+            ).fetchall()
+            for row in rows:
+                stored = str(row["head"] or "")
+                if not _same_head(stored, exclude_head):
+                    connection.execute(
+                        """
+                        DELETE FROM ci_fresh_runs
+                        WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
+                        """,
+                        (*key, stored, MAIN_FIX_PROOF_READ_ERROR_TRIGGER),
+                    )
 
 
 def delete_resolved_main_fix_proof_wakes(connection: sqlite3.Connection) -> None:

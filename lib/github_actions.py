@@ -1175,19 +1175,21 @@ class GitHubReviewActions:
             and (_check_suite_id(run) is not None or _actions_run_id(run) is not None)
             for run in runs
         )
-        workflow_runs: dict[int, _WorkflowRunMeta] | None | object = None
+        workflow_read: _WorkflowRunsRead | None = None
         read_workflows = has_failed_suite or has_required_suite
         if read_workflows:
-            workflow_runs = self._head_workflow_runs(repo, head)
-            if workflow_runs is _WORKFLOW_RUNS_SHORT_READ:
+            workflow_read = self._head_workflow_runs(repo, head)
+            if workflow_read.short_read:
                 return CIResult(
                     "pending",
                     checks=tuple(_check_row(run, gates=False) for run in runs),
                     observation_complete=False,
+                    workflow_runs_error=workflow_read.error,
                 )
-            if has_failed_suite and isinstance(workflow_runs, dict) and workflow_runs:
-                keep = _filter_non_pr_runs(runs, workflow_runs, required_checks)
-        workflow_map = workflow_runs if isinstance(workflow_runs, dict) else None
+            if has_failed_suite and workflow_read.runs:
+                keep = _filter_non_pr_runs(runs, workflow_read.runs, required_checks)
+        workflow_map = workflow_read.runs if workflow_read is not None else None
+        workflow_runs_error = workflow_read.error if workflow_read is not None else None
         runs_by_id = (
             {str(meta.run_id): meta for meta in workflow_map.values()}
             if workflow_map is not None
@@ -1247,12 +1249,14 @@ class GitHubReviewActions:
                 pending=tuple(pending),
                 checks=checks,
                 statuses=statuses,
+                workflow_runs_error=workflow_runs_error,
             )
         return CIResult(
             "success" if passed and not pending else "pending",
             pending=tuple(pending),
             checks=checks,
             statuses=statuses,
+            workflow_runs_error=workflow_runs_error,
         )
 
     def _failure_texts(self, repo: str, run: dict[str, Any]) -> list[str]:
@@ -1279,29 +1283,29 @@ class GitHubReviewActions:
                     self._completed_run_annotations[key] = annotations
         return [*texts, *annotations]
 
-    def _head_workflow_runs(
-        self, repo: str, head: str
-    ) -> dict[int, _WorkflowRunMeta] | None | object:
+    def _head_workflow_runs(self, repo: str, head: str) -> _WorkflowRunsRead:
         """Workflow-run metadata for head by check suite id, fail-closed on adapter/shape errors (#1579)."""
         try:
             pages = self._pages(f"{_repo_path(repo)}/actions/runs?head_sha={head}&per_page=100")
-        except GitHubAdapterError:
-            return None
+        except GitHubAdapterError as exc:
+            return _WorkflowRunsRead(runs=None, error=_workflow_runs_error(exc))
         raw_runs: list[dict[str, Any]] = []
         counted: set[int] = set()
         for page in pages:
             if not isinstance(page, dict):
-                return None
+                return _WorkflowRunsRead(runs=None, error="workflow-runs response malformed")
             listed = page.get("workflow_runs")
             if not isinstance(listed, list) or not all(isinstance(item, dict) for item in listed):
-                return None
+                return _WorkflowRunsRead(runs=None, error="workflow-runs response malformed")
             try:
                 counted.add(_count(page.get("total_count"), "workflow-runs"))
             except GitHubAdapterError:
-                return None
+                return _WorkflowRunsRead(runs=None, error="workflow-runs response malformed")
             raw_runs.extend(listed)
         if counted != {len(raw_runs)}:
-            return _WORKFLOW_RUNS_SHORT_READ
+            return _WorkflowRunsRead(
+                runs=None, short_read=True, error="workflow-runs response incomplete"
+            )
         result: dict[int, _WorkflowRunMeta] = {}
         for item in raw_runs:
             run_id = _int(item.get("id"))
@@ -1331,7 +1335,7 @@ class GitHubReviewActions:
                 status=status if isinstance(status, str) and status else None,
                 conclusion=conclusion if isinstance(conclusion, str) and conclusion else None,
             )
-        return result
+        return _WorkflowRunsRead(runs=result)
 
     def _read_failure_annotations(self, repo: str, run_id: int) -> tuple[str, ...] | None:
         try:
@@ -1868,7 +1872,23 @@ def check_facts_from_rollup(head: str, commit: Mapping[str, Any]) -> CheckFacts 
 
 
 _NON_PR_EVENTS = frozenset({"workflow_dispatch", "schedule"})
-_WORKFLOW_RUNS_SHORT_READ = object()
+
+
+@dataclass(frozen=True)
+class _WorkflowRunsRead:
+    runs: dict[int, _WorkflowRunMeta] | None
+    short_read: bool = False
+    error: str | None = None
+
+
+def _workflow_runs_error(exc: GitHubAdapterError) -> str:
+    if exc.http_status is not None and exc.api_message:
+        return f"workflow-runs read failed (HTTP {exc.http_status}: {exc.api_message})"
+    if exc.http_status is not None:
+        return f"workflow-runs read failed (HTTP {exc.http_status})"
+    if exc.safe_detail:
+        return f"workflow-runs read failed ({exc.safe_detail})"
+    return f"workflow-runs read failed ({type(exc).__name__})"
 
 
 @dataclass(frozen=True)
