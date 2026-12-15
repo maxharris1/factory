@@ -81,14 +81,17 @@ def _first_attempt(spec: trial.TrialSpec, rows: list[dict], excluded: Counter) -
 
 
 def _assignment(spec: trial.TrialSpec, work: str, rows: list[dict]) -> dict | str:
-    assigned = [r for r in rows if r.get("status") == "assigned"] or rows
-    routes = {r["assigned_route"] for r in assigned if r.get("assigned_route")}
+    routes = {name for r in rows if (name := reviewer_pilot._assigned_route(r)) is not None}
     if not routes:
         return "missing-assignment"
     if len(routes) != 1:
         return "conflicting-assignment"
+    route = routes.pop()
+    assigned = [r for r in rows if r.get("status") == "assigned"] or rows
+    if not any(reviewer_pilot._assigned_route(r) is not None for r in assigned):
+        assigned = rows
     try:
-        intake = reviewer_pilot._intake(spec, work, routes.pop(), assigned)
+        intake = reviewer_pilot._intake(spec, work, route, assigned)
     except ValueError:
         return "conflicting-assignment"
     assert intake is not None
@@ -113,16 +116,12 @@ def _route_state(row: dict) -> str:
     return raw.strip().lower() if isinstance(raw, str) else ""
 
 
-def _executed_route(row: dict) -> str | None:
-    for key in ("executed_route", "executed"):
-        value = row.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return None
+def _missing_execution(row: dict) -> bool:
+    return row.get("executed") is False or bool(row.get("missing_execution")) or _route_state(row) == "missing-execution"
 
 
 def _is_fallback(row: dict, route: str) -> bool:
-    executed = _executed_route(row)
+    executed = reviewer_pilot._executed_route(row)
     return (
         row.get("fallback") is True
         or _route_state(row) == "fallback"
@@ -144,22 +143,21 @@ def _verified(assignment: dict, rows: list[dict], primary: tuple[str, str] | Non
     route = assignment["route"]
     if primary != (assignment["work_key"], route.partition("/")[0]):
         return False
-    if any(
-        row.get("executed") is False or row.get("missing_execution") or _route_state(row) == "missing-execution"
-        for row in rows
-    ):
+    if any(_missing_execution(row) for row in rows):
         return False
     executions = [
         row for row in rows
-        if _executed_route(row) is not None
+        if reviewer_pilot._executed_route(row) is not None
         or row.get("first_review_verdict") is not None
         or row.get("first_decision") is not None
     ]
-    return bool(executions) and all(
-        _executed_route(row) == route
-        and all(row.get(key, assignment[key]) == assignment[key] for key in ("model_version", "prompt_version"))
-        for row in executions
-    )
+    if not executions or not all(reviewer_pilot._executed_route(row) == route for row in executions):
+        return False
+    for row in rows:
+        for key in ("model_version", "prompt_version"):
+            if key in row and (row[key] is not None or row in executions) and row[key] != assignment[key]:
+                return False
+    return True
 
 
 def _post_ship_records(outcomes: dict) -> list[dict]:
@@ -273,11 +271,11 @@ def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: di
               judgments: list[dict]) -> dict:
     if not isinstance(outcomes, dict) or not isinstance(outcomes.get("rows"), list):
         raise ValueError("expected route outcome rows")
-    non_synthetic = {
-        "rows": [r for r in outcomes["rows"] if not (isinstance(r, dict) and r.get("synthetic"))],
-        "post_ship": [r for r in _post_ship_records(outcomes) if not (isinstance(r, dict) and r.get("synthetic"))],
-    }
-    _, delivery = reviewer_pilot._outcome_rows(spec, plan, non_synthetic, {})
+    _, delivery = reviewer_pilot._outcome_rows(
+        spec, plan,
+        {"rows": [], "post_ship": [r for r in _post_ship_records(outcomes) if not (isinstance(r, dict) and r.get("synthetic"))]},
+        {},
+    )
     summary = plan.summary()
     excluded = Counter(dict.fromkeys(EXCLUSIONS, 0))
     rejected = {row["case_id"]: row["reason"] for row in summary["exclusions"]}
@@ -286,12 +284,10 @@ def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: di
     families = {route.family for route in spec.routes}
     by_work = defaultdict(list)
     for row in outcomes["rows"]:
-        project, work = trial._key(row)
-        row_future, row_bad = _timestamp_issues([row], reviewer_pilot._ROW_TIMESTAMP_FIELDS, spec.cutoff)
+        project, work, _ = _case_of(spec, row)
+        row_future, row_bad = _timestamp_issues([row], _ROW_TIMESTAMPS, spec.cutoff)
         if project != spec.project or row_future or row_bad or row.get("synthetic"):
             continue
-        if "case_id" in row and row["case_id"] != review_cohort._case_id(spec.shadow, f"{project}#{work}"):
-            raise ValueError("outcome case id does not match work key")
         by_work[work].append(reviewer_pilot._delivery(row, spec.cutoff) if row.get("post_ship_source") else row)
 
     intake, first, verified = [], {}, set()
@@ -428,14 +424,16 @@ def _check_review_revision(
 
 def _exportable_primary(
     review_rows: list[dict], ship_rows: list[dict], route: str, ledger_ok: bool, issues: set[str],
+    *, verified: bool,
 ) -> str | None:
     if not ledger_ok or (issues - {"shadow-only"}):
         return None
     if len(review_rows) != 1 or len(ship_rows) > 1:
         return None
     review = review_rows[0]
-    if (_executed_route(review) != route or review.get("executed") is False or review.get("missing_execution")
-            or _route_state(review) == "missing-execution" or _is_fallback(review, route)):
+    if not verified and (
+        reviewer_pilot._executed_route(review) != route or _missing_execution(review) or _is_fallback(review, route)
+    ):
         return None
     return _primary_verdict(review)
 
@@ -577,7 +575,7 @@ def coverage(
 
             first_rows = [r for r in rows if reviewer_pilot._is_first_attempt(r)]
             review_rows = _check_review_revision(first_rows, ship_rows, review.head, is_synthetic, issues)
-            has_assignment = any(r.get("assigned_route") for r in first_rows)
+            has_assignment = any(reviewer_pilot._assigned_route(r) is not None for r in first_rows)
             if not has_assignment and (case_id in ledger.recorded or bool(review_rows)) and not is_synthetic:
                 issues.add("shadow-only")
 
@@ -596,7 +594,7 @@ def coverage(
                 elif not _verified(assignment, first_rows, primary_info):
                     issues.add("unverified-execution")
 
-            primary = _exportable_primary(review_rows, ship_rows, route, ledger_ok, issues)
+            primary = _exportable_primary(review_rows, ship_rows, route, ledger_ok, issues, verified=has_assignment)
             if primary is not None:
                 export_rows.extend(first_rows)
                 export_post_ship.extend(ship_rows)

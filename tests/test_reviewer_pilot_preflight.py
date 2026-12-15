@@ -566,3 +566,87 @@ def test_withholds_on_ineligible_builder_fallback_or_unverified_execution(
     assert report["reconciliation"]["funnel"]["mature_outcome"] == expected_complete
     expected_reconcile_exclusions = 2 if scenario == "sibling-merge" else 1
     assert report["reconciliation"]["exclusions"][shortfall] == expected_reconcile_exclusions
+
+
+@pytest.mark.parametrize("scenario", [
+    "executed-string-alias",
+    "executed-dict-alias",
+    "builder-family-alias",
+    "uppercase-scope",
+])
+def test_no_call_export_accepts_normalized_execution_and_scope_aliases(
+    tmp_path, inputs, recorded, paired, scenario,
+):
+    head = recorded[0]["events"][-1]["head"]
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+    row = outcomes["rows"][1]
+
+    if scenario == "executed-string-alias":
+        row["executed"] = row.pop("executed_route")
+    elif scenario == "executed-dict-alias":
+        row.pop("executed_route")
+        row["executed"] = {"harness": "codex", "model": "gpt-5"}
+    elif scenario == "builder-family-alias":
+        outcomes["rows"][0]["builder_family"] = "google"
+        row["builder_family"] = "gemini"
+    elif scenario == "uppercase-scope":
+        row["project"] = PROJECT.upper()
+        row["risk"] = "LOW"
+        row["task_class"] = "FEATURE"
+
+    report = json.loads(_run(tmp_path, inputs, outcomes, judgments, include_private=True))
+    assert report["applied"] is False
+    assert report["readiness"] == "ready"
+    assert report["reasons"] == []
+    cov = report["coverage"]
+    assert cov["required"] == 2
+    assert cov["complete"] == 2
+    assert cov["production_comparisons"] == 2
+    assert report["reconciliation"]["funnel"]["mature_outcome"] == 2
+
+
+@pytest.mark.parametrize("scenario,shortfall", [
+    ("conflicting-review-assigned-route", "conflicting-assignment"),
+    ("conflicting-review-requested-alias", "conflicting-assignment"),
+    ("conflicting-review-route-alias", "conflicting-assignment"),
+    ("executed-alias-fallback", "fallback"),
+    ("non-execution-pin-conflict", "unverified-execution"),
+    ("invalid-row-timestamp", "missing-revision"),
+])
+def test_no_call_export_publishes_shortfalls_for_conflicting_first_rows(
+    tmp_path, inputs, recorded, paired, scenario, shortfall,
+):
+    head = recorded[0]["events"][-1]["head"]
+    outcomes, judgments = _with_coverage_fields(*paired, head)
+    row = outcomes["rows"][1]
+
+    if scenario == "conflicting-review-assigned-route":
+        row["assigned_route"] = CLAUDE
+    elif scenario == "conflicting-review-requested-alias":
+        row.pop("assigned_route")
+        row["requested"] = CLAUDE
+    elif scenario == "conflicting-review-route-alias":
+        row.pop("assigned_route")
+        row["route"] = CLAUDE
+    elif scenario == "executed-alias-fallback":
+        row.pop("executed_route")
+        row["executed"] = CLAUDE
+    elif scenario == "non-execution-pin-conflict":
+        outcomes["rows"].append({
+            **outcomes["rows"][0], "status": "running", "model_version": "m2", "at": B + 0.5,
+        })
+    elif scenario == "invalid-row-timestamp":
+        row["at"] = "not-a-timestamp"
+
+    report = json.loads(_run(tmp_path, inputs, outcomes, judgments, include_private=True))
+    assert report["applied"] is False
+    assert report["readiness"] == "withhold"
+    assert shortfall in report["reasons"]
+    cov = report["coverage"]
+    assert cov["required"] == 2
+    assert cov["complete"] == 1
+    assert cov["production_comparisons"] == 1
+    assert cov["shortfalls"][shortfall] == 1
+    assert report["reconciliation"]["funnel"]["mature_outcome"] == 1
+    if scenario != "invalid-row-timestamp":
+        assert report["reconciliation"]["exclusions"][shortfall] == 1

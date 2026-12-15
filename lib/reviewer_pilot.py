@@ -15,7 +15,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, TypeVar
 
-from lib import epoch, eval_corpus, eval_route_outcomes, eval_route_trace, harnesses, review_cohort, review_worker
+from lib import (
+    epoch, eval_corpus, eval_route_outcomes, eval_route_trace, harnesses, review_cohort, review_worker, role_router,
+)
 from lib import review_disposition as disposition
 from lib.eval_review_inputs import Challenger, ReviewCandidate
 from lib.experiment_shadow import ShadowOutcome
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
     from scripts.route_trial_report import TrialSpec
 
 _Worker = TypeVar("_Worker", review_worker.ReviewWorkerConfig, ReviewAdapter)
+_MODEL_FAMILIES = frozenset({"anthropic", "openai", "google", "xai"})
 _ROW_TIMESTAMP_FIELDS = (
     "at", "as_of", "started_at", "created_at", "finished_at", "completed_at", "updated_at", "last_event_at",
 )
@@ -38,6 +41,34 @@ _ROW_TIMESTAMP_FIELDS = (
 def _is_first_attempt(row: dict) -> bool:
     work_kind = str(row.get("work_kind") or row.get("kind") or row.get("relation") or "").strip().lower()
     return row.get("attempt", 1) == 1 and work_kind != "retry" and row.get("retry") is not True
+
+
+def _executed_route(row: dict) -> str | None:
+    return eval_route_outcomes._route_label(eval_route_outcomes._first_present(row, "executed_route", "executed"))
+
+
+def _assigned_route(row: dict) -> str | None:
+    label = eval_route_outcomes._route_label(eval_route_outcomes._first_present(row, "assigned_route", "requested"))
+    if label is not None:
+        return label
+    raw = row.get("route")
+    if isinstance(raw, str):
+        lower = raw.strip().lower()
+        if lower and lower not in ("assigned", "fallback", "missing-execution", eval_route_outcomes.UNKNOWN):
+            return raw.strip()
+    return None
+
+
+def _builder_family(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip().lower()
+    if text in _MODEL_FAMILIES:
+        return text
+    harness, _, model = text.partition("/")
+    if harness in role_router.KNOWN_HARNESSES:
+        return role_router.family_for(harness, model or None)[0]
+    return role_router.family_for("cursor", text)[0] if text else None
 
 
 def _row_after_cutoff(row: dict, cutoff: float) -> bool:
@@ -468,7 +499,8 @@ def _outcome_rows(
     def eligible(row: dict) -> str | None:
         if not isinstance(row, dict) or not row.get("project") or "work_key" not in row:
             raise ValueError("expected an outcome keyed by project and work_key")
-        case_id = review_cohort._case_id(shadow, f'{row["project"]}#{row["work_key"]}')
+        project = str(row["project"]).lower()
+        case_id = review_cohort._case_id(shadow, f'{project}#{row["work_key"]}')
         supplied = row.get("case_id", case_id)
         if not isinstance(supplied, str):
             raise ValueError("expected an opaque case id")
@@ -484,7 +516,11 @@ def _outcome_rows(
     by_case = defaultdict(list)
     for row in outcomes["rows"]:
         case_id = eligible(row)
-        scope = (row.get("role"), row.get("risk"), row.get("task_class", row.get("work_type")))
+        scope = (
+            row.get("role"),
+            str(row.get("risk", "")).lower(),
+            str(row.get("task_class", row.get("work_type", ""))).lower(),
+        )
         if case_id and scope == (spec.role, spec.risk, spec.work_type):
             if _row_after_cutoff(row, spec.cutoff):
                 continue
@@ -507,12 +543,16 @@ def _outcome_rows(
 
 def _intake(spec: TrialSpec, work: str, route: str, rows: list[dict]) -> dict | None:
     first = [r for r in rows if _is_first_attempt(r)]
-    assigned = [r["assigned_route"] for r in first if r.get("assigned_route")]
+    assigned = [name for r in first if (name := _assigned_route(r)) is not None]
     if not assigned:
         return None
     if any(name != route for name in assigned):
         raise ValueError("assignment differs from production primary")
-    builders = {r["builder_family"] for r in first if "builder_family" in r}
+    builders = {
+        _builder_family(r["builder_family"])
+        or (r["builder_family"].strip().lower() if isinstance(r["builder_family"], str) else None)
+        for r in first if "builder_family" in r
+    }
     if len(builders) > 1:
         raise ValueError("conflicting builder_family")
     intake = {
@@ -534,7 +574,7 @@ def _first_review(rows: list[dict], route: str) -> tuple[str | None, float | Non
     ]
     if not first:
         return None, None
-    if len(first) != 1 or first[0].get("executed_route") != route:
+    if len(first) != 1 or _executed_route(first[0]) != route:
         raise ValueError("ambiguous or mismatched first review")
     raw_verdict = first[0].get("first_review_verdict")
     if raw_verdict is None:
