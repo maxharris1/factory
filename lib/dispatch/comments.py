@@ -1189,7 +1189,9 @@ class CommentsMixin:
                 f"orch:v1 comment {comment.id} was edited before it was handled; "
                 "post a new comment instead",
             )
-            self._wake_comment_problem(ticket, comment, "rejected", "rejected-edited", skip_allowed=skip_allowed)
+        self._wake_comment_problem(
+            ticket, comment, "rejected", "rejected-edited", skip_allowed=skip_allowed
+        )
         self._mark_handled(ticket, comment.id, "rejected-edited")
 
     def _duplicate_verdict(

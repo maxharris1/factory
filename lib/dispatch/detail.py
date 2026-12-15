@@ -372,6 +372,7 @@ class DetailMixin:
         head: str | None = None,
         once_key: str | None = None,
         skip_allowed: bool = True,
+        rejected_go: Comment | None = None,
     ) -> None:
         """T7: one Grok wake per stop, across restarts.
 
@@ -429,6 +430,27 @@ class DetailMixin:
                 "SELECT 1 FROM skipped_wakes WHERE dedupe_key = ?", (dedupe_key,)
             ).fetchone():
                 return
+            if rejected_go is not None:
+                stop = connection.execute(
+                    """
+                    SELECT paused_question_id FROM ticket_state
+                    WHERE repo = ? AND ticket_id = ? AND workflow_state = 'waiting-max'
+                    """,
+                    (repo.lower(), ticket_id),
+                ).fetchone()
+                if stop is not None:
+                    skip_allowed = False
+                    payload = json.loads(request.detail or "{}")
+                    payload["workflow_state"] = "waiting-max"
+                    if stop_id := stop["paused_question_id"]:
+                        payload["stop_comment_id"] = stop_id
+                        payload["stop"] = self._wake_link(repo, ticket_id, stop_id)
+                    payload["note"] = "Review the stop and ask the approver for a fresh, unedited decision."
+                    request = replace(
+                        request, detail=json.dumps(payload, separators=(",", ":"), sort_keys=True)
+                    )
+                elif not self._trusted_bots(rejected_go):
+                    return
             if skip_allowed and self._skips_wake(connection, ticket, reason):
                 if not connection.execute(
                     "SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)
@@ -1173,7 +1195,22 @@ class DetailMixin:
         *,
         skip_allowed: bool = True,
     ) -> None:
-        if not self._trusted_bots(comment):
+        bots = self._trusted_bots(comment)
+        try:
+            fields = parse_comment(comment.body).as_dict()
+        except HandoffError:
+            fields = {}
+        recovery_go = (
+            reason == "rejected"
+            and fields.get("kind") == "go"
+            and fields.get("role") == "approver"
+            and fields.get("from") in ("approver", ORCHESTRATOR)
+            and (
+                ORCHESTRATOR in bots
+                or (self.approvals.app_trust and self.approvals.may_approve(comment.author))
+            )
+        )
+        if not bots and not recovery_go:
             return
         detail = {
             "project_bot": ticket.grok_bot,
@@ -1186,18 +1223,19 @@ class DetailMixin:
             or APPROVE_REJECTION_NOTES.get(outcome)
         )
         if outcome in _VERDICT_AUTHOR_REJECTIONS:
-            try:
-                sender = parse_comment(comment.body).as_dict().get("from")
-            except HandoffError:
-                sender = None
+            sender = fields.get("from")
             note = (
                 f"expected a verdict from {ticket.factory.reviewer_harness}-bot (reviewer of"
                 f" record); this one is from={sender} by login {comment.author}"
             )
         if note is not None:
             detail["note"] = note
-        orchestrator_command = self._is_orchestrator_command(ticket, comment)
-        if orchestrator_command:
+        if (
+            fields.get("kind") in ORCHESTRATOR_COMMAND_KINDS
+            and fields.get("from") == ORCHESTRATOR
+            and self._trusted(ticket, comment, fields, ORCHESTRATOR, role="orchestrator")
+        ):
+            skip_allowed = False
             workflow_state = self._review_context(ticket)[0]
             if workflow_state is not None:
                 detail["workflow_state"] = workflow_state
@@ -1207,18 +1245,8 @@ class DetailMixin:
             source_comment_id=comment.id,
             detail=json.dumps(detail, separators=(",", ":"), sort_keys=True),
             head=ticket.current_head,
-            skip_allowed=skip_allowed and not orchestrator_command,
-        )
-
-    def _is_orchestrator_command(self, ticket: TrackedTicket, comment: Comment) -> bool:
-        try:
-            fields = parse_comment(comment.body).as_dict()
-        except HandoffError:
-            return False
-        return (
-            fields.get("kind") in ORCHESTRATOR_COMMAND_KINDS
-            and fields.get("from") == "grok-bot"
-            and self._trusted(ticket, comment, fields, "grok-bot", role="orchestrator")
+            skip_allowed=skip_allowed,
+            rejected_go=comment if recovery_go else None,
         )
 
     def _project_wake_detail(
