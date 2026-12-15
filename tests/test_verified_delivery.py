@@ -587,6 +587,38 @@ def test_ac3_elapsed_uses_wall_span_and_censors_unfinished_usage():
         assert metric.per_verified is None
 
 
+@pytest.mark.parametrize(
+    "timing", [{"finished_at": CUTOFF + 1}, {"wall_seconds": 2}, {"updated_at": CUTOFF + 1}],
+    ids=["finish", "wall", "update"],
+)
+@pytest.mark.parametrize("sibling", [False, True], ids=["retry", "sibling"])
+def test_ac3_crossing_cutoff_preserves_live_attempt_coverage(timing, sibling):
+    specs = {(PROJECT, "initiative:flow"): acceptance("flow", "flow")}
+    flow = attempt("flow", "merged", 1, started_at=MERGE - 60, finished_at=MERGE, tokens=30, active_seconds=10)
+    first = attempt(
+        "cart", "merged" if sibling else "failed", 2, initiative_id="checkout",
+        started_at=MERGE - 50, finished_at=MERGE, tokens=20, active_seconds=5,
+    )
+    live = attempt(
+        "billing" if sibling else "cart", "running", None, initiative_id="checkout",
+        attempt=1 if sibling else 2, started_at=CUTOFF - 1,
+    )
+    later = dict(live, status="merged", cost_usd=9, tokens=500, active_seconds=2, shipped_at=CUTOFF + 1, **timing)
+    before = evaluate([flow, first, live], cutoff=CUTOFF, acceptance=specs)
+    after = evaluate([flow, first, later], cutoff=CUTOFF, acceptance=specs)
+
+    assert after.counts.verified == after.counts.pending == 1
+    assert after.reconciliation.reconciled
+    metrics = after.metrics
+    for metric, known in ((metrics.cost_usd, 3), (metrics.tokens, 50), (metrics.active_seconds, 15)):
+        assert metric.known_total == known
+        assert metric.coverage == 0.5
+        assert metric.total is metric.per_verified is None
+        assert metric.status == "unavailable"
+    assert after.reconciliation.route.source_distinct_attempts == 3
+    assert after == before
+
+
 def test_ac3_zero_usage_on_one_attempt_does_not_price_a_missing_retry():
     first = attempt("retry", "failed", 0, tokens=0, active_seconds=0)
     retry = attempt("retry", "merged", None, attempt=2)
