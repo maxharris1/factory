@@ -553,6 +553,14 @@ def _route_label(spec: object) -> str | None:
     return None
 
 
+def _execution_labels(row: Mapping[str, Any]) -> set[str | None]:
+    return {
+        _route_label(row[key])
+        for key in ("executed_route", "executed")
+        if row.get(key) is not None and not isinstance(row[key], bool)
+    }
+
+
 def _routes_match(assigned: str | None, executed: str | None) -> bool:
     if assigned is None or executed is None:
         return True
@@ -808,7 +816,10 @@ def _parse_row(
 
     raw_route_state = data.get("route")
     route_state = raw_route_state.strip().lower() if isinstance(raw_route_state, str) else ""
-    fallback = bool(_opt_flag(data.get("fallback", False), "fallback")) or route_state == "fallback"
+    fallback = (
+        bool(_opt_flag(data.get("fallback", False), "fallback")) or route_state == "fallback"
+        or len(_execution_labels(data)) > 1
+    )
     missing_execution = bool(_opt_flag(data.get("missing_execution", False), "missing_execution")) or (
         route_state == "missing-execution"
     )
