@@ -259,6 +259,29 @@ def test_four_hour_read_stop_keeps_cooldown_from_older_scan(monkeypatch, capsys)
     assert scans == [at(1, 46), at(2, 46), at(3, 46), at(4, 31), at(5, 47)]
 
 
+@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize("burst", [44, 45, 46])
+def test_read_cap_keeps_cooldown_from_previous_push(monkeypatch, capsys, burst, tail):
+    def at(hour, minute):
+        return NOW.replace(hour=hour, minute=minute)
+
+    def every_30s(start, count):
+        return [start + timedelta(seconds=30 * i) for i in range(count)]
+
+    stamps = [at(1, 46), at(2, 20)]
+    for hour in range(2, 7):
+        stamps += every_30s(at(hour, 46), 90)
+    stamps += [at(7, 46), *every_30s(at(8, 3), burst), at(8, 47), at(8, 48)]
+    assert len(stamps) == 455 + burst
+    history = []
+    if tail:
+        history = [audit_run(1, "workflow_dispatch", at(0, 45))]
+        history += [audit_run(2 + i, "push", at(0, 44) - timedelta(minutes=i), conclusion="cancelled") for i in range(95)]
+
+    scans = _replay_decide(monkeypatch, capsys, history, stamps)
+    assert scans == [at(hour, 46) for hour in range(1, 8)] + [at(8, 47)]
+
+
 @pytest.mark.parametrize("seconds", [30, 60])
 def test_dense_pushes_do_not_hide_fresh_receipt_or_repeat_fallback(monkeypatch, capsys, seconds):
     receipt = NOW.replace(minute=7)

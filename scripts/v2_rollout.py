@@ -194,11 +194,11 @@ def delivery(
     if scan is not None:
         return Delivery(gap=gap, scan=scan)
 
-    if prior_pushes:
-        oldest_slot = _slot(prior_pushes[0])
-        if _slot(self_created) - oldest_slot >= 2:
-            prior_pushes = [t for t in prior_pushes if _slot(t) > oldest_slot]
-    return Delivery(gap=gap, scan=bool(_fallback_scan(prior_pushes, self_created, None)), settled=False)
+    # The read cap left the decision open. Replay from the oldest read run, and keep the cooldown
+    # from the previous push: the next run cannot tell whether that push scanned.
+    previous = bool(prior_pushes) and _fallback_scan(prior_pushes[:-1], prior_pushes[-1], unread_before) is not False
+    scan = bool(_fallback_scan(prior_pushes, self_created, None)) and not previous
+    return Delivery(gap=gap, scan=scan, settled=False)
 
 
 def members(rows: dict[int, Row]) -> tuple[set[int], dict[int, int]]:
