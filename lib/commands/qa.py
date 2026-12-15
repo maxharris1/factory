@@ -13,21 +13,23 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import get_args
+from typing import Any, get_args
 
 from lib import health, qa_exploration, qa_fixture_db, qa_lane_investigation, qa_lane_measure, worktrees
 from lib import qa_runners, qa_smoke, verify_upkeep
-from lib.brief.qa import LaneKind
+from lib.brief.qa import LaneKind, Scenario
 from lib.factory_md import QA_RUNNERS, FactoryConfig, QaConfig, load_factory_md
 from lib.orch_yml import OrchConfig, Project, resolve_job_timeout
 from lib.poll_source import LivePollSource
 from lib.linear_upload import HttpLinear
 from lib.machines_yml import orch_host
+from lib.qa_charter import Probe
 from lib.qa_cloud import QaWorker, _scenario, db_account_reader, latest_machines, recipient_serving, serving_accounts_for
-from lib.qa_lane_measure import LaneBinding, LaneMeasurement, LaneProbes, LaneTarget, ScratchOwner
+from lib.qa_lane_investigation import Declined, Investigated, InvestigationRequest, ProbeRunner
+from lib.qa_lane_measure import LaneBinding, LaneProbes, LaneTarget, ScratchOwner
 from lib.qa_storage import S3Storage, StorageError, check_id, sweep
 from lib.queue import QueueError
 from lib.update_check import merge_base
@@ -37,6 +39,7 @@ from lib.commands.common import (
 )
 
 _SCRATCH = Path("/tmp")
+_SELECTION = "selection-rapid-switch"
 
 
 def _qa_worker(argv: list[str]) -> int:
@@ -164,7 +167,72 @@ def _probes() -> LaneProbes:
     return LaneProbes()
 
 
-def _measure_lane(args: argparse.Namespace, qa: QaConfig) -> tuple[LaneBinding, LaneMeasurement]:
+def _remaining_ms(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining * 1000
+
+
+@dataclass
+class _PageSelection:
+    page: Any
+    url: str
+    deadline: float
+
+    def _timeout(self) -> float:
+        if qa_lane_measure.loopback_origin(self.page.url) != qa_lane_measure.loopback_origin(self.url):
+            raise ValueError("selection left the lane origin")
+        return _remaining_ms(self.deadline)
+
+    def select(self, row: str) -> None:
+        selector = f'[data-qa-row={json.dumps(row, ensure_ascii=False)}]'
+        self.page.click(selector, no_wait_after=True, timeout=self._timeout())
+
+    def wait_settled(self, deadline: float) -> None:
+        self.page.wait_for_load_state("networkidle", timeout=_remaining_ms(deadline))
+
+    def refresh(self) -> None:
+        response = self.page.reload(timeout=self._timeout())
+        if problem := qa_lane_measure._lane_document_problem(self.url, self.page, response):
+            raise ValueError(problem)
+
+    def snapshot(self) -> tuple[str, str]:
+        selected = self.page.get_attribute(
+            '[data-qa-row][aria-selected="true"]', "data-qa-row", timeout=self._timeout(),
+        )
+        shown = self.page.get_attribute("[data-qa-detail]", "data-qa-detail", timeout=self._timeout())
+        return selected, shown
+
+
+def _selection_runner(probes: LaneProbes, url: str) -> ProbeRunner:
+    def run(_probe: Probe, folder: Path, deadline: float) -> qa_exploration.Observation:
+        try:
+            with probes.open_page() as page:
+                response = page.goto(url, timeout=_remaining_ms(deadline))
+                if problem := qa_lane_measure._lane_document_problem(url, page, response):
+                    raise ValueError(problem)
+                first, second = page.locator("body").evaluate(
+                    "body => Array.from(body.querySelectorAll('[data-qa-row]')).slice(0, 2).map(r => r.dataset.qaRow)",
+                    timeout=_remaining_ms(deadline),
+                )
+                if not first or not second or first == second:
+                    raise ValueError("selection requires two distinct rows")
+                return qa_lane_investigation.drive_selection_rapid_switch(
+                    _PageSelection(page, url, deadline), first, second, exploration_dir=folder, deadline=deadline,
+                )
+        except Exception as exc:
+            if time.monotonic() >= deadline:
+                raise TimeoutError from exc
+            raise
+
+    return run
+
+
+def _investigate_lane(
+    args: argparse.Namespace, qa: QaConfig, found: qa_exploration.Config,
+    scenarios: tuple[Scenario, ...], kind: LaneKind,
+) -> tuple[Investigated | Declined, dict[str, object]]:
     probes = _probes()
     root = _SCRATCH / check_id(args.lane, "lane")
     handle = baseline = None
@@ -183,52 +251,62 @@ def _measure_lane(args: argparse.Namespace, qa: QaConfig) -> tuple[LaneBinding, 
         target = LaneTarget(
             base_url=qa.lane.base_url, handle=handle, artifact_dir=artifacts, env=os.environ, baseline=baseline,
         )
-        return binding, qa_lane_measure.measure(binding, target, qa, probes=probes)
+        measurement = qa_lane_measure.measure(binding, target, qa, probes=probes)
+        request = InvestigationRequest(
+            lane_no=args.lane_no, kind=kind, binding=binding, measurement=measurement, qa=qa, exploration=found,
+            scenarios=scenarios, work_dir=args.folder, target=target, url=qa.lane.base_url, requested=(_SELECTION,),
+            lane_deadline=time.monotonic() + (args.deadline_epoch - time.time()),
+        )
+        runners = {_SELECTION: _selection_runner(probes, request.url)}
+        return qa_lane_investigation.investigate(request, runners), measurement.receipt()
 
 
-def _lane_offer(args: argparse.Namespace) -> tuple[str, dict[str, object] | None]:
+def _lane_offer(args: argparse.Namespace) -> tuple[Investigated | Declined, dict[str, object] | None]:
     loaded = qa_lane_investigation._read_result(args.folder)
-    if isinstance(loaded, qa_lane_investigation.Declined):
+    if isinstance(loaded, Declined):
         reason = "mandatory result not written" if loaded.reason == "no mandatory result" else loaded.reason
-        return reason, None
+        return Declined(reason), None
     result, _ = loaded
     if (
         not isinstance(result, dict) or type(result.get("lane")) is not int
         or result["lane"] != args.lane_no or result.get("run_id") != args.run or result.get("commit") != args.commit
     ):
-        return "mandatory result does not match lane", None
+        return Declined("mandatory result does not match lane"), None
     try:
         request = json.loads(args.request)
         kind = request["kind"]
         live = request["live"]
         found = qa_exploration.config(request["exploration"])
         if kind not in get_args(LaneKind) or found is None or not isinstance(live, list):
-            return "malformed request", None
+            return Declined("malformed request"), None
         fields = ("id", "criterion", "steps", "passes")
         if any(not isinstance(item[key], str) for item in live for key in fields):
-            return "malformed request", None
+            return Declined("malformed request"), None
         scenarios = tuple(_scenario(item) for item in live)
     except (ValueError, KeyError, TypeError, AttributeError):
-        return "malformed request", None
+        return Declined("malformed request"), None
     factory, _ = load_factory_md(Path("factory.md"))
     if factory is None or factory.qa is None or factory.qa.exploration is None:
-        return "exploration not enabled", None
-    qa = factory.qa
-    binding, measurement = _measure_lane(args, qa)
-    offer = qa_lane_measure.gate_exploration(measurement, binding, found, scenarios, qa, kind=kind)
-    if isinstance(offer, qa_exploration.Unavailable):
-        decision = offer.reason
-    elif not qa_exploration.has_handover_reserve(args.deadline_epoch - time.time(), offer.minutes):
-        decision = "too little lane time for the budget and Hand-over"
-    else:
-        decision = "offered"
-    return decision, measurement.receipt()
+        return Declined("exploration not enabled"), None
+    return _investigate_lane(args, factory.qa, found, scenarios, kind)
 
 
 def _qa_lane_investigate(args: argparse.Namespace) -> int:
     error = None
+    investigation = None
     try:
-        offer, receipt = _lane_offer(args)
+        outcome, receipt = _lane_offer(args)
+        if isinstance(outcome, Declined):
+            offer = outcome.reason
+        else:
+            offer = "offered"
+            record = outcome.exploration
+            investigation = {
+                "actions": outcome.actions,
+                "stopped": record.reason if isinstance(record, qa_exploration.Refused) else record.stopped,
+                "reset_verified": outcome.reset.verified,
+                "artifacts_intact": outcome.artifacts is not None and outcome.artifacts.intact,
+            }
     except Exception as exc:
         error = type(exc).__name__
         offer, receipt = f"error: {error}", None
@@ -236,7 +314,8 @@ def _qa_lane_investigate(args: argparse.Namespace) -> int:
         folder = args.folder / "exploration"
         folder.mkdir(parents=True, exist_ok=True)
         qa_lane_investigation._write_json(
-            folder / "measurement.json", {"offer": offer, "receipt": receipt, "error": error},
+            folder / "measurement.json",
+            {"offer": offer, "receipt": receipt, "error": error, "investigation": investigation},
         )
     except OSError as exc:
         offer = f"error: {type(exc).__name__}"
