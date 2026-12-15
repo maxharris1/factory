@@ -706,6 +706,15 @@ def test_capabilities_file_matches_host_check(
     assert (rc_host == 0) == (scenario == "proven")
 
 
+def test_docs_cover_every_state_and_missing_link() -> None:
+    guide = Path(__file__).resolve().parents[1] / "docs/architecture/qa.md"
+    section = guide.read_text(encoding="utf-8").partition("## Worker to dashboard replay readiness\n")[2]
+    section = section.partition("\n## ")[0]
+    assert section, "Missing replay readiness guide"
+    for value in (*readiness.STATES, *readiness.FIRST_MISSING_LINKS):
+        assert f"`{value}`" in section
+
+
 def test_host_check_is_offline_and_read_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -726,33 +735,42 @@ def test_host_check_is_offline_and_read_only(
             ("lane-u", QA_RECIPIENT, "cursor-cloud", "o/r", str(u_dir)),
         ],
     )
+    (state_dir / "qa-replay" / "qa").mkdir(parents=True)
+
+    def snapshot() -> dict[Path, tuple[int, bytes | None]]:
+        return {
+            p: (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest() if p.is_file() else None)
+            for p in tmp_path.rglob("*")
+        }
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("network call attempted during offline check")
+
+    monkeypatch.setattr(socket, "socket", no_network)
     os.chmod(db, 0o444)
     try:
-        before_hash = hashlib.sha256(db.read_bytes()).hexdigest()
-        before_mtime = db.stat().st_mtime_ns
-        before_tree = sorted(str(p.relative_to(root)) for p in root.rglob("*"))
-
-        def no_network(*args, **kwargs):
-            raise AssertionError("network call attempted during offline check")
-
-        monkeypatch.setattr(socket, "socket", no_network)
+        before = snapshot()
         env = {
             "HOME": str(home),
             "ORCH_STATE_DIR": str(state_dir),
-            "ORCH_REPLAY_ROOT": str(root),
             "DASHBOARD_DB_PATH": str(db),
             "DASHBOARD_REPLAY_ROOT": str(root),
             "DASHBOARD_SIGNIN": "1",
         }
-        rc = readiness.main(["--format", "json"], env=env)
+        assert readiness.main([], env=env) == 1
+        default = capsys.readouterr().out
+        assert "collection=progress-only" in default
+        assert "collection=not-collected" in default
+        assert default.count("first_missing=worker-collection") == 2
+        assert snapshot() == before
+
+        rc = readiness.main(["--format", "json"], env={**env, "ORCH_REPLAY_ROOT": str(root)})
         out = capsys.readouterr().out
         assert rc == 0
         payload = json.loads(out)
         assert payload["all_proven"] is True
 
-        assert hashlib.sha256(db.read_bytes()).hexdigest() == before_hash
-        assert db.stat().st_mtime_ns == before_mtime
-        assert sorted(str(p.relative_to(root)) for p in root.rglob("*")) == before_tree
+        assert snapshot() == before
     finally:
         os.chmod(db, 0o644)
 
