@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -215,6 +215,20 @@ class ChallengeRun:
 ChallengeRunner = Callable[[str, BuildRequest], ChallengeRun]
 
 
+class _ArmSource(str):
+    """A proposed test source that remembers which arm proposed it, so identical sources keep separate evidence."""
+
+    arm: str
+
+    @classmethod
+    def tag(cls, artifact: str | None, arm: str) -> str | None:
+        if not isinstance(artifact, str):
+            return artifact
+        tagged = cls(artifact)
+        tagged.arm = arm
+        return tagged
+
+
 def _usd(costs: Sequence[float]) -> Decimal:
     return sum((Decimal(str(cost)) for cost in costs), Decimal(0))
 
@@ -226,6 +240,10 @@ def _pin(tools: Sequence[str], prefix: str) -> str:
     return pins[0]
 
 
+def _costs(scored: dict[str, Any]) -> list[Any]:
+    return [a["cost_usd"] for a in scored["attempts"]] + [c["cost_usd"] for c in scored["checks"]]
+
+
 def _verdict(
     arm: str, run: ChallengeRun | None, scored: dict[str, Any], checks: list[dict[str, Any]],
     identity: IdentityComparison | None, budget: Budget,
@@ -233,11 +251,6 @@ def _verdict(
     status = scored["attempts"][0]["status"]
     if run is None or identity is None or status != "built":
         return status
-    costs = [a["cost_usd"] for a in scored["attempts"]]
-    if None in costs:
-        return "unknown-spend"
-    if len(costs) > budget.max_attempts or _usd(costs) > _usd([budget.max_cost_usd]):
-        return "over-budget"
     targeted = arm == "targeted"
     if not (isinstance(run.condition, str) and run.condition in CONDITIONS if targeted else run.condition is None):
         return "invalid-condition"
@@ -251,6 +264,11 @@ def _verdict(
         return "unscorable-identity"
     if any(c["observed"] is None for c in checks):
         return "unscorable-execution"
+    costs = _costs(scored)
+    if None in costs:
+        return "unknown-spend"
+    if len(scored["attempts"]) > budget.max_attempts or _usd(costs) > _usd([budget.max_cost_usd]):
+        return "over-budget"
     if any(c["control"] == "positive" and c["observed"] != "pass" for c in checks):
         return "false-alarm"
     if all(c["observed"] == "pass" for c in negatives):
@@ -293,10 +311,12 @@ def run_challenge(
             raise ValueError("a hidden control names one condition")
         cases[key] = case
 
-    evidence: dict[tuple[str, str], ControlObservation] = {}
+    evidence: dict[str, list[tuple[str, ControlObservation]]] = {arm: [] for arm in ARMS}
 
     def observe(test: str, revision: str) -> Observation:
-        evidence[test, revision] = observed = controls.observe(test, revision)
+        assert isinstance(test, _ArmSource)
+        observed = controls.observe(str(test), revision)
+        evidence[test.arm].append((revision, observed))
         if observed.single is None:
             raise ValueError("the runner did not observe exactly one case")
         return observed.single
@@ -306,7 +326,7 @@ def run_challenge(
     def builder(arm: str) -> Builder:
         def build(request: BuildRequest) -> Sequence[Attempt]:
             runs[arm] = runner(arm, request)
-            return runs[arm].attempts
+            return [replace(a, artifact=_ArmSource.tag(a.artifact, arm)) for a in runs[arm].attempts]
         return Builder(arm, build)
 
     suite = Suite(controls.version, tuple(cases.values()), observe)
@@ -317,9 +337,11 @@ def run_challenge(
         run = runs.get(arm)
         test = next((a.artifact for a in run.attempts if a.number == 1), None) if run else None
         identity = compare_test_identity(test, baseline) if isinstance(test, str) else None
+        log = evidence[arm]
         checks = []
-        for key, case in cases.items():
-            observed = evidence.get((test, case.probe)) if test is not None else None
+        for index, (key, case) in enumerate(cases.items()):
+            revision, observed = log[index] if index < len(log) else (None, None)
+            observed = observed if revision == case.probe else None
             single = observed.single if observed else None
             checks.append({
                 "requirement": case.requirement, "control": "negative" if case.expected == "fail" else "positive",
@@ -327,7 +349,7 @@ def run_challenge(
                 "observed": single.actual if single else None,
                 "collected": observed.collected if observed else None,
             })
-        costs = [a["cost_usd"] for a in scored["attempts"]]
+        costs = _costs(scored)
         verdict = _verdict(arm, run, scored, checks, identity, budget)
         arms[arm] = {
             "verdict": verdict,

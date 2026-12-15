@@ -239,7 +239,7 @@ def test_both_arms_get_identical_blind_requests_and_matched_limits():
     }
     general, targeted = result["arms"]["general"], result["arms"]["targeted"]
     assert (general["verdict"], targeted["verdict"], targeted["hit"]) == ("vacuous", "hit", True)
-    assert targeted["condition"] == "ordering" and targeted["spent_usd"] == 1.0
+    assert targeted["condition"] == "ordering" and targeted["spent_usd"] == 1.2
     assert targeted["identity"] == {"status": "distinct", "reason": None}
     assert [(c["control"], c["condition"], c["expected"], c["observed"], c["collected"]) for c in targeted["checks"]] == [
         ("positive", None, "pass", "pass", 1), ("negative", "ordering", "fail", "fail", 1),
@@ -317,10 +317,51 @@ def test_equal_spend_at_the_ceiling_is_within_budget_for_both_arms():
 
     general = "def test_all():\n    assert dedupe([3, 1, 3]) == [3, 1]\n"
     result = run_challenge(
-        RECORD, WORK, ENV, Budget(2, 0.30), CONTROLS, BASELINE,
+        RECORD, WORK, ENV, Budget(2, 0.50), CONTROLS, BASELINE,
         runner(general=arm(0.15, 0.15, general), targeted=arm(0.10, 0.20, TARGETED, "ordering")),
     )
-    assert [(a["spent_usd"], a["verdict"]) for a in result["arms"].values()] == [(0.3, "hit"), (0.3, "hit")]
+    assert [(a["spent_usd"], a["verdict"]) for a in result["arms"].values()] == [(0.5, "hit"), (0.5, "hit")]
+
+
+@pytest.mark.parametrize("call, failure", [
+    (0, TimeoutError()), (2, TimeoutError()),
+    (0, ControlObservation(2, ("pass", "pass"), 0.1, False)), (2, ControlObservation(2, ("pass", "pass"), 0.1, False)),
+])
+def test_identical_sources_keep_each_arms_own_control_evidence(call, failure):
+    calls = []
+
+    def observe(test, revision):
+        calls.append(revision)
+        if len(calls) - 1 == call:
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        return _exec_control(test, revision)
+
+    result = challenge(general=proposal(TARGETED), controls=replace(CONTROLS, observe=observe))
+    broken, intact = ("general", "targeted") if call == 0 else ("targeted", "general")
+    assert result["arms"][broken]["verdict"] == "unscorable-execution"
+    assert [(c["observed"], c["collected"]) for c in result["arms"][broken]["checks"]] == [
+        (None, 2 if isinstance(failure, ControlObservation) else None), (None, None),
+    ]
+    assert result["arms"][intact]["verdict"] == "hit"
+    assert [(c["observed"], c["collected"]) for c in result["arms"][intact]["checks"]] == [("pass", 1), ("fail", 1)]
+
+
+@pytest.mark.parametrize("attempt_cost, observation_costs, spent, expected", [
+    (1.0, {"fixed": 0.1, "broken": 0.1}, 1.2, "hit"),
+    (1.0, {"fixed": 0.1, "broken": None}, None, "unknown-spend"),
+    (1.0, {"fixed": 2.5, "broken": 2.5}, 6.0, "over-budget"),
+    (4.8, {"fixed": 0.1, "broken": 0.1}, 5.0, "hit"),
+    (4.8, {"fixed": 0.1, "broken": 0.11}, 5.01, "over-budget"),
+])
+def test_control_observation_costs_count_toward_spend_and_budget(attempt_cost, observation_costs, spent, expected):
+    def observe(test, revision):
+        return replace(_exec_control(test, revision), cost_usd=observation_costs[revision])
+
+    result = challenge(targeted=proposal(TARGETED, "ordering", cost=attempt_cost), controls=replace(CONTROLS, observe=observe))
+    targeted = result["arms"]["targeted"]
+    assert (targeted["spent_usd"], targeted["verdict"]) == (spent, expected)
 
 
 def test_report_length_never_changes_the_result():
