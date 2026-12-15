@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from scripts.route_trial_report import TrialSpec
 
 _Worker = TypeVar("_Worker", review_worker.ReviewWorkerConfig, ReviewAdapter)
+CONFLICTING_EXECUTION = "conflicting-execution"
 _MODEL_FAMILIES = frozenset({"anthropic", "openai", "google", "xai"})
 _ROW_TIMESTAMP_FIELDS = (
     "at", "as_of", "started_at", "created_at", "finished_at", "completed_at", "updated_at", "last_event_at",
@@ -44,7 +45,10 @@ def _is_first_attempt(row: dict) -> bool:
 
 
 def _executed_route(row: dict) -> str | None:
-    return eval_route_outcomes._route_label(eval_route_outcomes._first_present(row, "executed_route", "executed"))
+    labels = eval_route_outcomes._execution_labels(row)
+    if len(labels) > 1:
+        return CONFLICTING_EXECUTION
+    return next(iter(labels), None)
 
 
 def _assigned_route(row: dict) -> str | None:

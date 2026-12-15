@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import json
 import sqlite3
@@ -582,6 +583,7 @@ def test_no_call_export_accepts_normalized_execution_and_scope_aliases(
 ):
     head = recorded[0]["events"][-1]["head"]
     outcomes, judgments = _with_coverage_fields(*paired, head)
+    canonical = copy.deepcopy(outcomes)
     row = outcomes["rows"][1]
 
     if scenario == "executed-string-alias":
@@ -606,6 +608,11 @@ def test_no_call_export_accepts_normalized_execution_and_scope_aliases(
     assert cov["complete"] == 2
     assert cov["production_comparisons"] == 2
     assert report["reconciliation"]["funnel"]["mature_outcome"] == 2
+    assert cov["export"]["shadow_pairs"] == 2
+    assert cov["report"]["identical_case"]["pairs"] == 2
+    assert report["decision"]["identical_case"]["pairs"] == 2
+    assert report == json.loads(_run(tmp_path, inputs, canonical, judgments, include_private=True))
+    assert _run(tmp_path, inputs, outcomes, judgments) == _run(tmp_path, inputs, canonical, judgments)
 
 
 @pytest.mark.parametrize("scenario,shortfall", [
@@ -613,6 +620,23 @@ def test_no_call_export_accepts_normalized_execution_and_scope_aliases(
     ("conflicting-review-requested-alias", "conflicting-assignment"),
     ("conflicting-review-route-alias", "conflicting-assignment"),
     ("executed-alias-fallback", "fallback"),
+    ("executed-dict-alias-fallback", "fallback"),
+    ("executed-false", "unverified-execution"),
+    ("executed-missing", "unverified-execution"),
+    ("executed-alias-contradiction", "fallback"),
+    ("executed-alias-unknown-contradiction", "fallback"),
+    ("executed-alias-blank-contradiction", "fallback"),
+    ("executed-alias-review-contradiction", "fallback"),
+    ("executed-route-false-alias", "unverified-execution"),
+    ("executed-route-true-alias", "unverified-execution"),
+    ("executed-alias-false-contradiction", "fallback"),
+    ("executed-route-null-alias", "unverified-execution"),
+    ("executed-route-object-alias", "unverified-execution"),
+    ("executed-route-object-alone", "unverified-execution"),
+    ("executed-route-object-flag", "unverified-execution"),
+    ("executed-route-object-activity", "unverified-execution"),
+    ("executed-route-null-activity", "unverified-execution"),
+    ("executed-route-object-other-alias", "fallback"),
     ("non-execution-pin-conflict", "unverified-execution"),
     ("invalid-row-timestamp", "missing-revision"),
 ])
@@ -634,6 +658,55 @@ def test_no_call_export_publishes_shortfalls_for_conflicting_first_rows(
     elif scenario == "executed-alias-fallback":
         row.pop("executed_route")
         row["executed"] = CLAUDE
+    elif scenario == "executed-dict-alias-fallback":
+        row.pop("executed_route")
+        row["executed"] = {"harness": "claude", "model": "claude-opus-4-6"}
+    elif scenario == "executed-false":
+        row.pop("executed_route")
+        row["executed"] = False
+    elif scenario == "executed-missing":
+        row.pop("executed_route")
+    elif scenario == "executed-alias-contradiction":
+        outcomes["rows"].append({**row, "status": "running", "at": B + 0.5, "executed": CLAUDE})
+        del outcomes["rows"][-1]["executed_route"]
+        for key in ("first_review_verdict", "reviewed_head"):
+            outcomes["rows"][-1].pop(key, None)
+    elif scenario in ("executed-route-false-alias", "executed-route-true-alias"):
+        row.update(executed_route="true" in scenario, executed=CODEX)
+    elif scenario in ("executed-route-object-alone", "executed-route-object-flag"):
+        row["executed_route"] = {"harness": "codex", "model": "gpt-5"}
+        row.pop("executed", None)
+        if scenario == "executed-route-object-flag":
+            row["executed"] = True
+    elif scenario == "executed-route-object-activity":
+        outcomes["rows"].append({
+            **row, "status": "running", "at": B + 0.5,
+            "executed_route": {"harness": "codex", "model": "gpt-5"}, "executed": CODEX,
+        })
+        for key in ("first_review_verdict", "reviewed_head"):
+            outcomes["rows"][-1].pop(key, None)
+    elif scenario == "executed-route-null-activity":
+        outcomes["rows"].append({**row, "status": "running", "at": B + 0.5, "executed_route": None})
+        for key in ("first_review_verdict", "reviewed_head"):
+            outcomes["rows"][-1].pop(key, None)
+        row["executed"] = row.pop("executed_route")
+    elif scenario == "executed-route-object-other-alias":
+        row.update(executed_route={"harness": "codex", "model": "gpt-5"}, executed=CLAUDE)
+    elif scenario in ("executed-route-null-alias", "executed-route-object-alias"):
+        canonical = None if "null" in scenario else {"harness": "codex", "model": "gpt-5"}
+        row.update(executed_route=canonical, executed=CODEX)
+    elif scenario in (
+        "executed-alias-unknown-contradiction", "executed-alias-blank-contradiction",
+        "executed-alias-false-contradiction",
+    ):
+        canonical = {"unknown": "unknown", "blank": " ", "false": False}[scenario.split("-")[2]]
+        outcomes["rows"].append({
+            **row, "status": "running", "at": B + 0.5, "executed_route": canonical, "executed": CLAUDE,
+        })
+        for key in ("first_review_verdict", "reviewed_head"):
+            outcomes["rows"][-1].pop(key, None)
+    elif scenario == "executed-alias-review-contradiction":
+        row["executed"] = CLAUDE
     elif scenario == "non-execution-pin-conflict":
         outcomes["rows"].append({
             **outcomes["rows"][0], "status": "running", "model_version": "m2", "at": B + 0.5,
@@ -653,6 +726,8 @@ def test_no_call_export_publishes_shortfalls_for_conflicting_first_rows(
     assert report["reconciliation"]["funnel"]["mature_outcome"] == 1
     if scenario != "invalid-row-timestamp":
         assert report["reconciliation"]["exclusions"][shortfall] == 1
+    if scenario.startswith("executed"):
+        assert report["decision"]["identical_case"]["pairs"] == 1
 
 
 @pytest.mark.parametrize("scenario,shortfall", [

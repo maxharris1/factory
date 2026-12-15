@@ -553,6 +553,29 @@ def _route_label(spec: object) -> str | None:
     return None
 
 
+def _invalid_execution_route(row: Mapping[str, Any]) -> bool:
+    """A present canonical route, null included, must be a real route string."""
+    if "executed_route" not in row:
+        return False
+    value = row["executed_route"]
+    return not isinstance(value, str) or _norm_text(value) is None
+
+
+def _alias_label(row: Mapping[str, Any]) -> str | None:
+    alias = row.get("executed")
+    return None if isinstance(alias, bool) else _route_label(alias)
+
+
+def _execution_labels(row: Mapping[str, Any]) -> set[str | None]:
+    if _invalid_execution_route(row):
+        return {None}
+    return {
+        _route_label(row[key])
+        for key in ("executed_route", "executed")
+        if row.get(key) is not None and not (key == "executed" and isinstance(row[key], bool))
+    }
+
+
 def _routes_match(assigned: str | None, executed: str | None) -> bool:
     if assigned is None or executed is None:
         return True
@@ -804,11 +827,16 @@ def _parse_row(
         raw_route = data["route"].strip().lower()
         if raw_route not in ("assigned", "fallback", "missing-execution", UNKNOWN):
             assigned_route = data["route"].strip()
-    executed_route = _route_label(_first_present(data, "executed_route", "executed"))
+    invalid_route = _invalid_execution_route(data)
+    executed_route = None if invalid_route else _route_label(_first_present(data, "executed_route", "executed"))
 
     raw_route_state = data.get("route")
     route_state = raw_route_state.strip().lower() if isinstance(raw_route_state, str) else ""
-    fallback = bool(_opt_flag(data.get("fallback", False), "fallback")) or route_state == "fallback"
+    fallback = (
+        bool(_opt_flag(data.get("fallback", False), "fallback")) or route_state == "fallback"
+        or len(_execution_labels(data)) > 1
+        or (invalid_route and not _routes_match(assigned_route, _alias_label(data)))
+    )
     missing_execution = bool(_opt_flag(data.get("missing_execution", False), "missing_execution")) or (
         route_state == "missing-execution"
     )
