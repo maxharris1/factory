@@ -12,10 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard import render_pages, tickets_json
+from lib.dashboard import RECORDS, render_pages, tickets_json
 from tests.dashboard_test_support import CHROME, QuietHandler, _Chrome, publish_assets
+from tests.test_dashboard_knowledge_view import CLAIM, GUIDANCE, _job
 from tests.test_dashboard_run_view import JOB, _finished_job, _job_snapshot, _running
 from tests.test_dashboard_story import RUNNING, _query
+from tests.test_dashboard_ticket_band import SECTIONS
 from tests.test_dashboard_ticket_view import HASH
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="Chrome is not installed")
@@ -70,8 +72,11 @@ def _handler(closing: threading.Event, session: dict) -> type:
 
 
 @contextlib.contextmanager
-def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool, session: dict = SESSION):
+def _run_view_page(tmp_path: Path, width: int, height: int, ended: bool, session: dict = SESSION,
+                   knowledge: dict | None = None):
     snapshot = _job_snapshot(tmp_path)
+    if knowledge is not None:
+        snapshot[RECORDS][RUNNING]["knowledge"] = knowledge
     _running(snapshot).update({"stoppable": True, "steerable": True})
     next(t for t in snapshot["tickets"] if t["ticket_id"] == "40")["title"] = "Fit the run view on a phone"
     where = HASH + "&job=" + _finished_job(snapshot, True) if ended else _query(RUNNING)
@@ -186,7 +191,7 @@ if (!d || !d.open) return null;
 const r = d.getBoundingClientRect();
 return {top: r.top, bottom: r.bottom, title: d.querySelector('h2').textContent,
         band: {title: !!d.querySelector('.tb-title'), state: !!d.querySelector('.tb-state'),
-               panels: d.querySelectorAll('.jd-panel').length},
+               panels: [...d.querySelectorAll('.jd-panel')].map(n => n.dataset.sec)},
         cards: [...d.querySelectorAll('.sd-section:not([hidden]) > summary')].map(n => n.innerText.replace(/\s+/g, ' '))};
 })()"""
 
@@ -232,8 +237,33 @@ def test_a_live_run_at_390_shows_its_band_as_one_row_whose_id_opens_a_sheet(tmp_
     assert band["opener"] == 1 and band["hidden"] and band["page"] == {"width": 390, "height": 844}, band
     for sheet in sheets:
         assert sheet["title"].startswith("Ticket ") and sheet["bottom"] <= 844, sheet
-        assert sheet["band"] == {"title": True, "state": True, "panels": 3}, sheet
+        assert sheet["band"] == {"title": True, "state": True, "panels": list(SECTIONS)}, sheet
     assert at["page"] == {"width": 390, "height": 844, "top": 0} and at["scrollers"] == ["run-thread"], at
+
+
+LONG = "Run test_report_mode_waits_for_accepted_approve_while_block_starts_on_ready before shipping."
+WIDE = r"""(() => {
+const d = document.querySelector('dialog.rr-sheet'), ctx = d.querySelector('.st-context');
+const right = Math.max(...[...ctx.querySelectorAll('*')].map(n => n.getBoundingClientRect().right));
+return {sheet: [d.scrollWidth, d.clientWidth], right: right, view: innerWidth,
+        text: ctx.querySelector('.st-ctx-facts').innerText};
+})()"""
+
+
+def test_a_ticket_sheet_at_390_wraps_long_project_context_without_scrolling_sideways(tmp_path: Path) -> None:
+    long_path = {**GUIDANCE["provenance"], "path": "docs/plans/qa-phase3-product-rollout-with-a-long-name.md"}
+    facts = [{**GUIDANCE, "snippet": LONG, "provenance": long_path}, CLAIM]
+    with _run_view_page(tmp_path, 390, 844, ended=False,
+                        knowledge={"jobs": [_job("77aa88bb", "fix", facts=facts)], "more": 0}) as chrome:
+        _tap(chrome, ".tb-open")
+        chrome.wait_for("!" + CLOSED, "the sheet")
+        _tap(chrome, "dialog.rr-sheet [data-band=context]")
+        chrome.wait_for("!document.querySelector('dialog.rr-sheet .st-context').hidden", "the context panel")
+        _tap(chrome, "dialog.rr-sheet .st-ctx > summary")
+        chrome.wait_for("document.querySelector('dialog.rr-sheet .st-ctx').open", "the fix job's facts")
+        wide = chrome.run(WIDE)
+    assert LONG in wide["text"], wide
+    assert wide["sheet"][0] == wide["sheet"][1] and wide["right"] <= wide["view"], wide
 
 
 def test_a_live_run_at_390_opens_its_rail_from_more_in_the_header(tmp_path: Path) -> None:

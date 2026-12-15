@@ -316,7 +316,7 @@ def test_the_script_resolves_like_the_server(tmp_path: Path) -> None:
     assert 'data-ticket="MaxHarris1/Cleffy#40"' in exact and 'data-px-key="job-q-caps"' in _run_view(exact)
 
 
-STORY_SECTIONS = ["journey", "checks", "next", "story"]
+STORY_SECTIONS = ["journey", "checks", "next", "context", "story"]
 STORY_LOADING = ('<section class="panel"><h1><span>Loading ticket</span></h1><p class="empty">Loading ticket {}… '
                  'Pick a ticket on the <a href="tickets.html">Tickets page</a>.</p></section>')
 ELAPSED_TILE = '<div class="jd-tile"><b>{}</b><span>T+ on box</span></div>'

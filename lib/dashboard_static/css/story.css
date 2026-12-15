@@ -161,3 +161,13 @@
 .st-page .st-facts dd::after{content:" · ";color:var(--muted)}
 .st-page .st-facts dd:last-child::after{content:none}
 }
+.st-context{overflow-wrap:anywhere}
+.st-ctx>summary{cursor:pointer;list-style:none}
+.st-ctx>summary::-webkit-details-marker{display:none}
+.st-ctx>summary .st-state::after{content:" ▸";font-weight:400;color:var(--muted)}
+.st-ctx[open]>summary .st-state::after{content:" ▾"}
+.st-ctx-facts{margin:0;padding:0;list-style:none}
+.st-ctx-facts>li{padding:6px 0;border-top:1px solid var(--line)}
+.st-ctx-facts .st-facts{margin-left:0}
+.st-page .st-ctx-snip{margin:0 0 4px;color:var(--text)}
+.st-ctx-left{color:var(--muted)}
