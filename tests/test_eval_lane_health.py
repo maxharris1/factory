@@ -180,3 +180,27 @@ def test_lane_time_needs_a_known_first_start():
 
     assert tally.attempt_seconds == {"product": 600}
     assert (tally.timed_lanes, tally.lane_seconds) == (0, 0)
+
+
+def test_launch_restamp_keeps_the_running_start():
+    launched = [_obs("l1", 5, "launching", started=0), _obs("l1", 60, "running", started=15),
+                {**_obs("l1", 630, "reported", started=15), "finished_at": T + 615}]
+    pre_window = [_obs("p1", 5, "launching", started=-100, slice=1), _obs("p1", 60, "running", started=-90, slice=1),
+                  _obs("p1", 300, "reported", started=-90, slice=1)]
+
+    assert _build(launched + pre_window).groups == {("claude-cloud", "head"): Tally(
+        lanes=1, attempts=1, attempt_outcomes={"product": 1}, attempt_seconds={"product": 600},
+        first_outcomes={"product": 1}, final_outcomes={"product": 1}, timed_lanes=1, lane_seconds=600,
+    )}
+
+
+def test_conflicting_finish_at_the_last_read_is_unknown():
+    observations = [_obs("c1", 0, "running"),
+                    {**_obs("c1", 900, "reported"), "finished_at": T + 600},
+                    {**_obs("c1", 900, "reported"), "finished_at": T + 700}]
+
+    tally = _build(observations).groups[("claude-cloud", "head")]
+
+    assert tally.attempt_outcomes == {"unknown": 1}
+    assert tally.attempt_seconds == {}
+    assert (tally.timed_lanes, tally.lane_seconds) == (0, 0)

@@ -11,9 +11,11 @@ fallback starts a new lane instead of rescuing an old one.
 Only attempts of `repo` that started in [since, until) count, whatever the job's
 later fate (active, cancelled, failed, unmerged). An attempt's outcome is its
 latest observation before `until`; observations at or after `until` are ignored,
-so later work cannot improve the frozen result. An attempt ends at its
-`finished_at`, else at the first read of its final state, so rereading a closed
-row adds no time. A missing or inconsistent timestamp, no observation before `until`, disagreeing observations at the
+so later work cannot improve the frozen result. Its start is the
+`started_at` of its latest read, since launch restamps the row when it starts
+running. An attempt ends at its `finished_at`, else at the first read of its
+final state, so rereading a closed row adds no time. A missing or inconsistent
+timestamp, no observation before `until`, disagreeing observations at the
 latest instant or an unrecognised state make the outcome unknown.
 """
 
@@ -96,19 +98,22 @@ def _attempt(lane_id: str, seen: list[dict], until: float) -> _Attempt:
     lane = lanes.pop()
     timed = [o for o in seen if o["at"] is not None]
     before = [o for o in timed if o["at"] < until]
-    started = _agreed(o["started_at"] for o in before or seen)
+    latest = before or timed or seen
+    top = max((o["at"] for o in latest if o["at"] is not None), default=None)
+    started = _agreed(o["started_at"] for o in latest if o["at"] == top)
     start = min((o["at"] for o in timed), default=None) if started is None else started
     if not before or len(timed) < len(seen):
         return _Attempt(lane_id, lane, start, "unknown", None, started)
     last_at = max(o["at"] for o in before)
     final = _agreed((o["state"], o["reason"]) for o in before if o["at"] == last_at)
-    if started is None or final is None or last_at < started:
+    finishes = {o.get("finished_at") for o in before if o["at"] == last_at}
+    if started is None or final is None or len(finishes) > 1 or last_at < started:
         return _Attempt(lane_id, lane, start, "unknown", None, started)
     outcome = _outcome(*final)
     if outcome not in _TIMED:
         return _Attempt(lane_id, lane, start, outcome, None, started)
     changed = max((o["at"] for o in before if (o["state"], o["reason"]) != final), default=None)
-    finished = _agreed(o.get("finished_at") for o in before if o["at"] == last_at)
+    finished = finishes.pop()
     end = finished if finished is not None else min(
         o["at"] for o in before if (o["state"], o["reason"]) == final and (changed is None or o["at"] > changed))
     if not started <= end <= last_at:
