@@ -114,7 +114,7 @@ commands:
   eval-corpus      export a labeled corpus or cohort, or score offline classifier predictions
   experiments      offline reproducible experiment report comparing outcomes, attribution and recovery
   initiative       preview ready layers, authorize staged publication, and inspect initiative evidence status
-  project          validate discovery records and project manifests
+  project          validate discovery records, adopt checkouts, and preview project plans
   knowledge        inspect project-scoped knowledge claims and why each is current
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
@@ -290,6 +290,26 @@ project init --record PATH --manifest PATH --state DIR
   and feature maps. Registered repositories require adoption. On success,
   write only DIR/progress.json and print a summary or the stored JSON.
   Exits 0 on success, 1 on findings, and 2 on usage, configuration or I/O errors.
+
+project adopt --checkout DIR --state DIR [--manifest PATH] [--record PATH]
+              [--as-of YYYY-MM-DD] [--orch PATH] [--features-dir DIR] [--json]
+  Inspect a registered local checkout read-only against orch.yml and an
+  optional manifest (defaulting to import_registration) and discovery record,
+  resolving journeys from --features-dir or the checkout's verify skill at
+  trusted_ref. On success, write only DIR/progress.json and print the
+  discovery report (or JSON with --json). Exits 0 on success, 1 on findings,
+  and 2 on usage, configuration, git or I/O errors.
+
+project plan --state DIR --profile {web,content,service,python,custom}
+             [--mode {create,adopt}] [--visibility {private,public}]
+             [--create-owner OWNER ...] [--repo OWNER/NAME] [--checkout DIR]
+             [--orch PATH] [--features-dir DIR] [--json]
+  Preview creating or adopting a project from DIR/progress.json without
+  contacting remotes or mutating checkouts or orch.yml. Saves the request,
+  serialized plan, digest and rendered dry run into DIR/progress.json
+  (dropping stale approval, apply and activation entries) and prints the
+  dry run (or JSON with --json). Exits 0 on success, 1 on manifest findings,
+  and 2 on usage, configuration, git or I/O errors.
 
 knowledge inspect --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
                   [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]
