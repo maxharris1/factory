@@ -597,7 +597,7 @@ factory:
   verify-factory/features/dashboard-inbox-acts.md: f9e51911fc033743bd7a3705c7aaa847d242f67219b002d233d094084f7792c6
   verify-factory/features/dashboard-inbox-order.md: 33845509f95db543d0492936e44c1240f379ef297505a352f4531f3d280f35b4
   verify-factory/features/dashboard-inbox-repos.md: 9386ea1da82f605ba04ba889663b851d91b272feb6071fac6b4928d0dc47441e
-  verify-factory/features/dashboard-mission-control.md: 603f51e3aaae2ca7a4b327b1223e883a4e19273eceab9fd435f1461a5781a6ef
+  verify-factory/features/dashboard-mission-control.md: 81482b537c9c79b692328af3575369d362692f0f490907e746d6d7635f810406
   verify-factory/features/dashboard-qa-lane.md: 91a40e95b8ed2d2466e7c39516f1278524bfd56e51d9af8d171f6023ba25d216
   verify-factory/features/dashboard-qa-run.md: 257a11235c2b3bdb39cd0a411dc63e0079a5ddeb5dd362deec8b0f25c22143bc
   verify-factory/features/dashboard-ticket-run.md: 1e28b0a43aae05149e34b0c3b34d482d5fbc4270b286371260d18fcc0ca62f76
