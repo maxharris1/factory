@@ -661,13 +661,18 @@ def _ungated(paragraphs: Iterable[str]) -> tuple[str, ...]:
     return tuple(text for text in paragraphs if not parse_gate_lines(text, ""))
 
 
-def _split_write_paths(part: SplitPart) -> tuple[str, ...]:
+def _split_write_paths(part: SplitPart, *, include_goal: bool = False) -> tuple[str, ...]:
     """The paths the part writes: its `Touches:` field, else every path its prose names
     except the read-only ones (see `_read_only_words`)."""
     if part.touches is not None:
         return part.touches
+    fields = (
+        (part.title, part.goal or "", part.scope, *part.criteria)
+        if include_goal
+        else (part.title, part.scope, *part.criteria)
+    )
     named: list[str] = []
-    for sentence in _SENTENCE_END.split("\n".join((part.title, part.goal or "", part.scope, *part.criteria))):
+    for sentence in _SENTENCE_END.split("\n".join(fields)):
         words = sentence.split()
         read_only = _read_only_words(words)
         named += [path for i, word in enumerate(words) if i not in read_only for path in path_tokens(word)]
@@ -755,8 +760,13 @@ def _path_list(words: list[str], start: int, paths: list[int]) -> set[int]:
         j = k
 
 
-def _split_write_set(part: SplitPart, parent: Collection[str]) -> tuple[str, ...]:
-    return tuple(path for path in _split_write_paths(part) if path_matches(parent, path))
+def _split_write_set(
+    part: SplitPart,
+    parent: Collection[str],
+    *,
+    include_goal: bool = False,
+) -> tuple[str, ...]:
+    return tuple(path for path in _split_write_paths(part, include_goal=include_goal) if path_matches(parent, path))
 
 
 def missing_qa_parts(
@@ -768,7 +778,11 @@ def missing_qa_parts(
         return ()
     missing: list[int] = []
     for number, part in enumerate(parts, 1):
-        write_paths = _split_write_set(part, parent_touches) if parent_touches else _split_write_paths(part)
+        write_paths = (
+            _split_write_set(part, parent_touches, include_goal=True)
+            if parent_touches
+            else _split_write_paths(part, include_goal=True)
+        )
         if any(matches_at_or_under(qa_paths, path) for path in write_paths) and not any(
             qa_tag(criterion) is not None for criterion in part.criteria
         ):

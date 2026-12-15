@@ -2688,3 +2688,87 @@ def test_qa_split_brief_rule_matches_intake_fallback_for_formatted_criteria_head
         factory_root=FACTORY_ROOT,
     )
     assert "Every part whose write set matches `qa.paths`" not in rendered_no_qa
+
+
+def test_non_qa_parent_retains_write_set_without_goal_inference(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    parent_body = (
+        "Risk: high\nPlan first: yes\nDepends on: none\n"
+        "Touches: lib/telemetry.py, tests/test_telemetry.py\n\n"
+        "## Acceptance criteria\n"
+        "- Count jobs.\n"
+        "- Check job counts.\n"
+    )
+    goal_only_plan = _two_part_plan(
+        "- ac-1: Count jobs.\nTouches: lib/telemetry.py",
+        "Goal: Update tests/test_telemetry.py.\n- ac-2: Check job counts.",
+    )
+
+    flow = DesignSplitFlow(tmp_path / "no-features-missing", issue_body=parent_body)
+    assert flow.plan("500", "ac=met", estimated(300, goal_only_plan)) == "waiting-max-size"
+    assert flow.actions.issues == {}
+    assert "missing-write-paths: part 2" in capsys.readouterr().err
+
+    extra_goal_plan = _two_part_plan(
+        "- ac-1: Count jobs.\nTouches: lib/telemetry.py",
+        "Goal: Update lib/telemetry.py.\n- ac-2: Check job counts in tests/test_telemetry.py.",
+    )
+    extra_flow = DesignSplitFlow(tmp_path / "no-features-extra-goal", issue_body=parent_body)
+    assert extra_flow.plan("500", "ac=met", estimated(300, extra_goal_plan)) == "auto-split"
+    assert list(extra_flow.actions.issues) == [300, 301]
+    _, second_body, _ = extra_flow.actions.issues[301]
+    assert parse_gate_lines(second_body, "owner/repo").touches == frozenset({"tests/test_telemetry.py"})
+
+    zero_qa_body = (
+        "Risk: high\nPlan first: yes\nDepends on: none\n"
+        f"Features: {REPLAY_JOURNEY}\n"
+        "Touches: lib/telemetry.py, tests/test_telemetry.py\n\n"
+        "## Acceptance criteria\n"
+        "- Count jobs.\n"
+        "- Check job counts.\n"
+    )
+    zero_qa_flow = QaPathSplitFlow(
+        tmp_path / "zero-qa-missing",
+        issue_body=zero_qa_body,
+        qa_plan_obj=_qa_plan((Journey(REPLAY_JOURNEY),), ()),
+    )
+    assert zero_qa_flow.plan("500", "ac=met", estimated(300, goal_only_plan)) == "waiting-max-size"
+    assert zero_qa_flow.actions.issues == {}
+    assert "missing-write-paths: part 2" in capsys.readouterr().err
+
+    parts = split_parts(goal_only_plan)
+    _, direct_body = split_issue(
+        "42",
+        "https://github.com/owner/repo/pull/42#issuecomment-500",
+        "500",
+        2,
+        parts[1],
+        "high",
+        (300,),
+        touches=("lib/telemetry.py", "tests/test_telemetry.py"),
+    )
+    assert parse_gate_lines(direct_body, "owner/repo").touches == frozenset()
+
+    qa_touches_parent = (
+        "Risk: high\nPlan first: yes\nDepends on: none\n"
+        f"Features: {REPLAY_JOURNEY}\n"
+        "Touches: lib/dashboard_static/**, lib/telemetry.py\n\n"
+        "## Acceptance criteria\n"
+        f"- qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\n"
+        "- Emit counters in `lib/telemetry.py`.\n"
+    )
+    qa_touches_flow = QaPathSplitFlow(
+        tmp_path / "qa-touches-goal",
+        issue_body=qa_touches_parent,
+        qa_plan_obj=_qa_plan((Journey(REPLAY_JOURNEY),), (QaCheck("ac-1", (REPLAY_JOURNEY,), REPLAY_TEXT),)),
+    )
+    qa_goal_split = _two_part_plan(
+        f"- ac-1: qa({REPLAY_JOURNEY}): {REPLAY_TEXT}\nTouches: lib/dashboard_static/js/a.js",
+        "Goal: Update lib/dashboard_static/js/x.js.\n- ac-2: Emit counters in `lib/telemetry.py`.",
+    )
+    assert qa_touches_flow.plan("500", "ac=met", estimated(300, qa_goal_split)) == "queued-plan-gap"
+    _no_tracker_writes(qa_touches_flow)
+    assert "auto-split rejected: qa-missing: part 2 touches qa paths and has no qa criterion" in capsys.readouterr().err
+    second = qa_touches_flow.claim("plan")
+    assert json.loads(second.request.detail)["unmapped"] == "qa-split 2"
