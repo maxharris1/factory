@@ -540,13 +540,10 @@ def propose(
 
     seen_obs_ids: set[tuple[ProjectId, str, str]] = set()
     seen_proof_ids: set[tuple[ProjectId, str, str]] = set()
-    seen_source_ticket: dict[tuple[ProjectId, str, str, str, str | None], tuple[RepoKey | None, str | None]] = {}
-    seen_url_ticket: dict[tuple[ProjectId, str, str], tuple[RepoKey | None, str | None]] = {}
-    seen_proof_source_ticket: dict[
-        tuple[ProjectId, str, str, str, str | None], tuple[RepoKey | None, str | None]
-    ] = {}
-    seen_proof_url_ticket: dict[tuple[ProjectId, str, str], tuple[RepoKey | None, str | None]] = {}
-    seen_tickets_by_lesson: set[tuple[ProjectId, RepoKey | None, str | None, str, str, bool]] = set()
+    seen_sources: set[tuple[ProjectId, str, str, str, str | None]] = set()
+    seen_urls: set[tuple[ProjectId, str, str]] = set()
+    seen_proof_sources: set[tuple[ProjectId, str, str, str, str | None]] = set()
+    seen_proof_urls: set[tuple[ProjectId, str, str]] = set()
 
     indexed = list(enumerate(ordered_input))
     indexed.sort(
@@ -577,41 +574,26 @@ def propose(
         proof_src = proof.source
         proof_src_id = (pid, lesson_key, proof_src.kind, proof_src.ref, proof_src.url)
         proof_url_id = None if proof_src.url is None else (pid, lesson_key, proof_src.url)
-        ticket_ref = (scope.repo_key, scope.ticket_id)
-        ticket_slot = (
-            pid,
-            scope.repo_key,
-            scope.ticket_id,
-            lesson_key,
-            item.sighting.observation.statement,
-            item.contrary,
-        )
 
         if (
             obs_id in seen_obs_ids
             or proof_id in seen_proof_ids
-            or (src_id in seen_source_ticket and seen_source_ticket[src_id] != ticket_ref)
-            or (url_id is not None and url_id in seen_url_ticket and seen_url_ticket[url_id] != ticket_ref)
-            or (proof_src_id in seen_proof_source_ticket and seen_proof_source_ticket[proof_src_id] != ticket_ref)
-            or (
-                proof_url_id is not None
-                and proof_url_id in seen_proof_url_ticket
-                and seen_proof_url_ticket[proof_url_id] != ticket_ref
-            )
-            or ticket_slot in seen_tickets_by_lesson
+            or src_id in seen_sources
+            or (url_id is not None and url_id in seen_urls)
+            or proof_src_id in seen_proof_sources
+            or (proof_url_id is not None and proof_url_id in seen_proof_urls)
         ):
             excluded.append((item, ExclusionReason.REPLAY))
             continue
 
         seen_obs_ids.add(obs_id)
         seen_proof_ids.add(proof_id)
-        seen_source_ticket.setdefault(src_id, ticket_ref)
+        seen_sources.add(src_id)
         if url_id is not None:
-            seen_url_ticket.setdefault(url_id, ticket_ref)
-        seen_proof_source_ticket.setdefault(proof_src_id, ticket_ref)
+            seen_urls.add(url_id)
+        seen_proof_sources.add(proof_src_id)
         if proof_url_id is not None:
-            seen_proof_url_ticket.setdefault(proof_url_id, ticket_ref)
-        seen_tickets_by_lesson.add(ticket_slot)
+            seen_proof_urls.add(proof_url_id)
 
         if item.contrary:
             excluded.append((item, ExclusionReason.CONTRARY))
@@ -828,7 +810,9 @@ def reopen_on_recurrence(
     known_proofs = {ref.proof_claim_id for ref in all_known_refs}
     known_locators = {ref.locator for ref in all_known_refs}
     known_proof_locators = {ref.proof_locator or ref.locator for ref in all_known_refs}
-    known_tickets = {(ref.repo_key, ref.ticket_id) for ref in all_known_refs}
+    known_positive_tickets = {
+        (ref.repo_key, ref.ticket_id) for ref in (*candidate.source_references, *candidate.reopened_by)
+    }
 
     pending_recurrences: list[CorrectionSighting] = []
     new_contrary: list[ContraryEvidence] = []
@@ -837,12 +821,11 @@ def reopen_on_recurrence(
         key=lambda item: (item.sighting.observation.source.recorded_at, str(item.sighting.observation.claim_id)),
     )
 
-    def _mark_seen(ref: SourceReference, proof_locator: str, ticket_slot: tuple[RepoKey | None, str]) -> None:
+    def _mark_seen(ref: SourceReference, proof_locator: str) -> None:
         known_obs.add(ref.observation_claim_id)
         known_proofs.add(ref.proof_claim_id)
         known_locators.add(ref.locator)
         known_proof_locators.add(proof_locator)
-        known_tickets.add(ticket_slot)
 
     for item in ordered:
         if _validate_single_sighting(item, contracts, now) is not None:
@@ -854,30 +837,28 @@ def reopen_on_recurrence(
             continue
         ref = _source_reference(item)
         proof_locator = ref.proof_locator or ref.locator
-        ticket_slot = (ref.repo_key, ref.ticket_id)
         if (
             ref.observation_claim_id in known_obs
             or ref.proof_claim_id in known_proofs
             or ref.locator in known_locators
             or proof_locator in known_proof_locators
-            or ticket_slot in known_tickets
         ):
             continue
         if item.contrary:
-            _mark_seen(ref, proof_locator, ticket_slot)
+            _mark_seen(ref, proof_locator)
             new_contrary.append(_contrary_record(item, "contrary-example"))
             continue
         if obs.statement != candidate.statement:
-            _mark_seen(ref, proof_locator, ticket_slot)
+            _mark_seen(ref, proof_locator)
             new_contrary.append(_contrary_record(item, "disagreeing-observation"))
             continue
         if any(_examples_conflict(item.failure, existing) for existing in candidate.supporting_failures):
-            _mark_seen(ref, proof_locator, ticket_slot)
+            _mark_seen(ref, proof_locator)
             new_contrary.append(_contrary_record(item, "conflicting-expected-behavior"))
             continue
         if obs.source.recorded_at <= candidate.demonstration.demonstrated_at:
             continue
-        _mark_seen(ref, proof_locator, ticket_slot)
+        _mark_seen(ref, proof_locator)
         pending_recurrences.append(item)
 
     accepted_items: list[CorrectionSighting]
@@ -913,6 +894,16 @@ def reopen_on_recurrence(
                     for item in sub:
                         new_contrary.append(_contrary_record(item, "conflicting-expected-behavior"))
 
+    unique_accepted: list[CorrectionSighting] = []
+    for item in accepted_items:
+        ref = _source_reference(item)
+        ticket_slot = (ref.repo_key, ref.ticket_id)
+        if ticket_slot in known_positive_tickets:
+            continue
+        known_positive_tickets.add(ticket_slot)
+        unique_accepted.append(item)
+    accepted_items = unique_accepted
+
     if not accepted_items and not new_contrary:
         return candidate
 
@@ -928,7 +919,6 @@ def reopen_on_recurrence(
     recurrences = [_source_reference(item) for item in accepted_items]
     new_judgments = [item.failure.product_judgment for item in accepted_items if item.failure.product_judgment is not None]
     merged_judgments = _normalize_judgments((*candidate.product_judgments, *new_judgments))
-    merged_failures = _normalize_failures((*candidate.supporting_failures, *(item.failure for item in accepted_items)))
     mechanism = candidate.mechanism
     check = candidate.check
     if any(j.blocks_demonstration for j in merged_judgments):
@@ -942,7 +932,7 @@ def reopen_on_recurrence(
         product_judgment=None,
         product_judgments=merged_judgments,
         contrary_evidence=merged_contrary,
-        supporting_failures=merged_failures,
+        supporting_failures=(*candidate.supporting_failures, *(item.failure for item in accepted_items)),
         ticket_ids=tuple(sorted({*candidate.ticket_ids, *(ref.ticket_id for ref in recurrences)})),
         source_references=(*candidate.source_references, *recurrences),
         reopened_by=(*candidate.reopened_by, *recurrences),
