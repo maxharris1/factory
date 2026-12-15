@@ -311,6 +311,17 @@ project plan --state DIR --profile {web,content,service,python,custom}
   dry run (or JSON with --json). Exits 0 on success, 1 on manifest findings,
   and 2 on usage, configuration, git or I/O errors.
 
+project apply --state DIR --approver LOGIN --digest SHA256 [--rehearse DIR]
+              [--orch PATH] [--features-dir DIR] [--json]
+  Apply the create plan recorded in DIR/progress.json once LOGIN, a trusted
+  approver in orch.yml, approves its digest. Live provisioning is refused:
+  without --rehearse it exits 2 before reading anything. With --rehearse it
+  re-validates the manifest against orch.yml and writes the repository,
+  files, labels and staged registration under the rehearsal directory, then
+  records approval and apply in DIR/progress.json. Exits 0 on success, 1 on
+  findings or a provisioning halt (writing nothing to progress.json), and 2
+  on usage, configuration or I/O errors.
+
 knowledge inspect --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
                   [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]
                   [--include-global] [--claim-key K | --claim-id ID]

@@ -136,6 +136,7 @@ def test_cli_dispatches_project_command(project):
     assert "project init" in cli.USAGE
     assert "project adopt" in cli.USAGE
     assert "project plan" in cli.USAGE
+    assert "project apply" in cli.USAGE
 
 
 def test_init_validates_greenfield_record_read_only(project, capsys):
@@ -695,3 +696,128 @@ def test_local_tracker_refuses_existing_repo_without_metadata(project):
     (sibling / "acme" / "other-repo").mkdir(parents=True)
     result = apply_plan(plan, manifest, trusted, request, approval, LocalTracker(sibling))
     assert result.repo_id.startswith("local-")
+
+
+INTAKE_MANIFEST = MANIFEST + "intake: {label: factory:ready}\n"
+
+
+def _apply_args(digest: str, *extra: str) -> list[str]:
+    return [
+        "project", "apply", "--state", "state", "--orch", "orch.yml", "--features-dir", "features",
+        "--approver", "alice", "--digest", digest, *extra,
+    ]
+
+
+def test_apply_without_rehearse_refuses_live_provisioning(project, capsys):
+    progress, _, _ = _ready_progress(INTAKE_MANIFEST)
+    capsys.readouterr()
+    before = snapshot(project)
+    assert cli.main(_apply_args(progress["plan"]["digest"])) == 2
+    assert "--rehearse" in capsys.readouterr().err
+    assert snapshot(project) == before
+
+    assert cli.main([
+        "project", "apply", "--state", "missing-state", "--orch", "missing.yml",
+        "--approver", "alice", "--digest", "x",
+    ]) == 2
+    assert "live provisioning is not available" in capsys.readouterr().err
+    assert snapshot(project) == before
+
+
+def test_apply_refuses_without_matching_approved_plan(project, capsys):
+    rehearsal = project / "rehearsal"
+    assert cli.main(INIT) == 0
+    capsys.readouterr()
+    assert cli.main(_apply_args("x", "--rehearse", "rehearsal")) == 2
+    assert "run orch project plan first" in capsys.readouterr().err
+    assert not rehearsal.exists()
+
+    progress, _, _ = _ready_progress(INTAKE_MANIFEST)
+    digest = progress["plan"]["digest"]
+    saved = PROGRESS.read_bytes()
+    capsys.readouterr()
+
+    def refused(args, code, message, *, progress_bytes=saved):
+        assert cli.main(args) == code
+        assert message in capsys.readouterr().err
+        assert PROGRESS.read_bytes() == progress_bytes
+        assert not rehearsal.exists()
+
+    refused(_apply_args("0" * 64, "--rehearse", "rehearsal"), 1, "halted: unapproved")
+    bob = _apply_args(digest, "--rehearse", "rehearsal")
+    bob[bob.index("alice")] = "bob"
+    refused(bob, 1, "halted: unapproved")
+    refused(_apply_args(digest, "--rehearse", "state/.."), 2, "rehearsal directory")
+
+    Path("orch.yml").write_text(ORCH.replace("[alice]", "[alice, bob]"))
+    refused(_apply_args(digest, "--rehearse", "rehearsal"), 1, "halted: stale-plan")
+    Path("orch.yml").write_text(ORCH.replace("alice", "bob"))
+    refused(_apply_args(digest, "--rehearse", "rehearsal"), 1, "review.owners[0] untrusted-owner")
+    Path("orch.yml").write_text(ORCH)
+
+    for tampered in (
+        {**progress, "plan": {**progress["plan"], "digest": "0" * 64}},
+        {**progress, "plan": {**progress["plan"], "manifest_sha256": "0" * 64}},
+    ):
+        PROGRESS.write_text(json.dumps(tampered))
+        refused(_apply_args(digest, "--rehearse", "rehearsal"), 1, "halted: stale-plan",
+                progress_bytes=PROGRESS.read_bytes())
+    adopt = {**progress, "plan": {**progress["plan"], "plan": {**progress["plan"]["plan"], "mode": "adopt"}}}
+    PROGRESS.write_text(json.dumps(adopt))
+    refused(_apply_args(digest, "--rehearse", "rehearsal"), 1, "halted: unsupported-mode",
+            progress_bytes=PROGRESS.read_bytes())
+
+    assert cli.main([
+        "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
+        "--features-dir", "features",
+    ]) == 0
+    blocked = json.loads(PROGRESS.read_text())["plan"]["digest"]
+    capsys.readouterr()
+    refused(_apply_args(blocked, "--rehearse", "rehearsal"), 1, "halted: blocked",
+            progress_bytes=PROGRESS.read_bytes())
+
+
+def test_apply_rehearses_create_into_local_directory(project, capsys):
+    progress, manifest, _ = _ready_progress(INTAKE_MANIFEST)
+    digest = progress["plan"]["digest"]
+    capsys.readouterr()
+    inputs = {name: Path(name).read_bytes() for name in ("orch.yml", "manifest.yml")}
+    args = _apply_args(digest, "--rehearse", "rehearsal", "--json")
+    args[args.index("alice")] = "ALICE"
+
+    assert cli.main(args) == 0
+    record = json.loads(capsys.readouterr().out)
+    saved = json.loads(PROGRESS.read_text())
+    assert saved == {**progress, "approval": {"approver": "ALICE", "digest": digest}, "apply": record}
+    repo_root = project / "rehearsal" / "acme" / "book-vote"
+    branch_root = repo_root / "branches" / "main"
+    rendered = render_profile(manifest, "python", "acme/book-vote")
+    assert record["seeded"] == [item.path for item in rendered]
+    assert record["rehearse"] == str(project / "rehearsal")
+    assert record["labels"] == ["factory:ready"]
+    for item in rendered:
+        assert (branch_root / item.path).read_bytes() == item.text.encode()
+    assert stat.S_IMODE((branch_root / "scripts/setup.sh").stat().st_mode) & 0o111
+    repo_meta = json.loads((repo_root / "repo.json").read_text())
+    assert repo_meta["repo_id"] == record["repo_id"]
+    assert repo_meta["marker"]["plan_digest"] == digest
+    assert json.loads((repo_root / "labels.json").read_text()) == ["factory:ready"]
+    assert {name: Path(name).read_bytes() for name in inputs} == inputs
+
+    tree = _tree_snapshot(project / "rehearsal")
+    assert cli.main(_apply_args(digest, "--rehearse", "rehearsal")) == 0
+    assert "Rehearsed acme/book-vote" in capsys.readouterr().out
+    assert _tree_snapshot(project / "rehearsal") == tree
+
+    applied = PROGRESS.read_bytes()
+    (branch_root / "owner-notes.md").write_bytes(b"foreign")
+    assert cli.main(_apply_args(digest, "--rehearse", "rehearsal")) == 1
+    assert "halted: unowned-file" in capsys.readouterr().err
+    assert PROGRESS.read_bytes() == applied
+
+    assert cli.main([
+        "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
+        "--visibility", "private", "--create-owner", "acme", "--features-dir", "features",
+    ]) == 0
+    replanned = json.loads(PROGRESS.read_text())
+    assert "approval" not in replanned and "apply" not in replanned

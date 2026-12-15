@@ -32,11 +32,13 @@ from lib.project_identity import (
 from lib.project_manifest import TrustedSettings, import_registration, validate_manifest
 from lib.project_profiles import PROFILES
 from lib.project_provision import (
+    ProvisionApproval,
     ProvisionHaltError,
     ProvisionMarker,
     RemoteFile,
     RemoteRepo,
     StagedRegistration,
+    apply_plan,
 )
 from lib.project_provision_plan import (
     ADOPT,
@@ -630,6 +632,60 @@ def _plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _apply(args: argparse.Namespace) -> int:
+    if args.rehearse is None:
+        print("orch project apply: live provisioning is not available; rehearse with --rehearse DIR", file=sys.stderr)
+        return 2
+    progress = _load_progress(args.state)
+    plan, request = _recorded_plan(progress)
+    manifest_entry = progress["manifest"]
+    try:
+        record = progress["plan"]
+        if record.get("digest") != plan.digest or record.get("manifest_sha256") != manifest_entry["sha256"]:
+            raise ProvisionHaltError("stale-plan")
+        if plan.mode != CREATE:
+            raise ProvisionHaltError("unsupported-mode")
+        trusted = _trusted(common._runtime_config(args.orch), args.features_dir)
+        result = validate_manifest(manifest_entry["data"], trusted)
+        if result.findings:
+            print(*(f"{f.field} {f.code}: {f.message}" for f in result.findings), sep="\n", file=sys.stderr)
+            return 1
+        manifest = result.manifest
+        assert manifest is not None
+        path = _guard_state(
+            args.state,
+            inputs=(args.orch,),
+            directories=((args.rehearse, "the rehearsal directory"), (args.features_dir, "the feature map")),
+        )
+        approval = ProvisionApproval(args.approver, args.digest)
+        outcome = apply_plan(plan, manifest, trusted, request, approval, LocalTracker(args.rehearse))
+    except ProvisionHaltError as exc:
+        print(f"orch project apply: halted: {exc.code}", file=sys.stderr)
+        return 1
+
+    apply_record = {
+        "rehearse": str(args.rehearse.resolve()),
+        "repo": plan.repo,
+        "repo_id": outcome.repo_id,
+        "branch": outcome.branch,
+        "seeded": list(outcome.seeded),
+        "labels": list(outcome.labels),
+        "registration": asdict(outcome.registration),
+        "digest": plan.digest,
+    }
+    updated = {**progress, "approval": asdict(approval), "apply": apply_record}
+    _write_atomic(path, json.dumps(updated, indent=2, sort_keys=True) + "\n")
+    if args.json:
+        print(json.dumps(apply_record, indent=2, sort_keys=True))
+    else:
+        labels = ", ".join(outcome.labels) or "none"
+        print(
+            f"Rehearsed {plan.repo}: {len(outcome.seeded)} files on {outcome.branch}, labels {labels}, "
+            f"in {apply_record['rehearse']}. Saved progress to {path}"
+        )
+    return 0
+
+
 def project_command(argv: list[str]) -> int:
     parser = common._Parser(prog="orch project")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
@@ -666,6 +722,16 @@ def project_command(argv: list[str]) -> int:
     plan.add_argument("--features-dir", type=Path)
     plan.add_argument("--json", action="store_true")
     plan.set_defaults(handler=_plan)
+
+    apply = subparsers.add_parser("apply", allow_abbrev=False)
+    apply.add_argument("--state", type=Path, required=True)
+    apply.add_argument("--approver", required=True)
+    apply.add_argument("--digest", required=True)
+    apply.add_argument("--rehearse", type=Path)
+    apply.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    apply.add_argument("--features-dir", type=Path)
+    apply.add_argument("--json", action="store_true")
+    apply.set_defaults(handler=_apply)
 
     args = parser.parse_args(argv)
     try:
