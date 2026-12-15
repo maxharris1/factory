@@ -54,7 +54,7 @@ ship: merge
 #   outside: [EXAMPLE_SERVICE_URL]  # setting names, never values
 #   secrets: [EXAMPLE_API_KEY]  # secret names, never values
 #   timeout_minutes: 60  # 5-120. A queued QA job keeps the budget it was queued with;
-#   # one whose stored budget is not 5-120 whole minutes takes this value when first planned.
+#   # one whose stored budget is not 5-120 whole minutes gets 120.
 skills:
   - verify-cleffy
 ---

@@ -52,7 +52,7 @@ from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, Curs
 from tests.qa_fakes import FakeRunner
 from lib.poll_source import HTTPResult
 from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, VERDICT_NAME, StorageError
-from lib.queue import JobRequest, SQLiteJobQueue, job_from_row
+from lib.queue import QA_FALLBACK_TIMEOUT_SECONDS, JobRequest, SQLiteJobQueue, job_from_row
 from lib.dispatcher import Comment
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 from tests.qa_support import (
@@ -1146,46 +1146,74 @@ def test_staggered_lanes_keep_their_deadlines_and_outcomes_through_a_restart(tmp
     assert results == ["BLOCKED", "BLOCKED", "PASS"]
 
 
-@pytest.mark.parametrize(
-    "stored, decoded", [(0, 0), (-60, -60), (10, 10), (3630, 3630), (999999, 999999), ("bad", 0)]
-)
-def test_invalid_stored_timeout_falls_back_to_the_current_setting(
-    tmp_path: Path, stored: object, decoded: int
-) -> None:
-    lab = Lab(tmp_path, lanes=1, timeout_minutes=30)
-    job_id = lab.enqueue(ids=1)
-    with lab.run.queue.connect() as connection:
-        connection.execute("UPDATE jobs SET timeout_seconds = ? WHERE id = ?", (stored, job_id))
-    posts: list[str] = []
-    post = lab.post
-    lab.worker.post = lambda repo, pr, body, marker: posts.append(marker) or post(repo, pr, body, marker)
-    lab.silent.add((0, 1))
-    lab.tick()
-
-    assert {expires for _, _, expires in lab.storage.signed} == {30 * 60}
-    assert [line for line in lab.logs if "timeout" in line] == [
-        f"qa run run-784-claude-cloud: stored timeout {decoded} is invalid; using qa.timeout_minutes 30"
-    ]
-    assert lab.run.rows("SELECT timeout_seconds FROM jobs WHERE id = ?", job_id) == [(30 * 60,)]
-    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
-    lab.run.now[0] = started + 30
-    lab.run.dispatcher.reconcile_jobs()
-    _poll_at(lab, started + 30 * 60 - 1)
-    lab.run.dispatcher.reconcile_jobs()
-    assert [row[3] for row in lab.lanes()] == ["running"]
-    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("running",)]
-    _poll_at(lab, started + 30 * 60)
+def _run_out_the_budget(lab: Lab, job_id: str, started: float, budget: int, posts: list[str]) -> None:
+    for at in (started + 60, started + budget - 1):
+        _poll_at(lab, at)
+        lab.run.dispatcher.reconcile_jobs()
+        assert [row[3] for row in lab.lanes()] == ["running"]
+        assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("running",)]
+    _poll_at(lab, started + budget)
     lab.tick()
     assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
     assert lab.header()["result"] == "BLOCKED"
     finished = lab.run.rows("SELECT state, finished_at, handoff_comment_id FROM jobs WHERE id = ?", job_id)
     assert finished == [("done", finished[0][1], "qa-comment-1")] and finished[0][1] is not None
-
     for _ in range(4):
         lab.run.dispatcher.reconcile_jobs()
         lab.tick()
     assert len(posts) == 1
     assert lab.run.rows("SELECT state, finished_at, handoff_comment_id FROM jobs WHERE id = ?", job_id) == finished
+
+
+def _counting_posts(lab: Lab) -> list[str]:
+    posts: list[str] = []
+    post = lab.post
+    lab.worker.post = lambda repo, pr, body, marker: posts.append(marker) or post(repo, pr, body, marker)
+    return posts
+
+
+@pytest.mark.parametrize("stored", [0, -60, 10, 3630, 7260, 999999, "bad", 1800.5])
+def test_an_invalid_stored_qa_budget_reads_as_the_longest_allowed(tmp_path: Path, stored: object) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block", timeout_minutes=30)
+    job_id = lab.enqueue(ids=1, timeout_seconds=1800)
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET timeout_seconds = ? WHERE id = ?", (stored, job_id))
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        assert job_from_row(row, connection).request.timeout_seconds == QA_FALLBACK_TIMEOUT_SECONDS
+    posts = _counting_posts(lab)
+    lab.silent.add((0, 1))
+    lab.tick()
+
+    assert {expires for _, _, expires in lab.storage.signed} == {QA_FALLBACK_TIMEOUT_SECONDS}
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    _run_out_the_budget(lab, job_id, started, QA_FALLBACK_TIMEOUT_SECONDS, posts)
+
+
+@pytest.mark.parametrize("stored", [10, "bad"])
+@pytest.mark.parametrize("sweep_first", [True, False])
+def test_a_budget_corrupted_after_launch_never_expires_the_job_early(
+    tmp_path: Path, stored: object, sweep_first: bool
+) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block", timeout_minutes=30)
+    job_id = lab.enqueue(ids=1, timeout_seconds=1800)
+    lab.silent.add((0, 1))
+    lab.tick()
+    assert len(lab.launched()) == 1
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET timeout_seconds = ? WHERE id = ?", (stored, job_id))
+
+    lab.worker = lab.new_worker()
+    posts = _counting_posts(lab)
+    lab.run.now[0] = started + 60
+    if sweep_first:
+        lab.run.dispatcher.reconcile_jobs()
+    lab.worker.tick()
+    lab.run.dispatcher.reconcile_jobs()
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("running",)]
+    assert [row[3] for row in lab.lanes()] == ["running"]
+    assert lab.posted == {}
+    _run_out_the_budget(lab, job_id, started, QA_FALLBACK_TIMEOUT_SECONDS, posts)
 
 
 def test_wrong_checkpoint_is_refused_not_counted_as_a_verdict(tmp_path: Path) -> None:

@@ -71,8 +71,6 @@ OPEN = ("launching", "running")
 REPLAY_FINISHED = -1
 GAPS = ("gap", "timed-out")
 FINAL_INTAKE = ("timeout-final-intake", "ended-final-intake")
-# Dispatch stores qa.timeout_minutes * 60, which factory.md bounds to 5..120 minutes.
-_ASSIGNED_TIMEOUTS = range(5 * 60, 120 * 60 + 1, 60)
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
 SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
 LANE_STATUSES = ("PASS", "ISSUES", "BLOCKED")
@@ -2403,20 +2401,7 @@ class QaWorker:
         factory = self.factory(job.request.repo)
         if factory.qa is None:
             raise ValueError("factory.md has no qa block")
-        qa = factory.qa
-        stored = job.request.timeout_seconds
-        if stored in _ASSIGNED_TIMEOUTS:
-            qa = replace(qa, timeout_minutes=stored // 60)
-        else:
-            self.log(
-                f"qa run {detail.run_id}: stored timeout {stored} is invalid;"
-                f" using qa.timeout_minutes {qa.timeout_minutes}"
-            )
-            # Heartbeat, finish and the dispatcher's timeout sweep read the row.
-            with self.queue.connect() as connection:
-                connection.execute(
-                    "UPDATE jobs SET timeout_seconds = ? WHERE id = ?", (qa.timeout_minutes * 60, job.id)
-                )
+        qa = replace(factory.qa, timeout_minutes=job.request.timeout_seconds // 60)
         entry = self._storage(job)
         rows = self._lanes(detail.run_id)
         base = (

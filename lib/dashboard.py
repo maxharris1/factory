@@ -3003,7 +3003,7 @@ def _read_db(
                 "action": _enum(row["action"], ACTIONS),
                 "recipient": _enum(row["recipient"], RECIPIENTS),
             }
-            timeout = stored_timeout(row["timeout_seconds"])
+            timeout = stored_timeout(row["action"], row["timeout_seconds"])
             job_state: str | None = None
             cause: str | None = None
             if row["state"] == "running":
