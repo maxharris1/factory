@@ -35,13 +35,35 @@ def test_server_tree_pane(seeded: dict, available: bool) -> None:
 TREE_HARNESS = VIEW_HARNESS.replace(
     "eval(script);",
     """const pane = ids['mc-tt'];
+const errors = [];
+console.error = (...args) => errors.push(args.map(String).join(' '));
 pane.setAttribute('data-pane', 'tree');
 ids['mc-tk-body'].appendChild(pane);
 eval(script);""",
 ).replace(
     "steps.push({view:",
-    "steps.push({sameTree: pane === ids['mc-tt'] && pane.parentNode === ids['mc-tk-body'], tree: pane.html(), view:",
+    "steps.push({sameTree: pane === ids['mc-tt'] && pane.parentNode === ids['mc-tk-body'], "
+    "errors: errors.slice(), tree: pane.html(), view:",
 )
+
+EMPTY_SENTENCE = "Nothing in this project is in progress, waiting or finished in the last day."
+EMPTY_BODY = (
+    "When a ticket in this project is labelled ready, its chain appears here. "
+    "Finished chains leave this view the day after they finish; the Table view keeps them."
+)
+
+
+def _assert_tree_empty(view: dict) -> None:
+    assert view["errors"] == []
+    assert view["sameTree"]
+    assert view["view"] == "tree"
+    assert dict(view["pressed"])["tree"] == "true"
+    html = view["tree"]
+    assert "mc-tt-empty" in html
+    assert "No chains to show" in html
+    assert EMPTY_SENTENCE in html
+    assert EMPTY_BODY in html
+    assert "mc-tt-scroll" not in html
 
 
 @needs_node
@@ -68,7 +90,10 @@ def test_tree_project_filter_and_poll(tmp_path: Path, seeded: dict) -> None:
     ids = ["mc-tk-views", "mc-tk-body", "mc-tt", "mc-tk-projects", "mc-tk-search", "mc-tk-states"]
     out = run_harness(tmp_path, TREE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "tickets", ids, actions)
     views = _views(out)
-    assert all(v["sameTree"] and v["view"] == "tree" and dict(v["pressed"])["tree"] == "true" for v in views)
+    assert all(
+        v["errors"] == [] and v["sameTree"] and v["view"] == "tree" and dict(v["pressed"])["tree"] == "true"
+        for v in views
+    )
     assert views[0]["saves"] == [["mc-tickets-view", "tree"]]
     initial, project, searched, absent, back, no_match, null = [v["tree"] for v in views]
     assert "factory-extra#999" in initial
@@ -82,3 +107,52 @@ def test_tree_project_filter_and_poll(tmp_path: Path, seeded: dict) -> None:
     assert "Publish the tree block" in project and "and 2 more" in project and "1 leftover not started" in project
     for empty in (absent, no_match, null):
         assert "No chains to show" in empty and "mc-tt-empty" in empty and "mc-tt-scroll" not in empty
+
+
+@needs_node
+@pytest.mark.parametrize("tree_state", ["absent", "null"])
+def test_tree_empty_without_tree_block(tmp_path: Path, seeded: dict, tree_state: str) -> None:
+    snapshot = dict(seeded)
+    if tree_state == "absent":
+        snapshot.pop("tree", None)
+    else:
+        snapshot["tree"] = None
+    project = snapshot["tickets"][0]["repo"]
+    script = render_static_assets(snapshot)["app.js"]
+    ids = ["mc-tk-views", "mc-tk-body", "mc-tt", "mc-tk-projects", "mc-tk-search", "mc-tk-states"]
+
+    clicked = _views(
+        run_harness(
+            tmp_path / "click",
+            TREE_HARNESS,
+            script,
+            snapshot,
+            "tickets",
+            ids,
+            [["press", ["data-tk-view", "tree"]], ["view", None]],
+        )
+    )
+    assert len(clicked) == 1
+    _assert_tree_empty(clicked[0])
+    assert clicked[0]["saves"] == [["mc-tickets-view", "tree"]]
+
+    restored = _views(
+        run_harness(
+            tmp_path / "restore",
+            TREE_HARNESS,
+            script,
+            snapshot,
+            "tickets",
+            ids,
+            [
+                ["store", "tree"],
+                ["view", None],
+                ["press", ["data-tk-project", project]],
+                ["view", None],
+            ],
+        )
+    )
+    assert len(restored) == 2
+    for view in restored:
+        _assert_tree_empty(view)
+        assert view["saves"] == []
