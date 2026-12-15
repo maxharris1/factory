@@ -2351,6 +2351,30 @@ def _split_child(criterion: str) -> str:
             ),
             (_RUN,), "ac-2", ("retry", "cancel"),
         ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and a Retry link (req: retry, proof: page-retry).",
+            ),
+            (_RUN,), "ac-2", ("retry",),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and the rendered HTML contains no Retry button (req: no-retry, proof: html-test).",
+            ),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and `GET /api/runs/7/media` returns an empty list (req: no-media, proof: api-test).",
+            ),
+            (_RUN,), None, (),
+        ),
         (_pairing_draft(_LIVE_REASON, _PAGE_REASON), (), "ac-2", ("reason",)),
         (
             _pairing_draft(_LIVE_REASON.replace(_RUN, "dashboard-qa-lane"), _PAGE_REASON),
@@ -2361,7 +2385,8 @@ def _split_child(criterion: str) -> str:
     ids=[
         "matching-live-proof", "default-owned-match", "server-half-of-covered-claim", "server-assertion",
         "rendered-html", "file-policy", "unrelated-req", "untagged-scenario", "unmatched-visible-half",
-        "shared-display-verb", "shared-display-verb-list",
+        "shared-display-verb", "shared-display-verb-list", "shared-page-context",
+        "coordinated-html-assertion", "coordinated-server-assertion",
         "missing-from-feature-map", "unbound-journey", "split-sibling-part",
     ],
 )

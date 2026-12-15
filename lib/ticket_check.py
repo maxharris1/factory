@@ -295,6 +295,13 @@ _UI_DISPLAY_VERB = re.compile(
     r"wraps?|truncat(?:es?|ed)|clips?|clipped|overlaps?|overflows?|center(?:s|ed)?|pins?|pinned|unchanged)\b",
     re.IGNORECASE,
 )
+_COORDINATED_OBJECT = re.compile(
+    r"[\s,]*(?:(?:and|or)\s+)?"
+    rf"(?![^.;!?]*(?:{_UI_DISPLAY_VERB.pattern}|\b(?:is|are|was|were|has|have|had|does|do|did|returns?|"
+    r"contains?|includes?|writes?|sends?|emits?|stores?|refuses?|rejects?|accepts?|responds?|fails?|exits?|"
+    r"raises?|matches?|must|should|will|can|cannot|may)\b))[^.;!?]*",
+    re.IGNORECASE,
+)
 _DATA_ASSERTION = re.compile(
     r"\b(?:logs?|records?|payloads?|responses?|json|output|stdout|stderr|events?|traces?)(?:\s+entr(?:y|ies))?\s+"
     rf"{_UI_DISPLAY_VERB.pattern}.*?(?=[.;!?](?:\s|$)|,\s+(?:(?:and|but|while|then)\b|"
@@ -1266,12 +1273,14 @@ def _qa_gate_mode(factory: FactoryConfig | None) -> QaGateMode | None:
 def _visible_reqs(criterion: str, reqs: tuple[str, ...]) -> tuple[str, ...]:
     visible: set[str] = set()
     start = 0
-    shared_verb = ""
+    previous_visible = False
     for tag in _REQ_TAG_GROUP.finditer(criterion):
         segment = criterion[start:tag.start()]
-        if _ui_evidence(segment) or (shared_verb and _ui_evidence(f"{shared_verb} {segment}")):
+        previous_visible = bool(_ui_evidence(segment)) or (
+            previous_visible and _COORDINATED_OBJECT.fullmatch(_INLINE_CODE.sub(" x ", segment)) is not None
+        )
+        if previous_visible:
             visible.update(req for ids, _ in _extract_req_tags(tag.group(0))[0] for req in ids)
-            shared_verb = ([shared_verb] + _UI_DISPLAY_VERB.findall(_INLINE_CODE.sub(" ", segment)))[-1]
         start = tag.end()
     if _ui_evidence(criterion[start:]):
         return reqs
