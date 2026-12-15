@@ -97,7 +97,7 @@ def test_feed_ticket_skill_documents_intake_contract() -> None:
 
 
 def test_examples_pass_intake_and_name_real_paths() -> None:
-    ui, _, bug = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
+    ui, _, bug, _ = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
     for example in (ui, bug):
         intake = parse_intake(example, ())
         gates = parse_gate_lines(example, "owner/repo")
@@ -114,13 +114,19 @@ def test_examples_pass_intake_and_name_real_paths() -> None:
 
 
 def test_mixed_example_gives_every_criterion_one_claim_and_standalone_examples_none() -> None:
-    ui, mixed, bug = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
+    ui, mixed, bug, unavailable = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
     intake = parse_intake(mixed, ())
     assert not intake.defects and not intake.warnings and intake.plan_first is True
     assert all((ROOT / path).is_file() for path in parse_gate_lines(mixed, "owner/repo").touches)
     assert len(intake.qa_criteria) == 2
     assert [claim.label for claim in claims_from_child("mixed", mixed)] == ["ac-1", "ac-2", "ac-3", "ac-4"]
     assert claims_from_child("ui", ui) == claims_from_child("bug", bug) == ()
+
+    unavail_intake = parse_intake(unavailable, ())
+    assert not unavail_intake.defects and not unavail_intake.warnings and unavail_intake.assumed_environment
+    assert all((ROOT / path).is_file() for path in parse_gate_lines(unavailable, "owner/repo").touches)
+    assert len(unavail_intake.qa_criteria) == 1
+    assert [claim.label for claim in claims_from_child("unavailable", unavailable)] == ["ac-1", "ac-2", "ac-3"]
 
 
 def test_phone_example_retains_its_reference_and_both_pass_tests_in_the_brief() -> None:

@@ -13,12 +13,13 @@ from lib.dispatch.constants import STOPPED_POLL_SECONDS
 from lib.dispatch.qa import NOT_QA_REASON, EnvFailed, _live_from_detail, _not_live_payload
 from lib.dispatcher import Comment
 from lib.evidence.scenarios import LiveScenarios, NotLive
-from lib.factory_md import HoldConfig
+from lib.factory_md import HoldConfig, QaAllocation, QaRunner
 from lib.queue import SQLiteJobQueue, job_from_row
 from lib.update_check import HeadDiff
 from tests.qa_support import HEAD_A, HEAD_B, Harness, approve_evidence_check, qa_config, qa_report, ready, scenarios, verdict
 from tests.test_qa_cloud import NEW_JOURNEY_BRIEF, NEW_JOURNEY_ISSUE, Lab, doctor_failed, drifted, with_verify
-from tests.test_qa_hold_wake import approve, wakes
+from tests.test_qa_heads import ISSUE, QA_BRIEF
+from tests.test_qa_hold_wake import _rerun_qa, approve, held, wakes
 from tests.test_qa_ruling import OLD_QA_RUNS
 from tests.test_qa_scope_table import FakeDiff
 
@@ -362,6 +363,65 @@ def test_a_superseded_open_run_is_stale_and_does_not_count_as_an_env_failure(tmp
     assert run.dispatcher.qa.status(run.thread.snapshot(), HEAD_A) == EnvFailed(1)
 
 
+CURSOR_ONLY = QaAllocation(1, (("claude-cloud", 0), ("cursor-cloud", 100)))
+
+
+def test_allocation_error_records_a_poll_error_and_queues_the_unallocated_primary(tmp_path: Path) -> None:
+    qa = replace(
+        qa_config(gate="block"), allocation=CURSOR_ONLY,
+        runners=(QaRunner("claude-cloud", "default"), QaRunner("cursor-cloud", "not a token")),
+    )
+    run = Harness(tmp_path, qa)
+    run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
+    run.poll(2)
+
+    assert run.rows("SELECT error FROM poll_errors") == [("qa-allocation:ValueError",)]
+    [job] = run.qa_jobs()
+    assert job["runner"] == "claude-cloud"
+    assert "assignment" not in job
+
+
+@pytest.mark.parametrize("valid", [True, False], ids=["allocated", "bad-environment"])
+def test_allocation_applies_to_skipped_head_and_first_live_rerun(tmp_path: Path, valid: bool) -> None:
+    run = held(tmp_path, replace(qa_config(), allocation=CURSOR_ONLY))
+    approve(run, body="")
+    run.poll(3)
+    assert run.rows("SELECT scope, runner FROM qa_runs") == [("none", "cursor-cloud")]
+    assert run.qa_jobs() == []
+
+    run.thread.base = replace(run.thread.base, brief_comment=QA_BRIEF, issue_body=ISSUE)
+    if not valid:
+        factory = run.thread.base.factory
+        qa = replace(factory.qa, runners=(factory.qa.runners[0], QaRunner("cursor-cloud", "not a token")))
+        run.thread.base = replace(run.thread.base, factory=replace(factory, qa=qa))
+    run.post("rr-1", _rerun_qa())
+    run.poll(2)
+    [job] = run.qa_jobs()
+    if valid:
+        assert job["runner"] == job["assignment"]["selected"]["runner"] == "cursor-cloud"
+    else:
+        assert run.rows("SELECT error FROM poll_errors") == [("qa-allocation:ValueError",)]
+        assert job["runner"] == "claude-cloud"
+        assert "assignment" not in job
+
+
+def test_disabled_qa_queues_nothing(tmp_path: Path) -> None:
+    run = Harness(tmp_path, None)
+    approve(run)
+    run.poll(2)
+    assert run.qa_jobs() == run.qa_runs() == []
+
+
+def test_unallocated_qa_keeps_runner_order(tmp_path: Path) -> None:
+    qa = qa_config()
+    run = Harness(tmp_path, replace(qa, runners=qa.runners[::-1]))
+    approve(run)
+    run.poll(2)
+    [job] = run.qa_jobs()
+    assert (job["runner"], job["arm"]) == ("cursor-cloud", "primary")
+    assert "assignment" not in job
+
+
 def test_parallel_shootout_runners_do_not_supersede_each_other(tmp_path: Path) -> None:
     run = Harness(tmp_path, qa_config(shootout=True))
     run.post("r1", ready(HEAD_A, body=scenarios("qa-1")), head=HEAD_A)
@@ -369,6 +429,10 @@ def test_parallel_shootout_runners_do_not_supersede_each_other(tmp_path: Path) -
     run.finish("codex", "v1")
     run.post("v1", verdict(HEAD_A, "APPROVE"))
     run.poll(2)
+    assert [(job["runner"], job["arm"]) for job in run.qa_jobs()] == [
+        ("claude-cloud", "primary"), ("cursor-cloud", "shootout")
+    ]
+    assert all("assignment" not in job for job in run.qa_jobs())
     shootout = run.rows("SELECT run_id FROM qa_runs WHERE arm = 'shootout'")[0][0]
     primary = run.rows("SELECT run_id FROM qa_runs WHERE arm = 'primary'")[0][0]
 

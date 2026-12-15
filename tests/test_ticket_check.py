@@ -3,6 +3,7 @@ from __future__ import annotations
 import builtins
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -2265,11 +2266,206 @@ Features: dashboard-qa-run
     assert "missing from the feature map" in warning.message
 
     paired = _assert_parser_parity(body, factory=_blocking_factory(), feature_ids=("dashboard-qa-run",))
-    assert paired.warnings == ()
+    assert [w for w in paired.warnings if w.code == "qa-gate-uncovered"] == []
+    assert [(w.code, w.value) for w in paired.warnings] == [("missing-fixture-info", "ac-2")]
     [review] = paired.review_criteria
     assert (review.id, review.assignment, review.journeys) == ("ac-1", "review-mapped", ())
     assert review.qa_gate_reason and "ac-2" in review.qa_gate_reason
     assert [c.id for c in paired.covered_criteria] == ["ac-2"]
+
+
+_RUN = "dashboard-qa-run"
+_LIVE_REASON = f"qa({_RUN}): Open a pruned run and read its message. (req: reason, proof: live)"
+_PAGE_REASON = "review: The run page shows `Run unavailable`. (req: reason, proof: page-test)"
+
+
+def _pairing_draft(*criteria: str, features: str | None = _RUN) -> str:
+    feature_line = f"Features: {features}\n" if features else ""
+    items = "".join(f"- {item}\n" for item in criteria)
+    return f"Risk: low\nPlan first: no\nDepends on: none\n{feature_line}\n## Acceptance criteria\n{items}"
+
+
+def _split_child(criterion: str) -> str:
+    from lib.followups import SplitPart, split_issue
+
+    part = SplitPart("Dashboard", (f"ac-1: {criterion}",), 80, ())
+    return split_issue("5956", "https://example.test/plan", "77", 2, part, "low", (), (Journey(_RUN),))[1]
+
+
+@pytest.mark.parametrize(
+    ("draft", "feature_ids", "flagged", "missing"),
+    [
+        (_pairing_draft(_LIVE_REASON, _PAGE_REASON), (_RUN,), None, ()),
+        (
+            _pairing_draft(_LIVE_REASON, _PAGE_REASON.replace("review: ", "")),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows `Run unavailable` (req: reason, proof: page-test) "
+                "and `GET /api/runs/7/media` returns HTTP 410 (req: no-media, proof: api-test).",
+            ),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(_LIVE_REASON, "review: `GET /api/runs/7` returns HTTP 404 for a pruned run. (req: no-media, proof: api-test)"),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(_LIVE_REASON, "review: The rendered HTML contains no `<img>` for a pruned run. (req: no-media, proof: html-test)"),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The media route refuses symlinked paths and paths that escape the run directory. "
+                "(req: no-escape, proof: unit-escape)",
+            ),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(f"qa({_RUN}): Open a finished run. (req: frame, proof: live)", _PAGE_REASON),
+            (_RUN,), "ac-2", ("reason",),
+        ),
+        (_pairing_draft(f"qa({_RUN}): Open a finished run.", _PAGE_REASON), (_RUN,), "ac-2", ("reason",)),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows `Run unavailable` (req: reason, proof: page-test) "
+                "and the drawer shows a retry button (req: retry, proof: page-retry).",
+            ),
+            (_RUN,), "ac-2", ("retry",),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and a Retry button (req: retry, proof: page-retry).",
+            ),
+            (_RUN,), "ac-2", ("retry",),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test), "
+                "a Retry button (req: retry, proof: page-retry) and a Cancel button (req: cancel, proof: page-cancel).",
+            ),
+            (_RUN,), "ac-2", ("retry", "cancel"),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and a Retry link (req: retry, proof: page-retry).",
+            ),
+            (_RUN,), "ac-2", ("retry",),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and a Retry button that is disabled (req: retry, proof: page-retry).",
+            ),
+            (_RUN,), "ac-2", ("retry",),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test), "
+                "a Retry link, which opens the log (req: retry, proof: page-retry) "
+                "and a Cancel button whose label is greyed out (req: cancel, proof: page-cancel).",
+            ),
+            (_RUN,), "ac-2", ("retry", "cancel"),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and `GET /api/runs/7/media` returns a list that is empty (req: no-media, proof: api-test).",
+            ),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and the rendered HTML contains no Retry button (req: no-retry, proof: html-test).",
+            ),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and `GET /api/runs/7/media` returns an empty list (req: no-media, proof: api-test).",
+            ),
+            (_RUN,), None, (),
+        ),
+        (_pairing_draft(_LIVE_REASON, _PAGE_REASON), (), "ac-2", ("reason",)),
+        (
+            _pairing_draft(_LIVE_REASON.replace(_RUN, "dashboard-qa-lane"), _PAGE_REASON),
+            (_RUN,), "ac-2", ("reason",),
+        ),
+        (_split_child(_PAGE_REASON), (_RUN,), "ac-1", ("reason",)),
+    ],
+    ids=[
+        "matching-live-proof", "default-owned-match", "server-half-of-covered-claim", "server-assertion",
+        "rendered-html", "file-policy", "unrelated-req", "untagged-scenario", "unmatched-visible-half",
+        "shared-display-verb", "shared-display-verb-list", "shared-page-context",
+        "relative-clause-object", "relative-clause-list", "relative-clause-in-server-assertion",
+        "coordinated-html-assertion", "coordinated-server-assertion",
+        "missing-from-feature-map", "unbound-journey", "split-sibling-part",
+    ],
+)
+def test_only_a_matching_reachable_live_proof_clears_a_visible_review_claim(
+    draft: str, feature_ids: tuple[str, ...], flagged: str | None, missing: tuple[str, ...],
+) -> None:
+    res = _assert_parser_parity(draft, factory=_blocking_factory(), feature_ids=feature_ids)
+    warnings = [w for w in res.warnings if w.code == "qa-gate-uncovered"]
+    proof = res.to_dict()["proof_assignments"]
+    if flagged is None:
+        assert res.intake_accepted is True
+        assert warnings == [] and proof["uncovered"] == []
+        assert proof["qa"] == ["ac-1"] and proof["review"] == ["ac-2"]
+        return
+    [warning] = warnings
+    assert warning.value == flagged and proof["uncovered"] == [flagged]
+    assert "Keep this check as supporting proof." in warning.message
+    for req in missing:
+        assert req in warning.message
+    if "reason" not in missing:
+        assert "(req: reason)" not in warning.message
+
+
+@pytest.mark.parametrize(
+    ("gate", "qa_enabled", "status", "phrase"),
+    [
+        ("block", True, "uncovered", "`qa.gate: block` treats this as `[blocking]` in review."),
+        ("report", True, "uncovered", "`qa.gate: report` notes this in review."),
+        ("off", False, "uncovered", "`factory.md` has QA disabled."),
+        (None, True, "uncovered", "lacks live proof under `### QA criteria`. Keep this check"),
+    ],
+)
+def test_unpaired_visible_review_claim_keeps_distinct_gate_wording_and_intake(
+    gate: str | None, qa_enabled: bool, status: str, phrase: str,
+) -> None:
+    draft = _pairing_draft(_PAGE_REASON, features=None)
+    factory = (
+        _factory(verify="verify-factory" if qa_enabled else None, qa_paths=("lib/dashboard_static/**",),
+                 gate=gate, qa_enabled=qa_enabled)
+        if gate else None
+    )
+    res = _assert_parser_parity(draft, factory=factory, feature_ids=(_RUN,))
+    assert res.intake_accepted is True and res.defects == ()
+    [review] = res.criteria
+    assert (review.owner, review.assignment, review.qa_gate_status) == ("review", "review-mapped", status)
+    assert res.to_dict()["proof_assignments"]["review"] == ["ac-1"]
+    assert review.qa_gate_reason and phrase in review.qa_gate_reason
+    others = [p for p in ("qa.gate: block", "qa.gate: report", "QA disabled") if p not in phrase]
+    assert not any(p in review.qa_gate_reason for p in others)
+    flagged = [w.value for w in res.warnings if w.code == "qa-gate-uncovered"]
+    assert flagged == ([] if gate == "off" else ["ac-1"])
 
 
 @pytest.mark.parametrize(
@@ -2531,3 +2727,307 @@ def test_data_condition_masks_only_itself_not_the_visible_clause_after_it(line: 
         assert f'`ac-2`: UI-observable criterion ("{flagged}")' in text
     else:
         assert "`ac-2`" not in text
+
+
+_PENDING_ONLY_JOURNEY = """\
+# Dashboard QA Run
+
+## Fixtures
+- Seeds only a pending run on ticket #7. No pruned run is seeded by default.
+
+## Source paths
+- `lib/dashboard_static/js/qa_run.js`
+- `lib/qa_run_detail.py`
+"""
+
+
+def _write_pending_only_features(tmp_path: Path) -> Path:
+    features_dir = tmp_path / "features"
+    features_dir.mkdir()
+    (features_dir / "README.md").write_text("# Features\n\n- [dashboard-qa-run](dashboard-qa-run.md)\n", encoding="utf-8")
+    (features_dir / "dashboard-qa-run.md").write_text(_PENDING_ONLY_JOURNEY, encoding="utf-8")
+    return features_dir
+
+
+def test_unavailable_state_prerequisite_in_synthetic_and_skill_example(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from lib.brief.review import _qa_gate_step
+    from lib.commands.config import _check_ticket
+    from tests.test_feed_ticket_skill import SKILL_MD, _markdown_blocks
+
+    root = Path(__file__).resolve().parents[1]
+    features_dir = _write_pending_only_features(tmp_path)
+    expected_owners = [
+        {"id": "ac-1", "kind": "qa", "journeys": ["dashboard-qa-run"]},
+        {"id": "ac-2", "kind": "review", "journeys": []},
+        {"id": "ac-3", "kind": "review", "journeys": []},
+    ]
+    expected_warning = (
+        "QA criterion `ac-1` needs `dashboard-qa-run` to reach a pruned run; "
+        "name the fixture that seeds it or file that seeding as a prerequisite before dispatch"
+    )
+    expected_warning_dict = {
+        "severity": "warning",
+        "code": "missing-fixture-info",
+        "field": "Assumed environment",
+        "message": expected_warning,
+        "value": "ac-1",
+    }
+
+    blocks = _markdown_blocks(SKILL_MD.read_text(encoding="utf-8"))
+    assert len(blocks) == 4
+    seeded_text = blocks[3]
+    unseeded_text = re.sub(r"## Assumed environment\n.*?\n\n", "", seeded_text, flags=re.DOTALL)
+    assert unseeded_text != seeded_text
+
+    draft = tmp_path / "synthetic.md"
+    draft.write_text(unseeded_text, encoding="utf-8")
+    args = [
+        "--repo", REPO, "--draft", str(draft), "--handoffs",
+        "--factory", str(root / "factory.md"), "--features-dir", str(features_dir),
+    ]
+    assert _check_ticket([*args, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["intake_accepted"] is True and payload["defects"] == []
+    assert payload["handoffs"]["review_owners"] == expected_owners
+    assert payload["proof_assignments"] == {
+        "qa_gate": "block",
+        "qa": ["ac-1"],
+        "review": ["ac-2", "ac-3"],
+        "operator": [],
+        "covered": ["ac-1"],
+        "uncovered": [],
+        "unreachable": [],
+    }
+    assert payload["warnings"] == [expected_warning_dict]
+    assert _check_ticket(args) == 0
+    text = capsys.readouterr().out
+    assert "ac-1 [qa: dashboard-qa-run]" in text and "ac-2 [review]" in text and "ac-3 [review]" in text
+    assert f"[missing-fixture-info] (Assumed environment) {expected_warning}" in text
+
+    seed_bullet = "- Seed a pruned run in `deploy/qa-dashboard-lane.py` so `dashboard-qa-run` can open it."
+    assert seed_bullet in seeded_text
+    for label, mutated in (
+        (
+            "negative-env",
+            seeded_text.replace(
+                seed_bullet,
+                "- Seeds only a pending run on ticket #7. No pruned run is seeded by default.",
+            ),
+        ),
+        (
+            "fixture-not-added",
+            seeded_text.replace(
+                seed_bullet,
+                "- Seeds only a pending run on ticket #7. The pruned run fixture has not been added.",
+            ),
+        ),
+        (
+            "fixture-still-missing",
+            seeded_text.replace(
+                seed_bullet,
+                "- Seeds only a pending run on ticket #7. The pruned run fixture is still missing.",
+            ),
+        ),
+        (
+            "fixture-still-missing-only",
+            seeded_text.replace(seed_bullet, "- The pruned run fixture is still missing."),
+        ),
+        (
+            "nav-session-drawer",
+            unseeded_text.replace("Sign in and open", "Sign in via `/session-drawer/` and open"),
+        ),
+    ):
+        mut_draft = tmp_path / f"{label}.md"
+        mut_draft.write_text(mutated, encoding="utf-8")
+        mut_args = [
+            "--repo", REPO, "--draft", str(mut_draft), "--handoffs",
+            "--factory", str(root / "factory.md"), "--features-dir", str(features_dir),
+        ]
+        assert _check_ticket([*mut_args, "--json"]) == 0
+        mut_payload = json.loads(capsys.readouterr().out)
+        assert mut_payload["ok"] is True and mut_payload["intake_accepted"] is True
+        assert mut_payload["warnings"] == [expected_warning_dict], label
+        assert _check_ticket(mut_args) == 0
+        mut_text = capsys.readouterr().out
+        assert "warnings (1):" in mut_text, label
+        assert f"[missing-fixture-info] (Assumed environment) {expected_warning}" in mut_text, label
+
+    skill_draft = tmp_path / "skill-unavailable.md"
+    skill_draft.write_text(seeded_text, encoding="utf-8")
+    skill_args = [
+        "--repo", REPO, "--draft", str(skill_draft), "--handoffs",
+        "--factory", str(root / "factory.md"), "--features-dir", str(features_dir),
+    ]
+    assert _check_ticket([*skill_args, "--json"]) == 0
+    skill_payload = json.loads(capsys.readouterr().out)
+    assert skill_payload["ok"] is True and skill_payload["intake_accepted"] is True
+    assert skill_payload["warnings"] == [] and skill_payload["defects"] == []
+    assert skill_payload["handoffs"]["review_owners"] == expected_owners
+    assert skill_payload["proof_assignments"] == payload["proof_assignments"]
+    assert _check_ticket(skill_args) == 0
+    skill_text = capsys.readouterr().out
+    assert "warnings (0): none" in skill_text
+    assert "ac-1 [qa: dashboard-qa-run]" in skill_text and "ac-2 [review]" in skill_text and "ac-3 [review]" in skill_text
+
+    assert _qa_gate_step("block", True) == (
+        "QA coverage (factory.md `qa.gate: block`). A criterion observable in the UI that "
+        "is not under the brief's `### QA criteria` is a `[blocking]` finding. "
+        "If the list omits “Save must show a receipt”, cite the id and list for the orchestrator. "
+        "That comparison is the repro. "
+        "Distinguish missing coverage from broken code. Never waive the gate."
+    )
+
+
+@pytest.mark.parametrize(
+    ("criterion", "assumed", "expected_phrase"),
+    [
+        ("qa(dashboard-qa-run): Open an expired session and check the notice.", "", "an expired session"),
+        ("qa(dashboard-qa-run): Open a purged archive and verify the banner.", "", "a purged archive"),
+        ("qa(dashboard-qa-run): Open a deleted ticket and verify the notice.", "", "a deleted ticket"),
+        ("qa(dashboard-qa-run): Open an unavailable run and check the banner.", "", "an unavailable run"),
+        ("qa(dashboard-qa-run): Verify the active run is not deleted and stays visible.", "", None),
+        ("qa(dashboard-qa-run): Verify a non-expired session stays active.", "", None),
+        ("qa(dashboard-qa-run): Load `tests/fixtures/pruned.sql` and open a pruned run.", "", None),
+        ("qa(dashboard-qa-run): Run pack pruned-run and open a pruned run.", "Seed `pack pruned-run`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seed a pruned run.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seed a pruned run with no screenshot in `deploy/qa-dashboard-lane.py`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "A pruned run is seeded in `deploy/qa-dashboard-lane.py`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "No pruned run is seeded by default. Seed a pruned run in `deploy/qa-dashboard-lane.py`.", None),
+        ("qa(dashboard-qa-run): Open an unavailable run and check the banner.", "Seed an unavailable run in `deploy/qa-dashboard-lane.py`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Load `tests/fixtures/pruned.sql`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seed ticket #7's pruned run.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "A pruned run fixture is seeded in `deploy/qa-dashboard-lane.py`.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`tests/fixtures/pruned.sql` is loaded by default.", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`QA_LANE_PACK=tests/fixtures/pruned.sql`", None),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Enable `FEATURE_X=1`.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds only a pending run on ticket #7. No pruned run is seeded by default.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds only a pending run on ticket #7. The pruned run fixture has not been added.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "The pruned run fixture is still missing.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Pruned run fixture tracked in #999.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Fixture for pruned run is pending.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`tests/fixtures/pruned.sql` has not been added.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`tests/fixtures/pruned.sql` is still missing.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`pack pruned-run` has not been added.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "`PRUNED_RUN_FIXTURE` is still missing.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Needs `tests/fixtures/pruned.sql` before QA.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeding a pruned run has not been added.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeding a pruned run is still missing.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds a pending run and omits pruned runs.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds a pending run and excludes pruned runs.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Pruned run is tracked and pending is seeded.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "A pruned run is not seeded by default.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "The default lane does not seed a pruned run.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds a pending run, not a pruned run.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds a pending run (no pruned run).", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Pruned run fixture is missing.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Pruned run fixture: none.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seeds a pending run excluding pruned runs.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Pruned runs are excluded from the default seed.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Needs a pruned run seeded before QA.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Enable `SHOW_PRUNED_NOTICE=1`.", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run and check the notice.", "Seed a pending run and enable `SHOW_PRUNED_NOTICE=1`.", "a pruned run"),
+        ("qa(dashboard-qa-run): Sign in via `/session-drawer/` and open a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Read run from `#drawer-qa-run` and open a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Open `/inbox-order/` and inspect a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Verify `lib/dashboard_static/js/qa_run.js` renders a pruned run notice.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Run `scripts/verify_dashboard.py` and check a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Boot `deploy/qa-dashboard-lane.py` and open a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Load `tests/fixtures/pending.sql` and open a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Run pack default and open a pruned run.", "", "a pruned run"),
+        ("qa(dashboard-qa-run): Open a pruned run; the page includes a pruned notice.", "", "a pruned run"),
+    ],
+    ids=[
+        "expired", "purged", "deleted", "unavailable", "not-deleted", "non-expired",
+        "concrete-fixture", "pack-id", "assumed-matches", "assumed-no-screenshot",
+        "assumed-passive", "assumed-gap-then-seed", "assumed-unavailable-seed",
+        "assumed-fixture-file", "assumed-possessive", "assumed-fixture-seeded", "assumed-file-loaded",
+        "assumed-env-assign", "assumed-unrelated", "assumed-negative-copy",
+        "assumed-fixture-not-added", "assumed-fixture-still-missing", "assumed-fixture-tracked",
+        "assumed-fixture-for-pending", "assumed-sql-not-added", "assumed-sql-still-missing",
+        "assumed-pack-not-added", "assumed-const-still-missing", "assumed-needs-sql",
+        "assumed-gerund-not-added", "assumed-gerund-still-missing", "assumed-omits",
+        "assumed-excludes", "assumed-passive-bridge",
+        "assumed-not-seeded", "assumed-does-not-seed", "assumed-comma-not",
+        "assumed-paren-no", "assumed-fixture-missing", "assumed-fixture-colon-none", "assumed-excluding", "assumed-excluded",
+        "assumed-needs-seed", "assumed-flag-mention", "assumed-pending-plus-flag",
+        "criterion-session-drawer", "criterion-drawer-id", "criterion-inbox-route",
+        "criterion-source-js", "criterion-verify-script", "criterion-boot-lane",
+        "criterion-pending-fixture", "criterion-default-pack", "criterion-ui-includes",
+    ],
+)
+def test_unavailable_state_fixture_rules(criterion: str, assumed: str, expected_phrase: str | None) -> None:
+    env_block = f"## Assumed environment\n- {assumed}\n\n" if assumed else ""
+    body = f"""\
+Risk: low
+Plan first: no
+Depends on: none
+Features: dashboard-qa-run
+
+{env_block}## Acceptance criteria
+- {criterion}
+"""
+    res = preview_ticket(
+        body, repo=REPO, factory=_blocking_factory(), feature_ids=(_RUN,), fixture_packs=("pruned-run", "default"),
+    )
+    warnings = [w for w in res.warnings if w.code == "missing-fixture-info" and w.value == "ac-1"]
+    if expected_phrase is None:
+        assert warnings == []
+    else:
+        [warning] = warnings
+        assert (warning.field, warning.value) == ("Assumed environment", "ac-1")
+        assert f"needs `{_RUN}` to reach {expected_phrase};" in warning.message
+        assert "prerequisite before dispatch" in warning.message
+
+
+def test_uncovered_review_claim_appends_unavailable_state_prerequisite() -> None:
+    body = _pairing_draft(
+        "review: `tests/test_dashboard_qa_run.py` verifies the run page shows a pruned notice for a pruned run. "
+        "(req: pruned-notice, proof: page-notice)",
+    )
+    res = _assert_parser_parity(body, factory=_blocking_factory(), feature_ids=(_RUN,))
+    [warning] = [w for w in res.warnings if w.code == "qa-gate-uncovered"]
+    assert "needs `dashboard-qa-run` to reach a pruned run;" in warning.message
+    assert "prerequisite before dispatch" in warning.message
+    assert not any(w.code == "missing-fixture-info" for w in res.warnings)
+
+    for variant in (
+        body.replace(
+            "## Acceptance criteria",
+            "## Assumed environment\n"
+            "- Seeds only a pending run on ticket #7. No pruned run is seeded by default.\n\n"
+            "## Acceptance criteria",
+        ),
+        body.replace(
+            "## Acceptance criteria",
+            "## Assumed environment\n"
+            "- Seeds only a pending run on ticket #7. The pruned run fixture has not been added.\n\n"
+            "## Acceptance criteria",
+        ),
+        body.replace(
+            "## Acceptance criteria",
+            "## Assumed environment\n"
+            "- The pruned run fixture is still missing.\n\n"
+            "## Acceptance criteria",
+        ),
+        body.replace("verifies the run page", "signs in via `/session-drawer/` and verifies the run page"),
+        body.replace("`tests/test_dashboard_qa_run.py`", "`lib/qa_run_detail.py`"),
+        body.replace("`tests/test_dashboard_qa_run.py`", "`tests/dashboard/test_qa_run.py`"),
+    ):
+        variant_res = _assert_parser_parity(variant, factory=_blocking_factory(), feature_ids=(_RUN,))
+        [variant_warning] = [w for w in variant_res.warnings if w.code == "qa-gate-uncovered"]
+        assert "needs `dashboard-qa-run` to reach a pruned run;" in variant_warning.message
+        assert "prerequisite before dispatch" in variant_warning.message
+
+    seeded = body.replace(
+        "## Acceptance criteria",
+        "## Assumed environment\n- Seed a pruned run in `deploy/qa-dashboard-lane.py`.\n\n## Acceptance criteria",
+    )
+    seeded_res = _assert_parser_parity(seeded, factory=_blocking_factory(), feature_ids=(_RUN,))
+    [seeded_warning] = [w for w in seeded_res.warnings if w.code == "qa-gate-uncovered"]
+    assert "prerequisite before dispatch" not in seeded_warning.message
+
+    off_res = _assert_parser_parity(body, factory=_factory(qa_enabled=False, gate="block"), feature_ids=(_RUN,))
+    assert off_res.criteria[0].qa_gate_reason is not None
+    assert "prerequisite before dispatch" not in off_res.criteria[0].qa_gate_reason
