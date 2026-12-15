@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 import subprocess
 from collections.abc import Callable, Iterator
@@ -237,9 +238,41 @@ def test_scratch_owner_reads_proc_start_time(
         ScratchOwner.read(proc.pid, handle, env=env)
 
 
+@pytest.mark.skipif(
+    not HAS_PROC_STAT or not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"),
+    reason="Linux /proc stat with WNOWAIT unavailable",
+)
+def test_scratch_owner_rejects_unreaped_zombie_process(
+    tmp_path: Path,
+    env: dict[str, str],
+    spawn_sleeper: Callable[[], subprocess.Popen[bytes]],
+) -> None:
+    handle = _claim_lane(tmp_path, env, lane="lane-a", run_id="run-1")
+    proc = spawn_sleeper()
+    owner = ScratchOwner.read(proc.pid, handle, env=env)
+    assert owner.pid == proc.pid
+
+    proc.terminate()
+    os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+    try:
+        stat_text = Path(f"/proc/{proc.pid}/stat").read_text(encoding="utf-8")
+        assert stat_text.rsplit(")", 1)[1].split()[0] == "Z"
+        with pytest.raises(ProcessLookupError, match="state Z"):
+            ScratchOwner.read(proc.pid, handle, env=env)
+    finally:
+        proc.wait(timeout=5)
+
+
 def test_parse_proc_stat_handles_comm_with_spaces_and_parens() -> None:
     fields_after_comm = " ".join(["S", *("0" for _ in range(18)), "987654", "1024"])
     assert _parse_proc_stat_started(f"77 (app (worker 1)) {fields_after_comm}\n".encode()) == 987654
+
+
+@pytest.mark.parametrize("state", ["Z", "X", "x"])
+def test_parse_proc_stat_rejects_dead_states(state: str) -> None:
+    fields_after_comm = " ".join([state, *("0" for _ in range(18)), "987654", "1024"])
+    with pytest.raises(ProcessLookupError, match=f"state {state}"):
+        _parse_proc_stat_started(f"77 (app (worker 1)) {fields_after_comm}\n".encode())
 
 
 def test_matching_dispatched_binding_accepted(tmp_path: Path) -> None:

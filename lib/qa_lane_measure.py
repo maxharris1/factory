@@ -21,6 +21,7 @@ _STATUSES = frozenset({MEASURED, UNAVAILABLE, INAPPLICABLE})
 _BOUND_FIELDS = ("revision", "run_id", "lane", "attempt", "runner", "owner")
 # Linux proc(5): fields after the last ')' start at field 3 (state), so field 22 (starttime) is index 19.
 _STARTTIME_AFTER_COMM = 19
+_DEAD_PROC_STATES = frozenset({b"Z", b"X", b"x"})
 
 
 def _check_int(value: object, what: str, *, minimum: int) -> int:
@@ -42,6 +43,9 @@ def _parse_proc_stat_started(raw: bytes) -> int:
     fields = raw[end + 1 :].split()
     if len(fields) <= _STARTTIME_AFTER_COMM:
         raise ValueError("malformed /proc stat: missing starttime field")
+    if fields[0] in _DEAD_PROC_STATES:
+        state = fields[0].decode("ascii")
+        raise ProcessLookupError(f"process is not live (state {state})")
     return int(fields[_STARTTIME_AFTER_COMM])
 
 
