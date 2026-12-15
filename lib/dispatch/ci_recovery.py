@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Sequence
 
@@ -7,9 +8,12 @@ from lib.dispatch.constants import (
     CI_NEVER_STARTED,
     CI_SILENT_REASON,
     HANDED_OFF_EXTERNALLY,
+    MAIN_FIX_PROOF_UNAVAILABLE,
     TERMINAL_STATES,
 )
-from lib.queue import _columns, _has_table, cancel_active_stuck_job
+from lib.queue import _columns, _has_table, cancel_active_stuck_job, cancel_queued
+
+_PROOF_FLAG_HEAD = re.compile(r"\bfor ([0-9a-f]{7,40})\b")
 
 SETTLED_CI_STATES = TERMINAL_STATES | {"handed-off", HANDED_OFF_EXTERNALLY}
 PARKED_CI_STATES = frozenset({"waiting-max", "blocked", "capped"})
@@ -109,4 +113,187 @@ def delete_resolved_ci_wakes(connection: sqlite3.Connection) -> None:
         )
         """,
         (CI_NEVER_STARTED,),
+    )
+
+
+def _same_head(candidate: str | None, current: str) -> bool:
+    if not candidate or not current:
+        return False
+    left, right = candidate.lower(), current.lower()
+    return left == right or right.startswith(left) or left.startswith(right)
+
+
+def _undelivered_inbox_clause(connection: sqlite3.Connection) -> str:
+    if "pull_state" in _columns(connection, "driver_inbox"):
+        return "((pull_state IS NULL AND status != 'posted') OR pull_state = 'queued')"
+    return "status != 'posted'"
+
+
+def has_pending_main_fix_proof_advice(
+    connection: sqlite3.Connection, key: tuple[str, str]
+) -> bool:
+    if _has_table(connection, "needs_attention"):
+        if (
+            connection.execute(
+                "SELECT 1 FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+            ).fetchone()
+            is not None
+        ):
+            return True
+    if _has_table(connection, "jobs"):
+        if (
+            connection.execute(
+                """
+                SELECT 1 FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND action = ? AND state = 'queued'
+                """,
+                (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+            ).fetchone()
+            is not None
+        ):
+            return True
+        if _has_table(connection, "driver_inbox"):
+            undelivered = _undelivered_inbox_clause(connection)
+            if (
+                connection.execute(
+                    f"""
+                    SELECT 1 FROM driver_inbox
+                    WHERE {undelivered}
+                      AND job_id IN (
+                          SELECT id FROM jobs
+                          WHERE lower(repo) = ? AND ticket_id = ? AND action = ?
+                      )
+                    """,
+                    (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+                ).fetchone()
+                is not None
+            ):
+                return True
+    if _has_table(connection, "skipped_wakes"):
+        if (
+            connection.execute(
+                """
+                SELECT 1 FROM skipped_wakes
+                WHERE repo = ? AND ticket_id = ? AND reason = ? AND status = 'pending'
+                """,
+                (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+            ).fetchone()
+            is not None
+        ):
+            return True
+    return False
+
+
+def retire_main_fix_proof_unavailable(
+    connection: sqlite3.Connection,
+    key: tuple[str, str],
+    now: float,
+    *,
+    exclude_head: str | None = None,
+    reason: str = "main-fix proof unavailable cleared",
+) -> None:
+    if _has_table(connection, "jobs"):
+        rows = connection.execute(
+            """
+            SELECT id, head, state FROM jobs
+            WHERE lower(repo) = ? AND ticket_id = ? AND action = ?
+            """,
+            (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+        ).fetchall()
+        retire_ids: list[str] = []
+        for row in rows:
+            if exclude_head is not None and _same_head(row["head"], exclude_head):
+                continue
+            job_id = str(row["id"])
+            retire_ids.append(job_id)
+            if row["state"] == "queued":
+                cancel_queued(connection, job_id, reason, now)
+        if retire_ids and _has_table(connection, "driver_inbox"):
+            undelivered = _undelivered_inbox_clause(connection)
+            marks = ", ".join("?" for _ in retire_ids)
+            connection.execute(
+                f"DELETE FROM driver_inbox WHERE {undelivered} AND job_id IN ({marks})",
+                tuple(retire_ids),
+            )
+    if _has_table(connection, "skipped_wakes"):
+        pending_skipped = connection.execute(
+            """
+            SELECT dedupe_key, once_key FROM skipped_wakes
+            WHERE repo = ? AND ticket_id = ? AND reason = ? AND status = 'pending'
+            """,
+            (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+        ).fetchall()
+        for row in pending_skipped:
+            once_head = str(row["once_key"] or "").partition(":")[0]
+            if exclude_head is not None and _same_head(once_head, exclude_head):
+                continue
+            connection.execute(
+                "DELETE FROM skipped_wakes WHERE dedupe_key = ?", (row["dedupe_key"],)
+            )
+    if _has_table(connection, "needs_attention"):
+        flag = connection.execute(
+            "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+            (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+        ).fetchone()
+        if flag is not None:
+            keep = False
+            if exclude_head is not None:
+                match = _PROOF_FLAG_HEAD.search(str(flag["detail"] or ""))
+                if match is not None:
+                    keep = _same_head(match.group(1), exclude_head)
+                elif _has_table(connection, "jobs"):
+                    latest = connection.execute(
+                        """
+                        SELECT head FROM jobs
+                        WHERE lower(repo) = ? AND ticket_id = ? AND action = ?
+                        ORDER BY created_at DESC, rowid DESC LIMIT 1
+                        """,
+                        (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+                    ).fetchone()
+                    keep = latest is not None and _same_head(latest["head"], exclude_head)
+            if not keep:
+                connection.execute(
+                    "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
+                    (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+                )
+
+
+def delete_resolved_main_fix_proof_wakes(connection: sqlite3.Connection) -> None:
+    if (
+        not _has_table(connection, "jobs")
+        or not _has_table(connection, "driver_inbox")
+        or not _has_table(connection, "ticket_state")
+        or not _has_table(connection, "needs_attention")
+        or "pull_state" not in _columns(connection, "driver_inbox")
+    ):
+        return
+    marks = ", ".join("?" for _ in TERMINAL_STATES)
+    connection.execute(
+        f"""
+        DELETE FROM driver_inbox
+        WHERE pull_state = 'queued' AND EXISTS (
+            SELECT 1 FROM jobs
+            JOIN ticket_state
+              ON ticket_state.repo = lower(jobs.repo)
+             AND ticket_state.ticket_id = jobs.ticket_id
+            WHERE jobs.id = driver_inbox.job_id
+              AND jobs.action = ?
+              AND (
+                  ticket_state.workflow_state IN ({marks})
+                  OR NOT EXISTS (
+                      SELECT 1 FROM needs_attention
+                      WHERE needs_attention.repo = lower(jobs.repo)
+                        AND needs_attention.ticket_id = jobs.ticket_id
+                        AND needs_attention.reason = ?
+                        AND (
+                            jobs.head IS NULL
+                            OR length(jobs.head) < 12
+                            OR COALESCE(needs_attention.detail, '') LIKE '%' || substr(jobs.head, 1, 12) || '%'
+                        )
+                  )
+              )
+        )
+        """,
+        (MAIN_FIX_PROOF_UNAVAILABLE, *sorted(TERMINAL_STATES), MAIN_FIX_PROOF_UNAVAILABLE),
     )

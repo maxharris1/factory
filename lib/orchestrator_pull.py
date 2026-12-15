@@ -35,7 +35,10 @@ from pathlib import Path
 from typing import TextIO
 
 from lib import telemetry
-from lib.dispatch.ci_recovery import delete_resolved_ci_wakes
+from lib.dispatch.ci_recovery import (
+    delete_resolved_ci_wakes,
+    delete_resolved_main_fix_proof_wakes,
+)
 from lib.grok_delivery import wake_body
 from lib.orch_yml import DriverInbox
 from lib.pricing import resolve_cost
@@ -274,6 +277,7 @@ def reclaim_expired(connection: sqlite3.Connection, *, now: float) -> int:
         (now,),
     )
     delete_resolved_ci_wakes(connection)
+    delete_resolved_main_fix_proof_wakes(connection)
     return cursor.rowcount
 
 
@@ -500,6 +504,7 @@ def finish_wake(
                         (result, job_id),
                     )
                     delete_resolved_ci_wakes(connection)
+                    delete_resolved_main_fix_proof_wakes(connection)
             else:
                 connection.execute(
                     """

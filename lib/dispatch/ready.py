@@ -17,7 +17,9 @@ from lib.dispatch.ci_recovery import (
     INACTIVE_CI_STATES,
     active_ci_incidents,
     ci_incident_ends_in_state,
+    has_pending_main_fix_proof_advice,
     resolve_ci_incidents,
+    retire_main_fix_proof_unavailable,
 )
 from lib.dispatch.constants import (
     APPROVE_ROUND_STATES,
@@ -103,6 +105,7 @@ from lib.queue import (
     LOCAL_GATE_PASSED,
     LOCAL_GATE_UNAVAILABLE,
     JobRequest,
+    _has_table,
     _job,
 )
 from lib.update_check import RebaseScope, RetargetDelta, UpdateScope
@@ -308,8 +311,7 @@ class ReadyMixin:
                 head = _matching_head(reported_head, fresh.current_head)
             if head is None:
                 current = fresh.current_head if fresh is not None else ticket.current_head
-                if current is None or not self._has_main_fix_proof_row(ticket, current):
-                    self._clear_main_fix_proof_unavailable(ticket)
+                self._clear_main_fix_proof_unavailable(ticket, exclude_head=current)
                 return True, "stale-ready-head"
             assert fresh is not None
             if _at_base(fresh, reported_head):
@@ -1298,24 +1300,61 @@ class ReadyMixin:
             )
 
     def _expose_main_fix_proof_unavailable(
-        self, ticket: TrackedTicket, head: str, text: str
+        self,
+        ticket: TrackedTicket,
+        head: str,
+        text: str,
+        *,
+        wake_tag: str | None = None,
     ) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
         want = text[:SHIP_ERROR_LIMIT]
-        dedupe_key = f"t7:{_scope(ticket.repo, ticket.ticket_id)}:{MAIN_FIX_PROOF_UNAVAILABLE}:{head}"
+        primary_dedupe = f"t7:{_scope(ticket.repo, ticket.ticket_id)}:{MAIN_FIX_PROOF_UNAVAILABLE}:{head}"
         with self._connect() as connection:
             flag = connection.execute(
                 "SELECT detail FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
                 (*key, MAIN_FIX_PROOF_UNAVAILABLE),
             ).fetchone()
-            have_wake = (
-                connection.execute("SELECT 1 FROM jobs WHERE dedupe_key = ?", (dedupe_key,)).fetchone()
-                is not None
-                or connection.execute(
-                    "SELECT 1 FROM skipped_wakes WHERE dedupe_key = ?", (dedupe_key,)
+            wake_rows = connection.execute(
+                """
+                SELECT id, dedupe_key, state, handoff_comment_id FROM jobs
+                WHERE lower(repo) = ? AND ticket_id = ? AND action = ? AND head = ?
+                """,
+                (*key, MAIN_FIX_PROOF_UNAVAILABLE, head),
+            ).fetchall()
+            live_inbox_ids: set[str] = set()
+            if wake_rows and _has_table(connection, "driver_inbox"):
+                marks = ", ".join("?" for _ in wake_rows)
+                live_inbox_ids = {
+                    str(row["job_id"])
+                    for row in connection.execute(
+                        f"SELECT job_id FROM driver_inbox WHERE job_id IN ({marks})",
+                        tuple(str(row["id"]) for row in wake_rows),
+                    ).fetchall()
+                }
+            have_skipped = (
+                connection.execute(
+                    """
+                    SELECT 1 FROM skipped_wakes
+                    WHERE repo = ? AND ticket_id = ? AND reason = ?
+                      AND (once_key = ? OR once_key LIKE ?)
+                    """,
+                    (*key, MAIN_FIX_PROOF_UNAVAILABLE, head, f"{head}:%"),
                 ).fetchone()
                 is not None
             )
+        have_wake = have_skipped or any(
+            row["state"] in ("queued", "running")
+            or (
+                row["state"] == "done"
+                and (
+                    not str(row["handoff_comment_id"] or "").startswith(("pull:", "inbox:"))
+                    or str(row["id"]) in live_inbox_ids
+                )
+            )
+            for row in wake_rows
+        )
+        primary_taken = any(str(row["dedupe_key"]) == primary_dedupe for row in wake_rows)
         have_flag = flag["detail"] if flag is not None else None
         if have_flag != want:
 
@@ -1333,34 +1372,125 @@ class ReadyMixin:
             )
         if not have_wake:
             source = self._latest_trusted_comment(ticket)
+            once_key = f"{head}:{wake_tag}" if primary_taken and wake_tag is not None else None
             self.wake_grok_once(
                 ticket,
                 reason=MAIN_FIX_PROOF_UNAVAILABLE,
                 head=head,
-                once_key=head,
+                once_key=once_key,
                 source_comment_id=source.id if source is not None else "",
                 detail=self._project_wake_detail(ticket, want),
             )
 
-    def _clear_main_fix_proof_unavailable(self, ticket: TrackedTicket) -> None:
+    def _clear_main_fix_proof_unavailable(
+        self, ticket: TrackedTicket, *, exclude_head: str | None = None
+    ) -> None:
         key = (ticket.repo.lower(), ticket.ticket_id)
         with self._connect() as connection:
-            flag = connection.execute(
-                "SELECT 1 FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
-                (*key, MAIN_FIX_PROOF_UNAVAILABLE),
-            ).fetchone()
-        if flag is None:
-            return
+            if not has_pending_main_fix_proof_advice(connection, key):
+                return
 
         def work(connection: sqlite3.Connection) -> None:
-            connection.execute(
-                "DELETE FROM needs_attention WHERE repo = ? AND ticket_id = ? AND reason = ?",
-                (*key, MAIN_FIX_PROOF_UNAVAILABLE),
+            retire_main_fix_proof_unavailable(
+                connection, key, self.queue.now(), exclude_head=exclude_head
             )
 
         bookkeeping_write(
             self._connect, work, site="_clear_main_fix_proof_unavailable", ledger=self.lock_ledger
         )
+
+    def _reconcile_main_fix_proof_unavailable(self, ticket: TrackedTicket) -> None:
+        key = (ticket.repo.lower(), ticket.ticket_id)
+        with self._connect() as connection:
+            if not has_pending_main_fix_proof_advice(connection, key):
+                return
+        state = self._review_context(ticket)[0]
+        if (
+            ticket.closed
+            or ticket.merged
+            or state in TERMINAL_STATES
+            or self._main_fix_proof_branch(ticket) is None
+        ):
+            self._clear_main_fix_proof_unavailable(ticket)
+            return
+        head = ticket.current_head
+        if head is None:
+            self._clear_main_fix_proof_unavailable(ticket)
+            return
+        self._clear_main_fix_proof_unavailable(ticket, exclude_head=head)
+        with self._connect() as connection:
+            if not has_pending_main_fix_proof_advice(connection, key):
+                return
+        result = ticket.ci.get(head)
+        if result is None:
+            if not self._has_main_fix_proof_row(ticket, head):
+                self._clear_main_fix_proof_unavailable(ticket)
+            return
+        if result.status == "failure":
+            self._clear_main_fix_proof_unavailable(ticket)
+            return
+        if not result.observation_complete:
+            return
+        if not result.reported:
+            if not self._has_main_fix_proof_row(ticket, head):
+                self._clear_main_fix_proof_unavailable(ticket)
+            return
+        required = ticket.factory.required_checks
+        verdict = ci_required(result, required)
+        if verdict.status == "failure" or _has_running_required_shard(result, required):
+            self._clear_main_fix_proof_unavailable(ticket)
+            return
+        if verdict.status == "success" and result.status == "success" and self._main_fix_proof_ready(
+            ticket, result
+        ):
+            self._clear_main_fix_proof_unavailable(ticket)
+
+    def _main_fix_proof_run_ids(self, ticket: TrackedTicket, head: str) -> str | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT run_ids FROM ci_fresh_runs
+                WHERE repo = ? AND ticket_id = ? AND head = ? AND trigger = ?
+                """,
+                (ticket.repo.lower(), ticket.ticket_id, head, MAIN_FIX_PROOF_TRIGGER),
+            ).fetchone()
+        return str(row["run_ids"]) if row is not None and row["run_ids"] is not None else None
+
+    def _expose_terminal_incomplete_proof(
+        self,
+        ticket: TrackedTicket,
+        head: str,
+        branch: str,
+        required: tuple[str, ...],
+        *,
+        base_branch: str,
+        incomplete_reason: str | None,
+        missing_base: tuple[str, ...],
+    ) -> None:
+        if missing_base:
+            text = _main_fix_proof_unavailable_detail(
+                "unavailable",
+                branch=branch,
+                head=head,
+                globs=missing_base,
+                run_ids_raw=None,
+                requested_at=self.queue.now(),
+                detail=f"no {base_branch} run matching {', '.join(missing_base)}",
+            )
+            self._expose_main_fix_proof_unavailable(ticket, head, text, wake_tag="incomplete")
+            return
+        if incomplete_reason is None:
+            return
+        text = _main_fix_proof_unavailable_detail(
+            "incomplete",
+            branch=branch,
+            head=head,
+            globs=required,
+            run_ids_raw=self._main_fix_proof_run_ids(ticket, head),
+            requested_at=self.queue.now(),
+            detail=incomplete_reason,
+        )
+        self._expose_main_fix_proof_unavailable(ticket, head, text, wake_tag="incomplete")
 
     def _main_fix_proof(
         self, ticket: TrackedTicket, head: str, result: CIResult | None
@@ -1383,20 +1513,56 @@ class ReadyMixin:
             self._clear_main_fix_proof_unavailable(ticket)
             return verdict, None
         if verdict.status == "success":
-            proof_rows = (
-                self._main_fix_proof_rows(ticket, required, result)
-                if result.status == "success"
-                else None
+            if result.status != "success":
+                self._clear_main_fix_proof_unavailable(ticket)
+                return "ci-pending"
+            base_branch = ticket.pr_base or ticket.factory.base_branch
+            base = self._base_checks_for(ticket.repo, base_branch)
+            if base is None:
+                return "ci-pending"
+            proof_rows, incomplete_reason, missing_base = _inspect_required_proof_rows(
+                result, required, base
             )
-            self._clear_main_fix_proof_unavailable(ticket)
             if proof_rows is not None:
+                self._clear_main_fix_proof_unavailable(ticket)
                 return result, proof_rows
+            self._expose_terminal_incomplete_proof(
+                ticket,
+                head,
+                branch,
+                required,
+                base_branch=base_branch,
+                incomplete_reason=incomplete_reason,
+                missing_base=missing_base,
+            )
             return "ci-pending"
         missing_globs = tuple(
             glob for glob in required if f"{glob} (not reported)" in verdict.pending
         )
         if missing_globs:
             self._dispatch_main_fix_proof(ticket, head, branch, missing_globs)
+        elif (
+            not _has_running_required_shard(result, required)
+            and not result.pending
+            and any(f"{glob} (no success)" in verdict.pending for glob in required)
+        ):
+            base_branch = ticket.pr_base or ticket.factory.base_branch
+            base = self._base_checks_for(ticket.repo, base_branch)
+            if base is not None:
+                _rows, incomplete_reason, missing_base = _inspect_required_proof_rows(
+                    result, required, base
+                )
+            else:
+                incomplete_reason, missing_base = None, ()
+            self._expose_terminal_incomplete_proof(
+                ticket,
+                head,
+                branch,
+                required,
+                base_branch=base_branch,
+                incomplete_reason=incomplete_reason or _summarize_non_success_rows(result, required),
+                missing_base=missing_base,
+            )
         else:
             self._clear_main_fix_proof_unavailable(ticket)
         return "ci-pending"
@@ -3021,24 +3187,57 @@ def _shard_family_expected(names: Iterable[str]) -> set[str]:
     return expected
 
 
-def _select_required_proof_rows(
+def _has_running_required_shard(result: CIResult, required: tuple[str, ...]) -> bool:
+    return any(
+        row.conclusion is None
+        for row in result.gate_checks
+        if any(fnmatchcase(row.name, glob) for glob in required)
+    )
+
+
+def _format_shard_list(items: Sequence[str], *, limit: int = 3) -> str:
+    shown = ", ".join(items[:limit])
+    extra = len(items) - limit
+    return f"{shown} (+{extra} more)" if extra > 0 else shown
+
+
+def _summarize_non_success_rows(result: CIResult, required: tuple[str, ...]) -> str:
+    rows = sorted(
+        (
+            row
+            for row in result.gate_checks
+            if row.conclusion != "success"
+            and any(fnmatchcase(row.name, glob) for glob in required)
+        ),
+        key=lambda row: _shard_sort_key(row.name),
+    )
+    if not rows:
+        return "required shards had no success"
+    return _format_shard_list([f"{row.name} {row.conclusion or row.status}" for row in rows])
+
+
+def _inspect_required_proof_rows(
     result: CIResult,
     required: tuple[str, ...],
     base: Mapping[str, BaseCheck],
-) -> tuple[CheckRow, ...] | None:
+) -> tuple[tuple[CheckRow, ...] | None, str | None, tuple[str, ...]]:
     expected: set[str] = set()
+    missing_base: list[str] = []
     for glob in required:
         matched = {name for name in base if fnmatchcase(name, glob)}
         if not matched:
-            return None
-        expected.update(matched)
+            missing_base.append(glob)
+        else:
+            expected.update(matched)
+    if missing_base:
+        return None, None, tuple(missing_base)
     matching = [
         row
         for row in result.gate_checks
         if any(fnmatchcase(row.name, glob) for glob in required)
     ]
     if not matching:
-        return None
+        return None, "no required checks reported", ()
     expected.update(_shard_family_expected(expected))
     expected.update(_shard_family_expected(row.name for row in matching))
 
@@ -3082,10 +3281,13 @@ def _select_required_proof_rows(
         groups.setdefault(find(name), set()).add(name)
 
     selected: dict[str, CheckRow] = {}
+    non_success: list[CheckRow] = []
+    missing_names: list[str] = []
     for members in groups.values():
         group_rows = [row for row in matching if row.name in members]
         if not group_rows:
-            return None
+            missing_names.extend(members & expected)
+            continue
         by_run: dict[str, list[CheckRow]] = {}
         for row in group_rows:
             by_run.setdefault(_check_run_key(row), []).append(row)
@@ -3098,13 +3300,37 @@ def _select_required_proof_rows(
             current = run_latest.get(row.name)
             if current is None or _check_row_order(row) > _check_row_order(current):
                 run_latest[row.name] = row
-        if any(row.conclusion != "success" for row in run_latest.values()):
-            return None
-        if not all(name in run_latest for name in members & expected):
-            return None
+        bad = [row for row in run_latest.values() if row.conclusion != "success"]
+        absent = [name for name in (members & expected) if name not in run_latest]
+        if bad or absent:
+            non_success.extend(bad)
+            missing_names.extend(absent)
+            continue
         selected.update(run_latest)
 
-    return tuple(selected[name] for name in sorted(selected, key=_shard_sort_key))
+    if non_success or missing_names:
+        parts: list[str] = []
+        if non_success:
+            ordered_bad = sorted(non_success, key=lambda row: _shard_sort_key(row.name))
+            parts.append(
+                _format_shard_list(
+                    [f"{row.name} {row.conclusion or row.status}" for row in ordered_bad]
+                )
+            )
+        if missing_names:
+            ordered_missing = sorted(set(missing_names), key=_shard_sort_key)
+            parts.append(f"missing {_format_shard_list(ordered_missing)}")
+        return None, "; ".join(parts), ()
+
+    return tuple(selected[name] for name in sorted(selected, key=_shard_sort_key)), None, ()
+
+
+def _select_required_proof_rows(
+    result: CIResult,
+    required: tuple[str, ...],
+    base: Mapping[str, BaseCheck],
+) -> tuple[CheckRow, ...] | None:
+    return _inspect_required_proof_rows(result, required, base)[0]
 
 
 def _main_fix_proof_comment(
@@ -3199,6 +3425,12 @@ def _main_fix_proof_unavailable_detail(
         return _bounded_action_message(
             f"main-fix proof refused for {short_head}: ",
             clean_detail or "dispatch refused",
+            action,
+        )
+    if outcome == "incomplete":
+        return _bounded_action_message(
+            f"main-fix proof incomplete for {short_head}: ",
+            clean_detail or "required shards incomplete",
             action,
         )
     timestamp = datetime.fromtimestamp(float(requested_at), tz=timezone.utc).strftime(

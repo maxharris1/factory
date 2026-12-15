@@ -23,7 +23,9 @@ from lib.dispatch.types import BaseCheck, RunJob, ci_on_base
 from lib.dispatcher import CIResult, Dispatcher, TicketRef
 from lib.factory_md import parse_factory_md
 from lib.github_actions import CheckFacts, GhResult, GitHubAdapterError, GitHubReviewActions
+from lib.grok_delivery import PullDriverDelivery
 from lib.orch_yml import Project
+from lib.orchestrator_pull import claim_next
 from lib.poll.github import _required_checks_for
 from lib.poll.graphql import PullSnapshot
 from lib.poll_source import FedPulls, HTTPResult, LivePollSource
@@ -2296,3 +2298,205 @@ def test_main_repair_bad_results_cannot_satisfy_and_unavailable_exposes_one_reas
         [u_wake] = u_board.jobs(reason)
         assert u_wake["head"] == u_pr.head
         assert json.loads(u_wake["detail"])["detail"] == u_flag
+
+
+def test_main_repair_terminal_incomplete_proof_exposes_actionable_reason(
+    tmp_path: Path,
+) -> None:
+    reason = MAIN_FIX_PROOF_UNAVAILABLE
+
+    # 1. Ambiguous dispatch followed immediately by 7 green + 1 skipped shard stays pending
+    #    with one actionable reason and one wake across restarts and a full day.
+    s_board, s_pr, s_dispatches = _setup_main_repair_board(
+        tmp_path / "skipped-after-ambiguous", outcome="ambiguous"
+    )
+    routine_checks, routine_wf = _routine_pr_checks(repo=FACTORY_REPO, head=s_pr.head)
+    s_pr.ci[s_pr.head], _ = _poll_ci(s_board.queue.path, routine_checks, routine_wf, head=s_pr.head)
+    s_ready = s_board.ready(s_pr, s_pr.head)
+    s_board.poll()
+
+    skipped_checks, skipped_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=s_pr.head)
+    skipped_checks[-1]["conclusion"] = "skipped"
+    s_pr.ci[s_pr.head], _ = _poll_ci(s_board.queue.path, skipped_checks, skipped_wf, head=s_pr.head)
+    s_board.poll()
+    s_board.now[0] += 86400
+    _restarted_dispatcher(s_board).process(s_board.snapshot(s_pr))
+
+    assert s_dispatches == [(FACTORY_REPO, 555, "factory/issue-900", s_pr.head)]
+    assert s_board.ci_wait() == ["ci-pending"]
+    assert s_board.outcome(s_ready) is None
+    assert s_board.jobs("review") == []
+    assert s_board.actions.notices == []
+    [s_flag] = s_board.attention(reason)
+    assert len(s_flag) <= SHIP_ERROR_LIMIT
+    for token in (
+        s_pr.head[:12],
+        "test (8/8) skipped",
+        ".github/workflows/main.yml",
+        "factory/issue-900",
+        "dispatch .github/workflows/main.yml on factory/issue-900 by hand, or push a new head",
+    ):
+        assert token in s_flag
+    [s_wake] = s_board.jobs(reason)
+    assert s_wake["head"] == s_pr.head
+    assert json.loads(s_wake["detail"])["detail"] == s_flag
+
+    # 2. Waiting past CI_SILENT_SECONDS before supplying skipped rows must keep an actionable
+    #    reason rather than deleting the flag.
+    w_board, w_pr, w_dispatches = _setup_main_repair_board(
+        tmp_path / "skipped-after-silent-flag", outcome="ambiguous"
+    )
+    w_checks, w_wf = _routine_pr_checks(repo=FACTORY_REPO, head=w_pr.head)
+    w_pr.ci[w_pr.head], _ = _poll_ci(w_board.queue.path, w_checks, w_wf, head=w_pr.head)
+    w_board.ready(w_pr, w_pr.head)
+    w_board.poll()
+    w_board.now[0] += CI_SILENT_SECONDS + 1
+    w_board.poll()
+    assert len(w_board.attention(reason)) == 1
+    assert len(w_board.jobs(reason)) == 1
+
+    w_skipped, w_skipped_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=w_pr.head)
+    w_skipped[-1]["conclusion"] = "skipped"
+    w_pr.ci[w_pr.head], _ = _poll_ci(w_board.queue.path, w_skipped, w_skipped_wf, head=w_pr.head)
+    w_board.poll()
+
+    assert w_dispatches == [(FACTORY_REPO, 555, "factory/issue-900", w_pr.head)]
+    [w_flag] = w_board.attention(reason)
+    assert "test (8/8) skipped" in w_flag
+    assert len(w_board.jobs(reason)) == 1
+    assert w_board.jobs("review") == []
+
+    # 3. All required shards concluding skipped (verdict pending with "(no success)", nothing
+    #    running) also exposes one actionable reason instead of clearing and hanging.
+    ns_board, ns_pr, ns_dispatches = _setup_main_repair_board(
+        tmp_path / "all-shards-skipped", outcome="ambiguous"
+    )
+    ns_checks, ns_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=ns_pr.head)
+    for row in ns_checks:
+        if row["name"].startswith("test ("):
+            row["conclusion"] = "skipped"
+    ns_pr.ci[ns_pr.head], _ = _poll_ci(ns_board.queue.path, ns_checks, ns_wf, head=ns_pr.head)
+    ns_board.ready(ns_pr, ns_pr.head)
+    ns_board.poll()
+    ns_board.poll()
+
+    assert ns_dispatches == []
+    assert ns_board.jobs("review") == []
+    [ns_flag] = ns_board.attention(reason)
+    assert len(ns_flag) <= SHIP_ERROR_LIMIT
+    assert ns_pr.head[:12] in ns_flag
+    assert "skipped" in ns_flag
+    assert "factory/issue-900" in ns_flag
+    assert len(ns_board.jobs(reason)) == 1
+
+    # 4. Partial terminal run (shards 1-6 green, 7-8 absent, nothing running) exposes missing shards.
+    p_board, p_pr, p_dispatches = _setup_main_repair_board(
+        tmp_path / "partial-terminal", outcome="ambiguous"
+    )
+    p_checks, p_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=p_pr.head)
+    p_pr.ci[p_pr.head], _ = _poll_ci(p_board.queue.path, p_checks[:-2], p_wf, head=p_pr.head)
+    p_board.ready(p_pr, p_pr.head)
+    p_board.poll()
+
+    assert p_dispatches == []
+    assert p_board.jobs("review") == []
+    [p_flag] = p_board.attention(reason)
+    assert "test (7/8)" in p_flag
+    assert "test (8/8)" in p_flag
+    assert len(p_board.jobs(reason)) == 1
+
+
+def test_main_repair_recovery_head_change_and_close_retire_unclaimed_advice(
+    tmp_path: Path,
+) -> None:
+    reason = MAIN_FIX_PROOF_UNAVAILABLE
+
+    def setup_pull(name: str, *, with_ready: bool = True):
+        board, pr, dispatches = _setup_main_repair_board(tmp_path / name, outcome="ambiguous")
+        board.dispatcher.grok_delivery = PullDriverDelivery()
+        if not with_ready:
+            pr.head = sha(2)
+        checks, wf = _routine_pr_checks(repo=FACTORY_REPO, head=pr.head)
+        pr.ci[pr.head], _ = _poll_ci(board.queue.path, checks, wf, head=pr.head)
+        ready = board.ready(pr, pr.head) if with_ready else None
+        board.poll()
+        board.now[0] += CI_SILENT_SECONDS + 1
+        board.poll()
+        assert len(board.attention(reason)) == 1
+        return board, pr, dispatches, ready
+
+    # 1. Recovery to 8 green shards retires the unclaimed pull wake and flag.
+    g_board, g_pr, _, g_ready = setup_pull("recover-green")
+    green_checks, green_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=g_pr.head, run_id=200)
+    g_pr.ci[g_pr.head], _ = _poll_ci(g_board.queue.path, green_checks, green_wf, head=g_pr.head)
+    g_board.poll()
+    assert g_board.outcome(g_ready) == "queued-review"
+    assert g_board.attention(reason) == []
+    assert claim_next(g_board.queue.path, claimer="local", now=lambda: g_board.now[0]) is None
+
+    # 2. Head change retires the unclaimed pull wake and flag.
+    h_board, h_pr, _, _ = setup_pull("head-change-pull")
+    h_pr.head = sha(2)
+    h_pr.ci[h_pr.head] = CIResult("pending", reported=False)
+    h_board.poll()
+    assert h_board.attention(reason) == []
+    assert claim_next(h_board.queue.path, claimer="local", now=lambda: h_board.now[0]) is None
+
+    # 3. PR close retires the unclaimed pull wake and flag.
+    c_board, c_pr, _, _ = setup_pull("close-pull")
+    c_pr.closed = True
+    c_board.poll()
+    assert c_board.attention(reason) == []
+    assert claim_next(c_board.queue.path, claimer="local", now=lambda: c_board.now[0]) is None
+
+    # 4. Two successive unannounced heads: A's flag and wake retire immediately while B runs shards.
+    u_board, u_pr, _, _ = setup_pull("two-unannounced-heads", with_ready=False)
+    head_a = u_pr.head
+    assert head_a[:12] in u_board.attention(reason)[0]
+
+    head_b = sha(3)
+    u_pr.head = head_b
+    hb_run_checks, hb_run_wf = _dispatched_shard_pages(
+        repo=FACTORY_REPO, head=head_b, running_shards=(8,), run_id=210
+    )
+    u_pr.ci[head_b], _ = _poll_ci(u_board.queue.path, hb_run_checks, hb_run_wf, head=head_b)
+    u_board.poll()
+    u_board.now[0] += 300
+    u_board.poll()
+
+    assert u_board.attention(reason) == []
+    assert claim_next(u_board.queue.path, claimer="local", now=lambda: u_board.now[0]) is None
+
+    # 5. Same unannounced head: running shards retire the unclaimed wake; if a shard later
+    #    concludes skipped, one fresh actionable flag and pull wake are exposed.
+    r_board, r_pr, _, _ = setup_pull("unannounced-running-then-skipped", with_ready=False)
+    run_checks, run_wf = _dispatched_shard_pages(
+        repo=FACTORY_REPO, head=r_pr.head, running_shards=(8,), run_id=220
+    )
+    r_pr.ci[r_pr.head], _ = _poll_ci(r_board.queue.path, run_checks, run_wf, head=r_pr.head)
+    r_board.poll()
+    assert r_board.attention(reason) == []
+    assert claim_next(r_board.queue.path, claimer="local", now=lambda: r_board.now[0]) is None
+
+    skip_checks, skip_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=r_pr.head, run_id=220)
+    skip_checks[-1]["conclusion"] = "skipped"
+    r_pr.ci[r_pr.head], _ = _poll_ci(r_board.queue.path, skip_checks, skip_wf, head=r_pr.head)
+    r_board.poll()
+    [r_flag] = r_board.attention(reason)
+    assert "test (8/8) skipped" in r_flag
+    claimed = claim_next(r_board.queue.path, claimer="local", now=lambda: r_board.now[0])
+    assert claimed is not None
+    assert "test (8/8) skipped" in json.dumps(claimed.wake)
+
+    # 6. A claimed pull wake whose lease expires after recovery is not redelivered.
+    e_board, e_pr, _, _ = setup_pull("expired-claim-after-recovery")
+    lease_wake = claim_next(
+        e_board.queue.path, claimer="local", lease_seconds=60, now=lambda: e_board.now[0]
+    )
+    assert lease_wake is not None
+    e_green, e_green_wf = _dispatched_shard_pages(repo=FACTORY_REPO, head=e_pr.head, run_id=230)
+    e_pr.ci[e_pr.head], _ = _poll_ci(e_board.queue.path, e_green, e_green_wf, head=e_pr.head)
+    e_board.poll()
+    assert e_board.attention(reason) == []
+    e_board.now[0] += 120
+    assert claim_next(e_board.queue.path, claimer="local", now=lambda: e_board.now[0]) is None
