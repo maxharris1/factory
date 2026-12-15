@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shlex
 from collections.abc import Mapping
@@ -13,7 +14,7 @@ from lib.factory_md import QA_RUNNERS, QaEvidence, QaLane
 from lib.pstack_pin import FACTORY_DIR
 from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, UNVERIFIED
 from lib.qa_env_manifest import MANIFEST_ORIGINS, valid_scratch_path
-from lib.qa_storage import PASS_OUTPUT, LaneLinks, UploadLink, pack_key
+from lib.qa_storage import PASS_OUTPUT, LaneLinks, UploadLink, check_id, pack_key
 
 if TYPE_CHECKING:
     from lib.role_context import KnowledgeContext
@@ -26,6 +27,7 @@ RECEIPTS = (AFTER_SCREENSHOT, PASS_OUTPUT)
 WORKTREE = "/tmp/lane-worktree"
 SCENARIO_MARKER_CAP = 256
 SCENARIO_MARKER_TEMP = ".scenario.tmp"
+POST_BOOT_HEADING = "## Post-boot investigation (optional)"
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 QA_ROUTER = (FACTORY_DIR / "factory-qa" / "SKILL.md").as_posix()
@@ -49,6 +51,19 @@ class Scenario:
 
 
 @dataclass(frozen=True)
+class PostBoot:
+    revision: str
+    run_id: str
+    lane_id: str
+    lane_no: int
+    attempt: int
+    runner: str
+    deadline_epoch: float
+    timeout_minutes: int
+    request: str
+
+
+@dataclass(frozen=True)
 class LaneFacts:
     repo: str
     pr: int
@@ -65,6 +80,7 @@ class LaneFacts:
     design_refs: tuple[str, ...] = ()
     environment_manifest: Mapping[str, object] | None = None
     knowledge: KnowledgeContext | None = None
+    post_boot: PostBoot | None = None
 
 
 def design_ref_ok(ref: str) -> bool:
@@ -143,6 +159,7 @@ def render_qa_brief(facts: LaneFacts, runner: str) -> str:
         _caches(),
         _verdict_checkpoint(facts, kind),
         _result(facts, kind),
+        *([_post_boot(facts, facts.post_boot)] if facts.post_boot is not None else []),
         _handover(facts),
         _never(facts),
     ]
@@ -197,6 +214,8 @@ def _check(facts: LaneFacts, runner: str) -> None:
             raise BriefError(f"{ref!r} is not an https:// link or a safe repo-relative path")
     if facts.environment_manifest is not None:
         _check_manifest(facts.environment_manifest, facts.run_id)
+    if facts.post_boot is not None:
+        _check_post_boot(facts, runner)
     _check_links(facts)
 
 
@@ -253,6 +272,51 @@ def _check_manifest(manifest: Mapping[str, object], run_id: str) -> None:
         raise BriefError("invalid manifest lane or scratch resources")
     if not all(valid_scratch_path(path, lane) for path in paths):
         raise BriefError("invalid manifest scratch path")
+
+
+def _reject_constant(name: str) -> object:
+    raise ValueError(name)
+
+
+def _request(text: object) -> str:
+    if not isinstance(text, str) or "\x00" in text:
+        raise BriefError("post-boot request must be a JSON object string")
+    try:
+        parsed = json.loads(text, parse_constant=_reject_constant)
+        if not isinstance(parsed, dict):
+            raise ValueError("not an object")
+        canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=False)
+        canonical.encode("utf-8")
+    except ValueError:
+        raise BriefError("post-boot request must be a JSON object string") from None
+    return canonical
+
+
+def _check_post_boot(facts: LaneFacts, runner: str) -> None:
+    scope = facts.post_boot
+    if not isinstance(scope, PostBoot):
+        raise BriefError("post_boot must be a PostBoot")
+    if scope.revision != _tested(facts, _KINDS[facts.kind]):
+        raise BriefError("post-boot revision must be the commit this lane tests")
+    try:
+        check_id(scope.run_id, "run_id")
+        check_id(scope.lane_id, "lane_id")
+    except ValueError as error:
+        raise BriefError(f"post-boot {error}") from None
+    if scope.run_id != facts.run_id:
+        raise BriefError("post-boot run_id must be the lane's run")
+    if type(scope.lane_no) is not int or scope.lane_no != facts.lane:
+        raise BriefError("post-boot lane_no must be the lane's number")
+    if type(scope.attempt) is not int or scope.attempt < 1:
+        raise BriefError("post-boot attempt must be a whole number of at least 1")
+    if scope.runner != runner:
+        raise BriefError("post-boot runner must be the lane's runner")
+    deadline = scope.deadline_epoch
+    if type(deadline) not in (int, float) or not math.isfinite(deadline) or deadline <= 0:
+        raise BriefError("post-boot deadline_epoch must be a finite positive number")
+    if type(scope.timeout_minutes) is not int or scope.timeout_minutes not in range(1, 121):
+        raise BriefError("post-boot timeout_minutes must be 1 to 120")
+    _request(scope.request)
 
 
 def _environment_manifest(manifest: Mapping[str, object]) -> str:
@@ -674,6 +738,29 @@ def _result(facts: LaneFacts, kind: _Kind) -> str:
         + "\n\n`status` is `PASS` when every scenario is verified or needs-human, `BLOCKED` when the boot or "
         "the health check failed after its one recovery, or the commit could not be checked out, and `ISSUES` "
         "otherwise."
+    )
+
+
+def _epoch(value: float) -> str:
+    return str(value) if type(value) is int else f"{value:.3f}".rstrip("0").rstrip(".")
+
+
+def _post_boot(facts: LaneFacts, scope: PostBoot) -> str:
+    command = shlex.join((
+        "timeout", f"{scope.timeout_minutes}m", "bin/orch", "qa", "lane-investigate",
+        "--run", scope.run_id, "--lane", scope.lane_id, "--lane-no", str(scope.lane_no),
+        "--attempt", str(scope.attempt), "--runner", scope.runner, "--commit", scope.revision,
+        "--folder", _folder(facts), "--deadline-epoch", _epoch(scope.deadline_epoch),
+        "--request", _request(scope.request),
+    ))
+    return (
+        f"{POST_BOOT_HEADING}\n"
+        f"This is the one optional step before Hand-over. Run it only after `{_folder(facts)}/{RESULT}` is "
+        "written, from the base clone you started in, not the second worktree. Never edit "
+        f"`{RESULT}`, any listed artifact or the verdict checkpoint: this step is advisory and never changes "
+        "a scenario verdict. Whatever the command prints and however it exits, including when `bin/orch` is "
+        "missing, the command times out or it declines an offer, go straight on to Hand-over.\n\n"
+        + fenced(command)
     )
 
 
