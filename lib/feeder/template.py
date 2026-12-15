@@ -20,7 +20,7 @@ from lib.feeder_gates import _strip_raw_html_comments, is_main_fix, path_matches
 from lib.github_actions import CI_SKIP_DIRECTIVE
 from lib.handoff import Handoff, HandoffError, format_comment, parse_comment
 from lib.journeys import Journey, JourneyCode, QaCriterion, QaPlan, parse_features, problems, qa_tag
-from lib.pr_title import prefixed
+from lib.pr_title import initial_pr_title
 from lib.ticket_type import TICKET_TYPES
 
 ORCHESTRATOR = "grok-bot"
@@ -520,7 +520,7 @@ def _start_commit_message(issue: IntakeIssue) -> str:
 
 def _pull_title(issue: IntakeIssue) -> str:
     title = _without_ci_directives(" ".join(issue.title.split()))
-    return prefixed(_ticket_name(issue), title[:180])
+    return initial_pr_title(issue.repo, _ticket_name(issue), title)
 
 
 def _stack_line(parent: StackParent) -> str:
