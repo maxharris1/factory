@@ -496,3 +496,28 @@ def test_retries_cancellation_runner_movement_partials_and_legacy_rows_are_order
     assert [line for line in _section(forward) if line.startswith("disagreed ")] == [
         line for line in _section(backward) if line.startswith("disagreed ")
     ]
+
+
+def test_a_duplicate_arm_missing_identity_fields_keeps_the_pair_ambiguous(tmp_path: Path) -> None:
+    for blanked in ("job-dup-p", "job-dup-p2"):
+        db = _db(tmp_path / blanked)
+        with sqlite3.connect(db) as connection:
+            _pair(connection, "dup", "34")
+            _run(connection, "dup-p2", ticket="34", runner="claude", result="FAIL", detail=IDENTITY)
+            connection.execute(
+                "UPDATE jobs SET detail = json_remove(detail, '$.scenarios') WHERE id = ?", (blanked,)
+            )
+
+        assert _pairs(db) == ["qa pairs comparable 0 agreed 0 disagreed 0", _excluded(ambiguous_arms=3)]
+
+
+def test_a_blank_runner_is_insufficient_identity_for_pairing(tmp_path: Path) -> None:
+    for runner in ("", "  "):
+        db = _db(tmp_path / str(len(runner)))
+        with sqlite3.connect(db) as connection:
+            _pair(connection, "legacy", "35", shootout={"runner": runner})
+
+        assert _pairs(db) == [
+            "qa pairs comparable 0 agreed 0 disagreed 0",
+            _excluded(insufficient_identity=1, missing_counterpart=1),
+        ]

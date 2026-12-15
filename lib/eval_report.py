@@ -2945,23 +2945,24 @@ class _QaRow(NamedTuple):
     def reported(self) -> bool:
         return self.state == "reported" and self.result in QA_RESULTS
 
-    def identity(self) -> tuple[object, ...] | None:
-        """Everything two arms must share to judge the same work, or None when a legacy row cannot show it."""
+    def identity(self) -> tuple[object, ...]:
+        """Everything two arms must share to judge the same work; None marks a field a legacy row cannot show."""
         try:
             scenarios = json.loads(self.scenarios) if self.scenarios is not None else None
         except json.JSONDecodeError:
-            return None
-        if (
-            not isinstance(scenarios, list)
-            or not all(isinstance(item, str) for item in scenarios)
-            or self.round is None
-            or self.attempt is None
-        ):
-            return None
+            scenarios = None
+        if not isinstance(scenarios, list) or not all(isinstance(item, str) for item in scenarios):
+            scenarios = None
         return (
-            self.repo, self.ticket_id, self.head, self.base, tuple(sorted(set(scenarios))),
+            self.repo, self.ticket_id, self.head, self.base,
+            None if scenarios is None else tuple(sorted(set(scenarios))),
             self.scope, self.round, self.attempt,
         )
+
+    @property
+    def identified(self) -> bool:
+        _, _, _, _, scenarios, _, round_, attempt = self.identity()
+        return bool(self.runner.strip()) and None not in (scenarios, round_, attempt)
 
 
 def _qa(connection: sqlite3.Connection, tables: set[str], window: MetricWindow) -> Qa | Unrecorded:
@@ -3100,20 +3101,33 @@ def _qa_pairs(
     excluded: Counter[str] = Counter()
     groups: dict[tuple[object, ...], dict[str, list[_QaRow]]] = defaultdict(lambda: defaultdict(list))
     arms_on_head: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+    unidentified: list[_QaRow] = []
     for row in rows:
         if not row.reported:
             continue
-        identity = row.identity()
-        if identity is None:
-            excluded["insufficient-identity"] += 1
+        if not row.identified:
+            unidentified.append(row)
             continue
-        groups[identity][row.arm].append(row)
+        groups[row.identity()][row.arm].append(row)
         arms_on_head[(row.repo, row.ticket_id, row.head)].add(row.arm)
+    ambiguous: set[tuple[object, ...]] = set()
+    for row in unidentified:
+        partial = row.identity()
+        duplicates = {
+            identity
+            for identity, arms in groups.items()
+            if row.arm in arms and all(a is None or a == b for a, b in zip(partial, identity))
+        }
+        ambiguous |= duplicates
+        excluded["ambiguous-arms" if duplicates else "insufficient-identity"] += 1
     agreed = 0
     disagreed: list[QaDisagreement] = []
-    for arms in groups.values():
+    for identity, arms in groups.items():
         primaries, shootouts = arms.get("primary", []), arms.get("shootout", [])
         members = len(primaries) + len(shootouts)
+        if identity in ambiguous:
+            excluded["ambiguous-arms"] += members
+            continue
         if not primaries or not shootouts:
             row = (primaries or shootouts)[0]
             other = "shootout" if primaries else "primary"
@@ -3124,7 +3138,7 @@ def _qa_pairs(
             excluded["ambiguous-arms"] += members
             continue
         primary, shootout = primaries[0], shootouts[0]
-        if primary.runner.lower() == shootout.runner.lower():
+        if primary.runner.strip().lower() == shootout.runner.strip().lower():
             excluded["same-runner"] += 2
             continue
         if primary.result not in ("PASS", "FAIL") or shootout.result not in ("PASS", "FAIL"):
