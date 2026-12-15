@@ -224,3 +224,15 @@ def test_pause_and_resume_follow_telemetry_and_stop_uses_steer(tmp_path: Path) -
     ]
     assert _posts(out) == [{"path": STEER, "method": "POST", "csrf": "x", "post": {"op": op}}
                            for op in ("pause", "resume", "stop")]
+
+
+def test_a_settled_nudge_after_a_quiet_gap_gets_the_divider_before_it(tmp_path: Path) -> None:
+    say = {"kind": "assistant", "text": "said"}
+    steer = {"kind": "steer", "actor": "qa-approver", "op": "nudge", "text": "Check the cap.", "status": "delivered"}
+    out = _drive(tmp_path, [
+        ["frame", {**say, "seq": 1, "ts": 1000}], *_send("Check the cap."),
+        ["frame", {**steer, "seq": 2, "ts": 1300}], ["frame", {**say, "seq": 3, "ts": 1330}], RUN,
+    ])
+    (run,) = [s["run"] for s in out["steps"] if "run" in s]
+    assert [r["cls"] for r in run["rows"]] == ["rv-say", "rv-quiet", "rv-steer", "rv-say"]
+    assert run["rows"][1]["text"] == ["quiet for 5m"]
