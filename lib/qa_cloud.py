@@ -1945,7 +1945,7 @@ class QaWorker:
 
     def _observe_deadline(self, plan: RunPlan, row: LaneRow, pending: list[tuple[LaneRow, bool]]) -> None:
         try:
-            found = self._intake(plan, row)
+            found = self._intake(plan, row, partial_on_bundle_error=True)
         except StorageError as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: StorageError: {exc}")
             self._mark_timeout_stop_unconfirmed(row, "unread")
@@ -2464,16 +2464,20 @@ class QaWorker:
         except Exception as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: stop failed: {type(exc).__name__}")
 
-    def _intake(self, plan: RunPlan, row: LaneRow) -> dict | PendingBundle | None:
+    def _intake(
+        self, plan: RunPlan, row: LaneRow, *, partial_on_bundle_error: bool = False
+    ) -> dict | PendingBundle | None:
         folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
         if folder.exists():
             return stored(folder)
         storage = self.storage(plan.repo)
         result_at: float | None = None
+        parsed_result: dict | None = None
 
-        def observed_result() -> None:
-            nonlocal result_at
+        def observed_result(result: dict) -> None:
+            nonlocal result_at, parsed_result
             result_at = self.queue.now()
+            parsed_result = result
 
         try:
             return collect(
@@ -2483,6 +2487,9 @@ class QaWorker:
         except (EvidenceRefused, StorageError) as exc:
             if result_at is not None:
                 self._progress(row, Milestone.CHECKPOINT, result_at)
+                if partial_on_bundle_error and isinstance(exc, StorageError) and parsed_result is not None:
+                    self.log(f"qa lane {row.lane_no} of {row.run_id}: StorageError: {exc}")
+                    return PendingBundle(parsed_result)
             elif (
                 isinstance(exc, EvidenceRefused)
                 and self.progress is not None

@@ -219,14 +219,15 @@ def verdict_checkpoint(run_id: str, lane: int, commit: str, *, storage: Storage,
 
 def collect(
     run_id: str, lane: int, *, storage: Storage, repo: str, ticket: str, root: Path,
-    on_result: Callable[[], None] | None = None,
+    on_result: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any] | PendingBundle | None:
     """Store lane `lane`'s evidence at root/<owner>/<name>/<ticket>/<run_id>/lane-<n>.
 
     None when the lane uploaded no result.json. PendingBundle when only
     the result is available. Otherwise return the parsed result with
     "mismatches" set to the artifact and scrub findings. on_result runs
-    after the result identity and format checks, before the bundle fetch."""
+    with the parsed result after the result identity and format checks,
+    before the bundle fetch."""
     dest = lane_dir(root, repo, ticket, run_id, lane)
     prefix = lane_prefix(repo, run_id, lane)
 
@@ -239,7 +240,7 @@ def collect(
             return None
         result = _read_result(result_file, run_id, lane)
         if on_result is not None:
-            on_result()
+            on_result(result)
         if dest.exists():
             raise EvidenceRefused(f"evidence for lane-{lane} is already stored")
         bundle = staging / BUNDLE_NAME
