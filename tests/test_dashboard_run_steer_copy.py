@@ -1,7 +1,9 @@
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from lib import telemetry
 from lib.dashboard import render_static_assets, tickets_json
 from tests.dashboard_test_support import needs_node, run_harness
 from tests.test_dashboard_run_steer import (
@@ -95,6 +97,24 @@ def test_rejected_or_failed_nudge_shows_red_not_delivered_and_restores_input(
     assert row["chip"] == {"text": "not delivered", "cls": "chip bad"}
 
 
+def test_rejected_nudge_restores_full_draft_from_clipped_preview(tmp_path: Path) -> None:
+    draft = "実行結果を確認してください。" * 100
+    with closing(telemetry.EventLog(tmp_path / "stream.jsonl", log=lambda _: None)) as log:
+        preview = telemetry.Replay(log, telemetry.Scrubber({})).preview(draft)
+    assert len(preview) == 1365
+    out = _drive(tmp_path, [
+        *_send(draft), READ,
+        ["frame", {"kind": "steer", "seq": 1, "actor": "qa-approver", "op": "nudge",
+                   "text": preview, "status": "rejected"}], READ, RUN,
+    ])
+    queued, rejected = _read(out)
+    rows = out["steps"][-1]["run"]["rows"]
+    assert queued["value"] == ""
+    assert (len(rows), len(rejected["value"])) == (1, len(draft))
+    assert rejected["value"] == draft
+    assert rows[0]["text"] == ["qa-approver", "not delivered", preview]
+
+
 def test_rejected_nudge_keeps_a_newer_draft_and_handles_frame_before_post_reply(tmp_path: Path) -> None:
     steer = {"kind": "steer", "actor": "qa-approver", "op": "nudge", "status": "rejected", "reason": "busy"}
     out = _drive(tmp_path, [
@@ -147,6 +167,26 @@ def test_composer_placeholder_uses_harness_name(tmp_path: Path) -> None:
     _running(snapshot)["exposure"] = {"harness": "codex"}
     out = _drive(tmp_path, [READ], snapshot=snapshot, recipient="codex-bot")
     assert _read(out)[0]["placeholder"] == "Nudge codex"
+
+
+@pytest.mark.parametrize("frame_first", [True, False])
+def test_rejected_pause_stays_clear_after_poll(tmp_path: Path, frame_first: bool) -> None:
+    rejection = ["frame", {"kind": "steer", "seq": 1, "actor": "qa-approver", "op": "pause", "status": "rejected"}]
+    replies = [rejection, SETTLE] if frame_first else [SETTLE, rejection]
+    out = _drive(tmp_path, [
+        ["click", {"button": "Pause"}], *replies, READ, ["poll", {}], READ,
+    ])
+    assert [s["post"] for s in _posts(out)] == [{"op": "pause"}]
+    assert [s["result"] for s in _controls(out)] == ["", ""]
+
+
+def test_another_actors_rejected_pause_does_not_clear_our_request(tmp_path: Path) -> None:
+    rejection = {"kind": "steer", "actor": "other-user", "op": "pause", "status": "rejected"}
+    out = _drive(tmp_path, [
+        ["click", {"button": "Pause"}], ["frame", {**rejection, "seq": 1}], SETTLE, READ,
+        ["frame", {**rejection, "seq": 2}], READ,
+    ])
+    assert [s["result"] for s in _controls(out)] == ["pause queued", "pause queued"]
 
 
 def test_stale_queued_status_clears_when_telemetry_or_stream_settles(tmp_path: Path) -> None:
