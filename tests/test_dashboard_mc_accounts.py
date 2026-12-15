@@ -797,7 +797,7 @@ def test_ordered_roles_describe_configured_preference_without_headroom_assignmen
     assert [rv.role for rv in extra_views] == ["plan", "orchestrate", "qa"]
     for rv in extra_views:
         assert rv.drawn is True
-        assert "A share of 0 is a fallback" in rv.rule
+        assert ("factory.md qa.runners order" if rv.role == "qa" else "A share of 0 is a fallback") in rv.rule
         assert rv.segments[0].label.endswith(" · 100")
         assert rv.rows[0].value == "100%"
         surfaces = [rv.lead, rv.rule, *(row.note for row in rv.rows)]
@@ -820,7 +820,7 @@ def test_ordered_roles_describe_configured_preference_without_headroom_assignmen
     snaps = [step["snap"]["routing"] for step in out["steps"] if "snap" in step]
     for role, html in zip(("plan", "orchestrate", "qa"), snaps):
         low = _text(html).lower()
-        assert "a share of 0 is a fallback" in low, role
+        assert ("factory.md qa.runners order" if role == "qa" else "a share of 0 is a fallback") in low, role
         for phrase in forbidden:
             assert phrase not in low, (role, phrase)
         rows = _routing_rows(html)

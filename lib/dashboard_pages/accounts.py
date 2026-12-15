@@ -159,8 +159,10 @@ ROUTING_CONFIG = {
             "govern orchestrate routing."
         ),
         "qa": (
-            "A share of 0 is a fallback (row order breaks fallback ties). Saved shares and row order "
-            "govern QA routing."
+            "Cloud QA dispatch follows each project\u2019s factory.md qa.runners order. The first runner is the "
+            "primary. The next is a fallback when the first cannot launch, or runs in parallel with it when the "
+            "project sets qa.shootout: true. The shares and models saved here are harness preferences; they never "
+            "give a cloud runner a share of QA jobs."
         ),
         "ordered": (
             "No ratio is drawn for this role. Candidates are listed in configured preference order "
@@ -248,6 +250,22 @@ ROUTING_CONFIG = {
         "removeModelAria": "Remove model ",
         "inUseTag": "in use",
         "inUseTitle": "Currently selected in: ",
+        "qaLead": "Saved QA harness preferences. They do not split cloud QA traffic.",
+        "qaShareNote": "saved preference, not cloud traffic",
+        "qaFallbackNote": "saved fallback preference",
+        "qaListOrderNote": "saved list-order preference",
+        "qaFootApply": (
+            "One model for each harness on a role. Saving records these QA preferences within about 2 minutes; "
+            "it does not change which cloud runner a project\u2019s QA dispatches to."
+        ),
+        "qaPolicyHead": "Cloud QA runners, per project",
+        "qaPolicyEmpty": "no projects configured",
+        "qaSource": "factory.md qa.runners",
+        "qaFirst": "first ",
+        "qaThen": " · then ",
+        "qaDisabled": "cloud QA off",
+        "qaUnknown": "unknown",
+        "qaNotRead": "runner order not read",
     },
 }
 
@@ -322,6 +340,13 @@ class RoutingRow(NamedTuple):
     seat_kind: str
 
 
+class QaProject(NamedTuple):
+    repo: str
+    state: str
+    source: str
+    order: str
+
+
 class RoleView(NamedTuple):
     role: str
     drawn: bool
@@ -332,6 +357,7 @@ class RoleView(NamedTuple):
     rows: tuple[RoutingRow, ...]
     empty: str | None
     errors: tuple[str, ...]
+    qa_projects: tuple[QaProject, ...] = ()
 
 
 class RoutingView(NamedTuple):
@@ -460,7 +486,8 @@ def _find_candidate(cands: list[dict], harness: str, seat_model: object) -> dict
 
 def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tuple[str, ...], editor: object) -> RoleView:
     t = ROUTING_CONFIG["text"]
-    lead = f"{t['drawnLeadPrefix']}{role}{t['drawnLeadSuffix']}"
+    qa = role == "qa"
+    lead = t["qaLead"] if qa else f"{t['drawnLeadPrefix']}{role}{t['drawnLeadSuffix']}"
     rule = ROUTING_CONFIG["rules"][role]
     editor_state = editor.get("state") if isinstance(editor, dict) else None
     if editor_state != "ok":
@@ -554,7 +581,7 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
         if listed and on and share is not None and (share > 0 or tracked_defaults):
             seat_kind = "share"
             value = f"{share}%" if share > 0 else t["underOneShare"]
-            note = f"{share}{t['shareOfPrefix']}" if share > 0 else t["underOneNote"]
+            note = t["qaShareNote"] if qa else f"{share}{t['shareOfPrefix']}" if share > 0 else t["underOneNote"]
             live = True
             if share > 0 and remaining > 0:
                 pct = min(share, remaining)
@@ -564,12 +591,12 @@ def _drawn_role_view(role: str, roles_map: dict[str, dict], routing_errors: tupl
         elif listed and on and share == 0:
             seat_kind = "fallback"
             value = "0%"
-            note = t["fallbackOnly"]
+            note = t["qaFallbackNote"] if qa else t["fallbackOnly"]
             live = False
         elif listed and on:
             seat_kind = "list_order"
             value = t["listOrder"]
-            note = t["byListOrder"]
+            note = t["qaListOrderNote"] if qa else t["byListOrder"]
             live = False
         elif listed:
             seat_kind = "omitted"
@@ -688,18 +715,53 @@ def _ordered_role_view(
     return RoleView(role, False, summary, lead, rule, segments, tuple(rows), None, ())
 
 
+def _qa_runner(runner: dict) -> str:
+    model = _non_empty(runner.get("model"))
+    return f"{runner['runner']} ({model})" if model else runner["runner"]
+
+
+def _qa_projects(projects: object, roles_map: dict[str, dict]) -> tuple[QaProject, ...]:
+    """Per-project cloud QA runner order from factory.md. No runners reads as off only when the facts were read."""
+    t = ROUTING_CONFIG["text"]
+    raw = (roles_map.get("qa") or {}).get("runners")
+    read = isinstance(raw, list)
+    by_repo: dict[str, list[dict]] = {}
+    for runner in raw if read else ():
+        if isinstance(runner, dict) and isinstance(runner.get("repo"), str) and isinstance(runner.get("runner"), str):
+            by_repo.setdefault(runner["repo"].lower(), []).append(runner)
+    rows: list[QaProject] = []
+    seen: set[str] = set()
+    for project in projects if isinstance(projects, list) else ():
+        repo = project.get("repo") if isinstance(project, dict) else None
+        if not isinstance(repo, str) or repo.lower() in seen:
+            continue
+        seen.add(repo.lower())
+        runners = by_repo.get(repo.lower())
+        if runners:
+            order = t["qaFirst"] + t["qaThen"].join(_qa_runner(r) for r in runners)
+            rows.append(QaProject(repo, "configured", t["qaSource"], order))
+        elif read and project.get("status") == "ok":
+            rows.append(QaProject(repo, "disabled", t["qaSource"], t["qaDisabled"]))
+        else:
+            reason = project.get("reason") if project.get("status") != "ok" else None
+            rows.append(QaProject(repo, "unknown", t["qaUnknown"], _non_empty(reason) or t["qaNotRead"]))
+    return tuple(rows)
+
+
 def routing_model(snapshot: dict) -> RoutingView:
     routing = snapshot.get("routing")
     editor = snapshot.get("routing_editor")
     routing_state = routing.get("state") if isinstance(routing, dict) else None
     roles_map = _roles_by_name(routing)
     errors = _routing_errors(routing)
+    qa_projects = _qa_projects(snapshot.get("projects"), roles_map)
     roles = tuple(
         _drawn_role_view(role, roles_map, errors, editor)
         if role in DRAWN_ROLES
         else _ordered_role_view(role, routing_state, roles_map, errors)
         for role in ROLES
     )
+    roles = tuple(rv._replace(qa_projects=qa_projects) if rv.role == "qa" else rv for rv in roles)
     return RoutingView(
         subtitle=_routing_subtitle(routing),
         mix_text=_mix_text(snapshot.get("mix")),
@@ -743,8 +805,24 @@ def _routing_row_html(row: RoutingRow) -> str:
     )
 
 
+def _qa_policy_html(projects: tuple[QaProject, ...]) -> str:
+    t = ROUTING_CONFIG["text"]
+    if projects:
+        body = '<ul class="mc-a-rt-qa-rows">' + "".join(
+            f'<li class="mc-a-rt-qa-row" data-state="{p.state}" data-repo="{_e(p.repo)}">'
+            f'<b class="mc-a-rt-qa-repo">{_e(p.repo)}</b>'
+            f'<span class="mc-a-rt-qa-src">{_e(p.source)}</span>'
+            f'<span class="mc-a-rt-qa-order">{_e(p.order)}</span></li>'
+            for p in projects
+        ) + "</ul>"
+    else:
+        body = f'<p class="empty">{_e(t["qaPolicyEmpty"])}</p>'
+    return f'<div class="mc-a-rt-qa"><p class="mc-a-rt-qa-head">{_e(t["qaPolicyHead"])}</p>{body}</div>'
+
+
 def _role_detail(rv: RoleView) -> str:
     t = ROUTING_CONFIG["text"]
+    qa = rv.role == "qa"
     bar = (
         f'<div class="mc-a-rt-bar mc-a-rt-bar-lg" aria-hidden="true">'
         f'{"".join(_seg_html(seg, True) for seg in rv.segments)}</div>'
@@ -762,9 +840,10 @@ def _role_detail(rv: RoleView) -> str:
         f'<div class="mc-a-rt-detail" data-detail-role="{_e(rv.role)}">'
         f'<div class="mc-a-rt-head"><b class="mc-a-rt-title">{_e(rv.role)}</b>'
         f'<span class="mc-a-rt-lead">{_e(rv.lead)}</span></div>'
+        f'{_qa_policy_html(rv.qa_projects) if qa else ""}'
         f"{bar}{body}{errors}"
         f'<p class="mc-a-rt-rule">{_e(rv.rule)}</p>'
-        f'<p class="mc-a-rt-foot">{_e(t["footApply"])}</p>'
+        f'<p class="mc-a-rt-foot">{_e(t["qaFootApply" if qa else "footApply"])}</p>'
         f'<p class="mc-a-rt-foot mc-a-rt-report">{_e(t["footReportBefore"])}'
         f'<a href="{_e(t["footReportHref"])}">{_e(t["footReportLink"])}</a>'
         f'{_e(t["footReportAfter"])}</p>'
