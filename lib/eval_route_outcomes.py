@@ -2411,6 +2411,7 @@ class _FeederLinkRow:
     issue_created_at: float | None
     pr_number: str | None
     seen_at: float | None
+    split_parent: str | None
 
 
 def _snapshot_feeder_links(
@@ -2427,11 +2428,12 @@ def _snapshot_feeder_links(
     created_col = "epoch(issue_created_at)" if "issue_created_at" in cols else "NULL"
     pr_col = "pr_number" if "pr_number" in cols else "NULL"
     seen_col = "epoch(seen_at)" if "seen_at" in cols else "NULL"
+    parent_col = "split_parent" if "split_parent" in cols else "NULL"
     selected = set(selected_projects)
     found: list[_FeederLinkRow] = []
-    for repo, issue, ticket, title, bug, created, pr, seen in connection.execute(
-        f"SELECT lower(repo), issue, {ticket_col}, {title_col}, {bug_col}, {created_col}, {pr_col}, {seen_col} "
-        "FROM feeder_items"
+    for repo, issue, ticket, title, bug, created, pr, seen, parent in connection.execute(
+        f"SELECT lower(repo), issue, {ticket_col}, {title_col}, {bug_col}, {created_col}, {pr_col}, {seen_col}, "
+        f"{parent_col} FROM feeder_items"
     ):
         repo_str = str(repo)
         if repo_str not in selected or issue is None:
@@ -2446,6 +2448,7 @@ def _snapshot_feeder_links(
                 issue_created_at=created,
                 pr_number=None if pr is None else str(pr),
                 seen_at=seen,
+                split_parent=None if parent is None else str(parent),
             )
         )
     return found
@@ -2751,6 +2754,11 @@ def from_snapshot(
             parent = split_parent(brief)
             if parent is not None and str(parent) != tid:
                 parent_by_ticket[(repo, tid)] = str(parent)
+    for item in feeder_links:
+        if item.ticket_id is None or item.split_parent in (None, item.ticket_id):
+            continue
+        if cutoff_bound is None or item.issue_created_at is None or item.issue_created_at <= cutoff_bound:
+            parent_by_ticket.setdefault((item.repo, item.ticket_id), item.split_parent)
 
     followup_records: list[dict[str, Any]] = []
     active_filing_links: list[tuple[str, str, str]] = []

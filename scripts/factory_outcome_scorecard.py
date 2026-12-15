@@ -13,7 +13,8 @@ _ROOT = str(Path(__file__).resolve().parent.parent)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from lib import epoch, eval_corpus, eval_report, eval_route_outcomes, report_measures
+from lib import epoch, eval_corpus, eval_report, eval_route_outcomes, eval_route_trace, report_measures
+from lib.handoff import matching_head
 
 COMPARISON_VERSION = 1
 FIRST_REVIEW_FOLLOWUP_SECONDS = 6 * 3600
@@ -32,14 +33,18 @@ def _verdicts(connection, tables: set[str], cutoff: float) -> dict[tuple[str, st
     # _scorecard_verdicts numbers each row by its position in this ordering and returns no head.
     order = f"posted_at IS NULL, {epoch.sql('posted_at')}, rowid"
     rows = connection.execute(f"SELECT comment_id, head FROM verdict_heads ORDER BY {order}").fetchall()
-    handled: dict[tuple[str, str, str], float | None] | None = None
-    if "handled_times" in tables:
-        handled = {
-            (str(repo), str(tid), str(cid)): at
-            for repo, tid, cid, at in connection.execute(
-                f"SELECT lower(repo), ticket_id, comment_id, {epoch.sql('handled_at')} FROM handled_times"
-            )
-        }
+    receipts = [
+        f"SELECT lower(repo), ticket_id, comment_id, {epoch.sql(column)} FROM {table}"
+        for table, column in (("handled_times", "handled_at"), ("verdict_acceptances", "accepted_at"))
+        if table in tables
+    ]
+    received: dict[tuple[str, str, str], float] | None = None
+    if receipts:
+        received = {}
+        for repo, tid, cid, at in connection.execute(" UNION ALL ".join(receipts)):
+            if at is not None:
+                key = (str(repo), str(tid), str(cid))
+                received[key] = min(at, received.get(key, at))
     out: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for key, verdicts in accepted.items():
         kept = []
@@ -47,9 +52,9 @@ def _verdicts(connection, tables: set[str], cutoff: float) -> dict[tuple[str, st
             comment_id, head = rows[v.sequence]
             if v.posted is None or v.posted > cutoff:
                 continue
-            if handled is not None:
-                handled_at = handled.get((*key, str(comment_id)))
-                if handled_at is None or handled_at > cutoff:
+            if received is not None:
+                received_at = received.get((*key, str(comment_id)))
+                if received_at is None or received_at > cutoff:
                     continue
             kept.append({"comment_id": str(comment_id), "head": head, "approved": v.approved, "posted_at": v.posted})
         out[key] = kept
@@ -68,9 +73,11 @@ def _first_review(
     first = next((v for v in verdicts if first_at <= v["posted_at"] <= deadline), None)
     if first_head is None:
         return "unknown", first
-    if first is not None and first["head"] == first_head:
+    if first is not None and matching_head(first["head"], first_head):
         return "exact-head", first
-    if first is not None or any(at <= deadline and head != first_head for at, head in submissions[1:]):
+    if first is not None or any(
+        at <= deadline and not matching_head(head or "", first_head) for at, head in submissions[1:]
+    ):
         return "head-changed", first
     return "no-timely-verdict", None
 
@@ -97,7 +104,7 @@ def _pr_rows(connection, projects: list[str], window, cutoff: float, exclusions:
         for key, rows in report_measures.ticket_moves(connection, schema).items()
         if (bounded := [m for m in rows if m[1] <= cutoff])
     }
-    ships = report_measures.ship_times(moves)
+    merges = {key: next((at for state, at in rows if state == "merged"), None) for key, rows in moves.items()}
     verdicts = _verdicts(connection, tables, cutoff)
     head_col = "head" if "head" in schema.get("jobs", set()) else "NULL"
     starts: dict[tuple[str, str], float] = {}
@@ -111,7 +118,7 @@ def _pr_rows(connection, projects: list[str], window, cutoff: float, exclusions:
         if created is None:
             exclusions["job-undated"] += 1
             continue
-        if created > cutoff:
+        if created > cutoff or action not in eval_route_trace.ROLES:
             continue
         key = (str(repo), str(tid))
         starts.setdefault(key, created)
@@ -132,7 +139,7 @@ def _pr_rows(connection, projects: list[str], window, cutoff: float, exclusions:
             "latest_head": subs[-1][1] if subs else None,
             "latest_submitted_at": subs[-1][0] if subs else None,
             "submissions": len(subs),
-            "merged_at": ships.get(key),
+            "merged_at": merges.get(key),
         }
         row["first_review"], row["first_verdict"] = _first_review(subs, verdicts.get(key, []), cutoff)
         row["merge"] = _merge(start, row["merged_at"], cutoff)
@@ -178,9 +185,13 @@ def build(
         })
     for item in report.unresolved:
         exclusions[f"unresolved-{item.reason}"] += 1
-    selected = sorted({u.project for u in report.units} | {p.lower() for p in projects or ()})
     with closing(eval_corpus._standalone_snapshot(db)) as connection:
         epoch.register(connection)
+        selected = (
+            sorted({p.lower() for p in projects})
+            if projects is not None
+            else eval_route_outcomes._snapshot_projects(connection, report_measures.snapshot_schema(connection))
+        )
         tables = {str(r[0]) for r in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         prs = _pr_rows(connection, selected, window, clock, exclusions) if "jobs" in tables else []
     ledger: dict[str, Any] = {

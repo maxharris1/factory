@@ -9,7 +9,8 @@ from contextlib import closing
 
 import pytest
 
-from lib import eval_corpus, exposure
+from lib import disk_wake, eval_corpus, exposure, job_detail
+from lib.schema import AUT0_REPO
 from scripts import factory_outcome_scorecard as scorecard
 
 REPO = "acme/alpha"
@@ -169,3 +170,91 @@ def test_late_edit_stale_receipt_and_unfinished_followup_do_not_leak(snapshot, t
     prs = {row["ticket"]: row for row in after["prs"]}
     assert (prs["3"]["first_review"], prs["3"]["merge"], prs["3"]["latest_head"]) == ("no-timely-verdict", "not-merged", H4)
     assert (prs["4"]["first_review"], prs["4"]["merge"]) == ("censored", "censored")
+
+
+def _edit(path, *statements) -> None:
+    with closing(sqlite3.connect(path)) as db, db:
+        for sql, *params in statements:
+            db.execute(sql, params)
+
+
+def test_recorded_split_parent_groups_spilled_briefs(snapshot):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        db.execute("ALTER TABLE feeder_items ADD COLUMN split_parent TEXT")
+        db.execute("UPDATE feeder_items SET split_parent = '101' WHERE ticket_id IN ('2', '3')")
+        db.execute("UPDATE jobs SET detail = ? WHERE ticket_id IN ('2', '3')", (job_detail.split(_detail("Split from #101"))[0],))
+    units = {row["initiative"].rsplit(":", 1)[-1]: row["work_keys"] for row in _build(snapshot)["initiatives"]}
+    assert units == {"101": ["2", "3"], "4": ["4"]}
+    _edit(snapshot, ("UPDATE feeder_items SET issue_created_at = ? WHERE ticket_id = '3'", CUTOFF + 60))
+    units = {row["initiative"].rsplit(":", 1)[-1]: row["work_keys"] for row in _build(snapshot)["initiatives"]}
+    assert units == {"101": ["2"], "3": ["3"], "4": ["4"]}
+
+
+def test_operational_jobs_do_not_start_prs(snapshot):
+    before = _build(snapshot)["denominators"]["merge"]
+    request = disk_wake._request(REPO, "pc", "x", 3, 2, "test")
+    _edit(snapshot, (
+        "INSERT INTO jobs VALUES ('op', ?, ?, ?, 'done', ?, 'grok', 1, ?, NULL)",
+        request.repo, request.ticket_id, request.action, T0, request.detail,
+    ))
+    ledger = _build(snapshot)
+    assert [row["ticket"] for row in ledger["prs"]] == ["1", "2", "3", "4"]
+    assert ledger["denominators"]["merge"] == before
+
+
+def test_preserved_acceptance_time_bounds_first_review(snapshot, tmp_path):
+    _edit(snapshot, (
+        "CREATE TABLE verdict_acceptances (repo TEXT, ticket_id TEXT, comment_id TEXT, accepted_at REAL)",
+    ))
+    shipped = tmp_path / "shipped.db"
+    shutil.copy(snapshot, shipped)
+    _edit(
+        shipped,
+        ("INSERT INTO ship_intents VALUES (?, '3', 'c3')", REPO),
+        ("INSERT INTO verdict_acceptances SELECT repo, ticket_id, comment_id, handled_at FROM handled_times WHERE comment_id = 'c3'",),
+        ("DELETE FROM handled_times WHERE comment_id = 'c3'",),
+    )
+    first_review = _build(shipped)["denominators"]["first_review"]
+    assert (first_review["numerator"], first_review["eligible"]) == (2, 3)
+
+    late = tmp_path / "late.db"
+    shutil.copy(snapshot, late)
+    _edit(
+        late,
+        ("DROP TABLE handled_times",),
+        ("INSERT INTO verdict_acceptances VALUES (?, '3', 'c3', ?)", REPO, CUTOFF + 60),
+    )
+    prs = {row["ticket"]: row for row in _build(late)["prs"]}
+    assert prs["3"]["first_review"] == "no-timely-verdict"
+
+
+def test_handoff_is_not_a_merge(snapshot):
+    tables = ("ticket_transitions", "jobs", "feeder_items", "verdict_heads", "ship_intents", "handled_times")
+    _edit(
+        snapshot,
+        *((f"UPDATE {table} SET repo = ?", AUT0_REPO) for table in tables),
+        ("UPDATE ticket_transitions SET to_state = 'handed-off' WHERE to_state = 'merged'",),
+    )
+    ledger = scorecard.build(snapshot, [AUT0_REPO], since=SINCE, until=UNTIL, cutoff=eval_corpus._iso(CUTOFF))
+    assert ledger["denominators"]["merge"]["numerator"] == 0
+
+
+def test_pr_projects_found_without_delivery_units(snapshot):
+    _edit(
+        snapshot,
+        *((f"DELETE FROM {table} WHERE ticket_id != '3'",) for table in ("ticket_transitions", "jobs", "feeder_items", "verdict_heads", "handled_times")),
+        ("INSERT INTO ship_intents VALUES (?, '3', 'c3')", REPO),
+        ("INSERT INTO ticket_transitions (repo, ticket_id, to_state, at) VALUES (?, '3', 'merged', ?)", REPO, END + 30),
+    )
+    cutoff = eval_corpus._iso(CUTOFF)
+    every = scorecard.build(snapshot, None, since=SINCE, until=UNTIL, cutoff=cutoff)
+    selected = scorecard.build(snapshot, [REPO], since=SINCE, until=UNTIL, cutoff=cutoff)
+    assert every["prs"] == selected["prs"]
+    assert every["denominators"]["first_review"] == selected["denominators"]["first_review"]
+    assert every["denominators"]["first_review"]["eligible"] == 1
+
+
+def test_abbreviated_verdict_head_matches_submission(snapshot):
+    _edit(snapshot, ("UPDATE verdict_heads SET head = ? WHERE comment_id = 'c1'", H1[:7]))
+    prs = {row["ticket"]: row for row in _build(snapshot)["prs"]}
+    assert prs["1"]["first_review"] == "exact-head"
