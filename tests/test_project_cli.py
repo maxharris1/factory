@@ -857,6 +857,37 @@ def test_apply_serializes_rehearsal_against_replanning(project, capsys, monkeypa
     assert marker["plan_digest"] == digest
 
 
+def test_concurrent_plan_fails_only_when_apply_changed_progress(project, capsys, monkeypatch):
+    progress, _, _ = _ready_progress(INTAKE_MANIFEST)
+    digest = progress["plan"]["digest"]
+    assert cli.main(_apply_args(digest, "--rehearse", "rehearsal")) == 0
+    real_apply = project_commands.apply_plan
+    replan_codes: list[int] = []
+    replan = threading.Thread(target=lambda: replan_codes.append(cli.main([
+        "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
+        "--visibility", "public", "--create-owner", "acme", "--features-dir", "features",
+    ])))
+    blocked: list[bool] = []
+
+    def replan_midway(*args):
+        replan.start()
+        replan.join(timeout=0.5)
+        blocked.append(replan.is_alive())
+        return real_apply(*args)
+
+    monkeypatch.setattr(project_commands, "apply_plan", replan_midway)
+    capsys.readouterr()
+    assert cli.main(_apply_args(digest, "--rehearse", "rehearsal")) == 0
+    replan.join(timeout=10)
+    assert blocked == [True]
+    assert replan_codes == [0]
+    saved = json.loads(PROGRESS.read_text())
+    assert saved["plan"]["digest"] != digest
+    assert "approval" not in saved and "apply" not in saved
+    usage = " ".join(cli.USAGE.split())
+    assert "a concurrent plan waits for it and then fails if apply changed DIR/progress.json" in usage
+
+
 def test_apply_halts_on_pinned_id_before_creating_rehearsal_repo(project, capsys):
     pinned = INTAKE_MANIFEST.replace("base: main}", "base: main, repo_id: '12345'}")
     progress, _, _ = _ready_progress(pinned)

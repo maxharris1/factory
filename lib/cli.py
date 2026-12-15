@@ -319,7 +319,8 @@ project apply --state DIR --approver LOGIN --digest SHA256 [--rehearse DIR]
   re-validates the manifest against orch.yml and writes the repository,
   files, labels and staged registration under the rehearsal directory, then
   records approval and apply in DIR/progress.json. It holds DIR's lock from
-  reading the plan to recording it, so a concurrent plan waits and then fails.
+  reading the plan to recording it, so a concurrent plan waits for it and then
+  fails if apply changed DIR/progress.json since that plan read it.
   Exits 0 on success, 1 on findings or a provisioning halt (writing nothing to
   progress.json), and 2 on usage, configuration or I/O errors.
 
