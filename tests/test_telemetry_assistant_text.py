@@ -220,7 +220,14 @@ def test_padding_beside_a_spaced_secret_is_decided_by_the_scrubbed_text(tmp_path
 @pytest.mark.parametrize("harness", ["claude", "cursor"])
 @pytest.mark.parametrize(
     "start, rest",
-    [("a" * 15_000 + " " * 3, "\n" + "b" * 4996), ("Start ", "\nend"), ("x" + " " * 20, "\t\ty"), ("x  ", "y")],
+    [
+        ("a" * 15_000 + " " * 3, "\n" + "b" * 4996),
+        ("Start ", "\nend"),
+        ("x" + " " * 20, "\t\ty"),
+        ("x  ", "y"),
+        ("x" + " " * 19 + "\n", "\ty"),
+        ("a" + " " * 10 + "x" + " " * 19 + "\n", "\ty"),
+    ],
 )
 def test_a_snapshot_after_its_own_delta_replaces_it(tmp_path: Path, harness: str, start: str, rest: str) -> None:
     session, _, _, _ = _session(tmp_path, harness=harness, environ={"DEPLOY_SECRET": "violet pineapple"})
@@ -231,12 +238,21 @@ def test_a_snapshot_after_its_own_delta_replaces_it(tmp_path: Path, harness: str
     assert "cut" not in event
 
 
+@pytest.mark.parametrize("harness", ["claude", "cursor"])
 @pytest.mark.parametrize(
     "start, snapshot",
-    [("x" + " " * 2, "x \ty"), ("x" + " " * 3, "x" + " " * 2 + "y")],
+    [
+        ("x" + " " * 2, "x \ty"),
+        ("x" + " " * 3, "x" + " " * 2 + "y"),
+        ("x  \n", "x  \ty"),
+        ("x  \n", "x  \t\ty"),
+        ("a" + " " * 10 + "x  \n", "a" + " " * 10 + "x  \ty"),
+    ],
 )
-def test_a_snapshot_that_does_not_extend_the_delta_is_appended(tmp_path: Path, start: str, snapshot: str) -> None:
-    session, _, _, _ = _session(tmp_path, environ={"DEPLOY_SECRET": "violet pineapple"})
+def test_a_snapshot_that_does_not_extend_the_delta_is_appended(
+    tmp_path: Path, harness: str, start: str, snapshot: str
+) -> None:
+    session, _, _, _ = _session(tmp_path, harness=harness, environ={"DEPLOY_SECRET": "violet pineapple"})
     session.consume(io.BytesIO(_stream(_assistant(start, delta=True), _assistant(snapshot))))
     session.finish(0)
     [event] = [event for event in _replay(tmp_path) if event["kind"] == "assistant"]
