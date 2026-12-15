@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 
 from lib.dispatch.types import BaseCheck, FailedCheck
-from lib.evidence.ci import MainRed, ci_evidence
+from lib.evidence.ci import MainRed, ci_evidence, main_green
 from lib.feeder import BODY_LIMIT, parse_intake
 from lib.feeder_gates import MAIN_FIX_LABEL, GateLines, parse_gate_lines
 from lib.followups import has_marker
@@ -17,7 +17,9 @@ from lib.main_fix import (
     MainFixRow,
     MainRead,
     Resume,
+    Overdue,
     Retire,
+    VERIFY_SECONDS,
     decide,
     head_comment,
     head_marker,
@@ -26,6 +28,8 @@ from lib.main_fix import (
     marked_issue_fate,
     close_comment,
     close_marker,
+    covered_run,
+    verified,
     marker,
 )
 
@@ -38,7 +42,8 @@ CHECKS = tuple(
 RED = MainRed(HEAD, CHECKS)
 FAILED = MainRead(None, True)
 RED_READ = MainRead(RED, False)
-GREEN = MainRead(None, False)
+GREEN = MainRead(None, False, green_run=950, green_head="d" * 40)
+UNKNOWN = MainRead(None, False)
 FILING = MainFixRow(REPO, "main", "m", "filing", None, HEAD, 1.0, "t", "b")
 OPEN = MainFixRow(REPO, "main", "m", "open", 7, HEAD, 1.0, "t", "b")
 CLOSING = MainFixRow(REPO, "main", "m", "closing", 7, HEAD, 1.0, "t", "b")
@@ -90,6 +95,104 @@ def test_decide(row, read, issue_open, actions) -> None:
 )
 def test_decide_leaves_an_issue_whose_feed_began_open(row, read, issue_open, actions) -> None:
     assert decide(row, read, issue_open=issue_open, feed_begun=True) == actions
+
+
+REPAIRED = 100.0
+COVERING = replace(
+    OPEN,
+    last_head="b" * 40,
+    body=(
+        f"x\n## Red checks\n\n- `a`: https://github.com/{REPO}/actions/runs/880\n"
+        f"- `b`: https://github.com/{REPO}/actions/runs/900\n\n## Logs\n"
+    ),
+)
+NEW = BaseCheck("test (1/4)", "failure", "920", "21", "e" * 40)
+FRESH = MainRed(NEW.head_sha, (NEW, CHECKS[1]))
+VERIFIED = MainRead(None, False, green_run=950, green_head="d" * 40)
+OLDER = MainRead(None, False, green_run=880, green_head="d" * 40)
+RERUN = MainRead(None, False, green_run=950, green_head=HEAD)
+NO_HEAD = MainRead(None, False, green_run=950)
+
+
+@pytest.mark.parametrize(
+    ("row", "read", "issue_open", "repaired_at", "now", "actions"),
+    [
+        (OPEN, RED_READ, False, REPAIRED, REPAIRED + 1, ()),
+        (OPEN, RED_READ, False, REPAIRED, REPAIRED + VERIFY_SECONDS - 1, ()),
+        (OPEN, VERIFIED, False, REPAIRED, REPAIRED + 1, (Retire(OPEN),)),
+        (OPEN, UNKNOWN, False, REPAIRED, REPAIRED + 1, ()),
+        (OPEN, UNKNOWN, False, REPAIRED, REPAIRED + VERIFY_SECONDS - 1, ()),
+        (OPEN, UNKNOWN, False, REPAIRED, REPAIRED + VERIFY_SECONDS, (Overdue(OPEN),)),
+        (COVERING, OLDER, False, REPAIRED, REPAIRED + 1, ()),
+        (COVERING, OLDER, False, REPAIRED, REPAIRED + VERIFY_SECONDS, (Overdue(COVERING),)),
+        (COVERING, VERIFIED, False, REPAIRED, REPAIRED + 1, (Retire(COVERING),)),
+        (OPEN, RERUN, False, REPAIRED, REPAIRED + 1, ()),
+        (COVERING, replace(RERUN, green_head="b" * 40), False, REPAIRED, REPAIRED + 1, ()),
+        (OPEN, NO_HEAD, False, REPAIRED, REPAIRED + 1, ()),
+        (OPEN, RERUN, False, REPAIRED, REPAIRED + VERIFY_SECONDS, (Overdue(OPEN),)),
+        (OPEN, FAILED, False, REPAIRED, REPAIRED + VERIFY_SECONDS, (Overdue(OPEN),)),
+        (OPEN, FAILED, None, REPAIRED, REPAIRED + VERIFY_SECONDS, ()),
+        (OPEN, FAILED, False, None, OPEN.filed_at + VERIFY_SECONDS, (Overdue(OPEN),)),
+        (OPEN, MainRead(FRESH, False), False, REPAIRED, REPAIRED + 1,
+         (Retire(OPEN), File(MainRed(NEW.head_sha, (NEW,))))),
+        (COVERING, RED_READ, False, REPAIRED, REPAIRED + 1, ()),
+        (COVERING, MainRead(FRESH, False), False, REPAIRED, REPAIRED + 1,
+         (Retire(COVERING), File(MainRed(NEW.head_sha, (NEW,))))),
+        (OPEN, RED_READ, False, REPAIRED, REPAIRED + VERIFY_SECONDS, (Retire(OPEN), File(RED))),
+        (OPEN, FAILED, False, REPAIRED, REPAIRED + 1, ()),
+        (OPEN, RED_READ, None, REPAIRED, REPAIRED + 1, ()),
+        (OPEN, RED_READ, False, None, REPAIRED + 1, (Retire(OPEN), File(RED))),
+        (OPEN, RERUN, True, None, REPAIRED + 1, (Retire(OPEN),)),
+        (COVERING, MainRead(None, False, green_run=900, green_head="b" * 40), True, None, REPAIRED + 1, (Retire(COVERING),)),
+        (OPEN, RERUN, False, None, REPAIRED + 1, (Retire(OPEN),)),
+        (OPEN, RERUN, None, None, REPAIRED + 1, ()),
+        (COVERING, replace(OLDER, green_head="b" * 40), True, None, REPAIRED + 1, ()),
+        (OPEN, RERUN, True, REPAIRED, REPAIRED + 1, ()),
+        (OPEN, UNKNOWN, False, None, REPAIRED + 1, ()),
+        (OPEN, UNKNOWN, False, None, OPEN.filed_at + VERIFY_SECONDS, (Overdue(OPEN),)),
+        (OPEN, UNKNOWN, None, None, OPEN.filed_at + VERIFY_SECONDS, ()),
+        (COVERING, OLDER, None, None, REPAIRED + 1, ()),
+        (FILING, UNKNOWN, None, None, REPAIRED + 1, ()),
+    ],
+)
+def test_decide_holds_a_closed_issue_while_its_merged_repair_is_verified(
+    row, read, issue_open, repaired_at, now, actions
+) -> None:
+    assert decide(
+        row, read, issue_open=issue_open, feed_begun=True, repaired_at=repaired_at, now=now
+    ) == actions
+
+
+def test_covered_run_reads_only_the_red_checks_list() -> None:
+    assert covered_run(COVERING) == 900
+    assert covered_run(replace(COVERING, body=COVERING.body.replace("## Red checks", "## Logs"))) == 0
+    commented = COVERING.body + (
+        f"\n## Red checks\n\n- `c`: https://github.com/{REPO}/actions/runs/920\n\n## Logs\n"
+    )
+    assert covered_run(replace(COVERING, body=commented)) == 920
+
+
+def test_verified_needs_a_revision_no_issue_or_comment_reported_red() -> None:
+    commented = replace(OPEN, body=f"`main` is red at `{HEAD}`.\n`main` is still red, now at `{'e' * 40}`.")
+    assert verified(commented, VERIFIED, repaired=True)
+    assert not verified(commented, replace(VERIFIED, green_head=HEAD), repaired=True)
+    assert not verified(commented, replace(VERIFIED, green_head="e" * 40), repaired=True)
+    assert verified(commented, replace(VERIFIED, green_head=HEAD), repaired=False)
+    assert verified(commented, replace(VERIFIED, green_head="e" * 40), repaired=False)
+    assert not verified(commented, NO_HEAD, repaired=False)
+    assert not verified(COVERING, replace(OLDER, green_head="b" * 40), repaired=False)
+
+
+def test_main_green_needs_every_required_check_at_one_revision() -> None:
+    one = {
+        "test (1/4)": BaseCheck("test (1/4)", "success", "920", "1", "a" * 40),
+        "test (2/4)": BaseCheck("test (2/4)", "skipped", "921", "2", "a" * 40),
+        "lint": BaseCheck("lint", "failure", "922", "3", "c" * 40),
+    }
+    assert main_green(one, ("test (*)",)) == ("a" * 40, 920)
+    split = {**one, "test (2/4)": BaseCheck("test (2/4)", "success", "910", "2", "b" * 40)}
+    assert main_green(split, ("test (*)",)) is None
+    assert main_green(one, ("test (*)", "build")) is None
 
 
 def test_close_comment_reports_only_what_the_feeder_observed() -> None:
