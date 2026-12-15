@@ -22,8 +22,6 @@ _KEYS = frozenset({"hypothesis", "environment", "repeats", "max_draw_usd", "deve
 
 @dataclass(frozen=True)
 class Hypothesis:
-    """One rule under test. The treatment arm is always the prompt without the rule."""
-
     name: str
     role: str
     arms: tuple[str, str]
@@ -41,10 +39,8 @@ def _deletion_advice_prompts(skills: Mapping[str, str]) -> tuple[str, str]:
     router = str(eval_review_advice.ROUTER.relative_to(eval_review_advice.ROOT))
     sources = {**eval_review_advice.production_sources(), "router": skills[router]}
     variants = eval_review_advice.build_variants(sources)
-    return tuple(  # type: ignore[return-value]
-        hashlib.sha256(eval_review_advice.render_input(arm).encode()).hexdigest()
-        for arm in (variants.control, variants.omission)
-    )
+    control, omission = (eval_review_advice.render_input(arm).encode() for arm in (variants.control, variants.omission))
+    return hashlib.sha256(control).hexdigest(), hashlib.sha256(omission).hexdigest()
 
 
 HYPOTHESES = {
@@ -108,14 +104,16 @@ def _scope(spec: ExperimentSpec, hypothesis: Hypothesis, harness: str) -> None:
 
 
 def freeze(raw: Mapping[str, object], checkout: Path) -> dict:
-    """Freeze one hypothesis and its inputs from the checkout. Makes no runner or provider call."""
     if not isinstance(raw, Mapping) or set(raw) != _KEYS:
         raise ValueError(f"trial must hold exactly: {', '.join(sorted(_KEYS))}")
-    hypothesis = HYPOTHESES.get(raw["hypothesis"])  # type: ignore[arg-type]
+    hypothesis = HYPOTHESES.get(str(raw["hypothesis"]))
     if hypothesis is None:
         raise ValueError(f"hypothesis must be one of {', '.join(HYPOTHESES)}")
     environment = _environment(raw["environment"])
-    spec = parse_experiment_spec(raw["experiment"])  # type: ignore[arg-type]
+    experiment = raw["experiment"]
+    if not isinstance(experiment, Mapping):
+        raise ValueError("experiment must be a mapping")
+    spec = parse_experiment_spec(experiment)
     _scope(spec, hypothesis, environment["harness"])
     repeats, max_draw = raw["repeats"], raw["max_draw_usd"]
     if not is_strict_int(repeats) or repeats < 1:
@@ -173,7 +171,6 @@ def digest(prereg: Mapping[str, object]) -> str:
 
 
 def changed(pinned: Mapping[str, object], current: Mapping[str, object]) -> list[str]:
-    """Name every frozen field that differs; any entry makes the two trials incomparable."""
     fields = []
     for key in sorted(set(pinned) | set(current)):
         before, after = pinned.get(key), current.get(key)

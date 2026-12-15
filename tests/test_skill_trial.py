@@ -75,7 +75,7 @@ def test_default_dry_run_freezes_every_preregistered_field_without_calls(tmp_pat
     assert prereg["hypothesis"] == hypothesis and prereg["role"] == HYPOTHESES[hypothesis].role
     assert set(prereg["skill_sha256"]) == set(HYPOTHESES[hypothesis].skill_files)
     assert set(prereg["prompt_sha256"]) == set(HYPOTHESES[hypothesis].arms)
-    assert len(set(prereg["prompt_sha256"].values())) == 2, "the arms must differ by the rule"
+    assert len(set(prereg["prompt_sha256"].values())) == 2
     assert prereg["environment"] == {"harness": "claude", "model": "claude-opus-5-5", "effort": "medium"}
     assert {k: v["eligibility"] for k, v in prereg["cases"].items()} == {
         "case-a": "eligible", "case-b": "eligible", "case-d": "excluded:no-eligible-reviewer",
@@ -85,7 +85,7 @@ def test_default_dry_run_freezes_every_preregistered_field_without_calls(tmp_pat
     pairs = {(row["case_id"], row["repeat"]) for row in prereg["assignment"]}
     assert pairs == {(case, r) for case in ("case-a", "case-b", "control-c") for r in (1, 2, 3)}
     assert all(sorted(row["order"]) == sorted(HYPOTHESES[hypothesis].arms) for row in prereg["assignment"])
-    assert len({tuple(row["order"]) for row in prereg["assignment"]}) == 2, "first arm is counterbalanced"
+    assert len({tuple(row["order"]) for row in prereg["assignment"]}) == 2
     assert prereg["repeats"] == 3
     assert prereg["min_independent_units"] == {"cases": 2, "eligible": 2, "powered": True}
     assert prereg["cost_ceiling"] == {"max_budget_usd": 20.0, "max_draw_usd": 0.5, "worst_case_usd": 9.0}
