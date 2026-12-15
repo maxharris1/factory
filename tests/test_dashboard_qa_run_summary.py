@@ -125,6 +125,77 @@ def test_authorized_detail_preserves_proof_links_for_present_files(tmp_path: Pat
 
 
 @needs_node
+def test_session_503_and_retry_defer_private_media_until_authorized(tmp_path: Path) -> None:
+    shot_url = f"{PAGE}/lane-1/qa-2/after-screenshot.png"
+    run = {**SNAPSHOT, "evidence": "present", "media": [
+        {"kind": "image", "lane": 1, "scenario": "qa-2", "path_parts": ["qa-2/after-screenshot.png"]},
+    ]}
+    detail = {
+        **GRADED,
+        "scenarios": [
+            {**GRADED["scenarios"][0]},
+            {**GRADED["scenarios"][1], "asked_lane_no": 1, "files": [
+                {"lane_no": 1, "path": "qa-2/after-screenshot.png", "kind": "image", "exists": True,
+                 "size": 1024, "url": shot_url},
+            ]},
+        ],
+    }
+    api = {
+        "/api/session": [
+            {"status": 503, "body": {"error": "unavailable"}},
+            {"status": 503, "body": {"error": "unavailable"}},
+            QA_SESSION,
+        ],
+        PATH: {"status": 200, "body": detail},
+    }
+    first_503, second_503, recovered = _qa_cell(
+        tmp_path, api, qa=[run], harness=SUMMARY,
+        then=(_click("Try again"), _click("Try again")),
+    )
+    for strip in (first_503, second_503):
+        assert "<img " not in strip["markup"]
+        assert not strip["pages"]
+        assert not _detail_reads(strip)
+        assert "FAIL" in strip["view"] and "1 of 2 verified" in strip["view"]
+        assert sorted(strip["rows"]) == [["qa-1", "verified"], ["qa-2", "failed"]]
+        assert "Could not check your dashboard session right now." in strip["view"]
+        assert "Evidence files are held until your dashboard session is verified." in strip["view"]
+        assert "Summary only." not in strip["view"] and "Limited mode." not in strip["view"]
+    assert recovered["sessionAsks"] == 3
+    assert _detail_reads(recovered) == [PATH]
+    assert recovered["proof"] is not None
+    assert f'src="{shot_url}"' in recovered["markup"]
+    assert shot_url in recovered["pages"]
+
+
+@needs_node
+@pytest.mark.parametrize(("signed_in", "expect_media"), [
+    (False, False),
+    (True, True),
+], ids=["signed-out-limited", "signed-in-limited"])
+def test_limited_mode_gates_private_media_on_sign_in(
+        tmp_path: Path, signed_in: bool, expect_media: bool) -> None:
+    shot_url = f"{PAGE}/lane-1/qa-2/after-screenshot.png"
+    run = {**SNAPSHOT, "evidence": "present", "media": [
+        {"kind": "image", "lane": 1, "scenario": "qa-2", "path_parts": ["qa-2/after-screenshot.png"]},
+    ]}
+    body = {"signed_in": signed_in, "qa_detail": False}
+    if signed_in:
+        body.update({"login": "max", "csrf": "x"})
+    (strip,) = _qa_cell(tmp_path, {"/api/session": {"status": 200, "body": body}}, qa=[run], harness=SUMMARY)
+    assert sorted(strip["rows"]) == [["qa-1", "verified"], ["qa-2", "failed"]]
+    assert "Limited mode." in strip["view"]
+    assert not _detail_reads(strip)
+    if expect_media:
+        assert f'src="{shot_url}"' in strip["markup"]
+        assert strip["pages"] == [shot_url, PAGE]
+    else:
+        assert "<img " not in strip["markup"]
+        assert not strip["pages"]
+        assert "Sign in to view evidence files for this run." in strip["view"]
+
+
+@needs_node
 @pytest.mark.parametrize("stale_reply", [
     {"status": 200, "body": GRADED, "defer": True},
     {"status": 404, "body": {}, "defer": True},

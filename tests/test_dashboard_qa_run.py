@@ -26,7 +26,6 @@ HARNESS = _patched(PICK_HARNESS, [
      " for (const c of n.children || []) { const f = walk(c); if (f) return f; } return null; })(host) : null,\n"
      "        sessionAsks: global.sessionAsks || 0,\n"
      "        rereads: held.filter(t => t.ms === 5000).length,\n"
-     "        timers: held.map(t => t.ms),\n"
      "        proof: ids['qa-proof'] && ids['qa-proof'].isConnected ? ids['qa-proof'].html() : null}});"),
     ("  const t = {fn}; held.push(t);", "  const t = {fn, ms}; held.push(t);"),
     ("  if (String(url).startsWith('/api/')) {\n",
