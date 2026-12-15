@@ -128,6 +128,7 @@ def test_validate_factory_pr_title_accepts_valid(title: str) -> None:
     [
         "",
         "feat(dispatch): missing issue prefix",
+        "#5565: Integrated receipt rules, window-bounded escape rescission",
         "#115: badtype(dispatch): unknown conventional type",
         "#115: feat(dispatch) missing colon",
         "#115: feat(dispatch): line1\nline2",
