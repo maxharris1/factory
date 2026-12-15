@@ -367,6 +367,14 @@ class MetricWindow:
 
 QA_SCOPES = ("full", "targeted", "smoke")
 QA_RESULTS = ("PASS", "FAIL", "BLOCKED", "PARTIAL")
+QA_PAIR_EXCLUSIONS = (
+    "insufficient-identity",
+    "missing-counterpart",
+    "mismatched-identity",
+    "same-runner",
+    "incomplete-result",
+    "ambiguous-arms",
+)
 
 
 @dataclass(frozen=True)
@@ -398,9 +406,16 @@ class QaDisagreement:
 
 @dataclass(frozen=True)
 class Qa:
+    """agreed and disagreed count only comparable pairs; excluded counts reported rows per QA_PAIR_EXCLUSIONS."""
+
     runners: tuple[QaRunner, ...]
     agreed: int
     disagreed: tuple[QaDisagreement, ...]
+    excluded: tuple[int, ...]
+
+    @property
+    def comparable(self) -> int:
+        return self.agreed + len(self.disagreed)
 
 
 @dataclass(frozen=True)
@@ -507,7 +522,7 @@ class Metrics:
     values: tuple[tuple[str, MetricValue], ...]
     followups: tuple[FollowUp, ...] | Unrecorded = ()
     window: MetricWindow = MetricWindow()
-    qa: Qa | Unrecorded = Qa((), 0, ())
+    qa: Qa | Unrecorded = Qa((), 0, (), (0,) * len(QA_PAIR_EXCLUSIONS))
     weekly_digest: WeeklyDigest = WeeklyDigest()
     model_scorecard: tuple[ModelScorecardRow, ...] = ()
     outcome_work: Mapping[str, object] = field(default_factory=dict)
@@ -1461,8 +1476,10 @@ def _metrics_payload(metrics: Metrics) -> dict[str, object]:
                 }
                 for r in metrics.qa.runners
             ],
+            "comparable": metrics.qa.comparable,
             "agreed": metrics.qa.agreed,
             "disagreed": [asdict(row) for row in metrics.qa.disagreed],
+            "excluded": dict(zip(QA_PAIR_EXCLUSIONS, metrics.qa.excluded)),
         }
     return {
         "window": {
@@ -1523,7 +1540,11 @@ def render_qa(metrics: Metrics) -> str:
             f"wrong-fail {_ruled_text(runner.wrong_fail)}",
             f"wrong-pass {_ruled_text(runner.wrong_pass)}",
         ]
-    lines.append(f"qa pairs agreed {qa.agreed} disagreed {len(qa.disagreed)}")
+    lines.append(f"qa pairs comparable {qa.comparable} agreed {qa.agreed} disagreed {len(qa.disagreed)}")
+    lines.append(
+        "qa pairs excluded "
+        + " ".join(f"{reason} {count}" for reason, count in zip(QA_PAIR_EXCLUSIONS, qa.excluded))
+    )
     lines.extend(
         f"disagreed {row.repo} {row.ticket_id} {row.head[:12]} "
         f"{row.primary.runner} {row.primary.result} {row.primary.link} "
@@ -2915,10 +2936,32 @@ class _QaRow(NamedTuple):
     ruling: str | None
     link: str | None
     job_pr: str | None
+    round: int | None
+    attempt: int | None
+    base: str | None
+    scenarios: str | None
 
     @property
     def reported(self) -> bool:
         return self.state == "reported" and self.result in QA_RESULTS
+
+    def identity(self) -> tuple[object, ...] | None:
+        """Everything two arms must share to judge the same work, or None when a legacy row cannot show it."""
+        try:
+            scenarios = json.loads(self.scenarios) if self.scenarios is not None else None
+        except json.JSONDecodeError:
+            return None
+        if (
+            not isinstance(scenarios, list)
+            or not all(isinstance(item, str) for item in scenarios)
+            or self.round is None
+            or self.attempt is None
+        ):
+            return None
+        return (
+            self.repo, self.ticket_id, self.head, self.base, tuple(sorted(set(scenarios))),
+            self.scope, self.round, self.attempt,
+        )
 
 
 def _qa(connection: sqlite3.Connection, tables: set[str], window: MetricWindow) -> Qa | Unrecorded:
@@ -2932,9 +2975,17 @@ def _qa(connection: sqlite3.Connection, tables: set[str], window: MetricWindow) 
         if "comment_links" in tables
         else "NULL"
     )
-    job_pr = (
-        """(SELECT json_extract(j.detail, '$.pr_number') FROM jobs j
+
+    def job_field(path: str) -> str:
+        if "jobs" not in tables:
+            return "NULL"
+        return f"""(SELECT json_extract(j.detail, '{path}') FROM jobs j
             WHERE j.id = q.job_id AND json_valid(j.detail))"""
+
+    scenarios = (
+        """(SELECT json_extract(j.detail, '$.scenarios') FROM jobs j
+            WHERE j.id = q.job_id AND json_valid(j.detail)
+              AND json_type(j.detail, '$.scenarios') = 'array')"""
         if "jobs" in tables
         else "NULL"
     )
@@ -2944,7 +2995,8 @@ def _qa(connection: sqlite3.Connection, tables: set[str], window: MetricWindow) 
             f"""
             SELECT lower(q.repo), q.ticket_id, q.head, q.runner, q.arm, q.scope, q.state,
                    q.result, q.comment_id, q.started_at, q.finished_at, {ruling},
-                   {link}, {job_pr}
+                   {link}, {job_field('$.pr_number')}, q.round, q.attempt,
+                   {job_field('$.base_commit')}, {scenarios}
             FROM qa_runs q WHERE q.scope IN {QA_SCOPES} AND {clause}
             ORDER BY q.started_at, q.rowid
             """,
@@ -2955,11 +3007,12 @@ def _qa(connection: sqlite3.Connection, tables: set[str], window: MetricWindow) 
     by_runner: dict[str, list[_QaRow]] = defaultdict(list)
     for row in rows:
         by_runner[row.runner].append(row)
-    agreed, disagreed = _qa_pairs(rows, _qa_pr_numbers(connection, tables))
+    agreed, disagreed, excluded = _qa_pairs(rows, _qa_pr_numbers(connection, tables))
     return Qa(
         runners=tuple(_qa_runner(name, by_runner[name], approved) for name in sorted(by_runner)),
         agreed=agreed,
         disagreed=disagreed,
+        excluded=tuple(excluded[reason] for reason in QA_PAIR_EXCLUSIONS),
     )
 
 
@@ -3043,34 +3096,57 @@ def _approved_heads(
 
 def _qa_pairs(
     rows: list[_QaRow], pr_numbers: dict[tuple[str, str], str]
-) -> tuple[int, tuple[QaDisagreement, ...]]:
-    arms: dict[tuple[str, str, str], dict[str, _QaRow]] = defaultdict(dict)
+) -> tuple[int, tuple[QaDisagreement, ...], Counter[str]]:
+    excluded: Counter[str] = Counter()
+    groups: dict[tuple[object, ...], dict[str, list[_QaRow]]] = defaultdict(lambda: defaultdict(list))
+    arms_on_head: dict[tuple[str, str, str], set[str]] = defaultdict(set)
     for row in rows:
-        if row.reported:
-            arms[(row.repo, row.ticket_id, row.head)][row.arm] = row
+        if not row.reported:
+            continue
+        identity = row.identity()
+        if identity is None:
+            excluded["insufficient-identity"] += 1
+            continue
+        groups[identity][row.arm].append(row)
+        arms_on_head[(row.repo, row.ticket_id, row.head)].add(row.arm)
     agreed = 0
     disagreed: list[QaDisagreement] = []
-    for (repo, ticket_id, head), pair in arms.items():
-        primary, shootout = pair.get("primary"), pair.get("shootout")
-        if primary is None or shootout is None:
+    for arms in groups.values():
+        primaries, shootouts = arms.get("primary", []), arms.get("shootout", [])
+        members = len(primaries) + len(shootouts)
+        if not primaries or not shootouts:
+            row = (primaries or shootouts)[0]
+            other = "shootout" if primaries else "primary"
+            seen = other in arms_on_head[(row.repo, row.ticket_id, row.head)]
+            excluded["mismatched-identity" if seen else "missing-counterpart"] += members
+            continue
+        if len(primaries) > 1 or len(shootouts) > 1:
+            excluded["ambiguous-arms"] += members
+            continue
+        primary, shootout = primaries[0], shootouts[0]
+        if primary.runner.lower() == shootout.runner.lower():
+            excluded["same-runner"] += 2
+            continue
+        if primary.result not in ("PASS", "FAIL") or shootout.result not in ("PASS", "FAIL"):
+            excluded["incomplete-result"] += 2
             continue
         if primary.result == shootout.result:
             agreed += 1
             continue
-        pr = pr_numbers.get((repo, ticket_id), ticket_id)
+        pr = pr_numbers.get((primary.repo, primary.ticket_id), primary.ticket_id)
         disagreed.append(
             QaDisagreement(
-                repo,
-                ticket_id,
-                head,
+                primary.repo,
+                primary.ticket_id,
+                primary.head,
                 *(
                     QaReported(row.runner, str(row.result), _qa_link(row, pr))
                     for row in (primary, shootout)
                 ),
             )
         )
-    disagreed.sort(key=lambda row: _run_key(row.repo, row.ticket_id))
-    return agreed, tuple(disagreed)
+    disagreed.sort(key=lambda row: (*_run_key(row.repo, row.ticket_id), row.head))
+    return agreed, tuple(disagreed), excluded
 
 
 def _qa_pr_numbers(connection: sqlite3.Connection, tables: set[str]) -> dict[tuple[str, str], str]:
