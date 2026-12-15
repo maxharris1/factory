@@ -477,6 +477,7 @@ class LivePollSource:
         self._linear_requests = 0
         self._linear_complexity = 0
         self._linear_discovery_spent = 0
+        self._discovery_reserve = 0
         self._linear_lane: LinearLane = "other"
         self._linear_candidate_cursor: tuple[str, str] | None = None
         self.linear_inventory_store: LinearOpenInventoryStore | None = None
@@ -640,6 +641,7 @@ class LivePollSource:
         self._linear_issue_cache.clear()
         self._linear_branches.clear()
         self._linear_due = self._cycles_until_linear <= 0
+        self._discovery_reserve = 0
         if self._linear_due:
             self._cycles_until_linear = self._linear_every
             self._linear_requests = 0
@@ -866,6 +868,11 @@ class LivePollSource:
     def discovery(self) -> AbstractContextManager[None]:
         return self._lane("discovery")
 
+    def reserve_tracked_linear(self, count: int) -> None:
+        self._discovery_reserve = (
+            min(count, LINEAR_TRACKED_RESERVE) + LINEAR_PROCESS_HEADROOM
+        )
+
     @_in_linear_lane("discovery")
     def linear_candidates(
         self,
@@ -1075,10 +1082,13 @@ class LivePollSource:
             if self._linear_tracked_cursor is not None
             else 0
         )
+        least_recently_read = sorted(
+            linear_refs[start:] + linear_refs[:start],
+            key=lambda ref: (ref.read_at is not None, ref.read_at or 0.0),
+        )
         ordered = (
             urgent
-            + linear_refs[start:]
-            + linear_refs[:start]
+            + least_recently_read
             + sorted(
                 (ref for ref in rest if ref.tracker != "linear"),
                 key=lambda ref: self._tracked_turns.get((ref.repo.lower(), ref.ticket_id), 0),
@@ -2025,8 +2035,8 @@ class LivePollSource:
         )
         if self._linear_lane == "tracked":
             reserve += floor_left
-        elif self._linear_lane == "discovery" and floor_left:
-            reserve = 0
+        elif self._linear_lane == "discovery":
+            reserve = 0 if floor_left else max(reserve, self._discovery_reserve)
         return (
             self._linear_requests + 1 + reserve <= request_limit
             and self._linear_complexity
