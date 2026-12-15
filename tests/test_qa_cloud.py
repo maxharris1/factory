@@ -17,6 +17,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import get_args
@@ -46,6 +47,7 @@ from lib.qa_cloud import (
     plan_slices, qa_id, render_comment, s_id, save_name, _safe_log_detail,
 )
 from lib.qa_evidence import MANIFEST_NAME, collect, record_evidence_dir, run_dir
+from lib.qa_lane_diagnosis import build_diagnosis, load_observations_from_db, load_progress, report_to_dict
 from lib.qa_runners import ActivityEntry, AgentInfo, AgentStatus, Lane, Launched, LaunchFailed, RunnerOutage, UsageLimit
 from lib.qa_runners.claude_cloud import ClaudeCloudConfig, ClaudeCloudRunner
 from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, CursorCloudRunner
@@ -3599,6 +3601,230 @@ def lane_telemetry(lab: Lab) -> list[tuple]:
     if not lab.run.rows("SELECT name FROM sqlite_master WHERE name = ?", telemetry.TABLE):
         return []
     return lab.run.rows(f"SELECT job_id, bot, replay_dir, parent_job_id, finished_at FROM {telemetry.TABLE}")
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    "case,stage",
+    [
+        ("early", "checkpoint-without-bundle"),
+        ("pair", "checkpoint-without-bundle"),
+        ("json", "checkpoint-without-bundle"),
+        ("png", "checkpoint-without-bundle"),
+        ("verdict", "checkpoint-without-bundle"),
+        ("result", "checkpoint-without-bundle"),
+        ("empty", "accepted-without-checkpoint"),
+        ("invalid", "accepted-without-checkpoint"),
+        ("unset", "accepted-observer-unavailable"),
+        ("refused", "accepted-observer-unavailable"),
+        ("unreadable", "accepted-observer-unavailable"),
+        ("list-error", "accepted-observer-unavailable"),
+        ("fetch-error", "accepted-observer-unavailable"),
+    ],
+)
+def test_timeout_observation(tmp_path: Path, replay_root: Path, case: str, stage: str) -> None:
+    from tests.test_qa_cloud_checkpoints import live_key, note, png
+
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    job = lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    with lab.run.queue.connect() as connection:
+        connection.execute(
+            "INSERT INTO qa_runs (run_id, repo, ticket_id, head, round, scope, runner, arm, job_id, state, started_at)"
+            " VALUES ('run-784-claude-cloud', ?, '784', ?, 1, 'full', 'claude-cloud', 'primary', ?, 'running', ?)",
+            (REPO, HEAD_A, job, start),
+        )
+    lab.tick()
+    objects = lab.storage.objects
+    raw = f"private session {STREAM_SECRET} {tmp_path}"
+    if case != "early":
+        lab.worker.stream_activity()
+    if case not in ("empty", "invalid", "png", "verdict", "result"):
+        objects[live_key("s-1.json")] = note("s-1", raw)
+    if case in ("early", "pair", "png"):
+        objects[live_key("s-1.png")] = png()
+    if case == "early":
+        lab.worker.stream_activity()
+        objects.clear()
+    if case == "invalid":
+        objects[live_key("s-1.png")] = b"not a png"
+        objects[live_key("s-2.json")] = note("s-2", raw)
+    if case == "verdict":
+        objects["qa/factory/run-784-claude-cloud/lane-1/" + VERDICT_NAME] = json.dumps(
+            {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
+        ).encode()
+    if case == "result":
+        lab.silent.clear()
+        lab.unbundled.add((0, 1))
+
+    lab.worker = lab.new_worker()
+    root = {"unset": "", "refused": "relative", "unreadable": str(replay_root / "missing")}
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: root.get(case, str(replay_root))}
+    if case == "list-error":
+        def fail_list(prefix: str) -> list[str]:
+            raise StorageError(raw)
+
+        lab.storage.list_keys = fail_list
+    if case == "fetch-error":
+        fetch = lab.storage.fetch
+
+        def fail_fetch(key: str, dest: Path, cap: int) -> bool:
+            if LIVE_DIR in key:
+                raise StorageError(raw)
+            return fetch(key, dest, cap)
+
+        lab.storage.fetch = fail_fetch
+
+    _poll_at(lab, start + 300)
+    reason = "handover-timeout" if case in ("verdict", "result") else "no-result-in-time"
+    assert lab.lanes() == [(0, "head", 1, "timed-out", reason, "claude-cloud")]
+    assert lab.header()["result"] == "BLOCKED"
+    assert lab.fakes["claude-cloud"].stopped == [lab.agent_id(1)]
+    [stall] = [line for line in lab.logs if "stalled at" in line]
+    assert f"stalled at {stage};" in stall
+    db = lab.run.queue.path
+    [saved] = load_progress(db.parent / "qa-progress")
+    assert saved["observer"] == ("unavailable" if "unavailable" in stage else "available")
+    assert saved["reached"] == ("CHECKPOINT" if stage == "checkpoint-without-bundle" else "RUNNER_ACCEPTED")
+    if case == "early":
+        assert saved["observed"]["CHECKPOINT"] == start + 30
+
+    lab.worker = lab.new_worker()
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: root.get(case, str(replay_root))}
+    lab.worker.stream_activity()
+    progress = load_progress(db.parent / "qa-progress")
+    assert progress == [saved]
+    until = datetime.fromtimestamp(start + 301, timezone.utc)
+    report = build_diagnosis(
+        load_observations_from_db(db, repo=REPO, until=until), progress,
+        repo=REPO, since=datetime.fromtimestamp(start - 1, timezone.utc), until=until,
+    )
+    assert report.runners["claude-cloud"].stage_counts == {stage: 1}
+    published = json.dumps([lab.logs, progress, report_to_dict(report), lab.only_comment()])
+    for canary in ("private session", STREAM_SECRET, str(tmp_path), str(replay_root)):
+        assert canary not in published
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_timeout_observation_during_older_stream_poll(tmp_path: Path, replay_root: Path) -> None:
+    from tests.test_qa_cloud_checkpoints import live_key, png
+
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.tick()
+    entered = threading.Event()
+    release = threading.Event()
+    list_keys = lab.storage.list_keys
+
+    def first_list(prefix: str) -> list[str]:
+        keys = list_keys(prefix)
+        lab.storage.list_keys = list_keys
+        entered.set()
+        release.wait(5)
+        return keys
+
+    lab.storage.list_keys = first_list
+    stream = threading.Thread(target=lab.worker.stream_activity)
+    stream.start()
+    try:
+        assert entered.wait(2)
+        lab.storage.objects[live_key("s-1.png")] = png()
+        _poll_at(lab, start + 300)
+        assert any("stalled at checkpoint-without-bundle" in line for line in lab.logs)
+    finally:
+        release.set()
+        stream.join(2)
+    lab.worker.stream_activity()
+    assert [r["kind"] for r in stream_records(replay_root, lab)] == ["browser"]
+    assert lab.run.rows("SELECT activity_polls FROM qa_lanes") == [(-1,)]
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_timeout_observation_does_not_block_other_intake(tmp_path: Path, replay_root: Path) -> None:
+    lab = Lab(tmp_path, lanes=2)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    lab.enqueue(ids=2)
+    lab.silent.update({(0, 1), (1, 1)})
+    start = lab.run.now[0]
+    lab.tick()
+    lab.silent.remove((1, 1))
+    entered = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+
+    def slow_list(prefix: str) -> list[str]:
+        entered.set()
+        release.wait(5)
+        done.set()
+        raise StorageError("private session")
+
+    lab.storage.list_keys = slow_list
+    try:
+        _poll_at(lab, start + 300)
+        assert entered.is_set() and not done.is_set()
+        assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time"), ("reported", None)]
+        assert any("stalled at accepted-observer-unavailable" in line for line in lab.logs)
+        assert lab.header()["result"] == "BLOCKED"
+    finally:
+        release.set()
+        if entered.is_set():
+            assert done.wait(2)
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("mode", ["default", "override", "symlink"])
+def test_worker_service_replay_root(tmp_path: Path, replay_root: Path, mode: str) -> None:
+    state = replay_root.parent / "state"
+    state.mkdir()
+    state.chmod(0o750)
+    config = tmp_path / "empty"
+    config.touch(mode=0o600)
+    orch = tmp_path / ".local/bin/orch"
+    orch.parent.mkdir(parents=True)
+    orch.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$ORCH_REPLAY_ROOT" "$ORCH_QA_PROGRESS_ROOT" > "$HOME/root"\n'
+        'touch "$ORCH_STATE_DIR/qa-worker.stopped"\n'
+    )
+    orch.chmod(0o700)
+    env = {
+        "HOME": str(tmp_path), "ORCH_STATE_DIR": str(state), "ORCH_QA_CLOUD_ENV_FILE": str(config),
+        "PATH": os.environ["PATH"], "ORCH_QA_WORKER_POLL_SEC": "0.05",
+    }
+    default = state / "qa-replay"
+    if mode == "override":
+        env["ORCH_REPLAY_ROOT"] = str(replay_root)
+    if mode == "symlink":
+        default.symlink_to(tmp_path)
+    service = Path(__file__).resolve().parents[1] / "deploy/qa-worker-service.sh"
+    subprocess.run(["bash", service, "_supervise", state], env=env, check=True, timeout=10)
+    root, progress_root = (tmp_path / "root").read_text().splitlines()
+    if mode == "symlink":
+        assert not root and not (tmp_path / "qa").exists()
+        return
+    assert root == str(replay_root if mode == "override" else default)
+    assert Path(root).stat().st_uid == os.geteuid()
+    from tests.test_qa_cloud_checkpoints import live_key, note, png
+
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: root, "ORCH_QA_PROGRESS_ROOT": progress_root}
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+    lab.storage.objects[live_key("s-1.json")] = note("s-1", "private session")
+    lab.storage.objects[live_key("s-1.png")] = png()
+    lab.worker.stream_activity()
+    [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert saved["reached"] == "CHECKPOINT" and saved["observer"] == "available"
+    if mode == "default":
+        assert lane_telemetry(lab) == []
+        assert not any(path.is_file() and path.stat().st_size for path in default.rglob("*"))
+    else:
+        assert {event["kind"] for event in stream_records(replay_root, lab)} == {"scenario", "browser", "assistant"}
 
 
 def test_lane_activity_is_appended_once_across_ticks_and_a_restart(tmp_path: Path, replay_root: Path) -> None:

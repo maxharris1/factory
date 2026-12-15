@@ -281,7 +281,7 @@ def _infer_obs_activity_observable(last: list[dict]) -> bool | None:
     explicit = [o["activity_observable"] for o in last if isinstance(o.get("activity_observable"), bool)]
     if explicit and len(set(explicit)) == 1:
         return explicit[0]
-    if all("activity_polls" in o for o in last):
+    if all("activity_polls" in o and o["runner"] != "claude-cloud" for o in last):
         flags = {o["activity_polls"] is not None for o in last}
         if len(flags) == 1:
             return flags.pop()
