@@ -114,7 +114,7 @@ commands:
   eval-corpus      export a labeled corpus or cohort, or score offline classifier predictions
   experiments      offline reproducible experiment report comparing outcomes, attribution and recovery
   initiative       preview ready layers, authorize staged publication, and inspect initiative evidence status
-  project          validate discovery records, adopt checkouts, preview plans, and report readiness
+  project          validate records, adopt checkouts, preview plans, check readiness and record activation
   knowledge        inspect, challenge, or supersede project-scoped knowledge claims
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
@@ -334,6 +334,16 @@ project doctor --state DIR --evidence PATH [--factory PATH] [--orch PATH]
   JSON with --json. Exits 0 when activation is recommended, 1 on manifest or
   factory.md findings or incomplete evidence, and 2 on usage, configuration,
   malformed evidence or I/O errors.
+
+project activate --state DIR --evidence PATH [--factory PATH]
+                 [--authorize] [--actor LOGIN] [--orch PATH] [--features-dir DIR] [--json]
+  Require explicit --authorize and --actor before reading any files. Run the
+  doctor assessment, check that LOGIN is a trusted reviewer in orch.yml, then
+  require passing readiness checks and a delivered, non-simulated pilot.
+  Record activation only in DIR/progress.json and print the remaining host
+  tasks or the activation record with --json. Leave orch.yml and factory.md
+  unchanged. Exits 0 on success, 1 on refusal or findings, and 2 on usage,
+  configuration, malformed evidence, concurrent progress changes or I/O errors.
 
 knowledge inspect --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
                   [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]

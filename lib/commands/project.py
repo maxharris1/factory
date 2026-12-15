@@ -92,9 +92,13 @@ class _EvidenceInput:
 
 @dataclass(frozen=True)
 class _Assessment:
+    progress: dict[str, Any]
+    raw_progress: str
+    trusted: TrustedSettings
     manifest: ProjectManifest
     readiness: Readiness
     report: PilotReport
+    pilot_head: str | None
     evidence_sha256: str
     factory_sha256: str | None
 
@@ -813,9 +817,9 @@ def _load_factory_qa(path: Path | None) -> tuple[QaConfig | None, str | None, li
 
 
 def _assessment(args: argparse.Namespace) -> _Assessment | None:
-    manifest_data = _load_progress(args.state)["manifest"]["data"]
+    progress, raw_progress = _read_progress(args.state)
     trusted = _trusted(common._runtime_config(args.orch), args.features_dir)
-    result = validate_manifest(manifest_data, trusted)
+    result = validate_manifest(progress["manifest"]["data"], trusted)
     if result.findings:
         print(*(f"{f.field} {f.code}: {f.message}" for f in result.findings), sep="\n", file=sys.stderr)
         return None
@@ -827,10 +831,15 @@ def _assessment(args: argparse.Namespace) -> _Assessment | None:
         print(*errors, sep="\n", file=sys.stderr)
         return None
     pilot = evidence.pilot or _PilotInput()
+    run = pilot.run or PilotRun()
     return _Assessment(
+        progress=progress,
+        raw_progress=raw_progress,
+        trusted=trusted,
         manifest=manifest,
         readiness=assess(manifest, evidence.proofs, evidence.qa_runs),
-        report=assess_pilot(manifest, trusted, pilot.approval, pilot.run or PilotRun(), qa=qa),
+        report=assess_pilot(manifest, trusted, pilot.approval, run, qa=qa),
+        pilot_head=run.head,
         evidence_sha256=evidence_sha256,
         factory_sha256=factory_sha256,
     )
@@ -884,15 +893,75 @@ def _doctor_payload(found: _Assessment) -> dict[str, Any]:
     }
 
 
+def _print_doctor(found: _Assessment, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(_doctor_payload(found), indent=2, sort_keys=True))
+    else:
+        print(_format_doctor(found), end="")
+
+
 def _doctor(args: argparse.Namespace) -> int:
     found = _assessment(args)
     if found is None:
         return 1
-    if args.json:
-        print(json.dumps(_doctor_payload(found), indent=2, sort_keys=True))
-    else:
-        print(_format_doctor(found), end="")
+    _print_doctor(found, as_json=args.json)
     return 0 if found.report.recommend_activation(found.readiness) else 1
+
+
+def _activate(args: argparse.Namespace) -> int:
+    if not args.authorize:
+        print("activation needs explicit --authorize", file=sys.stderr)
+        return 1
+    if not args.actor:
+        print("activation needs --actor LOGIN", file=sys.stderr)
+        return 1
+    found = _assessment(args)
+    if found is None:
+        return 1
+    if args.actor.casefold() not in {login.casefold() for login in found.trusted.reviewers}:
+        print(f"{args.actor} is not a trusted reviewer in orch.yml", file=sys.stderr)
+        return 1
+    if not found.report.recommend_activation(found.readiness):
+        _print_doctor(found, as_json=args.json)
+        print("activation refused: readiness or pilot evidence incomplete", file=sys.stderr)
+        return 1
+
+    path = _guard_state(
+        args.state,
+        inputs=(args.orch, args.evidence, args.factory),
+        directories=((args.features_dir, "the feature map"),),
+    )
+    plan = _recorded_plan(found.progress)[0] if "plan" in found.progress else None
+    host_tasks = list(plan.host_tasks) if plan else []
+    for entry in found.manifest.repos:
+        if found.trusted.registration(entry.repo) is None:
+            host_tasks.append(f"Register {entry.repo} in orch.yml on the factory host and reload the poller")
+    promotion = found.readiness.promotion
+    host_tasks.append(
+        "Promote qa.gate only through a reviewed factory.md change once the promotion bar is met "
+        f"({len(promotion.clean_runs)}/{promotion.needed} clean dispatched runs)"
+    )
+    activation = {
+        "actor": args.actor,
+        "manifest_sha256": found.progress["manifest"]["sha256"],
+        "plan_digest": plan.digest if plan else None,
+        "evidence_sha256": found.evidence_sha256,
+        "factory_sha256": found.factory_sha256,
+        "pilot_head": found.pilot_head,
+        "host_tasks": host_tasks,
+    }
+    updated = {**found.progress, "activation": activation}
+    if not _save_progress(path, json.dumps(updated, indent=2, sort_keys=True) + "\n", expected=found.raw_progress):
+        raise ValueError(f"{path} changed while activating; run orch project activate again")
+    if args.json:
+        print(json.dumps(activation, indent=2, sort_keys=True))
+    else:
+        print(f"Activated {found.manifest.project_id} by {args.actor}")
+        print("Host-only tasks:")
+        for task in host_tasks:
+            print(f"- {task}")
+        print(f"Saved progress to {path}")
+    return 0
 
 
 def project_command(argv: list[str]) -> int:
@@ -943,13 +1012,18 @@ def project_command(argv: list[str]) -> int:
     apply.set_defaults(handler=_apply)
 
     doctor = subparsers.add_parser("doctor", allow_abbrev=False)
-    doctor.add_argument("--state", type=Path, required=True)
-    doctor.add_argument("--evidence", type=Path, required=True)
-    doctor.add_argument("--factory", type=Path)
-    doctor.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
-    doctor.add_argument("--features-dir", type=Path)
-    doctor.add_argument("--json", action="store_true")
+    activate = subparsers.add_parser("activate", allow_abbrev=False)
+    for command in (doctor, activate):
+        command.add_argument("--state", type=Path, required=True)
+        command.add_argument("--evidence", type=Path, required=True)
+        command.add_argument("--factory", type=Path)
+        command.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+        command.add_argument("--features-dir", type=Path)
+        command.add_argument("--json", action="store_true")
     doctor.set_defaults(handler=_doctor)
+    activate.add_argument("--authorize", action="store_true")
+    activate.add_argument("--actor", metavar="LOGIN")
+    activate.set_defaults(handler=_activate)
 
     args = parser.parse_args(argv)
     try:

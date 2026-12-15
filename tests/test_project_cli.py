@@ -139,6 +139,7 @@ def test_cli_dispatches_project_command(project):
     assert "project adopt" in cli.USAGE
     assert "project plan" in cli.USAGE
     assert "project doctor" in cli.USAGE
+    assert "project activate" in cli.USAGE
     assert "project apply" in cli.USAGE
 
 
@@ -936,7 +937,9 @@ COMPLETE = {
         "run": PILOT_RUN,
     },
 }
-DOCTOR = ["project", "doctor", "--state", "state", "--orch", "orch.yml", "--evidence", "evidence.yml"]
+ASSESSMENT = ["--state", "state", "--orch", "orch.yml", "--evidence", "evidence.yml"]
+DOCTOR = ["project", "doctor", *ASSESSMENT]
+ACTIVATE = ["project", "activate", *ASSESSMENT]
 
 
 def _doctor(capsys, evidence, *extra):
@@ -1040,3 +1043,100 @@ def test_doctor_rejects_malformed_evidence(project, capsys, evidence, where):
     code, out, err = _doctor(capsys, evidence)
     assert (code, out) == (2, "")
     assert where in err
+
+
+def test_activate_requires_authority_and_pilot_evidence(project, capsys):
+    command = [*ACTIVATE, "--factory", "factory.md"]
+    authorized = [*command, "--authorize", "--actor", "ALICE"]
+    evidence = Path("evidence.yml")
+
+    def refused(args, reason):
+        before = _tree_snapshot(project)
+        assert cli.main(args) == 1
+        out, err = capsys.readouterr()
+        assert err.strip() == reason
+        assert _tree_snapshot(project) == before
+        return out
+
+    refused(command, "activation needs explicit --authorize")
+    refused([*command, "--authorize"], "activation needs --actor LOGIN")
+    assert cli.main(INIT) == 0
+    capsys.readouterr()
+    Path("factory.md").write_bytes((common.ROOT / "factory.md").read_bytes())
+    evidence.write_text(yaml.safe_dump(COMPLETE))
+    refused([*command, "--actor", "alice"], "activation needs explicit --authorize")
+    refused([*command, "--authorize", "--actor", "mallory"], "mallory is not a trusted reviewer in orch.yml")
+
+    def pilot_with(**changes):
+        return {**COMPLETE["pilot"], "run": {**PILOT_RUN, **changes}}
+
+    failed_build = [{**p, "ok": False} if p["check"] == "build" else p for p in PROOFS]
+    for changes, detail in (
+        ({"pilot": pilot_with(simulated=True)}, "a simulated run proves no delivered change"),
+        ({"pilot": pilot_with(merge={**PILOT_RUN["merge"], "merged": False})}, "closed without merging"),
+        ({"proofs": failed_build}, "build: failed"),
+        ({"qa_runs": []}, "no QA run has been recorded"),
+    ):
+        evidence.write_text(yaml.safe_dump({**COMPLETE, **changes}))
+        reason = "activation refused: readiness or pilot evidence incomplete"
+        out = refused(authorized, reason)
+        assert detail in out
+        assert "recommend activation: no" in out
+        assert cli.main([*DOCTOR, "--factory", "factory.md", "--json"]) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert json.loads(refused([*authorized, "--json"], reason)) == report
+
+    evidence.write_text(yaml.safe_dump(COMPLETE))
+    before = snapshot(project)
+    assert cli.main(authorized) == 0
+    out, err = capsys.readouterr()
+    assert not err
+    assert "Activated book-vote by ALICE" in out
+    assert f"Saved progress to {PROGRESS}" in out
+    assert snapshot(project) == {**before, PROGRESS: PROGRESS.read_bytes()}
+    progress = json.loads(PROGRESS.read_text())
+    activation = progress.pop("activation")
+    assert progress == json.loads(before[PROGRESS])
+    assert activation == {
+        "actor": "ALICE",
+        "manifest_sha256": sha256(MANIFEST.encode()).hexdigest(),
+        "plan_digest": None,
+        "evidence_sha256": sha256(evidence.read_bytes()).hexdigest(),
+        "factory_sha256": sha256(before[Path("factory.md")]).hexdigest(),
+        "pilot_head": HEAD,
+        "host_tasks": [
+            "Register acme/book-vote in orch.yml on the factory host and reload the poller",
+            "Promote qa.gate only through a reviewed factory.md change once the promotion bar is met "
+            "(0/3 clean dispatched runs)",
+        ],
+    }
+    assert all(task in out for task in activation["host_tasks"])
+
+
+def test_activate_json_includes_recorded_plan(project, capsys):
+    progress, _, _ = _ready_progress()
+    capsys.readouterr()
+    Path("evidence.yml").write_text(yaml.safe_dump(COMPLETE))
+    assert cli.main([*ACTIVATE, "--authorize", "--actor", "alice", "--json"]) == 0
+    activation = json.loads(capsys.readouterr().out)
+    assert activation == json.loads(PROGRESS.read_text())["activation"]
+    assert activation["factory_sha256"] is None
+    assert activation["plan_digest"] == progress["plan"]["digest"]
+    tasks = progress["plan"]["plan"]["host_tasks"]
+    assert activation["host_tasks"][:len(tasks)] == tasks
+
+
+def test_activate_preserves_concurrent_progress(project, capsys, monkeypatch):
+    assert cli.main(INIT) == 0
+    Path("evidence.yml").write_text(yaml.safe_dump(COMPLETE))
+    concurrent = PROGRESS.read_text() + "\n"
+    load_evidence = project_commands._load_evidence
+
+    def update_during_assessment(path):
+        PROGRESS.write_text(concurrent)
+        return load_evidence(path)
+
+    monkeypatch.setattr(project_commands, "_load_evidence", update_during_assessment)
+    assert cli.main([*ACTIVATE, "--authorize", "--actor", "alice"]) == 2
+    assert "changed while activating" in capsys.readouterr().err
+    assert PROGRESS.read_text() == concurrent
