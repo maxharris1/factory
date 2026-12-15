@@ -23,7 +23,9 @@ from lib.qa_env_manifest import (
     ManifestOrigin,
     ScratchResources,
     build_manifest,
+    overlaps_production_state,
     probe_job_for,
+    production_state_dirs,
     scope_for_lane,
     valid_scratch_path,
 )
@@ -330,21 +332,15 @@ def _errno_name(exc: OSError) -> str:
     return errno.errorcode.get(exc.errno or 0, type(exc).__name__)
 
 
-def _overlaps(path: Path, root: Path) -> bool:
-    return path.is_relative_to(root) or root.is_relative_to(path)
-
-
 def _check_artifact_isolation(path: Path, binding: LaneBinding, target: LaneTarget) -> None:
     env = os.environ if target.env is None else target.env
     try:
         qa_fixture_db.check_not_production((path,), env)
     except FixtureRefused:
         raise _Unavailable("artifact directory overlaps production state") from None
+    if overlaps_production_state(path, production_state_dirs(target.env, target.queue_db)):
+        raise _Unavailable("artifact directory overlaps production state")
     real = Path(os.path.realpath(path))
-    if target.queue_db is not None:
-        queue_dirs = {Path(os.path.abspath(target.queue_db.parent)), target.queue_db.resolve().parent}
-        if any(_overlaps(candidate, root) for candidate in (path, real) for root in queue_dirs):
-            raise _Unavailable("artifact directory overlaps production state")
     lane_roots = {Path(os.path.realpath(binding.owner.root))}
     if target.handle is not None:
         lane_roots.add(Path(os.path.realpath(target.handle.root)))

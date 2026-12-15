@@ -141,7 +141,8 @@ class EnvironmentManifest:
         }
 
 
-def _production_state_dirs(env: Mapping[str, str], queue_db: Path | None) -> set[Path]:
+def production_state_dirs(env: Mapping[str, str] | None, queue_db: Path | None) -> set[Path]:
+    env = os.environ if env is None else env
     databases = {
         _expand_path(default_orch_db(env), env),
         _home_dir(env) / DEFAULT_STATE_REL / "orch.db",
@@ -158,6 +159,13 @@ def _production_state_dirs(env: Mapping[str, str], queue_db: Path | None) -> set
     return {path for root in roots for path in (Path(os.path.abspath(root)), root.resolve())}
 
 
+def overlaps_production_state(path: Path, state_dirs: set[Path]) -> bool:
+    return any(
+        candidate.is_relative_to(root) or root.is_relative_to(candidate)
+        for candidate in (path, path.resolve()) for root in state_dirs
+    )
+
+
 def scope_for_lane(
     manifest: EnvironmentManifest, *, lane: str, run_id: str, runner: str, origin: ManifestOrigin,
     env: Mapping[str, str] | None = None, queue_db: Path | None = None,
@@ -169,14 +177,10 @@ def scope_for_lane(
     if manifest.scratch is None:
         raise ValueError("manifest has no scratch resources")
     _check_scratch(manifest.scratch, lane, run_id)
-    state_dirs = _production_state_dirs(os.environ if env is None else env, queue_db)
+    state_dirs = production_state_dirs(env, queue_db)
     for raw in manifest.scratch.paths:
         path = Path(raw)
-        resolved = path.resolve()
-        if lane not in resolved.parts or any(
-            candidate.is_relative_to(root) or root.is_relative_to(candidate)
-            for candidate in (path, resolved) for root in state_dirs
-        ):
+        if lane not in path.resolve().parts or overlaps_production_state(path, state_dirs):
             raise ValueError("scratch path leaves the lane or overlaps production state")
     return manifest
 

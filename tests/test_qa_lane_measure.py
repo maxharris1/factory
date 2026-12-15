@@ -636,6 +636,35 @@ def test_measure_artifacts_unavailable(
     assert _leftover_probe_files(tmp_path) == []
 
 
+@pytest.mark.parametrize("via", ["env", "queue_db"])
+def test_measure_artifacts_refuses_evidence_nested_in_state_dir_without_writing(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch, via: str
+) -> None:
+    owner = ScratchOwner(pid=1001, started=4200, root=str(tmp_path / "scratch" / "lane-a"))
+    binding = _binding(tmp_path, owner=owner)
+    db = tmp_path / "state" / "orch.db"
+    db.parent.mkdir()
+    db.touch()
+    evidence = tmp_path / "state" / "evidence" / "lane-a"
+    evidence.mkdir(parents=True)
+    fields: dict[str, Any] = {"env": {**env, "ORCH_DB": str(db)}} if via == "env" else {"queue_db": db}
+    writes: list[int] = []
+    real_write = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: writes.append(fd) or real_write(fd, data))
+
+    target = LaneTarget(browser=False, artifact_dir=evidence, **{"env": env, **fields})
+    measurement = measure(binding, target, _qa_config(), probes=_probes())
+
+    assert writes == []
+    assert (measurement.measured[2].status, measurement.measured[2].reason) == (
+        caps.UNAVAILABLE,
+        "artifact directory overlaps production state",
+    )
+    assert measurement.manifest is not None and measurement.manifest.scratch is not None
+    assert measurement.manifest.scratch.paths == (binding.owner.root,)
+    assert list(evidence.iterdir()) == []
+
+
 def test_measure_redaction_caps_and_manifest_scoping(tmp_path: Path, env: dict[str, str], server: str) -> None:
     binding = _binding(tmp_path)
     target = LaneTarget(base_url=server + "/", artifact_dir=_artifact_dir(tmp_path), browser=True, env=env)
