@@ -52,7 +52,7 @@ from lib.qa_runners.cursor_cloud import DEFAULT_KEY_ENV, CursorCloudConfig, Curs
 from tests.qa_fakes import FakeRunner
 from lib.poll_source import HTTPResult
 from lib.qa_storage import BUNDLE_NAME, LIVE_DIR, RESULT_NAME, VERDICT_NAME, StorageError
-from lib.queue import JobRequest, SQLiteJobQueue, job_from_row
+from lib.queue import QA_FALLBACK_TIMEOUT_SECONDS, JobRequest, SQLiteJobQueue, job_from_row
 from lib.dispatcher import Comment
 from tests.cursor_api_fake import RECORDED_ENV_ID, CursorApiFake
 from tests.qa_support import (
@@ -435,8 +435,9 @@ class Lab:
         shares_usage_with: dict[str, str] | None = None,
         linear: LinearClient | None = None,
         gate: str = "report",
+        timeout_minutes: int = 5,
     ):
-        qa = replace(qa_config(gate=gate, shootout=shootout), lanes=lanes, timeout_minutes=5)
+        qa = replace(qa_config(gate=gate, shootout=shootout), lanes=lanes, timeout_minutes=timeout_minutes)
         qa = replace(qa, runners=tuple(item for name in runners for item in qa.runners if item.name == name))
         self.run = Harness(tmp_path, qa)
         self.backend = _backend()
@@ -509,7 +510,7 @@ class Lab:
     def enqueue(self, *, ids: int = 5, regression: tuple[str, ...] = (), new: tuple[str, ...] = (), ticket: str = "784",
                 runner: str = "claude-cloud", arm: str = "primary",
                 packs: dict[str, str | None] | None = None, repo: str = REPO,
-                targets: dict[str, dict] | None = None) -> str:
+                targets: dict[str, dict] | None = None, timeout_seconds: int = 300) -> str:
         items = [{**item, "target": (targets or {}).get(item["id"])} for item in live(ids, packs)]
         detail = {
             "action": "qa", "head": HEAD_A, "scope": "full", "runner": runner, "arm": arm,
@@ -519,7 +520,7 @@ class Lab:
         job = self.run.queue.enqueue(
             JobRequest(
                 repo=repo, ticket_id=ticket, action="qa", recipient="qa", source_comment_id=f"c-{ticket}",
-                timeout_seconds=300, head=HEAD_A, detail=json.dumps(detail),
+                timeout_seconds=timeout_seconds, head=HEAD_A, detail=json.dumps(detail),
             ),
             dedupe_key=f"qa:{ticket}:{runner}:{arm}",
         )
@@ -1025,6 +1026,194 @@ def test_verdict_checkpoint_alone_closes_as_incomplete_handover(tmp_path: Path, 
     assert "| Unverified |" in lab.only_comment()
     assert "verdict checkpoint uploaded, result missing" in lab.only_comment()
     assert reason in lab.only_comment()
+
+
+def _set_timeout_minutes(lab: Lab, minutes: int) -> None:
+    base = lab.run.thread.base
+    lab.run.thread.base = replace(
+        base, factory=replace(base.factory, qa=replace(base.factory.qa, timeout_minutes=minutes))
+    )
+
+
+def _poll_at(lab: Lab, now: float) -> None:
+    lab.run.now[0] = now
+    lab.worker.tick()
+
+
+@pytest.mark.parametrize("before, after", [(60, 30), (30, 60)])
+@pytest.mark.parametrize("restart", [False, True])
+def test_assigned_timeout_survives_a_setting_change_and_restart(
+    tmp_path: Path, before: int, after: int, restart: bool
+) -> None:
+    lab = Lab(tmp_path, lanes=2, cap=1, gate="block", timeout_minutes=before)
+    lab.run.post("r1", ready(HEAD_A, body=scenarios("qa-1", "qa-2")), head=HEAD_A)
+    lab.run.poll()
+    assert lab.run.rows("SELECT timeout_seconds FROM jobs WHERE action = 'qa'") == [(before * 60,)]
+    lab.silent.add((1, 1))
+    lab.tick()
+    assert len(lab.launched()) == 1
+
+    _set_timeout_minutes(lab, after)
+    if restart:
+        lab.worker = lab.new_worker()
+    lab.tick(3)
+    assert len(lab.launched()) == 2
+    assert {expires for _, _, expires in lab.storage.signed} == {before * 60}
+
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes WHERE slice = 1")
+    if restart:
+        lab.worker = lab.new_worker()
+    _poll_at(lab, started + before * 60 - 1)
+    assert lab.run.rows("SELECT state FROM qa_lanes WHERE slice = 1") == [("running",)]
+    _poll_at(lab, started + before * 60)
+    lab.tick(2)
+    assert lab.run.rows("SELECT started_at, state, reason FROM qa_lanes WHERE slice = 1") == [
+        (started, "timed-out", "no-result-in-time")
+    ]
+
+    lab.run.post("r2", ready(HEAD_B, "2/3", body=scenarios("qa-1")), head=HEAD_B)
+    lab.run.poll()
+    assert lab.run.rows("SELECT timeout_seconds FROM jobs WHERE action = 'qa' AND head = ?", HEAD_B) == [
+        (after * 60,)
+    ]
+    lab.current_head = HEAD_B
+    signed = len(lab.storage.signed)
+    lab.tick()
+    assert len(lab.launched()) == 3
+    assert {expires for _, _, expires in lab.storage.signed[signed:]} == {after * 60}
+
+
+def test_staggered_lanes_keep_their_deadlines_and_outcomes_through_a_restart(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, timeout_minutes=60)
+    lab.silent.add((0, 1))
+    for at, ticket in ((1000.0, "1"), (1300.0, "2"), (1600.0, "3")):
+        lab.run.now[0] = at
+        lab.enqueue(ids=1, ticket=ticket, timeout_seconds=3600)
+        lab.worker.tick()
+
+    def lane(ticket: str) -> list[tuple]:
+        return lab.run.rows(
+            "SELECT started_at, state, reason FROM qa_lanes WHERE run_id = ?", f"run-{ticket}-claude-cloud"
+        )
+
+    assert [lane(t)[0][:2] for t in "123"] == [(1000.0, "running"), (1300.0, "running"), (1600.0, "running")]
+    [(first,)] = lab.run.rows("SELECT agent_id FROM qa_lanes WHERE run_id = 'run-1-claude-cloud'")
+    fake = lab.fakes["claude-cloud"]
+    stop = fake.stop
+
+    def deliver_on_stop(agent_id: str) -> None:
+        if agent_id == first:
+            lab.silent.clear()
+            lab.storage._upload("qa/factory/run-1-claude-cloud/lane-1")
+            lab.silent.add((0, 1))
+        stop(agent_id)
+
+    fake.stop = deliver_on_stop
+    lab.storage.objects["qa/factory/run-2-claude-cloud/lane-1/" + VERDICT_NAME] = json.dumps(
+        {"run_id": "run-2-claude-cloud", "lane": 1, "commit": HEAD_A}
+    ).encode()
+
+    _poll_at(lab, 3399.0)
+    _set_timeout_minutes(lab, 30)
+    lab.worker = lab.new_worker()
+    _poll_at(lab, 3400.0)
+    _poll_at(lab, 4599.0)
+    assert [lane(t)[0][1] for t in "123"] == ["running", "running", "running"]
+    assert lab.posted == {}
+
+    _poll_at(lab, 4600.0)
+    _poll_at(lab, 4899.0)
+    assert [lane(t)[0][1:] for t in "123"] == [("reported", None), ("running", None), ("running", None)]
+    _poll_at(lab, 4900.0)
+    _poll_at(lab, 5199.0)
+    assert [lane(t)[0][1:] for t in "23"] == [("timed-out", "handover-timeout"), ("running", None)]
+
+    _poll_at(lab, 5500.0)
+    _poll_at(lab, 5530.0)
+    stopped = list(fake.stopped)
+    lab.worker = lab.new_worker()
+    _poll_at(lab, 7000.0)
+    _poll_at(lab, 7030.0)
+
+    assert [lane(t) for t in "123"] == [
+        [(1000.0, "reported", None)],
+        [(1300.0, "timed-out", "handover-timeout")],
+        [(1600.0, "timed-out", "no-result-in-time")],
+    ]
+    assert fake.stopped == stopped
+    assert len(stopped) == 3
+    results = sorted(parse_comment(body).as_dict()["result"] for _, body in lab.posted.values())
+    assert results == ["BLOCKED", "BLOCKED", "PASS"]
+
+
+def _run_out_the_budget(lab: Lab, job_id: str, started: float, budget: int, posts: list[str]) -> None:
+    for at in (started + 60, started + budget - 1):
+        _poll_at(lab, at)
+        lab.run.dispatcher.reconcile_jobs()
+        assert [row[3] for row in lab.lanes()] == ["running"]
+        assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("running",)]
+    _poll_at(lab, started + budget)
+    lab.tick()
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    assert lab.header()["result"] == "BLOCKED"
+    finished = lab.run.rows("SELECT state, finished_at, handoff_comment_id FROM jobs WHERE id = ?", job_id)
+    assert finished == [("done", finished[0][1], "qa-comment-1")] and finished[0][1] is not None
+    for _ in range(4):
+        lab.run.dispatcher.reconcile_jobs()
+        lab.tick()
+    assert len(posts) == 1
+    assert lab.run.rows("SELECT state, finished_at, handoff_comment_id FROM jobs WHERE id = ?", job_id) == finished
+
+
+def _counting_posts(lab: Lab) -> list[str]:
+    posts: list[str] = []
+    post = lab.post
+    lab.worker.post = lambda repo, pr, body, marker: posts.append(marker) or post(repo, pr, body, marker)
+    return posts
+
+
+@pytest.mark.parametrize("stored", [0, -60, 10, 3630, 7260, 999999, "bad", 1800.5])
+def test_an_invalid_stored_qa_budget_reads_as_the_longest_allowed(tmp_path: Path, stored: object) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block", timeout_minutes=30)
+    job_id = lab.enqueue(ids=1, timeout_seconds=1800)
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET timeout_seconds = ? WHERE id = ?", (stored, job_id))
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        assert job_from_row(row, connection).request.timeout_seconds == QA_FALLBACK_TIMEOUT_SECONDS
+    posts = _counting_posts(lab)
+    lab.silent.add((0, 1))
+    lab.tick()
+
+    assert {expires for _, _, expires in lab.storage.signed} == {QA_FALLBACK_TIMEOUT_SECONDS}
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    _run_out_the_budget(lab, job_id, started, QA_FALLBACK_TIMEOUT_SECONDS, posts)
+
+
+@pytest.mark.parametrize("stored", [10, "bad"])
+@pytest.mark.parametrize("sweep_first", [True, False])
+def test_a_budget_corrupted_after_launch_never_expires_the_job_early(
+    tmp_path: Path, stored: object, sweep_first: bool
+) -> None:
+    lab = Lab(tmp_path, lanes=1, gate="block", timeout_minutes=30)
+    job_id = lab.enqueue(ids=1, timeout_seconds=1800)
+    lab.silent.add((0, 1))
+    lab.tick()
+    assert len(lab.launched()) == 1
+    [(started,)] = lab.run.rows("SELECT started_at FROM qa_lanes")
+    with lab.run.queue.connect() as connection:
+        connection.execute("UPDATE jobs SET timeout_seconds = ? WHERE id = ?", (stored, job_id))
+
+    lab.worker = lab.new_worker()
+    posts = _counting_posts(lab)
+    lab.run.now[0] = started + 60
+    if sweep_first:
+        lab.run.dispatcher.reconcile_jobs()
+    lab.worker.tick()
+    lab.run.dispatcher.reconcile_jobs()
+    assert lab.run.rows("SELECT state FROM jobs WHERE id = ?", job_id) == [("running",)]
+    assert [row[3] for row in lab.lanes()] == ["running"]
+    assert lab.posted == {}
+    _run_out_the_budget(lab, job_id, started, QA_FALLBACK_TIMEOUT_SECONDS, posts)
 
 
 def test_wrong_checkpoint_is_refused_not_counted_as_a_verdict(tmp_path: Path) -> None:

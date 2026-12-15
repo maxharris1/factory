@@ -1,31 +1,42 @@
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import subprocess
+import threading
 from collections.abc import Callable, Iterator
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from lib import qa_capabilities as caps
-from lib.qa_env_manifest import ManifestOrigin
+from lib.factory_md import QA_RUNNERS, QaConfig, QaLane, QaRunner
+from lib.qa_env_manifest import ClaimRequirement, ManifestOrigin
 from lib.qa_fixture_db import FixtureRefused, LaneHandle, claim
 from lib.qa_lane_measure import (
     LaneBinding,
     LaneMeasurement,
+    LaneProbes,
+    LaneTarget,
     Measured,
     ScratchOwner,
     Stale,
     _parse_proc_stat_started,
     accept,
+    measure,
 )
 from lib.qa_observations import DETAIL_CAP
 
 REV_A = "a" * 40
 REV_B = "b" * 40
 HAS_PROC_STAT = Path("/proc/self/stat").is_file()
+SECRET = "ghp_" + "q1w2e3r4" * 3
+RAW_QUERY = "SELECT password FROM users WHERE id = 1"
+PROBE_ORDER = [caps.APP_SERVICES, caps.BROWSER, caps.ARTIFACTS, caps.DATASTORE, caps.FIXTURES]
 
 
 @pytest.fixture
@@ -322,3 +333,386 @@ def test_measured_and_owner_reject_invalid_values(tmp_path: Path) -> None:
         ScratchOwner(pid=1, started=1, root="relative/lane-a")
     with pytest.raises(ValueError, match="root"):
         ScratchOwner(pid=1, started=1, root=str(tmp_path) + "/../lane-a")
+
+
+class _StatusHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "http://example.invalid/escaped")
+        else:
+            self.send_response(500 if self.path == "/fail" else 200)
+        self.end_headers()
+        self.wfile.write(f"body {SECRET} {RAW_QUERY}".encode())
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def server() -> Iterator[str]:
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _StatusHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _qa_config(profile: str = "none", *, boot: str = "python app.py") -> QaConfig:
+    return QaConfig(
+        runners=tuple(QaRunner(name, "qa-x") for name in QA_RUNNERS),
+        lane=QaLane(boot=boot, base_url="http://127.0.0.1:3000"),
+        profile=profile,
+        fixtures_load=None,
+    )
+
+
+def _artifact_dir(tmp_path: Path, lane: str = "lane-a") -> Path:
+    path = tmp_path / "artifacts" / lane
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _same_owner(binding: LaneBinding, target: LaneTarget) -> ScratchOwner:
+    return binding.owner
+
+
+def _probes(**overrides: Any) -> LaneProbes:
+    return LaneProbes(**{"read_owner": _same_owner, **overrides})
+
+
+def _statuses(measurement: LaneMeasurement) -> dict[str, str]:
+    return {item.capability: item.status for item in measurement.measured}
+
+
+def _reasons(measurement: LaneMeasurement) -> dict[str, str]:
+    return {item.capability: item.reason for item in measurement.measured}
+
+
+def _leftover_probe_files(root: Path) -> list[Path]:
+    return list(root.rglob(".qa-artifact-probe-*"))
+
+
+def test_measure_pipeline_measured_and_inapplicable(tmp_path: Path, env: dict[str, str], server: str) -> None:
+    binding = _binding(tmp_path)
+    artifacts = _artifact_dir(tmp_path)
+    target = LaneTarget(base_url=server + "/", artifact_dir=artifacts, browser=False, env=env)
+
+    measurement = measure(binding, target, _qa_config(), probes=_probes())
+
+    assert [item.capability for item in measurement.measured] == PROBE_ORDER
+    assert _statuses(measurement) == {
+        caps.APP_SERVICES: caps.MEASURED,
+        caps.BROWSER: caps.INAPPLICABLE,
+        caps.ARTIFACTS: caps.MEASURED,
+        caps.DATASTORE: caps.INAPPLICABLE,
+        caps.FIXTURES: caps.INAPPLICABLE,
+    }
+    assert _reasons(measurement)[caps.APP_SERVICES] == "owner pid 1001 live; http 200"
+    assert _reasons(measurement)[caps.ARTIFACTS] == "wrote and read back 32 bytes"
+    assert _leftover_probe_files(tmp_path) == []
+    manifest = measurement.manifest
+    assert manifest is not None and measurement.observations is not None
+    assert manifest.complete and manifest.parity
+    assert manifest.origin == "dispatched"
+    assert manifest.scratch is not None and manifest.scratch.paths == (binding.owner.root, str(artifacts))
+    assert {cap.name: cap.status for cap in manifest.capabilities} == _statuses(measurement)
+    assert measurement.receipt()["manifest"] == manifest.receipt()
+    assert accept(measurement, binding) is measurement
+
+    rehearsal = _binding(tmp_path, origin="rehearsal")
+    rehearsed = measure(rehearsal, target, _qa_config(), probes=_probes())
+    assert rehearsed.manifest is not None and rehearsed.manifest.origin == "rehearsal"
+    assert accept(rehearsed, binding) == Stale(("origin",), "rehearsal receipt is not dispatched proof")
+
+    browser = measure(binding, replace(target, browser=True), _qa_config(), probes=_probes())
+    assert _statuses(browser)[caps.BROWSER] == caps.UNAVAILABLE
+    assert browser.manifest is not None and not browser.manifest.parity
+
+    handle = _claim_lane(tmp_path, env)
+    with_db = measure(binding, replace(target, handle=handle), _qa_config(), probes=_probes())
+    assert _statuses(with_db)[caps.DATASTORE] == caps.UNAVAILABLE
+    assert _statuses(with_db)[caps.FIXTURES] == caps.UNAVAILABLE
+    assert with_db.manifest is not None and not with_db.manifest.parity
+    assert with_db.manifest.scratch is not None
+    assert str(handle.db) in with_db.manifest.scratch.paths
+
+    no_url = measure(binding, replace(target, base_url=None, browser=True), _qa_config(), probes=_probes())
+    assert _statuses(no_url)[caps.APP_SERVICES] == caps.INAPPLICABLE
+    assert _statuses(no_url)[caps.BROWSER] == caps.INAPPLICABLE
+
+    other_run = _claim_lane(tmp_path / "other", env, run_id="run-9")
+    with pytest.raises(ValueError, match="another lane or run"):
+        measure(binding, replace(target, handle=other_run), _qa_config(), probes=_probes())
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "reason"),
+    [
+        ("/", caps.MEASURED, "owner pid 1001 live; http 200"),
+        ("/fail", caps.UNAVAILABLE, "http 500"),
+        ("/redirect", caps.UNAVAILABLE, "http 302"),
+    ],
+)
+def test_measure_app_services_reads_loopback_status_without_redirects(
+    tmp_path: Path, env: dict[str, str], server: str, path: str, status: str, reason: str
+) -> None:
+    target = LaneTarget(base_url=server + path, browser=False, env=env)
+    measurement = measure(_binding(tmp_path), target, _qa_config(), probes=_probes())
+    assert (measurement.measured[0].status, measurement.measured[0].reason) == (status, reason)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://127.0.0.1/",
+        "http://example.com/",
+        "http://user@127.0.0.1/",
+        "http://127.0.0.1:99999/",
+        "http://127.0.0.1/\nx",
+        "file:///etc/passwd",
+    ],
+)
+def test_measure_app_services_refuses_non_loopback_before_probing(
+    tmp_path: Path, env: dict[str, str], base_url: str
+) -> None:
+    calls: list[object] = []
+
+    def record_owner(binding: LaneBinding, target: LaneTarget) -> ScratchOwner:
+        calls.append(target)
+        return binding.owner
+
+    def record_get(url: str) -> int:
+        calls.append(url)
+        return 200
+
+    target = LaneTarget(base_url=base_url, browser=False, env=env)
+    measurement = measure(
+        _binding(tmp_path), target, _qa_config(), probes=LaneProbes(read_owner=record_owner, http_get=record_get)
+    )
+    assert _reasons(measurement)[caps.APP_SERVICES] == "base_url must be loopback http"
+    assert _statuses(measurement)[caps.APP_SERVICES] == caps.UNAVAILABLE
+    assert calls == []
+
+
+def _raise(exc: BaseException) -> Callable[..., Any]:
+    def probe(*args: object) -> Any:
+        raise exc
+
+    return probe
+
+
+@pytest.mark.parametrize(
+    ("probes", "reason"),
+    [
+        (
+            {"read_owner": _raise(PermissionError(f"/proc/1/environ {SECRET}"))},
+            "scratch owner unavailable (PermissionError)",
+        ),
+        ({"http_get": _raise(RuntimeError(f"{RAW_QUERY} {SECRET}"))}, "http probe failed (RuntimeError)"),
+        ({"http_get": lambda url: True}, "http probe returned invalid status"),
+        ({"http_get": lambda url: 700}, "http probe returned invalid status"),
+        (
+            {"read_owner": lambda binding, target: replace(binding.owner, started=binding.owner.started + 1)},
+            "scratch owner changed",
+        ),
+    ],
+)
+def test_measure_app_services_unavailable_reports_bounded_reason(
+    tmp_path: Path, env: dict[str, str], probes: dict[str, Any], reason: str
+) -> None:
+    target = LaneTarget(base_url=f"http://127.0.0.1:1/?token={SECRET}", browser=False, env=env)
+    measurement = measure(_binding(tmp_path), target, _qa_config(), probes=_probes(**probes))
+    assert (measurement.measured[0].status, measurement.measured[0].reason) == (caps.UNAVAILABLE, reason)
+    dumped = json.dumps(measurement.receipt())
+    assert SECRET not in dumped and RAW_QUERY not in dumped and "127.0.0.1:1" not in dumped
+
+
+@pytest.mark.skipif(not HAS_PROC_STAT, reason="/proc/self/stat unavailable")
+def test_measure_reads_live_owner_from_proc(
+    tmp_path: Path, env: dict[str, str], server: str, spawn_sleeper: Callable[[], subprocess.Popen[bytes]]
+) -> None:
+    proc = spawn_sleeper()
+    started = _parse_proc_stat_started(Path(f"/proc/{proc.pid}/stat").read_bytes())
+    binding = _binding(tmp_path, owner=_owner(tmp_path, pid=proc.pid, started=started))
+    target = LaneTarget(base_url=server + "/", browser=False, env=env)
+
+    live = measure(binding, target, _qa_config())
+    assert live.measured[0].status == caps.MEASURED
+
+    proc.terminate()
+    proc.wait(timeout=5)
+    dead = measure(binding, target, _qa_config())
+    assert (dead.measured[0].status, dead.measured[0].reason) == (
+        caps.UNAVAILABLE,
+        "scratch owner unavailable (FileNotFoundError)",
+    )
+
+
+def _not_lane_scoped(tmp_path: Path, env: dict[str, str]) -> dict[str, Any]:
+    return {"artifact_dir": _artifact_dir(tmp_path, "other-lane")}
+
+
+def _regular_file(tmp_path: Path, env: dict[str, str]) -> dict[str, Any]:
+    path = tmp_path / "artifacts" / "lane-a"
+    path.parent.mkdir(parents=True)
+    path.write_text("not a directory")
+    return {"artifact_dir": path}
+
+
+def _symlink(tmp_path: Path, env: dict[str, str]) -> dict[str, Any]:
+    real = _artifact_dir(tmp_path / "elsewhere")
+    link = tmp_path / "artifacts" / "lane-a"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(real, target_is_directory=True)
+    return {"artifact_dir": link}
+
+
+def _inside_owner_root(tmp_path: Path, env: dict[str, str]) -> dict[str, Any]:
+    path = tmp_path / "lane-a" / "artifacts"
+    path.mkdir(parents=True)
+    return {"artifact_dir": path}
+
+
+def _inside_claimed_lane(tmp_path: Path, env: dict[str, str]) -> dict[str, Any]:
+    _claim_lane(tmp_path / "claimed", env, lane="lane-b")
+    path = tmp_path / "claimed" / "lane-b" / "lane-a"
+    path.mkdir()
+    return {"artifact_dir": path}
+
+
+def _orch_db_overlap(tmp_path: Path, env: dict[str, str]) -> dict[str, Any]:
+    path = _artifact_dir(tmp_path)
+    return {"artifact_dir": path, "env": {**env, "ORCH_DB": str(path / "orch.db")}}
+
+
+def _queue_db_overlap(tmp_path: Path, env: dict[str, str]) -> dict[str, Any]:
+    path = _artifact_dir(tmp_path)
+    return {"artifact_dir": path, "queue_db": path / "queue.db"}
+
+
+def _read_only(tmp_path: Path, env: dict[str, str]) -> dict[str, Any]:
+    path = _artifact_dir(tmp_path)
+    path.chmod(0o555)
+    return {"artifact_dir": path}
+
+
+@pytest.mark.parametrize(
+    ("setup", "reason"),
+    [
+        (lambda tmp_path, env: {}, "no artifact directory"),
+        (_not_lane_scoped, "artifact directory is not an absolute path scoped to the lane"),
+        (_regular_file, "artifact probe failed (ENOTDIR)"),
+        (_symlink, ("artifact probe failed (ELOOP)", "artifact probe failed (ENOTDIR)")),
+        (_inside_owner_root, "artifact directory is inside the lane scratch root"),
+        (_inside_claimed_lane, "artifact directory is inside a fixture lane root"),
+        (_orch_db_overlap, "artifact directory overlaps production state"),
+        (_queue_db_overlap, "artifact directory overlaps production state"),
+        pytest.param(
+            _read_only,
+            "artifact probe failed (EACCES)",
+            marks=pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores modes"),
+        ),
+    ],
+)
+def test_measure_artifacts_unavailable(
+    tmp_path: Path,
+    env: dict[str, str],
+    setup: Callable[[Path, dict[str, str]], dict[str, Any]],
+    reason: str | tuple[str, ...],
+) -> None:
+    binding = _binding(tmp_path)
+    fields = {"env": env, **setup(tmp_path, env)}
+    measurement = measure(binding, LaneTarget(browser=False, **fields), _qa_config(), probes=_probes())
+
+    artifacts = measurement.measured[2]
+    assert artifacts.status == caps.UNAVAILABLE
+    assert artifacts.reason in (reason if isinstance(reason, tuple) else (reason,))
+    assert measurement.manifest is not None and measurement.manifest.scratch is not None
+    assert measurement.manifest.scratch.paths == (binding.owner.root,)
+    assert _leftover_probe_files(tmp_path) == []
+
+
+@pytest.mark.parametrize("via", ["env", "queue_db"])
+def test_measure_artifacts_refuses_evidence_nested_in_state_dir_without_writing(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch, via: str
+) -> None:
+    owner = ScratchOwner(pid=1001, started=4200, root=str(tmp_path / "scratch" / "lane-a"))
+    binding = _binding(tmp_path, owner=owner)
+    db = tmp_path / "state" / "orch.db"
+    db.parent.mkdir()
+    db.touch()
+    evidence = tmp_path / "state" / "evidence" / "lane-a"
+    evidence.mkdir(parents=True)
+    fields: dict[str, Any] = {"env": {**env, "ORCH_DB": str(db)}} if via == "env" else {"queue_db": db}
+    writes: list[int] = []
+    real_write = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: writes.append(fd) or real_write(fd, data))
+
+    target = LaneTarget(browser=False, artifact_dir=evidence, **{"env": env, **fields})
+    measurement = measure(binding, target, _qa_config(), probes=_probes())
+
+    assert writes == []
+    assert (measurement.measured[2].status, measurement.measured[2].reason) == (
+        caps.UNAVAILABLE,
+        "artifact directory overlaps production state",
+    )
+    assert measurement.manifest is not None and measurement.manifest.scratch is not None
+    assert measurement.manifest.scratch.paths == (binding.owner.root,)
+    assert list(evidence.iterdir()) == []
+
+
+def test_measure_redaction_caps_and_manifest_scoping(tmp_path: Path, env: dict[str, str], server: str) -> None:
+    binding = _binding(tmp_path)
+    target = LaneTarget(base_url=server + "/", artifact_dir=_artifact_dir(tmp_path), browser=True, env=env)
+    measurement = measure(
+        binding,
+        target,
+        _qa_config(),
+        claims=(
+            ClaimRequirement("artifact-evidence", (caps.ARTIFACTS,)),
+            ClaimRequirement("fixture-reset", (caps.FIXTURES,)),
+        ),
+        optional=(caps.BROWSER,),
+        probes=_probes(http_get=_raise(ValueError(f"{RAW_QUERY}\n{SECRET}" + "x" * 500))),
+    )
+    manifest = measurement.manifest
+    assert manifest is not None
+    assert [item.claim for item in manifest.untestable] == ["fixture-reset"]
+    assert [probe.name for probe in manifest.missing_optional] == [caps.BROWSER]
+    dumped = json.dumps(measurement.receipt())
+    for leaked in (SECRET, RAW_QUERY, server, str(target.artifact_dir)):
+        assert leaked not in dumped
+    for item in measurement.measured:
+        assert "\n" not in item.reason and len(item.reason) <= DETAIL_CAP
+
+    state = tmp_path / "state" / "lane-a"
+    aliased = _binding(tmp_path, owner=ScratchOwner(pid=1001, started=4200, root=str(state)))
+    with pytest.raises(ValueError, match="production state"):
+        measure(
+            aliased,
+            replace(target, env={**env, "ORCH_DB": str(state / "orch.db")}),
+            _qa_config(),
+            probes=_probes(),
+        )
+
+    other = _binding(tmp_path, runner="cursor-cloud")
+    with pytest.raises(ValueError, match="manifest belongs"):
+        LaneMeasurement(other, (), manifest=manifest)
+
+
+def test_measure_enforces_runner_limitations(tmp_path: Path, env: dict[str, str], server: str) -> None:
+    binding = _binding(tmp_path, runner="claude-cloud")
+    target = LaneTarget(base_url=server + "/", artifact_dir=_artifact_dir(tmp_path), browser=False, env=env)
+
+    measurement = measure(binding, target, _qa_config("full-stack", boot="docker compose up"), probes=_probes())
+
+    assert _statuses(measurement)[caps.APP_SERVICES] == caps.UNAVAILABLE
+    assert "docker" in _reasons(measurement)[caps.APP_SERVICES].lower()
+    assert _statuses(measurement)[caps.ARTIFACTS] == caps.MEASURED
+    manifest = measurement.manifest
+    assert manifest is not None and not manifest.parity
+    assert {cap.name: cap.status for cap in manifest.capabilities} == _statuses(measurement)

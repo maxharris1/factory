@@ -277,8 +277,9 @@ every <, > and & is written as a JSON escape:
                runs cancelled job-failed or job-cancelled, which can park QA
     knowledge: per-job supplied knowledge from lib/dashboard_knowledge.py:
                {jobs: [{job, action, state, reason, fallback, omitted,
-               withheld, foreign, more, facts: [{ref, reason, snippet, links,
-               more_links}]}], more}
+               withheld, foreign, more, facts: [{ref, kind, reason, snippet,
+               links, more_links, status, superseded_by, provenance,
+               correct}]}], more}
 
 Knowledge (#4963): each ticket record carries bounded, project-scoped,
 redacted supplied knowledge for up to the 10 newest jobs (`more` counts the
@@ -292,7 +293,26 @@ and `state` is `available`, `none` (null packet), or `unavailable` with
 GitHub URLs publish as `{repo, path}`, foreign anchors and foreign GitHub
 URLs are dropped (foreign anchor facts counted in `foreign`), other URLs
 render via `redact`, and cross-project refs in snippets become
-`[other project]`. Old-snapshot contract: a tickets.json record with no
+`[other project]`.
+
+Each fact explains itself (#5678). `kind` is `guidance` (a repo anchor) or
+`claim`. A guidance fact is `current`, its `provenance` is the anchor and its
+`correct` is `{via: "pull-request", repo, path, line}`. A claim fact is
+resolved read-only by the resolver `orch knowledge inspect` runs, in the
+claim's own scope and repository binding at the snapshot time: `status` is
+`current`, `historical` (superseded, also by a successor's incoming link;
+`superseded_by` is the successor's `{kind, id_hash}`), `expired`,
+`conflicting`, `overridden`, `revoked`, or `unknown` (no row, unreadable row
+or unresolvable scope; null `provenance` when the row is unreadable).
+Personal, owner-bound and other-project claims are dropped and counted in
+`foreign`. `provenance` is `{kind, claim_key, scope, authority, source: {kind,
+ref, recorded_at}, revision: {version, git_sha, ref}, evidence: [{kind,
+locator}], more_evidence}` with up to 4 same-project evidence items; a locator
+no URL parser reads publishes as `[unreadable link]`. Only a `current` claim
+carries `correct`: `{via: "orch knowledge", inspect: argv, then: ["challenge",
+"supersede"]}`, where `inspect` is the `orch knowledge inspect --repo` call
+that shows the claim to an authorized `--caller`, and its fingerprint for the
+edit. Old-snapshot contract: a tickets.json record with no
 `knowledge` key means unavailable.
 
 A key is the stored repo and ticket id, redacted but not cut short, so it
@@ -460,7 +480,7 @@ from lib.project_rules import read_rows as read_project_rules
 from lib.qa_cloud import SCENARIO_RESULTS, qa_id
 from lib.queue import (
     ACTIONS, HARNESS_ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, STOPPED_BY_APPROVER, PriorityMark,
-    passed_head, priority_marks,
+    passed_head, priority_marks, stored_timeout,
 )
 from lib.role_router import ORCHESTRATOR_BOT, ROOT, ROUTING_PATH, role_matrix
 from lib.schema import TICKETS
@@ -900,6 +920,7 @@ def collect_snapshot(
             orch,
             registry=project_registry,
             actions=ACTIONS,
+            now=now,
         )
         connection.execute("COMMIT")
     except sqlite3.Error as exc:
@@ -3003,7 +3024,7 @@ def _read_db(
                 "action": _enum(row["action"], ACTIONS),
                 "recipient": _enum(row["recipient"], RECIPIENTS),
             }
-            timeout = int(row["timeout_seconds"])
+            timeout = stored_timeout(row["action"], row["timeout_seconds"])
             job_state: str | None = None
             cause: str | None = None
             if row["state"] == "running":
@@ -3479,11 +3500,16 @@ def _read_db(
     budget = {"deferrals": 0, "exhausted": 0, "rate_limited": 0}
     if "poll_deferrals" in tables:
         row = connection.execute(
-            "SELECT count(*) AS n FROM poll_deferrals "
-            f"WHERE {epoch.sql('recorded_at')} >= ? AND detail LIKE '%Linear poll budget%'",
+            f"""
+            SELECT
+              COALESCE(SUM(detail LIKE '%Linear poll budget%'), 0) AS deferrals,
+              COALESCE(SUM(detail LIKE '%Linear rate-limit backoff%'), 0) AS rate_limited
+            FROM poll_deferrals WHERE {epoch.sql('recorded_at')} >= ?
+            """,
             (now - 3600,),
         ).fetchone()
-        budget["deferrals"] = int(row["n"])
+        budget["deferrals"] = int(row["deferrals"])
+        budget["rate_limited"] = int(row["rate_limited"])
     if "poll_errors" in tables:
         row = connection.execute(
             f"""
@@ -3499,7 +3525,7 @@ def _read_db(
             (now - 3600,),
         ).fetchone()
         budget["exhausted"] = int(row["exhausted"])
-        budget["rate_limited"] = int(row["rate_limited"])
+        budget["rate_limited"] += int(row["rate_limited"])
     if budget["rate_limited"]:
         budget_state = "rate_limited"
     elif budget["exhausted"]:

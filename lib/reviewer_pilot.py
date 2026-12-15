@@ -10,17 +10,19 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from contextlib import closing
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, TypeVar
 
-from lib import epoch, eval_corpus, eval_route_trace, harnesses, review_cohort, review_worker
+from lib import epoch, eval_corpus, eval_route_outcomes, eval_route_trace, harnesses, review_cohort, review_worker
+from lib import review_disposition as disposition
 from lib.eval_review_inputs import Challenger, ReviewCandidate
 from lib.experiment_shadow import ShadowOutcome
 from lib.experiment_spec import (
     UNPINNED_VERSION_TOKENS, AssignmentSubject, ExperimentSpec, TrialLimits, _hash_unit_interval, allocation_key_for,
 )
+from lib.review_calibration import APPROVE, BLOCK, VERDICTS
 from lib.reviewer_trial import Assessment, ReviewAdapter, ReviewerTrial, ReviewRequest, _valid_cost
 from lib.schema import MODEL_TOKEN
 
@@ -39,9 +41,20 @@ def _worker_prompt_sha256() -> str:
     return hashlib.sha256(_canonical(prompt)).hexdigest()
 
 
+def _write_private(directory: Path, files: dict[str, bytes]) -> None:
+    directory.mkdir(mode=0o700)
+    for name, data in files.items():
+        fd = os.open(directory / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
 @dataclass(frozen=True)
 class PilotPlan:
     canonical: bytes
+    primary_by_case: dict[str, tuple[str, str]] = field(repr=False, compare=False)
 
     @property
     def sha256(self) -> str:
@@ -51,13 +64,7 @@ class PilotPlan:
         return _canonical({**json.loads(self.canonical), "plan_sha256": self.sha256}) + b"\n"
 
     def pin(self, directory: Path) -> None:
-        directory.mkdir(mode=0o700)
-        for name, data in (("plan.json", self._artifact()), ("ledger.jsonl", self.ledger_header())):
-            fd = os.open(directory / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
+        _write_private(directory, {"plan.json": self._artifact(), "ledger.jsonl": self.ledger_header()})
 
     def ledger_header(self) -> bytes:
         return _canonical({"event": "pin", "plan_sha256": self.sha256}) + b"\n"
@@ -169,6 +176,10 @@ def preview(
     summary = cohort.summary()
     cases = summary["cases"]
     primaries = _primaries(db, spec.project)
+    primary_by_case = {
+        pin.case_id: (pin.work.partition("#")[2], primaries[pin.work])
+        for pin in cohort.pins if pin.work in primaries
+    }
     bindings = {}
     for row, pin in zip(cases, cohort.pins, strict=True):
         bucket = _hash_unit_interval(shadow.experiment_id, rule.salt, "sample", pin.allocation_key)
@@ -190,7 +201,7 @@ def preview(
         "max_cost_usd": max_cost_usd, "window": {"since": since, "until": until},
         "cohort_sha256": summary["cohort_sha256"], "history_sha256": cohort.history_sha256,
         "cases": cases, "bindings": bindings, "exclusions": [asdict(row) for row in cohort.sample.excluded],
-    }))
+    }), primary_by_case)
 
 
 class PilotLedger:
@@ -210,7 +221,8 @@ class PilotLedger:
         self.spent = Decimal(0)
         self.stopped = False
         self.first_reservation: float | None = None
-        self.seen: set[str] = set()
+        self.reserved_at: dict[str, float] = {}
+        self.recorded: dict[str, dict] = {}
         self.units: set[str] = set()
         self.pending: set[str] = set()
         self.counts: Counter[str] = Counter()
@@ -229,9 +241,9 @@ class PilotLedger:
             raise ValueError("ledger continued after stop")
         if event == "reserve":
             unit = entry["allocation_sha256"]
-            if unit != self.bindings[case]["allocation_sha256"] or case in self.seen or unit in self.units:
+            if unit != self.bindings[case]["allocation_sha256"] or case in self.reserved_at or unit in self.units:
                 raise ValueError("invalid reservation")
-            self.seen.add(case)
+            self.reserved_at[case] = entry["at"]
             self.units.add(unit)
             self.pending.add(case)
             self.first_reservation = self.first_reservation or entry["at"]
@@ -250,6 +262,11 @@ class PilotLedger:
         self.spent += charge - self.ceiling
         self.stopped = event == "stop" or self.spent > self.budget or charge > self.ceiling
         self.counts[entry["status"]] += 1
+        if event == "settle" and entry["status"] == "recorded":
+            record = entry["record"]
+            if not isinstance(record, dict) or record.get("case_id") != case or record.get("verdict") not in VERDICTS:
+                raise ValueError("invalid settled review")
+            self.recorded[case] = record
 
     def append(self, event: str, case_id: str, **fields) -> None:
         entry = {"event": event, "case_id": case_id, **fields}
@@ -262,7 +279,7 @@ class PilotLedger:
         limits = self.limits
         if self.stopped:
             return "trial_stopped"
-        if case_id in self.seen or self.bindings[case_id]["allocation_sha256"] in self.units:
+        if case_id in self.reserved_at or self.bindings[case_id]["allocation_sha256"] in self.units:
             return "duplicate_case"
         if self.spent + self.ceiling > self.budget:
             return "budget_exhausted:max_budget_usd"
@@ -375,3 +392,211 @@ def _review(
     if outcome.record:
         cost = outcome.record["cost_usd"]
     return outcome, cost, "worker_still_running" if active else breach
+
+
+def _judgments(rows: Sequence[dict], plan: PilotPlan, excluded: dict[str, str]) -> dict[str, dict]:
+    fields = {"case_id", "family", "blinded", "verdict", "disposition", "material_miss"}
+    labels = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("case_id"), str):
+            raise ValueError("expected a judgment keyed by opaque case id")
+        case_id = row["case_id"]
+        if case_id not in plan.primary_by_case:
+            excluded.setdefault(case_id, "outside-cohort")
+            continue
+        if case_id in labels:
+            raise ValueError("duplicate judgment")
+        if set(row) != fields or row["blinded"] is not True or row["family"] != "xai":
+            raise ValueError("expected a blinded judgment independent of Gemini, Claude and Codex")
+        if row["verdict"] not in (APPROVE, BLOCK) or not isinstance(row["material_miss"], bool):
+            raise ValueError("invalid judgment verdict or material miss")
+        labels[case_id] = row
+    return labels
+
+
+def _check_disposition(row: dict, primary: str | None) -> None:
+    allowed = {
+        (APPROVE, APPROVE): (disposition.CORRECT, disposition.JUSTIFIED_DEFERRAL),
+        (APPROVE, BLOCK): (disposition.FALSE_APPROVAL, disposition.INCORRECT_DEFERRAL),
+        (BLOCK, APPROVE): (disposition.FALSE_BLOCK,),
+        (BLOCK, BLOCK): (disposition.CORRECT,),
+    }
+    result = row["disposition"]
+    if result not in allowed.get((primary, row["verdict"]), ()) or (
+        result == disposition.FALSE_APPROVAL and not row["material_miss"]
+    ):
+        raise ValueError("inconsistent judgment disposition")
+
+
+def _delivery(row: dict, cutoff: float) -> dict:
+    shipped = epoch.cell(row.get("shipped_at"))
+    if shipped is None:
+        return {**row, "mature": False}
+    observed = eval_route_outcomes._opt_non_negative_float(row.get("observed_seconds"), "observed_seconds")
+    if observed is None:
+        return row
+    return {**row, "observed_seconds": min(observed, max(0, cutoff - shipped))}
+
+
+def _outcome_rows(
+    spec: TrialSpec, plan: PilotPlan, outcomes: dict, excluded: dict[str, str],
+) -> tuple[dict[str, list[dict]], dict[str, dict]]:
+    shadow = spec.shadow
+    assert shadow is not None
+
+    def eligible(row: dict) -> str | None:
+        if not isinstance(row, dict) or not row.get("project") or "work_key" not in row:
+            raise ValueError("expected an outcome keyed by project and work_key")
+        case_id = review_cohort._case_id(shadow, f'{row["project"]}#{row["work_key"]}')
+        supplied = row.get("case_id", case_id)
+        if not isinstance(supplied, str):
+            raise ValueError("expected an opaque case id")
+        if supplied not in plan.primary_by_case:
+            excluded.setdefault(supplied, "outside-cohort")
+            return None
+        if supplied != case_id:
+            raise ValueError("outcome case id does not match work key")
+        return case_id
+
+    if not isinstance(outcomes, dict) or not isinstance(outcomes.get("rows"), list):
+        raise ValueError("expected route outcome rows")
+    by_case = defaultdict(list)
+    for row in outcomes["rows"]:
+        case_id = eligible(row)
+        scope = (row.get("role"), row.get("risk"), row.get("task_class", row.get("work_type")))
+        if case_id and scope == (spec.role, spec.risk, spec.work_type):
+            by_case[case_id].append(_delivery(row, spec.cutoff) if row.get("post_ship_source") else row)
+
+    records = outcomes.get("post_ship", [])
+    if isinstance(records, dict):
+        records = records.get("records")
+    if not isinstance(records, list):
+        raise ValueError("expected post_ship records")
+    delivery = {}
+    for row in records:
+        case_id = eligible(row)
+        if case_id:
+            if case_id in delivery:
+                raise ValueError("duplicate post_ship record")
+            delivery[case_id] = _delivery(row, spec.cutoff)
+    return by_case, delivery
+
+
+def _intake(spec: TrialSpec, work: str, route: str, rows: list[dict]) -> dict | None:
+    first = [r for r in rows if r.get("attempt", 1) == 1]
+    assigned = [r["assigned_route"] for r in first if r.get("assigned_route")]
+    if not assigned:
+        return None
+    if any(name != route for name in assigned):
+        raise ValueError("assignment differs from production primary")
+    intake = {
+        "project": spec.project, "role": spec.role, "risk": spec.risk, "task_class": spec.work_type,
+        "work_key": work, "builder_family": "google", "route": route,
+    }
+    for key in ("model_version", "prompt_version"):
+        versions = {r[key] for r in first if isinstance(r.get(key), str)}
+        if len(versions) > 1:
+            raise ValueError(f"conflicting first-review {key}")
+        intake[key] = next(iter(versions), None)
+    return intake
+
+
+def _first_review(rows: list[dict], route: str) -> tuple[str | None, float | None]:
+    first = [r for r in rows if r.get("first_review_verdict") is not None]
+    if not first:
+        return None, None
+    if len(first) != 1 or first[0].get("executed_route") != route:
+        raise ValueError("ambiguous or mismatched first review")
+    verdict = eval_route_outcomes._norm_verdict(first[0]["first_review_verdict"])
+    return {None: None, "approve": APPROVE, "revise": BLOCK}[verdict], first[0].get("cost_usd")
+
+
+def _pair(
+    spec: TrialSpec, case: dict, ledger: PilotLedger, primary: str, cost: float | None, routes: dict[str, str],
+) -> dict:
+    case_id = case["case_id"]
+    record = ledger.recorded[case_id]
+    harness = ledger.bindings[case_id]["primary_harness"]
+    secondary = "claude" if harness == "codex" else "codex"
+    as_of = epoch.cell(record.get("as_of"))
+    if (as_of is None or record.get("input_sha256") != case["input_sha256"]
+            or record.get("harness") != secondary or f'{secondary}/{record.get("model_id")}' != routes[secondary]):
+        raise ValueError("secondary review differs from pinned case or route")
+    start = max(as_of, ledger.reserved_at[case_id])
+    common = {"project": spec.project, "work_type": spec.work_type, "work_id": case_id,
+              "observed_hours": max(0, spec.cutoff - start) / 3600}
+
+    def arm(route: str, verdict: str, cost: float | None) -> dict:
+        return {**common, "route": route, "outcomes": {
+            "first_review_approval_rate": int(verdict == APPROVE), "cost_usd": cost,
+        }}
+
+    return {
+        "id": case_id,
+        "baseline": arm(routes[harness], primary, cost),
+        "treatment": arm(routes[secondary], record["verdict"], record.get("cost_usd")),
+    }
+
+
+def export(
+    spec: TrialSpec, *, plan: PilotPlan, directory: Path, outcomes: dict, judgments: Sequence[dict], output: Path,
+) -> dict:
+    pinned = json.loads(plan.canonical)
+    shadow = spec.shadow
+    if (shadow is None or _report_spec(spec) != pinned["spec"]
+            or (directory / "plan.json").read_bytes() != plan._artifact()):
+        raise PermissionError("pilot plan changed")
+    fd = os.open(directory / "ledger.jsonl", os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        ledger = PilotLedger(stream, plan, shadow.limits)
+    if ledger.stopped:
+        raise ValueError("pilot stopped after safety breach")
+
+    excluded = {row["case_id"]: row["reason"] for row in pinned["exclusions"]}
+    by_case, delivery = _outcome_rows(spec, plan, outcomes, excluded)
+    labels = _judgments(judgments, plan, excluded)
+    coverage = {group: {"required": 0, "judged": 0} for group in ("disagreements", "agreements")}
+    evidence = {
+        "plan_sha256": plan.sha256, "intake": [], "rows": [], "post_ship": [], "judgments": [],
+        "shadow_pairs": [], "required_judgments": [], "coverage": coverage,
+    }
+    routes = {r.route.split("/")[0]: r.route for r in spec.routes}
+    rule = shadow.sample_rule
+    for case in pinned["cases"]:
+        case_id = case["case_id"]
+        if case_id not in plan.primary_by_case:
+            excluded[case_id] = "unknown_primary"
+            continue
+        work, harness = plan.primary_by_case[case_id]
+        route = routes[harness]
+        rows = by_case[case_id]
+        primary, cost = _first_review(rows, route)
+        label = labels.get(case_id)
+        if label:
+            _check_disposition(label, primary)
+        if case_id in ledger.recorded and primary:
+            evidence["shadow_pairs"].append(_pair(spec, case, ledger, primary, cost, routes))
+            agrees = ledger.recorded[case_id]["verdict"] == primary
+            bucket = _hash_unit_interval(shadow.experiment_id, rule.salt, "sample-agreement", case_id)
+            if not agrees or bucket < rule.sample_rate:
+                evidence["required_judgments"].append(case_id)
+                counts = coverage["agreements" if agrees else "disagreements"]
+                counts["required"] += 1
+                counts["judged"] += int(label is not None)
+
+        intake = _intake(spec, work, route, rows)
+        if intake is None:
+            continue
+        evidence["intake"].append(intake)
+        evidence["rows"].extend(rows)
+        if case_id in delivery:
+            evidence["post_ship"].append(delivery[case_id])
+        if label:
+            evidence["judgments"].append({**label, "project": spec.project, "work_key": work})
+
+    evidence["excluded"] = [{"case_id": key, "reason": reason} for key, reason in sorted(excluded.items())]
+    _write_private(output, {
+        "spec.json": _canonical(pinned["spec"]) + b"\n", "evidence.json": _canonical(evidence) + b"\n",
+    })
+    return {"mode": "export", "plan_sha256": plan.sha256, "coverage": coverage, "intake": len(evidence["intake"]),
+            "shadow_pairs": len(evidence["shadow_pairs"]), "excluded": len(excluded)}

@@ -2401,6 +2401,7 @@ class QaWorker:
         factory = self.factory(job.request.repo)
         if factory.qa is None:
             raise ValueError("factory.md has no qa block")
+        qa = replace(factory.qa, timeout_minutes=job.request.timeout_seconds // 60)
         entry = self._storage(job)
         rows = self._lanes(detail.run_id)
         base = (
@@ -2413,10 +2414,10 @@ class QaWorker:
             ticket=job.request.ticket_id,
             detail=detail,
             factory=factory,
-            qa=factory.qa,
+            qa=qa,
             evidence_root=entry.evidence_root.resolve(),
             base_commit=base,
-            slices=plan_slices(detail.ids, detail.regression, factory.qa.lanes),
+            slices=plan_slices(detail.ids, detail.regression, qa.lanes),
         )
         self._plans[detail.run_id] = plan
         return plan

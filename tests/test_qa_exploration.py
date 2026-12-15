@@ -60,7 +60,7 @@ def _lab(
     lab.worker.factory = lambda repo: factory
     if manifest:
         lab.worker.environment_manifest = _manifest(status)
-    job = lab.enqueue(ids=lanes)
+    job = lab.enqueue(ids=lanes, timeout_seconds=timeout * 60)
     detail = json.loads(lab.run.rows("SELECT detail FROM jobs WHERE id = ?", job)[0][0])
     detail["live"] = [{**item, **LIST_SCENARIO} for item in detail["live"]]
     if exploration is not None:

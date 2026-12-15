@@ -242,6 +242,7 @@ class PollMixin:
         self._ci_job_log_failures = set()
         self._ci_step_failures = set()
         self._base_checks = {}
+        self._base_checks_errors = {}
         self.holds.clear_moved_heads()
         self._read_started = None
         self._merged_repos = set()
@@ -685,7 +686,8 @@ class PollMixin:
         self._source_errors[identity] = poll_error_text(error)
 
         def work(connection: sqlite3.Connection) -> None:
-            _write_reads(connection, {identity}, now)
+            if _should_record_error_read(ticket_id, text, detail):
+                _write_reads(connection, {identity}, now)
             connection.execute(
                 """
                 INSERT INTO poll_errors (
@@ -1118,6 +1120,11 @@ class _RepoFollowupReadClient:
 
     def list_open_tickets(self, repo: str) -> Sequence[OpenTicketRef]:
         return self._for(repo).list_open_tickets(repo)
+
+
+def _should_record_error_read(ticket_id: str, text: str, detail: str | None) -> bool:
+    rate_limits = ("Linear returned HTTP 429", "Linear returned RATELIMITED", "Linear rate-limit backoff")
+    return ticket_id != "-" and not any(reason in text or reason in (detail or "") for reason in rate_limits)
 
 
 def _write_reads(

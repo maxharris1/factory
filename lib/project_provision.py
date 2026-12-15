@@ -71,10 +71,12 @@ class ProvisionTracker(Protocol):
     """`create_repo` records `marker` on the remote within the same call, and `get_repo` returns it.
 
     After a lost create response, the marker is the only proof the repo is ours.
+    `assigned_repo_id` names the ID `create_repo` will assign, or None when only creation reveals it.
     `create_file` writes only when `path` is absent on the branch and returns False, writing nothing, when it exists.
     """
 
     def get_repo(self, repo: str) -> RemoteRepo | None: ...
+    def assigned_repo_id(self, repo: str) -> str | None: ...
     def create_repo(self, repo: str, visibility: str, marker: ProvisionMarker) -> RemoteRepo: ...
     def branch_exists(self, repo: str, branch: str) -> bool: ...
     def create_branch(self, repo: str, branch: str) -> None: ...
@@ -165,6 +167,11 @@ def apply_plan(
         _require_unused_id(expected_id, plan.repo, manifest, trusted)
     remote = tracker.get_repo(plan.repo)
     if remote is None:
+        assigned_id = tracker.assigned_repo_id(plan.repo)
+        if assigned_id is not None:
+            if expected_id is not None and assigned_id != expected_id:
+                raise ProvisionHaltError("identity-mismatch")
+            _require_unused_id(assigned_id, plan.repo, manifest, trusted)
         remote = tracker.create_repo(plan.repo, plan.visibility, ProvisionMarker(manifest.project_id, plan.digest))
     pinned_id = _verified_id(remote, plan, expected_id, manifest, trusted)
 

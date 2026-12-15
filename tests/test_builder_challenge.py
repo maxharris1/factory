@@ -1,10 +1,18 @@
+import json
 from dataclasses import FrozenInstanceError, asdict, replace
 
 import pytest
 
-from lib.eval_builder_challenge import DatedArtifact, FrozenRules, HoldoutCandidate, pin_holdout
-from lib.experiment_replay import WorkItem, _sha256
+from lib.eval_build_trial import Attempt, Environment
+from lib.eval_builder_challenge import (
+    ARMS, OUTCOMES, AdjudicatedTrial, Adjudication, Budget, ChallengeRun, Control, Controls, DatedArtifact, FrozenRules,
+    HoldoutCandidate, PinnedCase, pin_holdout, run_challenge, score_challenges,
+)
+from lib.eval_challenge_observation import ControlObservation, PytestControl
+from lib.experiment_replay import WorkItem, _sha256, as_of_input
 from lib.experiment_spec import AssignmentSubject
+
+pytest_plugins = ["pytester"]
 
 RULES = FrozenRules("reproduces the defect", "misses the defect or raises a false alarm", "declines on correct work")
 BEFORE = "2026-12-12T00:29:59Z"
@@ -159,3 +167,428 @@ def test_holdout_history_must_cover_exact_revisions_and_cannot_change_the_pin():
     swapped[changed.work.id, changed.first_revision] = "approved"
     new_pin = pin_holdout([APPROVED, changed], RULES, reveal_history=lambda _: swapped)
     assert new_pin.holdout_sha256 != pin().holdout_sha256
+
+
+RECORD = {"id": "app#9", "project": "app", "shipped_at": "2026-11-10T12:00:00Z", "outcome": "fixed"}
+WORK = WorkItem("app#9", "2026-11-09T08:00:00Z", "Drop repeated ids and keep first-seen order.", ("keeps-order",))
+ENV = Environment(
+    "a" * 40, ("dedupe-v1",), ("model:opus", "compute:4cpu", "python3.12"), timeout_seconds=60, max_tokens=4000,
+)
+BUDGET = Budget(max_attempts=2, max_cost_usd=5.0)
+IMPLEMENTATIONS = {
+    "fixed": "def dedupe(xs):\n    return list(dict.fromkeys(xs))\n",
+    "broken": "def dedupe(xs):\n    return sorted(set(xs))\n",
+    "dropped": "def dedupe(xs):\n    return list(dict.fromkeys(xs))[:1]\n",
+}
+POSITIVE = Control("keeps-order", "fixed", defective=False)
+ORDERING = Control("keeps-order", "broken", defective=True, condition="ordering")
+FAILURE = Control("keeps-order", "dropped", defective=True, condition="failure")
+BASELINE = ("def test_dedupe_removes_repeats():\n    assert dedupe([2, 2]) == [2]\n",)
+GENERAL = "def test_dedupe_many_repeats():\n    assert dedupe([1, 1, 2, 2]) == [1, 2]\n"
+TARGETED = "def test_dedupe_keeps_first_seen_order():\n    assert dedupe([3, 1, 3]) == [3, 1]\n"
+
+
+def _exec_control(test, revision):
+    scope = {}
+    exec(IMPLEMENTATIONS[revision] + test, scope)
+    tests = [fn for name, fn in scope.items() if name.startswith("test")]
+    try:
+        for fn in tests:
+            fn()
+    except AssertionError:
+        return ControlObservation(len(tests), ("fail",), 0.1, False)
+    return ControlObservation(len(tests), ("pass",) * len(tests), 0.1, False)
+
+
+CONTROLS = Controls("dedupe-controls-v1", (POSITIVE, ORDERING), _exec_control)
+
+
+def runner(**arms):
+    def run(arm, request):
+        return arms[arm](request) if callable(arms[arm]) else arms[arm]
+    return run
+
+
+def proposal(test, condition=None, cost=1.0, report=""):
+    return ChallengeRun((Attempt(1, cost, test),), condition, report)
+
+
+def challenge(
+    general=proposal(GENERAL), targeted=proposal(TARGETED, "ordering"), controls=CONTROLS, env=ENV, baseline=BASELINE,
+):
+    return run_challenge(RECORD, WORK, env, BUDGET, controls, baseline, runner(general=general, targeted=targeted))
+
+
+def verdict(test, condition="ordering", arm="targeted", **options):
+    return challenge(**{arm: proposal(test, condition)}, **options)["arms"][arm]["verdict"]
+
+
+def test_both_arms_get_identical_blind_requests_and_matched_limits():
+    requests = {}
+
+    def seen(arm, run):
+        return lambda request: requests.setdefault(arm, request) and run
+
+    result = challenge(seen("general", proposal(GENERAL)), seen("targeted", proposal(TARGETED, "ordering")))
+    assert json.loads(json.dumps(result)) == result
+    assert requests["general"] == requests["targeted"] and requests["general"].environment == ENV
+    visible = repr(requests["general"])
+    assert all(hidden not in visible for hidden in ("broken", "dedupe-controls-v1", "outcome"))
+    assert {k: result[k] for k in ("base_revision", "model", "compute", "max_tokens", "timeout_seconds", "budget")} == {
+        "base_revision": "a" * 40, "model": "model:opus", "compute": "compute:4cpu", "max_tokens": 4000,
+        "timeout_seconds": 60, "budget": {"max_attempts": 2, "max_cost_usd": 5.0},
+    }
+    general, targeted = result["arms"]["general"], result["arms"]["targeted"]
+    assert (general["verdict"], targeted["verdict"], targeted["hit"]) == ("vacuous", "hit", True)
+    assert targeted["condition"] == "ordering" and targeted["spent_usd"] == 1.2
+    assert targeted["identity"] == {"status": "distinct", "reason": None}
+    assert [(c["control"], c["condition"], c["expected"], c["observed"], c["collected"]) for c in targeted["checks"]] == [
+        ("positive", None, "pass", "pass", 1), ("negative", "ordering", "fail", "fail", 1),
+    ]
+    assert [(c["control"], c["observed"]) for c in general["checks"]] == [("positive", "pass"), ("negative", "pass")]
+
+
+@pytest.mark.parametrize("env, match", [
+    (replace(ENV, tools=("compute:4cpu",)), "model"),
+    (replace(ENV, tools=("model:opus", "model:sonnet", "compute:4cpu")), "model"),
+    (replace(ENV, tools=("model: ", "compute:4cpu")), "model"),
+    (replace(ENV, tools=("model:opus",)), "compute"),
+    (replace(ENV, fixtures=("broken",)), "hidden control"),
+    (replace(ENV, base_revision="fixed"), "hidden control"),
+])
+def test_unmatched_limits_or_leaked_controls_are_rejected_before_either_arm_runs(env, match):
+    calls = []
+    with pytest.raises(ValueError, match=match):
+        run_challenge(RECORD, WORK, env, BUDGET, CONTROLS, BASELINE, lambda arm, request: calls.append(arm))
+    assert calls == []
+
+
+FIRST_KEPT = "def test_first_kept():\n    assert dedupe([3, 1, 3])[0] == 3\n"
+KEEPS_BOTH = "def test_keeps_both():\n    assert len(dedupe([1, 2])) == 2\n"
+
+
+def test_general_arm_hits_only_when_it_detects_every_negative_control():
+    both = replace(CONTROLS, cases=(POSITIVE, ORDERING, FAILURE))
+    assert verdict(FIRST_KEPT, None, "general", controls=both) == "miss"
+    assert verdict(KEEPS_BOTH, None, "general", controls=both) == "miss"
+    assert verdict(TARGETED, None, "general", controls=both) == "hit"
+
+
+def test_targeted_arm_is_scored_only_on_its_named_condition():
+    both = replace(CONTROLS, cases=(POSITIVE, ORDERING, FAILURE))
+    assert verdict(FIRST_KEPT, "ordering", controls=both) == "hit"
+    assert verdict(KEEPS_BOTH, "failure", controls=both) == "hit"
+    assert verdict(FIRST_KEPT, "failure", controls=both) == "miss"
+    assert verdict(KEEPS_BOTH, "ordering", controls=both) == "miss"
+
+
+@pytest.mark.parametrize("test, expected", [
+    ("def test_always_passes():\n    pass\n", "vacuous"),
+    ("def test_always_fails():\n    assert False\n", "false-alarm"),
+    ("def test_sorted():\n    assert dedupe([3, 1, 3]) == [1, 3]\n", "false-alarm"),
+    (GENERAL + "\n\n" + TARGETED, "unscorable-identity"),
+    ("def helper():\n    assert dedupe([3, 1, 3]) == [3, 1]\n", "unscorable-identity"),
+    ('def test_renamed():\n    """Same check."""\n    assert dedupe( [2,2] ) == [2]\n', "renamed-duplicate"),
+])
+def test_wrong_vacuous_duplicate_or_unscorable_tests_earn_no_hit(test, expected):
+    assert verdict(test) == expected
+
+
+@pytest.mark.parametrize("arm, condition", [
+    ("targeted", None), ("targeted", "load"), ("targeted", "ordering,timing"), ("targeted", ["ordering"]),
+    ("targeted", "timing"), ("general", "timing"),
+])
+def test_targeted_arm_names_one_condition_with_a_control_and_general_names_none(arm, condition):
+    assert verdict(TARGETED, condition, arm) == "invalid-condition"
+
+
+@pytest.mark.parametrize("run, expected", [
+    (ChallengeRun(tuple(Attempt(n, 1.0, TARGETED) for n in (1, 2, 3)), "ordering"), "over-budget"),
+    (proposal(TARGETED, "ordering", cost=5.01), "over-budget"),
+    (proposal(TARGETED, "ordering", cost=None), "unknown-spend"),
+    (ChallengeRun((Attempt(1, 1.0, TARGETED), Attempt(2, None, TARGETED)), "ordering"), "unknown-spend"),
+])
+def test_unknown_or_excess_spend_earns_no_hit(run, expected):
+    assert challenge(targeted=run)["arms"]["targeted"]["verdict"] == expected
+
+
+def test_equal_spend_at_the_ceiling_is_within_budget_for_both_arms():
+    def arm(first, second, test, condition=None):
+        return ChallengeRun((Attempt(1, first, test), Attempt(2, second, test)), condition)
+
+    general = "def test_all():\n    assert dedupe([3, 1, 3]) == [3, 1]\n"
+    result = run_challenge(
+        RECORD, WORK, ENV, Budget(2, 0.50), CONTROLS, BASELINE,
+        runner(general=arm(0.15, 0.15, general), targeted=arm(0.10, 0.20, TARGETED, "ordering")),
+    )
+    assert [(a["spent_usd"], a["verdict"]) for a in result["arms"].values()] == [(0.5, "hit"), (0.5, "hit")]
+
+
+@pytest.mark.parametrize("call, failure", [
+    (0, TimeoutError()), (2, TimeoutError()),
+    (0, ControlObservation(2, ("pass", "pass"), 0.1, False)), (2, ControlObservation(2, ("pass", "pass"), 0.1, False)),
+])
+def test_identical_sources_keep_each_arms_own_control_evidence(call, failure):
+    calls = []
+
+    def observe(test, revision):
+        calls.append(revision)
+        if len(calls) - 1 == call:
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+        return _exec_control(test, revision)
+
+    result = challenge(general=proposal(TARGETED), controls=replace(CONTROLS, observe=observe))
+    broken, intact = ("general", "targeted") if call == 0 else ("targeted", "general")
+    assert result["arms"][broken]["verdict"] == "unscorable-execution"
+    assert [(c["observed"], c["collected"]) for c in result["arms"][broken]["checks"]] == [
+        (None, 2 if isinstance(failure, ControlObservation) else None), (None, None),
+    ]
+    assert result["arms"][intact]["verdict"] == "hit"
+    assert [(c["observed"], c["collected"]) for c in result["arms"][intact]["checks"]] == [("pass", 1), ("fail", 1)]
+
+
+@pytest.mark.parametrize("attempt_cost, observation_costs, spent, expected", [
+    (1.0, {"fixed": 0.1, "broken": 0.1}, 1.2, "hit"),
+    (1.0, {"fixed": 0.1, "broken": None}, None, "unknown-spend"),
+    (1.0, {"fixed": 2.5, "broken": 2.5}, 6.0, "over-budget"),
+    (4.8, {"fixed": 0.1, "broken": 0.1}, 5.0, "hit"),
+    (4.8, {"fixed": 0.1, "broken": 0.11}, 5.01, "over-budget"),
+])
+def test_control_observation_costs_count_toward_spend_and_budget(attempt_cost, observation_costs, spent, expected):
+    def observe(test, revision):
+        return replace(_exec_control(test, revision), cost_usd=observation_costs[revision])
+
+    result = challenge(targeted=proposal(TARGETED, "ordering", cost=attempt_cost), controls=replace(CONTROLS, observe=observe))
+    targeted = result["arms"]["targeted"]
+    assert (targeted["spent_usd"], targeted["verdict"]) == (spent, expected)
+
+
+def test_report_length_never_changes_the_result():
+    assert challenge(targeted=proposal(TARGETED, "ordering", report="x" * 10_000)) == challenge()
+
+
+def test_runner_failures_earn_no_hit():
+    def crash(request):
+        raise RuntimeError("worker down")
+
+    def slow(request):
+        raise TimeoutError
+
+    assert challenge(general=crash)["arms"]["general"]["verdict"] == "setup_failure"
+    assert challenge(general=slow)["arms"]["general"]["verdict"] == "timeout"
+    failed = ChallengeRun((Attempt(1, 1.0, None, "product_failure"),), "ordering")
+    assert challenge(targeted=failed)["arms"]["targeted"]["verdict"] == "product_failure"
+
+
+@pytest.mark.parametrize("observation", [
+    ControlObservation(2, ("pass", "pass"), 0.1, False),
+    ControlObservation(None, ("fail",), 0.1, False),
+    ControlObservation(1, ("fail",), 0.1, True),
+    ControlObservation(1, (), 0.1, False),
+])
+def test_incomplete_execution_evidence_earns_no_hit_for_either_arm(observation):
+    def observe(test, revision):
+        return observation if revision == "broken" else _exec_control(test, revision)
+
+    result = challenge(controls=replace(CONTROLS, observe=observe))
+    assert {arm["verdict"] for arm in result["arms"].values()} == {"unscorable-execution"}
+    assert result["arms"]["targeted"]["checks"][1]["observed"] is None
+
+
+def test_a_crashing_control_runner_earns_no_hit():
+    def observe(test, revision):
+        raise OSError("sandbox gone")
+
+    result = challenge(controls=replace(CONTROLS, observe=observe))
+    assert {arm["verdict"] for arm in result["arms"].values()} == {"unscorable-execution"}
+
+
+def test_an_unscorable_baseline_earns_no_hit_for_either_arm():
+    result = challenge(baseline=(*BASELINE, "def test_bad(:"))
+    assert {arm["verdict"] for arm in result["arms"].values()} == {"unscorable-identity"}
+    assert result["arms"]["targeted"]["identity"]["reason"].startswith("baseline[1]:")
+
+
+def test_hidden_controls_need_both_kinds_and_one_valid_condition_each():
+    for cases in ((POSITIVE,), (ORDERING,)):
+        with pytest.raises(ValueError, match="positive and a negative"):
+            challenge(controls=replace(CONTROLS, cases=cases))
+    for cases in (
+        (POSITIVE, replace(ORDERING, condition=None)),
+        (POSITIVE, replace(ORDERING, condition="load")),
+        (replace(POSITIVE, condition="ordering"), ORDERING),
+        (POSITIVE, ORDERING, replace(ORDERING, condition="timing")),
+    ):
+        with pytest.raises(ValueError, match="condition"):
+            challenge(controls=replace(CONTROLS, cases=cases))
+
+
+@pytest.fixture
+def pytest_controls(pytester):
+    def observe(test, revision):
+        pytester.makepyfile(test_proposal=IMPLEMENTATIONS[revision] + test)
+        control = PytestControl()
+        pytester.runpytest_inprocess(
+            "--disable-plugin-autoload", "--confcutdir=.", "-p", "no:cacheprovider", plugins=[control],
+        )
+        return control.observation(cost_usd=0.1)
+
+    return replace(CONTROLS, observe=observe)
+
+
+KEYWORD = "def check(xs):\n    assert dedupe(xs) == [3, 1]\n\n\ndef test_old():\n    check(xs=[3, 1, 3])\n"
+
+
+def test_end_to_end_a_consistent_keyword_rename_earns_no_hit(pytest_controls):
+    renamed = KEYWORD.replace("test_old", "test_new").replace("xs", "items")
+    result = challenge(targeted=proposal(renamed, "ordering"), controls=pytest_controls, baseline=(KEYWORD,))
+    targeted = result["arms"]["targeted"]
+    assert [c["observed"] for c in targeted["checks"]] == ["pass", "fail"]
+    assert (targeted["verdict"], targeted["identity"]["status"]) == ("renamed-duplicate", "duplicate")
+
+
+def test_end_to_end_external_fixture_expansion_earns_no_hit(pytester, pytest_controls):
+    pytester.makeconftest("""
+        import pytest
+
+        @pytest.fixture(params=[[3, 1, 3], [1, 1, 2]])
+        def xs(request):
+            return request.param
+    """)
+    test = "def test_order(xs):\n    assert dedupe(xs)[0] == xs[0]\n"
+    result = challenge(targeted=proposal(test, "ordering"), controls=pytest_controls)
+    targeted = result["arms"]["targeted"]
+    assert targeted["identity"]["status"] == "distinct"
+    assert targeted["checks"][0]["collected"] == 2
+    assert (targeted["verdict"], targeted["hit"]) == ("unscorable-execution", False)
+
+
+@pytest.mark.parametrize("name", ["TEST_INPUT", "INPUT"])
+def test_end_to_end_a_new_test_that_separates_the_controls_hits_with_either_constant_spelling(pytest_controls, name):
+    test = f"{name} = [3, 1, 3]\n\n\ndef test_order():\n    assert dedupe({name}) == [3, 1]\n"
+    result = challenge(targeted=proposal(test, "ordering"), controls=pytest_controls)
+    targeted = result["arms"]["targeted"]
+    assert [(c["expected"], c["observed"], c["collected"]) for c in targeted["checks"]] == [
+        ("pass", "pass", 1), ("fail", "fail", 1),
+    ]
+    assert (result["arms"]["general"]["verdict"], targeted["verdict"]) == ("vacuous", "hit")
+
+
+def test_end_to_end_identity_describes_the_test_each_arm_executed_when_the_runner_reuses_its_attempts(pytest_controls):
+    renamed = KEYWORD.replace("test_old", "test_new").replace("xs", "items")
+    shared = []
+
+    def reuse(test, condition=None):
+        def run(request):
+            shared[:] = [Attempt(1, 1.0, test)]
+            return ChallengeRun(shared, condition)
+        return run
+
+    result = challenge(
+        general=reuse(renamed), targeted=reuse(TARGETED, "ordering"), controls=pytest_controls, baseline=(KEYWORD,),
+    )
+    general = result["arms"]["general"]
+    assert [c["observed"] for c in general["checks"]] == ["pass", "fail"]
+    assert general["attempts"][0]["artifact_sha256"] == _sha256(renamed)
+    assert (general["verdict"], general["identity"]["status"]) == ("renamed-duplicate", "duplicate")
+    assert result["arms"]["targeted"]["verdict"] == "hit"
+
+
+FLAGS = ControlObservation(1, ("fail",), 0.1, False)
+PASSES = ControlObservation(1, ("pass",), 0.1, False)
+PINNED = PinnedCase(WORK.id, "initiative:a", "b" * 40, WORK.recorded_at, as_of_input(RECORD, WORK), ())
+
+
+def trial(initiative="a", defective=True, general=FLAGS, targeted=FLAGS, result=None, seconds=(30.0, 40.0), number=9):
+    work_id = f"app#{number}"
+    case = replace(PINNED, work_id=work_id, initiative=f"initiative:{initiative}")
+    evidence = Adjudication(case.first_revision, defective, "reproduction", "dedupe([3, 1, 3]) returned [1, 3]")
+    return AdjudicatedTrial(
+        case, evidence, {**(result or challenge()), "id": work_id},
+        {"general": general, "targeted": targeted}, dict(zip(ARMS, seconds)),
+    )
+
+
+def outcomes(report):
+    return [(row["arms"]["general"]["outcome"], row["arms"]["targeted"]["outcome"]) for row in report["trials"]]
+
+
+@pytest.mark.parametrize("evidence", ["historical_approval", "reviewer_agreement", "approved", ""])
+def test_neither_approval_nor_reviewer_agreement_adjudicates_behavior(evidence):
+    with pytest.raises(ValueError, match="evidence"):
+        Adjudication("b" * 40, False, evidence, "reviewer approved the change")
+
+
+@pytest.mark.parametrize("defective, detail", [(1, "observed"), (True, " ")])
+def test_an_adjudication_needs_a_defect_label_and_the_observed_behavior(defective, detail):
+    with pytest.raises(ValueError, match="observed behavior"):
+        Adjudication("b" * 40, defective, "hidden_test", detail)
+
+
+def test_adjudication_must_describe_the_pinned_first_revision_of_the_scored_work():
+    good = trial()
+    for bad in (replace(good, adjudication=replace(good.adjudication, revision="c" * 40)),
+                replace(good, challenge={**good.challenge, "id": "app#10"})):
+        with pytest.raises(ValueError, match="first revision"):
+            score_challenges([bad])
+
+
+def test_every_arm_lands_in_one_adjudicated_outcome_with_its_spend_time_and_repeats():
+    timed_out = challenge(targeted=lambda request: (_ for _ in ()).throw(TimeoutError))
+    retried = challenge(targeted=ChallengeRun((Attempt(1, 1.0, TARGETED), Attempt(2, 1.0, TARGETED)), "ordering"))
+    report = score_challenges([
+        trial("a", True),
+        trial("b", False, general=PASSES, targeted=FLAGS, number=10),
+        trial("c", True, general=PASSES, targeted=None, result=timed_out, seconds=(30.0, None), number=11),
+        trial("d", False, general=PASSES, targeted=PASSES, result=retried, number=12),
+    ])
+    assert outcomes(report) == [
+        ("missed_defect", "caught"), ("correct_abstention", "false_alarm"),
+        ("missed_defect", "incomplete"), ("correct_abstention", "correct_abstention"),
+    ]
+    general, targeted = report["arms"]["general"], report["arms"]["targeted"]
+    assert general == {
+        "outcomes": {**dict.fromkeys(OUTCOMES, 0), "missed_defect": 2, "correct_abstention": 2},
+        "spent_usd": 5.2, "seconds": 120.0, "repeats": 0,
+    }
+    assert targeted["outcomes"] == {
+        **dict.fromkeys(OUTCOMES, 0), "caught": 1, "false_alarm": 1, "incomplete": 1, "correct_abstention": 1,
+    }
+    assert (targeted["spent_usd"], targeted["seconds"], targeted["repeats"]) == (None, None, 1)
+    assert report["trials"][3]["arms"]["targeted"] == {
+        "outcome": "correct_abstention", "spent_usd": 2.3, "seconds": 40.0, "repeats": 1,
+    }
+    assert json.loads(json.dumps(report)) == report
+
+
+def test_an_unavailable_checker_is_never_credited_as_a_correct_abstention():
+    crashed = ControlObservation(1, ("pass",), 0.1, True)
+
+    def unscorable(test, revision):
+        raise OSError("sandbox gone")
+
+    report = score_challenges([
+        trial("a", False, general=None, targeted=crashed),
+        trial("b", False, general=PASSES, targeted=PASSES, result=challenge(controls=replace(CONTROLS, observe=unscorable))),
+    ])
+    assert outcomes(report) == [("checker_unavailable",) * 2] * 2
+    assert report["paired"]["correct_abstention"]["pairs"] == 2
+    assert {arm["outcomes"]["correct_abstention"] for arm in report["arms"].values()} == {0}
+
+
+def test_paired_differences_count_each_independent_initiative_once():
+    units = [trial(name, True, number=n) for n, name in enumerate("abcdef")]
+    siblings = [trial(name, False, general=FLAGS, targeted=PASSES, number=10 + n) for n, name in enumerate("abcdef")]
+    report = score_challenges(units + siblings)
+    assert report["initiatives"] == 6 and report["difference"] == "targeted minus general"
+    caught = report["paired"]["caught"]
+    assert (caught["pairs"], caught["effect"], caught["estimator"]) == (6, 1.0, "paired-binary-exact")
+    assert caught["ci"][0] > 0
+    assert report["paired"]["false_alarm"]["effect"] == -1.0
+    assert report["paired"]["seconds"] == {
+        "pairs": 6, "estimator": "paired-normal", "effect": 10.0, "ci": [10.0, 10.0], "standard_error": 0.0,
+    }
+    assert score_challenges(units)["paired"]["caught"] == caught
+    assert score_challenges(units[:5])["paired"]["caught"]["ci"][0] < 0
