@@ -59,7 +59,7 @@ class PilotPlan:
     def prepare_worker(
         self, *, directory: Path, case_id: str, config: review_worker.ReviewWorkerConfig,
         launch: bool = False, spare_capacity: bool = False,
-    ) -> review_worker.AdapterBuildResult:
+    ) -> review_worker.ReviewWorkerConfig:
         if launch is not True or spare_capacity is not True:
             raise PermissionError("explicit launch and spare capacity required")
         if (directory / "plan.json").read_bytes() != self._artifact():
@@ -73,10 +73,9 @@ class PilotPlan:
         routes = {r["route"] for r in [spec["incumbent"], *spec["challengers"]]}
         if f"{config.harness}/{config.model.model_id}" not in routes or config.max_cost_usd != plan["max_cost_usd"]:
             raise PermissionError("worker differs from pinned model or ceiling")
-        result = review_worker.build_review_adapter(config)
-        if result.refused:
-            raise PermissionError(", ".join(result.refused))
-        return result
+        if config.reviewed is not True or config.isolated is not True:
+            raise PermissionError("reviewed and isolated worker required")
+        return config
 
 
 def _comparison(spec: TrialSpec) -> dict[str, Challenger]:

@@ -5,7 +5,6 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 
@@ -37,12 +36,16 @@ def inputs(tmp_path, recorded, spec):
             "--max-cost-usd", "0.5", "--private", str(tmp_path / "pilot")]
 
 
-def test_default_preview_pins_decisions_without_calls(tmp_path, inputs, spec, monkeypatch, capsys):
+@pytest.fixture
+def no_worker_calls(monkeypatch):
     def forbidden(*args, **kwargs):
-        pytest.fail("preview attempted worker preflight or launch")
+        pytest.fail("pilot attempted worker preflight or launch")
 
     monkeypatch.setattr(review_worker, "build_review_adapter", forbidden)
     monkeypatch.setattr(review_worker, "_run_worker", forbidden)
+
+
+def test_default_preview_pins_decisions_without_calls(tmp_path, inputs, spec, no_worker_calls, capsys):
     assert cli.main(inputs) == 0
     report = json.loads(capsys.readouterr().out)
     path = tmp_path / "pilot" / "plan.json"
@@ -153,7 +156,7 @@ def test_requires_seeded_shadow_and_bounded_spend(tmp_path, spec, mode, rate, sa
         _preview(tmp_path, spec, cost)
 
 
-def test_only_pinned_selected_cases_can_pass_worker_preflight(tmp_path, spec, inputs, monkeypatch):
+def test_prepare_worker_only_returns_pinned_config_without_calls(tmp_path, spec, inputs, no_worker_calls, monkeypatch):
     plan = _preview(tmp_path, spec)
     directory = tmp_path / "pilot"
     plan.pin(directory)
@@ -161,8 +164,6 @@ def test_only_pinned_selected_cases_can_pass_worker_preflight(tmp_path, spec, in
     config = review_worker.ReviewWorkerConfig(
         "claude", ModelDescriptor("claude-opus-4-6"), max_cost_usd=0.5, reviewed=True, isolated=True,
     )
-    probe = Mock(return_value=review_worker.BoundReport((), ("cost_ceiling",)))
-    monkeypatch.setattr(review_worker, "probe_worker_bounds", probe)
     kwargs = dict(directory=directory, case_id=cases["would-run"], config=config, launch=True, spare_capacity=True)
     for change in ({"launch": False}, {"spare_capacity": False}, {"case_id": cases["skip"]},
                    {"config": replace(config, reviewed=False)}, {"config": replace(config, isolated=False)},
@@ -170,12 +171,7 @@ def test_only_pinned_selected_cases_can_pass_worker_preflight(tmp_path, spec, in
                    {"config": replace(config, model=ModelDescriptor("claude-other"))}):
         with pytest.raises(PermissionError):
             plan.prepare_worker(**{**kwargs, **change})
-    probe.assert_not_called()
-    with pytest.raises(PermissionError, match="cost_ceiling"):
-        plan.prepare_worker(**kwargs)
-    probe.return_value = review_worker.BoundReport(tuple(review_worker.REQUIRED_FLAGS["claude"]), ())
-    assert plan.prepare_worker(**kwargs).adapter.isolated
-    assert probe.call_count == 2
+    assert plan.prepare_worker(**kwargs) is config
     with monkeypatch.context() as patch:
         patch.setattr(review_worker, "REVIEW_RESPONSE_SCHEMA", {})
         with pytest.raises(PermissionError, match="prompt"):
@@ -183,4 +179,3 @@ def test_only_pinned_selected_cases_can_pass_worker_preflight(tmp_path, spec, in
     (directory / "plan.json").write_text("{}")
     with pytest.raises(PermissionError, match="plan"):
         plan.prepare_worker(**kwargs)
-    assert probe.call_count == 2
