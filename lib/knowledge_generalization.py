@@ -699,7 +699,6 @@ def _lesson_claim(proposal: GeneralizationProposal, approval: GeneralizationAppr
 
 
 def _check_unpublished(store: KnowledgeStore, lesson: KnowledgeClaim, audit: KnowledgeClaim) -> None:
-    """Refuse to overwrite a revoked or differently approved row, or to put a second active lesson on one key."""
     wanted = {claim.claim_id: claim_fingerprint(claim) for claim in (lesson, audit)}
     for stored in store.all_claims():
         if stored.claim_id in wanted:

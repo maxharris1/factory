@@ -466,7 +466,6 @@ def _publish(world: World, approval: GeneralizationApproval, **candidate_overrid
 
 
 def _visible(world: World, repo: str) -> dict[str, dict[str, str]]:
-    """Per lookup path, each visible claim id mapped to everything the requester sees of it."""
     query = ClaimResolutionQuery(requester_repo=repo)
     active = world.store.read(query, registry=world.trusted.registry, now=NOW).active
     packet = retrieve(
