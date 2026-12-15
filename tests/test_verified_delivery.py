@@ -228,6 +228,62 @@ def test_ac2_confirmed_escape_rescinds_clean_delivery_only_inside_the_window():
     assert outcome([unconfirmed]) == ("missing_proof", "unknown")
 
 
+def test_ac2_escape_cannot_mark_partially_merged_initiative_as_merged():
+    one_slice = attempt("cart", "merged", 2, initiative_id="checkout")
+    partial_spec = replace(acceptance("checkout", "cart", "billing"), merged_slices=("slice-cart",))
+    no_head_spec = replace(partial_spec, integrated_head=None, checks=())
+    cases = (
+        ([one_slice], (), [ReleaseObservation(PROJECT, "cart", "escaped", MERGE + 3600)]),
+        ([one_slice], (), [ReleaseObservation(PROJECT, "checkout", "escaped", MERGE + 3600)]),
+        ([one_slice], (), [ReleaseObservation(PROJECT, "initiative:checkout", "escaped", MERGE + 3600)]),
+        ([one_slice], [post_ship.Outcome((PROJECT, "cart"), MERGE + 3600, True, False, False)], ()),
+        ([one_slice], [post_ship.Outcome((PROJECT, "cart"), MERGE + 3600, False, True, False)], ()),
+        ([{**one_slice, "post_ship_source": "revert"}], (), ()),
+        ([{**one_slice, "post_ship_source": "regression-fix"}], (), ()),
+    )
+    for spec in (partial_spec, no_head_spec):
+        specs = {(PROJECT, "initiative:checkout"): spec}
+        for rows, records, observations in cases:
+            report = evaluate(
+                rows,
+                acceptance=specs,
+                post_ship_records=records,
+                release_observations=observations,
+                cutoff=CUTOFF,
+            )
+            (unit,) = report.units
+            assert (unit.merged, unit.outcome, unit.production) == (False, "pending", None)
+            assert (report.counts.assigned, report.counts.merged, report.counts.pending, report.counts.failed) == (
+                1,
+                0,
+                1,
+                0,
+            )
+
+    parent_slice = attempt("cart", "merged", 2, initiative_id=None, parent_id="checkout")
+    parent_report = evaluate(
+        [parent_slice],
+        acceptance={(PROJECT, f"parent:{PROJECT}:checkout"): partial_spec},
+        release_observations=[ReleaseObservation(PROJECT, "cart", "escaped", MERGE + 3600)],
+        cutoff=CUTOFF,
+    )
+    (parent_unit,) = parent_report.units
+    assert (parent_unit.merged, parent_unit.outcome, parent_unit.production) == (False, "pending", None)
+    assert parent_report.counts.merged == 0
+
+    full_no_head = replace(acceptance("checkout", "cart", "billing"), integrated_head=None, checks=())
+    both_slices = [one_slice, attempt("billing", "merged", 3, initiative_id="checkout")]
+    escaped_merged = evaluate(
+        both_slices,
+        acceptance={(PROJECT, "initiative:checkout"): full_no_head},
+        release_observations=[ReleaseObservation(PROJECT, "cart", "escaped", MERGE + 3600)],
+        cutoff=CUTOFF,
+    )
+    (merged_unit,) = escaped_merged.units
+    assert (merged_unit.merged, merged_unit.outcome, merged_unit.production) == (True, "failed", "escaped")
+    assert escaped_merged.counts.merged == 1
+
+
 def test_ac2_unobserved_production_stays_unknown():
     row = attempt("order-flow", "merged", 1)
     specs = {(PROJECT, "initiative:order-flow"): acceptance("order-flow", "order-flow")}

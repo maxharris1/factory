@@ -268,13 +268,13 @@ def _classify(
         return False, "pending", None
     if unit.status != "complete":
         return False, "missing_proof", None
+    matched_spec = _matching_spec(unit, spec)
+    if matched_spec is not None and set(matched_spec.merged_slices) != {s.id for s in matched_spec.initiative.slices}:
+        return False, "pending", None
     if escaped or unit.delivery_status == "escaped":
         return True, "failed", None
-    matched_spec = _matching_spec(unit, spec)
     if matched_spec is None:
         return True, "missing_proof", None
-    if set(matched_spec.merged_slices) != {s.id for s in matched_spec.initiative.slices}:
-        return False, "pending", None
     if matched_spec.integrated_head is None or not matched_spec.initiative.outcomes:
         return True, "missing_proof", None
 
