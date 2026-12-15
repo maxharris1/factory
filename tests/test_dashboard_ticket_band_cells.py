@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+import time
 from pathlib import Path
 
 import pytest
 
+from lib import dashboard_cli
+from lib.dashboard import collect_snapshot
+from scripts.verify_dashboard import FAILED_QA_CELL
 from tests.dashboard_test_support import needs_node
+from tests.test_dashboard import NOW, add_ticket, seeded
 from tests.test_dashboard_story import REVISE, RUNNING, _query, _run, _running, _text
 from tests.test_dashboard_ticket_band import _live_fixture
+from tests.test_verify_factory_skill import FEATURES_DIR, _lane
 
 APPROVE = {**REVISE, "text": "VERDICT: APPROVE", "parsed": {"kind": "verdict", "verdict": "APPROVE", "findings": []}}
 
@@ -85,3 +92,56 @@ def test_a_qa_cell_reads_its_round_and_result(tmp_path: Path, result: str, fact:
     cell = _cells(_band(_run(tmp_path, snapshot, _query(RUNNING))))[2]
     assert _text(cell) == f"qa 1 · {fact}"
     assert ("tb-flag" in cell) is flagged
+
+
+def _linear_snapshot(tmp_path: Path, pr: int | None) -> dict:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        add_ticket(connection, "maxharris1/cleffy", "OPS-60", tracker="linear")
+    snapshot = collect_snapshot(db, log, now=NOW)
+    for row in snapshot["tickets"]:
+        if row["ticket_id"] == "OPS-60":
+            row["pr"] = pr
+    return snapshot
+
+
+@needs_node
+@pytest.mark.parametrize(("pr", "links"), [
+    (None, [("issue ↗", "https://linear.app/issue/OPS-60")]),
+    (41, [("issue ↗", "https://linear.app/issue/OPS-60"), ("PR #41 ↗", "https://github.com/maxharris1/cleffy/pull/41")]),
+])
+def test_a_linear_ticket_links_its_linear_issue_then_any_pr(tmp_path: Path, pr: int | None, links: list) -> None:
+    out = _run(tmp_path, _linear_snapshot(tmp_path, pr), _query("maxharris1/cleffy#OPS-60"))
+    assert _links(_band(out)) == links
+
+
+def _lane_snapshot(run: Path, drawer: bool) -> dict:
+    lane, now = _lane(), time.time()
+    run.mkdir(parents=True)
+    queue = lane.seed(run, now)
+    if drawer:
+        lane.seed_drawer_jobs(queue, run.resolve(), now)
+        lane.seed_held_qa(queue, run.resolve(), now)
+    config, job_states, poll_seconds, orch = dashboard_cli.load_config(None, "qa-lane")
+    return dashboard_cli.collect(run / "orch.db", now=now, evals_dir=run / "evals", refresh_seconds=config.refresh_seconds,
+                                 job_states=job_states, poll_seconds=poll_seconds, orch=orch)
+
+
+def _picks(tmp_path: Path, snapshot: dict, ticket: str) -> list[str]:
+    band = _band(_run(tmp_path, snapshot, _query(f"maxharris1/factory#{ticket}")))
+    return [_text(a) for a in re.findall(r'<a class="tb-pick"[^>]*>(.*?)</a>', band, re.S)]
+
+
+@needs_node
+def test_the_qa_journeys_name_strip_cells_the_lane_seeds_render(tmp_path: Path) -> None:
+    lane = _lane_snapshot(tmp_path / "lane", drawer=False)
+    drawer = _lane_snapshot(tmp_path / "drawer", drawer=True)
+    rendered = {"4": _picks(tmp_path, lane, "4"), "5": _picks(tmp_path, lane, "5"), "7": _picks(tmp_path, drawer, "7")}
+    assert rendered == {"4": ["build 1 claude", "review 1 codex", "fix 1 claude · live"],
+                        "5": ["qa 1 · passed"], "7": [FAILED_QA_CELL]}
+    guides = {name: (FEATURES_DIR / f"{name}.md").read_text(encoding="utf-8")
+              for name in ("dashboard-mission-control", "dashboard-qa-run", "dashboard-qa-lane")}
+    for cell in rendered["4"] + rendered["5"]:
+        assert f"`{cell}`" in guides["dashboard-mission-control"], cell
+    for name in ("dashboard-qa-run", "dashboard-qa-lane"):
+        assert f"`{FAILED_QA_CELL}`" in guides[name], name
