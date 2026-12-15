@@ -3277,8 +3277,30 @@ def test_proof_workflow_rejects_invalid_metadata(field: str, value: object) -> N
     run = {"workflow_id": 17, "path": ".github/workflows/ci.yml", field: value}
     gh.route((f"{REPO}/actions/runs/503",), json_result(run))
 
-    with pytest.raises(GitHubAdapterError):
+    with pytest.raises(GitHubAdapterError) as error:
         actions.proof_workflow("owner/repo", "503")
+    assert error.value.retryable is False
+
+
+@pytest.mark.parametrize(
+    "response, expected_retryable",
+    [
+        (TIMEOUT, True),
+        (GhResult(1, "", "gh: Service Unavailable (HTTP 503)"), True),
+        (GhResult(1, "", "gh: Too Many Requests (HTTP 429)"), True),
+        (GhResult(1, "", "gh: Not Found (HTTP 404)"), False),
+        (GhResult(1, "", "gh: Forbidden (HTTP 403)"), False),
+    ],
+)
+def test_proof_workflow_marks_only_transient_read_errors_retryable(
+    response: GhResult | BaseException, expected_retryable: bool
+) -> None:
+    actions, gh = adapter()
+    gh.route((f"{REPO}/actions/runs/503",), response)
+
+    with pytest.raises(GitHubAdapterError) as error:
+        actions.proof_workflow("owner/repo", "503")
+    assert error.value.retryable is expected_retryable
 
 
 BRANCH = "factory/issue-42"
@@ -3309,13 +3331,25 @@ def test_dispatch_workflow_skips_a_moved_or_missing_branch(tip: GhResult) -> Non
     assert gh.keys() == [BRANCH_TIP]
 
 
-@pytest.mark.parametrize("tip", [TIMEOUT, served("ref-main-head.json")])
-def test_dispatch_workflow_propagates_a_failed_or_mismatched_ref_read(tip: GhResult | BaseException) -> None:
+@pytest.mark.parametrize(
+    "tip, expected_retryable",
+    [
+        (TIMEOUT, True),
+        (GhResult(1, "", "gh: Service Unavailable (HTTP 503)"), True),
+        (GhResult(1, "", "gh: Forbidden (HTTP 403)"), False),
+        (served("ref-main-head.json"), False),
+    ],
+)
+def test_dispatch_workflow_propagates_a_failed_or_mismatched_ref_read(
+    tip: GhResult | BaseException, expected_retryable: bool
+) -> None:
     actions, gh = adapter()
     gh.route(BRANCH_TIP, tip)
 
-    with pytest.raises(GitHubAdapterError):
+    with pytest.raises(GitHubAdapterError) as error:
         actions.dispatch_workflow("owner/repo", 17, BRANCH, HEAD)
+    assert error.value.write_confirmed is False
+    assert error.value.retryable is expected_retryable
     assert gh.keys() == [BRANCH_TIP]
 
 

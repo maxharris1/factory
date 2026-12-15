@@ -42,7 +42,7 @@ from tests.test_local_qa_capabilities import (
 )
 from tests.test_qa_brief import fenced_json, sections
 from tests.test_qa_claude_cloud import _lane as _claude_lane, _runner as _claude_runner
-from tests.test_qa_cloud import Lab, _ready_thread
+from tests.test_qa_cloud import Lab, _ready_thread, brief_ids, s_id
 
 CURSOR_KEY = "test-cursor-parity-key"
 DEFAULT_CLAIMS = (
@@ -794,19 +794,77 @@ def test_dispatched_manifest_preserves_qa_outcome(tmp_path: Path) -> None:
     assert outcomes[0] == outcomes[1]
 
 
-@pytest.mark.usefixtures("every_wake_reaches_grok")
-def test_manifest_is_scoped_again_on_runner_fallback(tmp_path: Path) -> None:
-    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="block")
-    attempts = []
-
+def _row_scoped(calls: list, plans: list | None = None) -> Callable[[RunPlan, LaneRow, str], EnvironmentManifest]:
     def manifest(plan: RunPlan, row: LaneRow, runner: str) -> EnvironmentManifest:
-        attempts.append(runner)
-        return _dispatched_manifest(plan, row, runner)
+        calls.append((row.runner, runner))
+        if plans is not None:
+            plans.append(plan)
+        return _dispatched_manifest(plan, row, row.runner)
+    return manifest
 
-    lab.worker.environment_manifest = manifest
+
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+def test_runner_fallback_manifest_follows_the_row(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="block")
+    calls: list = []
+    plans: list = []
+    lab.worker.environment_manifest = _row_scoped(calls, plans)
+    lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
+    run_id = _ready_thread(lab)
+    lab.tick(3)
+
+    assert calls == [("claude-cloud", "claude-cloud"), ("cursor-cloud", "cursor-cloud")]
+    assert lab.fakes["claude-cloud"].launched == []
+    [lane] = lab.fakes["cursor-cloud"].launched
+    [(lane_id, scenarios, head)] = lab.run.rows("SELECT lane_id, scenarios, commit_sha FROM qa_lanes")
+    assert lane.lane_id == lane_id
+    assert head in lane.commits
+    block = fenced_json(sections(lane.brief)["Environment manifest"])
+    assert (block["lane"], block["run_id"]) == (lane_id, run_id)
+    assert brief_ids(lane.brief) == {s_id(item) for item in json.loads(scenarios)}
+    assert lab.lanes() == [(0, "head", 1, "reported", None, "cursor-cloud")]
+    assert lab.header()["result"] == "PASS"
+    assert lab.header()["runner"] == "cursor-cloud"
+
+    lab.worker = lab.new_worker()
+    lab.worker.environment_manifest = _row_scoped(calls)
+    [stored] = lab.worker._lanes(run_id)
+    assert stored.runner == "cursor-cloud"
+    _, manifest, _ = lab.worker._lane_inputs(plans[-1], stored, stored.runner, None)
+    assert manifest is not None and manifest.lane == lane_id
+
+
+@pytest.mark.usefixtures("every_wake_reaches_grok")
+def test_runner_fallback_still_refuses_a_foreign_manifest(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=("claude-cloud", "cursor-cloud"), gate="block")
+    lab.worker.environment_manifest = lambda plan, row, runner: _dispatched_manifest(plan, row, "claude-cloud")
     lab.fakes["claude-cloud"].launch_errors.append(UsageLimit("at limit"))
     _ready_thread(lab)
     lab.tick(3)
-    assert attempts == ["claude-cloud", "cursor-cloud"]
-    assert lab.header()["runner"] == "cursor-cloud"
-    assert "## Environment manifest" in lab.fakes["cursor-cloud"].launched[0].brief
+
+    assert lab.launched() == []
+    assert lab.lanes() == [(0, "head", 1, "gap", "launch-failed:ValueError", "cursor-cloud")]
+    assert lab.header()["result"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("runners, limited", [
+    (("claude-cloud",), ("claude-cloud",)),
+    (("claude-cloud", "cursor-cloud"), ("claude-cloud", "cursor-cloud")),
+])
+def test_capacity_requeue_keeps_row_and_runner_paired(
+    tmp_path: Path, runners: tuple[str, ...], limited: tuple[str, ...]
+) -> None:
+    lab = Lab(tmp_path, lanes=1, runners=runners, gate="block")
+    calls: list = []
+    lab.worker.environment_manifest = _row_scoped(calls)
+    for name in limited:
+        lab.fakes[name].launch_errors.append(UsageLimit("at limit"))
+    _ready_thread(lab)
+    lab.tick()
+
+    assert [runner for runner, _ in calls] == list(limited)
+    assert all(row_runner == runner for row_runner, runner in calls)
+    assert lab.launched() == []
+    assert lab.lanes() == []
+    assert lab.run.rows("SELECT state FROM jobs WHERE action = 'qa'") == [("queued",)]
+    assert len(lab.run.rows("SELECT detail FROM job_events WHERE event = 'qa-requeued'")) == 1

@@ -262,14 +262,34 @@ _UI_VISUAL_STATE = re.compile(
     re.IGNORECASE,
 )
 _UI_WIDGET = re.compile(
-    r"\b(?:modal|dialog|drawer|toast|tooltip|dropdown|popover|sidebar|navbar|breadcrumb|"
-    r"scrubber|thumbnail|carousel|banner|empty\s+state|loading\s+spinner|skeleton|button|checkbox)\b",
+    r"\b(?:modals?|dialogs?|drawers?|toasts?|tooltips?|dropdowns?|popovers?|sidebars?|navbars?|breadcrumbs?|"
+    r"scrubbers?|thumbnails?|carousels?|banners?|empty\s+states?|loading\s+spinners?|skeletons?|buttons?|"
+    r"checkbox(?:es)?|badges?)\b"
+    r"(?!\s+(?:fields?|keys?|columns?|values?|counts?|propert(?:y|ies)|attributes?|flags?|params?|parameters?|"
+    r"settings?|ids?|entry|entries)\b)",
+    re.IGNORECASE,
+)
+_UI_COLOUR_WORD = r"(?:red|green|orange|amber|yellow|blue|cyan|teal|purple|violet|magenta|pink|grey|gray)"
+_UI_COLOUR_TARGET = (
+    r"(?:text|outlines?|borders?|lines?|backgrounds?|tints?|highlights?|underlines?|stripes?|strips?|"
+    r"dots?|squares?|fills?)"
+)
+_UI_COLOUR = re.compile(
+    rf"\b(?:{_UI_COLOUR_WORD}\s+{_UI_COLOUR_TARGET}"
+    rf"|{_UI_COLOUR_TARGET}\s+(?:is|are|turns?|stays?|remains?|becomes?)\s+{_UI_COLOUR_WORD}"
+    rf"|(?:in|tinted)\s+{_UI_COLOUR_WORD})\b(?!-)",
     re.IGNORECASE,
 )
 _UI_DISPLAY_VERB = re.compile(
     r"\b(?:show(?:s|n)?|display(?:s|ed)?|renders?|appears?|visible|hidden|hides?|disappears?|opens?|closes?|stays?|"
     r"remains?|spans?|fits?|stacks?|stacked|collaps(?:es?|ed)|expands?|expanded|align(?:s|ed)?|"
     r"wraps?|truncat(?:es?|ed)|clips?|clipped|overlaps?|overflows?|center(?:s|ed)?|pins?|pinned|unchanged)\b",
+    re.IGNORECASE,
+)
+_DATA_ASSERTION = re.compile(
+    r"\b(?:logs?|records?|payloads?|responses?|json|output|stdout|stderr|events?|traces?)(?:\s+entr(?:y|ies))?\s+"
+    rf"{_UI_DISPLAY_VERB.pattern}.*?(?=[.;!?](?:\s|$)|,\s+(?:(?:and|but|while|then)\b|"
+    rf"(?:the|a|an|each|every|its|their)\s+(?:[\w-]+\s+){{0,3}}?{_UI_DISPLAY_VERB.pattern})|$)",
     re.IGNORECASE,
 )
 _UI_LABEL_NOUN = (
@@ -1101,8 +1121,8 @@ def _parse_proof_mappings(visible: Sequence[_VisibleLine]) -> tuple[frozenset[st
     return frozenset(review_mapped), frozenset(qa_mapped)
 
 
-def _has_ui_metric(text: str) -> bool:
-    return bool(
+def _ui_metric(text: str) -> re.Match[str] | None:
+    return (
         _UI_PX.search(text)
         or _UI_VIEWPORT_DIMS.search(text)
         or _UI_AMBIGUOUS_METRIC.search(text)
@@ -1164,32 +1184,47 @@ def _is_ui_clause_with_shared_metric(clause: str) -> bool:
     )
 
 
-def _is_ui_observable_criterion(text: str) -> bool:
+def _ui_evidence(text: str) -> str | None:
     plain = _INLINE_CODE.sub(" ", text)
-    if (
-        _UI_VIEWPORT_LAYOUT.search(plain)
-        or _UI_INTERACTION.search(plain)
-        or _UI_VISUAL_STATE.search(plain)
-        or (_UI_WIDGET.search(plain) and _UI_DISPLAY_VERB.search(plain))
-        or (_UI_VISIBLE.search(plain) and (_UI_PX.search(plain) or _UI_VIEWPORT_DIMS.search(plain)))
-    ):
-        return True
-    if not _has_ui_metric(plain):
-        return False
-    if _UI_LAYOUT_WITH_METRIC.search(plain) or not _BACKEND_ASSERTION.search(plain):
-        return True
+    for pattern in (_UI_VIEWPORT_LAYOUT, _UI_INTERACTION, _UI_VISUAL_STATE, _UI_COLOUR):
+        if match := pattern.search(plain):
+            return match.group(0)
+    shown = _DATA_ASSERTION.sub(" ", plain)
+    widget = _UI_WIDGET.search(shown)
+    verb = _UI_DISPLAY_VERB.search(shown)
+    if widget and verb:
+        return shown[min(widget.start(), verb.start()):max(widget.end(), verb.end())]
+    metric = _ui_metric(plain)
+    if metric is None:
+        return None
+    if _UI_VISIBLE.search(plain) and (size := _UI_PX.search(plain) or _UI_VIEWPORT_DIMS.search(plain)):
+        return size.group(0)
+    if layout := _UI_LAYOUT_WITH_METRIC.search(plain):
+        return layout.group(0)
+    if not _BACKEND_ASSERTION.search(plain):
+        return metric.group(0)
     for clause in _split_metric_clauses(plain):
         if _BACKEND_ASSERTION.search(clause):
             continue
         if _BACKEND_METRIC_CLAUSE.search(clause) and not _UI_WIDGET.search(clause):
             continue
-        if _has_ui_metric(clause) or _is_ui_clause_with_shared_metric(clause):
-            return True
-    return False
+        if _ui_metric(clause) or _is_ui_clause_with_shared_metric(clause):
+            return clause.strip()
+    return None
 
 
 def _format_journey_names(ids: Sequence[str]) -> str:
     return ", ".join(f"`{item}`" for item in ids)
+
+
+def _qa_tag_correction(journeys: Sequence[Journey]) -> str:
+    if len(journeys) == 1:
+        tag = f"tag it `qa({journeys[0].id}):`"
+    elif journeys:
+        tag = f"tag it `qa(<journey>):` with one of {_format_journey_names([j.id for j in journeys])}"
+    else:
+        tag = "add a `Features:` journey and tag it `qa(<journey>):`"
+    return f"{tag} to check it live, or prefix `review:` if a deterministic test decides it"
 
 
 def _qa_gate_mode(factory: FactoryConfig | None) -> QaGateMode | None:
@@ -1294,22 +1329,23 @@ def _criteria_preview(
             )
             continue
 
-        is_ui = _is_ui_observable_criterion(criterion_body)
-        if is_ui or criterion_id in qa_mapped_ids:
+        evidence = _ui_evidence(criterion_body)
+        if evidence is not None or criterion_id in qa_mapped_ids:
             subject = (
                 "criterion mapped to QA in proof notes"
-                if not is_ui
-                else "UI-observable criterion"
+                if evidence is None
+                else f'UI-observable criterion ("{" ".join(evidence.split())}")'
             )
+            correction = _qa_tag_correction(journeys)
             if qa_gate == "block":
                 reason = (
                     f"{subject} is assigned to review, not under `### QA criteria`; "
-                    "current `qa.gate: block` treats it as uncovered (`[blocking]` in review)"
+                    f"current `qa.gate: block` treats it as uncovered (`[blocking]` in review); {correction}"
                 )
             elif qa_gate == "report":
                 reason = (
                     f"{subject} is assigned to review, not under `### QA criteria`; "
-                    "current `qa.gate: report` notes it as uncovered in review"
+                    f"current `qa.gate: report` notes it as uncovered in review; {correction}"
                 )
             elif qa_gate == "off":
                 reason = f"{subject} has no live QA coverage (`factory.md` has QA disabled)"

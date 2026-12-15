@@ -16,6 +16,8 @@ bash model/check.sh
 
 Served tailnet-only at `https://pc-wsl-bots.tail68624b.ts.net:8443/`: Floor at `/`, plus Inbox, Backlog, Tickets, Ticket, Report, Machine, Accounts.
 
+**Tickets → [Merge queue](docs/architecture/merge-queue.md)** shows each repo's order, checks, base status and wait times.
+
 **`http.env`.** Optional `DASHBOARD_QA_EVIDENCE_DIR` needs direct-mode keys and an absolute dir; lanes must be group-readable by `cursor-bot` or `factory-dash`. Install exits 78 on missing keys or unsafe/wrong-group dirs (no chmod); binds grant no permissions.
 
 **Replay root.** Match `ORCH_REPLAY_ROOT` to `DASHBOARD_REPLAY_ROOT`: `<root>` root 0755, `<root>/<bot>` `<bot>:factory-dash` 2750, `stream.jsonl` 0640 (wrong owner/mode/traversal disables replay; bots stay isolated). `install` binds it read-only in direct mode, does no chmod, and exits 78 on each unsafe root the unit lists.

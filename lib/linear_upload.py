@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 from lib.brief.qa import AFTER_SCREENSHOT
 from lib.poll_source import LINEAR_ENDPOINT, LinearTransport, post_json
-from lib.qa_evidence import MANIFEST_NAME, kind
+from lib.qa_evidence import MANIFEST_NAME, advisory, kind, lane_scenario_ids
 
 T = TypeVar("T")
 CACHE_CONTROL = "public, max-age=31536000"
@@ -136,11 +136,12 @@ def subset(lanes: Sequence[tuple[int, Path]], cap: int = UPLOAD_CAP_BYTES) -> Su
         except (OSError, ValueError, TypeError, KeyError):
             left_out.append(f"lane-{lane}/{MANIFEST_NAME}: unreadable")
             continue
+        ids = lane_scenario_ids(folder)
         for entry in files if isinstance(files, list) else ():
             if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
                 continue
             rel = PurePosixPath(entry["path"])
-            chosen = _chosen(rel)
+            chosen = None if advisory(rel, ids) else _chosen(rel)
             if chosen is None:
                 continue
             size, sha256 = entry.get("size"), entry.get("sha256")

@@ -559,6 +559,24 @@ class StateSchema:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS merge_queue_observations (
+                    repo TEXT NOT NULL,
+                    ticket_id TEXT NOT NULL,
+                    approval TEXT,
+                    approved TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    head TEXT,
+                    ci TEXT NOT NULL,
+                    base TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    since REAL NOT NULL,
+                    observed_at REAL NOT NULL,
+                    PRIMARY KEY (repo, ticket_id)
+                )
+                """
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS ci_waits (
                     repo TEXT NOT NULL,
                     ticket_id TEXT NOT NULL,
