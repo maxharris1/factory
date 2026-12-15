@@ -3268,16 +3268,25 @@ TREE_LINES_CHECK = r"""
     l.box[1] < t[1] + t[3] && l.box[1] + l.box[3] > t[1]
   ));
   const scrollRect = document.querySelector('#mc-tt .mc-tt-scroll').getBoundingClientRect();
-  const visibleTiles = [...document.querySelectorAll('#mc-tt a.mc-tt-tile')].filter(n => {
+  const labelRect = document.querySelector('#mc-tt .mc-tt-label')?.getBoundingClientRect();
+  const viewLeft = labelRect ? Math.max(scrollRect.left, labelRect.right) : scrollRect.left;
+  const stickyBottom = [...document.querySelectorAll('.statusline, .mc-tabs')]
+    .filter(n => n.checkVisibility())
+    .map(n => n.getBoundingClientRect().top);
+  const viewBottom = Math.min(innerHeight, ...stickyBottom);
+  const allTiles = [...document.querySelectorAll('#mc-tt a.mc-tt-tile')];
+  const visibleTiles = allTiles.filter(n => {
     const r = n.getBoundingClientRect();
     const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-    return cx > scrollRect.left && cx < Math.min(scrollRect.right, innerWidth) && cy > 0 && cy < innerHeight;
+    return cx > viewLeft && cx < Math.min(scrollRect.right, innerWidth) && cy > 0 && cy < viewBottom;
   });
   const tileOnTop = visibleTiles.length > 0 && visibleTiles.every(n => {
     const r = n.getBoundingClientRect();
     const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-    return hit && n.contains(hit) && Number(getComputedStyle(n).zIndex) >= 1;
-  }) && [...document.querySelectorAll('#mc-tt i.mc-tt-line, #mc-tt i.mc-tt-arrow')].every(n =>
+    return hit && n.contains(hit);
+  }) && allTiles.every(n =>
+    Number(getComputedStyle(n).zIndex) >= 1
+  ) && [...document.querySelectorAll('#mc-tt i.mc-tt-line, #mc-tt i.mc-tt-arrow')].every(n =>
     (Number(getComputedStyle(n).zIndex) || 0) < 1
   );
   return {
@@ -3328,3 +3337,47 @@ def test_tree_lines_arrows_and_legend_motion(tmp_path: Path, reduced: bool) -> N
         ("leftover", "fixes a review left behind", [28, 2]),
     ]
     assert seen["legendWidth"] <= seen["paneWidth"]
+
+
+def test_tree_controls_scroll_and_lines_stay_under_tiles(tmp_path: Path) -> None:
+    with _chrome(tmp_path, overlay=json.loads(TREE_PACK.read_text())) as (chrome, site):
+        _open_tree(chrome, site)
+        chrome.run("document.querySelector('#mc-tt button[data-tt-back=\"more\"]').click(); true")
+        back1 = chrome.run(TREE_LINES_CHECK)
+        scrolled = chrome.run(r"""(() => {
+          const scroll = document.querySelector('#mc-tt .mc-tt-scroll');
+          const sr = scroll.getBoundingClientRect();
+          const label = document.querySelector('#mc-tt .mc-tt-label').getBoundingClientRect();
+          const t204 = document.querySelector('#mc-tt a.mc-tt-tile[data-ticket="maxharris1/factory#204"]').getBoundingClientRect();
+          return {
+            scrollLeft: scroll.scrollLeft,
+            docOverflow: document.documentElement.scrollWidth - innerWidth,
+            t204Inside: t204.left >= label.right && t204.right <= sr.right,
+            btns: [...document.querySelectorAll('#mc-tt .mc-tt-btn')].map(b => b.getAttribute('data-tt-back')),
+          };
+        })()""")
+        chrome.run("document.querySelector('#mc-tt button[data-tt-back=\"all\"]').click(); true")
+        back_all = chrome.run(r"""(() => ({
+          dayCols: document.querySelectorAll('#mc-tt .mc-tt-head[data-col^="day-"]').length,
+          piles: document.querySelectorAll('#mc-tt button.mc-tt-pile').length,
+          btns: [...document.querySelectorAll('#mc-tt .mc-tt-btn')].map(b => b.getAttribute('data-tt-back')),
+          cap: (() => {
+            const c = document.querySelector('#mc-tt i.mc-tt-cap');
+            if (!c) return null;
+            const r = c.getBoundingClientRect();
+            return [Math.round(r.width), Math.round(r.height), getComputedStyle(c).backgroundColor];
+          })(),
+          docOverflow: document.documentElement.scrollWidth - innerWidth,
+        }))()""")
+        chrome.run("document.querySelector('#mc-tt button[data-tt-back=\"fold\"]').click(); true")
+        chrome.run("document.querySelector('#mc-tt button.mc-tt-pile').click(); true")
+        via_pile = chrome.run(r"""(() => ({
+          hasToday: [...document.querySelectorAll('#mc-tt .mc-tt-head b')].some(b => b.textContent.endsWith('· today')),
+          docOverflow: document.documentElement.scrollWidth - innerWidth,
+        }))()""")
+    assert not back1["overlapsTile"] and back1["tileOnTop"], back1
+    assert scrolled["scrollLeft"] > 0 and scrolled["t204Inside"] and scrolled["docOverflow"] <= 0, scrolled
+    assert scrolled["btns"] == ["more", "all", "fold"], scrolled
+    assert back_all["dayCols"] == 3 and back_all["piles"] == 0 and back_all["btns"] == ["fold"], back_all
+    assert back_all["cap"] == [10, 10, "rgb(158, 206, 106)"] and back_all["docOverflow"] <= 0, back_all
+    assert via_pile["hasToday"] and via_pile["docOverflow"] <= 0, via_pile
