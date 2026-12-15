@@ -4,9 +4,13 @@ import argparse
 import json
 import sqlite3
 import sys
+import tempfile
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -98,8 +102,8 @@ def _verified(assignment: dict, rows: list[dict], primary: tuple[str, str] | Non
     )
 
 
-def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: dict, outcomes: dict,
-              judgments: list[dict]) -> dict:
+def _reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: dict, outcomes: dict,
+               judgments: list[dict]) -> tuple[dict, dict]:
     _, delivery = reviewer_pilot._outcome_rows(spec, plan, outcomes, {})
     summary = plan.summary()
     excluded = Counter(dict.fromkeys(EXCLUSIONS, 0))
@@ -151,10 +155,11 @@ def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: di
             continue
         if primary and primary[0] in first:
             labels.append({**label, "project": spec.project, "work_key": primary[0]})
-    units, _, _ = trial._units(spec, {
+    evidence = {
         "intake": intake, "judgments": labels, "post_ship": [r for r in delivery.values() if not r.get("synthetic")],
         "rows": [row for rows in first.values() for row in rows],
-    })
+    }
+    units, _, _ = trial._units(spec, evidence)
     funnel = {
         "candidates": len(reviews), "eligible_intake": len(cases), "independent_assignments": len(units),
         **dict.fromkeys(STAGES, 0),
@@ -173,7 +178,138 @@ def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: di
                 excluded[reason] += 1
                 break
             funnel[stage] += 1
-    return {"funnel": funnel, "exclusions": dict(sorted(excluded.items()))}
+    return {"funnel": funnel, "exclusions": dict(sorted(excluded.items()))}, {
+        **evidence,
+        "intake": [row for row in intake if row["work_key"] in verified],
+    }
+
+
+def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: dict, outcomes: dict,
+              judgments: list[dict]) -> dict:
+    return _reconcile(spec, plan, reviews, outcomes, judgments)[0]
+
+
+def _non_synthetic(outcomes: dict, judgments: list[dict]) -> tuple[dict, list[dict]]:
+    rows = [r for r in outcomes.get("rows", ()) if not (isinstance(r, dict) and r.get("synthetic"))]
+    post_ship = outcomes.get("post_ship", [])
+    if isinstance(post_ship, dict) and isinstance(post_ship.get("records"), list):
+        filtered_post_ship: object = {
+            **post_ship,
+            "records": [r for r in post_ship["records"] if not (isinstance(r, dict) and r.get("synthetic"))],
+        }
+    elif isinstance(post_ship, list):
+        filtered_post_ship = [r for r in post_ship if not (isinstance(r, dict) and r.get("synthetic"))]
+    else:
+        filtered_post_ship = post_ship
+    return {**outcomes, "rows": rows, "post_ship": filtered_post_ship}, [
+        j for j in judgments if not (isinstance(j, dict) and j.get("synthetic"))
+    ]
+
+
+def _winning_challengers(report: Mapping[str, Any], spec: trial.TrialSpec) -> list[trial.Route]:
+    challengers = report.get("assigned", {}).get("challengers") or {}
+    favorable = []
+    for route in spec.tier("established"):
+        diff = challengers.get(route.route)
+        if not isinstance(diff, Mapping):
+            continue
+        ci, effect = diff.get("ci"), diff.get("effect")
+        if ci and ci[0] > 0 and effect is not None and effect >= spec.minimum_gain:
+            favorable.append((route, float(effect), float(ci[0])))
+    favorable.sort(key=lambda item: (-item[1], -item[2], item[0].route))
+    return [route for route, _, _ in favorable]
+
+
+def decision(report: Mapping[str, Any], spec: trial.TrialSpec) -> dict[str, Any]:
+    shadow = report.get("identical_case")
+    identical_case = None
+    if isinstance(shadow, Mapping):
+        identical_case = {
+            "kind": "identical-case",
+            "verdict": shadow.get("verdict"),
+            "reasons": list(shadow.get("reasons") or ()),
+            "effect": shadow.get("effect"),
+            "ci": shadow.get("ci"),
+            "pairs": shadow.get("pairs", 0),
+            "warrants": "primary-trial" if shadow.get("verdict") == "retain" else None,
+            "supports_promotion": False,
+            "changes_mix": False,
+        }
+
+    promotion_rehearsal = None
+    if report.get("recommendation") == "propose-mix":
+        winners = _winning_challengers(report, spec)
+        if winners:
+            winner = winners[0]
+            prior_incumbent = spec.incumbent
+            swapped = tuple(
+                replace(r, tier="incumbent") if r.route == winner.route
+                else replace(r, tier="established") if r.route == prior_incumbent.route
+                else r
+                for r in spec.routes
+            )
+            rehearsal_spec = replace(spec, routes=swapped)
+            winner_names = {r.route for r in winners}
+            established = [
+                r for r in rehearsal_spec.tier("established")
+                if r.route == prior_incumbent.route or r.route in winner_names
+            ]
+            pinned_units = [u for u in report.get("units", ()) if u.get("pinned")]
+            observed_builders = [f for u in pinned_units for f in u.get("builder_families", ())]
+            simulation = trial.simulate_mix(rehearsal_spec, established, observed_builders)
+            infeasible_reasons: list[str] = []
+            if simulation["realized"].get("unassigned", 0.0) > 0 or sum(simulation["routes"].values()) < simulation["units"]:
+                infeasible_reasons.append("unassigned-units")
+            if simulation["cross_family_violations"] > 0:
+                infeasible_reasons.append("cross-family-violation")
+            infeasible_reasons.extend(f"drift-exceeds:{tier}" for tier in simulation["drift_exceeds"])
+            promotion_rehearsal = {
+                "proposed_incumbent": winner.route,
+                "prior_incumbent": prior_incumbent.route,
+                "rollback": {
+                    **spec.rollback,
+                    "route": prior_incumbent.route,
+                    "comparison": prior_incumbent.comparison,
+                },
+                "planned": simulation["planned"],
+                "realized": simulation["realized"],
+                "drift": simulation["drift"],
+                "drift_exceeds": simulation["drift_exceeds"],
+                "fallback": simulation["fallback"],
+                "routes": simulation["routes"],
+                "cross_family_violations": simulation["cross_family_violations"],
+                "units": simulation["units"],
+                "builder_families": sorted(set(observed_builders)),
+                "feasible": not infeasible_reasons,
+                "infeasible_reasons": infeasible_reasons,
+                "applied": False,
+            }
+
+    return {
+        "recommendation": report["recommendation"],
+        "reasons": list(report["reasons"]),
+        "identical_case": identical_case,
+        "promotion_rehearsal": promotion_rehearsal,
+        "applied": False,
+    }
+
+
+def _trial_report(
+    spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, evidence: dict,
+    outcomes: dict, judgments: list[dict], private: Path | None,
+) -> dict:
+    if private is not None:
+        clean_outcomes, clean_judgments = _non_synthetic(outcomes, judgments)
+        with tempfile.TemporaryDirectory(prefix="reviewer-pilot-preflight-") as scratch:
+            output = Path(scratch) / "export"
+            reviewer_pilot.export(
+                spec, plan=plan, directory=private,
+                outcomes=clean_outcomes, judgments=clean_judgments, output=output,
+            )
+            exported_spec = json.loads((output / "spec.json").read_bytes())
+            exported_evidence = json.loads((output / "evidence.json").read_bytes())
+        return trial.build(exported_spec, exported_evidence)
+    return trial.build(reviewer_pilot._report_spec(spec), evidence)
 
 
 def preflight(spec: trial.TrialSpec, *, db: Path, history: Path, checkout: Path, max_cost_usd: float,
@@ -185,10 +321,13 @@ def preflight(spec: trial.TrialSpec, *, db: Path, history: Path, checkout: Path,
         raise ValueError("pilot plan changed")
     with closing(eval_corpus._standalone_snapshot(db)) as connection:
         reviews = review_cohort._first_reviews(connection, spec.project, eval_report.metric_window(since, until))
+    reconciliation, evidence = _reconcile(spec, plan, reviews, outcomes, judgments)
+    report = _trial_report(spec, plan, evidence, outcomes, judgments, private)
     return {
         "applied": False, "plan_sha256": plan.sha256,
         "scope": {"project": spec.project, "role": spec.role, "risk": spec.risk, "work_type": spec.work_type},
-        "reconciliation": reconcile(spec, plan, reviews, outcomes, judgments),
+        "reconciliation": reconciliation,
+        "decision": decision(report, spec),
     }
 
 

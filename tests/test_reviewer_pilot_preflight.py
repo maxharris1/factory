@@ -7,9 +7,14 @@ from pathlib import Path
 
 import pytest
 
+from scripts import reviewer_pilot_preflight, route_trial_report as rtr
+from tests.test_experiment_score import _cheaper
+from tests.test_experiment_spec import _valid_mapping
 from tests.test_review_cohort import PROJECT, _add_jobs, recorded as recorded
-from tests.test_reviewer_pilot import _production, inputs as inputs, no_worker_calls as no_worker_calls, spec as spec
-from tests.test_route_trial_report import B, DAY
+from tests.test_reviewer_pilot import (
+    _production, inputs as inputs, no_worker_calls as no_worker_calls, paired as paired, spec as spec,
+)
+from tests.test_route_trial_report import B, DAY, ESTABLISHED, INCUMBENT, _cohort, _evidence, _spec, _unit
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/reviewer_pilot_preflight.py"
 CODEX = "codex/gpt-5"
@@ -179,3 +184,187 @@ def test_repeated_first_review_cannot_resolve_conflicting_evidence(tmp_path, inp
     assert result["exclusions"]["fallback"] == 1
     assert result["exclusions"]["retry"] == 1
     assert result["funnel"]["mature_outcome"] == 0
+
+
+def test_paired_win_warrants_only_a_primary_trial():
+    shadow = _valid_mapping(mode="replay")
+    shadow["sample_rule"]["min_units_per_arm"] = 5
+    shadow["primary_outcome"].update(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    spec_raw = _spec(shadow_experiment=shadow)
+    report = rtr.build(spec_raw, {"shadow_pairs": _cheaper()})
+    result = reviewer_pilot_preflight.decision(report, rtr.parse_spec(spec_raw))
+
+    assert result["applied"] is False
+    assert result["recommendation"] == "withhold"
+    assert result["reasons"] == report["reasons"]
+    assert "missing-evidence:intake" in result["reasons"]
+    assert result["promotion_rehearsal"] is None
+    assert result["identical_case"]["kind"] == "identical-case"
+    assert result["identical_case"]["verdict"] == "retain"
+    assert result["identical_case"]["warrants"] == "primary-trial"
+    assert result["identical_case"]["supports_promotion"] is False
+    assert result["identical_case"]["changes_mix"] is False
+
+    inconclusive = rtr.build(spec_raw, {"shadow_pairs": []})
+    inconclusive_result = reviewer_pilot_preflight.decision(inconclusive, rtr.parse_spec(spec_raw))
+    assert inconclusive_result["identical_case"]["warrants"] is None
+    assert inconclusive_result["identical_case"]["supports_promotion"] is False
+    assert inconclusive_result["promotion_rehearsal"] is None
+
+
+def test_promotion_rehearsal_names_new_incumbent_and_rollback():
+    shadow = _valid_mapping(mode="replay")
+    shadow["sample_rule"]["min_units_per_arm"] = 5
+    shadow["primary_outcome"].update(metric="cost_usd", direction="lower", minimum_effect=0.25, unit="usd")
+    spec_raw = _spec(shadow_experiment=shadow)
+    evidence = {**_evidence(*_cohort()), "shadow_pairs": _cheaper()}
+    report = rtr.build(spec_raw, evidence)
+    result = reviewer_pilot_preflight.decision(report, rtr.parse_spec(spec_raw))
+
+    assert result["applied"] is False
+    assert result["recommendation"] == "propose-mix"
+    assert result["reasons"] == []
+    assert result["identical_case"]["warrants"] == "primary-trial"
+    assert result["identical_case"]["supports_promotion"] is False
+    assert result["identical_case"]["changes_mix"] is False
+
+    rehearsal = result["promotion_rehearsal"]
+    assert rehearsal is not None
+    assert rehearsal["applied"] is False
+    assert rehearsal["proposed_incumbent"] == ESTABLISHED
+    assert rehearsal["prior_incumbent"] == INCUMBENT
+    assert rehearsal["rollback"] == {
+        "route": INCUMBENT,
+        "comparison": f"{INCUMBENT}|m1|p1",
+        "target": INCUMBENT,
+        "procedure": spec_raw["rollback"]["procedure"],
+    }
+    assert rehearsal["planned"] == {"incumbent": 0.8, "established": 0.15, "new": 0.05}
+    assert rehearsal["realized"]["incumbent"] == pytest.approx(0.8, abs=0.02)
+    assert rehearsal["realized"]["established"] == pytest.approx(0.15, abs=0.02)
+    assert rehearsal["realized"]["new"] == pytest.approx(0.05, abs=0.02)
+    assert rehearsal["realized"]["unassigned"] == 0.0
+    assert rehearsal["routes"][ESTABLISHED] > rehearsal["routes"][INCUMBENT]
+    assert rehearsal["fallback"] == 0
+    assert rehearsal["cross_family_violations"] == 0
+    assert rehearsal["drift_exceeds"] == []
+    assert rehearsal["feasible"] is True
+    assert rehearsal["infeasible_reasons"] == []
+
+    breach_report = rtr.build(spec_raw, _evidence(*_cohort(), _unit(ESTABLISHED, "miss", material=True)))
+    breach = reviewer_pilot_preflight.decision(breach_report, rtr.parse_spec(spec_raw))
+    assert breach["recommendation"] == "rollback"
+    assert breach["promotion_rehearsal"] is None
+    assert breach["reasons"] == [f"material-miss:{ESTABLISHED}"]
+
+    tied_report = rtr.build(_spec(minimum_gain=0.15), _evidence(*_cohort(incumbent=(30, 0), established=(30, 0))))
+    tied = reviewer_pilot_preflight.decision(tied_report, rtr.parse_spec(_spec(minimum_gain=0.15)))
+    assert tied["recommendation"] == "keep-incumbent"
+    assert tied["promotion_rehearsal"] is None
+    assert tied["reasons"] == ["no-useful-gain"]
+
+
+def test_promotion_rehearsal_reports_infeasible_shares_under_cross_family():
+    spec_raw = _spec()
+    incumbent_units = [
+        _unit(INCUMBENT, f"inc-{i}", delivery="verified" if i < 15 else "lost", builder="claude")
+        for i in range(30)
+    ]
+    challenger_units = [
+        _unit(ESTABLISHED, f"est-{i}", delivery="verified" if i < 29 else "lost", builder="cursor/grok-4")
+        for i in range(30)
+    ]
+    report = rtr.build(spec_raw, _evidence(*incumbent_units, *challenger_units))
+    assert report["recommendation"] == "propose-mix", report["reasons"]
+
+    result = reviewer_pilot_preflight.decision(report, rtr.parse_spec(spec_raw))
+    rehearsal = result["promotion_rehearsal"]
+    assert rehearsal is not None
+    assert rehearsal["proposed_incumbent"] == ESTABLISHED
+    assert rehearsal["rollback"]["route"] == INCUMBENT
+    assert rehearsal["cross_family_violations"] == 0
+    assert rehearsal["fallback"] > 0
+    assert rehearsal["realized"]["incumbent"] == pytest.approx(0.4, abs=0.02)
+    assert rehearsal["realized"]["established"] == pytest.approx(0.55, abs=0.02)
+    assert set(rehearsal["drift_exceeds"]) == {"established", "incumbent"}
+    assert rehearsal["feasible"] is False
+    assert "drift-exceeds:incumbent" in rehearsal["infeasible_reasons"]
+    assert "drift-exceeds:established" in rehearsal["infeasible_reasons"]
+
+    unassigned_report = {
+        **report,
+        "units": [{**u, "builder_families": ["unknown"]} for u in report["units"]],
+    }
+    unassigned = reviewer_pilot_preflight.decision(unassigned_report, rtr.parse_spec(spec_raw))["promotion_rehearsal"]
+    assert unassigned["realized"]["unassigned"] == 1.0
+    assert unassigned["feasible"] is False
+    assert "unassigned-units" in unassigned["infeasible_reasons"]
+
+
+def test_preflight_cli_decision_preserves_private_dir_and_distinguishes_shadow_from_promotion(
+    tmp_path, inputs, paired, no_worker_calls,
+):
+    outcomes, judgments = paired
+    for row in outcomes["rows"]:
+        row.pop("assigned_route", None)
+    private = tmp_path / "pilot"
+    before = {p: p.read_bytes() for p in private.iterdir()}
+    source, labels = tmp_path / "outcomes.json", tmp_path / "judgments.jsonl"
+    source.write_text(json.dumps(outcomes))
+    labels.write_text("".join(json.dumps(row) + "\n" for row in judgments))
+
+    output = subprocess.check_output([
+        sys.executable, SCRIPT, *inputs, "--outcomes", source, "--judgments", labels,
+    ], text=True, stderr=subprocess.PIPE)
+    report = json.loads(output)
+
+    assert {p: p.read_bytes() for p in private.iterdir()} == before
+    assert report["applied"] is False
+    dec = report["decision"]
+    assert dec["applied"] is False
+    assert dec["recommendation"] == "withhold"
+    assert "missing-evidence:intake" in dec["reasons"]
+    assert dec["promotion_rehearsal"] is None
+    assert dec["identical_case"]["kind"] == "identical-case"
+    assert dec["identical_case"]["pairs"] == 2
+    assert dec["identical_case"]["supports_promotion"] is False
+    assert dec["identical_case"]["changes_mix"] is False
+    print(json.dumps(dec, sort_keys=True))
+
+
+def test_preflight_promotes_qualifying_production_without_applying(
+    tmp_path, inputs, spec, no_worker_calls, monkeypatch,
+):
+    from lib import reviewer_pilot
+    from tests.test_eval_review_inputs import _candidate
+
+    spec["mix"] = {"incumbent": 0.8, "established": 0.2, "new": 0.0}
+    tickets = {str(i): CODEX if i < 30 else CLAUDE for i in range(60)}
+    candidates = {f"{PROJECT}#{i}": _candidate(i, opted_in=True) for i in tickets}
+    primaries = {f"{PROJECT}#{i}": route.split("/")[0] for i, route in tickets.items()}
+    monkeypatch.setattr(reviewer_pilot.review_cohort, "_resolve", lambda *args: candidates.copy())
+    monkeypatch.setattr(reviewer_pilot, "_primaries", lambda *args: primaries)
+    parsed = rtr.parse_spec(spec)
+    private = tmp_path / "pilot"
+    reviewer_pilot.preview(
+        parsed, db=tmp_path / "snapshot.db", history=tmp_path / "history.jsonl",
+        checkout=tmp_path / "checkout", max_cost_usd=0.5,
+    ).pin(private)
+    outcomes, judgments = _production(spec, tickets)
+    for row in outcomes["rows"]:
+        if row["status"] == "complete" and int(row["work_key"]) < 15:
+            row["status"] = "failed"
+    outcomes["post_ship"] = outcomes["post_ship"][15:]
+
+    report = reviewer_pilot_preflight.preflight(
+        parsed, db=tmp_path / "snapshot.db", history=tmp_path / "history.jsonl",
+        checkout=tmp_path / "checkout", max_cost_usd=0.5,
+        outcomes=outcomes, judgments=judgments, private=private,
+    )
+    rehearsal = report["decision"]["promotion_rehearsal"]
+    assert report["applied"] is False
+    assert report["decision"]["recommendation"] == "propose-mix"
+    assert rehearsal["proposed_incumbent"] == CLAUDE
+    assert rehearsal["rollback"]["route"] == CODEX
+    assert rehearsal["feasible"] is True
+    assert rehearsal["routes"][CLAUDE] > rehearsal["routes"][CODEX]
