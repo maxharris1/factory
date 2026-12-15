@@ -23,8 +23,9 @@ environment values, and of a head only the 7-character short sha in `ci_runs`; t
 ORCH_* path variables). SQLite takes the `round` field out of jobs.detail
 with json_extract; the round is kept only when it is digits/digits.
 The harness report takes only kind, risk and routing out of it the same
-way (lib/harness_report.py), and the open fault projection extracts only
-fault and device (lib/fault_wake.py). No full job detail is read.
+way (lib/harness_report.py), the open fault projection extracts only
+fault and device (lib/fault_wake.py), and supplied knowledge extracts only
+role_context.knowledge and knowledge (lib/dashboard_knowledge.py). No full job detail is read.
 Every free-text value (stuck reasons, poll_errors, deferrals, log lines)
 goes through `redact`. It runs its rules
 on the text as written and again on a decoded copy (percent and JSON
@@ -212,6 +213,16 @@ looked up in the whole feeder_items table by repo (casefolded) and issue
 (its source without the leading `#`, else its ticket id), null with no
 match or no table.
 
+Tree (#5466): `tree` is {days, chains}, the ticket chains the Tickets
+page's Tree view draws (lib/dashboard_tree.py, lib/ticket_chains.py; shape in
+docs/design/mission-control/tree-view/README.md, "Data"). A chain is {id,
+name, more, type, older_done, tickets}; a ticket is {key, address, label,
+title, type, state, leftover, depends_on, done_days_ago}. Built from every
+feeder_items row's links and followup_filings leftovers, joined to the
+`tickets` rows. Strings go through `_clean`, titles capped at 120. A malformed
+depends_on cell gives no links. None before the feeder's first poll or when
+feeder_items lacks depends_on, split_parent or ticket_type.
+
 Blockers (#1757): each feeder item in FEEDER_WAITING carries `blocked_by`,
 a list of {kind, ref, path, note} read from its raw stored waiting_reason.
 `kind` is `ticket` or `file`, `path` is the held file or null, and `note`
@@ -232,7 +243,7 @@ every <, > and & is written as a JSON escape:
     {schema: 1, generated_at_epoch, tickets: {"<repo>#<ticket_id>": record}}
     record:   {repo, ticket_id, state, state_age_seconds, round, hops,
                off_chart_count, terminal, hops_to_shipped, all_durations_known,
-               visits, shipped, stopped, spend, jobs, qa, actions}
+               visits, shipped, stopped, spend, jobs, qa, actions, knowledge}
     actions:  the ticket's status.json row `actions`, the same list
     spend:    {jobs, tokens_in, tokens_out, cost_usd} over every job the
                ticket ever had (ticket_totals), NO_SPEND with none
@@ -264,6 +275,45 @@ every <, > and & is written as a JSON escape:
                QA_RECORD_RUNS, each shaped as a qa.runs entry; runs of scope
                none and cancelled or stale runs are left out, except
                runs cancelled job-failed or job-cancelled, which can park QA
+    knowledge: per-job supplied knowledge from lib/dashboard_knowledge.py:
+               {jobs: [{job, action, state, reason, fallback, omitted,
+               withheld, foreign, more, facts: [{ref, kind, reason, snippet,
+               links, more_links, status, superseded_by, provenance,
+               correct}]}], more}
+
+Knowledge (#4963): each ticket record carries bounded, project-scoped,
+redacted supplied knowledge for up to the 10 newest jobs (`more` counts the
+rest), up to 12 facts per job (`more` counts the rest) and up to 4 links per
+fact (`more_links` counts the rest). Each job's `job` is its 8-character id
+and `state` is `available`, `none` (null packet), or `unavailable` with
+`reason` `not-recorded` (no packet recorded or invalid detail JSON) or
+`unreadable` (packet failed `read_knowledge`). Anchors publish as
+`{repo, sha, path, line}` with 16-character sha parts, claims publish as
+`{kind: "claim", id_hash}` using the first 16 hex of sha256, same-project
+GitHub URLs publish as `{repo, path}`, foreign anchors and foreign GitHub
+URLs are dropped (foreign anchor facts counted in `foreign`), other URLs
+render via `redact`, and cross-project refs in snippets become
+`[other project]`.
+
+Each fact explains itself (#5678). `kind` is `guidance` (a repo anchor) or
+`claim`. A guidance fact is `current`, its `provenance` is the anchor and its
+`correct` is `{via: "pull-request", repo, path, line}`. A claim fact is
+resolved read-only by the resolver `orch knowledge inspect` runs, in the
+claim's own scope and repository binding at the snapshot time: `status` is
+`current`, `historical` (superseded, also by a successor's incoming link;
+`superseded_by` is the successor's `{kind, id_hash}`), `expired`,
+`conflicting`, `overridden`, `revoked`, or `unknown` (no row, unreadable row
+or unresolvable scope; null `provenance` when the row is unreadable).
+Personal, owner-bound and other-project claims are dropped and counted in
+`foreign`. `provenance` is `{kind, claim_key, scope, authority, source: {kind,
+ref, recorded_at}, revision: {version, git_sha, ref}, evidence: [{kind,
+locator}], more_evidence}` with up to 4 same-project evidence items; a locator
+no URL parser reads publishes as `[unreadable link]`. Only a `current` claim
+carries `correct`: `{via: "orch knowledge", inspect: argv, then: ["challenge",
+"supersede"]}`, where `inspect` is the `orch knowledge inspect --repo` call
+that shows the claim to an authorized `--caller`, and its fingerprint for the
+edit. Old-snapshot contract: a tickets.json record with no
+`knowledge` key means unavailable.
 
 A key is the stored repo and ticket id, redacted but not cut short, so it
 can be longer than the record's shown `repo` and `ticket_id`. Tickets that
@@ -350,7 +400,7 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
-from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
+from lib import account_doctor, attention, dashboard_tree, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
 from lib import health as component_health
 from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
@@ -430,11 +480,12 @@ from lib.project_rules import read_rows as read_project_rules
 from lib.qa_cloud import SCENARIO_RESULTS, qa_id
 from lib.queue import (
     ACTIONS, HARNESS_ACTIONS, LOCAL_GATE_PASSED, RECIPIENTS, STATES, STOPPED_BY_APPROVER, PriorityMark,
-    passed_head, priority_marks,
+    passed_head, priority_marks, stored_timeout,
 )
 from lib.role_router import ORCHESTRATOR_BOT, ROOT, ROUTING_PATH, role_matrix
 from lib.schema import TICKETS
-from lib import max_actions
+from lib import dashboard_knowledge, max_actions
+from lib.project_identity import ProjectIdentityRegistry
 from lib.qa_evidence import evidence_status
 from lib.status import PAUSED_STATES, _hold_approvers
 from lib.wait import OWNING_BOTS
@@ -780,6 +831,7 @@ def collect_snapshot(
     waiters: Mapping[str, Sequence[str] | None] | None = None,
     routing_path: Path = ROOT / ROUTING_PATH,
     inbox_waits: dict[tuple[str, str], tuple[str, str]] | None = None,
+    project_registry: ProjectIdentityRegistry | None = None,
 ) -> dict:
     """Read everything once. `last_cycle_at` is when the poller's last cycle
     ended (the live push passes it); without it poll health is "unknown".
@@ -861,6 +913,15 @@ def collect_snapshot(
         )
         measures = report_measures.measures(connection, now, total_slots=total_slots or None)
         open_faults = fault_wake.read_open_faults(connection, lambda: self_deploy.own_repo(ROOT))
+        knowledge = dashboard_knowledge.ticket_knowledge(
+            connection,
+            set(db["ticket_records"]),
+            db["tables"],
+            orch,
+            registry=project_registry,
+            actions=ACTIONS,
+            now=now,
+        )
         connection.execute("COMMIT")
     except sqlite3.Error as exc:
         raise DashboardError(f"cannot read database: {exc}") from exc
@@ -914,6 +975,7 @@ def collect_snapshot(
                 {name: value for name, value in item.items() if name not in ("flow", "record")}
                 for item in db["ticket_jobs"].get(key, [])
             ],
+            "knowledge": knowledge.get(key, dashboard_knowledge.EMPTY),
         }
         for key, record in db["ticket_records"].items()
     }
@@ -987,6 +1049,7 @@ def collect_snapshot(
                    "publish_seconds": publish_seconds},
         # The backlog feeder at its last poll (issue #85); None when none has run.
         "feeder": db["feeder"],
+        "tree": db["tree"],
         "statechart": chart,
         "telemetry": telemetry["rollup"],
         "projects": _projects(orch, rules, holds, now),
@@ -2961,7 +3024,7 @@ def _read_db(
                 "action": _enum(row["action"], ACTIONS),
                 "recipient": _enum(row["recipient"], RECIPIENTS),
             }
-            timeout = int(row["timeout_seconds"])
+            timeout = stored_timeout(row["action"], row["timeout_seconds"])
             job_state: str | None = None
             cause: str | None = None
             if row["state"] == "running":
@@ -3291,6 +3354,7 @@ def _read_db(
         newest_deferral_at = epoch.read(rows[0]["recorded_at"]) if rows else None
 
     feeder = None
+    tree = dashboard_tree.tree(connection, tables, tickets, now=now)
     if last_feeder_poll(connection) is not None:
         items = feeder_items(connection)
         feeder = {
@@ -3436,11 +3500,16 @@ def _read_db(
     budget = {"deferrals": 0, "exhausted": 0, "rate_limited": 0}
     if "poll_deferrals" in tables:
         row = connection.execute(
-            "SELECT count(*) AS n FROM poll_deferrals "
-            f"WHERE {epoch.sql('recorded_at')} >= ? AND detail LIKE '%Linear poll budget%'",
+            f"""
+            SELECT
+              COALESCE(SUM(detail LIKE '%Linear poll budget%'), 0) AS deferrals,
+              COALESCE(SUM(detail LIKE '%Linear rate-limit backoff%'), 0) AS rate_limited
+            FROM poll_deferrals WHERE {epoch.sql('recorded_at')} >= ?
+            """,
             (now - 3600,),
         ).fetchone()
-        budget["deferrals"] = int(row["n"])
+        budget["deferrals"] = int(row["deferrals"])
+        budget["rate_limited"] = int(row["rate_limited"])
     if "poll_errors" in tables:
         row = connection.execute(
             f"""
@@ -3456,7 +3525,7 @@ def _read_db(
             (now - 3600,),
         ).fetchone()
         budget["exhausted"] = int(row["exhausted"])
-        budget["rate_limited"] = int(row["rate_limited"])
+        budget["rate_limited"] += int(row["rate_limited"])
     if budget["rate_limited"]:
         budget_state = "rate_limited"
     elif budget["exhausted"]:
@@ -3499,6 +3568,7 @@ def _read_db(
         engine_escalated = int(row["escalated"])
 
     return {
+        "tables": tables,
         "queue": {
             "totals": totals,
             "by_recipient_action": [groups[key] for key in sorted(groups)],
@@ -3521,6 +3591,7 @@ def _read_db(
         "newest_deferral_at": newest_deferral_at,
         "linear_webhook": linear_webhook,
         "feeder": feeder,
+        "tree": tree,
         "attention_flags": attention_flags,
         "driver_inbox": driver_inbox,
         "ci_attention": _ci_attention(connection, tables),

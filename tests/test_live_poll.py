@@ -36,7 +36,7 @@ from lib.github_actions import (
     LinearReviewActions,
     _is_read,
 )
-from lib.intake_live import GitHubIntakeClient
+from lib.intake_live import LINEAR_COMMENTS_QUERY, GitHubIntakeClient, LinearIntakeClient
 from lib.grok_delivery import (
     GrokDeliveryError,
     WebhookGrokDelivery,
@@ -49,6 +49,7 @@ from lib.orch_yml import (
     OrchConfig,
     Project,
 )
+from lib.poll.linear import LINEAR_SEARCH_QUERY
 from lib.poll_source import (
     GH_CALL_ATTEMPTS,
     GH_CALL_TIMEOUT_SECONDS,
@@ -63,11 +64,13 @@ from lib.poll_source import (
     LINEAR_SEARCH_COMPLEXITY,
     LINEAR_STATES_COMPLEXITY,
     LINEAR_SHARE,
+    LINEAR_STATES_QUERY,
     LINEAR_TRACKED_RESERVE,
     LivePollSource,
     PollCycleError,
     PollSourceError,
     QuotaDeferred,
+    RetryablePollSourceError,
     RATE_PAUSE_REMAINING,
     TIMEOUT_SECONDS,
     _linear_ready_state_id,
@@ -75,7 +78,7 @@ from lib.poll_source import (
     _linear_state_phase,
 )
 from lib.queue import Job, JobRequest, SQLiteJobQueue
-from tests.test_dispatcher import FakeReviewActions, setup
+from tests.test_dispatcher import FakeGrokDelivery, FakeReviewActions, setup
 from tests.test_github_actions import pr
 
 FACTORY = """---
@@ -1776,7 +1779,17 @@ def test_linear_request_hard_cap_is_retryable() -> None:
     assert calls == limit
 
 
-def test_tracked_budget_deferral_keeps_cached_and_github_tickets() -> None:
+TRACKED_REFS = tuple(f"AUT-{index:03d}" for index in range(41))
+
+
+@pytest.mark.parametrize(
+    ("backoff", "reads", "deferral"),
+    [
+        (False, 13, "Linear poll budget deferred tracked ticket x28"),
+        (True, 0, "Linear rate-limit backoff deferred tracked ticket x41"),
+    ],
+)
+def test_tracked_deferral_keeps_cached_and_github_tickets(backoff: bool, reads: int, deferral: str) -> None:
     errors: list[tuple[str, str, str]] = []
     deferrals: list[str] = []
 
@@ -1806,30 +1819,23 @@ def test_tracked_budget_deferral_keeps_cached_and_github_tickets() -> None:
         deferral_sink=deferrals.append,
     )
     source.begin_cycle()
+    if backoff:
+        source._linear_backoff_until = source.clock() + 120
     source._linear_issue_cache["AUT-cached"] = linear_issue(
         identifier="AUT-cached"
     )
-    refs = tuple(
-        TicketRef("acme/widgets", f"AUT-{index:03d}", "linear")
-        for index in range(41)
-    ) + (
+    refs = tuple(TicketRef("acme/widgets", ticket, "linear") for ticket in TRACKED_REFS) + (
         TicketRef("acme/widgets", "AUT-cached", "linear"),
         TicketRef("acme/widgets", "12", "github"),
     )
 
     found = source.tracked_tickets(refs)
 
-    assert len(
-        [ticket for ticket in found if ticket.ticket_id.startswith("AUT-")]
-    ) == 14
-    assert any(ticket.ticket_id == "AUT-cached" for ticket in found)
-    assert any(ticket.ticket_id == "12" for ticket in found)
+    expected = ["AUT-cached", "12", *TRACKED_REFS[:reads]]
+    assert sorted(ticket.ticket_id for ticket in found) == sorted(expected)
     assert errors == []
-    assert {f"AUT-{index:03d}" for index in range(13)} <= {
-        ticket.ticket_id for ticket in found
-    }
     source.end_cycle()
-    assert deferrals == ["Linear poll budget deferred tracked ticket x28"]
+    assert deferrals == [deferral]
 
 
 def test_tracked_budget_rotation_serves_every_ticket() -> None:
@@ -1876,6 +1882,365 @@ def test_tracked_budget_rotation_serves_every_ticket() -> None:
         for reads in reads_by_cycle
         for identifier in reads
     } == {f"AUT-{index:03d}" for index in range(41)}
+
+
+WINDOW_REQUESTS = int(LINEAR_REQUESTS_PER_HOUR * LINEAR_SHARE) * 60 // 3600
+
+
+class _PollWindows:
+    def __init__(self, tmp_path: Path, refs: tuple[str, ...], *, feeder_reads: int = 0):
+        self.now = [1000.0]
+        path = tmp_path / "d.db"
+        self.queue = SQLiteJobQueue(path, clock=lambda: self.now[0])
+        self.dispatcher = Dispatcher(
+            path,
+            self.queue,
+            trusted_logins={
+                "github": {"grok-login": {"grok-bot"}},
+                "linear": {"linear:user-1": {"grok-bot"}},
+            },
+            review_actions=FakeReviewActions(),
+            grok_delivery=FakeGrokDelivery(),
+        )
+        with self.queue.connect() as connection:
+            connection.executemany(
+                "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at)"
+                " VALUES ('acme/widgets', ?, 'linear', 0)",
+                [(ref,) for ref in refs],
+            )
+        self.gh = FakeGh(FACTORY.format(tickets="linear", ship="handoff"))
+        self.failing: set[str] = set()
+        self.rate_limits: dict[str, HTTPResult] = {}
+        self.requests: list[tuple[int, int, str, str]] = []
+        self.processed: list[tuple[int, str]] = []
+        self.window = self.cycle = 0
+        self.source = self.restart()
+        windows = self
+
+        class Feeder:
+            ledger = None
+
+            def feed_once(self) -> None:
+                client = LinearIntakeClient(windows.source, {"project-1": "acme/widgets"})
+                for index in range(feeder_reads):
+                    try:
+                        client.linear_comments(f"intake-{index}")
+                    except RetryablePollSourceError:
+                        return
+
+            def stacked_parent_facts(self, ticket):
+                return None
+
+            def pending_retarget(self, connection, ticket):
+                return None
+
+        if feeder_reads:
+            self.dispatcher.feeder = Feeder()
+        process = self.dispatcher.process
+
+        def record(ticket):
+            self.processed.append((self.window, ticket.ticket_id))
+            return process(ticket)
+
+        self.dispatcher.process = record
+
+    def restart(self) -> LivePollSource:
+        self.source = LivePollSource(
+            replace(config(linear=True), poll_seconds=30),
+            environ={"LINEAR_KEY": "key"},
+            gh_runner=self.gh,
+            linear_transport=self.transport,
+            error_sink=self.dispatcher.record_poll_error,
+            deferral_sink=self.dispatcher.record_poll_deferral,
+            clock=lambda: self.now[0],
+            wall=lambda: self.now[0],
+        )
+        return self.source
+
+    def transport(self, url, headers, body, timeout):
+        del url, headers, timeout
+        request = json.loads(body)
+        query, variables = request["query"], request["variables"]
+        kind = {
+            LINEAR_ISSUE_QUERY: "tracked",
+            LINEAR_COMMENTS_QUERY: "feeder",
+            LINEAR_STATES_QUERY: "states",
+            LINEAR_SEARCH_QUERY: "search",
+        }.get(query, "unexpected")
+        subject = variables.get("id") or variables.get("issue") or ""
+        self.requests.append((self.window, self.cycle, kind, subject))
+        if kind == "tracked":
+            if subject in self.rate_limits:
+                return self.rate_limits[subject]
+            if subject in self.failing:
+                return HTTPResult(500, "")
+            issue = {**linear_issue(identifier=subject), "id": f"id-{subject}"}
+            return HTTPResult(200, json.dumps({"data": {"issue": issue}}))
+        if kind == "feeder":
+            return HTTPResult(200, json.dumps({"data": {"issue": {"comments": {"nodes": []}}}}))
+        if kind == "states":
+            nodes = [
+                {
+                    "identifier": f"AUT-{number:03d}",
+                    "branchName": "max/fixture",
+                    "state": {"name": "In Progress", "type": "started"},
+                }
+                for number in variables["numbers"]
+            ]
+            return HTTPResult(200, json.dumps({"data": {"issues": {"nodes": nodes}}}))
+        if kind == "search":
+            return linear_search_page([])
+        return HTTPResult(500, "")
+
+    def reads(self) -> dict[str, float]:
+        with self.queue.connect() as connection:
+            rows = connection.execute("SELECT ticket_id, read_at FROM ticket_reads").fetchall()
+        return {row["ticket_id"]: row["read_at"] for row in rows}
+
+    def run(self, windows: int, *, restart_every: int | None = None) -> None:
+        for window in range(windows):
+            self.window = window
+            if restart_every is not None and window and window % restart_every == 0:
+                self.restart()
+            before = self.reads()
+            for self.cycle in range(2):
+                try:
+                    self.dispatcher.poll_once(self.source)
+                except PollCycleError:
+                    pass
+                self.now[0] += 30
+            changed = {ticket for ticket, at in self.reads().items() if before.get(ticket) != at}
+            assert changed == set(self.processed_in(window)) | (self.read_in(window) & self.failing)
+
+    def read_in(self, window: int, kind: str = "tracked") -> set[str]:
+        return {subject for at, _, seen, subject in self.requests if at == window and seen == kind}
+
+    def processed_in(self, window: int) -> list[str]:
+        return [ticket for at, ticket in self.processed if at == window]
+
+    def count(self, window: int, kind: str) -> int:
+        return sum(at == window and seen == kind for at, _, seen, _ in self.requests)
+
+    def first_window_reading(self, ticket: str) -> int | None:
+        return next(
+            (at for at, _, kind, subject in self.requests if kind == "tracked" and subject == ticket),
+            None,
+        )
+
+    def jobs(self) -> Counter[str]:
+        with self.queue.connect() as connection:
+            rows = connection.execute("SELECT ticket_id FROM jobs").fetchall()
+        return Counter(row["ticket_id"] for row in rows)
+
+
+@pytest.mark.parametrize("restart_every", [1, 2])
+def test_tracked_linear_refs_progress_across_poller_restarts(
+    tmp_path: Path, restart_every: int
+) -> None:
+    windows = _PollWindows(tmp_path, TRACKED_REFS)
+
+    windows.run(8, restart_every=restart_every)
+
+    per_window = min(len(windows.read_in(window)) for window in range(8))
+    bound = math.ceil(len(TRACKED_REFS) / per_window) + 1
+    first_reads = {ticket: windows.first_window_reading(ticket) for ticket in TRACKED_REFS}
+    assert all(first is not None and first < bound for first in first_reads.values())
+    assert first_reads["AUT-040"] is not None
+    assert "AUT-040" in windows.processed_in(first_reads["AUT-040"])
+    assert windows.jobs()["AUT-040"] == 1
+    assert set(windows.jobs().values()) == {1}
+    assert not windows.read_in(1) & windows.read_in(0)
+
+
+def test_tracked_linear_refs_are_read_least_recently_read_first() -> None:
+    reads: list[str] = []
+
+    def transport(url, headers, body, timeout):
+        del url, headers, timeout
+        identifier = json.loads(body)["variables"]["id"]
+        reads.append(identifier)
+        issue = {**linear_issue(identifier=identifier), "id": f"id-{identifier}"}
+        return HTTPResult(200, json.dumps({"data": {"issue": issue}}))
+
+    source = LivePollSource(
+        config(linear=True),
+        environ={"LINEAR_KEY": "key"},
+        gh_runner=FakeGh(FACTORY.format(tickets="linear", ship="handoff")),
+        linear_transport=transport,
+    )
+    refs = (
+        TicketRef("acme/widgets", "AUT-000", "linear", read_at=300.0),
+        TicketRef("acme/widgets", "AUT-001", "linear", read_at=100.0),
+        TicketRef("acme/widgets", "AUT-002", "linear"),
+        TicketRef("acme/widgets", "AUT-003", "linear", read_at=200.0),
+        TicketRef("acme/widgets", "AUT-004", "linear", read_at=900.0, closed=True),
+    )
+
+    source.begin_cycle()
+    source.tracked_tickets(refs)
+
+    assert reads == ["AUT-004", "AUT-002", "AUT-001", "AUT-003", "AUT-000"]
+
+
+def test_stopped_ticket_cadence_holds_even_the_oldest_read(tmp_path: Path) -> None:
+    dispatcher, queue = setup(tmp_path, [1000.0])
+    with queue.connect() as connection:
+        connection.executemany(
+            "INSERT INTO tracked_tickets (repo, ticket_id, tracker, tracked_at)"
+            " VALUES ('acme/widgets', ?, 'linear', 0)",
+            [("AUT-000",), ("AUT-001",)],
+        )
+        connection.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state)"
+            " VALUES ('acme/widgets', 'AUT-000', 'handed-off')"
+        )
+        connection.executemany(
+            "INSERT INTO ticket_reads VALUES ('acme/widgets', ?, ?)",
+            [("AUT-000", 1000.0 - STOPPED_POLL_SECONDS + 1), ("AUT-001", 999.0)],
+        )
+
+    refs = dispatcher._tracked_refs(1000.0)
+
+    assert [(ref.ticket_id, ref.read_at) for ref in refs] == [("AUT-001", 999.0)]
+
+
+@pytest.mark.parametrize(("feeder_reads", "restart_every"), [(10, 1), (20, None)])
+def test_feeder_burst_leaves_tracked_reads_their_reserve(
+    tmp_path: Path, feeder_reads: int, restart_every: int | None
+) -> None:
+    windows = _PollWindows(tmp_path, TRACKED_REFS, feeder_reads=feeder_reads)
+
+    windows.run(8, restart_every=restart_every)
+
+    for window in range(8):
+        assert windows.count(window, "tracked") >= 1
+        assert windows.count(window, "feeder") + windows.count(window, "search") >= 1
+        spent = sum(at == window for at, *_ in windows.requests)
+        assert spent <= WINDOW_REQUESTS - LINEAR_PROCESS_HEADROOM
+        assert all(cycle == 0 for at, cycle, *_ in windows.requests if at == window)
+    assert all(windows.first_window_reading(ticket) is not None for ticket in TRACKED_REFS)
+    assert set(windows.jobs().values()) == {1}
+    assert len(windows.jobs()) == len(TRACKED_REFS)
+    assert not [request for request in windows.requests if request[2] == "unexpected"]
+
+
+def test_low_load_feeder_keeps_discovery_budget(tmp_path: Path) -> None:
+    windows = _PollWindows(tmp_path, ("AUT-000",), feeder_reads=WINDOW_REQUESTS)
+
+    windows.run(2)
+
+    for window in range(2):
+        assert windows.count(window, "tracked") == 1
+        assert windows.count(window, "states") + windows.count(window, "feeder") == (
+            WINDOW_REQUESTS - 1 - LINEAR_PROCESS_HEADROOM
+        )
+
+
+def test_failed_first_tracked_ref_does_not_block_the_rest(tmp_path: Path) -> None:
+    windows = _PollWindows(tmp_path, TRACKED_REFS, feeder_reads=10)
+    windows.failing.add("AUT-000")
+
+    windows.run(8, restart_every=1)
+
+    assert "AUT-000" not in {ticket for _, ticket in windows.processed}
+    assert "AUT-000" not in windows.jobs()
+    for window in range(8):
+        assert windows.read_in(window) - {"AUT-000"}
+    assert all(windows.first_window_reading(ticket) is not None for ticket in TRACKED_REFS)
+    with windows.queue.connect() as connection:
+        errors = connection.execute(
+            "SELECT count(*) FROM poll_errors WHERE ticket_id = 'AUT-000'"
+        ).fetchone()[0]
+    assert errors == len({at for at, _, kind, subject in windows.requests if subject == "AUT-000"})
+
+
+@pytest.mark.parametrize("restart", [True, False])
+@pytest.mark.parametrize(
+    ("limited", "reason"),
+    [
+        (HTTPResult(429, "", {"Retry-After": "120"}), "HTTP 429"),
+        (
+            HTTPResult(200, '{"errors":[{"extensions":{"code":"RATELIMITED"}}]}', {"Retry-After": "120"}),
+            "RATELIMITED",
+        ),
+    ],
+)
+def test_mid_pass_linear_rate_limit_preserves_rotation(
+    tmp_path: Path, limited: HTTPResult, reason: str, restart: bool
+) -> None:
+    windows = _PollWindows(tmp_path, TRACKED_REFS)
+    windows.run(1)
+    before = windows.reads()
+    assert before == dict.fromkeys(TRACKED_REFS[:12], 1000.0)
+
+    windows.window = 1
+    windows.rate_limits["AUT-012"] = limited
+    with pytest.raises(PollCycleError, match=reason):
+        windows.dispatcher.poll_once(windows.source)
+    assert windows.count(1, "tracked") == 1
+    assert windows.read_in(1) == {"AUT-012"}
+    assert windows.reads() == before
+    with windows.queue.connect() as connection:
+        errors = connection.execute("SELECT ticket_id, error FROM poll_errors").fetchall()
+        streaks = connection.execute("SELECT ticket_id, count FROM poll_error_streaks").fetchall()
+        deferrals = connection.execute("SELECT detail FROM poll_deferrals WHERE recorded_at = 1060").fetchone()
+    assert [tuple(row) for row in errors] == [("AUT-012", f"PollSourceError:Linear returned {reason}")]
+    assert [tuple(row) for row in streaks] == [("AUT-012", 1)]
+    assert "Linear rate-limit backoff deferred tracked ticket x40" in deferrals["detail"]
+
+    windows.now[0] += 30
+    windows.dispatcher.poll_once(windows.source)
+    windows.now[0] += 150
+    windows.window = 2
+    windows.rate_limits.clear()
+    if restart:
+        windows.restart()
+    windows.dispatcher.poll_once(windows.source)
+    assert windows.processed_in(2) == list(TRACKED_REFS[12:24])
+
+
+def test_linear_backoff_blocks_the_feeder_and_tracked_reads(tmp_path: Path) -> None:
+    windows = _PollWindows(tmp_path, TRACKED_REFS, feeder_reads=10)
+    windows.dispatcher._record_reads({("acme/widgets", "AUT-000")}, 900.0)
+    windows.source._linear_backoff_until = windows.now[0] + 120
+
+    with pytest.raises(PollCycleError):
+        windows.dispatcher.poll_once(windows.source)
+
+    assert windows.requests == []
+    assert windows.processed == []
+    assert windows.reads() == {"AUT-000": 900.0}
+    with windows.queue.connect() as connection:
+        errors = connection.execute("SELECT repo, ticket_id, error FROM poll_errors").fetchall()
+        deferrals = connection.execute("SELECT detail FROM poll_deferrals").fetchone()[0]
+        assert connection.execute("SELECT count(*) FROM poll_error_streaks").fetchone()[0] == 0
+    assert "Linear rate-limit backoff deferred state reads" in deferrals
+    assert "Linear poll budget" not in deferrals
+    assert errors
+    assert all(
+        row["repo"] == "linear" and row["ticket_id"] == "-" and "backoff" in row["error"]
+        for row in errors
+    )
+
+
+def test_linear_backoff_preserves_nudged_read_until_a_ticket_failure(tmp_path: Path) -> None:
+    windows = _PollWindows(tmp_path, ("AUT-000",))
+    keys = {("acme/widgets", "AUT-000")}
+    windows.dispatcher._record_reads(keys, 900.0)
+    windows.source._linear_backoff_until = windows.now[0] + 120
+
+    windows.dispatcher.poll_nudged(windows.source, keys)
+
+    assert windows.requests == []
+    assert windows.reads() == {"AUT-000": 900.0}
+    with windows.queue.connect() as connection:
+        detail = connection.execute("SELECT detail FROM poll_errors").fetchone()[0]
+    assert "Linear rate-limit backoff is active" in detail
+
+    windows.now[0] += 120
+    windows.failing.add("AUT-000")
+    windows.dispatcher.poll_nudged(windows.source, keys)
+    assert windows.reads() == {"AUT-000": 1120.0}
 
 
 @pytest.mark.parametrize(

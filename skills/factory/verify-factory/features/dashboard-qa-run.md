@@ -22,6 +22,30 @@ Open a QA verdict on the Ticket page, compare the scenarios with their proof and
 
 ## Driving it with verify-factory
 
+### Check the failed proof on ticket 7
+
+Builders and QA each run this check for fresh evidence. QA uses the map and command from the trusted base checkout against its assigned lane. Record the lane commit separately from the verifier checkout. Never reuse builder output as QA proof. Review exercises changes to the verifier itself.
+
+From the repository root, unset the live variables in [Launch](../SKILL.md#launch). Use Python 3.11+ with `requirements.lock` installed and Chrome or Chromium (`CHROME_BIN` can name the executable). Choose **one** command. Both run [Doctor](../SKILL.md#doctor) and check the seeded sign-in drawer before opening the browser.
+
+**Local, before launching a lane.** Set `EVIDENCE=$(mktemp -d "${TMPDIR:-/tmp}/dashboard-qa-run.XXXXXX")`. The command starts its own scratch lane on a free loopback port and cleans it up on exit.
+
+```bash
+python3 scripts/verify_dashboard.py --timeout 120 --out-dir "$EVIDENCE" > "$EVIDENCE/pass-test-output.txt"
+```
+
+**Prebooted lane.** Use the assigned `QA_LANE_DIR`, `QA_LANE_PORT` and `pkgs` from Launch. Set `EVIDENCE` to your fresh [Evidence](../SKILL.md#evidence) directory (`/tmp/swarm-<pr>/worker-<lane>/<flow-id>/` in cloud QA) and run `mkdir -p "$EVIDENCE"`. Adopt only that lane. Never restart, reseed or stop it.
+
+```bash
+python3 scripts/verify_dashboard.py --timeout 120 --adopt-url "http://127.0.0.1:${QA_LANE_PORT:-8787}" --lane-dir "${QA_LANE_DIR:-/tmp/factory-qa-lane}" --out-dir "$EVIDENCE" > "$EVIDENCE/pass-test-output.txt"
+```
+
+Record the expanded command and exit code, then read `cat "$EVIDENCE/pass-test-output.txt"`. Expect exit 0 and `ok: true`. Report `time_to_first_proof_seconds`, `selected_scenario_id` and `proof_scenario_id` (both `qa-2`), `proof_criterion_id` (`ac-2`), checkout `revision` and the fixture's `tested_revision`. Include the paths to that transcript, `screenshot` (`after-screenshot.png`), the phone screenshot (`qa-phone.png` in `layout.observations`) and `browser_events` (`browser-events.json`).
+
+The command checks the initial proof and the layout on desktop and phone. For row changes or other criteria, drive the steps below. Keep separate evidence for each run. On failure save the JSON and repeat Doctor (add `--doctor-only` with the same lane options and no output redirection). If Doctor fails, stop. Builders report `unverified` with the command and output. QA follows the lane brief for a blocked health check. If the tool or browser is unavailable, record the command and error as `unverified`. Use the manual fallback for any checks you can still perform after Doctor passes.
+
+### Manual fallback
+
 Use the default boot and pass `Doctor` in `../SKILL.md`. See [Ticket Run](./dashboard-ticket-run.md) for the fixture preconditions. Set up **Proof** before navigating. Wait for `#link-text` to read `LIVE` and fonts to load on each dashboard page.
 
 ### Read the held run on maxharris1/factory#7
@@ -31,6 +55,7 @@ Use the default boot and pass `Doctor` in `../SKILL.md`. See [Ticket Run](./dash
 - **Scenario table.** Count four `tr.qa-row:not(.qa-off)` rows under `Id`, `Scenario` and `Verdict`. Expect `qa-1` verified, `qa-2` failed, `qa-3` verified and `qa-4` marked `needs you`. Each shows its matching criterion from `ac-1` to `ac-4`. The separate `tr.qa-off` reads `ac-5`, `Needs a real GitHub merge, which the lane cannot do.` and `not run live`. It has no `aria-selected`. Save `after-screenshot.png`.
 - **Lanes.** In `.qa-lanes` check `1 · this change · reported` with a `replay` link ending in `&qa=<run>&lane=1`, then `2 · before it · reported` with `cloud session ↗`. Stay on the run for the proof checks. Follow [Dashboard QA Lane](./dashboard-qa-lane.md) to drive the replay.
 - **Initial proof.** The failed row has `aria-selected="true"`. Beside the table, `#qa-proof` starts with `qa-2 · ac-2`, `failed twice` and `passes without this change`. Check `The sign-off bar stayed disabled after the run loaded.`, the `[blocking]` finding and the `.qp-pre` output `Criterion 2 reads as the brief says.` The file links read `Pass-test output`, `Video of the scenario` and `Browser trace`.
+- **Switch proof.** From `qa-2`, click `qa-4`, then click `qa-2` again. At each transition check the row with `aria-selected="true"` against the heading in `#qa-proof`. Record `qa-4 · ac-4` and `qa-2 · ac-2` with screenshots `qa-4.png` and `qa-2-return.png`. For this check alone, stop here without submitting either decision. Run the browser-error check without `--read-only` or `--expect` and save its output with both observations.
 - **File states.** Click `qa-3`. Expect `qa-3 · ac-3` with no chips. Click `qa-4` for `qa-4 · ac-4`. Above the file list, expect `after-screenshot.png` as the image inside `a.qp-frame`. There are exactly two `.qp-file` rows. The `Pass-test output` link warns `does not match the lane's report: sha256`. The `recycled.png` row is a `div` marked `recycled` with no link. Save `qa-files.png`.
 - **Phone.** Resize to 390 by 844. Check for one `tr.qa-open` immediately after the selected row with `#qa-proof` inside. Tap `qa-2` to move that panel directly below `qa-2`. Expect the same output with just one request for that scenario's `pass-test-output.txt` since opening the run. Scroll down to `Lanes` below the rows. Save `qa-phone.png` and restore desktop width.
 

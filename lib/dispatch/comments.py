@@ -792,6 +792,7 @@ class CommentsMixin:
         key = (ticket.repo.lower(), ticket.ticket_id)
         self._polled[key] = ticket
         self._reconcile_ci_silence(ticket)
+        self._reconcile_main_fix_proof_unavailable(ticket)
         if held:
             if self._sync_base_mismatch(ticket) is not None:
                 self._reconcile_mismatched_restart(ticket)

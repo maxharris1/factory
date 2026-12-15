@@ -2,6 +2,7 @@ import json
 import socket
 import stat
 import subprocess
+import threading
 from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
@@ -11,6 +12,7 @@ import yaml
 
 from lib import cli
 from lib.commands import common
+from lib.commands import project as project_commands
 from lib.commands.project import LocalTracker, _load_progress, _recorded_plan, _trusted
 from lib.project_manifest import validate_manifest
 from lib.project_profiles import render_profile
@@ -136,6 +138,9 @@ def test_cli_dispatches_project_command(project):
     assert "project init" in cli.USAGE
     assert "project adopt" in cli.USAGE
     assert "project plan" in cli.USAGE
+    assert "project doctor" in cli.USAGE
+    assert "project activate" in cli.USAGE
+    assert "project apply" in cli.USAGE
 
 
 def test_init_validates_greenfield_record_read_only(project, capsys):
@@ -695,3 +700,443 @@ def test_local_tracker_refuses_existing_repo_without_metadata(project):
     (sibling / "acme" / "other-repo").mkdir(parents=True)
     result = apply_plan(plan, manifest, trusted, request, approval, LocalTracker(sibling))
     assert result.repo_id.startswith("local-")
+
+
+INTAKE_MANIFEST = MANIFEST + "intake: {label: factory:ready}\n"
+
+
+def _apply_args(digest: str, *extra: str) -> list[str]:
+    return [
+        "project", "apply", "--state", "state", "--orch", "orch.yml", "--features-dir", "features",
+        "--approver", "alice", "--digest", digest, *extra,
+    ]
+
+
+def test_apply_without_rehearse_refuses_live_provisioning(project, capsys):
+    progress, _, _ = _ready_progress(INTAKE_MANIFEST)
+    capsys.readouterr()
+    before = snapshot(project)
+    assert cli.main(_apply_args(progress["plan"]["digest"])) == 2
+    assert "--rehearse" in capsys.readouterr().err
+    assert snapshot(project) == before
+
+    assert cli.main([
+        "project", "apply", "--state", "missing-state", "--orch", "missing.yml",
+        "--approver", "alice", "--digest", "x",
+    ]) == 2
+    assert "live provisioning is not available" in capsys.readouterr().err
+    assert snapshot(project) == before
+
+
+def test_apply_refuses_without_matching_approved_plan(project, capsys):
+    rehearsal = project / "rehearsal"
+    assert cli.main(INIT) == 0
+    capsys.readouterr()
+    assert cli.main(_apply_args("x", "--rehearse", "rehearsal")) == 2
+    assert "run orch project plan first" in capsys.readouterr().err
+    assert not rehearsal.exists()
+
+    progress, _, _ = _ready_progress(INTAKE_MANIFEST)
+    digest = progress["plan"]["digest"]
+    saved = PROGRESS.read_bytes()
+    capsys.readouterr()
+
+    def refused(args, code, message, *, progress_bytes=saved):
+        assert cli.main(args) == code
+        assert message in capsys.readouterr().err
+        assert PROGRESS.read_bytes() == progress_bytes
+        assert not rehearsal.exists()
+
+    refused(_apply_args("0" * 64, "--rehearse", "rehearsal"), 1, "halted: unapproved")
+    bob = _apply_args(digest, "--rehearse", "rehearsal")
+    bob[bob.index("alice")] = "bob"
+    refused(bob, 1, "halted: unapproved")
+    refused(_apply_args(digest, "--rehearse", "state/.."), 2, "rehearsal directory")
+
+    Path("orch.yml").write_text(ORCH.replace("[alice]", "[alice, bob]"))
+    refused(_apply_args(digest, "--rehearse", "rehearsal"), 1, "halted: stale-plan")
+    Path("orch.yml").write_text(ORCH.replace("alice", "bob"))
+    refused(_apply_args(digest, "--rehearse", "rehearsal"), 1, "review.owners[0] untrusted-owner")
+    Path("orch.yml").write_text(ORCH)
+
+    for tampered in (
+        {**progress, "plan": {**progress["plan"], "digest": "0" * 64}},
+        {**progress, "plan": {**progress["plan"], "manifest_sha256": "0" * 64}},
+    ):
+        PROGRESS.write_text(json.dumps(tampered))
+        refused(_apply_args(digest, "--rehearse", "rehearsal"), 1, "halted: stale-plan",
+                progress_bytes=PROGRESS.read_bytes())
+    adopt = {**progress, "plan": {**progress["plan"], "plan": {**progress["plan"]["plan"], "mode": "adopt"}}}
+    PROGRESS.write_text(json.dumps(adopt))
+    refused(_apply_args(digest, "--rehearse", "rehearsal"), 1, "halted: unsupported-mode",
+            progress_bytes=PROGRESS.read_bytes())
+
+    assert cli.main([
+        "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
+        "--features-dir", "features",
+    ]) == 0
+    blocked = json.loads(PROGRESS.read_text())["plan"]["digest"]
+    capsys.readouterr()
+    refused(_apply_args(blocked, "--rehearse", "rehearsal"), 1, "halted: blocked",
+            progress_bytes=PROGRESS.read_bytes())
+
+
+def test_apply_rehearses_create_into_local_directory(project, capsys):
+    progress, manifest, _ = _ready_progress(INTAKE_MANIFEST)
+    digest = progress["plan"]["digest"]
+    capsys.readouterr()
+    inputs = {name: Path(name).read_bytes() for name in ("orch.yml", "manifest.yml")}
+    args = _apply_args(digest, "--rehearse", "rehearsal", "--json")
+    args[args.index("alice")] = "ALICE"
+
+    assert cli.main(args) == 0
+    record = json.loads(capsys.readouterr().out)
+    saved = json.loads(PROGRESS.read_text())
+    assert saved == {**progress, "approval": {"approver": "ALICE", "digest": digest}, "apply": record}
+    repo_root = project / "rehearsal" / "acme" / "book-vote"
+    branch_root = repo_root / "branches" / "main"
+    rendered = render_profile(manifest, "python", "acme/book-vote")
+    assert record["seeded"] == [item.path for item in rendered]
+    assert record["rehearse"] == str(project / "rehearsal")
+    assert record["labels"] == ["factory:ready"]
+    for item in rendered:
+        assert (branch_root / item.path).read_bytes() == item.text.encode()
+    assert stat.S_IMODE((branch_root / "scripts/setup.sh").stat().st_mode) & 0o111
+    repo_meta = json.loads((repo_root / "repo.json").read_text())
+    assert repo_meta["repo_id"] == record["repo_id"]
+    assert repo_meta["marker"]["plan_digest"] == digest
+    assert json.loads((repo_root / "labels.json").read_text()) == ["factory:ready"]
+    assert {name: Path(name).read_bytes() for name in inputs} == inputs
+
+    tree = _tree_snapshot(project / "rehearsal")
+    assert cli.main(_apply_args(digest, "--rehearse", "rehearsal")) == 0
+    assert "Rehearsed acme/book-vote" in capsys.readouterr().out
+    assert _tree_snapshot(project / "rehearsal") == tree
+
+    applied = PROGRESS.read_bytes()
+    (branch_root / "owner-notes.md").write_bytes(b"foreign")
+    assert cli.main(_apply_args(digest, "--rehearse", "rehearsal")) == 1
+    assert "halted: unowned-file" in capsys.readouterr().err
+    assert PROGRESS.read_bytes() == applied
+
+    assert cli.main([
+        "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
+        "--visibility", "private", "--create-owner", "acme", "--features-dir", "features",
+    ]) == 0
+    replanned = json.loads(PROGRESS.read_text())
+    assert "approval" not in replanned and "apply" not in replanned
+
+
+def test_apply_serializes_rehearsal_against_replanning(project, capsys, monkeypatch):
+    progress, _, _ = _ready_progress(INTAKE_MANIFEST)
+    digest = progress["plan"]["digest"]
+    real_apply = project_commands.apply_plan
+    replan_codes: list[int] = []
+    replan = threading.Thread(target=lambda: replan_codes.append(cli.main([
+        "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
+        "--visibility", "public", "--create-owner", "acme", "--features-dir", "features",
+    ])))
+    blocked: list[bool] = []
+
+    def replan_midway(*args):
+        replan.start()
+        replan.join(timeout=0.5)
+        blocked.append(replan.is_alive())
+        return real_apply(*args)
+
+    monkeypatch.setattr(project_commands, "apply_plan", replan_midway)
+    capsys.readouterr()
+    code = cli.main(_apply_args(digest, "--rehearse", "rehearsal"))
+    replan.join(timeout=10)
+    assert blocked == [True]
+    assert code == 0
+    assert replan_codes == [2]
+    assert "changed while planning" in capsys.readouterr().err
+    saved = json.loads(PROGRESS.read_text())
+    assert saved["plan"]["digest"] == digest
+    assert saved["apply"]["digest"] == digest
+    marker = json.loads((project / "rehearsal" / "acme" / "book-vote" / "repo.json").read_text())["marker"]
+    assert marker["plan_digest"] == digest
+
+
+def test_concurrent_plan_fails_only_when_apply_changed_progress(project, capsys, monkeypatch):
+    progress, _, _ = _ready_progress(INTAKE_MANIFEST)
+    digest = progress["plan"]["digest"]
+    assert cli.main(_apply_args(digest, "--rehearse", "rehearsal")) == 0
+    real_apply = project_commands.apply_plan
+    replan_codes: list[int] = []
+    replan = threading.Thread(target=lambda: replan_codes.append(cli.main([
+        "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
+        "--visibility", "public", "--create-owner", "acme", "--features-dir", "features",
+    ])))
+    blocked: list[bool] = []
+
+    def replan_midway(*args):
+        replan.start()
+        replan.join(timeout=0.5)
+        blocked.append(replan.is_alive())
+        return real_apply(*args)
+
+    monkeypatch.setattr(project_commands, "apply_plan", replan_midway)
+    capsys.readouterr()
+    assert cli.main(_apply_args(digest, "--rehearse", "rehearsal")) == 0
+    replan.join(timeout=10)
+    assert blocked == [True]
+    assert replan_codes == [0]
+    saved = json.loads(PROGRESS.read_text())
+    assert saved["plan"]["digest"] != digest
+    assert "approval" not in saved and "apply" not in saved
+    usage = " ".join(cli.USAGE.split())
+    assert "a concurrent plan waits for it and then fails if apply changed DIR/progress.json" in usage
+
+
+def test_apply_halts_on_pinned_id_before_creating_rehearsal_repo(project, capsys):
+    pinned = INTAKE_MANIFEST.replace("base: main}", "base: main, repo_id: '12345'}")
+    progress, _, _ = _ready_progress(pinned)
+    saved = PROGRESS.read_bytes()
+    capsys.readouterr()
+    assert cli.main(_apply_args(progress["plan"]["digest"], "--rehearse", "rehearsal")) == 1
+    assert "halted: identity-mismatch" in capsys.readouterr().err
+    assert PROGRESS.read_bytes() == saved
+    assert not (project / "rehearsal" / "acme").exists()
+
+    unpinned, _, _ = _ready_progress(INTAKE_MANIFEST)
+    capsys.readouterr()
+    assert cli.main(_apply_args(unpinned["plan"]["digest"], "--rehearse", "rehearsal")) == 0
+    assert "approval" in json.loads(PROGRESS.read_text())
+
+
+HEAD = "a" * 40
+QA_RUN = {
+    "link": "https://github.com/acme/book-vote/pull/1#qa",
+    "source": "dispatched",
+    "result": "PASS",
+    "configured_lane": True,
+    "live_scenarios": True,
+    "evidence_stored": True,
+}
+PROOFS = [
+    {"check": check, "ok": True, "link": f"https://ci.example/{check}"}
+    for check in ("config", "installation", "build", "checks", "evidence", "isolation")
+]
+PILOT_RUN = {
+    "repo": "acme/book-vote",
+    "ticket": {"issue": "acme/book-vote#1", "pr": "acme/book-vote#2"},
+    "head": HEAD,
+    "ci": {"head": HEAD, "conclusion": "success", "link": "https://ci.example/run"},
+    "qa": [{"head": HEAD, "run": QA_RUN}],
+    "evidence": [{"head": HEAD, "link": "https://evidence.example/1"}],
+    "merge": {"head": HEAD, "merged": True, "link": "https://github.com/acme/book-vote/pull/2"},
+    "files": ["lib/dashboard.py"],
+}
+COMPLETE = {
+    "proofs": PROOFS,
+    "qa_runs": [QA_RUN],
+    "pilot": {
+        "approval": {"approver": "alice", "project_id": "book-vote", "repo": "acme/book-vote"},
+        "run": PILOT_RUN,
+    },
+}
+ASSESSMENT = ["--state", "state", "--orch", "orch.yml", "--evidence", "evidence.yml"]
+DOCTOR = ["project", "doctor", *ASSESSMENT]
+ACTIVATE = ["project", "activate", *ASSESSMENT]
+
+
+def _doctor(capsys, evidence, *extra):
+    Path("evidence.yml").write_text(evidence if isinstance(evidence, str) else yaml.safe_dump(evidence))
+    before = _tree_snapshot(Path("."))
+    code = cli.main([*DOCTOR, *extra])
+    assert _tree_snapshot(Path(".")) == before
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def test_doctor_reports_readiness_remedies_and_pilot_repairs(project, capsys):
+    assert cli.main(INIT) == 0
+    Path("factory.md").write_bytes((common.ROOT / "factory.md").read_bytes())
+    capsys.readouterr()
+
+    incomplete = {
+        **COMPLETE,
+        "proofs": [p for p in PROOFS if p["check"] != "build"],
+        "pilot": {**COMPLETE["pilot"], "run": {**PILOT_RUN, "ci": {**PILOT_RUN["ci"], "conclusion": "failure"}}},
+    }
+    code, out, _ = _doctor(capsys, incomplete, "--factory", "factory.md")
+    assert code == 1
+    assert "build: missing" in out
+    assert "remedy: build the project in a fresh lane checkout" in out
+    assert f"ci: failed - CI failed at {HEAD}" in out
+    assert f"[pilot:book-vote:acme/book-vote:ci:{HEAD}]" in out
+    assert "resume from ci" in out
+    assert "recommend activation: no" in out
+    assert out.rstrip().endswith("operator approval required")
+
+    code, out, _ = _doctor(capsys, incomplete, "--factory", "factory.md", "--json")
+    payload = json.loads(out)
+    assert code == 1
+    assert payload["ready"] is False
+    assert payload["delivered"] is False
+    assert payload["recommend_activation"] is False
+    assert payload["operator_approval_required"] is True
+    assert payload["remediation"][0][0] == "build"
+    assert payload["repairs"][0]["key"] == f"pilot:book-vote:acme/book-vote:ci:{HEAD}"
+    assert payload["resume_from"] == "ci"
+    assert payload["factory_sha256"] == sha256(Path("factory.md").read_bytes()).hexdigest()
+    assert payload["evidence_sha256"] == sha256(Path("evidence.yml").read_bytes()).hexdigest()
+
+    code, out, _ = _doctor(capsys, COMPLETE, "--factory", "factory.md")
+    assert code == 0
+    assert "recommend activation: yes" in out
+    assert "operator approval required" in out
+    code, out, _ = _doctor(capsys, COMPLETE, "--factory", "factory.md", "--json")
+    payload = json.loads(out)
+    assert code == 0
+    assert payload["recommend_activation"] is True
+    assert payload["operator_approval_required"] is True
+    assert {"name": "qa", "status": "verified"}.items() <= next(
+        step for step in payload["pilot"]["steps"] if step["name"] == "qa"
+    ).items()
+
+    code, out, _ = _doctor(capsys, COMPLETE, "--json")
+    qa_step = next(step for step in json.loads(out)["pilot"]["steps"] if step["name"] == "qa")
+    assert code == 0
+    assert (qa_step["status"], qa_step["detail"]) == ("inapplicable", "factory.md enables no QA for this repo")
+    assert json.loads(out)["factory_sha256"] is None
+
+    Path("bad.md").write_text("---\nnot_a_key: 1\n---\n")
+    code, out, err = _doctor(capsys, COMPLETE, "--factory", "bad.md")
+    assert (code, out) == (1, "")
+    assert "bad.md: " in err
+    code, _, err = _doctor(capsys, COMPLETE, "--factory", "absent.md")
+    assert code == 2
+    assert "absent.md" in err
+    Path("evidence.yml").unlink()
+    assert cli.main([*DOCTOR[:-1], "absent.yml"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("evidence", "where"),
+    [
+        ({**COMPLETE, "qa_runs": [{**QA_RUN, "configured_lane": "true"}]}, "qa_runs[0].configured_lane"),
+        ({**COMPLETE, "extra": 1}, "unknown key 'extra'"),
+        ("proofs: []\nproofs: []\n", "duplicate key"),
+        (
+            {**COMPLETE, "pilot": {"approval": {**COMPLETE["pilot"]["approval"], "project_id": 7}}},
+            "pilot.approval.project_id",
+        ),
+        (
+            {**COMPLETE, "pilot": {"run": {**PILOT_RUN, "ci": {**PILOT_RUN["ci"], "conclusion": "ok"}}}},
+            "pilot.run.ci.conclusion",
+        ),
+        (
+            {**COMPLETE, "qa_runs": [{k: v for k, v in QA_RUN.items() if k != "source"}]},
+            "qa_runs[0]: missing key 'source'",
+        ),
+        ({**COMPLETE, "proofs": "build"}, "proofs: expected a list"),
+        ({**COMPLETE, "proofs": [{**PROOFS[0], "link": " "}]}, "proofs[0]: config proof needs a link"),
+        ("- proofs\n", "evidence: expected a mapping"),
+    ],
+)
+def test_doctor_rejects_malformed_evidence(project, capsys, evidence, where):
+    assert cli.main(INIT) == 0
+    capsys.readouterr()
+    code, out, err = _doctor(capsys, evidence)
+    assert (code, out) == (2, "")
+    assert where in err
+
+
+def test_activate_requires_authority_and_pilot_evidence(project, capsys):
+    command = [*ACTIVATE, "--factory", "factory.md"]
+    authorized = [*command, "--authorize", "--actor", "ALICE"]
+    evidence = Path("evidence.yml")
+
+    def refused(args, reason):
+        before = _tree_snapshot(project)
+        assert cli.main(args) == 1
+        out, err = capsys.readouterr()
+        assert err.strip() == reason
+        assert _tree_snapshot(project) == before
+        return out
+
+    refused(command, "activation needs explicit --authorize")
+    refused([*command, "--authorize"], "activation needs --actor LOGIN")
+    assert cli.main(INIT) == 0
+    capsys.readouterr()
+    Path("factory.md").write_bytes((common.ROOT / "factory.md").read_bytes())
+    evidence.write_text(yaml.safe_dump(COMPLETE))
+    refused([*command, "--actor", "alice"], "activation needs explicit --authorize")
+    refused([*command, "--authorize", "--actor", "mallory"], "mallory is not a trusted reviewer in orch.yml")
+
+    def pilot_with(**changes):
+        return {**COMPLETE["pilot"], "run": {**PILOT_RUN, **changes}}
+
+    failed_build = [{**p, "ok": False} if p["check"] == "build" else p for p in PROOFS]
+    for changes, detail in (
+        ({"pilot": pilot_with(simulated=True)}, "a simulated run proves no delivered change"),
+        ({"pilot": pilot_with(merge={**PILOT_RUN["merge"], "merged": False})}, "closed without merging"),
+        ({"proofs": failed_build}, "build: failed"),
+        ({"qa_runs": []}, "no QA run has been recorded"),
+    ):
+        evidence.write_text(yaml.safe_dump({**COMPLETE, **changes}))
+        reason = "activation refused: readiness or pilot evidence incomplete"
+        out = refused(authorized, reason)
+        assert detail in out
+        assert "recommend activation: no" in out
+        assert cli.main([*DOCTOR, "--factory", "factory.md", "--json"]) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert json.loads(refused([*authorized, "--json"], reason)) == report
+
+    evidence.write_text(yaml.safe_dump(COMPLETE))
+    before = snapshot(project)
+    assert cli.main(authorized) == 0
+    out, err = capsys.readouterr()
+    assert not err
+    assert "Activated book-vote by ALICE" in out
+    assert f"Saved progress to {PROGRESS}" in out
+    assert snapshot(project) == {**before, PROGRESS: PROGRESS.read_bytes()}
+    progress = json.loads(PROGRESS.read_text())
+    activation = progress.pop("activation")
+    assert progress == json.loads(before[PROGRESS])
+    assert activation == {
+        "actor": "ALICE",
+        "manifest_sha256": sha256(MANIFEST.encode()).hexdigest(),
+        "plan_digest": None,
+        "evidence_sha256": sha256(evidence.read_bytes()).hexdigest(),
+        "factory_sha256": sha256(before[Path("factory.md")]).hexdigest(),
+        "pilot_head": HEAD,
+        "host_tasks": [
+            "Register acme/book-vote in orch.yml on the factory host and reload the poller",
+            "Promote qa.gate only through a reviewed factory.md change once the promotion bar is met "
+            "(0/3 clean dispatched runs)",
+        ],
+    }
+    assert all(task in out for task in activation["host_tasks"])
+
+
+def test_activate_json_includes_recorded_plan(project, capsys):
+    progress, _, _ = _ready_progress()
+    capsys.readouterr()
+    Path("evidence.yml").write_text(yaml.safe_dump(COMPLETE))
+    assert cli.main([*ACTIVATE, "--authorize", "--actor", "alice", "--json"]) == 0
+    activation = json.loads(capsys.readouterr().out)
+    assert activation == json.loads(PROGRESS.read_text())["activation"]
+    assert activation["factory_sha256"] is None
+    assert activation["plan_digest"] == progress["plan"]["digest"]
+    tasks = progress["plan"]["plan"]["host_tasks"]
+    assert activation["host_tasks"][:len(tasks)] == tasks
+
+
+def test_activate_preserves_concurrent_progress(project, capsys, monkeypatch):
+    assert cli.main(INIT) == 0
+    Path("evidence.yml").write_text(yaml.safe_dump(COMPLETE))
+    concurrent = PROGRESS.read_text() + "\n"
+    load_evidence = project_commands._load_evidence
+
+    def update_during_assessment(path):
+        PROGRESS.write_text(concurrent)
+        return load_evidence(path)
+
+    monkeypatch.setattr(project_commands, "_load_evidence", update_during_assessment)
+    assert cli.main([*ACTIVATE, "--authorize", "--actor", "alice"]) == 2
+    assert "changed while activating" in capsys.readouterr().err
+    assert PROGRESS.read_text() == concurrent

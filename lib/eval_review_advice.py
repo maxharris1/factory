@@ -225,7 +225,7 @@ def blind(arms: Sequence[Arm], outputs: Sequence[ReviewOutput], *, salt: str) ->
     for output in outputs:
         arm = by_arm[output.arm_id]
         for index, text in enumerate(advice_items(output.text)):
-            item_id = hashlib.sha256(f"{salt}\x1f{arm.arm_id}\x1f{index}".encode()).hexdigest()[:16]
+            item_id = hashlib.sha256(f"{salt}\x1f{arm.arm_id}\x1f{index}\x1f{text}".encode()).hexdigest()[:16]
             items.append(BlindItem(item_id, arm.case_id, text))
             arm_by_item[item_id] = arm.arm_id
     return BlindPacket(tuple(sorted(items, key=lambda item: item.item_id)), arm_by_item)
@@ -362,6 +362,11 @@ def compare(
         tuple(item for item in packet.items if packet.arm_by_item[item.item_id] in kept),
         {item_id: arm_id for item_id, arm_id in packet.arm_by_item.items() if arm_id in kept},
     )
+    for arm in scored:
+        expected_texts = sorted(advice_items(output_by_arm[arm.arm_id].text))
+        actual_texts = sorted(item.text for item in kept_packet.items if kept_packet.arm_by_item[item.item_id] == arm.arm_id)
+        if actual_texts != expected_texts:
+            raise AdviceError("blind packet does not match review outputs")
     labels = _labels(kept_packet, {k: v for k, v in assessments.items() if k in kept_packet.arm_by_item}, known)
     by_item_arm: dict[str, list[tuple[str, str | None]]] = {}
     for item_id, arm_id in kept_packet.arm_by_item.items():

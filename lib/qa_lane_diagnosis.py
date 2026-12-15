@@ -1,0 +1,1503 @@
+"""Join QA lane census to observed milestones and replay bounded recovery advice (#5532).
+
+Pure read-only analysis over frozen `qa_lanes` snapshots, `qa_lane_progress`
+records, and recovery replay cases. Performs no retries, delivery, or state
+mutation.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import sqlite3
+import tempfile
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Literal
+
+from lib.eval_lane_health import (
+    OUTCOMES,
+    EvalLaneHealthError,
+    LaneHealth,
+    build as build_census,
+    render as render_census,
+)
+from lib.qa_attribution import Check, LaneChecks, Role, ScenarioResult, attribute_failure
+from lib.qa_lane_progress import (
+    SERIALIZED_KEYS,
+    Attempt,
+    LaneProgress,
+    Milestone,
+    diagnose,
+)
+from lib.qa_recovery import Action, QaFailure, recommend
+
+STAGES: tuple[str, ...] = (
+    "no-runner-response",
+    "accepted-without-activity",
+    "accepted-without-checkpoint",
+    "activity-without-checkpoint",
+    "checkpoint-without-bundle",
+    "handover-complete",
+    "unobserved",
+)
+STALL_STAGES: frozenset[str] = frozenset({
+    "no-runner-response",
+    "accepted-without-activity",
+    "accepted-without-checkpoint",
+    "activity-without-checkpoint",
+    "checkpoint-without-bundle",
+})
+SILENT_STAGES: frozenset[str] = frozenset({
+    "no-runner-response",
+    "accepted-without-activity",
+    "accepted-without-checkpoint",
+    "activity-without-checkpoint",
+    "unobserved",
+})
+MEASURED_INTERVALS: tuple[tuple[str, Milestone, Milestone], ...] = (
+    ("launch→accept", Milestone.LAUNCH_CALLED, Milestone.RUNNER_ACCEPTED),
+    ("accept→activity", Milestone.RUNNER_ACCEPTED, Milestone.FIRST_ACTIVITY),
+    ("activity→checkpoint", Milestone.FIRST_ACTIVITY, Milestone.CHECKPOINT),
+    ("checkpoint→bundle", Milestone.CHECKPOINT, Milestone.BUNDLE),
+)
+ALL_INTERVALS: tuple[str, ...] = (
+    "launch→accept",
+    "accept→activity",
+    "activity→checkpoint",
+    "checkpoint→bundle",
+    "boot",
+    "doctor",
+)
+DEFAULT_REQUIRED_CHECKS: frozenset[str] = frozenset({"ci", "qa-evidence", "review"})
+DEFAULT_ACTIVITY_OBSERVABLE_RUNNERS: frozenset[str] = frozenset({"cursor-cloud"})
+MIN_CONCENTRATION_SAMPLES = 3
+CONCENTRATION_SHARE_THRESHOLD = 0.5
+
+_REASONS = {
+    "no-result-in-time": "no-result",
+    "ended-without-result": "no-result",
+    "handover-timeout": "missing-handover",
+    "handover-ended": "missing-handover",
+}
+_STATES = {
+    "reported": "product",
+    "dropped": "failed",
+    "cancelled": "cancelled",
+    "pending": "active",
+    "launching": "active",
+    "running": "active",
+}
+_IDENTITY = ("repo", "pr", "kind", "slice", "head")
+_TIMED = frozenset(OUTCOMES) - {"active", "unknown"}
+_LOST_OUTCOMES = _TIMED - {"product"}
+_MILESTONES_BY_NAME: dict[str, Milestone] = {m.name: m for m in Milestone}
+
+
+@dataclass(frozen=True)
+class DurationDistribution:
+    sample_size: int
+    total_attempts: int
+    total_seconds: float
+    min_seconds: float | None
+    p50_seconds: float | None
+    p90_seconds: float | None
+    max_seconds: float | None
+    unknown_counts: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    reconciled: bool
+    lanes: int
+    attempts: int
+    retries: int
+    timed_lanes: int
+    lane_seconds: float
+    attempt_outcomes: dict[str, int]
+    attempt_seconds: dict[str, float]
+    lost_attempt_seconds: float
+    untimed_attempts: int
+    mismatches: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DelayFinding:
+    status: Literal["concentrated", "withheld"]
+    kind: Literal["measured-interval", "stall-stage"] | None
+    stage: str | None
+    measured_cost_seconds: float | None
+    sample_size: int
+    total_attempts: int
+    share: float | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class RunnerDiagnosis:
+    runner: str
+    lanes: int
+    attempts: int
+    retries: int
+    attempt_outcomes: dict[str, int]
+    attempt_seconds: dict[str, float]
+    lost_attempt_seconds: float
+    observed_attempts: int
+    unobserved_attempts: int
+    stage_counts: dict[str, int]
+    stage_lost_seconds: dict[str, float]
+    milestone_coverage: dict[str, int]
+    attempt_duration: DurationDistribution
+    time_to_first_evidence: DurationDistribution
+    intervals: dict[str, DurationDistribution]
+    within_attempt_measured_seconds: dict[str, float]
+    unknown_attempt_seconds: float
+    delay_finding: DelayFinding
+
+
+@dataclass(frozen=True)
+class RecoveryCase:
+    case_id: str
+    label: str
+    head: str
+    current: QaFailure | None = None
+    history: tuple[QaFailure, ...] = ()
+    proof: bool = False
+    attempts_left: int = 1
+    required: frozenset[str] = DEFAULT_REQUIRED_CHECKS
+    doctor_ok: bool | None = None
+    doctor_detail: str | None = None
+    stage: str | None = None
+    outcome: str | None = None
+    head_checks: LaneChecks | None = None
+    base_checks: LaneChecks | None = None
+    evidence: str = ""
+
+
+@dataclass(frozen=True)
+class RecoveryReplay:
+    case_id: str
+    label: str
+    cause: str
+    action: Action
+    owner: Role
+    repeats: int
+    health_check: str | None
+    doctor_status: Literal["passed", "failed", "unverified", "not-required"]
+    required: frozenset[str]
+    evidence: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class LaneDiagnosisReport:
+    project: str
+    since: str
+    until: str
+    census: LaneHealth
+    reconciliation: Reconciliation
+    runners: dict[str, RunnerDiagnosis]
+    delay_finding: DelayFinding
+    recovery_replays: tuple[RecoveryReplay, ...]
+
+
+@dataclass(frozen=True)
+class _ResolvedAttempt:
+    id: str
+    lane: tuple
+    runner: str
+    kind: str
+    start: float | None
+    outcome: str
+    end: float | None
+    started: float | None
+    activity_observable: bool | None
+
+
+def parse_utc(value: str) -> datetime:
+    text = value.strip()
+    if text.endswith("Z") or text.endswith("z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise EvalLaneHealthError(f"invalid UTC timestamp: {value!r}") from exc
+    if dt.utcoffset() != timedelta(0):
+        raise EvalLaneHealthError(f"bound {value!r} is not UTC")
+    return dt.astimezone(timezone.utc)
+
+
+def _epoch(bound: datetime) -> float:
+    if bound.utcoffset() != timedelta(0):
+        raise EvalLaneHealthError(f"bound {bound.isoformat()} is not UTC")
+    return bound.timestamp()
+
+
+def _iso_utc(bound: datetime) -> str:
+    return bound.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _outcome(state: str, reason: str | None) -> str:
+    if state == "timed-out":
+        return _REASONS.get(reason or "", "unknown")
+    if state == "gap":
+        return _REASONS.get(reason or "", "failed")
+    return _STATES.get(state, "unknown")
+
+
+def _agreed(values: Iterable) -> object:
+    distinct = set(values)
+    return distinct.pop() if len(distinct) == 1 else None
+
+
+def _valid_runner_history(seen: list[dict]) -> bool:
+    if len({o["runner"] for o in seen}) == 1:
+        return True
+    if any(o["at"] is None for o in seen):
+        return False
+    ordered = sorted(seen, key=lambda o: o["at"])
+    launching = True
+    for previous, current in zip(ordered, ordered[1:]):
+        launching = launching and previous["state"] == "launching"
+        if previous["runner"] != current["runner"] and (not launching or previous["at"] == current["at"]):
+            return False
+    return True
+
+
+def _infer_obs_activity_observable(last: list[dict]) -> bool | None:
+    explicit = [o["activity_observable"] for o in last if isinstance(o.get("activity_observable"), bool)]
+    if explicit and len(set(explicit)) == 1:
+        return explicit[0]
+    if all("activity_polls" in o for o in last):
+        flags = {o["activity_polls"] is not None for o in last}
+        if len(flags) == 1:
+            return flags.pop()
+    return None
+
+
+def _resolve_attempt(lane_id: str, seen: list[dict], until: float) -> _ResolvedAttempt:
+    identities = {tuple(str(o[key]).lower() if key == "repo" else o[key] for key in _IDENTITY) for o in seen}
+    if len(identities) > 1 or not _valid_runner_history(seen):
+        raise EvalLaneHealthError(f"lane {lane_id} changes identity between observations")
+    timed = [o for o in seen if o["at"] is not None]
+    before = [o for o in timed if o["at"] < until]
+    candidates = before or timed or seen
+    last_at = max((o["at"] for o in candidates if o["at"] is not None), default=None)
+    last = [o for o in candidates if o["at"] == last_at]
+    ident = identities.pop()
+    runner = last[0]["runner"]
+    lane = (*ident, runner)
+    kind = ident[2]
+    obs_observable = _infer_obs_activity_observable(last)
+    started = _agreed(o["started_at"] for o in last)
+    start = min((o["at"] for o in timed), default=None) if started is None else started
+    if not before or len(timed) < len(seen):
+        return _ResolvedAttempt(lane_id, lane, runner, kind, start, "unknown", None, started, obs_observable)
+    final = _agreed((o["state"], o["reason"]) for o in last)
+    finishes = {o.get("finished_at") for o in last}
+    if started is None or final is None or len(finishes) > 1 or last_at < started:
+        return _ResolvedAttempt(lane_id, lane, runner, kind, start, "unknown", None, started, obs_observable)
+    outcome = _outcome(*final)
+    if outcome not in _TIMED:
+        return _ResolvedAttempt(lane_id, lane, runner, kind, start, outcome, None, started, obs_observable)
+    changed = max((o["at"] for o in before if (o["state"], o["reason"]) != final), default=None)
+    finished = finishes.pop()
+    end = (
+        finished
+        if finished is not None
+        else min(
+            o["at"]
+            for o in before
+            if (o["state"], o["reason"]) == final and (changed is None or o["at"] > changed)
+        )
+    )
+    if not started <= end <= last_at:
+        return _ResolvedAttempt(lane_id, lane, runner, kind, start, "unknown", None, started, obs_observable)
+    return _ResolvedAttempt(lane_id, lane, runner, kind, start, outcome, end, started, obs_observable)
+
+
+def _finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+def _parse_progress_record(
+    raw: LaneProgress | Mapping[str, object],
+) -> tuple[Attempt, dict[Milestone, float], bool | None] | None:
+    if isinstance(raw, LaneProgress):
+        return raw.attempt, dict(raw.observed), raw.activity_observable
+    if not isinstance(raw, Mapping) or set(raw.keys()) != SERIALIZED_KEYS:
+        return None
+    lane_id, run_id, attempt_no, runner = raw["lane_id"], raw["run_id"], raw["attempt"], raw["runner"]
+    if (
+        not isinstance(lane_id, str)
+        or not lane_id
+        or not isinstance(run_id, str)
+        or not isinstance(runner, str)
+        or not runner
+        or type(attempt_no) is not int
+        or attempt_no < 1
+    ):
+        return None
+    raw_observed = raw["observed"]
+    if not isinstance(raw_observed, Mapping):
+        return None
+    observed: dict[Milestone, float] = {}
+    for key, value in raw_observed.items():
+        if not isinstance(key, str) or key not in _MILESTONES_BY_NAME:
+            return None
+        ts = _finite_float(value)
+        if ts is None:
+            return None
+        observed[_MILESTONES_BY_NAME[key]] = ts
+    raw_reached = raw["reached"]
+    if raw_reached is None:
+        reached: Milestone | None = None
+    elif isinstance(raw_reached, str) and raw_reached in _MILESTONES_BY_NAME:
+        reached = _MILESTONES_BY_NAME[raw_reached]
+    else:
+        return None
+    if (reached is None) != (not observed):
+        return None
+    if reached is not None and reached != max(observed):
+        return None
+    return Attempt(lane_id=lane_id, run_id=run_id, attempt=attempt_no, runner=runner), observed, None
+
+
+def _index_progress(
+    progress_records: Iterable[LaneProgress | Mapping[str, object]],
+) -> dict[tuple[str, str], tuple[Attempt, dict[Milestone, float], bool | None] | None]:
+    indexed: dict[tuple[str, str], tuple[Attempt, dict[Milestone, float], bool | None] | None] = {}
+    for raw in progress_records:
+        parsed = _parse_progress_record(raw)
+        if parsed is None:
+            continue
+        key = (parsed[0].lane_id, parsed[0].runner)
+        if key not in indexed:
+            indexed[key] = parsed
+        elif indexed[key] != parsed:
+            indexed[key] = None
+    return indexed
+
+
+def _progress_before_cutoff(
+    attempt: _ResolvedAttempt,
+    entry: tuple[Attempt, dict[Milestone, float], bool | None] | None,
+    *,
+    until: float,
+    activity_observable_runners: frozenset[str],
+) -> LaneProgress | None:
+    if entry is None:
+        return None
+    prog_attempt, observed, explicit_observable = entry
+    if prog_attempt.runner != attempt.runner:
+        return None
+    before = {m: ts for m, ts in observed.items() if ts < until}
+    if not before:
+        return None
+    if explicit_observable is not None:
+        observable = explicit_observable
+    elif Milestone.FIRST_ACTIVITY in before:
+        observable = True
+    elif attempt.activity_observable is not None:
+        observable = attempt.activity_observable
+    else:
+        observable = attempt.runner in activity_observable_runners
+    return LaneProgress(
+        attempt=prog_attempt,
+        reached=max(before),
+        observed=before,
+        activity_observable=observable,
+    )
+
+
+def _percentile(sorted_values: Sequence[float], q: float) -> float:
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    idx = q * (len(sorted_values) - 1)
+    lo = math.floor(idx)
+    hi = math.ceil(idx)
+    if lo == hi:
+        return sorted_values[lo]
+    return sorted_values[lo] + (idx - lo) * (sorted_values[hi] - sorted_values[lo])
+
+
+def _distribution(
+    values: Sequence[float],
+    total_attempts: int,
+    unknown_counts: Mapping[str, int] | None = None,
+) -> DurationDistribution:
+    unknown = {k: int(v) for k, v in sorted((unknown_counts or {}).items()) if v > 0}
+    if not values:
+        return DurationDistribution(
+            sample_size=0,
+            total_attempts=total_attempts,
+            total_seconds=0.0,
+            min_seconds=None,
+            p50_seconds=None,
+            p90_seconds=None,
+            max_seconds=None,
+            unknown_counts=unknown,
+        )
+    ordered = sorted(values)
+    return DurationDistribution(
+        sample_size=len(ordered),
+        total_attempts=total_attempts,
+        total_seconds=sum(ordered),
+        min_seconds=ordered[0],
+        p50_seconds=_percentile(ordered, 0.50),
+        p90_seconds=_percentile(ordered, 0.90),
+        max_seconds=ordered[-1],
+        unknown_counts=unknown,
+    )
+
+
+def _first_evidence_seconds(
+    attempt: _ResolvedAttempt,
+    progress: LaneProgress | None,
+) -> tuple[float | None, str | None]:
+    if progress is None:
+        return None, "unknown:no-progress"
+    evidence_times = [
+        progress.observed[m]
+        for m in (Milestone.CHECKPOINT, Milestone.BUNDLE)
+        if m in progress.observed
+    ]
+    if not evidence_times:
+        return None, "unknown:not-reached"
+    origin: float | None = None
+    if Milestone.LAUNCH_CALLED in progress.observed:
+        origin = progress.observed[Milestone.LAUNCH_CALLED]
+    elif Milestone.RUNNER_ACCEPTED in progress.observed:
+        origin = progress.observed[Milestone.RUNNER_ACCEPTED]
+    elif attempt.started is not None:
+        origin = attempt.started
+    if origin is None:
+        return None, "unknown:missing-start"
+    first_ts = min(evidence_times)
+    if first_ts < origin:
+        return None, "unknown:inconsistent-clock"
+    return first_ts - origin, None
+
+
+def _within_attempt_overlaps(
+    attempt: _ResolvedAttempt,
+    progress: LaneProgress | None,
+    diagnosed_intervals: Mapping[str, float | str] | None,
+) -> tuple[dict[str, float], float]:
+    if attempt.end is None or attempt.start is None:
+        return {}, 0.0
+    duration = max(0.0, attempt.end - attempt.start)
+    if progress is None or diagnosed_intervals is None:
+        return {}, duration
+    overlaps: dict[str, float] = {}
+    cursor = attempt.start
+    for name, start_m, end_m in MEASURED_INTERVALS:
+        if not isinstance(diagnosed_intervals.get(name), float):
+            continue
+        t0 = progress.observed.get(start_m)
+        t1 = progress.observed.get(end_m)
+        if t0 is None or t1 is None or t1 <= t0:
+            continue
+        clipped_start = max(t0, cursor)
+        clipped_end = min(t1, attempt.end)
+        if clipped_end > clipped_start:
+            overlaps[name] = clipped_end - clipped_start
+            cursor = clipped_end
+    measured_total = sum(overlaps.values())
+    return overlaps, max(0.0, duration - measured_total)
+
+
+def _reconcile(
+    census: LaneHealth,
+    lanes: Mapping[tuple, list[_ResolvedAttempt]],
+) -> Reconciliation:
+    diag_groups: dict[tuple[str, str], dict] = {}
+    for (_, _, kind, _, _, runner), tries in lanes.items():
+        group = diag_groups.setdefault(
+            (runner, kind),
+            {
+                "lanes": 0,
+                "attempts": 0,
+                "retries": 0,
+                "attempt_outcomes": Counter(),
+                "attempt_seconds": Counter(),
+                "timed_lanes": 0,
+                "lane_seconds": 0.0,
+            },
+        )
+        group["lanes"] += 1
+        group["attempts"] += len(tries)
+        group["retries"] += len(tries) - 1
+        for attempt in tries:
+            group["attempt_outcomes"][attempt.outcome] += 1
+            if attempt.end is not None and attempt.start is not None:
+                group["attempt_seconds"][attempt.outcome] += attempt.end - attempt.start
+        if tries[0].started is not None and tries[-1].end is not None and tries[0].start is not None:
+            group["timed_lanes"] += 1
+            group["lane_seconds"] += tries[-1].end - tries[0].start
+
+    mismatches: list[str] = []
+    if set(diag_groups) != set(census.groups):
+        mismatches.append(f"group keys differ: {sorted(diag_groups)} != {sorted(census.groups)}")
+    for key in sorted(set(diag_groups) & set(census.groups)):
+        c_tally = census.groups[key]
+        d_tally = diag_groups[key]
+        for attr in ("lanes", "attempts", "retries", "timed_lanes"):
+            if getattr(c_tally, attr) != d_tally[attr]:
+                mismatches.append(f"{key} {attr}: census={getattr(c_tally, attr)} diag={d_tally[attr]}")
+        if dict(d_tally["attempt_outcomes"]) != dict(c_tally.attempt_outcomes):
+            mismatches.append(f"{key} attempt_outcomes differ")
+        if not math.isclose(c_tally.lane_seconds, d_tally["lane_seconds"], abs_tol=1e-6):
+            mismatches.append(f"{key} lane_seconds: census={c_tally.lane_seconds} diag={d_tally['lane_seconds']}")
+        for outcome in set(c_tally.attempt_seconds) | set(d_tally["attempt_seconds"]):
+            c_sec = c_tally.attempt_seconds.get(outcome, 0.0)
+            d_sec = d_tally["attempt_seconds"].get(outcome, 0.0)
+            if not math.isclose(c_sec, d_sec, abs_tol=1e-6):
+                mismatches.append(f"{key} attempt_seconds[{outcome}]: census={c_sec} diag={d_sec}")
+
+    total_outcomes: Counter[str] = Counter()
+    total_seconds: Counter[str] = Counter()
+    for tally in census.groups.values():
+        total_outcomes.update(tally.attempt_outcomes)
+        for outcome, secs in tally.attempt_seconds.items():
+            total_seconds[outcome] += secs
+
+    lost_seconds = sum(total_seconds.get(outcome, 0.0) for outcome in _LOST_OUTCOMES)
+    untimed = total_outcomes.get("active", 0) + total_outcomes.get("unknown", 0)
+    return Reconciliation(
+        reconciled=not mismatches,
+        lanes=sum(t.lanes for t in census.groups.values()),
+        attempts=sum(t.attempts for t in census.groups.values()),
+        retries=sum(t.retries for t in census.groups.values()),
+        timed_lanes=sum(t.timed_lanes for t in census.groups.values()),
+        lane_seconds=sum(t.lane_seconds for t in census.groups.values()),
+        attempt_outcomes={k: total_outcomes[k] for k in OUTCOMES if total_outcomes.get(k, 0)},
+        attempt_seconds={k: total_seconds[k] for k in OUTCOMES if total_seconds.get(k, 0.0)},
+        lost_attempt_seconds=lost_seconds,
+        untimed_attempts=untimed,
+        mismatches=tuple(mismatches),
+    )
+
+
+def _assess_delay_concentration(
+    *,
+    total_attempts: int,
+    observed_attempts: int,
+    intervals: Mapping[str, DurationDistribution],
+    interval_cost_counts: Mapping[str, int],
+    unknown_attempt_seconds: float,
+    stage_lost_counts: Mapping[str, int],
+    stage_lost_seconds: Mapping[str, float],
+    lost_attempt_seconds: float,
+    min_samples: int,
+    concentration_threshold: float,
+) -> DelayFinding:
+    if total_attempts == 0:
+        return DelayFinding(
+            status="withheld",
+            kind=None,
+            stage=None,
+            measured_cost_seconds=None,
+            sample_size=0,
+            total_attempts=0,
+            share=None,
+            reason="withheld: no attempts in window",
+        )
+    if observed_attempts < min_samples:
+        return DelayFinding(
+            status="withheld",
+            kind=None,
+            stage=None,
+            measured_cost_seconds=None,
+            sample_size=observed_attempts,
+            total_attempts=total_attempts,
+            share=None,
+            reason=(
+                f"withheld: sparse observations ({observed_attempts}/{total_attempts} attempts "
+                f"have progress milestones; minimum {min_samples} required)"
+            ),
+        )
+
+    measured_names = [name for name, _, _ in MEASURED_INTERVALS]
+    measured_total = sum(intervals[name].total_seconds for name in measured_names)
+    accounted_total = measured_total + unknown_attempt_seconds
+    best_interval = max(
+        measured_names,
+        key=lambda n: (intervals[n].total_seconds, interval_cost_counts.get(n, 0)),
+    )
+    best_dist = intervals[best_interval]
+    best_interval_count = interval_cost_counts.get(best_interval, 0)
+    if (
+        accounted_total > 0
+        and best_interval_count >= min_samples
+        and best_dist.total_seconds / accounted_total >= concentration_threshold
+    ):
+        share = best_dist.total_seconds / accounted_total
+        return DelayFinding(
+            status="concentrated",
+            kind="measured-interval",
+            stage=best_interval,
+            measured_cost_seconds=best_dist.total_seconds,
+            sample_size=best_interval_count,
+            total_attempts=total_attempts,
+            share=share,
+            reason=(
+                f"measured delays concentrate in {best_interval} ({best_dist.total_seconds:g}s "
+                f"across n={best_interval_count}, {share:.1%} of observed+unknown time); "
+                "timing identifies cost, not root cause"
+            ),
+        )
+
+    best_stall_count = 0
+    if lost_attempt_seconds > 0:
+        stall_candidates = [
+            (stage, stage_lost_seconds.get(stage, 0.0), stage_lost_counts.get(stage, 0))
+            for stage in sorted(STALL_STAGES)
+            if stage_lost_seconds.get(stage, 0.0) > 0
+        ]
+        if stall_candidates:
+            best_stage, best_lost, best_count = max(stall_candidates, key=lambda item: (item[1], item[2]))
+            best_stall_count = best_count
+            if best_count >= min_samples and best_lost / lost_attempt_seconds >= concentration_threshold:
+                share = best_lost / lost_attempt_seconds
+                return DelayFinding(
+                    status="concentrated",
+                    kind="stall-stage",
+                    stage=best_stage,
+                    measured_cost_seconds=best_lost,
+                    sample_size=best_count,
+                    total_attempts=total_attempts,
+                    share=share,
+                    reason=(
+                        f"lost QA time concentrates in stalled stage {best_stage} ({best_lost:g}s "
+                        f"across n={best_count}, {share:.1%} of timed lost duration); "
+                        "unreached intervals remain unknown and cause is not inferred from silence"
+                    ),
+                )
+
+    if accounted_total > 0 and unknown_attempt_seconds / accounted_total > (1.0 - concentration_threshold):
+        unknown_share = unknown_attempt_seconds / accounted_total
+        return DelayFinding(
+            status="withheld",
+            kind=None,
+            stage=None,
+            measured_cost_seconds=None,
+            sample_size=max(best_interval_count, best_stall_count),
+            total_attempts=total_attempts,
+            share=None,
+            reason=(
+                f"withheld: unobserved intervals dominate ({unknown_attempt_seconds:g}s of "
+                f"{accounted_total:g}s, {unknown_share:.1%} charged to unknown)"
+            ),
+        )
+    if best_interval_count < min_samples:
+        return DelayFinding(
+            status="withheld",
+            kind=None,
+            stage=None,
+            measured_cost_seconds=None,
+            sample_size=best_interval_count,
+            total_attempts=total_attempts,
+            share=None,
+            reason=(
+                f"withheld: sparse stage samples (largest measured interval n={best_interval_count} "
+                f"< {min_samples} minimum)"
+            ),
+        )
+    return DelayFinding(
+        status="withheld",
+        kind=None,
+        stage=None,
+        measured_cost_seconds=None,
+        sample_size=observed_attempts,
+        total_attempts=total_attempts,
+        share=None,
+        reason=(
+            f"withheld: no single stage accounts for at least {concentration_threshold:.0%} "
+            "of measured+unknown time"
+        ),
+    )
+
+
+def canonical_recovery_cases(
+    *,
+    required: frozenset[str] = DEFAULT_REQUIRED_CHECKS,
+) -> tuple[RecoveryCase, ...]:
+    head = "a" * 40
+    old_head = "b" * 40
+    setup_step = "Lane doctor: Chrome did not start"
+    first_setup = QaFailure("run-setup-1", head, "setup-failure", setup_step)
+    return (
+        RecoveryCase(
+            case_id="setup-failure-with-doctor",
+            label="Setup failure with proof and successful doctor",
+            head=head,
+            current=first_setup,
+            proof=True,
+            attempts_left=1,
+            required=required,
+            doctor_ok=True,
+            doctor_detail="The lane doctor boots the app on a fresh lane.",
+            evidence="confirmed setup-failure with proof; lane doctor passed on fresh lane",
+        ),
+        RecoveryCase(
+            case_id="repeated-setup-failure",
+            label="Repeated setup failure",
+            head=head,
+            current=QaFailure("run-setup-2", head, "setup-failure", setup_step),
+            history=(first_setup,),
+            proof=True,
+            attempts_left=1,
+            required=required,
+            doctor_ok=True,
+            doctor_detail="The lane doctor boots the app on a fresh lane.",
+            evidence="same setup-failure repeated across run-setup-1 and run-setup-2",
+        ),
+        RecoveryCase(
+            case_id="silent-timeout",
+            label="Silent timeout with no evidence",
+            head=head,
+            proof=False,
+            attempts_left=1,
+            required=required,
+            stage="no-runner-response",
+            outcome="no-result",
+            head_checks=LaneChecks(),
+            evidence="lane timed out with no-result-in-time at no-runner-response; no checkpoint or bundle",
+        ),
+        RecoveryCase(
+            case_id="missing-upload",
+            label="Checkpoint without uploaded bundle",
+            head=head,
+            current=QaFailure("run-upload-1", head, "invalid-evidence"),
+            proof=False,
+            attempts_left=1,
+            required=required,
+            stage="checkpoint-without-bundle",
+            outcome="missing-handover",
+            evidence="scenario checkpoint observed, final evidence bundle upload missing",
+        ),
+        RecoveryCase(
+            case_id="moved-head",
+            label="PR head moved after QA run",
+            head=head,
+            current=QaFailure("run-moved-1", old_head, "setup-failure", setup_step),
+            proof=True,
+            attempts_left=1,
+            required=required,
+            doctor_ok=True,
+            evidence=f"QA ran on {old_head[:8]}, current PR head is {head[:8]}",
+        ),
+        RecoveryCase(
+            case_id="exhausted-budget",
+            label="Attempt budget exhausted",
+            head=head,
+            current=QaFailure("run-budget-1", head, "setup-failure", setup_step),
+            proof=True,
+            attempts_left=0,
+            required=required,
+            doctor_ok=True,
+            evidence="confirmed setup-failure with proof, but attempts_left=0",
+        ),
+        RecoveryCase(
+            case_id="measured-regression",
+            label="Measured regression (head failed where base passed)",
+            head=head,
+            proof=True,
+            attempts_left=1,
+            required=required,
+            stage="handover-complete",
+            outcome="product",
+            head_checks=LaneChecks(
+                boot=Check(True, "booted"),
+                fixture=Check(True, "ready"),
+                app=ScenarioResult("checkout", "failed", "500 on submit", "product"),
+                artifact=Check(True, "bundle verified"),
+            ),
+            base_checks=LaneChecks(
+                boot=Check(True, "booted"),
+                fixture=Check(True, "ready"),
+                app=ScenarioResult("checkout", "verified", "200 on submit"),
+                artifact=Check(True, "bundle verified"),
+            ),
+            evidence="head checkout failed (500 on submit) while base checkout verified (200 on submit)",
+        ),
+    )
+
+
+def _evaluate_recovery_case(case: RecoveryCase) -> RecoveryReplay:
+    if case.head_checks is not None:
+        attribution = attribute_failure(case.head_checks, case.base_checks)
+        failure_id = case.current.id if case.current is not None else case.case_id
+        failure_head = case.current.head if case.current is not None else case.head
+        setup = case.current.setup if case.current is not None else None
+        current = QaFailure(failure_id, failure_head, attribution.cause, setup)
+        evidence = case.evidence or attribution.observation
+    elif case.current is not None:
+        current = case.current
+        evidence = case.evidence or (current.setup or current.cause)
+    else:
+        current = QaFailure(case.case_id, case.head, "unknown")
+        evidence = case.evidence or "no attributed failure evidence"
+
+    is_silent = (case.stage in SILENT_STAGES) or (case.outcome == "no-result" and case.head_checks is None)
+    if is_silent and current.cause == "product-defect":
+        current = QaFailure(current.id, current.head, "unknown", current.setup)
+
+    rec = recommend(
+        current,
+        case.history,
+        head=case.head,
+        proof=case.proof is True,
+        attempts_left=case.attempts_left if type(case.attempts_left) is int else 0,
+        required=case.required,
+    )
+
+    action = rec.action
+    owner = rec.owner
+    repeats = rec.repeats
+    reason = rec.reason
+    health_check = rec.health_check
+    doctor_status: Literal["passed", "failed", "unverified", "not-required"] = "not-required"
+
+    if rec.action == "repeat":
+        if case.doctor_ok is True:
+            doctor_status = "passed"
+        elif case.doctor_ok is False:
+            doctor_status = "failed"
+            action = "stop"
+            repeats = 0
+            reason = f"doctor check failed: {case.doctor_detail or rec.health_check}"
+        else:
+            doctor_status = "unverified"
+            action = "review"
+            repeats = 0
+            reason = f"health check unverified before repeat: {rec.health_check}"
+
+    return RecoveryReplay(
+        case_id=case.case_id,
+        label=case.label,
+        cause=current.cause,
+        action=action,
+        owner=owner,
+        repeats=repeats,
+        health_check=health_check,
+        doctor_status=doctor_status,
+        required=rec.required,
+        evidence=evidence,
+        reason=reason,
+    )
+
+
+def replay_recovery(cases: Iterable[RecoveryCase]) -> tuple[RecoveryReplay, ...]:
+    return tuple(_evaluate_recovery_case(case) for case in cases)
+
+
+def build_diagnosis(
+    observations: Iterable[dict],
+    progress_records: Iterable[LaneProgress | Mapping[str, object]] = (),
+    *,
+    repo: str,
+    since: datetime,
+    until: datetime,
+    recovery_cases: Iterable[RecoveryCase] | None = None,
+    activity_observable_runners: Iterable[str] = DEFAULT_ACTIVITY_OBSERVABLE_RUNNERS,
+    min_concentration_samples: int = MIN_CONCENTRATION_SAMPLES,
+    concentration_threshold: float = CONCENTRATION_SHARE_THRESHOLD,
+) -> LaneDiagnosisReport:
+    obs_list = list(observations)
+    start_epoch, stop_epoch = _epoch(since), _epoch(until)
+    census = build_census(obs_list, repo=repo, since=since, until=until)
+
+    by_lane: dict[str, dict[str, dict]] = {}
+    for observation in obs_list:
+        if str(observation["repo"]).lower() == repo.lower():
+            text = json.dumps(observation, sort_keys=True, default=str)
+            by_lane.setdefault(str(observation["lane_id"]), {})[text] = observation
+
+    resolved = [
+        _resolve_attempt(lane_id, [seen[key] for key in sorted(seen)], stop_epoch)
+        for lane_id, seen in by_lane.items()
+    ]
+    lanes: dict[tuple, list[_ResolvedAttempt]] = {}
+    for attempt in sorted(resolved, key=lambda a: (a.start is None, a.start or 0, a.id)):
+        if attempt.start is not None and start_epoch <= attempt.start < stop_epoch:
+            lanes.setdefault(attempt.lane, []).append(attempt)
+
+    reconciliation = _reconcile(census, lanes)
+    progress_index = _index_progress(progress_records)
+    observable_runners = frozenset(activity_observable_runners)
+
+    runner_lanes: dict[str, list[list[_ResolvedAttempt]]] = defaultdict(list)
+    for (_, _, _, _, _, runner), tries in lanes.items():
+        runner_lanes[runner].append(tries)
+
+    runners_out: dict[str, RunnerDiagnosis] = {}
+    overall_interval_values: dict[str, list[float]] = {name: [] for name in ALL_INTERVALS}
+    overall_interval_cost_counts: Counter[str] = Counter()
+    overall_interval_unknowns: dict[str, Counter[str]] = {name: Counter() for name in ALL_INTERVALS}
+    overall_stage_lost_counts: Counter[str] = Counter()
+    overall_stage_lost: Counter[str] = Counter()
+    overall_unknown_seconds = 0.0
+    overall_observed = 0
+
+    for runner in sorted(runner_lanes):
+        lane_groups = runner_lanes[runner]
+        attempts = [attempt for tries in lane_groups for attempt in tries]
+        total_attempts = len(attempts)
+        retries = sum(len(tries) - 1 for tries in lane_groups)
+        outcomes: Counter[str] = Counter()
+        outcome_seconds: Counter[str] = Counter()
+        stage_counts: Counter[str] = Counter()
+        stage_lost_counts: Counter[str] = Counter()
+        stage_lost: Counter[str] = Counter()
+        milestone_cov: Counter[str] = Counter()
+        attempt_durations: list[float] = []
+        attempt_duration_unknowns: Counter[str] = Counter()
+        first_evidence_vals: list[float] = []
+        first_evidence_unknowns: Counter[str] = Counter()
+        interval_vals: dict[str, list[float]] = {name: [] for name in ALL_INTERVALS}
+        interval_cost_counts: Counter[str] = Counter()
+        interval_unknowns: dict[str, Counter[str]] = {name: Counter() for name in ALL_INTERVALS}
+        within_measured: Counter[str] = Counter()
+        unknown_attempt_secs = 0.0
+        observed_count = 0
+
+        for attempt in attempts:
+            outcomes[attempt.outcome] += 1
+            duration = (
+                attempt.end - attempt.start
+                if attempt.end is not None and attempt.start is not None
+                else None
+            )
+            if duration is not None:
+                outcome_seconds[attempt.outcome] += duration
+                attempt_durations.append(duration)
+            else:
+                attempt_duration_unknowns[f"unknown:{attempt.outcome}"] += 1
+
+            progress = _progress_before_cutoff(
+                attempt,
+                progress_index.get((attempt.id, attempt.runner)),
+                until=stop_epoch,
+                activity_observable_runners=observable_runners,
+            )
+            if progress is None:
+                stage = "unobserved"
+                diagnosed_intervals = None
+                for name in ALL_INTERVALS:
+                    interval_unknowns[name]["unknown:no-progress"] += 1
+                    overall_interval_unknowns[name]["unknown:no-progress"] += 1
+            else:
+                observed_count += 1
+                diag = diagnose(progress)
+                stage = diag.stage
+                diagnosed_intervals = diag.intervals
+                for milestone in progress.observed:
+                    milestone_cov[milestone.name] += 1
+                for name in ALL_INTERVALS:
+                    value = diag.intervals[name]
+                    if isinstance(value, float):
+                        interval_vals[name].append(value)
+                        overall_interval_values[name].append(value)
+                        if value > 0:
+                            interval_cost_counts[name] += 1
+                            overall_interval_cost_counts[name] += 1
+                    else:
+                        interval_unknowns[name][value] += 1
+                        overall_interval_unknowns[name][value] += 1
+
+            stage_counts[stage] += 1
+            if duration is not None and attempt.outcome in _LOST_OUTCOMES:
+                stage_lost[stage] += duration
+                overall_stage_lost[stage] += duration
+                if duration > 0:
+                    stage_lost_counts[stage] += 1
+                    overall_stage_lost_counts[stage] += 1
+
+            fe_val, fe_unknown = _first_evidence_seconds(attempt, progress)
+            if fe_val is not None:
+                first_evidence_vals.append(fe_val)
+            elif fe_unknown is not None:
+                first_evidence_unknowns[fe_unknown] += 1
+
+            overlaps, rem_unknown = _within_attempt_overlaps(attempt, progress, diagnosed_intervals)
+            for name, secs in overlaps.items():
+                within_measured[name] += secs
+            unknown_attempt_secs += rem_unknown
+
+        overall_observed += observed_count
+        overall_unknown_seconds += unknown_attempt_secs
+        lost_secs = sum(outcome_seconds.get(o, 0.0) for o in _LOST_OUTCOMES)
+        interval_dists = {
+            name: _distribution(interval_vals[name], total_attempts, interval_unknowns[name])
+            for name in ALL_INTERVALS
+        }
+        runner_finding = _assess_delay_concentration(
+            total_attempts=total_attempts,
+            observed_attempts=observed_count,
+            intervals=interval_dists,
+            interval_cost_counts=interval_cost_counts,
+            unknown_attempt_seconds=unknown_attempt_secs,
+            stage_lost_counts=stage_lost_counts,
+            stage_lost_seconds=stage_lost,
+            lost_attempt_seconds=lost_secs,
+            min_samples=min_concentration_samples,
+            concentration_threshold=concentration_threshold,
+        )
+        runners_out[runner] = RunnerDiagnosis(
+            runner=runner,
+            lanes=len(lane_groups),
+            attempts=total_attempts,
+            retries=retries,
+            attempt_outcomes={k: outcomes[k] for k in OUTCOMES if outcomes.get(k, 0)},
+            attempt_seconds={k: outcome_seconds[k] for k in OUTCOMES if outcome_seconds.get(k, 0.0)},
+            lost_attempt_seconds=lost_secs,
+            observed_attempts=observed_count,
+            unobserved_attempts=total_attempts - observed_count,
+            stage_counts={s: stage_counts[s] for s in STAGES if stage_counts.get(s, 0)},
+            stage_lost_seconds={s: stage_lost[s] for s in STAGES if stage_lost.get(s, 0.0)},
+            milestone_coverage={m.name: milestone_cov.get(m.name, 0) for m in Milestone},
+            attempt_duration=_distribution(attempt_durations, total_attempts, attempt_duration_unknowns),
+            time_to_first_evidence=_distribution(first_evidence_vals, total_attempts, first_evidence_unknowns),
+            intervals=interval_dists,
+            within_attempt_measured_seconds={
+                name: within_measured[name]
+                for name, _, _ in MEASURED_INTERVALS
+                if within_measured.get(name, 0.0)
+            },
+            unknown_attempt_seconds=unknown_attempt_secs,
+            delay_finding=runner_finding,
+        )
+
+    overall_intervals = {
+        name: _distribution(
+            overall_interval_values[name],
+            reconciliation.attempts,
+            overall_interval_unknowns[name],
+        )
+        for name in ALL_INTERVALS
+    }
+    overall_finding = _assess_delay_concentration(
+        total_attempts=reconciliation.attempts,
+        observed_attempts=overall_observed,
+        intervals=overall_intervals,
+        interval_cost_counts=overall_interval_cost_counts,
+        unknown_attempt_seconds=overall_unknown_seconds,
+        stage_lost_counts=overall_stage_lost_counts,
+        stage_lost_seconds=overall_stage_lost,
+        lost_attempt_seconds=reconciliation.lost_attempt_seconds,
+        min_samples=min_concentration_samples,
+        concentration_threshold=concentration_threshold,
+    )
+    cases = canonical_recovery_cases() if recovery_cases is None else tuple(recovery_cases)
+    replays = replay_recovery(cases)
+    return LaneDiagnosisReport(
+        project=repo,
+        since=_iso_utc(since),
+        until=_iso_utc(until),
+        census=census,
+        reconciliation=reconciliation,
+        runners=runners_out,
+        delay_finding=overall_finding,
+        recovery_replays=replays,
+    )
+
+
+def _read_json_records(path: Path) -> list[dict]:
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    if text[0] == "[":
+        data = json.loads(text)
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise ValueError(f"{path}: expected a JSON array of objects")
+        return data
+    if text[0] == "{" and "\n" not in text:
+        return [json.loads(text)]
+    records: list[dict] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        item = json.loads(stripped)
+        if not isinstance(item, dict):
+            raise ValueError(f"{path}:{line_no}: expected a JSON object")
+        records.append(item)
+    return records
+
+
+def load_observations(path: Path) -> list[dict]:
+    return _read_json_records(path)
+
+
+def _query_qa_lanes(
+    uri: str,
+    *,
+    repo: str,
+    recover_journal: bool = False,
+) -> tuple[bool, list[sqlite3.Row]]:
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        if recover_journal:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        conn.execute("PRAGMA query_only = ON")
+        conn.row_factory = sqlite3.Row
+        lane_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(qa_lanes)")}
+        if not lane_cols:
+            return False, []
+        has_activity = "activity_polls" in lane_cols
+        activity_expr = "l.activity_polls" if has_activity else "NULL AS activity_polls"
+        rows = conn.execute(
+            f"""
+            SELECT
+                l.lane_id,
+                r.repo,
+                r.ticket_id AS pr,
+                l.kind,
+                l.slice,
+                r.head AS head,
+                l.runner,
+                l.started_at,
+                l.finished_at,
+                l.state,
+                l.reason,
+                {activity_expr}
+            FROM qa_lanes AS l
+            JOIN qa_runs AS r ON r.run_id = l.run_id
+            WHERE lower(r.repo) = lower(?)
+            ORDER BY l.started_at, l.lane_id
+            """,
+            (repo,),
+        ).fetchall()
+        return has_activity, rows
+    finally:
+        conn.close()
+
+
+def load_observations_from_db(db_path: Path, *, repo: str, until: datetime) -> list[dict]:
+    until_epoch = _epoch(until)
+    resolved = db_path.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"database snapshot not found: {db_path}")
+    wal_path = Path(f"{resolved}-wal")
+    shm_path = Path(f"{resolved}-shm")
+    journal_path = Path(f"{resolved}-journal")
+    if wal_path.exists() or shm_path.exists() or journal_path.exists():
+        with tempfile.TemporaryDirectory(prefix="qa-lane-health-db-") as tmp:
+            copy_path = Path(tmp) / resolved.name
+            shutil.copyfile(resolved, copy_path)
+            if wal_path.exists():
+                shutil.copyfile(wal_path, Path(f"{copy_path}-wal"))
+            if journal_path.exists():
+                shutil.copyfile(journal_path, Path(f"{copy_path}-journal"))
+            uri = copy_path.as_uri() if journal_path.exists() else f"{copy_path.as_uri()}?mode=ro"
+            has_activity, rows = _query_qa_lanes(uri, repo=repo, recover_journal=journal_path.exists())
+    else:
+        has_activity, rows = _query_qa_lanes(f"{resolved.as_uri()}?mode=ro&immutable=1", repo=repo)
+    if not rows:
+        return []
+
+    observations: list[dict] = []
+    for row in rows:
+        started_at = _finite_float(row["started_at"])
+        finished_at = _finite_float(row["finished_at"])
+        state = str(row["state"])
+        if finished_at is not None:
+            at: float | None = finished_at
+        elif state in ("pending", "launching", "running"):
+            at = max(started_at, until_epoch - 1e-6) if started_at is not None and started_at < until_epoch else started_at
+        else:
+            at = None
+        entry: dict[str, object] = {
+            "lane_id": str(row["lane_id"]),
+            "repo": str(row["repo"]),
+            "pr": row["pr"],
+            "kind": str(row["kind"]),
+            "slice": row["slice"],
+            "head": str(row["head"]),
+            "runner": str(row["runner"]),
+            "started_at": started_at,
+            "state": str(row["state"]),
+            "reason": row["reason"],
+            "at": at,
+        }
+        if finished_at is not None:
+            entry["finished_at"] = finished_at
+        if has_activity:
+            entry["activity_polls"] = row["activity_polls"]
+        observations.append(entry)
+    return observations
+
+
+def load_progress(path: Path) -> list[dict]:
+    if path.is_dir():
+        records: list[dict] = []
+        for child in sorted(path.glob("*.json")):
+            if not child.is_file():
+                continue
+            try:
+                raw = json.loads(child.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(raw, dict):
+                records.append(raw)
+        return records
+    return _read_json_records(path)
+
+
+def _parse_check(raw: object) -> Check | None:
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("ok"), bool):
+        return None
+    detail = raw.get("detail")
+    if not isinstance(detail, str):
+        return None
+    return Check(raw["ok"], detail)
+
+
+def _parse_checks(raw: Mapping[str, object] | None) -> LaneChecks | None:
+    if raw is None:
+        return None
+    boot = _parse_check(raw.get("boot"))
+    fixture = _parse_check(raw.get("fixture"))
+    artifact = _parse_check(raw.get("artifact"))
+    app_raw = raw.get("app")
+    app = (
+        ScenarioResult(
+            id=str(app_raw["id"]),
+            result=app_raw["result"],
+            observed=str(app_raw["observed"]),
+            cause=app_raw.get("cause"),
+        )
+        if isinstance(app_raw, Mapping)
+        else None
+    )
+    return LaneChecks(boot=boot, fixture=fixture, app=app, artifact=artifact)
+
+
+def _parse_failure(raw: Mapping[str, object]) -> QaFailure:
+    return QaFailure(
+        id=str(raw["id"]),
+        head=str(raw["head"]),
+        cause=raw["cause"],
+        setup=raw.get("setup"),
+    )
+
+
+def load_recovery_cases(path: Path) -> tuple[RecoveryCase, ...]:
+    cases: list[RecoveryCase] = []
+    for raw in _read_json_records(path):
+        required_raw = raw.get("required")
+        required = frozenset(required_raw) if required_raw is not None else DEFAULT_REQUIRED_CHECKS
+        attempts_left_raw = raw.get("attempts_left", 1)
+        attempts_left = attempts_left_raw if type(attempts_left_raw) is int else 0
+        doctor_ok_raw = raw.get("doctor_ok")
+        doctor_ok = doctor_ok_raw if isinstance(doctor_ok_raw, bool) else None
+        cases.append(
+            RecoveryCase(
+                case_id=str(raw["case_id"]),
+                label=str(raw.get("label", raw["case_id"])),
+                head=str(raw["head"]),
+                current=_parse_failure(raw["current"]) if raw.get("current") else None,
+                history=tuple(_parse_failure(item) for item in raw.get("history", ())),
+                proof=raw.get("proof") is True,
+                attempts_left=attempts_left,
+                required=required,
+                doctor_ok=doctor_ok,
+                doctor_detail=raw.get("doctor_detail"),
+                stage=raw.get("stage"),
+                outcome=raw.get("outcome"),
+                head_checks=_parse_checks(raw.get("head_checks")),
+                base_checks=_parse_checks(raw.get("base_checks")),
+                evidence=str(raw.get("evidence", "")),
+            )
+        )
+    return tuple(cases)
+
+
+def _fmt_dist(dist: DurationDistribution) -> str:
+    base = f"n={dist.sample_size}/{dist.total_attempts}"
+    if dist.sample_size > 0:
+        stats = (
+            f"min={dist.min_seconds:g}s p50={dist.p50_seconds:g}s "
+            f"p90={dist.p90_seconds:g}s max={dist.max_seconds:g}s total={dist.total_seconds:g}s"
+        )
+        parts = [base, stats]
+    else:
+        parts = [base, "unobserved"]
+    if dist.unknown_counts:
+        unknowns = ", ".join(f"{k}={v}" for k, v in dist.unknown_counts.items())
+        parts.append(f"unknown[{unknowns}]")
+    return " | ".join(parts)
+
+
+def render_text(report: LaneDiagnosisReport) -> str:
+    rec = report.reconciliation
+    status = "OK" if rec.reconciled else f"MISMATCH ({'; '.join(rec.mismatches)})"
+    total_attempt_seconds = sum(rec.attempt_seconds.values())
+    lines = [
+        f"QA Lane Health Diagnosis: {report.project} [{report.since}, {report.until})",
+        (
+            f"Census reconciliation: {status} "
+            f"({rec.lanes} lanes, {rec.attempts} attempts, {rec.retries} retries, "
+            f"{total_attempt_seconds:g}s timed attempt time, "
+            f"{rec.lost_attempt_seconds:g}s lost non-product time, "
+            f"{rec.untimed_attempts} untimed attempts)"
+        ),
+        "",
+        "Census:",
+    ]
+    census_text = render_census(report.census).strip()
+    if census_text:
+        lines.extend(f"  {line}" for line in census_text.splitlines())
+    else:
+        lines.append("  (no attempts in window)")
+
+    lines.extend(["", "Overall delay finding:"])
+    finding = report.delay_finding
+    if finding.status == "concentrated":
+        lines.append(
+            f"  concentrated ({finding.kind}): stage={finding.stage} "
+            f"measured_cost={finding.measured_cost_seconds:g}s n={finding.sample_size}/{finding.total_attempts} "
+            f"share={finding.share:.1%} — {finding.reason}"
+        )
+    else:
+        lines.append(f"  withheld: {finding.reason}")
+
+    lines.extend(["", "Per-runner diagnosis:"])
+    if not report.runners:
+        lines.append("  (no runners in window)")
+    for name, runner in report.runners.items():
+        measured_within = sum(runner.within_attempt_measured_seconds.values())
+        timed_total = sum(runner.attempt_seconds.values())
+        lines.append(
+            f"  {name}: {runner.lanes} lanes, {runner.attempts} attempts, {runner.retries} retries, "
+            f"progress coverage {runner.observed_attempts}/{runner.attempts} "
+            f"({runner.unobserved_attempts} unobserved), lost={runner.lost_attempt_seconds:g}s"
+        )
+        stages = ", ".join(f"{s}={c}/{runner.attempts}" for s, c in runner.stage_counts.items())
+        lines.append(f"    stages: {stages or 'none'}")
+        milestones = ", ".join(f"{m}={c}/{runner.attempts}" for m, c in runner.milestone_coverage.items())
+        lines.append(f"    milestones: {milestones}")
+        lines.append(f"    attempt duration: {_fmt_dist(runner.attempt_duration)}")
+        lines.append(f"    time to first evidence: {_fmt_dist(runner.time_to_first_evidence)}")
+        lines.append(
+            f"    attempt time accounting: {measured_within:g}s measured in-stage + "
+            f"{runner.unknown_attempt_seconds:g}s unknown = {timed_total:g}s timed"
+        )
+        for interval_name in ALL_INTERVALS:
+            lines.append(f"    interval {interval_name}: {_fmt_dist(runner.intervals[interval_name])}")
+        rf = runner.delay_finding
+        if rf.status == "concentrated":
+            lines.append(
+                f"    delay finding: concentrated ({rf.kind}) stage={rf.stage} "
+                f"cost={rf.measured_cost_seconds:g}s n={rf.sample_size}/{rf.total_attempts}"
+            )
+        else:
+            lines.append(f"    delay finding: {rf.reason}")
+
+    lines.extend(["", "Bounded recovery advice replay:"])
+    for entry in report.recovery_replays:
+        req = ",".join(sorted(entry.required))
+        hc = f" health_check={entry.health_check!r}" if entry.health_check else ""
+        lines.append(
+            f"  {entry.case_id}: action={entry.action} repeats={entry.repeats} owner={entry.owner} "
+            f"cause={entry.cause} doctor={entry.doctor_status} required=[{req}]{hc}"
+        )
+        lines.append(f"    evidence: {entry.evidence}")
+        lines.append(f"    reason: {entry.reason}")
+    return "\n".join(lines) + "\n"
+
+
+def _dist_to_dict(dist: DurationDistribution) -> dict[str, object]:
+    return {
+        "sample_size": dist.sample_size,
+        "total_attempts": dist.total_attempts,
+        "total_seconds": dist.total_seconds,
+        "min_seconds": dist.min_seconds,
+        "p50_seconds": dist.p50_seconds,
+        "p90_seconds": dist.p90_seconds,
+        "max_seconds": dist.max_seconds,
+        "unknown_counts": dict(dist.unknown_counts),
+    }
+
+
+def _finding_to_dict(finding: DelayFinding) -> dict[str, object]:
+    return {
+        "status": finding.status,
+        "kind": finding.kind,
+        "stage": finding.stage,
+        "measured_cost_seconds": finding.measured_cost_seconds,
+        "sample_size": finding.sample_size,
+        "total_attempts": finding.total_attempts,
+        "share": finding.share,
+        "reason": finding.reason,
+    }
+
+
+def report_to_dict(report: LaneDiagnosisReport) -> dict[str, object]:
+    return {
+        "project": report.project,
+        "since": report.since,
+        "until": report.until,
+        "reconciliation": {
+            "reconciled": report.reconciliation.reconciled,
+            "lanes": report.reconciliation.lanes,
+            "attempts": report.reconciliation.attempts,
+            "retries": report.reconciliation.retries,
+            "timed_lanes": report.reconciliation.timed_lanes,
+            "lane_seconds": report.reconciliation.lane_seconds,
+            "attempt_outcomes": dict(report.reconciliation.attempt_outcomes),
+            "attempt_seconds": dict(report.reconciliation.attempt_seconds),
+            "lost_attempt_seconds": report.reconciliation.lost_attempt_seconds,
+            "untimed_attempts": report.reconciliation.untimed_attempts,
+            "mismatches": list(report.reconciliation.mismatches),
+        },
+        "delay_finding": _finding_to_dict(report.delay_finding),
+        "runners": {
+            name: {
+                "runner": r.runner,
+                "lanes": r.lanes,
+                "attempts": r.attempts,
+                "retries": r.retries,
+                "attempt_outcomes": dict(r.attempt_outcomes),
+                "attempt_seconds": dict(r.attempt_seconds),
+                "lost_attempt_seconds": r.lost_attempt_seconds,
+                "observed_attempts": r.observed_attempts,
+                "unobserved_attempts": r.unobserved_attempts,
+                "stage_counts": dict(r.stage_counts),
+                "stage_lost_seconds": dict(r.stage_lost_seconds),
+                "milestone_coverage": dict(r.milestone_coverage),
+                "attempt_duration": _dist_to_dict(r.attempt_duration),
+                "time_to_first_evidence": _dist_to_dict(r.time_to_first_evidence),
+                "intervals": {k: _dist_to_dict(v) for k, v in r.intervals.items()},
+                "within_attempt_measured_seconds": dict(r.within_attempt_measured_seconds),
+                "unknown_attempt_seconds": r.unknown_attempt_seconds,
+                "delay_finding": _finding_to_dict(r.delay_finding),
+            }
+            for name, r in report.runners.items()
+        },
+        "recovery_replays": [
+            {
+                "case_id": entry.case_id,
+                "label": entry.label,
+                "cause": entry.cause,
+                "action": entry.action,
+                "owner": entry.owner,
+                "repeats": entry.repeats,
+                "health_check": entry.health_check,
+                "doctor_status": entry.doctor_status,
+                "required": sorted(entry.required),
+                "evidence": entry.evidence,
+                "reason": entry.reason,
+            }
+            for entry in report.recovery_replays
+        ],
+    }

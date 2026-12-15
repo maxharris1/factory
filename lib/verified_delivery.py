@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import math
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 from lib import epoch, eval_route_outcomes, eval_route_units, initiative_acceptance, post_ship
@@ -51,13 +51,41 @@ class AcceptanceSpec:
 
 
 @dataclass(frozen=True)
+class HumanIntervention:
+    project: str
+    work_key: str
+    kind: str
+    actor: str
+    subject: str
+    at: float | str
+    minutes: float | None = None
+    is_escalation: bool = False
+    event_id: str | None = None
+
+    @property
+    def is_decision(self) -> bool:
+        return self.actor == "human" and self.kind != "wake"
+
+
+@dataclass(frozen=True)
 class UnitDelivery:
     project: str
     allocation_key: str
     work_keys: tuple[str, ...]
     distinct_attempts: int
     cost_usd: float | None
-    known_cost_usd: float
+    known_cost_usd: float | None
+    tokens: int | None
+    known_tokens: int | None
+    elapsed_seconds: float | None
+    active_seconds: float | None
+    known_active_seconds: float | None
+    human_interventions: int | None
+    known_human_interventions: int | None
+    escalations: int | None
+    known_escalations: int | None
+    human_minutes: float | None
+    known_human_minutes: float | None
     merged: bool
     outcome: DeliveryOutcome
     acceptance_run: AcceptanceRun | None
@@ -79,14 +107,55 @@ class DeliveryCounts:
 
 
 @dataclass(frozen=True)
+class MetricCoverage:
+    observed: int
+    expected: int
+    missing: int
+    coverage: float | None
+    known_total: float | None
+    total: float | None
+    per_verified: float | None
+    status: Literal["measured", "unavailable"]
+
+
+@dataclass(frozen=True)
+class DeliveryMetrics:
+    human_interventions: MetricCoverage
+    escalations: MetricCoverage
+    human_minutes: MetricCoverage
+    elapsed_seconds: MetricCoverage
+    active_seconds: MetricCoverage
+    tokens: MetricCoverage
+    cost_usd: MetricCoverage
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    route: eval_route_outcomes.Reconciliation
+    discrepancies: tuple[str, ...]
+
+    @property
+    def reconciled(self) -> bool:
+        return self.route.reconciled and not self.discrepancies
+
+
+@dataclass(frozen=True)
 class VerifiedDeliverySnapshot:
     cutoff: float
     observation_window_seconds: int
     units: tuple[UnitDelivery, ...]
     unresolved: tuple[eval_route_units.UnresolvedRow, ...]
     counts: DeliveryCounts
-    known_cost_usd: float
-    total_cost_usd: float | None
+    metrics: DeliveryMetrics
+    reconciliation: Reconciliation
+
+    @property
+    def known_cost_usd(self) -> float | None:
+        return self.metrics.cost_usd.known_total
+
+    @property
+    def total_cost_usd(self) -> float | None:
+        return self.metrics.cost_usd.total
 
     @property
     def verified_fraction(self) -> float | None:
@@ -297,6 +366,107 @@ def _classify(
     return True, "verified", run
 
 
+def _events_at_cutoff(
+    events: Iterable[HumanIntervention | Mapping[str, Any]], cutoff: float
+) -> dict[tuple[str, ...], HumanIntervention]:
+    distinct: dict[tuple[str, ...], HumanIntervention] = {}
+    for raw in events:
+        key, event = eval_route_outcomes._normalize_event(asdict(raw) if isinstance(raw, HumanIntervention) else raw)
+        at = epoch.cell(eval_route_outcomes._first_present(event, "answered_at", "decided_at", "at"))
+        if at is not None and at > cutoff:
+            continue
+        if at is None or key is None:
+            raise ValueError("an intervention requires project, work key and timestamp")
+        actor, kind = event.get("actor"), event.get("kind")
+        subject = eval_route_outcomes._norm_text(event.get("subject"))
+        if not subject or not actor or not kind:
+            raise ValueError("an intervention requires actor, kind and subject")
+        escalation = eval_route_outcomes._opt_flag(event.get("is_escalation"), "is_escalation")
+        minutes = eval_route_outcomes._opt_non_negative_float(event.get("minutes"), "minutes")
+        event_id = eval_route_outcomes._norm_text(event.get("event_id"))
+        identity = (*key, "id", event_id) if event_id else (*key, actor, kind, subject)
+        normalized = HumanIntervention(
+            *key, kind, actor, subject, at, minutes,
+            is_escalation=bool(escalation or (kind == "wake" and subject.startswith("escalated:"))),
+            event_id=event_id,
+        )
+        if distinct.setdefault(identity, normalized) != normalized:
+            raise ValueError(f"conflicting intervention for {identity!r}")
+    return distinct
+
+
+def _metrics(units: list[UnitDelivery], counts: DeliveryCounts) -> DeliveryMetrics:
+    def coverage(values: Iterable[float | None], known: Iterable[float | None] | None = None) -> MetricCoverage:
+        measured = [v for v in values if v is not None]
+        available = measured if known is None else [v for v in known if v is not None]
+        observed = len(measured)
+        missing = counts.assigned - observed
+        known_total = round(math.fsum(available), 6) if available else None
+        total = known_total if not missing else None
+        per_verified = total / counts.verified if total is not None and counts.verified else None
+        return MetricCoverage(
+            observed=observed,
+            expected=counts.assigned,
+            missing=missing,
+            coverage=observed / counts.assigned if counts.assigned else None,
+            known_total=known_total,
+            total=total,
+            per_verified=per_verified,
+            status="measured" if per_verified is not None else "unavailable",
+        )
+
+    return DeliveryMetrics(
+        human_interventions=coverage(
+            (u.human_interventions for u in units), (u.known_human_interventions for u in units)
+        ),
+        escalations=coverage((u.escalations for u in units), (u.known_escalations for u in units)),
+        human_minutes=coverage((u.human_minutes for u in units), (u.known_human_minutes for u in units)),
+        elapsed_seconds=coverage(u.elapsed_seconds for u in units),
+        active_seconds=coverage((u.active_seconds for u in units), (u.known_active_seconds for u in units)),
+        tokens=coverage((u.tokens for u in units), (u.known_tokens for u in units)),
+        cost_usd=coverage((u.cost_usd for u in units), (u.known_cost_usd for u in units)),
+    )
+
+
+def _reconcile(
+    report: eval_route_outcomes.RouteOutcomesReport,
+    units: list[UnitDelivery],
+    counts: DeliveryCounts,
+    metrics: DeliveryMetrics,
+    events: Iterable[HumanIntervention],
+) -> Reconciliation:
+    route = report.reconciliation
+    excluded = [u for u in report.units if not u.assigned]
+    keys = {(u.project, wk) for u in units for wk in u.work_keys}
+    assigned_events = [e for e in events if (e.project, e.work_key) in keys]
+    decisions = [e for e in assigned_events if e.is_decision]
+    errors = []
+    if route.unresolved_rows or route.events_unmatched or route.post_ship_unmatched:
+        errors.append("unmatched-input")
+    classified = counts.verified + counts.missing_proof + counts.failed + counts.pending
+    if not (
+        report.overall.counts.assigned == counts.assigned == classified
+        and counts.verified <= counts.merged <= counts.assigned
+    ):
+        errors.append("assigned-partition")
+    attempts = sum(u.distinct_attempts for u in units) + sum(u.distinct_attempts for u in excluded)
+    if attempts != route.source_distinct_attempts:
+        errors.append("attempt-count")
+    expected = {
+        "cost_usd": route.known_cost_usd - math.fsum(u.known_cost_usd for u in excluded),
+        "tokens": route.known_tokens - sum(u.known_tokens for u in excluded),
+        "active_seconds": route.known_active_seconds - math.fsum(u.known_active_seconds for u in excluded),
+        "elapsed_seconds": report.overall.wall_time.known_seconds - math.fsum(u.wall_seconds or 0 for u in excluded),
+        "human_interventions": len(decisions),
+        "escalations": sum(e.is_escalation for e in assigned_events),
+        "human_minutes": math.fsum(e.minutes for e in decisions if e.minutes is not None),
+    }
+    for name, value in expected.items():
+        if abs((getattr(metrics, name).known_total or 0) - value) > 1e-6:
+            errors.append(name)
+    return Reconciliation(route, tuple(errors))
+
+
 def evaluate(
     rows: Iterable[Mapping[str, Any]],
     *,
@@ -304,6 +474,8 @@ def evaluate(
     acceptance: Mapping[tuple[str, str], AcceptanceSpec] | None = None,
     post_ship_records: Iterable[post_ship.Outcome] = (),
     release_observations: Iterable[ReleaseObservation] = (),
+    events: Iterable[HumanIntervention | Mapping[str, Any]] = (),
+    events_observed: bool = False,
     observation_window_seconds: int = post_ship.OBSERVED_SECONDS,
 ) -> VerifiedDeliverySnapshot:
     cutoff_ts = epoch.cell(cutoff)
@@ -325,11 +497,20 @@ def evaluate(
     filtered_post_ship = _filter_post_ship(
         post_ship_records, ships, cutoff=cutoff_ts, window=observation_window_seconds
     )
+    ledger = _events_at_cutoff(events, cutoff_ts)
+    by_work: dict[tuple[str, str], list[HumanIntervention]] = defaultdict(list)
+    for event in ledger.values():
+        by_work[event.project, event.work_key].append(event)
     report = eval_route_outcomes.build(
         observed,
         cutoff=cutoff_ts,
         maturity_seconds=observation_window_seconds,
         post_ship_records=filtered_post_ship,
+        events=(
+            dict(repo=e.project, ticket=e.work_key, actor=e.actor, kind=e.kind, subject=str(identity), at=e.at)
+            for identity, e in ledger.items()
+        ),
+        events_observed=bool(eval_route_outcomes._opt_flag(events_observed, "events_observed")),
         pricing={},
     )
     specs = acceptance or {}
@@ -355,6 +536,16 @@ def evaluate(
             production = "escaped"
         else:
             production = obs_production
+        unit_events = [e for wk in unit.work_keys for e in by_work[unit.project, wk]]
+        escalations = sum(e.is_escalation for e in unit_events)
+        minutes = [e.minutes for e in unit_events if e.is_decision and e.minutes is not None]
+        minutes_complete = unit.events_observed and len(minutes) == unit.human_decisions
+        known_minutes = math.fsum(minutes) if minutes or minutes_complete else None
+        expected_attempts = unit.distinct_attempts + unit.missing_execution_attempts
+        has_cost = unit.cost_usd_missing < expected_attempts or unit.known_cost_usd > 0
+        has_tokens = unit.tokens_missing < expected_attempts or unit.known_tokens > 0
+        has_active = unit.active_seconds_missing < expected_attempts or unit.known_active_seconds > 0
+        decisions = unit.human_decisions
         units.append(
             UnitDelivery(
                 project=unit.project,
@@ -362,7 +553,18 @@ def evaluate(
                 work_keys=unit.work_keys,
                 distinct_attempts=unit.distinct_attempts,
                 cost_usd=unit.cost_usd,
-                known_cost_usd=unit.known_cost_usd,
+                known_cost_usd=unit.known_cost_usd if has_cost else None,
+                tokens=unit.tokens,
+                known_tokens=unit.known_tokens if has_tokens else None,
+                elapsed_seconds=unit.wall_seconds,
+                active_seconds=unit.active_seconds,
+                known_active_seconds=unit.known_active_seconds if has_active else None,
+                human_interventions=decisions if unit.events_observed else None,
+                known_human_interventions=decisions if unit.events_observed or decisions else None,
+                escalations=escalations if unit.events_observed else None,
+                known_escalations=escalations if unit.events_observed or escalations else None,
+                human_minutes=known_minutes if minutes_complete else None,
+                known_human_minutes=known_minutes,
                 merged=merged,
                 outcome=outcome,
                 acceptance_run=run,
@@ -379,8 +581,8 @@ def evaluate(
         failed=outcomes["failed"],
         pending=outcomes["pending"],
     )
-    known = round(math.fsum(unit.known_cost_usd for unit in units), 6)
-    total = known if units and all(unit.cost_usd is not None for unit in units) else None
+    metrics = _metrics(units, counts)
     return VerifiedDeliverySnapshot(
-        cutoff_ts, observation_window_seconds, tuple(units), report.unresolved, counts, known, total,
+        cutoff_ts, observation_window_seconds, tuple(units), report.unresolved, counts, metrics,
+        _reconcile(report, units, counts, metrics, ledger.values()),
     )

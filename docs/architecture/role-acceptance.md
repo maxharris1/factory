@@ -86,6 +86,6 @@ Brief counts exclude skill contents. Read names follow the [pinned inventory](ag
 | Skill | codex | 5196 | 5196 |
 | Skill | cursor | 5013 | 5013 |
 | Skill | gemini | 5219 | 5219 |
-| Skill | orchestrator | 18053 | 18500 |
+| Skill | orchestrator | 18053 | 18469 |
 | Skill | maintenance | 4922 | 4922 |
 | Skill | feed-ticket | 16036 | 15623 |

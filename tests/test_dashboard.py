@@ -715,6 +715,7 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "driver_inbox",
         "health",  # component heartbeats (#92)
         "feeder",
+        "tree",  # the Tree view's ticket chains (#5466)
         "statechart",
         "telemetry",
         "projects",  # per-project ship mode and round caps (#152)
@@ -731,6 +732,7 @@ def test_snapshot_shape(tmp_path: Path) -> None:
         "inbox",
     }
     assert snapshot["feeder"] is None  # no backlog feeder has run on this database
+    assert snapshot["tree"] is None
     json.dumps(snapshot)
 
 

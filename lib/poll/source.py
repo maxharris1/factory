@@ -477,6 +477,7 @@ class LivePollSource:
         self._linear_requests = 0
         self._linear_complexity = 0
         self._linear_discovery_spent = 0
+        self._discovery_reserve = 0
         self._linear_lane: LinearLane = "other"
         self._linear_candidate_cursor: tuple[str, str] | None = None
         self.linear_inventory_store: LinearOpenInventoryStore | None = None
@@ -640,6 +641,7 @@ class LivePollSource:
         self._linear_issue_cache.clear()
         self._linear_branches.clear()
         self._linear_due = self._cycles_until_linear <= 0
+        self._discovery_reserve = 0
         if self._linear_due:
             self._cycles_until_linear = self._linear_every
             self._linear_requests = 0
@@ -866,6 +868,11 @@ class LivePollSource:
     def discovery(self) -> AbstractContextManager[None]:
         return self._lane("discovery")
 
+    def reserve_tracked_linear(self, count: int) -> None:
+        self._discovery_reserve = (
+            min(count, LINEAR_TRACKED_RESERVE) + LINEAR_PROCESS_HEADROOM
+        )
+
     @_in_linear_lane("discovery")
     def linear_candidates(
         self,
@@ -945,7 +952,7 @@ class LivePollSource:
                 LINEAR_ISSUE_QUERY,
                 reserve=tracked_reserve + LINEAR_PROCESS_HEADROOM,
             ):
-                self._defer(LINEAR_DIRTY_DEFERRAL)
+                self._defer_linear("discovery", LINEAR_DIRTY_DEFERRAL)
                 break
             project: Project | None = None
             try:
@@ -1032,7 +1039,7 @@ class LivePollSource:
                     LINEAR_ISSUE_QUERY,
                     reserve=tracked_reserve + LINEAR_PROCESS_HEADROOM,
                 ):
-                    self._defer(LINEAR_SEARCH_DEFERRAL)
+                    self._defer_linear("discovery", LINEAR_SEARCH_DEFERRAL)
                     break
                 self._linear_candidate_cursor = _linear_candidate_key(issue)
                 complete = self._linear_issue(issue_id)
@@ -1075,10 +1082,13 @@ class LivePollSource:
             if self._linear_tracked_cursor is not None
             else 0
         )
+        least_recently_read = sorted(
+            linear_refs[start:] + linear_refs[:start],
+            key=lambda ref: (ref.read_at is not None, ref.read_at or 0.0),
+        )
         ordered = (
             urgent
-            + linear_refs[start:]
-            + linear_refs[:start]
+            + least_recently_read
             + sorted(
                 (ref for ref in rest if ref.tracker != "linear"),
                 key=lambda ref: self._tracked_turns.get((ref.repo.lower(), ref.ticket_id), 0),
@@ -1117,7 +1127,7 @@ class LivePollSource:
                             ),
                         )
                     finally:
-                        if first_closed_read:
+                        if first_closed_read or self._linear_backoff_active():
                             self._linear_tracked_cursor = cursor
                     continue
                 walk.reserve()
@@ -1393,7 +1403,7 @@ class LivePollSource:
             team = page[0][0]
             if not self._linear_request_available(LINEAR_STATES_QUERY, reserve=reserve):
                 self._linear_states_cursor = page[0]
-                self._defer("Linear poll budget deferred state reads")
+                self._defer_linear("state reads")
                 return LinearStateRead(states, errors)
             try:
                 document = self._linear_request(
@@ -1468,7 +1478,7 @@ class LivePollSource:
                     LINEAR_ISSUE_QUERY,
                     reserve=LINEAR_PROCESS_HEADROOM,
                 ):
-                    self._defer("Linear poll budget deferred tracked ticket")
+                    self._defer_linear("tracked ticket")
                     return None
                 if not cached:
                     self._linear_tracked_cursor = _linear_ref_key(ref)
@@ -1539,6 +1549,7 @@ class LivePollSource:
         if project is None:
             return None
         if ref.tracker == "linear":
+            self._check_linear_backoff()
             if not self._linear_request_available(
                 LINEAR_ISSUE_QUERY,
                 reserve=1,
@@ -1794,6 +1805,7 @@ class LivePollSource:
                 for project_id in sorted(project.linear_project_ids)
             )
         while True:
+            self._check_linear_backoff()
             if not self._linear_request_available(
                 LINEAR_SEARCH_QUERY,
                 reserve=reserve,
@@ -1944,11 +1956,21 @@ class LivePollSource:
         except Exception as exc:
             self._record("linear-webhook", "-", exc)
 
+    def _linear_backoff_active(self) -> bool:
+        return self.clock() < self._linear_backoff_until
+
+    def _check_linear_backoff(self) -> None:
+        if self._linear_backoff_active():
+            raise RetryablePollSourceError("Linear rate-limit backoff is active")
+
+    def _defer_linear(self, operation: str, budget_reason: str | None = None) -> None:
+        if self._linear_backoff_active():
+            self._defer(f"Linear rate-limit backoff deferred {operation}")
+        else:
+            self._defer(budget_reason or f"Linear poll budget deferred {operation}")
+
     def _linear_request(self, document: Mapping[str, object]) -> dict[str, Any]:
-        if self.clock() < self._linear_backoff_until:
-            raise RetryablePollSourceError(
-                "Linear rate-limit backoff is active"
-            )
+        self._check_linear_backoff()
         self._check_hangs("linear")
         query = document.get("query")
         complexity = _linear_request_complexity(query)
@@ -2010,6 +2032,8 @@ class LivePollSource:
         *,
         reserve: int = 0,
     ) -> bool:
+        if self._linear_backoff_active():
+            return False
         interval = self._linear_window_seconds
         request_limit = int(
             LINEAR_REQUESTS_PER_HOUR * LINEAR_SHARE
@@ -2025,8 +2049,8 @@ class LivePollSource:
         )
         if self._linear_lane == "tracked":
             reserve += floor_left
-        elif self._linear_lane == "discovery" and floor_left:
-            reserve = 0
+        elif self._linear_lane == "discovery":
+            reserve = 0 if floor_left else max(reserve, self._discovery_reserve)
         return (
             self._linear_requests + 1 + reserve <= request_limit
             and self._linear_complexity

@@ -28,7 +28,8 @@ WRITES = {"create", "branch", "file", "label", "stage"}
 
 
 class FakeTracker:
-    def __init__(self, lose=None):
+    def __init__(self, lose=None, assigned_id=None):
+        self.assigned_id = assigned_id
         self.remote = None
         self.branches = set()
         self.files = {}
@@ -47,8 +48,11 @@ class FakeTracker:
         self.calls.append(("get", repo, self.remote))
         return self.remote
 
+    def assigned_repo_id(self, repo):
+        return self.assigned_id
+
     def create_repo(self, repo, visibility, marker):
-        self.remote = RemoteRepo(repo, "R1", visibility, marker)
+        self.remote = RemoteRepo(repo, self.assigned_id or "R1", visibility, marker)
         self._record(("create", repo, visibility))
         return self.remote
 
@@ -518,3 +522,19 @@ def test_creation_rejects_sibling_id(approved):
     with pytest.raises(ProvisionHaltError, match="identity-mismatch"):
         apply_plan(plan, manifest, TRUSTED, REQUEST, ProvisionApproval("alice", plan.digest), tracker)
     assert [call[0] for call in tracker.calls] == ["get", "create"]
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_known_assigned_id_mismatch_halts_before_create(approved, registered):
+    _, manifest, _ = approved
+    entry = replace(manifest.repos[1], repo_id=None if registered else "R2")
+    manifest = replace(manifest, repos=(entry,))
+    trusted = TRUSTED
+    if registered:
+        binding = RepoBinding(project_id("billing"), "acme/existing", repo_id="R1")
+        trusted = replace(TRUSTED, registry=ProjectIdentityRegistry.from_bindings([binding]))
+    plan = preview(manifest, trusted, REQUEST)
+    tracker = FakeTracker(assigned_id="R1")
+    with pytest.raises(ProvisionHaltError, match="identity-mismatch"):
+        apply_plan(plan, manifest, trusted, REQUEST, ProvisionApproval("alice", plan.digest), tracker)
+    assert tracker.writes() == []

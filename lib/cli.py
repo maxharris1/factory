@@ -114,7 +114,7 @@ commands:
   eval-corpus      export a labeled corpus or cohort, or score offline classifier predictions
   experiments      offline reproducible experiment report comparing outcomes, attribution and recovery
   initiative       preview ready layers, authorize staged publication, and inspect initiative evidence status
-  project          validate discovery records, adopt checkouts, and preview project plans
+  project          validate records, adopt checkouts, preview plans, check readiness and record activation
   knowledge        inspect, challenge, or supersede project-scoped knowledge claims
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
@@ -310,6 +310,40 @@ project plan --state DIR --profile {web,content,service,python,custom}
   (dropping stale approval, apply and activation entries) and prints the
   dry run (or JSON with --json). Exits 0 on success, 1 on manifest findings,
   and 2 on usage, configuration, git or I/O errors.
+
+project apply --state DIR --approver LOGIN --digest SHA256 [--rehearse DIR]
+              [--orch PATH] [--features-dir DIR] [--json]
+  Apply the create plan recorded in DIR/progress.json once LOGIN, a trusted
+  approver in orch.yml, approves its digest. Live provisioning is refused:
+  without --rehearse it exits 2 before reading anything. With --rehearse it
+  re-validates the manifest against orch.yml and writes the repository,
+  files, labels and staged registration under the rehearsal directory, then
+  records approval and apply in DIR/progress.json. It holds DIR's lock from
+  reading the plan to recording it, so a concurrent plan waits for it and then
+  fails if apply changed DIR/progress.json since that plan read it.
+  Exits 0 on success, 1 on findings or a provisioning halt (writing nothing to
+  progress.json), and 2 on usage, configuration or I/O errors.
+
+project doctor --state DIR --evidence PATH [--factory PATH] [--orch PATH]
+               [--features-dir DIR] [--json]
+  Read-only. Re-validate the manifest in DIR/progress.json against orch.yml,
+  then assess the readiness proofs, QA runs and pilot evidence in the YAML at
+  PATH, using --factory's qa config to decide whether the pilot needs QA.
+  Prints each readiness remedy and pilot repair with its stable key, where to
+  resume, and whether activation is recommended (always an operator call), or
+  JSON with --json. Exits 0 when activation is recommended, 1 on manifest or
+  factory.md findings or incomplete evidence, and 2 on usage, configuration,
+  malformed evidence or I/O errors.
+
+project activate --state DIR --evidence PATH [--factory PATH]
+                 [--authorize] [--actor LOGIN] [--orch PATH] [--features-dir DIR] [--json]
+  Require explicit --authorize and --actor before reading any files. Run the
+  doctor assessment, check that LOGIN is a trusted reviewer in orch.yml, then
+  require passing readiness checks and a delivered, non-simulated pilot.
+  Record activation only in DIR/progress.json and print the remaining host
+  tasks or the activation record with --json. Leave orch.yml and factory.md
+  unchanged. Exits 0 on success, 1 on refusal or findings, and 2 on usage,
+  configuration, malformed evidence, concurrent progress changes or I/O errors.
 
 knowledge inspect --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
                   [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]

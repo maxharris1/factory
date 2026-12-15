@@ -1,21 +1,25 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping
-from dataclasses import asdict
+import types
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, NewType, Union, get_args, get_origin, get_type_hints
 
 import yaml
 
 from lib.commands import common
+from lib.factory_md import QaConfig, parse_factory_md
 from lib.journeys import map_ids, skill_dir
 from lib.load import load_yaml
 from lib.markdown_fences import non_fenced_lines
@@ -29,15 +33,19 @@ from lib.project_identity import (
     normalize_repo,
     split_repo,
 )
-from lib.project_manifest import TrustedSettings, import_registration, validate_manifest
+from lib.project_manifest import ProjectManifest, TrustedSettings, import_registration, validate_manifest
+from lib.project_pilot import PilotApproval, PilotReport, PilotRun, assess_pilot
 from lib.project_profiles import PROFILES
 from lib.project_provision import (
+    ProvisionApproval,
     ProvisionHaltError,
     ProvisionMarker,
     RemoteFile,
     RemoteRepo,
     StagedRegistration,
+    apply_plan,
 )
+from lib.project_readiness import Proof, QaRun, Readiness, assess
 from lib.project_provision_plan import (
     ADOPT,
     CREATE,
@@ -67,6 +75,32 @@ _PLAN_NESTED_ITEMS: dict[str, type[Any]] = {
 }
 _PLAN_STR_TUPLES = frozenset({"labels", "checks", "access", "host_tasks"})
 _MISSING_PLAN_ERROR = "missing or invalid recorded plan; run orch project plan first"
+
+
+@dataclass(frozen=True)
+class _PilotInput:
+    approval: PilotApproval | None = None
+    run: PilotRun | None = None
+
+
+@dataclass(frozen=True)
+class _EvidenceInput:
+    proofs: tuple[Proof, ...] = ()
+    qa_runs: tuple[QaRun, ...] = ()
+    pilot: _PilotInput | None = None
+
+
+@dataclass(frozen=True)
+class _Assessment:
+    progress: dict[str, Any]
+    raw_progress: str
+    trusted: TrustedSettings
+    manifest: ProjectManifest
+    readiness: Readiness
+    report: PilotReport
+    pilot_head: str | None
+    evidence_sha256: str
+    factory_sha256: str | None
 
 
 class LocalTracker:
@@ -118,6 +152,9 @@ class LocalTracker:
         )
         return RemoteRepo(data["repo"], data["repo_id"], data["visibility"], marker)
 
+    def assigned_repo_id(self, repo: str) -> str:
+        return f"local-{sha256(normalize_repo(repo).encode('utf-8')).hexdigest()[:16]}"
+
     def create_repo(self, repo: str, visibility: str, marker: ProvisionMarker) -> RemoteRepo:
         name = normalize_repo(repo)
         repo_dir = self._repo_dir(name)
@@ -129,8 +166,7 @@ class LocalTracker:
             repo_dir.mkdir(exist_ok=False)
         except FileExistsError as exc:
             raise ProvisionHaltError("repository-exists") from exc
-        repo_id = f"local-{sha256(name.encode('utf-8')).hexdigest()[:16]}"
-        remote = RemoteRepo(name, repo_id, visibility, marker)
+        remote = RemoteRepo(name, self.assigned_repo_id(name), visibility, marker)
         try:
             with path.open("x", encoding="utf-8") as handle:
                 handle.write(json.dumps(asdict(remote), indent=2, sort_keys=True) + "\n")
@@ -349,6 +385,26 @@ def _write_atomic(path: Path, text: str) -> None:
         raise
 
 
+@contextmanager
+def _locked(directory: Path) -> Iterator[None]:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _save_progress(path: Path, text: str, *, expected: str | None = None) -> bool:
+    """Replace progress.json; with `expected`, only while it still holds that text."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _locked(path.parent):
+        if expected is not None and path.read_text(encoding="utf-8") != expected:
+            return False
+        _write_atomic(path, text)
+    return True
+
+
 def _format_adoption(report: AdoptionReport, path: Path) -> str:
     lines = [
         f"Adopted {report.project_id} ({report.repo} at {report.revision})",
@@ -406,7 +462,7 @@ def _init(args: argparse.Namespace) -> int:
         },
     }
     text = json.dumps(progress, indent=2, sort_keys=True) + "\n"
-    _write_atomic(path, text)
+    _save_progress(path, text)
     if args.json:
         print(text, end="")
     else:
@@ -470,7 +526,7 @@ def _adopt(args: argparse.Namespace) -> int:
             "revision": report.revision,
         },
     }
-    _write_atomic(path, json.dumps(progress, indent=2, sort_keys=True) + "\n")
+    _save_progress(path, json.dumps(progress, indent=2, sort_keys=True) + "\n")
     if args.json:
         print(json.dumps({"progress": progress, "report": asdict(report)}, indent=2, sort_keys=True))
     else:
@@ -479,6 +535,10 @@ def _adopt(args: argparse.Namespace) -> int:
 
 
 def _load_progress(state: Path) -> dict[str, Any]:
+    return _read_progress(state)[0]
+
+
+def _read_progress(state: Path) -> tuple[dict[str, Any], str]:
     progress_path = state / "progress.json"
     raw_progress = progress_path.read_text(encoding="utf-8")
     try:
@@ -497,7 +557,7 @@ def _load_progress(state: Path) -> dict[str, Any]:
     discovery = progress.get("discovery")
     if discovery is not None and not isinstance(discovery, dict):
         raise ValueError(f"{progress_path}: invalid discovery record")
-    return progress
+    return progress, raw_progress
 
 
 def _recorded_plan(progress: Mapping[str, Any]) -> tuple[ProvisionPlan, ProvisionRequest]:
@@ -547,7 +607,7 @@ def _recorded_plan(progress: Mapping[str, Any]) -> tuple[ProvisionPlan, Provisio
 
 
 def _plan(args: argparse.Namespace) -> int:
-    progress = _load_progress(args.state)
+    progress, raw_progress = _read_progress(args.state)
     manifest_entry = progress["manifest"]
     discovery = progress.get("discovery")
 
@@ -622,11 +682,285 @@ def _plan(args: argparse.Namespace) -> int:
     for key in _STALE_PLAN_KEYS:
         updated.pop(key, None)
     updated["plan"] = plan_record
-    _write_atomic(path, json.dumps(updated, indent=2, sort_keys=True) + "\n")
+    if not _save_progress(path, json.dumps(updated, indent=2, sort_keys=True) + "\n", expected=raw_progress):
+        raise ValueError(f"{path} changed while planning; run orch project plan again")
     if args.json:
         print(json.dumps(plan_record, indent=2, sort_keys=True))
     else:
         print(dry_run, end="")
+    return 0
+
+
+def _apply(args: argparse.Namespace) -> int:
+    if args.rehearse is None:
+        print("orch project apply: live provisioning is not available; rehearse with --rehearse DIR", file=sys.stderr)
+        return 2
+    with _locked(args.state):
+        return _apply_locked(args)
+
+
+def _apply_locked(args: argparse.Namespace) -> int:
+    progress = _load_progress(args.state)
+    plan, request = _recorded_plan(progress)
+    manifest_entry = progress["manifest"]
+    try:
+        record = progress["plan"]
+        if record.get("digest") != plan.digest or record.get("manifest_sha256") != manifest_entry["sha256"]:
+            raise ProvisionHaltError("stale-plan")
+        if plan.mode != CREATE:
+            raise ProvisionHaltError("unsupported-mode")
+        trusted = _trusted(common._runtime_config(args.orch), args.features_dir)
+        result = validate_manifest(manifest_entry["data"], trusted)
+        if result.findings:
+            print(*(f"{f.field} {f.code}: {f.message}" for f in result.findings), sep="\n", file=sys.stderr)
+            return 1
+        manifest = result.manifest
+        assert manifest is not None
+        path = _guard_state(
+            args.state,
+            inputs=(args.orch,),
+            directories=((args.rehearse, "the rehearsal directory"), (args.features_dir, "the feature map")),
+        )
+        approval = ProvisionApproval(args.approver, args.digest)
+        outcome = apply_plan(plan, manifest, trusted, request, approval, LocalTracker(args.rehearse))
+        apply_record = {
+            "rehearse": str(args.rehearse.resolve()),
+            "repo": plan.repo,
+            "repo_id": outcome.repo_id,
+            "branch": outcome.branch,
+            "seeded": list(outcome.seeded),
+            "labels": list(outcome.labels),
+            "registration": asdict(outcome.registration),
+            "digest": plan.digest,
+        }
+        updated = {**progress, "approval": asdict(approval), "apply": apply_record}
+        _write_atomic(path, json.dumps(updated, indent=2, sort_keys=True) + "\n")
+    except ProvisionHaltError as exc:
+        print(f"orch project apply: halted: {exc.code}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(apply_record, indent=2, sort_keys=True))
+    else:
+        labels = ", ".join(outcome.labels) or "none"
+        print(
+            f"Rehearsed {plan.repo}: {len(outcome.seeded)} files on {outcome.branch}, labels {labels}, "
+            f"in {apply_record['rehearse']}. Saved progress to {path}"
+        )
+    return 0
+
+
+def _coerce(hint: Any, raw: object, where: str) -> Any:
+    if isinstance(hint, NewType):
+        return hint(_coerce(hint.__supertype__, raw, where))
+    origin = get_origin(hint)
+    if origin is Literal:
+        if any(type(raw) is type(choice) and raw == choice for choice in get_args(hint)):
+            return raw
+        raise ValueError(f"{where}: expected one of {', '.join(map(str, get_args(hint)))}")
+    if origin in (Union, types.UnionType):
+        if raw is None:
+            return None
+        (inner,) = (arg for arg in get_args(hint) if arg is not type(None))
+        return _coerce(inner, raw, where)
+    if origin is tuple:
+        if not isinstance(raw, list):
+            raise ValueError(f"{where}: expected a list")
+        return tuple(_coerce(get_args(hint)[0], item, f"{where}[{i}]") for i, item in enumerate(raw))
+    if is_dataclass(hint):
+        return _from_mapping(hint, raw, where)
+    if isinstance(raw, hint):
+        return raw
+    raise ValueError(f"{where}: expected {hint.__name__}")
+
+
+def _from_mapping(cls: type[Any], raw: object, where: str) -> Any:
+    label = where or "evidence"
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{label}: expected a mapping")
+    hints = get_type_hints(cls)
+    names = {field.name for field in fields(cls)}
+    unknown = sorted(str(key) for key in raw if key not in names)
+    if unknown:
+        raise ValueError(f"{label}: unknown key {unknown[0]!r}")
+    for field in fields(cls):
+        if field.name not in raw and field.default is MISSING and field.default_factory is MISSING:
+            raise ValueError(f"{label}: missing key {field.name!r}")
+    values = {
+        name: _coerce(hints[name], value, f"{where}.{name}" if where else name) for name, value in raw.items()
+    }
+    try:
+        return cls(**values)
+    except ValueError as exc:
+        raise ValueError(f"{label}: {exc}") from exc
+
+
+def _load_evidence(path: Path) -> tuple[_EvidenceInput, str]:
+    raw = path.read_bytes()
+    try:
+        data = load_yaml(raw.decode("utf-8"))
+    except (yaml.YAMLError, RecursionError) as exc:
+        raise ValueError(f"{path}: invalid YAML: {exc}") from exc
+    try:
+        return _from_mapping(_EvidenceInput, data, ""), sha256(raw).hexdigest()
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+def _load_factory_qa(path: Path | None) -> tuple[QaConfig | None, str | None, list[str]]:
+    if path is None:
+        return None, None, []
+    raw = path.read_bytes()
+    config, findings = parse_factory_md(raw.decode("utf-8"))
+    errors = [f.format(str(path)) for f in findings if f.severity == "error"]
+    return (config.qa if config else None), sha256(raw).hexdigest(), errors
+
+
+def _assessment(args: argparse.Namespace) -> _Assessment | None:
+    progress, raw_progress = _read_progress(args.state)
+    trusted = _trusted(common._runtime_config(args.orch), args.features_dir)
+    result = validate_manifest(progress["manifest"]["data"], trusted)
+    if result.findings:
+        print(*(f"{f.field} {f.code}: {f.message}" for f in result.findings), sep="\n", file=sys.stderr)
+        return None
+    manifest = result.manifest
+    assert manifest is not None
+    evidence, evidence_sha256 = _load_evidence(args.evidence)
+    qa, factory_sha256, errors = _load_factory_qa(args.factory)
+    if errors:
+        print(*errors, sep="\n", file=sys.stderr)
+        return None
+    pilot = evidence.pilot or _PilotInput()
+    run = pilot.run or PilotRun()
+    return _Assessment(
+        progress=progress,
+        raw_progress=raw_progress,
+        trusted=trusted,
+        manifest=manifest,
+        readiness=assess(manifest, evidence.proofs, evidence.qa_runs),
+        report=assess_pilot(manifest, trusted, pilot.approval, run, qa=qa),
+        pilot_head=run.head,
+        evidence_sha256=evidence_sha256,
+        factory_sha256=factory_sha256,
+    )
+
+
+def _line(name: str, status: str, detail: str, links: tuple[str, ...]) -> str:
+    return f"  {name}: {status}" + (f" - {detail}" if detail else "") + (f" ({', '.join(links)})" if links else "")
+
+
+def _format_doctor(found: _Assessment) -> str:
+    readiness, report = found.readiness, found.report
+    promotion = readiness.promotion
+    lines = [f"Readiness for {found.manifest.project_id}: {'ready' if readiness.ready else 'not ready'}"]
+    for item in readiness.items:
+        lines.append(_line(item.check, item.status, item.detail, item.links))
+        if item.remedy:
+            lines.append(f"    remedy: {item.remedy}")
+    lines.append(
+        f"Promotion: real proof {promotion.real_proof or 'none'}, "
+        f"clean runs {len(promotion.clean_runs)}/{promotion.needed}, "
+        f"bar {'met' if promotion.bar_met else 'not met'}, operator approval required"
+    )
+    lines.append(f"Pilot: {'delivered' if report.delivered else 'not delivered'}")
+    for step in report.steps:
+        lines.append(_line(step.name, step.status, step.detail, step.links))
+        if step.repair:
+            lines.append(f"    repair: {step.repair.action} [{step.repair.key}]")
+    lines.append(f"resume from {report.resume_from or 'none'}")
+    lines.append(f"recommend activation: {'yes' if report.recommend_activation(readiness) else 'no'}")
+    lines.append("operator approval required")
+    return "\n".join(lines) + "\n"
+
+
+def _doctor_payload(found: _Assessment) -> dict[str, Any]:
+    readiness, report = found.readiness, found.report
+    readiness_data = asdict(readiness)
+    readiness_data["promotion"]["bar_met"] = readiness.promotion.bar_met
+    return {
+        "project_id": found.manifest.project_id,
+        "readiness": readiness_data,
+        "pilot": asdict(report),
+        "ready": readiness.ready,
+        "delivered": report.delivered,
+        "remediation": readiness.remediation,
+        "repairs": [asdict(repair) for repair in report.repairs],
+        "resume_from": report.resume_from,
+        "recommend_activation": report.recommend_activation(readiness),
+        "operator_approval_required": True,
+        "evidence_sha256": found.evidence_sha256,
+        "factory_sha256": found.factory_sha256,
+    }
+
+
+def _print_doctor(found: _Assessment, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(_doctor_payload(found), indent=2, sort_keys=True))
+    else:
+        print(_format_doctor(found), end="")
+
+
+def _doctor(args: argparse.Namespace) -> int:
+    found = _assessment(args)
+    if found is None:
+        return 1
+    _print_doctor(found, as_json=args.json)
+    return 0 if found.report.recommend_activation(found.readiness) else 1
+
+
+def _activate(args: argparse.Namespace) -> int:
+    if not args.authorize:
+        print("activation needs explicit --authorize", file=sys.stderr)
+        return 1
+    if not args.actor:
+        print("activation needs --actor LOGIN", file=sys.stderr)
+        return 1
+    found = _assessment(args)
+    if found is None:
+        return 1
+    if args.actor.casefold() not in {login.casefold() for login in found.trusted.reviewers}:
+        print(f"{args.actor} is not a trusted reviewer in orch.yml", file=sys.stderr)
+        return 1
+    if not found.report.recommend_activation(found.readiness):
+        _print_doctor(found, as_json=args.json)
+        print("activation refused: readiness or pilot evidence incomplete", file=sys.stderr)
+        return 1
+
+    path = _guard_state(
+        args.state,
+        inputs=(args.orch, args.evidence, args.factory),
+        directories=((args.features_dir, "the feature map"),),
+    )
+    plan = _recorded_plan(found.progress)[0] if "plan" in found.progress else None
+    host_tasks = list(plan.host_tasks) if plan else []
+    for entry in found.manifest.repos:
+        if found.trusted.registration(entry.repo) is None:
+            host_tasks.append(f"Register {entry.repo} in orch.yml on the factory host and reload the poller")
+    promotion = found.readiness.promotion
+    host_tasks.append(
+        "Promote qa.gate only through a reviewed factory.md change once the promotion bar is met "
+        f"({len(promotion.clean_runs)}/{promotion.needed} clean dispatched runs)"
+    )
+    activation = {
+        "actor": args.actor,
+        "manifest_sha256": found.progress["manifest"]["sha256"],
+        "plan_digest": plan.digest if plan else None,
+        "evidence_sha256": found.evidence_sha256,
+        "factory_sha256": found.factory_sha256,
+        "pilot_head": found.pilot_head,
+        "host_tasks": host_tasks,
+    }
+    updated = {**found.progress, "activation": activation}
+    if not _save_progress(path, json.dumps(updated, indent=2, sort_keys=True) + "\n", expected=found.raw_progress):
+        raise ValueError(f"{path} changed while activating; run orch project activate again")
+    if args.json:
+        print(json.dumps(activation, indent=2, sort_keys=True))
+    else:
+        print(f"Activated {found.manifest.project_id} by {args.actor}")
+        print("Host-only tasks:")
+        for task in host_tasks:
+            print(f"- {task}")
+        print(f"Saved progress to {path}")
     return 0
 
 
@@ -666,6 +1000,30 @@ def project_command(argv: list[str]) -> int:
     plan.add_argument("--features-dir", type=Path)
     plan.add_argument("--json", action="store_true")
     plan.set_defaults(handler=_plan)
+
+    apply = subparsers.add_parser("apply", allow_abbrev=False)
+    apply.add_argument("--state", type=Path, required=True)
+    apply.add_argument("--approver", required=True)
+    apply.add_argument("--digest", required=True)
+    apply.add_argument("--rehearse", type=Path)
+    apply.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    apply.add_argument("--features-dir", type=Path)
+    apply.add_argument("--json", action="store_true")
+    apply.set_defaults(handler=_apply)
+
+    doctor = subparsers.add_parser("doctor", allow_abbrev=False)
+    activate = subparsers.add_parser("activate", allow_abbrev=False)
+    for command in (doctor, activate):
+        command.add_argument("--state", type=Path, required=True)
+        command.add_argument("--evidence", type=Path, required=True)
+        command.add_argument("--factory", type=Path)
+        command.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+        command.add_argument("--features-dir", type=Path)
+        command.add_argument("--json", action="store_true")
+    doctor.set_defaults(handler=_doctor)
+    activate.add_argument("--authorize", action="store_true")
+    activate.add_argument("--actor", metavar="LOGIN")
+    activate.set_defaults(handler=_activate)
 
     args = parser.parse_args(argv)
     try:

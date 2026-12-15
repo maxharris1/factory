@@ -169,6 +169,7 @@ class CheckRow:
     workflow: str = ""
     run_created_at: float | None = None
     gates: bool = True
+    run_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -206,6 +207,7 @@ class CIResult:
     statuses: tuple[CheckRow, ...] = field(default=(), compare=False)
     stale: tuple[CIChange, ...] = field(default=(), compare=False)
     observation_complete: bool = True
+    workflow_runs_error: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.status not in CI_STATUSES:
@@ -268,11 +270,27 @@ def ci_required(result: CIResult, required: tuple[str, ...]) -> CIResult:
         gate = tuple(check for check in result.failed if check.name in failed_names)
         failed = gate + tuple(check for check in result.failed if check.name not in failed_names)
         log = "failed: " + ", ".join(check.name for check in failed)
-        return CIResult("failure", log, failed=failed, pending=result.pending, checks=result.checks)
+        return CIResult(
+            "failure",
+            log,
+            failed=failed,
+            pending=result.pending,
+            checks=result.checks,
+            workflow_runs_error=result.workflow_runs_error,
+        )
     pending = tuple(dict.fromkeys(name for verdict in verdicts for name in verdict.pending))
     if pending:
-        return CIResult("pending", pending=pending, checks=result.checks)
-    return CIResult("success", checks=result.checks)
+        return CIResult(
+            "pending",
+            pending=pending,
+            checks=result.checks,
+            workflow_runs_error=result.workflow_runs_error,
+        )
+    return CIResult(
+        "success",
+        checks=result.checks,
+        workflow_runs_error=result.workflow_runs_error,
+    )
 
 
 def pr_ci(result: CIResult, factory: FactoryConfig, pr_base: str | None) -> CIResult:
@@ -378,6 +396,7 @@ def _before_retarget(result: CIResult, changes: tuple[CIChange, ...]) -> CIResul
         checks=result.checks,
         statuses=result.statuses,
         stale=(cuts[0],),
+        workflow_runs_error=result.workflow_runs_error,
     )
 
 
@@ -401,6 +420,7 @@ def ci_fresh(result: CIResult, changes: tuple[CIChange, ...], required: tuple[st
         checks=result.checks,
         statuses=result.statuses,
         stale=tuple(stale),
+        workflow_runs_error=result.workflow_runs_error,
     )
 
 
@@ -561,6 +581,7 @@ class TicketRef:
     allow_merged: bool = False
     pr_number: str | None = None
     closed: bool = False
+    read_at: float | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
