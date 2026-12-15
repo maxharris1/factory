@@ -322,3 +322,63 @@ def test_unapproved_proposal_absent_from_other_projects(world: World):
         assert not [text for text in texts for secret in hidden_text if secret in text or text in secret]
         origin_ids, _ = lookup(origin_query)
         assert "acme-claim-7" in origin_ids and draft.proposal.proposal_id not in origin_ids
+
+
+def _recorded(world: World, **overrides) -> KnowledgeClaim:
+    claim = replace(world.source, claim_id="acme-claim-8", **overrides)
+    world.store.record(claim)
+    return claim
+
+
+@pytest.mark.parametrize(
+    ("change", "statement", "leaked"),
+    [
+        (lambda w: dict(privacy=replace(w.privacy, private_copy=("Project Bluefin launch on #4512",))),
+         "Use jitter. Project Bluefin launch on #4512", ["Bluefin", "launch on"]),
+        (lambda w: dict(privacy=replace(w.privacy, user_identifiers=("@drew_sloan",))),
+         "Use jitter. Ask @drew_sloan first.", ["drew", "sloan"]),
+        (lambda w: dict(source_claim=_recorded(w, evidence=(replace(
+            w.source.evidence[0], locator="https://[2001:db8::1]/runs/83721"),))),
+         "Use jitter. Run at https://[2001:db8::1]/runs/83721 passed.", ["2001", "db8", "83721", "runs"]),
+        (lambda w: {}, "Use jitter. See https://[2001:db8::2]/x/77 too.", ["2001", "db8", "77"]),
+        (lambda w: {}, "Use jitter. Ping @erin_ko on it.", ["erin", "_ko"]),
+        (lambda w: {}, "Use jitter. Client 192.0.2.17 called from +1 (415) 555-0123.",
+         ["192.0.2.17", "415", "555", "0123"]),
+        (lambda w: {}, "Use jitter. Hosts 2001:db8::17 and ::ffff:10.0.0.9 and fe80::1%eth0 retried.",
+         ["2001", "db8", "ffff", "10.0.0.9", "fe80"]),
+        (lambda w: {}, "Use jitter. Call 415-555-0123 or +44 20 7946 0958.", ["415", "0123", "7946", "0958"]),
+        (lambda w: {}, r"Use jitter. Notes in C:\Users\Drew Sloan\Documents\notes now.",
+         ["Drew", "Sloan", "Documents", "notes now"]),
+        (lambda w: dict(source_claim=_recorded(w, scope=ClaimScope.for_subsystem(
+            ORIGIN, "orion-payments", repo_key=w.source.scope.repo_key), claim_key="orion-payments.retry")),
+         f"For orion-payments, {REVIEWER} verified randomized retry delays.", ["orion", REVIEWER]),
+        (lambda w: {}, "Use jitter. See build_{sha10}.zip and v{sha10}x.", ["{sha7}"]),
+    ],
+)
+def test_strips_whole_private_spans_and_user_data(world: World, change, statement: str, leaked: list[str]):
+    overrides = change(world)
+    sha10 = world.sha[:10]
+    statement = statement.replace("{sha10}", sha10)
+    proposal = _propose(world, proposed_statement=statement, **overrides).proposal
+    public = json.dumps(proposal.to_public_dict()).lower()
+    leaked = [value.replace("{sha7}", world.sha[:7]).lower() for value in leaked]
+    assert [value for value in leaked if value in public] == [], proposal.statement
+    assert "use jitter" in proposal.statement.lower() or "retry delays" in proposal.statement
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        r"Use jitter. Caf\u00e9 Azul",
+        r"Use jitter. Caf\u00E9 Azul",
+        r"Use jitter. Caf\u{e9} Azul",
+        r"Use jitter. Caf\xe9 Azul",
+        r"Use jitter. Caf\U000000e9 Azul",
+        "Use jitter. Caf&#233; Azul",
+        "Use jitter. Caf&#xe9; Azul",
+    ],
+)
+def test_rejects_escaped_private_copy(world: World, statement: str):
+    privacy = replace(world.privacy, private_copy=("Café Azul",))
+    with pytest.raises(SanitizationError):
+        _propose(world, privacy=privacy, proposed_statement=statement)

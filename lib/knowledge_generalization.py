@@ -8,6 +8,7 @@ writes to a KnowledgeStore: publishing a proposal is a later, human-reviewed ste
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import unicodedata
@@ -54,22 +55,37 @@ _PROTECTED_REASON = re.compile(r"^(?:approved-intent|approved-doc|global-scope|p
 
 _MARKDOWN_LINK = re.compile(r"\[([^\]\n]*)\]\([^)\n]*\)")
 _URL = re.compile(
-    r"(?i)(?:\b[a-z][a-z0-9+.\-]*://|\bgit@|\b(?:www\.)?(?:github\.com|linear\.app)/)[^\s'\"<>)\]]*"
+    r"(?i)(?:\b[a-z][a-z0-9+.\-]*://(?:\[[0-9a-f:.%]+\])?|\bgit@|\b(?:www\.)?(?:github\.com|linear\.app)/)"
+    r"[^\s'\"<>)\]]*"
 )
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
-_HOME_PATH = re.compile(r"(?:/Users/|/home/|~/|[A-Za-z]:\\Users\\)[^\s'\"<>)\]]*")
+_HOME_PATH = re.compile(
+    r"(?:/Users/|/home/|~/)[^\s'\"<>)\]]*"
+    r"|[A-Za-z]:[\\/]Users[\\/](?:[^\\/\r\n'\"<>|]+[\\/])*[^\s'\"<>)\]\\/]*"
+)
 _REPO_REF = re.compile(r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:#\d+|@[0-9a-fA-F]{7,64}(?::[^\s'\"<>)\]]*)?)")
-_HANDLE = re.compile(r"(?<![\w.@/])@[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?")
-_SHA = re.compile(r"\b(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,64}\b")
+_HANDLE = re.compile(r"(?<![\w.@/])@[A-Za-z0-9][A-Za-z0-9_-]*(?:\[bot\])?")
+_SHA = re.compile(r"(?<![A-Za-z0-9])(?=[0-9a-fA-F]*\d)(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,64}(?![A-Za-z0-9])")
 _HASH_TICKET = re.compile(r"(?<![\w&])#\d+\b")
 _KEYED_TICKET = re.compile(r"\b([A-Z][A-Z0-9]{1,9})-\d+\b")
 _NON_TRACKER_STANDARDS = frozenset({"AES", "CVE", "HTTP", "ISO", "MD", "RFC", "SHA", "TLS", "UTF"})
-_HEX = re.compile(r"\b[0-9a-fA-F]{7,64}\b")
+_HEX = re.compile(r"(?<![0-9A-Fa-f])[0-9a-fA-F]{7,}(?![0-9A-Fa-f])")
+_IPV6 = re.compile(
+    r"(?<![\w:.%])(?:[0-9A-Fa-f]{0,4}:){2,7}(?:[0-9A-Fa-f]{1,4}|\d{1,3}(?:\.\d{1,3}){3})?(?:%[\w.]+)?(?![\w:])"
+)
+_IPV4 = re.compile(r"(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\w]|\.\d)")
+_PHONE = re.compile(
+    r"(?<![\w+])(?:\+\d{1,3}[\s.-]?(?:\(\d{1,4}\)[\s.-]?)?|\(\d{1,4}\)[\s.-]?)\d[\d\s.-]{4,}\d(?!\w)"
+    r"|(?<![\w.-])\d{3}[-.]\d{3}[-.]\d{4}(?![\w]|[.-]\d)"
+)
 _CATEGORIES = frozenset({
     "url", "email", "home-path", "handle", "repo-ref", "private-copy",
     "user-data", "origin-identifier", "commit-sha", "ticket-ref",
 })
-_JSON_ESCAPE = re.compile(r"\\(?:u00([0-7][0-9A-Fa-f])|([/\"']))")
+_ESCAPE = re.compile(
+    r"\\u\{([0-9A-Fa-f]{1,6})\}|\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})|\\x([0-9A-Fa-f]{2})"
+    r"|&#[xX]([0-9A-Fa-f]{1,6});|&#(\d{1,7});|\\([/\"'])"
+)
 
 
 class GeneralizationError(KnowledgeClaimError):
@@ -211,10 +227,18 @@ def proposal_digest(version: int, lesson_key: str, statement: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _unescape(match: re.Match[str]) -> str:
+    *hex_codes, decimal, literal = match.groups()
+    if literal:
+        return literal
+    code = int(decimal) if decimal else int(next(c for c in hex_codes if c), 16)
+    return chr(code) if code <= 0x10FFFF else match[0]
+
+
 def _decode_or_none(text: str) -> str | None:
     current = text
     for _ in range(DECODE_ROUNDS):
-        decoded = _JSON_ESCAPE.sub(lambda m: chr(int(m[1], 16)) if m[1] else m[2], urllib.parse.unquote(current))
+        decoded = _ESCAPE.sub(_unescape, urllib.parse.unquote(current))
         if decoded == current:
             return current
         current = decoded
@@ -250,19 +274,21 @@ def _forbidden(record: ProjectRecord, claim: KnowledgeClaim, privacy: OriginPriv
         for previous in binding.previous_repos:
             owner, _, name = previous.partition("/")
             origin += [previous, owner, name]
+    user: list[str] = [claim.source.actor, *privacy.user_identifiers]
     manifest = privacy.manifest
     if manifest is not None:
         origin += [manifest.project_id, manifest.name or "", manifest.product_source.location]
         origin += list(manifest.tracker.linear_project_ids)
+        user += list(manifest.review_owners)
         for entry in manifest.repos:
             owner, _, name = entry.repo.partition("/")
             origin += [entry.repo, owner, name, entry.repo_id or ""]
     scope = claim.scope
     origin += [claim.claim_id, scope.project_id or "", scope.repo_key or "", scope.ticket_id or ""]
-    origin += [scope.initiative_id or "", scope.owner_id or "", claim.source.ref, claim.source.url or ""]
+    origin += [scope.initiative_id or "", scope.owner_id or "", scope.subsystem or ""]
+    origin += [claim.source.ref, claim.source.url or ""]
     origin += [claim.revision.content_hash or ""]
     origin += [item.locator for item in claim.evidence]
-    user = [claim.source.actor, *privacy.user_identifiers]
     shas = tuple(sha for sha in (claim.revision.git_sha,) if sha)
     return _Forbidden(_term_pattern(origin), _term_pattern(privacy.private_copy), _term_pattern(user), shas)
 
@@ -272,6 +298,14 @@ _Rule = tuple[str, re.Pattern[str], Callable[[re.Match[str]], bool]]
 
 def _always(_match: re.Match[str]) -> bool:
     return True
+
+
+def _is_ip(match: re.Match[str]) -> bool:
+    try:
+        ipaddress.ip_address(match[0])
+    except ValueError:
+        return False
+    return any(ch.isalnum() for ch in match[0])
 
 
 def _rules(forbidden: _Forbidden, *, fold_case: bool) -> list[_Rule]:
@@ -287,33 +321,44 @@ def _rules(forbidden: _Forbidden, *, fold_case: bool) -> list[_Rule]:
         ("private-copy", forbidden.private, _always),
         ("user-data", forbidden.user, _always),
         ("origin-identifier", forbidden.origin, _always),
+        ("user-data", _IPV6, _is_ip),
+        ("user-data", _IPV4, _always),
+        ("user-data", _PHONE, lambda m: 7 <= sum(ch.isdigit() for ch in m[0]) <= 15),
         ("commit-sha", _SHA, _always),
-        ("commit-sha", _HEX, lambda m: any(sha.startswith(m[0].lower()) for sha in forbidden.shas)),
+        ("commit-sha", _HEX, lambda m: any(sha[:7] in m[0].lower() for sha in forbidden.shas)),
     ]
     return [(category, pattern, applies) for category, pattern, applies in rules if pattern is not None]
 
 
+def _matches(text: str, forbidden: _Forbidden, *, fold_case: bool) -> list[tuple[int, int, str]]:
+    return [
+        (match.start(), match.end(), category)
+        for category, pattern, applies in _rules(forbidden, fold_case=fold_case)
+        for match in pattern.finditer(text)
+        if applies(match)
+    ]
+
+
 def _scrub(text: str, forbidden: _Forbidden, applied: set[str], *, placeholder: bool) -> str:
+    """Replace each union of overlapping matches whole, so no partial match splits a longer private span."""
     text = _MARKDOWN_LINK.sub(r"\1", _normalize(text))
-    for category, pattern, applies in _rules(forbidden, fold_case=not placeholder):
-
-        def replace_match(match: re.Match[str], category: str = category, applies=applies) -> str:
-            if not applies(match):
-                return match[0]
-            applied.add(category)
-            return f"[{category}]" if placeholder else ""
-
-        text = pattern.sub(replace_match, text)
-    return text
+    merged: list[tuple[int, int, str]] = []
+    matches = sorted(_matches(text, forbidden, fold_case=not placeholder), key=lambda m: (m[0], -m[1]))
+    for start, end, category in matches:
+        applied.add(category)
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]), merged[-1][2])
+        else:
+            merged.append((start, end, category))
+    out, cursor = [], 0
+    for start, end, category in merged:
+        out += [text[cursor:start], f"[{category}]" if placeholder else ""]
+        cursor = end
+    return "".join(out) + text[cursor:]
 
 
 def _leaks(text: str, forbidden: _Forbidden, *, fold_case: bool) -> set[str]:
-    text = _normalize(text)
-    return {
-        category
-        for category, pattern, applies in _rules(forbidden, fold_case=fold_case)
-        if any(applies(match) for match in pattern.finditer(text))
-    }
+    return {category for _, _, category in _matches(_normalize(text), forbidden, fold_case=fold_case)}
 
 
 def _has_secret(text: str) -> bool:
