@@ -124,7 +124,9 @@ _RERUN_STATES = (None, "building", "fixing", "review")
 _AFTER_BUILD_STATES = frozenset({"review", "fixing", "awaiting-ok", "handed-off", "merge-queue"})
 _UNANNOUNCED_GREEN_STATES = frozenset({"building", "fixing", "review"})
 _UNANNOUNCED_GREEN_SOURCE = "unannounced-green-head"
+_QUEUED_STATES = frozenset({"merge-queue", "waiting-external"})
 _CI_LOG_READS = 64
+_NOTICE_HEAD = re.compile(r"\bhead ([0-9a-fA-F]{7,40})\b")
 MAIN_FIX_PROOF_TRIGGER = "main-fix-proof"
 _SHARD_FRACTION = re.compile(r"^(.*)\(([1-9][0-9]*)/([1-9][0-9]*)\)(.*)$")
 READY_TAKEOVERS = ("queued-review", "answered-review", "queued-ci-fix")
@@ -1053,7 +1055,12 @@ class ReadyMixin:
         return self._named_head_comment(ticket, head, kinds) is not None
 
     def _named_head_comment(
-        self, ticket: TrackedTicket, head: str, kinds: tuple[str, ...]
+        self,
+        ticket: TrackedTicket,
+        head: str,
+        kinds: tuple[str, ...],
+        *,
+        pending_only: bool = False,
     ) -> Comment | None:
         for comment in ticket.comments:
             if comment.edited_at is not None:
@@ -1067,7 +1074,7 @@ class ReadyMixin:
             if not self._trusted_session(ticket, comment, fields):
                 continue
             outcome = self._handled_outcome(ticket, comment.id)
-            if outcome is None or not outcome.startswith("rejected-"):
+            if outcome is None or not (pending_only or outcome.startswith("rejected-")):
                 return comment
         return None
 
@@ -2224,13 +2231,26 @@ class ReadyMixin:
         ticket = self._polled.get(key, ticket)
         head = ticket.current_head
         result = ticket.ci.get(head) if head is not None else None
-        if head is None or result is None or result.status != "success":
+        if head is None or result is None:
             return
         state, completed = self._review_context(ticket)
-        if state not in _UNANNOUNCED_GREEN_STATES:
+        queued = state in _QUEUED_STATES
+        if state not in _UNANNOUNCED_GREEN_STATES and not queued:
             return
-        if self._is_stuck(ticket) or self._names_head(ticket, head, ("ready", "verdict")):
+        # A review state the queue exit left keeps the queue's rules until its
+        # review is queued, so an exit between the two still gets that review.
+        exited = None if queued else self._uncovered_exit_at(ticket, state)
+        pending = queued or exited is not None
+        # A queued new patch passes the same CI gate as a ready, so a base CI
+        # never runs on (not-run) clears it without recording a green (#615).
+        cleared = ("success", "not-run") if pending else ("success",)
+        if result.status not in cleared or self._is_stuck(ticket):
             return
+        # In the queue only a comment still waiting on T2 covers this head;
+        # handled ones either queued work the job checks below see, or none.
+        if self._named_head_comment(ticket, head, ("ready", "verdict"), pending_only=pending):
+            return
+        since = float(self._queue_row(ticket)["approved_at"] or 0) if queued else exited or 0.0
         with self._connect() as connection:
             held = connection.execute(
                 """
@@ -2244,8 +2264,9 @@ class ReadyMixin:
                 """
                 SELECT action, head, detail FROM jobs
                 WHERE lower(repo) = ? AND ticket_id = ? AND action IN ('build', 'review')
+                  AND created_at >= ?
                 """,
-                key,
+                (*key, since),
             ).fetchall()
             active = _harness_job_active(connection, key)
         if held:
@@ -2267,6 +2288,11 @@ class ReadyMixin:
             return
         if self._open_job_at(ticket, head):
             return
+        approved = self._uncovered_queue_head(ticket, head) if queued else None
+        if queued:
+            if approved is None:
+                return
+            completed = _approved_round(self._shipped_approval(ticket), completed)
         source = self._latest_trusted_comment(ticket, kinds=("ready", "go"))
         if source is None:
             return
@@ -2274,7 +2300,7 @@ class ReadyMixin:
         if isinstance(proved, str):
             return
         result, proof_rows = proved
-        if result is None or result.status != "success":
+        if result is None or result.status not in cleared:
             return
         if self.feeder is not None:
             base = self.feeder.review_base_unless_stacked(ticket, head)
@@ -2282,15 +2308,25 @@ class ReadyMixin:
                 return
             ticket = replace(ticket, factory=replace(ticket.factory, base_branch=base))
         review_round = completed + 1
-        if review_round > self._effective_cap(ticket):
+        cap = self._effective_cap(ticket)
+        if review_round > cap:
             detail = (
                 f"head {head[:12]} was pushed with no ready and went green past the "
                 "review cap; nothing was queued"
             )
-            with self._connect() as connection:
-                self._flag_attention_once(
-                    connection, ticket.repo, ticket.ticket_id, UNANNOUNCED_AFTER_CAP, detail
+            if approved is not None:
+                detail = (
+                    f"head {head[:12]} is a new patch the approval at {approved[:12]} does "
+                    f"not cover, and review round {review_round} is past the cap "
+                    f"({completed}/{cap} rounds); it leaves the merge queue"
                 )
+            # Notice and wake land before the queue exit, so a crash between
+            # them repeats this pass instead of leaving a silent capped stop.
+            if not self._cap_noticed(ticket, head):
+                with self._connect() as connection:
+                    self._flag_attention_once(
+                        connection, ticket.repo, ticket.ticket_id, UNANNOUNCED_AFTER_CAP, detail
+                    )
             self.wake_grok_once(
                 ticket,
                 reason="capped",
@@ -2299,6 +2335,10 @@ class ReadyMixin:
                 once_key=f"unannounced:{head}",
                 detail=self._project_wake_detail(ticket, detail),
             )
+            if approved is not None and not self._leave_queue_uncovered(
+                ticket, "capped", approved, completed
+            ):
+                return
             outcome = f"review round {review_round} is past the cap; flagged"
         else:
             try:
@@ -2310,7 +2350,12 @@ class ReadyMixin:
                 ticket, head, proof_rows
             ):
                 return
-            self._record_ci_result(ticket, head, "success")
+            if approved is not None and not self._leave_queue_uncovered(
+                ticket, "review", approved, completed
+            ):
+                return
+            if result.status == "success":
+                self._record_ci_result(ticket, head, "success")
             self._queue_review(
                 ticket,
                 source,
@@ -3240,12 +3285,56 @@ class ReadyMixin:
         comment: Comment,
         head: str,
     ) -> None:
+        head = _matching_head(head, ticket.current_head) or head
+        if self._cap_noticed(ticket, head):
+            return
         self.flag_attention(
             ticket.repo,
             ticket.ticket_id,
             "ready-after-cap",
             f"ready {_comment_link(comment)} for head {head[:12]} came after the "
             "review cap with no extra round approved; nothing was queued",
+        )
+
+    def _uncovered_exit_at(self, ticket: TrackedTicket, state: str | None) -> float | None:
+        """When the ticket's latest transition is the queue exit to review, its time."""
+        if state != "review":
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT to_state, source, at FROM ticket_transitions
+                WHERE repo = ? AND ticket_id = ? ORDER BY id DESC LIMIT 1
+                """,
+                (ticket.repo.lower(), ticket.ticket_id),
+            ).fetchone()
+        if row is None or (row["to_state"], row["source"]) != ("review", "uncovered-head"):
+            return None
+        return float(row["at"])
+
+    def _cap_noticed(self, ticket: TrackedTicket, head: str) -> bool:
+        """True when a cap notice already names head: one notice per revision,
+        whether its ready or its unannounced push reached the cap first. A
+        notice may name a shorter prefix than head, so heads match by prefix."""
+        repo = ticket.repo.lower()
+        reasons = ("ready-after-cap", UNANNOUNCED_AFTER_CAP)
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT detail FROM needs_attention
+                WHERE repo = ? AND ticket_id = ? AND reason IN (?, ?)
+                """,
+                (repo, ticket.ticket_id, *reasons),
+            ).fetchall()
+        details = [str(row["detail"]) for row in rows] + [
+            flag[0]
+            for reason in reasons
+            if (flag := self.attention_outbox.get((repo, ticket.ticket_id, reason))) is not None
+        ]
+        return any(
+            _matching_head(named, head) is not None
+            for detail in details
+            for named in _NOTICE_HEAD.findall(detail)
         )
 
     def _queue_patch_review(

@@ -182,6 +182,9 @@ _UNMODELED_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
     ),
     # lib/dispatch/linear_states.py:367
     (("post-merge",), ("abandoned",), ("linear-canceled",)),
+    # lib/dispatch/merge_queue.py _leave_queue_uncovered
+    (("merge-queue", "waiting-external"), ("capped",), ("uncovered-head",)),
+    (("waiting-external",), ("review",), ("uncovered-head",)),
     # lib/dispatch/verdict/t3.py:297,394 and lib/dispatch/verdict/repeat.py:497
     (("merge-queue", "waiting-external", "ship"), ("capped",), ("t3",)),
     (("ship",), ("fixing",), ("t3",)),

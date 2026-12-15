@@ -484,6 +484,37 @@ class MergeQueueMixin:
         ).fetchall():
             self.queue.cancel(str(job["id"]), reason, connection=connection)
 
+    def _uncovered_queue_head(self, ticket: TrackedTicket, head: str) -> str | None:
+        """The approved head, when head is a proven new patch that approval does not cover."""
+        approved = self._queue_row(ticket)["approved_head"]
+        if approved is None or not self._patch_changed(ticket, str(approved), head):
+            return None
+        return None if self._approval_carries(ticket, str(approved), head) else str(approved)
+
+    def _leave_queue_uncovered(
+        self, ticket: TrackedTicket, state: str, approved: str, completed: int
+    ) -> bool:
+        """Leave the queue for review or capped in one transaction with the
+        approval cleared, so no later poll can merge on the old approval."""
+        self._write_state_label(ticket, state)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            moved = write_workflow_state(
+                connection,
+                ticket.repo,
+                ticket.ticket_id,
+                state,
+                source="uncovered-head",
+                at=self.queue.now(),
+                also={"review_round": completed},
+                guard="approved_head = ? AND stuck = 0",
+                guard_args=(approved,),
+            )
+            if moved:
+                self._clear_approval(connection, ticket, "uncovered-head")
+            connection.commit()
+        return moved
+
     def _enter_merge_queue(
         self,
         ticket: TrackedTicket,
@@ -644,6 +675,8 @@ class MergeQueueMixin:
                 self._recover_queue_ci(ticket, row, head)
             if wait.code in ("ci", "qa", "evidence"):
                 return "checks"
+            if wait.code == "approval":
+                return "approval"
             return "update-or-ci" if _waits_on_update_or_ci(ticket) else None
         if row["queue_hold_head"] is not None:
             self._clear_queue_hold(ticket)
