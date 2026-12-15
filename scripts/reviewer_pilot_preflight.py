@@ -588,16 +588,10 @@ def _shadow_pairs(
         builders = {trial.model_family(row["builder_family"]) for row in rows if "builder_family" in row}
         if builders & families or builders - {"google"}:
             continue
-        if any(
-            bool(row.get("fallback")) or row.get("route") == "fallback"
-            or row.get("executed") is False or row.get("missing_execution")
-            or row.get("route") == "missing-execution"
-            or (row.get("executed_route") and row.get("executed_route") != route)
-            for row in rows
-        ):
+        if any(bool(row.get("fallback")) or _missing_execution(row) or _is_fallback(row, route) for row in rows):
             continue
         verdicts = _review_rows(rows)
-        if len(verdicts) != 1 or verdicts[0].get("executed_route") != route:
+        if len(verdicts) != 1 or reviewer_pilot._executed_route(verdicts[0]) != route:
             continue
         primary, cost = reviewer_pilot._first_review(rows, route)
         if primary:
