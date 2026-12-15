@@ -1852,7 +1852,7 @@ class QaWorker:
                         if stream is None:
                             return
                         stream.replay.log.close()
-                results[row.lane_id] = self._live_stage(row, repo, closing=True)
+                results[row.lane_id] = self._live_stage(row, repo)
             except Exception:
                 return
 
@@ -1869,16 +1869,11 @@ class QaWorker:
             milestone = results.get(row.lane_id)
             self._progress(row, milestone, unavailable=milestone is None)
 
-    def _live_stage(
-        self, row: LaneRow, repo: str, *, closing: bool, waited: set[str] | None = None,
-    ) -> Milestone:
+    def _live_stage(self, row: LaneRow, repo: str) -> Milestone:
         storage = self.storage(repo)
         sids, pairs = _checkpoint_pairs(row, repo, storage)
         failed = False
         for sid, halves in pairs.items():
-            if not closing and len(halves) == 1 and waited is not None and sid not in waited:
-                waited.add(sid)
-                continue
             for kind, key in halves.items():
                 try:
                     data = _fetch(storage, key, CHECKPOINT_NOTE_CAP if kind == "json" else CHECKPOINT_IMAGE_CAP)
@@ -2001,8 +1996,9 @@ class QaWorker:
             if stream.recorded:
                 return times, True
             try:
-                milestone = self._live_stage(row, repo, closing=row.state not in OPEN, waited=stream.waited)
+                milestone = self._live_stage(row, repo)
             except Exception:
+                self._progress(row, unavailable=True)
                 self._note(row, "checkpoints unavailable")
                 return times, row.state not in OPEN
             if milestone == Milestone.CHECKPOINT:
@@ -2051,10 +2047,21 @@ class QaWorker:
         try:
             sids, pairs = _checkpoint_pairs(row, repo, storage)
         except (StorageError, ValueError) as exc:
+            self._progress(row, unavailable=True)
             self._note(row, f"checkpoints: {type(exc).__name__}: {_stream_error(row, exc)}")
             return False
         closed = row.state not in OPEN
         replay = stream.replay
+
+        def fetch(key: str, cap: int) -> bytes | None:
+            try:
+                data = _fetch(storage, key, cap)
+            except StorageError:
+                self._progress(row, unavailable=True)
+                raise
+            if data is None:
+                self._progress(row, unavailable=True)
+            return data
 
         def wait(key: str) -> bool:
             if closed or key in stream.waited:
@@ -2081,7 +2088,7 @@ class QaWorker:
             image = None
             if "png" in pending and frame_key not in stream.written:
                 try:
-                    image = _fetch(storage, pending["png"], CHECKPOINT_IMAGE_CAP)
+                    image = fetch(pending["png"], CHECKPOINT_IMAGE_CAP)
                 except StorageError as exc:
                     if wait(pending["png"]):
                         continue
@@ -2092,10 +2099,8 @@ class QaWorker:
                         self.log(f"{where}: checkpoint image for {sid} skipped (not a PNG)")
             checkpoint = None
             if "json" in pending and not {sid, note_key} <= stream.written:
-                try:
-                    checkpoint = _checkpoint_note(_fetch(storage, pending["json"], CHECKPOINT_NOTE_CAP), sids, sid)
-                except StorageError:
-                    pass
+                with suppress(StorageError):
+                    checkpoint = _checkpoint_note(fetch(pending["json"], CHECKPOINT_NOTE_CAP), sids, sid)
                 if checkpoint is None:
                     self.log(f"{where}: checkpoint note for {sid} skipped")
             if checkpoint is not None or image is not None:

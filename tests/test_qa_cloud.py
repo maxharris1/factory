@@ -3707,6 +3707,112 @@ def test_timeout_observation(tmp_path: Path, replay_root: Path, case: str, stage
         assert canary not in published
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+def test_refused_launch_never_reaches_acceptance(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.fakes["claude-cloud"].launch_errors.append(LaunchFailed("bad image"))
+    lab.tick()
+
+    [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert saved["reached"] == "LAUNCH_CALLED"
+    assert lab.run.rows("SELECT agent_id, state, reason FROM qa_lanes") == [(None, "gap", "launch-failed:LaunchFailed")]
+    assert not lab.launched()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize(
+    "case,stage,reason",
+    [
+        ("silent", "accepted-without-checkpoint", "no-result-in-time"),
+        ("already-ended", "accepted-without-checkpoint", "no-result-in-time"),
+        ("interrupted", "checkpoint-without-bundle", "no-result-in-time"),
+        ("verdict-only", "checkpoint-without-bundle", "handover-timeout"),
+        ("result-only", "checkpoint-without-bundle", "handover-timeout"),
+    ],
+)
+def test_cloud_timeout_evidence_after_restart(
+    tmp_path: Path, replay_root: Path, case: str, stage: str, reason: str,
+) -> None:
+    from tests.test_qa_cloud_checkpoints import live_key, note
+
+    lab = Lab(tmp_path, lanes=1)
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    lab.worker.environ = env
+    lab.enqueue(ids=2)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.tick()
+    runner = lab.fakes["claude-cloud"]
+    agent = lab.agent_id(1)
+    if case in ("already-ended", "interrupted"):
+        (tmp_path / "claude-cli-state/next_stop_err").write_text(f"Error: session {agent} has already ended")
+    if case == "interrupted":
+        lab.storage.objects[live_key("s-1.json")] = note("s-1", STREAM_SECRET)
+    lab.worker.stream_activity()
+    lab.storage.objects.clear()
+    if case == "verdict-only":
+        lab.storage.objects["qa/factory/run-784-claude-cloud/lane-1/" + VERDICT_NAME] = json.dumps(
+            {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
+        ).encode()
+    if case == "result-only":
+        lab.silent.clear()
+        lab.unbundled.add((0, 1))
+
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+    assert runner.status(agent) == "running"
+    _poll_at(lab, start + 300)
+    assert runner.status(agent) == "ended"
+    assert lab.run.rows("SELECT state, reason, result IS NOT NULL FROM qa_lanes") == [
+        ("timed-out", reason, case == "result-only")
+    ]
+    [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert saved["observer"] == "available"
+    if case == "interrupted":
+        assert saved["observed"]["CHECKPOINT"] == start + 30
+    assert any(f"stalled at {stage};" in line for line in lab.logs)
+    assert lab.header()["result"] == "BLOCKED"
+    assert STREAM_SECRET not in json.dumps([lab.logs, saved, lab.only_comment()])
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize("progress_only", [True, False], ids=["progress", "replay"])
+@pytest.mark.parametrize("failure", ["list", "fetch", "vanished"])
+def test_failed_checkpoint_poll_before_empty_timeout(
+    tmp_path: Path, replay_root: Path, progress_only: bool, failure: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root)}
+    if progress_only:
+        env["ORCH_QA_PROGRESS_ROOT"] = str(replay_root)
+    lab.worker.environ = env
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.tick()
+
+    def list_keys(prefix: str) -> list[str]:
+        if failure == "list":
+            raise StorageError("list failed")
+        return [prefix + "s-1.json", prefix + "s-1.png"]
+
+    with monkeypatch.context() as transport:
+        transport.setattr(lab.storage, "list_keys", list_keys)
+        if failure == "fetch":
+            transport.setattr(lab.storage, "fail", [StorageError("fetch failed")] * 2)
+        lab.worker.stream_activity()
+
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+    _poll_at(lab, start + 300)
+    [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert (saved["reached"], saved["observer"]) == ("RUNNER_ACCEPTED", "unavailable")
+    assert any("stalled at accepted-observer-unavailable" in line for line in lab.logs)
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    assert lab.header()["result"] == "BLOCKED"
+
+
 @pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
 def test_timeout_observation_during_older_stream_poll(tmp_path: Path, replay_root: Path) -> None:
     from tests.test_qa_cloud_checkpoints import live_key, png
