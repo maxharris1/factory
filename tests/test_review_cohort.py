@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import stat
 import subprocess
 import sys
 from contextlib import closing
@@ -225,6 +226,21 @@ def _work(record, ticket, **changes):
     return row
 
 
+def _cli(root, records, *options, check=True):
+    (root / "history.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records))
+    (root / "spec.json").write_text(json.dumps(_valid_mapping(mode="replay")))
+    return subprocess.run(
+        [sys.executable, str(ROOT / "scripts/review_cohort.py"), "--project", PROJECT,
+         "--db", "snapshot.db", "--history", "history.jsonl", "--checkout", "checkout", "--spec", "spec.json",
+         "--challenger", "claude=claude-opus", "--challenger", "codex=gpt-5", *options],
+        capture_output=True, text=True, check=check, cwd=root,
+    )
+
+
+def _rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
 def test_cli_selects_opted_in_low_risk_gemini_features_and_counts_every_exclusion(tmp_path, recorded):
     checkout = tmp_path / "checkout"
     head, repair = _git(checkout, "rev-parse", "HEAD~1").strip(), _git(checkout, "rev-parse", "HEAD").strip()
@@ -245,26 +261,11 @@ def test_cli_selects_opted_in_low_risk_gemini_features_and_counts_every_exclusio
         _add_jobs(db, "17", head, repair, ticket_type="bug-fix")
         _add_jobs(db, "18", head, repair, risk="high")
         _add_jobs(db, "19", head, repair, builder="codex")
-    (tmp_path / "history.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-    (tmp_path / "spec.json").write_text(json.dumps(_valid_mapping(mode="replay")))
     (tmp_path / "calibration.json").write_text(json.dumps([
         {"repo": PROJECT, "ticket_id": "99", "initiative_id": "calibration"},
         {"repo": PROJECT, "ticket_id": "15"},
     ]))
-    def untouched():
-        snapshot = hashlib.sha256((tmp_path / "snapshot.db").read_bytes()).hexdigest()
-        return snapshot, _git(checkout, "status", "--porcelain")
-
-    before = untouched()
-
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "review_cohort.py"), "--project", PROJECT,
-         "--db", str(tmp_path / "snapshot.db"), "--history", str(tmp_path / "history.jsonl"),
-         "--checkout", str(checkout), "--spec", str(tmp_path / "spec.json"),
-         "--calibration", str(tmp_path / "calibration.json"),
-         "--challenger", "claude=claude-opus", "--challenger", "codex=gpt-5", "--pins", str(tmp_path / "pins.jsonl")],
-        capture_output=True, text=True, check=True, cwd=tmp_path,
-    )
+    result = _cli(tmp_path, rows, "--calibration", "calibration.json", "--private", "private")
     report = json.loads(result.stdout)
     assert (report["candidates"], report["eligible"], report["excluded"]) == (14, 2, 12)
     assert report["by_reason"] == {
@@ -277,11 +278,10 @@ def test_cli_selects_opted_in_low_risk_gemini_features_and_counts_every_exclusio
         "sensitive-input": 2, "calibration-overlap": 2, "sibling-allocation": 1, "not-sampled": 0,
         "not-eligible": 3,
     }
-    pins = [json.loads(line) for line in (tmp_path / "pins.jsonl").read_text().splitlines()]
+    pins = _rows(tmp_path / "private/cases.jsonl")
     assert sorted(pin["allocation_key"] for pin in pins) == ["initiative:billing", "initiative:cart"]
     assert [case["case_id"] for case in report["cases"]] == [pin["case_id"] for pin in pins]
     assert all(case["challengers"] == {"claude": "eligible", "codex": "eligible"} for case in report["cases"])
-    assert untouched() == before
 
 
 def test_case_pins_work_boundary_requirements_base_head_diff_and_dated_proof(tmp_path, recorded):
@@ -361,3 +361,124 @@ def test_actor_named_only_on_unreviewed_evidence_still_blinds_inputs(tmp_path, r
     cohort = _select(tmp_path, recorded)
     assert f"{PROJECT}#9" not in {pin.work for pin in cohort.pins}
     assert cohort.by_reason()["contaminated-input"] == 1
+
+
+def test_summary_carries_only_counts_ids_versions_and_digests(tmp_path, recorded):
+    (tmp_path / "calibration.json").write_text("[]")
+    options = ("--calibration", "calibration.json", "--since", BEFORE, "--until", AFTER)
+    result = _cli(tmp_path, recorded, *options, "--private", "private", "--summary", "summary.json")
+    assert not result.stdout and not result.stderr
+    summary = (tmp_path / "summary.json").read_text()
+    report = json.loads(summary)
+    assert set(report) == {
+        "format", "experiment_id", "spec_sha256", "snapshot_sha256", "history_sha256", "calibration_sha256",
+        "window", "candidates", "eligible", "excluded", "by_category", "by_reason", "cases", "cohort_sha256",
+    }
+    assert report["format"] == "review-cohort/1"
+    assert report["experiment_id"] == SPEC.experiment_id
+    assert report["spec_sha256"] == SPEC.spec_digest()
+    assert report["snapshot_sha256"] == hashlib.sha256((tmp_path / "snapshot.db").read_bytes()).hexdigest()
+    assert report["calibration_sha256"] == _sha("[]")
+    assert report["window"] == {"since": BEFORE, "until": AFTER}
+    for key in ("history_sha256", "cohort_sha256"):
+        assert len(bytes.fromhex(report[key])) == 32
+    cases = _rows(tmp_path / "private/cases.jsonl")
+    exclusions = _rows(tmp_path / "private/exclusions.jsonl")
+    assert len(cases) == 2 and len(exclusions) == 1
+    assert exclusions[0]["reason"] == "sibling-allocation"
+    assert {row["work"] for row in cases + exclusions} == {row["work"] for row in recorded}
+    for row in cases + exclusions:
+        assert row["case_id"] == _sha(f"{SPEC.experiment_id}\x1f{SPEC.sample_rule.salt}\x1f{row['work']}")
+    for case in cases:
+        assert case["as_of"] == case["boundary"] == START
+        assert _sha(case["payload"]) == case["input_sha256"]
+        assert json.loads(case["payload"])["ticket"] == f"Price item {case['work'][-1]}"
+        assert case["challengers"] == {
+            name: {"status": "eligible", "input_sha256": case["input_sha256"]} for name in CHALLENGERS
+        }
+    assert report["cases"] == [
+        {"case_id": row["case_id"], "input_sha256": row["input_sha256"],
+         "challengers": {"claude": "eligible", "codex": "eligible"}} for row in cases
+    ]
+    for text in (PROJECT, "billing", "cart", START, "Price item", "Add tax", "+reviewed", "pytest", "green",
+                 cases[0]["base"], cases[0]["head"], "claude-opus", "gpt-5"):
+        assert text not in summary
+
+    replay = deepcopy(recorded[::-1])
+    for row in replay:
+        row["events"] = row["events"][::-1] * 2
+    assert _cli(tmp_path, replay + recorded, *options).stdout == summary
+    recorded[2]["events"][3]["text"] = "different proof"
+    changed = json.loads(_cli(tmp_path, recorded, *options).stdout)
+    assert changed["history_sha256"] != report["history_sha256"]
+    assert changed["cohort_sha256"] != report["cohort_sha256"]
+
+
+def test_private_output_is_owner_only_and_snapshot_and_checkout_stay_unchanged(tmp_path, recorded):
+    checkout = tmp_path / "checkout"
+    snapshot = tmp_path / "snapshot.db"
+    private = tmp_path / "private"
+    private.mkdir()
+    private.chmod(0o755)
+    (checkout / "price").write_text("local edits")
+
+    def inputs():
+        return (
+            snapshot.stat().st_mtime_ns, hashlib.sha256(snapshot.read_bytes()).digest(),
+            _git(checkout, "--no-optional-locks", "status", "--porcelain", "--ignored"),
+            _git(checkout, "rev-parse", "HEAD"), _git(checkout, "for-each-ref"),
+            hashlib.sha256((checkout / ".git/index").read_bytes()).digest(),
+        )
+
+    before = inputs()
+    _cli(tmp_path, recorded, "--private", private)
+    assert inputs() == before
+    assert stat.S_IMODE(private.stat().st_mode) == 0o700
+    assert {file.name: stat.S_IMODE(file.stat().st_mode) for file in private.iterdir()} == {
+        "cases.jsonl": 0o600, "exclusions.jsonl": 0o600,
+    }
+
+
+@pytest.mark.parametrize("option,path", [
+    ("--pins", "public.jsonl"), ("--private", "."), ("--private", "used"), ("--private", "checkout/new"),
+    ("--private", "alias/new"), ("--summary", "snapshot.db"), ("--summary", "alias/new"),
+    ("--summary", "hardlink"), ("--summary", "checkout/price"), ("--summary", "snapshot.db-wal"),
+    ("--private", "empty-link"),
+])
+def test_cli_refuses_unsafe_output_paths(tmp_path, recorded, option, path):
+    (tmp_path / "empty").mkdir()
+    (tmp_path / "empty-link").symlink_to(tmp_path / "empty")
+    (tmp_path / "alias").symlink_to(tmp_path / "checkout")
+    (tmp_path / "hardlink").hardlink_to(tmp_path / "snapshot.db")
+    (tmp_path / "used").mkdir()
+    (tmp_path / "used/keep").write_text("original")
+    snapshot = (tmp_path / "snapshot.db").read_bytes()
+    result = _cli(tmp_path, recorded, option, path, check=False)
+    assert result.returncode != 0 and not result.stdout
+    assert (tmp_path / "snapshot.db").read_bytes() == snapshot
+    assert (tmp_path / "used/keep").read_text() == "original"
+    assert not (tmp_path / "snapshot.db-wal").exists()
+    assert not any((tmp_path / "empty").iterdir())
+    assert not (tmp_path / "public.jsonl").exists()
+    assert not (tmp_path / "cases.jsonl").exists()
+    assert not (tmp_path / "used/cases.jsonl").exists()
+    assert not _git(tmp_path / "checkout", "status", "--porcelain", "--ignored")
+
+
+def test_fully_excluded_cohort_is_reported_explicitly(tmp_path, recorded):
+    rows = [dict(row, opted_in=False, events=None) for row in recorded]
+    result = _cli(tmp_path, rows, "--private", "private")
+    report = json.loads(result.stdout)
+    assert (report["candidates"], report["eligible"], report["excluded"]) == (3, 0, 3)
+    assert report["by_reason"] == {"not_opted_in": 3}
+    assert report["by_category"]["opt-out"] == 3
+    assert report["cases"] == []
+    assert (tmp_path / "private/cases.jsonl").read_bytes() == b""
+    exclusions = _rows(tmp_path / "private/exclusions.jsonl")
+    assert {row["work"] for row in exclusions} == {row["work"] for row in rows}
+    assert all(row["reason"] == "not_opted_in" for row in exclusions)
+    assert PROJECT not in result.stdout
+    assert stat.S_IMODE((tmp_path / "private").stat().st_mode) == 0o700
+    assert report["cohort_sha256"] == _sha(json.dumps({
+        "cases": [], "exclusions": [{"case_id": row["case_id"], "reason": row["reason"]} for row in exclusions],
+    }, sort_keys=True, separators=(",", ":")))
