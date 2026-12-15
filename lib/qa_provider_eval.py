@@ -46,6 +46,8 @@ class FrozenAttempt:
     runner: str
     attempt: int
     state: str
+    launch_observed: bool
+    accepted: bool | None
 
 
 @dataclass(frozen=True)
@@ -57,10 +59,12 @@ class FrozenJob:
     assigned: str
     assignment_source: str
     served: str
+    head_served: str
+    base_served: str
     fallback: bool
     state: str
     result: str | None
-    superseded: bool
+    superseded: bool | None
     attempts: tuple[FrozenAttempt, ...]
 
 
@@ -78,36 +82,49 @@ class FrozenExport:
     reconciled: bool
 
 
-def _latest(rows, cutoff: float, limit: int) -> list[dict]:
+def _latest(rows, cutoff: float, limit: int, shootouts: set[str]) -> list[dict]:
     projects = defaultdict(list)
     for row in rows:
-        if row["action"] == "qa" and row["created_at"] <= cutoff:
+        if row["action"] == "qa":
             projects[row["repo"].lower()].append(dict(row))
-    return [
-        job for _, jobs in sorted(projects.items())
-        for job in sorted(jobs, key=lambda j: (j["created_at"], j["id"]), reverse=True)[:limit]
-    ]
+    selected = []
+    for _, jobs in sorted(projects.items()):
+        next_primary = {}
+        count = 0
+        for job in sorted(jobs, key=lambda j: (j["created_at"], j["id"]), reverse=True):
+            key = job.get("ticket_id"), job.get("head")
+            job["replacement_at"] = next_primary.get(key)
+            if job["id"] not in shootouts and job.get("head") is not None:
+                next_primary[key] = job["created_at"]
+            if job["created_at"] <= cutoff:
+                selected.append(job)
+                count += 1
+                if count == limit:
+                    break
+    return selected
 
 
 def _read_db(uri: str, cutoff: float, limit: int):
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only = ON")
-        headers = db.execute("SELECT id, repo, action, created_at FROM jobs WHERE action = 'qa'")
-        selected = _latest(headers, cutoff, limit)
+        headers = db.execute("SELECT id, repo, ticket_id, head, action, created_at FROM jobs WHERE action = 'qa'")
+        shootouts = {row[0] for row in db.execute("SELECT job_id FROM qa_runs WHERE arm = 'shootout'")}
+        selected = _latest(headers, cutoff, limit, shootouts)
         ids = json.dumps([row["id"] for row in selected])
 
         def rows(fields, table, key):
             query = f"SELECT {fields} FROM {table} WHERE {key} IN (SELECT value FROM json_each(?))"
             return [dict(row) for row in db.execute(query, (ids,))]
 
-        jobs = rows("id, repo, ticket_id, head, state, finished_at, detail", "jobs", "id")
+        jobs = rows("id, state, finished_at, detail", "jobs", "id")
         by_id = {job["id"]: job for job in jobs}
         runs = rows("job_id, head, round, scope, runner, state, result, reason, started_at, finished_at",
                     "qa_runs", "job_id")
-        lanes = rows("job_id, lane_id, kind, slice, runner, attempt, state, reason, started_at, finished_at",
+        lanes = rows("job_id, lane_id, kind, slice, runner, attempt, state, reason, "
+                     "started_at, finished_at, launch_called_at, agent_id",
                      "qa_lanes", "job_id")
-        return [by_id[row["id"]] for row in selected], runs, lanes
+        return [row | by_id[row["id"]] for row in selected], runs, lanes
 
 
 def _snapshot(path: Path, cutoff: float, limit: int):
@@ -147,14 +164,54 @@ def _finished(row: dict, cutoff: float) -> bool:
 
 def _status(job: dict, run: dict, cutoff: float) -> tuple[str, str | None]:
     if _finished(run, cutoff):
-        if run["state"] == "reported" and run.get("result") in QA_RESULTS:
+        if run["state"] in ("reported", "cancelled") and run.get("result") in QA_RESULTS:
             return "reported", run["result"]
         if run["state"] == "cancelled":
             return "cancelled", None
         return "unreported", None
+    if run.get("finished_at") is None and run.get("result") in QA_RESULTS:
+        return "unknown", None
     if run.get("finished_at") is not None or not _finished(job, cutoff):
         return "open", None
     return ("cancelled" if job["state"] == "cancelled" else "unreported"), None
+
+
+def _replaced(job: dict, run: dict, cutoff: float) -> bool | None:
+    if run.get("state") != "cancelled":
+        return False
+    reason = (run.get("reason") or "").partition(":")[0]
+    if run.get("result") not in QA_RESULTS and reason not in ("env-retry", "resumed-qa", "rerun-qa"):
+        return False
+    finish = run.get("finished_at")
+    if finish is not None and finish > cutoff:
+        return False
+    replacement = job["replacement_at"]
+    if finish is None or replacement is None or replacement < finish:
+        return None
+    return replacement <= cutoff
+
+
+def _has_acceptance(lane: dict) -> bool:
+    agent = lane.get("agent_id")
+    called = lane.get("launch_called_at")
+    return bool(isinstance(agent, str) and agent.strip() and (called is None or called <= lane["started_at"]))
+
+
+def _lane_at(lane: dict, cutoff: float) -> dict | None:
+    start = lane["started_at"]
+    called = lane.get("launch_called_at")
+    if not math.isfinite(start) or (called is not None and not math.isfinite(called)):
+        raise ValueError("invalid lane start")
+    if start > cutoff:
+        if called is None or called > cutoff:
+            return None
+        return lane | {"state": "launching", "started_at": called, "finished_at": None, "agent_id": None}
+    if lane.get("finished_at") is not None and lane["finished_at"] > cutoff:
+        state = "unknown" if called is None else "launching"
+        if _has_acceptance(lane):
+            state = "running"
+        return lane | {"state": state, "finished_at": None}
+    return lane
 
 
 def _observation(lane: dict, repo: str, pr: int, head: str | None, cutoff: float) -> dict:
@@ -162,8 +219,6 @@ def _observation(lane: dict, repo: str, pr: int, head: str | None, cutoff: float
         raise ValueError("invalid lane kind")
     finish = lane.get("finished_at")
     state = lane["state"]
-    if finish is not None and finish > cutoff:
-        state, finish = "running", None
     active = state in ("running", "launching", "pending")
     if not active and (finish is None or finish < lane["started_at"]):
         state = "unknown"
@@ -175,12 +230,32 @@ def _observation(lane: dict, repo: str, pr: int, head: str | None, cutoff: float
     }
 
 
-def _attempt(obs: dict, number: int) -> FrozenAttempt:
+def _attempt(obs: dict, lane: dict, cutoff: float) -> FrozenAttempt:
+    number = lane["attempt"]
     if type(number) is not int or number not in (1, 2):
         raise ValueError("invalid lane attempt")
     states = ("pending", "launching", "running", "reported", "cancelled", "dropped", "gap", "timed-out")
     state = obs["state"] if obs["state"] in states else "unknown"
-    return FrozenAttempt(obs["kind"], obs["runner"], number, state)
+    called = lane.get("launch_called_at")
+    launch_observed = called is not None and called <= cutoff
+    accepted = None
+    refused = state == "gap" and (obs["reason"] or "").partition(":")[0] == "launch-failed"
+    if state in ("pending", "launching") or refused:
+        accepted = False
+    elif state != "unknown" and _has_acceptance(lane):
+        accepted = True
+    return FrozenAttempt(obs["kind"], obs["runner"], number, state, launch_observed, accepted)
+
+
+def _served(attempts: list[FrozenAttempt], reported: bool = False) -> str:
+    providers = {a.runner for a in attempts if a.accepted}
+    if len(providers - {"unknown"}) > 1:
+        return "mixed"
+    if (reported and not attempts) or any(a.accepted is None and a.runner not in providers for a in attempts):
+        return "unknown"
+    if "unknown" in providers:
+        return "unknown"
+    return next(iter(providers), "unserved")
 
 
 def _census(observations: dict, projects: dict, until: datetime) -> tuple[dict, ...]:
@@ -212,10 +287,9 @@ def _freeze(jobs: list[dict], runs: list[dict], lanes: list[dict], until: dateti
     cutoff = until.timestamp()
     by_job = _index_runs(runs, cutoff)
     attempts = defaultdict(list)
-    for lane in lanes:
-        if not math.isfinite(lane["started_at"]):
-            raise ValueError("invalid lane start")
-        if lane["started_at"] <= cutoff:
+    for row in lanes:
+        lane = _lane_at(row, cutoff)
+        if lane is not None:
             attempts[lane["job_id"]].append(lane)
 
     projects, clusters = {}, {}
@@ -243,26 +317,26 @@ def _freeze(jobs: list[dict], runs: list[dict], lanes: list[dict], until: dateti
             (_finished(run, cutoff) and (run["state"] == "stale" or run.get("reason") == "new-head"))
             or (head is not None and len(heads[cluster]) > 1)
             or (review_round is not None and rounds[cluster] > review_round)
+            or _replaced(job, run, cutoff)
         )
+        state, result = _status(job, run, cutoff)
 
         physical = []
         for lane in sorted(attempts[job["id"]], key=lambda l: (l["started_at"], l["lane_id"])):
             obs = _observation(lane, repo, cluster, head, cutoff)
             observations[repo].append(obs)
-            physical.append(_attempt(obs, lane["attempt"]))
+            physical.append(_attempt(obs, lane, cutoff))
         assigned, source = _assignment(detail, run)
-        providers = {a.runner for a in physical}
-        state, result = _status(job, run, cutoff)
-        if not providers and state == "reported":
-            providers.add(_runner(run.get("runner")))
-        served = "mixed" if len(providers) > 1 else next(iter(providers), "unserved")
-        fallback = assigned != "unknown" and bool(providers - {assigned, "unknown"})
+        served = _served(physical, state == "reported")
+        fallback = assigned != "unknown" and any(a.accepted and a.runner not in (assigned, "unknown") for a in physical)
         transitions[assigned][served] += 1
         scope = detail.get("scope", run.get("scope"))
         frozen.append(FrozenJob(
             job_ref=ref, project=project, pr_cluster=cluster,
             scope=scope if scope in (*QA_SCOPES, "none") else "unknown",
             assigned=assigned, assignment_source=source, served=served, fallback=fallback,
+            head_served=_served([a for a in physical if a.kind == "head"], state == "reported"),
+            base_served=_served([a for a in physical if a.kind != "head"]),
             state=state, result=result, superseded=superseded, attempts=tuple(physical),
         ))
 
@@ -270,14 +344,21 @@ def _freeze(jobs: list[dict], runs: list[dict], lanes: list[dict], until: dateti
     totals = {"head": 0, "base": 0}
     for group in groups:
         totals["head" if group["kind"] == "head" else "base"] += group["attempts"]
+    assigned_counts = Counter(j.assigned for j in frozen)
+    served_counts = Counter(j.served for j in frozen)
     return FrozenExport(
         until=until.isoformat().replace("+00:00", "Z"), limit=limit, jobs=tuple(frozen),
         zero_lane_jobs=sum(not j.attempts for j in frozen),
-        assigned=dict(Counter(j.assigned for j in frozen)),
-        served=dict(Counter(j.served for j in frozen)),
+        assigned=dict(assigned_counts),
+        served=dict(served_counts),
         transitions={k: dict(v) for k, v in transitions.items()},
         attempts=totals, lane_health=groups,
-        reconciled=sum(totals.values()) == sum(len(rows) for rows in attempts.values()),
+        reconciled=(
+            len(frozen) == len(jobs)
+            and sum(totals.values()) == sum(len(rows) for rows in attempts.values())
+            and assigned_counts == {runner: sum(counts.values()) for runner, counts in transitions.items()}
+            and served_counts == sum(transitions.values(), Counter())
+        ),
     )
 
 
@@ -288,7 +369,8 @@ def export(*, until: datetime, limit: int, db: Path | None = None, fixture: Path
         jobs, runs, lanes = _snapshot(db, until.timestamp(), limit)
     elif fixture is not None and db is None:
         data = json.loads(fixture.read_text(encoding="utf-8"))
-        jobs = _latest(data["jobs"], until.timestamp(), limit)
+        shootouts = {r.get("job_id") for r in data.get("qa_runs", []) if r.get("arm") == "shootout"}
+        jobs = _latest(data["jobs"], until.timestamp(), limit, shootouts)
         ids = {job["id"] for job in jobs}
         if len(ids) != len(jobs):
             raise ValueError("duplicate QA job")
