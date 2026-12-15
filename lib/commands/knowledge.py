@@ -27,6 +27,7 @@ from lib.knowledge_claims import (
     InvalidScopeError,
     InvalidSupersessionError,
     KnowledgeClaim,
+    SourceKind,
     UnauthorizedScopeError,
     WithheldReason,
     _authorize_query,
@@ -756,6 +757,25 @@ def _cas_edit(
         raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid") from exc
 
 
+def _record_authority(target: KnowledgeClaim, source_kind: SourceKind) -> ClaimAuthority:
+    allowed = _ALLOWED_AUTHORITY_BY_SOURCE[source_kind]
+    if target.authority in allowed:
+        return target.authority
+    return min(allowed, key=lambda authority: authority.rank)
+
+
+def _edit_text(statement: str, reason: str, ref: str, url: str | None) -> tuple[str, str, str, str | None]:
+    try:
+        return (
+            _validate_text(statement, "statement"),
+            _validate_text(reason, "reason"),
+            _validate_line(ref, "ref"),
+            None if url is None else _validate_line(url, "url", max_len=2048),
+        )
+    except InvalidClaimError as exc:
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid") from exc
+
+
 def supersede_knowledge(
     scoped: ScopedKnowledgeQuery,
     store: KnowledgeStore,
@@ -771,19 +791,9 @@ def supersede_knowledge(
 ) -> KnowledgeEdit:
     if not isinstance(scoped, ScopedKnowledgeQuery) or scoped.caller.role != "operator":
         raise _untrusted()
-    try:
-        statement = _validate_text(statement, "statement")
-        reason = _validate_text(reason, "reason")
-        ref = _validate_line(ref, "ref")
-        if url is not None:
-            url = _validate_line(url, "url", max_len=2048)
-    except InvalidClaimError as exc:
-        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid") from exc
+    statement, reason, ref, url = _edit_text(statement, reason, ref, url)
 
     def build(target: KnowledgeClaim, prior_fp: str, edit_now: datetime) -> tuple[KnowledgeClaim, KnowledgeClaim, bool]:
-        authority = target.authority
-        if authority not in _ALLOWED_AUTHORITY_BY_SOURCE["human_decision"]:
-            authority = ClaimAuthority.VERIFIED_FACT
         source, evidence = _provenance(scoped, target, prior_fp, edit_now, reason=reason, ref=ref, url=url)
         replacement = KnowledgeClaim(
             claim_id=_edit_record_id("supersede", target.claim_id, prior_fp),
@@ -791,12 +801,54 @@ def supersede_knowledge(
             claim_key=target.claim_key,
             statement=statement,
             source=source,
-            authority=authority,
+            authority=_record_authority(target, source.kind),
             revision=ClaimRevision(target.revision.version + 1, target.revision.git_sha, target.revision.ref),
             evidence=evidence,
         )
         updated, linked = supersede_claim(target, replacement)
         return updated, linked, False
+
+    return _cas_edit(
+        scoped, store, claim_id=claim_id, expected_fingerprint=expected_fingerprint,
+        expected_version=expected_version, now=now, build=build,
+    )
+
+
+def challenge_knowledge(
+    scoped: ScopedKnowledgeQuery,
+    store: KnowledgeStore,
+    *,
+    claim_id: str,
+    expected_fingerprint: str,
+    expected_version: int | None = None,
+    statement: str,
+    reason: str,
+    ref: str,
+    url: str | None = None,
+    now: datetime | None = None,
+) -> KnowledgeEdit:
+    if not isinstance(scoped, ScopedKnowledgeQuery) or scoped.caller.role not in ("operator", "driver"):
+        raise _untrusted()
+    statement, reason, ref, url = _edit_text(statement, reason, ref, url)
+
+    def build(
+        target: KnowledgeClaim, prior_fp: str, edit_now: datetime,
+    ) -> tuple[KnowledgeClaim | None, KnowledgeClaim, bool]:
+        source, evidence = _provenance(scoped, target, prior_fp, edit_now, reason=reason, ref=ref, url=url)
+        record = KnowledgeClaim(
+            claim_id=_edit_record_id("challenge", target.claim_id, prior_fp),
+            scope=target.scope,
+            claim_key=target.claim_key,
+            statement=statement,
+            source=source,
+            authority=_record_authority(target, source.kind),
+            revision=ClaimRevision(target.revision.version + 1, target.revision.git_sha, target.revision.ref),
+            evidence=evidence,
+            state=ClaimState.CONFLICTING,
+        )
+        if record.authority.rank >= target.authority.rank:
+            return replace(target, state=ClaimState.CONFLICTING), record, False
+        return None, record, True
 
     return _cas_edit(
         scoped, store, claim_id=claim_id, expected_fingerprint=expected_fingerprint,

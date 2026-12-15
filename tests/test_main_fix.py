@@ -92,10 +92,15 @@ def test_decide_leaves_an_issue_whose_feed_began_open(row, read, issue_open, act
     assert decide(row, read, issue_open=issue_open, feed_begun=True) == actions
 
 
-def test_the_close_comment_carries_its_marker_and_names_the_base() -> None:
+def test_close_comment_reports_only_what_the_feeder_observed() -> None:
     body = close_comment(OPEN)
     assert has_marker(body, close_marker(OPEN))
-    assert "`main`" in body
+    assert body == (
+        "<!-- factory-main-fix-close id=owner/app:main:1.0 -->\n\n"
+        "The feeder found no reported failures for required checks on `main`. "
+        "No build started on this issue, so the feeder is closing it.\n"
+    )
+    assert close_comment(CLOSING) == body
     assert close_marker(OPEN) != close_marker(replace(OPEN, filed_at=2.0))
 
 

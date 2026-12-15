@@ -60,6 +60,9 @@ _COLUMNS = (
     ("stack_parent_head_at_feed", "TEXT"),
     ("pending_retarget", "TEXT"),
     ("retarget_at", "REAL"),
+    ("depends_on", "TEXT"),
+    ("split_parent", "TEXT"),
+    ("ticket_type", "TEXT"),
 )
 
 

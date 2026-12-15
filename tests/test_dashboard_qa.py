@@ -513,7 +513,8 @@ def test_lanes_list_active_lanes_then_recently_closed_ones_with_links_for_both_r
     assert [lane["telemetry"] and lane["telemetry"]["job"] for lane in lanes] == [
         ACTIVE_CURSOR[:8], ACTIVE_CLAUDE[:8], None, None,
     ]
-    assert [{k: v for k, v in lane.items() if k != "telemetry"} for lane in lanes] == [
+    assert [lane["elapsed_seconds"] for lane in lanes] == [300, 600, 570, 540]
+    assert [{k: v for k, v in lane.items() if k not in ("telemetry", "elapsed_seconds")} for lane in lanes] == [
         _lane_entry(ACTIVE_CURSOR, 1, "cursor-cloud", "launching", CURSOR_URL, True, ["qa-2"]),
         _lane_entry(ACTIVE_CLAUDE, 1, "claude-cloud", "running", CLAUDE_URL, False, ["qa-1"]),
         _lane_entry(CLOSED_CLAUDE, 1, "claude-cloud", "dropped", None, False, ["qa-4"]),

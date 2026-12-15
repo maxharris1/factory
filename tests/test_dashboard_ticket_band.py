@@ -82,7 +82,7 @@ def test_a_ticket_with_no_jobs_says_no_runs_yet(tmp_path: Path) -> None:
 def _state(markup: str) -> list[tuple[str, set[str]]]:
     line = re.search(r'<div class="tb-state">(.*?)</div>', markup, re.S)
     assert line, "the band holds a state line"
-    say = re.search(r'<span class="(tb-say[^"]*)">(.*?)</span>', line.group(1), re.S)
+    say = re.search(r'<(?:span|button) class="(tb-say[^"]*)"[^>]*>(.*?)</(?:span|button)>', line.group(1), re.S)
     facts = re.findall(r'<(?:span|button) class="tb-fact[^"]*"[^>]*><span class="tb-label">(.*?)</span>'
                        r'<span class="([^"]*)">(.*?)</span>',
                        line.group(1), re.S)
@@ -208,7 +208,7 @@ def test_each_section_holds_the_panel_it_held_before(tmp_path: Path) -> None:
     band = markup.split('<nav class="jd-crumb"', 1)[0]
     assert '<canvas class="jd-journey"' in band
     assert "Checks on PR #601" in band
-    assert "What can happen next" in band and 'class="jd-next"' in band
+    assert "What can happen next" in band and 'class="tb-next"' in band and 'class="jd-next"' not in band
 
 
 SEEDED_LIVE = "maxharris1/factory#4"

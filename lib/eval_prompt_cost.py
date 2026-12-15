@@ -9,6 +9,9 @@ from dataclasses import asdict, dataclass
 from io import StringIO
 
 from lib import exposure, job_detail
+from lib.brief.build import compact_role_context
+from lib.brief.common import detail_of, facts_of
+from lib.brief.review import _is_followup_review
 from lib.checkout_sha import STARTED_SHA
 from lib.journeys import qa_tag
 from lib.markdown_fences import FENCE_OPEN
@@ -17,6 +20,7 @@ from lib.pricing import tokens_known
 from lib.pstack_pin import ROOT
 from lib.queue import Job, Proof, SQLiteJobQueue, require_proof
 
+HANDOFF_FORMAT_VERSION = 1
 _SECTIONS = {
     "ticket": "ticket",
     "plan": "plan",
@@ -132,12 +136,29 @@ def measure_prompt(
     )
 
 
+def _handoff_format(job: Job) -> str:
+    action = job.request.action
+    if action not in ("build", "fix", "review"):
+        return "not_applicable"
+    detail = detail_of(job)
+    if action == "review":
+        facts = facts_of(job, detail, context=None)
+        ctx = compact_role_context("review", detail)
+        compact = not facts["qa_evidence_check"] and _is_followup_review(facts, ctx)
+    else:
+        ctx = compact_role_context("build", detail) or compact_role_context("fix", detail)
+        compact = ctx is not None
+    return "compact" if compact else "legacy"
+
+
 def record_prompt_cost(queue: SQLiteJobQueue, job: Job, proof: Proof, brief: str, *, remote: bool) -> None:
     cost = measure_prompt(job.request.action, brief)
     inputs = {
         "job_id": job.id,
         "attempt_id": f"{job.id}:{job.request.attempt}",
         "role": cost.role,
+        "handoff_format": _handoff_format(job),
+        "handoff_format_version": HANDOFF_FORMAT_VERSION,
         "harness": job.request.recipient,
         "placement": "remote" if remote else "local",
         "factory_revision": STARTED_SHA,

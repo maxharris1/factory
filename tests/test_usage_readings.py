@@ -16,6 +16,7 @@ import itertools
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -24,7 +25,7 @@ import sys
 import threading
 import time
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 
@@ -80,6 +81,18 @@ def reply(rate_limits: object, *, available: object = True, subtype: str = "succ
         "subtype": subtype, "request_id": request_id,
         "response": {"rate_limits_available": available, "rate_limits": rate_limits}}}
     return json.dumps(body).encode() + b"\n"
+
+
+def rebased(fixture: bytes, now: float) -> bytes:
+    """`fixture`'s times moved by `now - CAPTURED`: `orch` on the real clock drops resets past RESET_HORIZON_SECONDS."""
+    shift = round(now - CAPTURED)
+
+    def iso(match: re.Match[bytes]) -> bytes:
+        moment = datetime.fromisoformat(match[1].decode()) + timedelta(seconds=shift)
+        return moment.strftime("%Y-%m-%dT%H:%M:%S").encode() + match[2]
+
+    fixture = re.sub(rb"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)((?:\.\d+)?(?:Z|\+00:00))", iso, fixture)
+    return re.sub(rb'(?<="resets_at":)\d{10}\b', lambda match: b"%d" % (int(match[0]) + shift), fixture)
 
 
 def codex_home(tmp_path: Path, rollout: bytes = ROLLOUT, thread: str = THREAD) -> Path:
@@ -1186,8 +1199,9 @@ def test_a_remote_job_reads_every_account_on_its_device_under_its_own_home(
     )
     account_home = home / ".factory-accounts" / side
     account_home.parent.mkdir(parents=True)
-    codex_home(tmp_path).rename(account_home)
-    codex_home(tmp_path, b"".join(ROLLOUT.splitlines(keepends=True)[:3])).rename(home / ".codex")
+    rollout = rebased(ROLLOUT, time.time())
+    codex_home(tmp_path, rollout).rename(account_home)
+    codex_home(tmp_path, b"".join(rollout.splitlines(keepends=True)[:3])).rename(home / ".codex")
     command = ["claude-harness", *CLAUDE_BOT] if harness == "claude" else ["codex", "exec", "-"]
 
     run = _orch(
