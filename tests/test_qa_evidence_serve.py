@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.dashboard_pages.qa_evidence import run_page
+from lib.dashboard_pages.qa_evidence import RunContext, missing_page, run_page
 from lib.qa_evidence import (
     MANIFEST_CAP,
     MANIFEST_NAME,
@@ -35,7 +35,10 @@ from tests.test_qa_evidence_recycle import _run
 MARK = "outside-marker-3097"
 SHOT = ("lane-1", "login", "shot.png")
 NO_EVIDENCE = "No evidence captured for this run."
+PENDING = "QA is still running; no files yet."
 PRUNED = "Evidence pruned for this run."
+UNSUPPORTED = "Evidence for this run is stored in a layout this page does not open."
+TICKET_HREF = f"/ticket.html#t=acme%2Fshop%2312&qa={RUN}"
 _watching: list[list[object]] = []
 
 
@@ -130,8 +133,11 @@ def _db_path(db: sqlite3.Connection) -> Path:
     return Path(db.execute("PRAGMA database_list").fetchone()[2])
 
 
-def _row(db: sqlite3.Connection, run_id: str, evidence_dir: str | None, pruned_at: float | None = None) -> None:
-    _run(db, run_id, None)
+def _row(
+    db: sqlite3.Connection, run_id: str, evidence_dir: str | None, pruned_at: float | None = None,
+    state: str = "reported",
+) -> None:
+    _run(db, run_id, None, state=state)
     db.execute(
         "UPDATE qa_runs SET evidence_dir = ?, bucket_deleted_at = ? WHERE run_id = ?",
         (evidence_dir, pruned_at, run_id),
@@ -149,7 +155,8 @@ def present(db: sqlite3.Connection, root: Path) -> Path:
 def test_present_page_is_run_page_without_index_html(db: sqlite3.Connection, root: Path, present: Path) -> None:
     with serve_qa(_db_path(db), root, RUN, ()) as result:
         assert isinstance(result, QaPage)
-        assert result.html == run_page(present, RUN)
+        assert result.html == run_page(present, RUN, RunContext("acme/shop", "12", 1, "reported", None))
+    assert Page(result.html).links.count(("a", TICKET_HREF)) == 1
     assert linked_files(Page(result.html), present) == expected_links(LANES)
     assert not list(root.rglob("index.html"))
 
@@ -237,11 +244,31 @@ def test_refused_evidence_dir_never_opens_it(
             assert lane == QaMissing("file")
 
     shown = Page(page.html)
-    assert shown.text.count(MISSING) == 1
-    assert shown.links == []
+    assert UNSUPPORTED in shown.text and MISSING not in shown.text
+    assert f"Run {run_id}" in shown.text.replace("  ", " ")
+    assert [tag for tag, link in shown.links if not link.startswith("/ticket.html#t=")] == []
     assert str(tmp_path) not in page.html and str(tmp_path.resolve()) not in page.html
     assert MARK not in page.html and "login" not in shown.text
     assert not [path for path in paths if MARK in os.fsdecode(path if isinstance(path, (str, bytes)) else "")]
+
+
+def test_flat_legacy_folder_keeps_the_run_and_names_the_unsupported_layout(
+    tmp_path: Path, db: sqlite3.Connection, root: Path
+) -> None:
+    legacy = collect_run(root / "nested").rename(root / RUN)
+    assert legacy.joinpath(*SHOT).is_file()
+    _row(db, RUN, str(legacy))
+
+    with serve_qa(_db_path(db), root, RUN, ()) as result:
+        assert isinstance(result, QaPage)
+    with serve_qa(_db_path(db), root, RUN, SHOT) as lane:
+        assert lane == QaMissing("file")
+
+    page = Page(result.html)
+    assert "QA run r1 \u00b7 REPORTED on acme/shop#12" in page.text
+    assert UNSUPPORTED in page.text and MISSING not in page.text
+    assert page.links == [("a", TICKET_HREF)]
+    assert str(tmp_path) not in result.html and "login" not in page.text
 
 
 @pytest.mark.parametrize("parts", [(), SHOT])
@@ -331,23 +358,60 @@ def test_every_variant_releases_its_descriptors(
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+STATUS_CASES = {
+    "queued": ("queued", False, PENDING),
+    "running": ("running", False, PENDING),
+    "finished without evidence": ("reported", False, NO_EVIDENCE),
+    "cancelled without evidence": ("cancelled", False, NO_EVIDENCE),
+    "pruned with a retained folder": ("reported", True, PRUNED),
+}
+
+
 @pytest.mark.parametrize("parts", [(), SHOT])
-@pytest.mark.parametrize("pruned, message", [(False, NO_EVIDENCE), (True, PRUNED)], ids=["null", "pruned"])
+@pytest.mark.parametrize("state, pruned, message", STATUS_CASES.values(), ids=STATUS_CASES)
 def test_run_status_pages(
-    tmp_path: Path, db: sqlite3.Connection, root: Path, parts: tuple[str, ...], pruned: bool, message: str
+    tmp_path: Path, db: sqlite3.Connection, root: Path, parts: tuple[str, ...],
+    state: str, pruned: bool, message: str,
 ) -> None:
     run = collect_run(root)
-    _row(db, RUN, str(run) if pruned else None, 1.0 if pruned else None)
+    _row(db, RUN, str(run) if pruned else None, 1.0 if pruned else None, state=state)
 
     with opened_paths() as paths, serve_qa(_db_path(db), root, RUN, parts) as result:
         assert isinstance(result, QaPage)
 
     page = Page(result.html)
-    assert page.body_text == message
+    assert f"QA run r1 \u00b7 {state.upper()} on acme/shop#12" in page.text
+    assert message in page.text and f"Run {RUN}" in page.text.replace("  ", " ")
     assert MISSING not in page.text
-    assert not {"img", "video", "a"} & set(page.tags)
+    assert not {"img", "video"} & set(page.tags)
+    assert page.links == [("a", TICKET_HREF)]
+    assert "manifest" not in result.html and "login" not in page.text
     assert str(tmp_path) not in result.html and str(root) not in result.html
     assert not [path for path in paths if _touches_evidence(path, root)]
+
+
+def test_retained_run_with_a_missing_file(db: sqlite3.Connection, root: Path, present: Path) -> None:
+    present.joinpath(*SHOT).unlink()
+
+    with serve_qa(_db_path(db), root, RUN, ()) as result:
+        assert isinstance(result, QaPage)
+    with serve_qa(_db_path(db), root, RUN, SHOT) as lane:
+        assert lane == QaMissing("file")
+
+    page = Page(result.html)
+    assert "QA run r1 \u00b7 REPORTED on acme/shop#12" in page.text
+    assert f"login/shot.png: {MISSING}" in page.text
+    assert page.text.count(MISSING) == 1
+    assert ("a", TICKET_HREF) in page.links
+
+
+def test_unknown_run_page_names_the_id_without_links() -> None:
+    page = Page(missing_page("<run-9>"))
+
+    assert "QA run <run-9>" in page.text
+    assert "it may predate the current database" in page.text
+    assert page.links == []
+    assert "<run-9>" not in missing_page("<run-9>")
 
 
 @pytest.mark.parametrize("parts", [(), SHOT])

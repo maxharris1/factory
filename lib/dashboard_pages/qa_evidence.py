@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -16,10 +17,16 @@ Kind = Literal["image", "video", "file", "missing"]
 
 MISSING = "evidence recycled or missing"
 NO_EVIDENCE = "No evidence captured for this run."
+PENDING = "QA is still running; no files yet."
 PRUNED = "Evidence pruned for this run."
+UNSUPPORTED = "Evidence for this run is stored in a layout this page does not open."
+UNKNOWN = "No QA run is recorded under this id; it may predate the current database."
+_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", re.ASCII)
+_TICKET = re.compile(r"[0-9]+|[A-Z][A-Z0-9]*-[0-9]+", re.ASCII)
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _LANE = re.compile(r"lane-[1-9][0-9]*")
+_SLICE_SCENARIO = re.compile(r"s-[1-9][0-9]{0,8}")
 _KINDS: dict[str, Kind] = {
     **dict.fromkeys((".png", ".jpg", ".jpeg", ".webp"), "image"),
     **dict.fromkeys((".webm", ".mp4"), "video"),
@@ -31,10 +38,23 @@ _RENDER: dict[Kind, Callable[[str, str], str]] = {
     "missing": lambda _href, name: f'<p class="missing">{name}: {MISSING}</p>',
 }
 _CSS = (
-    "body{font:14px/1.5 system-ui,sans-serif;margin:2em;background:#1a1b26;color:#c0caf5}"
+    "body{font:14px/1.5 system-ui,sans-serif;margin:2em;background:#1a1b26;color:#c0caf5;overflow-wrap:anywhere}"
     "a{color:#7dcfff}img,video{display:block;max-width:100%;margin:.5em 0}"
+    "h1{font-size:1.4em;margin:0 0 .25em}.meaning{margin:0}.run-id{margin:0;color:#7a82a8;font-size:.85em}"
+    "article{display:grid;grid-template-columns:minmax(8em,14em) minmax(0,1fr);gap:0 1em;"
+    "border-top:1px solid #2f334d;padding:.5em 0}article h3{margin:.5em 0;font-size:1em}"
     ".missing{color:#ff9e64}.result{color:#a9b1d6;font-weight:normal}"
+    "@media (max-width:600px){body{margin:1em}article{grid-template-columns:minmax(0,1fr)}}"
 )
+
+
+@dataclass(frozen=True)
+class RunContext:
+    repo: str
+    ticket_id: str
+    round: int
+    state: str
+    result: str | None
 
 
 @dataclass(frozen=True)
@@ -56,21 +76,59 @@ class Lane:
     scenarios: tuple[Scenario, ...] | None
 
 
-def run_page(run_folder: Path | int | None, run_id: str) -> str:
+def run_page(run_folder: Path | int | None, run_id: str, context: RunContext | None = None) -> str:
     """An int is a run-folder fd the caller opened and still owns; None renders no folder."""
+    lanes = _lanes(run_folder)
+    results = [scenario.result for lane in lanes for scenario in lane.scenarios or ()]
+    body = "".join(_lane_html(lane, run_id) for lane in lanes) or f'<p class="missing">{MISSING}</p>'
+    return _page(run_id, _header(run_id, context, _tally(results)) + body)
+
+
+def status_page(run_id: str, message: str, context: RunContext | None = None) -> str:
+    return _page(run_id, _header(run_id, context, message))
+
+
+def missing_page(run_id: str) -> str:
+    return _page(run_id, _header(run_id, None, UNKNOWN))
+
+
+def _header(run_id: str, context: RunContext | None, meaning: str | None) -> str:
+    if context is None:
+        heading = f"QA run {run_id}"
+    else:
+        verdict = context.result or context.state.upper()
+        heading = f"QA run r{context.round} \u00b7 {verdict} on {context.repo}#{context.ticket_id}"
+    parts = [f"<h1>{html.escape(heading)}</h1>"]
+    if meaning:
+        parts.append(f'<p class="meaning">{html.escape(meaning)}</p>')
+    if context is not None:
+        parts.append(f'<p class="run-id">Run <code>{html.escape(run_id)}</code></p>')
+        if (href := _ticket_href(context, run_id)) is not None:
+            label = f"Open this run on {context.repo}#{context.ticket_id}"
+            parts.append(f'<p><a class="back" href="{html.escape(href)}">{html.escape(label)}</a></p>')
+    return "".join(parts)
+
+
+def _ticket_href(context: RunContext, run_id: str) -> str | None:
+    if not (_REPO.fullmatch(context.repo) and _TICKET.fullmatch(context.ticket_id)):
+        return None
+    address = quote(f"{context.repo}#{context.ticket_id}", safe="-_.!~*'()")
+    return f"/ticket.html#t={address}&qa={quote(run_id, safe='')}"
+
+
+def _tally(results: list[str]) -> str | None:
+    if not results:
+        return None
+    counts = ", ".join(f"{count} {result}" for result, count in Counter(results).items())
+    noun = "scenario" if len(results) == 1 else "scenarios"
+    return f"{len(results)} {noun}: {counts}"
+
+
+def _page(run_id: str, body: str) -> str:
     title = html.escape(f"QA run {run_id}")
-    lanes = "".join(_lane_html(lane, run_id) for lane in _lanes(run_folder))
-    body = lanes or f'<p class="missing">{MISSING}</p>'
-    return _page(title, f"<h1>{title}</h1>{body}")
-
-
-def status_page(run_id: str, message: str) -> str:
-    return _page(html.escape(f"QA run {run_id}"), f"<p>{html.escape(message)}</p>")
-
-
-def _page(title: str, body: str) -> str:
     return (
-        f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title}</title>'
+        f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>'
         f"<style>{_CSS}</style></head><body>{body}</body></html>\n"
     )
 
@@ -164,10 +222,14 @@ def _read_lane(run_fd: int, n: int) -> Lane:
             evidence = [_evidence(lane_fd, path) for path in paths]
     except (OSError, ValueError, RecursionError, TypeError, KeyError):
         return Lane(n, None)
-    return Lane(n, tuple(
-        Scenario(id, result, tuple(item for item in evidence if item.path.startswith(f"{id}/")))
-        for id, result in scenarios
-    ))
+    return Lane(n, tuple(_scenario(id, result, evidence) for id, result in scenarios))
+
+
+def _scenario(reported: str, result: str, evidence: list[Evidence]) -> Scenario:
+    """Cloud lanes report `s-<n>` and store its files under `qa-<n>/`, as lib.qa_cloud.qa_id names them."""
+    shown = f"qa-{reported[2:]}" if _SLICE_SCENARIO.fullmatch(reported) else reported
+    folders = (f"{reported}/", f"{shown}/")
+    return Scenario(shown, result, tuple(item for item in evidence if item.path.startswith(folders)))
 
 
 def _evidence(lane_fd: int, path: str) -> Evidence:
@@ -207,5 +269,5 @@ def _scenario_html(scenario: Scenario, base: str) -> str:
     )
     return (
         f"<article><h3>{html.escape(scenario.id)} "
-        f'<span class="result">{html.escape(scenario.result)}</span></h3>{items}</article>'
+        f'<span class="result">{html.escape(scenario.result)}</span></h3><div>{items}</div></article>'
     )

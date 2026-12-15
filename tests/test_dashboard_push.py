@@ -1,8 +1,10 @@
 import fcntl
+import json
 import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -891,6 +893,7 @@ def _push_evidence(
     budget_bytes: int | None = None,
     roots: dict[str, Path] | None = None,
     ssh_config: str | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> tuple[FakePC, list[str]]:
     homes = {
         None: tmp_path / "pc",
@@ -907,6 +910,7 @@ def _push_evidence(
         store=tmp_path / ".qa-push.json",
         log=lines.append,
         budget_bytes=budget_bytes,
+        **({} if clock is None else {"clock": clock}),
     )
     return pc, lines
 
@@ -939,6 +943,9 @@ def test_full_push_copies_each_settled_run_once_and_tracks_box_recycling(db, roo
     }
     assert {path: data for path, data in on_pc.items() if path != "run-1/index.html"} == lane
     assert b"QA run run-1" in on_pc["run-1/index.html"]
+    pushed = on_pc["run-1/index.html"].decode()
+    assert "QA run r1 \u00b7 REPORTED on acme/shop#12" in pushed
+    assert 'href="/ticket.html#t=acme%2Fshop%2312&amp;qa=run-1"' in pushed
     assert lines == []
     (script,) = _steps(pc)
     assert ".run-1.push-tmp" in script and script.count("mv -- .run-1.push-tmp run-1") == 1
@@ -951,6 +958,59 @@ def test_full_push_copies_each_settled_run_once_and_tracks_box_recycling(db, roo
     assert len(_steps(pc)) == 1
     assert "run-1/lane-1/s-1/console.log" not in _on_pc(tmp_path)
     assert "run-1/lane-1/s-1/after-screenshot.png" in _on_pc(tmp_path)
+
+
+def _cloud_lane_with_a_listed_screenshot(folder: Path) -> None:
+    lane = folder / "lane-1"
+    (lane / "s-1").rename(lane / "qa-1")
+    (lane / "manifest.json").write_text(json.dumps({"files": [{"path": "qa-1/after-screenshot.png"}]}))
+
+
+def _prune(db, run_id: str) -> None:
+    db.execute("UPDATE qa_runs SET bucket_deleted_at = 111 WHERE run_id = ?", (run_id,))
+    db.commit()
+
+
+@pytest.mark.parametrize("pushed_first", [False, True])
+def test_a_pruned_run_reaches_the_pc_as_a_notice_without_its_surviving_files(
+    db, root: Path, tmp_path: Path, pushed_first: bool
+) -> None:
+    folder = _settled(db, root, "run-1")
+    _cloud_lane_with_a_listed_screenshot(folder)
+    if pushed_first:
+        _push_evidence(db, root, tmp_path)
+        assert '<img src="run-1/lane-1/qa-1/after-screenshot.png"' in _on_pc(tmp_path)["run-1/index.html"].decode()
+    _prune(db, "run-1")
+
+    pc, lines = _push_evidence(db, root, tmp_path)
+
+    on_pc = _on_pc(tmp_path)
+    assert list(on_pc) == ["run-1/index.html"]
+    page = on_pc["run-1/index.html"].decode()
+    assert "QA run r1 \u00b7 REPORTED on acme/shop#12" in page and "Evidence pruned for this run." in page
+    assert "<img" not in page and "after-screenshot" not in page and str(root) not in page
+    assert (len(_steps(pc)), lines) == (2 if pushed_first else 1, [])
+    assert (folder / "lane-1" / "qa-1" / "after-screenshot.png").is_file()
+    assert _steps(_push_evidence(db, root, tmp_path)[0]) == []
+
+
+def test_a_pruned_run_past_the_deadline_leaves_no_old_media_on_the_pc(db, root: Path, tmp_path: Path) -> None:
+    folder = _settled(db, root, "run-1")
+    _cloud_lane_with_a_listed_screenshot(folder)
+    _push_evidence(db, root, tmp_path)
+    _prune(db, "run-1")
+    _closed(db, TICKET, "merged", NOW)
+    for n in range(12):
+        _settled(db, root, f"run-n{n}", ticket=str(100 + n), started_at=NOW - DAY + n + 1)
+
+    _, lines = _push_evidence(db, root, tmp_path, clock=iter([0, *range(1, 122, 10)]).__next__)
+
+    assert lines == ["dashboard push: qa evidence deadline reached; the rest goes next push"]
+    on_pc = _on_pc(tmp_path)
+    assert not [path for path in on_pc if path.startswith("run-1/")]
+    assert not [page for page in on_pc.values() if b"run-1/lane-1" in page]
+    _push_evidence(db, root, tmp_path)
+    assert [path for path in _on_pc(tmp_path) if path.startswith("run-1/")] == ["run-1/index.html"]
 
 
 def _runs_on_pc(tmp_path: Path, remote_dir: str = "factory-dashboard") -> set[str]:
