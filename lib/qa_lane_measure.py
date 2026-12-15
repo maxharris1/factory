@@ -1,17 +1,34 @@
 from __future__ import annotations
 
+import errno
+import os
 import re
-from collections.abc import Mapping
+import secrets
+import stat
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from lib import qa_capabilities as caps
 from lib import qa_fixture_db
-from lib.factory_md import QA_RUNNERS
-from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE
-from lib.qa_env_manifest import MANIFEST_ORIGINS, ManifestOrigin, valid_scratch_path
-from lib.qa_fixture_db import LaneHandle
-from lib.qa_observations import DETAIL_CAP
+from lib.factory_md import QA_RUNNERS, QaConfig
+from lib.qa_capabilities import INAPPLICABLE, MEASURED, UNAVAILABLE, Capability
+from lib.qa_env_manifest import (
+    MANIFEST_ORIGINS,
+    ClaimRequirement,
+    EnvironmentManifest,
+    ManifestOrigin,
+    ScratchResources,
+    build_manifest,
+    probe_job_for,
+    scope_for_lane,
+    valid_scratch_path,
+)
+from lib.qa_fixture_db import FixtureRefused, LaneHandle
+from lib.qa_observations import DETAIL_CAP, Observations
 from lib.qa_storage import check_id
 from lib.redact import redact
 
@@ -22,6 +39,10 @@ _BOUND_FIELDS = ("revision", "run_id", "lane", "attempt", "runner", "owner")
 # Linux proc(5): fields after the last ')' start at field 3 (state), so field 22 (starttime) is index 19.
 _STARTTIME_AFTER_COMM = 19
 _DEAD_PROC_STATES = frozenset({b"Z", b"X", b"x"})
+_PROBE_ORDER = (caps.APP_SERVICES, caps.BROWSER, caps.ARTIFACTS, caps.DATASTORE, caps.FIXTURES)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_HTTP_TIMEOUT_SECONDS = 5
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 def _check_int(value: object, what: str, *, minimum: int) -> int:
@@ -127,6 +148,8 @@ class Measured:
 class LaneMeasurement:
     binding: LaneBinding
     measured: tuple[Measured, ...]
+    observations: Observations | None = None
+    manifest: EnvironmentManifest | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.binding, LaneBinding):
@@ -142,9 +165,17 @@ class LaneMeasurement:
             if item.capability in seen:
                 raise ValueError(f"duplicate measured capability {item.capability!r}")
             seen.add(item.capability)
+        if self.observations is not None and not isinstance(self.observations, Observations):
+            raise ValueError("observations must be Observations")
+        if self.manifest is not None:
+            if not isinstance(self.manifest, EnvironmentManifest):
+                raise ValueError("manifest must be an EnvironmentManifest")
+            scope = (self.manifest.lane, self.manifest.run_id, self.manifest.runner, self.manifest.origin)
+            if scope != (self.binding.lane, self.binding.run_id, self.binding.runner, self.binding.origin):
+                raise ValueError("manifest belongs to another lane, run, runner or origin")
 
     def receipt(self) -> dict[str, object]:
-        return {
+        receipt: dict[str, object] = {
             "binding": {
                 "revision": self.binding.revision,
                 "run_id": self.binding.run_id,
@@ -163,6 +194,9 @@ class LaneMeasurement:
                 for item in self.measured
             },
         }
+        if self.manifest is not None:
+            receipt["manifest"] = self.manifest.receipt()
+        return receipt
 
 
 @dataclass(frozen=True)
@@ -191,3 +225,273 @@ def accept(measurement: LaneMeasurement, expected: LaneBinding) -> LaneMeasureme
     if changed:
         return Stale(changed, "fresh observations required")
     return measurement
+
+
+class _Unavailable(Exception):
+    pass
+
+
+def _default_read_owner(binding: LaneBinding, target: LaneTarget) -> ScratchOwner:
+    pid = binding.owner.pid
+    if target.handle is not None:
+        return ScratchOwner.read(pid, target.handle, env=target.env)
+    started = _parse_proc_stat_started(Path(f"/proc/{pid}/stat").read_bytes())
+    return ScratchOwner(pid=pid, started=started, root=binding.owner.root)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        return None
+
+
+def _default_http_get(url: str) -> int:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(urllib.request.Request(url, method="GET"), timeout=_HTTP_TIMEOUT_SECONDS) as response:
+            return int(response.status)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return int(exc.code)
+
+
+@dataclass(frozen=True)
+class LaneTarget:
+    base_url: str | None = None
+    handle: LaneHandle | None = None
+    artifact_dir: Path | str | None = None
+    browser: bool = True
+    env: Mapping[str, str] | None = None
+    queue_db: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.base_url is not None and type(self.base_url) is not str:
+            raise ValueError("base_url must be a string or None")
+        if self.handle is not None and not isinstance(self.handle, LaneHandle):
+            raise ValueError("handle must be a LaneHandle or None")
+        if self.artifact_dir is not None and not isinstance(self.artifact_dir, (str, Path)):
+            raise ValueError("artifact_dir must be a path or None")
+        if type(self.browser) is not bool:
+            raise ValueError("browser must be a bool")
+        if self.env is not None and not isinstance(self.env, Mapping):
+            raise ValueError("env must be a mapping or None")
+        if self.queue_db is not None and not isinstance(self.queue_db, Path):
+            raise ValueError("queue_db must be a Path or None")
+
+
+@dataclass(frozen=True)
+class LaneProbes:
+    read_owner: Callable[[LaneBinding, LaneTarget], ScratchOwner] = _default_read_owner
+    http_get: Callable[[str], int] = _default_http_get
+
+    def __post_init__(self) -> None:
+        if not callable(self.read_owner) or not callable(self.http_get):
+            raise ValueError("lane probes must be callable")
+
+
+def _is_loopback_http(url: str) -> bool:
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "http"
+        and "@" not in parts.netloc
+        and parts.hostname in _LOOPBACK_HOSTS
+        and port != 0
+    )
+
+
+def _probe_app_services(binding: LaneBinding, target: LaneTarget, probes: LaneProbes) -> tuple[str, str]:
+    if target.base_url is None:
+        return INAPPLICABLE, "no base_url configured"
+    if not _is_loopback_http(target.base_url):
+        return UNAVAILABLE, "base_url must be loopback http"
+    try:
+        owner = probes.read_owner(binding, target)
+    except Exception as exc:
+        return UNAVAILABLE, f"scratch owner unavailable ({type(exc).__name__})"
+    if owner != binding.owner:
+        return UNAVAILABLE, "scratch owner changed"
+    try:
+        status = probes.http_get(target.base_url)
+    except Exception as exc:
+        return UNAVAILABLE, f"http probe failed ({type(exc).__name__})"
+    if type(status) is not int or not 100 <= status <= 599:
+        return UNAVAILABLE, "http probe returned invalid status"
+    if 200 <= status < 300:
+        return MEASURED, f"owner pid {binding.owner.pid} live; http {status}"
+    return UNAVAILABLE, f"http {status}"
+
+
+def _errno_name(exc: OSError) -> str:
+    return errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+
+
+def _overlaps(path: Path, root: Path) -> bool:
+    return path.is_relative_to(root) or root.is_relative_to(path)
+
+
+def _check_artifact_isolation(path: Path, binding: LaneBinding, target: LaneTarget) -> None:
+    env = os.environ if target.env is None else target.env
+    try:
+        qa_fixture_db.check_not_production((path,), env)
+    except FixtureRefused:
+        raise _Unavailable("artifact directory overlaps production state") from None
+    real = Path(os.path.realpath(path))
+    if target.queue_db is not None:
+        queue_dirs = {Path(os.path.abspath(target.queue_db.parent)), target.queue_db.resolve().parent}
+        if any(_overlaps(candidate, root) for candidate in (path, real) for root in queue_dirs):
+            raise _Unavailable("artifact directory overlaps production state")
+    lane_roots = {Path(os.path.realpath(binding.owner.root))}
+    if target.handle is not None:
+        lane_roots.add(Path(os.path.realpath(target.handle.root)))
+    if any(real.is_relative_to(root) for root in lane_roots):
+        raise _Unavailable("artifact directory is inside the lane scratch root")
+    for directory in (real, *real.parents):
+        try:
+            os.stat(directory / qa_fixture_db.MARKER_NAME, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        raise _Unavailable("artifact directory is inside a fixture lane root")
+
+
+def _same_file(a: os.stat_result, b: os.stat_result) -> bool:
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def _single_regular_file(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _write_readback(dir_fd: int) -> int:
+    name = f".qa-artifact-probe-{secrets.token_hex(8)}.tmp"
+    nonce = secrets.token_hex(16).encode("ascii")
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    try:
+        try:
+            written = os.fstat(fd)
+            if not _single_regular_file(written):
+                raise _Unavailable("artifact probe file is not a singly linked regular file")
+            if os.write(fd, nonce) != len(nonce):
+                raise _Unavailable("artifact write was short")
+        finally:
+            os.close(fd)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        try:
+            read = os.fstat(fd)
+            if not _single_regular_file(read) or not _same_file(read, written):
+                raise _Unavailable("artifact probe file changed before readback")
+            data = os.read(fd, len(nonce) + 1)
+        finally:
+            os.close(fd)
+        if data != nonce:
+            raise _Unavailable("artifact readback did not match the write")
+        return len(nonce)
+    finally:
+        try:
+            os.unlink(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+
+
+def _probe_artifacts(binding: LaneBinding, target: LaneTarget) -> tuple[str, str, str | None]:
+    try:
+        if target.artifact_dir is None:
+            raise _Unavailable("no artifact directory")
+        raw = os.fspath(target.artifact_dir)
+        if not raw or not valid_scratch_path(raw, binding.lane):
+            raise _Unavailable("artifact directory is not an absolute path scoped to the lane")
+        dir_path = Path(raw)
+        _check_artifact_isolation(dir_path, binding, target)
+        dir_fd = os.open(dir_path, _DIR_FLAGS)
+        try:
+            real_dir = Path(os.path.realpath(dir_path))
+            if not _same_file(os.fstat(dir_fd), os.stat(real_dir)) or binding.lane not in real_dir.parts:
+                raise _Unavailable("artifact directory changed or left the lane while probing")
+            _check_artifact_isolation(real_dir, binding, target)
+            size = _write_readback(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except _Unavailable as exc:
+        return UNAVAILABLE, str(exc), None
+    except OSError as exc:
+        return UNAVAILABLE, f"artifact probe failed ({_errno_name(exc)})", None
+    return MEASURED, f"wrote and read back {size} bytes", raw
+
+
+def _probe_browser(target: LaneTarget) -> tuple[str, str]:
+    if not target.browser:
+        return INAPPLICABLE, "browser not requested"
+    if target.base_url is None:
+        return INAPPLICABLE, "no base_url configured"
+    return UNAVAILABLE, "browser capture probe not configured"
+
+
+def _probe_fixture_db(target: LaneTarget, what: str) -> tuple[str, str]:
+    if target.handle is None:
+        return INAPPLICABLE, "no fixture database handle"
+    return UNAVAILABLE, f"fixture {what} probe not configured"
+
+
+def measure(
+    binding: LaneBinding,
+    target: LaneTarget,
+    qa: QaConfig,
+    *,
+    claims: Sequence[ClaimRequirement] = (),
+    optional: Iterable[str] = (),
+    probes: LaneProbes | None = None,
+) -> LaneMeasurement:
+    if not isinstance(binding, LaneBinding):
+        raise ValueError("binding must be a LaneBinding")
+    if not isinstance(target, LaneTarget):
+        raise ValueError("target must be a LaneTarget")
+    if not isinstance(qa, QaConfig):
+        raise ValueError("qa must be a QaConfig")
+    probes = LaneProbes() if probes is None else probes
+    if not isinstance(probes, LaneProbes):
+        raise ValueError("probes must be LaneProbes")
+    if target.handle is not None and (target.handle.lane, target.handle.run_id) != (binding.lane, binding.run_id):
+        raise ValueError("fixture handle belongs to another lane or run")
+
+    job = probe_job_for(binding.runner, qa, binding.lane, binding.run_id, browser=target.browser)
+    artifacts_status, artifacts_reason, artifact_dir = _probe_artifacts(binding, target)
+    results = {
+        caps.APP_SERVICES: _probe_app_services(binding, target, probes),
+        caps.BROWSER: _probe_browser(target),
+        caps.ARTIFACTS: (artifacts_status, artifacts_reason),
+        caps.DATASTORE: _probe_fixture_db(target, "isolation"),
+        caps.FIXTURES: _probe_fixture_db(target, "reset"),
+    }
+    for limit in job.limitations:
+        if limit.name in results and results[limit.name][0] != INAPPLICABLE:
+            results[limit.name] = (UNAVAILABLE, limit.detail)
+
+    measured = tuple(Measured(name, *results[name], binding) for name in _PROBE_ORDER)
+    observations = Observations(
+        capabilities=tuple(Capability(item.capability, item.status, item.reason) for item in measured),
+        data=(),
+        browser=(),
+        complete=True,
+        diagnostics=(),
+    )
+    paths = [binding.owner.root]
+    if target.handle is not None:
+        paths += [str(target.handle.root), str(target.handle.db)]
+    if artifact_dir is not None and results[caps.ARTIFACTS][0] == MEASURED:
+        paths.append(artifact_dir)
+    scratch = ScratchResources(binding.lane, binding.run_id, tuple(dict.fromkeys(paths)))
+    manifest = build_manifest(job, observations, claims, optional=optional, origin=binding.origin, scratch=scratch)
+    scoped = scope_for_lane(
+        manifest,
+        lane=binding.lane,
+        run_id=binding.run_id,
+        runner=binding.runner,
+        origin=binding.origin,
+        env=target.env,
+        queue_db=target.queue_db,
+    )
+    return LaneMeasurement(binding=binding, measured=measured, observations=observations, manifest=scoped)
