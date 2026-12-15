@@ -23,16 +23,19 @@ from lib.knowledge_claims import (
 )
 from lib.knowledge_generalization import (
     EligibilityError,
+    GeneralizationApproval,
     GeneralizationCandidate,
     OriginPrivacyContext,
     PreferenceNotGeneralizableError,
     ProposalStatus,
     SanitizationError,
     propose_generalization,
+    publish_general_lesson,
     verify_sanitized,
 )
 from lib.knowledge_retrieval import RetrievalRequest, rebuild_index, retrieve
 from lib.knowledge_store import KnowledgeStore, claim_fingerprint
+from lib.orch_yml import OrchConfig
 from lib.project_identity import ProjectIdentityRegistry, project_id
 from lib.project_manifest import (
     MANIFEST_VERSION,
@@ -246,39 +249,39 @@ def _manifest_with_untrusted_owner(world: World) -> OriginPrivacyContext:
     return OriginPrivacyContext(manifest=replace(world.manifest, review_owners=("mallory",)))
 
 
-@pytest.mark.parametrize(
-    ("change", "error"),
-    [
-        (lambda w: dict(origin_project_id=project_id("unregistered")), EligibilityError),
-        (lambda w: dict(privacy=_manifest_with_untrusted_owner(w)), EligibilityError),
-        (lambda w: dict(privacy=OriginPrivacyContext(manifest=replace(w.manifest, project_id=OTHER))),
-         EligibilityError),
-        (lambda w: dict(kind="product_preference"), PreferenceNotGeneralizableError),
-        (lambda w: dict(source_claim=replace(
-            w.source, authority=ClaimAuthority.INFERRED_PREFERENCE,
-            source=replace(w.source.source, kind="agent_inference"))), PreferenceNotGeneralizableError),
-        (lambda w: dict(source_claim=replace(
-            w.source, authority=ClaimAuthority.APPROVED_INTENT,
-            source=replace(w.source.source, kind="approved_doc"))), PreferenceNotGeneralizableError),
-        (lambda w: dict(source_claim=replace(
-            w.source, scope=ClaimScope.for_ticket(ORIGIN, "4512"), authority=ClaimAuthority.TICKET_DECISION,
-            source=replace(w.source.source, kind="ticket_decision"))), EligibilityError),
-        (lambda w: dict(source_claim=replace(w.source, authority=ClaimAuthority.CODE_OBSERVATION)),
-         EligibilityError),
-        (lambda w: dict(source_claim=replace(w.source, scope=ClaimScope.for_personal("dana"))),
-         PreferenceNotGeneralizableError),
-        (lambda w: dict(source_claim=replace(w.source, scope=ClaimScope.for_global())), EligibilityError),
-        (lambda w: dict(source_claim=replace(w.source, scope=ClaimScope.for_project(OTHER))), EligibilityError),
-        (lambda w: dict(source_claim=replace(w.source, claim_key="product.checkout.copy")),
-         PreferenceNotGeneralizableError),
-        (lambda w: dict(proposed_key="general.preference.tone"), PreferenceNotGeneralizableError),
-        (lambda w: dict(proposed_key="onboarding.steps"), PreferenceNotGeneralizableError),
-        (lambda w: dict(source_claim=replace(w.source, state=ClaimState.REVOKED)), EligibilityError),
-        (lambda w: dict(source_claim=replace(w.source, expires_at=NOW - timedelta(hours=1))), EligibilityError),
-        (lambda w: dict(source_claim=replace(w.source, statement="Edited after it was recorded.")),
-         EligibilityError),
-    ],
-)
+_INELIGIBLE = [
+    (lambda w: dict(origin_project_id=project_id("unregistered")), EligibilityError),
+    (lambda w: dict(privacy=_manifest_with_untrusted_owner(w)), EligibilityError),
+    (lambda w: dict(privacy=OriginPrivacyContext(manifest=replace(w.manifest, project_id=OTHER))),
+     EligibilityError),
+    (lambda w: dict(kind="product_preference"), PreferenceNotGeneralizableError),
+    (lambda w: dict(source_claim=replace(
+        w.source, authority=ClaimAuthority.INFERRED_PREFERENCE,
+        source=replace(w.source.source, kind="agent_inference"))), PreferenceNotGeneralizableError),
+    (lambda w: dict(source_claim=replace(
+        w.source, authority=ClaimAuthority.APPROVED_INTENT,
+        source=replace(w.source.source, kind="approved_doc"))), PreferenceNotGeneralizableError),
+    (lambda w: dict(source_claim=replace(
+        w.source, scope=ClaimScope.for_ticket(ORIGIN, "4512"), authority=ClaimAuthority.TICKET_DECISION,
+        source=replace(w.source.source, kind="ticket_decision"))), EligibilityError),
+    (lambda w: dict(source_claim=replace(w.source, authority=ClaimAuthority.CODE_OBSERVATION)),
+     EligibilityError),
+    (lambda w: dict(source_claim=replace(w.source, scope=ClaimScope.for_personal("dana"))),
+     PreferenceNotGeneralizableError),
+    (lambda w: dict(source_claim=replace(w.source, scope=ClaimScope.for_global())), EligibilityError),
+    (lambda w: dict(source_claim=replace(w.source, scope=ClaimScope.for_project(OTHER))), EligibilityError),
+    (lambda w: dict(source_claim=replace(w.source, claim_key="product.checkout.copy")),
+     PreferenceNotGeneralizableError),
+    (lambda w: dict(proposed_key="general.preference.tone"), PreferenceNotGeneralizableError),
+    (lambda w: dict(proposed_key="onboarding.steps"), PreferenceNotGeneralizableError),
+    (lambda w: dict(source_claim=replace(w.source, state=ClaimState.REVOKED)), EligibilityError),
+    (lambda w: dict(source_claim=replace(w.source, expires_at=NOW - timedelta(hours=1))), EligibilityError),
+    (lambda w: dict(source_claim=replace(w.source, statement="Edited after it was recorded.")),
+     EligibilityError),
+]
+
+
+@pytest.mark.parametrize(("change", "error"), _INELIGIBLE)
 def test_rejects_ineligible_candidates(world: World, change, error):
     with pytest.raises(error):
         _propose(world, **change(world))
@@ -436,3 +439,262 @@ def test_rejects_escaped_or_unpaired_surrogates(world: World, statement: str):
     proposal = _propose(world).proposal
     with pytest.raises(SanitizationError):
         verify_sanitized(replace(proposal, statement=f"{proposal.statement} \ud83d"))
+
+
+LEAKED = [
+    ORIGIN, ORIGIN_REPO, FORMER_REPO, "acme", "acmecorp", "billing-api", "billing-core", LINEAR_ID,
+    "ACME-4512", "4512", PRIVATE_COPY, "Bluefin", EMAIL, ACTOR, HANDLE, "dlee", REVIEWER,
+    "/home/", "https://", "github.com", "ci.acme.example", "9931", "acme-claim-7",
+]
+
+
+def _approval(world: World, draft, **overrides) -> GeneralizationApproval:
+    fields = dict(
+        proposal_id=draft.proposal.proposal_id,
+        proposal_digest=draft.proposal.proposal_digest,
+        reviewer=REVIEWER,
+        approved_at=NOW - timedelta(hours=1),
+        acknowledged_protections=draft.proposal.protected_reasons,
+    )
+    fields.update(overrides)
+    return GeneralizationApproval(**fields)
+
+
+def _publish(world: World, approval: GeneralizationApproval, **candidate_overrides):
+    return publish_general_lesson(
+        _candidate(world, **candidate_overrides), approval, trusted=world.trusted, store=world.store, now=NOW
+    )
+
+
+def _visible(world: World, repo: str) -> dict[str, dict[str, str]]:
+    query = ClaimResolutionQuery(requester_repo=repo)
+    active = world.store.read(query, registry=world.trusted.registry, now=NOW).active
+    packet = retrieve(
+        RetrievalRequest(query, "builder", LESSON_WORDS, 4000),
+        index_path=world.index, store=world.store, registry=world.trusted.registry, now=NOW,
+    )
+    knowledge = select_knowledge(
+        "build", query=query, text=LESSON_WORDS, index_path=world.index, store=world.store,
+        registry=world.trusted.registry, trusted_revisions={}, now=NOW,
+    )
+    return {
+        "read": {c.claim_id: repr(c) for c in active},
+        "retrieve": {f.ref_id: f"{f.snippet} {' '.join(f.links)}" for f in packet.facts},
+        "select": {f.ref_id: f"{f.snippet} {' '.join(f.links)}" for f in knowledge.facts},
+    }
+
+
+def test_published_lesson_keeps_origin_only_audit_link(world: World):
+    draft = _propose(world)
+    published = _publish(world, _approval(world, draft))
+    lesson, audit = published.lesson, published.audit_claim
+    rebuild_index(world.index, store=world.store, built_at=NOW)
+
+    origin, other = _visible(world, ORIGIN_REPO), _visible(world, OTHER_REPO)
+    for lookup in ("read", "retrieve", "select"):
+        assert {lesson.claim_id, audit.claim_id} <= origin[lookup].keys(), lookup
+        assert lesson.claim_id in other[lookup] and audit.claim_id not in other[lookup], lookup
+        seen = " ".join(f"{cid} {text}" for cid, text in other[lookup].items() if cid != world.other.claim_id).lower()
+        assert [value for value in [*LEAKED, world.sha[:7]] if value.lower() in seen] == [], lookup
+
+    record = json.loads(audit.statement)
+    assert audit.scope == ClaimScope.for_project(ORIGIN)
+    assert (record["source_claim_id"], record["reviewer"], record["lesson_claim_id"]) == (
+        "acme-claim-7", REVIEWER, lesson.claim_id,
+    )
+    assert record["source_revision"]["git_sha"] == world.sha and audit.revision.git_sha == world.sha
+    assert record["source_url"] == world.source.source.url
+    assert world.source.evidence[0] in audit.evidence
+
+    lesson_row = repr(lesson).lower()
+    assert [value for value in LEAKED if value.lower() in lesson_row] == []
+    assert world.sha[:7] not in lesson_row
+    assert lesson.scope.kind == "global" and lesson.statement == draft.proposal.statement
+    assert "global-scope" in published.human_review_flags
+
+    before = _snapshot(world.store)
+    assert _publish(world, _approval(world, draft)) == published
+    assert _snapshot(world.store) == before
+
+
+@pytest.mark.parametrize(
+    ("approval", "candidate"),
+    [
+        (lambda w, d: _approval(w, d, reviewer="mallory"), {}),
+        (lambda w, d: _approval(w, d, approved_at=NOW.replace(tzinfo=None)), {}),
+        (lambda w, d: _approval(w, d, approved_at=NOW + timedelta(minutes=1)), {}),
+        (lambda w, d: _approval(w, d, approved_at=RECORDED - timedelta(minutes=1)), {}),
+        (lambda w, d: _approval(w, d, proposal_digest="0" * 64, proposal_id="general-prop-" + "0" * 32), {}),
+        (lambda w, d: _approval(w, d, proposal_id="general-prop-" + "0" * 32), {}),
+        (lambda w, d: _approval(w, d), dict(proposed_statement=f"Use {LESSON_WORDS} for every upstream call.")),
+        (lambda w, d: _approval(w, d, acknowledged_protections=()), {}),
+        (lambda w, d: _approval(w, d, acknowledged_protections=("global-scope", "protected-key:policy.")), {}),
+        (lambda w, d: _approval(w, d, acknowledged_protections=("global-scope",)),
+         dict(proposed_key="policy.retry.backoff")),
+    ],
+)
+def test_rejects_unauthorized_or_stale_approval(world: World, approval, candidate):
+    draft = _propose(world, **{k: v for k, v in candidate.items() if k == "proposed_key"})
+    before = _snapshot(world.store)
+    with pytest.raises(EligibilityError):
+        _publish(world, approval(world, draft), **candidate)
+    assert _snapshot(world.store) == before
+
+
+def test_protected_key_publishes_only_with_its_acknowledgement(world: World):
+    draft = _propose(world, proposed_key="policy.retry.backoff")
+    published = _publish(world, _approval(world, draft), proposed_key="policy.retry.backoff")
+    assert {"global-scope", "protected-key:policy."} <= set(published.human_review_flags)
+
+
+@pytest.mark.parametrize(("change", "error"), _INELIGIBLE)
+def test_preferences_never_publish(world: World, change, error):
+    approval = _approval(world, _propose(world))
+    before = _snapshot(world.store)
+    with pytest.raises(error):
+        _publish(world, approval, **change(world))
+    assert _snapshot(world.store) == before
+
+
+def _revoked_copy(world: World, published) -> None:
+    world.store.record(replace(published.lesson, state=ClaimState.REVOKED))
+
+
+def _rival_lesson(world: World, published) -> None:
+    world.store.record(replace(published.lesson, claim_id="general-rival", statement="Never retry upstream calls."))
+
+
+def _other_approval_audit(world: World, published) -> None:
+    world.store.record(replace(published.audit_claim, source=replace(published.audit_claim.source, actor="other-rev")))
+
+
+@pytest.mark.parametrize("conflict", [_revoked_copy, _rival_lesson, _other_approval_audit])
+def test_publication_refuses_conflicting_rows(world: World, conflict):
+    draft = _propose(world)
+    approval = _approval(world, draft)
+    scratch = KnowledgeStore(world.index.with_name("scratch.db"))
+    with closing(sqlite3.connect(world.index.with_name("scratch.db"))) as conn:
+        knowledge_store.upgrade(conn)
+    scratch.record(world.source)
+    planned = publish_general_lesson(_candidate(world), approval, trusted=world.trusted, store=scratch, now=NOW)
+
+    conflict(world, planned)
+    before = _snapshot(world.store)
+    with pytest.raises(EligibilityError):
+        _publish(world, approval)
+    assert _snapshot(world.store) == before
+
+    if conflict is _revoked_copy:
+        rebuild_index(world.index, store=world.store, built_at=NOW)
+        for repo in (ORIGIN_REPO, OTHER_REPO):
+            for lookup, seen in _visible(world, repo).items():
+                assert planned.lesson.claim_id not in seen, (repo, lookup)
+
+
+def _orch_trusted(world: World) -> TrustedSettings:
+    config = OrchConfig(
+        poll_seconds=60,
+        projects=(),
+        trusted_logins={"MaxHarris1": frozenset({"grok-bot"}), "claude-bot[bot]": frozenset({"claude-bot"})},
+    )
+    return TrustedSettings.from_orch_config(config, registry=world.trusted.registry)
+
+
+def test_approver_boundary_folds_case_and_refuses_bot_logins(world: World):
+    world.trusted = _orch_trusted(world)
+    draft = _propose(world, privacy=OriginPrivacyContext())
+    before = _snapshot(world.store)
+    with pytest.raises(EligibilityError):
+        _publish(world, _approval(world, draft, reviewer="claude-bot[bot]"), privacy=OriginPrivacyContext())
+    assert _snapshot(world.store) == before
+    published = _publish(world, _approval(world, draft, reviewer="maxharris1"), privacy=OriginPrivacyContext())
+    assert published.audit_claim.source.actor == "maxharris1"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda w: dict(
+            source_claim=_recorded(w, claim_key="acme-billing.billing-api.product.checkout.copy"),
+            proposed_key="general.checkout.pattern",
+        ),
+        lambda w: dict(proposed_key="general.general.product.checkout"),
+        lambda w: dict(proposed_key="retry:product:checkout"),
+        lambda w: dict(proposed_key="general.retry.Preferences.tone"),
+    ],
+)
+def test_preference_keys_never_publish_under_any_prefix(world: World, change):
+    overrides = change(world)
+    with pytest.raises(PreferenceNotGeneralizableError):
+        _propose(world, **overrides)
+    before = _snapshot(world.store)
+    with pytest.raises(PreferenceNotGeneralizableError):
+        _publish(world, _approval(world, _propose(world)), **overrides)
+    assert _snapshot(world.store) == before
+
+
+@pytest.mark.parametrize("key", ["general.general.policy.gate", "general.retry.policy.gate", "retry/policy.gate"])
+def test_protected_key_needs_acknowledgement_under_any_prefix(world: World, key: str):
+    draft = _propose(world, proposed_key=key)
+    assert "protected-key:policy." in draft.proposal.protected_reasons
+    assert not draft.proposal.lesson_key.startswith("general.general.")
+    with pytest.raises(EligibilityError):
+        _publish(world, _approval(world, draft, acknowledged_protections=("global-scope",)), proposed_key=key)
+
+
+def test_trusted_reviewer_logins_never_reach_the_global_lesson(world: World):
+    world.trusted = replace(world.trusted, reviewers=frozenset({REVIEWER, "sec-reviewer"}))
+    overrides = dict(
+        privacy=OriginPrivacyContext(),
+        proposed_statement=f"sec-reviewer verified {LESSON_WORDS} for flaky calls.",
+    )
+    draft = _propose(world, **overrides)
+    published = _publish(world, _approval(world, draft, reviewer="sec-reviewer"), **overrides)
+    assert "sec-reviewer" not in repr(published.lesson).lower()
+    assert LESSON_WORDS in published.lesson.statement
+    rebuild_index(world.index, store=world.store, built_at=NOW)
+    seen = " ".join(_visible(world, OTHER_REPO)["retrieve"].values()).lower()
+    assert "sec-reviewer" not in seen and REVIEWER not in seen
+
+
+def _general_row(world: World, **overrides) -> KnowledgeClaim:
+    fields = dict(
+        claim_id="general-prior",
+        scope=ClaimScope.for_global(),
+        claim_key="general.retry.backoff",
+        statement="Retry upstream calls with fixed delays.",
+    )
+    fields.update(overrides)
+    claim = replace(world.source, **fields)
+    world.store.record(claim)
+    return claim
+
+
+def test_expired_global_claim_does_not_block_a_replacement(world: World):
+    _general_row(world, expires_at=NOW - timedelta(hours=1))
+    published = _publish(world, _approval(world, _propose(world)))
+    active = world.store.read(ClaimResolutionQuery(requester_repo=OTHER_REPO), registry=world.trusted.registry, now=NOW)
+    assert published.lesson.claim_id in {claim.claim_id for claim in active.active}
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [
+        lambda w: _general_row(
+            w, state=ClaimState.CONFLICTING, authority=ClaimAuthority.APPROVED_INTENT,
+            source=replace(w.source.source, kind="approved_doc"),
+        ),
+        lambda w: _general_row(w, state=ClaimState.CONFLICTING),
+        lambda w: _general_row(w, state=ClaimState.SUPERSEDED, superseded_by="general-gone"),
+        lambda w: _recorded(w, claim_key="general.retry.backoff"),
+    ],
+)
+def test_publication_refuses_any_live_claim_on_the_lesson_key(world: World, seed):
+    seeded = seed(world)
+    candidate = dict(source_claim=seeded) if seeded.scope.kind != "global" else {}
+    draft = _propose(world, **candidate)
+    assert draft.proposal.lesson_key == "general.retry.backoff"
+    before = _snapshot(world.store)
+    with pytest.raises(EligibilityError):
+        _publish(world, _approval(world, draft), **candidate)
+    assert _snapshot(world.store) == before
