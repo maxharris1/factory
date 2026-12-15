@@ -1,4 +1,4 @@
-"""The QA run and replay lane fit a phone: a crumb line, 12px strips, a clear thumbnail row, 44px targets (#5382)."""
+"""The QA run and replay lane views at phone width (#5382)."""
 
 from __future__ import annotations
 
