@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import math
 import sqlite3
-from collections.abc import Iterable
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from lib import epoch, eval_corpus, eval_report, types
+from lib.dispatch.constants import REVISE_ROUND_STATES
 from lib.handoff import matching_head
 
 FIX_OUTCOMES = frozenset({"queued-review-fix", "answered-fix"})
@@ -51,6 +53,7 @@ class QaRun:
     result: str | None
     cause: str | None
     lane_retries: int
+    timeout_seconds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,7 @@ class FixJob:
     created_at: float
     finished_at: float | None
     requeues: int
+    recipient: str = ""
 
 
 @dataclass(frozen=True)
@@ -88,6 +92,10 @@ def _rows(connection: sqlite3.Connection, sql: str, *args: object) -> list[sqlit
     return connection.execute(sql, args).fetchall()
 
 
+def _tables(connection: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
 def _status(handled: str | None, accepted: float | None, outcome: str | None,
             qa: list[QaRun], fixes: list[FixJob], later: list[str]) -> str:
     if accepted is None:
@@ -108,7 +116,7 @@ def _status(handled: str | None, accepted: float | None, outcome: str | None,
 
 
 def join(connection: sqlite3.Connection, project: str, since: float | None, until: float | None) -> list[Review]:
-    present = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    present = _tables(connection)
     if missing := [table for table in _TABLES if table not in present]:
         raise EvalQaFixWaitError(f"snapshot lacks tables: {', '.join(missing)}")
     connection.row_factory = sqlite3.Row
@@ -128,13 +136,15 @@ def join(connection: sqlite3.Connection, project: str, since: float | None, unti
         WHERE lower(v.repo) = ? ORDER BY epoch(v.posted_at), v.comment_id""", project)
     runs = _rows(connection, """
         SELECT r.ticket_id, r.run_id, r.head, r.round, r.attempt, epoch(r.started_at) AS started_at,
-               epoch(r.finished_at) AS finished_at, r.result, r.cause,
+               epoch(r.finished_at) AS finished_at, r.result, r.cause, j.timeout_seconds,
                (SELECT count(*) FROM qa_lanes l WHERE l.run_id = r.run_id AND l.attempt > 1
                 AND epoch(l.started_at) < ?) AS lane_retries
-        FROM qa_runs r WHERE lower(r.repo) = ? AND r.arm = 'primary' AND epoch(r.started_at) < ?
-        ORDER BY epoch(r.started_at), r.run_id""", stop, project, stop)
+        FROM qa_runs r LEFT JOIN jobs j ON j.id = r.job_id AND j.action = 'qa'
+            AND lower(j.repo) = lower(r.repo) AND j.ticket_id = r.ticket_id AND epoch(j.created_at) < ?
+        WHERE lower(r.repo) = ? AND r.arm = 'primary' AND epoch(r.started_at) < ?
+        ORDER BY epoch(r.started_at), r.run_id""", stop, stop, project, stop)
     jobs = _rows(connection, """
-        SELECT j.ticket_id, j.id, j.action, j.source_comment_id, j.head, j.attempt, j.generation,
+        SELECT j.ticket_id, j.id, j.action, j.recipient, j.source_comment_id, j.head, j.attempt, j.generation,
                epoch(j.created_at) AS created_at, epoch(j.finished_at) AS finished_at,
                (SELECT count(*) FROM job_events e WHERE e.job_id = j.id AND (e.event LIKE 'requeued%' OR e.event LIKE 'released-%')
                 AND epoch(e.recorded_at) < ?) AS requeues
@@ -160,7 +170,7 @@ def join(connection: sqlite3.Connection, project: str, since: float | None, unti
             continue
         ticket, head, posted = v["ticket_id"], v["head"], v["posted_at"]
         fixes = [FixJob(j["id"], j["head"], j["attempt"], j["generation"], j["created_at"],
-                        closed(j["finished_at"]), j["requeues"])
+                        closed(j["finished_at"]), j["requeues"], j["recipient"])
                  for j in jobs if j["ticket_id"] == ticket and j["action"] == "fix"
                  and j["source_comment_id"] == v["comment_id"] and _same(j["head"], head)]
         dispatched = fixes[0].created_at if fixes else stop
@@ -171,7 +181,8 @@ def join(connection: sqlite3.Connection, project: str, since: float | None, unti
         later = list(dict.fromkeys(other for at, other in moved if at < dispatched))
         after_fix = list(dict.fromkeys(other for at, other in moved if at >= dispatched))
         qa = [QaRun(r["run_id"], r["head"], r["round"], r["attempt"], r["started_at"], end,
-                    *((r["result"], r["cause"]) if end is not None else (None, None)), r["lane_retries"])
+                    *((r["result"], r["cause"]) if end is not None else (None, None)), r["lane_retries"],
+                    r["timeout_seconds"])
               for r in runs for end in [closed(r["finished_at"])] if r["ticket_id"] == ticket and _same(r["head"], head)
               and (r["finished_at"] is None or r["finished_at"] >= posted)]
         accepted = v["accepted_at"] if v["accepted_at"] is not None and v["accepted_at"] < stop else None
@@ -231,10 +242,140 @@ def counts(reviews: Iterable[Review]) -> dict[str, object]:
     }
 
 
-def collect(db: Path, project: str, since: str | None = None, until: str | None = None) -> dict:
+@dataclass(frozen=True)
+class Interval:
+    start: float
+    end: float
+    kind: str
+
+
+def _sweep(intervals: Iterable[Interval]) -> Iterator[tuple[float, float, Counter[str]]]:
+    events: dict[float, Counter[str]] = defaultdict(Counter)
+    for span in intervals:
+        if span.start < span.end:
+            events[span.start][span.kind] += 1
+            events[span.end][span.kind] -= 1
+    active: Counter[str] = Counter()
+    previous = None
+    for at in sorted(events):
+        if previous is not None and any(active.values()):
+            yield previous, at, active
+        active.update(events[at])
+        previous = at
+
+
+def _workers(connection: sqlite3.Connection, stop: float) -> dict[str, list[Interval]]:
+    placements: dict[tuple[str, str], list[float]] = defaultdict(list)
+    if "account_placements" in _tables(connection):
+        for job, harness, placed in _rows(connection, """
+                SELECT job_id, harness, epoch(placed_at) FROM account_placements WHERE epoch(placed_at) < ?""", stop):
+            placements[job, harness].append(placed)
+    workers: dict[str, list[Interval]] = defaultdict(list)
+    for job, recipient, created, finished, state in _rows(connection, """
+            SELECT id, recipient, epoch(created_at), epoch(finished_at), state FROM jobs
+            WHERE action IN ('plan', 'build', 'fix') AND epoch(created_at) < ?""", stop):
+        end = stop if finished is None else min(finished, stop)
+        starts = placements.get((job, recipient), ())
+        if (len(starts) == 1 and created <= starts[0] <= end
+                and (finished is not None or state == "running")):
+            workers[recipient].append(Interval(starts[0], end, "busy"))
+        else:
+            workers[recipient].append(Interval(created, end, "unknown"))
+    return workers
+
+
+def _blockers(
+    connection: sqlite3.Connection, project: str, stop: float,
+) -> dict[str, list[tuple[str | None, Interval]]]:
+    if not {"ci_job_history", "ticket_transitions"} <= _tables(connection):
+        return defaultdict(lambda: [(None, Interval(-math.inf, stop, "unknown"))])
+    blockers: dict[str, list[tuple[str | None, Interval]]] = defaultdict(list)
+    # The CI board refreshes seen_at on every poll, even for completed jobs.
+    for work, head, start, end in _rows(connection, """
+            SELECT ticket_id, head, coalesce(epoch(queued_at), epoch(started_at)), epoch(completed_at)
+            FROM ci_job_history WHERE lower(repo) = ?
+              AND coalesce(epoch(queued_at), epoch(started_at), epoch(completed_at), epoch(seen_at)) < ?""",
+            project, stop):
+        finish = stop if end is None else min(end, stop)
+        if start is None or finish < start:
+            span = Interval(-math.inf, finish, "unknown")
+        else:
+            span = Interval(start, finish, "other_blocker")
+        blockers[work].append((head, span))
+    for work, state, start, end in _rows(connection, """
+            SELECT ticket_id, to_state, epoch(at),
+                   lead(epoch(at), 1, ?) OVER (PARTITION BY ticket_id ORDER BY epoch(at), id)
+            FROM ticket_transitions WHERE lower(repo) = ? AND epoch(at) < ?""", stop, project, stop):
+        if state not in REVISE_ROUND_STATES:
+            blockers[work].append((None, Interval(start, end, "other_blocker")))
+    return blockers
+
+
+def partition(review: Review, workers: Iterable[Interval], blockers: Iterable[Interval],
+              slots: int | None, stop: float) -> list[Interval]:
+    if (review.accepted_at is None or review.outcome not in FIX_OUTCOMES or not review.qa_runs
+            or review.status in ("duplicate", "stale-verdict")):
+        return []
+    fix = review.fix_jobs[0] if review.fix_jobs else None
+    end = fix.created_at if fix else stop
+    start = review.accepted_at if review.posted_at <= review.accepted_at < end else review.posted_at
+    spans = [span for source in (workers, blockers) for span in source if span.start < end and span.end > start]
+    for run in review.qa_runs:
+        left = max(start, run.started_at)
+        finished = run.finished_at if run.finished_at is not None else math.inf
+        right = min(end, finished)
+        if not math.isfinite(right):
+            continue
+        deadline = review.posted_at + run.timeout_seconds if run.timeout_seconds is not None else math.inf
+        release = min(finished, deadline)
+        gate_end = release if release <= end else left
+        spans.append(Interval(left, gate_end, "qa"))
+        spans.append(Interval(max(left, gate_end), right, "uncertain_qa"))
+    result = []
+    for left, right, active in _sweep(spans):
+        if not (active["qa"] or active["uncertain_qa"]):
+            continue
+        if (not active["qa"] or active["unknown"] or slots is None or not fix
+                or review.later_heads or review.accepted_at < review.posted_at):
+            kind = "unknown"
+        elif active["other_blocker"]:
+            kind = "other_blocker"
+        elif active["busy"] >= slots:
+            kind = "no_capacity"
+        else:
+            kind = "qa_only"
+        result.append(Interval(left, right, kind))
+    return result
+
+
+def _seconds(groups: Iterable[list[Interval]]) -> dict[str, float]:
+    seconds = dict.fromkeys(("unknown", "other_blocker", "no_capacity", "qa_only"), 0.0)
+    for group in groups:
+        for left, right, active in _sweep(group):
+            kind = next(label for label in seconds if active[label])
+            seconds[kind] += right - left
+    return {"overlap": sum(seconds.values()), **seconds}
+
+
+def collect(db: Path, project: str, since: str | None = None, until: str | None = None,
+            slots: Mapping[str, int] | None = None) -> dict:
     window = eval_report.metric_window(since, until)
     slug = types.repo_slug(project).lower()
+    stop = window.until if window.until is not None else math.inf
+    slots = slots or {}
+    if any(type(n) is not int or n < 0 for n in slots.values()):
+        raise EvalQaFixWaitError("slots must be non-negative integers")
     with closing(eval_corpus._standalone_snapshot(db)) as connection:
         reviews = join(connection, slug, window.since, window.until)
+        workers = _workers(connection, stop)
+        blockers = _blockers(connection, slug, stop)
+    by_work: dict[str, list[Interval]] = defaultdict(list)
+    rows = []
+    for review in reviews:
+        recipient = review.fix_jobs[0].recipient if review.fix_jobs else ""
+        blocked = (span for head, span in blockers[review.work] if head is None or _same(head, review.head))
+        spans = partition(review, workers.get(recipient, ()), blocked, slots.get(recipient), stop)
+        by_work[review.work].extend(spans)
+        rows.append({**asdict(review), "partition": _seconds([spans])})
     return {"project": slug, "since": since, "until": until, "counts": counts(reviews),
-            "reviews": [asdict(review) for review in reviews]}
+            "partition": _seconds(by_work.values()), "reviews": rows}
