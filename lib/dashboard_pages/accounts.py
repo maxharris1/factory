@@ -159,9 +159,10 @@ ROUTING_CONFIG = {
             "govern orchestrate routing."
         ),
         "qa": (
-            "Cloud QA dispatch follows each project\u2019s factory.md qa.runners order: the first runner is "
-            "primary and later runners are fallbacks. The shares and models saved here are harness preferences; "
-            "they never give a cloud runner a share of QA jobs."
+            "Cloud QA dispatch follows each project\u2019s factory.md qa.runners order. The first runner always "
+            "runs. The next is a fallback when the first cannot launch, or runs in parallel with it when the "
+            "project sets qa.shootout: true. The shares and models saved here are harness preferences; they never "
+            "give a cloud runner a share of QA jobs."
         ),
         "ordered": (
             "No ratio is drawn for this role. Candidates are listed in configured preference order "
@@ -260,9 +261,8 @@ ROUTING_CONFIG = {
         "qaPolicyHead": "Cloud QA runners, per project",
         "qaPolicyEmpty": "no projects configured",
         "qaSource": "factory.md qa.runners",
-        "qaPrimary": "primary ",
-        "qaFallback": " · fallback ",
-        "qaNoFallback": " · no fallback",
+        "qaFirst": "first ",
+        "qaThen": " · then ",
         "qaDisabled": "cloud QA off",
         "qaUnknown": "unknown",
         "qaNotRead": "runner order not read",
@@ -738,9 +738,8 @@ def _qa_projects(projects: object, roles_map: dict[str, dict]) -> tuple[QaProjec
         seen.add(repo.lower())
         runners = by_repo.get(repo.lower())
         if runners:
-            primary, *rest = runners
-            fallback = t["qaFallback"] + ", ".join(_qa_runner(r) for r in rest) if rest else t["qaNoFallback"]
-            rows.append(QaProject(repo, "configured", t["qaSource"], t["qaPrimary"] + _qa_runner(primary) + fallback))
+            order = t["qaFirst"] + t["qaThen"].join(_qa_runner(r) for r in runners)
+            rows.append(QaProject(repo, "configured", t["qaSource"], order))
         elif read and project.get("status") == "ok":
             rows.append(QaProject(repo, "disabled", t["qaSource"], t["qaDisabled"]))
         else:

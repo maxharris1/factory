@@ -709,12 +709,12 @@ QA_ROUTING = ROUTING.replace("  qa: inherit\n", """\
       model: grok-4.7-xhigh
 """)
 OUT_OF_100 = "Out of every 100 qa jobs"
-ALPHA_ORDER = "primary claude-cloud (claude-sonnet-4-6) · fallback cursor-cloud"
-BETA_ORDER = "primary cursor-cloud · fallback claude-cloud (claude-sonnet-4-6)"
+ALPHA_ORDER = "first claude-cloud (claude-sonnet-4-6) · then cursor-cloud"
+BETA_ORDER = "first cursor-cloud · then claude-cloud (claude-sonnet-4-6)"
 
 
-def _qa_block(runners: str) -> str:
-    return (f"qa:\n  enabled: true\n  runners: [{runners}]\n  claude_cloud:\n    environment: qa-cloud\n"
+def _qa_block(runners: str, extra: str = "") -> str:
+    return (f"qa:\n  enabled: true\n  runners: [{runners}]\n{extra}  claude_cloud:\n    environment: qa-cloud\n"
             "    model: claude-sonnet-4-6\n  cursor_cloud:\n    environment: qa-cursor\n  profile: none\n"
             "  lane:\n    boot: npm run dev\n    base_url: http://127.0.0.1:3000\n")
 
@@ -737,8 +737,9 @@ def _qa_seat(model: str, share: int) -> dict:
     return {"model": model, "listed": True, "on": True, "share": share, "flag": None}
 
 
-def qa_mix_snapshot(base: dict, tmp_path: Path, cursor_share: int = 95) -> dict:
-    matrix = _matrix(tmp_path, QA_ROUTING, repos={repo: RepoRouting.of(c) for repo, c in QA_REPOS.items()})
+def qa_mix_snapshot(base: dict, tmp_path: Path, cursor_share: int = 95, repos: dict | None = None) -> dict:
+    repos = QA_REPOS if repos is None else repos
+    matrix = _matrix(tmp_path, QA_ROUTING, repos={repo: RepoRouting.of(c) for repo, c in repos.items()})
     return {
         **base,
         "routing": matrix,
@@ -825,4 +826,26 @@ def test_the_panel_primary_is_the_runner_qa_dispatch_launches(tmp_path: Path, ba
     for repo, config in QA_REPOS.items():
         shown = next(order for _, shown_repo, _, order in rows if shown_repo.lower() == repo)
         arms = _arms(config.qa) if config.qa else ()
-        assert shown.startswith(f"primary {arms[0][0]}") if arms else shown == "cloud QA off"
+        assert shown.startswith(f"first {arms[0][0]}") if arms else shown == "cloud QA off"
+
+
+SHOOTOUT_REPOS = {**QA_REPOS, "org/alpha": _factory(_qa_block("claude-cloud, cursor-cloud", "  gate: report\n  shootout: true\n"))}
+
+
+@pytest.mark.parametrize("render", BOTH)
+def test_qa_runner_labels_hold_whether_later_runners_fall_back_or_run_in_parallel(
+    tmp_path: Path, base: dict, render: str,
+) -> None:
+    qa = _qa_panel(tmp_path, qa_mix_snapshot(base, tmp_path, repos=SHOOTOUT_REPOS), render)[0]
+    shown = {repo.lower(): order for _, repo, _, order in qa_policy(qa)}
+    for repo, config in SHOOTOUT_REPOS.items():
+        if not config.qa:
+            continue
+        names = [runner.name for runner in config.qa.runners]
+        assert re.sub(r" \([^)]*\)", "", shown[repo]) == "first " + " · then ".join(names)
+        assert "primary" not in shown[repo] and "fallback" not in shown[repo]
+        arms = _arms(config.qa)
+        assert [name for name, _ in arms] == (names if config.qa.shootout else names[:1])
+    assert dict(_arms(SHOOTOUT_REPOS["org/alpha"].qa)) == {"claude-cloud": "primary", "cursor-cloud": "shootout"}
+    rule = html.escape(accounts.ROUTING_CONFIG["rules"]["qa"], quote=False)
+    assert rule in qa and "fallback" in rule and "qa.shootout" in rule and "parallel" in rule
