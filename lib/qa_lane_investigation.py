@@ -1,30 +1,32 @@
-"""Whether a clean lane may investigate past its mandatory result (#5792, #5789).
-
-Pure eligibility: it reads only `result.json`, the fixture lane marker and read-only baseline
-snapshot tables, writes nothing, runs no probe and never extends the lane deadline.
-"""
+"""Read-only investigation after a lane's mandatory result (#5792, #5789, #5785)."""
 
 from __future__ import annotations
 
 import json
 import os
+import secrets
 import stat
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Protocol
 
 from lib import qa_capabilities as caps
 from lib import qa_charter, qa_exploration, qa_fixture_db
 from lib.brief.qa import Scenario as LaneScenario
 from lib.factory_md import QaConfig
-from lib.qa_charter import Probe
+from lib.qa_charter import Capture, Probe
+from lib.qa_exploration import Observation
 from lib.qa_lane_measure import LaneBinding, LaneMeasurement, LaneTarget, gate_exploration, loopback_origin
 from lib.qa_storage import RESULT_CAP, RESULT_NAME
 
 _RESULT_STATUSES = frozenset({"PASS", "ISSUES", "BLOCKED"})
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 _WRITE_PROBES = frozenset(probe.id for probe in qa_charter.CATALOG if probe.writes)
+_SELECTION = "selection-rapid-switch"
+ProbeRunner = Callable[[Probe, Path, float], Observation]
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,12 @@ class Declined:
 class Eligible:
     offer: qa_exploration.Offer
     probes: tuple[Probe, ...]
+
+
+@dataclass(frozen=True)
+class Investigated:
+    exploration: qa_exploration.Exploration | qa_exploration.Refused
+    actions: int
 
 
 def _read_result(path: Path) -> object | Declined:
@@ -243,3 +251,149 @@ def check_eligibility(
     if isinstance(probes, Declined):
         return probes
     return Eligible(offer=gated, probes=probes)
+
+
+def _write_json(path: Path, data: object) -> None:
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        tmp = f".{path.name}.{secrets.token_hex(8)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(data, stream)
+            os.replace(tmp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        except Exception:
+            os.unlink(tmp, dir_fd=directory)
+            raise
+    finally:
+        os.close(directory)
+
+
+class SelectionSession(Protocol):
+    def select(self, row: str) -> None:
+        """Request a row without waiting for its details to load."""
+        ...
+
+    def wait_settled(self, deadline: float) -> None: ...
+    def refresh(self) -> None: ...
+    def snapshot(self) -> tuple[str, str]:
+        """Return the selected row and the identity shown in its detail panel."""
+        ...
+
+
+def evaluate_selection_captures(captures: tuple[Capture, ...], exploration_dir: Path) -> Observation:
+    settled, refreshed = captures
+    artifact = f"{_SELECTION}.json"
+    _write_json(exploration_dir / artifact, [asdict(c) for c in captures])
+    contrary = "\n".join(
+        f"previous={c.previous} requested={c.requested} selected={c.selected} shown={c.shown}"
+        for c in qa_charter.contradictions(captures)
+    )
+    return Observation(
+        probe=_SELECTION,
+        steps=(f"Select {settled.previous}", f"Immediately select {settled.requested}", "Wait for details", "Refresh"),
+        observed=(
+            f"settled selected={settled.selected} shown={settled.shown}\n"
+            f"refreshed selected={refreshed.selected} shown={refreshed.shown}"
+        ),
+        counterevidence=contrary or None,
+        artifacts=(f"exploration/{artifact}",),
+    )
+
+
+def drive_selection_rapid_switch(
+    session: SelectionSession, first: str, second: str, *, exploration_dir: Path, deadline: float
+) -> Observation:
+    session.select(first)
+    session.select(second)
+    session.wait_settled(deadline)
+    settled = Capture(first, second, *session.snapshot())
+    session.refresh()
+    refreshed = Capture(first, second, *session.snapshot())
+    return evaluate_selection_captures((settled, refreshed), exploration_dir)
+
+
+def _valid_artifact(work_dir: Path, name: str) -> bool:
+    if not name.startswith("exploration/") or "\\" in name or "\x00" in name or name == qa_exploration.RECORD:
+        return False
+    path = work_dir
+    for part in name.split("/"):
+        if part in ("", ".", ".."):
+            return False
+        path = path / part
+        if path.is_symlink():
+            return False
+    info = path.stat()
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def investigate(
+    request: InvestigationRequest, runners: Mapping[str, ProbeRunner], *, clock: Callable[[], float] = time.monotonic
+) -> Investigated | Declined:
+    """Each runner spends one attempt and must bound its I/O by the supplied monotonic deadline."""
+    eligible = check_eligibility(request, clock=clock)
+    if isinstance(eligible, Declined):
+        return eligible
+
+    record = request.work_dir / qa_exploration.RECORD
+    try:
+        record.parent.mkdir(exist_ok=True)
+    except OSError:
+        return Declined("cannot create exploration directory")
+    if record.parent.is_symlink():
+        return Declined("symlinked exploration directory")
+
+    offer = eligible.offer
+    start = end = clock()
+    started_at = datetime.now(UTC)
+    deadline = min(start + offer.minutes * 60, request.lane_deadline - qa_exploration.HANDOVER_MARGIN_MINUTES * 60)
+    actions = 0
+    observations = []
+    stopped = "charter-done"
+    for probe in eligible.probes:
+        run = runners.get(probe.id)
+        if run is None:
+            continue
+        if actions >= offer.actions:
+            stopped = "action-budget"
+            break
+        if clock() >= deadline:
+            stopped = "time-budget"
+            break
+        actions += 1
+        try:
+            outcome = run(probe, record.parent, deadline)
+            if outcome.probe != probe.id or not all(
+                _valid_artifact(request.work_dir, path) for path in outcome.artifacts
+            ):
+                stopped = "probe-error"
+                break
+            observations.append(asdict(outcome))
+        except Exception:
+            stopped = "probe-error"
+            break
+        finally:
+            end = clock()
+        if end >= deadline:
+            stopped = "time-budget"
+            break
+
+    ended_at = started_at + timedelta(seconds=end - start)
+    binding = request.binding
+    data = {
+        "run_id": binding.run_id,
+        "lane": request.lane_no,
+        "commit": binding.revision,
+        "started_at": started_at.isoformat(),
+        "ended_at": ended_at.isoformat(),
+        "stopped": stopped,
+        "observations": observations,
+    }
+    try:
+        _write_json(record, data)
+    except OSError:
+        return Investigated(qa_exploration.Refused("cannot write exploration record"), actions)
+    parsed = qa_exploration.read(
+        request.work_dir, offer, run_id=binding.run_id, lane=request.lane_no, commit=binding.revision
+    )
+    return Investigated(parsed, actions)

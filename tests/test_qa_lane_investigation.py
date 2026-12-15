@@ -4,8 +4,11 @@ import json
 import math
 import sqlite3
 import threading
+import time
 import urllib.parse
+import urllib.request
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,8 +21,18 @@ from lib import qa_capabilities as caps
 from lib import qa_exploration, qa_fixture_db
 from lib.brief.qa import Scenario as LaneScenario
 from lib.factory_md import QA_RUNNERS, QaConfig, QaLane, QaRunner
+from lib.qa_charter import Capture, Probe
 from lib.qa_fixture_db import LaneHandle
-from lib.qa_lane_investigation import Declined, Eligible, InvestigationRequest, check_eligibility
+from lib.qa_lane_investigation import (
+    Declined,
+    Eligible,
+    Investigated,
+    InvestigationRequest,
+    check_eligibility,
+    drive_selection_rapid_switch,
+    evaluate_selection_captures,
+    investigate,
+)
 from lib.qa_lane_measure import LaneBinding, LaneProbes, LaneTarget, ScratchOwner, measure
 from lib.qa_storage import RESULT_CAP, RESULT_NAME
 
@@ -158,11 +171,51 @@ QA = QaConfig(
 )
 
 
+class _ListServer(ThreadingHTTPServer):
+    handle: LaneHandle
+    env: dict[str, str]
+    stale = False
+    selected = shown = ""
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _TicketList)
+        self.url = f"http://127.0.0.1:{self.server_address[1]}/"
+        self.first_pending = threading.Event()
+        self.second_loaded = threading.Event()
+        self.views: list[str] = []
+
+
 class _TicketList(BaseHTTPRequestHandler):
+    server: _ListServer
+
     def do_GET(self) -> None:
-        body = b"<ul><li><a href='/t/1'>Ticket 1</a></li><li><a href='/t/2'>Ticket 2</a></li></ul>"
+        app = self.server
+        if self.path in ("/select/1", "/select/2"):
+            row = self.path[-1]
+            if row == "2" and not app.first_pending.wait(3):
+                return self.send_error(408)
+            app.selected = row
+            if row == "1":
+                app.first_pending.set()
+                if not app.second_loaded.wait(3):
+                    return self.send_error(408)
+            if app.stale or row == app.selected:
+                app.shown = row
+            if row == "2":
+                app.second_loaded.set()
+            body = b"{}"
+        elif self.path in ("/", "/state", "/refresh"):
+            with qa_fixture_db.open_readonly(app.handle, env=app.env) as conn:
+                tickets = {str(key): title for key, title in conn.execute("SELECT id, title FROM tickets ORDER BY id")}
+            if self.path == "/":
+                body = json.dumps(list(tickets)).encode()
+            else:
+                app.views.append(self.path)
+                body = json.dumps(dict(selected=app.selected, shown=app.shown, title=tickets[app.shown])).encode()
+        else:
+            return self.send_error(404)
         self.send_response(200)
-        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -172,12 +225,12 @@ class _TicketList(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def server() -> Iterator[str]:
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _TicketList)
+def server() -> Iterator[_ListServer]:
+    httpd = _ListServer()
     thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{httpd.server_address[1]}/"
+        yield httpd
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -193,7 +246,7 @@ def _write_result(work_dir: Path, **overrides: object) -> None:
 
 
 @pytest.fixture
-def lane(tmp_path: Path, server: str) -> SimpleNamespace:
+def lane(tmp_path: Path, server: _ListServer) -> SimpleNamespace:
     home = tmp_path / "home"
     home.mkdir()
     env = {"HOME": str(home)}
@@ -208,6 +261,7 @@ def lane(tmp_path: Path, server: str) -> SimpleNamespace:
     conn.close()
     qa_fixture_db.snapshot(handle, env=env)
     baseline = qa_fixture_db.aggregate(handle, env=env)
+    server.handle, server.env = handle, env
     artifacts = tmp_path / "artifacts" / "lane-a"
     artifacts.mkdir(parents=True)
     binding = LaneBinding(
@@ -220,7 +274,7 @@ def lane(tmp_path: Path, server: str) -> SimpleNamespace:
         origin="dispatched",
     )
     target = LaneTarget(
-        base_url=server, handle=handle, artifact_dir=artifacts, browser=False, env=env, baseline=baseline
+        base_url=server.url, handle=handle, artifact_dir=artifacts, browser=False, env=env, baseline=baseline
     )
     probes = LaneProbes(read_owner=lambda b, _t: b.owner)
     measurement = measure(binding, target, QA, probes=probes)
@@ -245,7 +299,7 @@ def lane(tmp_path: Path, server: str) -> SimpleNamespace:
         work_dir=work_dir,
         lane_deadline=NOW + RESERVE,
         target=target,
-        url=server,
+        url=server.url,
     )
     return SimpleNamespace(
         env=env, handle=handle, baseline=baseline, target=target, probes=probes, request=request, work_dir=work_dir
@@ -739,3 +793,189 @@ def test_request_rejects_invalid_fields(lane: SimpleNamespace) -> None:
     ):
         with pytest.raises(ValueError):
             replace(lane.request, **changes)
+
+
+class _HttpSession:
+    def __init__(self, url: str, pool: ThreadPoolExecutor) -> None:
+        self.url = url
+        self.pool = pool
+        self.pending: list[Future] = []
+
+    def get(self, path: str) -> Any:
+        with urllib.request.urlopen(self.url + path, timeout=5) as response:
+            return json.load(response)
+
+    def select(self, row: str) -> None:
+        self.pending.append(self.pool.submit(self.get, f"select/{row}"))
+
+    def wait_settled(self, deadline: float) -> None:
+        for request in self.pending:
+            request.result(timeout=deadline - time.monotonic())
+
+    def refresh(self) -> None:
+        self.get("refresh")
+
+    def snapshot(self) -> tuple[str, str]:
+        state = self.get("state")
+        assert state["title"] == {"1": "first", "2": "second"}[state["shown"]]
+        return state["selected"], state["shown"]
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["control", "stale"])
+def test_selection_probe_control_vs_stale(lane: SimpleNamespace, server: _ListServer, stale: bool) -> None:
+    server.stale = stale
+    probe_id = "selection-rapid-switch"
+    request = replace(lane.request, lane_deadline=time.monotonic() + RESERVE + 10, requested=(probe_id,))
+    mandatory = lane.work_dir / RESULT_NAME
+    before = mandatory.read_bytes()
+    eligible = check_eligibility(request)
+    assert isinstance(eligible, Eligible)
+
+    def run(probe: Probe, folder: Path, deadline: float) -> qa_exploration.Observation:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            session = _HttpSession(request.url, pool)
+            first, second = session.get("")
+            return drive_selection_rapid_switch(session, first, second, exploration_dir=folder, deadline=deadline)
+
+    runners = {probe_id: run, "list-last-item": run, "save-double-submit": lambda *_: pytest.fail("write probe")}
+    result = investigate(request, runners)
+    assert isinstance(result, Investigated)
+    assert result.actions == 1
+    record = qa_exploration.read(lane.work_dir, eligible.offer, run_id="run-1", lane=1, commit=REV_A)
+    assert result.exploration == record
+    assert isinstance(record, qa_exploration.Exploration)
+    assert record.stopped == "charter-done"
+    assert not record.reset_confirmed
+    assert "reset" not in json.loads((lane.work_dir / qa_exploration.RECORD).read_text())
+    assert server.views == ["/state", "/refresh", "/state"]
+    (obs,) = record.observations
+    assert obs.probe == probe_id
+    shown = "1" if stale else "2"
+    assert obs.observed == f"settled selected=2 shown={shown}\nrefreshed selected=2 shown={shown}"
+    mismatch = "previous=1 requested=2 selected=2 shown=1"
+    assert obs.counterevidence == (f"{mismatch}\n{mismatch}" if stale else None)
+    assert ("Counterevidence:" in qa_exploration.render(record, lane=1)) is stale
+    assert obs.artifacts == ("exploration/selection-rapid-switch.json",)
+    assert json.loads((lane.work_dir / obs.artifacts[0]).read_text()) == [
+        dict(previous="1", requested="2", selected="2", shown=shown)
+    ] * 2
+    assert mandatory.read_bytes() == before
+    assert qa_fixture_db.aggregate(lane.handle, env=lane.env) == lane.baseline
+
+
+def test_only_the_contradicting_capture_is_counterevidence(tmp_path: Path) -> None:
+    captures = (Capture("1", "2", "1", "1"), Capture("1", "2", "2", "2"))
+    obs = evaluate_selection_captures(captures, tmp_path)
+    assert obs.observed == "settled selected=1 shown=1\nrefreshed selected=2 shown=2"
+    assert obs.counterevidence == "previous=1 requested=2 selected=1 shown=1"
+
+
+def test_no_attempt_when_only_handover_time_remains_after_eligibility(lane: SimpleNamespace) -> None:
+    readings = iter([NOW])
+    result = investigate(
+        lane.request,
+        {"list-last-item": lambda *_: pytest.fail("ran after deadline")},
+        clock=lambda: next(readings, NOW + RESERVE - qa_exploration.HANDOVER_MARGIN_MINUTES * 60),
+    )
+    assert isinstance(result, Investigated)
+    assert result.actions == 0
+    assert isinstance(result.exploration, qa_exploration.Exploration)
+    assert result.exploration.stopped == "time-budget"
+
+
+@pytest.mark.parametrize(
+    ("actions", "slack", "elapsed", "stop"),
+    [(1, 10, 0, "action-budget"), (4, 10, 120, "time-budget"), (4, 0, 119, "time-budget")],
+    ids=["one-attempt", "minutes", "handover-reserve"],
+)
+def test_action_and_time_budget(lane: SimpleNamespace, actions: int, slack: int, elapsed: int, stop: str) -> None:
+    detail = replace(TICKETS, id="qa-2", steps=("Select a ticket and read its detail panel.",))
+    request = replace(
+        lane.request,
+        scenarios=(TICKETS, detail),
+        exploration=replace(EXPLORE, actions=actions),
+        lane_deadline=NOW + RESERVE + slack,
+    )
+    now = NOW
+    attempts = []
+
+    def clock() -> float:
+        nonlocal now
+        reading = now
+        if now == NOW:
+            now += 1
+        return reading
+
+    def run(probe: Probe, folder: Path, deadline: float) -> qa_exploration.Observation:
+        nonlocal now
+        attempts.append((probe.id, deadline))
+        now += elapsed
+        return qa_exploration.Observation(probe.id, (), "read", None, ())
+
+    runners = {"selection-rapid-switch": run, "list-refresh-while-scrolled": run}
+    result = investigate(request, runners, clock=clock)
+    assert isinstance(result, Investigated)
+    assert attempts == [("list-refresh-while-scrolled", NOW + 120 + min(1, slack))]
+    assert result.actions == 1
+    assert isinstance(result.exploration, qa_exploration.Exploration)
+    assert result.exploration.stopped == stop
+    assert not result.exploration.overrun
+    assert len(result.exploration.observations) == 1
+
+
+def test_late_final_runner_reports_time_budget_and_actual_overrun(lane: SimpleNamespace) -> None:
+    now = NOW
+
+    def late(probe: Probe, folder: Path, deadline: float) -> qa_exploration.Observation:
+        nonlocal now
+        now = deadline + 1
+        return qa_exploration.Observation(probe.id, (), "read", None, ())
+
+    result = investigate(lane.request, {"list-last-item": late}, clock=lambda: now)
+    assert isinstance(result, Investigated)
+    assert isinstance(result.exploration, qa_exploration.Exploration)
+    assert result.exploration.stopped == "time-budget"
+    assert result.exploration.overrun
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "other-probe", "exception", "result.json", "../result.json", "exploration/../result.json",
+        "absolute", "exploration/link", "exploration/missing", "exploration/subdir", "exploration/alias/result.json",
+    ],
+)
+def test_out_of_scope_outcome_rejected(lane: SimpleNamespace, bad: str) -> None:
+    def run(probe: Probe, folder: Path, deadline: float) -> qa_exploration.Observation:
+        if bad == "exception":
+            raise RuntimeError
+        if bad == "other-probe":
+            return qa_exploration.Observation("list-last-item", (), "read", None, ())
+        (folder / "subdir").mkdir()
+        (folder / "link").symlink_to(lane.work_dir / RESULT_NAME)
+        (folder / "alias").symlink_to(lane.work_dir)
+        artifact = str(lane.work_dir / RESULT_NAME) if bad == "absolute" else bad
+        return qa_exploration.Observation(probe.id, (), "read", None, (artifact,))
+
+    result = investigate(lane.request, {"selection-rapid-switch": run}, clock=lambda: NOW)
+    assert isinstance(result, Investigated)
+    assert result.actions == 1
+    assert isinstance(result.exploration, qa_exploration.Exploration)
+    assert result.exploration.stopped == "probe-error"
+    assert result.exploration.observations == ()
+    assert json.loads((lane.work_dir / qa_exploration.RECORD).read_text())["observations"] == []
+
+
+@pytest.mark.parametrize("symlink", [False, True], ids=["missing-result", "symlinked-exploration"])
+def test_declined_runs_nothing(lane: SimpleNamespace, symlink: bool) -> None:
+    folder = lane.work_dir / "exploration"
+    if symlink:
+        folder.symlink_to(lane.work_dir)
+    else:
+        _missing_result(lane)
+    runners = {"selection-rapid-switch": lambda *_: pytest.fail("ran despite decline")}
+    result = investigate(lane.request, runners, clock=lambda: NOW)
+    assert isinstance(result, Declined)
+    assert not (folder / "exploration.json").exists()
+    if not symlink:
+        _assert_untouched(lane)
