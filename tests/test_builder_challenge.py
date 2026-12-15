@@ -1,8 +1,12 @@
+import json
 from dataclasses import FrozenInstanceError, asdict, replace
 
 import pytest
 
-from lib.eval_builder_challenge import DatedArtifact, FrozenRules, HoldoutCandidate, pin_holdout
+from lib.eval_build_trial import Attempt, Environment, Observation
+from lib.eval_builder_challenge import (
+    Budget, ChallengeRun, Control, Controls, DatedArtifact, FrozenRules, HoldoutCandidate, pin_holdout, run_challenge,
+)
 from lib.experiment_replay import WorkItem, _sha256
 from lib.experiment_spec import AssignmentSubject
 
@@ -159,3 +163,117 @@ def test_holdout_history_must_cover_exact_revisions_and_cannot_change_the_pin():
     swapped[changed.work.id, changed.first_revision] = "approved"
     new_pin = pin_holdout([APPROVED, changed], RULES, reveal_history=lambda _: swapped)
     assert new_pin.holdout_sha256 != pin().holdout_sha256
+
+
+RECORD = {"id": "app#9", "project": "app", "shipped_at": "2026-11-10T12:00:00Z"}
+WORK = WorkItem("app#9", "2026-11-09T08:00:00Z", "Drop repeated ids and keep first-seen order.", ("keeps-order",))
+ENV = Environment("a" * 40, ("dedupe-v1",), ("model:opus", "python3.12"), timeout_seconds=60, max_tokens=4000)
+BUDGET = Budget(max_attempts=2, max_cost_usd=5.0)
+IMPLEMENTATIONS = {
+    "fixed": "def dedupe(xs):\n    return list(dict.fromkeys(xs))",
+    "broken": "def dedupe(xs):\n    return sorted(set(xs))",
+}
+CONTROLS = Controls(
+    "dedupe-controls-v1",
+    (Control("keeps-order", "fixed", defective=False), Control("keeps-order", "broken", defective=True)),
+    lambda test, revision: Observation(_run_pytest_source(IMPLEMENTATIONS[revision], test), 0.1),
+)
+BASELINE = ("def test_dedupe_removes_repeats():\n    assert dedupe([2, 2]) == [2]\n",)
+GENERAL = "def test_dedupe_many_repeats():\n    assert dedupe([1, 1, 2, 2]) == [1, 2]\n"
+TARGETED = "def test_dedupe_keeps_first_seen_order():\n    assert dedupe([3, 1, 3]) == [3, 1]\n"
+
+
+def _run_pytest_source(implementation, test):
+    scope = {}
+    exec(implementation + "\n" + test, scope)
+    try:
+        for name, fn in scope.items():
+            if name.startswith("test_"):
+                fn()
+    except AssertionError:
+        return "fail"
+    return "pass"
+
+
+def runner(**arms):
+    def run(arm, request):
+        return arms[arm](request) if callable(arms[arm]) else arms[arm]
+    return run
+
+
+def proposal(test, condition=None, cost=1.0, report=""):
+    return ChallengeRun((Attempt(1, cost, test),), condition, report)
+
+
+def challenge(general=proposal(GENERAL), targeted=proposal(TARGETED, "ordering"), controls=CONTROLS, env=ENV):
+    return run_challenge(RECORD, WORK, env, BUDGET, controls, BASELINE, runner(general=general, targeted=targeted))
+
+
+def test_challenge_hits_only_on_a_test_that_splits_hidden_positive_and_negative_controls():
+    requests = []
+
+    def seen(run):
+        return lambda request: requests.append(request) or run
+
+    result = challenge(seen(proposal(GENERAL)), seen(proposal(TARGETED, "ordering")))
+    assert json.loads(json.dumps(result)) == result
+    assert requests[0] == requests[1] and requests[0].environment == ENV
+    assert "broken" not in repr(requests[0])
+    assert result["model"] == "model:opus" and result["base_revision"] == ENV.base_revision
+    assert result["budget"] == {"max_attempts": 2, "max_cost_usd": 5.0}
+    general, targeted = result["arms"]["general"], result["arms"]["targeted"]
+    assert (general["verdict"], targeted["verdict"]) == ("vacuous", "hit")
+    assert targeted["condition"] == "ordering" and targeted["spent_usd"] == 1.0
+    assert [(c["control"], c["expected"], c["observed"]) for c in targeted["checks"]] == [
+        ("positive", "pass", "pass"), ("negative", "fail", "fail"),
+    ]
+    assert [(c["control"], c["observed"]) for c in general["checks"]] == [("positive", "pass"), ("negative", "pass")]
+
+
+@pytest.mark.parametrize("test, verdict", [
+    ('def test_renamed():\n    """Same check."""\n    # reworded\n    assert dedupe( [2,2] ) == [2]\n', "renamed-duplicate"),
+    ("def test_always_passes():\n    pass\n", "vacuous"),
+    ("def test_always_fails():\n    assert False\n", "false-alarm"),
+    ("def test_sorted():\n    assert dedupe([3, 1, 3]) == [1, 3]\n", "false-alarm"),
+])
+def test_renamed_vacuous_or_wrong_tests_earn_no_hit(test, verdict):
+    assert challenge(targeted=proposal(test, "ordering"))["arms"]["targeted"]["verdict"] == verdict
+
+
+@pytest.mark.parametrize("arm, condition", [
+    ("targeted", None), ("targeted", "load"), ("targeted", "ordering,timing"), ("general", "timing"),
+])
+def test_targeted_arm_varies_exactly_one_named_condition_and_general_varies_none(arm, condition):
+    test = TARGETED if arm == "targeted" else GENERAL
+    result = challenge(**{arm: proposal(test, condition)})
+    assert result["arms"][arm]["verdict"] == "invalid-condition"
+
+
+@pytest.mark.parametrize("run", [
+    ChallengeRun((Attempt(1, 1.0, TARGETED), Attempt(2, 1.0, TARGETED), Attempt(3, 1.0, TARGETED)), "ordering"),
+    proposal(TARGETED, "ordering", cost=5.01),
+    proposal(TARGETED, "ordering", cost=None),
+])
+def test_an_arm_past_or_without_a_known_equal_budget_earns_no_hit(run):
+    assert challenge(targeted=run)["arms"]["targeted"]["verdict"] == "over-budget"
+
+
+def test_report_length_never_changes_the_result():
+    assert challenge(targeted=proposal(TARGETED, "ordering", report="x" * 10_000)) == challenge()
+
+
+def test_runner_or_checker_failure_is_recorded_without_a_hit():
+    def crash(request):
+        raise RuntimeError("worker down")
+
+    assert challenge(general=crash)["arms"]["general"]["verdict"] == "setup_failure"
+    garbled = replace(CONTROLS, observe=lambda test, revision: Observation("maybe", 0.1))
+    assert {arm["verdict"] for arm in challenge(controls=garbled)["arms"].values()} == {"setup_failure"}
+
+
+def test_challenge_requires_both_control_kinds_and_a_pinned_model():
+    for cases in (CONTROLS.cases[:1], CONTROLS.cases[1:]):
+        with pytest.raises(ValueError, match="positive and a negative"):
+            challenge(controls=replace(CONTROLS, cases=cases))
+    with pytest.raises(ValueError, match="model"):
+        challenge(env=replace(ENV, tools=("python3.12",)))
