@@ -9389,3 +9389,104 @@ def test_unconfirmed_timeout_stop_observes_claude_milestone_without_closing(
     assert lab.header()["result"] == "BLOCKED"
     assert any("stalled at accepted-without-checkpoint;" in line for line in lab.logs)
 
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+@pytest.mark.parametrize(
+    ("fault", "stop_errors", "verdict_fail_on_confirm"),
+    [
+        ("verdict", 2, False),
+        ("verdict", 1, False),
+        ("verdict", 1, True),
+        ("verdict-present", 2, False),
+        ("result", 2, False),
+        ("result", 1, False),
+    ],
+)
+def test_unconfirmed_timeout_stop_storage_fault_excludes_late_pass(
+    tmp_path: Path, fault: str, stop_errors: int, verdict_fail_on_confirm: bool
+) -> None:
+    lab = Lab(tmp_path, lanes=1)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.tick()
+
+    prefix = "qa/factory/run-784-claude-cloud/lane-1/"
+    fake = lab.fakes["claude-cloud"]
+    fake.stop_errors.extend(ConnectionError(f"reset-{n}") for n in range(stop_errors))
+
+    orig_fetch = lab.storage.fetch
+    verdict_failures = 2 if verdict_fail_on_confirm else 1
+    result_failures = 1 if fault == "result" else 0
+
+    def flaky_fetch(key: str, dest: Path, max_bytes: int) -> bool:
+        nonlocal verdict_failures, result_failures
+        if key.endswith(RESULT_NAME) and result_failures > 0:
+            result_failures -= 1
+            raise StorageError("HTTP 503")
+        if key.endswith(VERDICT_NAME) and fault in ("verdict", "verdict-present") and verdict_failures > 0:
+            verdict_failures -= 1
+            raise StorageError("HTTP 503")
+        return orig_fetch(key, dest, max_bytes)
+
+    lab.storage.fetch = flaky_fetch  # type: ignore[method-assign]
+    lab.run.now[0] += 300
+    lab.tick()
+
+    expected_initial = "timeout-stop-unconfirmed:unread" if fault == "result" else "timeout-stop-unconfirmed:no-result"
+    assert [row[3:5] for row in lab.lanes()] == [("running", expected_initial)]
+    assert lab.posted == {}
+
+    if fault == "verdict-present":
+        lab.storage.objects[prefix + VERDICT_NAME] = json.dumps(
+            {"run_id": "run-784-claude-cloud", "lane": 1, "commit": HEAD_A}
+        ).encode()
+    _upload_late_pass_bundle(lab, prefix)
+
+    lab.worker = lab.new_worker()
+    lab.tick()
+
+    if stop_errors == 2:
+        expected_retry = "timeout-stop-unconfirmed:handover" if fault == "verdict-present" else "timeout-stop-unconfirmed:empty"
+        assert [row[3:5] for row in lab.lanes()] == [("running", expected_retry)]
+        assert lab.posted == {}
+        lab.tick()
+    elif verdict_fail_on_confirm:
+        assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-no-result-intake")]
+        assert fake.stopped == [lab.agent_id(1)]
+        assert lab.posted == {}
+        lab.worker = lab.new_worker()
+        lab.tick()
+
+    if fault == "verdict-present":
+        assert [row[3:5] for row in lab.lanes()] == [("timed-out", "handover-timeout")]
+        assert "verdict checkpoint uploaded, result missing" in lab.only_comment()
+    else:
+        assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    assert lab.header()["result"] == "BLOCKED"
+    assert fake.stopped == [lab.agent_id(1)]
+    assert not lane_dir(lab.root, REPO, "784", "run-784-claude-cloud", 1).exists()
+
+
+@pytest.mark.parametrize("_qa_runner_backend", ["fake"], indirect=True)
+def test_unconfirmed_timeout_stop_owes_first_timeout_poll_only(tmp_path: Path, replay_root: Path) -> None:
+    activity = Activity()
+    lab = streaming_lab(tmp_path, replay_root, activity)
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    lab.worker.tick()
+    started = lab.run.rows("SELECT started_at FROM qa_lanes")[0][0]
+
+    fake = lab.fakes["claude-cloud"]
+    fake.stop_errors.extend(ConnectionError(f"reset-{n}") for n in range(2))
+    lab.run.now[0] = started + 300
+    lab.worker.tick()
+    assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-stop-unconfirmed:empty")]
+
+    lab.worker.stream_activity()
+    assert activity.calls == 2
+
+    lab.worker.tick()
+    assert [row[3:5] for row in lab.lanes()] == [("running", "timeout-stop-unconfirmed:empty")]
+    lab.worker.stream_activity()
+    assert activity.calls == 2
+

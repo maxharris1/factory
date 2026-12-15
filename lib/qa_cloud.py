@@ -70,7 +70,7 @@ Cause = Literal["product", "drift"]
 OPEN = ("launching", "running")
 REPLAY_FINISHED = -1
 GAPS = ("gap", "timed-out")
-FINAL_INTAKE = ("timeout-final-intake", "ended-final-intake")
+FINAL_INTAKE = ("timeout-final-intake", "timeout-no-result-intake", "ended-final-intake")
 TIMEOUT_STOP_UNCONFIRMED_PREFIX = "timeout-stop-unconfirmed:"
 FALLBACK_METHODS = ("fallback-playwright", "fallback-control-ui")
 SCENARIO_RESULTS = ("verified", "failed", "inconclusive", "needs-human")
@@ -1654,10 +1654,7 @@ class QaWorker:
         pending: list[tuple[LaneRow, bool]] = []
         for row in self._lanes(detail.run_id):
             if row.state == "running":
-                if (
-                    _unconfirmed_timeout_stop(row.reason) is None
-                    and self.queue.now() - row.started_at < plan.qa.timeout_minutes * 60
-                ):
+                if _unconfirmed_timeout_stop(row.reason) is None and row.reason != "timeout-no-result-intake":
                     self._owe_activity(row)
                 self._watch(plan, row, pending)
         if pending:
@@ -1874,10 +1871,10 @@ class QaWorker:
             if unconfirmed is not None:
                 if not self._retry_timeout_stop(plan, row, unconfirmed, pending):
                     return
-                trigger = "timeout-final-intake"
-                if unconfirmed != "unread":
+                if unconfirmed not in ("unread", "no-result"):
                     self._reconcile_unconfirmed_timeout(plan, row, unconfirmed)
                     return
+                trigger = "timeout-no-result-intake"
                 self._mark_final_intake(row, trigger)
             elif trigger not in FINAL_INTAKE:
                 if self.queue.now() - row.started_at >= plan.qa.timeout_minutes * 60:
@@ -1906,16 +1903,19 @@ class QaWorker:
                     trigger = "ended-final-intake"
                 self._mark_final_intake(row, trigger)
 
-            found = self._intake(plan, row)
-            if self._settle_intake(plan, row, found, release=False):
-                return
+            if trigger == "timeout-no-result-intake":
+                found = None
+            else:
+                found = self._intake(plan, row)
+                if self._settle_intake(plan, row, found, release=False):
+                    return
             result = found.result if isinstance(found, PendingBundle) else None
             observed = result is not None or verdict_checkpoint(
                 row.run_id, row.lane_no, row.commit, storage=self.storage(plan.repo), repo=plan.repo,
             )
             if observed and result is None:
                 self._progress(row, Milestone.CHECKPOINT)
-            if trigger == "timeout-final-intake":
+            if trigger in ("timeout-final-intake", "timeout-no-result-intake"):
                 if not observed and row.runner == "claude-cloud" and self.progress is not None:
                     if self._streams_activity(row.runner):
                         pending.append((row, True))
@@ -1937,8 +1937,8 @@ class QaWorker:
             self.runners[row.runner].stop(row.agent_id)
         except Exception as exc:
             self._record_stop_unconfirmed(row, exc)
-            if unconfirmed == "unread":
-                self._observe_deadline(plan, row, pending)
+            if unconfirmed in ("unread", "no-result"):
+                self._observe_deadline_checkpoint(plan, row, pending, fallback=unconfirmed)
             return False
         self._record_stop_confirmed(row, unconfirmed)
         return True
@@ -1946,26 +1946,45 @@ class QaWorker:
     def _observe_deadline(self, plan: RunPlan, row: LaneRow, pending: list[tuple[LaneRow, bool]]) -> None:
         try:
             found = self._intake(plan, row)
-            if found is not None:
-                is_pending = isinstance(found, PendingBundle)
-                result = found.result if is_pending else found
-                if not is_pending:
-                    with self.queue.connect() as connection:
-                        record_evidence_dir(
-                            connection, row.run_id, run_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id)
-                        )
-                reason = rejection(row, result, plan.qa.verify)
-                if is_pending or reason is not None:
-                    self._progress(row, Milestone.CHECKPOINT)
-                if reason is not None:
-                    self._mark_timeout_stop_unconfirmed(row, f"refused:{reason}")
-                    return
-                if is_pending:
-                    self._mark_timeout_stop_unconfirmed(row, "handover", result=result)
-                    return
-                self._progress(row, Milestone.BUNDLE)
-                self._mark_timeout_stop_unconfirmed(row, "bundle")
+        except StorageError as exc:
+            self.log(f"qa lane {row.lane_no} of {row.run_id}: StorageError: {exc}")
+            self._mark_timeout_stop_unconfirmed(row, "unread")
+            return
+        except EvidenceRefused as exc:
+            self.log(f"qa lane {row.lane_no} of {row.run_id}: evidence refused: {exc}")
+            self._mark_timeout_stop_unconfirmed(row, "refused")
+            return
+        if found is not None:
+            is_pending = isinstance(found, PendingBundle)
+            result = found.result if is_pending else found
+            if not is_pending:
+                with self.queue.connect() as connection:
+                    record_evidence_dir(
+                        connection, row.run_id, run_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id)
+                    )
+            reason = rejection(row, result, plan.qa.verify)
+            if is_pending or reason is not None:
+                self._progress(row, Milestone.CHECKPOINT)
+            if reason is not None:
+                self._mark_timeout_stop_unconfirmed(row, f"refused:{reason}")
                 return
+            if is_pending:
+                self._mark_timeout_stop_unconfirmed(row, "handover", result=result)
+                return
+            self._progress(row, Milestone.BUNDLE)
+            self._mark_timeout_stop_unconfirmed(row, "bundle")
+            return
+        self._observe_deadline_checkpoint(plan, row, pending, fallback="no-result")
+
+    def _observe_deadline_checkpoint(
+        self,
+        plan: RunPlan,
+        row: LaneRow,
+        pending: list[tuple[LaneRow, bool]],
+        *,
+        fallback: str,
+    ) -> None:
+        try:
             if verdict_checkpoint(
                 row.run_id, row.lane_no, row.commit, storage=self.storage(plan.repo), repo=plan.repo,
             ):
@@ -1974,7 +1993,7 @@ class QaWorker:
                 return
         except StorageError as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: StorageError: {exc}")
-            self._mark_timeout_stop_unconfirmed(row, "unread")
+            self._mark_timeout_stop_unconfirmed(row, fallback)
             return
         except EvidenceRefused as exc:
             self.log(f"qa lane {row.lane_no} of {row.run_id}: evidence refused: {exc}")
@@ -2957,12 +2976,13 @@ class QaWorker:
                 ).fetchone()
                 if has_table is None:
                     return
+                final_reasons = ", ".join(f"'{reason}'" for reason in FINAL_INTAKE)
                 rows = connection.execute(
                     f"SELECT t.job_id, t.parent_job_id, l.state FROM {telemetry.TABLE} t"
                     " JOIN qa_lanes l ON l.lane_id = t.job_id AND l.job_id = t.parent_job_id"
                     " WHERE t.finished_at IS NULL AND l.runner = ?"
                     " AND (l.state NOT IN ('launching', 'running')"
-                    " OR l.reason IN ('timeout-final-intake', 'ended-final-intake')"
+                    f" OR l.reason IN ({final_reasons})"
                     " OR l.reason LIKE 'timeout-stop-unconfirmed:%')",
                     (LOCAL_DOCKER_RUNNER,),
                 ).fetchall()
