@@ -2318,10 +2318,10 @@ def _cli_setup(tmp_path: Path, *claims: KnowledgeClaim) -> tuple[list[str], Path
     return ["--orch", str(orch), "--db", str(store.path)], store.path
 
 
-def _cli(capsys, *argv: str) -> tuple[int, str, str]:
+def _cli(capsys, *argv: str, command: str = "inspect") -> tuple[int, str, str]:
     from lib.cli import main
 
-    code = main(["knowledge", "inspect", *argv])
+    code = main(["knowledge", command, *argv])
     out, err = capsys.readouterr()
     return code, out, err
 
@@ -2458,10 +2458,333 @@ def test_cli_inspect_never_shows_foreign_claims(tmp_path: Path, capsys):
         assert _FOREIGN_STATEMENT not in text and "foreign" not in text
 
 
+def test_cli_supersede_records_prior_reason_and_provenance(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    prior = _unprotected_claim("fact1", scope, claim_key="fact.deploy", statement="Deploy via script.")
+    setup, _db = _cli_setup(tmp_path, prior)
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+
+    code, out, err = _cli(capsys, *base, "--json")
+    assert (code, err) == (0, "")
+    (token,) = json.loads(out)["claims"]
+
+    code, out, err = _cli(
+        capsys,
+        *base,
+        "--claim-id", token["claim_id"],
+        "--expected-fingerprint", token["fingerprint"],
+        "--expected-version", str(token["claim"]["revision"]["version"]),
+        "--statement", "Deploy via CI workflow.",
+        "--reason", "Migrated to GitHub Actions.",
+        "--ref", "pr:5630",
+        "--url", "https://example.com/pr/5630",
+        "--json",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    first = json.loads(out)
+    assert (first["ok"], first["command"], first["project_id"]) == (True, "supersede", web)
+    assert first["prior"] == {
+        "claim_id": "fact1",
+        "fingerprint": token["fingerprint"],
+        "version": 1,
+        "statement": "Deploy via script.",
+    }
+    assert (first["target_state"], first["human_review_required"], first["protected_reasons"]) == (
+        "superseded", False, []
+    )
+    rec1 = first["record"]
+    assert rec1["claim_id"].startswith("supersede:")
+    assert (rec1["statement"], rec1["revision"]["version"]) == ("Deploy via CI workflow.", 2)
+    assert (rec1["source"]["actor"], rec1["source"]["ref"], rec1["source"]["url"]) == (
+        "maxharris1", "pr:5630", "https://example.com/pr/5630"
+    )
+    (ev1,) = rec1["evidence"]
+    assert ev1["summary"] == "Prior: Deploy via script. | Reason: Migrated to GitHub Actions."
+    assert ev1["digest"] == f"sha256:{token['fingerprint']}"
+
+    code, human, err = _cli(
+        capsys,
+        *base,
+        "--claim-id", rec1["claim_id"],
+        "--expected-fingerprint", first["record_fingerprint"],
+        "--expected-version", "2",
+        "--statement", "Deploy via signed workflow.",
+        "--reason", "Require signed artifacts.",
+        "--ref", "pr:5631",
+        "--url", "https://example.com/pr/5631",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    lines = human.splitlines()
+    assert lines[0].startswith(f"supersede  {rec1['claim_id']} v2 -> supersede:")
+    assert lines[0].endswith("  fact.deploy  verified_fact  target=superseded")
+    assert "  prior: Deploy via CI workflow." in lines
+    assert "  statement: Deploy via signed workflow." in lines
+    assert "  source: human_decision by maxharris1 (pr:5631) https://example.com/pr/5631" in lines
+    assert "  evidence: Prior: Deploy via CI workflow. | Reason: Require signed artifacts." in lines
+    assert "  human review required: no" in lines
+    assert any(line.startswith("  fingerprint: ") for line in lines)
+
+    code, out, err = _cli(capsys, *base, "--include", "superseded", "--json")
+    assert (code, err) == (0, "")
+    items = json.loads(out)["claims"]
+    current = [item for item in items if item["status"] == "current"]
+    assert len(current) == 1
+    assert current[0]["claim"]["revision"]["version"] == 3
+    assert current[0]["claim"]["statement"] == "Deploy via signed workflow."
+    assert f"  fingerprint: {current[0]['fingerprint']}" in lines
+    assert set(current[0]["why_current"]["supersedes"]) == {"fact1", rec1["claim_id"]}
+    superseded_ids = {item["claim_id"] for item in items if item["withheld_reason"] == "superseded"}
+    assert superseded_ids == {"fact1", rec1["claim_id"]}
+
+
+def test_cli_challenge_records_provenance(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    obs = _unprotected_claim(
+        "obs", scope, claim_key="fact.lint", statement="Linter runs flake8.",
+        authority=ClaimAuthority.CODE_OBSERVATION, source_kind="code_observation",
+    )
+    verified = _unprotected_claim(
+        "ver", scope, claim_key="fact.ci", statement="CI requires pytest.",
+        authority=ClaimAuthority.VERIFIED_FACT, source_kind="test_proof",
+    )
+    setup, _db = _cli_setup(tmp_path, obs, verified)
+
+    code, out, err = _cli(
+        capsys,
+        "--caller", "maxharris1", "--repo", "acme/web", *setup,
+        "--claim-id", "obs",
+        "--expected-fingerprint", claim_fingerprint(obs),
+        "--statement", "Linter uses ruff.",
+        "--reason", "Config switched to ruff.",
+        "--ref", "issue:101",
+        "--json",
+        command="challenge",
+    )
+    assert (code, err) == (0, "")
+    op_edit = json.loads(out)
+    assert (op_edit["ok"], op_edit["command"], op_edit["target_state"]) == (True, "challenge", "conflicting")
+    assert (op_edit["human_review_required"], op_edit["protected_reasons"]) == (False, [])
+    assert op_edit["prior"]["statement"] == "Linter runs flake8."
+    assert op_edit["record"]["state"] == "conflicting"
+    assert op_edit["record"]["source"]["actor"] == "maxharris1"
+    assert op_edit["record"]["evidence"][0]["summary"] == (
+        "Prior: Linter runs flake8. | Reason: Config switched to ruff."
+    )
+
+    code, human, err = _cli(
+        capsys,
+        "--caller", "driver-user", "--role", "driver", "--repo", "acme/web", *setup,
+        "--claim-id", "ver",
+        "--expected-fingerprint", claim_fingerprint(verified),
+        "--statement", "CI also runs ruff.",
+        "--reason", "Observed in workflow file.",
+        "--ref", "scan:1",
+        command="challenge",
+    )
+    assert (code, err) == (0, "")
+    lines = human.splitlines()
+    assert lines[0].startswith("challenge  ver v1 -> challenge:")
+    assert lines[0].endswith("  fact.ci  code_observation  target=active")
+    assert "  prior: CI requires pytest." in lines
+    assert "  statement: CI also runs ruff." in lines
+    assert "  source: code_observation by driver-user (scan:1)" in lines
+    assert "  evidence: Prior: CI requires pytest. | Reason: Observed in workflow file." in lines
+    assert "  human review required: yes" in lines
+
+    code, out, _ = _cli(
+        capsys, "--caller", "maxharris1", "--repo", "acme/web", *setup,
+        "--claim-key", "fact.ci", "--include", "conflicting", "--json",
+    )
+    assert code == 0
+    by_status = {item["status"]: item for item in json.loads(out)["claims"]}
+    assert by_status["current"]["claim_id"] == "ver"
+    assert by_status["withheld"]["withheld_reason"] == "conflicting"
+    assert by_status["current"]["why_current"]["conflicts"] == [by_status["withheld"]["claim_id"]]
+
+
+def test_cli_stale_edit_is_refused(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    prior = _unprotected_claim("fact1", ClaimScope.for_project(web), statement="Original fact.")
+    setup, db = _cli_setup(tmp_path, prior)
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+    fp1 = claim_fingerprint(prior)
+
+    code, out, err = _cli(
+        capsys, *base, "--claim-id", "fact1", "--expected-fingerprint", fp1,
+        "--statement", "Updated fact.", "--reason", "Correction.", "--ref", "pr:1", "--json",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    rec2 = json.loads(out)
+    before = db.read_bytes()
+
+    stale_cases = [
+        ("supersede", "fact1", fp1, []),
+        ("challenge", "fact1", fp1, []),
+        ("supersede", rec2["record"]["claim_id"], rec2["record_fingerprint"], ["--expected-version", "1"]),
+        ("challenge", rec2["record"]["claim_id"], rec2["record_fingerprint"], ["--expected-version", "1"]),
+    ]
+    for cmd, cid, fp, extra in stale_cases:
+        args = [
+            *base, "--claim-id", cid, "--expected-fingerprint", fp, *extra,
+            "--statement", "Stale write.", "--reason", "Race.", "--ref", "pr:2",
+        ]
+        code, out, err = _cli(capsys, *args, "--json", command=cmd)
+        assert (code, err) == (1, "")
+        refusal = json.loads(out)
+        assert (refusal["ok"], refusal["command"], refusal["error"]["code"]) == (False, cmd, "stale-edit")
+
+        code, human_out, human_err = _cli(capsys, *args, command=cmd)
+        assert (code, human_out) == (1, "")
+        assert human_err == f"orch knowledge {cmd}: refused (stale-edit): {refusal['error']['message']}\n"
+        assert db.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("cmd", "target", "scope_args", "extra_args", "code"),
+    [
+        ("challenge", "mine", ["--caller", "maxharris1", "--repo", "stranger/app"], [], "foreign-project"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "stranger/app"], [], "foreign-project"),
+        ("challenge", "mine", ["--caller", "maxharris1", "--project", "repo:nobody:nothing"], [], "foreign-project"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--project", "repo:nobody:nothing"], [], "foreign-project"),
+        ("challenge", "mine", ["--caller", "stranger", "--repo", "acme/web"], [], "untrusted-caller"),
+        ("supersede", "mine", ["--caller", "stranger", "--repo", "acme/web"], [], "untrusted-caller"),
+        ("supersede", "mine", ["--caller", "driver-user", "--role", "driver", "--repo", "acme/web"],
+         ["--evidence", "bogus", "", ""], "untrusted-caller"),
+        ("challenge", "mine", ["--caller", "maxharris1", "--repo", "acme/web", "--owner", "someone-else"],
+         [], "foreign-owner"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "acme/web", "--owner", "someone-else"],
+         [], "foreign-owner"),
+        ("challenge", "foreign", ["--caller", "maxharris1", "--repo", "acme/web"], [], "claim-unavailable"),
+        ("supersede", "foreign", ["--caller", "maxharris1", "--repo", "acme/web"], [], "claim-unavailable"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "acme/web"],
+         ["--authority", "approved_intent", "--base-revision", "abcdef1234567"], "unsupported-policy-change"),
+        ("supersede", "policy", ["--caller", "maxharris1", "--repo", "acme/web"], [], "unsupported-policy-change"),
+        ("supersede", "policy", ["--caller", "maxharris1", "--repo", "acme/web"],
+         ["--base-revision", "0000000000000"], "unsupported-policy-change"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "acme/web"],
+         ["--evidence", "bogus", "loc", "summary"], "invalid-edit"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "acme/web"],
+         ["--evidence", "test_run", "   ", "summary"], "invalid-edit"),
+        ("supersede", "mine", ["--caller", "maxharris1", "--repo", "acme/web"],
+         ["--authority", "code_observation"], "invalid-edit"),
+    ],
+)
+def test_cli_edit_refusals_are_structured_and_leak_nothing(
+    tmp_path: Path, capsys, cmd, target, scope_args, extra_args, code
+):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    mine = _unprotected_claim("mine", scope, statement="Restricted fact mine.")
+    policy = _claim("policy", scope, claim_key="policy.gate", statement="Restricted gate rule.")
+    setup, db = _cli_setup(tmp_path, mine, policy)
+    fingerprints = {
+        "mine": claim_fingerprint(mine),
+        "policy": claim_fingerprint(policy),
+        "foreign": "a" * 64,
+    }
+    before = db.read_bytes()
+    args = [
+        *scope_args, *setup,
+        "--claim-id", target,
+        "--expected-fingerprint", fingerprints[target],
+        "--statement", "Attempted change.",
+        "--reason", "Should refuse.",
+        "--ref", "pr:9",
+        *extra_args,
+    ]
+
+    status, out, err = _cli(capsys, *args, "--json", command=cmd)
+    assert (status, err) == (1, "")
+    refusal = json.loads(out)
+    assert (refusal["ok"], refusal["command"], refusal["error"]["code"]) == (False, cmd, code)
+    assert set(refusal) == {"ok", "command", "error"}
+
+    status, human_out, human_err = _cli(capsys, *args, command=cmd)
+    assert (status, human_out) == (1, "")
+    assert human_err == f"orch knowledge {cmd}: refused ({code}): {refusal['error']['message']}\n"
+    for text in (out, human_err):
+        assert _FOREIGN_STATEMENT not in text
+        assert "Restricted gate rule." not in text
+        assert "Restricted fact mine." not in text
+    assert db.read_bytes() == before
+
+
+def test_cli_backed_promotion_succeeds(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    ev1 = _unprotected_claim("ev1", scope, claim_key="fact.one", statement="Fact one.")
+    ev2 = _unprotected_claim("ev2", scope, claim_key="fact.two", statement="Fact two.")
+    setup, _db = _cli_setup(tmp_path, ev1, ev2)
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+
+    code, out, err = _cli(
+        capsys,
+        *base,
+        "--claim-id", "ev1",
+        "--expected-fingerprint", claim_fingerprint(ev1),
+        "--statement", "Promoted fact one.",
+        "--reason", "Backed by test suite.",
+        "--ref", "pr:77",
+        "--authority", "approved_intent",
+        "--base-revision", "abcdef1234567",
+        "--evidence", "test_run", "tests/t.py::test_ok", "Verified by CI",
+        "--json",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    promoted = json.loads(out)
+    assert (promoted["ok"], promoted["command"], promoted["target_state"]) == (True, "supersede", "superseded")
+    assert (promoted["human_review_required"], promoted["protected_reasons"]) == (True, ["approved-intent"])
+    assert promoted["record"]["authority"] == "approved_intent"
+    assert len(promoted["record"]["evidence"]) == 2
+    assert promoted["record"]["evidence"][0]["summary"] == (
+        "Prior: Fact one. | Reason: Backed by test suite. | Protected: approved-intent"
+    )
+    assert promoted["record"]["evidence"][1] == {
+        "digest": None,
+        "kind": "test_run",
+        "locator": "tests/t.py::test_ok",
+        "observed_at": None,
+        "summary": "Verified by CI",
+    }
+
+    code, human, err = _cli(
+        capsys,
+        *base,
+        "--claim-id", "ev2",
+        "--expected-fingerprint", claim_fingerprint(ev2),
+        "--statement", "Promoted fact two.",
+        "--reason", "Backed by test suite.",
+        "--ref", "pr:78",
+        "--authority", "approved_intent",
+        "--base-revision", "abcdef1234567",
+        "--evidence", "test_run", "tests/t.py::test_ok", "Verified by CI",
+        command="supersede",
+    )
+    assert (code, err) == (0, "")
+    assert "  evidence: Verified by CI\n" in human
+    assert "  human review required: yes (approved-intent)\n" in human
+    assert "  fingerprint: " in human
+
+    code, out, _ = _cli(capsys, *base, "--claim-id", promoted["record"]["claim_id"], "--json")
+    assert code == 0
+    (inspected,) = json.loads(out)["claims"]
+    assert inspected["claim"]["authority"] == "approved_intent"
+    assert len(inspected["claim"]["evidence"]) == 2
+
+
 def test_cli_knowledge_usage_and_setup_errors(tmp_path: Path, capsys, monkeypatch):
     from lib.cli import USAGE, main
 
-    assert "  knowledge        " in USAGE and "knowledge inspect --caller ID" in USAGE
+    assert "  knowledge        " in USAGE
+    assert "knowledge inspect --caller ID" in USAGE
+    assert "knowledge challenge --caller ID" in USAGE
+    assert "knowledge supersede --caller ID" in USAGE
     assert main(["knowledge"]) == 2
     setup, _db = _cli_setup(tmp_path)
     orch_args = setup[:2]
@@ -2471,7 +2794,22 @@ def test_cli_knowledge_usage_and_setup_errors(tmp_path: Path, capsys, monkeypatc
     assert (code, out) == (2, "")
     assert "pass --db or set ORCH_DB" in err
 
+    edit_args = [
+        "--caller", "maxharris1", "--repo", "acme/web", *orch_args,
+        "--claim-id", "c1", "--expected-fingerprint", "a" * 64,
+        "--statement", "New.", "--reason", "Why.", "--ref", "pr:1",
+    ]
     missing = tmp_path / "missing.sqlite"
+    for cmd in ("challenge", "supersede"):
+        code, out, err = _cli(capsys, *edit_args, command=cmd)
+        assert (code, out) == (2, "")
+        assert "pass --db or set ORCH_DB" in err
+
+        code, out, _ = _cli(capsys, *edit_args, "--db", str(missing), "--json", command=cmd)
+        assert code == 1
+        assert json.loads(out)["error"]["code"] == "store-unavailable"
+        assert not missing.exists()
+
     code, out, _ = _cli(capsys, "--caller", "maxharris1", "--repo", "acme/web", *orch_args, "--db", str(missing), "--json")
     assert code == 1
     assert json.loads(out)["error"]["code"] == "store-unavailable"
