@@ -948,3 +948,44 @@ def test_revocation_request_rejects_malformed_fields(world: World, overrides):
     published = _planned_publication(world)
     with pytest.raises(EligibilityError):
         _revocation(published, **overrides)
+
+
+def test_revocation_racing_a_publication_cannot_leave_its_stale_approval_live(world: World, monkeypatch):
+    """Publish and revoke A on the key while B sits between its eligibility check and its write; B's approval
+    predates that revocation, so B must either finish before A can start or never become live."""
+    from lib import knowledge_generalization as gen
+
+    racer = KnowledgeStore(world.store.path, connect=lambda: sqlite3.connect(world.store.path, timeout=0))
+    raced: list[object] = []
+    check = gen._check_unpublished
+
+    def check_then_race(*args, **kwargs):
+        check(*args, **kwargs)
+        if raced:
+            return
+        raced.append("racing")
+        try:
+            draft = _propose(world, proposed_statement=SIBLING)
+            approval = _approval(world, draft, approved_at=NOW - timedelta(hours=2))
+            rival = publish_general_lesson(
+                _candidate(world, proposed_statement=SIBLING), approval, trusted=world.trusted, store=racer, now=NOW
+            )
+            raced.append(revoke_general_lesson(_revocation(rival), trusted=world.trusted, store=racer, now=NOW))
+        except (sqlite3.OperationalError, EligibilityError) as exc:
+            raced.append(exc)
+
+    monkeypatch.setattr(gen, "_check_unpublished", check_then_race)
+    stale = _approval(world, _propose(world), approved_at=REVOKED_AT - timedelta(minutes=10))
+    try:
+        published = _publish(world, stale)
+    except RevokedLessonError:
+        published = None
+
+    revoked_first = any(not isinstance(item, (str, Exception)) for item in raced)
+    rebuild_index(world.index, store=world.store, built_at=NOW)
+    live = _visible(world, OTHER_REPO)
+    if revoked_first:
+        assert published is None
+        assert not any(cid.startswith("general-") for seen in live.values() for cid in seen), live
+    else:
+        assert published is not None and published.lesson.claim_id in live["retrieve"]

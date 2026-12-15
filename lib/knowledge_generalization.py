@@ -36,6 +36,7 @@ from lib.knowledge_claims import (
     KnowledgeClaimError,
 )
 from lib.knowledge_store import (
+    _INSERT_CLAIM_SQL,
     _SELECT_CLAIM_COLUMNS,
     LATEST_VERSION,
     KnowledgeMigrationError,
@@ -748,7 +749,7 @@ def _published_lesson_row(claim: KnowledgeClaim) -> bool:
 
 
 def _check_unpublished(
-    store: KnowledgeStore,
+    stored_claims: Iterable[KnowledgeClaim],
     lesson: KnowledgeClaim,
     audit: KnowledgeClaim,
     approval: GeneralizationApproval,
@@ -761,7 +762,7 @@ def _check_unpublished(
     which revocation stores as expires_at; an undated revocation blocks every approval."""
     wanted = {claim.claim_id: claim_fingerprint(claim) for claim in (lesson, audit)}
     keys = {lesson.claim_key, audit.claim_key}
-    for stored in store.all_claims():
+    for stored in stored_claims:
         if stored.claim_id == lesson.claim_id and stored.state is ClaimState.REVOKED:
             raise RevokedLessonError(f"{stored.claim_id} was revoked")
         if (
@@ -790,10 +791,10 @@ def publish_general_lesson(
     store: KnowledgeStore,
     now: datetime | None = None,
 ) -> PublishedLesson:
-    """Re-run every proposal gate, then record the origin-only audit claim followed by the global lesson.
+    """Re-run every proposal gate, then record the origin-only audit claim and the global lesson.
 
-    The audit claim is written first so a crash between the two writes leaves a private orphan, never an
-    unaudited global lesson; retrying the same approval completes the publication idempotently.
+    The key's revocation and liveness checks and both inserts share one write transaction, so a revocation
+    can never commit between the check and the insert; retrying the same approval is idempotent.
     """
     if not isinstance(approval, GeneralizationApproval):
         raise EligibilityError(f"expected GeneralizationApproval, got {type(approval).__name__}")
@@ -813,9 +814,16 @@ def publish_general_lesson(
 
     lesson = _lesson_claim(proposal, approval)
     audit = _audit_claim(draft, approval, lesson.claim_id)
-    _check_unpublished(store, lesson, audit, approval, eval_at)
-    store.record(audit)
-    store.record(lesson)
+    with closing(_open_rw(store)) as conn, _immediate_transaction(conn):
+        if schema_version(conn) != LATEST_VERSION:
+            raise KnowledgeMigrationError("knowledge store schema does not match")
+        rows = conn.execute(f"SELECT {_SELECT_CLAIM_COLUMNS} FROM knowledge_claims").fetchall()
+        stored = [_tuple_to_claim(row) for row in rows]
+        _check_unpublished(stored, lesson, audit, approval, eval_at)
+        present = {claim.claim_id for claim in stored}
+        for claim in (audit, lesson):
+            if claim.claim_id not in present:
+                conn.execute(_INSERT_CLAIM_SQL, _claim_columns(claim))
     return PublishedLesson(lesson=lesson, audit_claim=audit, human_review_flags=proposal.protected_reasons)
 
 
