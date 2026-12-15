@@ -212,6 +212,16 @@ looked up in the whole feeder_items table by repo (casefolded) and issue
 (its source without the leading `#`, else its ticket id), null with no
 match or no table.
 
+Tree (#5466): `tree` is {days, chains}, the ticket chains the Tickets
+page's Tree view draws (lib/dashboard_tree.py, lib/ticket_chains.py; shape in
+docs/design/mission-control/tree-view/README.md, "Data"). A chain is {id,
+name, more, type, older_done, tickets}; a ticket is {key, address, label,
+title, type, state, leftover, depends_on, done_days_ago}. Built from every
+feeder_items row's links and followup_filings leftovers, joined to the
+`tickets` rows. Strings go through `_clean`, titles capped at 120. A malformed
+depends_on cell gives no links. None before the feeder's first poll or when
+feeder_items lacks depends_on, split_parent or ticket_type.
+
 Blockers (#1757): each feeder item in FEEDER_WAITING carries `blocked_by`,
 a list of {kind, ref, path, note} read from its raw stored waiting_reason.
 `kind` is `ticket` or `file`, `path` is the held file or null, and `note`
@@ -350,7 +360,7 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
-from lib import account_doctor, attention, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
+from lib import account_doctor, attention, dashboard_tree, disk_wake, epoch, exposure, item_owner, maint_weekly, wait_brief
 from lib import health as component_health
 from lib import harness_report, intake_pause, live_settings, report_measures, routing_settings
 from lib.config_overlay import apply_overlay, entry_keys
@@ -987,6 +997,7 @@ def collect_snapshot(
                    "publish_seconds": publish_seconds},
         # The backlog feeder at its last poll (issue #85); None when none has run.
         "feeder": db["feeder"],
+        "tree": db["tree"],
         "statechart": chart,
         "telemetry": telemetry["rollup"],
         "projects": _projects(orch, rules, holds, now),
@@ -3291,6 +3302,7 @@ def _read_db(
         newest_deferral_at = epoch.read(rows[0]["recorded_at"]) if rows else None
 
     feeder = None
+    tree = dashboard_tree.tree(connection, tables, tickets, now=now)
     if last_feeder_poll(connection) is not None:
         items = feeder_items(connection)
         feeder = {
@@ -3521,6 +3533,7 @@ def _read_db(
         "newest_deferral_at": newest_deferral_at,
         "linear_webhook": linear_webhook,
         "feeder": feeder,
+        "tree": tree,
         "attention_flags": attention_flags,
         "driver_inbox": driver_inbox,
         "ci_attention": _ci_attention(connection, tables),
