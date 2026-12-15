@@ -124,7 +124,9 @@ X-Forwarded-For hop is used as the client only when the TCP peer is this
 node's TAILNET_IP or loopback and the kernel's socket table (/proc/net/tcp) shows that
 peer socket established and owned by root, which is tailscaled (tailscale
 serve's backend). A closed non-root socket's leftover timewait row reports
-uid 0 and is not trusted.
+uid 0 and is not trusted. A tailnet IPv6 hop (fd7a:115c:a1e0::/48) counts as
+the tailnet IPv4 address tailscaled's LocalAPI whois gives for that node, so a
+device is the same client over either address family.
 Bot accounts are not root, so their forged X-Forwarded-For is ignored;
 X-Forwarded-For from any other peer is ignored too. Sign-in is
 GitHub's OAuth device flow; by default sessions stay in this process's memory
@@ -323,6 +325,7 @@ if TYPE_CHECKING:
 
 
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
+TAILNET6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
 DEFAULT_PORT = 8787
 DEFAULT_DB_TTL = 3
 MAX_BYTES = 8 * 1024 * 1024
@@ -1298,6 +1301,7 @@ MAX_SESSION_DAYS = 365
 SESSION_RENEW_SECONDS = 24 * 3600
 MAX_SESSIONS = 16
 MAX_SESSION_FILE = 4096
+MAX_WHOIS_BYTES = 1024 * 1024
 SESSION_FILE = re.compile(r"[0-9a-f]{32}\.json")
 MAX_FLOWS = 4
 MAX_COMMENT = 65536
@@ -1769,20 +1773,61 @@ def tcp_socket_uid(
 def action_client(
     peer: tuple[str, int], local: tuple[str, int], forwarded_for: str, own_address: str | None
 ) -> str:
-    """IP used for DASHBOARD_ACTION_CLIENTS: the last X-Forwarded-For hop when
-    the peer is tailscaled on this node's TAILNET_IP or loopback, else the TCP
+    """The last X-Forwarded-For hop (a tailnet IPv4 or IPv6 address) when the
+    peer is tailscaled on this node's TAILNET_IP or loopback, else the TCP
     peer."""
     hop = forwarded_for.rsplit(",", 1)[-1].strip()
     try:
         proxy = ipaddress.IPv4Address(peer[0])
-        ipaddress.IPv4Address(hop)
+        client = ipaddress.ip_address(hop)
     except ValueError:
         return peer[0]
+    if client.version == 6:
+        if client not in TAILNET6:
+            return peer[0]
+        hop = str(client)
     if peer[0] != own_address and not proxy.is_loopback:
         return peer[0]
     if tcp_socket_uid(peer, local) != TAILSCALED_UID:
         return peer[0]
     return hop
+
+
+TAILSCALED_SOCKET = "/run/tailscale/tailscaled.sock"
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str):
+        super().__init__("local-tailscaled.sock", timeout=2)
+        self.socket_path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
+def tailnet_ipv4(address: str, sock: str = TAILSCALED_SOCKET) -> str | None:
+    """The tailnet IPv4 address of the node that holds tailnet IPv6 `address`,
+    from tailscaled's LocalAPI whois, else None."""
+    connection = _UnixHTTPConnection(sock)
+    try:
+        connection.request(
+            "GET", f"/localapi/v0/whois?addr={urllib.parse.quote(address)}",
+            headers={"Sec-Tailscale": "localapi"},
+        )
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
+        node = json.loads(response.read(MAX_WHOIS_BYTES)).get("Node") or {}
+        prefixes = [ipaddress.ip_interface(item).ip for item in node.get("Addresses") or ()]
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError):
+        return None
+    finally:
+        connection.close()
+    if ipaddress.ip_address(address) not in prefixes:
+        return None
+    return next((str(ip) for ip in prefixes if ip.version == 4 and ip in TAILNET), None)
 
 
 class Actions:
@@ -1816,6 +1861,13 @@ class Actions:
         except ValueError:
             return False
 
+    def _legacy_fallback(self, client_ip: str) -> bool:
+        """Before tailnet IPv6 clients were recognized, their sessions were
+        bound to this node's own address; such a session moves to the first
+        listed device that presents its cookie key."""
+        own = self.config.own_address
+        return bool(own) and client_ip != own and self.allows(client_ip)
+
     def current_with_renewal(
         self, raw_cookie: str | None, client_ip: str = ""
     ) -> tuple[Session | None, bool]:
@@ -1835,6 +1887,11 @@ class Actions:
                 session = None
             if session is None and self.store is not None and cookie_key is not None:
                 loaded = self.store.load(session_id, cookie_key, client_ip=client_ip, now=now_wall)
+                legacy = loaded is None and self._legacy_fallback(client_ip)
+                if legacy:
+                    loaded = self.store.load(
+                        session_id, cookie_key, client_ip=self.config.own_address, now=now_wall
+                    )
                 if loaded is None:
                     return None, False
                 login, token, csrf, created_ns, wall_expires_at = loaded
@@ -1849,6 +1906,15 @@ class Actions:
                 if remaining <= 0:
                     self._discard_stored(session_id)
                     return None, False
+                if legacy:
+                    try:
+                        self.store.save(
+                            session_id, cookie_key, login=login, token=token, csrf=csrf,
+                            client_ip=client_ip, created_ns=created_ns,
+                            expires_at=wall_expires_at, now=now_wall,
+                        )
+                    except OSError:
+                        sys.stderr.write("factory-dashboard-http: session store rebind failed\n")
                 session = Session(
                     session_id,
                     login,
@@ -3886,12 +3952,15 @@ class SnapshotHandler(BaseHTTPRequestHandler):
     def _action_client(self) -> str:
         actions: Actions | None = self.server.actions  # type: ignore[attr-defined]
         own = actions.config.own_address if actions is not None else None
-        return action_client(
+        client = action_client(
             self.client_address[:2],
             self.connection.getsockname()[:2],
             self.headers.get("X-Forwarded-For") or "",
             own,
         )
+        if ":" in client:
+            return tailnet_ipv4(client) or client
+        return client
 
     def do_GET(self) -> None:
         self._renewal_cookies = []

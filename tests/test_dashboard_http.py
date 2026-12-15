@@ -12,10 +12,12 @@ import importlib.util
 import io
 import os
 import socket
+import socketserver
 import signal
 import sqlite3
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -705,14 +707,14 @@ class Client:
         assert status == 200
         return json.loads(data)
 
-    def sign_in(self, fake: FakeGitHub, token: str) -> str:
+    def sign_in(self, fake: FakeGitHub, token: str, **headers: str) -> str:
         fake.grant = None
-        status, grant = self.post("/api/signin")
+        status, grant = self.post("/api/signin", **headers)
         assert status == 200
         assert grant["user_code"] == USER_CODE and grant["interval"] == 0
-        assert self.post("/api/signin/poll") == (200, {"state": "pending"})
+        assert self.post("/api/signin/poll", **headers) == (200, {"state": "pending"})
         fake.grant = token
-        status, answer = self.post("/api/signin/poll")
+        status, answer = self.post("/api/signin/poll", **headers)
         assert status == 200
         self.csrf = answer.get("csrf")
         return answer["state"]
@@ -925,8 +927,80 @@ def test_action_client_ignores_xff_from_any_other_peer(monkeypatch) -> None:
 
 
 def test_action_client_falls_back_to_the_peer_on_an_unusable_hop(monkeypatch) -> None:
-    for xff in ("", "not-an-ip", "2001:db8::1", f"{LISTED}, "):
+    for xff in ("", "not-an-ip", "2001:db8::1", "fe80::1", f"{LISTED_V6}, ", f"{LISTED}, "):
         assert proxy_client(monkeypatch, 0, OWN, xff) == OWN, xff
+
+
+LISTED_V6 = "fd7a:115c:a1e0::7"
+
+
+def test_action_client_uses_a_tailnet_ipv6_hop_under_the_same_checks(monkeypatch) -> None:
+    assert proxy_client(monkeypatch, 0, OWN, LISTED_V6) == LISTED_V6
+    assert proxy_client(monkeypatch, 0, OWN, "fd7a:115c:a1e0:0:0:0:0:7") == LISTED_V6
+    assert proxy_client(monkeypatch, 0, "127.0.0.1", f"{LISTED}, {LISTED_V6}") == LISTED_V6
+    assert proxy_client(monkeypatch, 1001, OWN, LISTED_V6) == OWN
+    assert proxy_client(monkeypatch, None, "127.0.0.1", LISTED_V6) == "127.0.0.1"
+    assert proxy_client(monkeypatch, 0, "100.64.0.8", LISTED_V6) == "100.64.0.8"
+    assert proxy_client(monkeypatch, 0, OWN, LISTED_V6, own=None) == OWN
+
+
+class FakeTailscaled(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, path: str, nodes: dict[str, list[str]]):
+        self.nodes = nodes
+        self.queries: list[tuple[str, str | None]] = []
+        super().__init__(path, FakeTailscaledHandler)
+
+
+class FakeTailscaledHandler(BaseHTTPRequestHandler):
+    def address_string(self) -> str:
+        return "unix"
+
+    def log_message(self, *args) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        url = urllib.parse.urlsplit(self.path)
+        addr = urllib.parse.parse_qs(url.query).get("addr", [""])[0]
+        self.server.queries.append((self.path, self.headers.get("Host")))
+        addresses = self.server.nodes.get(addr)
+        if url.path != "/localapi/v0/whois" or addresses is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        body = json.dumps({"Node": {"Addresses": addresses}, "UserProfile": {}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_tailnet_ipv4_asks_tailscaled_for_the_ipv6_nodes_ipv4() -> None:
+    with tempfile.TemporaryDirectory() as scratch:
+        path = os.path.join(scratch, "ts.sock")
+        fake = FakeTailscaled(path, {
+            LISTED_V6: [f"{LISTED}/32", f"{LISTED_V6}/128"],
+            "fd7a:115c:a1e0::8": ["fd7a:115c:a1e0::8/128"],
+            "fd7a:115c:a1e0::9": ["100.64.0.9/32", "fd7a:115c:a1e0::10/128"],
+        })
+        thread = threading.Thread(target=fake.serve_forever, daemon=True)
+        thread.start()
+        try:
+            fn = server_module.tailnet_ipv4
+            assert fn(LISTED_V6, path) == LISTED
+            assert fn("fd7a:115c:a1e0::8", path) is None
+            assert fn("fd7a:115c:a1e0::9", path) is None
+            assert fn("fd7a:115c:a1e0::99", path) is None
+            assert fn(LISTED_V6, os.path.join(scratch, "missing.sock")) is None
+            assert fake.queries[0] == (
+                f"/localapi/v0/whois?addr={quote(LISTED_V6)}", "local-tailscaled.sock"
+            )
+        finally:
+            fake.shutdown()
+            fake.server_close()
+            thread.join(timeout=5)
 
 
 def test_tcp_socket_uid_reads_the_peer_sockets_owner(tmp_path) -> None:
@@ -5567,6 +5641,92 @@ def test_persistent_session_mac_covers_every_envelope_metadata_key(
             tampered = {**original, field: value + 1 if isinstance(value, int) else ""}
             stored_file.write_text(json.dumps(tampered), encoding="utf-8")
             assert store.load(session_id, key, client_ip="127.0.0.1") is None, field
+    finally:
+        store.close()
+
+
+OTHER_LISTED = "100.64.0.8"
+DEVICES_V6 = {LISTED_V6: LISTED, "fd7a:115c:a1e0::8": OTHER_LISTED, "fd7a:115c:a1e0::9": "100.64.0.9"}
+
+
+@pytest.fixture
+def tailnet_proxy(serve_actions, session_store: Path, monkeypatch):
+    """Servers behind a simulated tailscale serve: X-Forwarded-For from the
+    loopback peer is trusted and tailscaled maps each IPv6 to its node's IPv4."""
+    monkeypatch.setattr(server_module, "TAILSCALED_UID", os.geteuid())
+    monkeypatch.setattr(server_module, "tailnet_ipv4", DEVICES_V6.get)
+
+    def start() -> Client:
+        return serve_actions(clients=(LISTED, OTHER_LISTED), own_address=OWN,
+                             session_store=session_store, require_auth_reads=True)
+
+    return start
+
+
+def _via(address: str) -> dict[str, str]:
+    return {"X-Forwarded-For": address}
+
+
+@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
+@pytest.mark.parametrize("signin, later", [(LISTED, LISTED_V6), (LISTED_V6, LISTED)])
+def test_persistent_session_follows_a_device_across_tailnet_ipv4_and_ipv6(
+    tailnet_proxy, fake_github: FakeGitHub, signin: str, later: str
+) -> None:
+    device = tailnet_proxy()
+    assert device.sign_in(fake_github, MAX_TOKEN, **_via(signin)) == "signed-in"
+    csrf = device.csrf
+
+    restarted = tailnet_proxy()
+    device.port = restarted.port
+    status, data = device.raw("GET", "/api/session", headers=_via(later))
+    assert status == 200
+    assert json.loads(data)["signed_in"] is True and json.loads(data)["csrf"] == csrf
+    assert device.raw("GET", "/", headers=_via(later))[0] == 200
+    assert device.raw("GET", "/", headers=_via(signin))[0] == 200
+
+
+@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
+def test_persistent_session_still_refuses_other_devices_over_either_family(
+    tailnet_proxy, fake_github: FakeGitHub
+) -> None:
+    device = tailnet_proxy()
+    assert device.sign_in(fake_github, MAX_TOKEN, **_via(LISTED_V6)) == "signed-in"
+    device.port = tailnet_proxy().port
+    for other in (OTHER_LISTED, "fd7a:115c:a1e0::8"):
+        status, data = device.raw("GET", "/api/session", headers=_via(other))
+        assert (status, json.loads(data)["signed_in"]) == (200, False), other
+        assert device.raw("GET", "/", headers=_via(other))[0] == 401, other
+    for unlisted in ("100.64.0.9", "fd7a:115c:a1e0::9", "fd7a:115c:a1e0::99"):
+        assert device.raw("GET", "/api/session", headers=_via(unlisted))[0] == 404, unlisted
+        assert device.post("/api/signin", **_via(unlisted))[0] == 404, unlisted
+
+
+@pytest.mark.skipif(not HAS_TCP_TABLE, reason="needs /proc/net/tcp")
+def test_a_session_stored_under_the_nodes_own_address_moves_to_its_device(
+    tailnet_proxy, fake_github: FakeGitHub, session_store: Path
+) -> None:
+    session_id, key = "legacy-session-id-0123456789abcdefghij", b"\x42" * 32
+    store = server_module.SessionStore(session_store)
+    try:
+        store.save(session_id, key, login="maxharris1", token=MAX_TOKEN, csrf="legacy-csrf",
+                   client_ip=OWN, created_ns=time.time_ns(),
+                   expires_at=int(time.time()) + 86400)
+    finally:
+        store.close()
+
+    device = tailnet_proxy()
+    device.cookies["factory_session"] = f"{session_id}.{server_module._b64e(key)}"
+    assert device.raw("GET", "/", headers=_via(LISTED_V6))[0] == 200
+    status, data = device.raw("GET", "/api/session", headers=_via(LISTED))
+    assert status == 200 and json.loads(data)["signed_in"] is True
+
+    device.port = tailnet_proxy().port
+    assert device.raw("GET", "/", headers=_via(OTHER_LISTED))[0] == 401
+    assert device.raw("GET", "/", headers=_via(LISTED_V6))[0] == 200
+    store = server_module.SessionStore(session_store)
+    try:
+        assert store.load(session_id, key, client_ip=OWN) is None
+        assert store.load(session_id, key, client_ip=LISTED) is not None
     finally:
         store.close()
 
