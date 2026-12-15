@@ -537,6 +537,11 @@ LEGACY_STORED = (
         "<div>\nDepends on: https://github.com/org/app/issues/42\n</div>\n\nDepends on: #42\nTouches: a.py",
     ),
     ("\nDepends on: none <!-- note -->", "\nDepends on: none\n\nTouches: a.py"),
+    (
+        "\nDepends on: #42 <!-- upstream -->\nTouches: a.py <!-- scope -->",
+        "\nDepends on: #42\nTouches: a.py <!-- scope -->\n",
+    ),
+    ("\nDepends on: none\nDepends on: none <!-- note -->", "\nDepends on: none\n\nTouches: a.py"),
 )
 
 

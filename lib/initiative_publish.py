@@ -646,14 +646,23 @@ def _ref_list(refs: Iterable[Ref], home: str) -> str:
 
 
 def substitute_github_refs(
-    body: str, repo: str, *, dependencies: Iterable[Ref], conflicts: Iterable[Ref], touches: Iterable[str], key: str
+    body: str,
+    repo: str,
+    *,
+    dependencies: Iterable[Ref],
+    conflicts: Iterable[Ref],
+    touches: Iterable[str],
+    key: str,
+    comments: bool = True,
 ) -> str:
+    """`comments=False` drops the comment after each gate line it rewrites or removes, as earlier publishes did."""
     values = {"depends on": _ref_list(dependencies, repo), "conflicts with": _ref_list(conflicts, repo)}
     lines = _lines(body)
     seen: set[str] = set()
     dropped: set[int] = set()
     for index, match, comment in _top_level_gate_lines(lines):
         kind = _gate_kind(match)
+        comment = comment if comments else ""
         if kind not in values:
             seen.add(kind)
         elif kind in seen and comment:
@@ -685,16 +694,15 @@ def substitute_github_refs(
     return text + ("\n\n" + "\n".join(missing) if missing else "") + "\n"
 
 
-def _gate_form(body: str, repo: str, *, comments: bool = True) -> tuple[str, GateLines, dict[str, frozenset[str]]]:
+def _gate_form(body: str, repo: str) -> tuple[str, GateLines, dict[str, frozenset[str]]]:
     """A body's text without its gate lines, the gates the feeder reads, and the gate ids that are not refs.
 
-    Earlier publishes appended a gate line instead of rewriting one inside HTML, and dropped
-    the comment after a gate line they rewrote. `comments=False` drops those comments too.
+    Earlier publishes appended a gate line instead of rewriting one inside HTML.
     """
     lines = _lines(body)
     dropped: set[int] = set()
     for index, _match, comment in _top_level_gate_lines(lines):
-        if comment and comments:
+        if comment:
             lines[index] = comment
         else:
             dropped.add(index)
@@ -705,9 +713,13 @@ def _gate_form(body: str, repo: str, *, comments: bool = True) -> tuple[str, Gat
     return text, parse_gate_lines(body, repo), {kind: frozenset(ids) for kind, ids in others.items() if ids}
 
 
-def _matches_activated(body: str, stored: str, repo: str) -> bool:
+def _matches_activated(
+    draft: DraftTicket, dependencies: Iterable[Ref], conflicts: Iterable[Ref], key: str, stored: str
+) -> bool:
+    repo = draft.ticket.repo
     form = _gate_form(stored, repo)
-    return form in (_gate_form(body, repo), _gate_form(body, repo, comments=False))
+    bodies = (_resolved_body(draft, dependencies, conflicts, key, comments=comments) for comments in (True, False))
+    return any(form == _gate_form(body, repo) for body in bodies)
 
 
 def _topological(drafts: Sequence[DraftTicket]) -> list[DraftTicket]:
@@ -747,7 +759,9 @@ def _gate_refs(
     return tuple(sorted(dependencies, key=Ref.sort_key)), tuple(sorted(conflicts, key=Ref.sort_key))
 
 
-def _resolved_body(draft: DraftTicket, dependencies: Iterable[Ref], conflicts: Iterable[Ref], key: str) -> str:
+def _resolved_body(
+    draft: DraftTicket, dependencies: Iterable[Ref], conflicts: Iterable[Ref], key: str, *, comments: bool = True
+) -> str:
     return substitute_github_refs(
         draft.body,
         draft.ticket.repo,
@@ -755,6 +769,7 @@ def _resolved_body(draft: DraftTicket, dependencies: Iterable[Ref], conflicts: I
         conflicts=conflicts,
         touches=draft.ticket.touches,
         key=key,
+        comments=comments,
     )
 
 
@@ -1190,7 +1205,7 @@ def _publish(
         body = _resolved_body(draft, dependencies, conflicts, keys[tid])
         entry = entries[tid]
         if entry.activated:
-            if not _matches_activated(body, created[tid].body, repo):
+            if not _matches_activated(draft, dependencies, conflicts, keys[tid], created[tid].body):
                 raise halt(tid, "activated ticket body differs from resolved draft")
             entries[tid] = replace(entry, dependencies=dependencies, conflicts=conflicts)
             continue
