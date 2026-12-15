@@ -1,4 +1,5 @@
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -136,3 +137,11 @@ def test_the_report_renders_counts_and_denominators():
     assert "5 rounds, 4 independent disputes, 0 unadjudicated" in text
     assert "current: false blocks 2/2, false approvals 0/2, abstentions 0/4" in text
     assert "measured: false blocks 0/2, false approvals 0/2, abstentions 1/4 (multi-step 1)" in text
+
+
+def test_no_live_code_reads_the_counterfactual():
+    root = Path(__file__).resolve().parents[1]
+    live = [p for d in ("lib", "bin") for p in (root / d).rglob("*") if p.is_file() and p.suffix in ("", ".py")]
+    readers = [p for p in live if "eval_proof_ownership" in p.read_text(encoding="utf-8", errors="ignore")]
+
+    assert readers == []

@@ -1,12 +1,3 @@
-"""Replay QA-ownership disputes with a computed-style measurement standing in for QA coverage.
-
-An offline counterfactual: no live verdict, gate or reviewer authority reads it.
-Each dispute is a review criterion that the QA coverage gate blocked because no
-QA lane owns it. The `measured` policy lets a revision-bound computed-style
-receipt cover that criterion. Independent rulings, never approval rates, decide
-which verdicts were right.
-"""
-
 from __future__ import annotations
 
 from collections import Counter
