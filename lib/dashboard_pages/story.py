@@ -165,6 +165,24 @@ STORY_HOLD = {
     },
 }
 
+STORY_CONTEXT = {
+    "title": "Project context",
+    "loading": "Reading project context…",
+    "unavailable": "Project context is unavailable: this snapshot does not record it for this ticket.",
+    "noJobs": "No job of this ticket has recorded project context.",
+    "none": "No project context was supplied to this job.",
+    "jobUnavailable": {
+        "not-recorded": "This job's project context was not recorded.",
+        "unreadable": "This job's project context could not be read.",
+    },
+    "reasons": {
+        "required-policy": "required project policy",
+        "retrieved": "retrieved for this task",
+        "trusted-fallback": "trusted fallback",
+        "other": "other",
+    },
+}
+
 _CORE_DETAIL = {"VERBS": VERBS, "HB": HEARTBEAT_TONE, "TRACKERS": TRACKER_NAMES, "KINDS": TICKET_KINDS,
                 "LIVEKINDS": LIVE_KINDS, "RECORDFLAGS": RECORD_FLAGS, "ROWFROMTICKET": ROW_FROM_TICKET,
                 "PANELS": PANELS, "ENDTINT": END_TINT, "HOW": HOW, "ENDPHASES": END_PHASES, "PHONE": PHONE,
@@ -179,7 +197,7 @@ CSS = read_asset("css/story.css") + read_asset("css/ticket_band.css") + read_ass
     "css/qa_lane_checkpoints.css")
 SCRIPT = read_asset("js/story.js").replace("__STORY__", json.dumps({
     "tiles": STORY_TILES, "unread": STORY_UNREAD, "stoppedReason": STOPPED_BY_APPROVER,
-    "hold": STORY_HOLD, "steerLines": STEER_LINES,
+    "hold": STORY_HOLD, "steerLines": STEER_LINES, "context": STORY_CONTEXT,
     "actionLabels": {name: spec.label for name, spec in ACTIONS.items()},
 })) + read_asset("js/ticket_band.js").replace("__BAND__", json.dumps({"lane": LANE, "then": BAND_THEN})) + read_asset(
     "js/ticket_view.js") + read_asset("js/live_thread.js") + read_asset("js/run_rail.js") + read_asset(

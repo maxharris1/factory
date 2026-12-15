@@ -101,7 +101,7 @@ def test_the_state_line_reads_the_state_journey_ci_next_qa_and_cost_with_no_tint
     snapshot["ticket_records"][RUNNING]["qa"] = [{"result": "PASS"}]
     line = _state(_run(tmp_path, snapshot, _query(RUNNING))["html"]["storyview"])
     assert line == [("Review, round 2 of 3", set()), ("journey 1h 23m", set()), ("CI 1 passed", set()),
-                    ("what can happen next 2 steps to ship", set()), ("QA passed", set()),
+                    ("what can happen next 2 steps to ship", set()), ("project context 4 jobs", set()), ("QA passed", set()),
                     ("cost so far $3.10", set())]
 
 
@@ -119,7 +119,7 @@ def test_a_wait_on_a_person_tints_the_sentence_and_a_ticket_with_no_qa_run_says_
     line = _state(_run(tmp_path, _fixture(tmp_path), _query(RECORD["idle"]))["html"]["storyview"])
     assert line[0] == ("Waiting on you: question", {"tb-wait"})
     assert ("QA not run yet", set()) in line
-    assert [cls for _, cls in line[1:]] == [set()] * 5
+    assert [cls for _, cls in line[1:]] == [set()] * 6
 
 
 @needs_node
@@ -133,7 +133,8 @@ def test_a_qa_run_with_no_result_yet_reads_its_state(tmp_path: Path) -> None:
 def test_a_shipped_ticket_reads_its_whole_journey_and_nothing_next(tmp_path: Path) -> None:
     line = _state(_run(tmp_path, _fixture(tmp_path), _query(SHIPPED))["html"]["storyview"])
     assert line == [("Merged", set()), ("journey 1h 30m", set()), ("CI no CI", set()),
-                    ("what can happen next shipped", set()), ("QA not run yet", set()),
+                    ("what can happen next shipped", set()), ("project context unavailable", set()),
+                    ("QA not run yet", set()),
                     ("cost so far no reading", set())]
 
 
@@ -162,7 +163,7 @@ def test_the_live_journey_opens_a_ticket_with_no_jobs_and_checks_no_runs_yet(tmp
     assert "browser-events.json" in _mission_control_step("Proof")
 
 
-SECTIONS = ("journey", "checks", "next")
+SECTIONS = ("journey", "checks", "next", "context")
 
 
 def _sections(tmp_path: Path, clicks: list[str], poll: bool = False) -> dict:
@@ -174,7 +175,7 @@ def _sections(tmp_path: Path, clicks: list[str], poll: bool = False) -> dict:
                               band))
     shown = re.findall(r'<section class="jd-panel[^"]*" data-sec="(\w+)"[^>]*?( hidden)?>', band)
     return {"toggles": toggles, "open": [sec for sec, hidden in shown if not hidden],
-            "in_band": [sec for sec, _ in shown], "outside": re.findall(r'data-sec="(journey|checks|next)"', rest)}
+            "in_band": [sec for sec, _ in shown], "outside": re.findall(r'data-sec="(journey|checks|next|context)"', rest)}
 
 
 @needs_node
@@ -191,7 +192,7 @@ def test_opening_a_section_closes_the_other_and_a_second_click_closes_it(tmp_pat
     assert _sections(tmp_path / "one", ["journey"])["open"] == ["journey"]
     seen = _sections(tmp_path / "two", ["journey", "checks"])
     assert seen["open"] == ["checks"]
-    assert seen["toggles"] == {"journey": "false", "checks": "true", "next": "false"}
+    assert seen["toggles"] == {"journey": "false", "checks": "true", "next": "false", "context": "false"}
     assert _sections(tmp_path / "again", ["next", "next"])["open"] == []
 
 
