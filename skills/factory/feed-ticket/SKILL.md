@@ -89,13 +89,14 @@ Select the relevant board or crop for each state. Prefer a versioned local image
 ### Assign proof before filing
 
 - **QA self-containment rule**. `qa:` binds all Features, `qa(id):` a subset. Start the bullet with the tag. A lane judges its journey by this pass test. Include fixture, action, expected result and evidence even when run alone. Never rely on "same as above". With blocking QA, explicitly cover UI-observable criteria. Check that the journey reaches the state. A missing fixture belongs in a prerequisite or the same slice.
+- **One claim per requirement**. When a ticket mixes visible and nonvisual work or may split, end each criterion with `(req: <id>, proof: <id>)`. A visible requirement's `qa(<journey>):` criterion and its supporting browser test share the `req` with distinct `proof` IDs. A nonvisual requirement keeps its own `req` on a review criterion. Each split part copies the tags it owns, and the planner refuses a split that drops one. A ticket that cannot split needs no tags. See the mixed example below.
 - Other builder criteria should be observable outcomes backed by independent tests, measurements or inspection. Avoid imperatives that accidentally assign operator work.
 - Put `ops:` first for operator actions. An ops-only ticket fails intake with no-criteria. Untagged auto-ops triggers include leading Manually, By hand, Install/Restart/Reboot/Rotate the, "on the box", or Max / the operator followed by runs, installs, restarts, sets, rotates or deploys. Explicit qa: takes precedence over auto-ops.
 - SF-5 excludes other PRs' state, PR #N, pull request #N and /pull/N from criteria. Use dependency headers for order.
 
 ## Phase 4. Validate and file
 
-1. Run the target revision's parse_intake and parse_gate_lines where available. Check warnings, criteria owners, path set, route, journey resolution and design readability. Inspect the rendered handoff for high-risk cases. Without tooling, state what remains unchecked.
+1. Run the target revision's `orch check-ticket --repo <owner/repo> --draft ticket.md --checkout <path> --handoffs`, else parse_intake and parse_gate_lines where available. Check warnings, criteria owners, path set, route, journey resolution and design readability. Each `qa-gate-uncovered` warning quotes a visible criterion missing from the QA map: tag it or resolve its evidence before filing. A brief correction settles only the evidence it names. Keep a reproducible code defect as its own criterion. Inspect the rendered handoff for high-risk cases. Without tooling, state what remains unchecked.
 2. For a batch, validate the graph with provisional IDs offline. File in topological order, substitute real IDs and revalidate before signaling. Read back the stored body, edges and intake signal. If interrupted, reconcile by stable key and existing tracker ID before retrying. Check for duplicates.
 3. GitHub uses the configured intake label (default factory:ready) from a trusted account. For an authorized single ticket use `env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh issue create --repo <owner/repo> --title "..." --body-file ticket.md --label factory:ready` with the project's actual label. For a batch, stage without the label until dependencies validate.
 4. Linear uses the configured linear_state, trusted actor, linear_assignees when set and native blocks relations. Do not mirror issues into GitHub. Without tracker access, deliver validated drafts and the remaining checks.
@@ -122,6 +123,28 @@ Match the board's hierarchy with existing tokens. The outer canvas and sample da
 ## Acceptance criteria
 - qa(dashboard-qa-lane): At 390x844, sign in and open ticket #7 lane 1 replay. Scroll the narration. Text moves while the frame and scrubber stay visible and stationary. Save before/after screenshots and scroll positions.
 - qa(dashboard-qa-lane): At 390x844 on ticket #7's signed-in lane 1 replay, both key-step controls measure at least 44 CSS px tall. Record both heights.
+
+## Out of scope
+- Checkpoint layout and desktop redesign.
+```
+
+## Example: a mixed ticket that may split
+
+```markdown
+Risk: low
+Plan first: yes
+Depends on: none
+Touches: lib/dashboard_static/css/qa_lane.css, tests/test_dashboard_qa_lane_phone.py, lib/qa_run_detail.py, tests/test_qa_run_detail.py
+Features: dashboard-qa-lane
+
+## Goal
+An operator can use the lane replay on a phone, and a lane without frames still opens.
+
+## Acceptance criteria
+- qa(dashboard-qa-lane): At 390x844, sign in and open ticket #7 lane 1 replay. Scroll the narration. The frame and scrubber stay visible and stationary. Save before/after screenshots and scroll positions. (req: phone-scroll, proof: live-scroll)
+- qa(dashboard-qa-lane): At 390x844 on ticket #7's signed-in lane 1 replay, both key-step controls measure at least 44 CSS px tall. Record both heights. (req: tap-size, proof: live-size)
+- review: `tests/test_dashboard_qa_lane_phone.py` measures the same two key-step controls at 390x844 and fails below 44 CSS px. (req: tap-size, proof: browser-size)
+- The run detail for a lane with no recorded frames returns an empty frame list instead of raising. (req: no-frames, proof: unit-no-frames)
 
 ## Out of scope
 - Checkpoint layout and desktop redesign.
