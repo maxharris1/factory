@@ -146,14 +146,20 @@ def plan(
     budget_bytes: int | None,
 ) -> Plan:
     """What one push removes from the PC and sends to it. An empty `all_ids`
-    (no qa_runs rows read) names nothing, and a Held run is never named."""
+    (no qa_runs rows read) names nothing, and a Held run is never named. A
+    pruned run whose copy on the PC is not its notice leaves before any send,
+    so a deadline that stops the sends cannot leave its old files live."""
     local = {run.run_id: run.local for run in runs}
     remove = [
         run_id
         for run_id in pc
         if _nameable(run_id)
         and not isinstance(local.get(run_id), Held)
-        and ((all_ids and run_id not in all_ids) or isinstance(local.get(run_id), Gone))
+        and (
+            (all_ids and run_id not in all_ids)
+            or isinstance(ready := local.get(run_id), Gone)
+            or (isinstance(ready, Ready) and ready.pruned and sent.get(run_id) != ready.mark)
+        )
     ]
     newest_first = sorted(runs, key=lambda run: (run.started_at, run.rowid), reverse=True)
     sends = [
@@ -174,7 +180,7 @@ def plan(
                 break
             if run.evictable and isinstance(run.local, Ready) and run.run_id in size and _nameable(run.run_id):
                 total -= size.pop(run.run_id)
-                if run.run_id in pc:
+                if run.run_id in pc and run.run_id not in remove:
                     remove.append(run.run_id)
                 if run.run_id in sends:
                     sends.remove(run.run_id)
