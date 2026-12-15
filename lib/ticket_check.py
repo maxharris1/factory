@@ -286,8 +286,9 @@ _UI_DISPLAY_VERB = re.compile(
     r"wraps?|truncat(?:es?|ed)|clips?|clipped|overlaps?|overflows?|center(?:s|ed)?|pins?|pinned|unchanged)\b",
     re.IGNORECASE,
 )
-_DATA_SUBJECT_BEFORE_VERB = re.compile(
-    r"\b(?:logs?|records?|entry|entries|payloads?|responses?|json|output|stdout|stderr|events?|traces?)\s+$",
+_DATA_ASSERTION = re.compile(
+    r"\b(?:logs?|records?|payloads?|responses?|json|output|stdout|stderr|events?|traces?)(?:\s+entr(?:y|ies))?\s+"
+    rf"{_UI_DISPLAY_VERB.pattern}.*?(?=[.;!?](?:\s|$)|,\s+(?:and|but|while|then)\b|$)",
     re.IGNORECASE,
 )
 _UI_LABEL_NOUN = (
@@ -1187,13 +1188,11 @@ def _ui_evidence(text: str) -> str | None:
     for pattern in (_UI_VIEWPORT_LAYOUT, _UI_INTERACTION, _UI_VISUAL_STATE, _UI_COLOUR):
         if match := pattern.search(plain):
             return match.group(0)
-    widget = _UI_WIDGET.search(plain)
-    verb = next(
-        (m for m in _UI_DISPLAY_VERB.finditer(plain) if not _DATA_SUBJECT_BEFORE_VERB.search(plain, 0, m.start())),
-        None,
-    )
+    shown = _DATA_ASSERTION.sub(" ", plain)
+    widget = _UI_WIDGET.search(shown)
+    verb = _UI_DISPLAY_VERB.search(shown)
     if widget and verb:
-        return plain[min(widget.start(), verb.start()):max(widget.end(), verb.end())]
+        return shown[min(widget.start(), verb.start()):max(widget.end(), verb.end())]
     metric = _ui_metric(plain)
     if metric is None:
         return None

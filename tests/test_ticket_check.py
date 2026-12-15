@@ -2356,3 +2356,30 @@ def test_omitted_visible_checks_stay_advisory_in_json_and_text_output() -> None:
     assert '[qa-gate-uncovered] (Acceptance criteria) `ac-2`: UI-observable criterion ("line is cyan")' in text
     assert '[qa-gate-uncovered] (Acceptance criteria) `ac-3`: UI-observable criterion ("420px")' in text
     assert "defects (0): none" in text
+
+
+def test_log_assertion_and_visible_history_entry_flag_only_the_visible_check() -> None:
+    from lib.commands.config import _format_ticket_preview
+
+    draft = ISSUE_5405_DRAFT.replace(
+        "- ac-3: Signed out",
+        "- ac-2: The log record shows which buttons are hidden for each row.\n"
+        "- ac-3: qa(dashboard-ticket-run): Signed out",
+    ).replace(
+        "\n\n## Out of scope",
+        "\n- ac-4: In the history panel, each entry shows a Retry button.\n\n## Out of scope",
+    )
+    res = _assert_parser_parity(draft, factory=_blocking_factory(), feature_ids=_MIXED_UI_FEATURES)
+
+    assert [(c.id, c.qa_gate_status) for c in res.criteria] == [
+        ("ac-1", "covered"),
+        ("ac-2", "not-applicable"),
+        ("ac-3", "covered"),
+        ("ac-4", "uncovered"),
+    ]
+    payload = json.loads(json.dumps(res.to_dict()))
+    assert payload["proof_assignments"]["uncovered"] == ["ac-4"]
+    assert [w["value"] for w in payload["warnings"] if w["code"] == "qa-gate-uncovered"] == ["ac-4"]
+    text = _format_ticket_preview(res)
+    assert '`ac-4`: UI-observable criterion ("shows a Retry button")' in text
+    assert "`ac-2`" not in text
