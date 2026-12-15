@@ -15,11 +15,11 @@ from lib.eval_prompt_cost import ProviderUsage
 from lib.experiment_shadow import ModelDescriptor
 from lib.experiment_spec import AssignmentSubject, assign_experiment, parse_experiment_spec
 from lib.reviewer_trial import Assessment, ReviewAdapter
-from scripts import reviewer_pilot as cli
+from scripts import reviewer_pilot as cli, route_trial_report
 from scripts.route_trial_report import parse_spec
 from tests.test_experiment_spec import _valid_mapping
 from tests.test_review_cohort import PROJECT, recorded as recorded
-from tests.test_route_trial_report import _pin, _spec
+from tests.test_route_trial_report import B, DAY, _pin, _spec, _unit
 
 
 @pytest.fixture
@@ -199,7 +199,17 @@ def _run(inputs, capsys, *adapters, flags=("--launch", "--spare-capacity")):
     return json.loads(capsys.readouterr().out)
 
 
-def test_seeded_run_reserves_before_review_and_replay_cannot_spend_twice(tmp_path, inputs, capsys, monkeypatch):
+@pytest.fixture
+def no_delivery(monkeypatch):
+    from lib.github_actions import GitHubReviewActions
+    from lib.queue import SQLiteJobQueue
+
+    for owner, method in ((GitHubReviewActions, "post_issue_comment"), (GitHubReviewActions, "merge"),
+                          (SQLiteJobQueue, "enqueue")):
+        monkeypatch.setattr(owner, method, lambda *a, **kw: pytest.fail("unexpected delivery"))
+
+
+def test_seeded_run_reserves_before_review_and_replay_cannot_spend_twice(tmp_path, inputs, capsys, no_delivery):
     assert cli.main(inputs) == 0
     preview = json.loads(capsys.readouterr().out)
     selected, = [row for row in preview["cases"] if row["action"] == "would-run"]
@@ -210,12 +220,6 @@ def test_seeded_run_reserves_before_review_and_replay_cannot_spend_twice(tmp_pat
         calls.append((_events(tmp_path)[-1], hashlib.sha256(request.payload.encode()).hexdigest()))
         return Assessment(request.model_id, "block", cost_usd=0.12, usage=ProviderUsage(100, 20, 10))
 
-    from lib.github_actions import GitHubReviewActions
-    from lib.queue import SQLiteJobQueue
-
-    for owner, method in ((GitHubReviewActions, "post_issue_comment"), (GitHubReviewActions, "merge"),
-                          (SQLiteJobQueue, "enqueue")):
-        monkeypatch.setattr(owner, method, lambda *a, **kw: pytest.fail("unexpected delivery"))
     result = _run(inputs, capsys, _adapter(review))
     assert result["skips"] == {"not_sampled": 1, "sibling-allocation": 1}
     assert result["spent_usd"] == 0.12 and result["completed"] == 1
@@ -414,3 +418,207 @@ def test_capacity_is_checked_per_case_and_sample_limit_survives_restart(tmp_path
     assert first["skips"]["no_spare_capacity"] == 1 and first["completed"] == 1
     again = _run(inputs, capsys, worker)
     assert again["skips"]["budget_exhausted:max_shadow_samples"] == 1 and again["completed"] == 1
+
+
+def _production(spec, tickets):
+    rows, post_ship, judgments = [], [], []
+    shadow = spec["shadow_experiment"]
+    for ticket, route in tickets.items():
+        assignment, review = _unit(route, ticket)["rows"]
+        assignment.update(project=PROJECT, model_version="m1", prompt_version="p1")
+        review.update(project=PROJECT)
+        post_ship.append(dict(project=PROJECT, work_key=ticket, source=review.pop("post_ship_source"),
+                              shipped_at=review.pop("shipped_at")))
+        rows.extend((assignment, review))
+        key = "\x1f".join([shadow["experiment_id"], shadow["sample_rule"]["salt"], f"{PROJECT}#{ticket}"])
+        judgments.append(dict(case_id=hashlib.sha256(key.encode()).hexdigest(), family="xai", blinded=True,
+                              verdict="approve", disposition="correct", material_miss=False))
+    return {"rows": rows, "post_ship": post_ship}, judgments
+
+
+def _export(tmp_path, inputs, capsys, outcomes, judgments, name="decision"):
+    source, labels, output = tmp_path / "outcomes.json", tmp_path / "judgments.jsonl", tmp_path / name
+    source.write_text(json.dumps(outcomes))
+    labels.write_text("".join(json.dumps(row) + "\n" for row in judgments))
+    assert cli.main(["export", *inputs, "--outcomes", str(source), "--judgments", str(labels),
+                     "--output", str(output)]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert "verdict" not in str(summary) and "work_key" not in str(summary)
+    return json.loads((output / "spec.json").read_bytes()), json.loads((output / "evidence.json").read_bytes())
+
+
+@pytest.fixture
+def paired(tmp_path, spec, inputs, capsys, monkeypatch):
+    with closing(sqlite3.connect(tmp_path / "snapshot.db")) as db, db:
+        db.execute("UPDATE job_exposure SET harness='claude' WHERE job_id='9-review-1'")
+    _pin_pair(tmp_path, inputs, spec, capsys)
+
+    def review(request):
+        return Assessment(request.model_id, "approve" if request.model_id == "gpt-5" else "block", cost_usd=0.1)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reviewer_pilot.time, "time", lambda: B)
+        assert _run(inputs, capsys, _adapter(review), _adapter(review, "codex"))["completed"] == 2
+    return _production(spec, {"8": "codex/gpt-5", "9": "claude/claude-opus-4-6"})
+
+
+def test_export_joins_sampled_agreements_disposition_and_mature_delivery(tmp_path, inputs, paired, capsys):
+    outcomes, judgments = paired
+    spec, evidence = _export(tmp_path, inputs, capsys, outcomes, judgments)
+    assert spec == json.loads((tmp_path / "pilot/plan.json").read_bytes())["spec"]
+    assert evidence["coverage"] == {
+        "disagreements": {"required": 1, "judged": 1}, "agreements": {"required": 1, "judged": 1},
+    }
+    assert {j["case_id"]: j["work_key"] for j in evidence["judgments"]} == {
+        judgments[0]["case_id"]: "8", judgments[1]["case_id"]: "9",
+    }
+    assert all(j["disposition"] == "correct" and not j["material_miss"] for j in evidence["judgments"])
+    assert {r["builder_family"] for r in evidence["intake"]} == {"google"}
+    report = route_trial_report.build(spec, evidence)
+    assert report["rehearsal"]["complete"] == 2
+    assert all(u["verified"] for u in report["units"])
+    assert report["identical_case"]["pairs"] == 2
+    assert report["identical_case"]["effect"] == -0.5
+    spec, partial = _export(tmp_path, inputs, capsys, outcomes, judgments[:1], "partial")
+    assert partial["coverage"]["agreements"] == {"required": 1, "judged": 0}
+    assert "missing-evidence:independent_judgment" in route_trial_report.build(spec, partial)["reasons"]
+    judgments[0].update(verdict="block", disposition="false-approval", material_miss=True)
+    spec, missed = _export(tmp_path, inputs, capsys, outcomes, judgments, "missed")
+    assert route_trial_report.build(spec, missed)["reasons"] == ["material-miss:codex/gpt-5"]
+
+
+@pytest.mark.parametrize("change", [
+    {"family": "google"}, {"family": "openai"}, {"family": "anthropic"}, {"family": "unknown"},
+    {"blinded": False}, {"model": "gpt-5"}, {"reviewer_harness": "claude"}, {"disposition": "unadjudicated"},
+    {"material_miss": "false"},
+])
+def test_export_refuses_conflicted_or_unblinded_judgments(tmp_path, inputs, paired, capsys, change):
+    outcomes, judgments = paired
+    judgments[0].update(change)
+    with pytest.raises(SystemExit):
+        _export(tmp_path, inputs, capsys, outcomes, judgments)
+    assert "judgment" in capsys.readouterr().err
+    assert not (tmp_path / "decision").exists()
+
+
+@pytest.mark.parametrize("scenario,reason", [
+    ("shadow-only", "missing-evidence:intake"), ("calibration", "missing-evidence:intake"),
+    ("immature", "immature-follow-up:codex/gpt-5"),
+    ("underpowered", "insufficient-independent-units:codex/gpt-5"),
+])
+def test_report_reads_export_and_withholds(tmp_path, inputs, paired, capsys, scenario, reason):
+    outcomes, judgments = paired
+    if scenario == "shadow-only":
+        for row in outcomes["rows"]:
+            del row["assigned_route"]
+    elif scenario == "calibration":
+        controls = tmp_path / "controls.json"
+        controls.write_text(json.dumps([{"repo": PROJECT, "ticket_id": i} for i in ("8", "9")]))
+        inputs = [*inputs[:-1], str(tmp_path / "control-pilot"), "--calibration", str(controls)]
+        assert cli.main(inputs) == 0
+        assert json.loads(capsys.readouterr().out)["eligible"] == 0
+    elif scenario == "immature":
+        outcomes["post_ship"][0].update(shipped_at=B + 59 * DAY, mature=True, observed_seconds=30 * DAY)
+    _, evidence = _export(tmp_path, inputs, capsys, outcomes, judgments)
+    if scenario == "calibration":
+        assert not any(evidence[k] for k in ("rows", "intake", "judgments", "post_ship"))
+        excluded = {row["case_id"]: row["reason"] for row in evidence["excluded"]}
+        assert all(excluded[j["case_id"]] == "calibration" for j in judgments)
+    script = Path(__file__).resolve().parents[1] / "scripts/route_trial_report.py"
+    report = json.loads(subprocess.check_output([
+        sys.executable, script, "--spec", tmp_path / "decision/spec.json",
+        "--evidence", tmp_path / "decision/evidence.json", "--json",
+    ]))
+    if scenario == "shadow-only":
+        assert report["identical_case"]["pairs"] == 2
+    assert report["identical_case"]["changes_mix"] is False
+    assert report["recommendation"] == "withhold" and reason in report["reasons"]
+    assert report["applied"] is False and report["simulation"] is None
+    print(scenario, report["recommendation"], reason, "applied", report["applied"])
+
+
+def test_export_only_qualifying_production_can_propose_a_mix(tmp_path, spec, inputs, capsys, monkeypatch):
+    from tests.test_eval_review_inputs import _candidate
+
+    tickets = {str(i): "codex/gpt-5" if i < 30 else "claude/claude-opus-4-6" for i in range(60)}
+    candidates = {f"{PROJECT}#{i}": _candidate(i, opted_in=True) for i in tickets}
+    primaries = {f"{PROJECT}#{i}": route.split("/")[0] for i, route in tickets.items()}
+    monkeypatch.setattr(reviewer_pilot.review_cohort, "_resolve", lambda *args: candidates.copy())
+    monkeypatch.setattr(reviewer_pilot, "_primaries", lambda *args: primaries)
+    _preview(tmp_path, spec).pin(tmp_path / "pilot")
+    outcomes, judgments = _production(spec, tickets)
+    for row in outcomes["rows"]:
+        if row["status"] == "complete" and int(row["work_key"]) < 15:
+            row["status"] = "failed"
+    outcomes["post_ship"] = outcomes["post_ship"][15:]
+    pins, evidence = _export(tmp_path, inputs, capsys, outcomes, judgments)
+    report = route_trial_report.build(pins, evidence)
+    assert report["recommendation"] == "propose-mix", report["reasons"]
+    assert report["applied"] is False and report["rehearsal"]["complete"] == 60
+
+
+def test_export_replay_is_private_and_inert(tmp_path, inputs, paired, capsys, no_worker_calls, no_delivery):
+    def snapshot():
+        config = Path(__file__).resolve().parents[1] / "config"
+        return {p: p.read_bytes() for root in (config, tmp_path) for p in root.rglob("*") if p.is_file()}
+
+    first = _export(tmp_path, inputs, capsys, *paired)
+    before = snapshot()
+    second = _export(tmp_path, inputs, capsys, *paired, "again")
+    after = snapshot()
+    assert {p: after[p] for p in before} == before
+    assert after.keys() - before.keys() == {tmp_path / "again" / f for f in ("spec.json", "evidence.json")}
+    for path in after.keys() - before.keys():
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert after[path] == before[tmp_path / "decision" / path.name]
+    assert stat.S_IMODE((tmp_path / "again").stat().st_mode) == 0o700
+    report = route_trial_report.build(*second)
+    assert route_trial_report.build(*first) == report
+    assert report["applied"] is False
+
+
+def test_export_uses_pinned_seed_and_filters_unrelated_work(tmp_path, inputs, spec, paired, capsys):
+    outcomes, judgments = paired
+    outcomes["rows"][1]["first_review_verdict"] = "revise"
+    judgments[0].update(disposition="false-block")
+    extra, labels = _production(spec, {"7": "codex/gpt-5", "99": "codex/gpt-5"})
+    outcomes["rows"] = list(reversed(outcomes["rows"])) + extra["rows"]
+    outcomes["post_ship"] = {"records": outcomes["post_ship"] + extra["post_ship"]}
+    pins, evidence = _export(tmp_path, inputs, capsys, outcomes, judgments + labels)
+    assert evidence["coverage"]["agreements"] == {"required": 1, "judged": 1}
+    assert evidence["required_judgments"] == [judgments[1]["case_id"]]
+    assert {j["case_id"] for j in labels} <= {row["case_id"] for row in evidence["excluded"]}
+    assert all({r["work_key"] for r in evidence[k]} == {"8", "9"} for k in ("rows", "judgments", "post_ship"))
+    assert route_trial_report.build(pins, evidence)["rehearsal"]["complete"] == 2
+
+
+def test_export_refuses_changed_plan_or_mismatched_pair(tmp_path, inputs, paired, capsys):
+    path = tmp_path / "pilot/plan.json"
+    original = path.read_bytes()
+    path.write_text("{}")
+    with pytest.raises(SystemExit):
+        _export(tmp_path, inputs, capsys, *paired)
+    assert "plan changed" in capsys.readouterr().err
+    path.write_bytes(original)
+    ledger = tmp_path / "pilot/ledger.jsonl"
+    events = _events(tmp_path)
+    events[-1]["record"]["input_sha256"] = "0" * 64
+    ledger.write_text("".join(json.dumps(e, sort_keys=True, separators=(",", ":")) + "\n" for e in events))
+    with pytest.raises(SystemExit):
+        _export(tmp_path, inputs, capsys, *paired)
+    assert "pinned case" in capsys.readouterr().err
+    assert not (tmp_path / "decision").exists()
+
+
+def test_export_never_relabels_unpinned_production_as_pinned(tmp_path, inputs, paired, capsys):
+    outcomes, judgments = paired
+    outcomes["rows"][0]["model_version"] = "old"
+    del outcomes["rows"][2]["prompt_version"]
+    report = route_trial_report.build(*_export(tmp_path, inputs, capsys, outcomes, judgments))
+    assert report["recommendation"] == "withhold"
+    assert report["rehearsal"]["units"] == 0
+    assert len(report["separate_comparisons"]) == 2
+    outcomes["rows"][1]["model_version"] = "m1"
+    with pytest.raises(SystemExit):
+        _export(tmp_path, inputs, capsys, outcomes, judgments, "ambiguous")
+    assert "conflicting" in capsys.readouterr().err
