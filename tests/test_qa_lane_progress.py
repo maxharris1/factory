@@ -4,6 +4,7 @@ import dataclasses
 import errno
 import json
 import math
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn
@@ -1272,7 +1273,9 @@ def _observer_lab(tmp_path: Path, runner: str, replay_root: Path, observer: str)
         lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(no_bot_dir)}
     elif observer == "unset":
         lab.worker.environ = {}
-    elif observer == "private":
+    elif observer in ("private", "private-ancestor"):
+        if observer == "private-ancestor":
+            replay_root.parent.chmod(0o700)
         lab.worker.environ = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
     return lab
 
@@ -1332,6 +1335,9 @@ def test_worker_unobservable_checkpoint_is_not_silence(
     lab = _observer_lab(tmp_path / observer, runner, replay_root, observer)
     _timed_out_with_checkpoint(lab, runner, checkpoint=True)
     _assert_unavailable(lab, replay_root)
+    assert lane_telemetry(lab) == []
+    assert not Path(_REFUSED_ROOT).exists()
+    assert not any(replay_root.parent.glob("replay-without-bot-dir/*"))
 
 
 def _assert_unavailable(lab: Lab, replay_root: Path) -> None:
@@ -1381,7 +1387,10 @@ def _fail_collection(lab: Lab, runner: str, replay_root: Path, monkeypatch: pyte
 
 
 _collectors = pytest.mark.parametrize(
-    "runner,mode", [("cursor-cloud", "enabled"), ("claude-cloud", "enabled"), ("claude-cloud", "private")]
+    "runner,mode", [
+        ("cursor-cloud", "enabled"), ("claude-cloud", "enabled"), ("claude-cloud", "private"),
+        ("claude-cloud", "private-ancestor"),
+    ]
 )
 
 
@@ -1469,8 +1478,9 @@ def test_worker_collection_failure_preserves_prior_progress(
 
 
 @pytest.mark.parametrize("runner", ["claude-cloud", "cursor-cloud"])
-def test_worker_private_progress_only(tmp_path: Path, replay_root: Path, runner: str) -> None:
-    lab = _observer_lab(tmp_path, runner, replay_root, "private")
+@pytest.mark.parametrize("mode", ["private", "private-ancestor"])
+def test_worker_private_progress_only(tmp_path: Path, replay_root: Path, runner: str, mode: str) -> None:
+    lab = _observer_lab(tmp_path, runner, replay_root, mode)
     _timed_out_with_checkpoint(lab, runner, checkpoint=True)
     if runner == "cursor-cloud":
         assert lab.fakes[runner].activity.calls == 0
@@ -1483,7 +1493,8 @@ def test_worker_private_progress_only(tmp_path: Path, replay_root: Path, runner:
         assert saved.reached is Milestone.CHECKPOINT
         assert _offline_report(lab)[0].stage_counts == {"checkpoint-without-bundle": 1}
     assert lane_telemetry(lab) == []
-    assert not any(path.is_file() and path.stat().st_size for path in replay_root.rglob("*"))
+    assert [path.relative_to(replay_root) for path in replay_root.rglob("*")] == [Path("qa")]
+    assert stat.S_IMODE((replay_root / "qa").stat().st_mode) == 0o750
 
 
 @pytest.mark.parametrize(
