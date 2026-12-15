@@ -1214,6 +1214,32 @@ def test_f1_job_crossing_cutoff_keeps_pending_assignment_and_marks_amounts_incom
     assert direct.overall.costs.known_tokens == 2500
 
 
+@pytest.mark.parametrize(
+    "ticket,state", [("1", "done"), ("3", "done"), ("3", "running")], ids=["shipped", "unshipped", "live"]
+)
+def test_snapshot_counts_crossing_retry_without_route_exposure(tmp_path, ticket, state):
+    db_path = tmp_path / "retry.db"
+    cutoff, cutoff_iso = _make_snapshot_fixture(db_path)
+    start = BASE_TS + 60 if ticket == "1" else cutoff - 10
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            "INSERT INTO jobs VALUES (?, ?, ?, 'build', ?, ?, 'codex', 2, ?)",
+            (_job(4), REPO_A, ticket, state, start, _routing(builder="codex")),
+        )
+        db.execute(
+            "INSERT INTO job_telemetry (job_id, repo, started_at, finished_at) VALUES (?, ?, ?, ?)",
+            (_job(4), REPO_A, start, cutoff + 1 if state == "done" else None),
+        )
+
+    report = eval_route_outcomes.from_snapshot(db_path, projects=[REPO_A], cutoff=cutoff_iso)
+    unit = next(u for u in report.units if u.work_keys == (ticket,))
+    assert report.reconciliation.reconciled
+    assert unit.status == "pending"
+    assert unit.distinct_attempts == 2
+    assert unit.cost_usd is unit.tokens is unit.active_seconds is None
+    assert unit.cost_usd_missing == unit.tokens_missing == unit.active_seconds_missing == 1
+
+
 def test_f5_followup_respects_issue_created_date_and_does_not_infer_filing_from_repair(tmp_path):
     db_path = tmp_path / "f5_issue_date.db"
     cutoff, cutoff_iso = _make_snapshot_fixture(db_path, include_non_shipped=False)

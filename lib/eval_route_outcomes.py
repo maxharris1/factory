@@ -881,7 +881,7 @@ def _parse_row(
         known_tokens = None
         cost_estimated = False
         unknown_price = False
-        row_status = "pending"
+        row_status = "running"
         if shipped_at is not None and cutoff_ts is not None and shipped_at > cutoff_ts:
             shipped_at = None
             post_ship_source = None
@@ -2858,7 +2858,7 @@ def from_snapshot(
                     continue
                 route_state = traced_attempt.get("route", UNKNOWN)
                 crossed = bool(tel.get("crossed_cutoff"))
-                status = "pending" if crossed else ("failed" if jstate == "failed" else "complete")
+                status = "running" if crossed else ("failed" if jstate == "failed" else "complete")
                 started = tel.get("started_at") if tel.get("started_at") is not None else (jcreated or ticket_start)
                 finished = None if crossed else (tel.get("finished_at") if tel.get("finished_at") is not None else ship_ts)
                 if started is not None and finished is not None and finished < started:
@@ -3000,7 +3000,12 @@ def from_snapshot(
                 finished = None if finished_after_cutoff else raw_finished
                 if started is not None and finished is not None and finished < started:
                     finished = started
-                row_status = "failed" if (is_lost or (jstate == "failed" and not finished_after_cutoff)) else "pending"
+                if is_lost or (jstate == "failed" and not finished_after_cutoff):
+                    row_status = "failed"
+                elif tel.get("started_at") is not None and finished is None:
+                    row_status = "running"
+                else:
+                    row_status = "pending"
                 rows.append(
                     {
                         "event_id": f"{project}:{tid}:{jid}:{pos}",

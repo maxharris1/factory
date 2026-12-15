@@ -86,7 +86,8 @@ def boot(root: Path, env: dict[str, str], timeout: float):
         try:
             yield ready_url(process, timeout)
         finally:
-            with suppress(ProcessLookupError):
+            # macOS answers EPERM for a group whose only member is the exited, unreaped lane.
+            with suppress(ProcessLookupError, PermissionError):
                 os.killpg(process.pid, signal.SIGTERM)
                 with suppress(subprocess.TimeoutExpired):
                     process.wait(timeout=2)
@@ -347,8 +348,7 @@ def revision() -> str | None:
     return result.stdout.strip() or None
 
 
-def journey(browser: Chrome, url: str, live_job: str, size: tuple[int, int], out: Path) -> dict:
-    started = time.monotonic()
+def journey(browser: Chrome, url: str, live_job: str, size: tuple[int, int], out: Path, started: float) -> dict:
     browser.send("Page.navigate", url=f"{url}/session-drawer/")
     browser.click(by_text("a", "Open the Floor"), "Open the Floor")
     browser.wait(DASHBOARD_READY, "the Floor")
@@ -377,7 +377,7 @@ def journey(browser: Chrome, url: str, live_job: str, size: tuple[int, int], out
     }
 
 
-def verify(args: argparse.Namespace) -> dict:
+def verify(args: argparse.Namespace, started: float) -> dict:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise SetupError("invalid_timeout", "guards", "Timeout must be positive and finite")
     scratch = safe_path(args.scratch_dir) if args.scratch_dir else None
@@ -414,15 +414,16 @@ def verify(args: argparse.Namespace) -> dict:
         out.mkdir(parents=True, exist_ok=True)
         browser = stack.enter_context(chrome(binary, size, args.timeout))
         return {"ok": True, "stage": "journey", "url": url, **fixture,
-                **journey(browser, url, fixture["live_job"], size, out.resolve())}
+                **journey(browser, url, fixture["live_job"], size, out.resolve(), started)}
 
 
 def main() -> int:
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=(
         "Boot or adopt a scratch dashboard lane, pass the verify-factory doctor, sign in through the fixture and "
         "open ticket 7's failed QA run in headless Chromium. Prints one JSON observation."))
     parser.add_argument("--scratch-dir", type=Path, help="Fresh lane directory to keep after exit")
-    parser.add_argument("--adopt-url", help="HTTP loopback origin of a running scratch lane")
+    parser.add_argument("--adopt-url", help="HTTP loopback origin of a running scratch lane, left running after exit")
     parser.add_argument("--lane-dir", type=Path, help="Adopted lane root (defaults to QA_LANE_DIR)")
     parser.add_argument("--timeout", type=float, default=30, help="Seconds per setup step (default 30)")
     stop = parser.add_mutually_exclusive_group()
@@ -436,7 +437,7 @@ def main() -> int:
                          help="Chrome or Chromium binary (default: CHROME_BIN, PATH, then the Playwright cache)")
     args = parser.parse_args()
     try:
-        report = verify(args)
+        report = verify(args, started)
     except SetupError as exc:
         report = dict(ok=False, error_kind=exc.kind, stage=exc.stage, message=str(exc), exit_code=exc.exit_code)
     except (OSError, RuntimeError, OverflowError) as exc:

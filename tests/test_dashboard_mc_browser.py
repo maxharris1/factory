@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import concurrent.futures
 import functools
 import http.server
 import html
@@ -10,9 +11,11 @@ import json
 import os
 import re
 import socket
+import subprocess
 import threading
 import time
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -613,6 +616,70 @@ def test_signed_in_journey_observes_ticket_7_failed_qa_proof(tmp_path: Path) -> 
     url = urllib.parse.urlsplit(report["url"])
     with pytest.raises(ConnectionRefusedError):
         socket.create_connection((url.hostname, url.port), timeout=1)
+
+
+def _refused(url: str) -> bool:
+    parts = urllib.parse.urlsplit(url)
+    try:
+        socket.create_connection((parts.hostname, parts.port), timeout=1).close()
+    except ConnectionRefusedError:
+        return True
+    return False
+
+
+def _healthy(url: str) -> bool:
+    with urllib.request.urlopen(url.rstrip("/") + "/status.json", timeout=5) as response:
+        return response.status == 200 and "generated_at" in json.load(response)
+
+
+@pytest.fixture
+def prebooted_lane(tmp_path: Path):
+    process = boot(tmp_path)
+    try:
+        yield process, ready_url(process, timeout=60).rstrip("/"), tmp_path / "lane"
+    finally:
+        process.kill()
+        process.wait()
+
+
+def _journey(tmp_path: Path, *args) -> dict:
+    code, report = verifier.verify(*args, "--timeout", "120", timeout=480, TMPDIR=str(tmp_path))
+    print(json.dumps(report))
+    assert code == 0 and report["ok"] is True and report["stage"] == "journey"
+    assert (report["selected_scenario_id"], report["proof_scenario_id"]) == ("qa-2", "qa-2")
+    return report
+
+
+def test_fresh_roots_repeat_and_run_concurrently_cleaning_up_only_owned_processes(
+    tmp_path: Path, prebooted_lane
+) -> None:
+    foreign, foreign_url, _ = prebooted_lane
+    roots = [tmp_path / f"root-{n}" for n in range(3)]
+    started = time.monotonic()
+    first = _journey(tmp_path, "--scratch-dir", roots[0], "--out-dir", tmp_path / "out-0")
+    assert 0.5 * (time.monotonic() - started) < first["time_to_first_proof_seconds"] < time.monotonic() - started
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        reports = [first, *pool.map(
+            lambda n: _journey(tmp_path, "--scratch-dir", roots[n], "--out-dir", tmp_path / f"out-{n}"), (1, 2))]
+    assert len({r["url"] for r in reports} | {foreign_url}) == 4
+    assert len({r["live_job"] for r in reports}) == 3
+    assert len({Path(r["screenshot"]).parent for r in reports}) == 3
+    for root in roots:
+        assert (root / "run/orch.db").is_file()
+    assert all(_refused(r["url"]) for r in reports)
+    assert not list(tmp_path.glob("verify-dashboard-chrome-*"))
+    ps = subprocess.run(["ps", "-Ao", "command"], capture_output=True, text=True, check=True).stdout
+    assert str(tmp_path) not in ps
+    assert foreign.poll() is None and _healthy(foreign_url)
+
+
+def test_adopted_prebooted_lane_outlives_the_journey(tmp_path: Path, prebooted_lane) -> None:
+    lane, url, lane_dir = prebooted_lane
+    before = {p.relative_to(lane_dir) for p in lane_dir.rglob("*")}
+    report = _journey(tmp_path, "--adopt-url", url, "--lane-dir", lane_dir, "--out-dir", tmp_path / "out")
+    assert report["url"] == url and report["time_to_first_proof_seconds"] > 0
+    assert lane.poll() is None and _healthy(url)
+    assert before <= {p.relative_to(lane_dir) for p in lane_dir.rglob("*")}
 
 
 def test_browser_answers_favicon_and_blocks_non_loopback_requests(verify_lane) -> None:
