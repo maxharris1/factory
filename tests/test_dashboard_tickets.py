@@ -112,14 +112,15 @@ def _strips_snapshot(base: dict) -> dict:
     return snap
 
 
-def _panel_body(html: str) -> str:
+def _panel_body(html: str, *, include_tree: bool = False) -> str:
     match = re.search(
         r'<div class="mc-tk-body" id="mc-tk-body" data-view="board">(.*?)</div></section>',
         html,
         flags=re.S,
     )
     assert match, "tickets.html renders #mc-tk-body inside #mc-tk-open"
-    return match.group(1)
+    body = match.group(1)
+    return body if include_tree else body.removesuffix('<div id="mc-tt" data-pane="tree"></div>')
 
 
 def _panel_views(html: str) -> str:
@@ -758,6 +759,7 @@ def test_server_renders_the_view_toggle_with_board_pressed(seeded: dict) -> None
         assert _panel_views(html) == (
             '<button class="mc-tk-view" type="button" data-tk-view="board" aria-pressed="true">board</button>'
             '<button class="mc-tk-view" type="button" data-tk-view="table" aria-pressed="false">table</button>'
+            '<button class="mc-tk-view" type="button" data-tk-view="tree" aria-pressed="false">tree</button>'
         )
         assert html.index('id="mc-tk-views"') < html.index('</h2>', html.index('id="mc-tk-open"'))
 
@@ -789,8 +791,8 @@ def test_ac2_toggle_switches_views_in_page_and_the_choice_survives_a_poll(tmp_pa
             ["view", None],
         ],
     )
-    board_pressed = [["board", "true"], ["table", "false"]]
-    table_pressed = [["board", "false"], ["table", "true"]]
+    board_pressed = [["board", "true"], ["table", "false"], ["tree", "false"]]
+    table_pressed = [["board", "false"], ["table", "true"], ["tree", "false"]]
     start, clicked, polled, back = _views(out)
     assert (start["view"], start["pressed"], start["saves"]) == ("board", board_pressed, [])
     assert (clicked["view"], clicked["pressed"]) == ("table", table_pressed)
@@ -805,7 +807,8 @@ def test_ac2_toggle_switches_views_in_page_and_the_choice_survives_a_poll(tmp_pa
 
 @needs_node
 @pytest.mark.parametrize(
-    ("stored", "view"), [("table", "table"), ("board", "board"), ("sideways", "board"), ("!throw", "board")]
+    ("stored", "view"),
+    [("table", "table"), ("tree", "tree"), ("board", "board"), ("sideways", "board"), ("!throw", "board")],
 )
 def test_ac2_saved_view_is_restored_on_load(tmp_path: Path, seeded: dict, stored: str, view: str) -> None:
     script = render_static_assets(seeded)["app.js"]
@@ -1040,7 +1043,7 @@ def test_ac4_search_matches_ids_exactly_and_clearing_restores_every_ticket(tmp_p
 
 
 @needs_node
-@pytest.mark.parametrize("view", ["board", "table"])
+@pytest.mark.parametrize("view", ["board", "table", "tree"])
 def test_escape_clears_ticket_search_without_changing_view_or_focus(tmp_path: Path, counted: dict, view: str) -> None:
     everyone = sorted(
         tickets._key(card["ticket"]) for col in tickets.board(counted)["columns"] for card in col["cards"]
@@ -1064,7 +1067,7 @@ def test_escape_clears_ticket_search_without_changing_view_or_focus(tmp_path: Pa
         assert sorted(re.findall(rf'{attr}="([^"]*)"', restored_body)) == everyone
     for state in (start, filtered, cleared):
         assert state["view"] == view
-        assert dict(state["pressed"]) == {"board": str(view == "board").lower(), "table": str(view == "table").lower()}
+        assert dict(state["pressed"]) == {v: str(view == v).lower() for v in ("board", "table", "tree")}
         assert state["fetches"] == start["fetches"]
         assert state["saves"] == []
     assert [step["focused"] for step in out["steps"] if "focused" in step] == [["div", "mc-tk-search"]]
@@ -1087,7 +1090,7 @@ def test_escape_blurs_empty_ticket_search_without_redrawing(tmp_path: Path, coun
     assert [state["searchValue"] for state in views] == ([query] if query else []) + ["", ""]
     assert views[-1]["samePanes"]
     assert views[-1]["fetches"] == views[0]["fetches"]
-    assert all(state["view"] == "board" and state["pressed"] == [["board", "true"], ["table", "false"]]
+    assert all(state["view"] == "board" and state["pressed"] == [["board", "true"], ["table", "false"], ["tree", "false"]]
                for state in views)
     assert [step["focused"] for step in out["steps"] if "focused" in step] == (
         [["div", "mc-tk-search"]] if query else []
