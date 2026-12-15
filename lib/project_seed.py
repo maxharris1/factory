@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -11,12 +11,15 @@ from lib.knowledge_claims import (
     ClaimAuthority,
     ClaimEvidence,
     ClaimId,
+    ClaimResolutionQuery,
     ClaimRevision,
     ClaimScope,
     ClaimSource,
+    ClaimState,
     EvidenceKind,
     KnowledgeClaim,
     KnowledgeClaimError,
+    WithheldReason,
     claim_id,
 )
 from lib.knowledge_store import KnowledgeStore
@@ -35,6 +38,10 @@ class SeedError(ValueError):
     def __init__(self, findings: tuple[str, ...]):
         self.findings = findings
         super().__init__("\n".join(findings))
+
+
+class SeedConflictError(SeedError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -255,12 +262,45 @@ def plan_seed(record: OnboardingRecord, approval: OnboardingApproval, trusted: T
     return SeedPlan(pid, digest, tuple(approved), tuple(provisional))
 
 
+def _existing_claims(
+    store: KnowledgeStore, pid: ProjectId, trusted: TrustedSettings,
+) -> tuple[dict[ClaimId, KnowledgeClaim], dict[str, set[str]]]:
+    existing: dict[ClaimId, KnowledgeClaim] = {}
+    active_by_key: dict[str, set[str]] = {}
+    project = trusted.registry.require_project(pid)
+    for repo in (None, *(binding.repo for binding in project.repos)):
+        query = ClaimResolutionQuery(project_id=pid, requester_repo=repo, include_global=False)
+        result = store.read(query, registry=trusted.registry)
+        for claim in result.active:
+            existing[claim.claim_id] = claim
+            active_by_key.setdefault(claim.claim_key, set()).add(claim.statement)
+        for item in result.withheld:
+            if item.reason is not WithheldReason.FOREIGN:
+                existing[item.claim.claim_id] = item.claim
+    return existing, active_by_key
+
+
 def seed_project(
     store: KnowledgeStore, record: OnboardingRecord, approval: OnboardingApproval, trusted: TrustedSettings,
 ) -> SeedResult:
     plan = plan_seed(record, approval, trusted)
+    claims = plan.approved + plan.provisional
+    existing, active_by_key = _existing_claims(store, plan.project_id, trusted)
+    conflicts = tuple(
+        f"active claim conflicts: {claim.claim_key}"
+        for claim in claims
+        if claim.claim_id not in existing
+        and any(statement != claim.statement for statement in active_by_key.get(claim.claim_key, ()))
+    )
+    if conflicts:
+        raise SeedConflictError(conflicts)
+
     recorded: list[ClaimId] = []
     skipped: list[ClaimId] = []
-    for claim in plan.approved + plan.provisional:
+    for claim in claims:
+        prior = existing.get(claim.claim_id)
+        if prior is not None and replace(prior, state=ClaimState.ACTIVE, superseded_by=None) == claim:
+            skipped.append(claim.claim_id)
+            continue
         (recorded if store.record(claim) else skipped).append(claim.claim_id)
     return SeedResult(plan.project_id, tuple(recorded), tuple(skipped))

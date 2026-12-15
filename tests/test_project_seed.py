@@ -8,15 +8,24 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from lib import knowledge_store
-from lib.knowledge_claims import ClaimAuthority, ClaimResolutionQuery, ClaimScope
-from lib.knowledge_retrieval import rebuild_index
-from lib.orch_yml import Project
+from lib import knowledge_store, state_backup
+from lib.commands.db import check_db_invariants
+from lib.commands.knowledge import (
+    KnowledgeCommandError,
+    build_scoped_query,
+    challenge_knowledge,
+    supersede_knowledge,
+)
+from lib.dispatch.schema import StateSchema
+from lib.knowledge_claims import ClaimAuthority, ClaimResolutionQuery, ClaimScope, ClaimState, DuplicateClaimError
+from lib.knowledge_retrieval import RetrievalRequest, rebuild_index, retrieve
+from lib.orch_yml import OrchConfig, Project
 from lib.project_identity import ProjectIdentityRegistry, project_id
 from lib.project_manifest import TrustedSettings, validate_manifest
 from lib.project_seed import (
     OnboardingApproval,
     OnboardingRecord,
+    SeedConflictError,
     SeedError,
     SourceRevision,
     onboarding_digest,
@@ -25,18 +34,22 @@ from lib.project_seed import (
     source_revision_from_checkout,
     validate,
 )
+from lib.queue import SQLiteJobQueue
 from lib.role_context import select_knowledge
 
 PID = project_id("club")
 REPO = "acme/books"
 REV = SourceRevision(REPO, "main", "a1" * 20)
+SIBLING = project_id("club-books")
+SIBLING_REV = SourceRevision("acme/books-club", "main", "c" * 40)
 REGISTRY = (
     ProjectIdentityRegistry.empty()
     .register_project(PID).bind_repo(PID, REPO, trusted_ref="main")
+    .register_project(SIBLING).bind_repo(SIBLING, SIBLING_REV.repo, trusted_ref="main")
     .register_project("other").bind_repo("other", "acme/other", trusted_ref="main")
 )
 TRUSTED = TrustedSettings(
-    registrations=(Project(repo=REPO, factory_ref="main"),),
+    registrations=(Project(repo=REPO, factory_ref="main"), Project(repo=SIBLING_REV.repo, factory_ref="main")),
     reviewers=frozenset({"Alice"}),
     journeys=frozenset({"vote"}),
     registry=REGISTRY,
@@ -54,20 +67,29 @@ Who breaks ties?
 """
 
 
-@pytest.fixture
-def record():
+def onboarding_record(pid, revision, text):
     result = validate_manifest({
         "version": 1,
-        "project": {"id": PID},
+        "project": {"id": pid},
         "trusted_ref": "main",
-        "repos": [{"repo": REPO}],
+        "repos": [{"repo": revision.repo}],
         "product_source": {"kind": "doc", "location": "vision.md"},
         "tracker": {"kind": "github"},
         "review": {"owners": ["alice"]},
         "verification": {"profile": "none", "journeys": ["vote"]},
     }, TRUSTED)
     assert result.manifest is not None, result.findings
-    return OnboardingRecord(1, result.manifest, TEXT, (REV,))
+    return OnboardingRecord(1, result.manifest, text, (revision,))
+
+
+@pytest.fixture
+def record():
+    return onboarding_record(PID, REV, TEXT)
+
+
+@pytest.fixture
+def sibling():
+    return onboarding_record(SIBLING, SIBLING_REV, TEXT.replace("monthly", "weekly").replace("two votes", "five votes"))
 
 
 @pytest.fixture
@@ -80,6 +102,29 @@ def store(tmp_path):
 
 def approve(record):
     return OnboardingApproval("alice", WHEN, onboarding_digest(record))
+
+
+def scoped_query(role="operator"):
+    config = OrchConfig(
+        poll_seconds=60, projects=TRUSTED.registrations, trusted_logins={"alice": frozenset({"grok-bot"})},
+    )
+    return build_scoped_query(config, caller="alice", role=role, project_id=PID, registry=REGISTRY)
+
+
+def edit_args(target):
+    return {
+        "claim_id": target.claim_id,
+        "expected_fingerprint": knowledge_store.claim_fingerprint(target),
+        "statement": "Members vote quarterly.",
+        "reason": "Schedule changed",
+        "ref": "decision:42",
+        "now": WHEN + timedelta(hours=1),
+    }
+
+
+def vision_constraint(store):
+    active = store.read(QUERY, registry=REGISTRY).active
+    return next(c for c in active if c.claim_key.startswith("onboarding.constraint.vision."))
 
 
 def test_approved_fixture_seeds_all_categories_for_selected_project(store, record):
@@ -116,6 +161,55 @@ def test_repeat_import_does_not_duplicate(store, record):
     assert again.skipped == first.recorded
     assert store.all_claims() == rows
     assert store.read(QUERY, registry=REGISTRY).active == active
+
+
+@pytest.mark.parametrize("action", ["supersede", "challenge"])
+def test_repeat_after_correction_skips_superseded_claims(store, record, action):
+    first = seed_project(store, record, approve(record), TRUSTED)
+    target = vision_constraint(store)
+    if action == "supersede":
+        edit = supersede_knowledge(scoped_query(), store, **edit_args(target), base_revision=REV.git_sha)
+        assert edit.target_state is ClaimState.SUPERSEDED
+        expected = edit.record
+    else:
+        edit = challenge_knowledge(scoped_query(), store, **edit_args(target))
+        assert edit.target_state is ClaimState.CONFLICTING
+        expected = None
+    rows = store.all_claims()
+    again = seed_project(store, record, approve(record), TRUSTED)
+    assert again.recorded == ()
+    assert again.skipped == first.recorded
+    assert store.all_claims() == rows
+    assert store.read(QUERY, registry=REGISTRY).effective_for(target.claim_key) == expected
+
+
+@pytest.mark.parametrize("scope", ["project", "bound-repo"])
+def test_conflicting_active_claim_raises_before_any_write(store, record, scope):
+    key = "onboarding.journey.vote"
+    journey = next(c for c in plan_seed(record, approve(record), TRUSTED).approved if c.claim_key == key)
+    trusted = TRUSTED
+    if scope == "project":
+        store.record(journey)
+        supersede_knowledge(scoped_query(), store, **edit_args(journey), base_revision=REV.git_sha)
+    else:
+        registry = REGISTRY.bind_repo(PID, "acme/api", trusted_ref="main")
+        trusted = replace(TRUSTED, registry=registry)
+        repo_key = registry.resolve_binding("acme/api").repo_key
+        store.record(replace(journey, scope=ClaimScope.for_project(PID, repo_key=repo_key), statement="Private vote."))
+    rows = store.all_claims()
+    revised = replace(record, source_revisions=(replace(REV, git_sha="b" * 40),))
+    with pytest.raises(SeedError) as error:
+        seed_project(store, revised, approve(revised), trusted)
+    assert isinstance(error.value, SeedConflictError)
+    assert error.value.findings == (f"active claim conflicts: {key}",)
+    assert store.all_claims() == rows
+
+
+def test_repeat_rejects_same_id_with_different_provenance(store, record):
+    approval = approve(record)
+    seed_project(store, record, approval, TRUSTED)
+    with pytest.raises(DuplicateClaimError):
+        seed_project(store, record, replace(approval, approved_at=WHEN + timedelta(days=1)), TRUSTED)
 
 
 def test_provisional_observations_stay_separate(store, record):
@@ -231,3 +325,103 @@ def test_first_job_retrieves_seeded_decisions(tmp_path, store, record):
     )
     assert context.fallback is None
     assert any("Members vote monthly." in fact.snippet for fact in context.facts)
+
+
+def test_sibling_project_with_similar_name_sees_no_private_data(tmp_path, store, record, sibling):
+    seed_project(store, record, approve(record), TRUSTED)
+    target = store.read(QUERY, registry=REGISTRY).effective_for("onboarding.journey.vote")
+    supersede_knowledge(scoped_query(), store, **edit_args(target), base_revision=REV.git_sha)
+    seed_project(store, sibling, approve(sibling), TRUSTED)
+    index = tmp_path / "index.db"
+    rebuild_index(index, store=store)
+    sources = {"index_path": index, "store": store, "registry": REGISTRY}
+    revisions = {REPO: REV.git_sha, SIBLING_REV.repo: SIBLING_REV.git_sha}
+    for pid, repo, private in (
+        (PID, REPO, "Members vote quarterly."),
+        (SIBLING, SIBLING_REV.repo, "Members vote weekly."),
+    ):
+        own = [c for c in store.all_claims() if c.scope.project_id == pid]
+        active = {c.claim_id: c.statement for c in own if c.state is ClaimState.ACTIVE}
+        for query in (
+            ClaimResolutionQuery(project_id=pid, include_global=False),
+            ClaimResolutionQuery(requester_repo=repo, include_global=False),
+        ):
+            result = store.read(query, registry=REGISTRY)
+            visible = result.claims(include_superseded=True, include_conflicting=True)
+            assert set(visible) == set(own)
+            assert {c.claim_id: c.statement for c in result.active} == active
+            request = RetrievalRequest(query, "builder", "members vote", 8192, revisions)
+            packet = retrieve(request, **sources)
+            context = select_knowledge("build", query=query, text=request.text, trusted_revisions=revisions, **sources)
+            for facts in (packet.facts, context.facts):
+                assert private in {f.snippet for f in facts}
+                assert all(active[f.ref_id] == f.snippet for f in facts)
+
+
+def test_operator_correction_supersedes_only_its_target_and_needs_review(store, record, sibling):
+    for item in (record, sibling):
+        seed_project(store, item, approve(item), TRUSTED)
+    target = vision_constraint(store)
+    assert target.authority is ClaimAuthority.APPROVED_INTENT
+    before = store.all_claims()
+    operator = scoped_query()
+    for revision in (None, "b" * 40):
+        with pytest.raises(KnowledgeCommandError) as error:
+            supersede_knowledge(operator, store, **edit_args(target), base_revision=revision)
+        assert error.value.code == "unsupported-policy-change"
+        assert store.all_claims() == before
+
+    edit = supersede_knowledge(operator, store, **edit_args(target), base_revision=REV.git_sha)
+    assert edit.human_review_required is True
+    assert "approved-intent" in edit.protected_reasons
+    expected = {c.claim_id: c for c in before}
+    expected[target.claim_id] = replace(target, state=ClaimState.SUPERSEDED, superseded_by=edit.record.claim_id)
+    expected[edit.record.claim_id] = edit.record
+    assert {c.claim_id: c for c in store.all_claims()} == expected
+    assert store.read(QUERY, registry=REGISTRY).effective_for(target.claim_key) == edit.record
+
+
+def test_driver_challenge_of_seeded_constraint_is_non_destructive(store, record):
+    seed_project(store, record, approve(record), TRUSTED)
+    target = vision_constraint(store)
+    edit = challenge_knowledge(scoped_query("driver"), store, **edit_args(target))
+    assert edit.target_state is ClaimState.ACTIVE
+    assert edit.human_review_required is True
+    rows = store.all_claims()
+    assert target in rows
+    assert seed_project(store, record, approve(record), TRUSTED).recorded == ()
+    assert store.all_claims() == rows
+
+
+@pytest.mark.parametrize("phase", ["pre-seed", "post-seed", "post-correction"])
+def test_backup_wipe_restore_repeat_reproduces_seed_set(tmp_path, record, phase):
+    db = tmp_path / "state" / "orch.db"
+    backup = tmp_path / "backup" / "orch.db"
+    queue = SQLiteJobQueue(db, clock=WHEN.timestamp)
+    StateSchema(state_path=db, connect=queue.connect).initialize()
+    store = knowledge_store.KnowledgeStore(db)
+
+    def fingerprints():
+        return {c.claim_id: knowledge_store.claim_fingerprint(c) for c in store.all_claims()}
+
+    if phase == "pre-seed":
+        state_backup.backup(db, backup)
+    first = seed_project(store, record, approve(record), TRUSTED)
+    if phase == "post-correction":
+        supersede_knowledge(scoped_query(), store, **edit_args(vision_constraint(store)), base_revision=REV.git_sha)
+    expected = fingerprints()
+    if phase != "pre-seed":
+        state_backup.backup(db, backup)
+
+    db.unlink()
+    state_backup.restore(backup, db)
+    with closing(sqlite3.connect(db)) as conn:
+        assert check_db_invariants(conn) == []
+    assert fingerprints() == ({} if phase == "pre-seed" else expected)
+    restored = seed_project(store, record, approve(record), TRUSTED)
+    assert restored.recorded == (first.recorded if phase == "pre-seed" else ())
+    assert fingerprints() == expected
+    assert seed_project(store, record, approve(record), TRUSTED).recorded == ()
+    assert fingerprints() == expected
+    with closing(sqlite3.connect(db)) as conn:
+        assert check_db_invariants(conn) == []
