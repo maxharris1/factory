@@ -6,7 +6,7 @@ import pytest
 
 from lib.verify_run_probe import ERROR_LIMIT, TEXT_LIMIT, bounded_errors, judge
 from scripts import verify_dashboard
-from scripts.verify_dashboard import PHONE, by_text, measure
+from scripts.verify_dashboard import PHONE, by_text, inspect, measure
 from tests.dashboard_test_support import CHROME, needs_chrome
 
 DESKTOP = (1440, 900)
@@ -35,7 +35,8 @@ let shown = null, late = null;
 const proof = document.getElementById('qa-proof');
 function paint(id) {
   proof.innerHTML = id ? `<h2 class="qp-head"><span class="qa-h">${id} · ac</span>` +
-    '<span class="qa-facts">Mandatory scenario</span></h2>' : '';
+    '<span class="qa-facts">Mandatory scenario</span></h2><p class="qp-rev"><code>abc123</code></p>' +
+    '<pre class="qp-pre"></pre>' : '';
 }
 function select(id) {
   document.querySelectorAll('tr.qa-row').forEach(r => r.classList.toggle('qa-sel', r.dataset.id === id));
@@ -94,7 +95,7 @@ def test_planted_controls_fail_only_their_own_checks(tmp_path):
     }
     old, enlarged = results["old layout"], results["enlarged labels"]
     assert (old["order"]["actual"], old["width"]["actual"]) == (["qa-1", "qa-2", "qa-3", "qa-4"], 690)
-    assert {v: s["actual"] for v, s in enlarged["label"]["viewports"].items()} == {"1440x900": 21, "390x844": 19.5}
+    assert {v: s["actual"] for v, s in enlarged["label"]["viewports"].items()} == {"desktop": 21, "phone": 19.5}
     assert all(s["actual"] == 12 for s in results["repaired"]["label"]["viewports"].values())
 
 
@@ -114,9 +115,9 @@ def test_a_late_proof_for_the_failed_row_is_not_credited_to_the_next_row(tmp_pat
     for after in (waiting, late):
         label = judge(before, after)["label"]
         assert label["status"] == "unknown"
-        assert label["viewports"]["1440x900"]["status"] == "pass"
-        assert label["viewports"]["390x844"]["status"] == "unknown"
-    assert judge(before, late)["label"]["viewports"]["390x844"]["reason"] == "proof shows qa-2 while qa-4 is selected"
+        assert label["viewports"]["desktop"]["status"] == "pass"
+        assert label["viewports"]["phone"]["status"] == "unknown"
+    assert judge(before, late)["label"]["viewports"]["phone"]["reason"] == "proof shows qa-2 while qa-4 is selected"
 
 
 @pytest.mark.parametrize("desktop, phone, expected", [
@@ -130,6 +131,60 @@ def test_a_late_proof_for_the_failed_row_is_not_credited_to_the_next_row(tmp_pat
 ])
 def test_unavailable_measurements_stay_unknown(desktop, phone, expected):
     assert statuses(judge(desktop, phone)) == expected
+
+
+@needs_chrome
+def test_a_label_without_a_rendered_box_is_unknown(tmp_path):
+    with verify_dashboard.chrome(CHROME, DESKTOP, 30) as browser:
+        load(browser, page(*PLANTED["repaired"]))
+        desktop = observe(browser, DESKTOP, tmp_path / "desktop.png")
+        browser.evaluate("document.querySelector('.qp-head .qa-facts').hidden = true")
+        hidden = observe(browser, PHONE, tmp_path / "hidden.png")
+        browser.evaluate("document.querySelector('.qa-left').style.display = 'none'")
+        no_column = observe(browser, DESKTOP, tmp_path / "no-column.png")
+    assert hidden["label_px"] is None and no_column["column_width"] is None
+    label = judge(desktop, hidden)["label"]
+    assert label["status"] == "unknown"
+    assert label["viewports"]["phone"]["reason"] == "label not rendered"
+    assert judge(no_column, hidden)["width"]["status"] == "unknown"
+
+
+PHONE_HIDDEN = REPAIRED + "@media (max-width:480px){.qp-head>.qa-facts{display:none}}"
+# The label shrinks only after the qa-2 click, so one viewport sampled twice would read a fail then a pass.
+SHRINKS_ON_CLICK = (".qp-head>.qa-facts{font-size:19.5px}"
+                    "body.clicked .qp-head>.qa-facts{font-size:12px}")
+PROOF_LOST = """document.querySelector('tr.qa-row[data-id="qa-2"]').onclick = () => {
+  document.body.classList.add('clicked'); document.getElementById('qa-proof').remove();
+  console.error('GET /api/qa/runs/7?item=CANARY#fragment proof unavailable');
+};"""
+
+
+@needs_chrome
+@pytest.mark.parametrize("css, script, size, desktop, phone", [
+    (REPAIRED, "", DESKTOP, "pass", "pass"),
+    (PHONE_HIDDEN, "", DESKTOP, "pass", "unknown"),
+    (REPAIRED, PROOF_LOST, DESKTOP, "pass", "unknown"),
+    (SHRINKS_ON_CLICK, "document.querySelector('tr.qa-row[data-id=\"qa-2\"]').onclick ="
+     " () => document.body.classList.add('clicked');", PHONE, "unknown", "pass"),
+], ids=["repaired", "phone display none", "proof lost on click", "no desktop sample"])
+def test_the_journey_keeps_desktop_evidence_and_needs_both_samples(css, script, size, desktop, phone, tmp_path):
+    html = page(PLANTED["repaired"][0], 380, css)
+    with verify_dashboard.chrome(CHROME, size, 2) as browser:
+        load(browser, html.replace(quote("</script>"), quote(script + "</script>")))
+        report = inspect(browser, "http://127.0.0.1:9", size, tmp_path, 0)
+    labels = report["layout"]["checks"]["label"]["viewports"]
+    assert (labels["desktop"]["status"], labels["phone"]["status"]) == (desktop, phone)
+    assert report.get("exit_code", 0) == (0 if desktop == phone == "pass" else 1)
+    first = report["layout"]["observations"][0]
+    assert (first["selected_scenario_id"], first["proof_scenario_id"]) == ("qa-2", "qa-2")
+    assert (tmp_path / "after-screenshot.png").is_file() and (tmp_path / "qa-phone.png").is_file()
+    if size == PHONE:
+        assert report["layout"]["checks"]["order"]["status"] == "unknown"
+        assert report["layout"]["checks"]["width"]["status"] == "unknown"
+    if script == PROOF_LOST:
+        assert first["label_px"] == 12 and report["layout"]["observations"][1]["proof_scenario_id"] is None
+        assert "phone proof" in report["message"]
+        assert [e["text"] for e in report["browser_errors"]["shown"]] == ["GET /api/qa/runs/7 proof unavailable"]
 
 
 def test_browser_errors_are_bounded_and_sanitized():
@@ -147,3 +202,9 @@ def test_browser_errors_are_bounded_and_sanitized():
     assert console[0]["text"].startswith("GET http://127.0.0.1:8787/api failed")
     assert console[1] == {"kind": "blocked", "url": "https://example.test/collect"}
     assert "secret" not in json.dumps(errors) + json.dumps(console)
+    long = "http://127.0.0.1:8787/" + "x" * 8192
+    relative = bounded_errors([{"kind": "console", "type": "error", "url": long,
+                                "text": "GET /api/qa/runs/7?item=CANARY#fragment failed"},
+                               {"kind": "response", "method": "GET", "status": 404, "url": long}])["shown"]
+    assert relative[0]["text"] == "GET /api/qa/runs/7 failed"
+    assert all(len(item["url"]) == TEXT_LIMIT for item in relative)

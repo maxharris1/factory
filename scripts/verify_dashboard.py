@@ -374,32 +374,51 @@ def journey(browser: Chrome, url: str, live_job: str, size: tuple[int, int], out
                  " && document.querySelector('#run-head .sd-badge')?.textContent.trim() === 'LIVE'", "qa-approver LIVE")
     browser.send("Page.navigate", url=f"{url}/ticket.html#t=maxharris1%2Ffactory%237")
     browser.click(by_text("a.tb-pick[href*='%237&']", "qa r1 failed"), "qa r1 failed")
-    proof = browser.wait(SETTLED_PROOF, "settled proof")
+    return inspect(browser, url, size, out, started)
+
+
+def settle(browser: Chrome, expression: str, what: str) -> tuple[dict | None, str | None]:
+    try:
+        return browser.wait(expression, what), None
+    except SetupError as exc:
+        return None, str(exc)
+
+
+def inspect(browser: Chrome, url: str, size: tuple[int, int], out: Path, started: float) -> dict:
+    proof, missing = settle(browser, SETTLED_PROOF, "settled proof")
     elapsed = time.monotonic() - started
     desktop = measure(browser, size, out / "after-screenshot.png")
     browser.resize(PHONE)
     browser.wait(f"innerWidth === {PHONE[0]}", "phone viewport")
-    browser.click(by_text("tr.qa-row th.qa-id", "qa-2"), "qa-2 row")
-    browser.wait(f"{SETTLED_PROOF}?.selected === 'qa-2'", "phone proof")
+    unsettled = [missing]
+    try:
+        browser.click(by_text("tr.qa-row th.qa-id", "qa-2"), "qa-2 row")
+        browser.wait(f"{SETTLED_PROOF}?.selected === 'qa-2'", "phone proof")
+    except SetupError as exc:
+        unsettled.append(str(exc))
     phone = measure(browser, PHONE, out / "qa-phone.png")
     events = out / "browser-events.json"
     events.write_text(json.dumps(browser.events, indent=2))
     judged = runpy.run_path(str(ROOT / "skills/factory/verify-factory/browser_errors.py"))["classify"](
         browser.events, url, read_only=False)
     checks = judge(desktop, phone)
+    proof = proof or {}
     report = {
-        "selected_scenario_id": proof["selected"], "proof_scenario_id": proof["proof"],
-        "proof_criterion_id": proof["criterion"], "viewport": f"{size[0]}x{size[1]}", "revision": revision(),
-        "tested_revision": proof["tested"], "screenshot": desktop["screenshot"],
-        "browser_events": str(events), "time_to_first_proof_seconds": round(elapsed, 2),
+        "selected_scenario_id": proof.get("selected"), "proof_scenario_id": proof.get("proof"),
+        "proof_criterion_id": proof.get("criterion"), "viewport": f"{size[0]}x{size[1]}", "revision": revision(),
+        "tested_revision": proof.get("tested"), "screenshot": desktop["screenshot"],
+        "browser_events": str(events), "time_to_first_proof_seconds": round(elapsed, 2) if proof else None,
         "layout": {"observations": [desktop, phone], "checks": checks},
         "browser_errors": bounded_errors(judged["unexpected"]),
     }
-    failed = [name for name, check in checks.items() if check["status"] != "pass"]
-    if failed or not judged["pass"]:
-        stage = "layout" if failed else "browser errors"
-        message = f"Layout checks not passed: {', '.join(failed)}" if failed else "Unexpected browser errors"
-        report.update(ok=False, error_kind="journey_failed", stage=stage, message=message, exit_code=1)
+    problems = [message for message in unsettled if message]
+    if failed := [name for name, check in checks.items() if check["status"] != "pass"]:
+        problems.append(f"Layout checks not passed: {', '.join(failed)}")
+    if not judged["pass"]:
+        problems.append("Unexpected browser errors")
+    if problems:
+        stage = "layout" if failed else "browser errors" if not judged["pass"] else "proof"
+        report.update(ok=False, error_kind="journey_failed", stage=stage, message="; ".join(problems), exit_code=1)
     return report
 
 
