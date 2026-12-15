@@ -183,6 +183,55 @@ def _units(path):
     return {row["initiative"].rsplit(":", 1)[-1]: row["work_keys"] for row in _build(path)["initiatives"]}
 
 
+@pytest.fixture
+def waiting_child(snapshot):
+    with closing(sqlite3.connect(snapshot)) as db, db:
+        for table in ("jobs", "ticket_transitions", "verdict_heads", "ship_intents", "handled_times"):
+            db.execute(f"DELETE FROM {table} WHERE ticket_id IN ('2', '3')")
+        db.execute("DELETE FROM feeder_items WHERE issue = '103'")
+        db.execute("ALTER TABLE feeder_items ADD COLUMN split_parent TEXT")
+        db.execute("ALTER TABLE feeder_items ADD COLUMN split_origin TEXT")
+        db.execute("ALTER TABLE feeder_items ADD COLUMN split_origin_at REAL")
+        db.execute(
+            "UPDATE feeder_items SET split_parent = '101', split_origin = '101', split_origin_at = seen_at,"
+            " ticket_id = NULL, pr_number = NULL, state = 'eligible' WHERE issue = '102'"
+        )
+    return snapshot
+
+
+def _assign_child(db, seen_at):
+    db.execute(
+        "UPDATE feeder_items SET ticket_id = '205', pr_number = '205', state = 'open', seen_at = ? WHERE issue = '102'",
+        (seen_at,),
+    )
+
+
+@pytest.mark.parametrize("future_work", [False, True], ids=["assignment-only", "future-activity"])
+def test_late_child_assignment_preserves_frozen_cohort(waiting_child, future_work):
+    before = _build(waiting_child)
+    assert [row["work_keys"] for row in before["initiatives"]] == [["1"], ["4"]]
+    assert [row["ticket"] for row in before["prs"]] == ["1", "4"]
+    with closing(sqlite3.connect(waiting_child)) as db, db:
+        _assign_child(db, CUTOFF + 60)
+        if future_work:
+            _move(db, "205", "building", CUTOFF + 60)
+            _job(db, "j205", "205", "build", CUTOFF + 60, brief="Split from #101")
+    after = _build(waiting_child)
+    assert after["initiatives"] == before["initiatives"]
+    assert after["prs"] == before["prs"]
+    assert after["manifest"]["intake"] == before["manifest"]["intake"]
+    assert after["denominators"] == before["denominators"]
+    assert after["metrics"] == before["metrics"]
+
+
+def test_child_with_build_before_cutoff_replaces_parent_after_repoll(waiting_child):
+    with closing(sqlite3.connect(waiting_child)) as db, db:
+        _assign_child(db, T0 + 400)
+        _job(db, "j205", "205", "build", T0 + 410)
+    _edit(waiting_child, ("UPDATE feeder_items SET seen_at = ? WHERE issue = '102'", CUTOFF + 60))
+    assert _units(waiting_child) == {"101": ["205"], "4": ["4"]}
+
+
 def test_recorded_split_parent_groups_spilled_briefs(snapshot):
     with closing(sqlite3.connect(snapshot)) as db, db:
         db.execute("ALTER TABLE feeder_items ADD COLUMN split_parent TEXT")
