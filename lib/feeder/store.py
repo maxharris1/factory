@@ -62,6 +62,7 @@ _COLUMNS = (
     ("retarget_at", "REAL"),
     ("depends_on", "TEXT"),
     ("split_parent", "TEXT"),
+    ("split_origin", "TEXT"),
     ("ticket_type", "TEXT"),
 )
 

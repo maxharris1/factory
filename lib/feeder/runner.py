@@ -2513,20 +2513,22 @@ class Feeder:
             for candidate in candidates:
                 issue = candidate.issue
                 parent = split_parent(issue.body)
+                parent_key = None if parent is None else str(parent)
                 connection.execute(
                     f"""
                     INSERT INTO {FEEDER_TABLE} (
                         repo, issue, tracker, title, harness, state, urgent, bug, tier, own_tier,
                         risk, issue_created_at, first_seen_at, seen_at, touches, conflicts,
-                        depends_on, split_parent, ticket_type,
+                        depends_on, split_parent, split_origin, ticket_type,
                         base_branch, target_source
-                    ) VALUES (?, ?, ?, ?, ?, 'eligible', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, 'eligible', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(repo, issue) DO UPDATE SET
                         title = excluded.title,
                         touches = excluded.touches,
                         conflicts = excluded.conflicts,
                         depends_on = excluded.depends_on,
                         split_parent = excluded.split_parent,
+                        split_origin = COALESCE(split_origin, excluded.split_parent),
                         ticket_type = excluded.ticket_type,
                         urgent = excluded.urgent,
                         bug = excluded.bug,
@@ -2563,7 +2565,8 @@ class Feeder:
                         json.dumps(
                             [[ref.tracker, ref.repo, ref.key] for ref in sorted(candidate.lines.blocked_by)]
                         ),
-                        None if parent is None else str(parent),
+                        parent_key,
+                        parent_key,
                         candidate.template.ticket_type,
                         candidate.base,
                         candidate.target_source,

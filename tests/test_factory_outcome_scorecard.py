@@ -178,16 +178,29 @@ def _edit(path, *statements) -> None:
             db.execute(sql, params)
 
 
+def _units(path):
+    return {row["initiative"].rsplit(":", 1)[-1]: row["work_keys"] for row in _build(path)["initiatives"]}
+
+
 def test_recorded_split_parent_groups_spilled_briefs(snapshot):
     with closing(sqlite3.connect(snapshot)) as db, db:
         db.execute("ALTER TABLE feeder_items ADD COLUMN split_parent TEXT")
-        db.execute("UPDATE feeder_items SET split_parent = '101' WHERE ticket_id IN ('2', '3')")
+        db.execute("ALTER TABLE feeder_items ADD COLUMN split_origin TEXT")
+        db.execute("UPDATE feeder_items SET split_parent = '101', split_origin = '101' WHERE ticket_id IN ('2', '3')")
         db.execute("UPDATE jobs SET detail = ? WHERE ticket_id IN ('2', '3')", (job_detail.split(_detail("Split from #101"))[0],))
-    units = {row["initiative"].rsplit(":", 1)[-1]: row["work_keys"] for row in _build(snapshot)["initiatives"]}
+    units = _units(snapshot)
     assert units == {"101": ["2", "3"], "4": ["4"]}
+    unchanged = snapshot.with_name("unchanged.db")
+    shutil.copy(snapshot, unchanged)
+    _edit(unchanged, ("UPDATE feeder_items SET seen_at = ? WHERE ticket_id = '3'", CUTOFF + 60))
+    assert _units(unchanged) == units
+    for parent in (None, "105"):
+        edited = snapshot.with_name("edited.db")
+        shutil.copy(snapshot, edited)
+        _edit(edited, ("UPDATE feeder_items SET split_parent = ?, seen_at = ? WHERE ticket_id = '3'", parent, CUTOFF + 60))
+        assert _units(edited) == units
     _edit(snapshot, ("UPDATE feeder_items SET issue_created_at = ? WHERE ticket_id = '3'", CUTOFF + 60))
-    units = {row["initiative"].rsplit(":", 1)[-1]: row["work_keys"] for row in _build(snapshot)["initiatives"]}
-    assert units == {"101": ["2"], "3": ["3"], "4": ["4"]}
+    assert _units(snapshot) == {"101": ["2"], "3": ["3"], "4": ["4"]}
 
 
 def test_operational_jobs_do_not_start_prs(snapshot):

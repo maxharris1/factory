@@ -154,3 +154,23 @@ def test_edited_body_replaces_values_even_when_done(tmp_path: Path) -> None:
     assert stored["8"]["depends_on"] == "[]"
     assert stored["8"]["split_parent"] is None
     assert stored["8"]["ticket_type"] is None
+
+
+def test_split_origin_keeps_the_first_recorded_parent(tmp_path: Path) -> None:
+    clock = [10_000.0]
+    feeder, _, github, _ = make_feeder(tmp_path, now=clock)
+    github.issues[HOME] = [issue(7, body="Split from #40"), issue(8, body="Split from #41"), issue(9)]
+    feeder.feed_once()
+
+    clock[0] += 60.0
+    github.issues[HOME] = [issue(7), issue(8, body="Split from #41"), issue(9, body="Split from #42")]
+    feeder.feed_once()
+
+    clock[0] += 60.0
+    github.issues[HOME] = [issue(7, body="Split from #55"), issue(8, body="Split from #41"), issue(9)]
+    feeder.feed_once()
+
+    stored = rows(tmp_path / "orch.db")
+    assert (stored["7"]["split_parent"], stored["7"]["split_origin"]) == ("55", "40")
+    assert (stored["8"]["split_parent"], stored["8"]["split_origin"]) == ("41", "41")
+    assert (stored["9"]["split_parent"], stored["9"]["split_origin"]) == (None, "42")

@@ -2429,6 +2429,8 @@ def _snapshot_feeder_links(
     pr_col = "pr_number" if "pr_number" in cols else "NULL"
     seen_col = "epoch(seen_at)" if "seen_at" in cols else "NULL"
     parent_col = "split_parent" if "split_parent" in cols else "NULL"
+    if "split_origin" in cols:
+        parent_col = f"COALESCE(split_origin, {parent_col})"
     selected = set(selected_projects)
     found: list[_FeederLinkRow] = []
     for repo, issue, ticket, title, bug, created, pr, seen, parent in connection.execute(
