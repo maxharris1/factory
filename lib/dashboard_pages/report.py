@@ -11,9 +11,14 @@ from lib.dashboard_evals import KEEP, METRIC_KEYS, ROLLUP_SCHEMA, UNRECORDED
 from lib.dashboard_pages.common import _e, _num, duration
 from lib.dashboard_static import read_asset
 from lib.dashboard_telemetry import _compact, _usd
+from lib.project_readiness import CHECKS
 
 SHIPPED = ("merged", "done", "handed-off")
 ROUND_BUCKETS = ("0 rounds", "1 round", "2 rounds", "3 rounds", "4 or more")
+READINESS_STATES = {
+    "ready": "Verified", "verified": "Verified", "missing": "Missing",
+    "inapplicable": "Inapplicable", "failed": "Failed",
+}
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,12 @@ def _tenths(value: int) -> str:
 
 
 TEXT = {
+    "readiness": "Project readiness",
+    "latest_assessment": "latest assessment",
+    "no_assessment": "No assessment available.",
+    "checks": "Readiness checks",
+    "gaps": "Knowledge gaps",
+    "not_assessed": "Not assessed",
     "unknown": "unknown",
     "no_week": "No weekly report yet.",
     "week_of": "week of ",
@@ -1135,20 +1146,64 @@ def _tile_html(tile: Tile) -> str:
     )
 
 
-def _window_button(window: Window, pressed: bool) -> str:
-    return (f'<button class="mc-rp-win" type="button" data-window="{_e(window.key)}" '
-            f'aria-pressed="{"true" if pressed else "false"}">{_e(window.label)}</button>')
+def _choice(group: str, key: str, label: str, pressed: bool) -> str:
+    return (f'<button class="mc-rp-win" type="button" data-{group}="{_e(key)}" '
+            f'aria-pressed="{"true" if pressed else "false"}">{_e(label)}</button>')
+
+
+def _readiness_checks(project: dict, window: Window) -> list[Fact]:
+    data = project.get("readiness")
+    if (not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1
+            or data.get("repo") != project["repo"] or data.get("window", window.key) != window.key):
+        return []
+    items = data.get("items")
+    if not isinstance(items, list):
+        return []
+    checks = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("check") not in CHECKS:
+            return []
+        status = item.get("status")
+        if not isinstance(status, str) or status not in READINESS_STATES:
+            return []
+        checks.append(Fact(item["check"], READINESS_STATES[status]))
+    return checks
+
+
+def _readiness_html(snapshot: dict, window: Window) -> str:
+    head = _h2(TEXT["readiness"], TEXT["latest_assessment"])
+    projects = snapshot.get("projects")
+    if not isinstance(projects, list) or not all(
+        isinstance(p, dict) and isinstance(p.get("repo"), str) and p["repo"].strip() for p in projects
+    ):
+        projects = []
+    if projects:
+        buttons = "".join(_choice("project", p["repo"], p["repo"], i == 0) for i, p in enumerate(projects))
+        head += f'<div class="mc-rp-windows" role="group" aria-label="Project">{buttons}</div>'
+    checks = _readiness_checks(projects[0], window) if projects else []
+    if not checks:
+        return head + f'<p class="mc-rp-note">{TEXT["no_assessment"]}</p>'
+    gaps = projects[0]["readiness"].get("knowledge_gaps")
+    if not isinstance(gaps, list) or not all(isinstance(g, str) and g.strip() for g in gaps):
+        gaps = [TEXT["not_assessed"]]
+    rows = "".join(f'<div class="mc-rp-mf"><span>{_e(g)}</span></div>' for g in gaps or [TEXT["none_recorded"]])
+    return (
+        f'{head}<div class="mc-rp-mgrid mc-rp-kvs">{_digest_card(TEXT["checks"], checks)}'
+        f'<div class="mc-rp-mcard"><span class="mc-rp-lab">{TEXT["gaps"]}</span>{rows}</div></div>'
+    )
 
 
 def render_main(snapshot: dict, window: Window = WINDOWS[0]) -> str:
     line = _span(_weeks(snapshot, window)) or TEXT["no_week"]
-    buttons = "".join(_window_button(w, w == window) for w in WINDOWS)
+    buttons = "".join(_choice("window", w.key, w.label, w == window) for w in WINDOWS)
     cells = "".join(_tile_html(t) for t in tiles(snapshot, window))
     return (
         '<div class="mc-rp"><div class="mc-rp-title"><span class="mc-rp-name" aria-hidden="true">Report</span>'
         f'<span class="mc-rp-week" id="mc-rp-week">{_e(line)}</span>'
         f'<div class="mc-rp-windows" id="mc-rp-windows" role="group" aria-label="Window">{buttons}</div></div>'
         f'<div class="mc-rp-tiles" id="mc-rp-tiles">{cells}</div>'
+        f'<section class="mc-rp-pan" id="mc-rp-readiness" aria-label="{TEXT["readiness"]}">'
+        f'{_readiness_html(snapshot, window)}</section>'
         f'<section class="mc-rp-pan mc-rp-outcomes" id="mc-rp-outcomes">'
         f'{_outcomes_inner_html(outcomes_view(snapshot, window))}</section>'
         f'<div class="mc-rp-row" id="mc-rp-ship">{_rounds_html(rounds_view(snapshot, window))}'
@@ -1178,6 +1233,8 @@ _REPORT_CONFIG = {
     "questions": [question for question, _ in TILES],
     "text": TEXT,
     "windows": [w._asdict() for w in WINDOWS],
+    "checks": CHECKS,
+    "readiness_states": READINESS_STATES,
     "token_cols": list(TOKEN_COLS),
     "model_cols": list(MODEL_COLS),
     "account_cols": list(ACCOUNT_COLS),
