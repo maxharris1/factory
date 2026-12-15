@@ -1339,6 +1339,7 @@ class QaWorker:
 
     def _progress(
         self, row: LaneRow, milestone: Milestone | None = None, now: float | None = None,
+        *, unavailable: bool = False,
     ) -> LaneProgress | None:
         recorder = self.progress
         if row.runner == LOCAL_DOCKER_RUNNER or recorder is None or isinstance(recorder, _ProgressDefault):
@@ -1349,7 +1350,12 @@ class QaWorker:
         with self._progress_lock:
             try:
                 observable = self._streams_activity(row.runner) and hasattr(self.runners.get(row.runner), "activity")
-                if milestone is None:
+                if unavailable:
+                    result = recorder.mark_unavailable(
+                        attempt, activity_observable=observable, launch_called_at=row.launch_called_at,
+                        started_at=row.started_at, agent_id=row.agent_id,
+                    )
+                elif milestone is None:
                     result = recorder.load(
                         attempt, activity_observable=observable, launch_called_at=row.launch_called_at,
                         started_at=row.started_at, agent_id=row.agent_id,
@@ -1850,6 +1856,7 @@ class QaWorker:
         try:
             if target.refused is not None:
                 self._note(row, f"replay log off ({target.refused})")
+                self._progress(row, unavailable=True)
                 polled, whole = times, True
             elif activity is None and not self._gets_checkpoints(row.runner):
                 polled, whole = times, True
@@ -1889,6 +1896,7 @@ class QaWorker:
     ) -> tuple[int, bool]:
         stream = self._streams.get(row.lane_id) or self._open_stream(row, target)
         if stream is None:
+            self._progress(row, unavailable=True)
             return 0, False
         self._streams[row.lane_id] = stream
         replay = stream.replay

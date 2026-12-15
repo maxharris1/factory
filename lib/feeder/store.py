@@ -62,6 +62,8 @@ _COLUMNS = (
     ("retarget_at", "REAL"),
     ("depends_on", "TEXT"),
     ("split_parent", "TEXT"),
+    ("split_origin", "TEXT"),
+    ("split_origin_at", "REAL"),
     ("ticket_type", "TEXT"),
 )
 
@@ -110,6 +112,11 @@ def ensure_tables(connection: sqlite3.Connection) -> None:
     for name, kind in _COLUMNS:
         if name not in present:
             connection.execute(f"ALTER TABLE {FEEDER_TABLE} ADD COLUMN {name} {kind}")
+    if "split_origin_at" not in present:
+        connection.execute(
+            f"UPDATE {FEEDER_TABLE} SET split_origin = COALESCE(split_origin, split_parent), split_origin_at = seen_at "
+            "WHERE COALESCE(split_origin, split_parent) IS NOT NULL"
+        )
     if "split_noted" not in present and _has_merge_states(connection):
         connection.execute(
             f"""

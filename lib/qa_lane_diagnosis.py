@@ -28,18 +28,23 @@ from lib.eval_lane_health import (
 )
 from lib.qa_attribution import Check, LaneChecks, Role, ScenarioResult, attribute_failure
 from lib.qa_lane_progress import (
-    SERIALIZED_KEYS,
     Attempt,
     LaneProgress,
     Milestone,
+    ObserverState,
     diagnose,
+    parse_observer_field,
 )
 from lib.qa_recovery import Action, QaFailure, recommend
+
+_ProgressEntry = tuple[Attempt, dict[Milestone, float], bool | None, ObserverState | None]
 
 STAGES: tuple[str, ...] = (
     "no-runner-response",
     "accepted-without-activity",
     "accepted-without-checkpoint",
+    "accepted-observer-unavailable",
+    "accepted-observer-unknown",
     "activity-without-checkpoint",
     "checkpoint-without-bundle",
     "handover-complete",
@@ -49,6 +54,8 @@ STALL_STAGES: frozenset[str] = frozenset({
     "no-runner-response",
     "accepted-without-activity",
     "accepted-without-checkpoint",
+    "accepted-observer-unavailable",
+    "accepted-observer-unknown",
     "activity-without-checkpoint",
     "checkpoint-without-bundle",
 })
@@ -56,6 +63,8 @@ SILENT_STAGES: frozenset[str] = frozenset({
     "no-runner-response",
     "accepted-without-activity",
     "accepted-without-checkpoint",
+    "accepted-observer-unavailable",
+    "accepted-observer-unknown",
     "activity-without-checkpoint",
     "unobserved",
 })
@@ -329,10 +338,13 @@ def _finite_float(value: object) -> float | None:
 
 def _parse_progress_record(
     raw: LaneProgress | Mapping[str, object],
-) -> tuple[Attempt, dict[Milestone, float], bool | None] | None:
+) -> _ProgressEntry | None:
     if isinstance(raw, LaneProgress):
-        return raw.attempt, dict(raw.observed), raw.activity_observable
-    if not isinstance(raw, Mapping) or set(raw.keys()) != SERIALIZED_KEYS:
+        return raw.attempt, dict(raw.observed), raw.activity_observable, raw.observer
+    if not isinstance(raw, Mapping):
+        return None
+    observer, observer_error = parse_observer_field(raw)
+    if observer_error is not None:
         return None
     lane_id, run_id, attempt_no, runner = raw["lane_id"], raw["run_id"], raw["attempt"], raw["runner"]
     if (
@@ -367,13 +379,13 @@ def _parse_progress_record(
         return None
     if reached is not None and reached != max(observed):
         return None
-    return Attempt(lane_id=lane_id, run_id=run_id, attempt=attempt_no, runner=runner), observed, None
+    return Attempt(lane_id=lane_id, run_id=run_id, attempt=attempt_no, runner=runner), observed, None, observer
 
 
 def _index_progress(
     progress_records: Iterable[LaneProgress | Mapping[str, object]],
-) -> dict[tuple[str, str], tuple[Attempt, dict[Milestone, float], bool | None] | None]:
-    indexed: dict[tuple[str, str], tuple[Attempt, dict[Milestone, float], bool | None] | None] = {}
+) -> dict[tuple[str, str], _ProgressEntry | None]:
+    indexed: dict[tuple[str, str], _ProgressEntry | None] = {}
     for raw in progress_records:
         parsed = _parse_progress_record(raw)
         if parsed is None:
@@ -388,14 +400,14 @@ def _index_progress(
 
 def _progress_before_cutoff(
     attempt: _ResolvedAttempt,
-    entry: tuple[Attempt, dict[Milestone, float], bool | None] | None,
+    entry: _ProgressEntry | None,
     *,
     until: float,
     activity_observable_runners: frozenset[str],
 ) -> LaneProgress | None:
     if entry is None:
         return None
-    prog_attempt, observed, explicit_observable = entry
+    prog_attempt, observed, explicit_observable, observer = entry
     if prog_attempt.runner != attempt.runner:
         return None
     before = {m: ts for m, ts in observed.items() if ts < until}
@@ -407,13 +419,16 @@ def _progress_before_cutoff(
         observable = True
     elif attempt.activity_observable is not None:
         observable = attempt.activity_observable
-    else:
+    elif observer == "available":
         observable = attempt.runner in activity_observable_runners
+    else:
+        observable = False
     return LaneProgress(
         attempt=prog_attempt,
         reached=max(before),
         observed=before,
         activity_observable=observable,
+        observer=observer,
     )
 
 

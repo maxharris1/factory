@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import secrets
@@ -11,7 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Generic, Protocol, TypeVar
 
 from lib import qa_capabilities as caps
 from lib import qa_charter, qa_exploration, qa_fixture_db
@@ -24,10 +26,14 @@ from lib.qa_lane_measure import LaneBinding, LaneMeasurement, LaneTarget, gate_e
 from lib.qa_storage import RESULT_CAP, RESULT_NAME
 
 _RESULT_STATUSES = frozenset({"PASS", "ISSUES", "BLOCKED"})
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+_HASH_CHUNK = 65536
+_HEX_LOWER = frozenset("0123456789abcdef")
 _WRITE_PROBES = frozenset(probe.id for probe in qa_charter.CATALOG if probe.writes)
 _SELECTION = "selection-rapid-switch"
 ProbeRunner = Callable[[Probe, Path, float], Observation]
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -66,9 +72,16 @@ class Declined:
 
 
 @dataclass(frozen=True)
+class ArtifactIntegrity:
+    intact: bool
+    mismatches: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Eligible:
     offer: qa_exploration.Offer
     probes: tuple[Probe, ...]
+    required: tuple[tuple[str, int, str], ...] = ()
 
 
 class RestoreFn(Protocol):
@@ -96,16 +109,161 @@ class Investigated:
     reset: ResetReport
     cleanup_ran: bool = True
     cleanup_error: str | None = None
+    artifacts: ArtifactIntegrity | None = None
 
 
-def _read_result(path: Path) -> object | Declined:
+@dataclass(frozen=True)
+class HandoverOutcome(Generic[T]):
+    investigation: Investigated | Declined | None
+    handover_result: T
+    investigation_error: str | None = None
+
+    @property
+    def artifacts(self) -> ArtifactIntegrity | None:
+        return self.investigation.artifacts if isinstance(self.investigation, Investigated) else None
+
+
+def _open_error(exc: OSError, target: str | Path, *, dir_fd: int | None = None) -> str:
+    if exc.errno == errno.ENOENT:
+        return "missing"
+    if exc.errno == errno.ELOOP:
+        return "symlinked"
+    if exc.errno == errno.ENOTDIR:
+        try:
+            info = os.lstat(target, dir_fd=dir_fd) if dir_fd is not None else os.lstat(target)
+        except OSError:
+            pass
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                return "symlinked"
+    return "not a file"
+
+
+def _hash_required(work_dir: Path, rel: str) -> tuple[int, str] | str:
+    parts = rel.split("/")
     try:
-        fd = os.open(path, _READ_FLAGS)
-    except OSError:
-        return Declined("no mandatory result")
+        dir_fd = os.open(work_dir, _DIR_FLAGS)
+    except OSError as exc:
+        return _open_error(exc, work_dir)
+    try:
+        for part in parts[:-1]:
+            try:
+                next_fd = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
+            except OSError as exc:
+                return _open_error(exc, part, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        try:
+            fd = os.open(parts[-1], _READ_FLAGS, dir_fd=dir_fd)
+        except OSError as exc:
+            return _open_error(exc, parts[-1], dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
+            return "not a file"
+        if info.st_nlink == 0:
+            return "missing"
+        if info.st_nlink != 1:
+            return "hardlinked"
+        digest = hashlib.sha256()
+        size = 0
+        while chunk := os.read(fd, _HASH_CHUNK):
+            size += len(chunk)
+            digest.update(chunk)
+        return size, digest.hexdigest()
+    except OSError:
+        return "not a file"
+    finally:
+        os.close(fd)
+
+
+def _valid_required_path(path: object) -> bool:
+    if type(path) is not str or not path or "\x00" in path or "\\" in path or path.startswith("/"):
+        return False
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    return parts[0] not in ("exploration", RESULT_NAME)
+
+
+def _collect_required(data: Mapping[str, object]) -> tuple[tuple[str, int, str], ...] | Declined:
+    groups: list[object] = []
+    if "artifacts" in data:
+        groups.append(data["artifacts"])
+    scenarios = data.get("scenarios")
+    assert isinstance(scenarios, list)
+    for scenario in scenarios:
+        if isinstance(scenario, Mapping) and "artifacts" in scenario:
+            groups.append(scenario["artifacts"])
+    seen: dict[str, tuple[int, str]] = {}
+    for group in groups:
+        if not isinstance(group, list):
+            return Declined("malformed required artifacts")
+        for entry in group:
+            if not isinstance(entry, Mapping):
+                return Declined("malformed required artifacts")
+            path = entry.get("path")
+            if not _valid_required_path(path):
+                return Declined("invalid required artifact path")
+            assert type(path) is str
+            size = entry.get("size")
+            sha256 = entry.get("sha256")
+            if (
+                type(size) is not int
+                or size < 0
+                or type(sha256) is not str
+                or len(sha256) != 64
+                or not all(ch in _HEX_LOWER for ch in sha256)
+            ):
+                return Declined("malformed required artifacts")
+            spec = (size, sha256)
+            if path in seen:
+                if seen[path] != spec:
+                    return Declined("conflicting required artifact")
+                continue
+            seen[path] = spec
+    return tuple((path, size, sha256) for path, (size, sha256) in seen.items())
+
+
+def _snapshot_required(
+    work_dir: Path, declared: tuple[tuple[str, int, str], ...]
+) -> Declined | None:
+    for rel, expected_size, expected_sha in declared:
+        actual = _hash_required(work_dir, rel)
+        if isinstance(actual, str):
+            return Declined(f"required artifact {rel}: {actual}")
+        if actual != (expected_size, expected_sha):
+            return Declined(f"required artifact {rel}: mismatch")
+    return None
+
+
+def _verify_required(work_dir: Path, required: tuple[tuple[str, int, str], ...]) -> ArtifactIntegrity:
+    mismatches: list[str] = []
+    for rel, expected_size, expected_sha in required:
+        actual = _hash_required(work_dir, rel)
+        if isinstance(actual, str):
+            mismatches.append(f"{rel}: {actual}")
+        elif actual != (expected_size, expected_sha):
+            mismatches.append(f"{rel}: modified")
+    return ArtifactIntegrity(intact=not mismatches, mismatches=tuple(mismatches))
+
+
+def _read_result(work_dir: Path) -> tuple[object, bytes] | Declined:
+    try:
+        dir_fd = os.open(work_dir, _DIR_FLAGS)
+    except OSError:
+        return Declined("no mandatory result")
+    try:
+        fd = os.open(RESULT_NAME, _READ_FLAGS, dir_fd=dir_fd)
+    except OSError:
+        return Declined("no mandatory result")
+    finally:
+        os.close(dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return Declined("no mandatory result")
         if info.st_size > RESULT_CAP:
             return Declined("malformed mandatory result")
@@ -116,15 +274,16 @@ def _read_result(path: Path) -> object | Declined:
     if len(raw) > RESULT_CAP:
         return Declined("malformed mandatory result")
     try:
-        return json.loads(raw.decode("utf-8"))
+        return json.loads(raw.decode("utf-8")), raw
     except (ValueError, RecursionError):
         return Declined("malformed mandatory result")
 
 
-def _check_result(request: InvestigationRequest) -> Declined | None:
-    data = _read_result(request.work_dir / RESULT_NAME)
-    if isinstance(data, Declined):
-        return data
+def _check_result(request: InvestigationRequest) -> tuple[tuple[str, int, str], ...] | Declined:
+    loaded = _read_result(request.work_dir)
+    if isinstance(loaded, Declined):
+        return loaded
+    data, raw = loaded
     if not isinstance(data, Mapping):
         return Declined("malformed mandatory result")
     status, scenarios = data.get("status"), data.get("scenarios")
@@ -141,7 +300,10 @@ def _check_result(request: InvestigationRequest) -> Declined | None:
         return Declined("mandatory result is for another run or lane")
     if data.get("commit") != request.binding.revision:
         return Declined("mandatory result is for another head")
-    return None
+    declared = _collect_required(data)
+    if isinstance(declared, Declined):
+        return declared
+    return ((RESULT_NAME, len(raw), hashlib.sha256(raw).hexdigest()), *declared)
 
 
 def _remaining(deadline: float, clock: Callable[[], float]) -> float | None:
@@ -247,9 +409,9 @@ def check_eligibility(
     if found.action != "read":
         return Declined("write exploration refused: the lane is read-only")
 
-    refused = _check_result(request)
-    if refused is not None:
-        return refused
+    required = _check_result(request)
+    if isinstance(required, Declined):
+        return required
 
     gated = gate_exploration(
         request.measurement, request.binding, found, request.scenarios, request.qa, kind=request.kind
@@ -272,7 +434,10 @@ def check_eligibility(
     probes = _select_probes(gated, request.requested)
     if isinstance(probes, Declined):
         return probes
-    return Eligible(offer=gated, probes=probes)
+    refused = _snapshot_required(request.work_dir, required[1:])
+    if refused is not None:
+        return refused
+    return Eligible(offer=gated, probes=probes, required=required)
 
 
 def _write_json(path: Path, data: object) -> None:
@@ -476,4 +641,35 @@ def investigate(
         parsed = qa_exploration.read(
             request.work_dir, offer, run_id=binding.run_id, lane=request.lane_no, commit=binding.revision
         )
-    return Investigated(parsed, actions, reset, cleanup_error=cleanup_error)
+    artifacts = _verify_required(request.work_dir, eligible.required)
+    return Investigated(parsed, actions, reset, cleanup_error=cleanup_error, artifacts=artifacts)
+
+
+def investigate_and_handover(
+    request: InvestigationRequest,
+    runners: Mapping[str, ProbeRunner],
+    handover: Callable[[], T],
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    cleanup: Callable[[], None] | None = None,
+    restore: RestoreFn | None = qa_fixture_db.restore,
+    readback_check: ReadbackCheck | None = None,
+) -> HandoverOutcome[T]:
+    investigation: Investigated | Declined | None = None
+    investigation_error: str | None = None
+    try:
+        investigation = investigate(
+            request,
+            runners,
+            clock=clock,
+            cleanup=cleanup,
+            restore=restore,
+            readback_check=readback_check,
+        )
+    except Exception as exc:
+        investigation_error = type(exc).__name__
+    return HandoverOutcome(
+        investigation=investigation,
+        handover_result=handover(),
+        investigation_error=investigation_error,
+    )

@@ -154,3 +154,42 @@ def test_edited_body_replaces_values_even_when_done(tmp_path: Path) -> None:
     assert stored["8"]["depends_on"] == "[]"
     assert stored["8"]["split_parent"] is None
     assert stored["8"]["ticket_type"] is None
+
+
+def test_split_origin_keeps_the_first_recorded_parent(tmp_path: Path) -> None:
+    clock = [10_000.0]
+    feeder, _, github, _ = make_feeder(tmp_path, now=clock)
+    github.issues[HOME] = [issue(7, body="Split from #40"), issue(8, body="Split from #41"), issue(9)]
+    feeder.feed_once()
+
+    clock[0] += 60.0
+    github.issues[HOME] = [issue(7), issue(8, body="Split from #41"), issue(9, body="Split from #42")]
+    feeder.feed_once()
+
+    clock[0] += 60.0
+    github.issues[HOME] = [issue(7, body="Split from #55"), issue(8, body="Split from #41"), issue(9)]
+    feeder.feed_once()
+
+    stored = rows(tmp_path / "orch.db")
+    assert (stored["7"]["split_parent"], stored["7"]["split_origin"], stored["7"]["split_origin_at"]) == ("55", "40", 10_000.0)
+    assert (stored["8"]["split_parent"], stored["8"]["split_origin"], stored["8"]["split_origin_at"]) == ("41", "41", 10_000.0)
+    assert (stored["9"]["split_parent"], stored["9"]["split_origin"], stored["9"]["split_origin_at"]) == (None, "42", 10_060.0)
+
+
+def test_upgrade_keeps_recorded_split_parent_as_origin(tmp_path: Path) -> None:
+    clock = [10_000.0]
+    feeder, _, github, _ = make_feeder(tmp_path, now=clock)
+    github.issues[HOME] = [issue(7, body="Split from #40"), issue(8)]
+    feeder.feed_once()
+    with sqlite3.connect(tmp_path / "orch.db") as connection:
+        connection.execute(f"ALTER TABLE {FEEDER_TABLE} DROP COLUMN split_origin")
+        connection.execute(f"ALTER TABLE {FEEDER_TABLE} DROP COLUMN split_origin_at")
+        ensure_tables(connection)
+
+    clock[0] += 60.0
+    github.issues[HOME] = [issue(7), issue(8)]
+    feeder.feed_once()
+
+    stored = rows(tmp_path / "orch.db")
+    assert (stored["7"]["split_parent"], stored["7"]["split_origin"], stored["7"]["split_origin_at"]) == (None, "40", 10_000.0)
+    assert (stored["8"]["split_origin"], stored["8"]["split_origin_at"]) == (None, None)

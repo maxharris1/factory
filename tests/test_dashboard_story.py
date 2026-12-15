@@ -94,7 +94,6 @@ STORY_IDS = BAR + ["hud", "storyview"]
 RUNNING = "maxharris1/cleffy#40"
 QUEUED = "maxharris1/cleffy#12"
 TRACKED = {"running": RUNNING, "queued": QUEUED, **RECORD}
-SAYS = ("Where it is.", "How it got here.", "What comes next.")
 
 
 def _fixture(tmp_path: Path) -> dict:
@@ -122,81 +121,20 @@ def _text(markup: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", markup))
 
 
-def _says(markup: str) -> dict[str, str]:
-    block = re.search(r'<div class="st-say">(.*?)</div>', markup, re.S)
-    assert block, "the hero holds the three sentences"
-    lines = [_text(p) for p in re.findall(r"<p>(.*?)</p>", block.group(1), re.S)]
-    assert [line.split(".")[0] + "." for line in lines] == list(SAYS)
-    return {head: line[len(head) + 1:] for head, line in zip(SAYS, lines)}
-
-
-def _tiles(markup: str) -> list[str]:
-    return re.findall(r'<div class="jd-tile"><b[^>]*>.*?</b><span>([^<]*)</span></div>', markup)
-
-
-def _listed(sentence: str, lead: str) -> set[str]:
-    assert sentence.startswith(lead) and sentence.endswith("."), sentence
-    return set(re.split(r", | or ", sentence[len(lead):-1]))
-
-
 @needs_node
 @pytest.mark.parametrize("kind", list(TRACKED))
-def test_a_tracked_ticket_opens_with_its_crumb_hero_strip_and_journey(tmp_path: Path, kind: str) -> None:
+def test_a_tracked_ticket_opens_with_its_band_journey_and_view(tmp_path: Path, kind: str) -> None:
     address = TRACKED[kind]
     markup = _story(tmp_path, _fixture(tmp_path), _query(address))
-    assert markup.startswith(f'<article class="jobpage ticketpage st-page" data-ticket="{html.escape(address)}">')
-    crumb = re.search(r'<nav class="jd-crumb" aria-label="Breadcrumb">(.*?)</nav>', markup, re.S)
-    assert crumb and '<a href="tickets.html">Tickets</a>' in crumb.group(1)
-    assert re.search(r'<section class="jd-hero"><canvas class="px"[^>]*data-px-key="story-hero"', markup)
-    _says(markup)
-    assert len(_tiles(markup)) == 4, _tiles(markup)
+    assert markup.startswith(f'<article class="jobpage ticketpage st-page" data-ticket="{html.escape(address)}">'
+                             '<section class="tb-band"')
+    assert '<section class="tk-view" id="tk-view">' in markup
     assert '<canvas class="jd-journey"' in markup
+    assert '<nav class="jd-crumb"' not in markup
+    assert '<section class="jd-hero"' not in markup
+    assert 'data-sec="story"' not in markup
+    assert "story-hero" not in markup
     assert "ticket-hero-" not in markup
-
-
-@needs_node
-def test_a_running_ticket_says_where_it_is_and_what_can_come_next(tmp_path: Path) -> None:
-    snapshot = _fixture(tmp_path)
-    says = _says(_story(tmp_path, snapshot, _query(RUNNING)))
-    assert says["Where it is."] == "codex runs the review job in review, round 2 of 3, on box."
-    assert says["How it got here."].startswith("It went from fixing to review")
-    assert says["How it got here."].endswith(", 4 hops in all.")
-    edges = {edge["to"] for edge in snapshot["statechart"]["edges"] if edge["from"] == "review"}
-    assert edges and _listed(says["What comes next."], "It can go to ") == edges
-
-
-@needs_node
-def test_a_queued_and_an_idle_ticket_say_where_they_wait(tmp_path: Path) -> None:
-    snapshot = _fixture(tmp_path)
-    assert _says(_story(tmp_path / "q", snapshot, _query(QUEUED)))["Where it is."] == \
-        "The clarify job waits for grok in building."
-    idle = _says(_story(tmp_path / "i", snapshot, _query(RECORD["idle"])))
-    assert idle["Where it is."] == "No job runs. It waits in waiting-max."
-    assert idle["How it got here."] == "It went from intake to waiting-max, 1 hop in all."
-
-
-@needs_node
-def test_a_shipped_ticket_opens_with_sentences_and_tiles_from_its_record(tmp_path: Path) -> None:
-    snapshot = _fixture(tmp_path)
-    markup = _story(tmp_path, snapshot, _query(SHIPPED))
-    says = _says(markup)
-    assert says["Where it is."].startswith("It shipped, merged ")
-    assert says["How it got here."] == "It went from building to merged (PR merged), 2 hops in all."
-    assert says["What comes next."] == "Nothing. It shipped."
-    assert _tiles(markup) == ["total, intake to merge", "revise rounds", "0 off-chart", "cost"]
-    assert "1h 30m" in _text(markup) and "no reading" in _text(markup)
-
-
-@needs_node
-def test_a_stopped_ticket_opens_with_sentences_and_tiles_from_its_record(tmp_path: Path) -> None:
-    snapshot = _fixture(tmp_path)
-    markup = _story(tmp_path, snapshot, _query(RECORD["stopped"]))
-    says = _says(markup)
-    record = snapshot[RECORDS][RECORD["stopped"]]
-    assert says["Where it is."] == "It stopped as stuck in intake."
-    ways = {way["to"] for way in record["stopped"]["ways_out"]}
-    assert _listed(says["What comes next."], "A person can move it to ") == ways
-    assert _tiles(markup) == ["time stopped", "before it stopped", "revise round", "jobs run"]
 
 
 @needs_node
@@ -256,16 +194,6 @@ def test_story_redraws_on_hashchange(tmp_path: Path) -> None:
 def test_every_ticket_kind_has_four_story_tiles() -> None:
     assert story.STORY_TILES.keys() == story.TICKET_KINDS.keys()
     assert all(len(tiles) == 4 for tiles in story.STORY_TILES.values())
-
-
-def _rows(markup: str) -> list[dict]:
-    section = re.search(r'<section class="jd-panel st-story" data-sec="story">(.*?)</section>', markup, re.S)
-    assert section, "the story section follows the Journey"
-    rows = re.findall(r'<li class="st-row([^"]*)" data-visit="(\d+)">(.*?)(?=<li class="st-row|$)',
-                      section.group(1), re.S)
-    return [{"cls": set(cls.split()), "visit": int(visit), "markup": body,
-             "state": _text(re.search(r'<span class="st-state">(.*?)</span>', body, re.S).group(1))}
-            for cls, visit, body in rows]
 
 
 def _running(snapshot: dict) -> dict:
@@ -358,221 +286,6 @@ REVISE = {"id": "9002", "author": "codex", "created_at": "2027-01-15T08:00:00Z",
           "text": "VERDICT: REVISE\n<b>not markup</b>", "truncated": False,
           "parsed": {"kind": "verdict", "verdict": "REVISE",
                      "findings": [{"id": "f-1", "text": "the guard is missing"}, {"id": "f-2", "text": "no test"}]}}
-REVIEW_KEY = {"attr": {"data-key": "st-verdict:" + QUEUED + ":2"}}
-
-
-@needs_node
-def test_the_story_has_one_row_per_visit_in_time_order_and_marks_the_last_now(tmp_path: Path) -> None:
-    markup = _story(tmp_path, _fixture(tmp_path), _query(RUNNING))
-    rows = _rows(markup)
-    assert [row["state"] for row in rows] == ["intake", "building", "review", "fixing", "review · now"]
-    assert [row["visit"] for row in rows] == [0, 1, 2, 3, 4]
-    assert ["now" in row["cls"] for row in rows] == [False] * 4 + [True]
-    assert [_text(re.search(r'<span class="st-num">(.*?)</span>', row["markup"]).group(1)) for row in rows] == \
-        ["01", "02", "03", "04", "05"]
-    assert {row["visit"] for row in rows if "review" in row["cls"]} == {2, 4}
-    assert "5 visits · oldest first" in _text(markup)
-
-
-@needs_node
-def test_rows_follow_time_not_the_recorded_order(tmp_path: Path) -> None:
-    snapshot = _fixture(tmp_path)
-    visits = _running(snapshot)["flow"]["visits"]
-    visits[1]["started_at"], visits[3]["started_at"] = visits[3]["started_at"], visits[1]["started_at"]
-    rows = _rows(_story(tmp_path, snapshot, _query(RUNNING)))
-    assert [row["visit"] for row in rows] == [0, 3, 2, 1, 4]
-    assert [row["state"] for row in rows] == ["intake", "fixing", "review", "building", "review · now"]
-
-
-@needs_node
-@pytest.mark.parametrize(("kind", "now"), [("shipped", False), ("stopped", False), ("idle", True)])
-def test_only_a_ticket_in_flight_has_a_now_row(tmp_path: Path, kind: str, now: bool) -> None:
-    rows = _rows(_story(tmp_path, _fixture(tmp_path), _query(TRACKED[kind])))
-    assert rows
-    assert ["now" in row["cls"] for row in rows] == [False] * (len(rows) - 1) + [now]
-    assert "st-facts" not in "".join(row["markup"] for row in rows)
-
-
-def _facts(row: dict) -> dict[str, str]:
-    block = re.search(r'<dl class="st-facts">(.*?)</dl>', row["markup"], re.S)
-    assert block, row["markup"]
-    pairs = re.findall(r"<dt>(.*?)</dt><dd>(.*?)</dd>", block.group(1), re.S)
-    return {_text(k): _text(v) for k, v in pairs}
-
-
-@needs_node
-def test_the_now_row_shows_the_live_jobs_model_effort_host_tokens_and_revision(tmp_path: Path) -> None:
-    snapshot = _fixture(tmp_path)
-    row = _running(snapshot)
-    row["exposure"].update(model="gpt-5.5", effort="high", host="box", factory_revision="abc1234")
-    row["telemetry"] = {"tokens_in": 12345, "tokens_out": 678, "tokens_known": True}
-    rows = _rows(_story(tmp_path, snapshot, _query(RUNNING)))
-    assert _facts(rows[-1]) == {"job": "h-review", "model": "gpt-5.5", "effort": "high", "host": "box",
-                                "tokens": "12k in · 678 out", "factory revision": "abc1234"}
-    assert all("st-facts" not in r["markup"] for r in rows[:-1])
-
-
-@needs_node
-def test_the_now_row_says_unknown_for_each_missing_fact(tmp_path: Path) -> None:
-    rows = _rows(_story(tmp_path, _fixture(tmp_path), _query(RUNNING)))
-    assert _facts(rows[-1]) == {"job": "h-review", "model": "unknown", "effort": "unknown", "host": "unknown",
-                                "tokens": "unknown", "factory revision": "unknown"}
-
-
-def _review(out: dict, visit: int) -> dict:
-    return next(row for row in _rows(out["html"]["storyview"]) if row["visit"] == visit)
-
-
-@needs_node
-def test_opening_a_review_row_reads_its_verdict_once_and_shows_each_blocking_finding(tmp_path: Path) -> None:
-    out = _run(tmp_path, _fixture(tmp_path), _query(QUEUED), [["open", REVIEW_KEY], ["settle", None]],
-               {"/api/ask": {"status": 200, "body": REVISE}})
-    row = _review(out, 2)
-    assert "review" in row["cls"]
-    assert re.search(r'<details class="st-verdict"[^>]* open="">', row["markup"])
-    text = _text(row["markup"])
-    assert "Verdict: REVISE" in text
-    assert '<pre class="st-text">VERDICT: REVISE\n&lt;b&gt;not markup&lt;/b&gt;</pre>' in row["markup"]
-    findings = re.search(r'<ol class="st-findings">(.*?)</ol>', row["markup"], re.S)
-    assert findings and re.findall(r"<li><b>(.*?)</b>(.*?)</li>", findings.group(1)) == \
-        [("f-1", " the guard is missing"), ("f-2", " no test")]
-    assert re.search(r'<a href="https://github.com/maxharris1/cleffy/issues/12#issuecomment-9002"'
-                     r' rel="noopener noreferrer" target="_blank">', row["markup"])
-    assert out["asks"] == ["/api/ask?repo=maxharris1%2Fcleffy&id=9002"]
-
-
-@needs_node
-def test_a_closed_review_row_is_not_read(tmp_path: Path) -> None:
-    out = _run(tmp_path, _fixture(tmp_path), _query(QUEUED), [["settle", None]],
-               {"/api/ask": {"status": 200, "body": REVISE}})
-    row = _review(out, 2)
-    assert re.search(r'<details class="st-verdict"[^>]*>', row["markup"])
-    assert 'open=""' not in row["markup"]
-    assert out["asks"] == []
-
-
-@needs_node
-@pytest.mark.parametrize(("status", "body", "reason"), [
-    (401, {"error": "no-session"}, "you are not signed in to GitHub"),
-    (403, {"error": "not-approver"}, "your GitHub account is not an approver"),
-    (404, {"error": "not-in-snapshot"}, "the factory no longer lists this comment"),
-    (429, {"error": "rate-limited"}, "too many reads, try again shortly"),
-    (502, {"error": "github", "github_status": 503}, "GitHub answered 503"),
-    (400, {"error": "bad-id"}, "bad-id"),
-    (404, None, "this dashboard does not read GitHub"),
-])
-def test_an_unreadable_verdict_says_why_and_still_links_the_comment(
-        tmp_path: Path, status: int, body: dict, reason: str) -> None:
-    out = _run(tmp_path, _fixture(tmp_path), _query(QUEUED), [["open", REVIEW_KEY], ["settle", None]],
-               {"/api/ask": {"status": status, "body": body}})
-    row = _review(out, 2)
-    assert f"The verdict could not be read: {reason}." in _text(row["markup"])
-    assert '<a href="https://github.com/maxharris1/cleffy/issues/12#issuecomment-9002"' in row["markup"]
-    assert len(out["asks"]) == 1
-
-
-@needs_node
-def test_an_open_review_row_stays_open_across_polls_and_is_read_once(tmp_path: Path) -> None:
-    out = _run(tmp_path, _fixture(tmp_path), _query(QUEUED),
-               [["open", REVIEW_KEY], ["settle", None], ["poll", None], ["poll", None], ["poll", None]],
-               {"/api/ask": {"status": 200, "body": REVISE}})
-    assert out["fetches"] >= 4, "each poll fetched status.json again"
-    row = _review(out, 2)
-    assert re.search(r'<details class="st-verdict"[^>]* open="">', row["markup"])
-    assert "Verdict: REVISE" in _text(row["markup"])
-    assert out["asks"] == ["/api/ask?repo=maxharris1%2Fcleffy&id=9002"]
-
-
-@needs_node
-def test_a_review_round_with_no_verdict_comment_says_so_and_links_the_pr(tmp_path: Path) -> None:
-    out = _run(tmp_path, _fixture(tmp_path), _query(RUNNING),
-               [["open", {"attr": {"data-key": "st-verdict:" + RUNNING + ":2"}}], ["settle", None]])
-    row = _review(out, 2)
-    text = _text(row["markup"])
-    assert "The verdict could not be read: no verdict comment is recorded for this round." in text
-    assert "ready, CI green or ready, CI pending, start_before_ci, round 1" in text
-    assert '<a href="https://github.com/maxharris1/cleffy/pull/40" rel="noopener noreferrer" target="_blank">' in \
-        row["markup"]
-    assert out["asks"] == []
-
-
-@needs_node
-def test_the_now_row_shows_the_whole_factory_revision(tmp_path: Path) -> None:
-    from tests.dashboard_test_support import EXPOSURE_ADDRESS, REAL, _exposed
-
-    facts = _facts(_rows(_story(tmp_path, _exposed(tmp_path, REAL), _query(EXPOSURE_ADDRESS)))[-1])
-    assert (facts["model"], facts["effort"], facts["host"], facts["factory revision"]) == \
-        (REAL.model, REAL.effort, REAL.host, REAL.factory_revision)
-
-
-@needs_node
-def test_a_requeued_ticket_s_now_row_does_not_show_the_last_run_s_tokens(tmp_path: Path) -> None:
-    from tests.dashboard_test_support import _requeued_after_a_run
-
-    rows = _rows(_story(tmp_path, _requeued_after_a_run(tmp_path), _query("maxharris1/cleffy#52")))
-    assert "now" in rows[-1]["cls"]
-    assert _facts(rows[-1])["tokens"] == "not started"
-
-
-@needs_node
-def test_a_stopped_ticket_with_a_queued_stuck_notice_has_no_now_row(tmp_path: Path) -> None:
-    from lib.dashboard import collect_snapshot
-    from lib.queue import JobRequest, SQLiteJobQueue
-    from tests.test_dashboard import NOW, seeded
-
-    db, log = seeded(tmp_path)
-    SQLiteJobQueue(db, clock=lambda: NOW).enqueue(
-        JobRequest(repo="aut0-code/aut0", ticket_id="AUT-7", action="stuck", recipient="grok",
-                   source_comment_id="1", timeout_seconds=600), dedupe_key="stuck:AUT-7")
-    snapshot = collect_snapshot(db, log, now=NOW)
-    assert snapshot[RECORDS][RECORD["stopped"]]["stopped"]["state"] == "stuck"
-    assert any(row["ticket_id"] == "AUT-7" and row["action"] == "stuck" for row in snapshot["queued"])
-    rows = _rows(_story(tmp_path, snapshot, _query(RECORD["stopped"])))
-    assert [row["state"] for row in rows] == ["intake", "stuck"]
-    assert not any("now" in row["cls"] for row in rows)
-    assert "st-facts" not in "".join(row["markup"] for row in rows)
-
-
-@needs_node
-def test_a_review_visit_with_no_recorded_job_opens_to_say_no_verdict_is_recorded(tmp_path: Path) -> None:
-    from lib.dashboard import collect_snapshot
-    from tests.test_dashboard import NOW
-    from tests.test_dashboard_ticket_records import _shipped
-
-    db, log = _shipped(tmp_path)
-    snapshot = collect_snapshot(db, log, now=NOW)
-    address = "maxharris1/cleffy#80"
-    visits = snapshot[RECORDS][address]["visits"]
-    reviews = [i for i, visit in enumerate(visits) if visit["state"] == "review"]
-    assert reviews == [2, 4] and all(not visits[i]["jobs"] for i in reviews)
-    actions = [["open", {"attr": {"data-key": f"st-verdict:{address}:{i}"}}] for i in reviews]
-    out = _run(tmp_path, snapshot, _query(address), actions + [["settle", None]])
-    for i in reviews:
-        row = _review(out, i)
-        assert "review" in row["cls"]
-        assert re.search(r'<details class="st-verdict"[^>]* open="">', row["markup"])
-        assert "The verdict could not be read: no verdict comment is recorded for this round." in _text(row["markup"])
-        assert '<a href="https://github.com/maxharris1/cleffy/pull/80"' in row["markup"]
-    assert out["asks"] == []
-
-
-@needs_node
-def test_a_comment_that_holds_no_verdict_says_so_and_still_links_it(tmp_path: Path) -> None:
-    from tests.test_dashboard_http import github_comment, server_module
-
-    body = ("<!-- orch:v1 kind=questions from=codex-bot role=reviewer -->\n"
-            "## Questions\n1. Which user should own this report?")
-    read = server_module.read_ask("9002", github_comment(body))
-    assert read.parsed["kind"] == "questions"
-    answer = {**read._asdict(), "url": REVISE["url"]}
-    out = _run(tmp_path, _fixture(tmp_path), _query(QUEUED), [["open", REVIEW_KEY], ["settle", None]],
-               {"/api/ask": {"status": 200, "body": answer}})
-    row = _review(out, 2)
-    text = _text(row["markup"])
-    assert "Which user should own this report?" in text
-    assert "No verdict was posted in this comment." in text
-    assert "No blocking findings." not in text and "Verdict:" not in text
-    assert '<a href="https://github.com/maxharris1/cleffy/issues/12#issuecomment-9002"' in row["markup"]
 
 
 def _panel(markup: str, sec: str) -> str | None:
@@ -610,8 +323,11 @@ def test_what_can_happen_next_lists_the_successors_of_a_shipped_ticket_s_state(t
 def test_every_ticket_shows_the_run_view_and_no_live_run_panel(tmp_path: Path, kind: str) -> None:
     markup = _story(tmp_path, _fixture(tmp_path), _query(TRACKED[kind]))
     assert _panel(markup, "liverun") is None and "Live run" not in markup
-    assert '<div class="rv-side"><div class="rv-rail" id="run-rail">' in markup
-    assert 'No plan published' in markup
+    if kind in ("running", "queued"):
+        assert '<div class="rv-side"><div class="rv-rail" id="run-rail">' in markup
+        assert 'No plan published' in markup
+    else:
+        assert '<p class="empty">No runs yet</p>' in markup
 
 
 LIVE_PLAN = [
@@ -857,12 +573,11 @@ def _with_label_api(harness: str) -> str:
         "      const btn = pick({cls: 'st-hold'});\n"
         "      const note = find(body, n => n.className.split(' ').includes('st-hold-note'));\n"
         "      const out = find(body, n => n.className.split(' ').includes('st-hold-out'));\n"
-        "      const actions = find(body, n => n.className.split(' ').includes('st-actions'));\n"
-        "      const tiles = actions && actions.parentNode && actions.parentNode.children[0];\n"
+        "      const actions = find(body, n => n.className.split(' ').includes('st-actions') &&\n"
+        "        n.parentNode.className.split(' ').includes('tb-controls'));\n"
         "      steps.push({label: btn ? btn.textContent : null, disabled: btn ? btn.getAttribute('disabled') : null,\n"
         "        note: note ? note.textContent : null, status: out ? out.textContent : null,\n"
-        "        tone: out ? out.className : null, actions: !!actions,\n"
-        "        underTiles: !!(tiles && tiles.className.split(' ').includes('jd-tiles'))});\n"
+        "        tone: out ? out.className : null, actions: !!actions});\n"
         "    } else if (kind === 'answer') {\n"
         "      evalsAnswer[arg.path] = arg.reply;\n"
         "    } else if (kind === 'reply-state' || kind === 'reply-label') {\n"
@@ -922,27 +637,16 @@ def _hold_button(markup: str) -> str:
     return match.group(0)
 
 
-def _aside_order(markup: str) -> None:
-    aside = markup.index('class="st-aside"')
-    tiles = markup.index('class="jd-tiles"')
-    actions = markup.index('class="st-actions"')
-    cols = markup.index('class="st-cols"')
-    assert aside < tiles < actions < cols
-    assert markup.count('class="jd-tiles"') == 1
-    assert markup.count('class="st-actions"') == 1
-
-
 @needs_node
 @pytest.mark.parametrize("on,label", [(False, HOLD_AT_SHIP), (True, RELEASE_THE_HOLD)])
-def test_an_open_github_pr_shows_hold_or_release_under_the_tiles(tmp_path: Path, on: bool, label: str) -> None:
+def test_an_open_github_pr_shows_hold_or_release_in_band_controls(tmp_path: Path, on: bool, label: str) -> None:
     out = _hold_run(tmp_path, _eligible(tmp_path), [], _state_api(on))
     markup = out["html"]["storyview"]
-    _aside_order(markup)
+    assert '<div class="tb-controls">' in markup and markup.count('class="st-actions"') == 1
     button = _hold_button(markup)
     assert label in button and "disabled" not in button
     other = RELEASE_THE_HOLD if label == HOLD_AT_SHIP else HOLD_AT_SHIP
     assert other not in button
-    assert len(_tiles(markup)) == 4
     assert out["posts"] == [{
         "path": "/api/label/state", "method": "POST",
         "headers": {"Content-Type": "application/json", "X-Factory-CSRF": "x"},
@@ -959,7 +663,7 @@ def test_hold_checks_the_label_before_drawing_an_enabled_button(tmp_path: Path) 
     ], {})
     loading, ready = out["steps"]
     assert loading == {"label": HOLD_AT_SHIP, "disabled": "disabled", "note": None, "status": CHECKING,
-                       "tone": "st-hold-out", "actions": True, "underTiles": True}
+                       "tone": "st-hold-out", "actions": True}
     assert ready["label"] == HOLD_AT_SHIP and ready["disabled"] is None and ready["status"] is None
     assert out["posts"] == [{
         "path": "/api/label/state", "method": "POST",
@@ -1020,16 +724,18 @@ def test_a_refused_hold_stays_put_and_says_nothing_changed(
     (403, {"error": "csrf"}, "Refresh the page to renew your session before trying again. Nothing was changed."),
     (502, {"error": "github", "github_status": 401}, "GitHub answered 401. Nothing was changed."),
 ])
-def test_a_dead_session_disables_hold_and_asks_for_sign_in(
+def test_a_dead_session_signs_out_and_drops_hold(
     tmp_path: Path, status: int, body: dict, sentence: str,
 ) -> None:
-    out = _hold_run(tmp_path, _eligible(tmp_path), [["click", {"cls": "st-hold"}], ["settle", None]],
+    out = _hold_run(tmp_path, _eligible(tmp_path),
+                    [["click", {"attr": {"data-band": "next"}}], ["click", {"cls": "st-hold"}], ["settle", None]],
                     {**_state_api(False), "/api/label": {"status": status, "body": body}})
     markup = out["html"]["storyview"]
-    button = _hold_button(markup)
-    assert HOLD_AT_SHIP in button and 'disabled="disabled"' in button
-    assert SIGN_IN_NOTE in markup and sentence in markup
+    assert sentence in markup
+    assert 'class="tb-act-out bad" role="status"' in markup
+    assert "st-hold" not in markup
     assert "signed in as" not in markup
+    assert [post["path"] for post in out["posts"]] == ["/api/label/state", "/api/label"]
 
 
 @needs_node
@@ -1081,16 +787,14 @@ def test_a_refusal_survives_the_recheck_a_snapshot_starts(
 
 @needs_node
 @pytest.mark.parametrize("session", [None, {"signed_in": False}])
-def test_signed_out_hold_is_disabled_and_posts_nothing(tmp_path: Path, session: dict | None) -> None:
+def test_signed_out_shows_no_hold_button_and_posts_nothing(tmp_path: Path, session: dict | None) -> None:
     api = {"/api/session": {"status": 404, "body": {}}} if session is None else {
         "/api/session": {"status": 200, "body": session},
     }
-    out = _hold_run(tmp_path, _eligible(tmp_path), [["click", {"cls": "st-hold"}]], api)
+    out = _hold_run(tmp_path, _eligible(tmp_path), [], api)
     markup = out["html"]["storyview"]
-    button = _hold_button(markup)
-    assert HOLD_AT_SHIP in button and 'disabled="disabled"' in button
-    assert SIGN_IN_NOTE in markup
-    assert RELEASE_THE_HOLD not in markup
+    assert "st-hold" not in markup
+    assert HOLD_AT_SHIP not in _text(markup) and RELEASE_THE_HOLD not in _text(markup)
     assert out["posts"] == []
 
 
@@ -1475,3 +1179,34 @@ def test_story_core_compact_rounds_half_up(tmp_path: Path) -> None:
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == ["0", "999", "1.0k", "1.3k", "6.9k", "10.0k", "10k", "184k", "999k", "1.3M"]
+
+
+@needs_node
+def test_story_article_holds_only_the_band_and_selected_view(tmp_path: Path) -> None:
+    out = _run(tmp_path, _fixture(tmp_path), _query(RUNNING))
+    markup = out["html"]["storyview"]
+    assert '<nav class="jd-crumb"' not in markup
+    assert '<section class="jd-hero"' not in markup
+    assert 'data-sec="story"' not in markup
+    assert '>Story<' not in markup
+    match = re.match(
+        r'^<article class="jobpage ticketpage st-page"[^>]*>'
+        r'(<section class="tb-band"[^>]*>.*</section>)'
+        r'(<section class="tk-view" id="tk-view">.*</section>)</article>$',
+        markup,
+        re.S,
+    )
+    assert match, markup
+
+
+@needs_node
+def test_a_ticket_with_no_jobs_shows_no_runs_yet_in_the_view(tmp_path: Path) -> None:
+    snapshot = _fixture(tmp_path)
+    idle = RECORD["idle"]
+    for visit in snapshot[RECORDS][idle]["visits"]:
+        visit["jobs"] = []
+    markup = _story(tmp_path, snapshot, _query(idle))
+    view = re.search(r'<section class="tk-view" id="tk-view">(.*?)</section>', markup, re.S)
+    assert view, markup
+    assert _text(view.group(1)).strip() == "No runs yet"
+    assert "No live transcript" not in view.group(1)

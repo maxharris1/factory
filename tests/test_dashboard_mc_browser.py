@@ -1206,14 +1206,10 @@ STORY_LAYOUT = r"""
     return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]; };
   const art = document.querySelector('#storyview article.st-page');
   return {
-    strip: box(art.querySelector('.jd-hero > canvas.px')),
-    tiles: [...art.querySelectorAll('.jd-tiles .jd-tile')].map(box),
     band: box(art.querySelector('.tb-band')), view: box(art.querySelector('#tk-view')),
-    main: box(art.querySelector('.st-main')), run: box(art.querySelector('#tk-view .rv-main')),
+    run: box(art.querySelector('#tk-view .rv-main')),
     rail: box(art.querySelector('#tk-view .rv-side')),
-    panels: [...art.querySelectorAll('.st-cols section[data-sec], #tk-view > section[data-sec]')]
-      .map(n => [n.getAttribute('data-sec'), box(n)]).sort((a, b) => a[1][1] - b[1][1] || a[1][0] - b[1][0]),
-    main_secs: [...art.querySelectorAll('.st-main > section')].map(n => n.getAttribute('data-sec')),
+    kids: [...art.children].map(n => n.id || n.className),
     view_secs: [...art.querySelectorAll('#tk-view > section')].map(n => n.getAttribute('data-sec')),
     tabs: !!document.querySelector('nav.mc-tabs') && document.querySelector('nav.mc-tabs').checkVisibility(),
   };
@@ -1297,14 +1293,12 @@ def test_the_story_lays_out_as_the_artboard_at_1440(tmp_path: Path) -> None:
         seen = chrome.run(STORY_LAYOUT)
         scroll = chrome.run(SCROLL)
     assert scroll == {"page": 0, "wider": []}
-    assert seen["strip"][3] - seen["strip"][1] == 40, seen
-    assert len(seen["tiles"]) == 4 and len({tile[1] for tile in seen["tiles"]}) == 1, seen
-    assert seen["main_secs"] == ["story"], seen
+    assert seen["kids"] == ["tb-band", "tk-view"], seen
     assert seen["view_secs"] == [], seen
     assert seen["rail"][2] - seen["rail"][0] == 320 and seen["rail"][2] == seen["view"][2], seen
     assert seen["run"][0] == seen["view"][0] and seen["run"][2] < seen["rail"][0], seen
-    assert seen["band"][3] < seen["view"][1] < seen["main"][1], seen
-    assert seen["view"][0] == seen["main"][0] and seen["view"][2] == seen["main"][2] == seen["strip"][2], seen
+    assert seen["band"][3] < seen["view"][1], seen
+    assert seen["band"][0] == seen["view"][0] and seen["band"][2] == seen["view"][2], seen
     assert seen["tabs"] is False
 
 
@@ -1315,9 +1309,8 @@ def test_the_story_with_a_run_is_one_column_of_band_and_run_at_390(tmp_path: Pat
         scroll = chrome.run(SCROLL)
     hidden = [0, 0, 0, 0]
     assert scroll == {"page": 0, "wider": []}
-    assert seen["strip"] == seen["rail"] == seen["main"] == hidden, seen
-    assert len(seen["tiles"]) == 4 and all(tile == hidden for tile in seen["tiles"]), seen
-    assert [name for name, _ in seen["panels"]] == ["story"] and seen["panels"][0][1] == hidden, seen
+    assert seen["kids"] == ["tb-band", "tk-view"], seen
+    assert seen["rail"] == hidden, seen
     assert (seen["run"][0], seen["run"][2]) == (seen["band"][0], seen["band"][2]) == (12, 378), seen
     assert seen["band"][3] < seen["view"][1] and seen["view"][3] <= 900, seen
     assert seen["tabs"] is True
@@ -1348,12 +1341,152 @@ def test_a_band_toggle_opens_one_section_under_the_band_and_it_stays_open_across
     assert polled["height"] == checks["height"] > closed["height"]
 
 
+def test_ticket_page_is_band_and_view_only(tmp_path: Path) -> None:
+    from tests.test_dashboard_run_phone import _run_view_page
+
+    with _run_view_page(tmp_path, 1440, 900, ended=False) as chrome:
+        seen = chrome.run(r"""(() => {
+          const thread = document.getElementById('run-thread');
+          thread.scrollTop = thread.scrollHeight;
+          for (let i = 0; i < 10; i++) {
+            thread.dispatchEvent(new WheelEvent('wheel', {deltaY: 120, bubbles: true, cancelable: true}));
+          }
+          const strip = document.querySelector('.tb-strip');
+          const head = document.getElementById('run-head');
+          const badge = head.querySelector('.sd-badge');
+          const art = document.querySelector('#storyview article.st-page');
+          const stops = () => [...document.querySelectorAll('button')]
+            .filter(b => b.textContent.trim() === 'Stop this job' && !head.contains(b));
+          const stopClosed = stops().length;
+          document.querySelector('.tb-toggle[data-band=next]').click();
+          const stopOpen = stops().length;
+          document.querySelector('.tb-toggle[data-band=next]').click();
+          return {
+            scrollY: window.scrollY,
+            kids: [...art.children].map(n => n.id || n.className),
+            removed: !!document.querySelector('.jd-crumb, .jd-hero, [data-sec="story"]'),
+            stripTop: strip.getBoundingClientRect().top,
+            headTop: head.getBoundingClientRect().top,
+            badgeText: badge ? badge.textContent.trim() : null,
+            stopClosed,
+            stopOpen,
+            hasStoryWord: /\bStory\b/.test(document.body.innerText),
+            hasCrumbText: document.body.innerText.includes('Tickets /'),
+          };
+        })()""")
+    assert seen["scrollY"] == 0, seen
+    assert seen["kids"] == ["tb-band", "tk-view"], seen
+    assert seen["removed"] is False, seen
+    assert seen["stripTop"] >= 0 and seen["headTop"] >= 0, seen
+    assert seen["badgeText"] == "LIVE", seen
+    assert seen["stopClosed"] == 0 and seen["stopOpen"] == 0, seen
+    assert seen["hasStoryWord"] is False and seen["hasCrumbText"] is False, seen
+
+
+def test_expanded_band_panels_stay_within_viewport_and_scroll(tmp_path: Path) -> None:
+    from tests.test_dashboard_knowledge_view import GUIDANCE, _job
+    from tests.test_dashboard_run_phone import _run_view_page
+
+    facts = [{**GUIDANCE, "snippet": f"Guidance fact #{i}: bounded panel scrolling check."} for i in range(10)]
+    with _run_view_page(tmp_path, 1440, 900, ended=False,
+                        knowledge={"jobs": [_job("77aa88bb", "fix", facts=facts)], "more": 0}) as chrome:
+        seen = chrome.run(r"""(() => {
+          const measure = () => [innerHeight, document.documentElement.scrollHeight,
+                                 document.querySelector('#run-thread').clientHeight];
+          const before = measure();
+          document.querySelector('.tb-toggle[data-band=journey]').click();
+          const journey = measure();
+          document.querySelector('[data-sec=journey] .journey button[data-visit="0"]').click();
+          const visit0 = measure();
+          document.querySelector('.tb-toggle[data-band=context]').click();
+          document.querySelector('[data-sec=context] .st-ctx > summary').click();
+          const ctx = document.querySelector('[data-sec=context]');
+          const context = measure();
+          const scrollable = ctx.scrollHeight > ctx.clientHeight;
+          ctx.scrollTop = ctx.scrollHeight;
+          const last = ctx.querySelectorAll('.st-ctx-facts > li')[9].getBoundingClientRect();
+          const box = ctx.getBoundingClientRect();
+          return {before, journey, visit0, context, scrollable,
+                  lastVisible: last.top >= box.top - 1 && last.bottom <= box.bottom + 1};
+        })()""")
+    assert seen["before"][0] == seen["before"][1] == 900 and seen["before"][2] > 0, seen
+    assert seen["journey"][0] == seen["journey"][1] == 900 and seen["journey"][2] > 0, seen
+    assert seen["visit0"][0] == seen["visit0"][1] == 900 and seen["visit0"][2] > 0, seen
+    assert seen["context"][0] == seen["context"][1] == 900 and seen["context"][2] > 0, seen
+    assert seen["scrollable"] is True and seen["lastVisible"] is True, seen
+
+
+@pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
+def test_run_page_fills_viewport(tmp_path: Path, width: int, height: int) -> None:
+    from tests.test_dashboard_run_phone import _run_view_page
+
+    with _run_view_page(tmp_path, width, height, ended=False) as chrome:
+        seen = chrome.run(r"""(() => {
+          const thread = document.getElementById('run-thread');
+          return {
+            scrollHeight: document.documentElement.scrollHeight,
+            innerHeight: window.innerHeight,
+            threadScrolls: thread.scrollHeight > thread.clientHeight,
+          };
+        })()""")
+    assert seen["scrollHeight"] == seen["innerHeight"] == height, seen
+    assert seen["threadScrolls"] is True, seen
+
+
+def test_band_journey_survives_without_hero(tmp_path: Path) -> None:
+    with _story_chrome(tmp_path) as (chrome, site):
+        _open_story(chrome, site)
+        seen = chrome.run(r"""(() => {
+          const hero = document.querySelector('.jd-hero');
+          document.querySelector('#storyview .tb-toggle[data-band=journey]').click();
+          const sec = document.querySelector('#storyview [data-sec=journey]');
+          const canvas = sec.querySelector('canvas.jd-journey');
+          const even = sec.querySelector('.jd-ctl button[data-scale=even]');
+          const replay = sec.querySelector('.jd-ctl button[data-replay]');
+          even.click();
+          const evenPressed = even.getAttribute('aria-pressed');
+          const hit = sec.querySelector('.journey button[data-visit="0"]');
+          hit.click();
+          return {
+            hero: !!hero,
+            canvas: canvas.checkVisibility(),
+            evenVisible: even.checkVisibility(),
+            replayVisible: replay.checkVisibility(),
+            evenPressed,
+            hitPressed: hit.getAttribute('aria-pressed'),
+            capState: sec.querySelector('.jd-cap .st').textContent.trim(),
+          };
+        })()""")
+    assert seen["hero"] is False, seen
+    assert seen["canvas"] is True and seen["evenVisible"] is True and seen["replayVisible"] is True, seen
+    assert seen["evenPressed"] == "true" and seen["hitPressed"] == "true", seen
+    assert seen["capState"] == "intake", seen
+
+
+def test_idle_ticket_with_no_jobs_shows_no_runs_yet_in_browser(tmp_path: Path) -> None:
+    from lib.dashboard import RECORDS
+    from tests.dashboard_test_support import RECORD
+
+    idle = RECORD["idle"]
+
+    def clear_jobs(snapshot: dict) -> dict:
+        for visit in snapshot[RECORDS][idle]["visits"]:
+            visit["jobs"] = []
+        return snapshot
+
+    with _story_chrome(tmp_path, edit=clear_jobs) as (chrome, site):
+        _open_story(chrome, site, idle)
+        view = chrome.run("document.getElementById('tk-view').innerText.trim()")
+    assert view == "No runs yet", view
+
+
 @pytest.mark.parametrize("width", [1440, 390])
 def test_story_stop_confirmation_fits_viewport(tmp_path: Path, width: int) -> None:
     snapshot = _stop_fixture(tmp_path)
     with _chrome(tmp_path, width=width, snapshot=snapshot, handler=_accounts_handler()) as (chrome, site):
-        _open_story(chrome, site)
-        buttons = "[...document.querySelectorAll('#storyview .jd-hero button')]"
+        _open_story(chrome, site, band="next")
+        home = "(document.querySelector('dialog.rr-sheet[open] .rr-sheet-body') || document.querySelector('#storyview .tb-band'))"
+        buttons = f"[...{home}.querySelectorAll('.tb-controls .st-stop button')]"
         stop = f"{buttons}.find(b => b.textContent === 'Stop this job')"
         chrome.wait_for(f"!!{stop}", "the signed-in stop control")
         chrome.run(f"{stop}.click()")
@@ -1372,45 +1505,10 @@ def test_story_stop_confirmation_fits_viewport(tmp_path: Path, width: int) -> No
                 min(confirm["bottom"], cancel["bottom"]) <= max(confirm["top"], cancel["top"]))
 
 
-def _story_frames(chrome: _Chrome) -> dict:
-    return {key: frame for key, frame in chrome.run(FRAMES).items() if key == "story-hero"}
-
-
 def _story_rerendered(chrome: _Chrome, site: _Site) -> None:
-    chrome.run("window.__hero = document.querySelector('#storyview .jd-hero'); true")
+    chrome.run("window.__band = document.querySelector('#storyview .tb-band'); true")
     site.next_snapshot()
-    chrome.wait_for("document.querySelector('#storyview .jd-hero') !== window.__hero", "the story re-rendered by a poll")
-
-
-def test_the_story_strip_holds_a_still_frame_under_reduced_motion(tmp_path: Path) -> None:
-    with _story_chrome(tmp_path, reduced=True) as (chrome, site):
-        _open_story(chrome, site)
-        first = _story_frames(chrome)
-        time.sleep(1)
-        later = _story_frames(chrome)
-        _story_rerendered(chrome, site)
-        time.sleep(0.3)
-        after_poll = _story_frames(chrome)
-    assert set(first) == {"story-hero"} and first["story-hero"]["lit"], first
-    assert later == first
-    assert after_poll == first
-
-
-def test_the_story_strip_does_not_restart_when_the_story_re_renders(tmp_path: Path) -> None:
-    with _story_chrome(tmp_path, clock=True) as (chrome, site):
-        _open_story(chrome, site)
-        chrome.run("window.__clock = 9000; true")
-        time.sleep(0.3)
-        before = _story_frames(chrome)
-        _story_rerendered(chrome, site)
-        time.sleep(0.3)
-        after = _story_frames(chrome)
-        chrome.run("window.__clock = 9500; true")
-        time.sleep(0.3)
-        moved = _story_frames(chrome)
-    assert set(before) == {"story-hero"}
-    assert after == before
-    assert moved["story-hero"]["frame"] != before["story-hero"]["frame"]
+    chrome.wait_for("document.querySelector('#storyview .tb-band') !== window.__band", "the story re-rendered by a poll")
 
 
 TICKET_VIEWS = r"""

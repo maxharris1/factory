@@ -5,7 +5,7 @@ from pathlib import Path
 
 from lib.dashboard import RECORDS, collect_snapshot, render_static_assets, tickets_json
 from lib.job_state import record_job_event
-from tests.dashboard_test_support import needs_node, run_harness
+from tests.dashboard_test_support import SCOPED_PICK, needs_node, run_harness
 from tests.test_dashboard import NOW, add_job, add_ticket, make_db
 from tests.test_dashboard_run_rail import _drawer_lane, _lane_snapshot
 from tests.test_dashboard_run_view import HARNESS, NO_STREAM, RUN, SIGNED_IN, _finished_job, _rerun, _running, _session
@@ -16,6 +16,7 @@ pytestmark = needs_node
 END = ["end-read", None]
 COMMENT = "Comment on the PR\u2026"
 ENDED = _patched(HARNESS, [
+    SCOPED_PICK,
     ("if (path === '/api/settings')", "if (path === '/api/act' || path === '/api/head')"),
     ("    if (path !== '/api/session') asks.push(url);\n",
      "    if (path === '/api/comment') steps.push({comment: JSON.parse(opts.body), csrf: opts.headers['X-Factory-CSRF']});\n"
@@ -277,7 +278,7 @@ def test_comment_on_the_pr_posts_through_api_comment(tmp_path: Path) -> None:
     snapshot, build, _ = _fix_snapshot(tmp_path)
     posted = {"/api/comment": {"status": 200, "body": {"url": "https://github.com/maxharris1/cleffy/pull/40#issuecomment-1"}}}
     out = _ended(tmp_path, snapshot, HASH + "&job=" + build,
-                 [["click", {"button": COMMENT}], ["type", "please add a test"], ["click", {"button": "Post"}],
+                 [["click", {"button": COMMENT}], ["type", "please add a test"], ["click", {"button": "Post", "within": {"id": "run-composer"}}],
                   ["settle", None], END], SIGNED_IN | posted)
     assert _comment_out(out) == [({"repo": "maxharris1/cleffy", "kind": "pull", "number": 40,
                                    "body": "please add a test"}, "x")]

@@ -2411,6 +2411,8 @@ class _FeederLinkRow:
     issue_created_at: float | None
     pr_number: str | None
     seen_at: float | None
+    split_parent: str | None
+    split_parent_at: float | None
 
 
 def _snapshot_feeder_links(
@@ -2427,11 +2429,16 @@ def _snapshot_feeder_links(
     created_col = "epoch(issue_created_at)" if "issue_created_at" in cols else "NULL"
     pr_col = "pr_number" if "pr_number" in cols else "NULL"
     seen_col = "epoch(seen_at)" if "seen_at" in cols else "NULL"
+    if "split_origin_at" in cols:
+        parent_col, parent_at_col = "split_origin", "epoch(split_origin_at)"
+    else:
+        parent_col = "split_parent" if "split_parent" in cols else "NULL"
+        parent_at_col = seen_col
     selected = set(selected_projects)
     found: list[_FeederLinkRow] = []
-    for repo, issue, ticket, title, bug, created, pr, seen in connection.execute(
-        f"SELECT lower(repo), issue, {ticket_col}, {title_col}, {bug_col}, {created_col}, {pr_col}, {seen_col} "
-        "FROM feeder_items"
+    for repo, issue, ticket, title, bug, created, pr, seen, parent, parent_at in connection.execute(
+        f"SELECT lower(repo), issue, {ticket_col}, {title_col}, {bug_col}, {created_col}, {pr_col}, {seen_col}, "
+        f"{parent_col}, {parent_at_col} FROM feeder_items"
     ):
         repo_str = str(repo)
         if repo_str not in selected or issue is None:
@@ -2446,6 +2453,8 @@ def _snapshot_feeder_links(
                 issue_created_at=created,
                 pr_number=None if pr is None else str(pr),
                 seen_at=seen,
+                split_parent=None if parent is None else str(parent),
+                split_parent_at=parent_at,
             )
         )
     return found
@@ -2553,9 +2562,10 @@ def from_snapshot(
     allocation_unit: AllocationUnit = "initiative",
     maturity_seconds: int = DEFAULT_MATURITY_SECONDS,
     pricing: Mapping[str, tuple[float, float, float, float]] | None = None,
+    until_exclusive: bool = False,
 ) -> RouteOutcomesReport:
     """Build a route-outcomes report from a standalone read-only factory SQLite snapshot."""
-    window = eval_report.metric_window(since, until)
+    window = eval_report.metric_window(since, until, until_exclusive=until_exclusive)
     active_pricing = pricing_lib.DEFAULT_PRICING if pricing is None else pricing
     initial_cutoff_bound = _parse_timestamp(cutoff, "cutoff")
     if initial_cutoff_bound is None:
@@ -2722,8 +2732,12 @@ def from_snapshot(
     resolved_cutoff: str | None = cutoff
     cohort_by_project: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     for project in selected_projects:
-        frozen = eval_corpus.cohort(db, since, until, cutoff, attempts_for=project)
-        traced = eval_route_trace.trace(db, project, since, until, cutoff)
+        frozen = eval_corpus.cohort(
+            db, since, until, cutoff, attempts_for=project, until_exclusive=until_exclusive,
+        )
+        traced = eval_route_trace.trace(
+            db, project, since, until, cutoff, until_exclusive=until_exclusive,
+        )
         resolved_since = resolved_since or frozen["since"]
         resolved_until = resolved_until or frozen["until"]
         resolved_cutoff = resolved_cutoff or frozen["cutoff"]
@@ -2739,11 +2753,16 @@ def from_snapshot(
         ships_at_cutoff = report_measures.ship_times(moves_at_cutoff)
     telemetry = _aggregate_telemetry(raw_telemetry, active_pricing, cutoff_bound)
 
+    active_at_cutoff = set(moves_at_cutoff)
     parent_by_ticket: dict[tuple[str, str], str] = {}
-    for _, (repo, tid, _, _, _, created, detail) in job_rows.items():
-        if repo not in selected_projects or not detail:
+    for repo, tid, action, _, _, created, detail in job_rows.values():
+        if repo not in selected_projects:
             continue
         if cutoff_bound is not None and created is not None and created > cutoff_bound:
+            continue
+        if created is not None and action in eval_route_trace.ROLES:
+            active_at_cutoff.add((repo, tid))
+        if not detail:
             continue
         parsed_detail = job_detail.as_object(detail)
         brief = parsed_detail.get("brief_text") if parsed_detail else None
@@ -2751,6 +2770,23 @@ def from_snapshot(
             parent = split_parent(brief)
             if parent is not None and str(parent) != tid:
                 parent_by_ticket[(repo, tid)] = str(parent)
+    for item in feeder_links:
+        if item.ticket_id is None or item.split_parent in (None, item.ticket_id):
+            continue
+        if cutoff_bound is None or (
+            item.split_parent_at is not None
+            and item.split_parent_at <= cutoff_bound
+            and (item.issue_created_at is None or item.issue_created_at <= cutoff_bound)
+        ):
+            parent_by_ticket.setdefault((item.repo, item.ticket_id), item.split_parent)
+    split_parent_issues = {
+        (repo, parent) for (repo, tid), parent in parent_by_ticket.items() if (repo, tid) in active_at_cutoff
+    }
+    split_parent_tickets = {
+        (item.repo, item.ticket_id)
+        for item in feeder_links
+        if item.ticket_id is not None and (item.repo, item.issue) in split_parent_issues
+    }
 
     followup_records: list[dict[str, Any]] = []
     active_filing_links: list[tuple[str, str, str]] = []
@@ -2910,12 +2946,12 @@ def from_snapshot(
         )
         for tid in candidate_non_shipped:
             key = (project, tid)
+            if key in split_parent_tickets:
+                continue
             f_item = feeder_tickets.get(key)
             f_item_pre_cutoff = f_item is not None and (
                 cutoff_bound is None or (f_item.seen_at is not None and f_item.seen_at <= cutoff_bound)
             )
-            if f_item_pre_cutoff and f_item is not None and f_item.state == "split-parent":
-                continue
             move_rows = moves_at_cutoff.get(key, [])
             jids = [
                 jid
