@@ -86,6 +86,7 @@ from lib.job_state import (
     RELEASED_UNSTARTED,
     RUN_DIED,
     STALE,
+    LaggingEnd,
     Liveness,
     claimed_too_long,
     derive,
@@ -1376,7 +1377,9 @@ class JobsMixin:
             )
             self.queue.mark_failure_handled(job.id)
             return
-        if self._holds_retry(job, self._authoritative_handoff(job)):
+        with self._connect() as connection:
+            lagging = lagging_end(connection, job.id)
+        if lagging is None and self._holds_retry(job, self._authoritative_handoff(job)):
             return
         if self._restored_failure_waits(job):
             return
@@ -1402,7 +1405,8 @@ class JobsMixin:
             and _merge_only(job.request.detail)
             and self._queue_owns_base_updates(job.request.repo, job.request.ticket_id)
         )
-        if not queue_owned and self._lagging_handled(job):
+        if not queue_owned and lagging is not None:
+            self._lagging_handled(job, lagging)
             return
         if not queue_owned and self._usage_limit_handled(job):
             return
@@ -1504,19 +1508,16 @@ class JobsMixin:
         )
         self.queue.mark_failure_handled(job.id)
 
-    def _lagging_handled(self, job: Job) -> bool:
+    def _lagging_handled(self, job: Job, lagging: LaggingEnd) -> None:
         """#357: a start refused because a checkout lags requeues the same row
         after a backoff, and sticks the ticket device-lagging if it still lags
-        past the wait. True when T6 handled the job."""
+        past the wait."""
         now = self.queue.now()
         serving = self._serving()
         with self._connect() as connection:
-            lagging = lagging_end(connection, job.id)
             paused = lane_limit.paused_through(connection, now, serving).get(job.request.recipient, 0.0)
-        if lagging is None:
-            return False
         if job.request.action == "review" and self._review_retry_waits(job):
-            return True
+            return
         if (
             lagging.past_wait(now, since=paused)
             and job.request.recipient in self._lag_blocked_recipients()
@@ -1528,7 +1529,7 @@ class JobsMixin:
                     "report-gate qa-evidence check lagging past wait; ticket stays unblocked",
                 )
                 self.queue.mark_failure_handled(job.id)
-                return True
+                return
             self._mark_stuck_and_wake(
                 repo=job.request.repo,
                 ticket_id=job.request.ticket_id,
@@ -1550,13 +1551,13 @@ class JobsMixin:
                 ),
             )
             self.queue.mark_failure_handled(job.id)
-            return True
+            return
         backoff = lagging.backoff()
         if now < (job.finished_at or now) + backoff:
             self._record_job_event_once(
                 job, "requeue-deferred", f"preflight lagging; T6 requeues it after a {backoff} s backoff"
             )
-            return True
+            return
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             result = requeue_lagging(
@@ -1565,7 +1566,6 @@ class JobsMixin:
             connection.commit()
         if result is not None:
             self._log_job_event(job, *result)
-        return True
 
     def _usage_limit_handled(self, job: Job) -> bool:
         """#367: a run that hit its account's usage limit requeues the same

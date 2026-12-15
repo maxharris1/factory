@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from itertools import groupby
 from typing import NamedTuple
 
 from lib.dashboard_flow import (
@@ -10,14 +11,14 @@ from lib.dashboard_flow import (
 )
 from lib.dashboard_pages.backlog import FEEDER_WAITING
 from lib.dashboard_pages.common import (
-    _BOTS, _JOB_STATE, _chip, _e, _num, _panel, _short, _span, _thread_key, checks_named, duration, px_job_strip,
-    px_strip, qa_lane_id, qa_lane_page_href, ticket_page_href,
+    _BOTS, _JOB_STATE, _chip, _e, _num, _panel, _short, _span, _thread_key, checks_href, checks_named, duration,
+    px_job_strip, px_strip, qa_lane_id, qa_lane_page_href, ticket_page_href,
 )
 from lib.dashboard_pages.slots import TILE_STATE
 from lib.dashboard_static import read_asset
 
-CSS = read_asset("css/tickets.css")
-SCRIPT = read_asset("js/tickets.js")
+CSS = read_asset("css/tickets.css") + read_asset("css/tickets_tree.css")
+SCRIPT = read_asset("js/tickets_tree_layout.js") + read_asset("js/tickets.js")
 
 STRIP_HEIGHT = 6
 TABLE_CAP = 14
@@ -25,7 +26,7 @@ RELAY_WINDOW = 6
 _VERDICT = {"routed": "accent", "shipped": "ok", "stale": "muted", "rejected": "warn",
             "stuck": "bad", "blocked": "bad", "waiting": "warn", "unstuck": "accent", "other": "muted"}
 _NEEDS_ME = {"waiting", "stopped", "stale"}
-VIEWS = (("board", "board"), ("table", "table"))
+VIEWS = (("board", "board"), ("table", "table"), ("tree", "tree"))
 STATES = ("open", "shipped", "stopped")
 LOG_FILTERS = (("all", "all"), ("needs", "needs me"), ("shipped", "shipped"), ("wakes", "grok wakes"))
 SEARCH_HINT = "a ticket id, a PR number, or words from the title"
@@ -1058,6 +1059,68 @@ def _log_html(view: TicketsView) -> str:
     )
 
 
+def merge_rows(snapshot: dict) -> list[dict]:
+    return sorted(
+        (t for t in snapshot.get("tickets", ()) if t.get("merge_queue")),
+        key=lambda t: (t["repo"], t["merge_queue"]["position"]),
+    )
+
+
+def _merge_summary(rows: list[dict]) -> str:
+    ages = [t["merge_queue"]["age_seconds"] for t in rows if t["merge_queue"]["age_seconds"] is not None]
+    long = sum(t["merge_queue"]["long_wait"] for t in rows)
+    return (
+        _span("mc-tk-mq-total", len(rows))
+        + (_span("mc-tk-mq-oldest", f"oldest {duration(max(ages))}") if ages else "")
+        + (_span("mc-tk-mq-long", f"{long} waiting 30m+") if long else "")
+    )
+
+
+def _merge_row(ticket: dict) -> str:
+    q = ticket["merge_queue"]
+    tone = {"success": "ok", "failure": "bad", "pending": "warn"}.get(q["ci"], "muted")
+    title = _span("mc-tk-mq-title", ticket["title"]) if ticket.get("title") else ""
+    wait = _span("mc-tk-mq-since", f"for {duration(q['wait_seconds'])}") if q["wait_seconds"] is not None else ""
+    failures = _span("mc-tk-mq-failure", f"failed updates · {q['update_failures']}") if q["update_failures"] else ""
+    return (
+        f'<li class="mc-tk-mq-row{" mc-tk-mq-slow" if q["long_wait"] else ""}">'
+        f'<span class="mc-tk-mq-position" aria-label="Position {q["position"]} of {q["size"]}">{q["position"]}</span>'
+        f'<a class="mc-tk-mq-ticket" href="{_e(ticket_page_href(ticket))}">'
+        f'<span class="mc-tk-link">{_id_html(*_id_parts(ticket))}</span>{title}</a>'
+        f'<a class="mc-tk-mq-ci" href="{_e(checks_href(ticket) or ticket_page_href(ticket))}">'
+        f'{_chip("CI " + q["ci"], tone)}</a>'
+        f'<span class="mc-tk-mq-base">{_e(q["base"])}</span>'
+        f'<span class="mc-tk-mq-reason">{_span(None, q["label"])}{wait}{failures}</span>'
+        f'{_span("mc-tk-mq-age", duration(q["age_seconds"]))}</li>'
+    )
+
+
+def _merge_list(rows: list[dict]) -> str:
+    if not rows:
+        return '<p class="empty">No approved tickets in the merge queue.</p>'
+    groups = []
+    for repo, group in groupby(rows, key=lambda t: t["repo"]):
+        items = "".join(_merge_row(ticket) for ticket in group)
+        groups.append(
+            f'<div class="mc-tk-mq-group"><div class="mc-tk-mq-head"><b>{_e(repo)}</b>'
+            '<span>Checks</span><span>Base</span><span>Current step</span><span>Since approval</span></div>'
+            f'<ol class="mc-tk-mq-list">{items}</ol></div>'
+        )
+    return "".join(groups)
+
+
+def _merge_panel(snapshot: dict) -> str:
+    rows = merge_rows(snapshot)
+    return (
+        f'<details class="panel mc-tk-panel mc-tk-mq" id="merge-queue"{" open" if rows else ""}>'
+        '<summary>Merge queue'
+        f'<span id="mc-tk-mq-summary">{_merge_summary(rows)}</span></summary>'
+        '<p class="mc-tk-mq-note">Oldest approval first in each repo. Ready PRs can move ahead during checks or updates, '
+        'or when a PR is on hold.</p>'
+        f'<div id="mc-tk-mq-body">{_merge_list(rows)}</div></details>'
+    )
+
+
 def render_main(snapshot: dict) -> str:
     view = view_model(snapshot)
     if not view.available:
@@ -1065,6 +1128,7 @@ def render_main(snapshot: dict) -> str:
     else:
         board_html = "".join(_column_html(col) for col in view.columns)
         inner = f'<div class="mc-tk-board" data-pane="board">{board_html}</div>{_table_html(view)}'
+    inner += '<div id="mc-tt" data-pane="tree"></div>'
     count_text = f"{_num(view.open)} open" if view.available else ""
     count_html = (
         f'<span class="mc-tk-open-head"><span id="mc-tk-count">{_e(count_text)}</span>{_views_html()}</span>'
@@ -1076,4 +1140,4 @@ def render_main(snapshot: dict) -> str:
         count_html=count_html,
         extra="mc-tk-panel",
     )
-    return _filters_html(view) + open_panel + _shipped_html(view) + _log_html(view)
+    return _filters_html(view) + _merge_panel(snapshot) + open_panel + _shipped_html(view) + _log_html(view)

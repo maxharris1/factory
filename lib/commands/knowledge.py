@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
+import json
 import re
 import sqlite3
+import sys
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence, Set as AbstractSet
 from contextlib import closing
@@ -11,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+from lib.commands import common
 from lib.knowledge_claims import (
     _ALLOWED_AUTHORITY_BY_SOURCE,
     _GIT_SHA,
@@ -53,7 +57,9 @@ from lib.knowledge_store import (
     KnowledgeStoreError,
     _build_read_query,
     _claim_columns,
+    _claim_payload,
     _immediate_transaction,
+    _iso,
     _tuple_to_claim,
     claim_fingerprint,
     schema_version,
@@ -70,6 +76,7 @@ from lib.project_identity import (
 from lib.project_identity import project_id as validate_project_id
 from lib.project_manifest import ProjectManifest
 from lib.project_rules import FactoryRead
+from lib.wait import WaitError
 
 CallerRole = Literal["operator", "driver"]
 ErrorCode = Literal[
@@ -844,23 +851,90 @@ def _edit_record_id(kind: str, prior_claim_id: ClaimId, prior_fingerprint: str) 
     return validate_claim_id(f"{kind}:{hashlib.sha256(key).hexdigest()[:32]}")
 
 
+_EVIDENCE_SUMMARY_MAX = 1024
+_MIN_PRIOR_EXCERPT = 128
+
+
+def _split_reason(reason: str, first_cap: int, next_cap: int) -> tuple[str, ...]:
+    chunks: list[str] = []
+    pos = 0
+    total_len = len(reason)
+    while pos < total_len:
+        cap = first_cap if not chunks else next_cap
+        end = pos + cap
+        if end >= total_len:
+            chunks.append(reason[pos:])
+            break
+        split_at = end
+        if not reason[end].isspace():
+            ws = end - 1
+            while ws >= pos and not reason[ws].isspace():
+                ws -= 1
+            if ws >= pos:
+                word_start = ws + 1
+                word_end = end
+                while word_end < total_len and not reason[word_end].isspace():
+                    word_end += 1
+                if word_start > pos and word_end - word_start <= next_cap:
+                    split_at = word_start
+        chunks.append(reason[pos:split_at])
+        pos = split_at
+    return tuple(chunks)
+
+
 def _provenance(
     scoped: ScopedKnowledgeQuery, prior: KnowledgeClaim, prior_fingerprint: str, edit_now: datetime,
     *, reason: str, ref: str, url: str | None, protected_reasons: PolicyProtection = (),
 ) -> tuple[ClaimSource, tuple[ClaimEvidence, ...]]:
     source = ClaimSource(scoped.caller.source_kind, scoped.caller.caller, ref, edit_now, url)
+    locator = f"knowledge:{prior.claim_id}@v{prior.revision.version}"
+    digest = f"sha256:{prior_fingerprint}"
     suffix = f" | Protected: {','.join(protected_reasons)}" if protected_reasons else ""
-    budget = 1024 - len("Prior:  | Reason: ") - len(suffix)
-    statement = _truncate_text(prior.statement, max(budget // 2, budget - len(reason)))
-    reason = _truncate_text(reason, budget - len(statement))
-    evidence = ClaimEvidence(
-        kind="decision_record",
-        locator=f"knowledge:{prior.claim_id}@v{prior.revision.version}",
-        summary=f"Prior: {statement} | Reason: {reason}{suffix}",
-        digest=f"sha256:{prior_fingerprint}",
-        observed_at=edit_now,
+    budget = _EVIDENCE_SUMMARY_MAX - len("Prior:  | Reason: ") - len(suffix)
+    min_statement = _truncate_text(prior.statement, _MIN_PRIOR_EXCERPT)
+    if len(reason) <= budget - len(min_statement):
+        statement = _truncate_text(prior.statement, budget - len(reason))
+        evidence = ClaimEvidence(
+            kind="decision_record",
+            locator=locator,
+            summary=f"Prior: {statement} | Reason: {reason}{suffix}",
+            digest=digest,
+            observed_at=edit_now,
+        )
+        return source, (evidence,)
+
+    statement = min_statement
+    digits = 1
+    while True:
+        part_tag_len = len(" | Part /") + 2 * digits
+        first_cap = budget - len(statement) - part_tag_len
+        next_cap = _EVIDENCE_SUMMARY_MAX - len("Reason: ") - part_tag_len
+        chunks = _split_reason(reason, first_cap, next_cap)
+        if len(str(len(chunks))) <= digits:
+            break
+        digits = len(str(len(chunks)))
+
+    total = len(chunks)
+    entries = (
+        ClaimEvidence(
+            kind="decision_record",
+            locator=locator,
+            summary=f"Prior: {statement} | Reason: {chunks[0]} | Part 1/{total}{suffix}",
+            digest=digest,
+            observed_at=edit_now,
+        ),
+        *(
+            ClaimEvidence(
+                kind="decision_record",
+                locator=f"{locator}#reason-{idx}",
+                summary=f"Reason: {chunk} | Part {idx}/{total}",
+                digest=digest,
+                observed_at=edit_now,
+            )
+            for idx, chunk in enumerate(chunks[1:], start=2)
+        ),
     )
-    return source, (evidence,)
+    return source, entries
 
 
 def _open_rw(store: KnowledgeStore) -> sqlite3.Connection:
@@ -1036,6 +1110,7 @@ def supersede_knowledge(
             authority=_record_authority(target, source.kind) if authority is None else authority,
             revision=ClaimRevision(target.revision.version + 1, target.revision.git_sha, target.revision.ref),
             evidence=(*provenance, *extra_evidence),
+            expires_at=target.expires_at,
         )
         updated, linked = supersede_claim(target, replacement)
         return updated, linked, bool(protected_reasons), protected_reasons
@@ -1081,6 +1156,7 @@ def challenge_knowledge(
             revision=ClaimRevision(target.revision.version + 1, target.revision.git_sha, target.revision.ref),
             evidence=evidence,
             state=ClaimState.CONFLICTING,
+            expires_at=target.expires_at,
         )
         if scoped.caller.role == "driver" and protected_reasons:
             return None, record, True, protected_reasons
@@ -1092,3 +1168,278 @@ def challenge_knowledge(
         scoped, store, claim_id=claim_id, expected_fingerprint=expected_fingerprint,
         expected_version=expected_version, now=now, build=build,
     )
+
+
+_INCLUDE_FLAGS = {
+    "superseded": "include_superseded",
+    "expired": "include_expired",
+    "conflicting": "include_conflicting",
+    "overridden": "include_overridden",
+    "revoked": "include_revoked",
+}
+
+
+def _scope_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--caller", required=True)
+    parser.add_argument("--role", choices=("operator", "driver"))
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--repo")
+    target.add_argument("--project")
+    parser.add_argument("--owner")
+    parser.add_argument("--subsystem", action="append", default=[])
+    parser.add_argument("--initiative")
+    parser.add_argument("--ticket")
+    parser.add_argument("--include-global", action="store_true")
+    parser.add_argument("--orch", type=Path, default=common.ROOT / "orch.yml")
+    parser.add_argument("--db", type=Path)
+    parser.add_argument("--json", action="store_true")
+
+
+def _scoped(args: argparse.Namespace, config: OrchConfig) -> ScopedKnowledgeQuery:
+    return build_scoped_query(
+        config,
+        caller=args.caller,
+        role=args.role,
+        repo=args.repo,
+        project_id=args.project,
+        owner_id=args.owner,
+        subsystems=tuple(args.subsystem),
+        initiative_id=args.initiative,
+        ticket_id=args.ticket,
+        include_global=args.include_global,
+    )
+
+
+def _inspection_payload(result: InspectionResult) -> dict[str, object]:
+    claims = []
+    for item in sorted(result.claims, key=lambda inspection: inspection.claim.claim_id):
+        why = item.why_current
+        claims.append({
+            "claim_id": item.claim.claim_id,
+            "fingerprint": item.fingerprint,
+            "status": item.status,
+            "withheld_reason": None if item.withheld_reason is None else item.withheld_reason.value,
+            "withheld_detail": item.withheld_detail,
+            "related_claim_ids": sorted(item.related_claim_ids),
+            "protected_reasons": sorted(item.protected_reasons),
+            "claim": _claim_payload(item.claim),
+            "why_current": None if why is None else {
+                "scope_match": why.scope_match,
+                "authority": why.authority.value,
+                "authority_rank": why.authority_rank,
+                "overridden_claim_ids": sorted(why.overridden_claim_ids),
+                "supersedes": list(why.supersedes),
+                "freshness": why.freshness,
+                "expires_at": None if why.expires_at is None else _iso(why.expires_at),
+                "evaluated_at": _iso(why.evaluated_at),
+                "conflicts": sorted(why.conflicts),
+                "revision_anchor": why.revision_anchor,
+                "summary": why.summary,
+            },
+        })
+    return {
+        "ok": True,
+        "command": "inspect",
+        "project_id": result.project_id,
+        "repo": result.repo,
+        "evaluated_at": _iso(result.evaluated_at),
+        "claims": claims,
+    }
+
+
+def _render_inspection(payload: dict[str, object]) -> str:
+    claims = payload["claims"]
+    if not claims:
+        return f"no claims in scope for {payload['project_id']}\n"
+    blocks = []
+    for item in claims:
+        claim = item["claim"]
+        source = claim["source"]
+        why = item["why_current"]
+        if why is not None:
+            reason = why["summary"]
+        else:
+            reason = f"withheld ({item['withheld_reason']}): {item['withheld_detail']}"
+        lines = [
+            f"{item['claim_id']}  {item['status']}  {claim['claim_key']}  "
+            f"{claim['authority']} v{claim['revision']['version']}",
+            f"  statement: {claim['statement']}",
+            f"  why: {reason}",
+            f"  source: {source['kind']} by {source['actor']} ({source['ref']})",
+        ]
+        lines.extend(f"  evidence: {evidence['summary']}" for evidence in claim["evidence"])
+        if item["protected_reasons"]:
+            lines.append(f"  protected: {', '.join(item['protected_reasons'])}")
+        lines.append(f"  fingerprint: {item['fingerprint']}")
+        blocks.append("\n".join(lines) + "\n")
+    return "\n".join(blocks)
+
+
+def _edit_args(parser: argparse.ArgumentParser) -> None:
+    _scope_args(parser)
+    parser.add_argument("--claim-id", required=True)
+    parser.add_argument("--expected-fingerprint", required=True)
+    parser.add_argument("--expected-version", type=int)
+    parser.add_argument("--statement", required=True)
+    parser.add_argument("--reason", required=True)
+    parser.add_argument("--ref", required=True)
+    parser.add_argument("--url")
+
+
+def _parse_evidence(items: Sequence[Sequence[str]]) -> tuple[ClaimEvidence, ...]:
+    try:
+        return tuple(ClaimEvidence(kind=kind, locator=locator, summary=summary) for kind, locator, summary in items)
+    except InvalidClaimError as exc:
+        raise KnowledgeCommandError("invalid-edit", "knowledge edit is invalid") from exc
+
+
+def _edit_payload(command: Literal["challenge", "supersede"], edit: KnowledgeEdit) -> dict[str, object]:
+    return {
+        "ok": True,
+        "command": command,
+        "project_id": edit.project_id,
+        "prior": {
+            "claim_id": edit.prior.claim_id,
+            "fingerprint": edit.prior_fingerprint,
+            "version": edit.prior.revision.version,
+            "statement": edit.prior.statement,
+        },
+        "record": {"claim_id": edit.record.claim_id, **_claim_payload(edit.record)},
+        "record_fingerprint": edit.record_fingerprint,
+        "target_state": edit.target_state.value,
+        "human_review_required": edit.human_review_required,
+        "protected_reasons": sorted(edit.protected_reasons),
+    }
+
+
+def _render_edit(payload: dict[str, object]) -> str:
+    prior = payload["prior"]
+    record = payload["record"]
+    source = record["source"]
+    source_line = f"  source: {source['kind']} by {source['actor']} ({source['ref']})"
+    if source["url"]:
+        source_line += f" {source['url']}"
+    reasons = payload["protected_reasons"]
+    if payload["human_review_required"]:
+        review = f"yes ({', '.join(reasons)})" if reasons else "yes"
+    else:
+        review = "no"
+    lines = [
+        f"{payload['command']}  {prior['claim_id']} v{prior['version']} -> "
+        f"{record['claim_id']} v{record['revision']['version']}  "
+        f"{record['claim_key']}  {record['authority']}  target={payload['target_state']}",
+        f"  prior: {prior['statement']}",
+        f"  statement: {record['statement']}",
+        source_line,
+    ]
+    lines.extend(f"  evidence: {evidence['summary']}" for evidence in record["evidence"])
+    lines.append(f"  human review required: {review}")
+    lines.append(f"  fingerprint: {payload['record_fingerprint']}")
+    return "\n".join(lines) + "\n"
+
+
+def _inspect(args: argparse.Namespace, config: OrchConfig, db: Path) -> dict[str, object]:
+    included = {_INCLUDE_FLAGS[name]: True for name in args.include}
+    result = inspect_knowledge(
+        _scoped(args, config),
+        KnowledgeStore(db),
+        claim_key=args.claim_key,
+        claim_id=args.claim_id,
+        **included,
+    )
+    return _inspection_payload(result)
+
+
+def _challenge(args: argparse.Namespace, config: OrchConfig, db: Path) -> dict[str, object]:
+    edit = challenge_knowledge(
+        _scoped(args, config),
+        KnowledgeStore(db),
+        claim_id=args.claim_id,
+        expected_fingerprint=args.expected_fingerprint,
+        expected_version=args.expected_version,
+        statement=args.statement,
+        reason=args.reason,
+        ref=args.ref,
+        url=args.url,
+    )
+    return _edit_payload("challenge", edit)
+
+
+def _supersede(args: argparse.Namespace, config: OrchConfig, db: Path) -> dict[str, object]:
+    scoped = _scoped(args, config)
+    if scoped.caller.role != "operator":
+        raise _untrusted()
+    authority = None if args.authority is None else ClaimAuthority(args.authority)
+    edit = supersede_knowledge(
+        scoped,
+        KnowledgeStore(db),
+        claim_id=args.claim_id,
+        expected_fingerprint=args.expected_fingerprint,
+        expected_version=args.expected_version,
+        statement=args.statement,
+        reason=args.reason,
+        ref=args.ref,
+        url=args.url,
+        authority=authority,
+        base_revision=args.base_revision,
+        supporting_evidence=_parse_evidence(args.evidence),
+    )
+    return _edit_payload("supersede", edit)
+
+
+_COMMANDS: dict[
+    str,
+    tuple[
+        Callable[[argparse.Namespace, OrchConfig, Path], dict[str, object]],
+        Callable[[dict[str, object]], str],
+    ],
+] = {
+    "inspect": (_inspect, _render_inspection),
+    "challenge": (_challenge, _render_edit),
+    "supersede": (_supersede, _render_edit),
+}
+
+
+def knowledge_command(argv: list[str]) -> int:
+    parser = common._Parser(prog="orch knowledge")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    inspect = sub.add_parser("inspect", allow_abbrev=False)
+    _scope_args(inspect)
+    claim = inspect.add_mutually_exclusive_group()
+    claim.add_argument("--claim-key")
+    claim.add_argument("--claim-id")
+    inspect.add_argument("--include", action="append", choices=tuple(_INCLUDE_FLAGS), default=[])
+
+    challenge = sub.add_parser("challenge", allow_abbrev=False)
+    _edit_args(challenge)
+
+    supersede = sub.add_parser("supersede", allow_abbrev=False)
+    _edit_args(supersede)
+    supersede.add_argument("--authority", choices=tuple(a.value for a in ClaimAuthority))
+    supersede.add_argument("--base-revision")
+    supersede.add_argument("--evidence", action="append", nargs=3, metavar=("KIND", "LOCATOR", "SUMMARY"), default=[])
+
+    args = parser.parse_args(argv)
+
+    config = common._runtime_config(args.orch)
+    try:
+        db = common._db_path(args.db)
+    except WaitError as exc:
+        print(f"orch knowledge {args.command}: {exc}", file=sys.stderr)
+        return 2
+    handler, render = _COMMANDS[args.command]
+    try:
+        payload = handler(args, config, db)
+    except KnowledgeCommandError as exc:
+        if args.json:
+            refusal = {"ok": False, "command": args.command, "error": {"code": exc.code, "message": exc.message}}
+            print(json.dumps(refusal, sort_keys=True, indent=2))
+        else:
+            print(f"orch knowledge {args.command}: refused ({exc.code}): {exc.message}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(payload, sort_keys=True, indent=2))
+    else:
+        print(render(payload), end="")
+    return 0

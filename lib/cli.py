@@ -68,6 +68,8 @@ from lib.commands.wait import (
 )
 from lib.commands.experiments import experiments_command
 from lib.commands.initiative import initiative_command
+from lib.commands.knowledge import knowledge_command
+from lib.commands.project import project_command
 from lib.commands.ops import (
     _accounts,
     _classify,
@@ -112,6 +114,8 @@ commands:
   eval-corpus      export a labeled corpus or cohort, or score offline classifier predictions
   experiments      offline reproducible experiment report comparing outcomes, attribution and recovery
   initiative       preview ready layers, authorize staged publication, and inspect initiative evidence status
+  project          validate discovery records, adopt checkouts, and preview project plans
+  knowledge        inspect, challenge, or supersede project-scoped knowledge claims
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
@@ -279,6 +283,61 @@ initiative status --spec PATH [--evidence PATH] [--acceptance PATH]
   atomically for safe --resume without duplicates, and leaves the graph
   inspectable on failed checks. Exits 0 on success, 1 on failed checks or
   unreadable inputs, and 2 on usage errors.
+
+project init --record PATH --manifest PATH --state DIR
+             [--orch PATH] [--features-dir DIR] [--json]
+  Validate a new project's discovery record and manifest against orch.yml
+  and feature maps. Registered repositories require adoption. On success,
+  write only DIR/progress.json and print a summary or the stored JSON.
+  Exits 0 on success, 1 on findings, and 2 on usage, configuration or I/O errors.
+
+project adopt --checkout DIR --state DIR [--manifest PATH] [--record PATH]
+              [--as-of YYYY-MM-DD] [--orch PATH] [--features-dir DIR] [--json]
+  Inspect a registered local checkout read-only against orch.yml and an
+  optional manifest (defaulting to import_registration) and discovery record,
+  resolving journeys from --features-dir or the checkout's verify skill at
+  trusted_ref. On success, write only DIR/progress.json and print the
+  discovery report (or JSON with --json). Exits 0 on success, 1 on findings,
+  and 2 on usage, configuration, git or I/O errors.
+
+project plan --state DIR --profile {web,content,service,python,custom}
+             [--mode {create,adopt}] [--visibility {private,public}]
+             [--create-owner OWNER ...] [--repo OWNER/NAME] [--checkout DIR]
+             [--orch PATH] [--features-dir DIR] [--json]
+  Preview creating or adopting a project from DIR/progress.json without
+  contacting remotes or mutating checkouts or orch.yml. Saves the request,
+  serialized plan, digest and rendered dry run into DIR/progress.json
+  (dropping stale approval, apply and activation entries) and prints the
+  dry run (or JSON with --json). Exits 0 on success, 1 on manifest findings,
+  and 2 on usage, configuration, git or I/O errors.
+
+knowledge inspect --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
+                  [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]
+                  [--include-global] [--claim-key K | --claim-id ID]
+                  [--include superseded|expired|conflicting|overridden|revoked]...
+                  [--orch PATH] [--db PATH] [--json]
+knowledge challenge --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
+                    [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]
+                    [--include-global] --claim-id ID --expected-fingerprint SHA256
+                    [--expected-version N] --statement TEXT --reason TEXT --ref REF
+                    [--url URL] [--orch PATH] [--db PATH] [--json]
+knowledge supersede --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
+                    [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]
+                    [--include-global] --claim-id ID --expected-fingerprint SHA256
+                    [--expected-version N] --statement TEXT --reason TEXT --ref REF
+                    [--url URL] [--authority LEVEL] [--base-revision SHA]
+                    [--evidence KIND LOCATOR SUMMARY]... [--orch PATH] [--db PATH]
+                    [--json]
+  Authorize --caller against orch.yml trust roots within one registered
+  project's scope in --db (default $ORCH_DB). inspect is read-only and lists
+  in-scope claims with why each is current, its provenance and the
+  fingerprint and version an edit must name. challenge and supersede record
+  provenance via compare-and-swap on --expected-fingerprint (and optional
+  --expected-version); supersede requires an operator caller and enforces
+  base-revision and supporting --evidence gates on protected or elevated
+  policy claims. Exits 0 on success, 1 on a refusal (its code and message,
+  as JSON on stdout with --json, else on stderr), and 2 on usage or
+  configuration errors.
 
 log-message --repo OWNER/NAME [--pr N] --from BOT --to BOT [--kind KIND]
             [--log PATH]
@@ -860,6 +919,10 @@ def main(argv: list[str] | None = None) -> int:
         return _call(experiments_command, argv[1:])
     if argv[0] == "initiative":
         return _call(initiative_command, argv[1:])
+    if argv[0] == "project":
+        return _call(project_command, argv[1:])
+    if argv[0] == "knowledge":
+        return _call(knowledge_command, argv[1:])
     if argv[0] == "log-message":
         return _call(_log_message, argv[1:])
     if argv[0] == "poll":

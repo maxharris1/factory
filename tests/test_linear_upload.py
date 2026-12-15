@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import traceback
+from pathlib import Path, PurePosixPath
 
 import pytest
 
-from lib.linear_upload import CACHE_CONTROL, HttpLinear, LinearError
+from lib.linear_upload import CACHE_CONTROL, FakeLinear, HttpLinear, LinearError, render, subset
 from lib.poll_source import LINEAR_ENDPOINT, HTTPResult
 
 KEY = "lin_api_SECRET123"
@@ -114,3 +116,91 @@ def test_no_failure_carries_the_key_or_a_signed_url(name, clip):
     assert err.__cause__ is None and err.__context__ is None
     for text in (str(err), repr(err), "".join(traceback.format_exception(err)), repr(client)):
         assert KEY not in text and "SIGNED456" not in text
+
+
+REQUIRED = {"s-1/after-screenshot.png": b"shot", "s-1/clip.webm": b"clip-bytes"}
+OPTIONAL = {
+    "exploration/after-screenshot.png": b"x" * 40,
+    "exploration/probe.webm": b"y" * 40,
+    "exploration/nested/deep/shot.png": b"z" * 40,
+}
+
+
+def _lane(folder: Path, files: dict[str, bytes], *, ids=("s-1",), listed: dict[str, bytes] | None = None) -> Path:
+    folder.mkdir(parents=True)
+    (folder / "result.json").write_text(json.dumps({"scenarios": [{"id": sid, "result": "pass"} for sid in ids]}))
+    for rel, data in files.items():
+        (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+        (folder / rel).write_bytes(data)
+    entries = [
+        {"path": rel, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        for rel, data in sorted({**files, **(listed or {})}.items())
+    ]
+    (folder / "manifest.json").write_text(json.dumps({"files": entries}))
+    return folder
+
+
+def _post(folder: Path, cap: int = 10_000) -> tuple[FakeLinear, str]:
+    """Upload then render, in the order QaWorker._post_one does."""
+    linear = FakeLinear()
+    chosen = subset([(1, folder)], cap)
+    assets = [
+        (pick, linear.upload(pick.file, PurePosixPath(pick.path).name, pick.content_type, pick.size))
+        for pick in chosen.uploads
+    ]
+    body = render(run_id="run-1", result="PASS", head="a" * 40, table="", assets=assets, chosen=chosen, report="r")
+    return linear, body
+
+
+def test_linear_comment_carries_only_required_media(tmp_path):
+    folder = _lane(tmp_path / "lane-1", {**REQUIRED, **OPTIONAL})
+
+    linear, body = _post(folder)
+
+    assert [(path.relative_to(folder).as_posix(), name) for path, name, _, _ in linear.uploads] == [
+        ("s-1/after-screenshot.png", "after-screenshot.png"),
+        ("s-1/clip.webm", "clip.webm"),
+    ]
+    assert "![lane-1/s-1/after-screenshot.png](" in body and "- [lane-1/s-1/clip.webm](" in body
+    assert "exploration" not in body and "Left out" not in body
+
+
+def test_optional_media_takes_no_upload_allowance(tmp_path):
+    folder = _lane(tmp_path / "lane-1", {**REQUIRED, **OPTIONAL})
+
+    chosen = subset([(1, folder)], cap=20)
+
+    assert [pick.path for pick in chosen.uploads] == ["s-1/after-screenshot.png", "s-1/clip.webm"]
+    assert chosen.over_limit == () and chosen.left_out == ()
+    assert "Left out" not in _post(folder, cap=20)[1]
+
+
+def test_scenario_media_keeps_over_limit_and_missing_behavior(tmp_path):
+    listed = {"s-1/after-screenshot.png": b"gone", "exploration/probe.webm": b"gone"}
+    folder = _lane(tmp_path / "lane-1", {"s-1/clip.webm": b"c" * 50}, listed=listed)
+
+    linear, body = _post(folder, cap=20)
+
+    assert linear.uploads == []
+    assert "- lane-1/s-1/clip.webm (50 bytes): over the upload limit" in body
+    assert "- lane-1/s-1/after-screenshot.png: missing, or not the file its manifest lists" in body
+    assert "exploration" not in body
+
+
+@pytest.mark.parametrize(
+    ("ids", "files", "uploaded"),
+    [
+        (("s-1", "exploration"), {"exploration/after-screenshot.png": b"s", "exploration/probe.webm": b"v"},
+         ["exploration/after-screenshot.png", "exploration/probe.webm"]),
+        (("s-1",), {"s-1/exploration/clip.webm": b"v", "exploration/probe.webm": b"p"}, ["s-1/exploration/clip.webm"]),
+    ],
+    ids=["scenario-named-exploration", "nested-scenario-folder"],
+)
+def test_scenario_named_exploration_stays_required(tmp_path, ids, files, uploaded):
+    folder = _lane(tmp_path / "lane-1", files, ids=ids)
+
+    stored = [entry["path"] for entry in json.loads((folder / "manifest.json").read_text())["files"]]
+    assert stored == sorted(files)
+    linear, body = _post(folder)
+    assert [path.relative_to(folder).as_posix() for path, *_ in linear.uploads] == uploaded
+    assert "Left out" not in body

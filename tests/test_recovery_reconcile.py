@@ -38,6 +38,7 @@ from tests.test_dispatcher import (
 )
 from tests.test_live_poll_no_webhook import Clock, Linear, issue, source_for
 from tests.test_live_poll_webhook import FakeDirty, webhook_config
+from tests.test_ship_hold import OK, hold_factory
 
 HEAD = "a193" + "0" * 36
 NEW_HEAD = "a193" + "1" * 36
@@ -68,12 +69,24 @@ class Source(FakeSource):
 
 
 class Board:
-    def __init__(self, tmp_path: Path):
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        factory=None,
+        files: tuple[str, ...] | None = None,
+        labels: tuple[str, ...] | None = (),
+        label_events: tuple = (),
+    ):
         self.now = [100.0]
         self.dispatcher, self.queue = setup(tmp_path, self.now)
         box = Device(name="box", slot_max=2, harnesses={"claude": "claude-bot"}, local=True)
         DevicePool(self.queue, MachinesConfig(devices=(box,)))
         self.comments: list = []
+        self.factory = factory
+        self.files = files
+        self.labels = labels
+        self.label_events = label_events
 
     def post(self, comment_id: str, body: str, bot: str = "claude") -> None:
         self.now[0] += 1
@@ -81,12 +94,28 @@ class Board:
             comment(comment_id, body, author=AUTHORS[bot], created_at=self.now[0])
         )
 
-    def snapshot(self, comments: list | None = None) -> TrackedTicket:
-        return ticket(
+    def snapshot(
+        self,
+        comments: list | None = None,
+        *,
+        factory=None,
+        files: tuple[str, ...] | None = None,
+    ) -> TrackedTicket:
+        base = ticket(
             *(self.comments if comments is None else comments),
             head=HEAD,
             ci={HEAD: CIResult("pending")},
+            factory_config=self.factory if factory is None else factory,
         )
+        changed = self.files if files is None else files
+        if base.factory.hold_applies:
+            return replace(
+                base,
+                changed_files=changed,
+                labels=self.labels,
+                label_events=self.label_events,
+            )
+        return base
 
     def poll(self, *, at: float | None = None, comments: list | None = None, read_fails: bool = False) -> None:
         if at is not None:
@@ -1591,3 +1620,220 @@ def test_a_reused_step_keeps_its_plan(tmp_path: Path, ac: str) -> None:
         assert detail.get(key) == prior.get(key), key
     assert detail.get("plan_text"), detail
 
+
+DEFAULT_CACHE_ANSWER = (
+    "<!-- orch:v1 kind=answers from=grok-bot role=orchestrator state=building -->\n"
+    "**Default wording** (Max 2026-12-14 3:04 PM ET)\n"
+    "> Use Cache A.\n"
+)
+UNTAGGED_CACHE_QUESTION = (
+    "- Should we use cache A or cache B?\n"
+    "  - Cache A\n"
+    "  - Cache B\n"
+)
+DEFAULTABLE_CACHE_QUESTION = (
+    "- [default-able] Should we use cache A or cache B?\n"
+    "  - Cache A\n"
+    "  - Cache B\n"
+)
+
+
+def _auth_snapshot(board: Board) -> dict[str, object]:
+    with board.queue.connect() as connection:
+        return {
+            "cap_extra": int(board.ticket_row()["cap_extra"]),
+            "ship_holds": [
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT repo, ticket_id, head, approver, reasons, approve_comment_id "
+                    "FROM ship_holds ORDER BY repo, ticket_id"
+                ).fetchall()
+            ],
+            "engine_decisions": connection.execute(
+                "SELECT count(*) FROM engine_decisions"
+            ).fetchone()[0],
+            "review_events": [
+                (str(row["comment_id"]), str(row["outcome"]))
+                for row in connection.execute(
+                    "SELECT comment_id, outcome FROM review_events ORDER BY comment_id"
+                ).fetchall()
+            ],
+        }
+
+
+@pytest.mark.parametrize(
+    "question",
+    [CACHE_QUESTION.split("\n", 1)[1], UNTAGGED_CACHE_QUESTION],
+    ids=["product", "untagged"],
+)
+def test_a_product_question_answered_by_default_is_escalated_to_max_not_reused(
+    tmp_path: Path, question: str
+) -> None:
+    board = Board(tmp_path)
+    first = board.start("building")
+    board.post("901", _questions(question))
+    board.queue.finish(first, owner="claude", handoff_comment_id="901")
+    board.poll()
+    assert board.workflow_state() == "waiting-max"
+
+    board.post("902", DEFAULT_CACHE_ANSWER, bot="grok")
+    board.poll()
+    resumed = board.queue.claim("claude")
+    assert resumed is not None
+    before = _counts(board)
+
+    _reask(board, resumed.id, _questions(question))
+
+    assert board.workflow_state() == "waiting-max"
+    assert board.dispatcher._handled_outcome(board.snapshot(), "903") == "waiting-max"
+    assert _counts(board) == {**before, "clarify": before["clarify"] + 1}
+
+
+def test_a_defaultable_question_answered_by_default_is_reused(tmp_path: Path) -> None:
+    board = Board(tmp_path)
+    first = board.start("building")
+    board.post("901", _questions(DEFAULTABLE_CACHE_QUESTION))
+    board.queue.finish(first, owner="claude", handoff_comment_id="901")
+    board.poll()
+    board.post("902", DEFAULT_CACHE_ANSWER, bot="grok")
+    board.poll()
+    resumed = board.queue.claim("claude")
+    assert resumed is not None
+    before = _counts(board)
+
+    _reask(board, resumed.id, _questions(DEFAULTABLE_CACHE_QUESTION))
+
+    assert board.workflow_state() == "building"
+    assert board.dispatcher._handled_outcome(board.snapshot(), "903") == "reused-decision"
+    assert _counts(board) == {**before, "reused": 1}
+
+
+@pytest.mark.parametrize(
+    ("files", "awaiting_ok"),
+    [
+        (("src/view/app.tsx",), False),
+        (None, False),
+        (("src/view/app.tsx",), True),
+    ],
+    ids=["blocking-hold", "unread-hold", "awaiting-ok"],
+)
+def test_a_held_ticket_never_reuses_a_decision(
+    tmp_path: Path, files: tuple[str, ...] | None, awaiting_ok: bool
+) -> None:
+    board = Board(
+        tmp_path,
+        factory=hold_factory(approver="grok-login"),
+        files=files,
+    )
+    resumed = _answered_build(board)
+    if awaiting_ok:
+        snapshot = board.snapshot()
+        with board.queue.connect() as connection:
+            connection.execute(
+                "UPDATE ticket_state SET workflow_state = 'awaiting-ok' WHERE repo = ? AND ticket_id = ?",
+                (snapshot.repo.lower(), snapshot.ticket_id),
+            )
+            connection.execute(
+                """
+                INSERT INTO ship_holds (
+                    repo, ticket_id, head, approver, reasons, approve_comment_id, held_at
+                ) VALUES (?, ?, ?, 'grok-login', 'paths', 'approve-1', ?)
+                """,
+                (snapshot.repo.lower(), snapshot.ticket_id, HEAD, board.now[0]),
+            )
+            connection.commit()
+    before = _counts(board)
+    auth_before = _auth_snapshot(board)
+
+    _reask(board, resumed)
+
+    assert board.workflow_state() == "waiting-max"
+    assert board.dispatcher._handled_outcome(board.snapshot(), "903") == "waiting-max"
+    assert _counts(board) == {**before, "clarify": before["clarify"] + 1}
+    assert _auth_snapshot(board) == auth_before
+
+
+def test_a_held_ticket_with_covering_ok_reuses_a_decision(tmp_path: Path) -> None:
+    board = Board(
+        tmp_path,
+        factory=hold_factory(approver="grok-login"),
+        files=("src/view/app.tsx",),
+    )
+    resumed = _answered_build(board)
+    board.post("ok-1", OK.format(head=HEAD), bot="grok")
+    board.poll()
+    before = _counts(board)
+
+    _reask(board, resumed)
+
+    assert board.workflow_state() == "building"
+    assert board.dispatcher._handled_outcome(board.snapshot(), "903") == "reused-decision"
+    assert _counts(board) == {**before, "reused": 1}
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "poll-twice-reuse",
+        "poll-twice-escalate",
+        "lost-handled-mark-escalate",
+        "two-identical-comments-one-poll-reuse",
+        "two-identical-comments-one-poll-escalate",
+    ],
+)
+def test_a_duplicate_or_replayed_questions_event_makes_one_request_and_no_authorization(
+    tmp_path: Path, monkeypatch, mode: str
+) -> None:
+    board = Board(tmp_path)
+    is_reuse = mode.endswith("-reuse")
+    if is_reuse:
+        resumed = _answered_build(board)
+        before_clarify = _counts(board)["clarify"]
+        auth_before = _auth_snapshot(board)
+        board.post("903", CACHE_REASK)
+        if mode == "two-identical-comments-one-poll-reuse":
+            board.post("904", CACHE_REASK)
+        board.queue.finish(resumed, owner="claude", handoff_comment_id="903")
+        board.poll()
+        if mode == "poll-twice-reuse":
+            board.poll()
+
+        assert board.workflow_state() == "building"
+        assert [row for row in board.rows("build") if row[0] == "queued"] == [("queued", 1)]
+        assert _counts(board)["clarify"] == before_clarify
+    else:
+        build = board.start("building")
+        auth_before = _auth_snapshot(board)
+        if mode == "lost-handled-mark-escalate":
+            mark = board.dispatcher._mark_handled
+
+            def skip_903(t, comment_id, outcome):
+                if comment_id != "903":
+                    mark(t, comment_id, outcome)
+
+            monkeypatch.setattr(board.dispatcher, "_mark_handled", skip_903)
+        board.post("903", CACHE_QUESTION)
+        if mode == "two-identical-comments-one-poll-escalate":
+            board.post("904", CACHE_QUESTION)
+        board.queue.finish(build, owner="claude", handoff_comment_id="903")
+        board.poll()
+        if mode == "lost-handled-mark-escalate":
+            monkeypatch.setattr(board.dispatcher, "_mark_handled", mark)
+            board.poll()
+        elif mode == "poll-twice-escalate":
+            board.poll()
+
+        assert board.workflow_state() == "waiting-max"
+        assert _counts(board)["clarify"] == 1
+        snapshot = board.snapshot()
+        with board.queue.connect() as connection:
+            assert wait_brief.enqueue(connection, [snapshot], board.now[0]) == 1
+            assert wait_brief.enqueue(connection, [snapshot], board.now[0] + 10) == 0
+            briefs = connection.execute("SELECT count(*) FROM wait_briefs").fetchone()[0]
+        assert briefs == 1
+
+    auth_after = _auth_snapshot(board)
+    assert auth_after["cap_extra"] == auth_before["cap_extra"]
+    assert auth_after["ship_holds"] == []
+    assert auth_after["engine_decisions"] == 0
+    assert all(outcome == "reused-decision" for _, outcome in auth_after["review_events"])

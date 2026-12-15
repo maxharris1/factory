@@ -1804,16 +1804,31 @@ class Replay:
         self._thinking_closed.clear()
 
     def _extends(self, before: str, text: str) -> bool:
-        """Whether `text` starts with the message squeezed into `before`. Its trailing whitespace run may go on in
-        `text`, and squeezed that longer run keeps only its first `space_run + 1` characters."""
+        """Whether `text` starts with the message squeezed into `before`."""
+        if not before:
+            return True
         head = before.rstrip()
-        squeezed = self.scrub.squeeze(text)
-        if not squeezed.startswith(head):
+        if head and not self.scrub.squeeze(text).startswith(head):
             return False
-        tail, rest = before[len(head) :], squeezed[len(head) :]
-        run = rest[: len(rest) - len(rest.lstrip())]
+        tail = before[len(head) :]
+        if not tail:
+            return True
         keep = self.scrub.space_run
-        return run.startswith(tail) or (len(run) == 2 * keep + 1 and run.startswith(tail[: keep + 1]))
+        limit = 2 * keep + 1
+        pos = len(head)
+        run = ""
+        for match in _SPACE_RUN.finditer(text):
+            if match.start() >= pos:
+                if match.start() == pos:
+                    run = match[0]
+                break
+            pos += max(0, match.end() - match.start() - limit)
+        return run.startswith(tail) or (
+            len(tail) == limit
+            and len(run) > limit
+            and run.startswith(tail[: keep + 1])
+            and tail[keep + 1 :] in run[keep + 2 :]
+        )
 
     def _squeeze_onto(self, before: str, text: str) -> str:
         """`squeeze(before + text)`, rescanning only the whitespace that ends the already squeezed `before`."""

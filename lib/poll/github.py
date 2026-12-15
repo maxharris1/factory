@@ -202,11 +202,16 @@ def _pull_facts(pull: Mapping[str, Any], *, fresh: bool) -> dict[str, Any]:
 
 
 def _required_checks_for(
-    factory: FactoryConfig, pull: Mapping[str, Any]
+    factory: FactoryConfig,
+    pull: Mapping[str, Any],
+    *,
+    main_fix: bool = False,
 ) -> tuple[str, ...]:
     if no_ci_base(factory, _pr_base(pull)) is not None:
         return ()
-    return factory.ci_required_checks
+    if not main_fix or not factory.required_checks:
+        return factory.ci_required_checks
+    return tuple(dict.fromkeys((*factory.ci_required_checks, *factory.required_checks)))
 
 
 def _pr_base(pull: Mapping[str, Any]) -> str | None:

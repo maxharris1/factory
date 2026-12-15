@@ -116,36 +116,55 @@ _SELECT_CLAIM_COLUMNS = (
 )
 
 
+def scope_filter_clauses(
+    resolved_project_id: str,
+    query: ClaimResolutionQuery,
+    *,
+    qualifier: str = "",
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """SQL predicates for the claim scopes a resolved project may read."""
+    column = f"{qualifier}." if qualifier else ""
+    clauses: list[tuple[str, tuple[str, ...]]] = [
+        (f"{column}project_id = ? AND {column}scope_kind = 'project'", (resolved_project_id,))
+    ]
+    if query.ticket_id is not None:
+        clauses.append((
+            f"{column}project_id = ? AND {column}scope_kind = 'ticket' AND {column}ticket_id = ?",
+            (resolved_project_id, query.ticket_id),
+        ))
+    if query.subsystems:
+        clauses.append((
+            f"{column}project_id = ? AND {column}scope_kind = 'subsystem'",
+            (resolved_project_id,),
+        ))
+    if query.initiative_id is not None:
+        clauses.append((
+            f"{column}project_id = ? AND {column}scope_kind = 'initiative' AND {column}initiative_id = ?",
+            (resolved_project_id, query.initiative_id),
+        ))
+    if query.owner_id is not None:
+        clauses.append((
+            f"{column}project_id = ? AND {column}scope_kind = 'personal' AND {column}owner_id = ?",
+            (resolved_project_id, query.owner_id),
+        ))
+        clauses.append((
+            f"{column}project_id IS NULL AND {column}scope_kind = 'personal' AND {column}owner_id = ?",
+            (query.owner_id,),
+        ))
+    if query.include_global:
+        clauses.append((f"{column}project_id IS NULL AND {column}scope_kind = 'global'", ()))
+    return tuple(clauses)
+
+
 def _build_read_query(
     resolved_project_id: ProjectId,
     query: ClaimResolutionQuery,
 ) -> tuple[str, tuple[str, ...]]:
     select = f"SELECT {_SELECT_CLAIM_COLUMNS} FROM knowledge_claims WHERE "
-    branches: list[str] = [f"{select}project_id = ? AND scope_kind = 'project'"]
-    params: list[str] = [resolved_project_id]
-
-    if query.ticket_id is not None:
-        branches.append(f"{select}project_id = ? AND scope_kind = 'ticket' AND ticket_id = ?")
-        params.extend((resolved_project_id, query.ticket_id))
-
-    if query.subsystems:
-        branches.append(f"{select}project_id = ? AND scope_kind = 'subsystem'")
-        params.append(resolved_project_id)
-
-    if query.initiative_id is not None:
-        branches.append(f"{select}project_id = ? AND scope_kind = 'initiative' AND initiative_id = ?")
-        params.extend((resolved_project_id, query.initiative_id))
-
-    if query.owner_id is not None:
-        branches.append(f"{select}project_id = ? AND scope_kind = 'personal' AND owner_id = ?")
-        params.extend((resolved_project_id, query.owner_id))
-        branches.append(f"{select}project_id IS NULL AND scope_kind = 'personal' AND owner_id = ?")
-        params.append(query.owner_id)
-
-    if query.include_global:
-        branches.append(f"{select}project_id IS NULL AND scope_kind = 'global'")
-
-    return " UNION ALL ".join(branches), tuple(params)
+    clauses = scope_filter_clauses(resolved_project_id, query)
+    branches = [f"{select}{expr}" for expr, _params in clauses]
+    params = tuple(param for _expr, clause_params in clauses for param in clause_params)
+    return " UNION ALL ".join(branches), params
 
 
 _SORTED_JSON_ENCODE = json.JSONEncoder(sort_keys=False, separators=(",", ":")).encode

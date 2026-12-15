@@ -60,3 +60,4 @@
 .tb-ask-box{font-size:16px}
 .tb-controls .st-comment>summary{min-height:44px}
 }
+.tb-merge{color:var(--accent);white-space:normal;overflow-wrap:anywhere}

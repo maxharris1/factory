@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 
 from lib import eval_route_outcomes, experiment_score
 from lib.experiment_spec import ExperimentSpec, parse_experiment_spec
+from lib.review_calibration import VERDICTS
 from lib.role_router import KNOWN_HARNESSES, family_for
 
 CONFIDENCE = 0.95
@@ -215,6 +216,16 @@ def _version(record: Mapping[str, Any]) -> str:
     return f"{record.get('route', '')}|{record.get('model_version')}|{record.get('prompt_version')}"
 
 
+def _independent(judgment: Mapping[str, Any], conflicted: set[str | None]) -> bool:
+    verdict = judgment.get("verdict")
+    return (
+        isinstance(verdict, str)
+        and verdict in VERDICTS
+        and isinstance(judgment.get("material_miss"), bool)
+        and model_family(judgment.get("family")) not in (None, *conflicted)
+    )
+
+
 def _hash(*parts: str) -> float:
     digest = hashlib.sha256("\x1f".join(parts).encode()).digest()
     return int.from_bytes(digest[:8], "big") / (1 << 64)
@@ -318,9 +329,7 @@ def _units(spec: TrialSpec, evidence: Mapping[str, Any]) -> tuple[list[dict[str,
         for key, record in zip(keys, sorted(records, key=_key)):
             if outcome is not None and outcome.assigned_route not in (None, record.get("route")):
                 orphans.append(f"{key[0]}#{key[1]}:assigned-{outcome.assigned_route}")
-        independent = None not in conflicted and any(
-            model_family(j.get("family")) not in (None, *conflicted) for j in reviewed
-        )
+        independent = None not in conflicted and any(_independent(j, conflicted) for j in reviewed)
         delivery = outcome.delivery_status if outcome is not None else "unadjudicated"
         units.append(
             {

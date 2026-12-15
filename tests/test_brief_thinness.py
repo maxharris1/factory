@@ -42,7 +42,7 @@ CEILINGS: dict[str, int] = {
     "merge-only": 10428,
     "plan": 13017,
     "plan-github": 13017,
-    "plan-qa": 13807,
+    "plan-qa": 14445,
     "plan-round-2": 13313,
     "qa:base-check": 9358,
     "qa:base-check-fallback": 8782,

@@ -19,7 +19,7 @@ import tarfile
 import tempfile
 import time
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Container, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath
@@ -44,6 +44,7 @@ from lib.qa_storage import (
 MANIFEST_NAME = "manifest.json"
 MANIFEST_CAP = 2 * 1024 * 1024
 NETWORK_NAME = "network.json"
+EXPLORATION_DIR = "exploration"
 _HOME_PATH = re.compile(r"(?:/home/|/Users/)\S+|/root(?![^\s/])\S*")
 MAX_MEMBERS = 10_000
 _RESERVED = {RESULT_NAME, MANIFEST_NAME}
@@ -199,13 +200,15 @@ def verdict_checkpoint(run_id: str, lane: int, commit: str, *, storage: Storage,
 
 
 def collect(
-    run_id: str, lane: int, *, storage: Storage, repo: str, ticket: str, root: Path
+    run_id: str, lane: int, *, storage: Storage, repo: str, ticket: str, root: Path,
+    on_result: Callable[[], None] | None = None,
 ) -> dict[str, Any] | PendingBundle | None:
     """Store lane `lane`'s evidence at root/<owner>/<name>/<ticket>/<run_id>/lane-<n>.
 
     None when the lane uploaded no result.json. PendingBundle when only
     the result is available. Otherwise return the parsed result with
-    "mismatches" set to the artifact and scrub findings."""
+    "mismatches" set to the artifact and scrub findings. on_result runs
+    after the result identity and format checks, before the bundle fetch."""
     dest = lane_dir(root, repo, ticket, run_id, lane)
     prefix = lane_prefix(repo, run_id, lane)
 
@@ -217,6 +220,8 @@ def collect(
         if not storage.fetch(prefix + RESULT_NAME, result_file, RESULT_CAP):
             return None
         result = _read_result(result_file, run_id, lane)
+        if on_result is not None:
+            on_result()
         if dest.exists():
             raise EvidenceRefused(f"evidence for lane-{lane} is already stored")
         bundle = staging / BUNDLE_NAME
@@ -479,8 +484,10 @@ def visual_evidence_files(run_folder: Path) -> tuple[str, ...]:
             except OSError:
                 continue
             try:
+                ids = _scenario_results(lane_fd)
                 for rel in _walk_visual(lane_fd, PurePosixPath()):
-                    found.append(PurePosixPath(lane, rel).as_posix())
+                    if not advisory(rel, ids):
+                        found.append(PurePosixPath(lane, rel).as_posix())
             finally:
                 os.close(lane_fd)
     except OSError:
@@ -492,6 +499,22 @@ def visual_evidence_files(run_folder: Path) -> tuple[str, ...]:
 
 def has_visual_evidence(run_folder: Path) -> bool:
     return bool(visual_evidence_files(run_folder))
+
+
+def advisory(lane_rel: PurePosixPath, scenario_ids: Container[str] | None) -> bool:
+    """Exploration files are advisory unless the lane's scenario ids are unreadable or claim `exploration`."""
+    return lane_rel.parts[:1] == (EXPLORATION_DIR,) and scenario_ids is not None and EXPLORATION_DIR not in scenario_ids
+
+
+def lane_scenario_ids(folder: Path) -> dict[str, str] | None:
+    try:
+        lane_fd = os.open(folder, _DIR_FLAGS)
+    except OSError:
+        return None
+    try:
+        return _scenario_results(lane_fd)
+    finally:
+        os.close(lane_fd)
 
 
 def _walk_visual(fd: int, rel: PurePosixPath) -> Iterator[PurePosixPath]:

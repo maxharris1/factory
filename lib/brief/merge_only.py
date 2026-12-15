@@ -67,6 +67,10 @@ def _approved_notes(head: str, facts: dict) -> list[str]:
         "nothing, post nothing and finish the job as failed (Finish the job): the poller re-checks "
         "the approval itself.",
         "Implement nothing, ask no one for a new approval or review, and wait for nothing.",
+        "Compare each side with the merge base. Preserve the behavior of the PR and the base branch. "
+        "For a generated file, resolve its inputs first and use the project's generator for that file. "
+        "If the intended behavior is ambiguous, fail without pushing and name the conflicting paths. "
+        "Never discard a change just to retain approval.",
         "The PR is approved. Resolve each conflict hunk by taking exactly one side when you "
         "can, and change nothing else: the poller then carries the approval to your merge "
         "commit. "

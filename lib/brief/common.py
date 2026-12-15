@@ -55,6 +55,8 @@ _SKILL = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _HARNESS = re.compile(r"^(claude|codex|cursor|gemini)$")
 _UNMAPPED = re.compile(r"^(?:ac-[1-9][0-9]*|expected size|not named)$")
 REQUIREMENT = "requirement "
+QA_SPLIT = "qa-split "
+_QA_SPLIT_PARTS = re.compile(r"^[1-9][0-9]*(?:,[1-9][0-9]*)*$")
 _AC = re.compile(r"ac-[1-9][0-9]*")
 _URL = re.compile(r"^https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$")
 _GH_PULL_URL = re.compile(r"^(https://[^/]+)/([^/]+/[^/]+)/pull/[1-9][0-9]*(?:[/?#].*)?$")
@@ -345,9 +347,11 @@ def facts_of(job: Job, detail: dict[str, object], context: FactoryContext | None
 
 
 def _unmapped_ok(unmapped: str) -> bool:
-    if not unmapped.startswith(REQUIREMENT):
-        return _UNMAPPED.fullmatch(unmapped) is not None
-    return len(unmapped) > len(REQUIREMENT)
+    if unmapped.startswith(REQUIREMENT):
+        return len(unmapped) > len(REQUIREMENT)
+    if unmapped.startswith(QA_SPLIT):
+        return _QA_SPLIT_PARTS.fullmatch(unmapped.removeprefix(QA_SPLIT)) is not None
+    return _UNMAPPED.fullmatch(unmapped) is not None
 
 
 def _known_verify_skill_paths(recorded: object, verify: str | None, context: FactoryContext | None) -> set[str] | None:

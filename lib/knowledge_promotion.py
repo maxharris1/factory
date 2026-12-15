@@ -232,5 +232,6 @@ def correct(
                 observed_at=authorization.recorded_at,
             ),
         ),
+        expires_at=existing.expires_at,
     )
     return supersede_claim(existing, correction)

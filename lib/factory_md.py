@@ -142,7 +142,12 @@ claude_cloud, cursor_cloud or local_docker block holding an environment and
 an optional model), a profile, lane.boot and lane.base_url. The other keys
 are optional. enabled: false still checks the values it holds. check-config
 refuses a bad block; with strict=False its problems are warnings and qa is
-off. Off is always FactoryConfig.qa None.
+off. Off is always FactoryConfig.qa None. qa.exploration is an optional
+advisory read-only exploration policy (issue #5562) with enabled, journeys,
+minutes (1 to 2) and actions (1 to 3), requiring qa.fixtures.load when
+enabled. Unknown keys inside qa.exploration always count as exploration
+problems, and with strict=False exploration problems warn and disable only
+qa.exploration without turning qa off.
 
 Unknown fields are errors by default, as check-config reads them. The
 poller, feeder and waiter read factory.md with strict=False (issue #288):
@@ -275,8 +280,11 @@ _QA_KEYS = {
     "verify",
     "timeout_minutes",
     "evidence",
+    "exploration",
     *(name.replace("-", "_") for name in QA_RUNNERS),
 }
+_QA_EXPLORATION_KEYS = {"enabled", "journeys", "minutes", "actions"}
+_JOURNEY_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _URL = re.compile(r"^https?://\S+$")
 _NAME_RULE = "a name, not a value or URL"
 
@@ -320,6 +328,13 @@ class QaEvidence:
 
 
 @dataclass(frozen=True)
+class QaExploration:
+    journeys: tuple[str, ...]
+    minutes: int
+    actions: int
+
+
+@dataclass(frozen=True)
 class QaConfig:
     runners: tuple[QaRunner, ...]
     lane: QaLane
@@ -337,6 +352,7 @@ class QaConfig:
     verify: str | None = None
     timeout_minutes: int = 60
     evidence: QaEvidence = QaEvidence()
+    exploration: QaExploration | None = None
 
 
 @dataclass(frozen=True)
@@ -1228,14 +1244,86 @@ def _qa(data: dict, strict: bool) -> tuple[QaConfig | None, list[Finding]]:
         return None, []
     unknown = "error" if strict else "warning"
     problems: list[Finding] = []
-    qa = _qa_config(data["qa"], problems, unknown)
-    if strict or not any(item.severity == "error" for item in problems):
-        return qa, problems
+    exploration_problems: list[Finding] = []
+    qa = _qa_config(data["qa"], problems, unknown, exploration_problems)
+    if strict:
+        all_problems = [*problems, *exploration_problems]
+        if any(item.severity == "error" for item in all_problems):
+            return None, all_problems
+        return qa, all_problems
+    exp_warnings = _exploration_warnings(exploration_problems)
+    if not any(item.severity == "error" for item in problems):
+        return qa, [*problems, *exp_warnings]
     warnings = [Finding("warning", item.message) for item in problems]
-    return None, [*warnings, Finding("warning", "qa is off: its block is invalid")]
+    return None, [*warnings, *exp_warnings, Finding("warning", "qa is off: its block is invalid")]
 
 
-def _qa_config(value: object, problems: list[Finding], unknown: str = "error") -> QaConfig | None:
+def _exploration_warnings(findings: list[Finding]) -> list[Finding]:
+    if not findings:
+        return []
+    warnings = [Finding("warning", item.message) for item in findings]
+    return [*warnings, Finding("warning", f"qa.exploration is off: {findings[0].message}")]
+
+
+def _qa_exploration(
+    value: object, fixtures_load: str | None
+) -> tuple[QaExploration | None, list[Finding]]:
+    if not isinstance(value, dict):
+        return None, [Finding("error", "qa.exploration must be a mapping")]
+    findings = _unknown(value, _QA_EXPLORATION_KEYS, "qa.exploration", "error")
+    enabled = value.get("enabled")
+    if "enabled" not in value:
+        findings.append(Finding("error", "missing required field 'qa.exploration.enabled'"))
+    elif not isinstance(enabled, bool):
+        findings.append(Finding("error", "qa.exploration.enabled must be true or false"))
+    required = enabled is True
+
+    journeys: tuple[str, ...] = ()
+    if required or "journeys" in value:
+        raw_journeys = value.get("journeys")
+        if (
+            not isinstance(raw_journeys, list)
+            or not raw_journeys
+            or not all(
+                isinstance(item, str) and _JOURNEY_ID.fullmatch(item) is not None
+                for item in raw_journeys
+            )
+        ):
+            findings.append(
+                Finding("error", "qa.exploration.journeys must be a non-empty list of journey ids")
+            )
+        else:
+            journeys = tuple(raw_journeys)
+
+    minutes = _qa_exploration_int(value, "minutes", 1, 2, required, findings)
+    actions = _qa_exploration_int(value, "actions", 1, 3, required, findings)
+
+    if required and fixtures_load is None:
+        findings.append(Finding("error", "qa.exploration needs qa.fixtures.load"))
+
+    if not required or any(item.severity == "error" for item in findings):
+        return None, findings
+    return QaExploration(journeys=journeys, minutes=minutes, actions=actions), findings
+
+
+def _qa_exploration_int(
+    value: dict, key: str, low: int, high: int, required: bool, findings: list[Finding]
+) -> int:
+    field = f"qa.exploration.{key}"
+    raw = value.get(key)
+    if raw is None:
+        if required or key in value:
+            findings.append(Finding("error", f"{field} must be an integer from {low} to {high}"))
+        return 0
+    return _qa_int(raw, field, low, high, 0, findings)
+
+
+def _qa_config(
+    value: object,
+    problems: list[Finding],
+    unknown: str,
+    exploration_problems: list[Finding],
+) -> QaConfig | None:
     if not isinstance(value, dict):
         problems.append(Finding("error", "qa must be a mapping"))
         return None
@@ -1278,6 +1366,10 @@ def _qa_config(value: object, problems: list[Finding], unknown: str = "error") -
     )
     setup = _qa_text(value.get("setup"), "qa.setup", problems)
     fixtures_load = _qa_text(fixtures.get("load"), "qa.fixtures.load", problems)
+    exploration: QaExploration | None = None
+    if "exploration" in value:
+        exploration, exp_findings = _qa_exploration(value["exploration"], fixtures_load)
+        exploration_problems.extend(exp_findings)
     outside = _qa_list(value.get("outside"), "qa.outside", _is_env_name, _NAME_RULE, problems)
     secrets = _qa_list(value.get("secrets"), "qa.secrets", _is_env_name, _NAME_RULE, problems)
     video = _qa_choice(evidence.get("video"), "qa.evidence.video", QA_VIDEO, problems)
@@ -1303,6 +1395,7 @@ def _qa_config(value: object, problems: list[Finding], unknown: str = "error") -
         verify=verify,
         timeout_minutes=timeout_minutes,
         evidence=QaEvidence(video=video or "multi-step", trace=trace or "on-failure"),
+        exploration=exploration,
     )
 
 

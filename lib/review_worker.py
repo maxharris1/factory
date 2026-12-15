@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 import json
 import math
@@ -10,15 +10,18 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from typing import TYPE_CHECKING, Any, Literal
+import uuid
 
 from lib import harnesses
 from lib.eval_prompt_cost import ProviderUsage
 from lib.experiment_shadow import ModelDescriptor
 from lib.harness_env import ApproverProfileExposed, harness_env, harness_environ
+from lib.process_tree import RUN_TAG_ENV, Process, ProcessesUnknown, Tree, processes
 from lib.review_calibration import VERDICTS
 from lib.reviewer_trial import Assessment, ReviewAdapter, ReviewRequest
 from lib.schema import MODEL_TOKEN
@@ -56,6 +59,9 @@ REQUIRED_FLAGS: dict[HarnessName, dict[str, str]] = {
 _ENV_ALLOWLIST = frozenset({"PATH", "LANG", "TERM", "TZ", "HOME"})
 _DISPOSITION_KEYS = frozenset({"verdict", "summary", "findings"})
 _POLL_INTERVAL_SECONDS = 0.02
+_TRACK_INTERVAL_SECONDS = 0.25
+_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
 _PROMPT_HEADER = (
     "Review the frozen payload below using no external tools, files, or trackers. "
     "Respond only with a JSON object matching the required schema "
@@ -341,24 +347,164 @@ def parse_codex_stream(
     return disposition, usage, usage_coverage, None, "missing"
 
 
-def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+# Runs the worker as the child of a Linux child subreaper, so every orphan it leaves (detached, untagged, holding no
+# pipe) is reparented here rather than to init. Once the worker exits, or on SIGTERM, it kills its children until it
+# has none left, and only then exits: with the worker's status, or 128 + SIGTERM. It exits 125 without starting the
+# worker where it cannot become a subreaper.
+_REAPER = """\
+import ctypes, os, signal, sys, time
+stop = []
+signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+try:
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+except (OSError, AttributeError):
+    os._exit(125)
+if not sys.platform.startswith("linux") or prctl(36, 1, 0, 0, 0) != 0:
+    os._exit(125)
+worker = os.fork()
+if worker == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
-        pass
+        os.execv(sys.argv[1], sys.argv[1:])
+    finally:
+        os._exit(127)
+null = os.open(os.devnull, os.O_RDWR)
+os.dup2(null, 0)
+os.dup2(null, 1)
+me = str(os.getpid())
+code = None
+def children():
+    for name in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/stat" % name, "rb") as fh:
+                stat = fh.read().decode(errors="replace")
+        except OSError:
+            continue
+        if stat[stat.rfind(")") + 2:].split()[1] == me:
+            yield int(name)
+while True:
+    try:
+        pid, status = os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        break
+    if pid == worker:
+        code = os.waitstatus_to_exitcode(status)
+    if pid:
+        continue
+    if stop or code is not None:
+        for pid in children():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    time.sleep(0.02)
+os._exit(128 + signal.SIGTERM if stop or code is None else code if code >= 0 else 128 - code)
+"""
+
+
+def _tags_readable() -> bool:
+    return os.path.isdir("/proc/self")
+
+
+def _pipe_holders(inodes: frozenset[int]) -> set[int]:
+    marks = {f"pipe:[{inode}]" for inode in inodes}
+    holders: set[int] = set()
+    try:
+        names = os.listdir("/proc")
+    except OSError as exc:
+        raise ProcessesUnknown(f"cannot list /proc: {exc}") from exc
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            fds = os.listdir(f"/proc/{name}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink(f"/proc/{name}/fd/{fd}") in marks:
+                    holders.add(int(name))
+                    break
+            except OSError:
+                continue
+    return holders
+
+
+def _tracking_scan(pipes: frozenset[int]) -> Callable[[str | None], dict[int, Process]]:
+    """A run's scan where every process holding one of its pipes counts as tagged."""
+    def scan(tag: str | None) -> dict[int, Process]:
+        if not _tags_readable():
+            raise ProcessesUnknown("run tags are unreadable without /proc")
+        listing = processes(tag)
+        holders = _pipe_holders(pipes) if pipes else set()
+        return {pid: replace(p, tagged=True) if pid in holders else p for pid, p in listing.items()}
+    return scan
+
+
+def _terminate(proc: subprocess.Popen[bytes], tree: Tree, deadline: float) -> bool:
+    """End the worker's whole tree; whether its reaper contained it and a look after `deadline` at the latest found it gone.
+
+    The reaper is asked first, since only it holds the worker's orphans: killing it first would hand them to init.
+    """
+    if proc.poll() is None:
+        try:
+            proc.send_signal(signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=max(deadline - time.monotonic(), _POLL_INTERVAL_SECONDS))
+        except subprocess.TimeoutExpired:
+            pass
+    contained = proc.returncode is not None and proc.returncode >= 0
+    gone = expired = False
+    while not expired:
+        expired = time.monotonic() >= deadline
+        try:
+            if not tree.kill_round():
+                gone = True
+                break
+        except ProcessesUnknown:
+            pass
+        if not expired:
+            time.sleep(_POLL_INTERVAL_SECONDS)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=max(deadline - time.monotonic(), _POLL_INTERVAL_SECONDS))
+    except subprocess.TimeoutExpired:
+        return False
+    return gone and contained
 
 
 def _run_worker(
     argv: Sequence[str], *, prompt: str, cwd: str, env: Mapping[str, str],
-    cancel_event: threading.Event, timeout_seconds: float,
+    cancel_event: threading.Event, timeout_seconds: float, kill_grace_seconds: float = 2.0,
 ) -> bytes:
     if cancel_event.is_set():
         raise InterruptedError("review worker cancelled")
+    try:
+        _tracking_scan(frozenset())(None)
+    except ProcessesUnknown as exc:
+        raise ValueError(f"review worker process tracking unavailable: {exc}") from exc
+    executable = shutil.which(argv[0], path=env.get("PATH", os.defpath))
+    if executable is None:
+        raise FileNotFoundError(f"review worker command not found: {argv[0]}")
+    if cancel_event.is_set():
+        raise InterruptedError("review worker cancelled")
+    tag = f"review-worker-{uuid.uuid4().hex}"
     proc = subprocess.Popen(
-        list(argv), cwd=cwd, env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        [sys.executable, "-I", "-S", "-c", _REAPER, os.path.abspath(executable), *argv[1:]], cwd=cwd,
+        env={**env, RUN_TAG_ENV: tag}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, start_new_session=True,
     )
+    assert proc.stdin is not None and proc.stdout is not None
+    pipes = frozenset(os.fstat(stream.fileno()).st_ino for stream in (proc.stdin, proc.stdout))
+    tree = Tree(proc.pid, tag, scan=_tracking_scan(pipes), session=proc.pid)
     stdout_chunks: list[bytes] = []
+    overflow = threading.Event()
 
     def _write_stdin() -> None:
         assert proc.stdin is not None
@@ -374,8 +520,14 @@ def _run_worker(
 
     def _read_stdout() -> None:
         assert proc.stdout is not None
+        total = 0
         try:
-            stdout_chunks.append(proc.stdout.read())
+            while chunk := proc.stdout.read(_READ_CHUNK_BYTES):
+                total += len(chunk)
+                if total > _MAX_OUTPUT_BYTES:
+                    overflow.set()
+                    return
+                stdout_chunks.append(chunk)
         finally:
             try:
                 proc.stdout.close()
@@ -386,33 +538,47 @@ def _run_worker(
         threading.Thread(target=_write_stdin, daemon=True),
         threading.Thread(target=_read_stdout, daemon=True),
     )
-    for thread in threads:
-        thread.start()
-
     deadline = time.monotonic() + timeout_seconds
+    next_track = 0.0
     try:
+        if cancel_event.is_set():
+            raise InterruptedError("review worker cancelled")
+        for thread in threads:
+            thread.start()
         while True:
+            if time.monotonic() >= next_track:
+                tree.track_if_listable()
+                next_track = time.monotonic() + _TRACK_INTERVAL_SECONDS
             if cancel_event.is_set():
-                _kill_group(proc)
-                proc.wait()
                 raise InterruptedError("review worker cancelled")
+            if overflow.is_set():
+                raise ValueError("review worker output exceeded its limit")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _kill_group(proc)
-                proc.wait()
                 raise TimeoutError("review worker timed out")
             try:
                 proc.wait(timeout=min(_POLL_INTERVAL_SECONDS, remaining))
-                break
             except subprocess.TimeoutExpired:
                 continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError("review worker timed out")
+            break
     finally:
-        if proc.poll() is None:
-            _kill_group(proc)
-            proc.wait()
+        teardown_deadline = time.monotonic() + kill_grace_seconds
+        gone = _terminate(proc, tree, teardown_deadline)
         for thread in threads:
-            thread.join(timeout=1.0)
+            if thread.ident is None:
+                for stream in (proc.stdin, proc.stdout):
+                    stream.close()
+            else:
+                thread.join(timeout=max(teardown_deadline - time.monotonic(), _POLL_INTERVAL_SECONDS))
+        if not gone or any(thread.is_alive() for thread in threads):
+            raise ValueError("review worker processes were not confirmed gone")
 
+    if cancel_event.is_set():
+        raise InterruptedError("review worker cancelled")
+    if overflow.is_set():
+        raise ValueError("review worker output exceeded its limit")
     if proc.returncode != 0:
         raise ValueError(f"review worker exited with status {proc.returncode}")
     return b"".join(stdout_chunks)
@@ -428,6 +594,7 @@ def probe_worker_bounds(
         stdout = _run_worker(
             [*command, *args], prompt="", cwd=cwd, env=env,
             cancel_event=threading.Event(), timeout_seconds=timeout_seconds,
+            kill_grace_seconds=min(timeout_seconds, 2.0),
         )
     except (OSError, ValueError) as exc:
         return BoundReport((), tuple(flags), f"launch_blocked: {type(exc).__name__}")
@@ -522,6 +689,7 @@ def build_review_adapter(config: ReviewWorkerConfig) -> AdapterBuildResult:
             stdout = _run_worker(
                 argv, prompt=prompt, cwd=cwd, env=env,
                 cancel_event=request.cancel_event, timeout_seconds=config.timeout_seconds,
+                kill_grace_seconds=config.kill_grace_seconds,
             )
         finally:
             shutil.rmtree(scratch_root, ignore_errors=True)
