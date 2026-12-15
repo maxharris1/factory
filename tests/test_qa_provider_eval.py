@@ -726,3 +726,326 @@ def test_matched_equivalence_canonical_types_invalid_rules_and_conflicting_truth
     assert report.pairs[0].truth_result is None
     assert report.matched_accuracy_by_runner == {}
 
+
+def _live_row(qa_id="qa-1"):
+    return {
+        "id": qa_id,
+        "criterion": "ac-1",
+        "steps": "Visit /",
+        "passes": "Title is Home",
+        "pack": "p1",
+        "saves": [],
+    }
+
+
+def _row_pair(*, p_detail_extra=None, s_detail_extra=None, p_run_extra=None, s_run_extra=None,
+              p_job_extra=None, s_job_extra=None, p_scope="targeted", s_scope="targeted"):
+    live = [_live_row("qa-1")]
+    p_detail = {
+        "scope": p_scope, "runner": CLAUDE, "arm": "primary",
+        "scenarios": ["qa-1"], "live": live, "regression": [], "new": [],
+        **(p_detail_extra or {}),
+    }
+    s_detail = {
+        "scope": s_scope, "runner": CURSOR, "arm": "shootout",
+        "scenarios": ["qa-1"], "live": live, "regression": [], "new": [],
+        **(s_detail_extra or {}),
+    }
+    p_job = job("j-p", 50, **{
+        "head": "a" * 40, "ticket_id": "t-1", "attempt": 1, "detail": p_detail, **(p_job_extra or {}),
+    })
+    s_job = job("j-s", 51, **{
+        "head": "a" * 40, "ticket_id": "t-1", "attempt": 1, "detail": s_detail, **(s_job_extra or {}),
+    })
+    p_run = run("j-p", **{
+        "repo": "private/repo", "ticket_id": "t-1", "head": "a" * 40, "scope": p_scope,
+        "runner": CLAUDE, "arm": "primary", "round": 1, "attempt": 1, "result": "PASS", **(p_run_extra or {}),
+    })
+    s_run = run("j-s", **{
+        "repo": "private/repo", "ticket_id": "t-1", "head": "a" * 40, "scope": s_scope,
+        "runner": CURSOR, "arm": "shootout", "round": 1, "attempt": 1, "result": "PASS", **(s_run_extra or {}),
+    })
+    return (p_job, p_run), (s_job, s_run)
+
+
+def test_candidate_from_rows_rejects_contradictory_explicit_grading_rules_scope():
+    from lib.qa_provider_eval import candidate_from_rows, compare_matched_pairs, verify_matched_pair
+
+    explicit = {"scope": "targeted", "regression": [], "new": [], "require_clean_audit": True}
+    (p_job, p_run), (s_job, s_run) = _row_pair(
+        p_scope="targeted", s_scope="full",
+        p_detail_extra={"grading_rules": explicit},
+        s_detail_extra={"grading_rules": explicit},
+    )
+    primary = candidate_from_rows(p_job, p_run, truth_result="PASS")
+    shootout = candidate_from_rows(s_job, s_run, truth_result="PASS")
+
+    verification = verify_matched_pair(primary, shootout)
+    assert not verification.matched
+    assert verification.reason == "missing-grading-rules"
+    assert verification.primary_verifiable and not verification.shootout_verifiable
+
+    report = compare_matched_pairs([primary, shootout])
+    assert report.coverage_runs == 2
+    assert report.verifiable_runs == 1
+    assert report.unverifiable_runs == 1
+    assert report.comparable_pairs == 0
+    assert report.matched_accuracy_by_runner == {}
+    assert report.excluded["missing-grading-rules"] == 2
+
+    (ok_p_job, ok_p_run), (ok_s_job, ok_s_run) = _row_pair(
+        p_scope="targeted", s_scope="targeted",
+        p_detail_extra={"grading_rules": explicit},
+        s_detail_extra={"grading_rules": explicit},
+    )
+    ok_report = compare_matched_pairs([
+        candidate_from_rows(ok_p_job, ok_p_run, truth_result="PASS"),
+        candidate_from_rows(ok_s_job, ok_s_run, truth_result="PASS"),
+    ])
+    assert ok_report.comparable_pairs == 1
+    assert ok_report.matched_accuracy_by_runner[CLAUDE].scored == 1
+    assert ok_report.matched_accuracy_by_runner[CURSOR].scored == 1
+
+
+@pytest.mark.parametrize(
+    ("s_detail_extra", "s_run_extra", "s_job_extra"),
+    [
+        (
+            {"grading_rules": {"scope": "targeted", "regression": [], "new": [], "require_clean_audit": True}},
+            {"scope": "full"},
+            None,
+        ),
+        (
+            {
+                "scope": "full",
+                "grading_rules": {"scope": "targeted", "regression": [], "new": [], "require_clean_audit": True},
+            },
+            {"scope": None},
+            None,
+        ),
+        (
+            {"grading_rules": {"scope": "targeted", "regression": [], "new": [], "require_clean_audit": True}},
+            None,
+            {"scope": "full"},
+        ),
+        (
+            {
+                "scope": "",
+                "grading_rules": {"scope": "targeted", "regression": [], "new": [], "require_clean_audit": True},
+            },
+            None,
+            None,
+        ),
+        (
+            {"scope": ""},
+            None,
+            None,
+        ),
+        (
+            {
+                "regression": ["qa-1"],
+                "grading_rules": {"scope": "targeted", "regression": [], "new": [], "require_clean_audit": True},
+            },
+            None,
+            None,
+        ),
+        (
+            {
+                "new": ["qa-1"],
+                "grading_rules": {"scope": "targeted", "regression": [], "new": [], "require_clean_audit": True},
+            },
+            None,
+            None,
+        ),
+        (
+            {
+                "require_clean_audit": False,
+                "grading_rules": {"scope": "targeted", "regression": [], "new": [], "require_clean_audit": True},
+            },
+            None,
+            None,
+        ),
+        (
+            {
+                "exploration": {"minutes": 1, "actions": 2},
+                "grading_rules": {"scope": "targeted", "regression": [], "new": [], "require_clean_audit": True},
+            },
+            None,
+            None,
+        ),
+        (
+            {
+                "exploration_policy": None,
+                "exploration": {"minutes": 1, "actions": 2},
+            },
+            None,
+            None,
+        ),
+        (
+            {
+                "grading_rules": {
+                    "scope": "targeted", "regression": [], "new": [], "require_clean_audit": True,
+                    "exploration_policy": {"flag": 1}, "exploration": {"flag": True},
+                },
+            },
+            None,
+            None,
+        ),
+    ],
+)
+def test_candidate_from_rows_rejects_contradictory_grading_evidence_paths(s_detail_extra, s_run_extra, s_job_extra):
+    from lib.qa_provider_eval import candidate_from_rows, compare_matched_pairs
+
+    (p_job, p_run), (s_job, s_run) = _row_pair(
+        s_detail_extra=s_detail_extra,
+        s_run_extra=s_run_extra,
+        s_job_extra=s_job_extra,
+    )
+    report = compare_matched_pairs([
+        candidate_from_rows(p_job, p_run, truth_result="PASS"),
+        candidate_from_rows(s_job, s_run, truth_result="PASS"),
+    ])
+    assert report.coverage_runs == 2
+    assert report.verifiable_runs == 1
+    assert report.unverifiable_runs == 1
+    assert report.comparable_pairs == 0
+    assert report.matched_accuracy_by_runner == {}
+    assert report.excluded["missing-grading-rules"] == 2
+
+
+def test_candidate_from_rows_excludes_spilled_exploration_after_spill_cold(tmp_path):
+    from lib import job_detail
+    from lib.qa_provider_eval import candidate_from_rows, compare_matched_pairs
+
+    db_path = tmp_path / "orch.db"
+    make_db(db_path)
+    p_detail = {
+        "scope": "targeted", "runner": CLAUDE, "arm": "primary",
+        "scenarios": ["qa-1"], "live": [_live_row("qa-1")], "regression": [], "new": [],
+        "exploration": {"minutes": 1, "actions": 2, "scenarios": ["qa-1"], "reset": "x" * 1100},
+    }
+    s_detail = {
+        "scope": "targeted", "runner": CURSOR, "arm": "shootout",
+        "scenarios": ["qa-1"], "live": [_live_row("qa-1")], "regression": [], "new": [],
+    }
+    p_run = run("j-p", repo="private/repo", ticket_id="t-cold", head="a" * 40, scope="targeted",
+                runner=CLAUDE, arm="primary", round=1, attempt=1, result="PASS")
+    s_run = run("j-s", repo="private/repo", ticket_id="t-cold", head="a" * 40, scope="targeted",
+                runner=CURSOR, arm="shootout", round=1, attempt=1, result="PASS")
+    s_job = job("j-s", 51, head="a" * 40, ticket_id="t-cold", attempt=1, detail=s_detail)
+
+    before_job = job("j-p", 50, head="a" * 40, ticket_id="t-cold", attempt=1, detail=p_detail)
+    before = compare_matched_pairs([
+        candidate_from_rows(before_job, p_run, truth_result="PASS"),
+        candidate_from_rows(s_job, s_run, truth_result="PASS"),
+    ])
+    assert before.comparable_pairs == 0
+    assert before.matched_accuracy_by_runner == {}
+    assert before.excluded["mismatched-grading-rules"] == 2
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO ticket_state (repo, ticket_id, workflow_state) VALUES (?, ?, ?)",
+            ("private/repo", "t-cold", "merged"),
+        )
+        conn.execute(
+            """INSERT INTO jobs (id, dedupe_key, repo, ticket_id, action, recipient, source_comment_id,
+               timeout_seconds, generation, attempt, head, detail, state, created_at, last_activity_at, finished_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ("j-p", "d-jp", "private/repo", "t-cold", "qa", "qa", "c1", 900, 1, 1, "a" * 40,
+             json.dumps(p_detail), "done", 10.0, 20.0, 20.0),
+        )
+        conn.commit()
+        assert job_detail.spill_cold(conn) == 1
+        stored_detail = conn.execute("SELECT detail FROM jobs WHERE id = 'j-p'").fetchone()[0]
+        restored_detail = job_detail.load_row(conn, "j-p", stored_detail)
+
+    assert json.loads(stored_detail)["spilled"] == ["exploration"]
+
+    stored_job = job("j-p", 50, head="a" * 40, ticket_id="t-cold", attempt=1, detail=stored_detail)
+    stored_report = compare_matched_pairs([
+        candidate_from_rows(stored_job, p_run, truth_result="PASS"),
+        candidate_from_rows(s_job, s_run, truth_result="PASS"),
+    ])
+    assert stored_report.coverage_runs == 2
+    assert stored_report.verifiable_runs == 1
+    assert stored_report.unverifiable_runs == 1
+    assert stored_report.comparable_pairs == 0
+    assert stored_report.matched_accuracy_by_runner == {}
+    assert stored_report.excluded["missing-grading-rules"] == 2
+
+    restored_job = job("j-p", 50, head="a" * 40, ticket_id="t-cold", attempt=1, detail=restored_detail)
+    restored_report = compare_matched_pairs([
+        candidate_from_rows(restored_job, p_run, truth_result="PASS"),
+        candidate_from_rows(s_job, s_run, truth_result="PASS"),
+    ])
+    assert restored_report.coverage_runs == 2
+    assert restored_report.verifiable_runs == 2
+    assert restored_report.comparable_pairs == 0
+    assert restored_report.matched_accuracy_by_runner == {}
+    assert restored_report.excluded["mismatched-grading-rules"] == 2
+
+
+@pytest.mark.parametrize(
+    ("spilled_value", "expected_reason"),
+    [
+        (["grading_rules"], "missing-grading-rules"),
+        (["scope"], "missing-grading-rules"),
+        (["regression"], "missing-grading-rules"),
+        (["new"], "missing-grading-rules"),
+        (["require_clean_audit"], "missing-grading-rules"),
+        (["exploration_policy"], "missing-grading-rules"),
+        (["scenarios"], "unverifiable-legacy-case"),
+        (["live"], "unverifiable-legacy-case"),
+        ("exploration", "unverifiable-legacy-case"),
+        ([123], "unverifiable-legacy-case"),
+        (True, "unverifiable-legacy-case"),
+        (None, "unverifiable-legacy-case"),
+    ],
+)
+def test_candidate_from_rows_treats_spilled_proof_or_malformed_marker_as_unverifiable(spilled_value, expected_reason):
+    from lib.qa_provider_eval import candidate_from_rows, compare_matched_pairs
+
+    (p_job, p_run), (s_job, s_run) = _row_pair(
+        p_detail_extra={"spilled": spilled_value},
+    )
+    report = compare_matched_pairs([
+        candidate_from_rows(p_job, p_run, truth_result="PASS"),
+        candidate_from_rows(s_job, s_run, truth_result="PASS"),
+    ])
+    assert report.coverage_runs == 2
+    assert report.verifiable_runs == 1
+    assert report.unverifiable_runs == 1
+    assert report.comparable_pairs == 0
+    assert report.matched_accuracy_by_runner == {}
+    assert report.excluded[expected_reason] == 2
+
+
+def test_candidate_from_rows_spilled_base_commit_vs_unrelated_spilled_keys():
+    from lib.qa_provider_eval import candidate_from_rows, compare_matched_pairs
+
+    (p_job, p_run), (s_job, s_run) = _row_pair(
+        p_detail_extra={"spilled": ["base_commit"]},
+    )
+    base_report = compare_matched_pairs([
+        candidate_from_rows(p_job, p_run, truth_result="PASS"),
+        candidate_from_rows(s_job, s_run, truth_result="PASS"),
+    ])
+    assert base_report.coverage_runs == 2
+    assert base_report.comparable_pairs == 0
+    assert base_report.matched_accuracy_by_runner == {}
+    assert base_report.excluded["insufficient-identity"] == 1
+    assert base_report.excluded["missing-counterpart"] == 1
+
+    (ok_p_job, ok_p_run), (ok_s_job, ok_s_run) = _row_pair(
+        p_detail_extra={"spilled": ["brief_text", "evidence", "knowledge"]},
+    )
+    ok_report = compare_matched_pairs([
+        candidate_from_rows(ok_p_job, ok_p_run, truth_result="PASS"),
+        candidate_from_rows(ok_s_job, ok_s_run, truth_result="PASS"),
+    ])
+    assert ok_report.coverage_runs == 2
+    assert ok_report.verifiable_runs == 2
+    assert ok_report.comparable_pairs == 1
+    assert ok_report.matched_accuracy_by_runner[CLAUDE].scored == 1
+    assert ok_report.matched_accuracy_by_runner[CURSOR].scored == 1

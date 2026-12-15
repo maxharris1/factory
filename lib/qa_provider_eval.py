@@ -17,7 +17,7 @@ from types import MappingProxyType
 from lib import eval_lane_health
 from lib.eval_report import QA_PAIR_EXCLUSIONS, QA_RESULTS, QA_SCOPES
 from lib.factory_md import QA_RUNNERS
-from lib.job_detail import as_object
+from lib.job_detail import MARKER as SPILLED_MARKER, as_object
 from lib.redact import redact
 
 MATCHED_PAIR_EXCLUSIONS = (
@@ -28,6 +28,16 @@ MATCHED_PAIR_EXCLUSIONS = (
     "mismatched-scenario-definition",
     "mismatched-grading-rules",
 )
+_CASE_DETAIL_KEYS = frozenset({"scenarios", "live"})
+_GRADING_DETAIL_KEYS = frozenset({
+    "grading_rules",
+    "scope",
+    "regression",
+    "new",
+    "require_clean_audit",
+    "exploration_policy",
+    "exploration",
+})
 
 
 @dataclass(frozen=True)
@@ -368,6 +378,30 @@ def _normalize_exploration_policy(policy: object) -> Mapping[str, object] | str 
     raise ValueError("exploration_policy must be a mapping, nonempty string, or None")
 
 
+def _policies_equal(
+    left: Mapping[str, object] | str | None,
+    right: Mapping[str, object] | str | None,
+) -> bool:
+    return _canonical_json(_unfreeze_json(left)) == _canonical_json(_unfreeze_json(right))
+
+
+def _extract_exploration_policy(
+    mapping: Mapping[str, object],
+) -> tuple[bool, Mapping[str, object] | str | None]:
+    has_policy = "exploration_policy" in mapping
+    has_exploration = "exploration" in mapping
+    if not has_policy and not has_exploration:
+        return False, None
+    if has_policy and has_exploration:
+        policy = _normalize_exploration_policy(mapping["exploration_policy"])
+        exploration = _normalize_exploration_policy(mapping["exploration"])
+        if not _policies_equal(policy, exploration):
+            raise ValueError("conflicting exploration_policy and exploration")
+        return True, policy
+    raw = mapping["exploration_policy"] if has_policy else mapping["exploration"]
+    return True, _normalize_exploration_policy(raw)
+
+
 @dataclass(frozen=True)
 class ImmutableScenarioCase:
     id: str
@@ -467,12 +501,13 @@ class GradingRules:
         require_clean_audit = raw["require_clean_audit"]
         if type(require_clean_audit) is not bool:
             raise ValueError("require_clean_audit must be a bool")
+        _, exploration_policy = _extract_exploration_policy(raw)
         return cls(
             scope=_nonempty_str(raw["scope"], "scope"),
             regression=_string_set_tuple(raw["regression"], "regression"),
             new=_string_set_tuple(raw["new"], "new"),
             require_clean_audit=require_clean_audit,
-            exploration_policy=_normalize_exploration_policy(raw.get("exploration_policy")),
+            exploration_policy=exploration_policy,
         )
 
     def canonical_payload(self) -> dict[str, object]:
@@ -500,17 +535,16 @@ def scenario_bundle_hash(cases: Sequence[ImmutableScenarioCase]) -> str:
     if isinstance(cases, (str, bytes)) or not isinstance(cases, Sequence) or not cases:
         raise ValueError("scenario bundle must be nonempty")
     seen: set[str] = set()
-    canonical = []
+    canonical: list[tuple[str, dict[str, object]]] = []
     for case in cases:
         if not isinstance(case, ImmutableScenarioCase):
             raise ValueError("scenario bundle requires ImmutableScenarioCase entries")
         if case.id in seen:
             raise ValueError(f"duplicate scenario id: {case.id}")
         seen.add(case.id)
-        payload = case.canonical_payload()
-        canonical.append((case.id, _canonical_json(payload), payload))
-    canonical.sort(key=lambda item: (item[0], item[1]))
-    return _canonical_digest([item[2] for item in canonical])
+        canonical.append((case.id, case.canonical_payload()))
+    canonical.sort(key=lambda item: item[0])
+    return _canonical_digest([item[1] for item in canonical])
 
 
 def grading_rules_hash(rules: GradingRules) -> str:
@@ -801,6 +835,58 @@ def verify_matched_pair(primary: MatchCandidate, shootout: MatchCandidate) -> Ma
     return _verify_proofs(primary, _inspect_candidate(primary), shootout, _inspect_candidate(shootout))
 
 
+def _spilled_keys(detail: Mapping[str, object]) -> frozenset[str] | None:
+    if SPILLED_MARKER not in detail:
+        return frozenset()
+    raw = detail[SPILLED_MARKER]
+    if not isinstance(raw, list) or not all(isinstance(key, str) for key in raw):
+        return None
+    return frozenset(raw)
+
+
+def _resolve_scope_evidence(
+    detail: Mapping[str, object],
+    run: Mapping[str, object],
+    job: Mapping[str, object],
+) -> tuple[str | None, bool]:
+    observed: set[str] = set()
+    for raw_scope in (detail.get("scope"), run.get("scope"), job.get("scope")):
+        if raw_scope is None:
+            continue
+        token = _clean_token(raw_scope)
+        if token is None:
+            return None, True
+        observed.add(token)
+    if len(observed) > 1:
+        return None, True
+    return next(iter(observed), None), False
+
+
+def _explicit_grading_rules_consistent(
+    rules: GradingRules,
+    detail: Mapping[str, object],
+    observed_scope: str | None,
+    scope_invalid: bool,
+) -> bool:
+    if scope_invalid or (observed_scope is not None and observed_scope != rules.scope):
+        return False
+    try:
+        if "regression" in detail and _string_set_tuple(detail["regression"], "regression") != rules.regression:
+            return False
+        if "new" in detail and _string_set_tuple(detail["new"], "new") != rules.new:
+            return False
+        if "require_clean_audit" in detail:
+            raw_clean = detail["require_clean_audit"]
+            if type(raw_clean) is not bool or raw_clean != rules.require_clean_audit:
+                return False
+        has_policy, observed_policy = _extract_exploration_policy(detail)
+        if has_policy and not _policies_equal(observed_policy, rules.exploration_policy):
+            return False
+    except ValueError:
+        return False
+    return True
+
+
 def candidate_from_rows(
     job: Mapping[str, object],
     run: Mapping[str, object],
@@ -808,13 +894,25 @@ def candidate_from_rows(
     truth_result: str | None = None,
 ) -> MatchCandidate:
     raw_detail = job.get("detail")
-    detail = raw_detail if isinstance(raw_detail, dict) else (as_object(raw_detail) or {})
+    if isinstance(raw_detail, Mapping):
+        detail: Mapping[str, object] = raw_detail
+    elif isinstance(raw_detail, str):
+        detail = as_object(raw_detail) or {}
+    else:
+        detail = {}
+
+    spilled = _spilled_keys(detail)
+    spilled_malformed = spilled is None
+    spilled_keys = frozenset() if spilled is None else spilled
 
     scenario_ids: tuple[str, ...] | None = None
     cases: tuple[ImmutableScenarioCase, ...] | None = None
     case_error: str | None = None
 
-    if "scenarios" in detail and detail["scenarios"] is not None:
+    if spilled_malformed or bool(spilled_keys & _CASE_DETAIL_KEYS):
+        case_error = "unverifiable-legacy-case"
+
+    if case_error is None and "scenarios" in detail and detail["scenarios"] is not None:
         raw_ids = detail["scenarios"]
         if not isinstance(raw_ids, list):
             case_error = "unverifiable-legacy-case"
@@ -848,44 +946,54 @@ def candidate_from_rows(
 
     grading_rules: GradingRules | None = None
     grading_error: str | None = None
-    if "grading_rules" in detail and detail["grading_rules"] is not None:
+    observed_scope, scope_invalid = _resolve_scope_evidence(detail, run, job)
+    if spilled_malformed or bool(spilled_keys & _GRADING_DETAIL_KEYS):
+        grading_error = "missing-grading-rules"
+    elif "grading_rules" in detail and detail["grading_rules"] is not None:
         raw_rules = detail["grading_rules"]
         try:
-            grading_rules = raw_rules if isinstance(raw_rules, GradingRules) else GradingRules.from_dict(raw_rules)
+            parsed_rules = (
+                raw_rules if isinstance(raw_rules, GradingRules) else GradingRules.from_dict(raw_rules)
+            )
         except ValueError:
             grading_error = "missing-grading-rules"
+        else:
+            if _explicit_grading_rules_consistent(parsed_rules, detail, observed_scope, scope_invalid):
+                grading_rules = parsed_rules
+            else:
+                grading_error = "missing-grading-rules"
     else:
-        detail_scope = _clean_token(detail.get("scope"))
-        run_scope = _clean_token(run.get("scope"))
-        scope = detail_scope or run_scope
         if (
-            (detail_scope is not None and run_scope is not None and detail_scope != run_scope)
-            or scope is None
+            scope_invalid
+            or observed_scope is None
             or "regression" not in detail
             or "new" not in detail
         ):
             grading_error = "missing-grading-rules"
         else:
-            policy = detail.get("exploration_policy", detail.get("exploration"))
             require_clean = detail.get("require_clean_audit", True)
             if type(require_clean) is not bool:
                 grading_error = "missing-grading-rules"
             else:
                 try:
+                    _, policy = _extract_exploration_policy(detail)
                     grading_rules = GradingRules(
-                        scope=scope,
+                        scope=observed_scope,
                         regression=_string_set_tuple(detail["regression"], "regression"),
                         new=_string_set_tuple(detail["new"], "new"),
                         require_clean_audit=require_clean,
-                        exploration_policy=_normalize_exploration_policy(policy),
+                        exploration_policy=policy,
                     )
                 except ValueError:
                     grading_error = "missing-grading-rules"
 
     ticket_raw = run.get("ticket_id") if run.get("ticket_id") is not None else job.get("ticket_id")
     ticket_id = str(ticket_raw).strip() if isinstance(ticket_raw, (str, int)) and not isinstance(ticket_raw, bool) else None
-    raw_base = detail.get("base_commit")
-    base_commit: str | None = raw_base if isinstance(raw_base, str) else ("" if raw_base is not None else None)
+    if "base_commit" in spilled_keys:
+        base_commit: str | None = ""
+    else:
+        raw_base = detail.get("base_commit")
+        base_commit = raw_base if isinstance(raw_base, str) else ("" if raw_base is not None else None)
     return MatchCandidate(
         repo=_clean_token(run.get("repo") or job.get("repo"), lower=True),
         ticket_id=ticket_id or None,
