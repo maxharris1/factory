@@ -1903,10 +1903,12 @@ class QaWorker:
                 if target.refused is not None or not target.shared_root:
                     return
                 if self._progress_only():
-                    if not self._checkpoint_seen(row) and self._live_stage(row, repo) != Milestone.CHECKPOINT:
-                        results[row.lane_id] = Milestone.RUNNER_ACCEPTED
-                        return
-                    self._checkpointed.add(row.lane_id)
+                    if not self._checkpoint_seen(row):
+                        if self._live_stage(row, repo) != Milestone.CHECKPOINT:
+                            results[row.lane_id] = Milestone.RUNNER_ACCEPTED
+                            return
+                        self._progress(row, Milestone.CHECKPOINT)
+                        self._checkpointed.add(row.lane_id)
                     results[row.lane_id] = Milestone.CHECKPOINT
                     return
                 with self._stream_lock:

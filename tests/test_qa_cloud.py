@@ -3999,6 +3999,60 @@ def test_private_checkpoint_first_seen_at_timeout_is_read_once(tmp_path: Path, r
     assert lane_telemetry(lab) == []
 
 
+@pytest.mark.parametrize("_qa_runner_backend", ["claude-cloud"], indirect=True)
+@pytest.mark.parametrize("ancestor", [0o700, 0o750])
+def test_late_private_timeout_checkpoint_is_saved_after_restart(
+    tmp_path: Path, replay_root: Path, ancestor: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lib import qa_cloud
+    from tests.test_qa_cloud_checkpoints import live_key, note
+
+    replay_root.parent.chmod(ancestor)
+    env = {telemetry.REPLAY_ROOT_ENV: str(replay_root), "ORCH_QA_PROGRESS_ROOT": str(replay_root)}
+    lab = Lab(tmp_path, lanes=1)
+    lab.worker.environ = env
+    lab.enqueue(ids=1)
+    lab.silent.add((0, 1))
+    start = lab.run.now[0]
+    lab.tick()
+    lab.worker.stream_activity()
+
+    lab.worker = lab.new_worker()
+    lab.worker.environ = env
+    key = live_key("s-1.json")
+    lab.storage.objects[key] = note("s-1", "private session")
+    release = threading.Event()
+    fetch = lab.storage.fetch
+
+    def held_fetch(name: str, dest: Path, max_bytes: int) -> bool:
+        if name == key:
+            release.wait(5)
+        return fetch(name, dest, max_bytes)
+
+    threads: list[threading.Thread] = []
+
+    class Tracked(threading.Thread):
+        def start(self) -> None:
+            threads.append(self)
+            super().start()
+
+    monkeypatch.setattr(qa_cloud.threading, "Thread", Tracked)
+    lab.storage.fetch = held_fetch
+    try:
+        _poll_at(lab, start + 300)
+    finally:
+        release.set()
+    for thread in threads:
+        thread.join(2)
+    assert [row[3:5] for row in lab.lanes()] == [("timed-out", "no-result-in-time")]
+    lab.worker.stream_activity()
+    [saved] = load_progress(lab.run.queue.path.parent / "qa-progress")
+    assert saved["reached"] == "CHECKPOINT"
+    assert lab.storage.fetched.count(key) == 1
+    assert lane_telemetry(lab) == []
+    assert [path.relative_to(replay_root) for path in replay_root.rglob("*")] == [Path("qa")]
+
+
 def test_lane_activity_is_appended_once_across_ticks_and_a_restart(tmp_path: Path, replay_root: Path) -> None:
     activity = Activity()
     lab = streaming_lab(tmp_path, replay_root, activity)
