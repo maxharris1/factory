@@ -1350,6 +1350,7 @@ class QaWorker:
         with self._progress_lock:
             try:
                 observable = self._streams_activity(row.runner) and hasattr(self.runners.get(row.runner), "activity")
+                observer = "available" if self.environ.get(telemetry.REPLAY_ROOT_ENV) else "unavailable"
                 if unavailable:
                     result = recorder.mark_unavailable(
                         attempt, activity_observable=observable, launch_called_at=row.launch_called_at,
@@ -1357,12 +1358,13 @@ class QaWorker:
                     )
                 elif milestone is None:
                     result = recorder.load(
-                        attempt, activity_observable=observable, launch_called_at=row.launch_called_at,
+                        attempt, activity_observable=observable, observer=observer,
+                        launch_called_at=row.launch_called_at,
                         started_at=row.started_at, agent_id=row.agent_id,
                     )
                 else:
                     result = recorder.record(
-                        attempt, milestone, now, activity_observable=observable,
+                        attempt, milestone, now, activity_observable=observable, observer=observer,
                         launch_called_at=row.launch_called_at, started_at=row.started_at, agent_id=row.agent_id,
                     )
                 if not isinstance(result, LaneProgress):
