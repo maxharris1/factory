@@ -366,6 +366,14 @@ def _recorded(world: World, **overrides) -> KnowledgeClaim:
          ["415", "555 0123", "0199", "7946"]),
         (lambda w: {}, r'Use jitter. Home "C:\Users\Drew Sloan" holds it.', ["drew", "sloan"]),
         (lambda w: {}, "Use jitter. Home '/home/Drew Sloan' and `/Users/Drew Sloan/x` hold it.", ["drew", "sloan"]),
+        (lambda w: dict(privacy=replace(w.privacy, private_copy=("Release\n" + " " * 8 + "date", "Release date May 9"))),
+         "Use jitter. Release date May 9", ["release", "may 9"]),
+        (lambda w: dict(privacy=replace(w.privacy, private_copy=("Release date May 9", "Release\n" + " " * 8 + "date"))),
+         "Use jitter. Release   date May 9", ["release", "may 9"]),
+        (lambda w: {}, "Use jitter. Call (415) 5550123 or 415-5550123 or (415)555-0199 or 020 79460958 for help.",
+         ["415", "5550123", "0199", "7946", "0958"]),
+        (lambda w: {}, r"Use jitter. Logs in C:\Users\Drew Sloan/log.txt and /home/Drew Sloan/log.txt and "
+         "C:/Users/Drew Sloan/x.", ["drew", "sloan", "log.txt"]),
     ],
 )
 def test_strips_whole_private_spans_and_user_data(world: World, change, statement: str, leaked: list[str]):
@@ -403,6 +411,8 @@ def test_rejects_escaped_private_copy(world: World, statement: str):
         (r"Use jitter. Logs in C:\Users\Drew\log.txt. Never retry POST /orders.", "Never retry POST /orders."),
         (r"Use jitter. Logs in C:\Users\Drew Sloan\log.txt, never retry POST /orders.", "never retry POST /orders."),
         ("Use jitter. Call +1 (415) 555-0123. 2026-12-15 report.", "2026-12-15 report."),
+        (r"Use jitter. Logs in C:\Users\drew\log.txt and never retry POST /orders.", "and never retry POST /orders."),
+        ("Use jitter. Logs in /home/drew and never retry POST /orders.", "and never retry POST /orders."),
     ],
 )
 def test_redaction_keeps_the_rest_of_the_lesson(world: World, statement: str, kept: str):

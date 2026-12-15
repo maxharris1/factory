@@ -61,10 +61,12 @@ _URL = re.compile(
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
 _WIN_HOME = r"[A-Za-z]:[\\/](?i:users)"
 _PATH_WORD = r"[^\\/\s'\"`<>|*?]*[^\\/\s'\"`<>|*?.,;:!)\]]"
+_USER_DIR = rf"(?:{_PATH_WORD}(?: {_PATH_WORD}){{0,2}}[\\/])?"
 _HOME_PATH = re.compile(
     rf"(?<=([\"'`]))(?:/Users/|/home/|~/|{_WIN_HOME}[\\/])[^\r\n\"'`]*(?=\1)"
-    rf"|{_WIN_HOME}\\(?:{_PATH_WORD}(?: {_PATH_WORD})*\\|{_PATH_WORD}/)*(?:{_PATH_WORD})?"
-    rf"|(?:/Users/|/home/|~/|{_WIN_HOME}/)[^\s'\"`<>)\]]*"
+    rf"|{_WIN_HOME}\\{_USER_DIR}(?:{_PATH_WORD}(?: {_PATH_WORD})*\\|{_PATH_WORD}/)*(?:{_PATH_WORD})?"
+    rf"|(?:/Users/|/home/|{_WIN_HOME}/){_USER_DIR}[^\s'\"`<>)\]]*"
+    rf"|~/[^\s'\"`<>)\]]*"
 )
 _REPO_REF = re.compile(r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:#\d+|@[0-9a-fA-F]{7,64}(?::[^\s'\"<>)\]]*)?)")
 _HANDLE = re.compile(r"(?<![\w.@/])@[A-Za-z0-9][A-Za-z0-9_-]*(?:\[bot\])?")
@@ -79,8 +81,8 @@ _IPV6 = re.compile(
 _IPV4 = re.compile(r"(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\w]|\.\d)")
 _PHONE = re.compile(
     r"(?<![\w+])\+\d{1,3}(?:[\s.-]?(?:\(\d{1,4}\)|\d{1,5})){2,6}(?!\w)"
-    r"|(?<![\w.+-])(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?![\w]|[.-]\d)"
-    r"|(?<![\w.+-])0\d{1,4}[\s.-]\d{3,4}[\s.-]\d{3,4}(?![\w]|[.-]\d)"
+    r"|(?<![\w.+-])(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]?\d{4}(?![\w]|[.-]\d)"
+    r"|(?<![\w.+-])0\d{1,4}[\s.-]\d{3,4}[\s.-]?\d{3,4}(?![\w]|[.-]\d)"
 )
 _CATEGORIES = frozenset({
     "url", "email", "home-path", "handle", "repo-ref", "private-copy",
@@ -256,21 +258,20 @@ def _normalize(text: str) -> str:
     return "".join(ch for ch in folded if unicodedata.category(ch) != "Cf")
 
 
-def _term_pattern(terms: Iterable[str]) -> re.Pattern[str] | None:
-    """Match every declared term at every start, overlaps included, in text whose Markdown links are unwrapped."""
+def _term_patterns(terms: Iterable[str]) -> tuple[re.Pattern[str], ...]:
+    """One pattern per declared term, so every term matches at every start, overlaps included, in text whose
+    Markdown links are unwrapped; a shared alternation would stop at the first term that fits, not the longest."""
     normalized = {_normalize(t).strip() for t in terms if t and t.strip()}
-    unique = sorted({v for t in normalized for v in (t, _MARKDOWN_LINK.sub(r"\1", t))}, key=lambda t: (-len(t), t))
-    if not unique:
-        return None
-    body = "|".join(r"\s+".join(map(re.escape, t.split())) for t in unique)
-    return re.compile(rf"(?i)(?<![A-Za-z0-9])(?=(?P<term>{body})(?![A-Za-z0-9]))")
+    unique = sorted({v for t in normalized for v in (t, _MARKDOWN_LINK.sub(r"\1", t))})
+    bodies = (r"\s+".join(map(re.escape, t.split())) for t in unique)
+    return tuple(re.compile(rf"(?i)(?<![A-Za-z0-9])(?=(?P<term>{body})(?![A-Za-z0-9]))") for body in bodies)
 
 
 @dataclass(frozen=True)
 class _Forbidden:
-    origin: re.Pattern[str] | None
-    private: re.Pattern[str] | None
-    user: re.Pattern[str] | None
+    origin: tuple[re.Pattern[str], ...]
+    private: tuple[re.Pattern[str], ...]
+    user: tuple[re.Pattern[str], ...]
     shas: tuple[str, ...]
 
 
@@ -298,7 +299,7 @@ def _forbidden(record: ProjectRecord, claim: KnowledgeClaim, privacy: OriginPriv
     origin += [claim.revision.content_hash or ""]
     origin += [item.locator for item in claim.evidence]
     shas = tuple(sha for sha in (claim.revision.git_sha,) if sha)
-    return _Forbidden(_term_pattern(origin), _term_pattern(privacy.private_copy), _term_pattern(user), shas)
+    return _Forbidden(_term_patterns(origin), _term_patterns(privacy.private_copy), _term_patterns(user), shas)
 
 
 _Rule = tuple[str, re.Pattern[str], Callable[[re.Match[str]], bool]]
@@ -318,7 +319,7 @@ def _is_ip(match: re.Match[str]) -> bool:
 
 def _rules(forbidden: _Forbidden, *, fold_case: bool) -> list[_Rule]:
     keyed_ticket = re.compile(_KEYED_TICKET.pattern, re.IGNORECASE if fold_case else 0)
-    rules: list[tuple[str, re.Pattern[str] | None, Callable[[re.Match[str]], bool]]] = [
+    rules: list[_Rule] = [
         ("url", _URL, _always),
         ("email", _EMAIL, _always),
         ("home-path", _HOME_PATH, _always),
@@ -326,16 +327,16 @@ def _rules(forbidden: _Forbidden, *, fold_case: bool) -> list[_Rule]:
         ("repo-ref", _REPO_REF, _always),
         ("ticket-ref", _HASH_TICKET, _always),
         ("ticket-ref", keyed_ticket, lambda m: m[1].upper() not in _NON_TRACKER_STANDARDS),
-        ("private-copy", forbidden.private, _always),
-        ("user-data", forbidden.user, _always),
-        ("origin-identifier", forbidden.origin, _always),
+        *(("private-copy", pattern, _always) for pattern in forbidden.private),
+        *(("user-data", pattern, _always) for pattern in forbidden.user),
+        *(("origin-identifier", pattern, _always) for pattern in forbidden.origin),
         ("user-data", _IPV6, _is_ip),
         ("user-data", _IPV4, _always),
         ("user-data", _PHONE, lambda m: sum(ch.isdigit() for ch in m[0]) >= 7),
         ("commit-sha", _SHA, _always),
         ("commit-sha", _HEX, lambda m: any(sha[:7] in m[0].lower() for sha in forbidden.shas)),
     ]
-    return [(category, pattern, applies) for category, pattern, applies in rules if pattern is not None]
+    return rules
 
 
 def _matches(text: str, forbidden: _Forbidden, *, fold_case: bool) -> list[tuple[int, int, str]]:
@@ -428,7 +429,7 @@ def verify_sanitized(
 ) -> None:
     """Raise SanitizationError unless the proposal is well-formed and holds no secret, encoding or listed term."""
     shas = tuple(sha.lower() for sha in forbidden_shas)
-    _check_proposal(proposal, _Forbidden(_term_pattern(forbidden_terms), None, None, shas))
+    _check_proposal(proposal, _Forbidden(_term_patterns(forbidden_terms), (), (), shas))
 
 
 def _utc_now(now: datetime | None) -> datetime:
