@@ -542,6 +542,11 @@ LEGACY_STORED = (
         "\nDepends on: #42\nTouches: a.py <!-- scope -->\n",
     ),
     ("\nDepends on: none\nDepends on: none <!-- note -->", "\nDepends on: none\n\nTouches: a.py"),
+    (
+        "\nConflicts with: #7 <!-- x -->\nConflicts with: #8 <!-- y -->",
+        "\nConflicts with: #7, #8\n\nDepends on: none\nTouches: a.py",
+    ),
+    ("\nBlocked by: #42 <!-- a -->\nDepends on: #43 <!-- b -->", "\nDepends on: #42, #43\n\nTouches: a.py"),
 )
 
 
