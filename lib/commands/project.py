@@ -35,11 +35,12 @@ from lib.project_identity import (
 )
 from lib.project_manifest import ProjectManifest, TrustedSettings, import_registration, validate_manifest
 from lib.project_pilot import PilotApproval, PilotReport, PilotRun, assess_pilot
-from lib.project_profiles import PROFILES
+from lib.project_profiles import PROFILES, render_profile
 from lib.project_provision import (
     ProvisionApproval,
     ProvisionHaltError,
     ProvisionMarker,
+    ProvisionTracker,
     RemoteFile,
     RemoteRepo,
     StagedRegistration,
@@ -786,6 +787,81 @@ def _plan(args: argparse.Namespace) -> int:
     return 0
 
 
+class _CountingTracker:
+    def __init__(self, inner: ProvisionTracker) -> None:
+        self._inner = inner
+        self.writes = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def create_repo(self, repo: str, visibility: str, marker: ProvisionMarker) -> RemoteRepo:
+        self.writes += 1
+        return self._inner.create_repo(repo, visibility, marker)
+
+    def create_branch(self, repo: str, branch: str) -> None:
+        self.writes += 1
+        self._inner.create_branch(repo, branch)
+
+    def create_file(self, repo: str, branch: str, path: str, content: bytes, executable: bool) -> bool:
+        self.writes += 1
+        return self._inner.create_file(repo, branch, path, content, executable)
+
+    def create_label(self, repo: str, label: str) -> None:
+        self.writes += 1
+        self._inner.create_label(repo, label)
+
+    def stage_registration(self, registration: StagedRegistration) -> None:
+        self.writes += 1
+        self._inner.stage_registration(registration)
+
+
+def _remaining(
+    plan: ProvisionPlan, tracker: ProvisionTracker, *, wanted: Mapping[str, RemoteFile] | None = None,
+) -> list[str]:
+    repo, branch = plan.repo, plan.branch
+    remote = tracker.get_repo(repo)
+    marker = remote.marker if remote else None
+    if marker is not None and marker.plan_digest != plan.digest:
+        marker = None
+    steps = []
+    if marker is None:
+        steps.append(f"create-repository {repo}")
+    has_branch = marker is not None and tracker.branch_exists(repo, branch)
+    if not has_branch:
+        steps.append(f"create-branch {branch}")
+    for item in plan.files:
+        if item.action != "add":
+            continue
+        actual = tracker.get_file(repo, branch, item.path) if has_branch else None
+        if actual is None or (wanted is not None and actual != wanted[item.path]):
+            steps.append(f"seed-file {item.path}")
+    for label in plan.labels:
+        if marker is None or not tracker.has_label(repo, label):
+            steps.append(f"ensure-label {label}")
+    if marker is None or tracker.get_staged_registration(repo) != StagedRegistration(
+        repo, marker.project_id, plan.digest, plan.registration,
+    ):
+        steps.append(f"stage-registration {repo}")
+    return steps
+
+
+def _format_apply(record: Mapping[str, Any], path: Path, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(record, indent=2, sort_keys=True))
+        return
+    if record["halt"] is None:
+        labels = ", ".join(record["labels"]) or "none"
+        summary = f"Rehearsed {record['repo']}: {len(record['seeded'])} files on {record['branch']}, labels {labels},"
+    else:
+        summary = f"Partial apply of {record['repo']}"
+    print(f"{summary} in {record['rehearse']}. Saved progress to {path}")
+    for title, entries in (("Host-only tasks", record["host_tasks"]), ("remaining", record["remaining"])):
+        print(f"{title}:" if entries else f"{title}: none")
+        for entry in entries:
+            print(f"- {entry}")
+
+
 def _apply(args: argparse.Namespace) -> int:
     if args.rehearse is None:
         print("orch project apply: live provisioning is not available; rehearse with --rehearse DIR", file=sys.stderr)
@@ -795,9 +871,11 @@ def _apply(args: argparse.Namespace) -> int:
 
 
 def _apply_locked(args: argparse.Namespace) -> int:
-    progress = _load_progress(args.state)
+    progress, raw_progress = _read_progress(args.state)
     plan, request = _recorded_plan(progress)
     manifest_entry = progress["manifest"]
+    tracker = _CountingTracker(LocalTracker(args.rehearse))
+    halt = None
     try:
         record = progress["plan"]
         if record.get("digest") != plan.digest or record.get("manifest_sha256") != manifest_entry["sha256"]:
@@ -817,32 +895,46 @@ def _apply_locked(args: argparse.Namespace) -> int:
             directories=((args.rehearse, "the rehearsal directory"), (args.features_dir, "the feature map")),
         )
         approval = ProvisionApproval(args.approver, args.digest)
-        outcome = apply_plan(plan, manifest, trusted, request, approval, LocalTracker(args.rehearse))
-        apply_record = {
-            "rehearse": str(args.rehearse.resolve()),
-            "repo": plan.repo,
-            "repo_id": outcome.repo_id,
-            "branch": outcome.branch,
-            "seeded": list(outcome.seeded),
-            "labels": list(outcome.labels),
-            "registration": asdict(outcome.registration),
-            "digest": plan.digest,
-        }
-        updated = {**progress, "approval": asdict(approval), "apply": apply_record}
-        _write_atomic(path, json.dumps(updated, indent=2, sort_keys=True) + "\n")
+        outcome = apply_plan(plan, manifest, trusted, request, approval, tracker)
     except ProvisionHaltError as exc:
         print(f"orch project apply: halted: {exc.code}", file=sys.stderr)
-        return 1
+        if not tracker.writes:
+            return 1
+        halt = exc.code
+    except (OSError, ValueError) as exc:
+        if not tracker.writes:
+            raise
+        halt = "tracker-error"
+        print(f"orch project apply: halted: {halt}: {exc}", file=sys.stderr)
 
-    if args.json:
-        print(json.dumps(apply_record, indent=2, sort_keys=True))
-    else:
-        labels = ", ".join(outcome.labels) or "none"
-        print(
-            f"Rehearsed {plan.repo}: {len(outcome.seeded)} files on {outcome.branch}, labels {labels}, "
-            f"in {apply_record['rehearse']}. Saved progress to {path}"
+    apply_record: dict[str, Any] = {
+        "rehearse": str(args.rehearse.resolve()),
+        "repo": plan.repo,
+        "branch": plan.branch,
+        "digest": plan.digest,
+        "host_tasks": list(plan.host_tasks),
+        "halt": halt,
+    }
+    if halt is None:
+        apply_record.update(
+            repo_id=outcome.repo_id,
+            seeded=list(outcome.seeded),
+            labels=list(outcome.labels),
+            registration=asdict(outcome.registration),
+            remaining=[],
         )
-    return 0
+    else:
+        wanted = {
+            item.path: RemoteFile(item.text.encode(), item.executable)
+            for item in render_profile(manifest, request.profile, plan.repo)
+        }
+        apply_record["remaining"] = _remaining(plan, tracker, wanted=wanted)
+    updated = {**progress, "approval": asdict(approval), "apply": apply_record}
+    text = json.dumps(updated, indent=2, sort_keys=True) + "\n"
+    if text != raw_progress:
+        _write_atomic(path, text)
+    _format_apply(apply_record, path, as_json=args.json)
+    return 0 if halt is None else 1
 
 
 def _coerce(hint: Any, raw: object, where: str) -> Any:
