@@ -14,11 +14,13 @@ import tempfile
 import threading
 import time
 from typing import TYPE_CHECKING, Any, Literal
+import uuid
 
 from lib import harnesses
 from lib.eval_prompt_cost import ProviderUsage
 from lib.experiment_shadow import ModelDescriptor
 from lib.harness_env import ApproverProfileExposed, harness_env, harness_environ
+from lib.process_tree import RUN_TAG_ENV, Process, ProcessesUnknown, Tree
 from lib.review_calibration import VERDICTS
 from lib.reviewer_trial import Assessment, ReviewAdapter, ReviewRequest
 from lib.schema import MODEL_TOKEN
@@ -56,6 +58,9 @@ REQUIRED_FLAGS: dict[HarnessName, dict[str, str]] = {
 _ENV_ALLOWLIST = frozenset({"PATH", "LANG", "TERM", "TZ", "HOME"})
 _DISPOSITION_KEYS = frozenset({"verdict", "summary", "findings"})
 _POLL_INTERVAL_SECONDS = 0.02
+_TRACK_INTERVAL_SECONDS = 0.25
+_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
 _PROMPT_HEADER = (
     "Review the frozen payload below using no external tools, files, or trackers. "
     "Respond only with a JSON object matching the required schema "
@@ -341,24 +346,57 @@ def parse_codex_stream(
     return disposition, usage, usage_coverage, None, "missing"
 
 
-def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+def _signal(send: Callable[[int, int], None], target: int, signum: int) -> None:
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        send(target, signum)
     except OSError:
         pass
 
 
+def _terminate(proc: subprocess.Popen[bytes], tree: Tree, grace_seconds: float) -> None:
+    try:
+        members: dict[int, Process] | None = tree.track()
+    except ProcessesUnknown:
+        members = None
+    leader_alive = proc.poll() is None
+    if leader_alive or members is None or members:
+        # A reaped leader's pid may be reused, so signal its group only while the group is provably ours.
+        if leader_alive or any(member.group == proc.pid for member in (members or {}).values()):
+            _signal(os.killpg, proc.pid, signal.SIGTERM)
+        for pid in members or ():
+            _signal(os.kill, pid, signal.SIGTERM)
+        deadline = time.monotonic() + grace_seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                proc.wait(timeout=min(_POLL_INTERVAL_SECONDS, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            try:
+                if not tree.track():
+                    break
+            except ProcessesUnknown:
+                pass
+            time.sleep(min(_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
+    tree.end(lambda _msg: None)
+    if proc.poll() is None:
+        _signal(os.killpg, proc.pid, signal.SIGKILL)
+    proc.wait()
+
+
 def _run_worker(
     argv: Sequence[str], *, prompt: str, cwd: str, env: Mapping[str, str],
-    cancel_event: threading.Event, timeout_seconds: float,
+    cancel_event: threading.Event, timeout_seconds: float, kill_grace_seconds: float = 2.0,
 ) -> bytes:
     if cancel_event.is_set():
         raise InterruptedError("review worker cancelled")
+    tag = f"review-worker-{uuid.uuid4().hex}"
     proc = subprocess.Popen(
-        list(argv), cwd=cwd, env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        list(argv), cwd=cwd, env={**env, RUN_TAG_ENV: tag}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, start_new_session=True,
     )
+    tree = Tree(proc.pid, tag, session=proc.pid)
     stdout_chunks: list[bytes] = []
+    overflow = threading.Event()
 
     def _write_stdin() -> None:
         assert proc.stdin is not None
@@ -374,8 +412,14 @@ def _run_worker(
 
     def _read_stdout() -> None:
         assert proc.stdout is not None
+        total = 0
         try:
-            stdout_chunks.append(proc.stdout.read())
+            while chunk := proc.stdout.read(_READ_CHUNK_BYTES):
+                total += len(chunk)
+                if total > _MAX_OUTPUT_BYTES:
+                    overflow.set()
+                    return
+                stdout_chunks.append(chunk)
         finally:
             try:
                 proc.stdout.close()
@@ -390,16 +434,19 @@ def _run_worker(
         thread.start()
 
     deadline = time.monotonic() + timeout_seconds
+    next_track = 0.0
     try:
         while True:
+            now = time.monotonic()
+            if now >= next_track:
+                tree.track_if_listable()
+                next_track = now + _TRACK_INTERVAL_SECONDS
             if cancel_event.is_set():
-                _kill_group(proc)
-                proc.wait()
                 raise InterruptedError("review worker cancelled")
-            remaining = deadline - time.monotonic()
+            if overflow.is_set():
+                raise ValueError("review worker output exceeded its limit")
+            remaining = deadline - now
             if remaining <= 0:
-                _kill_group(proc)
-                proc.wait()
                 raise TimeoutError("review worker timed out")
             try:
                 proc.wait(timeout=min(_POLL_INTERVAL_SECONDS, remaining))
@@ -407,12 +454,14 @@ def _run_worker(
             except subprocess.TimeoutExpired:
                 continue
     finally:
-        if proc.poll() is None:
-            _kill_group(proc)
-            proc.wait()
+        _terminate(proc, tree, kill_grace_seconds)
         for thread in threads:
-            thread.join(timeout=1.0)
+            thread.join()
 
+    if cancel_event.is_set():
+        raise InterruptedError("review worker cancelled")
+    if overflow.is_set():
+        raise ValueError("review worker output exceeded its limit")
     if proc.returncode != 0:
         raise ValueError(f"review worker exited with status {proc.returncode}")
     return b"".join(stdout_chunks)
@@ -428,6 +477,7 @@ def probe_worker_bounds(
         stdout = _run_worker(
             [*command, *args], prompt="", cwd=cwd, env=env,
             cancel_event=threading.Event(), timeout_seconds=timeout_seconds,
+            kill_grace_seconds=min(timeout_seconds, 2.0),
         )
     except (OSError, ValueError) as exc:
         return BoundReport((), tuple(flags), f"launch_blocked: {type(exc).__name__}")
@@ -522,6 +572,7 @@ def build_review_adapter(config: ReviewWorkerConfig) -> AdapterBuildResult:
             stdout = _run_worker(
                 argv, prompt=prompt, cwd=cwd, env=env,
                 cancel_event=request.cancel_event, timeout_seconds=config.timeout_seconds,
+                kill_grace_seconds=config.kill_grace_seconds,
             )
         finally:
             shutil.rmtree(scratch_root, ignore_errors=True)

@@ -2,15 +2,18 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 from threading import Event
+import time
 from unittest.mock import Mock
 
 import pytest
 
 from lib.eval_review_inputs import Challenger, freeze_review_inputs
-from lib.experiment_shadow import ModelDescriptor
+from lib.experiment_shadow import ModelDescriptor, ShadowBounds
 from lib.orch_yml import Approvals
 from lib.review_worker import (
     REQUIRED_FLAGS,
@@ -359,8 +362,21 @@ def test_refused_adapter_review_raises(tmp_path: Path):
     assert _launches(script) == [["exec", "--help"]] and not capture.exists()
 
 
-@pytest.mark.parametrize("failure", ["missing", "nonzero"])
-def test_blocked_launch_is_refused_or_errors(tmp_path: Path, failure: str):
+@pytest.mark.parametrize("failure", ["missing", "nonzero", "runtime_chmod000"])
+def test_blocked_launch_is_refused_or_errors(monkeypatch, tmp_path: Path, failure: str):
+    if failure == "runtime_chmod000":
+        scratch_parent = tmp_path / "scratch"
+        scratch_parent.mkdir()
+        monkeypatch.setattr(tempfile, "tempdir", str(scratch_parent))
+        script, capture = _make_double(tmp_path, "claude", _stream_lines("claude", MODELS["claude"].model_id))
+        built = build_review_adapter(_config("claude", script))
+        assert built.adapter.reviewed and built.adapter.isolated
+        script.chmod(0o000)
+        outcome = ReviewerTrial(SPEC, built.adapter).submit(CASE, primary_harness="codex", spare_capacity=True).result(5)
+        assert (outcome.status, outcome.reason) == ("error", "candidate_error")
+        assert outcome.record is None and built.observations() == ()
+        assert not capture.exists() and list(scratch_parent.iterdir()) == []
+        return
     config = _config("claude", tmp_path / "absent")
     if failure == "nonzero":
         config = replace(config, command=(sys.executable, "-c", "raise SystemExit(1)"))
@@ -395,3 +411,216 @@ def test_missing_claude_cost_and_strict_jsonl_rejection(tmp_path: Path):
     bad_outcome = ReviewerTrial(SPEC, bad_built.adapter).submit(CASE, primary_harness="codex", spare_capacity=True).result(5)
     assert (bad_outcome.status, bad_outcome.reason) == ("error", "candidate_error")
     assert bad_outcome.record is None and bad_built.observations() == ()
+
+
+_GRANDCHILD = (
+    "import os, signal, sys, time\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "with open(sys.argv[1] + '.tmp', 'w') as fh:\n"
+    "    fh.write(str(os.getpid()))\n"
+    "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+    "while True:\n"
+    "    time.sleep(1)\n"
+)
+
+
+def _make_scripted_double(tmp_path: Path, harness: str, code: str, name: str | None = None) -> Path:
+    script = tmp_path / (name or harness)
+    help_text = " ".join(REQUIRED_FLAGS[harness].values())
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, signal, subprocess, sys, time\n"
+        "if '--help' in sys.argv:\n"
+        f"    print({help_text!r})\n"
+        "    sys.exit(0)\n"
+        "def mark(path, pid):\n"
+        "    with open(path + '.tmp', 'w') as fh:\n"
+        "        fh.write(str(pid))\n"
+        "    os.replace(path + '.tmp', path)\n"
+        "def spawn_grandchild(marker):\n"
+        f"    subprocess.Popen([sys.executable, '-c', {_GRANDCHILD!r}, marker], start_new_session=True)\n"
+        "    while not os.path.exists(marker):\n"
+        "        time.sleep(0.01)\n"
+        + code,
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
+            stat = handle.read()
+    except FileNotFoundError:
+        return False
+    return stat[stat.rfind(")") + 2] not in "ZX"
+
+
+def _wait_for_pid(marker: Path, timeout: float = 5.0) -> int:
+    deadline = time.monotonic() + timeout
+    while not marker.exists():
+        assert time.monotonic() < deadline, f"{marker} never appeared"
+        time.sleep(0.01)
+    return int(marker.read_text(encoding="utf-8"))
+
+
+def _kill_leftovers(*markers: Path) -> None:
+    for marker in markers:
+        if marker.exists():
+            try:
+                os.kill(int(marker.read_text(encoding="utf-8")), 9)
+            except (OSError, ValueError):
+                pass
+
+
+def _scratch_parent(monkeypatch, tmp_path: Path) -> Path:
+    scratch_parent = tmp_path / "scratch"
+    scratch_parent.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch_parent))
+    return scratch_parent
+
+
+def test_cancellation_reaps_whole_tree(monkeypatch, tmp_path: Path):
+    scratch_parent = _scratch_parent(monkeypatch, tmp_path)
+    worker_marker, grandchild_marker = tmp_path / "worker.pid", tmp_path / "grandchild.pid"
+    script = _make_scripted_double(tmp_path, "claude", (
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"spawn_grandchild({str(grandchild_marker)!r})\n"
+        f"mark({str(worker_marker)!r}, os.getpid())\n"
+        "while True:\n"
+        "    time.sleep(1)\n"
+    ))
+    built = build_review_adapter(replace(_config("claude", script), kill_grace_seconds=0.15))
+    trial = ReviewerTrial(SPEC, built.adapter)
+    try:
+        handle = trial.submit(CASE, primary_harness="codex", spare_capacity=True)
+        worker_pid, grandchild_pid = _wait_for_pid(worker_marker), _wait_for_pid(grandchild_marker)
+        assert _alive(worker_pid) and _alive(grandchild_pid)
+
+        handle.cancel()
+        outcome = handle.result(timeout=5)
+        trial.close()
+
+        assert (outcome.status, outcome.reason) == ("interrupted", "cancelled")
+        assert outcome.record is None and built.observations() == ()
+        assert not _alive(worker_pid) and not _alive(grandchild_pid)
+        assert list(scratch_parent.iterdir()) == []
+    finally:
+        _kill_leftovers(worker_marker, grandchild_marker)
+
+
+def test_normal_exit_reaps_stray_descendant(tmp_path: Path):
+    grandchild_marker = tmp_path / "grandchild.pid"
+    lines = _stream_lines("claude", MODELS["claude"].model_id)
+    script = _make_scripted_double(tmp_path, "claude", (
+        f"spawn_grandchild({str(grandchild_marker)!r})\n"
+        f"for line in {lines!r}:\n"
+        "    print(line, flush=True)\n"
+    ))
+    built = build_review_adapter(replace(_config("claude", script), kill_grace_seconds=0.15))
+    try:
+        outcome = ReviewerTrial(SPEC, built.adapter).submit(
+            CASE, primary_harness="codex", spare_capacity=True,
+        ).result(timeout=5)
+        assert outcome.status == "recorded"
+        assert not _alive(_wait_for_pid(grandchild_marker))
+    finally:
+        _kill_leftovers(grandchild_marker)
+
+
+@pytest.mark.parametrize("expiry", ["adapter_timeout", "trial_timeout"])
+def test_expired_execution_kills_worker(monkeypatch, tmp_path: Path, expiry: str):
+    scratch_parent = _scratch_parent(monkeypatch, tmp_path)
+    worker_marker = tmp_path / "worker.pid"
+    script = _make_scripted_double(tmp_path, "claude", (
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"mark({str(worker_marker)!r}, os.getpid())\n"
+        "while True:\n"
+        "    time.sleep(1)\n"
+    ))
+    config = replace(_config("claude", script), kill_grace_seconds=0.05)
+    bounds = ShadowBounds(max_inflight=1)
+    if expiry == "adapter_timeout":
+        config = replace(config, timeout_seconds=0.3)
+    else:
+        bounds = ShadowBounds(max_inflight=1, timeout_seconds=0.5)
+    built = build_review_adapter(config)
+    trial = ReviewerTrial(SPEC, built.adapter, bounds=bounds)
+    try:
+        outcome = trial.submit(CASE, primary_harness="codex", spare_capacity=True).result(timeout=5)
+        worker_pid = _wait_for_pid(worker_marker)
+        trial.close()
+
+        assert (outcome.status, outcome.reason) == ("timed_out", "timeout")
+        assert outcome.record is None and built.observations() == ()
+        assert not _alive(worker_pid)
+        assert list(scratch_parent.iterdir()) == []
+    finally:
+        _kill_leftovers(worker_marker)
+
+
+def _event_lines(harness: str, edit) -> list[str]:
+    events = [json.loads(line) for line in _stream_lines(harness, MODELS[harness].model_id)]
+    edit(events)
+    return [json.dumps(event) for event in events]
+
+
+def _set(index: int, **fields):
+    return lambda events: events[index].update(fields)
+
+
+def _print_lines(lines: list[str], exit_code: int = 0) -> str:
+    return f"for line in {lines!r}:\n    print(line, flush=True)\nsys.exit({exit_code})\n"
+
+
+_BAD_DISPOSITION = {"verdict": "maybe", "summary": "x", "findings": []}
+_EXTRA_KEY = {**DISPOSITION, "score": 3}
+
+
+@pytest.mark.parametrize(("harness", "code"), [
+    ("claude", _print_lines(["not-json"])),
+    ("claude", _print_lines(_stream_lines("claude", MODELS["claude"].model_id)[:1])),
+    ("claude", _print_lines(_stream_lines("claude", MODELS["claude"].model_id, disposition=_BAD_DISPOSITION))),
+    ("claude", _print_lines(_stream_lines("claude", MODELS["claude"].model_id, disposition=_EXTRA_KEY))),
+    ("claude", _print_lines(_event_lines("claude", _set(-1, is_error=True)))),
+    ("claude", _print_lines(_event_lines("claude", _set(-1, subtype="error_max_budget_usd")))),
+    ("codex", _print_lines(_stream_lines("codex", MODELS["codex"].model_id)[:3])),
+    ("codex", _print_lines(_event_lines("codex", _set(-1, type="turn.failed")))),
+    ("codex", _print_lines(_stream_lines("codex", MODELS["codex"].model_id), exit_code=3)),
+    ("codex", "chunk = 'x' * 65536\nwhile True:\n    sys.stdout.write(chunk)\n    sys.stdout.flush()\n"),
+], ids=[
+    "non_json", "claude_truncated", "invalid_verdict", "extra_schema_key", "claude_is_error",
+    "claude_error_subtype", "codex_truncated", "codex_turn_failed", "nonzero_exit", "stdout_overflow",
+])
+def test_malformed_response_not_recorded(tmp_path: Path, harness: str, code: str):
+    script = _make_scripted_double(tmp_path, harness, code)
+    built = build_review_adapter(replace(_config(harness, script), kill_grace_seconds=0.05))
+    outcome = ReviewerTrial(SPEC, built.adapter).submit(
+        CASE, primary_harness=PRIMARY[harness], spare_capacity=True,
+    ).result(timeout=5)
+    assert (outcome.status, outcome.reason) == ("error", "candidate_error")
+    assert outcome.record is None and built.observations() == ()
+
+
+def _drop_usage(events: list[dict]) -> None:
+    events[-1].pop("usage")
+
+
+@pytest.mark.parametrize(("harness", "edit", "usage", "coverage"), [
+    ("claude", _drop_usage, None, "missing"),
+    ("codex", _drop_usage, None, "missing"),
+    ("claude", _set(-1, usage={"output_tokens": 300}), {"tokens_in": None, "tokens_cached": None, "tokens_out": 300}, "partial"),
+    ("codex", _set(-1, usage={"output_tokens": 122}), {"tokens_in": None, "tokens_cached": None, "tokens_out": 122}, "partial"),
+])
+def test_missing_usage_is_reported_not_zeroed(tmp_path: Path, harness: str, edit, usage, coverage: str):
+    script = _make_scripted_double(tmp_path, harness, _print_lines(_event_lines(harness, edit)))
+    built = build_review_adapter(_config(harness, script))
+    outcome = ReviewerTrial(SPEC, built.adapter).submit(
+        CASE, primary_harness=PRIMARY[harness], spare_capacity=True,
+    ).result(timeout=5)
+    assert outcome.status == "recorded"
+    assert (outcome.record["usage"], outcome.record["usage_coverage"]) == (usage, coverage)
+    obs, = built.observations()
+    assert obs.usage_coverage == coverage
+    assert (None if obs.usage is None else obs.usage.__dict__) == usage
