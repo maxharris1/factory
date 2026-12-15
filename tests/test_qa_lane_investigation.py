@@ -1,10 +1,26 @@
 from __future__ import annotations
 
+import json
 import math
+import sqlite3
+import threading
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from lib import qa_exploration
+from lib import qa_capabilities as caps
+from lib import qa_exploration, qa_fixture_db
+from lib.brief.qa import Scenario as LaneScenario
+from lib.factory_md import QA_RUNNERS, QaConfig, QaLane, QaRunner
+from lib.qa_fixture_db import LaneHandle
+from lib.qa_lane_investigation import Declined, Eligible, InvestigationRequest, check_eligibility
+from lib.qa_lane_measure import LaneBinding, LaneProbes, LaneTarget, ScratchOwner, measure
+from lib.qa_storage import RESULT_CAP, RESULT_NAME
 
 _IDENTITY = {"run_id": "run-1", "lane": 1, "commit": "abc1234"}
 _ALLOWED = frozenset({"list-last-item"})
@@ -115,3 +131,266 @@ def test_reset_verified_flag_controls_confirmation_and_rendering(
     assert isinstance(parsed, qa_exploration.Exploration)
     assert parsed.reset_confirmed is expected
     assert phrase in qa_exploration.render(parsed, lane=1)
+
+
+REV_A = "a" * 40
+REV_B = "b" * 40
+NOW = 1000.0
+RESERVE = (2 + qa_exploration.HANDOVER_MARGIN_MINUTES) * 60
+EXPLORE = qa_exploration.config(
+    {"minutes": 2, "actions": 4, "fixtures": ["long-list"], "consequences": ["stale-view"]}
+)
+TICKETS = LaneScenario(
+    "qa-1",
+    "ac-1",
+    ("Open the ticket list.", "Select a ticket and read its detail panel."),
+    "The detail panel shows the selected ticket",
+    "dashboard",
+    (),
+)
+HEALTH = LaneScenario("qa-1", "ac-1", ("GET /health.",), "It answers 200", "dashboard", ())
+QA = QaConfig(
+    runners=tuple(QaRunner(name, "qa-x") for name in QA_RUNNERS),
+    lane=QaLane(boot="python app.py", base_url="http://127.0.0.1:3000"),
+    profile="none",
+    fixtures_load="make seed",
+)
+
+
+class _TicketList(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        body = b"<ul><li><a href='/t/1'>Ticket 1</a></li><li><a href='/t/2'>Ticket 2</a></li></ul>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def server() -> Iterator[str]:
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _TicketList)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}/"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _no_op(handle: LaneHandle, env: Any) -> None:
+    pass
+
+
+def _write_result(work_dir: Path, **overrides: object) -> None:
+    data = {"run_id": "run-1", "lane": 1, "commit": REV_A, "status": "PASS", "scenarios": [{"id": "qa-1"}]}
+    (work_dir / RESULT_NAME).write_text(json.dumps({**data, **overrides}), encoding="utf-8")
+
+
+@pytest.fixture
+def lane(tmp_path: Path, server: str) -> SimpleNamespace:
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"HOME": str(home)}
+    root = tmp_path / "lane-a"
+    db = root / "run" / "orch.db"
+    db.parent.mkdir(parents=True)
+    sqlite3.connect(db).close()
+    handle = qa_fixture_db.claim(root, "run/orch.db", lane="lane-a", run_id="run-1", env=env)
+    with sqlite3.connect(handle.db) as conn:
+        conn.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY, title TEXT)")
+        conn.executemany("INSERT INTO tickets (title) VALUES (?)", [("first",), ("second",)])
+    conn.close()
+    qa_fixture_db.snapshot(handle, env=env)
+    baseline = qa_fixture_db.aggregate(handle, env=env)
+    artifacts = tmp_path / "artifacts" / "lane-a"
+    artifacts.mkdir(parents=True)
+    binding = LaneBinding(
+        revision=REV_A,
+        run_id="run-1",
+        lane="lane-a",
+        attempt=1,
+        runner="local-docker",
+        owner=ScratchOwner(pid=1001, started=4200, root=str(root)),
+        origin="dispatched",
+    )
+    target = LaneTarget(
+        base_url=server, handle=handle, artifact_dir=artifacts, browser=False, env=env, baseline=baseline
+    )
+    probes = LaneProbes(read_owner=lambda b, _t: b.owner)
+    measurement = measure(binding, target, QA, probes=probes)
+    assert {item.capability: item.status for item in measurement.measured} == {
+        caps.APP_SERVICES: caps.MEASURED,
+        caps.BROWSER: caps.INAPPLICABLE,
+        caps.ARTIFACTS: caps.MEASURED,
+        caps.DATASTORE: caps.MEASURED,
+        caps.FIXTURES: caps.MEASURED,
+    }
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    _write_result(work_dir)
+    request = InvestigationRequest(
+        lane_no=1,
+        kind="head",
+        binding=binding,
+        measurement=measurement,
+        qa=QA,
+        exploration=EXPLORE,
+        scenarios=(TICKETS,),
+        work_dir=work_dir,
+        lane_deadline=NOW + RESERVE,
+    )
+    return SimpleNamespace(
+        env=env, handle=handle, baseline=baseline, target=target, probes=probes, request=request, work_dir=work_dir
+    )
+
+
+def _assert_untouched(lane: SimpleNamespace) -> None:
+    assert qa_fixture_db.aggregate(lane.handle, env=lane.env) == lane.baseline
+    assert not (lane.work_dir / "exploration").exists()
+
+
+def test_eligible_on_a_safe_lane(lane: SimpleNamespace) -> None:
+    result = check_eligibility(lane.request, clock=lambda: NOW)
+
+    assert isinstance(result, Eligible)
+    assert result.offer.reset == QA.fixtures_load
+    ids = [probe.id for probe in result.probes]
+    assert "selection-rapid-switch" in ids
+    assert len(ids) == len(set(ids))
+    assert set(ids) == qa_exploration.offered_probes(EXPLORE, (TICKETS,), lane="lane-a")
+    assert not any(probe.writes for probe in result.probes)
+    _assert_untouched(lane)
+
+
+def _result(**overrides: object) -> Callable[[SimpleNamespace], InvestigationRequest]:
+    def setup(lane: SimpleNamespace) -> InvestigationRequest:
+        _write_result(lane.work_dir, **overrides)
+        return lane.request
+
+    return setup
+
+
+def _raw_result(raw: bytes) -> Callable[[SimpleNamespace], InvestigationRequest]:
+    def setup(lane: SimpleNamespace) -> InvestigationRequest:
+        (lane.work_dir / RESULT_NAME).write_bytes(raw)
+        return lane.request
+
+    return setup
+
+
+def _request(**changes: object) -> Callable[[SimpleNamespace], InvestigationRequest]:
+    return lambda lane: replace(lane.request, **changes)
+
+
+def _missing_result(lane: SimpleNamespace) -> InvestigationRequest:
+    (lane.work_dir / RESULT_NAME).unlink()
+    return lane.request
+
+
+def _symlinked_result(lane: SimpleNamespace) -> InvestigationRequest:
+    real = lane.work_dir.parent / "elsewhere.json"
+    (lane.work_dir / RESULT_NAME).rename(real)
+    (lane.work_dir / RESULT_NAME).symlink_to(real)
+    return lane.request
+
+
+def _directory_result(lane: SimpleNamespace) -> InvestigationRequest:
+    (lane.work_dir / RESULT_NAME).unlink()
+    (lane.work_dir / RESULT_NAME).mkdir()
+    return lane.request
+
+
+def _stale_revision(lane: SimpleNamespace) -> InvestigationRequest:
+    _write_result(lane.work_dir, commit=REV_B)
+    return replace(lane.request, binding=replace(lane.request.binding, revision=REV_B))
+
+
+def _rehearsal(lane: SimpleNamespace) -> InvestigationRequest:
+    rehearsal = replace(lane.request.binding, origin="rehearsal")
+    return replace(lane.request, measurement=measure(rehearsal, lane.target, QA, probes=lane.probes))
+
+
+def _reset_left_changes(lane: SimpleNamespace) -> InvestigationRequest:
+    probes = replace(lane.probes, restore=_no_op)
+    measurement = measure(lane.request.binding, lane.target, QA, probes=probes)
+    qa_fixture_db.restore(lane.handle, env=lane.env)
+    return replace(lane.request, measurement=measurement)
+
+
+@pytest.mark.parametrize(
+    ("setup", "reason"),
+    [
+        pytest.param(_request(exploration=None), "not requested", id="not-requested"),
+        pytest.param(
+            _request(exploration=replace(EXPLORE, action="write")),
+            "write exploration refused: the lane is read-only",
+            id="write-action",
+        ),
+        pytest.param(_missing_result, "no mandatory result", id="missing-result"),
+        pytest.param(_symlinked_result, "no mandatory result", id="symlinked-result"),
+        pytest.param(_directory_result, "no mandatory result", id="directory-result"),
+        pytest.param(_raw_result(b" " * (RESULT_CAP + 1)), "malformed mandatory result", id="oversized"),
+        pytest.param(_raw_result(b"PASS"), "malformed mandatory result", id="not-json"),
+        pytest.param(_raw_result(b"[" * 100_000), "malformed mandatory result", id="nested-too-deep"),
+        pytest.param(_raw_result(b"[]"), "malformed mandatory result", id="json-list"),
+        pytest.param(_result(status="<PASS|ISSUES|BLOCKED>"), "malformed mandatory result", id="placeholder"),
+        pytest.param(_result(scenarios=[]), "malformed mandatory result", id="no-scenarios"),
+        pytest.param(_result(scenarios=["qa-1"]), "malformed mandatory result", id="scenario-not-object"),
+        pytest.param(_result(run_id="run-2"), "mandatory result is for another run or lane", id="other-run"),
+        pytest.param(_result(lane=2), "mandatory result is for another run or lane", id="other-lane"),
+        pytest.param(_result(lane="1"), "mandatory result is for another run or lane", id="string-lane"),
+        pytest.param(_result(lane=True), "mandatory result is for another run or lane", id="bool-lane"),
+        pytest.param(_result(commit=REV_B), "mandatory result is for another head", id="other-head"),
+        pytest.param(_stale_revision, "stale lane measurement (revision)", id="stale-revision"),
+        pytest.param(_rehearsal, "stale lane measurement (origin)", id="rehearsal-origin"),
+        pytest.param(
+            _reset_left_changes,
+            f"{caps.FIXTURES} unavailable: reset left 1 tables changed",
+            id="reset-left-changes",
+        ),
+        pytest.param(
+            _request(qa=replace(QA, fixtures_load=None)), "fixture reset is not measured", id="reset-unmeasured"
+        ),
+        pytest.param(_request(scenarios=(HEALTH,)), "no runnable probe", id="no-runnable-probe"),
+    ],
+)
+def test_declines(
+    lane: SimpleNamespace, setup: Callable[[SimpleNamespace], InvestigationRequest], reason: str
+) -> None:
+    request = setup(lane)
+
+    assert check_eligibility(request, clock=lambda: NOW) == Declined(reason)
+    _assert_untouched(lane)
+
+
+@pytest.mark.parametrize(
+    ("deadline", "eligible"),
+    [
+        (NOW + RESERVE, True),
+        (NOW + RESERVE + 0.5, True),
+        (NOW + RESERVE - 1, False),
+        (NOW + RESERVE - 0.001, False),
+        (NOW - 1, False),
+        (math.nan, False),
+        (math.inf, False),
+    ],
+)
+def test_reserve_boundary(lane: SimpleNamespace, deadline: float, eligible: bool) -> None:
+    result = check_eligibility(replace(lane.request, lane_deadline=deadline), clock=lambda: NOW)
+
+    if eligible:
+        assert isinstance(result, Eligible)
+    else:
+        assert result == Declined("too little lane time for the budget and Hand-over")
+    _assert_untouched(lane)
+
+
+def test_request_rejects_invalid_fields(lane: SimpleNamespace) -> None:
+    for changes in ({"lane_no": 0}, {"lane_no": True}, {"work_dir": "work"}, {"lane_deadline": True}):
+        with pytest.raises(ValueError):
+            replace(lane.request, **changes)
