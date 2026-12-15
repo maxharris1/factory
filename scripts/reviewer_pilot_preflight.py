@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
-import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import closing
@@ -93,10 +93,14 @@ def _verified(assignment: dict, rows: list[dict], primary: tuple[str, str] | Non
     route = assignment["route"]
     if primary != (assignment["work_key"], route.partition("/")[0]):
         return False
+    if any(
+        row.get("executed") is False or row.get("missing_execution") or row.get("route") == "missing-execution"
+        for row in rows
+    ):
+        return False
     executions = [row for row in rows if row.get("executed_route") or row.get("first_review_verdict") is not None]
     return bool(executions) and all(
-        row.get("executed_route") == route and row.get("executed") is not False
-        and not row.get("missing_execution") and row.get("route") != "missing-execution"
+        row.get("executed_route") == route
         and all(row.get(key, assignment[key]) == assignment[key] for key in ("model_version", "prompt_version"))
         for row in executions
     )
@@ -164,6 +168,7 @@ def _reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: d
         "candidates": len(reviews), "eligible_intake": len(cases), "independent_assignments": len(units),
         **dict.fromkeys(STAGES, 0),
     }
+    eligible_works: set[str] = set()
     for unit in units:
         excluded["sibling"] += len(unit["work_keys"]) - 1
         passed = {
@@ -173,37 +178,24 @@ def _reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: d
             "independent_judgment": unit["stages"]["independent_judgment"],
             "mature_outcome": unit["stages"]["mature_delivery"],
         }
+        if passed["no_fallback"] and passed["verified_execution"] and unit["cross_family"]:
+            eligible_works.update(unit["work_keys"])
         for stage, reason in STAGES.items():
             if not passed[stage]:
                 excluded[reason] += 1
                 break
             funnel[stage] += 1
     return {"funnel": funnel, "exclusions": dict(sorted(excluded.items()))}, {
-        **evidence,
-        "intake": [row for row in intake if row["work_key"] in verified],
+        "intake": [row for row in intake if row["work_key"] in eligible_works],
+        "judgments": [row for row in labels if row["work_key"] in eligible_works],
+        "post_ship": [row for row in evidence["post_ship"] if str(row.get("work_key", "")) in eligible_works],
+        "rows": [row for work, rows in first.items() if work in eligible_works for row in rows],
     }
 
 
 def reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: dict, outcomes: dict,
               judgments: list[dict]) -> dict:
     return _reconcile(spec, plan, reviews, outcomes, judgments)[0]
-
-
-def _non_synthetic(outcomes: dict, judgments: list[dict]) -> tuple[dict, list[dict]]:
-    rows = [r for r in outcomes.get("rows", ()) if not (isinstance(r, dict) and r.get("synthetic"))]
-    post_ship = outcomes.get("post_ship", [])
-    if isinstance(post_ship, dict) and isinstance(post_ship.get("records"), list):
-        filtered_post_ship: object = {
-            **post_ship,
-            "records": [r for r in post_ship["records"] if not (isinstance(r, dict) and r.get("synthetic"))],
-        }
-    elif isinstance(post_ship, list):
-        filtered_post_ship = [r for r in post_ship if not (isinstance(r, dict) and r.get("synthetic"))]
-    else:
-        filtered_post_ship = post_ship
-    return {**outcomes, "rows": rows, "post_ship": filtered_post_ship}, [
-        j for j in judgments if not (isinstance(j, dict) and j.get("synthetic"))
-    ]
 
 
 def _winning_challengers(report: Mapping[str, Any], spec: trial.TrialSpec) -> list[trial.Route]:
@@ -294,22 +286,72 @@ def decision(report: Mapping[str, Any], spec: trial.TrialSpec) -> dict[str, Any]
     }
 
 
+def _shadow_pairs(
+    spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, private: Path, outcomes: dict,
+) -> list[dict]:
+    pinned = json.loads(plan.canonical)
+    shadow = spec.shadow
+    assert shadow is not None
+    fd = os.open(private / "ledger.jsonl", os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        ledger = reviewer_pilot.PilotLedger(stream, plan, shadow.limits)
+    if ledger.stopped:
+        raise ValueError("pilot stopped after safety breach")
+    if not ledger.recorded:
+        return []
+    clean_rows = [
+        row for row in outcomes.get("rows", ())
+        if isinstance(row, dict)
+        and not row.get("synthetic")
+        and ((at := epoch.cell(row.get("at"))) is None or at <= spec.cutoff)
+    ]
+    by_case, _ = reviewer_pilot._outcome_rows(spec, plan, {"rows": clean_rows, "post_ship": []}, {})
+    routes = {route.route.split("/")[0]: route.route for route in spec.routes}
+    families = {route.family for route in spec.routes}
+    pairs: list[dict] = []
+    for case in pinned["cases"]:
+        case_id = case["case_id"]
+        if case_id not in ledger.recorded or case_id not in plan.primary_by_case:
+            continue
+        if "cross-family-ineligible" in case.get("challengers", {}).values():
+            continue
+        _, harness = plan.primary_by_case[case_id]
+        route = routes[harness]
+        rows = [
+            row for row in by_case[case_id]
+            if row.get("attempt", 1) == 1 and row.get("work_kind") != "retry" and row.get("retry") is not True
+        ]
+        if not rows:
+            continue
+        builders = {trial.model_family(row["builder_family"]) for row in rows if "builder_family" in row}
+        if builders & families or builders - {"google"}:
+            continue
+        if any(
+            bool(row.get("fallback")) or row.get("route") == "fallback"
+            or row.get("executed") is False or row.get("missing_execution")
+            or row.get("route") == "missing-execution"
+            or (row.get("executed_route") and row.get("executed_route") != route)
+            for row in rows
+        ):
+            continue
+        verdicts = [row for row in rows if row.get("first_review_verdict") is not None]
+        if len(verdicts) != 1 or verdicts[0].get("executed_route") != route:
+            continue
+        primary, cost = reviewer_pilot._first_review(rows, route)
+        if primary:
+            pairs.append(reviewer_pilot._pair(spec, case, ledger, primary, cost, routes))
+    return pairs
+
+
 def _trial_report(
     spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, evidence: dict,
-    outcomes: dict, judgments: list[dict], private: Path | None,
+    outcomes: dict, private: Path | None,
 ) -> dict:
-    if private is not None:
-        clean_outcomes, clean_judgments = _non_synthetic(outcomes, judgments)
-        with tempfile.TemporaryDirectory(prefix="reviewer-pilot-preflight-") as scratch:
-            output = Path(scratch) / "export"
-            reviewer_pilot.export(
-                spec, plan=plan, directory=private,
-                outcomes=clean_outcomes, judgments=clean_judgments, output=output,
-            )
-            exported_spec = json.loads((output / "spec.json").read_bytes())
-            exported_evidence = json.loads((output / "evidence.json").read_bytes())
-        return trial.build(exported_spec, exported_evidence)
-    return trial.build(reviewer_pilot._report_spec(spec), evidence)
+    report_evidence = (
+        {**evidence, "shadow_pairs": _shadow_pairs(spec, plan, private, outcomes)}
+        if private is not None else evidence
+    )
+    return trial.build(reviewer_pilot._report_spec(spec), report_evidence)
 
 
 def preflight(spec: trial.TrialSpec, *, db: Path, history: Path, checkout: Path, max_cost_usd: float,
@@ -322,7 +364,7 @@ def preflight(spec: trial.TrialSpec, *, db: Path, history: Path, checkout: Path,
     with closing(eval_corpus._standalone_snapshot(db)) as connection:
         reviews = review_cohort._first_reviews(connection, spec.project, eval_report.metric_window(since, until))
     reconciliation, evidence = _reconcile(spec, plan, reviews, outcomes, judgments)
-    report = _trial_report(spec, plan, evidence, outcomes, judgments, private)
+    report = _trial_report(spec, plan, evidence, outcomes, private)
     return {
         "applied": False, "plan_sha256": plan.sha256,
         "scope": {"project": spec.project, "role": spec.role, "risk": spec.risk, "work_type": spec.work_type},
