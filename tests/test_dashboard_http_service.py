@@ -33,15 +33,22 @@ unit="${1:-}"
 if [[ "$verb" == show ]]; then
     unit="${!#}"
 fi
-if [[ -f "$dir/fail.$verb${unit:+.$unit}" ]]; then
+once="$dir/fail-once.$verb${unit:+.$unit}"
+if [[ -f "$dir/fail.$verb${unit:+.$unit}" || -f "$once" ]]; then
+    rm -f "$once"
     echo "Interactive authentication required." >&2
     exit 1
 fi
 start() {
     echo active >"$dir/active.$unit"
-    for other in "$dir"/active.*; do
-        [[ "$other" == "$dir/active.$unit" ]] || echo inactive >"$other"
-    done
+    case "$unit" in
+        factory-dashboard-http.service) other=factory-dashboard.service ;;
+        factory-dashboard.service) other=factory-dashboard-http.service ;;
+        *) return ;;
+    esac
+    if [[ "$(cat "$dir/active.$other" 2>/dev/null)" == active ]]; then
+        echo inactive >"$dir/active.$other"
+    fi
 }
 case "$verb" in
     show)
@@ -74,7 +81,15 @@ case "$verb" in
         ;;
     stop) echo inactive >"$dir/active.$unit" ;;
     start) start ;;
-    restart) start ;;
+    restart)
+        start
+        if [[ -f "$dir/freeze-start-once.$unit" ]]; then
+            rm "$dir/freeze-start-once.$unit"
+        elif [[ -f "$dir/show.$unit" ]]; then
+            sed "s/^ExecMainStartTimestamp=.*/ExecMainStartTimestamp=@$(date +%s.%N)/" \
+                "$dir/show.$unit" >"$dir/new" && mv "$dir/new" "$dir/show.$unit"
+        fi
+        ;;
     *) exit 1 ;;
 esac
 """
@@ -371,12 +386,13 @@ def test_restart_refuses_a_disabled_unit_without_a_cutover(units: Units, app: HT
 
 @pytest.mark.parametrize("args", [
     (), ("start",), ("bogus",), ("refresh-preview",), ("refresh-preview", "nothex"),
+    ("refresh",), ("refresh", "g" * 64), ("refresh", "0" * 63), ("refresh", "0" * 64, "extra"),
 ])
 def test_an_unknown_command_prints_usage_and_exits_2(units: Units, args: tuple[str, ...]) -> None:
     result = _run(units, *args)
     assert result.returncode == 2
     assert ("usage: dashboard-http-service.sh "
-            "{install|status|verify|restart|rollback|refresh-preview <sha256>}") in result.stderr
+            "{install|status|verify|restart|rollback|refresh-preview <sha256>|refresh <sha256>}") in result.stderr
 
 
 REQUIRED_KEYS = ["TAILNET_IP", "DASHBOARD_DIR", "DASHBOARD_PORT"]
@@ -643,7 +659,7 @@ def real_static_server(node: Node):
 
 
 def _changes(units: Units) -> list[str]:
-    return [call for call in units.calls() if not call.startswith("is-")]
+    return [call for call in units.calls() if not call.startswith(("is-", "show "))]
 
 
 def test_install_cuts_over_and_ends_live(node: Node, app: HTTPServer) -> None:
@@ -1659,8 +1675,9 @@ class Preview:
     def set_process(self, *argv: bytes) -> None:
         (self.node.proc / "42/cmdline").write_bytes(b"".join(arg + b"\0" for arg in argv))
 
-    def run(self, digest: str | None = None, **env: str) -> subprocess.CompletedProcess:
-        return _run(self.node.units, "refresh-preview", digest or self.digest, **{
+    def run(self, digest: str | None = None, *, verb: str = "refresh-preview",
+            **env: str) -> subprocess.CompletedProcess:
+        return _run(self.node.units, verb, digest or self.digest, **{
             "PATH": f"{self.node.bin}:{os.environ['PATH']}",
             "DASHBOARD_ENV_FILE": str(self.node.env_file),
             "DASHBOARD_UNIT_DIR": str(self.node.unit_dir),
@@ -1670,7 +1687,7 @@ class Preview:
 
     def snapshot(self) -> dict:
         log = self.node.units.dir / "calls.log"
-        return {p: (p.lstat().st_mode, p.lstat().st_mtime_ns,
+        return {p: (p.lstat().st_uid, p.lstat().st_gid, p.lstat().st_mode, p.lstat().st_mtime_ns,
                     p.read_bytes() if p.is_file() and not p.is_symlink() and os.access(p, os.R_OK)
                     else None)
                 for p in self.root.rglob("*") if p != log}
@@ -1994,3 +2011,148 @@ def test_refresh_preview_runtime_check_writes_no_bytecode_or_runs_site_hooks(pre
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.splitlines()[-1] == f"no-op: verified current {preview.digest[:12]}"
     preview.assert_read_only(before)
+
+
+@pytest.fixture
+def stale(preview: Preview) -> Preview:
+    node = preview.node
+    node.installed_app.write_bytes(STALE)
+    node.installed_app.chmod(0o640)
+    sec, ns = divmod(node.installed_app.stat().st_ctime_ns, 10**9)
+    node.units.process(f"@{sec}.{ns:09d}")
+    node.units.set("factory-poller.service", active="active", enabled="enabled")
+    node.drop_in.parent.mkdir()
+    node.drop_in.write_text("[Service]\nPrivateTmp=true\n")
+    (node.lib_dir / "sibling").write_text("keep")
+    return preview
+
+
+def _permissions(path: Path) -> tuple[int, int, int]:
+    info = path.stat()
+    return info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)
+
+
+def _surroundings(p: Preview) -> dict:
+    node = p.node
+    snapshot = p.snapshot()
+    for path in (node.installed_app, node.installed_app.with_suffix(".py.previous")):
+        snapshot.pop(path, None)
+    snapshot[node.lib_dir] = _permissions(node.lib_dir)
+    return {path: data for path, data in snapshot.items() if not path.is_relative_to(node.units.dir)}
+
+
+def _assert_live_and_isolated(node: Node, restarts: int) -> None:
+    assert _changes(node.units) == [f"restart {HTTP_UNIT}"] * restarts
+    assert node.units.state(HTTP_UNIT) == ("active", "enabled")
+    assert node.units.state(STATIC_UNIT) == ("inactive", "enabled")
+    assert node.units.state("factory-poller.service") == ("active", "enabled")
+    assert node.user_added() == []
+    assert node._verb("status", SERVICE).returncode == 0
+
+
+def test_refresh_replaces_only_the_handler_atomically_and_preserves_state(stale: Preview, app: Listener) -> None:
+    node = stale.node
+    node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory")
+    app.status = 403
+    installed = node.installed_app
+    previous = installed.with_suffix(".py.previous")
+    before = _surroundings(stale)
+    permissions = _permissions(installed)
+    with installed.open("rb") as old:
+        result = stale.run(stale.digest.upper(), verb="refresh")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert old.read() == STALE
+        assert os.fstat(old.fileno()).st_ino != installed.stat().st_ino
+    assert "SENTINEL" not in result.stdout + result.stderr
+    assert f"refreshed: {_sha12(previous)} -> {stale.digest[:12]}" in result.stdout
+    assert installed.read_bytes() == stale.approved.read_bytes()
+    assert previous.read_bytes() == STALE
+    assert _permissions(installed) == _permissions(previous) == permissions
+    assert _surroundings(stale) == before
+    paths = [path for _, path, _ in app.requests]
+    detail = "/api/qa/runs/" + "0" * 32
+    assert paths.count(detail) == 2
+    assert "/" in paths[paths.index(detail) + 1:]
+    _assert_live_and_isolated(node, 1)
+    node.verify(0, "verified current", DASHBOARD_RELEASE_APP=str(stale.approved))
+
+
+def test_refresh_noop_and_preflight_refusal_mutate_nothing(preview: Preview) -> None:
+    node = preview.node
+    inode = node.installed_app.stat().st_ino
+    before = preview.snapshot()
+    result = preview.run(verb="refresh")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1] == f"no-op: verified current {preview.digest[:12]}"
+    assert node.installed_app.stat().st_ino == inode
+    preview.assert_read_only(before)
+    assert preview.run("0" * 64, verb="refresh").returncode == 3
+    preview.assert_read_only(before)
+    node.installed_app.write_bytes(STALE)
+    before = preview.snapshot()
+    assert preview.run(verb="refresh", DASHBOARD_START_WAIT="invalid").returncode == 3
+    preview.assert_read_only(before)
+    node.units.set(STATIC_UNIT, active="active")
+    before = preview.snapshot()
+    assert preview.run(verb="refresh").returncode == 3
+    preview.assert_read_only(before)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory"])
+def test_refresh_refuses_unsafe_previous_copy(stale: Preview, kind: str) -> None:
+    previous = stale.node.installed_app.with_suffix(".py.previous")
+    if kind == "symlink":
+        previous.symlink_to(stale.node.env_file)
+    else:
+        previous.mkdir()
+    before = stale.snapshot()
+    assert stale.run(verb="refresh").returncode == 3
+    stale.assert_read_only(before)
+
+
+def test_refresh_recovers_manually_from_previous_copy(stale: Preview) -> None:
+    node = stale.node
+    previous = node.installed_app.with_suffix(".py.previous")
+    assert stale.run(verb="refresh").returncode == 0
+    old = hashlib.sha256(STALE).hexdigest()
+    result = stale.run(old, verb="refresh", DASHBOARD_RELEASE_APP=str(previous))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert node.installed_app.read_bytes() == STALE
+    assert previous.read_bytes() == stale.approved.read_bytes()
+    _assert_live_and_isolated(node, 2)
+    original = stale.root / "original.py"
+    original.write_bytes(STALE)
+    node.verify(0, "verified current", DASHBOARD_RELEASE_APP=str(original))
+
+
+@pytest.mark.parametrize("failure", ["restart", "stale-process", "missing-route"])
+def test_refresh_restores_previous_handler_on_restart_and_postcheck_failure(
+        stale: Preview, app: Listener, failure: str) -> None:
+    node = stale.node
+    if failure == "restart":
+        (node.units.dir / f"fail-once.restart.{HTTP_UNIT}").touch()
+    elif failure == "stale-process":
+        (node.units.dir / f"freeze-start-once.{HTTP_UNIT}").touch()
+    else:
+        app.status = 404
+        node.write_env(app.server_port, DASHBOARD_DB_PATH="/SENTINEL", DASHBOARD_FACTORY_DIR="/factory")
+        (node.lib_dir / "release-pin").write_text(f"sha256={stale.digest}\n")
+    before = _surroundings(stale)
+    old = _sha12(node.installed_app)
+    permissions = _permissions(node.installed_app)
+    result = stale.run(verb="refresh")
+    assert result.returncode == 1, result.stdout + result.stderr
+    step = "restart" if failure == "restart" else "postcheck"
+    assert f"refresh failed at {step}:" in result.stderr
+    assert f"restored previous handler {old}; HTTP service live" in result.stderr
+    assert "SENTINEL" not in result.stdout + result.stderr
+    assert node.installed_app.read_bytes() == STALE
+    assert _permissions(node.installed_app) == permissions
+    assert _surroundings(stale) == before
+    _assert_live_and_isolated(node, 2)
+    previous = node.installed_app.with_suffix(".py.previous")
+    assert previous.read_bytes() == STALE
+    meta = stale.root / "old-pin"
+    meta.write_text(f"sha256={hashlib.sha256(STALE).hexdigest()}\n")
+    node.verify(0, "verified current", DASHBOARD_RELEASE_APP=str(previous),
+                DASHBOARD_RELEASE_PIN_FILE=str(meta))

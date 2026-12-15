@@ -28,6 +28,18 @@ and [the dispatcher](../lib/dispatch/qa.py) for the current contract. A process
 health check establishes liveness only. A diagnostic threshold grants no authority
 to cancel or retry work.
 
+## Refresh a live dashboard handler
+
+For explicitly authorized maintenance, a host administrator can run
+[`dashboard-http-service.sh`](../deploy/dashboard-http-service.sh) with
+`refresh-preview <sha256>` to check an approved build, then `refresh <sha256>`
+to replace the handler and restart only the HTTP unit. A verified current
+build needs no restart. The command saves the prior handler as
+`factory-dashboard-http.py.previous` beside the installed file and attempts
+to restore it if restart or verification fails. Exit 6 means recovery failed.
+The [service tests](../tests/test_dashboard_http_service.py) exercise both
+automatic recovery and a new refresh using an approved previous copy.
+
 ## Hand off without losing evidence
 
 The coordinator maintains intent, comparisons and decisions. A host operator
