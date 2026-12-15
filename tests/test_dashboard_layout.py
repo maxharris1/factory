@@ -423,10 +423,8 @@ def test_ticket_page_shows_the_path_and_current_state(tmp_path: Path) -> None:
     journey = _journey(article)
     assert re.findall(r'data-state="([^"]+)"', journey) == ["intake", "building", "review", "fixing", "review"]
     assert re.findall(r'data-state="([^"]+)" [^>]*aria-pressed="true"', journey) == ["review"]
-    now = re.search(r'<li class="st-row now review".*?</li>', article, re.S)
-    assert now and "review · now" in _text(now.group(0)), article
     text = _text(article)
-    assert "round 2 of 3" in text
+    assert "Review, round 2 of 3" in text
     assert "33m 2" in text  # time in state, ticking from 33m 20s
     assert "intake → building → review → fixing → review" in article
     assert "codex" in text and "cleffy#40" in text
