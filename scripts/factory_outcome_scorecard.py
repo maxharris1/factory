@@ -1,3 +1,21 @@
+r"""Weekly factory outcome scorecard from a frozen orch snapshot.
+
+Input: the poller's weekly copy, ~/.local/share/factory/backup/weekly/orch-<Monday>.db,
+taken on its first cycle each week in America/New_York. Keep every bound at
+or before the copy was taken:
+
+  python3 scripts/factory_outcome_scorecard.py \
+    --db ~/.local/share/factory/backup/weekly/orch-2026-12-14.db \
+    --since 2026-12-07T00:00:00Z --until 2026-12-14T00:00:00Z \
+    --cutoff 2026-12-14T00:00:00Z --format text
+
+Gunzip a .db.gz copy first. The run opens the file read-only and immutable,
+sends no messages and needs no orch database or credentials, so the same file
+and arguments give the same bytes. Activity after the copy reaches only later
+weekly copies. The source sha256 and ledger_sha256 in the output identify the
+input and the report.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -1372,7 +1390,7 @@ def render_text(ledger: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Report factory delivery, rework and usage from a standalone snapshot.")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--project", action="append")
     parser.add_argument("--since")

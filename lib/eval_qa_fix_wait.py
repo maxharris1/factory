@@ -28,6 +28,16 @@ the observed push shifted by the time the dispatch moved; with no next head
 seen, its supersession is unknown. Duplicated cost is recorded lane time after
 the moved dispatch, and run wall-clock is a separate estimate for runs without
 complete lane times.
+
+Controls (#5759) replay four known-answer reviews through the same partition
+and what-if: no free slot, simultaneous events, a late product FAIL and a clean
+lane retry. The recommendation for a prospective test is withheld while a
+control fails, a fix recipient has no slot count, fewer than MIN_INCLUDED
+joined reviews carry a QA outcome (PASS, PARTIAL or FAIL), or those fall under
+MIN_COVERAGE of the reviews that could have joined; the reasons count joined
+reviews with no outcome. It names the shortest wait whose lower bound recovers
+time and whose upper bound has no delayed finding at all, and is withheld when
+only unknown time would be recovered.
 """
 
 from __future__ import annotations
@@ -45,11 +55,15 @@ from lib.dispatch.constants import REVISE_ROUND_STATES
 from lib.handoff import matching_head
 
 FIX_OUTCOMES = frozenset({"queued-review-fix", "answered-fix"})
+QA_OUTCOMES = frozenset({"PASS", "PARTIAL", "FAIL"})
 REJECTED = ("duplicate-", "stale-")
 STATUSES = ("joined", "no-qa", "undispatched", "unfinished-qa", "later-head",
             "not-eligible", "unaccepted", "stale-verdict", "duplicate")
 WAITS = (5, 10, 20)
 SMALL_SAMPLE = 10
+MIN_INCLUDED = 5
+MIN_COVERAGE = 0.8
+COVERED = ("joined", "undispatched", "unfinished-qa", "later-head")
 BOUNDS = {"lower": frozenset({"qa_only"}), "upper": frozenset({"qa_only", "unknown"})}
 _TABLES = ("verdict_heads", "handled_comments", "handled_times", "review_events",
            "qa_runs", "qa_lanes", "jobs", "job_events")
@@ -467,12 +481,84 @@ def what_if(cases: Iterable[tuple[Review, dict | None, str | None]]) -> dict[str
     joined = [(review, times) for review, times, _ in cases if review.status == "joined"]
     return {
         "sample": {"reviews": len(cases), "included": len(joined), "small": len(joined) < SMALL_SAMPLE,
+                   "results": sum(any(run.result in QA_OUTCOMES for run in review.qa_runs) for review, _ in joined),
                    "excluded": dict(sorted(excluded.items())),
                    "held": dict(sorted(Counter(held for _, _, held in cases if held).items()))},
         "unchanged": _scenario((review, times["unchanged"]) for review, times in joined),
         **{f"{wait}m": {bound: _scenario((review, times[f"{wait}m"][bound]) for review, times in joined)
                         for bound in BOUNDS} for wait in WAITS},
     }
+
+
+def _control(finish: float, result: str, fix_at: float, lane_retries: int = 0) -> Review:
+    head = "c" * 40
+    run = QaRun("qa", head, 1, 1, -100.0, finish, result, None, lane_retries)
+    return Review("control", "1", head, "revise", 0.0, 0.0, "queued-review-fix", "joined", (run,),
+                  (FixJob("fix", head, 1, 1, fix_at, None, 0, "builder"),), (), ())
+
+
+def _observe(review: Review, workers: list[Interval]) -> dict[str, object]:
+    report = what_if([(review, dispatches(review, workers, [], 1, math.inf, None), None)])
+    scenarios = {"unchanged": report["unchanged"], **{f"{wait}m": report[f"{wait}m"]["lower"] for wait in WAITS}}
+    tally = counts([review])
+    return {"partition": _seconds([partition(review, workers, (), 1, math.inf)]),
+            **{key: tally[key] for key in ("qa_runs", "qa_restarts", "lane_retries")},
+            **{key: {name: scenario[key] for name, scenario in scenarios.items()}
+               for key in ("recovered_seconds", "delayed_findings", "credited_results")}}
+
+
+def controls() -> dict[str, dict[str, object]]:
+    def seconds(**kinds: float) -> dict[str, float]:
+        return {"overlap": sum(kinds.values()), "unknown": 0.0, "other_blocker": 0.0,
+                "no_capacity": 0.0, "qa_only": 0.0, **kinds}
+
+    def waits(unchanged: float, *values: float) -> dict[str, float]:
+        return {"unchanged": unchanged, **{f"{wait}m": value for wait, value in zip(WAITS, values)}}
+
+    cases = {
+        "no-slot": (_control(1200, "PASS", 1200), [Interval(-100, 1200, "busy")], {
+            "partition": seconds(no_capacity=1200), "recovered_seconds": waits(0, 0, 0, 0)}),
+        "simultaneous": (_control(0, "PASS", 0), [], {
+            "partition": seconds(), "recovered_seconds": waits(0, 0, 0, 0), "credited_results": waits(1, 1, 1, 1)}),
+        "late-defect": (_control(900, "FAIL", 900), [], {
+            "recovered_seconds": waits(0, 600, 300, 0), "delayed_findings": waits(0, 1, 1, 0)}),
+        "clean-retry": (_control(900, "PASS", 900, lane_retries=1), [], {
+            "qa_runs": 1, "qa_restarts": 0, "lane_retries": 1, "delayed_findings": waits(0, 0, 0, 0)}),
+    }
+    results = {}
+    for name, (review, workers, expected) in cases.items():
+        observed = _observe(review, workers)
+        observed = {key: observed[key] for key in expected}
+        results[name] = {"passed": observed == expected, "expected": expected, "observed": observed}
+    return results
+
+
+def recommend(statuses: Mapping[str, int], report: Mapping, checks: Mapping[str, Mapping],
+              missing_slots: Iterable[str]) -> dict[str, object]:
+    joined, included = statuses["joined"], report["sample"]["results"]
+    eligible = sum(statuses[status] for status in COVERED)
+    reasons = [f"control-failed:{name}" for name, check in checks.items() if not check["passed"]]
+    reasons += [f"missing-slots:{harness}" for harness in missing_slots]
+    short = []
+    if included < MIN_INCLUDED:
+        short.append(f"sample:{included}<{MIN_INCLUDED}")
+    if included < MIN_COVERAGE * eligible:
+        short.append(f"coverage:{included}/{eligible}")
+    if short and joined > included:
+        short.append(f"no-result:{joined - included}")
+    if reasons := reasons + short:
+        return {"decision": "withheld", "reasons": reasons}
+    scenarios = [(wait, report[f"{wait}m"]) for wait in WAITS]
+    for wait, bounds in scenarios:
+        if bounds["lower"]["recovered_seconds"] > 0 and bounds["upper"]["delayed_findings"] == 0:
+            return {"decision": "warranted", "reasons": [], "wait_minutes": wait, "reviews": joined,
+                    "recovered_minutes_per_review": {
+                        bound: bounds[bound]["recovered_seconds"] / 60 / joined for bound in BOUNDS}}
+    if any(bounds["lower"]["recovered_seconds"] > 0 for _, bounds in scenarios):
+        return {"decision": "not-warranted", "reasons": ["delayed-findings"]}
+    if any(bounds["upper"]["recovered_seconds"] > 0 for _, bounds in scenarios):
+        return {"decision": "withheld", "reasons": ["unknown-time"]}
+    return {"decision": "not-warranted", "reasons": ["no-qa-only-time"]}
 
 
 def _approvals(connection: sqlite3.Connection, project: str, stop: float) -> dict[str, list[float]]:
@@ -514,5 +600,8 @@ def collect(db: Path, project: str, since: str | None = None, until: str | None 
             times = dispatches(review, busy, blocked, slots.get(recipient), stop, held)
         cases.append((review, times, held))
         rows.append({**asdict(review), "partition": _seconds([spans]), "held": held, "dispatch": times})
-    return {"project": slug, "since": since, "until": until, "counts": counts(reviews),
-            "partition": _seconds(by_work.values()), "what_if": what_if(cases), "reviews": rows}
+    tally, report, checks = counts(reviews), what_if(cases), controls()
+    missing = sorted({review.fix_jobs[0].recipient for review in reviews if review.status == "joined"} - set(slots))
+    return {"project": slug, "since": since, "until": until, "counts": tally,
+            "partition": _seconds(by_work.values()), "what_if": report, "controls": checks,
+            "recommendation": recommend(tally["statuses"], report, checks, missing), "reviews": rows}
