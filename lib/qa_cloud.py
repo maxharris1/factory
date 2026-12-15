@@ -31,10 +31,10 @@ from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
 from typing import IO, Literal, Protocol, get_args
 
-from lib import attention, device_pool, job_detail, lane_limit, live_settings, qa_exploration, telemetry
+from lib import attention, device_pool, job_detail, lane_limit, live_settings, qa_capabilities as caps, qa_exploration, telemetry
 from lib.browser_stream import FrameStore
 from lib.brief.qa import (
-    AFTER_SCREENSHOT, PASS_OUTPUT, SCENARIO_MARKER_CAP, LaneFacts, Scenario, pack_ids, render_qa_brief,
+    AFTER_SCREENSHOT, PASS_OUTPUT, SCENARIO_MARKER_CAP, LaneFacts, PostBoot, Scenario, pack_ids, render_qa_brief,
 )
 from lib.dispatch.constants import ORCHESTRATOR
 from lib.dispatch.qa import record_runner_moved, record_stale
@@ -46,7 +46,7 @@ from lib.machines_yml import MachinesConfig, load_machines_yml, orch_host
 from lib.orch_yml import QaStorage
 from lib.queue import QA_RECIPIENT, Job, SQLiteJobQueue, claim_order, job_from_row
 from lib.qa_audit import AskedScenario, Gap, GapKind, LaneEvidence, audit, canonical_path
-from lib.qa_env_manifest import EnvironmentManifest, scope_for_lane
+from lib.qa_env_manifest import EnvironmentManifest, scope_for_lane, valid_scratch_path
 from lib.qa_evidence import (
     CLOSED_STATES, MANIFEST_NAME, EvidenceRefused, PendingBundle, collect, lane_dir, record_evidence_dir, recycle,
     run_dir, stored, verdict_checkpoint,
@@ -81,6 +81,9 @@ BUCKET_BACKOFF_SECONDS = 900
 BUCKET_DELETES_PER_TICK = 20
 DEFAULT_MAX_CLOUD_LANES = 10
 LOCAL_DOCKER_RUNNER = "local-docker"
+_POST_BOOT_RUNNERS = frozenset({"claude-cloud", "cursor-cloud"})
+_MEASUREMENT_RECORD = "exploration/measurement.json"
+_RECEIPT_CAPABILITIES = frozenset({caps.APP_SERVICES, caps.FIXTURES, caps.DATASTORE, caps.BROWSER, caps.ARTIFACTS})
 _LOCAL_DOCKER_TELEMETRY_COMMAND = ("claude", "-p", "--output-format", "stream-json", "--verbose")
 TELEMETRY_FINISH_TIMEOUT = 0.5
 TELEMETRY_POLL_TIMEOUT = 0.2
@@ -1706,8 +1709,56 @@ class QaWorker:
         )
         return scenarios, manifest, offer
 
+    def _post_boot_eligible(
+        self,
+        plan: RunPlan,
+        row: LaneRow,
+        runner: str,
+        config: qa_exploration.Config | None,
+        scenarios: tuple[Scenario, ...],
+    ) -> bool:
+        return (
+            self.environment_manifest is None
+            and config is not None
+            and plan.qa.exploration is not None
+            and row.kind == "head"
+            and row.attempt == 1
+            and bool(plan.qa.fixtures_load and plan.qa.fixtures_load.strip())
+            and runner in _POST_BOOT_RUNNERS
+            and bool(qa_exploration.offered_probes(config, scenarios, lane=row.lane_id, attempt=row.attempt))
+        )
+
+    def _post_boot(
+        self,
+        plan: RunPlan,
+        row: LaneRow,
+        runner: str,
+        config: qa_exploration.Config | None,
+        scenarios: tuple[Scenario, ...],
+    ) -> PostBoot | None:
+        if not self._post_boot_eligible(plan, row, runner, config, scenarios):
+            return None
+        assert config is not None
+        request = json.dumps({
+            "kind": row.kind,
+            "exploration": plan.detail.exploration,
+            "live": [plan.detail.live[item] for item in row.scenarios],
+        })
+        return PostBoot(
+            revision=plan.detail.head,
+            run_id=row.run_id,
+            lane_id=row.lane_id,
+            lane_no=row.lane_no,
+            attempt=row.attempt,
+            runner=runner,
+            deadline_epoch=self.queue.now() + plan.qa.timeout_minutes * 60,
+            timeout_minutes=min(config.minutes + 1, plan.qa.timeout_minutes),
+            request=request,
+        )
+
     def _lane(self, plan: RunPlan, row: LaneRow, runner: str) -> tuple[Lane, LaneLinks]:
-        scenarios, manifest, offer = self._lane_inputs(plan, row, runner, qa_exploration.config(plan.detail.exploration))
+        exploration = qa_exploration.config(plan.detail.exploration)
+        scenarios, manifest, offer = self._lane_inputs(plan, row, runner, exploration)
         links = links_for_lane(
             row.run_id, row.lane_no, pack_ids(scenarios), plan.qa.timeout_minutes * 60,
             storage=self.storage(plan.repo), repo=plan.repo,
@@ -1729,6 +1780,7 @@ class QaWorker:
             design_refs=plan.detail.design_refs,
             environment_manifest=manifest.lane_view() if manifest is not None else None,
             knowledge=plan.detail.knowledge,
+            post_boot=self._post_boot(plan, row, runner, exploration, scenarios),
         )
         config = next(item for item in plan.qa.runners if item.name == runner)
         brief = render_qa_brief(facts, runner)
@@ -2144,18 +2196,58 @@ class QaWorker:
             connection.commit()
         self._log_stall(row)
 
+    def _post_boot_record(
+        self,
+        plan: RunPlan,
+        row: LaneRow,
+        config: qa_exploration.Config,
+        scenarios: tuple[Scenario, ...],
+    ) -> qa_exploration.Exploration | qa_exploration.Refused:
+        folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
+        data = _read_measurement(folder)
+        if data is None:
+            return qa_exploration.Refused("no post-boot receipt")
+        offer_status = data.get("offer")
+        if not isinstance(offer_status, str) or not offer_status.strip():
+            return qa_exploration.Refused("no post-boot receipt")
+        receipt = data.get("receipt")
+        if receipt is not None:
+            if not isinstance(receipt, Mapping) or not isinstance(receipt.get("binding"), Mapping):
+                return qa_exploration.Refused("no post-boot receipt")
+            stale = _stale_binding_fields(receipt["binding"], row)
+            if stale:
+                return qa_exploration.Refused(f"stale measurement ({', '.join(stale)})")
+        if offer_status != "offered":
+            reason = " ".join(qa_exploration._clean(offer_status).split())[:240]
+            return qa_exploration.Refused(f"declined: {reason}")
+        if not isinstance(receipt, Mapping):
+            return qa_exploration.Refused("no post-boot receipt")
+        manifest = _manifest_from_receipt(receipt, row)
+        if manifest is None:
+            return qa_exploration.Refused("no post-boot receipt")
+        offer = qa_exploration.offer(config, scenarios, manifest, plan.qa, kind=row.kind, attempt=row.attempt)
+        if not isinstance(offer, qa_exploration.Offer):
+            return qa_exploration.Refused(f"declined: {offer.reason}")
+        return qa_exploration.read(folder, offer, run_id=row.run_id, lane=row.lane_no, commit=row.commit)
+
     def _exploration_blocks(self, plan: RunPlan, rows: Sequence[LaneRow]) -> tuple[str, ...]:
         config = qa_exploration.config(plan.detail.exploration)
-        if config is None or self.environment_manifest is None:
+        if config is None:
             return ()
         blocks = []
         for row in head_lanes(rows):
             try:
-                _, _, offer = self._lane_inputs(plan, row, row.runner, config)
-                if not isinstance(offer, qa_exploration.Offer):
-                    continue
-                folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
-                record = qa_exploration.read(folder, offer, run_id=row.run_id, lane=row.lane_no, commit=row.commit)
+                if self.environment_manifest is not None:
+                    _, _, offer = self._lane_inputs(plan, row, row.runner, config)
+                    if not isinstance(offer, qa_exploration.Offer):
+                        continue
+                    folder = lane_dir(plan.evidence_root, plan.repo, plan.ticket, row.run_id, row.lane_no)
+                    record = qa_exploration.read(folder, offer, run_id=row.run_id, lane=row.lane_no, commit=row.commit)
+                else:
+                    scenarios = tuple(_scenario(plan.detail.live[item]) for item in row.scenarios)
+                    if not self._post_boot_eligible(plan, row, row.runner, config, scenarios):
+                        continue
+                    record = self._post_boot_record(plan, row, config, scenarios)
                 blocks.append(qa_exploration.render(record, lane=row.lane_no))
             except Exception as exc:
                 self.log(f"qa exploration {row.run_id} lane {row.lane_no}: {type(exc).__name__}")
@@ -2795,6 +2887,83 @@ def _upsert_lane_telemetry(
             max(0.0, now - row.started_at), replay.seq, str(replay.log.path.parent.absolute()), row.job_id,
             activity, 1 if browser else None,
         ),
+    )
+
+
+def _read_measurement(folder: Path) -> Mapping[str, object] | None:
+    exploration_dir = folder / "exploration"
+    path = folder / _MEASUREMENT_RECORD
+    if exploration_dir.is_symlink() or path.is_symlink() or not path.is_file():
+        return None
+    try:
+        if path.stat().st_size > qa_exploration.RECORD_CAP:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, Mapping) else None
+
+
+def _stale_binding_fields(binding: Mapping[str, object], row: LaneRow) -> tuple[str, ...]:
+    expected = (
+        ("revision", row.commit),
+        ("run_id", row.run_id),
+        ("lane", row.lane_id),
+        ("attempt", row.attempt),
+        ("runner", row.runner),
+        ("origin", "dispatched"),
+    )
+    changed = [
+        name for name, want in expected
+        if type(binding.get(name)) is not type(want) or binding.get(name) != want
+    ]
+    owner = binding.get("owner")
+    owner_ok = (
+        isinstance(owner, Mapping)
+        and type(owner.get("pid")) is int and owner["pid"] >= 1
+        and type(owner.get("started")) is int and owner["started"] >= 0
+        and valid_scratch_path(owner.get("root"), row.lane_id)
+    )
+    if not owner_ok:
+        changed.append("owner")
+    return tuple(changed)
+
+
+def _manifest_from_receipt(receipt: Mapping[str, object], row: LaneRow) -> EnvironmentManifest | None:
+    raw_caps = receipt.get("capabilities")
+    raw_manifest = receipt.get("manifest")
+    if not isinstance(raw_caps, Mapping) or not isinstance(raw_manifest, Mapping):
+        return None
+    if (
+        raw_manifest.get("runner") != row.runner
+        or raw_manifest.get("lane") != row.lane_id
+        or raw_manifest.get("run_id") != row.run_id
+        or raw_manifest.get("origin") != "dispatched"
+        or type(raw_manifest.get("complete")) is not bool
+    ):
+        return None
+    capabilities: list[caps.Capability] = []
+    statuses: dict[str, str] = {}
+    for name, entry in raw_caps.items():
+        if not isinstance(name, str) or not isinstance(entry, Mapping):
+            return None
+        status = entry.get("status")
+        if type(status) is not str or status not in (caps.MEASURED, caps.INAPPLICABLE):
+            return None
+        capabilities.append(caps.Capability(name, status))
+        statuses[name] = status
+    if set(statuses) != _RECEIPT_CAPABILITIES or raw_manifest.get("capabilities") != statuses:
+        return None
+    return EnvironmentManifest(
+        runner=row.runner,
+        lane=row.lane_id,
+        run_id=row.run_id,
+        capabilities=tuple(capabilities),
+        optional=(),
+        untestable=(),
+        complete=raw_manifest["complete"],
+        diagnostics=(),
+        origin="dispatched",
     )
 
 
