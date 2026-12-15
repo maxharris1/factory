@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 from contextlib import closing
 from dataclasses import replace
 from functools import partial
@@ -13,6 +14,7 @@ from types import MappingProxyType
 
 import pytest
 
+from lib.commands import common
 from lib.commands.knowledge import (
     CallerAuth,
     ClaimInspection,
@@ -2290,3 +2292,192 @@ def test_policy_edits_leave_bot_trust_and_workflow_tables_untouched(tmp_path: Pa
         dict(config.trusted_linear_users),
         config.approver_linear_users,
     ) == trust_before
+
+
+_CLI_ORCH = """\
+poll_seconds: 30
+projects:
+  - repo: acme/web
+  - repo: other/web
+    grok_bot: custom-bot
+trusted_logins:
+  maxharris1: [grok-bot]
+  driver-user: [custom-bot]
+  plain-user: [not-a-bot]
+"""
+_FOREIGN_STATEMENT = "Other project's restricted rollout secret."
+
+
+def _cli_setup(tmp_path: Path, *claims: KnowledgeClaim) -> tuple[list[str], Path]:
+    orch = tmp_path / "orch.yml"
+    orch.write_text(_CLI_ORCH, encoding="utf-8")
+    foreign = _claim(
+        "foreign", ClaimScope.for_project(default_project_id("other/web")), statement=_FOREIGN_STATEMENT
+    )
+    store = _store(tmp_path, foreign, *claims)
+    return ["--orch", str(orch), "--db", str(store.path)], store.path
+
+
+def _cli(capsys, *argv: str) -> tuple[int, str, str]:
+    from lib.cli import main
+
+    code = main(["knowledge", "inspect", *argv])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def test_cli_inspect_explains_why_current(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    scope = ClaimScope.for_project(web)
+    current = _claim("c3", scope, claim_key="policy.gate", statement="Rule v3.", supersedes=(claim_id("c2"),))
+    setup, db = _cli_setup(
+        tmp_path,
+        _claim("c2", scope, claim_key="policy.gate", statement="Rule v2."),
+        current,
+        _claim(
+            "low", scope, claim_key="policy.gate", statement="Outranked.", authority=ClaimAuthority.VERIFIED_FACT,
+            source=ClaimSource(kind="test_proof", actor="gemini-bot", ref="test:1", recorded_at=T0),
+        ),
+    )
+    before = db.read_bytes()
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup]
+
+    code, out, err = _cli(capsys, *base, "--json")
+    assert (code, err) == (0, "")
+    payload = json.loads(out)
+    assert (payload["ok"], payload["command"], payload["project_id"], payload["repo"]) == (
+        True, "inspect", web, "acme/web"
+    )
+    (item,) = payload["claims"]
+    assert (item["claim_id"], item["status"], item["withheld_reason"]) == ("c3", "current", None)
+    assert item["fingerprint"] == claim_fingerprint(current)
+    assert item["claim"]["statement"] == "Rule v3."
+    assert item["protected_reasons"] == ["approved-doc", "approved-intent", "protected-key:policy."]
+    why = item["why_current"]
+    assert why["scope_match"] == "permitted-project"
+    assert (why["authority"], why["authority_rank"]) == ("approved_intent", ClaimAuthority.APPROVED_INTENT.rank)
+    assert (why["supersedes"], why["overridden_claim_ids"], why["conflicts"]) == (["c2"], ["low"], [])
+    assert (why["freshness"], why["expires_at"]) == ("no-expiry", None)
+    assert why["revision_anchor"] == "main@abcdef1234567 (v1)"
+    assert "supersedes 1; overrides 1" in why["summary"]
+
+    code, out, err = _cli(capsys, *base)
+    assert (code, err) == (0, "")
+    assert out.splitlines()[:2] == ["c3  current  policy.gate  approved_intent v1", "  statement: Rule v3."]
+    assert f"  why: {why['summary']}" in out
+    assert "  source: approved_doc by maxharris1 (ref:c3)" in out
+    assert "  protected: approved-doc, approved-intent, protected-key:policy." in out
+    assert f"  fingerprint: {claim_fingerprint(current)}" in out
+
+    code, out, _ = _cli(capsys, *base, "--claim-key", "fact.none")
+    assert (code, out) == (0, f"no claims in scope for {web}\n")
+    assert db.read_bytes() == before
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["knowledge.sqlite", "orch.yml"]
+
+
+def test_cli_inspect_shows_correction_and_stale_token_is_refused(tmp_path: Path, capsys):
+    web = default_project_id("acme/web")
+    prior = _claim("policy", ClaimScope.for_project(web), statement="Ship on green CI.")
+    setup, db = _cli_setup(tmp_path, prior)
+    base = ["--caller", "maxharris1", "--repo", "acme/web", *setup, "--json"]
+
+    _code, out, _ = _cli(capsys, *base)
+    (token,) = json.loads(out)["claims"]
+    scoped = build_scoped_query(common._runtime_config(tmp_path / "orch.yml"), caller="maxharris1", repo="acme/web")
+    edit = {
+        "claim_id": token["claim_id"],
+        "expected_fingerprint": token["fingerprint"],
+        "expected_version": token["claim"]["revision"]["version"],
+        "statement": "Ship after human review.",
+        "reason": "Risk policy changed.",
+        "ref": "issue:42",
+        "base_revision": "abcdef1234567",
+    }
+    record = supersede_knowledge(scoped, KnowledgeStore(db), **edit).record
+
+    code, out, _ = _cli(capsys, *base, "--include", "superseded")
+    assert code == 0
+    history, current = sorted(json.loads(out)["claims"], key=lambda item: item["status"] == "current")
+    assert (current["claim_id"], current["status"]) == (record.claim_id, "current")
+    assert current["claim"]["revision"]["version"] == 2
+    assert current["claim"]["statement"] == "Ship after human review."
+    assert (current["claim"]["source"]["actor"], current["claim"]["source"]["ref"]) == ("maxharris1", "issue:42")
+    (evidence,) = current["claim"]["evidence"]
+    assert evidence["summary"].startswith("Prior: Ship on green CI. | Reason: Risk policy changed.")
+    assert evidence["digest"] == f"sha256:{token['fingerprint']}"
+    assert current["why_current"]["supersedes"] == ["policy"]
+    assert (history["claim_id"], history["withheld_reason"]) == ("policy", "superseded")
+    assert history["related_claim_ids"] == [record.claim_id]
+
+    _code, out, _ = _cli(capsys, *base[:-1], "--include", "superseded")
+    assert "  evidence: Prior: Ship on green CI. | Reason: Risk policy changed." in out
+    assert "  source: human_decision by maxharris1 (issue:42)" in out
+    assert "  why: withheld (superseded):" in out
+
+    _refused("stale-edit", supersede_knowledge, scoped, KnowledgeStore(db), **edit)
+
+
+@pytest.mark.parametrize(
+    ("args", "code"),
+    [
+        (["--caller", "maxharris1", "--repo", "stranger/app"], "foreign-project"),
+        (["--caller", "maxharris1", "--project", "repo:nobody:nothing"], "foreign-project"),
+        (["--caller", "stranger", "--repo", "acme/web"], "untrusted-caller"),
+        (["--caller", "plain-user", "--role", "driver", "--repo", "acme/web"], "untrusted-caller"),
+        (["--caller", "maxharris1", "--repo", "acme/web", "--owner", "someone-else"], "foreign-owner"),
+    ],
+)
+def test_cli_inspect_refusals_are_structured_and_leak_nothing(tmp_path: Path, capsys, args, code):
+    setup, _db = _cli_setup(tmp_path, _claim("mine", ClaimScope.for_project(default_project_id("acme/web"))))
+
+    status, out, err = _cli(capsys, *args, *setup, "--json")
+    assert (status, err) == (1, "")
+    refusal = json.loads(out)
+    assert (refusal["ok"], refusal["command"], refusal["error"]["code"]) == (False, "inspect", code)
+    assert set(refusal) == {"ok", "command", "error"}
+
+    status, human_out, human_err = _cli(capsys, *args, *setup)
+    assert (status, human_out) == (1, "")
+    assert human_err == f"orch knowledge inspect: refused ({code}): {refusal['error']['message']}\n"
+    for text in (out, human_err):
+        assert _FOREIGN_STATEMENT not in text and "Restricted fact mine" not in text
+
+
+def test_cli_inspect_never_shows_foreign_claims(tmp_path: Path, capsys):
+    setup, _db = _cli_setup(tmp_path, _claim("mine", ClaimScope.for_project(default_project_id("acme/web"))))
+    includes = [arg for name in ("superseded", "expired", "conflicting", "overridden", "revoked")
+                for arg in ("--include", name)]
+    base = ["--caller", "maxharris1", "--repo", "acme/web", "--include-global", *includes, *setup]
+
+    code, out, _ = _cli(capsys, *base, "--json")
+    assert code == 0
+    assert [item["claim_id"] for item in json.loads(out)["claims"]] == ["mine"]
+    code, human, _ = _cli(capsys, *base)
+    assert code == 0
+    for text in (out, human):
+        assert _FOREIGN_STATEMENT not in text and "foreign" not in text
+
+
+def test_cli_knowledge_usage_and_setup_errors(tmp_path: Path, capsys, monkeypatch):
+    from lib.cli import USAGE, main
+
+    assert "  knowledge        " in USAGE and "knowledge inspect --caller ID" in USAGE
+    assert main(["knowledge"]) == 2
+    setup, _db = _cli_setup(tmp_path)
+    orch_args = setup[:2]
+
+    monkeypatch.delenv("ORCH_DB", raising=False)
+    code, out, err = _cli(capsys, "--caller", "maxharris1", "--repo", "acme/web", *orch_args)
+    assert (code, out) == (2, "")
+    assert "pass --db or set ORCH_DB" in err
+
+    missing = tmp_path / "missing.sqlite"
+    code, out, _ = _cli(capsys, "--caller", "maxharris1", "--repo", "acme/web", *orch_args, "--db", str(missing), "--json")
+    assert code == 1
+    assert json.loads(out)["error"]["code"] == "store-unavailable"
+    assert not missing.exists()
+
+    bad = tmp_path / "bad.yml"
+    bad.write_text("projects: nope\n", encoding="utf-8")
+    code, _, _ = _cli(capsys, "--caller", "maxharris1", "--repo", "acme/web", "--orch", str(bad), "--db", str(missing))
+    assert code == 2

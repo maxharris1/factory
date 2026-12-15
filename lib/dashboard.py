@@ -124,6 +124,10 @@ else stale.
 project from the ci_pool_reads table: the poller's last pool read, and
 the redacted error text when it failed.
 
+Merge queue: each member in `tickets` carries `merge_queue` with its position
+and size within the repo, age since approval, latest CI and base observations,
+reason and wait duration. The position is independent of dashboard filters.
+
 CI attention (#955): `ci_attention` is {base_red, stale}: base_red counts
 the open tickets whose red CI is held because the PR base fails the same
 check, stale the open tickets flagged needs-attention `ci-stale`.
@@ -365,6 +369,7 @@ from lib.dashboard_flow import (
 from lib.dashboard_telemetry import attach as attach_telemetry
 from lib.dashboard_telemetry import _maybe_count, read_telemetry, summaries, ticket_totals
 from lib.dashboard_usage import read_usage
+from lib import merge_queue_status
 from lib.dispatch.constants import (
     CI_BASE_RED,
     CI_INFRA_BLOCKED_REASON,
@@ -3169,6 +3174,11 @@ def _read_db(
                         **waiting,
                     }
                 )
+        updates = {
+            (repo.casefold(), ticket_id): job for job, repo, ticket_id in active
+            if job["action"] == "update-from-main"
+        }
+        merge_queue_status.attach(connection, tables, state_columns, ticket_rows, updates, now)
         _visual_qa_for_holds(connection, tables, ticket_rows, wait_facts)
         _open_questions_for_tickets(connection, tables, ticket_rows)
     qa_runs = _qa_runs(connection, now, tables, ticket_info, qa_job_rows)

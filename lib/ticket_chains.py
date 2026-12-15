@@ -114,6 +114,10 @@ def _done_days_ago(state: str, row: Mapping[str, Any] | None, now_date: date | N
     return max(0, (now_date - shipped_date).days)
 
 
+def _issue_number(issue: str) -> tuple[int, str]:
+    return (int(issue) if issue.isdigit() else 0, issue)
+
+
 def _split_parent_of(item: Mapping[str, Any] | None) -> str | None:
     if item is None:
         return None
@@ -124,9 +128,30 @@ def _split_parent_of(item: Mapping[str, Any] | None) -> str | None:
     return cleaned or None
 
 
+def _top_of(join_key: tuple[str, str], parents: Mapping[tuple[str, str], str]) -> tuple[str, str]:
+    seen = {join_key}
+    while (parent := parents.get(join_key)) is not None:
+        nxt = (join_key[0], parent)
+        if nxt in seen:
+            break
+        seen.add(nxt)
+        join_key = nxt
+    return join_key
+
+
+def _rolled_up_state(states: list[str]) -> str:
+    if all(state == "done" for state in states):
+        return "done"
+    for state in ("needs-you", "progress"):
+        if state in states:
+            return state
+    return "waiting"
+
+
 def tree_tickets(
     items: Iterable[Mapping[str, Any]],
     rows: Iterable[Mapping[str, Any]],
+    filings: Iterable[Mapping[str, Any]],
     *,
     now: float | int | datetime,
 ) -> list[dict[str, Any]]:
@@ -140,8 +165,11 @@ def tree_tickets(
 
     rows_by_id: dict[tuple[str, str], Mapping[str, Any]] = {}
     rows_for_id: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    issue_of_ticket_id: dict[tuple[str, str], str] = {}
     for row in rows:
-        join_key = (str(row["repo"]).casefold(), _row_issue(row))
+        repo_cf = str(row["repo"]).casefold()
+        join_key = (repo_cf, _row_issue(row))
+        issue_of_ticket_id[(repo_cf, str(row["ticket_id"]).strip().removeprefix("#"))] = join_key[1]
         rows_for_id.setdefault(join_key, []).append(row)
         existing = rows_by_id.get(join_key)
         if existing is None:
@@ -151,50 +179,138 @@ def tree_tickets(
         elif _row_priority(row) >= _row_priority(existing):
             rows_by_id[join_key] = row
 
-    now_date = _ny_date(now)
-    built: list[tuple[dict[str, Any], Mapping[str, Any] | None]] = []
-    by_issue: dict[tuple[str, str], str] = {}
-    by_pr: dict[tuple[str, str], str] = {}
-    linear_by_key: dict[str, str | None] = {}
+    leftover_repo: dict[tuple[str, str], str] = {}
+    leftover_source: dict[tuple[str, str], str] = {}
+    for filing in filings:
+        number = filing.get("issue_number")
+        if number is None or filing.get("status") not in ("filed", "commented"):
+            continue
+        repo = str(filing["repo"])
+        join_key = (repo.casefold(), str(number).removeprefix("#"))
+        if join_key in leftover_source:
+            continue
+        leftover_repo[join_key] = repo
+        leftover_source[join_key] = str(filing["ticket_id"]).strip().removeprefix("#")
+        if join_key not in items_by_id and join_key not in rows_by_id:
+            order.append(join_key)
 
+    parents: dict[tuple[str, str], str] = {}
+    for join_key, item in items_by_id.items():
+        parent = _split_parent_of(item)
+        if parent is not None:
+            parents[join_key] = parent
+
+    now_date = _ny_date(now)
+    tiles: dict[tuple[str, str], dict[str, Any]] = {}
     for join_key in order:
         item = items_by_id.get(join_key)
         row = rows_by_id.get(join_key)
+        if item is None and row is None:
+            repo = leftover_repo[join_key]
+            issue = join_key[1]
+            tiles[join_key] = {
+                "key": f"{repo}#{issue}",
+                "address": f"{repo}#{issue}",
+                "label": f"{repo.rsplit('/', 1)[-1]}#{issue}",
+                "title": "",
+                "type": None,
+                "state": "not-started",
+                "done_days_ago": None,
+                "shipped": None,
+            }
+            continue
         state = _ticket_state(item, row)
         if state is None:
             continue
-
-        repo_cf, issue = join_key
-        primary = row if row is not None else items_by_id[join_key]
+        issue = join_key[1]
+        primary = row if row is not None else item
         repo = str(primary["repo"])
         tracker = (row.get("tracker") if row is not None else None) or (
             item.get("tracker") if item is not None else None
         )
-        key = f"{repo}#{issue}"
-        label = issue if tracker == "linear" else f"{repo.rsplit('/', 1)[-1]}#{issue}"
-        address = f"{row['repo']}#{row['ticket_id']}" if row is not None else key
         raw_title = (item.get("title") if item is not None else None) or (
             row.get("title") if row is not None else None
         )
         title, resolved_type = _parse_title_and_type(
             raw_title, item.get("ticket_type") if item is not None else None
         )
-
-        ticket: dict[str, Any] = {
-            "key": key,
-            "address": address,
-            "label": label,
+        tiles[join_key] = {
+            "key": f"{repo}#{issue}",
+            "address": f"{row['repo']}#{row['ticket_id']}" if row is not None else f"{repo}#{issue}",
+            "label": issue if tracker == "linear" else f"{repo.rsplit('/', 1)[-1]}#{issue}",
             "title": title,
             "type": resolved_type,
             "state": state,
-            "leftover": False,
-            "depends_on": [],
             "done_days_ago": _done_days_ago(state, row, now_date),
-            "split_parent": _split_parent_of(item),
+            "shipped": epoch.cell(row.get("shipped_at")) if state == "done" and row is not None else None,
+            "tracker": tracker,
         }
-        built.append((ticket, item))
-        by_issue[(repo_cf, issue)] = key
 
+    split_again = {(join_key[0], parent) for join_key, parent in parents.items()}
+    tops: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for join_key in order:
+        top = _top_of(join_key, parents)
+        members = tops.setdefault(top, [])
+        if top != join_key and (join_key in tiles or join_key in split_again):
+            members.append(join_key)
+
+    built: list[tuple[tuple[str, str], dict[str, Any], list[Mapping[str, Any]]]] = []
+    fold_to: dict[tuple[str, str], str] = {}
+    for top, slices in tops.items():
+        own = tiles.get(top)
+        own_item = items_by_id.get(top)
+        slices.sort(key=lambda join_key: _issue_number(join_key[1]))
+        slice_tiles = [tiles[k] for k in slices if k in tiles and k not in split_again] or [
+            tiles[k] for k in slices if k in tiles
+        ]
+        if slice_tiles:
+            state = _rolled_up_state([tile["state"] for tile in slice_tiles])
+            pending = [tile for tile in slice_tiles if tile["state"] != "done"]
+            if pending:
+                address = pending[0]["address"]
+                done_days_ago = None
+            else:
+                last = max(slice_tiles, key=lambda tile: tile["shipped"] or 0)
+                address = last["address"]
+                days = [tile["done_days_ago"] for tile in slice_tiles if tile["done_days_ago"] is not None]
+                done_days_ago = min(days) if days else None
+            base = own or slice_tiles[0]
+            repo = base["key"].rsplit("#", 1)[0]
+            first = next(k for k in slices if k in tiles or k in items_by_id)
+            meta_item = own_item or (None if first in tiles else items_by_id[first])
+            if meta_item is not None:
+                title, resolved_type = _parse_title_and_type(
+                    meta_item.get("title"), meta_item.get("ticket_type")
+                )
+            else:
+                title, resolved_type = tiles[first]["title"], tiles[first]["type"]
+            tile = {
+                "key": f"{repo}#{top[1]}",
+                "address": address,
+                "label": f"{repo.rsplit('/', 1)[-1]}#{top[1]}",
+                "title": title,
+                "type": resolved_type,
+                "state": state,
+                "done_days_ago": done_days_ago,
+                "tracker": base.get("tracker"),
+            }
+        elif own is not None:
+            tile = own
+        else:
+            continue
+        members = [top, *slices]
+        for join_key in members:
+            fold_to[join_key] = tile["key"]
+        built.append((top, tile, [items_by_id[k] for k in members if k in items_by_id]))
+
+    by_issue: dict[tuple[str, str], str] = {}
+    by_pr: dict[tuple[str, str], str] = {}
+    linear_by_key: dict[str, str | None] = {}
+    for join_key, key in fold_to.items():
+        repo_cf, issue = join_key
+        by_issue[join_key] = key
+        tile = tiles.get(join_key)
+        tracker = tile.get("tracker") if tile is not None else None
         if tracker == "linear":
             linear_by_key[issue] = None if issue in linear_by_key else key
         for tracked_row in rows_for_id.get(join_key, ()):
@@ -211,28 +327,44 @@ def tree_tickets(
                 if tid_text:
                     by_pr.setdefault((repo_cf, tid_text), key)
 
-    for ticket, item in built:
-        if item is None:
-            continue
-        raw_deps = item.get("depends_on")
-        if not raw_deps:
-            continue
-        ticket_key = ticket["key"]
-        seen: set[str] = set()
-        resolved: list[str] = []
-        for ref in raw_deps:
-            if not isinstance(ref, (list, tuple)) or len(ref) != 3:
-                continue
-            ref_tracker, ref_repo, ref_key = ref
-            ref_repo_cf = str(ref_repo).casefold()
-            norm_key = str(ref_key).strip().removeprefix("#").strip()
-            target = by_issue.get((ref_repo_cf, norm_key)) or by_pr.get((ref_repo_cf, norm_key))
-            if target is None and ref_tracker == "linear":
-                target = linear_by_key.get(norm_key)
-            if target is None or target == ticket_key or target in seen:
-                continue
-            seen.add(target)
-            resolved.append(target)
-        ticket["depends_on"] = resolved
+    def resolve(ref_repo: object, ref_key: object, ref_tracker: object = None) -> str | None:
+        ref_repo_cf = str(ref_repo).casefold()
+        norm_key = str(ref_key).strip().removeprefix("#").strip()
+        target = by_issue.get((ref_repo_cf, norm_key)) or by_pr.get((ref_repo_cf, norm_key))
+        if target is None and ref_tracker == "linear":
+            target = linear_by_key.get(norm_key)
+        return target
 
-    return [ticket for ticket, _ in built]
+    result: list[dict[str, Any]] = []
+    for top, tile, member_items in built:
+        ticket_key = tile["key"]
+        source_tid = leftover_source.get(top)
+        refs = [] if source_tid is None else [resolve(top[0], source_tid)]
+        orphaned = refs == [None]
+        for item in () if orphaned else member_items:
+            for ref in item.get("depends_on") or ():
+                if isinstance(ref, (list, tuple)) and len(ref) == 3:
+                    refs.append(resolve(ref[1], ref[2], ref[0]))
+        depends_on: list[str] = []
+        for target in refs:
+            if target is not None and target != ticket_key and target not in depends_on:
+                depends_on.append(target)
+        if source_tid is not None:
+            source_issue = issue_of_ticket_id.get((top[0], source_tid), source_tid)
+            title = f"Fixes left by the review of #{source_issue}"
+        else:
+            title = tile["title"]
+        result.append(
+            {
+                "key": ticket_key,
+                "address": tile["address"],
+                "label": tile["label"],
+                "title": title,
+                "type": tile["type"],
+                "state": tile["state"],
+                "leftover": source_tid is not None,
+                "depends_on": depends_on,
+                "done_days_ago": tile["done_days_ago"],
+            }
+        )
+    return result
