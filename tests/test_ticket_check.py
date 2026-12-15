@@ -2272,6 +2272,200 @@ Features: dashboard-qa-run
     assert [c.id for c in paired.covered_criteria] == ["ac-2"]
 
 
+_RUN = "dashboard-qa-run"
+_LIVE_REASON = f"qa({_RUN}): Open a pruned run and read its message. (req: reason, proof: live)"
+_PAGE_REASON = "review: The run page shows `Run unavailable`. (req: reason, proof: page-test)"
+
+
+def _pairing_draft(*criteria: str, features: str | None = _RUN) -> str:
+    feature_line = f"Features: {features}\n" if features else ""
+    items = "".join(f"- {item}\n" for item in criteria)
+    return f"Risk: low\nPlan first: no\nDepends on: none\n{feature_line}\n## Acceptance criteria\n{items}"
+
+
+def _split_child(criterion: str) -> str:
+    from lib.followups import SplitPart, split_issue
+
+    part = SplitPart("Dashboard", (f"ac-1: {criterion}",), 80, ())
+    return split_issue("5956", "https://example.test/plan", "77", 2, part, "low", (), (Journey(_RUN),))[1]
+
+
+@pytest.mark.parametrize(
+    ("draft", "feature_ids", "flagged", "missing"),
+    [
+        (_pairing_draft(_LIVE_REASON, _PAGE_REASON), (_RUN,), None, ()),
+        (
+            _pairing_draft(_LIVE_REASON, _PAGE_REASON.replace("review: ", "")),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows `Run unavailable` (req: reason, proof: page-test) "
+                "and `GET /api/runs/7/media` returns HTTP 410 (req: no-media, proof: api-test).",
+            ),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(_LIVE_REASON, "review: `GET /api/runs/7` returns HTTP 404 for a pruned run. (req: no-media, proof: api-test)"),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(_LIVE_REASON, "review: The rendered HTML contains no `<img>` for a pruned run. (req: no-media, proof: html-test)"),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The media route refuses symlinked paths and paths that escape the run directory. "
+                "(req: no-escape, proof: unit-escape)",
+            ),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(f"qa({_RUN}): Open a finished run. (req: frame, proof: live)", _PAGE_REASON),
+            (_RUN,), "ac-2", ("reason",),
+        ),
+        (_pairing_draft(f"qa({_RUN}): Open a finished run.", _PAGE_REASON), (_RUN,), "ac-2", ("reason",)),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows `Run unavailable` (req: reason, proof: page-test) "
+                "and the drawer shows a retry button (req: retry, proof: page-retry).",
+            ),
+            (_RUN,), "ac-2", ("retry",),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and a Retry button (req: retry, proof: page-retry).",
+            ),
+            (_RUN,), "ac-2", ("retry",),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test), "
+                "a Retry button (req: retry, proof: page-retry) and a Cancel button (req: cancel, proof: page-cancel).",
+            ),
+            (_RUN,), "ac-2", ("retry", "cancel"),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and a Retry link (req: retry, proof: page-retry).",
+            ),
+            (_RUN,), "ac-2", ("retry",),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and a Retry button that is disabled (req: retry, proof: page-retry).",
+            ),
+            (_RUN,), "ac-2", ("retry",),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test), "
+                "a Retry link, which opens the log (req: retry, proof: page-retry) "
+                "and a Cancel button whose label is greyed out (req: cancel, proof: page-cancel).",
+            ),
+            (_RUN,), "ac-2", ("retry", "cancel"),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and `GET /api/runs/7/media` returns a list that is empty (req: no-media, proof: api-test).",
+            ),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and the rendered HTML contains no Retry button (req: no-retry, proof: html-test).",
+            ),
+            (_RUN,), None, (),
+        ),
+        (
+            _pairing_draft(
+                _LIVE_REASON,
+                "review: The run page shows a message (req: reason, proof: page-test) "
+                "and `GET /api/runs/7/media` returns an empty list (req: no-media, proof: api-test).",
+            ),
+            (_RUN,), None, (),
+        ),
+        (_pairing_draft(_LIVE_REASON, _PAGE_REASON), (), "ac-2", ("reason",)),
+        (
+            _pairing_draft(_LIVE_REASON.replace(_RUN, "dashboard-qa-lane"), _PAGE_REASON),
+            (_RUN,), "ac-2", ("reason",),
+        ),
+        (_split_child(_PAGE_REASON), (_RUN,), "ac-1", ("reason",)),
+    ],
+    ids=[
+        "matching-live-proof", "default-owned-match", "server-half-of-covered-claim", "server-assertion",
+        "rendered-html", "file-policy", "unrelated-req", "untagged-scenario", "unmatched-visible-half",
+        "shared-display-verb", "shared-display-verb-list", "shared-page-context",
+        "relative-clause-object", "relative-clause-list", "relative-clause-in-server-assertion",
+        "coordinated-html-assertion", "coordinated-server-assertion",
+        "missing-from-feature-map", "unbound-journey", "split-sibling-part",
+    ],
+)
+def test_only_a_matching_reachable_live_proof_clears_a_visible_review_claim(
+    draft: str, feature_ids: tuple[str, ...], flagged: str | None, missing: tuple[str, ...],
+) -> None:
+    res = _assert_parser_parity(draft, factory=_blocking_factory(), feature_ids=feature_ids)
+    warnings = [w for w in res.warnings if w.code == "qa-gate-uncovered"]
+    proof = res.to_dict()["proof_assignments"]
+    if flagged is None:
+        assert res.intake_accepted is True
+        assert warnings == [] and proof["uncovered"] == []
+        assert proof["qa"] == ["ac-1"] and proof["review"] == ["ac-2"]
+        return
+    [warning] = warnings
+    assert warning.value == flagged and proof["uncovered"] == [flagged]
+    assert "Keep this check as supporting proof." in warning.message
+    for req in missing:
+        assert req in warning.message
+    if "reason" not in missing:
+        assert "(req: reason)" not in warning.message
+
+
+@pytest.mark.parametrize(
+    ("gate", "qa_enabled", "status", "phrase"),
+    [
+        ("block", True, "uncovered", "`qa.gate: block` treats this as `[blocking]` in review."),
+        ("report", True, "uncovered", "`qa.gate: report` notes this in review."),
+        ("off", False, "uncovered", "`factory.md` has QA disabled."),
+        (None, True, "uncovered", "lacks live proof under `### QA criteria`. Keep this check"),
+    ],
+)
+def test_unpaired_visible_review_claim_keeps_distinct_gate_wording_and_intake(
+    gate: str | None, qa_enabled: bool, status: str, phrase: str,
+) -> None:
+    draft = _pairing_draft(_PAGE_REASON, features=None)
+    factory = (
+        _factory(verify="verify-factory" if qa_enabled else None, qa_paths=("lib/dashboard_static/**",),
+                 gate=gate, qa_enabled=qa_enabled)
+        if gate else None
+    )
+    res = _assert_parser_parity(draft, factory=factory, feature_ids=(_RUN,))
+    assert res.intake_accepted is True and res.defects == ()
+    [review] = res.criteria
+    assert (review.owner, review.assignment, review.qa_gate_status) == ("review", "review-mapped", status)
+    assert res.to_dict()["proof_assignments"]["review"] == ["ac-1"]
+    assert review.qa_gate_reason and phrase in review.qa_gate_reason
+    others = [p for p in ("qa.gate: block", "qa.gate: report", "QA disabled") if p not in phrase]
+    assert not any(p in review.qa_gate_reason for p in others)
+    flagged = [w.value for w in res.warnings if w.code == "qa-gate-uncovered"]
+    assert flagged == ([] if gate == "off" else ["ac-1"])
+
+
 @pytest.mark.parametrize(
     ("draft", "expected", "uncovered", "journey"),
     [

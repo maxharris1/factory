@@ -269,6 +269,7 @@ _UI_VIEW_RESULT = re.compile(
     r"|\b(?:shows?|displays?|renders?)\s+(?:[\w-]+\s+){0,3}notices?\b",
     re.IGNORECASE,
 )
+_REQ_TAG_GROUP = re.compile(r"\([^()]*\breq\s*:[^()]*\)", re.IGNORECASE)
 _UI_WIDGET = re.compile(
     r"\b(?:modals?|dialogs?|drawers?|toasts?|tooltips?|dropdowns?|popovers?|sidebars?|navbars?|breadcrumbs?|"
     r"scrubbers?|thumbnails?|carousels?|banners?|empty\s+states?|loading\s+spinners?|skeletons?|buttons?|"
@@ -294,6 +295,14 @@ _UI_DISPLAY_VERB = re.compile(
     r"wraps?|truncat(?:es?|ed)|clips?|clipped|overlaps?|overflows?|center(?:s|ed)?|pins?|pinned|unchanged)\b",
     re.IGNORECASE,
 )
+_COORDINATED_OBJECT = re.compile(
+    r"[\s,]*(?:(?:and|or)\s+)?"
+    rf"(?![^.;!?]*(?:{_UI_DISPLAY_VERB.pattern}|\b(?:is|are|was|were|has|have|had|does|do|did|returns?|"
+    r"contains?|includes?|writes?|sends?|emits?|stores?|refuses?|rejects?|accepts?|responds?|fails?|exits?|"
+    r"raises?|matches?|must|should|will|can|cannot|may)\b))[^.;!?]*",
+    re.IGNORECASE,
+)
+_RELATIVE_CLAUSE = re.compile(r"\b(?:that|which|who|whose)\b[^.;!?]*", re.IGNORECASE)
 _DATA_ASSERTION = re.compile(
     r"\b(?:logs?|records?|payloads?|responses?|json|output|stdout|stderr|events?|traces?)(?:\s+entr(?:y|ies))?\s+"
     rf"{_UI_DISPLAY_VERB.pattern}.*?(?=[.;!?](?:\s|$)|,\s+(?:(?:and|but|while|then)\b|"
@@ -1262,6 +1271,24 @@ def _qa_gate_mode(factory: FactoryConfig | None) -> QaGateMode | None:
     return "block" if factory.qa.gate == "block" else "report"
 
 
+def _visible_reqs(criterion: str, reqs: tuple[str, ...]) -> tuple[str, ...]:
+    visible: set[str] = set()
+    start = 0
+    previous_visible = False
+    for tag in _REQ_TAG_GROUP.finditer(criterion):
+        segment = criterion[start:tag.start()]
+        previous_visible = bool(_ui_evidence(segment)) or (
+            previous_visible
+            and _COORDINATED_OBJECT.fullmatch(_RELATIVE_CLAUSE.sub("", _INLINE_CODE.sub(" x ", segment))) is not None
+        )
+        if previous_visible:
+            visible.update(req for ids, _ in _extract_req_tags(tag.group(0))[0] for req in ids)
+        start = tag.end()
+    if _ui_evidence(criterion[start:]):
+        return reqs
+    return tuple(req for req in reqs if req in visible) or reqs
+
+
 def _review_coverage(
     items: Sequence[CriterionPreview],
     journeys: tuple[Journey, ...],
@@ -1291,6 +1318,7 @@ def _review_coverage(
             yield item
             continue
 
+        reqs = _visible_reqs(item.text, reqs)
         missing = [req for req in reqs if req not in live]
         if reqs and not missing:
             links = ", ".join(

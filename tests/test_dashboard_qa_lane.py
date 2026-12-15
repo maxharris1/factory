@@ -20,15 +20,20 @@ JOB = "/api/jobs/" + "".join(LANE["lane"])
 STREAM = JOB + "/stream"
 FRAMES = JOB + "/browser/frames/"
 REPLAY = {**GRADED, "round": 1, "lanes": [LANE, GRADED["lanes"][1]]}
+NO_REPLAY = {"status": 200, "body": {**QA_SESSION["body"], "replay": False}}
+LIVE_LANE = {**REPLAY, "state": "running", "lanes": [{**LANE, "state": "running"}]}
 LANE_HARNESS = _patched(HARNESS, [
     ("    return Promise.resolve({ok: answer.status >= 200",
      "    if (answer.status === 0) return Promise.reject(new Error('offline'));\n"
+     "    if (answer.delay) return new Promise(resolve => { reply = () => resolve({ok: true, status: 200,"
+     " json: () => Promise.resolve(answer.body)}); });\n"
      "    return Promise.resolve({ok: answer.status >= 200"),
-    ("const steps = [];", "const steps = [], images = [];"),
+    ("const steps = [];", "const steps = [], images = []; let reply;"),
     ("  setAttribute(k, v) {", "  set src(v) { this.setAttribute('src', v); }\n"
      "  setAttribute(k, v) { if (k === 'src') { asks.push(String(v)); images.push(this); }"),
     ("        view: host ? host.textContent : null, asks: asks.slice(),",
      "        view: host.textContent, asks: asks.slice(), sources: sources.map(s => [s.url, s.readyState]),\n"
+     "        back: find(host, n => n.tagName === 'a' && n.textContent.startsWith('Back to qa '))?.attrs.href,\n"
      "        heading: (find(host, n => n.tagName === 'h2') || {}).textContent,\n"
      "        stage: pick({cls: 'ql-stage'})?.html(), shots: pick({cls: 'ql-shots'})?.html(),\n"
      "        ticks: pick({cls: 'ql-ticks'})?.children.map(t => t.title),\n"
@@ -36,6 +41,12 @@ LANE_HARNESS = _patched(HARNESS, [
     ("    } else if (kind === 'strip') {",
      "    } else if (kind === 'message') {\n"
      "      const s = source(-1); s.readyState = 1; s.emit('message', {data: JSON.stringify(arg)});\n"
+     "    } else if (kind === 'streamfail') {\n"
+     "      const s = source(-1); s.readyState = 2; s.emit('error', {});\n"
+     "    } else if (kind === 'reply') {\n"
+     "      reply();\n"
+     "    } else if (kind === 'late-frame') {\n"
+     "      source(0).emit('message', {data: JSON.stringify(arg)});\n"
      "    } else if (kind === 'end') {\n"
      "      source(-1).emit('end', {});\n"
      "    } else if (kind === 'expire') {\n"
@@ -46,12 +57,17 @@ LANE_HARNESS = _patched(HARNESS, [
 ])
 
 
-def _lane(tmp_path: Path, actions: list, session: dict = QA_SESSION, detail: dict | list[dict] = REPLAY) -> list[dict]:
+def _lane(tmp_path: Path, actions: list, session: dict = QA_SESSION, detail: dict | list[dict] = REPLAY,
+          other: dict | None = None) -> list[dict]:
     snapshot = _with_ids(_live_snapshot(tmp_path, LIVE_ROW))
     records = json.loads(tickets_json(snapshot))
     records["tickets"][RUNNING]["qa"] = [QA_RUN]
     reads = detail if isinstance(detail, list) else [detail]
     api = {"/api/session": session, DETAIL: [d if "status" in d else {"status": 200, "body": d} for d in reads]}
+    if other:
+        run_id = other["run_id"]
+        records["tickets"][RUNNING]["qa"].append({**QA_RUN, "run": [run_id[:16], run_id[16:]]})
+        api["/api/qa/runs/" + run_id] = {"status": 200, "body": other}
     out = run_harness(tmp_path, LANE_HARNESS, render_static_assets(snapshot)["app.js"], snapshot, "story", STORY_IDS,
                       actions, RUN + "&lane=1", json.dumps(records), api)
     strips = [step["strip"] for step in out["steps"] if "strip" in step]
@@ -138,9 +154,8 @@ def test_scrubbing_holds_the_frame_while_live_extends_the_timeline(tmp_path: Pat
 @pytest.mark.parametrize(("session", "notice"), [
     ({"status": 200, "body": {"signed_in": False, "qa_detail": True}}, "Sign in to watch this lane.Sign in with GitHub"),
     ({"status": 404, "body": {}}, NO_SESSION),
-    ({"status": 200, "body": {**QA_SESSION["body"], "replay": False}}, "Read-only view."),
     ({"status": 200, "body": {**QA_SESSION["body"], "qa_detail": False}}, "Read-only view."),
-], ids=["signed-out", "no-session", "no-replay", "no-detail"])
+], ids=["signed-out", "no-session", "no-detail"])
 def test_signed_out_lane_shows_the_notice_and_asks_for_no_stream_or_frame(
     tmp_path: Path, session: dict, notice: str,
 ) -> None:
@@ -151,12 +166,73 @@ def test_signed_out_lane_shows_the_notice_and_asks_for_no_stream_or_frame(
 
 
 @needs_node
+def test_lane_waits_for_authorization_before_reading_detail(tmp_path: Path) -> None:
+    actions = [LOOK, ["reply", None], ["settle", None], LOOK]
+    pending, signed_in = _lane(tmp_path, actions, {**NO_REPLAY, "delay": True}, LIVE_LANE)
+    assert DETAIL not in pending["asks"] and pending["sources"] == [] and pending["rereads"] == 0
+    assert signed_in["asks"].count(DETAIL) == 1 and signed_in["sources"] == []
+
+
+@needs_node
+@pytest.mark.parametrize("feed", ["replay", "checkpoints"])
+def test_replay_off_lane_shows_state_runner_plan_and_return_without_stream(tmp_path: Path, feed: str) -> None:
+    cloud = {**LANE, "state": "running", "runner": "claude-cloud", "feed": feed}
+    (lane,) = _lane(tmp_path, [LOOK], NO_REPLAY, {**LIVE_LANE, "lanes": [cloud]})
+    assert lane["asks"].count(DETAIL) == 1
+    assert lane["sources"] == [] and not any(url.startswith(JOB) for url in lane["asks"])
+    assert "RUNNING" in lane["view"] and "claude-cloud · 41s in" in lane["view"]
+    assert [row[0] for row in lane["rows"]] == [s["id"] for s in GRADED["scenarios"]]
+    assert all(s["pass_test"] in lane["view"] for s in GRADED["scenarios"])
+    assert [row[-1] for row in lane["rows"]] == ["waiting"] * 4
+    assert "Playback is not available" in lane["view"] and "Starting" not in lane["view"]
+    assert "Back to qa 1" in lane["view"] and lane["back"] == RUN
+
+
+@needs_node
+def test_replay_off_polls_and_leaving_the_lane_stops_reads(tmp_path: Path) -> None:
+    actions = [["poll", {}], LOOK] * 3 + [["hashchange", RUN], ["settle", None], LOOK, ["poll", {}], LOOK]
+    *polls, left, later = _lane(tmp_path, actions, NO_REPLAY, [LIVE_LANE] * 4 + [REPLAY])
+    assert [p["asks"].count(DETAIL) for p in polls] == [2, 3, 4]
+    assert all(p["rereads"] == 1 for p in polls)
+    assert left["asks"].count(DETAIL) == later["asks"].count(DETAIL) == 5
+    assert later["rereads"] == 0 and later["sources"] == [] and "2 of 4 verified" in later["view"]
+
+
+@needs_node
+@pytest.mark.parametrize("session", [NO_REPLAY, QA_SESSION], ids=["off", "on"])
+def test_late_detail_and_frames_cannot_replace_another_run(tmp_path: Path, session: dict) -> None:
+    other = {**REPLAY, "run_id": "9" * 32, "lanes": [{**LANE, "has_stream": False, "runner": "other runner"}]}
+    address = HASH + "&qa=" + other["run_id"] + "&lane=1"
+    actions = [["poll", {}], LOOK, ["hashchange", address], ["settle", None], ["reply", None]]
+    if session == QA_SESSION:
+        actions += [["late-frame", _frame(9, "click")[1]]]
+    actions += [["settle", None], ["poll", {}], LOOK]
+    delayed = {"status": 200, "delay": True, "body": LIVE_LANE}
+    pending, moved = _lane(tmp_path, actions, session, [LIVE_LANE, delayed], other)
+    assert pending["asks"].count(DETAIL) == 2 and pending["rereads"] == 0
+    assert moved["hash"] == address and "other runner" in moved["view"] and "local-docker" not in moved["view"]
+    assert [row[-1] for row in moved["rows"]] == ["verified", "failed", "verified", "needs you"]
+    assert moved["rereads"] == 0 and moved["asks"].count(DETAIL) == 2
+    assert moved["sources"] == ([] if session == NO_REPLAY else [[STREAM, 2]])
+    assert not any(url.startswith(FRAMES) for url in moved["asks"])
+
+
+@needs_node
+def test_unreadable_replay_does_not_guess_the_current_scenario(tmp_path: Path) -> None:
+    waiting, failed = _lane(tmp_path, [LOOK, ["streamfail", None], LOOK], detail=LIVE_LANE)
+    for lane in (waiting, failed):
+        assert "No scenario observed yet" in lane["view"]
+        assert "starting" not in lane["view"].lower() and "scenario 1 of" not in lane["view"]
+        assert " of 4 done" not in lane["view"]
+    assert "Playback problem" in failed["view"] and failed["back"] == RUN
+
+
+@needs_node
 def test_five_polls_keep_one_event_source_and_leaving_the_lane_closes_it(tmp_path: Path) -> None:
-    live = {**REPLAY, "state": "running", "lanes": [{**LANE, "state": "running"}]}
     actions = [LOOK, ["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}]]
     actions += [["poll", {}], LOOK] * 5
     actions += [["hashchange", RUN], ["settle", None], LOOK]
-    first, *polls, left = _lane(tmp_path, actions, detail=live)
+    first, *polls, left = _lane(tmp_path, actions, detail=LIVE_LANE)
     assert first["sources"] == [[STREAM, 0]]
     assert len(polls) == 5 and all(s["sources"] == [[STREAM, 1]] for s in polls)
     assert polls[-1]["asks"].count(DETAIL) == 6
@@ -167,14 +243,13 @@ def test_five_polls_keep_one_event_source_and_leaving_the_lane_closes_it(tmp_pat
 @needs_node
 @pytest.mark.parametrize("status", [502, 0], ids=["bad-gateway", "offline"])
 def test_failed_detail_poll_keeps_the_stream_and_retries(tmp_path: Path, status: int) -> None:
-    live = {**REPLAY, "state": "running", "lanes": [{**LANE, "state": "running"}]}
     actions = [
         ["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}],
         ["poll", {}], LOOK,
         ["message", {"kind": "assistant", "seq": 2, "text": "Next works."}],
         ["poll", {}], LOOK, ["poll", {}], LOOK,
     ]
-    failed, recovered, reported = _lane(tmp_path, actions, detail=[live, {"status": status}, live, REPLAY])
+    failed, recovered, reported = _lane(tmp_path, actions, detail=[LIVE_LANE, {"status": status}, LIVE_LANE, REPLAY])
     assert failed["sources"] == [[STREAM, 1]]
     assert failed["asks"].count(DETAIL) == 2 and failed["rereads"] == 1
     assert "Checking Next." in failed["view"] and "Try again" not in failed["view"]
@@ -216,12 +291,15 @@ def test_cloud_lane_shows_its_reason_and_session_link_without_a_stream(tmp_path:
 
 
 @needs_node
-def test_signing_out_closes_the_lane_and_stops_detail_reads(tmp_path: Path) -> None:
-    actions = [["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}],
-               ["click", {"button": "Sign out"}], ["settle", None], ["poll", {}], LOOK]
-    (out,) = _lane(tmp_path, actions, detail={**REPLAY, "state": "running"})
+@pytest.mark.parametrize("session", [NO_REPLAY, QA_SESSION], ids=["off", "on"])
+def test_signing_out_closes_the_lane_and_stops_detail_reads(tmp_path: Path, session: dict) -> None:
+    actions = [] if session == NO_REPLAY else [["message", {"kind": "assistant", "seq": 1, "text": "Checking Next."}]]
+    actions += [["click", {"button": "Sign out"}], ["settle", None], ["poll", {}], LOOK]
+    (out,) = _lane(tmp_path, actions, session, LIVE_LANE)
     assert "Sign in to watch this lane." in out["view"] and "Checking Next." not in out["view"]
-    assert out["sources"] == [[STREAM, 2]] and out["asks"].count(DETAIL) == 1
+    assert "local-docker" not in out["view"] and out["rereads"] == 0
+    assert out["sources"] == ([] if session == NO_REPLAY else [[STREAM, 2]])
+    assert out["asks"].count(DETAIL) == 1
 
 
 @needs_node
