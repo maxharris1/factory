@@ -561,6 +561,7 @@ class TicketRef:
     allow_merged: bool = False
     pr_number: str | None = None
     closed: bool = False
+    read_at: float | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

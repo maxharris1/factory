@@ -41,6 +41,9 @@ class TrackingMixin:
 
         if self.feeder is None:
             return
+        reserve = getattr(source, "reserve_tracked_linear", None)
+        if reserve is not None:
+            reserve(sum(ref.tracker == "linear" for ref in self._tracked_refs()))
         fed: tuple[TicketRef, ...] = ()
         try:
             fed = tuple(getattr(self.feeder.feed_once(), "fed", ()))
@@ -562,6 +565,7 @@ class TrackingMixin:
                     and bool(row["replay"])
                 ),
                 pr_number=row["pr_number"] if row["tracker"] == "linear" else None,
+                read_at=row["read_at"],
             )
             catching_up = (
                 bool(row["replay"]) or bool(row["unsettled"]) or bool(row["outbox"])
