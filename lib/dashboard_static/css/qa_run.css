@@ -47,6 +47,9 @@
 a.qa-offer:hover{color:var(--accent)}
 @media (max-width:900px){.qa-cols{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:480px){
+.qa-head .qa-acts{display:grid;grid-template-columns:1fr 1fr}
+.qa-head .qa-acts>.qa-act:last-child:nth-child(odd){grid-column:1/-1}
+.qa-lane a.qa-offer{display:inline-flex;align-items:center;min-height:44px}
 .qa-says{font-size:19px}
 .qa-ac{white-space:nowrap}
 .qa-table,.qa-table tbody,.qa-open,.qa-open>td{display:block}

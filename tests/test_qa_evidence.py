@@ -281,6 +281,24 @@ def test_absent_result_returns_none_and_stores_nothing(root: Path) -> None:
     _assert_nothing_stored(root)
 
 
+def test_on_result_receives_parsed_result_before_bundle_storage_error(root: Path) -> None:
+    expected = _result()
+    storage = _storage(expected, None)
+    orig_fetch = storage.fetch
+
+    def fail_bundle(key: str, dest: Path, cap: int) -> bool:
+        if key.endswith(BUNDLE_NAME):
+            raise StorageError("HTTP 503")
+        return orig_fetch(key, dest, cap)
+
+    storage.fetch = fail_bundle  # type: ignore[method-assign]
+    seen: list[dict] = []
+    with pytest.raises(StorageError, match="HTTP 503"):
+        _collect(root, storage, on_result=seen.append)
+    assert seen == [expected]
+    _assert_nothing_stored(root)
+
+
 @pytest.mark.parametrize(
     "result",
     [_result(run_id="run-8"), _result(lane=2), _result(lane=True), ["not", "an", "object"]],
