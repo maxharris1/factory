@@ -952,7 +952,7 @@ class LivePollSource:
                 LINEAR_ISSUE_QUERY,
                 reserve=tracked_reserve + LINEAR_PROCESS_HEADROOM,
             ):
-                self._defer(LINEAR_DIRTY_DEFERRAL)
+                self._defer_linear("discovery", LINEAR_DIRTY_DEFERRAL)
                 break
             project: Project | None = None
             try:
@@ -1039,7 +1039,7 @@ class LivePollSource:
                     LINEAR_ISSUE_QUERY,
                     reserve=tracked_reserve + LINEAR_PROCESS_HEADROOM,
                 ):
-                    self._defer(LINEAR_SEARCH_DEFERRAL)
+                    self._defer_linear("discovery", LINEAR_SEARCH_DEFERRAL)
                     break
                 self._linear_candidate_cursor = _linear_candidate_key(issue)
                 complete = self._linear_issue(issue_id)
@@ -1127,7 +1127,7 @@ class LivePollSource:
                             ),
                         )
                     finally:
-                        if first_closed_read:
+                        if first_closed_read or self._linear_backoff_active():
                             self._linear_tracked_cursor = cursor
                     continue
                 walk.reserve()
@@ -1403,7 +1403,7 @@ class LivePollSource:
             team = page[0][0]
             if not self._linear_request_available(LINEAR_STATES_QUERY, reserve=reserve):
                 self._linear_states_cursor = page[0]
-                self._defer("Linear poll budget deferred state reads")
+                self._defer_linear("state reads")
                 return LinearStateRead(states, errors)
             try:
                 document = self._linear_request(
@@ -1478,7 +1478,7 @@ class LivePollSource:
                     LINEAR_ISSUE_QUERY,
                     reserve=LINEAR_PROCESS_HEADROOM,
                 ):
-                    self._defer("Linear poll budget deferred tracked ticket")
+                    self._defer_linear("tracked ticket")
                     return None
                 if not cached:
                     self._linear_tracked_cursor = _linear_ref_key(ref)
@@ -1549,6 +1549,7 @@ class LivePollSource:
         if project is None:
             return None
         if ref.tracker == "linear":
+            self._check_linear_backoff()
             if not self._linear_request_available(
                 LINEAR_ISSUE_QUERY,
                 reserve=1,
@@ -1804,6 +1805,7 @@ class LivePollSource:
                 for project_id in sorted(project.linear_project_ids)
             )
         while True:
+            self._check_linear_backoff()
             if not self._linear_request_available(
                 LINEAR_SEARCH_QUERY,
                 reserve=reserve,
@@ -1954,11 +1956,21 @@ class LivePollSource:
         except Exception as exc:
             self._record("linear-webhook", "-", exc)
 
+    def _linear_backoff_active(self) -> bool:
+        return self.clock() < self._linear_backoff_until
+
+    def _check_linear_backoff(self) -> None:
+        if self._linear_backoff_active():
+            raise RetryablePollSourceError("Linear rate-limit backoff is active")
+
+    def _defer_linear(self, operation: str, budget_reason: str | None = None) -> None:
+        if self._linear_backoff_active():
+            self._defer(f"Linear rate-limit backoff deferred {operation}")
+        else:
+            self._defer(budget_reason or f"Linear poll budget deferred {operation}")
+
     def _linear_request(self, document: Mapping[str, object]) -> dict[str, Any]:
-        if self.clock() < self._linear_backoff_until:
-            raise RetryablePollSourceError(
-                "Linear rate-limit backoff is active"
-            )
+        self._check_linear_backoff()
         self._check_hangs("linear")
         query = document.get("query")
         complexity = _linear_request_complexity(query)
@@ -2020,6 +2032,8 @@ class LivePollSource:
         *,
         reserve: int = 0,
     ) -> bool:
+        if self._linear_backoff_active():
+            return False
         interval = self._linear_window_seconds
         request_limit = int(
             LINEAR_REQUESTS_PER_HOUR * LINEAR_SHARE

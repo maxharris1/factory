@@ -3500,11 +3500,16 @@ def _read_db(
     budget = {"deferrals": 0, "exhausted": 0, "rate_limited": 0}
     if "poll_deferrals" in tables:
         row = connection.execute(
-            "SELECT count(*) AS n FROM poll_deferrals "
-            f"WHERE {epoch.sql('recorded_at')} >= ? AND detail LIKE '%Linear poll budget%'",
+            f"""
+            SELECT
+              COALESCE(SUM(detail LIKE '%Linear poll budget%'), 0) AS deferrals,
+              COALESCE(SUM(detail LIKE '%Linear rate-limit backoff%'), 0) AS rate_limited
+            FROM poll_deferrals WHERE {epoch.sql('recorded_at')} >= ?
+            """,
             (now - 3600,),
         ).fetchone()
-        budget["deferrals"] = int(row["n"])
+        budget["deferrals"] = int(row["deferrals"])
+        budget["rate_limited"] = int(row["rate_limited"])
     if "poll_errors" in tables:
         row = connection.execute(
             f"""
@@ -3520,7 +3525,7 @@ def _read_db(
             (now - 3600,),
         ).fetchone()
         budget["exhausted"] = int(row["exhausted"])
-        budget["rate_limited"] = int(row["rate_limited"])
+        budget["rate_limited"] += int(row["rate_limited"])
     if budget["rate_limited"]:
         budget_state = "rate_limited"
     elif budget["exhausted"]:

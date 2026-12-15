@@ -243,6 +243,31 @@ def test_linear_budget_states(tmp_path: Path) -> None:
     budget = collect_snapshot(db, log, now=NOW)["poller"]["linear_budget"]
     assert budget["state"] == "rate_limited"
     assert budget["rate_limited_last_hour"] == 2
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "INSERT INTO poll_deferrals (detail, recorded_at) VALUES (?, ?)",
+            ("Linear poll budget deferred discovery x1; Linear rate-limit backoff deferred discovery x1", NOW),
+        )
+    budget = collect_snapshot(db, log, now=NOW)["poller"]["linear_budget"]
+    assert budget["deferrals_last_hour"] == 2
+    assert budget["rate_limited_last_hour"] == 3
+
+
+def test_linear_budget_counts_backoff_once_per_cycle(tmp_path: Path) -> None:
+    db, log = seeded(tmp_path)
+    with sqlite3.connect(db) as connection:
+        connection.execute(
+            "INSERT INTO poll_deferrals (detail, recorded_at) VALUES (?, ?)",
+            (
+                "Linear rate-limit backoff deferred state reads x1; "
+                "Linear rate-limit backoff deferred tracked ticket x5",
+                NOW,
+            ),
+        )
+    budget = collect_snapshot(db, log, now=NOW)["poller"]["linear_budget"]
+    assert budget["state"] == "rate_limited"
+    assert budget["rate_limited_last_hour"] == 1
+    assert collect_snapshot(db, log, now=NOW + 3601)["poller"]["linear_budget"]["state"] == "ok"
 
 
 # --- redaction of the new fields --------------------------------------------------------
