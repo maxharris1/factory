@@ -3,15 +3,23 @@ from __future__ import annotations
 import math
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from lib import epoch, eval_route_outcomes, eval_route_units, initiative_acceptance, post_ship
+from lib.evidence.receipt import Verification
 from lib.initiative_acceptance import AcceptanceRun, Check
 from lib.initiative_evidence import Proof
 from lib.initiative_requirements import Initiative
 
 DeliveryOutcome = Literal["verified", "missing_proof", "failed", "pending"]
+Production = Literal["clean", "escaped", "observing", "unknown"]
+_PRODUCTION: dict[str, Production] = {
+    "verified": "clean",
+    "escaped": "escaped",
+    "immature": "observing",
+    "unadjudicated": "unknown",
+}
 
 
 @dataclass(frozen=True)
@@ -35,6 +43,7 @@ class UnitDelivery:
     merged: bool
     outcome: DeliveryOutcome
     acceptance_run: AcceptanceRun | None
+    production: Production | None
 
 
 @dataclass(frozen=True)
@@ -82,9 +91,30 @@ def _at_cutoff(row: Mapping[str, Any], cutoff: float) -> Mapping[str, Any]:
     return row
 
 
+def _work_key(project: object, work_key: object) -> tuple[str | None, str | None]:
+    return eval_route_outcomes._norm_project(project), eval_route_outcomes._norm_text(work_key)
+
+
+def _within_window(
+    record: post_ship.Outcome, ships: Mapping[tuple[str | None, str | None], float], window: int
+) -> post_ship.Outcome:
+    ship = ships.get(_work_key(*record.key))
+    if record.regressed and ship is not None and record.settled_at > ship + window:
+        return post_ship.Outcome(record.key, ship + window, False, False, False)
+    return record
+
+
+def _unexpired(check: Check, cutoff: float) -> Check:
+    receipt = check.verification.receipt
+    if receipt is not None and receipt.expires_at is not None and receipt.expires_at <= cutoff:
+        return replace(check, verification=Verification("expired"))
+    return check
+
+
 def _classify(
     unit: eval_route_outcomes.UnitOutcome,
     spec: AcceptanceSpec | None,
+    cutoff: float,
 ) -> tuple[bool, DeliveryOutcome, AcceptanceRun | None]:
     if unit.status == "lost":
         return False, "failed", None
@@ -107,7 +137,7 @@ def _classify(
     run = initiative_acceptance.accept(
         spec.initiative,
         spec.slice_evidence,
-        spec.checks,
+        [_unexpired(check, cutoff) for check in spec.checks],
         head=spec.integrated_head,
         merged=spec.merged_slices,
         history=spec.history,
@@ -134,11 +164,20 @@ def evaluate(
     cutoff_ts = epoch.cell(cutoff)
     if cutoff_ts is None:
         raise ValueError("a fixed cutoff is required")
+    observed = [_at_cutoff(row, cutoff_ts) for row in rows]
+    ships: dict[tuple[str | None, str | None], float] = {}
+    for row in observed:
+        if (shipped := epoch.cell(row.get("shipped_at"))) is not None:
+            key = _work_key(
+                eval_route_outcomes._first_present(row, "project", "repo"),
+                eval_route_outcomes._first_present(row, "work_key", "ticket_id", "ticket", "work_id"),
+            )
+            ships[key] = min(shipped, ships.get(key, shipped))
     report = eval_route_outcomes.build(
-        (_at_cutoff(row, cutoff_ts) for row in rows),
+        observed,
         cutoff=cutoff_ts,
         maturity_seconds=observation_window_seconds,
-        post_ship_records=post_ship_records,
+        post_ship_records=[_within_window(record, ships, observation_window_seconds) for record in post_ship_records],
         pricing={},
     )
     specs = acceptance or {}
@@ -146,7 +185,7 @@ def evaluate(
     for unit in report.units:
         if not unit.assigned:
             continue
-        merged, outcome, run = _classify(unit, specs.get((unit.project, unit.allocation_key)))
+        merged, outcome, run = _classify(unit, specs.get((unit.project, unit.allocation_key)), cutoff_ts)
         units.append(
             UnitDelivery(
                 project=unit.project,
@@ -158,6 +197,7 @@ def evaluate(
                 merged=merged,
                 outcome=outcome,
                 acceptance_run=run,
+                production=_PRODUCTION.get(unit.delivery_status) if merged else None,
             )
         )
 

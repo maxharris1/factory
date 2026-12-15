@@ -168,3 +168,78 @@ def test_ac1_excludes_unassigned_and_future_work_and_never_prices_missing_cost()
     assert report.counts.assigned == 2
     assert report.known_cost_usd == 4
     assert report.total_cost_usd is None
+
+
+def receipt_check(spec, **receipt_fields):
+    (check,) = spec.checks
+    receipt = replace(check.verification.receipt, **receipt_fields)
+    return replace(spec, checks=(replace(check, verification=Verification("verified", receipt=receipt)),))
+
+
+def test_ac2_sibling_or_stale_receipt_cannot_certify_the_combined_change(frozen_rows):
+    spec = acceptance("checkout", "cart", "billing")
+    (check,) = spec.checks
+    for invalid in (
+        receipt_check(spec, issue_key="cart"),
+        replace(spec, checks=(replace(check, head="c" * 40),)),
+        receipt_check(spec, tested_head="c" * 40),
+        receipt_check(spec, intent_revision="0" * 16),
+        receipt_check(spec, expires_at=CUTOFF),
+    ):
+        report = evaluate(frozen_rows, acceptance={(PROJECT, "initiative:checkout"): invalid}, cutoff=CUTOFF)
+        (checkout,) = [unit for unit in report.units if unit.allocation_key == "initiative:checkout"]
+        assert checkout.outcome == "missing_proof"
+    unexpired = receipt_check(spec, expires_at=CUTOFF + 1)
+    report = evaluate(frozen_rows, acceptance={(PROJECT, "initiative:checkout"): unexpired}, cutoff=CUTOFF)
+    assert report.counts.verified == 1
+
+
+def test_ac2_confirmed_escape_rescinds_clean_delivery_only_inside_the_window():
+    row = attempt("order-flow", "merged", 1)
+    specs = {(PROJECT, "initiative:order-flow"): acceptance("order-flow", "order-flow")}
+    late = CUTOFF + 86400
+
+    def outcome(records, cutoff=late):
+        (unit,) = evaluate([row], acceptance=specs, post_ship_records=records, cutoff=cutoff).units
+        return unit.outcome, unit.production
+
+    escape = post_ship.Outcome((PROJECT, "order-flow"), MERGE + 3600, True, False, False)
+    assert outcome([]) == ("verified", "clean")
+    assert outcome([escape]) == ("failed", "escaped")
+    assert outcome([escape._replace(settled_at=CUTOFF)]) == ("failed", "escaped")
+    assert outcome([escape._replace(settled_at=CUTOFF + 1)]) == ("verified", "clean")
+    assert outcome([escape._replace(key=(PROJECT, "other"))]) == ("verified", "clean")
+    assert outcome([escape._replace(key=("acme/other", "order-flow"))]) == ("verified", "clean")
+    unconfirmed = post_ship.Outcome((PROJECT, "order-flow"), CUTOFF, False, False, False, True)
+    assert outcome([unconfirmed]) == ("missing_proof", "unknown")
+
+
+def test_ac2_unobserved_production_stays_unknown():
+    row = attempt("order-flow", "merged", 1)
+    specs = {(PROJECT, "initiative:order-flow"): acceptance("order-flow", "order-flow")}
+    for unobserved in (
+        {**row, "post_ship_source": None},
+        {**row, "post_ship_source": "missing"},
+        {**row, "shipped_at": None},
+    ):
+        (unit,) = evaluate([unobserved], acceptance=specs, cutoff=CUTOFF).units
+        assert (unit.merged, unit.outcome, unit.production) == (True, "missing_proof", "unknown")
+    (observing,) = evaluate([row], acceptance=specs, cutoff=CUTOFF - 1).units
+    assert (observing.outcome, observing.production) == ("pending", "observing")
+    (running,) = evaluate([attempt("open", "running", 1)], cutoff=CUTOFF).units
+    assert running.production is None
+
+
+def test_ac2_future_events_do_not_rewrite_a_prior_snapshot(frozen_rows):
+    specs = {(PROJECT, "initiative:checkout"): acceptance("checkout", "cart", "billing")}
+    cutoff = CUTOFF + 86400
+    prior = evaluate(frozen_rows, acceptance=specs, cutoff=cutoff)
+    future = (
+        attempt("cart", "merged", 9, attempt=3, at=cutoff + 1, parent_id="checkout", initiative_id="checkout"),
+        attempt("unproven", "merged", 9, attempt=2, at=cutoff + 1, shipped_at=cutoff + 1),
+        attempt("later", "merged", 9, at=cutoff + 1),
+    )
+    escapes = [
+        post_ship.Outcome((PROJECT, key), cutoff + 1, True, True, False) for key in ("cart", "billing", "unproven")
+    ]
+    assert evaluate((*frozen_rows, *future), acceptance=specs, post_ship_records=escapes, cutoff=cutoff) == prior
