@@ -16,8 +16,10 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from lib import (
-    epoch, eval_corpus, eval_handoff_usage, eval_report, eval_route_outcomes, eval_route_trace, report_measures,
+    epoch, eval_corpus, eval_handoff_usage, eval_report, eval_route_outcomes, eval_route_trace,
+    job_detail, report_measures,
 )
+from lib.followups import split_parent
 from lib.handoff import matching_head
 
 COMPARISON_VERSION = 2
@@ -27,10 +29,25 @@ MIN_N = 10
 FIRST_REVIEW_FOLLOWUP_SECONDS = 6 * 3600
 MERGE_FOLLOWUP_SECONDS = 12 * 3600
 ORCH_TABLES = frozenset({"jobs", "job_telemetry", "job_exposure", "decisions"})
+_FIRST_REVIEW_EXCLUDED = frozenset({"not-submitted", "censored", "unknown"})
+_MERGE_EXCLUDED = frozenset({"censored", "unknown"})
+_UNAVAILABLE_DELIVERY = frozenset({"pending", "unadjudicated", "immature"})
+_NON_START_STATES = frozenset({
+    "", "intake", "questions", "refused",
+    "awaiting-ok", "ship", "merge-queue",
+    "merged", "done", "abandoned", "closed", "failed", "cancelled", "canceled",
+    "handed-off", "handed-off-externally", "post-merge",
+})
 INTAKE_RULE = (
     "Delivery: one row per assigned initiative (split parts folded) from route outcomes at the cutoff. "
     "PR-level: one row per (repo, ticket) whose first dated job falls in the window. "
     "Usage includes all attempts through cutoff for assigned initiatives, including their split parents."
+)
+REPLAY_INTAKE_RULE = (
+    "Replay (no jobs table): Delivery includes one row per initiative (split parts folded) from route outcomes "
+    "at the cutoff without requiring job assignment. PR-level includes one row per (repo, ticket) with a "
+    "transition in the window; merge_within_followup requires a pre-terminal start transition and excludes "
+    "PRs without start evidence as unknown. Job, review-submission, execution and usage metrics remain unknown."
 )
 
 
@@ -95,11 +112,22 @@ def _first_review(
     return "no-timely-verdict", None
 
 
-def _merge(start: float, merged_at: float | None, cutoff: float) -> str:
+def _merge(start: float | None, merged_at: float | None, cutoff: float) -> str:
+    if start is None or (merged_at is not None and merged_at < start):
+        return "unknown"
     deadline = start + MERGE_FOLLOWUP_SECONDS
     if deadline > cutoff:
         return "censored"
     return "merged" if merged_at is not None and merged_at <= deadline else "not-merged"
+
+
+def _replay_start(ticket_moves: list[tuple[str, float]], merged_at: float | None) -> float | None:
+    for state, at in ticket_moves:
+        if merged_at is not None and at > merged_at:
+            break
+        if state.strip().lower() not in _NON_START_STATES:
+            return at
+    return None
 
 
 def _counts(values: Iterable[str]) -> dict[str, int]:
@@ -172,6 +200,7 @@ class _Job(NamedTuple):
     head: str | None
     retry: bool | None
     recipient: str | None
+    split_parent: str | None
 
 
 def _jobs(connection, schema, projects, cutoff, exclusions) -> dict[report_measures.Key, list[_Job]]:
@@ -189,12 +218,23 @@ def _jobs(connection, schema, projects, cutoff, exclusions) -> dict[report_measu
     ):
         if action not in eval_route_trace.ROLES or (created is not None and created > cutoff):
             continue
+        parsed_detail = job_detail.as_object(detail) if detail else None
         if created is None:
             exclusions["job-undated"] += 1
             retry = None
         else:
-            retry = eval_route_trace._retry(attempt, eval_route_trace._detail(detail))
-        job = _Job(str(jid), action, created, head, retry if isinstance(retry, bool) else None, _bot_label(recipient))
+            retry = eval_route_trace._retry(attempt, parsed_detail)
+        brief = parsed_detail.get("brief_text") if parsed_detail else None
+        parent = split_parent(brief) if isinstance(brief, str) else None
+        job = _Job(
+            str(jid),
+            action,
+            created,
+            head,
+            retry if isinstance(retry, bool) else None,
+            _bot_label(recipient),
+            None if parent is None else str(parent),
+        )
         jobs[str(repo), str(tid)].append(job)
     return jobs
 
@@ -265,11 +305,16 @@ def _pr_rows(
     for key, ticket_moves in sorted(moves.items()):
         if key[0] not in selected_set or not ticket_moves:
             continue
-        start = ticket_moves[0][1]
-        if start > cutoff or not window.contains(start):
-            continue
-        accepted = [v for v in verdicts.get(key, []) if v["posted_at"] >= start]
         merged_at = next((at for state, at in ticket_moves if state == "merged"), None)
+        start = _replay_start(ticket_moves, merged_at)
+        anchor = start if start is not None else (merged_at if merged_at is not None else ticket_moves[-1][1])
+        if anchor > cutoff or not window.contains(anchor):
+            continue
+        accepted = (
+            [v for v in verdicts.get(key, []) if v["posted_at"] >= start]
+            if start is not None
+            else list(verdicts.get(key, []))
+        )
         rows.append({
             "repo": key[0],
             "ticket": key[1],
@@ -288,6 +333,122 @@ def _pr_rows(
             "merge": _merge(start, merged_at, cutoff),
         })
     return rows
+
+
+def _cluster_by_ticket(
+    connection,
+    schema,
+    tables: set[str],
+    selected: list[str],
+    initiatives: list[dict[str, Any]],
+    jobs: dict[report_measures.Key, list[_Job]],
+    moves: report_measures.Moves,
+    cutoff: float,
+    maturity_seconds: int,
+) -> dict[report_measures.Key, str]:
+    clusters = {
+        (row["project"], ticket): row["initiative"]
+        for row in initiatives
+        for ticket in row["attempt_tickets"]
+    }
+    feeder_links = eval_route_outcomes._snapshot_feeder_links(connection, schema, selected)
+    active_at_cutoff: set[report_measures.Key] = set(moves)
+    parent_by_ticket: dict[report_measures.Key, str] = {}
+    for key, attempts in jobs.items():
+        _, tid = key
+        for job in attempts:
+            if job.created is not None:
+                active_at_cutoff.add(key)
+            if job.split_parent is not None and job.split_parent != tid:
+                parent_by_ticket[key] = job.split_parent
+    for item in feeder_links:
+        if item.ticket_id is None or item.split_parent in (None, item.ticket_id):
+            continue
+        if (
+            item.split_parent_at is not None
+            and item.split_parent_at <= cutoff
+            and (item.issue_created_at is None or item.issue_created_at <= cutoff)
+        ):
+            parent_by_ticket.setdefault((item.repo, item.ticket_id), item.split_parent)
+
+    active_parents = {key: parent for key, parent in parent_by_ticket.items() if key in active_at_cutoff}
+    split_parent_issues = {(repo, parent) for (repo, _), parent in active_parents.items()}
+
+    issue_to_ticket: dict[report_measures.Key, str] = {}
+    ticket_to_issue: dict[report_measures.Key, str] = {}
+    for item in feeder_links:
+        if item.ticket_id is not None and (item.issue_created_at is None or item.issue_created_at <= cutoff):
+            issue_to_ticket.setdefault((item.repo, item.issue), item.ticket_id)
+            ticket_to_issue[(item.repo, item.ticket_id)] = item.issue
+
+    active_filing_links: list[tuple[str, str, str]] = []
+    if "followup_filings" in tables:
+        ff_cols = eval_report._columns(connection, "followup_filings")
+        if {"repo", "ticket_id", "status", "issue_number"} <= ff_cols:
+            feeder_by_issue = {(item.repo, item.issue): item for item in feeder_links}
+            created_col = "epoch(created_at)" if "created_at" in ff_cols else "NULL"
+            filed_col = "epoch(filed_at)" if "filed_at" in ff_cols else "NULL"
+            selected_set = set(selected)
+            for repo, tid, status, issue_no, created_at, filed_at in connection.execute(
+                f"SELECT lower(repo), ticket_id, status, issue_number, {created_col}, {filed_col} FROM followup_filings"
+            ):
+                repo_str = str(repo)
+                if repo_str not in selected_set or issue_no is None:
+                    continue
+                if status is not None and not (
+                    isinstance(status, str)
+                    and status.strip().lower() in eval_route_outcomes._FOLLOWUP_ACTIVE_STATUSES
+                ):
+                    continue
+                issue_str = str(issue_no)
+                f_item = feeder_by_issue.get((repo_str, issue_str))
+                issue_created = f_item.issue_created_at if f_item is not None else None
+                issue_seen = f_item.seen_at if f_item is not None else None
+                if any(ts is not None and ts > cutoff for ts in (created_at, filed_at, issue_created)):
+                    continue
+                if filed_at is not None or issue_created is not None or (issue_seen is not None and issue_seen <= cutoff):
+                    active_filing_links.append((repo_str, str(tid), issue_str))
+
+    ships = report_measures.ship_times(moves)
+    repair_of = eval_route_outcomes._snapshot_repair_links(
+        feeder_links, active_filing_links, ships, active_parents, cutoff, maturity_seconds,
+    )
+
+    def resolve(key: report_measures.Key) -> str:
+        if key in clusters:
+            return clusters[key]
+        repo, tid = key
+        cur = tid
+        seen = {cur}
+        while (repo, cur) in repair_of:
+            nxt = repair_of[(repo, cur)]
+            if nxt in seen:
+                break
+            seen.add(nxt)
+            cur = nxt
+            if (repo, cur) in clusters:
+                return clusters[(repo, cur)]
+        root_issue: str | None = None
+        while (repo, cur) in active_parents:
+            parent_issue = active_parents[(repo, cur)]
+            root_issue = parent_issue
+            parent_tid = issue_to_ticket.get((repo, parent_issue))
+            if parent_tid is None or parent_tid in seen:
+                break
+            seen.add(parent_tid)
+            cur = parent_tid
+            if (repo, cur) in clusters:
+                return clusters[(repo, cur)]
+        if root_issue is not None:
+            return f"{repo}::parent:{repo}:{root_issue}"
+        own_issue = ticket_to_issue.get((repo, cur))
+        if own_issue is not None and (repo, own_issue) in split_parent_issues:
+            return f"{repo}::parent:{repo}:{own_issue}"
+        return f"{repo}::parent:{repo}:{cur}"
+
+    for key in sorted(active_at_cutoff):
+        clusters.setdefault(key, resolve(key))
+    return clusters
 
 
 def _denominator(outcomes: list[str], hit: str, excluded: frozenset[str]) -> dict[str, Any]:
@@ -691,7 +852,7 @@ def _metrics(
     escapes = sum(r["mature_confirmed_escape"] for r in initiatives)
     settled = escapes + sum(r["escape_status"] == "clean" for r in initiatives)
     unavailable = [
-        r["delivery_status"] for r in initiatives if r["delivery_status"] in {"pending", "unadjudicated", "immature"}
+        r["delivery_status"] for r in initiatives if r["delivery_status"] in _UNAVAILABLE_DELIVERY
     ]
     keys = {(r["project"], t) for r in initiatives for t in r["attempt_tickets"]}
     attempts = [j for key in sorted(keys) for j in jobs.get(key, [])]
@@ -731,11 +892,11 @@ def _metrics(
         ),
         "first_review_exact_head": _pr_rate_metric(
             prs, field="first_review", hit="exact-head",
-            excluded=frozenset({"not-submitted", "censored", "unknown"}), available=has_jobs,
+            excluded=_FIRST_REVIEW_EXCLUDED, available=has_jobs,
         ),
         "merge_within_followup": _pr_rate_metric(
             prs, field="merge", hit="merged",
-            excluded=frozenset({"censored"}), available="ticket_transitions" in tables,
+            excluded=_MERGE_EXCLUDED, available="ticket_transitions" in tables,
         ),
         "time_to_delivery_seconds": _delivery_time(initiatives, has_jobs=has_jobs),
         "review_rounds": review_rounds,
@@ -752,7 +913,7 @@ def _hold_reasons(
     cur_counts: dict[tuple[str, str], int],
     pri_counts: dict[tuple[str, str], int],
     *,
-    prior_window: dict[str, str] | None,
+    prior_window: dict[str, Any] | None,
     min_n: int,
 ) -> tuple[list[tuple[str, str]], int, int, list[str]]:
     matched = sorted(s for s in (set(cur_counts) & set(pri_counts)) if "unknown" not in s)
@@ -778,9 +939,7 @@ def _compare_rate(
     cur_rows: list[dict[str, Any]],
     pri_rows: list[dict[str, Any]],
     *,
-    cur_metric: dict[str, Any],
-    pri_metric: dict[str, Any],
-    prior_window: dict[str, str] | None,
+    prior_window: dict[str, Any] | None,
     min_n: int,
     selector: Callable[[dict[str, Any]], bool],
     hit: Callable[[dict[str, Any]], bool],
@@ -806,11 +965,6 @@ def _compare_rate(
             "current_n": sum(len(v) for v in cur_by.values()) if prior_window is None else matched_cur,
             "prior_n": 0 if prior_window is None else matched_pri,
             "held_reasons": reasons,
-        }
-    if cur_metric["value"] is None or pri_metric["value"] is None:
-        return {
-            "status": "unknown", "delta": None, "interval": None,
-            "current_n": matched_cur, "prior_n": matched_pri, "held_reasons": [],
         }
 
     weights = {s: (len(cur_by[s]) * len(pri_by[s])) / (len(cur_by[s]) + len(pri_by[s])) for s in matched}
@@ -849,10 +1003,8 @@ def _compare_rate(
 def _comparison(
     cur_initiatives: list[dict[str, Any]],
     pri_initiatives: list[dict[str, Any]],
-    cur_metrics: dict[str, Any],
-    pri_metrics: dict[str, Any],
     *,
-    prior_window: dict[str, str] | None,
+    prior_window: dict[str, Any] | None,
     min_n: int,
 ) -> dict[str, Any]:
     cur_counts: dict[tuple[str, str], int] = defaultdict(int)
@@ -874,13 +1026,12 @@ def _comparison(
     metric_comparisons = {
         "verified_delivery": _compare_rate(
             cur_initiatives, pri_initiatives,
-            cur_metric=cur_metrics["verified_delivery"], pri_metric=pri_metrics["verified_delivery"],
             prior_window=prior_window, min_n=min_n,
-            selector=lambda _: True, hit=lambda r: bool(r["verified_delivery"]),
+            selector=lambda r: r["delivery_status"] not in _UNAVAILABLE_DELIVERY,
+            hit=lambda r: bool(r["verified_delivery"]),
         ),
         "escaped_defects": _compare_rate(
             cur_initiatives, pri_initiatives,
-            cur_metric=cur_metrics["escaped_defects"], pri_metric=pri_metrics["escaped_defects"],
             prior_window=prior_window, min_n=min_n,
             selector=lambda r: bool(r["mature_confirmed_escape"]) or r["escape_status"] == "clean",
             hit=lambda r: bool(r["mature_confirmed_escape"]),
@@ -893,6 +1044,7 @@ def _comparison(
         status = "measured"
     elif any(m["status"] == "held" for m in metric_comparisons.values()):
         status = "held"
+        held_reasons = sorted({r for m in metric_comparisons.values() for r in m["held_reasons"]})
     else:
         status = "unknown"
 
@@ -922,11 +1074,13 @@ def _evaluate_window(
     cutoff: str,
     clock: float,
     maturity_seconds: int,
+    until_exclusive: bool = False,
 ) -> dict[str, Any]:
-    window = eval_report.metric_window(since, until)
+    window = eval_report.metric_window(since, until, until_exclusive=until_exclusive)
     report = eval_route_outcomes.from_snapshot(
         db, projects, since=since, until=until, cutoff=cutoff,
         allocation_unit="initiative", maturity_seconds=maturity_seconds,
+        until_exclusive=until_exclusive,
     )
     exclusions: dict[str, int] = defaultdict(int)
     for item in report.unresolved:
@@ -966,11 +1120,9 @@ def _evaluate_window(
             connection, schema, selected, units, jobs, moves, exposures, clock, maturity_seconds,
             has_jobs=has_jobs,
         )
-        cluster_by_ticket = {
-            (row["project"], ticket): row["initiative"]
-            for row in initiatives
-            for ticket in row["attempt_tickets"]
-        }
+        cluster_by_ticket = _cluster_by_ticket(
+            connection, schema, tables, selected, initiatives, jobs, moves, clock, maturity_seconds,
+        )
         prs = _pr_rows(
             jobs, moves, _verdicts(connection, tables, clock), window, clock,
             has_jobs=has_jobs, selected=selected, cluster_by_ticket=cluster_by_ticket,
@@ -985,6 +1137,7 @@ def _evaluate_window(
     return {
         "selected": selected,
         "tables": tables,
+        "has_jobs": has_jobs,
         "exclusions": exclusions,
         "initiatives": initiatives,
         "prs": prs,
@@ -1014,27 +1167,26 @@ def build(
         db, projects, since=since, until=until, cutoff=cutoff, clock=clock, maturity_seconds=maturity_seconds,
     )
 
-    prior_window: dict[str, str] | None = None
+    prior_window: dict[str, Any] | None = None
     if window.since is not None and window.until is not None and window.until > window.since:
         span = window.until - window.since
         prior_since = eval_corpus._iso(window.since - span)
         prior_until = eval_corpus._iso(window.since)
-        prior_window = {"since": prior_since, "until": prior_until}
+        prior_window = {"since": prior_since, "until": prior_until, "until_exclusive": True}
         prior = _evaluate_window(
             db, projects, since=prior_since, until=prior_until, cutoff=cutoff,
-            clock=clock, maturity_seconds=maturity_seconds,
+            clock=clock, maturity_seconds=maturity_seconds, until_exclusive=True,
         )
         prior_initiatives = prior["initiatives"]
-        prior_metrics = prior["metrics"]
     else:
         prior_initiatives = []
-        prior_metrics = current["metrics"]
 
     initiatives = current["initiatives"]
     prs = current["prs"]
     metrics = current["metrics"]
     tables = current["tables"]
     exclusions = current["exclusions"]
+    intake_rule = INTAKE_RULE if current["has_jobs"] else REPLAY_INTAKE_RULE
 
     ledger: dict[str, Any] = {
         "manifest": {
@@ -1051,7 +1203,7 @@ def build(
             "maturity_seconds": maturity_seconds,
             "first_review_followup_seconds": FIRST_REVIEW_FOLLOWUP_SECONDS,
             "merge_followup_seconds": MERGE_FOLLOWUP_SECONDS,
-            "intake": {"rule": INTAKE_RULE, "initiatives": len(initiatives), "prs": len(prs)},
+            "intake": {"rule": intake_rule, "initiatives": len(initiatives), "prs": len(prs)},
             "exclusions": [{"reason": r, "count": n} for r, n in sorted(exclusions.items())],
         },
         "denominators": {
@@ -1061,15 +1213,15 @@ def build(
                 "by_status": _counts(row["delivery_status"] for row in initiatives),
             },
             "first_review": _denominator(
-                [row["first_review"] for row in prs], "exact-head", frozenset({"not-submitted", "censored", "unknown"})
+                [row["first_review"] for row in prs], "exact-head", _FIRST_REVIEW_EXCLUDED,
             ),
-            "merge": _denominator([row["merge"] for row in prs], "merged", frozenset({"censored"})),
+            "merge": _denominator([row["merge"] for row in prs], "merged", _MERGE_EXCLUDED),
         },
         "case_mix": _case_mix(initiatives),
         "executions": current["executions"],
         "metrics": metrics,
         "comparison": _comparison(
-            initiatives, prior_initiatives, metrics, prior_metrics, prior_window=prior_window, min_n=min_n,
+            initiatives, prior_initiatives, prior_window=prior_window, min_n=min_n,
         ),
         "initiatives": initiatives,
         "prs": prs,
@@ -1168,7 +1320,12 @@ def render_text(ledger: dict[str, Any]) -> str:
         )
 
     pw = comparison["prior_window"]
-    pw_text = f"{pw['since']} .. {pw['until']}" if pw else "none"
+    if not pw:
+        pw_text = "none"
+    elif pw.get("until_exclusive"):
+        pw_text = f"[{pw['since']}, {pw['until']})"
+    else:
+        pw_text = f"{pw['since']} .. {pw['until']}"
     lines.extend([
         "",
         "Comparison (stratum-paired vs prior window)",

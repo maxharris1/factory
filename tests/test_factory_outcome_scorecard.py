@@ -47,31 +47,35 @@ def _verdict(db, ticket: str, comment: str, head: str, verdict: str, at: float, 
         db.execute("INSERT INTO handled_times VALUES (?, ?, ?, ?)", (REPO, ticket, comment, handled))
 
 
+def _create_schema(db: sqlite3.Connection) -> None:
+    db.executescript(
+        """
+        CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL);
+        CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, workflow_state TEXT, merged_head TEXT);
+        CREATE TABLE jobs (id TEXT PRIMARY KEY, repo TEXT, ticket_id TEXT, action TEXT, state TEXT,
+                           created_at REAL, recipient TEXT, attempt INTEGER, detail TEXT, head TEXT);
+        CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY, bot TEXT, harness TEXT, repo TEXT,
+                                    started_at REAL, finished_at REAL, elapsed_seconds REAL,
+                                    tokens_in INTEGER, tokens_cached INTEGER, tokens_out INTEGER,
+                                    tokens_unknown INTEGER, cost_usd REAL, cost_estimated INTEGER);
+        CREATE TABLE feeder_items (repo TEXT, issue TEXT, ticket_id TEXT, title TEXT, bug INTEGER,
+                                   risk TEXT, state TEXT, issue_created_at REAL, seen_at REAL,
+                                   pr_number TEXT, touches TEXT);
+        CREATE TABLE verdict_heads (repo TEXT, ticket_id TEXT, comment_id TEXT, head TEXT,
+                                    verdict TEXT, review_round INTEGER, posted_at REAL);
+        CREATE TABLE ship_intents (repo TEXT, ticket_id TEXT, comment_id TEXT);
+        CREATE TABLE handled_times (repo TEXT, ticket_id TEXT, comment_id TEXT, handled_at REAL);
+        CREATE TABLE decisions (repo TEXT, ticket_id TEXT, answer_id TEXT, position INTEGER,
+                                question_id TEXT, question TEXT, options TEXT, choice TEXT,
+                                answerer TEXT, answered_at REAL, url TEXT);
+        """
+    )
+    db.execute(exposure.DDL)
+
+
 def _fixture(path) -> None:
     with closing(sqlite3.connect(path)) as db, db:
-        db.executescript(
-            """
-            CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL);
-            CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, workflow_state TEXT, merged_head TEXT);
-            CREATE TABLE jobs (id TEXT PRIMARY KEY, repo TEXT, ticket_id TEXT, action TEXT, state TEXT,
-                               created_at REAL, recipient TEXT, attempt INTEGER, detail TEXT, head TEXT);
-            CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY, bot TEXT, harness TEXT, repo TEXT,
-                                        started_at REAL, finished_at REAL, elapsed_seconds REAL,
-                                        tokens_in INTEGER, tokens_cached INTEGER, tokens_out INTEGER,
-                                        tokens_unknown INTEGER, cost_usd REAL, cost_estimated INTEGER);
-            CREATE TABLE feeder_items (repo TEXT, issue TEXT, ticket_id TEXT, title TEXT, bug INTEGER,
-                                       risk TEXT, state TEXT, issue_created_at REAL, seen_at REAL,
-                                       pr_number TEXT, touches TEXT);
-            CREATE TABLE verdict_heads (repo TEXT, ticket_id TEXT, comment_id TEXT, head TEXT,
-                                        verdict TEXT, review_round INTEGER, posted_at REAL);
-            CREATE TABLE ship_intents (repo TEXT, ticket_id TEXT, comment_id TEXT);
-            CREATE TABLE handled_times (repo TEXT, ticket_id TEXT, comment_id TEXT, handled_at REAL);
-            CREATE TABLE decisions (repo TEXT, ticket_id TEXT, answer_id TEXT, position INTEGER,
-                                    question_id TEXT, question TEXT, options TEXT, choice TEXT,
-                                    answerer TEXT, answered_at REAL, url TEXT);
-            """
-        )
-        db.execute(exposure.DDL)
+        _create_schema(db)
         feeder = "INSERT INTO feeder_items VALUES (?, ?, ?, 'feat: x', 0, 'low', ?, ?, ?, ?, '[]')"
         db.execute(feeder, (REPO, "101", "1", "split-parent", T0 - 60, T0, "1"))
         _move(db, "1", "building", T0)
@@ -673,29 +677,7 @@ def _populate_cohort_window(
     cur_end = T0 + span
     cutoff = cur_end + 10 * 86400
     with closing(sqlite3.connect(path)) as db, db:
-        db.executescript(
-            """
-            CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL);
-            CREATE TABLE ticket_state (repo TEXT, ticket_id TEXT, workflow_state TEXT, merged_head TEXT);
-            CREATE TABLE jobs (id TEXT PRIMARY KEY, repo TEXT, ticket_id TEXT, action TEXT, state TEXT,
-                               created_at REAL, recipient TEXT, attempt INTEGER, detail TEXT, head TEXT);
-            CREATE TABLE job_telemetry (job_id TEXT PRIMARY KEY, bot TEXT, harness TEXT, repo TEXT,
-                                        started_at REAL, finished_at REAL, elapsed_seconds REAL,
-                                        tokens_in INTEGER, tokens_cached INTEGER, tokens_out INTEGER,
-                                        tokens_unknown INTEGER, cost_usd REAL, cost_estimated INTEGER);
-            CREATE TABLE feeder_items (repo TEXT, issue TEXT, ticket_id TEXT, title TEXT, bug INTEGER,
-                                       risk TEXT, state TEXT, issue_created_at REAL, seen_at REAL,
-                                       pr_number TEXT, touches TEXT);
-            CREATE TABLE verdict_heads (repo TEXT, ticket_id TEXT, comment_id TEXT, head TEXT,
-                                        verdict TEXT, review_round INTEGER, posted_at REAL);
-            CREATE TABLE ship_intents (repo TEXT, ticket_id TEXT, comment_id TEXT);
-            CREATE TABLE handled_times (repo TEXT, ticket_id TEXT, comment_id TEXT, handled_at REAL);
-            CREATE TABLE decisions (repo TEXT, ticket_id TEXT, answer_id TEXT, position INTEGER,
-                                    question_id TEXT, question TEXT, options TEXT, choice TEXT,
-                                    answerer TEXT, answered_at REAL, url TEXT);
-            """
-        )
-        db.execute(exposure.DDL)
+        _create_schema(db)
         idx = 1
         for base_at, specs in ((prior_start, prior_specs), (cur_start, current_specs)):
             for offset, (risk, bug, merged) in enumerate(specs):
@@ -800,6 +782,7 @@ def test_github_only_replay_leaves_unsupported_unknown(tmp_path):
 
     ledger = scorecard.build(gh_db, [REPO], since=SINCE, until=UNTIL, cutoff=eval_corpus._iso(MATURE))
     assert ledger["manifest"]["source"]["kind"] == "github-replay"
+    assert ledger["manifest"]["intake"]["rule"] == scorecard.REPLAY_INTAKE_RULE
     assert ledger["denominators"]["delivery"]["initiatives"] == 2
     assert ledger["denominators"]["merge"] == {"eligible": 2, "numerator": 1, "outcomes": {"merged": 1, "not-merged": 1}}
 
@@ -858,3 +841,132 @@ def test_cli_format_text_and_json_and_no_prior_window(measured, capsys):
     assert "Factory Outcome Scorecard" in text_out
     assert "no-prior-window" in text_out
     assert f"https://github.com/{REPO}/pull/1" in text_out
+
+
+def test_github_only_replay_requires_start_evidence_and_describes_intake(tmp_path):
+    merge_only = tmp_path / "merge_only.db"
+    with closing(sqlite3.connect(merge_only)) as db, db:
+        db.execute(
+            "CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL)"
+        )
+        _move(db, "1", "merged", T0 + 1000)
+        _move(db, "2", "abandoned", T0 + 1200)
+        _move(db, "3", "intake", T0 + 1300)
+        _move(db, "3", "merged", T0 + 1400)
+    ledger = _build(merge_only)
+    assert ledger["manifest"]["source"]["kind"] == "github-replay"
+    assert ledger["manifest"]["intake"]["rule"] == scorecard.REPLAY_INTAKE_RULE
+    assert ledger["manifest"]["intake"]["rule"] != scorecard.INTAKE_RULE
+    assert [p["start_at"] for p in ledger["prs"]] == [None, None, None]
+    assert [p["merge"] for p in ledger["prs"]] == ["unknown", "unknown", "unknown"]
+    assert ledger["denominators"]["merge"] == {"eligible": 0, "numerator": 0, "outcomes": {"unknown": 3}}
+    merge_metric = ledger["metrics"]["merge_within_followup"]
+    assert merge_metric["status"] == "unknown"
+    assert merge_metric["value"] is None
+    assert (merge_metric["denominator"], merge_metric["observed"], merge_metric["missing"]) == (0, 0, 3)
+    assert merge_metric["missing_reasons"] == {"unknown": 3}
+
+    mixed = tmp_path / "mixed_replay.db"
+    with closing(sqlite3.connect(mixed)) as db, db:
+        db.execute(
+            "CREATE TABLE ticket_transitions (id INTEGER PRIMARY KEY, repo TEXT, ticket_id TEXT, to_state TEXT, at REAL)"
+        )
+        _move(db, "1", "building", T0 + 100)
+        _move(db, "1", "merged", T0 + 1000)
+        _move(db, "2", "merged", T0 + 2000)
+    mixed_ledger = _build(mixed)
+    assert mixed_ledger["denominators"]["merge"] == {"eligible": 1, "numerator": 1, "outcomes": {"merged": 1, "unknown": 1}}
+    mm = mixed_ledger["metrics"]["merge_within_followup"]
+    assert (mm["status"], mm["value"], mm["numerator"], mm["denominator"]) == ("measured", 1.0, 1, 1)
+    assert (mm["observed"], mm["expected"], mm["missing"], mm["missing_reasons"]) == (1, 2, 1, {"unknown": 1})
+
+
+def test_matched_cohort_lacking_observed_outcomes_holds_conclusion(tmp_path):
+    db_path = tmp_path / "pending_matched.db"
+    low = [("low", 0, True)] * 10
+    since, until, cutoff = _populate_cohort_window(
+        db_path, prior_specs=low, current_specs=low + [("high", 1, True)],
+    )
+    _edit(
+        db_path,
+        ("DELETE FROM ticket_transitions WHERE to_state = 'merged' AND CAST(ticket_id AS INTEGER) BETWEEN 11 AND 20",),
+    )
+    ledger = scorecard.build(db_path, [REPO], since=since, until=until, cutoff=cutoff)
+    assert len(ledger["initiatives"]) == 11
+    assert ledger["denominators"]["delivery"]["by_status"] == {"pending": 10, "verified": 1}
+    comp = ledger["comparison"]
+    assert comp["status"] == "held"
+    assert comp["held_reasons"]
+    vd = comp["metrics"]["verified_delivery"]
+    assert vd["status"] == "held"
+    assert vd["delta"] is None
+    assert vd["interval"] is None
+
+    partial_db = tmp_path / "partial_pending.db"
+    since2, until2, cutoff2 = _populate_cohort_window(
+        partial_db, prior_specs=low, current_specs=low,
+    )
+    _edit(
+        partial_db,
+        ("DELETE FROM ticket_transitions WHERE to_state = 'merged' AND CAST(ticket_id AS INTEGER) BETWEEN 12 AND 20",),
+    )
+    partial = scorecard.build(partial_db, [REPO], since=since2, until=until2, cutoff=cutoff2)
+    assert partial["comparison"]["status"] == "held"
+    assert partial["comparison"]["metrics"]["verified_delivery"]["status"] == "held"
+    assert partial["comparison"]["metrics"]["verified_delivery"]["delta"] is None
+    assert "sparse-cohort" in partial["comparison"]["metrics"]["verified_delivery"]["held_reasons"]
+
+
+def test_pr_uncertainty_clusters_split_work_outside_delivery_window(snapshot):
+    before = _build(snapshot)
+    before_fr = before["metrics"]["first_review_exact_head"]["interval"]
+    before_mg = before["metrics"]["merge_within_followup"]["interval"]
+    assert before_fr is not None and before_fr["clusters"] == 2
+    assert before_mg is not None and before_mg["clusters"] == 2
+
+    _edit(snapshot, ("UPDATE ticket_transitions SET at = ? WHERE ticket_id = '2' AND to_state = 'merged'", END + 100))
+    after = _build(snapshot)
+    assert [row["initiative"].rsplit(":", 1)[-1] for row in after["initiatives"]] == ["3", "4"]
+    prs = {row["ticket"]: row for row in after["prs"]}
+    assert prs["1"]["initiative"] == prs["2"]["initiative"]
+    after_fr = after["metrics"]["first_review_exact_head"]["interval"]
+    assert after_fr == before_fr
+    after_mg = after["metrics"]["merge_within_followup"]["interval"]
+    assert after_mg is not None and after_mg["clusters"] == 2
+
+
+def test_prior_window_boundary_is_not_double_counted(tmp_path):
+    db_path = tmp_path / "boundary.db"
+    since, until, cutoff = _populate_cohort_window(
+        db_path,
+        prior_specs=[("low", 0, True)] * 9,
+        current_specs=[("low", 0, True)] * 10,
+    )
+    _edit(
+        db_path,
+        ("UPDATE feeder_items SET issue_created_at = ?, seen_at = ? WHERE ticket_id = '10'", T0 - 35, T0 - 30),
+        ("UPDATE ticket_transitions SET at = ? WHERE ticket_id = '10' AND to_state = 'building'", T0 - 30),
+        ("UPDATE jobs SET created_at = ? WHERE ticket_id = '10'", T0 - 20),
+        ("UPDATE ticket_transitions SET at = ? WHERE ticket_id = '10' AND to_state = 'merged'", T0),
+    )
+    ledger = scorecard.build(db_path, [REPO], since=since, until=until, cutoff=cutoff)
+    comp = ledger["comparison"]
+    assert (comp["prior_n"], comp["current_n"]) == (9, 10)
+    assert comp["status"] == "held"
+    assert "sparse-cohort" in comp["held_reasons"]
+    assert comp["metrics"]["verified_delivery"]["status"] == "held"
+    assert comp["metrics"]["verified_delivery"]["delta"] is None
+
+    _edit(db_path, ("UPDATE ticket_transitions SET at = ? WHERE ticket_id = '10' AND to_state = 'merged'", T0 - 0.5))
+    shifted = scorecard.build(db_path, [REPO], since=since, until=until, cutoff=cutoff)
+    scomp = shifted["comparison"]
+    assert (scomp["prior_n"], scomp["current_n"]) == (10, 9)
+    assert scomp["status"] == "held"
+    assert "sparse-cohort" in scomp["held_reasons"]
+
+    _edit(db_path, ("UPDATE ticket_transitions SET to_state = 'abandoned', at = ? WHERE ticket_id = '10' AND to_state = 'merged'", T0))
+    non_shipped = scorecard.build(db_path, [REPO], since=since, until=until, cutoff=cutoff)
+    ncomp = non_shipped["comparison"]
+    assert (ncomp["prior_n"], ncomp["current_n"]) == (9, 10)
+    assert ncomp["status"] == "held"
+    assert "sparse-cohort" in ncomp["held_reasons"]
