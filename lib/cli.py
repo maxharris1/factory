@@ -340,7 +340,7 @@ project apply --state DIR --approver LOGIN --digest SHA256 [--rehearse DIR]
   remaining steps leave progress.json unchanged.
 
 project doctor --state DIR --evidence PATH [--factory PATH] [--orch PATH]
-               [--features-dir DIR] [--json]
+               [--features-dir DIR] [--checkout DIR [--ledger PATH] [--as-of DATE]] [--json]
   Read-only. Re-validate the manifest in DIR/progress.json against orch.yml,
   then assess the readiness proofs, QA runs and pilot evidence in the YAML at
   PATH, using --factory's qa config to decide whether the pilot needs QA.
@@ -349,6 +349,21 @@ project doctor --state DIR --evidence PATH [--factory PATH] [--orch PATH]
   JSON with --json. Exits 0 when activation is recommended, 1 on manifest or
   factory.md findings or incomplete evidence, and 2 on usage, configuration,
   malformed evidence or I/O errors.
+  With --checkout, also runs the drift check below for this project and exits
+  1 on any current drift finding.
+
+project drift --targets PATH [--ledger PATH] [--as-of DATE] [--orch PATH] [--json]
+  Read-only health check for periodic upkeep, idle projects included. PATH
+  lists projects as {state, evidence, checkout} paths relative to it. Each
+  project is checked on its own against its trusted_ref in the checkout:
+  orch.yml registering another ref, the ref moving off the evidence's
+  `revision`, manifest journeys whose feature file or source paths are gone,
+  and evidence whose `recorded` date is missing or over 30 days old. An
+  unreachable checkout or unreadable state is its own finding and never stops
+  the other projects. --ledger keeps one incident per problem across scans and
+  marks it resolved, with when and at which revision, once a scan no longer
+  sees it. Prints the current findings. Exits 0 with none, 1 with any, and 2
+  on usage or I/O errors.
 
 project activate --state DIR --evidence PATH [--factory PATH]
                  [--authorize] [--actor LOGIN] [--orch PATH] [--features-dir DIR] [--json]
