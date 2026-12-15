@@ -170,3 +170,14 @@ def test_the_tree_is_read_without_writing_the_database(tmp_path: Path) -> None:
     assert [chain["id"] for chain in tree["chains"] if len(chain["tickets"]) == 2] == [f"{REPO}#10"]
     assert db.read_bytes() == before
     assert not Path(f"{db}-wal").exists() or Path(f"{db}-wal").stat().st_size == 0
+
+
+def test_a_token_past_the_title_limit_is_redacted_before_the_title_is_shortened(tmp_path: Path) -> None:
+    db, log = _world(tmp_path)
+    with sqlite3.connect(db) as connection:
+        _poll(connection)
+        _item(connection, "10", "A" * 100 + " " + GH_CLASSIC, state="eligible")
+    snapshot = collect_snapshot(db, log, now=NOW)
+    [chain] = snapshot["tree"]["chains"]
+    assert chain["name"] == chain["tickets"][0]["title"] == "A" * 100 + " [redacted-token]"
+    assert GH_CLASSIC[:18] not in json.dumps(snapshot["tree"])

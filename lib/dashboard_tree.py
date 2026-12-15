@@ -11,6 +11,7 @@ from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
 from lib.feeder import FEEDER_TABLE, last_feeder_poll
+from lib.redact import _strip_control, redact
 from lib.ticket_chains import TITLE_LIMIT, tree_chains, tree_tickets
 
 LINK_COLUMNS = frozenset({"depends_on", "split_parent", "ticket_type"})
@@ -42,6 +43,13 @@ def _items(connection: sqlite3.Connection) -> list[dict[str, Any]] | None:
     ]
 
 
+def _redacted_titles(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {**row, "title": None if row.get("title") is None else redact(_strip_control(str(row["title"])))}
+        for row in rows
+    ]
+
+
 def _filings(connection: sqlite3.Connection, tables: Collection[str]) -> list[dict[str, Any]]:
     if "followup_filings" not in tables:
         return []
@@ -64,7 +72,11 @@ def tree(
     items = _items(connection)
     if items is None:
         return None
-    block = tree_chains(tree_tickets(items, tickets, _filings(connection, tables), now=now))
+    block = tree_chains(
+        tree_tickets(
+            _redacted_titles(items), _redacted_titles(tickets), _filings(connection, tables), now=now
+        )
+    )
     for chain in block["chains"]:
         chain["id"] = _clean(chain["id"], REF_LIMIT)
         chain["name"] = _clean(chain["name"], TITLE_LIMIT)
