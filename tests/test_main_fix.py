@@ -142,6 +142,12 @@ NO_HEAD = MainRead(None, False, green_run=950)
         (OPEN, FAILED, False, REPAIRED, REPAIRED + 1, ()),
         (OPEN, RED_READ, None, REPAIRED, REPAIRED + 1, ()),
         (OPEN, RED_READ, False, None, REPAIRED + 1, (Retire(OPEN), File(RED))),
+        (OPEN, RERUN, True, None, REPAIRED + 1, (Retire(OPEN),)),
+        (COVERING, MainRead(None, False, green_run=900, green_head="b" * 40), True, None, REPAIRED + 1, (Retire(COVERING),)),
+        (OPEN, RERUN, False, None, REPAIRED + 1, (Retire(OPEN),)),
+        (OPEN, RERUN, None, None, REPAIRED + 1, ()),
+        (COVERING, replace(OLDER, green_head="b" * 40), True, None, REPAIRED + 1, ()),
+        (OPEN, RERUN, True, REPAIRED, REPAIRED + 1, ()),
         (OPEN, UNKNOWN, False, None, REPAIRED + 1, ()),
         (OPEN, UNKNOWN, False, None, OPEN.filed_at + VERIFY_SECONDS, (Overdue(OPEN),)),
         (OPEN, UNKNOWN, None, None, OPEN.filed_at + VERIFY_SECONDS, ()),
@@ -168,9 +174,13 @@ def test_covered_run_reads_only_the_red_checks_list() -> None:
 
 def test_verified_needs_a_revision_no_issue_or_comment_reported_red() -> None:
     commented = replace(OPEN, body=f"`main` is red at `{HEAD}`.\n`main` is still red, now at `{'e' * 40}`.")
-    assert verified(commented, VERIFIED)
-    assert not verified(commented, replace(VERIFIED, green_head=HEAD))
-    assert not verified(commented, replace(VERIFIED, green_head="e" * 40))
+    assert verified(commented, VERIFIED, repaired=True)
+    assert not verified(commented, replace(VERIFIED, green_head=HEAD), repaired=True)
+    assert not verified(commented, replace(VERIFIED, green_head="e" * 40), repaired=True)
+    assert verified(commented, replace(VERIFIED, green_head=HEAD), repaired=False)
+    assert verified(commented, replace(VERIFIED, green_head="e" * 40), repaired=False)
+    assert not verified(commented, NO_HEAD, repaired=False)
+    assert not verified(COVERING, replace(OLDER, green_head="b" * 40), repaired=False)
 
 
 def test_main_green_needs_every_required_check_at_one_revision() -> None:

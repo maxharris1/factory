@@ -117,6 +117,7 @@ from lib.main_fix import (
     issue_title,
     marked_issue_fate,
     marker,
+    needs_new_head,
     overdue_comment,
     overdue_marker,
     verified,
@@ -1361,12 +1362,25 @@ class Feeder:
                     issue_open = self.github.issue_state(line.project.repo, row.issue) == "open"
                 except Exception as exc:
                     self.log(f"feeder: cannot read main-fix {repo}#{row.issue}: {safe_ship_error(exc)}")
-            if row is not None and not verified(row, line.read):
+            if row is not None and not verified(row, line.read, repaired=True):
                 line.hold = Wait(f"main-fix {repo}#{row.issue} waits for green required checks on {base}")
             try:
                 repaired_at = None
-                if row is not None and row.state == "open" and issue_open is False:
+                if row is not None and row.state == "open" and (
+                    issue_open is False
+                    or (
+                        issue_open is True
+                        and feed_begun
+                        and line.read.red is None
+                        and not line.read.failed
+                        and not verified(row, line.read, repaired=True)
+                    )
+                ):
                     repaired_at = self._main_fix_repaired_at(line, row)
+                if row is not None and verified(
+                    row, line.read, repaired=needs_new_head(row, issue_open, repaired_at)
+                ):
+                    line.hold = None
                 actions = decide(
                     row,
                     line.read,

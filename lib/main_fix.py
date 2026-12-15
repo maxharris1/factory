@@ -113,7 +113,7 @@ def decide(
     if read.red is None:
         if row is None:
             return ()
-        if feed_begun and not verified(row, read):
+        if feed_begun and not verified(row, read, repaired=needs_new_head(row, issue_open, None)):
             return (Overdue(row),) if _overdue(row, issue_open, feed_begun, None, now) else ()
         if row.state == "filing" or feed_begun or issue_open is False:
             return (Retire(row),)
@@ -137,7 +137,7 @@ def _verify_repair(
     Once VERIFY_SECONDS pass with no new run to settle it, covered red refiles
     and an unknown read is reported on the issue."""
     if read.red is None:
-        if verified(row, read):
+        if verified(row, read, repaired=True):
             return (Retire(row),)
         return (Overdue(row),) if now >= repaired_at + VERIFY_SECONDS else ()
     covered = covered_run(row)
@@ -165,15 +165,22 @@ def _overdue(
     return feed_begun and now >= row.filed_at + VERIFY_SECONDS
 
 
-def verified(row: MainFixRow, read: MainRead) -> bool:
-    """Whether read is green at one revision other than those row reported
-    red, from runs no older than the failures row reported."""
+def needs_new_head(row: MainFixRow, issue_open: bool | None, repaired_at: float | None) -> bool:
+    """Whether green verification must be at a revision row never reported red:
+    true once a repair merged into the base or while the issue's state is unread."""
+    return row.state == "open" and (repaired_at is not None or issue_open is None)
+
+
+def verified(row: MainFixRow, read: MainRead, *, repaired: bool) -> bool:
+    """Whether read is green at one revision from runs no older than the
+    failures row reported. After a repair merges, that revision must also be
+    one row's issue and its comments never reported red."""
     return (
         read.red is None
         and read.green_run is not None
         and read.green_run >= covered_run(row)
         and read.green_head is not None
-        and read.green_head not in red_heads(row)
+        and (not repaired or read.green_head not in red_heads(row))
     )
 
 

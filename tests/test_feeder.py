@@ -1959,6 +1959,48 @@ def test_a_repair_needs_every_required_check_passing_at_one_new_revision(
     assert rows(tmp_path / "orch.db")["1"]["state"] != "waiting-blocked"
 
 
+@pytest.mark.parametrize("run_id", ["900", "902"], ids=["same-run", "newer-run"])
+def test_a_same_sha_rerun_restores_intake_while_the_repair_is_open_and_unmerged(
+    tmp_path: Path, run_id: str
+) -> None:
+    now = [10_000.0]
+    feeder, queue, github, _ = make_feeder(tmp_path, factory_text=REQUIRED_MD, now=now)
+    github.issues["owner/app"] = [issue(42)]
+    red_main(github)
+    dispatcher_for(tmp_path, queue, feeder).poll_once(FeederSource(github))
+    assert main_fixes(github) == [900]
+    assert rows(tmp_path / "orch.db")["42"]["state"] == "waiting-blocked"
+
+    github.main_checks[MAIN] = {"test (2/3)": BaseCheck("test (2/3)", "success", run_id, "7", RED_SHA)}
+    github.fail["issue_state"] = 1
+    now[0] += 60
+    assert feeder.feed_once().errors == 0
+    assert main_fix_rows(tmp_path / "orch.db") == [("open", 900)]
+    assert rows(tmp_path / "orch.db")["42"]["state"] == "waiting-blocked"
+
+    now[0] += 60
+    assert feeder.feed_once().errors == 0
+    assert github.filed[MAIN[0], 900]["state"] == "open"
+    assert issue_comments(github) == []
+    assert main_fix_rows(tmp_path / "orch.db") == [("closed", 900)]
+    assert sorted(pull["head"] for pull in github.pulls.values()) == ["factory/issue-42", "factory/issue-900"]
+
+
+def test_a_merged_repair_with_an_open_issue_still_rejects_a_same_sha_rerun(tmp_path: Path) -> None:
+    now = [10_000.0]
+    feeder, queue, github, _ = make_feeder(tmp_path, factory_text=REQUIRED_MD, now=now)
+    github.issues["owner/app"] = [issue(1)]
+    red_main(github)
+    dispatcher_for(tmp_path, queue, feeder).poll_once(FeederSource(github))
+    github.pulls[MAIN[0], 501]["merged"] = True
+    github.main_checks[MAIN] = {"test (2/3)": BaseCheck("test (2/3)", "success", "900", "7", RED_SHA)}
+
+    now[0] += 60
+    assert feeder.feed_once().errors == 0
+    assert github.filed[MAIN[0], 900]["state"] == "open"
+    assert_held(tmp_path, github)
+
+
 @pytest.mark.parametrize("step", ["file_issue", "file_issue_after"])
 def test_a_crash_around_the_post_leaves_one_issue_after_the_next_poll(
     tmp_path: Path, step: str
