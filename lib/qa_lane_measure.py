@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import importlib
 import os
 import re
 import secrets
@@ -264,9 +265,9 @@ def _default_http_get(url: str) -> int:
 
 @contextmanager
 def _default_open_page() -> Iterator[Any]:
-    from playwright.sync_api import sync_playwright
-
-    with sync_playwright() as playwright:
+    # Optional lane driver, deliberately absent from requirements.txt.
+    sync_api = importlib.import_module("playwright.sync_api")
+    with sync_api.sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         try:
             context = browser.new_context()

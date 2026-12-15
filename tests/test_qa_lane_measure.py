@@ -916,7 +916,7 @@ def test_measure_browser_without_driver_is_unavailable(
 
 def test_lane_probes_require_callable_open_page() -> None:
     with pytest.raises(ValueError, match="callable"):
-        LaneProbes(open_page="chromium")  # type: ignore[arg-type]
+        LaneProbes(open_page="chromium")
 
 
 @pytest.mark.parametrize(
@@ -970,7 +970,7 @@ def test_measure_browser_redacts_sensitive_payloads_and_errors(
 
 def _fake_playwright(monkeypatch: pytest.MonkeyPatch, calls: list[object]) -> _Page:
     page = _Page([_response(200), _console()])
-    page.set_default_timeout = lambda ms: calls.append(("timeout", ms))  # type: ignore[attr-defined]
+    page.set_default_timeout = lambda ms: calls.append(("timeout", ms))
     context = SimpleNamespace(new_page=lambda: page, close=lambda: calls.append("context.close"))
     browser = SimpleNamespace(new_context=lambda: context, close=lambda: calls.append("browser.close"))
 
@@ -979,7 +979,7 @@ def _fake_playwright(monkeypatch: pytest.MonkeyPatch, calls: list[object]) -> _P
         return browser
 
     module = ModuleType("playwright.sync_api")
-    module.sync_playwright = lambda: nullcontext(SimpleNamespace(chromium=SimpleNamespace(launch=launch)))  # type: ignore[attr-defined]
+    module.sync_playwright = lambda: nullcontext(SimpleNamespace(chromium=SimpleNamespace(launch=launch)))
     monkeypatch.setitem(sys.modules, "playwright", ModuleType("playwright"))
     monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
     return page
