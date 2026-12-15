@@ -1,10 +1,15 @@
 import argparse
+import base64
+import fcntl
 import json
 import math
 import os
 import re
+import runpy
 import select
+import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -13,6 +18,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from html.parser import HTMLParser
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 LIVE_ENV = {"ORCH_DB", "ORCH_STATE_DIR", "ORCH_DASHBOARD_DIR", "ORCH_POLL_LOG", "ORCH_DB_BACKUP"}
@@ -23,7 +29,7 @@ class SetupError(Exception):
         super().__init__(message)
         self.kind = kind
         self.stage = stage
-        self.exit_code = 3 if kind == "missing_seeded_run" else 2
+        self.exit_code = {"missing_seeded_run": 3, "journey_failed": 1}.get(kind, 2)
 
 
 def safe_path(path: Path) -> Path:
@@ -151,25 +157,248 @@ def preflight(url: str, timeout: float) -> dict[str, str]:
     return {"live_job": live[1], "qa_run": run}
 
 
+def find_chrome(explicit: Path | None) -> Path:
+    explicit = explicit or os.getenv("CHROME_BIN")
+    browsers = Path(os.getenv("PLAYWRIGHT_BROWSERS_PATH") or Path.home() / ".cache/ms-playwright")
+    candidates = [explicit] if explicit else [
+        *(shutil.which(name) for name in ("google-chrome", "chromium", "chromium-browser", "chrome")),
+        *sorted(browsers.glob("chromium-*/chrome-linux64/chrome"), reverse=True),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ]
+    for candidate in filter(None, candidates):
+        if os.access(candidate, os.X_OK) and Path(candidate).is_file():
+            return Path(candidate)
+    raise SetupError("chrome_missing", "browser", "No Chrome or Chromium found; pass --chrome or set CHROME_BIN")
+
+
+def viewport(text: str) -> tuple[int, int]:
+    match = re.fullmatch(r"([1-9][0-9]{2,3})x([1-9][0-9]{2,3})", text)
+    if not match:
+        raise SetupError("invalid_viewport", "guards", "Expected a viewport like 1440x900")
+    return int(match[1]), int(match[2])
+
+
+class Chrome:
+    """Headless Chromium over --remote-debugging-pipe: NUL-framed CDP JSON on fds 3 and 4."""
+
+    def __init__(self, binary: Path, profile: Path, size: tuple[int, int], timeout: float):
+        self.timeout = timeout
+        to_chrome, self.writer = os.pipe()
+        self.reader, from_chrome = os.pipe()
+
+        def pipes():
+            high = [fcntl.fcntl(fd, fcntl.F_DUPFD, 10) for fd in (to_chrome, from_chrome)]
+            for target, fd in enumerate(high, 3):
+                os.dup2(fd, target)
+
+        self.process = subprocess.Popen(
+            [binary, "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+             "--disable-crash-reporter", "--disable-breakpad", "--hide-scrollbars", "--remote-debugging-pipe",
+             f"--user-data-dir={profile}", f"--window-size={size[0]},{size[1]}", "about:blank"],
+            pass_fds=(3, 4), preexec_fn=pipes, start_new_session=True,
+            # Chromium's singleton socket lives under TMPDIR and must fit a 108-byte Unix socket path.
+            env={**os.environ, "TMPDIR": "/tmp"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        os.close(to_chrome)
+        os.close(from_chrome)
+        self.buffer = b""
+        self.next_id = 0
+        self.methods: dict[str, str] = {}
+        self.events: list[dict] = []
+        self.session = None
+
+    def open(self, size: tuple[int, int]) -> None:
+        target = self.send("Target.createTarget", url="about:blank")["targetId"]
+        self.session = self.send("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+        for domain in ("Page", "Runtime", "Network", "Log"):
+            self.send(f"{domain}.enable")
+        self.send("Fetch.enable", patterns=[{"urlPattern": "*"}])
+        self.send("Emulation.setDeviceMetricsOverride", width=size[0], height=size[1], deviceScaleFactor=1, mobile=False)
+
+    def write(self, method: str, params: dict) -> int:
+        self.next_id += 1
+        message = {"id": self.next_id, "method": method, "params": params}
+        if self.session:
+            message["sessionId"] = self.session
+        os.write(self.writer, json.dumps(message).encode() + b"\0")
+        return self.next_id
+
+    def send(self, method: str, **params) -> dict:
+        wanted = self.write(method, params)
+        deadline = time.monotonic() + self.timeout
+        while True:
+            while b"\0" not in self.buffer:
+                if not select.select([self.reader], [], [], max(0, deadline - time.monotonic()))[0]:
+                    raise SetupError("journey_failed", "browser", f"Chrome did not answer {method}")
+                chunk = os.read(self.reader, 1 << 20)
+                if not chunk:
+                    raise SetupError("journey_failed", "browser", "Chrome closed its DevTools pipe")
+                self.buffer += chunk
+            raw, self.buffer = self.buffer.split(b"\0", 1)
+            message = json.loads(raw)
+            if message.get("id") == wanted:
+                if "error" in message:
+                    raise RuntimeError(f"{method}: {message['error'].get('message')}")
+                return message["result"]
+            if "method" in message:
+                self.observe(message["method"], message.get("params", {}))
+
+    def observe(self, method: str, params: dict) -> None:
+        if method == "Fetch.requestPaused":
+            url = urlsplit(params["request"]["url"])
+            if url.path.endswith("/favicon.ico"):
+                self.write("Fetch.fulfillRequest", {"requestId": params["requestId"], "responseCode": 204})
+            elif url.scheme in ("http", "https", "ws", "wss") and url.hostname not in ("127.0.0.1", "localhost", "::1"):
+                self.events.append({"kind": "blocked", "url": params["request"]["url"]})
+                self.write("Fetch.failRequest", {"requestId": params["requestId"], "errorReason": "BlockedByClient"})
+            else:
+                self.write("Fetch.continueRequest", {"requestId": params["requestId"]})
+        elif method == "Network.requestWillBeSent":
+            self.methods[params["requestId"]] = params["request"]["method"]
+        elif method == "Network.responseReceived" and params["response"]["status"] >= 400:
+            self.events.append({"kind": "response", "method": self.methods.get(params["requestId"], "GET"),
+                                "url": params["response"]["url"], "status": params["response"]["status"]})
+        elif method == "Log.entryAdded" and params["entry"]["level"] == "error":
+            entry = params["entry"]
+            self.events.append({"kind": "console", "type": "error", "text": entry["text"], "url": entry.get("url")})
+        elif method == "Runtime.consoleAPICalled" and params["type"] == "error":
+            frames = params.get("stackTrace", {}).get("callFrames") or [{}]
+            text = " ".join(str(arg.get("value", arg.get("description", ""))) for arg in params["args"])
+            self.events.append({"kind": "console", "type": "error", "text": text, "url": frames[0].get("url")})
+        elif method == "Runtime.exceptionThrown":
+            details = params["exceptionDetails"]
+            self.events.append({"kind": "pageerror",
+                                "text": details.get("exception", {}).get("description") or details["text"]})
+
+    def evaluate(self, expression: str):
+        result = self.send("Runtime.evaluate", expression=expression, awaitPromise=True, returnByValue=True)
+        if "exceptionDetails" in result:
+            raise RuntimeError(result["exceptionDetails"]["text"])
+        return result["result"].get("value")
+
+    def wait(self, expression: str, what: str):
+        deadline = time.monotonic() + self.timeout
+        while time.monotonic() < deadline:
+            with suppress(RuntimeError):
+                if value := self.evaluate(expression):
+                    return value
+            time.sleep(0.1)
+        raise SetupError("journey_failed", what, f"Timed out waiting for {what}")
+
+    def click(self, element: str, what: str) -> None:
+        x, y = self.wait(f"""(() => {{ const e = {element}; if (!e) return null;
+            e.scrollIntoView({{block: 'center'}}); const r = e.getBoundingClientRect();
+            return r.width && r.height ? [r.x + r.width / 2, r.y + r.height / 2] : null; }})()""", what)
+        for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+            self.send("Input.dispatchMouseEvent", type=kind, x=x, y=y, button="left", clickCount=1)
+
+    def screenshot(self) -> bytes:
+        self.evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+        return base64.b64decode(self.send("Page.captureScreenshot", format="png")["data"])
+
+    def close(self) -> None:
+        with suppress(OSError, RuntimeError, SetupError, subprocess.TimeoutExpired):
+            self.timeout = 2
+            self.send("Browser.close")
+            self.process.wait(timeout=2)
+        with suppress(ProcessLookupError):
+            os.killpg(self.process.pid, signal.SIGKILL)
+        self.process.wait()
+        for fd in (self.writer, self.reader):
+            os.close(fd)
+
+
+@contextmanager
+def chrome(binary: Path, size: tuple[int, int], timeout: float):
+    with tempfile.TemporaryDirectory(prefix="verify-dashboard-chrome-", ignore_cleanup_errors=True) as profile:
+        browser = Chrome(binary, Path(profile), size, timeout)
+        try:
+            browser.open(size)
+            yield browser
+        finally:
+            browser.close()
+
+
+def by_text(selector: str, text: str) -> str:
+    return f"[...document.querySelectorAll({json.dumps(selector)})].find(e => e.textContent.trim() === {json.dumps(text)})"
+
+
+DASHBOARD_READY = ("document.readyState === 'complete' && document.fonts.status === 'loaded'"
+                   " && document.getElementById('link-text')?.textContent === 'LIVE'")
+SETTLED_PROOF = """(() => {
+  const row = document.querySelector('tr.qa-row.qa-sel th.qa-id');
+  const head = document.querySelector('#qa-proof .qp-head .qa-h');
+  const revision = document.querySelector('#qa-proof .qp-rev code');
+  if (!row || !head || !revision || !document.querySelector('#qa-proof .qp-pre')) return null;
+  const [proof, criterion] = head.textContent.trim().split(' · ');
+  if (proof !== row.textContent.trim() || document.fonts.status !== 'loaded') return null;
+  return {selected: row.textContent.trim(), proof, criterion: criterion || null, tested: revision.textContent.trim()};
+})()"""
+
+
+def checked_png(data: bytes, size: tuple[int, int]) -> bytes:
+    if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR" or struct.unpack(">II", data[16:24]) != size:
+        raise SetupError("journey_failed", "screenshot", f"Screenshot is not a {size[0]}x{size[1]} PNG")
+    return data
+
+
+def revision() -> str | None:
+    result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    return result.stdout.strip() or None
+
+
+def journey(browser: Chrome, url: str, live_job: str, size: tuple[int, int], out: Path) -> dict:
+    started = time.monotonic()
+    browser.send("Page.navigate", url=f"{url}/session-drawer/")
+    browser.click(by_text("a", "Open the Floor"), "Open the Floor")
+    browser.wait(DASHBOARD_READY, "the Floor")
+    browser.click(f"document.querySelector('a.tile[href$=\"&job={live_job}\"]')", "live job tile")
+    browser.click(by_text("#run-thread button", "Sign in with GitHub"), "Sign in with GitHub")
+    browser.wait("document.querySelector('#run-thread')?.innerText.includes('qa-approver')"
+                 " && document.querySelector('#run-composer textarea.rv-input') !== null"
+                 " && document.querySelector('#run-head .sd-badge')?.textContent.trim() === 'LIVE'", "qa-approver LIVE")
+    browser.send("Page.navigate", url=f"{url}/ticket.html#t=maxharris1%2Ffactory%237")
+    browser.click(by_text("a.tb-pick[href*='%237&']", "qa r1 failed"), "qa r1 failed")
+    proof = browser.wait(SETTLED_PROOF, "settled proof")
+    elapsed = time.monotonic() - started
+    screenshot = out / "after-screenshot.png"
+    screenshot.write_bytes(checked_png(browser.screenshot(), size))
+    events = out / "browser-events.json"
+    events.write_text(json.dumps(browser.events, indent=2))
+    judged = runpy.run_path(str(ROOT / "skills/factory/verify-factory/browser_errors.py"))["classify"](
+        browser.events, url, read_only=False)
+    if not judged["pass"]:
+        raise SetupError("journey_failed", "browser errors", json.dumps(judged["unexpected"]))
+    return {
+        "selected_scenario_id": proof["selected"], "proof_scenario_id": proof["proof"],
+        "proof_criterion_id": proof["criterion"], "viewport": f"{size[0]}x{size[1]}", "revision": revision(),
+        "tested_revision": proof["tested"], "screenshot": str(screenshot),
+        "browser_events": str(events), "time_to_first_proof_seconds": round(elapsed, 2),
+    }
+
+
 def verify(args: argparse.Namespace) -> dict:
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise SetupError("invalid_timeout", "guards", "Timeout must be positive and finite")
     scratch = safe_path(args.scratch_dir) if args.scratch_dir else None
-    for path in (args.out_dir, args.screenshot, args.chrome):
+    for path in (args.out_dir, args.chrome):
         if path:
             safe_path(path)
+    size = viewport(args.viewport)
+    root = scratch
+    if args.adopt_url is not None:
+        url = loopback(args.adopt_url)
+        directory = args.lane_dir or os.getenv("QA_LANE_DIR")
+        if not directory:
+            raise SetupError("invalid_lane", "guards", "Pass --lane-dir with --adopt-url or set QA_LANE_DIR")
+        root = safe_path(Path(directory))
+    elif args.lane_dir:
+        raise SetupError("invalid_lane", "guards", "--lane-dir requires --adopt-url")
+    binary = None if args.doctor_only or args.preflight_only else find_chrome(args.chrome)
     with ExitStack() as stack:
         if args.adopt_url is not None:
-            url = loopback(args.adopt_url)
-            directory = args.lane_dir or os.getenv("QA_LANE_DIR")
-            if not directory:
-                raise SetupError("invalid_lane", "guards", "Pass --lane-dir with --adopt-url or set QA_LANE_DIR")
-            root = safe_path(Path(directory))
             env = lane_env(root, url.rsplit(":", 1)[1])
         else:
-            if args.lane_dir:
-                raise SetupError("invalid_lane", "guards", "--lane-dir requires --adopt-url")
-            root = scratch
             if root is None:
                 tmp = safe_path(Path(os.getenv("TMPDIR") or "/tmp"))
                 root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="verify-dashboard-", dir=tmp)))
@@ -178,21 +407,33 @@ def verify(args: argparse.Namespace) -> dict:
         doctor(root, url, env, args.timeout)
         if args.doctor_only:
             return {"ok": True, "stage": "doctor", "url": url}
-        return {"ok": True, "stage": "preflight", "url": url, **preflight(url, args.timeout)}
+        fixture = preflight(url, args.timeout)
+        if args.preflight_only:
+            return {"ok": True, "stage": "preflight", "url": url, **fixture}
+        out = args.out_dir or Path(tempfile.mkdtemp(prefix="dashboard-qa-run-", dir=os.getenv("TMPDIR") or "/tmp"))
+        out.mkdir(parents=True, exist_ok=True)
+        browser = stack.enter_context(chrome(binary, size, args.timeout))
+        return {"ok": True, "stage": "journey", "url": url, **fixture,
+                **journey(browser, url, fixture["live_job"], size, out.resolve())}
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Check the local dashboard lane and ticket 7 fixture.")
+    parser = argparse.ArgumentParser(description=(
+        "Boot or adopt a scratch dashboard lane, pass the verify-factory doctor, sign in through the fixture and "
+        "open ticket 7's failed QA run in headless Chromium. Prints one JSON observation."))
     parser.add_argument("--scratch-dir", type=Path, help="Fresh lane directory to keep after exit")
     parser.add_argument("--adopt-url", help="HTTP loopback origin of a running scratch lane")
     parser.add_argument("--lane-dir", type=Path, help="Adopted lane root (defaults to QA_LANE_DIR)")
     parser.add_argument("--timeout", type=float, default=30, help="Seconds per setup step (default 30)")
-    parser.add_argument("--doctor-only", action="store_true", help="Stop before the session drawer preflight")
-    browser = parser.add_argument_group("Browser options reserved for the signed-in journey")
-    browser.add_argument("--viewport", default="1440x900")
-    browser.add_argument("--out-dir", type=Path)
-    browser.add_argument("--screenshot", type=Path)
-    browser.add_argument("--chrome", type=Path, default=os.getenv("CHROME_BIN"))
+    stop = parser.add_mutually_exclusive_group()
+    stop.add_argument("--doctor-only", action="store_true", help="Stop before the session drawer preflight")
+    stop.add_argument("--preflight-only", action="store_true", help="Stop before starting Chromium")
+    browser = parser.add_argument_group("Signed-in journey")
+    browser.add_argument("--viewport", default="1440x900", help="WIDTHxHEIGHT (default 1440x900)")
+    browser.add_argument("--out-dir", type=Path,
+                         help="Evidence directory for after-screenshot.png and browser-events.json (default: a new temp dir)")
+    browser.add_argument("--chrome", type=Path,
+                         help="Chrome or Chromium binary (default: CHROME_BIN, PATH, then the Playwright cache)")
     args = parser.parse_args()
     try:
         report = verify(args)

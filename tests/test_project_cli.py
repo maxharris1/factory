@@ -1,6 +1,8 @@
 import json
 import socket
+import stat
 import subprocess
+from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
 
@@ -8,6 +10,12 @@ import pytest
 import yaml
 
 from lib import cli
+from lib.commands import common
+from lib.commands.project import LocalTracker, _load_progress, _recorded_plan, _trusted
+from lib.project_manifest import validate_manifest
+from lib.project_profiles import render_profile
+from lib.project_provision import ProvisionApproval, ProvisionHaltError, ProvisionMarker, apply_plan
+from lib.project_provision_plan import CREATE, ProvisionRequest, preview
 
 ORCH = """poll_seconds: 60
 projects:
@@ -475,3 +483,215 @@ def test_plan_errors_and_drift_preserve_progress(project, capsys):
     ]) == 2
     assert "checkout" in capsys.readouterr().err
     assert (in_checkout / "progress.json").read_bytes() == before
+
+
+def _ready_progress(manifest_text: str = MANIFEST):
+    Path("manifest.yml").write_text(manifest_text)
+    assert cli.main(INIT) == 0
+    assert cli.main([
+        "project", "plan", "--state", "state", "--orch", "orch.yml", "--profile", "python",
+        "--visibility", "private", "--create-owner", "acme", "--features-dir", "features",
+    ]) == 0
+    progress = _load_progress(Path("state"))
+    config = common._runtime_config(Path("orch.yml"))
+    trusted = _trusted(config, Path("features"))
+    result = validate_manifest(progress["manifest"]["data"], trusted)
+    assert result.manifest is not None, result.findings
+    return progress, result.manifest, trusted
+
+
+def _tree_snapshot(root: Path) -> dict[Path, tuple[bytes | None, int, int]]:
+    return {
+        p.relative_to(root): (p.read_bytes() if p.is_file() else None, p.stat().st_mode, p.stat().st_mtime_ns)
+        for p in sorted(root.rglob("*"))
+    }
+
+
+def test_recorded_plan_reloads_equal_to_preview(project):
+    assert cli.main(INIT) == 0
+    unplanned = _load_progress(Path("state"))
+    with pytest.raises(ValueError, match="run orch project plan first"):
+        _recorded_plan(unplanned)
+
+    progress, manifest, trusted = _ready_progress()
+    plan, request = _recorded_plan(progress)
+
+    assert request == ProvisionRequest(CREATE, "python", "private", frozenset({"acme"}))
+    assert plan == preview(manifest, trusted, request)
+    assert plan.ready
+
+    result = apply_plan(
+        plan, manifest, trusted, request, ProvisionApproval("alice", plan.digest), LocalTracker(project / "rehearsal"),
+    )
+    assert result.repo_id.startswith("local-")
+
+    for malformed in (
+        {"plan": "not-a-dict"},
+        {"plan": {"request": {}, "plan": {}}},
+        {"plan": {**progress["plan"], "request": {**progress["plan"]["request"], "create_owners": "acme"}}},
+        {"plan": {**progress["plan"], "plan": {**progress["plan"]["plan"], "extra": 1}}},
+    ):
+        with pytest.raises(ValueError, match="run orch project plan first"):
+            _recorded_plan(malformed)
+
+
+def test_local_tracker_rehearses_create_idempotently(project):
+    progress, manifest, trusted = _ready_progress(MANIFEST + "intake: {label: factory:ready}\n")
+    plan, request = _recorded_plan(progress)
+    approval = ProvisionApproval("alice", plan.digest)
+    rehearsal = project / "rehearsal"
+
+    first = apply_plan(plan, manifest, trusted, request, approval, LocalTracker(rehearsal))
+
+    assert first.repo_id.startswith("local-")
+    assert first.labels == ("factory:ready",)
+
+    repo_root = rehearsal / "acme" / "book-vote"
+    branch_root = repo_root / "branches" / "main"
+    rendered = render_profile(manifest, request.profile, plan.repo)
+    for item in rendered:
+        disk = branch_root / item.path
+        assert disk.is_file()
+        assert disk.read_bytes() == item.text.encode()
+        mode = stat.S_IMODE(disk.stat().st_mode)
+        if item.executable:
+            assert mode & 0o111
+        else:
+            assert not (mode & 0o111)
+    assert stat.S_IMODE((branch_root / "scripts/setup.sh").stat().st_mode) & 0o111
+    assert not (stat.S_IMODE((branch_root / "factory.md").stat().st_mode) & 0o111)
+
+    repo_meta = json.loads((repo_root / "repo.json").read_text())
+    assert repo_meta["repo_id"] == first.repo_id
+    assert repo_meta["marker"] == {"project_id": manifest.project_id, "plan_digest": plan.digest}
+    assert json.loads((repo_root / "labels.json").read_text()) == ["factory:ready"]
+    assert json.loads((repo_root / "registration.json").read_text()) == json.loads(
+        json.dumps(asdict(first.registration))
+    )
+    assert LocalTracker(rehearsal).get_staged_registration(plan.repo) == first.registration
+
+    factory_md = branch_root / "factory.md"
+    before_bytes = factory_md.read_bytes()
+    before_mode = factory_md.stat().st_mode
+    assert LocalTracker(rehearsal).create_file(plan.repo, plan.branch, "factory.md", b"tampered", True) is False
+    assert factory_md.read_bytes() == before_bytes
+    assert factory_md.stat().st_mode == before_mode
+
+    before = _tree_snapshot(rehearsal)
+    second = apply_plan(plan, manifest, trusted, request, approval, LocalTracker(rehearsal))
+    assert second == first
+    assert _tree_snapshot(rehearsal) == before
+
+
+def test_local_tracker_halts_on_foreign_state(project):
+    progress, manifest, trusted = _ready_progress(MANIFEST + "intake: {label: factory:ready}\n")
+    plan, request = _recorded_plan(progress)
+    approval = ProvisionApproval("alice", plan.digest)
+
+    unmarked = project / "rehearsal-unmarked"
+    repo_json = unmarked / "acme" / "book-vote" / "repo.json"
+    repo_json.parent.mkdir(parents=True)
+    seed = json.dumps({"repo": "acme/book-vote", "repo_id": "local-foreign", "visibility": "private", "marker": None})
+    repo_json.write_text(seed)
+    with pytest.raises(ProvisionHaltError) as exc:
+        apply_plan(plan, manifest, trusted, request, approval, LocalTracker(unmarked))
+    assert exc.value.code == "repository-exists"
+    assert repo_json.read_text() == seed
+    assert not (repo_json.parent / "branches").exists()
+
+    rehearsal = project / "rehearsal-foreign"
+    apply_plan(plan, manifest, trusted, request, approval, LocalTracker(rehearsal))
+    foreign = rehearsal / "acme" / "book-vote" / "branches" / "main" / "owner-notes.md"
+    foreign.write_bytes(b"foreign content")
+    with pytest.raises(ProvisionHaltError) as exc:
+        apply_plan(plan, manifest, trusted, request, approval, LocalTracker(rehearsal))
+    assert exc.value.code == "unowned-file"
+    assert foreign.read_bytes() == b"foreign content"
+
+    escape_root = project / "rehearsal-escape"
+    tracker = LocalTracker(escape_root)
+    with pytest.raises(ValueError):
+        tracker.create_file(plan.repo, "main", "../../escape", b"bad", False)
+    with pytest.raises(ValueError):
+        tracker.create_file(plan.repo, "main", "../../../../escape", b"bad", False)
+    with pytest.raises(ValueError):
+        tracker.get_repo("../x")
+    assert not escape_root.exists()
+    assert not (project / "escape").exists()
+
+    outside = project / "outside"
+    outside.mkdir()
+    symlink_branch = rehearsal / "acme" / "book-vote" / "branches" / "main" / "escape-link"
+    symlink_branch.symlink_to(outside)
+    with pytest.raises(ValueError):
+        LocalTracker(rehearsal).list_files(plan.repo, "main")
+    with pytest.raises(ValueError):
+        LocalTracker(rehearsal).create_file(plan.repo, "main", "escape-link/pwn.txt", b"x", False)
+    assert not (outside / "pwn.txt").exists()
+
+
+def test_local_tracker_refuses_existing_repo_without_metadata(project):
+    progress, manifest, trusted = _ready_progress(MANIFEST + "intake: {label: factory:ready}\n")
+    plan, request = _recorded_plan(progress)
+    approval = ProvisionApproval("alice", plan.digest)
+
+    rehearsal = project / "rehearsal-missing-meta"
+    apply_plan(plan, manifest, trusted, request, approval, LocalTracker(rehearsal))
+    repo_json = rehearsal / "acme" / "book-vote" / "repo.json"
+    repo_json.unlink()
+    before = _tree_snapshot(rehearsal)
+
+    with pytest.raises(ProvisionHaltError) as exc:
+        apply_plan(plan, manifest, trusted, request, approval, LocalTracker(rehearsal))
+    assert exc.value.code == "repository-exists"
+    assert not repo_json.exists()
+    assert _tree_snapshot(rehearsal) == before
+
+    public_request = ProvisionRequest(CREATE, "python", "public", frozenset({"acme"}))
+    public_plan = preview(manifest, trusted, public_request)
+    assert public_plan.ready
+    with pytest.raises(ProvisionHaltError) as exc:
+        apply_plan(
+            public_plan,
+            manifest,
+            trusted,
+            public_request,
+            ProvisionApproval("alice", public_plan.digest),
+            LocalTracker(rehearsal),
+        )
+    assert exc.value.code == "repository-exists"
+    assert not repo_json.exists()
+    assert _tree_snapshot(rehearsal) == before
+
+    with pytest.raises(ProvisionHaltError) as exc:
+        LocalTracker(rehearsal).create_repo(plan.repo, "private", ProvisionMarker(manifest.project_id, plan.digest))
+    assert exc.value.code == "repository-exists"
+    assert not repo_json.exists()
+    assert _tree_snapshot(rehearsal) == before
+
+    for label, setup in (
+        (
+            "populated",
+            lambda d: (
+                (d / "branches" / "main").mkdir(parents=True),
+                (d / "branches" / "main" / "README.md").write_bytes(b"hi"),
+            ),
+        ),
+        ("empty-dir", lambda d: d.mkdir(parents=True)),
+        ("file-collision", lambda d: (d.parent.mkdir(parents=True, exist_ok=True), d.write_bytes(b"not a dir"))),
+    ):
+        root = project / f"rehearsal-{label}"
+        repo_dir = root / "acme" / "book-vote"
+        setup(repo_dir)
+        snap = _tree_snapshot(root)
+        with pytest.raises(ProvisionHaltError, match="repository-exists"):
+            apply_plan(plan, manifest, trusted, request, approval, LocalTracker(root))
+        assert _tree_snapshot(root) == snap
+        with pytest.raises(ProvisionHaltError, match="repository-exists"):
+            LocalTracker(root).create_repo(plan.repo, "private", ProvisionMarker(manifest.project_id, plan.digest))
+        assert _tree_snapshot(root) == snap
+
+    sibling = project / "rehearsal-sibling"
+    (sibling / "acme" / "other-repo").mkdir(parents=True)
+    result = apply_plan(plan, manifest, trusted, request, approval, LocalTracker(sibling))
+    assert result.repo_id.startswith("local-")

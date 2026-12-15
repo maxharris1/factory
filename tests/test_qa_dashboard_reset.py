@@ -1,8 +1,11 @@
 import hashlib
+import http.client
+import importlib.util
 import json
 import os
 import shutil
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -77,6 +80,8 @@ def test_roundtrip_fails_when_restore_does_not_restore(
 
     assert not (out / "roundtrip.json").exists()
     assert fresh_title(root) == PROBE
+    diagnostic = json.loads((out / "diagnostic.json").read_text())
+    assert (diagnostic["step"], diagnostic["probe_written"]) == ("read-after", True)
 
 
 def test_roundtrip_refuses_output_inside_the_lane_root(tmp_path: Path, env: dict[str, str]) -> None:
@@ -231,6 +236,7 @@ def test_refuses_before_mutation(
     assert reason in capsys.readouterr().err
     assert tree(lanes) == before
     assert not out.exists()
+    assert not (out / "diagnostic.json").exists()
     assert fresh_title(a) == fresh_title(b) == SEEDED
 
 
@@ -258,6 +264,147 @@ def test_refusal_after_the_probe_write_is_not_a_decline(
     assert qa_dashboard_reset.main(["roundtrip", *lane_args(root), "--out", str(out)], env=env) == 1
 
     assert not (out / "roundtrip.json").exists()
+    assert json.loads((out / "diagnostic.json").read_text())["step"] == "restore"
+
+
+def seed_two_lanes(tmp_path: Path) -> tuple[Path, Path]:
+    a, b = tmp_path / "lanes" / "a", tmp_path / "lanes" / "b"
+    assert qa_dashboard_reset.main(["seed", *lane_args(a)]) == 0
+    assert qa_dashboard_reset.main(["seed", "--root", str(b), "--lane", "other", "--run-id", "run-1"]) == 0
+    with sqlite3.connect(b / "orch.db") as conn:
+        conn.execute("UPDATE feeder_items SET title = 'sentinel-b' WHERE issue = '4'")
+    conn.close()
+    return a, b
+
+
+def serve_seeded_run(root: Path, site: Path) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "qa_lane_http", qa_dashboard_reset.ROOT / "deploy" / "factory-dashboard-http.py"
+    )
+    server_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server_module)
+    lane = qa_dashboard_reset._lane()
+    argv = ["snapshot", "--db", str(root / "orch.db"), "--out", str(site), "--evals-dir", str(root / "evals")]
+    assert dashboard_cli.main(argv) == 0
+    server = server_module.make_server("127.0.0.1", 0, site)
+    config = server_module.DirectConfig(
+        db=root / "orch.db", factory=qa_dashboard_reset.ROOT, ttl=0, qa_evidence=lane.evidence_root(root)
+    )
+    server.evidence = server_module.DirectEvidence(config)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def get(path: str) -> tuple[int, str, bytes]:
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=30)
+        try:
+            connection.request("GET", path)
+            response = connection.getresponse()
+            return response.status, response.getheader("content-type", ""), response.read()
+        finally:
+            connection.close()
+
+    try:
+        status, _, body = get("/status.json")
+        assert status == 200
+        [title] = [t["title"] for t in json.loads(body)["tickets"] if (t["repo"], t["ticket_id"]) == (REPO, "4")]
+        assert title == SEEDED
+        status, _, body = get("/tickets.json")
+        assert status == 200
+        [run] = json.loads(body)["tickets"][f"{REPO}#5"]["qa"]
+        assert run["evidence"] == "present"
+        status, content_type, body = get(f"/qa/runs/{lane.QA_RUN['run_id']}/lane-1/qa-1/shot.png")
+        assert (status, content_type) == (200, "image/png")
+        assert body.startswith(b"\x89PNG")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_two_roundtrips_keep_the_other_lane_evidence_and_serving(tmp_path: Path, env: dict[str, str]) -> None:
+    a, b = seed_two_lanes(tmp_path)
+    other, evidence = tree(b), tree(a / "qa-evidence")
+
+    for out in (tmp_path / "out1", tmp_path / "out2"):
+        assert qa_dashboard_reset.main(["roundtrip", *lane_args(a), "--out", str(out)], env=env) == 0
+        record = json.loads((out / "roundtrip.json").read_text())
+        assert (record["before_title"], record["probe_title"], record["after_title"]) == (SEEDED, PROBE, SEEDED)
+        assert record["digest_matched"] is True
+        qa_fixture_db.check_record(record["evidence"])
+
+    assert tree(b) == other
+    assert fresh_title(b) == "sentinel-b"
+    assert tree(a / "qa-evidence") == evidence
+    serve_seeded_run(a, tmp_path / "site")
+
+
+def test_partial_failure_leaves_a_bounded_diagnostic_and_recovers(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = seed_two_lanes(tmp_path)
+    other, out = tree(b), tmp_path / "out"
+    handle = qa_fixture_db.LaneHandle("dashboard", "run-1", a.resolve(), a.resolve() / "orch.db")
+    seeded_digest = qa_fixture_db.aggregate(handle)
+
+    def crash(handle: qa_fixture_db.LaneHandle, *, env: object = None) -> None:
+        raise sqlite3.OperationalError("database is locked " + "x" * 5000)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(qa_fixture_db, "restore", crash)
+        assert qa_dashboard_reset.main(["roundtrip", *lane_args(a), "--out", str(out)], env=env) == 1
+
+    assert not (out / "roundtrip.json").exists()
+    raw = (out / "diagnostic.json").read_bytes()
+    assert len(raw) <= 4096
+    assert SEEDED.encode() not in raw and PROBE.encode() not in raw
+    diagnostic = json.loads(raw)
+    assert (diagnostic["step"], diagnostic["probe_written"]) == ("restore", True)
+    assert diagnostic["error"] == "OperationalError"
+    qa_fixture_db.check_record(diagnostic["evidence"])
+    assert diagnostic["evidence"]["tables"]["feeder_items"]["changed"] is True
+    assert tree(b) == other
+
+    assert qa_dashboard_reset.main(["reset", *lane_args(a)], env=env) == 0
+    assert fresh_title(a) == SEEDED
+    assert qa_fixture_db.aggregate(handle) == seeded_digest
+    assert qa_dashboard_reset.main(["roundtrip", *lane_args(a), "--out", str(tmp_path / "again")], env=env) == 0
+
+
+def test_a_diagnostic_over_the_cap_drops_unchanged_tables_then_evidence(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handle = qa_fixture_db.LaneHandle("dashboard", "run-1", tmp_path, tmp_path / "orch.db")
+    stat = qa_fixture_db.TableStat
+    before = {f"table_{n:03}": stat(1, "x") for n in range(80)}
+    after = {**before, "table_000": stat(2, "y")}
+    base = {"lane": "dashboard", "run_id": "run-1", "step": "restore"}
+
+    capped = qa_dashboard_reset._capped
+    trimmed = json.loads(capped({**base, "evidence": qa_fixture_db.evidence(handle, before, after)}))
+    assert list(trimmed["evidence"]["tables"]) == ["table_000"]
+    assert trimmed["unchanged_tables"] == 79
+    qa_fixture_db.check_record(trimmed["evidence"])
+
+    changed = {name: stat(2, "y") for name in before}
+    dropped = json.loads(capped({**base, "evidence": qa_fixture_db.evidence(handle, before, changed)}))
+    assert dropped["evidence"] is None
+
+
+@pytest.mark.parametrize("name", ["roundtrip.json", "diagnostic.json"])
+def test_roundtrip_refuses_an_out_dir_that_already_holds_a_record(
+    tmp_path: Path, env: dict[str, str], capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    root, out = tmp_path / "lane", tmp_path / "out"
+    assert qa_dashboard_reset.main(["seed", *lane_args(root)], env=env) == 0
+    out.mkdir()
+    (out / name).write_text("earlier run")
+
+    assert qa_dashboard_reset.main(["roundtrip", *lane_args(root), "--out", str(out)], env=env) == 2
+
+    assert "already holds" in capsys.readouterr().err
+    assert (out / name).read_text() == "earlier run"
+    assert sorted(p.name for p in out.iterdir()) == [name]
+    assert fresh_title(root) == SEEDED
 
 
 def non_empty_dir(tmp_path: Path, home: Path) -> tuple[Path, dict[str, str]]:
@@ -314,3 +461,40 @@ def test_seed_refuses_a_non_empty_or_live_root(
 
     assert reason in capsys.readouterr().err
     assert tree(tmp_path) == before
+
+
+def test_diagnostic_error_never_quotes_row_values(tmp_path: Path, env: dict[str, str]) -> None:
+    root, out = tmp_path / "lane", tmp_path / "out"
+    assert qa_dashboard_reset.main(["seed", *lane_args(root)], env=env) == 0
+    with sqlite3.connect(root / "orch.db") as conn:
+        conn.execute("UPDATE qa_runs SET round = 'draft QA notes' WHERE ticket_id = '5'")
+    conn.close()
+
+    assert qa_dashboard_reset.main(["roundtrip", *lane_args(root), "--out", str(out)], env=env) == 1
+
+    raw = (out / "diagnostic.json").read_bytes()
+    assert b"draft QA notes" not in raw
+    assert json.loads(raw)["error"] == "ValueError"
+
+
+def test_every_failed_roundtrip_is_told_to_reset_before_retrying(
+    tmp_path: Path, env: dict[str, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "lane"
+    assert qa_dashboard_reset.main(["seed", *lane_args(root)], env=env) == 0
+    handle = qa_fixture_db.LaneHandle("dashboard", "run-1", root.resolve(), root.resolve() / "orch.db")
+    baseline = qa_fixture_db._baseline(handle)[0]
+    saved = baseline.read_bytes()
+    baseline.write_bytes(b"not a sqlite database" * 100)
+    assert qa_dashboard_reset.main(["roundtrip", *lane_args(root), "--out", str(tmp_path / "out1")], env=env) == 1
+    baseline.write_bytes(saved)
+    capsys.readouterr()
+
+    assert qa_dashboard_reset.main(["roundtrip", *lane_args(root), "--out", str(tmp_path / "out2")], env=env) == 1
+
+    diagnostic = json.loads((tmp_path / "out2" / "diagnostic.json").read_text())
+    assert (diagnostic["step"], diagnostic["probe_written"]) == ("read-before", False)
+    assert "run reset before the next roundtrip" in capsys.readouterr().err
+    assert "says whether the lane needs" not in (qa_dashboard_reset.__doc__ or "")
+    assert qa_dashboard_reset.main(["reset", *lane_args(root)], env=env) == 0
+    assert qa_dashboard_reset.main(["roundtrip", *lane_args(root), "--out", str(tmp_path / "out3")], env=env) == 0

@@ -115,7 +115,7 @@ commands:
   experiments      offline reproducible experiment report comparing outcomes, attribution and recovery
   initiative       preview ready layers, authorize staged publication, and inspect initiative evidence status
   project          validate discovery records, adopt checkouts, and preview project plans
-  knowledge        inspect project-scoped knowledge claims and why each is current
+  knowledge        inspect, challenge, or supersede project-scoped knowledge claims
   log-message      log one manual bot-to-bot message to dispatcher.log
   poll             poll configured trackers and dispatch work
   qa-worker        claim qa jobs and run their cloud QA lanes
@@ -316,12 +316,28 @@ knowledge inspect --caller ID [--role operator|driver] (--repo OWNER/NAME | --pr
                   [--include-global] [--claim-key K | --claim-id ID]
                   [--include superseded|expired|conflicting|overridden|revoked]...
                   [--orch PATH] [--db PATH] [--json]
-  Read-only: authorize --caller against orch.yml trust roots, then list the
-  claims in one registered project's scope from the claim store in --db
-  (default $ORCH_DB) with why each is current, its provenance and the
-  fingerprint and version an edit must name. Exits 0 on success, 1 on a
-  refusal (its code and message, as JSON on stdout with --json, else on
-  stderr), and 2 on usage or configuration errors.
+knowledge challenge --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
+                    [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]
+                    [--include-global] --claim-id ID --expected-fingerprint SHA256
+                    [--expected-version N] --statement TEXT --reason TEXT --ref REF
+                    [--url URL] [--orch PATH] [--db PATH] [--json]
+knowledge supersede --caller ID [--role operator|driver] (--repo OWNER/NAME | --project ID)
+                    [--owner ID] [--subsystem S]... [--initiative ID] [--ticket ID]
+                    [--include-global] --claim-id ID --expected-fingerprint SHA256
+                    [--expected-version N] --statement TEXT --reason TEXT --ref REF
+                    [--url URL] [--authority LEVEL] [--base-revision SHA]
+                    [--evidence KIND LOCATOR SUMMARY]... [--orch PATH] [--db PATH]
+                    [--json]
+  Authorize --caller against orch.yml trust roots within one registered
+  project's scope in --db (default $ORCH_DB). inspect is read-only and lists
+  in-scope claims with why each is current, its provenance and the
+  fingerprint and version an edit must name. challenge and supersede record
+  provenance via compare-and-swap on --expected-fingerprint (and optional
+  --expected-version); supersede requires an operator caller and enforces
+  base-revision and supporting --evidence gates on protected or elevated
+  policy claims. Exits 0 on success, 1 on a refusal (its code and message,
+  as JSON on stdout with --json, else on stderr), and 2 on usage or
+  configuration errors.
 
 log-message --repo OWNER/NAME [--pr N] --from BOT --to BOT [--kind KIND]
             [--log PATH]
