@@ -25,10 +25,12 @@ from lib.knowledge_generalization import (
     EligibilityError,
     GeneralizationApproval,
     GeneralizationCandidate,
+    OriginAuditRecord,
     OriginPrivacyContext,
     PreferenceNotGeneralizableError,
     ProposalStatus,
     SanitizationError,
+    lookup_origin_link,
     propose_generalization,
     publish_general_lesson,
     verify_sanitized,
@@ -36,7 +38,7 @@ from lib.knowledge_generalization import (
 from lib.knowledge_retrieval import RetrievalRequest, rebuild_index, retrieve
 from lib.knowledge_store import KnowledgeStore, claim_fingerprint
 from lib.orch_yml import OrchConfig
-from lib.project_identity import ProjectIdentityRegistry, project_id
+from lib.project_identity import ProjectIdentityError, ProjectIdentityRegistry, project_id
 from lib.project_manifest import (
     MANIFEST_VERSION,
     ManifestRepo,
@@ -697,4 +699,114 @@ def test_publication_refuses_any_live_claim_on_the_lesson_key(world: World, seed
     before = _snapshot(world.store)
     with pytest.raises(EligibilityError):
         _publish(world, _approval(world, draft), **candidate)
+    assert _snapshot(world.store) == before
+
+
+def _planned_publication(world: World):
+    draft = _propose(world)
+    approval = _approval(world, draft)
+    scratch_db = world.index.with_name("scratch-lookup.db")
+    with closing(sqlite3.connect(scratch_db)) as conn:
+        knowledge_store.upgrade(conn)
+    scratch = KnowledgeStore(scratch_db)
+    scratch.record(world.source)
+    return publish_general_lesson(_candidate(world), approval, trusted=world.trusted, store=scratch, now=NOW)
+
+
+def test_origin_link_lookup_is_origin_only(world: World):
+    draft = _propose(world)
+    approval = _approval(world, draft)
+    published = _publish(world, approval)
+    before = _snapshot(world.store)
+
+    origin_query = ClaimResolutionQuery(requester_repo=ORIGIN_REPO)
+    other_query = ClaimResolutionQuery(requester_repo=OTHER_REPO)
+
+    record = lookup_origin_link(
+        published.lesson.claim_id, query=origin_query, trusted=world.trusted, store=world.store, now=NOW
+    )
+    assert isinstance(record, OriginAuditRecord)
+    assert record.link == draft.origin_link
+    assert (record.lesson_claim_id, record.audit_claim_id) == (
+        published.lesson.claim_id,
+        published.audit_claim.claim_id,
+    )
+    assert (record.reviewer, record.approved_at) == (REVIEWER, approval.approved_at)
+
+    other_active = world.store.read(other_query, registry=world.trusted.registry, now=NOW).active
+    assert published.lesson.claim_id in {claim.claim_id for claim in other_active}
+    assert (
+        lookup_origin_link(
+            published.lesson.claim_id, query=other_query, trusted=world.trusted, store=world.store, now=NOW
+        )
+        is None
+    )
+
+    for bad_id in ("general-" + "0" * 32, published.audit_claim.claim_id, "general-" + "z" * 32, "not-a-lesson"):
+        assert (
+            lookup_origin_link(bad_id, query=origin_query, trusted=world.trusted, store=world.store, now=NOW) is None
+        )
+
+    unregistered = ClaimResolutionQuery(requester_repo="unknown/repo")
+    for candidate_id in (published.lesson.claim_id, "not-a-lesson"):
+        with pytest.raises(ProjectIdentityError):
+            lookup_origin_link(candidate_id, query=unregistered, trusted=world.trusted, store=world.store, now=NOW)
+
+    assert _snapshot(world.store) == before
+
+    revoked_db = world.index.with_name("revoked-lesson.db")
+    with closing(sqlite3.connect(revoked_db)) as conn:
+        knowledge_store.upgrade(conn)
+    revoked_store = KnowledgeStore(revoked_db)
+    revoked_store.record(published.audit_claim)
+    revoked_store.record(replace(published.lesson, state=ClaimState.REVOKED))
+    before_revoked = _snapshot(revoked_store)
+    assert (
+        lookup_origin_link(
+            published.lesson.claim_id, query=origin_query, trusted=world.trusted, store=revoked_store, now=NOW
+        )
+        == record
+    )
+    assert _snapshot(revoked_store) == before_revoked
+
+
+def _tamper_statement(claim: KnowledgeClaim, **updates) -> KnowledgeClaim:
+    payload = json.loads(claim.statement)
+    payload.update(updates)
+    return replace(claim, statement=json.dumps(payload, sort_keys=True))
+
+
+def _drop_statement_key(claim: KnowledgeClaim, key: str) -> KnowledgeClaim:
+    payload = json.loads(claim.statement)
+    payload.pop(key)
+    return replace(claim, statement=json.dumps(payload, sort_keys=True))
+
+
+@pytest.mark.parametrize(
+    ("mutate", "requester_repo"),
+    [
+        (lambda c: replace(c, state=ClaimState.REVOKED), ORIGIN_REPO),
+        (lambda c: replace(c, expires_at=NOW - timedelta(minutes=1)), ORIGIN_REPO),
+        (lambda c: replace(c, scope=ClaimScope.for_project(OTHER)), OTHER_REPO),
+        (lambda c: _tamper_statement(c, lesson_claim_id="general-" + "0" * 32), ORIGIN_REPO),
+        (lambda c: _tamper_statement(c, proposal_digest="0" * 64), ORIGIN_REPO),
+        (lambda c: _drop_statement_key(c, "source_claim_id"), ORIGIN_REPO),
+        (lambda c: replace(c, statement="not json"), ORIGIN_REPO),
+        (lambda c: replace(c, source=replace(c.source, kind="test_proof")), ORIGIN_REPO),
+    ],
+)
+def test_origin_link_lookup_refuses_foreign_or_withheld_audit_rows(world: World, mutate, requester_repo: str):
+    planned = _planned_publication(world)
+    world.store.record(mutate(planned.audit_claim))
+    before = _snapshot(world.store)
+    assert (
+        lookup_origin_link(
+            planned.lesson.claim_id,
+            query=ClaimResolutionQuery(requester_repo=requester_repo),
+            trusted=world.trusted,
+            store=world.store,
+            now=NOW,
+        )
+        is None
+    )
     assert _snapshot(world.store) == before
