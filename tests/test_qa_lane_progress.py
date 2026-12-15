@@ -228,6 +228,24 @@ def test_seed_accept_only_with_agent_id(tmp_path: Path) -> None:
             "observed": {"CHECKPOINT": 40.0},
             "agent_id": "secret-leak",
         }),
+        json.dumps({
+            "lane_id": "lane-1",
+            "run_id": "run-1",
+            "attempt": 1,
+            "runner": "cursor-cloud",
+            "reached": "CHECKPOINT",
+            "observed": {"CHECKPOINT": 40.0},
+            "observer": "maybe",
+        }),
+        json.dumps({
+            "lane_id": "lane-1",
+            "run_id": "run-1",
+            "attempt": 1,
+            "runner": "cursor-cloud",
+            "reached": "CHECKPOINT",
+            "observed": {"CHECKPOINT": 40.0},
+            "observer": True,
+        }),
     ],
 )
 def test_corrupt_or_foreign_file_starts_empty(tmp_path: Path, payload: str) -> None:
@@ -385,6 +403,157 @@ def test_unsafe_lane_id_rejected(tmp_path: Path) -> None:
     bad = _attempt(lane_id="../escape")
     with pytest.raises(ValueError):
         recorder.load(bad)
+
+
+@pytest.mark.parametrize(
+    ("observer", "milestones", "expected_stage", "expected_accept_activity", "expected_activity_checkpoint"),
+    [
+        (
+            "unavailable",
+            {Milestone.RUNNER_ACCEPTED: 10.0},
+            "accepted-observer-unavailable",
+            "unknown:not-observable",
+            "unknown:not-observable",
+        ),
+        (
+            "unavailable",
+            {Milestone.RUNNER_ACCEPTED: 10.0, Milestone.FIRST_ACTIVITY: 25.0},
+            "accepted-observer-unavailable",
+            15.0,
+            "unknown:not-observable",
+        ),
+        (
+            "unavailable",
+            {Milestone.RUNNER_ACCEPTED: 10.0, Milestone.CHECKPOINT: 30.0},
+            "checkpoint-without-bundle",
+            "unknown:not-observable",
+            "unknown:not-observable",
+        ),
+        (
+            "unavailable",
+            {Milestone.RUNNER_ACCEPTED: 10.0, Milestone.CHECKPOINT: 30.0, Milestone.BUNDLE: 40.0},
+            "handover-complete",
+            "unknown:not-observable",
+            "unknown:not-observable",
+        ),
+        (
+            "available",
+            {Milestone.RUNNER_ACCEPTED: 10.0},
+            "accepted-without-activity",
+            "unknown:not-reached",
+            "unknown:not-reached",
+        ),
+    ],
+    ids=[
+        "unavailable-accepted",
+        "unavailable-first-activity",
+        "unavailable-checkpoint",
+        "unavailable-bundle",
+        "available-accepted-control",
+    ],
+)
+def test_observer_state_diagnosis(
+    observer: str,
+    milestones: dict[Milestone, float],
+    expected_stage: str,
+    expected_accept_activity: float | str,
+    expected_activity_checkpoint: float | str,
+) -> None:
+    attempt = _attempt()
+    progress = LaneProgress(attempt=attempt, activity_observable=True, observer=observer)
+    for milestone, ts in milestones.items():
+        progress = observe(progress, attempt, milestone, ts)
+
+    diagnosis = diagnose(progress)
+    assert diagnosis.stage == expected_stage
+    assert diagnosis.intervals["accept→activity"] == expected_accept_activity
+    assert diagnosis.intervals["activity→checkpoint"] == expected_activity_checkpoint
+
+
+def test_legacy_record_without_observer_is_unknown(tmp_path: Path) -> None:
+    attempt = _attempt()
+    recorder = ProgressRecorder(tmp_path)
+    path = recorder.path_for(attempt)
+    path.write_text(
+        json.dumps({
+            "lane_id": attempt.lane_id,
+            "run_id": attempt.run_id,
+            "attempt": attempt.attempt,
+            "runner": attempt.runner,
+            "reached": "RUNNER_ACCEPTED",
+            "observed": {"RUNNER_ACCEPTED": 10.0},
+        }),
+        encoding="utf-8",
+    )
+
+    loaded = recorder.load(attempt)
+    assert loaded.observer is None
+    diag = diagnose(loaded)
+    assert diag.stage == "accepted-observer-unknown"
+    assert diag.intervals["accept→activity"] == "unknown:not-recorded"
+    assert diag.intervals["activity→checkpoint"] == "unknown:not-recorded"
+
+    updated = recorder.record(attempt, Milestone.CHECKPOINT, 30.0)
+    assert updated.observer is None
+    assert diagnose(updated).stage == "checkpoint-without-bundle"
+    assert diagnose(updated).intervals["accept→activity"] == "unknown:not-recorded"
+    assert diagnose(updated).intervals["activity→checkpoint"] == "unknown:not-recorded"
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert set(raw.keys()) == SERIALIZED_KEYS
+    assert raw["observer"] is None
+
+    cp_attempt = _attempt(lane_id="lane-legacy-cp")
+    cp_path = recorder.path_for(cp_attempt)
+    cp_path.write_text(
+        json.dumps({
+            "lane_id": cp_attempt.lane_id,
+            "run_id": cp_attempt.run_id,
+            "attempt": cp_attempt.attempt,
+            "runner": cp_attempt.runner,
+            "reached": "CHECKPOINT",
+            "observed": {"RUNNER_ACCEPTED": 10.0, "CHECKPOINT": 30.0},
+        }),
+        encoding="utf-8",
+    )
+    cp_loaded = recorder.load(cp_attempt)
+    assert cp_loaded.observer is None
+    assert diagnose(cp_loaded).stage == "checkpoint-without-bundle"
+
+
+def test_observer_is_sticky(tmp_path: Path) -> None:
+    attempt = _attempt()
+    recorder = ProgressRecorder(tmp_path)
+
+    recorder.record(attempt, Milestone.RUNNER_ACCEPTED, 10.0, observer="available")
+    marked = recorder.mark_unavailable(attempt)
+    assert marked.observer == "unavailable"
+    assert marked.reached is Milestone.RUNNER_ACCEPTED
+
+    raw = json.loads(recorder.path_for(attempt).read_text(encoding="utf-8"))
+    assert raw["observer"] == "unavailable"
+    assert recorder.load(attempt, observer="available").observer == "unavailable"
+
+    after_record = recorder.record(attempt, Milestone.CHECKPOINT, 25.0, observer="available")
+    assert after_record.observer == "unavailable"
+    assert json.loads(recorder.path_for(attempt).read_text(encoding="utf-8"))["observer"] == "unavailable"
+
+    after_observe = observe(after_record, attempt, Milestone.BUNDLE, 40.0)
+    assert after_observe.observer == "unavailable"
+
+    fresh_attempt = _attempt(lane_id="lane-fresh-unavail")
+    fresh_marked = recorder.mark_unavailable(fresh_attempt)
+    assert fresh_marked.observer == "unavailable"
+    assert fresh_marked.reached is None
+    assert recorder.path_for(fresh_attempt).exists()
+    assert json.loads(recorder.path_for(fresh_attempt).read_text(encoding="utf-8"))["observer"] == "unavailable"
+
+    same_ms_attempt = _attempt(lane_id="lane-same-milestone")
+    recorder.record(same_ms_attempt, Milestone.RUNNER_ACCEPTED, 10.0, observer="available")
+    saved_same_ms = recorder.record(same_ms_attempt, Milestone.RUNNER_ACCEPTED, 20.0, observer="unavailable")
+    assert saved_same_ms.observer == "unavailable"
+    assert saved_same_ms.observed == {Milestone.RUNNER_ACCEPTED: 10.0}
+    assert json.loads(recorder.path_for(same_ms_attempt).read_text(encoding="utf-8"))["observer"] == "unavailable"
 
 
 def _saved(lab: Lab, lane: int = 1) -> LaneProgress:
