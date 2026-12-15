@@ -16,7 +16,7 @@ Open a QA verdict on the Ticket page, compare the scenarios with their proof and
 ## How to get to it (user POV)
 
 1. Open `http://127.0.0.1:${QA_LANE_PORT:-8787}/session-drawer/`, note the `live` job and click `Open the Floor`. Click its tile and choose `Sign in with GitHub` in the run view.
-2. In the same browser open `/ticket.html#t=maxharris1%2Ffactory%237`. Click `qa r1 failed` in the strip of runs.
+2. In the same browser open `/ticket.html#t=maxharris1%2Ffactory%237`. Click `qa 1 · failed` in the strip of runs.
 3. Select a scenario to read its proof. Use `Lanes` under the table to open a recording.
 4. For a QA-parked ticket open `/ticket.html#t=maxharris1%2Ffactory%238` or `%239` and click its last `qa` cell in the strip of runs. Click `Waive QA` in the sign-off bar.
 
