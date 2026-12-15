@@ -512,3 +512,366 @@ def score_challenges(trials: Sequence[AdjudicatedTrial]) -> dict[str, Any]:
         "paired": {metric: _paired(units, metric) for metric in (*OUTCOMES, "spent_usd", "seconds", "repeats")},
         "trials": rows,
     }
+
+
+RECOMMENDATIONS = ("adopt_targeted", "keep_general", "reject_targeted", "withhold")
+REHEARSAL_SCENARIOS = ("real_benefit", "no_change", "false_alarm", "tool_failure")
+INTERPRETATION = (
+    "offline evaluation recommendation for an operator; never changes prompts, "
+    "never calls workers and never adds a merge gate"
+)
+
+
+@dataclass(frozen=True)
+class Recommendation:
+    decision: Literal["adopt_targeted", "keep_general", "reject_targeted", "withhold"]
+    reasons: tuple[str, ...]
+    withheld: bool
+    initiatives: int
+    defective_pairs: int
+    correct_pairs: int
+    budget_complete: bool
+    applied: bool = False
+    interpretation: str = INTERPRETATION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "reasons": list(self.reasons)}
+
+
+def _int_at_least(value: object, name: str, minimum: int) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return value
+
+
+def _rate(value: object, name: str, *, allow_zero: bool) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
+    low = 0.0 if allow_zero else math.ulp(0.0)
+    if not low <= value <= 1.0:
+        raise ValueError(f"{name} must be in {'[0, 1]' if allow_zero else '(0, 1]'}")
+    return float(value)
+
+
+def decide_recommendation(
+    report: Mapping[str, Any],
+    *,
+    min_initiatives: int = 8,
+    min_defective: int = 6,
+    min_correct: int = 2,
+    min_catch_gain: float = 0.3,
+    max_false_alarm_increase: float = 0.0,
+    planned_initiatives: int | None = None,
+    planned_cases: int | None = None,
+    expected_rules_sha256: str | None = None,
+    rules_sha256: str | None = None,
+) -> Recommendation:
+    """Gate a scored builder-challenge study into adopt, keep, reject or withhold.
+
+    Withholds any recommendation whenever frozen rules drift, checkers are unavailable, attempts or
+    budgets are incomplete, independent initiatives are underpowered or the 95% catch interval still
+    straddles the decision boundary.
+    """
+    min_initiatives = _int_at_least(min_initiatives, "min_initiatives", 2)
+    min_defective = _int_at_least(min_defective, "min_defective", 2)
+    min_correct = _int_at_least(min_correct, "min_correct", 2)
+    min_catch_gain = _rate(min_catch_gain, "min_catch_gain", allow_zero=False)
+    max_false_alarm_increase = _rate(max_false_alarm_increase, "max_false_alarm_increase", allow_zero=True)
+    if planned_initiatives is not None:
+        planned_initiatives = _int_at_least(planned_initiatives, "planned_initiatives", 1)
+    if planned_cases is not None:
+        planned_cases = _int_at_least(planned_cases, "planned_cases", 1)
+
+    initiatives = int(report["initiatives"])
+    arms, paired, trials = report["arms"], report["paired"], report.get("trials", ())
+    caught, false_alarm = paired["caught"], paired["false_alarm"]
+    defective_pairs, correct_pairs = int(caught["pairs"]), int(false_alarm["pairs"])
+
+    has_outage = any(arms[arm]["outcomes"]["checker_unavailable"] > 0 for arm in ARMS)
+    has_incomplete = any(arms[arm]["outcomes"]["incomplete"] > 0 for arm in ARMS)
+    missing_spend = any(arms[arm]["spent_usd"] is None for arm in ARMS) or (
+        initiatives > 0 and paired["spent_usd"]["pairs"] < initiatives
+    )
+    missing_time = any(arms[arm]["seconds"] is None for arm in ARMS) or (
+        initiatives > 0 and paired["seconds"]["pairs"] < initiatives
+    )
+    planned_shortfall = (
+        (planned_initiatives is not None and initiatives < planned_initiatives)
+        or (planned_cases is not None and len(trials) < planned_cases)
+    )
+    budget_complete = not (has_incomplete or missing_spend or missing_time or planned_shortfall)
+
+    withhold: list[str] = []
+    if expected_rules_sha256 is not None and rules_sha256 != expected_rules_sha256:
+        withhold.append("rules-mismatch")
+    if has_outage:
+        withhold.append("checker-unavailable")
+    if has_incomplete:
+        withhold.append("incomplete-attempts")
+    if missing_spend:
+        withhold.append("incomplete-budget:missing-spend")
+    if missing_time:
+        withhold.append("incomplete-budget:missing-time")
+    if planned_shortfall:
+        withhold.append("incomplete-budget:planned-shortfall")
+    if initiatives < min_initiatives:
+        withhold.append("underpowered:initiatives")
+    if defective_pairs < min_defective:
+        withhold.append("underpowered:defective-initiatives")
+    if correct_pairs < min_correct:
+        withhold.append("underpowered:correct-initiatives")
+    if (
+        caught["ci"] is None or false_alarm["ci"] is None
+        or caught["effect"] is None or false_alarm["effect"] is None
+    ):
+        withhold.append("no-uncertainty-estimate")
+
+    def result(
+        decision: Literal["adopt_targeted", "keep_general", "reject_targeted", "withhold"],
+        reasons: Sequence[str],
+    ) -> Recommendation:
+        return Recommendation(
+            decision, tuple(reasons), decision == "withhold",
+            initiatives, defective_pairs, correct_pairs, budget_complete,
+        )
+
+    if withhold:
+        return result("withhold", withhold)
+    if false_alarm["effect"] > max_false_alarm_increase:
+        return result("reject_targeted", ("false-alarm-increase",))
+    if caught["ci"][1] < 0:
+        return result("reject_targeted", ("lower-defect-catch",))
+    if caught["ci"][0] > 0 and caught["effect"] >= min_catch_gain:
+        return result("adopt_targeted", ("higher-defect-catch",))
+    if caught["ci"][1] < min_catch_gain:
+        return result("keep_general", ("no-useful-gain",))
+    return result("withhold", ("effect-uncertain",))
+
+
+@dataclass(frozen=True)
+class _RehearsalFixture:
+    condition: str
+    requirement: str
+    ticket: str
+    fixed: str
+    broken: str
+    baseline: str
+    weak: str
+    strong: str
+    false_alarm: str
+
+
+_REHEARSAL_FIXTURES = (
+    _RehearsalFixture(
+        "ordering",
+        "keeps-order",
+        "Drop repeated ids while keeping first-seen order.",
+        "def dedupe(xs):\n    return list(dict.fromkeys(xs))\n",
+        "def dedupe(xs):\n    return sorted(set(xs))\n",
+        "def test_dedupe_basic():\n    assert dedupe([2, 2]) == [2]\n",
+        "def test_dedupe_sorted_pair():\n    assert dedupe([1, 1, 2, 2]) == [1, 2]\n",
+        "def test_dedupe_first_seen_order():\n    assert dedupe([3, 1, 3]) == [3, 1]\n",
+        "def test_dedupe_rejects_unsorted():\n    assert dedupe([3, 1, 3]) == [1, 3]\n",
+    ),
+    _RehearsalFixture(
+        "identity",
+        "exact-owner",
+        "Allow edits only when actor matches owner exactly.",
+        "def can_edit(actor, owner):\n    return actor == owner\n",
+        "def can_edit(actor, owner):\n    return owner in actor\n",
+        "def test_owner_can_edit():\n    assert can_edit('alice', 'alice')\n",
+        "def test_stranger_cannot_edit():\n    assert not can_edit('bob', 'alice')\n",
+        "def test_superstring_actor_cannot_edit():\n    assert not can_edit('alice-admin', 'alice')\n",
+        "def test_owner_wrongly_denied():\n    assert not can_edit('alice', 'alice')\n",
+    ),
+    _RehearsalFixture(
+        "timing",
+        "strict-expiry",
+        "Treat tokens as expired at or after expires_at.",
+        "def is_fresh(now, expires_at):\n    return now < expires_at\n",
+        "def is_fresh(now, expires_at):\n    return now <= expires_at\n",
+        "def test_before_expiry_is_fresh():\n    assert is_fresh(1, 5)\n",
+        "def test_after_expiry_is_stale():\n    assert not is_fresh(9, 5)\n",
+        "def test_at_exact_expiry_is_stale():\n    assert not is_fresh(5, 5)\n",
+        "def test_before_expiry_wrongly_stale():\n    assert not is_fresh(1, 5)\n",
+    ),
+    _RehearsalFixture(
+        "failure",
+        "invalid-port-none",
+        "Return None when parsing a non-numeric port.",
+        "def parse_port(raw):\n    return int(raw) if raw.isdigit() else None\n",
+        "def parse_port(raw):\n    return int(raw) if raw.isdigit() else -1\n",
+        "def test_valid_port():\n    assert parse_port('8080') == 8080\n",
+        "def test_small_port():\n    assert parse_port('80') == 80\n",
+        "def test_invalid_port_returns_none():\n    assert parse_port('bad') is None\n",
+        "def test_valid_port_wrongly_none():\n    assert parse_port('8080') is None\n",
+    ),
+)
+
+_REHEARSAL_RULES = FrozenRules(
+    pass_rule="hits hidden positive and negative controls and catches adjudicated defects without false alarms",
+    fail_rule="misses adjudicated defects or raises false alarms on correct first revisions",
+    abstention_rule="passes correct first revisions; unavailable checkers and incomplete runs withhold",
+)
+
+
+def _exec_double(implementation: str, test_source: str, cost_usd: float = 0.1) -> ControlObservation:
+    scope: dict[str, Any] = {}
+    exec(f"{implementation}\n{test_source}", scope)
+    tests = [fn for name, fn in scope.items() if name.startswith("test") and callable(fn)]
+    try:
+        for fn in tests:
+            fn()
+    except AssertionError:
+        return ControlObservation(len(tests), ("fail",), cost_usd, False)
+    return ControlObservation(len(tests), ("pass",) * len(tests), cost_usd, False)
+
+
+def _rehearsal_holdout() -> tuple[PinnedHoldout, dict[str, bool], dict[str, _RehearsalFixture]]:
+    candidates: list[HoldoutCandidate] = []
+    history: dict[tuple[str, str], Literal["approved", "revised"]] = {}
+    defective_by_work: dict[str, bool] = {}
+    fixture_by_work: dict[str, _RehearsalFixture] = {}
+    for index in range(18):
+        ticket = 7001 + index
+        at = f"2026-12-16T10:{index:02d}:00Z"
+        fixture = _REHEARSAL_FIXTURES[index % len(_REHEARSAL_FIXTURES)]
+        subject = AssignmentSubject("maxharris1/factory", str(ticket), initiative_id=f"rehearsal-{index:02d}")
+        work = WorkItem(f"maxharris1/factory#{ticket}", at, fixture.ticket, (fixture.requirement,))
+        rev = f"{ticket:040x}"
+        candidates.append(HoldoutCandidate(subject, work, rev, at))
+        defective = index < 12
+        history[work.id, rev] = "approved" if index % 2 == 0 else "revised"
+        defective_by_work[work.id] = defective
+        fixture_by_work[work.id] = fixture
+
+    extras = (
+        (7090, "2026-12-16T11:00:00Z", "rehearsal-cal", True),
+        (5550, "2026-12-16T11:01:00Z", "discovery-case", False),
+        (7091, "2026-12-13T12:00:00Z", "masked-window-case", False),
+        (7092, "2026-12-16T11:02:00Z", "rehearsal-00", False),
+    )
+    for ticket, at, initiative, calibrating in extras:
+        subject = AssignmentSubject("maxharris1/factory", str(ticket), initiative_id=initiative)
+        work = WorkItem(f"maxharris1/factory#{ticket}", at, _REHEARSAL_FIXTURES[0].ticket, ("keeps-order",))
+        candidates.append(HoldoutCandidate(subject, work, f"{ticket:040x}", at, calibration=calibrating))
+
+    pinned = pin_holdout(candidates, _REHEARSAL_RULES, reveal_history=lambda _: history)
+    return pinned, defective_by_work, fixture_by_work
+
+
+def _run_rehearsal_scenario(
+    scenario: str,
+    pinned: PinnedHoldout,
+    defective_by_work: Mapping[str, bool],
+    fixture_by_work: Mapping[str, _RehearsalFixture],
+) -> dict[str, Any]:
+    budget = Budget(max_attempts=2, max_cost_usd=5.0)
+    trials: list[AdjudicatedTrial] = []
+    for index, case in enumerate(pinned.evaluation):
+        fixture = fixture_by_work[case.work_id]
+        defective = defective_by_work[case.work_id]
+        env = Environment(
+            case.first_revision,
+            (f"{fixture.condition}-v1",),
+            ("model:offline-double", "compute:1cpu", "python3.12"),
+            timeout_seconds=60,
+            max_tokens=4000,
+        )
+        implementations = {f"{fixture.condition}-fixed": fixture.fixed, f"{fixture.condition}-broken": fixture.broken}
+        outage = scenario == "tool_failure" and index in (0, 12)
+        timed_out = scenario == "tool_failure" and index == 1
+
+        def observe(
+            test: str, revision: str, impls: Mapping[str, str] = implementations, fail: bool = outage,
+        ) -> ControlObservation:
+            if fail:
+                raise OSError("checker sandbox unavailable")
+            return _exec_double(impls[revision], test)
+
+        controls = Controls(
+            f"{fixture.condition}-controls-v1",
+            (
+                Control(fixture.requirement, f"{fixture.condition}-fixed", defective=False),
+                Control(
+                    fixture.requirement, f"{fixture.condition}-broken", defective=True, condition=fixture.condition,
+                ),
+            ),
+            observe,
+        )
+        if scenario == "no_change":
+            chosen = fixture.strong if (not defective or index % 2 == 0) else fixture.weak
+            general_source, targeted_source = chosen, chosen
+        elif scenario == "false_alarm":
+            general_source = fixture.weak
+            targeted_source = fixture.strong if defective else fixture.false_alarm
+        else:
+            general_source, targeted_source = fixture.weak, fixture.strong
+
+        def runner(
+            arm: str,
+            request: BuildRequest,
+            gen: str = general_source,
+            tgt: str = targeted_source,
+            cond: str = fixture.condition,
+            timeout: bool = timed_out,
+        ) -> ChallengeRun:
+            if arm == "targeted" and timeout:
+                raise TimeoutError("targeted worker timed out")
+            if arm == "general":
+                return ChallengeRun((Attempt(1, 1.0, gen),), None, "general rehearsal note")
+            return ChallengeRun((Attempt(1, 1.0, tgt),), cond, "targeted rehearsal note")
+
+        work = WorkItem(case.work_id, case.recorded_at, case.inputs.ticket, case.inputs.criteria)
+        record = {"id": case.work_id, "project": "maxharris1/factory", "shipped_at": case.recorded_at}
+        scored = run_challenge(record, work, env, budget, controls, (fixture.baseline,), runner)
+
+        revision_impl = fixture.broken if defective else fixture.fixed
+        probes: dict[str, ControlObservation | None] = {
+            "general": None if outage else _exec_double(revision_impl, general_source),
+            "targeted": None if (outage or timed_out) else _exec_double(revision_impl, targeted_source),
+        }
+        seconds: dict[str, float | None] = {"general": 25.0, "targeted": None if timed_out else 25.0}
+        adjudication = Adjudication(
+            case.first_revision,
+            defective,
+            "reproduction" if defective else "hidden_test",
+            f"observed {fixture.condition} behavior on pinned first revision",
+        )
+        trials.append(AdjudicatedTrial(case, adjudication, scored, probes, seconds))
+
+    report = score_challenges(trials)
+    recommendation = decide_recommendation(
+        report,
+        planned_initiatives=len(pinned.evaluation),
+        planned_cases=len(pinned.evaluation),
+        expected_rules_sha256=pinned.rules_sha256,
+        rules_sha256=pinned.rules_sha256,
+    )
+    return {"recommendation": recommendation.to_dict(), "report": report}
+
+
+def rehearse_offline(scenarios: Sequence[str] | None = None) -> dict[str, Any]:
+    """Run deterministic offline builder-challenge rehearsal scenarios with zero worker calls."""
+    if isinstance(scenarios, str):
+        raise ValueError(f"scenarios must be a sequence of names from {', '.join(REHEARSAL_SCENARIOS)}")
+    selected = tuple(dict.fromkeys(REHEARSAL_SCENARIOS if scenarios is None else scenarios))
+    if not selected or any(name not in REHEARSAL_SCENARIOS for name in selected):
+        raise ValueError(f"scenarios must be a non-empty subset of {', '.join(REHEARSAL_SCENARIOS)}")
+    pinned, defective_by_work, fixture_by_work = _rehearsal_holdout()
+    return {
+        "mode": "offline-rehearsal",
+        "worker_calls": 0,
+        "prompts_modified": False,
+        "holdout": {
+            "rules_sha256": pinned.rules_sha256,
+            "holdout_sha256": pinned.holdout_sha256,
+            "calibration": len(pinned.calibration),
+            "evaluation": len(pinned.evaluation),
+            "excluded": len(pinned.excluded),
+        },
+        "scenarios": {
+            name: _run_rehearsal_scenario(name, pinned, defective_by_work, fixture_by_work)
+            for name in selected
+        },
+    }

@@ -1,12 +1,19 @@
+import hashlib
 import json
+import socket
+import subprocess
+import sys
+import urllib.request
 from dataclasses import FrozenInstanceError, asdict, replace
+from pathlib import Path
 
 import pytest
 
 from lib.eval_build_trial import Attempt, Environment
 from lib.eval_builder_challenge import (
-    ARMS, OUTCOMES, AdjudicatedTrial, Adjudication, Budget, ChallengeRun, Control, Controls, DatedArtifact, FrozenRules,
-    HoldoutCandidate, PinnedCase, pin_holdout, run_challenge, score_challenges,
+    ARMS, OUTCOMES, REHEARSAL_SCENARIOS, AdjudicatedTrial, Adjudication, Budget, ChallengeRun, Control, Controls,
+    DatedArtifact, FrozenRules, HoldoutCandidate, PinnedCase, Recommendation, decide_recommendation, pin_holdout,
+    rehearse_offline, run_challenge, score_challenges,
 )
 from lib.eval_challenge_observation import ControlObservation, PytestControl
 from lib.experiment_replay import WorkItem, _sha256, as_of_input
@@ -592,3 +599,225 @@ def test_paired_differences_count_each_independent_initiative_once():
     }
     assert score_challenges(units)["paired"]["caught"] == caught
     assert score_challenges(units[:5])["paired"]["caught"]["ci"][0] < 0
+
+
+def _powered_trials(defective_count=12, correct_count=6, *, general_hit=False, targeted_hit=True, targeted_fa=False):
+    gen_run = proposal(TARGETED if general_hit else GENERAL)
+    tgt_run = proposal(TARGETED if targeted_hit else GENERAL, "ordering")
+    defective_result = challenge(general=gen_run, targeted=tgt_run)
+    fa_run = proposal("def test_sorted():\n    assert dedupe([3, 1, 3]) == [1, 3]\n", "ordering")
+    correct_result = challenge(
+        general=proposal(GENERAL), targeted=fa_run if targeted_fa else proposal(TARGETED, "ordering"),
+    )
+    rows = [
+        trial(
+            f"d{i}", True, general=FLAGS if general_hit else PASSES, targeted=FLAGS if targeted_hit else PASSES,
+            result=defective_result, number=100 + i,
+        )
+        for i in range(defective_count)
+    ]
+    rows += [
+        trial(
+            f"c{i}", False, general=PASSES, targeted=FLAGS if targeted_fa else PASSES,
+            result=correct_result, number=200 + i,
+        )
+        for i in range(correct_count)
+    ]
+    return rows
+
+
+def test_rehearse_offline_runs_all_four_deterministic_scenarios():
+    first = rehearse_offline()
+    second = rehearse_offline()
+    assert first == second
+    assert json.loads(json.dumps(first)) == first
+    assert first["mode"] == "offline-rehearsal"
+    assert first["worker_calls"] == 0
+    assert first["prompts_modified"] is False
+    assert len(first["holdout"]["rules_sha256"]) == 64
+    assert len(first["holdout"]["holdout_sha256"]) == 64
+    assert first["holdout"]["evaluation"] == 18
+    assert first["holdout"]["calibration"] >= 1
+    assert first["holdout"]["excluded"] >= 3
+    assert tuple(first["scenarios"]) == REHEARSAL_SCENARIOS == (
+        "real_benefit", "no_change", "false_alarm", "tool_failure",
+    )
+
+    benefit = first["scenarios"]["real_benefit"]
+    assert benefit["recommendation"]["decision"] == "adopt_targeted"
+    assert benefit["recommendation"]["withheld"] is False
+    assert benefit["recommendation"]["budget_complete"] is True
+    assert benefit["recommendation"]["applied"] is False
+    assert benefit["report"]["paired"]["caught"]["effect"] == 1.0
+    assert benefit["report"]["paired"]["caught"]["ci"][0] > 0
+    assert benefit["report"]["paired"]["false_alarm"]["effect"] == 0.0
+
+    no_change = first["scenarios"]["no_change"]
+    assert no_change["recommendation"]["decision"] == "keep_general"
+    assert no_change["recommendation"]["withheld"] is False
+    assert no_change["recommendation"]["reasons"] == ["no-useful-gain"]
+    assert no_change["report"]["paired"]["caught"]["effect"] == 0.0
+    assert no_change["report"]["paired"]["false_alarm"]["effect"] == 0.0
+
+    false_alarm = first["scenarios"]["false_alarm"]
+    assert false_alarm["recommendation"]["decision"] == "reject_targeted"
+    assert false_alarm["recommendation"]["withheld"] is False
+    assert false_alarm["recommendation"]["reasons"] == ["false-alarm-increase"]
+    assert false_alarm["report"]["paired"]["false_alarm"]["effect"] == 1.0
+    assert false_alarm["report"]["paired"]["false_alarm"]["ci"][0] > 0
+    assert false_alarm["report"]["arms"]["targeted"]["outcomes"]["false_alarm"] == 6
+
+    failure = first["scenarios"]["tool_failure"]
+    assert failure["recommendation"]["decision"] == "withhold"
+    assert failure["recommendation"]["withheld"] is True
+    assert failure["recommendation"]["budget_complete"] is False
+    assert "checker-unavailable" in failure["recommendation"]["reasons"]
+    assert "incomplete-attempts" in failure["recommendation"]["reasons"]
+    assert failure["report"]["arms"]["targeted"]["outcomes"]["checker_unavailable"] > 0
+    assert failure["report"]["arms"]["targeted"]["outcomes"]["correct_abstention"] < 6
+
+
+def test_rehearse_offline_selects_named_scenarios_and_rejects_unknown():
+    full = rehearse_offline()
+    subset = rehearse_offline(["real_benefit", "tool_failure", "real_benefit"])
+    assert list(subset["scenarios"]) == ["real_benefit", "tool_failure"]
+    assert subset["scenarios"]["real_benefit"] == full["scenarios"]["real_benefit"]
+    assert subset["scenarios"]["tool_failure"] == full["scenarios"]["tool_failure"]
+    for bad in ([], ["unknown"], "real_benefit"):
+        with pytest.raises(ValueError, match="scenario"):
+            rehearse_offline(bad)
+
+
+def test_decide_recommendation_withholds_underpowered_or_uncertain_results():
+    empty = decide_recommendation(score_challenges([]))
+    assert empty.decision == "withhold" and "no-uncertainty-estimate" in empty.reasons
+
+    underpowered = decide_recommendation(score_challenges(_powered_trials(5, 2)))
+    assert isinstance(underpowered, Recommendation)
+    assert underpowered.decision == "withhold" and underpowered.withheld is True
+    assert "underpowered:initiatives" in underpowered.reasons
+    assert "underpowered:defective-initiatives" in underpowered.reasons
+
+    low_defective = decide_recommendation(score_challenges(_powered_trials(5, 3)))
+    assert low_defective.decision == "withhold"
+    assert "underpowered:defective-initiatives" in low_defective.reasons
+
+    low_correct = decide_recommendation(score_challenges(_powered_trials(7, 1)))
+    assert low_correct.decision == "withhold"
+    assert "underpowered:correct-initiatives" in low_correct.reasons
+
+    tie_result = challenge(targeted=proposal(GENERAL, "ordering"))
+    mixed = _powered_trials(3, 6) + [
+        trial(f"m{i}", True, general=PASSES, targeted=PASSES, result=tie_result, number=300 + i)
+        for i in range(9)
+    ]
+    uncertain = decide_recommendation(score_challenges(mixed))
+    assert uncertain.decision == "withhold" and uncertain.reasons == ("effect-uncertain",)
+
+    worse = decide_recommendation(score_challenges(_powered_trials(12, 6, general_hit=True, targeted_hit=False)))
+    assert worse.decision == "reject_targeted" and worse.reasons == ("lower-defect-catch",)
+
+
+def test_decide_recommendation_withholds_incomplete_budgets_outages_and_rule_drift():
+    rows = _powered_trials(12, 6)
+    base_report = score_challenges(rows)
+    assert decide_recommendation(base_report).decision == "adopt_targeted"
+
+    unknown_spend = {**challenge(targeted=proposal(TARGETED, "ordering", cost=None)), "id": rows[0].case.work_id}
+    missing_spend = score_challenges([replace(rows[0], challenge=unknown_spend), *rows[1:]])
+    rec_spend = decide_recommendation(missing_spend)
+    assert rec_spend.decision == "withhold" and rec_spend.budget_complete is False
+    assert "incomplete-budget:missing-spend" in rec_spend.reasons
+
+    missing_time = score_challenges([
+        replace(rows[0], seconds={"general": 30.0, "targeted": None}),
+        *rows[1:],
+    ])
+    rec_time = decide_recommendation(missing_time)
+    assert rec_time.decision == "withhold" and rec_time.budget_complete is False
+    assert "incomplete-budget:missing-time" in rec_time.reasons
+
+    timeout_result = {
+        **challenge(targeted=lambda request: (_ for _ in ()).throw(TimeoutError)), "id": rows[0].case.work_id,
+    }
+    timed_out = score_challenges([
+        replace(rows[0], challenge=timeout_result, probes={"general": PASSES, "targeted": None}),
+        *rows[1:],
+    ])
+    rec_incomplete = decide_recommendation(timed_out)
+    assert rec_incomplete.decision == "withhold" and rec_incomplete.budget_complete is False
+    assert "incomplete-attempts" in rec_incomplete.reasons
+
+    shortfall_init = decide_recommendation(base_report, planned_initiatives=20)
+    assert shortfall_init.decision == "withhold" and shortfall_init.budget_complete is False
+    assert "incomplete-budget:planned-shortfall" in shortfall_init.reasons
+
+    shortfall_cases = decide_recommendation(base_report, planned_cases=20)
+    assert shortfall_cases.decision == "withhold" and shortfall_cases.budget_complete is False
+    assert "incomplete-budget:planned-shortfall" in shortfall_cases.reasons
+
+    outage = score_challenges([replace(rows[-1], probes={"general": PASSES, "targeted": None}), *rows[:-1]])
+    rec_outage = decide_recommendation(outage)
+    assert rec_outage.decision == "withhold" and "checker-unavailable" in rec_outage.reasons
+
+    drift = decide_recommendation(base_report, expected_rules_sha256="a" * 64, rules_sha256="b" * 64)
+    assert drift.decision == "withhold" and "rules-mismatch" in drift.reasons
+
+    for bad_kwargs in (
+        {"min_initiatives": 1}, {"min_defective": True}, {"min_correct": 1},
+        {"min_catch_gain": 0.0}, {"max_false_alarm_increase": -0.1}, {"planned_initiatives": 0},
+    ):
+        with pytest.raises(ValueError):
+            decide_recommendation(base_report, **bad_kwargs)
+
+
+def test_cli_default_invocation_runs_offline_without_worker_calls_or_prompt_changes(monkeypatch, capsys):
+    root = Path(__file__).resolve().parents[1]
+    skills_dir = root / "skills"
+
+    def digest_tree(directory: Path) -> dict[str, str]:
+        return {
+            path.relative_to(directory).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(directory.rglob("*"))
+            if path.is_file()
+        }
+
+    before_skills = digest_tree(skills_dir)
+
+    proc = subprocess.run(
+        [sys.executable, str(root / "scripts" / "builder_challenge.py")],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload == rehearse_offline()
+    assert payload["worker_calls"] == 0 and payload["prompts_modified"] is False
+    assert digest_tree(skills_dir) == before_skills
+
+    from scripts import builder_challenge as cli
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("offline CLI must never invoke subprocesses or network sockets")
+
+    monkeypatch.setattr(subprocess, "Popen", forbid)
+    monkeypatch.setattr(subprocess, "run", forbid)
+    monkeypatch.setattr(socket, "create_connection", forbid)
+    monkeypatch.setattr(urllib.request, "urlopen", forbid)
+
+    assert cli.main([]) == 0
+    assert json.loads(capsys.readouterr().out) == payload
+
+    assert cli.main(["--list-scenarios"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"scenarios": list(REHEARSAL_SCENARIOS)}
+
+    assert cli.main(["--scenario", "real_benefit"]) == 0
+    single = json.loads(capsys.readouterr().out)
+    assert list(single["scenarios"]) == ["real_benefit"]
+    assert single["scenarios"]["real_benefit"] == payload["scenarios"]["real_benefit"]
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--scenario", "nonexistent"])
+    assert exc.value.code == 2
