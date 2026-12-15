@@ -241,13 +241,25 @@ def _timestamp_issues(rows: list[dict], fields: tuple[str, ...], cutoff: float) 
     return future, bad
 
 
-def _min_judged_at(spec: trial.TrialSpec, boundary: float, rows: list[dict]) -> float:
+def _delivery_at(row: dict, cutoff: float) -> dict:
+    shipped = epoch.cell(row.get("shipped_at"))
+    if shipped is None:
+        return {**row, "mature": False}
+    elapsed = max(0.0, cutoff - shipped)
+    observed = eval_route_outcomes._opt_non_negative_float(row.get("observed_seconds"), "observed_seconds")
+    return {**row, "observed_seconds": elapsed if observed is None else min(observed, elapsed)}
+
+
+def _min_judged_at(
+    spec: trial.TrialSpec, boundary: float, rows: list[dict], *, cutoff: float | None = None,
+) -> float:
+    effective_cutoff = spec.cutoff if cutoff is None else min(spec.cutoff, cutoff)
     times = [boundary]
     for row in rows:
         for key in reviewer_pilot._ROW_TIMESTAMP_FIELDS:
             if key in row and row[key] is not None:
                 ts = epoch.cell(row[key])
-                if ts is not None and ts <= spec.cutoff:
+                if ts is not None and ts <= effective_cutoff:
                     times.append(ts)
         started = epoch.cell(row.get("started_at"))
         if started is None:
@@ -256,7 +268,7 @@ def _min_judged_at(spec: trial.TrialSpec, boundary: float, rows: list[dict]) -> 
         if (started is not None and not isinstance(wall, bool)
                 and isinstance(wall, (int, float)) and math.isfinite(wall) and wall >= 0):
             inferred = started + wall
-            if inferred <= spec.cutoff:
+            if inferred <= effective_cutoff:
                 times.append(inferred)
     return max(times)
 
@@ -295,12 +307,19 @@ def _primary_verdict(row: dict) -> str | None:
 
 
 def _reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: dict, outcomes: dict,
-               judgments: list[dict]) -> tuple[dict, dict]:
+               judgments: list[dict], *, cutoff: float | None = None) -> tuple[dict, dict]:
     if not isinstance(outcomes, dict) or not isinstance(outcomes.get("rows"), list):
         raise ValueError("expected route outcome rows")
+    effective_cutoff = spec.cutoff if cutoff is None else min(spec.cutoff, cutoff)
+    post_ship_records = [
+        _delivery_at(r, effective_cutoff) if isinstance(r, dict) else r
+        for r in _post_ship_records(outcomes)
+        if not (isinstance(r, dict) and r.get("synthetic"))
+        and not (isinstance(r, dict) and any(_timestamp_issues([r], _POST_SHIP_TIMESTAMPS, effective_cutoff)))
+    ]
     _, delivery = reviewer_pilot._outcome_rows(
         spec, plan,
-        {"rows": [], "post_ship": [r for r in _post_ship_records(outcomes) if not (isinstance(r, dict) and r.get("synthetic"))]},
+        {"rows": [], "post_ship": post_ship_records},
         {},
     )
     summary = plan.summary()
@@ -312,13 +331,15 @@ def _reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: d
     by_work = defaultdict(list)
     for row in outcomes["rows"]:
         project, work, _ = _case_of(spec, row)
-        row_future, row_bad = _timestamp_issues([row], _ROW_TIMESTAMPS, spec.cutoff)
+        row_future, row_bad = _timestamp_issues([row], _ROW_TIMESTAMPS, effective_cutoff)
         if project != spec.project or row_future or row_bad or row.get("synthetic"):
             continue
-        by_work[work].append(reviewer_pilot._delivery(row, spec.cutoff) if row.get("post_ship_source") else row)
+        by_work[work].append(_delivery_at(row, effective_cutoff) if row.get("post_ship_source") else row)
 
     intake, first, verified, first_verdicts = [], {}, set(), {}
     for key, review in reviews.items():
+        if review.boundary.timestamp() > effective_cutoff:
+            continue
         case = review_cohort._case_id(spec.shadow, key)
         if case in rejected:
             excluded[_cohort_reason(rejected[case], review, families)] += 1
@@ -356,7 +377,8 @@ def _reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: d
         judged_at = epoch.cell(label.get("judged_at"))
         if (label.get("synthetic") or label.get("blinded") is not True or label.get("family") != "xai"
                 or ("judged_at" in label and label["judged_at"] is not None and judged_at is None)
-                or (judged_at is not None and judged_at > spec.cutoff)):
+                or (cutoff is not None and judged_at is None)
+                or (judged_at is not None and judged_at > effective_cutoff)):
             continue
         if not primary or primary[0] not in first_verdicts:
             continue
@@ -371,7 +393,7 @@ def _reconcile(spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: d
             if not isinstance(ih, str) or not case or ih.strip() != case["input_sha256"]:
                 continue
         if judged_at is not None and review is not None:
-            if judged_at < _min_judged_at(spec, review.boundary.timestamp(), first[primary[0]]):
+            if judged_at < _min_judged_at(spec, review.boundary.timestamp(), first[primary[0]], cutoff=effective_cutoff):
                 continue
         if case_id in seen_cases:
             raise ValueError("duplicate judgment")
@@ -596,20 +618,21 @@ def _trial_report(
 
 def _check_ledger_record(
     spec: trial.TrialSpec, case: dict, ledger: reviewer_pilot.PilotLedger, primary_harness: str,
-    routes: dict[str, str], issues: set[str],
+    routes: dict[str, str], issues: set[str], *, cutoff: float | None = None,
 ) -> tuple[bool, bool]:
+    effective_cutoff = spec.cutoff if cutoff is None else min(spec.cutoff, cutoff)
     case_id = case["case_id"]
     reserved = epoch.cell(ledger.reserved_at.get(case_id))
     record = ledger.recorded.get(case_id)
     if record is None:
-        future = reserved is not None and reserved > spec.cutoff
+        future = reserved is not None and reserved > effective_cutoff
         if case.get("action") == "would-run":
             issues.add("missing-revision")
             return False, future
         return not future, future
     as_of = epoch.cell(record.get("as_of"))
     secondary = "claude" if primary_harness == "codex" else "codex"
-    future = (as_of is not None and as_of > spec.cutoff) or (reserved is not None and reserved > spec.cutoff)
+    future = (as_of is not None and as_of > effective_cutoff) or (reserved is not None and reserved > effective_cutoff)
     ledger_ok = not future
     if as_of is None:
         issues.add("missing-revision")
@@ -668,9 +691,10 @@ def _exportable_primary(
 def _check_judgment(
     spec: trial.TrialSpec, label_rows: list[dict], review_rows: list[dict], first_rows: list[dict],
     primary: str | None, expected_head: str, expected_input_sha256: str, review_boundary: float,
-    synthetic: bool, issues: set[str],
+    synthetic: bool, issues: set[str], *, cutoff: float | None = None,
 ) -> dict | None:
-    if _timestamp_issues(label_rows, ("judged_at",), spec.cutoff)[0]:
+    effective_cutoff = spec.cutoff if cutoff is None else min(spec.cutoff, cutoff)
+    if _timestamp_issues(label_rows, ("judged_at",), effective_cutoff)[0]:
         issues.add("future-evidence")
         return None
     if len(label_rows) != 1:
@@ -711,7 +735,7 @@ def _check_judgment(
         if raw_input.strip() != expected_input_sha256:
             issues.add("wrong-head")
             return None
-    if judged_at < _min_judged_at(spec, review_boundary, first_rows):
+    if judged_at < _min_judged_at(spec, review_boundary, first_rows, cutoff=effective_cutoff):
         issues.add("missing-judgment")
         return None
     check_primary = primary or (_primary_verdict(review_rows[0]) if len(review_rows) == 1 else None)
@@ -727,11 +751,12 @@ def _check_judgment(
 
 def coverage(
     spec: trial.TrialSpec, plan: reviewer_pilot.PilotPlan, reviews: dict, outcomes: dict,
-    judgments: list[dict], *, private: Path | None = None,
+    judgments: list[dict], *, private: Path | None = None, cutoff: float | None = None,
 ) -> tuple[dict, str, list[str]]:
     assert spec.shadow is not None
     if not isinstance(outcomes, dict) or not isinstance(outcomes.get("rows"), list):
         raise ValueError("expected route outcome rows")
+    effective_cutoff = spec.cutoff if cutoff is None else min(spec.cutoff, cutoff)
     pinned = json.loads(plan.canonical)
     routes = {r.route.split("/")[0]: r.route for r in spec.routes}
     families = {route.family for route in spec.routes}
@@ -797,9 +822,9 @@ def coverage(
                 case_failed[case_id] = issues
                 continue
             if not rows and all_rows and not is_synthetic:
-                all_future, _ = _timestamp_issues(all_rows, _ROW_TIMESTAMPS, spec.cutoff)
-                label_future, _ = _timestamp_issues(label_rows, ("judged_at",), spec.cutoff)
-                if review.boundary.timestamp() > spec.cutoff or all_future or label_future:
+                all_future, _ = _timestamp_issues(all_rows, _ROW_TIMESTAMPS, effective_cutoff)
+                label_future, _ = _timestamp_issues(label_rows, ("judged_at",), effective_cutoff)
+                if review.boundary.timestamp() > effective_cutoff or all_future or label_future:
                     issues.add("future-evidence")
                 if not any(r.get("task_class", r.get("work_type")) for r in all_rows):
                     issues.add("missing-type")
@@ -812,10 +837,12 @@ def coverage(
                 case_failed[case_id] = issues
                 continue
 
-            row_future, row_bad = _timestamp_issues(rows, _ROW_TIMESTAMPS, spec.cutoff)
-            ship_future, ship_bad = _timestamp_issues(ship_rows, _POST_SHIP_TIMESTAMPS, spec.cutoff)
-            ledger_ok, ledger_future = _check_ledger_record(spec, case, ledger, primary_harness, routes, issues)
-            if review.boundary.timestamp() > spec.cutoff or row_future or ship_future or ledger_future:
+            row_future, row_bad = _timestamp_issues(rows, _ROW_TIMESTAMPS, effective_cutoff)
+            ship_future, ship_bad = _timestamp_issues(ship_rows, _POST_SHIP_TIMESTAMPS, effective_cutoff)
+            ledger_ok, ledger_future = _check_ledger_record(
+                spec, case, ledger, primary_harness, routes, issues, cutoff=effective_cutoff,
+            )
+            if review.boundary.timestamp() > effective_cutoff or row_future or ship_future or ledger_future:
                 issues.add("future-evidence")
             if row_bad or ship_bad:
                 issues.add("missing-revision")
@@ -843,12 +870,13 @@ def coverage(
 
             primary = _exportable_primary(review_rows, ship_rows, route, ledger_ok, issues, verified=has_assignment)
             if primary is not None:
-                export_rows.extend(first_rows)
-                export_post_ship.extend(ship_rows)
+                export_rows.extend(_delivery_at(r, effective_cutoff) if r.get("post_ship_source") else r for r in first_rows)
+                export_post_ship.extend(_delivery_at(r, effective_cutoff) for r in ship_rows)
 
             clean_label = _check_judgment(
                 spec, label_rows, review_rows, first_rows, primary,
                 review.head, case["input_sha256"], review.boundary.timestamp(), is_synthetic, issues,
+                cutoff=effective_cutoff,
             )
             if clean_label is not None:
                 export_judgments.append(clean_label)
@@ -941,6 +969,16 @@ def _as_of_epoch(value: object) -> float | None:
     if ts is None:
         raise ValueError("as_of must be an ISO date/timestamp or finite epoch seconds")
     return ts
+
+
+def _resolve_as_of(as_of: object, assumptions: Mapping[str, Any], *, default: object = None) -> float | None:
+    explicit = _as_of_epoch(as_of)
+    from_assumptions = _as_of_epoch(assumptions.get("as_of"))
+    if (explicit is not None and from_assumptions is not None
+            and not math.isclose(explicit, from_assumptions, rel_tol=0.0, abs_tol=1e-6)):
+        raise ValueError("as_of disagrees with assumptions as_of")
+    chosen = explicit if explicit is not None else from_assumptions
+    return chosen if chosen is not None else _as_of_epoch(default)
 
 
 def _mcnemar_critical(k: int, tail: float) -> int:
@@ -1167,6 +1205,7 @@ def feasibility(
     as_of: object,
     *,
     window_days: float | None = None,
+    evidence_gaps: Sequence[str] = (),
 ) -> dict[str, Any]:
     if not isinstance(assumptions, Mapping):
         raise ValueError("expected a feasibility assumptions mapping")
@@ -1190,6 +1229,9 @@ def feasibility(
 
     sample_rate = spec.shadow.sample_rule.sample_rate if spec.shadow is not None else None
     budget_usd = spec.shadow.limits.max_budget_usd if spec.shadow is not None else None
+    max_units = spec.shadow.limits.max_units if spec.shadow is not None else None
+    max_shadow_samples = spec.shadow.limits.max_shadow_samples if spec.shadow is not None else None
+    max_duration_days = spec.shadow.limits.max_duration_days if spec.shadow is not None else None
     if sample_rate is None:
         unknown.append("missing-assumption:sample_rate")
     if budget_usd is None:
@@ -1202,7 +1244,7 @@ def feasibility(
     else:
         price_per_pair_usd = _finite_number(raw_price, "price_per_pair_usd", allow_zero=True)
 
-    as_of_ts = _as_of_epoch(as_of if as_of is not None else assumptions.get("as_of"))
+    as_of_ts = _resolve_as_of(as_of, assumptions)
     if as_of_ts is None:
         unknown.append("missing-assumption:as_of")
 
@@ -1228,6 +1270,14 @@ def feasibility(
         observed_units = mature
 
     unknown.extend(_coverage_evidence_gaps(cov))
+    recon_exclusions = reconciliation.get("exclusions") if isinstance(reconciliation, Mapping) else None
+    if (isinstance(recon_exclusions, Mapping)
+            and isinstance(recon_exclusions.get("immature-outcome"), int)
+            and not isinstance(recon_exclusions.get("immature-outcome"), bool)
+            and recon_exclusions["immature-outcome"] > 0
+            and "missing-evidence:immature-follow-up" not in unknown):
+        unknown.append("missing-evidence:immature-outcome")
+    unknown.extend(evidence_gaps)
     if observed_units is not None and isinstance(cov, Mapping):
         cov_complete = cov.get("complete")
         if isinstance(cov_complete, int) and not isinstance(cov_complete, bool) and cov_complete >= 0:
@@ -1243,7 +1293,17 @@ def feasibility(
         target_pairs = max(power_target, precision_target)
 
     days_to_decision = (spec.cutoff - as_of_ts) / 86400.0 if as_of_ts is not None else None
-    intake_days = max(0.0, days_to_decision - spec.maturity_days) if days_to_decision is not None else None
+    horizon_intake_days = max(0.0, days_to_decision - spec.maturity_days) if days_to_decision is not None else None
+    duration_capped = (
+        horizon_intake_days is not None
+        and max_duration_days is not None
+        and float(max_duration_days) < horizon_intake_days
+    )
+    intake_days = (
+        min(horizon_intake_days, float(max_duration_days))
+        if horizon_intake_days is not None and max_duration_days is not None
+        else horizon_intake_days
+    )
     arrival_rate = (observed_units / resolved_window) if (observed_units is not None and resolved_window is not None) else None
     arrivals_pairs = (
         arrival_rate * sample_rate * intake_days
@@ -1265,8 +1325,12 @@ def feasibility(
         "arrivals": round(arrivals_pairs, 6) if arrivals_pairs is not None else None,
         "capacity": capacity_pairs,
         "budget": budget_pairs,
+        "max_units": max_units,
+        "max_shadow_samples": max_shadow_samples,
+        "max_duration_days": max_duration_days,
         "maturity_days": spec.maturity_days,
         "days_to_decision": round(days_to_decision, 6) if days_to_decision is not None else None,
+        "horizon_intake_days": round(horizon_intake_days, 6) if horizon_intake_days is not None else None,
         "intake_days": round(intake_days, 6) if intake_days is not None else None,
         "observed_units": observed_units,
         "window_days": round(resolved_window, 6) if resolved_window is not None else None,
@@ -1287,31 +1351,60 @@ def feasibility(
         "decision_date": spec.decision_date.isoformat(),
         "as_of": datetime.fromtimestamp(as_of_ts, tz=timezone.utc).isoformat().replace("+00:00", "Z") if as_of_ts is not None else None,
         "budget_usd": budget_usd,
+        "max_units": max_units,
+        "max_shadow_samples": max_shadow_samples,
+        "max_duration_days": max_duration_days,
     }
 
     if unknown:
         status, reasons, binding_limit, expected_pairs, probability = "unknown", unknown, None, None, None
     else:
-        assert target_pairs is not None and intake_days is not None and arrivals_pairs is not None
-        assert capacity_pairs is not None and observed_units is not None
-        if intake_days <= 0.0:
+        assert target_pairs is not None and horizon_intake_days is not None and intake_days is not None
+        assert arrivals_pairs is not None and capacity_pairs is not None and observed_units is not None
+        assert arrival_rate is not None and sample_rate is not None and capacity_per_day is not None
+        if horizon_intake_days <= 0.0:
             status, reasons, binding_limit = "infeasible", ["maturity-exceeds-horizon"], "maturity"
             expected_pairs, probability = 0.0, 0.0
         else:
-            hard_caps = [cap for cap in (capacity_pairs, budget_pairs) if cap is not None]
+            hard_caps = [
+                cap for cap in (capacity_pairs, budget_pairs, max_units, max_shadow_samples)
+                if cap is not None
+            ]
             expected_raw = min([arrivals_pairs, *(float(cap) for cap in hard_caps)])
             candidates: list[tuple[float, int, str]] = [
-                (arrivals_pairs, 0 if observed_units == 0 else 3, "arrivals"),
-                (float(capacity_pairs), 2, "capacity"),
+                (arrivals_pairs, 0 if observed_units == 0 else 5, "arrivals"),
+                (float(capacity_pairs), 4, "capacity"),
             ]
             if budget_pairs is not None:
-                candidates.append((float(budget_pairs), 1, "budget"))
+                candidates.append((float(budget_pairs), 3, "budget"))
+            if max_shadow_samples is not None:
+                candidates.append((float(max_shadow_samples), 2, "max_shadow_samples"))
+            if max_units is not None:
+                candidates.append((float(max_units), 1, "max_units"))
             binding_limit = min(candidates)[2]
 
             capped_below = any(cap < target_pairs for cap in hard_caps)
             prob_raw = 0.0 if capped_below else _poisson_tail(expected_raw, target_pairs)
             expected_pairs = round(expected_raw, 6)
             probability = round(prob_raw, 6)
+
+            horizon_arrivals = arrival_rate * sample_rate * horizon_intake_days
+            horizon_capacity = math.floor(capacity_per_day * horizon_intake_days + 1e-12)
+            duration_limits_arrivals = (
+                duration_capped
+                and observed_units > 0
+                and _poisson_tail(arrivals_pairs, target_pairs) < min_probability
+                and _poisson_tail(horizon_arrivals, target_pairs) >= min_probability
+            )
+            duration_limits_capacity = (
+                duration_capped
+                and capacity_pairs < target_pairs
+                and horizon_capacity >= target_pairs
+            )
+            if (binding_limit == "arrivals" and duration_limits_arrivals) or (
+                binding_limit == "capacity" and duration_limits_capacity
+            ):
+                binding_limit = "max_duration_days"
 
             reasons = []
             if observed_units == 0:
@@ -1322,6 +1415,12 @@ def feasibility(
                 reasons.append("budget-below-target")
             if capacity_pairs < target_pairs:
                 reasons.append("capacity-below-target")
+            if max_units is not None and max_units < target_pairs:
+                reasons.append("max-units-below-target")
+            if max_shadow_samples is not None and max_shadow_samples < target_pairs:
+                reasons.append("max-shadow-samples-below-target")
+            if duration_limits_arrivals or duration_limits_capacity:
+                reasons.append("max-duration-below-target")
             if prob_raw < min_probability and not reasons:
                 reasons.append(f"below-target:{binding_limit}")
             status = "infeasible" if reasons else "feasible"
@@ -1361,17 +1460,64 @@ def preflight(spec: trial.TrialSpec, *, db: Path, history: Path, checkout: Path,
     readiness = cov_readiness
     reasons = cov_reasons
     if assumptions is not None:
+        if not isinstance(assumptions, Mapping):
+            raise ValueError("expected a feasibility assumptions mapping")
         window_days = None
         if window.since is not None and window.until is not None:
             if window.until <= window.since:
                 raise ValueError("observed window --until must be after --since")
             window_days = (window.until - window.since) / 86400.0
-        resolved_as_of = as_of
-        if resolved_as_of is None and isinstance(assumptions, Mapping):
-            resolved_as_of = assumptions.get("as_of")
-        if resolved_as_of is None and window.until is not None:
-            resolved_as_of = window.until
-        feas = feasibility(spec, assumptions, reconciliation, cov, resolved_as_of, window_days=window_days)
+        as_of_ts = _resolve_as_of(as_of, assumptions, default=window.until)
+        assumption_window = (
+            _finite_number(assumptions["window_days"], "window_days")
+            if assumptions.get("window_days") is not None else None
+        )
+        obs_window: eval_report.MetricWindow | None = None
+        if window.since is not None and window.until is not None:
+            obs_window = window
+        elif window.until is not None and assumption_window is not None:
+            obs_window = eval_report.MetricWindow(window.until - assumption_window * 86400.0, window.until)
+        elif window.since is not None and assumption_window is not None:
+            obs_window = eval_report.MetricWindow(window.since, window.since + assumption_window * 86400.0)
+        elif as_of_ts is not None and assumption_window is not None:
+            obs_window = eval_report.MetricWindow(as_of_ts - assumption_window * 86400.0, as_of_ts)
+
+        evidence_gaps: list[str] = []
+        if obs_window is not None and as_of_ts is not None and obs_window.until is not None and obs_window.until > as_of_ts:
+            evidence_gaps.append("missing-evidence:future-evidence")
+
+        forecast_reconciliation = reconciliation
+        forecast_cov = cov
+        if as_of_ts is not None:
+            forecast_cutoff = min(spec.cutoff, as_of_ts)
+            forecast_reviews = reviews
+            if obs_window is not None:
+                outside_window = any(
+                    not obs_window.contains(r.boundary.timestamp()) and r.boundary.timestamp() <= forecast_cutoff
+                    for r in reviews.values()
+                )
+                if outside_window:
+                    evidence_gaps.append("missing-evidence:observed-window")
+                forecast_reviews = {
+                    k: r for k, r in reviews.items() if obs_window.contains(r.boundary.timestamp())
+                }
+            if forecast_cutoff < spec.cutoff or len(forecast_reviews) < len(reviews):
+                forecast_reconciliation, _ = _reconcile(
+                    spec, plan, forecast_reviews, outcomes, judgments, cutoff=forecast_cutoff,
+                )
+                forecast_cov, _, _ = coverage(
+                    spec, plan, reviews, outcomes, judgments, private=private, cutoff=forecast_cutoff,
+                )
+                if len(forecast_reviews) < len(reviews):
+                    forecast_cov = {
+                        **forecast_cov,
+                        "complete": min(forecast_cov["complete"], forecast_reconciliation["funnel"]["mature_outcome"]),
+                    }
+
+        feas = feasibility(
+            spec, assumptions, forecast_reconciliation, forecast_cov, as_of_ts,
+            window_days=window_days, evidence_gaps=evidence_gaps,
+        )
         if feas["status"] == "infeasible":
             readiness = "infeasible"
         elif cov_readiness == "withhold":
